@@ -306,7 +306,8 @@ pub(crate) fn resolve_where_columns(
                     | JoinWherePredicate::BoolColumn { column }
                     | JoinWherePredicate::InList { column, .. }
                     | JoinWherePredicate::NumericCompare { column, .. }
-                    | JoinWherePredicate::IsNull { column, .. } => out.push(column),
+                    | JoinWherePredicate::IsNull { column, .. }
+                    | JoinWherePredicate::SchemaFn { column, .. } => out.push(column),
                     JoinWherePredicate::ColumnCompare { lhs, rhs, .. } => {
                         out.push(lhs);
                         out.push(rhs);

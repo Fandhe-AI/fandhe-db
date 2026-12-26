@@ -1,0 +1,36 @@
+# Issue #4530: 受理しない形（PG17 との差を記録する）。
+Q CREATE TABLE r4530 (id integer primary key, ns text)
+Q INSERT INTO r4530 VALUES (1, 'public')
+Q SELECT current_schema FROM r4530
+Q SELECT current_schemas() FROM r4530
+Q SELECT current_schemas(1) FROM r4530
+Q SELECT current_schema(1) FROM r4530
+Q SELECT a.id FROM r4530 a JOIN r4530 b ON a.id = b.id WHERE a.ns = ALL (current_schemas(false))
+Q SELECT a.id FROM r4530 a JOIN r4530 b ON a.id = b.id WHERE current_schema() = a.ns
+Q SELECT current_schema() FROM r4530 a JOIN r4530 b ON a.id = b.id
+Q CREATE VIEW v4530 AS SELECT current_schema() AS s FROM r4530
+Q CREATE TABLE c4530 AS SELECT current_schema() AS s FROM r4530
+Q INSERT INTO r4530 (id, ns) SELECT id + 10, current_schema() FROM r4530
+Q EXPLAIN SELECT id FROM r4530 WHERE ns = current_schema()
+Q SELECT * FROM pg_catalog.pg_namespace WHERE nspname = ANY (current_schemas(false))
+Q SELECT a.id FROM r4530 a JOIN r4530 b ON a.id = b.id WHERE a.ns = (current_schemas(false))[id]
+Q SELECT a.id FROM r4530 a JOIN r4530 b ON a.id = b.id WHERE a.ns = (current_schemas(false))[b.id]
+Q SELECT a.id FROM r4530 a JOIN r4530 b ON a.id = b.id WHERE a.ns = (current_schemas(false))[1 + 0]
+Q WITH c AS (SELECT id FROM r4530 WHERE ns = current_schema()) SELECT id FROM c
+Q SELECT s FROM (SELECT current_schema() AS s FROM r4530) x
+Q BEGIN
+Q DECLARE cu4530 CURSOR FOR SELECT current_schema() FROM r4530
+Q ROLLBACK
+# 引数は真偽の定数だけ。列名（引用付きの真偽語・NULL を含む）は PG17 では行ごとに評価する。
+Q CREATE TABLE k4530 (id integer primary key, ns text, t boolean, f boolean, "true" boolean, "null" boolean)
+Q INSERT INTO k4530 VALUES (1, 'public', false, true, false, true)
+Q SELECT current_schemas(t), current_schemas(f) FROM k4530
+Q SELECT current_schemas("true"), current_schemas("null") FROM k4530
+Q SELECT current_schemas(nosuch) FROM k4530
+Q SELECT current_schemas('t') FROM k4530
+P s4530k SELECT current_schemas($1) FROM k4530
+S
+Q SELECT id FROM k4530 WHERE ns = current_schema() COLLATE pg_catalog.default
+Q SELECT a.id FROM k4530 a JOIN k4530 b ON a.id = b.id WHERE a.ns = current_schema() COLLATE pg_catalog.default
+Q SELECT a.id FROM k4530 a JOIN k4530 b ON a.id = b.id WHERE null = current_schema()
+Q SELECT id FROM k4530 WHERE ns OPERATOR(pg_catalog.=) ANY (current_schemas(false))

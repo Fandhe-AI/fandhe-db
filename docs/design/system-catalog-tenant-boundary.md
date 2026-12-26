@@ -197,7 +197,7 @@ Rails の `pg_get_partkeydef` の呼び出し条件の出典（いずれも `htt
 | P3 | `oid`・`name`・`"char"`・OID 別名の型（D3 の各段）、段 2 の `pg_node_tree`、段 3 以降の `int2vector`・`oidvector`、段 4 の `aclitem`、それらの text／binary 入出力 | 全般 | 型として無い。`oid` の text 入出力と int2・int4・int8・text・varchar とのキャスト・比較は #4385 で実装済み（式・結果列専用。binary・列型・並べ替えなどの消費者は未対応で #3562 に残す） |
 | P4 | `version()`・`current_database()`・`current_setting(...)`・`set_config(...)` | SQLAlchemy・Prisma・Npgsql・Django・pgjdbc | #4528 で FROM の無い SELECT に実装済み（下の「P4 の実装（#4528）」）。`set_config('fandhe_db.tenant', ...)` は `42601` のまま。`current_database()` と `pg_database.datname`（段 4）は同じ値を返す。値は接続時に一度だけ確定してセッションに持ち、両方がそれを読む（値の決め方は #3562 の U7）。確定の処理は P4 で作り、段 4 はそれを再利用する。`current_setting` の契約は §5 の P 群の行 |
 | P5 | `SHOW` の一般の GUC（`standard_conforming_strings`・`transaction_read_only`・`default_transaction_read_only`）・`SET SESSION <GUC>`（`intervalstyle`・`client_min_messages`・`extra_float_digits`・`application_name`） | SQLAlchemy・Rails・libpq・pgjdbc・Npgsql | #4529 で実装済み（下の「P5・P8 の実装（#4529）」） |
-| P6 | `current_schemas(...)`・`current_schema()` を FROM のある文の中で使う（`nspname = ANY(current_schemas(false))`） | pgjdbc・Rails | FROM の無い SELECT だけ（schema ADR §11） |
+| P6 | `current_schemas(...)`・`current_schema()` を FROM のある文の中で使う（`nspname = ANY(current_schemas(false))`） | pgjdbc・Rails | #4530 で表を読む `SELECT` に実装済み（下の「P6 の実装（#4530）」）。残りの形は #4530 |
 | P7 | `pg_advisory_lock`（ロックの名前空間は認証済みテナントとキーの組。同じテナントの別セッション間では競合し、別テナント間では同じキーでも競合しない）。テナントをまたいで直列化しないため、Prisma の `migrate deploy` の検証はテナント固有の SCHEMA に限る（§5 の I4 の (g)） | Prisma | 無い |
 | P8 | `pg_is_in_recovery()` | libpq・pgx・Npgsql（条件付き） | #4529 で FROM の無い SELECT に実装済み |
 | P9 | `generate_series`（FROM 句の集合返却関数）・`array_upper` | pgjdbc（`TypeInfoCache`） | `generate_series` は既存の実装の範囲を確かめる。`array_upper` は無い |
@@ -371,6 +371,43 @@ libpq の実測（`scripts/target_session_attrs_compare.sh`。`postgres:17.11` �
 | プライマリ | 受理 | 拒否 | 受理 | 拒否 | 一致 |
 | 読み取りレプリカ／ホットスタンバイ | 拒否 | 受理 | 拒否 | 受理 | 一致 |
 | 読み取り専用に設定したプライマリ | 拒否 | 受理 | 受理 | 拒否 | 本サーバー側は未検証（手段が無い。PG17 は実測） |
+
+#### P6 の実装（#4530）
+
+`current_schema()`・`current_schemas()` を、利用者の表を読む `SELECT` で受理した（TABLE-27 ポインタ）。
+
+- 受理する形: 単一表の走査と検索・集計・JOIN・集合演算・CTE とビュー読みの `SELECT` の外側の条件・射影（CTE の本体と派生表の中は含まない。autocommit・明示 Tx・一時表・セッションを持たない入口・ルーチン本体の文・データ変更 CTE の主クエリ）と、その Describe
+- JOIN の条件（`ON`・`WHERE`）は専用の葉で、`<列> {= < <= > >=} current_schema()`／`(current_schemas(b))[n]`／`ANY|SOME (current_schemas(b))` だけを受理する。`b` は定数に限り、左辺の裸の `true`・`false`・`null` は列名として読まない。添字の `n` は数値リテラルに限る（葉は左辺の表へ押し下げるため、列名を含む式を通すと別の表の列や曖昧な列を黙って解決する）。`ALL` は空配列で NULL でも真になり、外部結合の簡約の前提（葉は NULL で偽）を壊すため受理しない
+- `current_schemas` の引数は真偽の定数（裸の `true`・`false`・`NULL` と `boolean` を付けた定数）だけ。列名や式は、名前が `t`・`f` でも、引用付きの `"true"`・`"false"`・`"null"` でも定数として読まず拒否する（FROM のある文は `0A000`。JOIN の条件の裸の列名は `42601`。FROM の無い形の裸の列名は `42703`。引用付きの語を定数として読まないよう、字句段がこの引数の引用の印を残す。制限: CTE 並びの `,` の後ろや `AS` の無い別名として `current_schemas (\"true\")` と書いた列の並びは、呼び出しと区別できず受理しないことがある）
+- 開く位置は最上位の読み取り文の入口だけ（`core/schema_fn_scope.rs`）。共有の実行本体では開かないため、書き込み・定義・`EXPLAIN`・行ロック句・再帰 CTE・`FROM` の関数呼び出し・`COPY`・`DECLARE ... CURSOR` は閉じたまま（固定文言の `0A000` か既存の SQLSTATE）
+- ビュー・matview の本文は、本文のトークンに 2 関数の呼び出しがあれば定義の形によらず作成時に `0A000` にする。以前に作成できた形（`ORDER BY current_schema()` を持つビュー）の保存済みの本文は拒否せず、参照した文の `search_path` の値で評価する（読む経路で拒否すると、無関係な表の DDL とそのビューの `DROP VIEW` が失敗するため）
+- 値の解決: 束縛が 2 関数に当たった文だけが `search_path` を解決し、同じ文を 1 回だけやり直す（使わない文には照会が増えない）。`USING PLAN` は LLM 呼び出しを二重にしないため、文のトークンに 2 関数の呼び出しがある文だけが束縛の前に解決する（含まない文は照会しない）。2 関数を使う文は、束縛より前に評価する部分クエリを 2 回評価しうる
+- 自動コミットで認可の判定用に固定したスナップショットは、やり直しの区間だけ取り出さずに共有し（`RetainPinScope`）、2 回目も同じ時点を読む
+- 値は FROM の無い形と同じ解決（自テナントのキーの点照会と USAGE 判定）で、明示 Tx は文の読み取り元が共有 write txn ならそこから引く。準備済み文は値を持たず Execute のたびに解決する
+- 裸の `current_schema` は FROM のある文では列参照のまま
+- PG17 との差（`postgres:17.11`。`scripts/pg17_compare/schema_fn_from/`）:
+
+| 形 | PG17 | 本実装 |
+| -- | ---- | ------ |
+| 結果列の型 | `name`・`name[]` | `text`・`text[]` |
+| FROM のある文の裸の `current_schema` | 値関数 | `42703` |
+| JOIN の条件の `ALL`・逆順、JOIN の選択リストの式 | 受理 | `42601` |
+| ビュー・CTAS・`INSERT ... SELECT`・`EXPLAIN` での使用 | 受理 | `0A000` |
+| `DECLARE ... CURSOR` の問い合わせでの使用 | 受理 | `0A000` |
+| CTE の本体・派生表の中での使用 | 受理 | `42601` |
+| JOIN の条件の添字が数値リテラル以外（定数式・キャスト・列参照） | 受理（曖昧な列名は `42702`） | `42601` |
+| カタログの relation との結合 | 受理 | `0A000` |
+| データ変更 CTE の FROM の無い主クエリ | 受理 | `42601` |
+| `COPY (SELECT ...) TO` の問い合わせでの使用 | 受理 | `0A000` |
+| `current_schemas` の引数が列参照・式 | 行ごとに評価（無い列は `42703`） | `0A000` |
+| `current_schemas('t')`（型を付けない文字列） | 受理 | `42883` |
+| `current_schemas($1)` | 受理 | `42601` |
+| 採番項目の式の中の 2 関数（`nextval(..) \|\| current_schema()`、採番を持つ `CASE` の条件） | 受理 | `0A000`（採番は進まない） |
+| JOIN の条件の `COLLATE pg_catalog.default` | 受理 | `42601` |
+| JOIN の条件の左辺が裸の `true`・`false`・`null` | キーワード | `42601` |
+| `OPERATOR(pg_catalog.=) ANY (...)` | 受理 | `0A000`（`OPERATOR()` は正規表現の演算子だけ。#4527） |
+
+上の表の受理しない形は、定義の文脈（ビュー・matview の本文など。本 Issue の範囲外として拒否を保つ）、カタログの relation との結合（#3346）、型名の差を除き、未対応として #4530 で扱う。
 
 ## 4. 決定
 

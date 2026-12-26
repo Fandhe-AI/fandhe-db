@@ -4,6 +4,8 @@
 //!
 //! 作成の入口はこの形を受け付けないため、対照の本文でビューを作ってから `VIEWS_TABLE` の値だけを
 //! 差し替える。カタログの内部へ書くので crate 内に置く。
+//!
+//! `current_schema()` を `ORDER BY` に持つ本文（TABLE-27。Issue #4530 より前は作成できた）も同じ扱いにする。
 
 use super::EngineCore;
 use crate::catalog::{
@@ -139,4 +141,22 @@ fn stored_view_with_lateral_distinct_on_behaves_like_the_control_view() {
     assert_eq!(normalized, control, "{}", stored.join("\n"));
     let (path, _g) = seed("view-don-stored-read", Some(STORED));
     assert_eq!(run(&open(&path), "SELECT * FROM v"), Ok(2));
+}
+
+/// 作成の入口で拒否する `current_schema()` も、保存済みの本文なら参照と無関係な表の DDL を失敗させない。
+// intentional: docs/design/system-catalog-tenant-boundary.md
+#[test]
+fn stored_view_ordered_by_current_schema_behaves_like_the_control_view() {
+    let control = outcomes(
+        "view-sfn-control",
+        Some("SELECT id FROM dw ORDER BY id LIMIT 10"),
+    );
+    let stored = outcomes(
+        "view-sfn-stored",
+        Some("SELECT id FROM dw ORDER BY current_schema() LIMIT 10"),
+    );
+    assert_eq!(stored, control, "{}", stored.join("\n"));
+    let (path, _g) = seed("view-sfn-create", None);
+    let create = "CREATE VIEW w AS SELECT id FROM dw ORDER BY current_schema() LIMIT 10";
+    assert_eq!(run(&open(&path), create), Err("0A000"));
 }

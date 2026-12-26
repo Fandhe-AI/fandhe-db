@@ -2410,9 +2410,10 @@ impl EngineCore {
             // SQL-38・Issue #1957: 行ロック句付き SELECT は一時表の行ロック句は未対応のゲート（ロックを取らずに
             // 素の SELECT として実行しない）。
             ParsedSql::LockingSelect(_) => Err(super::row_lock_not_supported()),
-            ParsedSql::Statement(stmt) => {
-                core.execute_validated_in_session(ctx, session, stmt.clone())
-            }
+            // 値は SCHEMA を持つ永続側（`self`）で解決する（一時コアの storage は一時 DB）。
+            ParsedSql::Statement(stmt) => self.run_with_schema_fn(ctx, session, None, stmt, |s| {
+                core.execute_validated_in_session(ctx, s, stmt.clone())
+            }),
             // Issue #2059: 一時表に対する `EXPLAIN (FORMAT JSON)`。中身の `EXPLAIN` を実行し、
             // 内部キーを表示名へ戻した後で JSON へ変換する（永続側の `ExplainJson` と同じ順序）。
             ParsedSql::ExplainJson(json_inner) => match json_inner.as_ref() {
@@ -2456,7 +2457,16 @@ impl EngineCore {
         let core = store.core()?;
         txn.ensure_temp_txn(&store)?;
         let gated = txn.temp_write_txn().ok_or_else(internal)?;
-        let outcome = core.temp_dispatch(ctx, session, gated, inner)?;
+        let outcome = match inner {
+            // 値は SCHEMA を持つ永続側の Tx で解決する。
+            ParsedSql::Statement(stmt) => {
+                let writer = Self::schema_fn_writer(txn)?;
+                self.run_with_schema_fn(ctx, session, writer, stmt, |s| {
+                    core.temp_dispatch(ctx, s, gated, inner)
+                })?
+            }
+            _ => core.temp_dispatch(ctx, session, gated, inner)?,
+        };
         if is_write(inner) {
             store.enforce_budget(gated)?;
         }

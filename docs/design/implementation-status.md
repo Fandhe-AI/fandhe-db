@@ -4730,3 +4730,13 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - **挙動の変更**: `0A000` だった形が結果を返し、採番する。単純形 `CASE` の `WHEN NULL` は一致しない分岐として扱う。
 - テスト: `sql_t40_up/sql4587_select_sequence_forms.rs`・`sql3763_body_sequence.rs`・`table24_sequence_setval.rs`・`wire_sql/wire_sequence_{nextval,setval}.rs`。
 - 対象外: 一時表の走査を含む残る形は `tracked: #4587`。
+
+## Issue #4530: 表を読む SELECT の `current_schema()`・`current_schemas()`（TABLE-27 ポインタ。親 #3562）
+
+- 依存の追加・更新・`unsafe`・CI 構成の変更なし。
+- 変更: engine の `core/schema_fn_scope.rs`（新設）・`core.rs`・`core/{temp_route,routine_call,dm_cte_exec,txn_ddl,autocommit_read_point}.rs`・`sql/{search_path,udf_call,cast,allowlist,const_select,dml_from}.rs`・`sql/join/{plan,dml_plan,merge_check}.rs`。
+- **挙動の変更**: 表を読む `SELECT` で受理する。受理しない文脈の文言を変え、ビュー本文の 2 関数は `0A000` にする。`current_schemas` の引数の列参照（`t`・`f`・引用付きの `"true"` 等）は定数として読まず `0A000` にする。`USING PLAN` は 2 関数を含む文だけが `search_path` を照会する。
+- 変更（上記以外）: `sql/lexer.rs`（`current_schemas` の引数の引用の印）。
+- テスト: `sql_t40_up/sql4530_schema_fn_from.rs`・`wire_sql/wire_schema_fn_from.rs`。PG17 照合: `scripts/pg17_compare/schema_fn_from/`。
+- 対象外: 書き込み文・CTAS・`EXPLAIN`・`COPY` での使用、JOIN の選択リストの式・`ALL`、裸の `current_schema`、列・式・`$n` の引数ほか（一覧は下の記録先。#4530）。
+- 記録先: `system-catalog-tenant-boundary.md`「P6 の実装（#4530）」。

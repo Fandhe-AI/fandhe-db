@@ -34,6 +34,8 @@ use crate::catalog::namespace::{is_builtin_schema_name, RelationKey};
 use crate::sql::allowlist::SqlSurfaceError;
 use crate::sql::lexer::Token;
 use crate::sql::mode::SessionState;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 /// `search_path` の要素数の上限（確保前に検査する。untrusted 入力）。
 pub const MAX_SEARCH_PATH_ELEMENTS: usize = 64;
@@ -1179,25 +1181,47 @@ pub(crate) enum SchemaFnMode {
     Values(SchemaFnValues),
     /// Describe 用（型だけ公告する。カタログを引かない）。
     TypesOnly,
+    /// 値が未解決。束縛が 2 関数に当たったら印を付けて拒否し、呼び出し元が解決してやり直す。
+    Unresolved(Rc<Cell<bool>>),
 }
 
 thread_local! {
-    static SCHEMA_FN: std::cell::RefCell<Option<SchemaFnMode>> =
-        const { std::cell::RefCell::new(None) };
+    static SCHEMA_FN: RefCell<Option<(SchemaFnMode, bool)>> = const { RefCell::new(None) };
 }
 
-/// `current_schema` 系の値を現スレッドの束縛へ渡す RAII ガード。`core.rs` の FROM なし定数
-/// SELECT の 2 つの腕（実行・Describe）だけが張る。スコープの無い文脈（FROM あり SELECT・
-/// INSERT・DEFAULT・CHECK・索引・ビュー本文等）では束縛が `0A000` で拒否する（fail-closed）。
-/// drop で直前の値へ戻す（panic でも他文脈へ漏れない）。
+/// `current_schema` 系の値を現スレッドの束縛へ渡す RAII ガード。読み取り文の入口だけが張り、
+/// スコープの無い文脈（書き込み・DEFAULT・CHECK・索引・定義の本文等）は束縛が `0A000` で拒否する
+/// （fail-closed）。drop で直前の値へ戻す（panic でも他文脈へ漏れない）。
 pub(crate) struct SchemaFnScope {
-    prev: Option<SchemaFnMode>,
+    prev: Option<(SchemaFnMode, bool)>,
 }
 
 impl SchemaFnScope {
-    pub(crate) fn enter(mode: SchemaFnMode) -> Self {
-        let prev = SCHEMA_FN.with(|c| c.replace(Some(mode)));
+    fn replace(next: Option<(SchemaFnMode, bool)>) -> Self {
+        let prev = SCHEMA_FN.with(|c| c.replace(next));
         SchemaFnScope { prev }
+    }
+
+    /// FROM のある文用。裸の `current_schema` は列参照のまま。
+    pub(crate) fn enter(mode: SchemaFnMode) -> Self {
+        Self::replace(Some((mode, false)))
+    }
+
+    /// FROM なし `SELECT` 用。裸の `current_schema` も値関数にする。
+    pub(crate) fn enter_fromless(mode: SchemaFnMode) -> Self {
+        Self::replace(Some((mode, true)))
+    }
+
+    /// 値が未解決のスコープと、束縛が当たったかの印。
+    pub(crate) fn unresolved() -> (Self, Rc<Cell<bool>>) {
+        let miss = Rc::new(Cell::new(false));
+        let scope = Self::enter(SchemaFnMode::Unresolved(Rc::clone(&miss)));
+        (scope, miss)
+    }
+
+    /// 外側の文の値を内側（ルーチン本体の文）へ漏らさないための区間。
+    pub(crate) fn mask() -> Self {
+        Self::replace(None)
     }
 }
 
@@ -1210,7 +1234,12 @@ impl Drop for SchemaFnScope {
 
 /// 現スレッドのスコープのモード（無ければ `None`）。
 pub(crate) fn current_schema_fn_mode() -> Option<SchemaFnMode> {
-    SCHEMA_FN.with(|c| c.borrow().clone())
+    SCHEMA_FN.with(|c| c.borrow().as_ref().map(|(m, _)| m.clone()))
+}
+
+/// 裸の `current_schema` を値関数として扱うスコープか。
+pub(crate) fn schema_fn_bare_allowed() -> bool {
+    SCHEMA_FN.with(|c| c.borrow().as_ref().is_some_and(|(_, bare)| *bare))
 }
 
 #[cfg(test)]

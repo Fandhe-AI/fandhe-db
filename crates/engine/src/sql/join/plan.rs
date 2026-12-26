@@ -487,7 +487,8 @@ pub(super) fn leaf_colrefs(pred: &JoinWherePredicate) -> Vec<&ColumnRef> {
         | JoinWherePredicate::BoolColumn { column }
         | JoinWherePredicate::InList { column, .. }
         | JoinWherePredicate::NumericCompare { column, .. }
-        | JoinWherePredicate::IsNull { column, .. } => vec![column],
+        | JoinWherePredicate::IsNull { column, .. }
+        | JoinWherePredicate::SchemaFn { column, .. } => vec![column],
         JoinWherePredicate::ColumnCompare { lhs, rhs, .. } => vec![lhs, rhs],
         JoinWherePredicate::Not(inner) => leaf_colrefs(inner),
     }
@@ -508,7 +509,9 @@ pub(super) fn is_null_rejecting(pred: &JoinWherePredicate) -> bool {
         | JoinWherePredicate::InList { .. }
         | JoinWherePredicate::ColumnCompare { .. }
         // 数値リテラルとの比較も strict（DML 専用の葉。SELECT 計画器は入口で拒否する）。
-        | JoinWherePredicate::NumericCompare { .. } => true,
+        | JoinWherePredicate::NumericCompare { .. }
+        // 値が NULL（該当 SCHEMA なし）でも偽になる（`ALL` は構文段が作らない）。
+        | JoinWherePredicate::SchemaFn { .. } => true,
         // `IS [NOT] NULL` は NULL（外部結合の補完行）に対して真になりうる。
         JoinWherePredicate::IsNull { .. } => false,
         // 宣言的な葉の否定も NULL 入力で NULL（偽）になる。内側の判定に従う。
@@ -590,6 +593,7 @@ fn has_compare(expr: &JoinWhereExpr) -> bool {
             | JoinWherePredicate::InList { .. }
             | JoinWherePredicate::NumericCompare { .. }
             | JoinWherePredicate::IsNull { .. }
+            | JoinWherePredicate::SchemaFn { .. }
             | JoinWherePredicate::Not(_) => false,
         },
         JoinWhereExpr::And(ch) | JoinWhereExpr::Or(ch) => ch.iter().any(has_compare),
@@ -610,7 +614,8 @@ pub(super) fn contains_dml_only_leaf(expr: &JoinWhereExpr) -> bool {
             | JoinWherePredicate::BoolEquality { .. }
             | JoinWherePredicate::BoolColumn { .. }
             | JoinWherePredicate::InList { .. }
-            | JoinWherePredicate::ColumnCompare { .. } => false,
+            | JoinWherePredicate::ColumnCompare { .. }
+            | JoinWherePredicate::SchemaFn { .. } => false,
         },
         JoinWhereExpr::And(ch) | JoinWhereExpr::Or(ch) => ch.iter().any(contains_dml_only_leaf),
     }
@@ -671,6 +676,33 @@ pub(super) fn leaf_to_where(
         },
         JoinWherePredicate::Not(inner) => {
             WherePredicate::Not(Box::new(leaf_to_where(inner, name)?))
+        }
+        JoinWherePredicate::SchemaFn { op, any, rhs, .. } => {
+            use crate::sql::udf_call::{ArrayCmpOp, BinOp, Expr, QuantifiedOp, Quantifier};
+            let lhs = Box::new(Expr::Ident(name));
+            let rhs = rhs.clone();
+            if *any {
+                let cmp = match op {
+                    BinOp::Eq => ArrayCmpOp::Eq,
+                    BinOp::Lt => ArrayCmpOp::Lt,
+                    BinOp::Le => ArrayCmpOp::Le,
+                    BinOp::Gt => ArrayCmpOp::Gt,
+                    BinOp::Ge => ArrayCmpOp::Ge,
+                    _ => {
+                        return Err(SqlSurfaceError::Internal {
+                            detail: "unexpected JOIN comparison operator".to_string(),
+                        })
+                    }
+                };
+                WherePredicate::Expression(Expr::Quantified {
+                    op: QuantifiedOp::Cmp(cmp),
+                    quantifier: Quantifier::Any,
+                    lhs,
+                    rhs,
+                })
+            } else {
+                WherePredicate::Expression(Expr::Binary { op: *op, lhs, rhs })
+            }
         }
         JoinWherePredicate::ColumnCompare { .. } => {
             return Err(SqlSurfaceError::Internal {

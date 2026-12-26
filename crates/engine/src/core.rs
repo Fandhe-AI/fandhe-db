@@ -60,6 +60,7 @@ pub mod cursor_precedence;
 #[cfg(test)]
 mod declare_stage_hook;
 mod reg_scope;
+mod schema_fn_scope;
 mod temp_route;
 #[cfg(test)]
 mod with_hold_declare_snapshot_tests;
@@ -6173,7 +6174,7 @@ impl EngineCore {
                 // 避ける（Issue #314・SQL-1・TASK-83 条件7: SQL 表層 C1 p95 の
                 // 固定コスト削減）。
                 let mut session = crate::sql::mode::SessionState::default();
-                match self.execute_validated_in_session(ctx, &mut session, stmt)? {
+                match self.execute_top_read(ctx, &mut session, &stmt)? {
                     crate::sql::SqlOutcome::Query(result) => Ok(result),
                     crate::sql::SqlOutcome::SetSearchMode(_)
                     | crate::sql::SqlOutcome::SetTimeZone
@@ -6258,7 +6259,7 @@ impl EngineCore {
                 // `stmt` は上と同じく `validate_sql` 済みのため再パースしない
                 // （Issue #314・SQL-1・TASK-83 条件7）。
                 let mut session = crate::sql::mode::SessionState::default();
-                match self.execute_validated_in_session(ctx, &mut session, stmt)? {
+                match self.execute_top_read(ctx, &mut session, &stmt)? {
                     crate::sql::SqlOutcome::Query(result) => Ok(result),
                     crate::sql::SqlOutcome::SetSearchMode(_)
                     | crate::sql::SqlOutcome::SetTimeZone
@@ -6340,7 +6341,7 @@ impl EngineCore {
                 // `stmt` は上と同じく `validate_sql` 済みのため再パースしない
                 // （Issue #314・SQL-1・TASK-83 条件7 の踏襲）。
                 let mut session = crate::sql::mode::SessionState::default();
-                match self.execute_validated_in_session(ctx, &mut session, stmt)? {
+                match self.execute_top_read(ctx, &mut session, &stmt)? {
                     crate::sql::SqlOutcome::Query(result) => Ok(result),
                     crate::sql::SqlOutcome::SetSearchMode(_)
                     | crate::sql::SqlOutcome::SetTimeZone
@@ -6429,7 +6430,7 @@ impl EngineCore {
             // を要する実行本体（`execute_validated_in_session`）へ委譲する。
             stmt @ crate::sql::allowlist::Statement::SetOperation(_) => {
                 let mut session = crate::sql::mode::SessionState::default();
-                match self.execute_validated_in_session(ctx, &mut session, stmt)? {
+                match self.execute_top_read(ctx, &mut session, &stmt)? {
                     crate::sql::SqlOutcome::Query(result) => Ok(result),
                     crate::sql::SqlOutcome::SetSearchMode(_)
                     | crate::sql::SqlOutcome::SetTimeZone
@@ -6537,7 +6538,7 @@ impl EngineCore {
             | crate::sql::allowlist::Statement::BufferedView(_)
             | crate::sql::allowlist::Statement::ConstSelect(_)) => {
                 let mut session = crate::sql::mode::SessionState::default();
-                match self.execute_validated_in_session(ctx, &mut session, stmt)? {
+                match self.execute_top_read(ctx, &mut session, &stmt)? {
                     crate::sql::SqlOutcome::Query(result) => Ok(result),
                     crate::sql::SqlOutcome::SetSearchMode(_)
                     | crate::sql::SqlOutcome::SetTimeZone
@@ -7184,11 +7185,12 @@ impl EngineCore {
         if !crate::sql::const_select::uses_schema_fn(validated) {
             return Ok(None);
         }
-        let probe = |schema: &str| self.schema_visible_for_src(ctx, session, schema, writer);
-        let values = crate::sql::search_path::resolve_schema_functions(session, &probe)?;
-        Ok(Some(crate::sql::search_path::SchemaFnScope::enter(
-            crate::sql::search_path::SchemaFnMode::Values(values),
-        )))
+        let values = self.schema_fn_values(ctx, session, writer)?;
+        Ok(Some(
+            crate::sql::search_path::SchemaFnScope::enter_fromless(
+                crate::sql::search_path::SchemaFnMode::Values(values),
+            ),
+        ))
     }
 
     /// 設定の現在値を文字列にする。`SHOW` と `current_setting` が共有する（値がずれないようにする）。
@@ -8336,6 +8338,7 @@ impl EngineCore {
         }
         // 旧側は Parse 時に保存した公告済みの結果列。新側は BEGIN 時点（無ければ最新）のカタログで導出する。
         // Issue #3695: DDL 済みの Tx の `INSERT ... SELECT` は、公告列も共有 write txn から導く（Describe と同じ読み取り源）。
+        let _schema_fn = schema_fn_scope::describe_schema_fn_scope(&reparsed.dummy_parsed);
         let derived = match (&reparsed.dummy_parsed, insert_select_writer) {
             (ParsedSql::InsertSelect(stmt), Some(w)) => self.describe_insert_select_writer(
                 session,
@@ -11430,6 +11433,7 @@ impl EngineCore {
         let typed_positions = crate::sql::params::TypedPositions::build(&tokens, &typed_numeric);
         // Issue #3197: 公告する結果列を Parse 時点で保存する（再解決後の互換性比較の基準）。
         if let (Some(stamp), Some(p)) = (path_stamp.as_mut(), path) {
+            let _schema_fn = schema_fn_scope::describe_schema_fn_scope(&dummy_parsed);
             stamp.columns = self
                 .describe_parsed_in_session_snap(
                     p.session,
@@ -12157,6 +12161,7 @@ impl EngineCore {
         self.recheck_prepared_schema_usage_snap(session, prepared, snap, None)?;
         // SQL-40・Issue #1967: 権限の無い主体に列の型情報を返さない（fail-closed）。
         self.require_prepared_read_privileges_acl(session, prepared, &prepared.dummy_parsed, snap)?;
+        let _schema_fn = schema_fn_scope::describe_schema_fn_scope(&prepared.dummy_parsed);
         self.describe_parsed_in_session_src(
             session,
             &prepared.dummy_parsed,
@@ -13230,9 +13235,7 @@ impl EngineCore {
                 )?;
                 Ok(crate::sql::SqlOutcome::Query(result))
             }
-            ParsedSql::Statement(stmt) => {
-                self.execute_validated_in_session(ctx, session, stmt.clone())
-            }
+            ParsedSql::Statement(stmt) => self.execute_top_read(ctx, session, stmt),
             // SQL-38・Issue #2230: 行ロック句つき SELECT は `execute_parsed_in_session_inner` が
             // 暗黙 Tx の入口へ振り分けるため、ここへは届かない。届いたら構造上の誤りとして、
             // ロックを取らずに素の SELECT として実行せず fail-closed で拒否する。
@@ -14455,7 +14458,13 @@ impl EngineCore {
                 | Statement::BufferedView(_)
                 | Statement::ConstSelect(_)
                 | Statement::SetOperation(_)),
-            ) => self.read_only_in_active_txn(ctx, session, txn, stmt.clone()),
+            ) => {
+                let txn = &*txn;
+                let writer = Self::schema_fn_writer(txn)?;
+                self.run_with_schema_fn(ctx, session, writer, stmt, |s| {
+                    self.read_only_in_active_txn(ctx, s, txn, stmt.clone())
+                })
+            }
             // WIRE-15・TASK-218: カーソルは `Active` なトランザクション内でのみ
             // 意味を持つ（`sql::cursor` モジュールドキュメント参照）。
             // Issue #1129: `SHOW`・`EXPLAIN` は書き込みも gate も伴わないためトランザクション内でも
@@ -15161,7 +15170,7 @@ impl EngineCore {
         // SQL-43（Issue #1531）: 定数式 SELECT はテーブルを読まないため、dirty
         // テーブルの有無に関わらず autocommit と同じ実行本体へ直接委譲する。
         if let Statement::ConstSelect(validated) = &stmt {
-            let writer = Self::schema_resolve_writer(txn)?;
+            let writer = Self::schema_fn_writer(txn)?;
             // reg 型の可視集合は文の読み取り元に合わせる（同じ Tx の DROP・CREATE を見る）。
             let reg_src = match txn.read_source()? {
                 TxnReadSource::Writer(w) => reg_scope::RegSrc::Writer(w),
@@ -15293,6 +15302,8 @@ impl EngineCore {
         parsed: &ParsedSql,
     ) -> Result<Option<Vec<crate::sql::exec::ColumnMeta>>, crate::sql::allowlist::SqlSurfaceError>
     {
+        // 型の公告は公開の入口で張る（`_unscrubbed` は行ロックの空結果も使うため開かない）。
+        let _schema_fn = schema_fn_scope::describe_schema_fn_scope(parsed);
         self.describe_parsed_in_session_unscrubbed(session, parsed)
             .map_err(|e| match session.resolution_tenant() {
                 Some(t) => self.scrub_error_for_tenant(t, e),
@@ -15661,6 +15672,7 @@ impl EngineCore {
             if let Some(r) = self.describe_view_write_in_txn_writer(session, txn, parsed) {
                 return r;
             }
+            let _schema_fn = schema_fn_scope::describe_schema_fn_scope(parsed);
             self.describe_parsed_in_session_src(
                 session,
                 parsed,
@@ -15699,6 +15711,7 @@ impl EngineCore {
         point: &AutocommitReadPoint,
     ) -> Result<Option<Vec<crate::sql::exec::ColumnMeta>>, crate::sql::allowlist::SqlSurfaceError>
     {
+        let _schema_fn = schema_fn_scope::describe_schema_fn_scope(parsed);
         self.describe_parsed_in_txn_unscrubbed_at(session, txn, parsed, point.snapshot_for(txn))
             .map_err(|e| self.scrub_error_in_txn(session, txn, e))
     }
@@ -17079,7 +17092,7 @@ impl EngineCore {
             ParsedSql::Statement(Statement::ConstSelect(validated)) => {
                 // `current_schema` 系は型だけ公告する（Describe は `PolicyContext` を持たず、
                 // SCHEMA の照会をしない。TABLE-27 (7)・Issue #1718）。
-                let _schema_fn = crate::sql::search_path::SchemaFnScope::enter(
+                let _schema_fn = crate::sql::search_path::SchemaFnScope::enter_fromless(
                     crate::sql::search_path::SchemaFnMode::TypesOnly,
                 );
                 // 接続情報の関数はカタログを読まないので実値で束縛する（`::integer` 等の束縛を通すため）。
@@ -17811,7 +17824,7 @@ impl EngineCore {
                         ctx,
                         session,
                         crate::sql::allowlist::Statement::Select(validated),
-                        &read_txn,
+                        &*read_txn,
                     )
                 }
             }
@@ -17830,7 +17843,7 @@ impl EngineCore {
                     ctx,
                     session,
                     crate::sql::allowlist::Statement::Aggregate(validated),
-                    &read_txn,
+                    &*read_txn,
                 )
             }
             // Issue #454: 広域取得（ソートなしのフィルタ取得）は `Statement::Aggregate`
@@ -17848,7 +17861,7 @@ impl EngineCore {
                     ctx,
                     session,
                     crate::sql::allowlist::Statement::Scan(validated),
-                    &read_txn,
+                    &*read_txn,
                 )
             }
             // TASK-78（SQL-6）・Issue #922（SQL-27）: `EXPLAIN` は対象文（検索・
@@ -17876,7 +17889,7 @@ impl EngineCore {
                     ctx,
                     session,
                     crate::sql::allowlist::Statement::SetOperation(validated),
-                    &read_txn,
+                    &*read_txn,
                 )
             }
             // Issue #925（SQL-28・RLS-10、TASK-212）: JOIN も両辺を単一
@@ -17890,7 +17903,7 @@ impl EngineCore {
                     ctx,
                     session,
                     crate::sql::allowlist::Statement::Join(validated),
-                    &read_txn,
+                    &*read_txn,
                 )
             }
             // Issue #1192（TABLE-18）: 評価後射影形ビューは本文を同一スナップ
@@ -17902,7 +17915,7 @@ impl EngineCore {
                     ctx,
                     session,
                     crate::sql::allowlist::Statement::BufferedView(validated),
-                    &read_txn,
+                    &*read_txn,
                 )
             }
             // SQL-43（Issue #1531）: `FROM` なし定数式 SELECT。テーブル・スナップ
@@ -20184,8 +20197,8 @@ impl EngineCore {
         match src {
             ExplainReadSource::Committed => {
                 let read_txn = self.statement_read_txn()?;
-                let schema = table_schema_in(&read_txn, validated.table_name())?;
-                self.run_search_explain_in(ctx, validated, session, &read_txn, &schema)
+                let schema = table_schema_in(&*read_txn, validated.table_name())?;
+                self.run_search_explain_in(ctx, validated, session, &*read_txn, &schema)
             }
             ExplainReadSource::Writer(w) => {
                 let schema = table_schema_in(w, validated.table_name())?;
@@ -20504,8 +20517,8 @@ impl EngineCore {
         match src {
             ExplainReadSource::Committed => {
                 let read_txn = self.statement_read_txn()?;
-                let schema = table_schema_in(&read_txn, validated.table_name())?;
-                self.run_relational_explain_aggregate_in(validated, session, &read_txn, &schema)
+                let schema = table_schema_in(&*read_txn, validated.table_name())?;
+                self.run_relational_explain_aggregate_in(validated, session, &*read_txn, &schema)
             }
             ExplainReadSource::Writer(w) => {
                 let schema = table_schema_in(w, validated.table_name())?;
@@ -20680,7 +20693,7 @@ impl EngineCore {
         match src {
             ExplainReadSource::Committed => {
                 let read_txn = self.statement_read_txn()?;
-                self.run_cte_explain_in(validated, session, &read_txn, None)
+                self.run_cte_explain_in(validated, session, &*read_txn, None)
             }
             ExplainReadSource::Writer(w) => self.run_cte_explain_in(validated, session, w, Some(w)),
         }
@@ -20824,7 +20837,7 @@ impl EngineCore {
         match src {
             ExplainReadSource::Committed => {
                 let read_txn = self.statement_read_txn()?;
-                self.run_buffered_cte_explain_in(source, view, session, &read_txn, None)
+                self.run_buffered_cte_explain_in(source, view, session, &*read_txn, None)
             }
             ExplainReadSource::Writer(w) => {
                 self.run_buffered_cte_explain_in(source, view, session, w, Some(w))
@@ -21128,7 +21141,7 @@ impl EngineCore {
         match src {
             ExplainReadSource::Committed => {
                 let read_txn = self.statement_read_txn()?;
-                self.run_relational_explain_scan_in(validated, session, &read_txn)
+                self.run_relational_explain_scan_in(validated, session, &*read_txn)
             }
             ExplainReadSource::Writer(w) => {
                 self.run_relational_explain_scan_in(validated, session, w)
@@ -21176,8 +21189,8 @@ impl EngineCore {
         let node = match src {
             ExplainReadSource::Committed => {
                 let read_txn = self.statement_read_txn()?;
-                let schemas = table_schemas_in(&read_txn, &names)?;
-                self.join_explain_node(&read_txn, &schemas, validated, session, None)?
+                let schemas = table_schemas_in(&*read_txn, &names)?;
+                self.join_explain_node(&*read_txn, &schemas, validated, session, None)?
             }
             ExplainReadSource::Writer(w) => {
                 // CTE・派生表を入力にする JOIN も、slot の結果列を共有 write txn から導出する（Issue #3776）。
@@ -21366,8 +21379,8 @@ impl EngineCore {
         let node = match src {
             ExplainReadSource::Committed => {
                 let read_txn = self.statement_read_txn()?;
-                let schemas = table_schemas_in(&read_txn, &names)?;
-                self.set_operation_explain_node(&read_txn, &schemas, validated, session)?
+                let schemas = table_schemas_in(&*read_txn, &names)?;
+                self.set_operation_explain_node(&*read_txn, &schemas, validated, session)?
             }
             ExplainReadSource::Writer(w) => {
                 let schemas = table_schemas_in(w, &names)?;

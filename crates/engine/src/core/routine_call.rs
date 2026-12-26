@@ -203,6 +203,7 @@ impl RoutineInvoker for RoutineCallHost<'_, '_> {
         let (may_write, _guard) = enter_routine_call(def);
         // 外側の文の接続情報を本体の中の文へ漏らさない。
         let _mask = crate::sql::session_settings::SessionInfoScope::mask();
+        let _schema_mask = crate::sql::search_path::SchemaFnScope::mask();
         self.core
             .run_routine_active(self.ctx, self.session, self.txn, def, args, may_write)
     }
@@ -497,7 +498,7 @@ impl EngineCore {
         Ok(crate::sql::SqlOutcome::Query(merged))
     }
 
-    /// 採番項目を除いた走査を、開いている Tx の上で実行する。
+    /// 採番項目を除いた走査を、開いている Tx の上で実行する。走査の `current_schema` 系は同じ Tx の値で解決する。
     fn scan_for_sequences<'e>(
         &'e self,
         ctx: &PolicyContext,
@@ -506,7 +507,11 @@ impl EngineCore {
         scan: crate::sql::allowlist::ValidatedScan,
     ) -> Result<crate::sql::exec::QueryResult, SqlSurfaceError> {
         let statement = crate::sql::allowlist::Statement::Scan(scan);
-        match self.read_only_in_active_txn(ctx, session, txn, statement)? {
+        let writer = EngineCore::schema_fn_writer(txn)?;
+        let outcome = self.run_with_schema_fn(ctx, session, writer, &statement, |s| {
+            self.read_only_in_active_txn(ctx, s, txn, statement.clone())
+        })?;
+        match outcome {
             crate::sql::SqlOutcome::Query(result) => Ok(result),
             _ => Err(SqlSurfaceError::Internal {
                 detail: "sequence scan did not return a query result".to_string(),

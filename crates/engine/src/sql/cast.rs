@@ -782,6 +782,11 @@ pub(super) fn source_cast_kind(
             other => SourceKind::Known(other.kind()),
         };
     }
+    // `current_schemas(NULL)` は束縛が型なしの NULL になるため、要素型を呼び出し名から決める。
+    if matches!(strip_collate(operand), Expr::Call { name, .. } if name.eq_ignore_ascii_case("current_schemas"))
+    {
+        return array_source_kind(Some(crate::catalog::ArrayElemType::Text));
+    }
     match ty {
         ExprType::Scalar => {
             if let Expr::Number(raw) = operand {

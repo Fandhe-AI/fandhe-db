@@ -687,29 +687,16 @@ fn joined_dml_shape_allowed(session: &SessionState, parsed: &ParsedSql) -> bool 
     }
 }
 
-/// 文が `current_schema()`・`current_schemas()` を含む定数 SELECT か（[`schema_added_write_form_allowed`] の拒否に使う）。
-fn stmt_uses_schema_fn(stmt: &Statement) -> bool {
-    matches!(stmt, Statement::ConstSelect(v) if crate::sql::const_select::uses_schema_fn(v))
-}
-
 /// データ変更 CTE・`setval`/`lastval`・CTAS の形を、`schema_added` のみの Tx で受理してよいか（Issue #4036。SQL-63・SQL-52・SQL-80 のポインタ）。
 /// 許可ゲート（[`schema_added_allows`]）と本体の腕が共有する唯一の述語で、ゲートが本体より広がらないようにする。
-/// `added_only`（SCHEMA を足しただけの Tx）では、主クエリが `current_schema()`・`current_schemas()` を含む定数 SELECT の形を、
-/// 確定済みカタログの古い答えを返さないよう拒否する。
 /// CTAS の内側の形は構文段では分からないため、入口の [`check_post_ddl_ctas_inner`] が判定する。対象外の形は `false`。
-fn schema_added_write_form_allowed(
-    session: &SessionState,
-    parsed: &ParsedSql,
-    added_only: bool,
-) -> bool {
+fn schema_added_write_form_allowed(session: &SessionState, parsed: &ParsedSql) -> bool {
     use crate::sql::allowlist::DmMain;
     match parsed {
         ParsedSql::SequenceFunction(_) | ParsedSql::CreateTableAs(_) => true,
         ParsedSql::DataModifyingCte(v) => match &v.main {
             DmMain::Referenced { .. } => true,
-            DmMain::Read(read) => {
-                post_ddl_read_allowed(session, read) && !(added_only && stmt_uses_schema_fn(read))
-            }
+            DmMain::Read(read) => post_ddl_read_allowed(session, read),
         },
         _ => false,
     }
@@ -794,7 +781,7 @@ fn schema_added_allows(session: &SessionState, parsed: &ParsedSql) -> bool {
         // Issue #4036: データ変更 CTE・`setval`/`lastval`・CTAS も DDL 済みの Tx と同じ述語を共有する。
         ParsedSql::DataModifyingCte(_)
         | ParsedSql::SequenceFunction(_)
-        | ParsedSql::CreateTableAs(_) => schema_added_write_form_allowed(session, parsed, true),
+        | ParsedSql::CreateTableAs(_) => schema_added_write_form_allowed(session, parsed),
         ParsedSql::ExplainDml(d) => post_ddl_explain_dml_allowed(session, d),
         ParsedSql::ExplainAnalyzeDml(ea) => match &ea.target {
             ExplainAnalyzeDmlTarget::Dml(d) => post_ddl_explain_dml_allowed(session, d),
@@ -917,24 +904,14 @@ fn schema_usage_only_allows(
         ParsedSql::UpdateFrom(_) | ParsedSql::DeleteUsing(_) | ParsedSql::Merge(_) => {
             open && joined_dml_shape_allowed(session, parsed)
         }
-        ParsedSql::DataModifyingCte(_) => {
-            open && schema_added_write_form_allowed(session, parsed, false)
-        }
+        ParsedSql::DataModifyingCte(_) => open && schema_added_write_form_allowed(session, parsed),
         ParsedSql::CreateTableAs(_) => {
             open && post_ddl_ctas_state_allowed(txn)
-                && schema_added_write_form_allowed(
-                    session,
-                    parsed,
-                    txn.ddl_schema_empty_changes_only(),
-                )
+                && schema_added_write_form_allowed(session, parsed)
         }
         ParsedSql::SequenceFunction(_) => {
             open && post_ddl_sequence_state_allowed(txn)
-                && schema_added_write_form_allowed(
-                    session,
-                    parsed,
-                    txn.ddl_schema_empty_changes_only(),
-                )
+                && schema_added_write_form_allowed(session, parsed)
         }
         ParsedSql::Statement(Statement::ConstSelect(v))
             if crate::sql::const_select::calls_sequence_only(v, session.udfs()) =>
@@ -1173,8 +1150,7 @@ pub(super) fn check_post_ddl_statement(
         // Issue #3779 で受理した（`DROP SEQUENCE` は `dropped`）と `schema_changed`（意図的な拒否）の間だけ拒否する。
         // guarded の Tx は許可リスト（`schema_usage_only_allows`）が `open` のときだけ通す。
         ParsedSql::SequenceFunction(_) => {
-            post_ddl_sequence_state_allowed(txn)
-                && schema_added_write_form_allowed(session, parsed, added_only)
+            post_ddl_sequence_state_allowed(txn) && schema_added_write_form_allowed(session, parsed)
         }
         // Issue #3548: `INSERT ... SELECT` は、束縛（挿入先スキーマ・内側 SELECT の結果列・`ON CONFLICT ON
         // CONSTRAINT` の索引名の判定）も実行（挿入先スキーマ・内側 SELECT の評価）も共有 write txn を読むため、
@@ -1200,7 +1176,7 @@ pub(super) fn check_post_ddl_statement(
         ParsedSql::CreateTableAs(_) => {
             post_ddl_ctas_state_allowed(txn)
                 && !temp_routed
-                && schema_added_write_form_allowed(session, parsed, added_only)
+                && schema_added_write_form_allowed(session, parsed)
         }
         // Issue #3546: `UPDATE`・`DELETE`・`TRUNCATE` は束縛・実行とも共有 write txn 上の表スキーマを読む
         // （`EngineCore::dml_table_schema`）ため、同じ Tx で作った表・追加した列・索引を解決できる。
@@ -1258,7 +1234,7 @@ pub(super) fn check_post_ddl_statement(
             !removed
                 && (!schema_changed || added_only)
                 && !temp_routed
-                && schema_added_write_form_allowed(session, parsed, added_only)
+                && schema_added_write_form_allowed(session, parsed)
         }
         // Issue #3550: `EXPLAIN` 系は、write txn を読み取り源に結線済みの形だけ受理する（`explain_allowed_after_ddl`）。
         // `USING PLAN` を伴う `EXPLAIN` は行を返さず計画と世代照合だけで完結するため受理に含める。

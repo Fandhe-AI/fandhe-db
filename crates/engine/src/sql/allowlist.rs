@@ -3359,6 +3359,10 @@ pub struct ValidatedStatement {
     /// （`--max-result-rows`）由来の暗黙上限へ差し替える。検証経路（構文段）だけが立てる
     /// （`pub(crate)`。外部の構築子では立てられず、NoSQL 表層・`USING PLAN` も常に `false`）。
     pub(crate) limit_implicit: bool,
+    /// 文のトークンに `current_schema(`・`current_schemas(` の呼び出しがあるか。`USING PLAN` の実行が、
+    /// 値を先に解決するかを決めるために読む（`core/schema_fn_scope.rs`）。構文段だけが立て、
+    /// 外部の構築子で作った値は `false`（2 関数は束縛が `0A000` で閉じる）。
+    pub(crate) calls_schema_fn: bool,
 }
 
 impl ValidatedStatement {
@@ -3388,6 +3392,7 @@ impl ValidatedStatement {
             distance_descending: false,
             distance_kind: lexer::DistanceKind::Cosine,
             limit_implicit: false,
+            calls_schema_fn: false,
         }
     }
 
@@ -4171,6 +4176,16 @@ pub(crate) enum JoinWherePredicate {
     /// [`WherePredicate::Not`] と同じ三値評価で、内側が NULL なら偽（strict のまま）。
     /// 内側がこれ以外の葉になることはない（構文段が演算子反転・`negated` 反転で表す）。
     Not(Box<JoinWherePredicate>),
+    /// `<colref> <op> current_schema()`／`(current_schemas(b))[n]`／`ANY|SOME (current_schemas(b))`
+    /// （`any` が真）。**`SELECT` の JOIN の WHERE／ON だけが生成する**。`rhs` は束縛時に定数になる式で、
+    /// 添字 `n` は数値リテラルに限る（列を含む式は受理しない）。
+    /// `ALL` は空配列で NULL でも真になり strict の前提を壊すため受理しない。
+    SchemaFn {
+        column: ColumnRef,
+        op: BinOp,
+        any: bool,
+        rhs: Box<Expr>,
+    },
 }
 
 /// JOIN の `WHERE` 句の論理木（Issue #1190）。`OR`・括弧を含む。木は単調（AND／OR のみ）で、
@@ -7519,8 +7534,12 @@ impl<'a> Parser<'a> {
         // 引用付き識別子として `quoted_null` に記録する（Issue #1635 USING 式の列参照保護）。
         let is_alter =
             matches!(tokens.first(), Some(Token::Ident(a)) if a.eq_ignore_ascii_case("ALTER"));
-        let tokens = if tokens.iter().any(|t| {
-            matches!(t, Token::QuotedNull(_)) || (is_alter && matches!(t, Token::QuotedBoolWord(_)))
+        // `current_schemas` の引数の印も同じ扱いにする（引数の解析が引用の位置を読む）。
+        let marked_bool_word =
+            |i: usize| is_alter || lexer::is_quoted_schema_array_argument(original, i);
+        let tokens = if tokens.iter().enumerate().any(|(i, t)| {
+            matches!(t, Token::QuotedNull(_))
+                || (matches!(t, Token::QuotedBoolWord(_)) && marked_bool_word(i))
         }) {
             let demoted = tokens
                 .iter()
@@ -7530,7 +7549,7 @@ impl<'a> Parser<'a> {
                         quoted_null.push(i);
                         Token::Ident(s.clone())
                     }
-                    Token::QuotedBoolWord(s) if is_alter => {
+                    Token::QuotedBoolWord(s) if marked_bool_word(i) => {
                         quoted_null.push(i);
                         Token::Ident(s.clone())
                     }
@@ -13794,6 +13813,18 @@ impl<'a> Parser<'a> {
         Ok(Expr::Call { name, args })
     }
 
+    /// 現在位置（任意個の `(` を挟む）が引用付きの `"true"`・`"false"`・`"null"` か。
+    /// 引用の位置は、字句段が `current_schemas` の引数に残した印から [`Self::new`] が記録する。
+    fn starts_with_quoted_keyword(&self) -> bool {
+        let mut i = self.pos;
+        while matches!(self.tokens.get(i), Some(Token::Punct('('))) {
+            i = i.saturating_add(1);
+        }
+        self.quoted_null.contains(&i)
+            && matches!(self.tokens.get(i), Some(Token::Ident(w))
+                if ["true", "false", "null"].iter().any(|k| w.eq_ignore_ascii_case(k)))
+    }
+
     /// 関数呼び出し式 `<name> '(' [expr {',' expr}] ')'` を解析する。呼び出し元は
     /// 直前に `name` を消費済みで、次のトークンが `'('` である前提（`peek` 済み）。
     ///
@@ -14006,6 +14037,13 @@ impl<'a> Parser<'a> {
             // 距離関数の引数の裸の `NULL` はリテラルとして受理し、評価時に NULL 伝播させる。
             || is_distance_fn_call
             || crate::sql::json_fn::is_json_fn_name(&name.to_ascii_lowercase());
+        let is_schema_array_call = name.eq_ignore_ascii_case("current_schemas");
+        // 引用付きの真偽語・`NULL` は列参照。下の正規化で定数にしないよう、引数を読む前に拒否する。
+        if is_schema_array_call && self.starts_with_quoted_keyword() {
+            return Err(SqlSurfaceError::feature_not_supported(
+                "current_schemas() accepts only a boolean constant",
+            ));
+        }
         let mut args = Vec::new();
         if !matches!(self.peek(), Some(Token::Punct(')'))) {
             args.push(
@@ -14025,6 +14063,10 @@ impl<'a> Parser<'a> {
         }
         self.expect_punct(')')?;
         self.consume_expr_node()?;
+        // 真偽語・`NULL` を列参照の `Ident` のまま残すと、列の検査が偽の `42703` にする。
+        if is_schema_array_call {
+            args = args.into_iter().map(normalize_keyword_argument).collect();
+        }
         Ok(Expr::Call { name, args })
     }
 
@@ -20085,6 +20127,33 @@ pub(crate) fn classify_view_body_opts(
     })
 }
 
+/// トークン列（定義の本文または文全体）が `current_schema(`・`current_schemas(` の呼び出しを含むか。
+fn body_calls_schema_fn(tokens: &[Token]) -> bool {
+    tokens.windows(2).any(|w| {
+        let name = match w.first() {
+            Some(Token::Ident(n)) => n,
+            Some(Token::QualifiedIdent { name, .. }) => name,
+            _ => return false,
+        };
+        matches!(w.get(1), Some(Token::Punct('(')))
+            && crate::sql::udf_call::is_schema_fn_name(&name.to_ascii_lowercase())
+    })
+}
+
+/// `current_schemas` の引数の真偽語を `boolean` の定数へ、`NULL` を NULL リテラルへ直す。
+fn normalize_keyword_argument(arg: Expr) -> Expr {
+    match arg {
+        Expr::Ident(n) if n.eq_ignore_ascii_case("null") => Expr::Null,
+        Expr::Ident(n) if n.eq_ignore_ascii_case("true") || n.eq_ignore_ascii_case("false") => {
+            Expr::Cast {
+                expr: Box::new(Expr::String(n)),
+                ty: crate::sql::cast::CastType::Bool,
+            }
+        }
+        other => other,
+    }
+}
+
 /// LATERAL を含む本文が読む relation 名をトークン列から読み取る（構造検証用。Issue #3324）。
 /// `SELECT` の範囲（本文の最上位・`LATERAL (`・`(SELECT` の括弧内）での `FROM`・`JOIN` の直後と、FROM 句内の
 /// `,` の直後の識別子を集める。関数引数の括弧内の `FROM`（`EXTRACT(... FROM col)`）と `IS DISTINCT FROM` は
@@ -21234,6 +21303,12 @@ fn validate_view_body_for_storage(
     column_aliases: &[String],
     allow_lateral: bool,
 ) -> Result<(Vec<String>, String, bool), SqlSurfaceError> {
+    // 新しく作る本文は 2 関数を持てない。保存済みの本文を読む分類には置かない（下の `DISTINCT ON` と同じ理由）。
+    if body_calls_schema_fn(body_tokens) {
+        return Err(SqlSurfaceError::feature_not_supported(
+            "current_schema() is not supported in this context",
+        ));
+    }
     let kind = classify_view_body_opts(
         body_tokens,
         &StructuralOnlyLookup,
@@ -24607,7 +24682,7 @@ impl<'a> Parser<'a> {
                         ));
                     }
                     self.expect_ident_matching("ON")?;
-                    JoinCondition::On(parse_join_on_conditions(self)?)
+                    JoinCondition::On(parse_join_on_conditions(self, false)?)
                 }
             };
             steps.push(JoinStep { kind, condition });
@@ -25120,12 +25195,16 @@ fn parse_join_aggregate_item(p: &mut Parser<'_>) -> Result<JoinSelectItem, SqlSu
 /// `atom := '(' or_expr ')' | leaf`）で論理木として読む。結合キーか残余かの分類は束縛段の責務。
 /// 葉数の上限（[`MAX_JOIN_CONDITIONS`]）・括弧の深さ（[`MAX_WHERE_GROUP_DEPTH`]）は積む／再帰する
 /// **前**に検査する（超過は `54000`）。
-fn parse_join_on_conditions(p: &mut Parser<'_>) -> Result<JoinWhereExpr, SqlSurfaceError> {
+fn parse_join_on_conditions(
+    p: &mut Parser<'_>,
+    select_join: bool,
+) -> Result<JoinWhereExpr, SqlSurfaceError> {
     let cap = LeafCap {
         max: MAX_JOIN_CONDITIONS,
         msg: "too many JOIN ON conditions",
         dml_leaves: false,
         dml_ext: false,
+        schema_fn: select_join,
     };
     let mut leaves = 0usize;
     parse_join_where_or(p, 0, &mut leaves, &cap, false)
@@ -25171,6 +25250,7 @@ fn parse_join_where(p: &mut Parser<'_>) -> Result<JoinWhereExpr, SqlSurfaceError
         msg: "too many JOIN WHERE predicates",
         dml_leaves: false,
         dml_ext: false,
+        schema_fn: true,
     };
     parse_join_where_or(p, 0, &mut leaves, &cap, false)
 }
@@ -25185,6 +25265,7 @@ fn parse_join_where_dml(p: &mut Parser<'_>) -> Result<JoinWhereExpr, SqlSurfaceE
         msg: "too many JOIN WHERE predicates",
         dml_leaves: true,
         dml_ext: false,
+        schema_fn: false,
     };
     parse_join_where_or(p, 0, &mut leaves, &cap, false)
 }
@@ -25199,6 +25280,7 @@ fn parse_join_where_dml_from(p: &mut Parser<'_>) -> Result<JoinWhereExpr, SqlSur
         msg: "too many JOIN WHERE predicates",
         dml_leaves: true,
         dml_ext: true,
+        schema_fn: false,
     };
     parse_join_where_or(p, 0, &mut leaves, &cap, false)
 }
@@ -25212,6 +25294,8 @@ struct LeafCap {
     dml_leaves: bool,
     /// `UPDATE ... FROM`／`DELETE ... USING` 専用の文法（否定・`<>`・`IS TRUE` 系）を受理するか。
     dml_ext: bool,
+    /// `current_schema` 系を右辺に持つ葉（`SELECT` の JOIN 専用）を受理するか。
+    schema_fn: bool,
 }
 
 /// `negated` は直上に奇数個の `NOT` があること。真のとき `OR` は `AND` に、`AND` は `OR` に読み替える
@@ -25365,6 +25449,11 @@ fn parse_join_where_leaf_expr(
     if cap.dml_ext {
         return parse_join_where_leaf_ext(p, leaves, cap, negated);
     }
+    if cap.schema_fn {
+        if let Some(leaf) = parse_join_schema_fn_leaf(p)? {
+            return Ok(JoinWhereExpr::Leaf(leaf));
+        }
+    }
     if cap.dml_leaves
         && matches!(
             p.tokens.get(p.pos),
@@ -25396,6 +25485,84 @@ fn parse_join_where_leaf_expr(
         p,
         cap.dml_leaves,
     )?))
+}
+
+/// 右辺が `current_schema` 系の葉を読む。右辺の先頭が該当しなければ何も消費せず `None`。
+fn parse_join_schema_fn_leaf(
+    p: &mut Parser<'_>,
+) -> Result<Option<JoinWherePredicate>, SqlSurfaceError> {
+    let at = |n: usize| p.tokens.get(p.pos.saturating_add(n));
+    let word =
+        |n: usize, w: &str| matches!(at(n), Some(Token::Ident(x)) if x.eq_ignore_ascii_case(w));
+    let paren = |n: usize| matches!(at(n), Some(Token::Punct('(')));
+    // 裸の `true`・`false`・`null` はキーワードなので、同じ名前の列として読まない。
+    let is_col = match at(0) {
+        Some(Token::Ident(w)) => !["true", "false", "null"]
+            .iter()
+            .any(|k| w.eq_ignore_ascii_case(k)),
+        Some(Token::QuotedBoolWord(_) | Token::QualifiedIdent { .. }) => true,
+        _ => false,
+    };
+    let op = match at(1) {
+        Some(Token::Punct('=')) => BinOp::Eq,
+        Some(Token::Punct('<')) => BinOp::Lt,
+        Some(Token::Punct('>')) => BinOp::Gt,
+        Some(Token::Le) => BinOp::Le,
+        Some(Token::Ge) => BinOp::Ge,
+        _ => return Ok(None),
+    };
+    let any = (word(2, "ANY") || word(2, "SOME")) && paren(3) && word(4, "current_schemas");
+    let value = word(2, "current_schema") && paren(3);
+    let subscript = paren(2) && word(3, "current_schemas");
+    if !is_col || !(any || value || subscript) {
+        return Ok(None);
+    }
+    let column = p.parse_join_colref()?;
+    p.advance(); // 比較演算子
+    if any {
+        p.advance(); // ANY／SOME
+        p.expect_punct('(')?;
+    }
+    let rhs = p.parse_value_expr(1)?;
+    if any {
+        p.expect_punct(')')?;
+    }
+    let is_call = |e: &Expr, fname: &str| matches!(e, Expr::Call { name, .. } if name.eq_ignore_ascii_case(fname));
+    // 引数は定数だけ。葉は左辺の表へ押し下げるため、列名を含む引数は構文段で拒否する。
+    let is_constant_call = |e: &Expr| {
+        matches!(e, Expr::Call { name, args } if name.eq_ignore_ascii_case("current_schemas")
+        && args.iter().all(|a| match a {
+            Expr::Null => true,
+            Expr::Cast { expr, ty: crate::sql::cast::CastType::Bool } => {
+                matches!(**expr, Expr::String(_) | Expr::Null)
+            }
+            _ => false,
+        }))
+    };
+    let shape_ok = if any {
+        is_constant_call(&rhs)
+    } else if value {
+        is_call(&rhs, "current_schema")
+    } else {
+        matches!(
+            &rhs,
+            // 添字は数値リテラルだけ。葉は左辺の表へ押し下げるため、列名を含む式は
+            // もう一方の表や曖昧な列を黙って左辺の列として解決してしまう。
+            Expr::Subscript { base, subscript: ArraySubscript::Index(index) }
+                if is_constant_call(base) && matches!(**index, Expr::Number(_))
+        )
+    };
+    if !shape_ok {
+        return Err(SqlSurfaceError::unsupported(
+            "unsupported JOIN WHERE predicate shape",
+        ));
+    }
+    Ok(Some(JoinWherePredicate::SchemaFn {
+        column,
+        op,
+        any,
+        rhs: Box::new(rhs),
+    }))
 }
 
 /// 葉の個数（脱糖・否定の押し下げで増えた分を数える）。
@@ -25651,6 +25818,12 @@ fn negate_join_leaf(pred: JoinWherePredicate) -> Result<JoinWhereExpr, SqlSurfac
             })
         }
         JoinWherePredicate::Not(inner) => leaf(*inner),
+        // 否定の文法を持つ DML の WHERE はこの葉を生成しない（fail-closed）。
+        JoinWherePredicate::SchemaFn { .. } => {
+            return Err(SqlSurfaceError::unsupported(
+                "unsupported JOIN WHERE predicate shape",
+            ))
+        }
         declarative @ (JoinWherePredicate::Equality { .. }
         | JoinWherePredicate::Prefix { .. }
         | JoinWherePredicate::Compare { .. }
@@ -26149,7 +26322,7 @@ fn parse_join_syntax(
             JoinCondition::Using(parse_join_using_list(&mut p)?)
         } else {
             p.expect_ident_matching("ON")?;
-            JoinCondition::On(parse_join_on_conditions(&mut p)?)
+            JoinCondition::On(parse_join_on_conditions(&mut p, true)?)
         };
         steps.push(JoinStep { kind, condition });
     }
@@ -33585,6 +33758,7 @@ fn validate_select_statement(
                 distance_descending: shape.distance_descending,
                 distance_kind: shape.distance_kind,
                 limit_implicit: shape.limit_implicit,
+                calls_schema_fn: body_calls_schema_fn(tokens),
             }))
         }
         // Issue #454: `ORDER BY`・`USING PLAN` のいずれも伴わない
