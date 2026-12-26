@@ -541,6 +541,7 @@ pub(crate) fn split(
             having: None,
             limit: None,
             offset: None,
+            hidden_keys: Vec::new(),
         },
         positions,
         skip,

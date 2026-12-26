@@ -21,7 +21,7 @@ use crate::sql::aggregate::numeric_avg_result_scale;
 use crate::sql::allowlist::{
     aggregate_placeholder, aggregate_placeholder_index, is_aggregate_function_name, AggregateArg,
     AggregateFunc, AggregateItem, ConstSelectCondition, ConstSelectHaving, ConstSelectItem,
-    SqlSurfaceError, ValidatedConstSelect,
+    ConstSelectKey, SqlSurfaceError, ValidatedConstSelect,
 };
 use crate::sql::exec::{scalar_cell_for, Cell, ColumnMeta, QueryResult, ResultRow};
 use crate::sql::routine_fold::{FoldMode, Folder, Position, RoutineInvoker, SequenceInvoker};
@@ -81,10 +81,19 @@ pub struct BoundConstSelect {
     items: Vec<BoundConstItem>,
     where_clause: Option<BoundCondition>,
     having: Option<BoundHaving>,
+    /// 出力しない式キー（評価してエラーだけを伝える）。
+    hidden: Vec<BoundKey>,
     limit: Option<i64>,
     offset: Option<i64>,
     /// 集計問い合わせか（集計項目を 1 つでも含む、または `HAVING` がある）。`GROUP BY` なしの集計文は入力 0 行でも 1 行を出す。
     has_aggregate: bool,
+}
+
+/// 束縛済みの出力しない式キー。`expr` 中の列参照 `index` は `aggregates` の添字。
+#[derive(Debug, Clone)]
+struct BoundKey {
+    expr: BoundExpr,
+    aggregates: Vec<(AggregateFunc, BoundAggArg, Option<ColumnType>)>,
 }
 
 /// 束縛済みの `WHERE` 条件。リテラルは束縛時に確定し、式は実行時に評価する。
@@ -113,6 +122,48 @@ impl BoundConstSelect {
 /// 増えたらコンパイルエラーで検査漏れに気付けるようにする）。
 pub(crate) fn reject_non_constant(expr: &Expr) -> Result<(), SqlSurfaceError> {
     reject_non_constant_with(expr, false)
+}
+
+/// 式キーと、その集計引数の列参照を `42703` にする（評価前の静的検査）。
+pub(crate) fn check_key_columns(key: &ConstSelectKey) -> Result<(), SqlSurfaceError> {
+    reject_non_constant_with(&key.expr, true)?;
+    key.aggregates.iter().try_for_each(|agg| match &agg.arg {
+        AggregateArg::Star => Ok(()),
+        AggregateArg::Expr(e) => reject_non_constant(e),
+    })
+}
+
+/// 式キーのルーチン呼び出し・採番は、何も起動する前に固定の `0A000` で拒否する。
+fn reject_calls_in_keys(
+    validated: &ValidatedConstSelect,
+    registry: &UdfRegistry,
+) -> Result<(), SqlSurfaceError> {
+    let mut f = Folder::new(registry, FoldMode::Detect);
+    for key in &validated.hidden_keys {
+        // `Detect` は式木を変えず、拒否もしない。
+        let _ = f.fold(&key.expr, Position::Always);
+        for agg in &key.aggregates {
+            if let AggregateArg::Expr(e) = &agg.arg {
+                let _ = f.fold(e, Position::Always);
+            }
+        }
+    }
+    if f.found() || f.found_sequence() {
+        return Err(SqlSurfaceError::feature_not_supported(
+            "function calls with side effects are not supported in DISTINCT ON or ORDER BY keys",
+        ));
+    }
+    Ok(())
+}
+
+/// 集計を持つか（投影・`HAVING`・式キー）。
+fn has_aggregates(validated: &ValidatedConstSelect) -> bool {
+    validated.having().is_some()
+        || validated.items().iter().any(|i| i.aggregate().is_some())
+        || validated
+            .hidden_keys
+            .iter()
+            .any(|k| !k.aggregates.is_empty())
 }
 
 /// [`reject_non_constant`] の本体。`allow_placeholders` は `HAVING` 条件用で、構文段が生成した
@@ -323,7 +374,15 @@ fn uses_leaf(validated: &ValidatedConstSelect, hit: &dyn Fn(&Expr) -> bool) -> b
         ConstSelectCondition::Expr(e) => expr_any(e, hit),
         ConstSelectCondition::Bool(_) | ConstSelectCondition::Null => false,
     };
+    let key_uses = validated.hidden_keys.iter().any(|k| {
+        expr_any(&k.expr, hit)
+            || k.aggregates.iter().any(|a| match &a.arg {
+                AggregateArg::Star => false,
+                AggregateArg::Expr(e) => expr_any(e, hit),
+            })
+    });
     item_uses
+        || key_uses
         || validated.where_clause().is_some_and(cond_uses)
         || validated.having().is_some_and(|h| {
             cond_uses(h.condition())
@@ -559,6 +618,53 @@ fn bind_aggregate_item(
     })
 }
 
+type BoundAggregates = Vec<(AggregateFunc, BoundAggArg, Option<ColumnType>)>;
+
+/// 内部名で参照する集計を束縛し、その合成列を返す。`numeric` 結果は束縛器が名前入りの `22000` で
+/// 拒否する前に、固定文言の `42601` で拒否する（内部名をエラーに出さない・fail-closed）。
+fn bind_placeholder_aggregates(
+    calls: &[AggregateItem],
+    registry: &UdfRegistry,
+    budget: &mut usize,
+) -> Result<(BoundAggregates, Vec<ColumnDef>), SqlSurfaceError> {
+    let mut aggregates = Vec::with_capacity(calls.len());
+    let mut columns = Vec::with_capacity(calls.len());
+    for (j, agg) in calls.iter().enumerate() {
+        let (arg, result) = bind_aggregate_call(agg, registry, budget)?;
+        if matches!(result, ColumnType::Numeric { .. }) {
+            return Err(SqlSurfaceError::unsupported(
+                "numeric aggregate results are not supported in HAVING without FROM",
+            ));
+        }
+        columns.push(ColumnDef::new(
+            aggregate_placeholder(j),
+            result.clone(),
+            true,
+        ));
+        aggregates.push((agg.func, arg, Some(result)));
+    }
+    Ok((aggregates, columns))
+}
+
+fn bind_key(
+    key: &ConstSelectKey,
+    registry: &UdfRegistry,
+    budget: &mut usize,
+) -> Result<BoundKey, SqlSurfaceError> {
+    check_key_columns(key)?;
+    if key.aggregates.is_empty() {
+        let (expr, _, _) = bind_const_projection_expr(&key.expr, registry, budget)?;
+        return Ok(BoundKey {
+            expr,
+            aggregates: Vec::new(),
+        });
+    }
+    let (aggregates, columns) = bind_placeholder_aggregates(&key.aggregates, registry, budget)?;
+    let schema = TableSchema::new("__const_key", columns);
+    let (expr, _, _) = bind_projection_expr(&key.expr, &schema, registry, budget)?;
+    Ok(BoundKey { expr, aggregates })
+}
+
 /// `HAVING` を束縛する（Issue #2331）。禁止検査 → 集計の束縛 → 合成スキーマでの条件の
 /// 型付けの順。`numeric` 結果の集計は束縛器が名前入りの `22000` で拒否する前に、固定文言の
 /// `42601` で拒否する（内部名をエラーに出さない・fail-closed）。
@@ -577,22 +683,7 @@ fn bind_having(
             AggregateArg::Star => Ok(()),
             AggregateArg::Expr(e) => reject_non_constant(e),
         })?;
-    let mut aggregates = Vec::with_capacity(having.aggregates().len());
-    let mut columns = Vec::with_capacity(having.aggregates().len());
-    for (j, agg) in having.aggregates().iter().enumerate() {
-        let (arg, result) = bind_aggregate_call(agg, registry, budget)?;
-        if matches!(result, ColumnType::Numeric { .. }) {
-            return Err(SqlSurfaceError::unsupported(
-                "numeric aggregate results are not supported in HAVING without FROM",
-            ));
-        }
-        columns.push(ColumnDef::new(
-            aggregate_placeholder(j),
-            result.clone(),
-            true,
-        ));
-        aggregates.push((agg.func, arg, Some(result)));
-    }
+    let (aggregates, columns) = bind_placeholder_aggregates(having.aggregates(), registry, budget)?;
     let cond = match having.condition() {
         ConstSelectCondition::Bool(b) => BoundCondition::Const(Some(*b)),
         ConstSelectCondition::Null => BoundCondition::Const(None),
@@ -691,6 +782,7 @@ fn bind_inner(
     registry: &UdfRegistry,
     replaced: Option<&Replaced>,
 ) -> Result<BoundConstSelect, SqlSurfaceError> {
+    reject_calls_in_keys(validated, registry)?;
     validated
         .items()
         .iter()
@@ -764,14 +856,19 @@ fn bind_inner(
         None => None,
         Some(h) => Some(bind_having(h, registry, &mut budget)?),
     };
+    let hidden = validated
+        .hidden_keys
+        .iter()
+        .map(|k| bind_key(k, registry, &mut budget))
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(BoundConstSelect {
         items,
         where_clause,
         having,
+        hidden,
         limit: validated.limit(),
         offset: validated.offset(),
-        has_aggregate: validated.having().is_some()
-            || validated.items().iter().any(|i| i.aggregate().is_some()),
+        has_aggregate: has_aggregates(validated),
     })
 }
 
@@ -805,15 +902,21 @@ fn eval_const_aggregate(
     single_row_aggregate(func, arg_ty, v)
 }
 
+fn eval_aggregates(
+    aggregates: &[(AggregateFunc, BoundAggArg, Option<ColumnType>)],
+    passes: bool,
+) -> Result<Vec<Cell>, SqlSurfaceError> {
+    aggregates
+        .iter()
+        .map(|(func, arg, _)| eval_const_aggregate(*func, arg, passes))
+        .collect()
+}
+
 /// `HAVING` を評価する（Issue #2331）。集計は `WHERE` の結果に関わらず評価し（エラー有無を
 /// フィルタに左右させない）、条件が偽・`NULL` なら不通過。真偽型以外は束縛段で除外済みの
 /// ため到達不能だが、panic せず fail-closed に倒す。
 fn having_passes(h: &BoundHaving, passes: bool) -> Result<bool, SqlSurfaceError> {
-    let cells = h
-        .aggregates
-        .iter()
-        .map(|(func, arg, _)| eval_const_aggregate(*func, arg, passes))
-        .collect::<Result<Vec<_>, _>>()?;
+    let cells = eval_aggregates(&h.aggregates, passes)?;
     match &h.cond {
         BoundCondition::Const(v) => Ok(v.unwrap_or(false)),
         BoundCondition::Expr(expr) => {
@@ -867,6 +970,14 @@ pub fn execute(bound: &BoundConstSelect) -> Result<QueryResult, SqlSurfaceError>
                 cells.push(eval_const_aggregate(*func, arg, passes)?);
             }
         }
+    }
+    for key in &bound.hidden {
+        let cells = eval_aggregates(&key.aggregates, passes)?;
+        let scalars = cells
+            .iter()
+            .map(crate::sql::group_by::cell_to_scalar_ref)
+            .collect::<Result<Vec<_>, _>>()?;
+        eval_with_scalars(&key.expr, 0, &[], &scalars)?;
     }
     let having_passes = match &bound.having {
         None => true,
@@ -969,8 +1080,7 @@ fn reject_unsupported_routine_context(
     validated: &ValidatedConstSelect,
     registry: &UdfRegistry,
 ) -> Result<(), SqlSurfaceError> {
-    let has_aggregate =
-        validated.having().is_some() || validated.items().iter().any(|i| i.aggregate().is_some());
+    let has_aggregate = has_aggregates(validated);
     let has_limit = validated.limit().is_some() || validated.offset().is_some();
     let (routine, sequence, _) = detect_calls(validated, registry);
     if (has_aggregate && (routine || sequence)) || (has_limit && routine) {
@@ -999,6 +1109,7 @@ fn fold_and_bind_with(
     mut mode: FoldMode<'_>,
     preflighted: bool,
 ) -> Result<BoundConstSelect, SqlSurfaceError> {
+    reject_calls_in_keys(validated, registry)?;
     reject_unsupported_routine_context(validated, registry)?;
     // 列参照・集計の禁止検査は畳み込み（評価）より前に済ませる（引数の列参照を評価前に `42703` にする）。
     validated

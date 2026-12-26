@@ -589,7 +589,6 @@ fn join_distinct_on_is_deterministic_without_full_order() {
 }
 
 /// FROM なしの文: 0 行か 1 行で、重複排除は恒等。
-// tracked: #4586
 #[test]
 fn from_less_distinct_on_returns_the_single_row() {
     let (core, _g) = build("sql25-don-ctx-fromless", &ROWS, None);
@@ -666,18 +665,23 @@ fn from_less_distinct_on_returns_the_single_row() {
         rows("SELECT DISTINCT ON (n) count(*) AS n, count(*) AS n"),
         1
     );
-    // 定数枝の式キーは 0A000、集計項目は 42601（PG17 は受理する差。#4586）。
-    for (sql, code) in [
-        (
-            "SELECT DISTINCT ON (1 + 1) 'z' UNION SELECT grp FROM dv",
-            "0A000",
-        ),
-        (
-            "SELECT DISTINCT ON (1) count(*) UNION SELECT id FROM dv",
-            "42601",
-        ),
+    // 定数枝の式キー・集計項目・`WHERE`／`HAVING`（PG17 と一致）。
+    let base = rows("SELECT grp FROM dv");
+    for (head, extra) in [
+        ("SELECT DISTINCT ON (1 + 1) 'z'", 1),
+        ("SELECT DISTINCT ON (1) count(*)", 1),
+        ("SELECT DISTINCT ON (1) count(*) HAVING count(*) > 5", 0),
+        ("SELECT DISTINCT ON (1) 'z' WHERE false", 0),
     ] {
-        assert_eq!(err_of(&core, &ctx, sql).0, code, "{sql}");
+        // 集計の枝の相手は同じ型の 1 行にする。
+        let others = if head.contains("count") { 1 } else { base };
+        let tail = if head.contains("count") {
+            "SELECT count(*) FROM dv"
+        } else {
+            "SELECT grp FROM dv"
+        };
+        let sql = format!("{head} UNION ALL {tail}");
+        assert_eq!(rows(&sql), others + extra, "{sql}");
     }
 }
 
@@ -1060,6 +1064,7 @@ fn other_entries_stay_rejected() {
         format!("{C_NONE} UNION ALL SELECT grp, id, owner FROM dv"),
         format!("SELECT DISTINCT ON (a.grp) a.grp, a.id, a.owner {J_BASE} ORDER BY a.grp"),
         "SELECT DISTINCT ON (1) 1, 'a'".to_string(),
+        "SELECT DISTINCT ON (1 + 1) 1 ORDER BY 1 + 1".to_string(),
         "WITH c AS (SELECT grp, id FROM dv) SELECT DISTINCT ON (grp) grp, id FROM c".to_string(),
         "WITH c AS (SELECT id FROM dv) SELECT DISTINCT ON (a.grp) a.grp, a.id FROM dv a JOIN c ON a.id = c.id"
             .to_string(),
@@ -2024,5 +2029,63 @@ fn join_group_by_distinct_on_cap_and_rejections() {
         if let Some(code) = code {
             assert_eq!(err.wire_code(), code, "{sql}: {err}");
         }
+    }
+}
+
+/// FROM なしの `ORDER BY` と式キー。期待値は PostgreSQL 17 と同じ。
+#[test]
+fn from_less_distinct_on_order_by_and_expression_keys() {
+    let (core, _g) = build("sql25-don-ctx-fromless-keys", &ROWS, None);
+    let ctx = ctx_for("tenant-a", false);
+    for (sql, want) in [
+        ("SELECT DISTINCT ON (1) 1 ORDER BY 1", 1),
+        ("SELECT DISTINCT ON (1 + 1) 1 ORDER BY 1 + 1, 1", 1),
+        (
+            "SELECT DISTINCT ON (x) 1 AS x ORDER BY x DESC NULLS LAST",
+            1,
+        ),
+        ("SELECT DISTINCT ON ((1)) 1 ORDER BY 1", 1),
+        ("SELECT DISTINCT ON (count(*)) count(*)", 1),
+        (
+            "SELECT DISTINCT ON (count(*) + 1) 1 ORDER BY count(*) + 1",
+            1,
+        ),
+        ("SELECT DISTINCT ON (count(*)) 1 WHERE false", 1),
+        ("SELECT DISTINCT ON (1 + 1) 1 WHERE false", 0),
+        ("SELECT DISTINCT ON (1) 1 ORDER BY 1 LIMIT 0", 0),
+    ] {
+        let result = core
+            .execute_sql(&ctx, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {} {e}", e.wire_code()));
+        assert_eq!(result.rows.len(), want, "{sql}");
+        assert_eq!(result.columns.len(), 1, "{sql}");
+    }
+    for (sql, code) in [
+        ("SELECT DISTINCT ON (1 + 1) 1 ORDER BY 1", "42P10"),
+        ("SELECT DISTINCT ON (x + 1) 1 AS x", "42703"),
+        ("SELECT DISTINCT ON (x + 1) 1 AS x ORDER BY 1", "42703"),
+        ("SELECT DISTINCT ON (1) 1 ORDER BY nope", "42703"),
+        ("SELECT DISTINCT ON (1) 1 ORDER BY 2", "42P10"),
+        ("SELECT DISTINCT ON (1 / 0) 1", "22012"),
+        ("SELECT DISTINCT ON (1 / 0) 1 WHERE false", "22012"),
+        ("SELECT DISTINCT ON (1) 1 ORDER BY 1, 1 / 0", "22012"),
+        ("SELECT DISTINCT ON ('a') 1", "42601"),
+        ("SELECT DISTINCT ON (NULL) 1", "42601"),
+        ("SELECT DISTINCT ON (1.5) 1", "42601"),
+        ("SELECT DISTINCT ON (-1) 1", "42P10"),
+        ("SELECT DISTINCT ON ((5)) 1", "42P10"),
+        ("SELECT DISTINCT ON (nextval('s')) 1", "0A000"),
+        ("SELECT DISTINCT ON (1) 1 ORDER BY 1, nextval('s')", "0A000"),
+        (
+            "SELECT DISTINCT ON (set_config('a.b', '1', false)) 1",
+            "42601",
+        ),
+        (
+            "SELECT DISTINCT ON (1) 1 ORDER BY 1, 2+1, 2+2, 2+3, 2+4, 2+5, 2+6, 2+7, 2+8",
+            "54000",
+        ),
+        ("SELECT 1 ORDER BY 1", "42601"),
+    ] {
+        assert_eq!(err_of(&core, &ctx, sql).0, code, "{sql}");
     }
 }
