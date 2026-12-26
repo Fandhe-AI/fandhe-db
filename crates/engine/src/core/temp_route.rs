@@ -2473,6 +2473,43 @@ impl EngineCore {
         Ok(outcome)
     }
 
+    /// 採番つき走査が参照する一時表のスキーマ（開いた一時 Tx の上で読む）。
+    pub(super) fn temp_scan_schema(
+        txn: &SessionTransaction<'_>,
+        store: &TempRowStore,
+        table_name: &str,
+    ) -> Result<crate::catalog::TableSchema, SqlSurfaceError> {
+        let gated = txn.temp_write_txn().ok_or_else(internal)?;
+        store
+            .core()?
+            .describe_table_schema(None, Some(gated), table_name)
+    }
+
+    /// 採番項目を除いた一時表の走査を一時コアで実行する。`current_schema` 系は永続側（`self`）の
+    /// Tx の値で解決する。一時表の読み取りは読み取り集合へ記録しない。
+    pub(super) fn scan_temp_for_sequences<'e>(
+        &'e self,
+        ctx: &PolicyContext,
+        session: &mut SessionState,
+        txn: &SessionTransaction<'e>,
+        store: &TempRowStore,
+        scan: crate::sql::allowlist::ValidatedScan,
+    ) -> Result<crate::sql::exec::QueryResult, SqlSurfaceError> {
+        let _read_set_suspend = crate::sql::read_set::SuspendGuard::enter();
+        let core = store.core()?;
+        let gated = txn.temp_write_txn().ok_or_else(internal)?;
+        let statement = Statement::Scan(scan);
+        let parsed = ParsedSql::Statement(statement.clone());
+        let writer = Self::schema_fn_writer(txn)?;
+        let outcome = self.run_with_schema_fn(ctx, session, writer, &statement, |s| {
+            core.temp_dispatch(ctx, s, gated, &parsed)
+        })?;
+        match outcome {
+            crate::sql::SqlOutcome::Query(result) => Ok(result),
+            _ => Err(internal()),
+        }
+    }
+
     /// Describe（結果列メタデータの導出）。一時コアの導出本体へ委譲する。
     pub(super) fn describe_temp_routed(
         &self,

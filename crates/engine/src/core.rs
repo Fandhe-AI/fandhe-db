@@ -14443,7 +14443,7 @@ impl EngineCore {
             ParsedSql::Statement(Statement::Scan(validated))
                 if crate::sql::sequence_scan::scan_calls_sequence(validated, session.udfs()) =>
             {
-                self.execute_scan_with_sequences(ctx, session, txn, validated)
+                self.execute_scan_with_sequences(ctx, session, txn, validated, None)
             }
             // 検索・集計・広域取得・`EXPLAIN`・JOIN・評価後射影形ビュー・集合演算はすべて
             // 同じ読み取り経路へ入る（Issue #1179・#1192・#1353）。dirty テーブルの有無・
