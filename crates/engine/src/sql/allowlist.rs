@@ -20057,12 +20057,6 @@ pub(crate) fn classify_view_body_opts(
     check: ViewBodyCheck,
     allow_lateral: bool,
 ) -> Result<ViewBodyKind, SqlSurfaceError> {
-    // 本文は参照時の SELECT の中で束縛されるため、値の解決が開いた文脈へ持ち込まれないよう先に拒否する。
-    if body_calls_schema_fn(tokens) {
-        return Err(SqlSurfaceError::feature_not_supported(
-            "current_schema() is not supported in this context",
-        ));
-    }
     if let Ok(simple) = parse_view_body(tokens) {
         return Ok(ViewBodyKind::Simple(simple));
     }
@@ -21309,6 +21303,12 @@ fn validate_view_body_for_storage(
     column_aliases: &[String],
     allow_lateral: bool,
 ) -> Result<(Vec<String>, String, bool), SqlSurfaceError> {
+    // 新しく作る本文は 2 関数を持てない。保存済みの本文を読む分類には置かない（下の `DISTINCT ON` と同じ理由）。
+    if body_calls_schema_fn(body_tokens) {
+        return Err(SqlSurfaceError::feature_not_supported(
+            "current_schema() is not supported in this context",
+        ));
+    }
     let kind = classify_view_body_opts(
         body_tokens,
         &StructuralOnlyLookup,
