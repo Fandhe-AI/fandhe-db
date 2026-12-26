@@ -138,6 +138,15 @@ fn reject_calls_in_keys(
     validated: &ValidatedConstSelect,
     registry: &UdfRegistry,
 ) -> Result<(), SqlSurfaceError> {
+    // `set_config` は専用形でだけ適用する。式キーを持つ文は専用形から外れるので、ここで固定拒否する。
+    let calls_set_config = validated.items().iter().any(
+        |i| matches!(i.expr(), Expr::Call { name, .. } if name.eq_ignore_ascii_case("set_config")),
+    );
+    if calls_set_config && !validated.hidden_keys.is_empty() {
+        return Err(SqlSurfaceError::feature_not_supported(
+            "set_config is not supported with DISTINCT ON or ORDER BY expression keys",
+        ));
+    }
     let mut f = Folder::new(registry, FoldMode::Detect);
     for key in &validated.hidden_keys {
         // `Detect` は式木を変えず、拒否もしない。
@@ -633,7 +642,7 @@ fn bind_placeholder_aggregates(
         let (arg, result) = bind_aggregate_call(agg, registry, budget)?;
         if matches!(result, ColumnType::Numeric { .. }) {
             return Err(SqlSurfaceError::unsupported(
-                "numeric aggregate results are not supported in HAVING without FROM",
+                "numeric aggregate results are not supported in a SELECT without FROM",
             ));
         }
         columns.push(ColumnDef::new(

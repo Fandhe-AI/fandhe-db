@@ -2092,6 +2092,12 @@ fn from_less_distinct_on_order_by_and_expression_keys() {
     ] {
         assert_eq!(err_of(&core, &ctx, sql).0, code, "{sql}");
     }
+    let (code, message) = err_of(&core, &ctx, "SELECT DISTINCT ON (avg(1) + 1) 1");
+    assert_eq!(code, "42601");
+    assert!(
+        message.contains("numeric aggregate results are not supported in a SELECT without FROM"),
+        "{message}"
+    );
 }
 
 /// `WITH` 主クエリの式項目を指す序数キーと、先頭不一致より先に出る未知列（`42703`）。
