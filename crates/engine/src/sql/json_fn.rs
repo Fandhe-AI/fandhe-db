@@ -359,6 +359,8 @@ fn float_json(text: String, finite: bool) -> String {
 fn value_plain_text(kind: &JsonArgKind, v: &ExprValue<'_>) -> Result<String, SqlSurfaceError> {
     match (kind, v) {
         (JsonArgKind::Text, ExprValue::Text(t)) => Ok(t.to_string()),
+        // 整数の運び手は十進のまま書く。
+        (_, ExprValue::Numeric(d)) if d.scale() == 0 => Ok(d.to_string()),
         (JsonArgKind::Int, ExprValue::Scalar(x)) => int_text(*x),
         (JsonArgKind::Float4, ExprValue::Scalar(x)) => {
             Ok(crate::scalar_float::format_real(*x as f32))
@@ -395,6 +397,7 @@ fn value_to_json(
         return push_checked(out, "null");
     }
     match (kind, v) {
+        (_, ExprValue::Numeric(d)) if d.scale() == 0 => push_checked(out, &d.to_string()),
         (JsonArgKind::Json, ExprValue::JsonText(t)) => push_checked(out, t),
         (JsonArgKind::Jsonb, ExprValue::Json(t)) => push_checked(out, t),
         (JsonArgKind::Text, ExprValue::Text(t)) => {

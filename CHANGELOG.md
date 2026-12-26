@@ -9,6 +9,8 @@
 
 ### Changed
 
+- `setval` の式に 2^53 を超える整数を渡す形が内部エラーにならず、値か定義済みの SQLSTATE を返すようにした。`abs` などの整数の式の `oid`・`reg*` への変換も内部エラーにしない（Issue #4599・SQL-80・TABLE-24 ポインタ。範囲と PG17 との差は [sequence-namespace-and-ledger.md](docs/design/sequence-namespace-and-ledger.md)「Issue #4599 実装記録」）。公開 API の変更はない。
+  BREAKING CHANGE: `setval` の引数で `9223372036854775808` を被演算子にする整数演算は、字面の `0 - 9223372036854775808` を除き `22003`。型が合わない `setval` の引数は、評価時のエラーより先に `42883`。`INSERT`・`DEFAULT` で、評価されない引数に 2^53 超を含む整数の式は、整数除算になる。
 - CTE・派生表・JOIN の評価済みの行に対する述語・集計が `XX000` になる不具合を直した（Issue #4598・SQL-62 ポインタ。範囲は [cte.md](docs/design/cte.md)「Issue #4598 追記」）。
   BREAKING CHANGE: `HALFVEC`・`INT8VEC`・`SPARSEVEC` などセルから写せない型の列の評価は、実行前に `0A000` になる（値がすべて NULL で成功していた文も含む）。
 - `current_schema()`・`current_schemas()` を表を読む `SELECT`（選択リスト・`WHERE`・`JOIN` の条件）で受理した（Issue #4530・TABLE-27 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P6 の実装（#4530）」）。公開 API の変更はない。`current_schemas` の引数の引用付き `"true"`・`"false"`・`"null"` は、定数ではなく列参照として `0A000` にする（FROM の無い `SELECT` も同じ。従来は定数として値を返した）。

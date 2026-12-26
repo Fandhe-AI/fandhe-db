@@ -4747,3 +4747,11 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 変更: `sql/join/{values,dml,aggregate}.rs`・`sql/view_buffered.rs`・`sql/{aggregate,aggregate_input,variance}.rs`・`catalog.rs`。
 - テスト: `sql_t40_up/sql4598_buffered_aggregate_types.rs`・`wire_sql/wire_cte.rs`。
 - 記録先: `cte.md`「Issue #4598 追記」。
+
+## Issue #4599: `setval` の式に大きい整数を渡す形の内部エラー（SQL-80・TABLE-24 ポインタ）
+
+- 依存の追加・更新・`unsafe`・CI 構成の変更なし。公開 API の変更なし。
+- 変更: engine の `sql/{udf_call,sequence_fn,cast_value,json_fn}.rs`。
+- **挙動の変更**: `XX000` だった形が値か定義済みの SQLSTATE を返す（詳細は記録先）。
+- テスト: `table24_sequence_setval.rs`・`sql::const_expr` の単体テスト。PG17 照合: `scripts/pg17_compare/setval_expr/`。
+- 記録先: `sequence-namespace-and-ledger.md`「Issue #4599 実装記録」。

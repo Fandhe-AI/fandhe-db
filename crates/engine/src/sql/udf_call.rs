@@ -4970,7 +4970,8 @@ pub(super) struct BindEnv<'a> {
     /// 定数式の畳み込みの整数モード（Issue #2881・SQL-45 ポインタ）。`true` のとき、2^53 を超える
     /// 整数（|v| <= 2^63）を scale 0 の `Numeric` の運び手で束縛し、整数どうしの `+ - * /` と比較を
     /// [`BuiltinFn::ExactIntArith`]／[`BuiltinFn::ExactIntCompare`] で丸めなく評価する。
-    /// `sql::const_expr` の畳み込み（`bind_const_expr_mode` の `numeric = false`）だけが立て、
+    /// `bind_const_expr_mode`／`bind_const_expr_array_top_mode` の `numeric = false`
+    /// （`sql::const_expr` の畳み込みと `sql::sequence_fn` の `setval` の引数）だけが立て、
     /// 投影・`WHERE`・`CHECK`・UDF 本体・`FROM` なし SELECT の束縛経路は `false` のまま不変。
     exact_int: bool,
 }
@@ -5948,7 +5949,7 @@ fn bind_projection_expr_inner(
         exact_int: false,
     };
     let (bound, ty) = bind_expr_any(expr, &mut env, node_budget)?;
-    let col = expr_result_column_type(expr, &bound, ty, Some(schema), registry);
+    let col = expr_result_column_type(expr, &bound, ty, Some(schema), registry, false);
     Ok((bound, ty, col))
 }
 
@@ -6033,7 +6034,7 @@ pub(crate) fn bind_array_assignment_source(
         exact_int: false,
     };
     let (bound, ty) = crate::sql::cast::bind_operand(expr, &mut env, node_budget)?;
-    let col = expr_result_column_type(expr, &bound, ty, Some(schema), registry);
+    let col = expr_result_column_type(expr, &bound, ty, Some(schema), registry, false);
     Ok((bound, ty, col))
 }
 
@@ -6101,6 +6102,7 @@ pub(crate) fn expr_result_column_type(
     ty: ExprType,
     schema: Option<&TableSchema>,
     registry: &UdfRegistry,
+    exact_int: bool,
 ) -> Option<ColumnType> {
     // RETURNS 付き UDF の呼び出しは宣言された戻り値型（Issue #1916）。
     if let Some(col) = udf_return_column_type(expr, registry) {
@@ -6170,12 +6172,12 @@ pub(crate) fn expr_result_column_type(
             Expr::Case { .. } | Expr::Coalesce(_) | Expr::NullIf(..) | Expr::Call { .. }
         )
     {
-        if let ProjKind::Num(kind) = projection_kind(expr, bound, schema) {
+        if let ProjKind::Num(kind) = proj_kind_in_mode(expr, bound, schema, exact_int) {
             return Some(kind_column(kind));
         }
     }
     if let Expr::Number(raw) = expr {
-        if let Some((_, kind)) = classify_projection_integer_literal(raw) {
+        if let Some(kind) = literal_kind(raw, exact_int) {
             return Some(match kind {
                 NumericKind::Int8 => ColumnType::BigInt,
                 _ => ColumnType::Integer,
@@ -6246,7 +6248,7 @@ pub(crate) fn bind_const_projection_expr(
         exact_int: false,
     };
     let (bound, ty) = bind_expr_any(expr, &mut env, node_budget)?;
-    let col = expr_result_column_type(expr, &bound, ty, None, registry);
+    let col = expr_result_column_type(expr, &bound, ty, None, registry, false);
     Ok((bound, ty, col))
 }
 
@@ -6337,8 +6339,17 @@ pub(crate) fn classify_exact_int_literal(raw: &str) -> Option<(i128, NumericKind
 /// 整数モードで葉として許す整数の大きさの上限（2^63）。
 const EXACT_INT_LEAF_MAX: u64 = 1 << 63;
 
+/// `i64::MIN` を作る字面 `0 - 9223372036854775808` かどうか。
+/// 値ではなく構文で判定する。
+pub(crate) fn is_int_min_desugar(op: BinOp, lhs: &Expr, rhs: &Expr) -> bool {
+    op == BinOp::Sub
+        && matches!(lhs, Expr::Number(l) if l == "0")
+        && matches!(rhs, Expr::Number(r) if r == "9223372036854775808")
+}
+
 /// 整数モードの整数値を束縛式にする。|v| <= 2^53 は従来どおり `Number`、超える値は scale 0 の
-/// `Numeric`（運び手。整数算術・整数比較・畳み込み結果だけが受け取る）。
+/// `Numeric`（運び手。整数算術・比較・`abs`・`NULLIF`・json 型への変換・畳み込み結果が受け取り、
+/// 倍精度だけを扱う位置では `22003`）。
 fn exact_int_bound(v: i128) -> Result<BoundExpr, SqlSurfaceError> {
     if v.unsigned_abs() <= TYPED_INT_EXACT_MAX as u128 {
         return Ok(BoundExpr::Number(v as f64));
@@ -6404,7 +6415,7 @@ fn bind_const_expr_inner(
     } else {
         bind_expr_in(expr, &mut env, node_budget)?
     };
-    let col = expr_result_column_type(expr, &bound, ty, None, registry);
+    let col = expr_result_column_type(expr, &bound, ty, None, registry, exact_int);
     Ok((bound, ty, col))
 }
 
@@ -6437,7 +6448,7 @@ pub(crate) fn bind_const_expr_array_top_mode(
     if ty != ExprType::Array && !(numeric && ty == ExprType::Numeric) {
         reject_json_operand(ty)?;
     }
-    let col = expr_result_column_type(expr, &bound, ty, None, registry);
+    let col = expr_result_column_type(expr, &bound, ty, None, registry, exact_int);
     Ok((bound, ty, col))
 }
 
@@ -7863,6 +7874,13 @@ fn bind_expr_any_inner(
                             kind,
                             NumericKind::Int2 | NumericKind::Int4 | NumericKind::Int8
                         );
+                    // `0 - 9223372036854775808` の字面だけは `i64::MIN - 0` として束縛する。
+                    // 評価側は +2^63 の被演算子を常に拒否するため、値が同じ他の形は通らない。
+                    let args = if exact && is_int_min_desugar(*op, lhs, rhs) {
+                        vec![exact_int_bound(i128::from(i64::MIN))?, l]
+                    } else {
+                        vec![l, r]
+                    };
                     return Ok((
                         BoundExpr::Builtin {
                             f: if exact {
@@ -7870,7 +7888,7 @@ fn bind_expr_any_inner(
                             } else {
                                 BuiltinFn::TypedArith(*op, kind)
                             },
-                            args: vec![l, r],
+                            args,
                         },
                         ExprType::Scalar,
                     ));
@@ -9140,56 +9158,18 @@ pub(super) fn numeric_kind(
     bound: &BoundExpr,
     env: &BindEnv<'_>,
 ) -> Option<NumericKind> {
-    // Issue #2881: 整数モードの整数リテラルは 2^53 を超えても整数種別（倍精度へ落とさない）。
-    let kind = if env.exact_int {
-        exact_mode_kind(expr, bound, env.schema)
-    } else {
-        projection_kind(expr, bound, env.schema)
-    };
-    match kind {
+    match proj_kind_in_mode(expr, bound, env.schema, env.exact_int) {
         ProjKind::Num(k) => Some(k),
         ProjKind::Null | ProjKind::Other => None,
     }
 }
 
-/// 整数モード（[`BindEnv::exact_int`]）の数値種別。整数リテラルは 2^53 を超えても整数種別とし、
-/// `CASE`／`COALESCE` の分岐へも同じ分類を伝播する（投影経路の [`projection_kind`] は
-/// 2^53 超を倍精度へ落とすため、分岐内のリテラルが `Other` になるのを防ぐ。Issue #2881）。
-/// それ以外の形は [`projection_kind`] に委ねる。
-fn exact_mode_kind(expr: &Expr, bound: &BoundExpr, schema: Option<&TableSchema>) -> ProjKind {
-    match (expr, bound) {
-        (Expr::Number(raw), _) => match classify_exact_int_literal(raw) {
-            Some((_, k)) => ProjKind::Num(k),
-            None => ProjKind::Other,
-        },
-        (
-            Expr::Case {
-                whens, else_result, ..
-            },
-            BoundExpr::Case {
-                whens: bound_whens,
-                else_result: bound_else,
-            },
-        ) if whens.len() == bound_whens.len() => {
-            let mut acc = ProjKind::Null;
-            for ((_, r), (_, br)) in whens.iter().zip(bound_whens.iter()) {
-                acc = common_proj_kind(acc, exact_mode_kind(r, br, schema));
-            }
-            if let Some(e) = else_result {
-                acc = common_proj_kind(acc, exact_mode_kind(e, bound_else, schema));
-            }
-            acc
-        }
-        (Expr::Coalesce(args), BoundExpr::Coalesce(bound_args))
-            if args.len() == bound_args.len() =>
-        {
-            let mut acc = ProjKind::Null;
-            for (a, b) in args.iter().zip(bound_args.iter()) {
-                acc = common_proj_kind(acc, exact_mode_kind(a, b, schema));
-            }
-            acc
-        }
-        _ => projection_kind(expr, bound, schema),
+/// 整数リテラルの数値種別。整数モードでは 2^53 を超える値も整数型、投影では倍精度（`None`）。
+fn literal_kind(raw: &str, exact_int: bool) -> Option<NumericKind> {
+    if exact_int {
+        classify_exact_int_literal(raw).map(|(_, k)| k)
+    } else {
+        classify_projection_integer_literal(raw).map(|(_, k)| k)
     }
 }
 
@@ -9222,14 +9202,25 @@ fn common_proj_kind(a: ProjKind, b: ProjKind) -> ProjKind {
     }
 }
 
-/// 束縛済みの式（`expr` と `bound` は同形）の数値種別。`CASE`／`COALESCE`／`NULLIF`／`abs` は
-/// 分岐・引数の種別を透過して求める（結果列型の唯一の導出元。非集計の投影・`FROM` なし
-/// SELECT・集計式項目が共有する。Issue #1812・SQL-42 ポインタ）。
+/// 投影の束縛での数値種別（[`proj_kind_in_mode`] の投影版）。
 pub(crate) fn projection_kind(
     expr: &Expr,
     bound: &BoundExpr,
     schema: Option<&TableSchema>,
 ) -> ProjKind {
+    proj_kind_in_mode(expr, bound, schema, false)
+}
+
+/// 束縛済みの式（`expr` と `bound` は同形）の数値種別。条件式・`abs` は分岐・引数の種別を
+/// 透過する（結果列型と演算解決の唯一の導出元。SQL-42 ポインタ）。`exact_int` は
+/// [`BindEnv::exact_int`]（整数リテラルの分類だけが変わる）。
+fn proj_kind_in_mode(
+    expr: &Expr,
+    bound: &BoundExpr,
+    schema: Option<&TableSchema>,
+    exact_int: bool,
+) -> ProjKind {
+    let recur = |e: &Expr, b: &BoundExpr| proj_kind_in_mode(e, b, schema, exact_int);
     match (expr, bound) {
         (Expr::Null, _) => return ProjKind::Null,
         (
@@ -9243,10 +9234,10 @@ pub(crate) fn projection_kind(
         ) if whens.len() == bound_whens.len() => {
             let mut acc = ProjKind::Null;
             for ((_, r), (_, br)) in whens.iter().zip(bound_whens.iter()) {
-                acc = common_proj_kind(acc, projection_kind(r, br, schema));
+                acc = common_proj_kind(acc, recur(r, br));
             }
             if let Some(e) = else_result {
-                acc = common_proj_kind(acc, projection_kind(e, bound_else, schema));
+                acc = common_proj_kind(acc, recur(e, bound_else));
             }
             return acc;
         }
@@ -9258,7 +9249,7 @@ pub(crate) fn projection_kind(
         ) if args.len() == bound_args.len() => {
             let mut acc = ProjKind::Null;
             for (a, b) in args.iter().zip(bound_args.iter()) {
-                acc = common_proj_kind(acc, projection_kind(a, b, schema));
+                acc = common_proj_kind(acc, recur(a, b));
             }
             return acc;
         }
@@ -9267,15 +9258,15 @@ pub(crate) fn projection_kind(
         {
             let mut acc = ProjKind::Null;
             for (a, b) in args.iter().zip(bound_args.iter()) {
-                acc = common_proj_kind(acc, projection_kind(a, b, schema));
+                acc = common_proj_kind(acc, recur(a, b));
             }
             return acc;
         }
         // 結果型は比較演算子の解決と同じ昇格規則。整数同士は広い方、
         // 同種の `real` 同士は `real`、整数と `real`・倍精度・不明が混ざれば倍精度（`Other`）。
         (Expr::NullIf(l, r), BoundExpr::NullIf { lhs, rhs }) => {
-            let a = projection_kind(l, lhs, schema);
-            let b = projection_kind(r, rhs, schema);
+            let a = recur(l, lhs);
+            let b = recur(r, rhs);
             return match (a, b) {
                 (ProjKind::Null, x) | (x, ProjKind::Null) => x,
                 (ProjKind::Num(NumericKind::Float4), ProjKind::Num(NumericKind::Float4)) => a,
@@ -9293,13 +9284,13 @@ pub(crate) fn projection_kind(
             },
         ) => {
             if let (Some(a), Some(b)) = (args.first(), bound_args.first()) {
-                return projection_kind(a, b, schema);
+                return recur(a, b);
             }
             return ProjKind::Other;
         }
         _ => {}
     }
-    match scalar_numeric_kind(expr, bound, schema) {
+    match scalar_numeric_kind(expr, bound, schema, exact_int) {
         Some(k) => ProjKind::Num(k),
         None => ProjKind::Other,
     }
@@ -9310,9 +9301,10 @@ fn scalar_numeric_kind(
     expr: &Expr,
     bound: &BoundExpr,
     schema: Option<&TableSchema>,
+    exact_int: bool,
 ) -> Option<NumericKind> {
     if let Expr::Number(raw) = expr {
-        return classify_projection_integer_literal(raw).map(|(_, k)| k);
+        return literal_kind(raw, exact_int);
     }
     // `CAST` の結果の数値種別は変換先の型（倍精度は既存の慣例どおり `None`。SQL-47・Issue #1590）。
     if let Expr::Cast { ty, .. } = expr {
@@ -10487,6 +10479,7 @@ fn rem_operator_error() -> SqlSurfaceError {
 /// 構文で、整数リテラル・整数列・疑似列 `id`・整数型への CAST と、それらの `+ - * %` だけを真とする
 /// （`/` は f64 の真の除算になりうるため含めない）。float8・小数リテラル・不明な型は偽（fail-closed）。
 fn rem_integer_operand(expr: &Expr, bound: &BoundExpr, env: &BindEnv<'_>) -> bool {
+    // 整数モードの束縛でも投影の分類を使う（`%` の受理範囲を `INSERT` の値などで広げない）。
     if matches!(
         projection_kind(expr, bound, env.schema),
         ProjKind::Num(NumericKind::Int2 | NumericKind::Int4 | NumericKind::Int8)
@@ -13199,16 +13192,11 @@ fn fold_min_max<'a>(
     Ok(acc.unwrap_or(ExprValue::Null))
 }
 
-/// `NULLIF(lhs, rhs)` を値ベースで評価する（`CASE WHEN lhs = rhs THEN NULL ELSE
-/// lhs END` と等価な意味論。対象ビヘイビア: SQL-26）。再帰 `eval` の
-/// `BoundExpr::NullIf` 分岐と `sql::expr_program::ExprProgram::eval` の
-/// `ExprStep::NullIf` 分岐が共有する（Issue #353 と同じ「値ベース評価を 1 箇所に
-/// 保つ」方針）。束縛段（[`bind_nullif`]）が両辺を `Scalar`／`Text`／`Date`／
-/// `Timestamp` のいずれか一方に限定・統一済み（`DATE`⋈`TIMESTAMP` の混在は
-/// 束縛時に `DATE` 側を `TIMESTAMP` へ昇格済みのため、ここには来ない）のため、
-/// 非 `Null`・非 `Scalar`・非 `Text`・非 `Date`・非 `Timestamp` の組み合わせ
-/// （型が食い違う場合を含む）は束縛段の不変条件が崩れた場合の保険として
-/// `Internal` に倒す。
+/// `NULLIF(lhs, rhs)` を値ベースで評価する（`CASE WHEN lhs = rhs THEN NULL ELSE lhs END` と同じ。
+/// SQL-26）。再帰 `eval` と `sql::expr_program` のステップ列が共有する。
+///
+/// - 前提: 束縛段（[`bind_nullif`]）が両辺の型を揃えている。整数の運び手は i128 で比べる。
+/// - エラー: 型の食い違いは不変条件違反として `Internal`。運び手を正確に比べられなければ `22003`。
 pub(crate) fn eval_nullif<'a>(
     l: ExprValue<'a>,
     r: ExprValue<'a>,
@@ -13216,6 +13204,10 @@ pub(crate) fn eval_nullif<'a>(
     match (l, r) {
         (ExprValue::Null, _) => Ok(ExprValue::Null),
         (l, ExprValue::Null) => Ok(l),
+        (l, r) if is_int_carrier(&l) || is_int_carrier(&r) => {
+            let equal = carrier_compare_operand(&l)? == carrier_compare_operand(&r)?;
+            Ok(if equal { ExprValue::Null } else { l })
+        }
         (ExprValue::Scalar(a), ExprValue::Scalar(b)) => {
             if a == b {
                 Ok(ExprValue::Null)
@@ -13576,6 +13568,11 @@ pub(crate) fn apply_builtin<'a>(
             }
         }
         BuiltinFn::Abs => {
+            if let Some(Some(ExprValue::Numeric(d))) = args.first() {
+                if d.scale() == 0 {
+                    return exact_int_abs(d.unscaled());
+                }
+            }
             let x = take_scalar_arg(args, 0)?;
             crate::sql::numeric_fn::abs(x).map(ExprValue::Scalar)
         }
@@ -13987,6 +13984,12 @@ fn exact_int_arith(
             detail: "exact integer arithmetic received a float kind".to_string(),
         });
     }
+    // +2^63 は `bigint` に無いため、切り捨てて別の整数にしない。`0 - 9223372036854775808` は
+    // 束縛段が置き換えるのでここへ届かない。
+    let leaf_max = i128::from(EXACT_INT_LEAF_MAX);
+    if a == leaf_max || b == leaf_max {
+        return Err(SqlSurfaceError::numeric_out_of_range("bigint out of range"));
+    }
     let r = int_arith_checked(op, kind, a, b)?;
     if r.unsigned_abs() <= TYPED_INT_EXACT_MAX as u128 {
         Ok(ExprValue::Scalar(r as f64))
@@ -13994,6 +13997,52 @@ fn exact_int_arith(
         crate::numeric::Decimal::from_parts(r, 0)
             .map(ExprValue::Numeric)
             .map_err(|_| SqlSurfaceError::numeric_out_of_range("bigint out of range"))
+    }
+}
+
+/// 整数モードの運び手（scale 0 の `Numeric`。2^53 を超える整数）かどうか。
+pub(crate) fn is_int_carrier(v: &ExprValue<'_>) -> bool {
+    matches!(v, ExprValue::Numeric(d) if d.scale() == 0)
+}
+
+/// 型の食い違いのエラー。整数の運び手が f64 前提の位置に届いた場合は、丸めず `22003`。
+/// それ以外は束縛段の不変条件違反（`Internal`）。
+fn operand_mismatch(carrier: bool, detail: &str) -> SqlSurfaceError {
+    if carrier {
+        SqlSurfaceError::numeric_out_of_range("constant expression loses integer precision")
+    } else {
+        SqlSurfaceError::Internal {
+            detail: detail.to_string(),
+        }
+    }
+}
+
+/// 整数の運び手の `abs`。`i64::MIN` は `22003`。`bigint` を超える値（2^63 の葉）は
+/// そのまま通し、呼び出し元の値域検査に任せる。
+fn exact_int_abs(v: i128) -> Result<ExprValue<'static>, SqlSurfaceError> {
+    let out_of_range = || SqlSurfaceError::numeric_out_of_range("bigint out of range");
+    if v == i128::from(i64::MIN) {
+        return Err(out_of_range());
+    }
+    let abs = v.checked_abs().ok_or_else(out_of_range)?;
+    crate::numeric::Decimal::from_parts(abs, 0)
+        .map(ExprValue::Numeric)
+        .map_err(|_| out_of_range())
+}
+
+/// 運び手を含む比較の被演算子を i128 にする。小数・2^53 超の f64 は正確に比べられないため
+/// `22003`。
+fn carrier_compare_operand(v: &ExprValue<'_>) -> Result<i128, SqlSurfaceError> {
+    match v {
+        ExprValue::Numeric(d) if d.scale() == 0 => Ok(d.unscaled()),
+        ExprValue::Scalar(x) if x.fract() == 0.0 && x.abs() <= TYPED_INT_EXACT_MAX as f64 => {
+            Ok(*x as i128)
+        }
+        ExprValue::Scalar(_) => Err(operand_mismatch(true, "")),
+        _ => Err(operand_mismatch(
+            false,
+            "operand type mismatch at evaluation time",
+        )),
     }
 }
 
@@ -14136,9 +14185,10 @@ fn take_scalar_or_null_arg(
     match args.get_mut(idx).and_then(Option::take) {
         Some(ExprValue::Scalar(s)) => Ok(Some(s)),
         Some(ExprValue::Null) => Ok(None),
-        Some(_) => Err(SqlSurfaceError::Internal {
-            detail: "function argument type mismatch at evaluation time".to_string(),
-        }),
+        Some(v) => Err(operand_mismatch(
+            is_int_carrier(&v),
+            "function argument type mismatch at evaluation time",
+        )),
         None => Err(SqlSurfaceError::Internal {
             detail: "missing function argument at evaluation time".to_string(),
         }),
@@ -14168,9 +14218,10 @@ fn take_vector_arg<'a>(
 fn take_scalar_arg(args: &mut [Option<ExprValue<'_>>], idx: usize) -> Result<f64, SqlSurfaceError> {
     match args.get_mut(idx).and_then(Option::take) {
         Some(ExprValue::Scalar(s)) => Ok(s),
-        Some(_) => Err(SqlSurfaceError::Internal {
-            detail: "function argument type mismatch at evaluation time".to_string(),
-        }),
+        Some(v) => Err(operand_mismatch(
+            is_int_carrier(&v),
+            "function argument type mismatch at evaluation time",
+        )),
         None => Err(SqlSurfaceError::Internal {
             detail: "missing function argument at evaluation time".to_string(),
         }),
@@ -14320,15 +14371,27 @@ pub(crate) fn eval_binary<'a>(
     if matches!(l, ExprValue::Null) || matches!(r, ExprValue::Null) {
         return Ok(ExprValue::Null);
     }
+    let carrier = is_int_carrier(&l) || is_int_carrier(&r);
+    // 整数の運び手を含む比較は i128 で丸めなく比べる。
+    if carrier
+        && !matches!(
+            op,
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem
+        )
+    {
+        let (a, b) = (carrier_compare_operand(&l)?, carrier_compare_operand(&r)?);
+        return Ok(ExprValue::Bool(compare(op, a, b)?));
+    }
     match op {
         // 剰余（Issue #3273）。束縛段（`bind_binary`）が受理する Scalar 同士だけが到達する。
         BinOp::Rem => match (l, r) {
             (ExprValue::Scalar(a), ExprValue::Scalar(b)) => {
                 apply_scalar_op(op, a, b).map(ExprValue::Scalar)
             }
-            _ => Err(SqlSurfaceError::Internal {
-                detail: "operand type mismatch at evaluation time".to_string(),
-            }),
+            _ => Err(operand_mismatch(
+                carrier,
+                "operand type mismatch at evaluation time",
+            )),
         },
         BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => match (l, r) {
             (ExprValue::Scalar(a), ExprValue::Scalar(b)) => {
@@ -14401,9 +14464,10 @@ pub(crate) fn eval_binary<'a>(
             (ExprValue::Interval(iv), ExprValue::Scalar(n)) if op == BinOp::Div => {
                 interval_arith::interval_div_checked(&iv, n).map(ExprValue::Interval)
             }
-            _ => Err(SqlSurfaceError::Internal {
-                detail: "operand type mismatch at evaluation time".to_string(),
-            }),
+            _ => Err(operand_mismatch(
+                carrier,
+                "operand type mismatch at evaluation time",
+            )),
         },
         BinOp::Gt | BinOp::Lt | BinOp::Ge | BinOp::Le | BinOp::Eq => match (l, r) {
             (ExprValue::Scalar(a), ExprValue::Scalar(b)) => {
