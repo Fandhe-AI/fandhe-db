@@ -552,17 +552,181 @@ fn row_locking_after_ddl_stays_rejected() {
     assert_eq!(consumed(&core, &mut s), 0);
 }
 
-/// 定数の `NULL` との演算は、PostgreSQL が定数畳み込みで 0 消費にするが、本実装は行ごとに消費する（既知の差）。
-// tracked: #4587
+/// 定数の `NULL` との演算・単純形 `CASE`・`NULLIF` は、採番を呼ばない（PostgreSQL 17.11 の実測。
+/// `scripts/pg17_compare/select_sequence/constant_null.scn`）。
 #[test]
-fn constant_null_operand_still_consumes() {
+fn constant_null_operand_does_not_consume() {
+    let nulls = || vec![vec![None]; 3];
     for sql in [
         "SELECT NULL::integer + nextval('sq') FROM t",
-        "SELECT CASE NULL::integer WHEN nextval('sq') THEN 1 ELSE 0 END FROM t",
+        "SELECT nextval('sq') - NULL::integer FROM t",
+        "SELECT (NULL::integer + 1) * nextval('sq') FROM t",
+        "SELECT CAST(NULL AS bigint) / (nextval('sq') + 1) FROM t",
+        "SELECT nextval('sq') % (NULL::integer + nextval('sq')) FROM t",
+        "SELECT NULL::integer + currval('sq') FROM t",
+        "SELECT a + NULL::integer + nextval('sq') FROM t",
+        "SELECT NULLIF(NULL::integer, nextval('sq')) FROM t",
     ] {
-        let (_, used) = run(sql);
-        assert_eq!(used, 3, "{sql}");
+        assert_eq!(run(sql), (nulls(), 0), "{sql}");
     }
+    for sql in [
+        "SELECT CASE NULL::integer WHEN nextval('sq') THEN 1 ELSE 0 END FROM t",
+        "SELECT CASE NULL::integer WHEN nextval('sq') THEN 1 WHEN 2 THEN nextval('sq') ELSE 0 END FROM t",
+    ] {
+        assert_eq!(run(sql), (col(&[0, 0, 0]), 0), "{sql}");
+    }
+    // 条件が定数の `NULL` でも、`ELSE` は呼ぶ。
+    assert_eq!(
+        run("SELECT CASE (NULL::integer + 1) WHEN nextval('sq') THEN 1 ELSE nextval('sq') END FROM t"),
+        (col(&[1, 2, 3]), 3)
+    );
+    for (sql, want) in [
+        ("SELECT NULL::integer + nextval('sq')", vec![vec![None]]),
+        (
+            "SELECT CASE NULL::integer WHEN nextval('sq') THEN 1 ELSE 0 END",
+            col(&[0]),
+        ),
+        ("SELECT 1 WHERE NULL::integer = nextval('sq')", vec![]),
+    ] {
+        assert_eq!(run(sql), (want, 0), "{sql}");
+    }
+}
+
+/// 単純形 `CASE` の比較値がすべて型付きの定数 `NULL` なら、被演算子の採番も呼ばない
+/// （PostgreSQL 17.11 の実測。2026-12-26。`constant_null.scn`）。
+#[test]
+fn simple_case_with_constant_null_whens_does_not_consume_operand() {
+    for sql in [
+        "SELECT CASE nextval('sq') WHEN NULL::integer THEN 1 ELSE 0 END FROM t",
+        "SELECT CASE currval('sq') WHEN NULL::integer THEN 1 ELSE 0 END FROM t",
+        "SELECT CASE nextval('sq') WHEN NULL::integer THEN 1 WHEN NULL::bigint + 1 THEN 2 ELSE 0 END FROM t",
+        "SELECT CASE nextval('sq') WHEN NULL::integer THEN 1 WHEN NULL THEN 2 ELSE 0 END FROM t",
+        "SELECT CASE nextval('sq') + a WHEN NULLIF(NULL::integer, 1) THEN 1 ELSE 0 END FROM t",
+        "SELECT CASE nextval('sq') WHEN NULL::integer THEN nextval('sq') ELSE 0 END FROM t",
+        "SELECT CASE WHEN a > 0 THEN CASE nextval('sq') WHEN NULL::integer THEN 1 ELSE 0 END ELSE 7 END FROM t",
+    ] {
+        assert_eq!(run(sql), (col(&[0, 0, 0]), 0), "{sql}");
+    }
+    for sql in [
+        "SELECT CASE nextval('sq') WHEN NULL::integer THEN 1 ELSE 0 END",
+        "SELECT CASE currval('sq') WHEN NULL::integer THEN 1 ELSE 0 END",
+    ] {
+        assert_eq!(run(sql), (col(&[0]), 0), "{sql}");
+    }
+    // `ELSE` は呼ぶ。
+    assert_eq!(
+        run("SELECT CASE nextval('sq') WHEN NULL::integer THEN 1 ELSE nextval('sq') END FROM t"),
+        (col(&[1, 2, 3]), 3)
+    );
+    // 名前は省く形でも実行前に解決する。
+    let (core, _g, mut s) = setup_rows("sql4587_null_when_names", &[1]);
+    for from in ["", " FROM t"] {
+        let sql = format!("SELECT CASE nextval('nope') WHEN NULL::integer THEN 1 END{from}");
+        assert_eq!(code(auto(&core, &mut s, &sql)), "42P01", "{sql}");
+    }
+}
+
+/// 定数でない比較値が 1 つでもあれば、被演算子の採番は省かない（PostgreSQL 17.11 と同じ消費数）。
+#[test]
+fn simple_case_with_non_constant_when_consumes_operand() {
+    assert_eq!(
+        run(
+            "SELECT CASE nextval('sq') WHEN NULL::integer THEN 1 WHEN 100 THEN 2 ELSE 0 END FROM t"
+        ),
+        (col(&[0, 0, 0]), 3)
+    );
+    let (core, _g, mut s) = setup_rows("sql4587_null_when_column", &[1]);
+    auto(&core, &mut s, "CREATE TABLE n (z INTEGER)").unwrap();
+    auto(&core, &mut s, "INSERT INTO n (z) VALUES (NULL)").unwrap();
+    assert_eq!(
+        grid(auto(
+            &core,
+            &mut s,
+            "SELECT CASE nextval('sq') WHEN z THEN 1 ELSE 0 END FROM n"
+        )),
+        col(&[0])
+    );
+    assert_eq!(consumed(&core, &mut s), 1);
+}
+
+/// ルーチン本体では、比較値が型付きの定数 `NULL` でも被演算子の採番を省かない（本体の変数と区別
+/// できないため。PostgreSQL 17.11 はリテラルの形では呼ばない。設計記録の「既知の差」）。
+#[test]
+fn simple_case_null_when_in_routine_bodies_still_consumes() {
+    let (core, _g, mut s) = setup_rows("sql4587_null_when_body", &[1]);
+    for sql in [
+        "CREATE FUNCTION fs() RETURNS integer LANGUAGE sql AS $$ SELECT CASE nextval('sq') WHEN NULL::integer THEN 1 ELSE 0 END $$",
+        "CREATE FUNCTION fp() RETURNS integer LANGUAGE plpgsql AS $$ BEGIN RETURN CASE nextval('sq') WHEN NULL::integer THEN 1 ELSE 0 END; END $$",
+        "CREATE FUNCTION fv() RETURNS integer LANGUAGE plpgsql AS $$ DECLARE v integer; r integer; BEGIN r := CASE nextval('sq') WHEN v THEN 1 ELSE 0 END; RETURN r; END $$",
+    ] {
+        auto(&core, &mut s, sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    for name in ["fs", "fp", "fv"] {
+        let before = next(&core, &mut s, "sq");
+        assert_eq!(
+            grid(auto(&core, &mut s, &format!("SELECT {name}()"))),
+            col(&[0]),
+            "{name}"
+        );
+        assert_eq!(next(&core, &mut s, "sq"), before + 2, "{name}");
+    }
+}
+
+/// 行の値の `NULL`・定数でない式・第 1 引数の `NULLIF`・`COALESCE` は、呼び出しを省かない。
+#[test]
+fn non_constant_null_still_consumes() {
+    let (core, _g, mut s) = setup_rows("sql4587_null_column", &[1, 2, 3]);
+    auto(&core, &mut s, "CREATE TABLE n (z INTEGER)").unwrap();
+    auto(&core, &mut s, "INSERT INTO n (z) VALUES (NULL)").unwrap();
+    assert_eq!(
+        grid(auto(&core, &mut s, "SELECT z + nextval('sq') FROM n")),
+        vec![vec![None]]
+    );
+    assert_eq!(consumed(&core, &mut s), 1);
+    for sql in [
+        "SELECT NULLIF(nextval('sq'), NULL::integer) FROM t",
+        "SELECT COALESCE(NULL::integer, nextval('sq')) FROM t",
+    ] {
+        assert_eq!(run(sql), (col(&[1, 2, 3]), 3), "{sql}");
+    }
+}
+
+/// ルーチン本体の変数の `NULL` は定数ではなく、呼び出しを省かない（PostgreSQL 17.11 は代入式
+/// `y := v + nextval(..)` で毎回消費する）。
+#[test]
+fn null_variables_in_routine_bodies_still_consume() {
+    let (core, _g, mut s) = setup_rows("sql4587_null_variable", &[1]);
+    for (name, stmt) in [
+        ("f1", "SELECT v + nextval('sq') INTO y"),
+        ("f2", "y := v + nextval('sq')"),
+        ("f3", "SELECT v + nextval('sq') INTO y FROM t"),
+    ] {
+        let sql = format!(
+            "CREATE FUNCTION {name}() RETURNS bigint LANGUAGE plpgsql AS $$ DECLARE v integer; y bigint; BEGIN {stmt}; RETURN y; END $$"
+        );
+        auto(&core, &mut s, &sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    for (i, name) in ["f1", "f2", "f3"].into_iter().enumerate() {
+        let before = next(&core, &mut s, "sq");
+        assert_eq!(
+            grid(auto(&core, &mut s, &format!("SELECT {name}()"))),
+            vec![vec![None]]
+        );
+        assert_eq!(next(&core, &mut s, "sq"), before + 2, "{i}: {name}");
+    }
+}
+
+/// 呼び出しを省く形でも、名前は実行前に解決する。
+#[test]
+fn constant_null_operand_still_resolves_names() {
+    let (core, _g, mut s) = setup_rows("sql4587_null_names", &[1]);
+    for sql in [
+        "SELECT NULL::integer + nextval('nope') FROM t",
+        "SELECT NULL::integer + nextval('nope')",
+    ] {
+        assert_eq!(code(auto(&core, &mut s, sql)), "42P01", "{sql}");
+    }
+    assert_eq!(consumed(&core, &mut s), 0);
 }
 
 /// 単純形 `CASE` の `WHEN NULL` は一致しない分岐で、採番のある文でも結果と消費数が PostgreSQL 17 と

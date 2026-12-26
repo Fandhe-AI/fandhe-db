@@ -361,3 +361,12 @@ TABLE-44 (1)(2)(6) のポインタ。一時表は接続ごとのインメモリ�
   - 一時コアの中で採番する案は境界を緩めないが、名前解決・`SequenceScope::suspend` との関係・DROP と ON COMMIT DROP の連動・上限への算入という新しい設計論点を生む。需要が出てから再起票する。
 - 変える場合: 一時コア内で暗黙の SEQUENCE を作って採番する案で Issue を再起票する。将来、一時表の `ALTER TABLE` に対応しても、`ADD COLUMN ... SERIAL|IDENTITY` は本決定に従う。
 - 拒否を固定するテスト: `serial_expansion_tests.rs` の `unsupported_forms_are_rejected_without_side_effects` と `identity_column_tests.rs` の `ddl_combination_rules_and_unsupported_forms`（どちらも `intentional:` の注記を付ける）。
+
+## Issue #4587 一時表の走査での `nextval`・`currval`
+
+SQL-40・TABLE-24・TABLE-44 のポインタ。投影に `nextval`・`currval` を持つ一時表の単一表走査を受理する（値・順・消費数の記録は `sequence-namespace-and-ledger.md`「Issue #4587 実装記録」）。
+
+- 経路の分担: 走査は一時コアと一時側の write txn、SEQUENCE の名前の解決・権限・採番は永続側の Tx。一時コアの採番文脈は外したまま。
+- 自動コミットの文は暗黙 Tx で実行する。
+- 永続側の SEQUENCE に依るため「一時コアだけで完結する文」には含めず、DDL を積んだ Tx では `0A000`。
+- 一時表の `SERIAL`・`IDENTITY`・`DEFAULT nextval` の拒否（#3604）は変えない。

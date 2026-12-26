@@ -4729,7 +4729,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 実装: `sql::sequence_scan`（参照する列の隠し列・採番後の並べ替え・`WITH TIES`）、`sql::routine_fold`（到達した枝だけの採番）、`sql::const_select`（`WHERE`）、`sql::sequence_fn`・`allowlist`・`plpgsql::subst`（`setval` の引数）、`core/{routine_call,row_lock_exec,plpgsql_host}.rs`。
 - **挙動の変更**: `0A000` だった形が結果を返し、採番する。単純形 `CASE` の `WHEN NULL` は一致しない分岐として扱う。
 - テスト: `sql_t40_up/sql4587_select_sequence_forms.rs`・`sql3763_body_sequence.rs`・`table24_sequence_setval.rs`・`wire_sql/wire_sequence_{nextval,setval}.rs`。
-- 対象外: 一時表の走査を含む残る形は `tracked: #4587`。
+- 2 本目: 一時表の単一表走査の採番を受理し（`core/{routine_call,temp_route,txn_ddl}.rs`）、定数の `NULL` により PostgreSQL が呼ばない採番を除く（`sql::{routine_fold,sequence_scan,const_select}`）。テストは `sql_t40_up/sql4587_temp_table_sequence.rs`・`wire_temp_table.rs`。PG17 照合は `scripts/pg17_compare/select_sequence/`。
+- **挙動の変更（2 本目）**: 一時表の採番が `0A000` から結果を返す。定数の `NULL` との演算は値を消費しない。
+- 対象外: 残る形は `tracked: #4587`。
 
 ## Issue #4530: 表を読む SELECT の `current_schema()`・`current_schemas()`（TABLE-27 ポインタ。親 #3562）
 

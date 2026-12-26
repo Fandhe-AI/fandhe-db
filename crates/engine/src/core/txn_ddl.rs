@@ -600,7 +600,7 @@ fn describe_rejected_after_ddl_form(parsed: &ParsedSql) -> bool {
 }
 
 /// DDL 済みの Tx の Describe の入口（Issue #3717。SQL-80 のポインタ）。`MERGE`・`UPDATE ... FROM`・
-/// `DELETE ... USING`・データ変更 CTE に限り、Execute と同じ [`check_post_ddl_statement`] で判定し、
+/// `DELETE ... USING`・データ変更 CTE・一時表の採番つき走査に限り、Execute と同じ [`check_post_ddl_statement`] で判定し、
 /// SQLSTATE（`0A000`）と固定文言を共有する（拒否される文の列を公告しない。fail-closed）。
 /// 他の形は従来どおり（拒否を増やすだけで受理の範囲は広げない）。engine の `describe_parsed_in_txn_unscrubbed`・
 /// `describe_prepared_in_txn_observed`・`refresh_prepared_src_view` から呼ばれる。
@@ -626,7 +626,9 @@ pub(super) fn check_post_ddl_describe(
             check_post_ddl_statement(session, txn, parsed)?;
         }
     }
-    if !txn.has_ddl() || !describe_rejected_after_ddl_form(parsed) {
+    let rejected_form = describe_rejected_after_ddl_form(parsed)
+        || super::temp_route::is_temp_sequence_scan(parsed, session);
+    if !txn.has_ddl() || !rejected_form {
         return Ok(());
     }
     check_post_ddl_statement(session, txn, parsed)?;
@@ -1015,6 +1017,10 @@ pub(super) fn check_post_ddl_statement(
     // 従来の条件で閉じる。
     if super::temp_route::is_self_contained_temp(parsed, session) {
         return Ok(());
+    }
+    // 一時表の採番つき走査は永続側の SEQUENCE の定義・ACL に依るため、以降の許可一覧へ進めず閉じる。
+    if super::temp_route::is_temp_sequence_scan(parsed, session) {
+        return Err(temp_after_ddl_unsupported());
     }
     // 包みを外す前に一時表の経路かを判別する（外した後は永続表の文と区別できない）。
     let temp_routed = matches!(parsed, ParsedSql::SessionRouted(r) if !r.is_persistent());
@@ -1762,6 +1768,13 @@ fn uses_sequence_function(tokens: &[crate::sql::lexer::Token]) -> bool {
     })
 }
 
+/// DDL 済みの Tx で受理しない一時表の文の固定の拒否（`0A000`）。
+fn temp_after_ddl_unsupported() -> SqlSurfaceError {
+    SqlSurfaceError::transaction_feature_not_supported(
+        "statements using temporary tables are not supported after DDL inside a transaction block yet",
+    )
+}
+
 /// [`check_prepared_portal_after_ddl`] の版・ACL・SCHEMA 配下の関係の判定本体。
 fn check_prepared_portal_after_ddl_inner(
     session: &SessionState,
@@ -1811,9 +1824,7 @@ fn check_prepared_portal_after_ddl_inner(
                 // 一時表の経路の文は版を刻まない（版は常に `None`）ため、DDL 済みの Tx では再 Bind しても
                 // 版が一致しない。一時コアだけで完結しない文（UDF を呼ぶ形など）は受理せず拒否する
                 // （fail-closed。受け皿は #3533）。
-                SqlSurfaceError::transaction_feature_not_supported(
-                    "statements using temporary tables are not supported after DDL inside a transaction block yet",
-                )
+                temp_after_ddl_unsupported()
             } else if stale {
                 // Bind 済み portal は再計画せず拒否する（PG17 も再計画しない。意図的な差。`docs/design/explicit-transaction.md` の「#3822 の実装記録」）。
                 SqlSurfaceError::transaction_feature_not_supported(

@@ -20,6 +20,7 @@ use crate::policy::PolicyContext;
 use crate::sql::allowlist::{SequenceFunc, SqlSurfaceError, ValidatedConstSelect};
 use crate::sql::mode::SessionState;
 use crate::sql::routine_fold::{RoutineInvoker, SequenceArgName, SequenceInvoker};
+use crate::sql::temp_rows::TempRowStore;
 use crate::sql::transaction::SessionTransaction;
 use crate::sql::udf_call::RoutineDefinition;
 
@@ -227,6 +228,10 @@ impl EngineCore {
             super::ParsedSql::Statement(Statement::Scan(v)) => {
                 crate::sql::sequence_scan::scan_calls_sequence(v, session.udfs())
             }
+            // 一時表の採番つき走査も、採番を永続側の Tx へ載せるため暗黙 Tx で実行する。
+            super::ParsedSql::SessionRouted(_) => {
+                super::temp_route::is_temp_sequence_scan(parsed, session)
+            }
             _ => false,
         }
     }
@@ -353,12 +358,14 @@ impl EngineCore {
     ///   残りの走査（`54000` はここで返り消費ゼロ）→ 出力行ごと・項目の左から右に採番 → 位置へ合流。
     /// - 行が 0 件なら writer を取らず採番しない。途中の失敗は払い出し済みの値を戻さない。
     /// - 走査は呼び出し元の `PolicyContext`（RLS）だけで行う。
+    /// - `temp` があれば走査元は一時表ストア（開いた一時 Tx の上で読む）。採番は常に永続側の Tx が行う。
     pub(super) fn execute_scan_with_sequences<'e>(
         &'e self,
         ctx: &PolicyContext,
         session: &mut SessionState,
         txn: &mut SessionTransaction<'e>,
         validated: &crate::sql::allowlist::ValidatedScan,
+        temp: Option<&TempRowStore>,
     ) -> Result<crate::sql::SqlOutcome, SqlSurfaceError> {
         let udfs = session.udfs().clone();
         let plan = crate::sql::sequence_scan::split(validated, &udfs, &self.result_limits)?;
@@ -376,7 +383,9 @@ impl EngineCore {
         let columns = if plan.hidden.is_empty() && plan.post_sort.is_none() {
             Vec::new()
         } else {
-            let schema = if let Some(writer) = txn.write_txn() {
+            let schema = if let Some(store) = temp {
+                Self::temp_scan_schema(txn, store, plan.remaining.table_name())?
+            } else if let Some(writer) = txn.write_txn() {
                 self.describe_table_schema(None, Some(writer), plan.remaining.table_name())?
             } else {
                 let crate::sql::transaction::TxnReadSource::BeginSnapshot(snap) =
@@ -394,7 +403,7 @@ impl EngineCore {
                 Some(columns) => columns,
                 // 表に無い名前は走査の束縛にエラー（`42703` 等）を出させる。
                 None => {
-                    self.scan_for_sequences(ctx, session, txn, plan.remaining.clone())?;
+                    self.scan_for_sequences(ctx, session, txn, temp, plan.remaining.clone())?;
                     return Err(crate::sql::sequence_scan::unsupported());
                 }
             }
@@ -406,7 +415,7 @@ impl EngineCore {
                 session,
                 txn,
             };
-            let items = plan.items_for_row(&udfs, &columns, None)?;
+            let items = plan.items_for_row(&plan.items, &udfs, &columns, None)?;
             crate::sql::const_select::preflight_sequences(&items, &udfs, &mut host)?.columns()
         };
         // `WITH TIES` は、返る行数 R を得てから R + 1 行を読み直す。
@@ -414,7 +423,7 @@ impl EngineCore {
         let mut remaining = plan.remaining.clone();
         let mut ties_rows = 0usize;
         if plan.ties {
-            let first = self.scan_for_sequences(ctx, session, txn, remaining.clone())?;
+            let first = self.scan_for_sequences(ctx, session, txn, temp, remaining.clone())?;
             ties_rows = first.rows.len();
             remaining.with_ties = false;
             let mut fetch = ties_rows.saturating_add(1);
@@ -425,7 +434,7 @@ impl EngineCore {
                 probe.offset = u32::try_from(ties_rows)
                     .map_err(|_| crate::sql::sequence_scan::unsupported())?;
                 probe.limit = 1;
-                let beyond = self.scan_for_sequences(ctx, session, txn, probe)?;
+                let beyond = self.scan_for_sequences(ctx, session, txn, temp, probe)?;
                 if ties_rows > max_rows || !beyond.rows.is_empty() {
                     return Err(SqlSurfaceError::payload_too_large(
                         "FETCH FIRST WITH TIES exceeds the result row limit",
@@ -436,7 +445,7 @@ impl EngineCore {
             remaining.limit =
                 u32::try_from(fetch).map_err(|_| crate::sql::sequence_scan::unsupported())?;
         }
-        let mut result = self.scan_for_sequences(ctx, session, txn, remaining)?;
+        let mut result = self.scan_for_sequences(ctx, session, txn, temp, remaining)?;
         // LIMIT + OFFSET が上限を超える形は、走査が上限で打ち切られた可能性があるため採番前に拒否する。
         if !plan.ties && plan.fetch_clamped && result.rows.len() >= max_rows {
             return Err(SqlSurfaceError::payload_too_large(
@@ -481,10 +490,11 @@ impl EngineCore {
             for row in &result.rows {
                 crate::interrupt::check()?;
                 let cells = if columns.is_empty() {
-                    crate::sql::const_select::run_sequence_row(&plan.items, &udfs, &mut host)?
+                    crate::sql::const_select::run_sequence_row(&plan.row_items, &udfs, &mut host)?
                 } else {
                     let start = row.cells.len().saturating_sub(hidden_total);
-                    let items = plan.items_for_row(&udfs, &columns, row.cells.get(start..))?;
+                    let cells = row.cells.get(start..);
+                    let items = plan.items_for_row(&plan.row_items, &udfs, &columns, cells)?;
                     crate::sql::const_select::run_sequence_row(&items, &udfs, &mut host)?
                 };
                 total = crate::sql::sequence_scan::charge_row(total, &cells)?;
@@ -514,8 +524,12 @@ impl EngineCore {
         ctx: &PolicyContext,
         session: &mut SessionState,
         txn: &SessionTransaction<'e>,
+        temp: Option<&TempRowStore>,
         scan: crate::sql::allowlist::ValidatedScan,
     ) -> Result<crate::sql::exec::QueryResult, SqlSurfaceError> {
+        if let Some(store) = temp {
+            return self.scan_temp_for_sequences(ctx, session, txn, store, scan);
+        }
         let statement = crate::sql::allowlist::Statement::Scan(scan);
         let writer = EngineCore::schema_fn_writer(txn)?;
         let outcome = self.run_with_schema_fn(ctx, session, writer, &statement, |s| {
