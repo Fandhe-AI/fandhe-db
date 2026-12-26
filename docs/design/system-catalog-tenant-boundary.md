@@ -411,7 +411,21 @@ libpq の実測（`scripts/target_session_attrs_compare.sh`。`postgres:17.11` �
 | JOIN の条件の左辺が裸の `true`・`false`・`null` | キーワード | `42601` |
 | `OPERATOR(pg_catalog.=) ANY (...)` | 受理 | `0A000`（`OPERATOR()` は正規表現の演算子だけ。#4527） |
 
-照合は `accept.scn`・`extended.scn`・`reject.scn`・`txn.scn`（`postgres:17.11`）。`EXPLAIN` は計画の文面が元から違うため受理だけを見る。`COPY ... TO` は照合ハーネスが扱わないため未照合で、結合テストがリテラルで書いた形との一致を固定する。
+照合は `accept.scn`・`extended.scn`・`reject.scn`・`txn.scn`（`postgres:17.11`）。`EXPLAIN`（`FORMAT JSON`・`VERBOSE`・`ANALYZE`・`EXPLAIN [ANALYZE] INSERT ... SELECT`）は計画の文面が元から違うため、`accept.scn` の `Q!` でタグと SQLSTATE の一致（`ANALYZE` の書き込みは書いた行も）を見る。
+
+`COPY ... TO` は照合ハーネスが扱わないため、`psql`（18.7）で手動照合した（サーバーは `postgres:17.11`。PG17 と wire-server に同じ SQL を流し、出力が一致）。
+
+```sql
+CREATE TABLE n4530 (id integer primary key, ns text);
+INSERT INTO n4530 VALUES (1, 'public'), (2, 's4530'), (3, NULL), (4, 'other');
+CREATE SCHEMA s4530;
+SET search_path = s4530, public;
+COPY (SELECT current_schema() FROM n4530 WHERE id = 1) TO STDOUT;
+COPY (SELECT current_schema(), current_schemas(false) FROM n4530 WHERE id = 1) TO STDOUT;
+COPY (SELECT id FROM n4530 WHERE ns = current_schema()) TO STDOUT;
+COPY (SELECT count(*) FROM n4530 WHERE ns = current_schema()) TO STDOUT;
+COPY (SELECT id FROM n4530 WHERE ns = ANY (current_schemas(false)) ORDER BY id) TO STDOUT;
+```
 
 残す理由:
 

@@ -46,4 +46,10 @@ Q SELECT nextval('sq4530') || current_schema() FROM n4530 WHERE id = 1
 Q SELECT CASE WHEN ns = current_schema() THEN nextval('sq4530') END FROM n4530 ORDER BY id
 Q SELECT nextval('sq4530')
 # === EXPLAIN（計画の文面は元から違う。受理することだけを見る）
-Q EXPLAIN SELECT id FROM n4530 WHERE ns = current_schema()
+Q! EXPLAIN SELECT id FROM n4530 WHERE ns = current_schema()
+Q! EXPLAIN (FORMAT JSON) SELECT current_schema() FROM n4530 WHERE ns = current_schema()
+Q! EXPLAIN (VERBOSE) SELECT current_schema() FROM n4530 WHERE ns = current_schema()
+Q! EXPLAIN ANALYZE SELECT current_schema() FROM n4530 WHERE ns = current_schema()
+Q! EXPLAIN INSERT INTO i4530 (id, ns) SELECT id + 20, current_schema() FROM n4530 WHERE ns = ANY (current_schemas(false))
+Q! EXPLAIN ANALYZE INSERT INTO i4530 (id, ns) SELECT id + 30, current_schema() FROM n4530 WHERE ns = ANY (current_schemas(false))
+Q SELECT id, ns FROM i4530 ORDER BY id
