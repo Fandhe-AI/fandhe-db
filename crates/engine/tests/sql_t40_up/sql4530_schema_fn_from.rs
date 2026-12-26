@@ -734,7 +734,8 @@ fn insert_select_writes_the_resolved_value() {
     }
 }
 
-/// CTAS は内側の値を保存し、失敗した文は表を残さない。
+/// CTAS は内側の値を保存し、失敗した文は表を残さない。配列の列は CTAS の既存の契約で拒否する。
+// intentional: docs/design/system-catalog-tenant-boundary.md
 #[test]
 fn ctas_stores_the_resolved_value() {
     let (core, _g) = world("sql4530-ctas", false);
