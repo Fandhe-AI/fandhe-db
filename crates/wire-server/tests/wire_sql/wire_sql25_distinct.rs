@@ -563,7 +563,21 @@ fn distinct_on_with_main_over_simple_and_extended() {
     assert_eq!(read_ready_for_query_status(&mut stream), b'I', "{sql}");
 }
 
-/// 簡易クエリと拡張クエリの両方で、期待する行（テキスト表現）を同じ順で返すことを確かめる。
+/// `RowDescription` 本文の列名（列ごとに名前＋18 バイトの属性）。
+fn row_description_names(body: &[u8]) -> Vec<String> {
+    let count = usize::from(u16::from_be_bytes([body[0], body[1]]));
+    let mut rest = &body[2..];
+    (0..count)
+        .map(|_| {
+            let end = rest.iter().position(|&b| b == 0).expect("column name");
+            let name = String::from_utf8(rest[..end].to_vec()).expect("utf-8 name");
+            rest = &rest[end + 19..];
+            name
+        })
+        .collect()
+}
+
+/// 簡易クエリと拡張クエリ（Describe を含む）の両方で、期待する行（テキスト表現）を同じ順で返すことを確かめる。
 fn assert_rows_over_both(stream: &mut std::net::TcpStream, sql: &str, want: &[&[&str]]) {
     send_simple_query(stream, sql);
     let columns = read_row_description(stream);
@@ -579,6 +593,7 @@ fn assert_rows_over_both(stream: &mut std::net::TcpStream, sql: &str, want: &[&[
     assert_eq!(read_ready_for_query_status(stream), b'I', "{sql}");
 
     send_length_prefixed_message(stream, b'P', &parse_body("", sql, 0));
+    send_length_prefixed_message(stream, b'D', b"S\0");
     send_length_prefixed_message(stream, b'B', &bind_body("", ""));
     send_length_prefixed_message(stream, b'E', &execute_body("", 0));
     send_length_prefixed_message(stream, b'S', &[]);
@@ -586,6 +601,9 @@ fn assert_rows_over_both(stream: &mut std::net::TcpStream, sql: &str, want: &[&[
     loop {
         let (kind, body) = read_message(stream);
         assert_ne!(kind, b'E', "{sql}");
+        if kind == b'T' {
+            assert_eq!(row_description_names(&body), columns, "{sql}");
+        }
         if kind == b'D' {
             bodies.push(body.clone());
         }
@@ -675,4 +693,46 @@ fn distinct_on_grouped_contexts_and_from_less_over_simple_and_extended() {
     send_simple_query(&mut stream, sql);
     expect_error_response_with_sqlstate(&mut stream, "42703");
     assert_eq!(read_ready_for_query_status(&mut stream), b'I', "{sql}");
+}
+
+/// Issue #4586: FROM なしの隠しキーは列に現れず、拒否は Describe でも同じ SQLSTATE。
+#[test]
+fn distinct_on_describe_hides_keys_and_rejects_like_execute() {
+    let (core, _guard) = new_core_aggregate_docs();
+    let (mut stream, _users_path) = spawn_with_alice(core);
+    for sql in [
+        "SELECT DISTINCT ON (1 + 1) 1 AS x ORDER BY 1 + 1",
+        "SELECT DISTINCT ON (count(*) + 1) 1 AS x ORDER BY count(*) + 1",
+    ] {
+        assert_rows_over_both(&mut stream, sql, &[&["1"]]);
+    }
+    for (sql, code) in [
+        (
+            "SELECT DISTINCT ON (b.lang) a.lang, count(*) FROM docs a JOIN docs b ON a.id = b.id \
+             GROUP BY a.lang",
+            "42803",
+        ),
+        ("SELECT DISTINCT ON (1 + $1) 1", ""),
+        ("SELECT DISTINCT ON (1) 1 ORDER BY 1, $1", ""),
+    ] {
+        send_length_prefixed_message(&mut stream, b'P', &parse_body("", sql, 0));
+        send_length_prefixed_message(&mut stream, b'D', b"S\0");
+        send_length_prefixed_message(&mut stream, b'S', &[]);
+        let mut error = None;
+        loop {
+            let (kind, body) = read_message(&mut stream);
+            if kind == b'E' {
+                error = Some(String::from_utf8_lossy(&body).into_owned());
+            }
+            if kind == b'Z' {
+                break;
+            }
+        }
+        let error = error.unwrap_or_else(|| panic!("{sql}: expected an error"));
+        eprintln!("PROBE {sql} :: {}", error.replace('\0', " "));
+        assert!(!error.contains("CXX000"), "{sql}: {error}");
+        if !code.is_empty() {
+            assert!(error.contains(&format!("C{code}")), "{sql}: {error}");
+        }
+    }
 }

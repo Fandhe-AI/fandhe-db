@@ -2034,7 +2034,7 @@ fn join_group_by_distinct_on_cap_and_rejections() {
 }
 
 /// FROM なしの `ORDER BY` と式キー。期待値は PostgreSQL 17 と同じ。
-// キー内の関数呼び出し・連番は未対応。ほかは PG と同じ拒否。
+// キー内の関数呼び出し・連番と、`DISTINCT ON` の無い FROM なしの `ORDER BY` は未対応。
 // tracked: #4586
 // intentional: docs/design/select-distinct-on.md
 #[test]

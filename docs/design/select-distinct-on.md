@@ -193,6 +193,6 @@ PostgreSQL は受理するが本実装が拒否する形。拒否は固定文言
 | `WITH` 主クエリの出力別名参照、`LIMIT` を持つ CTE を読む主クエリの別名・式 | `42703`／`42601`／`0A000` | 同上 |
 | LATERAL の内側の `GROUP BY` | `0A000` | 集計本文を JOIN の入力にできない |
 | FROM なし・定数枝のキー内の関数呼び出し・連番 | `0A000` | |
-| GROUP BY の無いサブクエリ集計（`IN (SELECT id FROM t GROUP BY id)`） | `42601` | サブクエリの一般の制限 |
+| 集計の無い `GROUP BY` サブクエリ（`IN (SELECT id FROM t GROUP BY id)`） | `42601` | サブクエリの一般の制限 |
 
 `WITH TIES`・ウィンドウ・ビュー本文・カーソル・`EXPLAIN` などの入口は #3534 が受け皿。
