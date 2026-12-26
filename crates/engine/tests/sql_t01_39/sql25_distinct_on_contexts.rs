@@ -703,7 +703,6 @@ fn error_contract_is_identical_for_all_tenants() {
         (format!("SELECT DISTINCT ON ({many}) grp, id, owner FROM dv UNION ALL SELECT grp, id, owner FROM dv"), "54000"),
         (format!("SELECT DISTINCT ON ({many_join}) a.grp, a.id, a.owner {J_BASE}"), "54000"),
         // 併用不可（0A000）。
-        (format!("SELECT DISTINCT ON (a.grp) a.grp, COUNT(*) {J_BASE} GROUP BY a.grp"), "0A000"),
         ("WITH c AS (SELECT DISTINCT ON (grp) grp, id FROM dv ORDER BY grp FETCH FIRST 1 ROWS WITH TIES) SELECT * FROM c".into(), "0A000"),
         // 未知列（42703）。
         (format!("SELECT DISTINCT ON (a.nope) a.grp, a.id, a.owner {J_BASE}"), "42703"),
@@ -1939,6 +1938,87 @@ fn group_by_distinct_on_layer_rejections() {
         ("SELECT * FROM (SELECT DISTINCT ON (owner) grp, count(*) FROM vg GROUP BY grp) t".to_string(), Some("42703")),
         ("(SELECT DISTINCT ON (owner) grp, count(*) FROM vg GROUP BY grp) UNION ALL SELECT grp, id FROM dv".to_string(), Some("42703")),
         ("SELECT d.grp FROM dw, LATERAL (SELECT DISTINCT ON (grp) grp, count(*) FROM dv GROUP BY grp) d".to_string(), Some("0A000")),
+    ] {
+        let err = exec(&sql).expect_err("must be rejected");
+        if let Some(code) = code {
+            assert_eq!(err.wire_code(), code, "{sql}: {err}");
+        }
+    }
+}
+
+/// JOIN の `GROUP BY` 併用: 可視行だけで結合・グループ化し、ON キーごとに整列順の先頭グループを残す。
+#[test]
+fn join_group_by_distinct_on_matches_oracle() {
+    let (core, _g) = build("sql25-don-ctx-join-group", &ROWS, None);
+    each_viewer(|tenant, ap, ctx| {
+        // 結合は id の一致。相手側に同じ id の可視行が複数あればその数だけ重複する。
+        let ids = visible_ids(&ROWS, tenant, ap);
+        let mut groups: std::collections::BTreeMap<(bool, Option<&str>, &str), u64> =
+            Default::default();
+        for (t, id, _, g) in visible(&ROWS, tenant, ap) {
+            let n = ids.iter().filter(|i| **i == id).count() as u64;
+            *groups.entry((g.is_none(), g, t)).or_default() += n;
+        }
+        let mut all: Vec<_> = groups.into_iter().filter(|(_, n)| *n > 0).collect();
+        all.sort_by_key(|((null, g, t), n)| (*null, *g, std::cmp::Reverse(*n), *t));
+        all.dedup_by(|later, kept| later.0 .1 == kept.0 .1);
+        let want: Vec<Vec<Cell>> = all
+            .iter()
+            .map(|((_, g, t), n)| {
+                vec![
+                    text_or_null(*g),
+                    Cell::Text((*t).to_string()),
+                    Cell::Integer(*n),
+                ]
+            })
+            .collect();
+        let from = "FROM dv a JOIN dw b ON a.id = b.id GROUP BY a.grp, a.owner";
+        for sql in [
+            format!("SELECT DISTINCT ON (a.grp) a.grp, a.owner, count(*) AS n {from} ORDER BY a.grp, n DESC, a.owner"),
+            format!("SELECT DISTINCT ON (1) a.grp, a.owner, count(*) AS n {from} ORDER BY 1, 3 DESC, 2"),
+            format!("SELECT DISTINCT ON (g) a.grp AS g, a.owner, count(*) AS n {from} ORDER BY g, n DESC, owner"),
+        ] {
+            assert_eq!(cells_of(&core, ctx, &sql), want, "{tenant} {ap} {sql}");
+            let page = format!("{sql} LIMIT 2 OFFSET 1");
+            let paged: Vec<_> = want.iter().skip(1).take(2).cloned().collect();
+            assert_eq!(cells_of(&core, ctx, &page), paged, "{tenant} {ap} {page}");
+        }
+    });
+}
+
+/// JOIN の `GROUP BY` 併用の上限は重複排除後のグループ数に掛かり、拒否は固定の SQLSTATE になる。
+// intentional: docs/design/select-distinct-on.md
+#[test]
+fn join_group_by_distinct_on_cap_and_rejections() {
+    use engine::sql::mode::SessionState;
+    // grp は 4 種、(grp, owner) の組は 8 以上。
+    let (core, _g) = build("sql25-don-ctx-join-group-cap", &ROWS, Some(5));
+    let ctx = ctx_for("tenant-a", true);
+    let from = "FROM dv a JOIN dw b ON a.id = b.id GROUP BY a.grp, a.owner";
+    let good = format!("SELECT DISTINCT ON (a.grp) a.grp, a.owner, count(*) AS n {from}");
+    assert_eq!(cells_of(&core, &ctx, &good).len(), 4);
+    let plain = format!("SELECT a.grp, a.owner, count(*) AS n {from}");
+    assert_eq!(err_of(&core, &ctx, &plain).0, "54000", "{plain}");
+    let exec = |sql: &str| {
+        let mut session = SessionState::default();
+        session.allow_ddl();
+        core.execute_sql_in_session(&ctx, &mut session, sql)
+    };
+    for (sql, code) in [
+        (format!("{good} ORDER BY n"), Some("42P10")),
+        (
+            format!("SELECT DISTINCT ON (a.grp) count(*) FROM dv a JOIN dw b ON a.id = b.id"),
+            Some("0A000"),
+        ),
+        (format!("EXPLAIN {good}"), Some("0A000")),
+        (format!("CREATE VIEW vj AS {good}"), Some("0A000")),
+        (format!("DECLARE cj CURSOR FOR {good}"), Some("0A000")),
+        (format!("CREATE TABLE tj AS {good}"), None),
+        (format!("INSERT INTO ii {good}"), None),
+        (
+            format!("SELECT DISTINCT ON (a.id) a.grp {from}"),
+            Some("42803"),
+        ),
     ] {
         let err = exec(&sql).expect_err("must be rejected");
         if let Some(code) = code {

@@ -4348,7 +4348,7 @@ pub struct ValidatedJoin {
     /// カタログの同名の表・ビューを読んではならない（読む経路は fail-closed で `Internal`）。
     pub(crate) cte_inputs: Option<Box<JoinCteInputs>>,
     /// `SELECT DISTINCT ON (...)` のキー（Issue #3558。列参照または出力位置の並び）。`Some` のとき
-    /// 非集計形で、束縛段が `ORDER BY` との先頭一致を検査して実効ソートキーを決め、実行段が
+    /// 非集計形か `GROUP BY` 併用形で、束縛段が `ORDER BY` との先頭一致を検査して実効ソートキーを決め、実行段が
     /// ソート後に重複排除する。`cte_inputs`（CTE・派生表の入力）・LATERAL との併用は構文段が持たない。
     pub(crate) distinct_on: Option<Vec<JoinOrderKey>>,
 }
@@ -26396,7 +26396,8 @@ fn parse_join_syntax(
         }
     }
 
-    if distinct_on.is_some() && aggregate.is_some() {
+    // `GROUP BY` の無い集計との併用は、単一表と同じく `0A000`。
+    if distinct_on.is_some() && aggregate.is_some() && !has_group_by {
         return Err(SqlSurfaceError::feature_not_supported(
             "SELECT DISTINCT ON cannot be combined with aggregates, GROUP BY, HAVING or window functions",
         ));
