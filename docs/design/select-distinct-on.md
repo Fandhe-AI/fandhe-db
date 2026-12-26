@@ -194,6 +194,7 @@ PostgreSQL は受理するが本実装が拒否する形。拒否は固定文言
 | データ変更 CTE を持つ文の主クエリの JOIN | `0A000` | 同上 |
 | `WITH` 主クエリの出力別名参照、`LIMIT` を持つ CTE を読む主クエリの別名・式 | `42703`／`42601`／`0A000` | 同上 |
 | JOIN の `GROUP BY ROLLUP`／`CUBE`／`GROUPING SETS` | `42601` | `DISTINCT ON` が無くても同じ |
+| 集合演算の定数枝の裸の `current_schema`（キーを含む） | `22000` | `DISTINCT ON` が無くても同じ |
 | LATERAL の内側の `GROUP BY` | `0A000` | 集計本文を JOIN の入力にできない |
 | FROM なし・定数枝のキー内の関数呼び出し・連番 | `0A000` | |
 | 集計の無い `GROUP BY` サブクエリ（`IN (SELECT id FROM t GROUP BY id)`） | `42601` | サブクエリの一般の制限 |

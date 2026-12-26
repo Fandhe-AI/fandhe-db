@@ -28,3 +28,4 @@ Q SELECT DISTINCT ON (count) count(*)
 Q SELECT DISTINCT ON (1) count(*) ORDER BY count
 Q SELECT DISTINCT ON (1) count(*) ORDER BY count + 1
 Q SELECT DISTINCT ON (1) true ORDER BY true
+Q SELECT DISTINCT ON (1) upper('a') ORDER BY upper

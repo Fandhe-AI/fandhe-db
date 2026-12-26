@@ -2120,6 +2120,19 @@ fn from_less_distinct_on_implicit_output_names() {
         assert_eq!(result.rows.len(), 1, "{sql}");
         assert_eq!(result.columns.len(), 1, "{sql}");
     }
+    // 集合演算の定数枝も同じ名前解決を通る。
+    let sql = "SELECT DISTINCT ON (count) count(*) UNION ALL SELECT count(*) FROM dv";
+    let result = core
+        .execute_sql(&ctx, sql)
+        .unwrap_or_else(|e| panic!("{sql}: {} {e}", e.wire_code()));
+    assert_eq!(result.rows.len(), 2, "{sql}");
+    // 定数枝の裸の `current_schema` は `DISTINCT ON` の無い同形と同じく拒否する。
+    for sql in [
+        "SELECT current_schema UNION ALL SELECT owner FROM dv",
+        "SELECT DISTINCT ON (current_schema) 1 UNION ALL SELECT id FROM dv",
+    ] {
+        assert_eq!(err_of(&core, &ctx, sql).0, "22000", "{sql}");
+    }
     for (sql, code) in [
         (
             "SELECT DISTINCT ON (1) count(*), count(1) ORDER BY count",
