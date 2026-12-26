@@ -703,7 +703,7 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 ### 受理した形
 
 - 一時表の単一表走査。受理する投影・`ORDER BY`・`LIMIT`・`WITH TIES` は永続表と同じ。走査は一時コア、名前の解決・権限・採番は永続側の Tx が行う（`core/routine_call.rs`・`core/temp_route.rs`）。
-- 定数の `NULL`（`NULL`・その `CAST`・それを片側に持つ二項演算・第 1 引数に持つ `NULLIF`）により PG が呼ばない `nextval`・`currval`。行の値の代入前に除く（`sql::routine_fold::elide_constant_null_calls`）。名前と権限の事前検証は除く前の式で行う。
+- 定数の `NULL`（`NULL`・その `CAST`・それを片側に持つ二項演算・第 1 引数に持つ `NULLIF`）により PG が呼ばない `nextval`・`currval`。ルーチン本体の外で、行の値の代入前に除く（`sql::routine_fold::elide_constant_null_calls`）。名前と権限の事前検証は除く前の式で行う。
 - 単一表走査の投影の、行に依存する式（列を型付きリテラルへ置き換えて定数式の経路で評価する）と、`CASE`・`COALESCE` の枝の中の呼び出し。到達した枝だけを採番し、評価した条件は固定する。
 - `FROM` なし `SELECT` の枝の中と `WHERE` の中の呼び出し。`LIMIT 0` は `WHERE` も起動しない。
 - 採番項目を参照する `ORDER BY`（別名・序数・既定の列名・同じ式。採番項目が 1 つの文だけ）。全行を走査順に採番してから並べ替える。`FETCH FIRST n ROWS WITH TIES`、行ロック句。
@@ -742,6 +742,7 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 - 型なしの `NULL` を片側に持つ `FROM` つきの演算（`NULL + nextval(..)`）は `0A000`、投影の比較（`NULL::int = nextval(..)`）は `42601`。PG はどちらも 0 消費で受理する（本 Issue の前から。`tracked: #4587`）。
 - 定数の `NULL` を引数にした関数（`abs(NULL::int) + nextval(..)`）の畳み込みと、利用者定義関数を含む部分式は対象外で、本実装は消費する（`tracked: #4587`）。
 - 定数の `NULL` により呼ばれない採番でも、名前と権限は検査する（`42P01`・`42501`）。
+- ルーチン本体（`DO`・関数・トリガ）では省かず消費する。本体の変数が定数の `NULL` と区別できないため。PG 17.11 は、変数の代入式 `y := v + nextval(..)` は毎回消費、`SELECT v + nextval(..) INTO y` は 7 回の呼び出しで 2 回消費（`FROM` つきは 0）で、後の 2 形と本体のリテラル `NULL::int` は本実装が多く消費する（`tracked: #4587`）。
 - 途中の失敗では採番を先に評価するため、PG が 0 消費の形（`a / 0 + nextval(..)`）でも消費することがある。行は返さない。
 - `SELECT` の式で 2^53 を超える整数の演算は `22003`（#4211 からの差）。払い出し値が 2^53 を超える `CASE`・`COALESCE` の枝も評価時に `22003` で、消費は戻らない（`tracked: #4587`）。PG は受理する。
 - 名前と権限は走査の前に検査するため、0 行でも `42P01`・`42501` を返す（#4280 からの差）。

@@ -611,6 +611,31 @@ fn non_constant_null_still_consumes() {
     }
 }
 
+/// ルーチン本体の変数の `NULL` は定数ではなく、呼び出しを省かない（PostgreSQL 17.11 は代入式
+/// `y := v + nextval(..)` で毎回消費する）。
+#[test]
+fn null_variables_in_routine_bodies_still_consume() {
+    let (core, _g, mut s) = setup_rows("sql4587_null_variable", &[1]);
+    for (name, stmt) in [
+        ("f1", "SELECT v + nextval('sq') INTO y"),
+        ("f2", "y := v + nextval('sq')"),
+        ("f3", "SELECT v + nextval('sq') INTO y FROM t"),
+    ] {
+        let sql = format!(
+            "CREATE FUNCTION {name}() RETURNS bigint LANGUAGE plpgsql AS $$ DECLARE v integer; y bigint; BEGIN {stmt}; RETURN y; END $$"
+        );
+        auto(&core, &mut s, &sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    for (i, name) in ["f1", "f2", "f3"].into_iter().enumerate() {
+        let before = next(&core, &mut s, "sq");
+        assert_eq!(
+            grid(auto(&core, &mut s, &format!("SELECT {name}()"))),
+            vec![vec![None]]
+        );
+        assert_eq!(next(&core, &mut s, "sq"), before + 2, "{i}: {name}");
+    }
+}
+
 /// 呼び出しを省く形でも、名前は実行前に解決する。
 #[test]
 fn constant_null_operand_still_resolves_names() {

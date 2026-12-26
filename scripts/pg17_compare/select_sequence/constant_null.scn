@@ -52,3 +52,14 @@ Q BEGIN READ ONLY
 Q SELECT NULL::int + nextval('sq') FROM t
 Q ROLLBACK
 Q SELECT nextval('sq')
+# PL/pgSQL の NULL の変数は定数ではなく、代入式は毎回消費する。`SELECT ... INTO` の形は PG17 の
+# 実行計画で消費数が変わるため流さない。
+Q CREATE FUNCTION f2() RETURNS bigint LANGUAGE plpgsql AS $$ DECLARE v int; y bigint; BEGIN y := v + nextval('sq'); RETURN y; END $$
+Q SELECT f2()
+Q SELECT f2()
+Q SELECT f2()
+Q SELECT f2()
+Q SELECT f2()
+Q SELECT f2()
+Q SELECT f2()
+Q SELECT nextval('sq')

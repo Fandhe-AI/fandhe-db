@@ -75,6 +75,28 @@ fn sequence_func_of(name: &str) -> Option<crate::sql::allowlist::SequenceFunc> {
     }
 }
 
+thread_local! {
+    /// ルーチン本体の実行の入れ子の深さ。
+    static ROUTINE_BODY: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// ルーチン本体の実行区間を現スレッドへ張る RAII。本体の変数は型付きリテラルへ置き換わり定数の
+/// `NULL` と区別できないため、この区間は [`elide_constant_null_calls`] が何も除かない。
+pub(crate) struct RoutineBodyScope;
+
+impl RoutineBodyScope {
+    pub(crate) fn enter() -> Self {
+        ROUTINE_BODY.with(|c| c.set(c.get().saturating_add(1)));
+        Self
+    }
+}
+
+impl Drop for RoutineBodyScope {
+    fn drop(&mut self) {
+        ROUTINE_BODY.with(|c| c.set(c.get().saturating_sub(1)));
+    }
+}
+
 /// 定数の `NULL` か（`NULL`・その `CAST`・それを片側に持つ二項演算・第 1 引数に持つ `NULLIF`）。
 fn is_constant_null(e: &Expr) -> bool {
     match e {
@@ -93,6 +115,9 @@ pub(crate) fn elide_constant_null_calls(
     e: &Expr,
     registry: &UdfRegistry,
 ) -> Result<Expr, SqlSurfaceError> {
+    if ROUTINE_BODY.with(std::cell::Cell::get) > 0 {
+        return Ok(e.clone());
+    }
     Folder::new(registry, FoldMode::ElideConstantNull).fold(e, Position::Always)
 }
 
