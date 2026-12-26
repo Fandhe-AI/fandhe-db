@@ -643,3 +643,36 @@ fn distinct_on_lateral_chain_and_group_by_over_simple_and_extended() {
         &[&["en", "1"], &["ja", "2"], &["xx", "1"]],
     );
 }
+
+/// Issue #4586: 派生表・CTE 本文・集合演算の枝・JOIN の `GROUP BY` 併用と、FROM なしの式キー。
+/// 先頭不一致と未知列が同時にある `WITH` 主クエリは 42703。
+#[test]
+fn distinct_on_grouped_contexts_and_from_less_over_simple_and_extended() {
+    let (core, _guard) = new_core_aggregate_docs();
+    let (mut stream, _users_path) = spawn_with_alice(core);
+    let groups: &[&[&str]] = &[&["en", "1"], &["ja", "2"], &["xx", "1"]];
+
+    for sql in [
+        "SELECT lang, n FROM (SELECT DISTINCT ON (lang) lang, count(*) AS n FROM docs \
+         GROUP BY lang) t ORDER BY lang",
+        "WITH c AS (SELECT DISTINCT ON (lang) lang, count(*) AS n FROM docs GROUP BY lang) \
+         SELECT lang, n FROM c ORDER BY lang",
+        "SELECT DISTINCT ON (lang) lang, count(*) FROM docs GROUP BY lang \
+         UNION ALL SELECT lang, count(*) FROM docs WHERE id = 999 GROUP BY lang ORDER BY 1",
+        "SELECT DISTINCT ON (a.lang) a.lang, count(*) FROM docs a JOIN docs b ON a.id = b.id \
+         GROUP BY a.lang ORDER BY a.lang",
+    ] {
+        assert_rows_over_both(&mut stream, sql, groups);
+    }
+    assert_rows_over_both(
+        &mut stream,
+        "SELECT DISTINCT ON (1 + 1) 1 AS x ORDER BY 1 + 1",
+        &[&["1"]],
+    );
+
+    let sql =
+        "WITH c AS (SELECT lang, id FROM docs) SELECT DISTINCT ON (nope) lang FROM c ORDER BY id";
+    send_simple_query(&mut stream, sql);
+    expect_error_response_with_sqlstate(&mut stream, "42703");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'I', "{sql}");
+}

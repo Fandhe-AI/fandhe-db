@@ -19,3 +19,5 @@ Q WITH c AS (SELECT grp, id FROM dv) SELECT DISTINCT ON (c.grp) c.grp, c.id, dw.
 Q WITH c AS (SELECT grp, id FROM dv) SELECT DISTINCT ON (c.grp) c.grp, c.id, dw.tag FROM c LEFT JOIN dw ON c.id = dw.id ORDER BY c.grp, c.id DESC
 Q SELECT DISTINCT ON (s.grp) s.grp, s.id, dw.tag FROM (SELECT grp, id FROM dv) s JOIN dw ON s.id = dw.id ORDER BY s.grp, s.id DESC
 Q WITH c AS (SELECT grp, id FROM dv) SELECT DISTINCT ON (c.grp) c.grp, c.id FROM c JOIN dw ON c.id = dw.id ORDER BY c.id
+Q WITH c AS (SELECT grp, id FROM dv) SELECT DISTINCT ON (nope) grp FROM c ORDER BY id
+Q WITH c AS (SELECT grp, id FROM dv) SELECT DISTINCT ON (id) grp FROM c ORDER BY grp

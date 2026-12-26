@@ -30,3 +30,7 @@ Q CREATE VIEW vg AS SELECT k, sub, n FROM g
 Q SELECT DISTINCT ON (k) k, sub, count(*) FROM vg GROUP BY k, sub ORDER BY k, sub
 Q CREATE VIEW va (a, b) AS SELECT k, sub FROM g
 Q SELECT DISTINCT ON (a) a, b, count(*) FROM va GROUP BY a, b ORDER BY a, b
+Q SELECT k, c FROM (SELECT DISTINCT ON (k) k, count(*) AS c FROM g GROUP BY k) t ORDER BY k
+Q WITH c AS (SELECT DISTINCT ON (k) k, sub, count(*) AS n FROM g GROUP BY k, sub ORDER BY k, sub) SELECT k, sub, n FROM c ORDER BY k
+Q SELECT DISTINCT ON (k) k, count(*) AS c FROM g GROUP BY ROLLUP (k) ORDER BY k, c DESC
+Q SELECT DISTINCT ON (k) k, count(*) FROM g GROUP BY k UNION ALL SELECT k, count(*) FROM g GROUP BY k ORDER BY 1, 2
