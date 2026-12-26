@@ -149,6 +149,8 @@ PostgreSQL は `ORDER BY` なし（および ON キーだけの `ORDER BY`）で
 - 集合演算の定数枝の集計項目と式の ON キーは #4586 で受理した
 - PG17 照合: `scripts/pg17_compare/distinct_on/from_less_const.scn` が全件一致（集計・HAVING の 0/1 行、定数枝の UNION／UNION ALL、範囲外の序数 `42P10`、未知列 `42703`）
 - PG17 照合: `from_less.scn` の `ORDER BY`・式キーを含め一致（`postgres:17.11`）
+- キーの裸の名前は、`AS` が無くても項目の暗黙の出力名（`count`・`version` など）を指せる。裸の `current_schema` は列名でなく式。`NULL`・真偽値は定数で、明示の別名だけが指せる
+- 差（`DISTINCT ON` の無い同形も同じ）: `current_schema` の列の型 OID は PostgreSQL の `name` でなく `text`
 
 ## 9. WITH 主クエリとその JOIN（Issue #4586）
 
@@ -169,7 +171,7 @@ PostgreSQL は `ORDER BY` なし（および ON キーだけの `ORDER BY`）で
 
 ## 10. GROUP BY との併用（Issue #4586）
 
-- 受理: セッション最上位の単一表・畳み込み可能ビュー・`WITH` 主クエリ・サブクエリ内側・CTE 本文・派生表・集合演算の枝・JOIN。`HAVING`・`LIMIT`／`OFFSET`・式の `GROUP BY` キー・`ROLLUP`／`CUBE`／`GROUPING SETS` と併用できる
+- 受理: セッション最上位の単一表・畳み込み可能ビュー・`WITH` 主クエリ・サブクエリ内側・CTE 本文・派生表・集合演算の枝・JOIN。`HAVING`・`LIMIT`／`OFFSET`・式の `GROUP BY` キー・`ROLLUP`／`CUBE`／`GROUPING SETS`（JOIN を除く。§11）と併用できる
 - 解決: ON キーは `ORDER BY` と同じ解析器・束縛器で解決する（`GroupByClause::order_by` の末尾に置くため、非公開列の検査も同じ）。方向・`NULLS` は `42601`。同じ式・同じ集計は出力名や序数の書き方が違っても同じキー
 - 実行: グループの整列後、`OFFSET`／`LIMIT` より前に、先頭キーが等しい連続グループの先頭だけを残す。結果行数上限（`54000`）は重複排除後のグループ数に掛かる。`ORDER BY` で決まらない同点はグループキー昇順の先頭
 - `0A000` のまま: `WITH TIES`・ウィンドウとの併用・`EXPLAIN`。JOIN の集計形は、ON キーがグループキーでなければ `42803`。同じ組のグループの代表はグループキー昇順の先頭
@@ -191,6 +193,7 @@ PostgreSQL は受理するが本実装が拒否する形。拒否は固定文言
 | 自己参照 CTE を読む主クエリの JOIN | `0A000`／`42601` | `DISTINCT ON` が無くても拒否する |
 | データ変更 CTE を持つ文の主クエリの JOIN | `0A000` | 同上 |
 | `WITH` 主クエリの出力別名参照、`LIMIT` を持つ CTE を読む主クエリの別名・式 | `42703`／`42601`／`0A000` | 同上 |
+| JOIN の `GROUP BY ROLLUP`／`CUBE`／`GROUPING SETS` | `42601` | `DISTINCT ON` が無くても同じ |
 | LATERAL の内側の `GROUP BY` | `0A000` | 集計本文を JOIN の入力にできない |
 | FROM なし・定数枝のキー内の関数呼び出し・連番 | `0A000` | |
 | 集計の無い `GROUP BY` サブクエリ（`IN (SELECT id FROM t GROUP BY id)`） | `42601` | サブクエリの一般の制限 |
