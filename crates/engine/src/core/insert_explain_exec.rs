@@ -224,14 +224,18 @@ impl EngineCore {
                     .implicit_limit
                     .and_then(|n| usize::try_from(n).ok())
                     .map(|n| ExplainLimitsScope::enter(crate::result_limits::ResultLimits::new(n)));
-                let outcome = match schema_txn {
-                    Some(w) => self.execute_explain_in_writer(ctx, session, (**t).clone(), w)?,
-                    None => self.execute_validated_in_session(
+                let explain = Statement::Explain((**t).clone());
+                let outcome =
+                    self.run_with_schema_fn(
                         ctx,
                         session,
-                        Statement::Explain((**t).clone()),
-                    )?,
-                };
+                        schema_txn,
+                        &explain,
+                        |s| match schema_txn {
+                            Some(w) => self.execute_explain_in_writer(ctx, s, (**t).clone(), w),
+                            None => self.execute_validated_in_session(ctx, s, explain.clone()),
+                        },
+                    )?;
                 let SqlOutcome::Explain(result) = outcome else {
                     return Err(internal());
                 };

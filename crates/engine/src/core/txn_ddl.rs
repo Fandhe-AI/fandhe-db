@@ -1545,11 +1545,12 @@ fn post_ddl_view_body_allowed(session: &SessionState, body: &Statement) -> bool 
 /// （[`post_ddl_insert_select_inner_allowed`]）と判定を共有し、2 か所に持たない。違いは 1 つだけで、ルーチンを呼ぶ
 /// `ConstSelect` は拒否する（CTAS の投入は `INSERT ... SELECT` の本体段と別の経路で評価するため、本体段の拒否に
 /// 頼れない。DDL を積んだ Tx ではルーチンを呼ばない決定〔#3854〕に沿う）。文言は固定で、対象の名前・存在を含めない。
-/// 入口（`core/txn_ctas.rs`）が内側の検証の後・DDL の印の前に呼ぶ。`schema_changed` は SCHEMA の DDL を積んだ Tx か。
+/// 入口（`core/txn_ctas.rs`）が内側の検証の後・DDL の印の前に呼ぶ。`schema_changed` は SCHEMA の DDL を積んだ Tx か、`calls_schema_fn` は内側が `current_schema` 系の呼び出しを含むか。
 pub(super) fn check_post_ddl_ctas_inner(
     session: &SessionState,
     stmt: &Statement,
     schema_changed: bool,
+    calls_schema_fn: bool,
 ) -> Result<(), SqlSurfaceError> {
     let allowed = match stmt {
         // SCHEMA の DDL を積んだ Tx は、`current_schema()`・`current_schemas()` を含む定数 SELECT も拒否する（`INSERT ... SELECT` と同じ）。
@@ -1558,7 +1559,10 @@ pub(super) fn check_post_ddl_ctas_inner(
                 && !crate::sql::const_select::calls_routine(v, session.udfs())
                 && post_ddl_insert_select_inner_allowed(session, stmt)
         }
-        other => post_ddl_insert_select_inner_allowed(session, other),
+        other => {
+            !(schema_changed && calls_schema_fn)
+                && post_ddl_insert_select_inner_allowed(session, other)
+        }
     };
     if allowed {
         Ok(())

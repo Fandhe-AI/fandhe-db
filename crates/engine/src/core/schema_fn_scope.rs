@@ -1,7 +1,8 @@
 //! 表を読む `SELECT` で `current_schema()`・`current_schemas()` の値を束縛へ渡す結線（TABLE-27。
 //! 設計記録 `docs/design/system-catalog-tenant-boundary.md`）。
 //!
-//! - 開くのは最上位の読み取り文の入口だけ。共有の実行本体の中では開かない（定義・書き込みの文脈を閉じたままにする）
+//! - 開くのは読み取りの区間（最上位の読み取り文と、`EXPLAIN`・`COPY ... TO`・`DECLARE`・`INSERT ... SELECT`・CTAS の
+//!   内側の読み取り）だけ。共有の実行本体の中では開かない（定義・書き込みの文脈を閉じたままにする）
 //! - 値は、束縛が 2 関数に当たった文だけが解決し、同じ文を 1 回だけやり直す（`USING PLAN` は
 //!   構文上 2 関数を含む文だけが、束縛の前に解決する）
 //! - 値は自テナントのキーの点照会と USAGE 判定から作る
@@ -14,7 +15,8 @@ use crate::sql::search_path::{SchemaFnMode, SchemaFnScope, SchemaFnValues};
 use crate::sql::transaction::{SessionTransaction, TxnReadSource};
 
 /// `current_schema` 系を開いてよい読み取り文の形（Execute と Describe が共有する許可リスト）。
-/// FROM なしの `SELECT`・`EXPLAIN`・再帰 CTE・`FROM` の関数呼び出しは含まない。
+/// FROM なしの `SELECT`・`EXPLAIN`（[`resolution`] が対象の文で判定する）・再帰 CTE・`FROM` の関数呼び出しは
+/// 含まない。
 pub(super) fn opens_schema_fn(stmt: &Statement) -> bool {
     match stmt {
         Statement::Select(_)
@@ -45,6 +47,11 @@ enum Resolution {
 /// 先に解決し、含まない文は SCHEMA を照会しない。
 fn resolution(stmt: &Statement) -> Resolution {
     match stmt {
+        // `EXPLAIN` は対象の読み取り文と同じ時期に解決する。Describe は結果列が固定なので
+        // [`opens_schema_fn`] には含めない。
+        Statement::Explain(target) => {
+            resolution(&crate::sql::explain_analyze::executable_statement(target))
+        }
         Statement::Select(v) if v.using_plan().is_some() => {
             if v.calls_schema_fn {
                 Resolution::Eager
@@ -99,28 +106,31 @@ impl EngineCore {
         session: &mut SessionState,
         writer: Option<&redb::WriteTransaction>,
         stmt: &Statement,
-        mut run: impl FnMut(&mut SessionState) -> Result<T, SqlSurfaceError>,
+        run: impl FnMut(&mut SessionState) -> Result<T, SqlSurfaceError>,
     ) -> Result<T, SqlSurfaceError> {
-        match resolution(stmt) {
-            Resolution::None => return run(session),
-            Resolution::Eager => {
-                let values = self.schema_fn_values(ctx, session, writer)?;
-                let _scope = SchemaFnScope::enter(SchemaFnMode::Values(values));
-                return run(session);
-            }
-            Resolution::OnDemand => {}
-        }
-        // 認可と同じ時点で読むため、固定したスナップショットはやり直しまで残す。
-        let _retain = super::autocommit_read_point::RetainPinScope::enter();
-        let (scope, miss) = SchemaFnScope::unresolved();
-        let result = run(session);
-        drop(scope);
-        if !miss.get() {
-            return result;
-        }
-        let values = self.schema_fn_values(ctx, session, writer)?;
-        let _scope = SchemaFnScope::enter(SchemaFnMode::Values(values));
-        run(session)
+        drive(
+            resolution(stmt),
+            session,
+            |s| self.schema_fn_values(ctx, s, writer),
+            run,
+        )
+    }
+
+    /// `COPY (<SELECT>) TO` の走査版の [`Self::run_with_schema_fn`]。
+    /// - `self` は SCHEMA を持つ永続側のコア（一時表の走査でも値は永続側で解決する）
+    pub(super) fn run_copy_to_with_schema_fn<T>(
+        &self,
+        ctx: &PolicyContext,
+        session: &SessionState,
+        writer: Option<&redb::WriteTransaction>,
+        mut scan: impl FnMut() -> Result<T, SqlSurfaceError>,
+    ) -> Result<T, SqlSurfaceError> {
+        drive(
+            Resolution::OnDemand,
+            &mut (),
+            |_| self.schema_fn_values(ctx, session, writer),
+            |_| scan(),
+        )
     }
 
     /// 読み取り文の autocommit（と、セッションを持たない入口）の実行。
@@ -134,6 +144,35 @@ impl EngineCore {
             self.execute_validated_in_session(ctx, s, stmt.clone())
         })
     }
+}
+
+/// 解決の時期 `resolution` に従ってスコープを張り、`run` を実行する（やり直しは最大 1 回）。
+fn drive<S, T>(
+    resolution: Resolution,
+    state: &mut S,
+    values: impl Fn(&S) -> Result<SchemaFnValues, SqlSurfaceError>,
+    mut run: impl FnMut(&mut S) -> Result<T, SqlSurfaceError>,
+) -> Result<T, SqlSurfaceError> {
+    match resolution {
+        Resolution::None => return run(state),
+        Resolution::Eager => {
+            let values = values(state)?;
+            let _scope = SchemaFnScope::enter(SchemaFnMode::Values(values));
+            return run(state);
+        }
+        Resolution::OnDemand => {}
+    }
+    // 認可と同じ時点で読むため、固定したスナップショットはやり直しまで残す。
+    let _retain = super::autocommit_read_point::RetainPinScope::enter();
+    let (scope, miss) = SchemaFnScope::unresolved();
+    let result = run(state);
+    drop(scope);
+    if !miss.get() {
+        return result;
+    }
+    let values = values(state)?;
+    let _scope = SchemaFnScope::enter(SchemaFnMode::Values(values));
+    run(state)
 }
 
 #[cfg(test)]
@@ -172,5 +211,20 @@ mod tests {
             assert_eq!(of(&sql), Resolution::Eager, "{sql}");
         }
         assert_eq!(of("SELECT path FROM files LIMIT 1"), Resolution::OnDemand);
+        // `EXPLAIN` は対象の文と同じ。
+        assert_eq!(
+            of("EXPLAIN SELECT path FROM files LIMIT 1"),
+            Resolution::OnDemand
+        );
+        assert_eq!(
+            of(&format!("EXPLAIN SELECT path FROM files {tail}")),
+            Resolution::None
+        );
+        assert_eq!(
+            of(&format!(
+                "EXPLAIN SELECT current_schema() FROM files {tail}"
+            )),
+            Resolution::Eager
+        );
     }
 }

@@ -1,9 +1,10 @@
-//! 表を読む `SELECT` の `current_schema()`・`current_schemas()`（TABLE-27 のポインタ。親 #3562）。
+//! 表を読む文の `current_schema()`・`current_schemas()`（TABLE-27 のポインタ。親 #3562）。
 //!
 //! 検証する契約: 値が FROM なしの形と一致する／同じ Tx の未 commit の SCHEMA と `search_path` に追随する／
-//! JOIN の条件で使える／定義・書き込みの文脈は閉じたまま／他テナントの有無で応答が変わらない。
+//! JOIN の条件と、`EXPLAIN`・`COPY ... TO`・`DECLARE`・`INSERT ... SELECT`・CTAS・採番項目の内側で使える／
+//! 定義・書き込みの文脈は閉じたまま／他テナントの有無で応答が変わらない。
 
-use engine::core::EngineCore;
+use engine::core::{CopyPlan, EngineCore};
 use engine::sql::mode::SessionState;
 use engine::sql::SqlOutcome;
 
@@ -157,11 +158,11 @@ fn join_conditions_accept_schema_functions() {
         let sql = format!("{select} {tail} ORDER BY a.id");
         assert_eq!(run(&core, &mut s, &sql), ids(&want), "{tail}");
     }
-    // `ALL`・逆順・書き込みの結合条件は構文として受理しない。
+    // `ALL`・書き込みの結合条件は構文として受理しない。
     for sql in [
         "SELECT a.id FROM public.n a JOIN public.m b ON a.id = b.id \
          WHERE a.ns = ALL (current_schemas(false))",
-        "SELECT a.id FROM public.n a JOIN public.m b ON a.id = b.id WHERE current_schema() = a.ns",
+        "UPDATE public.n SET ns = 'z' FROM public.m b WHERE n.id = b.id AND current_schema() = n.ns",
         "UPDATE public.n SET ns = 'z' FROM public.m b WHERE n.id = b.id AND n.ns = current_schema()",
         "DELETE FROM public.n USING public.m b WHERE n.id = b.id AND n.ns = current_schema()",
     ] {
@@ -206,10 +207,10 @@ fn join_subscript_accepts_only_numeric_literals() {
     }
 }
 
-/// `DECLARE` の問い合わせは開かない。CTE の本体と派生表の中の 2 関数はビュー本文の文法で閉じる。
+/// CTE の本体と派生表の中の 2 関数はビュー本文の文法で閉じる。
 // tracked: #4530
 #[test]
-fn cursor_cte_body_and_derived_table_stay_closed() {
+fn cte_body_and_derived_table_stay_closed() {
     let (core, _g) = world("sql4530-inner", false);
     let mut s = session_for("alice");
     for sql in [
@@ -220,18 +221,6 @@ fn cursor_cte_body_and_derived_table_stay_closed() {
     ] {
         let r = run(&core, &mut s, sql);
         assert!(r.starts_with("42601|"), "{sql}: {r}");
-    }
-    let declare = "DECLARE cu CURSOR FOR SELECT current_schema() FROM n";
-    for extended in [false, true] {
-        let mut t = core.new_session_transaction();
-        tx_ok(&core, &mut s, &mut t, "BEGIN");
-        let r = if extended {
-            verdict(&wire_ext(&core, "alice", &mut s, &mut t, declare))
-        } else {
-            verdict(&tx_as(&core, "alice", &mut s, &mut t, declare))
-        };
-        assert_eq!(r, FIXED, "extended={extended}");
-        tx_ok(&core, &mut s, &mut t, "ROLLBACK");
     }
 }
 
@@ -339,7 +328,7 @@ fn prepared_statement_follows_the_current_path() {
 }
 
 /// 開かない文脈は固定文言で閉じ、何も作らず、行も変えない。定義の文脈は意図した拒否で、
-/// CTAS・`INSERT ... SELECT`・`EXPLAIN`・FROM のある文の裸の形は未対応。
+/// FROM のある文の裸の形は未対応。
 // tracked: #4530
 // intentional: docs/design/schema-tenant-namespace.md
 #[test]
@@ -353,19 +342,23 @@ fn definition_and_write_contexts_stay_closed() {
         "CREATE VIEW v AS SELECT id FROM n WHERE EXISTS (SELECT 1 FROM m WHERE ns = current_schema())",
         "CREATE VIEW v AS SELECT id FROM n WHERE ns = pg_catalog.current_schema()",
         "CREATE MATERIALIZED VIEW v AS SELECT id, current_schema() AS s FROM n",
-        "CREATE TABLE v AS SELECT id, current_schema() AS s FROM n",
-        "INSERT INTO n (id, ns) SELECT id + 10, current_schema() FROM m",
+        "INSERT INTO n (id, ns) SELECT id + 10, ns FROM m RETURNING current_schema()",
         "DELETE FROM n WHERE ns = current_schema()",
         "SELECT id FROM n WHERE ns = current_schema() FOR UPDATE",
-        "EXPLAIN SELECT id FROM n WHERE ns = current_schema()",
         "SELECT x FROM generate_series(1, 2) AS g(x) WHERE current_schema() = 'public'",
         "WITH RECURSIVE r(k) AS (SELECT id FROM n WHERE ns = current_schema() \
+         UNION ALL SELECT k + 1 FROM r WHERE k < 2) SELECT k FROM r",
+        "EXPLAIN WITH RECURSIVE r(k) AS (SELECT id FROM n WHERE ns = current_schema() \
          UNION ALL SELECT k + 1 FROM r WHERE k < 2) SELECT k FROM r",
     ] {
         assert_eq!(run(&core, &mut s, sql), FIXED, "{sql}");
     }
     // 定義ごとの構文・束縛の検査で閉じる形。
     for (sql, want) in [
+        (
+            "INSERT INTO n (id, ns) VALUES (9, current_schema())",
+            "42601|unsupported SQL syntax: only built-in functions are allowed in a constant expression",
+        ),
         (
             "CREATE TABLE v (id BIGINT PRIMARY KEY, n TEXT DEFAULT current_schema())",
             "42601|unsupported SQL syntax: only built-in functions are allowed in a constant expression",
@@ -453,29 +446,442 @@ fn locking_and_substatement_paths_stay_closed() {
     }
 }
 
-/// `COPY ... TO` の問い合わせは開かない（autocommit と明示 Tx の両方）。
-// tracked: #4530
+/// `COPY ... TO` の結果の行。拒否は `wire_code|文言`。
+fn copy_rows<'a>(
+    core: &'a EngineCore,
+    s: &SessionState,
+    t: Option<&mut engine::sql::transaction::SessionTransaction<'a>>,
+    query: &str,
+) -> String {
+    let sql = format!("COPY ({query}) TO STDOUT");
+    let plan = match t {
+        Some(t) => core.begin_copy_in_txn(&ctx("alice"), s, t, &sql),
+        None => core.begin_copy(&ctx("alice"), s, &sql),
+    };
+    match plan {
+        Ok(CopyPlan::To(_, result, _)) => {
+            format!(
+                "rows {:?}",
+                result.rows.iter().map(|r| &r.cells).collect::<Vec<_>>()
+            )
+        }
+        Ok(CopyPlan::From(_)) => "from".to_string(),
+        Err(e) => format!("{}|{e}", e.wire_code()),
+    }
+}
+
+/// `COPY ... TO` の問い合わせはリテラルで書いた形と同じ行を返し、同じ Tx の未 commit の SCHEMA に追随する。
 #[test]
-fn copy_to_query_stays_closed() {
+fn copy_to_query_matches_the_literal_form() {
     let (core, _g) = world("sql4530-copy", false);
     let mut s = session_for("alice");
-    for sql in [
-        "COPY (SELECT current_schema() FROM n) TO STDOUT",
-        "COPY (SELECT id FROM n WHERE ns = current_schema()) TO STDOUT",
-        "COPY (SELECT count(*) FROM n WHERE ns = current_schema()) TO STDOUT",
-        "COPY (SELECT id FROM n WHERE ns = ANY (current_schemas(false))) TO STDOUT",
+    run(&core, &mut s, "SET search_path TO s0, public");
+    for (got, want) in [
+        (
+            "SELECT current_schema() FROM public.n WHERE id = 1",
+            "SELECT ns FROM public.n WHERE id = 2",
+        ),
+        (
+            "SELECT id FROM public.n WHERE ns = current_schema()",
+            "SELECT id FROM public.n WHERE ns = 's0'",
+        ),
+        (
+            "SELECT count(*) FROM public.n WHERE ns = current_schema()",
+            "SELECT count(*) FROM public.n WHERE ns = 's0'",
+        ),
+        (
+            "SELECT id FROM public.n WHERE ns = ANY (current_schemas(false))",
+            "SELECT id FROM public.n WHERE ns = 's0' OR ns = 'public'",
+        ),
     ] {
-        let Err(e) = core.begin_copy(&ctx("alice"), &s, sql) else {
-            panic!("{sql}")
-        };
-        assert_eq!(format!("{}|{e}", e.wire_code()), FIXED, "{sql}");
+        let expected = copy_rows(&core, &s, None, want);
+        assert!(expected.starts_with("rows [["), "{want}: {expected}");
+        assert_eq!(copy_rows(&core, &s, None, got), expected, "{got}");
         let mut t = core.new_session_transaction();
         tx_ok(&core, &mut s, &mut t, "BEGIN");
-        let Err(e) = core.begin_copy_in_txn(&ctx("alice"), &s, &mut t, sql) else {
-            panic!("{sql}")
-        };
-        assert_eq!(format!("{}|{e}", e.wire_code()), FIXED, "{sql}");
+        assert_eq!(copy_rows(&core, &s, Some(&mut t), got), expected, "{got}");
         tx_ok(&core, &mut s, &mut t, "ROLLBACK");
+    }
+    let q = "SELECT current_schema() FROM public.n WHERE id = 1";
+    let mut t = core.new_session_transaction();
+    tx_ok(&core, &mut s, &mut t, "BEGIN");
+    tx_ok(&core, &mut s, &mut t, "SET search_path TO fresh, public");
+    tx_ok(&core, &mut s, &mut t, "CREATE SCHEMA fresh");
+    assert_eq!(
+        copy_rows(&core, &s, Some(&mut t), q),
+        cells(&[&text("fresh")])
+    );
+    tx_ok(&core, &mut s, &mut t, "ROLLBACK");
+}
+
+/// 一時表の `COPY ... TO` も SCHEMA は永続側で解決する（先頭が利用者の SCHEMA でも抜け落ちない）。
+#[test]
+fn copy_from_a_temp_table_resolves_schemas_on_the_permanent_side() {
+    let (core, _g) = world("sql4530-copy-temp", false);
+    let mut s = session_for("alice");
+    run(&core, &mut s, "SET search_path TO s0, public");
+    run(
+        &core,
+        &mut s,
+        "CREATE TEMP TABLE tmp (id BIGINT PRIMARY KEY, ns TEXT)",
+    );
+    run(&core, &mut s, "INSERT INTO tmp (id, ns) VALUES (1, 's0')");
+    let q = "SELECT current_schema() FROM tmp WHERE ns = current_schema()";
+    let want = cells(&[&text("s0")]);
+    assert_eq!(copy_rows(&core, &s, None, q), want);
+    let mut t = core.new_session_transaction();
+    tx_ok(&core, &mut s, &mut t, "BEGIN");
+    assert_eq!(copy_rows(&core, &s, Some(&mut t), q), want);
+    tx_ok(&core, &mut s, &mut t, "ROLLBACK");
+    let sql = format!("EXPLAIN (FORMAT JSON) {q}");
+    assert!(run(&core, &mut s, &sql).starts_with("Explain"), "{sql}");
+    let mut t = core.new_session_transaction();
+    tx_ok(&core, &mut s, &mut t, "BEGIN");
+    let r = verdict(&tx_as(&core, "alice", &mut s, &mut t, &sql));
+    assert!(r.starts_with("Explain"), "{r}");
+    tx_ok(&core, &mut s, &mut t, "ROLLBACK");
+}
+
+/// 簡易・拡張の両入口で同じ文を流し、表示を返す（明示 Tx の中）。
+fn both_entries(core: &EngineCore, s: &mut SessionState, sql: &str) -> [String; 2] {
+    [false, true].map(|extended| {
+        let mut t = core.new_session_transaction();
+        tx_ok(core, s, &mut t, "BEGIN");
+        let r = if extended {
+            verdict(&wire_ext(core, "alice", s, &mut t, sql))
+        } else {
+            verdict(&tx_as(core, "alice", s, &mut t, sql))
+        };
+        tx_ok(core, s, &mut t, "ROLLBACK");
+        r
+    })
+}
+
+/// `EXPLAIN` の計画の行。
+fn plan_lines(core: &EngineCore, s: &mut SessionState, sql: &str) -> Vec<String> {
+    match core
+        .execute_sql_in_session(&ctx("alice"), s, sql)
+        .unwrap_or_else(|e| panic!("{sql}: {e}"))
+    {
+        SqlOutcome::Explain(q) => q.rows.iter().map(|r| format!("{:?}", r.cells)).collect(),
+        other => panic!("{sql}: {other:?}"),
+    }
+}
+
+/// `EXPLAIN` の対象の `SELECT` は、リテラルで書いた形と同じ計画になる。
+#[test]
+fn explain_accepts_schema_functions() {
+    let (core, _g) = world("sql4530-explain", false);
+    let mut s = session_for("alice");
+    run(&core, &mut s, "SET search_path TO s0, public");
+    let got = "SELECT current_schema() FROM public.n WHERE ns = current_schema()";
+    let want = "SELECT ns FROM public.n WHERE ns = 's0'";
+    for head in ["EXPLAIN", "EXPLAIN (FORMAT JSON)"] {
+        assert_eq!(
+            plan_lines(&core, &mut s, &format!("{head} {got}")),
+            plan_lines(&core, &mut s, &format!("{head} {want}")),
+            "{head}"
+        );
+    }
+    let verbose = plan_lines(&core, &mut s, &format!("EXPLAIN (VERBOSE) {got}"));
+    assert!(
+        verbose.iter().any(|l| l.contains("output: current_schema")),
+        "{verbose:?}"
+    );
+    let analyzed = plan_lines(&core, &mut s, &format!("EXPLAIN ANALYZE {got}"));
+    assert!(
+        analyzed.iter().any(|l| l.contains("actual_rows: 1")),
+        "{analyzed:?}"
+    );
+    for sql in [
+        format!("EXPLAIN {got}"),
+        format!("EXPLAIN (FORMAT JSON) {got}"),
+        format!("EXPLAIN (VERBOSE) {got}"),
+        format!("EXPLAIN ANALYZE {got}"),
+    ] {
+        for r in both_entries(&core, &mut s, &sql) {
+            assert!(r.starts_with("Explain"), "{sql}: {r}");
+        }
+    }
+}
+
+/// `EXPLAIN` の対象が `USING PLAN` の検索でも、LLM の呼び出し回数はリテラルの形と同じ。
+#[test]
+fn explain_using_plan_does_not_add_llm_calls() {
+    use crate::sql3743_common as plan;
+    let w = plan::world("sql4530-explain-plan");
+    let mut s = plan::operator("alice");
+    plan::auto(&w, "alice", &mut s, plan::CREATE);
+    plan::auto(
+        &w,
+        "alice",
+        &mut s,
+        "INSERT INTO files (path, body) VALUES ('public', 'alpha') USING OPERATION_ID 'a'",
+    );
+    let mut ask = |sql: &str| {
+        let before = w.prompt_count();
+        let r = verdict(
+            &w.core
+                .execute_sql_in_session(&plan::ctx("alice"), &mut s, sql),
+        );
+        (r, w.prompt_count() - before)
+    };
+    let tail = "USING PLAN('find alpha') LIMIT 10";
+    let want = ask(&format!(
+        "EXPLAIN SELECT path FROM files WHERE path = 'public' {tail}"
+    ));
+    let got = ask(&format!(
+        "EXPLAIN SELECT path FROM files WHERE path = current_schema() {tail}"
+    ));
+    assert!(want.0.starts_with("Explain"), "{}", want.0);
+    assert_eq!(got, want);
+}
+
+fn fetched(r: &Result<SqlOutcome, engine::sql::allowlist::SqlSurfaceError>) -> String {
+    match r {
+        Ok(SqlOutcome::Fetch(q)) => format!(
+            "rows {:?}",
+            q.rows.iter().map(|r| &r.cells).collect::<Vec<_>>()
+        ),
+        other => verdict(other),
+    }
+}
+
+/// `DECLARE ... CURSOR` は宣言時の値で行を確定する（通常・`WITH HOLD`、簡易・拡張、未 commit の SCHEMA）。
+#[test]
+fn declare_cursor_uses_the_value_at_declaration() {
+    let (core, _g) = world("sql4530-cursor", false);
+    let mut s = session_for("alice");
+    let query = "SELECT current_schema() FROM public.n WHERE id = 1";
+    for (hold, extended) in [
+        ("", false),
+        ("", true),
+        ("WITH HOLD ", false),
+        ("WITH HOLD ", true),
+    ] {
+        let mut t = core.new_session_transaction();
+        tx_ok(&core, &mut s, &mut t, "BEGIN");
+        tx_ok(&core, &mut s, &mut t, "SET search_path TO s0, public");
+        let declare = format!("DECLARE cu CURSOR {hold}FOR {query}");
+        let r = if extended {
+            verdict(&wire_ext(&core, "alice", &mut s, &mut t, &declare))
+        } else {
+            verdict(&tx_as(&core, "alice", &mut s, &mut t, &declare))
+        };
+        assert!(r.starts_with("DeclareCursor"), "{declare}: {r}");
+        tx_ok(&core, &mut s, &mut t, "SET search_path TO public");
+        assert_eq!(
+            fetched(&tx_as(&core, "alice", &mut s, &mut t, "FETCH ALL FROM cu")),
+            cells(&[&text("s0")]),
+            "{declare}"
+        );
+        tx_ok(&core, &mut s, &mut t, "ROLLBACK");
+    }
+}
+
+/// `INSERT ... SELECT` は内側の値を書き込む。台帳の再送は従来どおりで、`RETURNING` は開かない。
+#[test]
+fn insert_select_writes_the_resolved_value() {
+    let (core, _g) = world("sql4530-insert", false);
+    let mut s = session_for("alice");
+    run(&core, &mut s, "SET search_path TO s0, public");
+    auto(
+        &core,
+        "alice",
+        "CREATE TABLE d (id BIGINT PRIMARY KEY, ns TEXT)",
+    );
+    let sql = "INSERT INTO d (id, ns) SELECT id, current_schema() FROM public.n \
+               WHERE ns = ANY (current_schemas(false)) USING OPERATION_ID 'sql4530-a'";
+    let r = run(&core, &mut s, sql);
+    assert!(r.starts_with("Insert"), "{r}");
+    assert_eq!(
+        run(&core, &mut s, "SELECT ns FROM public.d ORDER BY id"),
+        cells(&[&text("s0"), &text("s0")])
+    );
+    // 同じ文の再送は `23505`、同じ ID の別の文は `22023`。
+    assert!(run(&core, &mut s, sql).starts_with("23505|"));
+    let other = sql.replace("current_schema() FROM", "ns FROM");
+    assert!(run(&core, &mut s, &other).starts_with("22023|"));
+    for r in both_entries(&core, &mut s, &format!("EXPLAIN {sql}")) {
+        assert!(r.starts_with("Explain"), "{r}");
+    }
+    for (n, extended) in [false, true].into_iter().enumerate() {
+        let mut t = core.new_session_transaction();
+        tx_ok(&core, &mut s, &mut t, "BEGIN");
+        tx_ok(&core, &mut s, &mut t, "SET search_path TO fresh, public");
+        tx_ok(&core, &mut s, &mut t, "CREATE SCHEMA fresh");
+        let q = format!(
+            "INSERT INTO public.d (id, ns) SELECT id + 10, current_schema() FROM public.n \
+             WHERE id = 1 USING OPERATION_ID 'sql4530-b{n}'"
+        );
+        let r = if extended {
+            verdict(&wire_ext(&core, "alice", &mut s, &mut t, &q))
+        } else {
+            verdict(&tx_as(&core, "alice", &mut s, &mut t, &q))
+        };
+        assert!(r.starts_with("Insert"), "{r}");
+        assert_eq!(
+            verdict(&tx_as(
+                &core,
+                "alice",
+                &mut s,
+                &mut t,
+                "SELECT ns FROM public.d WHERE id = 11"
+            )),
+            cells(&[&text("fresh")])
+        );
+        tx_ok(&core, &mut s, &mut t, "ROLLBACK");
+    }
+}
+
+/// CTAS は内側の値を保存し、失敗した文は表を残さない。
+#[test]
+fn ctas_stores_the_resolved_value() {
+    let (core, _g) = world("sql4530-ctas", false);
+    let mut s = session_for("alice");
+    run(&core, &mut s, "SET search_path TO s0, public");
+    let r = run(
+        &core,
+        &mut s,
+        "CREATE TABLE public.d AS SELECT id, current_schema() AS s FROM public.n \
+         WHERE ns = current_schema()",
+    );
+    assert!(r.starts_with("CreateTableAs"), "{r}");
+    assert_eq!(
+        run(&core, &mut s, "SELECT s FROM public.d"),
+        cells(&[&text("s0")])
+    );
+    let r = run(
+        &core,
+        &mut s,
+        "CREATE TABLE public.e AS SELECT current_schema() AS s FROM public.n WITH NO DATA",
+    );
+    assert!(r.starts_with("CreateTableAs"), "{r}");
+    assert_eq!(run(&core, &mut s, "SELECT s FROM public.e"), "rows []");
+    let r = run(
+        &core,
+        &mut s,
+        "CREATE TABLE public.f AS SELECT current_schemas(false) AS s FROM public.n",
+    );
+    assert!(r.starts_with("0A000|"), "{r}");
+    assert!(run(&core, &mut s, "SELECT s FROM public.f").starts_with("42P01|"));
+    // データだけを変えた Tx でも受理する。
+    let mut t = core.new_session_transaction();
+    tx_ok(&core, &mut s, &mut t, "BEGIN");
+    tx_ok(
+        &core,
+        &mut s,
+        &mut t,
+        "CREATE TABLE public.g AS SELECT current_schema() AS s FROM public.n WHERE id = 1",
+    );
+    assert_eq!(
+        verdict(&tx_as(
+            &core,
+            "alice",
+            &mut s,
+            &mut t,
+            "SELECT s FROM public.g"
+        )),
+        cells(&[&text("s0")])
+    );
+    tx_ok(&core, &mut s, &mut t, "ROLLBACK");
+}
+
+/// 値が左に書かれた JOIN の条件は、列が左の形と同じ行になる。
+#[test]
+fn join_conditions_accept_the_reversed_order() {
+    let (core, _g) = world("sql4530-join-rev", false);
+    let mut s = session_for("alice");
+    run(&core, &mut s, "SET search_path TO s0, public");
+    let value = ["current_schema()", "(current_schemas(false))[2]"];
+    for kind in ["JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN"] {
+        for v in value {
+            for (op, mirrored) in [
+                ("=", "="),
+                ("<", ">"),
+                ("<=", ">="),
+                (">", "<"),
+                (">=", "<="),
+            ] {
+                for tail in ["WHERE", "AND"] {
+                    let head = format!(
+                        "SELECT a.id FROM public.n a {kind} public.m b ON a.id = b.id {tail}"
+                    );
+                    let got = run(
+                        &core,
+                        &mut s,
+                        &format!("{head} {v} {op} a.ns ORDER BY a.id"),
+                    );
+                    let want = run(
+                        &core,
+                        &mut s,
+                        &format!("{head} a.ns {mirrored} {v} ORDER BY a.id"),
+                    );
+                    assert!(want.starts_with("rows"), "{head} {v}: {want}");
+                    assert_eq!(got, want, "{head} {v} {op}");
+                }
+            }
+        }
+    }
+    let grouped = "SELECT a.id FROM public.n a JOIN public.m b ON a.id = b.id \
+                   WHERE ((current_schemas(false))[2] = a.ns OR current_schema() = b.ns) \
+                   AND a.id = b.id ORDER BY a.id";
+    assert_eq!(run(&core, &mut s, grouped), ids(&[1, 2]));
+    let head = "SELECT a.id FROM public.n a JOIN public.m b ON a.id = b.id WHERE";
+    for tail in [
+        "current_schema() = 'public'",
+        "current_schema() = true",
+        "current_schema() = current_schema()",
+        "current_schema() <> a.ns",
+        "(current_schemas(false))[b.id] = a.ns",
+        "(current_schemas(false)) = a.ns",
+    ] {
+        let r = run(&core, &mut s, &format!("{head} {tail}"));
+        assert!(r.starts_with("42601|"), "{tail}: {r}");
+    }
+    let leaves = vec!["current_schema() = a.ns"; 1000].join(" AND ");
+    let r = run(&core, &mut s, &format!("{head} {leaves}"));
+    assert!(r.starts_with("54000|"), "{r}");
+}
+
+/// 採番項目の式の中の 2 関数は、採番を 1 回だけ進めて値を返す。失敗した文は採番を進めない。
+#[test]
+fn sequence_items_accept_schema_functions() {
+    let (core, _g) = world("sql4530-seqitem", false);
+    let mut s = session_for("alice");
+    run(&core, &mut s, "SET search_path TO s0, public");
+    run(&core, &mut s, "CREATE SEQUENCE public.sq");
+    assert_eq!(
+        run(
+            &core,
+            &mut s,
+            "SELECT nextval('sq') || current_schema() FROM public.n WHERE id = 1"
+        ),
+        cells(&[&text("1s0")])
+    );
+    let r = run(
+        &core,
+        &mut s,
+        "SELECT CASE WHEN ns = current_schema() THEN nextval('sq') ELSE 0 END FROM public.n \
+         ORDER BY id",
+    );
+    assert_eq!(r.matches("SignedInteger(2)").count(), 1, "{r}");
+    let r = run(
+        &core,
+        &mut s,
+        "SELECT nextval('sq') || current_schema(), nosuch FROM public.n",
+    );
+    assert!(r.starts_with("42703|"), "{r}");
+    assert_eq!(
+        run(&core, &mut s, "SELECT nextval('sq')"),
+        "rows [[SignedInteger(3)]]"
+    );
+    for r in both_entries(
+        &core,
+        &mut s,
+        "SELECT nextval('sq') || current_schema() FROM public.n WHERE id = 1",
+    ) {
+        assert!(r.starts_with("rows [[Text(") && r.contains("s0"), "{r}");
     }
 }
 
@@ -560,12 +966,28 @@ fn answers_do_not_depend_on_other_tenants() {
         "SELECT a.id FROM public.n a JOIN public.m b ON a.id = b.id WHERE a.ns = current_schema()",
         "SELECT current_schema() FROM s.t",
         "SELECT current_schema() FROM nosuch.t",
+        "EXPLAIN SELECT current_schema() FROM public.n WHERE ns = current_schema()",
+        "SELECT a.id FROM public.n a JOIN public.m b ON a.id = b.id WHERE current_schema() = a.ns",
+        "CREATE TABLE public.cp (id BIGINT PRIMARY KEY, ns TEXT)",
+        "INSERT INTO public.cp (id, ns) SELECT id, current_schema() FROM public.n \
+         USING OPERATION_ID 'sql4530-ten'",
+        "SELECT ns FROM public.cp ORDER BY id",
+        "CREATE TABLE public.ct AS SELECT id, current_schema() AS s FROM public.n",
+        "SELECT s FROM public.ct ORDER BY id",
+        "CREATE SEQUENCE public.sq",
+        "SELECT nextval('sq') || current_schema() FROM public.n WHERE id = 1",
     ];
     let mut answers = Vec::new();
     for with_others in [true, false] {
         let (core, _g) = world(&format!("sql4530-ten-{with_others}"), with_others);
         let mut s = session_for("alice");
-        let out: Vec<String> = probes.iter().map(|q| run(&core, &mut s, q)).collect();
+        let mut out: Vec<String> = probes.iter().map(|q| run(&core, &mut s, q)).collect();
+        out.push(copy_rows(
+            &core,
+            &s,
+            None,
+            "SELECT current_schemas(true) FROM public.n WHERE id = 1",
+        ));
         answers.push(out);
     }
     assert_eq!(answers[0], answers[1]);
@@ -839,33 +1261,6 @@ fn quoted_words_after_a_same_named_relation_stay_identifiers() {
         let r = core.execute_sql_in_session(&ctx("alice"), &mut s, sql);
         assert!(r.is_ok(), "{sql}: {r:?}");
     }
-}
-
-/// 採番項目の式に 2 関数を書いた形は固定文言で閉じ、採番は進まない。
-// tracked: #4530
-#[test]
-fn schema_functions_inside_sequence_items_stay_closed() {
-    let (core, _g) = world("sql4530-seqitem", false);
-    let mut s = session_for("alice");
-    run(&core, &mut s, "CREATE SEQUENCE public.sq");
-    for sql in [
-        "SELECT nextval('sq') || current_schema() FROM public.n WHERE id = 1",
-        "SELECT CASE WHEN ns = current_schema() THEN nextval('sq') END FROM public.n",
-    ] {
-        assert_eq!(run(&core, &mut s, sql), FIXED, "{sql}");
-        let mut t = core.new_session_transaction();
-        tx_ok(&core, &mut s, &mut t, "BEGIN");
-        assert_eq!(
-            verdict(&tx_as(&core, "alice", &mut s, &mut t, sql)),
-            FIXED,
-            "{sql}"
-        );
-        tx_ok(&core, &mut s, &mut t, "ROLLBACK");
-    }
-    assert_eq!(
-        run(&core, &mut s, "SELECT nextval('sq')"),
-        "rows [[SignedInteger(1)]]"
-    );
 }
 
 /// `DISTINCT ON` の形も同じ境界に従う。定義は閉じ、最上位は受理し、CTE の本体・派生表・LATERAL の内側は閉じる。

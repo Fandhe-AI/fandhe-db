@@ -134,7 +134,12 @@ impl EngineCore {
         // `42P01`・`42703` をオラクルと同じく先に返すため、形のゲートは検証の後。DDL の印の前なので
         // `ROLLBACK TO` で戻せる状態のまま拒否できる。
         if after_ddl {
-            super::txn_ddl::check_post_ddl_ctas_inner(session, &query, txn.ddl_schema_changed())?;
+            super::txn_ddl::check_post_ddl_ctas_inner(
+                session,
+                &query,
+                txn.ddl_schema_changed(),
+                crate::sql::allowlist::body_calls_schema_fn(&stmt.query_tokens),
+            )?;
         }
         // 内側の `now()` を同じ Tx の他の文と揃える（CTAS は入口の時刻の束縛対象外のため、ここで Tx 開始時刻を張る）。
         let _clock_scope = if crate::sql::time_fn::current_clock().is_none() {

@@ -20128,7 +20128,7 @@ pub(crate) fn classify_view_body_opts(
 }
 
 /// トークン列（定義の本文または文全体）が `current_schema(`・`current_schemas(` の呼び出しを含むか。
-fn body_calls_schema_fn(tokens: &[Token]) -> bool {
+pub(crate) fn body_calls_schema_fn(tokens: &[Token]) -> bool {
     tokens.windows(2).any(|w| {
         let name = match w.first() {
             Some(Token::Ident(n)) => n,
@@ -25353,7 +25353,9 @@ fn parse_join_where_atom(
     cap: &LeafCap,
     negated: bool,
 ) -> Result<JoinWhereExpr, SqlSurfaceError> {
-    let is_paren = matches!(p.peek(), Some(Token::Punct('(')));
+    // `(current_schemas(b))[n]` で始まる葉は、グループの括弧として読まない。
+    let is_paren = matches!(p.peek(), Some(Token::Punct('(')))
+        && !(cap.schema_fn && starts_schema_fn_subscript(p, 0));
     // `NOT <atom>`。連続する `NOT` も括弧と同じ深さ上限で再帰を有界にする。ただし `NOT` の直後が
     // `IN`・`LIKE` などの演算子なら列名 `not` として従来の葉の経路へ回す。
     let is_not = cap.dml_ext && p.peek_ident_matches("NOT") && !join_not_is_column(p);
@@ -25487,7 +25489,73 @@ fn parse_join_where_leaf_expr(
     )?))
 }
 
-/// 右辺が `current_schema` 系の葉を読む。右辺の先頭が該当しなければ何も消費せず `None`。
+/// `pos + n` から `(current_schemas(` が始まるか（添字形の先頭）。
+fn starts_schema_fn_subscript(p: &Parser<'_>, n: usize) -> bool {
+    let at = |m: usize| p.tokens.get(p.pos.saturating_add(n).saturating_add(m));
+    matches!(at(0), Some(Token::Punct('(')))
+        && matches!(at(1), Some(Token::Ident(x)) if x.eq_ignore_ascii_case("current_schemas"))
+        && matches!(at(2), Some(Token::Punct('(')))
+}
+
+/// `pos + n` が列参照か。裸の `true`・`false`・`null` はキーワードなので、同じ名前の列として読まない。
+fn is_join_column_at(p: &Parser<'_>, n: usize) -> bool {
+    match p.tokens.get(p.pos.saturating_add(n)) {
+        Some(Token::Ident(w)) => !["true", "false", "null"]
+            .iter()
+            .any(|k| w.eq_ignore_ascii_case(k)),
+        Some(Token::QuotedBoolWord(_) | Token::QualifiedIdent { .. }) => true,
+        _ => false,
+    }
+}
+
+fn join_compare_op(token: Option<&Token>) -> Option<BinOp> {
+    match token {
+        Some(Token::Punct('=')) => Some(BinOp::Eq),
+        Some(Token::Punct('<')) => Some(BinOp::Lt),
+        Some(Token::Punct('>')) => Some(BinOp::Gt),
+        Some(Token::Le) => Some(BinOp::Le),
+        Some(Token::Ge) => Some(BinOp::Ge),
+        _ => None,
+    }
+}
+
+/// `current_schema()`（`any` が偽で添字なし）・`(current_schemas(b))[n]`・`ANY` の引数の形を検査する。
+/// 引数は定数だけ。葉は列の表へ押し下げるため、列名を含む式は構文段で拒否する。
+fn check_join_schema_fn_shape(rhs: &Expr, any: bool) -> Result<(), SqlSurfaceError> {
+    let is_constant_call = |e: &Expr| {
+        matches!(e, Expr::Call { name, args } if name.eq_ignore_ascii_case("current_schemas")
+        && args.iter().all(|a| match a {
+            Expr::Null => true,
+            Expr::Cast { expr, ty: crate::sql::cast::CastType::Bool } => {
+                matches!(**expr, Expr::String(_) | Expr::Null)
+            }
+            _ => false,
+        }))
+    };
+    let shape_ok = if any {
+        is_constant_call(rhs)
+    } else {
+        match rhs {
+            Expr::Call { name, .. } => name.eq_ignore_ascii_case("current_schema"),
+            // 添字は数値リテラルだけ。列名を含む式は、もう一方の表や曖昧な列を黙って解決してしまう。
+            Expr::Subscript {
+                base,
+                subscript: ArraySubscript::Index(index),
+            } => is_constant_call(base) && matches!(**index, Expr::Number(_)),
+            _ => false,
+        }
+    };
+    if shape_ok {
+        Ok(())
+    } else {
+        Err(SqlSurfaceError::unsupported(
+            "unsupported JOIN WHERE predicate shape",
+        ))
+    }
+}
+
+/// 片側が `current_schema` 系の葉を読む。先頭が該当しなければ何も消費せず `None`。
+/// 値が左に書かれた形は、演算子を反転して列が左の葉にする。
 fn parse_join_schema_fn_leaf(
     p: &mut Parser<'_>,
 ) -> Result<Option<JoinWherePredicate>, SqlSurfaceError> {
@@ -25495,26 +25563,16 @@ fn parse_join_schema_fn_leaf(
     let word =
         |n: usize, w: &str| matches!(at(n), Some(Token::Ident(x)) if x.eq_ignore_ascii_case(w));
     let paren = |n: usize| matches!(at(n), Some(Token::Punct('(')));
-    // 裸の `true`・`false`・`null` はキーワードなので、同じ名前の列として読まない。
-    let is_col = match at(0) {
-        Some(Token::Ident(w)) => !["true", "false", "null"]
-            .iter()
-            .any(|k| w.eq_ignore_ascii_case(k)),
-        Some(Token::QuotedBoolWord(_) | Token::QualifiedIdent { .. }) => true,
-        _ => false,
-    };
-    let op = match at(1) {
-        Some(Token::Punct('=')) => BinOp::Eq,
-        Some(Token::Punct('<')) => BinOp::Lt,
-        Some(Token::Punct('>')) => BinOp::Gt,
-        Some(Token::Le) => BinOp::Le,
-        Some(Token::Ge) => BinOp::Ge,
-        _ => return Ok(None),
+    if (word(0, "current_schema") && paren(1)) || starts_schema_fn_subscript(p, 0) {
+        return parse_join_schema_fn_reversed(p).map(Some);
+    }
+    let Some(op) = join_compare_op(at(1)) else {
+        return Ok(None);
     };
     let any = (word(2, "ANY") || word(2, "SOME")) && paren(3) && word(4, "current_schemas");
     let value = word(2, "current_schema") && paren(3);
-    let subscript = paren(2) && word(3, "current_schemas");
-    if !is_col || !(any || value || subscript) {
+    let subscript = starts_schema_fn_subscript(p, 2);
+    if !is_join_column_at(p, 0) || !(any || value || subscript) {
         return Ok(None);
     }
     let column = p.parse_join_colref()?;
@@ -25527,42 +25585,40 @@ fn parse_join_schema_fn_leaf(
     if any {
         p.expect_punct(')')?;
     }
-    let is_call = |e: &Expr, fname: &str| matches!(e, Expr::Call { name, .. } if name.eq_ignore_ascii_case(fname));
-    // 引数は定数だけ。葉は左辺の表へ押し下げるため、列名を含む引数は構文段で拒否する。
-    let is_constant_call = |e: &Expr| {
-        matches!(e, Expr::Call { name, args } if name.eq_ignore_ascii_case("current_schemas")
-        && args.iter().all(|a| match a {
-            Expr::Null => true,
-            Expr::Cast { expr, ty: crate::sql::cast::CastType::Bool } => {
-                matches!(**expr, Expr::String(_) | Expr::Null)
-            }
-            _ => false,
-        }))
-    };
-    let shape_ok = if any {
-        is_constant_call(&rhs)
-    } else if value {
-        is_call(&rhs, "current_schema")
-    } else {
-        matches!(
-            &rhs,
-            // 添字は数値リテラルだけ。葉は左辺の表へ押し下げるため、列名を含む式は
-            // もう一方の表や曖昧な列を黙って左辺の列として解決してしまう。
-            Expr::Subscript { base, subscript: ArraySubscript::Index(index) }
-                if is_constant_call(base) && matches!(**index, Expr::Number(_))
-        )
-    };
-    if !shape_ok {
-        return Err(SqlSurfaceError::unsupported(
-            "unsupported JOIN WHERE predicate shape",
-        ));
-    }
+    check_join_schema_fn_shape(&rhs, any)?;
     Ok(Some(JoinWherePredicate::SchemaFn {
         column,
         op,
         any,
         rhs: Box::new(rhs),
     }))
+}
+
+/// `current_schema() <op> <列>`・`(current_schemas(b))[n] <op> <列>`。
+fn parse_join_schema_fn_reversed(
+    p: &mut Parser<'_>,
+) -> Result<JoinWherePredicate, SqlSurfaceError> {
+    let unsupported = || SqlSurfaceError::unsupported("unsupported JOIN WHERE predicate shape");
+    let value = p.parse_value_expr(1)?;
+    check_join_schema_fn_shape(&value, false)?;
+    let op = match join_compare_op(p.peek()).ok_or_else(unsupported)? {
+        BinOp::Lt => BinOp::Gt,
+        BinOp::Gt => BinOp::Lt,
+        BinOp::Le => BinOp::Ge,
+        BinOp::Ge => BinOp::Le,
+        other => other,
+    };
+    p.advance();
+    if !is_join_column_at(p, 0) {
+        return Err(unsupported());
+    }
+    let column = p.parse_join_colref()?;
+    Ok(JoinWherePredicate::SchemaFn {
+        column,
+        op,
+        any: false,
+        rhs: Box::new(value),
+    })
 }
 
 /// 葉の個数（脱糖・否定の押し下げで増えた分を数える）。
