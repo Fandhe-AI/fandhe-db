@@ -4748,4 +4748,3 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - **挙動の変更**: `XX000` だった形が値か定義済みの SQLSTATE を返す（詳細は記録先）。
 - テスト: `table24_sequence_setval.rs`・`sql::const_expr` の単体テスト。PG17 照合: `scripts/pg17_compare/setval_expr/`。
 - 記録先: `sequence-namespace-and-ledger.md`「Issue #4599 実装記録」。
-
