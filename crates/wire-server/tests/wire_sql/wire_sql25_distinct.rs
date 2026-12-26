@@ -703,9 +703,21 @@ fn distinct_on_describe_hides_keys_and_rejects_like_execute() {
     for sql in [
         "SELECT DISTINCT ON (1 + 1) 1 AS x ORDER BY 1 + 1",
         "SELECT DISTINCT ON (count(*) + 1) 1 AS x ORDER BY count(*) + 1",
+        "SELECT DISTINCT ON (current_schema) 1",
     ] {
         assert_rows_over_both(&mut stream, sql, &[&["1"]]);
     }
+    // FROM なしの表を読まない集計は 1 行を数える。
+    assert_rows_over_both(
+        &mut stream,
+        "SELECT DISTINCT ON (1) count(*) ORDER BY count",
+        &[&["1"]],
+    );
+    assert_rows_over_both(
+        &mut stream,
+        "SELECT DISTINCT ON (1) current_schema ORDER BY current_schema",
+        &[&["public"]],
+    );
     for (sql, code) in [
         (
             "SELECT DISTINCT ON (b.lang) a.lang, count(*) FROM docs a JOIN docs b ON a.id = b.id \
