@@ -903,6 +903,20 @@ pub(crate) fn floor_ceil_decimal(d: &Decimal, ceil: bool) -> Result<Decimal, Num
     Decimal::from_parts(v, 0).map_err(|_| NumericFnOutOfRange)
 }
 
+/// `v` の小数点以下の桁数を `from` から `to`（`from` 以上）へ増やす（checked。桁は落とさない）。
+pub(crate) fn scale_up_unscaled(v: i128, from: u8, to: u8) -> Option<i128> {
+    v.checked_mul(pow10(to.checked_sub(from)?)?)
+}
+
+/// `d` を `scale` の unscaled 値へ損失なく直せるならその値、直せなければ `None`。
+pub(crate) fn unscaled_at_scale(d: &Decimal, scale: u8) -> Option<i128> {
+    if d.scale <= scale {
+        return scale_up_unscaled(d.unscaled, d.scale, scale);
+    }
+    let factor = pow10(d.scale - scale)?;
+    (d.unscaled % factor == 0).then(|| d.unscaled / factor)
+}
+
 /// `abs(x)`。scale は保つ。
 pub(crate) fn abs_decimal(d: &Decimal) -> Result<Decimal, NumericFnOutOfRange> {
     let v = d.unscaled.checked_abs().ok_or(NumericFnOutOfRange)?;

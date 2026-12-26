@@ -198,6 +198,7 @@ mod sql4338_matrix;
 mod sql4343_acl_subject_extended_after_ddl;
 mod sql4363_select_sequence_order_limit;
 mod sql4587_select_sequence_forms;
+mod sql4598_buffered_aggregate_types;
 
 mod sql3636_plpgsql_top_level_from_conflict;
 mod sql3643_join_on_true;

@@ -407,3 +407,14 @@ CTE 本文の集計・`GROUP BY`・`SELECT DISTINCT`・ウィンドウ関数を�
 ## Issue #2976 追記: 具体化 CTE の EXPLAIN
 
 具体化経路（`MATERIALIZED`・本文に `ORDER BY`／`LIMIT`／集計を持つ CTE・派生表）と、CTE／派生表を入力にする JOIN の `EXPLAIN` は、Issue #2976 で段の木として受理する（`cte_mode: materialized`・`cte_shared`。詳細は [explain-search-engine-exposure.md](explain-search-engine-exposure.md) の #2976 追記）。上の対象外節の「`EXPLAIN` での具体化の表示」「`EXPLAIN` での表示」は本追記で更新された。集合演算の入力になる CTE・派生表は非 EXPLAIN でも未対応のため、`EXPLAIN` も `42601`。
+
+## Issue #4598 追記: 評価済みの行を述語・集計へ渡す型と numeric の scale（SQL-62・RLS-10 ポインタ）
+
+`MATERIALIZED` の CTE の `INTERVAL` 列の集計などが `XX000` になっていた。対象は評価後射影形ビューの外側と、CTE・派生表を入力にする JOIN の集計である。
+
+- **変換の入口**: セルから行スカラーへの変換は `join::values::cell_scalar` に集める。`cell_scalar_supports` は「式・述語へ渡してよい型」のゲートで、変換できる型の部分集合。ゲートの集合（`LAG`／`LEAD`・再帰 CTE・DML などの `0A000`）は変えていない。
+- **写せない型**: `HALFVEC`・`INT8VEC`・`SPARSEVEC`・`oid`・`reg*` の列を述語や集計で評価する文は、束縛の成功後に型だけで判定して固定文言の `0A000` にする（Describe と Execute で同じ）。射影で運ぶだけなら受理する。`MATERIALIZED` の CTE はインライン展開へ戻る。
+- **整数のセル**: `BIGINT` でセルが符号なし整数の列（ランキング窓・件数）は、JOIN の集計でも宣言型へ合わせてから写す。
+- **numeric の scale**: `avg` の結果などは値ごとに scale が違う。`SUM`／`AVG`／分散の累積器は最初の値の scale で始め、大きい scale が来たら checked で桁合わせする（あふれは `22003`。桁は落とさない）。`MIN`／`MAX` は極値を元の scale のまま返す。`count(DISTINCT)` は scale が違っても同じ値を 1 つに数える。保存列の結果は変わらない。
+- **PostgreSQL 17.11 との照合**: `INTERVAL` 列の `min`／`max`／`sum`／`avg`／`count` と `avg(int)` の再集計の値が一致することを確かめた。numeric の表示の桁数は PostgreSQL と異なる場合がある。
+- **テスト**: `sql_t40_up/sql4598_buffered_aggregate_types.rs`・`wire_sql/wire_cte.rs`。
