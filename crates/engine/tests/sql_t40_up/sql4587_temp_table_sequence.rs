@@ -389,7 +389,18 @@ fn tenants_are_isolated() {
     }
     // 別テナントのコンテキストで他人のセッションの一時表は読めず、採番もしない。
     let foreign = sessions.first_mut().expect("alice session");
-    assert!(auto_as(&core, "bob", foreign, "SELECT nextval('sq') FROM tt").is_err());
+    let err = auto_as(&core, "bob", foreign, "SELECT nextval('sq') FROM tt")
+        .expect_err("foreign temp table");
+    assert_eq!(err.wire_code(), "XX000");
+    let message = err.to_string();
+    for hidden in ["alice", "bob", "carol", "tt", "sq"] {
+        assert!(
+            !message
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|w| w == hidden),
+            "{message}"
+        );
+    }
     assert_eq!(
         grid(auto_as(
             &core,
@@ -408,25 +419,31 @@ fn other_temp_paths_stay_rejected() {
     let (core, _g, mut s) = setup("sql4587_temp_rejected");
     run(&core, &mut s, "CREATE TABLE pt (a INTEGER)");
     run(&core, &mut s, "INSERT INTO pt (a) VALUES (1)");
-    for q in [
-        "SELECT nextval('sq') FROM tt FOR UPDATE",
-        "EXPLAIN SELECT nextval('sq') FROM tt",
-        "SELECT DISTINCT nextval('sq') FROM tt",
-        "SELECT nextval('sq') FROM tt, pt",
-        "SELECT nextval('sq') FROM tt UNION SELECT a FROM pt",
-        "INSERT INTO pt (a) SELECT nextval('sq') FROM tt",
+    // `42601` は構文段の拒否（永続表でも同じ）。
+    for (q, want) in [
+        ("SELECT nextval('sq') FROM tt FOR UPDATE", "0A000"),
+        ("EXPLAIN SELECT nextval('sq') FROM tt", "0A000"),
+        ("SELECT DISTINCT nextval('sq') FROM tt", "42601"),
+        ("SELECT nextval('sq') FROM tt, pt", "42601"),
+        (
+            "SELECT nextval('sq') FROM tt UNION SELECT a FROM pt",
+            "0A000",
+        ),
+        ("INSERT INTO pt (a) SELECT nextval('sq') FROM tt", "0A000"),
     ] {
-        assert!(auto(&core, &mut s, q).is_err(), "{q}");
+        assert_eq!(code(auto(&core, &mut s, q)), want, "{q}");
     }
     let mut txn = core.new_session_transaction();
     tx(&core, &mut s, &mut txn, "BEGIN").unwrap();
-    assert!(tx(
-        &core,
-        &mut s,
-        &mut txn,
-        "DECLARE c CURSOR FOR SELECT nextval('sq') FROM tt"
-    )
-    .is_err());
+    assert_eq!(
+        code(tx(
+            &core,
+            &mut s,
+            &mut txn,
+            "DECLARE c CURSOR FOR SELECT nextval('sq') FROM tt"
+        )),
+        "0A000"
+    );
     tx(&core, &mut s, &mut txn, "ROLLBACK").unwrap();
     assert_eq!(next(&core, &mut s, "sq"), 1);
 }
@@ -575,4 +592,21 @@ fn constant_null_concat_does_not_consume() {
         assert_eq!(code(auto(&core, &mut s, q)), want, "{q}");
     }
     assert_eq!(next(&core, &mut s, "sq"), 2);
+}
+
+/// 投影の式の `$n` は Parse で拒否する。Bind した `NULL` が採番の省略へ届く経路は無い。
+#[test]
+fn projection_parameter_is_rejected_before_binding() {
+    let (core, _g, s) = setup("sql4587_temp_null_param");
+    for q in [
+        "SELECT $1::int + nextval('sq')",
+        "SELECT $1::int + nextval('sq') FROM tt",
+        "SELECT 1 WHERE $1::int = nextval('sq')",
+    ] {
+        let err = core
+            .parse_sql_prepared_with_declared_in_session(&s, q, &[])
+            .map(|_| ())
+            .expect_err("must reject");
+        assert_eq!(err.wire_code(), "42601", "{q}");
+    }
 }
