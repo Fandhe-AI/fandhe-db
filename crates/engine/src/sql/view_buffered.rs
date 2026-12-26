@@ -1420,6 +1420,28 @@ mod tests {
     use crate::sql::cell_sort::compare_record_cells;
     use crate::sql::udf_call::{BinOp, Expr};
 
+    // intentional: docs/design/cte.md
+    /// 写せない型は、評価する列だけを `0A000` にする。
+    #[test]
+    fn unmappable_types_are_rejected_only_when_evaluated() {
+        for ty in [
+            ColumnType::HalfVec(2),
+            ColumnType::Int8Vec(2),
+            ColumnType::SparseVec(3),
+            ColumnType::Oid,
+            ColumnType::Reg(crate::oid_value::RegKind::Type),
+        ] {
+            let types = [Some(ty)];
+            let err = reject_unmappable_columns(&types, &[true]).unwrap_err();
+            assert_eq!(err.wire_code(), "0A000", "{types:?}");
+            assert!(
+                reject_unmappable_columns(&types, &[false]).is_ok(),
+                "{types:?}"
+            );
+        }
+        assert!(reject_unmappable_columns(&[Some(ColumnType::Text), None], &[true, true]).is_ok());
+    }
+
     fn text_col(name: &str) -> ColumnMeta {
         ColumnMeta::Scalar {
             name: name.to_string(),

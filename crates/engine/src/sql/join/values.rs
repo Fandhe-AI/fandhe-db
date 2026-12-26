@@ -526,6 +526,10 @@ mod tests {
             (ColumnType::TimestampTz, Cell::TimestampTz(1)),
             (ColumnType::Interval, Cell::Interval(interval)),
             (ColumnType::Jsonb, Cell::Json("1".to_string())),
+            (
+                ColumnType::Bit(4),
+                Cell::Bit(crate::bit_string::BitString::parse_text("1010", 4).unwrap()),
+            ),
         ];
         for (ty, cell) in &converted {
             assert!(!cell_scalar_supports(ty), "{ty:?}");

@@ -5833,10 +5833,9 @@ mod tests {
             assert_eq!(err.wire_code(), "22003");
 
             let mut var = crate::sql::variance::VarianceExact::new(0);
-            var.observe_decimal(first)
-                .and_then(|()| var.observe_decimal(second))
-                .map(|()| panic!("must overflow"))
-                .unwrap_err();
+            var.observe_decimal(first).unwrap();
+            let err = var.observe_decimal(second).unwrap_err();
+            assert_eq!(err.wire_code(), "22003");
         }
     }
 
