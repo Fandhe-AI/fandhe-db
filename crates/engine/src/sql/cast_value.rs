@@ -1631,6 +1631,21 @@ mod tests {
         .is_err());
     }
 
+    /// Issue #4599: 倍精度の変換元に整数の運び手が届いたら、丸めず `22003`。
+    #[test]
+    fn integer_carrier_is_rejected_as_float_source() {
+        for from in [CastSrc::Float4, CastSrc::Float8] {
+            let got = cast(
+                from,
+                CastDst::Int8,
+                ExprValue::Numeric(dec("9007199254740993")),
+            )
+            .map(|_| ())
+            .map_err(|e| e.wire_code());
+            assert_eq!(got, Err("22003"));
+        }
+    }
+
     #[test]
     fn float_narrowing_and_text_input() {
         assert!(cast(CastSrc::Float8, CastDst::Float4, ExprValue::Scalar(1e300)).is_err());

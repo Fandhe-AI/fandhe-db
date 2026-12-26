@@ -643,6 +643,7 @@ fn setval_large_integers_through_functions_are_exact() {
         assert_sets(&core, &mut s, &format!("nullif(-{v}, 1)"), -v);
     }
     assert_sets(&core, &mut s, "nullif(-9223372036854775808, 1)", i64::MIN);
+    assert_sets(&core, &mut s, "0 - 9223372036854775808", i64::MIN);
     for (expr, expected) in [
         (
             "nullif(9007199254740993, 9007199254740992)",
@@ -704,6 +705,11 @@ fn setval_large_integer_rejections_keep_the_current_value() {
         ("nullif(9223372036854775808, 1)", "42883"),
         ("9223372036854775808 / 3", "22003"),
         ("9223372036854775808 - 1", "22003"),
+        // 2^63 は `0 - 9223372036854775808` の字面だけで使える。値が同じになる他の形は拒否する。
+        ("0 - abs(9223372036854775808)", "22003"),
+        ("0 - nullif(9223372036854775808, 1)", "22003"),
+        ("0 - coalesce(NULL, 9223372036854775808)", "22003"),
+        ("(1 - 1) - 9223372036854775808", "22003"),
     ] {
         let sql = format!("SELECT setval('w', {expr})");
         assert_eq!(code(&core, "alice", &mut s, &sql), expected, "{sql}");
@@ -834,9 +840,11 @@ fn setval_large_integers_never_raise_internal_errors() {
     for form in forms {
         for x in inputs {
             let expr = form.replace("{x}", x);
+            // `IS NOT NULL` は結果の型を問わず、式を評価器まで届ける。
             for sql in [
                 format!("SELECT setval('w', {expr})"),
                 format!("SELECT setval('w', 5, ({expr}) > 0)"),
+                format!("SELECT setval('w', 5, ({expr}) IS NOT NULL)"),
             ] {
                 match run(&core, "alice", &mut s, &sql) {
                     Ok(_) => {
@@ -853,6 +861,37 @@ fn setval_large_integers_never_raise_internal_errors() {
         }
     }
     assert!(internal.is_empty(), "internal errors: {internal:#?}");
+}
+
+/// 文字列・JSON を作る式は 2^53 超の整数を十進のまま書き、倍精度の変換元へは丸めず拒否する。
+#[test]
+fn setval_large_integers_in_text_json_and_casts_are_exact_or_rejected() {
+    let (_p, _g, core, mut s) = wide_fixture("setval-big-text");
+    for (text, expected) in [
+        (
+            "json_build_array(9007199254740993) ->> 0",
+            "9007199254740993",
+        ),
+        (
+            "json_build_object('k', abs(9007199254740993)) ->> 'k'",
+            "9007199254740993",
+        ),
+        (
+            "json_build_object(9007199254740993, 1) ->> '9007199254740993'",
+            "1",
+        ),
+    ] {
+        for (literal, matched) in [(expected, true), ("9007199254740992", false)] {
+            let sql = format!("SELECT setval('w', 5, ({text}) = '{literal}')");
+            assert_eq!(sv(&core, "alice", &mut s, &sql), 5, "{sql}");
+            let next = if matched { 6 } else { 5 };
+            assert_eq!(nv(&core, "alice", &mut s, "w"), next, "{sql}");
+        }
+    }
+    ok(&core, "alice", &mut s, "SELECT setval('w', 50)");
+    let sql = "SELECT setval('w', CAST(nullif(9007199254740993, 1.0) AS bigint))";
+    assert_eq!(code(&core, "alice", &mut s, sql), "22003", "{sql}");
+    assert_eq!(nv(&core, "alice", &mut s, "w"), 51, "{sql}");
 }
 
 #[test]

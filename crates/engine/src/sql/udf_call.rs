@@ -4970,7 +4970,8 @@ pub(super) struct BindEnv<'a> {
     /// 定数式の畳み込みの整数モード（Issue #2881・SQL-45 ポインタ）。`true` のとき、2^53 を超える
     /// 整数（|v| <= 2^63）を scale 0 の `Numeric` の運び手で束縛し、整数どうしの `+ - * /` と比較を
     /// [`BuiltinFn::ExactIntArith`]／[`BuiltinFn::ExactIntCompare`] で丸めなく評価する。
-    /// `sql::const_expr` の畳み込み（`bind_const_expr_mode` の `numeric = false`）だけが立て、
+    /// `bind_const_expr_mode`／`bind_const_expr_array_top_mode` の `numeric = false`
+    /// （`sql::const_expr` の畳み込みと `sql::sequence_fn` の `setval` の引数）だけが立て、
     /// 投影・`WHERE`・`CHECK`・UDF 本体・`FROM` なし SELECT の束縛経路は `false` のまま不変。
     exact_int: bool,
 }
@@ -6338,8 +6339,17 @@ pub(crate) fn classify_exact_int_literal(raw: &str) -> Option<(i128, NumericKind
 /// 整数モードで葉として許す整数の大きさの上限（2^63）。
 const EXACT_INT_LEAF_MAX: u64 = 1 << 63;
 
+/// `i64::MIN` を作る字面 `0 - 9223372036854775808`（単項マイナスの脱糖形を含む）かどうか。
+/// 値ではなく構文で判定する。
+pub(crate) fn is_int_min_desugar(op: BinOp, lhs: &Expr, rhs: &Expr) -> bool {
+    op == BinOp::Sub
+        && matches!(lhs, Expr::Number(l) if l == "0")
+        && matches!(rhs, Expr::Number(r) if r == "9223372036854775808")
+}
+
 /// 整数モードの整数値を束縛式にする。|v| <= 2^53 は従来どおり `Number`、超える値は scale 0 の
-/// `Numeric`（運び手。整数算術・整数比較・畳み込み結果だけが受け取る）。
+/// `Numeric`（運び手。整数算術・比較・`abs`・`NULLIF`・json 型への変換・畳み込み結果が受け取り、
+/// 倍精度だけを扱う位置では `22003`）。
 fn exact_int_bound(v: i128) -> Result<BoundExpr, SqlSurfaceError> {
     if v.unsigned_abs() <= TYPED_INT_EXACT_MAX as u128 {
         return Ok(BoundExpr::Number(v as f64));
@@ -7864,6 +7874,13 @@ fn bind_expr_any_inner(
                             kind,
                             NumericKind::Int2 | NumericKind::Int4 | NumericKind::Int8
                         );
+                    // `0 - 9223372036854775808` の字面だけは `i64::MIN - 0` として束縛する。
+                    // 評価側は +2^63 の被演算子を常に拒否するため、値が同じ他の形は通らない。
+                    let args = if exact && is_int_min_desugar(*op, lhs, rhs) {
+                        vec![exact_int_bound(i128::from(i64::MIN))?, l]
+                    } else {
+                        vec![l, r]
+                    };
                     return Ok((
                         BoundExpr::Builtin {
                             f: if exact {
@@ -7871,7 +7888,7 @@ fn bind_expr_any_inner(
                             } else {
                                 BuiltinFn::TypedArith(*op, kind)
                             },
-                            args: vec![l, r],
+                            args,
                         },
                         ExprType::Scalar,
                     ));
@@ -13963,10 +13980,10 @@ fn exact_int_arith(
             detail: "exact integer arithmetic received a float kind".to_string(),
         });
     }
-    // +2^63 の葉は `0 - 9223372036854775808` で i64::MIN を作る形だけに許す。
+    // +2^63 は `bigint` に無いため、切り捨てて別の整数にしない。`0 - 9223372036854775808` は
+    // 束縛段が置き換えるのでここへ届かない。
     let leaf_max = i128::from(EXACT_INT_LEAF_MAX);
-    let negates_min = op == BinOp::Sub && a == 0;
-    if a == leaf_max || (b == leaf_max && !negates_min) {
+    if a == leaf_max || b == leaf_max {
         return Err(SqlSurfaceError::numeric_out_of_range("bigint out of range"));
     }
     let r = int_arith_checked(op, kind, a, b)?;

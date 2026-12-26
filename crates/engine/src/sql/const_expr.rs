@@ -321,10 +321,8 @@ fn check_intermediate_precision(expr: &Expr, numeric: bool) -> Result<(), SqlSur
             .try_for_each(|c| check_intermediate_precision(c, numeric)),
         Expr::Binary { op, lhs, rhs } => {
             check_intermediate_precision(lhs, numeric)?;
-            let is_min_desugar = !numeric
-                && matches!(op, BinOp::Sub)
-                && matches!(&**lhs, Expr::Number(l) if l == "0")
-                && matches!(&**rhs, Expr::Number(r) if r == MIN_LEAF_DIGITS);
+            let is_min_desugar =
+                !numeric && crate::sql::udf_call::is_int_min_desugar(*op, lhs, rhs);
             if !is_min_desugar {
                 check_intermediate_precision(rhs, numeric)?;
             }
@@ -400,9 +398,6 @@ fn check_intermediate_precision(expr: &Expr, numeric: bool) -> Result<(), SqlSur
 
 /// 整数モードの整数の運び手の上限（葉の 2^63。`udf_call` の `EXACT_INT_LEAF_MAX` と一致させる）。
 const EXACT_LEAF_MAX: u128 = (1 << 63) - 1;
-
-/// i64::MIN の脱糖形 `0 - 9223372036854775808` の右辺の葉（2^63）の字面。
-const MIN_LEAF_DIGITS: &str = "9223372036854775808";
 
 /// 整数モードで `expr` が整数算術・整数比較（丸めなく評価される形）に束縛されるか。
 fn binds_to_exact_int(expr: &Expr) -> bool {
