@@ -4740,3 +4740,12 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: `sql_t40_up/sql4530_schema_fn_from.rs`・`wire_sql/wire_schema_fn_from.rs`。PG17 照合: `scripts/pg17_compare/schema_fn_from/`。
 - 対象外: 書き込み文・CTAS・`EXPLAIN`・`COPY` での使用、JOIN の選択リストの式・`ALL`、裸の `current_schema`、列・式・`$n` の引数ほか（一覧は下の記録先。#4530）。
 - 記録先: `system-catalog-tenant-boundary.md`「P6 の実装（#4530）」。
+
+## Issue #4599: `setval` の式に大きい整数を渡す形の内部エラー（SQL-80・TABLE-24 ポインタ）
+
+- 依存の追加・更新・`unsafe`・CI 構成の変更なし。公開 API の変更なし。
+- 変更: engine の `sql/{udf_call,sequence_fn,cast_value,json_fn}.rs`。
+- **挙動の変更**: `XX000` だった形が値か定義済みの SQLSTATE を返す（詳細は記録先）。
+- テスト: `table24_sequence_setval.rs`・`sql::const_expr` の単体テスト。PG17 照合: `scripts/pg17_compare/setval_expr/`。
+- 記録先: `sequence-namespace-and-ledger.md`「Issue #4599 実装記録」。
+

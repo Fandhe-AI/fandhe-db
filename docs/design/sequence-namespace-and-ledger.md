@@ -726,3 +726,59 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 - 型なしの `NULL` を被演算子にして数値と比べる単純形（`CASE NULL WHEN 1`）は、PG は `42883`。本実装は一致しない分岐として受理する（本 Issue の前から）。
 - READ ONLY の Tx の `setval('s', NULL)` は文の種類で `25006`。
 - 読み取りレプリカの挙動は未検証。
+
+## Issue #4599 実装記録（`setval` の式の大きい整数。SQL-80・TABLE-24 のポインタ）
+
+### 扱い
+
+- `setval` の式は定数式の整数モード（`BindEnv::exact_int`）で束縛する。整数の数値種別は
+  `proj_kind_in_mode` の 1 か所で導出し、`abs`・`NULLIF`・`GREATEST`／`LEAST` も 2^53 超を整数型とする。
+- `abs`・`NULLIF`・比較は、2^53 超の整数（scale 0 の `Numeric`）を i128 で正確に扱う。
+- 倍精度だけを扱う位置（他の関数・小数との混合）へ 2^53 超が届く場合は `22003`（丸めない）。
+- 引数の型の不一致は評価より先に `42883` にする（PostgreSQL と同じ順）。名前の解決（`42P01`・`42809`）が
+  先である順は変えない。
+- 失敗した `setval` は採番の現在値を変えない。
+
+### 実測（PostgreSQL 17.11。2026-12-26。`scripts/pg17_compare/setval_expr/forms.scn`）
+
+「修正前」は `d8def890b`。`big` は 2^53 より大きく `bigint` に収まる整数。
+
+| `setval` の値の式 | PostgreSQL 17 | 修正前 | 本 Issue |
+| -- | -- | -- | -- |
+| `abs(big)`・`nullif(big, 1)` | 値 | `XX000` | 値 |
+| `trunc(big)`・`floor(big)`・`big + 1.5` | `42883` | `XX000` | `42883` |
+| `abs(-9223372036854775808)` | `22003` | `XX000` | `22003` |
+| `nullif(-9223372036854775808, 1)` | 値 | `XX000` | 値 |
+| `abs(9223372036854775807) + 1` | `22003` | `XX000` | `22003` |
+| `abs(2^63)`・`nullif(2^63, 1)` | `42883` | `XX000` | `42883` |
+| `coalesce(NULL, big)`・`CASE … THEN big`・`(big)` | 値 | `42883` | 値 |
+| `greatest`・`least`（`big`） | 値 | `XX000` | 値 |
+| `coalesce(5, abs(big)) / 2` | `2` | `42883` | `2` |
+| `9223372036854775808 / 3`・`- 1` | `42883` | 値を返す | `22003` |
+| `0 - 9223372036854775808` | `42883` | 値 | 値（変更なし） |
+| `CASE WHEN trunc(big) > 0 …` | 値 | `XX000` | `22003` |
+| `abs(2^63 + 1)` など 2^63 超の整数 | `42883` | `22003` | `22003`（変更なし） |
+| `CASE WHEN big IS DISTINCT FROM … ` | 値 | `0A000` | `0A000`（変更なし） |
+
+同じ式を他の位置で使った結果（`setval` 以外の経路の受理範囲は本 Issue で広げない）:
+
+| 式 | 位置 | PostgreSQL 17 | 本 DB |
+| -- | -- | -- | -- |
+| `abs(big)`・`nullif(big, 1)` | `SELECT`・`WHERE`・`INSERT` の値 | 受理 | `22003` |
+| `coalesce(NULL, big)` | `SELECT`・`WHERE` | 受理 | `22003` |
+| `coalesce(NULL, big)` | `INSERT` の値 | 受理 | 受理（同じ値） |
+| `trunc(big)` | `SELECT`・`WHERE` | 倍精度の結果 | `22003` |
+| `trunc(big)` | `INSERT` の値（`bigint` 列） | `22003` | `22003` |
+| `coalesce(5, abs(big)) / 2` | `SELECT`・`WHERE` | `2` | `22003` |
+| `coalesce(5, abs(big)) / 2` | `INSERT` の値 | `2` | `2`（修正前は `22P02`） |
+
+`SELECT`・`WHERE` は投影の束縛（2^53 の上限）、`INSERT` は畳み込みの精度検査（`sql::const_expr`）が
+拒否する。どちらも丸めた値は返さない。
+
+### 挙動の変更
+
+- `setval` の上表の形が値を返すか、定義済みの SQLSTATE になる。
+- `9223372036854775808` を被演算子にする整数演算は、`0 - 9223372036854775808` を除き `22003`。
+- 型が合わない `setval` の引数は、評価時のエラー（`22012` など）より先に `42883`。
+- `INSERT`・`DEFAULT` で、評価されない引数に 2^53 超を含む整数の式は、倍精度の除算ではなく整数除算になる。
+
