@@ -480,6 +480,7 @@ const UNMAPPABLE: [(&str, &str); 3] = [
     ("SPARSEVEC(3)", "'{1:1}/3'"),
 ];
 
+// intentional: docs/design/cte.md
 /// 写せない型を評価する文は、行の有無によらず Describe も Execute も `0A000`。
 #[test]
 fn unmappable_types_are_rejected_before_execution() {
@@ -643,6 +644,7 @@ fn bit_predicate_over_buffered_rows() {
     );
 }
 
+// intentional: docs/design/cte.md
 /// 写せない型の `0A000` は他テナントの行の有無で変わらない。
 #[test]
 fn unmappable_rejection_does_not_depend_on_other_tenants_rows() {
