@@ -537,6 +537,17 @@ fn temp_tables_and_sequences() {
     );
     let r = run(&core, &mut s, "SELECT nextval('sq')");
     assert!(r.starts_with("rows [[SignedInteger(2)]]"), "{r}");
+    // `WITH TIES` は走査を読み直す。どの読み取りでも値が引け、採番は返る行の分だけ進む。
+    let r = run(
+        &core,
+        &mut s,
+        "SELECT nextval('sq'), current_schema() FROM public.n WHERE ns = current_schema() \
+         ORDER BY ns FETCH FIRST 1 ROWS WITH TIES",
+    );
+    assert!(
+        r.starts_with("rows [[SignedInteger(3), Text(\"s0\")]]"),
+        "{r}"
+    );
 }
 
 /// 同名の SCHEMA・表が他テナントにあってもなくても、応答は一致する。内部キーは出ない。

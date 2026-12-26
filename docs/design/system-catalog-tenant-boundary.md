@@ -196,10 +196,10 @@ Rails の `pg_get_partkeydef` の呼び出し条件の出典（いずれも `htt
 | P2 | `OPERATOR(pg_catalog.~)` 構文・`COLLATE pg_catalog.default` | psql | 実装済み（#4527。受理の範囲と PG17 との差は `regex-matcher.md`「OPERATOR() の構文」・`icu-collator-adoption.md`「明示の default 照合」） |
 | P3 | `oid`・`name`・`"char"`・OID 別名の型（D3 の各段）、段 2 の `pg_node_tree`、段 3 以降の `int2vector`・`oidvector`、段 4 の `aclitem`、それらの text／binary 入出力 | 全般 | 型として無い。`oid` の text 入出力と int2・int4・int8・text・varchar とのキャスト・比較は #4385 で実装済み（式・結果列専用。binary・列型・並べ替えなどの消費者は未対応で #3562 に残す） |
 | P4 | `version()`・`current_database()`・`current_setting(...)`・`set_config(...)` | SQLAlchemy・Prisma・Npgsql・Django・pgjdbc | #4528 で FROM の無い SELECT に実装済み（下の「P4 の実装（#4528）」）。`set_config('fandhe_db.tenant', ...)` は `42601` のまま。`current_database()` と `pg_database.datname`（段 4）は同じ値を返す。値は接続時に一度だけ確定してセッションに持ち、両方がそれを読む（値の決め方は #3562 の U7）。確定の処理は P4 で作り、段 4 はそれを再利用する。`current_setting` の契約は §5 の P 群の行 |
-| P5 | `SHOW` の一般の GUC（`standard_conforming_strings`・`transaction_read_only`・`default_transaction_read_only`）・`SET SESSION <GUC>`（`intervalstyle`・`client_min_messages`・`extra_float_digits`・`application_name`） | SQLAlchemy・Rails・libpq・pgjdbc・Npgsql | `SHOW` は `timezone`・`search_path` ほか限られた形だけ |
+| P5 | `SHOW` の一般の GUC（`standard_conforming_strings`・`transaction_read_only`・`default_transaction_read_only`）・`SET SESSION <GUC>`（`intervalstyle`・`client_min_messages`・`extra_float_digits`・`application_name`） | SQLAlchemy・Rails・libpq・pgjdbc・Npgsql | #4529 で実装済み（下の「P5・P8 の実装（#4529）」） |
 | P6 | `current_schemas(...)`・`current_schema()` を FROM のある文の中で使う（`nspname = ANY(current_schemas(false))`） | pgjdbc・Rails | #4530 で表を読む `SELECT` に実装済み（下の「P6 の実装（#4530）」）。残りの形は #4530 |
 | P7 | `pg_advisory_lock`（ロックの名前空間は認証済みテナントとキーの組。同じテナントの別セッション間では競合し、別テナント間では同じキーでも競合しない）。テナントをまたいで直列化しないため、Prisma の `migrate deploy` の検証はテナント固有の SCHEMA に限る（§5 の I4 の (g)） | Prisma | 無い |
-| P8 | `pg_is_in_recovery()` | libpq・pgx・Npgsql（条件付き） | 無い |
+| P8 | `pg_is_in_recovery()` | libpq・pgx・Npgsql（条件付き） | #4529 で FROM の無い SELECT に実装済み |
 | P9 | `generate_series`（FROM 句の集合返却関数）・`array_upper` | pgjdbc（`TypeInfoCache`） | `generate_series` は既存の実装の範囲を確かめる。`array_upper` は無い |
 | P10 | `unnest`（`WITH ORDINALITY` を含む）・`generate_subscripts`・`row_number() OVER`（棚卸しの各行が使う呼び出し形） | SQLAlchemy（reflection）・Django（introspection）・pgjdbc（メタデータ API） | engine に実装があるが、棚卸しの呼び出し形（カタログの配列列を引数にする等）で通るかは確かめていない。実 SQL で確かめ、不足分を足す。§5 では I5 の前提。確かめる時期は §5 の「P 群と段の前後関係」に従う（U9 の決定により I5 の前） |
 
@@ -268,7 +268,8 @@ Rails の `pg_get_partkeydef` の呼び出し条件の出典（いずれも `htt
   `client_encoding`・`TimeZone`・`search_path`・`statement_timeout`・`row_security`・`hnsw.ef_search`・
   `hnsw.iterative_scan`・`hnsw.max_scan_tuples`。`SHOW` のあるキーは同じ値の生成経路を使う。
 - `set_config` は、投影が 3 引数の呼び出し 1 項目だけで他の句が無い形を、対応する `SET` 文として実行する。
-  変更できるキーは `TimeZone` だけ（棚卸しで使うのは Django の `TimeZone`。`search_path` 等の追加は #4529）。
+  変更できるキーは `TimeZone` と #4529 で足した 5 キー（下の節）。`search_path` を `set_config` で変える経路は
+  設けていない（残件は #3562）。
   値の `NULL` は既定へ戻す。`$n` は値の引数だけ受理する。ルーチン本体・`DO`・トリガ本体の中では実行しない。
 
 | 形 | PG17 | 本実装 |
@@ -295,6 +296,81 @@ Rails の `pg_get_partkeydef` の呼び出し条件の出典（いずれも `htt
   索引式・生成列の `42P17`。
 - 既定の `TimeZone` の表記の差（`Etc/UTC` と `UTC`）は本 Issue より前からのもの。
 - `set_config` の SQLSTATE を PG17 に寄せるかは未決（#3562）。
+
+#### P5・P8 の実装（#4529）
+
+- `SHOW`・`SET`・`RESET`・`current_setting`・`set_config` は、1 つの許可リスト（`sql::session_settings` の
+  `SETTINGS`）を共有する。`SHOW <名前>` は一覧の全キーを受理し、正規の綴りを列名にした text 1 行を返す。
+  専用形を持つキー（`TimeZone`・`search_path`・`hnsw.*` 等）の応答は変えていない。
+- 足したキーは次のとおり。「変更」が可のキーだけを汎用の `SET`・`RESET`・`set_config` が受理する。認証・テナント・
+  ロール・RLS の設定は汎用の経路に入れない。
+
+| キー | 変更 | 受理する値（既定） | `0A000`（PG17 では有効） | `22023` |
+| ---- | ---- | ------------------ | ------------------------ | ------- |
+| `IntervalStyle` | 可 | `postgres`（既定） | `postgres_verbose`・`sql_standard`・`iso_8601` | その他 |
+| `client_min_messages` | 可 | `notice`（既定）・`warning`・`error` | `debug`・`debug1`〜`debug5`・`log`・`info` | その他 |
+| `extra_float_digits` | 可 | 1〜3 の整数（既定 1。出力はどれも最短往復表記） | -15〜0 | その他 |
+| `application_name` | 可 | 任意（既定は空） | なし | なし |
+| `standard_conforming_strings` | 可 | 真を表す語（`on`） | 偽を表す語 | その他 |
+| `transaction_read_only` | 不可 | レプリカか、実行中の Tx が READ ONLY なら `on` | — | — |
+| `default_transaction_read_only` | 不可 | `SET SESSION CHARACTERISTICS` の既定が READ ONLY なら `on` | — | — |
+
+- `application_name` は PG17 と同じ順（63 バイトで文字境界に切り詰め、印字可能 ASCII 以外のバイトを `\xNN`）で
+  正規化して保存する。どの判定にも使わない。
+- 起動パラメータ `application_name`（キー名の大小は区別しない。重複は後勝ち）は、認証成功後に同じ正規化を通して
+  そのセッションの初期値にする。`SHOW`・`current_setting` が返し、`SET ... TO DEFAULT`・`RESET`・`RESET ALL`・
+  `DISCARD ALL` の戻り先になる（PG17.11 の実測と同じ）。長い値・非 ASCII で接続を拒否しない。表示専用で、認証・
+  テナント・ロール・権限の判定とログには使わず、他の接続からは見えない。
+- 二重引用符の値（`"default"`・`"null"` を含む）はキーワードではなく値として扱う（PG17 と同じ）。
+- 起動パラメータの扱いは `postgres:17.11` の psql（`PGAPPNAME`）で照合した。起動時に `boot`・80 文字・`é` 40 個・
+  タブと改行を含む値を渡して `SHOW application_name` を見て、`SET application_name='b'` の後の `RESET application_name`・
+  `SET application_name TO DEFAULT`・`RESET ALL`・`DISCARD ALL` が起動時の値へ戻ることを確かめた。
+- 上の表の「対応できない値」は、受理して黙って無視する形を作らないために拒否する。二重引用符の値の制限は字句解析が
+  引用識別子を識別子とハイフン区切りの語に限るためで、空白などを含む値は単一引用符で指定できる。
+- `client_min_messages` は通知の下限として作用する（`INFO` は常に送る。エラー応答は対象外）。
+- `transaction_read_only` は実際に書き込みを拒否する状態だけを `on` と返す。セッション既定の READ ONLY は
+  自動コミットの文に効かないため、Tx の外では `off` になる。自動コミットへの適用は SQL-38 の契約変更になるので
+  #3562 に残す。
+- 一覧に無い名前の `SHOW <名前>` は、禁止名と区別せず `42704`（固定文言）。`SHOW ALL` とその他の形は `42601`。
+  未知の名前の `SET` は `42601` のままで、文言から名前を外した。
+- `pg_is_in_recovery()` は P4 の関数と同じ位置（FROM の無い SELECT）で受理し、レプリカで `true`。予約名にした。
+- `default_transaction_read_only`・`in_hot_standby` は ParameterStatus で報告しない。問い合わせの経路だけで libpq の
+  判定が完結し、報告すると `SET SESSION CHARACTERISTICS`・`RESET ALL`・`ROLLBACK` の後の再通知が要るため。
+- 読み取り専用に設定したプライマリを作る手段は設けていない（未決。受け皿は #3562）。案は起動オプション・ロールや
+  テナントの既定・起動パラメータで、どれも接続の最初の問い合わせより前に有効であることが条件になる。
+- 起動パラメータの解釈は `application_name` だけを足した（`extra_float_digits` 等は読み捨てる）。起動パケットの
+  受理の範囲は変えていない。
+- Rails の PostgreSQL アダプタは接続時に `intervalstyle` を `iso_8601` にする既定を持つ（未検証。Rails は実行して
+  いない）。本サーバーは拒否するため、その場合は接続設定で `intervalstyle: false` が要る。`iso_8601` の出力対応は
+  #3562。
+
+PG17.11 との差（`scripts/pg17_compare/general_settings/`。受け皿は #3562）。
+
+| 形 | PG17 | 本実装 |
+| -- | ---- | ------ |
+| `server_version_num` 等のサーバー固定値 | 実際の版 | 固定値 |
+| `SHOW role` | `none` | `42704` |
+| 未知の名前の `SET`・`RESET`、`set_config` | `42704` | `42601` |
+| `SET server_version` | `55P02` | `42601` |
+| `SET transaction_read_only`・`SET default_transaction_read_only` | 受理 | `42601` |
+| `SET LOCAL <上の可の 5 キー>` | 受理 | `0A000` |
+| `SET application_name = a, b` | `22023` | `42601` |
+| 二重引用符の値が識別子でもハイフン区切りの語でもない（`TO "my app"` 等） | 受理 | `42601` |
+| 上の表の `0A000` の値 | 受理 | `0A000` |
+| `extra_float_digits` の小数・指数・16 進 | 受理（丸める） | `22023` |
+| 引用しない語の値の大小（`TO Foo`） | 小文字化 | そのまま |
+| `application_name` の切り詰めの `NOTICE`（`42622`） | 送る | 送らない |
+| `application_name` の ParameterStatus（起動時・`SET` の後） | 送る（`GUC_REPORT`） | 送らない |
+| 起動パラメータ `options` の `-c application_name=...` | 反映する | 読み捨てる |
+| 既定 READ ONLY の後の Tx の外の `transaction_read_only` | `on` | `off` |
+
+libpq の実測（`scripts/target_session_attrs_compare.sh`。`postgres:17.11` の psql）。
+
+| 接続先 | `read-write` | `read-only` | `primary` | `standby` | PG17 との照合 |
+| ------ | ------------ | ----------- | --------- | --------- | ------------- |
+| プライマリ | 受理 | 拒否 | 受理 | 拒否 | 一致 |
+| 読み取りレプリカ／ホットスタンバイ | 拒否 | 受理 | 拒否 | 受理 | 一致 |
+| 読み取り専用に設定したプライマリ | 拒否 | 受理 | 受理 | 拒否 | 本サーバー側は未検証（手段が無い。PG17 は実測） |
 
 #### P6 の実装（#4530）
 
@@ -795,10 +871,10 @@ SCHEMA で修飾して参照したとき `0A000`（固定文言。現状と同�
   | レプリカ（ホットスタンバイ／本サーバーの読み取りレプリカ） | 拒否 | 受理 | 拒否 | 受理 |
 
   - 判定の対応: 左 2 列は読み取り専用の状態（P5）、右 2 列はリカバリーの状態（P8）だけで決まる。読み取り専用のプライマリは 2 つの状態が分かれる唯一の組み合わせなので、必ず含める
-  - 判定の経路: 本サーバーは現在 `default_transaction_read_only`・`in_hot_standby` を ParameterStatus で報告しないため、libpq は問い合わせの経路（§3.2 の libpq の行）で判定する。PostgreSQL 17 は両方を報告する（`GUC_REPORT`）ので ParameterStatus の経路で判定する。突き合わせるのは経路ではなく受理・拒否の結果である。報告するかどうかは P5・P8 の Issue で決める。報告する場合は、報告値と `SHOW`・`pg_is_in_recovery()` の値が一致することもテストする
+  - 判定の経路: 本サーバーは現在 `default_transaction_read_only`・`in_hot_standby` を ParameterStatus で報告しないため、libpq は問い合わせの経路（§3.2 の libpq の行）で判定する。PostgreSQL 17 は両方を報告する（`GUC_REPORT`）ので ParameterStatus の経路で判定する。突き合わせるのは経路ではなく受理・拒否の結果である。報告しないことに決めた（「P5・P8 の実装（#4529）」）。報告する場合は、報告値と `SHOW`・`pg_is_in_recovery()` の値が一致することもテストする
   - 問い合わせの経路の条件: `SHOW transaction_read_only` は接続直後（トランザクションの外）に 1 行・text の `on`／`off` を返す。`SELECT pg_catalog.pg_is_in_recovery()` は 1 行・`t`／`f` を返す（修飾名のため P1 にも依存する）。失敗・行数違いは libpq がその接続先を拒否するため、P5・P8 の未実装は `any` 以外の接続をすべて拒否する方向（fail-closed）に倒れる
   - レプリカの読み取り専用: PostgreSQL 17 はホットスタンバイでトランザクションの読み取り専用（`transaction_read_only`）を強制し、`default_transaction_read_only` は設定どおりに保つ（`xact.c` の `StartTransaction`。`REL_17_STABLE` を 2026-12-12 に確認）。固定コミット `df9e6d7c` は `REL_17_STABLE` の系譜にある
-  - 読み取り専用のプライマリの作り方: PostgreSQL 17 側はサーバー設定・DB やロールの既定・起動パラメータで `default_transaction_read_only=on` にする。本サーバー側の手段は P5 の Issue で決める（オーナー未承認の未決。手段を設けない場合はその旨を P5 の Issue に記録し、この行の検証の扱いをオーナーに確認する）。条件は、接続の最初の問い合わせより前に有効であること（libpq はクライアントの `SET` より前に判定する）
+  - 読み取り専用のプライマリの作り方: PostgreSQL 17 側はサーバー設定・DB やロールの既定・起動パラメータで `default_transaction_read_only=on` にする。本サーバー側の手段は #4529 では設けていない（未決。この行は本サーバー側が未検証で、扱いはオーナーの確認が要る。受け皿は #3562）。条件は、接続の最初の問い合わせより前に有効であること（libpq はクライアントの `SET` より前に判定する）
   - 対象外の値: `prefer-standby` は `standby` と同じ判定を 2 巡で使い、`any` は判定しない。この表の対象外とする
   - テナント境界: 2 つの状態はサーバーとセッションの状態でテナントに依存しない。他テナントの存在・状態を映さず、RLS 相当の境界を緩める記述は加えない
 - 共通の検証: 3 テナント A・B・C で、オラクル比較を 2 つに分けて固定する。

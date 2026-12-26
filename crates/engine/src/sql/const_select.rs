@@ -24,7 +24,7 @@ use crate::sql::allowlist::{
     SqlSurfaceError, ValidatedConstSelect,
 };
 use crate::sql::exec::{scalar_cell_for, Cell, ColumnMeta, QueryResult, ResultRow};
-use crate::sql::routine_fold::{FoldMode, Folder, RoutineInvoker, SequenceInvoker};
+use crate::sql::routine_fold::{FoldMode, Folder, Position, RoutineInvoker, SequenceInvoker};
 use crate::sql::udf_call::{
     bind_const_expr, bind_const_projection_expr, bind_projection_expr, classify_integer_literal,
     eval, eval_with_scalars, into_owned_vector, BoundExpr, Expr, ExprType, ExprValue, NumericKind,
@@ -934,7 +934,7 @@ fn detect_calls(validated: &ValidatedConstSelect, registry: &UdfRegistry) -> (bo
     let mut f = Folder::new(registry, FoldMode::Detect);
     let mut scan = |e: &Expr| {
         // `Detect` は式木を変えず、拒否もしない。
-        let _ = f.fold(e, false);
+        let _ = f.fold(e, Position::Always);
     };
     for item in validated.items() {
         match item.aggregate() {
@@ -1000,16 +1000,6 @@ fn fold_and_bind_with(
     preflighted: bool,
 ) -> Result<BoundConstSelect, SqlSurfaceError> {
     reject_unsupported_routine_context(validated, registry)?;
-    // `WHERE` の中の `nextval`／`currval` は受理しない（投影以外の位置は `0A000`。採番前に全段で拒否する）。
-    if let Some(ConstSelectCondition::Expr(e)) = validated.where_clause() {
-        let mut f = Folder::new(registry, FoldMode::Detect);
-        let _ = f.fold(e, false);
-        if f.found_sequence() {
-            return Err(SqlSurfaceError::unsupported(
-                "nextval and currval are supported only in the select list",
-            ));
-        }
-    }
     // 列参照・集計の禁止検査は畳み込み（評価）より前に済ませる（引数の列参照を評価前に `42703` にする）。
     validated
         .items()
@@ -1033,8 +1023,13 @@ fn fold_and_bind_with(
         fold_and_bind(validated, registry, FoldMode::Preflight(&mut **invoker))?;
     }
     let mut folder = Folder::new(registry, mode);
+    // `LIMIT 0` は出力行を引かないため `WHERE` も投影も起動しない。負の `LIMIT`・`OFFSET` は
+    // 実行段が `22000` で拒否するので、同じく採番を起動しない。
+    let pulls_rows =
+        !validated.limit().is_some_and(|l| l <= 0) && !validated.offset().is_some_and(|o| o < 0);
+    folder.set_active(pulls_rows);
     let where_expr = match validated.where_clause() {
-        Some(ConstSelectCondition::Expr(e)) => Some(folder.fold(e, false)?),
+        Some(ConstSelectCondition::Expr(e)) => Some(folder.fold(e, Position::Always)?),
         _ => None,
     };
     // `WHERE` の真偽（`Run` のときだけ評価する）。通らなければ投影の呼び出しは起動しない。
@@ -1063,19 +1058,11 @@ fn fold_and_bind_with(
                     })
                 }
             };
-            folder.set_active(passes);
+            folder.set_active(passes && pulls_rows);
         }
     } else if let Some(ConstSelectCondition::Bool(false) | ConstSelectCondition::Null) =
         validated.where_clause()
     {
-        folder.set_active(false);
-    }
-    // `LIMIT 0`（負値は実行段が拒否）なら出力行が無いので投影の呼び出しを起動しない。
-    if validated.limit().is_some_and(|l| l <= 0) {
-        folder.set_active(false);
-    }
-    // 負の `OFFSET` も実行段が 22000 で拒否するため、採番を起動しない。
-    if validated.offset().is_some_and(|o| o < 0) {
         folder.set_active(false);
     }
     let mut items = Vec::with_capacity(validated.items().len());
@@ -1083,7 +1070,7 @@ fn fold_and_bind_with(
         items.push(if item.aggregate().is_some() {
             None
         } else {
-            Some(folder.fold(item.expr(), false)?)
+            Some(folder.fold(item.expr(), Position::Always)?)
         });
     }
     let replaced = Replaced {

@@ -1,0 +1,32 @@
+# GROUP BY と併用する DISTINCT ON（Issue #4586）。代表は ORDER BY で一意に決まる形だけ。
+Q CREATE TABLE g (id int PRIMARY KEY, k text, sub text, n int)
+Q INSERT INTO g VALUES (1, 'a', 'x', 5), (2, 'a', 'y', 7), (3, 'a', 'y', 1), (4, 'b', 'x', 2), (5, 'b', 'z', 2), (6, NULL, 'x', 9), (7, NULL, 'z', 3), (8, 'c', 'x', 4)
+Q SELECT DISTINCT ON (k) k, sub, count(*) FROM g GROUP BY k, sub ORDER BY k, sub
+Q SELECT DISTINCT ON (k) k, sub, count(*) FROM g GROUP BY k, sub ORDER BY k DESC, count(*) DESC, sub
+Q SELECT DISTINCT ON (k) k, sub, sum(n) AS s FROM g GROUP BY k, sub ORDER BY k, s DESC, sub
+Q SELECT DISTINCT ON (k) k, sub, sum(n) FROM g GROUP BY k, sub ORDER BY k, sum(n) DESC, sub LIMIT 2 OFFSET 1
+Q SELECT DISTINCT ON (1) k, sub, count(*) FROM g GROUP BY k, sub ORDER BY 1, 2
+Q SELECT DISTINCT ON (2) k, sub, count(*) FROM g GROUP BY k, sub ORDER BY 2, 1
+Q SELECT DISTINCT ON (grp) k AS grp, sub, count(*) FROM g GROUP BY k, sub ORDER BY grp, sub
+Q SELECT DISTINCT ON (sum(n)) k, sum(n) FROM g GROUP BY k ORDER BY sum(n), k
+Q SELECT DISTINCT ON (sum(n)) k, sum(n) FROM g GROUP BY k ORDER BY 2, 1
+Q SELECT DISTINCT ON (2) k, sum(n) FROM g GROUP BY k ORDER BY sum(n), k
+Q SELECT DISTINCT ON (count(*)) k, count(*) AS c FROM g GROUP BY k ORDER BY c, k
+Q SELECT DISTINCT ON (2) k, sum(n) + 1 FROM g GROUP BY k ORDER BY 2, 1
+Q SELECT DISTINCT ON (upper(k)) upper(k), sub, count(*) FROM g GROUP BY upper(k), sub ORDER BY upper(k), sub
+Q SELECT DISTINCT ON (k) k, sub, count(*) FROM g GROUP BY k, sub HAVING count(*) > 1 ORDER BY k, sub
+Q SELECT DISTINCT ON (k) k, sub, count(*) FROM g WHERE n > 1 GROUP BY k, sub ORDER BY k, sub
+Q SELECT DISTINCT ON (k, sub) k, sub, count(*) FROM g GROUP BY k, sub ORDER BY sub, k
+Q SELECT DISTINCT ON (k) count(*) FROM g GROUP BY k, sub ORDER BY k, count(*)
+Q SELECT DISTINCT ON (k) k, count(*) FROM g GROUP BY k ORDER BY count(*), k
+Q SELECT DISTINCT ON (nope) k, count(*) FROM g GROUP BY k ORDER BY k
+Q SELECT DISTINCT ON (k ASC) k, count(*) FROM g GROUP BY k
+Q SELECT DISTINCT ON (9) k, count(*) FROM g GROUP BY k
+Q WITH c AS (SELECT k, sub, n FROM g) SELECT DISTINCT ON (k) k, sub, count(*) FROM c GROUP BY k, sub ORDER BY k, sub
+Q WITH c AS (SELECT k, sub, n FROM g ORDER BY id LIMIT 6) SELECT DISTINCT ON (k) k, sub, count(*) FROM c GROUP BY k, sub ORDER BY k, sub DESC
+Q SELECT DISTINCT ON (2) k, sum(n) + 1 FROM g GROUP BY k ORDER BY sum(n) + 1, k
+Q SELECT DISTINCT ON (2) k, sum(n) / 2 FROM g GROUP BY k ORDER BY sum(n) / 2, k
+Q CREATE VIEW vg AS SELECT k, sub, n FROM g
+Q SELECT DISTINCT ON (k) k, sub, count(*) FROM vg GROUP BY k, sub ORDER BY k, sub
+Q CREATE VIEW va (a, b) AS SELECT k, sub FROM g
+Q SELECT DISTINCT ON (a) a, b, count(*) FROM va GROUP BY a, b ORDER BY a, b

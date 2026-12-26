@@ -59,10 +59,6 @@ fn tx<'a>(
     core.execute_sql_in_txn(&ctx("alice"), s, txn, sql)
 }
 
-fn code(r: Result<SqlOutcome, SqlSurfaceError>) -> &'static str {
-    r.expect_err("must fail").wire_code()
-}
-
 fn query(out: Result<SqlOutcome, SqlSurfaceError>) -> engine::sql::exec::QueryResult {
     let SqlOutcome::Query(q) = out.unwrap_or_else(|e| panic!("{e:?}")) else {
         panic!("expected a query result");
@@ -211,25 +207,6 @@ fn from_less_limit_and_offset() {
         grid(auto(&core, &mut s, "SELECT nextval('sq') LIMIT 1 OFFSET 0")),
         vec![some(&[6])]
     );
-}
-
-/// 採番項目を参照するキー・`WITH TIES`・行に依存する式などは閉じたまま（採番しない）。
-// tracked: #4587
-#[test]
-fn keys_referencing_the_item_and_ties_stay_rejected() {
-    let (core, _g, mut s) = setup_rows("sql4363_rejected", &[3, 1, 2]);
-    for sql in [
-        "SELECT nextval('sq') AS n, a FROM t ORDER BY n DESC",
-        "SELECT nextval('sq'), a FROM t ORDER BY 1",
-        "SELECT nextval('sq'), a FROM t ORDER BY nextval",
-        "SELECT nextval('sq'), a FROM t ORDER BY nextval('sq')",
-        "SELECT nextval('sq'), a FROM t ORDER BY a FETCH FIRST 1 ROWS WITH TIES",
-        "SELECT a + nextval('sq') FROM t",
-        "SELECT nextval('sq') FROM t WHERE nextval('sq') > 0",
-    ] {
-        assert_eq!(code(auto(&core, &mut s, sql)), "0A000", "{sql}");
-    }
-    assert_eq!(next(&core, &mut s, "sq"), 1);
 }
 
 #[test]

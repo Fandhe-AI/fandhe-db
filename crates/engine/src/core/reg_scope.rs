@@ -143,8 +143,9 @@ impl EngineCore {
         validated: &ValidatedConstSelect,
         writer: Option<&redb::WriteTransaction>,
         reg_src: RegSrc<'_>,
+        txn_mode: Option<crate::sql::transaction::TxnAccessMode>,
     ) -> Result<crate::sql::SqlOutcome, SqlSurfaceError> {
-        let _session_info = self.enter_session_info_scope(session, validated);
+        let _session_info = self.enter_session_info_scope(session, validated, txn_mode);
         if reg_blocked() || !crate::sql::const_select::uses_reg_types(validated) {
             return self.execute_const_select_src(ctx, session, validated, writer);
         }

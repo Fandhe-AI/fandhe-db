@@ -8059,6 +8059,8 @@ pub(crate) struct BoundGroupBy {
     /// `limit` 件目のグループと `ORDER BY` キーが等しいグループを `limit` を超えて返す
     /// （`sql::group_by`。件数が `MAX_GROUPS` を超えたら `54000`）。
     pub(crate) with_ties: bool,
+    /// `DISTINCT ON` のグループ前置長。`order_by` の先頭この個数が等しい行は先頭だけを残す。
+    pub(crate) distinct_prefix: Option<usize>,
     /// `OFFSET` の検証済み値（`0..=core::MAX_SEARCH_K`。Issue #916・SQL-25 (b)・
     /// TASK-209）。ソート済みグループ列に対し `truncate(limit)` の前に適用する
     /// （`sql::group_by`）。`limit` が `None`（`LIMIT` 句なし）のときは構文段
@@ -8453,6 +8455,7 @@ impl BoundAggregate {
                 order_by: Vec::new(),
                 limit: None,
                 with_ties: false,
+                distinct_prefix: None,
                 offset: 0,
                 result_cap: None,
                 grouping_sets: None,
@@ -12904,6 +12907,62 @@ fn resolve_group_reference<S: AsRef<str>>(
     }
 }
 
+/// `order_by`（利用者のキー列の後ろに ON キー `on_count` 個）を `DISTINCT ON` の実効キー列へ組み替え、
+/// グループ前置長を返す。先頭一致しなければ `42P10`、実効キーが上限超なら `54000`。
+fn apply_group_distinct_on(
+    order_by: &mut Vec<BoundOrderBy>,
+    on_count: usize,
+    items: &[BoundAggregateItem],
+    expr_sources: &[Expr],
+) -> Result<usize, SqlSurfaceError> {
+    #[derive(PartialEq)]
+    enum Identity<'a> {
+        Target(OrderTarget),
+        Expr(&'a Expr),
+    }
+    let internal = || crate::sql::aggregate::accumulator_bug("DISTINCT ON key out of range");
+    let identities = order_by
+        .iter()
+        .map(|k| match k.target {
+            OrderTarget::Expr(i) => expr_sources.get(i).map(Identity::Expr).ok_or_else(internal),
+            // 同じ集計（関数・入力・DISTINCT・FILTER）は出力名が違っても同じキー。
+            OrderTarget::Aggregate(i) => {
+                let item = items.get(i).ok_or_else(internal)?;
+                let first = items.iter().position(|o| {
+                    o.func == item.func
+                        && o.input == item.input
+                        && o.distinct == item.distinct
+                        && o.filter == item.filter
+                });
+                Ok(Identity::Target(OrderTarget::Aggregate(first.unwrap_or(i))))
+            }
+            other => Ok(Identity::Target(other)),
+        })
+        .collect::<Result<Vec<_>, SqlSurfaceError>>()?;
+    let split = order_by.len().checked_sub(on_count).ok_or_else(internal)?;
+    let (sort_ids, on_ids) = identities.split_at_checked(split).ok_or_else(internal)?;
+    crate::sql::distinct::check_prefix_keys(on_ids, sort_ids)?;
+    let (plan, prefix) = crate::sql::distinct::effective_order_plan(on_ids, sort_ids);
+    if plan.len() > crate::sql::allowlist::MAX_SCALAR_ORDER_KEYS {
+        return Err(SqlSurfaceError::payload_too_large(
+            "too many DISTINCT ON and ORDER BY expressions",
+        ));
+    }
+    let effective = plan
+        .iter()
+        .map(|k| {
+            let at = match k {
+                crate::sql::distinct::EffectiveKey::Sort(i) => Some(*i),
+                crate::sql::distinct::EffectiveKey::On(j) => split.checked_add(*j),
+            };
+            at.and_then(|i| order_by.get(i).copied())
+                .ok_or_else(internal)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    *order_by = effective;
+    Ok(prefix)
+}
+
 /// [`crate::sql::allowlist::GroupByClause`] を `schema`・束縛済み `items`（アキュムレータ
 /// 一覧）と照合して [`BoundGroupBy`] へ束縛する（TASK-167・SQL-14。SQL-25 (d) で
 /// 複数キーへ拡張）。`HAVING`/`ORDER BY` の対象名は SELECT リストの集計項目の
@@ -13078,6 +13137,8 @@ fn bind_group_by_clause(
     // `clause.order_by` の長さは構文段が `MAX_SCALAR_ORDER_KEYS` 以下へ検査済み。
     let mut order_by = Vec::with_capacity(clause.order_by.len());
     let mut order_exprs = Vec::new();
+    // 式キーの束縛前の形。`DISTINCT ON` と `ORDER BY` の同一性は添字ではなくこの形で比べる。
+    let mut order_expr_sources: Vec<Expr> = Vec::new();
     for ob in &clause.order_by {
         let target = match (&ob.expr, ob.ordinal) {
             (None, ordinal) => {
@@ -13140,6 +13201,7 @@ fn bind_group_by_clause(
                                 crate::sql::expr_program::ExprProgram::compile(&bound),
                                 kind,
                             ));
+                            order_expr_sources.push(rewritten);
                             order_by.push(BoundOrderBy {
                                 target: OrderTarget::Expr(order_exprs.len() - 1),
                                 descending: ob.descending,
@@ -13205,11 +13267,22 @@ fn bind_group_by_clause(
                     }
                 }
                 let rewritten = rewrite_group_row_idents(expr, &resolve_having)?;
-                let (bound, ty) =
-                    crate::sql::udf_call::bind_expr(&rewritten, &view_schema, udfs, node_budget)?;
+                // `DISTINCT ON` は出力列と同じ値で同一性を比べるため、投影と同じ精密な束縛にする。
+                let (bound, ty) = if clause.distinct_on_keys > 0 {
+                    let (bound, ty, _) = crate::sql::udf_call::bind_aggregate_projection_expr_top(
+                        &rewritten,
+                        &precise_view_schema,
+                        udfs,
+                        node_budget,
+                    )?;
+                    (bound, ty)
+                } else {
+                    crate::sql::udf_call::bind_expr(&rewritten, &view_schema, udfs, node_budget)?
+                };
                 let kind = order_kind_for_expr_type(ty)?;
                 crate::sql::udf_call::mark_referenced_scalar_columns(&bound, &mut group_row_mask);
                 order_exprs.push((crate::sql::expr_program::ExprProgram::compile(&bound), kind));
+                order_expr_sources.push(rewritten);
                 OrderTarget::Expr(order_exprs.len() - 1)
             }
         };
@@ -13220,6 +13293,37 @@ fn bind_group_by_clause(
                 .nulls
                 .unwrap_or_else(|| NullPlacement::pg_default(ob.descending)),
         });
+    }
+
+    let distinct_prefix = match clause.distinct_on_keys {
+        0 => None,
+        on_count => Some(apply_group_distinct_on(
+            &mut order_by,
+            on_count,
+            items,
+            &order_expr_sources,
+        )?),
+    };
+    // `INTERVAL` はグループ同一性の規則が未確定のため、実効の ON キー（先頭 `prefix` 個）の結果型で
+    // 拒否する。別名・序数・式・集計のどの書き方も解決後のここを通る。
+    for key in order_by.iter().take(distinct_prefix.unwrap_or(0)) {
+        let is_interval = match key.target {
+            OrderTarget::GroupKey(i) => keys.get(i).is_some_and(|k| k.kind == OrderKind::Interval),
+            OrderTarget::Expr(i) => order_exprs
+                .get(i)
+                .is_some_and(|(_, kind)| *kind == OrderKind::Interval),
+            OrderTarget::Aggregate(i) => items.get(i).is_some_and(|item| {
+                matches!(
+                    crate::sql::aggregate::aggregate_result_type(item.func, &item.input),
+                    Some(ColumnType::Interval)
+                )
+            }),
+        };
+        if is_interval {
+            return Err(SqlSurfaceError::feature_not_supported(
+                "SELECT DISTINCT ON over an INTERVAL key is not supported",
+            ));
+        }
     }
 
     let limit = match clause.limit {
@@ -13270,6 +13374,7 @@ fn bind_group_by_clause(
         order_by,
         limit,
         with_ties: clause.with_ties,
+        distinct_prefix,
         offset,
         result_cap: None,
         grouping_sets,

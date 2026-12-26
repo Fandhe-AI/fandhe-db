@@ -197,6 +197,7 @@ mod sql4338_isolation;
 mod sql4338_matrix;
 mod sql4343_acl_subject_extended_after_ddl;
 mod sql4363_select_sequence_order_limit;
+mod sql4587_select_sequence_forms;
 
 mod sql3636_plpgsql_top_level_from_conflict;
 mod sql3643_join_on_true;
@@ -390,6 +391,7 @@ mod sql44_qualified_star;
 mod sql4507_plpgsql_set_constraints;
 mod sql4507_tenants;
 mod sql4528_session_info_fns;
+mod sql4529_general_settings;
 mod sql4530_schema_fn_from;
 mod sql4553_regnamespace_txn;
 mod sql4588_returning_source_vector_bit;

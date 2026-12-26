@@ -79,6 +79,8 @@ fn is_session_variable_statement(stmt: &Statement) -> bool {
             | Statement::SetHnswEfSearch { .. }
             | Statement::ShowHnswEfSearch
             | Statement::SetHnswScanSetting { .. }
+            | Statement::ShowSetting(_)
+            | Statement::SetSetting { .. }
             | Statement::ShowHnswScanSetting(_)
             | Statement::ResetAll
             | Statement::DeallocateAll
@@ -1291,6 +1293,8 @@ pub(super) fn check_post_ddl_statement(
             | Statement::SetHnswEfSearch { .. }
             | Statement::ShowHnswEfSearch
             | Statement::SetHnswScanSetting { .. }
+            | Statement::ShowSetting(_)
+            | Statement::SetSetting { .. }
             | Statement::ShowHnswScanSetting(_)
             | Statement::ResetAll
             | Statement::DeallocateAll => true,

@@ -48,6 +48,34 @@ impl NoticeLevel {
     }
 }
 
+/// クライアントへ送る通知の下限（`client_min_messages`）。`INFO` は下限に関わらず送る。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MinMessages {
+    #[default]
+    Notice,
+    Warning,
+    Error,
+}
+
+impl MinMessages {
+    /// 設定値の文字列。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MinMessages::Notice => "notice",
+            MinMessages::Warning => "warning",
+            MinMessages::Error => "error",
+        }
+    }
+
+    fn allows(self, level: NoticeLevel) -> bool {
+        match level {
+            NoticeLevel::Info => true,
+            NoticeLevel::Notice => self == MinMessages::Notice,
+            NoticeLevel::Warning => self != MinMessages::Error,
+        }
+    }
+}
+
 /// クライアントへ送る通知 1 件。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Notice {
@@ -161,6 +189,7 @@ struct Sink {
     notices: Vec<Notice>,
     bytes: usize,
     dropped: bool,
+    min: MinMessages,
 }
 
 thread_local! {
@@ -175,6 +204,10 @@ pub(crate) fn push_notice(n: Notice) {
         let Some(sink) = guard.as_mut() else {
             return;
         };
+        // 下限未満の通知は溜めず、件数・バイト数の上限にも数えない。
+        if !sink.min.allows(n.level) {
+            return;
+        }
         let size = n
             .message
             .len()
@@ -203,7 +236,16 @@ pub struct StatementNotices {
 impl StatementNotices {
     /// 区間を張る（直前の区間があれば退避し、`finish`／drop で戻す）。
     pub fn enter() -> Self {
-        let saved = SINK.with(|s| s.borrow_mut().replace(Sink::default()));
+        Self::enter_with(MinMessages::default())
+    }
+
+    /// [`Self::enter`] と同じ区間を、`min` 未満の通知を捨てる設定で張る。
+    pub fn enter_with(min: MinMessages) -> Self {
+        let sink = Sink {
+            min,
+            ..Sink::default()
+        };
+        let saved = SINK.with(|s| s.borrow_mut().replace(sink));
         Self {
             saved,
             active: true,
@@ -227,7 +269,7 @@ impl StatementNotices {
             return Vec::new();
         };
         let mut out = sink.notices;
-        if sink.dropped {
+        if sink.dropped && sink.min.allows(NoticeLevel::Warning) {
             out.push(Notice {
                 level: NoticeLevel::Warning,
                 sqlstate: "01000".to_string(),
@@ -266,6 +308,22 @@ mod tests {
         push_notice(n("x"));
         let s = StatementNotices::enter();
         assert!(s.finish().is_empty());
+    }
+
+    #[test]
+    fn minimum_level_filters_notices_but_never_info() {
+        let at = |level: NoticeLevel| Notice { level, ..n("m") };
+        for (min, expected) in [
+            (MinMessages::Notice, 3),
+            (MinMessages::Warning, 2),
+            (MinMessages::Error, 1),
+        ] {
+            let s = StatementNotices::enter_with(min);
+            for level in [NoticeLevel::Info, NoticeLevel::Notice, NoticeLevel::Warning] {
+                push_notice(at(level));
+            }
+            assert_eq!(s.finish().len(), expected, "{min:?}");
+        }
     }
 
     #[test]

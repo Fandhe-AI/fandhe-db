@@ -505,3 +505,141 @@ fn distinct_on_without_order_by_is_deterministic_over_simple_and_extended() {
     assert_eq!(read_command_complete(&mut stream), "SELECT 1");
     read_ready_for_query(&mut stream);
 }
+
+/// Issue #4586: `WITH` 主クエリとその JOIN の `SELECT DISTINCT ON` は、簡易・拡張クエリの両方で
+/// 各 ON キーの先頭行を返し、先頭一致違反は 42P10。
+#[test]
+fn distinct_on_with_main_over_simple_and_extended() {
+    let (core, _guard) = new_core_aggregate_docs();
+    let (mut stream, _users_path) = spawn_with_alice(core);
+
+    for sql in [
+        "WITH c AS (SELECT lang, id FROM docs) SELECT DISTINCT ON (lang) lang, id FROM c ORDER BY lang, id DESC",
+        "WITH c AS (SELECT id FROM docs) SELECT DISTINCT ON (d.lang) d.lang, d.id FROM docs d JOIN c ON d.id = c.id ORDER BY d.lang, d.id DESC",
+    ] {
+        send_simple_query(&mut stream, sql);
+        assert_eq!(read_row_description(&mut stream), vec!["lang", "id"]);
+        for (lang, id) in [("en", "2"), ("ja", "3"), ("xx", "11")] {
+            let row = read_data_row(&mut stream);
+            assert_eq!(row[0].as_deref(), Some(lang), "{sql}");
+            assert_eq!(row[1].as_deref(), Some(id), "{sql}");
+        }
+        assert_eq!(read_command_complete(&mut stream), "SELECT 3");
+        assert_eq!(read_ready_for_query_status(&mut stream), b'I', "{sql}");
+
+        send_length_prefixed_message(&mut stream, b'P', &parse_body("", sql, 0));
+        send_length_prefixed_message(&mut stream, b'B', &bind_body("", ""));
+        send_length_prefixed_message(&mut stream, b'E', &execute_body("", 0));
+        send_length_prefixed_message(&mut stream, b'S', &[]);
+        let mut kinds = Vec::new();
+        loop {
+            let (kind, body) = read_message(&mut stream);
+            kinds.push(kind);
+            if kind == b'Z' {
+                assert_eq!(body, b"I");
+                break;
+            }
+        }
+        assert_eq!(kinds, vec![b'1', b'2', b'D', b'D', b'D', b'C', b'Z'], "{sql}");
+    }
+
+    let sql = "SELECT DISTINCT ON (lang) lang, count(*) FROM docs GROUP BY lang";
+    send_simple_query(&mut stream, sql);
+    assert_eq!(read_row_description(&mut stream), vec!["lang", "count"]);
+    for lang in ["en", "ja", "xx"] {
+        assert_eq!(
+            read_data_row(&mut stream)[0].as_deref(),
+            Some(lang),
+            "{sql}"
+        );
+    }
+    assert_eq!(read_command_complete(&mut stream), "SELECT 3");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'I', "{sql}");
+
+    let sql =
+        "WITH c AS (SELECT lang, id FROM docs) SELECT DISTINCT ON (lang) lang FROM c ORDER BY id";
+    send_simple_query(&mut stream, sql);
+    expect_error_response_with_sqlstate(&mut stream, "42P10");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'I', "{sql}");
+}
+
+/// 簡易クエリと拡張クエリの両方で、期待する行（テキスト表現）を同じ順で返すことを確かめる。
+fn assert_rows_over_both(stream: &mut std::net::TcpStream, sql: &str, want: &[&[&str]]) {
+    send_simple_query(stream, sql);
+    let columns = read_row_description(stream);
+    assert_eq!(columns.len(), want[0].len(), "{sql}");
+    for row in want {
+        let got = read_data_row(stream);
+        let got: Vec<Option<&str>> = got.iter().map(|c| c.as_deref()).collect();
+        let row: Vec<Option<&str>> = row.iter().map(|v| Some(*v)).collect();
+        assert_eq!(got, row, "{sql}");
+    }
+    let tag = format!("SELECT {}", want.len());
+    assert_eq!(read_command_complete(stream), tag, "{sql}");
+    assert_eq!(read_ready_for_query_status(stream), b'I', "{sql}");
+
+    send_length_prefixed_message(stream, b'P', &parse_body("", sql, 0));
+    send_length_prefixed_message(stream, b'B', &bind_body("", ""));
+    send_length_prefixed_message(stream, b'E', &execute_body("", 0));
+    send_length_prefixed_message(stream, b'S', &[]);
+    let mut bodies: Vec<Vec<u8>> = Vec::new();
+    loop {
+        let (kind, body) = read_message(stream);
+        assert_ne!(kind, b'E', "{sql}");
+        if kind == b'D' {
+            bodies.push(body.clone());
+        }
+        if kind == b'Z' {
+            assert_eq!(body, b"I");
+            break;
+        }
+    }
+    // DataRow: 列数(2) + [長さ(4) + 値]*列数。
+    let expected: Vec<Vec<u8>> = want
+        .iter()
+        .map(|row| {
+            let mut out = (row.len() as u16).to_be_bytes().to_vec();
+            for v in row.iter() {
+                out.extend_from_slice(&(v.len() as i32).to_be_bytes());
+                out.extend_from_slice(v.as_bytes());
+            }
+            out
+        })
+        .collect();
+    assert_eq!(bodies, expected, "{sql}");
+}
+
+/// Issue #4586: LATERAL の内側・CTE→CTE の連鎖・`GROUP BY` 併用の `SELECT DISTINCT ON`。
+/// alice の可視行は id=1 ja・id=2 en・id=3 ja・id=11 xx。
+#[test]
+fn distinct_on_lateral_chain_and_group_by_over_simple_and_extended() {
+    let (core, _guard) = new_core_aggregate_docs();
+    let (mut stream, _users_path) = spawn_with_alice(core);
+
+    assert_rows_over_both(
+        &mut stream,
+        "SELECT d.id, x.lang, x.id FROM docs d, LATERAL (SELECT DISTINCT ON (lang) lang, id \
+         FROM docs WHERE docs.id <= d.id ORDER BY lang, id DESC) x ORDER BY d.id, x.lang",
+        &[
+            &["1", "ja", "1"],
+            &["2", "en", "2"],
+            &["2", "ja", "1"],
+            &["3", "en", "2"],
+            &["3", "ja", "3"],
+            &["11", "en", "2"],
+            &["11", "ja", "3"],
+            &["11", "xx", "11"],
+        ],
+    );
+    assert_rows_over_both(
+        &mut stream,
+        "WITH p AS (SELECT lang, id FROM docs), c AS (SELECT DISTINCT ON (lang) lang, id FROM p \
+         ORDER BY lang, id DESC) SELECT lang, id FROM c",
+        &[&["en", "2"], &["ja", "3"], &["xx", "11"]],
+    );
+    assert_rows_over_both(
+        &mut stream,
+        "SELECT DISTINCT ON (lang) lang, count(*) FROM docs GROUP BY lang",
+        &[&["en", "1"], &["ja", "2"], &["xx", "1"]],
+    );
+}

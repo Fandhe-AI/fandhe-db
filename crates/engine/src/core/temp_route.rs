@@ -308,6 +308,8 @@ pub(crate) fn is_search_path_exempt(parsed: &ParsedSql) -> bool {
                     | Statement::SetHnswEfSearch { .. }
                     | Statement::ShowHnswEfSearch
                     | Statement::SetHnswScanSetting { .. }
+                    | Statement::ShowSetting(_)
+                    | Statement::SetSetting { .. }
                     | Statement::ShowHnswScanSetting(_)
                     | Statement::ResetAll
                     | Statement::DeallocateAll
@@ -375,6 +377,8 @@ fn is_session_exempt(parsed: &ParsedSql) -> bool {
             | ParsedSql::CreateTempTable(_)
             | ParsedSql::DropTable(_)
             | ParsedSql::DiscardAll
+            // 汎用の設定は関係を引かない（設定名・値が一時表の名前と一致してもよい。Issue #4529）。
+            | ParsedSql::Statement(Statement::ShowSetting(_) | Statement::SetSetting { .. })
     )
 }
 
@@ -1113,7 +1117,9 @@ impl EngineCore {
             }
             return Ok(plain);
         }
-        if !crate::sql::temp_catalog::tokens_reference_temp(&tokens, temp) {
+        if !crate::sql::temp_catalog::tokens_reference_temp(&tokens, temp)
+            || crate::sql::allowlist::is_general_setting_statement(&tokens)
+        {
             return self.parse_sql_prepared_for_tenant_in_session(
                 sql,
                 declared,
