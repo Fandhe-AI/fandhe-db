@@ -1,0 +1,59 @@
+# 定数の NULL との演算と単純形 CASE（Issue #4587）。消費数を照合する。
+Q CREATE TABLE t (a int, z int)
+Q INSERT INTO t VALUES (1, NULL), (2, NULL), (3, NULL)
+Q CREATE SEQUENCE sq
+# 値を払い出す前の currval（定数 NULL との演算では呼ばれないか）。
+Q SELECT NULL::int + currval('sq') FROM t
+Q SELECT NULL::int + currval('sq')
+Q SELECT nextval('sq')
+Q SELECT NULL::int + nextval('sq') FROM t
+Q SELECT nextval('sq') + NULL::int FROM t
+Q SELECT (NULL::int + 1) + nextval('sq') FROM t
+Q SELECT NULL::int - nextval('sq') FROM t
+Q SELECT NULL::int * nextval('sq') FROM t
+Q SELECT NULL::int / nextval('sq') FROM t
+Q SELECT NULL::int % nextval('sq') FROM t
+Q SELECT NULL::int = nextval('sq') FROM t
+Q SELECT NULL::int < nextval('sq') FROM t
+Q SELECT NULL::int > nextval('sq') FROM t
+Q SELECT NULL::int <= nextval('sq') FROM t
+Q SELECT NULL::int >= nextval('sq') FROM t
+Q SELECT NULL + nextval('sq') FROM t
+Q SELECT CAST(NULL AS bigint) + (nextval('sq') + 1) FROM t
+Q SELECT NULL::int + nextval('sq') + a FROM t
+Q SELECT a + NULL::int + nextval('sq') FROM t
+Q SELECT nextval('sq') + a + NULL::int FROM t
+Q SELECT CASE NULL::int WHEN nextval('sq') THEN 1 ELSE 0 END FROM t
+Q SELECT CASE NULL::int WHEN nextval('sq') THEN 1 WHEN 2 THEN nextval('sq') ELSE 0 END FROM t
+Q SELECT CASE (NULL::int + 1) WHEN nextval('sq') THEN 1 ELSE nextval('sq') END FROM t
+Q SELECT nextval('sq')
+# NULL の列は定数ではない。
+Q SELECT z + nextval('sq') FROM t
+Q SELECT CASE z WHEN nextval('sq') THEN 1 ELSE 0 END FROM t
+Q SELECT nextval('sq')
+# FROM なし。
+Q SELECT NULL::int + nextval('sq')
+Q SELECT NULL::int = nextval('sq')
+Q SELECT CASE NULL::int WHEN nextval('sq') THEN 1 ELSE 0 END
+Q SELECT 1 WHERE NULL::int = nextval('sq')
+Q SELECT nextval('sq')
+# NULLIF の第 1 引数が定数 NULL なら第 2 引数は呼ばれない。第 2 引数が定数 NULL でも第 1 引数は呼ばれる。
+Q SELECT NULLIF(NULL::int, nextval('sq')) FROM t
+Q SELECT nextval('sq')
+Q SELECT NULLIF(nextval('sq'), NULL::int) FROM t
+Q SELECT nextval('sq')
+# 部分式の畳み込みは外側の演算にも及ぶ。
+Q SELECT nextval('sq') + (NULL::int + nextval('sq')) FROM t
+Q SELECT abs(nextval('sq')) + NULL::int FROM t
+Q SELECT CAST(NULL::int + 1 AS bigint) * nextval('sq') FROM t
+Q SELECT nextval('sq')
+# NULL の定数でも COALESCE の後続は評価する。
+Q SELECT COALESCE(NULL::int, nextval('sq')) FROM t
+Q SELECT nextval('sq')
+# 不在の名前。
+Q SELECT NULL::int + nextval('nope') FROM t
+Q SELECT NULL::int + nextval('nope')
+Q BEGIN READ ONLY
+Q SELECT NULL::int + nextval('sq') FROM t
+Q ROLLBACK
+Q SELECT nextval('sq')

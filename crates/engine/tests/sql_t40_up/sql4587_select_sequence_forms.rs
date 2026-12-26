@@ -552,17 +552,77 @@ fn row_locking_after_ddl_stays_rejected() {
     assert_eq!(consumed(&core, &mut s), 0);
 }
 
-/// 定数の `NULL` との演算は、PostgreSQL が定数畳み込みで 0 消費にするが、本実装は行ごとに消費する（既知の差）。
-// tracked: #4587
+/// 定数の `NULL` との演算・単純形 `CASE`・`NULLIF` は、採番を呼ばない（PostgreSQL 17.11 の実測。
+/// `scripts/pg17_compare/select_sequence/constant_null.scn`）。
 #[test]
-fn constant_null_operand_still_consumes() {
+fn constant_null_operand_does_not_consume() {
+    let nulls = || vec![vec![None]; 3];
     for sql in [
         "SELECT NULL::integer + nextval('sq') FROM t",
-        "SELECT CASE NULL::integer WHEN nextval('sq') THEN 1 ELSE 0 END FROM t",
+        "SELECT nextval('sq') - NULL::integer FROM t",
+        "SELECT (NULL::integer + 1) * nextval('sq') FROM t",
+        "SELECT NULL + nextval('sq') FROM t",
+        "SELECT CAST(NULL AS bigint) / (nextval('sq') + 1) FROM t",
+        "SELECT nextval('sq') % (NULL::integer + nextval('sq')) FROM t",
+        "SELECT NULL::integer + currval('sq') FROM t",
+        "SELECT a + NULL::integer + nextval('sq') FROM t",
+        "SELECT NULLIF(NULL::integer, nextval('sq')) FROM t",
     ] {
-        let (_, used) = run(sql);
-        assert_eq!(used, 3, "{sql}");
+        assert_eq!(run(sql), (nulls(), 0), "{sql}");
     }
+    for sql in [
+        "SELECT CASE NULL::integer WHEN nextval('sq') THEN 1 ELSE 0 END FROM t",
+        "SELECT CASE NULL::integer WHEN nextval('sq') THEN 1 WHEN 2 THEN nextval('sq') ELSE 0 END FROM t",
+    ] {
+        assert_eq!(run(sql), (col(&[0, 0, 0]), 0), "{sql}");
+    }
+    // 条件が定数の `NULL` でも、`ELSE` は呼ぶ。
+    assert_eq!(
+        run("SELECT CASE (NULL::integer + 1) WHEN nextval('sq') THEN 1 ELSE nextval('sq') END FROM t"),
+        (col(&[1, 2, 3]), 3)
+    );
+    for (sql, want) in [
+        ("SELECT NULL::integer + nextval('sq')", vec![vec![None]]),
+        (
+            "SELECT CASE NULL::integer WHEN nextval('sq') THEN 1 ELSE 0 END",
+            col(&[0]),
+        ),
+        ("SELECT 1 WHERE NULL::integer = nextval('sq')", vec![]),
+    ] {
+        assert_eq!(run(sql), (want, 0), "{sql}");
+    }
+}
+
+/// 行の値の `NULL`・定数でない式・第 1 引数の `NULLIF`・`COALESCE` は、呼び出しを省かない。
+#[test]
+fn non_constant_null_still_consumes() {
+    let (core, _g, mut s) = setup_rows("sql4587_null_column", &[1, 2, 3]);
+    auto(&core, &mut s, "CREATE TABLE n (z INTEGER)").unwrap();
+    auto(&core, &mut s, "INSERT INTO n (z) VALUES (NULL)").unwrap();
+    assert_eq!(
+        grid(auto(&core, &mut s, "SELECT z + nextval('sq') FROM n")),
+        vec![vec![None]]
+    );
+    assert_eq!(consumed(&core, &mut s), 1);
+    for sql in [
+        "SELECT NULLIF(nextval('sq'), NULL::integer) FROM t",
+        "SELECT COALESCE(NULL::integer, nextval('sq')) FROM t",
+    ] {
+        assert_eq!(run(sql), (col(&[1, 2, 3]), 3), "{sql}");
+    }
+}
+
+/// 呼び出しを省く形でも、名前は実行前に解決する。
+#[test]
+fn constant_null_operand_still_resolves_names() {
+    let (core, _g, mut s) = setup_rows("sql4587_null_names", &[1]);
+    for sql in [
+        "SELECT NULL::integer + nextval('nope') FROM t",
+        "SELECT NULL::integer + nextval('nope')",
+    ] {
+        assert_eq!(code(auto(&core, &mut s, sql)), "42P01", "{sql}");
+    }
+    assert_eq!(consumed(&core, &mut s), 0);
 }
 
 /// 単純形 `CASE` の `WHEN NULL` は一致しない分岐で、採番のある文でも結果と消費数が PostgreSQL 17 と
