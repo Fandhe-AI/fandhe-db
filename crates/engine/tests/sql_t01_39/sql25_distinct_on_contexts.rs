@@ -2089,3 +2089,44 @@ fn from_less_distinct_on_order_by_and_expression_keys() {
         assert_eq!(err_of(&core, &ctx, sql).0, code, "{sql}");
     }
 }
+
+/// `WITH` 主クエリの式項目を指す序数キーと、先頭不一致より先に出る未知列（`42703`）。
+#[test]
+fn with_main_distinct_on_expression_ordinal_and_error_order() {
+    let (core, _g) = build("sql25-don-ctx-with-ordinal", &ROWS, None);
+    each_viewer(|tenant, ap, ctx| {
+        // id の偶奇ごとに最小の id を残す。
+        let mut want: std::collections::BTreeMap<u64, u64> = Default::default();
+        for (_, id, _, _) in visible(&ROWS, tenant, ap) {
+            let rep = want.entry(id % 2).or_insert(id);
+            *rep = (*rep).min(id);
+        }
+        let sql = "WITH c AS (SELECT grp, id FROM dv) \
+                   SELECT DISTINCT ON (1) id % 2, id FROM c ORDER BY 1, id";
+        let got: Vec<Cell> = cells_of(&core, ctx, sql)
+            .into_iter()
+            .map(|r| r[1].clone())
+            .collect();
+        let want: Vec<Cell> = want.into_values().map(Cell::Integer).collect();
+        assert_eq!(got, want, "{tenant} {ap} {sql}");
+    });
+    let ctx = ctx_for("tenant-a", true);
+    exec_ddl(&core, &ctx, "CREATE VIEW vg AS SELECT grp FROM dv");
+    for sql in [
+        "WITH c AS (SELECT grp FROM dv) SELECT DISTINCT ON (nope) grp FROM c ORDER BY grp",
+        "WITH c AS (SELECT grp FROM dv) SELECT DISTINCT ON (owner) grp FROM c ORDER BY grp",
+        "WITH c AS (SELECT grp FROM dv ORDER BY grp LIMIT 3) SELECT DISTINCT ON (owner) grp FROM c ORDER BY grp",
+        "WITH c AS (SELECT grp FROM dv) SELECT DISTINCT ON (owner) grp FROM vg ORDER BY grp",
+        "WITH RECURSIVE r AS (SELECT grp, id FROM dv UNION ALL SELECT grp, id FROM r WHERE id < 0) \
+         SELECT DISTINCT ON (owner) grp FROM r ORDER BY grp",
+    ] {
+        assert_eq!(err_of(&core, &ctx, sql).0, "42703", "{sql}");
+    }
+}
+
+fn exec_ddl(core: &EngineCore, ctx: &PolicyContext, sql: &str) {
+    let mut session = engine::sql::mode::SessionState::default();
+    session.allow_ddl();
+    core.execute_sql_in_session(ctx, &mut session, sql)
+        .unwrap_or_else(|e| panic!("{sql}: {e}"));
+}

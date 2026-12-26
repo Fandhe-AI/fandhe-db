@@ -24319,8 +24319,8 @@ struct ParsedScanShape {
     with_ties: bool,
     /// `WITH` 主クエリの `SELECT DISTINCT ON` のグループ前置長（実効キーは `order_keys`）。
     distinct_on: Option<usize>,
-    /// 同上で `ORDER BY` が先頭一致しない（FROM の解決後に `42P10` を返す）。
-    distinct_on_prefix_mismatch: bool,
+    /// 同上で `ORDER BY` が先頭一致しないときの ON 式（列の解決の後に `42703`／`42P10` を返す）。
+    distinct_on_prefix_mismatch: Option<Vec<Expr>>,
 }
 
 /// [`parse_select_shape`] の戻り値。`WHERE`（省略可）の直後に現れる分岐トークン
@@ -27918,7 +27918,7 @@ fn parse_select_shape_body(
             embedded_scalar_subqueries: p.take_embedded_scalars(),
             with_ties: false,
             distinct_on: None,
-            distinct_on_prefix_mismatch: false,
+            distinct_on_prefix_mismatch: None,
         }));
     }
 
@@ -28030,7 +28030,7 @@ fn parse_select_shape_body(
             embedded_scalar_subqueries: p.take_embedded_scalars(),
             with_ties,
             distinct_on: None,
-            distinct_on_prefix_mismatch: false,
+            distinct_on_prefix_mismatch: None,
         }));
     }
 
@@ -30793,7 +30793,7 @@ fn parse_distinct_on_main(
         Err(e) => return Err(e),
     };
     if mismatch {
-        shape.distinct_on_prefix_mismatch = true;
+        shape.distinct_on_prefix_mismatch = Some(on_exprs);
     } else {
         shape.distinct_on = Some(finalize_distinct_on(&on_exprs, &mut shape)?);
     }
@@ -30819,7 +30819,7 @@ pub(super) fn check_distinct_on_syntax(
 
 /// 不一致の主クエリは組み立てない（`WITH` 主クエリを消費する全経路が FROM の解決後に呼ぶ）。
 fn check_main_distinct_on_prefix(shape: &ParsedScanShape) -> Result<(), SqlSurfaceError> {
-    if shape.distinct_on_prefix_mismatch {
+    if shape.distinct_on_prefix_mismatch.is_some() {
         return Err(SqlSurfaceError::DistinctOnOrderByMismatch);
     }
     Ok(())
@@ -31073,7 +31073,7 @@ fn materialized_cte_statement(
     // ため、具体化を選ぶ前にインライン展開へ戻す（結果は等しい）。
     if let MainShape::Scan(shape) = &main {
         // `DISTINCT ON` はインライン展開で評価し、同点の代表が評価方式で変わらないようにする。
-        if shape.distinct_on.is_some() || shape.distinct_on_prefix_mismatch {
+        if shape.distinct_on.is_some() || shape.distinct_on_prefix_mismatch.is_some() {
             return None;
         }
         if shape
@@ -31469,6 +31469,79 @@ fn resolve_ordinal_order_keys(
             other => Some(other.clone()),
         })
         .collect()
+}
+
+/// `ORDER BY` 先頭一致が崩れた `DISTINCT ON` の主クエリについて、FROM の公開列に無い名前を
+/// 先に `42703` にする（PostgreSQL と同じ順）。非公開列は存在しない列と同じ応答になる。
+fn check_main_distinct_on_columns(
+    shape: &ParsedScanShape,
+    columns: &[String],
+) -> Result<(), SqlSurfaceError> {
+    let Some(on_exprs) = &shape.distinct_on_prefix_mismatch else {
+        return Ok(());
+    };
+    match super::distinct::first_unknown_column(
+        on_exprs,
+        &shape.projection,
+        &shape.order_by,
+        &shape.order_keys,
+        columns,
+    ) {
+        Some(unknown) => Err(SqlSurfaceError::undefined_column(&unknown)),
+        None => Err(SqlSurfaceError::DistinctOnOrderByMismatch),
+    }
+}
+
+/// 再帰 CTE の公開列名（列名リストを先頭から当てたアンカー項の出力名）。静的に決められなければ `None`。
+fn recursive_output_columns(aliases: &[String], anchor: &Statement) -> Option<Vec<String>> {
+    let Statement::Scan(scan) = anchor else {
+        return None;
+    };
+    let names: Vec<Option<String>> = match &scan.projection {
+        Projection::Columns(cols) => cols.iter().cloned().map(Some).collect(),
+        Projection::Items(items) => items
+            .iter()
+            .map(|it| match it {
+                SelectItem::Column(c) => Some(c.clone()),
+                SelectItem::Expr { alias, .. } => alias.clone(),
+            })
+            .collect(),
+        Projection::All => return None,
+    };
+    names
+        .into_iter()
+        .enumerate()
+        .map(|(i, n)| aliases.get(i).cloned().or(n))
+        .collect()
+}
+
+/// `WITH` 主クエリの FROM の公開列名。静的に決められなければ `None`。
+fn main_relation_columns(
+    ctes: &[super::cte::CteDef],
+    name: &str,
+    lookup: &impl TableLookup,
+    limits: crate::nesting_limits::NestingLimits,
+) -> Result<Option<Vec<String>>, SqlSurfaceError> {
+    if let Some(idx) = ctes.iter().rposition(|d| d.name.eq_ignore_ascii_case(name)) {
+        if ctes.get(idx).is_some_and(|d| d.is_data_modifying()) {
+            return Ok(None);
+        }
+        return Ok(derived_output_names(ctes, idx, lookup, limits)?
+            .into_iter()
+            .collect());
+    }
+    Ok(match super::view::resolve_from(lookup, name)? {
+        super::view::Resolved::Table => lookup.table_columns(name)?,
+        super::view::Resolved::View {
+            base_table,
+            view_columns,
+            ..
+        } => match view_columns {
+            Some(cols) => Some(cols),
+            None => lookup.table_columns(&base_table)?,
+        },
+        super::view::Resolved::Buffered { .. } => None,
+    })
 }
 
 /// JOIN の主クエリから到達できる CTE の評価計画を組み立てる（Issue #1861）。参照数は、主クエリの
@@ -32284,6 +32357,14 @@ fn validate_with_statement(
     // インライン展開では本文の `LIMIT` が落ちるため、フォールバックを持たない
     // （`forced_cte_statement`）。それ以外の入口（InlineOnly・データ変更 CTE を含む文）は
     // 下の `resolve_relation` が tail CTE を固定 `0A000` で拒否する。
+    // 先頭一致が崩れた `DISTINCT ON` は、列の解決（`42703`）を先に報告する。
+    if let MainShape::Scan(shape) = &main {
+        if shape.distinct_on_prefix_mismatch.is_some() && !has_dm {
+            if let Some(columns) = main_relation_columns(&ctes, &main_table_name, lookup, limits)? {
+                check_main_distinct_on_columns(shape, &columns)?;
+            }
+        }
+    }
     if cte_evaluation == CteEvaluation::AllowMaterialize && !has_dm {
         if let Some(idx) = ctes.iter().rposition(|d| {
             d.name.eq_ignore_ascii_case(&main_table_name) && d.requires_materialization()
@@ -32797,6 +32878,16 @@ fn recursive_cte_statement(
         return Err(SqlSurfaceError::feature_not_supported(
             "the main query of WITH RECURSIVE must read the recursive query",
         ));
+    }
+    if let MainShape::Scan(shape) = &main {
+        if shape.distinct_on_prefix_mismatch.is_some() {
+            let extra_columns = def.search.is_some() || def.cycle.is_some();
+            if let Some(columns) = recursive_output_columns(&def.column_aliases, &anchor_stmt)
+                .filter(|_| !extra_columns)
+            {
+                check_main_distinct_on_columns(shape, &columns)?;
+            }
+        }
     }
     let body = Box::new(Statement::RecursiveCte(ValidatedRecursiveCte {
         name: def.name.clone(),
