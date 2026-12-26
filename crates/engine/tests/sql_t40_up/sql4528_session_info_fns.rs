@@ -299,6 +299,8 @@ fn set_config_changes_time_zone_and_follows_transaction_rollback() {
 }
 
 /// Issue #4586: 出力項目に無い式キーを持つ `set_config` は専用形にせず、固定の `0A000` で拒否する。
+// 式キーの評価に失敗しうる間は適用しない。PostgreSQL は一部を受理する。
+// tracked: #4586
 #[test]
 fn set_config_with_distinct_on_expression_keys_is_rejected_without_applying() {
     let (core, _g) = new_core("sql4528-set-hidden-keys");
