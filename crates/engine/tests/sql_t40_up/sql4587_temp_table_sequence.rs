@@ -606,6 +606,17 @@ fn constant_null_concat_does_not_consume() {
     assert_eq!(next(&core, &mut s, "sq"), 2);
 }
 
+/// 単純形 `CASE` の比較値がすべて型付きの定数 `NULL` なら、一時表の走査でも被演算子を採番しない。
+#[test]
+fn constant_null_case_whens_do_not_consume_on_temp_table() {
+    let (core, _g, mut s) = setup("sql4587_temp_null_when");
+    for func in ["currval", "nextval"] {
+        let sql = format!("SELECT CASE {func}('sq') WHEN NULL::integer THEN 1 ELSE 0 END FROM tt");
+        assert_eq!(grid(auto(&core, &mut s, &sql)), vec![vec![0]; 3], "{sql}");
+    }
+    assert_eq!(next(&core, &mut s, "sq"), 1);
+}
+
 /// 採番を含む投影の式と、`FROM` なしの `WHERE` の `$n` は、下の形では Parse で拒否する。
 #[test]
 fn projection_parameter_is_rejected_before_binding() {

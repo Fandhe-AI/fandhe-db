@@ -692,6 +692,9 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 | 一時表の走査を `ROLLBACK`／READ ONLY の Tx で（行あり／0 行） | 値は戻らない／`25006`／0 行 | 3／0／0 |
 | `NULL::int` と算術・比較する `nextval('s')`（左右どちらでも。部分式の畳み込み結果が `NULL` の場合も） | `NULL` | 0 |
 | `CASE NULL::int WHEN nextval('s') ...`／`NULLIF(NULL::int, nextval('s'))` | `ELSE`／`NULL` | 0 |
+| `CASE nextval('s') WHEN NULL::int ...`（比較値がすべて型付きの定数 `NULL`。`currval` も同じ） | `ELSE` | 0（`ELSE` の中の呼び出しは行数分） |
+| `CASE nextval('s') WHEN NULL::int THEN 1 WHEN 100 ...`／`WHEN z`（`NULL` の列） | `ELSE` | 行数分 |
+| 本体の `CASE nextval('s') WHEN NULL::int ...`（`LANGUAGE sql`・`plpgsql`。`psql` で直接）／`WHEN v`（`v` は `NULL` の変数） | `0` | 0／1 |
 | `NULL::text`・型なし `NULL` と `nextval('s')` の `\|\|`（左右・入れ子）／`NULL::jsonb \|\| to_jsonb(nextval('s'))` | `NULL` | 0 |
 | `NULL::int[] \|\| nextval('s')::int`／`NULL::text \|\| ARRAY[nextval('s')::text]` | 配列 | 1 |
 | `~`・`->`・`->>`・`@>` の片側が定数の `NULL` | `NULL` | 0 |
@@ -710,7 +713,7 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 ### 受理した形
 
 - 一時表の単一表走査。受理する投影・`ORDER BY`・`LIMIT`・`WITH TIES` は永続表と同じ。走査は一時コア、名前の解決・権限・採番は永続側の Tx が行う（`core/routine_call.rs`・`core/temp_route.rs`）。
-- 定数の `NULL`（`NULL`・その `CAST`・それを片側に持つ二項演算と `||`・第 1 引数に持つ `NULLIF`）により PG が呼ばない `nextval`・`currval`。ルーチン本体の外で、行の値の代入前に除く（`sql::routine_fold::elide_constant_null_calls`）。名前と権限の事前検証は除く前の式で行う。
+- 定数の `NULL`（`NULL`・その `CAST`・それを片側に持つ二項演算と `||`・第 1 引数に持つ `NULLIF`・比較値がすべて定数の `NULL` の単純形 `CASE` の被演算子）により PG が呼ばない `nextval`・`currval`。ルーチン本体の外で、行の値の代入前に除く（`sql::routine_fold::elide_constant_null_calls`）。名前と権限の事前検証は除く前の式で行う。
 - 単一表走査の投影の、行に依存する式（列を型付きリテラルへ置き換えて定数式の経路で評価する）と、`CASE`・`COALESCE` の枝の中の呼び出し。到達した枝だけを採番し、評価した条件は固定する。
 - `FROM` なし `SELECT` の枝の中と `WHERE` の中の呼び出し。`LIMIT 0` は `WHERE` も起動しない。
 - 採番項目を参照する `ORDER BY`（別名・序数・既定の列名・同じ式。採番項目が 1 つの文だけ）。全行を走査順に採番してから並べ替える。`FETCH FIRST n ROWS WITH TIES`、行ロック句。
@@ -750,11 +753,12 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 - 型なしの `NULL` の `||` も拒否する（`FROM` つきは `0A000`、`FROM` なしは `42703`）。PG は 0 消費で受理する（`tracked: #4587`）。
 - 配列の `||` は、型を問わず束縛の事前検証で拒否し消費しない。このため省略は `||` の被演算子の型を見ない。配列の連結を受理するときは条件の見直しが要る。
 - 定数の `NULL` を引数にした関数（`abs(NULL::int) + nextval(..)`）の畳み込みと、利用者定義関数を含む部分式は対象外で、本実装は消費する（`tracked: #4587`）。
+- 単純形 `CASE` の比較値がすべて型付きの定数 `NULL` で、被演算子が利用者定義関数を含む場合は、本実装は被演算子を評価する（素の `NULL` だけの場合は評価しない。`tracked: #4587`）。
 - `||` 以外の非二項演算子は省かない。`NULL::jsonb @> to_jsonb(nextval(..))` は、PG は 0 消費、本実装は消費する。`->`・`->>` は `nextval` を添字にした形が `42883`、`~` は投影では構文段の `42601` で、どちらも消費しない（`tracked: #4587`）。
 - 採番を含む投影の式と `FROM` なしの `WHERE` の `$n` は Parse で `42601`。PG は受理し、名前付き準備文は汎用計画へ移ると消費数が変わる。
 - 全要素が定数の `NULL` の `COALESCE`・`CASE`（`COALESCE(NULL::int, NULL::int) + nextval(..)` など）は定数の `NULL` と扱わず、本実装は消費する。PostgreSQL は定数畳み込みで呼ばないと考えられる（PG 実機では未確認。`tracked: #4587`）。
 - 定数の `NULL` により呼ばれない採番でも、名前と権限は検査する（`42P01`・`42501`）。
-- ルーチン本体（`DO`・関数・トリガ）では省かず消費する。本体の変数が定数の `NULL` と区別できないため。PG 17.11 は、変数の代入式 `y := v + nextval(..)` は毎回消費、`SELECT v + nextval(..) INTO y` は 7 回の呼び出しで 2 回消費（`FROM` つきは 0）で、後の 2 形と本体のリテラル `NULL::int` は本実装が多く消費する（`tracked: #4587`）。
+- ルーチン本体（`DO`・関数・トリガ）では省かず消費する。本体の変数が定数の `NULL` と区別できないため。PG 17.11 は、変数の代入式 `y := v + nextval(..)` は毎回消費、`SELECT v + nextval(..) INTO y` は 7 回の呼び出しで 2 回消費（`FROM` つきは 0）で、後の 2 形と本体のリテラル `NULL::int`（単純形 `CASE` の比較値を含む）は本実装が多く消費する（`tracked: #4587`）。
 - 途中の失敗では採番を先に評価するため、PG が 0 消費の形（`a / 0 + nextval(..)`）でも消費することがある。行は返さない。
 - `SELECT` の式で 2^53 を超える整数の演算は `22003`（#4211 からの差）。払い出し値が 2^53 を超える `CASE`・`COALESCE` の枝も評価時に `22003` で、消費は戻らない（`tracked: #4587`）。PG は受理する。
 - 名前と権限は走査の前に検査するため、0 行でも `42P01`・`42501` を返す（#4280 からの差）。

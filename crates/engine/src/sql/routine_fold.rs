@@ -331,6 +331,14 @@ impl<'a, 'b> Folder<'a, 'b> {
                     .as_deref()
                     .map(|x| self.fold(x, pos.branch()).map(Box::new))
                     .transpose()?;
+                // 比較値がすべて定数の NULL なら、被演算子も評価されない。`fold_case_operand` ではなく
+                // ここで除くのは、`Run` では行の値や本体の変数の NULL と区別できないため。
+                let operand = match operand {
+                    Some(o) if self.elides() && out.iter().all(|(c, _)| is_constant_null(c)) => {
+                        Some(Box::new(self.drop_sequence_calls(*o)?))
+                    }
+                    o => o,
+                };
                 Ok(Expr::Case {
                     operand,
                     whens: out,

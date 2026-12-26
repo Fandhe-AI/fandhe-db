@@ -69,3 +69,23 @@ Q SELECT f2()
 Q SELECT f2()
 Q SELECT f2()
 Q SELECT nextval('sq')
+# 単純形 CASE の比較値がすべて型付きの定数 NULL なら、被演算子の nextval・currval も呼ばれない。
+Q SELECT CASE currval('sq') WHEN NULL::int THEN 1 ELSE 0 END FROM t
+Q SELECT CASE nextval('sq') WHEN NULL::int THEN 1 ELSE 0 END
+Q SELECT CASE nextval('sq') WHEN NULL::int THEN 1 ELSE 0 END FROM t
+Q SELECT CASE nextval('sq') WHEN NULL::int THEN 1 WHEN NULL::bigint + 1 THEN 2 ELSE 0 END FROM t
+Q SELECT CASE nextval('sq') WHEN NULL::int THEN 1 WHEN NULL THEN 2 ELSE 0 END FROM t
+Q SELECT CASE nextval('sq') + a WHEN NULLIF(NULL::int, 1) THEN 1 ELSE 0 END FROM t
+Q SELECT CASE nextval('sq') WHEN NULL::int THEN nextval('sq') ELSE 0 END FROM t
+Q SELECT CASE nextval('nope') WHEN NULL::int THEN 1 ELSE 0 END
+Q SELECT nextval('sq')
+# ELSE は呼ぶ。定数でない比較値が混じれば被演算子を呼ぶ。
+Q SELECT CASE nextval('sq') WHEN NULL::int THEN 1 ELSE nextval('sq') END AS c FROM t
+Q SELECT nextval('sq')
+Q SELECT CASE nextval('sq') WHEN NULL::int THEN 1 WHEN 100 THEN 2 ELSE 0 END FROM t
+Q SELECT nextval('sq')
+Q SELECT CASE nextval('sq') WHEN z THEN 1 ELSE 0 END FROM t
+Q SELECT nextval('sq')
+Q CREATE FUNCTION f3() RETURNS int LANGUAGE plpgsql AS $$ DECLARE v int; r int; BEGIN r := CASE nextval('sq') WHEN v THEN 1 ELSE 0 END; RETURN r; END $$
+Q SELECT f3()
+Q SELECT nextval('sq')
