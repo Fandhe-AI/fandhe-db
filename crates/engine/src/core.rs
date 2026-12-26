@@ -15376,6 +15376,10 @@ impl EngineCore {
                 }
             };
         }
+        // DDL 済みの Tx の一時表の採番つき走査は、Execute と同じ拒否にそろえる。
+        if txn.has_ddl() && temp_route::is_temp_sequence_scan(parsed, session) {
+            return Err(txn_ddl::temp_after_ddl_unsupported());
+        }
         // writer 取得前の明示トランザクションは、Bind の再検証・実行と同じ `BEGIN` 時点のスナップショットで
         // 結果列を決める（Issue #2403。最新カタログで決めると Execute の列比較と食い違う）。
         let snap = Self::describe_snapshot(txn)?;

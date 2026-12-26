@@ -230,15 +230,27 @@ impl CalledNames {
 /// 一時コアだけで完結し、DDL の状態に依らず受理できる文か（一時コアは一時 DB だけを読み書きし、
 /// Tx 中は一時表の DDL を拒否するため、永続側の未確定の DDL の影響を受けない）。
 ///
-/// UDF を呼ぶ文は、EXECUTE 権限と関数名の解決が永続側の状態に依るため偽。DDL 済みの Tx の後続文ゲートと
-/// portal の版の照合が、この述語を共有する。
+/// UDF を呼ぶ文と採番つきの走査は、権限と名前の解決が永続側の状態に依るため偽。DDL 済みの Tx の後続文
+/// ゲートと portal の版の照合が、この述語を共有する。
 pub(super) fn is_self_contained_temp(parsed: &ParsedSql, session: &SessionState) -> bool {
     let ParsedSql::SessionRouted(routed) = parsed else {
         return false;
     };
     routed.route == Route::Temp
         && !routed.calls.may_call_udf(session.udfs())
+        && !is_temp_sequence_scan(parsed, session)
         && is_self_contained_form(&routed.inner)
+}
+
+/// 一時側へ振り分けた、投影に `nextval`／`currval` を持つ単一表走査か。走査は一時コア、採番は永続側の
+/// Tx が行うため、実行の振り分けと DDL 済みの Tx のゲートがこの述語を共有する。
+pub(super) fn is_temp_sequence_scan(parsed: &ParsedSql, session: &SessionState) -> bool {
+    let ParsedSql::SessionRouted(routed) = parsed else {
+        return false;
+    };
+    routed.route == Route::Temp
+        && matches!(&routed.inner, ParsedSql::Statement(Statement::Scan(v))
+            if crate::sql::sequence_scan::scan_calls_sequence(v, session.udfs()))
 }
 
 /// [`is_self_contained_temp`] の文の形。許可リスト（列挙外の新しい形は偽）。
