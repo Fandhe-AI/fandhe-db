@@ -1143,9 +1143,9 @@ fn check_union_equality_types(columns: &[ColumnMeta]) -> Result<(), SqlSurfaceEr
     Ok(())
 }
 
-/// 作業表へ載せる列の型が、実行時にセルを述語・式へ渡す変換（`join::values::cell_scalar`）で
-/// 扱える型だけであることを検査する。未対応型（`TIME`・`TIMESTAMPTZ`・`INTERVAL`・`JSONB` 等）は
-/// 実行時の `Internal` ではなく、計画時（describe／execute 共通）に固定 `0A000` で拒否する。
+/// 作業表へ載せる列の型が、式・述語へ渡してよい型（`join::values::cell_scalar_supports`）だけで
+/// あることを検査する。対象外の型（`TIME`・`TIMESTAMPTZ`・`INTERVAL`・`JSONB` 等）は
+/// 計画時（describe／execute 共通）に固定 `0A000` で拒否する。
 /// `VECTOR`・`ARRAY`・型なし列は述語・式へ渡さない列（合成スキーマの到達不能名）なのでここでは通す。
 fn check_work_types(columns: &[ColumnMeta]) -> Result<(), SqlSurfaceError> {
     for m in columns {

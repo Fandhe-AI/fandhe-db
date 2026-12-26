@@ -277,9 +277,9 @@ pub(super) fn op_holds(op: BinOp, ord: Ordering) -> bool {
     }
 }
 
-/// [`cell_scalar`] が値へ写せる列型か（作業表など、実行時にセルを述語・式へ渡す経路が、
-/// 未対応型を計画時に固定 `0A000` で拒否するための唯一の判定。`cell_scalar` の腕と同じ集合で、
-/// 単体テストが両者の一致を固定する）。`VECTOR`・`ARRAY` は述語・式へ渡さない列として別扱い。
+/// 式・述語へ渡してよい列型か（作業表などの経路が、対象外の型を計画時に固定 `0A000` で
+/// 拒否するための判定）。[`cell_scalar`] が写せる型の部分集合で、`TIME`・`TIMESTAMPTZ`・
+/// `INTERVAL`・`JSONB`・`BIT` は写せるがここでは偽。
 pub(crate) fn cell_scalar_supports(ty: &ColumnType) -> bool {
     matches!(
         ty,
@@ -307,8 +307,8 @@ pub(crate) fn cell_scalar_supports(ty: &ColumnType) -> bool {
 /// `Cell::Float` が `REAL` か `DOUBLE` か、`Cell::Text` が `TEXT` か `ENUM` かは
 /// セルだけでは決まらないため）。`NULL` は `Ok(None)`。値域外（`INTEGER` 列に
 /// `i32` を超える値など）は保存データの不整合として `Internal`（fail-closed）。
-/// 述語・集計が扱えない型（`VECTOR`・`ARRAY`）は `Ok(None)` ではなく `Internal`
-/// にして、黙って NULL 扱い（fail-open な誤判定）にしない。
+/// 写せない型（`VECTOR`・`HALFVEC`・`INT8VEC`・`SPARSEVEC`・`ARRAY`・`oid`・`reg*`）は
+/// `Ok(None)` ではなく `Internal` にして、黙って NULL 扱い（fail-open な誤判定）にしない。
 pub(crate) fn cell_scalar<'a>(
     cell: &'a Cell,
     ty: &ColumnType,
@@ -337,7 +337,12 @@ pub(crate) fn cell_scalar<'a>(
         (ColumnType::Numeric { .. }, Cell::Numeric(d)) => Some(ScalarRef::Numeric(*d)),
         (ColumnType::Uuid, Cell::Uuid(u)) => Some(ScalarRef::Uuid(*u)),
         (ColumnType::Bytea, Cell::Bytes(b)) => Some(ScalarRef::Bytes(b)),
-        (ColumnType::Json, Cell::Json(s)) => Some(ScalarRef::Json(s)),
+        // JSONB は JSON と値表現を共有する。
+        (ColumnType::Json | ColumnType::Jsonb, Cell::Json(s)) => Some(ScalarRef::Json(s)),
+        (ColumnType::Time, Cell::Time(t)) => Some(ScalarRef::Time(*t)),
+        (ColumnType::TimestampTz, Cell::TimestampTz(t)) => Some(ScalarRef::TimestampTz(*t)),
+        (ColumnType::Interval, Cell::Interval(i)) => Some(ScalarRef::Interval(*i)),
+        (ColumnType::Bit(_), Cell::Bit(b)) => Some(ScalarRef::Bit(b.as_bit_ref())),
         _ => return Err(bug("unsupported column type or cell variant")),
     })
 }
@@ -469,40 +474,70 @@ mod tests {
         assert!(key_cell_from_scalar(&ScalarRef::Double(1.0), &JoinKeyClass::Integer).is_err());
     }
 
-    /// `cell_scalar_supports` が false の型は、どの型付きセルでも `cell_scalar` が拒否する。
+    /// ゲートが真の型は、対応するセルを必ず変換できる。
     #[test]
-    fn cell_scalar_supports_matches_adapter() {
-        let unsupported = [
-            ColumnType::Time,
-            ColumnType::TimestampTz,
-            ColumnType::Interval,
-            ColumnType::Jsonb,
+    fn cell_scalar_supports_is_subset_of_adapter() {
+        let supported = [
+            (ColumnType::Text, Cell::Text("x".to_string())),
+            (ColumnType::Varchar(None), Cell::Text("x".to_string())),
+            (ColumnType::Bpchar(1), Cell::Text("x".to_string())),
+            (ColumnType::SmallInt, Cell::SignedInteger(1)),
+            (ColumnType::Integer, Cell::SignedInteger(1)),
+            (ColumnType::BigInt, Cell::SignedInteger(1)),
+            (ColumnType::Real, Cell::Float(1.0)),
+            (ColumnType::Double, Cell::Float(1.0)),
+            (ColumnType::Boolean, Cell::Bool(true)),
+            (ColumnType::Date, Cell::Date(1)),
+            (ColumnType::Timestamp, Cell::Timestamp(1)),
+            (
+                ColumnType::Numeric {
+                    precision: 10,
+                    scale: 0,
+                },
+                Cell::Numeric(crate::numeric::Decimal::from_parts(1, 0).unwrap()),
+            ),
+            (ColumnType::Bytea, Cell::Bytes(vec![1])),
+            (
+                ColumnType::Uuid,
+                Cell::Uuid(crate::uuid::Uuid::from_bytes([0; 16])),
+            ),
+            (
+                ColumnType::Enum(crate::catalog::EnumTypeDef::for_test("mood", &["ok"])),
+                Cell::Text("ok".to_string()),
+            ),
+            (ColumnType::Json, Cell::Json("1".to_string())),
         ];
-        let cells = [
-            Cell::SignedInteger(1),
-            Cell::Text("x".to_string()),
-            Cell::Bool(true),
-            Cell::Float(1.0),
-        ];
-        for ty in &unsupported {
-            assert!(!cell_scalar_supports(ty));
-            for cell in &cells {
-                assert!(cell_scalar(cell, ty).is_err(), "{ty:?}");
-            }
+        for (ty, cell) in &supported {
+            assert!(cell_scalar_supports(ty), "{ty:?}");
+            assert!(cell_scalar(cell, ty).unwrap().is_some(), "{ty:?}");
         }
-        for ty in [
-            ColumnType::Text,
-            ColumnType::SmallInt,
-            ColumnType::Integer,
-            ColumnType::BigInt,
-            ColumnType::Boolean,
-            ColumnType::Date,
-            ColumnType::Timestamp,
-            ColumnType::Uuid,
-            ColumnType::Bytea,
-            ColumnType::Json,
-        ] {
-            assert!(cell_scalar_supports(&ty));
+    }
+
+    /// 変換はできるがゲートは偽の型。型とセルの不一致は `Internal`。
+    #[test]
+    fn cell_scalar_converts_types_outside_the_gate_and_rejects_mismatch() {
+        let interval = crate::datetime::Interval {
+            months: 0,
+            days: 1,
+            micros: 0,
+        };
+        let converted = [
+            (ColumnType::Time, Cell::Time(1)),
+            (ColumnType::TimestampTz, Cell::TimestampTz(1)),
+            (ColumnType::Interval, Cell::Interval(interval)),
+            (ColumnType::Jsonb, Cell::Json("1".to_string())),
+            (
+                ColumnType::Bit(4),
+                Cell::Bit(crate::bit_string::BitString::parse_text("1010", 4).unwrap()),
+            ),
+        ];
+        for (ty, cell) in &converted {
+            assert!(!cell_scalar_supports(ty), "{ty:?}");
+            assert!(cell_scalar(cell, ty).unwrap().is_some(), "{ty:?}");
+            assert!(
+                cell_scalar(&Cell::Bool(true), ty).is_err(),
+                "{ty:?}: mismatch"
+            );
         }
     }
 

@@ -31021,10 +31021,11 @@ fn materialized_cte_statement(
             {
                 return None;
             }
-            // 本文が VECTOR／ARRAY 列を結果に含み、外側が述語・並べ替え・集計・列名指定で
-            // 参照しうる場合、具体化後は参照不能列（未知列拒否）になる。また `SELECT *` が
-            // 疑似列 `id` と実カラム `id` の 2 列を返す本文は、外側の列名解決が `42702` になる
-            // （インラインは実カラム優先で解決できる）。いずれもインライン展開へ戻す。
+            // 本文が VECTOR／ARRAY／HALFVEC／INT8VEC／SPARSEVEC 列を結果に含み、外側がそれを
+            // 評価しうる場合、具体化後は拒否になる（VECTOR／ARRAY は未知列、他の 3 型は
+            // `0A000`）。また `SELECT *` が疑似列 `id` と実カラム `id` の 2 列を返す本文は、
+            // 外側の列名解決が `42702` になる（インラインは実カラム優先で解決できる）。
+            // いずれもインライン展開へ戻す。
             let hazards = lookup.table_materialization_hazards(&body_table).ok()?;
             let outer_passthrough_all = matches!(
                 &v.outer,
@@ -31042,7 +31043,7 @@ fn materialized_cte_statement(
                 }),
             };
             let hits_unevaluable = body_hits(&hazards.unevaluable_columns);
-            // 外側が述語・並べ替え・ウィンドウ・集計で参照しない限り、VECTOR／ARRAY セルは
+            // 外側が述語・並べ替え・ウィンドウ・集計で参照しない限り、上記の型のセルは
             // 射影でそのまま運ばれる（未参照列は評価対象にならない）。名前で突き合わせられるのは
             // 列別名なしの `*`／列名投影の本文だけで、それ以外は従来どおり素通し外側のみ許す。
             let name_checkable = def.column_aliases.is_empty()

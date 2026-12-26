@@ -686,3 +686,75 @@ fn wire_data_modifying_cte_table_main_query_describe_does_not_write() {
     assert_eq!(read_until_ready(&mut stream), vec![b'2', b'D', b'C', b'Z']);
     assert_eq!(count_docs(&mut stream), "0");
 }
+
+/// `MATERIALIZED` の CTE の `INTERVAL` 列の集計は、簡易・拡張クエリとも指定の無い形と同じ値を返す
+/// （SQL-62 (3)、Issue #4598）。
+#[test]
+fn wire_materialized_cte_interval_aggregate_matches_inline() {
+    let path = temp_db::unique_db_path("wire-cte-interval");
+    let _guard = temp_db::CleanupGuard(path.clone());
+    let storage = Storage::open(&path).expect("open storage");
+    storage
+        .create_table(&TableSchema::new(
+            "t",
+            vec![
+                ColumnDef::new("k", ColumnType::Text, false),
+                ColumnDef::new("v", ColumnType::Interval, false),
+            ],
+        ))
+        .expect("create table");
+    let tenant = engine::policy::PolicyContext::with_visibilities(
+        "tenant-a",
+        [engine::storage::Visibility::Public],
+    )
+    .expect("valid tenant");
+    engine::tenant::insert_typed_row(
+        &storage,
+        "t",
+        &tenant,
+        1,
+        engine::storage::Visibility::Public,
+        &[
+            engine::row_codec::Value::Text("k".to_string()),
+            engine::row_codec::Value::Interval(engine::datetime::Interval {
+                months: 0,
+                days: 1,
+                micros: 0,
+            }),
+        ],
+        &engine::recovery::required_op_id::OperationId::parse("seed-1").expect("op id"),
+    )
+    .expect("insert row");
+    let core = Arc::new(EngineCore::from_storage(
+        storage,
+        Box::new(CpuScalarProvider),
+    ));
+    let users_path = write_user_store_file(&[("alice", "tenant-a", "correct-horse")]);
+    let store = UserStore::load_from_file(&users_path).expect("valid user store");
+    let addr = spawn_server_with_engine_and_store(store, core);
+    let mut stream = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
+    let want = vec![Some("k".to_string()), Some("1 day".to_string())];
+
+    for hint in ["", "MATERIALIZED "] {
+        let sql =
+            format!("WITH x AS {hint}(SELECT k, v FROM t) SELECT k, max(v) FROM x GROUP BY k");
+        send_simple_query(&mut stream, &sql);
+        let _columns = read_row_description(&mut stream);
+        assert_eq!(read_data_row(&mut stream), want, "{sql}");
+        assert_eq!(read_command_complete(&mut stream), "SELECT 1", "{sql}");
+        read_ready_for_query(&mut stream);
+
+        send_length_prefixed_message(&mut stream, b'P', &parse_body("", &sql, 0));
+        send_length_prefixed_message(&mut stream, b'B', &bind_body("", ""));
+        send_length_prefixed_message(&mut stream, b'D', b"P\0");
+        send_length_prefixed_message(&mut stream, b'E', &execute_body("", 0));
+        send_length_prefixed_message(&mut stream, b'S', b"");
+        assert_eq!(read_message(&mut stream).0, b'1', "ParseComplete: {sql}");
+        assert_eq!(read_message(&mut stream).0, b'2', "BindComplete: {sql}");
+        let columns = read_row_description(&mut stream);
+        assert_eq!(columns, vec!["k".to_string(), "max".to_string()], "{sql}");
+        assert_eq!(read_data_row(&mut stream), want, "{sql}");
+        assert_eq!(read_command_complete(&mut stream), "SELECT 1", "{sql}");
+        read_ready_for_query(&mut stream);
+    }
+}

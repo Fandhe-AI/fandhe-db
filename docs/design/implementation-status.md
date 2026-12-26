@@ -4740,3 +4740,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: `sql_t40_up/sql4530_schema_fn_from.rs`・`wire_sql/wire_schema_fn_from.rs`。PG17 照合: `scripts/pg17_compare/schema_fn_from/`。
 - 対象外: 書き込み文・CTAS・`EXPLAIN`・`COPY` での使用、JOIN の選択リストの式・`ALL`、裸の `current_schema`、列・式・`$n` の引数ほか（一覧は下の記録先。#4530）。
 - 記録先: `system-catalog-tenant-boundary.md`「P6 の実装（#4530）」。
+
+## Issue #4598: 評価済みの行の集計が XX000 になる不具合（SQL-62・RLS-10 ポインタ）
+
+- **挙動の変更**: CTE・派生表・JOIN の評価済みの行に対する述語・集計で、`TIME`・`TIMESTAMPTZ`・`INTERVAL`・`JSONB`・`BIT` の列、ランキング窓の列、scale の違う numeric が `XX000` ではなく結果を返す。`HALFVEC`・`INT8VEC`・`SPARSEVEC`・`oid`・`reg*` の評価は実行前に `0A000`。
+- 変更: `sql/join/{values,dml,aggregate}.rs`・`sql/view_buffered.rs`・`sql/{aggregate,aggregate_input,variance}.rs`・`catalog.rs`。
+- テスト: `sql_t40_up/sql4598_buffered_aggregate_types.rs`・`wire_sql/wire_cte.rs`。
+- 記録先: `cte.md`「Issue #4598 追記」。
