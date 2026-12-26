@@ -144,6 +144,7 @@ fn stored_view_with_lateral_distinct_on_behaves_like_the_control_view() {
 }
 
 /// 作成の入口で拒否する `current_schema()` も、保存済みの本文なら参照と無関係な表の DDL を失敗させない。
+// intentional: docs/design/system-catalog-tenant-boundary.md
 #[test]
 fn stored_view_ordered_by_current_schema_behaves_like_the_control_view() {
     let control = outcomes(
@@ -157,6 +158,5 @@ fn stored_view_ordered_by_current_schema_behaves_like_the_control_view() {
     assert_eq!(stored, control, "{}", stored.join("\n"));
     let (path, _g) = seed("view-sfn-create", None);
     let create = "CREATE VIEW w AS SELECT id FROM dw ORDER BY current_schema() LIMIT 10";
-    // intentional: 定義の本文では 2 関数を受理しない（作成の入口だけの fail-closed）。
     assert_eq!(run(&open(&path), create), Err("0A000"));
 }
