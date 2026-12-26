@@ -882,6 +882,7 @@ fn setval_large_integers_never_raise_internal_errors() {
 }
 
 /// json 型の関数は 2^53 超の整数を十進のまま書き、倍精度と混ざる式の整数への変換は丸めず拒否する。
+// intentional: docs/design/sequence-namespace-and-ledger.md
 #[test]
 fn setval_large_integers_in_text_json_and_casts_are_exact_or_rejected() {
     let (_p, _g, core, mut s) = wide_fixture("setval-big-text");
