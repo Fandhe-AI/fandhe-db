@@ -374,9 +374,10 @@ pub(crate) fn distinct_on_effective_order(
     Ok((effective, prefix_len))
 }
 
-/// ON 式・`ORDER BY` キーに現れる裸の列参照のうち、表の列にも出力名（別名・暗黙の出力名）にも
-/// 疑似列 `id` にも当たらない最初の名前を返す（先頭一致の検証で拒否する直前に、PostgreSQL と同じ
-/// 順序で未知列 `42703` を先に判定するために使う。Issue #3261）。`columns` は実テーブルの列名集合。
+/// ON 式・`ORDER BY` キーに現れる裸の列参照のうち、公開列にも出力名（別名・暗黙の出力名）にも
+/// 当たらない最初の名前を返す（先頭一致の検証で拒否する直前に、PostgreSQL と同じ順序で未知列
+/// `42703` を先に判定するために使う。Issue #3261）。`columns` は FROM の公開列名で、疑似列 `id` も
+/// 公開される場合だけ含まれる（`catalog::lookup_columns_of`）。
 pub(crate) fn first_unknown_column(
     on_exprs: &[Expr],
     projection: &Projection,
@@ -420,9 +421,7 @@ pub(crate) fn first_unknown_column(
     // 結果を決定的にするため辞書順の最小を返す。
     let mut unknown: Vec<String> = set
         .into_iter()
-        .filter(|name| {
-            name != "id" && !columns.iter().any(|c| c == name) && !outputs.iter().any(|o| o == name)
-        })
+        .filter(|name| !columns.iter().any(|c| c == name) && !outputs.iter().any(|o| o == name))
         .collect();
     unknown.sort();
     unknown.into_iter().next()
@@ -741,15 +740,20 @@ mod tests {
     }
 
     #[test]
-    fn first_unknown_column_ignores_output_names_and_id() {
+    fn first_unknown_column_ignores_output_names_and_listed_columns() {
         let proj = Projection::Items(vec![SelectItem::Expr {
             expr: id("lang"),
             alias: Some("l".to_string()),
         }]);
-        let cols = vec!["lang".to_string()];
+        let cols = vec!["lang".to_string(), "id".to_string()];
         assert_eq!(
             first_unknown_column(&[id("l")], &proj, &[sk("id")], &[], &cols),
             None
+        );
+        // 疑似列 `id` を公開しない関係では未知列。
+        assert_eq!(
+            first_unknown_column(&[id("l")], &proj, &[sk("id")], &[], &cols[..1]),
+            Some("id".to_string())
         );
         assert_eq!(
             first_unknown_column(&[id("nope")], &proj, &[sk("lang")], &[], &cols),

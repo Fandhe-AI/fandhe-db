@@ -30859,6 +30859,14 @@ pub(super) fn single_relation_main_over_ctes(
     allow_distinct_on: bool,
 ) -> Result<Statement, SqlSurfaceError> {
     let (main, main_table_name) = parse_with_main(main_src, limits, allow_distinct_on)?;
+    // `WITH` 主クエリと同じく、先頭一致が崩れた `DISTINCT ON` は列の解決（`42703`）を先に報告する。
+    if let MainShape::Scan(shape) = &main {
+        if shape.distinct_on_prefix_mismatch.is_some() {
+            if let Some(columns) = main_relation_columns(ctes, &main_table_name, lookup, limits)? {
+                check_main_distinct_on_columns(shape, &columns)?;
+            }
+        }
+    }
     if let Some(idx) = ctes.iter().rposition(|d| {
         d.name.eq_ignore_ascii_case(&main_table_name) && d.requires_materialization()
     }) {
@@ -31473,14 +31481,49 @@ fn resolve_ordinal_order_keys(
 }
 
 /// `ORDER BY` 先頭一致が崩れた `DISTINCT ON` の主クエリについて、FROM の公開列に無い名前を
-/// 先に `42703` にする（PostgreSQL と同じ順）。非公開列は存在しない列と同じ応答になる。
+/// 先に `42703` にする（PostgreSQL と同じ順）。
 fn check_main_distinct_on_columns(
     shape: &ParsedScanShape,
     columns: &[String],
 ) -> Result<(), SqlSurfaceError> {
-    let Some(on_exprs) = &shape.distinct_on_prefix_mismatch else {
-        return Ok(());
-    };
+    match &shape.distinct_on_prefix_mismatch {
+        Some(on_exprs) => Err(distinct_on_mismatch_error(on_exprs, shape, columns)),
+        None => Ok(()),
+    }
+}
+
+/// 先頭一致が崩れた `DISTINCT ON` が返すエラーを決める。PostgreSQL は投影・`WHERE`・`ORDER BY`・
+/// ON の順に名前を解決してから先頭一致を検査するため、どの句の未知列も `42703` が先になる。
+/// 拒否が確定した文の SQLSTATE を選ぶだけで、受理する文は変えない。`columns` は FROM の公開列で、
+/// ビュー・CTE の非公開列は存在しない列と同じ応答になる。
+fn distinct_on_mismatch_error(
+    on_exprs: &[Expr],
+    shape: &ParsedScanShape,
+    columns: &[String],
+) -> SqlSurfaceError {
+    // 式の内側のスカラーサブクエリの内部名は列ではない（`42703` の文言へ出さない）。
+    let mut scope = columns.to_vec();
+    scope.extend((0..shape.embedded_scalar_subqueries.len()).map(scalar_subquery_placeholder));
+    // 裸の `true`・`false`・`null` は定数。綴りごとに除いて再検査する（回数は綴りの数で有界）。
+    loop {
+        match super::view::check_columns_within_view(
+            Some(&scope),
+            &shape.projection,
+            &shape.where_predicates,
+            &[],
+        ) {
+            Ok(()) => break,
+            Err(SqlSurfaceError::UndefinedColumn { name })
+                if ["true", "false", "null"]
+                    .iter()
+                    .any(|w| name.eq_ignore_ascii_case(w))
+                    && !scope.contains(&name) =>
+            {
+                scope.push(name);
+            }
+            Err(e) => return e,
+        }
+    }
     match super::distinct::first_unknown_column(
         on_exprs,
         &shape.projection,
@@ -31488,9 +31531,29 @@ fn check_main_distinct_on_columns(
         &shape.order_keys,
         columns,
     ) {
-        Some(unknown) => Err(SqlSurfaceError::undefined_column(&unknown)),
-        None => Err(SqlSurfaceError::DistinctOnOrderByMismatch),
+        Some(unknown) => SqlSurfaceError::undefined_column(&unknown),
+        None => SqlSurfaceError::DistinctOnOrderByMismatch,
     }
+}
+
+/// 解決済みの FROM の公開列名。評価後射影形のビューなど、静的に決められなければ `None`。
+fn resolved_public_columns(
+    resolved: &super::view::Resolved,
+    name: &str,
+    lookup: &impl TableLookup,
+) -> Result<Option<Vec<String>>, SqlSurfaceError> {
+    Ok(match resolved {
+        super::view::Resolved::Table => lookup.table_columns(name)?,
+        super::view::Resolved::View {
+            base_table,
+            view_columns,
+            ..
+        } => match view_columns {
+            Some(cols) => Some(cols.clone()),
+            None => lookup.table_columns(base_table)?,
+        },
+        super::view::Resolved::Buffered { .. } => None,
+    })
 }
 
 /// 再帰 CTE の公開列名（列名リストを先頭から当てたアンカー項の出力名）。静的に決められなければ `None`。
@@ -31531,18 +31594,7 @@ fn main_relation_columns(
             .into_iter()
             .collect());
     }
-    Ok(match super::view::resolve_from(lookup, name)? {
-        super::view::Resolved::Table => lookup.table_columns(name)?,
-        super::view::Resolved::View {
-            base_table,
-            view_columns,
-            ..
-        } => match view_columns {
-            Some(cols) => Some(cols),
-            None => lookup.table_columns(&base_table)?,
-        },
-        super::view::Resolved::Buffered { .. } => None,
-    })
+    resolved_public_columns(&super::view::resolve_from(lookup, name)?, name, lookup)
 }
 
 /// JOIN の主クエリから到達できる CTE の評価計画を組み立てる（Issue #1861）。参照数は、主クエリの
@@ -33629,7 +33681,7 @@ fn parse_distinct_on_shape(
 }
 
 /// FROM 解決後の検査。窓項目・投影のスカラーサブクエリは `0A000`。続けて `ORDER BY` 先頭一致（42P10）を
-/// 検査し、直前に実テーブルの列集合で未知列（42703）を先に判定する（PostgreSQL と同順。
+/// 検査し、直前に FROM の公開列で未知列（42703）を先に判定する（PostgreSQL と同順。
 /// もともとエラーになる経路で SQLSTATE が変わるだけ）。
 fn check_distinct_on_prefix(
     on_exprs: &[Expr],
@@ -33648,19 +33700,9 @@ fn check_distinct_on_prefix(
         &shape.order_by,
         &shape.order_keys,
     ) {
-        if matches!(e, SqlSurfaceError::DistinctOnOrderByMismatch)
-            && matches!(resolved, super::view::Resolved::Table)
-        {
-            if let Some(columns) = lookup.table_columns(&shape.table_name)? {
-                if let Some(unknown) = super::distinct::first_unknown_column(
-                    on_exprs,
-                    &shape.projection,
-                    &shape.order_by,
-                    &shape.order_keys,
-                    &columns,
-                ) {
-                    return Err(SqlSurfaceError::undefined_column(unknown));
-                }
+        if matches!(e, SqlSurfaceError::DistinctOnOrderByMismatch) {
+            if let Some(columns) = resolved_public_columns(resolved, &shape.table_name, lookup)? {
+                return Err(distinct_on_mismatch_error(on_exprs, shape, &columns));
             }
         }
         return Err(e);
