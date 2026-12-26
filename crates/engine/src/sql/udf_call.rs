@@ -10458,7 +10458,7 @@ fn rem_operator_error() -> SqlSurfaceError {
 }
 
 /// `%` の f64 レーンの被演算子が整数値と証明できるか（Issue #3273）。束縛済みの数値種別
-/// （[`projection_kind`]。CASE／COALESCE／NULLIF の分岐型を透過する）が整数なら真。それ以外は
+/// （[`numeric_kind`]。CASE／COALESCE／NULLIF の分岐型を透過する）が整数なら真。それ以外は
 /// 構文で、整数リテラル・整数列・疑似列 `id`・整数型への CAST と、それらの `+ - * %` だけを真とする
 /// （`/` は f64 の真の除算になりうるため含めない）。float8・小数リテラル・不明な型は偽（fail-closed）。
 fn rem_integer_operand(expr: &Expr, bound: &BoundExpr, env: &BindEnv<'_>) -> bool {
@@ -13171,16 +13171,11 @@ fn fold_min_max<'a>(
     Ok(acc.unwrap_or(ExprValue::Null))
 }
 
-/// `NULLIF(lhs, rhs)` を値ベースで評価する（`CASE WHEN lhs = rhs THEN NULL ELSE
-/// lhs END` と等価な意味論。対象ビヘイビア: SQL-26）。再帰 `eval` の
-/// `BoundExpr::NullIf` 分岐と `sql::expr_program::ExprProgram::eval` の
-/// `ExprStep::NullIf` 分岐が共有する（Issue #353 と同じ「値ベース評価を 1 箇所に
-/// 保つ」方針）。束縛段（[`bind_nullif`]）が両辺を `Scalar`／`Text`／`Date`／
-/// `Timestamp` のいずれか一方に限定・統一済み（`DATE`⋈`TIMESTAMP` の混在は
-/// 束縛時に `DATE` 側を `TIMESTAMP` へ昇格済みのため、ここには来ない）のため、
-/// 非 `Null`・非 `Scalar`・非 `Text`・非 `Date`・非 `Timestamp` の組み合わせ
-/// （型が食い違う場合を含む）は束縛段の不変条件が崩れた場合の保険として
-/// `Internal` に倒す。
+/// `NULLIF(lhs, rhs)` を値ベースで評価する（`CASE WHEN lhs = rhs THEN NULL ELSE lhs END` と同じ。
+/// SQL-26）。再帰 `eval` と `sql::expr_program` のステップ列が共有する。
+///
+/// - 前提: 束縛段（[`bind_nullif`]）が両辺の型を揃えている。整数の運び手は i128 で比べる。
+/// - エラー: 型の食い違いは不変条件違反として `Internal`。運び手を正確に比べられなければ `22003`。
 pub(crate) fn eval_nullif<'a>(
     l: ExprValue<'a>,
     r: ExprValue<'a>,

@@ -775,6 +775,15 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 `SELECT`・`WHERE` は投影の束縛（2^53 の上限）、`INSERT` は畳み込みの精度検査（`sql::const_expr`）が
 拒否する。どちらも丸めた値は返さない。
 
+### 既知の差と理由
+
+- 2^63 の葉は `0 - 9223372036854775808` で `i64::MIN` を作るために整数型として持つ（PostgreSQL は
+  numeric 型で `42883`）。それ以外の被演算子と 2^63 超の整数は `22003`。
+- 倍精度だけを扱う関数や小数との比較へ 2^53 超が届く形は `22003`。評価器が numeric 型を持たないまま
+  丸めた値を返さないためで、PostgreSQL は numeric で評価して値を返す。
+- `IS DISTINCT FROM` を含む `setval` の式は、定数式の判定が受け付けず `0A000` のまま（本 Issue の
+  整数の扱いとは別）。
+
 ### 挙動の変更
 
 - `setval` の上表の形が値を返すか、定義済みの SQLSTATE になる。
