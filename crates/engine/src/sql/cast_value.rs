@@ -657,6 +657,10 @@ fn extract_src<'a>(from: CastSrc, v: ExprValue<'a>) -> Result<SrcValue<'a>, SqlS
             }
         }
         (CastSrc::Float4 | CastSrc::Float8, ExprValue::Scalar(x)) => Ok(SrcValue::Float(x)),
+        // 整数の運び手を f64 前提の変換元へ渡すと丸まるため拒否する。
+        (CastSrc::Float4 | CastSrc::Float8, v) if crate::sql::udf_call::is_int_carrier(&v) => {
+            Err(out_of_range("constant expression loses integer precision"))
+        }
         (CastSrc::Numeric, ExprValue::Numeric(d)) => Ok(SrcValue::Dec(d)),
         (CastSrc::Bool, ExprValue::Bool(b)) => Ok(SrcValue::Bool(b)),
         (CastSrc::Text, ExprValue::Text(s)) => Ok(SrcValue::Text(s)),
