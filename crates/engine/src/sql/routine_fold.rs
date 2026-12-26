@@ -22,8 +22,8 @@ use crate::sql::cast::{self, CastRule, CastType};
 use crate::sql::const_select::expr_value_to_cell;
 use crate::sql::exec::Cell;
 use crate::sql::udf_call::{
-    bind_const_projection_expr, eval, Expr, ExprValue, RoutineDefinition, RoutineReturn,
-    UdfRegistry, MAX_EXPR_NODES,
+    bind_const_projection_expr, eval, Expr, ExprValue, JsonAccessOp, RoutineDefinition,
+    RoutineReturn, UdfRegistry, MAX_EXPR_NODES,
 };
 
 /// ルーチン 1 回の起動を担う側（core が実装する。`sql` モジュールはストレージ・Tx に触れない）。
@@ -97,13 +97,19 @@ impl Drop for RoutineBodyScope {
     }
 }
 
-/// 定数の `NULL` か（`NULL`・その `CAST`・それを片側に持つ二項演算・第 1 引数に持つ `NULLIF`）。
+/// 定数の `NULL` か（`NULL`・その `CAST`・それを片側に持つ二項演算と `||`・第 1 引数に持つ `NULLIF`）。
+/// `||` は、束縛段が非 STRICT な配列の連結を事前検証で拒否する前提で STRICT と扱う。
 fn is_constant_null(e: &Expr) -> bool {
     match e {
         Expr::Null => true,
         Expr::Ident(n) => n.eq_ignore_ascii_case("null"),
         Expr::Cast { expr, .. } | Expr::NullIf(expr, _) => is_constant_null(expr),
-        Expr::Binary { lhs, rhs, .. } => is_constant_null(lhs) || is_constant_null(rhs),
+        Expr::Binary { lhs, rhs, .. }
+        | Expr::JsonAccess {
+            op: JsonAccessOp::Concat,
+            lhs,
+            rhs,
+        } => is_constant_null(lhs) || is_constant_null(rhs),
         _ => false,
     }
 }
@@ -365,11 +371,18 @@ impl<'a, 'b> Folder<'a, 'b> {
                 pattern: Box::new(self.fold(pattern, pos)?),
                 raw_pattern_len: *raw_pattern_len,
             }),
-            Expr::JsonAccess { op, lhs, rhs } => Ok(Expr::JsonAccess {
-                op: *op,
-                lhs: Box::new(self.fold(lhs, pos)?),
-                rhs: Box::new(self.fold(rhs, pos)?),
-            }),
+            Expr::JsonAccess { op, lhs, rhs } => {
+                let folded = Expr::JsonAccess {
+                    op: *op,
+                    lhs: Box::new(self.fold(lhs, pos)?),
+                    rhs: Box::new(self.fold(rhs, pos)?),
+                };
+                // `||` 以外の演算子は省かない（設計記録の「既知の差」）。
+                if self.elides() && is_constant_null(&folded) {
+                    return self.drop_sequence_calls(folded);
+                }
+                Ok(folded)
+            }
             Expr::Collate { expr, collation } => Ok(Expr::Collate {
                 expr: Box::new(self.fold(expr, pos)?),
                 collation: *collation,

@@ -533,3 +533,46 @@ fn ddl_in_transaction_closes_the_temp_scan() {
         assert_eq!(next(&core, &mut s, "sq"), 1, "{ddl}");
     }
 }
+
+/// text の `||` は STRICT で、定数の `NULL` があれば採番しない（PostgreSQL 17.11 と同じ消費数）。
+#[test]
+fn constant_null_concat_does_not_consume() {
+    let (core, _g, mut s) = setup("sql4587_temp_null_concat");
+    for expr in [
+        "NULL::text || nextval('sq')",
+        "nextval('sq') || NULL::text",
+        "('a' || NULL::text) || nextval('sq')",
+        "nextval('sq') || ('a' || NULL::text)",
+        "NULL::text || 'x' || nextval('sq')",
+        "NULL::jsonb || to_jsonb(nextval('sq'))",
+    ] {
+        for from in ["", " FROM tt"] {
+            let sql = format!("SELECT {expr}{from}");
+            let SqlOutcome::Query(q) =
+                auto(&core, &mut s, &sql).unwrap_or_else(|e| panic!("{e:?}"))
+            else {
+                panic!("expected a query result");
+            };
+            assert_eq!(q.rows.len(), if from.is_empty() { 1 } else { 3 }, "{sql}");
+            for row in &q.rows {
+                assert!(
+                    matches!(row.cells[..], [Cell::Null]),
+                    "{sql}: {:?}",
+                    row.cells
+                );
+            }
+        }
+    }
+    assert_eq!(next(&core, &mut s, "sq"), 1);
+    // 配列の `||` は非 STRICT。受理するようになったら省略の条件を見直す。
+    for (q, want) in [
+        ("SELECT NULL::integer[] || nextval('sq')", "0A000"),
+        ("SELECT NULL::text || ARRAY[nextval('sq')]", "42883"),
+        ("SELECT NULL || ARRAY[nextval('sq')] FROM tt", "0A000"),
+        // 型なしの `NULL` の `||` は `FROM` の有無にかかわらず受理しない（設計記録の「既知の差」）。
+        ("SELECT NULL || nextval('sq') FROM tt", "0A000"),
+    ] {
+        assert_eq!(code(auto(&core, &mut s, q)), want, "{q}");
+    }
+    assert_eq!(next(&core, &mut s, "sq"), 2);
+}
