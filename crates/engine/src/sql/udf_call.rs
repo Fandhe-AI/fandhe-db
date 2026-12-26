@@ -10707,13 +10707,17 @@ fn schema_fn_bool_arg(arg: &Expr) -> Result<Option<bool>, SqlSurfaceError> {
 }
 
 /// `expr` が、引数が定数でない `current_schemas` の呼び出しか。列参照を行の値のリテラルへ置き換える
-/// 経路（採番項目）が、置き換え前の式を束縛と同じ基準で調べる。型の違う定数（`42883`）は束縛に任せる。
+/// 経路（採番項目）が、置き換え前の式を束縛と同じ基準で調べる。引数の個数の違反と型の違う定数
+/// （`42883`）は束縛（採番前の事前検証）に任せる。
 pub(crate) fn is_non_constant_schema_fn_call(expr: &Expr) -> bool {
     matches!(expr, Expr::Call { name, args }
     if name.eq_ignore_ascii_case("current_schemas")
         && matches!(
-            args.first().map(schema_fn_bool_arg),
-            Some(Err(SqlSurfaceError::FeatureNotSupported { .. }))
+            args.as_slice(),
+            [arg] if matches!(
+                schema_fn_bool_arg(arg),
+                Err(SqlSurfaceError::FeatureNotSupported { .. })
+            )
         ))
 }
 

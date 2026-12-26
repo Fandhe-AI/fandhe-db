@@ -935,6 +935,30 @@ fn sequence_items_reject_column_arguments() {
     );
 }
 
+/// 引数の個数の違反は、第 1 引数が列参照でも `42883`（束縛器の検査）で拒否し、採番は進まない。
+// intentional: docs/design/system-catalog-tenant-boundary.md
+#[test]
+fn sequence_items_reject_extra_arguments_as_undefined_function() {
+    let (core, _g) = keyword_probes();
+    let mut s = session_for("alice");
+    run(&core, &mut s, "CREATE SEQUENCE public.sq");
+    for sql in [
+        "SELECT nextval('sq') || (current_schemas(t, 1))[1] FROM public.k",
+        "SELECT nextval('sq') || (current_schemas(t, f))[1] FROM public.k",
+        "SELECT nextval('sq'), current_schemas(t, 1) FROM public.k",
+        "SELECT nextval('sq') || (current_schemas(t, 1))[1] FROM public.k WHERE id < 0",
+    ] {
+        let [simple, extended] = both_entries(&core, &mut s, sql);
+        for r in [run(&core, &mut s, sql), simple, extended] {
+            assert!(r.starts_with("42883|"), "{sql}: {r}");
+        }
+    }
+    assert_eq!(
+        run(&core, &mut s, "SELECT nextval('sq')"),
+        "rows [[SignedInteger(1)]]"
+    );
+}
+
 /// 外側の条件・射影に書いた形は、CTE・ビュー読み・ルーチン本体の中でも受理する。
 #[test]
 fn ctes_views_and_routine_bodies() {
