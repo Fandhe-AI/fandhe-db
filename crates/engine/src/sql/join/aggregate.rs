@@ -197,6 +197,7 @@ pub(super) fn run_aggregate(
                         .ok_or_else(|| SqlSurfaceError::Internal {
                             detail: "JOIN aggregate column position out of range".to_string(),
                         })?;
+                    let normalized;
                     let value = if is_presence_only(input) {
                         if matches!(cell, Cell::Null) {
                             None
@@ -204,7 +205,9 @@ pub(super) fn run_aggregate(
                             Some(crate::row_codec::ScalarRef::Bool(true))
                         }
                     } else {
-                        cell_scalar(cell, ty)?
+                        // ランキング窓・`COUNT` の列は `BIGINT` でもセルが符号なし整数。
+                        normalized = crate::sql::view_buffered::normalize_cell(cell, ty)?;
+                        cell_scalar(normalized.as_ref(), ty)?
                     };
                     let scanned = build_scanned(*schema_idx, value);
                     acc.observe(input, row.id, &no_vector, &scanned, &mut scratch)?;

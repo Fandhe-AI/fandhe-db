@@ -390,7 +390,7 @@ pub(crate) fn analyze(
     Ok(analysis)
 }
 
-/// 残余述語の評価に使える内側列の型か（`join::values::cell_scalar` が写像できる型）。
+/// 残余述語の評価に使える内側列の型か（`join::values::cell_scalar` が写像できる型の部分集合）。
 fn inner_cell_supported(ty: &ColumnType) -> bool {
     matches!(
         ty,
