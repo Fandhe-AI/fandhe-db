@@ -703,8 +703,6 @@ fn error_contract_is_identical_for_all_tenants() {
         (format!("SELECT DISTINCT ON ({many}) grp, id, owner FROM dv UNION ALL SELECT grp, id, owner FROM dv"), "54000"),
         (format!("SELECT DISTINCT ON ({many_join}) a.grp, a.id, a.owner {J_BASE}"), "54000"),
         // 併用不可（0A000）。
-        ("WITH c AS (SELECT DISTINCT ON (grp) grp, COUNT(*) FROM dv GROUP BY grp) SELECT * FROM c".into(), "0A000"),
-        ("SELECT DISTINCT ON (grp) grp, COUNT(*) FROM dv GROUP BY grp UNION ALL SELECT grp, id FROM dv".into(), "0A000"),
         (format!("SELECT DISTINCT ON (a.grp) a.grp, COUNT(*) {J_BASE} GROUP BY a.grp"), "0A000"),
         ("WITH c AS (SELECT DISTINCT ON (grp) grp, id FROM dv ORDER BY grp FETCH FIRST 1 ROWS WITH TIES) SELECT * FROM c".into(), "0A000"),
         // 未知列（42703）。
@@ -1828,4 +1826,123 @@ fn grouping_sets_distinct_on_matches_oracle() {
             "{tenant} {ap} {sql}"
         );
     });
+}
+
+const G_BODY: &str = "SELECT DISTINCT ON (grp) grp, owner, count(*) AS n FROM dv \
+                      GROUP BY grp, owner ORDER BY grp, n DESC, owner";
+
+/// grp ごとに、件数最大（同点は owner 昇順）の (grp, owner, 件数) を残す独立オラクル。
+fn group_oracle(rows: &[Truth], viewer: &str, allow_private: bool) -> Vec<Vec<Cell>> {
+    let mut groups: std::collections::BTreeMap<(bool, Option<&str>, &str), u64> =
+        Default::default();
+    for (t, _, _, g) in visible(rows, viewer, allow_private) {
+        *groups.entry((g.is_none(), g, t)).or_default() += 1;
+    }
+    let mut all: Vec<_> = groups.into_iter().collect();
+    all.sort_by_key(|((null, g, t), n)| (*null, *g, std::cmp::Reverse(*n), *t));
+    all.dedup_by(|later, kept| later.0 .1 == kept.0 .1);
+    all.iter()
+        .map(|((_, g, t), n)| {
+            vec![
+                text_or_null(*g),
+                Cell::Text((*t).to_string()),
+                Cell::Integer(*n),
+            ]
+        })
+        .collect()
+}
+
+fn sorted_cells(mut rows: Vec<Vec<Cell>>) -> Vec<Vec<Cell>> {
+    rows.sort_by_key(|r| format!("{r:?}"));
+    rows
+}
+
+/// CTE 本文・派生表・集合演算の枝の `GROUP BY` 併用。CTE はヒントによらず重複排除を保つ。
+#[test]
+fn group_by_distinct_on_in_cte_derived_and_set_branches_matches_oracle() {
+    let (core, _g) = build("sql25-don-ctx-group-layers", &ROWS, None);
+    each_viewer(|tenant, ap, ctx| {
+        let want = group_oracle(&ROWS, tenant, ap);
+        for sql in [
+            format!("WITH c AS ({G_BODY}) SELECT * FROM c"),
+            format!("WITH c AS MATERIALIZED ({G_BODY}) SELECT * FROM c"),
+            format!("WITH c AS NOT MATERIALIZED ({G_BODY}) SELECT * FROM c"),
+            format!("SELECT * FROM ({G_BODY}) t"),
+        ] {
+            assert_eq!(cells_of(&core, ctx, &sql), want, "{tenant} {ap} {sql}");
+        }
+        // 集合演算の枝は順序に依らない多重集合で比べる。
+        let doubled = sorted_cells(want.iter().chain(want.iter()).cloned().collect());
+        for sql in [
+            "SELECT DISTINCT ON (grp) grp, owner, count(*) FROM dv GROUP BY grp, owner \
+             UNION ALL SELECT DISTINCT ON (grp) grp, owner, count(*) FROM dv GROUP BY grp, owner"
+                .to_string(),
+            format!("({G_BODY}) UNION ALL ({G_BODY})"),
+        ] {
+            if sql.starts_with('(') {
+                assert_eq!(
+                    sorted_cells(cells_of(&core, ctx, &sql)),
+                    doubled,
+                    "{tenant} {ap} {sql}"
+                );
+            } else {
+                // 枝内に ORDER BY が無いので代表は固定せず、グループ数だけを比べる。
+                assert_eq!(cells_of(&core, ctx, &sql).len(), want.len() * 2, "{sql}");
+            }
+        }
+        let limited = format!("({G_BODY} LIMIT 2) UNION ALL ({G_BODY} LIMIT 1 OFFSET 2)");
+        let expect: Vec<_> = want
+            .iter()
+            .take(2)
+            .chain(want.iter().skip(2).take(1))
+            .cloned()
+            .collect();
+        assert_eq!(
+            sorted_cells(cells_of(&core, ctx, &limited)),
+            sorted_cells(expect),
+            "{tenant} {ap} {limited}"
+        );
+    });
+}
+
+/// 層を通る `GROUP BY` 併用の拒否は固定の SQLSTATE で、重複排除を黙って落とさない。
+// LATERAL の内側の `GROUP BY` は、集計本文を JOIN の入力にできない一般の制限で拒否する。
+// tracked: #4586
+// intentional: docs/design/select-distinct-on.md
+#[test]
+fn group_by_distinct_on_layer_rejections() {
+    use engine::sql::mode::SessionState;
+    let (core, _g) = build("sql25-don-ctx-group-layer-rej", &ROWS, None);
+    let ctx = ctx_for("tenant-a", true);
+    let exec = |sql: &str| {
+        let mut session = SessionState::default();
+        session.allow_ddl();
+        core.execute_sql_in_session(&ctx, &mut session, sql)
+    };
+    exec("CREATE VIEW vg AS SELECT grp FROM dv").expect("create view");
+    let set = "SELECT DISTINCT ON (grp) grp, count(*) FROM dv GROUP BY grp \
+               UNION ALL SELECT grp, id FROM dv";
+    let cte = format!("WITH c AS ({G_BODY}) SELECT * FROM c");
+    for (sql, code) in [
+        (format!("EXPLAIN {cte}"), Some("0A000")),
+        (format!("EXPLAIN SELECT * FROM ({G_BODY}) t"), Some("0A000")),
+        (format!("EXPLAIN {set}"), None),
+        (format!("CREATE VIEW vx AS {cte}"), Some("0A000")),
+        (format!("CREATE VIEW vx AS {set}"), Some("0A000")),
+        (format!("DECLARE c1 CURSOR FOR {cte}"), Some("0A000")),
+        (format!("DECLARE c2 CURSOR FOR {set}"), Some("0A000")),
+        (format!("CREATE TABLE tx AS {cte}"), None),
+        (format!("INSERT INTO ii {set}"), None),
+        (format!("WITH c AS ({G_BODY}) SELECT c.grp FROM c JOIN dw ON c.n = dw.id"), Some("0A000")),
+        ("SELECT * FROM (SELECT DISTINCT ON (grp) grp, count(*) AS n FROM dv GROUP BY grp ORDER BY n) t".to_string(), Some("42P10")),
+        ("SELECT * FROM (SELECT DISTINCT ON (nope) grp, count(*) AS n FROM dv GROUP BY grp ORDER BY n) t".to_string(), Some("42703")),
+        ("SELECT * FROM (SELECT DISTINCT ON (owner) grp, count(*) FROM vg GROUP BY grp) t".to_string(), Some("42703")),
+        ("(SELECT DISTINCT ON (owner) grp, count(*) FROM vg GROUP BY grp) UNION ALL SELECT grp, id FROM dv".to_string(), Some("42703")),
+        ("SELECT d.grp FROM dw, LATERAL (SELECT DISTINCT ON (grp) grp, count(*) FROM dv GROUP BY grp) d".to_string(), Some("0A000")),
+    ] {
+        let err = exec(&sql).expect_err("must be rejected");
+        if let Some(code) = code {
+            assert_eq!(err.wire_code(), code, "{sql}: {err}");
+        }
+    }
 }

@@ -19572,7 +19572,14 @@ pub(crate) fn parse_cte_select_body(
     limits: crate::nesting_limits::NestingLimits,
 ) -> Result<(super::cte::CteBody, Option<super::cte::CteBodyTail>), SqlSurfaceError> {
     // Issue #3558: `SELECT DISTINCT ON` は単純形・集計形のどちらでもなく、専用の tail 付き本文にする。
+    // `GROUP BY` を併用する `DISTINCT ON` は集計本文にする（必ず具体化され、重複排除が落ちない）。
     if super::distinct::is_distinct_on_head(inner, 1) {
+        if has_top_level_group_by(inner) {
+            return Ok((
+                super::cte::CteBody::Aggregate(Box::new(parse_cte_aggregate_body(inner, limits)?)),
+                None,
+            ));
+        }
         let (body, tail) = parse_cte_distinct_on_body(inner, limits)?;
         return Ok((super::cte::CteBody::Select(body), Some(tail)));
     }
@@ -19610,7 +19617,9 @@ fn parse_cte_aggregate_body(
             precheck_aggregate_filter_tokens(inner, i.saturating_add(1))?;
         }
     }
-    let shape = if is_distinct_modifier(inner, 1) {
+    let shape = if super::distinct::is_distinct_on_head(inner, 1) {
+        parse_distinct_on_group_by(inner, None, false, true, limits)?
+    } else if is_distinct_modifier(inner, 1) {
         parse_distinct_shape(inner)?
     } else {
         parse_aggregate_shape(inner, None, false, false, limits)?
@@ -26712,6 +26721,10 @@ fn parse_set_branch(
             return parse_set_const_branch(p);
         }
         if super::distinct::is_distinct_on_head(slice, 1) {
+            if has_top_level_group_by(slice) {
+                p.pos = branch_end;
+                return build_set_distinct_on_group_branch(slice, lookup, p.allow_distinct_on);
+            }
             let scan = build_set_distinct_on_branch(slice, lookup, p.allow_distinct_on, false)?;
             p.pos = branch_end;
             return Ok(SetTree::Branch(Box::new(scan)));
@@ -26838,6 +26851,23 @@ fn parse_set_branch(
         }
     };
     Ok(SetTree::Branch(Box::new(validated_scan)))
+}
+
+/// `GROUP BY` を併用する `SELECT DISTINCT ON` の集合演算の枝。集計枝として組み、重複排除は
+/// 集計の実行段が行う。最上位の入口以外（`allow` が偽）は `0A000`。
+fn build_set_distinct_on_group_branch(
+    slice: &[Token],
+    lookup: &impl TableLookup,
+    allow: bool,
+) -> Result<SetTree, SqlSurfaceError> {
+    let shape = parse_distinct_on_group_by(
+        slice,
+        None,
+        false,
+        allow,
+        crate::nesting_limits::NestingLimits::default(),
+    )?;
+    build_set_aggregate_branch(shape, lookup)
 }
 
 /// 集合演算の枝の `SELECT DISTINCT ON`（Issue #3558）。構文・併用・先頭一致・実効キーの検証は最上位と
@@ -27249,6 +27279,9 @@ fn parse_set_limited_branch(
     allow_distinct_on: bool,
 ) -> Result<SetTree, SqlSurfaceError> {
     if super::distinct::is_distinct_on_head(slice, 1) {
+        if has_top_level_group_by(slice) {
+            return build_set_distinct_on_group_branch(slice, lookup, allow_distinct_on);
+        }
         let scan = build_set_distinct_on_branch(slice, lookup, allow_distinct_on, true)?;
         return Ok(SetTree::LimitedBranch(Box::new(scan)));
     }
@@ -32347,6 +32380,9 @@ fn explain_cte_target(
                 }
             }
             if let Statement::Aggregate(body) = &*v.body {
+                if has_group_distinct_on(body.group_by.as_ref()) {
+                    return Err(distinct_on_explain_unsupported());
+                }
                 if body
                     .where_predicates
                     .iter()
