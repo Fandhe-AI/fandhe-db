@@ -24,7 +24,9 @@ use crate::sql::allowlist::{
     SqlSurfaceError, ValidatedConstSelect,
 };
 use crate::sql::exec::{scalar_cell_for, Cell, ColumnMeta, QueryResult, ResultRow};
-use crate::sql::routine_fold::{FoldMode, Folder, Position, RoutineInvoker, SequenceInvoker};
+use crate::sql::routine_fold::{
+    elide_constant_null_calls, FoldMode, Folder, Position, RoutineInvoker, SequenceInvoker,
+};
 use crate::sql::udf_call::{
     bind_const_expr, bind_const_projection_expr, bind_projection_expr, classify_integer_literal,
     eval, eval_with_scalars, into_owned_vector, BoundExpr, Expr, ExprType, ExprValue, NumericKind,
@@ -1022,6 +1024,16 @@ fn fold_and_bind_with(
         // 採番だけが進まないようにする。
         fold_and_bind(validated, registry, FoldMode::Preflight(&mut **invoker))?;
     }
+    // 定数の NULL で呼ばれない採番は実行から除く。`preflighted` の行ごとの実行は、行の値の代入前に
+    // 除去済み（代入後の NULL は定数と区別できない）。
+    let elide = !preflighted && matches!(mode, FoldMode::Run(_));
+    let prepared = |e: &Expr| -> Result<Expr, SqlSurfaceError> {
+        if elide {
+            elide_constant_null_calls(e, registry)
+        } else {
+            Ok(e.clone())
+        }
+    };
     let mut folder = Folder::new(registry, mode);
     // `LIMIT 0` は出力行を引かないため `WHERE` も投影も起動しない。負の `LIMIT`・`OFFSET` は
     // 実行段が `22000` で拒否するので、同じく採番を起動しない。
@@ -1029,7 +1041,7 @@ fn fold_and_bind_with(
         !validated.limit().is_some_and(|l| l <= 0) && !validated.offset().is_some_and(|o| o < 0);
     folder.set_active(pulls_rows);
     let where_expr = match validated.where_clause() {
-        Some(ConstSelectCondition::Expr(e)) => Some(folder.fold(e, Position::Always)?),
+        Some(ConstSelectCondition::Expr(e)) => Some(folder.fold(&prepared(e)?, Position::Always)?),
         _ => None,
     };
     // `WHERE` の真偽（`Run` のときだけ評価する）。通らなければ投影の呼び出しは起動しない。
@@ -1070,7 +1082,7 @@ fn fold_and_bind_with(
         items.push(if item.aggregate().is_some() {
             None
         } else {
-            Some(folder.fold(item.expr(), Position::Always)?)
+            Some(folder.fold(&prepared(item.expr())?, Position::Always)?)
         });
     }
     let replaced = Replaced {

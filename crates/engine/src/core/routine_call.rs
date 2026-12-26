@@ -405,7 +405,7 @@ impl EngineCore {
                 session,
                 txn,
             };
-            let items = plan.items_for_row(&udfs, &columns, None)?;
+            let items = plan.items_for_row(&plan.items, &udfs, &columns, None)?;
             crate::sql::const_select::preflight_sequences(&items, &udfs, &mut host)?.columns()
         };
         // `WITH TIES` は、返る行数 R を得てから R + 1 行を読み直す。
@@ -480,10 +480,11 @@ impl EngineCore {
             for row in &result.rows {
                 crate::interrupt::check()?;
                 let cells = if columns.is_empty() {
-                    crate::sql::const_select::run_sequence_row(&plan.items, &udfs, &mut host)?
+                    crate::sql::const_select::run_sequence_row(&plan.row_items, &udfs, &mut host)?
                 } else {
                     let start = row.cells.len().saturating_sub(hidden_total);
-                    let items = plan.items_for_row(&udfs, &columns, row.cells.get(start..))?;
+                    let cells = row.cells.get(start..);
+                    let items = plan.items_for_row(&plan.row_items, &udfs, &columns, cells)?;
                     crate::sql::const_select::run_sequence_row(&items, &udfs, &mut host)?
                 };
                 total = crate::sql::sequence_scan::charge_row(total, &cells)?;

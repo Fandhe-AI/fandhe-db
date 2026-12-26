@@ -16895,7 +16895,7 @@ impl EngineCore {
                     let hidden = plan
                         .hidden_columns(&schema)?
                         .ok_or_else(crate::sql::sequence_scan::unsupported)?;
-                    let items = plan.items_for_row(session.udfs(), &hidden, None)?;
+                    let items = plan.items_for_row(&plan.items, session.udfs(), &hidden, None)?;
                     let metas =
                         crate::sql::const_select::bind_describe(&items, session.udfs())?.columns();
                     if let Some(post) = &plan.post_sort {

@@ -75,6 +75,27 @@ fn sequence_func_of(name: &str) -> Option<crate::sql::allowlist::SequenceFunc> {
     }
 }
 
+/// 定数の `NULL` か（`NULL`・その `CAST`・それを片側に持つ二項演算・第 1 引数に持つ `NULLIF`）。
+fn is_constant_null(e: &Expr) -> bool {
+    match e {
+        Expr::Null => true,
+        Expr::Ident(n) => n.eq_ignore_ascii_case("null"),
+        Expr::Cast { expr, .. } | Expr::NullIf(expr, _) => is_constant_null(expr),
+        Expr::Binary { lhs, rhs, .. } => is_constant_null(lhs) || is_constant_null(rhs),
+        _ => false,
+    }
+}
+
+/// PostgreSQL が定数畳み込みで呼ばない `nextval`／`currval` を型付き NULL に置き換えた式を返す。
+/// 行の値の `NULL` は定数と区別できなくなるため、行の値を代入する前の式に適用する。名前と権限の
+/// 事前検証は置き換え前の式で行うこと。
+pub(crate) fn elide_constant_null_calls(
+    e: &Expr,
+    registry: &UdfRegistry,
+) -> Result<Expr, SqlSurfaceError> {
+    Folder::new(registry, FoldMode::ElideConstantNull).fold(e, Position::Always)
+}
+
 /// 呼び出しが置かれた位置の評価条件。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Position {
@@ -101,6 +122,11 @@ pub(crate) enum FoldMode<'a> {
     Substitute(&'a mut dyn FnMut(&str) -> Option<Expr>),
     /// ルーチンの呼び出しがあるかを調べるだけ（式木は変えない）。
     Detect,
+    /// PostgreSQL が定数畳み込みで呼ばない `nextval`／`currval` を型付き NULL にする
+    /// （[`elide_constant_null_calls`]）。
+    ElideConstantNull,
+    /// 部分木の `nextval`／`currval` をすべて型付き NULL にする。
+    DropSequenceCalls,
     /// 束縛だけを行い、呼び出しを戻り値型の型付き NULL にする（本体は実行しない）。
     Describe,
     /// `Describe` に加えて、`nextval`／`currval` の名前の解決（存在・種別・修飾 SCHEMA）だけを確認する。
@@ -193,7 +219,17 @@ impl<'a, 'b> Folder<'a, 'b> {
                     .iter()
                     .map(|a| self.fold(a, pos))
                     .collect::<Result<Vec<_>, _>>()?;
-                if matches!(self.mode, FoldMode::Substitute(_)) {
+                if matches!(self.mode, FoldMode::DropSequenceCalls)
+                    && sequence_func_of(name).is_some()
+                {
+                    return Ok(typed_null(&CastType::Int8));
+                }
+                if matches!(
+                    self.mode,
+                    FoldMode::Substitute(_)
+                        | FoldMode::ElideConstantNull
+                        | FoldMode::DropSequenceCalls
+                ) {
                     return Ok(Expr::Call {
                         name: name.clone(),
                         args: folded,
@@ -210,11 +246,18 @@ impl<'a, 'b> Folder<'a, 'b> {
                     }),
                 }
             }
-            Expr::Binary { op, lhs, rhs } => Ok(Expr::Binary {
-                op: *op,
-                lhs: Box::new(self.fold(lhs, pos)?),
-                rhs: Box::new(self.fold(rhs, pos)?),
-            }),
+            Expr::Binary { op, lhs, rhs } => {
+                let folded = Expr::Binary {
+                    op: *op,
+                    lhs: Box::new(self.fold(lhs, pos)?),
+                    rhs: Box::new(self.fold(rhs, pos)?),
+                };
+                // 比較・算術はいずれも STRICT で、片側が定数の NULL なら両辺とも評価されない。
+                if self.elides() && is_constant_null(&folded) {
+                    return self.drop_sequence_calls(folded);
+                }
+                Ok(folded)
+            }
             Expr::VectorDistance { kind, lhs, rhs } => Ok(Expr::VectorDistance {
                 kind: *kind,
                 lhs: Box::new(self.fold(lhs, pos)?),
@@ -239,11 +282,18 @@ impl<'a, 'b> Folder<'a, 'b> {
                     .as_deref()
                     .map(|o| self.fold_case_operand(o, whens, pos).map(Box::new))
                     .transpose()?;
+                // 被演算子が定数の NULL なら、どの比較値も評価されない。
+                let drop_values = self.elides() && operand.as_deref().is_some_and(is_constant_null);
                 let mut out = Vec::with_capacity(whens.len());
                 for (i, (c, r)) in whens.iter().enumerate() {
                     // 最初の条件（単純形では比較値）だけは必ず評価される。それ以降の条件・結果・ELSE は条件付き。
                     let c = self.fold(c, if i > 0 { pos.branch() } else { pos })?;
                     let r = self.fold(r, pos.branch())?;
+                    let c = if drop_values {
+                        self.drop_sequence_calls(c)?
+                    } else {
+                        c
+                    };
                     out.push((c, r));
                 }
                 let else_result = else_result
@@ -263,10 +313,15 @@ impl<'a, 'b> Folder<'a, 'b> {
                     .map(|(i, a)| self.fold(a, if i > 0 { pos.branch() } else { pos }))
                     .collect::<Result<Vec<_>, _>>()?,
             )),
-            Expr::NullIf(l, r) => Ok(Expr::NullIf(
-                Box::new(self.fold(l, pos)?),
-                Box::new(self.fold(r, pos)?),
-            )),
+            Expr::NullIf(l, r) => {
+                let l = self.fold(l, pos)?;
+                let mut r = self.fold(r, pos)?;
+                // 第 1 引数が定数の NULL なら、第 2 引数は評価されない。
+                if self.elides() && is_constant_null(&l) {
+                    r = self.drop_sequence_calls(r)?;
+                }
+                Ok(Expr::NullIf(Box::new(l), Box::new(r)))
+            }
             Expr::IsDistinctFrom { negated, lhs, rhs } => Ok(Expr::IsDistinctFrom {
                 negated: *negated,
                 lhs: Box::new(self.fold(lhs, pos)?),
@@ -305,6 +360,20 @@ impl<'a, 'b> Folder<'a, 'b> {
                 q.try_map_children(&mut |c| self.fold(c, Position::Unknown))?,
             ))),
         }
+    }
+
+    fn elides(&self) -> bool {
+        matches!(self.mode, FoldMode::ElideConstantNull)
+    }
+
+    /// `e` の `nextval`／`currval` を型付き NULL にする。利用者ルーチンを含む部分木は変えない。
+    fn drop_sequence_calls(&self, e: Expr) -> Result<Expr, SqlSurfaceError> {
+        let mut detect = Folder::new(self.registry, FoldMode::Detect);
+        detect.fold(&e, Position::Always)?;
+        if detect.found() {
+            return Ok(e);
+        }
+        Folder::new(self.registry, FoldMode::DropSequenceCalls).fold(&e, Position::Always)
     }
 
     /// `Run` で到達判定が要る式か（起動中で、条件付きの枝に `nextval`／`currval` を含む）。

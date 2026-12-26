@@ -318,6 +318,8 @@ fn sequence_privilege_is_required() {
     for q in [
         "SELECT nextval('sq2') FROM tt",
         "SELECT nextval('sq'), nextval('sq2') FROM tt",
+        // 定数の NULL で呼ばれない採番も、権限は検査する（PostgreSQL より厳しい）。
+        "SELECT NULL::integer + nextval('sq2') FROM tt",
     ] {
         assert_eq!(code(auto(&core, &mut b, q)), "42501", "{q}");
     }

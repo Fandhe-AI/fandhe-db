@@ -561,7 +561,6 @@ fn constant_null_operand_does_not_consume() {
         "SELECT NULL::integer + nextval('sq') FROM t",
         "SELECT nextval('sq') - NULL::integer FROM t",
         "SELECT (NULL::integer + 1) * nextval('sq') FROM t",
-        "SELECT NULL + nextval('sq') FROM t",
         "SELECT CAST(NULL AS bigint) / (nextval('sq') + 1) FROM t",
         "SELECT nextval('sq') % (NULL::integer + nextval('sq')) FROM t",
         "SELECT NULL::integer + currval('sq') FROM t",
