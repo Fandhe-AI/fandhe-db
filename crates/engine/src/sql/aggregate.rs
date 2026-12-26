@@ -2004,9 +2004,6 @@ impl Accumulator {
         }
     }
 
-    /// `value` が `None`（`NUMERIC` 列 NULL）の行は無視する（Issue #892・
-    /// D5・D6）。`value` は呼び出し元（[`Self::observe`]）が列の scale と
-    /// 一致することを検証済みの unscaled 値。`SUM`/`AVG` は `i128` の
     /// 値の scale を累積器の scale と揃えてから観測する。評価済みの行は値ごとに scale が
     /// 異なりうる。最初の値の scale で始め、大きい scale が来たら累積値を checked で桁上げする
     /// （あふれは `22003`。桁は落とさない）。
@@ -2063,7 +2060,9 @@ impl Accumulator {
         self.observe_numeric(Some(value))
     }
 
-    /// `checked_add` で累積し、桁あふれ（38 桁超過）の検査は `finish` の
+    /// `value` が `None`（`NUMERIC` 列 NULL）の行は無視する（Issue #892・D5・D6）。`value` は
+    /// 累積器の現在の scale に揃った unscaled 値（[`Self::observe_decimal`]）。`SUM`/`AVG` は
+    /// `i128` の `checked_add` で累積し、桁あふれ（38 桁超過）の検査は `finish` の
     /// 確定時まで遅延させる。`MIN`/`MAX` は同一 scale の unscaled 値を直接
     /// 比較する（scale が同一な限り数値としての大小関係と一致する）。
     fn observe_numeric(&mut self, value: Option<i128>) -> Result<(), SqlSurfaceError> {
