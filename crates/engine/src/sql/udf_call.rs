@@ -6339,7 +6339,7 @@ pub(crate) fn classify_exact_int_literal(raw: &str) -> Option<(i128, NumericKind
 /// 整数モードで葉として許す整数の大きさの上限（2^63）。
 const EXACT_INT_LEAF_MAX: u64 = 1 << 63;
 
-/// `i64::MIN` を作る字面 `0 - 9223372036854775808`（単項マイナスの脱糖形を含む）かどうか。
+/// `i64::MIN` を作る字面 `0 - 9223372036854775808` かどうか。
 /// 値ではなく構文で判定する。
 pub(crate) fn is_int_min_desugar(op: BinOp, lhs: &Expr, rhs: &Expr) -> bool {
     op == BinOp::Sub

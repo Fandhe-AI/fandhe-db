@@ -840,11 +840,12 @@ fn setval_large_integers_never_raise_internal_errors() {
     for form in forms {
         for x in inputs {
             let expr = form.replace("{x}", x);
-            // `IS NOT NULL` は結果の型を問わず、式を評価器まで届ける。
+            // 文字列・JSON の結果は、文字列との比較にすると型検査を通って評価器まで届く。
             for sql in [
                 format!("SELECT setval('w', {expr})"),
                 format!("SELECT setval('w', 5, ({expr}) > 0)"),
-                format!("SELECT setval('w', 5, ({expr}) IS NOT NULL)"),
+                format!("SELECT setval('w', 5, ({expr}) = '0')"),
+                format!("SELECT setval('w', 5, ({expr}) ->> 0 = '0')"),
             ] {
                 match run(&core, "alice", &mut s, &sql) {
                     Ok(_) => {
@@ -863,7 +864,7 @@ fn setval_large_integers_never_raise_internal_errors() {
     assert!(internal.is_empty(), "internal errors: {internal:#?}");
 }
 
-/// 文字列・JSON を作る式は 2^53 超の整数を十進のまま書き、倍精度の変換元へは丸めず拒否する。
+/// json 型の関数は 2^53 超の整数を十進のまま書き、倍精度と混ざる式の整数への変換は丸めず拒否する。
 #[test]
 fn setval_large_integers_in_text_json_and_casts_are_exact_or_rejected() {
     let (_p, _g, core, mut s) = wide_fixture("setval-big-text");
@@ -889,9 +890,18 @@ fn setval_large_integers_in_text_json_and_casts_are_exact_or_rejected() {
         }
     }
     ok(&core, "alice", &mut s, "SELECT setval('w', 50)");
+    // `jsonb_build_*` は 2^53 超を受け付けない。
+    for (next, json) in [
+        (51, "jsonb_build_array(9007199254740993) ->> 0"),
+        (52, "jsonb_build_object('k', 9007199254740993) ->> 'k'"),
+    ] {
+        let sql = format!("SELECT setval('w', 5, ({json}) = '1')");
+        assert_eq!(code(&core, "alice", &mut s, &sql), "0A000", "{sql}");
+        assert_eq!(nv(&core, "alice", &mut s, "w"), next, "{sql}");
+    }
     let sql = "SELECT setval('w', CAST(nullif(9007199254740993, 1.0) AS bigint))";
     assert_eq!(code(&core, "alice", &mut s, sql), "22003", "{sql}");
-    assert_eq!(nv(&core, "alice", &mut s, "w"), 51, "{sql}");
+    assert_eq!(nv(&core, "alice", &mut s, "w"), 53, "{sql}");
 }
 
 #[test]
