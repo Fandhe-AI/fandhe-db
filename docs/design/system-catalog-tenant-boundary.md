@@ -378,7 +378,7 @@ libpq の実測（`scripts/target_session_attrs_compare.sh`。`postgres:17.11` �
 
 - 受理する形: 単一表の走査と検索・集計・JOIN・集合演算・CTE とビュー読みの `SELECT` の外側の条件・射影（CTE の本体と派生表の中は含まない。autocommit・明示 Tx・一時表・セッションを持たない入口・ルーチン本体の文・データ変更 CTE の主クエリ）と、その Describe
 - JOIN の条件（`ON`・`WHERE`）は専用の葉で、`<列> {= < <= > >=} current_schema()`／`(current_schemas(b))[n]`／`ANY|SOME (current_schemas(b))` だけを受理する。`b` は定数に限り、左辺の裸の `true`・`false`・`null` は列名として読まない。添字の `n` は数値リテラルに限る（葉は左辺の表へ押し下げるため、列名を含む式を通すと別の表の列や曖昧な列を黙って解決する）。`ALL` は空配列で NULL でも真になり、外部結合の簡約の前提（葉は NULL で偽）を壊すため受理しない
-- `current_schemas` の引数は真偽の定数（裸の `true`・`false`・`NULL` と `boolean` を付けた定数）だけ。列名や式は、名前が `t`・`f` でも、引用付きの `"true"`・`"false"`・`"null"` でも定数として読まず拒否する（FROM のある文は `0A000`。JOIN の条件の裸の列名は `42601`。FROM の無い形の裸の列名は `42703`。引用付きの語を定数として読まないよう、字句段がこの引数の引用の印を残す）
+- `current_schemas` の引数は真偽の定数（裸の `true`・`false`・`NULL` と `boolean` を付けた定数）だけ。列名や式は、名前が `t`・`f` でも、引用付きの `"true"`・`"false"`・`"null"` でも定数として読まず拒否する（FROM のある文は `0A000`。JOIN の条件の裸の列名は `42601`。FROM の無い形の裸の列名は `42703`。引用付きの語を定数として読まないよう、字句段がこの引数の引用の印を残す。制限: CTE 並びの `,` の後ろや `AS` の無い別名として `current_schemas (\"true\")` と書いた列の並びは、呼び出しと区別できず受理しないことがある）
 - 開く位置は最上位の読み取り文の入口だけ（`core/schema_fn_scope.rs`）。共有の実行本体では開かないため、書き込み・定義・`EXPLAIN`・行ロック句・再帰 CTE・`FROM` の関数呼び出し・`COPY`・`DECLARE ... CURSOR` は閉じたまま（固定文言の `0A000` か既存の SQLSTATE）
 - ビュー・matview の本文は参照時の `SELECT` の中で束縛されるため、本文のトークンに 2 関数の呼び出しがあれば定義の形によらず `0A000` にする
 - 値の解決: 束縛が 2 関数に当たった文だけが `search_path` を解決し、同じ文を 1 回だけやり直す（使わない文には照会が増えない）。`USING PLAN` は LLM 呼び出しを二重にしないため、文のトークンに 2 関数の呼び出しがある文だけが束縛の前に解決する（含まない文は照会しない）。2 関数を使う文は、束縛より前に評価する部分クエリを 2 回評価しうる
@@ -402,6 +402,7 @@ libpq の実測（`scripts/target_session_attrs_compare.sh`。`postgres:17.11` �
 | `current_schemas` の引数が列参照・式 | 行ごとに評価（無い列は `42703`） | `0A000` |
 | `current_schemas('t')`（型を付けない文字列） | 受理 | `42883` |
 | `current_schemas($1)` | 受理 | `42601` |
+| 採番項目の式の中の 2 関数（`nextval(..) \|\| current_schema()`、採番を持つ `CASE` の条件） | 受理 | `0A000`（採番は進まない） |
 | JOIN の条件の `COLLATE pg_catalog.default` | 受理 | `42601` |
 | JOIN の条件の左辺が裸の `true`・`false`・`null` | キーワード | `42601` |
 | `OPERATOR(pg_catalog.=) ANY (...)` | 受理 | `0A000`（`OPERATOR()` は正規表現の演算子だけ。#4527） |

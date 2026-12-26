@@ -832,9 +832,86 @@ fn quoted_words_after_a_same_named_relation_stay_identifiers() {
         "INSERT INTO r.current_schemas (\"true\") VALUES (1)",
         "SELECT \"true\" FROM r.current_schemas",
         "CREATE INDEX cs_i ON r.current_schemas (\"true\")",
-        "CREATE TABLE r.child (id BIGINT PRIMARY KEY, p BIGINT REFERENCES r.current_schemas (\"true\"))",
+        "DROP TABLE current_schemas",
+        "CREATE VIEW current_schemas (\"true\") AS SELECT id FROM n",
+        "WITH current_schemas (\"true\") AS (SELECT id FROM n) SELECT \"true\" FROM current_schemas",
     ] {
         let r = core.execute_sql_in_session(&ctx("alice"), &mut s, sql);
         assert!(r.is_ok(), "{sql}: {r:?}");
     }
+}
+
+/// 採番項目の式に 2 関数を書いた形は固定文言で閉じ、採番は進まない。
+// tracked: #4530
+#[test]
+fn schema_functions_inside_sequence_items_stay_closed() {
+    let (core, _g) = world("sql4530-seqitem", false);
+    let mut s = session_for("alice");
+    run(&core, &mut s, "CREATE SEQUENCE public.sq");
+    for sql in [
+        "SELECT nextval('sq') || current_schema() FROM public.n WHERE id = 1",
+        "SELECT CASE WHEN ns = current_schema() THEN nextval('sq') END FROM public.n",
+    ] {
+        assert_eq!(run(&core, &mut s, sql), FIXED, "{sql}");
+        let mut t = core.new_session_transaction();
+        tx_ok(&core, &mut s, &mut t, "BEGIN");
+        assert_eq!(
+            verdict(&tx_as(&core, "alice", &mut s, &mut t, sql)),
+            FIXED,
+            "{sql}"
+        );
+        tx_ok(&core, &mut s, &mut t, "ROLLBACK");
+    }
+    assert_eq!(
+        run(&core, &mut s, "SELECT nextval('sq')"),
+        "rows [[SignedInteger(1)]]"
+    );
+}
+
+/// `DISTINCT ON` の形も同じ境界に従う。定義は閉じ、最上位は受理し、CTE の本体・派生表・LATERAL の内側は閉じる。
+// tracked: #4530
+// intentional: docs/design/system-catalog-tenant-boundary.md
+#[test]
+fn distinct_on_forms_keep_the_same_boundaries() {
+    let (core, _g) = world("sql4530-distinct-on", false);
+    let mut s = session_for("alice");
+    run(&core, &mut s, "SET search_path TO s0, public");
+    let inner = "SELECT DISTINCT ON (ns) id FROM n WHERE ns = current_schema() ORDER BY ns";
+    for sql in [
+        format!("CREATE VIEW v AS {inner}"),
+        format!("CREATE MATERIALIZED VIEW v AS {inner}"),
+        format!("CREATE VIEW v AS WITH c AS ({inner}) SELECT id FROM c"),
+    ] {
+        assert_eq!(run(&core, &mut s, &sql), FIXED, "{sql}");
+    }
+    for sql in [
+        inner.to_string(),
+        "WITH c AS (SELECT id, ns FROM n) SELECT DISTINCT ON (ns) id FROM c \
+         WHERE ns = current_schema() ORDER BY ns"
+            .to_string(),
+    ] {
+        assert_eq!(run(&core, &mut s, &sql), ids(&[2]), "{sql}");
+    }
+    for sql in [
+        format!("WITH c AS ({inner}) SELECT id FROM c"),
+        format!("SELECT id FROM ({inner}) x"),
+        "SELECT a.id FROM n a JOIN LATERAL (SELECT DISTINCT ON (ns) id FROM m \
+         WHERE m.id = a.id AND ns = current_schema() ORDER BY ns) b ON true"
+            .to_string(),
+    ] {
+        let r = run(&core, &mut s, &sql);
+        assert!(r.starts_with("42601|"), "{sql}: {r}");
+    }
+}
+
+/// `RESET search_path` の後は、表を読む文の値も既定の並びに追随する。
+#[test]
+fn values_follow_reset_search_path() {
+    let (core, _g) = world("sql4530-reset", false);
+    let mut s = session_for("alice");
+    let sql = "SELECT current_schema() FROM public.n WHERE id = 1";
+    run(&core, &mut s, "SET search_path TO s0, public");
+    assert_eq!(run(&core, &mut s, sql), cells(&[&text("s0")]));
+    run(&core, &mut s, "RESET search_path");
+    assert_eq!(run(&core, &mut s, sql), cells(&[&text("public")]));
 }

@@ -446,7 +446,7 @@ fn is_current_schemas_argument(tokens: &[Token], i: usize) -> bool {
             Some(Token::Ident(w) | Token::QualifiedIdent { name: w, .. }) => {
                 let names_relation = matches!(
                     k.checked_sub(1).and_then(|p| tokens.get(p)),
-                    Some(Token::Ident(prev)) if ["INTO", "COPY", "TABLE", "REFERENCES", "ON"]
+                    Some(Token::Ident(prev)) if ["INTO", "COPY", "TABLE", "REFERENCES", "ON", "VIEW", "EXISTS", "WITH", "RECURSIVE", "AS"]
                         .iter()
                         .any(|r| prev.eq_ignore_ascii_case(r))
                 );
