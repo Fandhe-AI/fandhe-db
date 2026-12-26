@@ -886,6 +886,42 @@ fn sequence_items_accept_schema_functions() {
     }
 }
 
+/// 採番項目の中でも `current_schemas` の引数は定数だけ。列参照は行の値へ置き換わる前に拒否し、採番は進まない。
+// intentional: docs/design/system-catalog-tenant-boundary.md
+#[test]
+fn sequence_items_reject_column_arguments() {
+    let (core, _g) = keyword_probes();
+    let mut s = session_for("alice");
+    run(&core, &mut s, "CREATE SEQUENCE public.sq");
+    auto(
+        &core,
+        "alice",
+        "CREATE TABLE e (id BIGINT PRIMARY KEY, t BOOLEAN)",
+    );
+    for sql in [
+        "SELECT nextval('sq') || (current_schemas(t))[1] FROM public.k",
+        "SELECT nextval('sq') || (current_schemas(f))[1] FROM public.k",
+        "SELECT nextval('sq') || (current_schemas(t::boolean))[1] FROM public.k",
+        "SELECT nextval('sq') || (current_schemas(CAST(ns AS boolean)))[1] FROM public.k",
+        "SELECT nextval('sq'), current_schemas(t) FROM public.k",
+        "SELECT currval('sq') || (current_schemas(t))[1] FROM public.k",
+        "SELECT nextval('sq') || (current_schemas(t))[1] FROM public.e",
+    ] {
+        let [simple, extended] = both_entries(&core, &mut s, sql);
+        for r in [run(&core, &mut s, sql), simple, extended] {
+            assert_eq!(r, FIXED, "{sql}");
+        }
+    }
+    assert_eq!(
+        run(
+            &core,
+            &mut s,
+            "SELECT nextval('sq') || (current_schemas(false))[1] FROM public.k"
+        ),
+        cells(&[&text("1public")])
+    );
+}
+
 /// 外側の条件・射影に書いた形は、CTE・ビュー読み・ルーチン本体の中でも受理する。
 #[test]
 fn ctes_views_and_routine_bodies() {
