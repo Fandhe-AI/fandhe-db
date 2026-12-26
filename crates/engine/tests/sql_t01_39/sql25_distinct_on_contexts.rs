@@ -589,6 +589,7 @@ fn join_distinct_on_is_deterministic_without_full_order() {
 }
 
 /// FROM なしの文: 0 行か 1 行で、重複排除は恒等。
+// intentional: docs/design/select-distinct-on.md
 #[test]
 fn from_less_distinct_on_returns_the_single_row() {
     let (core, _g) = build("sql25-don-ctx-fromless", &ROWS, None);
@@ -2012,7 +2013,7 @@ fn join_group_by_distinct_on_cap_and_rejections() {
     for (sql, code) in [
         (format!("{good} ORDER BY n"), Some("42P10")),
         (
-            format!("SELECT DISTINCT ON (a.grp) count(*) FROM dv a JOIN dw b ON a.id = b.id"),
+            "SELECT DISTINCT ON (a.grp) count(*) FROM dv a JOIN dw b ON a.id = b.id".to_string(),
             Some("0A000"),
         ),
         (format!("EXPLAIN {good}"), Some("0A000")),
@@ -2033,6 +2034,9 @@ fn join_group_by_distinct_on_cap_and_rejections() {
 }
 
 /// FROM なしの `ORDER BY` と式キー。期待値は PostgreSQL 17 と同じ。
+// キー内の関数呼び出し・連番は未対応。ほかは PG と同じ拒否。
+// tracked: #4586
+// intentional: docs/design/select-distinct-on.md
 #[test]
 fn from_less_distinct_on_order_by_and_expression_keys() {
     let (core, _g) = build("sql25-don-ctx-fromless-keys", &ROWS, None);
@@ -2112,6 +2116,7 @@ fn with_main_distinct_on_expression_ordinal_and_error_order() {
     });
     let ctx = ctx_for("tenant-a", true);
     exec_ddl(&core, &ctx, "CREATE VIEW vg AS SELECT grp FROM dv");
+    exec_ddl(&core, &ctx, "CREATE VIEW vg2 AS SELECT grp, id FROM dv");
     for sql in [
         "WITH c AS (SELECT grp FROM dv) SELECT DISTINCT ON (nope) grp FROM c ORDER BY grp",
         "WITH c AS (SELECT grp FROM dv) SELECT DISTINCT ON (owner) grp FROM c ORDER BY grp",
@@ -2121,6 +2126,18 @@ fn with_main_distinct_on_expression_ordinal_and_error_order() {
          SELECT DISTINCT ON (owner) grp FROM r ORDER BY grp",
     ] {
         assert_eq!(err_of(&core, &ctx, sql).0, "42703", "{sql}");
+    }
+    // 公開列（疑似列 `id`・`SELECT *` の本文を含む）は未知扱いせず `42P10` のまま。
+    for sql in [
+        "WITH c AS (SELECT grp, id FROM dv) SELECT DISTINCT ON (id) grp FROM c ORDER BY grp",
+        "WITH c AS (SELECT * FROM dv) SELECT DISTINCT ON (id) grp FROM c ORDER BY grp",
+        "WITH c AS (SELECT * FROM dv ORDER BY grp LIMIT 3) SELECT DISTINCT ON (id) grp FROM c ORDER BY grp",
+        "WITH c AS (SELECT grp FROM dv) SELECT DISTINCT ON (id) grp FROM dv ORDER BY grp",
+        "WITH c AS (SELECT grp FROM dv) SELECT DISTINCT ON (id) grp FROM vg2 ORDER BY grp",
+        "WITH RECURSIVE r AS (SELECT grp, id FROM dv UNION ALL SELECT grp, id FROM r WHERE id < 0) \
+         SELECT DISTINCT ON (id) grp FROM r ORDER BY grp",
+    ] {
+        assert_eq!(err_of(&core, &ctx, sql).0, "42P10", "{sql}");
     }
 }
 
