@@ -1482,10 +1482,8 @@ impl<'a> CellWindowEvaluator<'a> {
         column_types: &[Option<ColumnType>],
     ) -> Result<Self, SqlSurfaceError> {
         for item in items {
-            // バッファ済みビュー経路のセル→スカラー変換（`cell_scalar`）が写せない型（TIME／
-            // TIMESTAMPTZ／INTERVAL 等）の列を値・既定値に取る LAG／LEAD は、内部エラーでなく
-            // 固定 `0A000` で拒否する（fail-closed。データ有無に依らない）。判定は `cell_scalar` と
-            // 同じ集合を持つ `cell_scalar_supports` に一本化し、乖離を防ぐ。
+            // `cell_scalar_supports` の対象外の型（TIME／TIMESTAMPTZ／INTERVAL 等）の列を値・既定値に
+            // 取る LAG／LEAD は、固定 `0A000` で拒否する（fail-closed。データ有無に依らない）。
             if let Some(args) = &item.offset_args {
                 let value_ty = match &args.value {
                     BoundWindowValue::Column { ty, .. } => Some(ty),

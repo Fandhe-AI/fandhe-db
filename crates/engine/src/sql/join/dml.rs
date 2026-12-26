@@ -1059,8 +1059,8 @@ pub(super) fn copy_cell_to_value(cell: Cell, ty: &ColumnType) -> Result<Value, S
 }
 
 /// 結合 `UPDATE ... FROM` の SET 式が参照する source 列のセルを、借用形（[`ScalarRef`]）へ写像する。
-/// [`cell_scalar`] が扱わない `TIME`／`TIMESTAMPTZ`／`INTERVAL`／`CHAR(n)`／配列を加える
-/// （`bind_set_expr` が受理する列型と一致させる。対象表側は行 codec の走査結果をそのまま使う）。
+/// [`cell_scalar`] が扱わない配列を加える（`bind_set_expr` が受理する列型と一致させる。
+/// 対象表側は行 codec の走査結果をそのまま使う）。
 /// 配列は呼び出し側が `write_array_elements_payload` で作った `array_payload` を借用する。
 /// 想定外の型・セルの組は `cell_scalar` と同じく `Internal`（fail-closed）。
 pub(crate) fn source_scalar<'a>(
@@ -1070,16 +1070,10 @@ pub(crate) fn source_scalar<'a>(
 ) -> Result<Option<ScalarRef<'a>>, SqlSurfaceError> {
     Ok(match (ty, cell) {
         (_, Cell::Null) => None,
-        (ColumnType::Time, Cell::Time(t)) => Some(ScalarRef::Time(*t)),
-        (ColumnType::TimestampTz, Cell::TimestampTz(t)) => Some(ScalarRef::TimestampTz(*t)),
-        (ColumnType::Interval, Cell::Interval(i)) => Some(ScalarRef::Interval(*i)),
-        (ColumnType::Bpchar(_), Cell::Text(s)) => Some(ScalarRef::Text(s)),
         // 畳み込み source の疑似列 `id`（Issue #3294）は射影結果で符号なしの `Cell::Integer` のまま運ばれ、
         // 結合キー専用に走査列へ載る。SET 右辺は疑似列 `id` を拒否するため式から読まれることはなく、
         // ビューの位置合わせのためだけに写す。`i64` に収まらない値は NULL 扱い（読まれないため安全）。
         (ColumnType::BigInt, Cell::Integer(v)) => i64::try_from(*v).ok().map(ScalarRef::BigInt),
-        // JSONB は JSON と値表現を共有するため、既存の式評価と同じ Json 借用形へ写す。
-        (ColumnType::Jsonb, Cell::Json(s)) => Some(ScalarRef::Json(s)),
         (ColumnType::Array(_), Cell::Array(a)) => {
             let payload = array_payload.ok_or_else(|| internal("source array payload missing"))?;
             let count = u32::try_from(a.len())

@@ -831,9 +831,8 @@ fn build_residual(
                 c.ty
             };
             if let (Some(idx), Some(ty)) = (c.schema_idx, ty) {
-                // 評価は `cell_scalar` と `source_scalar` の和集合（TIME・TIMESTAMPTZ・INTERVAL・JSONB を
-                // 加える。単一表の述語と同じ受理集合）を通るため、写像できない型（配列・BIT 等）は
-                // 実行時の XX000 にせず束縛段階で 0A000 にする。
+                // 受理集合は単一表の述語と同じ（ゲートに TIME・TIMESTAMPTZ・INTERVAL・JSONB を加える）。
+                // それ以外の型は束縛段階で 0A000 にする。
                 if !super::values::cell_scalar_supports(&ty)
                     && !matches!(
                         ty,
