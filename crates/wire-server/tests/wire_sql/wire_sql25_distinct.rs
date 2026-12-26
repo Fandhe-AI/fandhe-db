@@ -712,8 +712,12 @@ fn distinct_on_describe_hides_keys_and_rejects_like_execute() {
              GROUP BY a.lang",
             "42803",
         ),
-        ("SELECT DISTINCT ON (1 + $1) 1", ""),
-        ("SELECT DISTINCT ON (1) 1 ORDER BY 1, $1", ""),
+        ("SELECT DISTINCT ON (1 + $1) 1", "42601"),
+        ("SELECT DISTINCT ON (1) 1 ORDER BY 1, $1", "42601"),
+        (
+            "SELECT DISTINCT ON (1 + 1) set_config('application_name', 'x', false)",
+            "0A000",
+        ),
     ] {
         send_length_prefixed_message(&mut stream, b'P', &parse_body("", sql, 0));
         send_length_prefixed_message(&mut stream, b'D', b"S\0");
@@ -729,10 +733,7 @@ fn distinct_on_describe_hides_keys_and_rejects_like_execute() {
             }
         }
         let error = error.unwrap_or_else(|| panic!("{sql}: expected an error"));
-        eprintln!("PROBE {sql} :: {}", error.replace('\0', " "));
         assert!(!error.contains("CXX000"), "{sql}: {error}");
-        if !code.is_empty() {
-            assert!(error.contains(&format!("C{code}")), "{sql}: {error}");
-        }
+        assert!(error.contains(&format!("C{code}")), "{sql}: {error}");
     }
 }
