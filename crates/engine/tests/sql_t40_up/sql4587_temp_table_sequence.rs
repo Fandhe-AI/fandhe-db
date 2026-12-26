@@ -584,9 +584,21 @@ fn constant_null_concat_does_not_consume() {
     // 配列の `||` は非 STRICT。受理するようになったら省略の条件を見直す。
     for (q, want) in [
         ("SELECT NULL::integer[] || nextval('sq')", "0A000"),
+        ("SELECT NULL::integer[] || nextval('sq')::integer", "0A000"),
+        (
+            "SELECT NULL::integer[] || nextval('sq')::integer FROM tt",
+            "0A000",
+        ),
         ("SELECT NULL::text || ARRAY[nextval('sq')]", "42883"),
+        ("SELECT NULL::text || ARRAY[nextval('sq')::text]", "0A000"),
+        (
+            "SELECT NULL::text || ARRAY[nextval('sq')::text] FROM tt",
+            "0A000",
+        ),
         ("SELECT NULL || ARRAY[nextval('sq')] FROM tt", "0A000"),
         // 型なしの `NULL` の `||` は `FROM` の有無にかかわらず受理しない（設計記録の「既知の差」）。
+        ("SELECT NULL || nextval('sq')", "42703"),
+        ("SELECT nextval('sq') || NULL", "42703"),
         ("SELECT NULL || nextval('sq') FROM tt", "0A000"),
     ] {
         assert_eq!(code(auto(&core, &mut s, q)), want, "{q}");
@@ -594,7 +606,7 @@ fn constant_null_concat_does_not_consume() {
     assert_eq!(next(&core, &mut s, "sq"), 2);
 }
 
-/// 投影の式の `$n` は Parse で拒否する。Bind した `NULL` が採番の省略へ届く経路は無い。
+/// 採番を含む投影の式と、`FROM` なしの `WHERE` の `$n` は、下の形では Parse で拒否する。
 #[test]
 fn projection_parameter_is_rejected_before_binding() {
     let (core, _g, s) = setup("sql4587_temp_null_param");
@@ -602,6 +614,8 @@ fn projection_parameter_is_rejected_before_binding() {
         "SELECT $1::int + nextval('sq')",
         "SELECT $1::int + nextval('sq') FROM tt",
         "SELECT 1 WHERE $1::int = nextval('sq')",
+        "SELECT 1 WHERE $1 = nextval('sq')",
+        "SELECT 1 WHERE nextval('sq') = $1",
     ] {
         let err = core
             .parse_sql_prepared_with_declared_in_session(&s, q, &[])
