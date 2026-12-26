@@ -15,11 +15,14 @@ use crate::sql::allowlist::{
 };
 use crate::sql::cast::{self, CastType};
 use crate::sql::cell_sort::{order_val, sort_rows, OrderClass, OrderKeyPlan};
+use crate::sql::const_select::expr_any;
 use crate::sql::exec::{Cell, ColumnMeta, QueryResult, ResultRow};
 use crate::sql::join::values::{cmp_class, compare_order, CmpClass};
 use crate::sql::order_value::NullPlacement;
 use crate::sql::routine_fold::{elide_constant_null_calls, literal_of, FoldMode, Folder, Position};
-use crate::sql::udf_call::{Expr, UdfRegistry};
+use crate::sql::udf_call::{
+    is_non_constant_schema_fn_call, schema_fn_unsupported, Expr, UdfRegistry,
+};
 
 /// 分割の結果。
 pub(crate) struct SequenceScanPlan {
@@ -366,7 +369,8 @@ pub(crate) fn unsupported() -> SqlSurfaceError {
 
 /// 採番項目を抜き取って走査と定数式に分ける。
 /// - 前提: [`scan_calls_sequence`] が真
-/// - エラー: 非対応の併用・集計などの定数化できない項目・ルーチンを含む項目は `0A000`（採番前）
+/// - エラー: 非対応の併用・集計などの定数化できない項目・ルーチンを含む項目・`current_schemas` の
+///   引数が定数でない項目は `0A000`（採番前）
 pub(crate) fn split(
     v: &ValidatedScan,
     registry: &UdfRegistry,
@@ -384,6 +388,10 @@ pub(crate) fn split(
             SelectItem::Expr { expr, alias } if detect(expr, registry).0 => {
                 if detect(expr, registry).1 {
                     return Err(unsupported());
+                }
+                // 列参照は行ごとに定数へ置き換わるため、束縛器の定数限定は置き換え前に確かめる。
+                if expr_any(expr, &is_non_constant_schema_fn_call) {
+                    return Err(schema_fn_unsupported());
                 }
                 let constant = substitute(expr, registry, &mut |n| {
                     if !hidden.iter().any(|h| h == n) {

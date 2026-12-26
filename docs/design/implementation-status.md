@@ -4740,7 +4740,8 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - **挙動の変更**: 表を読む `SELECT` で受理する。受理しない文脈の文言を変え、ビュー本文の 2 関数は `0A000` にする。`current_schemas` の引数の列参照（`t`・`f`・引用付きの `"true"` 等）は定数として読まず `0A000` にする。`USING PLAN` は 2 関数を含む文だけが `search_path` を照会する。
 - 変更（上記以外）: `sql/lexer.rs`（`current_schemas` の引数の引用の印）。
 - テスト: `sql_t40_up/sql4530_schema_fn_from.rs`・`wire_sql/wire_schema_fn_from.rs`。PG17 照合: `scripts/pg17_compare/schema_fn_from/`。
-- 対象外: 書き込み文・CTAS・`EXPLAIN`・`COPY` での使用、JOIN の選択リストの式・`ALL`、裸の `current_schema`、列・式・`$n` の引数ほか（一覧は下の記録先。#4530）。
+- 追加分: `EXPLAIN`・`COPY ... TO`・`DECLARE`・`INSERT ... SELECT`・CTAS・採番項目の内側と、値が左の JOIN の条件。変更は `core/{schema_fn_scope,ctas_exec,insert_select_exec,insert_explain_exec,explain_verbose_exec,temp_route,routine_call,txn_ctas,txn_ddl}.rs`・`core.rs`・`sql/allowlist.rs`。SCHEMA の DDL を積んだ Tx の CTAS は、内側が 2 関数を含めば FROM の有無によらず閉じる。
+- 対象外: `INSERT ... VALUES`・`UPDATE`・`DELETE`・`RETURNING`・定義の文脈、CTE の本体・派生表の中、JOIN の選択リストの式・`ALL`、裸の `current_schema`、列・式・`$n` の引数ほか（一覧は下の記録先。#4530）。
 - 記録先: `system-catalog-tenant-boundary.md`「P6 の実装（#4530）」。
 
 ## Issue #4598: 評価済みの行の集計が XX000 になる不具合（SQL-62・RLS-10 ポインタ）

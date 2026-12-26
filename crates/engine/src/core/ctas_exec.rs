@@ -53,10 +53,13 @@ impl EngineCore {
     ) -> Result<Vec<ColumnDef>, SqlSurfaceError> {
         // `writer` が `Some`（DDL を積んだ Tx）なら、列の導出は確定済みカタログではなく共有 write txn を読む
         // （結線済みの形だけを受け付け、ほかは `0A000`。世代キャッシュには触れない）。
+        let query = ParsedSql::Statement(statement.clone());
+        // 列の型の公告だけに使う（値は引かない）。
+        let _schema_fn = super::schema_fn_scope::describe_schema_fn_scope(&query);
         let metas = self
             .describe_parsed_in_session_src(
                 session,
-                &ParsedSql::Statement(statement.clone()),
+                &query,
                 &crate::sql::parser::LiteralSkip::NONE,
                 &[],
                 &self.result_limits,
@@ -450,7 +453,10 @@ impl EngineCore {
                 _ => self.execute_validated_in_session(ctx, session, query)?,
             }
         } else {
-            self.execute_read_statement_with_limits(ctx, session, query, write_txn, limits)?
+            // `current_schema` 系でやり直すのは内側の読み取りだけ（台帳・行の投入は包まない）。
+            self.run_with_schema_fn(ctx, session, Some(write_txn), &query, |s| {
+                self.execute_read_statement_with_limits(ctx, s, query.clone(), write_txn, limits)
+            })?
         };
         let SqlOutcome::Query(QueryResult { columns, rows }) = outcome else {
             return Err(SqlSurfaceError::Internal {

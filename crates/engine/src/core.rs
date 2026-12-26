@@ -10811,10 +10811,13 @@ impl EngineCore {
             .and_then(|n| usize::try_from(n).ok())
             .map(crate::result_limits::ResultLimits::new);
         let limits = implicit_limits.as_ref().unwrap_or(limits);
-        let source = self
-            .describe_parsed_in_session_src(
+        let source = {
+            let query = ParsedSql::Statement((*stmt.query).clone());
+            // 内側の列の導出の間だけ開く（`ON CONFLICT`・`RETURNING` の束縛へは漏らさない）。
+            let _schema_fn = schema_fn_scope::describe_schema_fn_scope(&query);
+            self.describe_parsed_in_session_src(
                 session,
-                &ParsedSql::Statement((*stmt.query).clone()),
+                &query,
                 skip,
                 &[],
                 limits,
@@ -10822,9 +10825,10 @@ impl EngineCore {
                 None,
                 writer,
             )?
-            .ok_or_else(|| crate::sql::allowlist::SqlSurfaceError::Internal {
-                detail: "internal error".to_string(),
-            })?;
+        }
+        .ok_or_else(|| crate::sql::allowlist::SqlSurfaceError::Internal {
+            detail: "internal error".to_string(),
+        })?;
         // `writer` が無くても、DDL 済みの Tx の重ね見の区間（拡張クエリの Describe。Issue #3551）は挿入先スキーマを
         // write txn 上のスキーマで見る（内側 SELECT の列導出と同じ読み取り源。確定済みカタログの古い表・列で束縛しない）。
         // 重ね見が無ければ従来どおり確定済みカタログ（`describe_schema_overlaid` が `read_txn_with_schema` へ戻る）。
@@ -12613,9 +12617,8 @@ impl EngineCore {
                 crate::sql::explain_json::outcome_to_json(self.scrub_outcome(ctx, outcome))
             }
             // Issue #2054: 静的な計画に続けて内側の SELECT を実行し、実測値を併記する（結果の行は返さない）。
-            ParsedSql::ExplainAnalyze(ea) => self.run_explain_analyze(session, ea, |s, stmt| {
-                self.execute_validated_in_session(ctx, s, stmt)
-            }),
+            ParsedSql::ExplainAnalyze(ea) => self
+                .run_explain_analyze(session, ea, |s, stmt| self.execute_top_read(ctx, s, &stmt)),
             // Issue #2060: 中身を通常どおり計画し、根の段へ追加情報を足す（実行しない）。
             ParsedSql::ExplainVerbose(inner) => {
                 self.run_explain_verbose(session, inner, None, |s, p| {
@@ -14502,7 +14505,10 @@ impl EngineCore {
             // Issue #2054: 普通の SELECT と同じ読み取り源（BEGIN 時点のスナップショット・自トランザクションの
             // 未 commit の変更）で計画と実行を行う。
             ParsedSql::ExplainAnalyze(ea) => self.run_explain_analyze(session, ea, |s, stmt| {
-                self.read_only_in_active_txn(ctx, s, &*txn, stmt)
+                let writer = Self::schema_fn_writer(txn)?;
+                self.run_with_schema_fn(ctx, s, writer, &stmt, |s| {
+                    self.read_only_in_active_txn(ctx, s, &*txn, stmt.clone())
+                })
             }),
             // Issue #2060: 計画段は中身と同じ経路（書き込み・writer を要求しない）で作る。
             ParsedSql::ExplainVerbose(inner) => {
@@ -14512,7 +14518,10 @@ impl EngineCore {
                         self.run_explain_dml(ctx, s, explain, ddl_writer)
                     }
                     ParsedSql::Statement(stmt) => {
-                        self.read_only_in_active_txn(ctx, s, &*txn, stmt.clone())
+                        let writer = Self::schema_fn_writer(txn)?;
+                        self.run_with_schema_fn(ctx, s, writer, stmt, |s| {
+                            self.read_only_in_active_txn(ctx, s, &*txn, stmt.clone())
+                        })
                     }
                     _ => Err(SqlSurfaceError::Internal {
                         detail: "internal error".to_string(),
@@ -15021,6 +15030,12 @@ impl EngineCore {
         // 既存カーソルの保持量を差し引いた残容量を内側 SELECT の生成予算にする。
         let remaining_bytes = txn.cursor_remaining_bytes()?;
         // 読み取り源は [`SessionTransaction::read_source`] の三分岐（SQL-19・SQL-31・Issue #2403）。
+        // `current_schema` 系の値は文の読み取り元が共有 write txn ならそこから引く（宣言時に確定する）。
+        let schema_writer = if outside_txn {
+            None
+        } else {
+            Self::schema_fn_writer(txn)?
+        };
         let (outcome, premise) = match source_of(txn, outside_txn)? {
             TxnReadSource::BeginSnapshot(snap) => self.declare_cursor_source(
                 ctx,
@@ -15031,6 +15046,7 @@ impl EngineCore {
                 remaining_bytes,
                 hold,
                 snap,
+                schema_writer,
             )?,
             TxnReadSource::Writer(write_txn) => {
                 // 宣言時の SCHEMA・ACL の存在確認を、この 1 回の宣言の間だけ共有する（Issue #3706。間に書き込みは無い）。
@@ -15047,6 +15063,7 @@ impl EngineCore {
                         write_txn,
                         &table_existence,
                     ),
+                    schema_writer,
                 )?
             }
             TxnReadSource::Committed => {
@@ -15065,6 +15082,7 @@ impl EngineCore {
                     remaining_bytes,
                     hold,
                     read_txn,
+                    schema_writer,
                 )?
             }
         };
@@ -15094,6 +15112,7 @@ impl EngineCore {
         remaining_bytes: usize,
         hold: bool,
         src: &R,
+        schema_writer: Option<&redb::WriteTransaction>,
     ) -> Result<
         (
             crate::sql::SqlOutcome,
@@ -15101,9 +15120,11 @@ impl EngineCore {
         ),
         crate::sql::allowlist::SqlSurfaceError,
     > {
+        // やり直すのは内側の読み取りだけ（記録と登録は包まない）。
         if !hold {
-            let outcome =
-                self.execute_cursor_inner_query(ctx, session, inner, remaining_bytes, src)?;
+            let outcome = self.run_with_schema_fn(ctx, session, schema_writer, inner, |s| {
+                self.execute_cursor_inner_query(ctx, s, inner, remaining_bytes, src)
+            })?;
             return Ok((outcome, None));
         }
         let record = crate::sql::privilege_gate::read::require_read_privileges_declared_in_txn(
@@ -15126,7 +15147,9 @@ impl EngineCore {
         )?;
         #[cfg(test)]
         declare_stage_hook::fire(declare_stage_hook::DeclareStage::PremiseCaptured);
-        let outcome = self.execute_cursor_inner_query(ctx, session, inner, rows_budget, src)?;
+        let outcome = self.run_with_schema_fn(ctx, session, schema_writer, inner, |s| {
+            self.execute_cursor_inner_query(ctx, s, inner, rows_budget, src)
+        })?;
         Ok((outcome, Some(premise)))
     }
 
@@ -22518,7 +22541,9 @@ impl EngineCore {
             }
             crate::sql::allowlist::CopyStatement::To(v) => {
                 let (read_txn, schema) = self.read_txn_with_schema(v.inner.table_name())?;
-                let result = self.run_copy_to_scan(&read_txn, ctx, session, &schema, &v)?;
+                let result = self.run_copy_to_with_schema_fn(ctx, session, None, || {
+                    self.run_copy_to_scan(&read_txn, ctx, session, &schema, &v)
+                })?;
                 Ok(CopyPlan::To(v.format, result, v.options))
             }
         }
@@ -22887,7 +22912,10 @@ impl EngineCore {
             match txn.read_source()? {
                 crate::sql::transaction::TxnReadSource::BeginSnapshot(snap) => {
                     let schema = table_schema_in(snap, v.inner.table_name())?;
-                    let result = self.run_copy_to_scan(snap, ctx, session, &schema, v)?;
+                    let writer = Self::schema_fn_writer(txn)?;
+                    let result = self.run_copy_to_with_schema_fn(ctx, session, writer, || {
+                        self.run_copy_to_scan(snap, ctx, session, &schema, v)
+                    })?;
                     return Ok(CopyStep::Plan(CopyPlan::To(
                         v.format,
                         result,
@@ -22896,7 +22924,10 @@ impl EngineCore {
                 }
                 crate::sql::transaction::TxnReadSource::Writer(write_txn) => {
                     let schema = table_schema_in(write_txn, v.inner.table_name())?;
-                    let result = self.run_copy_to_scan(write_txn, ctx, session, &schema, v)?;
+                    let writer = Self::schema_fn_writer(txn)?;
+                    let result = self.run_copy_to_with_schema_fn(ctx, session, writer, || {
+                        self.run_copy_to_scan(write_txn, ctx, session, &schema, v)
+                    })?;
                     return Ok(CopyStep::Plan(CopyPlan::To(
                         v.format,
                         result,

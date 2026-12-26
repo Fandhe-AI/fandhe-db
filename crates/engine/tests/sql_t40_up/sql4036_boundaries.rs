@@ -108,6 +108,8 @@ fn forms_that_stay_closed_are_rejected_with_the_fixed_message() {
         // `current_schema()` 系は確定済みカタログの古い答えを返さないよう拒否する（意図的な拒否）。
         "CREATE TABLE dst AS SELECT current_schema() AS c",
         "CREATE TABLE dst AS SELECT current_schemas(false)::text AS c",
+        "CREATE TABLE dst AS SELECT current_schema() AS c FROM t",
+        "CREATE TABLE dst AS SELECT id FROM t WHERE body = current_schema()",
         // 一時表の CTAS。
         "CREATE TEMP TABLE tmpd AS SELECT id FROM t",
     ] {

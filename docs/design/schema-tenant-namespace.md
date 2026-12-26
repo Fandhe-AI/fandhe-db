@@ -469,7 +469,7 @@ TABLE-27 (3) のポインタ。セッション変数 `search_path` を engine �
 `current_schema()`・`current_schemas()`（TABLE-27 (7)）を psql／ドライバ互換の応答として返す。
 システムカタログ（`pg_namespace` 等）は D9 のとおり対象外のまま。
 
-- **受理範囲**: FROM なし SELECT（`ConstSelect`）の式と、#4530 以降は表を読む `SELECT`（範囲は [system-catalog-tenant-boundary.md](system-catalog-tenant-boundary.md)「P6 の実装（#4530）」）。`current_schema()`・裸の `current_schema`
+- **受理範囲**: FROM なし SELECT（`ConstSelect`）の式と、#4530 以降は表を読む `SELECT` とその内側の読み取り（範囲は [system-catalog-tenant-boundary.md](system-catalog-tenant-boundary.md)「P6 の実装（#4530）」）。`current_schema()`・裸の `current_schema`
   （ASCII 大小無視。Rails 形。text 型のため投影・`WHERE`・`CASE`・`COALESCE` 等の式位置で使える）・
   `current_schemas(true|false|NULL)`（配列型のため、既存の配列値の規約どおり投影と `CAST` の被演算子だけ。
   `CASE`／`COALESCE` 等へ流すと `0A000`）。

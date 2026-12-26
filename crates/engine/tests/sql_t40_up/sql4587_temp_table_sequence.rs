@@ -146,6 +146,143 @@ fn values_order_and_consumption_match_pg17() {
     }
 }
 
+/// 一時表の走査の採番項目と残りの項目の `current_schema` 系は、永続側の SCHEMA で解決し、
+/// 内側の読み取りをやり直しても採番は行の数だけ進む（値は PostgreSQL 17.11 の実測）。
+#[test]
+fn schema_functions_resolve_on_the_permanent_side_without_consuming_twice() {
+    let (core, _g, mut s) = setup("sql4587_temp_schema_fn");
+    // `s1` は永続側にだけある。一時コアで解決すると値が変わる。
+    run(&core, &mut s, "CREATE SCHEMA s1");
+    run(&core, &mut s, "SET search_path TO s1, public");
+    let texts = |out: Result<SqlOutcome, SqlSurfaceError>| -> Vec<String> {
+        let SqlOutcome::Query(q) = out.unwrap_or_else(|e| panic!("{e:?}")) else {
+            panic!("expected a query result");
+        };
+        q.rows
+            .iter()
+            .map(|r| match &r.cells[0] {
+                Cell::Text(t) => t.clone(),
+                other => panic!("unexpected cell: {other:?}"),
+            })
+            .collect()
+    };
+    for (sql, want) in [
+        (
+            "SELECT nextval('public.sq') || current_schema() FROM tt",
+            ["1s1", "2s1", "3s1"],
+        ),
+        (
+            "SELECT nextval('public.sq') || (current_schemas(false))[1] FROM tt",
+            ["4s1", "5s1", "6s1"],
+        ),
+        (
+            "SELECT nextval('public.sq') || (current_schemas(false))[1] FROM tt \
+             WHERE current_schema() = 's1'",
+            ["7s1", "8s1", "9s1"],
+        ),
+    ] {
+        assert_eq!(texts(auto(&core, &mut s, sql)), want, "{sql}");
+    }
+    // 2 関数が残りの項目だけにある形（走査の側で解決する）。
+    let SqlOutcome::Query(q) = auto(
+        &core,
+        &mut s,
+        "SELECT nextval('public.sq'), current_schema() FROM tt",
+    )
+    .unwrap_or_else(|e| panic!("{e:?}")) else {
+        panic!("expected a query result");
+    };
+    assert_eq!(q.rows.len(), 3);
+    for (row, n) in q.rows.iter().zip(10..) {
+        assert_eq!(
+            row.cells,
+            [Cell::SignedInteger(n), Cell::Text("s1".to_string())]
+        );
+    }
+    // 拡張クエリの Describe と Execute。
+    let sql = "SELECT nextval('public.sq') || current_schema() FROM tt";
+    let prepared = core
+        .parse_sql_prepared_with_declared_in_session(&s, sql, &[])
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    core.describe_prepared_in_session(&s, &prepared)
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    let out = core
+        .bind_prepared_in_session(&s, &prepared, &[])
+        .and_then(|p| core.execute_parsed_in_session(&ctx("alice"), &mut s, &p));
+    assert_eq!(texts(out), ["13s1", "14s1", "15s1"]);
+    // 明示 Tx の `ROLLBACK` の後も値は戻らない。
+    let mut txn = core.new_session_transaction();
+    tx(&core, &mut s, &mut txn, "BEGIN").unwrap();
+    assert_eq!(
+        texts(tx(&core, &mut s, &mut txn, sql)),
+        ["16s1", "17s1", "18s1"]
+    );
+    tx(&core, &mut s, &mut txn, "ROLLBACK").unwrap();
+    assert_eq!(next(&core, &mut s, "public.sq"), 19);
+    // 定数の `NULL` で採番を省いても、残る 2 関数は解決する。
+    let sql =
+        "SELECT CASE nextval('public.sq') WHEN NULL::integer THEN 'y' ELSE current_schema() END \
+               FROM tt";
+    assert_eq!(texts(auto(&core, &mut s, sql)), ["s1", "s1", "s1"]);
+    assert_eq!(next(&core, &mut s, "public.sq"), 20);
+}
+
+/// 一時表の採番項目の `current_schemas` は、列引数が `0A000`、引数の個数の違反が `42883` で、
+/// どちらも採番の前に拒否する。定数の `NULL` で評価されない枝の中の呼び出しも同じ。
+// tracked: #4530
+#[test]
+fn invalid_schema_function_calls_are_rejected_before_consuming() {
+    let (core, _g, mut s) = setup("sql4587_temp_schema_fn_args");
+    run(&core, &mut s, "CREATE TEMP TABLE te (t BOOLEAN)");
+    run(&core, &mut s, "INSERT INTO te (t) VALUES (true)");
+    for (sql, want) in [
+        (
+            "SELECT nextval('sq') || (current_schemas(t))[1] FROM te",
+            "0A000",
+        ),
+        ("SELECT nextval('sq'), current_schemas(t) FROM te", "0A000"),
+        (
+            "SELECT nextval('sq') || (current_schemas(t, 1))[1] FROM te",
+            "42883",
+        ),
+        (
+            "SELECT nextval('sq'), current_schemas(t, 1) FROM te",
+            "42883",
+        ),
+        (
+            "SELECT nextval('sq') || (current_schemas(t, 1))[1] FROM te WHERE t = false",
+            "42883",
+        ),
+        (
+            "SELECT CASE nextval('sq') WHEN NULL::integer THEN (current_schemas(t, 1))[1] \
+             ELSE 'x' END FROM te",
+            "42883",
+        ),
+        (
+            "SELECT CASE nextval('sq') WHEN NULL::integer THEN (current_schemas(t))[1] \
+             ELSE 'x' END FROM te",
+            "0A000",
+        ),
+        (
+            "SELECT CASE NULL::integer WHEN nextval('sq') THEN (current_schemas(true, 1))[1] \
+             ELSE 'x' END FROM tt",
+            "42883",
+        ),
+        (
+            "SELECT CASE nextval('sq') WHEN NULL::integer THEN (current_schemas(true, 1))[1] \
+             ELSE 'x' END",
+            "42883",
+        ),
+        (
+            "SELECT NULL::integer + nextval('sq') || (current_schemas(t, 1))[1] FROM te",
+            "42883",
+        ),
+    ] {
+        assert_eq!(code(auto(&core, &mut s, sql)), want, "{sql}");
+    }
+    assert_eq!(next(&core, &mut s, "sq"), 1);
+}
+
 #[test]
 fn zero_rows_unknown_names_and_on_commit_delete_rows() {
     let (core, _g, mut s) = setup("sql4587_temp_zero");

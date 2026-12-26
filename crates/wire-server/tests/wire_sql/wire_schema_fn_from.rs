@@ -90,3 +90,60 @@ fn extended_query_describes_and_follows_the_current_search_path() {
         (columns, row("s", "{s,public}"))
     );
 }
+
+/// 簡易クエリを流して、`ReadyForQuery` までのエラー以外の本体（`CopyData` と `DataRow`）を集める。
+fn collect(stream: &mut TcpStream, sql: &str) -> Vec<String> {
+    send_simple_query(stream, sql);
+    let mut out = Vec::new();
+    loop {
+        match read_message(stream) {
+            (b'Z', _) => return out,
+            (b'E', body) => panic!("{sql}: {:?}", String::from_utf8_lossy(&body)),
+            (tag @ (b'd' | b'D'), body) => out.push(format!(
+                "{}:{}",
+                char::from(tag),
+                String::from_utf8_lossy(&body)
+            )),
+            _ => {}
+        }
+    }
+}
+
+/// `COPY ... TO`・カーソル・`INSERT ... SELECT` の内側の値が wire 越しに届く。
+#[test]
+fn copy_cursor_and_insert_select_carry_the_resolved_value() {
+    let (mut alice, _g) = setup();
+    for sql in [
+        "CREATE TABLE n (id BIGINT PRIMARY KEY, ns TEXT);",
+        "INSERT INTO n (id, ns) VALUES (1, 'public') USING OPERATION_ID 'op-1';",
+        "CREATE TABLE d (id BIGINT PRIMARY KEY, ns TEXT);",
+        "CREATE SCHEMA s;",
+        "SET search_path = s, public;",
+    ] {
+        simple(&mut alice, sql);
+    }
+    assert_eq!(
+        collect(
+            &mut alice,
+            "COPY (SELECT current_schema() FROM n) TO STDOUT;"
+        ),
+        vec!["d:s\n".to_string()]
+    );
+    simple(&mut alice, "BEGIN;");
+    simple(
+        &mut alice,
+        "DECLARE cu CURSOR FOR SELECT current_schema() FROM n;",
+    );
+    let fetched = collect(&mut alice, "FETCH ALL FROM cu;");
+    assert!(
+        fetched.len() == 1 && fetched[0].ends_with('s'),
+        "{fetched:?}"
+    );
+    simple(&mut alice, "ROLLBACK;");
+    simple(
+        &mut alice,
+        "INSERT INTO d (id, ns) SELECT id, current_schema() FROM n USING OPERATION_ID 'op-2';",
+    );
+    let rows = collect(&mut alice, "SELECT ns FROM d;");
+    assert!(rows.len() == 1 && rows[0].ends_with('s'), "{rows:?}");
+}
