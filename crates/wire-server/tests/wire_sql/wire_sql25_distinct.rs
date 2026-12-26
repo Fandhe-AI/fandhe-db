@@ -561,6 +561,21 @@ fn distinct_on_with_main_over_simple_and_extended() {
     send_simple_query(&mut stream, sql);
     expect_error_response_with_sqlstate(&mut stream, "42P10");
     assert_eq!(read_ready_for_query_status(&mut stream), b'I', "{sql}");
+
+    // 投影・`WHERE` の未知列は、先頭一致の不一致より先に 42703（簡易・拡張とも）。
+    for sql in [
+        "WITH c AS (SELECT lang, id FROM docs) SELECT DISTINCT ON (lang) nope FROM c ORDER BY id",
+        "WITH c AS (SELECT lang, id FROM docs) SELECT DISTINCT ON (lang) lang FROM c WHERE nope = 1 ORDER BY id",
+    ] {
+        send_simple_query(&mut stream, sql);
+        expect_error_response_with_sqlstate(&mut stream, "42703");
+        assert_eq!(read_ready_for_query_status(&mut stream), b'I', "{sql}");
+
+        send_length_prefixed_message(&mut stream, b'P', &parse_body("", sql, 0));
+        send_length_prefixed_message(&mut stream, b'S', &[]);
+        expect_error_response_with_sqlstate(&mut stream, "42703");
+        assert_eq!(read_ready_for_query_status(&mut stream), b'I', "{sql}");
+    }
 }
 
 /// `RowDescription` 本文の列名（列ごとに名前＋18 バイトの属性）。
@@ -696,6 +711,9 @@ fn distinct_on_grouped_contexts_and_from_less_over_simple_and_extended() {
 }
 
 /// Issue #4586: FROM なしの隠しキーは列に現れず、拒否は Describe でも同じ SQLSTATE。
+// 式キーを持つ `set_config` の拒否は未対応の形、ほかは固定の拒否。
+// tracked: #4586
+// intentional: docs/design/select-distinct-on.md
 #[test]
 fn distinct_on_describe_hides_keys_and_rejects_like_execute() {
     let (core, _guard) = new_core_aggregate_docs();
