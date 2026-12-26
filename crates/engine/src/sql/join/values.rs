@@ -497,6 +497,14 @@ mod tests {
                 Cell::Numeric(crate::numeric::Decimal::from_parts(1, 0).unwrap()),
             ),
             (ColumnType::Bytea, Cell::Bytes(vec![1])),
+            (
+                ColumnType::Uuid,
+                Cell::Uuid(crate::uuid::Uuid::from_bytes([0; 16])),
+            ),
+            (
+                ColumnType::Enum(crate::catalog::EnumTypeDef::for_test("mood", &["ok"])),
+                Cell::Text("ok".to_string()),
+            ),
             (ColumnType::Json, Cell::Json("1".to_string())),
         ];
         for (ty, cell) in &supported {

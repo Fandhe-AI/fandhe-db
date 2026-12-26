@@ -346,6 +346,21 @@ mod tests {
     }
 
     #[test]
+    fn exact_aligns_mixed_scales_like_uniform_input() {
+        let mut mixed = VarianceExact::new(0);
+        for (unscaled, scale) in [(1, 0), (25, 1), (400, 2)] {
+            mixed
+                .observe_decimal(Decimal::from_parts(unscaled, scale).unwrap())
+                .unwrap();
+        }
+        let uniform = exact(2, &[100, 250, 400]);
+        assert_eq!(
+            mixed.finish_decimal(VarianceKind::Pop).unwrap(),
+            uniform.finish_decimal(VarianceKind::Pop).unwrap()
+        );
+    }
+
+    #[test]
     fn exact_numeric_scale_is_reflected() {
         // numeric(10,2): 1.00, 2.00, 4.00 → 平均 7/3、母分散 14/9 = 1.5555...
         let s = exact(2, &[100, 200, 400]);

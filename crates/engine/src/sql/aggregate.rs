@@ -2456,10 +2456,8 @@ impl Accumulator {
             },
             Accumulator::IntMin(m) => m.map(Cell::SignedInteger).unwrap_or(Cell::Null),
             Accumulator::IntMax(m) => m.map(Cell::SignedInteger).unwrap_or(Cell::Null),
-            // Issue #892（D5）: `unscaled` は列の scale のまま保持しているため
-            // `Decimal::from_parts` の scale 検証は必ず通る（列の scale は
-            // カタログ検証済みで常に `<= MAX_PRECISION`）。桁あふれ（38 桁超過）
-            // は `fits_precision` で確定的に検査する。
+            // Issue #892（D5）: `scale` は観測値の scale（`<= MAX_PRECISION`）なので
+            // `from_parts` は通る。桁あふれ（38 桁超過）は `fits_precision` で検査する。
             Accumulator::NumericSum { sum, scale } => match sum {
                 None => Cell::Null,
                 Some(unscaled) => {
@@ -2504,9 +2502,8 @@ impl Accumulator {
                     Cell::Numeric(decimal)
                 }
             },
-            // `MIN`/`MAX` は observe 時点で列の scale と一致する値のみを保持
-            // するため、`from_parts` は常に成功する想定（不一致は実装バグとして
-            // `accumulator_bug` で fail-closed に拒否する）。
+            // `value` は `scale` 桁の unscaled 値なので `from_parts` は成功する想定
+            // （失敗は実装バグとして fail-closed に拒否する）。
             Accumulator::NumericMin { value, scale } => match value {
                 None => Cell::Null,
                 Some(unscaled) => Cell::Numeric(

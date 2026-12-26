@@ -9,7 +9,8 @@
 
 ### Changed
 
-- CTE・派生表・JOIN の評価済みの行に対する述語・集計が `XX000` になる不具合を直した（Issue #4598・SQL-62 ポインタ。範囲は [cte.md](docs/design/cte.md)「Issue #4598 追記」）。**挙動の変更**: `HALFVEC`・`INT8VEC`・`SPARSEVEC` などセルから写せない型の列の評価は、実行前に `0A000` になる。
+- CTE・派生表・JOIN の評価済みの行に対する述語・集計が `XX000` になる不具合を直した（Issue #4598・SQL-62 ポインタ。範囲は [cte.md](docs/design/cte.md)「Issue #4598 追記」）。
+  BREAKING CHANGE: `HALFVEC`・`INT8VEC`・`SPARSEVEC` などセルから写せない型の列の評価は、実行前に `0A000` になる（値がすべて NULL で成功していた文も含む）。
 - `current_schema()`・`current_schemas()` を表を読む `SELECT`（選択リスト・`WHERE`・`JOIN` の条件）で受理した（Issue #4530・TABLE-27 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P6 の実装（#4530）」）。公開 API の変更はない。`current_schemas` の引数の引用付き `"true"`・`"false"`・`"null"` は、定数ではなく列参照として `0A000` にする（FROM の無い `SELECT` も同じ。従来は定数として値を返した）。
   BREAKING CHANGE: FROM の無い `SELECT` の `current_schemas("true")`・`("false")`・`("null")` は `0A000` になる。受理しない文脈の拒否の文言を `current_schema() is not supported in this context` に変えた。ビュー・matview の本文の 2 関数は、作成時に定義の形によらず `0A000` になる（保存済みのビューは参照・削除できる）。
 - `SELECT DISTINCT ON` を `WITH` 主クエリ（派生表の外側を含む）とその JOIN・LATERAL の内側・CTE→CTE の連鎖・`GROUP BY` との併用（最上位と `WITH` 主クエリ）で受理した（Issue #4586・SQL-25 ポインタ。判断は [select-distinct-on.md](docs/design/select-distinct-on.md) §9・§10）。公開 API の変更はない。**挙動の変更**: 従来は `0A000`。ビュー本文の非相関 LATERAL の内側の `DISTINCT ON` を持つ `CREATE VIEW` は、従来の受理から `0A000` になる。その形で保存済みのビューは従来どおり参照でき、依存検査を通る DDL も変わらない。

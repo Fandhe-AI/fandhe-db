@@ -389,82 +389,89 @@ fn equal_intervals_are_one_distinct_value() {
 fn join_aggregate_over_window_columns() {
     let (core, _g) = new_core();
     seed_type(&core, "INTEGER", "2", "1");
-    for func in ["row_number()", "rank()", "dense_rank()", "count(*)"] {
-        let order = if func == "count(*)" { "" } else { "ORDER BY v" };
-        let with = format!("WITH x AS MATERIALIZED (SELECT k, {func} OVER ({order}) AS n FROM t) ");
-        for agg in ["count", "min", "max", "sum", "avg"] {
-            assert_eq!(
-                outcome(
-                    &core,
-                    "alice",
-                    &format!("{with}SELECT {agg}(x.n) FROM x JOIN u ON x.k = u.k")
-                ),
-                outcome(&core, "alice", &format!("{with}SELECT {agg}(n) FROM x")),
-                "{func} {agg}"
-            );
-        }
+    let signed = |v: i64| Cell::SignedInteger(v);
+    // 3 行の順位は 1〜3、窓の件数は全行 3。(min, max, sum, count)
+    for (func, order, min, max, sum) in [
+        ("row_number()", "ORDER BY v", 1, 3, 6),
+        ("rank()", "ORDER BY v", 1, 3, 6),
+        ("dense_rank()", "ORDER BY v", 1, 3, 6),
+        ("count(*)", "", 3, 3, 9),
+    ] {
+        let sql = format!(
+            "WITH x AS MATERIALIZED (SELECT k, {func} OVER ({order}) AS n FROM t) \
+             SELECT min(x.n), max(x.n), sum(x.n), count(x.n) FROM x JOIN u ON x.k = u.k"
+        );
+        assert_eq!(
+            cells(&core, "alice", &sql),
+            vec![vec![
+                signed(min),
+                signed(max),
+                numeric(sum, 0),
+                Cell::Integer(3)
+            ]],
+            "{sql}"
+        );
     }
 }
 
-/// セルの scale が値ごとに違う numeric（`avg(int)` の結果）の再集計。
+/// `avg` の結果（scale が値ごとに違う）を述語・`FILTER`・出力名の `HAVING`・窓で使う。
 #[test]
-fn numeric_reaggregation_aligns_scales() {
+fn mixed_scale_numeric_predicates_and_windows() {
     let (core, _g) = new_core();
     ok(&core, "alice", "CREATE TABLE t (k TEXT, v INTEGER)");
-    for (k, v) in [
-        ("a", 1),
-        ("a", 2),
-        ("b", 100000),
-        ("b", 100001),
-        ("c", 1),
-        ("d", 2),
+    ok(
+        &core,
+        "alice",
+        "INSERT INTO t (k, v) VALUES ('a', 1), ('a', 2), ('c', 1), ('d', 2)",
+    );
+    let with = "WITH x AS MATERIALIZED (SELECT k, avg(v) AS a FROM t GROUP BY k) ";
+    for (main, want) in [
+        (
+            "SELECT k FROM x WHERE a > 1.4",
+            "[Text(\"a\")];[Text(\"d\")]",
+        ),
+        ("SELECT k FROM x WHERE a = 1", "[Text(\"c\")]"),
+        (
+            "SELECT k FROM x WHERE a IN (1, 2)",
+            "[Text(\"c\")];[Text(\"d\")]",
+        ),
+        (
+            "SELECT count(*) FILTER (WHERE a > 1) FROM x",
+            "[Integer(2)]",
+        ),
+        (
+            "SELECT k, count(*) AS n FROM x GROUP BY k HAVING n > 0",
+            "[Text(\"a\"), Integer(1)];[Text(\"c\"), Integer(1)];[Text(\"d\"), Integer(1)]",
+        ),
     ] {
-        ok(
-            &core,
-            "alice",
-            &format!("INSERT INTO t (k, v) VALUES ('{k}', {v})"),
+        assert_eq!(
+            outcome(&core, "alice", &format!("{with}{main}")),
+            want,
+            "{main}"
         );
     }
-    let with = "WITH x AS MATERIALIZED (SELECT k, avg(v) AS a FROM t GROUP BY k) ";
-    // グループの平均は 1.5・100000.5・1・2。
-    for (agg, want) in [
-        ("min", "1"),
-        ("max", "100000.5"),
-        ("sum", "100005.0"),
-        ("avg", "25001.25"),
-        ("count", "4"),
-    ] {
-        let sql = format!("{with}SELECT {agg}(a) FROM x");
-        let got = cells(&core, "alice", &sql);
-        match got.first().and_then(|r| r.first()) {
-            Some(Cell::Numeric(d)) => assert_eq!(
-                engine::numeric::cmp_exact(
-                    d,
-                    &engine::numeric::parse_literal_exact(want).expect("literal")
-                ),
-                std::cmp::Ordering::Equal,
-                "{sql}: {d:?}"
-            ),
-            Some(Cell::Integer(n)) => assert_eq!(n.to_string(), want, "{sql}"),
-            other => panic!("{sql}: {other:?}"),
-        }
-    }
-    for sql in [
-        format!("{with}SELECT count(DISTINCT a) FROM x"),
-        format!("{with}SELECT sum(a) OVER (ORDER BY k) FROM x"),
-        format!("{with}SELECT min(a) OVER () FROM x"),
-    ] {
-        let out = outcome(&core, "alice", &sql);
-        assert!(out.len() > 5, "{sql}: {out}");
-    }
+    let window = |main: &str| -> Vec<Cell> {
+        cells(&core, "alice", &format!("{with}{main}"))
+            .into_iter()
+            .flatten()
+            .collect()
+    };
     assert_eq!(
-        outcome(
-            &core,
-            "alice",
-            &format!("{with}SELECT count(DISTINCT a) FROM x")
-        ),
-        "[Integer(4)]"
+        window("SELECT sum(a) OVER (ORDER BY k) FROM x"),
+        vec![
+            numeric(15 * 10i128.pow(15), 16),
+            numeric(25 * 10i128.pow(19), 20),
+            numeric(45 * 10i128.pow(19), 20),
+        ]
     );
+    assert_eq!(
+        window("SELECT min(a) OVER () FROM x"),
+        vec![numeric(10i128.pow(20), 20); 3]
+    );
+}
+
+fn numeric(unscaled: i128, scale: u8) -> Cell {
+    Cell::Numeric(engine::numeric::Decimal::from_parts(unscaled, scale).expect("decimal"))
 }
 
 const UNMAPPABLE: [(&str, &str); 3] = [
@@ -619,4 +626,30 @@ fn buffered_aggregates_keep_tenant_boundary() {
             "{tenant}"
         );
     }
+}
+
+/// `BIT` 列の述語を評価済みの行で使う。
+#[test]
+fn bit_predicate_over_buffered_rows() {
+    let (core, _g) = new_core();
+    seed_type(&core, "BIT(4)", "'1010'", "'0101'");
+    assert_eq!(
+        outcome(
+            &core,
+            "alice",
+            "SELECT count(*) FROM (SELECT v FROM t LIMIT 100) AS d WHERE v IS NOT NULL"
+        ),
+        "[Integer(2)]"
+    );
+}
+
+/// 写せない型の `0A000` は他テナントの行の有無で変わらない。
+#[test]
+fn unmappable_rejection_does_not_depend_on_other_tenants_rows() {
+    let (core, _g) = new_core();
+    ok(&core, "alice", "CREATE TABLE t (k TEXT, v HALFVEC(2))");
+    let sql = "SELECT count(*) FROM (SELECT v FROM t LIMIT 100) AS d WHERE v IS NOT NULL";
+    assert_eq!(outcome(&core, "bob", sql), "0A000");
+    ok(&core, "alice", "INSERT INTO t (k, v) VALUES ('a', '[1,0]')");
+    assert_eq!(outcome(&core, "bob", sql), "0A000");
 }

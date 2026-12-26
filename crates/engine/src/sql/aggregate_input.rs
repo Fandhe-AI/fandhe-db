@@ -421,6 +421,9 @@ impl AggregateRowValue<'_> {
             AggregateRowValue::Float(v) => Some(canon_f64(*v).to_vec()),
             // 列の scale へ損失なく直せる値は 16 バイト。直せない値は末尾の 0 を除いた
             // unscaled 値と scale の 17 バイト（長さが違うので衝突しない）。
+            AggregateRowValue::Numeric(d, column_scale) if d.scale() == *column_scale => {
+                Some(d.unscaled().to_be_bytes().to_vec())
+            }
             AggregateRowValue::Numeric(d, column_scale) => {
                 Some(match crate::numeric::unscaled_at_scale(d, *column_scale) {
                     Some(v) => v.to_be_bytes().to_vec(),
