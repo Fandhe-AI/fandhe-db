@@ -33342,7 +33342,7 @@ fn has_top_level_group_by(tokens: &[Token]) -> bool {
 }
 
 /// `GROUP BY` を持つ `SELECT DISTINCT ON`。ON キーは `ORDER BY` と同じ解析器・束縛器で解決し
-/// （先頭一致の `42P10` は束縛段）、`ROLLUP` 等・`WITH TIES`・ウィンドウとの併用は `0A000`。
+/// （先頭一致の `42P10` は束縛段）、`WITH TIES`・ウィンドウとの併用は `0A000`。
 fn parse_distinct_on_group_by(
     tokens: &[Token],
     subquery_ctx: Option<usize>,
@@ -33367,7 +33367,7 @@ fn parse_distinct_on_group_by(
     let supported = shape
         .group_by
         .as_ref()
-        .is_some_and(|g| g.distinct_on_keys > 0 && g.grouping_sets.is_none() && !g.with_ties);
+        .is_some_and(|g| g.distinct_on_keys > 0 && !g.with_ties);
     if !supported {
         return Err(unsupported());
     }
@@ -33388,7 +33388,8 @@ fn parse_distinct_on_shape(
             "SELECT DISTINCT ON cannot be combined with aggregates, GROUP BY, HAVING or window functions",
         )
     };
-    if tokens_contain_group_by(tokens)
+    // サブクエリ内の `GROUP BY` は外側の形に影響しないので、最上位だけを見る。
+    if has_top_level_group_by(tokens)
         || tokens_contain_window_over(tokens)
         || has_top_level_having_clause(tokens)
         || select_range_contains_aggregate_call(tokens, 1, false)

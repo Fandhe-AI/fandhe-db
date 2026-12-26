@@ -1749,3 +1749,83 @@ fn group_by_distinct_on_cap_rejects_too_many_deduplicated_groups() {
         assert_eq!(rows.len(), 3, "{paged}");
     }
 }
+
+fn cells_of(core: &EngineCore, ctx: &PolicyContext, sql: &str) -> Vec<Vec<Cell>> {
+    core.execute_sql(ctx, sql)
+        .unwrap_or_else(|e| panic!("{sql}: {} {e}", e.wire_code()))
+        .rows
+        .into_iter()
+        .map(|r| r.cells)
+        .collect()
+}
+
+fn text_or_null(v: Option<&str>) -> Cell {
+    v.map(|s| Cell::Text(s.to_string())).unwrap_or(Cell::Null)
+}
+
+/// サブクエリの中にだけ `GROUP BY` がある文は、最上位に無いので広域取得として重複排除する。
+#[test]
+fn distinct_on_with_group_by_only_in_a_subquery_matches_oracle() {
+    let (core, _g) = build("sql25-don-ctx-sub-group", &ROWS, None);
+    each_viewer(|tenant, ap, ctx| {
+        // 副問い合わせは grp 昇順の先頭グループ（`k`）の可視行数を返す。
+        let vis = visible(&ROWS, tenant, ap);
+        let k = vis.iter().filter(|r| r.3 == Some("k")).count() as u64;
+        let kept: Vec<Truth> = vis.iter().copied().filter(|r| r.1 <= k).collect();
+        let sql = "SELECT DISTINCT ON (grp) grp, id, owner FROM dv WHERE id <= \
+                   (SELECT count(*) FROM dv GROUP BY grp ORDER BY grp LIMIT 1) \
+                   ORDER BY grp, id, owner";
+        assert_eq!(run(&core, ctx, sql), oracle(&kept), "{tenant} {ap} {sql}");
+    });
+}
+
+/// `ROLLUP`／`CUBE`／`GROUPING SETS` の結果行も ON キーごとに整列順の先頭を残す。実データの NULL と
+/// 集約で消えた列の NULL は同じグループになる。
+#[test]
+fn grouping_sets_distinct_on_matches_oracle() {
+    let (core, _g) = build("sql25-don-ctx-rollup", &ROWS, None);
+    each_viewer(|tenant, ap, ctx| {
+        let vis = visible(&ROWS, tenant, ap);
+        let mut by_grp: std::collections::BTreeMap<(bool, Option<&str>), u64> = Default::default();
+        for (_, _, _, g) in &vis {
+            *by_grp.entry((g.is_none(), *g)).or_default() += 1;
+        }
+        // NULL のグループは、総計（grouping(grp) = 1）が実データの NULL の小計より先に並ぶ。
+        let want: Vec<Vec<Cell>> = by_grp
+            .iter()
+            .filter(|((null, _), _)| !null)
+            .map(|((_, g), n)| vec![text_or_null(*g), Cell::Null, Cell::Integer(*n)])
+            .chain([vec![
+                Cell::Null,
+                Cell::Null,
+                Cell::Integer(vis.len() as u64),
+            ]])
+            .collect();
+        let tail = "ORDER BY grp, grouping(grp) DESC, grouping(owner) DESC, owner";
+        for group in [
+            "ROLLUP(grp, owner)",
+            "CUBE(grp, owner)",
+            "GROUPING SETS ((grp, owner), (grp), ())",
+        ] {
+            // CUBE は owner だけの集約行も grp が NULL になるが、総計が先に並ぶので結果は同じ。
+            let sql = format!(
+                "SELECT DISTINCT ON (grp) grp, owner, count(*) AS n FROM dv GROUP BY {group} {tail}"
+            );
+            assert_eq!(cells_of(&core, ctx, &sql), want, "{tenant} {ap} {sql}");
+            let page = format!("{sql} LIMIT 2 OFFSET 1");
+            let paged: Vec<_> = want.iter().skip(1).take(2).cloned().collect();
+            assert_eq!(cells_of(&core, ctx, &page), paged, "{tenant} {ap} {page}");
+        }
+        let sql = "SELECT DISTINCT ON (grouping(grp)) grouping(grp), count(*) FROM dv \
+                   GROUP BY ROLLUP(grp) ORDER BY grouping(grp), count(*) DESC, grp";
+        let largest = by_grp.values().copied().max().unwrap_or(0);
+        assert_eq!(
+            cells_of(&core, ctx, sql),
+            vec![
+                vec![Cell::SignedInteger(0), Cell::Integer(largest)],
+                vec![Cell::SignedInteger(1), Cell::Integer(vis.len() as u64)],
+            ],
+            "{tenant} {ap} {sql}"
+        );
+    });
+}
