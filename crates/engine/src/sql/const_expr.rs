@@ -321,10 +321,8 @@ fn check_intermediate_precision(expr: &Expr, numeric: bool) -> Result<(), SqlSur
             .try_for_each(|c| check_intermediate_precision(c, numeric)),
         Expr::Binary { op, lhs, rhs } => {
             check_intermediate_precision(lhs, numeric)?;
-            let is_min_desugar = !numeric
-                && matches!(op, BinOp::Sub)
-                && matches!(&**lhs, Expr::Number(l) if l == "0")
-                && matches!(&**rhs, Expr::Number(r) if r == MIN_LEAF_DIGITS);
+            let is_min_desugar =
+                !numeric && crate::sql::udf_call::is_int_min_desugar(*op, lhs, rhs);
             if !is_min_desugar {
                 check_intermediate_precision(rhs, numeric)?;
             }
@@ -400,9 +398,6 @@ fn check_intermediate_precision(expr: &Expr, numeric: bool) -> Result<(), SqlSur
 
 /// 整数モードの整数の運び手の上限（葉の 2^63。`udf_call` の `EXACT_INT_LEAF_MAX` と一致させる）。
 const EXACT_LEAF_MAX: u128 = (1 << 63) - 1;
-
-/// i64::MIN の脱糖形 `0 - 9223372036854775808` の右辺の葉（2^63）の字面。
-const MIN_LEAF_DIGITS: &str = "9223372036854775808";
 
 /// 整数モードで `expr` が整数算術・整数比較（丸めなく評価される形）に束縛されるか。
 fn binds_to_exact_int(expr: &Expr) -> bool {
@@ -1653,6 +1648,39 @@ mod tests {
         // 値としてそのまま返る形は正確に畳み込む。
         let coalesce = Expr::Coalesce(vec![Expr::Null, big()]);
         assert_eq!(fold_text(&coalesce), "9007199254740993");
+    }
+
+    /// 整数の種別導出を変えても `INSERT` の値の畳み込みが変わらないことを固定する。
+    #[test]
+    fn exact_int_insert_folding_is_stable_for_large_integers() {
+        let big = || num("9007199254740993");
+        let abs = || call("abs", vec![big()]);
+        for e in [
+            call("greatest", vec![big(), num("1")]),
+            Expr::NullIf(Box::new(num("1")), Box::new(big())),
+            bin(BinOp::Add, abs(), num("1")),
+            bin(
+                BinOp::Div,
+                Expr::Coalesce(vec![Expr::Null, abs()]),
+                num("2"),
+            ),
+        ] {
+            let got = fold_const_literal(&e)
+                .map(|_| ())
+                .map_err(|e| e.wire_code());
+            assert_eq!(got, Err("22003"), "{e:?}");
+        }
+    }
+
+    /// 評価されない引数の大きい整数は、整数の式を倍精度へ変えない（PostgreSQL 17 と同じ）。
+    #[test]
+    fn unreached_large_integer_keeps_integer_division() {
+        let e = bin(
+            BinOp::Div,
+            Expr::Coalesce(vec![num("5"), call("abs", vec![num("9007199254740993")])]),
+            num("2"),
+        );
+        assert_eq!(fold_text(&e), "2");
     }
 
     #[test]

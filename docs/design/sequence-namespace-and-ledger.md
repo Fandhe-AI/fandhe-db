@@ -762,3 +762,81 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 - 型なしの `NULL` を被演算子にして数値と比べる単純形（`CASE NULL WHEN 1`）は、PG は `42883`。本実装は一致しない分岐として受理する（本 Issue の前から）。
 - READ ONLY の Tx の `setval('s', NULL)` は文の種類で `25006`。
 - 読み取りレプリカの挙動は未検証。
+
+## Issue #4599 実装記録（`setval` の式の大きい整数。SQL-80・TABLE-24 のポインタ）
+
+### 扱い
+
+- `setval` の式は定数式の整数モード（`BindEnv::exact_int`）で束縛する。整数の数値種別は
+  `proj_kind_in_mode` の 1 か所で導出し、`abs`・`NULLIF`・`GREATEST`／`LEAST` も 2^53 超を整数型とする。
+- `abs`・`NULLIF`・比較は、2^53 超の整数（scale 0 の `Numeric`）を i128 で正確に扱う。
+- 倍精度だけを扱う位置（他の関数・小数との混合）へ 2^53 超が届く場合は `22003`（丸めない）。
+- 引数の型の不一致は評価より先に `42883` にする（PostgreSQL と同じ順）。名前の解決（`42P01`・`42809`）が
+  先である順は変えない。
+- 失敗した `setval` は採番の現在値を変えない。
+- 種別を束縛時に確定できない整数の式（`abs`・`NULLIF`・`COALESCE` など）の `oid`・`reg*` への変換は、
+  int4 を超える値を `int8` の規則（範囲外は `22003`）、非整数を `42846` にする。この変換は `setval` 以外の
+  位置でも同じ（従来は `XX000`）。
+
+### 実測（PostgreSQL 17.11。2026-12-26。`scripts/pg17_compare/setval_expr/forms.scn`）
+
+「修正前」は `d8def890b`。`big` は 2^53 より大きく `bigint` に収まる整数。
+
+| `setval` の値の式 | PostgreSQL 17 | 修正前 | 本 Issue |
+| -- | -- | -- | -- |
+| `abs(big)`・`nullif(big, 1)` | 値 | `XX000` | 値 |
+| `trunc(big)`・`floor(big)`・`big + 1.5` | `42883` | `XX000` | `42883` |
+| `abs(-9223372036854775808)` | `22003` | `XX000` | `22003` |
+| `nullif(-9223372036854775808, 1)` | 値 | `XX000` | 値 |
+| `abs(9223372036854775807) + 1` | `22003` | `XX000` | `22003` |
+| `abs(2^63)`・`nullif(2^63, 1)` | `42883` | `XX000` | `42883` |
+| `coalesce(NULL, big)`・`CASE … THEN big`・`(big)` | 値 | `42883` | 値 |
+| `greatest`・`least`（`big`） | 値 | `XX000` | 値 |
+| `coalesce(5, abs(big)) / 2` | `2` | `42883` | `2` |
+| `9223372036854775808 / 3`・`- 1` | `42883` | 値を返す | `22003` |
+| `0 - 9223372036854775808` | `42883` | 値 | 値（変更なし） |
+| `CASE WHEN trunc(big) > 0 …` | 値 | `XX000` | `22003` |
+| `abs(2^63 + 1)` など 2^63 超の整数 | `42883` | `22003` | `22003`（変更なし） |
+| `big IS DISTINCT FROM …` を条件にした `CASE` | 値 | `0A000` | `0A000`（変更なし） |
+| `CAST(abs(big) AS oid) > 0`・`nullif`・`coalesce(NULL, …)` | `22003` | `XX000` | `22003` |
+| `CAST(coalesce(1.5, big) AS oid) > 0` | `42846` | 未実測 | `42846` |
+| `abs(big) % 3`・`coalesce(NULL, big) % 3` | 値 | 未実測 | 拒否（`setval` は値を返さない） |
+
+同じ式を他の位置で使った結果（`setval` 以外の経路の受理範囲は本 Issue で広げない）:
+
+| 式 | 位置 | PostgreSQL 17 | 本 DB |
+| -- | -- | -- | -- |
+| `abs(big)`・`nullif(big, 1)` | `SELECT`・`WHERE`・`INSERT` の値 | 受理 | `22003` |
+| `coalesce(NULL, big)` | `SELECT`・`WHERE` | 受理 | `22003` |
+| `coalesce(NULL, big)` | `INSERT` の値 | 受理 | 受理（同じ値） |
+| `trunc(big)` | `SELECT`・`WHERE` | 倍精度の結果 | `22003` |
+| `trunc(big)` | `INSERT` の値（`bigint` 列） | `22003` | `22003` |
+| `coalesce(5, abs(big)) / 2` | `SELECT`・`WHERE` | `2` | `22003` |
+| `coalesce(5, abs(big)) / 2` | `INSERT` の値 | `2` | `2`（修正前は `22P02`） |
+
+`SELECT`・`WHERE` は投影の束縛（2^53 の上限）、`INSERT` は畳み込みの精度検査（`sql::const_expr`）が
+拒否する。どちらも丸めた値は返さない。
+
+### 既知の差と理由
+
+- 2^63 の葉は `0 - 9223372036854775808` で `i64::MIN` を作るために整数型として持つ（PostgreSQL は
+  numeric 型で `42883`）。この形は値ではなく字面で判定する。
+  `0 - abs(9223372036854775808)` のように値が同じになる他の形と、それ以外の整数演算の被演算子は
+  `22003`（この形の PostgreSQL 17 は未実測）。2^63 超の整数も `22003`。
+- `jsonb_build_array`／`jsonb_build_object` に 2^53 超が届く形は `0A000`（json 型の関数は十進のまま
+  書く）。意図的な拒否: 2^53 超の整数は numeric の値として評価器に届き、`jsonb` の組み立て関数は
+  numeric の値を受け付けない。丸めた値を書かない fail-closed を保ち、`jsonb` の受理範囲は本 Issue で
+  広げない（この形の PostgreSQL 17 は未実測）。
+- 倍精度だけを扱う関数や小数との比較へ 2^53 超が届く形は `22003`。評価器が numeric 型を持たないまま
+  丸めた値を返さないためで、PostgreSQL は numeric で評価して値を返す。
+- `%` の受理範囲は本 Issue で広げない。`abs(big) % 3` や `coalesce(NULL, big) % 3` は
+  `setval` と `INSERT` の値で拒否する（PostgreSQL 17 は値を返す）。
+- `IS DISTINCT FROM` を含む `setval` の式は、定数式の判定が受け付けず `0A000` のまま（本 Issue の
+  整数の扱いとは別）。
+
+### 挙動の変更
+
+- `setval` の上表の形が値を返すか、定義済みの SQLSTATE になる。
+- `9223372036854775808` を被演算子にする整数演算は、字面の `0 - 9223372036854775808` を除き `22003`。
+- 型が合わない `setval` の引数は、評価時のエラー（`22012` など）より先に `42883`。
+- `INSERT`・`DEFAULT` で、評価されない引数に 2^53 超を含む整数の式は、倍精度の除算ではなく整数除算になる。

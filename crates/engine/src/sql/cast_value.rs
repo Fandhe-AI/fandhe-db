@@ -657,6 +657,10 @@ fn extract_src<'a>(from: CastSrc, v: ExprValue<'a>) -> Result<SrcValue<'a>, SqlS
             }
         }
         (CastSrc::Float4 | CastSrc::Float8, ExprValue::Scalar(x)) => Ok(SrcValue::Float(x)),
+        // 整数の運び手を f64 前提の変換元へ渡すと丸まるため拒否する。
+        (CastSrc::Float4 | CastSrc::Float8, v) if crate::sql::udf_call::is_int_carrier(&v) => {
+            Err(out_of_range("constant expression loses integer precision"))
+        }
         (CastSrc::Numeric, ExprValue::Numeric(d)) => Ok(SrcValue::Dec(d)),
         (CastSrc::Bool, ExprValue::Bool(b)) => Ok(SrcValue::Bool(b)),
         (CastSrc::Text, ExprValue::Text(s)) => Ok(SrcValue::Text(s)),
@@ -1126,6 +1130,31 @@ fn exact_int_value(v: ExprValue<'_>) -> Result<i64, SqlSurfaceError> {
     }
 }
 
+/// `int2`／`int4` を変換元として束縛した値を `oid` の値にする（`to` はエラー文言の変換先の型名）。
+///
+/// `abs(bigint)` や `coalesce` のように種別を束縛時に確定できない式も `int4` と束縛されるため、
+/// int4 を超える値と非整数も届く。int4 を超える値は `int8` の規則（範囲外は `22003`）、非整数は
+/// `42846` にする。
+fn int_operand_to_oid(v: ExprValue<'_>, to: &str) -> Result<u32, SqlSurfaceError> {
+    let range = || out_of_range("OID out of range");
+    if let ExprValue::Scalar(x) = v {
+        if !x.is_finite() || x.fract() != 0.0 {
+            return Err(SqlSurfaceError::CannotCoerce {
+                from: "numeric".to_string(),
+                to: to.to_string(),
+            });
+        }
+        if x.abs() > EXACT_INT_MAX as f64 {
+            return Err(range());
+        }
+    }
+    let i = exact_int_value(v)?;
+    match i32::try_from(i) {
+        Ok(n) => Ok(crate::oid_value::oid_from_int4(n)),
+        Err(_) => crate::oid_value::oid_from_int8(i).ok_or_else(range),
+    }
+}
+
 /// `oid` の text 入力の失敗を PostgreSQL 17 と同じ SQLSTATE（`22P02`／`22003`）へ写す。
 fn oid_text_error(e: crate::oid_value::OidTextError, s: &str) -> SqlSurfaceError {
     match e {
@@ -1196,10 +1225,7 @@ fn convert_between<'a>(f: CastFn, v: ExprValue<'a>) -> Result<ExprValue<'a>, Sql
             Ok(ExprValue::Time(iv.micros.rem_euclid(MICROS_PER_DAY)))
         }
         (CastSrc::Int2 | CastSrc::Int4, CastDst::Reg(k), v) => {
-            let i = exact_int_value(v)?;
-            i32::try_from(i)
-                .map(|n| ExprValue::Reg(k, crate::oid_value::oid_from_int4(n)))
-                .map_err(|_| internal("integer cast argument is out of range for its type"))
+            int_operand_to_oid(v, k.type_name()).map(|o| ExprValue::Reg(k, o))
         }
         (CastSrc::Int8, CastDst::Reg(k), v) => crate::oid_value::oid_from_int8(exact_int_value(v)?)
             .map(|o| ExprValue::Reg(k, o))
@@ -1213,10 +1239,7 @@ fn convert_between<'a>(f: CastFn, v: ExprValue<'a>) -> Result<ExprValue<'a>, Sql
             Ok(ExprValue::Scalar(crate::oid_value::oid_to_int8(v) as f64))
         }
         (CastSrc::Int2 | CastSrc::Int4, CastDst::Oid, v) => {
-            let i = exact_int_value(v)?;
-            i32::try_from(i)
-                .map(|n| ExprValue::Oid(crate::oid_value::oid_from_int4(n)))
-                .map_err(|_| internal("integer cast argument is out of range for its type"))
+            int_operand_to_oid(v, "oid").map(ExprValue::Oid)
         }
         (CastSrc::Int8, CastDst::Oid, v) => crate::oid_value::oid_from_int8(exact_int_value(v)?)
             .map(ExprValue::Oid)
@@ -1625,6 +1648,21 @@ mod tests {
             ExprValue::Numeric(dec("9007199254740993"))
         )
         .is_err());
+    }
+
+    /// Issue #4599: 倍精度の変換元に整数の運び手が届いたら、丸めず `22003`。
+    #[test]
+    fn integer_carrier_is_rejected_as_float_source() {
+        for from in [CastSrc::Float4, CastSrc::Float8] {
+            let got = cast(
+                from,
+                CastDst::Int8,
+                ExprValue::Numeric(dec("9007199254740993")),
+            )
+            .map(|_| ())
+            .map_err(|e| e.wire_code());
+            assert_eq!(got, Err("22003"));
+        }
     }
 
     #[test]
