@@ -2100,6 +2100,42 @@ fn from_less_distinct_on_order_by_and_expression_keys() {
     );
 }
 
+/// FROM なしのキーは、`AS` が無くても項目の暗黙の出力名を指せる。裸の `current_schema` は式。
+#[test]
+fn from_less_distinct_on_implicit_output_names() {
+    let (core, _g) = build("sql25-don-ctx-fromless-names", &ROWS, None);
+    let ctx = ctx_for("tenant-a", false);
+    for sql in [
+        "SELECT DISTINCT ON (1) current_schema ORDER BY current_schema",
+        "SELECT DISTINCT ON (current_schema) current_schema",
+        "SELECT DISTINCT ON (current_schema) 1",
+        "SELECT DISTINCT ON (1) 1 ORDER BY 1, current_schema",
+        "SELECT DISTINCT ON (1) count(*) ORDER BY count",
+        "SELECT DISTINCT ON (count) count(*)",
+        "SELECT DISTINCT ON (1) version() ORDER BY version",
+    ] {
+        let result = core
+            .execute_sql(&ctx, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {} {e}", e.wire_code()));
+        assert_eq!(result.rows.len(), 1, "{sql}");
+        assert_eq!(result.columns.len(), 1, "{sql}");
+    }
+    for (sql, code) in [
+        (
+            "SELECT DISTINCT ON (1) count(*), count(1) ORDER BY count",
+            "0A000",
+        ),
+        (
+            "SELECT DISTINCT ON (1) count(*) ORDER BY count + 1",
+            "42703",
+        ),
+        ("SELECT DISTINCT ON (1) true ORDER BY true", "42601"),
+        ("SELECT DISTINCT ON (lang) 1", "42703"),
+    ] {
+        assert_eq!(err_of(&core, &ctx, sql).0, code, "{sql}");
+    }
+}
+
 /// `WITH` 主クエリの式項目を指す序数キーと、先頭不一致より先に出る未知列（`42703`）。
 #[test]
 fn with_main_distinct_on_expression_ordinal_and_error_order() {

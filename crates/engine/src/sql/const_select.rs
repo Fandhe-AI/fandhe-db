@@ -460,7 +460,7 @@ fn literal_number(raw: &str, name: &str) -> Result<(ColumnMeta, Cell), SqlSurfac
 
 /// 項目の列名: `AS` 別名 → 集計の既定名（`count` 等）→ 既存の既定名（関数呼び出し・
 /// `CASE` 等）→ `?column?`。
-fn item_name(item: &ConstSelectItem) -> String {
+pub(crate) fn item_name(item: &ConstSelectItem) -> String {
     if let Some(alias) = item.alias() {
         return alias.to_string();
     }

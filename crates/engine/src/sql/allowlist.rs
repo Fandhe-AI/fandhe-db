@@ -33761,20 +33761,29 @@ fn resolve_from_less_key(
         }
         Expr::String(_) | Expr::Null => Err(not_a_position()),
         Expr::Ident(name) if key.aggregates.is_empty() => {
-            let mut matched = items
+            // 裸の値関数（`current_schema`）は列名でなく式（PostgreSQL と同じ）。
+            if super::const_select::reject_non_constant(&key.expr).is_ok() {
+                return Ok(key.clone());
+            }
+            // `NULL`・真偽値は定数。明示の別名だけが指せる（暗黙の出力名では指せない）。
+            let is_constant = ["null", "true", "false"]
                 .iter()
-                .filter(|it| it.alias.as_deref() == Some(name.as_str()));
-            let Some(first) = matched.next() else {
-                // `NULL`・真偽値は列名でなく定数。
-                if ["null", "true", "false"]
-                    .iter()
-                    .any(|w| name.eq_ignore_ascii_case(w))
-                {
-                    return Err(not_a_position());
+                .any(|w| name.eq_ignore_ascii_case(w));
+            let mut matched = items.iter().filter(|it| {
+                if is_constant {
+                    it.alias.as_deref() == Some(name.as_str())
+                } else {
+                    super::const_select::item_name(it) == *name
                 }
-                return Err(SqlSurfaceError::undefined_column(name));
+            });
+            let Some(first) = matched.next() else {
+                return Err(if is_constant {
+                    not_a_position()
+                } else {
+                    SqlSurfaceError::undefined_column(name)
+                });
             };
-            // 同名の出力別名が異なる式を指すときは曖昧（単一表経路の `resolve_alias` と同じ）。
+            // 同じ出力名が異なる式を指すときは曖昧（単一表経路の `resolve_alias` と同じ）。
             if matched.any(|it| it.expr != first.expr || it.aggregate != first.aggregate) {
                 return Err(SqlSurfaceError::feature_not_supported(
                     "SELECT DISTINCT ON key is ambiguous among output column names",
