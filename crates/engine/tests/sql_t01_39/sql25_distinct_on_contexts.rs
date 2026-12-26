@@ -1934,7 +1934,7 @@ fn group_by_distinct_on_layer_rejections() {
     let cte = format!("WITH c AS ({G_BODY}) SELECT * FROM c");
     let inserted = cells_of(&core, &ctx, "SELECT grp FROM it").len();
     assert!(inserted > 0, "the insert control must add rows");
-    // CTE を通す `CREATE VIEW`・`DECLARE` は、集計本文の CTE の制限だけでも拒否される。
+    // CTE を通す `CREATE VIEW`・`DECLARE`・CTAS は、集計本文の CTE の制限だけでも拒否される。
     for (sql, code) in [
         (format!("EXPLAIN {cte}"), "0A000"),
         (format!("EXPLAIN SELECT * FROM ({G_BODY}) t"), "0A000"),
@@ -1944,6 +1944,7 @@ fn group_by_distinct_on_layer_rejections() {
         (format!("DECLARE c1 CURSOR FOR {cte}"), "0A000"),
         (format!("DECLARE c2 CURSOR FOR {set}"), "0A000"),
         (format!("CREATE TABLE tx AS {G_BODY}"), "0A000"),
+        (format!("CREATE TABLE ty AS {cte}"), "0A000"),
         (format!("INSERT INTO it (grp, n) {set}"), "0A000"),
         (format!("WITH c AS ({G_BODY}) SELECT c.grp FROM c JOIN dw ON c.n = dw.id"), "0A000"),
         ("SELECT * FROM (SELECT DISTINCT ON (grp) grp, count(*) AS n FROM dv GROUP BY grp ORDER BY n) t".to_string(), "42P10"),
@@ -2317,56 +2318,109 @@ fn unknown_column_in_any_clause_precedes_prefix_mismatch() {
     }
 }
 
-/// 先頭一致を崩すと 42P10 になるのは、`ORDER BY` を直せば受理される文（未知列の判定が束縛より
-/// 厳しくならないこと）。
+/// `ORDER BY` を直せば受理される形は、先頭一致を崩すと 42P10（未知列の判定が束縛より厳しく
+/// ならないこと）。束縛器が受理しない形は、直した文と崩した文のコードを両方固定する。
+// 大文字の列名・裸の値関数などを受理しないのは `DISTINCT ON` の無い同形と同じ。
+// tracked: #4586
 // intentional: docs/design/select-distinct-on.md
 #[test]
-fn valid_names_keep_prefix_mismatch_code() {
+fn prefix_mismatch_code_follows_name_resolution() {
     let (core, _g) = build("sql25-don-ctx-valid-names", &ROWS, None);
     let ctx = ctx_for("tenant-a", true);
     exec_ddl(&core, &ctx, "CREATE VIEW vn AS SELECT grp, id FROM dv");
-    let forms = [
-        ("GRP", ""),
+    const CTE: &str = "WITH c AS (SELECT grp, id FROM dv) ";
+    let sources = [("", "dv"), ("", "vn"), (CTE, "c")];
+    let statement = |head: &str, from: &str, items: &str, tail: &str, order: &str| {
+        let items = items.replace("{from}", from);
+        format!("{head}SELECT DISTINCT ON (grp) {items} FROM {from}{tail} ORDER BY {order}")
+    };
+    let code = |sql: &str| {
+        core.execute_sql(&ctx, sql)
+            .map(|_| ())
+            .map_err(|e| e.wire_code().to_string())
+    };
+    let accepted = [
         ("\"grp\"", ""),
-        ("grp, ID", ""),
-        ("x.grp", " AS_X"),
+        ("{from}.grp", ""),
         ("t.grp", " t"),
-        ("grp, current_schema", ""),
-        ("grp, current_date", ""),
-        ("grp, current_user", ""),
-        ("grp, CAST(id AS text)", ""),
         ("grp, CASE WHEN id > 1 THEN grp ELSE 'z' END", ""),
-        ("grp", " WHERE GRP = 'k'"),
-        ("grp", " WHERE grp IN (SELECT grp FROM dw)"),
-        ("grp", " WHERE EXISTS (SELECT id FROM dw)"),
-        ("grp", " WHERE grp = current_user"),
         ("grp", " WHERE false OR true"),
     ];
-    let mut bad = Vec::new();
-    for (items, tail) in forms {
-        for (head, from) in [
-            ("", "dv"),
-            ("", "vn"),
-            ("WITH c AS (SELECT grp, id FROM dv) ", "c"),
-        ] {
-            let (items, tail) = match tail {
-                " AS_X" => (items.replace("x.", &format!("{from}.")), ""),
-                other => (items.to_string(), other),
-            };
-            let q = |order: &str| {
-                format!("{head}SELECT DISTINCT ON (grp) {items} FROM {from}{tail} ORDER BY {order}")
-            };
-            let good = core.execute_sql(&ctx, &q("grp, id")).map(|_| ());
-            let broken = core
-                .execute_sql(&ctx, &q("id"))
-                .map(|_| ())
-                .map_err(|e| e.wire_code().to_string());
-            if good.is_ok() && broken != Err("42P10".to_string()) {
-                bad.push(q("id"));
-            }
+    for (items, tail) in accepted {
+        for (head, from) in sources {
+            let good = statement(head, from, items, tail, "grp, id");
+            assert_eq!(code(&good), Ok(()), "{good}");
+            let broken = statement(head, from, items, tail, "id");
+            assert_eq!(code(&broken), Err("42P10".to_string()), "{broken}");
         }
     }
-    assert!(bad.is_empty(), "{bad:#?}");
+    // 副問い合わせの述語は、表とビューでは受理し、`WITH` 主クエリでは受理しない。
+    for tail in [
+        " WHERE grp IN (SELECT grp FROM dw)",
+        " WHERE EXISTS (SELECT id FROM dw)",
+    ] {
+        for (head, from) in sources {
+            let (good_want, broken_want) = if head.is_empty() {
+                (Ok(()), "42P10")
+            } else {
+                (Err("42601".to_string()), "42601")
+            };
+            let good = statement(head, from, "grp", tail, "grp, id");
+            assert_eq!(code(&good), good_want, "{good}");
+            let broken = statement(head, from, "grp", tail, "id");
+            assert_eq!(code(&broken), Err(broken_want.to_string()), "{broken}");
+        }
+    }
+    let rejected = [
+        ("GRP", "", "42703", "42703"),
+        ("grp, ID", "", "42703", "42703"),
+        ("grp, current_schema", "", "42703", "42703"),
+        ("grp, current_user", "", "42703", "42703"),
+        ("grp", " WHERE GRP = 'k'", "42703", "42703"),
+        ("grp", " WHERE grp = current_user", "42703", "42703"),
+        ("grp, current_date", "", "0A000", "42P10"),
+        ("grp, CAST(id AS text)", "", "0A000", "42P10"),
+    ];
+    for (items, tail, good_code, broken_code) in rejected {
+        for (head, from) in sources {
+            let good = statement(head, from, items, tail, "grp, id");
+            assert_eq!(code(&good), Err(good_code.to_string()), "{good}");
+            let broken = statement(head, from, items, tail, "id");
+            assert_eq!(code(&broken), Err(broken_code.to_string()), "{broken}");
+        }
+    }
+    // `DISTINCT ON` を外した同じ形も、名前の解決は同じ。
+    for sql in [
+        "SELECT GRP FROM dv",
+        "SELECT grp, current_user FROM dv",
+        "SELECT grp, current_schema FROM vn",
+    ] {
+        assert_eq!(code(sql), Err("42703".to_string()), "{sql}");
+    }
+    // 列別名（ビュー・CTE・派生表）は別名が公開名で、元の列名は見えない。
+    exec_ddl(
+        &core,
+        &ctx,
+        "CREATE VIEW va (a, b) AS SELECT grp, owner FROM dv",
+    );
+    for (head, from) in [
+        ("", "va"),
+        ("WITH c (a, b) AS (SELECT grp, owner FROM dv) ", "c"),
+        ("", "(SELECT grp, owner FROM dv) s (a, b)"),
+    ] {
+        let on = format!("{head}SELECT DISTINCT ON (a) a FROM {from}");
+        let good = format!("{on} ORDER BY a, b");
+        assert_eq!(code(&good), Ok(()), "{good}");
+        for (tail, want) in [
+            (" ORDER BY b", "42P10"),
+            (" WHERE a = 'k' ORDER BY b", "42P10"),
+            (" ORDER BY grp", "42703"),
+            (" WHERE grp = 'k' ORDER BY b", "42703"),
+        ] {
+            let broken = format!("{on}{tail}");
+            assert_eq!(code(&broken), Err(want.to_string()), "{broken}");
+        }
+    }
 }
 
 fn exec_ddl(core: &EngineCore, ctx: &PolicyContext, sql: &str) {

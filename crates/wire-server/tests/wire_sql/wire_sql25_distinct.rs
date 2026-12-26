@@ -576,6 +576,31 @@ fn distinct_on_with_main_over_simple_and_extended() {
         expect_error_response_with_sqlstate(&mut stream, "42703");
         assert_eq!(read_ready_for_query_status(&mut stream), b'I', "{sql}");
     }
+
+    // パラメータを含む文は、列が揃っていれば先頭一致の不一致（42P10）のまま。`WITH` と
+    // 派生表はパラメータ自体を受理しない。
+    for (sql, code) in [
+        (
+            "SELECT DISTINCT ON (lang) lang FROM docs WHERE lang = $1 ORDER BY id",
+            "42P10",
+        ),
+        (
+            "WITH c AS (SELECT lang, id FROM docs) SELECT DISTINCT ON (lang) lang FROM c \
+             WHERE lang = $1 ORDER BY id",
+            "42601",
+        ),
+        (
+            "SELECT DISTINCT ON (lang) lang FROM (SELECT lang, id FROM docs) s WHERE lang = $1 \
+             ORDER BY id",
+            "42601",
+        ),
+    ] {
+        send_length_prefixed_message(&mut stream, b'P', &parse_body("", sql, 0));
+        send_length_prefixed_message(&mut stream, b'D', b"S\0");
+        send_length_prefixed_message(&mut stream, b'S', &[]);
+        expect_error_response_with_sqlstate(&mut stream, code);
+        assert_eq!(read_ready_for_query_status(&mut stream), b'I', "{sql}");
+    }
 }
 
 /// `RowDescription` 本文の列名（列ごとに名前＋18 バイトの属性）。
