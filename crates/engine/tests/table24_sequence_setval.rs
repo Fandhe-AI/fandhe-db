@@ -605,3 +605,373 @@ fn works_in_a_session_that_has_temp_tables() {
     assert_eq!(nv(&core, "alice", &mut s, "s"), 11);
     assert_eq!(sv(&core, "alice", &mut s, "SELECT lastval()"), 11);
 }
+
+// --- 大きい整数を含む式（Issue #4599）。期待値は PostgreSQL 17 との照合（scripts/pg17_compare/setval_expr）。
+
+/// 範囲を `bigint` 全体に広げた採番 `w` を足した fixture。
+fn wide_fixture(label: &str) -> (std::path::PathBuf, CleanupGuard, EngineCore, SessionState) {
+    let (path, guard, core, mut s) = fixture(label);
+    ok(
+        &core,
+        "sys",
+        &mut s,
+        "CREATE SEQUENCE w MINVALUE -9223372036854775808",
+    );
+    (path, guard, core, s)
+}
+
+/// `setval('w', <expr>, false)` が `expected` を返し、次の採番がその値そのものになる。
+fn assert_sets(core: &EngineCore, s: &mut SessionState, expr: &str, expected: i64) {
+    let sql = format!("SELECT setval('w', {expr}, false)");
+    assert_eq!(sv(core, "alice", s, &sql), expected, "{sql}");
+    assert_eq!(nv(core, "alice", s, "w"), expected, "{sql}");
+}
+
+#[test]
+fn setval_large_integers_through_functions_are_exact() {
+    let (_p, _g, core, mut s) = wide_fixture("setval-big-values");
+    for v in [
+        9_007_199_254_740_991_i64,
+        9_007_199_254_740_992,
+        9_007_199_254_740_993,
+        9_223_372_036_854_775_806,
+        i64::MAX,
+    ] {
+        assert_sets(&core, &mut s, &format!("abs({v})"), v);
+        assert_sets(&core, &mut s, &format!("abs(-{v})"), v);
+        assert_sets(&core, &mut s, &format!("nullif({v}, 1)"), v);
+        assert_sets(&core, &mut s, &format!("nullif(-{v}, 1)"), -v);
+    }
+    assert_sets(&core, &mut s, "nullif(-9223372036854775808, 1)", i64::MIN);
+    assert_sets(&core, &mut s, "0 - 9223372036854775808", i64::MIN);
+    for (expr, expected) in [
+        (
+            "nullif(9007199254740993, 9007199254740992)",
+            9_007_199_254_740_993,
+        ),
+        ("coalesce(NULL, 9007199254740993)", 9_007_199_254_740_993),
+        (
+            "coalesce(NULL, abs(9007199254740993))",
+            9_007_199_254_740_993,
+        ),
+        (
+            "CASE WHEN 1 > 0 THEN 9007199254740993 ELSE 1 END",
+            9_007_199_254_740_993,
+        ),
+        ("(9007199254740993)", 9_007_199_254_740_993),
+        (
+            "greatest(9007199254740993, 9007199254740992)",
+            9_007_199_254_740_993,
+        ),
+        (
+            "least(9007199254740993, 9007199254740992)",
+            9_007_199_254_740_992,
+        ),
+        ("abs(9007199254740993) + 1", 9_007_199_254_740_994),
+        ("coalesce(5, abs(9007199254740993)) / 2", 2),
+    ] {
+        assert_sets(&core, &mut s, expr, expected);
+    }
+    for sql in [
+        "SELECT setval('w', 5, abs(9007199254740993) > 0)",
+        "SELECT setval('w', 5, nullif(9007199254740993, 9007199254740992) > 9007199254740992)",
+    ] {
+        assert_eq!(sv(&core, "alice", &mut s, sql), 5, "{sql}");
+        assert_eq!(nv(&core, "alice", &mut s, "w"), 6, "{sql}");
+    }
+}
+
+#[test]
+fn setval_large_integer_rejections_keep_the_current_value() {
+    let (_p, _g, core, mut s) = wide_fixture("setval-big-reject");
+    ok(&core, "alice", &mut s, "SELECT setval('w', 50)");
+    let mut expected_next = 51;
+    for (expr, expected) in [
+        ("trunc(5)", "42883"),
+        ("trunc(9007199254740993)", "42883"),
+        ("trunc(9223372036854775807)", "42883"),
+        ("trunc(-9223372036854775808)", "42883"),
+        ("floor(9007199254740993)", "42883"),
+        ("9007199254740993 + 1.5", "42883"),
+        // 倍精度だけを扱う関数へ 2^53 超を渡すと、丸めずに拒否する（PostgreSQL は numeric で評価する）。
+        (
+            "CASE WHEN trunc(9007199254740993) > 0 THEN 1 ELSE 2 END",
+            "22003",
+        ),
+        ("abs(-9223372036854775808)", "22003"),
+        ("abs(9223372036854775807) + 1", "22003"),
+        // `bigint` を超える値は PostgreSQL では numeric 型で、`setval` の型が合わない。
+        ("abs(9223372036854775808)", "42883"),
+        ("nullif(9223372036854775808, 1)", "42883"),
+        ("9223372036854775808 / 3", "22003"),
+        ("9223372036854775808 - 1", "22003"),
+        // 2^63 は `0 - 9223372036854775808` の字面だけで使える。値が同じになる他の形は拒否する。
+        ("0 - abs(9223372036854775808)", "22003"),
+        ("0 - nullif(9223372036854775808, 1)", "22003"),
+        ("0 - coalesce(NULL, 9223372036854775808)", "22003"),
+        ("(1 - 1) - 9223372036854775808", "22003"),
+    ] {
+        let sql = format!("SELECT setval('w', {expr})");
+        assert_eq!(code(&core, "alice", &mut s, &sql), expected, "{sql}");
+        assert_eq!(nv(&core, "alice", &mut s, "w"), expected_next, "{sql}");
+        expected_next += 1;
+
+        // 明示トランザクションで失敗して巻き戻しても現在値は変わらない。
+        let mut session = SessionState::default();
+        let mut txn = core.new_session_transaction();
+        txn_run(&core, "alice", &mut session, &mut txn, "BEGIN").expect("begin");
+        let err = txn_run(&core, "alice", &mut session, &mut txn, &sql).expect_err("must fail");
+        assert_eq!(err.wire_code(), expected, "{sql}");
+        txn_run(&core, "alice", &mut session, &mut txn, "ROLLBACK").expect("rollback");
+        drop(txn);
+        assert_eq!(nv(&core, "alice", &mut s, "w"), expected_next, "{sql}");
+        expected_next += 1;
+    }
+    let SqlOutcome::Query(q) = ok(
+        &core,
+        "alice",
+        &mut s,
+        "SELECT setval('w', nullif(9007199254740993, 9007199254740993))",
+    ) else {
+        panic!("expected a query result");
+    };
+    assert_eq!(q.rows[0].cells, vec![Cell::Null]);
+    assert_eq!(nv(&core, "alice", &mut s, "w"), expected_next);
+    assert_eq!(
+        code(
+            &core,
+            "alice",
+            &mut s,
+            "SELECT setval('nope', abs(9007199254740993))"
+        ),
+        "42P01"
+    );
+}
+
+/// 大きい整数をどの式へ渡しても内部エラーにしない。失敗した形は現在値を変えない。
+#[test]
+fn setval_large_integers_never_raise_internal_errors() {
+    let (_p, _g, core, mut s) = wide_fixture("setval-big-sweep");
+    let forms = [
+        "{x}",
+        "-({x})",
+        "abs({x})",
+        "floor({x})",
+        "ceil({x})",
+        "sign({x})",
+        "sqrt({x})",
+        "ln({x})",
+        "log({x})",
+        "log({x}, {x})",
+        "exp({x})",
+        "round({x})",
+        "round({x}, 1)",
+        "round(1.5, {x})",
+        "trunc({x})",
+        "trunc({x}, 1)",
+        "trunc(1.5, {x})",
+        "mod({x}, 3)",
+        "power({x}, 1)",
+        "power(2, {x})",
+        "{x} % 3",
+        "{x} + 1",
+        "{x} - 1",
+        "{x} * 1",
+        "{x} / 3",
+        "{x} + 1.5",
+        "{x} = {x}",
+        "{x} > 1.5",
+        "1.5 < {x}",
+        "{x} IS NULL",
+        "{x} IS DISTINCT FROM 1",
+        "{x} BETWEEN 1 AND 2",
+        "{x} IN (1, 2)",
+        "nullif({x}, 1)",
+        "nullif(1, {x})",
+        "nullif(1.5, {x})",
+        "coalesce({x}, 1.5)",
+        "greatest({x}, 1.5)",
+        "least({x}, 1)",
+        "CASE {x} WHEN 1 THEN 1 ELSE 2 END",
+        "CASE WHEN trunc({x}) > 0 THEN 1 ELSE 2 END",
+        "CAST({x} AS smallint)",
+        "CAST({x} AS integer)",
+        "CAST({x} AS bigint)",
+        "CAST({x} AS real)",
+        "CAST({x} AS double precision)",
+        "CAST({x} AS numeric)",
+        "CAST({x} AS text)",
+        "CAST({x} AS boolean)",
+        "CAST({x} AS oid)",
+        "CAST({x} AS regclass)",
+        "CAST({x} AS regtype)",
+        "CAST(abs({x}) AS oid)",
+        "CAST(abs({x}) AS regclass)",
+        "CAST(nullif({x}, 1) AS oid)",
+        "CAST(nullif(1.5, {x}) AS oid)",
+        "CAST(greatest({x}, 1) AS oid)",
+        "CAST(least({x}, 1.5) AS oid)",
+        "CAST(coalesce({x}, 1) AS oid)",
+        "CAST(coalesce(NULL, {x}) AS oid)",
+        "CAST(coalesce({x}, 1.5) AS oid)",
+        "CAST(coalesce(1.5, {x}) AS oid)",
+        "CAST(coalesce(1.5, {x}) AS regclass)",
+        "CAST(ARRAY[abs({x})] AS oid[])",
+        "abs({x}) % 3",
+        "coalesce(NULL, {x}) % 3",
+        "CAST(abs({x}) AS double precision)",
+        "{x} || 'a'",
+        "length(concat({x}, 'a'))",
+        "left('abc', {x})",
+        "right('abc', {x})",
+        "substr('abc', {x})",
+        "substr('abc', 1, {x})",
+        "lpad('a', {x})",
+        "rpad('a', {x}, 'b')",
+        "split_part('a,b', ',', {x})",
+        "replace({x}, 'a', 'b')",
+        "lower({x})",
+        "md5({x})",
+        "position({x}, 'a')",
+        "to_json({x})",
+        "json_build_array({x})",
+        "json_build_object('k', {x})",
+        "json_build_object({x}, 1)",
+        "jsonb_build_array({x})",
+        "justify_hours({x})",
+        "date_part('year', {x})",
+        "vec_norm({x})",
+        "array_length(ARRAY[{x}], 1)",
+        "cardinality(ARRAY[{x}])",
+        "(ARRAY[1, 2])[{x}]",
+    ];
+    let inputs = [
+        "9007199254740993",
+        "9223372036854775807",
+        "abs(9007199254740993)",
+        "9223372036854775808",
+    ];
+    let mut next = 100;
+    ok(&core, "alice", &mut s, "SELECT setval('w', 100, false)");
+    let mut internal: Vec<String> = Vec::new();
+    for form in forms {
+        for x in inputs {
+            let expr = form.replace("{x}", x);
+            // 文字列・JSON の結果は、文字列との比較にすると型検査を通って評価器まで届く。
+            for sql in [
+                format!("SELECT setval('w', {expr})"),
+                format!("SELECT setval('w', 5, ({expr}) > 0)"),
+                format!("SELECT setval('w', 5, ({expr}) = '0')"),
+                format!("SELECT setval('w', 5, ({expr}) ->> 0 = '0')"),
+            ] {
+                match run(&core, "alice", &mut s, &sql) {
+                    Ok(_) => {
+                        ok(&core, "alice", &mut s, "SELECT setval('w', 100, false)");
+                        next = 100;
+                    }
+                    Err(e) if e.wire_code() == "XX000" => internal.push(sql),
+                    Err(_) => {
+                        assert_eq!(nv(&core, "alice", &mut s, "w"), next, "{sql}");
+                        next += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(internal.is_empty(), "internal errors: {internal:#?}");
+}
+
+/// json 型の関数は 2^53 超の整数を十進のまま書き、倍精度と混ざる式の整数への変換は丸めず拒否する。
+// intentional: docs/design/sequence-namespace-and-ledger.md
+#[test]
+fn setval_large_integers_in_text_json_and_casts_are_exact_or_rejected() {
+    let (_p, _g, core, mut s) = wide_fixture("setval-big-text");
+    for (text, expected) in [
+        (
+            "json_build_array(9007199254740993) ->> 0",
+            "9007199254740993",
+        ),
+        (
+            "json_build_object('k', abs(9007199254740993)) ->> 'k'",
+            "9007199254740993",
+        ),
+        (
+            "json_build_object(9007199254740993, 1) ->> '9007199254740993'",
+            "1",
+        ),
+    ] {
+        for (literal, matched) in [(expected, true), ("9007199254740992", false)] {
+            let sql = format!("SELECT setval('w', 5, ({text}) = '{literal}')");
+            assert_eq!(sv(&core, "alice", &mut s, &sql), 5, "{sql}");
+            let next = if matched { 6 } else { 5 };
+            assert_eq!(nv(&core, "alice", &mut s, "w"), next, "{sql}");
+        }
+    }
+    ok(&core, "alice", &mut s, "SELECT setval('w', 50)");
+    // `jsonb_build_*` は 2^53 超を受け付けない。
+    for (next, json) in [
+        (51, "jsonb_build_array(9007199254740993) ->> 0"),
+        (52, "jsonb_build_object('k', 9007199254740993) ->> 'k'"),
+    ] {
+        let sql = format!("SELECT setval('w', 5, ({json}) = '1')");
+        assert_eq!(code(&core, "alice", &mut s, &sql), "0A000", "{sql}");
+        assert_eq!(nv(&core, "alice", &mut s, "w"), next, "{sql}");
+    }
+    let sql = "SELECT setval('w', CAST(nullif(9007199254740993, 1.0) AS bigint))";
+    assert_eq!(code(&core, "alice", &mut s, sql), "22003", "{sql}");
+    assert_eq!(nv(&core, "alice", &mut s, "w"), 53, "{sql}");
+}
+
+/// 種別を確定できない整数の式の `oid` への変換は、値か定義済みの SQLSTATE になる。
+#[test]
+fn setval_large_integer_oid_casts_have_defined_results() {
+    let (_p, _g, core, mut s) = wide_fixture("setval-big-oid");
+    for expr in [
+        "CAST(abs(5) AS oid) > 0",
+        // int4 を超え `oid` の範囲に収まる値は `int8` の規則で変換する。
+        "CAST(abs(3000000000) AS oid) > 0",
+    ] {
+        let sql = format!("SELECT setval('w', 5, {expr})");
+        assert_eq!(sv(&core, "alice", &mut s, &sql), 5, "{sql}");
+        assert_eq!(nv(&core, "alice", &mut s, "w"), 6, "{sql}");
+    }
+    for (next, (expr, expected)) in (7..).zip([
+        ("CAST(abs(9007199254740993) AS oid) > 0", "22003"),
+        ("CAST(abs(9007199254740993) AS oid) = '0'", "22003"),
+        ("CAST(nullif(9007199254740993, 1) AS oid) > 0", "22003"),
+        ("CAST(coalesce(NULL, 9007199254740993) AS oid) > 0", "22003"),
+        ("CAST(coalesce(1.5, 9007199254740993) AS oid) > 0", "42846"),
+    ]) {
+        let sql = format!("SELECT setval('w', 5, {expr})");
+        assert_eq!(code(&core, "alice", &mut s, &sql), expected, "{sql}");
+        assert_eq!(nv(&core, "alice", &mut s, "w"), next, "{sql}");
+    }
+}
+
+/// `%` の受理範囲は `INSERT` の値で広げない。
+#[test]
+fn insert_modulo_of_large_integer_expressions_stays_rejected() {
+    let (_p, _g, core, mut s) = wide_fixture("setval-big-rem");
+    ok(&core, "alice", &mut s, "CREATE TABLE r (id INT, n BIGINT)");
+    for (expr, expected) in [
+        ("(coalesce(9007199254740993, 1)) % 3", "22003"),
+        ("(coalesce(5, 9007199254740993)) % 3", "42883"),
+        ("coalesce(NULL, 9007199254740993) % 3", "22003"),
+    ] {
+        let sql = format!("INSERT INTO r (id, n) VALUES (1, {expr})");
+        assert_eq!(code(&core, "alice", &mut s, &sql), expected, "{sql}");
+    }
+}
+
+#[test]
+fn plpgsql_setval_accepts_a_large_variable_through_abs() {
+    let (_p, _g, core, mut s) = wide_fixture("setval-big-plpgsql");
+    ok(
+        &core,
+        "alice",
+        &mut s,
+        "DO $$ DECLARE x BIGINT := 9007199254740993; \
+         BEGIN PERFORM setval('w', abs(x)); END $$",
+    );
+    assert_eq!(nv(&core, "alice", &mut s, "w"), 9_007_199_254_740_994);
+}

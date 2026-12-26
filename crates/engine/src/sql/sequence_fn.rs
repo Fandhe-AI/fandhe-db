@@ -58,7 +58,8 @@ fn result_cell(f: &ValidatedSequenceFunction, cell: Cell) -> QueryResult {
 fn eval_setval_expr(
     session: &SessionState,
     expr: &Expr,
-) -> Result<(Cell, Option<ColumnType>, ExprType), SqlSurfaceError> {
+    accepts: fn(Option<&ColumnType>, ExprType) -> bool,
+) -> Result<Cell, SqlSurfaceError> {
     let unsupported = || {
         SqlSurfaceError::feature_not_supported("setval arguments support only constant expressions")
     };
@@ -83,9 +84,12 @@ fn eval_setval_expr(
             }
             other => other?,
         };
+    // PostgreSQL と同じく、引数の型の不一致は評価より先に拒否する。
+    if !accepts(result_ty.as_ref(), ty) {
+        return Err(setval_type_mismatch());
+    }
     let value = crate::sql::udf_call::eval(&bound, 0, &[])?;
-    let cell = crate::sql::const_select::expr_value_to_cell(value, result_ty.as_ref())?;
-    Ok((cell, result_ty, ty))
+    crate::sql::const_select::expr_value_to_cell(value, result_ty.as_ref())
 }
 
 fn setval_type_mismatch() -> SqlSurfaceError {
@@ -102,16 +106,16 @@ fn setval_values(
         SetvalArg::Value(v) => Some(*v),
         SetvalArg::Null => None,
         SetvalArg::Expr(e) => {
-            let (cell, ty, _) = eval_setval_expr(session, e)?;
-            if !matches!(
-                ty,
-                Some(ColumnType::SmallInt | ColumnType::Integer | ColumnType::BigInt)
-            ) {
-                return Err(setval_type_mismatch());
-            }
-            match cell {
+            let integer = |col: Option<&ColumnType>, _| {
+                matches!(
+                    col,
+                    Some(ColumnType::SmallInt | ColumnType::Integer | ColumnType::BigInt)
+                )
+            };
+            match eval_setval_expr(session, e, integer)? {
                 Cell::SignedInteger(v) => Some(v),
-                // 整数モードは 2^53 を超える整数を scale 0 の numeric で運ぶ。
+                // 整数モードは 2^53 を超える整数を scale 0 の numeric で運ぶ。`bigint` に
+                // 収まらない値は PostgreSQL では numeric 型なので、型の不一致にする。
                 Cell::Numeric(d) => Some(
                     d.to_string()
                         .parse::<i64>()
@@ -125,9 +129,9 @@ fn setval_values(
     let is_called = match is_called {
         SetvalArg::Value(v) => Some(*v),
         SetvalArg::Null => None,
-        SetvalArg::Expr(e) => match eval_setval_expr(session, e)? {
-            (Cell::Bool(b), _, ExprType::Bool) => Some(b),
-            (Cell::Null, _, ExprType::Bool) => None,
+        SetvalArg::Expr(e) => match eval_setval_expr(session, e, |_, ty| ty == ExprType::Bool)? {
+            Cell::Bool(b) => Some(b),
+            Cell::Null => None,
             _ => return Err(setval_type_mismatch()),
         },
     };
