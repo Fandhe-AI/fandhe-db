@@ -212,6 +212,7 @@ fn explicit_transactions_keep_consumed_values() {
     assert_eq!(next(&core, &mut s, "sq"), 11);
 }
 
+// intentional: docs/design/sequence-namespace-and-ledger.md
 #[test]
 fn read_only_and_non_volatile_bodies_cannot_consume() {
     let (core, _g, mut s) = setup("sql4587_temp_readonly");
@@ -254,24 +255,24 @@ fn names_resolve_like_a_persistent_table_scan() {
     assert_eq!(both(&core, &mut s, "sq"), 1);
     assert_eq!(both(&core, &mut s, "public.sq"), 3);
     assert_eq!(both(&core, &mut s, "other.sq"), 100);
-    // Parse の後の `SET search_path` は、実行時の解決に従うか、陳腐化として拒否する。
-    let sql = "SELECT nextval('sq') FROM one";
-    let prepared = core
-        .parse_sql_prepared_with_declared_in_session(&s, sql, &[])
-        .unwrap_or_else(|e| panic!("{e:?}"));
+    // Parse の後の `SET search_path` は、永続表の走査と同じく実行時の解決に従う。
+    let prepare = |s: &SessionState, table: &str| {
+        let sql = format!("SELECT nextval('sq') FROM {table}");
+        core.parse_sql_prepared_with_declared_in_session(s, &sql, &[])
+            .unwrap_or_else(|e| panic!("{e:?}"))
+    };
+    let prepared = [prepare(&s, "pt"), prepare(&s, "one")];
     run(&core, &mut s, "SET search_path TO other, public");
-    let bound = core.bind_prepared_in_session(&s, &prepared, &[]);
-    let executed = bound.and_then(|p| core.execute_parsed_in_session(&ctx("alice"), &mut s, &p));
-    match executed {
-        Ok(out) => assert_eq!(grid(Ok(out)), vec![vec![102]]),
-        Err(e) => assert_eq!(e.wire_code(), "0A000"),
+    for (prepared, want) in prepared.iter().zip([102, 103]) {
+        let out = core
+            .bind_prepared_in_session(&s, prepared, &[])
+            .and_then(|p| core.execute_parsed_in_session(&ctx("alice"), &mut s, &p));
+        assert_eq!(grid(out), vec![vec![want]]);
     }
     assert_eq!(
         grid(auto(&core, &mut s, "SELECT nextval('public.sq')")),
         vec![vec![5]]
     );
-    let via_path = grid(auto(&core, &mut s, sql))[0][0];
-    assert!(via_path >= 102, "search_path resolves other.sq: {via_path}");
 }
 
 /// 同名の永続表があっても、一時表の行と列定義だけを読む。
