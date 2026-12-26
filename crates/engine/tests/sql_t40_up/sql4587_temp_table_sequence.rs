@@ -551,6 +551,7 @@ fn ddl_in_transaction_closes_the_temp_scan() {
     }
 }
 
+// tracked: #4587
 /// text の `||` は STRICT で、定数の `NULL` があれば採番しない（PostgreSQL 17.11 と同じ消費数）。
 #[test]
 fn constant_null_concat_does_not_consume() {
