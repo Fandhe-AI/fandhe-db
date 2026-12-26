@@ -788,7 +788,9 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
   `0 - abs(9223372036854775808)` のように値が同じになる他の形と、それ以外の整数演算の被演算子は
   `22003`（この形の PostgreSQL 17 は未実測）。2^63 超の整数も `22003`。
 - `jsonb_build_array`／`jsonb_build_object` に 2^53 超が届く形は `0A000`（json 型の関数は十進のまま
-  書く）。
+  書く）。意図的な拒否: 2^53 超の整数は numeric の値として評価器に届き、`jsonb` の組み立て関数は
+  numeric の値を受け付けない。丸めた値を書かない fail-closed を保ち、`jsonb` の受理範囲は本 Issue で
+  広げない（この形の PostgreSQL 17 は未実測）。
 - 倍精度だけを扱う関数や小数との比較へ 2^53 超が届く形は `22003`。評価器が numeric 型を持たないまま
   丸めた値を返さないためで、PostgreSQL は numeric で評価して値を返す。
 - `%` の受理範囲は本 Issue で広げない。`abs(big) % 3` や `coalesce(NULL, big) % 3` は
