@@ -817,7 +817,6 @@ fn join_leaf_does_not_read_keywords_as_columns() {
 fn quoted_words_after_a_same_named_relation_stay_identifiers() {
     let (core, _g) = world("sql4530-relname", false);
     let mut s = session_for("alice");
-    let mut out = Vec::new();
     for sql in [
         "CREATE TABLE current_schemas (\"true\" BOOLEAN, id BIGINT PRIMARY KEY)",
         "INSERT INTO current_schemas (\"true\", id) VALUES (true, 1)",
@@ -835,13 +834,7 @@ fn quoted_words_after_a_same_named_relation_stay_identifiers() {
         "CREATE INDEX cs_i ON r.current_schemas (\"true\")",
         "CREATE TABLE r.child (id BIGINT PRIMARY KEY, p BIGINT REFERENCES r.current_schemas (\"true\"))",
     ] {
-        out.push(format!("{sql} => {}", run(&core, &mut s, sql)));
+        let r = core.execute_sql_in_session(&ctx("alice"), &mut s, sql);
+        assert!(r.is_ok(), "{sql}: {r:?}");
     }
-    assert!(
-        out.iter().all(|r| !["0A000|", "42601|", "42703|"]
-            .iter()
-            .any(|c| r.contains(&format!("=> {c}")))),
-        "{}",
-        out.join("\n")
-    );
 }
