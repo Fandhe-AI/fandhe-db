@@ -648,17 +648,20 @@ impl EngineCore {
                     let write_txn: &redb::WriteTransaction =
                         txn.temp_write_txn().ok_or_else(internal)?;
                     let schema = super::table_schema_in(write_txn, v.inner.table_name())?;
-                    let result = core.run_copy_to_scan(write_txn, ctx, session, &schema, &v)?;
+                    // 値は SCHEMA を持つ永続側（`self`）で解決し、走査だけを一時コアが行う。
+                    let writer = Self::schema_fn_writer(txn)?;
+                    let result = self.run_copy_to_with_schema_fn(ctx, session, writer, || {
+                        core.run_copy_to_scan(write_txn, ctx, session, &schema, &v)
+                    })?;
                     Ok(Some(super::CopyPlan::To(v.format, result, v.options)))
                 }
-                _ => Ok(Some(core.begin_copy_validated(
-                    ctx,
-                    session,
-                    crate::sql::allowlist::CopyStatement::To(v),
-                    None,
-                    None,
-                    None,
-                )?)),
+                _ => {
+                    let (read_txn, schema) = core.read_txn_with_schema(v.inner.table_name())?;
+                    let result = self.run_copy_to_with_schema_fn(ctx, session, None, || {
+                        core.run_copy_to_scan(&read_txn, ctx, session, &schema, &v)
+                    })?;
+                    Ok(Some(super::CopyPlan::To(v.format, result, v.options)))
+                }
             },
         }
     }
@@ -2418,7 +2421,9 @@ impl EngineCore {
             // 内部キーを表示名へ戻した後で JSON へ変換する（永続側の `ExplainJson` と同じ順序）。
             ParsedSql::ExplainJson(json_inner) => match json_inner.as_ref() {
                 ParsedSql::Statement(stmt @ Statement::Explain(_)) => {
-                    let outcome = core.execute_validated_in_session(ctx, session, stmt.clone())?;
+                    let outcome = self.run_with_schema_fn(ctx, session, None, stmt, |s| {
+                        core.execute_validated_in_session(ctx, s, stmt.clone())
+                    })?;
                     crate::sql::explain_json::outcome_to_json(core.scrub_outcome(ctx, outcome))
                 }
                 _ => Err(internal()),
@@ -2457,7 +2462,12 @@ impl EngineCore {
         let core = store.core()?;
         txn.ensure_temp_txn(&store)?;
         let gated = txn.temp_write_txn().ok_or_else(internal)?;
-        let outcome = match inner {
+        // `EXPLAIN (FORMAT JSON)` も中身の文で解決の時期を決める。
+        let read = match inner {
+            ParsedSql::ExplainJson(json_inner) => json_inner.as_ref(),
+            other => other,
+        };
+        let outcome = match read {
             // 値は SCHEMA を持つ永続側の Tx で解決する。
             ParsedSql::Statement(stmt) => {
                 let writer = Self::schema_fn_writer(txn)?;

@@ -147,7 +147,12 @@ impl EngineCore {
                     self.prepare_create_matview(binding, w, session, stmt)?
                 };
                 if after_ddl {
-                    super::txn_ddl::check_post_ddl_ctas_inner(session, prepared.stmt(), false)?;
+                    super::txn_ddl::check_post_ddl_ctas_inner(
+                        session,
+                        prepared.stmt(),
+                        false,
+                        false,
+                    )?;
                 }
                 txn.mark_ddl_started();
                 let write_txn = txn.write_txn().ok_or_else(internal)?;

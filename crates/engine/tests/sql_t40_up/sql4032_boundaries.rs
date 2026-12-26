@@ -317,7 +317,6 @@ fn copy_select_with_schema_fn_is_rejected() {
     for sql in [
         "COPY (SELECT current_schema()) TO STDOUT",
         "COPY (SELECT CURRENT_SCHEMAS(true)) TO STDOUT",
-        "COPY (SELECT current_schema ( ) FROM t) TO STDOUT",
         "COPY (SELECT current_schema) TO STDOUT",
         "COPY (SELECT (current_schema)) TO STDOUT",
         "COPY (SELECT pg_catalog.current_schema()) TO STDOUT",
@@ -331,6 +330,20 @@ fn copy_select_with_schema_fn_is_rejected() {
             t.starts_with("0A000|") || t.starts_with("42601|"),
             "{sql}: {t}"
         );
+    }
+}
+
+/// 表を読む `COPY (SELECT current_schema() ...)` は、同じ Tx の変更を読んで確定させた世界と同じ結果になる。
+#[test]
+fn copy_select_with_schema_fn_over_a_table_matches_the_oracle() {
+    for sql in [
+        "COPY (SELECT current_schema ( ) FROM t) TO STDOUT",
+        "COPY (SELECT id FROM t WHERE body <> current_schema()) TO STDOUT",
+    ] {
+        let t = copy_in_world(World::Target, false, PATH_FIRST, sql, b"");
+        let o = copy_in_world(World::Oracle, false, PATH_FIRST, sql, b"");
+        assert!(t.starts_with("TO "), "{sql}: {t}");
+        assert_eq!(t, o, "{sql}");
     }
 }
 

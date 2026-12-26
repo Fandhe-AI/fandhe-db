@@ -228,11 +228,11 @@ fn reject_non_constant_with(expr: &Expr, allow_placeholders: bool) -> Result<(),
     }
 }
 
-/// 式木に `current_schema`／`current_schemas`（関数形・裸の `current_schema`）を含むか
-/// （TABLE-27 (7)・Issue #1718）。`Expr` の全 variant を網羅し `_ =>` を置かない。
-/// 呼び出し元は `core.rs` の FROM なし SELECT の実行腕で、含まない文では SCHEMA の照会
-/// （probe）を一切行わないための判定に使う。
-fn expr_any(expr: &Expr, hit: &dyn Fn(&Expr) -> bool) -> bool {
+/// 式木のいずれかの節点が `hit` を満たすか（`current_schema` 系の有無の判定などに使う。
+/// TABLE-27 (7)・Issue #1718）。`Expr` の全 variant を網羅し `_ =>` を置かない。
+/// 呼び出し元は `core.rs` の FROM なし SELECT の実行腕（含まない文では SCHEMA の照会
+/// （probe）を一切行わないための判定）と、`sql::sequence_scan::split`（定数でない引数の検出）。
+pub(crate) fn expr_any(expr: &Expr, hit: &dyn Fn(&Expr) -> bool) -> bool {
     if hit(expr) {
         return true;
     }
