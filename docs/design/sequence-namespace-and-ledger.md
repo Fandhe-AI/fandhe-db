@@ -738,6 +738,9 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 - 引数の型の不一致は評価より先に `42883` にする（PostgreSQL と同じ順）。名前の解決（`42P01`・`42809`）が
   先である順は変えない。
 - 失敗した `setval` は採番の現在値を変えない。
+- 種別を束縛時に確定できない整数の式（`abs`・`NULLIF`・`COALESCE` など）の `oid`・`reg*` への変換は、
+  int4 を超える値を `int8` の規則（範囲外は `22003`）、非整数を `42846` にする。この変換は `setval` 以外の
+  位置でも同じ（従来は `XX000`）。
 
 ### 実測（PostgreSQL 17.11。2026-12-26。`scripts/pg17_compare/setval_expr/forms.scn`）
 
@@ -759,6 +762,9 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 | `CASE WHEN trunc(big) > 0 …` | 値 | `XX000` | `22003` |
 | `abs(2^63 + 1)` など 2^63 超の整数 | `42883` | `22003` | `22003`（変更なし） |
 | `big IS DISTINCT FROM …` を条件にした `CASE` | 値 | `0A000` | `0A000`（変更なし） |
+| `CAST(abs(big) AS oid) > 0`・`nullif`・`coalesce(NULL, …)` | `22003` | `XX000` | `22003` |
+| `CAST(coalesce(1.5, big) AS oid) > 0` | `42846` | 未実測 | `42846` |
+| `abs(big) % 3`・`coalesce(NULL, big) % 3` | 値 | 未実測 | 拒否（`setval` は値を返さない） |
 
 同じ式を他の位置で使った結果（`setval` 以外の経路の受理範囲は本 Issue で広げない）:
 
@@ -785,6 +791,8 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
   書く）。
 - 倍精度だけを扱う関数や小数との比較へ 2^53 超が届く形は `22003`。評価器が numeric 型を持たないまま
   丸めた値を返さないためで、PostgreSQL は numeric で評価して値を返す。
+- `%` の受理範囲は本 Issue で広げない。`abs(big) % 3` や `coalesce(NULL, big) % 3` は
+  `setval` と `INSERT` の値で拒否する（PostgreSQL 17 は値を返す）。
 - `IS DISTINCT FROM` を含む `setval` の式は、定数式の判定が受け付けず `0A000` のまま（本 Issue の
   整数の扱いとは別）。
 

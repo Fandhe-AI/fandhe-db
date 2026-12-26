@@ -10475,11 +10475,15 @@ fn rem_operator_error() -> SqlSurfaceError {
 }
 
 /// `%` の f64 レーンの被演算子が整数値と証明できるか（Issue #3273）。束縛済みの数値種別
-/// （[`numeric_kind`]。CASE／COALESCE／NULLIF の分岐型を透過する）が整数なら真。それ以外は
+/// （[`projection_kind`]。CASE／COALESCE／NULLIF の分岐型を透過する）が整数なら真。それ以外は
 /// 構文で、整数リテラル・整数列・疑似列 `id`・整数型への CAST と、それらの `+ - * %` だけを真とする
 /// （`/` は f64 の真の除算になりうるため含めない）。float8・小数リテラル・不明な型は偽（fail-closed）。
 fn rem_integer_operand(expr: &Expr, bound: &BoundExpr, env: &BindEnv<'_>) -> bool {
-    if numeric_kind(expr, bound, env).is_some_and(|k| k != NumericKind::Float4) {
+    // 整数モードの束縛でも投影の分類を使う（`%` の受理範囲を `INSERT` の値などで広げない）。
+    if matches!(
+        projection_kind(expr, bound, env.schema),
+        ProjKind::Num(NumericKind::Int2 | NumericKind::Int4 | NumericKind::Int8)
+    ) {
         return true;
     }
     rem_integer_syntax(expr, env)

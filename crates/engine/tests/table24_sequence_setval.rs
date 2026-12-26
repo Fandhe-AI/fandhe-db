@@ -802,6 +802,23 @@ fn setval_large_integers_never_raise_internal_errors() {
         "CAST({x} AS numeric)",
         "CAST({x} AS text)",
         "CAST({x} AS boolean)",
+        "CAST({x} AS oid)",
+        "CAST({x} AS regclass)",
+        "CAST({x} AS regtype)",
+        "CAST(abs({x}) AS oid)",
+        "CAST(abs({x}) AS regclass)",
+        "CAST(nullif({x}, 1) AS oid)",
+        "CAST(nullif(1.5, {x}) AS oid)",
+        "CAST(greatest({x}, 1) AS oid)",
+        "CAST(least({x}, 1.5) AS oid)",
+        "CAST(coalesce({x}, 1) AS oid)",
+        "CAST(coalesce(NULL, {x}) AS oid)",
+        "CAST(coalesce({x}, 1.5) AS oid)",
+        "CAST(coalesce(1.5, {x}) AS oid)",
+        "CAST(coalesce(1.5, {x}) AS regclass)",
+        "CAST(ARRAY[abs({x})] AS oid[])",
+        "abs({x}) % 3",
+        "coalesce(NULL, {x}) % 3",
         "CAST(abs({x}) AS double precision)",
         "{x} || 'a'",
         "length(concat({x}, 'a'))",
@@ -902,6 +919,47 @@ fn setval_large_integers_in_text_json_and_casts_are_exact_or_rejected() {
     let sql = "SELECT setval('w', CAST(nullif(9007199254740993, 1.0) AS bigint))";
     assert_eq!(code(&core, "alice", &mut s, sql), "22003", "{sql}");
     assert_eq!(nv(&core, "alice", &mut s, "w"), 53, "{sql}");
+}
+
+/// 種別を確定できない整数の式の `oid` への変換は、値か定義済みの SQLSTATE になる。
+#[test]
+fn setval_large_integer_oid_casts_have_defined_results() {
+    let (_p, _g, core, mut s) = wide_fixture("setval-big-oid");
+    for expr in [
+        "CAST(abs(5) AS oid) > 0",
+        // int4 を超え `oid` の範囲に収まる値は `int8` の規則で変換する。
+        "CAST(abs(3000000000) AS oid) > 0",
+    ] {
+        let sql = format!("SELECT setval('w', 5, {expr})");
+        assert_eq!(sv(&core, "alice", &mut s, &sql), 5, "{sql}");
+        assert_eq!(nv(&core, "alice", &mut s, "w"), 6, "{sql}");
+    }
+    for (next, (expr, expected)) in (7..).zip([
+        ("CAST(abs(9007199254740993) AS oid) > 0", "22003"),
+        ("CAST(abs(9007199254740993) AS oid) = '0'", "22003"),
+        ("CAST(nullif(9007199254740993, 1) AS oid) > 0", "22003"),
+        ("CAST(coalesce(NULL, 9007199254740993) AS oid) > 0", "22003"),
+        ("CAST(coalesce(1.5, 9007199254740993) AS oid) > 0", "42846"),
+    ]) {
+        let sql = format!("SELECT setval('w', 5, {expr})");
+        assert_eq!(code(&core, "alice", &mut s, &sql), expected, "{sql}");
+        assert_eq!(nv(&core, "alice", &mut s, "w"), next, "{sql}");
+    }
+}
+
+/// `%` の受理範囲は `INSERT` の値で広げない。
+#[test]
+fn insert_modulo_of_large_integer_expressions_stays_rejected() {
+    let (_p, _g, core, mut s) = wide_fixture("setval-big-rem");
+    ok(&core, "alice", &mut s, "CREATE TABLE r (id INT, n BIGINT)");
+    for (expr, expected) in [
+        ("(coalesce(9007199254740993, 1)) % 3", "22003"),
+        ("(coalesce(5, 9007199254740993)) % 3", "42883"),
+        ("coalesce(NULL, 9007199254740993) % 3", "22003"),
+    ] {
+        let sql = format!("INSERT INTO r (id, n) VALUES (1, {expr})");
+        assert_eq!(code(&core, "alice", &mut s, &sql), expected, "{sql}");
+    }
 }
 
 #[test]
