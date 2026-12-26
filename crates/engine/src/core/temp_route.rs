@@ -2449,7 +2449,7 @@ impl EngineCore {
 
     /// 明示・暗黙トランザクション内での一時表の文の実行（`execute_in_active_txn` の `SessionRouted` 腕）。
     pub(super) fn execute_temp_routed_in_txn<'e>(
-        &self,
+        &'e self,
         ctx: &PolicyContext,
         session: &mut SessionState,
         txn: &mut SessionTransaction<'e>,
@@ -2462,12 +2462,18 @@ impl EngineCore {
                 "this statement is not supported inside an explicit transaction",
             ));
         }
-        // 一時表はセッションローカルで他セッションの commit の影響を受けないため、この区間の読み取りは
-        // 明示トランザクションの読み取り集合へ記録しない（TABLE-44・SQL-38・Issue #2404）。
-        let _read_set_suspend = crate::sql::read_set::SuspendGuard::enter();
         let store = self.temp_store_for(ctx, session, routed)?;
         let core = store.core()?;
         txn.ensure_temp_txn(&store)?;
+        // 採番つきの走査は永続側の Tx も使う。一時表の読み取りだけを走査側で読み取り集合から外す。
+        if let ParsedSql::Statement(Statement::Scan(v)) = inner {
+            if crate::sql::sequence_scan::scan_calls_sequence(v, session.udfs()) {
+                return self.execute_scan_with_sequences(ctx, session, txn, v, Some(&store));
+            }
+        }
+        // 一時表はセッションローカルで他セッションの commit の影響を受けないため、この区間の読み取りは
+        // 明示トランザクションの読み取り集合へ記録しない（TABLE-44・SQL-38・Issue #2404）。
+        let _read_set_suspend = crate::sql::read_set::SuspendGuard::enter();
         let gated = txn.temp_write_txn().ok_or_else(internal)?;
         let outcome = match inner {
             // 値は SCHEMA を持つ永続側の Tx で解決する。
@@ -2535,23 +2541,6 @@ impl EngineCore {
             return Err(crate::sql::temp_catalog::temp_statement_stale());
         }
         let store = session.temp_rows_arc().ok_or_else(internal)?;
-        // Issue #4280: 一時表に対する採番付きの走査は Execute が共有束縛器の `0A000` で拒否する（受け皿 #4587）。
-        // Describe も採番項目を抜き取らず同じ束縛へ通し、Execute と同じ拒否にそろえる（成功しない）。
-        if let ParsedSql::Statement(crate::sql::allowlist::Statement::Scan(v)) = routed.inner() {
-            if crate::sql::sequence_scan::scan_calls_sequence(v, session.udfs()) {
-                let schema = store
-                    .core()?
-                    .describe_table_schema(None, None, v.table_name())?;
-                crate::sql::parser::bind_scan_with_dummy_flags(
-                    v,
-                    &schema,
-                    session.udfs(),
-                    dummy_equality_flags,
-                    limits,
-                )?;
-                return Err(crate::sql::sequence_scan::unsupported());
-            }
-        }
         store.core()?.describe_parsed_in_session_impl(
             session,
             routed.inner(),

@@ -1,0 +1,45 @@
+# 一時表の単一表走査での採番（Issue #4587）。値・順・消費数を照合する。
+Q CREATE TEMP TABLE tt (a int)
+Q INSERT INTO tt VALUES (3), (1), (2)
+Q CREATE SEQUENCE sq
+Q SELECT nextval('sq') FROM tt
+Q SELECT currval('sq')
+Q SELECT a + nextval('sq') FROM tt
+Q SELECT CASE WHEN a > 1 THEN nextval('sq') ELSE 0 END, a FROM tt
+Q SELECT nextval('sq'), a FROM tt ORDER BY a
+Q SELECT nextval('sq') AS n, a FROM tt ORDER BY n DESC LIMIT 1
+Q SELECT nextval('sq'), a FROM tt LIMIT 1
+Q SELECT nextval('sq'), a FROM tt ORDER BY a LIMIT 1 OFFSET 1
+Q SELECT nextval('sq'), a FROM tt ORDER BY a FETCH FIRST 1 ROWS WITH TIES
+Q SELECT nextval('sq')
+Q CREATE TEMP TABLE te (a int)
+Q SELECT nextval('sq') FROM te
+Q SELECT nextval('sq')
+Q BEGIN
+Q SELECT nextval('sq'), a FROM tt
+Q ROLLBACK
+Q SELECT nextval('sq')
+Q BEGIN READ ONLY
+Q SELECT nextval('sq') FROM tt
+Q ROLLBACK
+Q BEGIN READ ONLY
+Q SELECT nextval('sq') FROM te
+Q ROLLBACK
+Q SELECT nextval('nope') FROM tt
+Q SELECT nextval('nope') FROM te
+Q SELECT nextval('sq')
+Q CREATE TEMP TABLE tc (a int) ON COMMIT DELETE ROWS
+Q BEGIN
+Q INSERT INTO tc VALUES (1), (2)
+Q SELECT nextval('sq'), a FROM tc
+Q COMMIT
+Q SELECT nextval('sq'), a FROM tc
+Q SELECT nextval('sq')
+# 拡張クエリ。
+P s SELECT nextval($1), a FROM tt ORDER BY a
+D S s
+B p s sq
+D P p
+E p
+S
+Q SELECT nextval('sq')

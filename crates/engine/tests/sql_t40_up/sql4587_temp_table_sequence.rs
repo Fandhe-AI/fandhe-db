@@ -1,0 +1,501 @@
+//! 一時表の単一表走査での `nextval`・`currval`（SQL-40・SQL-80・TABLE-24・TABLE-44 のポインタ、Issue #4587。
+//! 設計記録: `docs/design/sequence-namespace-and-ledger.md`）。走査は一時表、採番は永続側の SEQUENCE。
+//!
+//! 値・順・消費数は PostgreSQL 17.11 の実測（`scripts/pg17_compare/select_sequence/temp_table.scn`）の
+//! 絶対値で固定する。
+
+use std::sync::Arc;
+
+use engine::core::{EngineCore, PreparedSql};
+use engine::kernel::CpuScalarProvider;
+use engine::policy::PolicyContext;
+use engine::sql::allowlist::SqlSurfaceError;
+use engine::sql::exec::{Cell, ColumnMeta};
+use engine::sql::mode::SessionState;
+use engine::sql::transaction::SessionTransaction;
+use engine::sql::SqlOutcome;
+use engine::storage::{Storage, Visibility};
+
+use crate::temp_db;
+use temp_db::{unique_db_path, CleanupGuard};
+
+fn new_core(label: &str) -> (EngineCore, CleanupGuard) {
+    let path = unique_db_path(label);
+    let storage = Storage::open(&path).expect("open storage");
+    (
+        EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
+            .with_write_lock_wait(std::time::Duration::from_millis(150)),
+        CleanupGuard(path),
+    )
+}
+
+fn ctx(tenant: &str) -> PolicyContext {
+    PolicyContext::with_visibilities(tenant, [Visibility::Public, Visibility::Private])
+        .expect("valid tenant")
+}
+
+fn ddl_session() -> SessionState {
+    let mut session = SessionState::default();
+    session.allow_ddl();
+    session
+}
+
+fn auto_as(
+    core: &EngineCore,
+    tenant: &str,
+    s: &mut SessionState,
+    sql: &str,
+) -> Result<SqlOutcome, SqlSurfaceError> {
+    core.execute_sql_in_session(&ctx(tenant), s, sql)
+}
+
+fn auto(core: &EngineCore, s: &mut SessionState, sql: &str) -> Result<SqlOutcome, SqlSurfaceError> {
+    auto_as(core, "alice", s, sql)
+}
+
+fn run(core: &EngineCore, s: &mut SessionState, sql: &str) {
+    auto(core, s, sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+}
+
+fn tx<'a>(
+    core: &'a EngineCore,
+    s: &mut SessionState,
+    txn: &mut SessionTransaction<'a>,
+    sql: &str,
+) -> Result<SqlOutcome, SqlSurfaceError> {
+    core.execute_sql_in_txn(&ctx("alice"), s, txn, sql)
+}
+
+fn code(r: Result<SqlOutcome, SqlSurfaceError>) -> &'static str {
+    r.expect_err("must fail").wire_code()
+}
+
+/// 全セルを整数として行ごとに読む。
+fn grid(out: Result<SqlOutcome, SqlSurfaceError>) -> Vec<Vec<i64>> {
+    let SqlOutcome::Query(q) = out.unwrap_or_else(|e| panic!("{e:?}")) else {
+        panic!("expected a query result");
+    };
+    q.rows
+        .iter()
+        .map(|r| {
+            r.cells
+                .iter()
+                .map(|c| match c {
+                    Cell::SignedInteger(v) => *v,
+                    Cell::Integer(v) => i64::try_from(*v).expect("fits"),
+                    other => panic!("unexpected cell: {other:?}"),
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn next(core: &EngineCore, s: &mut SessionState, seq: &str) -> i64 {
+    grid(auto(core, s, &format!("SELECT nextval('{seq}')")))[0][0]
+}
+
+/// 一時表 `tt`（3,1,2 の順に挿入）と SEQUENCE `sq`。
+fn setup(label: &str) -> (EngineCore, CleanupGuard, SessionState) {
+    let (core, g) = new_core(label);
+    let mut s = ddl_session();
+    run(&core, &mut s, "CREATE SEQUENCE sq START 1");
+    run(&core, &mut s, "CREATE TEMP TABLE tt (a INTEGER)");
+    run(&core, &mut s, "INSERT INTO tt (a) VALUES (3), (1), (2)");
+    (core, g, s)
+}
+
+#[test]
+fn values_order_and_consumption_match_pg17() {
+    let (core, _g, mut s) = setup("sql4587_temp_values");
+    let one = |v: i64| vec![v];
+    for (sql, want) in [
+        ("SELECT nextval('sq') FROM tt", vec![one(1), one(2), one(3)]),
+        ("SELECT currval('sq')", vec![one(3)]),
+        (
+            "SELECT a + nextval('sq') FROM tt",
+            vec![one(7), one(6), one(8)],
+        ),
+        (
+            "SELECT CASE WHEN a > 1 THEN nextval('sq') ELSE 0 END, a FROM tt",
+            vec![vec![7, 3], vec![0, 1], vec![8, 2]],
+        ),
+        (
+            "SELECT nextval('sq'), a FROM tt ORDER BY a",
+            vec![vec![9, 1], vec![10, 2], vec![11, 3]],
+        ),
+        (
+            "SELECT nextval('sq') AS n, a FROM tt ORDER BY n DESC LIMIT 1",
+            vec![vec![14, 2]],
+        ),
+        ("SELECT nextval('sq'), a FROM tt LIMIT 1", vec![vec![15, 3]]),
+        (
+            "SELECT nextval('sq'), a FROM tt ORDER BY a LIMIT 1 OFFSET 1",
+            vec![vec![17, 2]],
+        ),
+        (
+            "SELECT nextval('sq'), a FROM tt ORDER BY a FETCH FIRST 1 ROWS WITH TIES",
+            vec![vec![18, 1]],
+        ),
+        ("SELECT nextval('sq')", vec![one(20)]),
+        (
+            "SELECT nextval('sq'), a FROM tt WHERE a > 1",
+            vec![vec![21, 3], vec![22, 2]],
+        ),
+    ] {
+        assert_eq!(grid(auto(&core, &mut s, sql)), want, "{sql}");
+    }
+}
+
+#[test]
+fn zero_rows_unknown_names_and_on_commit_delete_rows() {
+    let (core, _g, mut s) = setup("sql4587_temp_zero");
+    run(&core, &mut s, "CREATE TEMP TABLE te (a INTEGER)");
+    assert!(grid(auto(&core, &mut s, "SELECT nextval('sq') FROM te")).is_empty());
+    for q in [
+        "SELECT nextval('nope') FROM tt",
+        "SELECT nextval('nope') FROM te",
+    ] {
+        assert_eq!(code(auto(&core, &mut s, q)), "42P01", "{q}");
+    }
+    assert_eq!(next(&core, &mut s, "sq"), 1);
+    run(
+        &core,
+        &mut s,
+        "CREATE TEMP TABLE tc (a INTEGER) ON COMMIT DELETE ROWS",
+    );
+    let mut txn = core.new_session_transaction();
+    tx(&core, &mut s, &mut txn, "BEGIN").unwrap();
+    tx(
+        &core,
+        &mut s,
+        &mut txn,
+        "INSERT INTO tc (a) VALUES (1), (2)",
+    )
+    .unwrap();
+    assert_eq!(
+        grid(tx(
+            &core,
+            &mut s,
+            &mut txn,
+            "SELECT nextval('sq'), a FROM tc"
+        )),
+        vec![vec![2, 1], vec![3, 2]]
+    );
+    tx(&core, &mut s, &mut txn, "COMMIT").unwrap();
+    assert!(grid(auto(&core, &mut s, "SELECT nextval('sq'), a FROM tc")).is_empty());
+    assert_eq!(next(&core, &mut s, "sq"), 4);
+}
+
+#[test]
+fn explicit_transactions_keep_consumed_values() {
+    let (core, _g, mut s) = setup("sql4587_temp_txn");
+    let mut txn = core.new_session_transaction();
+    tx(&core, &mut s, &mut txn, "BEGIN").unwrap();
+    let sql = "SELECT nextval('sq') FROM tt";
+    assert_eq!(
+        grid(tx(&core, &mut s, &mut txn, sql)),
+        vec![vec![1], vec![2], vec![3]]
+    );
+    tx(&core, &mut s, &mut txn, "SAVEPOINT p").unwrap();
+    tx(&core, &mut s, &mut txn, "INSERT INTO tt (a) VALUES (4)").unwrap();
+    assert_eq!(grid(tx(&core, &mut s, &mut txn, sql)).len(), 4);
+    tx(&core, &mut s, &mut txn, "ROLLBACK TO SAVEPOINT p").unwrap();
+    assert_eq!(
+        grid(tx(&core, &mut s, &mut txn, sql)),
+        vec![vec![8], vec![9], vec![10]]
+    );
+    tx(&core, &mut s, &mut txn, "ROLLBACK").unwrap();
+    assert_eq!(
+        grid(auto(&core, &mut s, "SELECT currval('sq')")),
+        vec![vec![10]]
+    );
+    assert_eq!(next(&core, &mut s, "sq"), 11);
+}
+
+#[test]
+fn read_only_and_non_volatile_bodies_cannot_consume() {
+    let (core, _g, mut s) = setup("sql4587_temp_readonly");
+    run(&core, &mut s, "CREATE TEMP TABLE te (a INTEGER)");
+    let mut txn = core.new_session_transaction();
+    tx(&core, &mut s, &mut txn, "BEGIN READ ONLY").unwrap();
+    assert_eq!(
+        code(tx(&core, &mut s, &mut txn, "SELECT nextval('sq') FROM tt")),
+        "25006"
+    );
+    tx(&core, &mut s, &mut txn, "ROLLBACK").unwrap();
+    tx(&core, &mut s, &mut txn, "BEGIN READ ONLY").unwrap();
+    assert!(grid(tx(&core, &mut s, &mut txn, "SELECT nextval('sq') FROM te")).is_empty());
+    tx(&core, &mut s, &mut txn, "ROLLBACK").unwrap();
+    run(
+        &core,
+        &mut s,
+        "CREATE FUNCTION f() RETURNS bigint LANGUAGE plpgsql STABLE AS $$ DECLARE x bigint; BEGIN SELECT nextval('sq') INTO x FROM tt; RETURN x; END $$",
+    );
+    assert_eq!(code(auto(&core, &mut s, "SELECT f()")), "0A000");
+    assert_eq!(next(&core, &mut s, "sq"), 1);
+}
+
+/// 名前は永続表の走査と同じ SEQUENCE に解決する（別の SEQUENCE を進めない）。
+#[test]
+fn names_resolve_like_a_persistent_table_scan() {
+    let (core, _g, mut s) = setup("sql4587_temp_names");
+    run(&core, &mut s, "CREATE SCHEMA other");
+    run(&core, &mut s, "CREATE SEQUENCE other.sq START 100");
+    run(&core, &mut s, "CREATE TABLE public.pt (a INTEGER)");
+    run(&core, &mut s, "INSERT INTO pt (a) VALUES (1)");
+    run(&core, &mut s, "CREATE TEMP TABLE one (a INTEGER)");
+    run(&core, &mut s, "INSERT INTO one (a) VALUES (1)");
+    let both = |core: &EngineCore, s: &mut SessionState, arg: &str| {
+        let temp = grid(auto(core, s, &format!("SELECT nextval('{arg}') FROM one")))[0][0];
+        let persistent = grid(auto(core, s, &format!("SELECT nextval('{arg}') FROM pt")))[0][0];
+        assert_eq!(persistent, temp + 1, "{arg}");
+        temp
+    };
+    assert_eq!(both(&core, &mut s, "sq"), 1);
+    assert_eq!(both(&core, &mut s, "public.sq"), 3);
+    assert_eq!(both(&core, &mut s, "other.sq"), 100);
+    // Parse の後の `SET search_path` は、実行時の解決に従うか、陳腐化として拒否する。
+    let sql = "SELECT nextval('sq') FROM one";
+    let prepared = core
+        .parse_sql_prepared_with_declared_in_session(&s, sql, &[])
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    run(&core, &mut s, "SET search_path TO other, public");
+    let bound = core.bind_prepared_in_session(&s, &prepared, &[]);
+    let executed = bound.and_then(|p| core.execute_parsed_in_session(&ctx("alice"), &mut s, &p));
+    match executed {
+        Ok(out) => assert_eq!(grid(Ok(out)), vec![vec![102]]),
+        Err(e) => assert_eq!(e.wire_code(), "0A000"),
+    }
+    assert_eq!(
+        grid(auto(&core, &mut s, "SELECT nextval('public.sq')")),
+        vec![vec![5]]
+    );
+    let via_path = grid(auto(&core, &mut s, sql))[0][0];
+    assert!(via_path >= 102, "search_path resolves other.sq: {via_path}");
+}
+
+/// 同名の永続表があっても、一時表の行と列定義だけを読む。
+#[test]
+fn shadowed_persistent_table_is_not_read() {
+    let (core, _g) = new_core("sql4587_temp_shadow");
+    let mut s = ddl_session();
+    run(&core, &mut s, "CREATE SEQUENCE sq START 1");
+    run(&core, &mut s, "CREATE TABLE x (b INTEGER, a TEXT)");
+    run(&core, &mut s, "INSERT INTO x (b, a) VALUES (9, 'p')");
+    run(&core, &mut s, "CREATE TEMP TABLE x (a INTEGER)");
+    run(&core, &mut s, "INSERT INTO x (a) VALUES (20), (10)");
+    assert_eq!(
+        grid(auto(&core, &mut s, "SELECT a + nextval('sq') FROM x")),
+        vec![vec![21], vec![12]]
+    );
+    assert_eq!(
+        grid(auto(
+            &core,
+            &mut s,
+            "SELECT nextval('sq') AS n, a FROM x ORDER BY n DESC"
+        )),
+        vec![vec![4, 10], vec![3, 20]]
+    );
+}
+
+#[test]
+fn sequence_privilege_is_required() {
+    let (core, _g) = new_core("sql4587_temp_acl");
+    let mut op = ddl_session();
+    run(&core, &mut op, "CREATE ROLE ra");
+    run(&core, &mut op, "CREATE ROLE rb");
+    run(&core, &mut op, "CREATE SEQUENCE sq START 1");
+    run(&core, &mut op, "CREATE SEQUENCE sq2 START 1");
+    let mut own = SessionState::default();
+    own.bind_role_ids(1, 1);
+    own.allow_ddl();
+    run(&core, &mut own, "GRANT USAGE ON SEQUENCE sq TO rb");
+    let mut b = SessionState::default();
+    assert!(b.bind_resolution_tenant("alice"));
+    b.bind_role_ids(2, 2);
+    run(&core, &mut b, "CREATE TEMP TABLE tt (a INTEGER)");
+    run(&core, &mut b, "INSERT INTO tt (a) VALUES (1)");
+    for q in [
+        "SELECT nextval('sq2') FROM tt",
+        "SELECT nextval('sq'), nextval('sq2') FROM tt",
+    ] {
+        assert_eq!(code(auto(&core, &mut b, q)), "42501", "{q}");
+    }
+    assert_eq!(
+        grid(auto(&core, &mut b, "SELECT nextval('sq') FROM tt")),
+        vec![vec![1]]
+    );
+}
+
+#[test]
+fn tenants_are_isolated() {
+    let (core, _g) = new_core("sql4587_temp_tenants");
+    let mut def = ddl_session();
+    auto_as(&core, "sys", &mut def, "CREATE SEQUENCE sq START 1").unwrap();
+    let rows = [("alice", 3usize), ("bob", 1), ("carol", 0)];
+    let mut sessions = Vec::new();
+    for (t, n) in rows {
+        let mut s = SessionState::default();
+        auto_as(&core, t, &mut s, "CREATE TEMP TABLE tt (a INTEGER)").unwrap();
+        for i in 0..n {
+            auto_as(
+                &core,
+                t,
+                &mut s,
+                &format!("INSERT INTO tt (a) VALUES ({i})"),
+            )
+            .unwrap();
+        }
+        sessions.push(s);
+    }
+    for ((t, n), s) in rows.iter().zip(sessions.iter_mut()) {
+        let got = grid(auto_as(&core, t, s, "SELECT nextval('sq') FROM tt"));
+        let want: Vec<Vec<i64>> = (1..=i64::try_from(*n).unwrap()).map(|v| vec![v]).collect();
+        assert_eq!(got, want, "{t}");
+    }
+    // 別テナントのコンテキストで他人のセッションの一時表は読めず、採番もしない。
+    let foreign = sessions.first_mut().expect("alice session");
+    assert!(auto_as(&core, "bob", foreign, "SELECT nextval('sq') FROM tt").is_err());
+    assert_eq!(
+        grid(auto_as(
+            &core,
+            "bob",
+            &mut sessions[1],
+            "SELECT nextval('sq')"
+        )),
+        vec![vec![2]]
+    );
+}
+
+/// 一時表の他の経路と、永続表との混在は閉じたまま。いずれも値を消費しない。
+// tracked: #4587
+#[test]
+fn other_temp_paths_stay_rejected() {
+    let (core, _g, mut s) = setup("sql4587_temp_rejected");
+    run(&core, &mut s, "CREATE TABLE pt (a INTEGER)");
+    run(&core, &mut s, "INSERT INTO pt (a) VALUES (1)");
+    for q in [
+        "SELECT nextval('sq') FROM tt FOR UPDATE",
+        "EXPLAIN SELECT nextval('sq') FROM tt",
+        "SELECT DISTINCT nextval('sq') FROM tt",
+        "SELECT nextval('sq') FROM tt, pt",
+        "SELECT nextval('sq') FROM tt UNION SELECT a FROM pt",
+        "INSERT INTO pt (a) SELECT nextval('sq') FROM tt",
+    ] {
+        assert!(auto(&core, &mut s, q).is_err(), "{q}");
+    }
+    let mut txn = core.new_session_transaction();
+    tx(&core, &mut s, &mut txn, "BEGIN").unwrap();
+    assert!(tx(
+        &core,
+        &mut s,
+        &mut txn,
+        "DECLARE c CURSOR FOR SELECT nextval('sq') FROM tt"
+    )
+    .is_err());
+    tx(&core, &mut s, &mut txn, "ROLLBACK").unwrap();
+    assert_eq!(next(&core, &mut s, "sq"), 1);
+}
+
+#[test]
+fn describe_matches_execute_and_name_parameter_works() {
+    let (core, _g, mut s) = setup("sql4587_temp_describe");
+    let sql = "SELECT nextval($1), a FROM tt ORDER BY a";
+    let prepared = core
+        .parse_sql_prepared_with_declared_in_session(&s, sql, &[])
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    let described: Vec<ColumnMeta> = core
+        .describe_prepared_in_session(&s, &prepared)
+        .unwrap_or_else(|e| panic!("{e:?}"))
+        .expect("columns");
+    let bound = core
+        .bind_prepared_in_session(&s, &prepared, &[Some(b"sq".to_vec())])
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    let out = core
+        .execute_parsed_in_session(&ctx("alice"), &mut s, &bound)
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    let SqlOutcome::Query(q) = &out else {
+        panic!("expected a query result");
+    };
+    assert_eq!(q.columns, described);
+    assert_eq!(grid(Ok(out)), vec![vec![1, 1], vec![2, 2], vec![3, 3]]);
+}
+
+/// Parse から Bind まで。portal に相当する組を返す。
+fn bind<'a>(
+    core: &'a EngineCore,
+    s: &SessionState,
+    txn: &SessionTransaction<'a>,
+    prepared: &Arc<PreparedSql>,
+) -> Result<(Arc<PreparedSql>, engine::core::ParsedSql), SqlSurfaceError> {
+    let refreshed = core.refresh_prepared_in_txn(s, txn, prepared)?;
+    let parsed = core.bind_refreshed_in_txn(s, txn, &refreshed, &[])?;
+    Ok((refreshed, parsed))
+}
+
+/// DDL を積んだ Tx は、簡易・DDL 前後の portal・Describe のいずれも `0A000` で、値を消費しない。
+// tracked: #4587
+#[test]
+fn ddl_in_transaction_closes_the_temp_scan() {
+    let sql = "SELECT nextval('sq') FROM tt";
+    for (i, ddl) in [
+        "CREATE TABLE made (a INTEGER)",
+        "ALTER SEQUENCE other_sq RENAME TO renamed_sq",
+        "REVOKE USAGE ON SEQUENCE other_sq FROM ra",
+        "CREATE SCHEMA made_schema",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (core, _g) = new_core(&format!("sql4587_temp_ddl_{i}"));
+        run(&core, &mut ddl_session(), "CREATE ROLE ra");
+        // `REVOKE` は所有者のロールに束縛したセッションだけが実行できる。
+        let mut s = ddl_session();
+        s.bind_role_ids(1, 1);
+        run(&core, &mut s, "CREATE SEQUENCE sq START 1");
+        run(&core, &mut s, "CREATE SEQUENCE other_sq");
+        run(&core, &mut s, "GRANT USAGE ON SEQUENCE other_sq TO ra");
+        run(&core, &mut s, "CREATE TEMP TABLE tt (a INTEGER)");
+        run(&core, &mut s, "INSERT INTO tt (a) VALUES (3), (1), (2)");
+        let prepare = |s: &SessionState, txn: &SessionTransaction<'_>| {
+            core.parse_sql_prepared_with_declared_in_txn(s, txn, sql, &[])
+                .map(Arc::new)
+        };
+
+        // 簡易クエリ。
+        let mut txn = core.new_session_transaction();
+        tx(&core, &mut s, &mut txn, "BEGIN").unwrap();
+        tx(&core, &mut s, &mut txn, ddl).unwrap_or_else(|e| panic!("{ddl}: {e:?}"));
+        let out = tx(&core, &mut s, &mut txn, sql);
+        assert_eq!(code(out), "0A000", "{ddl}");
+        tx(&core, &mut s, &mut txn, "ROLLBACK").unwrap();
+
+        // DDL の前に Bind した portal。
+        let mut txn = core.new_session_transaction();
+        tx(&core, &mut s, &mut txn, "BEGIN").unwrap();
+        let prepared = prepare(&s, &txn).unwrap_or_else(|e| panic!("{e:?}"));
+        let portal = bind(&core, &s, &txn, &prepared).unwrap_or_else(|e| panic!("{e:?}"));
+        tx(&core, &mut s, &mut txn, ddl).unwrap_or_else(|e| panic!("{ddl}: {e:?}"));
+        let out =
+            core.execute_prepared_in_txn(&ctx("alice"), &mut s, &mut txn, &portal.0, &portal.1);
+        assert_eq!(code(out), "0A000", "{ddl}");
+        tx(&core, &mut s, &mut txn, "ROLLBACK").unwrap();
+
+        // DDL の後の Parse・Describe・Bind・Execute。
+        let mut txn = core.new_session_transaction();
+        tx(&core, &mut s, &mut txn, "BEGIN").unwrap();
+        tx(&core, &mut s, &mut txn, ddl).unwrap_or_else(|e| panic!("{ddl}: {e:?}"));
+        let prepared = prepare(&s, &txn).unwrap_or_else(|e| panic!("{e:?}"));
+        let described = core
+            .describe_prepared_in_txn(&s, &txn, &prepared)
+            .expect_err("describe must reject");
+        assert_eq!(described.wire_code(), "0A000", "{ddl}");
+        let out = bind(&core, &s, &txn, &prepared).and_then(|p| {
+            core.execute_prepared_in_txn(&ctx("alice"), &mut s, &mut txn, &p.0, &p.1)
+        });
+        assert_eq!(code(out), "0A000", "{ddl}");
+        tx(&core, &mut s, &mut txn, "ROLLBACK").unwrap();
+
+        assert_eq!(next(&core, &mut s, "sq"), 1, "{ddl}");
+    }
+}

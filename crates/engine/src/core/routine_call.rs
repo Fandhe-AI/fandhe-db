@@ -228,6 +228,10 @@ impl EngineCore {
             super::ParsedSql::Statement(Statement::Scan(v)) => {
                 crate::sql::sequence_scan::scan_calls_sequence(v, session.udfs())
             }
+            // 一時表の採番つき走査も、採番を永続側の Tx へ載せるため暗黙 Tx で実行する。
+            super::ParsedSql::SessionRouted(_) => {
+                super::temp_route::is_temp_sequence_scan(parsed, session)
+            }
             _ => false,
         }
     }

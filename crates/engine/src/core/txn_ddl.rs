@@ -600,7 +600,7 @@ fn describe_rejected_after_ddl_form(parsed: &ParsedSql) -> bool {
 }
 
 /// DDL 済みの Tx の Describe の入口（Issue #3717。SQL-80 のポインタ）。`MERGE`・`UPDATE ... FROM`・
-/// `DELETE ... USING`・データ変更 CTE に限り、Execute と同じ [`check_post_ddl_statement`] で判定し、
+/// `DELETE ... USING`・データ変更 CTE・一時表の採番つき走査に限り、Execute と同じ [`check_post_ddl_statement`] で判定し、
 /// SQLSTATE（`0A000`）と固定文言を共有する（拒否される文の列を公告しない。fail-closed）。
 /// 他の形は従来どおり（拒否を増やすだけで受理の範囲は広げない）。engine の `describe_parsed_in_txn_unscrubbed`・
 /// `describe_prepared_in_txn_observed`・`refresh_prepared_src_view` から呼ばれる。
@@ -626,7 +626,9 @@ pub(super) fn check_post_ddl_describe(
             check_post_ddl_statement(session, txn, parsed)?;
         }
     }
-    if !txn.has_ddl() || !describe_rejected_after_ddl_form(parsed) {
+    let rejected_form = describe_rejected_after_ddl_form(parsed)
+        || super::temp_route::is_temp_sequence_scan(parsed, session);
+    if !txn.has_ddl() || !rejected_form {
         return Ok(());
     }
     check_post_ddl_statement(session, txn, parsed)?;
@@ -1762,7 +1764,7 @@ fn uses_sequence_function(tokens: &[crate::sql::lexer::Token]) -> bool {
 }
 
 /// DDL 済みの Tx で受理しない一時表の文の固定の拒否（`0A000`）。
-pub(super) fn temp_after_ddl_unsupported() -> SqlSurfaceError {
+fn temp_after_ddl_unsupported() -> SqlSurfaceError {
     SqlSurfaceError::transaction_feature_not_supported(
         "statements using temporary tables are not supported after DDL inside a transaction block yet",
     )
