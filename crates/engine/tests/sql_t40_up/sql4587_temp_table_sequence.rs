@@ -280,6 +280,24 @@ fn invalid_schema_function_calls_are_rejected_before_consuming() {
     ] {
         assert_eq!(code(auto(&core, &mut s, sql)), want, "{sql}");
     }
+    // Describe も Execute と同じ SQLSTATE を返す。
+    for (sql, want) in [
+        (
+            "SELECT nextval('sq') || (current_schemas(t))[1] FROM te",
+            "0A000",
+        ),
+        (
+            "SELECT nextval('sq') || (current_schemas(t, 1))[1] FROM te",
+            "42883",
+        ),
+    ] {
+        let described = core
+            .parse_sql_prepared_with_declared_in_session(&s, sql, &[])
+            .and_then(|p| core.describe_prepared_in_session(&s, &p))
+            .map(|_| ())
+            .expect_err("describe must reject");
+        assert_eq!(described.wire_code(), want, "{sql}");
+    }
     assert_eq!(next(&core, &mut s, "sq"), 1);
 }
 

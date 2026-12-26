@@ -710,6 +710,8 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 - READ ONLY の Tx の一時表の `25006` の前に、PG は RowDescription を送る。
 - 名前の `$1` の Describe のパラメータ型は、PG が regclass（2205）、本実装が text（25。#3344）。
 
+一時表の走査の採番項目の `current_schema()`・`current_schemas(false)` の値と、引数の個数の違反（`42883`。定数の `NULL` で評価されない枝の中も同じ）は、採番を進めないことも含めて PostgreSQL 17.11 の `psql` で直接測った（2026-12-26）。`current_schemas` の列引数は本実装が `0A000` にする（`tracked: #4530`）。
+
 ### 受理した形
 
 - 一時表の単一表走査。受理する投影・`ORDER BY`・`LIMIT`・`WITH TIES` は永続表と同じ。走査は一時コア、名前の解決・権限・採番は永続側の Tx が行う（`core/routine_call.rs`・`core/temp_route.rs`）。
