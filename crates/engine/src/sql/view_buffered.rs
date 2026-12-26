@@ -368,8 +368,8 @@ struct ItemsPlan {
     out: Vec<OutCol>,
     columns: Vec<ColumnMeta>,
     exprs: Vec<ExprOut>,
-    /// 項目が参照する本文の結果列名。
-    idents: HashSet<String>,
+    /// 式項目が評価する本文の結果列名（列を運ぶだけの項目は含まない）。
+    expr_idents: HashSet<String>,
 }
 
 /// 本文の結果列の名前だけを `name` へ替えたメタデータ。
@@ -402,6 +402,7 @@ fn plan_items(
     udfs: &UdfRegistry,
 ) -> Result<ItemsPlan, SqlSurfaceError> {
     let mut idents = HashSet::new();
+    let mut expr_idents = HashSet::new();
     for item in items {
         match item {
             SelectItem::Column(n) if n == "*" => {
@@ -418,10 +419,11 @@ fn plan_items(
                         "only built-in functions are supported in expression projection items over this view",
                     ));
                 }
-                super::parser::collect_expr_idents(expr, &mut idents);
+                super::parser::collect_expr_idents(expr, &mut expr_idents);
             }
         }
     }
+    idents.extend(expr_idents.iter().cloned());
     let names = body_column_names(body_columns);
     for ident in &idents {
         if !names.iter().any(|n| n == ident) {
@@ -472,7 +474,7 @@ fn plan_items(
         out,
         columns,
         exprs,
-        idents,
+        expr_idents,
     })
 }
 
@@ -515,7 +517,7 @@ fn plan_rows(
     super::view::check_window_columns_within_view(Some(&names), &rows.window_items)?;
     let mut idents = HashSet::new();
     if let Some(ip) = &items_plan {
-        idents.extend(ip.idents.iter().cloned());
+        idents.extend(ip.expr_idents.iter().cloned());
     }
     for item in &rows.window_items {
         item.collect_referenced_idents(&mut idents);
@@ -557,6 +559,7 @@ fn plan_rows(
     } else {
         RowOrder::None
     };
+    reject_unmappable_columns(&scan.types, &scan.referenced)?;
     Ok(OuterPlan {
         columns,
         kind: OuterKind::Rows(Box::new(RowsPlan {
@@ -744,6 +747,7 @@ fn plan_aggregate(
     let referenced = referenced_mask(body_columns, &idents);
     let bound = super::parser::bind_aggregate(agg, &schema, udfs)?;
     let columns = super::aggregate::aggregate_projection_columns(&bound, &schema)?;
+    reject_unmappable_columns(&types, &referenced)?;
     Ok(OuterPlan {
         columns,
         kind: OuterKind::Aggregate(Box::new(AggregatePlan {
@@ -753,6 +757,34 @@ fn plan_aggregate(
             referenced,
         })),
     })
+}
+
+/// 評価する本文の結果列に、セルから行スカラーへ写せない型があれば固定文言の `0A000`。
+/// 束縛の成功後に呼ぶ（束縛エラーの分類を変えない）。型だけで判定し、データに依存しない。
+fn reject_unmappable_columns(
+    types: &[Option<ColumnType>],
+    referenced: &[bool],
+) -> Result<(), SqlSurfaceError> {
+    let unmappable = types.iter().zip(referenced).any(|(ty, used)| {
+        *used
+            && matches!(
+                ty,
+                // ベクトル系のセルは展開済みで借用形へ戻せない。
+                Some(
+                    ColumnType::HalfVec(_)
+                        | ColumnType::Int8Vec(_)
+                        | ColumnType::SparseVec(_)
+                        | ColumnType::Oid
+                        | ColumnType::Reg(_)
+                )
+            )
+    });
+    if unmappable {
+        return Err(SqlSurfaceError::feature_not_supported(
+            "this column type cannot be evaluated over a view with an aggregate/LIMIT body",
+        ));
+    }
+    Ok(())
 }
 
 /// 本文の結果列名の一覧（疑似列 `id` を公開している本文は `"id"` を含む）。外側が

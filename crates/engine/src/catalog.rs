@@ -20004,7 +20004,8 @@ pub(crate) fn view_read_after_ddl_unsupported() -> SqlSurfaceError {
 /// （[`TableLookup::table_materialization_hazards`]。Issue #1860）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TableMaterializationHazards {
-    /// `VECTOR`／`ARRAY` 型の実カラム名。評価後射影形の外側は述語・並べ替えで参照できない。
+    /// `VECTOR`／`ARRAY`／`HALFVEC`／`INT8VEC`／`SPARSEVEC` 型の実カラム名。評価後射影形の外側は
+    /// 述語・並べ替えで参照できない。
     pub unevaluable_columns: Vec<String>,
     /// 評価後射影形の外側 `ORDER BY` が並べ替えられない型の実カラム名。外側が実際に使う
     /// `sql::join::values::cmp_class` が `None` を返す型（`VECTOR`／`ARRAY` を含む。`INTERVAL`・
@@ -20023,7 +20024,16 @@ pub(crate) fn schema_materialization_hazards(schema: &TableSchema) -> TableMater
         unevaluable_columns: schema
             .columns
             .iter()
-            .filter(|c| matches!(c.ty, ColumnType::Vector(_) | ColumnType::Array(_)))
+            .filter(|c| {
+                matches!(
+                    c.ty,
+                    ColumnType::Vector(_)
+                        | ColumnType::Array(_)
+                        | ColumnType::HalfVec(_)
+                        | ColumnType::Int8Vec(_)
+                        | ColumnType::SparseVec(_)
+                )
+            })
             .map(|c| c.name.clone())
             .collect(),
         unorderable_columns: schema
