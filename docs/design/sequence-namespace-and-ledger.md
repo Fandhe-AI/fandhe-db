@@ -741,6 +741,7 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 - `NULLIF(int, nextval(..))` の列の型は bigint（PG は integer。値は同じ。`FROM` なしの形も同じで、本 Issue の前からの型付け）。
 - 型なしの `NULL` を片側に持つ `FROM` つきの演算（`NULL + nextval(..)`）は `0A000`、投影の比較（`NULL::int = nextval(..)`）は `42601`。PG はどちらも 0 消費で受理する（本 Issue の前から。`tracked: #4587`）。
 - 定数の `NULL` を引数にした関数（`abs(NULL::int) + nextval(..)`）の畳み込みと、利用者定義関数を含む部分式は対象外で、本実装は消費する（`tracked: #4587`）。
+- 全要素が定数の `NULL` の `COALESCE`・`CASE`（`COALESCE(NULL::int, NULL::int) + nextval(..)` など）は定数の `NULL` と扱わず、本実装は消費する。PostgreSQL は定数畳み込みで呼ばないと考えられる（PG 実機では未確認。`tracked: #4587`）。
 - 定数の `NULL` により呼ばれない採番でも、名前と権限は検査する（`42P01`・`42501`）。
 - ルーチン本体（`DO`・関数・トリガ）では省かず消費する。本体の変数が定数の `NULL` と区別できないため。PG 17.11 は、変数の代入式 `y := v + nextval(..)` は毎回消費、`SELECT v + nextval(..) INTO y` は 7 回の呼び出しで 2 回消費（`FROM` つきは 0）で、後の 2 形と本体のリテラル `NULL::int` は本実装が多く消費する（`tracked: #4587`）。
 - 途中の失敗では採番を先に評価するため、PG が 0 消費の形（`a / 0 + nextval(..)`）でも消費することがある。行は返さない。

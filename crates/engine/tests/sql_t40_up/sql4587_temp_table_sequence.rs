@@ -299,6 +299,37 @@ fn shadowed_persistent_table_is_not_read() {
     );
 }
 
+/// 一時表の列定義の参照は読み取り集合に入らず、同名の永続表への他セッションの書き込みで `40001` にしない。
+#[test]
+fn temp_scan_does_not_join_the_read_set() {
+    for (i, sql) in [
+        "SELECT a + nextval('sq') FROM x",
+        "SELECT nextval('sq'), a FROM x ORDER BY a",
+        "SELECT nextval('sq') AS n, a FROM x ORDER BY n",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (core, _g) = new_core(&format!("sql4587_temp_read_set_{i}"));
+        let mut s = ddl_session();
+        run(&core, &mut s, "CREATE SEQUENCE sq START 1");
+        run(&core, &mut s, "CREATE TABLE pt (a INTEGER)");
+        run(&core, &mut s, "CREATE TABLE x (a INTEGER)");
+        run(&core, &mut s, "CREATE TEMP TABLE x (a INTEGER)");
+        run(&core, &mut s, "INSERT INTO x (a) VALUES (1)");
+        let mut txn = core.new_session_transaction();
+        tx(&core, &mut s, &mut txn, "BEGIN").unwrap();
+        tx(&core, &mut s, &mut txn, "SELECT a FROM pt").unwrap();
+        run(
+            &core,
+            &mut ddl_session(),
+            "INSERT INTO public.x (a) VALUES (9)",
+        );
+        assert_eq!(grid(tx(&core, &mut s, &mut txn, sql)).len(), 1, "{sql}");
+        tx(&core, &mut s, &mut txn, "COMMIT").unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+}
+
 #[test]
 fn sequence_privilege_is_required() {
     let (core, _g) = new_core("sql4587_temp_acl");

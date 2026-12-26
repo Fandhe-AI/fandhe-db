@@ -2497,6 +2497,8 @@ impl EngineCore {
         store: &TempRowStore,
         table_name: &str,
     ) -> Result<crate::catalog::TableSchema, SqlSurfaceError> {
+        // 一時表の列定義の参照は読み取り集合へ記録しない（同名の永続表と区別できないため）。
+        let _read_set_suspend = crate::sql::read_set::SuspendGuard::enter();
         let gated = txn.temp_write_txn().ok_or_else(internal)?;
         store
             .core()?
