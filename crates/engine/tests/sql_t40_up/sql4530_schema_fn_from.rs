@@ -705,6 +705,19 @@ fn insert_select_writes_the_resolved_value() {
     for r in both_entries(&core, &mut s, &format!("EXPLAIN {sql}")) {
         assert!(r.starts_with("Explain"), "{r}");
     }
+    // `EXPLAIN ANALYZE` は実際に書き込むため、別の台帳 ID と行で確かめる。
+    let analyzed = "INSERT INTO d (id, ns) SELECT id + 20, current_schema() FROM public.n \
+                    WHERE ns = ANY (current_schemas(false)) USING OPERATION_ID 'sql4530-c'";
+    let r = run(&core, &mut s, &format!("EXPLAIN ANALYZE {analyzed}"));
+    assert!(r.starts_with("Explain"), "{r}");
+    assert_eq!(
+        run(
+            &core,
+            &mut s,
+            "SELECT ns FROM public.d WHERE id > 20 ORDER BY id"
+        ),
+        cells(&[&text("s0"), &text("s0")])
+    );
     for (n, extended) in [false, true].into_iter().enumerate() {
         let mut t = core.new_session_transaction();
         tx_ok(&core, &mut s, &mut t, "BEGIN");
