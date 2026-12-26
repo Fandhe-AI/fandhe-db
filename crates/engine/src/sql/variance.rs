@@ -19,8 +19,8 @@
 //! 全演算は checked で、`unsafe` は使わない。
 
 use crate::numeric::{
-    div_round_wide, select_div_scale_wide, sqrt_round_decimal, Decimal, NumericError,
-    MAX_PRECISION, U256,
+    div_round_wide, scale_up_unscaled, select_div_scale_wide, sqrt_round_decimal, Decimal,
+    NumericError, MAX_PRECISION, U256,
 };
 use crate::sql::aggregate::accumulator_bug;
 use crate::sql::allowlist::{AggregateFunc, SqlSurfaceError};
@@ -91,6 +91,34 @@ impl VarianceExact {
             sum_x2: U256::ZERO,
             scale,
         }
+    }
+
+    /// 非 NULL の numeric 値 1 件を、scale を揃えて取り込む。大きい scale が来たら和と
+    /// 二乗和（2 倍の桁）を checked で桁上げする（あふれは `22003`。桁は落とさない）。
+    pub(crate) fn observe_decimal(&mut self, d: Decimal) -> Result<(), SqlSurfaceError> {
+        if d.scale() == self.scale {
+            return self.observe(d.unscaled());
+        }
+        let too_wide = || overflow("variance intermediate accumulation overflowed");
+        if self.count == 0 {
+            self.scale = d.scale();
+        } else if d.scale() > self.scale {
+            let sum_x =
+                scale_up_unscaled(self.sum_x, self.scale, d.scale()).ok_or_else(too_wide)?;
+            let factor = scale_up_unscaled(1, self.scale, d.scale()).ok_or_else(too_wide)?;
+            let factor = factor.unsigned_abs();
+            let sum_x2 = self
+                .sum_x2
+                .checked_mul_u128(factor)
+                .and_then(|v| v.checked_mul_u128(factor))
+                .ok_or_else(too_wide)?;
+            self.sum_x = sum_x;
+            self.sum_x2 = sum_x2;
+            self.scale = d.scale();
+        }
+        let unscaled =
+            scale_up_unscaled(d.unscaled(), d.scale(), self.scale).ok_or_else(too_wide)?;
+        self.observe(unscaled)
     }
 
     /// 非 NULL 値 1 件（`scale` 桁の unscaled 値）を取り込む。

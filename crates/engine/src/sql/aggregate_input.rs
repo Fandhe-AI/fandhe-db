@@ -18,6 +18,7 @@
 use std::borrow::Cow;
 
 use crate::datetime::Interval;
+use crate::numeric::Decimal;
 use crate::row_codec::ScalarRef;
 use crate::sql::aggregate::{accumulator_bug, RowVector};
 use crate::sql::allowlist::SqlSurfaceError;
@@ -52,8 +53,9 @@ pub(crate) enum AggregateRowValue<'a> {
     Int32(i32),
     Int64(i64),
     Float(f64),
-    /// scale 検査済みの unscaled 値。
-    Numeric(i128),
+    /// numeric の値と、列の宣言 scale（distinct キーの正準形に使う）。値の scale は
+    /// 評価済みの行では列と異なりうる。
+    Numeric(Decimal, u8),
     Date(i32),
     Timestamp(i64),
     Time(i64),
@@ -217,23 +219,15 @@ pub(crate) fn cell_double<'a>(
     }
 }
 
-/// `NUMERIC` 列の unscaled 値。格納された Decimal の scale は列の scale と一致する契約で、
-/// 不一致はデコード側の実装バグとして fail-closed に拒否する。
+/// `NUMERIC` 列の値。保存列の scale は列の scale と一致するが、評価済みの行（`avg` の結果など）
+/// は値ごとに異なるため、scale の桁合わせは累積器が行う。
 #[inline(always)]
 pub(crate) fn cell_numeric<'a>(
     scanned: &'a [Option<ScalarRef<'a>>],
     index: usize,
-    scale: u8,
-) -> Result<Option<i128>, SqlSurfaceError> {
+) -> Result<Option<Decimal>, SqlSurfaceError> {
     match cell_at(scanned, index) {
-        Some(ScalarRef::Numeric(d)) => {
-            if d.scale() != scale {
-                return Err(accumulator_bug(
-                    "NumericColumn observed a Decimal whose scale does not match the column",
-                ));
-            }
-            Ok(Some(d.unscaled()))
-        }
+        Some(ScalarRef::Numeric(d)) => Ok(Some(d)),
         Some(_) => Err(accumulator_bug(
             "NumericColumn observed a ScalarRef that is not Numeric",
         )),
@@ -346,7 +340,7 @@ pub(crate) fn eval_aggregate_input<'a>(
             cell_double(scanned, *index)?.map_or(V::Null, V::Float)
         }
         AggregateInput::NumericColumn { index, scale, .. } => {
-            cell_numeric(scanned, *index, *scale)?.map_or(V::Null, V::Numeric)
+            cell_numeric(scanned, *index)?.map_or(V::Null, |d| V::Numeric(d, *scale))
         }
         AggregateInput::BoolExpr { source, program } => {
             let embedding = expr_embedding(source, vector, "BoolExpr")?;
@@ -425,7 +419,23 @@ impl AggregateRowValue<'_> {
             AggregateRowValue::Int32(v) => Some(v.to_be_bytes().to_vec()),
             AggregateRowValue::Int64(v) => Some(v.to_be_bytes().to_vec()),
             AggregateRowValue::Float(v) => Some(canon_f64(*v).to_vec()),
-            AggregateRowValue::Numeric(v) => Some(v.to_be_bytes().to_vec()),
+            // 列の scale へ損失なく直せる値は 16 バイト。直せない値は末尾の 0 を除いた
+            // unscaled 値と scale の 17 バイト（長さが違うので衝突しない）。
+            AggregateRowValue::Numeric(d, column_scale) => {
+                Some(match crate::numeric::unscaled_at_scale(d, *column_scale) {
+                    Some(v) => v.to_be_bytes().to_vec(),
+                    None => {
+                        let (mut unscaled, mut scale) = (d.unscaled(), d.scale());
+                        while scale > 0 && unscaled % 10 == 0 {
+                            unscaled /= 10;
+                            scale -= 1;
+                        }
+                        let mut key = unscaled.to_be_bytes().to_vec();
+                        key.push(scale);
+                        key
+                    }
+                })
+            }
             AggregateRowValue::Date(v) => Some(v.to_be_bytes().to_vec()),
             AggregateRowValue::Timestamp(v)
             | AggregateRowValue::Time(v)
@@ -537,7 +547,19 @@ mod tests {
         assert_eq!(len(AggregateRowValue::Int32(1)), Some(4));
         assert_eq!(len(AggregateRowValue::Int64(1)), Some(8));
         assert_eq!(len(AggregateRowValue::Id(1)), Some(8));
-        assert_eq!(len(AggregateRowValue::Numeric(1)), Some(16));
+        let numeric = |unscaled, scale| {
+            AggregateRowValue::Numeric(Decimal::from_parts(unscaled, scale).unwrap(), 2)
+        };
+        assert_eq!(len(numeric(1, 2)), Some(16));
+        assert_eq!(len(numeric(1, 3)), Some(17));
+        assert_eq!(
+            numeric(10, 1).distinct_key().unwrap(),
+            numeric(100, 2).distinct_key().unwrap()
+        );
+        assert_eq!(
+            numeric(1230, 4).distinct_key().unwrap(),
+            numeric(123, 3).distinct_key().unwrap()
+        );
         assert_eq!(len(AggregateRowValue::Date(1)), Some(4));
         assert_eq!(len(AggregateRowValue::Time(1)), Some(8));
         assert_eq!(len(AggregateRowValue::Null), None);

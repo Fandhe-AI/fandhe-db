@@ -977,8 +977,8 @@ pub(crate) enum Accumulator {
     /// `MIN`/`MAX(<INTEGER>/<BIGINT>)`。`i64` の全順序で比較する。
     IntMin(Option<i64>),
     IntMax(Option<i64>),
-    /// `SUM(<NUMERIC(p,s)>)`（D5）。`unscaled` を `i128`（`checked_add`）で
-    /// 累積し、列の `scale` をそのまま結果の scale とする。`finish` で
+    /// `SUM(<NUMERIC(p,s)>)`（D5）。`unscaled` を `i128`（`checked_add`）で累積し、`scale`
+    /// （観測値の最大 scale。保存列では列の scale）を結果の scale とする。`finish` で
     /// `Decimal::fits_precision(MAX_PRECISION)` を検査する。
     NumericSum {
         sum: Option<i128>,
@@ -991,11 +991,12 @@ pub(crate) enum Accumulator {
         sum: Option<i128>,
         count: u64,
         precision: u8,
+        /// `sum` の scale。
         scale: u8,
+        /// 列の宣言 scale。結果 scale の下限。
+        column_scale: u8,
     },
-    /// `MIN`/`MAX(<NUMERIC(p,s)>)`。同一 scale の unscaled 値を比較する
-    /// （列の scale と一致しない値は `Accumulator::observe` 側で実装バグとして
-    /// 拒否済みのため、ここでは常に一致している前提）。
+    /// `MIN`/`MAX(<NUMERIC(p,s)>)`。`value` は `scale` 桁の unscaled 値（極値の元の scale）。
     NumericMin {
         value: Option<i128>,
         scale: u8,
@@ -1264,6 +1265,7 @@ impl Accumulator {
                 count: 0,
                 precision: *precision,
                 scale: *scale,
+                column_scale: *scale,
             },
             (Min, AggregateInput::NumericColumn { scale, .. }) => Accumulator::NumericMin {
                 value: None,
@@ -1423,9 +1425,9 @@ impl Accumulator {
                 Some(v) => self.observe_float(v),
                 None => Ok(()),
             },
-            AggregateInput::NumericColumn { index, scale, .. } => {
-                match ai::cell_numeric(scanned, *index, *scale)? {
-                    Some(v) => self.observe_numeric(Some(v)),
+            AggregateInput::NumericColumn { index, .. } => {
+                match ai::cell_numeric(scanned, *index)? {
+                    Some(v) => self.observe_decimal(v),
                     None => Ok(()),
                 }
             }
@@ -1522,7 +1524,7 @@ impl Accumulator {
             AggregateRowValue::Int64(v) => self.observe_int(Some(v)),
             AggregateRowValue::Float(v) => self.observe_float(v),
             AggregateRowValue::Vector(v) => self.observe_vector(v.as_ref()),
-            AggregateRowValue::Numeric(v) => self.observe_numeric(Some(v)),
+            AggregateRowValue::Numeric(d, _) => self.observe_decimal(d),
             AggregateRowValue::Date(v) => self.observe_date(Some(v)),
             AggregateRowValue::Timestamp(v) => self.observe_timestamp(Some(v)),
             AggregateRowValue::Time(v) => self.observe_time(Some(v)),
@@ -2005,6 +2007,62 @@ impl Accumulator {
     /// `value` が `None`（`NUMERIC` 列 NULL）の行は無視する（Issue #892・
     /// D5・D6）。`value` は呼び出し元（[`Self::observe`]）が列の scale と
     /// 一致することを検証済みの unscaled 値。`SUM`/`AVG` は `i128` の
+    /// 値の scale を累積器の scale と揃えてから観測する。評価済みの行は値ごとに scale が
+    /// 異なりうる。最初の値の scale で始め、大きい scale が来たら累積値を checked で桁上げする
+    /// （あふれは `22003`。桁は落とさない）。
+    fn observe_decimal(&mut self, d: crate::numeric::Decimal) -> Result<(), SqlSurfaceError> {
+        let overflow = || {
+            SqlSurfaceError::numeric_out_of_range("numeric aggregate scale alignment overflowed")
+        };
+        let mut value = d.unscaled();
+        match self {
+            Accumulator::NumericSum { sum, scale } | Accumulator::NumericAvg { sum, scale, .. }
+                if d.scale() != *scale =>
+            {
+                match *sum {
+                    None => *scale = d.scale(),
+                    Some(cur) if d.scale() > *scale => {
+                        *sum = Some(
+                            crate::numeric::scale_up_unscaled(cur, *scale, d.scale())
+                                .ok_or_else(overflow)?,
+                        );
+                        *scale = d.scale();
+                    }
+                    Some(_) => {
+                        value = crate::numeric::scale_up_unscaled(value, d.scale(), *scale)
+                            .ok_or_else(overflow)?;
+                    }
+                }
+            }
+            // `MIN`／`MAX` は極値を元の scale のまま持ち、厳密比較する。
+            Accumulator::NumericMin { value: m, scale } if d.scale() != *scale => {
+                let replace = match *m {
+                    None => true,
+                    Some(cur) => decimal_order(d, cur, *scale)? == std::cmp::Ordering::Less,
+                };
+                if replace {
+                    *m = Some(value);
+                    *scale = d.scale();
+                }
+                return Ok(());
+            }
+            Accumulator::NumericMax { value: m, scale } if d.scale() != *scale => {
+                let replace = match *m {
+                    None => true,
+                    Some(cur) => decimal_order(d, cur, *scale)? == std::cmp::Ordering::Greater,
+                };
+                if replace {
+                    *m = Some(value);
+                    *scale = d.scale();
+                }
+                return Ok(());
+            }
+            Accumulator::VarianceExact { state, .. } => return state.observe_decimal(d),
+            _ => {}
+        }
+        self.observe_numeric(Some(value))
+    }
+
     /// `checked_add` で累積し、桁あふれ（38 桁超過）の検査は `finish` の
     /// 確定時まで遅延させる。`MIN`/`MAX` は同一 scale の unscaled 値を直接
     /// 比較する（scale が同一な限り数値としての大小関係と一致する）。
@@ -2424,10 +2482,11 @@ impl Accumulator {
                 count,
                 precision,
                 scale,
+                column_scale,
             } => match sum {
                 None => Cell::Null,
                 Some(unscaled_sum) => {
-                    let result_scale = numeric_avg_result_scale(precision, scale);
+                    let result_scale = numeric_avg_result_scale(precision, scale.max(column_scale));
                     let avg =
                         crate::numeric::avg_unscaled(unscaled_sum, count, scale, result_scale)
                             .map_err(|_| {
@@ -2579,6 +2638,17 @@ fn new_variance_accumulator(
             ))
         }
     })
+}
+
+/// `value` と `scale` 桁の `unscaled` 値との厳密な大小。
+fn decimal_order(
+    value: crate::numeric::Decimal,
+    unscaled: i128,
+    scale: u8,
+) -> Result<std::cmp::Ordering, SqlSurfaceError> {
+    let other = crate::numeric::Decimal::from_parts(unscaled, scale)
+        .map_err(|_| accumulator_bug("MIN/MAX(NUMERIC) holds a value with an invalid scale"))?;
+    Ok(crate::numeric::cmp_exact(&value, &other))
 }
 
 /// `AVG(<NUMERIC(p,s)>)` の結果 scale（Issue #892・D6）。列の scale `s` を
@@ -5711,6 +5781,67 @@ mod tests {
         }
         assert_eq!(ts_min.finish().unwrap(), Cell::Timestamp(-500));
         assert_eq!(ts_max.finish().unwrap(), Cell::Timestamp(3_000));
+    }
+
+    fn dec(unscaled: i128, scale: u8) -> crate::numeric::Decimal {
+        crate::numeric::Decimal::from_parts(unscaled, scale).unwrap()
+    }
+
+    #[test]
+    fn numeric_accumulators_align_mixed_scales() {
+        let mut sum = Accumulator::NumericSum {
+            sum: None,
+            scale: 16,
+        };
+        let mut min = Accumulator::NumericMin {
+            value: None,
+            scale: 16,
+        };
+        let mut max = Accumulator::NumericMax {
+            value: None,
+            scale: 16,
+        };
+        let mut avg = Accumulator::NumericAvg {
+            sum: None,
+            count: 0,
+            precision: 38,
+            scale: 16,
+            column_scale: 16,
+        };
+        // 1.5・2（scale 0）・-0.25。
+        for v in [dec(15, 1), dec(2, 0), dec(-25, 2)] {
+            for acc in [&mut sum, &mut min, &mut max, &mut avg] {
+                acc.observe_decimal(v).unwrap();
+            }
+        }
+        assert_eq!(sum.finish().unwrap(), Cell::Numeric(dec(325, 2)));
+        assert_eq!(min.finish().unwrap(), Cell::Numeric(dec(-25, 2)));
+        assert_eq!(max.finish().unwrap(), Cell::Numeric(dec(2, 0)));
+        assert_eq!(
+            avg.finish().unwrap(),
+            Cell::Numeric(dec(10_833_333_333_333_333, 16))
+        );
+    }
+
+    #[test]
+    fn numeric_scale_alignment_overflow_is_rejected() {
+        let large = dec(10i128.pow(37), 0);
+        let fine = dec(5, 20);
+        for (first, second) in [(large, fine), (fine, large)] {
+            let mut sum = Accumulator::NumericSum {
+                sum: None,
+                scale: 0,
+            };
+            sum.observe_decimal(first).unwrap();
+            let err = sum.observe_decimal(second).unwrap_err();
+            assert_eq!(err.wire_code(), "22003");
+
+            let mut var = crate::sql::variance::VarianceExact::new(0);
+            var.observe_decimal(first)
+                .and_then(|()| var.observe_decimal(second))
+                .map(|()| panic!("must overflow"))
+                .unwrap_err();
+        }
     }
 
     #[test]
