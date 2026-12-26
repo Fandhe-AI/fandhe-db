@@ -43,3 +43,11 @@ D P p
 E p
 S
 Q SELECT nextval('sq')
+# 拡張クエリでも、比較値がすべて定数 NULL の単純形 CASE は被演算子を呼ばない。
+P c SELECT CASE nextval($1) WHEN NULL::int THEN 1 ELSE 0 END FROM tt
+D S c
+B q c sq
+D P q
+E q
+S
+Q SELECT nextval('sq')
