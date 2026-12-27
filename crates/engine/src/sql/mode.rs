@@ -290,6 +290,9 @@ pub struct SessionState {
     /// 取り出して再解決の代わりに適用する（照合と開始の間に先行 path へ同名の表が作られても宛先が変わらない）。
     /// 実行ごとに必ず取り除かれ、トリガ用の写しへは引き継がない。
     copy_target_pin: Option<Box<CopyTargetPin>>,
+    /// アドバイザリロックの所有者。写し（`BEGIN`・`SAVEPOINT` の巻き戻し用など）は同じハンドルを共有する
+    /// ため `ROLLBACK` で解放されず、最後の写しの drop で全解放する。
+    advisory_locks: std::sync::Arc<crate::advisory_lock::SessionLocks>,
 }
 
 /// 検証済みの `COPY` 宛先（Issue #3197）。元 SQL と、その字句列への `search_path` の書き換えの組。
@@ -343,6 +346,7 @@ impl SessionState {
             default_access_mode,
             default_isolation_level,
             copy_target_pin: _,
+            advisory_locks: _,
         } = self;
         SessionState {
             search_mode: *search_mode,
@@ -376,6 +380,7 @@ impl SessionState {
             default_access_mode: *default_access_mode,
             default_isolation_level: *default_isolation_level,
             copy_target_pin: None,
+            advisory_locks: std::sync::Arc::default(),
         }
     }
 
@@ -415,6 +420,7 @@ impl SessionState {
             default_access_mode,
             default_isolation_level,
             copy_target_pin: _,
+            advisory_locks: _,
         } = base;
         self.search_mode = *search_mode;
         self.time_zone = time_zone.clone();
@@ -472,6 +478,7 @@ impl SessionState {
             default_access_mode,
             default_isolation_level,
             copy_target_pin: _,
+            advisory_locks: _,
         } = self;
         *search_mode = None;
         *general = None;
@@ -527,6 +534,7 @@ impl SessionState {
             default_access_mode,
             default_isolation_level,
             copy_target_pin: _,
+            advisory_locks,
         } = self;
         let mut udfs = udfs.clone();
         udfs.discard_session_defined();
@@ -563,6 +571,8 @@ impl SessionState {
             default_access_mode: *default_access_mode,
             default_isolation_level: *default_isolation_level,
             copy_target_pin: None,
+            // 解放は差し替えが確定してから呼び出し元が行う。
+            advisory_locks: std::sync::Arc::clone(advisory_locks),
         };
         next.reset_all_settings()?;
         if let Some(store) = temp_rows {
@@ -948,6 +958,11 @@ impl SessionState {
     /// 検証し直すかどうかの判定に使う。一時表を持たないセッションの挙動は従来と同一。
     pub fn has_temp_tables(&self) -> bool {
         !self.temp_tables.is_empty()
+    }
+
+    /// アドバイザリロックの所有者ハンドル。
+    pub(crate) fn advisory_locks(&self) -> &crate::advisory_lock::SessionLocks {
+        &self.advisory_locks
     }
 
     /// `currval` 用の状態の共有ハンドル（INSERT 実行区間の `SequenceScope` が受け取る。
@@ -1564,6 +1579,7 @@ mod tests {
             default_access_mode,
             default_isolation_level,
             copy_target_pin: _,
+            advisory_locks: _,
         } = &s;
         macro_rules! restored {
             ($($f:ident),+) => {$(

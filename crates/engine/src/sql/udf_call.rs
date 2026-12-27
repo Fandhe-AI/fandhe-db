@@ -2982,6 +2982,8 @@ pub(crate) fn is_reserved_function_name(name: &str) -> bool {
             // 接続先の判定に使う関数（Issue #4529。互換性変更）。
             | "PG_IS_IN_RECOVERY"
     ) || is_builtin_function_name(name)
+        // アドバイザリロック（Issue #4531。提供しない形も予約する。互換性変更）。
+        || crate::sql::advisory_lock_fn::is_function_name(name)
         || crate::sql::allowlist::is_aggregate_function_name(name)
 }
 
@@ -11011,6 +11013,9 @@ fn bind_call(
         return Err(SqlSurfaceError::FeatureNotSupported {
             detail: "setval and lastval are not supported in this context".to_string(),
         });
+    }
+    if crate::sql::advisory_lock_fn::is_function_name(&lower_name) {
+        return Err(crate::sql::advisory_lock_fn::unsupported_context());
     }
     if is_schema_fn_name(&lower_name) {
         return bind_schema_fn(&lower_name, args);

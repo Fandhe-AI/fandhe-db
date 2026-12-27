@@ -389,6 +389,8 @@ pub(crate) fn redact_row_conversion_error(e: SqlSurfaceError) -> SqlSurfaceError
         | E::NoActiveSqlTransaction
         | E::InFailedSqlTransaction
         | E::LockNotAvailable
+        | E::AdvisoryLockNotAvailable
+        | E::DeadlockDetected
         | E::SerializationFailure
         | E::ReadOnlySqlTransaction
         | E::MaterializedViewNotPopulated

@@ -85,7 +85,8 @@ fn is_session_variable_statement(stmt: &Statement) -> bool {
             | Statement::ResetAll
             | Statement::DeallocateAll
     ) || matches!(stmt, Statement::ConstSelect(v)
-        if crate::sql::session_settings::set_config_form(v).is_some())
+        if crate::sql::session_settings::set_config_form(v).is_some()
+            || crate::sql::advisory_lock_fn::form(v).is_some())
 }
 
 fn after_guarded_ddl_unsupported() -> SqlSurfaceError {
