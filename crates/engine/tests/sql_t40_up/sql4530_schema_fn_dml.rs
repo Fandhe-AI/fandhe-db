@@ -608,9 +608,18 @@ fn remaining_forms_stay_closed() {
             "UPDATE n SET ns = 'z' FROM public.m b WHERE n.id = b.id AND n.ns = current_schema()",
             TRAILING,
         ),
+        // 分割実行は 2 関数を開かない（`SET` 側・`WHERE` 側・`DELETE`）。
         (
-            "UPDATE n SET ns = current_schema() WHERE ns = current_schema() PARTITIONED USING OPERATION_ID 'p'",
-            TRAILING,
+            "UPDATE public.n SET ns = current_schema() WHERE ns = 'nomatch' USING OPERATION_ID 'p1' PARTITIONED",
+            "42601|unsupported SQL syntax: only built-in functions are allowed in a SET expression",
+        ),
+        (
+            "UPDATE public.n SET ns = 'z' WHERE ns = current_schema() USING OPERATION_ID 'p2' PARTITIONED",
+            "0A000|feature not supported: current_schema() is not supported in this context",
+        ),
+        (
+            "DELETE FROM public.n WHERE ns = current_schema() USING OPERATION_ID 'p3' PARTITIONED",
+            "0A000|feature not supported: current_schema() is not supported in this context",
         ),
     ] {
         assert_eq!(run(&core, &mut s, sql), want, "{sql}");
