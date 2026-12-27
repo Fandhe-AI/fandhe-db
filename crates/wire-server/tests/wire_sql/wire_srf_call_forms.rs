@@ -123,3 +123,60 @@ fn describe_and_simple_query_agree_on_names_types_and_rows() {
         read_ready_for_query(&mut s);
     }
 }
+
+/// `Parse`→`Bind`→`Describe(Portal)`→`Execute`→`Sync` の応答を `ReadyForQuery` まで集める。
+fn extended(stream: &mut TcpStream, sql: &str, params: &[&str]) -> Vec<(u8, Vec<u8>)> {
+    send_length_prefixed_message(stream, b'P', &parse_body("", sql, 0));
+    let mut bind = vec![0u8, 0u8];
+    bind.extend_from_slice(&0i16.to_be_bytes());
+    bind.extend_from_slice(&(params.len() as i16).to_be_bytes());
+    for value in params {
+        bind.extend_from_slice(&(value.len() as i32).to_be_bytes());
+        bind.extend_from_slice(value.as_bytes());
+    }
+    bind.extend_from_slice(&0i16.to_be_bytes());
+    send_length_prefixed_message(stream, b'B', &bind);
+    send_length_prefixed_message(stream, b'D', b"P\0");
+    send_length_prefixed_message(stream, b'E', &execute_body("", 0));
+    send_length_prefixed_message(stream, b'S', b"");
+    let mut out = Vec::new();
+    loop {
+        let message = read_message(stream);
+        if message.0 == b'Z' {
+            return out;
+        }
+        out.push(message);
+    }
+}
+
+#[test]
+fn extended_execution_returns_the_simple_query_rows() {
+    let (mut s, _g) = connect("wire-srf-extended");
+    let sql = "SELECT unnest(arr) FROM docs";
+    let out = extended(&mut s, sql, &[]);
+    let kinds: Vec<u8> = out.iter().map(|m| m.0).collect();
+    assert_eq!(kinds, b"12TDDC", "{sql}");
+    send_simple_query(&mut s, sql);
+    let _columns = read_message(&mut s);
+    for extended_row in out.iter().filter(|m| m.0 == b'D') {
+        assert_eq!(&read_message(&mut s), extended_row);
+    }
+    assert_eq!(read_command_complete(&mut s), "SELECT 2");
+    read_ready_for_query(&mut s);
+}
+
+#[test]
+fn a_bound_param_filters_rows_before_the_select_list_expansion() {
+    let (mut s, _g) = connect("wire-srf-param");
+    let sql = "SELECT unnest(arr) FROM docs WHERE id = $1";
+    for (value, rows) in [("1", 2), ("2", 0)] {
+        let out = extended(&mut s, sql, &[value]);
+        let kinds: Vec<u8> = out.iter().map(|m| m.0).collect();
+        assert_eq!(
+            kinds.iter().filter(|&&k| k == b'D').count(),
+            rows,
+            "{value}"
+        );
+        assert!(!kinds.contains(&b'E'), "{value}");
+    }
+}

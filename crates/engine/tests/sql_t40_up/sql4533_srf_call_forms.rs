@@ -682,3 +682,22 @@ fn explicit_and_ddl_transactions_accept_the_same_forms() {
         step("ROLLBACK");
     }
 }
+
+#[test]
+fn a_named_window_over_a_join_matches_the_inline_form() {
+    let (core, _g) = open();
+    let inline = rows(
+        &core,
+        "alice",
+        "SELECT s.id, row_number() OVER (PARTITION BY s.id ORDER BY g.gid) AS n \
+         FROM s JOIN g ON s.id = g.id ORDER BY s.id, g.gid",
+    );
+    let named = rows(
+        &core,
+        "alice",
+        "SELECT s.id, row_number() OVER w AS n FROM s JOIN g ON s.id = g.id \
+         WINDOW w AS (PARTITION BY s.id ORDER BY g.gid) ORDER BY s.id, g.gid",
+    );
+    assert!(!inline.is_empty());
+    assert_eq!(named, inline);
+}

@@ -263,9 +263,9 @@ Django `introspection.py`（6cff020）、pgjdbc `PgDatabaseMetaData.java`（REL4
 | -- | ---- | -------------- | ---------- | ---- |
 | A1 | SQLAlchemy 制約 | `SELECT unnest(arr) AS v, generate_subscripts(arr, 1) AS o FROM s` を派生表にする | 42601 | 選択リストの形は受理。派生表の本文は 42601（#3562） |
 | A2 | SQLAlchemy 索引 | 上と同じく派生表の本文で 2 関数を展開し、外側で結合する | 42601 | 同上 |
-| B | Django `get_constraints` | `array(SELECT ... FROM unnest(s.arr) WITH ORDINALITY ... ORDER BY ...)` | 0A000 | 変わらない（#3562） |
+| B | Django の索引の内省（`get_constraints`） | `FROM s, unnest(s.arr, s.tags) WITH ORDINALITY k(key, option, arridx)` | 42601 | 受理 |
 | C | pgjdbc 索引情報 | `row_number() OVER (PARTITION BY ... ORDER BY ...)` を JOIN の上で使う | 42601 | 受理。JOIN を本文に持つ派生表で包む形は 42601（#3562） |
-| D | Django のテーブル説明 | `FROM s, unnest(s.arr) WITH ORDINALITY`・`CROSS JOIN unnest(...)` | 42601 | 受理 |
+| D | Django の制約の内省（相関の `ARRAY`） | `array(SELECT ... FROM unnest(s.arr) WITH ORDINALITY ... ORDER BY ...)` | 0A000 | 変わらない（#3562） |
 
 受理する形は次のとおり。
 
@@ -287,6 +287,7 @@ PostgreSQL 17.11（`scripts/pg17_compare/srf_call_forms/`）との差は次の�
 | 既定の列名が重なる複数引数 | 受理 | 0A000 |
 | `WHERE` の中の `unnest` | 0A000 | 42883 |
 | `FROM` で後ろの relation の列を参照 | 42P01 | 0A000 |
+| JOIN の `ON`・`WHERE` の数値リテラルとの比較（本 Issue 以前からの JOIN の制約。#3562） | 受理 | 42601 |
 | 窓の別名・序数での `ORDER BY`（JOIN の上） | 受理 | 42601 |
 | 集合返却関数と同じ名前のユーザー定義関数があるセッションの選択リスト | 組み込みを選ぶ | 0A000 |
 | 列単位の `SELECT` だけを持つロール | 受理 | 42501（表の `SELECT` を要る） |

@@ -5,8 +5,8 @@
 //! 各問い合わせの結果行・列名・SQLSTATE を照合済み（順序は外側の `ORDER BY` で一意にした形だけを使う）。
 //! bob・carol の期待値は、alice の表から他テナントの行を除き自テナントの公開行を足した表を同じ実機で
 //! 照合した。PostgreSQL が受理するが本実装が受理しない形（式や定数の
-//! 引数・`unnest` 以外の集合返却関数・相関の `USING`）は固定文言の `0A000` のままにする（受け皿 Issue は
-//! 未起票のため追跡注記は付けず、各テストの本文に理由を書く）。`ROWS FROM` だけは #3160 を追跡注記にする。
+//! 引数・`unnest` 以外の集合返却関数・相関の `USING`）は固定文言の `0A000` のままにする（集合返却関数の受け皿は
+//! #3160。他は受け皿 Issue が未起票のため、各テストの本文に理由を書く）。
 
 use engine::catalog::{ArrayElemType, ArrayType, ColumnDef, ColumnType, TableSchema};
 use engine::core::EngineCore;
@@ -765,7 +765,7 @@ fn caps_reject_with_54000_and_count_only_visible_rows() {
 }
 
 /// 未対応の形は固定の `0A000`（`unnest` 以外の集合返却関数・式や定数の引数）。
-/// PostgreSQL は受理するが本実装は未対応のため追跡注記は付けず、理由はここに書く。
+/// PostgreSQL は受理するが本実装は未対応（受け皿は追跡注記の Issue）。
 // tracked: #3160
 #[test]
 fn unsupported_function_forms_are_rejected_with_a_fixed_0a000() {
