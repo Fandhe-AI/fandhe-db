@@ -343,23 +343,36 @@ fn explain_analyze_counts_only_the_tenants_visible_rows() {
     }
 }
 
+/// 受理していない形と、包んだときの SQLSTATE（`42601` は構文段の拒否）。
+const UNSUPPORTED_FORMS: [(&str, &str); 5] = [
+    (
+        "SELECT nextval('sq') FROM t x JOIN t y ON x.a = y.a",
+        "42601",
+    ),
+    ("SELECT DISTINCT nextval('sq') FROM t", "42601"),
+    (
+        "SELECT nextval('sq') FROM t WHERE nextval('sq') > 0",
+        "0A000",
+    ),
+    ("SELECT nextval('sq'), count(*) FROM t", "0A000"),
+    ("SELECT nextval('sq')", "42601"),
+];
+
 /// 受理していない形は `EXPLAIN` で包んでも拒否で、何も消費しない。
 // tracked: #4587
 #[test]
 fn unsupported_forms_stay_rejected_inside_explain() {
     let (core, _g, mut s) = setup("sql4587x_unsupported");
-    for body in [
-        "SELECT nextval('sq') FROM t x JOIN t y ON x.a = y.a",
-        "SELECT DISTINCT nextval('sq') FROM t",
-        "SELECT nextval('sq') FROM t WHERE nextval('sq') > 0",
-        "SELECT nextval('sq'), count(*) FROM t",
-        "SELECT nextval('sq')",
-    ] {
+    let mut got = Vec::new();
+    let mut want = Vec::new();
+    for (body, expected) in UNSUPPORTED_FORMS {
         for prefix in ["EXPLAIN", "EXPLAIN ANALYZE"] {
             let sql = format!("{prefix} {body}");
-            assert!(auto(&core, &mut s, &sql).is_err(), "{sql}");
+            got.push((sql.clone(), verdict(auto(&core, &mut s, &sql))));
+            want.push((sql, Some(expected)));
         }
     }
+    assert_eq!(got, want);
     // `INSERT ... SELECT` の内側は、`EXPLAIN` でも受理しない。
     for prefix in ["EXPLAIN", "EXPLAIN (FORMAT JSON)", "EXPLAIN ANALYZE"] {
         let sql = format!("{prefix} INSERT INTO e0 (a) SELECT nextval('sq') FROM t");
@@ -548,6 +561,23 @@ fn copy_requires_the_same_privileges_and_numbers_only_visible_rows() {
     assert!(b.bind_resolution_tenant("alice"));
     b.bind_role_ids(2, 2);
     assert_eq!(copy(&core, &b, "SELECT nextval('sq') FROM t"), Err("42501"));
+    // USAGE と一部の列の付与だけでは、付与の無い列を読めない。
+    for sql in [
+        "CREATE TABLE p (a INTEGER, secret INTEGER)",
+        "INSERT INTO p (a, secret) VALUES (1, 2)",
+    ] {
+        auto(&core, &mut s, sql).unwrap();
+    }
+    for sql in [
+        "GRANT SELECT (a) ON p TO rb",
+        "GRANT USAGE ON SEQUENCE sq TO rb",
+    ] {
+        auto(&core, &mut owner, sql).unwrap();
+    }
+    assert_eq!(
+        copy(&core, &b, "SELECT secret + nextval('sq') FROM p"),
+        Err("42501")
+    );
     assert_eq!(consumed(&core, &mut s), 0);
 
     // 値はテナントごとで、可視行の数だけ消費する。
@@ -665,15 +695,15 @@ fn copy_binary_without_declared_support_is_rejected_before_numbering() {
 #[test]
 fn unsupported_forms_stay_rejected_inside_copy() {
     let (core, _g, mut s) = setup("sql4587x_copy_unsupported");
-    for body in [
-        "SELECT nextval('sq') FROM t x JOIN t y ON x.a = y.a",
-        "SELECT DISTINCT nextval('sq') FROM t",
-        "SELECT nextval('sq') FROM t WHERE nextval('sq') > 0",
-        "SELECT nextval('sq'), count(*) FROM t",
-        "SELECT nextval('sq')",
-    ] {
-        assert!(copy(&core, &s, body).is_err(), "{body}");
-    }
+    let got: Vec<_> = UNSUPPORTED_FORMS
+        .iter()
+        .map(|(body, _)| (*body, copy(&core, &s, body).err()))
+        .collect();
+    let want: Vec<_> = UNSUPPORTED_FORMS
+        .iter()
+        .map(|(body, code)| (*body, Some(*code)))
+        .collect();
+    assert_eq!(got, want);
     assert_eq!(consumed(&core, &mut s), 0);
 }
 

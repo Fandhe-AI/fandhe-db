@@ -391,17 +391,28 @@ fn copy_binary_rejects_unsupported_types_before_numbering() {
     let rejected = "COPY (SELECT nextval('s'), d FROM d) TO STDOUT (FORMAT binary)";
 
     send_simple_query(&mut stream, rejected);
-    let (copied, _, failed) = read_until_ready(&mut stream);
-    assert!(failed);
-    assert!(copied.is_empty());
+    expect_error_response_with_sqlstate(&mut stream, "0A000");
+    read_ready_for_query(&mut stream);
 
     send_length_prefixed_message(&mut stream, b'P', &parse_body("", rejected, 0));
     send_length_prefixed_message(&mut stream, b'B', &bind_body("", ""));
     send_length_prefixed_message(&mut stream, b'E', &execute_body("", 0));
     send_length_prefixed_message(&mut stream, b'S', b"");
-    let (copied, _, failed) = read_until_ready(&mut stream);
-    assert!(failed);
-    assert!(copied.is_empty());
+    // エラーの前の応答（ParseComplete 等）を読み飛ばし、SQLSTATE を固定する。`CopyData` は出さない。
+    let error = loop {
+        let (kind, body) = read_message(&mut stream);
+        match kind {
+            b'E' => break body,
+            b'd' | b'Z' => panic!("unexpected message before the error"),
+            _ => {}
+        }
+    };
+    assert!(
+        error.split(|b| *b == 0).any(|f| f == b"C0A000"),
+        "{}",
+        String::from_utf8_lossy(&error)
+    );
+    read_ready_for_query(&mut stream);
 
     send_simple_query(
         &mut stream,
