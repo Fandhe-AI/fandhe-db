@@ -2764,6 +2764,8 @@ fn evaluate_partition(
             | WindowFunc::Avg
             | WindowFunc::Min
             | WindowFunc::Max => {
+                let held = acc.as_ref().map_or(0, Accumulator::text_len);
+                try_accumulate_state_budget(*state_bytes, held, state_cap)?;
                 let acc_ref = acc.clone().ok_or_else(|| {
                     window_bug("aggregate window function is missing its accumulator")
                 })?;
@@ -2794,9 +2796,15 @@ fn evaluate_partition(
                 | WindowFunc::Sum
                 | WindowFunc::Avg
                 | WindowFunc::Min
-                | WindowFunc::Max => aggregate_cell.clone().ok_or_else(|| {
-                    window_bug("aggregate window function is missing its finished cell")
-                })?,
+                | WindowFunc::Max => {
+                    let cell = aggregate_cell.as_ref().ok_or_else(|| {
+                        window_bug("aggregate window function is missing its finished cell")
+                    })?;
+                    // 行ごとの複製の前に、下の計上と同じ量が残るかを照らす。
+                    let bytes = window_cell_state_bytes(cell);
+                    try_accumulate_state_budget(*state_bytes, bytes, state_cap)?;
+                    cell.clone()
+                }
             };
             // `MIN`/`MAX(<TEXT 列>)` は複製した `String` を保持しうるため
             // （`resolve_aggregate_input` は TEXT を MIN/MAX に受理する）、行ごとの
@@ -2882,6 +2890,7 @@ fn evaluate_rows_frame_partition(
                     observe_at(&mut running, observed, &mut scratch)?;
                     observed += 1;
                 }
+                try_accumulate_state_budget(*state_bytes, running.text_len(), state_cap)?;
                 running.clone().finish()?
             } else {
                 let mut acc = Accumulator::new(agg_func, input)?;
@@ -3054,6 +3063,7 @@ fn evaluate_groups_frame_partition(
                     observe_at(&mut running, observed, &mut scratch)?;
                     observed += 1;
                 }
+                try_accumulate_state_budget(*state_bytes, running.text_len(), state_cap)?;
                 running.clone().finish()?
             } else {
                 let mut acc = Accumulator::new(agg_func, input)?;
@@ -3138,6 +3148,7 @@ fn evaluate_range_frame_partition(
                     observe_at(&mut running, observed, &mut scratch)?;
                     observed += 1;
                 }
+                try_accumulate_state_budget(*state_bytes, running.text_len(), state_cap)?;
                 running.clone().finish()?
             } else {
                 let mut acc = Accumulator::new(agg_func, input)?;

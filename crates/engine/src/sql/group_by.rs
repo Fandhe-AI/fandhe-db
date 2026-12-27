@@ -107,6 +107,9 @@ const RESULT_ROW_FIXED_BYTES: usize = 16;
 /// estimate_cell_value_bytes` と同じ規約）。
 const RESULT_CELL_FIXED_BYTES: usize = 8;
 
+/// 共有予算下で、グループの集計項目 1 つが箱に持つ状態の固定分の見積り。
+pub(crate) const GROUP_STATE_BOX_BYTES: usize = 256;
+
 /// 生成中の `GROUP BY` 結果全体に対する結果バイト予算（`execute_grouped_aggregate`
 /// の `max_result_bytes`）の判定器。
 ///
@@ -2785,6 +2788,8 @@ pub(crate) struct GroupedRowAccumulator<'a> {
     scratch: Vec<StackValue>,
     /// 文の共有バイト予算の内側で動かすか（[`Self::limit_to_shared_budget`]）。
     shared: bool,
+    /// 共有予算下で、状態の見積りに現れない伸長ぶんの累計（集合・配列・グループの固定領域）。
+    retained_growth_bytes: usize,
 }
 
 impl<'a> GroupedRowAccumulator<'a> {
@@ -2828,6 +2833,7 @@ impl<'a> GroupedRowAccumulator<'a> {
             distinct_budget: crate::sql::distinct::DistinctBudget::new(),
             scratch: Vec::new(),
             shared: false,
+            retained_growth_bytes: 0,
         })
     }
 
@@ -2846,6 +2852,7 @@ impl<'a> GroupedRowAccumulator<'a> {
             .saturating_add(self.total_key_bytes)
             .saturating_add(self.total_text_accumulator_bytes)
             .saturating_add(self.distinct_budget.bytes())
+            .saturating_add(self.retained_growth_bytes)
     }
 
     /// 残量から保持中の状態を引いた量（式の評価の上限に使う）。
@@ -2866,12 +2873,20 @@ impl<'a> GroupedRowAccumulator<'a> {
     }
 
     /// 1 行（`scanned` は合成スキーマ長のセル由来スカラー。`WHERE` 通過済み）を集計へ反映する。
-    /// 状態の増分は行 1 件分まで作ってから検査する。
+    /// 共有バイト予算下では、キー・値の複製と集合・配列の伸長を、確保の直前に残量と照らす。
     pub(crate) fn observe(
         &mut self,
         scanned: &[Option<row_codec::ScalarRef<'_>>],
     ) -> Result<(), SqlSurfaceError> {
-        self.observe_row(scanned)?;
+        if !self.shared {
+            return self.observe_row(scanned);
+        }
+        // 共有予算下では、行の中の確保を始める前に残量と照らす（式評価の上限も同じ台帳が持つ）。
+        let row = crate::sql::expr_program::RowAllocBudget::enter(self.room());
+        let observed = self.observe_row(scanned);
+        self.retained_growth_bytes = self.retained_growth_bytes.saturating_add(row.retained());
+        drop(row);
+        observed?;
         self.check_shared(0)
     }
 
@@ -2946,6 +2961,18 @@ impl<'a> GroupedRowAccumulator<'a> {
             self.total_text_accumulator_bytes,
             &self.budget,
         )?;
+        // グループ 1 件が持つ固定領域（キー配列・状態の配列・対応表の節点。最初の 1 件は葉 1 枚）。
+        let entry = std::mem::size_of::<GroupKey>() + std::mem::size_of::<Vec<Accumulator>>();
+        let group_fixed = entry
+            .saturating_mul(if group_count == 0 { 12 } else { 2 })
+            .saturating_add(key_count.saturating_mul(std::mem::size_of::<Option<OrderValue>>()))
+            .saturating_add(
+                bound
+                    .items
+                    .len()
+                    .saturating_mul(std::mem::size_of::<Accumulator>() + GROUP_STATE_BOX_BYTES),
+            );
+        crate::sql::expr_program::reserve_row_growth(group_fixed, group_fixed)?;
         let mut key_components: Vec<Option<OrderValue>> = Vec::new();
         key_components
             .try_reserve_exact(borrowed_components.len())
@@ -2987,9 +3014,20 @@ impl<'a> GroupedRowAccumulator<'a> {
             .iter()
             .chain(self.groups.values())
             .flatten()
-            .filter(|acc| matches!(acc, Accumulator::ArrayAgg(_) | Accumulator::StringAgg(_)))
-            .map(Accumulator::text_len)
+            .map(Accumulator::finish_scratch_bytes)
             .fold(0, usize::saturating_add);
+        // グループごとに作る確定用の行と出力行（`finish_groups`）の固定分。
+        let cells = self
+            .bound
+            .items
+            .len()
+            .saturating_add(self.bound.projection.len());
+        let finish_fixed = self.groups.len().saturating_mul(
+            cells
+                .saturating_mul(std::mem::size_of::<Cell>())
+                .saturating_add(std::mem::size_of::<ResultRow>() * 2),
+        );
+        let collected = collected.saturating_add(finish_fixed);
         self.check_shared(collected)?;
         let shared = self.shared;
         let _limit = shared.then(|| {

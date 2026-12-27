@@ -2238,6 +2238,107 @@ mod tests {
         run_within(v, fits).expect("fits the budget");
     }
 
+    /// `cap` では `54000`（拒否までの値の複製は `max_copied` 以内）、`fits` では成功する。
+    fn assert_copy_boundary(v: &ValidatedBufferedView, cap: usize, max_copied: usize, fits: usize) {
+        let _ = crate::sql::expr_program::take_value_copy_probe();
+        let err = run_within(v, cap).expect_err("exceeds the budget");
+        assert_eq!(err.wire_code(), "54000");
+        let copied = crate::sql::expr_program::take_value_copy_probe();
+        assert!(
+            copied <= max_copied,
+            "copied {copied} bytes before rejecting"
+        );
+        run_within(v, fits).expect("fits the budget");
+    }
+
+    /// `func(a)`（`distinct` は `DISTINCT` 指定）。
+    fn item_on_a(func: AggregateFunc, distinct: bool) -> AggregateSelectItem {
+        let mut item = agg_item(func, Some("a"));
+        if let AggregateSelectItem::Aggregate(a) = &mut item {
+            a.distinct = distinct;
+            if func == AggregateFunc::StringAgg {
+                a.extra_args = vec![Expr::String(",".to_string())];
+            }
+        }
+        item
+    }
+
+    /// `GROUP BY a` を付けた外側集計。
+    fn grouped_by_a(items: Vec<AggregateSelectItem>) -> ValidatedBufferedView {
+        let mut all = vec![AggregateSelectItem::GroupKey {
+            column: "a".to_string(),
+            alias: None,
+        }];
+        all.extend(items);
+        let mut v = agg_view(all, vec![]);
+        if let BufferedOuter::Aggregate(agg) = &mut v.outer {
+            agg.group_by = Some(crate::sql::allowlist::GroupByClause {
+                columns: vec!["a".to_string()],
+                key_exprs: Vec::new(),
+                grouping_sets: None,
+                having: Vec::new(),
+                having_exprs: Vec::new(),
+                having_aggregates: Vec::new(),
+                order_by: Vec::new(),
+                limit: None,
+                offset: 0,
+                with_ties: false,
+                distinct_on_keys: 0,
+            });
+        }
+        v
+    }
+
+    #[test]
+    fn shared_budget_rejects_count_distinct_keys_before_copying() {
+        let v = agg_view(vec![item_on_a(AggregateFunc::Count, true)], vec![]);
+        assert_copy_boundary(&v, 50_000, 0, 250_000);
+    }
+
+    #[test]
+    fn shared_budget_rejects_group_keys_before_copying() {
+        let v = grouped_by_a(vec![agg_item(AggregateFunc::Count, None)]);
+        assert_copy_boundary(&v, 50_000, 0, 450_000);
+        // キーは収まり、同じ行の `DISTINCT` のキーの複製で超える。
+        let v = grouped_by_a(vec![item_on_a(AggregateFunc::Count, true)]);
+        assert_copy_boundary(&v, 150_000, 100_000, 650_000);
+    }
+
+    #[test]
+    fn shared_budget_rejects_min_max_values_before_copying() {
+        for func in [AggregateFunc::Min, AggregateFunc::Max] {
+            let v = agg_view(vec![item_on_a(func, false)], vec![]);
+            assert_copy_boundary(&v, 50_000, 0, 250_000);
+        }
+        // 置き換えは旧値を持ったまま新値を複製する（2 行目の `max`）。
+        let v = agg_view(vec![item_on_a(AggregateFunc::Max, false)], vec![]);
+        assert_copy_boundary(&v, 150_000, 100_000, 250_000);
+    }
+
+    #[test]
+    fn shared_budget_adds_up_copies_made_by_each_item() {
+        let items = vec![
+            item_on_a(AggregateFunc::Min, false),
+            item_on_a(AggregateFunc::Max, false),
+        ];
+        // 1 項目ぶんは収まるが、同じ行の 2 項目ぶんは超える。
+        assert_copy_boundary(&agg_view(items, vec![]), 150_000, 100_000, 450_000);
+    }
+
+    // `array_agg`・`string_agg` は SQL からこの外側では束縛段が拒否する。ここでは束縛済みの形を
+    // 直接組んで、アキュムレータの検査を固定する。
+    #[test]
+    fn shared_budget_rejects_array_agg_elements_before_copying() {
+        let v = agg_view(vec![item_on_a(AggregateFunc::ArrayAgg, false)], vec![]);
+        assert_copy_boundary(&v, 50_000, 0, 450_000);
+    }
+
+    #[test]
+    fn shared_budget_rejects_string_agg_values_before_copying() {
+        let v = agg_view(vec![item_on_a(AggregateFunc::StringAgg, false)], vec![]);
+        assert_copy_boundary(&v, 50_000, 0, 650_000);
+    }
+
     #[test]
     fn shared_budget_counts_column_sort_key_copies() {
         let projection = Projection::Columns(vec!["count".to_string()]);

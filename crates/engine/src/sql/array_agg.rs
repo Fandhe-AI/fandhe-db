@@ -217,6 +217,14 @@ impl ArrayAggState {
         self.entries_bytes
     }
 
+    /// 確定時に追加で確保する量の見積り（[`Self::finish`]）。
+    pub(crate) fn finish_scratch_bytes(&self) -> usize {
+        match self.output {
+            ArrayAggOutput::Array => self.entries_bytes,
+            ArrayAggOutput::Json | ArrayAggOutput::Jsonb => self.entries_bytes.saturating_mul(8),
+        }
+    }
+
     /// `DISTINCT` の重複判定キーの（件数, 累計バイト数）。`COUNT(DISTINCT)` と同じ形で
     /// [`crate::sql::distinct::DistinctBudget`]（文全体の上限。SQL-25 (c)）へ計上される。
     pub(crate) fn distinct_footprint(&self) -> (usize, usize) {
@@ -310,6 +318,18 @@ impl ArrayAggState {
                 .seen_bytes
                 .checked_add(canon.len())
                 .ok_or_else(|| SqlSurfaceError::payload_too_large(STATE_TOO_LARGE_DETAIL))?;
+        }
+        crate::sql::expr_program::reserve_vec_push(
+            self.entries.len(),
+            self.entries.capacity(),
+            std::mem::size_of::<Entry>(),
+        )?;
+        if canon.is_some() {
+            crate::sql::expr_program::reserve_set_insert(
+                self.seen.len(),
+                self.seen.capacity(),
+                std::mem::size_of::<Vec<u8>>(),
+            )?;
         }
         self.entries
             .try_reserve(1)
@@ -648,6 +668,8 @@ fn elem_from_expr(ty: ArrayElemType, v: ExprValue<'_>) -> Result<Option<Elem>, S
 
 /// バイト列の複製（確保失敗を `54000` にする。`try_clone_str` のバイト列版）。
 fn try_clone_bytes(value: &[u8]) -> Result<Vec<u8>, SqlSurfaceError> {
+    crate::sql::expr_program::reserve_row_alloc(value.len())?;
+    crate::sql::expr_program::note_value_copy(value.len());
     let mut owned = Vec::new();
     owned
         .try_reserve_exact(value.len())
@@ -686,6 +708,17 @@ fn eval_key(
 /// `DISTINCT` の重複判定キー。先頭 1 バイトで NULL（0）と非 NULL（1）を区別し、続けて要素の
 /// 正準形を置く。確保は `try_reserve_exact` で行い失敗は `54000`。
 fn canonical_key(elem: Option<&Elem>, payload: usize) -> Result<Vec<u8>, SqlSurfaceError> {
+    if crate::sql::expr_program::row_budget_active() {
+        // jsonb の正準形は解析した木を経て作る。
+        let parsed = match elem {
+            Some(Elem::Jsonb(s)) => crate::json::jsonb_sort_key_alloc_bound(s),
+            _ => 0,
+        };
+        crate::sql::expr_program::reserve_row_alloc(
+            payload.saturating_add(18).saturating_add(parsed),
+        )?;
+    }
+    crate::sql::expr_program::note_value_copy(payload);
     let mut key = Vec::new();
     // 固定長の型は高々 17 バイト（numeric: scale 1 + i128 16）。jsonb の正規形は元の表記より
     // 長くなりうるため、本文の確保は `Elem::canonical` が正規形の長さで別途検査する。

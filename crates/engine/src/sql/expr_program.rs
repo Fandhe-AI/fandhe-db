@@ -318,6 +318,136 @@ impl Drop for LiveByteLimit {
     }
 }
 
+/// 集計の値の複製が実際に行われた位置で呼ぶ試験用の計数（検査とは独立に置く）。
+pub(crate) fn note_value_copy(bytes: usize) {
+    #[cfg(test)]
+    VALUE_COPY_PROBE.with(|c| c.set(c.get().saturating_add(bytes)));
+    #[cfg(not(test))]
+    let _ = bytes;
+}
+
+/// 共有バイト予算下で集計 1 行を処理する間の確保の台帳。
+#[derive(Debug, Clone, Copy)]
+struct RowBytes {
+    /// 行の開始時点の残量（保持中の集計状態を引いた後）。
+    room: usize,
+    /// この行で確保すると申告した量の累計（一時領域も行の終わりまで数える）。
+    used: usize,
+    /// そのうち行を越えて残る量（集合・配列の伸長ぶんなど、状態の見積りに現れないもの）。
+    retained: usize,
+}
+
+thread_local! {
+    static ROW_BYTES: std::cell::Cell<Option<RowBytes>> = const { std::cell::Cell::new(None) };
+}
+
+/// このスコープ内の集計の行処理に、確保前の残量検査を掛けるガード。設定するのは
+/// `sql::group_by::GroupedRowAccumulator::observe`（共有バイト予算下だけ）で、それ以外の経路では
+/// [`reserve_row_alloc`] も式評価も何も変えない。drop で元へ戻す。
+pub(crate) struct RowAllocBudget {
+    prev: Option<RowBytes>,
+    /// 式評価の上限（[`LiveByteLimit`]）も、同じスコープの終わりで元へ戻す。
+    _limit: LiveByteLimit,
+}
+
+impl RowAllocBudget {
+    pub(crate) fn enter(room: usize) -> Self {
+        let budget = RowBytes {
+            room,
+            used: 0,
+            retained: 0,
+        };
+        RowAllocBudget {
+            prev: ROW_BYTES.with(|c| c.replace(Some(budget))),
+            _limit: LiveByteLimit::enter(Some(room)),
+        }
+    }
+
+    /// この行で状態に残ると申告された量（呼び出し元が以後の保持量へ加える）。
+    pub(crate) fn retained(&self) -> usize {
+        ROW_BYTES
+            .with(std::cell::Cell::get)
+            .map_or(0, |b| b.retained)
+    }
+}
+
+impl Drop for RowAllocBudget {
+    fn drop(&mut self) {
+        ROW_BYTES.with(|c| c.set(self.prev));
+    }
+}
+
+/// 行の台帳が有効か。
+pub(crate) fn row_budget_active() -> bool {
+    ROW_BYTES.with(std::cell::Cell::get).is_some()
+}
+
+/// `bytes` を確保する **直前** に呼ぶ。台帳が有効で残量を超えるなら `54000`（確保させない）。
+pub(crate) fn reserve_row_alloc(bytes: usize) -> Result<(), SqlSurfaceError> {
+    reserve_row_growth(bytes, 0)
+}
+
+/// [`reserve_row_alloc`] に、行を越えて残る量 `retained` の申告を加えた版。
+pub(crate) fn reserve_row_growth(bytes: usize, retained: usize) -> Result<(), SqlSurfaceError> {
+    ROW_BYTES.with(|c| {
+        if let Some(mut budget) = c.get() {
+            budget.used = budget.used.saturating_add(bytes);
+            if budget.used > budget.room {
+                return Err(SqlSurfaceError::payload_too_large(
+                    "aggregation exceeds the shared result byte budget",
+                ));
+            }
+            budget.retained = budget.retained.saturating_add(retained);
+            c.set(Some(budget));
+            // 同じ行の後続の式評価（`FILTER`）は、複製済みの量を引いた残量で抑える。
+            LIVE_BYTE_LIMIT.with(|l| l.set(Some(budget.room - budget.used)));
+        }
+        Ok(())
+    })
+}
+
+/// 要素 `slot` バイトの `Vec` へ 1 件足す直前に、伸長ぶんを申告する。
+pub(crate) fn reserve_vec_push(len: usize, cap: usize, slot: usize) -> Result<(), SqlSurfaceError> {
+    if !row_budget_active() || len < cap {
+        return Ok(());
+    }
+    let new_cap = cap.saturating_mul(2).max(4);
+    reserve_row_growth(
+        new_cap.saturating_mul(slot),
+        new_cap.saturating_sub(cap).saturating_mul(slot),
+    )
+}
+
+/// 要素 `slot` バイトの `HashSet` へ新しいキーを足す直前に、表の伸長ぶんを申告する
+/// （負荷率 7/8・倍々の伸長。制御バイト 1 を含む）。
+pub(crate) fn reserve_set_insert(
+    len: usize,
+    cap: usize,
+    slot: usize,
+) -> Result<(), SqlSurfaceError> {
+    if !row_budget_active() || len < cap {
+        return Ok(());
+    }
+    let slot = slot.saturating_add(1);
+    let buckets = cap.saturating_add(1).saturating_mul(16) / 7;
+    let new_bytes = buckets.max(8).saturating_mul(slot);
+    reserve_row_growth(
+        new_bytes,
+        new_bytes.saturating_sub(cap.saturating_mul(slot)),
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    static VALUE_COPY_PROBE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// 記録した複製量を取り出して 0 へ戻す（試験専用）。
+#[cfg(test)]
+pub(crate) fn take_value_copy_probe() -> usize {
+    VALUE_COPY_PROBE.with(|c| c.replace(0))
+}
+
 fn over_live_limit() -> SqlSurfaceError {
     SqlSurfaceError::payload_too_large(
         "expression evaluation exceeds the shared result byte budget",

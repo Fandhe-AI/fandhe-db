@@ -415,7 +415,11 @@ impl AggregateRowValue<'_> {
             }
             AggregateRowValue::Id(id) => Some(id.to_be_bytes().to_vec()),
             AggregateRowValue::Bool(b) => Some(vec![u8::from(*b)]),
-            AggregateRowValue::Text(s) => Some(s.as_bytes().to_vec()),
+            AggregateRowValue::Text(s) => {
+                crate::sql::expr_program::reserve_row_alloc(s.len())?;
+                crate::sql::expr_program::note_value_copy(s.len());
+                Some(s.as_bytes().to_vec())
+            }
             AggregateRowValue::Int32(v) => Some(v.to_be_bytes().to_vec()),
             AggregateRowValue::Int64(v) => Some(v.to_be_bytes().to_vec()),
             AggregateRowValue::Float(v) => Some(canon_f64(*v).to_vec()),
@@ -449,8 +453,16 @@ impl AggregateRowValue<'_> {
             }
             AggregateRowValue::CountOnly { kind, value } => Some(match (kind, value) {
                 (CountOnlyKind::Bool, ScalarRef::Bool(b)) => vec![u8::from(*b)],
-                (CountOnlyKind::Bytea, ScalarRef::Bytes(b)) => b.to_vec(),
-                (CountOnlyKind::Enum, ScalarRef::Enum(s)) => s.as_bytes().to_vec(),
+                (CountOnlyKind::Bytea, ScalarRef::Bytes(b)) => {
+                    crate::sql::expr_program::reserve_row_alloc(b.len())?;
+                    crate::sql::expr_program::note_value_copy(b.len());
+                    b.to_vec()
+                }
+                (CountOnlyKind::Enum, ScalarRef::Enum(s)) => {
+                    crate::sql::expr_program::reserve_row_alloc(s.len())?;
+                    crate::sql::expr_program::note_value_copy(s.len());
+                    s.as_bytes().to_vec()
+                }
                 (CountOnlyKind::Uuid, ScalarRef::Uuid(u)) => u.as_bytes().to_vec(),
                 (kind, _) => {
                     return Err(accumulator_bug(match kind {

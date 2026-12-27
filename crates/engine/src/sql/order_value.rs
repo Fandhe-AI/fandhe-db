@@ -338,6 +338,8 @@ pub(crate) fn scalar_key_ref_to_owned(
     Ok(match value {
         ScalarKeyRef::Id(v) => OrderValue::Id(v),
         ScalarKeyRef::Bytes(b) => {
+            crate::sql::expr_program::reserve_row_alloc(b.len())?;
+            crate::sql::expr_program::note_value_copy(b.len());
             let mut owned = Vec::new();
             owned
                 .try_reserve_exact(b.len())
@@ -348,6 +350,8 @@ pub(crate) fn scalar_key_ref_to_owned(
             OrderValue::Bytes(owned)
         }
         ScalarKeyRef::Collated { collation, text } => {
+            crate::sql::expr_program::reserve_row_alloc(text.len())?;
+            crate::sql::expr_program::note_value_copy(text.len());
             let mut owned = Vec::new();
             owned
                 .try_reserve_exact(text.len())
@@ -361,6 +365,8 @@ pub(crate) fn scalar_key_ref_to_owned(
             }
         }
         ScalarKeyRef::JsonbKey(b) => {
+            crate::sql::expr_program::reserve_row_alloc(b.len())?;
+            crate::sql::expr_program::note_value_copy(b.len());
             let mut owned = Vec::new();
             owned
                 .try_reserve_exact(b.len())
