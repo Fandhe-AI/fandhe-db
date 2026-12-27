@@ -1029,18 +1029,22 @@ Ed25519 のみです）。受理される構成で `enable` を選んだ場合�
 その行が返りえます。これは DB 側では防がない運用の前提です。次の手順で渡してください。
 
 `CLOSE ALL` は Tx の内外のカーソルをロールに関わらず全部閉じ、完了タグは `CLOSE CURSOR` です。
-消えるのはカーソルだけで、ロールの設定・セッション変数・準備済み文・一時表などは残ります。
+消えるのはカーソルだけで、ロールの設定・セッション変数・準備済み文・一時表・アドバイザリロックなどは残ります。
 **`CLOSE ALL` をリセット文（セッションの初期化）の代わりにせず、プーラーの既存の初期化に足してください。**
 
 1. Tx の中なら `ROLLBACK` を先に完了する（失敗済みの Tx の中の `CLOSE ALL` は `25P02` で拒否されます）
 2. プーラーが既に行っているセッションの初期化（本 DB が受理するもの。例: `RESET ROLE`・`RESET search_path`）を行う
 3. `CLOSE ALL` を送り、`CLOSE CURSOR` の完了応答を確かめる
+4. `SELECT pg_advisory_unlock_all()` を送り、完了応答を確かめる。アドバイザリロックは接続に残り、`ROLLBACK`・
+   `RESET ALL`・`CLOSE ALL` では解放されません。解放せずに渡すと、次の利用者がロックを引き継ぎ、同じテナントの
+   他のセッションが待たされます（[advisory-lock.md](docs/design/advisory-lock.md)）
 
 - どれかが失敗した接続、または初期化を保証できない状態（初期化の手段が無い状態・成否を確かめられない状態）が
   残りうる接続は、再利用せず破棄してください
 - 上の手順の代わりに、`DISCARD ALL` 1 文をリセット文にできます（下記）
 - `RESET ALL` は `SET` した設定だけを起動時の値へ戻し、ロール・一時表・カーソル・準備済み文は残します。
-  `DEALLOCATE ALL` は名前付きの準備済み文だけを消します（`ROLLBACK` しても戻りません）。
+  `DEALLOCATE ALL` は名前付きの準備済み文だけを消します（`ROLLBACK` しても戻りません）。どちらもアドバイザリロックを
+  解放しません。
   **どちらもリセット文の代わりにはなりません**。名前を指定する `DEALLOCATE <名前>` は `0A000` で拒否します
 
 #### `DISCARD ALL` をリセット文にする条件（Issue #3545）
@@ -1048,7 +1052,7 @@ Ed25519 のみです）。受理される構成で `enable` を選んだ場合�
 `DISCARD ALL` は、持ち越したカーソル・名前付きの準備済み文・`SET ROLE` で切り替えたロール・`SET` した設定
 （`search_path`・TimeZone・`row_security`・`statement_timeout`・`hnsw.*`・`search_mode`・`SET SESSION CHARACTERISTICS`・
 `application_name`・`client_min_messages`・`extra_float_digits`）・
-一時表・`currval`／`lastval`・セッション内で作った UDF をまとめて初期化し、完了タグは `DISCARD ALL` です。
+一時表・`currval`／`lastval`・セッション内で作った UDF・保持中のアドバイザリロックをまとめて初期化し、完了タグは `DISCARD ALL` です。
 
 - Tx の外の単一文として送ってください（Tx の中・失敗済みの Tx・複数文の簡易クエリ・同じ Sync サイクルで先行する
   Execute がある拡張クエリは拒否されます。プーラーは先に `ROLLBACK` を完了してください）
