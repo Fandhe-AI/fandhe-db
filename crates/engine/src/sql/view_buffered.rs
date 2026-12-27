@@ -35,6 +35,7 @@ use super::allowlist::{
     BufferedOuter, BufferedRows, Projection, ScalarOrderKey, ScanOrderKey, SelectItem,
     SqlSurfaceError, ValidatedAggregate, ValidatedBufferedView, ValidatedScan,
 };
+use super::array_expand::SrfExpand;
 use super::cell_sort::{reorder, sort_rows, OrderClass, OrderKeyPlan};
 use super::exec::{Cell, ColumnMeta, QueryResult, ResultRow};
 use super::expr_program::StackValue;
@@ -230,6 +231,11 @@ pub(crate) fn rows_layer_shape(
     if !rows.window_items.is_empty() {
         return Err(SqlSurfaceError::unsupported(
             "EXPLAIN is not supported for window functions over a materialized CTE",
+        ));
+    }
+    if rows.expand.is_some() {
+        return Err(SqlSurfaceError::unsupported(
+            "EXPLAIN is not supported for set-returning functions in the select list",
         ));
     }
     // 重複排除の段は描画できないため、黙って落とさず拒否する。
@@ -484,6 +490,13 @@ fn plan_rows(
     rows: &BufferedRows,
     udfs: &UdfRegistry,
 ) -> Result<OuterPlan, SqlSurfaceError> {
+    // 選択リストの集合返却関数: 本文の列を内部名で受け、展開で足す列を後ろへ並べて計画する。
+    let srf_columns = match &rows.expand {
+        Some(spec) => Some(srf_input_columns(body_columns, spec, udfs)?),
+        None => None,
+    };
+    let source_columns = body_columns;
+    let body_columns = srf_columns.as_deref().unwrap_or(body_columns);
     let items_plan = match &rows.projection {
         Projection::Items(items) if rows.window_items.is_empty() => {
             Some(plan_items(body_columns, view_name, items, udfs)?)
@@ -560,6 +573,10 @@ fn plan_rows(
         RowOrder::None
     };
     reject_unmappable_columns(&scan.types, &scan.referenced)?;
+    let mut columns = columns;
+    if let Some(spec) = &rows.expand {
+        restore_srf_column_names(&mut columns, &out, source_columns, body_columns, spec);
+    }
     Ok(OuterPlan {
         columns,
         kind: OuterKind::Rows(Box::new(RowsPlan {
@@ -572,6 +589,64 @@ fn plan_rows(
             distinct_on: rows.distinct_on,
         })),
     })
+}
+
+/// 展開指定を持つ外側が束縛する列（本文の列の内部名＋展開で足す列）。セッションに同名の関数がある場合は
+/// どちらを呼ぶか決められないため固定の `0A000`。
+fn srf_input_columns(
+    body_columns: &[ColumnMeta],
+    spec: &SrfExpand,
+    udfs: &UdfRegistry,
+) -> Result<Vec<ColumnMeta>, SqlSurfaceError> {
+    if spec
+        .items
+        .iter()
+        .any(|(kind, _)| udfs.is_name_taken(kind.function_name()))
+    {
+        return Err(SqlSurfaceError::feature_not_supported(
+            "a user-defined function with the same name as a set-returning function is not supported in the select list",
+        ));
+    }
+    // 配列列は述語の評価型を持たないため、列メタの型をそのまま渡す。
+    let types: Vec<Option<&ColumnType>> = body_columns
+        .iter()
+        .map(|meta| match meta {
+            ColumnMeta::Scalar { ty, .. } => Some(ty),
+            _ => None,
+        })
+        .collect();
+    let values = spec.value_types(&types)?;
+    let mut columns = rename_body_columns(body_columns, &spec.input_names)?;
+    columns.extend(
+        values
+            .into_iter()
+            .enumerate()
+            .map(|(k, ty)| ColumnMeta::Scalar {
+                name: SrfExpand::value_name(k),
+                ty,
+            }),
+    );
+    Ok(columns)
+}
+
+/// 内部名で計画した出力列へ公開名を戻す（本文の列は本文のメタ、展開列は関数名か別名）。
+fn restore_srf_column_names(
+    columns: &mut [ColumnMeta],
+    out: &[OutCol],
+    source: &[ColumnMeta],
+    planned: &[ColumnMeta],
+    spec: &SrfExpand,
+) {
+    for ((slot, col), name) in columns.iter_mut().zip(out).zip(&spec.output_names) {
+        let &OutCol::Plain(i) = col else { continue };
+        let Some(meta) = source.get(i).or_else(|| planned.get(i)) else {
+            continue;
+        };
+        *slot = match name {
+            Some(name) => meta_named(meta, name),
+            None => meta.clone(),
+        };
+    }
 }
 
 /// 行形の層（射影・`WHERE`）を、評価済みの本文の結果列に対して計画する（Issue #1861。
@@ -1495,6 +1570,7 @@ mod tests {
                 limit_implicit: false,
                 offset,
                 distinct_on: None,
+                expand: None,
             })),
             column_aliases: Vec::new(),
             origin: crate::sql::allowlist::BufferedOrigin::View,
@@ -1968,6 +2044,7 @@ mod tests {
                 limit_implicit: false,
                 offset: 0,
                 distinct_on: None,
+                expand: None,
             })),
             column_aliases: Vec::new(),
             origin: crate::sql::allowlist::BufferedOrigin::View,

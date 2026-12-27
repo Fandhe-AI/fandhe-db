@@ -265,3 +265,217 @@ fn from_unnest_row_cap_counts_the_longest_array_of_visible_rows() {
     );
     assert_eq!(code(&core, "alice", sql), "54000");
 }
+
+// ---- 選択リストの unnest・generate_subscripts ------------------------------
+
+#[test]
+fn select_list_srfs_advance_together_and_pad_with_null() {
+    let (core, _g) = open();
+    let sql = "SELECT id, unnest(arr), generate_subscripts(arr, 1) FROM s ORDER BY id";
+    assert_eq!(
+        names(&core, "alice", sql),
+        ["id", "unnest", "generate_subscripts"]
+    );
+    assert_eq!(
+        rows(&core, "alice", sql),
+        vec![
+            vec![i(1), i(10), i(1)],
+            vec![i(1), i(20), i(2)],
+            vec![i(1), i(30), i(3)],
+            vec![i(4), i(7), i(1)],
+            vec![i(4), N, i(2)],
+            vec![i(4), i(9), i(3)],
+        ]
+    );
+    let sql = "SELECT id, unnest(arr) AS a, unnest(tags) AS t, generate_subscripts(arr, 1) AS o \
+               FROM s ORDER BY id, o";
+    assert_eq!(
+        rows(&core, "alice", sql),
+        vec![
+            vec![i(1), i(10), t("x"), i(1)],
+            vec![i(1), i(20), t("y"), i(2)],
+            vec![i(1), i(30), N, i(3)],
+            vec![i(2), N, t("z"), N],
+            vec![i(4), i(7), N, i(1)],
+            vec![i(4), N, t("q r"), i(2)],
+            vec![i(4), i(9), N, i(3)],
+        ]
+    );
+    let sql = "SELECT unnest(arr), unnest(tags) FROM s ORDER BY id";
+    assert_eq!(names(&core, "alice", sql), ["unnest", "unnest"]);
+    assert_eq!(rows(&core, "alice", sql).len(), 7);
+}
+
+#[test]
+fn select_list_srfs_follow_array_dimensions() {
+    let (core, _g) = open();
+    assert_eq!(
+        rows(
+            &core,
+            "alice",
+            "SELECT id, unnest(m) AS v, generate_subscripts(m, 1) AS o FROM s ORDER BY id, v"
+        ),
+        vec![
+            vec![i(1), i(1), i(1)],
+            vec![i(1), i(2), i(2)],
+            vec![i(1), i(3), N],
+            vec![i(1), i(4), N],
+            vec![i(3), i(7), i(1)],
+            vec![i(3), i(8), i(2)],
+            vec![i(4), i(9), i(1)],
+        ]
+    );
+    assert_eq!(
+        rows(
+            &core,
+            "alice",
+            "SELECT id, generate_subscripts(m, 2) FROM s ORDER BY id"
+        ),
+        vec![vec![i(1), i(1)], vec![i(1), i(2)], vec![i(3), i(1)]]
+    );
+    for dim in ["3", "0", "-1", "NULL"] {
+        let sql = format!("SELECT id, generate_subscripts(m, {dim}) FROM s ORDER BY id");
+        assert!(rows(&core, "alice", &sql).is_empty(), "{sql}");
+    }
+}
+
+#[test]
+fn select_list_srfs_order_and_slice_after_expansion() {
+    let (core, _g) = open();
+    for (sql, expected) in [
+        (
+            "SELECT id, unnest(arr) AS v FROM s WHERE id > 1 ORDER BY v DESC, id",
+            vec![vec![i(4), N], vec![i(4), i(9)], vec![i(4), i(7)]],
+        ),
+        (
+            "SELECT id, unnest(arr) FROM s ORDER BY 2, 1",
+            vec![
+                vec![i(4), i(7)],
+                vec![i(4), i(9)],
+                vec![i(1), i(10)],
+                vec![i(1), i(20)],
+                vec![i(1), i(30)],
+                vec![i(4), N],
+            ],
+        ),
+        (
+            "SELECT id, unnest(arr) AS v FROM s ORDER BY name DESC, v",
+            vec![
+                vec![i(4), i(7)],
+                vec![i(4), i(9)],
+                vec![i(4), N],
+                vec![i(1), i(10)],
+                vec![i(1), i(20)],
+                vec![i(1), i(30)],
+            ],
+        ),
+        (
+            "SELECT id, unnest(arr) FROM s ORDER BY id LIMIT 2 OFFSET 1",
+            vec![vec![i(1), i(20)], vec![i(1), i(30)]],
+        ),
+    ] {
+        assert_eq!(rows(&core, "alice", sql), expected, "{sql}");
+    }
+    assert_eq!(
+        rows(&core, "alice", "SELECT unnest(tags) AS v FROM s"),
+        vec![
+            vec![t("x")],
+            vec![t("y")],
+            vec![t("z")],
+            vec![N],
+            vec![t("q r")]
+        ]
+    );
+    // JOIN の選択リストでも同じ。
+    assert_eq!(
+        rows(
+            &core,
+            "alice",
+            "SELECT s.id, unnest(s.arr) AS v, g.label FROM s JOIN g ON s.id = g.id \
+             ORDER BY g.gid, v"
+        ),
+        vec![
+            vec![i(1), i(10), t("one")],
+            vec![i(1), i(20), t("one")],
+            vec![i(1), i(30), t("one")],
+            vec![i(1), i(10), t("uno")],
+            vec![i(1), i(20), t("uno")],
+            vec![i(1), i(30), t("uno")],
+            vec![i(4), i(7), t("four")],
+            vec![i(4), i(9), t("four")],
+            vec![i(4), N, t("four")],
+        ]
+    );
+}
+
+#[test]
+fn select_list_srf_unsupported_forms_stay_rejected() {
+    let (core, _g) = open();
+    // PostgreSQL も拒否する形。
+    // intentional: docs/design/system-catalog-tenant-boundary.md
+    for (sql, expected) in [
+        ("SELECT unnest(name) FROM s", "42883"),
+        ("SELECT unnest() FROM s", "42883"),
+        ("SELECT unnest(arr, tags) FROM s", "42883"),
+        ("SELECT generate_subscripts(arr) FROM s", "42883"),
+        ("SELECT generate_subscripts(name, 1) FROM s", "42883"),
+        ("SELECT unnest(nope) FROM s", "42703"),
+        (
+            "SELECT unnest(arr), unnest(tags) FROM s ORDER BY unnest",
+            "42702",
+        ),
+        ("SELECT id, unnest(arr) FROM s ORDER BY 3", "42P10"),
+    ] {
+        assert_eq!(code(&core, "alice", sql), expected, "{sql}");
+    }
+    // PostgreSQL は受理するが本実装が拒否する形。
+    // tracked: #3562
+    for sql in [
+        "SELECT unnest(arr) + 1 FROM s",
+        "SELECT *, unnest(arr) FROM s",
+        "SELECT unnest(ARRAY[1, 2]) FROM s",
+        "SELECT DISTINCT unnest(arr) FROM s",
+        "SELECT count(*), unnest(arr) FROM s GROUP BY arr",
+        "SELECT pg_catalog.unnest(arr) FROM s",
+        "SELECT unnest(arr) FROM s WHERE id IN (SELECT id FROM g)",
+        "CREATE VIEW v AS SELECT unnest(arr) FROM s LIMIT 10",
+        "EXPLAIN SELECT unnest(arr) FROM s",
+        "SELECT unnest(arr) FROM s UNION SELECT unnest(arr) FROM s",
+        "DECLARE c CURSOR FOR SELECT unnest(arr) FROM s",
+        "INSERT INTO s (id, arr) SELECT unnest(arr), arr FROM s",
+        "CREATE TABLE copy_s AS SELECT unnest(arr) FROM s",
+    ] {
+        let mut session = SessionState::default();
+        session.allow_ddl();
+        let got = core.execute_sql_in_session(&ctx("alice"), &mut session, sql);
+        assert!(got.is_err(), "{sql}: {got:?}");
+    }
+    assert_eq!(code(&core, "alice", "SELECT * FROM copy_s"), "42P01");
+    assert_eq!(
+        rows(&core, "alice", "SELECT id FROM s ORDER BY id").len(),
+        4
+    );
+}
+
+#[test]
+fn a_user_function_with_the_same_name_blocks_only_that_tenants_select_list_srf() {
+    let (core, _g) = open();
+    let sql = "SELECT unnest(arr) FROM s ORDER BY id";
+    let before = rows(&core, "alice", sql);
+    // 関数はセッションの登録簿を引く。他テナントのセッションの同名の関数は alice の応答に現れない。
+    let mut bob = SessionState::default();
+    bob.allow_ddl();
+    let mut alice = SessionState::default();
+    alice.allow_ddl();
+    for f in ["unnest(x) AS x", "generate_subscripts(x, y) AS x"] {
+        core.execute_sql_in_session(&ctx("bob"), &mut bob, &format!("CREATE FUNCTION {f}"))
+            .expect("bob function");
+    }
+    assert_eq!(rows(&core, "alice", sql), before);
+    core.execute_sql_in_session(&ctx("alice"), &mut alice, "CREATE FUNCTION unnest(x) AS x")
+        .expect("alice function");
+    let err = core
+        .execute_sql_in_session(&ctx("alice"), &mut alice, sql)
+        .expect_err("same name");
+    assert_eq!(err.wire_code(), "0A000");
+}

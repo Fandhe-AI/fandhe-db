@@ -31,7 +31,7 @@ fn ident(s: &str) -> Token {
 }
 
 /// 括弧の深さ 0 で最初の `FROM` の添字。括弧が閉じない場合は `None`。
-fn find_top_level_from(tokens: &[Token]) -> Option<usize> {
+pub(super) fn find_top_level_from(tokens: &[Token]) -> Option<usize> {
     let mut depth = 0usize;
     for (i, t) in tokens.iter().enumerate().skip(1) {
         match t {
@@ -45,7 +45,11 @@ fn find_top_level_from(tokens: &[Token]) -> Option<usize> {
 }
 
 /// `tokens[start..end]` を深さ 0 の `,` で項目に分け、`(開始, 終了)` の組を返す。空項目は `None`。
-fn split_items(tokens: &[Token], start: usize, end: usize) -> Option<Vec<(usize, usize)>> {
+pub(super) fn split_items(
+    tokens: &[Token],
+    start: usize,
+    end: usize,
+) -> Option<Vec<(usize, usize)>> {
     let mut out = Vec::new();
     let mut depth = 0usize;
     let mut item_start = start;

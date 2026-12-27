@@ -36,6 +36,7 @@ use crate::sql::using_operation_id::OperationId;
 use crate::sql::where_negation::{expr_node_count, negate_conjunction};
 
 mod grouped_window;
+mod select_srf;
 // 要素つき `CREATE SCHEMA` の要素分割・構文検証（TABLE-27・Issue #3286）。
 mod schema_elements;
 pub(crate) use schema_elements::{
@@ -4019,6 +4020,9 @@ pub(crate) enum BufferedOrigin {
     /// FROM 句の集合返却関数の呼び出し（Issue #2220）。本文は呼び出し段の `ResultLimits`
     /// （`--max-result-rows`）で実行する（行数の超過は黙って切り詰めず `54000`）。
     FunctionScan,
+    /// 選択リストの集合返却関数（`select_srf`）。本文は素の `SELECT`／JOIN で、呼び出し段の
+    /// `ResultLimits` で実行する（展開前後とも上限の超過は `54000`）。
+    SelectSrf,
 }
 
 /// 評価後射影形ビューへの外側クエリの形（Issue #1411）。どちらも本文の評価済みセルに
@@ -4065,6 +4069,8 @@ pub(crate) struct BufferedRows {
     /// `SELECT DISTINCT ON` のグループ前置長（実効ソートキー `order_keys` の先頭 k 個が等しい行は
     /// 並べ替え後の先頭だけを残す。重複排除は `OFFSET`／`LIMIT` より前）。
     pub(crate) distinct_on: Option<usize>,
+    /// 選択リストの集合返却関数の展開。`Some` のとき、本文の結果行を外側の処理の前に展開する。
+    pub(crate) expand: Option<Box<crate::sql::array_expand::SrfExpand>>,
 }
 
 impl BufferedOuter {
@@ -20602,6 +20608,7 @@ pub(crate) fn buffered_layer_statement(
             limit_implicit: false,
             offset: 0,
             distinct_on: None,
+            expand: None,
         })),
         column_aliases: Vec::new(),
         origin: BufferedOrigin::View,
@@ -20631,6 +20638,7 @@ pub(crate) fn buffered_alias_layer(
             limit_implicit: false,
             offset: 0,
             distinct_on: None,
+            expand: None,
         })),
         column_aliases,
         origin: BufferedOrigin::View,
@@ -30530,6 +30538,7 @@ fn buffered_scan_outer_with(
         limit_implicit: shape.limit.is_none(),
         offset: shape.offset,
         distinct_on: shape.distinct_on,
+        expand: None,
     })))
 }
 
@@ -31505,6 +31514,7 @@ fn derived_cte_layer(ctes: &[super::cte::CteDef], idx: usize) -> Option<(usize, 
                 .is_some_and(|t| t.limit.is_none()),
             offset,
             distinct_on: ctes.get(idx)?.tail.as_ref().and_then(|t| t.distinct_on),
+            expand: None,
         },
     ))
 }
@@ -33172,6 +33182,10 @@ fn validate_sql_tokens_impl(
         if let Some(stmt) =
             super::derived_table::gate(tokens, lookup, limits, allow_distinct_on, true)?
         {
+            return Ok(stmt);
+        }
+        // 選択リストの `unnest`・`generate_subscripts`（`select_srf`）。
+        if let Some(stmt) = select_srf::try_build(tokens, lookup, limits)? {
             return Ok(stmt);
         }
         // Issue #2220: FROM が集合返却関数の呼び出し 1 件の `SELECT`（`sql::function_scan`）。

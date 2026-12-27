@@ -5,7 +5,7 @@
 use crate::catalog::{ArrayElemType, ArrayType, ColumnType};
 use crate::row_codec::ArrayValue;
 use crate::sql::allowlist::SqlSurfaceError;
-use crate::sql::exec::{Cell, ResultRow};
+use crate::sql::exec::{Cell, QueryResult, ResultRow};
 
 /// 配列の要素型を結合のスキーマへ載せる列型へ写す。ENUM 要素は語彙を持つ配列型から引く。
 pub(crate) fn element_column_type(at: &ArrayType) -> Result<ColumnType, SqlSurfaceError> {
@@ -86,4 +86,186 @@ pub(crate) fn expansion_bytes(a: &ArrayValue, width: usize) -> usize {
     let per_elem = per_row.saturating_add(std::mem::size_of::<Cell>());
     a.approx_heap_bytes()
         .saturating_add(a.flat().len().saturating_mul(per_elem))
+}
+
+/// 展開する関数の種類。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SrfKind {
+    /// `unnest(<配列列>)`。
+    Elements,
+    /// `generate_subscripts(<配列列>, <次元>)`。次元が `NULL` なら `None`。
+    Subscripts(Option<i64>),
+}
+
+impl SrfKind {
+    /// 関数名（列別名が無いときの出力列名）。
+    pub(crate) fn function_name(self) -> &'static str {
+        match self {
+            SrfKind::Elements => "unnest",
+            SrfKind::Subscripts(_) => "generate_subscripts",
+        }
+    }
+}
+
+/// 選択リストの集合返却関数の展開指定（`sql::allowlist::select_srf` が組み、`sql::view_buffered` が
+/// 列の導出に、[`expand_rows`] が行の展開に使う）。
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SrfExpand {
+    /// 本文の結果列を外側が受ける内部名（本文の列順）。
+    pub(crate) input_names: Vec<String>,
+    /// `(関数, 引数の本文列の位置)`。出力は本文の列の後ろへこの順で足す。
+    pub(crate) items: Vec<(SrfKind, usize)>,
+    /// 外側の出力列ごとの公開名の上書き（`None` は本文の列名のまま）。
+    pub(crate) output_names: Vec<Option<String>>,
+}
+
+impl SrfExpand {
+    /// `items[k]` の出力列を外側が受ける内部名。
+    pub(crate) fn value_name(k: usize) -> String {
+        format!("\u{1}srfv{k}")
+    }
+
+    /// 本文の結果列の型から、展開で足す列の型を導く。配列でない引数は PostgreSQL と同じ `42883`。
+    pub(crate) fn value_types(
+        &self,
+        body: &[Option<&ColumnType>],
+    ) -> Result<Vec<ColumnType>, SqlSurfaceError> {
+        self.items
+            .iter()
+            .map(|(kind, arg)| {
+                let Some(Some(ColumnType::Array(at))) = body.get(*arg) else {
+                    return Err(SqlSurfaceError::undefined_function(match kind {
+                        SrfKind::Elements => "function unnest does not exist for the argument type",
+                        SrfKind::Subscripts(_) => {
+                            "function generate_subscripts does not exist for the argument type"
+                        }
+                    }));
+                };
+                match kind {
+                    SrfKind::Elements => element_column_type(at),
+                    SrfKind::Subscripts(_) => Ok(ColumnType::Integer),
+                }
+            })
+            .collect()
+    }
+}
+
+fn too_many_rows() -> SqlSurfaceError {
+    SqlSurfaceError::payload_too_large("set-returning function result exceeds the row limit")
+}
+
+fn array_arg(row: &ResultRow, arg: usize) -> Result<Option<&ArrayValue>, SqlSurfaceError> {
+    match row.cells.get(arg) {
+        Some(Cell::Array(a)) => Ok(Some(a)),
+        Some(Cell::Null) => Ok(None),
+        _ => Err(SqlSurfaceError::Internal {
+            detail: "set-returning function argument is not an array".to_string(),
+        }),
+    }
+}
+
+/// 1 入力行が生む行数（各関数の最大。全て 0 件なら行は消える）。
+fn output_count(spec: &SrfExpand, row: &ResultRow) -> Result<usize, SqlSurfaceError> {
+    let mut n = 0usize;
+    for (kind, arg) in &spec.items {
+        let Some(a) = array_arg(row, *arg)? else {
+            continue;
+        };
+        n = n.max(match kind {
+            SrfKind::Elements => a.flat().len(),
+            SrfKind::Subscripts(dim) => subscript_count(a, *dim),
+        });
+    }
+    Ok(n)
+}
+
+/// `generate_subscripts(a, dim)` の行数（次元 `dim` の長さ）。`dim` が NULL・範囲外は 0。
+fn subscript_count(a: &ArrayValue, dim: Option<i64>) -> usize {
+    dim.and_then(|d| usize::try_from(d).ok())
+        .and_then(|d| d.checked_sub(1))
+        .and_then(|i| a.dims().get(i).copied())
+        .map_or(0, |n| n as usize)
+}
+
+/// 本文の結果行を展開する。複数の関数は横並びで進み、短い側は NULL。引数の配列列は出力に使わないため
+/// NULL へ落とす（行ごとの複製を避ける）。行数（`max_rows`）と推定バイト量（`max_bytes`）は確保の前に
+/// 検査し、超過は `LIMIT` に依らず `54000`。
+pub(crate) fn expand_rows(
+    result: QueryResult,
+    spec: &SrfExpand,
+    max_rows: usize,
+    max_bytes: usize,
+) -> Result<QueryResult, SqlSurfaceError> {
+    let mut total = 0usize;
+    let mut bytes = 0usize;
+    for row in &result.rows {
+        crate::interrupt::check()?;
+        let n = output_count(spec, row)?;
+        total = total.checked_add(n).ok_or_else(too_many_rows)?;
+        if total > max_rows {
+            return Err(too_many_rows());
+        }
+        let mut per_row = std::mem::size_of::<ResultRow>().saturating_add(
+            row.cells
+                .len()
+                .saturating_add(spec.items.len())
+                .saturating_mul(std::mem::size_of::<Cell>()),
+        );
+        for (i, cell) in row.cells.iter().enumerate() {
+            if !spec.items.iter().any(|(_, arg)| *arg == i) {
+                per_row = per_row.saturating_add(crate::sql::join::cell_payload_bytes(cell));
+            }
+        }
+        bytes = bytes.saturating_add(per_row.saturating_mul(n));
+        for (kind, arg) in &spec.items {
+            if let (SrfKind::Elements, Some(a)) = (kind, array_arg(row, *arg)?) {
+                bytes = bytes.saturating_add(expansion_bytes(a, 1));
+            }
+        }
+        if bytes > max_bytes {
+            return Err(SqlSurfaceError::payload_too_large(
+                "set-returning function result exceeds the byte limit",
+            ));
+        }
+    }
+    let mut rows: Vec<ResultRow> = Vec::with_capacity(total);
+    for row in result.rows {
+        crate::interrupt::check()?;
+        let n = output_count(spec, &row)?;
+        if n == 0 {
+            continue;
+        }
+        let mut values: Vec<std::vec::IntoIter<Cell>> = Vec::with_capacity(spec.items.len());
+        for (kind, arg) in &spec.items {
+            let cells = match (kind, array_arg(&row, *arg)?) {
+                (_, None) => Vec::new(),
+                (SrfKind::Elements, Some(a)) => element_cells(a)?,
+                (SrfKind::Subscripts(dim), Some(a)) => (1..=subscript_count(a, *dim))
+                    .map(|k| Cell::SignedInteger(k as i64))
+                    .collect(),
+            };
+            values.push(cells.into_iter());
+        }
+        let mut base = row.cells;
+        for (_, arg) in &spec.items {
+            if let Some(cell) = base.get_mut(*arg) {
+                *cell = Cell::Null;
+            }
+        }
+        for _ in 0..n {
+            crate::interrupt::check()?;
+            let mut cells = Vec::with_capacity(base.len().saturating_add(values.len()));
+            cells.extend(base.iter().cloned());
+            cells.extend(values.iter_mut().map(|v| v.next().unwrap_or(Cell::Null)));
+            rows.push(ResultRow {
+                id: row.id,
+                score: row.score,
+                cells,
+            });
+        }
+    }
+    Ok(QueryResult {
+        columns: result.columns,
+        rows,
+    })
 }
