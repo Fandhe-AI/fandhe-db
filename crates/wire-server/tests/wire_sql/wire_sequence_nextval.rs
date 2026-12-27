@@ -313,3 +313,61 @@ fn extended_select_from_table_describe_and_execute() {
     let (kind, _) = read_message(&mut stream);
     assert_eq!(kind, b'Z', "expected ReadyForQuery");
 }
+
+/// `ReadyForQuery` まで読み、`CopyData`・`DataRow` の本文と `ErrorResponse` の有無を集める。
+fn read_until_ready(stream: &mut TcpStream) -> (Vec<String>, Vec<String>, bool) {
+    let (mut copied, mut rows, mut failed) = (Vec::new(), Vec::new(), false);
+    loop {
+        let (kind, body) = read_message(stream);
+        match kind {
+            b'd' => copied.push(String::from_utf8_lossy(&body).into_owned()),
+            b'D' => rows.push(String::from_utf8_lossy(&body).into_owned()),
+            b'E' => failed = true,
+            b'Z' => return (copied, rows, failed),
+            _ => {}
+        }
+    }
+}
+
+/// `COPY (SELECT ...) TO STDOUT` の内側の採番（Issue #4587）: 簡易クエリ・拡張クエリ・複数文の途中と最後で
+/// `SELECT` と同じ値を消費し、直後の `currval` が同じ接続で読める。
+#[test]
+fn copy_to_numbers_rows_on_simple_and_extended_queries() {
+    let (core, _guard) = setup();
+    ddl(
+        &core,
+        "INSERT INTO t (id, n) VALUES (1, 10), (2, 20) USING OPERATION_ID 'wire-seq-copy-seed'",
+    );
+    let mut stream = connect(Arc::clone(&core));
+    let copy = "COPY (SELECT nextval('s'), n FROM t) TO STDOUT";
+
+    send_simple_query(&mut stream, copy);
+    let (copied, _, failed) = read_until_ready(&mut stream);
+    assert!(!failed);
+    assert_eq!(copied, vec!["1\t10\n", "2\t20\n"]);
+    send_simple_query(&mut stream, "SELECT currval('s')");
+    let (_, rows, _) = read_until_ready(&mut stream);
+    assert!(rows[0].ends_with('2'), "{rows:?}");
+
+    for sql in [
+        format!("{copy}; SELECT currval('s')"),
+        format!("SELECT currval('s'); {copy}"),
+    ] {
+        send_simple_query(&mut stream, &sql);
+        let (copied, _, failed) = read_until_ready(&mut stream);
+        assert!(!failed, "{sql}");
+        assert_eq!(copied.len(), 2, "{sql}");
+    }
+
+    send_length_prefixed_message(&mut stream, b'P', &parse_body("", copy, 0));
+    send_length_prefixed_message(&mut stream, b'B', &bind_body("", ""));
+    send_length_prefixed_message(&mut stream, b'E', &execute_body("", 0));
+    send_length_prefixed_message(&mut stream, b'S', b"");
+    let (copied, _, failed) = read_until_ready(&mut stream);
+    assert!(!failed);
+    assert_eq!(copied, vec!["7\t10\n", "8\t20\n"]);
+
+    send_simple_query(&mut stream, "SELECT nextval('s')");
+    let (_, rows, _) = read_until_ready(&mut stream);
+    assert!(rows[0].ends_with('9'), "{rows:?}");
+}

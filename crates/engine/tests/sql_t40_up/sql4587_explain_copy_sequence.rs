@@ -3,7 +3,7 @@
 //!
 //! 値・消費数は PostgreSQL 17 の実測（使い捨てコンテナ）の絶対値で固定する。
 
-use engine::core::EngineCore;
+use engine::core::{CopyPlan, EngineCore};
 use engine::kernel::CpuScalarProvider;
 use engine::policy::PolicyContext;
 use engine::sql::allowlist::SqlSurfaceError;
@@ -359,6 +359,216 @@ fn unsupported_forms_stay_rejected_inside_explain() {
             let sql = format!("{prefix} {body}");
             assert!(auto(&core, &mut s, &sql).is_err(), "{sql}");
         }
+    }
+    assert_eq!(consumed(&core, &mut s), 0);
+}
+
+/// `COPY` の結果の行（整数セルは `NULL` を `None` にする）。
+fn copy_rows(plan: Result<CopyPlan, SqlSurfaceError>) -> Vec<Vec<Option<i64>>> {
+    let CopyPlan::To(_, result, _) = plan.unwrap_or_else(|e| panic!("{e:?}")) else {
+        panic!("expected COPY TO");
+    };
+    result
+        .rows
+        .iter()
+        .map(|r| {
+            r.cells
+                .iter()
+                .map(|c| match c {
+                    Cell::SignedInteger(v) => Some(*v),
+                    Cell::Integer(v) => Some(i64::try_from(*v).expect("fits")),
+                    Cell::Null => None,
+                    other => panic!("unexpected cell: {other:?}"),
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn copy(
+    core: &EngineCore,
+    s: &SessionState,
+    body: &str,
+) -> Result<Vec<Vec<Option<i64>>>, &'static str> {
+    let sql = format!("COPY ({body}) TO STDOUT");
+    match core.begin_copy(&ctx("alice"), s, &sql) {
+        Ok(plan) => Ok(copy_rows(Ok(plan))),
+        Err(e) => Err(e.wire_code()),
+    }
+}
+
+fn pairs(v: &[(i64, i64)]) -> Vec<Vec<Option<i64>>> {
+    v.iter().map(|(a, b)| vec![Some(*a), Some(*b)]).collect()
+}
+
+#[test]
+fn copy_numbers_like_the_select() {
+    for (body, want, used) in [
+        (
+            "SELECT nextval('sq'), a FROM t",
+            pairs(&[(1, 3), (2, 1), (3, 2)]),
+            3,
+        ),
+        (
+            "SELECT a + nextval('sq') AS x FROM t ORDER BY a",
+            vec![vec![Some(2)], vec![Some(4)], vec![Some(6)]],
+            3,
+        ),
+        (
+            "SELECT nextval('sq') AS n, a FROM t ORDER BY n DESC LIMIT 1",
+            pairs(&[(3, 2)]),
+            3,
+        ),
+        ("SELECT nextval('sq') FROM e0", vec![], 0),
+    ] {
+        let (core, _g, mut s) = setup("sql4587x_copy");
+        assert_eq!(copy(&core, &s, body), Ok(want), "{body}");
+        assert_eq!(consumed(&core, &mut s), used, "{body}");
+    }
+}
+
+#[test]
+fn copy_reads_the_current_value_and_keeps_it_for_the_session() {
+    let (core, _g, mut s) = setup("sql4587x_copy_currval");
+    copy(&core, &s, "SELECT nextval('sq') FROM t").unwrap();
+    let current = texts(auto(&core, &mut s, "SELECT currval('sq')"));
+    assert_eq!(current, vec!["SignedInteger(3)".to_string()]);
+    let got = copy(&core, &s, "SELECT currval('sq'), a FROM t");
+    assert_eq!(got, Ok(pairs(&[(3, 3), (3, 1), (3, 2)])));
+    assert_eq!(consumed(&core, &mut s), 3);
+}
+
+#[test]
+fn copy_failures_return_no_rows() {
+    let (core, _g, mut s) = setup("sql4587x_copy_fail");
+    // 先頭行で失敗する。払い出した 1 件は戻らない。
+    assert_eq!(
+        copy(&core, &s, "SELECT nextval('sq') + 1 / (a - 3) FROM t"),
+        Err("22012")
+    );
+    assert_eq!(consumed(&core, &mut s), 1);
+    for (body, want) in [
+        ("SELECT nextval('nope') FROM t", "42P01"),
+        ("SELECT nextval('nope') FROM e0", "42P01"),
+        ("SELECT nextval('t') FROM t", "42809"),
+    ] {
+        assert_eq!(copy(&core, &s, body), Err(want), "{body}");
+    }
+}
+
+/// 出力できない型の列を含む形は、採番の前に `0A000`。
+#[test]
+fn copy_rejects_unsupported_column_types_before_numbering() {
+    let (core, _g, mut s) = setup("sql4587x_copy_halfvec");
+    auto(&core, &mut s, "CREATE TABLE h (v HALFVEC(2))").unwrap();
+    auto(&core, &mut s, "INSERT INTO h (v) VALUES ('[1,2]')").unwrap();
+    assert_eq!(
+        copy(&core, &s, "SELECT nextval('sq'), v FROM h"),
+        Err("0A000")
+    );
+    assert_eq!(consumed(&core, &mut s), 0);
+}
+
+#[test]
+fn copy_in_a_transaction_does_not_rewind_and_honors_read_only() {
+    let (core, _g, mut s) = setup("sql4587x_copy_txn");
+    let mut txn = core.new_session_transaction();
+    tx(&core, &mut s, &mut txn, "BEGIN").unwrap();
+    let sql = "COPY (SELECT nextval('sq'), a FROM t) TO STDOUT";
+    let got = copy_rows(core.begin_copy_in_txn(&ctx("alice"), &s, &mut txn, sql));
+    assert_eq!(got, pairs(&[(1, 3), (2, 1), (3, 2)]));
+    tx(&core, &mut s, &mut txn, "ROLLBACK").unwrap();
+    assert_eq!(consumed(&core, &mut s), 3);
+
+    for (table, want) in [("t", Some("25006")), ("e0", None)] {
+        let mut txn = core.new_session_transaction();
+        tx(&core, &mut s, &mut txn, "BEGIN READ ONLY").unwrap();
+        let sql = format!("COPY (SELECT nextval('sq') FROM {table}) TO STDOUT");
+        let got = core
+            .begin_copy_in_txn(&ctx("alice"), &s, &mut txn, &sql)
+            .err()
+            .map(|e| e.wire_code());
+        assert_eq!(got, want, "{table}");
+    }
+    // 直前の確認の 1 件を足して、次の払い出しは 5。
+    assert_eq!(next(&core, &mut s, "sq"), 5);
+}
+
+/// DDL を積んだ Tx の可否は、包まない採番つき走査と同じ。
+#[test]
+fn copy_after_ddl_matches_the_bare_scan() {
+    for ddl in [
+        "CREATE TABLE u (a INTEGER)",
+        "DROP TABLE e0",
+        "CREATE SCHEMA q",
+        "DROP SEQUENCE other",
+        "CREATE ROLE r9",
+    ] {
+        let run = |as_copy: bool| {
+            let (core, _g, mut s) = setup("sql4587x_copy_ddl");
+            auto(&core, &mut s, "CREATE SEQUENCE other").unwrap();
+            let mut txn = core.new_session_transaction();
+            tx(&core, &mut s, &mut txn, "BEGIN").unwrap();
+            tx(&core, &mut s, &mut txn, ddl).unwrap();
+            let body = "SELECT nextval('sq') FROM t";
+            if as_copy {
+                core.begin_copy_in_txn(
+                    &ctx("alice"),
+                    &s,
+                    &mut txn,
+                    &format!("COPY ({body}) TO STDOUT"),
+                )
+                .err()
+                .map(|e| e.wire_code())
+            } else {
+                verdict(tx(&core, &mut s, &mut txn, body))
+            }
+        };
+        assert_eq!(run(true), run(false), "{ddl}");
+    }
+}
+
+#[test]
+fn copy_requires_the_same_privileges_and_numbers_only_visible_rows() {
+    let (core, _g, mut s) = setup("sql4587x_copy_acl");
+    for sql in ["CREATE ROLE ra", "CREATE ROLE rb"] {
+        auto(&core, &mut s, sql).unwrap();
+    }
+    let mut owner = SessionState::default();
+    owner.bind_role_ids(1, 1);
+    owner.allow_ddl();
+    auto(&core, &mut owner, "GRANT SELECT ON t TO rb").unwrap();
+    let mut b = SessionState::default();
+    assert!(b.bind_resolution_tenant("alice"));
+    b.bind_role_ids(2, 2);
+    assert_eq!(copy(&core, &b, "SELECT nextval('sq') FROM t"), Err("42501"));
+    assert_eq!(consumed(&core, &mut s), 0);
+
+    // 値はテナントごとで、可視行の数だけ消費する。
+    auto_as(&core, "bob", &mut s, "INSERT INTO t (a) VALUES (9)").unwrap();
+    for (tenant, sql_rows) in [("bob", vec![(1, 9)]), ("carol", vec![])] {
+        let got = copy_rows(core.begin_copy(
+            &ctx(tenant),
+            &s,
+            "COPY (SELECT nextval('sq'), a FROM t) TO STDOUT",
+        ));
+        assert_eq!(got, pairs(&sql_rows), "{tenant}");
+    }
+}
+
+/// 受理していない形は `COPY` で包んでも拒否で、何も消費しない。
+// tracked: #4587
+#[test]
+fn unsupported_forms_stay_rejected_inside_copy() {
+    let (core, _g, mut s) = setup("sql4587x_copy_unsupported");
+    for body in [
+        "SELECT nextval('sq') FROM t x JOIN t y ON x.a = y.a",
+        "SELECT DISTINCT nextval('sq') FROM t",
+        "SELECT nextval('sq') FROM t WHERE nextval('sq') > 0",
+        "SELECT nextval('sq'), count(*) FROM t",
+        "SELECT nextval('sq')",
+    ] {
+        assert!(copy(&core, &s, body).is_err(), "{body}");
     }
     assert_eq!(consumed(&core, &mut s), 0);
 }

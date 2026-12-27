@@ -22343,6 +22343,19 @@ impl EngineCore {
             &copy_tokens,
             crate::sql::privilege_gate::read::AclSource::Latest,
         )?;
+        // 採番つきの `COPY TO` は文単位の暗黙 Tx で実行する（解析・権限・走査・採番を同じ Tx の時点にそろえる。
+        // 失敗時は Tx を破棄し、払い出し済みの値は戻らない）。
+        if let crate::sql::allowlist::CopyStatement::To(v) = &stmt {
+            if let crate::sql::allowlist::CopyToSource::Scan(scan) = &v.inner {
+                if crate::sql::sequence_scan::scan_calls_sequence(scan, session.udfs()) {
+                    let mut txn = self.new_session_transaction();
+                    txn.begin_implicit(&self.storage, session)?;
+                    let plan = self.begin_copy_active(ctx, session, &mut txn, sql, pin)?;
+                    txn.commit_implicit(&mut session.clone())?;
+                    return Ok(plan);
+                }
+            }
+        }
         self.begin_copy_validated(ctx, session, stmt, None, None, None)
     }
 
@@ -22899,6 +22912,17 @@ impl EngineCore {
             // 超過時は `Failed` へ遷移して拒否する）。`COPY FROM` は
             // [`Self::commit_copy_in_txn`] が同じ検査を行う。
             txn.check_and_register_statement(None)?;
+            // 採番つきの走査は素の `SELECT` と同じ経路で実行する（やり直しを伴う走査経路は使わない）。
+            if let crate::sql::allowlist::CopyToSource::Scan(scan) = &v.inner {
+                if crate::sql::sequence_scan::scan_calls_sequence(scan, session.udfs()) {
+                    let result = self.copy_to_sequence_scan(ctx, session, txn, scan)?;
+                    return Ok(CopyStep::Plan(CopyPlan::To(
+                        v.format,
+                        result,
+                        v.options.clone(),
+                    )));
+                }
+            }
             // 自トランザクションが未 commit の変更を持つ間は、共有書き込み
             // トランザクションを読み取り源にして走査する（他の読み取り文と同じ
             // 方針。[`Self::read_only_in_active_txn`] 参照）。
@@ -22958,6 +22982,43 @@ impl EngineCore {
             schema_txn,
         )
         .map(CopyStep::Plan)
+    }
+
+    /// `COPY (<採番つき SELECT>) TO` の実行。出力できない型の列は採番より前に `0A000` で拒否し、
+    /// 実行は素の `SELECT` と同じ入口（READ ONLY・DDL 後・束縛区間のゲートを共有）を通す。
+    fn copy_to_sequence_scan<'e>(
+        &'e self,
+        ctx: &PolicyContext,
+        session: &crate::sql::mode::SessionState,
+        txn: &mut crate::sql::transaction::SessionTransaction<'e>,
+        scan: &crate::sql::allowlist::ValidatedScan,
+    ) -> Result<crate::sql::exec::QueryResult, crate::sql::allowlist::SqlSurfaceError> {
+        use crate::sql::allowlist::SqlSurfaceError;
+        use crate::sql::transaction::TxnReadSource;
+        let plan = crate::sql::sequence_scan::split(scan, session.udfs(), &self.result_limits)?;
+        let table = plan.remaining.table_name();
+        let schema = match txn.read_source()? {
+            TxnReadSource::BeginSnapshot(snap) => table_schema_in(snap, table)?,
+            TxnReadSource::Writer(w) => table_schema_in(w, table)?,
+            TxnReadSource::Committed => self.read_txn_with_schema(table)?.1,
+        };
+        let bound = crate::sql::parser::bind_scan_with_dummy_flags(
+            &plan.remaining,
+            &schema,
+            session.udfs(),
+            &[],
+            &self.result_limits,
+        )?;
+        Self::reject_halfvec_copy_projection(&schema, &bound)?;
+        // `currval` の状態は `Arc` 共有のため、写しで実行しても接続のセッションへ反映される。
+        let mut run_session = session.clone();
+        let parsed = ParsedSql::Statement(crate::sql::allowlist::Statement::Scan(scan.clone()));
+        match self.execute_in_active_txn_inner(ctx, &mut run_session, txn, &parsed)? {
+            crate::sql::SqlOutcome::Query(result) => Ok(result),
+            _ => Err(SqlSurfaceError::Internal {
+                detail: "sequence scan did not return a query result".to_string(),
+            }),
+        }
     }
 
     /// 表に BEFORE ROW INSERT トリガがあるか（COPY の NOT NULL 検査の遅延判定）。読めなければ偽（fail-closed）。
