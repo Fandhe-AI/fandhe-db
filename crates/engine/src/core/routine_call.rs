@@ -66,10 +66,16 @@ struct RoutineCallHost<'a, 'e> {
     txn: &'a mut SessionTransaction<'e>,
 }
 
-impl RoutineCallHost<'_, '_> {
+impl EngineCore {
     /// 名前引数を relation キーへ解決する。文字列リテラルは、簡易クエリの Parse と同じ規則（テナント SCHEMA の
     /// 修飾 → `search_path`）を実行セッションで適用する（Bind 後の文字列は Parse の書き換えを通らないため）。
-    fn resolve_sequence_key(&self, name: &SequenceArgName) -> Result<String, SqlSurfaceError> {
+    fn resolve_sequence_key_in(
+        &self,
+        ctx: &PolicyContext,
+        session: &SessionState,
+        txn: Option<&SessionTransaction<'_>>,
+        name: &SequenceArgName,
+    ) -> Result<String, SqlSurfaceError> {
         use crate::sql::lexer::{Keyword, Token};
         let SequenceArgName::Literal(lit) = name else {
             return crate::sql::sequence_fn::resolve_arg_name(name);
@@ -81,19 +87,20 @@ impl RoutineCallHost<'_, '_> {
             Token::StringLiteral(lit.clone()),
             Token::Punct(')'),
         ];
-        let tenant = self.ctx.tenant_id();
-        let writer = EngineCore::schema_resolve_writer(self.txn)?;
-        let resolver = self
-            .core
-            .schema_resolver_for_src(self.ctx, self.session, writer);
+        let tenant = ctx.tenant_id();
+        let writer = match txn {
+            Some(txn) => EngineCore::schema_resolve_writer(txn)?,
+            None => None,
+        };
+        let resolver = self.schema_resolver_for_src(ctx, session, writer);
         crate::sql::relation_name::rewrite_relation_names_full(&mut tokens, Some(&resolver))?;
-        let gate = self.core.resolve_search_path_for_statement(
+        let gate = self.resolve_search_path_for_statement(
             &mut tokens,
-            self.session,
+            session,
             tenant,
             writer.map(super::PathSnap::Writer),
             // 簡易クエリの Parse と同じ照会先。DDL 済みの Tx で消えた・改名した名前を確定済みカタログの在りで解決しない。
-            crate::sql::txn_overlay::probe_of(self.txn),
+            txn.and_then(crate::sql::txn_overlay::probe_of),
         )?;
         if let Some(e) = gate.deferred {
             return Err(e);
@@ -107,6 +114,51 @@ impl RoutineCallHost<'_, '_> {
                 detail: "internal error".to_string(),
             }),
         }
+    }
+}
+
+impl RoutineCallHost<'_, '_> {
+    fn resolve_sequence_key(&self, name: &SequenceArgName) -> Result<String, SqlSurfaceError> {
+        self.core
+            .resolve_sequence_key_in(self.ctx, self.session, Some(self.txn), name)
+    }
+}
+
+/// 静的な `EXPLAIN` 用の事前検証だけを行う側（名前の解決と権限。値は消費しない）。
+struct SequenceChecker<'a, 'e, R> {
+    core: &'a EngineCore,
+    ctx: &'a PolicyContext,
+    session: &'a SessionState,
+    txn: Option<&'a SessionTransaction<'e>>,
+    read: &'a R,
+}
+
+impl<R: crate::storage::read_source::ReadSource> SequenceInvoker for SequenceChecker<'_, '_, R> {
+    fn sequence_check(
+        &mut self,
+        func: SequenceFunc,
+        name: &SequenceArgName,
+    ) -> Result<(), SqlSurfaceError> {
+        let key = self
+            .core
+            .resolve_sequence_key_in(self.ctx, self.session, self.txn, name)?;
+        crate::sql::sequence_fn::check_sequence_access(
+            self.read,
+            self.session,
+            self.ctx.tenant_id(),
+            func,
+            &key,
+        )
+    }
+
+    fn sequence_call(
+        &mut self,
+        _func: SequenceFunc,
+        _name: &SequenceArgName,
+    ) -> Result<i64, SqlSurfaceError> {
+        Err(SqlSurfaceError::Internal {
+            detail: "internal error".to_string(),
+        })
     }
 }
 
@@ -215,6 +267,13 @@ impl EngineCore {
     /// 振り分ける判定に使う（ルーチンが 1 件も無いセッションでは式木を走査しない）。
     pub(super) fn calls_session_routine(session: &SessionState, parsed: &super::ParsedSql) -> bool {
         use crate::sql::allowlist::Statement;
+        // 実行を伴う `EXPLAIN ANALYZE` だけを暗黙 Tx へ載せる（静的な `EXPLAIN` は writer を取らない）。
+        if matches!(
+            Self::explained_sequence_scan(session, parsed),
+            Some((_, true))
+        ) {
+            return true;
+        }
         match parsed {
             super::ParsedSql::Statement(Statement::ConstSelect(v)) => {
                 crate::sql::const_select::calls_routine(v, session.udfs())
@@ -234,6 +293,148 @@ impl EngineCore {
             }
             _ => false,
         }
+    }
+
+    /// `parsed` が `EXPLAIN` 系で包んだ永続表の採番つき単一表走査なら、その走査と、実行を伴うか
+    /// （`ANALYZE`）を返す。一時側へ振り分けた文は対象外。
+    pub(super) fn explained_sequence_scan<'p>(
+        session: &SessionState,
+        parsed: &'p super::ParsedSql,
+    ) -> Option<(&'p crate::sql::allowlist::ValidatedScan, bool)> {
+        use crate::sql::allowlist::{ExplainTarget, Statement};
+        let (target, analyze) = match parsed {
+            super::ParsedSql::Statement(Statement::Explain(target)) => (target, false),
+            super::ParsedSql::ExplainAnalyze(ea) => (&ea.target, true),
+            super::ParsedSql::ExplainJson(inner) | super::ParsedSql::ExplainVerbose(inner) => {
+                return Self::explained_sequence_scan(session, inner)
+            }
+            super::ParsedSql::SessionRouted(routed) if routed.is_persistent() => {
+                return Self::explained_sequence_scan(session, routed.inner())
+            }
+            _ => return None,
+        };
+        match target {
+            ExplainTarget::Scan(v)
+                if crate::sql::sequence_scan::scan_calls_sequence(v, session.udfs()) =>
+            {
+                Some((v, analyze))
+            }
+            _ => None,
+        }
+    }
+
+    /// 採番つき単一表走査の静的な `EXPLAIN`。名前と権限は実行と同じ順で検証し、値は消費せず writer も
+    /// 取らない。計画の行は採番項目を除いた走査のもの。`txn` が `None` なら確定済みカタログを読む。
+    pub(super) fn explain_sequence_scan(
+        &self,
+        ctx: &PolicyContext,
+        session: &SessionState,
+        txn: Option<&SessionTransaction<'_>>,
+        validated: &crate::sql::allowlist::ValidatedScan,
+    ) -> Result<crate::sql::SqlOutcome, SqlSurfaceError> {
+        use crate::sql::transaction::TxnReadSource;
+        match txn.map(SessionTransaction::read_source).transpose()? {
+            Some(TxnReadSource::BeginSnapshot(snap)) => {
+                self.explain_sequence_scan_in(ctx, session, txn, validated, snap)
+            }
+            Some(TxnReadSource::Writer(w)) => {
+                self.explain_sequence_scan_in(ctx, session, txn, validated, w)
+            }
+            Some(TxnReadSource::Committed) | None => {
+                let read = self.statement_read_txn()?;
+                self.explain_sequence_scan_in(ctx, session, txn, validated, &*read)
+            }
+        }
+    }
+
+    fn explain_sequence_scan_in<R: crate::storage::read_source::ReadSource>(
+        &self,
+        ctx: &PolicyContext,
+        session: &SessionState,
+        txn: Option<&SessionTransaction<'_>>,
+        validated: &crate::sql::allowlist::ValidatedScan,
+        read: &R,
+    ) -> Result<crate::sql::SqlOutcome, SqlSurfaceError> {
+        let udfs = session.udfs().clone();
+        let plan = crate::sql::sequence_scan::split(validated, &udfs, &self.result_limits)?;
+        let _schema_fn = if crate::sql::const_select::uses_schema_fn(&plan.items) {
+            let writer = match txn {
+                Some(txn) => EngineCore::schema_fn_writer(txn)?,
+                None => None,
+            };
+            let values = self.schema_fn_values(ctx, session, writer)?;
+            Some(crate::sql::search_path::SchemaFnScope::enter(
+                crate::sql::search_path::SchemaFnMode::Values(values),
+            ))
+        } else {
+            None
+        };
+        let schema = super::table_schema_in(read, plan.remaining.table_name())?;
+        let columns = match plan.hidden_columns(&schema)? {
+            Some(columns) => columns,
+            // 表に無い名前は走査の束縛にエラー（`42703` 等）を出させる。
+            None => {
+                self.run_relational_explain_scan_in(&plan.remaining, session, read)?;
+                return Err(crate::sql::sequence_scan::unsupported());
+            }
+        };
+        let items = plan.items_for_row(&plan.items, &udfs, &columns, None)?;
+        let mut checker = SequenceChecker {
+            core: self,
+            ctx,
+            session,
+            txn,
+            read,
+        };
+        crate::sql::const_select::preflight_sequences(&items, &udfs, &mut checker)?;
+        let outcome = self.run_relational_explain_scan_in(&plan.remaining, session, read)?;
+        // 採番項目を参照する並べ替えキーの型は、Describe と同じ関数で確かめる。
+        if plan.post_sort.is_some() {
+            let bound = crate::sql::parser::bind_scan_with_dummy_flags(
+                &plan.remaining,
+                &schema,
+                &udfs,
+                &[],
+                &self.result_limits,
+            )?;
+            let columns = crate::sql::describe::scan_columns(&bound, &schema)?;
+            Self::sequence_result_columns(&plan, &schema, &udfs, columns)?;
+        }
+        Ok(outcome)
+    }
+
+    /// 残りの走査の結果列 `columns` から、採番項目を合流した文の結果列を作る（値は消費しない）。
+    /// 採番項目を参照する `ORDER BY` のキーの型もここで確かめる。
+    pub(super) fn sequence_result_columns(
+        plan: &crate::sql::sequence_scan::SequenceScanPlan,
+        schema: &crate::catalog::TableSchema,
+        udfs: &crate::sql::udf_call::UdfRegistry,
+        mut columns: Vec<crate::sql::exec::ColumnMeta>,
+    ) -> Result<Vec<crate::sql::exec::ColumnMeta>, SqlSurfaceError> {
+        let hidden = plan
+            .hidden_columns(schema)?
+            .ok_or_else(crate::sql::sequence_scan::unsupported)?;
+        let items = plan.items_for_row(&plan.items, udfs, &hidden, None)?;
+        let metas = crate::sql::const_select::bind_describe(&items, udfs)?.columns();
+        if let Some(post) = &plan.post_sort {
+            let shape = crate::sql::sequence_scan::merge(
+                crate::sql::exec::QueryResult {
+                    columns: columns.clone(),
+                    rows: Vec::new(),
+                },
+                metas.clone(),
+                Vec::new(),
+                &plan.positions,
+            )?;
+            post.order_plan(&shape.columns, schema)?;
+        }
+        let hidden_total = hidden.len().saturating_add(plan.sort_hidden);
+        columns.truncate(columns.len().saturating_sub(hidden_total));
+        let empty = crate::sql::exec::QueryResult {
+            columns,
+            rows: Vec::new(),
+        };
+        Ok(crate::sql::sequence_scan::merge(empty, metas, Vec::new(), &plan.positions)?.columns)
     }
 
     /// `parsed` が、登録済みの利用者ルーチン（本体が書き込みうる）を呼ぶ `SELECT` か。
@@ -649,5 +850,29 @@ mod tests {
             "CREATE FUNCTION generate_series(lo int, hi int) RETURNS SETOF int LANGUAGE sql AS $$ SELECT 5 $$",
         );
         check("SELECT * FROM generate_series(1, 3)", true);
+    }
+
+    /// 採番つき走査を包む `EXPLAIN` は、実行を伴う `ANALYZE` だけが暗黙 Tx の経路へ入る。
+    #[test]
+    fn only_explain_analyze_of_a_numbering_scan_takes_the_implicit_txn() {
+        let f = fx("routinecall-explain-sequence");
+        f.admin_run("CREATE SEQUENCE q");
+        f.admin_run("GRANT SELECT ON ca TO alice");
+        f.admin_run("GRANT USAGE ON SEQUENCE q TO alice");
+        let session = bound(f.alice, false);
+        let txn = f.core.new_session_transaction();
+        for (sql, want) in [
+            ("EXPLAIN SELECT nextval('q') FROM ca", false),
+            ("EXPLAIN (VERBOSE) SELECT nextval('q') FROM ca", false),
+            ("EXPLAIN ANALYZE SELECT nextval('q') FROM ca", true),
+            ("EXPLAIN ANALYZE SELECT n FROM ca", false),
+        ] {
+            let parsed = prepare_read(&f, &session, &txn, sql).1;
+            assert_eq!(
+                EngineCore::calls_session_routine(&session, &parsed),
+                want,
+                "{sql}"
+            );
+        }
     }
 }

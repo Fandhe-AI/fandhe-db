@@ -293,7 +293,13 @@ pub struct SessionState {
     /// アドバイザリロックの所有者。写し（`BEGIN`・`SAVEPOINT` の巻き戻し用など）は同じハンドルを共有する
     /// ため `ROLLBACK` で解放されず、最後の写しの drop で全解放する。
     advisory_locks: std::sync::Arc<crate::advisory_lock::SessionLocks>,
+    /// `COPY` の呼び出し側（wire 層）がバイナリ形式で出力できる列型の判定（Issue #4587）。
+    /// 採番つきの `COPY TO` が、値を払い出す前に非対応型を拒否するために使う。
+    copy_binary_support: Option<CopyBinarySupport>,
 }
+
+/// 結果列 1 つをバイナリ形式で出力できるかの判定。
+type CopyBinarySupport = fn(&crate::sql::exec::ColumnMeta) -> bool;
 
 /// 検証済みの `COPY` 宛先（Issue #3197）。元 SQL と、その字句列への `search_path` の書き換えの組。
 #[derive(Debug, Clone)]
@@ -347,6 +353,7 @@ impl SessionState {
             default_isolation_level,
             copy_target_pin: _,
             advisory_locks: _,
+            copy_binary_support: _,
         } = self;
         SessionState {
             search_mode: *search_mode,
@@ -381,6 +388,7 @@ impl SessionState {
             default_isolation_level: *default_isolation_level,
             copy_target_pin: None,
             advisory_locks: std::sync::Arc::default(),
+            copy_binary_support: None,
         }
     }
 
@@ -421,6 +429,7 @@ impl SessionState {
             default_isolation_level,
             copy_target_pin: _,
             advisory_locks: _,
+            copy_binary_support: _,
         } = base;
         self.search_mode = *search_mode;
         self.time_zone = time_zone.clone();
@@ -479,6 +488,7 @@ impl SessionState {
             default_isolation_level,
             copy_target_pin: _,
             advisory_locks: _,
+            copy_binary_support: _,
         } = self;
         *search_mode = None;
         *general = None;
@@ -535,6 +545,7 @@ impl SessionState {
             default_isolation_level,
             copy_target_pin: _,
             advisory_locks,
+            copy_binary_support: _,
         } = self;
         let mut udfs = udfs.clone();
         udfs.discard_session_defined();
@@ -573,6 +584,7 @@ impl SessionState {
             copy_target_pin: None,
             // 解放は差し替えが確定してから呼び出し元が行う。
             advisory_locks: std::sync::Arc::clone(advisory_locks),
+            copy_binary_support: None,
         };
         next.reset_all_settings()?;
         if let Some(store) = temp_rows {
@@ -623,6 +635,27 @@ impl SessionState {
             .as_deref()
             .map(|g| g.client_min_messages)
             .unwrap_or_default()
+    }
+
+    /// バイナリ形式の `COPY TO` で出力できる列の判定を置く（Issue #4587）。結果を符号化する側が
+    /// `COPY` の開始前に呼ぶ。
+    pub fn set_copy_binary_support(&mut self, supports: CopyBinarySupport) {
+        self.copy_binary_support = Some(supports);
+    }
+
+    /// バイナリ形式で全列を出力できるかを検査する。判定が置かれていなければ拒否する（fail-closed）。
+    pub(crate) fn check_copy_binary_columns(
+        &self,
+        columns: &[crate::sql::exec::ColumnMeta],
+    ) -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
+        match self.copy_binary_support {
+            Some(supports) if columns.iter().all(supports) => Ok(()),
+            _ => Err(
+                crate::sql::allowlist::SqlSurfaceError::feature_not_supported(
+                    "COPY BINARY does not support the column type",
+                ),
+            ),
+        }
     }
 
     /// 検証済みの `COPY` 宛先を次の `COPY` 開始のために置く（Issue #3197。engine 内部用）。
@@ -1580,6 +1613,7 @@ mod tests {
             default_isolation_level,
             copy_target_pin: _,
             advisory_locks: _,
+            copy_binary_support: _,
         } = &s;
         macro_rules! restored {
             ($($f:ident),+) => {$(

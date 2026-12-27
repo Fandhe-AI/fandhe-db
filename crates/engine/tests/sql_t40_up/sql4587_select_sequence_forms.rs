@@ -1095,9 +1095,13 @@ fn new_positions_stay_rejected_through_other_entry_points() {
         "SELECT 1 WHERE nextval('sq') > 0",
         "SELECT CASE WHEN 1 = 1 THEN nextval('sq') END",
     ] {
+        // 単一表走査の本文の `EXPLAIN` 系は受理する（`sql4587_explain_copy_sequence`）。
+        if !body.ends_with("FROM t") {
+            for sql in [format!("EXPLAIN {body}"), format!("EXPLAIN ANALYZE {body}")] {
+                assert!(auto(&core, &mut s, &sql).is_err(), "{sql}");
+            }
+        }
         for sql in [
-            format!("EXPLAIN {body}"),
-            format!("EXPLAIN ANALYZE {body}"),
             format!("DECLARE c CURSOR WITH HOLD FOR {body}"),
             format!("CREATE VIEW v AS {body}"),
             format!("CREATE TABLE c AS {body}"),
