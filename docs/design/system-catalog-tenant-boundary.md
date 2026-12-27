@@ -291,8 +291,8 @@ PostgreSQL 17.11（`scripts/pg17_compare/srf_call_forms/`）との差は次の�
 | 集合返却関数と同じ名前のユーザー定義関数があるセッションの選択リスト | 組み込みを選ぶ | 0A000 |
 | 列単位の `SELECT` だけを持つロール | 受理 | 42501（表の `SELECT` を要る） |
 
-定義の文脈（ビュー・matview の本文）・`EXPLAIN`・`INSERT ... SELECT` の選択リストの集合返却関数は未対応で、受け皿は
-#3562。他の集合返却関数・`ROWS FROM` は #3160、`_pg_expandarray`・`int2vector` は #3345・#3346。
+定義の文脈（ビュー・matview の本文）・`EXPLAIN`・`INSERT ... SELECT` の選択リストの集合返却関数は未対応で、受け皿は #3562。
+他の集合返却関数・`ROWS FROM` は #3160、`_pg_expandarray`・`int2vector` は #3345・#3346。
 
 #### P4 の実装（#4528）
 
