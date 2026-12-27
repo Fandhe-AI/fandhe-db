@@ -24,8 +24,8 @@ use crate::catalog::{ArrayElemType, MAX_ARRAY_ELEMENTS};
 use crate::row_codec::{ArrayValue, ScalarRef, MAX_SCALAR_PAYLOAD_LEN, MAX_TEXT_FIELD_LEN};
 use crate::sql::allowlist::SqlSurfaceError;
 use crate::sql::array_expr::{
-    array_of, bind_subscript_index, classify_item, common_element_type, index_value, own,
-    unsupported, ItemClass,
+    array_of, bind_int4_position, bind_subscript_index, classify_item, common_element_type,
+    index_value, own, unsupported, ItemClass,
 };
 use crate::sql::cast::{
     bind_cast, bind_operand, cast_bound, charge_node, source_cast_kind, CastKind, CastType,
@@ -336,7 +336,9 @@ pub(super) fn bind_array_fn(
                 return Err(arity_error(name, "2", args.len()));
             };
             let arr = require_array(bind_array_arg(name, a, env, node_budget)?)?;
-            let dim = bind_subscript_index(d, env, node_budget)?;
+            // `array_upper` の次元は int4 の引数として型を検査する。`array_length` は従来どおり。
+            let int4_arg_of = (name == "array_upper").then_some(name);
+            let dim = bind_int4_position(d, env, node_budget, int4_arg_of)?;
             Ok(make(
                 ArrayFnKind::Length,
                 None,

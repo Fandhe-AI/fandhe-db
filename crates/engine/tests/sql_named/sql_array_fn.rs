@@ -202,14 +202,23 @@ fn array_upper_errors_follow_array_length() {
         ("SELECT array_upper(ARRAY[1])", "42883"),
         ("SELECT array_upper(NULL, 1)", "42804"),
         ("SELECT array_upper('{1,2}', 1)", "42804"),
-        // 非整数の次元は `array_length` と同じ応答（PG は 42883。既知差分）。
-        ("SELECT array_upper(ARRAY[1], 1.5)", "0A000"),
+        // 次元は int4 の引数なので、int4 へ暗黙に広げられない型は関数が無い。
+        ("SELECT array_upper(ARRAY[1], 1.5)", "42883"),
+        ("SELECT array_upper(ARRAY[1], 2147483648)", "42883"),
+        ("SELECT array_upper(ARRAY[1], 1::bigint)", "42883"),
+        ("SELECT array_upper(ARRAY[1], 1::float8)", "42883"),
+        ("SELECT array_upper(ARRAY[1], 1::numeric)", "42883"),
         // 多次元の定数（`ARRAY[[..]]`）は未対応。多次元の配列列の値は扱える。
         ("SELECT array_upper(ARRAY[[1,2],[3,4]], 1)", "0A000"),
         // 下限つきリテラルは受理しない。
         ("SELECT array_upper('[2:4]={1,2,3}'::int[], 1)", "22P02"),
     ] {
         assert_eq!(code(&core, sql), want, "{sql}");
+    }
+    for dim in ["1::smallint", "'1'"] {
+        let sql = format!("SELECT array_upper(ARRAY[1], {dim})");
+        let r = select(&core, "alice", &sql);
+        assert_eq!(r.rows[0].cells[0], int(1), "{sql}");
     }
 }
 
