@@ -2721,6 +2721,12 @@ fn join_expression_keys_keep_column_privileges_and_have_no_side_effects() {
         ),
         Ok(())
     );
+    let show = |owner: &mut SessionState| {
+        core.execute_sql_in_session(&ctx, owner, "SELECT current_setting('app.x', true)")
+            .map(|o| format!("{o:?}"))
+            .map_err(|e| e.wire_code().to_string())
+    };
+    let before = show(&mut owner);
     for key in [
         "nextval('sq')",
         "nextval('sq') + 1",
@@ -2732,10 +2738,11 @@ fn join_expression_keys_keep_column_privileges_and_have_no_side_effects() {
             format!("SELECT DISTINCT ON ({key}) x.a {from}"),
             format!("SELECT DISTINCT ON (x.a) x.a {from} ORDER BY x.a, {key}"),
         ] {
-            let got = code_as_r(&mut owner, &sql);
-            assert!(got.is_err(), "{sql} must be rejected: {got:?}");
+            let got = code_as_r(&mut owner, &sql).expect_err(&sql);
+            assert_eq!(got.0, "0A000", "{sql}: {}", got.1);
         }
     }
+    assert_eq!(show(&mut owner), before);
     let next = core
         .execute_sql_in_session(&ctx, &mut owner, "SELECT nextval('sq')")
         .expect("nextval");

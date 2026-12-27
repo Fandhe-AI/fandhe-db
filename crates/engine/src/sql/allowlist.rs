@@ -4368,7 +4368,7 @@ pub struct ValidatedJoin {
     /// `relations` のうち [`JoinCteInputs::relation_slot`] が `Some` のものは CTE を指し、
     /// カタログの同名の表・ビューを読んではならない（読む経路は fail-closed で `Internal`）。
     pub(crate) cte_inputs: Option<Box<JoinCteInputs>>,
-    /// `SELECT DISTINCT ON (...)` のキー（Issue #3558。列参照または出力位置の並び）。`Some` のとき
+    /// `SELECT DISTINCT ON (...)` のキー（列参照・出力位置・式の並び。式は非集計形だけ）。`Some` のとき
     /// 非集計形か `GROUP BY` 併用形で、束縛段が `ORDER BY` との先頭一致を検査して実効ソートキーを決め、実行段が
     /// ソート後に重複排除する。`cte_inputs`（CTE・派生表の入力）・LATERAL との併用は構文段が持たない。
     pub(crate) distinct_on: Option<Vec<JoinOrderKey>>,
@@ -26370,8 +26370,8 @@ fn parse_join_having(p: &mut Parser<'_>) -> Result<Vec<JoinHavingPredicate>, Sql
     Ok(preds)
 }
 
-/// `ORDER BY colref [ASC|DESC] {, ...}`（任意）。ベクトル順位付け形
-/// （距離演算子・関数呼び出し）との併用は対象外（`42601`。SQL-28）。
+/// `ORDER BY <キー> [ASC|DESC] {, ...}`（任意）。キーは列参照・出力位置で、`exprs` が真なら式も
+/// 読む。ベクトル順位付け形（距離演算子・関数呼び出し）との併用は対象外（`42601`。SQL-28）。
 fn parse_join_order_by(
     p: &mut Parser<'_>,
     exprs: bool,

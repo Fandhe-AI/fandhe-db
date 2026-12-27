@@ -216,8 +216,6 @@ pub(super) struct KeyInput {
     pub(super) pos: usize,
     pub(super) fallbacks: Vec<(usize, usize)>,
     pub(super) ty: ColumnType,
-    /// 疑似列 `id`・CTE の行 `id`（符号なしのセルを `BIGINT` として読む）。
-    pub(super) row_id: bool,
 }
 
 /// キーの同一性（`DISTINCT ON` と `ORDER BY` の先頭一致に使う）。
@@ -1481,7 +1479,6 @@ fn bind_plain_expr_key(
             Some(idx) => b.merged_cols(idx)?,
             None => (b.col(colref)?, Vec::new()),
         };
-        let row_id = c.ty.is_none();
         let mut ty = c.ty.clone().unwrap_or(ColumnType::BigInt);
         if let Some(idx) = merged {
             for (rel, slot) in &b.scope.merged(idx)?.sources {
@@ -1509,7 +1506,6 @@ fn bind_plain_expr_key(
                     pos: c.pos,
                     fallbacks,
                     ty,
-                    row_id,
                 });
                 keys.inputs.len() - 1
             }

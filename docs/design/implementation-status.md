@@ -4311,7 +4311,7 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 変更: FROM なしの集計項目・`HAVING` と、集合演算の FROM なし定数枝の DISTINCT ON を受理（キー検証は共有関数 `check_from_less_distinct_on_keys`）。
 - テスト: 単体 1 本追加・既存の固定を更新。結合テスト `sql25_distinct_on_contexts` を更新。PG17 照合 `from_less_const.scn` が全件一致。
 - 設計記録: `select-distinct-on.md` §8。
-- 対象外（受け皿 #4586）: JOIN の式キー（WITH 主クエリ・`GROUP BY` 併用・LATERAL 内側・FROM なしの `ORDER BY` と式キーは #4586 で受理）
+- 対象外（受け皿 #4586）: JOIN の式キー（非集計形は後続の #4586 で受理。下の「Issue #4586」節）
 - 依存・`unsafe`・CI の変更: なし
 
 ## Issue #4359: 小数リテラルの `%` の結果を算術・`CASE`・関数引数へ渡す形と numeric 型との組を受理する（SQL-42 のポインタ。親 #3534）

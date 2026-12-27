@@ -275,8 +275,9 @@ fn compare_key(
     }
 }
 
-/// 式キーの入力行を 1 タプル分組み立てる（NULL 補完された側は NULL）。疑似列 `id`・CTE の行 `id`
-/// は `BIGINT` として読み、収まらない値は `22003`（NULL へ丸めない）。
+/// 式キーの入力行を 1 タプル分組み立てる（NULL 補完された側は NULL）。行 `id` の符号なしセル
+/// （疑似列・CTE。`USING` の代替ソースを含む）は `BIGINT` として読み、収まらない値は `22003`
+/// （NULL へ丸めない）。
 fn key_input_row<'a>(
     inputs: &[KeyInput],
     sides: &'a [Vec<ResultRow>],
@@ -287,7 +288,7 @@ fn key_input_row<'a>(
     for i in inputs {
         let value = match cell_with_fallbacks(sides, tuple, i.rel, i.pos, &i.fallbacks)? {
             None | Some(Cell::Null) => None,
-            Some(Cell::Integer(v)) if i.row_id => Some(
+            Some(Cell::Integer(v)) => Some(
                 i64::try_from(*v)
                     .map(ScalarRef::BigInt)
                     .map_err(|_| SqlSurfaceError::numeric_out_of_range("bigint out of range"))?,
@@ -546,7 +547,6 @@ mod dedup_tests {
             pos: 0,
             fallbacks: Vec::new(),
             ty,
-            row_id: true,
         };
         (order, input)
     }
