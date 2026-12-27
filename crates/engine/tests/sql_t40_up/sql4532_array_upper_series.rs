@@ -1,0 +1,338 @@
+//! `array_upper` と、組み込みの `generate_series` を使う pgjdbc の形（SQL-67・TABLE-35 のポインタ。親 #3562）。
+//!
+//! 検証する契約: 系列の引数は副作用の無い組み込みだけ／派生表は単独でも JOIN の入力でも PostgreSQL 17 と
+//! 同じ行・列名になる／行数上限は評価後の引数に `54000`／未対応の形は固定の拒否／他テナントの有無で応答が
+//! 変わらない。
+
+use engine::core::EngineCore;
+use engine::sql::mode::SessionState;
+
+use crate::sql3748_common::{auto, base_world, ctx, session_for, tx_as, tx_ok, verdict, wire_ext};
+
+/// pgjdbc の `TypeInfoCache` の派生表と同じ形（カタログの表を除く）。
+const SERIES: &str = "(SELECT s.r, (ARRAY['public','s0'])[s.r] AS nspname \
+     FROM generate_series(1, array_upper(ARRAY['public','s0'],1)) AS s(r))";
+
+fn run(core: &EngineCore, s: &mut SessionState, sql: &str) -> String {
+    verdict(&core.execute_sql_in_session(&ctx("alice"), s, sql))
+}
+
+fn world(label: &str, with_others: bool) -> (EngineCore, crate::temp_db::CleanupGuard) {
+    let (core, g) = base_world(label, with_others);
+    for q in [
+        "CREATE TABLE ns (id BIGINT PRIMARY KEY, nspname TEXT)",
+        "INSERT INTO ns (id, nspname) VALUES (1, 'public'), (2, 's0'), (3, 'other')",
+    ] {
+        auto(&core, "alice", q);
+    }
+    (core, g)
+}
+
+/// `rows [[..], ..]` の期待文字列を整数の行から作る（`None` は NULL）。
+fn int_rows(rows: &[&[Option<i64>]]) -> String {
+    let body: Vec<String> = rows
+        .iter()
+        .map(|r| {
+            let cells: Vec<String> = r
+                .iter()
+                .map(|c| match c {
+                    Some(v) => format!("SignedInteger({v})"),
+                    None => "Null".to_string(),
+                })
+                .collect();
+            format!("[{}]", cells.join(", "))
+        })
+        .collect();
+    format!("rows [{}]", body.join(", "))
+}
+
+#[test]
+fn series_bounds_follow_the_evaluated_arguments() {
+    let (core, _g) = world("sql4532-args", false);
+    let mut s = session_for("alice");
+    let mut q = |sql: &str| run(&core, &mut s, sql);
+    assert_eq!(
+        q("SELECT * FROM generate_series(1, array_upper(ARRAY[7,8],1))"),
+        int_rows(&[&[Some(1)], &[Some(2)]])
+    );
+    for empty in [
+        "SELECT * FROM generate_series(1, array_upper(ARRAY[]::int[],1))",
+        "SELECT * FROM generate_series(1, array_upper(NULL::int[],1))",
+        "SELECT * FROM generate_series(1, array_upper(ARRAY[1],2))",
+    ] {
+        assert_eq!(q(empty), "rows []", "{empty}");
+    }
+    assert!(
+        q("SELECT * FROM generate_series(1, 100000000 + array_upper(ARRAY[1],1))")
+            .starts_with("54000|")
+    );
+    // 引数に直接置いた配列定数は分割の誤りで別の意味にならない。
+    assert!(q("SELECT * FROM generate_series(1, ARRAY[1,2])").starts_with("42601|"));
+}
+
+/// 引数の UDF・採番・設定の書き換えは起動せずに拒否する。
+// intentional: docs/design/system-catalog-tenant-boundary.md
+#[test]
+fn side_effecting_and_user_functions_stay_rejected_as_series_arguments() {
+    let (core, _g) = world("sql4532-udf", false);
+    let mut s = session_for("alice");
+    for q in [
+        "CREATE SEQUENCE sq",
+        "CREATE FUNCTION dudf(x) AS x + 1",
+        "CREATE FUNCTION rf() RETURNS int LANGUAGE sql AS $$SELECT 4$$",
+    ] {
+        let out = run(&core, &mut s, q);
+        assert!(!out.contains('|'), "{q}: {out}");
+    }
+    for expr in [
+        "dudf(1)",
+        "rf()",
+        "nextval('sq')::int",
+        "currval('sq')::int",
+        "setval('sq', 3)::int",
+        "lastval()::int",
+        "array_upper(current_schemas(true),1)",
+    ] {
+        for sql in [
+            format!("SELECT * FROM generate_series(1, {expr})"),
+            format!("SELECT * FROM (SELECT * FROM generate_series(1, {expr})) AS r"),
+        ] {
+            assert!(run(&core, &mut s, &sql).starts_with("0A000|"), "{sql}");
+        }
+    }
+    assert!(run(
+        &core,
+        &mut s,
+        "SELECT * FROM generate_series(1, set_config('TimeZone','UTC',false)::int)"
+    )
+    .starts_with("42883|"));
+    // 拒否した呼び出しは採番を進めない。
+    assert_eq!(
+        run(&core, &mut s, "SELECT nextval('sq')"),
+        int_rows(&[&[Some(1)]])
+    );
+}
+
+#[test]
+fn derived_table_over_a_series_returns_pg_rows() {
+    let (core, _g) = world("sql4532-derived", false);
+    let mut s = session_for("alice");
+    let mut q = |sql: String| run(&core, &mut s, &sql);
+    assert_eq!(
+        q(format!("SELECT * FROM {SERIES} AS r")),
+        "rows [[SignedInteger(1), Text(\"public\")], [SignedInteger(2), Text(\"s0\")]]"
+    );
+    assert_eq!(
+        q(format!("SELECT r.nspname FROM {SERIES} AS r WHERE r > 1")),
+        "rows [[Text(\"s0\")]]"
+    );
+    assert_eq!(
+        q(format!(
+            "SELECT * FROM {SERIES} AS r(a, b) ORDER BY a DESC LIMIT 1"
+        )),
+        "rows [[SignedInteger(2), Text(\"s0\")]]"
+    );
+    assert_eq!(
+        q("SELECT * FROM (SELECT * FROM generate_series(1, 2) WITH ORDINALITY) AS r".into()),
+        int_rows(&[&[Some(1), Some(1)], &[Some(2), Some(2)]])
+    );
+    assert_eq!(
+        q("SELECT * FROM (SELECT * FROM generate_series(1, 0) AS s(r)) AS r".into()),
+        "rows []"
+    );
+    assert!(
+        q("SELECT * FROM (SELECT x.r FROM generate_series(1, 2) AS s(r)) AS r".into())
+            .starts_with("42P01|")
+    );
+    assert!(
+        q("SELECT * FROM (SELECT r FROM generate_series(1, 2, 0) AS s(r)) AS r".into())
+            .starts_with("22023|")
+    );
+}
+
+#[test]
+fn derived_table_over_a_series_joins_like_pg() {
+    let (core, _g) = world("sql4532-join", false);
+    let mut s = session_for("alice");
+    let mut q = |sql: String| run(&core, &mut s, &sql);
+    let matched = int_rows(&[&[Some(1), Some(1)], &[Some(2), Some(2)]]);
+    assert_eq!(
+        q(format!(
+            "SELECT ns.id, r.r FROM ns JOIN {SERIES} AS r USING (nspname)"
+        )),
+        matched
+    );
+    assert_eq!(
+        q(format!(
+            "SELECT ns.id, r.r FROM ns JOIN {SERIES} AS r ON ns.nspname = r.nspname \
+             ORDER BY r.r DESC LIMIT 5"
+        )),
+        int_rows(&[&[Some(2), Some(2)], &[Some(1), Some(1)]])
+    );
+    assert_eq!(
+        q(format!(
+            "SELECT ns.id, r.r FROM ns LEFT JOIN {SERIES} AS r ON ns.nspname = r.nspname"
+        )),
+        int_rows(&[&[Some(1), Some(1)], &[Some(2), Some(2)], &[Some(3), None]])
+    );
+    assert_eq!(
+        q(format!(
+            "SELECT a.r, b.r FROM {SERIES} AS a CROSS JOIN {SERIES} AS b"
+        )),
+        int_rows(&[
+            &[Some(1), Some(1)],
+            &[Some(1), Some(2)],
+            &[Some(2), Some(1)],
+            &[Some(2), Some(2)]
+        ])
+    );
+    assert_eq!(
+        q(format!(
+            "WITH w AS (SELECT id, nspname FROM ns) SELECT w.id, r.r FROM w \
+             JOIN {SERIES} AS r USING (nspname)"
+        )),
+        matched
+    );
+    assert_eq!(
+        q(
+            "SELECT ns.id FROM ns JOIN (SELECT * FROM generate_series(1, 0) AS s(r)) AS r \
+           ON r.r = ns.id"
+                .into()
+        ),
+        "rows []"
+    );
+    assert!(q(
+        "SELECT ns.id FROM ns JOIN (SELECT r FROM generate_series(1, 1000000000) \
+                AS s(r)) AS r ON r.r = ns.id"
+            .into()
+    )
+    .starts_with("54000|"));
+}
+
+#[test]
+fn describe_and_extended_protocol_match_execute() {
+    let (core, _g) = world("sql4532-ext", false);
+    let mut s = session_for("alice");
+    let mut t = core.new_session_transaction();
+    for sql in [
+        format!("SELECT * FROM {SERIES} AS r"),
+        format!("SELECT ns.id, r.r FROM ns JOIN {SERIES} AS r USING (nspname)"),
+    ] {
+        let simple = run(&core, &mut s, &sql);
+        let extended = verdict(&wire_ext(&core, "alice", &mut s, &mut t, &sql));
+        assert!(simple.starts_with("rows"), "{sql}: {simple}");
+        assert_eq!(extended, simple, "{sql}");
+    }
+}
+
+/// DDL を積んだ Tx では、JOIN の入力は読める。単独の派生表は、最上位の `generate_series` と同じ固定の拒否。
+// tracked: #3533
+#[test]
+fn series_derived_table_inside_a_transaction_with_ddl() {
+    let (core, _g) = world("sql4532-txn", false);
+    for (sql, expected) in [
+        (
+            format!("SELECT ns.id, r.r FROM ns JOIN {SERIES} AS r USING (nspname)"),
+            int_rows(&[&[Some(1), Some(1)], &[Some(2), Some(2)]]),
+        ),
+        (format!("SELECT * FROM {SERIES} AS r"), "0A000|".to_string()),
+        (
+            "SELECT * FROM generate_series(1, 2)".to_string(),
+            "0A000|".to_string(),
+        ),
+    ] {
+        let mut s = session_for("alice");
+        let mut t = core.new_session_transaction();
+        tx_ok(&core, &mut s, &mut t, "BEGIN");
+        tx_ok(&core, &mut s, &mut t, "CREATE SCHEMA s1");
+        let out = verdict(&tx_as(&core, "alice", &mut s, &mut t, &sql));
+        assert!(out.starts_with(&expected), "{sql}: {out}");
+        tx_ok(&core, &mut s, &mut t, "ROLLBACK");
+    }
+}
+
+/// 系列の派生表が通らない文脈は、書き込みをせずに拒否する。
+// tracked: #3534
+#[test]
+fn contexts_without_series_support_stay_unsupported() {
+    let (core, _g) = world("sql4532-closed", false);
+    let mut s = session_for("alice");
+    for (sql, code) in [
+        (format!("EXPLAIN SELECT * FROM {SERIES} AS r"), "42601"),
+        (
+            format!("EXPLAIN SELECT ns.id FROM ns JOIN {SERIES} AS r USING (nspname)"),
+            "0A000",
+        ),
+        (
+            format!("CREATE VIEW vw AS SELECT * FROM {SERIES} AS r"),
+            "42601",
+        ),
+        (
+            format!("CREATE TABLE ct AS SELECT * FROM {SERIES} AS r"),
+            "42601",
+        ),
+        (
+            format!("DECLARE c CURSOR FOR SELECT * FROM {SERIES} AS r"),
+            "42601",
+        ),
+        (
+            format!("SELECT * FROM ns WHERE id IN (SELECT r FROM {SERIES} AS r)"),
+            "42601",
+        ),
+        (
+            format!("WITH w AS (SELECT * FROM {SERIES} AS r) SELECT * FROM w"),
+            "42601",
+        ),
+        (
+            "SELECT * FROM (SELECT current_schemas(true) FROM generate_series(1, 2)) AS r".into(),
+            "0A000",
+        ),
+    ] {
+        let out = run(&core, &mut s, &sql);
+        assert!(out.starts_with(&format!("{code}|")), "{sql}: {out}");
+    }
+}
+
+/// pgjdbc の原文に残る形（JOIN を本文に持つ派生表・派生表を含む文の `$n`）は受理していない。
+// tracked: #3562
+#[test]
+fn join_bodies_and_parameters_stay_unsupported() {
+    let (core, _g) = world("sql4532-remaining", false);
+    let mut s = session_for("alice");
+    let out = run(
+        &core,
+        &mut s,
+        "SELECT * FROM ns LEFT JOIN (SELECT a.id FROM ns AS a JOIN ns AS b USING (id)) AS d ON true",
+    );
+    assert!(out.starts_with("42601|"), "{out}");
+    let err = core
+        .parse_sql_prepared(&format!("SELECT * FROM {SERIES} AS r WHERE r = $1"))
+        .map(|_| ())
+        .expect_err("$n with a derived table");
+    assert_eq!(err.wire_code(), "42601");
+}
+
+/// 他テナントの行・同名の関数の有無で、結果も拒否も変わらない。
+#[test]
+fn other_tenants_do_not_change_the_response() {
+    let observe = |core: &EngineCore| {
+        let mut s = session_for("alice");
+        [
+            format!("SELECT * FROM {SERIES} AS r"),
+            format!("SELECT ns.id, r.r FROM ns JOIN {SERIES} AS r USING (nspname)"),
+            "SELECT * FROM generate_series(1, nosuch())".to_string(),
+        ]
+        .iter()
+        .map(|q| run(core, &mut s, q))
+        .collect::<Vec<_>>()
+    };
+    let (alone, _g1) = world("sql4532-alone", false);
+    let (shared, _g2) = world("sql4532-shared", true);
+    for q in [
+        "CREATE FUNCTION nosuch() RETURNS int LANGUAGE sql AS $$SELECT 1$$",
+        "CREATE FUNCTION generate_series(a int, b int) RETURNS SETOF int LANGUAGE sql AS $$SELECT 9$$",
+    ] {
+        auto(&shared, "bob", q);
+    }
+    assert_eq!(observe(&shared), observe(&alone));
+}

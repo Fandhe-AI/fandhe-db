@@ -368,6 +368,12 @@ pub(crate) fn is_series_name(name: &str) -> bool {
 /// 組み込みの整数 `generate_series` の関数名。
 const SERIES_NAME: &str = "generate_series";
 
+/// 式がセッションの関数（UDF）を呼ぶか。組み込みでも登録済みでもない名前は束縛段の `42883` に任せる。
+fn calls_session_function(registry: &UdfRegistry, arg: &crate::sql::udf_call::Expr) -> bool {
+    crate::sql::udf_call::first_non_builtin_call_with(arg, true, true, true)
+        .is_some_and(|n| registry.is_name_taken(&n.to_ascii_lowercase()))
+}
+
 /// 組み込みの `generate_series(start, stop [, step])` の解決。引数は整数型だけ（全部 `integer` なら
 /// `integer`、1 つでも `bigint` なら `bigint`）。それ以外の型は固定文言の `0A000`。
 fn plan_series(
@@ -383,7 +389,8 @@ fn plan_series(
     for arg in &scan.args {
         let mut detect = Folder::new(registry, FoldMode::Detect);
         detect.fold(arg, crate::sql::routine_fold::Position::Always)?;
-        if detect.found() {
+        // 宣言的 UDF・WASM UDF も、集合返却でないルーチンと同じ固定の拒否にする。
+        if detect.found() || calls_session_function(registry, arg) {
             return Err(unsupported(
                 "a function call as an argument of a function in FROM is not supported",
             ));

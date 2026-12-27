@@ -9,6 +9,7 @@
 
 ### Changed
 
+- 組み込みの整数 `generate_series` を FROM に持つ派生表を、単独と JOIN の入力で受理した（Issue #4532・SQL-67 ポインタ）。系列の引数の UDF・WASM UDF は `0A000` に揃えた。公開 API の変更はない。
 - `array_upper(配列, 次元)` を追加した（Issue #4532・TABLE-35 ポインタ。PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P9 の実装（#4532）」）。
   BREAKING CHANGE: `array_upper` は予約名になり、同名の関数は作れない（保存済みの同名の関数は読み込まれない）。
 - `current_schema()`・`current_schemas()` を書き込み文の式（`UPDATE`・`DELETE`・`RETURNING`・`ON CONFLICT DO UPDATE`・結合 DML・`MERGE`・データ変更 CTE の副文）と行ロック句つき `SELECT` で受理した（Issue #4530・TABLE-27 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P6 の実装（#4530）」）。公開 API の変更はない。

@@ -18787,6 +18787,23 @@ impl EngineCore {
                 budget.charge_result(&result)?;
                 result
             }
+            CteSlotSource::Series(body) => {
+                // 件数は系列の生成前に結果行数上限で検査される。
+                let outcome = self.execute_read_statement_with_limits(
+                    ctx,
+                    session,
+                    (**body).clone(),
+                    read_txn,
+                    limits,
+                )?;
+                let crate::sql::SqlOutcome::Query(result) = outcome else {
+                    return Err(SqlSurfaceError::Internal {
+                        detail: "internal error".to_string(),
+                    });
+                };
+                budget.charge_result(&result)?;
+                result
+            }
             CteSlotSource::Derived { from, layer } => {
                 // tail CTE の `LIMIT` 省略（`limit_implicit`）は `OFFSET` 適用後の件数で上限を判定し、
                 // 明示 `LIMIT`（`limit_explicit`）は `ORDER BY`／`LIMIT` 適用後の件数（設定値の範囲で
@@ -18880,6 +18897,20 @@ impl EngineCore {
                 .describe_parsed_in_session_src(
                     session,
                     &ParsedSql::Statement(Statement::Scan((**scan).clone())),
+                    skip_vector_literal_validation,
+                    &[],
+                    limits,
+                    snap,
+                    None,
+                    writer,
+                )?
+                .ok_or_else(|| SqlSurfaceError::Internal {
+                    detail: "internal error".to_string(),
+                })?,
+            CteSlotSource::Series(body) => self
+                .describe_parsed_in_session_src(
+                    session,
+                    &ParsedSql::Statement((**body).clone()),
                     skip_vector_literal_validation,
                     &[],
                     limits,
@@ -21376,6 +21407,9 @@ impl EngineCore {
                 let shape = crate::sql::view_buffered::rows_layer_shape(layer)?;
                 crate::sql::cte_explain::outer_layer_stages(&shape, parent)
                     .map_err(Self::explain_tree_error)?
+            }
+            CteSlotSource::Series(_) => {
+                return Err(crate::sql::allowlist::series_explain_unsupported())
             }
         };
         crate::sql::cte_explain::cte_input_node(relation, source, slot.shared, tree)

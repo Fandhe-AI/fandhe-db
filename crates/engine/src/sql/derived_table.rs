@@ -12,6 +12,8 @@
 //!   slot）でインライン展開または具体化する（第 3 の実行器を作らない）。入れ子の深さは
 //!   `NestingLimits::max_subquery_depth` で打ち切り、超過は `54000`。合成名は `?` を含み、
 //!   別名を実表名として走査へ流す経路は無い（例外は [`is_derived_placeholder`]）。
+//! - 組み込みの `generate_series` 1 件を FROM に持つ本文は、最上位の FROM の関数呼び出しと同じ文へ組んで
+//!   具体化する（[`series_body`]）。
 //! - `LATERAL`（Issue #3321。`docs/design/lateral-derived-table.md`）: `LATERAL` 語と `ON true` を
 //!   落として同じプレースホルダへ置き換え、左側の列参照は `sql::lateral_bind` が束縛する。
 //!   参照する形は外側の行ごとに `sql::join::lateral` が再評価する（[`attach_lateral_inputs`]）。
@@ -30,7 +32,7 @@ use crate::sql::allowlist::{
 };
 use crate::sql::allowlist::{JoinCondition, JoinKind};
 use crate::sql::allowlist::{JoinLateral, LateralUnnest};
-use crate::sql::cte::{CteDef, CteMaterialization};
+use crate::sql::cte::{CteBody, CteDef, CteMaterialization};
 use crate::sql::lateral_bind::{
     bind_lateral_body, bind_lateral_unnest_arg, split_for_execution, strip_inner_alias,
     LateralBindMode, LateralBinding,
@@ -859,7 +861,14 @@ fn resolve_level(
                 }
             }
         };
-        let (body, tail) = parse_cte_select_body(&body_tokens, limits)?;
+        let series = match r.lateral {
+            None => series_body(&body_tokens, limits)?,
+            Some(_) => None,
+        };
+        let (body, tail) = match series {
+            Some(body) => (CteBody::Series(Box::new(body)), None),
+            None => parse_cte_select_body(&body_tokens, limits)?,
+        };
         let mut def = CteDef {
             name: placeholder.clone(),
             column_aliases: match &unnest_spec {
@@ -971,6 +980,31 @@ fn resolve_level(
         });
     }
     Ok(tables)
+}
+
+/// 本文が組み込みの `generate_series` 1 件を FROM に持つ `SELECT` なら、FROM の関数呼び出しの文へ組む。
+/// それ以外は `Ok(None)`（通常の派生表の本文として解析し、応答を変えない）。
+fn series_body(
+    body: &[Token],
+    limits: NestingLimits,
+) -> Result<Option<Statement>, SqlSurfaceError> {
+    let Ok(Some(mut parts)) = crate::sql::function_scan::extract(body) else {
+        return Ok(None);
+    };
+    if !crate::sql::function_scan::is_series_name(&parts.name) {
+        return Ok(None);
+    }
+    let uses_schema_fn = body.iter().any(|t| {
+        matches!(t, Token::Ident(n) if n.eq_ignore_ascii_case("current_schema")
+            || n.eq_ignore_ascii_case("current_schemas"))
+    });
+    if uses_schema_fn {
+        return Err(SqlSurfaceError::feature_not_supported(
+            "current_schema() is not supported in this context",
+        ));
+    }
+    parts.outer_tokens = normalize_single_table_qualifiers(&parts.outer_tokens)?.into_owned();
+    crate::sql::allowlist::validate_function_scan_query(parts, limits).map(Some)
 }
 
 /// 左側 relation `t` の列集合（先行の派生表・利用者の CTE は公開列名、実表は列名）。ビューは列集合を

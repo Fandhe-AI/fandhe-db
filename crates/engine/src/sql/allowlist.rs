@@ -4435,6 +4435,8 @@ pub(crate) enum CteSlotSource {
         from: usize,
         layer: Box<BufferedRows>,
     },
+    /// 組み込みの `generate_series` の派生表（[`super::cte::CteBody::Series`]）。表を読まない。
+    Series(Box<Statement>),
 }
 
 /// `UPDATE ... FROM` の SET 右辺 1 個（SQL-53 (b)、Issue #1754）。列参照 1 個（修飾あり・なし）は
@@ -20486,6 +20488,8 @@ fn check_buffered_body_shape_with(
                             ));
                         }
                         CteSlotSource::Derived { .. } => {}
+                        // 派生表を持つ本文はビューに保存できない。到達したら拒否する。
+                        CteSlotSource::Series(_) => return Err(body_form_unsupported()),
                     }
                 }
             }
@@ -31080,6 +31084,7 @@ fn forced_cte_body(
             )?))
         }
         super::cte::CteBody::DataModifying(_) => Err(super::cte::data_modifying_cte_unsupported()),
+        super::cte::CteBody::Series(body) => Ok((**body).clone()),
     }
 }
 
@@ -31719,6 +31724,14 @@ fn build_join_cte_inputs(
                     layer: Box::new(layer),
                 }
             }
+            None if matches!(def.body, super::cte::CteBody::Series(_)) => {
+                let super::cte::CteBody::Series(body) = &def.body else {
+                    return Err(SqlSurfaceError::Internal {
+                        detail: "series CTE body missing".to_string(),
+                    });
+                };
+                CteSlotSource::Series(body.clone())
+            }
             None => {
                 // 集計本文の slot は、集計の実行器が JoinBudget のバイト予算（確保前の計上）を受け取れない
                 // ため未対応（SQL-62・Issue #1863。fail-closed。後続 Issue の対象）。
@@ -31945,6 +31958,10 @@ pub(super) fn validate_cte_definition_at(
         validate_aggregate_cte_definition(ctes, idx, def, agg, lookup, limits)?;
         return Ok(None);
     }
+    if let super::cte::CteBody::Series(body) = &def.body {
+        check_cte_column_list_static(def, &series_output_names(body))?;
+        return Ok(None);
+    }
     let Some(select_body) = def.select_body() else {
         return super::cte::validate_data_modifying_cte(lookup, ctes, idx, def);
     };
@@ -32067,6 +32084,59 @@ pub(super) fn parse_with_clause_and_main(
     Ok((ctes, p.remaining().to_vec_registered()))
 }
 
+/// 系列の派生表の本文の公開列名（静的に決まらない式項目は `None`）。
+fn series_output_names(body: &Statement) -> Vec<Option<String>> {
+    let Statement::BufferedView(view) = body else {
+        return Vec::new();
+    };
+    match &view.outer {
+        BufferedOuter::Aggregate(agg) => agg
+            .items
+            .iter()
+            .map(|item| match item {
+                AggregateSelectItem::Aggregate(a) => Some(
+                    a.alias
+                        .clone()
+                        .unwrap_or_else(|| a.func.default_alias().to_string()),
+                ),
+                AggregateSelectItem::GroupKey { column, alias } => {
+                    Some(alias.clone().unwrap_or_else(|| column.clone()))
+                }
+                AggregateSelectItem::Expr { alias, .. } => alias.clone(),
+            })
+            .collect(),
+        BufferedOuter::Rows(rows) => match &rows.projection {
+            Projection::Columns(cols) => cols.iter().cloned().map(Some).collect(),
+            Projection::Items(items) => items
+                .iter()
+                .map(|it| match it {
+                    SelectItem::Column(c) => Some(c.clone()),
+                    SelectItem::Expr { alias, .. } => alias.clone(),
+                })
+                .collect(),
+            Projection::All => {
+                let Statement::FunctionScan(scan) = view.body.as_ref() else {
+                    return Vec::new();
+                };
+                let value = view
+                    .column_aliases
+                    .first()
+                    .or(scan.alias.as_ref())
+                    .cloned()
+                    .unwrap_or_else(|| "generate_series".to_string());
+                let mut names = vec![Some(value)];
+                if scan.ordinality {
+                    let ordinality = view.column_aliases.get(1).cloned();
+                    names.push(Some(ordinality.unwrap_or_else(|| {
+                        super::function_scan::ORDINALITY_COLUMN.to_string()
+                    })));
+                }
+                names
+            }
+        },
+    }
+}
+
 /// 派生表の本文 `ctes[idx]` の公開列名を静的に導く（SQL-62・Issue #1865。`sql::derived_table` が
 /// 解決結果として保持する）。本文の出力名（`SELECT *` は公開列／表の `*` 展開、集計の別名なし項目は
 /// 既定名、窓は既定の出力名。静的に決まらない列は `None`）へ、列名リストを先頭から当てたもの。
@@ -32082,7 +32152,9 @@ pub(super) fn derived_output_names(
             detail: "CTE definition index out of range".to_string(),
         });
     };
-    let mut names: Vec<Option<String>> = if let super::cte::CteBody::Aggregate(agg) = &def.body {
+    let mut names: Vec<Option<String>> = if let super::cte::CteBody::Series(body) = &def.body {
+        series_output_names(body)
+    } else if let super::cte::CteBody::Aggregate(agg) = &def.body {
         agg.items
             .iter()
             .map(|item| match item {
@@ -32504,7 +32576,9 @@ fn validate_with_statement(
             .ok_or_else(super::cte::data_modifying_cte_unsupported)?;
         let base_table = match &dm_def.body {
             super::cte::CteBody::DataModifying(b) => b.target_table.clone(),
-            super::cte::CteBody::Select(_) | super::cte::CteBody::Aggregate(_) => {
+            super::cte::CteBody::Select(_)
+            | super::cte::CteBody::Aggregate(_)
+            | super::cte::CteBody::Series(_) => {
                 return Err(super::cte::data_modifying_cte_unsupported());
             }
         };
@@ -32616,6 +32690,13 @@ fn explain_with_statement(
 /// （`CteExplainMain::Buffered`）、CTE・派生表を入力にする JOIN（`ExplainTarget::Join`）を受理する。
 /// 評価後射影形ビュー由来・FROM の関数呼び出し・窓関数を含む本文・本文に部分クエリが残る形など、
 /// 描画する段を持たない形は `42601` で拒否する（fail-closed。`Internal` に落とさない）。
+/// 系列の派生表は描画する段を持たないため `EXPLAIN` しない。
+pub(crate) fn series_explain_unsupported() -> SqlSurfaceError {
+    SqlSurfaceError::feature_not_supported(
+        "EXPLAIN is not supported for a generate_series derived table",
+    )
+}
+
 fn explain_cte_target(
     stmt: Statement,
     source: CteExplainSource,
@@ -32723,6 +32804,9 @@ fn explain_cte_target(
                     if matches!(&slot.source, CteSlotSource::Derived { layer, .. } if layer.distinct_on.is_some())
                     {
                         return Err(distinct_on_explain_unsupported());
+                    }
+                    if matches!(slot.source, CteSlotSource::Series(_)) {
+                        return Err(series_explain_unsupported());
                     }
                     if let CteSlotSource::Scan(scan) = &slot.source {
                         if scan.distinct_on.is_some() {
