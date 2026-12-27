@@ -4402,17 +4402,17 @@ pub(crate) struct JoinLateral {
     /// 外側参照を含む連言（基底の行に外側タプルごとにかける相関述語）。`unnest` が `Some` のときは空。
     pub(crate) correlated: Vec<WherePredicate>,
     /// 集合を返す組み込み関数 `unnest(<左側の配列列>)` の relation（Issue #3360。L18〜L22）。`Some` のとき
-    /// `outer_refs` は引数の列 1 つだけで、基底の行・後処理の層は持たず、外側タプルの配列セルから要素行を作る。
+    /// `outer_refs` は引数の列（引数の順。1 個以上）だけで、基底の行・後処理の層は持たず、外側タプルの配列セルから要素行を作る。
     pub(crate) unnest: Option<LateralUnnest>,
 }
 
-/// `LATERAL unnest(<左側の配列列>) [WITH ORDINALITY]` の実行情報（Issue #3360。設計記録 L18〜L22）。
+/// `[LATERAL] unnest(<左側の配列列>[, ...]) [WITH ORDINALITY]` の実行情報（Issue #3360・#4533。設計記録 L18〜L22）。
 /// 要素型は実行時に左側 relation のスキーマから決める（Describe と Execute が同じ導出を通す）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LateralUnnest {
     /// `WITH ORDINALITY` が付いたか（末尾へ 1 始まりの `bigint` 列を足す）。
     pub(crate) ordinality: bool,
-    /// 出力列名（列数は 1 または 2。別名・列名リスト・既定名を抽出段で確定済み）。
+    /// 出力列名（列数は引数の数に序数列を足した数。別名・列名リスト・既定名を抽出段で確定済み）。
     pub(crate) column_names: Vec<String>,
 }
 

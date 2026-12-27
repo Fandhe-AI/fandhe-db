@@ -1,5 +1,5 @@
 //! 配列値を行へ展開する共通部品（`unnest`・`generate_subscripts`。SQL-62・SQL-67 のポインタ）。
-//! FROM の `unnest`（`sql::join::lateral_unnest`）と選択リストの集合返却関数（`sql::select_srf`）が同じ実装を使う。
+//! FROM の `unnest`（`sql::join::lateral_unnest`）と選択リストの集合返却関数（`sql::allowlist::select_srf`）が同じ実装を使う。
 //! 記憶域は読まず、呼び出し側が可視行から得た配列値だけを扱う。
 
 use crate::catalog::{ArrayElemType, ArrayType, ColumnType};

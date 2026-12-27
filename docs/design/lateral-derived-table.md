@@ -109,7 +109,7 @@ L15 のとおり、すべての再評価は呼び出したセッションの `Po
 
 ## 実装メモ（#3360）
 
-- 方式: `LATERAL unnest(<列>)` は本文つき LATERAL の「基底の行を外側タプルごとに絞る」供給元とは別の供給元（`LateralRuntime::Unnest`）で、`lateral_step` の前段だけが分岐する（`base_front`／`unnest_front`）。後段・`materialize_step`・最終段の停止閾値・NULL 補完行の出力上限は共有する。`JoinLateral` へ `unnest` を足し（`correlated` は空、`outer_refs` は引数の列 1 つ）、`plan::bind_lateral_steps` が引数の列を左側 relation の側投影へ登録するため、引数の列が SELECT に現れなくてもセルが側スキャンの結果に載る
+- 方式: `LATERAL unnest(<列>)` は本文つき LATERAL の「基底の行を外側タプルごとに絞る」供給元とは別の供給元（`LateralRuntime::Unnest`）で、`lateral_step` の前段だけが分岐する（`base_front`／`unnest_front`）。後段・`materialize_step`・最終段の停止閾値・NULL 補完行の出力上限は共有する。`JoinLateral` へ `unnest` を足し（`correlated` は空、`outer_refs` は引数の列。複数引数は引数の順に 1 列ずつ）、`plan::bind_lateral_steps` が引数の列を左側 relation の側投影へ登録するため、引数の列が SELECT に現れなくてもセルが側スキャンの結果に載る
 - 足場の slot: 合成 CTE は「左側 relation の列を出力列数だけ投影する本文」（`SELECT arr, arr FROM <左側>`）で、公開列名・relation の解決と既存の検証（`validate_cte_definition_at`・`derived_output_names`）を通すためだけに置く。`core.rs` の Execute・Describe は `JoinLateral::unnest` が `Some` の relation で slot を評価・Describe せず（記憶域を読まない）、左側のスキーマから列を導く。`EXPLAIN` は #4361 で受理した（「実装メモ（#4361）」）。`LATERAL <名前> (`・`LATERAL ROWS FROM` は従来どおり固定 `0A000`
 - 要素のセル化: 行 codec の `ArrayValue`（`flat()`）から結果セルを直接作る（`matview::value_to_cell` と同じ対応）。`cast_value::array_to_values` は使わない（bigint の 2^53 超・ENUM・多次元を扱えないため）。ENUM 要素は配列型が持つ語彙から列型を引く
 - 受理しない形（いずれも評価前に固定文言の `0A000`）: `unnest` 以外の関数名（`LATERAL f(...)`・`generate_series` を含む）・多引数・式や定数の引数・`ROWS FROM`・相関の `USING`／`NATURAL`。`LATERAL` を付けない後続位置の関数は従来の `42601` のまま（多引数と `LATERAL` を付けない後続位置の `unnest` は #4533 で受理。L19）
