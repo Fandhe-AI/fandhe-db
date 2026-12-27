@@ -1443,21 +1443,6 @@ fn key_input_type_supported(ty: &ColumnType) -> bool {
         )
 }
 
-/// USING の統合列のソース型をまとめる。整数同士・浮動小数同士は広い方、文字列型同士と
-/// 同じ型種は先頭の型。まとめられない組は `None`。
-fn merged_key_type(a: ColumnType, b: ColumnType) -> Option<ColumnType> {
-    use ColumnType as T;
-    Some(match (a, b) {
-        (T::BigInt, T::SmallInt | T::Integer | T::BigInt)
-        | (T::SmallInt | T::Integer, T::BigInt) => T::BigInt,
-        (T::Integer, T::SmallInt | T::Integer) | (T::SmallInt, T::Integer) => T::Integer,
-        (T::Double, T::Real) | (T::Real, T::Double) => T::Double,
-        (a @ (T::Text | T::Varchar(_)), T::Text | T::Varchar(_)) => a,
-        (a, b) if std::mem::discriminant(&a) == std::mem::discriminant(&b) => a,
-        _ => return None,
-    })
-}
-
 /// 式キー 1 つを束縛する。参照は投影と同じ解決器で解決し（`42P01`・`42702`・`42703`）、
 /// 入力列を重複なく合成スキーマへ載せて、投影と同じ型付き算術で束縛する。
 fn bind_plain_expr_key(
@@ -1479,7 +1464,8 @@ fn bind_plain_expr_key(
             Some(idx) => b.merged_cols(idx)?,
             None => (b.col(colref)?, Vec::new()),
         };
-        let mut ty = c.ty.clone().unwrap_or(ColumnType::BigInt);
+        let ty = c.ty.clone().unwrap_or(ColumnType::BigInt);
+        // USING／NATURAL の統合列は全ソースの型が一致する（`bind_using_step` が保証する）。
         if let Some(idx) = merged {
             for (rel, slot) in &b.scope.merged(idx)?.sources {
                 let schema = b
@@ -1487,11 +1473,9 @@ fn bind_plain_expr_key(
                     .get(*rel)
                     .ok_or_else(|| internal("JOIN relation index out of range"))?;
                 let other = slot_type(schema, *slot).unwrap_or(ColumnType::BigInt);
-                ty = merged_key_type(ty, other).ok_or_else(|| {
-                    SqlSurfaceError::feature_not_supported(
-                        "this merged JOIN column is not supported in a DISTINCT ON key expression",
-                    )
-                })?;
+                if other != ty {
+                    return Err(internal("JOIN merged column source types differ"));
+                }
             }
         }
         let k = match keys
