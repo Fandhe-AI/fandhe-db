@@ -462,6 +462,7 @@ fn copy_failures_return_no_rows() {
 }
 
 /// 出力できない型の列を含む形は、採番の前に `0A000`。
+// intentional: docs/design/wire-copy-protocol.md
 #[test]
 fn copy_rejects_unsupported_column_types_before_numbering() {
     let (core, _g, mut s) = setup("sql4587x_copy_halfvec");
@@ -640,6 +641,7 @@ fn view_hidden_columns_stay_hidden_inside_explain_and_copy() {
 }
 
 /// DDL を積んだ Tx の拡張クエリは、包んだ形の Describe と Execute が同じ可否になる。
+// tracked: #3533
 #[test]
 fn describe_after_ddl_matches_execute() {
     for ddl in [
