@@ -6,12 +6,15 @@ use engine::core::EngineCore;
 use engine::join_limits::JoinSizeLimits;
 use engine::kernel::CpuScalarProvider;
 use engine::policy::PolicyContext;
+use engine::result_limits::ResultLimits;
 use engine::sql::allowlist::SqlSurfaceError;
 use engine::sql::exec::{Cell, ColumnMeta, QueryResult};
 use engine::sql::mode::SessionState;
 use engine::sql::SqlOutcome;
 use engine::storage::{Storage, Visibility};
 
+use crate::sql3737_txn_update_delete_triggers::{auto, ddl_session};
+use crate::sql3782_common::{acl_session, owner_session};
 use crate::temp_db;
 use temp_db::{unique_db_path, CleanupGuard};
 
@@ -539,5 +542,137 @@ fn window_over_a_join_keeps_unsupported_forms_rejected() {
          FROM s JOIN g ON s.id = g.id) c",
     ] {
         assert_eq!(code(&core, "alice", sql), "42601", "{sql}");
+    }
+}
+
+// ---- 横断（上限・可視性・権限・トランザクション） -----------------------------
+
+/// 3 テナント分の行を足す。bob・carol の行は alice から見えない。
+fn add_other_tenants(core: &EngineCore) {
+    for (tenant, id) in [("bob", 100), ("carol", 200)] {
+        exec(
+            core,
+            tenant,
+            &format!("INSERT INTO s VALUES ({id}, 'a', '{{1,2,3,4,5,6,7,8,9}}', '{{q}}', '{{5}}')"),
+        );
+        exec(
+            core,
+            tenant,
+            &format!("INSERT INTO g VALUES ({id}, 1, 'hidden')"),
+        );
+    }
+}
+
+const FORMS: [&str; 4] = [
+    "SELECT s.id, k.a, k.n FROM s, unnest(s.arr, s.tags) WITH ORDINALITY AS k(a, b, n)",
+    "SELECT id, unnest(arr), generate_subscripts(arr, 1) FROM s",
+    "SELECT s.id, unnest(s.arr), g.label FROM s JOIN g ON s.id = g.id",
+    "SELECT s.id, g.label, row_number() OVER (PARTITION BY s.name ORDER BY g.gid) \
+     FROM s JOIN g ON s.id = g.id",
+];
+
+#[test]
+fn invisible_rows_never_change_rows_counts_or_numbers() {
+    let (core, _g) = open();
+    let before: Vec<_> = FORMS.iter().map(|q| rows(&core, "alice", q)).collect();
+    add_other_tenants(&core);
+    for (sql, expected) in FORMS.iter().zip(before) {
+        assert_eq!(rows(&core, "alice", sql), expected, "{sql}");
+    }
+}
+
+#[test]
+fn select_list_row_cap_ignores_limit_and_invisible_rows() {
+    let (core, _g) = open_with(|c| c.with_result_limits(ResultLimits::new(6)));
+    add_other_tenants(&core);
+    let sql = "SELECT unnest(arr) FROM s LIMIT 1";
+    // alice の展開後の行数は 6。
+    assert_eq!(rows(&core, "alice", sql).len(), 1);
+    exec(
+        &core,
+        "alice",
+        "INSERT INTO s VALUES (5, 'e', '{1}', NULL, NULL)",
+    );
+    assert_eq!(code(&core, "alice", sql), "54000");
+}
+
+#[test]
+fn new_forms_require_select_on_the_whole_table() {
+    let path = unique_db_path("sql4533-acl");
+    let _g = CleanupGuard(path.clone());
+    let core = EngineCore::from_storage(
+        Storage::open(&path).expect("open storage"),
+        Box::new(CpuScalarProvider),
+    );
+    let mut ddl = ddl_session();
+    for q in [
+        "CREATE ROLE ra",
+        "CREATE ROLE rb",
+        "CREATE TABLE s (id int PRIMARY KEY, arr int[], tags text[])",
+        "CREATE TABLE u (id int PRIMARY KEY, arr int[], tags text[])",
+        "INSERT INTO s VALUES (1, '{1}', '{x}')",
+        "INSERT INTO u VALUES (1, '{1}', '{x}')",
+    ] {
+        auto(&core, "alice", &mut ddl, q);
+    }
+    for q in [
+        "GRANT SELECT (id, arr) ON s TO rb",
+        "GRANT SELECT ON u TO rb",
+    ] {
+        auto(&core, "alice", &mut owner_session(), q);
+    }
+    let run_as_rb = |sql: &str| {
+        core.execute_sql_in_session(&ctx("alice"), &mut acl_session(), sql)
+            .map(|_| ())
+            .map_err(|e| e.wire_code())
+    };
+    let forms = |t: &str| {
+        [
+            format!("SELECT id, unnest(arr) FROM {t}"),
+            format!("SELECT id, generate_subscripts(tags, 1) FROM {t}"),
+            format!("SELECT x.id FROM {t} x, unnest(x.arr, x.tags) AS k(a, b)"),
+        ]
+    };
+    for sql in forms("u") {
+        assert_eq!(run_as_rb(&sql), Ok(()), "{sql}");
+    }
+    // 列単位の付与だけでは通さない（PostgreSQL より厳しい）。
+    // tracked: #3562
+    for sql in forms("s") {
+        assert_eq!(run_as_rb(&sql), Err("42501"), "{sql}");
+    }
+}
+
+#[test]
+fn catalog_relations_stay_unsupported() {
+    let (core, _g) = open();
+    // intentional: docs/design/system-catalog-tenant-boundary.md
+    for sql in [
+        "SELECT k FROM pg_catalog.pg_index, unnest(indkey) AS u(k)",
+        "SELECT unnest(indkey) FROM pg_catalog.pg_index",
+    ] {
+        assert_eq!(code(&core, "alice", sql), "0A000", "{sql}");
+    }
+}
+
+#[test]
+fn explicit_and_ddl_transactions_accept_the_same_forms() {
+    let (core, _g) = open();
+    for ddl in [None, Some("CREATE TABLE extra (id int PRIMARY KEY)")] {
+        let mut session = SessionState::default();
+        session.allow_ddl();
+        let mut txn = core.new_session_transaction();
+        let mut step = |sql: &str| {
+            core.execute_sql_in_txn(&ctx("alice"), &mut session, &mut txn, sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e}"))
+        };
+        step("BEGIN");
+        if let Some(q) = ddl {
+            step(q);
+        }
+        for sql in FORMS {
+            step(sql);
+        }
+        step("ROLLBACK");
     }
 }

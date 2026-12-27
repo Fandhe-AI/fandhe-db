@@ -269,3 +269,37 @@ pub(crate) fn expand_rows(
         rows,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 行数とバイト量の上限は展開の前に効き、他の列の複製分も数える。
+    #[test]
+    fn expansion_is_rejected_before_allocation_when_it_exceeds_the_caps() {
+        let spec = SrfExpand {
+            input_names: vec!["a".to_string(), "b".to_string()],
+            items: vec![(SrfKind::Elements, 1)],
+            output_names: vec![None, None],
+        };
+        let input = || QueryResult {
+            columns: Vec::new(),
+            rows: vec![ResultRow {
+                id: 0,
+                score: 0.0,
+                cells: vec![
+                    Cell::Text("x".repeat(1_000)),
+                    Cell::Array(ArrayValue::Integer(vec![Some(1); 100])),
+                ],
+            }],
+        };
+        let e = expand_rows(input(), &spec, 99, usize::MAX).expect_err("row cap");
+        assert_eq!(e.wire_code(), "54000");
+        let e = expand_rows(input(), &spec, 100, 50_000).expect_err("byte cap");
+        assert_eq!(e.wire_code(), "54000");
+        let out = expand_rows(input(), &spec, 100, usize::MAX).expect("fits");
+        assert_eq!(out.rows.len(), 100);
+        // 引数の配列は行ごとに複製しない。
+        assert!(out.rows.iter().all(|r| r.cells.get(1) == Some(&Cell::Null)));
+    }
+}
