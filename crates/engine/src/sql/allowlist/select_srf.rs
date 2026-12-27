@@ -41,11 +41,12 @@ fn is_column(token: &Token) -> bool {
     crate::sql::lateral_bind::is_column_ref(std::slice::from_ref(token))
 }
 
-/// 末尾の `[AS] 別名` を読む。何も無ければ `Some(None)`、形が違えば `None`。
-fn alias_tail(rest: &[Token]) -> Option<Option<&str>> {
+/// 末尾の `AS 別名` を読む。何も無ければ `Some(None)`、形が違えば `None`。
+///
+/// `AS` の無い別名は通常の走査と同じく受けない（`isnull` 等の後置の述語を別名と読まないため）。
+pub(super) fn alias_tail(rest: &[Token]) -> Option<Option<&str>> {
     match rest {
         [] => Some(None),
-        [Token::Ident(a)] if !a.eq_ignore_ascii_case("AS") => Some(Some(a)),
         [Token::Ident(kw), Token::Ident(a)] if kw.eq_ignore_ascii_case("AS") => Some(Some(a)),
         _ => None,
     }
@@ -201,11 +202,13 @@ pub(super) fn split_select(tokens: &[Token]) -> Option<SelectParts<'_>> {
 
 /// 文全体の `ORDER BY` を外側のトークン列へ写す。序数・出力名を先に解決し、無ければ本文の入力列を
 /// `body_columns` の末尾へ隠し列として足す。`outer_names` は出力順の外側の内部名、`public_names` は
-/// 同じ順の公開名。
+/// 同じ順の公開名。`sources` は同じ順の本文の列参照（関数の項目は `None`）で、同じ名前に一致した項目が
+/// すべて同じ列参照なら曖昧にしない。
 pub(super) fn outer_order_by<'a>(
     order_keys: &[(&'a Token, &'a [Token])],
     outer_names: &[String],
     public_names: &[&str],
+    sources: &[Option<&Token>],
     body_columns: &mut Vec<Vec<Token>>,
 ) -> Result<Vec<Token>, SqlSurfaceError> {
     // `ORDER BY` は序数・出力名を先に、無ければ本文の入力列として解決する。
@@ -222,21 +225,23 @@ pub(super) fn outer_order_by<'a>(
                     .clone()
             }
             _ => {
-                let mut hits = match key {
-                    Token::Ident(n) => public_names
-                        .iter()
-                        .zip(outer_names)
-                        .filter(|(p, _)| p.eq_ignore_ascii_case(n))
-                        .map(|(_, internal)| internal.clone())
-                        .collect(),
-                    _ => Vec::new(),
-                };
-                if hits.len() > 1 {
-                    let name = column_name(key).unwrap_or_default();
-                    return Err(SqlSurfaceError::ambiguous_column(name));
+                let mut hits = public_names
+                    .iter()
+                    .zip(outer_names)
+                    .zip(sources)
+                    .filter(
+                        |((p, _), _)| matches!(key, Token::Ident(n) if p.eq_ignore_ascii_case(n)),
+                    )
+                    .map(|((_, internal), source)| (internal, *source));
+                let first = hits.next();
+                if let Some((_, source)) = first {
+                    if hits.any(|(_, other)| source.is_none() || other != source) {
+                        let name = column_name(key).unwrap_or_default();
+                        return Err(SqlSurfaceError::ambiguous_column(name));
+                    }
                 }
-                match hits.pop() {
-                    Some(internal) => internal,
+                match first {
+                    Some((internal, _)) => internal.clone(),
                     None => {
                         let index = body_columns.len();
                         body_columns.push(vec![(*key).clone()]);
@@ -321,6 +326,7 @@ pub(super) fn try_build(
     let mut outer_names = Vec::with_capacity(items.len());
     let mut output_names = Vec::with_capacity(items.len());
     let mut public_names: Vec<&str> = Vec::with_capacity(items.len());
+    let mut sources: Vec<Option<&Token>> = Vec::with_capacity(items.len());
     for item in &items {
         let index = body_columns.len();
         match item {
@@ -329,6 +335,7 @@ pub(super) fn try_build(
                 outer_names.push(format!("{COL_PREFIX}{index}"));
                 output_names.push(alias.map(str::to_string));
                 public_names.push(alias.or_else(|| column_name(column)).unwrap_or_default());
+                sources.push(Some(column));
             }
             Item::Srf {
                 kind,
@@ -341,6 +348,7 @@ pub(super) fn try_build(
                 let name = alias.unwrap_or(kind.function_name());
                 output_names.push(Some(name.to_string()));
                 public_names.push(name);
+                sources.push(None);
             }
         }
     }
@@ -348,6 +356,7 @@ pub(super) fn try_build(
         &parts.order_keys,
         &outer_names,
         &public_names,
+        &sources,
         &mut body_columns,
     )?;
     let outer_items = outer_names

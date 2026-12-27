@@ -13,3 +13,12 @@ Q SELECT DISTINCT unnest(arr) FROM s
 Q SELECT count(*), unnest(arr) FROM s GROUP BY arr
 Q SELECT id, pg_catalog.unnest(arr) FROM s ORDER BY id
 Q SELECT id, array(SELECT u.v FROM unnest(s.arr) WITH ORDINALITY u(v, o) ORDER BY u.o) FROM s ORDER BY id
+Q SELECT id, s.id, unnest(arr) FROM s ORDER BY id
+Q SELECT unnest(arr) AS v, unnest(arr) AS v FROM s ORDER BY v
+Q SELECT id, name n, unnest(arr) FROM s ORDER BY id
+Q SELECT id, name isnull, unnest(arr) FROM s ORDER BY id
+Q SELECT id, name notnull, unnest(arr) FROM s ORDER BY id
+Q SELECT unnest(arr) isnull FROM s
+Q SELECT s.name isnull, unnest(s.arr) FROM s JOIN g ON s.id = g.id ORDER BY s.id
+Q SELECT s.id, row_number() OVER (ORDER BY g.gid) isnull FROM s JOIN g ON s.id = g.id ORDER BY s.id
+Q SELECT s.name isnull, row_number() OVER (ORDER BY g.gid) FROM s JOIN g ON s.id = g.id ORDER BY s.id

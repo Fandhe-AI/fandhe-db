@@ -31,3 +31,7 @@ Q SELECT generate_subscripts(arr) FROM s
 Q SELECT generate_subscripts(name, 1) FROM s
 Q SELECT unnest(nope) FROM s
 Q SELECT id FROM s WHERE unnest(arr) > 1
+Q SELECT id, id, unnest(arr) FROM s ORDER BY id
+Q SELECT s.id, s.id, row_number() OVER (ORDER BY g.gid) AS n FROM s JOIN g ON s.id = g.id ORDER BY id
+Q SELECT id AS x, name AS x, unnest(arr) FROM s ORDER BY x
+Q SELECT arr AS unnest, unnest(arr) FROM s ORDER BY unnest

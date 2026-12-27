@@ -275,6 +275,8 @@ Django `introspection.py`（6cff020）、pgjdbc `PgDatabaseMetaData.java`（REL4
   `LIMIT`・`OFFSET` を併用できる）。展開は `WHERE` の後で行い、行数は結果行の上限、大きさは arena の上限で先に検査する
 - JOIN の選択リストの `row_number()`・`rank()`・`dense_rank()` `OVER (PARTITION BY <列> ORDER BY <列>)`
 
+選択リストの別名は `AS` を要る。同じ列参照を 2 回選んだ出力名は `ORDER BY` で曖昧にしない。
+
 PostgreSQL 17.11（`scripts/pg17_compare/srf_call_forms/`）との差は次のとおり。下表の形は拒否し、結果が食い違う形は無い。
 
 | 形 | PostgreSQL | 本実装 |
@@ -291,6 +293,8 @@ PostgreSQL 17.11（`scripts/pg17_compare/srf_call_forms/`）との差は次の�
 | 窓の別名・序数での `ORDER BY`（JOIN の上） | 受理 | 42601 |
 | 集合返却関数と同じ名前のユーザー定義関数があるセッションの選択リスト | 組み込みを選ぶ | 0A000 |
 | 列単位の `SELECT` だけを持つロール | 受理 | 42501（表の `SELECT` を要る） |
+| `AS` の無い選択リストの別名・後置の `isnull`／`notnull`（通常の走査と同じ） | 受理 | 42601 |
+| 同じ列を違う書き方で 2 回選んで `ORDER BY`（`id, s.id`）・同じ関数を同じ別名で 2 回選んで `ORDER BY` | 受理 | 42702 |
 
 定義の文脈（ビュー・matview の本文）・`EXPLAIN`・`INSERT ... SELECT` の選択リストの集合返却関数は未対応で、受け皿は #3562。
 他の集合返却関数・`ROWS FROM` は #3160、`_pg_expandarray`・`int2vector` は #3345・#3346。

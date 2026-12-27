@@ -441,31 +441,111 @@ fn select_list_srf_unsupported_forms_stay_rejected() {
     }
     // PostgreSQL は受理するが本実装が拒否する形。
     // tracked: #3562
-    for sql in [
-        "SELECT unnest(arr) + 1 FROM s",
-        "SELECT *, unnest(arr) FROM s",
-        "SELECT unnest(ARRAY[1, 2]) FROM s",
-        "SELECT DISTINCT unnest(arr) FROM s",
-        "SELECT count(*), unnest(arr) FROM s GROUP BY arr",
-        "SELECT pg_catalog.unnest(arr) FROM s",
-        "SELECT unnest(arr) FROM s WHERE id IN (SELECT id FROM g)",
-        "CREATE VIEW v AS SELECT unnest(arr) FROM s LIMIT 10",
-        "EXPLAIN SELECT unnest(arr) FROM s",
-        "SELECT unnest(arr) FROM s UNION SELECT unnest(arr) FROM s",
-        "DECLARE c CURSOR FOR SELECT unnest(arr) FROM s",
-        "INSERT INTO s (id, arr) SELECT unnest(arr), arr FROM s",
-        "CREATE TABLE copy_s AS SELECT unnest(arr) FROM s",
+    for (sql, expected) in [
+        ("SELECT unnest(arr) + 1 FROM s", "42883"),
+        ("SELECT *, unnest(arr) FROM s", "42601"),
+        ("SELECT unnest(ARRAY[1, 2]) FROM s", "42883"),
+        ("SELECT DISTINCT unnest(arr) FROM s", "42601"),
+        ("SELECT count(*), unnest(arr) FROM s GROUP BY arr", "22000"),
+        ("SELECT pg_catalog.unnest(arr) FROM s", "42883"),
+        (
+            "SELECT unnest(arr) FROM s WHERE id IN (SELECT id FROM g)",
+            "42883",
+        ),
+        (
+            "CREATE VIEW v AS SELECT unnest(arr) FROM s LIMIT 10",
+            "42601",
+        ),
+        ("EXPLAIN SELECT unnest(arr) FROM s", "42883"),
+        (
+            "SELECT unnest(arr) FROM s UNION SELECT unnest(arr) FROM s",
+            "42883",
+        ),
+        (
+            "INSERT INTO s (id, arr) SELECT unnest(arr), arr FROM s",
+            "42883",
+        ),
+        ("CREATE TABLE copy_s AS SELECT unnest(arr) FROM s", "42883"),
     ] {
         let mut session = SessionState::default();
         session.allow_ddl();
         let got = core.execute_sql_in_session(&ctx("alice"), &mut session, sql);
-        assert!(got.is_err(), "{sql}: {got:?}");
+        assert_eq!(
+            got.map(|_| ()).map_err(|e| e.wire_code()),
+            Err(expected),
+            "{sql}"
+        );
     }
+    // カーソルはトランザクション内でしか宣言できないため、`BEGIN` の中で確かめる。
+    let mut session = SessionState::default();
+    let mut txn = core.new_session_transaction();
+    core.execute_sql_in_txn(&ctx("alice"), &mut session, &mut txn, "BEGIN")
+        .expect("begin");
+    let sql = "DECLARE c CURSOR FOR SELECT unnest(arr) FROM s";
+    let err = core
+        .execute_sql_in_txn(&ctx("alice"), &mut session, &mut txn, sql)
+        .expect_err(sql);
+    assert_eq!(err.wire_code(), "42883", "{sql}");
     assert_eq!(code(&core, "alice", "SELECT * FROM copy_s"), "42P01");
     assert_eq!(
         rows(&core, "alice", "SELECT id FROM s ORDER BY id").len(),
         4
     );
+}
+
+// tracked: #3562
+#[test]
+fn select_list_aliases_without_as_stay_rejected() {
+    let (core, _g) = open();
+    // PostgreSQL は別名か後置の述語として受理するが、本実装は通常の走査と同じく `AS` を要る。
+    // tracked: #3562
+    for sql in [
+        "SELECT id, name n, unnest(arr) FROM s",
+        "SELECT id, name isnull, unnest(arr) FROM s",
+        "SELECT id, name notnull, unnest(arr) FROM s",
+        "SELECT unnest(arr) isnull FROM s",
+        "SELECT s.name isnull, unnest(s.arr) FROM s JOIN g ON s.id = g.id",
+        "SELECT s.id, row_number() OVER (ORDER BY g.gid) isnull FROM s JOIN g ON s.id = g.id",
+        "SELECT s.name isnull, row_number() OVER (ORDER BY g.gid) FROM s JOIN g ON s.id = g.id",
+    ] {
+        assert_eq!(code(&core, "alice", sql), "42601", "{sql}");
+    }
+}
+
+#[test]
+fn order_by_a_column_selected_twice_is_not_ambiguous() {
+    let (core, _g) = open();
+    let got = rows(
+        &core,
+        "alice",
+        "SELECT id, id, unnest(arr) FROM s ORDER BY id DESC",
+    );
+    assert_eq!(got.len(), 6);
+    assert_eq!(got.first().map(|r| r[..2].to_vec()), Some(vec![i(4), i(4)]));
+    assert_eq!(got.last().map(|r| r[..2].to_vec()), Some(vec![i(1), i(1)]));
+    let got = rows(
+        &core,
+        "alice",
+        "SELECT s.id, s.id, row_number() OVER (ORDER BY g.gid) AS n \
+         FROM s JOIN g ON s.id = g.id ORDER BY id",
+    );
+    assert_eq!(got.len(), 4);
+    // 別の列・別の式が同じ名前を持つ場合は曖昧のまま。
+    // intentional: docs/design/system-catalog-tenant-boundary.md
+    for sql in [
+        "SELECT id AS x, name AS x, unnest(arr) FROM s ORDER BY x",
+        "SELECT arr AS unnest, unnest(arr) FROM s ORDER BY unnest",
+    ] {
+        assert_eq!(code(&core, "alice", sql), "42702", "{sql}");
+    }
+    // PostgreSQL は同じ式とみなすが、本実装は書き方が違う列参照と関数の項目を同じと判定しない。
+    // tracked: #3562
+    for sql in [
+        "SELECT id, s.id, unnest(arr) FROM s ORDER BY id",
+        "SELECT unnest(arr) AS v, unnest(arr) AS v FROM s ORDER BY v",
+    ] {
+        assert_eq!(code(&core, "alice", sql), "42702", "{sql}");
+    }
 }
 
 // intentional: docs/design/system-catalog-tenant-boundary.md

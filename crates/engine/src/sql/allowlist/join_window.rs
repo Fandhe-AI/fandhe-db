@@ -5,7 +5,7 @@
 //! 引数なしの順位付け関数だけで、それ以外は `Ok(None)`（従来の応答を保つ）。
 //! テナント境界: 行は本文が参照者の `PolicyContext` で確定し、番号は可視行だけに付く。
 
-use super::select_srf::{body_and_outer, outer_order_by, split_select, COL_PREFIX};
+use super::select_srf::{alias_tail, body_and_outer, outer_order_by, split_select, COL_PREFIX};
 use super::*;
 
 fn is_column(token: &Token) -> bool {
@@ -23,7 +23,7 @@ fn push_column(body: &mut Vec<Vec<Token>>, tokens: &[Token]) -> Token {
     Token::Ident(name)
 }
 
-/// `name() OVER ([PARTITION BY 列,..] [ORDER BY 列 [向き],..]) [[AS] 別名]` を、列参照を内部名へ
+/// `name() OVER ([PARTITION BY 列,..] [ORDER BY 列 [向き],..]) [AS 別名]` を、列参照を内部名へ
 /// 置き換えた外側の項目と公開名にする。形が違えば `None`。
 fn window_item(item: &[Token], body: &mut Vec<Vec<Token>>) -> Option<(Vec<Token>, String)> {
     let [Token::Ident(name), Token::Punct('('), Token::Punct(')'), over, Token::Punct('('), rest @ ..] =
@@ -40,12 +40,7 @@ fn window_item(item: &[Token], body: &mut Vec<Vec<Token>>) -> Option<(Vec<Token>
     let close = rest.iter().position(|t| matches!(t, Token::Punct(')')))?;
     let spec = rest.get(..close)?;
     let tail = rest.get(close.saturating_add(1)..)?;
-    let public = match tail {
-        [] => function.to_string(),
-        [Token::Ident(a)] if !a.eq_ignore_ascii_case("AS") => a.clone(),
-        [kw, Token::Ident(a)] if is_word(Some(kw), "AS") => a.clone(),
-        _ => return None,
-    };
+    let public = alias_tail(tail)?.unwrap_or(function).to_string();
     let mut out: Vec<Token> = item.get(..5)?.to_vec();
     let order_at = spec
         .iter()
@@ -121,17 +116,13 @@ pub(super) fn try_build(
     // 出力順の外側の内部名と公開名（窓の列は内部名を持たず、`ORDER BY` から参照できない）。
     let mut outer_names: Vec<String> = Vec::with_capacity(parts.items.len());
     let mut public_names: Vec<String> = Vec::with_capacity(parts.items.len());
+    // `ORDER BY` の同一列の判定に使う本文の列参照（窓の項目は `None`）。
+    let mut sources: Vec<Option<&Token>> = Vec::with_capacity(parts.items.len());
     for item in &parts.items {
-        let column = match *item {
-            [c] => is_column(c).then_some((c, None)),
-            [c, Token::Ident(a)] if !a.eq_ignore_ascii_case("AS") => {
-                is_column(c).then_some((c, Some(a)))
-            }
-            [c, kw, Token::Ident(a)] if is_word(Some(kw), "AS") => {
-                is_column(c).then_some((c, Some(a)))
-            }
-            _ => None,
-        };
+        let column = item.split_first().and_then(|(c, rest)| {
+            let alias = alias_tail(rest)?;
+            is_column(c).then_some((c, alias))
+        });
         match column {
             Some((column, alias)) => {
                 let internal = push_column(&mut body_columns, item);
@@ -140,8 +131,9 @@ pub(super) fn try_build(
                 };
                 outer_names.push(internal_name.clone());
                 outer_items.push(vec![internal]);
+                sources.push(Some(column));
                 public_names.push(match (alias, column) {
-                    (Some(a), _) => a.clone(),
+                    (Some(a), _) => a.to_string(),
                     (None, Token::Ident(n)) => n.clone(),
                     (None, Token::QualifiedIdent { name, .. }) => name.clone(),
                     _ => return Ok(None),
@@ -154,6 +146,7 @@ pub(super) fn try_build(
                 outer_items.push(outer);
                 outer_names.push(String::new());
                 public_names.push(public);
+                sources.push(None);
             }
         }
     }
@@ -174,8 +167,13 @@ pub(super) fn try_build(
         return Ok(None);
     }
     let publics: Vec<&str> = public_names.iter().map(String::as_str).collect();
-    let order_tokens =
-        outer_order_by(&parts.order_keys, &outer_names, &publics, &mut body_columns)?;
+    let order_tokens = outer_order_by(
+        &parts.order_keys,
+        &outer_names,
+        &publics,
+        &sources,
+        &mut body_columns,
+    )?;
     aliases.extend((0..body_columns.len()).map(|i| format!("{COL_PREFIX}{i}")));
     let Some((body, outer)) = body_and_outer(
         &body_columns,
