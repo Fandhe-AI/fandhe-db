@@ -32096,27 +32096,31 @@ pub(super) fn parse_with_clause_and_main(
     Ok((ctes, p.remaining().to_vec_registered()))
 }
 
+/// 集計の SELECT 項目の公開列名（別名の無い集計は既定名、別名の無い式項目は `None`）。
+fn aggregate_output_names(items: &[AggregateSelectItem]) -> Vec<Option<String>> {
+    items
+        .iter()
+        .map(|item| match item {
+            AggregateSelectItem::Aggregate(a) => Some(
+                a.alias
+                    .clone()
+                    .unwrap_or_else(|| a.func.default_alias().to_string()),
+            ),
+            AggregateSelectItem::GroupKey { column, alias } => {
+                Some(alias.clone().unwrap_or_else(|| column.clone()))
+            }
+            AggregateSelectItem::Expr { alias, .. } => alias.clone(),
+        })
+        .collect()
+}
+
 /// 系列の派生表の本文の公開列名（静的に決まらない式項目は `None`）。
 fn series_output_names(body: &Statement) -> Vec<Option<String>> {
     let Statement::BufferedView(view) = body else {
         return Vec::new();
     };
     match &view.outer {
-        BufferedOuter::Aggregate(agg) => agg
-            .items
-            .iter()
-            .map(|item| match item {
-                AggregateSelectItem::Aggregate(a) => Some(
-                    a.alias
-                        .clone()
-                        .unwrap_or_else(|| a.func.default_alias().to_string()),
-                ),
-                AggregateSelectItem::GroupKey { column, alias } => {
-                    Some(alias.clone().unwrap_or_else(|| column.clone()))
-                }
-                AggregateSelectItem::Expr { alias, .. } => alias.clone(),
-            })
-            .collect(),
+        BufferedOuter::Aggregate(agg) => aggregate_output_names(&agg.items),
         BufferedOuter::Rows(rows) => match &rows.projection {
             Projection::Columns(cols) => cols.iter().cloned().map(Some).collect(),
             Projection::Items(items) => items
@@ -32167,20 +32171,7 @@ pub(super) fn derived_output_names(
     let mut names: Vec<Option<String>> = if let super::cte::CteBody::Series(body) = &def.body {
         series_output_names(body)
     } else if let super::cte::CteBody::Aggregate(agg) = &def.body {
-        agg.items
-            .iter()
-            .map(|item| match item {
-                AggregateSelectItem::Aggregate(a) => Some(
-                    a.alias
-                        .clone()
-                        .unwrap_or_else(|| a.func.default_alias().to_string()),
-                ),
-                AggregateSelectItem::GroupKey { column, alias } => {
-                    Some(alias.clone().unwrap_or_else(|| column.clone()))
-                }
-                AggregateSelectItem::Expr { alias, .. } => alias.clone(),
-            })
-            .collect()
+        aggregate_output_names(&agg.items)
     } else if let Some(select_body) = def.select_body() {
         let plain: Vec<Option<String>> = match &select_body.projection {
             Projection::Columns(cols) => cols.iter().cloned().map(Some).collect(),
