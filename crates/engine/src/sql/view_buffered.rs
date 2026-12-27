@@ -635,7 +635,7 @@ pub(crate) fn apply_rows_layer(
     plan: &OuterPlan,
 ) -> Result<QueryResult, SqlSurfaceError> {
     match &plan.kind {
-        OuterKind::Rows(rows) => apply_rows(result, rows, &plan.columns),
+        OuterKind::Rows(rows) => apply_rows(result, rows, &plan.columns, None),
         OuterKind::Aggregate(_) => Err(internal_error()),
     }
 }
@@ -1166,8 +1166,32 @@ pub(crate) fn apply_outer(
     group_limits: crate::group_by_limits::GroupByLimits,
 ) -> Result<QueryResult, SqlSurfaceError> {
     match &plan.kind {
-        OuterKind::Rows(rows) => apply_rows(result, rows, &plan.columns),
-        OuterKind::Aggregate(agg) => apply_aggregate(result, agg, group_limits),
+        OuterKind::Rows(rows) => apply_rows(result, rows, &plan.columns, None),
+        OuterKind::Aggregate(agg) => apply_aggregate(
+            result,
+            agg,
+            group_limits,
+            super::aggregate::MAX_AGGREGATE_RESULT_BYTES,
+        ),
+    }
+}
+
+/// [`apply_outer`] と同じ後処理を、出力を `max_bytes`（文全体の共有予算の残量）以内に抑えて適用する。
+/// 行形は出力行を積むたびに検査して超過分を作らずに `54000`、集計形は集計器の結果上限を縮める。
+pub(crate) fn apply_outer_within(
+    result: QueryResult,
+    plan: &OuterPlan,
+    group_limits: crate::group_by_limits::GroupByLimits,
+    max_bytes: usize,
+) -> Result<QueryResult, SqlSurfaceError> {
+    match &plan.kind {
+        OuterKind::Rows(rows) => apply_rows(result, rows, &plan.columns, Some(max_bytes)),
+        OuterKind::Aggregate(agg) => apply_aggregate(
+            result,
+            agg,
+            group_limits,
+            max_bytes.min(super::aggregate::MAX_AGGREGATE_RESULT_BYTES),
+        ),
     }
 }
 
@@ -1175,8 +1199,10 @@ fn apply_rows(
     result: QueryResult,
     plan: &RowsPlan,
     columns: &[ColumnMeta],
+    max_bytes: Option<usize>,
 ) -> Result<QueryResult, SqlSurfaceError> {
     let mut rows = result.rows;
+    let mut out_bytes = 0usize;
     if plan.scan.has_where {
         let mut scratch: Vec<StackValue> = Vec::new();
         let mut kept = Vec::with_capacity(rows.len());
@@ -1261,6 +1287,23 @@ fn apply_rows(
             };
             cells.push(row.cells.get(index).cloned().ok_or_else(internal_error)?);
         }
+        if let Some(max) = max_bytes {
+            let fixed = plan
+                .out
+                .len()
+                .saturating_mul(std::mem::size_of::<Cell>())
+                .saturating_add(std::mem::size_of::<ResultRow>());
+            out_bytes = cells
+                .iter()
+                .fold(out_bytes.saturating_add(fixed), |total, cell| {
+                    total.saturating_add(super::join::cell_payload_bytes(cell))
+                });
+            if out_bytes > max {
+                return Err(SqlSurfaceError::payload_too_large(
+                    "JOIN exceeds the shared result byte budget",
+                ));
+            }
+        }
         out_rows.push(ResultRow {
             id: row.id,
             score: row.score,
@@ -1278,11 +1321,12 @@ fn apply_aggregate(
     result: QueryResult,
     plan: &AggregatePlan,
     group_limits: crate::group_by_limits::GroupByLimits,
+    max_result_bytes: usize,
 ) -> Result<QueryResult, SqlSurfaceError> {
     let mut acc = super::group_by::GroupedRowAccumulator::new(
         &plan.bound,
         &plan.schema,
-        super::aggregate::MAX_AGGREGATE_RESULT_BYTES,
+        max_result_bytes,
         group_limits,
     )?;
     let mut scratch: Vec<StackValue> = Vec::new();

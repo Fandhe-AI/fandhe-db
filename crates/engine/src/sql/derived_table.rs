@@ -1035,7 +1035,14 @@ fn series_body(
         ));
     }
     parts.outer_tokens = normalize_single_table_qualifiers(&parts.outer_tokens)?.into_owned();
-    crate::sql::allowlist::validate_function_scan_query(parts, limits).map(Some)
+    let mut statement = crate::sql::allowlist::validate_function_scan_query(parts, limits)?;
+    // 派生表の系列は組み込み専用（同名の関数があるセッションは実行段の `plan` が拒否する）。
+    if let Statement::BufferedView(view) = &mut statement {
+        if let Statement::FunctionScan(scan) = view.body.as_mut() {
+            scan.builtin_only = true;
+        }
+    }
+    Ok(Some(statement))
 }
 
 fn lateral_series_unsupported() -> SqlSurfaceError {
@@ -1064,7 +1071,7 @@ fn lateral_series_args(
         [start, upper, step] => (start, upper, Some(step)),
         _ => return Err(lateral_series_unsupported()),
     };
-    let [Token::Ident(name), Token::Punct('('), _, Token::Punct(','), dim @ .., Token::Punct(')')] =
+    let [Token::Ident(name), Token::Punct('('), Token::Ident(_) | Token::QualifiedIdent { .. }, Token::Punct(','), dim @ .., Token::Punct(')')] =
         upper.as_slice()
     else {
         return Err(lateral_series_unsupported());

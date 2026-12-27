@@ -237,6 +237,11 @@ pub(crate) fn plan(
             "function does not exist or its argument count does not match",
         )
     };
+    if scan.builtin_only && series_is_shadowed(registry) {
+        return Err(unsupported(
+            "generate_series in a derived table is not supported while a function of the same name exists",
+        ));
+    }
     let Some(def) = registry.get_routine(&scan.name).cloned() else {
         if scan.name.eq_ignore_ascii_case(SERIES_NAME)
             && !registry.is_name_taken(&scan.name.to_ascii_lowercase())

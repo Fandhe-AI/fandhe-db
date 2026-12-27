@@ -522,6 +522,7 @@ fn other_lateral_series_forms_stay_unsupported() {
             "0A000",
         ),
         ("SELECT s.r FROM d, LATERAL generate_series(1, array_upper(d.arr, 1))", "0A000"),
+        ("SELECT s.r FROM d, LATERAL generate_series(1, array_upper(1, 1)) AS s(r)", "0A000"),
         ("SELECT s.r FROM d, generate_series(1, array_upper(d.arr, 1)) AS s(r)", "42601"),
         (
             "EXPLAIN SELECT s.r FROM d, LATERAL generate_series(1, array_upper(d.arr, 1)) AS s(r)",
@@ -535,6 +536,17 @@ fn other_lateral_series_forms_stay_unsupported() {
         let out = run(&core, &mut s, sql);
         assert!(out.starts_with(&format!("{code}|")), "{sql}: {out}");
     }
+    // 第 1 引数が列参照でなければ、系列の固定文言で拒否する。
+    let out = run(
+        &core,
+        &mut s,
+        "SELECT s.r FROM d, LATERAL generate_series(1, array_upper(1, 1)) AS s(r)",
+    );
+    assert_eq!(
+        out,
+        "0A000|feature not supported: LATERAL generate_series supports only \
+         (integer, array_upper(column, integer) [, integer])"
+    );
 }
 
 /// 系列の引数の `array_upper` は `INSERT ... SELECT` の内側でも同じ値になる。
@@ -567,6 +579,8 @@ fn own_routine_named_generate_series_is_not_treated_as_the_builtin() {
     const LATERAL_SHADOWED: &str =
         "0A000|feature not supported: LATERAL generate_series is not supported while a \
                                     function of the same name exists";
+    const DERIVED_SHADOWED: &str = "0A000|feature not supported: generate_series in a derived \
+         table is not supported while a function of the same name exists";
     let lateral = format!("SELECT d.id, s.r FROM d, LATERAL {UPPER}");
     for (kind, ddl) in [
         (
@@ -601,12 +615,21 @@ fn own_routine_named_generate_series_is_not_treated_as_the_builtin() {
             LATERAL_SHADOWED,
             "{kind}"
         );
+        // 引数がリテラルだけでも、同名の関数は起動せず同じ固定文言で拒否する。
         for sql in [
             format!("SELECT * FROM {SERIES} AS r"),
             format!("SELECT ns.id, r.r FROM ns JOIN {SERIES} AS r USING (nspname)"),
+            "SELECT * FROM (SELECT * FROM generate_series(1, 2) AS s(r)) AS x".to_string(),
+            "SELECT ns.id FROM ns JOIN (SELECT * FROM generate_series(1, 2) AS s(r)) AS x \
+             ON ns.id = x.r"
+                .to_string(),
         ] {
-            let out = run(&core, &mut s, &sql);
-            assert!(out.starts_with("0A000|"), "{kind}: {sql}: {out}");
+            assert_eq!(run(&core, &mut s, &sql), DERIVED_SHADOWED, "{kind}: {sql}");
+            assert_eq!(
+                verdict(&wire_ext(&core, "alice", &mut s, &mut t, &sql)),
+                DERIVED_SHADOWED,
+                "{kind}: {sql}"
+            );
         }
     }
 }

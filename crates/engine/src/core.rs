@@ -18504,13 +18504,32 @@ impl EngineCore {
         result: crate::sql::exec::QueryResult,
         limits: &crate::result_limits::ResultLimits,
     ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
+        self.finish_buffered_view_within(session, validated, result, limits, None)
+    }
+
+    /// [`Self::finish_buffered_view`] の本体。`max_bytes` があれば出力をその範囲に抑える。
+    fn finish_buffered_view_within(
+        &self,
+        session: &crate::sql::mode::SessionState,
+        validated: &crate::sql::allowlist::ValidatedBufferedView,
+        result: crate::sql::exec::QueryResult,
+        limits: &crate::result_limits::ResultLimits,
+        max_bytes: Option<usize>,
+    ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
         // Issue #1360: 外側の WHERE・ORDER BY・射影・LIMIT/OFFSET は
         // 評価済みの本文結果に対する後処理（Describe と同じ
         // `plan_outer` で束縛する）。
         let plan =
             crate::sql::view_buffered::plan_outer(&result.columns, validated, session.udfs())?;
-        let processed =
-            crate::sql::view_buffered::apply_outer(result, &plan, self.group_by_limits)?;
+        let processed = match max_bytes {
+            Some(max) => crate::sql::view_buffered::apply_outer_within(
+                result,
+                &plan,
+                self.group_by_limits,
+                max,
+            )?,
+            None => crate::sql::view_buffered::apply_outer(result, &plan, self.group_by_limits)?,
+        };
         // Issue #1796・SQL-34: 外側の `LIMIT` 省略・`LIMIT ALL` は後処理後の
         // 件数が結果行数上限を超えたら `54000`（連鎖の素通しは対象外）。
         let processed = match &validated.outer {
@@ -18797,19 +18816,7 @@ impl EngineCore {
                 result
             }
             CteSlotSource::Series(body) => {
-                // 件数は系列の生成前に結果行数上限で検査される。
-                let outcome = self.execute_read_statement_with_limits(
-                    ctx,
-                    session,
-                    (**body).clone(),
-                    read_txn,
-                    limits,
-                )?;
-                let crate::sql::SqlOutcome::Query(result) = outcome else {
-                    return Err(SqlSurfaceError::Internal {
-                        detail: "internal error".to_string(),
-                    });
-                };
+                let result = self.evaluate_series_slot(session, read_txn, body, limits, budget)?;
                 budget.charge_result(&result)?;
                 result
             }
@@ -18882,6 +18889,55 @@ impl EngineCore {
             }
         }
         Ok(result)
+    }
+
+    /// 系列の派生表の slot を評価する。中間行は生成の前に、出力行は積むたびに `budget` の残量で
+    /// 検査する（超過は `54000`）。出力の計上は呼び出し元が行う。
+    fn evaluate_series_slot<R: crate::storage::read_source::ReadSource>(
+        &self,
+        session: &crate::sql::mode::SessionState,
+        read_txn: &R,
+        body: &crate::sql::allowlist::Statement,
+        limits: crate::result_limits::ResultLimits,
+        budget: &mut crate::sql::join::JoinBudget,
+    ) -> Result<crate::sql::exec::QueryResult, crate::sql::allowlist::SqlSurfaceError> {
+        use crate::sql::allowlist::{SqlSurfaceError, Statement};
+        use crate::sql::function_scan::ScanSource;
+        let internal = || SqlSurfaceError::Internal {
+            detail: "internal error".to_string(),
+        };
+        let Statement::BufferedView(view) = body else {
+            return Err(internal());
+        };
+        let Statement::FunctionScan(scan) = view.body.as_ref() else {
+            return Err(internal());
+        };
+        Self::check_buffered_outer_limit(view, &limits)?;
+        check_buffered_view_collations(read_txn, view)?;
+        let plan = crate::sql::function_scan::plan(session.udfs(), scan)?;
+        let ScanSource::Series { wide } = plan.source else {
+            return Err(internal());
+        };
+        let columns = crate::sql::function_scan::column_metas(&plan)?.len();
+        let row_bytes = columns
+            .saturating_mul(std::mem::size_of::<crate::sql::exec::Cell>())
+            .saturating_add(std::mem::size_of::<crate::sql::exec::ResultRow>());
+        let cap = limits
+            .max_result_rows()
+            .min(budget.remaining() / row_bytes.max(1));
+        let rows = crate::sql::function_scan::series_cells(session.udfs(), scan, wide, cap)?;
+        budget.charge(rows.len().saturating_mul(row_bytes))?;
+        let result = crate::sql::function_scan::result_from_rows(&plan, scan.ordinality, rows)?;
+        match self.finish_buffered_view_within(
+            session,
+            view,
+            result,
+            &limits,
+            Some(budget.remaining()),
+        )? {
+            crate::sql::SqlOutcome::Query(result) => Ok(result),
+            _ => Err(internal()),
+        }
     }
 
     /// CTE slot `k` の結果列（列名リスト適用後）を、本文を実行せずに導出する（Describe 用。

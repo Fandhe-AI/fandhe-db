@@ -3802,6 +3802,8 @@ pub struct ValidatedFunctionScan {
     pub(crate) alias: Option<String>,
     /// `WITH ORDINALITY`（末尾へ 1 始まりの `bigint` 列を足す。Issue #3360）。
     pub(crate) ordinality: bool,
+    /// 派生表の本文の系列。組み込みとしてだけ解決し、同名の関数があるセッションは拒否する。
+    pub(crate) builtin_only: bool,
 }
 
 /// 検証済みの再帰 CTE（[`Statement::RecursiveCte`]。SQL-35・Issue #1870）。フィールドは
@@ -33176,6 +33178,7 @@ fn function_scan_statement(
         args,
         alias,
         ordinality,
+        builtin_only: false,
     }));
     let view_name = main_table_name;
     let stmt = match main {

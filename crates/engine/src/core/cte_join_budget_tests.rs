@@ -177,3 +177,34 @@ fn repeated_projection_in_a_derived_layer_is_charged_and_correct() {
         "54000"
     );
 }
+
+/// 系列の派生表を JOIN の入力にする文は、共有予算の超過を行の生成の途中で返す（生成後の計上では
+/// ない）。後ろの行で起きる評価エラー（`22012`）や、全行を落とす述語より予算の拒否が先に出る。
+#[test]
+fn series_slot_is_checked_against_the_shared_budget_while_it_is_built() {
+    let (mut core, _g) = open();
+    let wide = "x".repeat(BODY_LEN);
+    let projected = format!(
+        "SELECT d.id FROM docs d JOIN (SELECT s.r, (ARRAY['{wide}'])[1] AS t, 100 / (100 - s.r) AS q \
+         FROM generate_series(1, 100) AS s(r)) AS x ON d.id = x.r LIMIT 5"
+    );
+    let filtered = "SELECT d.id FROM docs d JOIN (SELECT s.r FROM generate_series(1, 1000) \
+         AS s(r) WHERE s.r < 0) AS x ON d.id = x.r LIMIT 5";
+
+    core.cte_join_budget_cap_for_test = Some(64 * 1024 * 1024);
+    assert_eq!(
+        run(&core, &projected).expect_err("row 100").wire_code(),
+        "22012"
+    );
+    assert!(run(&core, filtered).expect("fits").rows.is_empty());
+
+    core.cte_join_budget_cap_for_test = Some(30_000);
+    assert_eq!(
+        run(&core, &projected).expect_err("output").wire_code(),
+        "54000"
+    );
+    assert_eq!(
+        run(&core, filtered).expect_err("input").wire_code(),
+        "54000"
+    );
+}
