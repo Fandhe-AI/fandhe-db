@@ -67,7 +67,7 @@ Issue（#2399〜#2405・#2408〜#2413）が拠り所にする設計記録で、�
 #### 1a-2. スナップショットの切り替え（SQL-19）
 
 - writer を取得する前の読み取り: `BEGIN` 時点のスナップショット。例外として、アドバイザリロックを取得した
-  `READ COMMITTED` の未使用の Tx は起点を開き直す（[advisory-lock.md](advisory-lock.md) の D8・#4531）。
+  `READ COMMITTED` の Tx は、条件を満たせば起点を開き直す（`READ ONLY` は表を読んだ後でも開き直す）（[advisory-lock.md](advisory-lock.md) の D8・#4531）。
 - writer を取得した後の、書き込み文の述語・対象行の評価とそれ以降の読み取り:
   取得時点の最新の確定状態＋自トランザクションの未 commit 変更（#2403）。
 
