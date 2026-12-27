@@ -256,6 +256,94 @@ fn series_slot_bounds_intermediate_expression_values_by_the_shared_budget() {
     }
 }
 
+/// 所有している式の結果はセル・ソートキーへ移すため、残量の半分を超える文字列定数は、評価の
+/// 途中で同時に持つ量が残量に収まれば通る。
+#[test]
+fn series_slot_accepts_wide_values_that_fit_and_rejects_those_that_do_not() {
+    let (mut core, _g) = open();
+    let wide = "x".repeat(200_000);
+    let hex = "ab".repeat(200_000);
+    let join =
+        |body: String| format!("SELECT d.id FROM docs d JOIN ({body}) AS x ON d.id = x.r LIMIT 5");
+    let series = "FROM generate_series(1, 1) AS s(r)";
+    // `(文, 拒否する上限, 通る上限)`。
+    let cases = [
+        (
+            join(format!("SELECT s.r, coalesce('{wide}', 'a') AS t {series}")),
+            150_000,
+            300_000,
+        ),
+        (
+            join(format!(
+                "SELECT s.r {series} ORDER BY coalesce('{wide}', 'a')"
+            )),
+            150_000,
+            300_000,
+        ),
+        (
+            join(format!("SELECT s.r {series} ORDER BY upper('{wide}')")),
+            300_000,
+            500_000,
+        ),
+        (
+            join(format!(
+                "SELECT s.r, CAST('{{\"a\":\"{wide}\"}}' AS jsonb) AS j {series}"
+            )),
+            150_000,
+            500_000,
+        ),
+        (
+            join(format!("SELECT s.r, ARRAY['{wide}'] AS a {series}")),
+            150_000,
+            1_000_000,
+        ),
+        (
+            join(format!(
+                "SELECT s.r, CAST('\\x{hex}' AS bytea) AS b {series}"
+            )),
+            150_000,
+            8 * 1024 * 1024,
+        ),
+        // jsonb のソートキーは原本を持ったまま作るため、原本だけなら収まる上限では拒否する。
+        (
+            join(format!(
+                "SELECT s.r {series} ORDER BY CAST('{{\"a\":\"{wide}\"}}' AS jsonb)"
+            )),
+            500_000,
+            8 * 1024 * 1024,
+        ),
+        // ウィンドウの状態は行ごとに引数の値を持つため、状態の合計を残量で抑える。
+        (
+            join(format!(
+                "SELECT s.r, count(coalesce('{wide}', 'a')) OVER () AS n \
+                 FROM generate_series(1, 10) AS s(r)"
+            )),
+            1_000_000,
+            8 * 1024 * 1024,
+        ),
+        // 引数の値を全行ぶん持ったまま結果の値を複製するため、状態の上限そのものを残量にする。
+        (
+            join(format!(
+                "SELECT s.r, max(coalesce('{wide}', 'a')) OVER () AS n \
+                 FROM generate_series(1, 10) AS s(r)"
+            )),
+            3_000_000,
+            16 * 1024 * 1024,
+        ),
+    ];
+    for (i, (sql, rejected, fits)) in cases.iter().enumerate() {
+        core.cte_join_budget_cap_for_test = Some(*fits);
+        if let Err(e) = run(&core, sql) {
+            panic!("case {i} must fit: {} {e:?}", e.wire_code());
+        }
+        core.cte_join_budget_cap_for_test = Some(*rejected);
+        match run(&core, sql) {
+            Ok(_) => panic!("case {i} must be rejected"),
+            Err(e) => assert_eq!(e.wire_code(), "54000", "case {i}"),
+        }
+    }
+}
+
 /// 系列の派生表の後処理は、リテラル・`upper`・配列・jsonb の部分木・`WHERE`・集計・ウィンドウの
 /// どの式でも、残量を超える確保を始める前に `54000` にする。
 #[test]

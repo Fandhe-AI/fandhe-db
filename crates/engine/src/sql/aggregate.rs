@@ -3603,6 +3603,7 @@ fn finish_aggregate_result(
             &cells,
             max_result_bytes,
             text_state_bytes,
+            false,
         )?
     } else {
         cells

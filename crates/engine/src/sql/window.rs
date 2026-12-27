@@ -1338,6 +1338,7 @@ fn collect_window_row_values(
     for (item_index, item) in items.iter().enumerate() {
         let mut pkeys = Vec::with_capacity(item.partition_by.len());
         for key in &item.partition_by {
+            check_window_key_copy(key, scanned, *state_bytes, state_cap)?;
             let value = extract_window_key(key, id, scanned)?;
             *state_bytes = try_accumulate_state_budget(
                 *state_bytes,
@@ -1361,6 +1362,7 @@ fn collect_window_row_values(
         let mut okeys = Vec::with_capacity(item.order_by.len());
         for ordering in &item.order_by {
             let key = &ordering.key;
+            check_window_key_copy(key, scanned, *state_bytes, state_cap)?;
             let value = extract_window_key(key, id, scanned)?;
             *state_bytes = try_accumulate_state_budget(
                 *state_bytes,
@@ -1418,6 +1420,16 @@ fn collect_window_row_values(
                         WindowInputValue::None
                     }
                 } else {
+                    if let AggregateInput::TextColumn(index) = input {
+                        if let Some(text) = scanned
+                            .get(*index)
+                            .copied()
+                            .flatten()
+                            .and_then(|v| v.as_text())
+                        {
+                            try_accumulate_state_budget(*state_bytes, text.len(), state_cap)?;
+                        }
+                    }
                     extract_window_input(input, dim, scanned)?
                 };
                 *state_bytes = try_accumulate_state_budget(
@@ -1469,6 +1481,8 @@ pub(crate) struct CellWindowEvaluator<'a> {
     items: &'a [BoundWindowItem],
     rows: Vec<MaterializedRow>,
     state_bytes: usize,
+    /// 状態予算の上限（既定は [`MAX_WINDOW_STATE_BYTES`]。[`Self::limit_state`] が下げる）。
+    state_cap: usize,
     partition_counts: Vec<HashMap<Vec<u8>, usize>>,
     offset_eval: OffsetEvaluator,
     /// 実行開始時に解決した `ROWS`／`RANGE` フレーム（項目ごと。[`resolve_frames`]）。
@@ -1574,10 +1588,21 @@ impl<'a> CellWindowEvaluator<'a> {
             items,
             rows: Vec::new(),
             state_bytes: 0,
+            state_cap: MAX_WINDOW_STATE_BYTES,
             partition_counts: vec![HashMap::new(); items.len()],
             offset_eval: OffsetEvaluator::new(items),
             frames,
         })
+    }
+
+    /// 状態予算の上限を `max` まで下げる（文の共有バイト予算の残量。超過は `54000`）。
+    pub(crate) fn limit_state(&mut self, max: usize) {
+        self.state_cap = self.state_cap.min(max);
+    }
+
+    /// 保持中の状態の見積りバイト数。
+    pub(crate) fn state_bytes(&self) -> usize {
+        self.state_bytes
     }
 
     /// 1 行（`scanned` は合成スキーマ長のセル由来スカラー）を母集合へ加える。
@@ -1588,7 +1613,7 @@ impl<'a> CellWindowEvaluator<'a> {
         self.state_bytes = try_accumulate_state_budget(
             self.state_bytes,
             std::mem::size_of::<MaterializedRow>(),
-            MAX_WINDOW_STATE_BYTES,
+            self.state_cap,
         )?;
         let WindowRowValues {
             partition_keys,
@@ -1605,7 +1630,7 @@ impl<'a> CellWindowEvaluator<'a> {
             scanned,
             &mut self.partition_counts,
             &mut self.state_bytes,
-            MAX_WINDOW_STATE_BYTES,
+            self.state_cap,
         )?;
         let seq = self.rows.len();
         self.rows.push(MaterializedRow {
@@ -1632,7 +1657,7 @@ impl<'a> CellWindowEvaluator<'a> {
                 &self.rows,
                 self.frames.get(item_index).and_then(|f| f.as_ref()),
                 &mut self.state_bytes,
-                MAX_WINDOW_STATE_BYTES,
+                self.state_cap,
             )?);
         }
         Ok(out)
@@ -1832,6 +1857,27 @@ fn decode_tier_for_window(schema: &TableSchema, bound: &BoundScan) -> (DecodeTie
 /// 結果）から取り出す。`kind` はスキーマ束縛時（`sql::parser::resolve_window_key`）
 /// に確定済みで、`scanned` は同じ `schema` から得ているため型不一致は実装バグと
 /// して fail-closed に拒否する。
+/// 文字列キーを複製する前に、状態予算へ収まるかを調べる（超過は `54000`。計上は呼び出し元が
+/// 複製の後に行う）。
+fn check_window_key_copy(
+    key: &WindowKeyRef,
+    scanned: &[Option<row_codec::ScalarRef<'_>>],
+    state_bytes: usize,
+    state_cap: usize,
+) -> Result<(), SqlSurfaceError> {
+    if let WindowKeyRef::Column { index, .. } = key {
+        if let Some(text) = scanned
+            .get(*index)
+            .copied()
+            .flatten()
+            .and_then(|v| v.as_text())
+        {
+            try_accumulate_state_budget(state_bytes, text.len(), state_cap)?;
+        }
+    }
+    Ok(())
+}
+
 fn extract_window_key(
     key: &WindowKeyRef,
     id: u64,
@@ -1942,6 +1988,8 @@ fn eval_window_expr_input(
     let owned = match evaluated {
         V::Null => EvaluatedAggValue::Null,
         V::Float(v) => EvaluatedAggValue::Float(v),
+        // 所有値は移し、原本と複製を同時に持たない。
+        V::Text(std::borrow::Cow::Owned(s)) => EvaluatedAggValue::Text(s),
         V::Text(s) => EvaluatedAggValue::Text(aggregate::try_clone_str(s.as_ref())?),
         V::Bool(b) => EvaluatedAggValue::Bool(b),
         V::Date(v) => EvaluatedAggValue::Date(v),

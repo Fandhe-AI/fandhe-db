@@ -1747,6 +1747,27 @@ pub(crate) fn jsonb_sort_key(canonical: &str) -> Result<Vec<u8>, JsonColumnError
     Ok(out)
 }
 
+/// [`jsonb_sort_key`] が作業中に確保する量の上界（解析した木・数値の一時領域・キー本体）。
+/// 共有バイト予算の呼び出し元が、キーを作る前の検査に使う。節点数は区切り記号の数で多めに
+/// 数え、キー本体は伸長時の倍の容量まで見込む。
+pub(crate) fn jsonb_sort_key_alloc_bound(canonical: &str) -> usize {
+    let len = canonical.len();
+    let nodes = canonical
+        .bytes()
+        .filter(|b| matches!(b, b',' | b':' | b'[' | b'{'))
+        .count()
+        .saturating_add(1);
+    let key = len
+        .saturating_mul(2)
+        .saturating_add(nodes.saturating_mul(24))
+        .min(len.saturating_mul(SORT_KEY_EXPANSION))
+        .saturating_add(64);
+    let node = std::mem::size_of::<JsonValue>() + std::mem::size_of::<String>();
+    key.saturating_mul(2)
+        .saturating_add(len.saturating_mul(2))
+        .saturating_add(nodes.saturating_mul(node).saturating_mul(2))
+}
+
 /// これから `extra` バイト書く前に上限と確保可否を検査する（fail-closed）。
 fn sk_check_limit(out: &mut Vec<u8>, extra: usize, limit: usize) -> Result<(), JsonColumnError> {
     if out.len().saturating_add(extra) > limit {

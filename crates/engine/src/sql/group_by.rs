@@ -31,9 +31,9 @@ use crate::sql::allowlist::{SqlSurfaceError, MAX_GROUP_BY_COLUMNS};
 use crate::sql::exec::{Cell, ColumnMeta, QueryResult, ResultRow};
 use crate::sql::expr_program::StackValue;
 use crate::sql::order_value::{
-    compare_f64, compare_key_refs, compare_nullable, compare_order_key, expr_value_to_key_ref,
-    expr_value_to_order_value, extract_order_value_ref, order_value_to_cell,
-    scalar_key_ref_to_owned, NullPlacement, OrderValue, ScalarKeyRef,
+    compare_f64, compare_key_refs, compare_nullable, compare_order_key,
+    expr_value_into_order_value, expr_value_to_key_ref, extract_order_value_ref,
+    order_value_to_cell, scalar_key_ref_to_owned, NullPlacement, OrderValue, ScalarKeyRef,
 };
 use crate::sql::parser::{
     BoundAggregate, BoundGroupBy, BoundOrderTarget, OrderKind, OrderTarget, ProjectionColumn,
@@ -125,6 +125,8 @@ struct ResultBudget {
     /// 結果行数上限の早期中断閾値 `offset + cap`（Issue #1797。`result_cap` が `Some` かつ
     /// HAVING なしのときだけ `Some`。HAVING はグループ確定後に評価するため早期確定できない）。
     max_result_groups: Option<usize>,
+    /// 共有バイト予算下か。集計状態を持ったまま作る出力セルの複製も予算へ数える。
+    charge_copies: bool,
 }
 
 impl ResultBudget {
@@ -164,6 +166,7 @@ impl ResultBudget {
             per_group_bytes,
             max_groups,
             max_result_groups,
+            charge_copies: false,
         })
     }
 
@@ -2506,7 +2509,10 @@ fn finish_groups(
     let mut rows = Vec::with_capacity(finished.len());
     let mut project_scratch: Vec<StackValue> = Vec::new();
     // 式列が返す BYTEA／配列セルの累計見積りバイト数（結果バイト予算への課金。Issue #1592）。
-    let mut computed_bytes: usize = 0;
+    let mut computed = ComputedBytes {
+        total: 0,
+        copies: budget.charge_copies,
+    };
     for (_, key, cells, _) in finished {
         // Issue #1952: 協調的中断の確認点（出力射影のグループごと）。
         crate::interrupt::check()?;
@@ -2516,7 +2522,7 @@ fn finish_groups(
             &key,
             &cells,
             &mut project_scratch,
-            &mut computed_bytes,
+            &mut computed,
             &|computed| {
                 budget.check(
                     total_group_count,
@@ -2538,6 +2544,13 @@ fn finish_groups(
     Ok(QueryResult { columns, rows })
 }
 
+/// [`project_row`] が出力行をまたいで累計する、式の結果と出力セルの見積りバイト数。
+struct ComputedBytes {
+    total: usize,
+    /// 集計セルの複製も数えるか（[`ResultBudget`] の `charge_copies`）。
+    copies: bool,
+}
+
 /// 確定済みグループ 1 件（`GROUP BY` なしは単一行）の出力セルを `bound.projection` の列順で
 /// 組み立てる（PROJECT 段の唯一の実装。[`finish_groups`]・`sql::aggregate` の単一行集計・
 /// [`GroupedRowAccumulator`] が共有する）。式列（[`ProjectionColumn::Expr`]。Issue #1541）は
@@ -2551,7 +2564,7 @@ fn project_row(
     key: &GroupKey,
     cells: &[Cell],
     scratch: &mut Vec<StackValue>,
-    computed_bytes: &mut usize,
+    computed: &mut ComputedBytes,
     charge: &dyn Fn(usize) -> Result<(), SqlSurfaceError>,
 ) -> Result<Vec<Cell>, SqlSurfaceError> {
     let group_keys: &[crate::sql::parser::BoundOrderKey] = bound
@@ -2630,10 +2643,18 @@ fn project_row(
                     ))
                 }
             },
-            ProjectionColumn::Aggregate { item_index, .. } => cells
-                .get(*item_index)
-                .cloned()
-                .ok_or_else(|| accumulator_bug("projection item_index out of bounds"))?,
+            ProjectionColumn::Aggregate { item_index, .. } => {
+                let cell = cells
+                    .get(*item_index)
+                    .ok_or_else(|| accumulator_bug("projection item_index out of bounds"))?;
+                if computed.copies {
+                    computed.total = computed
+                        .total
+                        .saturating_add(crate::sql::join::cell_payload_bytes(cell));
+                    charge(computed.total)?;
+                }
+                cell.clone()
+            }
             ProjectionColumn::Expr {
                 program, result_ty, ..
             } => {
@@ -2644,8 +2665,8 @@ fn project_row(
                 // 式が返したセルは型を問わず（TEXT・BYTEA・配列・JSON 等）、変換・複製の前に累計見積りを
                 // 呼び出し元の `charge`（`ResultBudget::check` へグループ数・キー・TEXT 集計状態と
                 // 同じプールで照会する）へ渡し、超過は `54000` で拒否する（Issue #1592。fail-closed）。
-                *computed_bytes = computed_bytes.saturating_add(value.estimated_cell_bytes());
-                charge(*computed_bytes)?;
+                computed.total = computed.total.saturating_add(value.estimated_cell_bytes());
+                charge(computed.total)?;
                 let cell = expr_value_to_cell(value, result_ty.as_ref())?;
                 cell
             }
@@ -2663,6 +2684,7 @@ pub(crate) fn project_ungrouped_row(
     cells: &[Cell],
     max_result_bytes: usize,
     text_state_bytes: usize,
+    charge_copies: bool,
 ) -> Result<Vec<Cell>, SqlSurfaceError> {
     if bound
         .projection
@@ -2673,14 +2695,17 @@ pub(crate) fn project_ungrouped_row(
     }
     let mut scratch: Vec<StackValue> = Vec::new();
     let budget = ResultBudget::new(bound, max_result_bytes, MAX_GROUPS)?;
-    let mut computed_bytes: usize = 0;
+    let mut computed = ComputedBytes {
+        total: 0,
+        copies: charge_copies,
+    };
     project_row(
         bound,
         schema,
         &GroupKey(Vec::new()),
         cells,
         &mut scratch,
-        &mut computed_bytes,
+        &mut computed,
         &|computed| {
             // 単一行は 1 グループ・キーなし。結果バイト予算は `ResultBudget` と同じ判定器で共有する。
             budget.check(
@@ -2758,6 +2783,8 @@ pub(crate) struct GroupedRowAccumulator<'a> {
     total_text_accumulator_bytes: usize,
     distinct_budget: crate::sql::distinct::DistinctBudget,
     scratch: Vec<StackValue>,
+    /// 文の共有バイト予算の内側で動かすか（[`Self::limit_to_shared_budget`]）。
+    shared: bool,
 }
 
 impl<'a> GroupedRowAccumulator<'a> {
@@ -2800,11 +2827,55 @@ impl<'a> GroupedRowAccumulator<'a> {
             total_text_accumulator_bytes: 0,
             distinct_budget: crate::sql::distinct::DistinctBudget::new(),
             scratch: Vec::new(),
+            shared: false,
         })
     }
 
+    /// 生成時の `max_result_bytes` を文の共有バイト予算の残量として扱う。`DISTINCT` の集合・
+    /// 確定時の組み立て・出力セルの複製も同じ残量で検査する（超過は `54000`）。
+    pub(crate) fn limit_to_shared_budget(&mut self) {
+        self.shared = true;
+        self.budget.charge_copies = true;
+    }
+
+    /// 保持中の集計状態の見積りバイト数。
+    fn held_bytes(&self) -> usize {
+        self.budget
+            .per_group_bytes
+            .saturating_mul(self.groups.len().max(1))
+            .saturating_add(self.total_key_bytes)
+            .saturating_add(self.total_text_accumulator_bytes)
+            .saturating_add(self.distinct_budget.bytes())
+    }
+
+    /// 残量から保持中の状態を引いた量（式の評価の上限に使う）。
+    pub(crate) fn room(&self) -> usize {
+        self.budget
+            .max_result_bytes
+            .saturating_sub(self.held_bytes())
+    }
+
+    /// 共有予算下で、保持中の量＋これから確保する `add` が残量に収まるかを調べる。
+    fn check_shared(&self, add: usize) -> Result<(), SqlSurfaceError> {
+        if self.shared && self.held_bytes().saturating_add(add) > self.budget.max_result_bytes {
+            return Err(SqlSurfaceError::payload_too_large(
+                RESULT_BUDGET_EXCEEDED_DETAIL,
+            ));
+        }
+        Ok(())
+    }
+
     /// 1 行（`scanned` は合成スキーマ長のセル由来スカラー。`WHERE` 通過済み）を集計へ反映する。
+    /// 状態の増分は行 1 件分まで作ってから検査する。
     pub(crate) fn observe(
+        &mut self,
+        scanned: &[Option<row_codec::ScalarRef<'_>>],
+    ) -> Result<(), SqlSurfaceError> {
+        self.observe_row(scanned)?;
+        self.check_shared(0)
+    }
+
+    fn observe_row(
         &mut self,
         scanned: &[Option<row_codec::ScalarRef<'_>>],
     ) -> Result<(), SqlSurfaceError> {
@@ -2910,6 +2981,23 @@ impl<'a> GroupedRowAccumulator<'a> {
     /// 集計を確定して結果を返す（`GROUP BY` ありは `HAVING`・`ORDER BY`・`OFFSET`／`LIMIT` を
     /// 適用済み。なしは 1 行）。
     pub(crate) fn finish(self) -> Result<QueryResult, SqlSurfaceError> {
+        // `array_agg`／`string_agg` は、蓄えた要素を持ったまま結果を組み立てる。
+        let collected: usize = self
+            .single
+            .iter()
+            .chain(self.groups.values())
+            .flatten()
+            .filter(|acc| matches!(acc, Accumulator::ArrayAgg(_) | Accumulator::StringAgg(_)))
+            .map(Accumulator::text_len)
+            .fold(0, usize::saturating_add);
+        self.check_shared(collected)?;
+        let shared = self.shared;
+        let _limit = shared.then(|| {
+            crate::sql::expr_program::LiveByteLimit::enter(Some(
+                self.room().saturating_sub(collected),
+            ))
+        });
+        let distinct_bytes = self.distinct_budget.bytes();
         let Self {
             bound,
             schema,
@@ -2942,7 +3030,12 @@ impl<'a> GroupedRowAccumulator<'a> {
                 schema,
                 &cells,
                 budget.max_result_bytes,
-                total_text_accumulator_bytes,
+                total_text_accumulator_bytes.saturating_add(if shared {
+                    distinct_bytes
+                } else {
+                    0
+                }),
+                shared,
             )?;
             return Ok(QueryResult {
                 columns,
@@ -2961,7 +3054,7 @@ impl<'a> GroupedRowAccumulator<'a> {
             schema,
             &budget,
             total_key_bytes,
-            total_text_accumulator_bytes,
+            total_text_accumulator_bytes.saturating_add(if shared { distinct_bytes } else { 0 }),
         )
     }
 }
@@ -3037,8 +3130,8 @@ fn eval_group_row_exprs(
         let value = program.eval(0, &[], &scalars, scratch)?;
         // 所有値化（TEXT の複製）の前に、式キーの保持分を結果予算へ課金する。
         charge.charge(&value)?;
-        order_values.push(expr_value_to_order_value(
-            &value,
+        order_values.push(expr_value_into_order_value(
+            value,
             *kind,
             // 集計文の式 `ORDER BY` は照合を運ばない（既定照合）。グループキー・集計結果が非バイト列順の
             // 照合を持つ場合の式への参照は、行ビューの列が照合を持つため式束縛が拒否する（Issue #2190）。
@@ -3647,9 +3740,10 @@ mod tests {
             mask: Vec::new(),
         }];
         let schema = schema_with_text_group_column();
-        let cells = project_ungrouped_row(&bound, &schema, &[], 1_000, 0).expect("within budget");
+        let cells =
+            project_ungrouped_row(&bound, &schema, &[], 1_000, 0, false).expect("within budget");
         assert!(matches!(cells.as_slice(), [Cell::Bytes(b)] if b.len() == 8));
-        let err = project_ungrouped_row(&bound, &schema, &[], 8, 0)
+        let err = project_ungrouped_row(&bound, &schema, &[], 8, 0, false)
             .expect_err("bytea result over the budget must be rejected");
         assert_eq!(err.wire_code(), "54000");
         // TEXT 集計状態など他の消費者と同じプールを使う: CAST 単独では上限内でも、
@@ -3658,8 +3752,8 @@ mod tests {
             .expect("budget")
             .per_group_bytes;
         let cap = per_row + 16; // 1 グループ分の固定分＋bytea セルの見積り（8 バイト＋固定 8 バイト）
-        project_ungrouped_row(&bound, &schema, &[], cap, 0).expect("fits the shared pool");
-        let err = project_ungrouped_row(&bound, &schema, &[], cap, 1)
+        project_ungrouped_row(&bound, &schema, &[], cap, 0, false).expect("fits the shared pool");
+        let err = project_ungrouped_row(&bound, &schema, &[], cap, 1, false)
             .expect_err("other pool consumers must count against the same budget");
         assert_eq!(err.wire_code(), "54000");
     }
@@ -3906,6 +4000,7 @@ mod tests {
             max_result_bytes: 1_000,
             per_group_bytes: 16,
             max_result_groups: None,
+            charge_copies: false,
         };
         let long = "x".repeat(400);
         let mut held = 0usize;

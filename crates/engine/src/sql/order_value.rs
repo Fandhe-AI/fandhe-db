@@ -674,6 +674,28 @@ pub(crate) fn expr_value_to_order_value(
     }
 }
 
+/// [`expr_value_to_order_value`] の値渡し版。所有している文字列はキーへ移し、原本と複製を
+/// 同時に持たない。共有バイト予算で実行する並べ替え（`sql::view_buffered`）と集計の
+/// `ORDER BY`（`sql::group_by`）が使う。
+pub(crate) fn expr_value_into_order_value(
+    value: crate::sql::udf_call::ExprValue<'_>,
+    kind: OrderKind,
+    collation: crate::collation::Collation,
+) -> Result<Option<OrderValue>, SqlSurfaceError> {
+    use crate::sql::udf_call::ExprValue;
+    match (value, kind) {
+        (ExprValue::Text(std::borrow::Cow::Owned(s)), OrderKind::Bytes) => {
+            let text = s.into_bytes();
+            Ok(Some(if collation.is_byte_order() {
+                OrderValue::Bytes(text)
+            } else {
+                OrderValue::Collated { collation, text }
+            }))
+        }
+        (value, kind) => expr_value_to_order_value(&value, kind, collation),
+    }
+}
+
 /// jsonb 式キーの評価結果から、並べ替え用のソートキー（[`crate::json::jsonb_sort_key`]）を
 /// 作る（Issue #1597・TABLE-25）。比較器は失敗しない関数のため、キーは抽出時（ここ）に
 /// 1 回だけ作り、格納値の破損・長さ超過はこの段で fail-closed に返す。`Null` は `None`
@@ -693,6 +715,24 @@ pub(crate) fn expr_value_to_jsonb_key(
 mod tests {
     use super::*;
     use crate::collation::Collation;
+
+    #[test]
+    fn owned_order_value_moves_the_string() {
+        use crate::sql::udf_call::ExprValue;
+        for collation in [Collation::C, Collation::UndIcu] {
+            let owned = "x".repeat(64);
+            let ptr = owned.as_ptr();
+            let value = ExprValue::Text(std::borrow::Cow::Owned(owned));
+            let key = expr_value_into_order_value(value, OrderKind::Bytes, collation)
+                .expect("key")
+                .expect("not null");
+            let bytes = match &key {
+                OrderValue::Bytes(b) | OrderValue::Collated { text: b, .. } => b,
+                other => panic!("unexpected key {other:?}"),
+            };
+            assert_eq!(bytes.as_ptr(), ptr);
+        }
+    }
 
     /// SQL-56: 既定の NULL 位置は ASC 末尾・DESC 先頭（PG 17 準拠）。
     #[test]
