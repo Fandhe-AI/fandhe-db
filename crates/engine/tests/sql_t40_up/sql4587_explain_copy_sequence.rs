@@ -820,19 +820,30 @@ fn current_schema_works_on_every_route_like_the_select() {
     s.set_copy_binary_support(|_| true);
     let mut failures = Vec::new();
     for body in SCHEMA_FN_BODIES {
-        let mut sqls: Vec<String> = ["", "EXPLAIN ANALYZE "]
+        // 静的な `EXPLAIN` を先頭に置き、明示 Tx の writer を取る前（`BEGIN` 時点）の経路も通す。
+        let mut sqls: Vec<String> = STATIC_FORMS
             .iter()
-            .chain(STATIC_FORMS.iter())
+            .chain(["", "EXPLAIN ANALYZE "].iter())
             .map(|p| format!("{} {body}", p.trim()).trim().to_string())
             .collect();
         sqls.push(format!("{body} FOR UPDATE"));
-        sqls.push(format!("EXPLAIN {body} "));
         for explicit in [false, true] {
             let mut txn = core.new_session_transaction();
             if explicit {
                 tx(&core, &mut s, &mut txn, "BEGIN").unwrap();
             }
             for sql in &sqls {
+                // 拡張クエリが使う入口（Parse した準備文の Describe）も、実行の前の時点で通す。
+                let prepared = core.parse_sql_prepared(sql).and_then(|p| {
+                    if explicit {
+                        core.describe_prepared_in_txn(&s, &txn, &p)
+                    } else {
+                        core.describe_prepared_in_session(&s, &p)
+                    }
+                });
+                if let Err(e) = prepared {
+                    failures.push(format!("prepared {explicit} {sql}: {}", e.wire_code()));
+                }
                 let got = if explicit {
                     tx(&core, &mut s, &mut txn, sql)
                 } else {
@@ -952,17 +963,41 @@ fn copy_preflight_rejection_with_current_schema_consumes_nothing() {
     auto(&core, &mut s, "CREATE TABLE h (v HALFVEC(2))").unwrap();
     auto(&core, &mut s, "INSERT INTO h (v) VALUES ('[1,2]')").unwrap();
     s.set_copy_binary_support(|_| false);
-    for sql in [
-        "COPY (SELECT current_schema(), nextval('sq') FROM t) TO STDOUT (FORMAT binary)",
-        "COPY (SELECT nextval('sq') + length(current_schema()) FROM t) TO STDOUT (FORMAT binary)",
-        "COPY (SELECT nextval('sq'), v FROM h WHERE current_schema() = 'public') TO STDOUT",
+    // 文言が `current_schema()` を含まない同じ形の拒否と一致することで、事前検査まで到達した拒否だと固定する。
+    for (sql, plain) in [
+        (
+            "SELECT current_schema(), nextval('sq') FROM t",
+            "SELECT a, nextval('sq') FROM t",
+        ),
+        (
+            "SELECT nextval('sq') + length(current_schema()) FROM t",
+            "SELECT nextval('sq') + 1 FROM t",
+        ),
+        (
+            "SELECT nextval('sq'), v FROM h WHERE current_schema() = 'public'",
+            "SELECT nextval('sq'), v FROM h",
+        ),
     ] {
-        let got = core.begin_copy(&ctx("alice"), &s, sql);
-        assert_eq!(got.err().map(|e| e.wire_code()), Some("0A000"), "{sql}");
+        let wrap = |body: &str| {
+            let format = if body.contains(" h") {
+                ""
+            } else {
+                " (FORMAT binary)"
+            };
+            format!("COPY ({body}) TO STDOUT{format}")
+        };
+        let rejected = |r: Result<CopyPlan, SqlSurfaceError>| {
+            let e = r.map(|_| ()).expect_err("must reject");
+            (e.wire_code(), e.to_string())
+        };
+        let want = rejected(core.begin_copy(&ctx("alice"), &s, &wrap(plain)));
+        assert_eq!(want.0, "0A000", "{plain}");
+        let got = rejected(core.begin_copy(&ctx("alice"), &s, &wrap(sql)));
+        assert_eq!(got, want, "{sql}");
         let mut txn = core.new_session_transaction();
         tx(&core, &mut s, &mut txn, "BEGIN").unwrap();
-        let got = core.begin_copy_in_txn(&ctx("alice"), &s, &mut txn, sql);
-        assert_eq!(got.err().map(|e| e.wire_code()), Some("0A000"), "{sql}");
+        let got = rejected(core.begin_copy_in_txn(&ctx("alice"), &s, &mut txn, &wrap(sql)));
+        assert_eq!(got, want, "{sql}");
         tx(&core, &mut s, &mut txn, "ROLLBACK").unwrap();
     }
     assert_eq!(consumed(&core, &mut s), 0);

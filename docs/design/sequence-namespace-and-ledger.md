@@ -732,6 +732,9 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 | READ ONLY の Tx の `COPY`・`EXPLAIN ANALYZE`（行あり） | `25006` | 0 |
 | READ ONLY の `EXPLAIN`、0 行の `COPY` | 成功 | 0 |
 | USAGE の無いロールの `COPY`・`EXPLAIN ANALYZE`（行あり／0 行） | `42501`／成功 | 0 |
+| `COPY (SELECT current_schema(), nextval('sq') FROM t) TO STDOUT` | (public,n)・(public,n+1)・(public,n+2) | 3 |
+| `COPY (SELECT nextval('sq') FROM t WHERE current_schema() = 'public') TO STDOUT` | 3 行 | 3 |
+| `COPY (SELECT nextval('sq') + length(current_schema()) AS n FROM t ORDER BY n) TO STDOUT` | 払い出し値 + 6 の昇順で 3 行 | 3 |
 
 ### 受理した形
 
