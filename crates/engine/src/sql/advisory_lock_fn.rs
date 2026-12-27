@@ -5,7 +5,6 @@
 //! - ロックの鍵のテナントは、認証済みの `PolicyContext` の値だけを使う。
 //! - エラー文言は固定で、キー・テナント・保持者を含めない。
 
-use std::num::IntErrorKind;
 use std::time::Duration;
 
 use crate::advisory_lock::{
@@ -13,6 +12,7 @@ use crate::advisory_lock::{
 };
 use crate::catalog::ColumnType;
 use crate::sql::allowlist::{SqlSurfaceError, ValidatedConstSelect};
+use crate::sql::cast_value::{parse_int4_text, parse_int8_text, IntTextError};
 use crate::sql::exec::{Cell, ColumnMeta, QueryResult, ResultRow};
 use crate::sql::mode::SessionState;
 use crate::sql::udf_call::Expr;
@@ -159,20 +159,17 @@ fn is_boolean_keyword(e: &Expr) -> bool {
     matches!(e, Expr::Ident(n) if n.eq_ignore_ascii_case("true") || n.eq_ignore_ascii_case("false"))
 }
 
-/// 型の決まらない文字列リテラルは、PostgreSQL と同じく引数の整数型として読む。
-fn parse_literal<T: std::str::FromStr<Err = std::num::ParseIntError>>(
-    text: &str,
-) -> Result<T, SqlSurfaceError> {
-    text.trim_matches(|c: char| c.is_ascii_whitespace())
-        .parse()
-        .map_err(|e: std::num::ParseIntError| match e.kind() {
-            IntErrorKind::PosOverflow | IntErrorKind::NegOverflow => {
-                SqlSurfaceError::numeric_out_of_range("advisory lock key is out of range")
-            }
-            _ => SqlSurfaceError::invalid_text_representation(
-                "invalid input syntax for an advisory lock key",
-            ),
-        })
+/// 型の決まらない文字列リテラルは、PostgreSQL と同じく引数の整数型の入力文法で読む。
+/// 失敗の文言は固定で、入力値を含めない。
+fn literal_error(e: IntTextError) -> SqlSurfaceError {
+    match e {
+        IntTextError::Range => {
+            SqlSurfaceError::numeric_out_of_range("advisory lock key is out of range")
+        }
+        IntTextError::Syntax => SqlSurfaceError::invalid_text_representation(
+            "invalid input syntax for an advisory lock key",
+        ),
+    }
 }
 
 fn eval_integer(
@@ -201,7 +198,7 @@ fn bigint_arg(session: &SessionState, expr: &Expr) -> Result<Option<i64>, SqlSur
     match expr {
         e if is_null(e) => Ok(None),
         e if is_boolean_keyword(e) => Err(type_mismatch()),
-        Expr::String(s) => parse_literal(s).map(Some),
+        Expr::String(s) => parse_int8_text(s).map(Some).map_err(literal_error),
         e => eval_integer(session, e, |col, _| {
             matches!(
                 col,
@@ -215,7 +212,7 @@ fn integer_arg(session: &SessionState, expr: &Expr) -> Result<Option<i32>, SqlSu
     match expr {
         e if is_null(e) => Ok(None),
         e if is_boolean_keyword(e) => Err(type_mismatch()),
-        Expr::String(s) => parse_literal(s).map(Some),
+        Expr::String(s) => parse_int4_text(s).map(Some).map_err(literal_error),
         e => eval_integer(session, e, |col, _| {
             matches!(col, Some(ColumnType::SmallInt | ColumnType::Integer))
         })?

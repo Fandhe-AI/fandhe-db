@@ -6,6 +6,9 @@ Q SELECT pg_advisory_lock(1, 2, 3)
 Q SELECT pg_advisory_lock(1, 5000000000)
 Q SELECT pg_advisory_lock(9223372036854775808)
 Q SELECT pg_advisory_lock('abc')
+Q SELECT pg_advisory_lock('1__000')
+Q SELECT pg_advisory_lock('0x8000000000000000')
+Q SELECT pg_advisory_lock(1, '0x80000000')
 Q SELECT pg_advisory_unlock_all(1)
 Q SELECT pg_try_advisory_lock(31), 1
 Q SELECT pg_try_advisory_lock(31) WHERE false

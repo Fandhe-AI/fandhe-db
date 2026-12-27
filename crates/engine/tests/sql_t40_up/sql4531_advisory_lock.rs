@@ -162,6 +162,42 @@ fn columns_values_and_key_spaces() {
 }
 
 #[test]
+fn literal_keys_follow_the_integer_input_syntax() {
+    let (core, _g) = new_core("sql4531-literal");
+    let mut a = Conn::new(&core, "alice");
+    let mut other = Conn::new(&core, "alice");
+    for (literal, value) in [
+        ("'0x1A'", "26"),
+        ("'-0o17'", "-15"),
+        ("'+0b101'", "5"),
+        ("'1_000'", "1000"),
+        ("'\x0b7\x0b'", "7"),
+        ("'0x7fff_ffff_ffff_ffff'", "9223372036854775807"),
+        ("'-0x8000000000000000'", "-9223372036854775808"),
+    ] {
+        a.lock(literal);
+        assert!(!other.try_lock(value), "{literal:?}");
+        assert!(a.unlock(value), "{literal:?}");
+    }
+    a.lock("'0x1A', '1_000'");
+    assert!(!other.try_lock("26, 1000"));
+    assert!(a.unlock("26, 1000"));
+
+    for (args, code) in [
+        ("'1__000'", "22P02"),
+        ("'_1'", "22P02"),
+        ("'0x'", "22P02"),
+        ("1, '1_'", "22P02"),
+        ("'0x8000000000000000'", "22003"),
+        ("'0x80000000', 1", "22003"),
+        ("1, '-2_147_483_649'", "22003"),
+    ] {
+        let sql = format!("SELECT pg_advisory_lock({args})");
+        assert_eq!(a.code(&sql), code, "{sql}");
+    }
+}
+
+#[test]
 fn null_arguments_return_null_without_touching_locks() {
     let (core, _g) = new_core("sql4531-null");
     let mut a = Conn::new(&core, "alice");
