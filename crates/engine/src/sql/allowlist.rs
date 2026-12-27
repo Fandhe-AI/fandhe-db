@@ -26716,7 +26716,8 @@ fn parse_join_syntax(
 
 /// `start` から始まる JOIN のキー 1 つ分のトークン（括弧の外の `,`・`)`・句の始まりまで）。
 /// 式の解析前の判定に使う。`OFFSET` 句は、直後が行数（数値・`(`）のときだけ終端にする
-/// （この並びは式にならないので、同じ綴りの列参照は切らない）。`FETCH` は字句段で `LIMIT` になる。
+/// （この並びは式にならないので、同じ綴りの列参照は切らない）。`FETCH` は構文解析の前の
+/// 正規化（`fetch_clause`）で `LIMIT` になる。
 fn join_key_tokens(tokens: &[Token], start: usize) -> &[Token] {
     let rest = tokens.get(start..).unwrap_or_default();
     let mut depth = 0usize;

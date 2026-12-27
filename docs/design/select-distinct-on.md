@@ -226,6 +226,7 @@ PostgreSQL は受理するが本実装が拒否する形。拒否は固定文言
 拒否ではないが PostgreSQL と結果が異なる形（いずれも #4586 の変更前からの挙動。受け皿 #4586）。
 
 - 単一表の `DISTINCT ON`／`ORDER BY` の整数の式キーは浮動小数で除算し、代表が異なる
+- キー全体が裸の `true`・`false`・`null` の 1 語のキーは列名として読む。同名の列があれば行を返し、無ければ `42703`（PostgreSQL は `42601`）
 - CTE の本文の中のキーの `coalesce("null", ...)`・`CASE ... THEN "null"` は、引用付きの列 `"null"` を `NULL` リテラルとして読む
 - 投影の式の `coalesce("null", ...)`・`CASE ... THEN "null"` は、引用付きの列 `"null"` を `NULL` リテラルとして読む（`DISTINCT ON`／`ORDER BY` のキー位置は列参照）。そのため同じ式を投影とキーに書くと、投影だけが `NULL` 扱いになる
 

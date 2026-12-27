@@ -3230,8 +3230,11 @@ fn quoted_null_in_cte_body_keys_is_still_read_as_null() {
 
 /// JOIN の `ORDER BY` 末尾のキーの判定は、後続の `OFFSET`・`FETCH`・`LIMIT`・向きの語に
 /// 左右されない。括弧つきの真偽・`NULL` の定数キーは単一表と同じ `42601`、
-/// 裸の 1 語は単一表の列キーと同じ応答、括弧で囲んだ引用付きの列は、括弧の無い単一表の列キーと同じ行を返す（単一表は括弧つきの
-/// `ORDER BY` キーを受理しない）。
+/// 裸の 1 語は単一表の列キーと同じ応答（列の経路。PostgreSQL は `42601`）、括弧で囲んだ
+/// 引用付きの列は、括弧の無い単一表の列キーと同じ行を返す（単一表は括弧つきの `ORDER BY` キーを
+/// 受理しない）。
+// tracked: #4586
+// intentional: docs/design/select-distinct-on.md
 #[test]
 fn join_order_key_judgement_ignores_trailing_clauses() {
     let (core, _g) = build_keyword_columns("sql25-don-ctx-jtail");
