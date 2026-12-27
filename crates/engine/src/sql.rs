@@ -72,6 +72,7 @@ pub mod allowlist;
 pub(crate) mod alter_using;
 pub(crate) mod arena_cache;
 pub(crate) mod array_agg;
+pub(crate) mod array_expand;
 mod array_expr;
 pub(crate) mod array_fn;
 mod array_ops;
