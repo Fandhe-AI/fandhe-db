@@ -9,6 +9,8 @@
 
 ### Changed
 
+- 選択リストの `unnest`・`generate_subscripts`、`FROM` の `LATERAL` を付けない `unnest` と複数引数の `unnest`、JOIN の選択リストの順位付け窓関数を受理した（Issue #4533・SQL-62・SQL-64 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P10 の実装（#4533）」）。
+  BREAKING CHANGE: 同じ名前のユーザー定義関数があるセッションでは、選択リストで列を引数にした `unnest`・`generate_subscripts` は `0A000` になる。JOIN の名前付きウィンドウは、`WINDOW` の定義に修飾した列を書ける。
 - テナントで名前空間を分けた `pg_advisory_lock`・`pg_try_advisory_lock`・`pg_advisory_unlock`・`pg_advisory_unlock_all` を追加した（Issue #4531。範囲と PG17 との差は [advisory-lock.md](docs/design/advisory-lock.md)）。`READ COMMITTED` の明示 Tx は、表を読む前（`READ ONLY` は読んだ後でも）なら、ロックを取得した時点の確定状態から読み直す。
   BREAKING CHANGE: アドバイザリロックの関数名 11 個は予約名になり、同名の関数は作れない（保存済みの同名の関数は読み込まない）。公開 enum `sql::allowlist::SqlSurfaceError` に `DeadlockDetected`・`AdvisoryLockNotAvailable`、`error_format::ErrorClass` に `DeadlockDetected` を追加した（網羅 `match` の下流は腕の追加が必要）。
 - `current_schema()`・`current_schemas()` を書き込み文の式（`UPDATE`・`DELETE`・`RETURNING`・`ON CONFLICT DO UPDATE`・結合 DML・`MERGE`・データ変更 CTE の副文）と行ロック句つき `SELECT` で受理した（Issue #4530・TABLE-27 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P6 の実装（#4530）」）。公開 API の変更はない。

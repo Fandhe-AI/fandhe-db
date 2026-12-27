@@ -125,6 +125,7 @@ mod wire_sql79_merge_parse;
 mod wire_sql79_merge_pg17_parity;
 mod wire_sql79_merge_returning;
 mod wire_sql79_merge_rules;
+mod wire_srf_call_forms;
 mod wire_statement_timeout_setting;
 mod wire_trigger_copy;
 mod wire_trigger_ddl;

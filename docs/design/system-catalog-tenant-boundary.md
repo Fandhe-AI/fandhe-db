@@ -201,7 +201,7 @@ Rails の `pg_get_partkeydef` の呼び出し条件の出典（いずれも `htt
 | P7 | `pg_advisory_lock`（ロックの名前空間は認証済みテナントとキーの組。同じテナントの別セッション間では競合し、別テナント間では同じキーでも競合しない）。テナントをまたいで直列化しないため、Prisma の `migrate deploy` の検証はテナント固有の SCHEMA に限る（§5 の I4 の (g)） | Prisma | #4531 で FROM の無い SELECT の単独の呼び出しに実装済み（下の「P7 の実装（#4531）」） |
 | P8 | `pg_is_in_recovery()` | libpq・pgx・Npgsql（条件付き） | #4529 で FROM の無い SELECT に実装済み |
 | P9 | `generate_series`（FROM 句の集合返却関数）・`array_upper` | pgjdbc（`TypeInfoCache`） | `generate_series` は既存の実装の範囲を確かめる。`array_upper` は無い |
-| P10 | `unnest`（`WITH ORDINALITY` を含む）・`generate_subscripts`・`row_number() OVER`（棚卸しの各行が使う呼び出し形） | SQLAlchemy（reflection）・Django（introspection）・pgjdbc（メタデータ API） | engine に実装があるが、棚卸しの呼び出し形（カタログの配列列を引数にする等）で通るかは確かめていない。実 SQL で確かめ、不足分を足す。§5 では I5 の前提。確かめる時期は §5 の「P 群と段の前後関係」に従う（U9 の決定により I5 の前） |
+| P10 | `unnest`（`WITH ORDINALITY` を含む）・`generate_subscripts`・`row_number() OVER`（棚卸しの各行が使う呼び出し形） | SQLAlchemy（reflection）・Django（introspection）・pgjdbc（メタデータ API） | #4533 で確かめ、不足していた形（`generate_subscripts`、選択リストの集合返却関数、`LATERAL` を付けない `FROM unnest`、複数引数、JOIN の上の順位付け窓関数）を足した。残る形と受け皿は下の「P10 の実装（#4533）」。§5 では I5 の前提 |
 
 #### P1 の実装（#4526）
 
@@ -249,9 +249,73 @@ Rails の `pg_get_partkeydef` の呼び出し条件の出典（いずれも `htt
   - 未実装は `format_type`・`pg_get_*`・`*_is_visible`・`obj_description`・`quote_ident`・`quote_literal`・`format`・
     `btrim`・`concat_ws`・`array_upper` などで、`42883` になる（#3346。`current_setting`・`version` は #4528 で実装）。型は
     `regclass`・`regprocedure`（#4387・#4388）、`regoperator`・`regdictionary`・`char`（#3562）。
-  - FROM 句の `pg_catalog.unnest`・`generate_series` は #4532・#4533。`OPERATOR(...)`・`COLLATE pg_catalog.default` は #4527 で実装済み（§3.4 の P2）。
+  - FROM 句の `pg_catalog.generate_series` は #4532。`pg_catalog.unnest` の修飾形は #4533。`OPERATOR(...)`・`COLLATE pg_catalog.default` は #4527 で実装済み（§3.4 の P2）。
   - SQLAlchemy の `base.py` が修飾して呼ぶ SQL の文字列には、版数の取得 `select pg_catalog.version()` がある
     （#4528 で原文を再確認）。reflection のクエリは Python の式で組み立てるため、送る形は未検証。
+
+#### P10 の実装（#4533）
+
+§3.2 の棚卸しの呼び出し形を、カタログ relation を同じ型の列を持つ利用者の表へ置き換えた SQL で確かめた（2026-12-27。
+カタログの提供は本節の範囲外）。出典は SQLAlchemy `base.py`（4b13b4a の `_constraint_query`・`_index_query`）、
+Django `introspection.py`（6cff020）、pgjdbc `PgDatabaseMetaData.java`（REL42.7.8 の索引情報）。
+
+| 形 | 出典 | 置き換えた SQL | 従来の応答 | 現在 |
+| -- | ---- | -------------- | ---------- | ---- |
+| A1 | SQLAlchemy 制約 | `SELECT unnest(arr) AS v, generate_subscripts(arr, 1) AS o FROM s` を派生表にする | 42601 | 選択リストの形は受理。派生表の本文は 42601（#4533） |
+| A2 | SQLAlchemy 索引 | 上と同じく派生表の本文で 2 関数を展開し、外側で結合する | 42601 | 同上 |
+| B | Django の索引の内省（`get_constraints`） | `FROM s, unnest(s.arr, s.tags) WITH ORDINALITY k(key, option, arridx)` | 42601 | 受理 |
+| C | pgjdbc 索引情報 | `row_number() OVER (PARTITION BY ... ORDER BY ...)` を JOIN の上で使う | 42601 | 受理。JOIN を本文に持つ派生表で包む形は 42601（#4533） |
+| D | Django の制約の内省（相関の `ARRAY`） | `array(SELECT ... FROM unnest(s.arr) WITH ORDINALITY ... ORDER BY ...)` | 0A000 | 変わらない（#4533） |
+
+受理する形は次のとおり。
+
+- `FROM` の後続位置の `unnest(<列>[, ...])`（`LATERAL` の有無を問わず、カンマ・`INNER`・`CROSS`・`LEFT`）。引数は先行する
+  1 つの relation の配列列に限る。複数引数は短い側を NULL で補う
+- 選択リストの `unnest(<列>)`・`generate_subscripts(<列>, <整数定数か NULL>)`（単一表の走査と JOIN。`WHERE`・`ORDER BY`・
+  `LIMIT`・`OFFSET` を併用できる）。展開は `WHERE` の後で行い、行数は結果行の上限、大きさは arena の上限で先に検査する
+- JOIN の選択リストの `row_number()`・`rank()`・`dense_rank()` `OVER (PARTITION BY <列> ORDER BY <列>)`
+
+並べ替え・窓のキーにできる型は素の走査と同じで、拒否の SQLSTATE と文言も利用者の列名で素の走査と同じにする
+（本文の列を受ける内部名は応答に出さない）。`WHERE` の `$n` は拡張クエリの `Describe(Statement)` でも素の走査と同じに扱う。
+
+選択リストの別名は `AS` を要る。同じ列参照を 2 回選んだ出力名は `ORDER BY` で曖昧にしない。
+
+PostgreSQL 17.11（`scripts/pg17_compare/srf_call_forms/`）との差は次のとおり。下表の形は拒否し、結果が食い違う形は無い。
+
+| 形 | PostgreSQL | 本実装 |
+| -- | ---------- | ------ |
+| 派生表の本文の集合返却関数 | 受理 | 42601 |
+| 式の中の関数・`*` との併用・`DISTINCT`・`GROUP BY`・定数配列の引数 | 受理 | 42883・42601・22000 |
+| `pg_catalog.unnest(<列>)`（選択リスト） | 受理 | 42883 |
+| `ARRAY(SELECT ...)` の中の外側参照の `unnest` | 受理 | 0A000 |
+| 別々の relation の列を引数にする複数引数 | 受理 | 0A000 |
+| 既定の列名が重なる複数引数 | 受理 | 0A000 |
+| 選択リストの集合返却関数と `FROM` の `unnest` の併用 | 受理 | 42601 |
+| `LIMIT` を持つビューに対する選択リストの集合返却関数 | 受理 | 42601 |
+| `WHERE` にサブクエリを持つ選択リストの集合返却関数 | 受理 | 42883 |
+| JOIN の順位付け窓関数と `*` の併用 | 受理 | 42601 |
+| JOIN の窓の定義の、列と向き指定以外（フレーム句・式・`COLLATE`） | 受理 | 42601 |
+| 配列・`bytea`・`bit` の列（展開した `bytea` 要素を含む）を選択リストの集合返却関数の `ORDER BY` キーにする（素の走査と同じ制約） | 受理 | 22000 |
+| ENUM・`interval`・`character(n)`・`bit`・配列・`bytea`・`jsonb` の列を JOIN の窓のキーにする（素の走査の窓と同じ制約） | 受理 | 22000 |
+| 窓つきの文の `ORDER BY <jsonb の列>`（素の走査の窓と同じ制約） | 受理 | 42601 |
+| `json` の列を並べ替え・窓のキーにする（素の走査と同じ） | 42883 | 22000 |
+| `WHERE` の中の `unnest` | 0A000 | 42883 |
+| `FROM` で後ろの relation の列を参照 | 42P01 | 0A000 |
+| JOIN の `ON`・`WHERE` の数値リテラルとの比較（本 Issue 以前からの JOIN の制約） | 受理 | 42601 |
+| 窓の別名・序数での `ORDER BY`（JOIN の上） | 受理 | 42601 |
+| 集合返却関数と同じ名前のユーザー定義関数があるセッションの選択リスト | 組み込みを選ぶ | 0A000 |
+| 列単位の `SELECT` だけを持つロール | 受理 | 42501（表の `SELECT` を要る） |
+| `AS` の無い選択リストの別名・後置の `isnull`／`notnull`（通常の走査と同じ） | 受理 | 42601 |
+| JOIN の参照されないウィンドウ定義に修飾した列を書く | 列があれば受理、relation が無ければ 42P01 | 42601 |
+| 非バイト列順の照合（ICU）の列を持つ表を読む、`ORDER BY` つきの選択リストの集合返却関数（キーがその列でなくても） | 受理 | 0A000 |
+| 同じ表を読む JOIN の順位付け窓関数、同じ表の配列列を引数にする `FROM` の `unnest` | 受理 | 0A000 |
+| 同じ列を違う書き方で 2 回選んで `ORDER BY`（`id, s.id`）・同じ関数を同じ別名で 2 回選んで `ORDER BY` | 受理 | 42702 |
+
+展開した `jsonb` 要素の値と順序は一致し、文字列表現の空白だけが異なる（本 Issue 以前からの出力形の差）。
+
+定義の文脈（ビュー・matview の本文）・`EXPLAIN`・`INSERT ... SELECT` の選択リストの集合返却関数は未対応。
+本節で拒否する形の受け皿は #4533（open のまま残す）。
+他の集合返却関数・`ROWS FROM` は #3160、`_pg_expandarray`・`int2vector` は #3345・#3346。
 
 #### P4 の実装（#4528）
 

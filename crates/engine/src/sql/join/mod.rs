@@ -1175,6 +1175,7 @@ fn plan_cte_side_scan(
         limit_implicit: false,
         offset: 0,
         distinct_on: None,
+        expand: None,
     };
     crate::sql::view_buffered::plan_rows_layer(columns, scan.table_name(), &layer, udfs)
 }

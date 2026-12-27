@@ -1,0 +1,20 @@
+# 複数引数の unnest（Django の索引内省の形。Issue #4533）。
+Q CREATE TABLE s (id int PRIMARY KEY, name text, arr int[], tags text[], m int[])
+Q INSERT INTO s VALUES (1, 'a', '{10,20,30}', '{x,y}', '{{1,2},{3,4}}')
+Q INSERT INTO s VALUES (2, 'b', '{}', '{z}', NULL)
+Q INSERT INTO s VALUES (3, 'c', NULL, NULL, '{{7},{8}}')
+Q INSERT INTO s VALUES (4, 'd', '{7,NULL,9}', '{NULL,"q r"}', '{9}')
+Q CREATE TABLE g (gid int PRIMARY KEY, id int, label text)
+Q INSERT INTO g VALUES (1, 1, 'one'), (2, 1, 'uno'), (3, 4, 'four'), (4, 2, 'two')
+Q SELECT s.id, k.key, k.option, k.arridx FROM s, unnest(s.arr, s.tags) WITH ORDINALITY k(key, option, arridx) ORDER BY s.id, k.arridx
+Q SELECT s.id, k.a, k.b FROM s, LATERAL unnest(s.arr, s.tags) AS k(a, b) ORDER BY s.id, k.a, k.b
+Q SELECT s.id, k.a, k.b, k.c FROM s, unnest(s.tags, s.arr, s.m) AS k(a, b, c) ORDER BY s.id, k.a, k.b, k.c
+Q SELECT s.id, k.a, k.b, k.n FROM s LEFT JOIN unnest(s.arr, s.tags) WITH ORDINALITY AS k(a, b, n) ON true ORDER BY s.id, k.n
+Q SELECT * FROM s, unnest(s.arr, s.tags) WITH ORDINALITY ORDER BY id, ordinality
+Q SELECT * FROM s, unnest(s.arr, s.tags) AS k(a) ORDER BY id, a, unnest
+Q SELECT s.id, k.a FROM s, unnest(s.arr, s.tags) AS k(a, b, c)
+Q SELECT s.id, k.a FROM s, unnest(s.arr, s.name) AS k(a, b)
+Q SELECT s.id, k.a FROM s, unnest(s.arr, s.nope) AS k(a, b)
+Q SELECT g.label, k.a, k.b FROM s, g, unnest(s.arr, g.label) AS k(a, b)
+# EXPLAIN は計画の文面が元から違うため、タグと SQLSTATE だけを照合する。
+Q! EXPLAIN SELECT s.id, k.a FROM s, LATERAL unnest(s.arr, s.tags) AS k(a, b)

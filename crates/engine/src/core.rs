@@ -16586,6 +16586,12 @@ impl EngineCore {
                             crate::sql::allowlist::BufferedOrigin::GroupedWindow,
                             Statement::Aggregate(_)
                         ) | (
+                            crate::sql::allowlist::BufferedOrigin::SelectSrf,
+                            Statement::Scan(_) | Statement::Join(_)
+                        ) | (
+                            crate::sql::allowlist::BufferedOrigin::JoinWindow,
+                            Statement::Join(_)
+                        ) | (
                             crate::sql::allowlist::BufferedOrigin::MaterializedCte,
                             Statement::Scan(_)
                                 | Statement::Aggregate(_)
@@ -17130,13 +17136,16 @@ impl EngineCore {
                     }
                 }
                 let body_parsed = ParsedSql::Statement((*validated.body).clone());
-                // 本文は永続化済みで `$n` を含まないため、外側の `$n` 置換に
-                // 位置対応するダミーフラグは渡さない（本文の ENUM 検証を省略しない）。
+                // ビュー定義・CTE などの本文は利用者の `$n` を含まない（または序数が外側の文とずれる）ため、
+                // 外側の `$n` 置換に位置対応するダミーフラグは渡さない（本文の実リテラルの検証を省略しない）。
+                // `SelectSrf` だけは本文が利用者の `FROM`〜`WHERE` をそのまま持つので、下で外側のフラグを渡す。
                 // Issue #3695: write txn から読む束縛では、窓関数の内側の集計文（`GroupedWindow`）も同じ write txn で
                 // 束縛する（同じ Tx で作った表・追加した列を見る）。matview の葉（`View`）は本文を導出しない。
                 let body_writer = match validated.origin {
                     crate::sql::allowlist::BufferedOrigin::GroupedWindow
-                    | crate::sql::allowlist::BufferedOrigin::MaterializedCte => writer,
+                    | crate::sql::allowlist::BufferedOrigin::MaterializedCte
+                    | crate::sql::allowlist::BufferedOrigin::SelectSrf
+                    | crate::sql::allowlist::BufferedOrigin::JoinWindow => writer,
                     // Issue #3769: 評価後射影形ビューの本文も共有 write txn で束縛する（matview の葉は導出しない）。
                     crate::sql::allowlist::BufferedOrigin::View
                         if !matches!(validated.body.as_ref(), Statement::MaterializedView(_)) =>
@@ -17149,14 +17158,21 @@ impl EngineCore {
                     session,
                     &body_parsed,
                     skip_vector_literal_validation,
-                    &[],
+                    // 選択リストの集合返却関数（Issue #4533）: 本文の `WHERE` は利用者の文そのもので、
+                    // 等価述語の序数が外側の文と一致する。渡さないと `$n` のダミー値が型の入力検査に落ちる。
+                    match validated.origin {
+                        crate::sql::allowlist::BufferedOrigin::SelectSrf => dummy_equality_flags,
+                        _ => &[],
+                    },
                     // 本文の `LIMIT` は外側の設定値と連動させず独立した既定値で検証する
                     // （result-limits-cli.md の「内側 LIMIT は連動しない」）。具体化 CTE
                     // （Issue #1860）は実行側と同じく呼び出し段の `limits` を渡す。
                     &match validated.origin {
                         crate::sql::allowlist::BufferedOrigin::MaterializedCte
                         | crate::sql::allowlist::BufferedOrigin::GroupedWindow
-                        | crate::sql::allowlist::BufferedOrigin::FunctionScan => *limits,
+                        | crate::sql::allowlist::BufferedOrigin::FunctionScan
+                        | crate::sql::allowlist::BufferedOrigin::SelectSrf
+                        | crate::sql::allowlist::BufferedOrigin::JoinWindow => *limits,
                         crate::sql::allowlist::BufferedOrigin::View => {
                             crate::result_limits::ResultLimits::default()
                         }
@@ -18426,7 +18442,9 @@ impl EngineCore {
                 let body_limits = match validated.origin {
                     crate::sql::allowlist::BufferedOrigin::MaterializedCte
                     | crate::sql::allowlist::BufferedOrigin::GroupedWindow
-                    | crate::sql::allowlist::BufferedOrigin::FunctionScan => limits,
+                    | crate::sql::allowlist::BufferedOrigin::FunctionScan
+                    | crate::sql::allowlist::BufferedOrigin::SelectSrf
+                    | crate::sql::allowlist::BufferedOrigin::JoinWindow => limits,
                     crate::sql::allowlist::BufferedOrigin::View => {
                         crate::result_limits::ResultLimits::default()
                     }
@@ -18576,6 +18594,19 @@ impl EngineCore {
         // `plan_outer` で束縛する）。
         let plan =
             crate::sql::view_buffered::plan_outer(&result.columns, validated, session.udfs())?;
+        // 選択リストの集合返却関数は、外側の処理（並べ替え・切り出し）の前に展開する。
+        let result = match &validated.outer {
+            crate::sql::allowlist::BufferedOuter::Rows(r) => match &r.expand {
+                Some(spec) => crate::sql::array_expand::expand_rows(
+                    result,
+                    spec,
+                    limits.max_result_rows(),
+                    crate::arena::MAX_ARENA_TOTAL_BYTES,
+                )?,
+                None => result,
+            },
+            crate::sql::allowlist::BufferedOuter::Aggregate(_) => result,
+        };
         let processed =
             crate::sql::view_buffered::apply_outer(result, &plan, self.group_by_limits)?;
         // Issue #1796・SQL-34: 外側の `LIMIT` 省略・`LIMIT ALL` は後処理後の

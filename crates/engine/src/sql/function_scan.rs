@@ -86,7 +86,7 @@ fn find_top_level_from(tokens: &[Token]) -> Option<usize> {
 
 /// 深さ 0 の `a, b, c` を分割する（引数リストの内側。空なら 0 個）。個数は確保の前に
 /// `MAX_UDF_PARAMS` で検査し、超過は `54000`。
-fn split_args(inner: &[Token]) -> Result<Vec<Vec<Token>>, SqlSurfaceError> {
+pub(crate) fn split_args(inner: &[Token]) -> Result<Vec<Vec<Token>>, SqlSurfaceError> {
     if inner.is_empty() {
         return Ok(Vec::new());
     }
