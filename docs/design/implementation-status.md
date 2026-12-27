@@ -4764,7 +4764,7 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 ## Issue #4533: 棚卸しの呼び出し形（SQL-62・SQL-64・RLS-10 ポインタ）
 
 - 依存の追加・更新・`unsafe`・CI 構成の変更なし。
-- 変更: engine の `sql/{array_expand,derived_table,view_buffered}.rs`・`sql/allowlist/{select_srf,join_window}.rs`・`sql/join/lateral_unnest.rs`・`core.rs`。
+- 変更: engine の `sql/{array_expand,derived_table,view_buffered,parser}.rs`・`sql/allowlist/{select_srf,join_window}.rs`・`sql/join/lateral_unnest.rs`・`core.rs`。
 - **挙動の変更**: 従来の `42601`・`42883`・`0A000` の一部が結果を返す。
 - テスト: `sql_t40_up/sql4533_srf_call_forms.rs`・`wire_sql/wire_srf_call_forms.rs`。PG17 照合: `scripts/pg17_compare/srf_call_forms/`。
 - 記録先: `system-catalog-tenant-boundary.md`「P10 の実装（#4533）」。

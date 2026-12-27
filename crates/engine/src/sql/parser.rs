@@ -10449,6 +10449,29 @@ fn bind_scalar_order_by(
     Ok(bound)
 }
 
+/// 型 `ty` の列 `name` を並べ替えキーにできるかを、素の走査と同じ束縛で確かめる。本文の列を内部名で
+/// 受ける層（`sql::view_buffered`）が、利用者の列名で同じエラーを返すために呼ぶ（Issue #4533）。
+/// 照合は結果列が運ばないため見ない（非バイト列順の照合は呼び出し元が別に拒否する）。
+pub(crate) fn check_order_key_type(name: &str, ty: &ColumnType) -> Result<(), SqlSurfaceError> {
+    // 裸の `jsonb` キーは列比較器ではなく式キーで並べ替えられる（`bind_scan_order_keys`）。
+    if matches!(ty, ColumnType::Jsonb) {
+        return Ok(());
+    }
+    bind_order_column_at(&single_column_schema(name, ty), 0, false).map(|_| ())
+}
+
+/// [`check_order_key_type`] の窓関数の `PARTITION BY`／`ORDER BY` 版。
+pub(crate) fn check_window_key_type(name: &str, ty: &ColumnType) -> Result<(), SqlSurfaceError> {
+    resolve_window_key(name, &single_column_schema(name, ty)).map(|_| ())
+}
+
+fn single_column_schema(name: &str, ty: &ColumnType) -> TableSchema {
+    TableSchema::new(
+        String::new(),
+        vec![crate::catalog::ColumnDef::new(name, ty.clone(), true)],
+    )
+}
+
 /// スキーマの列 `index` を並べ替えキーへ束縛する（名前解決後の共通部。[`bind_scalar_order_by`] と
 /// 序数キー〔SQL-56 (2)・Issue #1792〕が共有する）。並べ替え不能な型は `22000`。
 fn bind_order_column_at(

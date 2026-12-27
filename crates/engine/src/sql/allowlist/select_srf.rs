@@ -294,7 +294,18 @@ pub(super) fn body_and_outer(
     let ParsedSelect::Scan(shape) = parse_select_shape(&outer, None, false, limits)? else {
         return Ok(None);
     };
-    Ok(Some((body, buffered_scan_outer(shape)?)))
+    let mut outer = buffered_scan_outer(shape)?;
+    // 列キーだけの並べ替え（`order_by`）は、層の比較器が `time`・`timestamptz`・`interval`・
+    // `character(n)` を持たない。束縛済みキーの経路へ寄せて、素の走査と同じ型を並べ替える。
+    if let BufferedOuter::Rows(rows) = &mut outer {
+        let columns = std::mem::take(&mut rows.order_by);
+        rows.order_keys.extend(
+            columns
+                .into_iter()
+                .map(|key| ScanOrderKey::Column { key, nulls: None }),
+        );
+    }
+    Ok(Some((body, outer)))
 }
 
 /// 文が対象の形なら [`Statement::BufferedView`]（`origin = SelectSrf`）を組む。対象外は `Ok(None)`。
@@ -323,6 +334,7 @@ pub(super) fn try_build(
     // 本文の列（項目ごとの列参照）と、展開指定・外側の射影。
     let mut body_columns: Vec<Vec<Token>> = Vec::with_capacity(items.len());
     let mut srfs = Vec::new();
+    let mut item_names = Vec::new();
     let mut outer_names = Vec::with_capacity(items.len());
     let mut output_names = Vec::with_capacity(items.len());
     let mut public_names: Vec<&str> = Vec::with_capacity(items.len());
@@ -346,6 +358,7 @@ pub(super) fn try_build(
                 outer_names.push(SrfExpand::value_name(srfs.len()));
                 srfs.push((*kind, index));
                 let name = alias.unwrap_or(kind.function_name());
+                item_names.push(name.to_string());
                 output_names.push(Some(name.to_string()));
                 public_names.push(name);
                 sources.push(None);
@@ -382,6 +395,7 @@ pub(super) fn try_build(
                 .map(|i| format!("{COL_PREFIX}{i}"))
                 .collect(),
             items: srfs,
+            item_names,
             output_names,
         }));
     }

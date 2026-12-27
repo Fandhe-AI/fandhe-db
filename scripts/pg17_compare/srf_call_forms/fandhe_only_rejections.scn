@@ -30,3 +30,16 @@ Q INSERT INTO c VALUES (1, 'b', '{1}', '{b}')
 Q SELECT id, unnest(arr) FROM c ORDER BY id
 Q SELECT c.id, row_number() OVER (ORDER BY g.gid) FROM c JOIN g ON c.id = g.id
 Q SELECT k.a FROM c, unnest(c.tags) AS k(a)
+# 選択リストの形と組み合わせられない形。
+Q SELECT unnest(s.arr), u.v FROM s, unnest(s.tags) AS u(v)
+Q CREATE VIEW lv AS SELECT id, arr FROM s ORDER BY id LIMIT 2
+Q SELECT unnest(arr) FROM lv
+Q SELECT unnest(arr) FROM s WHERE id IN (SELECT id FROM g)
+Q SELECT *, row_number() OVER (ORDER BY g.gid) FROM s JOIN g ON s.id = g.id
+# 並べ替え・窓のキーにできない型。
+Q SELECT id, unnest(arr) FROM s ORDER BY arr
+Q SELECT s.id, row_number() OVER (ORDER BY s.arr) FROM s JOIN g ON s.id = g.id
+Q SELECT s.id, row_number() OVER (PARTITION BY s.arr) FROM s JOIN g ON s.id = g.id
+Q CREATE TABLE b (id int PRIMARY KEY, arr int[], raw bytea)
+Q INSERT INTO b VALUES (1, '{1}', '\x01')
+Q SELECT id, unnest(arr) FROM b ORDER BY raw

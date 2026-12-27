@@ -17081,8 +17081,9 @@ impl EngineCore {
                     }
                 }
                 let body_parsed = ParsedSql::Statement((*validated.body).clone());
-                // 本文は永続化済みで `$n` を含まないため、外側の `$n` 置換に
-                // 位置対応するダミーフラグは渡さない（本文の ENUM 検証を省略しない）。
+                // ビュー定義・CTE などの本文は利用者の `$n` を含まない（または序数が外側の文とずれる）ため、
+                // 外側の `$n` 置換に位置対応するダミーフラグは渡さない（本文の実リテラルの検証を省略しない）。
+                // `SelectSrf` だけは本文が利用者の `FROM`〜`WHERE` をそのまま持つので、下で外側のフラグを渡す。
                 // Issue #3695: write txn から読む束縛では、窓関数の内側の集計文（`GroupedWindow`）も同じ write txn で
                 // 束縛する（同じ Tx で作った表・追加した列を見る）。matview の葉（`View`）は本文を導出しない。
                 let body_writer = match validated.origin {
@@ -17102,7 +17103,12 @@ impl EngineCore {
                     session,
                     &body_parsed,
                     skip_vector_literal_validation,
-                    &[],
+                    // 選択リストの集合返却関数（Issue #4533）: 本文の `WHERE` は利用者の文そのもので、
+                    // 等価述語の序数が外側の文と一致する。渡さないと `$n` のダミー値が型の入力検査に落ちる。
+                    match validated.origin {
+                        crate::sql::allowlist::BufferedOrigin::SelectSrf => dummy_equality_flags,
+                        _ => &[],
+                    },
                     // 本文の `LIMIT` は外側の設定値と連動させず独立した既定値で検証する
                     // （result-limits-cli.md の「内側 LIMIT は連動しない」）。具体化 CTE
                     // （Issue #1860）は実行側と同じく呼び出し段の `limits` を渡す。

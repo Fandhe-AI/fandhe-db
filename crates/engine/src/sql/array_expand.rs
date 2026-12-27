@@ -115,6 +115,8 @@ pub(crate) struct SrfExpand {
     pub(crate) input_names: Vec<String>,
     /// `(関数, 引数の本文列の位置)`。出力は本文の列の後ろへこの順で足す。
     pub(crate) items: Vec<(SrfKind, usize)>,
+    /// `items` と同じ順の出力列の公開名（別名か関数名。エラー文はこの名前を使う）。
+    pub(crate) item_names: Vec<String>,
     /// 外側の出力列ごとの公開名の上書き（`None` は本文の列名のまま）。
     pub(crate) output_names: Vec<Option<String>>,
 }
@@ -280,6 +282,7 @@ mod tests {
         let spec = SrfExpand {
             input_names: vec!["a".to_string(), "b".to_string()],
             items: vec![(SrfKind::Elements, 1)],
+            item_names: vec!["unnest".to_string()],
             output_names: vec![None, None],
         };
         let input = || QueryResult {

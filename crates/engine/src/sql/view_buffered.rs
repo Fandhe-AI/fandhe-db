@@ -271,6 +271,9 @@ pub(crate) fn plan_outer(
     view: &ValidatedBufferedView,
     udfs: &UdfRegistry,
 ) -> Result<OuterPlan, SqlSurfaceError> {
+    if let BufferedOuter::Rows(rows) = &view.outer {
+        check_internal_sort_keys(body_columns, view, rows, udfs)?;
+    }
     let mut plan = plan_outer_parts(
         body_columns,
         &view.view_name,
@@ -593,6 +596,65 @@ fn plan_rows(
             distinct_on: rows.distinct_on,
         })),
     })
+}
+
+/// 本文の列を内部名で受ける層（`SelectSrf`・`JoinWindow`）の並べ替え・窓のキーを、束縛の前に型で
+/// 確かめる。束縛器へ任せると内部名がエラー文に出て、`VECTOR`・配列は「列が無い」になるため、
+/// 利用者の列名で素の走査と同じエラーを返す。判定は型だけで、行には依存しない（Issue #4533）。
+fn check_internal_sort_keys(
+    body_columns: &[ColumnMeta],
+    view: &ValidatedBufferedView,
+    rows: &BufferedRows,
+    udfs: &UdfRegistry,
+) -> Result<(), SqlSurfaceError> {
+    use super::allowlist::BufferedOrigin;
+    let (input_names, planned) = match &rows.expand {
+        Some(spec) => (
+            &spec.input_names,
+            Some((spec, srf_input_columns(body_columns, spec, udfs)?)),
+        ),
+        None if view.origin == BufferedOrigin::JoinWindow => (&view.column_aliases, None),
+        None => return Ok(()),
+    };
+    // 内部名から、利用者に見える名前と型を引く（該当しない名前は束縛段の判定に任せる）。
+    let resolve = |internal: &str| -> Option<(&str, &ColumnType)> {
+        if let Some(i) = input_names.iter().position(|n| n == internal) {
+            let meta = body_columns.get(i)?;
+            return Some((column_name(meta), meta_type(meta)?));
+        }
+        let (spec, columns) = planned.as_ref()?;
+        let k = (0..spec.items.len()).find(|&k| SrfExpand::value_name(k) == internal)?;
+        let meta = columns.get(body_columns.len().checked_add(k)?)?;
+        Some((spec.item_names.get(k)?.as_str(), meta_type(meta)?))
+    };
+    for item in &rows.window_items {
+        let keys = item.partition_by.iter();
+        for key in keys.chain(item.order_by.iter().map(|k| &k.column)) {
+            if let Some((name, ty)) = resolve(key) {
+                super::parser::check_window_key_type(name, ty)?;
+            }
+        }
+    }
+    let order_keys = rows.order_keys.iter().filter_map(|k| match k {
+        ScanOrderKey::Column { key, .. } => Some(&key.column),
+        ScanOrderKey::Expr { .. } | ScanOrderKey::Ordinal { .. } => None,
+    });
+    for key in order_keys.chain(rows.order_by.iter().map(|k| &k.column)) {
+        if let Some((name, ty)) = resolve(key) {
+            super::parser::check_order_key_type(name, ty)?;
+        }
+    }
+    Ok(())
+}
+
+/// 結果列の型（型を持たない列は `None`）。
+fn meta_type(meta: &ColumnMeta) -> Option<&ColumnType> {
+    match meta {
+        ColumnMeta::Id | ColumnMeta::AliasedId { .. } => Some(&crate::sql::exec::ALIASED_ID_TYPE),
+        ColumnMeta::Scalar { ty, .. } => Some(ty),
+        ColumnMeta::Computed { ty, .. } => ty.as_ref(),
+        ColumnMeta::Record { .. } => None,
+    }
 }
 
 /// 展開指定を持つ外側が束縛する列（本文の列の内部名＋展開で足す列）。セッションに同名の関数がある場合は

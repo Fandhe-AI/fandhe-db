@@ -35,3 +35,13 @@ Q SELECT id, id, unnest(arr) FROM s ORDER BY id
 Q SELECT s.id, s.id, row_number() OVER (ORDER BY g.gid) AS n FROM s JOIN g ON s.id = g.id ORDER BY id
 Q SELECT id AS x, name AS x, unnest(arr) FROM s ORDER BY x
 Q SELECT arr AS unnest, unnest(arr) FROM s ORDER BY unnest
+# 並べ替えキーの型（素の走査が並べ替える型は展開の形でも並べ替える）。
+Q CREATE TABLE k (id int PRIMARY KEY, ta int[], tm time, iv interval, bp char(3), jb jsonb, tz timestamptz)
+Q INSERT INTO k VALUES (1, '{5,6}', '03:00:00', '1 day', 'b', '{"a":2}', '2026-01-02 00:00:00+00')
+Q INSERT INTO k VALUES (2, '{9}', '01:00:00', '1 hour', 'a', '{"a":1}', '2025-01-01 00:00:00+00')
+Q SELECT id, unnest(ta) FROM k ORDER BY tm
+Q SELECT id, unnest(ta) FROM k ORDER BY iv DESC
+Q SELECT id, unnest(ta) FROM k ORDER BY bp
+Q SELECT id, unnest(ta) FROM k ORDER BY jb
+Q SELECT id, unnest(ta) FROM k ORDER BY tz DESC NULLS LAST
+Q SELECT a.id, row_number() OVER (ORDER BY a.id) FROM k a JOIN k b ON a.id = b.id ORDER BY a.tm

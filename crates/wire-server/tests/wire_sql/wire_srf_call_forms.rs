@@ -180,3 +180,114 @@ fn a_bound_param_filters_rows_before_the_select_list_expansion() {
         assert!(!kinds.contains(&b'E'), "{value}");
     }
 }
+
+/// ENUM・uuid・date・jsonb・配列の列を持つ 1 行の表へ接続する。
+fn connect_typed(name: &str) -> (TcpStream, temp_db::CleanupGuard) {
+    let path = temp_db::unique_db_path(name);
+    let guard = temp_db::CleanupGuard(path.clone());
+    let storage = Storage::open(&path).expect("open storage");
+    let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
+    let ctx =
+        PolicyContext::with_visibilities("tenant-a", [Visibility::Public, Visibility::Private])
+            .expect("valid tenant");
+    let mut session = engine::sql::mode::SessionState::default();
+    session.allow_ddl();
+    for sql in [
+        "CREATE TYPE mood AS ENUM ('happy', 'sad')",
+        "CREATE TABLE p (id int PRIMARY KEY, arr int[], e mood, u uuid, d date, j jsonb, ua uuid[])",
+        "INSERT INTO p VALUES (1, '{7,8}', 'happy', '550e8400-e29b-41d4-a716-446655440000', \
+         '2026-01-02', '{\"a\":1}', '{550e8400-e29b-41d4-a716-446655440000}')",
+    ] {
+        core.execute_sql_in_session(&ctx, &mut session, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let users = write_user_store_file(&[("alice", "tenant-a", "pw")]);
+    let addr = spawn_server_with_engine(&users, Arc::new(core));
+    (authenticate_to_ready_for_query(addr, "alice", "pw"), guard)
+}
+
+/// ドライバの順（`Parse`→`Describe(Statement)`→`Bind`→`Execute`→`Sync`）で、`$n` を持つ展開の形が通る。
+#[test]
+fn describe_statement_then_execute_accepts_typed_where_params() {
+    let (mut s, _g) = connect_typed("wire-srf-describe-statement");
+    let uuid = "550e8400-e29b-41d4-a716-446655440000";
+    let array = format!("{{{uuid}}}");
+    for (column, value) in [
+        ("e", "happy"),
+        ("u", uuid),
+        ("d", "2026-01-02"),
+        ("j", "{\"a\": 1}"),
+        ("arr", "{7,8}"),
+        ("ua", array.as_str()),
+    ] {
+        let sql = format!("SELECT unnest(arr) FROM p WHERE {column} = $1");
+        send_length_prefixed_message(&mut s, b'P', &parse_body("", &sql, 0));
+        send_length_prefixed_message(&mut s, b'D', b"S\0");
+        let mut bind = vec![0u8, 0u8];
+        bind.extend_from_slice(&0i16.to_be_bytes());
+        bind.extend_from_slice(&1i16.to_be_bytes());
+        bind.extend_from_slice(&(value.len() as i32).to_be_bytes());
+        bind.extend_from_slice(value.as_bytes());
+        bind.extend_from_slice(&0i16.to_be_bytes());
+        send_length_prefixed_message(&mut s, b'B', &bind);
+        send_length_prefixed_message(&mut s, b'E', &execute_body("", 0));
+        send_length_prefixed_message(&mut s, b'S', b"");
+        assert_eq!(read_message(&mut s).0, b'1', "ParseComplete: {sql}");
+        assert_eq!(read_message(&mut s).0, b't', "ParameterDescription: {sql}");
+        assert_eq!(
+            read_row_description_with_oids(&mut s),
+            [("unnest".to_string(), OID_INT4)],
+            "{sql}"
+        );
+        assert_eq!(read_message(&mut s).0, b'2', "BindComplete: {sql}");
+        for element in ["7", "8"] {
+            assert_eq!(read_data_row(&mut s), [Some(element.to_string())], "{sql}");
+        }
+        assert_eq!(read_command_complete(&mut s), "SELECT 2", "{sql}");
+        read_ready_for_query(&mut s);
+    }
+}
+
+/// 拒否の応答（全フィールドの生バイト）に、本文の列を受ける内部名が出ない。列名は利用者のものになる。
+#[test]
+fn error_responses_never_carry_internal_column_names() {
+    let (mut s, _g) = connect_typed("wire-srf-internal-names");
+    for (sql, column) in [
+        ("SELECT id, unnest(arr) FROM p ORDER BY arr", "arr"),
+        ("SELECT arr, unnest(arr) FROM p ORDER BY 1", "arr"),
+        (
+            "SELECT a.id, row_number() OVER (ORDER BY a.arr) FROM p a JOIN p b ON a.id = b.id",
+            "arr",
+        ),
+        (
+            "SELECT a.id, row_number() OVER (PARTITION BY a.e) FROM p a JOIN p b ON a.id = b.id",
+            "e",
+        ),
+    ] {
+        for extended_query in [false, true] {
+            let body = if extended_query {
+                send_length_prefixed_message(&mut s, b'P', &parse_body("", sql, 0));
+                send_length_prefixed_message(&mut s, b'D', b"S\0");
+                send_length_prefixed_message(&mut s, b'S', b"");
+                loop {
+                    let (kind, body) = read_message(&mut s);
+                    if kind == b'E' {
+                        break body;
+                    }
+                    assert_ne!(kind, b'Z', "no ErrorResponse: {sql}");
+                }
+            } else {
+                send_simple_query(&mut s, sql);
+                let (kind, body) = read_message(&mut s);
+                assert_eq!(kind, b'E', "{sql}");
+                body
+            };
+            read_ready_for_query(&mut s);
+            let text = String::from_utf8_lossy(&body);
+            assert!(!body.contains(&1u8), "{sql}: {text:?}");
+            assert!(!text.contains("srf"), "{sql}: {text:?}");
+            assert!(text.contains("C22000\0"), "{sql}: {text:?}");
+            assert!(text.contains(column), "{sql}: {text:?}");
+        }
+    }
+}

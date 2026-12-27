@@ -218,7 +218,7 @@ fn from_unnest_errors_follow_postgres_sqlstates() {
         assert_eq!(code(&core, "alice", sql), expected, "{sql}");
     }
     // PostgreSQL は受理するが本実装が拒否する形。
-    // tracked: #3562
+    // tracked: #4533
     for sql in [
         "SELECT s.id FROM s, g, unnest(s.arr, g.label) AS k(a, b)",
         "SELECT * FROM s, unnest(s.arr, s.tags) WITH ORDINALITY",
@@ -235,12 +235,12 @@ fn from_unnest_errors_follow_postgres_sqlstates() {
     }
 }
 
-// tracked: #3562
+// tracked: #4533
 #[test]
 fn view_definitions_keep_rejecting_the_new_from_forms() {
     let (core, _g) = open();
     // 保存時の外側参照の修飾は 1 引数の `LATERAL` 形だけを扱うため、定義の文脈は開かない。
-    // tracked: #3562
+    // tracked: #4533
     for (sql, expected) in [
         (
             "CREATE VIEW v AS SELECT s.id, u.v FROM s, unnest(s.arr) AS u(v) LIMIT 10",
@@ -418,7 +418,7 @@ fn select_list_srfs_order_and_slice_after_expansion() {
     );
 }
 
-// tracked: #3562
+// tracked: #4533
 #[test]
 fn select_list_srf_unsupported_forms_stay_rejected() {
     let (core, _g) = open();
@@ -440,7 +440,7 @@ fn select_list_srf_unsupported_forms_stay_rejected() {
         assert_eq!(code(&core, "alice", sql), expected, "{sql}");
     }
     // PostgreSQL は受理するが本実装が拒否する形。
-    // tracked: #3562
+    // tracked: #4533
     for (sql, expected) in [
         ("SELECT unnest(arr) + 1 FROM s", "42883"),
         ("SELECT *, unnest(arr) FROM s", "42601"),
@@ -493,12 +493,12 @@ fn select_list_srf_unsupported_forms_stay_rejected() {
     );
 }
 
-// tracked: #3562
+// tracked: #4533
 #[test]
 fn select_list_aliases_without_as_stay_rejected() {
     let (core, _g) = open();
     // PostgreSQL は別名か後置の述語として受理するが、本実装は通常の走査と同じく `AS` を要る。
-    // tracked: #3562
+    // tracked: #4533
     for sql in [
         "SELECT id, name n, unnest(arr) FROM s",
         "SELECT id, name isnull, unnest(arr) FROM s",
@@ -539,7 +539,7 @@ fn order_by_a_column_selected_twice_is_not_ambiguous() {
         assert_eq!(code(&core, "alice", sql), "42702", "{sql}");
     }
     // PostgreSQL は同じ式とみなすが、本実装は書き方が違う列参照と関数の項目を同じと判定しない。
-    // tracked: #3562
+    // tracked: #4533
     for sql in [
         "SELECT id, s.id, unnest(arr) FROM s ORDER BY id",
         "SELECT unnest(arr) AS v, unnest(arr) AS v FROM s ORDER BY v",
@@ -614,12 +614,12 @@ fn row_number_over_a_join_numbers_rows_per_partition() {
     );
 }
 
-// tracked: #3562
+// tracked: #4533
 #[test]
 fn window_over_a_join_keeps_unsupported_forms_rejected() {
     let (core, _g) = open();
     // PostgreSQL は受理するが本実装が拒否する形。
-    // tracked: #3562
+    // tracked: #4533
     for sql in [
         "SELECT s.id, row_number() OVER (ORDER BY g.gid) AS n FROM s JOIN g ON s.id = g.id ORDER BY n",
         "SELECT s.id, count(*) OVER () FROM s JOIN g ON s.id = g.id",
@@ -627,6 +627,35 @@ fn window_over_a_join_keeps_unsupported_forms_rejected() {
          FROM s JOIN g ON s.id = g.id) c",
     ] {
         assert_eq!(code(&core, "alice", sql), "42601", "{sql}");
+    }
+}
+
+// tracked: #4533
+/// PostgreSQL は受理するが、選択リストの集合返却関数・JOIN の窓と組み合わせられない形。
+#[test]
+fn srf_and_join_window_combinations_stay_rejected() {
+    let (core, _g) = open();
+    exec(
+        &core,
+        "alice",
+        "CREATE VIEW lv AS SELECT id, arr FROM s ORDER BY id LIMIT 2",
+    );
+    for (sql, expected) in [
+        (
+            "SELECT unnest(s.arr), u.v FROM s, unnest(s.tags) AS u(v)",
+            "42601",
+        ),
+        ("SELECT unnest(arr) FROM lv", "42601"),
+        (
+            "SELECT unnest(arr) FROM s WHERE id IN (SELECT id FROM g)",
+            "42883",
+        ),
+        (
+            "SELECT *, row_number() OVER (ORDER BY g.gid) FROM s JOIN g ON s.id = g.id",
+            "42601",
+        ),
+    ] {
+        assert_eq!(code(&core, "alice", sql), expected, "{sql}");
     }
 }
 
@@ -722,13 +751,13 @@ fn new_forms_require_select_on_the_whole_table() {
         assert_eq!(run_as_rb(&sql), Ok(()), "{sql}");
     }
     // 列単位の付与だけでは通さない（PostgreSQL より厳しい）。
-    // tracked: #3562
+    // tracked: #4533
     for sql in forms("s") {
         assert_eq!(run_as_rb(&sql), Err("42501"), "{sql}");
     }
 }
 
-// tracked: #3562
+// tracked: #4533
 #[test]
 fn catalog_relations_stay_unsupported() {
     let (core, _g) = open();
@@ -819,7 +848,7 @@ fn join_rank_and_dense_rank_treat_ties_like_postgres() {
         ]
     );
     // 参照されない定義の修飾子は解決する側が無いので、受理しない（PostgreSQL は列があれば受理する）。
-    // tracked: #3562
+    // tracked: #4533
     for window in ["ORDER BY nosuch.zzz", "ORDER BY g.gid"] {
         let sql = format!("SELECT s.id FROM s JOIN g ON s.id = g.id WINDOW w AS ({window})");
         assert_eq!(code(&core, "alice", &sql), "42601", "{sql}");
@@ -866,7 +895,7 @@ fn explain_accepts_multi_argument_lateral_unnest() {
 }
 
 // 非バイト列順の照合の列を持つ表では、次の形を拒否する（PostgreSQL は受理する）。
-// tracked: #3562
+// tracked: #4533
 #[test]
 fn collated_tables_reject_sorting_and_window_forms() {
     let (core, _g) = open();
@@ -890,5 +919,420 @@ fn collated_tables_reject_sorting_and_window_forms() {
         "SELECT k.a FROM c, unnest(c.tags) AS k(a)",
     ] {
         assert_eq!(code(&core, "alice", sql), "0A000", "{sql}");
+    }
+}
+
+// ---- 拡張クエリの `Describe(Statement)` と `$n` ---------------------------
+
+/// `$n` の型推論・ダミー値の型検査を通る列型を 1 表に集める（全て同じ 1 行）。
+fn open_typed() -> (EngineCore, CleanupGuard) {
+    let (core, guard) = open();
+    exec(&core, "alice", "CREATE TYPE mood AS ENUM ('happy', 'sad')");
+    exec(
+        &core,
+        "alice",
+        "CREATE TABLE p (id int PRIMARY KEY, ta int[], e mood, u uuid, d date, ts timestamp, \
+         tm time, tz timestamptz, n numeric(10,2), b bytea, bo boolean, t text, vc varchar(5), \
+         bp char(3), iv interval, bg bigint, rl real, dp double precision, j json, jb jsonb, \
+         bt bit(3), mt mood[], ua uuid[], v vector(2), jba jsonb[], ba bytea[])",
+    );
+    exec(
+        &core,
+        "alice",
+        "INSERT INTO p VALUES (1, '{5,6}', 'happy', '550e8400-e29b-41d4-a716-446655440000', \
+         '2026-01-02', '2026-01-02 03:04:05', '03:04:05', '2026-01-02 03:04:05+00', 1.50, \
+         '\\x01', true, 'x', 'x', 'x', '1 day', 7, 1.5, 2.5, '{\"a\":1}', '{\"a\":1}', \
+         '101', '{happy}', '{550e8400-e29b-41d4-a716-446655440000}', '[1,0]', NULL, NULL)",
+    );
+    (core, guard)
+}
+
+/// `(列, 一致する値)`。
+const TYPED_COLUMNS: &[(&str, &str)] = &[
+    ("id", "1"),
+    ("e", "happy"),
+    ("u", "550e8400-e29b-41d4-a716-446655440000"),
+    ("d", "2026-01-02"),
+    ("ts", "2026-01-02 03:04:05"),
+    ("tm", "03:04:05"),
+    ("tz", "2026-01-02 03:04:05+00"),
+    ("n", "1.50"),
+    ("b", "\\x01"),
+    ("bo", "t"),
+    ("t", "x"),
+    ("vc", "x"),
+    ("bp", "x"),
+    ("iv", "1 day"),
+    ("bg", "7"),
+    ("rl", "1.5"),
+    ("dp", "2.5"),
+    ("j", "{\"a\":1}"),
+    ("jb", "{\"a\": 1}"),
+    ("bt", "101"),
+    ("ta", "{5,6}"),
+    ("mt", "{happy}"),
+    ("ua", "{550e8400-e29b-41d4-a716-446655440000}"),
+];
+
+/// `Parse`→`Describe(Statement)`。成功なら `(パラメータ型)`、失敗なら `(段階, SQLSTATE)`。
+fn describe_statement(
+    core: &EngineCore,
+    sql: &str,
+) -> Result<String, (&'static str, &'static str)> {
+    let prepared = core
+        .parse_sql_prepared(sql)
+        .map_err(|e| ("parse", e.wire_code()))?;
+    core.describe_prepared_in_session(&SessionState::default(), &prepared)
+        .map_err(|e| ("describe", e.wire_code()))?;
+    Ok(format!("{:?}", prepared.param_types()))
+}
+
+/// `Parse`→`Bind`→`Execute` の行数。
+fn execute_prepared(core: &EngineCore, sql: &str, values: &[&str]) -> Result<usize, String> {
+    let prepared = core.parse_sql_prepared(sql).map_err(|e| e.to_string())?;
+    let mut session = SessionState::default();
+    let values: Vec<Option<Vec<u8>>> = values.iter().map(|v| Some(v.as_bytes().to_vec())).collect();
+    let parsed = core
+        .bind_prepared_in_session(&session, &prepared, &values)
+        .map_err(|e| e.to_string())?;
+    match core
+        .execute_parsed_in_session(&ctx("alice"), &mut session, &parsed)
+        .map_err(|e| e.to_string())?
+    {
+        SqlOutcome::Query(r) => Ok(r.rows.len()),
+        other => Err(format!("{other:?}")),
+    }
+}
+
+/// 展開・窓の形の `Describe(Statement)` は、同じ `WHERE` の素の文と同じ成否・パラメータ型になる。
+#[test]
+fn describe_statement_with_where_params_matches_the_plain_statement() {
+    let (core, _g) = open_typed();
+    const JOINED: &str = "FROM p a JOIN p c ON a.id = c.id";
+    let mut failures = Vec::new();
+    let mut executed = 0usize;
+    for (col, value) in TYPED_COLUMNS {
+        for (pred, params) in [
+            (format!("{col} = $1"), 1usize),
+            (format!("{col} < $1"), 1),
+            (format!("{col} BETWEEN $1 AND $2"), 2),
+            (format!("{col} = $1 AND id = $2"), 2),
+            (format!("{col} > $1"), 1),
+            (format!("{col} LIKE $1"), 1),
+            (format!("{col} IS DISTINCT FROM $1"), 1),
+            (format!("id = $1 AND {col} = $2"), 2),
+        ] {
+            let values: Vec<&str> = if pred.contains("id = $2") {
+                vec![value, "1"]
+            } else if pred.starts_with("id = $1") {
+                vec!["1", value]
+            } else {
+                vec![value; params]
+            };
+            let pairs = [
+                (
+                    format!("SELECT id FROM p WHERE {pred}"),
+                    format!("SELECT unnest(ta) FROM p WHERE {pred}"),
+                    2usize,
+                ),
+                (
+                    format!("SELECT a.id {JOINED} WHERE {pred}"),
+                    format!("SELECT a.id, row_number() OVER (ORDER BY a.id) {JOINED} WHERE {pred}"),
+                    1,
+                ),
+                (
+                    format!("SELECT p.id, v FROM p, LATERAL unnest(p.ta) AS x(v) WHERE {pred}"),
+                    format!("SELECT p.id, v FROM p, unnest(p.ta) AS x(v) WHERE {pred}"),
+                    2,
+                ),
+            ];
+            for (control, sql, per_row) in pairs {
+                let expected = describe_statement(&core, &control);
+                let got = describe_statement(&core, &sql);
+                if expected != got {
+                    failures.push(format!("{sql}: {got:?} != {expected:?}"));
+                    continue;
+                }
+                if got.is_ok() {
+                    if let Ok(n) = execute_prepared(&core, &control, &values) {
+                        executed += 1;
+                        let got = execute_prepared(&core, &sql, &values);
+                        if got != Ok(n * per_row) {
+                            failures.push(format!("{sql} {values:?}: {got:?}, rows {n}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    assert!(executed > 0);
+}
+
+/// 明示 Tx（DDL の前後）の `Describe(Statement)` も `$n` を受け、同じ Tx で作った表を解決する。
+#[test]
+fn describe_statement_with_params_inside_explicit_and_ddl_transactions() {
+    let (core, _g) = open_typed();
+    for ddl in [
+        None,
+        Some("CREATE TABLE q (id int PRIMARY KEY, ta int[], e mood)"),
+    ] {
+        let mut session = ddl_session();
+        let mut txn = core.new_session_transaction();
+        let table = if ddl.is_some() { "q" } else { "p" };
+        for sql in ["BEGIN"].into_iter().chain(ddl) {
+            core.execute_sql_in_txn(&ctx("alice"), &mut session, &mut txn, sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        let sql = format!("SELECT unnest(ta) FROM {table} WHERE e = $1");
+        let prepared = core
+            .parse_sql_prepared_with_declared_in_txn(&session, &txn, &sql, &[])
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let columns = core
+            .describe_prepared_in_txn(&session, &txn, &prepared)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(columns.map(|c| c.len()), Some(1), "{sql}");
+    }
+}
+
+// intentional: docs/design/system-catalog-tenant-boundary.md
+/// ダミー値の語彙照合の省略は `$n` の位置だけで、同じ文の不正な実リテラルは `Describe` でも拒否する。
+#[test]
+fn describe_statement_still_checks_real_literals_next_to_params() {
+    let (core, _g) = open_typed();
+    for sql in [
+        "SELECT unnest(ta) FROM p WHERE e = 'bogus' AND id = $1",
+        "SELECT unnest(ta) FROM p WHERE e = $1 AND e = 'bogus'",
+        "SELECT unnest(ta) FROM p WHERE e = 'bogus' AND e = $1",
+    ] {
+        assert!(describe_statement(&core, sql).is_err(), "{sql}");
+    }
+}
+
+// intentional: docs/design/wire-extended-query-param-binding.md
+/// `WHERE` 以外の `$n` は、素の文と同じ段階・SQLSTATE で拒否するか、同じように受理する。
+#[test]
+fn params_outside_where_behave_like_the_plain_statement() {
+    let (core, _g) = open_typed();
+    for (sql, control) in [
+        (
+            "SELECT unnest(ta) FROM p LIMIT $1",
+            "SELECT id FROM p LIMIT $1",
+        ),
+        (
+            "SELECT unnest(ta) FROM p ORDER BY id OFFSET $1",
+            "SELECT id FROM p ORDER BY id OFFSET $1",
+        ),
+        (
+            "SELECT unnest(ta) FROM p WHERE e = $1 ORDER BY id LIMIT $2",
+            "SELECT id FROM p WHERE e = $1 ORDER BY id LIMIT $2",
+        ),
+        (
+            "SELECT generate_subscripts(ta, $1) FROM p",
+            "SELECT id, $1 FROM p",
+        ),
+        ("SELECT $1, unnest(ta) FROM p", "SELECT $1, id FROM p"),
+        (
+            "SELECT unnest(ta) FROM p ORDER BY $1",
+            "SELECT id FROM p ORDER BY $1",
+        ),
+        (
+            "SELECT a.id, row_number() OVER (ORDER BY a.id) FROM p a JOIN p c ON a.id = c.id \
+             LIMIT $1",
+            "SELECT a.id FROM p a JOIN p c ON a.id = c.id LIMIT $1",
+        ),
+    ] {
+        let expected = describe_statement(&core, control);
+        assert!(expected.is_err(), "{control}: {expected:?}");
+        assert_eq!(describe_statement(&core, sql), expected, "{sql}");
+    }
+}
+
+// ---- 内部の列名の非露出 -----------------------------------------------------
+
+/// 実行の成否。失敗は `(SQLSTATE, 文言)`。
+fn outcome(core: &EngineCore, sql: &str) -> Result<(), (&'static str, String)> {
+    match run(core, "alice", sql) {
+        Ok(_) => Ok(()),
+        Err(e) => Err((e.wire_code(), e.to_string())),
+    }
+}
+
+/// 展開・窓の本文の列を受ける内部名（制御文字と接頭辞）が応答の文字列に無いことを確かめる。
+fn assert_no_internal_name(sql: &str, text: &str) {
+    assert!(
+        !text.contains('\u{1}') && !text.contains("srfc") && !text.contains("srfv"),
+        "{sql}: internal column name leaked: {text:?}"
+    );
+}
+
+// intentional: docs/design/system-catalog-tenant-boundary.md
+// tracked: #4533
+/// 並べ替え・窓のキーに使えない型は、素の走査と同じ SQLSTATE と文言（利用者の列名）で拒否する。
+#[test]
+fn unusable_sort_and_window_keys_report_the_users_column_like_a_plain_scan() {
+    let (core, _g) = open_typed();
+    const JOINED: &str = "FROM p a JOIN p c ON a.id = c.id";
+    let mut failures = Vec::new();
+    let mut rejected = 0usize;
+    let columns = TYPED_COLUMNS.iter().map(|(c, _)| *c);
+    for col in columns.chain(["v", "jba", "ba"]) {
+        let single = format!("SELECT id FROM p ORDER BY {col}");
+        let selected = format!("SELECT {col} FROM p ORDER BY {col}");
+        let by_window = format!("SELECT id, row_number() OVER (ORDER BY {col}) FROM p");
+        let by_partition = format!("SELECT id, row_number() OVER (PARTITION BY {col}) FROM p");
+        let after_window =
+            format!("SELECT id, row_number() OVER (ORDER BY id) FROM p ORDER BY {col}");
+        for (control, sql) in [
+            (
+                &single,
+                format!("SELECT id, unnest(ta) FROM p ORDER BY {col}"),
+            ),
+            (
+                &single,
+                format!("SELECT unnest(ta) FROM p ORDER BY p.{col} DESC"),
+            ),
+            (
+                &selected,
+                format!("SELECT {col}, unnest(ta) FROM p ORDER BY {col}"),
+            ),
+            (
+                &selected,
+                format!("SELECT {col}, unnest(ta) FROM p ORDER BY 1"),
+            ),
+            (
+                &after_window,
+                format!("SELECT a.id, row_number() OVER (ORDER BY a.id) {JOINED} ORDER BY a.{col}"),
+            ),
+            (
+                &by_window,
+                format!("SELECT a.id, row_number() OVER (ORDER BY a.{col}) {JOINED}"),
+            ),
+            (
+                &by_partition,
+                format!("SELECT a.id, row_number() OVER (PARTITION BY a.{col}) {JOINED}"),
+            ),
+        ] {
+            let expected = outcome(&core, control);
+            let got = outcome(&core, &sql);
+            if let Err((_, message)) = &got {
+                assert_no_internal_name(&sql, message);
+                rejected += 1;
+            }
+            if expected != got {
+                failures.push(format!("{sql}: {got:?} != {expected:?}"));
+            }
+            // `Describe(Statement)` も同じ SQLSTATE を返す。
+            let described = describe_statement(&core, &sql).map(|_| ()).map_err(|e| e.1);
+            let expected = expected.map_err(|e| e.0);
+            if described != expected {
+                failures.push(format!("describe {sql}: {described:?} != {expected:?}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    assert!(rejected > 0);
+}
+
+// tracked: #4533
+/// 展開した列（`unnest`）を並べ替えキーにできない型も、利用者に見える出力名で拒否する。
+#[test]
+fn unusable_expanded_element_keys_report_the_output_name() {
+    let (core, _g) = open_typed();
+    for (sql, name) in [
+        ("SELECT unnest(ba) FROM p ORDER BY 1", "unnest"),
+        ("SELECT unnest(ba) FROM p ORDER BY unnest", "unnest"),
+        ("SELECT unnest(ba) AS z FROM p ORDER BY z", "z"),
+    ] {
+        let (code, message) = outcome(&core, sql).expect_err(sql);
+        assert_no_internal_name(sql, &message);
+        assert_eq!(code, "22000", "{sql}: {message}");
+        assert!(
+            message.ends_with(&format!("unsupported ORDER BY column type: {name}")),
+            "{sql}: {message}"
+        );
+    }
+}
+
+// intentional: docs/design/system-catalog-tenant-boundary.md
+// tracked: #4533
+/// 内部の列名は、拒否のどの経路（重複排除・集約・名前付き窓・`EXPLAIN`）の応答にも現れない。
+#[test]
+fn internal_column_names_never_reach_any_response() {
+    let (core, _g) = open_typed();
+    const JOINED: &str = "FROM p a JOIN p c ON a.id = c.id";
+    for sql in [
+        "SELECT DISTINCT unnest(ta) FROM p".to_string(),
+        "SELECT DISTINCT ON (id) id, unnest(ta) FROM p".to_string(),
+        "SELECT unnest(ta) FROM p GROUP BY id".to_string(),
+        "SELECT unnest(ta) FROM p ORDER BY nope".to_string(),
+        "SELECT unnest(ta) FROM p ORDER BY 9".to_string(),
+        "SELECT v, unnest(ta) FROM p".to_string(),
+        "EXPLAIN SELECT unnest(ta) FROM p ORDER BY ta".to_string(),
+        format!("SELECT DISTINCT a.id, row_number() OVER (ORDER BY a.ta) {JOINED}"),
+        format!("SELECT a.id, row_number() OVER (ORDER BY a.nope) {JOINED}"),
+        format!("EXPLAIN SELECT a.id, row_number() OVER (ORDER BY a.ta) {JOINED}"),
+        format!("EXPLAIN SELECT a.id, row_number() OVER (ORDER BY a.id) {JOINED}"),
+        format!("EXPLAIN (VERBOSE) SELECT a.id, row_number() OVER (ORDER BY a.d) {JOINED}"),
+        format!("SELECT a.id, row_number() OVER (ORDER BY a.id) AS n {JOINED} ORDER BY nope"),
+    ] {
+        match run(&core, "alice", &sql) {
+            Ok(SqlOutcome::Query(r)) => assert_no_internal_name(&sql, &format!("{r:?}")),
+            Ok(other) => assert_no_internal_name(&sql, &format!("{other:?}")),
+            Err(e) => {
+                eprintln!("{sql}: {} {e}", e.wire_code());
+                assert_no_internal_name(&sql, &e.to_string());
+            }
+        }
+    }
+}
+
+/// 素の走査が並べ替えられる型は、展開・窓の形でも同じ順で並べ替える。
+#[test]
+fn sortable_types_order_like_a_plain_scan() {
+    let (core, _g) = open_typed();
+    // 2 行目は 1 行目と逆順になる値にする（`p` の行 id 2）。
+    exec(
+        &core,
+        "alice",
+        "INSERT INTO p VALUES (2, '{9}', 'sad', '00000000-0000-0000-0000-000000000000', \
+         '2025-01-01', '2025-01-01 00:00:00', '01:00:00', '2025-01-01 00:00:00+00', 0.50, \
+         '\\x00', false, 'a', 'a', 'a', '1 hour', 1, 0.5, 0.5, '{\"a\":0}', '{\"a\":0}', \
+         '000', '{sad}', '{00000000-0000-0000-0000-000000000000}', '[0,1]', NULL, NULL)",
+    );
+    const JOINED: &str = "FROM p a JOIN p c ON a.id = c.id";
+    for col in [
+        "e", "u", "d", "ts", "tm", "tz", "n", "bo", "t", "vc", "bp", "iv", "bg", "rl", "dp", "jb",
+    ] {
+        for direction in ["", " DESC", " DESC NULLS LAST"] {
+            let ids = |sql: String| -> Vec<Cell> {
+                rows(&core, "alice", &sql)
+                    .into_iter()
+                    .filter_map(|r| r.into_iter().next())
+                    .collect()
+            };
+            let mut plain = ids(format!("SELECT id FROM p ORDER BY {col}{direction}"));
+            assert_eq!(plain.len(), 2);
+            // `jsonb` は窓つきの文では素の走査でも並べ替えられない（上の拒否の試験が固定する）。
+            if col != "jb" {
+                let joined = ids(format!(
+                    "SELECT a.id, row_number() OVER (ORDER BY a.id) {JOINED} \
+                     ORDER BY a.{col}{direction}"
+                ));
+                assert_eq!(joined, plain, "{col}{direction}");
+            }
+            // 1 行目は要素 2 個、2 行目は 1 個。
+            let expanded = ids(format!(
+                "SELECT id, unnest(ta) FROM p ORDER BY {col}{direction}"
+            ));
+            plain = plain
+                .into_iter()
+                .flat_map(|c| {
+                    let n = if c == i(1) { 2 } else { 1 };
+                    std::iter::repeat_n(c, n)
+                })
+                .collect();
+            assert_eq!(expanded, plain, "{col}{direction}");
+        }
     }
 }
