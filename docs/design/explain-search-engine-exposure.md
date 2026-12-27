@@ -767,3 +767,7 @@ EXPLAIN ANALYZE（親 #2052）の「計測の土台」を実行器へ入れた�
 - 受理: INNER／CROSS／コンマ／LEFT の LATERAL（相関あり・なし）。`ANALYZE`・`VERBOSE`・`COSTS OFF`・`FORMAT JSON`（`FORMAT JSON` と `ANALYZE`／`VERBOSE` の併用は従来どおり `0A000`）も非 LATERAL の派生表 JOIN と同じ範囲で受理する。非 EXPLAIN と同じ検証本体を通す（第 2 の実装を持たない）
 - 語彙: 外側参照のある段だけ `join_method: lateral` に `reevaluation: per_outer_row` を足す。外側参照の無い LATERAL は通常の派生表の段（`cross` 等）で、この行は出ない。LATERAL の側の `cte` 節の下に基底の `cte_source: with` が 1 段入る（基底 slot の内部名。値は出ない）。表名・別名・列名・予約内部名・行数・LIMIT 値は出さず、全テナントで同一（`sql62_lateral_explain.rs`・`rls10_lateral_paths.rs`）
 - 未知の列は EXPLAIN でも束縛段で実行と同じ `42703`。`EXPLAIN` と `$n` の併用は従来どおり `42601`
+
+## Issue #4587 追記: 採番つきの走査の EXPLAIN（SQL-75 のポインタ）
+
+静的な `EXPLAIN` は値を消費せず、`EXPLAIN ANALYZE` は `SELECT` と同じ数を消費する。詳細は [sequence-namespace-and-ledger.md](sequence-namespace-and-ledger.md)「Issue #4587 実装記録」。

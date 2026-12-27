@@ -561,3 +561,7 @@ Issue #1773 の実装に対し、失敗要因と COPY の位置の組み合わ�
   （CopyInResponse を送らない。受け皿は #3533）。同じ Tx で作った表への COPY も、Parse・Bind は重ね見で通る（#3551）が Execute の入口が同じく `0A000`。
 - 暗黙 Tx の COPY は DDL と 1 つの原子的な単位になる。COPY の失敗で、同じメッセージで作った表ごと消える。
 - 詳細は [explicit-transaction.md](explicit-transaction.md) の「#3550 の実装記録」。
+
+## Issue #4587: COPY TO の内側の採番（SQL-80・WIRE-20 のポインタ）
+
+`COPY (SELECT ...) TO STDOUT` の内側の採番は `SELECT` と同じ数を消費し、自動コミットでは文単位の暗黙 Tx で commit する。詳細は [sequence-namespace-and-ledger.md](sequence-namespace-and-ledger.md)「Issue #4587 実装記録」。

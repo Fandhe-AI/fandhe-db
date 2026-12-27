@@ -4733,6 +4733,8 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 2 本目: 一時表の単一表走査の採番を受理し（`core/{routine_call,temp_route,txn_ddl}.rs`）、定数の `NULL` により PostgreSQL が呼ばない採番を除く（`sql::{routine_fold,sequence_scan,const_select}`）。テストは `sql_t40_up/sql4587_temp_table_sequence.rs`・`wire_temp_table.rs`。PG17 照合は `scripts/pg17_compare/select_sequence/`。
 - **挙動の変更（2 本目）**: 一時表の採番が `0A000` から結果を返す。定数の `NULL` との演算は値を消費しない。
 - 対象外: 残る形は `tracked: #4587`。
+- 3 本目: 永続表の採番つき単一表走査を `EXPLAIN`・`EXPLAIN ANALYZE`・`COPY (SELECT ...) TO STDOUT` の内側でも受理する（`core/{routine_call,temp_route,txn_ddl}.rs`・`core.rs`・`wire-server/src/copy.rs`）。テストは `sql_t40_up/sql4587_explain_copy_sequence.rs`・`wire_sql/wire_sequence_nextval.rs`。公開 API の変更なし。
+- **挙動の変更（3 本目）**: `0A000` だった形が結果を返し、`EXPLAIN ANALYZE`・`COPY` は値を消費する。自動コミットの `COPY TO` は採番があれば commit を伴う。
 
 ## Issue #4530: 表を読む SELECT の `current_schema()`・`current_schemas()`（TABLE-27 ポインタ。親 #3562）
 

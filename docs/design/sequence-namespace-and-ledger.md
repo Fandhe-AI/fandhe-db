@@ -712,8 +712,30 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 
 一時表の走査の採番項目の `current_schema()`・`current_schemas(false)` の値と、引数の個数の違反（`42883`。定数の `NULL` で評価されない枝の中も同じ）は、採番を進めないことも含めて PostgreSQL 17.11 の `psql` で直接測った（2026-12-26）。`current_schemas` の列引数は本実装が `0A000` にする（`tracked: #4530`）。
 
+### `EXPLAIN`・`COPY TO` の内側（PostgreSQL 17.11。2026-12-27。`postgres:17.11` の使い捨てコンテナ・`--network none`・`psql`）
+
+`t(a)` は 3,1,2 の順に挿入、`e0` は空表。
+
+| 文 | 結果 | 消費 |
+| -- | -- | -- |
+| `EXPLAIN SELECT nextval('sq'), a FROM t`（`VERBOSE`・`FORMAT JSON`・`ORDER BY n DESC LIMIT 1` も） | 計画を表示 | 0 |
+| `EXPLAIN` で名前が不在／表の名前／USAGE の無いロール | `42P01`／計画を表示／計画を表示 | 0 |
+| `EXPLAIN ANALYZE`（3 行の `t`） | 計画を表示 | 3 |
+| 同 `ORDER BY a LIMIT 1 OFFSET 1`／`e0` | 計画を表示 | 2／0 |
+| `COPY (SELECT nextval('sq'), a FROM t) TO STDOUT` | 走査順に (n,3),(n+1,1),(n+2,2) | 3 |
+| `COPY (SELECT a + nextval('sq') AS x FROM t ORDER BY a) TO STDOUT (FORMAT csv, HEADER)` | 並べ替えの後に採番 | 3 |
+| `COPY (... ORDER BY n DESC LIMIT 1)` | 走査順に採番してから並べ替え、最後の 1 行 | 3 |
+| `COPY` の `currval` | 全行が現在値 | 0 |
+| `COPY (SELECT nextval('nope') FROM t または e0)` | `42P01` | 0 |
+| `COPY (SELECT nextval('sq') + 1/(a-3) FROM t)`（先頭行で失敗） | `22012` | 1 |
+| 明示 Tx の `COPY`・`EXPLAIN ANALYZE` の後に `ROLLBACK` | 値は戻らない | 3 |
+| READ ONLY の Tx の `COPY`・`EXPLAIN ANALYZE`（行あり） | `25006` | 0 |
+| READ ONLY の `EXPLAIN`、0 行の `COPY` | 成功 | 0 |
+| USAGE の無いロールの `COPY`・`EXPLAIN ANALYZE`（行あり／0 行） | `42501`／成功 | 0 |
+
 ### 受理した形
 
+- 永続表の単一表走査を `EXPLAIN`（TEXT・`FORMAT JSON`・`VERBOSE`）・`EXPLAIN ANALYZE`・`COPY (SELECT ...) TO STDOUT` の内側に置く形。値・順・消費数は素の `SELECT` と同じ。静的な `EXPLAIN` は名前と権限だけを検証し、値を消費せず writer も取らない。計画の行は採番項目を除いた走査のもの。DDL を積んだ Tx の可否は素の走査と同じ。
 - 一時表の単一表走査。受理する投影・`ORDER BY`・`LIMIT`・`WITH TIES` は永続表と同じ。走査は一時コア、名前の解決・権限・採番は永続側の Tx が行う（`core/routine_call.rs`・`core/temp_route.rs`）。
 - 定数の `NULL`（`NULL`・その `CAST`・それを片側に持つ二項演算と `||`・第 1 引数に持つ `NULLIF`・比較値がすべて定数の `NULL` の単純形 `CASE` の被演算子）により PG が呼ばない `nextval`・`currval`。ルーチン本体の外で、行の値の代入前に除く（`sql::routine_fold::elide_constant_null_calls`）。名前と権限の事前検証は除く前の式で行う。
 - 単一表走査の投影の、行に依存する式（列を型付きリテラルへ置き換えて定数式の経路で評価する）と、`CASE`・`COALESCE` の枝の中の呼び出し。到達した枝だけを採番し、評価した条件は固定する。
@@ -731,7 +753,9 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 | `DISTINCT`・集計・`GROUP BY`・窓 | 重複除去・集計の方式に依存する |
 | サブクエリ・派生表・CTE・JOIN・集合演算・評価後射影形ビュー | 結合方式・引き上げに依存する |
 | `INSERT ... SELECT`・CTAS・ビュー本文 | 台帳の再送・content hash の契約に触れる |
-| カーソル・`EXPLAIN`・`COPY TO` | 別の実行経路（カーソルは `DECLARE` で行を確定する） |
+| カーソル | `DECLARE` で行を確定するため、`FETCH` した行だけ消費する PG と数が合わない |
+| 一時表の走査の `EXPLAIN`・`COPY TO` | 一時コアと `COPY` の一時表経路へ先に振り分ける別経路 |
+| `FROM` なしの `SELECT` の `EXPLAIN`・`COPY TO` | 構文段で拒否する（採番と無関係） |
 | DDL を積んだ Tx の一時表の走査の採番 | 一時コアが永続側の未確定の DDL を読まないため閉じる（Describe も同じ `0A000`） |
 | 一時表の行ロック句つきの走査の採番 | 一時表の行ロック句は未対応 |
 | `ORDER BY` が採番項目を参照し、採番項目が 2 つ以上／採番項目を含まない式キー | PG は式の共有・遅延をする |
@@ -747,6 +771,13 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 | `setval` の式の中の列参照・関数（利用者定義）・`nextval`・`currval`、`setval` の式位置や `FROM` つき、トップレベルの `$n` | 範囲外 |
 
 条件つきの枝の中の利用者定義関数と、SQL/JSON の問い合わせ関数の引数の中の採番は従来どおり `0A000`。
+
+次の候補は、この順に扱う。
+
+1. `INSERT ... SELECT`・CTAS（台帳の再送の照合を採番より前に置く）
+2. 型なしの `NULL`・定数関数などの省略と、型・2^53 の制限
+3. 一時表の `EXPLAIN`・`COPY TO`
+4. 実行計画に依存する形（`WHERE`・`DISTINCT`・集計・JOIN など）とカーソルの扱いは、オーナー判断
 
 ### 既知の差
 
@@ -768,6 +799,8 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 - 型なしの `NULL` を被演算子にして数値と比べる単純形（`CASE NULL WHEN 1`）は、PG は `42883`。本実装は一致しない分岐として受理する（本 Issue の前から）。
 - READ ONLY の Tx の `setval('s', NULL)` は文の種類で `25006`。
 - 読み取りレプリカの挙動は未検証。
+- 静的な `EXPLAIN` も名前と権限を実行と同じ順で検査するため、表の名前は `42809`、USAGE の無いロールは `42501`（PG はどちらも計画を表示する）。
+- 引用付きの `"null"` という名前の列は定数の `NULL` と区別されず、採番項目の式で参照すると `0A000`（値は消費しない。PG は受理する。`tracked: #4587`）。
 
 ## Issue #4599 実装記録（`setval` の式の大きい整数。SQL-80・TABLE-24 のポインタ）
 
