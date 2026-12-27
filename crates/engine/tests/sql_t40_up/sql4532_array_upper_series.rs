@@ -314,18 +314,15 @@ fn contexts_without_series_support_stay_unsupported() {
             format!("WITH w AS (SELECT * FROM {SERIES} AS r) SELECT * FROM w"),
             "42601",
         ),
-        (
-            "SELECT * FROM (SELECT current_schemas(true) FROM generate_series(1, 2)) AS r".into(),
-            "0A000",
-        ),
     ] {
         let out = run(&core, &mut s, &sql);
         assert!(out.starts_with(&format!("{code}|")), "{sql}: {out}");
     }
 }
 
-/// pgjdbc の原文に残る形（JOIN を本文に持つ派生表・派生表を含む文の `$n`）は受理していない。
-// tracked: #3562
+/// pgjdbc の原文に残る形（JOIN を本文に持つ派生表・派生表を含む文の `$n`・派生表の中の
+/// `current_schemas`）は受理していない。
+// tracked: #4532
 #[test]
 fn join_bodies_and_parameters_stay_unsupported() {
     let (core, _g) = world("sql4532-remaining", false);
@@ -336,6 +333,12 @@ fn join_bodies_and_parameters_stay_unsupported() {
         "SELECT * FROM ns LEFT JOIN (SELECT a.id FROM ns AS a JOIN ns AS b USING (id)) AS d ON true",
     );
     assert!(out.starts_with("42601|"), "{out}");
+    let out = run(
+        &core,
+        &mut s,
+        "SELECT * FROM (SELECT current_schemas(true) FROM generate_series(1, 2)) AS r",
+    );
+    assert!(out.starts_with("0A000|"), "{out}");
     let err = core
         .parse_sql_prepared(&format!("SELECT * FROM {SERIES} AS r WHERE r = $1"))
         .map(|_| ())

@@ -200,7 +200,7 @@ Rails の `pg_get_partkeydef` の呼び出し条件の出典（いずれも `htt
 | P6 | `current_schemas(...)`・`current_schema()` を FROM のある文の中で使う（`nspname = ANY(current_schemas(false))`） | pgjdbc・Rails | #4530 で表を読む `SELECT` とその内側の読み取りに実装済み（下の「P6 の実装（#4530）」）。残りの形は #4530 |
 | P7 | `pg_advisory_lock`（ロックの名前空間は認証済みテナントとキーの組。同じテナントの別セッション間では競合し、別テナント間では同じキーでも競合しない）。テナントをまたいで直列化しないため、Prisma の `migrate deploy` の検証はテナント固有の SCHEMA に限る（§5 の I4 の (g)） | Prisma | 無い |
 | P8 | `pg_is_in_recovery()` | libpq・pgx・Npgsql（条件付き） | #4529 で FROM の無い SELECT に実装済み |
-| P9 | `generate_series`（FROM 句の集合返却関数）・`array_upper` | pgjdbc（`TypeInfoCache`） | #4532 で `array_upper` と派生表・LATERAL の系列の形を実装済み（下の「P9 の実装（#4532）」）。原文の残りは #3562 |
+| P9 | `generate_series`（FROM 句の集合返却関数）・`array_upper` | pgjdbc（`TypeInfoCache`） | #4532 で `array_upper` と派生表・LATERAL の系列の形を実装済み（下の「P9 の実装（#4532）」）。原文の残りは #4532 |
 | P10 | `unnest`（`WITH ORDINALITY` を含む）・`generate_subscripts`・`row_number() OVER`（棚卸しの各行が使う呼び出し形） | SQLAlchemy（reflection）・Django（introspection）・pgjdbc（メタデータ API） | engine に実装があるが、棚卸しの呼び出し形（カタログの配列列を引数にする等）で通るかは確かめていない。実 SQL で確かめ、不足分を足す。§5 では I5 の前提。確かめる時期は §5 の「P 群と段の前後関係」に従う（U9 の決定により I5 の前） |
 
 #### P1 の実装（#4526）
@@ -462,7 +462,8 @@ pgjdbc の `TypeInfoCache`（REL42.7.8、`TypeInfoCache.java` の L253-266・L41
 `generate_series(1, array_upper(<配列>, 1))` で行へ展開して JOIN する。
 
 - **`array_upper(配列, 次元)`**: 配列の下限は常に 1（下限つきリテラルは `22P02`）なので、値は `array_length` と
-  同じで束縛も共有する。予約名になり、同名の関数は作れない。
+  同じで束縛も共有する。予約名になり、同名の関数は作れない。次元は int4 の引数で、`bigint`・浮動小数点・
+  `numeric` は PG17 と同じ `42883`（`array_length` の次元は従来どおり添字と同じ型検査）。
 - **系列の派生表**: 組み込みの整数 `generate_series` 1 件を FROM に持つ本文は、単独でも JOIN の入力でも受理する。
   本文は FROM の関数呼び出しと同じ文へ組んで具体化する（記憶域・カタログ・テナントを読まない）。
   常に組み込みとして扱い、同名の関数があるセッションは `0A000`。JOIN の入力は文の共有バイト予算を生成の途中で検査する。
@@ -474,8 +475,6 @@ pgjdbc の `TypeInfoCache`（REL42.7.8、`TypeInfoCache.java` の L253-266・L41
 
 | 形 | PG17 | 本 DB |
 | -- | ---- | ----- |
-| 次元が `1.5` | `42883` | `0A000`（`array_length` と同じ） |
-| 次元が `bigint` | `42883` | 受理（`array_length` と同じ） |
 | 多次元の配列定数 | 次元ごとの長さ | `0A000`（多次元の定数が無い） |
 | 下限つきリテラル | 受理 | `22P02` |
 | 系列の引数の `LANGUAGE sql` 関数・`nextval` | 受理 | `0A000` |
@@ -492,8 +491,11 @@ pgjdbc の `TypeInfoCache`（REL42.7.8、`TypeInfoCache.java` の L253-266・L41
 
 - **名前による拒否**: 系列の派生表の本文は、`current_schema`・`current_schemas` という識別子があれば呼び出しの形かを
   区別せず `0A000` にする。同じ名前の別名・列参照も拒否する（受け入れる限界）。
-- **残る形と受け皿**: pgjdbc の原文はカタログの表に加え、JOIN を本文に持つ派生表と、派生表を含む文の `$n` が
-  未対応で通らない（#3562）。LATERAL 語の無い相関、系列の派生表の `EXPLAIN`・ビュー・入れ子・LATERAL からの
+- **式の一時領域**: JOIN の入力の射影・ソートキーは、式の評価中に同時に保持する所有値も共有予算の残量で
+  検査する（`ExprProgram::eval_within`）。検査はステップの後なので超過は直前の 1 値まで。木評価に委ねる部分木の
+  途中は見ず、各関数の値ごとの上限で抑える。
+- **残る形と受け皿**: pgjdbc の原文はカタログの表に加え、JOIN を本文に持つ派生表・派生表を含む文の `$n`・
+  派生表の中の `current_schemas` が未対応で通らない（#4532）。LATERAL 語の無い相関、系列の派生表の `EXPLAIN`・ビュー・入れ子・LATERAL からの
   参照は #3534。
   Tx 内の DDL の後の単独の派生表は、最上位の `generate_series` と同じ拒否（#3533）。
 
