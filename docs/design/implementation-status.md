@@ -4745,6 +4745,7 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: `sql_t40_up/sql4530_schema_fn_from.rs`・`wire_sql/wire_schema_fn_from.rs`。PG17 照合: `scripts/pg17_compare/schema_fn_from/`。
 - 追加分: `EXPLAIN`・`COPY ... TO`・`DECLARE`・`INSERT ... SELECT`・CTAS・採番項目の内側と、値が左の JOIN の条件。変更は `core/{schema_fn_scope,ctas_exec,insert_select_exec,insert_explain_exec,explain_verbose_exec,temp_route,routine_call,txn_ctas,txn_ddl}.rs`・`core.rs`・`sql/allowlist.rs`。SCHEMA の DDL を積んだ Tx の CTAS は、内側が 2 関数を含めば FROM の有無によらず閉じる。
 - 対象外: `INSERT ... VALUES`・`UPDATE`・`DELETE`・`RETURNING`・定義の文脈、CTE の本体・派生表の中、JOIN の選択リストの式・`ALL`、裸の `current_schema`、列・式・`$n` の引数ほか（一覧は下の記録先。#4530）。
+- 追加分（書き込み文と行ロック句つき `SELECT`）: `UPDATE`・`DELETE`・`INSERT` の `RETURNING`／`ON CONFLICT`・結合 DML・`MERGE`・データ変更 CTE の副文・`FOR UPDATE` 系で受理した（上の対象外のうち該当分は解消。`INSERT ... VALUES` の要素は未対応のまま）。変更は `core/{schema_fn_scope,dm_cte_exec,row_lock_exec,plpgsql_host}.rs`・`core.rs`・`sql/{udf_call,set_expr,upsert_where,allowlist}.rs`。テスト: `sql_t40_up/sql4530_schema_fn_dml.rs`・`wire_sql/wire_schema_fn_from.rs`。公開 API の変更なし。
 - 記録先: `system-catalog-tenant-boundary.md`「P6 の実装（#4530）」。
 
 ## Issue #4598: 評価済みの行の集計が XX000 になる不具合（SQL-62・RLS-10 ポインタ）

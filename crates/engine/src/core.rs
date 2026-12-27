@@ -12338,6 +12338,12 @@ impl EngineCore {
         // TABLE-33・Issue #1575: TZ 無しの TIMESTAMPTZ リテラル束縛・DDL 既定値の正規化が読む
         // セッション TimeZone を文ごとに張る（`SET TIME ZONE; INSERT` の後続文が新しい値を見る）。
         let _session_tz_scope = session_time_zone_scope(session);
+        // TABLE-27: 2 関数を含む書き込み文は束縛の前に 1 回だけ値を解決する（書き込みはやり直せない）。
+        let _write_schema_fn = if schema_fn_scope::write_calls_schema_fn(parsed) {
+            self.enter_write_schema_fn_scope(ctx, session, None)?
+        } else {
+            None
+        };
         // SQL-37・Issue #1587: INSERT の列 `DEFAULT now()` 系の評価時刻（autocommit は文の開始時刻）。
         let _default_clock_scope = insert_default_clock_scope(parsed, None)?;
         // TABLE-24・Issue #1690: INSERT の `nextval`／`currval`（VALUES・列 DEFAULT）の採番文脈。
@@ -14076,6 +14082,13 @@ impl EngineCore {
         // TABLE-33・Issue #1575: TZ 無しの TIMESTAMPTZ リテラル束縛・DDL 既定値の正規化が読む
         // セッション TimeZone を文ごとに張る（`SET TIME ZONE; INSERT` の後続文が新しい値を見る）。
         let _session_tz_scope = session_time_zone_scope(session);
+        // TABLE-27: 2 関数を含む書き込み文は束縛の前に 1 回だけ値を解決する（書き込みはやり直せない）。
+        let _write_schema_fn = if schema_fn_scope::write_calls_schema_fn(parsed) {
+            let writer = Self::schema_fn_writer(txn)?;
+            self.enter_write_schema_fn_scope(ctx, session, writer)?
+        } else {
+            None
+        };
 
         // SQL-37・Issue #1587: INSERT の列 `DEFAULT now()` 系はトランザクション開始時刻で評価する。
         let _default_clock_scope = insert_default_clock_scope(
@@ -15677,6 +15690,8 @@ impl EngineCore {
                 _ => None,
             };
             let parsed = reparsed.as_ref().unwrap_or(&prepared.dummy_parsed);
+            // 以降のどの列導出の経路も Execute と同じ許可判定にする。
+            let _schema_fn = schema_fn_scope::describe_schema_fn_scope(parsed);
             // Issue #3695: DDL 済みの Tx の `INSERT ... SELECT` は、公告列を共有 write txn から導く
             // （`describe_parsed_in_txn_unscrubbed` と同じ。`ON CONFLICT ON CONSTRAINT` の索引名判定を含む）。
             if let Some((stmt, w)) = Self::insert_select_writer_target(txn, parsed) {
@@ -15707,7 +15722,6 @@ impl EngineCore {
             if let Some(r) = self.describe_view_write_in_txn_writer(session, txn, parsed) {
                 return r;
             }
-            let _schema_fn = schema_fn_scope::describe_schema_fn_scope(parsed);
             self.describe_parsed_in_session_src(
                 session,
                 parsed,
