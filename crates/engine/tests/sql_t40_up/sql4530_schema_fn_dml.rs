@@ -68,7 +68,8 @@ fn texts(v: &[&str]) -> String {
     format!("rows [{}]", cells.join(", "))
 }
 
-// intentional: docs/design/system-catalog-tenant-boundary.md
+// `text` の列への配列の代入は未対応（`ARRAY[..]` の代入と同じ拒否）。
+// tracked: #4530
 #[test]
 fn update_and_delete_accept_schema_functions() {
     let (core, _g) = world("sql4530-dml-ud", false);
@@ -358,26 +359,40 @@ fn prepared_write_follows_the_current_path_and_ledger_is_syntactic() {
     let keyed = "INSERT INTO n (id, ns) VALUES (30, 'k') RETURNING current_schema() \
                  USING OPERATION_ID 'sql4530-dml'";
     ok(&core, &mut s, keyed);
+    // `search_path` が同じ再送（対照）と、変えた後の再送は同じ応答。違う文は別の応答。
+    let same = run(&core, &mut s, keyed);
     run(&core, &mut s, "SET search_path TO public");
-    let again = run(&core, &mut s, keyed);
-    assert!(again.starts_with("23505|"), "{again}");
-    assert!(!again.contains("different"), "{again}");
+    assert_eq!(run(&core, &mut s, keyed), same);
+    let other = run(
+        &core,
+        &mut s,
+        "INSERT INTO n (id, ns) VALUES (31, 'other') RETURNING current_schema() \
+         USING OPERATION_ID 'sql4530-dml'",
+    );
+    assert!(same.starts_with("23505|"), "{same}");
+    assert_ne!(other, same);
 }
 
-/// 2 関数を含む書き込みは 1 回だけ実行する（追記する代入で二重実行が値に現れる）。
+/// 2 関数を含む書き込みは 1 回だけ実行する（行を `id` で絞る追記は、二重実行が値に現れる）。
 #[test]
 fn writes_are_not_repeated() {
     let (core, _g) = world("sql4530-dml-once", false);
     let mut s = alice(&core);
+    let r = core
+        .execute_sql_in_session(
+            &ctx("alice"),
+            &mut s,
+            "UPDATE n SET ns = ns || current_schema() WHERE id = 1 RETURNING current_schema()",
+        )
+        .expect("update");
+    let SqlOutcome::Returning(o) = r else {
+        panic!("returning")
+    };
+    assert_eq!(o.rows_affected, 1);
     ok(
         &core,
         &mut s,
-        "UPDATE n SET ns = ns || current_schema() WHERE ns = 'public' RETURNING current_schema()",
-    );
-    ok(
-        &core,
-        &mut s,
-        "WITH x AS (UPDATE n SET ns = ns || current_schema() WHERE ns = 'other' \
+        "WITH x AS (UPDATE n SET ns = ns || current_schema() WHERE id > 3 \
          RETURNING current_schema()) SELECT ns FROM m WHERE ns = current_schema()",
     );
     ok(
@@ -391,59 +406,56 @@ fn writes_are_not_repeated() {
     );
 }
 
-/// 外側の文が 2 関数を使っても、トリガの `WHEN` と本体の代入へは値を渡さない（使わない場合と同じ結果）。
-// intentional: docs/design/system-catalog-tenant-boundary.md
+/// 外側の文が 2 関数を使っても、トリガ本体の DML へは値を渡さない。本体の 2 関数は、外側の文の書き方に
+/// 依らず同じ拒否になる。
+// tracked: #4530
 #[test]
-fn triggers_do_not_see_the_outer_value() {
-    for (label, create) in [
+fn trigger_bodies_do_not_see_the_outer_value() {
+    for (i, (body, code)) in [
         (
-            "body",
-            "CREATE TRIGGER g BEFORE UPDATE ON s0.tr FOR EACH ROW EXECUTE FUNCTION trg()",
+            "UPDATE blog SET ns = current_schema() WHERE id = 1;",
+            "42601|",
         ),
-        (
-            "when",
-            "CREATE TRIGGER g BEFORE UPDATE ON s0.tr FOR EACH ROW \
-             WHEN (NEW.ns = current_schema()) EXECUTE FUNCTION keep()",
-        ),
-    ] {
-        let (core, _g) = world(&format!("sql4530-dml-trigger-{label}"), false);
+        ("DELETE FROM blog WHERE ns = current_schema();", "0A000|"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (core, _g) = world(&format!("sql4530-dml-trigger-{i}"), false);
         for q in [
+            "CREATE TABLE blog (id BIGINT PRIMARY KEY, ns TEXT)",
+            "INSERT INTO blog (id, ns) VALUES (1, 'x')",
             "CREATE TABLE s0.tr (id BIGINT PRIMARY KEY, ns TEXT)",
             "INSERT INTO s0.tr (id, ns) VALUES (1, 'a'), (2, 'b')",
-            "CREATE FUNCTION trg() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
-             NEW.ns := current_schema(); RETURN NEW; END $$",
-            "CREATE FUNCTION keep() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
-             RETURN NEW; END $$",
         ] {
             auto(&core, "alice", q);
         }
-        let mut s = alice(&core);
-        let created = run(&core, &mut s, create);
-        if label == "when" && !created.starts_with("CreateTrigger") {
-            // `WHEN` の定義が 2 関数を受理しない場合は、値が漏れる経路が無い。
-            assert!(
-                created.starts_with("42") || created.starts_with("0A000|"),
-                "{created}"
-            );
-            continue;
-        }
-        assert!(created.starts_with("CreateTrigger"), "{created}");
-        let plain = run(&core, &mut s, "UPDATE s0.tr SET ns = 's0' WHERE id = 1");
-        let with_fn = run(
+        auto(
             &core,
-            &mut s,
-            "UPDATE s0.tr SET ns = current_schema() WHERE id = 2",
+            "alice",
+            &format!(
+                "CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN {body} RETURN NEW; END $$"
+            ),
         );
-        assert_eq!(with_fn, plain, "{label}");
-        // 本体の値は外側の文の書き方に依らない。
-        let stored = read(&core, "alice", "SELECT ns FROM s0.tr ORDER BY id");
-        let cells: Vec<&str> = stored
-            .trim_start_matches("rows [")
-            .trim_end_matches(']')
-            .split("], ")
-            .map(|c| c.trim_end_matches(']'))
-            .collect();
-        assert_eq!(cells.first(), cells.last(), "{label}: {stored}");
+        auto(
+            &core,
+            "alice",
+            "CREATE TRIGGER g BEFORE UPDATE ON s0.tr FOR EACH ROW EXECUTE FUNCTION f()",
+        );
+        let mut s = alice(&core);
+        for sql in [
+            "UPDATE s0.tr SET ns = 'q' WHERE id = 1",
+            "UPDATE s0.tr SET ns = current_schema() WHERE id = 2",
+        ] {
+            let r = run(&core, &mut s, sql);
+            assert!(r.starts_with(code), "{body} {sql}: {r}");
+            let mut t = core.new_session_transaction();
+            tx_ok(&core, &mut s, &mut t, "BEGIN");
+            let r = verdict(&tx_as(&core, "alice", &mut s, &mut t, sql));
+            assert!(r.starts_with(code), "{body} {sql}: {r}");
+            tx_ok(&core, &mut s, &mut t, "ROLLBACK");
+        }
+        assert_eq!(rows(&core, "SELECT ns FROM public.blog"), texts(&["x"]));
     }
 }
 
@@ -477,6 +489,8 @@ fn other_tenants_do_not_change_the_responses() {
         "INSERT INTO n (id, ns) VALUES (9, 'z') RETURNING current_schemas(true)",
         "DELETE FROM n WHERE ns = current_schema() RETURNING current_schema()",
         "SELECT current_schemas(false) FROM public.n FOR UPDATE",
+        "UPDATE public.t SET body = current_schema() WHERE id = 1 RETURNING body",
+        "DELETE FROM public.t WHERE body <> current_schema() RETURNING id",
     ];
     let [alone, shared] = [false, true].map(|with_others| {
         let (core, g) = world(&format!("sql4530-dml-tenants-{with_others}"), with_others);
@@ -499,6 +513,65 @@ fn other_tenants_do_not_change_the_responses() {
     for r in &shared {
         assert!(!r.contains("bobonly") && !r.contains('#'), "{r}");
     }
+}
+
+/// ビュー経由・述語のサブクエリ・`MERGE` の元・副文を読む主クエリでも、値は文の `search_path` に従う。
+#[test]
+fn view_subquery_merge_source_and_cte_main() {
+    let (core, _g) = world("sql4530-dml-forms", false);
+    auto(&core, "alice", "CREATE VIEW vw AS SELECT id, ns FROM n");
+    let mut s = alice(&core);
+    for (sql, want) in [
+        (
+            "UPDATE vw SET ns = current_schema() WHERE ns = current_schema() RETURNING current_schema()",
+            texts(&["s0"]),
+        ),
+        (
+            "DELETE FROM vw WHERE ns = current_schema() AND id = 2 RETURNING current_schema()",
+            texts(&["s0"]),
+        ),
+        (
+            "WITH x AS (UPDATE n SET ns = 'k' WHERE id > 3 RETURNING ns) \
+             SELECT ns FROM x WHERE ns <> current_schema()",
+            texts(&["k"]),
+        ),
+    ] {
+        let parsed = core.parse_sql(sql).expect("parse");
+        core.describe_parsed_in_session(&s, &parsed)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(run(&core, &mut s, sql), want, "{sql}");
+    }
+    ok(
+        &core,
+        &mut s,
+        "MERGE INTO public.n USING (SELECT id, current_schema() AS ns FROM public.m) b ON n.id = b.id \
+         WHEN MATCHED THEN UPDATE SET ns = b.ns",
+    );
+    assert_eq!(rows(&core, BY_ID), texts(&["s0", "s0", "s0"]));
+    ok(
+        &core,
+        &mut s,
+        "DELETE FROM n WHERE id IN (SELECT id FROM public.n WHERE ns = current_schema())",
+    );
+    assert_eq!(rows(&core, BY_ID), "rows []");
+}
+
+/// 読み取りの側で開かない形は、書き込み側が 2 関数を使うかに依らず閉じる。
+// tracked: #4530
+#[test]
+fn closed_read_shapes_stay_closed_inside_writes() {
+    let (core, _g) = world("sql4530-dml-closed-read", false);
+    auto(&core, "alice", "CREATE TABLE k (id BIGINT PRIMARY KEY)");
+    let mut s = alice(&core);
+    for returning in ["", " RETURNING id", " RETURNING current_schema()"] {
+        let sql = format!(
+            "INSERT INTO k (id) SELECT x FROM generate_series(1, 2) AS g(x) \
+             WHERE current_schema() = 's0'{returning}"
+        );
+        let r = run(&core, &mut s, &sql);
+        assert!(r.starts_with("0A000|"), "{sql}: {r}");
+    }
+    assert_eq!(rows(&core, "SELECT id FROM public.k"), "rows []");
 }
 
 /// 残る拒否は固定の文言で閉じ、何も書かない。

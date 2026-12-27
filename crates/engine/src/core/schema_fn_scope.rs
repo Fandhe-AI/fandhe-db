@@ -347,7 +347,11 @@ fn drive<S, T>(
     mut run: impl FnMut(&mut S) -> Result<T, SqlSurfaceError>,
 ) -> Result<T, SqlSurfaceError> {
     match resolution {
-        Resolution::None => return run(state),
+        // 開かない形は、外側の書き込み文が張った値も使わせない（書き込み側の書き方で受理が変わらないように）。
+        Resolution::None => {
+            let _mask = SchemaFnScope::mask();
+            return run(state);
+        }
         Resolution::Eager => {
             let values = values(state)?;
             let _scope = SchemaFnScope::enter(SchemaFnMode::Values(values));

@@ -20,7 +20,7 @@ Q MERGE INTO public.d4530 USING public.e4530 b ON d4530.id = b.id WHEN MATCHED A
 Q DELETE FROM public.d4530 USING public.e4530 b WHERE d4530.id = b.id AND d4530.id = 5 RETURNING current_schema()
 Q SELECT id, ns FROM public.d4530 ORDER BY id
 # === データ変更 CTE の副文
-Q WITH x AS (UPDATE public.d4530 SET ns = current_schema() WHERE ns = 'z' RETURNING current_schema() AS s) SELECT s FROM x
+Q WITH x AS (UPDATE public.d4530 SET ns = current_schema() WHERE id > 8 AND id < 10 RETURNING current_schema() AS s) SELECT s FROM x
 # === 行ロック句
 Q SELECT id FROM public.d4530 WHERE ns = current_schema() ORDER BY id FOR UPDATE
 Q SELECT current_schema() FROM public.d4530 WHERE id = 1 FOR SHARE NOWAIT

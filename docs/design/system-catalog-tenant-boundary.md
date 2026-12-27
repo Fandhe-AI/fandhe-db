@@ -385,7 +385,9 @@ libpq の実測（`scripts/target_session_attrs_compare.sh`。`postgres:17.11` �
 - 値は SCHEMA を持つ永続側のコアで解決する（一時表の走査と書き込み・`EXPLAIN (FORMAT JSON)` も同じ）
 - 書き込み文（`UPDATE`・`DELETE` の `SET`・`WHERE`・`RETURNING`、`INSERT` の `RETURNING` と `ON CONFLICT DO UPDATE`、結合 DML と `MERGE` の代入式・挿入値・`RETURNING`、データ変更 CTE の副文、ビュー経由、`EXPLAIN [ANALYZE]` の DML）はやり直せないため、構文上 2 関数を含む文（述語のサブクエリはトークン列で判定）だけが束縛の前に 1 回解決する。含まない文は照会しない。台帳の文ハッシュは構文から作り、値を材料にしない
 - 行ロック句つき `SELECT` は writer の取得を済ませてから読み取りだけを解決で包む。`SKIP LOCKED` で読み飛ばす場合の列の導出も同じ
-- トリガ関数の本体と `WHEN` へは、発火元の文の値を渡さない（本体の文は自分の解決を行う）
+- トリガ関数の本体と `WHEN` へは、発火元の文の値を渡さない。本体の DML の 2 関数は従来どおり拒否する
+- 読み取りの側で開かない形（`FROM` の関数呼び出し・再帰 CTE）は、書き込み文の内側でも閉じたまま
+- `MERGE` の元の問い合わせは、文全体の値の区間で評価する
 - `DECLARE` は宣言時に行を確定するため、値も宣言時のもの
 - CTAS の配列の列（`current_schemas(..)` の射影）は、CTAS が配列の列を未対応のため `0A000`（`WITH NO DATA` は受理）
 - SCHEMA の DDL を積んだ Tx の CTAS は、内側に 2 関数があれば FROM の有無によらず固定文言の `0A000`
@@ -442,6 +444,7 @@ COPY (SELECT id FROM n4530 WHERE ns = ANY (current_schemas(false)) ORDER BY id) 
 | `INSERT ... VALUES` の要素 | 解析時に定数へ畳むため、公開 enum の variant 追加と、構文から台帳ハッシュを作る設計が要る |
 | 結合 DML の `WHERE`・`MERGE ... ON` | JOIN の条件と同じ専用の葉の文法 |
 | `PARTITIONED` の文 | チャンクをまたいで値を固定する保証が無い |
+| トリガ本体の DML | 本体の実行は発火元の文と別の経路で、値の解決を持たない |
 | JOIN の選択リストの式 | 選択リストは列参照と集計だけを受け付け、公開 enum の variant 追加も要る |
 | CTE の本体・派生表の中 | 本体の文法が式の射影と式述語を受け付けない |
 | データ変更 CTE の FROM の無い主クエリ | FROM の無い主クエリ自体が未対応 |
