@@ -705,7 +705,11 @@ fn join_expression_keys_match_oracle() {
         ] {
             let got = run(&core, ctx, sql);
             if sql.contains("owner || tag") {
-                assert!(!got.is_empty(), "{tenant} {ap} {sql}");
+                // `dw.tag` は `t<id>` なので、キーは `<dv の tenant>t<id>`。
+                let want = oracle_by_key(&tuples, false, |a, _| {
+                    Some(KeyVal::Text(format!("{}t{}", a.0, a.1)))
+                });
+                assert_eq!(got, want, "{tenant} {ap} {sql}");
             } else {
                 assert_eq!(got, plus, "{tenant} {ap} {sql}");
             }
@@ -2747,6 +2751,23 @@ fn join_expression_keys_keep_column_privileges_and_have_no_side_effects() {
         ),
         Ok(())
     );
+    // 引用付きの列 `"true"` を含むキーも、列単位の権限判定を通る（列の付与が無ければ `42501`）。
+    for sql in [
+        "CREATE TABLE t3 (n INTEGER, \"true\" TEXT)",
+        "INSERT INTO t3 (n, \"true\") VALUES (1, 'x') USING OPERATION_ID 'op-p3'",
+        "GRANT SELECT (n) ON t3 TO r",
+    ] {
+        core.execute_sql_in_session(&ctx, &mut owner, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    for sql in [
+        "SELECT DISTINCT ON (\"true\") n FROM t3",
+        "SELECT DISTINCT ON (\"true\" || 'q') n FROM t3",
+        "SELECT DISTINCT ON (n) n FROM t3 ORDER BY n, \"true\"",
+    ] {
+        let got = code_as_r(&mut r, sql).expect_err(sql);
+        assert_eq!(got.0, "42501", "{sql}: {}", got.1);
+    }
     let show = |owner: &mut SessionState| {
         core.execute_sql_in_session(&ctx, owner, "SELECT current_setting('app.x', true)")
             .map(|o| format!("{o:?}"))
@@ -2926,4 +2947,211 @@ fn join_expression_key_errors_name_the_user_column() {
             assert_eq!(err_of(&core, ctx, sql).0, "42601", "{tenant} {ap} {sql}");
         }
     });
+}
+
+/// 列名が `true`・`null`・`false`・`current_date` の表 `qk` と、それらを持たない表 `qn`。
+fn build_keyword_columns(label: &str) -> (EngineCore, CleanupGuard) {
+    let path = unique_db_path(label);
+    let guard = CleanupGuard(path.clone());
+    let storage = Storage::open(&path).expect("open storage");
+    let columns = |extra: &[(&str, ColumnType)]| {
+        let mut v = vec![
+            ColumnDef::new("embedding", ColumnType::Vector(DIM as u32), false),
+            ColumnDef::new("n", ColumnType::Integer, false),
+        ];
+        v.extend(
+            extra
+                .iter()
+                .map(|(name, ty)| ColumnDef::new(*name, ty.clone(), false)),
+        );
+        v
+    };
+    let words = [
+        ("true", ColumnType::Text),
+        ("null", ColumnType::Text),
+        ("false", ColumnType::Boolean),
+        ("current_date", ColumnType::Text),
+    ];
+    storage
+        .create_table(&TableSchema::new("qk", columns(&words)))
+        .expect("create qk");
+    storage
+        .create_table(&TableSchema::new("qn", columns(&[])))
+        .expect("create qn");
+    for (tenant_no, tenant) in TENANTS.iter().enumerate() {
+        let ctx = ctx_for(tenant, true);
+        // 公開行は `tenant-a` が持つ 3 行だけ。他テナントは private 行を持つ。
+        let (vis, base) = if tenant_no == 0 {
+            (Visibility::Public, 0)
+        } else {
+            (Visibility::Private, 10 * tenant_no as i32)
+        };
+        for i in 1..=3i32 {
+            let n = base + i;
+            let vector = Value::Vector(vec![0.0f32; DIM]);
+            for (table, values) in [
+                (
+                    "qk",
+                    vec![
+                        vector.clone(),
+                        Value::Integer(n),
+                        Value::Text(format!("t{n:02}")),
+                        Value::Text(format!("n{n:02}")),
+                        Value::Bool(i > 1),
+                        Value::Text(format!("c{n:02}")),
+                    ],
+                ),
+                ("qn", vec![vector.clone(), Value::Integer(n)]),
+            ] {
+                engine::tenant::insert_typed_row(
+                    &storage,
+                    table,
+                    &ctx,
+                    n as u64,
+                    vis,
+                    &values,
+                    &engine::recovery::required_op_id::OperationId::parse(&format!(
+                        "op-{table}-{n}"
+                    ))
+                    .expect("valid operation_id"),
+                )
+                .expect("insert row");
+            }
+        }
+    }
+    (
+        EngineCore::from_storage(storage, Box::new(CpuScalarProvider)),
+        guard,
+    )
+}
+
+/// 1 列目（整数 `n`）の並び。
+fn ns(core: &EngineCore, ctx: &PolicyContext, sql: &str) -> Vec<i64> {
+    core.execute_sql(ctx, sql)
+        .unwrap_or_else(|e| panic!("{sql}: {} {e}", e.wire_code()))
+        .rows
+        .iter()
+        .map(|r| match &r.cells[0] {
+            Cell::SignedInteger(n) => *n,
+            o => panic!("n: {o:?}"),
+        })
+        .collect()
+}
+
+/// 式キーの中の引用付き `"true"`・`"null"` は列参照で、単一表の同じキーと結果が一致する
+/// （ON キー・`ORDER BY`・`WITH` 主クエリ・派生表と LATERAL を入力にする JOIN）。
+#[test]
+fn quoted_keyword_columns_in_distinct_on_keys_match_single_table() {
+    let (core, _g) = build_keyword_columns("sql25-don-ctx-jquoted");
+    let ctx = ctx_for("tenant-a", false);
+    for key in [
+        r#"("true" || 'x')"#,
+        r#"("null" || 'x')"#,
+        r#"(("true"))"#,
+        r#"(("null"))"#,
+        r#""true" || "null""#,
+        r#"coalesce("null", 'z')"#,
+        r#"CASE WHEN n > 0 THEN "null" ELSE 'z' END"#,
+        r#""current_date""#,
+    ] {
+        // JOIN 側は `n` が両表にあるため修飾する。
+        let join_key = key.replace("WHEN n", "WHEN a.n");
+        // 単一表の走査の `ORDER BY` は演算子式を受理しないため、キー順（昇順）だけを比べる。
+        let single = format!("SELECT DISTINCT ON ({key}) n FROM qk");
+        assert_eq!(ns(&core, &ctx, &single), vec![1, 2, 3], "{single}");
+        for (dir, want) in [("ASC", vec![1, 2, 3]), ("DESC", vec![3, 2, 1])] {
+            for sql in [
+                format!(
+                    "SELECT DISTINCT ON ({join_key}) a.n FROM qk a JOIN qn b ON a.n = b.n \
+                     ORDER BY {join_key} {dir}"
+                ),
+                format!(
+                    "WITH c AS (SELECT n FROM qn) SELECT DISTINCT ON ({join_key}) a.n \
+                     FROM qk a JOIN c ON a.n = c.n ORDER BY {join_key} {dir}"
+                ),
+                format!(
+                    "SELECT DISTINCT ON ({join_key}) a.n FROM qk a JOIN (SELECT n FROM qn) t \
+                     ON a.n = t.n ORDER BY {join_key} {dir}"
+                ),
+                format!(
+                    "SELECT DISTINCT ON ({join_key}) a.n FROM qk a, \
+                     LATERAL (SELECT n FROM qn WHERE qn.n = a.n) s ORDER BY {join_key} {dir}"
+                ),
+            ] {
+                assert_eq!(ns(&core, &ctx, &sql), want, "{sql}");
+            }
+        }
+    }
+}
+
+/// 引用付きの列と裸のリテラルは別の式で、`BOOLEAN` の列 `"false"` は単一表と同じ `22000`。
+/// 同じ名前の列が両表にあれば曖昧参照 `42702`。
+#[test]
+fn quoted_keyword_columns_are_not_literals_in_distinct_on_keys() {
+    let (core, _g) = build_keyword_columns("sql25-don-ctx-jquoted-err");
+    let from = "FROM qk a JOIN qn b ON a.n = b.n";
+    each_viewer(|tenant, ap, ctx| {
+        for (key, order) in [
+            (r#""true" || 'x'"#, "true || 'x'"),
+            ("true || 'x'", r#""true" || 'x'"#),
+        ] {
+            let sql = format!("SELECT DISTINCT ON ({key}) a.n {from} ORDER BY {order}");
+            assert_eq!(err_of(&core, ctx, &sql).0, "42P10", "{tenant} {ap} {sql}");
+        }
+        let case = r#"CASE WHEN n > 0 THEN "false" ELSE true END"#;
+        let single = err_of(
+            &core,
+            ctx,
+            &format!("SELECT DISTINCT ON ({case}) n FROM qk"),
+        );
+        assert_eq!(single.0, "22000", "{tenant} {ap}");
+        let join = err_of(
+            &core,
+            ctx,
+            &format!(
+                "SELECT DISTINCT ON ({}) a.n {from}",
+                case.replace("WHEN n", "WHEN a.n")
+            ),
+        );
+        assert_eq!(join, single, "{tenant} {ap}");
+        for key in [r#""true" || 'x'"#, r#"("null")"#] {
+            let sql = format!("SELECT DISTINCT ON ({key}) a.n FROM qk a JOIN qk b ON a.n = b.n");
+            assert_eq!(err_of(&core, ctx, &sql).0, "42702", "{tenant} {ap} {sql}");
+        }
+    });
+}
+
+/// 引用なしの `CURRENT_DATE`・`CURRENT_TIMESTAMP` だけのキーは、単一表と同じく文で 1 つの値になる。
+#[test]
+fn join_bare_value_function_keys_match_single_table() {
+    let (core, _g) = build_keyword_columns("sql25-don-ctx-jnow");
+    let ctx = ctx_for("tenant-a", false);
+    let from = "FROM qk a JOIN qn b ON a.n = b.n";
+    // 現在時刻の関数はセッションの入口だけが受理する。
+    let session_ns = |sql: &str| {
+        let mut s = engine::sql::mode::SessionState::default();
+        match core.execute_sql_in_session(&ctx, &mut s, sql) {
+            Ok(engine::sql::SqlOutcome::Query(q)) => Ok(q
+                .rows
+                .iter()
+                .map(|r| r.cells[0].clone())
+                .collect::<Vec<_>>()),
+            Ok(o) => panic!("{sql}: {o:?}"),
+            Err(e) => Err(e.wire_code().to_string()),
+        }
+    };
+    for key in ["CURRENT_DATE", "CURRENT_TIMESTAMP", "current_timestamp(3)"] {
+        for sql in [
+            format!("SELECT DISTINCT ON ({key}) n FROM qk ORDER BY {key}, n DESC"),
+            format!("SELECT DISTINCT ON ({key}) a.n {from} ORDER BY {key}, a.n DESC"),
+        ] {
+            assert_eq!(session_ns(&sql), Ok(vec![Cell::SignedInteger(3)]), "{sql}");
+        }
+        let mismatch = format!("SELECT DISTINCT ON ({key}) a.n {from} ORDER BY a.n");
+        assert_eq!(
+            session_ns(&mismatch),
+            Err("42P10".to_string()),
+            "{mismatch}"
+        );
+    }
 }

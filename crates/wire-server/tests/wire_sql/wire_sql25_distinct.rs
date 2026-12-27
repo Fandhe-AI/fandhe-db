@@ -850,3 +850,66 @@ fn distinct_on_join_expression_keys_over_simple_and_extended() {
         assert_eq!(read_ready_for_query_status(&mut stream), b'I', "{sql}");
     }
 }
+
+/// Issue #4586: JOIN の式キーの引用付き `"true"`・`"null"` は、簡易・拡張クエリの両方で列参照になる。
+/// 引用なしの `CURRENT_DATE` だけのキーは文で 1 つの値になる。
+#[test]
+fn distinct_on_join_quoted_keyword_column_keys_over_simple_and_extended() {
+    let path = temp_db::unique_db_path("wire-sql25-distinct-quoted");
+    let _guard = temp_db::CleanupGuard(path.clone());
+    let storage = Storage::open(&path).expect("open storage");
+    let ctx = PolicyContext::new("tenant-a").expect("valid tenant");
+    for table in ["k", "u"] {
+        let mut columns = vec![ColumnDef::new("embedding", ColumnType::Vector(2), false)];
+        if table == "k" {
+            columns.push(ColumnDef::new("true", ColumnType::Text, false));
+            columns.push(ColumnDef::new("null", ColumnType::Text, false));
+        }
+        storage
+            .create_table(&TableSchema::new(table, columns))
+            .expect("create table");
+        for id in 1..=3u64 {
+            let mut values = vec![Value::Vector(vec![1.0, 0.0])];
+            if table == "k" {
+                values.push(Value::Text(format!("t{id}")));
+                values.push(Value::Text(format!("n{id}")));
+            }
+            engine::tenant::insert_typed_row(
+                &storage,
+                table,
+                &ctx,
+                id,
+                Visibility::Public,
+                &values,
+                &engine::recovery::required_op_id::OperationId::parse(&format!("op-{table}-{id}"))
+                    .expect("valid operation_id"),
+            )
+            .expect("insert row");
+        }
+    }
+    let core = Arc::new(EngineCore::from_storage(
+        storage,
+        Box::new(CpuScalarProvider),
+    ));
+    let (mut stream, _users_path) = spawn_with_alice(core);
+    for key in [
+        r#""true" || 'x'"#,
+        r#""null" || 'x'"#,
+        r#"coalesce("null", 'z')"#,
+    ] {
+        assert_rows_over_both(
+            &mut stream,
+            &format!(
+                "SELECT DISTINCT ON ({key}) a.id FROM k a JOIN u b ON a.id = b.id \
+                 ORDER BY {key} DESC"
+            ),
+            &[&["3"], &["2"], &["1"]],
+        );
+    }
+    assert_rows_over_both(
+        &mut stream,
+        "SELECT DISTINCT ON (CURRENT_DATE) a.id FROM k a JOIN u b ON a.id = b.id \
+         ORDER BY CURRENT_DATE, a.id DESC",
+        &[&["3"]],
+    );
+}

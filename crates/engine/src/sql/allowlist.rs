@@ -13845,7 +13845,8 @@ impl<'a> Parser<'a> {
     }
 
     /// 現在位置（任意個の `(` を挟む）が引用付きの `"true"`・`"false"`・`"null"` か。
-    /// 引用の位置は、字句段が `current_schemas` の引数に残した印から [`Self::new`] が記録する。
+    /// 引用の位置は、字句段が `current_schemas` の引数と `DISTINCT ON` のキー位置に残した印から
+    /// [`Self::new`] が記録する。
     fn starts_with_quoted_keyword(&self) -> bool {
         let mut i = self.pos;
         while matches!(self.tokens.get(i), Some(Token::Punct('('))) {
@@ -24639,8 +24640,15 @@ impl<'a> Parser<'a> {
         )?))
     }
 
-    /// 列名 1 語だけのキーか（直後がキーの終端）。
+    /// 列名 1 語だけのキーか（直後がキーの終端）。引用なしの SQL 値関数（`CURRENT_DATE` 等）は
+    /// 列名ではなく式として読む。
     fn peek_is_bare_join_key(&self) -> bool {
+        if matches!(self.peek(), Some(Token::Ident(w))
+            if !self.quoted_null.contains(&self.pos)
+                && ValueFunctionKind::from_keyword(w).is_some())
+        {
+            return false;
+        }
         if !matches!(
             self.peek(),
             Some(Token::Ident(_) | Token::QuotedBoolWord(_) | Token::QualifiedIdent { .. })
@@ -24661,11 +24669,11 @@ impl<'a> Parser<'a> {
     /// 畳む。定数リテラルは `42601`、組み込み以外の呼び出し（ルーチン・連番・設定）は `0A000`。
     fn parse_join_expr_key(&mut self) -> Result<JoinKeyTarget, SqlSurfaceError> {
         use crate::sql::udf_call::Expr;
-        // `(true)` は定数（PostgreSQL は非整数の定数キーを `42601` にする）。
+        // `(true)` は定数（PostgreSQL は非整数の定数キーを `42601` にする）。引用付きの `"true"` は列。
         let constant_word = matches!(
             join_key_lone_word(join_key_tokens(&self.tokens, self.pos)),
             Some(w) if w.eq_ignore_ascii_case("true") || w.eq_ignore_ascii_case("false")
-        );
+        ) && !self.starts_with_quoted_keyword();
         let has_predicate = join_key_has_predicate(join_key_tokens(&self.tokens, self.pos));
         let prev = self.dml_from_set_refs.replace(Vec::new());
         // 式の中の `true`／`false`／`NULL` は列参照ではなくリテラルとして読む。
@@ -24699,7 +24707,9 @@ impl<'a> Parser<'a> {
                 "non-integer constant in DISTINCT ON or ORDER BY",
             )),
             _ => {
-                if crate::sql::udf_call::first_non_builtin_call_with(&expr, true, true).is_some() {
+                if crate::sql::udf_call::first_non_builtin_call_with(&expr, true, true, false)
+                    .is_some()
+                {
                     return Err(SqlSurfaceError::feature_not_supported(
                         "SELECT DISTINCT ON over a JOIN supports only built-in functions in keys",
                     ));
@@ -32243,7 +32253,11 @@ pub(super) fn parse_with_clause_and_main(
 ) -> Result<(Vec<super::cte::CteDef>, Vec<Token>), SqlSurfaceError> {
     let mut p = Parser::new(tokens).with_nesting_limits(limits);
     let ctes = p.parse_with_clause()?;
-    Ok((ctes, p.remaining().to_vec_registered()))
+    // 主クエリは引用の印を保つため元のトークン列から切り出す。
+    Ok((
+        ctes,
+        tokens.get(p.pos..).unwrap_or_default().to_vec_registered(),
+    ))
 }
 
 /// 派生表の本文 `ctes[idx]` の公開列名を静的に導く（SQL-62・Issue #1865。`sql::derived_table` が
@@ -32588,10 +32602,13 @@ fn validate_with_statement(
     // SQL-63・Issue #1876: 最上位の実行入口だけが、文末の `USING OPERATION_ID` を主クエリから
     // 切り離して受理する（読み取り入口・DM CTE なしの `WITH` は従来どおり余剰トークンで `42601`）。
     let execute_dm = has_dm && dm_mode == DmWith::Execute;
+    // 主クエリは元のトークン列から切り出す（`Parser` の複製は引用の印を落としているため、
+    // 引用付きの列 `"true"` 等がリテラルに化ける。長さと位置は複製と 1 対 1）。
+    let after_with = tokens.get(p.pos..).unwrap_or_default();
     let (main_src, operation_id) = if execute_dm {
-        split_trailing_operation_id(p.remaining())?
+        split_trailing_operation_id(after_with)?
     } else {
-        (p.remaining(), None)
+        (after_with, None)
     };
     // Issue #1861（SQL-62）: セッションの最上位 SELECT の入口に限り、JOIN の主クエリで CTE を入力として
     // 参照できる。InlineOnly（ビュー本文・cursor・COPY・CTAS・サブクエリ内側）は従来どおり下の単一表の
