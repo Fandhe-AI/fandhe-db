@@ -11,7 +11,7 @@ Prisma の migrate は初期化で `SELECT pg_advisory_lock(72707369)` を送る
 
 ### D1 受理する形
 
-- 投影が呼び出し 1 項目だけで、他の句も式キーも無い `FROM` なし `SELECT`（専用形）だけを、最上位の実行入口が解釈する（`set_config` と同じ方式）。別名と `pg_catalog.` 修飾は可
+- 投影が呼び出し 1 項目だけで、`WHERE`・`HAVING`・`LIMIT`・`OFFSET` と、出力項目に無い式キーを持たない `FROM` なし `SELECT`（専用形）だけを、最上位の実行入口が解釈する（`set_config` と同じ方式）。別名と `pg_catalog.` 修飾は可
 - それ以外の位置は、束縛段が固定文言の `0A000` にする（FROM のある文・複数項目・式の内側・CTAS・再帰 CTE・`DO`・ルーチンの呼び出し）。関数呼び出しを文法として受けない位置（`NOT f()`・`EXPLAIN`・`COPY`・ビュー本文・`CHECK`・`DEFAULT`）は構文の段の `42601`。`LANGUAGE sql` の関数の定義は通るが、呼び出しが `0A000` になる
 - Parse・Bind・Describe はロックを取らない
 

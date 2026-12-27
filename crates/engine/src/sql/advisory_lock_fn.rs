@@ -34,7 +34,8 @@ const PROVIDED: [(&str, AdvisoryFn); 4] = [
 ];
 
 /// アドバイザリロックの関数名の一覧（提供する 4 名と、提供せず `0A000` にする 7 名）。
-/// 名前の予約・束縛段の拒否・`pg_catalog.` 修飾の除去が共有する。
+/// 名前の予約と束縛段の拒否が共有する。`pg_catalog.` 修飾の除去の一覧（`pg_catalog_name`）は
+/// 同じ名前を別に持ち、各名が含まれることをそちらの単体テストで固定する。
 pub(crate) const FUNCTION_NAMES: [&str; 11] = [
     "pg_advisory_lock",
     "pg_try_advisory_lock",

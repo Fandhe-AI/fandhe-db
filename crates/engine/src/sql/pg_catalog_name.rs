@@ -612,6 +612,13 @@ mod tests {
     }
 
     #[test]
+    fn every_advisory_lock_function_is_listed() {
+        for name in crate::sql::advisory_lock_fn::FUNCTION_NAMES {
+            assert!(FUNCTIONS.contains(&name), "{name}");
+        }
+    }
+
+    #[test]
     fn deeply_nested_qualified_calls_are_resolved() {
         let n = 1000;
         let sql = format!(
