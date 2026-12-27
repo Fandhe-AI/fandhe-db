@@ -477,7 +477,7 @@ pgjdbc の `TypeInfoCache`（REL42.7.8、`TypeInfoCache.java` の L253-266・L41
 | 次元が `bigint` | `42883` | 受理（`array_length` と同じ） |
 | 多次元の配列定数 | 次元ごとの長さ | `0A000`（多次元の定数が無い） |
 | 下限つきリテラル | 受理 | `22P02` |
-| 系列の引数の UDF（宣言的・`LANGUAGE sql`）・`nextval` | 受理 | `0A000` |
+| 系列の引数の `LANGUAGE sql` 関数・`nextval` | 受理 | `0A000` |
 | 同名の関数（`generate_series`）を持つセッションの LATERAL の系列 | 受理（組み込みが先） | `0A000` |
 | 系列の派生表の入れ子（単独・JOIN の入力） | 受理 | `0A000` |
 | 系列の派生表の配列列を引数にする `LATERAL unnest` | 受理 | `0A000` |
