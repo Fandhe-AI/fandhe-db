@@ -377,6 +377,13 @@ fn lateral_world(label: &str, with_others: bool) -> (EngineCore, crate::temp_db:
         auto(&core, "alice", q);
     }
     if with_others {
+        // 他テナントの同名の関数は、LATERAL の系列の受理を変えない。
+        auto(
+            &core,
+            "bob",
+            "CREATE FUNCTION generate_series(a int, b int) RETURNS SETOF int LANGUAGE sql \
+             AS $$SELECT 9$$",
+        );
         auto(
             &core,
             "bob",
@@ -588,7 +595,15 @@ fn nested_and_lateral_references_to_a_series_derived_table_stay_unsupported() {
     ] {
         assert_eq!(run(&core, &mut s, &sql), NOT_REFERENCEABLE, "{sql}");
     }
-    let sql = format!("SELECT * FROM {inner}, LATERAL (SELECT x.r) AS u");
+    // `WHERE` で相関する LATERAL 副問い合わせは受理する。
+    let sql = format!(
+        "SELECT x.r, u.id FROM {inner} AS x, LATERAL (SELECT id FROM ns WHERE id = x.r) AS u"
+    );
+    assert_eq!(
+        run(&core, &mut s, &sql),
+        int_rows(&[&[Some(1), Some(1)], &[Some(2), Some(2)]])
+    );
+    let sql = format!("SELECT * FROM {inner} AS x, LATERAL (SELECT x.r) AS u");
     let out = run(&core, &mut s, &sql);
     assert!(out.starts_with("42601|"), "{sql}: {out}");
 }

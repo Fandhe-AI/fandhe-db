@@ -7,6 +7,7 @@ Q SELECT d.id, s.r FROM d4532 AS d JOIN LATERAL generate_series(1, array_upper(d
 Q SELECT d.id, s.r FROM d4532 AS d LEFT JOIN LATERAL generate_series(1, array_upper(d.arr, 1)) AS s(r) ON true ORDER BY d.id, s.r
 Q SELECT d.id, s.r, s.o FROM d4532 AS d, LATERAL generate_series(2, array_upper(d.arr, 1)) WITH ORDINALITY AS s(r, o)
 Q SELECT s.r FROM d4532 AS d, LATERAL generate_series(1, array_upper(d.arr, 2)) AS s(r)
+Q SELECT x.r, u.id FROM (SELECT * FROM generate_series(1, 2) AS s(r)) AS x, LATERAL (SELECT id FROM d4532 WHERE id = x.r) AS u ORDER BY x.r
 Q SELECT s.r FROM d4532 AS d, LATERAL generate_series(1, array_upper(d.arr, 1), 0) AS s(r)
 Q SELECT s.r FROM d4532 AS d, LATERAL generate_series(1, array_upper(d.id, 1)) AS s(r)
 Q SELECT s.r FROM d4532 AS d RIGHT JOIN LATERAL generate_series(1, array_upper(d.arr, 1)) AS s(r) ON true
