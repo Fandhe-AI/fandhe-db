@@ -477,7 +477,11 @@ pgjdbc の `TypeInfoCache`（REL42.7.8、`TypeInfoCache.java` の L253-266・L41
 | 次元が `bigint` | `42883` | 受理（`array_length` と同じ） |
 | 多次元の配列定数 | 次元ごとの長さ | `0A000`（多次元の定数が無い） |
 | 下限つきリテラル | 受理 | `22P02` |
-| 系列の引数の `LANGUAGE sql` 関数・`nextval` | 受理 | `0A000` |
+| 系列の引数の UDF（宣言的・`LANGUAGE sql`）・`nextval` | 受理 | `0A000` |
+| 同名の関数（`generate_series`）を持つセッションの LATERAL の系列 | 受理（組み込みが先） | `0A000` |
+| 系列の派生表の入れ子（単独・JOIN の入力） | 受理 | `0A000` |
+| 系列の派生表の配列列を引数にする `LATERAL unnest` | 受理 | `0A000` |
+| FROM の無い LATERAL 副問い合わせから系列の派生表の列を参照 | 受理 | `42601` |
 | 派生表の中の `current_schemas` | 受理 | `0A000` |
 | LATERAL の系列の他の引数の形・別名なし | 受理 | `0A000` |
 | LATERAL 語の無い相関 `generate_series` | 受理 | `42601` |
@@ -486,7 +490,8 @@ pgjdbc の `TypeInfoCache`（REL42.7.8、`TypeInfoCache.java` の L253-266・L41
 | 系列の派生表を持つ `CREATE VIEW` | 受理 | `42601` |
 
 - **残る形と受け皿**: pgjdbc の原文はカタログの表に加え、JOIN を本文に持つ派生表と、派生表を含む文の `$n` が
-  未対応で通らない（#3562）。LATERAL 語の無い相関と系列の派生表の `EXPLAIN`・ビューは #3534。
+  未対応で通らない（#3562）。LATERAL 語の無い相関、系列の派生表の `EXPLAIN`・ビュー・入れ子・LATERAL からの
+  参照は #3534。
   Tx 内の DDL の後の単独の派生表は、最上位の `generate_series` と同じ拒否（#3533）。
 
 ## 4. 決定
