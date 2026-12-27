@@ -256,6 +256,40 @@ pub(crate) enum StackValue {
     Bit(crate::bit_string::BitString),
 }
 
+impl StackValue {
+    /// この値が所有する可変長領域の大きさ（[`ExprProgram::eval_within`] の残量検査用）。列参照の
+    /// マーカーと固定長の値は 0。variant を足したときに漏れないよう全列挙する。
+    fn owned_bytes(&self) -> usize {
+        match self {
+            StackValue::Text(s) | StackValue::Json(s) | StackValue::JsonText(s) => s.len(),
+            StackValue::Bytes(b) => b.len(),
+            StackValue::VectorOwned(v) => v.len().saturating_mul(std::mem::size_of::<f32>()),
+            StackValue::Array(a) => a.approx_heap_bytes(),
+            StackValue::Bit(b) => usize::try_from(b.bit_len().div_ceil(8)).unwrap_or(usize::MAX),
+            StackValue::Oid(_)
+            | StackValue::Reg(..)
+            | StackValue::Scalar(_)
+            | StackValue::Bool(_)
+            | StackValue::Null
+            | StackValue::VectorRef
+            | StackValue::TextColumnRef(_)
+            | StackValue::Date(_)
+            | StackValue::Timestamp(_)
+            | StackValue::Time(_)
+            | StackValue::TimestampTz(_)
+            | StackValue::Interval(_)
+            | StackValue::DateColumnRef(_)
+            | StackValue::TimestampColumnRef(_)
+            | StackValue::TimeColumnRef(_)
+            | StackValue::TimestampTzColumnRef(_)
+            | StackValue::IntervalColumnRef(_)
+            | StackValue::NumericColumnRef(_)
+            | StackValue::Decimal(_)
+            | StackValue::Uuid(_) => 0,
+        }
+    }
+}
+
 /// [`StackValue`] を、eval 呼び出しスコープに閉じたライフタイム `'a` を持つ
 /// [`ExprValue`] へ変換する（[`apply_builtin`]・[`udf_call::eval_binary`] へ渡す
 /// 直前にのみ使う。変換結果を `'a` を超えて `Vec<StackValue>` へ書き戻すことは
@@ -928,6 +962,23 @@ impl ExprProgram {
         row_scalars: &'a [Option<ScalarRef<'a>>],
         scratch: &mut Vec<StackValue>,
     ) -> Result<ExprValue<'a>, SqlSurfaceError> {
+        self.eval_within(id, embedding, row_scalars, scratch, None)
+    }
+
+    /// [`Self::eval`] と同じ評価を、スタックが同時に保持する所有値の合計を `max_live_bytes`
+    /// （文全体の共有予算の残量）以内に抑えて行う。超えたら `54000`。
+    ///
+    /// 検査は各ステップの後なので、残量を超えて確保されうるのは直前のステップが作った 1 値まで
+    /// （1 値の大きさは各関数の上限で有界）。[`ExprStep::JsonSubtree`] の再帰評価の途中は
+    /// 見ず、部分木の結果を積んだ時点で数える。
+    pub(crate) fn eval_within<'a>(
+        &self,
+        id: u64,
+        embedding: &'a [f32],
+        row_scalars: &'a [Option<ScalarRef<'a>>],
+        scratch: &mut Vec<StackValue>,
+        max_live_bytes: Option<usize>,
+    ) -> Result<ExprValue<'a>, SqlSurfaceError> {
         scratch.clear();
         let mut pc = 0usize;
         while let Some(step) = self.steps.get(pc) {
@@ -1218,6 +1269,16 @@ impl ExprProgram {
                         scratch.push(expr_value_to_stack(finite_scalar(result, "wasm udf")?));
                     }
                     pc += 1;
+                }
+            }
+            if let Some(max) = max_live_bytes {
+                let live = scratch
+                    .iter()
+                    .fold(0usize, |acc, v| acc.saturating_add(v.owned_bytes()));
+                if live > max {
+                    return Err(SqlSurfaceError::payload_too_large(
+                        "expression evaluation exceeds the shared result byte budget",
+                    ));
                 }
             }
         }

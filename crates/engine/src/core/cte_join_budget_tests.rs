@@ -229,3 +229,28 @@ fn series_slot_is_checked_against_the_shared_budget_while_it_is_built() {
         "54000"
     );
 }
+
+/// 射影・ソートキーの式は、評価の途中で同時に保持する所有値も共有予算の残量で抑える。最終結果が
+/// NULL で出力ぶんが予算内でも、途中の文字列 2 本が残量を超えれば `54000`。
+#[test]
+fn series_slot_bounds_intermediate_expression_values_by_the_shared_budget() {
+    let (mut core, _g) = open();
+    let wide = "x".repeat(200_000);
+    let projected = format!(
+        "SELECT d.id FROM docs d JOIN (SELECT s.r, nullif(upper('{wide}'), upper('{wide}')) AS e \
+         FROM generate_series(1, 1) AS s(r)) AS x ON d.id = x.r LIMIT 5"
+    );
+    let ordered = format!(
+        "SELECT d.id FROM docs d JOIN (SELECT s.r FROM generate_series(1, 1) AS s(r) \
+         ORDER BY nullif(upper('{wide}'), upper('{wide}'))) AS x ON d.id = x.r LIMIT 5"
+    );
+    for sql in [&projected, &ordered] {
+        core.cte_join_budget_cap_for_test = Some(500_000);
+        assert_eq!(run(&core, sql).expect("fits").rows.len(), 1);
+        core.cte_join_budget_cap_for_test = Some(300_000);
+        assert_eq!(
+            run(&core, sql).expect_err("intermediates").wire_code(),
+            "54000"
+        );
+    }
+}

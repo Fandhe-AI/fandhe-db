@@ -1298,7 +1298,10 @@ fn apply_rows(
         if !plan.exprs.is_empty() {
             with_scanned(&plan.scan.types, &plan.scan.referenced, &row, |scanned| {
                 for e in &plan.exprs {
-                    let value = e.program.eval(0, &[], scanned, &mut expr_scratch)?;
+                    let left = max_bytes.map(|max| max.saturating_sub(out_bytes));
+                    let value = e
+                        .program
+                        .eval_within(0, &[], scanned, &mut expr_scratch, left)?;
                     // セル化の上限は、式結果の累計上限と共有予算の残量の小さい方。
                     let arena_left = crate::arena::MAX_ARENA_TOTAL_BYTES.saturating_sub(expr_bytes);
                     let cap = max_bytes.map_or(arena_left, |max| {
@@ -1435,7 +1438,8 @@ fn sort_rows_by_keys(
                     BoundOrderTarget::Expr(i) => {
                         let (_, program) =
                             scan.bound.order_exprs.get(i).ok_or_else(internal_error)?;
-                        let value = program.eval(0, &[], scanned, &mut scratch)?;
+                        let left = max_bytes.map(|max| max.saturating_sub(held_bytes));
+                        let value = program.eval_within(0, &[], scanned, &mut scratch, left)?;
                         // 可変長のキーは、キーへ複製する前に計上する。
                         if let ExprValue::Text(t) | ExprValue::Json(t) | ExprValue::JsonText(t) =
                             &value
