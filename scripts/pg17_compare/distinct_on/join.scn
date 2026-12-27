@@ -55,3 +55,7 @@ Q SELECT DISTINCT ON ("true" || 'x') a.n FROM qk a JOIN qn b ON a.n = b.n ORDER 
 Q SELECT DISTINCT ON ("true" || 'x') a.n FROM qk a JOIN qk b ON a.n = b.n
 Q SELECT DISTINCT ON (CURRENT_DATE) a.n FROM qk a JOIN qn b ON a.n = b.n ORDER BY CURRENT_DATE, a.n DESC
 Q SELECT DISTINCT ON (CURRENT_DATE) a.n FROM qk a JOIN qn b ON a.n = b.n ORDER BY a.n
+# 後続の OFFSET があっても、括弧つきの真偽定数のキーは 42601（Issue #4586）。
+Q SELECT DISTINCT ON (a.n) a.n FROM qk a JOIN qn b ON a.n = b.n ORDER BY a.n, (true) OFFSET 1
+Q SELECT DISTINCT ON (a.n) a.n FROM qk a JOIN qn b ON a.n = b.n ORDER BY a.n, (false) DESC NULLS LAST OFFSET 1 ROWS
+Q SELECT DISTINCT ON (a.n) a.n FROM qk a JOIN qn b ON a.n = b.n ORDER BY a.n, ("true") OFFSET 1

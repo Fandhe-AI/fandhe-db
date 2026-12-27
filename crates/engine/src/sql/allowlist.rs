@@ -24694,10 +24694,8 @@ impl<'a> Parser<'a> {
     fn parse_join_expr_key(&mut self) -> Result<JoinKeyTarget, SqlSurfaceError> {
         use crate::sql::udf_call::Expr;
         // `(true)` は定数（PostgreSQL は非整数の定数キーを `42601` にする）。引用付きの `"true"` は列。
-        let constant_word = matches!(
-            join_key_lone_word(join_key_tokens(&self.tokens, self.pos)),
-            Some(w) if w.eq_ignore_ascii_case("true") || w.eq_ignore_ascii_case("false")
-        ) && !self.starts_with_quoted_keyword();
+        let start = self.pos;
+        let quoted = self.starts_with_quoted_keyword();
         let has_predicate = join_key_has_predicate(join_key_tokens(&self.tokens, self.pos));
         let prev = self.dml_from_set_refs.replace(Vec::new());
         // 式の中の `true`／`false`／`NULL` は列参照ではなくリテラルとして読む。
@@ -24713,6 +24711,12 @@ impl<'a> Parser<'a> {
             ),
             _ => e,
         })?;
+        // 1 語の判定は式の解析が実際に消費した範囲で行う（後続の句の語を混ぜない）。
+        let constant_word = !quoted
+            && matches!(
+                join_key_lone_word(self.tokens.get(start..self.pos).unwrap_or_default()),
+                Some(w) if w.eq_ignore_ascii_case("true") || w.eq_ignore_ascii_case("false")
+            );
         if constant_word {
             return Err(SqlSurfaceError::unsupported(
                 "non-integer constant in DISTINCT ON or ORDER BY",
@@ -26711,12 +26715,21 @@ fn parse_join_syntax(
 }
 
 /// `start` から始まる JOIN のキー 1 つ分のトークン（括弧の外の `,`・`)`・句の始まりまで）。
+/// 式の解析前の判定に使う。`OFFSET` 句は、直後が行数（数値・`(`）のときだけ終端にする
+/// （この並びは式にならないので、同じ綴りの列参照は切らない）。`FETCH` は字句段で `LIMIT` になる。
 fn join_key_tokens(tokens: &[Token], start: usize) -> &[Token] {
     let rest = tokens.get(start..).unwrap_or_default();
     let mut depth = 0usize;
     let end = rest
         .iter()
-        .position(|t| match t {
+        .enumerate()
+        .position(|(i, t)| match t {
+            Token::Ident(w) if depth == 0 && i > 0 && w.eq_ignore_ascii_case("OFFSET") => {
+                matches!(
+                    rest.get(i.saturating_add(1)),
+                    Some(Token::Number(_) | Token::Punct('('))
+                )
+            }
             Token::Punct('(' | '[') => {
                 depth = depth.saturating_add(1);
                 false
@@ -26737,14 +26750,8 @@ fn join_key_tokens(tokens: &[Token], start: usize) -> &[Token] {
 /// キーが括弧を除いて識別子 1 語だけならその語。
 fn join_key_lone_word(key: &[Token]) -> Option<&str> {
     let mut words = key.iter().filter(|t| !matches!(t, Token::Punct('(' | ')')));
-    let first = words.next();
-    let rest_is_direction = words.all(|t| {
-        matches!(t, Token::Ident(w) if ["ASC", "DESC", "NULLS", "FIRST", "LAST", "OFFSET", "FETCH"]
-            .iter()
-            .any(|k| w.eq_ignore_ascii_case(k)))
-    });
-    match first {
-        Some(Token::Ident(w)) if rest_is_direction => Some(w),
+    match (words.next(), words.next()) {
+        (Some(Token::Ident(w)), None) => Some(w),
         _ => None,
     }
 }

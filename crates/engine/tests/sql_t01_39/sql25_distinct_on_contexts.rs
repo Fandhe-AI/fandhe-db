@@ -3227,3 +3227,129 @@ fn quoted_null_in_cte_body_keys_is_still_read_as_null() {
     let sql = r#"WITH c AS (SELECT DISTINCT ON (coalesce("null", 'z')) n FROM qk) SELECT n FROM c"#;
     assert_eq!(ns(&core, &ctx, sql), vec![1], "{sql}");
 }
+
+/// JOIN の `ORDER BY` 末尾のキーの判定は、後続の `OFFSET`・`FETCH`・`LIMIT`・向きの語に
+/// 左右されない。括弧つきの真偽・`NULL` の定数キーは単一表と同じ `42601`、
+/// 裸の 1 語は単一表の列キーと同じ応答、括弧で囲んだ引用付きの列は、括弧の無い単一表の列キーと同じ行を返す（単一表は括弧つきの
+/// `ORDER BY` キーを受理しない）。
+#[test]
+fn join_order_key_judgement_ignores_trailing_clauses() {
+    let (core, _g) = build_keyword_columns("sql25-don-ctx-jtail");
+    let ctx = ctx_for("tenant-a", false);
+    let run = |sql: &str| -> Result<Vec<i64>, String> {
+        core.execute_sql(&ctx, sql)
+            .map(|q| {
+                q.rows
+                    .iter()
+                    .map(|r| match &r.cells[0] {
+                        Cell::SignedInteger(n) => *n,
+                        o => panic!("{sql}: {o:?}"),
+                    })
+                    .collect()
+            })
+            .map_err(|e| e.wire_code().to_string())
+    };
+    // (JOIN に書くキー, 単一表に書くキー)。
+    let keys = [
+        ("(true)", "(true)"),
+        ("(false)", "(false)"),
+        ("(null)", "(null)"),
+        ("((TRUE))", "((TRUE))"),
+        ("((null))", "((null))"),
+        ("true", "true"),
+        ("false", "false"),
+        ("null", "null"),
+        (r#"("true")"#, r#""true""#),
+        (r#"(("false"))"#, r#""false""#),
+        (r#"("null")"#, r#""null""#),
+        (r#""true""#, r#""true""#),
+    ];
+    let tails = [
+        "",
+        " OFFSET 1",
+        " OFFSET 1 ROWS",
+        " FETCH FIRST 1 ROWS ONLY",
+        " FETCH NEXT ROW ONLY",
+        " OFFSET 1 ROWS FETCH NEXT 1 ROWS ONLY",
+        " LIMIT 1",
+        " LIMIT 1 OFFSET 1",
+        " OFFSET 1 LIMIT 1",
+        " DESC",
+        " DESC NULLS LAST",
+        " DESC NULLS LAST OFFSET 1",
+        " ASC NULLS FIRST FETCH FIRST 2 ROWS ONLY",
+    ];
+    let mut wrong = Vec::new();
+    for (key, single_key) in keys {
+        for tail in tails {
+            let single = run(&format!(
+                "SELECT DISTINCT ON (a.n) a.n FROM qk a ORDER BY a.n, {single_key}{tail}"
+            ));
+            let order = format!("ORDER BY a.n, {key}{tail}");
+            let join = run(&format!(
+                "SELECT DISTINCT ON (a.n) a.n FROM qk a JOIN qn b ON a.n = b.n {order}"
+            ));
+            // 裸の 1 語は列キーの経路（単一表と同じ）。括弧つきの定数だけが式の経路を通る。
+            let constant = single_key.starts_with('(');
+            if join != single || (constant && join != Err("42601".to_string())) {
+                wrong.push(format!("{order}: single={single:?} join={join:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    // 後続の句が誤っていても、式キーの前段の判定に混ざらない（列キーと同じ応答）。
+    let from = "FROM qk a JOIN qn b ON a.n = b.n ORDER BY a.n,";
+    for tail in [
+        " OFFSET (SELECT 1)",
+        " OFFSET (count(1))",
+        " OFFSET 1 USING OPERATION_ID 'x'",
+    ] {
+        let sql = |key: &str| format!("SELECT DISTINCT ON (a.n) a.n {from} {key}{tail}");
+        let want = run(&sql("a.n"));
+        assert!(want.is_err(), "{tail}: {want:?}");
+        assert_eq!(run(&sql("a.n + 0")), want, "{tail}");
+    }
+}
+
+/// 句の始まりと同じ綴りの列（`offset`・`fetch`）は、式キーの中では列参照のまま読む。
+#[test]
+fn join_expression_keys_read_offset_and_fetch_columns() {
+    use engine::sql::mode::SessionState;
+    let path = unique_db_path("sql25-don-ctx-joffset");
+    let _g = CleanupGuard(path.clone());
+    let storage = Storage::open(&path).expect("open storage");
+    let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
+    let ctx = ctx_for("tenant-a", true);
+    let mut s = SessionState::default();
+    s.allow_ddl();
+    for sql in [
+        "CREATE TABLE qo (n INTEGER, offset INTEGER, fetch INTEGER)",
+        "CREATE TABLE qm (n INTEGER)",
+        "INSERT INTO qo (n, offset, fetch) VALUES (1, 30, 1) USING OPERATION_ID 'op-o1'",
+        "INSERT INTO qo (n, offset, fetch) VALUES (2, 20, 2) USING OPERATION_ID 'op-o2'",
+        "INSERT INTO qo (n, offset, fetch) VALUES (3, 10, 3) USING OPERATION_ID 'op-o3'",
+        "INSERT INTO qm (n) VALUES (1) USING OPERATION_ID 'op-m1'",
+        "INSERT INTO qm (n) VALUES (2) USING OPERATION_ID 'op-m2'",
+        "INSERT INTO qm (n) VALUES (3) USING OPERATION_ID 'op-m3'",
+    ] {
+        core.execute_sql_in_session(&ctx, &mut s, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let from = "FROM qo a JOIN qm b ON a.n = b.n";
+    for (key, tail, want) in [
+        ("offset + 0", "", vec![3, 2, 1]),
+        ("offset + 0", " OFFSET 1", vec![2, 1]),
+        ("(offset)", " OFFSET 1", vec![2, 1]),
+        ("0 + offset", " OFFSET 2", vec![1]),
+        ("offset - 1", "", vec![3, 2, 1]),
+        ("fetch + 0", " FETCH FIRST 1 ROWS ONLY", vec![1]),
+        (
+            "CASE WHEN offset > 15 THEN 1 ELSE 0 END",
+            " LIMIT 1",
+            vec![3],
+        ),
+    ] {
+        let sql = format!("SELECT DISTINCT ON ({key}) a.n {from} ORDER BY {key}{tail}");
+        assert_eq!(ns(&core, &ctx, &sql), want, "{sql}");
+    }
+}
