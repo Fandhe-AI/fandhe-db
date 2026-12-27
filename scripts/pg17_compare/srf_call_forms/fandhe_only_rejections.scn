@@ -22,3 +22,11 @@ Q SELECT unnest(arr) isnull FROM s
 Q SELECT s.name isnull, unnest(s.arr) FROM s JOIN g ON s.id = g.id ORDER BY s.id
 Q SELECT s.id, row_number() OVER (ORDER BY g.gid) isnull FROM s JOIN g ON s.id = g.id ORDER BY s.id
 Q SELECT s.name isnull, row_number() OVER (ORDER BY g.gid) FROM s JOIN g ON s.id = g.id ORDER BY s.id
+Q SELECT s.id FROM s JOIN g ON s.id = g.id WINDOW w AS (ORDER BY g.gid) ORDER BY s.id
+Q SELECT s.id FROM s JOIN g ON s.id = g.id WINDOW w AS (ORDER BY nosuch.zzz) ORDER BY s.id
+# 非バイト列順の照合（ICU）の列を持つ表。
+Q CREATE TABLE c (id int PRIMARY KEY, name text COLLATE "ja-x-icu", arr int[], tags text[])
+Q INSERT INTO c VALUES (1, 'b', '{1}', '{b}')
+Q SELECT id, unnest(arr) FROM c ORDER BY id
+Q SELECT c.id, row_number() OVER (ORDER BY g.gid) FROM c JOIN g ON c.id = g.id
+Q SELECT k.a FROM c, unnest(c.tags) AS k(a)

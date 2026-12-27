@@ -16,3 +16,5 @@ Q SELECT s.id, k.a FROM s, unnest(s.arr, s.tags) AS k(a, b, c)
 Q SELECT s.id, k.a FROM s, unnest(s.arr, s.name) AS k(a, b)
 Q SELECT s.id, k.a FROM s, unnest(s.arr, s.nope) AS k(a, b)
 Q SELECT g.label, k.a, k.b FROM s, g, unnest(s.arr, g.label) AS k(a, b)
+# EXPLAIN は計画の文面が元から違うため、タグと SQLSTATE だけを照合する。
+Q! EXPLAIN SELECT s.id, k.a FROM s, LATERAL unnest(s.arr, s.tags) AS k(a, b)

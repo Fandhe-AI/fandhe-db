@@ -12,3 +12,7 @@ Q SELECT s.id, g.gid, row_number() OVER (ORDER BY g.gid DESC) AS n FROM s JOIN g
 Q SELECT s.id, row_number() OVER (PARTITION BY s.id ORDER BY g.gid) AS n FROM s JOIN g ON s.id = g.id ORDER BY s.id, n LIMIT 2 OFFSET 1
 Q SELECT s.id, row_number() OVER (ORDER BY g.gid) AS n FROM s LEFT JOIN g ON s.id = g.id ORDER BY n
 Q SELECT * FROM (SELECT s.id, g.label, row_number() OVER (PARTITION BY s.id ORDER BY g.gid) AS attnum FROM s JOIN g ON s.id = g.id) c WHERE c.attnum = 1 ORDER BY id
+# rank・dense_rank（窓の ORDER BY キーに同順位がある）。
+Q SELECT s.id, g.gid, rank() OVER (ORDER BY g.id), dense_rank() OVER (ORDER BY g.id) FROM s JOIN g ON s.id = g.id ORDER BY g.gid
+Q SELECT s.id, g.gid, rank() OVER w, dense_rank() OVER w FROM s JOIN g ON s.id = g.id WINDOW w AS (ORDER BY g.id) ORDER BY g.gid
+Q SELECT g.gid, rank() OVER (PARTITION BY s.name ORDER BY g.id DESC), dense_rank() OVER (PARTITION BY s.id ORDER BY s.name) FROM s JOIN g ON s.id = g.id ORDER BY g.gid

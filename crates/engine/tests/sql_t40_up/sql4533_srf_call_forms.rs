@@ -781,3 +781,114 @@ fn a_named_window_over_a_join_matches_the_inline_form() {
     assert!(!inline.is_empty());
     assert_eq!(named, inline);
 }
+
+// ---- JOIN の上の順位付け窓関数 --------------------------------------------
+
+#[test]
+fn join_rank_and_dense_rank_treat_ties_like_postgres() {
+    let (core, _g) = open();
+    // 窓の `ORDER BY` キー `g.id` は 1 が 2 行あるため、同順位が出る。
+    let expected = vec![
+        vec![i(1), i(1), n(1), n(1)],
+        vec![i(1), i(2), n(1), n(1)],
+        vec![i(4), i(3), n(4), n(3)],
+        vec![i(2), i(4), n(3), n(2)],
+    ];
+    for sql in [
+        "SELECT s.id, g.gid, rank() OVER (ORDER BY g.id), dense_rank() OVER (ORDER BY g.id) \
+         FROM s JOIN g ON s.id = g.id ORDER BY g.gid",
+        "SELECT s.id, g.gid, rank() OVER w, dense_rank() OVER w FROM s JOIN g ON s.id = g.id \
+         WINDOW w AS (ORDER BY g.id) ORDER BY g.gid",
+    ] {
+        assert_eq!(
+            names(&core, "alice", sql),
+            ["id", "gid", "rank", "dense_rank"]
+        );
+        assert_eq!(rows(&core, "alice", sql), expected, "{sql}");
+    }
+    let sql = "SELECT g.gid, rank() OVER (PARTITION BY s.name ORDER BY g.id DESC), \
+               dense_rank() OVER (PARTITION BY s.id ORDER BY s.name) \
+               FROM s JOIN g ON s.id = g.id ORDER BY g.gid";
+    assert_eq!(
+        rows(&core, "alice", sql),
+        vec![
+            vec![i(1), n(1), n(1)],
+            vec![i(2), n(1), n(1)],
+            vec![i(3), n(1), n(1)],
+            vec![i(4), n(1), n(1)],
+        ]
+    );
+    // 参照されない定義の修飾子は解決する側が無いので、受理しない（PostgreSQL は列があれば受理する）。
+    // tracked: #3562
+    for window in ["ORDER BY nosuch.zzz", "ORDER BY g.gid"] {
+        let sql = format!("SELECT s.id FROM s JOIN g ON s.id = g.id WINDOW w AS ({window})");
+        assert_eq!(code(&core, "alice", &sql), "42601", "{sql}");
+    }
+}
+
+#[test]
+fn explain_accepts_multi_argument_lateral_unnest() {
+    let (core, _g) = open();
+    let sql = "EXPLAIN SELECT s.id, k.a FROM s, LATERAL unnest(s.arr, s.tags) AS k(a, b)";
+    match run(&core, "alice", sql) {
+        Ok(SqlOutcome::Explain(plan)) => {
+            let lines: Vec<String> = plan
+                .rows
+                .into_iter()
+                .flat_map(|r| r.cells)
+                .filter_map(|c| match c {
+                    Cell::Text(line) => Some(line.trim().to_string()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                lines,
+                [
+                    "join",
+                    "join_method: lateral",
+                    "join_type: inner",
+                    "join_keys: 0",
+                    "join_filter: none",
+                    "reevaluation: per_outer_row",
+                    "-> scan",
+                    "relation: 1",
+                    "scalar_plan: plain_scan",
+                    "access_path: full_scan",
+                    "-> function_scan",
+                    "relation: 2",
+                    "function: unnest",
+                    "ordinality: none",
+                ]
+            );
+        }
+        other => panic!("expected Explain for {sql}, got {other:?}"),
+    }
+}
+
+// 非バイト列順の照合の列を持つ表では、次の形を拒否する（PostgreSQL は受理する）。
+// tracked: #3562
+#[test]
+fn collated_tables_reject_sorting_and_window_forms() {
+    let (core, _g) = open();
+    exec(
+        &core,
+        "alice",
+        "CREATE TABLE c (id int PRIMARY KEY, name text COLLATE \"ja-x-icu\", arr int[], tags text[])",
+    );
+    exec(
+        &core,
+        "alice",
+        "INSERT INTO c VALUES (1, 'b', '{1}', '{b}')",
+    );
+    assert_eq!(
+        rows(&core, "alice", "SELECT unnest(arr) FROM c"),
+        vec![vec![i(1)]]
+    );
+    for sql in [
+        "SELECT id, unnest(arr) FROM c ORDER BY id",
+        "SELECT c.id, row_number() OVER (ORDER BY g.gid) FROM c JOIN g ON c.id = g.id",
+        "SELECT k.a FROM c, unnest(c.tags) AS k(a)",
+    ] {
+        assert_eq!(code(&core, "alice", sql), "0A000", "{sql}");
+    }
+}
