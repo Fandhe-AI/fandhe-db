@@ -1091,9 +1091,12 @@ pub(crate) fn run<'e, S: WireStream>(
     // 最後の文なら CopyOutResponse を送る前に commit する（通常の SELECT の
     // `ImplicitFinal` と同じ「commit してから応答を書く」順序。WIRE-20）。commit は緊急応答の
     // 登録区間の内側で行い、失敗時は CopyOutResponse を 1 バイトも送らず ErrorResponse を返す。
+    // 自動コミットの `COPY TO` も採番を commit しうるため、途中の文以外は緊急応答を登録する。
     let plan = {
-        let _emergency_registration = (role == StatementRole::ImplicitFinal)
+        let _emergency_registration = (role != StatementRole::ImplicitIntermediate)
             .then(|| crate::simple_query::register_emergency_response(stream));
+        // 採番つきの `COPY TO (FORMAT binary)` は、非対応型を engine が採番の前に拒否する。
+        session.set_copy_binary_support(result_encoder::column_binary_support);
         engine
             .begin_copy_in_txn_armed(ctx, session, txn, sql)
             .and_then(|plan| {
