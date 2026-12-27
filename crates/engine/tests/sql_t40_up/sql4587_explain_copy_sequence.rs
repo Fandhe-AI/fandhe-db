@@ -572,3 +572,20 @@ fn unsupported_forms_stay_rejected_inside_copy() {
     }
     assert_eq!(consumed(&core, &mut s), 0);
 }
+
+/// 引用付きの `"null"` という名前の列は定数の `NULL` と区別されないため、採番を黙って省かず拒否する
+/// （PostgreSQL は受理する）。
+// tracked: #4587
+#[test]
+fn column_named_null_is_rejected_instead_of_skipping_the_call() {
+    let (core, _g, mut s) = setup("sql4587x_quoted_null");
+    auto(&core, &mut s, "CREATE TABLE q (\"null\" INTEGER)").unwrap();
+    auto(&core, &mut s, "INSERT INTO q (\"null\") VALUES (5)").unwrap();
+    for sql in [
+        "SELECT \"null\" + nextval('sq') FROM q",
+        "SELECT nextval('sq') + \"null\" FROM q",
+    ] {
+        assert_eq!(code(auto(&core, &mut s, sql)), "0A000", "{sql}");
+    }
+    assert_eq!(consumed(&core, &mut s), 0);
+}

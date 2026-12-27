@@ -371,3 +371,31 @@ fn copy_to_numbers_rows_on_simple_and_extended_queries() {
     let (_, rows, _) = read_until_ready(&mut stream);
     assert!(rows[0].ends_with('9'), "{rows:?}");
 }
+
+/// 拡張クエリの `EXPLAIN`（Issue #4587）: Describe と静的な実行は値を消費せず、`ANALYZE` は行数分を消費する。
+#[test]
+fn extended_explain_of_a_numbering_scan() {
+    let (core, _guard) = setup();
+    ddl(
+        &core,
+        "INSERT INTO t (id, n) VALUES (1, 10), (2, 20) USING OPERATION_ID 'wire-seq-explain-seed'",
+    );
+    let mut stream = connect(Arc::clone(&core));
+
+    for sql in [
+        "EXPLAIN SELECT nextval('s'), n FROM t",
+        "EXPLAIN ANALYZE SELECT nextval('s'), n FROM t",
+    ] {
+        send_length_prefixed_message(&mut stream, b'P', &parse_body("", sql, 0));
+        send_length_prefixed_message(&mut stream, b'D', b"S\0");
+        send_length_prefixed_message(&mut stream, b'B', &bind_body("", ""));
+        send_length_prefixed_message(&mut stream, b'E', &execute_body("", 0));
+        send_length_prefixed_message(&mut stream, b'S', b"");
+        let (_, rows, failed) = read_until_ready(&mut stream);
+        assert!(!failed, "{sql}");
+        assert!(!rows.is_empty(), "{sql}");
+    }
+    send_simple_query(&mut stream, "SELECT nextval('s')");
+    let (_, rows, _) = read_until_ready(&mut stream);
+    assert!(rows[0].ends_with('3'), "{rows:?}");
+}
