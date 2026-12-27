@@ -13,3 +13,12 @@ Q ROLLBACK TO a
 Q SELECT current_schema() FROM y4530 WHERE id = 1
 Q ROLLBACK
 Q SELECT id FROM y4530 ORDER BY id
+# DDL を積んだ Tx の書き込みも、未 commit の SCHEMA・search_path の値を使う。
+Q BEGIN
+Q SET search_path = u4530, public
+Q SAVEPOINT a
+Q CREATE SCHEMA u4530
+Q UPDATE public.y4530 SET id = id WHERE id = 1 RETURNING current_schema()
+Q ROLLBACK TO a
+Q UPDATE public.y4530 SET id = id WHERE id = 1 RETURNING current_schema()
+Q ROLLBACK

@@ -189,7 +189,9 @@ pub(crate) fn bind_set_expr(
     // 従来どおり 42601。分割実行の `statement_timestamp()`／`clock_timestamp()` の拒否は
     // 束縛段（`udf_call::reject_non_txn_fixed_clock`）が担う（SQL-37・Issue #1587・#2188）。
     let allow_current_time = crate::sql::time_fn::current_clock().is_some();
-    if first_non_builtin_call_with(expr, allow_current_time, true).is_some() {
+    // `current_schema` 系は値のスコープが開いている文だけ（定義の文脈は従来どおり拒否）。
+    let allow_schema_fns = crate::sql::search_path::current_schema_fn_mode().is_some();
+    if first_non_builtin_call_with(expr, allow_current_time, true, allow_schema_fns).is_some() {
         return Err(SqlSurfaceError::unsupported(
             "only built-in functions are allowed in a SET expression",
         ));

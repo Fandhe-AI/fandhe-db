@@ -973,7 +973,7 @@ pub(crate) fn fold_const_literal(expr: &Expr) -> Result<InsertLiteral, SqlSurfac
     // Issue #2799: 内部専用の型付き NUMERIC 値を含む式だけ NUMERIC 算術モードで束縛する。
     // 含まない式の束縛経路は従来と同一（int・float の畳み込みの挙動を変えない）。
     let numeric = contains_typed_numeric(expr);
-    if first_non_builtin_call_with(expr, false, true).is_some() {
+    if first_non_builtin_call_with(expr, false, true, false).is_some() {
         return Err(SqlSurfaceError::unsupported(
             "only built-in functions are allowed in a constant expression",
         ));

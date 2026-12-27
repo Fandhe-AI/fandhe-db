@@ -147,3 +147,37 @@ fn copy_cursor_and_insert_select_carry_the_resolved_value() {
     let rows = collect(&mut alice, "SELECT ns FROM d;");
     assert!(rows.len() == 1 && rows[0].ends_with('s'), "{rows:?}");
 }
+
+/// 書き込み文の `RETURNING` と行ロック句つき `SELECT` も、拡張クエリで Execute 時点の値を返す。
+#[test]
+fn extended_query_write_and_locking_select_follow_the_current_path() {
+    for query in [
+        "UPDATE n SET ns = 'public' WHERE ns = 'public' RETURNING current_schema()",
+        "SELECT current_schema() FROM n FOR UPDATE",
+    ] {
+        let (mut alice, _g) = setup();
+        for sql in [
+            "CREATE TABLE n (id BIGINT PRIMARY KEY, ns TEXT);",
+            "INSERT INTO n (id, ns) VALUES (1, 'public') USING OPERATION_ID 'op-1';",
+            "CREATE SCHEMA s;",
+        ] {
+            simple(&mut alice, sql);
+        }
+        send_length_prefixed_message(&mut alice, b'P', &parse_body("s", query, 0));
+        send_length_prefixed_message(&mut alice, b'S', &[]);
+        assert_eq!(read_message(&mut alice).0, b'1', "ParseComplete: {query}");
+        read_ready_for_query(&mut alice);
+        let columns = vec![("current_schema".to_string(), TEXT_OID)];
+        assert_eq!(
+            describe_and_execute(&mut alice),
+            (columns.clone(), vec![Some("public".to_string())]),
+            "{query}"
+        );
+        simple(&mut alice, "SET search_path = s, public;");
+        assert_eq!(
+            describe_and_execute(&mut alice),
+            (columns, vec![Some("s".to_string())]),
+            "{query}"
+        );
+    }
+}

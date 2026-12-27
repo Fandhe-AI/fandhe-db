@@ -1,18 +1,26 @@
-//! 表を読む `SELECT` で `current_schema()`・`current_schemas()` の値を束縛へ渡す結線（TABLE-27。
+//! FROM のある文で `current_schema()`・`current_schemas()` の値を束縛へ渡す結線（TABLE-27。
 //! 設計記録 `docs/design/system-catalog-tenant-boundary.md`）。
 //!
-//! - 開くのは読み取りの区間（最上位の読み取り文と、`EXPLAIN`・`COPY ... TO`・`DECLARE`・`INSERT ... SELECT`・CTAS の
-//!   内側の読み取り）だけ。共有の実行本体の中では開かない（定義・書き込みの文脈を閉じたままにする）
-//! - 値は、束縛が 2 関数に当たった文だけが解決し、同じ文を 1 回だけやり直す（`USING PLAN` は
-//!   構文上 2 関数を含む文だけが、束縛の前に解決する）
+//! - 読み取り文は、束縛が 2 関数に当たってから値を解決して 1 回だけやり直す（`USING PLAN` は先に解決する）
+//! - 書き込み文はやり直せないため、構文上 2 関数を含む文だけが束縛の前に 1 回だけ解決する
+//! - 定義の文脈（DEFAULT・CHECK・ビュー等）とトリガ・ルーチンの本体へは、外側の値を渡さない
 //! - 値は自テナントのキーの点照会と USAGE 判定から作る
 
 use super::EngineCore;
 use crate::policy::PolicyContext;
-use crate::sql::allowlist::{SqlSurfaceError, Statement};
+use crate::sql::allowlist::{
+    DeleteStatement, OnConflictAction, OnConflictClause, Projection, SelectItem, SetValue,
+    SqlSurfaceError, Statement, UpsertValue, ValidatedInsert, ValidatedUpdateForm, WherePredicate,
+};
+use crate::sql::explain_analyze::ExplainAnalyzeDmlTarget;
+use crate::sql::explain_dml::ExplainDml;
+use crate::sql::insert_explain::ExplainInsertTarget;
 use crate::sql::mode::SessionState;
-use crate::sql::search_path::{SchemaFnMode, SchemaFnScope, SchemaFnValues};
+use crate::sql::search_path::{
+    current_schema_fn_mode, SchemaFnMode, SchemaFnScope, SchemaFnValues,
+};
 use crate::sql::transaction::{SessionTransaction, TxnReadSource};
+use crate::sql::udf_call::Expr;
 
 /// `current_schema` 系を開いてよい読み取り文の形（Execute と Describe が共有する許可リスト）。
 /// FROM なしの `SELECT`・`EXPLAIN`（[`resolution`] が対象の文で判定する）・再帰 CTE・`FROM` の関数呼び出しは
@@ -64,14 +72,188 @@ fn resolution(stmt: &Statement) -> Resolution {
     }
 }
 
-/// クライアント向け Describe の型の公告（値は使わないためカタログを引かない）。開かない文は `None`。
-pub(super) fn describe_schema_fn_scope(parsed: &super::ParsedSql) -> Option<SchemaFnScope> {
-    match parsed.peel_session_route() {
-        super::ParsedSql::Statement(stmt) if opens_schema_fn(stmt) => {
-            Some(SchemaFnScope::enter(SchemaFnMode::TypesOnly))
-        }
-        _ => None,
+/// クライアント向け Describe の型の公告（値は使わないためカタログを引かない）。
+/// 開かない形は、Execute（[`drive`]）と同じく外側の文が張った値も使わせない。
+pub(super) fn describe_schema_fn_scope(parsed: &super::ParsedSql) -> SchemaFnScope {
+    use super::ParsedSql;
+    let opens = match parsed.peel_session_route() {
+        ParsedSql::Statement(stmt) => opens_schema_fn(stmt),
+        ParsedSql::LockingSelect(locking) => opens_schema_fn(locking.statement()),
+        ParsedSql::Update(v) => !is_partitioned_update(v),
+        ParsedSql::Delete(v) => !is_partitioned_delete(v),
+        ParsedSql::Insert(_)
+        | ParsedSql::InsertSelect(_)
+        | ParsedSql::ViewInsert(_)
+        | ParsedSql::ViewUpdate(_)
+        | ParsedSql::ViewDelete(_)
+        | ParsedSql::UpdateFrom(_)
+        | ParsedSql::DeleteUsing(_)
+        | ParsedSql::Merge(_)
+        | ParsedSql::DataModifyingCte(_) => true,
+        _ => false,
+    };
+    if opens {
+        SchemaFnScope::enter(SchemaFnMode::TypesOnly)
+    } else {
+        SchemaFnScope::mask()
     }
+}
+
+/// 分割実行の文は、値をチャンクをまたいで固定できる保証が無いため開かない。
+fn is_partitioned_update(form: &ValidatedUpdateForm) -> bool {
+    matches!(form, ValidatedUpdateForm::Predicate(v) if v.partitioned.is_some())
+}
+
+fn is_partitioned_delete(stmt: &DeleteStatement) -> bool {
+    matches!(stmt, DeleteStatement::Predicate(v) if v.partitioned.is_some())
+}
+
+/// 書き込み文が 2 関数を含むかを構文から判定する（含まない文は SCHEMA を照会しない）。
+/// 読み取り部分（`INSERT ... SELECT` の内側など）は [`EngineCore::run_with_schema_fn`] が扱う。
+/// 過大判定は照会が増えるだけ、過小判定は束縛が `0A000` で拒否する（どちらも fail-closed）。
+pub(super) fn write_calls_schema_fn(parsed: &super::ParsedSql) -> bool {
+    use super::ParsedSql;
+    match parsed {
+        ParsedSql::SessionRouted(routed) => write_calls_schema_fn(routed.inner()),
+        ParsedSql::ExplainJson(inner) | ParsedSql::ExplainVerbose(inner) => {
+            write_calls_schema_fn(inner)
+        }
+        ParsedSql::Insert(v) => insert_calls(v),
+        ParsedSql::InsertSelect(v) => {
+            returning_calls(v.returning.as_ref()) || on_conflict_calls(v.on_conflict.as_ref())
+        }
+        ParsedSql::Update(v) => update_calls(v),
+        ParsedSql::Delete(v) => delete_calls(v),
+        ParsedSql::ViewInsert(v) => insert_calls(&v.shape),
+        ParsedSql::ViewUpdate(v) => update_calls(&v.shape),
+        ParsedSql::ViewDelete(v) => delete_calls(&v.shape),
+        ParsedSql::UpdateFrom(v) => v.calls_schema_fn,
+        ParsedSql::DeleteUsing(v) => v.calls_schema_fn,
+        ParsedSql::Merge(v) => v.calls_schema_fn,
+        ParsedSql::DataModifyingCte(v) => v.calls_schema_fn,
+        ParsedSql::ExplainInsert(target) => explain_insert_calls(target),
+        ParsedSql::ExplainDml(explain) => explain_dml_calls(explain),
+        ParsedSql::ExplainAnalyzeDml(ea) => match &ea.target {
+            ExplainAnalyzeDmlTarget::Dml(explain) => explain_dml_calls(explain),
+            ExplainAnalyzeDmlTarget::Insert(target) => explain_insert_calls(target),
+        },
+        _ => false,
+    }
+}
+
+fn explain_insert_calls(target: &ExplainInsertTarget) -> bool {
+    match target {
+        ExplainInsertTarget::Values(v) => insert_calls(v),
+        ExplainInsertTarget::Select { insert, .. } => {
+            returning_calls(insert.returning.as_ref())
+                || on_conflict_calls(insert.on_conflict.as_ref())
+        }
+    }
+}
+
+fn explain_dml_calls(explain: &ExplainDml) -> bool {
+    match explain {
+        ExplainDml::Delete(v) => {
+            v.partitioned.is_none()
+                && (predicates_call(&v.where_predicates) || returning_calls(v.returning.as_ref()))
+        }
+        ExplainDml::Update(v) => {
+            v.partitioned.is_none()
+                && (assignments_call(&v.assignments)
+                    || predicates_call(&v.where_predicates)
+                    || returning_calls(v.returning.as_ref()))
+        }
+        ExplainDml::UpdateFrom(v) => v.calls_schema_fn,
+        ExplainDml::DeleteUsing(v) => v.calls_schema_fn,
+        ExplainDml::Merge(v) => v.calls_schema_fn,
+    }
+}
+
+fn insert_calls(v: &ValidatedInsert) -> bool {
+    returning_calls(v.returning.as_ref()) || on_conflict_calls(v.on_conflict.as_ref())
+}
+
+fn update_calls(form: &ValidatedUpdateForm) -> bool {
+    match form {
+        ValidatedUpdateForm::Single(v) => {
+            assignments_call(&v.assignments) || returning_calls(v.returning.as_ref())
+        }
+        ValidatedUpdateForm::Predicate(v) => {
+            v.partitioned.is_none()
+                && (assignments_call(&v.assignments)
+                    || predicates_call(&v.where_predicates)
+                    || returning_calls(v.returning.as_ref()))
+        }
+    }
+}
+
+fn delete_calls(stmt: &DeleteStatement) -> bool {
+    match stmt {
+        DeleteStatement::SingleRow(v) => returning_calls(v.returning.as_ref()),
+        DeleteStatement::Predicate(v) => {
+            v.partitioned.is_none()
+                && (predicates_call(&v.where_predicates) || returning_calls(v.returning.as_ref()))
+        }
+    }
+}
+
+fn expr_calls(expr: &Expr) -> bool {
+    crate::sql::const_select::expr_any(expr, &|e| {
+        matches!(e, Expr::Call { name, .. }
+            if crate::sql::udf_call::is_schema_fn_name(&name.to_ascii_lowercase()))
+    })
+}
+
+fn assignments_call(assignments: &[(String, SetValue)]) -> bool {
+    assignments
+        .iter()
+        .any(|(_, v)| matches!(v, SetValue::Expr(e) if expr_calls(e)))
+}
+
+fn returning_calls(returning: Option<&Projection>) -> bool {
+    matches!(returning, Some(Projection::Items(items))
+        if items.iter().any(|i| matches!(i, SelectItem::Expr { expr, .. } if expr_calls(expr))))
+}
+
+fn on_conflict_calls(clause: Option<&OnConflictClause>) -> bool {
+    let Some(OnConflictAction::DoUpdate {
+        assignments,
+        condition,
+    }) = clause.map(|c| &c.action)
+    else {
+        return false;
+    };
+    assignments
+        .iter()
+        .any(|(_, v)| matches!(v, UpsertValue::Expr(e) if expr_calls(e)))
+        || predicates_call(condition)
+}
+
+/// `_ =>` を置かず網羅する（variant の追加で判定漏れに気づく）。
+fn predicates_call(predicates: &[WherePredicate]) -> bool {
+    predicates.iter().any(|p| match p {
+        WherePredicate::Prefix { lhs, .. } => expr_calls(lhs),
+        WherePredicate::Expression(e) => expr_calls(e),
+        WherePredicate::RowCompare { lhs, rhs, .. } => lhs.iter().chain(rhs).any(expr_calls),
+        WherePredicate::Not(inner) => predicates_call(std::slice::from_ref(inner)),
+        WherePredicate::Or(branches) => branches.iter().any(|b| predicates_call(b)),
+        WherePredicate::InSubquery { inner_tokens, .. }
+        | WherePredicate::Exists { inner_tokens, .. }
+        | WherePredicate::ScalarSubqueryCompare { inner_tokens, .. }
+        | WherePredicate::QuantifiedSubqueryCompare { inner_tokens, .. } => {
+            crate::sql::allowlist::body_calls_schema_fn(inner_tokens)
+        }
+        WherePredicate::Equality { .. }
+        | WherePredicate::PredicateCall { .. }
+        | WherePredicate::BoolEquality { .. }
+        | WherePredicate::BoolColumn { .. }
+        | WherePredicate::Compare { .. }
+        | WherePredicate::InList { .. }
+        | WherePredicate::Between { .. }
+        | WherePredicate::IsNull { .. }
+        | WherePredicate::IdCompare { .. }
+        | WherePredicate::CorrelatedExists(_) => false,
+    })
 }
 
 impl EngineCore {
@@ -97,9 +279,25 @@ impl EngineCore {
         crate::sql::search_path::resolve_schema_functions(session, &probe)
     }
 
+    /// 2 関数を含む書き込み文（[`write_calls_schema_fn`]）の値を解決して張る。
+    /// - 前提: `writer` は文が読む write txn（[`Self::schema_fn_writer`]）。`self` は SCHEMA を持つ永続側
+    /// - 戻り値: 外側が値を張り済みなら `None`（一時コア側の再入で値を置き換えない）
+    pub(super) fn enter_write_schema_fn_scope(
+        &self,
+        ctx: &PolicyContext,
+        session: &SessionState,
+        writer: Option<&redb::WriteTransaction>,
+    ) -> Result<Option<SchemaFnScope>, SqlSurfaceError> {
+        if matches!(current_schema_fn_mode(), Some(SchemaFnMode::Values(_))) {
+            return Ok(None);
+        }
+        let values = self.schema_fn_values(ctx, session, writer)?;
+        Ok(Some(SchemaFnScope::enter(SchemaFnMode::Values(values))))
+    }
+
     /// 読み取り文 `stmt` を `run` で実行する。2 関数の束縛に当たったら値を解決して 1 回だけやり直す。
     /// - 前提: `run` は副作用の無い読み取り（やり直しで結果が二重にならない）
-    /// - 開かない形の文は `run` を 1 回呼ぶだけ
+    /// - 開かない形の文は、外側の値を隠して `run` を 1 回呼ぶ
     pub(super) fn run_with_schema_fn<T>(
         &self,
         ctx: &PolicyContext,
@@ -154,7 +352,11 @@ fn drive<S, T>(
     mut run: impl FnMut(&mut S) -> Result<T, SqlSurfaceError>,
 ) -> Result<T, SqlSurfaceError> {
     match resolution {
-        Resolution::None => return run(state),
+        // 開かない形は、外側の書き込み文が張った値も使わせない（書き込み側の書き方で受理が変わらないように）。
+        Resolution::None => {
+            let _mask = SchemaFnScope::mask();
+            return run(state);
+        }
         Resolution::Eager => {
             let values = values(state)?;
             let _scope = SchemaFnScope::enter(SchemaFnMode::Values(values));
