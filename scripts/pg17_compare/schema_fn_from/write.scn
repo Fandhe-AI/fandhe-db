@@ -1,0 +1,43 @@
+# Issue #4530: 書き込み文の式と行ロック句つき SELECT の current_schema()・current_schemas()。
+Q CREATE SCHEMA w4530
+Q CREATE TABLE d4530 (id integer primary key, ns text)
+Q CREATE TABLE e4530 (id integer primary key, ns text)
+Q INSERT INTO d4530 VALUES (1, 'public'), (2, 'w4530'), (3, NULL), (4, 'other')
+Q INSERT INTO e4530 VALUES (1, 'public'), (2, 'w4530'), (3, NULL), (5, 'x')
+Q SET search_path = w4530, public
+# === UPDATE・DELETE・RETURNING
+Q UPDATE public.d4530 SET ns = current_schema() WHERE ns = ANY (current_schemas(false)) RETURNING id, ns, current_schema()
+Q UPDATE public.d4530 SET ns = current_schema() WHERE id = 4 RETURNING current_schemas(false)
+Q SELECT id, ns FROM public.d4530 ORDER BY id
+Q DELETE FROM public.d4530 WHERE ns = current_schema() AND id > 2 RETURNING id, current_schema()
+# === INSERT の RETURNING と ON CONFLICT
+Q INSERT INTO public.d4530 (id, ns) VALUES (9, 'z') RETURNING current_schema()
+Q INSERT INTO public.d4530 (id, ns) VALUES (9, 'y') ON CONFLICT (id) DO UPDATE SET ns = current_schema() WHERE d4530.ns <> current_schema() RETURNING ns
+Q INSERT INTO public.d4530 (id, ns) SELECT id + 20, ns FROM public.e4530 WHERE id = 1 RETURNING current_schema(), ns
+# === 結合 DML と MERGE
+Q UPDATE public.d4530 SET ns = current_schema() FROM public.e4530 b WHERE d4530.id = b.id AND d4530.id = 1 RETURNING current_schema()
+Q MERGE INTO public.d4530 USING public.e4530 b ON d4530.id = b.id WHEN MATCHED AND b.id = 2 THEN UPDATE SET ns = current_schema() WHEN NOT MATCHED THEN INSERT (id, ns) VALUES (b.id, current_schema())
+Q DELETE FROM public.d4530 USING public.e4530 b WHERE d4530.id = b.id AND d4530.id = 5 RETURNING current_schema()
+Q SELECT id, ns FROM public.d4530 ORDER BY id
+# === データ変更 CTE の副文
+Q WITH x AS (UPDATE public.d4530 SET ns = current_schema() WHERE ns = 'z' RETURNING current_schema() AS s) SELECT s FROM x
+# === 行ロック句
+Q SELECT id FROM public.d4530 WHERE ns = current_schema() ORDER BY id FOR UPDATE
+Q SELECT current_schema() FROM public.d4530 WHERE id = 1 FOR SHARE NOWAIT
+Q SELECT id FROM public.d4530 WHERE ns = current_schema() ORDER BY id FOR UPDATE SKIP LOCKED
+# === 型の違う代入・残る形
+Q UPDATE public.d4530 SET ns = current_schemas(false) WHERE id = 1
+Q INSERT INTO public.d4530 (id, ns) VALUES (50, current_schema())
+Q UPDATE public.d4530 SET ns = 'z' FROM public.e4530 b WHERE d4530.id = b.id AND d4530.ns = current_schema()
+Q SELECT id, ns FROM public.d4530 ORDER BY id
+# === 拡張クエリ（Parse の後の search_path の変更に追随する）
+P w1 UPDATE public.d4530 SET ns = 'public' WHERE id = 1 RETURNING current_schema()
+D S w1
+B p1 w1
+E p1
+S
+Q SET search_path = public
+D S w1
+B p2 w1
+E p2
+S

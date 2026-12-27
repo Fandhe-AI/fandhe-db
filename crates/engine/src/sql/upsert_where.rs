@@ -226,9 +226,15 @@ fn reject_forbidden_elements(predicates: &[WherePredicate]) -> Result<(), SqlSur
         Ok(())
     }
     walk(predicates)?;
+    let allow_schema_fns = crate::sql::search_path::current_schema_fn_mode().is_some();
     for_each_expr(
         predicates,
-        &mut |expr| match crate::sql::udf_call::first_non_builtin_call(expr) {
+        &mut |expr| match crate::sql::udf_call::first_non_builtin_call_with(
+            expr,
+            false,
+            false,
+            allow_schema_fns,
+        ) {
             Some(_) => Err(SqlSurfaceError::unsupported(
                 "only built-in functions are allowed in ON CONFLICT DO UPDATE WHERE",
             )),

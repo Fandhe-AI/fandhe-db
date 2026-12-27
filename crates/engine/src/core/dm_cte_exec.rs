@@ -192,11 +192,14 @@ impl EngineCore {
         limits: &crate::result_limits::ResultLimits,
         ddl_writer: Option<&redb::WriteTransaction>,
     ) -> Result<Vec<ColumnMeta>, SqlSurfaceError> {
+        // 副文の `RETURNING` も Execute と同じく `current_schema` 系を受理する（型の公告だけ）。
+        let _statement_schema_fn = crate::sql::search_path::SchemaFnScope::enter(
+            crate::sql::search_path::SchemaFnMode::TypesOnly,
+        );
         // Execute と同じ順序（外側の束縛 → 全副文の RETURNING の事前束縛）で検査し、
         // 参照されない副文の束縛エラーも Describe で報告する（Issue #3251）。
         if let DmMain::Read(read) = &stmt.main {
             let parsed = super::ParsedSql::Statement((**read).clone());
-            // 型の公告は主クエリの列の導出だけ（副文の `RETURNING` は Execute と同じく開かない）。
             let schema_fn = super::schema_fn_scope::describe_schema_fn_scope(&parsed);
             let columns = match ddl_writer {
                 Some(w) => self.describe_parsed_in_session_src(
@@ -409,7 +412,7 @@ impl EngineCore {
         // 共有 write txn を読み取り源にするため、明示トランザクションの先行文の未 commit の書き込みは
         // 見え、本文の副文の書き込みは見えない。
         let read_outcome: Option<SqlOutcome> = match &stmt.main {
-            // `current_schema` 系を開くのは主クエリの評価だけ。値は同じ write txn から引く。
+            // 主クエリの値は同じ write txn から引く（副文の分は文の入口が解決する）。
             DmMain::Read(read) => {
                 Some(
                     self.run_with_schema_fn(ctx, session, Some(write_txn), read, |s| {

@@ -118,6 +118,8 @@ pub struct ValidatedMerge {
     /// 台帳の文ハッシュ（Issue #3357。`OpTag::Merge`。`USING OPERATION_ID`・末尾 `;`・最上位の `RETURNING` を
     /// 除いたトークン列だけが材料）。全検証の後に算出する。
     pub(crate) statement_hash: crate::recovery::content_hash::ContentHash,
+    /// 文が `current_schema` 系を呼ぶか（束縛前の値の解決の判定に使う）。
+    pub(crate) calls_schema_fn: bool,
 }
 
 impl ValidatedMerge {
@@ -638,6 +640,7 @@ pub(crate) fn validate_merge_tokens_with_limits(
         returning: parsed.returning,
         operation_id: parsed.operation_id,
         statement_hash,
+        calls_schema_fn: super::body_calls_schema_fn(tokens),
     })
 }
 
