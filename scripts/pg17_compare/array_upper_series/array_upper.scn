@@ -1,0 +1,17 @@
+# Issue #4532: array_upper の値・型・SQLSTATE。
+Q SELECT array_upper(ARRAY[1,2,3],1)
+Q SELECT pg_catalog.array_upper(ARRAY['a','b'],1)
+Q SELECT array_upper(ARRAY[1,2,3],2), array_upper(ARRAY[1,2,3],0), array_upper(ARRAY[1,2,3],-1)
+Q SELECT array_upper(ARRAY[]::int[],1), array_upper(NULL::int[],1), array_upper(ARRAY[1],NULL)
+Q SELECT array_upper((ARRAY[1,2,3])[2:3],1)
+Q SELECT array_upper(1,1)
+Q SELECT array_upper(ARRAY[1])
+Q SELECT array_upper(NULL,1)
+Q SELECT array_upper('{1,2}',1)
+Q SELECT array_upper(ARRAY[1],1.5)
+Q SELECT array_upper(ARRAY[1],1::bigint)
+Q SELECT array_upper(ARRAY[[1,2,3],[4,5,6]],1)
+Q SELECT array_upper('[2:4]={1,2,3}'::int[],1)
+P a1 SELECT array_upper(ARRAY[1,2],1)
+D S a1
+S

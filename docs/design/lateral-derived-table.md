@@ -115,6 +115,14 @@ L15 のとおり、すべての再評価は呼び出したセッションの `Po
 - 受理しない形（いずれも評価前に固定文言の `0A000`）: `unnest` 以外の関数名（`LATERAL f(...)`・`generate_series` を含む）・多引数・式や定数の引数・`ROWS FROM`・相関の `USING`／`NATURAL`。`LATERAL` を付けない後続位置の関数は従来の `42601` のまま
 - 照合: PostgreSQL 17.12 の実機で、4 行（NULL 配列・空配列・NULL 要素・多次元・`text[]`・`bigint[]`）の結果と列名、LEFT／INNER の ON 条件（列どうし・文字列リテラル・行 id との比較）、連鎖した 2 つの `unnest`、`42883`（非配列・引数なし）・`42P01`・`42703`・`42P10`（RIGHT／FULL・列名リスト超過）・`42601` を確認した（`crates/engine/tests/sql_t40_up/sql62_lateral_unnest.rs`）。JOIN の述語は列どうし・文字列リテラルとの比較までが書ける範囲で、数値リテラルとの比較は既存の JOIN の制約（本 Issue の範囲外）
 
+## 実装メモ（#4532）
+
+- `LATERAL generate_series(整数, array_upper(<左側の配列列>, 整数) [, 整数]) [WITH ORDINALITY] [AS] 別名` を
+  `unnest` の経路へ合流させた（`JoinLateral::unnest` の `series` が定数引数を持つ）。列の束縛は L19 と同じで、
+  出力の値列は `integer`。件数は `series_count` で確保の前に総和を判定する。
+- 上記以外の引数の形と別名なしは固定の `0A000`、系列の `EXPLAIN` も `0A000`。差は
+  `system-catalog-tenant-boundary.md`「P9 の実装（#4532）」。
+
 ## 実装メモ（#3324）
 
 - **EXPLAIN**: `EXPLAIN`（`ANALYZE`・`VERBOSE`・`COSTS OFF`・`FORMAT JSON` を含む。`FORMAT JSON` と `ANALYZE`／`VERBOSE` の併用は従来どおり `0A000`）は、非 EXPLAIN と同じ検証本体（派生表ゲート → `explain_cte_target` → JOIN の段の木）を通る。外側参照のある段だけ `join_method: lateral` に `reevaluation: per_outer_row` が付く（外側参照の無い LATERAL は通常の派生表の段で、この行は出ない）。表名・別名・列名・予約内部名・行数・LIMIT 値は出さず、全テナントで同一。LATERAL の側の `cte` 節の下には基底の `cte_source: with` が 1 段入る（基底 slot の内部名。値は出ない）。未知の列は EXPLAIN でも束縛段で `42703`（実行と同じ）。`EXPLAIN` と `$n` の併用は従来どおり `42601`

@@ -1,0 +1,18 @@
+# Issue #4532: 系列の派生表（単独と JOIN の入力）。
+Q CREATE TABLE ns4532 (id integer primary key, nspname text)
+Q INSERT INTO ns4532 (id, nspname) VALUES (1, 'public'), (2, 's0'), (3, 'other')
+Q SELECT * FROM (SELECT s.r, (ARRAY['public','s0'])[s.r] AS nspname FROM generate_series(1, array_upper(ARRAY['public','s0'],1)) AS s(r)) AS r
+Q SELECT r.nspname FROM (SELECT s.r, (ARRAY['public','s0'])[s.r] AS nspname FROM generate_series(1, array_upper(ARRAY['public','s0'],1)) AS s(r)) AS r WHERE r > 1
+Q SELECT * FROM (SELECT s.r, (ARRAY['public','s0'])[s.r] AS nspname FROM generate_series(1, array_upper(ARRAY['public','s0'],1)) AS s(r)) AS r(a, b) ORDER BY a DESC LIMIT 1
+Q SELECT count(*) FROM (SELECT s.r, (ARRAY['public','s0'])[s.r] AS nspname FROM generate_series(1, array_upper(ARRAY['public','s0'],1)) AS s(r)) AS r
+Q SELECT * FROM (SELECT * FROM generate_series(1, 2) WITH ORDINALITY) AS r
+Q SELECT n.id, r.r FROM ns4532 AS n JOIN (SELECT s.r, (ARRAY['public','s0'])[s.r] AS nspname FROM generate_series(1, array_upper(ARRAY['public','s0'],1)) AS s(r)) AS r USING (nspname) ORDER BY n.id
+Q SELECT n.id, r.r FROM ns4532 AS n LEFT JOIN (SELECT s.r, (ARRAY['public','s0'])[s.r] AS nspname FROM generate_series(1, array_upper(ARRAY['public','s0'],1)) AS s(r)) AS r ON n.nspname = r.nspname ORDER BY n.id
+Q SELECT a.r, b.r FROM (SELECT s.r, (ARRAY['public','s0'])[s.r] AS nspname FROM generate_series(1, array_upper(ARRAY['public','s0'],1)) AS s(r)) AS a CROSS JOIN (SELECT s.r, (ARRAY['public','s0'])[s.r] AS nspname FROM generate_series(1, array_upper(ARRAY['public','s0'],1)) AS s(r)) AS b ORDER BY a.r, b.r
+Q EXPLAIN SELECT n.id FROM ns4532 AS n JOIN (SELECT s.r, (ARRAY['public','s0'])[s.r] AS nspname FROM generate_series(1, array_upper(ARRAY['public','s0'],1)) AS s(r)) AS r USING (nspname)
+Q CREATE VIEW v4532 AS SELECT * FROM (SELECT s.r, (ARRAY['public','s0'])[s.r] AS nspname FROM generate_series(1, array_upper(ARRAY['public','s0'],1)) AS s(r)) AS r
+P d1 SELECT n.id, r.r FROM ns4532 AS n JOIN (SELECT s.r, (ARRAY['public','s0'])[s.r] AS nspname FROM generate_series(1, array_upper(ARRAY['public','s0'],1)) AS s(r)) AS r USING (nspname) ORDER BY n.id
+D S d1
+B pd1 d1
+E pd1
+S

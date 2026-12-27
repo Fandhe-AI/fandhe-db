@@ -1,0 +1,9 @@
+# Issue #4532: 系列の引数。
+Q SELECT * FROM generate_series(1, array_upper(ARRAY[7,8],1))
+Q SELECT * FROM generate_series(1, array_upper(ARRAY[]::int[],1))
+Q SELECT * FROM generate_series(1, array_upper(NULL::int[],1))
+Q SELECT * FROM generate_series(1, array_upper(ARRAY[1],2))
+Q CREATE FUNCTION rf4532() RETURNS integer LANGUAGE sql AS 'select 2'
+Q SELECT * FROM generate_series(1, rf4532())
+Q CREATE SEQUENCE sq4532
+Q SELECT * FROM generate_series(1, nextval('sq4532')::integer)

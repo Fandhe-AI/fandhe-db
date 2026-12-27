@@ -336,7 +336,8 @@ TABLE-35 の配列関数 8 種（`array_length`・`cardinality`・`array_append`
   - 検索値・追加する要素は式評価の整数表現（2^53 以内）に限られる（配列に格納済みの要素は 2^53 超でも扱える）。
   - CHECK 本体・UDF 本体での使用は `0A000`。
 - **対象外**: `||`・`ANY`/`ALL`・`@>` などの演算子と配列比較（#1603）、多次元（#1605・#1606）、
-  `array_dims`・`array_lower`・`array_upper`・`array_fill`・`unnest` など。
+  `array_dims`・`array_lower`・`array_fill`・`unnest` など（`array_upper` は #4532 で追加。下限が常に 1 なので
+  `array_length` と同じ束縛を使う）。
 
 ## Issue #1603 追記: ANY／ALL と配列の比較・包含演算子
 

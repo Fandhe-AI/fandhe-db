@@ -4760,3 +4760,14 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - **挙動の変更**: `XX000` だった形が値か定義済みの SQLSTATE を返す（詳細は記録先）。
 - テスト: `table24_sequence_setval.rs`・`sql::const_expr` の単体テスト。PG17 照合: `scripts/pg17_compare/setval_expr/`。
 - 記録先: `sequence-namespace-and-ledger.md`「Issue #4599 実装記録」。
+
+## Issue #4532: `array_upper` と pgjdbc の `generate_series` の形（TABLE-35・SQL-67 ポインタ）
+
+- 依存の追加・更新・`unsafe`・CI 構成の変更なし。公開 API の変更なし。
+- 変更: engine の `sql/{array_fn,function_scan,derived_table,cte,allowlist,pg_catalog_name,param_infer}.rs`・
+  `sql/join/lateral_unnest.rs`・`core.rs`。
+- **挙動の変更**: `array_upper` は予約名になる。系列の引数の UDF は `0A000` に揃える。
+- テスト: `sql_t40_up/sql4532_array_upper_series.rs`・`sql_named/sql_array_fn.rs`。PG17 照合:
+  `scripts/pg17_compare/array_upper_series/`。
+- 記録先: `system-catalog-tenant-boundary.md`「P9 の実装（#4532）」。
+
