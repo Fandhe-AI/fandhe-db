@@ -86,7 +86,7 @@ fn find_top_level_from(tokens: &[Token]) -> Option<usize> {
 
 /// 深さ 0 の `a, b, c` を分割する（引数リストの内側。空なら 0 個）。個数は確保の前に
 /// `MAX_UDF_PARAMS` で検査し、超過は `54000`。
-fn split_args(inner: &[Token]) -> Result<Vec<Vec<Token>>, SqlSurfaceError> {
+pub(crate) fn split_args(inner: &[Token]) -> Result<Vec<Vec<Token>>, SqlSurfaceError> {
     if inner.is_empty() {
         return Ok(Vec::new());
     }
@@ -483,6 +483,34 @@ pub(crate) fn series_cells(
         .collect())
 }
 
+/// [`series_rows`] の件数を、値を確保せずに求める（同じエラー契約）。
+pub(crate) fn series_count(
+    start: i64,
+    stop: i64,
+    step: i64,
+    cap: usize,
+) -> Result<usize, SqlSurfaceError> {
+    if step == 0 {
+        return Err(SqlSurfaceError::InvalidParameterValue {
+            detail: "step size cannot equal zero",
+        });
+    }
+    let (start, stop, step) = (i128::from(start), i128::from(stop), i128::from(step));
+    let span = if step > 0 { stop - start } else { start - stop };
+    if span < 0 {
+        return Ok(0);
+    }
+    let count = span / step.abs() + 1;
+    if count > i128::try_from(cap).unwrap_or(i128::MAX) {
+        return Err(SqlSurfaceError::payload_too_large(
+            "set-returning function exceeds the row limit",
+        ));
+    }
+    usize::try_from(count).map_err(|_| SqlSurfaceError::Internal {
+        detail: "internal error".to_string(),
+    })
+}
+
 /// `start` から `stop` まで `step` 刻みの値（両端を含む。PostgreSQL と同じ）。
 /// - 件数は `i128` で先に求め、`cap` 超過は確保せず `54000`
 /// - `step == 0` は `22023`
@@ -492,27 +520,10 @@ pub(crate) fn series_rows(
     step: i64,
     cap: usize,
 ) -> Result<Vec<i64>, SqlSurfaceError> {
-    if step == 0 {
-        return Err(SqlSurfaceError::InvalidParameterValue {
-            detail: "step size cannot equal zero",
-        });
-    }
-    let (start, stop, step) = (i128::from(start), i128::from(stop), i128::from(step));
-    let span = if step > 0 { stop - start } else { start - stop };
-    if span < 0 {
-        return Ok(Vec::new());
-    }
-    let count = span / step.abs() + 1;
-    if count > i128::try_from(cap).unwrap_or(i128::MAX) {
-        return Err(SqlSurfaceError::payload_too_large(
-            "set-returning function exceeds the row limit",
-        ));
-    }
-    let n = usize::try_from(count).map_err(|_| SqlSurfaceError::Internal {
-        detail: "internal error".to_string(),
-    })?;
+    let n = series_count(start, stop, step, cap)?;
+    let step = i128::from(step);
     let mut out = Vec::with_capacity(n);
-    let mut cur = start;
+    let mut cur = i128::from(start);
     for _ in 0..n {
         out.push(i64::try_from(cur).map_err(|_| SqlSurfaceError::Internal {
             detail: "internal error".to_string(),

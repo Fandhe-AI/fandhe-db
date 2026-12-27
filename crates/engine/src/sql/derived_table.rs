@@ -31,7 +31,7 @@ use crate::sql::allowlist::{
     TableLookup,
 };
 use crate::sql::allowlist::{JoinCondition, JoinKind};
-use crate::sql::allowlist::{JoinLateral, LateralUnnest};
+use crate::sql::allowlist::{JoinLateral, LateralSeries, LateralUnnest};
 use crate::sql::cte::{CteBody, CteDef, CteMaterialization};
 use crate::sql::lateral_bind::{
     bind_lateral_body, bind_lateral_unnest_arg, split_for_execution, strip_inner_alias,
@@ -130,10 +130,11 @@ struct RawDerived {
     func: Option<RawUnnest>,
 }
 
-/// `LATERAL unnest(...)` の抽出情報（Issue #3360）。
+/// `LATERAL unnest(...)`・`LATERAL generate_series(...)` の抽出情報。
 #[derive(Debug)]
 struct RawUnnest {
     ordinality: bool,
+    series: bool,
     /// 利用者が別名を書いたか（無ければ relation 名・値の列名は PostgreSQL と同じ `unnest`）。
     alias_given: bool,
 }
@@ -353,6 +354,7 @@ fn extract_at(
                 // `LATERAL unnest(` の関数形（Issue #3360）。`ROWS FROM (...)`・unnest 以外の関数名は
                 // 固定文言の `0A000`（外側の文の構文より前に拒否する）。
                 let mut func_kw = false;
+                let mut series_kw = false;
                 if lateral_item {
                     if is_ident(tokens.get(i.saturating_add(1)), "ROWS")
                         && matches!(
@@ -370,12 +372,15 @@ fn extract_at(
                     ) {
                         if name.eq_ignore_ascii_case("unnest") {
                             func_kw = true;
+                        } else if crate::sql::function_scan::is_series_name(name) {
+                            func_kw = true;
+                            series_kw = true;
                         } else if !["JOIN", "ON", "USING"]
                             .iter()
                             .any(|w| name.eq_ignore_ascii_case(w))
                         {
                             return Err(SqlSurfaceError::feature_not_supported(
-                                "only unnest is supported as a set-returning function with LATERAL",
+                                "only unnest and generate_series are supported as set-returning functions with LATERAL",
                             ));
                         }
                     }
@@ -453,11 +458,20 @@ fn extract_at(
                                 "too many derived tables",
                             ));
                         }
+                        // 系列の引数の形は、外側の文の構文より前に固定の `0A000` で判定する。
+                        if series_kw {
+                            lateral_series_args(inner)?;
+                        }
                         let (alias, column_aliases, mut consumed) =
                             parse_derived_alias_head(after)?;
                         // 別名の無い `unnest(...)` の relation 名は PostgreSQL と同じ `unnest`。外側の JOIN
                         // パーサーが別名なしの派生表を拒否するため、別名を合成して外側へ残す。
                         let alias_given = alias.is_some();
+                        if series_kw && !alias_given {
+                            return Err(SqlSurfaceError::feature_not_supported(
+                                "LATERAL generate_series requires an alias",
+                            ));
+                        }
                         // 同一 FROM 内の 2 個目以降の別名なし `unnest` は PostgreSQL が許す。公開名は常に `unnest` で、
                         // 外側のトークン列へ残す内部名（`unnest_<連番>`）は、文全体のどの識別子とも一致しない綴りを選び、
                         // 明示した別名（`AS unnest_2` 等）と衝突させず、利用者が内部名を参照して解決させることもない。
@@ -568,6 +582,7 @@ fn extract_at(
                             lateral,
                             using_or_natural,
                             func: func_kw.then_some(RawUnnest {
+                                series: series_kw,
                                 ordinality,
                                 alias_given,
                             }),
@@ -780,13 +795,28 @@ fn resolve_level(
                     // 合成 CTE は「左側 relation の当該列を出力列数だけ投影する本文」にする（評価はしない。
                     // 公開列名・relation の解決と既存の検証を通すための足場で、行は外側タプルごとに
                     // `sql::join::lateral` が配列セルから作る）。
-                    let arg =
-                        bind_lateral_unnest_arg(&r.body, left, &mut columns, reject_left, mode)?;
+                    let (column_tokens, offset, series) = if f.series {
+                        // 保存する本文には置けない（ビューの依存列挙は固定の拒否）。
+                        if mode == LateralBindMode::DependenciesOnly {
+                            return Err(lateral_series_unsupported());
+                        }
+                        let (column, offset, series) = lateral_series_args(&r.body)?;
+                        (column, offset, Some(series))
+                    } else {
+                        (r.body.as_slice(), 0, None)
+                    };
+                    let arg = bind_lateral_unnest_arg(
+                        column_tokens,
+                        left,
+                        &mut columns,
+                        reject_left,
+                        mode,
+                    )?;
                     if depth_level == 1 {
                         if let Some(q) =
-                            crate::sql::lateral_bind::qualify_unnest_arg(&r.body, &arg, left)
+                            crate::sql::lateral_bind::qualify_unnest_arg(column_tokens, &arg, left)
                         {
-                            st.qualified.push((r.body_start, q));
+                            st.qualified.push((r.body_start.saturating_add(offset), q));
                         }
                     }
                     let width = if f.ordinality { 2 } else { 1 };
@@ -829,6 +859,7 @@ fn resolve_level(
                         LateralUnnest {
                             ordinality: f.ordinality,
                             column_names: names,
+                            series,
                         },
                         arg.clone(),
                     ));
@@ -1005,6 +1036,64 @@ fn series_body(
     }
     parts.outer_tokens = normalize_single_table_qualifiers(&parts.outer_tokens)?.into_owned();
     crate::sql::allowlist::validate_function_scan_query(parts, limits).map(Some)
+}
+
+fn lateral_series_unsupported() -> SqlSurfaceError {
+    SqlSurfaceError::feature_not_supported(
+        "LATERAL generate_series supports only (integer, array_upper(column, integer) [, integer])",
+    )
+}
+
+/// 整数リテラル（符号つき可）1 個。
+fn int_literal(tokens: &[Token]) -> Option<i32> {
+    match tokens {
+        [Token::Number(n)] => n.parse().ok(),
+        [Token::Punct('-'), Token::Number(n)] => format!("-{n}").parse().ok(),
+        _ => None,
+    }
+}
+
+/// `LATERAL generate_series` の引数列を、左側の配列列のトークン・その開始位置・定数引数へ分解する。
+/// 受理しない形は固定文言の `0A000`。
+fn lateral_series_args(
+    body: &[Token],
+) -> Result<(&[Token], usize, LateralSeries), SqlSurfaceError> {
+    let args = crate::sql::function_scan::split_args(body)?;
+    let (start, upper, step) = match args.as_slice() {
+        [start, upper] => (start, upper, None),
+        [start, upper, step] => (start, upper, Some(step)),
+        _ => return Err(lateral_series_unsupported()),
+    };
+    let [Token::Ident(name), Token::Punct('('), _, Token::Punct(','), dim @ .., Token::Punct(')')] =
+        upper.as_slice()
+    else {
+        return Err(lateral_series_unsupported());
+    };
+    if !name.eq_ignore_ascii_case("array_upper") {
+        return Err(lateral_series_unsupported());
+    }
+    let step = match step {
+        Some(t) => int_literal(t),
+        None => Some(1),
+    };
+    let (Some(start_value), Some(dim), Some(step)) = (int_literal(start), int_literal(dim), step)
+    else {
+        return Err(lateral_series_unsupported());
+    };
+    // 列のトークンは `start , array_upper (` の直後。
+    let offset = start.len().saturating_add(3);
+    let column = body
+        .get(offset..offset.saturating_add(1))
+        .ok_or_else(lateral_series_unsupported)?;
+    Ok((
+        column,
+        offset,
+        LateralSeries {
+            start: start_value,
+            dim,
+            step,
+        },
+    ))
 }
 
 /// 左側 relation `t` の列集合（先行の派生表・利用者の CTE は公開列名、実表は列名）。ビューは列集合を

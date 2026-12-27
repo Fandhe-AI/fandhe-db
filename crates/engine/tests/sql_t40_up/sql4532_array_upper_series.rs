@@ -336,3 +336,132 @@ fn other_tenants_do_not_change_the_response() {
     }
     assert_eq!(observe(&shared), observe(&alone));
 }
+
+fn lateral_world(label: &str, with_others: bool) -> (EngineCore, crate::temp_db::CleanupGuard) {
+    let (core, g) = world(label, with_others);
+    for q in [
+        "CREATE TABLE d (id BIGINT PRIMARY KEY, arr TEXT[], name TEXT)",
+        "INSERT INTO d (id, arr, name) VALUES (1, ARRAY['a','b'], 'x'), (2, '{}', 'y'), (3, NULL, 'z')",
+    ] {
+        auto(&core, "alice", q);
+    }
+    if with_others {
+        auto(
+            &core,
+            "bob",
+            "INSERT INTO d (id, arr, name) VALUES (9, ARRAY['p','q','r'], 'bob')",
+        );
+    }
+    (core, g)
+}
+
+const UPPER: &str = "generate_series(1, array_upper(d.arr, 1)) AS s(r)";
+
+#[test]
+fn lateral_series_over_an_array_column_matches_pg() {
+    let (core, _g) = lateral_world("sql4532-lateral", false);
+    let mut s = session_for("alice");
+    let mut q = |sql: String| run(&core, &mut s, &sql);
+    let inner = int_rows(&[&[Some(1), Some(1)], &[Some(1), Some(2)]]);
+    for sql in [
+        format!("SELECT d.id, s.r FROM d, LATERAL {UPPER}"),
+        format!("SELECT d.id, s.r FROM d CROSS JOIN LATERAL {UPPER}"),
+        format!("SELECT d.id, s.r FROM d JOIN LATERAL {UPPER} ON true"),
+    ] {
+        assert_eq!(q(sql.clone()), inner, "{sql}");
+    }
+    assert_eq!(
+        q(format!(
+            "SELECT d.id, s.r FROM d LEFT JOIN LATERAL {UPPER} ON true"
+        )),
+        int_rows(&[
+            &[Some(1), Some(1)],
+            &[Some(1), Some(2)],
+            &[Some(2), None],
+            &[Some(3), None]
+        ])
+    );
+    assert_eq!(
+        q(
+            "SELECT d.id, s.r, s.o FROM d, LATERAL generate_series(2, array_upper(arr, 1)) \
+           WITH ORDINALITY AS s(r, o)"
+                .into()
+        ),
+        int_rows(&[&[Some(1), Some(2), Some(1)]])
+    );
+    assert_eq!(
+        q(
+            "SELECT s.r FROM d, LATERAL generate_series(2, array_upper(d.arr, 1), -1) AS s(r)"
+                .into()
+        ),
+        int_rows(&[&[Some(2)]])
+    );
+    assert_eq!(
+        q("SELECT s.r FROM d, LATERAL generate_series(1, array_upper(d.arr, 2)) AS s(r)".into()),
+        "rows []"
+    );
+    assert!(q(
+        "SELECT s.r FROM d, LATERAL generate_series(1, array_upper(d.arr, 1), 0) AS s(r)".into()
+    )
+    .starts_with("22023|"));
+    assert!(q(
+        "SELECT s.r FROM d, LATERAL generate_series(-2000000000, array_upper(d.arr, 1)) AS s(r)"
+            .into()
+    )
+    .starts_with("54000|"));
+    assert!(q(
+        "SELECT s.r FROM d, LATERAL generate_series(1, array_upper(d.name, 1)) AS s(r)".into()
+    )
+    .starts_with("42883|"));
+    assert!(q(format!(
+        "SELECT s.r FROM d RIGHT JOIN LATERAL {UPPER} ON true"
+    ))
+    .starts_with("42P10|"));
+}
+
+#[test]
+fn lateral_series_describe_matches_execute_and_ignores_other_tenants_rows() {
+    let observe = |core: &EngineCore| {
+        let mut s = session_for("alice");
+        let mut t = core.new_session_transaction();
+        let sql = format!("SELECT d.id, s.r FROM d LEFT JOIN LATERAL {UPPER} ON true");
+        let simple = run(core, &mut s, &sql);
+        assert_eq!(
+            verdict(&wire_ext(core, "alice", &mut s, &mut t, &sql)),
+            simple
+        );
+        simple
+    };
+    let (alone, _g1) = lateral_world("sql4532-lat-alone", false);
+    let (shared, _g2) = lateral_world("sql4532-lat-shared", true);
+    assert_eq!(observe(&shared), observe(&alone));
+}
+
+/// LATERAL の系列は、定数と左側の配列列の `array_upper` の組だけを受理する。
+// tracked: #3534
+#[test]
+fn other_lateral_series_forms_stay_unsupported() {
+    let (core, _g) = lateral_world("sql4532-lat-closed", false);
+    let mut s = session_for("alice");
+    for (sql, code) in [
+        ("SELECT s.r FROM d, LATERAL generate_series(1, d.id) AS s(r)", "0A000"),
+        ("SELECT s.r FROM d, LATERAL generate_series(1, 2) AS s(r)", "0A000"),
+        (
+            "SELECT s.r FROM d, LATERAL generate_series(1, array_length(d.arr, 1)) AS s(r)",
+            "0A000",
+        ),
+        ("SELECT s.r FROM d, LATERAL generate_series(1, array_upper(d.arr, 1))", "0A000"),
+        ("SELECT s.r FROM d, generate_series(1, array_upper(d.arr, 1)) AS s(r)", "42601"),
+        (
+            "EXPLAIN SELECT s.r FROM d, LATERAL generate_series(1, array_upper(d.arr, 1)) AS s(r)",
+            "0A000",
+        ),
+        (
+            "CREATE VIEW v AS SELECT d.id FROM d, LATERAL generate_series(1, array_upper(d.arr, 1)) AS s(r)",
+            "42601",
+        ),
+    ] {
+        let out = run(&core, &mut s, sql);
+        assert!(out.starts_with(&format!("{code}|")), "{sql}: {out}");
+    }
+}

@@ -21335,6 +21335,9 @@ impl EngineCore {
                 .and_then(|l| l.as_ref())
                 .and_then(|l| l.unnest.as_ref())
             {
+                if lat.series.is_some() {
+                    return Err(crate::sql::allowlist::series_explain_unsupported());
+                }
                 side_nodes.push(
                     crate::sql::join::unnest_side_node(side, lat.ordinality)
                         .map_err(Self::explain_tree_error)?,

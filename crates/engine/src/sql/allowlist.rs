@@ -4404,6 +4404,16 @@ pub(crate) struct LateralUnnest {
     pub(crate) ordinality: bool,
     /// 出力列名（列数は 1 または 2。別名・列名リスト・既定名を抽出段で確定済み）。
     pub(crate) column_names: Vec<String>,
+    /// `Some` なら配列の要素ではなく `generate_series(start, array_upper(<配列列>, dim), step)` の値を作る。
+    pub(crate) series: Option<LateralSeries>,
+}
+
+/// `LATERAL generate_series` の定数引数。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LateralSeries {
+    pub(crate) start: i32,
+    pub(crate) dim: i32,
+    pub(crate) step: i32,
 }
 
 // 手書きの `Eq`: `slots` が持つ述語は f64 を含みうるため `derive(Eq)` できないが、構築経路が
