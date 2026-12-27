@@ -735,7 +735,7 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 
 ### 受理した形
 
-- 永続表の単一表走査を `EXPLAIN`（TEXT・`FORMAT JSON`・`VERBOSE`）・`EXPLAIN ANALYZE`・`COPY (SELECT ...) TO STDOUT` の内側に置く形。値・順・消費数は素の `SELECT` と同じ。静的な `EXPLAIN` は名前と権限だけを検証し、値を消費せず writer も取らない。計画の行は採番項目を除いた走査のもの。DDL を積んだ Tx の可否は素の走査と同じ。
+- 永続表の単一表走査を `EXPLAIN`（TEXT・`FORMAT JSON`・`VERBOSE`）・`EXPLAIN ANALYZE`・`COPY (SELECT ...) TO STDOUT` の内側に置く形。値・順・消費数は素の `SELECT` と同じ。静的な `EXPLAIN` は名前と権限だけを検証し、値を消費せず writer も取らない。計画の行は採番項目を除いた走査のもの。DDL を積んだ Tx の可否は素の走査と同じ。`current_schema()`・`current_schemas()` を投影・採番項目の式・`WHERE`・`ORDER BY` に含む形も素の `SELECT` と同じく受理する（`COPY TO` は事前検査と `binary` の列型の導出も値を解決して行う）。
 - 一時表の単一表走査。受理する投影・`ORDER BY`・`LIMIT`・`WITH TIES` は永続表と同じ。走査は一時コア、名前の解決・権限・採番は永続側の Tx が行う（`core/routine_call.rs`・`core/temp_route.rs`）。
 - 定数の `NULL`（`NULL`・その `CAST`・それを片側に持つ二項演算と `||`・第 1 引数に持つ `NULLIF`・比較値がすべて定数の `NULL` の単純形 `CASE` の被演算子）により PG が呼ばない `nextval`・`currval`。ルーチン本体の外で、行の値の代入前に除く（`sql::routine_fold::elide_constant_null_calls`）。名前と権限の事前検証は除く前の式で行う。
 - 単一表走査の投影の、行に依存する式（列を型付きリテラルへ置き換えて定数式の経路で評価する）と、`CASE`・`COALESCE` の枝の中の呼び出し。到達した枝だけを採番し、評価した条件は固定する。
@@ -766,6 +766,7 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 | `WITH TIES` で返る行数が結果行数上限に達し、次の行がある（`54000`） | 次の行まで読んで採番できない |
 | 検索形 `CASE` の比較でない条件（`WHEN true`・真偽値の列・`IS NULL` など。`42601`） | 構文段が比較の条件だけを受理する（本 Issue の前から） |
 | `NUMERIC` の列を採番項目の式で参照（`0A000`） | 式評価器が `CAST` で作った numeric を演算に使えない |
+| 採番項目の式の `current_schemas` の引数が定数でない（列参照など。`0A000`） | 束縛器は定数の引数だけを受理し、行ごとの置き換えより前に確かめる |
 | 2^53 以上の整数の値を持つ列を採番項目の式で参照（`22003`。採番前） | 式評価器が正確に扱えない |
 | DDL を積んだ Tx の行ロック句つきの採番 | 受理の許可一覧に無い |
 | `setval` の式の中の列参照・関数（利用者定義）・`nextval`・`currval`、`setval` の式位置や `FROM` つき、トップレベルの `$n` | 範囲外 |

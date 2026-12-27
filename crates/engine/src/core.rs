@@ -23025,24 +23025,30 @@ impl EngineCore {
             TxnReadSource::Writer(w) => table_schema_in(w, table)?,
             TxnReadSource::Committed => self.read_txn_with_schema(table)?.1,
         };
-        let bound = crate::sql::parser::bind_scan_with_dummy_flags(
-            &plan.remaining,
-            &schema,
-            session.udfs(),
-            &[],
-            &self.result_limits,
-        )?;
-        Self::reject_halfvec_copy_projection(&schema, &bound)?;
-        // バイナリ形式の型検査は応答の直前ではなく採番の前に済ませる（値は巻き戻らない）。
-        if format == crate::sql::allowlist::CopyFormat::Binary {
-            let columns = Self::sequence_result_columns(
-                &plan,
+        // 事前検査の束縛と列型の導出は `current_schema` 系を含みうるため、素の走査と同じく値を解決して行う。
+        // 副作用が無いためやり直せる（採番を含む実行はこの区間の外。やり直すと値が二重に進む）。
+        let writer = Self::schema_fn_writer(txn)?;
+        self.run_copy_to_with_schema_fn(ctx, session, writer, || {
+            let bound = crate::sql::parser::bind_scan_with_dummy_flags(
+                &plan.remaining,
                 &schema,
                 session.udfs(),
-                crate::sql::describe::scan_columns(&bound, &schema)?,
+                &[],
+                &self.result_limits,
             )?;
-            session.check_copy_binary_columns(&columns)?;
-        }
+            Self::reject_halfvec_copy_projection(&schema, &bound)?;
+            // バイナリ形式の型検査は応答の直前ではなく採番の前に済ませる（値は巻き戻らない）。
+            if format == crate::sql::allowlist::CopyFormat::Binary {
+                let columns = Self::sequence_result_columns(
+                    &plan,
+                    &schema,
+                    session.udfs(),
+                    crate::sql::describe::scan_columns(&bound, &schema)?,
+                )?;
+                session.check_copy_binary_columns(&columns)?;
+            }
+            Ok(())
+        })?;
         // `currval` の状態は `Arc` 共有のため、写しで実行しても接続のセッションへ反映される。
         let mut run_session = session.clone();
         let parsed = ParsedSql::Statement(crate::sql::allowlist::Statement::Scan(scan.clone()));

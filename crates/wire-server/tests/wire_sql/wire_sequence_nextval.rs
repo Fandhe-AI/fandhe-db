@@ -424,6 +424,20 @@ fn copy_binary_rejects_unsupported_types_before_numbering() {
     send_simple_query(&mut stream, "SELECT currval('s')");
     let (_, rows, _) = read_until_ready(&mut stream);
     assert!(rows[0].ends_with('1'), "{rows:?}");
+
+    // `current_schema()` を含む形も、拡張クエリのバイナリ出力で素の `SELECT` と同じく通る。
+    let sql = "COPY (SELECT current_schema(), nextval('s') FROM d \
+               WHERE current_schema() = 'public') TO STDOUT (FORMAT binary)";
+    send_length_prefixed_message(&mut stream, b'P', &parse_body("", sql, 0));
+    send_length_prefixed_message(&mut stream, b'B', &bind_body("", ""));
+    send_length_prefixed_message(&mut stream, b'E', &execute_body("", 0));
+    send_length_prefixed_message(&mut stream, b'S', b"");
+    let (copied, _, failed) = read_until_ready(&mut stream);
+    assert!(!failed);
+    assert!(!copied.is_empty());
+    send_simple_query(&mut stream, "SELECT currval('s')");
+    let (_, rows, _) = read_until_ready(&mut stream);
+    assert!(rows[0].ends_with('2'), "{rows:?}");
 }
 
 /// 拡張クエリの `EXPLAIN`（Issue #4587）: Describe と静的な実行は値を消費せず、`ANALYZE` は行数分を消費する。

@@ -801,3 +801,169 @@ fn describe_after_ddl_matches_execute() {
         }
     }
 }
+
+/// `current_schema()` を投影・採番項目の式・`WHERE`・並べ替えに置いた採番つきの形（列を持たない結果は
+/// 素の `SELECT` で受理されることが前提）。消費数はいずれも 3。
+const SCHEMA_FN_BODIES: [&str; 7] = [
+    "SELECT current_schema(), nextval('sq') FROM t",
+    "SELECT nextval('sq') FROM t WHERE current_schema() = 'public'",
+    "SELECT nextval('sq') + length(current_schema()) FROM t",
+    "SELECT nextval('sq') AS n, current_schema() AS s FROM t ORDER BY n DESC",
+    "SELECT nextval('sq') + length(current_schema()) AS n FROM t ORDER BY n",
+    "SELECT nextval('sq') AS n FROM t WHERE current_schema() = 'public' ORDER BY n",
+    "SELECT nextval('sq') FROM t WHERE current_schema() = 'public' ORDER BY a",
+];
+
+#[test]
+fn current_schema_works_on_every_route_like_the_select() {
+    let (core, _g, mut s) = setup("sql4587x_schema_fn");
+    s.set_copy_binary_support(|_| true);
+    let mut failures = Vec::new();
+    for body in SCHEMA_FN_BODIES {
+        let mut sqls: Vec<String> = ["", "EXPLAIN ANALYZE "]
+            .iter()
+            .chain(STATIC_FORMS.iter())
+            .map(|p| format!("{} {body}", p.trim()).trim().to_string())
+            .collect();
+        sqls.push(format!("{body} FOR UPDATE"));
+        sqls.push(format!("EXPLAIN {body} "));
+        for explicit in [false, true] {
+            let mut txn = core.new_session_transaction();
+            if explicit {
+                tx(&core, &mut s, &mut txn, "BEGIN").unwrap();
+            }
+            for sql in &sqls {
+                let got = if explicit {
+                    tx(&core, &mut s, &mut txn, sql)
+                } else {
+                    auto(&core, &mut s, sql)
+                };
+                if let Err(e) = got {
+                    failures.push(format!("{explicit} {sql}: {}", e.wire_code()));
+                    if explicit {
+                        tx(&core, &mut s, &mut txn, "ROLLBACK").unwrap();
+                        tx(&core, &mut s, &mut txn, "BEGIN").unwrap();
+                    }
+                }
+                let parsed = core.parse_sql(sql).unwrap();
+                let described = if explicit {
+                    core.describe_parsed_in_txn(&s, &txn, &parsed)
+                } else {
+                    core.describe_parsed_in_session(&s, &parsed)
+                };
+                if let Err(e) = described {
+                    failures.push(format!("describe {explicit} {sql}: {}", e.wire_code()));
+                }
+            }
+            for format in ["text", "csv", "binary"] {
+                let sql = format!("COPY ({body}) TO STDOUT (FORMAT {format})");
+                let got = if explicit {
+                    core.begin_copy_in_txn(&ctx("alice"), &s, &mut txn, &sql)
+                } else {
+                    core.begin_copy(&ctx("alice"), &s, &sql)
+                };
+                if let Err(e) = got {
+                    failures.push(format!("{explicit} {sql}: {}", e.wire_code()));
+                    if explicit {
+                        tx(&core, &mut s, &mut txn, "ROLLBACK").unwrap();
+                        tx(&core, &mut s, &mut txn, "BEGIN").unwrap();
+                    }
+                }
+            }
+            if explicit {
+                tx(&core, &mut s, &mut txn, "ROLLBACK").unwrap();
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// `SKIP LOCKED` で writer を取れない経路も、`current_schema()` を含む採番つきの形を受理して消費しない。
+#[test]
+fn current_schema_with_skip_locked_returns_empty_without_numbering() {
+    let (core, _g, mut s) = setup("sql4587x_schema_fn_skip");
+    let mut other = SessionState::default();
+    let mut holder = core.new_session_transaction();
+    tx(&core, &mut other, &mut holder, "BEGIN").unwrap();
+    tx(
+        &core,
+        &mut other,
+        &mut holder,
+        "INSERT INTO e0 (a) VALUES (1)",
+    )
+    .unwrap();
+    let mut failures = Vec::new();
+    for body in SCHEMA_FN_BODIES {
+        let sql = format!("{body} FOR UPDATE SKIP LOCKED");
+        match auto(&core, &mut s, &sql) {
+            Ok(SqlOutcome::Query(q)) if q.rows.is_empty() => {}
+            other => failures.push(format!("{sql}: {:?}", verdict(other))),
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    tx(&core, &mut other, &mut holder, "ROLLBACK").unwrap();
+    assert_eq!(consumed(&core, &mut s), 0);
+}
+
+/// `COPY` は、解決した `current_schema()` の値と消費数が素の `SELECT` と一致する（自テナントの SCHEMA へ
+/// `search_path` を向けた場合。自動コミット・明示 Tx・DDL を積んだ Tx）。
+#[test]
+fn copy_reports_the_same_current_schema_value_as_the_select() {
+    let (core, _g, mut s) = setup("sql4587x_schema_fn_value");
+    for sql in [
+        "CREATE SCHEMA q",
+        "CREATE TABLE q.u (a INTEGER)",
+        "INSERT INTO q.u (a) VALUES (1)",
+        "CREATE SEQUENCE q.s",
+        "SET search_path = q",
+    ] {
+        auto(&core, &mut s, sql).unwrap();
+    }
+    let body = "SELECT current_schema(), nextval('s') FROM u WHERE current_schema() = 'q'";
+    assert_eq!(
+        texts(auto(&core, &mut s, body)),
+        vec!["q,SignedInteger(1)".to_string()]
+    );
+    let sql = format!("COPY ({body}) TO STDOUT");
+    let cells = |plan: Result<CopyPlan, SqlSurfaceError>| match plan {
+        Ok(CopyPlan::To(_, result, _)) => result.rows[0].cells.clone(),
+        other => panic!("unexpected: {:?}", other.map(|_| ())),
+    };
+    let want = |n| vec![Cell::Text("q".into()), Cell::SignedInteger(n)];
+    assert_eq!(cells(core.begin_copy(&ctx("alice"), &s, &sql)), want(2));
+    for (ddl, n) in [(None, 3), (Some("CREATE TABLE q.w (a INTEGER)"), 4)] {
+        let mut txn = core.new_session_transaction();
+        tx(&core, &mut s, &mut txn, "BEGIN").unwrap();
+        if let Some(ddl) = ddl {
+            tx(&core, &mut s, &mut txn, ddl).unwrap();
+        }
+        let got = core.begin_copy_in_txn(&ctx("alice"), &s, &mut txn, &sql);
+        assert_eq!(cells(got), want(n), "{ddl:?}");
+        tx(&core, &mut s, &mut txn, "ROLLBACK").unwrap();
+    }
+    assert_eq!(next(&core, &mut s, "s"), 5);
+}
+
+/// `current_schema()` を含む形も、事前検査（形式ごとの非対応型）の拒否では値を消費しない。
+// intentional: docs/design/wire-copy-protocol.md
+#[test]
+fn copy_preflight_rejection_with_current_schema_consumes_nothing() {
+    let (core, _g, mut s) = setup("sql4587x_schema_fn_reject");
+    auto(&core, &mut s, "CREATE TABLE h (v HALFVEC(2))").unwrap();
+    auto(&core, &mut s, "INSERT INTO h (v) VALUES ('[1,2]')").unwrap();
+    s.set_copy_binary_support(|_| false);
+    for sql in [
+        "COPY (SELECT current_schema(), nextval('sq') FROM t) TO STDOUT (FORMAT binary)",
+        "COPY (SELECT nextval('sq') + length(current_schema()) FROM t) TO STDOUT (FORMAT binary)",
+        "COPY (SELECT nextval('sq'), v FROM h WHERE current_schema() = 'public') TO STDOUT",
+    ] {
+        let got = core.begin_copy(&ctx("alice"), &s, sql);
+        assert_eq!(got.err().map(|e| e.wire_code()), Some("0A000"), "{sql}");
+        let mut txn = core.new_session_transaction();
+        tx(&core, &mut s, &mut txn, "BEGIN").unwrap();
+        let got = core.begin_copy_in_txn(&ctx("alice"), &s, &mut txn, sql);
+        assert_eq!(got.err().map(|e| e.wire_code()), Some("0A000"), "{sql}");
+        tx(&core, &mut s, &mut txn, "ROLLBACK").unwrap();
+    }
+    assert_eq!(consumed(&core, &mut s), 0);
+}
