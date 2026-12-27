@@ -79,10 +79,17 @@ fn describe(stream: &mut TcpStream, sql: &str) -> Vec<(String, i32)> {
     columns
 }
 
+/// `(SQL, 列名と型 OID, 行)`。
+type Case = (
+    &'static str,
+    &'static [(&'static str, i32)],
+    &'static [&'static [&'static str]],
+);
+
 #[test]
 fn describe_and_simple_query_agree_on_names_types_and_rows() {
     let (mut s, _g) = connect("wire-srf-call-forms");
-    let cases: [(&str, &[(&str, i32)], &[&[&str]]); 3] = [
+    let cases: [Case; 3] = [
         (
             "SELECT unnest(arr), generate_subscripts(arr, 1) FROM docs ORDER BY id",
             &[("unnest", OID_INT4), ("generate_subscripts", OID_INT4)],
