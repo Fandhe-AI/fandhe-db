@@ -351,8 +351,8 @@ fn extract_at(
                     is_ident(Some(tok), "LATERAL") && position_before(tokens, i).is_some();
                 let lateral_kw = lateral_item
                     && matches!(tokens.get(i.saturating_add(1)), Some(Token::Punct('(')));
-                // `LATERAL unnest(` の関数形（Issue #3360）。`ROWS FROM (...)`・unnest 以外の関数名は
-                // 固定文言の `0A000`（外側の文の構文より前に拒否する）。
+                // `LATERAL` の関数形は `unnest` と `generate_series` だけを抽出する。`ROWS FROM (...)`・
+                // ほかの関数名は固定文言の `0A000`（外側の文の構文より前に拒否する）。
                 let mut func_kw = false;
                 let mut series_kw = false;
                 if lateral_item {

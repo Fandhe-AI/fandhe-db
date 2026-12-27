@@ -112,7 +112,7 @@ L15 のとおり、すべての再評価は呼び出したセッションの `Po
 - 方式: `LATERAL unnest(<列>)` は本文つき LATERAL の「基底の行を外側タプルごとに絞る」供給元とは別の供給元（`LateralRuntime::Unnest`）で、`lateral_step` の前段だけが分岐する（`base_front`／`unnest_front`）。後段・`materialize_step`・最終段の停止閾値・NULL 補完行の出力上限は共有する。`JoinLateral` へ `unnest` を足し（`correlated` は空、`outer_refs` は引数の列 1 つ）、`plan::bind_lateral_steps` が引数の列を左側 relation の側投影へ登録するため、引数の列が SELECT に現れなくてもセルが側スキャンの結果に載る
 - 足場の slot: 合成 CTE は「左側 relation の列を出力列数だけ投影する本文」（`SELECT arr, arr FROM <左側>`）で、公開列名・relation の解決と既存の検証（`validate_cte_definition_at`・`derived_output_names`）を通すためだけに置く。`core.rs` の Execute・Describe は `JoinLateral::unnest` が `Some` の relation で slot を評価・Describe せず（記憶域を読まない）、左側のスキーマから列を導く。`EXPLAIN` は #4361 で受理した（「実装メモ（#4361）」）。`LATERAL <名前> (`・`LATERAL ROWS FROM` は従来どおり固定 `0A000`
 - 要素のセル化: 行 codec の `ArrayValue`（`flat()`）から結果セルを直接作る（`matview::value_to_cell` と同じ対応）。`cast_value::array_to_values` は使わない（bigint の 2^53 超・ENUM・多次元を扱えないため）。ENUM 要素は配列型が持つ語彙から列型を引く
-- 受理しない形（いずれも評価前に固定文言の `0A000`）: `unnest` 以外の関数名（`LATERAL f(...)`・`generate_series` を含む）・多引数・式や定数の引数・`ROWS FROM`・相関の `USING`／`NATURAL`。`LATERAL` を付けない後続位置の関数は従来の `42601` のまま
+- 受理しない形（いずれも評価前に固定文言の `0A000`）: `unnest` 以外の関数名（`LATERAL f(...)`・`generate_series` を含む）・多引数・式や定数の引数・`ROWS FROM`・相関の `USING`／`NATURAL`。`LATERAL` を付けない後続位置の関数は従来の `42601` のまま（`generate_series` の扱いは #4532 で変わった。「実装メモ（#4532）」）
 - 照合: PostgreSQL 17.12 の実機で、4 行（NULL 配列・空配列・NULL 要素・多次元・`text[]`・`bigint[]`）の結果と列名、LEFT／INNER の ON 条件（列どうし・文字列リテラル・行 id との比較）、連鎖した 2 つの `unnest`、`42883`（非配列・引数なし）・`42P01`・`42703`・`42P10`（RIGHT／FULL・列名リスト超過）・`42601` を確認した（`crates/engine/tests/sql_t40_up/sql62_lateral_unnest.rs`）。JOIN の述語は列どうし・文字列リテラルとの比較までが書ける範囲で、数値リテラルとの比較は既存の JOIN の制約（本 Issue の範囲外）
 
 ## 実装メモ（#4532）
@@ -160,7 +160,7 @@ L15 のとおり、すべての再評価は呼び出したセッションの `Po
 
 | 項目 | 受け皿 |
 | ---- | ------ |
-| `unnest` 以外の集合を返す関数との LATERAL（`LANGUAGE sql` の UDF・`generate_series` ほか）・`LATERAL` を付けない後続位置の関数・単独の `FROM unnest(...)`・多引数／式の引数の `unnest` | #3360 では固定文言の `0A000`（後続位置は従来の `42601`。単独の整数 `generate_series` は #3799 で受理、他の組み込み関数は `42883`）。受け皿は #3160（組み込みの集合返却関数）・#3533（Tx 内の内側の形）。UDF の LATERAL は外側行ごとに本体を再実行する方式（案 B 相当）が要るため L1 の枠外 |
+| `unnest` 以外の集合を返す関数との LATERAL（`LANGUAGE sql` の UDF・`generate_series` ほか。`array_upper` を上限にする整数 `generate_series` は #4532 で受理）・`LATERAL` を付けない後続位置の関数・単独の `FROM unnest(...)`・多引数／式の引数の `unnest` | #3360 では固定文言の `0A000`（後続位置は従来の `42601`。単独の整数 `generate_series` は #3799 で受理、他の組み込み関数は `42883`）。受け皿は #3160（組み込みの集合返却関数）・#3533（Tx 内の内側の形）。UDF の LATERAL は外側行ごとに本体を再実行する方式（案 B 相当）が要るため L1 の枠外 |
 | `ROWS FROM (...)` | `0A000` のまま（#3160 の追跡注記） |
 | 内側の投影・`ORDER BY` などに置く外側参照、内側の結合・集合演算・相関サブクエリ、DML の `FROM`／`USING` での LATERAL、比較回数上限の CLI 化 | 現時点では対応しない（受け皿の Issue なし）。理由: 1 回の実体化と外側タプルごとの後処理という L1 の方式で、まだ束縛の部品が無い |
 | 行ごとの集計・`DISTINCT`・窓を含む相関 LATERAL の本文、相関 LATERAL の本文の `SELECT *`・サブクエリ（`LEFT` での `count(*)` が 0 になる挙動を含む） | #3322・#3323 では固定文言の `0A000`。受け皿の Issue なし（要起票。人間が判断） |
@@ -171,7 +171,7 @@ L15 のとおり、すべての再評価は呼び出したセッションの `Po
 
 ## Issue #3799 追記（整数 `generate_series` と外側の式項目）
 
-- 単独の `FROM generate_series(整数, 整数 [, 整数])` と、`INSERT ... SELECT` の内側の同形を受理する。`LATERAL generate_series` は従来どおり `0A000`。
+- 単独の `FROM generate_series(整数, 整数 [, 整数])` と、`INSERT ... SELECT` の内側の同形を受理する。`LATERAL generate_series` は #3799 では `0A000` のまま（#4532 で一部の形を受理。「実装メモ（#4532）」）。
 - 対象外（未対応。固定の拒否。受け皿は #3160（数値・時刻型の引数）・#3533（`INSERT ... SELECT` の内側の形の拡張））: 数値・時刻型の引数（`0A000`）、`INSERT ... SELECT` の内側のルーチン集合返却関数（`42601`）、ビュー・CTE の外側の式項目（`42601`）。理由: 整数以外は型の決定・精度規則が別設計で要り、外側の式評価は FROM の関数に限って開けたため。
 
 ## Issue #3642 追記（左側への同名列の ADD COLUMN）
@@ -202,7 +202,7 @@ L15 のとおり、すべての再評価は呼び出したセッションの `Po
 - `EXPLAIN [ANALYZE]`（`VERBOSE`・`COSTS OFF`・`FORMAT JSON` を含む）の中の `LATERAL unnest(<左側の配列列>) [WITH ORDINALITY]` を受理する。`join_explain_node` は Execute・Describe と同じ `unnest_columns_for` で合成スキーマを導き、足場の slot は評価しない。拒否していた多重防御は外した
 - 側の節は `function_scan`（`relation: <N>`・`function: unnest`・`ordinality: present|none`）。結合段は `join_method: lateral`・`reevaluation: per_outer_row`。名前・列名・行数・配列長は出さず、全テナントで同一。`ANALYZE` の `actual_rows` は実行の行数と一致する
 - 拒否する形（`unnest` 以外の関数・多引数・式の引数・相関の `USING`・`ROWS FROM`）と束縛エラーは非 EXPLAIN と同じ検証本体を通り、検証段で返るので副作用を残さない
-- PG17 照合（使い捨て `postgres:17`、17.12）: `EXPLAIN (COSTS OFF) ... CROSS JOIN LATERAL unnest(d.arr) AS u(v)` は `Nested Loop` の下に `Seq Scan on docs d` と `Function Scan on unnest u`。`LEFT JOIN LATERAL ... WITH ORDINALITY ... ON true` は `Nested Loop Left Join`。`ANALYZE` の最上位は `actual rows` が実行の行数（3 行表・配列 `{1,2}`／NULL／`{}` で 2）。`ROWS FROM (unnest(...))` と `generate_series` の LATERAL も PG17 は受理する（本実装は固定 `0A000`。`ROWS FROM` は #3160）。語彙は本リポ固有の契約で PG の出力とは一致しない
+- PG17 照合（使い捨て `postgres:17`、17.12）: `EXPLAIN (COSTS OFF) ... CROSS JOIN LATERAL unnest(d.arr) AS u(v)` は `Nested Loop` の下に `Seq Scan on docs d` と `Function Scan on unnest u`。`LEFT JOIN LATERAL ... WITH ORDINALITY ... ON true` は `Nested Loop Left Join`。`ANALYZE` の最上位は `actual rows` が実行の行数（3 行表・配列 `{1,2}`／NULL／`{}` で 2）。`ROWS FROM (unnest(...))` と `generate_series` の LATERAL も PG17 は受理する（本実装は固定 `0A000`。`generate_series` は #4532 で一部の形を受理した。「実装メモ（#4532）」。`ROWS FROM` は #3160）。語彙は本リポ固有の契約で PG の出力とは一致しない
 
 ## Issue #4364 実装メモ（作成時の解決の保存）
 
