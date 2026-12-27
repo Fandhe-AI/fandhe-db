@@ -2768,6 +2768,24 @@ fn join_expression_keys_keep_column_privileges_and_have_no_side_effects() {
         let got = code_as_r(&mut r, sql).expect_err(sql);
         assert_eq!(got.0, "42501", "{sql}: {}", got.1);
     }
+    // 入れ子の文脈でも、引用付きの列は列権限の対象から漏れない。付与後に同じ文が通ることも確かめる。
+    let nested = [
+        r#"SELECT n FROM (SELECT DISTINCT ON ("true") n FROM t3) s"#,
+        r#"SELECT y.n, s.n FROM t2 y, LATERAL (SELECT DISTINCT ON ("true") n FROM t3 WHERE t3.n <= y.n) s"#,
+        r#"SELECT y.n, s.n FROM t2 y, LATERAL (SELECT DISTINCT ON (n) n FROM t3 WHERE t3.n <= y.n ORDER BY n, "true") s"#,
+        r#"WITH c AS (SELECT n, "true" FROM t3) SELECT DISTINCT ON ("true") n FROM c"#,
+        r#"WITH RECURSIVE c AS (SELECT n FROM t2) SELECT DISTINCT ON (("true")) x.n FROM t3 x JOIN c ON x.n = c.n"#,
+        r#"SELECT DISTINCT ON ("true") "true", count(*) FROM t3 GROUP BY "true""#,
+    ];
+    for sql in nested {
+        let got = code_as_r(&mut r, sql).expect_err(sql);
+        assert_eq!(got.0, "42501", "{sql}: {}", got.1);
+    }
+    core.execute_sql_in_session(&ctx, &mut owner, "GRANT SELECT ON t3 TO r")
+        .expect("grant t3");
+    for sql in nested {
+        assert_eq!(code_as_r(&mut r, sql), Ok(()), "{sql}");
+    }
     let show = |owner: &mut SessionState| {
         core.execute_sql_in_session(&ctx, owner, "SELECT current_setting('app.x', true)")
             .map(|o| format!("{o:?}"))
