@@ -499,7 +499,12 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
             ParsedSql::Statement(Statement::Scan(v)) => {
                 crate::sql::sequence_scan::scan_calls_nextval(v, self.session.udfs())
             }
-            _ => false,
+            // `EXPLAIN ANALYZE` で包んだ走査の `nextval` も同じ。
+            other => matches!(
+                crate::core::EngineCore::explained_sequence_scan(self.session, other),
+                Some((scan, true))
+                    if crate::sql::sequence_scan::scan_calls_nextval(scan, self.session.udfs())
+            ),
         };
         if calls_nextval {
             if !self.opts.may_write {

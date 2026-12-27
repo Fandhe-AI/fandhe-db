@@ -14505,6 +14505,12 @@ impl EngineCore {
             // Issue #2054: 普通の SELECT と同じ読み取り源（BEGIN 時点のスナップショット・自トランザクションの
             // 未 commit の変更）で計画と実行を行う。
             ParsedSql::ExplainAnalyze(ea) => self.run_explain_analyze(session, ea, |s, stmt| {
+                // 採番つき走査の実行段は素の `SELECT` と同じ経路（計画段は静的な `EXPLAIN` の経路）。
+                if let Statement::Scan(validated) = &stmt {
+                    if crate::sql::sequence_scan::scan_calls_sequence(validated, s.udfs()) {
+                        return self.execute_scan_with_sequences(ctx, s, txn, validated, None);
+                    }
+                }
                 let writer = Self::schema_fn_writer(txn)?;
                 self.run_with_schema_fn(ctx, s, writer, &stmt, |s| {
                     self.read_only_in_active_txn(ctx, s, &*txn, stmt.clone())
@@ -15203,6 +15209,12 @@ impl EngineCore {
             let txn_mode = txn.access_mode();
             return self
                 .execute_const_select_top(ctx, session, validated, writer, reg_src, txn_mode);
+        }
+        // 採番つき走査の `EXPLAIN` は、文の読み取り源で名前と権限まで検証する。
+        if let Statement::Explain(crate::sql::allowlist::ExplainTarget::Scan(validated)) = &stmt {
+            if crate::sql::sequence_scan::scan_calls_sequence(validated, session.udfs()) {
+                return self.explain_sequence_scan(ctx, session, Some(txn), validated);
+            }
         }
         let write_txn = match txn.read_source()? {
             // writer 取得前は `BEGIN` 時点のスナップショットで読む（SQL-19・SQL-31・Issue #2403）。
@@ -16915,37 +16927,8 @@ impl EngineCore {
                 // execute_window_scan`）と同じ写像で組み立てる。
                 let mut columns = crate::sql::describe::scan_columns(&bound, &schema)?;
                 if let Some(plan) = &seq_plan {
-                    let hidden = plan
-                        .hidden_columns(&schema)?
-                        .ok_or_else(crate::sql::sequence_scan::unsupported)?;
-                    let items = plan.items_for_row(&plan.items, session.udfs(), &hidden, None)?;
-                    let metas =
-                        crate::sql::const_select::bind_describe(&items, session.udfs())?.columns();
-                    if let Some(post) = &plan.post_sort {
-                        let shape = crate::sql::sequence_scan::merge(
-                            crate::sql::exec::QueryResult {
-                                columns: columns.clone(),
-                                rows: Vec::new(),
-                            },
-                            metas.clone(),
-                            Vec::new(),
-                            &plan.positions,
-                        )?;
-                        post.order_plan(&shape.columns, &schema)?;
-                    }
-                    let hidden_total = hidden.len().saturating_add(plan.sort_hidden);
-                    columns.truncate(columns.len().saturating_sub(hidden_total));
-                    let empty = crate::sql::exec::QueryResult {
-                        columns,
-                        rows: Vec::new(),
-                    };
-                    columns = crate::sql::sequence_scan::merge(
-                        empty,
-                        metas,
-                        Vec::new(),
-                        &plan.positions,
-                    )?
-                    .columns;
+                    columns =
+                        Self::sequence_result_columns(plan, &schema, session.udfs(), columns)?;
                 }
                 Ok(Some(columns))
             }
@@ -17497,6 +17480,17 @@ impl EngineCore {
             // 含む）。`sql::scan` はランキング段・索引を持たないため、
             // `scalar_plan: plain_scan`／`access_path: full_scan` に固定
             // （[`Self::run_relational_explain_scan`] 参照）。
+            crate::sql::allowlist::ExplainTarget::Scan(validated)
+                if crate::sql::sequence_scan::scan_calls_sequence(&validated, session.udfs()) =>
+            {
+                // 明示 Tx の文は `read_only_in_active_txn` が先に受けるため、確定済みの読み取りだけが来る。
+                match src {
+                    ExplainReadSource::Committed => {
+                        self.explain_sequence_scan(ctx, session, None, &validated)
+                    }
+                    ExplainReadSource::Writer(_) => Err(crate::sql::sequence_scan::unsupported()),
+                }
+            }
             crate::sql::allowlist::ExplainTarget::Scan(validated) => {
                 self.run_relational_explain_scan(&validated, session, src)
             }
@@ -21173,7 +21167,7 @@ impl EngineCore {
     }
 
     /// [`Self::run_relational_explain_scan`] の本体（読み取り源に対してジェネリック。Issue #3550）。
-    fn run_relational_explain_scan_in<R: crate::storage::read_source::ReadSource>(
+    pub(super) fn run_relational_explain_scan_in<R: crate::storage::read_source::ReadSource>(
         &self,
         validated: &crate::sql::allowlist::ValidatedScan,
         session: &crate::sql::mode::SessionState,

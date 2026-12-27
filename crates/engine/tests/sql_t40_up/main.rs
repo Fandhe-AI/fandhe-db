@@ -197,6 +197,7 @@ mod sql4338_isolation;
 mod sql4338_matrix;
 mod sql4343_acl_subject_extended_after_ddl;
 mod sql4363_select_sequence_order_limit;
+mod sql4587_explain_copy_sequence;
 mod sql4587_select_sequence_forms;
 mod sql4587_temp_table_sequence;
 mod sql4598_buffered_aggregate_types;
