@@ -420,16 +420,20 @@ pub(crate) fn scrub_synthetic_names(
         // 添字の大きい名前から置き換える（`retsrc1` が `retsrc10` の接頭辞になるため）。
         let mut sorted: Vec<&(String, String)> = names.iter().collect();
         sorted.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| b.0.cmp(&a.0)));
+        // `{:?}` で整形した文言では NUL がエスケープされるため、生の形とエスケープ形の両方を置き換える。
         for (synthetic, user) in sorted {
             out = out.replace(synthetic.as_str(), user);
+            out = out.replace(&synthetic.escape_debug().to_string(), user);
         }
         // 対に無い合成名（NUL＋接頭辞＋添字）は固定語へ丸める。
-        while let Some(pos) = out.find(prefix) {
-            let digits = out[pos + prefix.len()..]
-                .chars()
-                .take_while(char::is_ascii_digit)
-                .count();
-            out.replace_range(pos..pos + prefix.len() + digits, "column");
+        for form in [prefix.to_string(), prefix.escape_debug().to_string()] {
+            while let Some(pos) = out.find(&form) {
+                let digits = out[pos + form.len()..]
+                    .chars()
+                    .take_while(char::is_ascii_digit)
+                    .count();
+                out.replace_range(pos..pos + form.len() + digits, "column");
+            }
         }
         out.replace('\0', "")
     };
@@ -1707,6 +1711,21 @@ mod tests {
             &[(source_input_name(1), "y".to_string())],
         );
         assert_eq!(mismatch.wire_code(), "42804");
+        // `{:?}` で整形された文言（NUL がエスケープされる）も戻す。対に無い添字は固定語にする。
+        let debugged = scrub_synthetic_names(
+            SqlSurfaceError::invalid_input(format!(
+                "column {:?} {:?}",
+                source_input_name(0),
+                source_input_name(3)
+            )),
+            SOURCE_INPUT_PREFIX,
+            &[(source_input_name(0), "y".to_string())],
+        );
+        assert!(!debugged.to_string().contains("retsrc"), "{debugged}");
+        assert!(
+            debugged.to_string().contains(r#"column "y" "column""#),
+            "{debugged}"
+        );
         assert!(mismatch.to_string().contains("bad y"), "{mismatch}");
     }
 

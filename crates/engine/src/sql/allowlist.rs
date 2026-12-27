@@ -24603,8 +24603,6 @@ impl<'a> Parser<'a> {
         self.parse_join_colref_as(super::colref_sink::Role::Value)
     }
 
-    /// [`Self::parse_join_colref`] の役割指定版。読んだトークンを列参照として `colref_sink` へ
-    /// 記録する（JOIN 系の列参照はすべてここを通る）。
     /// JOIN のキー 1 つの対象を読む。`exprs` が偽、または列名 1 語のキーは列参照として読む。
     /// 集計・窓・距離を含むキーも列参照の経路へ回し、従来の拒否（SQLSTATE）を保つ。
     fn parse_join_key_target(&mut self, exprs: bool) -> Result<JoinKeyTarget, SqlSurfaceError> {
@@ -24653,10 +24651,29 @@ impl<'a> Parser<'a> {
     /// 畳む。定数リテラルは `42601`、組み込み以外の呼び出し（ルーチン・連番・設定）は `0A000`。
     fn parse_join_expr_key(&mut self) -> Result<JoinKeyTarget, SqlSurfaceError> {
         use crate::sql::udf_call::Expr;
+        // `(true)` は定数（PostgreSQL は非整数の定数キーを `42601` にする）。
+        let constant_word = matches!(
+            join_key_lone_word(join_key_tokens(&self.tokens, self.pos)),
+            Some(w) if w.eq_ignore_ascii_case("true") || w.eq_ignore_ascii_case("false")
+        );
         let prev = self.dml_from_set_refs.replace(Vec::new());
+        // 式の中の `true`／`false`／`NULL` は列参照ではなくリテラルとして読む。
+        let prev_literals = std::mem::replace(&mut self.using_keyword_literals, true);
         let parsed = self.parse_projection_infix(0);
+        self.using_keyword_literals = prev_literals;
         let mut refs = std::mem::replace(&mut self.dml_from_set_refs, prev).unwrap_or_default();
-        let expr = parsed?;
+        // 式の文法が受理しない形（`CASE` の比較でない条件など）は固定文言の `0A000` にする。
+        let expr = parsed.map_err(|e| match e.wire_code() {
+            "42601" => SqlSurfaceError::feature_not_supported(
+                "SELECT DISTINCT ON over a JOIN does not support this key expression",
+            ),
+            _ => e,
+        })?;
+        if constant_word {
+            return Err(SqlSurfaceError::unsupported(
+                "non-integer constant in DISTINCT ON or ORDER BY",
+            ));
+        }
         match &expr {
             Expr::Ident(name) if name.starts_with(crate::sql::dml_from::SET_REF_PREFIX) => {
                 if let (Some(colref), true) = (refs.pop(), refs.is_empty()) {
@@ -24680,6 +24697,8 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// [`Self::parse_join_colref`] の役割指定版。読んだトークンを列参照として `colref_sink` へ
+    /// 記録する（JOIN 系の列参照はここを通る。式キーの中の列参照は式の解析が記録する）。
     fn parse_join_colref_as(
         &mut self,
         role: super::colref_sink::Role,
@@ -26665,6 +26684,21 @@ fn join_key_tokens(tokens: &[Token], start: usize) -> &[Token] {
     rest.get(..end).unwrap_or_default()
 }
 
+/// キーが括弧を除いて識別子 1 語だけならその語。
+fn join_key_lone_word(key: &[Token]) -> Option<&str> {
+    let mut words = key.iter().filter(|t| !matches!(t, Token::Punct('(' | ')')));
+    let first = words.next();
+    let rest_is_direction = words.all(|t| {
+        matches!(t, Token::Ident(w) if ["ASC", "DESC", "NULLS", "FIRST", "LAST", "OFFSET", "FETCH"]
+            .iter()
+            .any(|k| w.eq_ignore_ascii_case(k)))
+    });
+    match first {
+        Some(Token::Ident(w)) if rest_is_direction => Some(w),
+        _ => None,
+    }
+}
+
 /// 式として読まず、列参照の経路で拒否するキーか（集計・窓・距離順位付けを含む）。
 fn join_key_needs_column_path(key: &[Token]) -> bool {
     key.iter().enumerate().any(|(i, t)| match t {
@@ -26710,9 +26744,11 @@ fn parse_join_distinct_on_list(
             }
             Some(Token::Punct(')')) | None => break,
             Some(_) => {
-                return Err(SqlSurfaceError::feature_not_supported(
-                    "SELECT DISTINCT ON over a JOIN supports only column references or output positions",
-                ));
+                return Err(SqlSurfaceError::feature_not_supported(if exprs {
+                    "SELECT DISTINCT ON over a JOIN does not support this key expression"
+                } else {
+                    "SELECT DISTINCT ON over a JOIN supports only column references or output positions"
+                }));
             }
         }
     }

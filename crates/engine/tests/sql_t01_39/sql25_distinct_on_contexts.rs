@@ -917,7 +917,7 @@ fn error_contract_is_identical_for_all_tenants() {
                 assert!(!got.1.contains(t), "{sql}: message leaks a tenant");
             }
             assert!(
-                !got.1.contains('\0'),
+                !got.1.contains('\0') && !got.1.contains("joinkey"),
                 "{sql}: message leaks a synthetic name"
             );
             match &seen {
@@ -2753,4 +2753,118 @@ fn join_expression_keys_keep_column_privileges_and_have_no_side_effects() {
         next.rows.first().map(|r| r.cells.clone()),
         Some(vec![Cell::SignedInteger(1)])
     );
+}
+
+/// 式キーの中の `true`／`false`／`NULL` はリテラルで、列参照にならない。
+#[test]
+fn join_expression_keys_read_boolean_and_null_words_as_literals() {
+    let (core, _g) = build("sql25-don-ctx-jlit", &ROWS, None);
+    let ctx = ctx_for("tenant-a", false);
+    let groups = |key: &str| {
+        let sql = format!(
+            "SELECT DISTINCT ON ({key}) a.grp, a.id, a.owner {J_BASE} ORDER BY {key}, a.id, a.owner"
+        );
+        run(&core, &ctx, &sql).len()
+    };
+    // 可視な内部結合行は `a.id > 4` が真と偽の両方を持つ。
+    assert_eq!(groups("CASE WHEN a.id > 4 THEN true ELSE false END"), 2);
+    // 式に書けない位置の `NULL` は `0A000`（列 `NULL` の `42703` にしない）。
+    let sql = format!("SELECT DISTINCT ON (a.id + NULL) a.grp, a.id, a.owner {J_BASE}");
+    assert_eq!(err_of(&core, &ctx, &sql).0, "0A000", "{sql}");
+    for key in ["(true)", "(false)", "(NULL)"] {
+        let sql = format!("SELECT DISTINCT ON ({key}) a.grp, a.id, a.owner {J_BASE}");
+        assert_eq!(err_of(&core, &ctx, &sql).0, "42601", "{sql}");
+    }
+    // 列名としては解決しない（`42703` にしない）。
+    for key in [
+        "coalesce(a.grp, false)",
+        "nullif(a.grp, false)",
+        "a.grp || NULL",
+    ] {
+        let sql = format!("SELECT DISTINCT ON ({key}) a.grp, a.id, a.owner {J_BASE}");
+        if let Err(e) = core.execute_sql(&ctx, &sql) {
+            assert_ne!(e.wire_code(), "42703", "{sql}: {e}");
+        }
+    }
+}
+
+/// 受理しない形の式キーは、固定文言の `0A000` にする。
+#[test]
+fn join_expression_keys_rejected_forms_use_a_fixed_message() {
+    let (core, _g) = build("sql25-don-ctx-jrej", &ROWS, None);
+    let want = "feature not supported: SELECT DISTINCT ON over a JOIN does not support this key expression";
+    each_viewer(|tenant, ap, ctx| {
+        for key in [
+            "a.id = 1",
+            "a.grp IS NULL",
+            "NOT a.id = 1",
+            "a.id BETWEEN 1 AND 2",
+            "a.grp LIKE 'k%'",
+            "coalesce(a.id > 1, false)",
+            "CASE WHEN a.grp THEN 1 ELSE 2 END",
+        ] {
+            let sql = format!("SELECT DISTINCT ON ({key}) a.grp, a.id, a.owner {J_BASE}");
+            let got = err_of(&core, ctx, &sql);
+            assert_eq!(
+                (got.0.as_str(), got.1.as_str()),
+                ("0A000", want),
+                "{tenant} {ap} {sql}"
+            );
+        }
+    });
+}
+
+/// 式内参照を持たない列型の拒否は、合成列名ではなく利用者の列名を出す。
+#[test]
+fn join_expression_key_errors_name_the_user_column() {
+    let path = unique_db_path("sql25-don-ctx-jtypes");
+    let _guard = CleanupGuard(path.clone());
+    let storage = Storage::open(&path).expect("open storage");
+    let mood = storage
+        .create_enum_type("mood", vec!["happy".to_string(), "sad".to_string()])
+        .expect("create enum type");
+    for table in ["t1", "t2"] {
+        storage
+            .create_table(&TableSchema::new(
+                table,
+                vec![
+                    ColumnDef::new("embedding", ColumnType::Vector(DIM as u32), false),
+                    ColumnDef::new("n", ColumnType::Integer, true),
+                    ColumnDef::new("e", ColumnType::Enum(mood.clone()), true),
+                    ColumnDef::new(
+                        "nu",
+                        ColumnType::Numeric {
+                            precision: 5,
+                            scale: 2,
+                        },
+                        true,
+                    ),
+                    ColumnDef::new("bt", ColumnType::Bit(3), true),
+                ],
+            ))
+            .expect("create table");
+    }
+    let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
+    each_viewer(|tenant, ap, ctx| {
+        for (key, column) in [
+            ("upper(a.e)", "e"),
+            ("a.nu + 1", "nu"),
+            ("a.bt::text", "bt"),
+        ] {
+            let sql = format!(
+                "SELECT DISTINCT ON ({key}) a.n FROM t1 a JOIN t2 c ON a.n = c.n ORDER BY {key}"
+            );
+            let got = err_of(&core, ctx, &sql);
+            assert_eq!(got.0, "22000", "{tenant} {ap} {sql}");
+            assert!(
+                got.1.contains(&format!("column {column:?} cannot be used")),
+                "{tenant} {ap} {sql}: {}",
+                got.1
+            );
+            assert!(
+                !got.1.contains("joinkey"),
+                "{tenant} {ap} {sql}: message leaks a synthetic name"
+            );
+        }
+    });
 }
