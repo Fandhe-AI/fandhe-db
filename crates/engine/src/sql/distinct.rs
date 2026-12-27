@@ -374,6 +374,27 @@ pub(crate) fn distinct_on_effective_order(
     Ok((effective, prefix_len))
 }
 
+/// 式の中の裸の `true`・`false`・`null`（大小無視）は定数で、列参照ではない。未知列の判定
+/// （投影・`WHERE`・ON・`ORDER BY`）が共有する。引用付き `"true"`／`"false"` は式の中では AST で
+/// 区別できないため、同じく定数として扱う。
+pub(crate) fn is_constant_word(name: &str) -> bool {
+    ["true", "false", "null"]
+        .iter()
+        .any(|w| name.eq_ignore_ascii_case(w))
+}
+
+/// キー式 1 つの列参照を `out` へ集める。キー全体が裸の名前ならそのまま列参照とし、式の内側の
+/// 定数の語（[`is_constant_word`]）は候補にしない。
+fn collect_key_idents(expr: &Expr, out: &mut std::collections::HashSet<String>) {
+    if let Expr::Ident(name) = expr {
+        out.insert(name.clone());
+        return;
+    }
+    let mut inner = std::collections::HashSet::new();
+    crate::sql::parser::collect_expr_idents(expr, &mut inner);
+    out.extend(inner.into_iter().filter(|n| !is_constant_word(n)));
+}
+
 /// ON 式・`ORDER BY` キーに現れる裸の列参照のうち、公開列にも出力名（別名・暗黙の出力名）にも
 /// 当たらない最初の名前を返す（先頭一致の検証で拒否する直前に、PostgreSQL と同じ順序で未知列
 /// `42703` を先に判定するために使う。Issue #3261）。`columns` は FROM の公開列名で、疑似列 `id` も
@@ -387,7 +408,7 @@ pub(crate) fn first_unknown_column(
 ) -> Option<String> {
     let mut set: std::collections::HashSet<String> = std::collections::HashSet::new();
     for e in on_exprs {
-        crate::sql::parser::collect_expr_idents(e, &mut set);
+        collect_key_idents(e, &mut set);
     }
     if order_keys.is_empty() {
         for k in order_by {
@@ -399,9 +420,7 @@ pub(crate) fn first_unknown_column(
             ScanOrderKey::Column { key, .. } => {
                 set.insert(key.column.clone());
             }
-            ScanOrderKey::Expr { expr, .. } => {
-                crate::sql::parser::collect_expr_idents(expr, &mut set)
-            }
+            ScanOrderKey::Expr { expr, .. } => collect_key_idents(expr, &mut set),
             ScanOrderKey::Ordinal { .. } => {}
         }
     }

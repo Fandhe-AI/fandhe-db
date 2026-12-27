@@ -36,3 +36,27 @@ Q CREATE VIEW vv AS SELECT grp, id FROM dv
 Q SELECT DISTINCT ON (grp) nope FROM vv ORDER BY id
 Q SELECT DISTINCT ON (grp) owner FROM vv ORDER BY id
 Q WITH c AS (SELECT grp FROM dv) SELECT DISTINCT ON (grp) grp FROM c ORDER BY id
+Q WITH c AS (SELECT grp, id FROM dv) SELECT DISTINCT ON (CASE WHEN grp = 'k' THEN true ELSE true END) grp FROM c ORDER BY id
+Q WITH c AS (SELECT grp, id FROM dv) SELECT DISTINCT ON (grp) grp FROM c ORDER BY CASE WHEN grp = 'k' THEN true ELSE true END, grp
+Q WITH c AS (SELECT grp, id FROM dv) SELECT DISTINCT ON (CASE WHEN grp = 'k' THEN false ELSE false END) grp FROM c ORDER BY id
+Q WITH c AS (SELECT grp, id FROM dv) SELECT DISTINCT ON (grp) grp FROM c ORDER BY CASE WHEN grp = 'k' THEN false ELSE false END, grp
+Q WITH c AS (SELECT grp, id FROM dv) SELECT DISTINCT ON (CASE WHEN grp = 'k' THEN null ELSE null END) grp FROM c ORDER BY id
+Q WITH c AS (SELECT grp, id FROM dv) SELECT DISTINCT ON (grp) grp FROM c ORDER BY CASE WHEN grp = 'k' THEN null ELSE null END, grp
+Q WITH c AS (SELECT grp, id FROM dv) SELECT DISTINCT ON (CASE WHEN nope = 'k' THEN true ELSE true END) grp FROM c ORDER BY id
+Q WITH c AS (SELECT grp, id FROM dv) SELECT DISTINCT ON (grp) grp FROM c ORDER BY CASE WHEN nope = 'k' THEN true ELSE true END, grp
+Q WITH c AS (SELECT grp, id FROM dv) SELECT DISTINCT ON (CASE WHEN nope = 'k' THEN false ELSE false END) grp FROM c ORDER BY id
+Q WITH c AS (SELECT grp, id FROM dv) SELECT DISTINCT ON (grp) grp FROM c ORDER BY CASE WHEN nope = 'k' THEN false ELSE false END, grp
+Q WITH c AS (SELECT grp, id FROM dv) SELECT DISTINCT ON (CASE WHEN nope = 'k' THEN null ELSE null END) grp FROM c ORDER BY id
+Q WITH c AS (SELECT grp, id FROM dv) SELECT DISTINCT ON (grp) grp FROM c ORDER BY CASE WHEN nope = 'k' THEN null ELSE null END, grp
+Q SELECT DISTINCT ON (CASE WHEN grp = 'k' THEN true ELSE true END) grp FROM dv ORDER BY id
+Q SELECT DISTINCT ON (grp) grp FROM dv ORDER BY CASE WHEN grp = 'k' THEN true ELSE true END, grp
+Q SELECT DISTINCT ON (CASE WHEN grp = 'k' THEN false ELSE false END) grp FROM dv ORDER BY id
+Q SELECT DISTINCT ON (grp) grp FROM dv ORDER BY CASE WHEN grp = 'k' THEN false ELSE false END, grp
+Q SELECT DISTINCT ON (CASE WHEN grp = 'k' THEN null ELSE null END) grp FROM dv ORDER BY id
+Q SELECT DISTINCT ON (grp) grp FROM dv ORDER BY CASE WHEN grp = 'k' THEN null ELSE null END, grp
+Q SELECT DISTINCT ON (CASE WHEN nope = 'k' THEN true ELSE true END) grp FROM dv ORDER BY id
+Q SELECT DISTINCT ON (grp) grp FROM dv ORDER BY CASE WHEN nope = 'k' THEN true ELSE true END, grp
+Q SELECT DISTINCT ON (CASE WHEN nope = 'k' THEN false ELSE false END) grp FROM dv ORDER BY id
+Q SELECT DISTINCT ON (grp) grp FROM dv ORDER BY CASE WHEN nope = 'k' THEN false ELSE false END, grp
+Q SELECT DISTINCT ON (CASE WHEN nope = 'k' THEN null ELSE null END) grp FROM dv ORDER BY id
+Q SELECT DISTINCT ON (grp) grp FROM dv ORDER BY CASE WHEN nope = 'k' THEN null ELSE null END, grp

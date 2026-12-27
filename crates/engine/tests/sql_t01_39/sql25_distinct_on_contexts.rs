@@ -2423,6 +2423,40 @@ fn prefix_mismatch_code_follows_name_resolution() {
     }
 }
 
+/// ON 式・`ORDER BY` 式の内側の裸の `true`・`false`・`null` は定数（投影・`WHERE` と同じ）で、
+/// 先頭不一致は 42P10。同じ式に未知列があれば 42703。式の中の引用付き `"true"` は裸の語と
+/// 区別できず定数扱い（PostgreSQL は列参照で 42703）。キー全体の `"true"` は列参照のまま。
+// tracked: #4586
+// intentional: docs/design/select-distinct-on.md
+#[test]
+fn constant_words_inside_keys_are_not_unknown_columns() {
+    let (core, _g) = build("sql25-don-ctx-key-constants", &ROWS, None);
+    let ctx = ctx_for("tenant-a", true);
+    exec_ddl(&core, &ctx, "CREATE VIEW vn AS SELECT grp, id FROM dv");
+    const CTE: &str = "WITH c AS (SELECT grp, id FROM dv) ";
+    for (head, from) in [
+        ("", "dv"),
+        ("", "vn"),
+        (CTE, "c"),
+        ("", "(SELECT grp, id FROM dv) s"),
+    ] {
+        for word in ["true", "FALSE", "null", "\"true\""] {
+            let key = |col: &str| format!("CASE WHEN {col} = 'k' THEN {word} ELSE {word} END");
+            for (col, want) in [("grp", "42P10"), ("nope", "42703")] {
+                let key = key(col);
+                for sql in [
+                    format!("{head}SELECT DISTINCT ON ({key}) grp FROM {from} ORDER BY id"),
+                    format!("{head}SELECT DISTINCT ON (grp) grp FROM {from} ORDER BY {key}, grp"),
+                ] {
+                    assert_eq!(err_of(&core, &ctx, &sql).0, want, "{sql}");
+                }
+            }
+        }
+        let sql = format!("{head}SELECT DISTINCT ON (grp) grp FROM {from} ORDER BY \"true\", grp");
+        assert_eq!(err_of(&core, &ctx, &sql).0, "42703", "{sql}");
+    }
+}
+
 fn exec_ddl(core: &EngineCore, ctx: &PolicyContext, sql: &str) {
     let mut session = engine::sql::mode::SessionState::default();
     session.allow_ddl();

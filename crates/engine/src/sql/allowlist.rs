@@ -31570,10 +31570,7 @@ fn distinct_on_mismatch_error(
         ) {
             Ok(()) => break,
             Err(SqlSurfaceError::UndefinedColumn { name })
-                if ["true", "false", "null"]
-                    .iter()
-                    .any(|w| name.eq_ignore_ascii_case(w))
-                    && !scope.contains(&name) =>
+                if super::distinct::is_constant_word(&name) && !scope.contains(&name) =>
             {
                 scope.push(name);
             }
