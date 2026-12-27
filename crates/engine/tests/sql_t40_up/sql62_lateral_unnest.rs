@@ -766,6 +766,7 @@ fn caps_reject_with_54000_and_count_only_visible_rows() {
 
 /// 未対応の形は固定の `0A000`（`unnest` 以外の集合返却関数・式や定数の引数）。
 /// PostgreSQL は受理するが本実装は未対応のため追跡注記は付けず、理由はここに書く。
+// tracked: #3160
 #[test]
 fn unsupported_function_forms_are_rejected_with_a_fixed_0a000() {
     let (core, _g) = open();

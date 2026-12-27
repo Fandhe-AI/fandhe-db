@@ -191,6 +191,7 @@ fn multi_argument_unnest_pads_shorter_arrays_with_null() {
     );
 }
 
+// intentional: docs/design/lateral-derived-table.md
 #[test]
 fn from_unnest_errors_follow_postgres_sqlstates() {
     let (core, _g) = open();
@@ -225,7 +226,7 @@ fn from_unnest_errors_follow_postgres_sqlstates() {
         assert_eq!(code(&core, "alice", sql), "0A000", "{sql}");
     }
     // 定数・式の引数は `LATERAL` 語が無ければ従来の構文誤り。
-    // tracked: #3534
+    // tracked: #3160
     for sql in [
         "SELECT s.id FROM s, unnest(ARRAY[1]) AS u(v)",
         "SELECT s.id FROM s, unnest() AS u(v)",
@@ -234,6 +235,7 @@ fn from_unnest_errors_follow_postgres_sqlstates() {
     }
 }
 
+// tracked: #3562
 #[test]
 fn view_definitions_keep_rejecting_the_new_from_forms() {
     let (core, _g) = open();
@@ -416,6 +418,7 @@ fn select_list_srfs_order_and_slice_after_expansion() {
     );
 }
 
+// tracked: #3562
 #[test]
 fn select_list_srf_unsupported_forms_stay_rejected() {
     let (core, _g) = open();
@@ -465,6 +468,7 @@ fn select_list_srf_unsupported_forms_stay_rejected() {
     );
 }
 
+// intentional: docs/design/system-catalog-tenant-boundary.md
 #[test]
 fn a_user_function_with_the_same_name_blocks_only_that_tenants_select_list_srf() {
     let (core, _g) = open();
@@ -530,6 +534,7 @@ fn row_number_over_a_join_numbers_rows_per_partition() {
     );
 }
 
+// tracked: #3562
 #[test]
 fn window_over_a_join_keeps_unsupported_forms_rejected() {
     let (core, _g) = open();
@@ -643,6 +648,7 @@ fn new_forms_require_select_on_the_whole_table() {
     }
 }
 
+// tracked: #3562
 #[test]
 fn catalog_relations_stay_unsupported() {
     let (core, _g) = open();
