@@ -17004,8 +17004,12 @@ impl EngineCore {
                         // `LATERAL unnest(...)`（Issue #3360）は Execute と同じ導出（足場の slot は使わない）。
                         if let Some(Some(lat)) = cte.lateral.get(rel_idx) {
                             if lat.unnest.is_some() {
-                                let cols =
-                                    crate::sql::join::unnest_columns_for(validated, &schemas, lat)?;
+                                let cols = crate::sql::join::unnest_columns_for(
+                                    validated,
+                                    &schemas,
+                                    lat,
+                                    session.udfs(),
+                                )?;
                                 let (schema, id_columns) =
                                     crate::sql::join::cte_schema(rel.table(), &cols)?;
                                 schemas.insert(rel.table().to_string(), schema);
@@ -18626,7 +18630,12 @@ impl EngineCore {
                 // `LATERAL unnest(...)`（Issue #3360）は slot の足場を評価せず（記憶域を読まず）、左側 relation の
                 // スキーマから出力列を導く（Describe と同じ `unnest_columns_for`）。行は JOIN の段が作る。
                 if lat.unnest.is_some() {
-                    let cols = crate::sql::join::unnest_columns_for(validated, schemas, lat)?;
+                    let cols = crate::sql::join::unnest_columns_for(
+                        validated,
+                        schemas,
+                        lat,
+                        session.udfs(),
+                    )?;
                     let (schema, id_columns) = crate::sql::join::cte_schema(rel.table(), &cols)?;
                     schemas.insert(rel.table().to_string(), schema);
                     cte_ids.insert(rel.table().to_string(), id_columns);
@@ -21303,7 +21312,12 @@ impl EngineCore {
                 // `LATERAL unnest` は Execute・Describe と同じ導出で、足場の slot は評価しない。
                 if let Some(Some(lat)) = cte.lateral.get(rel_idx) {
                     if lat.unnest.is_some() {
-                        let cols = crate::sql::join::unnest_columns_for(validated, &schemas, lat)?;
+                        let cols = crate::sql::join::unnest_columns_for(
+                            validated,
+                            &schemas,
+                            lat,
+                            session.udfs(),
+                        )?;
                         let (schema, id_columns) =
                             crate::sql::join::cte_schema(rel.table(), &cols)?;
                         schemas.insert(rel.table().to_string(), schema);

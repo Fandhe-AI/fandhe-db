@@ -32695,11 +32695,6 @@ fn explain_with_statement(
     }
 }
 
-/// CTE・派生表の検証結果を `EXPLAIN` の対象にする（Issue #2048・#2976）。インライン展開で畳み込まれた
-/// 単一表の広域取得・集計（`ExplainTarget::Cte`）、具体化経路・再帰 CTE の評価後射影形
-/// （`CteExplainMain::Buffered`）、CTE・派生表を入力にする JOIN（`ExplainTarget::Join`）を受理する。
-/// 評価後射影形ビュー由来・FROM の関数呼び出し・窓関数を含む本文・本文に部分クエリが残る形など、
-/// 描画する段を持たない形は `42601` で拒否する（fail-closed。`Internal` に落とさない）。
 /// 系列の派生表は描画する段を持たないため `EXPLAIN` しない。
 pub(crate) fn series_explain_unsupported() -> SqlSurfaceError {
     SqlSurfaceError::feature_not_supported(
@@ -32707,6 +32702,11 @@ pub(crate) fn series_explain_unsupported() -> SqlSurfaceError {
     )
 }
 
+/// CTE・派生表の検証結果を `EXPLAIN` の対象にする（Issue #2048・#2976）。インライン展開で畳み込まれた
+/// 単一表の広域取得・集計（`ExplainTarget::Cte`）、具体化経路・再帰 CTE の評価後射影形
+/// （`CteExplainMain::Buffered`）、CTE・派生表を入力にする JOIN（`ExplainTarget::Join`）を受理する。
+/// 評価後射影形ビュー由来・FROM の関数呼び出し・窓関数を含む本文・本文に部分クエリが残る形など、
+/// 描画する段を持たない形は `42601` で拒否する（fail-closed。`Internal` に落とさない）。
 fn explain_cte_target(
     stmt: Statement,
     source: CteExplainSource,

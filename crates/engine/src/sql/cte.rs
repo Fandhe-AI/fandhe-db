@@ -277,6 +277,11 @@ pub(crate) fn resolve_relation(
         // （`sql::allowlist` が組む `BufferedView`・JOIN の slot）以外から名前解決された場合は、ここで
         // 1 箇所だけ固定文言の `0A000` で拒否する（連鎖・InlineOnly 文脈・具体化の本文構築を含む）。
         if def.requires_materialization() {
+            if matches!(def.body, CteBody::Series(_)) {
+                return Err(SqlSurfaceError::feature_not_supported(
+                    "a generate_series derived table cannot be referenced here",
+                ));
+            }
             let aggregate_or_window = matches!(def.body, CteBody::Aggregate(_))
                 || def
                     .tail

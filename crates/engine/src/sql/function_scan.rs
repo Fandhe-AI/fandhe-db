@@ -368,6 +368,12 @@ pub(crate) fn is_series_name(name: &str) -> bool {
 /// 組み込みの整数 `generate_series` の関数名。
 const SERIES_NAME: &str = "generate_series";
 
+/// セッションの関数（ルーチン・宣言的 UDF・WASM UDF）が `generate_series` の名前を使っているか。
+/// `true` のセッションでは組み込みとして解決しない。
+pub(crate) fn series_is_shadowed(registry: &UdfRegistry) -> bool {
+    registry.is_name_taken(SERIES_NAME)
+}
+
 /// 式がセッションの関数（UDF）を呼ぶか。組み込みでも登録済みでもない名前は束縛段の `42883` に任せる。
 fn calls_session_function(registry: &UdfRegistry, arg: &crate::sql::udf_call::Expr) -> bool {
     crate::sql::udf_call::first_non_builtin_call_with(arg, true, true, true)

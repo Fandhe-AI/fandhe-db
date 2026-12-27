@@ -117,10 +117,17 @@ pub(crate) fn unnest_columns_for(
     validated: &ValidatedJoin,
     schemas: &HashMap<String, TableSchema>,
     lat: &JoinLateral,
+    udfs: &UdfRegistry,
 ) -> Result<Vec<ColumnMeta>, SqlSurfaceError> {
     let Some(un) = lat.unnest.as_ref() else {
         return Err(internal("LATERAL relation is not an unnest"));
     };
+    // Describe・Execute・EXPLAIN が共通して通る位置で、同名の関数があるセッションを拒否する。
+    if un.series.is_some() && crate::sql::function_scan::series_is_shadowed(udfs) {
+        return Err(SqlSurfaceError::feature_not_supported(
+            "LATERAL generate_series is not supported while a function of the same name exists",
+        ));
+    }
     let [(rel, column)] = lat.outer_refs.as_slice() else {
         return Err(internal("unnest must have exactly one argument column"));
     };
