@@ -4,8 +4,11 @@
 //! 同じ行・列名になる／行数上限は評価後の引数に `54000`／未対応の形は固定の拒否／他テナントの有無で応答が
 //! 変わらない。
 
+use std::sync::Arc;
+
 use engine::core::EngineCore;
 use engine::sql::mode::SessionState;
+use engine::wasm_udf::{WasmUdfBackend, WasmUdfError};
 
 use crate::sql3748_common::{auto, base_world, ctx, session_for, tx_as, tx_ok, verdict, wire_ext};
 
@@ -70,6 +73,19 @@ fn series_bounds_follow_the_evaluated_arguments() {
     assert!(q("SELECT * FROM generate_series(1, ARRAY[1,2])").starts_with("42601|"));
 }
 
+/// 呼ばれないことを前提にした WASM UDF の代役。
+#[derive(Debug)]
+struct UnusedWasm;
+
+impl WasmUdfBackend for UnusedWasm {
+    fn call_vector_scalar(&self, _v: &[f32], _scalar: f64) -> Result<f64, WasmUdfError> {
+        panic!("a rejected series argument must not call the function")
+    }
+}
+
+const ARG_CALL: &str =
+    "0A000|feature not supported: a function call as an argument of a function in FROM is not supported";
+
 /// 引数の UDF・採番・設定の書き換えは起動せずに拒否する。
 // intentional: docs/design/system-catalog-tenant-boundary.md
 #[test]
@@ -80,13 +96,28 @@ fn side_effecting_and_user_functions_stay_rejected_as_series_arguments() {
         "CREATE SEQUENCE sq",
         "CREATE FUNCTION dudf(x) AS x + 1",
         "CREATE FUNCTION rf() RETURNS int LANGUAGE sql AS $$SELECT 4$$",
+        // 引数の型をそのまま返す UDF は型検査を通るので、呼び出しの拒否だけが起動を止める。
+        "CREATE FUNCTION idf(x) AS x",
     ] {
         let out = run(&core, &mut s, q);
         assert!(!out.contains('|'), "{q}: {out}");
     }
+    s.register_wasm_udf("wfn", Arc::new(UnusedWasm))
+        .expect("register wasm udf");
     for expr in [
         "dudf(1)",
+        "idf(array_upper(ARRAY[1],1))",
         "rf()",
+        "wfn('[1,0]', 1)",
+    ] {
+        for sql in [
+            format!("SELECT * FROM generate_series(1, {expr})"),
+            format!("SELECT * FROM (SELECT * FROM generate_series(1, {expr})) AS r"),
+        ] {
+            assert_eq!(run(&core, &mut s, &sql), ARG_CALL, "{sql}");
+        }
+    }
+    for expr in [
         "nextval('sq')::int",
         "currval('sq')::int",
         "setval('sq', 3)::int",
@@ -489,24 +520,75 @@ fn series_with_array_upper_feeds_insert_select() {
     );
 }
 
-/// 同名のルーチンを持つセッションは、組み込みの系列として解決しない。
+/// 同名の関数を持つセッションは、組み込みの系列として解決しない（派生表・LATERAL とも）。
 // intentional: docs/design/system-catalog-tenant-boundary.md
 #[test]
 fn own_routine_named_generate_series_is_not_treated_as_the_builtin() {
-    let (core, _g) = world("sql4532-own", false);
-    let mut s = session_for("alice");
-    let created = run(
-        &core,
-        &mut s,
-        "CREATE FUNCTION generate_series(a int, b int) RETURNS SETOF int LANGUAGE sql \
-         AS $$SELECT 9$$",
-    );
-    assert!(!created.contains('|'), "{created}");
-    for sql in [
-        format!("SELECT * FROM {SERIES} AS r"),
-        format!("SELECT ns.id, r.r FROM ns JOIN {SERIES} AS r USING (nspname)"),
+    const LATERAL_SHADOWED: &str =
+        "0A000|feature not supported: LATERAL generate_series is not supported while a \
+                                    function of the same name exists";
+    let lateral = format!("SELECT d.id, s.r FROM d, LATERAL {UPPER}");
+    for (kind, ddl) in [
+        (
+            "declarative",
+            Some("CREATE FUNCTION generate_series(x) AS x + 1"),
+        ),
+        ("wasm", None),
+        (
+            "routine",
+            Some(
+                "CREATE FUNCTION generate_series(a int, b int) RETURNS SETOF int LANGUAGE sql \
+                 AS $$SELECT 9$$",
+            ),
+        ),
     ] {
-        let out = run(&core, &mut s, &sql);
-        assert!(out.starts_with("0A000|"), "{sql}: {out}");
+        // 定義はテナントに残るので、形ごとに別の DB にする。
+        let (core, _g) = lateral_world(&format!("sql4532-own-{kind}"), false);
+        let mut s = session_for("alice");
+        match ddl {
+            Some(ddl) => {
+                let created = run(&core, &mut s, ddl);
+                assert!(!created.contains('|'), "{kind}: {created}");
+            }
+            None => s
+                .register_wasm_udf("generate_series", Arc::new(UnusedWasm))
+                .expect("register wasm udf"),
+        }
+        let mut t = core.new_session_transaction();
+        assert_eq!(run(&core, &mut s, &lateral), LATERAL_SHADOWED, "{kind}");
+        assert_eq!(
+            verdict(&wire_ext(&core, "alice", &mut s, &mut t, &lateral)),
+            LATERAL_SHADOWED,
+            "{kind}"
+        );
+        for sql in [
+            format!("SELECT * FROM {SERIES} AS r"),
+            format!("SELECT ns.id, r.r FROM ns JOIN {SERIES} AS r USING (nspname)"),
+        ] {
+            let out = run(&core, &mut s, &sql);
+            assert!(out.starts_with("0A000|"), "{kind}: {sql}: {out}");
+        }
     }
+}
+
+/// 系列の派生表を入れ子にする形・LATERAL から参照する形は受理していない。
+// tracked: #3534
+#[test]
+fn nested_and_lateral_references_to_a_series_derived_table_stay_unsupported() {
+    const NOT_REFERENCEABLE: &str =
+        "0A000|feature not supported: a generate_series derived table cannot be referenced here";
+    let (core, _g) = world("sql4532-nested", false);
+    let mut s = session_for("alice");
+    let inner = "(SELECT * FROM generate_series(1, 2) AS s(r))";
+    let arrays = "(SELECT ARRAY[s.r] AS a FROM generate_series(1, 2) AS s(r)) AS x";
+    for sql in [
+        format!("SELECT * FROM (SELECT * FROM {inner} AS x) AS y"),
+        format!("SELECT ns.id FROM ns JOIN (SELECT * FROM {inner} AS x) AS y ON ns.id = y.r"),
+        format!("SELECT * FROM {arrays}, LATERAL unnest(x.a) AS u(e)"),
+    ] {
+        assert_eq!(run(&core, &mut s, &sql), NOT_REFERENCEABLE, "{sql}");
+    }
+    let sql = format!("SELECT * FROM {inner}, LATERAL (SELECT x.r) AS u");
+    let out = run(&core, &mut s, &sql);
+    assert!(out.starts_with("42601|"), "{sql}: {out}");
 }

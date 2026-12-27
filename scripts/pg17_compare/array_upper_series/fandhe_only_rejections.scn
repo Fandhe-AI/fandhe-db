@@ -8,3 +8,11 @@ Q SELECT * FROM f4532 AS d, generate_series(1, array_upper(d.arr, 1)) AS s(r)
 Q SELECT * FROM (SELECT current_schemas(true) FROM generate_series(1, 2)) AS r
 Q SELECT * FROM f4532 AS a LEFT JOIN (SELECT b.id FROM f4532 AS b JOIN f4532 AS c USING (id)) AS d ON true
 Q EXPLAIN SELECT * FROM (SELECT * FROM generate_series(1, 2)) AS r
+# 系列の派生表の入れ子・LATERAL からの参照。
+Q SELECT * FROM (SELECT * FROM (SELECT * FROM generate_series(1, 2) AS s(r)) AS x) AS y
+Q SELECT f.id FROM f4532 AS f JOIN (SELECT * FROM (SELECT * FROM generate_series(1, 2) AS s(r)) AS x) AS y ON f.id = y.r
+Q SELECT * FROM (SELECT ARRAY[s.r] AS a FROM generate_series(1, 2) AS s(r)) AS x, LATERAL unnest(x.a) AS u(e)
+Q SELECT * FROM (SELECT * FROM generate_series(1, 2) AS s(r)) AS x, LATERAL (SELECT x.r) AS u
+# 同名の関数を作った後の LATERAL の系列。
+Q CREATE FUNCTION generate_series(a integer, b integer) RETURNS SETOF integer LANGUAGE sql AS 'select 9'
+Q SELECT s.r FROM f4532 AS d, LATERAL generate_series(1, array_upper(d.arr, 1)) AS s(r)
