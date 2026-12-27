@@ -465,3 +465,48 @@ fn other_lateral_series_forms_stay_unsupported() {
         assert!(out.starts_with(&format!("{code}|")), "{sql}: {out}");
     }
 }
+
+/// 系列の引数の `array_upper` は `INSERT ... SELECT` の内側でも同じ値になる。
+#[test]
+fn series_with_array_upper_feeds_insert_select() {
+    let (core, _g) = world("sql4532-insert", false);
+    let mut s = session_for("alice");
+    auto(
+        &core,
+        "alice",
+        "CREATE TABLE k (id BIGINT PRIMARY KEY, v BIGINT)",
+    );
+    let out = run(
+        &core,
+        &mut s,
+        "INSERT INTO k (id, v) SELECT g, 0 \
+         FROM generate_series(1, array_upper(ARRAY['a','b'], 1)) AS g",
+    );
+    assert!(!out.contains('|'), "{out}");
+    assert_eq!(
+        run(&core, &mut s, "SELECT id FROM k ORDER BY id"),
+        int_rows(&[&[Some(1)], &[Some(2)]])
+    );
+}
+
+/// 同名のルーチンを持つセッションは、組み込みの系列として解決しない。
+// intentional: docs/design/system-catalog-tenant-boundary.md
+#[test]
+fn own_routine_named_generate_series_is_not_treated_as_the_builtin() {
+    let (core, _g) = world("sql4532-own", false);
+    let mut s = session_for("alice");
+    let created = run(
+        &core,
+        &mut s,
+        "CREATE FUNCTION generate_series(a int, b int) RETURNS SETOF int LANGUAGE sql \
+         AS $$SELECT 9$$",
+    );
+    assert!(!created.contains('|'), "{created}");
+    for sql in [
+        format!("SELECT * FROM {SERIES} AS r"),
+        format!("SELECT ns.id, r.r FROM ns JOIN {SERIES} AS r USING (nspname)"),
+    ] {
+        let out = run(&core, &mut s, &sql);
+        assert!(out.starts_with("0A000|"), "{sql}: {out}");
+    }
+}
