@@ -21,11 +21,12 @@
 
 use std::collections::HashMap;
 
-use crate::catalog::{ArrayElemType, ArrayType, ColumnType, TableSchema};
+use crate::catalog::{ColumnType, TableSchema};
 use crate::row_codec::ArrayValue;
 use crate::sql::allowlist::{
     JoinLateral, LateralSeries, LateralUnnest, SqlSurfaceError, ValidatedJoin, ValidatedScan,
 };
+use crate::sql::array_expand::{element_cells, element_column_type, expansion_bytes};
 use crate::sql::exec::{Cell, ColumnMeta, QueryResult, ResultRow};
 use crate::sql::udf_call::UdfRegistry;
 use crate::sql::view_buffered::OuterPlan;
@@ -37,10 +38,8 @@ use super::{JoinBudget, JoinLimits};
 
 /// `unnest` の実行用の入力（外側タプルに依存しない部分）。
 pub(super) struct UnnestRuntime {
-    /// 引数の列がある左側 relation の添字。
-    arg_rel: usize,
-    /// 引数の列の、左側 relation の側スキャン結果内のセル位置。
-    arg_pos: usize,
+    /// 引数の列の位置（書かれた順）。`(左側 relation の添字, 側スキャン結果内のセル位置)`。
+    args: Vec<(usize, usize)>,
     ordinality: bool,
     series: Option<LateralSeries>,
     /// 出力列（要素列 [＋ 序数列]）。側スキャンはこの列に対して計画する。
@@ -49,54 +48,22 @@ pub(super) struct UnnestRuntime {
     side: OuterPlan,
 }
 
-/// 配列の要素型を結合のスキーマへ載せる列型へ写す。ENUM 要素は語彙を持つ配列型から引く。
-fn element_column_type(at: &ArrayType) -> Result<ColumnType, SqlSurfaceError> {
-    Ok(match at.elem() {
-        ArrayElemType::Text => ColumnType::Text,
-        ArrayElemType::Bool => ColumnType::Boolean,
-        ArrayElemType::Integer => ColumnType::Integer,
-        ArrayElemType::SmallInt => ColumnType::SmallInt,
-        ArrayElemType::BigInt => ColumnType::BigInt,
-        ArrayElemType::Real => ColumnType::Real,
-        ArrayElemType::Double => ColumnType::Double,
-        ArrayElemType::Date => ColumnType::Date,
-        ArrayElemType::Timestamp => ColumnType::Timestamp,
-        ArrayElemType::Time => ColumnType::Time,
-        ArrayElemType::TimestampTz => ColumnType::TimestampTz,
-        ArrayElemType::Interval => ColumnType::Interval,
-        ArrayElemType::Uuid => ColumnType::Uuid,
-        ArrayElemType::Numeric { precision, scale } => ColumnType::Numeric { precision, scale },
-        ArrayElemType::Bytea => ColumnType::Bytea,
-        ArrayElemType::Json => ColumnType::Json,
-        ArrayElemType::Jsonb => ColumnType::Jsonb,
-        ArrayElemType::Varchar(n) => ColumnType::Varchar(n),
-        ArrayElemType::Bpchar(n) => ColumnType::Bpchar(n),
-        ArrayElemType::Bit(n) => ColumnType::Bit(n),
-        ArrayElemType::Enum => match at.enum_def() {
-            Some(def) => ColumnType::Enum(def.clone()),
-            None => {
-                return Err(SqlSurfaceError::feature_not_supported(
-                    "unnest of this array element type is not supported",
-                ))
-            }
-        },
-    })
-}
-
-/// 引数の列型 `arg_ty`（左側 relation のスキーマの列型）から `unnest` の出力列を導く（Describe と Execute が
-/// 共有する唯一の導出。L20）。配列でなければ PostgreSQL 17.12 と同じ `42883`。
+/// 引数の列型 `arg_tys`（左側 relation のスキーマの列型。`None` は配列でない列）から `unnest` の出力列を導く
+/// （Describe と Execute が共有する唯一の導出。L20）。配列でなければ PostgreSQL と同じ `42883`。
 pub(crate) fn unnest_columns(
-    arg_ty: &ColumnType,
+    arg_tys: &[Option<ColumnType>],
     un: &LateralUnnest,
 ) -> Result<Vec<ColumnMeta>, SqlSurfaceError> {
-    let ColumnType::Array(at) = arg_ty else {
-        return Err(argument_type_error(un));
-    };
-    let elem = match un.series {
-        Some(_) => ColumnType::Integer,
-        None => element_column_type(at)?,
-    };
-    let mut tys = vec![elem];
+    let mut tys = Vec::with_capacity(arg_tys.len().saturating_add(1));
+    for ty in arg_tys {
+        let Some(ColumnType::Array(at)) = ty else {
+            return Err(argument_type_error(un));
+        };
+        tys.push(match un.series {
+            Some(_) => ColumnType::Integer,
+            None => element_column_type(at)?,
+        });
+    }
     if un.ordinality {
         tys.push(ColumnType::BigInt);
     }
@@ -131,23 +98,22 @@ pub(crate) fn unnest_columns_for(
             "LATERAL generate_series is not supported while a function of the same name exists",
         ));
     }
-    let [(rel, column)] = lat.outer_refs.as_slice() else {
-        return Err(internal("unnest must have exactly one argument column"));
-    };
-    let table = validated
-        .relations
-        .get(*rel)
-        .ok_or_else(|| internal("unnest argument relation out of range"))?
-        .table();
-    let ty = schemas
-        .get(table)
-        .and_then(|s| s.columns.iter().find(|c| &c.name == column))
-        .map(|c| c.ty.clone());
-    match ty {
-        Some(ty) => unnest_columns(&ty, un),
+    let mut tys = Vec::with_capacity(lat.outer_refs.len());
+    for (rel, column) in &lat.outer_refs {
+        let table = validated
+            .relations
+            .get(*rel)
+            .ok_or_else(|| internal("unnest argument relation out of range"))?
+            .table();
         // 疑似列 `id` などスキーマに無い列は配列ではない。
-        None => Err(argument_type_error(un)),
+        tys.push(
+            schemas
+                .get(table)
+                .and_then(|s| s.columns.iter().find(|c| &c.name == column))
+                .map(|c| c.ty.clone()),
+        );
     }
+    unnest_columns(&tys, un)
 }
 
 /// 配列でない引数の `42883`。
@@ -168,64 +134,35 @@ impl UnnestRuntime {
         scan: &ValidatedScan,
         udfs: &UdfRegistry,
     ) -> Result<Self, SqlSurfaceError> {
-        let [(_, col)] = step.refs.as_slice() else {
-            return Err(internal("unnest must have exactly one argument column"));
-        };
-        let schema = *schemas
-            .get(col.rel)
-            .ok_or_else(|| internal("unnest argument relation out of range"))?;
-        let ty = match col.schema_idx {
-            Some(i) => schema
-                .columns
-                .get(i)
-                .ok_or_else(|| internal("unnest argument column out of range"))?
-                .ty
-                .clone(),
-            None => ColumnType::BigInt,
-        };
-        let columns = unnest_columns(&ty, un)?;
+        let mut tys = Vec::with_capacity(step.refs.len());
+        let mut args = Vec::with_capacity(step.refs.len());
+        for (_, col) in &step.refs {
+            let schema = *schemas
+                .get(col.rel)
+                .ok_or_else(|| internal("unnest argument relation out of range"))?;
+            tys.push(match col.schema_idx {
+                Some(i) => Some(
+                    schema
+                        .columns
+                        .get(i)
+                        .ok_or_else(|| internal("unnest argument column out of range"))?
+                        .ty
+                        .clone(),
+                ),
+                None => None,
+            });
+            args.push((col.rel, col.pos));
+        }
+        let columns = unnest_columns(&tys, un)?;
         let side = super::plan_cte_side_scan(&columns, scan, udfs)?;
         Ok(Self {
-            arg_rel: col.rel,
-            arg_pos: col.pos,
+            args,
             ordinality: un.ordinality,
             series: un.series,
             columns,
             side,
         })
     }
-}
-
-/// 配列値の要素を、行優先で平坦化したセル列へ展開する（NULL 要素は `Cell::Null`。新しい型変換は作らず、
-/// 行 codec の値表現と結果セルの対応〔`matview::value_to_cell` と同じ〕をそのまま使う）。
-fn element_cells(a: &ArrayValue) -> Result<Vec<Cell>, SqlSurfaceError> {
-    fn map<T>(items: &[Option<T>], f: impl Fn(&T) -> Cell) -> Vec<Cell> {
-        items
-            .iter()
-            .map(|e| e.as_ref().map_or(Cell::Null, &f))
-            .collect()
-    }
-    Ok(match a.flat() {
-        ArrayValue::Text(v) | ArrayValue::Enum(v) => map(v, |s| Cell::Text(s.clone())),
-        ArrayValue::Bool(v) => map(v, |b| Cell::Bool(*b)),
-        ArrayValue::Integer(v) => map(v, |i| Cell::SignedInteger(i64::from(*i))),
-        ArrayValue::SmallInt(v) => map(v, |i| Cell::SignedInteger(i64::from(*i))),
-        ArrayValue::BigInt(v) => map(v, |i| Cell::SignedInteger(*i)),
-        ArrayValue::Real(v) => map(v, |x| Cell::Float(f64::from(*x))),
-        ArrayValue::Double(v) => map(v, |x| Cell::Float(*x)),
-        ArrayValue::Date(v) => map(v, |d| Cell::Date(*d)),
-        ArrayValue::Timestamp(v) => map(v, |t| Cell::Timestamp(*t)),
-        ArrayValue::Time(v) => map(v, |t| Cell::Time(*t)),
-        ArrayValue::TimestampTz(v) => map(v, |t| Cell::TimestampTz(*t)),
-        ArrayValue::Interval(v) => map(v, |i| Cell::Interval(*i)),
-        ArrayValue::Uuid(v) => map(v, |u| Cell::Uuid(*u)),
-        ArrayValue::Numeric(v) => map(v, |d| Cell::Numeric(*d)),
-        ArrayValue::Bytea(v) => map(v, |b| Cell::Bytes(b.clone())),
-        ArrayValue::Json(v) | ArrayValue::Jsonb(v) => map(v, |j| Cell::Json(j.clone())),
-        ArrayValue::Bit(v) => map(v, |b| Cell::Bit(b.clone())),
-        // `flat()` は `Multi` を返さない（不変条件）。
-        ArrayValue::Multi(_) => return Err(internal("flattened array is still multi-dimensional")),
-    })
 }
 
 /// 系列の `generate_series(start, array_upper(a, dim), step)` の件数。上限が NULL（空配列・範囲外の
@@ -264,45 +201,50 @@ fn series_bytes(n: usize, ordinality: bool) -> usize {
     n.saturating_mul(per_row)
 }
 
-/// 配列 1 件の展開が確保する作業領域（要素の `Cell` 複製・ペイロード・`ResultRow`・各行の `cells`）の
-/// 上界。`element_cells` と行生成の前に共有バイト予算へ計上するために使う（飽和加算。L12）。
-fn expansion_bytes(a: &ArrayValue, ordinality: bool) -> usize {
-    let width = if ordinality { 2usize } else { 1usize };
-    let per_row = std::mem::size_of::<ResultRow>()
-        .saturating_add(width.saturating_mul(std::mem::size_of::<Cell>()));
-    // 要素の Cell 複製（1 要素 1 Cell）も行ごとの cells とは別に確保される。
-    let per_elem = per_row.saturating_add(std::mem::size_of::<Cell>());
-    a.approx_heap_bytes()
-        .saturating_add(a.flat().len().saturating_mul(per_elem))
-}
-
-/// 展開の作業領域の実ピーク（これまでの最大値と配列 1 件分の上界の大きい方）。展開用ベクタは外側行ごとに
+/// 展開の作業領域の実ピーク（これまでの最大値と外側行 1 件分の上界の大きい方）。展開用ベクタは外側行ごとに
 /// 破棄されるため合算せず最大値を取る。
-fn peak_work_bytes(peak: usize, a: &ArrayValue, ordinality: bool) -> usize {
-    peak.max(expansion_bytes(a, ordinality))
+fn peak_work_bytes(peak: usize, arrays: &[&ArrayValue], width: usize) -> usize {
+    peak.max(arrays.iter().fold(0usize, |acc, a| {
+        acc.saturating_add(expansion_bytes(a, width))
+    }))
 }
 
-/// 外側タプル `ti` の引数セル（配列）を借用で返す。NULL 補完された relation・NULL のセルは `None`（0 行）。
-fn outer_array<'a>(
+/// 外側タプル `ti` の引数セル（配列）を借用で返す（引数の順）。NULL 補完された relation・NULL のセルは `None`。
+fn outer_arrays<'a>(
     sides: &'a [Vec<ResultRow>],
     acc: &Tuples,
     rt: &UnnestRuntime,
     ti: usize,
-) -> Result<Option<&'a ArrayValue>, SqlSurfaceError> {
+) -> Result<Vec<Option<&'a ArrayValue>>, SqlSurfaceError> {
     let tuple = acc
         .get(ti)
         .ok_or_else(|| internal("JOIN accumulated tuple index out of range"))?;
-    let row = tuple
-        .get(rt.arg_rel)
-        .copied()
+    rt.args
+        .iter()
+        .map(|(rel, pos)| {
+            let row = tuple
+                .get(*rel)
+                .copied()
+                .flatten()
+                .and_then(|i| sides.get(*rel).and_then(|rows| rows.get(i as usize)));
+            let Some(row) = row else { return Ok(None) };
+            match row.cells.get(*pos) {
+                Some(Cell::Array(a)) => Ok(Some(a)),
+                Some(Cell::Null) => Ok(None),
+                _ => Err(internal("unnest argument cell is not an array")),
+            }
+        })
+        .collect()
+}
+
+/// 行数は最も長い配列に合わせる（短い側は NULL で埋める）。
+fn row_count(arrays: &[Option<&ArrayValue>]) -> usize {
+    arrays
+        .iter()
         .flatten()
-        .and_then(|i| sides.get(rt.arg_rel).and_then(|rows| rows.get(i as usize)));
-    let Some(row) = row else { return Ok(None) };
-    match row.cells.get(rt.arg_pos) {
-        Some(Cell::Array(a)) => Ok(Some(a)),
-        Some(Cell::Null) => Ok(None),
-        _ => Err(internal("unnest argument cell is not an array")),
-    }
+        .map(|a| a.flat().len())
+        .max()
+        .unwrap_or(0)
 }
 
 /// `unnest` の前段（外側タプルごとに要素行を作って側スキャンを適用し、候補ペアと出力領域〔arena〕を作る）。
@@ -330,26 +272,27 @@ pub(super) fn unnest_front(
         if !passes(ti) {
             continue;
         }
-        if let Some(a) = outer_array(sides, acc, rt, ti)? {
-            let (n, work) = match rt.series {
-                Some(s) => {
-                    let n = series_len(a, s, limits.max_output_rows)?;
-                    (n, work_bytes.max(series_bytes(n, rt.ordinality)))
-                }
-                None => (
-                    a.flat().len(),
-                    peak_work_bytes(work_bytes, a, rt.ordinality),
-                ),
-            };
-            total = total
-                .checked_add(n)
-                .ok_or_else(|| too_large("JOIN result exceeds the row limit"))?;
-            // 上限の判定は総和で行い、超えた時点で打ち切る。
-            if total > limits.max_output_rows {
-                return Err(too_large("JOIN result exceeds the row limit"));
-            }
-            work_bytes = work;
+        let arrays = outer_arrays(sides, acc, rt, ti)?;
+        let present: Vec<&ArrayValue> = arrays.iter().copied().flatten().collect();
+        let n = match rt.series {
+            // 系列は配列の列を 1 本だけ持つ。
+            Some(s) => match present.first() {
+                Some(a) => series_len(a, s, limits.max_output_rows)?,
+                None => 0,
+            },
+            None => row_count(&arrays),
+        };
+        total = total
+            .checked_add(n)
+            .ok_or_else(|| too_large("JOIN result exceeds the row limit"))?;
+        // 上限の判定は総和で行い、超えた時点で打ち切る。
+        if total > limits.max_output_rows {
+            return Err(too_large("JOIN result exceeds the row limit"));
         }
+        work_bytes = match rt.series {
+            Some(_) => work_bytes.max(series_bytes(n, rt.ordinality)),
+            None => peak_work_bytes(work_bytes, &present, rt.columns.len()),
+        };
     }
     // 候補行の総和を比較数の見積りとして一括消費する（ON の評価回数の上界。実際の評価数に依存させない）。
     budget.charge_comparisons(total, limits.max_comparisons)?;
@@ -363,30 +306,52 @@ pub(super) fn unnest_front(
         if !passes(ti) {
             continue;
         }
-        let Some(array) = outer_array(sides, acc, rt, ti)? else {
-            continue;
+        let arrays = outer_arrays(sides, acc, rt, ti)?;
+        let mut columns: Vec<std::vec::IntoIter<Cell>> = Vec::with_capacity(arrays.len());
+        let n = match rt.series {
+            Some(sr) => {
+                let values: Vec<Cell> = match arrays.first().copied().flatten() {
+                    Some(array) => match series_upper(array, sr.dim) {
+                        Some(upper) => crate::sql::function_scan::series_rows(
+                            i64::from(sr.start),
+                            upper,
+                            i64::from(sr.step),
+                            limits.max_output_rows,
+                        )?
+                        .into_iter()
+                        .map(Cell::SignedInteger)
+                        .collect(),
+                        None => Vec::new(),
+                    },
+                    None => Vec::new(),
+                };
+                let n = values.len();
+                columns.push(values.into_iter());
+                n
+            }
+            None => {
+                let n = row_count(&arrays);
+                if n > 0 {
+                    for array in &arrays {
+                        let elems = match array {
+                            Some(a) => element_cells(a)?,
+                            None => Vec::new(),
+                        };
+                        columns.push(elems.into_iter());
+                    }
+                }
+                n
+            }
         };
-        let elems = match rt.series {
-            Some(s) => match series_upper(array, s.dim) {
-                Some(upper) => crate::sql::function_scan::series_rows(
-                    i64::from(s.start),
-                    upper,
-                    i64::from(s.step),
-                    limits.max_output_rows,
-                )?
-                .into_iter()
-                .map(Cell::SignedInteger)
-                .collect(),
-                None => Vec::new(),
-            },
-            None => element_cells(array)?,
-        };
-        if elems.is_empty() {
+        if n == 0 {
             continue;
         }
-        let mut rows: Vec<ResultRow> = Vec::with_capacity(elems.len());
-        for (k, cell) in elems.into_iter().enumerate() {
-            let mut cells = vec![cell];
+        let mut rows: Vec<ResultRow> = Vec::with_capacity(n);
+        for k in 0..n {
+            let mut cells: Vec<Cell> = columns
+                .iter_mut()
+                .map(|c| c.next().unwrap_or(Cell::Null))
+                .collect();
             if rt.ordinality {
                 let n = i64::try_from(k.saturating_add(1))
                     .map_err(|_| too_large("JOIN row count exceeds limit"))?;
@@ -421,6 +386,7 @@ pub(super) fn unnest_front(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::catalog::{ArrayElemType, ArrayType};
     use crate::row_codec::ArrayValue;
 
     fn un(ordinality: bool, names: &[&str]) -> LateralUnnest {
@@ -438,8 +404,11 @@ mod tests {
     /// 要素型の写像と序数列（bigint）。配列でない列は `42883`、列名の個数の不整合は内部エラー。
     #[test]
     fn output_columns_follow_the_element_type() {
-        let cols = unnest_columns(&array_ty(ArrayElemType::Integer), &un(true, &["v", "n"]))
-            .expect("columns");
+        let cols = unnest_columns(
+            &[Some(array_ty(ArrayElemType::Integer))],
+            &un(true, &["v", "n"]),
+        )
+        .expect("columns");
         assert!(matches!(
             cols.as_slice(),
             [
@@ -453,8 +422,8 @@ mod tests {
                 }
             ]
         ));
-        let cols =
-            unnest_columns(&array_ty(ArrayElemType::Text), &un(false, &["v"])).expect("columns");
+        let cols = unnest_columns(&[Some(array_ty(ArrayElemType::Text))], &un(false, &["v"]))
+            .expect("columns");
         assert!(matches!(
             cols.as_slice(),
             [ColumnMeta::Scalar {
@@ -462,9 +431,10 @@ mod tests {
                 ..
             }]
         ));
-        let e = unnest_columns(&ColumnType::Text, &un(false, &["v"])).expect_err("non-array");
+        let e =
+            unnest_columns(&[Some(ColumnType::Text)], &un(false, &["v"])).expect_err("non-array");
         assert_eq!(e.wire_code(), "42883");
-        let e = unnest_columns(&array_ty(ArrayElemType::Text), &un(true, &["v"]))
+        let e = unnest_columns(&[Some(array_ty(ArrayElemType::Text))], &un(true, &["v"]))
             .expect_err("name count");
         assert_eq!(e.wire_code(), "XX000");
     }
@@ -474,16 +444,16 @@ mod tests {
     fn expansion_work_area_is_charged_against_the_budget() {
         let small = ArrayValue::Integer(vec![Some(1); 4]);
         let big = ArrayValue::Text(vec![Some("x".repeat(1024)); 64]);
-        assert!(expansion_bytes(&big, false) > expansion_bytes(&small, false));
-        assert!(expansion_bytes(&small, true) > expansion_bytes(&small, false));
-        assert!(expansion_bytes(&big, false) >= 64 * 1024);
-        let mut budget = JoinBudget::with_cap(expansion_bytes(&big, false) - 1);
+        assert!(expansion_bytes(&big, 1) > expansion_bytes(&small, 1));
+        assert!(expansion_bytes(&small, 2) > expansion_bytes(&small, 1));
+        assert!(expansion_bytes(&big, 1) >= 64 * 1024);
+        let mut budget = JoinBudget::with_cap(expansion_bytes(&big, 1) - 1);
         let e = budget
-            .charge(expansion_bytes(&big, false))
+            .charge(expansion_bytes(&big, 1))
             .expect_err("over budget");
         assert_eq!(e.wire_code(), "54000");
-        let mut budget = JoinBudget::with_cap(expansion_bytes(&big, false));
-        budget.charge(expansion_bytes(&big, false)).expect("fits");
+        let mut budget = JoinBudget::with_cap(expansion_bytes(&big, 1));
+        budget.charge(expansion_bytes(&big, 1)).expect("fits");
     }
 
     /// 小配列が多数あっても作業領域の計上は最大配列 1 つ分で、行数に比例して増えない（合算で `54000` にならない）。
@@ -491,17 +461,14 @@ mod tests {
     fn many_small_arrays_do_not_overcharge_the_work_area() {
         let small = ArrayValue::Integer(vec![Some(1); 4]);
         let big = ArrayValue::Text(vec![Some("x".repeat(1024)); 64]);
-        let one = expansion_bytes(&small, true);
+        let one = expansion_bytes(&small, 2);
         let mut peak = 0usize;
         for _ in 0..100_000 {
-            peak = peak_work_bytes(peak, &small, true);
+            peak = peak_work_bytes(peak, &[&small], 2);
         }
         assert_eq!(peak, one);
         // 大きい配列が混じればその 1 件分が最大値になる。
-        assert_eq!(
-            peak_work_bytes(peak, &big, true),
-            expansion_bytes(&big, true)
-        );
+        assert_eq!(peak_work_bytes(peak, &[&big], 2), expansion_bytes(&big, 2));
         // 1 配列分の上限に収まる予算なら小配列だけの走査は通る。
         JoinBudget::with_cap(one).charge(peak).expect("fits");
     }

@@ -4,9 +4,9 @@
 //! 期待値は本テストが固定値で持つ。alice の可視行（4 行）と同じ表を PostgreSQL 17.12 の実機へ作り、
 //! 各問い合わせの結果行・列名・SQLSTATE を照合済み（順序は外側の `ORDER BY` で一意にした形だけを使う）。
 //! bob・carol の期待値は、alice の表から他テナントの行を除き自テナントの公開行を足した表を同じ実機で
-//! 照合した。PostgreSQL が受理するが本実装が受理しない形（`LATERAL` を付けない後続位置の関数・式や複数の
-//! 引数・`unnest` 以外の集合返却関数・相関の `USING`）は固定文言の `0A000` のままにする（受け皿 Issue は
-//! 未起票のため追跡注記は付けず、各テストの本文に理由を書く）。`ROWS FROM` だけは #3160 を追跡注記にする。
+//! 照合した。PostgreSQL が受理するが本実装が受理しない形（式や定数の
+//! 引数・`unnest` 以外の集合返却関数・相関の `USING`）は固定文言の `0A000` のままにする（集合返却関数の受け皿は
+//! #3160。他は受け皿 Issue が未起票のため、各テストの本文に理由を書く）。
 
 use engine::catalog::{ArrayElemType, ArrayType, ColumnDef, ColumnType, TableSchema};
 use engine::core::EngineCore;
@@ -764,14 +764,14 @@ fn caps_reject_with_54000_and_count_only_visible_rows() {
     assert_eq!(rows(&core, "alice", "SELECT * FROM docs").len(), 4);
 }
 
-/// 未対応の形は固定の `0A000`（`unnest` 以外の集合返却関数・複数の引数・式や定数の引数）。
-/// PostgreSQL は受理するが本実装は未対応のため追跡注記は付けず、理由はここに書く。
+/// 未対応の形は固定の `0A000`（`unnest` 以外の集合返却関数・式や定数の引数）。
+/// PostgreSQL は受理するが本実装は未対応（受け皿は追跡注記の Issue）。
+// tracked: #3160
 #[test]
 fn unsupported_function_forms_are_rejected_with_a_fixed_0a000() {
     let (core, _g) = open();
     for from in [
         "LATERAL generate_series(1, d.id) AS u(v)",
-        "LATERAL unnest(d.arr, d.tags) AS u(v, w)",
         "LATERAL unnest(ARRAY[1, 2]) AS u(v)",
         "LATERAL unnest(d.arr || d.arr) AS u(v)",
         "LATERAL f(d.id) AS u(v)",
@@ -779,15 +779,6 @@ fn unsupported_function_forms_are_rejected_with_a_fixed_0a000() {
         let sql = format!("SELECT d.name FROM docs d CROSS JOIN {from}");
         assert_eq!(code(&core, "alice", &sql), "0A000", "{sql}");
     }
-    // `LATERAL` を付けない後続位置の関数は従来どおり構文誤り（`sql60_comma_join.rs` の契約）。
-    assert_eq!(
-        code(
-            &core,
-            "alice",
-            "SELECT d.name FROM docs d, unnest(d.arr) AS u(v)"
-        ),
-        "42601"
-    );
     // 相関の `USING`（PostgreSQL は受理）は固定文言の `0A000`。
     assert_eq!(
         code(
@@ -927,7 +918,7 @@ fn explain_of_lateral_unnest_binding_errors_match_execution() {
         "SELECT d.name FROM docs d RIGHT JOIN LATERAL unnest(d.arr) AS u(v) ON true",
         "SELECT d.name FROM docs d FULL JOIN LATERAL unnest(d.arr) AS u(v) ON true",
         "SELECT d.name FROM docs d CROSS JOIN LATERAL generate_series(1, 2) AS u(v)",
-        "SELECT d.name FROM docs d CROSS JOIN LATERAL unnest(d.arr, d.arr) AS u(v, w)",
+        "SELECT d.name FROM docs d CROSS JOIN LATERAL unnest(d.arr, d.nope) AS u(v, w)",
         "SELECT d.name FROM docs d CROSS JOIN LATERAL ROWS FROM (unnest(d.arr)) AS u(v)",
     ] {
         let expected = run(&core, "alice", sql).expect_err(sql);

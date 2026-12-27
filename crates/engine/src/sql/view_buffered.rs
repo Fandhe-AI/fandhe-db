@@ -35,6 +35,7 @@ use super::allowlist::{
     BufferedOuter, BufferedRows, Projection, ScalarOrderKey, ScanOrderKey, SelectItem,
     SqlSurfaceError, ValidatedAggregate, ValidatedBufferedView, ValidatedScan,
 };
+use super::array_expand::SrfExpand;
 use super::cell_sort::{reorder, sort_rows, OrderClass, OrderKeyPlan};
 use super::exec::{Cell, ColumnMeta, QueryResult, ResultRow};
 use super::expr_program::LiveByteLimit;
@@ -235,6 +236,11 @@ pub(crate) fn rows_layer_shape(
             "EXPLAIN is not supported for window functions over a materialized CTE",
         ));
     }
+    if rows.expand.is_some() {
+        return Err(SqlSurfaceError::unsupported(
+            "EXPLAIN is not supported for set-returning functions in the select list",
+        ));
+    }
     // 重複排除の段は描画できないため、黙って落とさず拒否する。
     if rows.distinct_on.is_some() {
         return Err(SqlSurfaceError::feature_not_supported(
@@ -268,6 +274,9 @@ pub(crate) fn plan_outer(
     view: &ValidatedBufferedView,
     udfs: &UdfRegistry,
 ) -> Result<OuterPlan, SqlSurfaceError> {
+    if let BufferedOuter::Rows(rows) = &view.outer {
+        check_internal_sort_keys(body_columns, view, rows, udfs)?;
+    }
     let mut plan = plan_outer_parts(
         body_columns,
         &view.view_name,
@@ -278,7 +287,11 @@ pub(crate) fn plan_outer(
     // 集計結果行への窓（SQL-64・Issue #1898）: 外側の束縛のために本文の結果列を内部名へ
     // 改名しているため、利用者に見せる列名（`sum`・別名など）は改名前の本文列メタへ戻す。
     // 窓列のメタ（別名または関数の既定名）はそのまま使う。Describe と Execute が同じ入口を通る。
-    if view.origin == crate::sql::allowlist::BufferedOrigin::GroupedWindow {
+    use crate::sql::allowlist::BufferedOrigin;
+    if matches!(
+        view.origin,
+        BufferedOrigin::GroupedWindow | BufferedOrigin::JoinWindow
+    ) {
         if let OuterKind::Rows(rows_plan) = &plan.kind {
             for (pos, col) in rows_plan.out.iter().enumerate() {
                 if let OutCol::Plain(i) = col {
@@ -487,6 +500,13 @@ fn plan_rows(
     rows: &BufferedRows,
     udfs: &UdfRegistry,
 ) -> Result<OuterPlan, SqlSurfaceError> {
+    // 選択リストの集合返却関数: 本文の列を内部名で受け、展開で足す列を後ろへ並べて計画する。
+    let srf_columns = match &rows.expand {
+        Some(spec) => Some(srf_input_columns(body_columns, spec, udfs)?),
+        None => None,
+    };
+    let source_columns = body_columns;
+    let body_columns = srf_columns.as_deref().unwrap_or(body_columns);
     let items_plan = match &rows.projection {
         Projection::Items(items) if rows.window_items.is_empty() => {
             Some(plan_items(body_columns, view_name, items, udfs)?)
@@ -563,6 +583,10 @@ fn plan_rows(
         RowOrder::None
     };
     reject_unmappable_columns(&scan.types, &scan.referenced)?;
+    let mut columns = columns;
+    if let Some(spec) = &rows.expand {
+        restore_srf_column_names(&mut columns, &out, source_columns, body_columns, spec);
+    }
     Ok(OuterPlan {
         columns,
         kind: OuterKind::Rows(Box::new(RowsPlan {
@@ -575,6 +599,123 @@ fn plan_rows(
             distinct_on: rows.distinct_on,
         })),
     })
+}
+
+/// 本文の列を内部名で受ける層（`SelectSrf`・`JoinWindow`）の並べ替え・窓のキーを、束縛の前に型で
+/// 確かめる。束縛器へ任せると内部名がエラー文に出て、`VECTOR`・配列は「列が無い」になるため、
+/// 利用者の列名で素の走査と同じエラーを返す。判定は型だけで、行には依存しない（Issue #4533）。
+fn check_internal_sort_keys(
+    body_columns: &[ColumnMeta],
+    view: &ValidatedBufferedView,
+    rows: &BufferedRows,
+    udfs: &UdfRegistry,
+) -> Result<(), SqlSurfaceError> {
+    use super::allowlist::BufferedOrigin;
+    let (input_names, planned) = match &rows.expand {
+        Some(spec) => (
+            &spec.input_names,
+            Some((spec, srf_input_columns(body_columns, spec, udfs)?)),
+        ),
+        None if view.origin == BufferedOrigin::JoinWindow => (&view.column_aliases, None),
+        None => return Ok(()),
+    };
+    // 内部名から、利用者に見える名前と型を引く（該当しない名前は束縛段の判定に任せる）。
+    let resolve = |internal: &str| -> Option<(&str, &ColumnType)> {
+        if let Some(i) = input_names.iter().position(|n| n == internal) {
+            let meta = body_columns.get(i)?;
+            return Some((column_name(meta), meta_type(meta)?));
+        }
+        let (spec, columns) = planned.as_ref()?;
+        let k = (0..spec.items.len()).find(|&k| SrfExpand::value_name(k) == internal)?;
+        let meta = columns.get(body_columns.len().checked_add(k)?)?;
+        Some((spec.item_names.get(k)?.as_str(), meta_type(meta)?))
+    };
+    for item in &rows.window_items {
+        let keys = item.partition_by.iter();
+        for key in keys.chain(item.order_by.iter().map(|k| &k.column)) {
+            if let Some((name, ty)) = resolve(key) {
+                super::parser::check_window_key_type(name, ty)?;
+            }
+        }
+    }
+    let order_keys = rows.order_keys.iter().filter_map(|k| match k {
+        ScanOrderKey::Column { key, .. } => Some(&key.column),
+        ScanOrderKey::Expr { .. } | ScanOrderKey::Ordinal { .. } => None,
+    });
+    for key in order_keys.chain(rows.order_by.iter().map(|k| &k.column)) {
+        if let Some((name, ty)) = resolve(key) {
+            super::parser::check_order_key_type(name, ty)?;
+        }
+    }
+    Ok(())
+}
+
+/// 結果列の型（型を持たない列は `None`）。
+fn meta_type(meta: &ColumnMeta) -> Option<&ColumnType> {
+    match meta {
+        ColumnMeta::Id | ColumnMeta::AliasedId { .. } => Some(&crate::sql::exec::ALIASED_ID_TYPE),
+        ColumnMeta::Scalar { ty, .. } => Some(ty),
+        ColumnMeta::Computed { ty, .. } => ty.as_ref(),
+        ColumnMeta::Record { .. } => None,
+    }
+}
+
+/// 展開指定を持つ外側が束縛する列（本文の列の内部名＋展開で足す列）。セッションに同名の関数がある場合は
+/// どちらを呼ぶか決められないため固定の `0A000`。
+fn srf_input_columns(
+    body_columns: &[ColumnMeta],
+    spec: &SrfExpand,
+    udfs: &UdfRegistry,
+) -> Result<Vec<ColumnMeta>, SqlSurfaceError> {
+    if spec
+        .items
+        .iter()
+        .any(|(kind, _)| udfs.is_name_taken(kind.function_name()))
+    {
+        return Err(SqlSurfaceError::feature_not_supported(
+            "a user-defined function with the same name as a set-returning function is not supported in the select list",
+        ));
+    }
+    // 配列列は述語の評価型を持たないため、列メタの型をそのまま渡す。
+    let types: Vec<Option<&ColumnType>> = body_columns
+        .iter()
+        .map(|meta| match meta {
+            ColumnMeta::Scalar { ty, .. } => Some(ty),
+            _ => None,
+        })
+        .collect();
+    let values = spec.value_types(&types)?;
+    let mut columns = rename_body_columns(body_columns, &spec.input_names)?;
+    columns.extend(
+        values
+            .into_iter()
+            .enumerate()
+            .map(|(k, ty)| ColumnMeta::Scalar {
+                name: SrfExpand::value_name(k),
+                ty,
+            }),
+    );
+    Ok(columns)
+}
+
+/// 内部名で計画した出力列へ公開名を戻す（本文の列は本文のメタ、展開列は関数名か別名）。
+fn restore_srf_column_names(
+    columns: &mut [ColumnMeta],
+    out: &[OutCol],
+    source: &[ColumnMeta],
+    planned: &[ColumnMeta],
+    spec: &SrfExpand,
+) {
+    for ((slot, col), name) in columns.iter_mut().zip(out).zip(&spec.output_names) {
+        let &OutCol::Plain(i) = col else { continue };
+        let Some(meta) = source.get(i).or_else(|| planned.get(i)) else {
+            continue;
+        };
+        *slot = match name {
+            Some(name) => meta_named(meta, name),
+            None => meta.clone(),
+        };
+    }
 }
 
 /// 行形の層（射影・`WHERE`）を、評価済みの本文の結果列に対して計画する（Issue #1861。
@@ -1693,6 +1834,7 @@ mod tests {
                 limit_implicit: false,
                 offset,
                 distinct_on: None,
+                expand: None,
             })),
             column_aliases: Vec::new(),
             origin: crate::sql::allowlist::BufferedOrigin::View,
@@ -2286,6 +2428,7 @@ mod tests {
                 limit_implicit: false,
                 offset: 0,
                 distinct_on: None,
+                expand: None,
             })),
             column_aliases: Vec::new(),
             origin: crate::sql::allowlist::BufferedOrigin::View,

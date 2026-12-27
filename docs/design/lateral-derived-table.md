@@ -51,7 +51,7 @@
 | L16 LEFT と RIGHT／FULL | LEFT JOIN LATERAL は外側タプルごとに一致の有無を持ち、内側の結果が 0 行（または ON で全行が落ちた）外側タプルを、内側の列を NULL にして 1 行出す。この NULL 補完行も L11 の出力上限の対象にする（#3323）。`ON true` 以外の ON は、内側の結果行と外側の組に対する残余として評価できる形だけ #3323 で受理し、それ以外は固定文言の `0A000` にする。左側を参照する LATERAL と RIGHT／FULL の組み合わせの SQLSTATE は記憶で断定せず、#3323 で PostgreSQL 17 実機と照合して固定する。未照合の間は束縛段で fail-closed に拒否する（NLJ の D11 と同じ扱い）。`USING`／`NATURAL` と LATERAL の組み合わせも #3323 で扱い、受理できない形は `0A000` |
 | L17 入口 | LATERAL の受理は、派生表と同じセッション最上位の `SELECT`／非再帰 `WITH`（`AllowMaterialize`）に限る。`EXPLAIN`・拡張クエリの `$n`（LATERAL 本文の WHERE の TEXT 列）・左側を持つ LATERAL を含む JOIN 本文のビューは #3324 で受理した（「実装メモ（#3324）」）。派生表の本文の中の LATERAL・LATERAL 本文の中の LATERAL・単一 FROM の派生表／LATERAL のビュー本文は固定 `0A000`／従来のコードのまま（「拒否する形」節）。cursor・COPY・CTAS・DML の `FROM`／`USING`・集合演算の枝・`WITH RECURSIVE` は従来どおり拒否する。Describe と Execute は同じ束縛を通し、上限の判定は実行段で行う（join-limits-cli.md の D5 と同型） |
 | L18 関数の relation の形 | `LATERAL unnest(<列参照>) [WITH ORDINALITY] [[AS] 別名 [(列名, ...)]]` を、派生表と同じプレースホルダ（`?derived<N>`）の 1 relation として結合連鎖に置く（#3360）。別名なしは PostgreSQL と同じ relation 名 `unnest` を合成する。実行は `sql/join/lateral_unnest.rs`（`lateral_step` の前段の供給元）。基底の行・後処理の層は持たず、外側タプルごとに引数の配列セルから要素行を作り、外側の文の側スキャンを適用して arena へ追記する。後段（ON の評価・NULL 補完の `materialize_step`）は #3323 と共有し、第 2 の評価器・実行器は作らない。合成 CTE は「左側 relation の当該列を出力列数だけ投影する本文」で、評価はせず（行は使わない）、公開列名・relation の解決と既存の検証を通すための足場にする |
-| L19 引数の束縛 | 引数は「左側 relation の列の裸の参照 1 個」（修飾あり・左側にだけある非修飾名）。束縛は `lateral_bind::bind_lateral_unnest_arg`（`42P01`／`42703`／`42702`／RIGHT・FULL は `42P10`。引数なしは `42883`）。外側の値は SQL 文字列・トークン列・AST のリテラルへ連結せず（L3）、実行時は外側タプルの当該セル（`Cell::Array`）を直接読む。式・定数・多引数は固定文言の `0A000` |
+| L19 引数の束縛 | 引数は「左側の 1 つの relation の列の裸の参照」を 1 個以上（修飾あり・左側にだけある非修飾名）。束縛は `lateral_bind::bind_lateral_unnest_arg`（`42P01`／`42703`／`42702`／RIGHT・FULL は `42P10`。引数なしは `42883`）。外側の値は SQL 文字列・トークン列・AST のリテラルへ連結せず（L3）、実行時は外側タプルの当該セル（`Cell::Array`）を直接読む。式・定数の引数、別々の relation の列、既定の列名が重なる複数引数は固定文言の `0A000`。`LATERAL` の語は省略できる（#4533） |
 | L20 出力列 | 要素型は左側 relation のスキーマの列型（`ColumnType::Array`）から決める。序数列は `bigint`。名前は PostgreSQL 17.12 と同じ（別名なしは `unnest`／`ordinality`、別名 `u` のみは値の列が `u`・序数は `ordinality`、列名リストで改名、列数超過は `42P10`）。非配列の列は `42883`。Describe と Execute は同じ導出（`unnest_columns_for`）を通す |
 | L21 意味論 | NULL 配列・空配列は 0 行（LEFT では NULL 補完行を 1 行出し、序数も NULL）。NULL 要素は値 NULL の行。多次元配列は行優先に平坦化する。順序は「外側タプル順 → 要素順」（L13 と同じ安定順。`sort_unstable*` は使わない） |
 | L22 上限 | 再評価 1 回＝`on_acc` を通過した外側タプル 1 件（`max_reevaluations` と照合）。評価の前に、通過した外側タプルの配列の要素数（確保なしで読む）の総和を `checked_add` で求め、`max_output_rows` と照合する。比較数の見積りは候補行の総和で、`MAX_JOIN_COMPARISONS` から一括して消費する。外側タプルごとの出力は側スキャンの出力量を適用の前に計上する。超過・オーバーフローは評価も確保もせずに `54000`。判定は可視行だけで行い `LIMIT`／`OFFSET` の値に依存させない。外側タプルごとに `interrupt::check()` を呼ぶ |
@@ -109,10 +109,10 @@ L15 のとおり、すべての再評価は呼び出したセッションの `Po
 
 ## 実装メモ（#3360）
 
-- 方式: `LATERAL unnest(<列>)` は本文つき LATERAL の「基底の行を外側タプルごとに絞る」供給元とは別の供給元（`LateralRuntime::Unnest`）で、`lateral_step` の前段だけが分岐する（`base_front`／`unnest_front`）。後段・`materialize_step`・最終段の停止閾値・NULL 補完行の出力上限は共有する。`JoinLateral` へ `unnest` を足し（`correlated` は空、`outer_refs` は引数の列 1 つ）、`plan::bind_lateral_steps` が引数の列を左側 relation の側投影へ登録するため、引数の列が SELECT に現れなくてもセルが側スキャンの結果に載る
+- 方式: `LATERAL unnest(<列>)` は本文つき LATERAL の「基底の行を外側タプルごとに絞る」供給元とは別の供給元（`LateralRuntime::Unnest`）で、`lateral_step` の前段だけが分岐する（`base_front`／`unnest_front`）。後段・`materialize_step`・最終段の停止閾値・NULL 補完行の出力上限は共有する。`JoinLateral` へ `unnest` を足し（`correlated` は空、`outer_refs` は引数の列。複数引数は引数の順に 1 列ずつ）、`plan::bind_lateral_steps` が引数の列を左側 relation の側投影へ登録するため、引数の列が SELECT に現れなくてもセルが側スキャンの結果に載る
 - 足場の slot: 合成 CTE は「左側 relation の列を出力列数だけ投影する本文」（`SELECT arr, arr FROM <左側>`）で、公開列名・relation の解決と既存の検証（`validate_cte_definition_at`・`derived_output_names`）を通すためだけに置く。`core.rs` の Execute・Describe は `JoinLateral::unnest` が `Some` の relation で slot を評価・Describe せず（記憶域を読まない）、左側のスキーマから列を導く。`EXPLAIN` は #4361 で受理した（「実装メモ（#4361）」）。`LATERAL <名前> (`・`LATERAL ROWS FROM` は従来どおり固定 `0A000`
 - 要素のセル化: 行 codec の `ArrayValue`（`flat()`）から結果セルを直接作る（`matview::value_to_cell` と同じ対応）。`cast_value::array_to_values` は使わない（bigint の 2^53 超・ENUM・多次元を扱えないため）。ENUM 要素は配列型が持つ語彙から列型を引く
-- 受理しない形（いずれも評価前に固定文言の `0A000`）: `unnest` 以外の関数名（`LATERAL f(...)`・`generate_series` を含む）・多引数・式や定数の引数・`ROWS FROM`・相関の `USING`／`NATURAL`。`LATERAL` を付けない後続位置の関数は従来の `42601` のまま（`generate_series` の扱いは #4532 で変わった。「実装メモ（#4532）」）
+- 受理しない形（いずれも評価前に固定文言の `0A000`）: `unnest` 以外の関数名（`LATERAL f(...)`・`generate_series` を含む）・多引数・式や定数の引数・`ROWS FROM`・相関の `USING`／`NATURAL`。`LATERAL` を付けない後続位置の関数は従来の `42601` のまま（`generate_series` の扱いは #4532 で変わった。「実装メモ（#4532）」。多引数と `LATERAL` を付けない後続位置の `unnest` は #4533 で受理。L19）
 - 照合: PostgreSQL 17.12 の実機で、4 行（NULL 配列・空配列・NULL 要素・多次元・`text[]`・`bigint[]`）の結果と列名、LEFT／INNER の ON 条件（列どうし・文字列リテラル・行 id との比較）、連鎖した 2 つの `unnest`、`42883`（非配列・引数なし）・`42P01`・`42703`・`42P10`（RIGHT／FULL・列名リスト超過）・`42601` を確認した（`crates/engine/tests/sql_t40_up/sql62_lateral_unnest.rs`）。JOIN の述語は列どうし・文字列リテラルとの比較までが書ける範囲で、数値リテラルとの比較は既存の JOIN の制約（本 Issue の範囲外）
 
 ## 実装メモ（#4532）
@@ -160,7 +160,7 @@ L15 のとおり、すべての再評価は呼び出したセッションの `Po
 
 | 項目 | 受け皿 |
 | ---- | ------ |
-| `unnest` 以外の集合を返す関数との LATERAL（`LANGUAGE sql` の UDF・`generate_series` ほか。`array_upper` を上限にする整数 `generate_series` は #4532 で受理）・`LATERAL` を付けない後続位置の関数・単独の `FROM unnest(...)`・多引数／式の引数の `unnest` | #3360 では固定文言の `0A000`（後続位置は従来の `42601`。単独の整数 `generate_series` は #3799 で受理、他の組み込み関数は `42883`）。受け皿は #3160（組み込みの集合返却関数）・#3533（Tx 内の内側の形）。UDF の LATERAL は外側行ごとに本体を再実行する方式（案 B 相当）が要るため L1 の枠外 |
+| `unnest` 以外の集合を返す関数との LATERAL（`LANGUAGE sql` の UDF・`generate_series` ほか。`array_upper` を上限にする整数 `generate_series` は #4532 で受理）・単独の `FROM unnest(...)`・式／定数の引数の `unnest` | 固定文言の `0A000`・`42601`（単独の整数 `generate_series` は #3799 で受理、他の組み込み関数は `42883`）。受け皿は #3160（組み込みの集合返却関数）・#3533（Tx 内の内側の形）。UDF の LATERAL は外側行ごとに本体を再実行する方式（案 B 相当）が要るため L1 の枠外 |
 | `ROWS FROM (...)` | `0A000` のまま（#3160 の追跡注記） |
 | 内側の投影・`ORDER BY` などに置く外側参照、内側の結合・集合演算・相関サブクエリ、DML の `FROM`／`USING` での LATERAL、比較回数上限の CLI 化 | 現時点では対応しない（受け皿の Issue なし）。理由: 1 回の実体化と外側タプルごとの後処理という L1 の方式で、まだ束縛の部品が無い |
 | 行ごとの集計・`DISTINCT`・窓を含む相関 LATERAL の本文、相関 LATERAL の本文の `SELECT *`・サブクエリ（`LEFT` での `count(*)` が 0 になる挙動を含む） | #3322・#3323 では固定文言の `0A000`。受け皿の Issue なし（要起票。人間が判断） |

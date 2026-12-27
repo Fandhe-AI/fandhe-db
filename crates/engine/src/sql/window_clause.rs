@@ -15,7 +15,7 @@
 
 use std::borrow::Cow;
 
-use super::allowlist::{validate_window_spec_tokens, SqlSurfaceError};
+use super::allowlist::{looks_like_join, validate_window_spec_tokens, SqlSurfaceError};
 use super::lexer::{Keyword, Token};
 
 /// 1 つの WINDOW 句に書ける定義数の上限（超過は `54000`）。
@@ -28,6 +28,8 @@ const MAX_SCOPE_DEPTH: usize = 64;
 /// 展開済みの窓定義 1 件（区間ごとに保持する）。
 struct Def {
     name: String,
+    /// 複写元の定義名（`w2 AS (w1 ...)` の `w1`）。
+    base: Option<String>,
     partition: Vec<Token>,
     order: Vec<Token>,
     frame: Vec<Token>,
@@ -449,9 +451,7 @@ fn process_branch(branch: &[Token], budget: &mut usize) -> Result<Vec<Token>, Sq
                     return Err(windowing("window name is already defined"));
                 }
                 let inner = branch.get(open + 1..close).unwrap_or(&[]);
-                let def = build_def(name, inner, &defs)?;
-                validate_window_spec_tokens(&def.spec())?;
-                defs.push(def);
+                defs.push(build_def(name, inner, &defs)?);
                 p = close + 1;
                 if matches!(branch.get(p), Some(Token::Punct(','))) {
                     p += 1;
@@ -462,10 +462,10 @@ fn process_branch(branch: &[Token], budget: &mut usize) -> Result<Vec<Token>, Sq
             if !is_clause_terminator(branch.get(p)) {
                 return Err(SqlSurfaceError::unsupported("misplaced WINDOW clause"));
             }
-            (
-                branch.get(..w).unwrap_or(&[]),
-                branch.get(p..).unwrap_or(&[]),
-            )
+            let head = branch.get(..w).unwrap_or(&[]);
+            let tail = branch.get(p..).unwrap_or(&[]);
+            validate_definitions(&defs, looks_like_join(branch), head, tail)?;
+            (head, tail)
         }
         _ => (branch, &[][..]),
     };
@@ -600,6 +600,7 @@ fn derived_spec_len(parts: &Parts<'_>, r: &Def) -> usize {
 fn derive(parts: &Parts<'_>, r: &Def) -> Result<Def, SqlSurfaceError> {
     check_derive(parts, r)?;
     Ok(Def {
+        base: None,
         name: String::new(),
         partition: r.partition.clone(),
         order: if parts.order.is_empty() {
@@ -626,13 +627,75 @@ fn build_def(name: String, inner: &[Token], earlier: &[Def]) -> Result<Def, SqlS
         Some(r) => derive(&parts, find_def(earlier, r)?)?,
         None => Def {
             name: String::new(),
+            base: None,
             partition: parts.partition.to_vec(),
             order: parts.order.to_vec(),
             frame: parts.frame.to_vec(),
         },
     };
     def.name = name;
+    def.base = parts.refname.map(str::to_string);
     Ok(def)
+}
+
+/// 本体のどこかの `OVER` から（複写元を辿る形を含めて）参照される定義の印を、定義順で返す。
+fn referenced_definitions(defs: &[Def], head: &[Token], tail: &[Token]) -> Vec<bool> {
+    let mut used = vec![false; defs.len()];
+    let mark = |name: &str, used: &mut Vec<bool>| {
+        let found = defs.iter().position(|d| d.name.eq_ignore_ascii_case(name));
+        if let Some(flag) = found.and_then(|at| used.get_mut(at)) {
+            *flag = true;
+        }
+    };
+    for tokens in [head, tail] {
+        for i in 0..tokens.len() {
+            if !is_call_over(tokens, i) {
+                continue;
+            }
+            match tokens.get(i + 1) {
+                Some(Token::Ident(n)) => mark(n, &mut used),
+                Some(Token::Punct('(')) if !is_spec_word(tokens.get(i + 2)) => {
+                    if let Some(Token::Ident(n)) = tokens.get(i + 2) {
+                        mark(n, &mut used);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    // 複写元は必ず先に定義されるため、後ろから 1 回辿れば推移的に閉じる。
+    for at in (0..defs.len()).rev() {
+        if used.get(at) == Some(&true) {
+            if let Some(base) = defs.get(at).and_then(|d| d.base.as_deref()) {
+                mark(base, &mut used);
+            }
+        }
+    }
+    used
+}
+
+/// 全定義の形を検査する（参照されない定義も検査する）。JOIN の枝は列を修飾して書けるため、参照される
+/// 定義だけは修飾を外して検査する（修飾子は展開後のインライン形を読む側が解決する）。参照されない定義の
+/// 修飾子は解決する側が無いので、外さずに拒否する（fail-closed）。
+fn validate_definitions(
+    defs: &[Def],
+    join: bool,
+    head: &[Token],
+    tail: &[Token],
+) -> Result<(), SqlSurfaceError> {
+    let used = referenced_definitions(defs, head, tail);
+    for (def, used) in defs.iter().zip(used) {
+        let mut spec = def.spec();
+        if join && used {
+            for t in &mut spec {
+                if let Token::QualifiedIdent { name, .. } = t {
+                    *t = Token::Ident(std::mem::take(name));
+                }
+            }
+        }
+        validate_window_spec_tokens(&spec)?;
+    }
+    Ok(())
 }
 
 /// `OVER <名前>`・`OVER (<名前> ...)` を、定義から組み立てたインライン `OVER (...)` へ置き換える。
@@ -645,11 +708,7 @@ fn replace_refs(
     let mut out = Vec::with_capacity(tokens.len());
     let mut i = 0;
     while let Some(t) = tokens.get(i) {
-        let after_call = is_ident(Some(t), "OVER")
-            && i > 0
-            && matches!(tokens.get(i - 1), Some(Token::Punct(')')))
-            && is_call_close(tokens, i - 1);
-        if !after_call {
+        if !is_call_over(tokens, i) {
             out.push(t.clone());
             i += 1;
             continue;
@@ -690,6 +749,15 @@ fn replace_refs(
         }
     }
     Ok(out)
+}
+
+/// 位置 `i` の `OVER` が関数呼び出しの直後か（`over` という別名・列名を参照と読まない）。展開と
+/// 「参照される定義」の判定で同じ述語を使う（判定が食い違うと、展開されない定義の修飾が外れる）。
+fn is_call_over(tokens: &[Token], i: usize) -> bool {
+    is_ident(tokens.get(i), "OVER")
+        && i > 0
+        && matches!(tokens.get(i - 1), Some(Token::Punct(')')))
+        && is_call_close(tokens, i - 1)
 }
 
 /// 位置 `close` の `)` が関数呼び出し（開き括弧の直前が識別子）を閉じているか。
@@ -881,6 +949,26 @@ mod tests {
     }
 
     #[test]
+    fn join_qualifiers_are_accepted_only_in_referenced_definitions() {
+        same(
+            "SELECT RANK() OVER w2 FROM a JOIN b ON a.id = b.id \
+             WINDOW w1 AS (PARTITION BY a.id), w2 AS (w1 ORDER BY b.id)",
+            "SELECT RANK() OVER (PARTITION BY a.id ORDER BY b.id) FROM a JOIN b ON a.id = b.id",
+        );
+        // 参照されない定義の修飾子は解決する側が無いので、受理しない。
+        // tracked: #3562
+        for sql in [
+            "SELECT a.id FROM a JOIN b ON a.id = b.id WINDOW w AS (ORDER BY nosuch.zzz)",
+            "SELECT RANK() OVER w FROM a JOIN b ON a.id = b.id \
+             WINDOW w AS (ORDER BY a.id), x AS (ORDER BY nosuch.zzz)",
+            // 関数呼び出しの直後でない `over`（relation の別名）は参照ではない。
+            "SELECT a.id FROM a JOIN b over USING (id) WINDOW using AS (ORDER BY nosuch.zzz)",
+        ] {
+            assert_eq!(code(sql), "42601", "{sql}");
+        }
+    }
+
+    #[test]
     fn over_alias_is_not_a_reference() {
         let t = tokenize("SELECT id FROM (SELECT id FROM t) over WHERE id = 1").unwrap();
         assert_eq!(expand_named_windows(&t).unwrap().as_ref(), t.as_slice());
@@ -942,6 +1030,7 @@ mod tests {
     fn spec_lengths_match_materialized_specs() {
         let d = Def {
             name: "w".into(),
+            base: None,
             partition: tokenize("PARTITION BY g").unwrap(),
             order: tokenize("ORDER BY s").unwrap(),
             frame: Vec::new(),

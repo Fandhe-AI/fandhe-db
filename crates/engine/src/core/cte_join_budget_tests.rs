@@ -132,6 +132,7 @@ fn layer_output_estimate_counts_repeated_projection_columns() {
         limit_implicit: false,
         offset: 0,
         distinct_on: None,
+        expand: None,
     };
     let udfs = UdfRegistry::default();
     let plan = |cols: &[&str]| {

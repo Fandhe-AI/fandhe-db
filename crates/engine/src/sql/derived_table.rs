@@ -150,6 +150,9 @@ struct ExtractState {
     max_depth: usize,
     /// 最上位の LATERAL ごとの修飾形の本文（`(抽出に渡した列での開始位置, 同じ長さのトークン列)`）。
     qualified: Vec<(usize, Vec<Token>)>,
+    /// `LATERAL` 語の無い `unnest(...)` と複数引数を開くか。保存する定義（ビュー本文）は閉じる
+    /// （保存時の修飾が 1 引数前提で、参照先が後から変わりうるため）。
+    extended_unnest: bool,
 }
 
 impl ExtractState {
@@ -160,6 +163,7 @@ impl ExtractState {
             max_tables: crate::sql::relation::MAX_TABLE_REFS,
             max_depth: limits.max_subquery_depth(),
             qualified: Vec::new(),
+            extended_unnest: false,
         }
     }
 }
@@ -309,6 +313,7 @@ fn extract(tokens: &[Token], max_tables: usize) -> Result<Option<Extracted>, Sql
         max_tables,
         max_depth: crate::sql::allowlist::MAX_SUBQUERY_DEPTH,
         qualified: Vec::new(),
+        extended_unnest: false,
     };
     extract_at(tokens, &mut st, 1, true)
 }
@@ -385,14 +390,25 @@ fn extract_at(
                         }
                     }
                 }
-                // `LATERAL (` の `(`、`LATERAL unnest (` の `(` の位置（LATERAL でなければ `i` 自身）。
-                let paren_at = if lateral_kw {
+                // `LATERAL` 語の無い後続位置の `unnest(<列>, ...)`。引数が列参照でない形は抽出せず、
+                // 外側の構文解析の `42601` を保つ。
+                let plain_func = st.extended_unnest
+                    && depth_level == 1
+                    && is_ident(Some(tok), "unnest")
+                    && matches!(
+                        position_before(tokens, i),
+                        Some(DerivedPosition::Join | DerivedPosition::CommaList)
+                    )
+                    && takes_only_column_refs(tokens.get(i.saturating_add(1)..).unwrap_or(&[]));
+                // `(` の位置（関数形でも派生表でもなければ `i` 自身）。
+                let paren_at = if lateral_kw || plain_func {
                     i.saturating_add(1)
                 } else if func_kw {
                     i.saturating_add(2)
                 } else {
                     i
                 };
+                let func_kw = func_kw || plain_func;
                 if func_kw && depth_level > 1 {
                     return Err(SqlSurfaceError::feature_not_supported(
                         "LATERAL inside a derived table is not supported yet",
@@ -665,6 +681,20 @@ fn extract_at(
     Ok(Some((found, outer)))
 }
 
+/// `rest` が `( 列参照 [, 列参照]* )` で始まるか。
+fn takes_only_column_refs(rest: &[Token]) -> bool {
+    if !matches!(rest.first(), Some(Token::Punct('('))) {
+        return false;
+    }
+    let Ok((inner, _)) = split_parenthesized(rest) else {
+        return false;
+    };
+    !inner.is_empty()
+        && inner
+            .split(|t| matches!(t, Token::Punct(',')))
+            .all(crate::sql::lateral_bind::is_column_ref)
+}
+
 /// 抽出した派生表を解決する。`ctes` は先行する利用者の CTE で、本文から見える。本文に入れ子の
 /// 派生表があれば内側を先に解決して `scope_defs` へ積み、プレースホルダへ置き換えた本文で外側を
 /// 解決する（外側の合成 CTE が必ず内側より後ろに並ぶ）。`42P10` は派生表用の variant へ写す。
@@ -767,8 +797,10 @@ fn resolve_level(
         let placeholder = format!("{PLACEHOLDER_PREFIX}{}", r.number);
         let mut correlated_body: Option<Vec<Token>> = None;
         let mut inner_columns: Option<Vec<String>> = None;
-        let mut unnest_spec: Option<(LateralUnnest, crate::sql::lateral_bind::LateralOuterRef)> =
-            None;
+        let mut unnest_spec: Option<(
+            LateralUnnest,
+            Vec<crate::sql::lateral_bind::LateralOuterRef>,
+        )> = None;
         let (body_tokens, lateral_binding) = match r.lateral {
             None => (body_tokens, None),
             Some(form) => {
@@ -791,7 +823,7 @@ fn resolve_level(
                 let reject_left =
                     matches!(form, LateralForm::Right { .. } | LateralForm::Full { .. });
                 if let Some(f) = &r.func {
-                    // `LATERAL unnest(<左側の配列列>)`（Issue #3360。L18〜L20）。引数を左側の列へ束縛し、
+                    // `unnest(<左側の配列列>, ...)`・系列の配列列引数（L18〜L20）。引数を左側の列へ束縛し、
                     // 合成 CTE は「左側 relation の当該列を出力列数だけ投影する本文」にする（評価はしない。
                     // 公開列名・relation の解決と既存の検証を通すための足場で、行は外側タプルごとに
                     // `sql::join::lateral` が配列セルから作る）。
@@ -805,21 +837,46 @@ fn resolve_level(
                     } else {
                         (r.body.as_slice(), 0, None)
                     };
-                    let arg = bind_lateral_unnest_arg(
-                        column_tokens,
-                        left,
-                        &mut columns,
-                        reject_left,
-                        mode,
-                    )?;
-                    if depth_level == 1 {
-                        if let Some(q) =
-                            crate::sql::lateral_bind::qualify_unnest_arg(column_tokens, &arg, left)
-                        {
+                    let parts = match st.extended_unnest && !f.series {
+                        true => crate::sql::function_scan::split_args(column_tokens)?,
+                        false => Vec::new(),
+                    };
+                    let parts = if parts.is_empty() {
+                        vec![column_tokens.to_vec()]
+                    } else {
+                        parts
+                    };
+                    let mut args = Vec::with_capacity(parts.len());
+                    for part in &parts {
+                        args.push(bind_lateral_unnest_arg(
+                            part,
+                            left,
+                            &mut columns,
+                            reject_left,
+                            mode,
+                        )?);
+                    }
+                    let (Some(first), Some(last)) = (args.first().cloned(), args.last().cloned())
+                    else {
+                        return Err(SqlSurfaceError::Internal {
+                            detail: "unnest has no argument".to_string(),
+                        });
+                    };
+                    if args.iter().any(|a| a.rel_index != first.rel_index) {
+                        return Err(SqlSurfaceError::feature_not_supported(
+                            "unnest with arguments from different relations is not supported yet",
+                        ));
+                    }
+                    if depth_level == 1 && args.len() == 1 {
+                        if let Some(q) = crate::sql::lateral_bind::qualify_unnest_arg(
+                            column_tokens,
+                            &first,
+                            left,
+                        ) {
                             st.qualified.push((r.body_start.saturating_add(offset), q));
                         }
                     }
-                    let width = if f.ordinality { 2 } else { 1 };
+                    let width = args.len().saturating_add(usize::from(f.ordinality));
                     if r.column_aliases.len() > width {
                         return Err(SqlSurfaceError::DerivedTableColumnListTooLong {
                             alias: r.alias.clone().unwrap_or_default(),
@@ -827,30 +884,38 @@ fn resolve_level(
                             specified: r.column_aliases.len(),
                         });
                     }
-                    let rel = left
-                        .get(arg.rel_index)
-                        .ok_or_else(|| SqlSurfaceError::Internal {
-                            detail: "unnest argument relation out of range".to_string(),
-                        })?;
+                    let rel =
+                        left.get(first.rel_index)
+                            .ok_or_else(|| SqlSurfaceError::Internal {
+                                detail: "unnest argument relation out of range".to_string(),
+                            })?;
                     let mut names: Vec<String> = Vec::with_capacity(width);
-                    names.push(match r.column_aliases.first() {
-                        Some(n) => n.clone(),
-                        None if f.alias_given => r.alias.clone().unwrap_or_default(),
-                        None => "unnest".to_string(),
-                    });
-                    if f.ordinality {
-                        names.push(
-                            r.column_aliases
-                                .get(1)
-                                .cloned()
-                                .unwrap_or_else(|| "ordinality".to_string()),
-                        );
+                    for k in 0..width {
+                        names.push(match r.column_aliases.get(k) {
+                            Some(n) => n.clone(),
+                            None if k >= args.len() => "ordinality".to_string(),
+                            None if args.len() == 1 && f.alias_given => {
+                                r.alias.clone().unwrap_or_default()
+                            }
+                            None => "unnest".to_string(),
+                        });
+                    }
+                    // PostgreSQL は同名の列を許すが、合成 CTE の列名は重複できない。
+                    let duplicated = names
+                        .iter()
+                        .enumerate()
+                        .any(|(k, n)| names.iter().take(k).any(|p| p.eq_ignore_ascii_case(n)));
+                    if args.len() > 1 && duplicated {
+                        return Err(SqlSurfaceError::feature_not_supported(
+                            "unnest with several arrays requires distinct column names",
+                        ));
                     }
                     let mut scaffold: Vec<Token> = vec![Token::Keyword(Keyword::Select)];
                     for k in 0..width {
                         if k > 0 {
                             scaffold.push(Token::Punct(','));
                         }
+                        let arg = args.get(k).unwrap_or(&last);
                         scaffold.push(Token::Ident(arg.column.clone()));
                     }
                     scaffold.push(Token::Keyword(Keyword::From));
@@ -861,13 +926,13 @@ fn resolve_level(
                             column_names: names,
                             series,
                         },
-                        arg.clone(),
+                        args.clone(),
                     ));
                     (
                         scaffold,
                         Some(LateralBinding {
-                            outer_refs: vec![arg.clone()],
-                            sites: vec![arg],
+                            outer_refs: args.clone(),
+                            sites: args,
                         }),
                     )
                 } else {
@@ -939,10 +1004,12 @@ fn resolve_level(
                     "USING and NATURAL JOIN with a LATERAL subquery referencing outer columns are not supported yet"
                         .to_string(),
                 );
-            } else if let Some((u, arg)) = unnest_spec.take() {
+            } else if let Some((u, args)) = unnest_spec.take() {
+                let refs: Vec<(usize, String)> =
+                    args.into_iter().map(|a| (a.rel_index, a.column)).collect();
                 lateral_exec = Some(JoinLateral {
-                    outer_refs: vec![(arg.rel_index, arg.column.clone())],
-                    sites: vec![(arg.rel_index, arg.column)],
+                    outer_refs: refs.clone(),
+                    sites: refs,
                     correlated: Vec::new(),
                     unnest: Some(u),
                 });
@@ -1227,6 +1294,7 @@ pub(crate) fn contains_derived_table(tokens: &[Token]) -> bool {
         max_tables: crate::sql::relation::MAX_TABLE_REFS,
         max_depth: crate::sql::allowlist::MAX_SUBQUERY_DEPTH,
         qualified: Vec::new(),
+        extended_unnest: true,
     };
     !matches!(extract_at(tokens, &mut st, 1, true), Ok(None))
 }
@@ -1354,11 +1422,13 @@ pub(crate) fn gate(
     lookup: &impl TableLookup,
     limits: NestingLimits,
     allow_distinct_on: bool,
+    extended_unnest: bool,
 ) -> Result<Option<Statement>, SqlSurfaceError> {
     if !matches!(tokens.first(), Some(Token::Keyword(Keyword::Select))) {
         return Ok(None);
     }
     let mut st = ExtractState::for_limits(limits);
+    st.extended_unnest = extended_unnest;
     let Some((raw, outer)) = extract_at(tokens, &mut st, 1, true)? else {
         return Ok(None);
     };
@@ -1440,6 +1510,7 @@ pub(crate) fn gate_with(
 ) -> Result<Option<Statement>, SqlSurfaceError> {
     let (ctes, main_tokens) = parse_with_clause_and_main(tokens, limits)?;
     let mut st = ExtractState::for_limits(limits);
+    st.extended_unnest = true;
     let Some((raw, outer)) = extract_at(&main_tokens, &mut st, 1, true)? else {
         return Ok(None);
     };
@@ -1734,6 +1805,7 @@ mod tests {
             max_tables: 8,
             max_depth: 4,
             qualified: Vec::new(),
+            extended_unnest: false,
         };
         let err = extract_at(&body, &mut st, 2, false).expect_err("nested lateral");
         assert_eq!(err.wire_code(), "0A000");
@@ -1775,6 +1847,7 @@ mod tests {
             max_tables: 8,
             max_depth: 4,
             qualified: Vec::new(),
+            extended_unnest: false,
         };
         let (raws, _) = extract_at(&tokens, &mut st, 1, true)
             .expect("extract")
@@ -1804,6 +1877,7 @@ mod tests {
             max_tables: 8,
             max_depth: 1,
             qualified: Vec::new(),
+            extended_unnest: false,
         };
         assert!(extract_at(&tokens, &mut st, 1, true).is_ok());
         let err = extract_at(&tokens, &mut st, 2, true).expect_err("depth 2 > 1");
