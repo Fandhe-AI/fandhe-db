@@ -36,6 +36,7 @@ use crate::sql::using_operation_id::OperationId;
 use crate::sql::where_negation::{expr_node_count, negate_conjunction};
 
 mod grouped_window;
+mod join_window;
 mod select_srf;
 // 要素つき `CREATE SCHEMA` の要素分割・構文検証（TABLE-27・Issue #3286）。
 mod schema_elements;
@@ -4023,6 +4024,9 @@ pub(crate) enum BufferedOrigin {
     /// 選択リストの集合返却関数（`select_srf`）。本文は素の `SELECT`／JOIN で、呼び出し段の
     /// `ResultLimits` で実行する（展開前後とも上限の超過は `54000`）。
     SelectSrf,
+    /// JOIN の選択リストの順位付け窓関数（`join_window`）。本文は JOIN で、呼び出し段の
+    /// `ResultLimits` で実行する。出力列名の復元は `sql::view_buffered::plan_outer`。
+    JoinWindow,
 }
 
 /// 評価後射影形ビューへの外側クエリの形（Issue #1411）。どちらも本文の評価済みセルに
@@ -33186,6 +33190,10 @@ fn validate_sql_tokens_impl(
         }
         // 選択リストの `unnest`・`generate_subscripts`（`select_srf`）。
         if let Some(stmt) = select_srf::try_build(tokens, lookup, limits)? {
+            return Ok(stmt);
+        }
+        // JOIN の選択リストの順位付け窓関数（`join_window`）。
+        if let Some(stmt) = join_window::try_build(tokens, lookup, limits)? {
             return Ok(stmt);
         }
         // Issue #2220: FROM が集合返却関数の呼び出し 1 件の `SELECT`（`sql::function_scan`）。

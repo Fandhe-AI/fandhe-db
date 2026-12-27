@@ -51,7 +51,7 @@ fn names(core: &EngineCore, tenant: &str, sql: &str) -> Vec<String> {
         .columns
         .iter()
         .map(|c| match c {
-            ColumnMeta::Scalar { name, .. } => name.clone(),
+            ColumnMeta::Scalar { name, .. } | ColumnMeta::Computed { name, .. } => name.clone(),
             other => format!("{other:?}"),
         })
         .collect()
@@ -73,6 +73,11 @@ fn t(s: &str) -> Cell {
 }
 
 const N: Cell = Cell::Null;
+
+/// 順位付け窓関数の値。
+fn n(v: u64) -> Cell {
+    Cell::Integer(v)
+}
 
 /// PostgreSQL 17.11 へ作った照合用の表と同じ内容を alice の行として持つ。
 fn open_with(f: impl FnOnce(EngineCore) -> EngineCore) -> (EngineCore, CleanupGuard) {
@@ -478,4 +483,61 @@ fn a_user_function_with_the_same_name_blocks_only_that_tenants_select_list_srf()
         .execute_sql_in_session(&ctx("alice"), &mut alice, sql)
         .expect_err("same name");
     assert_eq!(err.wire_code(), "0A000");
+}
+
+// ---- JOIN と順位付け窓関数 ---------------------------------------------------
+
+#[test]
+fn row_number_over_a_join_numbers_rows_per_partition() {
+    let (core, _g) = open();
+    let sql =
+        "SELECT s.id, g.label, row_number() OVER (PARTITION BY s.id ORDER BY g.gid) AS attnum \
+               FROM s JOIN g ON s.id = g.id ORDER BY s.id, g.gid";
+    assert_eq!(names(&core, "alice", sql), ["id", "label", "attnum"]);
+    assert_eq!(
+        rows(&core, "alice", sql),
+        vec![
+            vec![i(1), t("one"), n(1)],
+            vec![i(1), t("uno"), n(2)],
+            vec![i(2), t("two"), n(1)],
+            vec![i(4), t("four"), n(1)],
+        ]
+    );
+    let sql = "SELECT s.name, row_number() OVER (PARTITION BY s.name ORDER BY g.label) \
+               FROM s JOIN g ON s.id = g.id ORDER BY s.name, g.label";
+    assert_eq!(names(&core, "alice", sql), ["name", "row_number"]);
+    assert_eq!(
+        rows(&core, "alice", sql),
+        vec![
+            vec![t("a"), n(1)],
+            vec![t("a"), n(2)],
+            vec![t("b"), n(1)],
+            vec![t("d"), n(1)],
+        ]
+    );
+    // 窓は全行で番号を振り、並べ替えと切り出しはその後。
+    assert_eq!(
+        rows(
+            &core,
+            "alice",
+            "SELECT s.id, g.gid, row_number() OVER (ORDER BY g.gid DESC) AS n \
+             FROM s JOIN g ON s.id = g.id ORDER BY g.gid LIMIT 2 OFFSET 1"
+        ),
+        vec![vec![i(1), i(2), n(3)], vec![i(4), i(3), n(2)]]
+    );
+}
+
+#[test]
+fn window_over_a_join_keeps_unsupported_forms_rejected() {
+    let (core, _g) = open();
+    // PostgreSQL は受理するが本実装が拒否する形。
+    // tracked: #3562
+    for sql in [
+        "SELECT s.id, row_number() OVER (ORDER BY g.gid) AS n FROM s JOIN g ON s.id = g.id ORDER BY n",
+        "SELECT s.id, count(*) OVER () FROM s JOIN g ON s.id = g.id",
+        "SELECT * FROM (SELECT s.id, row_number() OVER (ORDER BY g.gid) AS n \
+         FROM s JOIN g ON s.id = g.id) c",
+    ] {
+        assert_eq!(code(&core, "alice", sql), "42601", "{sql}");
+    }
 }

@@ -3,6 +3,7 @@
 //! 評価順は「WHERE → 展開 → ORDER BY → OFFSET／LIMIT」。評価後射影形ビュー（[`Statement::BufferedView`]）を
 //! 再利用し、本文は引数の列を含む素の `SELECT`、外側は展開指定（[`SrfExpand`]）を持つ行形にする。
 //! 呼び出し元はセッション最上位の入口だけ。受理しない形は `Ok(None)` で、従来の応答を保つ。
+//! 文の分割と `ORDER BY` の解決は `join_window` と共有する。
 //! テナント境界: 行は本文が参照者の `PolicyContext` で確定し、展開はそのセルだけを読む。
 //! トークン列は既存トークンの複写と `Token` の直接構築だけで組み立てる。
 
@@ -11,7 +12,7 @@ use super::*;
 use crate::sql::array_expand::{SrfExpand, SrfKind};
 
 /// 本文の結果列を外側で受ける内部名の接頭辞（制御文字入りで利用者の識別子と衝突しない）。
-const COL_PREFIX: &str = "\u{1}srfc";
+pub(super) const COL_PREFIX: &str = "\u{1}srfc";
 
 /// 選択リストの 1 項目。
 enum Item<'a> {
@@ -117,34 +118,38 @@ fn parse_order_key(key: &[Token]) -> Option<(&Token, &[Token])> {
     }
 }
 
-/// 文が対象の形なら [`Statement::BufferedView`]（`origin = SelectSrf`）を組む。対象外は `Ok(None)`。
-pub(super) fn try_build(
-    tokens: &[Token],
-    lookup: &impl TableLookup,
-    limits: crate::nesting_limits::NestingLimits,
-) -> Result<Option<Statement>, SqlSurfaceError> {
+/// 対象になりうる文の分割結果。
+pub(super) struct SelectParts<'a> {
+    /// 選択リストの項目。
+    pub(super) items: Vec<&'a [Token]>,
+    /// `FROM` から `ORDER BY`／`LIMIT`／`OFFSET` の手前まで。
+    pub(super) from: &'a [Token],
+    /// `ORDER BY` の各キー（`(キー, 向きの指定)`）。
+    pub(super) order_keys: Vec<(&'a Token, &'a [Token])>,
+    /// `LIMIT`／`OFFSET`。
+    pub(super) slice: &'a [Token],
+}
+
+impl SelectParts<'_> {
+    /// 外側の束縛が表示に使う名前（`FROM` の先頭の relation 名。表の解決は本文が行う）。
+    pub(super) fn view_name(&self) -> Option<String> {
+        self.from.get(1).and_then(column_name).map(str::to_string)
+    }
+}
+
+/// 単一の `SELECT` を分割する。サブクエリ・集計句・集合演算・`$n` を含む文、列参照と序数以外の
+/// `ORDER BY` を持つ文は対象外（`None`）。
+pub(super) fn split_select(tokens: &[Token]) -> Option<SelectParts<'_>> {
     let tokens = strip_trailing_semicolons(tokens);
     if !matches!(tokens.first(), Some(Token::Keyword(Keyword::Select))) {
-        return Ok(None);
+        return None;
     }
-    let Some(from) = find_top_level_from(tokens) else {
-        return Ok(None);
-    };
-    let Some(ranges) = split_items(tokens, 1, from) else {
-        return Ok(None);
-    };
-    let mut items = Vec::with_capacity(ranges.len());
-    for (s, e) in ranges {
-        let Some(item) = tokens.get(s..e).and_then(parse_item) else {
-            return Ok(None);
-        };
-        items.push(item);
-    }
-    if !items.iter().any(|i| matches!(i, Item::Srf { .. })) {
-        return Ok(None);
-    }
-    // FROM 以降: サブクエリ・集計・窓・`$n` を含む文は対象外。
-    let tail = tokens.get(from..).unwrap_or(&[]);
+    let from = find_top_level_from(tokens)?;
+    let items = split_items(tokens, 1, from)?
+        .into_iter()
+        .map(|(s, e)| tokens.get(s..e))
+        .collect::<Option<Vec<_>>>()?;
+    let tail = tokens.get(from..)?;
     let unsupported = tail.iter().any(|t| match t {
         Token::Keyword(Keyword::Select) | Token::Param(_) | Token::Punct(';') => true,
         Token::Ident(n) => ["GROUP", "HAVING", "WINDOW", "OVER", "FOR", "FETCH"]
@@ -153,7 +158,7 @@ pub(super) fn try_build(
         _ => false,
     });
     if unsupported || looks_like_set_operation(tokens) {
-        return Ok(None);
+        return None;
     }
     // 深さ 0 の `ORDER BY`・`LIMIT`・`OFFSET` を切り分ける。
     let mut depth = 0usize;
@@ -172,60 +177,37 @@ pub(super) fn try_build(
         }
     }
     let slice_start = slice_at.unwrap_or(tail.len());
-    let from_end = order_at.unwrap_or(slice_start);
-    let (Some(from_tokens), Some(slice_tokens)) = (tail.get(..from_end), tail.get(slice_start..))
-    else {
-        return Ok(None);
-    };
+    let from_tokens = tail.get(..order_at.unwrap_or(slice_start))?;
+    let slice = tail.get(slice_start..)?;
     let mut order_keys = Vec::new();
     if let Some(o) = order_at {
         if !matches!(
             tail.get(o.saturating_add(1)),
             Some(Token::Keyword(Keyword::By))
         ) {
-            return Ok(None);
+            return None;
         }
-        let start = o.saturating_add(2);
-        let Some(key_ranges) = split_items(tail, start, slice_start) else {
-            return Ok(None);
-        };
-        for (s, e) in key_ranges {
-            let Some(key) = tail.get(s..e).and_then(parse_order_key) else {
-                return Ok(None);
-            };
-            order_keys.push(key);
+        for (s, e) in split_items(tail, o.saturating_add(2), slice_start)? {
+            order_keys.push(tail.get(s..e).and_then(parse_order_key)?);
         }
     }
+    Some(SelectParts {
+        items,
+        from: from_tokens,
+        order_keys,
+        slice,
+    })
+}
 
-    // 本文の列（項目ごとの列参照）と、展開指定・外側の射影。
-    let mut body_columns: Vec<&Token> = Vec::with_capacity(items.len());
-    let mut srfs = Vec::new();
-    let mut outer_names = Vec::with_capacity(items.len());
-    let mut output_names = Vec::with_capacity(items.len());
-    let mut public_names: Vec<&str> = Vec::with_capacity(items.len());
-    for item in &items {
-        let index = body_columns.len();
-        match item {
-            Item::Column { column, alias } => {
-                body_columns.push(column);
-                outer_names.push(format!("{COL_PREFIX}{index}"));
-                output_names.push(alias.map(str::to_string));
-                public_names.push(alias.or_else(|| column_name(column)).unwrap_or_default());
-            }
-            Item::Srf {
-                kind,
-                column,
-                alias,
-            } => {
-                body_columns.push(column);
-                outer_names.push(SrfExpand::value_name(srfs.len()));
-                srfs.push((*kind, index));
-                let name = alias.unwrap_or(kind.function_name());
-                output_names.push(Some(name.to_string()));
-                public_names.push(name);
-            }
-        }
-    }
+/// 文全体の `ORDER BY` を外側のトークン列へ写す。序数・出力名を先に解決し、無ければ本文の入力列を
+/// `body_columns` の末尾へ隠し列として足す。`outer_names` は出力順の外側の内部名、`public_names` は
+/// 同じ順の公開名。
+pub(super) fn outer_order_by<'a>(
+    order_keys: &[(&'a Token, &'a [Token])],
+    outer_names: &[String],
+    public_names: &[&str],
+    body_columns: &mut Vec<Vec<Token>>,
+) -> Result<Vec<Token>, SqlSurfaceError> {
     // `ORDER BY` は序数・出力名を先に、無ければ本文の入力列として解決する。
     let mut order_tokens: Vec<Token> = Vec::new();
     for (k, (key, direction)) in order_keys.iter().enumerate() {
@@ -243,7 +225,7 @@ pub(super) fn try_build(
                 let mut hits = match key {
                     Token::Ident(n) => public_names
                         .iter()
-                        .zip(&outer_names)
+                        .zip(outer_names)
                         .filter(|(p, _)| p.eq_ignore_ascii_case(n))
                         .map(|(_, internal)| internal.clone())
                         .collect(),
@@ -257,7 +239,7 @@ pub(super) fn try_build(
                     Some(internal) => internal,
                     None => {
                         let index = body_columns.len();
-                        body_columns.push(key);
+                        body_columns.push(vec![(*key).clone()]);
                         format!("{COL_PREFIX}{index}")
                     }
                 }
@@ -275,39 +257,116 @@ pub(super) fn try_build(
         order_tokens.extend(direction.iter().cloned());
     }
 
-    let mut body: Vec<Token> = vec![Token::Keyword(Keyword::Select)];
-    for (i, column) in body_columns.iter().enumerate() {
-        if i > 0 {
-            body.push(Token::Punct(','));
-        }
-        body.push((*column).clone());
-    }
-    body.extend(from_tokens.iter().cloned());
+    Ok(order_tokens)
+}
+
+/// 本文のトークン列（列の並び＋`FROM` 以降）と外側のトークン列から、評価後射影形ビューの部品を組む。
+/// 本文が Scan／Join でなければ `None`。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn body_and_outer(
+    body_columns: &[Vec<Token>],
+    from: &[Token],
+    lookup: &impl TableLookup,
+    limits: crate::nesting_limits::NestingLimits,
+    outer_items: Vec<Vec<Token>>,
+    view_name: &str,
+    order_tokens: Vec<Token>,
+    slice: &[Token],
+) -> Result<Option<(Statement, BufferedOuter)>, SqlSurfaceError> {
+    let mut body = vec![Token::Keyword(Keyword::Select)];
+    body.extend(body_columns.join(&Token::Punct(',')));
+    body.extend(from.iter().cloned());
     let body = validate_sql_tokens_impl(&body, lookup, Some(0), limits, CteEvaluation::InlineOnly)?;
     if !matches!(body, Statement::Scan(_) | Statement::Join(_)) {
         return Ok(None);
     }
-    // 外側の束縛はこの名前を表示にしか使わない（表の解決は本文が行う）。
-    let Some(view_name) = from_tokens.get(1).and_then(column_name) else {
+    let mut outer = vec![Token::Keyword(Keyword::Select)];
+    outer.extend(outer_items.join(&Token::Punct(',')));
+    outer.push(Token::Keyword(Keyword::From));
+    outer.push(Token::Ident(view_name.to_string()));
+    outer.extend(order_tokens);
+    outer.extend(slice.iter().cloned());
+    let ParsedSelect::Scan(shape) = parse_select_shape(&outer, None, false, limits)? else {
         return Ok(None);
     };
-    let view_name = view_name.to_string();
+    Ok(Some((body, buffered_scan_outer(shape)?)))
+}
 
-    let mut outer_tokens: Vec<Token> = vec![Token::Keyword(Keyword::Select)];
-    for (i, name) in outer_names.iter().enumerate() {
-        if i > 0 {
-            outer_tokens.push(Token::Punct(','));
-        }
-        outer_tokens.push(Token::Ident(name.clone()));
-    }
-    outer_tokens.push(Token::Keyword(Keyword::From));
-    outer_tokens.push(Token::Ident(view_name.clone()));
-    outer_tokens.extend(order_tokens);
-    outer_tokens.extend(slice_tokens.iter().cloned());
-    let ParsedSelect::Scan(shape) = parse_select_shape(&outer_tokens, None, false, limits)? else {
+/// 文が対象の形なら [`Statement::BufferedView`]（`origin = SelectSrf`）を組む。対象外は `Ok(None)`。
+pub(super) fn try_build(
+    tokens: &[Token],
+    lookup: &impl TableLookup,
+    limits: crate::nesting_limits::NestingLimits,
+) -> Result<Option<Statement>, SqlSurfaceError> {
+    let Some(parts) = split_select(tokens) else {
         return Ok(None);
     };
-    let mut outer = buffered_scan_outer(shape)?;
+    let Some(items) = parts
+        .items
+        .iter()
+        .map(|i| parse_item(i))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return Ok(None);
+    };
+    if !items.iter().any(|i| matches!(i, Item::Srf { .. })) {
+        return Ok(None);
+    }
+    let Some(view_name) = parts.view_name() else {
+        return Ok(None);
+    };
+    // 本文の列（項目ごとの列参照）と、展開指定・外側の射影。
+    let mut body_columns: Vec<Vec<Token>> = Vec::with_capacity(items.len());
+    let mut srfs = Vec::new();
+    let mut outer_names = Vec::with_capacity(items.len());
+    let mut output_names = Vec::with_capacity(items.len());
+    let mut public_names: Vec<&str> = Vec::with_capacity(items.len());
+    for item in &items {
+        let index = body_columns.len();
+        match item {
+            Item::Column { column, alias } => {
+                body_columns.push(vec![(*column).clone()]);
+                outer_names.push(format!("{COL_PREFIX}{index}"));
+                output_names.push(alias.map(str::to_string));
+                public_names.push(alias.or_else(|| column_name(column)).unwrap_or_default());
+            }
+            Item::Srf {
+                kind,
+                column,
+                alias,
+            } => {
+                body_columns.push(vec![(*column).clone()]);
+                outer_names.push(SrfExpand::value_name(srfs.len()));
+                srfs.push((*kind, index));
+                let name = alias.unwrap_or(kind.function_name());
+                output_names.push(Some(name.to_string()));
+                public_names.push(name);
+            }
+        }
+    }
+    let order_tokens = outer_order_by(
+        &parts.order_keys,
+        &outer_names,
+        &public_names,
+        &mut body_columns,
+    )?;
+    let outer_items = outer_names
+        .into_iter()
+        .map(|n| vec![Token::Ident(n)])
+        .collect();
+    let Some((body, mut outer)) = body_and_outer(
+        &body_columns,
+        parts.from,
+        lookup,
+        limits,
+        outer_items,
+        &view_name,
+        order_tokens,
+        parts.slice,
+    )?
+    else {
+        return Ok(None);
+    };
     if let BufferedOuter::Rows(rows) = &mut outer {
         rows.expand = Some(Box::new(SrfExpand {
             input_names: (0..body_columns.len())

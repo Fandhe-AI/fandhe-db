@@ -16505,6 +16505,9 @@ impl EngineCore {
                             crate::sql::allowlist::BufferedOrigin::SelectSrf,
                             Statement::Scan(_) | Statement::Join(_)
                         ) | (
+                            crate::sql::allowlist::BufferedOrigin::JoinWindow,
+                            Statement::Join(_)
+                        ) | (
                             crate::sql::allowlist::BufferedOrigin::MaterializedCte,
                             Statement::Scan(_)
                                 | Statement::Aggregate(_)
@@ -17085,7 +17088,8 @@ impl EngineCore {
                 let body_writer = match validated.origin {
                     crate::sql::allowlist::BufferedOrigin::GroupedWindow
                     | crate::sql::allowlist::BufferedOrigin::MaterializedCte
-                    | crate::sql::allowlist::BufferedOrigin::SelectSrf => writer,
+                    | crate::sql::allowlist::BufferedOrigin::SelectSrf
+                    | crate::sql::allowlist::BufferedOrigin::JoinWindow => writer,
                     // Issue #3769: 評価後射影形ビューの本文も共有 write txn で束縛する（matview の葉は導出しない）。
                     crate::sql::allowlist::BufferedOrigin::View
                         if !matches!(validated.body.as_ref(), Statement::MaterializedView(_)) =>
@@ -17106,7 +17110,8 @@ impl EngineCore {
                         crate::sql::allowlist::BufferedOrigin::MaterializedCte
                         | crate::sql::allowlist::BufferedOrigin::GroupedWindow
                         | crate::sql::allowlist::BufferedOrigin::FunctionScan
-                        | crate::sql::allowlist::BufferedOrigin::SelectSrf => *limits,
+                        | crate::sql::allowlist::BufferedOrigin::SelectSrf
+                        | crate::sql::allowlist::BufferedOrigin::JoinWindow => *limits,
                         crate::sql::allowlist::BufferedOrigin::View => {
                             crate::result_limits::ResultLimits::default()
                         }
@@ -18361,7 +18366,8 @@ impl EngineCore {
                     crate::sql::allowlist::BufferedOrigin::MaterializedCte
                     | crate::sql::allowlist::BufferedOrigin::GroupedWindow
                     | crate::sql::allowlist::BufferedOrigin::FunctionScan
-                    | crate::sql::allowlist::BufferedOrigin::SelectSrf => limits,
+                    | crate::sql::allowlist::BufferedOrigin::SelectSrf
+                    | crate::sql::allowlist::BufferedOrigin::JoinWindow => limits,
                     crate::sql::allowlist::BufferedOrigin::View => {
                         crate::result_limits::ResultLimits::default()
                     }
