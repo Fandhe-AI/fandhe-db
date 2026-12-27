@@ -198,7 +198,7 @@ Rails の `pg_get_partkeydef` の呼び出し条件の出典（いずれも `htt
 | P4 | `version()`・`current_database()`・`current_setting(...)`・`set_config(...)` | SQLAlchemy・Prisma・Npgsql・Django・pgjdbc | #4528 で FROM の無い SELECT に実装済み（下の「P4 の実装（#4528）」）。`set_config('fandhe_db.tenant', ...)` は `42601` のまま。`current_database()` と `pg_database.datname`（段 4）は同じ値を返す。値は接続時に一度だけ確定してセッションに持ち、両方がそれを読む（値の決め方は #3562 の U7）。確定の処理は P4 で作り、段 4 はそれを再利用する。`current_setting` の契約は §5 の P 群の行 |
 | P5 | `SHOW` の一般の GUC（`standard_conforming_strings`・`transaction_read_only`・`default_transaction_read_only`）・`SET SESSION <GUC>`（`intervalstyle`・`client_min_messages`・`extra_float_digits`・`application_name`） | SQLAlchemy・Rails・libpq・pgjdbc・Npgsql | #4529 で実装済み（下の「P5・P8 の実装（#4529）」） |
 | P6 | `current_schemas(...)`・`current_schema()` を FROM のある文の中で使う（`nspname = ANY(current_schemas(false))`） | pgjdbc・Rails | #4530 で表を読む `SELECT` とその内側の読み取りに実装済み（下の「P6 の実装（#4530）」）。残りの形は #4530 |
-| P7 | `pg_advisory_lock`（ロックの名前空間は認証済みテナントとキーの組。同じテナントの別セッション間では競合し、別テナント間では同じキーでも競合しない）。テナントをまたいで直列化しないため、Prisma の `migrate deploy` の検証はテナント固有の SCHEMA に限る（§5 の I4 の (g)） | Prisma | 無い |
+| P7 | `pg_advisory_lock`（ロックの名前空間は認証済みテナントとキーの組。同じテナントの別セッション間では競合し、別テナント間では同じキーでも競合しない）。テナントをまたいで直列化しないため、Prisma の `migrate deploy` の検証はテナント固有の SCHEMA に限る（§5 の I4 の (g)） | Prisma | #4531 で FROM の無い SELECT の単独の呼び出しに実装済み（下の「P7 の実装（#4531）」） |
 | P8 | `pg_is_in_recovery()` | libpq・pgx・Npgsql（条件付き） | #4529 で FROM の無い SELECT に実装済み |
 | P9 | `generate_series`（FROM 句の集合返却関数）・`array_upper` | pgjdbc（`TypeInfoCache`） | `generate_series` は既存の実装の範囲を確かめる。`array_upper` は無い |
 | P10 | `unnest`（`WITH ORDINALITY` を含む）・`generate_subscripts`・`row_number() OVER`（棚卸しの各行が使う呼び出し形） | SQLAlchemy（reflection）・Django（introspection）・pgjdbc（メタデータ API） | engine に実装があるが、棚卸しの呼び出し形（カタログの配列列を引数にする等）で通るかは確かめていない。実 SQL で確かめ、不足分を足す。§5 では I5 の前提。確かめる時期は §5 の「P 群と段の前後関係」に従う（U9 の決定により I5 の前） |
@@ -441,6 +441,10 @@ COPY (SELECT id FROM n4530 WHERE ns = ANY (current_schemas(false)) ORDER BY id) 
 | `OPERATOR(pg_catalog.=) ANY (...)` | `OPERATOR()` が正規表現の演算子だけに対応している |
 
 上の表の受理しない形は、定義の文脈（ビュー・matview の本文など。本 Issue の範囲外として拒否を保つ）、カタログの relation との結合（#3346）、型名の差を除き、未対応として #4530 で扱う。
+
+#### P7 の実装（#4531）
+
+`pg_advisory_lock`・`pg_try_advisory_lock`・`pg_advisory_unlock`・`pg_advisory_unlock_all` を実装した。受理する形・上限・待ち・PostgreSQL 17 との差は [advisory-lock.md](advisory-lock.md)。`pg_locks` などの一覧は提供しない（#3346）。
 
 ## 4. 決定
 
