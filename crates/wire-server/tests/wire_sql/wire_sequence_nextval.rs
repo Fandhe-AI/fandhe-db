@@ -313,3 +313,157 @@ fn extended_select_from_table_describe_and_execute() {
     let (kind, _) = read_message(&mut stream);
     assert_eq!(kind, b'Z', "expected ReadyForQuery");
 }
+
+/// `ReadyForQuery` まで読み、`CopyData`・`DataRow` の本文と `ErrorResponse` の有無を集める。
+fn read_until_ready(stream: &mut TcpStream) -> (Vec<String>, Vec<String>, bool) {
+    let (mut copied, mut rows, mut failed) = (Vec::new(), Vec::new(), false);
+    loop {
+        let (kind, body) = read_message(stream);
+        match kind {
+            b'd' => copied.push(String::from_utf8_lossy(&body).into_owned()),
+            b'D' => rows.push(String::from_utf8_lossy(&body).into_owned()),
+            b'E' => failed = true,
+            b'Z' => return (copied, rows, failed),
+            _ => {}
+        }
+    }
+}
+
+/// `COPY (SELECT ...) TO STDOUT` の内側の採番（Issue #4587）: 簡易クエリ・拡張クエリ・複数文の途中と最後で
+/// `SELECT` と同じ値を消費し、直後の `currval` が同じ接続で読める。
+#[test]
+fn copy_to_numbers_rows_on_simple_and_extended_queries() {
+    let (core, _guard) = setup();
+    ddl(
+        &core,
+        "INSERT INTO t (id, n) VALUES (1, 10), (2, 20) USING OPERATION_ID 'wire-seq-copy-seed'",
+    );
+    let mut stream = connect(Arc::clone(&core));
+    let copy = "COPY (SELECT nextval('s'), n FROM t) TO STDOUT";
+
+    send_simple_query(&mut stream, copy);
+    let (copied, _, failed) = read_until_ready(&mut stream);
+    assert!(!failed);
+    assert_eq!(copied, vec!["1\t10\n", "2\t20\n"]);
+    send_simple_query(&mut stream, "SELECT currval('s')");
+    let (_, rows, _) = read_until_ready(&mut stream);
+    assert!(rows[0].ends_with('2'), "{rows:?}");
+
+    for sql in [
+        format!("{copy}; SELECT currval('s')"),
+        format!("SELECT currval('s'); {copy}"),
+    ] {
+        send_simple_query(&mut stream, &sql);
+        let (copied, _, failed) = read_until_ready(&mut stream);
+        assert!(!failed, "{sql}");
+        assert_eq!(copied.len(), 2, "{sql}");
+    }
+
+    send_length_prefixed_message(&mut stream, b'P', &parse_body("", copy, 0));
+    send_length_prefixed_message(&mut stream, b'B', &bind_body("", ""));
+    send_length_prefixed_message(&mut stream, b'E', &execute_body("", 0));
+    send_length_prefixed_message(&mut stream, b'S', b"");
+    let (copied, _, failed) = read_until_ready(&mut stream);
+    assert!(!failed);
+    assert_eq!(copied, vec!["7\t10\n", "8\t20\n"]);
+
+    send_simple_query(
+        &mut stream,
+        "COPY (SELECT nextval('s') AS v, n FROM t) TO STDOUT (FORMAT csv, HEADER)",
+    );
+    let (copied, _, failed) = read_until_ready(&mut stream);
+    assert!(!failed);
+    assert_eq!(copied, vec!["v,n\n", "9,10\n", "10,20\n"]);
+}
+
+/// バイナリ形式で出力できない型の列を含む採番つき `COPY TO`（Issue #4587）: 値を消費する前に拒否する。
+/// 出力できる型だけなら採番して返す。
+// intentional: docs/design/wire-copy-protocol.md
+#[test]
+fn copy_binary_rejects_unsupported_types_before_numbering() {
+    let (core, _guard) = setup();
+    ddl(&core, "CREATE TABLE d (d DATE)");
+    ddl(
+        &core,
+        "INSERT INTO d (d) VALUES ('2026-01-01') USING OPERATION_ID 'wire-seq-copy-date'",
+    );
+    let mut stream = connect(Arc::clone(&core));
+    let rejected = "COPY (SELECT nextval('s'), d FROM d) TO STDOUT (FORMAT binary)";
+
+    send_simple_query(&mut stream, rejected);
+    expect_error_response_with_sqlstate(&mut stream, "0A000");
+    read_ready_for_query(&mut stream);
+
+    send_length_prefixed_message(&mut stream, b'P', &parse_body("", rejected, 0));
+    send_length_prefixed_message(&mut stream, b'B', &bind_body("", ""));
+    send_length_prefixed_message(&mut stream, b'E', &execute_body("", 0));
+    send_length_prefixed_message(&mut stream, b'S', b"");
+    // エラーの前の応答（ParseComplete 等）を読み飛ばし、SQLSTATE を固定する。`CopyData` は出さない。
+    let error = loop {
+        let (kind, body) = read_message(&mut stream);
+        match kind {
+            b'E' => break body,
+            b'd' | b'Z' => panic!("unexpected message before the error"),
+            _ => {}
+        }
+    };
+    assert!(
+        error.split(|b| *b == 0).any(|f| f == b"C0A000"),
+        "{}",
+        String::from_utf8_lossy(&error)
+    );
+    read_ready_for_query(&mut stream);
+
+    send_simple_query(
+        &mut stream,
+        "COPY (SELECT nextval('s') FROM d) TO STDOUT (FORMAT binary)",
+    );
+    let (copied, _, failed) = read_until_ready(&mut stream);
+    assert!(!failed);
+    assert!(!copied.is_empty());
+    send_simple_query(&mut stream, "SELECT currval('s')");
+    let (_, rows, _) = read_until_ready(&mut stream);
+    assert!(rows[0].ends_with('1'), "{rows:?}");
+
+    // `current_schema()` を含む形も、拡張クエリのバイナリ出力で素の `SELECT` と同じく通る。
+    let sql = "COPY (SELECT current_schema(), nextval('s') FROM d \
+               WHERE current_schema() = 'public') TO STDOUT (FORMAT binary)";
+    send_length_prefixed_message(&mut stream, b'P', &parse_body("", sql, 0));
+    send_length_prefixed_message(&mut stream, b'B', &bind_body("", ""));
+    send_length_prefixed_message(&mut stream, b'E', &execute_body("", 0));
+    send_length_prefixed_message(&mut stream, b'S', b"");
+    let (copied, _, failed) = read_until_ready(&mut stream);
+    assert!(!failed);
+    assert!(!copied.is_empty());
+    send_simple_query(&mut stream, "SELECT currval('s')");
+    let (_, rows, _) = read_until_ready(&mut stream);
+    assert!(rows[0].ends_with('2'), "{rows:?}");
+}
+
+/// 拡張クエリの `EXPLAIN`（Issue #4587）: Describe と静的な実行は値を消費せず、`ANALYZE` は行数分を消費する。
+#[test]
+fn extended_explain_of_a_numbering_scan() {
+    let (core, _guard) = setup();
+    ddl(
+        &core,
+        "INSERT INTO t (id, n) VALUES (1, 10), (2, 20) USING OPERATION_ID 'wire-seq-explain-seed'",
+    );
+    let mut stream = connect(Arc::clone(&core));
+
+    for sql in [
+        "EXPLAIN SELECT nextval('s'), n FROM t",
+        "EXPLAIN ANALYZE SELECT nextval('s'), n FROM t",
+    ] {
+        send_length_prefixed_message(&mut stream, b'P', &parse_body("", sql, 0));
+        send_length_prefixed_message(&mut stream, b'D', b"S\0");
+        send_length_prefixed_message(&mut stream, b'B', &bind_body("", ""));
+        send_length_prefixed_message(&mut stream, b'E', &execute_body("", 0));
+        send_length_prefixed_message(&mut stream, b'S', b"");
+        let (_, rows, failed) = read_until_ready(&mut stream);
+        assert!(!failed, "{sql}");
+        assert!(!rows.is_empty(), "{sql}");
+    }
+    send_simple_query(&mut stream, "SELECT nextval('s')");
+    let (_, rows, _) = read_until_ready(&mut stream);
+    assert!(rows[0].ends_with('3'), "{rows:?}");
+}
