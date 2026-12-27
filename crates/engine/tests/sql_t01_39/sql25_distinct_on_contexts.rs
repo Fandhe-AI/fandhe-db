@@ -2665,6 +2665,7 @@ fn exec_ddl(core: &EngineCore, ctx: &PolicyContext, sql: &str) {
 
 /// JOIN の式キーにも列キーと同じ権限の判定が掛かり、ルーチン・連番・設定を
 /// 含むキーは副作用を残さず拒否する。
+// intentional: docs/design/select-distinct-on.md
 #[test]
 fn join_expression_keys_keep_column_privileges_and_have_no_side_effects() {
     use engine::sql::mode::SessionState;
@@ -2759,6 +2760,7 @@ fn join_expression_keys_keep_column_privileges_and_have_no_side_effects() {
 }
 
 /// 式キーの中の `true`／`false`／`NULL` はリテラルで、列参照にならない。
+// intentional: docs/design/select-distinct-on.md
 #[test]
 fn join_expression_keys_read_boolean_and_null_words_as_literals() {
     let (core, _g) = build("sql25-don-ctx-jlit", &ROWS, None);
@@ -2773,6 +2775,8 @@ fn join_expression_keys_read_boolean_and_null_words_as_literals() {
 }
 
 /// 受理しない形の式キーは、固定文言の `0A000` にする。
+// tracked: #4586
+// intentional: docs/design/select-distinct-on.md
 #[test]
 fn join_expression_keys_rejected_forms_use_a_fixed_message() {
     let (core, _g) = build("sql25-don-ctx-jrej", &ROWS, None);
@@ -2799,6 +2803,7 @@ fn join_expression_keys_rejected_forms_use_a_fixed_message() {
 }
 
 /// 式内参照を持たない列型の拒否は、合成列名ではなく利用者の列名を出す。
+// intentional: docs/design/select-distinct-on.md
 #[test]
 fn join_expression_key_errors_name_the_user_column() {
     let path = unique_db_path("sql25-don-ctx-jtypes");
