@@ -18922,9 +18922,14 @@ impl EngineCore {
         let row_bytes = columns
             .saturating_mul(std::mem::size_of::<crate::sql::exec::Cell>())
             .saturating_add(std::mem::size_of::<crate::sql::exec::ResultRow>());
+        // 件数の上限は、生成途中の中間行（`series_cells`）も同時に持つ前提で決める。
+        let peak_row_bytes = row_bytes
+            .saturating_add(std::mem::size_of::<Vec<crate::plpgsql::host::PlScalar>>())
+            .saturating_add(std::mem::size_of::<crate::plpgsql::host::PlScalar>())
+            .saturating_add(std::mem::size_of::<i64>());
         let cap = limits
             .max_result_rows()
-            .min(budget.remaining() / row_bytes.max(1));
+            .min(budget.remaining() / peak_row_bytes.max(1));
         let rows = crate::sql::function_scan::series_cells(session.udfs(), scan, wide, cap)?;
         budget.charge(rows.len().saturating_mul(row_bytes))?;
         let result = crate::sql::function_scan::result_from_rows(&plan, scan.ordinality, rows)?;

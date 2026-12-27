@@ -188,6 +188,11 @@ fn series_slot_is_checked_against_the_shared_budget_while_it_is_built() {
         "SELECT d.id FROM docs d JOIN (SELECT s.r, (ARRAY['{wide}'])[1] AS t, 100 / (100 - s.r) AS q \
          FROM generate_series(1, 100) AS s(r)) AS x ON d.id = x.r LIMIT 5"
     );
+    // 並べ替えキーも行ごとに計上する（全行のキーを作り切る前に拒否する）。
+    let ordered = format!(
+        "SELECT d.id FROM docs d JOIN (SELECT s.r FROM generate_series(1, 100) AS s(r) \
+         ORDER BY upper('{wide}'), abs(100 / (100 - s.r))) AS x ON d.id = x.r LIMIT 5"
+    );
     let filtered = "SELECT d.id FROM docs d JOIN (SELECT s.r FROM generate_series(1, 1000) \
          AS s(r) WHERE s.r < 0) AS x ON d.id = x.r LIMIT 5";
 
@@ -196,11 +201,27 @@ fn series_slot_is_checked_against_the_shared_budget_while_it_is_built() {
         run(&core, &projected).expect_err("row 100").wire_code(),
         "22012"
     );
+    assert_eq!(
+        run(&core, &ordered).expect_err("row 100 key").wire_code(),
+        "22012"
+    );
     assert!(run(&core, filtered).expect("fits").rows.is_empty());
+
+    // 1 行の中でも、セル化は後ろの式の評価より前に予算で拒否する。
+    let one_row = format!(
+        "SELECT d.id FROM docs d JOIN (SELECT s.r, (ARRAY['{wide}'])[1] AS t, 100 / (100 - s.r) AS q \
+         FROM generate_series(100, 100) AS s(r)) AS x ON d.id = x.r LIMIT 5"
+    );
+    core.cte_join_budget_cap_for_test = Some(BODY_LEN - 1);
+    assert_eq!(run(&core, &one_row).expect_err("cell").wire_code(), "54000");
 
     core.cte_join_budget_cap_for_test = Some(30_000);
     assert_eq!(
         run(&core, &projected).expect_err("output").wire_code(),
+        "54000"
+    );
+    assert_eq!(
+        run(&core, &ordered).expect_err("sort keys").wire_code(),
         "54000"
     );
     assert_eq!(

@@ -1202,9 +1202,13 @@ fn apply_rows(
     max_bytes: Option<usize>,
 ) -> Result<QueryResult, SqlSurfaceError> {
     let mut rows = result.rows;
+    // `max_bytes` がある経路の計上量。各領域は確保する前に加える。
     let mut out_bytes = 0usize;
     if plan.scan.has_where {
         let mut scratch: Vec<StackValue> = Vec::new();
+        // 絞り込み後の行の置き場（元の行列と同時に持つ）を確保の前に検査する。
+        let kept_bytes = rows.len().saturating_mul(std::mem::size_of::<ResultRow>());
+        check_within(out_bytes, kept_bytes, max_bytes)?;
         let mut kept = Vec::with_capacity(rows.len());
         for row in rows {
             // Issue #1952: 協調的中断の確認点（外側 WHERE の行ごと。commit 前の読み取り経路）。
@@ -1229,6 +1233,11 @@ fn apply_rows(
     let windows = plan.scan.bound.windows();
     let body_len = plan.scan.types.len();
     if !windows.is_empty() {
+        let window_bytes = rows
+            .len()
+            .saturating_mul(windows.len())
+            .saturating_mul(std::mem::size_of::<Cell>());
+        charge_within(&mut out_bytes, window_bytes, max_bytes)?;
         let mut evaluator = CellWindowEvaluator::new(windows, &plan.scan.types)?;
         for row in &rows {
             // Issue #1952: 協調的中断の確認点（ウィンドウ母集合への取り込みの行ごと）。
@@ -1237,22 +1246,39 @@ fn apply_rows(
                 evaluator.push_row(scanned)
             })?;
         }
-        let values = evaluator.finish()?;
-        for (r, row) in rows.iter_mut().enumerate() {
+        let mut values: Vec<_> = evaluator
+            .finish()?
+            .into_iter()
+            .map(Vec::into_iter)
+            .collect();
+        for row in rows.iter_mut() {
             // Issue #1952: 協調的中断の確認点（ウィンドウ値の付与の行ごと）。
             crate::interrupt::check()?;
-            for item_values in &values {
-                row.cells
-                    .push(item_values.get(r).cloned().ok_or_else(internal_error)?);
+            // 値は複製せず移し、行が保持する本文ぶんを計上する。
+            for item_values in &mut values {
+                let cell = item_values.next().ok_or_else(internal_error)?;
+                if max_bytes.is_some() {
+                    let payload = super::join::cell_payload_bytes(&cell);
+                    charge_within(&mut out_bytes, payload, max_bytes)?;
+                }
+                row.cells.push(cell);
             }
         }
     }
     match &plan.order {
-        RowOrder::Keys => rows = sort_rows_by_keys(rows, &plan.scan, plan.distinct_on)?,
+        // ソートキーは並べ替えの間だけ保持するため、残量の検査だけに使い累計へは残さない。
+        RowOrder::Keys => {
+            rows = sort_rows_by_keys(rows, &plan.scan, plan.distinct_on, out_bytes, max_bytes)?
+        }
         // `DISTINCT ON` の実効キーは必ず `Keys` へ入る。崩れていれば重複排除を落とさず失敗する。
         _ if plan.distinct_on.is_some() => return Err(internal_error()),
         RowOrder::None => {}
-        RowOrder::Columns(order) => rows = sort_rows(rows, order)?,
+        RowOrder::Columns(order) => {
+            let work =
+                super::cell_sort::sort_alloc_bytes(rows.len(), order.len()).unwrap_or(usize::MAX);
+            check_within(out_bytes, work, max_bytes)?;
+            rows = sort_rows(rows, order)?
+        }
     }
     let mut out_rows = Vec::new();
     let mut expr_bytes = 0usize;
@@ -1260,17 +1286,37 @@ fn apply_rows(
     for row in rows.into_iter().skip(plan.offset).take(plan.limit) {
         // Issue #1952: 協調的中断の確認点（外側射影の行ごと）。
         crate::interrupt::check()?;
-        let mut expr_cells: Vec<Cell> = Vec::with_capacity(plan.exprs.len());
+        if max_bytes.is_some() {
+            let fixed = plan
+                .out
+                .len()
+                .saturating_mul(std::mem::size_of::<Cell>())
+                .saturating_add(std::mem::size_of::<ResultRow>());
+            charge_within(&mut out_bytes, fixed, max_bytes)?;
+        }
+        let mut expr_cells: Vec<Option<Cell>> = Vec::with_capacity(plan.exprs.len());
         if !plan.exprs.is_empty() {
             with_scanned(&plan.scan.types, &plan.scan.referenced, &row, |scanned| {
                 for e in &plan.exprs {
                     let value = e.program.eval(0, &[], scanned, &mut expr_scratch)?;
-                    expr_cells.push(crate::sql::scan::computed_value_to_cell(
+                    // セル化の上限は、式結果の累計上限と共有予算の残量の小さい方。
+                    let arena_left = crate::arena::MAX_ARENA_TOTAL_BYTES.saturating_sub(expr_bytes);
+                    let cap = max_bytes.map_or(arena_left, |max| {
+                        arena_left.min(max.saturating_sub(out_bytes))
+                    });
+                    let mut used = 0usize;
+                    let cell = crate::sql::scan::computed_value_to_cell(
                         value,
                         e.result_ty.as_ref(),
-                        &mut expr_bytes,
-                        crate::arena::MAX_ARENA_TOTAL_BYTES,
-                    )?);
+                        &mut used,
+                        cap,
+                    )?;
+                    expr_bytes = expr_bytes.saturating_add(used);
+                    if max_bytes.is_some() {
+                        let payload = super::join::cell_payload_bytes(&cell);
+                        charge_within(&mut out_bytes, payload, max_bytes)?;
+                    }
+                    expr_cells.push(Some(cell));
                 }
                 Ok(())
             })?;
@@ -1280,29 +1326,19 @@ fn apply_rows(
             let index = match col {
                 OutCol::Plain(i) => *i,
                 OutCol::Window(k) => body_len.checked_add(*k).ok_or_else(internal_error)?,
+                // 式の結果は出力列ごとに 1 つなので、複製せず移す。
                 OutCol::Expr(k) => {
-                    cells.push(expr_cells.get(*k).cloned().ok_or_else(internal_error)?);
+                    let cell = expr_cells.get_mut(*k).and_then(Option::take);
+                    cells.push(cell.ok_or_else(internal_error)?);
                     continue;
                 }
             };
-            cells.push(row.cells.get(index).cloned().ok_or_else(internal_error)?);
-        }
-        if let Some(max) = max_bytes {
-            let fixed = plan
-                .out
-                .len()
-                .saturating_mul(std::mem::size_of::<Cell>())
-                .saturating_add(std::mem::size_of::<ResultRow>());
-            out_bytes = cells
-                .iter()
-                .fold(out_bytes.saturating_add(fixed), |total, cell| {
-                    total.saturating_add(super::join::cell_payload_bytes(cell))
-                });
-            if out_bytes > max {
-                return Err(SqlSurfaceError::payload_too_large(
-                    "JOIN exceeds the shared result byte budget",
-                ));
+            let cell = row.cells.get(index).ok_or_else(internal_error)?;
+            if max_bytes.is_some() {
+                let payload = super::join::cell_payload_bytes(cell);
+                charge_within(&mut out_bytes, payload, max_bytes)?;
             }
+            cells.push(cell.clone());
         }
         out_rows.push(ResultRow {
             id: row.id,
@@ -1314,6 +1350,23 @@ fn apply_rows(
         columns: columns.to_vec(),
         rows: out_rows,
     })
+}
+
+/// `used` に `add` を加え、`max` を超えるなら `54000`（`max` が無ければ検査しない）。
+fn charge_within(used: &mut usize, add: usize, max: Option<usize>) -> Result<(), SqlSurfaceError> {
+    *used = used.saturating_add(add);
+    if max.is_some_and(|max| *used > max) {
+        return Err(SqlSurfaceError::payload_too_large(
+            "JOIN exceeds the shared result byte budget",
+        ));
+    }
+    Ok(())
+}
+
+/// 一時領域 `add` が `used` と合わせて `max` に収まるかだけを調べる（累計には残さない）。
+fn check_within(used: usize, add: usize, max: Option<usize>) -> Result<(), SqlSurfaceError> {
+    let mut peak = used;
+    charge_within(&mut peak, add, max)
 }
 
 /// 集計形の実行。`WHERE` を通過した行を [`super::group_by::GroupedRowAccumulator`] へ流す。
@@ -1357,8 +1410,19 @@ fn sort_rows_by_keys(
     rows: Vec<ResultRow>,
     scan: &ScanPlan,
     distinct_prefix: Option<usize>,
+    mut held_bytes: usize,
+    max_bytes: Option<usize>,
 ) -> Result<Vec<ResultRow>, SqlSurfaceError> {
     let spec: &[BoundOrderKey] = &scan.bound.order_by;
+    // 行ごとのキー列・整列用の添字（作業領域込み）・並べ替え用の 2 つの行配列の固定分。
+    let fixed = spec
+        .len()
+        .saturating_mul(std::mem::size_of::<Option<OrderValue>>())
+        .saturating_add(std::mem::size_of::<Vec<Option<OrderValue>>>())
+        .saturating_add(std::mem::size_of::<usize>().saturating_mul(2))
+        .saturating_add(std::mem::size_of::<Option<ResultRow>>())
+        .saturating_add(std::mem::size_of::<ResultRow>());
+    charge_within(&mut held_bytes, fixed.saturating_mul(rows.len()), max_bytes)?;
     let mut scratch: Vec<StackValue> = Vec::new();
     let mut keys: Vec<Vec<Option<OrderValue>>> = Vec::with_capacity(rows.len());
     for row in &rows {
@@ -1372,6 +1436,12 @@ fn sort_rows_by_keys(
                         let (_, program) =
                             scan.bound.order_exprs.get(i).ok_or_else(internal_error)?;
                         let value = program.eval(0, &[], scanned, &mut scratch)?;
+                        // 可変長のキーは、キーへ複製する前に計上する。
+                        if let ExprValue::Text(t) | ExprValue::Json(t) | ExprValue::JsonText(t) =
+                            &value
+                        {
+                            charge_within(&mut held_bytes, t.len(), max_bytes)?;
+                        }
                         out.push(expr_value_to_order_value(&value, key.kind, key.collation)?);
                     }
                     BoundOrderTarget::Column(_) => {
