@@ -561,3 +561,10 @@ Issue #1773 の実装に対し、失敗要因と COPY の位置の組み合わ�
   （CopyInResponse を送らない。受け皿は #3533）。同じ Tx で作った表への COPY も、Parse・Bind は重ね見で通る（#3551）が Execute の入口が同じく `0A000`。
 - 暗黙 Tx の COPY は DDL と 1 つの原子的な単位になる。COPY の失敗で、同じメッセージで作った表ごと消える。
 - 詳細は [explicit-transaction.md](explicit-transaction.md) の「#3550 の実装記録」。
+
+## Issue #4587: COPY TO の内側の採番（SQL-80・WIRE-20 のポインタ）
+
+`COPY (SELECT ...) TO STDOUT` の内側の採番は `SELECT` と同じ数を消費し、自動コミットでは文単位の暗黙 Tx で commit する。詳細は [sequence-namespace-and-ledger.md](sequence-namespace-and-ledger.md)「Issue #4587 実装記録」。
+
+- 関数の EXECUTE 権限は `SELECT` と同じく `COPY` の区間で検査する（DDL を積んだ Tx は同じ write txn から引く）。権限が無ければ採番の前に `42501`。
+- `FORMAT binary` で出力できない型の列は、採番の前に `0A000`。型の判定は出力側（wire-server）が `SessionState::set_copy_binary_support` で engine へ渡し、判定が無い呼び出しも `0A000`（fail-closed）。

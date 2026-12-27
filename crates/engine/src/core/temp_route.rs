@@ -2368,6 +2368,10 @@ impl EngineCore {
     ) -> Result<crate::sql::SqlOutcome, SqlSurfaceError> {
         let store = self.temp_store_for(ctx, session, routed)?;
         let core = store.core()?;
+        // 一時表の採番つき走査の `EXPLAIN` は未対応（一時コアには SEQUENCE が無い）。
+        if Self::explained_sequence_scan(session, routed.inner()).is_some() {
+            return Err(crate::sql::sequence_scan::unsupported());
+        }
         let inner = routed.inner();
         match inner {
             ParsedSql::CreateIndex(stmt) => {
@@ -2460,6 +2464,10 @@ impl EngineCore {
         txn: &mut SessionTransaction<'e>,
         routed: &SessionRoutedSql,
     ) -> Result<crate::sql::SqlOutcome, SqlSurfaceError> {
+        // 一時表の採番つき走査の `EXPLAIN` は未対応（一時コアには SEQUENCE が無い）。
+        if Self::explained_sequence_scan(session, routed.inner()).is_some() {
+            return Err(crate::sql::sequence_scan::unsupported());
+        }
         let inner = routed.inner();
         if matches!(inner, ParsedSql::CreateIndex(_) | ParsedSql::DropIndex(_)) {
             // 永続側の DDL と同じく、明示トランザクション内の DDL は対象外。

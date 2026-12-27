@@ -219,6 +219,12 @@ impl EngineCore {
                 constant_result_leaf().map_err(|e| e.into_surface_error())?
             }
             InsertSelectExplainInner::Target(t) => {
+                // `INSERT ... SELECT` の内側の採番は未対応（静的な `EXPLAIN` の経路へ通さない）。
+                if let crate::sql::allowlist::ExplainTarget::Scan(scan) = &**t {
+                    if crate::sql::sequence_scan::scan_calls_sequence(scan, session.udfs()) {
+                        return Err(crate::sql::sequence_scan::unsupported());
+                    }
+                }
                 // 暗黙 `LIMIT` を付けた内側は、`bind_insert_select` と同じ付与値を上限にして計画を作る。
                 let _limits_scope = insert
                     .implicit_limit
