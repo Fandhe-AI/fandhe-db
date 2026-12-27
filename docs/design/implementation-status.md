@@ -4770,4 +4770,3 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: `sql_t40_up/sql4532_array_upper_series.rs`・`sql_named/sql_array_fn.rs`。PG17 照合:
   `scripts/pg17_compare/array_upper_series/`。
 - 記録先: `system-catalog-tenant-boundary.md`「P9 の実装（#4532）」。
-

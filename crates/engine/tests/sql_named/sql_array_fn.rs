@@ -192,6 +192,7 @@ fn array_upper_follows_pg_values() {
     ));
 }
 
+// intentional: docs/design/system-catalog-tenant-boundary.md
 #[test]
 fn array_upper_errors_follow_array_length() {
     let (path, _g) = setup("afn-upper-err");

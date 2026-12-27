@@ -425,4 +425,3 @@ CTE 本文の集計・`GROUP BY`・`SELECT DISTINCT`・ウィンドウ関数を�
   同じ文）にして具体化する。単独は具体化経路、JOIN の入力は slot（`CteSlotSource::Series`）で評価する。
 - 本文の射影・`WHERE`・`ORDER BY`・`LIMIT`・`WITH ORDINALITY`・集計は、最上位の FROM の関数呼び出しと同じ範囲。
   他の関数・JOIN を本文に持つ形の応答は変わらない。
-
