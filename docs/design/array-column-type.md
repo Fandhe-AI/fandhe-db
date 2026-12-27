@@ -311,7 +311,7 @@ SQL の INSERT／UPDATE／UPSERT／COPY、NoSQL の insert／update／filter `eq
 ## Issue #1604 追記: 配列関数
 
 TABLE-35 の配列関数 8 種（`array_length`・`cardinality`・`array_append`・`array_prepend`・`array_cat`・
-`array_position`・`array_remove`・`array_to_string`）を追加した。
+`array_position`・`array_remove`・`array_to_string`）を追加した。#4532 で `array_upper` を足して 9 種。
 
 - **構成**: 新モジュール `sql::array_fn` が束縛（`bind_call` から委譲）と評価（`eval_with_scalars`
   から委譲）を持つ。`BoundExpr::ArrayFn` を追加した（`pub enum` のため破壊的変更）。`Expr` は

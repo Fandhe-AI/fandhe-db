@@ -1025,6 +1025,8 @@ fn series_body(
     if !crate::sql::function_scan::is_series_name(&parts.name) {
         return Ok(None);
     }
+    // 呼び出しの形かを区別せず名前で拒否する（fail-closed。別名・列参照も対象。
+    // docs/design/system-catalog-tenant-boundary.md「P9 の実装（#4532）」）。
     let uses_schema_fn = body.iter().any(|t| {
         matches!(t, Token::Ident(n) if n.eq_ignore_ascii_case("current_schema")
             || n.eq_ignore_ascii_case("current_schemas"))
