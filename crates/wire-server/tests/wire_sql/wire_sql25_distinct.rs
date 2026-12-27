@@ -561,9 +561,63 @@ fn distinct_on_with_main_over_simple_and_extended() {
     send_simple_query(&mut stream, sql);
     expect_error_response_with_sqlstate(&mut stream, "42P10");
     assert_eq!(read_ready_for_query_status(&mut stream), b'I', "{sql}");
+
+    // 投影・`WHERE` の未知列は、先頭一致の不一致より先に 42703（簡易・拡張とも）。
+    for sql in [
+        "WITH c AS (SELECT lang, id FROM docs) SELECT DISTINCT ON (lang) nope FROM c ORDER BY id",
+        "WITH c AS (SELECT lang, id FROM docs) SELECT DISTINCT ON (lang) lang FROM c WHERE nope = 1 ORDER BY id",
+    ] {
+        send_simple_query(&mut stream, sql);
+        expect_error_response_with_sqlstate(&mut stream, "42703");
+        assert_eq!(read_ready_for_query_status(&mut stream), b'I', "{sql}");
+
+        send_length_prefixed_message(&mut stream, b'P', &parse_body("", sql, 0));
+        send_length_prefixed_message(&mut stream, b'S', &[]);
+        expect_error_response_with_sqlstate(&mut stream, "42703");
+        assert_eq!(read_ready_for_query_status(&mut stream), b'I', "{sql}");
+    }
+
+    // パラメータを含む文は、列が揃っていれば先頭一致の不一致（42P10）のまま。`WITH` と
+    // 派生表はパラメータ自体を受理しない。
+    for (sql, code) in [
+        (
+            "SELECT DISTINCT ON (lang) lang FROM docs WHERE lang = $1 ORDER BY id",
+            "42P10",
+        ),
+        (
+            "WITH c AS (SELECT lang, id FROM docs) SELECT DISTINCT ON (lang) lang FROM c \
+             WHERE lang = $1 ORDER BY id",
+            "42601",
+        ),
+        (
+            "SELECT DISTINCT ON (lang) lang FROM (SELECT lang, id FROM docs) s WHERE lang = $1 \
+             ORDER BY id",
+            "42601",
+        ),
+    ] {
+        send_length_prefixed_message(&mut stream, b'P', &parse_body("", sql, 0));
+        send_length_prefixed_message(&mut stream, b'D', b"S\0");
+        send_length_prefixed_message(&mut stream, b'S', &[]);
+        expect_error_response_with_sqlstate(&mut stream, code);
+        assert_eq!(read_ready_for_query_status(&mut stream), b'I', "{sql}");
+    }
 }
 
-/// 簡易クエリと拡張クエリの両方で、期待する行（テキスト表現）を同じ順で返すことを確かめる。
+/// `RowDescription` 本文の列名（列ごとに名前＋18 バイトの属性）。
+fn row_description_names(body: &[u8]) -> Vec<String> {
+    let count = usize::from(u16::from_be_bytes([body[0], body[1]]));
+    let mut rest = &body[2..];
+    (0..count)
+        .map(|_| {
+            let end = rest.iter().position(|&b| b == 0).expect("column name");
+            let name = String::from_utf8(rest[..end].to_vec()).expect("utf-8 name");
+            rest = &rest[end + 19..];
+            name
+        })
+        .collect()
+}
+
+/// 簡易クエリと拡張クエリ（Describe を含む）の両方で、期待する行（テキスト表現）を同じ順で返すことを確かめる。
 fn assert_rows_over_both(stream: &mut std::net::TcpStream, sql: &str, want: &[&[&str]]) {
     send_simple_query(stream, sql);
     let columns = read_row_description(stream);
@@ -579,6 +633,7 @@ fn assert_rows_over_both(stream: &mut std::net::TcpStream, sql: &str, want: &[&[
     assert_eq!(read_ready_for_query_status(stream), b'I', "{sql}");
 
     send_length_prefixed_message(stream, b'P', &parse_body("", sql, 0));
+    send_length_prefixed_message(stream, b'D', b"S\0");
     send_length_prefixed_message(stream, b'B', &bind_body("", ""));
     send_length_prefixed_message(stream, b'E', &execute_body("", 0));
     send_length_prefixed_message(stream, b'S', &[]);
@@ -586,6 +641,9 @@ fn assert_rows_over_both(stream: &mut std::net::TcpStream, sql: &str, want: &[&[
     loop {
         let (kind, body) = read_message(stream);
         assert_ne!(kind, b'E', "{sql}");
+        if kind == b'T' {
+            assert_eq!(row_description_names(&body), columns, "{sql}");
+        }
         if kind == b'D' {
             bodies.push(body.clone());
         }
@@ -642,4 +700,95 @@ fn distinct_on_lateral_chain_and_group_by_over_simple_and_extended() {
         "SELECT DISTINCT ON (lang) lang, count(*) FROM docs GROUP BY lang",
         &[&["en", "1"], &["ja", "2"], &["xx", "1"]],
     );
+}
+
+/// Issue #4586: 派生表・CTE 本文・集合演算の枝・JOIN の `GROUP BY` 併用と、FROM なしの式キー。
+/// 先頭不一致と未知列が同時にある `WITH` 主クエリは 42703。
+#[test]
+fn distinct_on_grouped_contexts_and_from_less_over_simple_and_extended() {
+    let (core, _guard) = new_core_aggregate_docs();
+    let (mut stream, _users_path) = spawn_with_alice(core);
+    let groups: &[&[&str]] = &[&["en", "1"], &["ja", "2"], &["xx", "1"]];
+
+    for sql in [
+        "SELECT lang, n FROM (SELECT DISTINCT ON (lang) lang, count(*) AS n FROM docs \
+         GROUP BY lang) t ORDER BY lang",
+        "WITH c AS (SELECT DISTINCT ON (lang) lang, count(*) AS n FROM docs GROUP BY lang) \
+         SELECT lang, n FROM c ORDER BY lang",
+        "SELECT DISTINCT ON (lang) lang, count(*) FROM docs GROUP BY lang \
+         UNION ALL SELECT lang, count(*) FROM docs WHERE id = 999 GROUP BY lang ORDER BY 1",
+        "SELECT DISTINCT ON (a.lang) a.lang, count(*) FROM docs a JOIN docs b ON a.id = b.id \
+         GROUP BY a.lang ORDER BY a.lang",
+    ] {
+        assert_rows_over_both(&mut stream, sql, groups);
+    }
+    assert_rows_over_both(
+        &mut stream,
+        "SELECT DISTINCT ON (1 + 1) 1 AS x ORDER BY 1 + 1",
+        &[&["1"]],
+    );
+
+    let sql =
+        "WITH c AS (SELECT lang, id FROM docs) SELECT DISTINCT ON (nope) lang FROM c ORDER BY id";
+    send_simple_query(&mut stream, sql);
+    expect_error_response_with_sqlstate(&mut stream, "42703");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'I', "{sql}");
+}
+
+/// Issue #4586: FROM なしの隠しキーは列に現れず、拒否は Describe でも同じ SQLSTATE。
+// 式キーを持つ `set_config` の拒否は未対応の形、ほかは固定の拒否。
+// tracked: #4586
+// intentional: docs/design/select-distinct-on.md
+#[test]
+fn distinct_on_describe_hides_keys_and_rejects_like_execute() {
+    let (core, _guard) = new_core_aggregate_docs();
+    let (mut stream, _users_path) = spawn_with_alice(core);
+    for sql in [
+        "SELECT DISTINCT ON (1 + 1) 1 AS x ORDER BY 1 + 1",
+        "SELECT DISTINCT ON (count(*) + 1) 1 AS x ORDER BY count(*) + 1",
+        "SELECT DISTINCT ON (current_schema) 1",
+    ] {
+        assert_rows_over_both(&mut stream, sql, &[&["1"]]);
+    }
+    // FROM なしの表を読まない集計は 1 行を数える。
+    assert_rows_over_both(
+        &mut stream,
+        "SELECT DISTINCT ON (1) count(*) ORDER BY count",
+        &[&["1"]],
+    );
+    assert_rows_over_both(
+        &mut stream,
+        "SELECT DISTINCT ON (1) current_schema ORDER BY current_schema",
+        &[&["public"]],
+    );
+    for (sql, code) in [
+        (
+            "SELECT DISTINCT ON (b.lang) a.lang, count(*) FROM docs a JOIN docs b ON a.id = b.id \
+             GROUP BY a.lang",
+            "42803",
+        ),
+        ("SELECT DISTINCT ON (1 + $1) 1", "42601"),
+        ("SELECT DISTINCT ON (1) 1 ORDER BY 1, $1", "42601"),
+        (
+            "SELECT DISTINCT ON (1 + 1) set_config('application_name', 'x', false)",
+            "0A000",
+        ),
+    ] {
+        send_length_prefixed_message(&mut stream, b'P', &parse_body("", sql, 0));
+        send_length_prefixed_message(&mut stream, b'D', b"S\0");
+        send_length_prefixed_message(&mut stream, b'S', &[]);
+        let mut error = None;
+        loop {
+            let (kind, body) = read_message(&mut stream);
+            if kind == b'E' {
+                error = Some(String::from_utf8_lossy(&body).into_owned());
+            }
+            if kind == b'Z' {
+                break;
+            }
+        }
+        let error = error.unwrap_or_else(|| panic!("{sql}: expected an error"));
+        assert!(!error.contains("CXX000"), "{sql}: {error}");
+        assert!(error.contains(&format!("C{code}")), "{sql}: {error}");
+    }
 }

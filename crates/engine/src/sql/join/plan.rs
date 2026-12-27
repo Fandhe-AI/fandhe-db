@@ -229,12 +229,13 @@ pub(super) enum AggOut {
     Item(usize),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) enum AggOrderTarget {
     Key(usize),
     Item(usize),
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct AggOrder {
     pub(super) target: AggOrderTarget,
     pub(super) descending: bool,
@@ -249,6 +250,8 @@ pub(super) struct AggPlan {
     /// `HAVING`: `(items の添字, 演算子, リテラル)`。
     pub(super) having: Vec<(usize, BinOp, f64)>,
     pub(super) order: Vec<AggOrder>,
+    /// `DISTINCT ON` のグループ前置長（`order` の先頭 `k` キーが ON 集合）。
+    pub(super) distinct_prefix: Option<usize>,
 }
 
 /// 束縛済みの JOIN 実行計画。[`crate::sql::join::execute_with_limits`]・
@@ -1639,6 +1642,190 @@ fn bind_plain_order_key(
     plain_order_for(&c, fallbacks, key.descending, key.nulls)
 }
 
+/// 集計形の `ORDER BY`／`DISTINCT ON` キーが照合する名前空間。
+struct AggNames<'a> {
+    out: &'a [AggOut],
+    key_cols: &'a [Col],
+    key_aliases: &'a [(usize, String)],
+    item_names: &'a [String],
+    /// `DISTINCT ON` を持つ文は、キーでない列の参照を PostgreSQL と同じ `42803` にする。
+    distinct_on: bool,
+}
+
+impl AggNames<'_> {
+    /// 非修飾名がキーの名前空間（`GROUP BY` 列名・キーの出力名）に一致するか。
+    fn key_name_hit(&self, name: &str) -> bool {
+        self.key_cols.iter().any(|k| k.name == name)
+            || self.key_aliases.iter().any(|(_, a)| a == name)
+    }
+}
+
+/// キー 1 つを GROUP BY キー（修飾／非修飾／別名／序数）か集計項目へ解決する。
+fn bind_aggregate_order_key(
+    names: &AggNames<'_>,
+    b: &mut Binder<'_, '_>,
+    key: &JoinOrderKey,
+) -> Result<AggOrder, SqlSurfaceError> {
+    // SQL-56 (2)・Issue #1792: 序数は SELECT リスト（`out`）の位置。範囲外は `42P10`。
+    if let Some(position) = key.ordinal {
+        let out_index = usize::try_from(position)
+            .ok()
+            .filter(|p| *p >= 1 && *p <= names.out.len())
+            .map(|p| p - 1)
+            .ok_or(SqlSurfaceError::OrderByPositionNotInSelectList { position })?;
+        let target = match names.out.get(out_index) {
+            Some(AggOut::Key(k)) => AggOrderTarget::Key(*k),
+            Some(AggOut::Item(i)) => AggOrderTarget::Item(*i),
+            None => {
+                return Err(SqlSurfaceError::Internal {
+                    detail: "JOIN ORDER BY position out of range".to_string(),
+                })
+            }
+        };
+        return Ok(AggOrder {
+            target,
+            descending: key.descending,
+            nulls: key
+                .nulls
+                .unwrap_or_else(|| NullPlacement::pg_default(key.descending)),
+        });
+    }
+    let target = &key.target;
+    // 非修飾名は、非集計 JOIN 経路と同じく SELECT の出力名（キー別名・集計項目名）を
+    // 実在列より優先する。一致が無い場合と修飾名は列参照として解決し、束縛エラー
+    // （未知の修飾子 42P01・曖昧な列 42702 等）は握りつぶさず伝播する。
+    let alias_keys: Vec<usize> = if target.qualifier().is_none() {
+        let mut v: Vec<usize> = Vec::new();
+        for (k, a) in names.key_aliases {
+            if a == target.name() && !v.contains(k) {
+                v.push(*k);
+            }
+        }
+        v
+    } else {
+        Vec::new()
+    };
+    // 同名の集計項目が複数あるときは、先頭一致で解決せず曖昧として拒否する。
+    let item_hits: Vec<usize> = if target.qualifier().is_none() {
+        names
+            .item_names
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| *n == target.name())
+            .map(|(i, _)| i)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let item_match: Option<usize> = match item_hits.as_slice() {
+        [] => None,
+        [i] => Some(*i),
+        _ => return Err(SqlSurfaceError::ambiguous_column(target.name())),
+    };
+    let ambiguous = || SqlSurfaceError::ambiguous_column(target.name());
+    // キーの元の列名（別名の有無を問わない）と集計項目名の衝突も曖昧（HAVING と同じ範囲）。
+    if target.qualifier().is_none() && item_match.is_some() && names.key_name_hit(target.name()) {
+        return Err(ambiguous());
+    }
+    let resolved = if alias_keys.is_empty() && item_match.is_none() {
+        let r = b.scope.resolve(target)?;
+        let name = slot_name(
+            r.slot(),
+            b.schemas
+                .get(r.relation())
+                .copied()
+                .ok_or_else(|| SqlSurfaceError::Internal {
+                    detail: "JOIN relation index out of range".to_string(),
+                })?,
+        )?;
+        match names
+            .key_cols
+            .iter()
+            .position(|k| k.rel == r.relation() && k.name == name)
+        {
+            Some(k) => AggOrderTarget::Key(k),
+            None if names.distinct_on => {
+                return Err(SqlSurfaceError::GroupingError {
+                    detail: "column must appear in the GROUP BY clause or be used in an aggregate function",
+                });
+            }
+            None => {
+                return Err(SqlSurfaceError::invalid_input(format!(
+                    "ORDER BY target {:?} is not a GROUP BY column or aggregate item",
+                    target.name()
+                )))
+            }
+        }
+    } else {
+        match (alias_keys.as_slice(), item_match) {
+            ([_, _, ..], _) | ([_], Some(_)) => return Err(ambiguous()),
+            ([k], None) => AggOrderTarget::Key(*k),
+            (_, Some(i)) => AggOrderTarget::Item(i),
+            ([], None) => return Err(ambiguous()),
+        }
+    };
+    Ok(AggOrder {
+        target: resolved,
+        descending: key.descending,
+        nulls: key
+            .nulls
+            .unwrap_or_else(|| NullPlacement::pg_default(key.descending)),
+    })
+}
+
+/// `DISTINCT ON` の先頭一致を検査し、実効のソートキー列とグループ前置長を返す。
+/// 同じ集計（関数・入力・DISTINCT・FILTER・relation）は出力名が違っても同じキーにする。
+fn apply_aggregate_distinct_on(
+    order: &[AggOrder],
+    on: &[AggOrder],
+    items: &[AggItemPlan],
+) -> Result<(Vec<AggOrder>, usize), SqlSurfaceError> {
+    let identity = |k: &AggOrder| match k.target {
+        AggOrderTarget::Key(k) => AggOrderTarget::Key(k),
+        AggOrderTarget::Item(i) => AggOrderTarget::Item(
+            items
+                .get(i)
+                .and_then(|it| {
+                    items.iter().position(|o| {
+                        o.rel == it.rel
+                            && o.item.func == it.item.func
+                            && o.item.input == it.item.input
+                            && o.item.distinct == it.item.distinct
+                            && o.item.filter == it.item.filter
+                    })
+                })
+                .unwrap_or(i),
+        ),
+    };
+    let on_ids: Vec<AggOrderTarget> = on.iter().map(identity).collect();
+    let sort_ids: Vec<AggOrderTarget> = order.iter().map(identity).collect();
+    crate::sql::distinct::check_prefix_keys(&on_ids, &sort_ids)?;
+    let (plan, prefix_len) = crate::sql::distinct::effective_order_plan(&on_ids, &sort_ids);
+    if plan.len() > crate::sql::allowlist::MAX_SCALAR_ORDER_KEYS {
+        return Err(SqlSurfaceError::payload_too_large(
+            "too many DISTINCT ON and ORDER BY expressions",
+        ));
+    }
+    let internal = || SqlSurfaceError::Internal {
+        detail: "JOIN DISTINCT ON key plan out of range".to_string(),
+    };
+    let effective = plan
+        .iter()
+        .map(|k| {
+            match k {
+                crate::sql::distinct::EffectiveKey::Sort(i) => order.get(*i),
+                crate::sql::distinct::EffectiveKey::On(j) => on.get(*j),
+            }
+            .copied()
+            .ok_or_else(internal)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if prefix_len == 0 || prefix_len > effective.len() {
+        return Err(internal());
+    }
+    Ok((effective, prefix_len))
+}
+
 fn build_aggregate_shape(
     validated: &ValidatedJoin,
     agg: &JoinAggregate,
@@ -1807,108 +1994,50 @@ fn build_aggregate_shape(
         having.push((idx, h.op, h.literal));
     }
 
-    // ORDER BY: GROUP BY キー（修飾／非修飾／別名）か集計項目名。
+    // ORDER BY と `DISTINCT ON` のキーは同じ解決器を通す。
+    let names = AggNames {
+        out: &out,
+        key_cols: &key_cols,
+        key_aliases: &key_aliases,
+        item_names: &item_names,
+        distinct_on: validated.distinct_on.is_some(),
+    };
     let mut order: Vec<AggOrder> = Vec::with_capacity(validated.order_by.len());
     for key in &validated.order_by {
-        // SQL-56 (2)・Issue #1792: 序数は SELECT リスト（`out`）の位置。範囲外は `42P10`。
-        if let Some(position) = key.ordinal {
-            let out_index = usize::try_from(position)
-                .ok()
-                .filter(|p| *p >= 1 && *p <= out.len())
-                .map(|p| p - 1)
-                .ok_or(SqlSurfaceError::OrderByPositionNotInSelectList { position })?;
-            let target = match out.get(out_index) {
-                Some(AggOut::Key(k)) => AggOrderTarget::Key(*k),
-                Some(AggOut::Item(i)) => AggOrderTarget::Item(*i),
-                None => {
-                    return Err(SqlSurfaceError::Internal {
-                        detail: "JOIN ORDER BY position out of range".to_string(),
+        order.push(bind_aggregate_order_key(&names, b, key)?);
+    }
+    let mut distinct_prefix = None;
+    if let Some(on_keys) = &validated.distinct_on {
+        let mut on: Vec<AggOrder> = Vec::with_capacity(on_keys.len());
+        for key in on_keys {
+            on.push(bind_aggregate_order_key(&names, b, key)?);
+        }
+        let (effective, prefix_len) = apply_aggregate_distinct_on(&order, &on, &items)?;
+        // `INTERVAL` はグループ同一性の規則が未確定のため、実効の ON キーの結果型で拒否する。
+        for key in effective.iter().take(prefix_len) {
+            let is_interval = match key.target {
+                AggOrderTarget::Key(k) => matches!(
+                    keys.get(k).map(|k| &k.meta),
+                    Some(ColumnMeta::Scalar {
+                        ty: ColumnType::Interval,
+                        ..
                     })
-                }
+                ),
+                AggOrderTarget::Item(i) => items.get(i).is_some_and(|it| {
+                    matches!(
+                        crate::sql::aggregate::aggregate_result_type(it.item.func, &it.item.input),
+                        Some(ColumnType::Interval)
+                    )
+                }),
             };
-            order.push(AggOrder {
-                target,
-                descending: key.descending,
-                nulls: key
-                    .nulls
-                    .unwrap_or_else(|| NullPlacement::pg_default(key.descending)),
-            });
-            continue;
+            if is_interval {
+                return Err(SqlSurfaceError::feature_not_supported(
+                    "SELECT DISTINCT ON over an INTERVAL key is not supported",
+                ));
+            }
         }
-        let target = &key.target;
-        // 非修飾名は、非集計 JOIN 経路と同じく SELECT の出力名（キー別名・集計項目名）を
-        // 実在列より優先する。一致が無い場合と修飾名は列参照として解決し、束縛エラー
-        // （未知の修飾子 42P01・曖昧な列 42702 等）は握りつぶさず伝播する。
-        let alias_keys: Vec<usize> = if target.qualifier().is_none() {
-            let mut v: Vec<usize> = Vec::new();
-            for (k, a) in &key_aliases {
-                if a == target.name() && !v.contains(k) {
-                    v.push(*k);
-                }
-            }
-            v
-        } else {
-            Vec::new()
-        };
-        // 同名の集計項目が複数あるときは、先頭一致で解決せず曖昧として拒否する。
-        let item_hits: Vec<usize> = if target.qualifier().is_none() {
-            item_names
-                .iter()
-                .enumerate()
-                .filter(|(_, n)| *n == target.name())
-                .map(|(i, _)| i)
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let item_match: Option<usize> = match item_hits.as_slice() {
-            [] => None,
-            [i] => Some(*i),
-            _ => return Err(SqlSurfaceError::ambiguous_column(target.name())),
-        };
-        let ambiguous = || SqlSurfaceError::ambiguous_column(target.name());
-        // キーの元の列名（別名の有無を問わない）と集計項目名の衝突も曖昧（HAVING と同じ範囲）。
-        if target.qualifier().is_none() && item_match.is_some() && key_name_hit(target.name()) {
-            return Err(ambiguous());
-        }
-        let resolved = if alias_keys.is_empty() && item_match.is_none() {
-            let r = b.scope.resolve(target)?;
-            let name = slot_name(
-                r.slot(),
-                b.schemas
-                    .get(r.relation())
-                    .copied()
-                    .ok_or_else(|| SqlSurfaceError::Internal {
-                        detail: "JOIN relation index out of range".to_string(),
-                    })?,
-            )?;
-            match key_cols
-                .iter()
-                .position(|k| k.rel == r.relation() && k.name == name)
-            {
-                Some(k) => AggOrderTarget::Key(k),
-                None => {
-                    return Err(SqlSurfaceError::invalid_input(format!(
-                        "ORDER BY target {:?} is not a GROUP BY column or aggregate item",
-                        target.name()
-                    )))
-                }
-            }
-        } else {
-            match (alias_keys.as_slice(), item_match) {
-                ([_, _, ..], _) | ([_], Some(_)) => return Err(ambiguous()),
-                ([k], None) => AggOrderTarget::Key(*k),
-                (_, Some(i)) => AggOrderTarget::Item(i),
-                ([], None) => return Err(ambiguous()),
-            }
-        };
-        order.push(AggOrder {
-            target: resolved,
-            descending: key.descending,
-            nulls: key
-                .nulls
-                .unwrap_or_else(|| NullPlacement::pg_default(key.descending)),
-        });
+        order = effective;
+        distinct_prefix = Some(prefix_len);
     }
 
     Ok(AggPlan {
@@ -1918,5 +2047,6 @@ fn build_aggregate_shape(
         metas,
         having,
         order,
+        distinct_prefix,
     })
 }

@@ -791,3 +791,79 @@ fn projection_parameter_is_rejected_before_binding() {
         assert_eq!(err.wire_code(), "42601", "{q}");
     }
 }
+
+/// Issue #4586: `DISTINCT ON` は、表の走査では採番と併用できず、FROM なしと定数枝ではキーの採番を
+/// 持てない。拒否は採番の前で、定数の `NULL` で呼ばれない採番の形でも同じ。一時表でも永続表でも
+/// 同じで、PostgreSQL 17.11 は受理する（`0A000` は本実装の差）。
+// tracked: #4586, #4587
+// intentional: docs/design/select-distinct-on.md
+#[test]
+fn distinct_on_with_sequences_rejects_before_consuming() {
+    let (core, _g, mut s) = setup("sql4586_temp_distinct_on_seq");
+    run(&core, &mut s, "CREATE TABLE pt (a INTEGER)");
+    run(&core, &mut s, "INSERT INTO pt (a) VALUES (3), (1), (2)");
+    assert_eq!(next(&core, &mut s, "sq"), 1);
+    let mut rejected = vec![
+        "SELECT DISTINCT ON (1 + 1) 1 ORDER BY 1 + 1, nextval('sq') + NULL::int".to_string(),
+        "SELECT DISTINCT ON (nextval('sq') + NULL::int) 1".to_string(),
+        "SELECT DISTINCT ON (1) 1 ORDER BY 1, nextval('sq') + NULL::int".to_string(),
+        "SELECT DISTINCT ON (NULLIF(NULL::int, nextval('sq'))) 1".to_string(),
+        "SELECT DISTINCT ON (CASE NULL::int WHEN nextval('sq') THEN 1 END) 1".to_string(),
+        "SELECT DISTINCT ON (nextval('sq') + NULL::int) 1 UNION ALL SELECT a FROM tt".to_string(),
+        "SELECT DISTINCT ON (1) nextval('sq') + NULL::int UNION ALL SELECT a FROM tt".to_string(),
+    ];
+    for t in ["tt", "pt"] {
+        rejected.extend([
+            format!("SELECT DISTINCT ON (a) nextval('sq'), a FROM {t} ORDER BY a"),
+            format!("SELECT DISTINCT ON (a) nextval('sq') + NULL::int, a FROM {t} ORDER BY a"),
+            format!("SELECT DISTINCT ON (nextval('sq')) a FROM {t}"),
+            format!("SELECT DISTINCT ON (nextval('sq') + NULL::int) a FROM {t}"),
+            format!("SELECT DISTINCT ON (a) a FROM {t} ORDER BY a, nextval('sq') + NULL::int"),
+        ]);
+    }
+    for sql in &rejected {
+        assert_eq!(code(auto(&core, &mut s, sql)), "0A000", "{sql}");
+    }
+    assert_eq!(next(&core, &mut s, "sq"), 2);
+
+    // 定数の `NULL` で呼ばれない項目の採番は、キーが定数なら受理して進めない。
+    for sql in [
+        "SELECT DISTINCT ON (1) nextval('sq') + NULL::int",
+        "SELECT DISTINCT ON (1 + 1) nextval('sq') + NULL::int ORDER BY 1 + 1",
+        "SELECT DISTINCT ON (nextval('sq') + NULL::int) nextval('sq') + NULL::int",
+    ] {
+        let SqlOutcome::Query(q) = auto(&core, &mut s, sql).unwrap_or_else(|e| panic!("{e:?}"))
+        else {
+            panic!("expected a query result");
+        };
+        assert_eq!(q.rows.len(), 1, "{sql}");
+        assert_eq!(q.rows[0].cells, [Cell::Null], "{sql}");
+    }
+    assert_eq!(next(&core, &mut s, "sq"), 3);
+
+    // 一時表の `DISTINCT ON`（採番なし）は、永続表と同じ結果と SQLSTATE。
+    for t in ["tt", "pt"] {
+        let sql = format!("SELECT DISTINCT ON (a) a FROM {t} ORDER BY a DESC");
+        assert_eq!(
+            grid(auto(&core, &mut s, &sql)),
+            [[3], [2], [1]].map(|r| r.to_vec()),
+            "{sql}"
+        );
+        for (sql, want) in [
+            (
+                format!("SELECT DISTINCT ON (a) nope FROM {t} ORDER BY a"),
+                "42703",
+            ),
+            (
+                format!("SELECT DISTINCT ON (a + 1) a FROM {t} ORDER BY a"),
+                "42P10",
+            ),
+            (
+                format!("SELECT DISTINCT ON (a) a FROM {t} WHERE nope = 1 ORDER BY a, a"),
+                "42703",
+            ),
+        ] {
+            assert_eq!(code(auto(&core, &mut s, &sql)), want, "{sql}");
+        }
+    }
+}

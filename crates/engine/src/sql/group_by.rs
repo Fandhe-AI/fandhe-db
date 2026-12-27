@@ -1375,7 +1375,7 @@ pub(crate) fn cmp_cells_pg_nulls(
 /// `DISTINCT ON` を持つ文の集計キーの比較。浮動小数は走査側のキー比較（[`compare_f64`]）と同じく
 /// `-0.0` と `0.0`、NaN 同士を同値にする（`cmp_cells_pg_nulls` の `total_cmp` は区別するため、
 /// 同じグループが分かれ代表も変わる）。それ以外の型は [`cmp_cells_pg_nulls`] と同じ。
-fn cmp_distinct_on_cells(
+pub(crate) fn cmp_distinct_on_cells(
     a: &Cell,
     b: &Cell,
     descending: bool,

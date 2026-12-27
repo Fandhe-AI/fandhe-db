@@ -14,3 +14,6 @@ Q SELECT DISTINCT ON (a.grp, b.grp) a.grp, b.grp, a.id FROM dv a JOIN dw b ON a.
 Q SELECT DISTINCT ON (a.grp) a.grp, a.id, a.owner FROM dv a JOIN dw b ON a.id = b.id ORDER BY a.id
 Q SELECT DISTINCT ON (a.nope) a.grp, a.id FROM dv a JOIN dw b ON a.id = b.id
 Q SELECT DISTINCT ON (9) a.grp, a.id FROM dv a JOIN dw b ON a.id = b.id
+Q SELECT DISTINCT ON (a.grp) a.grp, count(*) FROM dv a JOIN dw b ON a.id = b.id GROUP BY a.grp ORDER BY a.grp
+Q SELECT DISTINCT ON (a.grp) a.grp, a.owner, count(*) AS c FROM dv a JOIN dw b ON a.id = b.id GROUP BY a.grp, a.owner ORDER BY a.grp, c DESC, a.owner
+Q SELECT DISTINCT ON (b.grp) a.grp, count(*) FROM dv a JOIN dw b ON a.id = b.id GROUP BY a.grp

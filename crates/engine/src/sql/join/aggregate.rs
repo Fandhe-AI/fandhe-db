@@ -311,6 +311,10 @@ pub(super) fn run_aggregate(
                 let ord = match o.target {
                     AggOrderTarget::Key(k) => key_cmp(a, b, k, o.descending, o.nulls),
                     AggOrderTarget::Item(i) => match (a.item_cells.get(i), b.item_cells.get(i)) {
+                        // `DISTINCT ON` は同値の判定と整列を同じ比較器にする（`-0.0` と `0.0` 等）。
+                        (Some(x), Some(y)) if agg.distinct_prefix.is_some() => {
+                            crate::sql::group_by::cmp_distinct_on_cells(x, y, o.descending, o.nulls)
+                        }
                         (Some(x), Some(y)) => {
                             crate::sql::group_by::cmp_cells_pg_nulls(x, y, o.descending, o.nulls)
                         }
@@ -326,6 +330,36 @@ pub(super) fn run_aggregate(
     }
     // Issue #1952: ソート本体の比較関数内では中断しない（panic 回避）。直後に 1 回確認する。
     crate::interrupt::check()?;
+
+    // `DISTINCT ON`: 整列済みの列から、ON キーが等しい区間の先頭グループだけを残す（`OFFSET`／
+    // `LIMIT` より前）。
+    if let Some(prefix) = agg.distinct_prefix {
+        let on = agg
+            .order
+            .get(..prefix)
+            .ok_or_else(|| SqlSurfaceError::Internal {
+                detail: "JOIN DISTINCT ON prefix out of range".to_string(),
+            })?;
+        finished.dedup_by(|later, kept| {
+            on.iter().all(|o| {
+                let ord = match o.target {
+                    AggOrderTarget::Key(k) => key_cmp(kept, later, k, o.descending, o.nulls),
+                    AggOrderTarget::Item(i) => {
+                        match (kept.item_cells.get(i), later.item_cells.get(i)) {
+                            (Some(x), Some(y)) => crate::sql::group_by::cmp_distinct_on_cells(
+                                x,
+                                y,
+                                o.descending,
+                                o.nulls,
+                            ),
+                            _ => std::cmp::Ordering::Less,
+                        }
+                    }
+                };
+                ord == std::cmp::Ordering::Equal
+            })
+        });
+    }
 
     let start = offset.min(finished.len());
     let end = match limit {
@@ -399,6 +433,7 @@ mod tests {
             metas: vec![ColumnMeta::Id],
             having: Vec::new(),
             order: Vec::new(),
+            distinct_prefix: None,
         };
         let row = |id: u64, v: &str| ResultRow {
             id,

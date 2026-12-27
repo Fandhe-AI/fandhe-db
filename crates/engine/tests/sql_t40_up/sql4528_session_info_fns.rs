@@ -298,6 +298,36 @@ fn set_config_changes_time_zone_and_follows_transaction_rollback() {
     assert_eq!(c.time_zone(), "UTC");
 }
 
+/// Issue #4586: 出力項目に無い式キーを持つ `set_config` は専用形にせず、固定の `0A000` で拒否する。
+// 式キーの評価に失敗しうる間は適用しない。PostgreSQL は一部を受理する。
+// tracked: #4586
+#[test]
+fn set_config_with_distinct_on_expression_keys_is_rejected_without_applying() {
+    let (core, _g) = new_core("sql4528-set-hidden-keys");
+    let mut c = Conn::new(&core, "alice");
+    c.ok("SET application_name = 'before'");
+    let call = "set_config('application_name', 'after', false)";
+    let statements = [
+        format!("SELECT DISTINCT ON (1 / 0) {call}"),
+        format!("SELECT DISTINCT ON (1 + 1) {call}"),
+        format!("SELECT DISTINCT ON (nosuchfn()) {call}"),
+        format!("SELECT DISTINCT ON (nextval('s')) {call}"),
+        format!("SELECT DISTINCT ON (count(*) + 1) {call} ORDER BY count(*) + 1"),
+        format!("SELECT DISTINCT ON (1) {call} ORDER BY 1, nextval('s')"),
+    ];
+    for sql in &statements {
+        assert_eq!(c.code(sql), "0A000", "{sql}");
+        assert_eq!(c.text("SHOW application_name"), "before", "{sql}");
+        c.ok("BEGIN");
+        assert_eq!(c.code(sql), "0A000", "{sql}");
+        c.ok("ROLLBACK");
+        assert_eq!(c.text("SHOW application_name"), "before", "{sql}");
+    }
+    // 式キーが無ければ専用形のまま適用する。
+    c.ok(&format!("SELECT DISTINCT ON (1) {call} ORDER BY 1"));
+    assert_eq!(c.text("SHOW application_name"), "after");
+}
+
 /// intentional: docs/design/system-catalog-tenant-boundary.md
 #[test]
 fn set_config_rejections_keep_42601_and_leave_settings_unchanged() {

@@ -341,7 +341,7 @@ fn is_null(e: &Expr) -> bool {
     }
 }
 
-/// `set_config` の専用形（投影が 3 引数の呼び出し 1 項目だけで、他の句が無い）。
+/// `set_config` の専用形（投影が 3 引数の呼び出し 1 項目だけで、他の句も評価だけする式キーも無い）。
 pub(crate) struct SetConfigForm<'a> {
     key: &'a Expr,
     value: &'a Expr,
@@ -356,6 +356,8 @@ pub(crate) fn set_config_form(validated: &ValidatedConstSelect) -> Option<SetCon
         || validated.having().is_some()
         || validated.limit().is_some()
         || validated.offset().is_some()
+        // 専用形は束縛段を通らないので、式キーを持つ文は通常の束縛へ回して拒否する（fail-closed）。
+        || !validated.hidden_keys.is_empty()
     {
         return None;
     }

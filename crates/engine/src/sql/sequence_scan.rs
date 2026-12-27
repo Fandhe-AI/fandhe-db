@@ -551,6 +551,7 @@ pub(crate) fn split(
         having: None,
         limit: None,
         offset: None,
+        hidden_keys: Vec::new(),
     };
     let mut row_items = items.clone();
     for item in &mut row_items.items {

@@ -589,7 +589,7 @@ fn join_distinct_on_is_deterministic_without_full_order() {
 }
 
 /// FROM なしの文: 0 行か 1 行で、重複排除は恒等。
-// tracked: #4586
+// intentional: docs/design/select-distinct-on.md
 #[test]
 fn from_less_distinct_on_returns_the_single_row() {
     let (core, _g) = build("sql25-don-ctx-fromless", &ROWS, None);
@@ -666,18 +666,23 @@ fn from_less_distinct_on_returns_the_single_row() {
         rows("SELECT DISTINCT ON (n) count(*) AS n, count(*) AS n"),
         1
     );
-    // 定数枝の式キーは 0A000、集計項目は 42601（PG17 は受理する差。#4586）。
-    for (sql, code) in [
-        (
-            "SELECT DISTINCT ON (1 + 1) 'z' UNION SELECT grp FROM dv",
-            "0A000",
-        ),
-        (
-            "SELECT DISTINCT ON (1) count(*) UNION SELECT id FROM dv",
-            "42601",
-        ),
+    // 定数枝の式キー・集計項目・`WHERE`／`HAVING`（PG17 と一致）。
+    let base = rows("SELECT grp FROM dv");
+    for (head, extra) in [
+        ("SELECT DISTINCT ON (1 + 1) 'z'", 1),
+        ("SELECT DISTINCT ON (1) count(*)", 1),
+        ("SELECT DISTINCT ON (1) count(*) HAVING count(*) > 5", 0),
+        ("SELECT DISTINCT ON (1) 'z' WHERE false", 0),
     ] {
-        assert_eq!(err_of(&core, &ctx, sql).0, code, "{sql}");
+        // 集計の枝の相手は同じ型の 1 行にする。
+        let others = if head.contains("count") { 1 } else { base };
+        let tail = if head.contains("count") {
+            "SELECT count(*) FROM dv"
+        } else {
+            "SELECT grp FROM dv"
+        };
+        let sql = format!("{head} UNION ALL {tail}");
+        assert_eq!(rows(&sql), others + extra, "{sql}");
     }
 }
 
@@ -703,9 +708,6 @@ fn error_contract_is_identical_for_all_tenants() {
         (format!("SELECT DISTINCT ON ({many}) grp, id, owner FROM dv UNION ALL SELECT grp, id, owner FROM dv"), "54000"),
         (format!("SELECT DISTINCT ON ({many_join}) a.grp, a.id, a.owner {J_BASE}"), "54000"),
         // 併用不可（0A000）。
-        ("WITH c AS (SELECT DISTINCT ON (grp) grp, COUNT(*) FROM dv GROUP BY grp) SELECT * FROM c".into(), "0A000"),
-        ("SELECT DISTINCT ON (grp) grp, COUNT(*) FROM dv GROUP BY grp UNION ALL SELECT grp, id FROM dv".into(), "0A000"),
-        (format!("SELECT DISTINCT ON (a.grp) a.grp, COUNT(*) {J_BASE} GROUP BY a.grp"), "0A000"),
         ("WITH c AS (SELECT DISTINCT ON (grp) grp, id FROM dv ORDER BY grp FETCH FIRST 1 ROWS WITH TIES) SELECT * FROM c".into(), "0A000"),
         // 未知列（42703）。
         (format!("SELECT DISTINCT ON (a.nope) a.grp, a.id, a.owner {J_BASE}"), "42703"),
@@ -1063,6 +1065,7 @@ fn other_entries_stay_rejected() {
         format!("{C_NONE} UNION ALL SELECT grp, id, owner FROM dv"),
         format!("SELECT DISTINCT ON (a.grp) a.grp, a.id, a.owner {J_BASE} ORDER BY a.grp"),
         "SELECT DISTINCT ON (1) 1, 'a'".to_string(),
+        "SELECT DISTINCT ON (1 + 1) 1 ORDER BY 1 + 1".to_string(),
         "WITH c AS (SELECT grp, id FROM dv) SELECT DISTINCT ON (grp) grp, id FROM c".to_string(),
         "WITH c AS (SELECT id FROM dv) SELECT DISTINCT ON (a.grp) a.grp, a.id FROM dv a JOIN c ON a.id = c.id"
             .to_string(),
@@ -1438,6 +1441,8 @@ fn group_by_distinct_on_rejections() {
         core.execute_sql_in_session(&ctx, &mut session, sql)
     };
     exec("CREATE VIEW vg AS SELECT grp FROM dv").expect("create view");
+    exec("CREATE TABLE it (grp text, n integer)").expect("create insert target");
+    exec("INSERT INTO it (grp, n) SELECT grp, id FROM dv").expect("insert control");
     let good = "SELECT DISTINCT ON (grp) grp, count(*) FROM dv GROUP BY grp";
     for (sql, code) in [
         (format!("{good} ORDER BY count(*)"), Some("42P10")),
@@ -1446,7 +1451,7 @@ fn group_by_distinct_on_rejections() {
         ("EXPLAIN WITH c AS (SELECT grp FROM dv) SELECT DISTINCT ON (grp) grp, count(*) FROM c GROUP BY grp".to_string(), Some("0A000")),
         (format!("CREATE VIEW vx AS {good}"), None),
         (format!("DECLARE cg CURSOR FOR {good}"), None),
-        (format!("INSERT INTO ii {good}"), None),
+        (format!("INSERT INTO it (grp, owner, n) {good}"), None),
         ("SELECT DISTINCT ON (owner) grp, count(*) FROM vg GROUP BY grp".to_string(), None),
         ("SELECT DISTINCT ON (grp) count(*) FROM dv".to_string(), Some("0A000")),
     ] {
@@ -1748,4 +1753,713 @@ fn group_by_distinct_on_cap_rejects_too_many_deduplicated_groups() {
             .rows;
         assert_eq!(rows.len(), 3, "{paged}");
     }
+}
+
+fn cells_of(core: &EngineCore, ctx: &PolicyContext, sql: &str) -> Vec<Vec<Cell>> {
+    core.execute_sql(ctx, sql)
+        .unwrap_or_else(|e| panic!("{sql}: {} {e}", e.wire_code()))
+        .rows
+        .into_iter()
+        .map(|r| r.cells)
+        .collect()
+}
+
+fn text_or_null(v: Option<&str>) -> Cell {
+    v.map(|s| Cell::Text(s.to_string())).unwrap_or(Cell::Null)
+}
+
+/// サブクエリの中にだけ `GROUP BY` がある文は、最上位に無いので広域取得として重複排除する。
+#[test]
+fn distinct_on_with_group_by_only_in_a_subquery_matches_oracle() {
+    let (core, _g) = build("sql25-don-ctx-sub-group", &ROWS, None);
+    each_viewer(|tenant, ap, ctx| {
+        // 副問い合わせは grp 昇順の先頭グループ（`k`）の可視行数を返す。
+        let vis = visible(&ROWS, tenant, ap);
+        let k = vis.iter().filter(|r| r.3 == Some("k")).count() as u64;
+        let kept: Vec<Truth> = vis.iter().copied().filter(|r| r.1 <= k).collect();
+        let sql = "SELECT DISTINCT ON (grp) grp, id, owner FROM dv WHERE id <= \
+                   (SELECT count(*) FROM dv GROUP BY grp ORDER BY grp LIMIT 1) \
+                   ORDER BY grp, id, owner";
+        assert_eq!(run(&core, ctx, sql), oracle(&kept), "{tenant} {ap} {sql}");
+    });
+}
+
+/// `ROLLUP`／`CUBE`／`GROUPING SETS` の結果行も ON キーごとに整列順の先頭を残す。実データの NULL と
+/// 集約で消えた列の NULL は同じグループになる。
+#[test]
+fn grouping_sets_distinct_on_matches_oracle() {
+    let (core, _g) = build("sql25-don-ctx-rollup", &ROWS, None);
+    each_viewer(|tenant, ap, ctx| {
+        let vis = visible(&ROWS, tenant, ap);
+        let mut by_grp: std::collections::BTreeMap<(bool, Option<&str>), u64> = Default::default();
+        for (_, _, _, g) in &vis {
+            *by_grp.entry((g.is_none(), *g)).or_default() += 1;
+        }
+        // NULL のグループは、総計（grouping(grp) = 1）が実データの NULL の小計より先に並ぶ。
+        let want: Vec<Vec<Cell>> = by_grp
+            .iter()
+            .filter(|((null, _), _)| !null)
+            .map(|((_, g), n)| vec![text_or_null(*g), Cell::Null, Cell::Integer(*n)])
+            .chain([vec![
+                Cell::Null,
+                Cell::Null,
+                Cell::Integer(vis.len() as u64),
+            ]])
+            .collect();
+        let tail = "ORDER BY grp, grouping(grp) DESC, grouping(owner) DESC, owner";
+        for group in [
+            "ROLLUP(grp, owner)",
+            "CUBE(grp, owner)",
+            "GROUPING SETS ((grp, owner), (grp), ())",
+        ] {
+            // CUBE は owner だけの集約行も grp が NULL になるが、総計が先に並ぶので結果は同じ。
+            let sql = format!(
+                "SELECT DISTINCT ON (grp) grp, owner, count(*) AS n FROM dv GROUP BY {group} {tail}"
+            );
+            assert_eq!(cells_of(&core, ctx, &sql), want, "{tenant} {ap} {sql}");
+            let page = format!("{sql} LIMIT 2 OFFSET 1");
+            let paged: Vec<_> = want.iter().skip(1).take(2).cloned().collect();
+            assert_eq!(cells_of(&core, ctx, &page), paged, "{tenant} {ap} {page}");
+        }
+        let sql = "SELECT DISTINCT ON (grouping(grp)) grouping(grp), count(*) FROM dv \
+                   GROUP BY ROLLUP(grp) ORDER BY grouping(grp), count(*) DESC, grp";
+        let largest = by_grp.values().copied().max().unwrap_or(0);
+        assert_eq!(
+            cells_of(&core, ctx, sql),
+            vec![
+                vec![Cell::SignedInteger(0), Cell::Integer(largest)],
+                vec![Cell::SignedInteger(1), Cell::Integer(vis.len() as u64)],
+            ],
+            "{tenant} {ap} {sql}"
+        );
+    });
+}
+
+const G_BODY: &str = "SELECT DISTINCT ON (grp) grp, owner, count(*) AS n FROM dv \
+                      GROUP BY grp, owner ORDER BY grp, n DESC, owner";
+
+/// grp ごとに、件数最大（同点は owner 昇順）の (grp, owner, 件数) を残す独立オラクル。
+fn group_oracle(rows: &[Truth], viewer: &str, allow_private: bool) -> Vec<Vec<Cell>> {
+    let mut groups: std::collections::BTreeMap<(bool, Option<&str>, &str), u64> =
+        Default::default();
+    for (t, _, _, g) in visible(rows, viewer, allow_private) {
+        *groups.entry((g.is_none(), g, t)).or_default() += 1;
+    }
+    let mut all: Vec<_> = groups.into_iter().collect();
+    all.sort_by_key(|((null, g, t), n)| (*null, *g, std::cmp::Reverse(*n), *t));
+    all.dedup_by(|later, kept| later.0 .1 == kept.0 .1);
+    all.iter()
+        .map(|((_, g, t), n)| {
+            vec![
+                text_or_null(*g),
+                Cell::Text((*t).to_string()),
+                Cell::Integer(*n),
+            ]
+        })
+        .collect()
+}
+
+fn sorted_cells(mut rows: Vec<Vec<Cell>>) -> Vec<Vec<Cell>> {
+    rows.sort_by_key(|r| format!("{r:?}"));
+    rows
+}
+
+/// CTE 本文・派生表・集合演算の枝の `GROUP BY` 併用。CTE はヒントによらず重複排除を保つ。
+#[test]
+fn group_by_distinct_on_in_cte_derived_and_set_branches_matches_oracle() {
+    let (core, _g) = build("sql25-don-ctx-group-layers", &ROWS, None);
+    each_viewer(|tenant, ap, ctx| {
+        let want = group_oracle(&ROWS, tenant, ap);
+        for sql in [
+            format!("WITH c AS ({G_BODY}) SELECT * FROM c"),
+            format!("WITH c AS MATERIALIZED ({G_BODY}) SELECT * FROM c"),
+            format!("WITH c AS NOT MATERIALIZED ({G_BODY}) SELECT * FROM c"),
+            format!("SELECT * FROM ({G_BODY}) t"),
+        ] {
+            assert_eq!(cells_of(&core, ctx, &sql), want, "{tenant} {ap} {sql}");
+        }
+        // 集合演算の枝は順序に依らない多重集合で比べる。
+        let doubled = sorted_cells(want.iter().chain(want.iter()).cloned().collect());
+        for sql in [
+            "SELECT DISTINCT ON (grp) grp, owner, count(*) FROM dv GROUP BY grp, owner \
+             UNION ALL SELECT DISTINCT ON (grp) grp, owner, count(*) FROM dv GROUP BY grp, owner"
+                .to_string(),
+            format!("({G_BODY}) UNION ALL ({G_BODY})"),
+        ] {
+            if sql.starts_with('(') {
+                assert_eq!(
+                    sorted_cells(cells_of(&core, ctx, &sql)),
+                    doubled,
+                    "{tenant} {ap} {sql}"
+                );
+            } else {
+                // 枝内に ORDER BY が無いので代表は固定せず、グループ数だけを比べる。
+                assert_eq!(cells_of(&core, ctx, &sql).len(), want.len() * 2, "{sql}");
+            }
+        }
+        let limited = format!("({G_BODY} LIMIT 2) UNION ALL ({G_BODY} LIMIT 1 OFFSET 2)");
+        let expect: Vec<_> = want
+            .iter()
+            .take(2)
+            .chain(want.iter().skip(2).take(1))
+            .cloned()
+            .collect();
+        assert_eq!(
+            sorted_cells(cells_of(&core, ctx, &limited)),
+            sorted_cells(expect),
+            "{tenant} {ap} {limited}"
+        );
+    });
+}
+
+/// 層を通る `GROUP BY` 併用の拒否は固定の SQLSTATE で、重複排除を黙って落とさない。
+// LATERAL の内側の `GROUP BY` は、集計本文を JOIN の入力にできない一般の制限で拒否する。
+// tracked: #4586
+// intentional: docs/design/select-distinct-on.md
+#[test]
+fn group_by_distinct_on_layer_rejections() {
+    use engine::sql::mode::SessionState;
+    let (core, _g) = build("sql25-don-ctx-group-layer-rej", &ROWS, None);
+    let ctx = ctx_for("tenant-a", true);
+    let exec = |sql: &str| {
+        let mut session = SessionState::default();
+        session.allow_ddl();
+        core.execute_sql_in_session(&ctx, &mut session, sql)
+    };
+    exec("CREATE VIEW vg AS SELECT grp FROM dv").expect("create view");
+    exec("CREATE TABLE it (grp text, n bigint)").expect("create insert target");
+    exec("INSERT INTO it (grp, n) SELECT grp, id FROM dv").expect("insert control");
+    let set = "SELECT DISTINCT ON (grp) grp, count(*) FROM dv GROUP BY grp \
+               UNION ALL SELECT grp, count(*) FROM dv GROUP BY grp";
+    let cte = format!("WITH c AS ({G_BODY}) SELECT * FROM c");
+    let inserted = cells_of(&core, &ctx, "SELECT grp FROM it").len();
+    assert!(inserted > 0, "the insert control must add rows");
+    // CTE を通す `CREATE VIEW`・`DECLARE`・CTAS は、集計本文の CTE の制限だけでも拒否される。
+    for (sql, code) in [
+        (format!("EXPLAIN {cte}"), "0A000"),
+        (format!("EXPLAIN SELECT * FROM ({G_BODY}) t"), "0A000"),
+        (format!("EXPLAIN {set}"), "0A000"),
+        (format!("CREATE VIEW vx AS {cte}"), "0A000"),
+        (format!("CREATE VIEW vx AS {set}"), "0A000"),
+        (format!("DECLARE c1 CURSOR FOR {cte}"), "0A000"),
+        (format!("DECLARE c2 CURSOR FOR {set}"), "0A000"),
+        (format!("CREATE TABLE tx AS {G_BODY}"), "0A000"),
+        (format!("CREATE TABLE ty AS {cte}"), "0A000"),
+        (format!("INSERT INTO it (grp, n) {set}"), "0A000"),
+        (format!("WITH c AS ({G_BODY}) SELECT c.grp FROM c JOIN dw ON c.n = dw.id"), "0A000"),
+        ("SELECT * FROM (SELECT DISTINCT ON (grp) grp, count(*) AS n FROM dv GROUP BY grp ORDER BY n) t".to_string(), "42P10"),
+        ("SELECT * FROM (SELECT DISTINCT ON (nope) grp, count(*) AS n FROM dv GROUP BY grp ORDER BY n) t".to_string(), "42703"),
+        ("SELECT * FROM (SELECT DISTINCT ON (owner) grp, count(*) FROM vg GROUP BY grp) t".to_string(), "42703"),
+        ("(SELECT DISTINCT ON (owner) grp, count(*) FROM vg GROUP BY grp) UNION ALL SELECT grp, id FROM dv".to_string(), "42703"),
+        ("SELECT d.grp FROM dw, LATERAL (SELECT DISTINCT ON (grp) grp, count(*) FROM dv GROUP BY grp) d".to_string(), "0A000"),
+    ] {
+        let err = exec(&sql).expect_err("must be rejected");
+        assert_eq!(err.wire_code(), code, "{sql}: {err}");
+    }
+    // 拒否した `INSERT ... SELECT` は行を残さない。
+    assert_eq!(cells_of(&core, &ctx, "SELECT grp FROM it").len(), inserted);
+    // 対照: `DISTINCT ON` を外した同じ形は通る（拒否の原因は `DISTINCT ON`）。
+    for sql in [
+        format!("CREATE TABLE tx AS {G_BODY}"),
+        format!("INSERT INTO it (grp, n) {set}"),
+    ] {
+        let sql = sql.replace("DISTINCT ON (grp) ", "");
+        exec(&sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+}
+
+/// JOIN の `GROUP BY` 併用: 可視行だけで結合・グループ化し、ON キーごとに整列順の先頭グループを残す。
+#[test]
+fn join_group_by_distinct_on_matches_oracle() {
+    let (core, _g) = build("sql25-don-ctx-join-group", &ROWS, None);
+    each_viewer(|tenant, ap, ctx| {
+        // 結合は id の一致。相手側に同じ id の可視行が複数あればその数だけ重複する。
+        let ids = visible_ids(&ROWS, tenant, ap);
+        let mut groups: std::collections::BTreeMap<(bool, Option<&str>, &str), u64> =
+            Default::default();
+        for (t, id, _, g) in visible(&ROWS, tenant, ap) {
+            let n = ids.iter().filter(|i| **i == id).count() as u64;
+            *groups.entry((g.is_none(), g, t)).or_default() += n;
+        }
+        let mut all: Vec<_> = groups.into_iter().filter(|(_, n)| *n > 0).collect();
+        all.sort_by_key(|((null, g, t), n)| (*null, *g, std::cmp::Reverse(*n), *t));
+        all.dedup_by(|later, kept| later.0 .1 == kept.0 .1);
+        let want: Vec<Vec<Cell>> = all
+            .iter()
+            .map(|((_, g, t), n)| {
+                vec![
+                    text_or_null(*g),
+                    Cell::Text((*t).to_string()),
+                    Cell::Integer(*n),
+                ]
+            })
+            .collect();
+        let from = "FROM dv a JOIN dw b ON a.id = b.id GROUP BY a.grp, a.owner";
+        // `ORDER BY` が ON キーだけ（または無し）なら、代表はグループキー昇順の先頭。
+        let mut firsts: std::collections::BTreeMap<(bool, Option<&str>, &str), u64> =
+            Default::default();
+        for (t, id, _, g) in visible(&ROWS, tenant, ap) {
+            *firsts.entry((g.is_none(), g, t)).or_default() +=
+                ids.iter().filter(|i| **i == id).count() as u64;
+        }
+        let mut firsts: Vec<_> = firsts.into_iter().filter(|(_, n)| *n > 0).collect();
+        firsts.dedup_by(|later, kept| later.0 .1 == kept.0 .1);
+        let want_first: Vec<Vec<Cell>> = firsts
+            .iter()
+            .map(|((_, g, t), n)| {
+                vec![
+                    text_or_null(*g),
+                    Cell::Text((*t).to_string()),
+                    Cell::Integer(*n),
+                ]
+            })
+            .collect();
+        for tail in ["", " ORDER BY a.grp"] {
+            let sql =
+                format!("SELECT DISTINCT ON (a.grp) a.grp, a.owner, count(*) AS n {from}{tail}");
+            assert_eq!(
+                cells_of(&core, ctx, &sql),
+                want_first,
+                "{tenant} {ap} {sql}"
+            );
+        }
+        for sql in [
+            format!("SELECT DISTINCT ON (a.grp) a.grp, a.owner, count(*) AS n {from} ORDER BY a.grp, n DESC, a.owner"),
+            format!("SELECT DISTINCT ON (1) a.grp, a.owner, count(*) AS n {from} ORDER BY 1, 3 DESC, 2"),
+            format!("SELECT DISTINCT ON (g) a.grp AS g, a.owner, count(*) AS n {from} ORDER BY g, n DESC, owner"),
+        ] {
+            assert_eq!(cells_of(&core, ctx, &sql), want, "{tenant} {ap} {sql}");
+            let page = format!("{sql} LIMIT 2 OFFSET 1");
+            let paged: Vec<_> = want.iter().skip(1).take(2).cloned().collect();
+            assert_eq!(cells_of(&core, ctx, &page), paged, "{tenant} {ap} {page}");
+        }
+    });
+}
+
+/// JOIN の `GROUP BY` 併用の上限は重複排除後のグループ数に掛かり、拒否は固定の SQLSTATE になる。
+// intentional: docs/design/select-distinct-on.md
+#[test]
+fn join_group_by_distinct_on_cap_and_rejections() {
+    use engine::sql::mode::SessionState;
+    // grp は 4 種、(grp, owner) の組は 8 以上。
+    let (core, _g) = build("sql25-don-ctx-join-group-cap", &ROWS, Some(5));
+    let ctx = ctx_for("tenant-a", true);
+    let from = "FROM dv a JOIN dw b ON a.id = b.id GROUP BY a.grp, a.owner";
+    let good = format!("SELECT DISTINCT ON (a.grp) a.grp, a.owner, count(*) AS n {from}");
+    assert_eq!(cells_of(&core, &ctx, &good).len(), 4);
+    let plain = format!("SELECT a.grp, a.owner, count(*) AS n {from}");
+    assert_eq!(err_of(&core, &ctx, &plain).0, "54000", "{plain}");
+    let exec = |sql: &str| {
+        let mut session = SessionState::default();
+        session.allow_ddl();
+        core.execute_sql_in_session(&ctx, &mut session, sql)
+    };
+    exec("CREATE TABLE it (grp text, owner text, n bigint)").expect("create insert target");
+    exec(&format!("INSERT INTO it (grp, owner, n) {plain} LIMIT 3")).expect("insert control");
+    let inserted = cells_of(&core, &ctx, "SELECT grp FROM it").len();
+    assert!(inserted > 0, "the insert control must add rows");
+    for (sql, code) in [
+        (format!("{good} ORDER BY n"), "42P10"),
+        (
+            "SELECT DISTINCT ON (a.grp) count(*) FROM dv a JOIN dw b ON a.id = b.id".to_string(),
+            "0A000",
+        ),
+        (format!("EXPLAIN {good}"), "0A000"),
+        (format!("CREATE VIEW vj AS {good}"), "0A000"),
+        (format!("DECLARE cj CURSOR FOR {good}"), "0A000"),
+        (format!("CREATE TABLE tj AS {good}"), "0A000"),
+        (format!("INSERT INTO it (grp, owner, n) {good}"), "0A000"),
+        (format!("SELECT DISTINCT ON (a.id) a.grp {from}"), "42803"),
+    ] {
+        let err = exec(&sql).expect_err("must be rejected");
+        assert_eq!(err.wire_code(), code, "{sql}: {err}");
+    }
+    // 拒否した `INSERT ... SELECT` は行を残さない。
+    assert_eq!(cells_of(&core, &ctx, "SELECT grp FROM it").len(), inserted);
+    // 対照: `DISTINCT ON` を外した同じ形は通る（上限に掛からないよう 3 行に絞る）。
+    for sql in [
+        format!("CREATE TABLE tj AS {good} LIMIT 3"),
+        format!("INSERT INTO it (grp, owner, n) {good} LIMIT 3"),
+    ] {
+        let sql = sql.replace("DISTINCT ON (a.grp) ", "");
+        exec(&sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+}
+
+/// FROM なしの `ORDER BY` と式キー。期待値は PostgreSQL 17 と同じ。
+// キー内の関数呼び出し・連番と、`DISTINCT ON` の無い FROM なしの `ORDER BY` は未対応。
+// tracked: #4586
+// intentional: docs/design/select-distinct-on.md
+#[test]
+fn from_less_distinct_on_order_by_and_expression_keys() {
+    let (core, _g) = build("sql25-don-ctx-fromless-keys", &ROWS, None);
+    let ctx = ctx_for("tenant-a", false);
+    for (sql, want) in [
+        ("SELECT DISTINCT ON (1) 1 ORDER BY 1", 1),
+        ("SELECT DISTINCT ON (1 + 1) 1 ORDER BY 1 + 1, 1", 1),
+        (
+            "SELECT DISTINCT ON (x) 1 AS x ORDER BY x DESC NULLS LAST",
+            1,
+        ),
+        ("SELECT DISTINCT ON ((1)) 1 ORDER BY 1", 1),
+        ("SELECT DISTINCT ON (count(*)) count(*)", 1),
+        (
+            "SELECT DISTINCT ON (count(*) + 1) 1 ORDER BY count(*) + 1",
+            1,
+        ),
+        ("SELECT DISTINCT ON (count(*)) 1 WHERE false", 1),
+        ("SELECT DISTINCT ON (1 + 1) 1 WHERE false", 0),
+        ("SELECT DISTINCT ON (1) 1 ORDER BY 1 LIMIT 0", 0),
+    ] {
+        let result = core
+            .execute_sql(&ctx, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {} {e}", e.wire_code()));
+        assert_eq!(result.rows.len(), want, "{sql}");
+        assert_eq!(result.columns.len(), 1, "{sql}");
+    }
+    for (sql, code) in [
+        ("SELECT DISTINCT ON (1 + 1) 1 ORDER BY 1", "42P10"),
+        ("SELECT DISTINCT ON (x + 1) 1 AS x", "42703"),
+        ("SELECT DISTINCT ON (x + 1) 1 AS x ORDER BY 1", "42703"),
+        ("SELECT DISTINCT ON (1) 1 ORDER BY nope", "42703"),
+        ("SELECT DISTINCT ON (1) 1 ORDER BY 2", "42P10"),
+        ("SELECT DISTINCT ON (1 / 0) 1", "22012"),
+        ("SELECT DISTINCT ON (1 / 0) 1 WHERE false", "22012"),
+        ("SELECT DISTINCT ON (1) 1 ORDER BY 1, 1 / 0", "22012"),
+        ("SELECT DISTINCT ON ('a') 1", "42601"),
+        ("SELECT DISTINCT ON (NULL) 1", "42601"),
+        ("SELECT DISTINCT ON (1.5) 1", "42601"),
+        ("SELECT DISTINCT ON (-1) 1", "42P10"),
+        ("SELECT DISTINCT ON ((5)) 1", "42P10"),
+        ("SELECT DISTINCT ON (nextval('s')) 1", "0A000"),
+        ("SELECT DISTINCT ON (1) 1 ORDER BY 1, nextval('s')", "0A000"),
+        (
+            "SELECT DISTINCT ON (set_config('a.b', '1', false)) 1",
+            "42601",
+        ),
+        (
+            "SELECT DISTINCT ON (1) 1 ORDER BY 1, 2+1, 2+2, 2+3, 2+4, 2+5, 2+6, 2+7, 2+8",
+            "54000",
+        ),
+        ("SELECT 1 ORDER BY 1", "42601"),
+    ] {
+        assert_eq!(err_of(&core, &ctx, sql).0, code, "{sql}");
+    }
+    let (code, message) = err_of(&core, &ctx, "SELECT DISTINCT ON (avg(1) + 1) 1");
+    assert_eq!(code, "42601");
+    assert!(
+        message.contains("numeric aggregate results are not supported in a SELECT without FROM"),
+        "{message}"
+    );
+}
+
+/// FROM なしのキーは、`AS` が無くても項目の暗黙の出力名を指せる。裸の `current_schema` は式。
+// 定数枝の裸の `current_schema` の拒否は未対応の形。
+// tracked: #4586
+// intentional: docs/design/select-distinct-on.md
+#[test]
+fn from_less_distinct_on_implicit_output_names() {
+    let (core, _g) = build("sql25-don-ctx-fromless-names", &ROWS, None);
+    let ctx = ctx_for("tenant-a", false);
+    for sql in [
+        "SELECT DISTINCT ON (1) current_schema ORDER BY current_schema",
+        "SELECT DISTINCT ON (current_schema) current_schema",
+        "SELECT DISTINCT ON (current_schema) 1",
+        "SELECT DISTINCT ON (1) 1 ORDER BY 1, current_schema",
+        "SELECT DISTINCT ON (1) count(*) ORDER BY count",
+        "SELECT DISTINCT ON (count) count(*)",
+        "SELECT DISTINCT ON (1) version() ORDER BY version",
+    ] {
+        let result = core
+            .execute_sql(&ctx, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {} {e}", e.wire_code()));
+        assert_eq!(result.rows.len(), 1, "{sql}");
+        assert_eq!(result.columns.len(), 1, "{sql}");
+    }
+    // 集合演算の定数枝も同じ名前解決を通る。
+    let sql = "SELECT DISTINCT ON (count) count(*) UNION ALL SELECT count(*) FROM dv";
+    let result = core
+        .execute_sql(&ctx, sql)
+        .unwrap_or_else(|e| panic!("{sql}: {} {e}", e.wire_code()));
+    assert_eq!(result.rows.len(), 2, "{sql}");
+    // 定数枝の裸の `current_schema` は `DISTINCT ON` の無い同形と同じく拒否する。
+    for sql in [
+        "SELECT current_schema UNION ALL SELECT owner FROM dv",
+        "SELECT DISTINCT ON (current_schema) 1 UNION ALL SELECT id FROM dv",
+    ] {
+        assert_eq!(err_of(&core, &ctx, sql).0, "22000", "{sql}");
+    }
+    for (sql, code) in [
+        (
+            "SELECT DISTINCT ON (1) count(*), count(1) ORDER BY count",
+            "0A000",
+        ),
+        (
+            "SELECT DISTINCT ON (1) count(*) ORDER BY count + 1",
+            "42703",
+        ),
+        ("SELECT DISTINCT ON (1) true ORDER BY true", "42601"),
+        ("SELECT DISTINCT ON (lang) 1", "42703"),
+    ] {
+        assert_eq!(err_of(&core, &ctx, sql).0, code, "{sql}");
+    }
+}
+
+/// `WITH` 主クエリの式項目を指す序数キーと、先頭不一致より先に出る未知列（`42703`）。
+#[test]
+fn with_main_distinct_on_expression_ordinal_and_error_order() {
+    let (core, _g) = build("sql25-don-ctx-with-ordinal", &ROWS, None);
+    each_viewer(|tenant, ap, ctx| {
+        // id の偶奇ごとに最小の id を残す。
+        let mut want: std::collections::BTreeMap<u64, u64> = Default::default();
+        for (_, id, _, _) in visible(&ROWS, tenant, ap) {
+            let rep = want.entry(id % 2).or_insert(id);
+            *rep = (*rep).min(id);
+        }
+        let sql = "WITH c AS (SELECT grp, id FROM dv) \
+                   SELECT DISTINCT ON (1) id % 2, id FROM c ORDER BY 1, id";
+        let got: Vec<Cell> = cells_of(&core, ctx, sql)
+            .into_iter()
+            .map(|r| r[1].clone())
+            .collect();
+        let want: Vec<Cell> = want.into_values().map(Cell::Integer).collect();
+        assert_eq!(got, want, "{tenant} {ap} {sql}");
+    });
+    let ctx = ctx_for("tenant-a", true);
+    exec_ddl(&core, &ctx, "CREATE VIEW vg AS SELECT grp FROM dv");
+    exec_ddl(&core, &ctx, "CREATE VIEW vg2 AS SELECT grp, id FROM dv");
+    for sql in [
+        "WITH c AS (SELECT grp FROM dv) SELECT DISTINCT ON (nope) grp FROM c ORDER BY grp",
+        "WITH c AS (SELECT grp FROM dv) SELECT DISTINCT ON (owner) grp FROM c ORDER BY grp",
+        "WITH c AS (SELECT grp FROM dv ORDER BY grp LIMIT 3) SELECT DISTINCT ON (owner) grp FROM c ORDER BY grp",
+        "WITH c AS (SELECT grp FROM dv) SELECT DISTINCT ON (owner) grp FROM vg ORDER BY grp",
+        "WITH RECURSIVE r AS (SELECT grp, id FROM dv UNION ALL SELECT grp, id FROM r WHERE id < 0) \
+         SELECT DISTINCT ON (owner) grp FROM r ORDER BY grp",
+    ] {
+        assert_eq!(err_of(&core, &ctx, sql).0, "42703", "{sql}");
+    }
+    // 公開列（疑似列 `id`・`SELECT *` の本文を含む）は未知扱いせず `42P10` のまま。
+    for sql in [
+        "WITH c AS (SELECT grp, id FROM dv) SELECT DISTINCT ON (id) grp FROM c ORDER BY grp",
+        "WITH c AS (SELECT * FROM dv) SELECT DISTINCT ON (id) grp FROM c ORDER BY grp",
+        "WITH c AS (SELECT * FROM dv ORDER BY grp LIMIT 3) SELECT DISTINCT ON (id) grp FROM c ORDER BY grp",
+        "WITH c AS (SELECT grp FROM dv) SELECT DISTINCT ON (id) grp FROM dv ORDER BY grp",
+        "WITH c AS (SELECT grp FROM dv) SELECT DISTINCT ON (id) grp FROM vg2 ORDER BY grp",
+        "WITH RECURSIVE r AS (SELECT grp, id FROM dv UNION ALL SELECT grp, id FROM r WHERE id < 0) \
+         SELECT DISTINCT ON (id) grp FROM r ORDER BY grp",
+    ] {
+        assert_eq!(err_of(&core, &ctx, sql).0, "42P10", "{sql}");
+    }
+}
+
+/// `ORDER BY` の先頭不一致と未知列が同時にある文は、投影・`WHERE` の未知列も先に `42703` に
+/// する（PostgreSQL と同じ順）。列を絞るビュー・CTE の非公開列は、存在しない列と同じ応答になる。
+#[test]
+fn unknown_column_in_any_clause_precedes_prefix_mismatch() {
+    let (core, _g) = build("sql25-don-ctx-unknown-clause", &ROWS, None);
+    exec_ddl(
+        &core,
+        &ctx_for("tenant-a", true),
+        "CREATE VIEW vn AS SELECT grp, id FROM dv",
+    );
+    const C: &str = "WITH c AS (SELECT grp, id FROM dv)";
+    const R: &str = "WITH RECURSIVE r AS (SELECT grp, id FROM dv UNION ALL \
+                     SELECT grp, id FROM r WHERE id < 0)";
+    let on = "SELECT DISTINCT ON (grp)";
+    let unknown = [
+        format!("{C} {on} nope FROM c ORDER BY id"),
+        format!("{C} {on} grp FROM c WHERE nope = 1 ORDER BY id"),
+        format!("{C} {on} upper(nope) FROM c ORDER BY id"),
+        format!("{C} {on} grp FROM c WHERE nope IS NULL OR grp = 'k' ORDER BY id"),
+        format!("{C} {on} grp FROM c WHERE true AND nope = 1 ORDER BY id"),
+        format!("{C} {on} owner FROM c ORDER BY id"),
+        format!("{C} {on} grp AS g FROM c WHERE g = 'k' ORDER BY id"),
+        format!("WITH c AS (SELECT grp FROM dv) {on} grp FROM c ORDER BY id"),
+        format!("{R} {on} nope FROM r ORDER BY id"),
+        format!("{on} nope FROM dv ORDER BY id"),
+        format!("{on} grp FROM dv WHERE nope = 1 ORDER BY id"),
+        format!("{on} grp, nope + (SELECT max(id) FROM dw) FROM dv ORDER BY id"),
+        format!("{on} nope FROM vn ORDER BY id"),
+        format!("{on} grp FROM vn WHERE nope = 1 ORDER BY id"),
+        format!("{on} owner FROM vn ORDER BY id"),
+        "SELECT DISTINCT ON (nope) grp FROM vn ORDER BY id".to_string(),
+        format!("{on} nope FROM (SELECT grp, id FROM dv) s ORDER BY id"),
+        format!("({on} nope FROM dv ORDER BY id) UNION SELECT 'a'"),
+    ];
+    let mismatch = [
+        format!("{C} {on} grp FROM c WHERE true ORDER BY id"),
+        format!("{C} {on} grp FROM c WHERE grp = 'k' ORDER BY id"),
+        format!("{on} grp FROM dv WHERE TRUE ORDER BY id"),
+        format!("{on} grp, true, NULL FROM dv ORDER BY id"),
+        format!("{on} grp, id + (SELECT max(id) FROM dw) FROM dv ORDER BY id"),
+        format!("{on} grp FROM vn WHERE grp = 'k' ORDER BY id"),
+    ];
+    for (sql, code) in unknown
+        .iter()
+        .map(|s| (s, "42703"))
+        .chain(mismatch.iter().map(|s| (s, "42P10")))
+    {
+        let base = err_of(&core, &ctx_for("tenant-a", true), sql);
+        assert_eq!(base.0, code, "{sql}: {}", base.1);
+        each_viewer(|tenant, ap, ctx| {
+            assert_eq!(err_of(&core, ctx, sql), base, "{tenant} {ap} {sql}");
+        });
+    }
+    // 非公開列と存在しない列の応答は、名前を除いて同じ。
+    let ctx = ctx_for("tenant-a", true);
+    for from in ["FROM vn ORDER BY id", "FROM vn WHERE grp = 'k' ORDER BY id"] {
+        let hidden = err_of(&core, &ctx, &format!("{on} owner {from}"));
+        let absent = err_of(&core, &ctx, &format!("{on} nope {from}"));
+        assert_eq!(
+            (hidden.0, hidden.1.replace("owner", "nope")),
+            absent,
+            "{from}"
+        );
+    }
+}
+
+/// `ORDER BY` を直せば受理される形は、先頭一致を崩すと 42P10（未知列の判定が束縛より厳しく
+/// ならないこと）。束縛器が受理しない形は、直した文と崩した文のコードを両方固定する。
+// 大文字の列名・裸の値関数などを受理しないのは `DISTINCT ON` の無い同形と同じ。
+// tracked: #4586
+// intentional: docs/design/select-distinct-on.md
+#[test]
+fn prefix_mismatch_code_follows_name_resolution() {
+    let (core, _g) = build("sql25-don-ctx-valid-names", &ROWS, None);
+    let ctx = ctx_for("tenant-a", true);
+    exec_ddl(&core, &ctx, "CREATE VIEW vn AS SELECT grp, id FROM dv");
+    const CTE: &str = "WITH c AS (SELECT grp, id FROM dv) ";
+    let sources = [("", "dv"), ("", "vn"), (CTE, "c")];
+    let statement = |head: &str, from: &str, items: &str, tail: &str, order: &str| {
+        let items = items.replace("{from}", from);
+        format!("{head}SELECT DISTINCT ON (grp) {items} FROM {from}{tail} ORDER BY {order}")
+    };
+    let code = |sql: &str| {
+        core.execute_sql(&ctx, sql)
+            .map(|_| ())
+            .map_err(|e| e.wire_code().to_string())
+    };
+    let accepted = [
+        ("\"grp\"", ""),
+        ("{from}.grp", ""),
+        ("t.grp", " t"),
+        ("grp, CASE WHEN id > 1 THEN grp ELSE 'z' END", ""),
+        ("grp", " WHERE false OR true"),
+    ];
+    for (items, tail) in accepted {
+        for (head, from) in sources {
+            let good = statement(head, from, items, tail, "grp, id");
+            assert_eq!(code(&good), Ok(()), "{good}");
+            let broken = statement(head, from, items, tail, "id");
+            assert_eq!(code(&broken), Err("42P10".to_string()), "{broken}");
+        }
+    }
+    // 副問い合わせの述語は、表とビューでは受理し、`WITH` 主クエリでは受理しない。
+    for tail in [
+        " WHERE grp IN (SELECT grp FROM dw)",
+        " WHERE EXISTS (SELECT id FROM dw)",
+    ] {
+        for (head, from) in sources {
+            let (good_want, broken_want) = if head.is_empty() {
+                (Ok(()), "42P10")
+            } else {
+                (Err("42601".to_string()), "42601")
+            };
+            let good = statement(head, from, "grp", tail, "grp, id");
+            assert_eq!(code(&good), good_want, "{good}");
+            let broken = statement(head, from, "grp", tail, "id");
+            assert_eq!(code(&broken), Err(broken_want.to_string()), "{broken}");
+        }
+    }
+    let rejected = [
+        ("GRP", "", "42703", "42703"),
+        ("grp, ID", "", "42703", "42703"),
+        ("grp, current_schema", "", "42703", "42703"),
+        ("grp, current_user", "", "42703", "42703"),
+        ("grp", " WHERE GRP = 'k'", "42703", "42703"),
+        ("grp", " WHERE grp = current_user", "42703", "42703"),
+        ("grp, current_date", "", "0A000", "42P10"),
+        ("grp, CAST(id AS text)", "", "0A000", "42P10"),
+    ];
+    for (items, tail, good_code, broken_code) in rejected {
+        for (head, from) in sources {
+            let good = statement(head, from, items, tail, "grp, id");
+            assert_eq!(code(&good), Err(good_code.to_string()), "{good}");
+            let broken = statement(head, from, items, tail, "id");
+            assert_eq!(code(&broken), Err(broken_code.to_string()), "{broken}");
+        }
+    }
+    // `DISTINCT ON` を外した同じ形も、名前の解決は同じ。
+    for sql in [
+        "SELECT GRP FROM dv",
+        "SELECT grp, current_user FROM dv",
+        "SELECT grp, current_schema FROM vn",
+    ] {
+        assert_eq!(code(sql), Err("42703".to_string()), "{sql}");
+    }
+    // 列別名（ビュー・CTE・派生表）は別名が公開名で、元の列名は見えない。
+    exec_ddl(
+        &core,
+        &ctx,
+        "CREATE VIEW va (a, b) AS SELECT grp, owner FROM dv",
+    );
+    for (head, from) in [
+        ("", "va"),
+        ("WITH c (a, b) AS (SELECT grp, owner FROM dv) ", "c"),
+        ("", "(SELECT grp, owner FROM dv) s (a, b)"),
+    ] {
+        let on = format!("{head}SELECT DISTINCT ON (a) a FROM {from}");
+        let good = format!("{on} ORDER BY a, b");
+        assert_eq!(code(&good), Ok(()), "{good}");
+        for (tail, want) in [
+            (" ORDER BY b", "42P10"),
+            (" WHERE a = 'k' ORDER BY b", "42P10"),
+            (" ORDER BY grp", "42703"),
+            (" WHERE grp = 'k' ORDER BY b", "42703"),
+        ] {
+            let broken = format!("{on}{tail}");
+            assert_eq!(code(&broken), Err(want.to_string()), "{broken}");
+        }
+    }
+}
+
+/// ON 式・`ORDER BY` 式の内側の裸の `true`・`false`・`null` は定数（投影・`WHERE` と同じ）で、
+/// 先頭不一致は 42P10。同じ式に未知列があれば 42703。式の中の引用付き `"true"` は裸の語と
+/// 区別できず定数扱い（PostgreSQL は列参照で 42703）。キー全体の `"true"` は列参照のまま。
+// tracked: #4586
+// intentional: docs/design/select-distinct-on.md
+#[test]
+fn constant_words_inside_keys_are_not_unknown_columns() {
+    let (core, _g) = build("sql25-don-ctx-key-constants", &ROWS, None);
+    let ctx = ctx_for("tenant-a", true);
+    exec_ddl(&core, &ctx, "CREATE VIEW vn AS SELECT grp, id FROM dv");
+    const CTE: &str = "WITH c AS (SELECT grp, id FROM dv) ";
+    for (head, from) in [
+        ("", "dv"),
+        ("", "vn"),
+        (CTE, "c"),
+        ("", "(SELECT grp, id FROM dv) s"),
+    ] {
+        for word in ["true", "FALSE", "null", "\"true\""] {
+            let key = |col: &str| format!("CASE WHEN {col} = 'k' THEN {word} ELSE {word} END");
+            for (col, want) in [("grp", "42P10"), ("nope", "42703")] {
+                let key = key(col);
+                for sql in [
+                    format!("{head}SELECT DISTINCT ON ({key}) grp FROM {from} ORDER BY id"),
+                    format!("{head}SELECT DISTINCT ON (grp) grp FROM {from} ORDER BY {key}, grp"),
+                ] {
+                    assert_eq!(err_of(&core, &ctx, &sql).0, want, "{sql}");
+                }
+            }
+        }
+        let sql = format!("{head}SELECT DISTINCT ON (grp) grp FROM {from} ORDER BY \"true\", grp");
+        assert_eq!(err_of(&core, &ctx, &sql).0, "42703", "{sql}");
+    }
+}
+
+fn exec_ddl(core: &EngineCore, ctx: &PolicyContext, sql: &str) {
+    let mut session = engine::sql::mode::SessionState::default();
+    session.allow_ddl();
+    core.execute_sql_in_session(ctx, &mut session, sql)
+        .unwrap_or_else(|e| panic!("{sql}: {e}"));
 }

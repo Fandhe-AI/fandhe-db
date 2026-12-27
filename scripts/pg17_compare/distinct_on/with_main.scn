@@ -19,3 +19,44 @@ Q WITH c AS (SELECT grp, id FROM dv) SELECT DISTINCT ON (c.grp) c.grp, c.id, dw.
 Q WITH c AS (SELECT grp, id FROM dv) SELECT DISTINCT ON (c.grp) c.grp, c.id, dw.tag FROM c LEFT JOIN dw ON c.id = dw.id ORDER BY c.grp, c.id DESC
 Q SELECT DISTINCT ON (s.grp) s.grp, s.id, dw.tag FROM (SELECT grp, id FROM dv) s JOIN dw ON s.id = dw.id ORDER BY s.grp, s.id DESC
 Q WITH c AS (SELECT grp, id FROM dv) SELECT DISTINCT ON (c.grp) c.grp, c.id FROM c JOIN dw ON c.id = dw.id ORDER BY c.id
+Q WITH c AS (SELECT grp, id FROM dv) SELECT DISTINCT ON (nope) grp FROM c ORDER BY id
+Q WITH c AS (SELECT grp, id FROM dv) SELECT DISTINCT ON (id) grp FROM c ORDER BY grp
+Q WITH c AS (SELECT grp, id FROM dv) SELECT DISTINCT ON (grp) nope FROM c ORDER BY id
+Q WITH c AS (SELECT grp, id FROM dv) SELECT DISTINCT ON (grp) grp FROM c WHERE nope = 1 ORDER BY id
+Q WITH c AS (SELECT grp, id FROM dv) SELECT DISTINCT ON (grp) upper(nope) FROM c ORDER BY id
+Q WITH c AS (SELECT grp, id FROM dv) SELECT DISTINCT ON (grp) owner FROM c ORDER BY id
+Q WITH c AS (SELECT grp, id FROM dv) SELECT DISTINCT ON (grp) grp AS g FROM c WHERE g = 'k' ORDER BY id
+Q WITH c AS (SELECT grp, id FROM dv) SELECT DISTINCT ON (grp) grp FROM c WHERE true ORDER BY id
+Q SELECT DISTINCT ON (grp) nope FROM dv ORDER BY id
+Q SELECT DISTINCT ON (grp) grp FROM dv WHERE nope = 1 ORDER BY id
+Q SELECT DISTINCT ON (grp) nope FROM (SELECT grp, id FROM dv) s ORDER BY id
+Q (SELECT DISTINCT ON (grp) nope FROM dv ORDER BY id) UNION SELECT 'a'
+Q WITH RECURSIVE r AS (SELECT grp, id FROM dv UNION ALL SELECT grp, id FROM r WHERE id < 0) SELECT DISTINCT ON (grp) nope FROM r ORDER BY id
+Q CREATE VIEW vv AS SELECT grp, id FROM dv
+Q SELECT DISTINCT ON (grp) nope FROM vv ORDER BY id
+Q SELECT DISTINCT ON (grp) owner FROM vv ORDER BY id
+Q WITH c AS (SELECT grp FROM dv) SELECT DISTINCT ON (grp) grp FROM c ORDER BY id
+Q WITH c AS (SELECT grp, id FROM dv) SELECT DISTINCT ON (CASE WHEN grp = 'k' THEN true ELSE true END) grp FROM c ORDER BY id
+Q WITH c AS (SELECT grp, id FROM dv) SELECT DISTINCT ON (grp) grp FROM c ORDER BY CASE WHEN grp = 'k' THEN true ELSE true END, grp
+Q WITH c AS (SELECT grp, id FROM dv) SELECT DISTINCT ON (CASE WHEN grp = 'k' THEN false ELSE false END) grp FROM c ORDER BY id
+Q WITH c AS (SELECT grp, id FROM dv) SELECT DISTINCT ON (grp) grp FROM c ORDER BY CASE WHEN grp = 'k' THEN false ELSE false END, grp
+Q WITH c AS (SELECT grp, id FROM dv) SELECT DISTINCT ON (CASE WHEN grp = 'k' THEN null ELSE null END) grp FROM c ORDER BY id
+Q WITH c AS (SELECT grp, id FROM dv) SELECT DISTINCT ON (grp) grp FROM c ORDER BY CASE WHEN grp = 'k' THEN null ELSE null END, grp
+Q WITH c AS (SELECT grp, id FROM dv) SELECT DISTINCT ON (CASE WHEN nope = 'k' THEN true ELSE true END) grp FROM c ORDER BY id
+Q WITH c AS (SELECT grp, id FROM dv) SELECT DISTINCT ON (grp) grp FROM c ORDER BY CASE WHEN nope = 'k' THEN true ELSE true END, grp
+Q WITH c AS (SELECT grp, id FROM dv) SELECT DISTINCT ON (CASE WHEN nope = 'k' THEN false ELSE false END) grp FROM c ORDER BY id
+Q WITH c AS (SELECT grp, id FROM dv) SELECT DISTINCT ON (grp) grp FROM c ORDER BY CASE WHEN nope = 'k' THEN false ELSE false END, grp
+Q WITH c AS (SELECT grp, id FROM dv) SELECT DISTINCT ON (CASE WHEN nope = 'k' THEN null ELSE null END) grp FROM c ORDER BY id
+Q WITH c AS (SELECT grp, id FROM dv) SELECT DISTINCT ON (grp) grp FROM c ORDER BY CASE WHEN nope = 'k' THEN null ELSE null END, grp
+Q SELECT DISTINCT ON (CASE WHEN grp = 'k' THEN true ELSE true END) grp FROM dv ORDER BY id
+Q SELECT DISTINCT ON (grp) grp FROM dv ORDER BY CASE WHEN grp = 'k' THEN true ELSE true END, grp
+Q SELECT DISTINCT ON (CASE WHEN grp = 'k' THEN false ELSE false END) grp FROM dv ORDER BY id
+Q SELECT DISTINCT ON (grp) grp FROM dv ORDER BY CASE WHEN grp = 'k' THEN false ELSE false END, grp
+Q SELECT DISTINCT ON (CASE WHEN grp = 'k' THEN null ELSE null END) grp FROM dv ORDER BY id
+Q SELECT DISTINCT ON (grp) grp FROM dv ORDER BY CASE WHEN grp = 'k' THEN null ELSE null END, grp
+Q SELECT DISTINCT ON (CASE WHEN nope = 'k' THEN true ELSE true END) grp FROM dv ORDER BY id
+Q SELECT DISTINCT ON (grp) grp FROM dv ORDER BY CASE WHEN nope = 'k' THEN true ELSE true END, grp
+Q SELECT DISTINCT ON (CASE WHEN nope = 'k' THEN false ELSE false END) grp FROM dv ORDER BY id
+Q SELECT DISTINCT ON (grp) grp FROM dv ORDER BY CASE WHEN nope = 'k' THEN false ELSE false END, grp
+Q SELECT DISTINCT ON (CASE WHEN nope = 'k' THEN null ELSE null END) grp FROM dv ORDER BY id
+Q SELECT DISTINCT ON (grp) grp FROM dv ORDER BY CASE WHEN nope = 'k' THEN null ELSE null END, grp

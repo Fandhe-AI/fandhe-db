@@ -1384,3 +1384,29 @@ fn values_follow_reset_search_path() {
     run(&core, &mut s, "RESET search_path");
     assert_eq!(run(&core, &mut s, sql), cells(&[&text("public")]));
 }
+
+/// Issue #4586: `current_schema()` を内側で受理する入口（#4530）でも、`DISTINCT ON` は閉じたまま。
+// tracked: #4586
+// intentional: docs/design/select-distinct-on.md
+#[test]
+fn distinct_on_stays_closed_in_entries_that_accept_schema_functions() {
+    let (core, _g) = world("sql4586-distinct-on-entries", false);
+    let mut s = session_for("alice");
+    run(&core, &mut s, "SET search_path TO s0, public");
+    for inner in [
+        "SELECT DISTINCT ON (ns) ns, current_schema() FROM n ORDER BY ns",
+        "SELECT DISTINCT ON (current_schema()) 1",
+    ] {
+        for sql in [
+            format!("EXPLAIN {inner}"),
+            format!("DECLARE c CURSOR FOR {inner}"),
+            format!("INSERT INTO n (id, ns) {inner}"),
+            format!("CREATE TABLE ct AS {inner}"),
+        ] {
+            let r = run(&core, &mut s, &sql);
+            assert!(r.starts_with("0A000|"), "{sql}: {r}");
+        }
+        let r = copy_rows(&core, &s, None, inner);
+        assert!(r.starts_with("0A000|"), "COPY {inner}: {r}");
+    }
+}
