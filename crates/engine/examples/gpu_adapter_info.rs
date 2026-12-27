@@ -27,10 +27,10 @@ fn block_on<F: std::future::Future>(fut: F) -> Result<F::Output, ()> {
 
     let waker = Waker::noop();
     let mut cx = Context::from_waker(waker);
-    let mut boxed = Box::pin(fut);
+    let mut pinned = std::pin::pin!(fut);
     let deadline = std::time::Instant::now() + POLL_DEADLINE;
     loop {
-        match boxed.as_mut().poll(&mut cx) {
+        match pinned.as_mut().poll(&mut cx) {
             Poll::Ready(v) => return Ok(v),
             Poll::Pending => {
                 if std::time::Instant::now() >= deadline {
