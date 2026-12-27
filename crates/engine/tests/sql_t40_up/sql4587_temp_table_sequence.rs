@@ -594,6 +594,8 @@ fn other_temp_paths_stay_rejected() {
     ] {
         assert_eq!(code(auto(&core, &mut s, q)), want, "{q}");
     }
+    let copy = "COPY (SELECT nextval('sq') FROM tt) TO STDOUT";
+    assert!(core.begin_copy(&ctx("alice"), &s, copy).is_err());
     let mut txn = core.new_session_transaction();
     tx(&core, &mut s, &mut txn, "BEGIN").unwrap();
     assert_eq!(

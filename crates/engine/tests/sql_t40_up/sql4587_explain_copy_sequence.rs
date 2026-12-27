@@ -360,6 +360,11 @@ fn unsupported_forms_stay_rejected_inside_explain() {
             assert!(auto(&core, &mut s, &sql).is_err(), "{sql}");
         }
     }
+    // `INSERT ... SELECT` の内側は、`EXPLAIN` でも受理しない。
+    for prefix in ["EXPLAIN", "EXPLAIN (FORMAT JSON)", "EXPLAIN ANALYZE"] {
+        let sql = format!("{prefix} INSERT INTO e0 (a) SELECT nextval('sq') FROM t");
+        assert_eq!(code(auto(&core, &mut s, &sql)), "0A000", "{sql}");
+    }
     assert_eq!(consumed(&core, &mut s), 0);
 }
 
@@ -573,8 +578,7 @@ fn unsupported_forms_stay_rejected_inside_copy() {
     assert_eq!(consumed(&core, &mut s), 0);
 }
 
-/// 引用付きの `"null"` という名前の列は定数の `NULL` と区別されないため、採番を黙って省かず拒否する
-/// （PostgreSQL は受理する）。
+/// 引用付きの `"null"` という名前の列を採番項目の式で参照する形は、採番を黙って省かず拒否する。
 // tracked: #4587
 #[test]
 fn column_named_null_is_rejected_instead_of_skipping_the_call() {
@@ -588,4 +592,82 @@ fn column_named_null_is_rejected_instead_of_skipping_the_call() {
         assert_eq!(code(auto(&core, &mut s, sql)), "0A000", "{sql}");
     }
     assert_eq!(consumed(&core, &mut s), 0);
+}
+
+/// 自テナントの SCHEMA へ解決する名前でも、`COPY` は素の `SELECT` と同じ解決で採番する（自動コミットと、
+/// 明示 Tx の最初の書き込み文）。
+#[test]
+fn copy_resolves_search_path_like_the_select() {
+    let (core, _g, mut s) = setup("sql4587x_copy_schema");
+    for sql in [
+        "CREATE SCHEMA q",
+        "CREATE TABLE q.u (a INTEGER)",
+        "INSERT INTO q.u (a) VALUES (1)",
+        "CREATE SEQUENCE q.s",
+        "SET search_path = q",
+    ] {
+        auto(&core, &mut s, sql).unwrap();
+    }
+    let sql = "COPY (SELECT nextval('s'), a FROM u) TO STDOUT";
+    let got = copy_rows(core.begin_copy(&ctx("alice"), &s, sql));
+    assert_eq!(got, pairs(&[(1, 1)]));
+    let mut txn = core.new_session_transaction();
+    tx(&core, &mut s, &mut txn, "BEGIN").unwrap();
+    let got = copy_rows(core.begin_copy_in_txn(&ctx("alice"), &s, &mut txn, sql));
+    assert_eq!(got, pairs(&[(2, 1)]));
+    tx(&core, &mut s, &mut txn, "COMMIT").unwrap();
+    assert_eq!(next(&core, &mut s, "s"), 3);
+}
+
+/// ビューが公開しない列は、`EXPLAIN`・`COPY` の内側でも読めない。
+#[test]
+fn view_hidden_columns_stay_hidden_inside_explain_and_copy() {
+    let (core, _g, mut s) = setup("sql4587x_view");
+    for sql in [
+        "CREATE TABLE p (a INTEGER, secret INTEGER)",
+        "INSERT INTO p (a, secret) VALUES (1, 2)",
+        "CREATE VIEW pv AS SELECT a FROM p",
+    ] {
+        auto(&core, &mut s, sql).unwrap();
+    }
+    let body = "SELECT secret + nextval('sq') FROM pv";
+    for prefix in ["EXPLAIN", "EXPLAIN ANALYZE"] {
+        let sql = format!("{prefix} {body}");
+        assert_eq!(code(auto(&core, &mut s, &sql)), "42703", "{sql}");
+    }
+    assert_eq!(copy(&core, &s, body), Err("42703"));
+    assert_eq!(consumed(&core, &mut s), 0);
+}
+
+/// DDL を積んだ Tx の拡張クエリは、包んだ形の Describe と Execute が同じ可否になる。
+#[test]
+fn describe_after_ddl_matches_execute() {
+    for ddl in [
+        "CREATE TABLE u (a INTEGER)",
+        "DROP SEQUENCE other",
+        "CREATE ROLE r9",
+    ] {
+        for prefix in ["EXPLAIN", "EXPLAIN ANALYZE"] {
+            let (core, _g, mut s) = setup("sql4587x_describe");
+            auto(&core, &mut s, "CREATE SEQUENCE other").unwrap();
+            let sql = format!("{prefix} SELECT nextval('sq') FROM t");
+            let parsed = core.parse_sql(&sql).unwrap();
+            let mut txn = core.new_session_transaction();
+            tx(&core, &mut s, &mut txn, "BEGIN").unwrap();
+            tx(&core, &mut s, &mut txn, ddl).unwrap();
+            let described = core
+                .describe_parsed_in_txn(&s, &txn, &parsed)
+                .err()
+                .map(|e| e.wire_code());
+            if txn.status() != engine::sql::transaction::TransactionStatus::InTransaction {
+                assert_eq!(described, Some("0A000"), "{ddl}: {sql}");
+                continue;
+            }
+            assert_eq!(
+                described,
+                verdict(tx(&core, &mut s, &mut txn, &sql)),
+                "{ddl}: {sql}"
+            );
+        }
+    }
 }

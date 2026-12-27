@@ -23013,7 +23013,7 @@ impl EngineCore {
         // `currval` の状態は `Arc` 共有のため、写しで実行しても接続のセッションへ反映される。
         let mut run_session = session.clone();
         let parsed = ParsedSql::Statement(crate::sql::allowlist::Statement::Scan(scan.clone()));
-        match self.execute_in_active_txn_inner(ctx, &mut run_session, txn, &parsed)? {
+        match self.execute_in_active_txn(ctx, &mut run_session, txn, &parsed)? {
             crate::sql::SqlOutcome::Query(result) => Ok(result),
             _ => Err(SqlSurfaceError::Internal {
                 detail: "sequence scan did not return a query result".to_string(),

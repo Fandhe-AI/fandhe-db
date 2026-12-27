@@ -367,9 +367,13 @@ fn copy_to_numbers_rows_on_simple_and_extended_queries() {
     assert!(!failed);
     assert_eq!(copied, vec!["7\t10\n", "8\t20\n"]);
 
-    send_simple_query(&mut stream, "SELECT nextval('s')");
-    let (_, rows, _) = read_until_ready(&mut stream);
-    assert!(rows[0].ends_with('9'), "{rows:?}");
+    send_simple_query(
+        &mut stream,
+        "COPY (SELECT nextval('s') AS v, n FROM t) TO STDOUT (FORMAT csv, HEADER)",
+    );
+    let (copied, _, failed) = read_until_ready(&mut stream);
+    assert!(!failed);
+    assert_eq!(copied, vec!["v,n\n", "9,10\n", "10,20\n"]);
 }
 
 /// 拡張クエリの `EXPLAIN`（Issue #4587）: Describe と静的な実行は値を消費せず、`ANALYZE` は行数分を消費する。
