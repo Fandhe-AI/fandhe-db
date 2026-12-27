@@ -1261,7 +1261,7 @@ pub enum BoundExpr {
     /// `json_*` 関数・`to_json`・`json_build_*` の束縛結果（Issue #2180。束縛・評価は
     /// `sql::json_fn`）。
     JsonTextFn(Box<crate::sql::json_fn::BoundJsonFn>),
-    /// 配列関数（`array_length`／`cardinality`／`array_append`／`array_prepend`／`array_cat`／
+    /// 配列関数（`array_length`／`array_upper`／`cardinality`／`array_append`／`array_prepend`／`array_cat`／
     /// `array_position`／`array_remove`／`array_to_string`）の束縛結果（TABLE-35・Issue #1604。
     /// 束縛・評価は `sql::array_fn`）。
     ArrayFn(Box<crate::sql::array_fn::BoundArrayFn>),
@@ -14777,6 +14777,14 @@ mod tests {
     #[test]
     fn bool_aggregates_are_reserved_function_names() {
         for name in ["bool_and", "BOOL_OR", "every"] {
+            assert!(is_reserved_function_name(name), "{name}");
+        }
+    }
+
+    /// `array_upper` は組み込みの配列関数名として予約される（同名の UDF は定義できない）。
+    #[test]
+    fn array_upper_is_a_reserved_function_name() {
+        for name in ["array_upper", "ARRAY_UPPER"] {
             assert!(is_reserved_function_name(name), "{name}");
         }
     }

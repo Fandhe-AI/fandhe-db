@@ -91,6 +91,7 @@ const FUNCTIONS: &[&str] = &[
     "jsonb_path_match",
     // 配列・全文
     "array_length",
+    "array_upper",
     "cardinality",
     "array_append",
     "array_prepend",

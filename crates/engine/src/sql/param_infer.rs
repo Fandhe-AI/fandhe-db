@@ -170,7 +170,7 @@ fn builtin_return_type(name: &str) -> Ty {
         "l2_normalize" | "subvector" | "binary_quantize" => Ty::Untyped,
         "length" | "position" => Ty::Known(scalar("?column?", ColumnType::Integer)),
         // 配列関数（Issue #1604）。配列を返すものは `$n` の型付け対象外（Double と誤推論しない）。
-        "array_length" | "cardinality" | "array_position" => {
+        "array_length" | "array_upper" | "cardinality" | "array_position" => {
             Ty::Known(scalar("?column?", ColumnType::Integer))
         }
         "array_to_string" => Ty::Known(PreparedParamType::Text),

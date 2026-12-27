@@ -1,4 +1,4 @@
-//! 配列関数（`array_length`／`cardinality`／`array_append`／`array_prepend`／`array_cat`／
+//! 配列関数（`array_length`／`array_upper`／`cardinality`／`array_append`／`array_prepend`／`array_cat`／
 //! `array_position`／`array_remove`／`array_to_string`）の束縛と評価
 //! （対象ビヘイビア: TABLE-35。Issue #1604 のポインタ）。
 //!
@@ -62,7 +62,7 @@ pub struct BoundArrayFn {
 }
 
 impl BoundArrayFn {
-    /// 結果が int4 か（`array_length`・`cardinality`・`array_position`。結果列の型 OID を 23 にする）。
+    /// 結果が int4 か（`array_length`・`array_upper`・`cardinality`・`array_position`。結果列の型 OID を 23 にする）。
     pub(crate) fn result_is_int4(&self) -> bool {
         matches!(
             self.kind,
@@ -76,6 +76,7 @@ pub(crate) fn is_array_fn_name(lower: &str) -> bool {
     matches!(
         lower,
         "array_length"
+            | "array_upper"
             | "cardinality"
             | "array_append"
             | "array_prepend"
@@ -328,7 +329,9 @@ pub(super) fn bind_array_fn(
         ));
     }
     match name {
-        "array_length" => {
+        // 配列の下限は常に 1（下限つきリテラルは受理しない）なので、`array_upper` の値は
+        // `array_length` と一致し、束縛種別を共有する。
+        "array_length" | "array_upper" => {
             let [a, d] = args else {
                 return Err(arity_error(name, "2", args.len()));
             };

@@ -1,4 +1,4 @@
-//! 配列関数（`array_length`／`cardinality`／`array_append`／`array_prepend`／`array_cat`／
+//! 配列関数（`array_length`／`array_upper`／`cardinality`／`array_append`／`array_prepend`／`array_cat`／
 //! `array_position`／`array_remove`／`array_to_string`。対象ビヘイビア: TABLE-35。Issue #1604）の
 //! 結合テスト。
 //!
@@ -158,6 +158,58 @@ fn length_and_cardinality_follow_pg_null_and_empty_rules() {
     assert_eq!(c("cardinality(nums)", 3), Cell::Null);
     assert_eq!(c("array_length(tags, 1)", 2), int(3));
     assert_eq!(c("array_length(tags, 1)", 3), Cell::Null);
+}
+
+/// `array_upper` は PostgreSQL 17.11 の実測値と一致する（配列の下限は常に 1）。
+#[test]
+fn array_upper_follows_pg_values() {
+    let (path, _g) = setup("afn-upper");
+    let core = core_at(&path);
+    let q = |e: &str| first_cell(&core, &format!("SELECT {e}"));
+    assert_eq!(q("array_upper(ARRAY[1,2,3], 1)"), int(3));
+    assert_eq!(q("pg_catalog.array_upper(ARRAY['a','b'], 1)"), int(2));
+    for e in [
+        "array_upper(ARRAY[1,2,3], 2)",
+        "array_upper(ARRAY[1,2,3], 0)",
+        "array_upper(ARRAY[1,2,3], -1)",
+        "array_upper(ARRAY[1,2,3], NULL)",
+        "array_upper(ARRAY[]::int[], 1)",
+        "array_upper(NULL::int[], 1)",
+    ] {
+        assert_eq!(q(e), Cell::Null, "{e}");
+    }
+    assert_eq!(q("array_upper((ARRAY[1,2,3])[2:3], 1)"), int(2));
+    assert_eq!(q("array_upper(ARRAY[NULL, NULL]::int[], 1)"), int(2));
+    assert_eq!(q("array_upper(ARRAY[1.5::float8], 1)"), int(1));
+    let c =
+        |e: &str, id: u64| first_cell(&core, &format!("SELECT {e} FROM t WHERE id = {id} LIMIT 1"));
+    assert_eq!(c("array_upper(tags, 1)", 2), int(3));
+    assert_eq!(c("array_upper(tags, 1)", 3), Cell::Null);
+    let r = select(&core, "alice", "SELECT array_upper(ARRAY[1], 1)");
+    assert!(matches!(
+        r.columns.as_slice(),
+        [ColumnMeta::Computed { .. } | ColumnMeta::Scalar { .. }]
+    ));
+}
+
+#[test]
+fn array_upper_errors_follow_array_length() {
+    let (path, _g) = setup("afn-upper-err");
+    let core = core_at(&path);
+    for (sql, want) in [
+        ("SELECT array_upper(1, 1)", "42883"),
+        ("SELECT array_upper(ARRAY[1])", "42883"),
+        ("SELECT array_upper(NULL, 1)", "42804"),
+        ("SELECT array_upper('{1,2}', 1)", "42804"),
+        // 非整数の次元は `array_length` と同じ応答（PG は 42883。既知差分）。
+        ("SELECT array_upper(ARRAY[1], 1.5)", "0A000"),
+        // 多次元配列は本 DB に無い。
+        ("SELECT array_upper(ARRAY[[1,2],[3,4]], 1)", "0A000"),
+        // 下限つきリテラルは受理しない。
+        ("SELECT array_upper('[2:4]={1,2,3}'::int[], 1)", "22P02"),
+    ] {
+        assert_eq!(code(&core, sql), want, "{sql}");
+    }
 }
 
 #[test]
