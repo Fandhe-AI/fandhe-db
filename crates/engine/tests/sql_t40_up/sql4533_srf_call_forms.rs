@@ -1377,3 +1377,118 @@ fn expanded_jsonb_elements_order_by_value() {
         assert!(row.contains(digit), "{got:?}");
     }
 }
+
+// ---- 列参照の無い順位付け・向き指定の検証 -----------------------------------
+
+#[test]
+fn ranking_over_a_join_without_any_column_reference_counts_visible_rows() {
+    let (core, _g) = open();
+    // 暗黙の `id` を持たない表（隠し列は宣言した列から選ぶ）。
+    exec(&core, "alice", "CREATE TABLE nk (a int, b text)");
+    exec(&core, "alice", "INSERT INTO nk VALUES (1, 'x')");
+    let cases = [
+        (
+            "SELECT row_number() OVER () FROM s JOIN g ON s.id = g.id",
+            vec![vec![n(1)], vec![n(2)], vec![n(3)], vec![n(4)]],
+        ),
+        (
+            "SELECT rank() OVER (), dense_rank() OVER () AS d FROM s JOIN g ON s.id = g.id LIMIT 2",
+            vec![vec![n(1), n(1)], vec![n(1), n(1)]],
+        ),
+        (
+            "SELECT row_number() OVER () FROM g AS x CROSS JOIN g AS y LIMIT 3 OFFSET 14",
+            vec![vec![n(15)], vec![n(16)]],
+        ),
+        (
+            "SELECT row_number() OVER () FROM nk, g WHERE nk.a = g.gid",
+            vec![vec![n(1)]],
+        ),
+        (
+            "SELECT row_number() OVER () FROM nk AS t LEFT JOIN g ON t.a = g.gid",
+            vec![vec![n(1)]],
+        ),
+    ];
+    for (sql, expected) in &cases {
+        assert_eq!(&rows(&core, "alice", sql), expected, "{sql}");
+    }
+    assert_eq!(
+        names(&core, "alice", cases[1].0),
+        ["rank", "d"],
+        "隠し列は結果に出ない"
+    );
+    add_other_tenants(&core);
+    for (sql, expected) in &cases {
+        assert_eq!(&rows(&core, "alice", sql), expected, "{sql}");
+    }
+}
+
+/// 隠し列は権限の判定を変えない（表の `SELECT` があれば通り、無ければ `42501`）。
+#[test]
+fn ranking_without_column_references_keeps_the_table_privilege_rule() {
+    let path = unique_db_path("sql4533-rank-acl");
+    let _g = CleanupGuard(path.clone());
+    let core = EngineCore::from_storage(
+        Storage::open(&path).expect("open storage"),
+        Box::new(CpuScalarProvider),
+    );
+    let mut ddl = ddl_session();
+    for q in [
+        "CREATE ROLE ra",
+        "CREATE ROLE rb",
+        "CREATE TABLE s (id int PRIMARY KEY, v int)",
+        "CREATE TABLE u (id int PRIMARY KEY, v int)",
+        "INSERT INTO s VALUES (1, 1)",
+        "INSERT INTO u VALUES (1, 1)",
+    ] {
+        auto(&core, "alice", &mut ddl, q);
+    }
+    for q in ["GRANT SELECT ON s TO rb", "GRANT SELECT (v) ON u TO rb"] {
+        auto(&core, "alice", &mut owner_session(), q);
+    }
+    let run_as_rb = |sql: &str| {
+        core.execute_sql_in_session(&ctx("alice"), &mut acl_session(), sql)
+            .map(|_| ())
+            .map_err(|e| e.wire_code())
+    };
+    let granted = "SELECT row_number() OVER () FROM s AS a JOIN s AS b ON a.v = b.v";
+    assert_eq!(run_as_rb(granted), Ok(()));
+    // 列単位の付与だけでは通さない（PostgreSQL より厳しい）。
+    // tracked: #4533
+    let column_only = "SELECT row_number() OVER () FROM u AS a JOIN u AS b ON a.v = b.v";
+    assert_eq!(run_as_rb(column_only), Err("42501"));
+}
+
+// tracked: #4533
+/// 窓の定義に向き指定以外が続く形は、JOIN の上の窓を受理する前と同じ拒否のままにする。
+#[test]
+fn join_window_specs_beyond_direction_stay_rejected() {
+    let (core, _g) = open();
+    let mut failures = Vec::new();
+    for spec in [
+        "ORDER BY g.gid ROWS UNBOUNDED PRECEDING",
+        "ORDER BY g.gid RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW",
+        "ORDER BY g.gid DESC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW",
+        "ORDER BY g.gid + 1",
+        "ORDER BY g.gid ASC DESC",
+        "ORDER BY g.gid NULLS",
+        "ORDER BY g.label COLLATE \"C\"",
+        "ORDER BY g.gid foo",
+        "ORDER BY g.gid, s.id foo",
+        "PARTITION BY s.id ROWS UNBOUNDED PRECEDING",
+        "PARTITION BY s.id + 1 ORDER BY g.gid",
+        "PARTITION BY s.id foo",
+        "ROWS UNBOUNDED PRECEDING",
+    ] {
+        let sql = format!("SELECT s.id, row_number() OVER ({spec}) FROM s JOIN g ON s.id = g.id");
+        match outcome(&core, &sql) {
+            Ok(()) => failures.push(format!("{spec}: accepted")),
+            Err((code, message)) => {
+                assert_no_internal_name(&sql, &message);
+                if code != "42601" {
+                    failures.push(format!("{spec}: {code} {message}"));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

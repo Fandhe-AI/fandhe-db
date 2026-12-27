@@ -16,3 +16,7 @@ Q SELECT * FROM (SELECT s.id, g.label, row_number() OVER (PARTITION BY s.id ORDE
 Q SELECT s.id, g.gid, rank() OVER (ORDER BY g.id), dense_rank() OVER (ORDER BY g.id) FROM s JOIN g ON s.id = g.id ORDER BY g.gid
 Q SELECT s.id, g.gid, rank() OVER w, dense_rank() OVER w FROM s JOIN g ON s.id = g.id WINDOW w AS (ORDER BY g.id) ORDER BY g.gid
 Q SELECT g.gid, rank() OVER (PARTITION BY s.name ORDER BY g.id DESC), dense_rank() OVER (PARTITION BY s.id ORDER BY s.name) FROM s JOIN g ON s.id = g.id ORDER BY g.gid
+# 列参照の無い順位付け（窓も文の ORDER BY も列を持たない）。
+Q SELECT row_number() OVER () FROM s JOIN g ON s.id = g.id
+Q SELECT rank() OVER (), dense_rank() OVER () AS d FROM s JOIN g ON s.id = g.id
+Q SELECT row_number() OVER () FROM g AS x CROSS JOIN g AS y

@@ -56,3 +56,7 @@ Q SELECT a.id, row_number() OVER (PARTITION BY a.raw) FROM w a JOIN w b ON a.id 
 Q SELECT a.id, row_number() OVER (ORDER BY a.jb) FROM w a JOIN w b ON a.id = b.id
 Q SELECT a.id, row_number() OVER (ORDER BY a.j) FROM w a JOIN w b ON a.id = b.id
 Q SELECT a.id, row_number() OVER (ORDER BY a.id) FROM w a JOIN w b ON a.id = b.id ORDER BY a.jb
+# JOIN の窓の定義に向き指定以外が続く形。
+Q SELECT s.id, row_number() OVER (ORDER BY g.gid ROWS UNBOUNDED PRECEDING) FROM s JOIN g ON s.id = g.id
+Q SELECT s.id, row_number() OVER (ORDER BY g.gid + 1) FROM s JOIN g ON s.id = g.id
+Q SELECT s.id, row_number() OVER (PARTITION BY s.id + 1 ORDER BY g.gid) FROM s JOIN g ON s.id = g.id

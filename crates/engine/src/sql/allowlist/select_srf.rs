@@ -99,8 +99,9 @@ fn parse_item(item: &[Token]) -> Option<Item<'_>> {
     })
 }
 
-/// `ORDER BY` の 1 キーを `(キー, 向きの指定)` に分ける。列参照と序数だけを受け付ける。
-fn parse_order_key(key: &[Token]) -> Option<(&Token, &[Token])> {
+/// `ORDER BY` の 1 キーを `(キー, 向きの指定)` に分ける。列参照と序数だけを受け付け、後ろは
+/// `ASC`／`DESC` と `NULLS FIRST`／`NULLS LAST` に限る。文全体の `ORDER BY` と `join_window` の窓が共有する。
+pub(super) fn parse_order_key(key: &[Token]) -> Option<(&Token, &[Token])> {
     let (head, rest) = key.split_first()?;
     if !(is_column(head) || matches!(head, Token::Number(_))) {
         return None;
