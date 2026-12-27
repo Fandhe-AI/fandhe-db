@@ -4770,3 +4770,12 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - **挙動の変更**: 従来の `42601`・`42883`・`0A000` の一部が結果を返す。
 - テスト: `sql_t40_up/sql4533_srf_call_forms.rs`・`wire_sql/wire_srf_call_forms.rs`。PG17 照合: `scripts/pg17_compare/srf_call_forms/`。
 - 記録先: `system-catalog-tenant-boundary.md`「P10 の実装（#4533）」。
+
+## Issue #4531: テナントで名前空間を分けた `pg_advisory_lock`
+
+- 追加: `advisory_lock.rs`（ロック表）・`sql/advisory_lock_fn.rs`（専用形）。`SessionState` が所有者ハンドルを持つ。
+- ロックの取得後、`READ COMMITTED` で表を読む前（`READ ONLY` は読んだ後でも）の明示 Tx は読み取りスナップショットと登録を開き直す（D8）。
+- **挙動の変更**: 4 関数を受理し、関数名 11 個を予約名にする。公開 enum の variant を追加した（CHANGELOG の BREAKING CHANGE）。
+- 対象外: `$n` の引数、`*_shared`・`*_xact_*`、専用形以外の位置（#3562）。`pg_locks`（#3346）。
+- テスト: `sql_t40_up/sql4531_advisory_lock.rs`・`sql4531_advisory_lock_wait.rs`・`wire_sql/wire_advisory_lock.rs`・`wire4531_advisory_lock_disconnect.rs`。PG17 照合: `scripts/pg17_compare/advisory_lock/`。
+- 記録先: `advisory-lock.md`。

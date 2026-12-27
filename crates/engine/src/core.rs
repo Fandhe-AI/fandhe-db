@@ -1785,6 +1785,8 @@ pub struct EngineCore {
     /// 不整合状態を型で作れなくする。`Option<PlannerBinding>` の内側に 2 つ目の
     /// `Option` を並べる設計だと両方 `Some` の状態を許してしまうため採らない）。
     query_planner: Option<PlannerBinding>,
+    /// テナントで名前空間を分けたアドバイザリロックの表（Issue #4531。プロセス内のみで永続化しない）。
+    advisory_locks: crate::advisory_lock::AdvisoryLockManager,
     /// ファイル形 `INSERT` のチャンク化・チャンク数上限設定（TASK-120）。
     /// 差し替えは [`Self::with_incremental_config`] のみ。
     incremental_config: crate::incremental::IncrementalConfig,
@@ -3263,6 +3265,18 @@ fn set_config_of(parsed: &ParsedSql) -> Option<&crate::sql::allowlist::Validated
     }
 }
 
+/// 文がアドバイザリロックの専用形ならその `SELECT` を返す（`set_config` と同じく最上位の入口だけで使う）。
+fn advisory_lock_of(parsed: &ParsedSql) -> Option<&crate::sql::allowlist::ValidatedConstSelect> {
+    match parsed.peel_session_route() {
+        ParsedSql::Statement(crate::sql::allowlist::Statement::ConstSelect(v))
+            if crate::sql::advisory_lock_fn::form(v).is_some() =>
+        {
+            Some(v)
+        }
+        _ => None,
+    }
+}
+
 fn set_config_columns(name: String) -> Vec<crate::sql::exec::ColumnMeta> {
     vec![crate::sql::exec::ColumnMeta::Computed {
         name,
@@ -4267,6 +4281,7 @@ impl EngineCore {
             incremental_config: crate::incremental::IncrementalConfig::default(),
             ledger_mode: LedgerMode::default(),
             sync_commit: None,
+            advisory_locks: crate::advisory_lock::AdvisoryLockManager::default(),
             trigger_runtime: crate::trigger::TriggerRuntime::production(),
             require_where_for_dml: false,
             batch_limits: crate::batch_limits::BatchLimits::default(),
@@ -7289,6 +7304,36 @@ impl EngineCore {
                 in_recovery: self.storage.is_read_replica(),
             })
         })
+    }
+
+    /// アドバイザリロックの専用形を実行する。ロックの鍵のテナントは `ctx` だけから取る。戻り値の
+    /// `bool` はこの文がロックを取得したか。
+    fn execute_advisory_lock(
+        &self,
+        ctx: &PolicyContext,
+        session: &crate::sql::mode::SessionState,
+        validated: &crate::sql::allowlist::ValidatedConstSelect,
+        context: crate::sql::advisory_lock_fn::LockWaitContext,
+    ) -> Result<(crate::sql::SqlOutcome, bool), crate::sql::allowlist::SqlSurfaceError> {
+        let form = crate::sql::advisory_lock_fn::form(validated).ok_or_else(|| {
+            crate::sql::allowlist::SqlSurfaceError::Internal {
+                detail: "internal error".to_string(),
+            }
+        })?;
+        crate::sql::advisory_lock_fn::execute(
+            &self.advisory_locks,
+            session,
+            ctx.tenant_id(),
+            &form,
+            context,
+        )
+        .map(|o| (crate::sql::SqlOutcome::Query(o.result), o.acquired))
+    }
+
+    /// `tenant` でアドバイザリロックを待っているセッション数（テストの同期用。SQL からは到達しない）。
+    #[doc(hidden)]
+    pub fn advisory_lock_waiters(&self, tenant: &str) -> usize {
+        self.advisory_locks.waiter_count(tenant)
     }
 
     /// `set_config` の専用形を実行する。`apply` は呼び出し元の文脈で `SET` 文を実行する経路で、
@@ -12233,6 +12278,16 @@ impl EngineCore {
                 self.execute_parsed_in_session_inner(ctx, session, set)
             });
         }
+        // Issue #4531: アドバイザリロックの専用形。autocommit は writer を持たないので待てる。
+        if let Some(v) = advisory_lock_of(parsed) {
+            let context = crate::sql::advisory_lock_fn::LockWaitContext {
+                writer_held: false,
+                remaining: None,
+            };
+            let (outcome, _) = self.execute_advisory_lock(ctx, session, v, context)?;
+            session.apply_temp_on_commit()?;
+            return Ok(outcome);
+        }
         // SQL-53（Issue #1751）: サブクエリつき述語形 DML は文単位の暗黙トランザクションで実行する
         // （内側の評価と書き込みを同じ write txn に乗せる）。`ON COMMIT` の適用は commit 側が担う。
         // SQL-63・Issue #1876: データ変更 CTE も同じ暗黙トランザクションで実行する（全副文・台帳記録・
@@ -13737,6 +13792,8 @@ impl EngineCore {
         };
         let next = session.discard_all_reset().map_err(internal)?;
         *session = next;
+        // 写しがハンドルを共有しうるので、drop に任せず明示的に解放する。
+        session.advisory_locks().release_all();
         txn.discard_all_cursors()?;
         Ok(crate::sql::SqlOutcome::DiscardAll)
     }
@@ -13936,11 +13993,26 @@ impl EngineCore {
                     );
                 }
                 txn.check_and_register_statement(parsed_operation_id(parsed))?;
-                let result = match set_config_of(parsed) {
-                    Some(v) => self.execute_set_config(session, v, |session, set| {
+                let result = match (set_config_of(parsed), advisory_lock_of(parsed)) {
+                    (Some(v), _) => self.execute_set_config(session, v, |session, set| {
                         self.execute_in_active_txn(ctx, session, txn, set)
                     }),
-                    None => self.execute_in_active_txn(ctx, session, txn, parsed),
+                    // ロックは非トランザクション的で、READ ONLY・DDL 済みの Tx でも受理する。
+                    (None, Some(v)) => {
+                        let context = crate::sql::advisory_lock_fn::LockWaitContext {
+                            writer_held: txn.write_txn().is_some(),
+                            remaining: txn.remaining_duration(),
+                        };
+                        self.execute_advisory_lock(ctx, session, v, context)
+                            .and_then(|(outcome, acquired)| {
+                                // 待っている間の commit を後続の文が読めるようにする（D8）。
+                                if acquired {
+                                    txn.refresh_snapshot_after_advisory_lock()?;
+                                }
+                                Ok(outcome)
+                            })
+                    }
+                    (None, None) => self.execute_in_active_txn(ctx, session, txn, parsed),
                 };
                 if let Err(e) = &result {
                     // `XX000`・`40001` は復帰不可、それ以外は savepoint があれば `ROLLBACK TO` で
@@ -17136,6 +17208,11 @@ impl EngineCore {
                 if let Some(form) = crate::sql::session_settings::set_config_form(validated) {
                     crate::sql::session_settings::check_set_config(&form)?;
                     return Ok(Some(set_config_columns(form.column)));
+                }
+                // アドバイザリロックは型と引数の検査だけを行い、ロックに触れない。
+                if let Some(form) = crate::sql::advisory_lock_fn::form(validated) {
+                    form.key(session)?;
+                    return Ok(Some(form.columns()));
                 }
                 let _session_info = self.enter_session_info_scope(session, validated, None);
                 // OID 別名型も型だけ公告する（可視集合は読まない。Issue #4386）。

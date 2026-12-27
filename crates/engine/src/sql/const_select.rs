@@ -224,6 +224,10 @@ fn reject_non_constant_with(expr: &Expr, allow_placeholders: bool) -> Result<(),
                     "aggregate functions require a FROM clause",
                 ));
             }
+            // アドバイザリロックは専用形だけ。ここへ届く呼び出しは引数の検査より先に拒否する。
+            if crate::sql::advisory_lock_fn::is_function_name(name) {
+                return Err(crate::sql::advisory_lock_fn::unsupported_context());
+            }
             // テナント変数の上書き（RLS-6）に使われうる `set_config` は引数の検査より先に
             // 構文拒否（`42601`）で固定する。引数中の `false` 等が列参照扱いで `42703` に
             // なると RLS-6 の拒否契約（`42601`）が崩れるため。

@@ -311,7 +311,7 @@ fn finish_int(v: i128, w: IntWidth) -> Result<i64, SqlSurfaceError> {
 
 /// 文字列 → 整数の失敗理由。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum IntTextError {
+pub(crate) enum IntTextError {
     Syntax,
     Range,
 }
@@ -390,6 +390,17 @@ fn parse_pg_int(s: &str, w: IntWidth) -> Result<i64, IntTextError> {
     let v = i128::from(acc);
     let v = if neg { -v } else { v };
     i64::try_from(v).map_err(|_| IntTextError::Range)
+}
+
+/// `integer` の入力文法で読む。エラー文言を呼び出し側で決めるため、入力値を持たない失敗理由を返す。
+pub(crate) fn parse_int4_text(s: &str) -> Result<i32, IntTextError> {
+    let v = parse_pg_int(s, IntWidth::W32)?;
+    i32::try_from(v).map_err(|_| IntTextError::Range)
+}
+
+/// `bigint` の入力文法で読む。式評価を通らない用途向けで、2^53 を超える値も丸めずに返す。
+pub(crate) fn parse_int8_text(s: &str) -> Result<i64, IntTextError> {
+    parse_pg_int(s, IntWidth::W64)
 }
 
 fn text_to_int(s: &str, w: IntWidth) -> Result<i64, SqlSurfaceError> {

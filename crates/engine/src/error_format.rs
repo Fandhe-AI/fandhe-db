@@ -84,7 +84,7 @@ macro_rules! define_error_classes {
 pub(crate) const SHARED_WIRE_CODES: &[&str] = &["23502", "23505", "22023", "P0002"];
 
 define_error_classes! {
-    count = 106;
+    count = 107;
 
     /// 構文上受理された SQL の値・引数が不正（`22000`）。
     /// [`crate::sql::allowlist::SqlSurfaceError::InvalidInput`] の写像。
@@ -245,6 +245,9 @@ define_error_classes! {
     /// [`crate::sql::allowlist::SqlSurfaceError::SerializationFailure`] の写像
     /// （送出は `SessionTransaction::ensure_writer_with`・TASK-333 の #2405）。
     SerializationFailure => ("40001", "SERIALIZATION_FAILURE"),
+    /// アドバイザリロックの待ちが循環になる（`40P01`）。文言は固定で、キー・テナントを含めない。
+    /// [`crate::sql::allowlist::SqlSurfaceError::DeadlockDetected`] の写像。
+    DeadlockDetected => ("40P01", "DEADLOCK_DETECTED"),
     /// 読み取り専用トランザクション内での書き込み系の文（`25006`。ERR-6・SQL-38・Issue #1934）。
     /// `BEGIN READ ONLY` の Tx が DML・DDL・`COPY FROM`・ロック・`USING OPERATION_ID` 付きの文を
     /// 実行しようとした場合に返す。`ROLLBACK` で Tx を閉じてから書き込み可能な Tx でやり直す。

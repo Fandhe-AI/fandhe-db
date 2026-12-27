@@ -104,6 +104,8 @@ commit 境界より後（`commit_boundary::commit` の後・台帳の記録・re
 
 結合テスト用に、即時確認点（`check_now_reason` 系。時計を直接読む）も通過回数に数えるプローブ `install_fire_after_checks_counting_immediate`（Issue #3611）を足した。時計は読まず、発火へ遷移した確認点の名前を別の thread-local に記録し、`probe_fired_site` で読める（名前の無い確認点は `(unnamed)`）。既存の `install_fire_after_checks` の意味は変えない（他の結合テストの確認回数の較正を守るため）。本番経路ではプローブが無効で、判定と時計の読み出しは従来と同一。
 
+アドバイザリロックの待ち（Issue #4531。[advisory-lock.md](advisory-lock.md)）は、100 ms ごとに間引きなしの即時確認点（`check_now_at`）で切断・取り消し・期限を確かめる。
+
 ### wire の切断検出
 
 - `WireStream::liveness_probe()`（既定は `None`）が、接続ソケットの複製と受信経路と共有する side buffer の組を返す。認証後セッションの受信経路は `SideBufTcp` で包み、TLS 接続でも TLS レコード復号より下層（生バイト列）に置くため順序が保たれる
