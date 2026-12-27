@@ -43,3 +43,16 @@ Q SELECT s.id, row_number() OVER (PARTITION BY s.arr) FROM s JOIN g ON s.id = g.
 Q CREATE TABLE b (id int PRIMARY KEY, arr int[], raw bytea)
 Q INSERT INTO b VALUES (1, '{1}', '\x01')
 Q SELECT id, unnest(arr) FROM b ORDER BY raw
+Q CREATE TYPE mood AS ENUM ('happy', 'sad')
+Q CREATE TABLE w (id int PRIMARY KEY, arr int[], e mood, iv interval, bp char(3), bt bit(3), raw bytea, j json, jb jsonb)
+Q INSERT INTO w VALUES (1, '{1}', 'happy', '1 day', 'a', '101', '\x01', '{"a":1}', '{"a":1}')
+Q SELECT id, unnest(arr) FROM w ORDER BY bt
+Q SELECT id, unnest(arr) FROM w ORDER BY j
+Q SELECT a.id, row_number() OVER (ORDER BY a.e) FROM w a JOIN w b ON a.id = b.id
+Q SELECT a.id, row_number() OVER (ORDER BY a.iv) FROM w a JOIN w b ON a.id = b.id
+Q SELECT a.id, row_number() OVER (ORDER BY a.bp) FROM w a JOIN w b ON a.id = b.id
+Q SELECT a.id, row_number() OVER (PARTITION BY a.bt) FROM w a JOIN w b ON a.id = b.id
+Q SELECT a.id, row_number() OVER (PARTITION BY a.raw) FROM w a JOIN w b ON a.id = b.id
+Q SELECT a.id, row_number() OVER (ORDER BY a.jb) FROM w a JOIN w b ON a.id = b.id
+Q SELECT a.id, row_number() OVER (ORDER BY a.j) FROM w a JOIN w b ON a.id = b.id
+Q SELECT a.id, row_number() OVER (ORDER BY a.id) FROM w a JOIN w b ON a.id = b.id ORDER BY a.jb

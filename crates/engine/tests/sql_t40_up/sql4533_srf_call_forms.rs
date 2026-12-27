@@ -1008,6 +1008,12 @@ fn execute_prepared(core: &EngineCore, sql: &str, values: &[&str]) -> Result<usi
 #[test]
 fn describe_statement_with_where_params_matches_the_plain_statement() {
     let (core, _g) = open_typed();
+    // ビューの述語（`t = 'x'`・`e <> 'sad'`）が先に合成されても、利用者の `$n` の序数がずれないことも見る。
+    exec(
+        &core,
+        "alice",
+        "CREATE VIEW pv AS SELECT * FROM p WHERE t = 'x' AND e <> 'sad'",
+    );
     const JOINED: &str = "FROM p a JOIN p c ON a.id = c.id";
     let mut failures = Vec::new();
     let mut executed = 0usize;
@@ -1043,6 +1049,16 @@ fn describe_statement_with_where_params_matches_the_plain_statement() {
                 (
                     format!("SELECT p.id, v FROM p, LATERAL unnest(p.ta) AS x(v) WHERE {pred}"),
                     format!("SELECT p.id, v FROM p, unnest(p.ta) AS x(v) WHERE {pred}"),
+                    2,
+                ),
+                (
+                    format!("SELECT id FROM pv WHERE {pred}"),
+                    format!("SELECT unnest(ta) FROM pv WHERE {pred}"),
+                    2,
+                ),
+                (
+                    format!("SELECT a.id {JOINED} WHERE a.{pred}"),
+                    format!("SELECT unnest(a.ta) {JOINED} WHERE a.{pred}"),
                     2,
                 ),
             ];
@@ -1105,7 +1121,11 @@ fn describe_statement_still_checks_real_literals_next_to_params() {
         "SELECT unnest(ta) FROM p WHERE e = $1 AND e = 'bogus'",
         "SELECT unnest(ta) FROM p WHERE e = 'bogus' AND e = $1",
     ] {
-        assert!(describe_statement(&core, sql).is_err(), "{sql}");
+        assert_eq!(
+            describe_statement(&core, sql),
+            Err(("describe", "22P02")),
+            "{sql}"
+        );
     }
 }
 
@@ -1334,5 +1354,26 @@ fn sortable_types_order_like_a_plain_scan() {
                 .collect();
             assert_eq!(expanded, plain, "{col}{direction}");
         }
+    }
+}
+
+#[test]
+fn expanded_jsonb_elements_order_by_value() {
+    let (core, _g) = open();
+    exec(
+        &core,
+        "alice",
+        "CREATE TABLE ja (id int PRIMARY KEY, v jsonb[])",
+    );
+    exec(
+        &core,
+        "alice",
+        r#"INSERT INTO ja VALUES (1, '{"{\"a\":3}","{\"a\":1}","{\"a\":2}"}')"#,
+    );
+    let got = rows(&core, "alice", "SELECT unnest(v) FROM ja ORDER BY 1 DESC");
+    let got: Vec<String> = got.iter().map(|r| format!("{r:?}")).collect();
+    assert_eq!(got.len(), 3, "{got:?}");
+    for (row, digit) in got.iter().zip(['3', '2', '1']) {
+        assert!(row.contains(digit), "{got:?}");
     }
 }
