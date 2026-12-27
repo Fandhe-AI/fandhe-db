@@ -10588,6 +10588,36 @@ fn order_kind_for_expr_type(
     }
 }
 
+/// 式キーの最上位の `COLLATE "x"` を分ける（明示照合はキーに記録し、内側の式だけを束縛する）。
+pub(crate) fn split_order_collation(
+    expr: &crate::sql::udf_call::Expr,
+) -> (
+    Option<crate::collation::Collation>,
+    &crate::sql::udf_call::Expr,
+) {
+    match expr {
+        crate::sql::udf_call::Expr::Collate { expr, collation } => (Some(*collation), expr),
+        other => (None, other),
+    }
+}
+
+/// 束縛済みの式キーの比較規約と実効照合を決める（単一表と JOIN の `ORDER BY`／`DISTINCT ON`
+/// が共有する）。TEXT 以外への明示照合は `42804`、並べ替えられない型は
+/// [`order_kind_for_expr_type`] の分類。
+pub(crate) fn order_expr_rule(
+    explicit: Option<crate::collation::Collation>,
+    ty: crate::sql::udf_call::ExprType,
+) -> Result<(OrderKind, crate::collation::Collation), SqlSurfaceError> {
+    if explicit.is_some() && ty != crate::sql::udf_call::ExprType::Text {
+        return Err(SqlSurfaceError::datatype_mismatch(
+            "collations are not supported by this expression type",
+        ));
+    }
+    let collation = crate::collation::Collation::effective(explicit, None);
+    collation.ensure_available()?;
+    Ok((order_kind_for_expr_type(ty)?, collation))
+}
+
 /// `GROUP BY` 式キーの静的型からグループ化の比較規約を決める（Issue #1817・SQL-58）。
 /// [`order_kind_for_expr_type`] との違いは拒否の分類で、VECTOR は列キーと同じ `22000`、
 /// INTERVAL・jsonb・numeric・uuid・bytea・配列は代表値（正規化等価）や比較キーの規則が
@@ -10700,113 +10730,94 @@ fn bind_scan_order_keys(
         let bound_before = bound.len();
         'bind: {
             match key {
-                ResolvedScanOrderKey::Plain(k) => match k.as_ref() {
-                    ScanOrderKey::Column { key: k, .. } => {
-                        // Issue #1597: jsonb 列の裸のキーは列比較器（`resolve_order_kind` は
-                        // GROUP BY・DISTINCT と共有で jsonb を返さない）ではなく、列参照の式キー
-                        // として登録し、行ごとにソートキーを作って並べ替える。
-                        if let Some(index) = schema
-                            .columns
-                            .iter()
-                            .position(|c| c.name == k.column && matches!(c.ty, ColumnType::Jsonb))
-                        {
-                            let be = crate::sql::udf_call::BoundExpr::JsonbColumnRef { index };
+                ResolvedScanOrderKey::Plain(k) => {
+                    match k.as_ref() {
+                        ScanOrderKey::Column { key: k, .. } => {
+                            // Issue #1597: jsonb 列の裸のキーは列比較器（`resolve_order_kind` は
+                            // GROUP BY・DISTINCT と共有で jsonb を返さない）ではなく、列参照の式キー
+                            // として登録し、行ごとにソートキーを作って並べ替える。
+                            if let Some(index) = schema.columns.iter().position(|c| {
+                                c.name == k.column && matches!(c.ty, ColumnType::Jsonb)
+                            }) {
+                                let be = crate::sql::udf_call::BoundExpr::JsonbColumnRef { index };
+                                let program = crate::sql::expr_program::ExprProgram::compile(&be);
+                                bound.push(BoundOrderKey {
+                                    target: BoundOrderTarget::Expr(exprs.len()),
+                                    kind: OrderKind::Jsonb,
+                                    descending: k.descending,
+                                    nulls: NullPlacement::pg_default(k.descending),
+                                    collation: crate::collation::Collation::DEFAULT,
+                                });
+                                exprs.push((be, program));
+                                break 'bind;
+                            }
+                            bound.extend(bind_scalar_order_by(std::slice::from_ref(k), schema)?);
+                        }
+                        ScanOrderKey::Expr {
+                            expr, descending, ..
+                        } => {
+                            // 最上位の `COLLATE "x"` は明示照合としてキーに記録する（TABLE-28・
+                            // Issue #1610）。内側が TEXT 系の列識別子なら列キーに束縛し直し、列の
+                            // 高速経路（抽出の借用比較）を外れないようにする。
+                            let (explicit, bind_target) = split_order_collation(expr);
+                            if let crate::sql::udf_call::Expr::Collate { expr: inner, .. } = expr {
+                                if let crate::sql::udf_call::Expr::Ident(name) = inner.as_ref() {
+                                    let is_text_column = schema.columns.iter().any(|c| {
+                                        c.name == *name
+                                            && matches!(
+                                                c.ty,
+                                                ColumnType::Text
+                                                    | ColumnType::Varchar(_)
+                                                    | ColumnType::Bpchar(_)
+                                            )
+                                    });
+                                    if is_text_column {
+                                        let mut keys = bind_scalar_order_by(
+                                            &[ScalarOrderKey {
+                                                column: name.clone(),
+                                                descending: *descending,
+                                            }],
+                                            schema,
+                                        )?;
+                                        for key in &mut keys {
+                                            key.collation = crate::collation::Collation::effective(
+                                                explicit,
+                                                Some(key.collation),
+                                            );
+                                            key.collation.ensure_available()?;
+                                        }
+                                        bound.extend(keys);
+                                        break 'bind;
+                                    }
+                                }
+                            }
+                            // 内側の式に非バイト列順の列が混じれば束縛側の `0A000` が拒否する。
+                            let (be, ty) = crate::sql::udf_call::bind_order_expr(
+                                bind_target,
+                                schema,
+                                udfs,
+                                node_budget,
+                            )?;
+                            let (kind, key_collation) = order_expr_rule(explicit, ty)?;
                             let program = crate::sql::expr_program::ExprProgram::compile(&be);
                             bound.push(BoundOrderKey {
                                 target: BoundOrderTarget::Expr(exprs.len()),
-                                kind: OrderKind::Jsonb,
-                                descending: k.descending,
-                                nulls: NullPlacement::pg_default(k.descending),
-                                collation: crate::collation::Collation::DEFAULT,
+                                kind,
+                                descending: *descending,
+                                nulls: NullPlacement::pg_default(*descending),
+                                collation: key_collation,
                             });
                             exprs.push((be, program));
-                            break 'bind;
                         }
-                        bound.extend(bind_scalar_order_by(std::slice::from_ref(k), schema)?);
-                    }
-                    ScanOrderKey::Expr {
-                        expr, descending, ..
-                    } => {
-                        // 最上位の `COLLATE "x"` は明示照合としてキーに記録する（TABLE-28・
-                        // Issue #1610）。内側が TEXT 系の列識別子なら列キーに束縛し直し、列の
-                        // 高速経路（抽出の借用比較）を外れないようにする。
-                        let explicit = match expr {
-                            crate::sql::udf_call::Expr::Collate { collation, .. } => {
-                                Some(*collation)
-                            }
-                            _ => None,
-                        };
-                        if let crate::sql::udf_call::Expr::Collate { expr: inner, .. } = expr {
-                            if let crate::sql::udf_call::Expr::Ident(name) = inner.as_ref() {
-                                let is_text_column = schema.columns.iter().any(|c| {
-                                    c.name == *name
-                                        && matches!(
-                                            c.ty,
-                                            ColumnType::Text
-                                                | ColumnType::Varchar(_)
-                                                | ColumnType::Bpchar(_)
-                                        )
-                                });
-                                if is_text_column {
-                                    let mut keys = bind_scalar_order_by(
-                                        &[ScalarOrderKey {
-                                            column: name.clone(),
-                                            descending: *descending,
-                                        }],
-                                        schema,
-                                    )?;
-                                    for key in &mut keys {
-                                        key.collation = crate::collation::Collation::effective(
-                                            explicit,
-                                            Some(key.collation),
-                                        );
-                                        key.collation.ensure_available()?;
-                                    }
-                                    bound.extend(keys);
-                                    break 'bind;
-                                }
-                            }
+                        // 序数は `resolve_scan_order_aliases` が `ColumnIndex`／`Id`／`ProjectedExpr` へ
+                        // 解決済み。ここへ届くのは構築側の不変条件違反（fail-closed）。
+                        ScanOrderKey::Ordinal { .. } => {
+                            return Err(SqlSurfaceError::Internal {
+                                detail: "unresolved ORDER BY position".to_string(),
+                            });
                         }
-                        // 最上位の `COLLATE` は明示照合としてキーに運ぶため、内側の式だけを束縛する
-                        // （内側の式に非バイト列順の列が混じれば束縛側の `0A000` が拒否する）。
-                        let bind_target = match expr {
-                            crate::sql::udf_call::Expr::Collate { expr: inner, .. } => {
-                                inner.as_ref()
-                            }
-                            other => other,
-                        };
-                        let (be, ty) = crate::sql::udf_call::bind_order_expr(
-                            bind_target,
-                            schema,
-                            udfs,
-                            node_budget,
-                        )?;
-                        if explicit.is_some() && ty != crate::sql::udf_call::ExprType::Text {
-                            return Err(SqlSurfaceError::datatype_mismatch(
-                                "collations are not supported by this expression type",
-                            ));
-                        }
-                        let key_collation = crate::collation::Collation::effective(explicit, None);
-                        key_collation.ensure_available()?;
-                        let kind = order_kind_for_expr_type(ty)?;
-                        let program = crate::sql::expr_program::ExprProgram::compile(&be);
-                        bound.push(BoundOrderKey {
-                            target: BoundOrderTarget::Expr(exprs.len()),
-                            kind,
-                            descending: *descending,
-                            nulls: NullPlacement::pg_default(*descending),
-                            collation: key_collation,
-                        });
-                        exprs.push((be, program));
                     }
-                    // 序数は `resolve_scan_order_aliases` が `ColumnIndex`／`Id`／`ProjectedExpr` へ
-                    // 解決済み。ここへ届くのは構築側の不変条件違反（fail-closed）。
-                    ScanOrderKey::Ordinal { .. } => {
-                        return Err(SqlSurfaceError::Internal {
-                            detail: "unresolved ORDER BY position".to_string(),
-                        });
-                    }
-                },
+                }
                 ResolvedScanOrderKey::ColumnIndex {
                     index, descending, ..
                 } => {

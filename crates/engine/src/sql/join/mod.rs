@@ -963,6 +963,7 @@ fn finish_join(
         Shape::Plain {
             output,
             order: keys,
+            key_inputs,
             distinct_prefix,
         } => {
             // Issue #1797: 件数判定（`LIMIT` 省略）は並べ替え・行組み立ての前に行う。`DISTINCT ON` は
@@ -973,23 +974,21 @@ fn finish_join(
             {
                 return Err(crate::sql::scan::row_limit_exceeded());
             }
-            let order = residual::sort_by_keys(order, &tuples, keys, sides, &mut budget)?;
-            let order = match distinct_prefix {
-                Some(k) => {
-                    let on_keys = keys.get(..*k).ok_or_else(|| SqlSurfaceError::Internal {
-                        detail: "JOIN DISTINCT ON prefix out of range".to_string(),
-                    })?;
-                    let deduped =
-                        residual::dedup_sorted_prefix(order, &tuples, on_keys, sides, &mut budget)?;
-                    if limit.is_none()
-                        && deduped.len().saturating_sub(offset) > limits.max_result_rows
-                    {
-                        return Err(crate::sql::scan::row_limit_exceeded());
-                    }
-                    deduped
-                }
-                None => order,
-            };
+            let order = residual::order_tuples(
+                order,
+                &tuples,
+                keys,
+                key_inputs,
+                *distinct_prefix,
+                sides,
+                &mut budget,
+            )?;
+            if distinct_prefix.is_some()
+                && limit.is_none()
+                && order.len().saturating_sub(offset) > limits.max_result_rows
+            {
+                return Err(crate::sql::scan::row_limit_exceeded());
+            }
             // Issue #1796・SQL-34: `LIMIT` 省略・`LIMIT ALL`（`None`）は OFFSET 以降の全件を対象にし、
             // 行を組み立てる前に件数が結果行数上限を超えるかを判定する（超過は `54000`）。
             let start = offset.min(order.len());

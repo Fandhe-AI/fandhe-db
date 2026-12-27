@@ -401,29 +401,39 @@ fn bind_returning_items(
 /// 合成スキーマ上の FROM／USING 側の列 `k` の名前。NUL を含むため利用者の識別子と衝突しない
 /// （SET の `\u{0}src` とは別の接頭辞）。
 fn source_input_name(k: usize) -> String {
-    format!("\u{0}retsrc{k}")
+    format!("{SOURCE_INPUT_PREFIX}{k}")
 }
 
-/// 束縛エラーの文言に混ざった合成名を、`names`（合成名と利用者が書いた列名の対）で利用者の名前へ戻す。
+/// FROM／USING 側の合成列名の接頭辞。
+const SOURCE_INPUT_PREFIX: &str = "\u{0}retsrc";
+
+/// 束縛エラーの文言に混ざった合成名（`prefix`＋添字）を、`names`（合成名と利用者が書いた列名の対）で利用者の名前へ戻す。
 /// 対に無い合成名は固定語へ丸める（合成名を結果へ漏らさない。fail-closed）。変換は
 /// [`SqlSurfaceError::map_text`] で行い、どの variant でも元の SQLSTATE を保つ。
-fn scrub_synthetic_names(err: SqlSurfaceError, names: &[(String, String)]) -> SqlSurfaceError {
-    const PREFIX: &str = "\u{0}retsrc";
+pub(crate) fn scrub_synthetic_names(
+    err: SqlSurfaceError,
+    prefix: &str,
+    names: &[(String, String)],
+) -> SqlSurfaceError {
     let fix = |text: &str| {
         let mut out = text.to_string();
         // 添字の大きい名前から置き換える（`retsrc1` が `retsrc10` の接頭辞になるため）。
         let mut sorted: Vec<&(String, String)> = names.iter().collect();
         sorted.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| b.0.cmp(&a.0)));
+        // `{:?}` で整形した文言では NUL がエスケープされるため、生の形とエスケープ形の両方を置き換える。
         for (synthetic, user) in sorted {
             out = out.replace(synthetic.as_str(), user);
+            out = out.replace(&synthetic.escape_debug().to_string(), user);
         }
         // 対に無い合成名（NUL＋接頭辞＋添字）は固定語へ丸める。
-        while let Some(pos) = out.find(PREFIX) {
-            let digits = out[pos + PREFIX.len()..]
-                .chars()
-                .take_while(char::is_ascii_digit)
-                .count();
-            out.replace_range(pos..pos + PREFIX.len() + digits, "column");
+        for form in [prefix.to_string(), prefix.escape_debug().to_string()] {
+            while let Some(pos) = out.find(&form) {
+                let digits = out[pos + form.len()..]
+                    .chars()
+                    .take_while(char::is_ascii_digit)
+                    .count();
+                out.replace_range(pos..pos + form.len() + digits, "column");
+            }
         }
         out.replace('\0', "")
     };
@@ -547,7 +557,7 @@ fn bind_expr_item(
         restore_vector_columns(eval, hidden);
     }
     let mut bound = bound
-        .map_err(|e| scrub_synthetic_names(e, &synthetic_names))?
+        .map_err(|e| scrub_synthetic_names(e, SOURCE_INPUT_PREFIX, &synthetic_names))?
         .ok_or_else(|| bug("expression item not bound"))?;
     let schema = match (&acc.eval_schema, uses_source) {
         (Some(eval), true) => eval,
@@ -1682,11 +1692,13 @@ mod tests {
         assert!(!err.to_string().contains('\0'), "{err}");
         let scrubbed = scrub_synthetic_names(
             SqlSurfaceError::unsupported(format!("bad {}", source_input_name(0))),
+            SOURCE_INPUT_PREFIX,
             &[(source_input_name(0), "y".to_string())],
         );
         assert!(scrubbed.to_string().contains("bad y"), "{scrubbed}");
         let fallback = scrub_synthetic_names(
             SqlSurfaceError::unsupported(format!("bad {}", source_input_name(3))),
+            SOURCE_INPUT_PREFIX,
             &[(source_input_name(0), "y".to_string())],
         );
         assert!(!fallback.to_string().contains('\0'));
@@ -1695,9 +1707,25 @@ mod tests {
             SqlSurfaceError::DatatypeMismatch {
                 detail: format!("bad {}", source_input_name(1)),
             },
+            SOURCE_INPUT_PREFIX,
             &[(source_input_name(1), "y".to_string())],
         );
         assert_eq!(mismatch.wire_code(), "42804");
+        // `{:?}` で整形された文言（NUL がエスケープされる）も戻す。対に無い添字は固定語にする。
+        let debugged = scrub_synthetic_names(
+            SqlSurfaceError::invalid_input(format!(
+                "column {:?} {:?}",
+                source_input_name(0),
+                source_input_name(3)
+            )),
+            SOURCE_INPUT_PREFIX,
+            &[(source_input_name(0), "y".to_string())],
+        );
+        assert!(!debugged.to_string().contains("retsrc"), "{debugged}");
+        assert!(
+            debugged.to_string().contains(r#"column "y" "column""#),
+            "{debugged}"
+        );
         assert!(mismatch.to_string().contains("bad y"), "{mismatch}");
     }
 
