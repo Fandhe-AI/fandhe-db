@@ -1657,6 +1657,7 @@ Date: <IMF-fixdate>
 | `23505` | `DUPLICATE_OPERATION_ID` | 409 | Conflict | 台帳照合で内容一致と判定された `operation_id` の再送（`insert`／`upsert`／`update`／`delete`。`wire_code` は `UNIQUE_VIOLATION` と共有し `code` で区別。commit 済み確定の根拠。Issue #1180） |
 | `23514` | `CHECK_VIOLATION` | 409 | Conflict | `insert`／`update` が書き込む行が `CHECK` 制約（TABLE-16・TASK-204）を満たさない |
 | `40001` | `SERIALIZATION_FAILURE` | 409 | Conflict | 明示トランザクションの writer 取得時に直列化の失敗を検出した（`ROLLBACK` の後に最初から再試行してよい。NoSQL の 1 要求は開始時に writer を取る暗黙トランザクションのため到達不能。TASK-333・Issue #2398・ERR-7） |
+| `40P01` | `DEADLOCK_DETECTED` | 409 | Conflict | アドバイザリロックの待ちが循環になる（NoSQL 表層にはロック関数が無いため到達不能） |
 | `42P06` | `DUPLICATE_SCHEMA` | 409 | Conflict | SCHEMA 名が同一テナント内の既存 SCHEMA または組み込み SCHEMA と衝突した（TABLE-27・Issue #1713。NoSQL 表層からは到達しない） |
 | `42P07` | `DUPLICATE_TABLE` | 409 | Conflict | NoSQL 表層の実要求からは到達不能（`CREATE TABLE`／`CREATE VIEW`／`CREATE INDEX` は op 許可リスト外。後述） |
 | `55000` | `OBJECT_NOT_IN_PREREQUISITE_STATE` | 409 | Conflict | NoSQL 表層の実要求からは到達不能（未実体化の MATERIALIZED VIEW〔TABLE-42〕の読み取りは SQL 表層のみ。後述） |

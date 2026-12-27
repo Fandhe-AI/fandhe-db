@@ -1,0 +1,51 @@
+# Issue #4531: 受理形・列名と型・戻り値・再取得の回数・未保持の unlock。
+# === 列名・型・値
+Q SELECT pg_advisory_lock(1)
+Q SELECT pg_try_advisory_lock(1)
+Q SELECT pg_advisory_unlock(1)
+Q SELECT pg_advisory_unlock(1)
+QN SELECT pg_advisory_unlock(1)
+Q SELECT pg_advisory_unlock_all()
+Q SELECT pg_catalog.pg_advisory_lock(72707369) AS l
+Q SELECT pg_advisory_unlock(72707369) AS u
+# === 2 つの鍵空間
+Q SELECT pg_advisory_lock(1, 2)
+QN SELECT pg_advisory_unlock(4294967298)
+Q SELECT pg_advisory_unlock(1, 2)
+# === 定数式・文字列リテラル・大きな整数
+Q SELECT pg_advisory_lock(1 + 2)
+Q SELECT pg_advisory_unlock('3')
+Q SELECT pg_advisory_lock('1')
+Q SELECT pg_advisory_unlock(CAST(1 AS bigint))
+Q SELECT pg_advisory_lock(9007199254740993)
+QN SELECT pg_advisory_unlock(9007199254740992)
+Q SELECT pg_advisory_lock(9223372036854775807)
+Q SELECT pg_advisory_lock(-9223372036854775808)
+Q SELECT pg_advisory_unlock_all()
+# === 文字列リテラルの整数入力文法
+Q SELECT pg_advisory_lock('0x1A')
+Q SELECT pg_advisory_unlock(26)
+Q SELECT pg_advisory_lock('-0o17')
+Q SELECT pg_advisory_unlock(-15)
+Q SELECT pg_advisory_lock('+0b101', '1_000')
+Q SELECT pg_advisory_unlock(5, 1000)
+# === NULL（STRICT）
+Q SELECT pg_advisory_lock(NULL)
+Q SELECT pg_try_advisory_lock(NULL)
+Q SELECT pg_advisory_unlock(NULL, 1)
+# === 再取得の回数
+Q SELECT pg_advisory_lock(10)
+Q SELECT pg_advisory_lock(10)
+Q SELECT pg_try_advisory_lock(10)
+Q SELECT pg_advisory_unlock(10)
+Q SELECT pg_advisory_unlock(10)
+Q SELECT pg_advisory_unlock(10)
+QN SELECT pg_advisory_unlock(10)
+# === int2・キャスト・int4 の溢れ
+Q SELECT pg_advisory_lock(int2 '3')
+Q SELECT pg_advisory_unlock(3)
+Q SELECT pg_advisory_lock(1, int2 '3')
+Q SELECT pg_advisory_lock(1.5::int)
+Q SELECT pg_advisory_lock(CAST(3 AS bigint)::smallint)
+Q SELECT pg_advisory_lock(2147483647 + 1)
+Q SELECT pg_advisory_unlock_all()

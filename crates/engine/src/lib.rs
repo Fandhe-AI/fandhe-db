@@ -35,6 +35,7 @@
 // この許可の外で必ず検出される。
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
 
+pub(crate) mod advisory_lock;
 pub mod arena;
 pub mod batch_fallback;
 pub mod batch_limits;

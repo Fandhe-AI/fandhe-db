@@ -85,7 +85,8 @@ PG17 の同等文の並びと、本 DB の状態の対応は次のとおり。
 | `copy_target_pin` | 消す | engine |
 | DDL 権限・運用者相当の権限・`session_user`・`session_role_id`・解決テナント・各 reset 値 | 残す（認証時の束縛。SQL から変える経路を作らない。PG の `SET SESSION AUTHORIZATION DEFAULT` が認証済みの主体へ戻すのと同じ） | engine |
 | カーソル識別子の採番・通知済みの TimeZone の記録 | 残す（単調増加の値と通知済みの記録） | engine |
-| LISTEN・advisory lock・プランキャッシュ | 該当なし（未対応、またはセッション単位のキャッシュが無い） | — |
+| advisory lock | 全解放する（[advisory-lock.md](advisory-lock.md)） | engine |
+| LISTEN・プランキャッシュ | 該当なし（未対応、またはセッション単位のキャッシュが無い） | — |
 
 - 漏れを型で防ぐ: `SessionState::discard_all_reset` と、設定を戻す `reset_all_settings`（`RESET ALL` と共有）は全フィールドを分解する。フィールドを足すとコンパイルエラーになり、初期化の要否を決める必要がある
 - 原子性: `discard_all_reset` は元のセッションを変えず、失敗しうる手順（`search_path` の世代の採番・一時表の行の削除）をすべて済ませてから新しいセッションを返す。
