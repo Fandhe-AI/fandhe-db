@@ -457,6 +457,39 @@ fn lateral_series_over_an_array_column_matches_pg() {
     .starts_with("42P10|"));
 }
 
+/// 多次元の配列列は、次元ごとの長さを返す（空配列・`NULL`・範囲外の次元は `NULL`・0 行）。
+#[test]
+fn array_upper_over_a_multidimensional_column_follows_each_dimension() {
+    let (core, _g) = world("sql4532-multidim", false);
+    for q in [
+        "CREATE TABLE md (id BIGINT PRIMARY KEY, m INTEGER[][])",
+        "INSERT INTO md (id, m) VALUES (1, '{{1,2,3},{4,5,6}}'), (2, '{}'), (3, NULL)",
+    ] {
+        auto(&core, "alice", q);
+    }
+    let mut s = session_for("alice");
+    let mut q = |sql: &str| run(&core, &mut s, sql);
+    for (id, want) in [
+        (1, [Some(2), Some(3), None]),
+        (2, [None, None, None]),
+        (3, [None, None, None]),
+    ] {
+        let sql = format!(
+            "SELECT array_upper(m,1), array_upper(m,2), array_upper(m,3) FROM md \
+             WHERE id = {id} LIMIT 1"
+        );
+        assert_eq!(q(&sql), int_rows(&[&want]), "{sql}");
+    }
+    assert_eq!(
+        q("SELECT t.id, s.r FROM md AS t, LATERAL generate_series(1, array_upper(t.m, 2)) AS s(r)"),
+        int_rows(&[
+            &[Some(1), Some(1)],
+            &[Some(1), Some(2)],
+            &[Some(1), Some(3)]
+        ])
+    );
+}
+
 #[test]
 fn lateral_series_describe_matches_execute_and_ignores_other_tenants_rows() {
     let observe = |core: &EngineCore| {
