@@ -44100,6 +44100,26 @@ mod tests {
 
     // --- 集計 SELECT（TASK-166・SQL-13） ------------------------------------
 
+    /// 集計/LIMIT 本文の外側集計は `string_agg`・`array_agg` を受理しない（共有バイト予算下の
+    /// 集計へ、SQL からこれらが届かないことの固定）。
+    #[test]
+    fn buffered_aggregate_outer_rejects_collecting_aggregates() {
+        for func in [AggregateFunc::StringAgg, AggregateFunc::ArrayAgg] {
+            let item = AggregateSelectItem::Aggregate(AggregateItem {
+                func,
+                arg: AggregateArg::Expr(Expr::Ident("a".to_string())),
+                extra_args: Vec::new(),
+                order_by: Vec::new(),
+                distinct: false,
+                filter: Vec::new(),
+                alias: None,
+            });
+            let err = buffered_aggregate_outer("v".to_string(), vec![item], Vec::new(), None)
+                .expect_err("rejected");
+            assert_eq!(err.wire_code(), "42601");
+        }
+    }
+
     fn expect_aggregate(sql: &str, lookup: &impl TableLookup) -> ValidatedAggregate {
         match validate_sql(sql, lookup).expect("expected the aggregate shape to be accepted") {
             Statement::Aggregate(agg) => agg,
