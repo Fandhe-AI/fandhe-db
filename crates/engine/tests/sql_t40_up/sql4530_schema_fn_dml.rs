@@ -46,9 +46,9 @@ fn alice(core: &EngineCore) -> SessionState {
 }
 
 fn ok(core: &EngineCore, s: &mut SessionState, sql: &str) -> String {
-    let r = run(core, s, sql);
-    assert!(!r.starts_with(|c: char| c.is_ascii_digit()), "{sql}: {r}");
-    r
+    let r = core.execute_sql_in_session(&ctx("alice"), s, sql);
+    assert!(r.is_ok(), "{sql}: {}", verdict(&r));
+    verdict(&r)
 }
 
 fn rows(core: &EngineCore, sql: &str) -> String {
@@ -570,6 +570,22 @@ fn closed_read_shapes_stay_closed_inside_writes() {
         );
         let r = run(&core, &mut s, &sql);
         assert!(r.starts_with("0A000|"), "{sql}: {r}");
+        // Describe（simple・拡張）も Execute と同じく拒否する。
+        let parsed = core.parse_sql(&sql).expect("parse");
+        let e = core
+            .describe_parsed_in_session(&s, &parsed)
+            .expect_err(&sql);
+        assert_eq!(e.wire_code(), "0A000", "{sql}: {e}");
+        let prepared = core.parse_sql_prepared(&sql).expect("prepare");
+        let e = core
+            .describe_prepared_in_session(&s, &prepared)
+            .expect_err(&sql);
+        assert_eq!(e.wire_code(), "0A000", "{sql}: {e}");
+        let t = core.new_session_transaction();
+        let e = core
+            .describe_prepared_in_txn(&s, &t, &prepared)
+            .expect_err(&sql);
+        assert_eq!(e.wire_code(), "0A000", "{sql}: {e}");
     }
     assert_eq!(rows(&core, "SELECT id FROM public.k"), "rows []");
 }
@@ -580,16 +596,24 @@ fn closed_read_shapes_stay_closed_inside_writes() {
 fn remaining_forms_stay_closed() {
     let (core, _g) = world("sql4530-dml-closed", false);
     let mut s = alice(&core);
-    for sql in [
-        "INSERT INTO n (id, ns) VALUES (9, current_schema())",
-        "UPDATE n SET ns = 'z' FROM public.m b WHERE n.id = b.id AND n.ns = current_schema()",
-        "UPDATE n SET ns = current_schema() WHERE ns = current_schema() PARTITIONED USING OPERATION_ID 'p'",
+    const TRAILING: &str =
+        "42601|unsupported SQL syntax: unexpected trailing tokens after statement \
+                            (multiple statements are not supported)";
+    for (sql, want) in [
+        (
+            "INSERT INTO n (id, ns) VALUES (9, current_schema())",
+            "42601|unsupported SQL syntax: only built-in functions are allowed in a constant expression",
+        ),
+        (
+            "UPDATE n SET ns = 'z' FROM public.m b WHERE n.id = b.id AND n.ns = current_schema()",
+            TRAILING,
+        ),
+        (
+            "UPDATE n SET ns = current_schema() WHERE ns = current_schema() PARTITIONED USING OPERATION_ID 'p'",
+            TRAILING,
+        ),
     ] {
-        let r = run(&core, &mut s, sql);
-        assert!(
-            r.starts_with("42601|") || r.starts_with("0A000|"),
-            "{sql}: {r}"
-        );
+        assert_eq!(run(&core, &mut s, sql), want, "{sql}");
     }
     assert_eq!(
         rows(&core, BY_ID),

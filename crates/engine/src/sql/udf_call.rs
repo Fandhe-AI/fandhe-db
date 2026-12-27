@@ -10753,7 +10753,7 @@ pub(crate) fn is_non_constant_schema_fn_call(expr: &Expr) -> bool {
 }
 
 /// `current_schema()`／`current_schemas(bool)` を束縛時に確定した定数へ解決する。値は
-/// [`crate::sql::search_path::SchemaFnScope`]（読み取り文の入口が張る）から読み、スコープが無い文脈は `0A000` で拒否する（fail-closed）。Describe 用の
+/// [`crate::sql::search_path::SchemaFnScope`]（読み取り文と書き込み文の入口が張る）から読み、スコープが無い文脈は `0A000` で拒否する（fail-closed）。Describe 用の
 /// `TypesOnly` は型だけを公告する（値は実行されない）。
 fn bind_schema_fn(
     lower_name: &str,

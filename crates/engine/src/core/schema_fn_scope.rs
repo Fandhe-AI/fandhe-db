@@ -72,8 +72,9 @@ fn resolution(stmt: &Statement) -> Resolution {
     }
 }
 
-/// クライアント向け Describe の型の公告（値は使わないためカタログを引かない）。開かない文は `None`。
-pub(super) fn describe_schema_fn_scope(parsed: &super::ParsedSql) -> Option<SchemaFnScope> {
+/// クライアント向け Describe の型の公告（値は使わないためカタログを引かない）。
+/// 開かない形は、Execute（[`drive`]）と同じく外側の文が張った値も使わせない。
+pub(super) fn describe_schema_fn_scope(parsed: &super::ParsedSql) -> SchemaFnScope {
     use super::ParsedSql;
     let opens = match parsed.peel_session_route() {
         ParsedSql::Statement(stmt) => opens_schema_fn(stmt),
@@ -91,7 +92,11 @@ pub(super) fn describe_schema_fn_scope(parsed: &super::ParsedSql) -> Option<Sche
         | ParsedSql::DataModifyingCte(_) => true,
         _ => false,
     };
-    opens.then(|| SchemaFnScope::enter(SchemaFnMode::TypesOnly))
+    if opens {
+        SchemaFnScope::enter(SchemaFnMode::TypesOnly)
+    } else {
+        SchemaFnScope::mask()
+    }
 }
 
 /// 分割実行の文は、値をチャンクをまたいで固定できる保証が無いため開かない。
@@ -292,7 +297,7 @@ impl EngineCore {
 
     /// 読み取り文 `stmt` を `run` で実行する。2 関数の束縛に当たったら値を解決して 1 回だけやり直す。
     /// - 前提: `run` は副作用の無い読み取り（やり直しで結果が二重にならない）
-    /// - 開かない形の文は `run` を 1 回呼ぶだけ
+    /// - 開かない形の文は、外側の値を隠して `run` を 1 回呼ぶ
     pub(super) fn run_with_schema_fn<T>(
         &self,
         ctx: &PolicyContext,
