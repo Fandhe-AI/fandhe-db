@@ -564,7 +564,9 @@ fn the_reopened_snapshot_keeps_the_serialization_check() {
     b.ok("COMMIT");
 }
 
-/// PostgreSQL 17 の REPEATABLE READ 以上は、待つ前のスナップショットで読み続ける。
+/// REPEATABLE READ 以上は起点を開き直さず、`BEGIN` とロックの文の間の commit も読まない。
+/// PostgreSQL 17 は最初の文でスナップショットを取るのでこの commit を読む（ロックに限らない既存の差）。
+/// 待っている間の commit を読まない点（PostgreSQL 17 と同じ）は `sql4531_advisory_lock_wait.rs`。
 ///
 /// intentional: docs/design/advisory-lock.md
 #[test]
@@ -576,6 +578,7 @@ fn repeatable_read_and_serializable_keep_the_snapshot() {
         add_row(&mut a, 2);
         b.lock("1");
         assert_eq!(count(&mut b), 1, "{level}");
+        // 新しいキーの `INSERT` の `40001` は、表単位の衝突判定による（PostgreSQL 17 は受理する）。
         assert_eq!(b.code("INSERT INTO t4531r (id, v) VALUES (3, 3)"), "40001");
     }
 }
@@ -593,4 +596,32 @@ fn a_transaction_that_already_read_keeps_its_snapshot() {
     b.lock("1");
     assert_eq!(count(&mut b), 1);
     assert_eq!(b.code("INSERT INTO t4531r (id, v) VALUES (3, 3)"), "40001");
+}
+
+/// `READ ONLY` の `READ COMMITTED` は、表を読んだ後でもロックの取得時点から読み直す。
+#[test]
+fn a_read_only_transaction_is_refreshed_even_after_reading() {
+    let (core, _g) = new_core("sql4531-read-only-after-read");
+    let (mut a, mut b) = refresh_setup(&core);
+    b.ok("BEGIN READ ONLY");
+    assert_eq!(count(&mut b), 1);
+    add_row(&mut a, 2);
+    assert_eq!(count(&mut b), 1);
+    b.lock("1");
+    assert_eq!(count(&mut b), 2);
+    b.ok("COMMIT");
+}
+
+/// `DECLARE` も表を読んだことになり、起点は開き直さない。
+///
+/// intentional: docs/design/advisory-lock.md
+#[test]
+fn declaring_a_cursor_keeps_the_snapshot() {
+    let (core, _g) = new_core("sql4531-declare-first");
+    let (mut a, mut b) = refresh_setup(&core);
+    b.ok("BEGIN");
+    b.ok("DECLARE c CURSOR FOR SELECT v FROM t4531r");
+    add_row(&mut a, 2);
+    b.lock("1");
+    assert_eq!(count(&mut b), 1);
 }

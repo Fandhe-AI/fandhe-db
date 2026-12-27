@@ -12,7 +12,7 @@ Prisma の migrate は初期化で `SELECT pg_advisory_lock(72707369)` を送る
 ### D1 受理する形
 
 - 投影が呼び出し 1 項目だけで、`WHERE`・`HAVING`・`LIMIT`・`OFFSET` と、出力項目に無い式キーを持たない `FROM` なし `SELECT`（専用形）だけを、最上位の実行入口が解釈する（`set_config` と同じ方式）。別名と `pg_catalog.` 修飾は可
-- それ以外の位置は、束縛段が固定文言の `0A000` にする（FROM のある文・複数項目・式の内側・CTAS・再帰 CTE・`DO`・ルーチンの呼び出し）。関数呼び出しを文法として受けない位置（`NOT f()`・`EXPLAIN`・`COPY`・ビュー本文・`CHECK`・`DEFAULT`）は構文の段の `42601`。`LANGUAGE sql` の関数の定義は通るが、呼び出しが `0A000` になる
+- それ以外の位置は、束縛段が固定文言の `0A000` にする（FROM のある文・複数項目・式の内側・CTAS・再帰 CTE・`DO`・ルーチンの呼び出し）。関数呼び出しを文法として受けない位置（`NOT f()`・`EXPLAIN`・`COPY`・ビュー本文・`CHECK`・`DEFAULT`）は構文の段の `42601`。`LANGUAGE sql` の関数の定義は通るが、呼び出しが `0A000` になる。索引式と生成列は PostgreSQL 17 と同じ `42P17`
 - Parse・Bind・Describe はロックを取らない
 
 ### D2 関数・引数・結果
@@ -69,7 +69,7 @@ Prisma の migrate は初期化で `SELECT pg_advisory_lock(72707369)` を送る
 - 分離レベルが `READ COMMITTED`・`READ UNCOMMITTED`・指定なし
 - writer・読み取り集合・書き込み・一時表がいずれも無い
 
-- `READ WRITE` の Tx が表を読んだ後は開き直さない。読み取り集合の衝突判定の起点を後ろへ動かすと、読んだ後の commit を見落とすため
+- `READ WRITE` の Tx が表を読んだ後（`DECLARE` を含む）は開き直さない。読み取り集合の衝突判定の起点を後ろへ動かすと、読んだ後の commit を見落とすため
 - `READ ONLY` の Tx は読み取り集合を記録せず `40001` の判定も無いので、読んだ後でも開き直す（PostgreSQL の `READ COMMITTED` と同じく、後続の読み取りは新しい状態になる）
 - `REPEATABLE READ`・`SERIALIZABLE` は開き直さない。PostgreSQL 17 はロックの文が待つ前にスナップショットを取るので、待っている間の commit はどちらでも読めず、読んだ行の更新は `40001` になる
 - 取得しなかった場合（`pg_try_advisory_lock` が `false`・`NULL`・`unlock`）は開き直さない

@@ -202,3 +202,28 @@ fn a_waiter_reads_what_the_holder_committed() {
         assert_eq!(waiter.join().unwrap(), 1);
     });
 }
+
+/// `REPEATABLE READ` 以上は、待っている間に保持者が commit した行を読まない（PostgreSQL 17 と同じ）。
+/// 同じ表への書き込みは `40001`（本実装の衝突判定は表単位）。
+#[test]
+fn a_repeatable_read_waiter_keeps_its_snapshot() {
+    for (i, level) in ["REPEATABLE READ", "SERIALIZABLE"].iter().enumerate() {
+        let (core, _g) = new_core(&format!("sql4531-wait-rr-{i}"), None);
+        let mut holder = Conn::new(&core, "alice");
+        holder.ok("CREATE TABLE t (id BIGINT PRIMARY KEY, v BIGINT)");
+        holder.ok("SELECT pg_advisory_lock(1)");
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                let mut w = Conn::new(&core, "alice");
+                w.ok(&format!("BEGIN ISOLATION LEVEL {level}"));
+                w.ok("SELECT pg_advisory_lock(1)");
+                let seen = w.row_count("SELECT v FROM t");
+                (seen, w.run("INSERT INTO t (id, v) VALUES (2, 2)"))
+            });
+            wait_for_waiters(&core, "alice", 1);
+            holder.ok("INSERT INTO t (id, v) VALUES (1, 1)");
+            holder.ok("SELECT pg_advisory_unlock(1)");
+            assert_eq!(waiter.join().unwrap(), (0, Err("40001")), "{level}");
+        });
+    }
+}
