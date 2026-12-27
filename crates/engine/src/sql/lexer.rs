@@ -388,6 +388,8 @@ fn demote_unneeded_quoted_bool_words(tokens: &mut [Token]) {
     let mut seen_using = false;
     // `JOIN` 出現済みかも走査中に保持する（毎回の先頭からの再走査を避け O(n) を保つ）。
     let mut seen_join = false;
+    // `DISTINCT ON` のキー位置は 1 回の走査で求める。
+    let key_positions = distinct_on_key_positions(tokens);
     for i in 0..tokens.len() {
         if matches!(tokens.get(i), Some(Token::Ident(j)) if j.eq_ignore_ascii_case("JOIN")) {
             seen_join = true;
@@ -402,6 +404,26 @@ fn demote_unneeded_quoted_bool_words(tokens: &mut [Token]) {
             continue;
         }
         if !matches!(tokens.get(i), Some(Token::QuotedBoolWord(_))) {
+            continue;
+        }
+        // `DISTINCT ON` のキー位置は、式の中の裸の `true`／`false` と区別するため引用の印を残す。
+        if key_positions.get(i) == Some(&true) {
+            if let Some(Token::QuotedBoolWord(s)) = tokens.get(i).cloned() {
+                if let Some(slot) = tokens.get_mut(i) {
+                    *slot = Token::QuotedNull(s);
+                }
+            }
+            continue;
+        }
+        // キー位置の外の引用付き `"null"` は、述語葉の印の対象ではない（通常の識別子）。
+        if matches!(tokens.get(i), Some(Token::QuotedBoolWord(s)) if s.eq_ignore_ascii_case("null"))
+            && !is_quoted_schema_array_argument(tokens, i)
+        {
+            if let Some(Token::QuotedBoolWord(s)) = tokens.get(i).cloned() {
+                if let Some(slot) = tokens.get_mut(i) {
+                    *slot = Token::Ident(s);
+                }
+            }
             continue;
         }
         // ALTER 文の `USING` 句以降（ALTER COLUMN TYPE の式。Issue #1635）は、`"true"`／`"false"`
@@ -419,6 +441,71 @@ fn demote_unneeded_quoted_bool_words(tokens: &mut [Token]) {
             }
         }
     }
+}
+
+/// `DISTINCT ON (...)` のキーと、その SELECT の `ORDER BY` に属するトークン位置の印（Issue #4586）。
+///
+/// この位置の式は裸の `true`／`false`／`NULL` をリテラルとして読む場合があるため、引用付きの
+/// 同じ綴り（列参照）は [`Token::QuotedNull`] の印を残して区別する。呼び出し元は字句段の
+/// [`demote_unneeded_quoted_bool_words`] と [`demote_quoted_null`]。`ORDER BY` は集合演算子・`;`・
+/// 括弧の閉じで終わる（集合演算全体の `ORDER BY` は対象外）。括弧の入れ子は内側へ引き継ぐ。
+/// 1 回の走査（O(n)）で、`DISTINCT ON` の無い文はすべて偽になる。
+fn distinct_on_key_positions(tokens: &[Token]) -> Vec<bool> {
+    #[derive(Clone, Copy, Default)]
+    struct Frame {
+        /// 括弧全体がキーの中にある。
+        inherited: bool,
+        /// この深さの SELECT が `DISTINCT ON` を持つ。
+        distinct_on: bool,
+        /// この深さの `DISTINCT ON` を持つ SELECT の `ORDER BY` 以降。
+        in_order: bool,
+    }
+    let is_word = |t: Option<&Token>, w: &str| matches!(t, Some(Token::Ident(s)) if s.eq_ignore_ascii_case(w));
+    let mut positions = vec![false; tokens.len()];
+    let mut current = Frame::default();
+    let mut outer: Vec<Frame> = Vec::new();
+    // 次の `(` が `DISTINCT ON` のキーの並びを開くか。
+    let mut opens_keys = false;
+    for (i, t) in tokens.iter().enumerate() {
+        if let Some(slot) = positions.get_mut(i) {
+            *slot = current.inherited || current.in_order;
+        }
+        match t {
+            Token::Punct('(') => {
+                let inherited = opens_keys || current.inherited || current.in_order;
+                outer.push(current);
+                current = Frame {
+                    inherited,
+                    ..Frame::default()
+                };
+                opens_keys = false;
+            }
+            Token::Punct(')') => current = outer.pop().unwrap_or_default(),
+            Token::Punct(';') => {
+                current.distinct_on = false;
+                current.in_order = false;
+            }
+            Token::Keyword(Keyword::Order) if current.distinct_on => current.in_order = true,
+            Token::Ident(w)
+                if ["UNION", "INTERSECT", "EXCEPT"]
+                    .iter()
+                    .any(|k| w.eq_ignore_ascii_case(k)) =>
+            {
+                current.distinct_on = false;
+                current.in_order = false;
+            }
+            Token::Ident(w)
+                if w.eq_ignore_ascii_case("ON")
+                    && is_word(i.checked_sub(1).and_then(|p| tokens.get(p)), "DISTINCT")
+                    && matches!(tokens.get(i.saturating_add(1)), Some(Token::Punct('('))) =>
+            {
+                current.distinct_on = true;
+                opens_keys = true;
+            }
+            _ => {}
+        }
+    }
+    positions
 }
 
 /// `tokens[i]` が `current_schemas(` の引数の全体（任意個の括弧、または直後の `::`）か。同じ字面の表名に
@@ -656,14 +743,22 @@ pub fn tokenize_marked(input: &str) -> Result<Vec<Token>, LexError> {
 /// 引用付き `NULL` の [`Token::QuotedNull`] を `Token::Ident` へ戻す（引用情報を捨てる。
 /// 引用付きの SQL 値関数予約語は `QuotedNull` のまま残す）。値位置の区別が不要な文種（SELECT・DDL 制御等）へ渡す前に使う。
 pub fn demote_quoted_null(tokens: Vec<Token>) -> Vec<Token> {
+    let key_positions = distinct_on_key_positions(&tokens);
     tokens
         .into_iter()
-        .map(|t| match t {
+        .zip(key_positions)
+        .map(|(t, in_key)| match t {
             // 引用付きの SQL 値関数予約語（`"current_date"` 等。SQL-37・Issue #1586）は
             // 引用情報を保持する（`Parser::new` が式項で列参照として扱うために必要。
             // 引用付き `NULL` だけを `Ident` へ戻す）。
+            // `DISTINCT ON` のキー位置の `"true"`／`"false"`／`"null"` は列参照の印を残す。
             Token::QuotedNull(s)
-                if !is_value_function_keyword(&s) && !s.eq_ignore_ascii_case("ARRAY") =>
+                if !is_value_function_keyword(&s)
+                    && !s.eq_ignore_ascii_case("ARRAY")
+                    && !(in_key
+                        && ["true", "false", "null"]
+                            .iter()
+                            .any(|k| s.eq_ignore_ascii_case(k))) =>
             {
                 Token::Ident(s)
             }
@@ -969,8 +1064,10 @@ fn tokenize_impl(
             if content.eq_ignore_ascii_case("true")
                 || content.eq_ignore_ascii_case("false")
                 // `current_schemas` の引数の引用付き `"null"` も、キーワードと区別する印を同じ形で付ける。
+                // 印付けをしない字句解析でも、`DISTINCT ON` のキー位置の判定までは同じ印を持たせる
+                // （キー位置でなければ [`demote_unneeded_quoted_bool_words`] が `Ident` へ戻す）。
                 || (content.eq_ignore_ascii_case("null")
-                    && is_current_schemas_argument(&tokens, tokens.len()))
+                    && (!mark_quoted_null || is_current_schemas_argument(&tokens, tokens.len())))
             {
                 tokens.push(Token::QuotedBoolWord(content.to_string()));
             } else if (mark_quoted_null
@@ -1954,6 +2051,44 @@ pub(crate) fn strip_one_trailing_semicolon(tokens: &[Token]) -> &[Token] {
 
 #[cfg(test)]
 mod tests {
+    /// `DISTINCT ON` のキー位置の引用付き `"true"`・`"null"` だけが、降格後も印を保つ。
+    #[test]
+    fn quoted_keywords_keep_their_mark_only_in_distinct_on_key_positions() {
+        let marked = |sql: &str| -> Vec<String> {
+            demote_quoted_null(tokenize_marked(sql).expect("tokenize"))
+                .into_iter()
+                .filter_map(|t| match t {
+                    Token::QuotedNull(s) => Some(s),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(
+            marked(
+                r#"SELECT DISTINCT ON (coalesce("null", 'z')) a FROM t JOIN u ON t.a = u.a ORDER BY ("true")"#
+            ),
+            vec!["null", "true"]
+        );
+        // 印付けをしない字句解析（`execute_sql` などの入口）でも、キー位置の印は同じ。
+        let tokens = tokenize(r#"SELECT DISTINCT ON ("null" || 'x') a FROM t"#).expect("tokenize");
+        assert!(tokens
+            .iter()
+            .any(|t| matches!(t, Token::QuotedNull(s) if s == "null")));
+        assert!(!tokenize(r#"SELECT "null" FROM t WHERE "null""#)
+            .expect("tokenize")
+            .iter()
+            .any(|t| matches!(t, Token::QuotedNull(_) | Token::QuotedBoolWord(_))));
+        // `DISTINCT ON` の無い文・キーの外・集合演算全体の `ORDER BY` は従来どおり印を持たない。
+        for sql in [
+            r#"SELECT "true" FROM t ORDER BY "null""#,
+            r#"SELECT DISTINCT ON (a) "true", "null" FROM t"#,
+            r#"SELECT DISTINCT ON (a) a FROM t UNION SELECT a FROM u ORDER BY "true""#,
+            r#"SELECT "null" FROM (SELECT DISTINCT ON (a) a FROM t ORDER BY a) s ORDER BY "true""#,
+        ] {
+            assert!(marked(sql).is_empty(), "{sql}");
+        }
+    }
+
     #[test]
     fn dollar_quote_lexes_as_single_string_literal() {
         let lit = |s: &str| vec![Token::StringLiteral(s.to_string())];

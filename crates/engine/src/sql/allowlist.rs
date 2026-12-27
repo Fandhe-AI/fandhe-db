@@ -4292,17 +4292,28 @@ pub(crate) struct JoinStep {
     pub(crate) condition: JoinCondition,
 }
 
-/// 非集計形の JOIN のスカラー列 `ORDER BY` の 1 キー（Issue #1190）。集計形では
-/// 非修飾識別子が集計項目名にも一致しうるため、対象の解決は束縛段で行う。
+/// JOIN の `ORDER BY`／`DISTINCT ON` キーの対象。集計形では非修飾識別子が集計項目名にも
+/// 一致しうるため、列参照の解決は束縛段で行う。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum JoinKeyTarget {
+    /// 列参照（出力列の別名を含む）。
+    Column(ColumnRef),
+    /// 出力列の位置（`ORDER BY 1`。1 始まり。範囲外は束縛段が `42P10`）。
+    Ordinal(i64),
+    /// 式（`DISTINCT ON` を持つ非集計形だけが作る）。式中の列参照はプレースホルダ識別子
+    /// （`dml_from::SET_REF_PREFIX` + k）へ置き換え済みで、`refs[k]` が元の参照。
+    Expr {
+        expr: crate::sql::udf_call::Expr,
+        refs: Vec<ColumnRef>,
+    },
+}
+
+/// 非集計形の JOIN の `ORDER BY`／`DISTINCT ON` の 1 キー。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct JoinOrderKey {
-    /// 列参照キー。序数キー（`ordinal` が `Some`）のときは未使用（空名）。
-    pub(crate) target: ColumnRef,
+    pub(crate) target: JoinKeyTarget,
     pub(crate) descending: bool,
-    /// 序数キー（`ORDER BY 1`。SQL-56 (2)・Issue #1792）。SELECT リストの出力列の位置
-    /// （1 始まり。`*` は左→右の `id`＋全列の展開後の位置）。範囲外は束縛段が `42P10`。
-    pub(crate) ordinal: Option<i64>,
-    /// `NULLS FIRST|LAST` の明示指定（SQL-56・Issue #1791。`None` は未指定で束縛段が既定で確定）。
+    /// `NULLS FIRST|LAST` の明示指定（`None` は未指定で束縛段が既定で確定）。
     pub(crate) nulls: Option<NullPlacement>,
 }
 
@@ -4380,7 +4391,7 @@ pub struct ValidatedJoin {
     /// `relations` のうち [`JoinCteInputs::relation_slot`] が `Some` のものは CTE を指し、
     /// カタログの同名の表・ビューを読んではならない（読む経路は fail-closed で `Internal`）。
     pub(crate) cte_inputs: Option<Box<JoinCteInputs>>,
-    /// `SELECT DISTINCT ON (...)` のキー（Issue #3558。列参照または出力位置の並び）。`Some` のとき
+    /// `SELECT DISTINCT ON (...)` のキー（列参照・出力位置・式の並び。式は非集計形だけ）。`Some` のとき
     /// 非集計形か `GROUP BY` 併用形で、束縛段が `ORDER BY` との先頭一致を検査して実効ソートキーを決め、実行段が
     /// ソート後に重複排除する。`cte_inputs`（CTE・派生表の入力）・LATERAL との併用は構文段が持たない。
     pub(crate) distinct_on: Option<Vec<JoinOrderKey>>,
@@ -7977,12 +7988,17 @@ impl<'a> Parser<'a> {
         if self.quoted_null.contains(&pos) {
             return false;
         }
-        // 直後が被演算子の開始（識別子・数値・文字列・`(`）でなければ列名 `case` の参照
+        // 直後が被演算子の開始（識別子・修飾列・数値・文字列・`(`）でなければ列名 `case` の参照
         // （`THEN case + 1 WHEN ...` の `case` を、外側の `WHEN` まで先読みして単純形と
         // 取り違えない。検索形 CASE 内の列名 `case` の後方互換。`-x` 等の符号付き被演算子は
         // 従来 `42601` で、列参照側へ倒す fail-closed）。中置の語（`AND`・`IS` 等）も同様。
         let operand_start = match self.tokens.get(first) {
-            Some(Token::Number(_) | Token::StringLiteral(_) | Token::Punct('(')) => true,
+            Some(
+                Token::QualifiedIdent { .. }
+                | Token::Number(_)
+                | Token::StringLiteral(_)
+                | Token::Punct('('),
+            ) => true,
             Some(Token::Ident(_)) => ![
                 "AND", "OR", "IS", "IN", "LIKE", "ILIKE", "BETWEEN", "THEN", "ELSE", "END", "AS",
             ]
@@ -8022,6 +8038,7 @@ impl<'a> Parser<'a> {
                                 self.tokens.get(i.saturating_add(1)),
                                 Some(
                                     Token::Ident(_)
+                                        | Token::QualifiedIdent { .. }
                                         | Token::Number(_)
                                         | Token::StringLiteral(_)
                                         | Token::Punct('(')
@@ -13863,7 +13880,8 @@ impl<'a> Parser<'a> {
     }
 
     /// 現在位置（任意個の `(` を挟む）が引用付きの `"true"`・`"false"`・`"null"` か。
-    /// 引用の位置は、字句段が `current_schemas` の引数に残した印から [`Self::new`] が記録する。
+    /// 引用の位置は、字句段が `current_schemas` の引数と `DISTINCT ON` のキー位置に残した印から
+    /// [`Self::new`] が記録する。
     fn starts_with_quoted_keyword(&self) -> bool {
         let mut i = self.pos;
         while matches!(self.tokens.get(i), Some(Token::Punct('('))) {
@@ -24636,8 +24654,117 @@ impl<'a> Parser<'a> {
         self.parse_join_colref_as(super::colref_sink::Role::Value)
     }
 
+    /// JOIN のキー 1 つの対象を読む。`exprs` が偽、または列名 1 語のキーは列参照として読む。
+    /// 集計・窓・距離を含むキーも列参照の経路へ回し、従来の拒否（SQLSTATE）を保つ。
+    fn parse_join_key_target(&mut self, exprs: bool) -> Result<JoinKeyTarget, SqlSurfaceError> {
+        if let Some((position, len)) = self.peek_order_ordinal() {
+            self.pos = self.pos.saturating_add(len);
+            return Ok(JoinKeyTarget::Ordinal(position));
+        }
+        if exprs && !self.peek_is_bare_join_key() {
+            let key = join_key_tokens(&self.tokens, self.pos);
+            if key
+                .windows(2)
+                .any(|w| matches!(w, [Token::Punct('('), Token::Keyword(Keyword::Select)]))
+            {
+                return Err(SqlSurfaceError::feature_not_supported(
+                    "SELECT DISTINCT ON over a JOIN does not support subqueries in keys",
+                ));
+            }
+            if !join_key_needs_column_path(key) {
+                return self.parse_join_expr_key();
+            }
+        }
+        Ok(JoinKeyTarget::Column(self.parse_join_colref_as(
+            super::colref_sink::Role::OrderKey,
+        )?))
+    }
+
+    /// 列名 1 語だけのキーか（直後がキーの終端）。引用なしの SQL 値関数（`CURRENT_DATE` 等）は
+    /// 列名ではなく式として読む。
+    fn peek_is_bare_join_key(&self) -> bool {
+        if matches!(self.peek(), Some(Token::Ident(w))
+            if !self.quoted_null.contains(&self.pos)
+                && ValueFunctionKind::from_keyword(w).is_some())
+        {
+            return false;
+        }
+        if !matches!(
+            self.peek(),
+            Some(Token::Ident(_) | Token::QuotedBoolWord(_) | Token::QualifiedIdent { .. })
+        ) {
+            return false;
+        }
+        match self.tokens.get(self.pos.saturating_add(1)) {
+            None => true,
+            Some(Token::Punct(',' | ';' | ')')) | Some(Token::Keyword(Keyword::Limit)) => true,
+            Some(Token::Ident(w)) => ["ASC", "DESC", "OFFSET", "NULLS", "FETCH"]
+                .iter()
+                .any(|k| w.eq_ignore_ascii_case(k)),
+            _ => false,
+        }
+    }
+
+    /// 式のキー。列参照はプレースホルダへ置き換え（解決は束縛段）、括弧だけで囲んだ列は列キーへ
+    /// 畳む。定数リテラルは `42601`、組み込み以外の呼び出し（ルーチン・連番・設定）は `0A000`。
+    fn parse_join_expr_key(&mut self) -> Result<JoinKeyTarget, SqlSurfaceError> {
+        use crate::sql::udf_call::Expr;
+        // `(true)` は定数（PostgreSQL は非整数の定数キーを `42601` にする）。引用付きの `"true"` は列。
+        let start = self.pos;
+        let quoted = self.starts_with_quoted_keyword();
+        let has_predicate = join_key_has_predicate(join_key_tokens(&self.tokens, self.pos));
+        let prev = self.dml_from_set_refs.replace(Vec::new());
+        // 式の中の `true`／`false`／`NULL` は列参照ではなくリテラルとして読む。
+        let prev_literals = std::mem::replace(&mut self.using_keyword_literals, true);
+        let parsed = self.parse_projection_infix(0);
+        self.using_keyword_literals = prev_literals;
+        let mut refs = std::mem::replace(&mut self.dml_from_set_refs, prev).unwrap_or_default();
+        // 条件式を含むキーで式の文法が受理しない形（`CASE` の比較でない条件など）は固定文言の
+        // `0A000` にする。条件式の無いキーの構文誤りは `42601` のまま。
+        let expr = parsed.map_err(|e| match e.wire_code() {
+            "42601" if has_predicate => SqlSurfaceError::feature_not_supported(
+                "SELECT DISTINCT ON over a JOIN does not support this key expression",
+            ),
+            _ => e,
+        })?;
+        // 1 語の判定は式の解析が実際に消費した範囲で行う（後続の句の語を混ぜない）。
+        let constant_word = !quoted
+            && matches!(
+                join_key_lone_word(self.tokens.get(start..self.pos).unwrap_or_default()),
+                Some(w) if w.eq_ignore_ascii_case("true") || w.eq_ignore_ascii_case("false")
+            );
+        if constant_word {
+            return Err(SqlSurfaceError::unsupported(
+                "non-integer constant in DISTINCT ON or ORDER BY",
+            ));
+        }
+        match &expr {
+            Expr::Ident(name) if name.starts_with(crate::sql::dml_from::SET_REF_PREFIX) => {
+                if let (Some(colref), true) = (refs.pop(), refs.is_empty()) {
+                    return Ok(JoinKeyTarget::Column(colref));
+                }
+                Err(SqlSurfaceError::Internal {
+                    detail: "JOIN key column reference is inconsistent".to_string(),
+                })
+            }
+            Expr::Number(_) | Expr::String(_) | Expr::Null => Err(SqlSurfaceError::unsupported(
+                "non-integer constant in DISTINCT ON or ORDER BY",
+            )),
+            _ => {
+                if crate::sql::udf_call::first_non_builtin_call_with(&expr, true, true, false)
+                    .is_some()
+                {
+                    return Err(SqlSurfaceError::feature_not_supported(
+                        "SELECT DISTINCT ON over a JOIN supports only built-in functions in keys",
+                    ));
+                }
+                Ok(JoinKeyTarget::Expr { expr, refs })
+            }
+        }
+    }
+
     /// [`Self::parse_join_colref`] の役割指定版。読んだトークンを列参照として `colref_sink` へ
-    /// 記録する（JOIN 系の列参照はすべてここを通る）。
+    /// 記録する（JOIN 系の列参照はここを通る。式キーの中の列参照は式の解析が記録する）。
     fn parse_join_colref_as(
         &mut self,
         role: super::colref_sink::Role,
@@ -26332,9 +26459,12 @@ fn parse_join_having(p: &mut Parser<'_>) -> Result<Vec<JoinHavingPredicate>, Sql
     Ok(preds)
 }
 
-/// `ORDER BY colref [ASC|DESC] {, ...}`（任意）。ベクトル順位付け形
-/// （距離演算子・関数呼び出し）との併用は対象外（`42601`。SQL-28）。
-fn parse_join_order_by(p: &mut Parser<'_>) -> Result<Vec<JoinOrderKey>, SqlSurfaceError> {
+/// `ORDER BY <キー> [ASC|DESC] {, ...}`（任意）。キーは列参照・出力位置で、`exprs` が真なら式も
+/// 読む。ベクトル順位付け形（距離演算子・関数呼び出し）との併用は対象外（`42601`。SQL-28）。
+fn parse_join_order_by(
+    p: &mut Parser<'_>,
+    exprs: bool,
+) -> Result<Vec<JoinOrderKey>, SqlSurfaceError> {
     if !matches!(p.peek(), Some(Token::Keyword(Keyword::Order))) {
         return Ok(Vec::new());
     }
@@ -26347,16 +26477,7 @@ fn parse_join_order_by(p: &mut Parser<'_>) -> Result<Vec<JoinOrderKey>, SqlSurfa
                 "too many JOIN ORDER BY keys",
             ));
         }
-        // SQL-56 (2)・Issue #1792: 整数リテラルだけのキーは出力列の位置（序数）。
-        let (target, ordinal) = if let Some((position, len)) = p.peek_order_ordinal() {
-            p.pos = p.pos.saturating_add(len);
-            (ColumnRef::unqualified(""), Some(position))
-        } else {
-            (
-                p.parse_join_colref_as(super::colref_sink::Role::OrderKey)?,
-                None,
-            )
-        };
+        let target = p.parse_join_key_target(exprs)?;
         if matches!(
             p.peek(),
             Some(Token::DistanceOp(_)) | Some(Token::Punct('('))
@@ -26378,7 +26499,6 @@ fn parse_join_order_by(p: &mut Parser<'_>) -> Result<Vec<JoinOrderKey>, SqlSurfa
         keys.push(JoinOrderKey {
             target,
             descending,
-            ordinal,
             nulls,
         });
         if matches!(p.peek(), Some(Token::Punct(','))) {
@@ -26427,6 +26547,8 @@ fn parse_join_syntax(
 ) -> Result<ValidatedJoin, SqlSurfaceError> {
     let mut p = Parser::new(tokens);
     p.expect_keyword(Keyword::Select)?;
+    // 式キーは非集計形だけ。`GROUP BY` を持つ文のキーは列参照・出力位置に限る。
+    let expr_keys = !has_top_level_group_by(tokens);
     let distinct_on = if super::distinct::is_distinct_on_head(tokens, 1) {
         if !allow_distinct_on {
             return Err(distinct_on_not_here(
@@ -26435,7 +26557,7 @@ fn parse_join_syntax(
         }
         p.advance();
         p.advance();
-        Some(parse_join_distinct_on_list(&mut p)?)
+        Some(parse_join_distinct_on_list(&mut p, expr_keys)?)
     } else {
         None
     };
@@ -26585,7 +26707,7 @@ fn parse_join_syntax(
             "SELECT DISTINCT ON cannot be combined with aggregates, GROUP BY, HAVING or window functions",
         ));
     }
-    let order_by = parse_join_order_by(&mut p)?;
+    let order_by = parse_join_order_by(&mut p, distinct_on.is_some() && aggregate.is_none())?;
 
     // Issue #1796・SQL-34: 非集計形も `LIMIT` 省略・`LIMIT ALL` を受理する
     // （`None` は暗黙の結果行数上限の対象。実行段が超過を `54000` にする）。
@@ -26608,10 +26730,92 @@ fn parse_join_syntax(
     })
 }
 
-/// JOIN の `DISTINCT ON (<列参照または出力位置>, ...)`（Issue #3558）。個数は [`MAX_SCALAR_ORDER_KEYS`]
-/// 以下（超過は確保前に `54000`）。空リスト・閉じ括弧欠落・末尾カンマは `42601`、列参照・位置以外の
-/// 式は `0A000`。キーの解決（別名・USING 統合列・序数の範囲）は `ORDER BY` と同じ束縛段が行う。
-fn parse_join_distinct_on_list(p: &mut Parser<'_>) -> Result<Vec<JoinOrderKey>, SqlSurfaceError> {
+/// `start` から始まる JOIN のキー 1 つ分のトークン（括弧の外の `,`・`)`・句の始まりまで）。
+/// 式の解析前の判定に使う。`OFFSET` 句は、直後が行数（数値・`(`）のときだけ終端にする
+/// （この並びは式にならないので、同じ綴りの列参照は切らない）。`FETCH` は構文解析の前の
+/// 正規化（`fetch_clause`）で `LIMIT` になる。
+fn join_key_tokens(tokens: &[Token], start: usize) -> &[Token] {
+    let rest = tokens.get(start..).unwrap_or_default();
+    let mut depth = 0usize;
+    let end = rest
+        .iter()
+        .enumerate()
+        .position(|(i, t)| match t {
+            Token::Ident(w) if depth == 0 && i > 0 && w.eq_ignore_ascii_case("OFFSET") => {
+                matches!(
+                    rest.get(i.saturating_add(1)),
+                    Some(Token::Number(_) | Token::Punct('('))
+                )
+            }
+            Token::Punct('(' | '[') => {
+                depth = depth.saturating_add(1);
+                false
+            }
+            Token::Punct(')' | ']') if depth > 0 => {
+                depth -= 1;
+                false
+            }
+            Token::Punct(')' | ',' | ';')
+            | Token::Keyword(Keyword::From)
+            | Token::Keyword(Keyword::Limit) => depth == 0,
+            _ => false,
+        })
+        .unwrap_or(rest.len());
+    rest.get(..end).unwrap_or_default()
+}
+
+/// キーが括弧を除いて識別子 1 語だけならその語。
+fn join_key_lone_word(key: &[Token]) -> Option<&str> {
+    let mut words = key.iter().filter(|t| !matches!(t, Token::Punct('(' | ')')));
+    match (words.next(), words.next()) {
+        (Some(Token::Ident(w)), None) => Some(w),
+        _ => None,
+    }
+}
+
+/// キーが条件式（比較・述語・`CASE`）の語や演算子を含むか。
+fn join_key_has_predicate(key: &[Token]) -> bool {
+    key.iter().any(|t| match t {
+        Token::Punct('=' | '<' | '>' | '!')
+        | Token::Le
+        | Token::Ge
+        | Token::RegexMatch
+        | Token::RegexMatchCi
+        | Token::RegexNotMatch
+        | Token::RegexNotMatchCi
+        | Token::Keyword(Keyword::And) => true,
+        Token::Ident(w) => ["CASE", "IS", "NOT", "OR", "IN", "LIKE", "ILIKE", "BETWEEN"]
+            .iter()
+            .any(|k| w.eq_ignore_ascii_case(k)),
+        _ => false,
+    })
+}
+
+/// 式として読まず、列参照の経路で拒否するキーか（集計・窓・距離順位付けを含む）。
+fn join_key_needs_column_path(key: &[Token]) -> bool {
+    key.iter().enumerate().any(|(i, t)| match t {
+        Token::DistanceOp(_) => true,
+        Token::Ident(name) => {
+            matches!(key.get(i.saturating_add(1)), Some(Token::Punct('(')))
+                && (is_aggregate_function_name(name)
+                    || WindowFunc::from_name(name).is_some()
+                    || crate::sql::vector_distance::distance_fn_from_name(
+                        &name.to_ascii_lowercase(),
+                    )
+                    .is_some()
+                    || name.to_ascii_uppercase().starts_with("HYBRID_"))
+        }
+        _ => false,
+    })
+}
+
+/// JOIN の `DISTINCT ON (<キー>, ...)`。個数は [`MAX_SCALAR_ORDER_KEYS`] 以下（超過は確保前に
+/// `54000`）。空リスト・閉じ括弧欠落・末尾カンマは `42601`。`exprs` が偽（`GROUP BY` 併用）なら
+/// 列参照・位置以外は `0A000`。キーの解決は `ORDER BY` と同じ束縛段が行う。
+fn parse_join_distinct_on_list(
+    p: &mut Parser<'_>,
+    exprs: bool,
+) -> Result<Vec<JoinOrderKey>, SqlSurfaceError> {
     p.expect_punct('(')?;
     let mut keys: Vec<JoinOrderKey> = Vec::new();
     loop {
@@ -26620,19 +26824,10 @@ fn parse_join_distinct_on_list(p: &mut Parser<'_>) -> Result<Vec<JoinOrderKey>, 
                 "too many DISTINCT ON expressions",
             ));
         }
-        let (target, ordinal) = if let Some((position, len)) = p.peek_order_ordinal() {
-            p.pos = p.pos.saturating_add(len);
-            (ColumnRef::unqualified(""), Some(position))
-        } else {
-            (
-                p.parse_join_colref_as(super::colref_sink::Role::OrderKey)?,
-                None,
-            )
-        };
+        let target = p.parse_join_key_target(exprs)?;
         keys.push(JoinOrderKey {
             target,
             descending: false,
-            ordinal,
             nulls: None,
         });
         match p.peek() {
@@ -26641,9 +26836,11 @@ fn parse_join_distinct_on_list(p: &mut Parser<'_>) -> Result<Vec<JoinOrderKey>, 
             }
             Some(Token::Punct(')')) | None => break,
             Some(_) => {
-                return Err(SqlSurfaceError::feature_not_supported(
-                    "SELECT DISTINCT ON over a JOIN supports only column references or output positions",
-                ));
+                return Err(SqlSurfaceError::feature_not_supported(if exprs {
+                    "SELECT DISTINCT ON over a JOIN does not support this key expression"
+                } else {
+                    "SELECT DISTINCT ON over a JOIN supports only column references or output positions"
+                }));
             }
         }
     }
@@ -32119,7 +32316,11 @@ pub(super) fn parse_with_clause_and_main(
 ) -> Result<(Vec<super::cte::CteDef>, Vec<Token>), SqlSurfaceError> {
     let mut p = Parser::new(tokens).with_nesting_limits(limits);
     let ctes = p.parse_with_clause()?;
-    Ok((ctes, p.remaining().to_vec_registered()))
+    // 主クエリは引用の印を保つため元のトークン列から切り出す。
+    Ok((
+        ctes,
+        tokens.get(p.pos..).unwrap_or_default().to_vec_registered(),
+    ))
 }
 
 /// 集計の SELECT 項目の公開列名（別名の無い集計は既定名、別名の無い式項目は `None`）。
@@ -32510,10 +32711,13 @@ fn validate_with_statement(
     // SQL-63・Issue #1876: 最上位の実行入口だけが、文末の `USING OPERATION_ID` を主クエリから
     // 切り離して受理する（読み取り入口・DM CTE なしの `WITH` は従来どおり余剰トークンで `42601`）。
     let execute_dm = has_dm && dm_mode == DmWith::Execute;
+    // 主クエリは元のトークン列から切り出す（`Parser` の複製は引用の印を落としているため、
+    // 引用付きの列 `"true"` 等がリテラルに化ける。長さと位置は複製と 1 対 1）。
+    let after_with = tokens.get(p.pos..).unwrap_or_default();
     let (main_src, operation_id) = if execute_dm {
-        split_trailing_operation_id(p.remaining())?
+        split_trailing_operation_id(after_with)?
     } else {
-        (p.remaining(), None)
+        (after_with, None)
     };
     // Issue #1861（SQL-62）: セッションの最上位 SELECT の入口に限り、JOIN の主クエリで CTE を入力として
     // 参照できる。InlineOnly（ビュー本文・cursor・COPY・CTAS・サブクエリ内側）は従来どおり下の単一表の
@@ -35753,7 +35957,14 @@ pub(crate) fn split_recursive_with_clause(
     limits: crate::nesting_limits::NestingLimits,
 ) -> Result<RecursiveWithHeader, SqlSurfaceError> {
     let mut p = Parser::new(tokens).with_nesting_limits(limits);
-    p.parse_recursive_with_header()
+    let mut header = p.parse_recursive_with_header()?;
+    // 主クエリは引用の印を保つため元のトークン列から切り出す（複製と位置は 1 対 1）。
+    let main_from = tokens.len().saturating_sub(header.main_tokens.len());
+    header.main_tokens = tokens
+        .get(main_from..)
+        .unwrap_or_default()
+        .to_vec_registered();
+    Ok(header)
 }
 
 impl Parser<'_> {

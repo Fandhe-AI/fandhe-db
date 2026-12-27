@@ -21,17 +21,19 @@
 
 use std::collections::HashMap;
 
-use crate::catalog::{ColumnType, TableSchema};
+use crate::catalog::{ColumnDef, ColumnType, TableSchema};
+use crate::collation::Collation;
 use crate::sql::allowlist::{
-    JoinAggregate, JoinCondition, JoinKind, JoinOrderKey, JoinProjection, JoinSelectItem,
-    JoinWhereExpr, JoinWherePredicate, Projection, SqlSurfaceError, ValidatedJoin, ValidatedScan,
-    WherePredicate,
+    JoinAggregate, JoinCondition, JoinKeyTarget, JoinKind, JoinOrderKey, JoinProjection,
+    JoinSelectItem, JoinWhereExpr, JoinWherePredicate, Projection, SqlSurfaceError, ValidatedJoin,
+    ValidatedScan, WherePredicate,
 };
 use crate::sql::exec::ColumnMeta;
+use crate::sql::expr_program::ExprProgram;
 use crate::sql::order_value::NullPlacement;
-use crate::sql::parser::{AggregateInput, AggregateTarget, BoundAggregateItem};
+use crate::sql::parser::{AggregateInput, AggregateTarget, BoundAggregateItem, OrderKind};
 use crate::sql::relation::{BindingScope, ColumnRef, ColumnSlot, TableRef};
-use crate::sql::udf_call::{BinOp, UdfRegistry};
+use crate::sql::udf_call::{BinOp, Expr, UdfRegistry};
 
 use super::on_split::{classify_on, is_constant_true_on};
 use super::using::{
@@ -186,19 +188,60 @@ pub(super) struct OutputColumn {
 
 /// 非集計形のスカラー `ORDER BY` の 1 キー。
 pub(super) struct PlainOrder {
-    pub(super) rel: usize,
-    pub(super) pos: usize,
-    /// [`OutputColumn::fallbacks`] と同じ（統合列でキー値を組み立てるための代替ソース）。
-    pub(super) fallbacks: Vec<(usize, usize)>,
-    pub(super) class: CmpClass,
+    pub(super) source: PlainSource,
     pub(super) descending: bool,
     pub(super) nulls: NullPlacement,
 }
+
+/// 並べ替えキーの値の取り出し元。
+pub(super) enum PlainSource {
+    Column {
+        rel: usize,
+        pos: usize,
+        /// [`OutputColumn::fallbacks`] と同じ（統合列でキー値を組み立てるための代替ソース）。
+        fallbacks: Vec<(usize, usize)>,
+        class: CmpClass,
+    },
+    /// 式キー。[`Shape::Plain::key_inputs`] の並びを行として評価する。
+    Expr {
+        program: ExprProgram,
+        kind: OrderKind,
+        collation: Collation,
+    },
+}
+
+/// 式キーが読む入力列 1 つ（合成スキーマの列と同じ並び）。
+pub(super) struct KeyInput {
+    pub(super) rel: usize,
+    pub(super) pos: usize,
+    pub(super) fallbacks: Vec<(usize, usize)>,
+    pub(super) ty: ColumnType,
+}
+
+/// キーの同一性（`DISTINCT ON` と `ORDER BY` の先頭一致に使う）。
+#[derive(PartialEq)]
+enum KeyId {
+    Column(usize, usize, Vec<(usize, usize)>),
+    /// 参照を入力列の合成名へ置き換えた式。
+    Expr(Expr),
+}
+
+/// 式キーの束縛で文全体が共有する状態。
+struct KeyExprs<'u> {
+    udfs: &'u UdfRegistry,
+    inputs: Vec<KeyInput>,
+    node_budget: usize,
+}
+
+/// 式キーの合成スキーマの列名の接頭辞。NUL を含むため利用者の識別子と衝突しない。
+const KEY_INPUT_PREFIX: &str = "\u{0}joinkey";
 
 pub(super) enum Shape {
     Plain {
         output: Vec<OutputColumn>,
         order: Vec<PlainOrder>,
+        /// 式キーが読む入力列（式キーが無ければ空）。
+        key_inputs: Vec<KeyInput>,
         /// `DISTINCT ON` のグループ前置長（`order` の先頭 `k` キーが ON 集合。Issue #3558）。
         distinct_prefix: Option<usize>,
     },
@@ -1240,7 +1283,7 @@ pub(super) fn build_plan<'a>(
     }
 
     let shape = match &validated.aggregate {
-        None => build_plain_shape(validated, &mut b)?,
+        None => build_plain_shape(validated, &mut b, udfs)?,
         Some(agg) => Shape::Aggregate(build_aggregate_shape(validated, agg, &mut b)?),
     };
 
@@ -1361,25 +1404,143 @@ fn bind_lateral_steps(
     Ok(flags)
 }
 
-/// 解決済みの列から非集計 JOIN の並べ替えキーを作る（列キー・序数キー共通。並べ替え不能な型は `22000`）。
+/// 解決済みの列から非集計 JOIN の並べ替えキーと同一性を作る（列キー・序数キー共通。並べ替え
+/// 不能な型は `22000`）。
 /// `fallbacks` は FULL JOIN USING の統合列の代替ソース（通常列は空）。
 fn plain_order_for(
     c: &Col,
     fallbacks: Vec<(usize, usize)>,
     descending: bool,
     nulls: Option<NullPlacement>,
-) -> Result<PlainOrder, SqlSurfaceError> {
+) -> Result<(PlainOrder, KeyId), SqlSurfaceError> {
     let class = cmp_class(c.ty.as_ref()).ok_or_else(|| {
         SqlSurfaceError::invalid_input(format!("unsupported ORDER BY column type: {}", c.name))
     })?;
-    Ok(PlainOrder {
-        rel: c.rel,
-        pos: c.pos,
-        fallbacks,
-        class,
+    let id = KeyId::Column(c.rel, c.pos, fallbacks.clone());
+    let order = PlainOrder {
+        source: PlainSource::Column {
+            rel: c.rel,
+            pos: c.pos,
+            fallbacks,
+            class,
+        },
         descending,
         nulls: nulls.unwrap_or_else(|| NullPlacement::pg_default(descending)),
-    })
+    };
+    Ok((order, id))
+}
+
+/// 式キーの入力として読める列型か（配列・ベクトル等はセルから写せない）。
+fn key_input_type_supported(ty: &ColumnType) -> bool {
+    super::values::cell_scalar_supports(ty)
+        || matches!(
+            ty,
+            ColumnType::Time
+                | ColumnType::TimestampTz
+                | ColumnType::Interval
+                | ColumnType::Jsonb
+                | ColumnType::Bit(_)
+        )
+}
+
+/// 式キー 1 つを束縛する。参照は投影と同じ解決器で解決し（`42P01`・`42702`・`42703`）、
+/// 入力列を重複なく合成スキーマへ載せて、投影と同じ型付き算術で束縛する。
+fn bind_plain_expr_key(
+    b: &mut Binder<'_, '_>,
+    keys: &mut KeyExprs<'_>,
+    expr: &Expr,
+    refs: &[ColumnRef],
+    descending: bool,
+    nulls: Option<NullPlacement>,
+) -> Result<(PlainOrder, KeyId), SqlSurfaceError> {
+    let internal = |detail: &str| SqlSurfaceError::Internal {
+        detail: detail.to_string(),
+    };
+    let mut names: Vec<String> = Vec::with_capacity(refs.len());
+    let mut used: Vec<usize> = Vec::with_capacity(refs.len());
+    for colref in refs {
+        let merged = b.scope.resolve_coalesce(colref)?;
+        let (c, fallbacks) = match merged {
+            Some(idx) => b.merged_cols(idx)?,
+            None => (b.col(colref)?, Vec::new()),
+        };
+        let ty = c.ty.clone().unwrap_or(ColumnType::BigInt);
+        // USING／NATURAL の統合列は全ソースの型が一致する（`bind_using_step` が保証する）。
+        if let Some(idx) = merged {
+            for (rel, slot) in &b.scope.merged(idx)?.sources {
+                let schema = b
+                    .schemas
+                    .get(*rel)
+                    .ok_or_else(|| internal("JOIN relation index out of range"))?;
+                let other = slot_type(schema, *slot).unwrap_or(ColumnType::BigInt);
+                if other != ty {
+                    return Err(internal("JOIN merged column source types differ"));
+                }
+            }
+        }
+        let k = match keys
+            .inputs
+            .iter()
+            .position(|i| i.rel == c.rel && i.pos == c.pos && i.fallbacks == fallbacks)
+        {
+            Some(k) => k,
+            None => {
+                keys.inputs.push(KeyInput {
+                    rel: c.rel,
+                    pos: c.pos,
+                    fallbacks,
+                    ty,
+                });
+                keys.inputs.len() - 1
+            }
+        };
+        used.push(k);
+        names.push(format!("{KEY_INPUT_PREFIX}{k}"));
+    }
+    let mapped = crate::sql::dml_from::restore_set_refs(expr, &names);
+    let schema = TableSchema::new(
+        KEY_INPUT_PREFIX,
+        keys.inputs
+            .iter()
+            .enumerate()
+            .map(|(k, i)| ColumnDef::new(format!("{KEY_INPUT_PREFIX}{k}"), i.ty.clone(), true))
+            .collect(),
+    );
+    let scrub: Vec<(String, String)> = names
+        .iter()
+        .zip(refs)
+        .map(|(n, r)| (n.clone(), r.name().to_string()))
+        .collect();
+    let (explicit, target) = crate::sql::parser::split_order_collation(&mapped);
+    let (bound, ty, _) = crate::sql::udf_call::bind_projection_expr_json_ok(
+        target,
+        &schema,
+        keys.udfs,
+        &mut keys.node_budget,
+    )
+    .map_err(|e| {
+        crate::sql::dml_from_returning::scrub_synthetic_names(e, KEY_INPUT_PREFIX, &scrub)
+    })?;
+    let (kind, collation) = crate::sql::parser::order_expr_rule(explicit, ty)?;
+    if used.iter().any(|k| {
+        keys.inputs
+            .get(*k)
+            .is_none_or(|i| !key_input_type_supported(&i.ty))
+    }) {
+        return Err(SqlSurfaceError::feature_not_supported(
+            "this column type is not supported in a DISTINCT ON key expression over a JOIN",
+        ));
+    }
+    let order = PlainOrder {
+        source: PlainSource::Expr {
+            program: ExprProgram::compile(&bound),
+            kind,
+            collation,
+        },
+        descending,
+        nulls: nulls.unwrap_or_else(|| NullPlacement::pg_default(descending)),
+    };
+    Ok((order, KeyId::Expr(mapped)))
 }
 
 impl Binder<'_, '_> {
@@ -1429,6 +1590,7 @@ impl Binder<'_, '_> {
 fn build_plain_shape(
     validated: &ValidatedJoin,
     b: &mut Binder<'_, '_>,
+    udfs: &UdfRegistry,
 ) -> Result<Shape, SqlSurfaceError> {
     let mut output: Vec<OutputColumn> = Vec::new();
     match &validated.projection {
@@ -1496,20 +1658,28 @@ fn build_plain_shape(
             }
         }
     }
+    let mut exprs = KeyExprs {
+        udfs,
+        inputs: Vec::new(),
+        node_budget: crate::sql::udf_call::MAX_EXPR_NODES,
+    };
     let mut order: Vec<PlainOrder> = Vec::with_capacity(validated.order_by.len());
+    let mut sort_ids: Vec<KeyId> = Vec::with_capacity(validated.order_by.len());
     for key in &validated.order_by {
-        order.push(bind_plain_order_key(validated, b, &output, key)?);
+        let (o, id) = bind_plain_order_key(validated, b, &output, &mut exprs, key)?;
+        order.push(o);
+        sort_ids.push(id);
     }
     let mut distinct_prefix = None;
     if let Some(on_keys) = &validated.distinct_on {
-        // ON キーも ORDER BY と同じ解決器を通し、解決先 `(rel, pos, fallbacks)` の同一性で先頭一致を判定する。
+        // ON キーも ORDER BY と同じ解決器を通し、解決先の同一性で先頭一致を判定する。
         let mut on: Vec<PlainOrder> = Vec::with_capacity(on_keys.len());
+        let mut on_ids: Vec<KeyId> = Vec::with_capacity(on_keys.len());
         for key in on_keys {
-            on.push(bind_plain_order_key(validated, b, &output, key)?);
+            let (o, id) = bind_plain_order_key(validated, b, &output, &mut exprs, key)?;
+            on.push(o);
+            on_ids.push(id);
         }
-        let id = |o: &PlainOrder| (o.rel, o.pos, o.fallbacks.clone());
-        let on_ids: Vec<_> = on.iter().map(id).collect();
-        let sort_ids: Vec<_> = order.iter().map(id).collect();
         crate::sql::distinct::check_prefix_keys(&on_ids, &sort_ids)?;
         let (plan, prefix_len) = crate::sql::distinct::effective_order_plan(&on_ids, &sort_ids);
         if plan.len() > crate::sql::allowlist::MAX_SCALAR_ORDER_KEYS {
@@ -1539,6 +1709,7 @@ fn build_plain_shape(
     Ok(Shape::Plain {
         output,
         order,
+        key_inputs: exprs.inputs,
         distinct_prefix,
     })
 }
@@ -1549,11 +1720,19 @@ fn bind_plain_order_key(
     validated: &ValidatedJoin,
     b: &mut Binder<'_, '_>,
     output: &[OutputColumn],
+    exprs: &mut KeyExprs<'_>,
     key: &JoinOrderKey,
-) -> Result<PlainOrder, SqlSurfaceError> {
+) -> Result<(PlainOrder, KeyId), SqlSurfaceError> {
     // SQL-56 (2)・Issue #1792: 序数は出力列（`*` 展開後・SELECT リスト順）の位置。
     // 範囲外は `42P10`（文とスキーマだけで決まり、行の内容に依存しない）。
-    if let Some(position) = key.ordinal {
+    let column = match &key.target {
+        JoinKeyTarget::Expr { expr, refs } => {
+            return bind_plain_expr_key(b, exprs, expr, refs, key.descending, key.nulls)
+        }
+        JoinKeyTarget::Ordinal(position) => Err(*position),
+        JoinKeyTarget::Column(colref) => Ok(colref),
+    };
+    if let Err(position) = column {
         let out_index = usize::try_from(position)
             .ok()
             .filter(|p| *p >= 1 && *p <= output.len())
@@ -1614,26 +1793,31 @@ fn bind_plain_order_key(
         };
         return plain_order_for(&c, fallbacks, key.descending, key.nulls);
     }
+    let Ok(column) = column else {
+        return Err(SqlSurfaceError::Internal {
+            detail: "JOIN ORDER BY key target is inconsistent".to_string(),
+        });
+    };
     // 非修飾の ORDER BY 対象が SELECT リストの別名に一致するときは、PostgreSQL と
     // 同じく出力列（別名の指す列）を優先する。実在列の同名があっても別名側を採る。
-    let target = match (&validated.projection, key.target.qualifier()) {
+    let target = match (&validated.projection, column.qualifier()) {
         (JoinProjection::Columns(colrefs), None) if !validated.column_aliases.is_empty() => {
             let mut hits = colrefs
                 .iter()
                 .zip(validated.column_aliases.iter())
-                .filter(|(_, a)| a.as_deref() == Some(key.target.name()));
+                .filter(|(_, a)| a.as_deref() == Some(column.name()));
             match (hits.next(), hits.next()) {
                 (Some(_), Some(_)) => {
                     return Err(SqlSurfaceError::invalid_input(format!(
                         "ORDER BY target {:?} is ambiguous",
-                        key.target.name()
+                        column.name()
                     )))
                 }
                 (Some((colref, _)), None) => colref,
-                _ => &key.target,
+                _ => column,
             }
         }
-        _ => &key.target,
+        _ => column,
     };
     let (c, fallbacks) = match b.scope.resolve_coalesce(target)? {
         Some(idx) => b.merged_cols(idx)?,
@@ -1667,7 +1851,17 @@ fn bind_aggregate_order_key(
     key: &JoinOrderKey,
 ) -> Result<AggOrder, SqlSurfaceError> {
     // SQL-56 (2)・Issue #1792: 序数は SELECT リスト（`out`）の位置。範囲外は `42P10`。
-    if let Some(position) = key.ordinal {
+    // 式キーは非集計形だけが持つ（構文段の不変条件）。
+    let column = match &key.target {
+        JoinKeyTarget::Column(colref) => Ok(colref),
+        JoinKeyTarget::Ordinal(position) => Err(*position),
+        JoinKeyTarget::Expr { .. } => {
+            return Err(SqlSurfaceError::Internal {
+                detail: "expression key in an aggregate JOIN".to_string(),
+            })
+        }
+    };
+    if let Err(position) = column {
         let out_index = usize::try_from(position)
             .ok()
             .filter(|p| *p >= 1 && *p <= names.out.len())
@@ -1690,7 +1884,11 @@ fn bind_aggregate_order_key(
                 .unwrap_or_else(|| NullPlacement::pg_default(key.descending)),
         });
     }
-    let target = &key.target;
+    let Ok(target) = column else {
+        return Err(SqlSurfaceError::Internal {
+            detail: "JOIN ORDER BY key target is inconsistent".to_string(),
+        });
+    };
     // 非修飾名は、非集計 JOIN 経路と同じく SELECT の出力名（キー別名・集計項目名）を
     // 実在列より優先する。一致が無い場合と修飾名は列参照として解決し、束縛エラー
     // （未知の修飾子 42P01・曖昧な列 42702 等）は握りつぶさず伝播する。

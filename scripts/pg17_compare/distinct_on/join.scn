@@ -17,3 +17,45 @@ Q SELECT DISTINCT ON (9) a.grp, a.id FROM dv a JOIN dw b ON a.id = b.id
 Q SELECT DISTINCT ON (a.grp) a.grp, count(*) FROM dv a JOIN dw b ON a.id = b.id GROUP BY a.grp ORDER BY a.grp
 Q SELECT DISTINCT ON (a.grp) a.grp, a.owner, count(*) AS c FROM dv a JOIN dw b ON a.id = b.id GROUP BY a.grp, a.owner ORDER BY a.grp, c DESC, a.owner
 Q SELECT DISTINCT ON (b.grp) a.grp, count(*) FROM dv a JOIN dw b ON a.id = b.id GROUP BY a.grp
+Q SELECT DISTINCT ON (a.id + 1) a.grp, a.id, a.owner FROM dv a JOIN dw b ON a.id = b.id ORDER BY a.id + 1, a.id
+Q SELECT DISTINCT ON (a.id + 1) a.grp, a.id, a.owner FROM dv a JOIN dw b ON a.id = b.id ORDER BY a.id + 1 DESC, a.id DESC
+Q SELECT DISTINCT ON (a.id / 2) a.grp, a.id, a.owner FROM dv a JOIN dw b ON a.id = b.id ORDER BY a.id / 2, a.id
+Q SELECT DISTINCT ON (a.id / 2) a.grp, a.id, a.owner FROM dv a JOIN dw b ON a.id = b.id ORDER BY a.id / 2 DESC, a.id DESC
+Q SELECT DISTINCT ON (lower(a.grp)) a.grp, a.id, a.owner FROM dv a JOIN dw b ON a.id = b.id ORDER BY lower(a.grp), a.id
+Q SELECT DISTINCT ON (lower(a.grp)) a.grp, a.id, a.owner FROM dv a JOIN dw b ON a.id = b.id ORDER BY lower(a.grp) DESC, a.id DESC
+Q SELECT DISTINCT ON (a.grp || 'x') a.grp, a.id, a.owner FROM dv a JOIN dw b ON a.id = b.id ORDER BY a.grp || 'x', a.id
+Q SELECT DISTINCT ON (a.grp || 'x') a.grp, a.id, a.owner FROM dv a JOIN dw b ON a.id = b.id ORDER BY a.grp || 'x' DESC, a.id DESC
+Q SELECT DISTINCT ON (upper(a.owner)) a.grp, a.id, a.owner FROM dv a JOIN dw b ON a.id = b.id ORDER BY upper(a.owner), a.id
+Q SELECT DISTINCT ON (upper(a.owner)) a.grp, a.id, a.owner FROM dv a JOIN dw b ON a.id = b.id ORDER BY upper(a.owner) DESC, a.id DESC
+Q SELECT DISTINCT ON (coalesce(b.tag, 'none')) a.grp, a.id, b.tag FROM dv a LEFT JOIN dw b ON a.id = b.id ORDER BY coalesce(b.tag, 'none'), a.id
+Q SELECT DISTINCT ON (CASE WHEN a.id > 4 THEN 'hi' ELSE 'lo' END) a.grp, a.id FROM dv a JOIN dw b ON a.id = b.id ORDER BY CASE WHEN a.id > 4 THEN 'hi' ELSE 'lo' END NULLS FIRST, a.id
+Q SELECT DISTINCT ON (CASE a.id WHEN 1 THEN 'one' ELSE 'other' END) a.grp, a.id FROM dv a JOIN dw b ON a.id = b.id ORDER BY CASE a.id WHEN 1 THEN 'one' ELSE 'other' END, a.id
+Q SELECT DISTINCT ON (a.grp, a.id / 3) a.grp, a.id FROM dv a JOIN dw b ON a.id = b.id ORDER BY a.grp, a.id / 3, a.id LIMIT 3 OFFSET 1
+Q SELECT DISTINCT ON (owner || tag) a.id, a.owner, b.tag FROM dv a JOIN dw b ON a.id = b.id ORDER BY a.owner || b.tag, a.id
+Q SELECT DISTINCT ON (id + 1) a.grp, id FROM dv a FULL JOIN dw b USING (id) ORDER BY id + 1
+Q SELECT DISTINCT ON (a.id + 1) a.grp, a.id FROM dv a JOIN dw b ON a.id = b.id ORDER BY a.id
+Q SELECT DISTINCT ON (a.id + 1) a.grp, a.id FROM dv a JOIN dw b ON a.id = b.id ORDER BY a.id + 2
+Q SELECT DISTINCT ON (a.nope + 1) a.grp, a.id FROM dv a JOIN dw b ON a.id = b.id
+Q SELECT DISTINCT ON (a.id / 0) a.grp, a.id FROM dv a JOIN dw b ON a.id = b.id
+Q SELECT DISTINCT ON (g || 'x') a.grp AS g, a.id FROM dv a JOIN dw b ON a.id = b.id
+# 引用付きの列 "true"・"null"・"false" と裸の値関数（Issue #4586）。
+Q CREATE TABLE qk (n int PRIMARY KEY, "true" text, "null" text, "false" boolean)
+Q CREATE TABLE qn (n int PRIMARY KEY)
+Q INSERT INTO qk VALUES (1, 't1', 'n1', false), (2, 't2', 'n2', true), (3, 't3', 'n3', true)
+Q INSERT INTO qn VALUES (1), (2), (3)
+Q SELECT DISTINCT ON ("true" || 'x') a.n FROM qk a JOIN qn b ON a.n = b.n ORDER BY "true" || 'x' DESC
+Q SELECT DISTINCT ON ("null" || 'x') a.n FROM qk a JOIN qn b ON a.n = b.n ORDER BY "null" || 'x' DESC
+Q SELECT DISTINCT ON (("true")) a.n FROM qk a JOIN qn b ON a.n = b.n ORDER BY (("true")) DESC
+Q SELECT DISTINCT ON (coalesce("null", 'z')) a.n FROM qk a JOIN qn b ON a.n = b.n ORDER BY coalesce("null", 'z') DESC
+Q SELECT DISTINCT ON (CASE WHEN a.n > 0 THEN "null" ELSE 'z' END) a.n FROM qk a JOIN qn b ON a.n = b.n ORDER BY CASE WHEN a.n > 0 THEN "null" ELSE 'z' END
+Q WITH c AS (SELECT n FROM qn) SELECT DISTINCT ON ("true" || 'x') a.n FROM qk a JOIN c ON a.n = c.n ORDER BY "true" || 'x' DESC
+Q SELECT DISTINCT ON ("true" || 'x') n FROM qk
+Q SELECT DISTINCT ON (coalesce("null", 'z')) n FROM qk ORDER BY coalesce("null", 'z') DESC
+Q SELECT DISTINCT ON ("true" || 'x') a.n FROM qk a JOIN qn b ON a.n = b.n ORDER BY true || 'x'
+Q SELECT DISTINCT ON ("true" || 'x') a.n FROM qk a JOIN qk b ON a.n = b.n
+Q SELECT DISTINCT ON (CURRENT_DATE) a.n FROM qk a JOIN qn b ON a.n = b.n ORDER BY CURRENT_DATE, a.n DESC
+Q SELECT DISTINCT ON (CURRENT_DATE) a.n FROM qk a JOIN qn b ON a.n = b.n ORDER BY a.n
+# 後続の OFFSET があっても、括弧つきの真偽定数のキーは 42601（Issue #4586）。
+Q SELECT DISTINCT ON (a.n) a.n FROM qk a JOIN qn b ON a.n = b.n ORDER BY a.n, (true) OFFSET 1
+Q SELECT DISTINCT ON (a.n) a.n FROM qk a JOIN qn b ON a.n = b.n ORDER BY a.n, (false) DESC NULLS LAST OFFSET 1 ROWS
+Q SELECT DISTINCT ON (a.n) a.n FROM qk a JOIN qn b ON a.n = b.n ORDER BY a.n, ("true") OFFSET 1
