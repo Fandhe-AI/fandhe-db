@@ -737,7 +737,11 @@ pub(crate) fn split_for_execution(
             .iter()
             .chain(tail.iter())
             .chain(corr_conj.iter())
-            .any(|t| matches!(t, Token::Ident(n) if n.eq_ignore_ascii_case(col)))
+            // 引用の印を持つ列名（`DISTINCT ON` のキー位置の `"true"` 等）も参照に数える。
+            .any(|t| {
+                matches!(t, Token::Ident(n) | Token::QuotedNull(n) | Token::QuotedBoolWord(n)
+                if n.eq_ignore_ascii_case(col))
+            })
     };
     let mut cols: Vec<&String> = inner_cols.iter().filter(|c| referenced(c)).collect();
     if cols.is_empty() {

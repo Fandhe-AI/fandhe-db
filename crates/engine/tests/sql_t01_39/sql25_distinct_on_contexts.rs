@@ -3155,3 +3155,57 @@ fn join_bare_value_function_keys_match_single_table() {
         );
     }
 }
+
+/// 引用付きの列をキーにする形は、LATERAL の内側・`WITH RECURSIVE` の主クエリ・派生表・`GROUP BY`
+/// 併用でも列参照になる（LATERAL の内側の裸の `"true"`・`"null"` は参照列の収集に数える）。
+#[test]
+fn quoted_keyword_columns_as_keys_work_in_nested_contexts() {
+    let (core, _g) = build_keyword_columns("sql25-don-ctx-jquoted-nest");
+    let ctx = ctx_for("tenant-a", false);
+    let pairs = |sql: &str| -> Vec<(i64, i64)> {
+        core.execute_sql(&ctx, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {} {e}", e.wire_code()))
+            .rows
+            .iter()
+            .map(|r| match (&r.cells[0], &r.cells[1]) {
+                (Cell::SignedInteger(a), Cell::SignedInteger(b)) => (*a, *b),
+                o => panic!("{sql}: {o:?}"),
+            })
+            .collect()
+    };
+    let want = vec![(1, 1), (2, 1), (2, 2), (3, 1), (3, 2), (3, 3)];
+    for key in [r#""true""#, r#""null""#, r#"coalesce("null", 'z')"#] {
+        let sql = format!(
+            "SELECT b.n, x.n FROM qn b, LATERAL (SELECT DISTINCT ON ({key}) n FROM qk \
+             WHERE qk.n <= b.n) x"
+        );
+        let mut got = pairs(&sql);
+        got.sort_unstable();
+        assert_eq!(got, want, "{sql}");
+        let derived = format!("SELECT n FROM (SELECT DISTINCT ON ({key}) n FROM qk) t");
+        assert_eq!(ns(&core, &ctx, &derived), vec![1, 2, 3], "{derived}");
+    }
+    for key in [r#"("true" || 'x')"#, r#"(("true"))"#] {
+        let sql = format!(
+            "WITH RECURSIVE c AS (SELECT n FROM qn) SELECT DISTINCT ON ({key}) a.n \
+             FROM qk a JOIN c ON a.n = c.n"
+        );
+        assert_eq!(ns(&core, &ctx, &sql), vec![1, 2, 3], "{sql}");
+    }
+    let grouped =
+        r#"SELECT DISTINCT ON (coalesce("null", 'z')) "null", count(*) FROM qk GROUP BY "null""#;
+    let rows = core.execute_sql(&ctx, grouped).expect("grouped").rows;
+    assert_eq!(rows.len(), 3, "{grouped}");
+}
+
+/// CTE の本文の中の `coalesce("null", ...)` は `NULL` リテラルとして読み、1 行に潰れる
+/// （PostgreSQL は列参照で 3 行。変更前からの挙動）。
+// tracked: #4586
+// intentional: docs/design/select-distinct-on.md
+#[test]
+fn quoted_null_in_cte_body_keys_is_still_read_as_null() {
+    let (core, _g) = build_keyword_columns("sql25-don-ctx-jquoted-cte");
+    let ctx = ctx_for("tenant-a", false);
+    let sql = r#"WITH c AS (SELECT DISTINCT ON (coalesce("null", 'z')) n FROM qk) SELECT n FROM c"#;
+    assert_eq!(ns(&core, &ctx, sql), vec![1], "{sql}");
+}

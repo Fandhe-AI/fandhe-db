@@ -35825,7 +35825,14 @@ pub(crate) fn split_recursive_with_clause(
     limits: crate::nesting_limits::NestingLimits,
 ) -> Result<RecursiveWithHeader, SqlSurfaceError> {
     let mut p = Parser::new(tokens).with_nesting_limits(limits);
-    p.parse_recursive_with_header()
+    let mut header = p.parse_recursive_with_header()?;
+    // 主クエリは引用の印を保つため元のトークン列から切り出す（複製と位置は 1 対 1）。
+    let main_from = tokens.len().saturating_sub(header.main_tokens.len());
+    header.main_tokens = tokens
+        .get(main_from..)
+        .unwrap_or_default()
+        .to_vec_registered();
+    Ok(header)
 }
 
 impl Parser<'_> {
