@@ -53,16 +53,17 @@ fn result_cell(f: &ValidatedSequenceFunction, cell: Cell) -> QueryResult {
     }
 }
 
-/// `setval` の引数の定数式を評価する。列参照・ルーチン・`nextval`／`currval` は `0A000`。
+/// 副作用のある単独形の関数（`setval`・アドバイザリロック）の引数の定数式を評価する。列参照・ルーチン・
+/// `nextval`／`currval` は `0A000`（文言は `constant_only`）、型が `accepts` に合わなければ `mismatch`。
 /// 整数は定数式の整数モードで評価し、2^53 超も正確に扱う。
-fn eval_setval_expr(
+pub(crate) fn eval_constant_arg(
     session: &SessionState,
     expr: &Expr,
     accepts: fn(Option<&ColumnType>, ExprType) -> bool,
+    constant_only: &'static str,
+    mismatch: fn() -> SqlSurfaceError,
 ) -> Result<Cell, SqlSurfaceError> {
-    let unsupported = || {
-        SqlSurfaceError::feature_not_supported("setval arguments support only constant expressions")
-    };
+    let unsupported = || SqlSurfaceError::feature_not_supported(constant_only);
     let mut detect = crate::sql::routine_fold::Folder::new(
         session.udfs(),
         crate::sql::routine_fold::FoldMode::Detect,
@@ -86,10 +87,24 @@ fn eval_setval_expr(
         };
     // PostgreSQL と同じく、引数の型の不一致は評価より先に拒否する。
     if !accepts(result_ty.as_ref(), ty) {
-        return Err(setval_type_mismatch());
+        return Err(mismatch());
     }
     let value = crate::sql::udf_call::eval(&bound, 0, &[])?;
     crate::sql::const_select::expr_value_to_cell(value, result_ty.as_ref())
+}
+
+fn eval_setval_expr(
+    session: &SessionState,
+    expr: &Expr,
+    accepts: fn(Option<&ColumnType>, ExprType) -> bool,
+) -> Result<Cell, SqlSurfaceError> {
+    eval_constant_arg(
+        session,
+        expr,
+        accepts,
+        "setval arguments support only constant expressions",
+        setval_type_mismatch,
+    )
 }
 
 fn setval_type_mismatch() -> SqlSurfaceError {

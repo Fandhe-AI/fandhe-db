@@ -86,7 +86,8 @@ pub enum TxnAccessMode {
 }
 
 /// `BEGIN ISOLATION LEVEL ...` でクライアントが要求した分離レベル（SQL-38 (1) ポインタ・Issue #1938）。
-/// 要求を記録するだけで実行時の保証は変えない（実行は単一ライタの直列化のまま。
+/// 要求を記録するだけで書き込みの保証は変えない（実行は単一ライタの直列化のまま。アドバイザリロック取得後の
+/// 読み取り起点の開き直しだけがこの値を見る。
 /// `crate::txn::IsolationLevel` 参照）。後続の `SET TRANSACTION` 系・表示系が読む口として
 /// [`SessionTransaction::isolation_level`] から取り出せる。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2591,19 +2592,8 @@ impl<'e> SessionTransaction<'e> {
             if let Some(mode) = access_mode {
                 if mode != active.access_mode {
                     if mode == TxnAccessMode::ReadWrite {
-                        let untouched = active.writer.is_none()
-                            && active.temp.is_none()
-                            && active.read_set.is_empty()
-                            && !active.has_writes;
-                        match (untouched, active.storage.open_registered_snapshot()) {
-                            (true, Ok((snap, reg))) => {
-                                active.snapshot_generation =
-                                    reg.as_ref().map_or(0, |r| r.snapshot_generation());
-                                active.read_snapshot = snap;
-                                active.registration = reg;
-                            }
-                            _ => reopen_failed = true,
-                        }
+                        reopen_failed = !(Self::snapshot_is_replaceable(active)
+                            && Self::reopen_snapshot(active, mode).is_ok());
                     } else {
                         active.registration = None;
                     }
@@ -2621,6 +2611,56 @@ impl<'e> SessionTransaction<'e> {
         if reopen_failed {
             self.fail_unrecoverable();
             return Err(internal_error());
+        }
+        Ok(())
+    }
+
+    /// 読み取りの起点を後ろへ動かしてよい状態か（writer・読み取り集合・書き込み・一時表がいずれも無い）。
+    fn snapshot_is_replaceable(active: &ActiveTxn<'_>) -> bool {
+        active.writer.is_none()
+            && active.temp.is_none()
+            && active.read_set.is_empty()
+            && !active.has_writes
+    }
+
+    /// 読み取りスナップショットを最新の確定状態で開き直す。`mode` が `ReadWrite` なら `40001` 判定用の
+    /// 登録も差し替え、`ReadOnly` は登録を持たない（[`Self::begin_with_origin`] と同じ組）。
+    fn reopen_snapshot(
+        active: &mut ActiveTxn<'_>,
+        mode: TxnAccessMode,
+    ) -> Result<(), SqlSurfaceError> {
+        let (snap, reg) = match mode {
+            TxnAccessMode::ReadOnly => (open_read_snapshot(active.storage)?, None),
+            TxnAccessMode::ReadWrite => active
+                .storage
+                .open_registered_snapshot()
+                .map_err(|_| internal_error())?,
+        };
+        active.snapshot_generation = reg.as_ref().map_or(0, |r| r.snapshot_generation());
+        active.read_snapshot = snap;
+        active.registration = reg;
+        Ok(())
+    }
+
+    /// アドバイザリロックを取得した直後に `core.rs` が呼ぶ（Issue #4531）。READ COMMITTED 相当の Tx が
+    /// まだ何にも依存していなければ、待っている間の commit が後続の文から読めるように起点を開き直す。
+    /// REPEATABLE READ 以上は PostgreSQL 17 と同じく開き直さない。条件に当たらない Tx はそのまま
+    /// （差は `docs/design/advisory-lock.md` の D8）。開き直しの失敗は復帰不可の `XX000`。
+    pub(crate) fn refresh_snapshot_after_advisory_lock(&mut self) -> Result<(), SqlSurfaceError> {
+        let TxnState::Active(active) = &mut self.state else {
+            return Ok(());
+        };
+        let fixed = matches!(
+            active.isolation_level,
+            Some(RequestedIsolationLevel::RepeatableRead | RequestedIsolationLevel::Serializable)
+        );
+        if fixed || !Self::snapshot_is_replaceable(active) {
+            return Ok(());
+        }
+        let mode = active.access_mode;
+        if let Err(e) = Self::reopen_snapshot(active, mode) {
+            self.fail_unrecoverable();
+            return Err(e);
         }
         Ok(())
     }

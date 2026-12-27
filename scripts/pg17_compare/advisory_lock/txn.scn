@@ -1,0 +1,43 @@
+# Issue #4531: Tx との関係・別セッションとの競合・DISCARD ALL。
+# === ROLLBACK・ROLLBACK TO の後も保持する
+Q BEGIN
+Q SAVEPOINT s
+Q SELECT pg_advisory_lock(20)
+Q ROLLBACK TO s
+Q ROLLBACK
+Q2 SELECT pg_try_advisory_lock(20)
+Q SELECT pg_advisory_unlock(20)
+Q2 SELECT pg_try_advisory_lock(20)
+Q2 SELECT pg_advisory_unlock(20)
+# === READ ONLY でも取得できる
+Q BEGIN READ ONLY
+Q SELECT pg_advisory_lock(21)
+Q SELECT pg_advisory_unlock(21)
+Q COMMIT
+# === 失敗した Tx の中
+Q BEGIN
+Q SELECT 1/0
+Q SELECT pg_advisory_lock(22)
+Q SELECT pg_advisory_unlock_all()
+Q ROLLBACK
+# === DISCARD ALL は全ロックを解放し、RESET ALL・DEALLOCATE ALL は解放しない
+Q SELECT pg_advisory_lock(23)
+Q RESET ALL
+Q DEALLOCATE ALL
+Q2 SELECT pg_try_advisory_lock(23)
+Q DISCARD ALL
+Q2 SELECT pg_try_advisory_lock(23)
+Q2 SELECT pg_advisory_unlock_all()
+# === 待ちは statement_timeout で抜ける
+Q SELECT pg_advisory_lock(24)
+Q2 SET statement_timeout = '200ms'
+Q2 SELECT pg_advisory_lock(24)
+Q2 SELECT pg_try_advisory_lock(24)
+Q SELECT pg_advisory_unlock_all()
+Q2 SELECT pg_advisory_lock(24)
+Q2 SELECT pg_advisory_unlock(24)
+# === unlock_all は回数に関わらず解放する
+Q SELECT pg_advisory_lock(25)
+Q SELECT pg_advisory_lock(25)
+Q SELECT pg_advisory_unlock_all()
+QN SELECT pg_advisory_unlock(25)

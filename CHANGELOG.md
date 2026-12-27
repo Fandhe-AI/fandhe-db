@@ -9,6 +9,8 @@
 
 ### Changed
 
+- テナントで名前空間を分けた `pg_advisory_lock`・`pg_try_advisory_lock`・`pg_advisory_unlock`・`pg_advisory_unlock_all` を追加した（Issue #4531。範囲と PG17 との差は [advisory-lock.md](docs/design/advisory-lock.md)）。`READ COMMITTED` の明示 Tx は、表を読む前（`READ ONLY` は読んだ後でも）なら、ロックを取得した時点の確定状態から読み直す。
+  BREAKING CHANGE: アドバイザリロックの関数名 11 個は予約名になり、同名の関数は作れない（保存済みの同名の関数は読み込まない）。公開 enum `sql::allowlist::SqlSurfaceError` に `DeadlockDetected`・`AdvisoryLockNotAvailable`、`error_format::ErrorClass` に `DeadlockDetected` を追加した（網羅 `match` の下流は腕の追加が必要）。
 - 組み込みの整数 `generate_series` を FROM に持つ派生表（単独と JOIN の入力）と、`LATERAL generate_series(整数, array_upper(左側の配列列, 整数) [, 整数])` を受理した（Issue #4532・SQL-67 ポインタ）。系列の引数の UDF・WASM UDF は `0A000` に揃えた。同名の `generate_series` を持つセッションの系列の派生表と LATERAL の系列は `0A000`。公開 API の変更はない。
   BREAKING CHANGE: `generate_series(1, idf(array_length(..)))`・`idf(cardinality(..))`（`idf` は `AS x` の宣言的 UDF）は `0A000` になる。
 - `array_upper(配列, 次元)` を追加した（Issue #4532・TABLE-35 ポインタ。PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P9 の実装（#4532）」）。

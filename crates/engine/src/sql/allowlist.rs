@@ -1152,6 +1152,11 @@ pub enum SqlSurfaceError {
     /// 取得（[`crate::storage::Storage::begin_write_txn`]）がロック待ちの上限を
     /// 超過した（`55P03`）。
     LockNotAvailable,
+    /// アドバイザリロックを取得できなかった（`55P03`。待ち上限の超過、または単一 writer を保持する
+    /// トランザクション内の競合）。型の段階でキー・テナント・保持者を持たせない。
+    AdvisoryLockNotAvailable,
+    /// アドバイザリロックの待ちが循環になる（`40P01`）。型の段階でキー・テナント・保持者を持たせない。
+    DeadlockDetected,
     /// 直列化の失敗（`40001`。ERR-7・SQL-38・TASK-333・Issue #2398）。
     /// 型の段階で表名・テナント・件数を持たせない（非漏えいの保証。#2407）。
     SerializationFailure,
@@ -2188,6 +2193,8 @@ impl ClassifiedError for SqlSurfaceError {
             SqlSurfaceError::NoActiveSqlTransaction => ErrorClass::NoActiveSqlTransaction,
             SqlSurfaceError::InFailedSqlTransaction => ErrorClass::InFailedSqlTransaction,
             SqlSurfaceError::LockNotAvailable => ErrorClass::LockNotAvailable,
+            SqlSurfaceError::AdvisoryLockNotAvailable => ErrorClass::LockNotAvailable,
+            SqlSurfaceError::DeadlockDetected => ErrorClass::DeadlockDetected,
             SqlSurfaceError::SerializationFailure => ErrorClass::SerializationFailure,
             SqlSurfaceError::ReadOnlySqlTransaction => ErrorClass::ReadOnlySqlTransaction,
             SqlSurfaceError::MaterializedViewNotPopulated
@@ -2441,6 +2448,10 @@ impl std::fmt::Display for SqlSurfaceError {
             SqlSurfaceError::LockNotAvailable => {
                 write!(f, "write lock not available: timed out waiting for writer")
             }
+            SqlSurfaceError::AdvisoryLockNotAvailable => {
+                write!(f, "advisory lock not available")
+            }
+            SqlSurfaceError::DeadlockDetected => write!(f, "deadlock detected"),
             SqlSurfaceError::MaterializedViewNotPopulated => {
                 write!(f, "materialized view has not been populated")
             }

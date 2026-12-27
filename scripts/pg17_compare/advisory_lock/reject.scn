@@ -1,0 +1,45 @@
+# Issue #4531: 型・個数の不一致、定義の文脈、提供しない形。
+Q SELECT pg_advisory_lock(1.5)
+Q SELECT pg_advisory_lock(true)
+Q SELECT pg_advisory_lock()
+Q SELECT pg_advisory_lock(1, 2, 3)
+Q SELECT pg_advisory_lock(1, 5000000000)
+Q SELECT pg_advisory_lock(9223372036854775808)
+Q SELECT pg_advisory_lock('abc')
+Q SELECT pg_advisory_lock('1__000')
+Q SELECT pg_advisory_lock('0x8000000000000000')
+Q SELECT pg_advisory_lock(1, '0x80000000')
+Q SELECT pg_advisory_unlock_all(1)
+Q SELECT pg_try_advisory_lock(31), 1
+Q SELECT pg_try_advisory_lock(31) WHERE false
+Q SELECT NOT pg_try_advisory_lock(31)
+Q SELECT pg_advisory_lock_shared(31)
+Q SELECT pg_advisory_xact_lock(31)
+Q CREATE VIEW v AS SELECT pg_try_advisory_lock(32) AS x
+Q CREATE TABLE c (id int CHECK (pg_try_advisory_lock(33)))
+Q CREATE TABLE df (id int, x boolean DEFAULT pg_try_advisory_lock(34))
+Q SELECT pg_advisory_unlock_all()
+# === 拡張クエリの $n と Describe
+P a SELECT pg_advisory_lock($1)
+D S a
+S
+P b SELECT pg_advisory_unlock_all()
+D S b
+B pb b
+E pb
+S
+# === $n の束縛（2 引数・NULL）と Describe
+P c SELECT pg_try_advisory_lock($1, $2)
+D S c
+B pc c 1 2
+E pc
+S
+P d SELECT pg_advisory_unlock($1)
+B pd d \N
+E pd
+S
+# === 索引式・生成列
+Q CREATE TABLE ti (id int)
+Q CREATE INDEX ix ON ti ((pg_try_advisory_lock(id)))
+Q CREATE TABLE g (id int, x boolean GENERATED ALWAYS AS (pg_try_advisory_lock(id)) STORED)
+Q SELECT pg_advisory_unlock_all()
