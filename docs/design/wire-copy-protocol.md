@@ -565,3 +565,6 @@ Issue #1773 の実装に対し、失敗要因と COPY の位置の組み合わ�
 ## Issue #4587: COPY TO の内側の採番（SQL-80・WIRE-20 のポインタ）
 
 `COPY (SELECT ...) TO STDOUT` の内側の採番は `SELECT` と同じ数を消費し、自動コミットでは文単位の暗黙 Tx で commit する。詳細は [sequence-namespace-and-ledger.md](sequence-namespace-and-ledger.md)「Issue #4587 実装記録」。
+
+- 関数の EXECUTE 権限は `SELECT` と同じく `COPY` の区間で検査する（DDL を積んだ Tx は同じ write txn から引く）。権限が無ければ採番の前に `42501`。
+- `FORMAT binary` で出力できない型の列は、採番の前に `0A000`。型の判定は出力側（wire-server）が `SessionState::set_copy_binary_support` で engine へ渡し、判定が無い呼び出しも `0A000`（fail-closed）。

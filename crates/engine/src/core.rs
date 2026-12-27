@@ -22308,6 +22308,8 @@ impl EngineCore {
         sql: &str,
         pin: Option<&[(usize, crate::sql::lexer::Token)]>,
     ) -> Result<CopyPlan, crate::sql::allowlist::SqlSurfaceError> {
+        // 素の `SELECT` と同じく、束縛から実行（採番を含む）までを関数 EXECUTE の拒否集合の区間にする。
+        let _function_acl_scope = self.function_acl_scope_pinned(ctx, session)?;
         // Tx 外（重ね見なし）なので点照会の窓口は要らない。
         self.check_copy_search_path(ctx, session, sql, None, None, pin)?;
         if let Some(plan) = self.begin_copy_temp(
@@ -22770,6 +22772,12 @@ impl EngineCore {
         pin: Option<&[(usize, crate::sql::lexer::Token)]>,
         stop: CopyStop,
     ) -> Result<CopyStep, crate::sql::allowlist::SqlSurfaceError> {
+        // 関数 EXECUTE の拒否集合を `COPY` の区間へ張る（素の `SELECT` と同じ）。DDL を積んだ Tx は
+        // 同じ write txn から引く（同じ Tx の `REVOKE EXECUTE` の後に古い ACL で通さない）。
+        let _function_acl_scope = match txn_ddl::function_acl_source_for_txn(txn) {
+            Some(src) => self.function_acl_scope_src(ctx, session, src)?,
+            None => self.function_acl_scope(ctx, session)?,
+        };
         // 明示 Tx の途中（writer 取得前）は `COPY TO` の検証・実行と同じ `BEGIN` 時点のスナップショットで
         // 安全弁を判定する（最新カタログだと BEGIN 後の DROP・RENAME で SCHEMA を飛ばし public 側へ向く）。
         {
@@ -22915,7 +22923,7 @@ impl EngineCore {
             // 採番つきの走査は素の `SELECT` と同じ経路で実行する（やり直しを伴う走査経路は使わない）。
             if let crate::sql::allowlist::CopyToSource::Scan(scan) = &v.inner {
                 if crate::sql::sequence_scan::scan_calls_sequence(scan, session.udfs()) {
-                    let result = self.copy_to_sequence_scan(ctx, session, txn, scan)?;
+                    let result = self.copy_to_sequence_scan(ctx, session, txn, scan, v.format)?;
                     return Ok(CopyStep::Plan(CopyPlan::To(
                         v.format,
                         result,
@@ -22984,7 +22992,7 @@ impl EngineCore {
         .map(CopyStep::Plan)
     }
 
-    /// `COPY (<採番つき SELECT>) TO` の実行。出力できない型の列は採番より前に `0A000` で拒否し、
+    /// `COPY (<採番つき SELECT>) TO` の実行。出力できない型の列（形式ごと）は採番より前に `0A000` で拒否し、
     /// 実行は素の `SELECT` と同じ入口（READ ONLY・DDL 後・束縛区間のゲートを共有）を通す。
     fn copy_to_sequence_scan<'e>(
         &'e self,
@@ -22992,6 +23000,7 @@ impl EngineCore {
         session: &crate::sql::mode::SessionState,
         txn: &mut crate::sql::transaction::SessionTransaction<'e>,
         scan: &crate::sql::allowlist::ValidatedScan,
+        format: crate::sql::allowlist::CopyFormat,
     ) -> Result<crate::sql::exec::QueryResult, crate::sql::allowlist::SqlSurfaceError> {
         use crate::sql::allowlist::SqlSurfaceError;
         use crate::sql::transaction::TxnReadSource;
@@ -23010,6 +23019,16 @@ impl EngineCore {
             &self.result_limits,
         )?;
         Self::reject_halfvec_copy_projection(&schema, &bound)?;
+        // バイナリ形式の型検査は応答の直前ではなく採番の前に済ませる（値は巻き戻らない）。
+        if format == crate::sql::allowlist::CopyFormat::Binary {
+            let columns = Self::sequence_result_columns(
+                &plan,
+                &schema,
+                session.udfs(),
+                crate::sql::describe::scan_columns(&bound, &schema)?,
+            )?;
+            session.check_copy_binary_columns(&columns)?;
+        }
         // `currval` の状態は `Arc` 共有のため、写しで実行しても接続のセッションへ反映される。
         let mut run_session = session.clone();
         let parsed = ParsedSql::Statement(crate::sql::allowlist::Statement::Scan(scan.clone()));

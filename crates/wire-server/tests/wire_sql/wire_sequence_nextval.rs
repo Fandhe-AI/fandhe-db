@@ -376,6 +376,45 @@ fn copy_to_numbers_rows_on_simple_and_extended_queries() {
     assert_eq!(copied, vec!["v,n\n", "9,10\n", "10,20\n"]);
 }
 
+/// バイナリ形式で出力できない型の列を含む採番つき `COPY TO`（Issue #4587）: 値を消費する前に拒否する。
+/// 出力できる型だけなら採番して返す。
+// intentional: docs/design/wire-copy-protocol.md
+#[test]
+fn copy_binary_rejects_unsupported_types_before_numbering() {
+    let (core, _guard) = setup();
+    ddl(&core, "CREATE TABLE d (d DATE)");
+    ddl(
+        &core,
+        "INSERT INTO d (d) VALUES ('2026-01-01') USING OPERATION_ID 'wire-seq-copy-date'",
+    );
+    let mut stream = connect(Arc::clone(&core));
+    let rejected = "COPY (SELECT nextval('s'), d FROM d) TO STDOUT (FORMAT binary)";
+
+    send_simple_query(&mut stream, rejected);
+    let (copied, _, failed) = read_until_ready(&mut stream);
+    assert!(failed);
+    assert!(copied.is_empty());
+
+    send_length_prefixed_message(&mut stream, b'P', &parse_body("", rejected, 0));
+    send_length_prefixed_message(&mut stream, b'B', &bind_body("", ""));
+    send_length_prefixed_message(&mut stream, b'E', &execute_body("", 0));
+    send_length_prefixed_message(&mut stream, b'S', b"");
+    let (copied, _, failed) = read_until_ready(&mut stream);
+    assert!(failed);
+    assert!(copied.is_empty());
+
+    send_simple_query(
+        &mut stream,
+        "COPY (SELECT nextval('s') FROM d) TO STDOUT (FORMAT binary)",
+    );
+    let (copied, _, failed) = read_until_ready(&mut stream);
+    assert!(!failed);
+    assert!(!copied.is_empty());
+    send_simple_query(&mut stream, "SELECT currval('s')");
+    let (_, rows, _) = read_until_ready(&mut stream);
+    assert!(rows[0].ends_with('1'), "{rows:?}");
+}
+
 /// 拡張クエリの `EXPLAIN`（Issue #4587）: Describe と静的な実行は値を消費せず、`ANALYZE` は行数分を消費する。
 #[test]
 fn extended_explain_of_a_numbering_scan() {

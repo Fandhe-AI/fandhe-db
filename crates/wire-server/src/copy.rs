@@ -1095,6 +1095,8 @@ pub(crate) fn run<'e, S: WireStream>(
     let plan = {
         let _emergency_registration = (role != StatementRole::ImplicitIntermediate)
             .then(|| crate::simple_query::register_emergency_response(stream));
+        // 採番つきの `COPY TO (FORMAT binary)` は、非対応型を engine が採番の前に拒否する。
+        session.set_copy_binary_support(result_encoder::column_binary_support);
         engine
             .begin_copy_in_txn_armed(ctx, session, txn, sql)
             .and_then(|plan| {

@@ -562,6 +562,104 @@ fn copy_requires_the_same_privileges_and_numbers_only_visible_rows() {
     }
 }
 
+fn copy_in_txn_code<'a>(
+    core: &'a EngineCore,
+    s: &SessionState,
+    txn: &mut SessionTransaction<'a>,
+    body: &str,
+) -> Option<&'static str> {
+    core.begin_copy_in_txn(&ctx("alice"), s, txn, &format!("COPY ({body}) TO STDOUT"))
+        .err()
+        .map(|e| e.wire_code())
+}
+
+/// 関数 EXECUTE を持たない主体は、`COPY` で包んでも素の `SELECT` と同じく採番の前に `42501`。
+/// 自動コミット・明示 Tx・同じ Tx の `REVOKE EXECUTE` の後で確かめる。
+#[test]
+fn copy_requires_function_execute_before_numbering() {
+    let (core, _g, mut s) = setup("sql4587x_copy_fn_acl");
+    for sql in ["CREATE ROLE ra", "CREATE ROLE rb"] {
+        auto(&core, &mut s, sql).unwrap();
+    }
+    let mut owner = SessionState::default();
+    owner.bind_role_ids(1, 1);
+    owner.allow_ddl();
+    for sql in [
+        "CREATE FUNCTION g(x) AS x + 1",
+        "GRANT SELECT ON t TO rb",
+        "GRANT USAGE ON SEQUENCE sq TO rb",
+    ] {
+        auto(&core, &mut owner, sql).unwrap();
+    }
+    let member = || {
+        let mut b = SessionState::default();
+        assert!(b.bind_resolution_tenant("alice"));
+        b.bind_role_ids(2, 2);
+        core.load_session_udfs(&ctx("alice"), &mut b).unwrap();
+        b
+    };
+    let bodies = [
+        "SELECT nextval('sq'), g(a) FROM t",
+        "SELECT g(a) + nextval('sq') FROM t",
+        "SELECT g(a) FROM t",
+    ];
+    // 同じ Tx の `REVOKE EXECUTE` の後は、確定済みの権限が残っていても拒否する。
+    for body in bodies {
+        let b = member();
+        let mut txn = core.new_session_transaction();
+        tx(&core, &mut owner, &mut txn, "BEGIN").unwrap();
+        tx(
+            &core,
+            &mut owner,
+            &mut txn,
+            "REVOKE EXECUTE ON FUNCTION g FROM PUBLIC",
+        )
+        .unwrap();
+        assert_eq!(
+            copy_in_txn_code(&core, &b, &mut txn, body),
+            Some("42501"),
+            "{body}"
+        );
+    }
+
+    auto(
+        &core,
+        &mut owner,
+        "REVOKE EXECUTE ON FUNCTION g FROM PUBLIC",
+    )
+    .unwrap();
+    for body in bodies {
+        let mut b = member();
+        assert_eq!(verdict(auto(&core, &mut b, body)), Some("42501"), "{body}");
+        assert_eq!(copy(&core, &b, body), Err("42501"), "{body}");
+        let mut txn = core.new_session_transaction();
+        tx(&core, &mut b, &mut txn, "BEGIN").unwrap();
+        assert_eq!(
+            copy_in_txn_code(&core, &b, &mut txn, body),
+            Some("42501"),
+            "{body}"
+        );
+    }
+    assert_eq!(consumed(&core, &mut s), 0);
+}
+
+/// バイナリ形式の出力可否を宣言していない呼び出し元には、値を消費する前に `0A000`（fail-closed）。
+// intentional: docs/design/wire-copy-protocol.md
+#[test]
+fn copy_binary_without_declared_support_is_rejected_before_numbering() {
+    let (core, _g, mut s) = setup("sql4587x_copy_binary");
+    let code = core
+        .begin_copy(
+            &ctx("alice"),
+            &s,
+            "COPY (SELECT nextval('sq') FROM t) TO STDOUT (FORMAT binary)",
+        )
+        .err()
+        .map(|e| e.wire_code());
+    assert_eq!(code, Some("0A000"));
+    assert_eq!(consumed(&core, &mut s), 0);
+}
+
 /// 受理していない形は `COPY` で包んでも拒否で、何も消費しない。
 // tracked: #4587
 #[test]
