@@ -578,6 +578,12 @@ fn other_temp_paths_stay_rejected() {
     for (q, want) in [
         ("SELECT nextval('sq') FROM tt FOR UPDATE", "0A000"),
         ("EXPLAIN SELECT nextval('sq') FROM tt", "0A000"),
+        (
+            "EXPLAIN (FORMAT JSON) SELECT nextval('sq') FROM tt",
+            "0A000",
+        ),
+        ("EXPLAIN (VERBOSE) SELECT nextval('sq') FROM tt", "0A000"),
+        ("EXPLAIN ANALYZE SELECT nextval('sq') FROM tt", "0A000"),
         ("SELECT DISTINCT nextval('sq') FROM tt", "42601"),
         ("SELECT nextval('sq') FROM tt, pt", "42601"),
         (
@@ -588,6 +594,12 @@ fn other_temp_paths_stay_rejected() {
     ] {
         assert_eq!(code(auto(&core, &mut s, q)), want, "{q}");
     }
+    let copy = "COPY (SELECT nextval('sq') FROM tt) TO STDOUT";
+    let copy_code = core
+        .begin_copy(&ctx("alice"), &s, copy)
+        .err()
+        .map(|e| e.wire_code());
+    assert_eq!(copy_code, Some("0A000"));
     let mut txn = core.new_session_transaction();
     tx(&core, &mut s, &mut txn, "BEGIN").unwrap();
     assert_eq!(

@@ -627,7 +627,8 @@ pub(super) fn check_post_ddl_describe(
         }
     }
     let rejected_form = describe_rejected_after_ddl_form(parsed)
-        || super::temp_route::is_temp_sequence_scan(parsed, session);
+        || super::temp_route::is_temp_sequence_scan(parsed, session)
+        || super::EngineCore::explained_sequence_scan(session, parsed).is_some();
     if !txn.has_ddl() || !rejected_form {
         return Ok(());
     }
@@ -1002,6 +1003,11 @@ pub(super) fn check_post_ddl_statement(
 ) -> Result<(), SqlSurfaceError> {
     if !txn.has_ddl() {
         return Ok(());
+    }
+    // 採番つき走査を包む `EXPLAIN` 系は、素の走査と同じ可否も満たすこと（以降の判定と併せて両方が必要）。
+    if let Some((scan, _)) = super::EngineCore::explained_sequence_scan(session, parsed) {
+        let bare = ParsedSql::Statement(Statement::Scan(scan.clone()));
+        check_post_ddl_statement(session, txn, &bare)?;
     }
     let removed = txn.ddl_removed();
     // Issue #3315: SCHEMA の DDL を積んだ後は、後続文の `search_path` の解決が確定済みカタログを読むため、
