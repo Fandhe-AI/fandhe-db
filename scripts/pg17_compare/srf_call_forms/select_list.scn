@@ -1,0 +1,33 @@
+# 選択リストの unnest・generate_subscripts（SQLAlchemy の形。Issue #4533）。
+Q CREATE TABLE s (id int PRIMARY KEY, name text, arr int[], tags text[], m int[])
+Q INSERT INTO s VALUES (1, 'a', '{10,20,30}', '{x,y}', '{{1,2},{3,4}}')
+Q INSERT INTO s VALUES (2, 'b', '{}', '{z}', NULL)
+Q INSERT INTO s VALUES (3, 'c', NULL, NULL, '{{7},{8}}')
+Q INSERT INTO s VALUES (4, 'd', '{7,NULL,9}', '{NULL,"q r"}', '{9}')
+Q CREATE TABLE g (gid int PRIMARY KEY, id int, label text)
+Q INSERT INTO g VALUES (1, 1, 'one'), (2, 1, 'uno'), (3, 4, 'four'), (4, 2, 'two')
+Q SELECT id, unnest(arr) FROM s ORDER BY id
+Q SELECT id, unnest(arr), generate_subscripts(arr, 1) FROM s ORDER BY id
+Q SELECT id, unnest(arr) AS a, unnest(tags) AS t, generate_subscripts(arr, 1) AS o FROM s ORDER BY id, o
+Q SELECT unnest(arr), unnest(tags) FROM s ORDER BY id
+Q SELECT id, unnest(m) AS v, generate_subscripts(m, 1) AS o FROM s ORDER BY id, v
+Q SELECT id, generate_subscripts(m, 2) FROM s ORDER BY id
+Q SELECT id, generate_subscripts(m, 3) FROM s ORDER BY id
+Q SELECT id, generate_subscripts(m, 0) FROM s ORDER BY id
+Q SELECT id, generate_subscripts(m, -1) FROM s ORDER BY id
+Q SELECT id, generate_subscripts(m, NULL) FROM s ORDER BY id
+Q SELECT s.id, unnest(s.arr) AS v, g.label FROM s JOIN g ON s.id = g.id ORDER BY s.id, g.gid, v
+Q SELECT s.id, unnest(s.arr) AS v, g.label FROM s LEFT JOIN g ON s.id = g.id WHERE s.id < 4 ORDER BY s.id, g.gid, v
+Q SELECT id, unnest(arr) AS v FROM s WHERE id > 1 ORDER BY v DESC, id
+Q SELECT id, unnest(arr) FROM s ORDER BY 2, 1
+Q SELECT id, unnest(arr) AS v FROM s ORDER BY name DESC, v
+Q SELECT id, unnest(arr) FROM s ORDER BY id LIMIT 2 OFFSET 1
+Q SELECT unnest(arr) FROM s ORDER BY id DESC LIMIT 3
+Q SELECT unnest(tags) AS v FROM s
+Q SELECT unnest(name) FROM s
+Q SELECT unnest() FROM s
+Q SELECT unnest(arr, tags) FROM s
+Q SELECT generate_subscripts(arr) FROM s
+Q SELECT generate_subscripts(name, 1) FROM s
+Q SELECT unnest(nope) FROM s
+Q SELECT id FROM s WHERE unnest(arr) > 1

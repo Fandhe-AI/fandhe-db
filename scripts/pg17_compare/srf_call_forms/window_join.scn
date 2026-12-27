@@ -1,0 +1,14 @@
+# row_number() OVER と JOIN の併用（pgjdbc の列内省の形。Issue #4533）。
+Q CREATE TABLE s (id int PRIMARY KEY, name text, arr int[], tags text[], m int[])
+Q INSERT INTO s VALUES (1, 'a', '{10,20,30}', '{x,y}', '{{1,2},{3,4}}')
+Q INSERT INTO s VALUES (2, 'b', '{}', '{z}', NULL)
+Q INSERT INTO s VALUES (3, 'c', NULL, NULL, '{{7},{8}}')
+Q INSERT INTO s VALUES (4, 'd', '{7,NULL,9}', '{NULL,"q r"}', '{9}')
+Q CREATE TABLE g (gid int PRIMARY KEY, id int, label text)
+Q INSERT INTO g VALUES (1, 1, 'one'), (2, 1, 'uno'), (3, 4, 'four'), (4, 2, 'two')
+Q SELECT s.id, g.label, row_number() OVER (PARTITION BY s.id ORDER BY g.gid) AS attnum FROM s JOIN g ON s.id = g.id ORDER BY s.id, attnum
+Q SELECT s.name, row_number() OVER (PARTITION BY s.name ORDER BY g.label) FROM s JOIN g ON s.id = g.id ORDER BY s.name, g.label
+Q SELECT s.id, g.gid, row_number() OVER (ORDER BY g.gid DESC) AS n FROM s JOIN g ON s.id = g.id ORDER BY g.gid
+Q SELECT s.id, row_number() OVER (PARTITION BY s.id ORDER BY g.gid) AS n FROM s JOIN g ON s.id = g.id ORDER BY s.id, n LIMIT 2 OFFSET 1
+Q SELECT s.id, row_number() OVER (ORDER BY g.gid) AS n FROM s LEFT JOIN g ON s.id = g.id ORDER BY n
+Q SELECT * FROM (SELECT s.id, g.label, row_number() OVER (PARTITION BY s.id ORDER BY g.gid) AS attnum FROM s JOIN g ON s.id = g.id) c WHERE c.attnum = 1 ORDER BY id

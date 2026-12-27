@@ -560,6 +560,17 @@ fn qualify_bare(
     Some(out)
 }
 
+/// `tokens` が裸または修飾つきの列参照 1 個か。
+pub(crate) fn is_column_ref(tokens: &[Token]) -> bool {
+    match tokens {
+        [Token::QualifiedIdent { .. }] => true,
+        [Token::Ident(n)] => {
+            !is_syntax_word(n) && !is_literal_word(n) && !is_value_function_keyword(n)
+        }
+        _ => false,
+    }
+}
+
 /// 非修飾の `unnest` 引数 `arg`（裸の列 1 個）の修飾形。修飾済み・決められない場合は `None`。
 pub(crate) fn qualify_unnest_arg(
     arg: &[Token],
@@ -668,7 +679,7 @@ where
             }
         }
         _ => Err(SqlSurfaceError::feature_not_supported(
-            "unnest in a LATERAL item supports only a column of a preceding relation as its single argument",
+            "unnest in FROM supports only columns of a preceding relation as its arguments",
         )),
     }
 }

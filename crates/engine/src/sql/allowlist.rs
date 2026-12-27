@@ -20179,6 +20179,7 @@ pub(crate) fn classify_view_body_opts(
             lookup,
             crate::nesting_limits::NestingLimits::default(),
             false,
+            false,
         ) {
             Ok(stmt) => stmt.filter(is_lateral_view_join),
             // 構造検証では列を引けず左側の列を解決できない。実カタログでの再検証へ保留する。
@@ -33168,7 +33169,9 @@ fn validate_sql_tokens_impl(
     // 他の入口は従来どおり下流の既存パーサーが `42601` にする。検出器の多くが括弧深さを追わないため、
     // 内側の `GROUP BY`／`OVER` による誤振り分けを避けるよう、他の判定より前に置く。
     if cte_evaluation == CteEvaluation::AllowMaterialize {
-        if let Some(stmt) = super::derived_table::gate(tokens, lookup, limits, allow_distinct_on)? {
+        if let Some(stmt) =
+            super::derived_table::gate(tokens, lookup, limits, allow_distinct_on, true)?
+        {
             return Ok(stmt);
         }
         // Issue #2220: FROM が集合返却関数の呼び出し 1 件の `SELECT`（`sql::function_scan`）。
@@ -33376,7 +33379,7 @@ fn validate_sql_tokens_impl(
             if cte_evaluation == CteEvaluation::AllowMaterialize
                 && matches!(rest.first(), Some(Token::Keyword(Keyword::Select)))
             {
-                if let Some(stmt) = super::derived_table::gate(rest, lookup, limits, false)? {
+                if let Some(stmt) = super::derived_table::gate(rest, lookup, limits, false, true)? {
                     return explain_cte_target(stmt, CteExplainSource::DerivedTable);
                 }
             }

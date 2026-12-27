@@ -1,0 +1,15 @@
+# PG17 は受理し本実装が拒否する形（差として記録する。受け皿は設計記録を参照）。
+Q CREATE TABLE s (id int PRIMARY KEY, name text, arr int[], tags text[], m int[])
+Q INSERT INTO s VALUES (1, 'a', '{10,20,30}', '{x,y}', '{{1,2},{3,4}}')
+Q INSERT INTO s VALUES (2, 'b', '{}', '{z}', NULL)
+Q INSERT INTO s VALUES (3, 'c', NULL, NULL, '{{7},{8}}')
+Q INSERT INTO s VALUES (4, 'd', '{7,NULL,9}', '{NULL,"q r"}', '{9}')
+Q CREATE TABLE g (gid int PRIMARY KEY, id int, label text)
+Q INSERT INTO g VALUES (1, 1, 'one'), (2, 1, 'uno'), (3, 4, 'four'), (4, 2, 'two')
+Q SELECT id, unnest(arr) + 1 FROM s ORDER BY id
+Q SELECT *, unnest(arr) FROM s ORDER BY id
+Q SELECT unnest(ARRAY[1, 2]) FROM s
+Q SELECT DISTINCT unnest(arr) FROM s
+Q SELECT count(*), unnest(arr) FROM s GROUP BY arr
+Q SELECT id, pg_catalog.unnest(arr) FROM s ORDER BY id
+Q SELECT id, array(SELECT u.v FROM unnest(s.arr) WITH ORDINALITY u(v, o) ORDER BY u.o) FROM s ORDER BY id
