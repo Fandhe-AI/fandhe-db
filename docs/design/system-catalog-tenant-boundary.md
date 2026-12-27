@@ -374,15 +374,20 @@ libpq の実測（`scripts/target_session_attrs_compare.sh`。`postgres:17.11` �
 
 #### P6 の実装（#4530）
 
-`current_schema()`・`current_schemas()` を、利用者の表を読む `SELECT` で受理した（TABLE-27 ポインタ）。
+`current_schema()`・`current_schemas()` を、利用者の表を読む `SELECT`、書き込み文の式、行ロック句つき `SELECT` で受理した（TABLE-27 ポインタ）。
 
 - 受理する形: 単一表の走査と検索・集計・JOIN・集合演算・CTE とビュー読みの `SELECT` の外側の条件・射影（CTE の本体と派生表の中は含まない。autocommit・明示 Tx・一時表・セッションを持たない入口・ルーチン本体の文・データ変更 CTE の主クエリ）と、その Describe
 - 内側の読み取りでも受理する: `EXPLAIN`（`FORMAT JSON`・`VERBOSE`・`ANALYZE` を含む）の対象の `SELECT`、`COPY (SELECT ...) TO STDOUT`、`DECLARE ... CURSOR` の問い合わせ、`INSERT ... SELECT`（`EXPLAIN [ANALYZE]` を含む）と `CREATE TABLE ... AS` の内側、採番項目の式
 - JOIN の条件（`ON`・`WHERE`）は専用の葉で、`<列> {= < <= > >=} current_schema()`／`(current_schemas(b))[n]`／`ANY|SOME (current_schemas(b))` と、前 2 つの値を左に書いた形（演算子を反転して同じ葉にする）だけを受理する。`b` は定数に限り、左辺の裸の `true`・`false`・`null` は列名として読まない。添字の `n` は数値リテラルに限る（葉は左辺の表へ押し下げるため、列名を含む式を通すと別の表の列や曖昧な列を黙って解決する）。`ALL` は空配列で NULL でも真になり、外部結合の簡約の前提（葉は NULL で偽）を壊すため受理しない
 - `current_schemas` の引数は真偽の定数（裸の `true`・`false`・`NULL` と `boolean` を付けた定数）だけ。列名や式は、名前が `t`・`f` でも、引用付きの `"true"`・`"false"`・`"null"` でも定数として読まず拒否する（FROM のある文は `0A000`。JOIN の条件の裸の列名は `42601`。FROM の無い形の裸の列名は `42703`。引用付きの語を定数として読まないよう、字句段がこの引数の引用の印を残す。制限: CTE 並びの `,` の後ろや `AS` の無い別名として `current_schemas (\"true\")` と書いた列の並びは、呼び出しと区別できず受理しないことがある）
-- 開く位置は、最上位の読み取り文と、上の内側の読み取りの区間だけ（`core/schema_fn_scope.rs`）。共有の実行本体では開かないため、定義・`INSERT ... VALUES`・`UPDATE`・`DELETE`・`MERGE`・`RETURNING`・`ON CONFLICT`・行ロック句・再帰 CTE・`FROM` の関数呼び出しは閉じたまま（固定文言の `0A000` か既存の SQLSTATE）
+- 開く位置は、最上位の読み取り文、書き込み文の式、行ロック句つき `SELECT`、上の内側の読み取りの区間（`core/schema_fn_scope.rs`）。`INSERT ... SELECT` の内側とデータ変更 CTE の主クエリが開かない形なら、外側の値を隠し、Describe も Execute と同じく閉じる。定義の文脈・`INSERT ... VALUES` の要素・再帰 CTE・`FROM` の関数呼び出し・分割実行（`PARTITIONED`）の文は閉じたまま（固定文言の `0A000` か既存の SQLSTATE）
 - やり直すのは内側の読み取りだけで、台帳の照合・記録、カーソルの登録、`WITH HOLD` の前提の記録、行の書き込みは包まない。採番項目の式は、やり直さず採番の前に値を解決する
-- 値は SCHEMA を持つ永続側のコアで解決する（一時表の走査・`EXPLAIN (FORMAT JSON)` も同じ）
+- 値は SCHEMA を持つ永続側のコアで解決する（一時表の走査と書き込み・`EXPLAIN (FORMAT JSON)` も同じ）
+- 書き込み文（`UPDATE`・`DELETE` の `SET`・`WHERE`・`RETURNING`、`INSERT` の `RETURNING` と `ON CONFLICT DO UPDATE`、結合 DML と `MERGE` の代入式・挿入値・`RETURNING`、データ変更 CTE の副文、ビュー経由、`EXPLAIN [ANALYZE]` の DML）はやり直せないため、構文上 2 関数を含む文（述語のサブクエリはトークン列で判定）だけが束縛の前に 1 回解決する。含まない文は照会しない。台帳の文ハッシュは構文から作り、値を材料にしない
+- 行ロック句つき `SELECT` は writer の取得を済ませてから読み取りだけを解決で包む。`SKIP LOCKED` で読み飛ばす場合の列の導出も同じ
+- トリガ関数の本体と `WHEN` へは、発火元の文の値を渡さない。本体の DML の 2 関数は従来どおり拒否する
+- 読み取りの側で開かない形（`FROM` の関数呼び出し・再帰 CTE）は、書き込み文の内側でも閉じたまま
+- `MERGE` の元の問い合わせは、文全体の値の区間で評価する
 - `DECLARE` は宣言時に行を確定するため、値も宣言時のもの
 - CTAS の配列の列（`current_schemas(..)` の射影）は、CTAS が配列の列を未対応のため `0A000`（`WITH NO DATA` は受理）
 - SCHEMA の DDL を積んだ Tx の CTAS は、内側に 2 関数があれば FROM の有無によらず固定文言の `0A000`
@@ -403,6 +408,9 @@ libpq の実測（`scripts/target_session_attrs_compare.sh`。`postgres:17.11` �
 | CTE の本体・派生表の中での使用 | 受理 | `42601` |
 | JOIN の条件の添字が数値リテラル以外（定数式・キャスト・列参照） | 受理（曖昧な列名は `42702`） | `42601` |
 | カタログの relation との結合 | 受理 | `0A000` |
+| `INSERT ... VALUES` の要素での使用 | 受理 | `42601` |
+| 結合 DML の `WHERE`・`MERGE ... ON` の葉での使用 | 受理 | `42601` |
+| `text` の列への `current_schemas(..)` の代入 | 配列の文字列表現を代入 | `0A000`（`ARRAY[..]` の代入と同じ） |
 | データ変更 CTE の FROM の無い主クエリ | 受理 | `42601` |
 | `current_schemas` の引数が列参照・式 | 行ごとに評価（無い列は `42703`） | `0A000` |
 | `current_schemas('t')`（型を付けない文字列） | 受理 | `42883` |
@@ -427,10 +435,16 @@ COPY (SELECT count(*) FROM n4530 WHERE ns = current_schema()) TO STDOUT;
 COPY (SELECT id FROM n4530 WHERE ns = ANY (current_schemas(false)) ORDER BY id) TO STDOUT;
 ```
 
+書き込み文と行ロック句は `write.scn`・`txn.scn`（`postgres:17.11`）で照合した。受理する形の行・件数は一致し、差は結果列の型と上の表の受理しない形（とその後続の行の内容）だけだった。
+
 残す理由:
 
 | 形 | 理由 |
 | -- | ---- |
+| `INSERT ... VALUES` の要素 | 解析時に定数へ畳むため、公開 enum の variant 追加と、構文から台帳ハッシュを作る設計が要る |
+| 結合 DML の `WHERE`・`MERGE ... ON` | JOIN の条件と同じ専用の葉の文法 |
+| `PARTITIONED` の文 | チャンクをまたいで値を固定する保証が無い |
+| トリガ本体の DML | 本体の実行は発火元の文と別の経路で、値の解決を持たない |
 | JOIN の選択リストの式 | 選択リストは列参照と集計だけを受け付け、公開 enum の variant 追加も要る |
 | CTE の本体・派生表の中 | 本体の文法が式の射影と式述語を受け付けない |
 | データ変更 CTE の FROM の無い主クエリ | FROM の無い主クエリ自体が未対応 |

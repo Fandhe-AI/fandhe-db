@@ -1710,6 +1710,8 @@ impl EngineCore {
         txn: &mut SessionTransaction<'e>,
         inv: TriggerInvocation<'_>,
     ) -> Result<TriggerOutcome, SqlSurfaceError> {
+        // 発火元の文の `current_schema` 系の値を、本体と `WHEN` へ漏らさない。
+        let _schema_mask = crate::sql::search_path::SchemaFnScope::mask();
         let mut budget = ExecBudget::new(self.plpgsql_limits, self.result_limits.max_result_rows());
         let mut host = CorePlHost {
             _reg_block: RegBlock::enter(),
@@ -1737,6 +1739,8 @@ impl EngineCore {
         handle: &TriggerWriteHandle<'_>,
         inv: TriggerInvocation<'_>,
     ) -> Result<TriggerOutcome, SqlSurfaceError> {
+        // 発火元の文の `current_schema` 系の値を、本体と `WHEN` へ漏らさない。
+        let _schema_mask = crate::sql::search_path::SchemaFnScope::mask();
         // 文数・反復の計数は `ExecBudget` の現スレッド共有カウンタで、外側のトリガ本体の `ExecBudget` が生きている間に
         // 入れ子の発火で作るこの予算は、そのカウンタへ合算される（実行モデル D11。テストは
         // `nested_triggers_share_the_statement_budget`）。

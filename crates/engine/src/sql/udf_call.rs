@@ -2391,7 +2391,7 @@ pub(crate) fn is_current_time_function_name(name: &str) -> bool {
 /// 網羅し `_ =>` を置かない（variant 追加時にコンパイルエラーで検査漏れに気づく。
 /// fail-closed）。再帰の深さは構文段の式ネスト上限で抑えられる。
 pub(crate) fn first_non_builtin_call(expr: &Expr) -> Option<&str> {
-    first_non_builtin_call_with(expr, false, false)
+    first_non_builtin_call_with(expr, false, false, false)
 }
 
 /// [`first_non_builtin_call`] の本体。`allow_current_time` が真のときだけ現在時刻関数
@@ -2399,10 +2399,12 @@ pub(crate) fn first_non_builtin_call(expr: &Expr) -> Option<&str> {
 /// トランザクション固定の時刻だけを受理するスコープ（[`time_fn::ClockPolicy::TxnFixedOnly`]）の
 /// 中でのみ真にする（`sql::set_expr`。SQL-37・Issue #1587）。`statement_timestamp()`・
 /// `clock_timestamp()` はここでは通し、束縛段（`reject_non_txn_fixed_clock`）が `0A000` にする。
+/// `allow_schema_fns` は `current_schema` 系の値のスコープが開いている書き込み文だけが真にする。
 pub(crate) fn first_non_builtin_call_with(
     expr: &Expr,
     allow_current_time: bool,
     allow_json_fns: bool,
+    allow_schema_fns: bool,
 ) -> Option<&str> {
     match expr {
         Expr::Number(_)
@@ -2417,15 +2419,17 @@ pub(crate) fn first_non_builtin_call_with(
         Expr::Call { name, args } => {
             // `json_*`／`to_json`（Issue #2180）は json 型の式を要し、CHECK 本体・連鎖ビュー本文には
             // json 列参照を置けないため、時刻関数と同じく禁止要素として報告する（`42601`）。
-            if !is_builtin_function_name(name)
+            if (!is_builtin_function_name(name)
+                && !(allow_schema_fns && is_schema_fn_name(&name.to_ascii_lowercase())))
                 || (!allow_current_time && is_current_time_function_name(name))
                 || (!allow_json_fns
                     && crate::sql::json_fn::is_json_fn_name(&name.to_ascii_lowercase()))
             {
                 return Some(name.as_str());
             }
-            args.iter()
-                .find_map(|a| first_non_builtin_call_with(a, allow_current_time, allow_json_fns))
+            args.iter().find_map(|a| {
+                first_non_builtin_call_with(a, allow_current_time, allow_json_fns, allow_schema_fns)
+            })
         }
         Expr::Binary { lhs, rhs, .. }
         | Expr::NullIf(lhs, rhs)
@@ -2435,28 +2439,37 @@ pub(crate) fn first_non_builtin_call_with(
         }
         | Expr::JsonAccess { lhs, rhs, .. }
         | Expr::VectorDistance { lhs, rhs, .. } => {
-            first_non_builtin_call_with(lhs, allow_current_time, allow_json_fns)
-                .or_else(|| first_non_builtin_call_with(rhs, allow_current_time, allow_json_fns))
+            first_non_builtin_call_with(lhs, allow_current_time, allow_json_fns, allow_schema_fns)
+                .or_else(|| {
+                    first_non_builtin_call_with(
+                        rhs,
+                        allow_current_time,
+                        allow_json_fns,
+                        allow_schema_fns,
+                    )
+                })
         }
         // 照合指定（TABLE-28・Issue #1609）は内側の式を検査するだけ。
         Expr::Collate { expr, .. } | Expr::Cast { expr, .. } => {
-            first_non_builtin_call_with(expr, allow_current_time, allow_json_fns)
+            first_non_builtin_call_with(expr, allow_current_time, allow_json_fns, allow_schema_fns)
         }
         // 配列コンストラクタ・添字（TABLE-35・Issue #1602）は子を検査するだけ。
         Expr::ArrayConstructor(_) | Expr::Subscript { .. } | Expr::Quantified { .. } => expr
             .array_expr_children()
             .into_iter()
             .flatten()
-            .find_map(|c| first_non_builtin_call_with(c, allow_current_time, allow_json_fns)),
+            .find_map(|c| {
+                first_non_builtin_call_with(c, allow_current_time, allow_json_fns, allow_schema_fns)
+            }),
         // SQL/JSON 問い合わせ関数（TABLE-25・Issue #2187）は jsonb 関数と同じ扱い（CHECK 本体・
         // 連鎖ビュー本文では禁止要素として報告し、許可される文脈では部分式を検査する）。
         Expr::SqlJsonQuery(q) => {
             if !allow_json_fns {
                 return Some(q.kind.as_str());
             }
-            q.children()
-                .into_iter()
-                .find_map(|c| first_non_builtin_call_with(c, allow_current_time, allow_json_fns))
+            q.children().into_iter().find_map(|c| {
+                first_non_builtin_call_with(c, allow_current_time, allow_json_fns, allow_schema_fns)
+            })
         }
         Expr::Case {
             operand,
@@ -2464,22 +2477,40 @@ pub(crate) fn first_non_builtin_call_with(
             else_result,
         } => operand
             .as_deref()
-            .and_then(|o| first_non_builtin_call_with(o, allow_current_time, allow_json_fns))
+            .and_then(|o| {
+                first_non_builtin_call_with(o, allow_current_time, allow_json_fns, allow_schema_fns)
+            })
             .or_else(|| {
                 whens.iter().find_map(|(c, r)| {
-                    first_non_builtin_call_with(c, allow_current_time, allow_json_fns).or_else(
-                        || first_non_builtin_call_with(r, allow_current_time, allow_json_fns),
+                    first_non_builtin_call_with(
+                        c,
+                        allow_current_time,
+                        allow_json_fns,
+                        allow_schema_fns,
                     )
+                    .or_else(|| {
+                        first_non_builtin_call_with(
+                            r,
+                            allow_current_time,
+                            allow_json_fns,
+                            allow_schema_fns,
+                        )
+                    })
                 })
             })
             .or_else(|| {
                 else_result.as_deref().and_then(|e| {
-                    first_non_builtin_call_with(e, allow_current_time, allow_json_fns)
+                    first_non_builtin_call_with(
+                        e,
+                        allow_current_time,
+                        allow_json_fns,
+                        allow_schema_fns,
+                    )
                 })
             }),
-        Expr::Coalesce(args) => args
-            .iter()
-            .find_map(|a| first_non_builtin_call_with(a, allow_current_time, allow_json_fns)),
+        Expr::Coalesce(args) => args.iter().find_map(|a| {
+            first_non_builtin_call_with(a, allow_current_time, allow_json_fns, allow_schema_fns)
+        }),
         // 現在時刻関数（SQL-37・Issue #1586）は組み込みだが、CHECK（TABLE-16）・連鎖ビュー本文
         // （TABLE-18）では決定的でないため禁止要素として報告する（`42601`）。
         Expr::ValueFunction { kind, .. } => {
@@ -10724,7 +10755,7 @@ pub(crate) fn is_non_constant_schema_fn_call(expr: &Expr) -> bool {
 }
 
 /// `current_schema()`／`current_schemas(bool)` を束縛時に確定した定数へ解決する。値は
-/// [`crate::sql::search_path::SchemaFnScope`]（読み取り文の入口が張る）から読み、スコープが無い文脈は `0A000` で拒否する（fail-closed）。Describe 用の
+/// [`crate::sql::search_path::SchemaFnScope`]（読み取り文と書き込み文の入口が張る）から読み、スコープが無い文脈は `0A000` で拒否する（fail-closed）。Describe 用の
 /// `TypesOnly` は型だけを公告する（値は実行されない）。
 fn bind_schema_fn(
     lower_name: &str,

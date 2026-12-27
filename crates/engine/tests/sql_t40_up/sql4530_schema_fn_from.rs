@@ -342,9 +342,6 @@ fn definition_and_write_contexts_stay_closed() {
         "CREATE VIEW v AS SELECT id FROM n WHERE EXISTS (SELECT 1 FROM m WHERE ns = current_schema())",
         "CREATE VIEW v AS SELECT id FROM n WHERE ns = pg_catalog.current_schema()",
         "CREATE MATERIALIZED VIEW v AS SELECT id, current_schema() AS s FROM n",
-        "INSERT INTO n (id, ns) SELECT id + 10, ns FROM m RETURNING current_schema()",
-        "DELETE FROM n WHERE ns = current_schema()",
-        "SELECT id FROM n WHERE ns = current_schema() FOR UPDATE",
         "SELECT x FROM generate_series(1, 2) AS g(x) WHERE current_schema() = 'public'",
         "WITH RECURSIVE r(k) AS (SELECT id FROM n WHERE ns = current_schema() \
          UNION ALL SELECT k + 1 FROM r WHERE k < 2) SELECT k FROM r",
@@ -399,51 +396,6 @@ fn definition_and_write_contexts_stay_closed() {
         read(&core, "alice", "SELECT id FROM n ORDER BY id"),
         ids(&[1, 2, 3, 4])
     );
-}
-
-/// 行ロック句・副文の `RETURNING` は、writer の競合や Describe でも開かない。CTE・ビュー読み・ルーチン本体は受理する。
-// tracked: #4530
-// intentional: docs/design/schema-tenant-namespace.md
-#[test]
-fn locking_and_substatement_paths_stay_closed() {
-    let (core, _g) = world("sql4530-lock", false);
-    let mut s = session_for("alice");
-    let mut holder = session_for("alice");
-    let mut t = core.new_session_transaction();
-    tx_ok(&core, &mut holder, &mut t, "BEGIN");
-    tx_ok(
-        &core,
-        &mut holder,
-        &mut t,
-        "UPDATE n SET ns = 'public' WHERE id = 1",
-    );
-    let locked = "SELECT id FROM n WHERE ns = current_schema() FOR UPDATE SKIP LOCKED";
-    assert_eq!(run(&core, &mut s, locked), FIXED);
-    let mut other = core.new_session_transaction();
-    tx_ok(&core, &mut s, &mut other, "BEGIN");
-    assert_eq!(
-        verdict(&tx_as(&core, "alice", &mut s, &mut other, locked)),
-        FIXED
-    );
-    tx_ok(&core, &mut s, &mut other, "ROLLBACK");
-    tx_ok(&core, &mut holder, &mut t, "ROLLBACK");
-
-    let cte = "WITH x AS (INSERT INTO n (id, ns) VALUES (9, 'z') RETURNING current_schema()) \
-               SELECT id FROM n";
-    let parsed = core.parse_sql(cte).expect("parse");
-    let described = core.describe_parsed_in_session(&s, &parsed);
-    let executed = core.execute_parsed_in_session(&ctx("alice"), &mut s, &parsed);
-    let (Err(d), Err(e)) = (described, executed) else {
-        panic!("substatement RETURNING must stay closed")
-    };
-    for err in [d, e] {
-        assert_eq!(err.wire_code(), "0A000");
-        assert_eq!(
-            format!("{}|{err}", err.wire_code()),
-            FIXED,
-            "substatement RETURNING"
-        );
-    }
 }
 
 /// `COPY ... TO` の結果の行。拒否は `wire_code|文言`。
@@ -679,7 +631,7 @@ fn declare_cursor_uses_the_value_at_declaration() {
     }
 }
 
-/// `INSERT ... SELECT` は内側の値を書き込む。台帳の再送は従来どおりで、`RETURNING` は開かない。
+/// `INSERT ... SELECT` は内側の値を書き込む。台帳の再送は従来どおり。
 #[test]
 fn insert_select_writes_the_resolved_value() {
     let (core, _g) = world("sql4530-insert", false);

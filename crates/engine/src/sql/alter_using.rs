@@ -101,7 +101,7 @@ pub(crate) fn bind_alter_conversion(
     let implicit = Expr::Ident(column.name.clone());
     let expr = expr.unwrap_or(&implicit);
     // 書き込み経路で UDF・WASM を実行しない。DDL には時刻スコープが無いため現在時刻関数も拒否する。
-    if first_non_builtin_call_with(expr, false, true).is_some() {
+    if first_non_builtin_call_with(expr, false, true, false).is_some() {
         return Err(SqlSurfaceError::unsupported(
             "only built-in functions are allowed in a USING expression",
         ));

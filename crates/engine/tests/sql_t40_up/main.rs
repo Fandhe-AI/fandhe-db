@@ -394,6 +394,7 @@ mod sql4507_plpgsql_set_constraints;
 mod sql4507_tenants;
 mod sql4528_session_info_fns;
 mod sql4529_general_settings;
+mod sql4530_schema_fn_dml;
 mod sql4530_schema_fn_from;
 mod sql4531_advisory_lock;
 mod sql4553_regnamespace_txn;

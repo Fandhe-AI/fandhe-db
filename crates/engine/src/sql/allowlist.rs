@@ -4530,6 +4530,8 @@ pub struct ValidatedUpdateFrom {
     /// 台帳照合用の文ハッシュ（Issue #1757。`USING OPERATION_ID` 句と末尾 `;` を除いたトークン列だけが
     /// 材料で、結合結果は含まない）。
     pub(crate) statement_hash: crate::recovery::content_hash::ContentHash,
+    /// 文が `current_schema` 系を呼ぶか（束縛前の値の解決の判定に使う）。
+    pub(crate) calls_schema_fn: bool,
 }
 
 impl ValidatedUpdateFrom {
@@ -4570,6 +4572,8 @@ pub struct ValidatedDeleteUsing {
     pub(crate) operation_id: Option<OperationId>,
     /// 台帳照合用の文ハッシュ（[`ValidatedUpdateFrom::statement_hash`] と同じ規則）。
     pub(crate) statement_hash: crate::recovery::content_hash::ContentHash,
+    /// 文が `current_schema` 系を呼ぶか（束縛前の値の解決の判定に使う）。
+    pub(crate) calls_schema_fn: bool,
 }
 
 impl ValidatedDeleteUsing {
@@ -24939,6 +24943,7 @@ impl<'a> Parser<'a> {
                 returning,
                 operation_id,
                 statement_hash,
+                calls_schema_fn: false,
             },
         })
     }
@@ -24965,6 +24970,7 @@ impl<'a> Parser<'a> {
                 returning,
                 operation_id,
                 statement_hash,
+                calls_schema_fn: false,
             },
         })
     }
@@ -25099,6 +25105,7 @@ pub(crate) fn validate_update_from_tokens_with_limits(
     stmt.sources = resolve_dml_from_relations(lookup, &stmt.target, &stmt.from)?;
     reject_view_in_multi_source(&stmt.sources)?;
     // 台帳の文ハッシュ（Issue #1757。SQL-53 (5)）。全検証の後に算出し、検証順とエラーコードは変えない。
+    stmt.calls_schema_fn = body_calls_schema_fn(tokens);
     stmt.statement_hash = crate::recovery::content_hash::for_update_from(
         crate::recovery::content_hash::strip_operation_id_clause(tokens),
     )
@@ -25125,6 +25132,7 @@ pub(crate) fn validate_delete_using_tokens_with_limits(
     reject_omitted_join_where_for_dml(require_where_for_dml, stmt.where_clause.is_some())?;
     stmt.sources = resolve_dml_from_relations(lookup, &stmt.target, &stmt.using)?;
     reject_view_in_multi_source(&stmt.sources)?;
+    stmt.calls_schema_fn = body_calls_schema_fn(tokens);
     stmt.statement_hash = crate::recovery::content_hash::for_delete_using(
         crate::recovery::content_hash::strip_operation_id_clause(tokens),
     )
@@ -32264,6 +32272,8 @@ pub struct ValidatedDataModifyingCte {
     pub(crate) operation_id: Option<OperationId>,
     /// 送られた文から導いた台帳照合ハッシュ（結果行の値は材料にしない）。
     pub(crate) statement_hash: crate::recovery::content_hash::ContentHash,
+    /// 文が `current_schema` 系を呼ぶか（束縛前の値の解決の判定に使う）。
+    pub(crate) calls_schema_fn: bool,
 }
 
 impl ValidatedDataModifyingCte {
@@ -32368,6 +32378,7 @@ fn build_data_modifying_with(
         main,
         operation_id,
         statement_hash,
+        calls_schema_fn: body_calls_schema_fn(tokens),
     })
 }
 
