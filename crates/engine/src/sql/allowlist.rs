@@ -24656,15 +24656,17 @@ impl<'a> Parser<'a> {
             join_key_lone_word(join_key_tokens(&self.tokens, self.pos)),
             Some(w) if w.eq_ignore_ascii_case("true") || w.eq_ignore_ascii_case("false")
         );
+        let has_predicate = join_key_has_predicate(join_key_tokens(&self.tokens, self.pos));
         let prev = self.dml_from_set_refs.replace(Vec::new());
         // 式の中の `true`／`false`／`NULL` は列参照ではなくリテラルとして読む。
         let prev_literals = std::mem::replace(&mut self.using_keyword_literals, true);
         let parsed = self.parse_projection_infix(0);
         self.using_keyword_literals = prev_literals;
         let mut refs = std::mem::replace(&mut self.dml_from_set_refs, prev).unwrap_or_default();
-        // 式の文法が受理しない形（`CASE` の比較でない条件など）は固定文言の `0A000` にする。
+        // 条件式を含むキーで式の文法が受理しない形（`CASE` の比較でない条件など）は固定文言の
+        // `0A000` にする。条件式の無いキーの構文誤りは `42601` のまま。
         let expr = parsed.map_err(|e| match e.wire_code() {
-            "42601" => SqlSurfaceError::feature_not_supported(
+            "42601" if has_predicate => SqlSurfaceError::feature_not_supported(
                 "SELECT DISTINCT ON over a JOIN does not support this key expression",
             ),
             _ => e,
@@ -26697,6 +26699,24 @@ fn join_key_lone_word(key: &[Token]) -> Option<&str> {
         Some(Token::Ident(w)) if rest_is_direction => Some(w),
         _ => None,
     }
+}
+
+/// キーが条件式（比較・述語・`CASE`）の語や演算子を含むか。
+fn join_key_has_predicate(key: &[Token]) -> bool {
+    key.iter().any(|t| match t {
+        Token::Punct('=' | '<' | '>' | '!')
+        | Token::Le
+        | Token::Ge
+        | Token::RegexMatch
+        | Token::RegexMatchCi
+        | Token::RegexNotMatch
+        | Token::RegexNotMatchCi
+        | Token::Keyword(Keyword::And) => true,
+        Token::Ident(w) => ["CASE", "IS", "NOT", "OR", "IN", "LIKE", "ILIKE", "BETWEEN"]
+            .iter()
+            .any(|k| w.eq_ignore_ascii_case(k)),
+        _ => false,
+    })
 }
 
 /// 式として読まず、列参照の経路で拒否するキーか（集計・窓・距離順位付けを含む）。

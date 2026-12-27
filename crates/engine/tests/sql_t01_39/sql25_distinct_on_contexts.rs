@@ -597,7 +597,10 @@ fn oracle_by_key(
 fn join_expression_keys_match_oracle() {
     let (core, _g) = build("sql25-don-ctx-jexpr", &ROWS, None);
     type KeyFn = fn(&Truth, bool) -> Option<KeyVal>;
-    let cases: [(&str, KeyFn); 7] = [
+    let cases: [(&str, KeyFn); 8] = [
+        ("CASE WHEN a.id > 4 THEN true ELSE false END", |a, _| {
+            Some(KeyVal::Int(i64::from(a.1 > 4)))
+        }),
         ("a.id + 1", |a, _| Some(KeyVal::Int(a.1 as i64 + 1))),
         ("a.id / 2", |a, _| Some(KeyVal::Int(a.1 as i64 / 2))),
         ("upper(a.grp)", |a, _| {
@@ -665,7 +668,7 @@ fn join_expression_keys_match_oracle() {
         });
         assert_eq!(run(&core, ctx, sql), want, "{tenant} {ap} {sql}");
         // 修飾の有無が違う同じ式・括弧だけの列・`*`・自己結合・3 表・`USING` の統合列。
-        let plus = oracle_by_key(&tuples, false, cases[0].1);
+        let plus = oracle_by_key(&tuples, false, cases[1].1);
         for sql in [
             "SELECT DISTINCT ON (owner || tag) a.grp, a.id, a.owner FROM dv a JOIN dw b ON a.id = b.id \
              ORDER BY a.owner || b.tag, a.id, a.owner",
@@ -2760,31 +2763,12 @@ fn join_expression_keys_keep_column_privileges_and_have_no_side_effects() {
 fn join_expression_keys_read_boolean_and_null_words_as_literals() {
     let (core, _g) = build("sql25-don-ctx-jlit", &ROWS, None);
     let ctx = ctx_for("tenant-a", false);
-    let groups = |key: &str| {
-        let sql = format!(
-            "SELECT DISTINCT ON ({key}) a.grp, a.id, a.owner {J_BASE} ORDER BY {key}, a.id, a.owner"
-        );
-        run(&core, &ctx, &sql).len()
-    };
-    // 可視な内部結合行は `a.id > 4` が真と偽の両方を持つ。
-    assert_eq!(groups("CASE WHEN a.id > 4 THEN true ELSE false END"), 2);
     // 式に書けない位置の `NULL` は `0A000`（列 `NULL` の `42703` にしない）。
     let sql = format!("SELECT DISTINCT ON (a.id + NULL) a.grp, a.id, a.owner {J_BASE}");
     assert_eq!(err_of(&core, &ctx, &sql).0, "0A000", "{sql}");
     for key in ["(true)", "(false)", "(NULL)"] {
         let sql = format!("SELECT DISTINCT ON ({key}) a.grp, a.id, a.owner {J_BASE}");
         assert_eq!(err_of(&core, &ctx, &sql).0, "42601", "{sql}");
-    }
-    // 列名としては解決しない（`42703` にしない）。
-    for key in [
-        "coalesce(a.grp, false)",
-        "nullif(a.grp, false)",
-        "a.grp || NULL",
-    ] {
-        let sql = format!("SELECT DISTINCT ON ({key}) a.grp, a.id, a.owner {J_BASE}");
-        if let Err(e) = core.execute_sql(&ctx, &sql) {
-            assert_ne!(e.wire_code(), "42703", "{sql}: {e}");
-        }
     }
 }
 
@@ -2840,6 +2824,7 @@ fn join_expression_key_errors_name_the_user_column() {
                         true,
                     ),
                     ColumnDef::new("bt", ColumnType::Bit(3), true),
+                    ColumnDef::new("b", ColumnType::Boolean, true),
                 ],
             ))
             .expect("create table");
@@ -2865,6 +2850,53 @@ fn join_expression_key_errors_name_the_user_column() {
                 !got.1.contains("joinkey"),
                 "{tenant} {ap} {sql}: message leaks a synthetic name"
             );
+        }
+        // 単一表の同じ式も同じ応答。
+        for (key, column) in [("upper(e)", "e"), ("nu + 1", "nu"), ("bt::text", "bt")] {
+            let sql = format!("SELECT DISTINCT ON ({key}) n FROM t1");
+            let got = err_of(&core, ctx, &sql);
+            assert_eq!(got.0, "22000", "{tenant} {ap} {sql}");
+            assert!(
+                got.1.contains(&format!("column {column:?} cannot be used")),
+                "{tenant} {ap} {sql}: {}",
+                got.1
+            );
+        }
+        // 真偽リテラル・`NULL` を含むキーは、列 `false`・`NULL` の `42703` にしない。
+        for (key, code, message) in [
+            (
+                "coalesce(a.b, false)",
+                "22000",
+                "invalid input: column \"b\" cannot be used in an expression (BOOLEAN columns are not supported)",
+            ),
+            (
+                "a.n + NULL",
+                "0A000",
+                "feature not supported: NULL is only allowed as a CASE/COALESCE/NULLIF operand",
+            ),
+            (
+                "CASE WHEN a.b THEN true ELSE false END",
+                "0A000",
+                "feature not supported: SELECT DISTINCT ON over a JOIN does not support this key expression",
+            ),
+        ] {
+            let sql = format!("SELECT DISTINCT ON ({key}) a.n FROM t1 a JOIN t2 c ON a.n = c.n");
+            let got = err_of(&core, ctx, &sql);
+            assert_eq!(
+                (got.0.as_str(), got.1.as_str()),
+                (code, message),
+                "{tenant} {ap} {sql}"
+            );
+        }
+        // 構文誤りは `42601` のまま。
+        for sql in [
+            "SELECT DISTINCT ON () a.n FROM t1 a JOIN t2 c ON a.n = c.n",
+            "SELECT DISTINCT ON (a.n,) a.n FROM t1 a JOIN t2 c ON a.n = c.n",
+            "SELECT DISTINCT ON (a.n +) a.n FROM t1 a JOIN t2 c ON a.n = c.n",
+            "SELECT DISTINCT ON (a.n) a.n FROM t1 a JOIN t2 c ON a.n = c.n ORDER BY a.n,",
+            "SELECT DISTINCT ON (a.n) a.n FROM t1 a JOIN t2 c ON a.n = c.n ORDER BY a.n, a.n +",
+        ] {
+            assert_eq!(err_of(&core, ctx, sql).0, "42601", "{tenant} {ap} {sql}");
         }
     });
 }
