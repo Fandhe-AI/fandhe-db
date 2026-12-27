@@ -37,6 +37,7 @@ use super::allowlist::{
 };
 use super::cell_sort::{reorder, sort_rows, OrderClass, OrderKeyPlan};
 use super::exec::{Cell, ColumnMeta, QueryResult, ResultRow};
+use super::expr_program::LiveByteLimit;
 use super::expr_program::StackValue;
 use super::join::values::{cell_scalar, cmp_class, CmpClass};
 use super::order_value::{
@@ -1184,6 +1185,8 @@ pub(crate) fn apply_outer_within(
     group_limits: crate::group_by_limits::GroupByLimits,
     max_bytes: usize,
 ) -> Result<QueryResult, SqlSurfaceError> {
+    // この後処理で評価する式（`WHERE`・`OR` 群・ウィンドウ・集計）は、途中の所有値も残量で抑える。
+    let _limit = LiveByteLimit::enter(Some(max_bytes));
     match &plan.kind {
         OuterKind::Rows(rows) => apply_rows(result, rows, &plan.columns, Some(max_bytes)),
         OuterKind::Aggregate(agg) => apply_aggregate(
@@ -1210,6 +1213,9 @@ fn apply_rows(
         let kept_bytes = rows.len().saturating_mul(std::mem::size_of::<ResultRow>());
         check_within(out_bytes, kept_bytes, max_bytes)?;
         let mut kept = Vec::with_capacity(rows.len());
+        // 行配列の分を引いた残量を、述語の式の評価にも適用する。
+        let _limit =
+            max_bytes.map(|max| LiveByteLimit::enter(Some(max.saturating_sub(kept_bytes))));
         for row in rows {
             // Issue #1952: 協調的中断の確認点（外側 WHERE の行ごと。commit 前の読み取り経路）。
             crate::interrupt::check()?;

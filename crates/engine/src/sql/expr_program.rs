@@ -23,6 +23,9 @@ use std::sync::Arc;
 
 use crate::row_codec::ScalarRef;
 use crate::sql::allowlist::SqlSurfaceError;
+use crate::sql::expr_alloc_bound::{
+    builtin_bound, column_arg, subtree_bound, AllocArg, MAX_VALUE_BYTES,
+};
 use crate::sql::udf_call::{
     self, apply_builtin, finite_scalar, id_as_finite_scalar, id_compare, map_wasm_call_error,
     BinOp, BoundExpr, BuiltinFn, ExprValue, MAX_BUILTIN_ARITY,
@@ -286,6 +289,142 @@ impl StackValue {
             | StackValue::NumericColumnRef(_)
             | StackValue::Decimal(_)
             | StackValue::Uuid(_) => 0,
+        }
+    }
+}
+
+thread_local! {
+    /// [`LiveByteLimit`] が設定する、この文脈の式評価が持てる所有値の上限。
+    static LIVE_BYTE_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// このスコープ内の [`ExprProgram::eval`] に上限を掛けるガード。`WHERE`・ウィンドウ・集計のように
+/// 評価器の呼び出しが深い位置にある経路を、呼び出し元の 1 箇所で同じ契約にする。drop で元へ戻す。
+pub(crate) struct LiveByteLimit {
+    prev: Option<usize>,
+}
+
+impl LiveByteLimit {
+    pub(crate) fn enter(max_live_bytes: Option<usize>) -> Self {
+        LiveByteLimit {
+            prev: LIVE_BYTE_LIMIT.with(|c| c.replace(max_live_bytes)),
+        }
+    }
+}
+
+impl Drop for LiveByteLimit {
+    fn drop(&mut self) {
+        LIVE_BYTE_LIMIT.with(|c| c.set(self.prev));
+    }
+}
+
+fn over_live_limit() -> SqlSurfaceError {
+    SqlSurfaceError::payload_too_large(
+        "expression evaluation exceeds the shared result byte budget",
+    )
+}
+
+/// スタックが保持する所有値の合計。
+fn live_bytes(stack: &[StackValue]) -> usize {
+    stack
+        .iter()
+        .fold(0usize, |acc, v| acc.saturating_add(v.owned_bytes()))
+}
+
+/// スタックの値を関数へ渡すときの大きさ（列参照・ベクトルは行の実値を見る）。
+fn stack_arg<'s>(
+    v: &'s StackValue,
+    embedding: &[f32],
+    row_scalars: &[Option<ScalarRef<'s>>],
+) -> AllocArg<'s> {
+    match v {
+        StackValue::Text(s) => AllocArg::of_text(s),
+        StackValue::Scalar(n) => AllocArg {
+            num: Some(*n),
+            ..AllocArg::default()
+        },
+        StackValue::VectorRef => AllocArg::sized(std::mem::size_of_val(embedding)),
+        StackValue::TextColumnRef(i) | StackValue::NumericColumnRef(i) => {
+            column_arg(row_scalars, *i)
+        }
+        other => AllocArg::sized(other.owned_bytes()),
+    }
+}
+
+impl ExprStep {
+    /// このステップが新しく確保しうるバイト数の上界（[`ExprProgram::eval_within`] が実行前に使う）。
+    fn alloc_bound<'s>(
+        &self,
+        stack: &'s [StackValue],
+        embedding: &[f32],
+        row_scalars: &[Option<ScalarRef<'s>>],
+    ) -> usize {
+        // 上から `depth` 番目（0 が先頭）の値。
+        let peek = |depth: usize| {
+            stack
+                .len()
+                .checked_sub(depth.saturating_add(1))
+                .and_then(|i| stack.get(i))
+                .map(|v| stack_arg(v, embedding, row_scalars))
+                .unwrap_or_default()
+        };
+        match self {
+            ExprStep::ConstText(s) => s.len(),
+            ExprStep::Builtin(f) => {
+                let arity = udf_call::builtin_signature(*f).0.len();
+                let mut args = [AllocArg::default(); MAX_BUILTIN_ARITY];
+                for (i, slot) in args.iter_mut().take(arity).enumerate() {
+                    *slot = peek(arity - 1 - i);
+                }
+                builtin_bound(*f, &args)
+            }
+            // ベクトル演算の結果は被演算子のベクトルと同じ次元。ほかは固定長。
+            ExprStep::Binary(_) => {
+                let vector = |depth: usize| match stack
+                    .len()
+                    .checked_sub(depth + 1)
+                    .and_then(|i| stack.get(i))
+                {
+                    Some(StackValue::VectorRef | StackValue::VectorOwned(_)) => peek(depth).bytes,
+                    _ => 0,
+                };
+                vector(0).max(vector(1))
+            }
+            // 返すのは左辺。所有値は移すだけで、列参照は複製する。
+            ExprStep::NullIf => match stack.len().checked_sub(2).and_then(|i| stack.get(i)) {
+                Some(StackValue::TextColumnRef(i)) => column_arg(row_scalars, *i).bytes,
+                _ => 0,
+            },
+            ExprStep::CorrelatedScalar(_) => MAX_VALUE_BYTES,
+            // 部分木の評価中の保持分に、結果を積むときの複製 1 個分を足す。
+            ExprStep::JsonSubtree(subtree) => {
+                let (out, peak) = subtree_bound(subtree, row_scalars);
+                peak.saturating_add(out)
+            }
+            ExprStep::ConstScalar(_)
+            | ExprStep::ConstBool(_)
+            | ExprStep::PushId
+            | ExprStep::IdCompare { .. }
+            | ExprStep::CorrelatedExists(_)
+            | ExprStep::PushVector
+            | ExprStep::PushTextColumn(_)
+            | ExprStep::ConstDate(_)
+            | ExprStep::ConstTimestamp(_)
+            | ExprStep::ConstTime(_)
+            | ExprStep::ConstTimestampTz(_)
+            | ExprStep::ConstInterval(_)
+            | ExprStep::PushDateColumn(_)
+            | ExprStep::PushTimestampColumn(_)
+            | ExprStep::PushTimeColumn(_)
+            | ExprStep::PushTimestampTzColumn(_)
+            | ExprStep::PushIntervalColumn(_)
+            | ExprStep::PushNumericColumn(_)
+            | ExprStep::WasmCall { .. }
+            | ExprStep::ConstNull
+            | ExprStep::Jump { .. }
+            | ExprStep::JumpIfNotTrue { .. }
+            | ExprStep::JumpIfNotNull { .. }
+            | ExprStep::Pop => 0,
         }
     }
 }
@@ -962,15 +1101,16 @@ impl ExprProgram {
         row_scalars: &'a [Option<ScalarRef<'a>>],
         scratch: &mut Vec<StackValue>,
     ) -> Result<ExprValue<'a>, SqlSurfaceError> {
-        self.eval_within(id, embedding, row_scalars, scratch, None)
+        let limit = LIVE_BYTE_LIMIT.with(std::cell::Cell::get);
+        self.eval_within(id, embedding, row_scalars, scratch, limit)
     }
 
-    /// [`Self::eval`] と同じ評価を、スタックが同時に保持する所有値の合計を `max_live_bytes`
+    /// [`Self::eval`] と同じ評価を、同時に保持する所有値の合計を `max_live_bytes`
     /// （文全体の共有予算の残量）以内に抑えて行う。超えたら `54000`。
     ///
-    /// 検査は各ステップの後なので、残量を超えて確保されうるのは直前のステップが作った 1 値まで
-    /// （1 値の大きさは各関数の上限で有界）。[`ExprStep::JsonSubtree`] の再帰評価の途中は
-    /// 見ず、部分木の結果を積んだ時点で数える。
+    /// 各ステップの **前** に「保持中の量＋そのステップの確保の上界」を残量と照らすので、残量を
+    /// 超える値は作り始めない。上界は実際の結果より大きいことがある（fail-closed）。ステップの後の
+    /// 検査は、上界の見積りの取りこぼしに備える保険。
     pub(crate) fn eval_within<'a>(
         &self,
         id: u64,
@@ -982,6 +1122,12 @@ impl ExprProgram {
         scratch.clear();
         let mut pc = 0usize;
         while let Some(step) = self.steps.get(pc) {
+            if let Some(max) = max_live_bytes {
+                let next = step.alloc_bound(scratch, embedding, row_scalars);
+                if live_bytes(scratch).saturating_add(next) > max {
+                    return Err(over_live_limit());
+                }
+            }
             match step {
                 ExprStep::ConstScalar(v) => {
                     scratch.push(StackValue::Scalar(*v));
@@ -1271,15 +1417,8 @@ impl ExprProgram {
                     pc += 1;
                 }
             }
-            if let Some(max) = max_live_bytes {
-                let live = scratch
-                    .iter()
-                    .fold(0usize, |acc, v| acc.saturating_add(v.owned_bytes()));
-                if live > max {
-                    return Err(SqlSurfaceError::payload_too_large(
-                        "expression evaluation exceeds the shared result byte budget",
-                    ));
-                }
+            if max_live_bytes.is_some_and(|max| live_bytes(scratch) > max) {
+                return Err(over_live_limit());
             }
         }
         let result = scratch.pop().ok_or_else(stack_underflow)?;
@@ -1830,5 +1969,58 @@ mod tests {
         );
         assert_matches_recursive_eval_with_scalars(&expr, 1, &[], &[Some(ScalarRef::Integer(-1))]);
         assert_matches_recursive_eval_with_scalars(&expr, 1, &[], &[None]);
+    }
+
+    /// 残量の検査はステップの前に行う。上界ちょうどは通り、1 バイト足りなければ、その値を
+    /// 作り始めずに `54000`。上界は実際に積む値の大きさ以上。
+    #[test]
+    fn live_byte_limit_is_checked_before_each_step() {
+        let text = |s: &str| BoundExpr::Text(s.to_string());
+        let call = |f, args| BoundExpr::Builtin { f, args };
+        let cases = [
+            // (式, 通る最小の上限)
+            (text("abcd"), 4),
+            // 引数 4 バイトを持ったまま、結果 4 バイトを作る。
+            (call(BuiltinFn::Upper, vec![text("abcd")]), 8),
+            // 非 ASCII は 3 倍を見込む。
+            (call(BuiltinFn::Upper, vec![text("éé")]), 16),
+            (call(BuiltinFn::Concat2, vec![text("abc"), text("de")]), 10),
+        ];
+        for (expr, needed) in cases {
+            let program = ExprProgram::compile(&expr);
+            let mut scratch = Vec::new();
+            let ok = program.eval_within(1, &[], &[], &mut scratch, Some(needed));
+            assert!(ok.is_ok(), "{expr:?}: {ok:?}");
+            let err = program
+                .eval_within(1, &[], &[], &mut scratch, Some(needed - 1))
+                .expect_err("one byte short");
+            assert_eq!(err.wire_code(), "54000", "{expr:?}");
+            // 拒否は実行前なので、そのステップの結果はスタックに無い。
+            assert!(live_bytes(&scratch) < needed, "{expr:?}");
+
+            // 分岐の無い式なので、先頭から 1 ステップずつ増やして各段の実際の大きさを測る。
+            let (mut before, mut stack) = (0usize, Vec::new());
+            for (i, step) in program.steps.iter().enumerate() {
+                let prefix = ExprProgram {
+                    steps: program.steps[..i].to_vec(),
+                    max_stack: program.max_stack,
+                };
+                let mut args = Vec::new();
+                if i > 0 {
+                    let top = prefix.eval(1, &[], &[], &mut args).expect("prefix");
+                    args.push(expr_value_to_stack(top));
+                }
+                let bound = step.alloc_bound(&args, &[], &[]);
+                let through = ExprProgram {
+                    steps: program.steps[..=i].to_vec(),
+                    max_stack: program.max_stack,
+                };
+                let top = through.eval(1, &[], &[], &mut stack).expect("through");
+                let after =
+                    live_bytes(&stack).saturating_add(expr_value_to_stack(top).owned_bytes());
+                assert!(after <= before.saturating_add(bound), "{expr:?}: {step:?}");
+                before = after;
+            }
+        }
     }
 }

@@ -245,12 +245,74 @@ fn series_slot_bounds_intermediate_expression_values_by_the_shared_budget() {
          ORDER BY nullif(upper('{wide}'), upper('{wide}'))) AS x ON d.id = x.r LIMIT 5"
     );
     for sql in [&projected, &ordered] {
-        core.cte_join_budget_cap_for_test = Some(500_000);
+        // 2 本目の `upper` の実行中は、引数 2 個と結果の 3 本ぶん（600,000 バイト）を持つ。
+        core.cte_join_budget_cap_for_test = Some(700_000);
         assert_eq!(run(&core, sql).expect("fits").rows.len(), 1);
         core.cte_join_budget_cap_for_test = Some(300_000);
         assert_eq!(
             run(&core, sql).expect_err("intermediates").wire_code(),
             "54000"
         );
+    }
+}
+
+/// 系列の派生表の後処理は、リテラル・`upper`・配列・jsonb の部分木・`WHERE`・集計・ウィンドウの
+/// どの式でも、残量を超える確保を始める前に `54000` にする。
+#[test]
+fn series_slot_rejects_oversized_expression_allocations_before_making_them() {
+    let (mut core, _g) = open();
+    let wide = "x".repeat(200_000);
+    let join =
+        |body: String| format!("SELECT d.id FROM docs d JOIN ({body}) AS x ON d.id = x.r LIMIT 5");
+    let series = "FROM generate_series(1, 1) AS s(r)";
+    // 残量 150,000 は定数 1 本にも、300,000 は定数と `upper` の結果の組にも足りない。
+    let cases = [
+        (
+            join(format!("SELECT s.r, coalesce('{wide}', 'a') AS t {series}")),
+            150_000,
+        ),
+        (
+            join(format!("SELECT s.r, upper('{wide}') AS t {series}")),
+            300_000,
+        ),
+        (
+            join(format!("SELECT s.r, (ARRAY['{wide}'])[1] AS t {series}")),
+            300_000,
+        ),
+        (
+            join(format!(
+                "SELECT s.r, CAST('{{\"a\":\"{wide}\"}}' AS jsonb) ->> 'a' AS t {series}"
+            )),
+            300_000,
+        ),
+        (
+            join(format!("SELECT s.r {series} WHERE upper('{wide}') = 'a'")),
+            300_000,
+        ),
+        (
+            join(format!(
+                "SELECT s.r {series} WHERE s.r < 0 OR upper('{wide}') = 'a'"
+            )),
+            300_000,
+        ),
+        (
+            join(format!(
+                "SELECT max(s.r) AS r {series} WHERE upper('{wide}') = 'a'"
+            )),
+            300_000,
+        ),
+        (
+            join(format!(
+                "SELECT s.r, count(upper('{wide}')) OVER () AS n {series}"
+            )),
+            300_000,
+        ),
+    ];
+    for (sql, cap) in &cases {
+        core.cte_join_budget_cap_for_test = Some(64 * 1024 * 1024);
+        run(&core, sql).expect("fits");
+        core.cte_join_budget_cap_for_test = Some(*cap);
+        let err = run(&core, sql).expect_err("over budget");
+        assert_eq!(err.wire_code(), "54000");
     }
 }
