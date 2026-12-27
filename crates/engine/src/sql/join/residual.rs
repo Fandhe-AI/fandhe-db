@@ -12,11 +12,14 @@
 //! NULL 補完された relation を参照する葉を偽（不定）として 2 値で評価しても、
 //! 「真の行だけを残す」結果は 3 値論理と一致する。
 
+use crate::row_codec::ScalarRef;
 use crate::sql::allowlist::SqlSurfaceError;
-use crate::sql::exec::ResultRow;
+use crate::sql::exec::{Cell, ResultRow};
 use crate::sql::expr_program::StackValue;
+use crate::sql::order_value::{compare_order_key, expr_value_to_order_value, OrderValue};
+use crate::sql::udf_call::ExprValue;
 
-use super::plan::{ColCompare, PlainOrder, ResNode, SingleFilter};
+use super::plan::{ColCompare, KeyInput, PlainOrder, PlainSource, ResNode, SingleFilter};
 use super::values::{cmp_val, compare_order, compare_vals, op_holds};
 use super::JoinBudget;
 
@@ -228,17 +231,95 @@ pub(super) fn filter_tuples(
     Ok(kept)
 }
 
-/// 非集計形のスカラー `ORDER BY`（安定ソート。同値のときは結合直後の決定的順序を
-/// 保つ。NULL 位置は PostgreSQL 既定〔ASC 末尾・DESC 先頭〕）。キー値は比較前に
-/// 一度だけ取り出す（型クラスの不整合を `Internal` として伝播させるため）。
-pub(super) fn sort_by_keys(
+/// 1 タプル分の 1 キーの値。
+enum KeyValue<'a> {
+    Column(super::values::CmpVal<'a>),
+    Expr(OrderValue),
+}
+
+impl<'a> KeyValue<'a> {
+    fn column(value: Option<&Self>) -> Option<super::values::CmpVal<'a>> {
+        match value {
+            Some(KeyValue::Column(c)) => Some(*c),
+            _ => None,
+        }
+    }
+
+    fn expr(value: Option<&Self>) -> Option<&OrderValue> {
+        match value {
+            Some(KeyValue::Expr(o)) => Some(o),
+            _ => None,
+        }
+    }
+}
+
+/// 1 キー分の比較（NULL 位置・向きはキーの指定に従う）。
+fn compare_key(
+    a: Option<&KeyValue<'_>>,
+    b: Option<&KeyValue<'_>>,
+    key: &PlainOrder,
+) -> std::cmp::Ordering {
+    match key.source {
+        PlainSource::Column { .. } => compare_order(
+            KeyValue::column(a).as_ref(),
+            KeyValue::column(b).as_ref(),
+            key.descending,
+            key.nulls,
+        ),
+        PlainSource::Expr { .. } => compare_order_key(
+            KeyValue::expr(a),
+            KeyValue::expr(b),
+            key.descending,
+            key.nulls,
+        ),
+    }
+}
+
+/// 式キーの入力行を 1 タプル分組み立てる（NULL 補完された側は NULL）。疑似列 `id`・CTE の行 `id`
+/// は `BIGINT` として読み、収まらない値は `22003`（NULL へ丸めない）。
+fn key_input_row<'a>(
+    inputs: &[KeyInput],
+    sides: &'a [Vec<ResultRow>],
+    tuple: &[Option<u32>],
+    out: &mut Vec<Option<ScalarRef<'a>>>,
+) -> Result<(), SqlSurfaceError> {
+    out.clear();
+    for i in inputs {
+        let value = match cell_with_fallbacks(sides, tuple, i.rel, i.pos, &i.fallbacks)? {
+            None | Some(Cell::Null) => None,
+            Some(Cell::Integer(v)) if i.row_id => Some(
+                i64::try_from(*v)
+                    .map(ScalarRef::BigInt)
+                    .map_err(|_| SqlSurfaceError::numeric_out_of_range("bigint out of range"))?,
+            ),
+            Some(cell) => super::dml::source_scalar(cell, &i.ty, None)?,
+        };
+        out.push(value);
+    }
+    Ok(())
+}
+
+/// 非集計形のスカラー `ORDER BY` と `DISTINCT ON` の重複排除。キー値はタプルごとに 1 回だけ
+/// 取り出し（式キーの評価も 1 回）、並べ替えと重複排除が同じ値を使う。
+///
+/// - 並べ替えは安定ソートで、同値のときは結合直後の決定的順序を保つ。NULL 位置は PostgreSQL
+///   既定（ASC 末尾・DESC 先頭）。
+/// - `distinct_prefix = Some(k)` は先頭 `k` キーがすべて等しい連続区間の先頭タプルだけを残す
+///   （NULL 同士・NaN 同士・`-0.0` と `0.0` は同一）。
+/// - 保持分は確保前に予算へ計上する（超過は `54000`）。式の評価エラーは行数によらず返す。
+pub(super) fn order_tuples(
     order: Vec<u32>,
     tuples: &super::exec::Tuples,
     keys: &[PlainOrder],
+    inputs: &[KeyInput],
+    distinct_prefix: Option<usize>,
     sides: &[Vec<ResultRow>],
     budget: &mut JoinBudget,
 ) -> Result<Vec<u32>, SqlSurfaceError> {
-    if keys.is_empty() || order.len() < 2 {
+    let has_expr = keys
+        .iter()
+        .any(|k| matches!(k.source, PlainSource::Expr { .. }));
+    if keys.is_empty() || (order.len() < 2 && !has_expr) {
         return Ok(order);
     }
     let nkeys = keys.len();
@@ -246,11 +327,16 @@ pub(super) fn sort_by_keys(
         order
             .len()
             .saturating_mul(nkeys)
-            .saturating_mul(std::mem::size_of::<Option<super::values::CmpVal<'_>>>())
-            .saturating_add(order.len().saturating_mul(std::mem::size_of::<usize>() * 2)),
+            .saturating_mul(std::mem::size_of::<Option<KeyValue<'_>>>())
+            .saturating_add(
+                order
+                    .len()
+                    .saturating_mul(std::mem::size_of::<usize>() * 2 + std::mem::size_of::<u32>()),
+            ),
     )?;
-    let mut flat: Vec<Option<super::values::CmpVal<'_>>> =
-        Vec::with_capacity(order.len().saturating_mul(nkeys));
+    let mut flat: Vec<Option<KeyValue<'_>>> = Vec::with_capacity(order.len().saturating_mul(nkeys));
+    let mut row: Vec<Option<ScalarRef<'_>>> = Vec::with_capacity(inputs.len());
+    let mut scratch: Vec<StackValue> = Vec::new();
     for &ti in &order {
         // Issue #1952: 協調的中断の確認点（ソートキー抽出のタプルごと。commit 前の読み取り経路）。
         crate::interrupt::check()?;
@@ -259,20 +345,48 @@ pub(super) fn sort_by_keys(
             .ok_or_else(|| SqlSurfaceError::Internal {
                 detail: "JOIN tuple index out of range".to_string(),
             })?;
+        if has_expr {
+            key_input_row(inputs, sides, tuple, &mut row)?;
+        }
         for k in keys {
-            let v = match cell_with_fallbacks(sides, tuple, k.rel, k.pos, &k.fallbacks)? {
-                None => None,
-                Some(cell) => cmp_val(cell, &k.class)?,
+            let v = match &k.source {
+                PlainSource::Column {
+                    rel,
+                    pos,
+                    fallbacks,
+                    class,
+                } => match cell_with_fallbacks(sides, tuple, *rel, *pos, fallbacks)? {
+                    None => None,
+                    Some(cell) => cmp_val(cell, class)?.map(KeyValue::Column),
+                },
+                PlainSource::Expr {
+                    program,
+                    kind,
+                    collation,
+                } => {
+                    let value = program.eval(0, &[], &row, &mut scratch)?;
+                    // 所有値化（文字列の複製）の前に可変長の実バイト数を計上する。
+                    budget.charge(match &value {
+                        ExprValue::Text(t) | ExprValue::Json(t) => t.len(),
+                        _ => 0,
+                    })?;
+                    expr_value_to_order_value(&value, *kind, *collation)?.map(KeyValue::Expr)
+                }
             };
             flat.push(v);
         }
     }
+    let at = |row: usize, j: usize| flat.get(row * nkeys + j).and_then(Option::as_ref);
+    let same_prefix = |a: usize, b: usize, prefix: &[PlainOrder]| {
+        prefix
+            .iter()
+            .enumerate()
+            .all(|(j, k)| compare_key(at(a, j), at(b, j), k) == std::cmp::Ordering::Equal)
+    };
     let mut perm: Vec<usize> = (0..order.len()).collect();
     perm.sort_by(|&a, &b| {
         for (j, k) in keys.iter().enumerate() {
-            let x = flat.get(a * nkeys + j).and_then(|v| v.as_ref());
-            let y = flat.get(b * nkeys + j).and_then(|v| v.as_ref());
-            let ord = compare_order(x, y, k.descending, k.nulls);
+            let ord = compare_key(at(a, j), at(b, j), k);
             if ord != std::cmp::Ordering::Equal {
                 return ord;
             }
@@ -281,6 +395,13 @@ pub(super) fn sort_by_keys(
     });
     // Issue #1952: 比較関数内では中断せず（全順序が崩れると標準ソートが panic しうる）、直後に 1 回確認する。
     crate::interrupt::check()?;
+    if let Some(k) = distinct_prefix {
+        let prefix = keys.get(..k).ok_or_else(|| SqlSurfaceError::Internal {
+            detail: "JOIN DISTINCT ON prefix out of range".to_string(),
+        })?;
+        // 直前に残した要素と等しい後続を落とす。
+        perm.dedup_by(|next, kept| same_prefix(*next, *kept, prefix));
+    }
     // `perm` は `0..order.len()` の並べ替えなので範囲外は起きない。行を黙って
     // 落とさず、万一の不整合は `Internal` にする。
     perm.into_iter()
@@ -295,82 +416,23 @@ pub(super) fn sort_by_keys(
         .collect()
 }
 
-/// `DISTINCT ON`（Issue #3558）の重複排除。`order` は [`sort_by_keys`] で整列済みのタプル列で、
-/// `keys` は ON 集合（実効キー列の先頭 `k` 個）。先頭 `k` キーがすべて等しい連続区間（グループ）の
-/// 先頭タプルだけを残す。等値は並べ替えと同じ比較器（NULL 同士・NaN 同士・`-0.0` と `0.0` は同一）。
-/// 区間の先頭は安定ソートにより結合直後の決定的順序で最初のタプル。保持は `order` 以下の 1 本の列で、
-/// 確保前に予算へ計上する。
-pub(super) fn dedup_sorted_prefix(
-    order: Vec<u32>,
-    tuples: &super::exec::Tuples,
-    keys: &[PlainOrder],
-    sides: &[Vec<ResultRow>],
-    budget: &mut JoinBudget,
-) -> Result<Vec<u32>, SqlSurfaceError> {
-    if keys.is_empty() || order.is_empty() {
-        return Ok(order);
-    }
-    budget.charge(
-        order
-            .len()
-            .saturating_mul(std::mem::size_of::<u32>())
-            .saturating_add(
-                keys.len()
-                    .saturating_mul(2)
-                    .saturating_mul(std::mem::size_of::<Option<super::values::CmpVal<'_>>>()),
-            ),
-    )?;
-    let mut kept: Vec<u32> = Vec::with_capacity(order.len());
-    let mut prev: Vec<Option<super::values::CmpVal<'_>>> = Vec::with_capacity(keys.len());
-    let mut cur: Vec<Option<super::values::CmpVal<'_>>> = Vec::with_capacity(keys.len());
-    for &ti in &order {
-        // Issue #1952: 協調的中断の確認点（重複排除のタプルごと。commit 前の読み取り経路）。
-        crate::interrupt::check()?;
-        let tuple = tuples
-            .get(ti as usize)
-            .ok_or_else(|| SqlSurfaceError::Internal {
-                detail: "JOIN tuple index out of range".to_string(),
-            })?;
-        cur.clear();
-        for k in keys {
-            cur.push(
-                match cell_with_fallbacks(sides, tuple, k.rel, k.pos, &k.fallbacks)? {
-                    None => None,
-                    Some(cell) => cmp_val(cell, &k.class)?,
-                },
-            );
-        }
-        let same_group = !kept.is_empty()
-            && keys.iter().enumerate().all(|(j, k)| {
-                compare_order(
-                    prev.get(j).and_then(|v| v.as_ref()),
-                    cur.get(j).and_then(|v| v.as_ref()),
-                    k.descending,
-                    k.nulls,
-                ) == std::cmp::Ordering::Equal
-            });
-        if !same_group {
-            kept.push(ti);
-            std::mem::swap(&mut prev, &mut cur);
-        }
-    }
-    Ok(kept)
-}
-
 #[cfg(test)]
 mod dedup_tests {
     use super::*;
-    use crate::sql::exec::Cell;
+    use crate::catalog::{ColumnDef, ColumnType, TableSchema};
+    use crate::sql::expr_program::ExprProgram;
     use crate::sql::join::exec::Tuples;
     use crate::sql::join::values::CmpClass;
     use crate::sql::order_value::NullPlacement;
 
     fn key(class: CmpClass) -> PlainOrder {
         PlainOrder {
-            rel: 0,
-            pos: 0,
-            fallbacks: Vec::new(),
-            class,
+            source: PlainSource::Column {
+                rel: 0,
+                pos: 0,
+                fallbacks: Vec::new(),
+                class,
+            },
             descending: false,
             nulls: NullPlacement::pg_default(false),
         }
@@ -394,7 +456,16 @@ mod dedup_tests {
         let tuples = Tuples::from_flat(1, (0..n as u32).map(Some).collect()).expect("tuples");
         let order: Vec<u32> = (0..n as u32).collect();
         let mut budget = JoinBudget::new(1 << 20);
-        dedup_sorted_prefix(order, &tuples, &[key(class)], &sides, &mut budget).expect("dedup")
+        order_tuples(
+            order,
+            &tuples,
+            &[key(class)],
+            &[],
+            Some(1),
+            &sides,
+            &mut budget,
+        )
+        .expect("dedup")
     }
 
     /// NULL 同士・NaN 同士・`-0.0` と `0.0` は同一グループ（並べ替えと同じ比較器）。
@@ -435,14 +506,113 @@ mod dedup_tests {
         let sides = vec![side(vec![Cell::Integer(1), Cell::Integer(2)])];
         let tuples = Tuples::from_flat(1, vec![Some(0), Some(1)]).expect("tuples");
         let mut budget = JoinBudget::new(1);
-        let err = dedup_sorted_prefix(
+        let err = order_tuples(
             vec![0, 1],
             &tuples,
             &[key(CmpClass::Integer)],
+            &[],
+            Some(1),
             &sides,
             &mut budget,
         )
         .expect_err("over budget");
         assert_eq!(err.wire_code(), "54000");
+    }
+
+    fn expr_key(sql_expr: crate::sql::udf_call::Expr, ty: ColumnType) -> (PlainOrder, KeyInput) {
+        let schema = TableSchema::new("k", vec![ColumnDef::new("v", ty.clone(), true)]);
+        let udfs = crate::sql::udf_call::UdfRegistry::default();
+        let mut budget = crate::sql::udf_call::MAX_EXPR_NODES;
+        let (bound, ty_of, _) = crate::sql::udf_call::bind_projection_expr_json_ok(
+            &sql_expr,
+            &schema,
+            &udfs,
+            &mut budget,
+        )
+        .expect("bind");
+        let (kind, collation) =
+            crate::sql::parser::order_expr_rule(None, ty_of).expect("order rule");
+        let order = PlainOrder {
+            source: PlainSource::Expr {
+                program: ExprProgram::compile(&bound),
+                kind,
+                collation,
+            },
+            descending: false,
+            nulls: NullPlacement::pg_default(false),
+        };
+        let input = KeyInput {
+            rel: 0,
+            pos: 0,
+            fallbacks: Vec::new(),
+            ty,
+            row_id: true,
+        };
+        (order, input)
+    }
+
+    fn dedup_expr(
+        expr: crate::sql::udf_call::Expr,
+        ty: ColumnType,
+        tuples: Vec<Option<u32>>,
+        cells: Vec<Cell>,
+    ) -> Result<Vec<u32>, SqlSurfaceError> {
+        let (order, input) = expr_key(expr, ty);
+        let n = tuples.len();
+        let sides = vec![side(cells)];
+        let tuples = Tuples::from_flat(1, tuples).expect("tuples");
+        let mut budget = JoinBudget::new(1 << 20);
+        order_tuples(
+            (0..n as u32).collect(),
+            &tuples,
+            &[order],
+            &[input],
+            Some(1),
+            &sides,
+            &mut budget,
+        )
+    }
+
+    fn ident() -> crate::sql::udf_call::Expr {
+        crate::sql::udf_call::Expr::Ident("v".to_string())
+    }
+
+    /// 式キーは NULL 補完された行を NULL として評価し、`-0.0` と `0.0` は同一グループ。
+    #[test]
+    fn expression_keys_group_padded_nulls_and_signed_zeros() {
+        let got = dedup_expr(
+            ident(),
+            ColumnType::Double,
+            vec![Some(0), None, Some(1), Some(2)],
+            vec![Cell::Float(0.0), Cell::Float(-0.0), Cell::Null],
+        )
+        .expect("dedup");
+        assert_eq!(got, vec![0, 1]);
+    }
+
+    /// 1 行でも評価エラーを返し、`i64` に収まらない行 id は `22003`。
+    #[test]
+    fn expression_key_errors_surface_for_a_single_row() {
+        let div = crate::sql::udf_call::Expr::Binary {
+            op: crate::sql::udf_call::BinOp::Div,
+            lhs: Box::new(ident()),
+            rhs: Box::new(crate::sql::udf_call::Expr::Number("0".to_string())),
+        };
+        let err = dedup_expr(
+            div,
+            ColumnType::BigInt,
+            vec![Some(0)],
+            vec![Cell::Integer(1)],
+        )
+        .expect_err("division by zero");
+        assert_eq!(err.wire_code(), "22012");
+        let err = dedup_expr(
+            ident(),
+            ColumnType::BigInt,
+            vec![Some(0)],
+            vec![Cell::Integer(u64::MAX)],
+        )
+        .expect_err("row id out of range");
+        assert_eq!(err.wire_code(), "22003");
     }
 }

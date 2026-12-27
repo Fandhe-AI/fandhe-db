@@ -4269,17 +4269,28 @@ pub(crate) struct JoinStep {
     pub(crate) condition: JoinCondition,
 }
 
-/// 非集計形の JOIN のスカラー列 `ORDER BY` の 1 キー（Issue #1190）。集計形では
-/// 非修飾識別子が集計項目名にも一致しうるため、対象の解決は束縛段で行う。
+/// JOIN の `ORDER BY`／`DISTINCT ON` キーの対象。集計形では非修飾識別子が集計項目名にも
+/// 一致しうるため、列参照の解決は束縛段で行う。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum JoinKeyTarget {
+    /// 列参照（出力列の別名を含む）。
+    Column(ColumnRef),
+    /// 出力列の位置（`ORDER BY 1`。1 始まり。範囲外は束縛段が `42P10`）。
+    Ordinal(i64),
+    /// 式（`DISTINCT ON` を持つ非集計形だけが作る）。式中の列参照はプレースホルダ識別子
+    /// （`dml_from::SET_REF_PREFIX` + k）へ置き換え済みで、`refs[k]` が元の参照。
+    Expr {
+        expr: crate::sql::udf_call::Expr,
+        refs: Vec<ColumnRef>,
+    },
+}
+
+/// 非集計形の JOIN の `ORDER BY`／`DISTINCT ON` の 1 キー。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct JoinOrderKey {
-    /// 列参照キー。序数キー（`ordinal` が `Some`）のときは未使用（空名）。
-    pub(crate) target: ColumnRef,
+    pub(crate) target: JoinKeyTarget,
     pub(crate) descending: bool,
-    /// 序数キー（`ORDER BY 1`。SQL-56 (2)・Issue #1792）。SELECT リストの出力列の位置
-    /// （1 始まり。`*` は左→右の `id`＋全列の展開後の位置）。範囲外は束縛段が `42P10`。
-    pub(crate) ordinal: Option<i64>,
-    /// `NULLS FIRST|LAST` の明示指定（SQL-56・Issue #1791。`None` は未指定で束縛段が既定で確定）。
+    /// `NULLS FIRST|LAST` の明示指定（`None` は未指定で束縛段が既定で確定）。
     pub(crate) nulls: Option<NullPlacement>,
 }
 
@@ -24594,6 +24605,81 @@ impl<'a> Parser<'a> {
 
     /// [`Self::parse_join_colref`] の役割指定版。読んだトークンを列参照として `colref_sink` へ
     /// 記録する（JOIN 系の列参照はすべてここを通る）。
+    /// JOIN のキー 1 つの対象を読む。`exprs` が偽、または列名 1 語のキーは列参照として読む。
+    /// 集計・窓・距離を含むキーも列参照の経路へ回し、従来の拒否（SQLSTATE）を保つ。
+    fn parse_join_key_target(&mut self, exprs: bool) -> Result<JoinKeyTarget, SqlSurfaceError> {
+        if let Some((position, len)) = self.peek_order_ordinal() {
+            self.pos = self.pos.saturating_add(len);
+            return Ok(JoinKeyTarget::Ordinal(position));
+        }
+        if exprs && !self.peek_is_bare_join_key() {
+            let key = join_key_tokens(&self.tokens, self.pos);
+            if key
+                .windows(2)
+                .any(|w| matches!(w, [Token::Punct('('), Token::Keyword(Keyword::Select)]))
+            {
+                return Err(SqlSurfaceError::feature_not_supported(
+                    "SELECT DISTINCT ON over a JOIN does not support subqueries in keys",
+                ));
+            }
+            if !join_key_needs_column_path(key) {
+                return self.parse_join_expr_key();
+            }
+        }
+        Ok(JoinKeyTarget::Column(self.parse_join_colref_as(
+            super::colref_sink::Role::OrderKey,
+        )?))
+    }
+
+    /// 列名 1 語だけのキーか（直後がキーの終端）。
+    fn peek_is_bare_join_key(&self) -> bool {
+        if !matches!(
+            self.peek(),
+            Some(Token::Ident(_) | Token::QuotedBoolWord(_) | Token::QualifiedIdent { .. })
+        ) {
+            return false;
+        }
+        match self.tokens.get(self.pos.saturating_add(1)) {
+            None => true,
+            Some(Token::Punct(',' | ';' | ')')) | Some(Token::Keyword(Keyword::Limit)) => true,
+            Some(Token::Ident(w)) => ["ASC", "DESC", "OFFSET", "NULLS", "FETCH"]
+                .iter()
+                .any(|k| w.eq_ignore_ascii_case(k)),
+            _ => false,
+        }
+    }
+
+    /// 式のキー。列参照はプレースホルダへ置き換え（解決は束縛段）、括弧だけで囲んだ列は列キーへ
+    /// 畳む。定数リテラルは `42601`、組み込み以外の呼び出し（ルーチン・連番・設定）は `0A000`。
+    fn parse_join_expr_key(&mut self) -> Result<JoinKeyTarget, SqlSurfaceError> {
+        use crate::sql::udf_call::Expr;
+        let prev = self.dml_from_set_refs.replace(Vec::new());
+        let parsed = self.parse_projection_infix(0);
+        let mut refs = std::mem::replace(&mut self.dml_from_set_refs, prev).unwrap_or_default();
+        let expr = parsed?;
+        match &expr {
+            Expr::Ident(name) if name.starts_with(crate::sql::dml_from::SET_REF_PREFIX) => {
+                if let (Some(colref), true) = (refs.pop(), refs.is_empty()) {
+                    return Ok(JoinKeyTarget::Column(colref));
+                }
+                Err(SqlSurfaceError::Internal {
+                    detail: "JOIN key column reference is inconsistent".to_string(),
+                })
+            }
+            Expr::Number(_) | Expr::String(_) | Expr::Null => Err(SqlSurfaceError::unsupported(
+                "non-integer constant in DISTINCT ON or ORDER BY",
+            )),
+            _ => {
+                if crate::sql::udf_call::first_non_builtin_call_with(&expr, true, true).is_some() {
+                    return Err(SqlSurfaceError::feature_not_supported(
+                        "SELECT DISTINCT ON over a JOIN supports only built-in functions in keys",
+                    ));
+                }
+                Ok(JoinKeyTarget::Expr { expr, refs })
+            }
+        }
+    }
+
     fn parse_join_colref_as(
         &mut self,
         role: super::colref_sink::Role,
@@ -26286,7 +26372,10 @@ fn parse_join_having(p: &mut Parser<'_>) -> Result<Vec<JoinHavingPredicate>, Sql
 
 /// `ORDER BY colref [ASC|DESC] {, ...}`（任意）。ベクトル順位付け形
 /// （距離演算子・関数呼び出し）との併用は対象外（`42601`。SQL-28）。
-fn parse_join_order_by(p: &mut Parser<'_>) -> Result<Vec<JoinOrderKey>, SqlSurfaceError> {
+fn parse_join_order_by(
+    p: &mut Parser<'_>,
+    exprs: bool,
+) -> Result<Vec<JoinOrderKey>, SqlSurfaceError> {
     if !matches!(p.peek(), Some(Token::Keyword(Keyword::Order))) {
         return Ok(Vec::new());
     }
@@ -26299,16 +26388,7 @@ fn parse_join_order_by(p: &mut Parser<'_>) -> Result<Vec<JoinOrderKey>, SqlSurfa
                 "too many JOIN ORDER BY keys",
             ));
         }
-        // SQL-56 (2)・Issue #1792: 整数リテラルだけのキーは出力列の位置（序数）。
-        let (target, ordinal) = if let Some((position, len)) = p.peek_order_ordinal() {
-            p.pos = p.pos.saturating_add(len);
-            (ColumnRef::unqualified(""), Some(position))
-        } else {
-            (
-                p.parse_join_colref_as(super::colref_sink::Role::OrderKey)?,
-                None,
-            )
-        };
+        let target = p.parse_join_key_target(exprs)?;
         if matches!(
             p.peek(),
             Some(Token::DistanceOp(_)) | Some(Token::Punct('('))
@@ -26330,7 +26410,6 @@ fn parse_join_order_by(p: &mut Parser<'_>) -> Result<Vec<JoinOrderKey>, SqlSurfa
         keys.push(JoinOrderKey {
             target,
             descending,
-            ordinal,
             nulls,
         });
         if matches!(p.peek(), Some(Token::Punct(','))) {
@@ -26379,6 +26458,8 @@ fn parse_join_syntax(
 ) -> Result<ValidatedJoin, SqlSurfaceError> {
     let mut p = Parser::new(tokens);
     p.expect_keyword(Keyword::Select)?;
+    // 式キーは非集計形だけ。`GROUP BY` を持つ文のキーは列参照・出力位置に限る。
+    let expr_keys = !has_top_level_group_by(tokens);
     let distinct_on = if super::distinct::is_distinct_on_head(tokens, 1) {
         if !allow_distinct_on {
             return Err(distinct_on_not_here(
@@ -26387,7 +26468,7 @@ fn parse_join_syntax(
         }
         p.advance();
         p.advance();
-        Some(parse_join_distinct_on_list(&mut p)?)
+        Some(parse_join_distinct_on_list(&mut p, expr_keys)?)
     } else {
         None
     };
@@ -26537,7 +26618,7 @@ fn parse_join_syntax(
             "SELECT DISTINCT ON cannot be combined with aggregates, GROUP BY, HAVING or window functions",
         ));
     }
-    let order_by = parse_join_order_by(&mut p)?;
+    let order_by = parse_join_order_by(&mut p, distinct_on.is_some() && aggregate.is_none())?;
 
     // Issue #1796・SQL-34: 非集計形も `LIMIT` 省略・`LIMIT ALL` を受理する
     // （`None` は暗黙の結果行数上限の対象。実行段が超過を `54000` にする）。
@@ -26560,10 +26641,55 @@ fn parse_join_syntax(
     })
 }
 
-/// JOIN の `DISTINCT ON (<列参照または出力位置>, ...)`（Issue #3558）。個数は [`MAX_SCALAR_ORDER_KEYS`]
-/// 以下（超過は確保前に `54000`）。空リスト・閉じ括弧欠落・末尾カンマは `42601`、列参照・位置以外の
-/// 式は `0A000`。キーの解決（別名・USING 統合列・序数の範囲）は `ORDER BY` と同じ束縛段が行う。
-fn parse_join_distinct_on_list(p: &mut Parser<'_>) -> Result<Vec<JoinOrderKey>, SqlSurfaceError> {
+/// `start` から始まる JOIN のキー 1 つ分のトークン（括弧の外の `,`・`)`・句の始まりまで）。
+fn join_key_tokens(tokens: &[Token], start: usize) -> &[Token] {
+    let rest = tokens.get(start..).unwrap_or_default();
+    let mut depth = 0usize;
+    let end = rest
+        .iter()
+        .position(|t| match t {
+            Token::Punct('(' | '[') => {
+                depth = depth.saturating_add(1);
+                false
+            }
+            Token::Punct(')' | ']') if depth > 0 => {
+                depth -= 1;
+                false
+            }
+            Token::Punct(')' | ',' | ';')
+            | Token::Keyword(Keyword::From)
+            | Token::Keyword(Keyword::Limit) => depth == 0,
+            _ => false,
+        })
+        .unwrap_or(rest.len());
+    rest.get(..end).unwrap_or_default()
+}
+
+/// 式として読まず、列参照の経路で拒否するキーか（集計・窓・距離順位付けを含む）。
+fn join_key_needs_column_path(key: &[Token]) -> bool {
+    key.iter().enumerate().any(|(i, t)| match t {
+        Token::DistanceOp(_) => true,
+        Token::Ident(name) => {
+            matches!(key.get(i.saturating_add(1)), Some(Token::Punct('(')))
+                && (is_aggregate_function_name(name)
+                    || WindowFunc::from_name(name).is_some()
+                    || crate::sql::vector_distance::distance_fn_from_name(
+                        &name.to_ascii_lowercase(),
+                    )
+                    .is_some()
+                    || name.to_ascii_uppercase().starts_with("HYBRID_"))
+        }
+        _ => false,
+    })
+}
+
+/// JOIN の `DISTINCT ON (<キー>, ...)`。個数は [`MAX_SCALAR_ORDER_KEYS`] 以下（超過は確保前に
+/// `54000`）。空リスト・閉じ括弧欠落・末尾カンマは `42601`。`exprs` が偽（`GROUP BY` 併用）なら
+/// 列参照・位置以外は `0A000`。キーの解決は `ORDER BY` と同じ束縛段が行う。
+fn parse_join_distinct_on_list(
+    p: &mut Parser<'_>,
+    exprs: bool,
+) -> Result<Vec<JoinOrderKey>, SqlSurfaceError> {
     p.expect_punct('(')?;
     let mut keys: Vec<JoinOrderKey> = Vec::new();
     loop {
@@ -26572,19 +26698,10 @@ fn parse_join_distinct_on_list(p: &mut Parser<'_>) -> Result<Vec<JoinOrderKey>, 
                 "too many DISTINCT ON expressions",
             ));
         }
-        let (target, ordinal) = if let Some((position, len)) = p.peek_order_ordinal() {
-            p.pos = p.pos.saturating_add(len);
-            (ColumnRef::unqualified(""), Some(position))
-        } else {
-            (
-                p.parse_join_colref_as(super::colref_sink::Role::OrderKey)?,
-                None,
-            )
-        };
+        let target = p.parse_join_key_target(exprs)?;
         keys.push(JoinOrderKey {
             target,
             descending: false,
-            ordinal,
             nulls: None,
         });
         match p.peek() {
