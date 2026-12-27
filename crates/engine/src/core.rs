@@ -1785,6 +1785,8 @@ pub struct EngineCore {
     /// 不整合状態を型で作れなくする。`Option<PlannerBinding>` の内側に 2 つ目の
     /// `Option` を並べる設計だと両方 `Some` の状態を許してしまうため採らない）。
     query_planner: Option<PlannerBinding>,
+    /// テナントで名前空間を分けたアドバイザリロックの表（Issue #4531。プロセス内のみで永続化しない）。
+    advisory_locks: crate::advisory_lock::AdvisoryLockManager,
     /// ファイル形 `INSERT` のチャンク化・チャンク数上限設定（TASK-120）。
     /// 差し替えは [`Self::with_incremental_config`] のみ。
     incremental_config: crate::incremental::IncrementalConfig,
@@ -3263,6 +3265,18 @@ fn set_config_of(parsed: &ParsedSql) -> Option<&crate::sql::allowlist::Validated
     }
 }
 
+/// 文がアドバイザリロックの専用形ならその `SELECT` を返す（`set_config` と同じく最上位の入口だけで使う）。
+fn advisory_lock_of(parsed: &ParsedSql) -> Option<&crate::sql::allowlist::ValidatedConstSelect> {
+    match parsed.peel_session_route() {
+        ParsedSql::Statement(crate::sql::allowlist::Statement::ConstSelect(v))
+            if crate::sql::advisory_lock_fn::form(v).is_some() =>
+        {
+            Some(v)
+        }
+        _ => None,
+    }
+}
+
 fn set_config_columns(name: String) -> Vec<crate::sql::exec::ColumnMeta> {
     vec![crate::sql::exec::ColumnMeta::Computed {
         name,
@@ -4267,6 +4281,7 @@ impl EngineCore {
             incremental_config: crate::incremental::IncrementalConfig::default(),
             ledger_mode: LedgerMode::default(),
             sync_commit: None,
+            advisory_locks: crate::advisory_lock::AdvisoryLockManager::default(),
             trigger_runtime: crate::trigger::TriggerRuntime::production(),
             require_where_for_dml: false,
             batch_limits: crate::batch_limits::BatchLimits::default(),
@@ -7289,6 +7304,36 @@ impl EngineCore {
                 in_recovery: self.storage.is_read_replica(),
             })
         })
+    }
+
+    /// アドバイザリロックの専用形を実行する。ロックの鍵のテナントは `ctx` だけから取る。戻り値の
+    /// `bool` はこの文がロックを取得したか。
+    fn execute_advisory_lock(
+        &self,
+        ctx: &PolicyContext,
+        session: &crate::sql::mode::SessionState,
+        validated: &crate::sql::allowlist::ValidatedConstSelect,
+        context: crate::sql::advisory_lock_fn::LockWaitContext,
+    ) -> Result<(crate::sql::SqlOutcome, bool), crate::sql::allowlist::SqlSurfaceError> {
+        let form = crate::sql::advisory_lock_fn::form(validated).ok_or_else(|| {
+            crate::sql::allowlist::SqlSurfaceError::Internal {
+                detail: "internal error".to_string(),
+            }
+        })?;
+        crate::sql::advisory_lock_fn::execute(
+            &self.advisory_locks,
+            session,
+            ctx.tenant_id(),
+            &form,
+            context,
+        )
+        .map(|o| (crate::sql::SqlOutcome::Query(o.result), o.acquired))
+    }
+
+    /// `tenant` でアドバイザリロックを待っているセッション数（テストの同期用。SQL からは到達しない）。
+    #[doc(hidden)]
+    pub fn advisory_lock_waiters(&self, tenant: &str) -> usize {
+        self.advisory_locks.waiter_count(tenant)
     }
 
     /// `set_config` の専用形を実行する。`apply` は呼び出し元の文脈で `SET` 文を実行する経路で、
@@ -12233,6 +12278,16 @@ impl EngineCore {
                 self.execute_parsed_in_session_inner(ctx, session, set)
             });
         }
+        // Issue #4531: アドバイザリロックの専用形。autocommit は writer を持たないので待てる。
+        if let Some(v) = advisory_lock_of(parsed) {
+            let context = crate::sql::advisory_lock_fn::LockWaitContext {
+                writer_held: false,
+                remaining: None,
+            };
+            let (outcome, _) = self.execute_advisory_lock(ctx, session, v, context)?;
+            session.apply_temp_on_commit()?;
+            return Ok(outcome);
+        }
         // SQL-53（Issue #1751）: サブクエリつき述語形 DML は文単位の暗黙トランザクションで実行する
         // （内側の評価と書き込みを同じ write txn に乗せる）。`ON COMMIT` の適用は commit 側が担う。
         // SQL-63・Issue #1876: データ変更 CTE も同じ暗黙トランザクションで実行する（全副文・台帳記録・
@@ -13737,6 +13792,8 @@ impl EngineCore {
         };
         let next = session.discard_all_reset().map_err(internal)?;
         *session = next;
+        // 写しがハンドルを共有しうるので、drop に任せず明示的に解放する。
+        session.advisory_locks().release_all();
         txn.discard_all_cursors()?;
         Ok(crate::sql::SqlOutcome::DiscardAll)
     }
@@ -13936,11 +13993,26 @@ impl EngineCore {
                     );
                 }
                 txn.check_and_register_statement(parsed_operation_id(parsed))?;
-                let result = match set_config_of(parsed) {
-                    Some(v) => self.execute_set_config(session, v, |session, set| {
+                let result = match (set_config_of(parsed), advisory_lock_of(parsed)) {
+                    (Some(v), _) => self.execute_set_config(session, v, |session, set| {
                         self.execute_in_active_txn(ctx, session, txn, set)
                     }),
-                    None => self.execute_in_active_txn(ctx, session, txn, parsed),
+                    // ロックは非トランザクション的で、READ ONLY・DDL 済みの Tx でも受理する。
+                    (None, Some(v)) => {
+                        let context = crate::sql::advisory_lock_fn::LockWaitContext {
+                            writer_held: txn.write_txn().is_some(),
+                            remaining: txn.remaining_duration(),
+                        };
+                        self.execute_advisory_lock(ctx, session, v, context)
+                            .and_then(|(outcome, acquired)| {
+                                // 待っている間の commit を後続の文が読めるようにする（D8）。
+                                if acquired {
+                                    txn.refresh_snapshot_after_advisory_lock()?;
+                                }
+                                Ok(outcome)
+                            })
+                    }
+                    (None, None) => self.execute_in_active_txn(ctx, session, txn, parsed),
                 };
                 if let Err(e) = &result {
                     // `XX000`・`40001` は復帰不可、それ以外は savepoint があれば `ROLLBACK TO` で
@@ -16514,6 +16586,12 @@ impl EngineCore {
                             crate::sql::allowlist::BufferedOrigin::GroupedWindow,
                             Statement::Aggregate(_)
                         ) | (
+                            crate::sql::allowlist::BufferedOrigin::SelectSrf,
+                            Statement::Scan(_) | Statement::Join(_)
+                        ) | (
+                            crate::sql::allowlist::BufferedOrigin::JoinWindow,
+                            Statement::Join(_)
+                        ) | (
                             crate::sql::allowlist::BufferedOrigin::MaterializedCte,
                             Statement::Scan(_)
                                 | Statement::Aggregate(_)
@@ -17058,13 +17136,16 @@ impl EngineCore {
                     }
                 }
                 let body_parsed = ParsedSql::Statement((*validated.body).clone());
-                // 本文は永続化済みで `$n` を含まないため、外側の `$n` 置換に
-                // 位置対応するダミーフラグは渡さない（本文の ENUM 検証を省略しない）。
+                // ビュー定義・CTE などの本文は利用者の `$n` を含まない（または序数が外側の文とずれる）ため、
+                // 外側の `$n` 置換に位置対応するダミーフラグは渡さない（本文の実リテラルの検証を省略しない）。
+                // `SelectSrf` だけは本文が利用者の `FROM`〜`WHERE` をそのまま持つので、下で外側のフラグを渡す。
                 // Issue #3695: write txn から読む束縛では、窓関数の内側の集計文（`GroupedWindow`）も同じ write txn で
                 // 束縛する（同じ Tx で作った表・追加した列を見る）。matview の葉（`View`）は本文を導出しない。
                 let body_writer = match validated.origin {
                     crate::sql::allowlist::BufferedOrigin::GroupedWindow
-                    | crate::sql::allowlist::BufferedOrigin::MaterializedCte => writer,
+                    | crate::sql::allowlist::BufferedOrigin::MaterializedCte
+                    | crate::sql::allowlist::BufferedOrigin::SelectSrf
+                    | crate::sql::allowlist::BufferedOrigin::JoinWindow => writer,
                     // Issue #3769: 評価後射影形ビューの本文も共有 write txn で束縛する（matview の葉は導出しない）。
                     crate::sql::allowlist::BufferedOrigin::View
                         if !matches!(validated.body.as_ref(), Statement::MaterializedView(_)) =>
@@ -17077,14 +17158,21 @@ impl EngineCore {
                     session,
                     &body_parsed,
                     skip_vector_literal_validation,
-                    &[],
+                    // 選択リストの集合返却関数（Issue #4533）: 本文の `WHERE` は利用者の文そのもので、
+                    // 等価述語の序数が外側の文と一致する。渡さないと `$n` のダミー値が型の入力検査に落ちる。
+                    match validated.origin {
+                        crate::sql::allowlist::BufferedOrigin::SelectSrf => dummy_equality_flags,
+                        _ => &[],
+                    },
                     // 本文の `LIMIT` は外側の設定値と連動させず独立した既定値で検証する
                     // （result-limits-cli.md の「内側 LIMIT は連動しない」）。具体化 CTE
                     // （Issue #1860）は実行側と同じく呼び出し段の `limits` を渡す。
                     &match validated.origin {
                         crate::sql::allowlist::BufferedOrigin::MaterializedCte
                         | crate::sql::allowlist::BufferedOrigin::GroupedWindow
-                        | crate::sql::allowlist::BufferedOrigin::FunctionScan => *limits,
+                        | crate::sql::allowlist::BufferedOrigin::FunctionScan
+                        | crate::sql::allowlist::BufferedOrigin::SelectSrf
+                        | crate::sql::allowlist::BufferedOrigin::JoinWindow => *limits,
                         crate::sql::allowlist::BufferedOrigin::View => {
                             crate::result_limits::ResultLimits::default()
                         }
@@ -17120,6 +17208,11 @@ impl EngineCore {
                 if let Some(form) = crate::sql::session_settings::set_config_form(validated) {
                     crate::sql::session_settings::check_set_config(&form)?;
                     return Ok(Some(set_config_columns(form.column)));
+                }
+                // アドバイザリロックは型と引数の検査だけを行い、ロックに触れない。
+                if let Some(form) = crate::sql::advisory_lock_fn::form(validated) {
+                    form.key(session)?;
+                    return Ok(Some(form.columns()));
                 }
                 let _session_info = self.enter_session_info_scope(session, validated, None);
                 // OID 別名型も型だけ公告する（可視集合は読まない。Issue #4386）。
@@ -18349,7 +18442,9 @@ impl EngineCore {
                 let body_limits = match validated.origin {
                     crate::sql::allowlist::BufferedOrigin::MaterializedCte
                     | crate::sql::allowlist::BufferedOrigin::GroupedWindow
-                    | crate::sql::allowlist::BufferedOrigin::FunctionScan => limits,
+                    | crate::sql::allowlist::BufferedOrigin::FunctionScan
+                    | crate::sql::allowlist::BufferedOrigin::SelectSrf
+                    | crate::sql::allowlist::BufferedOrigin::JoinWindow => limits,
                     crate::sql::allowlist::BufferedOrigin::View => {
                         crate::result_limits::ResultLimits::default()
                     }
@@ -18499,6 +18594,19 @@ impl EngineCore {
         // `plan_outer` で束縛する）。
         let plan =
             crate::sql::view_buffered::plan_outer(&result.columns, validated, session.udfs())?;
+        // 選択リストの集合返却関数は、外側の処理（並べ替え・切り出し）の前に展開する。
+        let result = match &validated.outer {
+            crate::sql::allowlist::BufferedOuter::Rows(r) => match &r.expand {
+                Some(spec) => crate::sql::array_expand::expand_rows(
+                    result,
+                    spec,
+                    limits.max_result_rows(),
+                    crate::arena::MAX_ARENA_TOTAL_BYTES,
+                )?,
+                None => result,
+            },
+            crate::sql::allowlist::BufferedOuter::Aggregate(_) => result,
+        };
         let processed =
             crate::sql::view_buffered::apply_outer(result, &plan, self.group_by_limits)?;
         // Issue #1796・SQL-34: 外側の `LIMIT` 省略・`LIMIT ALL` は後処理後の

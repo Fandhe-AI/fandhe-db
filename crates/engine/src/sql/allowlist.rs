@@ -36,6 +36,8 @@ use crate::sql::using_operation_id::OperationId;
 use crate::sql::where_negation::{expr_node_count, negate_conjunction};
 
 mod grouped_window;
+mod join_window;
+mod select_srf;
 // 要素つき `CREATE SCHEMA` の要素分割・構文検証（TABLE-27・Issue #3286）。
 mod schema_elements;
 pub(crate) use schema_elements::{
@@ -1152,6 +1154,11 @@ pub enum SqlSurfaceError {
     /// 取得（[`crate::storage::Storage::begin_write_txn`]）がロック待ちの上限を
     /// 超過した（`55P03`）。
     LockNotAvailable,
+    /// アドバイザリロックを取得できなかった（`55P03`。待ち上限の超過、または単一 writer を保持する
+    /// トランザクション内の競合）。型の段階でキー・テナント・保持者を持たせない。
+    AdvisoryLockNotAvailable,
+    /// アドバイザリロックの待ちが循環になる（`40P01`）。型の段階でキー・テナント・保持者を持たせない。
+    DeadlockDetected,
     /// 直列化の失敗（`40001`。ERR-7・SQL-38・TASK-333・Issue #2398）。
     /// 型の段階で表名・テナント・件数を持たせない（非漏えいの保証。#2407）。
     SerializationFailure,
@@ -2188,6 +2195,8 @@ impl ClassifiedError for SqlSurfaceError {
             SqlSurfaceError::NoActiveSqlTransaction => ErrorClass::NoActiveSqlTransaction,
             SqlSurfaceError::InFailedSqlTransaction => ErrorClass::InFailedSqlTransaction,
             SqlSurfaceError::LockNotAvailable => ErrorClass::LockNotAvailable,
+            SqlSurfaceError::AdvisoryLockNotAvailable => ErrorClass::LockNotAvailable,
+            SqlSurfaceError::DeadlockDetected => ErrorClass::DeadlockDetected,
             SqlSurfaceError::SerializationFailure => ErrorClass::SerializationFailure,
             SqlSurfaceError::ReadOnlySqlTransaction => ErrorClass::ReadOnlySqlTransaction,
             SqlSurfaceError::MaterializedViewNotPopulated
@@ -2441,6 +2450,10 @@ impl std::fmt::Display for SqlSurfaceError {
             SqlSurfaceError::LockNotAvailable => {
                 write!(f, "write lock not available: timed out waiting for writer")
             }
+            SqlSurfaceError::AdvisoryLockNotAvailable => {
+                write!(f, "advisory lock not available")
+            }
+            SqlSurfaceError::DeadlockDetected => write!(f, "deadlock detected"),
             SqlSurfaceError::MaterializedViewNotPopulated => {
                 write!(f, "materialized view has not been populated")
             }
@@ -4019,6 +4032,12 @@ pub(crate) enum BufferedOrigin {
     /// FROM 句の集合返却関数の呼び出し（Issue #2220）。本文は呼び出し段の `ResultLimits`
     /// （`--max-result-rows`）で実行する（行数の超過は黙って切り詰めず `54000`）。
     FunctionScan,
+    /// 選択リストの集合返却関数（`select_srf`）。本文は素の `SELECT`／JOIN で、呼び出し段の
+    /// `ResultLimits` で実行する（展開前後とも上限の超過は `54000`）。
+    SelectSrf,
+    /// JOIN の選択リストの順位付け窓関数（`join_window`）。本文は JOIN で、呼び出し段の
+    /// `ResultLimits` で実行する。出力列名の復元は `sql::view_buffered::plan_outer`。
+    JoinWindow,
 }
 
 /// 評価後射影形ビューへの外側クエリの形（Issue #1411）。どちらも本文の評価済みセルに
@@ -4065,6 +4084,8 @@ pub(crate) struct BufferedRows {
     /// `SELECT DISTINCT ON` のグループ前置長（実効ソートキー `order_keys` の先頭 k 個が等しい行は
     /// 並べ替え後の先頭だけを残す。重複排除は `OFFSET`／`LIMIT` より前）。
     pub(crate) distinct_on: Option<usize>,
+    /// 選択リストの集合返却関数の展開。`Some` のとき、本文の結果行を外側の処理の前に展開する。
+    pub(crate) expand: Option<Box<crate::sql::array_expand::SrfExpand>>,
 }
 
 impl BufferedOuter {
@@ -4403,17 +4424,17 @@ pub(crate) struct JoinLateral {
     /// 外側参照を含む連言（基底の行に外側タプルごとにかける相関述語）。`unnest` が `Some` のときは空。
     pub(crate) correlated: Vec<WherePredicate>,
     /// 集合を返す組み込み関数 `unnest(<左側の配列列>)` の relation（Issue #3360。L18〜L22）。`Some` のとき
-    /// `outer_refs` は引数の列 1 つだけで、基底の行・後処理の層は持たず、外側タプルの配列セルから要素行を作る。
+    /// `outer_refs` は引数の列（引数の順。1 個以上）だけで、基底の行・後処理の層は持たず、外側タプルの配列セルから要素行を作る。
     pub(crate) unnest: Option<LateralUnnest>,
 }
 
-/// `LATERAL unnest(<左側の配列列>) [WITH ORDINALITY]` の実行情報（Issue #3360。設計記録 L18〜L22）。
+/// `[LATERAL] unnest(<左側の配列列>[, ...]) [WITH ORDINALITY]` の実行情報（Issue #3360・#4533。設計記録 L18〜L22）。
 /// 要素型は実行時に左側 relation のスキーマから決める（Describe と Execute が同じ導出を通す）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LateralUnnest {
     /// `WITH ORDINALITY` が付いたか（末尾へ 1 始まりの `bigint` 列を足す）。
     pub(crate) ordinality: bool,
-    /// 出力列名（列数は 1 または 2。別名・列名リスト・既定名を抽出段で確定済み）。
+    /// 出力列名（列数は引数の数に序数列を足した数。別名・列名リスト・既定名を抽出段で確定済み）。
     pub(crate) column_names: Vec<String>,
 }
 
@@ -20197,6 +20218,7 @@ pub(crate) fn classify_view_body_opts(
             lookup,
             crate::nesting_limits::NestingLimits::default(),
             false,
+            false,
         ) {
             Ok(stmt) => stmt.filter(is_lateral_view_join),
             // 構造検証では列を引けず左側の列を解決できない。実カタログでの再検証へ保留する。
@@ -20619,6 +20641,7 @@ pub(crate) fn buffered_layer_statement(
             limit_implicit: false,
             offset: 0,
             distinct_on: None,
+            expand: None,
         })),
         column_aliases: Vec::new(),
         origin: BufferedOrigin::View,
@@ -20648,6 +20671,7 @@ pub(crate) fn buffered_alias_layer(
             limit_implicit: false,
             offset: 0,
             distinct_on: None,
+            expand: None,
         })),
         column_aliases,
         origin: BufferedOrigin::View,
@@ -30718,6 +30742,7 @@ fn buffered_scan_outer_with(
         limit_implicit: shape.limit.is_none(),
         offset: shape.offset,
         distinct_on: shape.distinct_on,
+        expand: None,
     })))
 }
 
@@ -31693,6 +31718,7 @@ fn derived_cte_layer(ctes: &[super::cte::CteDef], idx: usize) -> Option<(usize, 
                 .is_some_and(|t| t.limit.is_none()),
             offset,
             distinct_on: ctes.get(idx)?.tail.as_ref().and_then(|t| t.distinct_on),
+            expand: None,
         },
     ))
 }
@@ -33364,7 +33390,17 @@ fn validate_sql_tokens_impl(
     // 他の入口は従来どおり下流の既存パーサーが `42601` にする。検出器の多くが括弧深さを追わないため、
     // 内側の `GROUP BY`／`OVER` による誤振り分けを避けるよう、他の判定より前に置く。
     if cte_evaluation == CteEvaluation::AllowMaterialize {
-        if let Some(stmt) = super::derived_table::gate(tokens, lookup, limits, allow_distinct_on)? {
+        if let Some(stmt) =
+            super::derived_table::gate(tokens, lookup, limits, allow_distinct_on, true)?
+        {
+            return Ok(stmt);
+        }
+        // 選択リストの `unnest`・`generate_subscripts`（`select_srf`）。
+        if let Some(stmt) = select_srf::try_build(tokens, lookup, limits)? {
+            return Ok(stmt);
+        }
+        // JOIN の選択リストの順位付け窓関数（`join_window`）。
+        if let Some(stmt) = join_window::try_build(tokens, lookup, limits)? {
             return Ok(stmt);
         }
         // Issue #2220: FROM が集合返却関数の呼び出し 1 件の `SELECT`（`sql::function_scan`）。
@@ -33572,7 +33608,7 @@ fn validate_sql_tokens_impl(
             if cte_evaluation == CteEvaluation::AllowMaterialize
                 && matches!(rest.first(), Some(Token::Keyword(Keyword::Select)))
             {
-                if let Some(stmt) = super::derived_table::gate(rest, lookup, limits, false)? {
+                if let Some(stmt) = super::derived_table::gate(rest, lookup, limits, false, true)? {
                     return explain_cte_target(stmt, CteExplainSource::DerivedTable);
                 }
             }

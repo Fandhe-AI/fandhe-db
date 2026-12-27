@@ -560,6 +560,17 @@ fn qualify_bare(
     Some(out)
 }
 
+/// `tokens` が裸または修飾つきの列参照 1 個か。
+pub(crate) fn is_column_ref(tokens: &[Token]) -> bool {
+    match tokens {
+        [Token::QualifiedIdent { .. }] => true,
+        [Token::Ident(n)] => {
+            !is_syntax_word(n) && !is_literal_word(n) && !is_value_function_keyword(n)
+        }
+        _ => false,
+    }
+}
+
 /// 非修飾の `unnest` 引数 `arg`（裸の列 1 個）の修飾形。修飾済み・決められない場合は `None`。
 pub(crate) fn qualify_unnest_arg(
     arg: &[Token],
@@ -583,9 +594,10 @@ pub(crate) fn qualify_unnest_arg(
     }])
 }
 
-/// `LATERAL unnest(<引数>)` の引数トークン列 `arg` を左側 relation の列 1 つへ束縛する（Issue #3360。設計記録
-/// L19）。受理するのは左側 relation の列の裸の参照 1 個（修飾あり、または左側にだけある非修飾名）だけで、
-/// 式・定数・複数引数は固定文言の `0A000`、引数なしは `42883`（PostgreSQL 17.12 と照合済み）。
+/// `unnest` の引数 1 つ分のトークン列 `arg` を左側 relation の列 1 つへ束縛する（Issue #3360。設計記録
+/// L19。複数引数は呼び出し側が引数ごとに呼ぶ）。受理するのは左側 relation の列の裸の参照 1 個（修飾あり、
+/// または左側にだけある非修飾名）だけで、式・定数は固定文言の `0A000`、引数なしは `42883`
+/// （PostgreSQL 17.12 と照合済み）。
 /// 修飾子が左側に無いのは `42P01`、列が無いのは `42703`、複数の左側 relation に同名があるのは `42702`
 /// （本文の束縛 [`bind_lateral_body`] と同じ規則）。`reject_left_ref` は RIGHT／FULL で、左側 relation を
 /// 参照した時点で `42P10`。外側の値は SQL 文字列・トークン列へ連結せず、列の位置（[`LateralOuterRef`]）だけを返す。
@@ -668,7 +680,7 @@ where
             }
         }
         _ => Err(SqlSurfaceError::feature_not_supported(
-            "unnest in a LATERAL item supports only a column of a preceding relation as its single argument",
+            "unnest in FROM supports only columns of a preceding relation as its arguments",
         )),
     }
 }

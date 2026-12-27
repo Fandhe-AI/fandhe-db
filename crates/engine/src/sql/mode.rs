@@ -290,6 +290,9 @@ pub struct SessionState {
     /// 取り出して再解決の代わりに適用する（照合と開始の間に先行 path へ同名の表が作られても宛先が変わらない）。
     /// 実行ごとに必ず取り除かれ、トリガ用の写しへは引き継がない。
     copy_target_pin: Option<Box<CopyTargetPin>>,
+    /// アドバイザリロックの所有者。写し（`BEGIN`・`SAVEPOINT` の巻き戻し用など）は同じハンドルを共有する
+    /// ため `ROLLBACK` で解放されず、最後の写しの drop で全解放する。
+    advisory_locks: std::sync::Arc<crate::advisory_lock::SessionLocks>,
     /// `COPY` の呼び出し側（wire 層）がバイナリ形式で出力できる列型の判定（Issue #4587）。
     /// 採番つきの `COPY TO` が、値を払い出す前に非対応型を拒否するために使う。
     copy_binary_support: Option<CopyBinarySupport>,
@@ -349,6 +352,7 @@ impl SessionState {
             default_access_mode,
             default_isolation_level,
             copy_target_pin: _,
+            advisory_locks: _,
             copy_binary_support: _,
         } = self;
         SessionState {
@@ -383,6 +387,7 @@ impl SessionState {
             default_access_mode: *default_access_mode,
             default_isolation_level: *default_isolation_level,
             copy_target_pin: None,
+            advisory_locks: std::sync::Arc::default(),
             copy_binary_support: None,
         }
     }
@@ -423,6 +428,7 @@ impl SessionState {
             default_access_mode,
             default_isolation_level,
             copy_target_pin: _,
+            advisory_locks: _,
             copy_binary_support: _,
         } = base;
         self.search_mode = *search_mode;
@@ -481,6 +487,7 @@ impl SessionState {
             default_access_mode,
             default_isolation_level,
             copy_target_pin: _,
+            advisory_locks: _,
             copy_binary_support: _,
         } = self;
         *search_mode = None;
@@ -537,6 +544,7 @@ impl SessionState {
             default_access_mode,
             default_isolation_level,
             copy_target_pin: _,
+            advisory_locks,
             copy_binary_support: _,
         } = self;
         let mut udfs = udfs.clone();
@@ -574,6 +582,8 @@ impl SessionState {
             default_access_mode: *default_access_mode,
             default_isolation_level: *default_isolation_level,
             copy_target_pin: None,
+            // 解放は差し替えが確定してから呼び出し元が行う。
+            advisory_locks: std::sync::Arc::clone(advisory_locks),
             copy_binary_support: None,
         };
         next.reset_all_settings()?;
@@ -981,6 +991,11 @@ impl SessionState {
     /// 検証し直すかどうかの判定に使う。一時表を持たないセッションの挙動は従来と同一。
     pub fn has_temp_tables(&self) -> bool {
         !self.temp_tables.is_empty()
+    }
+
+    /// アドバイザリロックの所有者ハンドル。
+    pub(crate) fn advisory_locks(&self) -> &crate::advisory_lock::SessionLocks {
+        &self.advisory_locks
     }
 
     /// `currval` 用の状態の共有ハンドル（INSERT 実行区間の `SequenceScope` が受け取る。
@@ -1597,6 +1612,7 @@ mod tests {
             default_access_mode,
             default_isolation_level,
             copy_target_pin: _,
+            advisory_locks: _,
             copy_binary_support: _,
         } = &s;
         macro_rules! restored {

@@ -126,6 +126,18 @@ const FUNCTIONS: &[&str] = &[
     "current_setting",
     "set_config",
     "pg_is_in_recovery",
+    // アドバイザリロック
+    "pg_advisory_lock",
+    "pg_try_advisory_lock",
+    "pg_advisory_unlock",
+    "pg_advisory_unlock_all",
+    "pg_advisory_lock_shared",
+    "pg_try_advisory_lock_shared",
+    "pg_advisory_unlock_shared",
+    "pg_advisory_xact_lock",
+    "pg_advisory_xact_lock_shared",
+    "pg_try_advisory_xact_lock",
+    "pg_try_advisory_xact_lock_shared",
     "nextval",
     "currval",
     "setval",
@@ -596,6 +608,13 @@ mod tests {
                 crate::sql::udf_call::is_reserved_function_name(name),
                 "{name}"
             );
+        }
+    }
+
+    #[test]
+    fn every_advisory_lock_function_is_listed() {
+        for name in crate::sql::advisory_lock_fn::FUNCTION_NAMES {
+            assert!(FUNCTIONS.contains(&name), "{name}");
         }
     }
 

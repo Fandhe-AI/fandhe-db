@@ -307,7 +307,8 @@ fn is_known_non_immutable_name(lower: &str) -> bool {
             | "version"
             | "set_config"
             | "pg_is_in_recovery"
-    ) || is_current_time_function_name(lower)
+    ) || crate::sql::advisory_lock_fn::is_function_name(lower)
+        || is_current_time_function_name(lower)
         || crate::sql::udf_call::ValueFunctionKind::from_keyword(lower).is_some()
 }
 

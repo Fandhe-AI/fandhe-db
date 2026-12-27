@@ -85,7 +85,8 @@ fn is_session_variable_statement(stmt: &Statement) -> bool {
             | Statement::ResetAll
             | Statement::DeallocateAll
     ) || matches!(stmt, Statement::ConstSelect(v)
-        if crate::sql::session_settings::set_config_form(v).is_some())
+        if crate::sql::session_settings::set_config_form(v).is_some()
+            || crate::sql::advisory_lock_fn::form(v).is_some())
 }
 
 fn after_guarded_ddl_unsupported() -> SqlSurfaceError {
@@ -1612,6 +1613,10 @@ fn post_ddl_top_level_read_allowed(session: &SessionState, stmt: &Statement) -> 
         // Issue #3776: 具体化経路・再帰 CTE。`INSERT ... SELECT` の内側には開かない（本関数は最上位専用）。
         Statement::BufferedView(v) => {
             post_ddl_materialized_cte_allowed(v)
+                || (matches!(
+                    v.origin,
+                    BufferedOrigin::SelectSrf | BufferedOrigin::JoinWindow
+                ) && post_ddl_read_allowed(session, v.body.as_ref()))
                 || (matches!(v.origin, BufferedOrigin::View)
                     && post_ddl_view_body_allowed(session, v.body.as_ref()))
         }

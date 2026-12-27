@@ -12,6 +12,7 @@ mod legacy_table;
 
 mod wire2030_hnsw_ef_search_setting;
 mod wire2033_hnsw_iterative_scan_setting;
+mod wire_advisory_lock;
 mod wire_aggregate;
 mod wire_array_column;
 mod wire_array_multidim_output;
@@ -124,6 +125,7 @@ mod wire_sql79_merge_parse;
 mod wire_sql79_merge_pg17_parity;
 mod wire_sql79_merge_returning;
 mod wire_sql79_merge_rules;
+mod wire_srf_call_forms;
 mod wire_statement_timeout_setting;
 mod wire_trigger_copy;
 mod wire_trigger_ddl;

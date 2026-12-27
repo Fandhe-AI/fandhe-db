@@ -64,6 +64,7 @@
 //! 起動時 CLI フラグ `--max-dml-affected-rows` で明示指定した場合のみ有効）。実行結線（候補行の確定・
 //! 一括適用・原子性）は `sql/exec.rs` の `execute_predicate_update`／`execute_predicate_delete` が担う。
 
+pub(crate) mod advisory_lock_fn;
 pub mod aggregate;
 #[cfg(test)]
 mod aggregate_embedding_decode_tests;
@@ -72,6 +73,7 @@ pub mod allowlist;
 pub(crate) mod alter_using;
 pub(crate) mod arena_cache;
 pub(crate) mod array_agg;
+pub(crate) mod array_expand;
 mod array_expr;
 pub(crate) mod array_fn;
 mod array_ops;
