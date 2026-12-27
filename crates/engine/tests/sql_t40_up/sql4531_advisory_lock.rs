@@ -582,7 +582,7 @@ fn repeatable_read_and_serializable_keep_the_snapshot() {
 
 /// 表を読んだ後の Tx はスナップショットを開き直さない（PostgreSQL 17 の READ COMMITTED との差）。
 ///
-/// tracked: #4531
+/// intentional: docs/design/advisory-lock.md
 #[test]
 fn a_transaction_that_already_read_keeps_its_snapshot() {
     let (core, _g) = new_core("sql4531-read-first");
