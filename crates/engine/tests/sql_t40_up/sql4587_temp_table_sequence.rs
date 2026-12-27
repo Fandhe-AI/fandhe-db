@@ -795,7 +795,7 @@ fn projection_parameter_is_rejected_before_binding() {
 /// Issue #4586: `DISTINCT ON` は、表の走査では採番と併用できず、FROM なしと定数枝ではキーの採番を
 /// 持てない。拒否は採番の前で、定数の `NULL` で呼ばれない採番の形でも同じ。一時表でも永続表でも
 /// 同じで、PostgreSQL 17.11 は受理する（`0A000` は本実装の差）。
-// tracked: #4586
+// tracked: #4586, #4587
 // intentional: docs/design/select-distinct-on.md
 #[test]
 fn distinct_on_with_sequences_rejects_before_consuming() {
