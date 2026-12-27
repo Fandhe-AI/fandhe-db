@@ -10,7 +10,7 @@
 ### Changed
 
 - 選択リストの `unnest`・`generate_subscripts`、`FROM` の `LATERAL` を付けない `unnest` と複数引数の `unnest`、JOIN の選択リストの順位付け窓関数を受理した（Issue #4533・SQL-62・SQL-64 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P10 の実装（#4533）」）。
-  BREAKING CHANGE: 公開 enum `sql::allowlist::BufferedOrigin` に variant `SelectSrf`・`JoinWindow`、公開 struct `sql::allowlist::BufferedRows` にフィールド `expand` を追加した。同じ名前のユーザー定義関数があるセッションでは、選択リストで列を引数にした `unnest`・`generate_subscripts` は `0A000` になる。JOIN の名前付きウィンドウは、`WINDOW` の定義に修飾した列を書ける。
+  BREAKING CHANGE: 同じ名前のユーザー定義関数があるセッションでは、選択リストで列を引数にした `unnest`・`generate_subscripts` は `0A000` になる。JOIN の名前付きウィンドウは、`WINDOW` の定義に修飾した列を書ける。
 - `current_schema()`・`current_schemas()` を書き込み文の式（`UPDATE`・`DELETE`・`RETURNING`・`ON CONFLICT DO UPDATE`・結合 DML・`MERGE`・データ変更 CTE の副文）と行ロック句つき `SELECT` で受理した（Issue #4530・TABLE-27 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P6 の実装（#4530）」）。公開 API の変更はない。
 - `setval` の式に 2^53 を超える整数を渡す形が内部エラーにならず、値か定義済みの SQLSTATE を返すようにした。`abs` などの整数の式の `oid`・`reg*` への変換も内部エラーにしない（Issue #4599・SQL-80・TABLE-24 ポインタ。範囲と PG17 との差は [sequence-namespace-and-ledger.md](docs/design/sequence-namespace-and-ledger.md)「Issue #4599 実装記録」）。公開 API の変更はない。
   BREAKING CHANGE: `setval` の引数で `9223372036854775808` を被演算子にする整数演算は、字面の `0 - 9223372036854775808` を除き `22003`。型が合わない `setval` の引数は、評価時のエラーより先に `42883`。`INSERT`・`DEFAULT` で、評価されない引数に 2^53 超を含む整数の式は、整数除算になる。
