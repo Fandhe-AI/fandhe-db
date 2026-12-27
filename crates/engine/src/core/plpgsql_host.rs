@@ -50,6 +50,7 @@ use crate::sql::cast::CastType;
 use crate::sql::exec::{Cell, ColumnMeta, QueryResult};
 use crate::sql::lexer::{self, Keyword, Token};
 use crate::sql::mode::SessionState;
+use crate::sql::routine_fold::RoutineBodyScope;
 use crate::sql::transaction::{SessionTransaction, TransactionStatus, TxnReadSource};
 use crate::sql::udf_call::{RoutineDefinition, RoutineReturn};
 use crate::sql::SqlOutcome as CoreOutcome;
@@ -236,6 +237,8 @@ fn bare_literal(expr: &SqlExpr) -> Option<PlScalar> {
 pub(super) struct CorePlHost<'a, 'e> {
     /// 本体の実行中は OID 別名型の入出力を使えない（D2）。ホストの生存期間で無効にする。
     _reg_block: RegBlock,
+    /// 本体の実行中の印（変数の `NULL` を定数の畳み込みから外す）。
+    _body_scope: RoutineBodyScope,
     pub(super) core: &'e EngineCore,
     pub(super) ctx: &'a PolicyContext,
     pub(super) session: &'a mut SessionState,
@@ -1551,6 +1554,7 @@ impl EngineCore {
         let mut budget = ExecBudget::new(self.plpgsql_limits, self.result_limits.max_result_rows());
         let mut host = CorePlHost {
             _reg_block: RegBlock::enter(),
+            _body_scope: RoutineBodyScope::enter(),
             core: self,
             ctx,
             session,
@@ -1590,6 +1594,7 @@ impl EngineCore {
         let mut budget = ExecBudget::new(self.plpgsql_limits, self.result_limits.max_result_rows());
         let mut host = CorePlHost {
             _reg_block: RegBlock::enter(),
+            _body_scope: RoutineBodyScope::enter(),
             core: self,
             ctx,
             session,
@@ -1657,6 +1662,7 @@ impl EngineCore {
         let mut budget = ExecBudget::new(self.plpgsql_limits, self.result_limits.max_result_rows());
         let mut host = CorePlHost {
             _reg_block: RegBlock::enter(),
+            _body_scope: RoutineBodyScope::enter(),
             core: self,
             ctx,
             session,
@@ -1707,6 +1713,7 @@ impl EngineCore {
         let mut budget = ExecBudget::new(self.plpgsql_limits, self.result_limits.max_result_rows());
         let mut host = CorePlHost {
             _reg_block: RegBlock::enter(),
+            _body_scope: RoutineBodyScope::enter(),
             core: self,
             ctx,
             session,
@@ -1739,6 +1746,7 @@ impl EngineCore {
         let _firing_clock_scope = self.trigger_firing_clock_scope()?;
         let mut host = CorePlHost {
             _reg_block: RegBlock::enter(),
+            _body_scope: RoutineBodyScope::enter(),
             core: self,
             ctx,
             session,

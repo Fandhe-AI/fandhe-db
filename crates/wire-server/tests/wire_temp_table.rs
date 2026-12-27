@@ -854,3 +854,89 @@ fn abnormal_disconnect_mid_transaction_discards_temp_table() {
     // `table44_temp_table_isolation::temp_tables_never_reach_the_persistent_catalog_or_file` と
     // `scripts/crash_test_temp_table.sh` が担う。
 }
+
+// ---------------------------------------------------------------------------------------------
+// 一時表の走査での採番（Issue #4587。SQL-40・TABLE-44 のポインタ）
+// ---------------------------------------------------------------------------------------------
+
+/// RowDescription の本体から各列の型 OID を読む。
+fn type_oids(body: &[u8]) -> Vec<u32> {
+    let n = u16::from_be_bytes([body[0], body[1]]) as usize;
+    let mut pos = 2usize;
+    let mut oids = Vec::new();
+    for _ in 0..n {
+        pos += body[pos..].iter().position(|&b| b == 0).expect("name") + 1 + 6;
+        oids.push(u32::from_be_bytes(
+            body[pos..pos + 4].try_into().expect("oid"),
+        ));
+        pos += 12;
+    }
+    oids
+}
+
+/// 一時表の走査の採番は、簡易・拡張クエリ（Parse／Describe／Bind／Execute）で値と列の型 OID がそろう。
+#[test]
+fn temp_table_scan_consumes_sequence_values_over_wire() {
+    let (core, _guard) = new_core_with_perm();
+    let mut admin = engine::sql::mode::SessionState::default();
+    admin.allow_ddl();
+    let ctx = engine::policy::PolicyContext::new("tenant-a").expect("tenant");
+    core.execute_sql_in_session(&ctx, &mut admin, "CREATE SEQUENCE sq START 1")
+        .expect("create sequence");
+    let users_path = write_user_store_file(&[("alice", "tenant-a", "correct-horse")]);
+    let addr = spawn_server_with_engine(&users_path, core);
+    let mut s = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
+
+    simple_ok(
+        &mut s,
+        "CREATE TEMP TABLE t (id BIGINT PRIMARY KEY, a TEXT)",
+    );
+    simple_ok(&mut s, "INSERT INTO t (id, a) VALUES (1, 'x'), (2, 'y')");
+
+    send_simple_query(&mut s, "SELECT nextval('sq'), a FROM t ORDER BY id");
+    let (kind, body) = read_message(&mut s);
+    assert_eq!(kind, b'T', "expected RowDescription");
+    assert_eq!(type_oids(&body)[0], 20);
+    for want in [["1", "x"], ["2", "y"]] {
+        let (kind, body) = read_message(&mut s);
+        assert_eq!(kind, b'D');
+        assert_eq!(parse_data_row(&body), cells(&want));
+    }
+    assert_eq!(read_command_complete(&mut s), "SELECT 2");
+    read_ready_for_query(&mut s);
+
+    // 名前を `$1` で渡す。Describe(S)・Describe(P) は値を消費しない。
+    let sql = "SELECT nextval($1), a FROM t ORDER BY id";
+    send_length_prefixed_message(&mut s, b'P', &parse_body("n", sql, 0));
+    send_length_prefixed_message(&mut s, b'D', b"Sn\0");
+    send_length_prefixed_message(&mut s, b'B', &bind_with_params("p", "n", &["sq"]));
+    send_length_prefixed_message(&mut s, b'D', b"Pp\0");
+    send_length_prefixed_message(&mut s, b'E', &execute_body("p", 0));
+    send_sync(&mut s);
+    let mut described = Vec::new();
+    let mut rows = Vec::new();
+    loop {
+        let (kind, body) = read_message(&mut s);
+        match kind {
+            b'T' => described.push(type_oids(&body)),
+            b'D' => rows.push(parse_data_row(&body)),
+            b'E' => panic!("error: {}", String::from_utf8_lossy(&body)),
+            b'Z' => break,
+            _ => {}
+        }
+    }
+    assert_eq!(described.len(), 2);
+    assert_eq!(described[0], described[1]);
+    assert_eq!(described[0][0], 20);
+    assert_eq!(rows, vec![cells(&["3", "x"]), cells(&["4", "y"])]);
+
+    // `COPY TO` は閉じたまま。値を消費しない。
+    send_simple_query(&mut s, "COPY (SELECT nextval('sq') FROM t) TO STDOUT");
+    let (kind, _) = read_message(&mut s);
+    assert_eq!(kind, b'E', "COPY TO with nextval must be rejected");
+    read_ready_for_query(&mut s);
+    assert_eq!(
+        simple_rows(&mut s, "SELECT nextval('sq')").1,
+        vec![cells(&["5"])]
+    );
+}

@@ -4730,7 +4730,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 実装: `sql::sequence_scan`（参照する列の隠し列・採番後の並べ替え・`WITH TIES`）、`sql::routine_fold`（到達した枝だけの採番）、`sql::const_select`（`WHERE`）、`sql::sequence_fn`・`allowlist`・`plpgsql::subst`（`setval` の引数）、`core/{routine_call,row_lock_exec,plpgsql_host}.rs`。
 - **挙動の変更**: `0A000` だった形が結果を返し、採番する。単純形 `CASE` の `WHEN NULL` は一致しない分岐として扱う。
 - テスト: `sql_t40_up/sql4587_select_sequence_forms.rs`・`sql3763_body_sequence.rs`・`table24_sequence_setval.rs`・`wire_sql/wire_sequence_{nextval,setval}.rs`。
-- 対象外: 一時表の走査を含む残る形は `tracked: #4587`。
+- 2 本目: 一時表の単一表走査の採番を受理し（`core/{routine_call,temp_route,txn_ddl}.rs`）、定数の `NULL` により PostgreSQL が呼ばない採番を除く（`sql::{routine_fold,sequence_scan,const_select}`）。テストは `sql_t40_up/sql4587_temp_table_sequence.rs`・`wire_temp_table.rs`。PG17 照合は `scripts/pg17_compare/select_sequence/`。
+- **挙動の変更（2 本目）**: 一時表の採番が `0A000` から結果を返す。定数の `NULL` との演算は値を消費しない。
+- 対象外: 残る形は `tracked: #4587`。
 
 ## Issue #4530: 表を読む SELECT の `current_schema()`・`current_schemas()`（TABLE-27 ポインタ。親 #3562）
 
@@ -4739,7 +4741,8 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - **挙動の変更**: 表を読む `SELECT` で受理する。受理しない文脈の文言を変え、ビュー本文の 2 関数は `0A000` にする。`current_schemas` の引数の列参照（`t`・`f`・引用付きの `"true"` 等）は定数として読まず `0A000` にする。`USING PLAN` は 2 関数を含む文だけが `search_path` を照会する。
 - 変更（上記以外）: `sql/lexer.rs`（`current_schemas` の引数の引用の印）。
 - テスト: `sql_t40_up/sql4530_schema_fn_from.rs`・`wire_sql/wire_schema_fn_from.rs`。PG17 照合: `scripts/pg17_compare/schema_fn_from/`。
-- 対象外: 書き込み文・CTAS・`EXPLAIN`・`COPY` での使用、JOIN の選択リストの式・`ALL`、裸の `current_schema`、列・式・`$n` の引数ほか（一覧は下の記録先。#4530）。
+- 追加分: `EXPLAIN`・`COPY ... TO`・`DECLARE`・`INSERT ... SELECT`・CTAS・採番項目の内側と、値が左の JOIN の条件。変更は `core/{schema_fn_scope,ctas_exec,insert_select_exec,insert_explain_exec,explain_verbose_exec,temp_route,routine_call,txn_ctas,txn_ddl}.rs`・`core.rs`・`sql/allowlist.rs`。SCHEMA の DDL を積んだ Tx の CTAS は、内側が 2 関数を含めば FROM の有無によらず閉じる。
+- 対象外: `INSERT ... VALUES`・`UPDATE`・`DELETE`・`RETURNING`・定義の文脈、CTE の本体・派生表の中、JOIN の選択リストの式・`ALL`、裸の `current_schema`、列・式・`$n` の引数ほか（一覧は下の記録先。#4530）。
 - 記録先: `system-catalog-tenant-boundary.md`「P6 の実装（#4530）」。
 
 ## Issue #4598: 評価済みの行の集計が XX000 になる不具合（SQL-62・RLS-10 ポインタ）

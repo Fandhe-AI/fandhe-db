@@ -547,23 +547,24 @@ fn guarded_ddl_transaction_accepts_sequence_scan() {
     assert_eq!(next(&core, &mut s, "sq"), 4);
 }
 
-/// 一時表に対する採番付き走査は Describe と Execute が同じ SQLSTATE で拒否する（残る拒否。受け皿 #4587）。
-// tracked: #4587
+/// 一時表に対する採番付き走査は、Describe（値を消費しない）と Execute の列が一致する。
 #[test]
 fn temp_table_sequence_scan_describe_matches_execute() {
     let (core, _g, mut s) = setup("sql4280_temp", 1);
     auto(&core, &mut s, "CREATE TEMP TABLE tt (a INTEGER)").unwrap();
     auto(&core, &mut s, "INSERT INTO tt (a) VALUES (1)").unwrap();
     let sql = "SELECT nextval('sq') FROM tt";
-    let exec = code(auto(&core, &mut s, sql));
     let prepared = core
         .parse_sql_prepared_with_declared_in_session(&s, sql, &[])
         .unwrap_or_else(|e| panic!("{e:?}"));
     let desc = core
         .describe_prepared_in_session(&s, &prepared)
-        .expect_err("describe must reject");
-    assert_eq!(desc.wire_code(), exec);
-    assert_eq!(next(&core, &mut s, "sq"), 1);
+        .unwrap_or_else(|e| panic!("{e:?}"))
+        .expect("columns");
+    let out = query(auto(&core, &mut s, sql));
+    assert_eq!(out.columns, desc);
+    assert_eq!(out.rows.len(), 1);
+    assert_eq!(next(&core, &mut s, "sq"), 2);
 }
 
 /// 組み替え前の LIMIT・OFFSET は採番前に範囲検証され、拒否は値を消費しない。

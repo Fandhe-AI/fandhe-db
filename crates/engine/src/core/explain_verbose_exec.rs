@@ -75,6 +75,8 @@ impl EngineCore {
                 // 通さず、共有 write txn のスキーマから `describe_using_plan_columns`（Describe と共有の純粋な束縛）で列を導く。
                 // 計画段（`run_explain_plan`）が表・VECTOR 列・質問などを同じ write txn 上で検証済みのため拒否の順序は
                 // 素の `EXPLAIN` と同じで、LLM・embedder の I/O は追加せず世代キャッシュも経由しない（V4）。
+                // 列の型の公告だけに使う（値は引かない）。
+                let _schema_fn = super::schema_fn_scope::describe_schema_fn_scope(&probe);
                 let described = match (writer, target) {
                     (Some(w), ExplainTarget::Search(v)) if v.using_plan().is_some() => {
                         super::table_schema_in(w, v.table_name())

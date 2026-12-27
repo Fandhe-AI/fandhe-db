@@ -230,15 +230,27 @@ impl CalledNames {
 /// 一時コアだけで完結し、DDL の状態に依らず受理できる文か（一時コアは一時 DB だけを読み書きし、
 /// Tx 中は一時表の DDL を拒否するため、永続側の未確定の DDL の影響を受けない）。
 ///
-/// UDF を呼ぶ文は、EXECUTE 権限と関数名の解決が永続側の状態に依るため偽。DDL 済みの Tx の後続文ゲートと
-/// portal の版の照合が、この述語を共有する。
+/// UDF を呼ぶ文と採番つきの走査は、権限と名前の解決が永続側の状態に依るため偽。DDL 済みの Tx の後続文
+/// ゲートと portal の版の照合が、この述語を共有する。
 pub(super) fn is_self_contained_temp(parsed: &ParsedSql, session: &SessionState) -> bool {
     let ParsedSql::SessionRouted(routed) = parsed else {
         return false;
     };
     routed.route == Route::Temp
         && !routed.calls.may_call_udf(session.udfs())
+        && !is_temp_sequence_scan(parsed, session)
         && is_self_contained_form(&routed.inner)
+}
+
+/// 一時側へ振り分けた、投影に `nextval`／`currval` を持つ単一表走査か。走査は一時コア、採番は永続側の
+/// Tx が行うため、実行の振り分けと DDL 済みの Tx のゲートがこの述語を共有する。
+pub(super) fn is_temp_sequence_scan(parsed: &ParsedSql, session: &SessionState) -> bool {
+    let ParsedSql::SessionRouted(routed) = parsed else {
+        return false;
+    };
+    routed.route == Route::Temp
+        && matches!(&routed.inner, ParsedSql::Statement(Statement::Scan(v))
+            if crate::sql::sequence_scan::scan_calls_sequence(v, session.udfs()))
 }
 
 /// [`is_self_contained_temp`] の文の形。許可リスト（列挙外の新しい形は偽）。
@@ -648,17 +660,20 @@ impl EngineCore {
                     let write_txn: &redb::WriteTransaction =
                         txn.temp_write_txn().ok_or_else(internal)?;
                     let schema = super::table_schema_in(write_txn, v.inner.table_name())?;
-                    let result = core.run_copy_to_scan(write_txn, ctx, session, &schema, &v)?;
+                    // 値は SCHEMA を持つ永続側（`self`）で解決し、走査だけを一時コアが行う。
+                    let writer = Self::schema_fn_writer(txn)?;
+                    let result = self.run_copy_to_with_schema_fn(ctx, session, writer, || {
+                        core.run_copy_to_scan(write_txn, ctx, session, &schema, &v)
+                    })?;
                     Ok(Some(super::CopyPlan::To(v.format, result, v.options)))
                 }
-                _ => Ok(Some(core.begin_copy_validated(
-                    ctx,
-                    session,
-                    crate::sql::allowlist::CopyStatement::To(v),
-                    None,
-                    None,
-                    None,
-                )?)),
+                _ => {
+                    let (read_txn, schema) = core.read_txn_with_schema(v.inner.table_name())?;
+                    let result = self.run_copy_to_with_schema_fn(ctx, session, None, || {
+                        core.run_copy_to_scan(&read_txn, ctx, session, &schema, &v)
+                    })?;
+                    Ok(Some(super::CopyPlan::To(v.format, result, v.options)))
+                }
             },
         }
     }
@@ -2418,7 +2433,9 @@ impl EngineCore {
             // 内部キーを表示名へ戻した後で JSON へ変換する（永続側の `ExplainJson` と同じ順序）。
             ParsedSql::ExplainJson(json_inner) => match json_inner.as_ref() {
                 ParsedSql::Statement(stmt @ Statement::Explain(_)) => {
-                    let outcome = core.execute_validated_in_session(ctx, session, stmt.clone())?;
+                    let outcome = self.run_with_schema_fn(ctx, session, None, stmt, |s| {
+                        core.execute_validated_in_session(ctx, s, stmt.clone())
+                    })?;
                     crate::sql::explain_json::outcome_to_json(core.scrub_outcome(ctx, outcome))
                 }
                 _ => Err(internal()),
@@ -2437,7 +2454,7 @@ impl EngineCore {
 
     /// 明示・暗黙トランザクション内での一時表の文の実行（`execute_in_active_txn` の `SessionRouted` 腕）。
     pub(super) fn execute_temp_routed_in_txn<'e>(
-        &self,
+        &'e self,
         ctx: &PolicyContext,
         session: &mut SessionState,
         txn: &mut SessionTransaction<'e>,
@@ -2450,14 +2467,25 @@ impl EngineCore {
                 "this statement is not supported inside an explicit transaction",
             ));
         }
-        // 一時表はセッションローカルで他セッションの commit の影響を受けないため、この区間の読み取りは
-        // 明示トランザクションの読み取り集合へ記録しない（TABLE-44・SQL-38・Issue #2404）。
-        let _read_set_suspend = crate::sql::read_set::SuspendGuard::enter();
         let store = self.temp_store_for(ctx, session, routed)?;
         let core = store.core()?;
         txn.ensure_temp_txn(&store)?;
+        // 採番つきの走査は永続側の Tx も使う。一時表の読み取りだけを走査側で読み取り集合から外す。
+        if let ParsedSql::Statement(Statement::Scan(v)) = inner {
+            if crate::sql::sequence_scan::scan_calls_sequence(v, session.udfs()) {
+                return self.execute_scan_with_sequences(ctx, session, txn, v, Some(&store));
+            }
+        }
+        // 一時表はセッションローカルで他セッションの commit の影響を受けないため、この区間の読み取りは
+        // 明示トランザクションの読み取り集合へ記録しない（TABLE-44・SQL-38・Issue #2404）。
+        let _read_set_suspend = crate::sql::read_set::SuspendGuard::enter();
         let gated = txn.temp_write_txn().ok_or_else(internal)?;
-        let outcome = match inner {
+        // `EXPLAIN (FORMAT JSON)` も中身の文で解決の時期を決める。
+        let read = match inner {
+            ParsedSql::ExplainJson(json_inner) => json_inner.as_ref(),
+            other => other,
+        };
+        let outcome = match read {
             // 値は SCHEMA を持つ永続側の Tx で解決する。
             ParsedSql::Statement(stmt) => {
                 let writer = Self::schema_fn_writer(txn)?;
@@ -2473,6 +2501,45 @@ impl EngineCore {
         Ok(outcome)
     }
 
+    /// 採番つき走査が参照する一時表のスキーマ（開いた一時 Tx の上で読む）。
+    pub(super) fn temp_scan_schema(
+        txn: &SessionTransaction<'_>,
+        store: &TempRowStore,
+        table_name: &str,
+    ) -> Result<crate::catalog::TableSchema, SqlSurfaceError> {
+        // 一時表の列定義の参照は読み取り集合へ記録しない（同名の永続表と区別できないため）。
+        let _read_set_suspend = crate::sql::read_set::SuspendGuard::enter();
+        let gated = txn.temp_write_txn().ok_or_else(internal)?;
+        store
+            .core()?
+            .describe_table_schema(None, Some(gated), table_name)
+    }
+
+    /// 採番項目を除いた一時表の走査を一時コアで実行する。`current_schema` 系は永続側（`self`）の
+    /// Tx の値で解決する。一時表の読み取りは読み取り集合へ記録しない。
+    pub(super) fn scan_temp_for_sequences<'e>(
+        &'e self,
+        ctx: &PolicyContext,
+        session: &mut SessionState,
+        txn: &SessionTransaction<'e>,
+        store: &TempRowStore,
+        scan: crate::sql::allowlist::ValidatedScan,
+    ) -> Result<crate::sql::exec::QueryResult, SqlSurfaceError> {
+        let _read_set_suspend = crate::sql::read_set::SuspendGuard::enter();
+        let core = store.core()?;
+        let gated = txn.temp_write_txn().ok_or_else(internal)?;
+        let statement = Statement::Scan(scan);
+        let parsed = ParsedSql::Statement(statement.clone());
+        let writer = Self::schema_fn_writer(txn)?;
+        let outcome = self.run_with_schema_fn(ctx, session, writer, &statement, |s| {
+            core.temp_dispatch(ctx, s, gated, &parsed)
+        })?;
+        match outcome {
+            crate::sql::SqlOutcome::Query(result) => Ok(result),
+            _ => Err(internal()),
+        }
+    }
+
     /// Describe（結果列メタデータの導出）。一時コアの導出本体へ委譲する。
     pub(super) fn describe_temp_routed(
         &self,
@@ -2486,23 +2553,6 @@ impl EngineCore {
             return Err(crate::sql::temp_catalog::temp_statement_stale());
         }
         let store = session.temp_rows_arc().ok_or_else(internal)?;
-        // Issue #4280: 一時表に対する採番付きの走査は Execute が共有束縛器の `0A000` で拒否する（受け皿 #4587）。
-        // Describe も採番項目を抜き取らず同じ束縛へ通し、Execute と同じ拒否にそろえる（成功しない）。
-        if let ParsedSql::Statement(crate::sql::allowlist::Statement::Scan(v)) = routed.inner() {
-            if crate::sql::sequence_scan::scan_calls_sequence(v, session.udfs()) {
-                let schema = store
-                    .core()?
-                    .describe_table_schema(None, None, v.table_name())?;
-                crate::sql::parser::bind_scan_with_dummy_flags(
-                    v,
-                    &schema,
-                    session.udfs(),
-                    dummy_equality_flags,
-                    limits,
-                )?;
-                return Err(crate::sql::sequence_scan::unsupported());
-            }
-        }
         store.core()?.describe_parsed_in_session_impl(
             session,
             routed.inner(),

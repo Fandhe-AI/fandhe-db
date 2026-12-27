@@ -223,16 +223,32 @@ impl EngineCore {
             };
             self.execute_const_select_src(ctx, session, validated, writer)?
         } else {
+            // `current_schema` 系でやり直すのは内側の読み取りだけ（台帳・書き込みは包まない）。
+            let query = req.select;
             match &mode {
                 InsertSelectTxn::Autocommit => {
                     let read_txn = self.begin_read_txn()?;
-                    self.execute_read_statement_with_limits(
-                        ctx, session, req.select, &read_txn, limits,
-                    )?
+                    self.run_with_schema_fn(ctx, session, None, &query, |s| {
+                        self.execute_read_statement_with_limits(
+                            ctx,
+                            s,
+                            query.clone(),
+                            &read_txn,
+                            limits,
+                        )
+                    })?
                 }
-                InsertSelectTxn::InTxn(write_txn) => self.execute_read_statement_with_limits(
-                    ctx, session, req.select, *write_txn, limits,
-                )?,
+                InsertSelectTxn::InTxn(write_txn) => {
+                    self.run_with_schema_fn(ctx, session, Some(write_txn), &query, |s| {
+                        self.execute_read_statement_with_limits(
+                            ctx,
+                            s,
+                            query.clone(),
+                            *write_txn,
+                            limits,
+                        )
+                    })?
+                }
             }
         };
         let SqlOutcome::Query(QueryResult { columns, rows }) = outcome else {

@@ -15,18 +15,23 @@ use crate::sql::allowlist::{
 };
 use crate::sql::cast::{self, CastType};
 use crate::sql::cell_sort::{order_val, sort_rows, OrderClass, OrderKeyPlan};
+use crate::sql::const_select::expr_any;
 use crate::sql::exec::{Cell, ColumnMeta, QueryResult, ResultRow};
 use crate::sql::join::values::{cmp_class, compare_order, CmpClass};
 use crate::sql::order_value::NullPlacement;
-use crate::sql::routine_fold::{literal_of, FoldMode, Folder, Position};
-use crate::sql::udf_call::{Expr, UdfRegistry};
+use crate::sql::routine_fold::{elide_constant_null_calls, literal_of, FoldMode, Folder, Position};
+use crate::sql::udf_call::{
+    is_non_constant_schema_fn_call, schema_fn_unsupported, Expr, UdfRegistry,
+};
 
 /// 分割の結果。
 pub(crate) struct SequenceScanPlan {
     /// 採番項目を除いた走査。
     pub(crate) remaining: ValidatedScan,
-    /// 採番項目だけの定数式（行ごとに評価する）。
+    /// 採番項目だけの定数式（事前検証と列メタの導出用）。
     pub(crate) items: ValidatedConstSelect,
+    /// 行ごとに評価する定数式。`items` から、定数の NULL により呼ばれない採番を除いたもの。
+    pub(crate) row_items: ValidatedConstSelect,
     /// 採番項目の元の SELECT リスト上の位置（昇順）。
     pub(crate) positions: Vec<usize>,
     /// 採番したうえで結果の先頭から捨てる行数（`OFFSET`。PG は読み飛ばした行も消費する）。
@@ -286,9 +291,11 @@ impl SequenceScanPlan {
         Ok(Some(out))
     }
 
-    /// 列参照を行の値（`cells` は `columns` と同じ順。`None` は型付き NULL）へ置き換えた採番項目。
+    /// `base`（`items` か `row_items`）の列参照を行の値（`cells` は `columns` と同じ順。`None` は
+    /// 型付き NULL）へ置き換えた採番項目。
     pub(crate) fn items_for_row(
         &self,
+        base: &ValidatedConstSelect,
         registry: &UdfRegistry,
         columns: &[HiddenColumn],
         cells: Option<&[Cell]>,
@@ -304,7 +311,7 @@ impl SequenceScanPlan {
                 &column.cast,
             )?);
         }
-        let mut items = self.items.clone();
+        let mut items = base.clone();
         for item in &mut items.items {
             item.expr = substitute(&item.expr, registry, &mut |n| {
                 columns
@@ -362,7 +369,8 @@ pub(crate) fn unsupported() -> SqlSurfaceError {
 
 /// 採番項目を抜き取って走査と定数式に分ける。
 /// - 前提: [`scan_calls_sequence`] が真
-/// - エラー: 非対応の併用・集計などの定数化できない項目・ルーチンを含む項目は `0A000`（採番前）
+/// - エラー: 非対応の併用・集計などの定数化できない項目・ルーチンを含む項目・`current_schemas` の
+///   引数が定数でない項目は `0A000`（採番前）
 pub(crate) fn split(
     v: &ValidatedScan,
     registry: &UdfRegistry,
@@ -380,6 +388,10 @@ pub(crate) fn split(
             SelectItem::Expr { expr, alias } if detect(expr, registry).0 => {
                 if detect(expr, registry).1 {
                     return Err(unsupported());
+                }
+                // 列参照は行ごとに定数へ置き換わるため、束縛器の定数限定は置き換え前に確かめる。
+                if expr_any(expr, &is_non_constant_schema_fn_call) {
+                    return Err(schema_fn_unsupported());
                 }
                 let constant = substitute(expr, registry, &mut |n| {
                     if !hidden.iter().any(|h| h == n) {
@@ -533,16 +545,22 @@ pub(crate) fn split(
             remaining.limit = u32::try_from(fetch.min(cap)).map_err(|_| unsupported())?;
         }
     }
+    let items = ValidatedConstSelect {
+        items: seq_items,
+        where_clause: None,
+        having: None,
+        limit: None,
+        offset: None,
+        hidden_keys: Vec::new(),
+    };
+    let mut row_items = items.clone();
+    for item in &mut row_items.items {
+        item.expr = elide_constant_null_calls(&item.expr, registry)?;
+    }
     Ok(SequenceScanPlan {
         remaining,
-        items: ValidatedConstSelect {
-            items: seq_items,
-            where_clause: None,
-            having: None,
-            limit: None,
-            offset: None,
-            hidden_keys: Vec::new(),
-        },
+        items,
+        row_items,
         positions,
         skip,
         fetch_clamped,
