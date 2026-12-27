@@ -432,6 +432,13 @@ fn other_positions_and_unprovided_functions_are_feature_not_supported() {
     ] {
         assert_eq!(a.code(sql), "0A000", "{sql}");
     }
+    // 索引式・生成列は、PostgreSQL 17 と同じく不変でない関数として拒否する。
+    for sql in [
+        "CREATE INDEX ix ON t ((pg_try_advisory_lock(id)))",
+        "CREATE TABLE g (id INTEGER, x BOOLEAN GENERATED ALWAYS AS (pg_try_advisory_lock(id)) STORED)",
+    ] {
+        assert_eq!(a.code(sql), "42P17", "{sql}");
+    }
     // 拒否された形はロックを残さない。
     let mut other = Conn::new(&core, "alice");
     assert!(other.try_lock("1"));
@@ -487,4 +494,103 @@ fn dynamic_sql_in_a_body_is_feature_not_supported_and_never_waits() {
         assert_eq!(a.code(sql), "0A000", "{sql}");
     }
     assert_eq!(core.advisory_lock_waiters("alice"), 0);
+}
+
+/// `t4531r` の行数。
+fn count(c: &mut Conn<'_>) -> usize {
+    c.query("SELECT v FROM t4531r").rows.len()
+}
+
+fn add_row(c: &mut Conn<'_>, id: i64) {
+    c.ok(&format!("INSERT INTO t4531r (id, v) VALUES ({id}, {id})"));
+}
+
+fn refresh_setup(core: &EngineCore) -> (Conn<'_>, Conn<'_>) {
+    let mut a = Conn::new(core, "alice");
+    a.ok("CREATE TABLE t4531r (id BIGINT PRIMARY KEY, v BIGINT)");
+    add_row(&mut a, 1);
+    (a, Conn::new(core, "alice"))
+}
+
+#[test]
+fn an_unused_transaction_reads_the_state_at_the_time_of_the_lock() {
+    for (i, begin) in [
+        "BEGIN",
+        "BEGIN ISOLATION LEVEL READ COMMITTED",
+        "BEGIN ISOLATION LEVEL READ UNCOMMITTED",
+        "BEGIN READ ONLY",
+    ]
+    .iter()
+    .enumerate()
+    {
+        for function in ["pg_advisory_lock", "pg_try_advisory_lock"] {
+            let (core, _g) = new_core(&format!("sql4531-fresh-{i}-{function}"));
+            let (mut a, mut b) = refresh_setup(&core);
+            b.ok(begin);
+            // 設定文と savepoint は行を読まない。
+            b.ok("SET statement_timeout = 0");
+            b.ok("SAVEPOINT s");
+            add_row(&mut a, 2);
+            b.ok(&format!("SELECT {function}(1)"));
+            assert_eq!(count(&mut b), 2, "{begin} {function}");
+            // PostgreSQL 17 と同じく、ロックの文は「問い合わせ」に数える。
+            assert_eq!(
+                b.code("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"),
+                "25001"
+            );
+        }
+    }
+}
+
+/// 開き直した後も、読んだ表を後続の commit が書き換えれば `40001` になる。
+#[test]
+fn the_reopened_snapshot_keeps_the_serialization_check() {
+    let (core, _g) = new_core("sql4531-fresh-conflict");
+    let (mut a, mut b) = refresh_setup(&core);
+    b.ok("BEGIN");
+    add_row(&mut a, 2);
+    b.lock("1");
+    assert_eq!(count(&mut b), 2);
+    add_row(&mut a, 3);
+    assert_eq!(b.code("INSERT INTO t4531r (id, v) VALUES (4, 4)"), "40001");
+    b.ok("ROLLBACK");
+
+    // 衝突が無ければ、読んだ後でも書ける（開き直す前の commit は衝突に数えない）。
+    b.ok("BEGIN");
+    add_row(&mut a, 5);
+    b.lock("1");
+    assert_eq!(count(&mut b), 4);
+    add_row(&mut b, 6);
+    b.ok("COMMIT");
+}
+
+/// PostgreSQL 17 の REPEATABLE READ 以上は、待つ前のスナップショットで読み続ける。
+///
+/// intentional: docs/design/advisory-lock.md
+#[test]
+fn repeatable_read_and_serializable_keep_the_snapshot() {
+    for (i, level) in ["REPEATABLE READ", "SERIALIZABLE"].iter().enumerate() {
+        let (core, _g) = new_core(&format!("sql4531-rr-{i}"));
+        let (mut a, mut b) = refresh_setup(&core);
+        b.ok(&format!("BEGIN ISOLATION LEVEL {level}"));
+        add_row(&mut a, 2);
+        b.lock("1");
+        assert_eq!(count(&mut b), 1, "{level}");
+        assert_eq!(b.code("INSERT INTO t4531r (id, v) VALUES (3, 3)"), "40001");
+    }
+}
+
+/// 表を読んだ後の Tx はスナップショットを開き直さない（PostgreSQL 17 の READ COMMITTED との差）。
+///
+/// tracked: #4531
+#[test]
+fn a_transaction_that_already_read_keeps_its_snapshot() {
+    let (core, _g) = new_core("sql4531-read-first");
+    let (mut a, mut b) = refresh_setup(&core);
+    b.ok("BEGIN");
+    assert_eq!(count(&mut b), 1);
+    add_row(&mut a, 2);
+    b.lock("1");
+    assert_eq!(count(&mut b), 1);
+    assert_eq!(b.code("INSERT INTO t4531r (id, v) VALUES (3, 3)"), "40001");
 }

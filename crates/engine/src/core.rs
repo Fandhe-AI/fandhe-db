@@ -7306,14 +7306,15 @@ impl EngineCore {
         })
     }
 
-    /// アドバイザリロックの専用形を実行する。ロックの鍵のテナントは `ctx` だけから取る。
+    /// アドバイザリロックの専用形を実行する。ロックの鍵のテナントは `ctx` だけから取る。戻り値の
+    /// `bool` はこの文がロックを取得したか。
     fn execute_advisory_lock(
         &self,
         ctx: &PolicyContext,
         session: &crate::sql::mode::SessionState,
         validated: &crate::sql::allowlist::ValidatedConstSelect,
         context: crate::sql::advisory_lock_fn::LockWaitContext,
-    ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
+    ) -> Result<(crate::sql::SqlOutcome, bool), crate::sql::allowlist::SqlSurfaceError> {
         let form = crate::sql::advisory_lock_fn::form(validated).ok_or_else(|| {
             crate::sql::allowlist::SqlSurfaceError::Internal {
                 detail: "internal error".to_string(),
@@ -7326,7 +7327,7 @@ impl EngineCore {
             &form,
             context,
         )
-        .map(crate::sql::SqlOutcome::Query)
+        .map(|o| (crate::sql::SqlOutcome::Query(o.result), o.acquired))
     }
 
     /// `tenant` でアドバイザリロックを待っているセッション数（テストの同期用。SQL からは到達しない）。
@@ -12283,7 +12284,7 @@ impl EngineCore {
                 writer_held: false,
                 remaining: None,
             };
-            let outcome = self.execute_advisory_lock(ctx, session, v, context)?;
+            let (outcome, _) = self.execute_advisory_lock(ctx, session, v, context)?;
             session.apply_temp_on_commit()?;
             return Ok(outcome);
         }
@@ -14003,6 +14004,13 @@ impl EngineCore {
                             remaining: txn.remaining_duration(),
                         };
                         self.execute_advisory_lock(ctx, session, v, context)
+                            .and_then(|(outcome, acquired)| {
+                                // 待っている間の commit を後続の文が読めるようにする（D8）。
+                                if acquired {
+                                    txn.refresh_snapshot_after_advisory_lock()?;
+                                }
+                                Ok(outcome)
+                            })
                     }
                     (None, None) => self.execute_in_active_txn(ctx, session, txn, parsed),
                 };

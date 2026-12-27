@@ -62,6 +62,19 @@ Prisma の migrate は初期化で `SELECT pg_advisory_lock(72707369)` を送る
 - ロックは非トランザクション的。READ ONLY・DDL 済みの Tx と読み取りレプリカでも受理する。失敗した Tx では `25P02`
 - レプリカのロックはそのプロセス内だけで効き、primary とは競合しない（PostgreSQL のスタンバイと同じ）
 
+#### ロックの後の読み取りの起点
+
+明示 Tx の読み取りは `BEGIN` 時点のスナップショットを使う。そのままでは、ロックを待って取得した Tx が保持者の commit を読めず、「ロックを取ってから読んで更新する」使い方が直列化にならない（古い値を読むか `40001`）。そこで、`pg_advisory_lock`・`pg_try_advisory_lock` が取得に成功した直後に、次の条件をすべて満たす Tx はスナップショットと commit 記録の登録を開き直す（`SET TRANSACTION` で `READ WRITE` へ変える経路と同じ手順）。
+
+- 分離レベルが `READ COMMITTED`・`READ UNCOMMITTED`・指定なし
+- writer・読み取り集合・書き込み・一時表がいずれも無い
+
+- `READ WRITE` の Tx が表を読んだ後は開き直さない。読み取り集合の衝突判定の起点を後ろへ動かすと、読んだ後の commit を見落とすため
+- `READ ONLY` の Tx は読み取り集合を記録せず `40001` の判定も無いので、読んだ後でも開き直す（PostgreSQL の `READ COMMITTED` と同じく、後続の読み取りは新しい状態になる）
+- `REPEATABLE READ`・`SERIALIZABLE` は開き直さない。PostgreSQL 17 はロックの文が待つ前にスナップショットを取るので、待っている間の commit はどちらでも読めず、読んだ行の更新は `40001` になる
+- 取得しなかった場合（`pg_try_advisory_lock` が `false`・`NULL`・`unlock`）は開き直さない
+- 開き直しても Tx の持続時間の起点は変えない。開き直しの失敗は復帰不可の `XX000`（ロックはセッション所有なので残る）
+
 ### D9 予約名
 
 提供する 4 名と提供しない 7 名を予約する。同名の関数は作れず、保存済みの同名の関数は読み込まない（互換性変更）。
@@ -81,6 +94,8 @@ Prisma の migrate は初期化で `SELECT pg_advisory_lock(72707369)` を送る
 | writer を保持する Tx の競合 | 待つ | 即 `55P03` | 単一 writer |
 | 保持数の超過 | `53200`（共有メモリ） | `54000` | テナントごとの固定上限 |
 | デッドロック | `deadlock_timeout` の後に検出 | 待ちに入る前に検出 | 待ちを残さない |
+| `READ COMMITTED` で、表を読むか一時表を使った Tx がロックを取った後の読み取り | ロックの後の文は最新の commit を読む | `BEGIN` 時点のまま。読んだ表が書き換わっていれば、続く書き込みは `40001` | D8。衝突判定の起点を動かせない。ロックは Tx で表を読む前に取る |
+| `REPEATABLE READ`・`SERIALIZABLE` で、`BEGIN` とロックの文の間の commit | 読める（最初の文がスナップショットを取る） | 読めない（`BEGIN` 時点） | ロックに限らない既存の差（[explicit-transaction.md](explicit-transaction.md) の 1a-2） |
 
 ### 待ちを伴う形の実測
 
@@ -93,6 +108,17 @@ Prisma の migrate は初期化で `SELECT pg_advisory_lock(72707369)` を送る
 | `set lock_timeout=300` の後の `select pg_advisory_lock(40)` | `55P03` |
 | 保持セッションを終了した後の `select pg_try_advisory_lock(40)` | `t` |
 | 2 セッションがキー 51・52 を交差して取得 | 先に待ったセッションが `40P01` |
+
+明示 Tx の読み取りは、表 `t(id, v)`（1 行）へ、保持者が 1 行の更新と 1 行の挿入を autocommit で行ってから解放する手順で確かめた（`postgres:17.11`）。待つ側は `BEGIN` の後に `pg_advisory_lock(1)` → `SELECT count(*), sum(v) FROM t` → `UPDATE t SET v = v + 1 WHERE id = 1` を送った。
+
+| 待つ側の分離レベル | ロックの前の文 | ロックの後の読み取り | 続く `UPDATE` |
+| ---- | ---- | ---- | ---- |
+| `READ COMMITTED` | なし・`SELECT`・`SET LOCAL` | 保持者の commit を読む | 成功 |
+| `READ COMMITTED READ ONLY` | なし・`SELECT` | 保持者の commit を読む | `25006` |
+| `REPEATABLE READ`・`SERIALIZABLE` | なし・`SELECT`・`SET LOCAL` | 読まない | `40001` |
+| `REPEATABLE READ READ ONLY` | なし | 読まない | `25006` |
+
+ロックが競合せず、`BEGIN` とロックの文の間に別セッションが commit した場合は、3 つの分離レベルのどれでもその行を読めた。ロックの後の `SET TRANSACTION ISOLATION LEVEL`・`READ WRITE` への変更は `25001` だった（本実装も同じ）。
 
 ## 運用上の注意
 

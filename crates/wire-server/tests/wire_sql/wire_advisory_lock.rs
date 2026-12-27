@@ -18,7 +18,7 @@ const PASSWORD: &str = "correct-horse";
 const BOOL_OID: i32 = 16;
 const TEXT_OID: i32 = 25;
 
-fn connect() -> (TcpStream, temp_db::CleanupGuard) {
+fn server() -> (std::net::SocketAddr, temp_db::CleanupGuard) {
     let path = temp_db::unique_db_path("wire-advisory-lock");
     let guard = temp_db::CleanupGuard(path.clone());
     let storage = Storage::open(&path).expect("open storage");
@@ -27,13 +27,21 @@ fn connect() -> (TcpStream, temp_db::CleanupGuard) {
         Box::new(CpuScalarProvider),
     ));
     let users = write_user_store_file(&[("alice", "tenant-a", PASSWORD)]);
-    let addr = spawn_server_with_engine(&users, core);
+    (spawn_server_with_engine(&users, core), guard)
+}
+
+fn login(addr: std::net::SocketAddr) -> TcpStream {
     let mut stream = TcpStream::connect(addr).expect("connect");
     send_ssl_request_and_startup(&mut stream, "alice", "app");
     assert_eq!(read_auth_request_type(&mut stream), 3);
     send_password_message(&mut stream, PASSWORD);
     until_ready(&mut stream);
-    (stream, guard)
+    stream
+}
+
+fn connect() -> (TcpStream, temp_db::CleanupGuard) {
+    let (addr, guard) = server();
+    (login(addr), guard)
 }
 
 fn until_ready(stream: &mut TcpStream) -> Vec<(u8, Vec<u8>)> {
@@ -176,4 +184,34 @@ fn copy_of_a_lock_call_is_unsupported() {
     let r = simple(&mut s, "COPY (SELECT pg_advisory_lock(1)) TO STDOUT");
     assert_eq!(field(body_of(&r, b'E'), b'C'), "42601");
     assert_eq!(value(&simple(&mut s, "SELECT pg_advisory_unlock(1)")), "f");
+}
+
+/// README のプーラー利用条件: 接続に残るロックは `ROLLBACK`・`RESET ALL`・`CLOSE ALL` では解放されず、
+/// `pg_advisory_unlock_all`・`DISCARD ALL` で解放される。
+#[test]
+fn pooler_reset_statements_and_advisory_locks() {
+    let (addr, _g) = server();
+    let mut first = login(addr);
+    let mut other = login(addr);
+    let mut free = || {
+        let got = value(&simple(&mut other, "SELECT pg_try_advisory_lock(60)"));
+        if got == "t" {
+            simple(&mut other, "SELECT pg_advisory_unlock(60)");
+        }
+        got == "t"
+    };
+    for release in ["SELECT pg_advisory_unlock_all()", "DISCARD ALL"] {
+        for sql in ["BEGIN", "SELECT pg_advisory_lock(60)", "ROLLBACK"] {
+            simple(&mut first, sql);
+        }
+        for sql in ["RESET ALL", "CLOSE ALL", "DEALLOCATE ALL"] {
+            assert_eq!(tags(&simple(&mut first, sql)), "CZ", "{sql}");
+        }
+        assert!(!free(), "{release}");
+        assert!(
+            !tags(&simple(&mut first, release)).contains('E'),
+            "{release}"
+        );
+        assert!(free(), "{release}");
+    }
 }

@@ -28,3 +28,18 @@ D S b
 B pb b
 E pb
 S
+# === $n の束縛（2 引数・NULL）と Describe
+P c SELECT pg_try_advisory_lock($1, $2)
+D S c
+B pc c 1 2
+E pc
+S
+P d SELECT pg_advisory_unlock($1)
+B pd d \N
+E pd
+S
+# === 索引式・生成列
+Q CREATE TABLE ti (id int)
+Q CREATE INDEX ix ON ti ((pg_try_advisory_lock(id)))
+Q CREATE TABLE g (id int, x boolean GENERATED ALWAYS AS (pg_try_advisory_lock(id)) STORED)
+Q SELECT pg_advisory_unlock_all()

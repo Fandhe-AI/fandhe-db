@@ -242,6 +242,12 @@ pub(crate) struct LockWaitContext {
     pub(crate) remaining: Option<Duration>,
 }
 
+/// 専用形の実行結果。`acquired` はこの文がロックを取得したか（Tx の読み取り起点の開き直しに使う）。
+pub(crate) struct LockOutcome {
+    pub(crate) result: QueryResult,
+    pub(crate) acquired: bool,
+}
+
 /// 専用形の実行。`tenant` は認証済みのテナント。
 pub(crate) fn execute(
     manager: &AdvisoryLockManager,
@@ -249,15 +255,19 @@ pub(crate) fn execute(
     tenant: &str,
     form: &AdvisoryForm<'_>,
     context: LockWaitContext,
-) -> Result<QueryResult, SqlSurfaceError> {
+) -> Result<LockOutcome, SqlSurfaceError> {
+    let done = |cell, acquired| LockOutcome {
+        result: form.result(cell),
+        acquired,
+    };
     let key = form.key(session)?;
     let locks = session.advisory_locks();
     if form.func == AdvisoryFn::UnlockAll {
         locks.release_all();
-        return Ok(form.result(Cell::Text(String::new())));
+        return Ok(done(Cell::Text(String::new()), false));
     }
     let Some(key) = key else {
-        return Ok(form.result(Cell::Null));
+        return Ok(done(Cell::Null, false));
     };
     let contention = match form.func {
         AdvisoryFn::TryLock => Contention::Skip,
@@ -268,6 +278,7 @@ pub(crate) fn execute(
                 .map_or(MAX_LOCK_WAIT, |r| r.min(MAX_LOCK_WAIT)),
         ),
     };
+    let mut locked = false;
     let cell = match form.func {
         AdvisoryFn::Unlock => {
             let released = locks.release(tenant, key).map_err(map_lock_error)?;
@@ -288,6 +299,7 @@ pub(crate) fn execute(
                     crate::interrupt::check_now_at("advisory-lock-wait")
                 })
                 .map_err(map_lock_error)?;
+            locked = acquired;
             if func == AdvisoryFn::TryLock {
                 Cell::Bool(acquired)
             } else {
@@ -295,5 +307,5 @@ pub(crate) fn execute(
             }
         }
     };
-    Ok(form.result(cell))
+    Ok(done(cell, locked))
 }

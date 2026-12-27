@@ -9,7 +9,7 @@
 
 ### Changed
 
-- テナントで名前空間を分けた `pg_advisory_lock`・`pg_try_advisory_lock`・`pg_advisory_unlock`・`pg_advisory_unlock_all` を追加した（Issue #4531。範囲と PG17 との差は [advisory-lock.md](docs/design/advisory-lock.md)）。
+- テナントで名前空間を分けた `pg_advisory_lock`・`pg_try_advisory_lock`・`pg_advisory_unlock`・`pg_advisory_unlock_all` を追加した（Issue #4531。範囲と PG17 との差は [advisory-lock.md](docs/design/advisory-lock.md)）。表を読む前の `READ COMMITTED` の Tx は、ロックを取得した時点の確定状態から読み直す。
   BREAKING CHANGE: アドバイザリロックの関数名 11 個は予約名になり、同名の関数は作れない（保存済みの同名の関数は読み込まない）。公開 enum `sql::allowlist::SqlSurfaceError` に `DeadlockDetected`・`AdvisoryLockNotAvailable`、`error_format::ErrorClass` に `DeadlockDetected` を追加した（網羅 `match` の下流は腕の追加が必要）。
 - `current_schema()`・`current_schemas()` を書き込み文の式（`UPDATE`・`DELETE`・`RETURNING`・`ON CONFLICT DO UPDATE`・結合 DML・`MERGE`・データ変更 CTE の副文）と行ロック句つき `SELECT` で受理した（Issue #4530・TABLE-27 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P6 の実装（#4530）」）。公開 API の変更はない。
 - `setval` の式に 2^53 を超える整数を渡す形が内部エラーにならず、値か定義済みの SQLSTATE を返すようにした。`abs` などの整数の式の `oid`・`reg*` への変換も内部エラーにしない（Issue #4599・SQL-80・TABLE-24 ポインタ。範囲と PG17 との差は [sequence-namespace-and-ledger.md](docs/design/sequence-namespace-and-ledger.md)「Issue #4599 実装記録」）。公開 API の変更はない。

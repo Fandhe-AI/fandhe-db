@@ -12,6 +12,7 @@ use engine::kernel::CpuScalarProvider;
 use engine::policy::PolicyContext;
 use engine::sql::mode::SessionState;
 use engine::sql::transaction::{SessionTransaction, TransactionLimits};
+use engine::sql::SqlOutcome;
 use engine::storage::{Storage, Visibility};
 use temp_db::{unique_db_path, CleanupGuard};
 
@@ -60,6 +61,16 @@ impl<'e> Conn<'e> {
     fn ok(&mut self, sql: &str) {
         self.run(sql)
             .unwrap_or_else(|e| panic!("{sql:?} should succeed: {e}"));
+    }
+
+    fn row_count(&mut self, sql: &str) -> usize {
+        match self
+            .core
+            .execute_sql_in_txn(&self.ctx, &mut self.session, &mut self.txn, sql)
+        {
+            Ok(SqlOutcome::Query(r)) => r.rows.len(),
+            other => panic!("expected rows for {sql:?}, got {other:?}"),
+        }
     }
 }
 
@@ -166,4 +177,28 @@ fn a_wait_inside_a_transaction_ends_with_its_time_limit() {
     w.ok("BEGIN");
     assert_eq!(w.run("SELECT pg_advisory_lock(1)"), Err("55P03"));
     assert_eq!(core.advisory_lock_waiters("alice"), 0);
+}
+
+/// ロックを待った Tx は、待っている間に保持者が commit した行を読んで更新できる。
+#[test]
+fn a_waiter_reads_what_the_holder_committed() {
+    let (core, _g) = new_core("sql4531-wait-fresh", None);
+    let mut holder = Conn::new(&core, "alice");
+    holder.ok("CREATE TABLE t (id BIGINT PRIMARY KEY, v BIGINT)");
+    holder.ok("SELECT pg_advisory_lock(1)");
+    std::thread::scope(|scope| {
+        let waiter = scope.spawn(|| {
+            let mut w = Conn::new(&core, "alice");
+            w.ok("BEGIN");
+            w.ok("SELECT pg_advisory_lock(1)");
+            let seen = w.row_count("SELECT v FROM t");
+            w.ok("INSERT INTO t (id, v) VALUES (2, 2)");
+            w.ok("COMMIT");
+            seen
+        });
+        wait_for_waiters(&core, "alice", 1);
+        holder.ok("INSERT INTO t (id, v) VALUES (1, 1)");
+        holder.ok("SELECT pg_advisory_unlock(1)");
+        assert_eq!(waiter.join().unwrap(), 1);
+    });
 }
