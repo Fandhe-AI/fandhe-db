@@ -7949,12 +7949,17 @@ impl<'a> Parser<'a> {
         if self.quoted_null.contains(&pos) {
             return false;
         }
-        // 直後が被演算子の開始（識別子・数値・文字列・`(`）でなければ列名 `case` の参照
+        // 直後が被演算子の開始（識別子・修飾列・数値・文字列・`(`）でなければ列名 `case` の参照
         // （`THEN case + 1 WHEN ...` の `case` を、外側の `WHEN` まで先読みして単純形と
         // 取り違えない。検索形 CASE 内の列名 `case` の後方互換。`-x` 等の符号付き被演算子は
         // 従来 `42601` で、列参照側へ倒す fail-closed）。中置の語（`AND`・`IS` 等）も同様。
         let operand_start = match self.tokens.get(first) {
-            Some(Token::Number(_) | Token::StringLiteral(_) | Token::Punct('(')) => true,
+            Some(
+                Token::QualifiedIdent { .. }
+                | Token::Number(_)
+                | Token::StringLiteral(_)
+                | Token::Punct('('),
+            ) => true,
             Some(Token::Ident(_)) => ![
                 "AND", "OR", "IS", "IN", "LIKE", "ILIKE", "BETWEEN", "THEN", "ELSE", "END", "AS",
             ]
@@ -7994,6 +7999,7 @@ impl<'a> Parser<'a> {
                                 self.tokens.get(i.saturating_add(1)),
                                 Some(
                                     Token::Ident(_)
+                                        | Token::QualifiedIdent { .. }
                                         | Token::Number(_)
                                         | Token::StringLiteral(_)
                                         | Token::Punct('(')

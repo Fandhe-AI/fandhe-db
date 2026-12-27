@@ -29,6 +29,7 @@ Q SELECT DISTINCT ON (upper(a.owner)) a.grp, a.id, a.owner FROM dv a JOIN dw b O
 Q SELECT DISTINCT ON (upper(a.owner)) a.grp, a.id, a.owner FROM dv a JOIN dw b ON a.id = b.id ORDER BY upper(a.owner) DESC, a.id DESC
 Q SELECT DISTINCT ON (coalesce(b.tag, 'none')) a.grp, a.id, b.tag FROM dv a LEFT JOIN dw b ON a.id = b.id ORDER BY coalesce(b.tag, 'none'), a.id
 Q SELECT DISTINCT ON (CASE WHEN a.id > 4 THEN 'hi' ELSE 'lo' END) a.grp, a.id FROM dv a JOIN dw b ON a.id = b.id ORDER BY CASE WHEN a.id > 4 THEN 'hi' ELSE 'lo' END NULLS FIRST, a.id
+Q SELECT DISTINCT ON (CASE a.id WHEN 1 THEN 'one' ELSE 'other' END) a.grp, a.id FROM dv a JOIN dw b ON a.id = b.id ORDER BY CASE a.id WHEN 1 THEN 'one' ELSE 'other' END, a.id
 Q SELECT DISTINCT ON (a.grp, a.id / 3) a.grp, a.id FROM dv a JOIN dw b ON a.id = b.id ORDER BY a.grp, a.id / 3, a.id LIMIT 3 OFFSET 1
 Q SELECT DISTINCT ON (owner || tag) a.id, a.owner, b.tag FROM dv a JOIN dw b ON a.id = b.id ORDER BY a.owner || b.tag, a.id
 Q SELECT DISTINCT ON (id + 1) a.grp, id FROM dv a FULL JOIN dw b USING (id) ORDER BY id + 1

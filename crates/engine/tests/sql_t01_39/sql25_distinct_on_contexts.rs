@@ -597,7 +597,7 @@ fn oracle_by_key(
 fn join_expression_keys_match_oracle() {
     let (core, _g) = build("sql25-don-ctx-jexpr", &ROWS, None);
     type KeyFn = fn(&Truth, bool) -> Option<KeyVal>;
-    let cases: [(&str, KeyFn); 8] = [
+    let cases: [(&str, KeyFn); 11] = [
         ("CASE WHEN a.id > 4 THEN true ELSE false END", |a, _| {
             Some(KeyVal::Int(i64::from(a.1 > 4)))
         }),
@@ -622,6 +622,28 @@ fn join_expression_keys_match_oracle() {
         ("CASE WHEN a.id > 4 THEN 'hi' ELSE 'lo' END", |a, _| {
             Some(KeyVal::Text(if a.1 > 4 { "hi" } else { "lo" }.to_string()))
         }),
+        // 単純形 `CASE` の被演算子が修飾列・修飾列で始まる式・入れ子の形。
+        ("CASE a.id WHEN 1 THEN 'one' ELSE 'other' END", |a, _| {
+            Some(KeyVal::Text(
+                if a.1 == 1 { "one" } else { "other" }.to_string(),
+            ))
+        }),
+        (
+            "CASE a.id + 0 WHEN 1 THEN 'one' ELSE 'other' END",
+            |a, _| {
+                Some(KeyVal::Text(
+                    if a.1 == 1 { "one" } else { "other" }.to_string(),
+                ))
+            },
+        ),
+        (
+            "CASE WHEN a.id > 0 THEN CASE a.id WHEN 1 THEN 'one' ELSE 'other' END END",
+            |a, _| {
+                Some(KeyVal::Text(
+                    if a.1 == 1 { "one" } else { "other" }.to_string(),
+                ))
+            },
+        ),
     ];
     each_viewer(|tenant, ap, ctx| {
         let ids = visible_ids(&ROWS, tenant, ap);
