@@ -15,7 +15,7 @@
 
 use std::borrow::Cow;
 
-use super::allowlist::{validate_window_spec_tokens, SqlSurfaceError};
+use super::allowlist::{looks_like_join, validate_window_spec_tokens, SqlSurfaceError};
 use super::lexer::{Keyword, Token};
 
 /// 1 つの WINDOW 句に書ける定義数の上限（超過は `54000`）。
@@ -450,7 +450,17 @@ fn process_branch(branch: &[Token], budget: &mut usize) -> Result<Vec<Token>, Sq
                 }
                 let inner = branch.get(open + 1..close).unwrap_or(&[]);
                 let def = build_def(name, inner, &defs)?;
-                validate_window_spec_tokens(&def.spec())?;
+                // JOIN の枝は列を修飾して書けるため、定義の形の検査では修飾を外す（修飾つきの列を
+                // 受理するかは、展開後のインライン形を読む側が決める）。
+                let mut spec = def.spec();
+                if looks_like_join(branch) {
+                    for t in &mut spec {
+                        if let Token::QualifiedIdent { name, .. } = t {
+                            *t = Token::Ident(std::mem::take(name));
+                        }
+                    }
+                }
+                validate_window_spec_tokens(&spec)?;
                 defs.push(def);
                 p = close + 1;
                 if matches!(branch.get(p), Some(Token::Punct(','))) {
