@@ -9,7 +9,7 @@
 
 ### Changed
 
-- テナントで名前空間を分けた `pg_advisory_lock`・`pg_try_advisory_lock`・`pg_advisory_unlock`・`pg_advisory_unlock_all` を追加した（Issue #4531・SQL-43 ポインタ。範囲と PG17 との差は [advisory-lock.md](docs/design/advisory-lock.md)）。
+- テナントで名前空間を分けた `pg_advisory_lock`・`pg_try_advisory_lock`・`pg_advisory_unlock`・`pg_advisory_unlock_all` を追加した（Issue #4531。範囲と PG17 との差は [advisory-lock.md](docs/design/advisory-lock.md)）。
   BREAKING CHANGE: アドバイザリロックの関数名 11 個は予約名になり、同名の関数は作れない（保存済みの同名の関数は読み込まない）。公開 enum `sql::allowlist::SqlSurfaceError` に `DeadlockDetected`・`AdvisoryLockNotAvailable`、`error_format::ErrorClass` に `DeadlockDetected` を追加した（網羅 `match` の下流は腕の追加が必要）。
 - `setval` の式に 2^53 を超える整数を渡す形が内部エラーにならず、値か定義済みの SQLSTATE を返すようにした。`abs` などの整数の式の `oid`・`reg*` への変換も内部エラーにしない（Issue #4599・SQL-80・TABLE-24 ポインタ。範囲と PG17 との差は [sequence-namespace-and-ledger.md](docs/design/sequence-namespace-and-ledger.md)「Issue #4599 実装記録」）。公開 API の変更はない。
   BREAKING CHANGE: `setval` の引数で `9223372036854775808` を被演算子にする整数演算は、字面の `0 - 9223372036854775808` を除き `22003`。型が合わない `setval` の引数は、評価時のエラーより先に `42883`。`INSERT`・`DEFAULT` で、評価されない引数に 2^53 超を含む整数の式は、整数除算になる。

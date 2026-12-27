@@ -430,3 +430,25 @@ fn names_are_reserved_and_calls_are_not_classified_as_writes() {
         engine::sql::statement_splitter::StatementEffect::ReadOnly
     );
 }
+
+/// writer を持つ暗黙トランザクションの中で待たないよう、本体の動的 SQL からは実行しない。
+///
+/// intentional: docs/design/advisory-lock.md
+#[test]
+fn dynamic_sql_in_a_body_is_feature_not_supported_and_never_waits() {
+    let (core, _g) = new_core("sql4531-dynamic");
+    let mut holder = Conn::new(&core, "alice");
+    holder.lock("1");
+    let mut a = Conn::new(&core, "alice");
+    a.ok(
+        "CREATE FUNCTION g() RETURNS integer AS $$ BEGIN EXECUTE 'SELECT pg_advisory_lock(1)'; \
+          RETURN 1; END $$ LANGUAGE plpgsql",
+    );
+    for sql in [
+        "DO $$ BEGIN EXECUTE 'SELECT pg_advisory_lock(1)'; END $$",
+        "SELECT g()",
+    ] {
+        assert_eq!(a.code(sql), "0A000", "{sql}");
+    }
+    assert_eq!(core.advisory_lock_waiters("alice"), 0);
+}

@@ -12,7 +12,7 @@ Prisma の migrate は初期化で `SELECT pg_advisory_lock(72707369)` を送る
 ### D1 受理する形
 
 - 投影が呼び出し 1 項目だけで、他の句も式キーも無い `FROM` なし `SELECT`（専用形）だけを、最上位の実行入口が解釈する（`set_config` と同じ方式）。別名と `pg_catalog.` 修飾は可
-- それ以外の位置は、束縛段が固定文言の `0A000` にする（FROM のある文・複数項目・式の内側・CTAS・再帰 CTE・`DO`・ルーチンの呼び出し）。関数呼び出しを文法として受けない位置（`NOT f()`・`EXPLAIN`・ビュー本文・`CHECK`・`DEFAULT`）は、他の関数と同じ `42601`。`LANGUAGE sql` の関数の定義は通るが、呼び出しが `0A000` になる
+- それ以外の位置は、束縛段が固定文言の `0A000` にする（FROM のある文・複数項目・式の内側・CTAS・再帰 CTE・`DO`・ルーチンの呼び出し）。関数呼び出しを文法として受けない位置（`NOT f()`・`EXPLAIN`・`COPY`・ビュー本文・`CHECK`・`DEFAULT`）は構文の段の `42601`。`LANGUAGE sql` の関数の定義は通るが、呼び出しが `0A000` になる
 - Parse・Bind・Describe はロックを取らない
 
 ### D2 関数・引数・結果
@@ -73,6 +73,7 @@ Prisma の migrate は初期化で `SELECT pg_advisory_lock(72707369)` を送る
 | 項目 | PostgreSQL 17 | 本実装 | 理由 |
 | ---- | ------------- | ------ | ---- |
 | `void` の列の型 OID | 2278 | 25（`text`） | 列型の追加が広い範囲に及び、クライアントは値を読まない |
+| 実行時エラー（`statement_timeout` で抜けた待ち）の前の応答 | `RowDescription` の後に `ErrorResponse` | `ErrorResponse` だけ | 実行の失敗は行の記述を送る前に返す既存の契約 |
 | `WARNING` の位置 | `RowDescription` の後 | 前 | 通知を文の応答の前に送る既存の契約 |
 | 専用形以外の位置・`*_shared`・`*_xact_*` | 受理 | `0A000`／`42601` | 未対応（#3562） |
 | `$n` の引数 | 受理 | `42601` | 未対応（#3562） |

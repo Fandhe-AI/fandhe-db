@@ -1,4 +1,4 @@
-//! アドバイザリロックの関数（SQL-43・Issue #4531）の pg wire 結合テスト。
+//! アドバイザリロックの関数（Issue #4531）の pg wire 結合テスト。
 //! 切断による解放は `tests/wire4531_advisory_lock_disconnect.rs`。
 
 use crate::common;
@@ -165,4 +165,15 @@ fn pg_locks_stays_unsupported() {
     let (mut s, _g) = connect();
     let r = simple(&mut s, "SELECT * FROM pg_catalog.pg_locks");
     assert_eq!(field(body_of(&r, b'E'), b'C'), "0A000");
+}
+
+/// `COPY` の内側はロック関数を受けない。
+///
+/// tracked: #3562
+#[test]
+fn copy_of_a_lock_call_is_unsupported() {
+    let (mut s, _g) = connect();
+    let r = simple(&mut s, "COPY (SELECT pg_advisory_lock(1)) TO STDOUT");
+    assert_eq!(field(body_of(&r, b'E'), b'C'), "42601");
+    assert_eq!(value(&simple(&mut s, "SELECT pg_advisory_unlock(1)")), "f");
 }
