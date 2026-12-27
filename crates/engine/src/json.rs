@@ -1747,25 +1747,33 @@ pub(crate) fn jsonb_sort_key(canonical: &str) -> Result<Vec<u8>, JsonColumnError
     Ok(out)
 }
 
-/// [`jsonb_sort_key`] が作業中に確保する量の上界（解析した木・数値の一時領域・キー本体）。
-/// 共有バイト予算の呼び出し元が、キーを作る前の検査に使う。節点数は区切り記号の数で多めに
-/// 数え、キー本体は伸長時の倍の容量まで見込む。
+/// [`jsonb_sort_key`] が作業中に確保する量の見積り（解析した木・数値の一時領域・キー本体）。
+/// 共有バイト予算の呼び出し元が、キーを作る前の検査に使う。節点と入れ物の数は区切り記号の数で
+/// 多めに数える。キー本体は倍々の伸長で旧領域と新領域を同時に持つため 3 倍、オブジェクトは
+/// 1 件でも `BTreeMap` の葉（11 組ぶん）を、配列は最小 4 要素ぶんを確保する前提にする。
 pub(crate) fn jsonb_sort_key_alloc_bound(canonical: &str) -> usize {
     let len = canonical.len();
-    let nodes = canonical
-        .bytes()
-        .filter(|b| matches!(b, b',' | b':' | b'[' | b'{'))
-        .count()
+    let count = |byte: u8| canonical.bytes().filter(|b| *b == byte).count();
+    let objects = count(b'{');
+    let arrays = count(b'[');
+    let nodes = count(b',')
+        .saturating_add(count(b':'))
+        .saturating_add(objects)
+        .saturating_add(arrays)
         .saturating_add(1);
     let key = len
         .saturating_mul(2)
         .saturating_add(nodes.saturating_mul(24))
         .min(len.saturating_mul(SORT_KEY_EXPANSION))
         .saturating_add(64);
-    let node = std::mem::size_of::<JsonValue>() + std::mem::size_of::<String>();
-    key.saturating_mul(2)
+    let value = std::mem::size_of::<JsonValue>();
+    let pair = value + std::mem::size_of::<String>();
+    let leaf = pair * 12;
+    key.saturating_mul(3)
         .saturating_add(len.saturating_mul(2))
-        .saturating_add(nodes.saturating_mul(node).saturating_mul(2))
+        .saturating_add(nodes.saturating_mul(pair * 3))
+        .saturating_add(objects.saturating_mul(leaf))
+        .saturating_add(arrays.saturating_mul(value * 4))
 }
 
 /// これから `extra` バイト書く前に上限と確保可否を検査する（fail-closed）。

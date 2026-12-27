@@ -684,7 +684,9 @@ pub(crate) fn expr_value_into_order_value(
 ) -> Result<Option<OrderValue>, SqlSurfaceError> {
     use crate::sql::udf_call::ExprValue;
     match (value, kind) {
-        (ExprValue::Text(std::borrow::Cow::Owned(s)), OrderKind::Bytes) => {
+        (ExprValue::Text(std::borrow::Cow::Owned(mut s)), OrderKind::Bytes) => {
+            // 呼び出し元は長さで計上するため、余剰容量は残さない。
+            s.shrink_to_fit();
             let text = s.into_bytes();
             Ok(Some(if collation.is_byte_order() {
                 OrderValue::Bytes(text)

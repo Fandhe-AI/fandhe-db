@@ -135,8 +135,10 @@ fn try_take_text_for_budget(
     cap: usize,
 ) -> Result<String, SqlSurfaceError> {
     match text {
-        std::borrow::Cow::Owned(owned) => {
+        std::borrow::Cow::Owned(mut owned) => {
             *budget = try_accumulate_budget(*budget, owned.len(), cap)?;
+            // 余剰容量を残すと、保持量が計上量（長さ）を超える。
+            owned.shrink_to_fit();
             Ok(owned)
         }
         std::borrow::Cow::Borrowed(t) => try_alloc_text_for_budget(t, budget, cap),
@@ -3758,6 +3760,12 @@ mod tests {
         assert!(matches!(&moved, Cell::Text(s) if s.as_ptr() == ptr));
         assert!(matches!(&copied, Cell::Text(s) if s.as_ptr() != borrowed.as_ptr()));
         assert_eq!((used_owned, used_borrowed), (64, 64));
+        // 余剰容量を持つ所有値は、長さに縮めて持つ。
+        let mut slack = String::with_capacity(1 << 20);
+        slack.push('x');
+        let cell = computed_value_to_cell(ExprValue::Text(Cow::Owned(slack)), None, &mut 0, 64)
+            .expect("fits");
+        assert!(matches!(&cell, Cell::Text(s) if s.capacity() < 64));
         let err = computed_value_to_cell(
             ExprValue::Text(Cow::Owned("x".repeat(65))),
             None,

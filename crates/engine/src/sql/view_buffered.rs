@@ -1516,7 +1516,7 @@ fn sort_rows_by_keys(
                         let order_value =
                             expr_value_into_order_value(value, key.kind, key.collation)?;
                         if let Some(OrderValue::JsonbKey(k)) = &order_value {
-                            charge_within(&mut held_bytes, k.len(), max_bytes)?;
+                            charge_within(&mut held_bytes, k.capacity(), max_bytes)?;
                         }
                         out.push(order_value);
                     }
@@ -2150,6 +2150,33 @@ mod tests {
         let v = agg_view(vec![agg_item(AggregateFunc::Max, Some("a"))], vec![]);
         // 状態の 1 本（10 万）だけなら収まる上限でも、出力への複製を足すと超える。
         assert_boundary(&v, 150_000, 300_000);
+    }
+
+    #[test]
+    fn shared_budget_checks_distinct_sets_row_by_row() {
+        let mut item = agg_item(AggregateFunc::Count, Some("a"));
+        if let AggregateSelectItem::Aggregate(a) = &mut item {
+            a.distinct = true;
+        }
+        // 2 行目の `WHERE` は `22012` になる。1 行目の集合の超過を先に返せば `54000`。
+        let failing = WherePredicate::Expression(Expr::Binary {
+            op: BinOp::Gt,
+            lhs: Box::new(Expr::Binary {
+                op: BinOp::Div,
+                lhs: Box::new(Expr::Number("10".to_string())),
+                rhs: Box::new(Expr::Binary {
+                    op: BinOp::Sub,
+                    lhs: Box::new(Expr::Number("1".to_string())),
+                    rhs: Box::new(Expr::Ident("count".to_string())),
+                }),
+            }),
+            rhs: Box::new(Expr::Number("0".to_string())),
+        });
+        let v = agg_view(vec![item], vec![failing]);
+        let err = run_within(&v, 1_000_000).expect_err("second row");
+        assert_eq!(err.wire_code(), "22012");
+        let err = run_within(&v, 50_000).expect_err("first row");
+        assert_eq!(err.wire_code(), "54000");
     }
 
     #[test]

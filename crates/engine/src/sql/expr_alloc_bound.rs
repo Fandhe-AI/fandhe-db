@@ -160,6 +160,8 @@ fn cast_bound(c: CastFn, a: AllocArg<'_>) -> usize {
                 _ => base,
             }
         }
+        // 文字列表現の復号は入力より長くならない。
+        CastDst::Bytea if matches!(c.from, CastSrc::Text | CastSrc::Bytea) => a.bytes,
         CastDst::Json | CastDst::Jsonb | CastDst::Bytea | CastDst::Array(_) => MAX_VALUE_BYTES,
     }
 }

@@ -266,7 +266,8 @@ fn series_slot_accepts_wide_values_that_fit_and_rejects_those_that_do_not() {
     let join =
         |body: String| format!("SELECT d.id FROM docs d JOIN ({body}) AS x ON d.id = x.r LIMIT 5");
     let series = "FROM generate_series(1, 1) AS s(r)";
-    // `(文, 拒否する上限, 通る上限)`。
+    // `(文, 拒否する上限, 通る上限)`。通る下限は式の評価の上界で決まる。配列は組み立ての上界が
+    // 値より大きく、jsonb の並べ替えキーは解析した木と伸長ぶんを見込むため、余裕を持たせる。
     let cases = [
         (
             join(format!("SELECT s.r, coalesce('{wide}', 'a') AS t {series}")),
@@ -302,7 +303,7 @@ fn series_slot_accepts_wide_values_that_fit_and_rejects_those_that_do_not() {
                 "SELECT s.r, CAST('\\x{hex}' AS bytea) AS b {series}"
             )),
             150_000,
-            8 * 1024 * 1024,
+            1_500_000,
         ),
         // jsonb のソートキーは原本を持ったまま作るため、原本だけなら収まる上限では拒否する。
         (
@@ -310,7 +311,7 @@ fn series_slot_accepts_wide_values_that_fit_and_rejects_those_that_do_not() {
                 "SELECT s.r {series} ORDER BY CAST('{{\"a\":\"{wide}\"}}' AS jsonb)"
             )),
             500_000,
-            8 * 1024 * 1024,
+            2 * 1024 * 1024,
         ),
         // ウィンドウの状態は行ごとに引数の値を持つため、状態の合計を残量で抑える。
         (

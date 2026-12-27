@@ -1989,7 +1989,10 @@ fn eval_window_expr_input(
         V::Null => EvaluatedAggValue::Null,
         V::Float(v) => EvaluatedAggValue::Float(v),
         // 所有値は移し、原本と複製を同時に持たない。
-        V::Text(std::borrow::Cow::Owned(s)) => EvaluatedAggValue::Text(s),
+        V::Text(std::borrow::Cow::Owned(mut s)) => {
+            s.shrink_to_fit();
+            EvaluatedAggValue::Text(s)
+        }
         V::Text(s) => EvaluatedAggValue::Text(aggregate::try_clone_str(s.as_ref())?),
         V::Bool(b) => EvaluatedAggValue::Bool(b),
         V::Date(v) => EvaluatedAggValue::Date(v),
