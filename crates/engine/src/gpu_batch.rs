@@ -1797,10 +1797,10 @@ fn pollster_free_block_on<F: std::future::Future>(fut: F) -> Result<F::Output, (
 
     let waker = Waker::noop();
     let mut cx = Context::from_waker(waker);
-    let mut boxed = Box::pin(fut);
+    let mut pinned = std::pin::pin!(fut);
     let deadline = std::time::Instant::now() + GPU_POLL_DEADLINE;
     loop {
-        match boxed.as_mut().poll(&mut cx) {
+        match pinned.as_mut().poll(&mut cx) {
             Poll::Ready(v) => return Ok(v),
             Poll::Pending => {
                 // deadline 超過は「adapter 列挙・デバイス要求が応答しない」異常と
@@ -1828,10 +1828,10 @@ fn block_on_with_device_poll<F: std::future::Future>(
 
     let waker = Waker::noop();
     let mut cx = Context::from_waker(waker);
-    let mut boxed = Box::pin(fut);
+    let mut pinned = std::pin::pin!(fut);
     let deadline = std::time::Instant::now() + GPU_POLL_DEADLINE;
     loop {
-        if let Poll::Ready(v) = boxed.as_mut().poll(&mut cx) {
+        if let Poll::Ready(v) = pinned.as_mut().poll(&mut cx) {
             return Ok(v);
         }
         // 送信済みコマンド・コールバックを進める。`PollType::Poll`（非ブロッキング）
