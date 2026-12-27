@@ -792,3 +792,61 @@ fn distinct_on_describe_hides_keys_and_rejects_like_execute() {
         assert!(error.contains(&format!("C{code}")), "{sql}: {error}");
     }
 }
+
+/// JOIN の式キーは簡易・拡張クエリで同じ行を返し、隠しキーは Describe に現れない。拒否は
+/// 拡張クエリの Parse／Describe でも同じ SQLSTATE。alice の可視行は id=1 ja・id=2 en・id=3 ja・id=11 xx。
+// サブクエリ・ルーチンを含むキーは未対応の形。
+// tracked: #4586
+// intentional: docs/design/select-distinct-on.md
+#[test]
+fn distinct_on_join_expression_keys_over_simple_and_extended() {
+    let (core, _guard) = new_core_aggregate_docs();
+    let (mut stream, _users_path) = spawn_with_alice(core);
+
+    assert_rows_over_both(
+        &mut stream,
+        "SELECT DISTINCT ON (a.id / 2) a.lang, a.id FROM docs a JOIN docs b ON a.id = b.id \
+         ORDER BY a.id / 2, a.id",
+        &[&["ja", "1"], &["en", "2"], &["xx", "11"]],
+    );
+    assert_rows_over_both(
+        &mut stream,
+        "SELECT DISTINCT ON (upper(a.lang)) a.lang, a.id FROM docs a JOIN docs b ON a.id = b.id \
+         ORDER BY upper(a.lang), a.id DESC",
+        &[&["en", "2"], &["ja", "3"], &["xx", "11"]],
+    );
+
+    for (sql, code) in [
+        (
+            "SELECT DISTINCT ON (a.id + 1) a.lang FROM docs a JOIN docs b ON a.id = b.id \
+             ORDER BY a.id",
+            "42P10",
+        ),
+        (
+            "SELECT DISTINCT ON (nextval('s')) a.lang FROM docs a JOIN docs b ON a.id = b.id",
+            "0A000",
+        ),
+        (
+            "SELECT a.lang FROM docs a JOIN docs b ON a.id = b.id ORDER BY a.id + 1",
+            "42601",
+        ),
+        (
+            "SELECT DISTINCT ON (a.id + $1) a.lang FROM docs a JOIN docs b ON a.id = b.id",
+            "42601",
+        ),
+    ] {
+        send_simple_query(&mut stream, sql);
+        expect_error_response_with_sqlstate(&mut stream, code);
+        assert_eq!(read_ready_for_query_status(&mut stream), b'I', "{sql}");
+
+        send_length_prefixed_message(&mut stream, b'P', &parse_body("", sql, 0));
+        send_length_prefixed_message(&mut stream, b'D', b"S\0");
+        send_length_prefixed_message(&mut stream, b'S', &[]);
+        // 先頭一致は束縛段の検査のため、Parse は通り Describe で返る。
+        if code == "42P10" {
+            assert_eq!(read_message(&mut stream).0, b'1', "{sql}");
+        }
+        expect_error_response_with_sqlstate(&mut stream, code);
+        assert_eq!(read_ready_for_query_status(&mut stream), b'I', "{sql}");
+    }
+}

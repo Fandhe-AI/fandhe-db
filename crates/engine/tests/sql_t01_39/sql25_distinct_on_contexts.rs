@@ -854,6 +854,9 @@ fn from_less_distinct_on_returns_the_single_row() {
 }
 
 /// 不一致・個数超過・併用・未知列の SQLSTATE は全テナントで同一（文言も同一）で、値・テナントを含まない。
+// JOIN の式キーのうち、サブクエリ・ルーチン・集計形は未対応の形。
+// tracked: #4586
+// intentional: docs/design/select-distinct-on.md
 #[test]
 fn error_contract_is_identical_for_all_tenants() {
     let (core, _g) = build("sql25-don-ctx-errors", &ROWS, None);
