@@ -1189,8 +1189,8 @@ thread_local! {
     static SCHEMA_FN: RefCell<Option<(SchemaFnMode, bool)>> = const { RefCell::new(None) };
 }
 
-/// `current_schema` 系の値を現スレッドの束縛へ渡す RAII ガード。読み取り文の入口だけが張り、
-/// スコープの無い文脈（書き込み・DEFAULT・CHECK・索引・定義の本文等）は束縛が `0A000` で拒否する
+/// `current_schema` 系の値を現スレッドの束縛へ渡す RAII ガード。読み取り文と書き込み文の入口が張り、
+/// スコープの無い文脈（DEFAULT・CHECK・索引・定義の本文等）は束縛が `0A000` で拒否する
 /// （fail-closed）。drop で直前の値へ戻す（panic でも他文脈へ漏れない）。
 pub(crate) struct SchemaFnScope {
     prev: Option<(SchemaFnMode, bool)>,

@@ -53,7 +53,13 @@ impl EngineCore {
                 return self.execute_scan_with_sequences(ctx, session, txn, v, None);
             }
         }
-        self.read_only_in_active_txn(ctx, session, txn, locking.statement().clone())
+        // writer の取得はやり直さず、読み取りだけを `current_schema` 系の解決で包む。
+        let txn = &*txn;
+        let writer = Self::schema_fn_writer(txn)?;
+        let statement = locking.statement();
+        self.run_with_schema_fn(ctx, session, writer, statement, |s| {
+            self.read_only_in_active_txn(ctx, s, txn, statement.clone())
+        })
     }
 
     /// autocommit の行ロック句つき `SELECT` を、文単位の暗黙 Tx で実行する。待機方針は暗黙 Tx の
@@ -120,13 +126,25 @@ impl EngineCore {
         // 行を読む本体は実行せず、Describe と同じ列メタデータ導出だけを行う。
         let parsed = super::ParsedSql::Statement(locking.statement().clone());
         // サブクエリを含む `SELECT` は、通常実行と同じ「束縛前にサブクエリを解決」を通す。
-        let columns = match self.describe_with_resolved_subqueries(ctx, session, txn, locking)? {
-            Some(columns) => Some(columns),
-            None => match txn {
-                Some(txn) => self.describe_parsed_in_txn_unscrubbed(session, txn, &parsed)?,
-                None => self.describe_parsed_in_session_unscrubbed(session, &parsed)?,
-            },
+        // サブクエリは実際に評価するため、型だけのスコープではなく値を解決する。
+        let writer = match txn {
+            Some(txn) => Self::schema_fn_writer(txn)?,
+            None => None,
         };
+        let columns =
+            self.run_with_schema_fn(ctx, session, writer, locking.statement(), |session| {
+                Ok(
+                    match self.describe_with_resolved_subqueries(ctx, session, txn, locking)? {
+                        Some(columns) => Some(columns),
+                        None => match txn {
+                            Some(txn) => {
+                                self.describe_parsed_in_txn_unscrubbed(session, txn, &parsed)?
+                            }
+                            None => self.describe_parsed_in_session_unscrubbed(session, &parsed)?,
+                        },
+                    },
+                )
+            })?;
         match columns {
             Some(columns) => Ok(crate::sql::SqlOutcome::Query(
                 crate::sql::exec::QueryResult {
