@@ -427,7 +427,9 @@ fn plan_items(
                 idents.insert(n.clone());
             }
             SelectItem::Expr { expr, .. } => {
-                if super::udf_call::first_non_builtin_call(expr).is_some() {
+                // `current_schema` 系は外側の組み立て側（`join_schema_fn`）だけが置ける。
+                if super::udf_call::first_non_builtin_call_with(expr, false, false, true).is_some()
+                {
                     return Err(SqlSurfaceError::unsupported(
                         "only built-in functions are supported in expression projection items over this view",
                     ));

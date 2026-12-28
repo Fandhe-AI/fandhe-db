@@ -24,6 +24,12 @@ Q SELECT a.id FROM n4530 a JOIN m4530 b ON a.id = b.id AND b.ns = ANY (current_s
 Q SELECT a.id, b.id FROM n4530 a LEFT JOIN m4530 b ON a.id = b.id AND b.ns = current_schema() ORDER BY a.id
 Q SELECT a.id FROM n4530 a RIGHT JOIN m4530 b ON a.id = b.id WHERE a.ns = (current_schemas(false))[1] ORDER BY a.id
 Q SELECT a.id FROM n4530 a FULL JOIN m4530 b ON a.id = b.id WHERE a.ns >= current_schema() OR b.ns = SOME (current_schemas(false)) ORDER BY a.id
+# === JOIN の選択リスト
+Q SELECT current_schema() FROM n4530 a JOIN m4530 b ON a.id = b.id
+Q SELECT a.id, current_schema(), current_schemas(false), (current_schemas(false))[1] FROM n4530 a JOIN m4530 b ON a.id = b.id ORDER BY a.id
+Q SELECT current_schema() AS s, a.id FROM n4530 a LEFT JOIN m4530 b ON a.id = b.id ORDER BY 2 DESC LIMIT 2 OFFSET 1
+Q SELECT current_schema(), count(*) FROM n4530 a JOIN m4530 b ON a.id = b.id
+Q SELECT a.ns, current_schema(), count(*) FROM n4530 a JOIN m4530 b ON a.id = b.id GROUP BY a.ns ORDER BY a.ns
 # === 値が左の JOIN の条件
 Q SELECT a.id FROM n4530 a JOIN m4530 b ON a.id = b.id WHERE current_schema() = a.ns ORDER BY a.id
 Q SELECT a.id FROM n4530 a JOIN m4530 b ON a.id = b.id AND (current_schemas(false))[2] = b.ns ORDER BY a.id

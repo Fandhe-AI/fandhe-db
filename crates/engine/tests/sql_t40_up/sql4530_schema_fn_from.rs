@@ -997,6 +997,8 @@ fn answers_do_not_depend_on_other_tenants() {
         "SELECT s FROM public.ct ORDER BY id",
         "CREATE SEQUENCE public.sq",
         "SELECT nextval('sq') || current_schema() FROM public.n WHERE id = 1",
+        "SELECT a.id, current_schema(), current_schemas(true) FROM public.n a \
+         JOIN public.m b ON a.id = b.id ORDER BY a.id",
     ];
     let mut answers = Vec::new();
     for with_others in [true, false] {
@@ -1355,5 +1357,275 @@ fn distinct_on_stays_closed_in_entries_that_accept_schema_functions() {
         }
         let r = copy_rows(&core, &s, None, inner);
         assert!(r.starts_with("0A000|"), "COPY {inner}: {r}");
+    }
+}
+
+fn columns_and_rows(core: &EngineCore, s: &mut SessionState, sql: &str) -> (String, String) {
+    let r = core
+        .execute_sql_in_session(&ctx("alice"), s, sql)
+        .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    let engine::sql::SqlOutcome::Query(q) = r else {
+        panic!("{sql}: query")
+    };
+    let parsed = core.parse_sql(sql).expect("parse");
+    let described = core
+        .describe_parsed_in_session(s, &parsed)
+        .unwrap_or_else(|e| panic!("{sql}: {e}"))
+        .expect("columns");
+    assert_eq!(q.columns, described, "{sql}");
+    (
+        format!("{:?}", q.columns),
+        format!("{:?}", q.rows.iter().map(|r| &r.cells).collect::<Vec<_>>()),
+    )
+}
+
+/// JOIN の選択リストの定数項目は、値・列名・型が FROM なしと単一表の形に一致し、行は定数項目の無い
+/// 同じ JOIN と一致する。
+#[test]
+fn join_select_list_accepts_schema_functions() {
+    let (core, _g) = world("sql4530-join-list", false);
+    let mut s = session_for("alice");
+    run(&core, &mut s, "SET search_path TO s0, public");
+    for item in [
+        "current_schema()",
+        "current_schemas(false)",
+        "current_schemas(true)",
+        "current_schemas(NULL)",
+        "(current_schemas(false))[1]",
+        "current_schema() AS sch",
+    ] {
+        let (single_cols, _) = columns_and_rows(
+            &core,
+            &mut s,
+            &format!("SELECT {item} FROM public.n WHERE id = 1"),
+        );
+        let (fromless_cols, _) = columns_and_rows(&core, &mut s, &format!("SELECT {item}"));
+        assert_eq!(single_cols, fromless_cols, "{item}");
+        let tail = "FROM public.n a JOIN public.m b ON a.id = b.id WHERE a.ns = 'public'";
+        let (cols, got) = columns_and_rows(&core, &mut s, &format!("SELECT {item} {tail}"));
+        assert_eq!(cols, single_cols, "{item}");
+        let (_, want) = columns_and_rows(
+            &core,
+            &mut s,
+            &format!("SELECT {item} FROM public.n WHERE id = 1"),
+        );
+        assert_eq!(got, want, "{item}");
+    }
+}
+
+/// 列の項目と混ぜた形は、定数を抜いた同じ JOIN の行・順序に、定数の列を足したものになる。
+#[test]
+fn join_select_list_keeps_rows_order_and_limits() {
+    let (core, _g) = world("sql4530-join-list-rows", false);
+    let mut s = session_for("alice");
+    run(&core, &mut s, "SET search_path TO s0, public");
+    let ab = "FROM public.n a JOIN public.m b ON a.id = b.id";
+    let cs = "current_schema()";
+    // (定数項目つきの文, 定数を抜いた文, 定数の位置)
+    let cases: Vec<(String, String, Vec<usize>)> = vec![
+        (
+            format!("SELECT {cs}, a.id {ab} ORDER BY a.id"),
+            format!("SELECT a.id {ab} ORDER BY a.id"),
+            vec![0],
+        ),
+        (
+            format!("SELECT a.id, {cs}, b.id {ab} ORDER BY 3 DESC"),
+            format!("SELECT a.id, b.id {ab} ORDER BY 2 DESC"),
+            vec![1],
+        ),
+        (
+            format!("SELECT {cs}, a.id AS k, {cs} AS z {ab} ORDER BY k DESC LIMIT 2 OFFSET 1"),
+            format!("SELECT a.id AS k {ab} ORDER BY k DESC LIMIT 2 OFFSET 1"),
+            vec![0, 2],
+        ),
+        (
+            format!("SELECT a.id, {cs} FROM public.n a LEFT JOIN public.m b ON a.ns = b.ns ORDER BY 1"),
+            "SELECT a.id FROM public.n a LEFT JOIN public.m b ON a.ns = b.ns ORDER BY 1".to_string(),
+            vec![1],
+        ),
+        (
+            format!("SELECT a.id, {cs} FROM public.n a FULL JOIN public.m b ON a.ns = b.ns ORDER BY a.id"),
+            "SELECT a.id FROM public.n a FULL JOIN public.m b ON a.ns = b.ns ORDER BY a.id".to_string(),
+            vec![1],
+        ),
+        (
+            format!("SELECT ns, {cs} FROM public.n a JOIN public.m b USING (ns) ORDER BY ns"),
+            "SELECT ns FROM public.n a JOIN public.m b USING (ns) ORDER BY ns".to_string(),
+            vec![1],
+        ),
+        (
+            format!("SELECT {cs}, a.id FROM public.n a, public.m b WHERE a.id = b.id ORDER BY 2"),
+            "SELECT a.id FROM public.n a, public.m b WHERE a.id = b.id ORDER BY 1".to_string(),
+            vec![0],
+        ),
+        (
+            format!("SELECT a.ns, {cs}, count(*) {ab} GROUP BY a.ns ORDER BY 3, a.ns"),
+            format!("SELECT a.ns, count(*) {ab} GROUP BY a.ns ORDER BY 2, a.ns"),
+            vec![1],
+        ),
+        (
+            format!("SELECT {cs}, count(*) {ab} WHERE a.ns = {cs}"),
+            format!("SELECT count(*) {ab} WHERE a.ns = {cs}"),
+            vec![0],
+        ),
+        (
+            format!("SELECT a.id, {cs} {ab} AND b.ns = {cs}"),
+            format!("SELECT a.id {ab} AND b.ns = {cs}"),
+            vec![1],
+        ),
+    ];
+    for (sql, base, constants) in cases {
+        let (_, got) = columns_and_rows(&core, &mut s, &sql);
+        let (_, want) = columns_and_rows(&core, &mut s, &base);
+        let split = |r: &str| -> Vec<Vec<String>> {
+            r.trim_start_matches('[')
+                .trim_end_matches(']')
+                .split("], [")
+                .map(|row| row.split(", ").map(str::to_string).collect())
+                .collect()
+        };
+        let stripped: Vec<Vec<String>> = split(&got)
+            .into_iter()
+            .map(|row| {
+                row.into_iter()
+                    .enumerate()
+                    .filter_map(|(i, cell)| {
+                        if constants.contains(&i) {
+                            assert_eq!(cell, "Text(\"s0\")", "{sql}");
+                            None
+                        } else {
+                            Some(cell)
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        assert_eq!(stripped, split(&want), "{sql}");
+    }
+    // 一時表との結合の応答は、定数項目の有無で変わらない。
+    run(
+        &core,
+        &mut s,
+        "CREATE TEMP TABLE tmp (id BIGINT PRIMARY KEY)",
+    );
+    let tail = "FROM tmp t JOIN public.n a ON t.id = a.id";
+    assert_eq!(
+        run(&core, &mut s, &format!("SELECT current_schema() {tail}")),
+        run(&core, &mut s, &format!("SELECT a.id {tail}"))
+    );
+}
+
+/// 結果行数の上限は、定数項目の無い同じ JOIN と同じく本文の `LIMIT` で決まる。
+#[test]
+fn join_select_list_keeps_the_row_cap() {
+    let (core, _g) = world("sql4530-join-list-cap", false);
+    let mut s = session_for("alice");
+    for t in ["big1", "big2"] {
+        auto(
+            &core,
+            "alice",
+            &format!("CREATE TABLE {t} (id BIGINT PRIMARY KEY, k BIGINT)"),
+        );
+        let values: Vec<String> = (0..120).map(|i| format!("({i}, 1)")).collect();
+        auto(
+            &core,
+            "alice",
+            &format!("INSERT INTO {t} (id, k) VALUES {}", values.join(", ")),
+        );
+    }
+    let tail = "FROM big1 a JOIN big2 b ON a.k = b.k";
+    for slice in ["", " LIMIT 5", " LIMIT 5 OFFSET 14000", " OFFSET 14395"] {
+        let base = run(&core, &mut s, &format!("SELECT a.id {tail}{slice}"));
+        for items in ["a.id, current_schema()", "current_schema()"] {
+            let got = run(&core, &mut s, &format!("SELECT {items} {tail}{slice}"));
+            assert_eq!(
+                got.starts_with("rows"),
+                base.starts_with("rows"),
+                "{items}{slice}: {got:.80} / {base:.80}"
+            );
+            if !base.starts_with("rows") {
+                assert_eq!(got, base, "{items}{slice}");
+            }
+        }
+    }
+}
+
+/// 準備済み文は Execute の時点の `search_path` と同じ Tx の未 commit の SCHEMA に追随する。
+#[test]
+fn join_select_list_follows_path_and_uncommitted_schema() {
+    let (core, _g) = world("sql4530-join-list-prep", false);
+    let mut s = session_for("alice");
+    let sql = "SELECT a.id, current_schema() FROM public.n a JOIN public.m b ON a.id = b.id \
+               WHERE a.ns = 'public'";
+    let prepared = core.parse_sql_prepared(sql).expect("parse");
+    let described = core
+        .describe_prepared_in_session(&s, &prepared)
+        .expect("describe")
+        .expect("columns");
+    for path in ["public", "s0, public"] {
+        run(&core, &mut s, &format!("SET search_path TO {path}"));
+        let parsed = core.bind_prepared(&prepared, &[]).expect("bind");
+        let outcome = core
+            .execute_parsed_in_session(&ctx("alice"), &mut s, &parsed)
+            .expect("execute");
+        let engine::sql::SqlOutcome::Query(q) = outcome else {
+            panic!("query")
+        };
+        assert_eq!(q.columns, described, "{path}");
+        let first = path.split(',').next().unwrap_or_default();
+        assert!(
+            format!("{:?}", q.rows[0].cells).contains(&format!("Text(\"{first}\")")),
+            "{path}"
+        );
+    }
+    let mut t = core.new_session_transaction();
+    tx_ok(&core, &mut s, &mut t, "BEGIN");
+    tx_ok(&core, &mut s, &mut t, "SET search_path TO fresh, public");
+    tx_ok(&core, &mut s, &mut t, "CREATE SCHEMA fresh");
+    let r = verdict(&tx_as(
+        &core,
+        "alice",
+        &mut s,
+        &mut t,
+        "SELECT current_schema() FROM public.n a JOIN public.m b ON a.id = b.id WHERE a.ns = 'public'",
+    ));
+    assert!(r.contains("Text(\"fresh\")"), "{r}");
+    tx_ok(&core, &mut s, &mut t, "ROLLBACK");
+}
+
+/// 受理しない形は固定の拒否に保ち、内部エラーにしない（内側・定義の文脈を含む）。
+// tracked: #4530
+#[test]
+fn join_select_list_closed_shapes() {
+    let (core, _g) = world("sql4530-join-list-closed", false);
+    let mut s = session_for("alice");
+    let tail = "FROM public.n a JOIN public.m b ON a.id = b.id";
+    let cs = "current_schema()";
+    for sql in [
+        format!("SELECT *, {cs} {tail}"),
+        format!("SELECT DISTINCT a.id, {cs} {tail}"),
+        format!("SELECT DISTINCT ON (a.id) a.id, {cs} {tail}"),
+        format!("SELECT a.id || 'x', {cs} {tail}"),
+        format!("SELECT {cs} || 'x', a.id {tail}"),
+        format!("SELECT row_number() OVER (), {cs} {tail}"),
+        format!("SELECT a.id, {cs} {tail} ORDER BY 2"),
+        format!("SELECT a.id, {cs} AS z {tail} ORDER BY z"),
+        format!("SELECT a.id, {cs} {tail} ORDER BY current_schema"),
+        format!("SELECT a.id, {cs} {tail} ORDER BY 3"),
+        format!("SELECT {cs} {tail} GROUP BY a.id"),
+        format!("SELECT a.id, {cs} {tail} UNION SELECT a.id, {cs} {tail}"),
+        format!("EXPLAIN SELECT a.id, {cs} {tail}"),
+        format!("COPY (SELECT a.id, {cs} {tail}) TO STDOUT"),
+        format!("DECLARE c CURSOR FOR SELECT a.id, {cs} {tail}"),
+        format!("INSERT INTO n (id, ns) SELECT a.id + 100, {cs} {tail}"),
+        format!("CREATE TABLE copied AS SELECT a.id, {cs} {tail}"),
+        format!("CREATE VIEW vx AS SELECT a.id, {cs} {tail}"),
+        format!("WITH x AS (SELECT a.id, {cs} {tail}) SELECT id FROM x"),
+    ] {
+        let r = run(&core, &mut s, &sql);
+        assert!(
+            r.starts_with("42601|") || r.starts_with("0A000|"),
+            "{sql}: {r}"
+        );
     }
 }

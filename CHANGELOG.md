@@ -9,6 +9,7 @@
 
 ### Changed
 
+- `current_schema()`・`current_schemas()` を結合 DML（`UPDATE ... FROM`・`DELETE ... USING`）の `WHERE`、`MERGE` の `ON`・`WHEN ... AND`、JOIN の選択リストで受理した（Issue #4530・TABLE-27 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P6 の実装（#4530）」）。公開 API の変更はない。**挙動の変更**: 従来の `42601` が結果を返す。
 - `GROUP BY` を持つ JOIN の `DISTINCT ON` で、ON キーと `ORDER BY` に集計呼び出し 1 つ（選択リストに無い集計を含む）と `GROUP BY` キー列だけを読む組み込みの式を受理した（Issue #4586・SQL-25 ポインタ。判断は [select-distinct-on.md](docs/design/select-distinct-on.md) §10）。公開 API の変更はない。
   BREAKING CHANGE: 従来の `0A000`／`42601` が結果を返す。拒否のままの形も SQLSTATE が変わる（`GROUP BY` キー以外の列を読む式は `42803`、集計を含む未対応の `ORDER BY` キーは `42601` から `0A000`）。
 - 選択リストの `unnest`・`generate_subscripts`、`FROM` の `LATERAL` を付けない `unnest` と複数引数の `unnest`、JOIN の選択リストの順位付け窓関数を受理した（Issue #4533・SQL-62・SQL-64 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P10 の実装（#4533）」）。

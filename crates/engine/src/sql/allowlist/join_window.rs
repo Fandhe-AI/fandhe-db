@@ -100,7 +100,7 @@ fn window_item(item: &[Token], body: &mut Vec<Vec<Token>>) -> Option<(Vec<Token>
 
 /// JOIN の本文の射影を、先頭の relation の 1 列へ差し替える。権限の判定は表の単位（どの列を選んでも
 /// 同じ）で、行は参照者に見える結合結果のまま変わらない。列を引けない relation は `false`。
-fn project_one_column(
+pub(super) fn project_one_column(
     body: &mut Statement,
     lookup: &impl TableLookup,
 ) -> Result<bool, SqlSurfaceError> {

@@ -36,6 +36,7 @@ use crate::sql::using_operation_id::OperationId;
 use crate::sql::where_negation::{expr_node_count, negate_conjunction};
 
 mod grouped_window;
+mod join_schema_fn;
 mod join_window;
 mod select_srf;
 // 要素つき `CREATE SCHEMA` の要素分割・構文検証（TABLE-27・Issue #3286）。
@@ -4037,8 +4038,9 @@ pub(crate) enum BufferedOrigin {
     /// 選択リストの集合返却関数（`select_srf`）。本文は素の `SELECT`／JOIN で、呼び出し段の
     /// `ResultLimits` で実行する（展開前後とも上限の超過は `54000`）。
     SelectSrf,
-    /// JOIN の選択リストの順位付け窓関数（`join_window`）。本文は JOIN で、呼び出し段の
-    /// `ResultLimits` で実行する。出力列名の復元は `sql::view_buffered::plan_outer`。
+    /// JOIN の選択リストを外側で組み立てる経路（順位付け窓関数の `join_window`・`current_schema` 系の
+    /// `join_schema_fn`）。本文は JOIN で、呼び出し段の `ResultLimits` で実行する。出力列名の復元は
+    /// `sql::view_buffered::plan_outer`。
     JoinWindow,
 }
 
@@ -30822,7 +30824,7 @@ fn buffered_scan_statement_with(
     shape: ParsedScanShape,
     allow_items: bool,
 ) -> Result<Statement, SqlSurfaceError> {
-    let outer = buffered_scan_outer_with(shape, allow_items)?;
+    let outer = buffered_scan_outer_with(shape, allow_items, false)?;
     Ok(Statement::BufferedView(ValidatedBufferedView {
         view_name,
         body,
@@ -30835,14 +30837,16 @@ fn buffered_scan_statement_with(
 /// [`buffered_scan_statement`] の外側部分（行形）の組み立てと検証。データ変更 CTE の主クエリ
 /// （SQL-63・Issue #1876）も本文が `Statement` でない同じ外側を使うため、検証規則をここに共有する。
 fn buffered_scan_outer(shape: ParsedScanShape) -> Result<BufferedOuter, SqlSurfaceError> {
-    buffered_scan_outer_with(shape, false)
+    buffered_scan_outer_with(shape, false, false)
 }
 
-/// [`buffered_scan_outer`] の本体（`allow_items` は [`buffered_scan_statement_with`] を参照）。
+/// [`buffered_scan_outer`] の本体（`allow_items` は [`buffered_scan_statement_with`] を参照。
+/// `allow_schema_fns` は `join_schema_fn` だけが真にする）。
 /// 式項目はウィンドウ項目・UDF 呼び出し・サブクエリと併用できない。
 fn buffered_scan_outer_with(
     mut shape: ParsedScanShape,
     allow_items: bool,
+    allow_schema_fns: bool,
 ) -> Result<BufferedOuter, SqlSurfaceError> {
     check_main_distinct_on_prefix(&shape)?;
     // `DISTINCT ON` の序数キーは評価後射影形の外側が解決できないため、投影位置の列キーへ解決する。
@@ -30865,9 +30869,13 @@ fn buffered_scan_outer_with(
                 && shape.window_items.is_empty()
                 && items.iter().all(|i| match i {
                     SelectItem::Column(n) => n != "*",
-                    SelectItem::Expr { expr, .. } => {
-                        super::udf_call::first_non_builtin_call(expr).is_none()
-                    }
+                    SelectItem::Expr { expr, .. } => super::udf_call::first_non_builtin_call_with(
+                        expr,
+                        false,
+                        false,
+                        allow_schema_fns,
+                    )
+                    .is_none(),
                 })
         }
         _ => true,
@@ -33631,6 +33639,10 @@ fn validate_sql_tokens_impl(
         }
         // JOIN の選択リストの順位付け窓関数（`join_window`）。
         if let Some(stmt) = join_window::try_build(tokens, lookup, limits)? {
+            return Ok(stmt);
+        }
+        // JOIN の選択リストの `current_schema` 系（`join_schema_fn`）。
+        if let Some(stmt) = join_schema_fn::try_build(tokens, lookup, limits)? {
             return Ok(stmt);
         }
         // Issue #2220: FROM が集合返却関数の呼び出し 1 件の `SELECT`（`sql::function_scan`）。
