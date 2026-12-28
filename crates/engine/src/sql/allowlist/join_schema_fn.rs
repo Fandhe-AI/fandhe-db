@@ -12,9 +12,9 @@ use super::*;
 
 /// 選択リストの 1 項目。
 enum Item<'a> {
-    /// 本文に残す列参照か集計呼び出し（`name` は `ORDER BY` が指しうる出力名）。
+    /// 本文に残す列参照か集計呼び出し。
     Body(&'a [Token]),
-    /// 外側へ移す 2 関数の項目（`name` は別名か既定の列名）。
+    /// 外側へ移す 2 関数の項目。`name` は別名か既定の列名で、`ORDER BY` がこれを指す文は受理しない。
     SchemaFn { tokens: &'a [Token], name: &'a str },
 }
 

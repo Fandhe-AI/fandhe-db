@@ -1800,3 +1800,180 @@ fn join_constant_items_stay_closed_on_derived_and_lateral_sources() {
         assert!(got.starts_with("42601|"), "{tail}: {got}");
     }
 }
+
+/// 定数項目の有無だけが違う 2 文を比べる。定数列を抜けば列メタと行が一致し、エラーなら同じ応答になる。
+/// 戻り値は食い違いの説明（一致なら `None`）。内部名はどちらの入口の応答にも出ない。
+fn constant_item_diff(
+    core: &EngineCore,
+    s: &mut SessionState,
+    base: &str,
+    sql: &str,
+    constants: &[usize],
+) -> Option<String> {
+    let mut eval = |sql: &str| {
+        let executed = core.execute_sql_in_session(&ctx("alice"), s, sql);
+        let described = core
+            .parse_sql(sql)
+            .and_then(|p| core.describe_parsed_in_session(s, &p));
+        let shown = format!("{} / {described:?}", verdict(&executed));
+        assert!(
+            !shown.contains("srfc") && !shown.contains('\u{1}') && !shown.contains("\\u{1}"),
+            "internal name leaked: {sql}: {shown}"
+        );
+        (executed, described)
+    };
+    let (want, want_described) = eval(base);
+    let (got, got_described) = eval(sql);
+    let (Ok(engine::sql::SqlOutcome::Query(want)), Ok(engine::sql::SqlOutcome::Query(got))) =
+        (&want, &got)
+    else {
+        let (want, got) = (verdict(&want), verdict(&got));
+        return (want != got).then(|| format!("{sql}\n  base: {want:.200}\n  got: {got:.200}"));
+    };
+    let strip = |i: &usize| !constants.contains(i);
+    let columns: Vec<_> = got
+        .columns
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| strip(i))
+        .map(|(_, c)| c.clone())
+        .collect();
+    let rows: Vec<Vec<_>> = got
+        .rows
+        .iter()
+        .map(|r| {
+            r.cells
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| strip(i))
+                .map(|(_, c)| c.clone())
+                .collect()
+        })
+        .collect();
+    let want_rows: Vec<_> = want.rows.iter().map(|r| r.cells.clone()).collect();
+    assert_eq!(
+        want_described.ok().flatten(),
+        Some(want.columns.clone()),
+        "{base}"
+    );
+    assert_eq!(
+        got_described.ok().flatten(),
+        Some(got.columns.clone()),
+        "{sql}"
+    );
+    (columns != want.columns || rows != want_rows).then(|| {
+        format!(
+            "{sql}\n  base: {:?} {want_rows:?}\n  got: {columns:?} {rows:?}",
+            want.columns
+        )
+    })
+}
+
+/// 本文の列は型（`VECTOR`・配列を含む）・項目の種類・キー・JOIN の種類によらず、定数項目の無い
+/// 同じ JOIN と同じ列メタ・行・エラーになる。
+#[test]
+fn join_select_list_carries_every_body_column_type() {
+    let (core, _g) = world("sql4530-join-list-types", false);
+    let mut s = session_for("alice");
+    for q in [
+        "CREATE TABLE va (id BIGINT PRIMARY KEY, ns TEXT, e VECTOR(3), tags TEXT[])",
+        "CREATE TABLE vb (id BIGINT PRIMARY KEY, ns TEXT, e VECTOR(3), tags TEXT[])",
+        "CREATE TABLE vc (id BIGINT PRIMARY KEY)",
+        "INSERT INTO va (id, ns, e, tags) VALUES (1, 'public', '[1,2,3]', ARRAY['x']), \
+         (2, 's0', NULL, NULL), (3, NULL, '[3,2,1]', ARRAY['y', 'z'])",
+        "INSERT INTO vb (id, ns, e, tags) VALUES (1, 'public', '[4,5,6]', ARRAY['w']), \
+         (4, 's0', '[6,5,4]', ARRAY['v'])",
+        "INSERT INTO vc (id) VALUES (1)",
+    ] {
+        auto(&core, "alice", q);
+    }
+    let on = "FROM va a JOIN vb b ON a.id = b.id";
+    let tails = [
+        on.to_string(),
+        "FROM va a LEFT JOIN vb b ON a.id = b.id".to_string(),
+        "FROM va a RIGHT JOIN vb b ON a.id = b.id".to_string(),
+        "FROM va a FULL JOIN vb b ON a.id = b.id".to_string(),
+        "FROM va a CROSS JOIN vc b".to_string(),
+        "FROM va a, vb b WHERE a.id = b.id".to_string(),
+        "FROM va a JOIN vb b USING (id)".to_string(),
+        "FROM va a JOIN va b ON a.id = b.id".to_string(),
+        format!("{on} JOIN vc c ON a.id = c.id"),
+        "FROM public.va a JOIN public.vb b ON a.id = b.id".to_string(),
+    ];
+    let lists = [
+        "a.e",
+        "a.tags",
+        "a.e, a.tags",
+        "a.e AS v, a.tags AS t, a.id",
+        "a.id, a.id, a.ns",
+        "tags, a.ns",
+        "a.*",
+        "a.*, a.id",
+        "*",
+        "a.id + 1",
+    ];
+    let cs = "current_schema()";
+    let mut diffs = Vec::new();
+    for tail in &tails {
+        for list in lists {
+            let base = format!("SELECT {list} {tail}");
+            let n = list.split(", ").count();
+            for (sql, at) in [
+                (format!("SELECT {cs}, {list} {tail}"), 0),
+                (format!("SELECT {list}, {cs} {tail}"), n),
+            ] {
+                // `*` と式は受理しない（下の `join_select_list_closed_shapes`）。
+                if list.contains('*') || list.contains('+') {
+                    let r = run(&core, &mut s, &sql);
+                    assert!(
+                        r.starts_with("42601|") || r.starts_with("0A000|"),
+                        "{sql}: {r}"
+                    );
+                    continue;
+                }
+                diffs.extend(constant_item_diff(&core, &mut s, &base, &sql, &[at]));
+            }
+        }
+    }
+    // キーの形（`{k}` は定数項目の後ろの 1 番目の本文項目の序数）。
+    let lists = [
+        ("a.id, a.e, a.tags", "{k}"),
+        ("a.id AS k, a.e, b.tags", "k"),
+    ];
+    for (list, named) in lists {
+        for key in [named, "a.id DESC", "a.e", "a.tags", "a.id + 0", "(1)", "e"] {
+            for limit in ["", " LIMIT 2 OFFSET 1"] {
+                let order = format!("ORDER BY {key}{limit}");
+                let base = format!("SELECT {list} {on} {}", order.replace("{k}", "1"));
+                let sql = format!("SELECT {cs}, {list} {on} {}", order.replace("{k}", "2"));
+                diffs.extend(constant_item_diff(&core, &mut s, &base, &sql, &[0]));
+            }
+        }
+    }
+    // 集計（結果が `VECTOR` の形を含む）と `GROUP BY`。
+    for (list, tail) in [
+        ("count(*)", ""),
+        ("sum(a.id), avg(a.id), min(a.ns), max(a.ns)", ""),
+        ("sum(a.e), avg(a.e)", ""),
+        ("count(a.e), count(a.tags)", ""),
+        ("min(a.e)", ""),
+        ("max(a.tags)", ""),
+        ("array_agg(a.tags)", ""),
+        ("string_agg(a.ns, ',')", ""),
+        ("count(*) FILTER (WHERE a.id > 0)", ""),
+        ("sum(a.id) + 1", ""),
+        ("a.ns, sum(a.e)", " GROUP BY a.ns ORDER BY a.ns"),
+        ("a.e, count(*)", " GROUP BY a.e"),
+        ("a.tags, count(*)", " GROUP BY a.tags"),
+    ] {
+        let base = format!("SELECT {list} {on}{tail}");
+        let sql = format!("SELECT {cs}, {list} {on}{tail}");
+        diffs.extend(constant_item_diff(&core, &mut s, &base, &sql, &[0]));
+    }
+    // 選択リストの集合返却関数も本文の列を内部名で受ける層。
+    for list in ["a.e, unnest(a.tags)", "a.tags, unnest(a.tags)"] {
+        let r = run(&core, &mut s, &format!("SELECT {list} {on}"));
+        assert!(r.starts_with("rows"), "{list}: {r}");
+    }
+    assert!(diffs.is_empty(), "{}\n{}", diffs.len(), diffs.join("\n"));
+}

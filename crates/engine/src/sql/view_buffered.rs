@@ -412,14 +412,14 @@ fn meta_named(meta: &ColumnMeta, name: &str) -> ColumnMeta {
 /// 外側の式項目を本文の結果列（合成スキーマ）へ束縛する。
 /// - 受理: 組み込み関数だけの式と列参照（`*` との併用は不可）
 /// - 拒否: 本文が公開しない列（疑似列 `id` を含む）は `22000`、UDF 呼び出しは `42601`
-/// - `allow_schema_fns`: `current_schema` 系を許す（`origin = JoinWindow` の層で真。`join_schema_fn` と
-///   `join_window` が組む層）
+/// - `join_layer`: `origin = JoinWindow` の層。`current_schema` 系を許し、列の項目は束縛せず本文の列を
+///   そのまま運ぶ（式で評価できない型の列も内部名のまま解決できる）
 fn plan_items(
     body_columns: &[ColumnMeta],
     view_name: &str,
     items: &[SelectItem],
     udfs: &UdfRegistry,
-    allow_schema_fns: bool,
+    join_layer: bool,
 ) -> Result<ItemsPlan, SqlSurfaceError> {
     let mut idents = HashSet::new();
     let mut expr_idents = HashSet::new();
@@ -434,13 +434,8 @@ fn plan_items(
                 idents.insert(n.clone());
             }
             SelectItem::Expr { expr, .. } => {
-                if super::udf_call::first_non_builtin_call_with(
-                    expr,
-                    false,
-                    false,
-                    allow_schema_fns,
-                )
-                .is_some()
+                if super::udf_call::first_non_builtin_call_with(expr, false, false, join_layer)
+                    .is_some()
                 {
                     return Err(SqlSurfaceError::unsupported(
                         "only built-in functions are supported in expression projection items over this view",
@@ -460,16 +455,28 @@ fn plan_items(
     check_unambiguous(body_columns, &idents)?;
     let (schema, _types) = synth_schema(view_name, body_columns);
     let mut budget = super::udf_call::MAX_EXPR_NODES;
-    let bound = super::parser::bind_projection(
-        &Projection::Items(items.to_vec()),
-        &schema,
-        udfs,
-        &mut budget,
-    )?;
-    let mut out = Vec::with_capacity(bound.len());
-    let mut columns = Vec::with_capacity(bound.len());
+    let carried = |item: &SelectItem| match item {
+        SelectItem::Column(n) if join_layer => names.iter().position(|name| name == n),
+        _ => None,
+    };
+    let to_bind: Vec<SelectItem> = items
+        .iter()
+        .filter(|item| carried(item).is_none())
+        .cloned()
+        .collect();
+    let mut bound =
+        super::parser::bind_projection(&Projection::Items(to_bind), &schema, udfs, &mut budget)?
+            .into_iter();
+    let mut out = Vec::with_capacity(items.len());
+    let mut columns = Vec::with_capacity(items.len());
     let mut exprs = Vec::new();
-    for col in bound {
+    for item in items {
+        if let Some(index) = carried(item) {
+            columns.push(body_columns.get(index).ok_or_else(internal_error)?.clone());
+            out.push(OutCol::Plain(index));
+            continue;
+        }
+        let col = bound.next().ok_or_else(internal_error)?;
         match col {
             super::parser::ProjectedColumn::Column { index, name } => {
                 let meta = body_columns.get(index).ok_or_else(internal_error)?;

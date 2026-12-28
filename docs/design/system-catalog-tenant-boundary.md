@@ -444,7 +444,7 @@ libpq の実測（`scripts/target_session_attrs_compare.sh`。`postgres:17.11` �
 - 内側の読み取りでも受理する: `EXPLAIN`（`FORMAT JSON`・`VERBOSE`・`ANALYZE` を含む）の対象の `SELECT`、`COPY (SELECT ...) TO STDOUT`、`DECLARE ... CURSOR` の問い合わせ、`INSERT ... SELECT`（`EXPLAIN [ANALYZE]` を含む）と `CREATE TABLE ... AS` の内側、採番項目の式
 - JOIN の条件（`ON`・`WHERE`）は専用の葉で、`<列> {= < <= > >=} current_schema()`／`(current_schemas(b))[n]`／`ANY|SOME (current_schemas(b))` と、前 2 つの値を左に書いた形（演算子を反転して同じ葉にする）だけを受理する。`b` は定数に限り、左辺の裸の `true`・`false`・`null` は列名として読まない。添字の `n` は数値リテラルに限る（葉は左辺の表へ押し下げるため、列名を含む式を通すと別の表の列や曖昧な列を黙って解決する）。`ALL` は空配列で NULL でも真になり、外部結合の簡約の前提（葉は NULL で偽）を壊すため受理しない
 - 結合 DML の `WHERE` と `MERGE` の `ON`・`WHEN ... AND` は JOIN の条件と同じ葉を受理する。結合 DML の `WHERE` はさらに `<>`／`!=`（`ANY` を除く）と `NOT` を受理し、比較演算子の反転（`=` は `<` と `>` の OR）で表すため、NULL の行と NULL になる値は対象にならない。`ANY`／`SOME` の否定は `ALL` が要るため受理しない。結合 DML の `FROM` の中の `JOIN ... ON` は受理しない
-- JOIN の選択リストは `current_schema()`・`current_schemas(<定数>)`・`(current_schemas(<定数>))[<数値>]`（`AS` 別名可）を、列参照と集計に混ぜて受理する。項目を抜いた JOIN を本文、定数を戻す射影を外側にした評価後射影へ書き換えるため（`sql/allowlist/join_schema_fn.rs`）、`GROUP BY`・`ORDER BY`・`LIMIT`・`OFFSET` と行数の上限は定数項目の無い同じ JOIN と同じになる。この形は値を本文の実行の前に解決し、JOIN は 1 回だけ実行する。定数項目を指す `ORDER BY`・`GROUP BY`（名前・序数）、`*`・`DISTINCT`・窓関数・集合演算との併用、定数項目しか無い `GROUP BY`／`HAVING` は受理しない。最上位の文だけで受理し、`EXPLAIN`・`COPY`・`DECLARE`・`INSERT ... SELECT`・CTAS などの内側では受理しない
+- JOIN の選択リストは `current_schema()`・`current_schemas(<定数>)`・`(current_schemas(<定数>))[<数値>]`（`AS` 別名可）を、列参照と集計に混ぜて受理する。項目を抜いた JOIN を本文、定数を戻す射影を外側にした評価後射影へ書き換え（`sql/allowlist/join_schema_fn.rs`）、外側は本文の列を型によらずそのまま運ぶため（`VECTOR`・配列の列と集計を含む）、`GROUP BY`・`ORDER BY`・`LIMIT`・`OFFSET` と行数の上限は定数項目の無い同じ JOIN と同じになる。この形は値を本文の実行の前に解決し、JOIN は 1 回だけ実行する。定数項目を指す `ORDER BY`・`GROUP BY`（名前・序数）、`*`・`DISTINCT`・窓関数・集合演算との併用、定数項目しか無い `GROUP BY`／`HAVING` は受理しない。最上位の文だけで受理し、`EXPLAIN`・`COPY`・`DECLARE`・`INSERT ... SELECT`・CTAS などの内側では受理しない
 - `current_schemas` の引数は真偽の定数（裸の `true`・`false`・`NULL` と `boolean` を付けた定数）だけ。列名や式は、名前が `t`・`f` でも、引用付きの `"true"`・`"false"`・`"null"` でも定数として読まず拒否する（FROM のある文は `0A000`。JOIN の条件の裸の列名は `42601`。FROM の無い形の裸の列名は `42703`。引用付きの語を定数として読まないよう、字句段がこの引数の引用の印を残す。制限: CTE 並びの `,` の後ろや `AS` の無い別名として `current_schemas (\"true\")` と書いた列の並びは、呼び出しと区別できず受理しないことがある）
 - 開く位置は、最上位の読み取り文、書き込み文の式、行ロック句つき `SELECT`、上の内側の読み取りの区間（`core/schema_fn_scope.rs`）。`INSERT ... SELECT` の内側とデータ変更 CTE の主クエリが開かない形なら、外側の値を隠し、Describe も Execute と同じく閉じる。定義の文脈・`INSERT ... VALUES` の要素・再帰 CTE・`FROM` の関数呼び出し・分割実行（`PARTITIONED`）の文は閉じたまま（固定文言の `0A000` か既存の SQLSTATE）
 - やり直すのは内側の読み取りだけで、台帳の照合・記録、カーソルの登録、`WITH HOLD` の前提の記録、行の書き込みは包まない。採番項目の式は、やり直さず採番の前に値を解決する
@@ -473,6 +473,7 @@ libpq の実測（`scripts/target_session_attrs_compare.sh`。`postgres:17.11` �
 | 結合 DML の `WHERE` の `ANY` の否定 | 受理 | `42601` |
 | JOIN の選択リストの 2 関数を内側の読み取り（`EXPLAIN`・`COPY`・`DECLARE`・`INSERT ... SELECT`・CTAS）で使う | 受理 | `42601`・`0A000` |
 | 一時表どうしの JOIN の選択リストの 2 関数 | 受理 | `0A000` |
+| JOIN の選択リストの 2 関数と行ロック句（`FOR UPDATE` など）の併用 | 受理 | `0A000` |
 | `FROM` が派生表・`LATERAL` の JOIN の選択リストの 2 関数 | 受理 | `42601` |
 | `MERGE` の条件の `<>`・`NOT`、結合 DML の `FROM` の中の `JOIN ... ON` の葉 | 受理 | `42601` |
 | ビュー・matview の本文での使用 | 受理 | `0A000` |
@@ -522,6 +523,7 @@ JOIN の選択リスト（`accept.scn`）と結合 DML・`MERGE` の葉（`write
 | JOIN の選択リストの式 | 選択リストは列参照と集計だけを受け付ける。行に依存しない 2 関数の項目だけを外側へ移している |
 | JOIN の選択リストの 2 関数の内側の読み取り | 書き換えはセッション最上位の入口だけが行う（評価後射影形を内側の実行経路へ運ばない） |
 | 一時表の JOIN の選択リストの 2 関数 | 評価後射影形を一時側のコアへ振り分けない |
+| JOIN の選択リストの 2 関数と行ロック句 | 行ロックは評価後射影形を対象にできない |
 | CTE の本体・派生表の中 | 本体の文法が式の射影と式述語を受け付けない |
 | データ変更 CTE の FROM の無い主クエリ | FROM の無い主クエリ自体が未対応 |
 | JOIN の条件の `ALL` | 空配列では NULL でも真になり、外部結合の簡約の前提を壊す |
