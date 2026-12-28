@@ -113,7 +113,11 @@ impl CteDef {
     /// インライン展開できず、常に具体化経路で評価する CTE か（tail・窓・集計の本文。SQL-62・
     /// Issue #1862・#1863）。
     pub(crate) fn requires_materialization(&self) -> bool {
-        self.tail.is_some() || matches!(self.body, CteBody::Aggregate(_) | CteBody::Series(_))
+        self.tail.is_some()
+            || matches!(
+                self.body,
+                CteBody::Aggregate(_) | CteBody::Series(_) | CteBody::Expanded { .. }
+            )
     }
 
     /// 本文の FROM のリレーション名（SELECT・集計・データ変更 CTE の対象表のいずれも）。
@@ -124,6 +128,8 @@ impl CteDef {
             CteBody::DataModifying(b) => b.target_table.as_str(),
             // 系列は表・ビュー・CTE を読まない。
             CteBody::Series(_) => "",
+            // 読む表は組み立て済みの文が持つ。
+            CteBody::Expanded { .. } => "",
         }
     }
 
@@ -132,7 +138,10 @@ impl CteDef {
     pub(crate) fn select_body(&self) -> Option<&ParsedViewBody> {
         match &self.body {
             CteBody::Select(body) => Some(body),
-            CteBody::Aggregate(_) | CteBody::DataModifying(_) | CteBody::Series(_) => None,
+            CteBody::Aggregate(_)
+            | CteBody::DataModifying(_)
+            | CteBody::Series(_)
+            | CteBody::Expanded { .. } => None,
         }
     }
 
@@ -154,6 +163,13 @@ pub(crate) enum CteBody {
     /// 組み込みの `generate_series` を FROM に持つ派生表の本文。文は FROM の関数呼び出しの
     /// [`super::allowlist::Statement::BufferedView`]。利用者の CTE には現れない。
     Series(Box<super::allowlist::Statement>),
+    /// 選択リストの集合返却関数か JOIN の順位付け窓関数を持つ派生表の本文。`statement` は最上位の文と同じ
+    /// 組み立ての [`super::allowlist::Statement::BufferedView`]、`output_names` は出力順の公開名。
+    /// 利用者の CTE には現れない。
+    Expanded {
+        statement: Box<super::allowlist::Statement>,
+        output_names: Vec<Option<String>>,
+    },
 }
 
 /// 構造検証済みの DML 本文（既存の DML 検証済み型をそのまま保持する）。
@@ -280,6 +296,11 @@ pub(crate) fn resolve_relation(
             if matches!(def.body, CteBody::Series(_)) {
                 return Err(SqlSurfaceError::feature_not_supported(
                     "a generate_series derived table cannot be referenced here",
+                ));
+            }
+            if matches!(def.body, CteBody::Expanded { .. }) {
+                return Err(SqlSurfaceError::feature_not_supported(
+                    "a derived table with a set-returning function or window function cannot be referenced here",
                 ));
             }
             let aggregate_or_window = matches!(def.body, CteBody::Aggregate(_))

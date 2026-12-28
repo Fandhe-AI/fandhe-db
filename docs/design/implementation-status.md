@@ -4776,6 +4776,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - **挙動の変更**: 従来の `42601`・`42883`・`0A000` の一部が結果を返す。
 - テスト: `sql_t40_up/sql4533_srf_call_forms.rs`・`wire_sql/wire_srf_call_forms.rs`。PG17 照合: `scripts/pg17_compare/srf_call_forms/`。
 - 記録先: `system-catalog-tenant-boundary.md`「P10 の実装（#4533）」。
+- 追補（派生表の本文）: `sql::cte::CteBody::Expanded`・`CteSlotSource::Expanded`（いずれも `pub(crate)`）で、最上位の文と同じ
+  組み立てを派生表の本文にも使う。変更は `sql/{cte,derived_table}.rs`・`sql/allowlist.rs`・`core.rs`・`core/txn_ddl.rs`。
+  共有予算の単体テストは `core/cte_join_budget_tests.rs`。
 
 ## Issue #4531: テナントで名前空間を分けた `pg_advisory_lock`
 
