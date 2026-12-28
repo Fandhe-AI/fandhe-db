@@ -1775,6 +1775,18 @@ fn derived_call_forms_report_fixed_codes_in_unsupported_positions() {
 }
 
 #[test]
+fn derived_join_input_counts_one_slot_evaluation_for_scan_and_join_bodies() {
+    let (core, _g) = open();
+    // 派生表の JOIN 入力（走査の本文と結合の本文）。
+    for sql in [DERIVED_FORMS[1], DERIVED_FORMS[2]] {
+        let before = core.materialized_cte_eval_stats().evaluations;
+        rows(&core, "alice", sql);
+        let after = core.materialized_cte_eval_stats().evaluations;
+        assert_eq!(after - before, 1, "{sql}");
+    }
+}
+
+#[test]
 fn derived_call_forms_ignore_invisible_rows_and_enforce_the_row_cap() {
     let (core, _g) = open();
     let before: Vec<_> = DERIVED_FORMS

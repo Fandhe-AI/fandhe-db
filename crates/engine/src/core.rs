@@ -19068,9 +19068,10 @@ impl EngineCore {
         };
         let spec = rows.expand.as_ref().ok_or_else(internal)?;
         check_buffered_view_collations(read_txn, view)?;
+        // 本文が走査でも結合でも、slot の評価 1 回として数える。
+        self.count_materialized_cte_eval();
         let inner = match view.body.as_ref() {
             Statement::Scan(scan) => {
-                self.count_materialized_cte_eval();
                 let schema = table_schema_in(read_txn, scan.table_name())?;
                 let bound = crate::sql::parser::bind_scan_with_dummy_flags(
                     scan,
