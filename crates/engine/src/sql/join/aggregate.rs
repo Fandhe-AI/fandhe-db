@@ -101,7 +101,12 @@ fn eval_order_exprs(
     for f in finished {
         crate::interrupt::check()?;
         let mut row = Vec::with_capacity(agg.keys.len());
-        for (cell, kp) in f.key_cells.iter().zip(agg.keys.iter()) {
+        for (k, (cell, kp)) in f.key_cells.iter().zip(agg.keys.iter()).enumerate() {
+            // 式が読まないキーは写さない（型・値の制約で文を失敗させない）。
+            if !agg.order_expr_inputs.contains(&k) {
+                row.push(None);
+                continue;
+            }
             // CTE の行 `id`（型なし）は `BIGINT` として読む。
             let ty = match &kp.meta {
                 ColumnMeta::Scalar { ty, .. } => ty,
@@ -490,6 +495,7 @@ mod tests {
             order: Vec::new(),
             distinct_prefix: None,
             order_exprs: Vec::new(),
+            order_expr_inputs: Vec::new(),
         };
         let row = |id: u64, v: &str| ResultRow {
             id,

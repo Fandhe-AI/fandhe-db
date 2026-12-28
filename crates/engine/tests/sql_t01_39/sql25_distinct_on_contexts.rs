@@ -3675,6 +3675,22 @@ fn join_group_by_keys_stay_rejected_in_other_entries_without_side_effects() {
             assert_eq!(err.wire_code(), "0A000", "{sql}: {err}");
         }
     }
+    // CTE 本文・派生表・集合演算の枝・サブクエリは、JOIN の集計本文を入力にできない一般の制限で
+    // 拒否する（`DISTINCT ON` の無い同形も同じ）。
+    for key in ["count(*)", "upper(a.grp)"] {
+        for distinct in [format!("DISTINCT ON ({key}) "), String::new()] {
+            let body = format!("SELECT {distinct}a.grp {JG_FROM} GROUP BY a.grp");
+            for sql in [
+                format!("WITH c AS ({body}) SELECT * FROM c"),
+                format!("SELECT * FROM ({body}) t"),
+                format!("({body}) UNION ALL ({body})"),
+                format!("SELECT grp FROM dv WHERE grp IN ({body})"),
+            ] {
+                let err = exec(&sql).expect_err("must be rejected");
+                assert_eq!(err.wire_code(), "42601", "{sql}: {err}");
+            }
+        }
+    }
     let seq = format!("SELECT DISTINCT ON (nextval('sq')) a.grp {JG_FROM} GROUP BY a.grp");
     assert_eq!(err_of(&core, &ctx, &seq).0, "0A000");
     assert!(cells_of(&core, &ctx, "SELECT grp FROM it").is_empty());
@@ -3684,4 +3700,60 @@ fn join_group_by_keys_stay_rejected_in_other_entries_without_side_effects() {
             if r.rows.len() == 1 && r.rows[0].cells == [Cell::SignedInteger(1)]),
         "rejected statements must not advance the sequence: {next:?}"
     );
+}
+
+/// 式キーが読まない `GROUP BY` キー列は、型を問わず式の評価に影響しない。
+#[test]
+fn join_group_by_expression_keys_ignore_unread_group_keys() {
+    let path = unique_db_path("sql25-don-ctx-jg-unread");
+    let _g = CleanupGuard(path.clone());
+    let storage = Storage::open(&path).expect("open storage");
+    let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
+    let ctx = ctx_for("tenant-a", true);
+    for sql in [
+        "CREATE TYPE mood AS ENUM ('lo', 'hi')",
+        "CREATE TABLE u1 (n INTEGER, b TEXT, f BOOLEAN, u UUID, e mood, d NUMERIC(8,2), \
+         bin BYTEA, ts TIMESTAMPTZ, dt DATE, j JSONB, ar INTEGER[])",
+        "CREATE TABLE u2 (n INTEGER)",
+        "INSERT INTO u1 (n, b, f, u, e, d, bin, ts, dt, j, ar) VALUES (1, 'x', TRUE, \
+         '00000000-0000-0000-0000-000000000001', 'hi', 1.50, '\\x01', \
+         '2026-01-01 00:00:00+00', '2026-01-01', '{}', '{1}') \
+         USING OPERATION_ID 'op-u1'",
+        "INSERT INTO u2 (n) VALUES (1) USING OPERATION_ID 'op-u2'",
+    ] {
+        exec_ddl(&core, &ctx, sql);
+    }
+    let mut failed = Vec::new();
+    for col in ["f", "u", "e", "d", "bin", "ts", "dt", "j", "ar"] {
+        let sql = format!(
+            "SELECT DISTINCT ON (upper(x.b)) x.b FROM u1 x JOIN u2 y ON x.n = y.n \
+             GROUP BY x.b, x.{col}"
+        );
+        // グループキーにできない型は `DISTINCT ON` の無い同形も拒否する。
+        let plain = format!("SELECT x.b FROM u1 x JOIN u2 y ON x.n = y.n GROUP BY x.b, x.{col}");
+        if core.execute_sql(&ctx, &plain).is_err() {
+            continue;
+        }
+        match core.execute_sql(&ctx, &sql) {
+            Ok(r) => assert_eq!(r.rows.len(), 1, "{sql}"),
+            Err(e) => failed.push(format!("{col}: {} {e}", e.wire_code())),
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// `BIGINT` に収まらない行 `id` のグループキーは、式が読まない限りエラーにしない。
+#[test]
+fn join_group_by_expression_keys_ignore_unread_oversized_ids() {
+    let big = i64::MAX as u64 + 5;
+    let rows: [Truth; 1] = [("tenant-a", big, Visibility::Public, Some("k"))];
+    let (core, _g) = build("sql25-don-ctx-jg-bigid", &rows, None);
+    let ctx = ctx_for("tenant-a", true);
+    let sql = format!("SELECT DISTINCT ON (upper(a.grp)) a.grp {JG_FROM} GROUP BY a.grp, a.id");
+    assert_eq!(
+        cells_of(&core, &ctx, &sql),
+        vec![vec![text_or_null(Some("k"))]]
+    );
+    let read = format!("SELECT DISTINCT ON (a.id + 1) a.id {JG_FROM} GROUP BY a.id");
+    assert_eq!(err_of(&core, &ctx, &read).0, "22003");
 }

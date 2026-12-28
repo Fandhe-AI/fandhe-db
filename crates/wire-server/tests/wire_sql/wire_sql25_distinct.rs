@@ -939,6 +939,12 @@ fn distinct_on_join_group_by_keys_over_simple_and_extended() {
         &[&["xx", "1"], &["ja", "2"], &["en", "1"]],
     );
 
+    // `COPY` の入口は受理しない。
+    let copy = format!("COPY (SELECT DISTINCT ON (count(*)) a.lang {from}) TO STDOUT");
+    send_simple_query(&mut stream, &copy);
+    expect_error_response_with_sqlstate(&mut stream, "0A000");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'I', "{copy}");
+
     for (key, code) in [
         ("count(*) + 1", "0A000"),
         ("nextval('s')", "0A000"),

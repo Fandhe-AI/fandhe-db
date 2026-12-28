@@ -4300,7 +4300,7 @@ pub(crate) enum JoinKeyTarget {
     Column(ColumnRef),
     /// 出力列の位置（`ORDER BY 1`。1 始まり。範囲外は束縛段が `42P10`）。
     Ordinal(i64),
-    /// 式（`DISTINCT ON` を持つ非集計形だけが作る）。式中の列参照はプレースホルダ識別子
+    /// 式（`DISTINCT ON` を持つ文だけが作る）。式中の列参照はプレースホルダ識別子
     /// （`dml_from::SET_REF_PREFIX` + k）へ置き換え済みで、`refs[k]` が元の参照。
     Expr {
         expr: crate::sql::udf_call::Expr,
@@ -51942,6 +51942,40 @@ mod set_branch_end_tests {
                     if n.eq_ignore_ascii_case("OFFSET") || n.eq_ignore_ascii_case("FETCH")),
                 "{sql}: cut at {end}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod join_aggregate_key_tests {
+    use super::*;
+
+    fn on_key(key: &str) -> Result<JoinKeyTarget, String> {
+        let sql =
+            format!("SELECT DISTINCT ON ({key}) a.k FROM a JOIN b ON a.id = b.id GROUP BY a.k");
+        let tokens = lexer::tokenize(&sql).expect("tokenize");
+        let join = parse_join_syntax(&tokens, true).map_err(|e| e.wire_code().to_string())?;
+        let key = join.distinct_on.and_then(|k| k.into_iter().next());
+        Ok(key.expect("ON key").target)
+    }
+
+    #[test]
+    fn grouped_join_keys_accept_only_a_single_aggregate_call() {
+        assert!(matches!(
+            on_key("count(*)"),
+            Ok(JoinKeyTarget::Aggregate { arg: None, .. })
+        ));
+        assert!(matches!(
+            on_key("sum(a.n)"),
+            Ok(JoinKeyTarget::Aggregate { arg: Some(_), .. })
+        ));
+        for key in [
+            "count(*) + 1",
+            "(count(*))",
+            "count(*) AS x",
+            "sum(a.n + 1)",
+        ] {
+            assert_eq!(on_key(key), Err("0A000".to_string()), "{key}");
         }
     }
 }

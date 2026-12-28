@@ -306,6 +306,8 @@ pub(super) struct AggPlan {
     pub(super) distinct_prefix: Option<usize>,
     /// 式キー（グループごとに 1 回評価する）。
     pub(super) order_exprs: Vec<AggExprKey>,
+    /// 式キーが読む `keys` の添字。ほかのキーは評価の入力へ写さない。
+    pub(super) order_expr_inputs: Vec<usize>,
 }
 
 /// 束縛済みの JOIN 実行計画。[`crate::sql::join::execute_with_limits`]・
@@ -1894,6 +1896,8 @@ struct AggKeys<'k, 'u> {
     exprs: Vec<AggExprKey>,
     /// `exprs` と同じ並びの、書き戻し後の式（同じ式を同じ添字へ寄せる）。
     expr_ids: Vec<Expr>,
+    /// 式が読む `GROUP BY` キーの添字。
+    expr_inputs: Vec<usize>,
     node_budget: usize,
 }
 
@@ -2028,6 +2032,7 @@ fn bind_aggregate_expr_key(
         keys.udfs,
         &mut keys.node_budget,
     )?;
+    keys.expr_inputs.extend_from_slice(&used);
     keys.exprs.push(compiled);
     keys.expr_ids.push(mapped);
     Ok(keys.exprs.len() - 1)
@@ -2337,6 +2342,7 @@ fn build_aggregate_shape(
         items: &mut items,
         exprs: Vec::new(),
         expr_ids: Vec::new(),
+        expr_inputs: Vec::new(),
         node_budget: crate::sql::udf_call::MAX_EXPR_NODES,
     };
     let mut order: Vec<AggOrder> = Vec::with_capacity(validated.order_by.len());
@@ -2381,9 +2387,11 @@ fn build_aggregate_shape(
     }
 
     let order_exprs = agg_keys.exprs;
+    let order_expr_inputs = agg_keys.expr_inputs;
     Ok(AggPlan {
         keys,
         order_exprs,
+        order_expr_inputs,
         items,
         out,
         metas,
