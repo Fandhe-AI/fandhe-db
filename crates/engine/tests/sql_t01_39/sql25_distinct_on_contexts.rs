@@ -937,6 +937,9 @@ fn error_contract_is_identical_for_all_tenants() {
         (format!("SELECT DISTINCT ON (a.owner, a.nope) a.grp {J_BASE} GROUP BY a.grp"), "42703"),
         (format!("SELECT DISTINCT ON (upper(a.owner), z.id) a.grp {J_BASE} GROUP BY a.grp"), "42P01"),
         (format!("SELECT DISTINCT ON (upper(a.owner), id) a.grp {J_BASE} GROUP BY a.grp"), "42702"),
+        // 範囲外の序数は名前解決と同じ段で、キーの並び順に返す。
+        (format!("SELECT DISTINCT ON (a.id, 9) a.grp {J_BASE} GROUP BY a.grp"), "42P10"),
+        (format!("SELECT DISTINCT ON (9, a.nope) a.grp {J_BASE} GROUP BY a.grp"), "42P10"),
         (format!("SELECT a.grp, a.id, a.owner {J_BASE} ORDER BY a.id + 1"), "42601"),
         (format!("SELECT DISTINCT ON (a.grp) a.grp, a.id, a.owner {J_BASE} ORDER BY a.grp, a.embedding <-> '[0,0]'"), "42601"),
         // `INTERVAL` 等の並べ替えられない結果型。
