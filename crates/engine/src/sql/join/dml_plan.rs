@@ -319,13 +319,14 @@ fn qualify_leaf(
             op: *op,
             rhs: q(rhs)?,
         },
-        JoinWherePredicate::NumericCompare { column, op, value } => {
-            JoinWherePredicate::NumericCompare {
-                column: q(column)?,
-                op: *op,
-                value: value.clone(),
-            }
-        }
+        JoinWherePredicate::NumericCompare {
+            column, op, value, ..
+        } => JoinWherePredicate::NumericCompare {
+            column: q(column)?,
+            op: *op,
+            value: value.clone(),
+            integer_only: false,
+        },
         JoinWherePredicate::IsNull { column, negated } => JoinWherePredicate::IsNull {
             column: q(column)?,
             negated: *negated,

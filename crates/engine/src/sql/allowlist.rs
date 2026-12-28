@@ -4196,6 +4196,8 @@ pub(crate) enum JoinWherePredicate {
         column: ColumnRef,
         op: BinOp,
         value: String,
+        /// `SELECT` の JOIN の WHERE が作った葉（実表の整数列と `id` だけを受理する。型は束縛段が検査する）。
+        integer_only: bool,
     },
     /// `<colref> IS [NOT] NULL`。**`UPDATE ... FROM`／`DELETE ... USING` の WHERE（Issue #3295）
     /// だけが生成する**。NULL に対して真になりうる（非 strict）ため、外部結合の簡約規則が前提と
@@ -24661,6 +24663,27 @@ fn derived_join_body_unsupported() -> SqlSurfaceError {
     )
 }
 
+/// `name` から派生定義の from をたどり、行き着く表名を返す。途中で利用者の CTE（`scope` の先頭
+/// `user_ctes` 件）を読むか、定義の数を超えてたどる場合は `None`（fail-closed）。
+fn derived_join_source<'a>(
+    mut name: &'a str,
+    scope: &'a [super::cte::CteDef],
+    user_ctes: usize,
+) -> Option<&'a str> {
+    for _ in 0..=scope.len() {
+        let found = scope
+            .iter()
+            .enumerate()
+            .find(|(_, d)| d.name.eq_ignore_ascii_case(name));
+        match found {
+            None => return Some(name),
+            Some((i, _)) if i < user_ctes => return None,
+            Some((_, def)) => name = def.relation_name(),
+        }
+    }
+    None
+}
+
 /// JOIN を本文に持つ派生表を検証して本文の文を返す。`body` は入れ子の派生表を内部名へ置き換えた
 /// トークン列、`scope` は本文から見える定義（先頭 `user_ctes` 件が利用者の CTE）。受理するのは
 /// 列参照だけの選択リストと `WHERE` で、ほかの形と利用者の CTE を読む本文は `0A000`。
@@ -24691,22 +24714,15 @@ pub(super) fn derived_join_body(
     {
         return Err(derived_join_body_unsupported());
     }
-    let is_user_cte = |name: &str| {
-        scope
-            .iter()
-            .take(user_ctes)
-            .any(|d| d.name.eq_ignore_ascii_case(name))
-    };
     for relation in &join.relations {
-        let name = relation.table();
-        let inner = scope.iter().find(|d| d.name.eq_ignore_ascii_case(name));
-        if is_user_cte(name) || inner.is_some_and(|d| is_user_cte(d.relation_name())) {
+        // 派生定義の from を実表か利用者の CTE に着くまでたどる。
+        let Some(source) = derived_join_source(relation.table(), scope, user_ctes) else {
             return Err(SqlSurfaceError::feature_not_supported(
                 "a derived table with a JOIN body cannot read a CTE",
             ));
-        }
-        // 結合は列型だけで比較し、照合を運ばない（TABLE-28）。
-        if inner.is_none() && lookup.table_has_non_byte_collation(name)? {
+        };
+        // 結合は列型だけで比較し、照合を運ばない（TABLE-28）。系列・JOIN 本文の定義は表名が空。
+        if !source.is_empty() && lookup.table_has_non_byte_collation(source)? {
             return Err(SqlSurfaceError::feature_not_supported(
                 "a derived table with a JOIN body cannot read a collated column",
             ));
@@ -25906,6 +25922,7 @@ fn parse_numeric_in_branches(
             column: column.clone(),
             op: BinOp::Eq,
             value,
+            integer_only: false,
         }));
         if matches!(p.peek(), Some(Token::Punct(','))) {
             p.advance();
@@ -25972,6 +25989,7 @@ fn parse_join_where_leaf_expr(
             column,
             op: BinOp::Eq,
             value,
+            integer_only: true,
         }));
     }
     Ok(JoinWhereExpr::Leaf(parse_join_where_leaf_after_column(
@@ -26332,25 +26350,29 @@ fn negate_join_leaf(pred: JoinWherePredicate) -> Result<JoinWhereExpr, SqlSurfac
             column,
             op: BinOp::Eq,
             value,
+            integer_only: _,
         } => JoinWhereExpr::Or(vec![
             leaf(JoinWherePredicate::NumericCompare {
                 column: column.clone(),
                 op: BinOp::Lt,
                 value: value.clone(),
+                integer_only: false,
             }),
             leaf(JoinWherePredicate::NumericCompare {
                 column,
                 op: BinOp::Gt,
                 value,
+                integer_only: false,
             }),
         ]),
-        JoinWherePredicate::NumericCompare { column, op, value } => {
-            leaf(JoinWherePredicate::NumericCompare {
-                column,
-                op: negate_bin_op(op)?,
-                value,
-            })
-        }
+        JoinWherePredicate::NumericCompare {
+            column, op, value, ..
+        } => leaf(JoinWherePredicate::NumericCompare {
+            column,
+            op: negate_bin_op(op)?,
+            value,
+            integer_only: false,
+        }),
         JoinWherePredicate::ColumnCompare {
             lhs,
             op: BinOp::Eq,
@@ -26423,6 +26445,7 @@ fn parse_join_eq_rhs(
             column,
             op: BinOp::Eq,
             value,
+            integer_only: false,
         });
     }
     if join_rhs_is_colref(p.peek()) {
@@ -26537,6 +26560,7 @@ fn parse_join_where_leaf_after_column(
                     column,
                     op: bin,
                     value,
+                    integer_only: false,
                 });
             }
             let value = p.expect_string_literal()?;

@@ -554,7 +554,7 @@ pgjdbc の `TypeInfoCache`（REL42.7.8、`TypeInfoCache.java` の L253-266・L41
   `EXPLAIN` は固定の `0A000`。読み取り権限・RLS は各入力の表に通常どおり掛かり、評価は文全体の JOIN の予算を共有する。
   - 形を狭める理由: 後処理を持たない形は JOIN の既存の予算と行数上限の内側で閉じる。
 - **JOIN の `WHERE` の整数の等値**: `SELECT` の JOIN の `WHERE` は、実表の整数列の `<列> = <整数>` を最上位の `AND` で受理する。
-  `OR` の下は `42601`、派生表・CTE の列との比較は `0A000`。
+  整数列は `SMALLINT`・`INTEGER`・`BIGINT` と `id` で、ほかの型の列は `42601`。`OR` の下は `42601`、派生表・CTE の列との比較は `0A000`。
 - **PG17.11 との差**（`scripts/pg17_compare/array_upper_series/` で照合）:
 
 | 形 | PG17 | 本 DB |

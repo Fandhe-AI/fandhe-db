@@ -580,6 +580,36 @@ fn other_join_body_forms_are_rejected() {
     ] {
         assert_eq!(run(&core, &mut s, &sql), expected, "{sql}");
     }
+    // 2 段以上の派生表の先で CTE・照合順序つきの列を読んでも同じ拒否になる。
+    let nested = |table: &str| {
+        format!(
+            "SELECT * FROM (SELECT x.id FROM (SELECT id FROM (SELECT id FROM {table}) AS y) AS x \
+             JOIN ns AS b USING (id)) AS d"
+        )
+    };
+    // 再帰 CTE と派生表の組み合わせは、JOIN 本文の検査より前の構文段で拒否される。
+    for (with, code) in [
+        (
+            "WITH RECURSIVE w(id) AS (SELECT id FROM ns UNION ALL SELECT id FROM w WHERE id < 0)",
+            "42601",
+        ),
+        (
+            "WITH w AS (INSERT INTO ns (id, nspname) VALUES (99, 'x') RETURNING id)",
+            "0A000",
+        ),
+    ] {
+        let sql = format!("{with} {}", nested("w"));
+        let out = run(&core, &mut s, &sql);
+        assert!(out.starts_with(&format!("{code}|")), "{sql}: {out}");
+    }
+    let sql = format!("WITH w AS (SELECT id FROM ns) {}", nested("w"));
+    assert_eq!(
+        run(&core, &mut s, &sql),
+        "0A000|feature not supported: a derived table with a JOIN body cannot read a CTE"
+    );
+    let sql = nested("col");
+    let out = run(&core, &mut s, &sql);
+    assert!(out.starts_with("0A000|"), "{sql}: {out}");
     for (sql, code) in [
         (
             format!("SELECT * FROM (SELECT a.id {join}) AS d(i, j)"),
@@ -759,6 +789,31 @@ fn integer_equality_in_a_join_where_matches_pg() {
     ] {
         let out = q(&sql);
         assert!(out.starts_with(&format!("{code}|")), "{sql}: {out}");
+    }
+}
+
+/// SELECT の JOIN の WHERE の整数等値は、整数でない列を従来どおり `42601` で拒否する。
+// intentional: docs/design/system-catalog-tenant-boundary.md
+// tracked: #4532
+#[test]
+fn integer_equality_on_a_non_integer_column_in_a_join_where_stays_rejected() {
+    let (core, _g) = integer_world("sql4532-inteq-type");
+    for q in [
+        "CREATE TABLE z (id BIGINT PRIMARY KEY, f DOUBLE PRECISION, num NUMERIC(10,2), flag BOOLEAN)",
+        "INSERT INTO z (id, f, num, flag) VALUES (1, 1, 1, true)",
+    ] {
+        auto(&core, "alice", q);
+    }
+    let mut s = session_for("alice");
+    for pred in ["z.f = 1", "z.num = 1", "z.flag = 1", "a.s = 1"] {
+        for from in [
+            "FROM a JOIN z ON a.id = z.id",
+            "FROM a JOIN z ON a.id = z.id JOIN (SELECT id AS bid FROM b) AS d ON a.id = d.bid",
+        ] {
+            let sql = format!("SELECT a.id {from} WHERE {pred}");
+            let out = run(&core, &mut s, &sql);
+            assert!(out.starts_with("42601|"), "{sql}: {out}");
+        }
     }
 }
 

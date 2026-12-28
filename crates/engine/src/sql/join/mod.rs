@@ -1768,6 +1768,7 @@ mod tests {
                 column: column.clone(),
                 op: crate::sql::udf_call::BinOp::Gt,
                 value: "1".to_string(),
+                integer_only: false,
             },
         ];
         for pred in &preds {

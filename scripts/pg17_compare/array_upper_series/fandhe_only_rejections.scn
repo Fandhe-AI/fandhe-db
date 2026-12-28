@@ -32,12 +32,12 @@ Q SELECT * FROM (SELECT count(*) AS c FROM r4532 AS a JOIN r4532 AS b USING (id)
 Q SELECT * FROM (SELECT a.id FROM r4532 AS a JOIN r4532 AS b USING (id) ORDER BY a.id LIMIT 1) AS d
 Q SELECT a.id FROM r4532 AS a JOIN r4532 AS b USING (id) WHERE a.n = 10 OR a.n = 11
 Q SELECT a.id FROM r4532 AS a JOIN (SELECT n FROM r4532) AS d ON a.n = d.n WHERE d.n = 10
-P r1 SELECT a.id FROM r4532 AS a JOIN (SELECT id AS bid FROM r4532) AS d ON a.id = d.bid WHERE a.n > $1
+P r1 SELECT a.id FROM r4532 AS a JOIN (SELECT id FROM r4532) AS d ON a.id = d.id WHERE a.n > $1
 B pr1 r1 1
 S
-P r2 SELECT a.id FROM r4532 AS a JOIN (SELECT id AS bid FROM r4532) AS d ON a.id = d.bid LIMIT $1
+P r2 SELECT a.id FROM r4532 AS a JOIN (SELECT id FROM r4532) AS d ON a.id = d.id LIMIT $1
 B pr2 r2 1
 S
-P r3 SELECT a.id FROM r4532 AS a JOIN (SELECT id AS bid FROM r4532) AS d ON a.id = d.bid WHERE a.f = $1
+P r3 SELECT a.id FROM r4532 AS a JOIN (SELECT id FROM r4532) AS d ON a.id = d.id WHERE a.f = $1
 B pr3 r3 t
 S

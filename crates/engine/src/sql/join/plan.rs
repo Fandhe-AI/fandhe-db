@@ -1236,15 +1236,17 @@ pub(super) fn build_plan<'a>(
         for c in &conjuncts {
             refs_mask(c, &b.scope)?;
         }
-        // 整数等値の葉は実表の列だけを受理する。CTE・派生表の列は拒否する（DML の畳み込みは CTE 入力を持たない）。
-        if let Some(inputs) = validated.cte_inputs.as_deref() {
-            for c in &conjuncts {
-                if !matches!(
-                    c,
-                    JoinWhereExpr::Leaf(JoinWherePredicate::NumericCompare { .. })
-                ) {
-                    continue;
-                }
+        // `SELECT` の整数等値の葉は、実表の整数列と `id` だけを受理する。CTE・派生表の列は拒否する。
+        for c in &conjuncts {
+            let JoinWhereExpr::Leaf(JoinWherePredicate::NumericCompare {
+                column,
+                integer_only: true,
+                ..
+            }) = c
+            else {
+                continue;
+            };
+            if let Some(inputs) = validated.cte_inputs.as_deref() {
                 let mask = refs_mask(c, &b.scope)?;
                 for (r, slot) in inputs.relation_slot.iter().enumerate() {
                     if slot.is_some() && mask & relation_bit(r)? != 0 {
@@ -1253,6 +1255,14 @@ pub(super) fn build_plan<'a>(
                         ));
                     }
                 }
+            }
+            if !matches!(
+                b.scope.resolve(column)?.column_type(),
+                None | Some(ColumnType::SmallInt | ColumnType::Integer | ColumnType::BigInt)
+            ) {
+                return Err(SqlSurfaceError::unsupported(
+                    "integer comparison in JOIN WHERE is only supported for integer columns",
+                ));
             }
         }
         for c in conjuncts {
