@@ -38,6 +38,78 @@ pub(super) enum InsertSelectTxn<'a> {
     InTxn(&'a redb::WriteTransaction),
 }
 
+/// 内側 SELECT の評価より前に決まる束縛結果（所有値。共有 write txn の借用を残さない）。
+struct PreparedInsertSelect {
+    schema: TableSchema,
+    returning: Option<Vec<crate::sql::parser::ProjectedColumn>>,
+    targets: Vec<crate::sql::insert_select::TargetColumn>,
+    upsert_plan: Option<(
+        crate::sql::parser::BoundConflictTarget,
+        crate::sql::parser::BoundConflictAction,
+    )>,
+}
+
+impl InsertSelectTxn<'_> {
+    /// 書き込み先。台帳の事前照合・0 行の台帳記録・本書き込みで同じ形に揃える。
+    fn target<'t>(&'t self, storage: &'t crate::storage::Storage) -> WriteTarget<'t> {
+        match self {
+            InsertSelectTxn::Autocommit => WriteTarget::Autocommit(storage),
+            InsertSelectTxn::InTxn(write_txn) => WriteTarget::InTxn(write_txn),
+        }
+    }
+
+    fn writer(&self) -> Option<&redb::WriteTransaction> {
+        match self {
+            InsertSelectTxn::InTxn(write_txn) => Some(*write_txn),
+            InsertSelectTxn::Autocommit => None,
+        }
+    }
+}
+
+/// 文の時刻を確定して張る区間（内側 SELECT の `now()` と省略列の `DEFAULT now()` が共有する）。
+struct StatementClockScopes {
+    clock: crate::sql::time_fn::StatementClock,
+    _default: crate::sql::time_fn::DefaultClockScope,
+    _expr: Option<crate::sql::time_fn::ClockScope>,
+}
+
+impl StatementClockScopes {
+    fn enter() -> Result<Self, SqlSurfaceError> {
+        // 外側の式スコープ（明示トランザクション等）が確定済みならそれを使う（SQL-37・Issue #2188）。
+        let outer_clock = crate::sql::time_fn::current_clock();
+        let clock = match outer_clock {
+            Some(c) => c,
+            None => {
+                let now = crate::sql::time_fn::now_micros()?;
+                crate::sql::time_fn::StatementClock {
+                    txn_start_micros: now,
+                    stmt_start_micros: now,
+                }
+            }
+        };
+        let _expr = if outer_clock.is_none() {
+            Some(crate::sql::time_fn::ClockScope::enter(clock))
+        } else {
+            None
+        };
+        let _default = crate::sql::time_fn::DefaultClockScope::enter(clock);
+        Ok(Self {
+            clock,
+            _default,
+            _expr,
+        })
+    }
+}
+
+/// 書き込み段へ渡す文の属性。
+struct InsertSelectWrite<'a> {
+    table_name: &'a str,
+    operation_id: Option<&'a OperationId>,
+    statement_hash: ContentHash,
+    clock: crate::sql::time_fn::StatementClock,
+    cap: usize,
+}
+
 /// 検証済みの `INSERT ... SELECT` 1 文（#1732 の束縛結果から組み立てる受け口）。
 pub(super) struct InsertSelectRequest<'a> {
     /// 挿入先の表名（存在確認済み）。
@@ -121,60 +193,12 @@ impl EngineCore {
         session: &mut SessionState,
         req: InsertSelectRequest<'_>,
     ) -> Result<SqlOutcome, SqlSurfaceError> {
-        // 書き込み先。台帳の事前照合・0 行の台帳記録・本書き込みで同じ形に揃える。
-        let make_target = || match &mode {
-            InsertSelectTxn::Autocommit => WriteTarget::Autocommit(&self.storage),
-            InsertSelectTxn::InTxn(write_txn) => WriteTarget::InTxn(write_txn),
-        };
-        // 挿入先スキーマは書き込み先に合わせた読み取り源から引く（Issue #3548・SQL-80。`InTxn` は共有 write txn
-        // で、同じ Tx の `CREATE TABLE`・`ALTER TABLE` の結果を含む。`Autocommit` は確定済みカタログ）。
-        // 書き込み段の `expected_schema` 照合と同じ読み取り源にそろえる。エラーの写像は `dml_table_schema` が持つ
-        // （`TableNotFound` は `42P01`、他は格納済みカタログ断片・I/O 情報を出さない固定文言の `XX000`）。
-        let schema: TableSchema = self.dml_table_schema(&make_target(), req.table_name)?;
-        // RETURNING は評価より前に束縛する（未知の列は SELECT を走らせる前に `42703`）。
-        let returning =
-            crate::sql::parser::bind_returning_with_udfs(req.returning, &schema, session.udfs())?;
-        // Issue #3564: Bind 後に定義が変わっていれば、台帳・内側 SELECT・書き込みの前に拒否する。
-        if let Some(projection) = returning.as_ref() {
-            super::returning_expect::verify(req.returning, || {
-                crate::sql::returning::column_meta(projection, &schema)
-            })?;
-        }
-        let targets = resolve_target_columns(&schema, req.columns)?;
-
-        // `ON CONFLICT` の静的束縛（対象解決・SET 右辺）は台帳照合・内側 SELECT の評価より前に行う
-        // （Issue #2614。誤りは何も評価せず返す）。移行済み表で `id` を省略した UPSERT は VALUES 形と
-        // 同じく fail-closed（衝突時の欠番と `DO UPDATE` の意味が未設計。Issue #1699）。
-        let upsert_plan = match req.on_conflict {
-            None => None,
-            Some(clause) => {
-                // 索引名の判定も書き込み先と同じ読み取り源から行う（Issue #3548。`InTxn` は共有 write txn）。
-                let writer = match &mode {
-                    InsertSelectTxn::InTxn(write_txn) => Some(*write_txn),
-                    InsertSelectTxn::Autocommit => None,
-                };
-                self.reject_index_derived_conflict_constraint(
-                    req.table_name,
-                    Some(clause),
-                    writer,
-                )?;
-                let plan = crate::sql::parser::bind_conflict_clause(clause, &schema)?;
-                crate::sql::insert_select::reject_omitted_id_upsert(&schema, &targets)?;
-                Some(plan)
-            }
-        };
-
-        // 台帳の事前照合は内側 SELECT の評価より前に行う（SQL-51 (5)・RECOVER-10/11）。既に記録済みの
-        // `operation_id` は、結果が変わっていても同一文なら `23505`、別文なら `22023` で、SELECT を
-        // 評価せずに拒否する。
-        crate::sql::exec::precheck_insert_select_ledger(
-            &make_target(),
-            ctx,
-            req.table_name,
-            req.operation_id.as_ref(),
-            self.ledger_mode,
-            &req.statement_hash,
-        )?;
+        let PreparedInsertSelect {
+            schema,
+            returning,
+            targets,
+            upsert_plan,
+        } = self.prepare_insert_select(&mode, ctx, session, &req)?;
 
         // 入力側の上限は行 SELECT と同じ `--max-result-rows`（SQL-34・Issue #2212。算出は共有ヘルパー）。
         let WriteInputCap {
@@ -187,26 +211,8 @@ impl EngineCore {
             self.write_input_cap()?
         };
 
-        // 時刻は文の先頭で 1 度だけ確定し、内側 SELECT の `now()` と省略列の `DEFAULT now()` で共有する
-        // （SQL-37・Issue #2188）。外側の式スコープ（明示トランザクション等）が確定済みならそれを使い、
-        // 無ければここで確定して式スコープを張る。ガードは台帳書き込みまで保持する。
-        let outer_clock = crate::sql::time_fn::current_clock();
-        let clock = match outer_clock {
-            Some(c) => c,
-            None => {
-                let now = crate::sql::time_fn::now_micros()?;
-                crate::sql::time_fn::StatementClock {
-                    txn_start_micros: now,
-                    stmt_start_micros: now,
-                }
-            }
-        };
-        let _expr_clock = if outer_clock.is_none() {
-            Some(crate::sql::time_fn::ClockScope::enter(clock))
-        } else {
-            None
-        };
-        let _default_clock = crate::sql::time_fn::DefaultClockScope::enter(clock);
+        // ガードは台帳書き込みまで保持する。
+        let clocks = StatementClockScopes::enter()?;
 
         // 内側 SELECT を書き込むセッションの文脈で評価する（RLS 暗黙適用）。
         let outcome = if matches!(req.select, Statement::ConstSelect(_)) {
@@ -217,10 +223,7 @@ impl EngineCore {
                     detail: "internal error".to_string(),
                 });
             };
-            let writer = match &mode {
-                InsertSelectTxn::InTxn(write_txn) => Some(*write_txn),
-                InsertSelectTxn::Autocommit => None,
-            };
+            let writer = mode.writer();
             self.execute_const_select_src(ctx, session, validated, writer)?
         } else {
             // `current_schema` 系でやり直すのは内側の読み取りだけ（台帳・書き込みは包まない）。
@@ -256,6 +259,108 @@ impl EngineCore {
                 detail: "internal error".to_string(),
             });
         };
+        self.write_insert_select_rows(
+            &mode,
+            ctx,
+            &InsertSelectWrite {
+                table_name: req.table_name,
+                operation_id: req.operation_id.as_ref(),
+                statement_hash: req.statement_hash,
+                clock: clocks.clock,
+                cap,
+            },
+            PreparedInsertSelect {
+                schema,
+                returning,
+                targets,
+                upsert_plan,
+            },
+            columns,
+            rows,
+        )
+    }
+
+    /// 挿入先スキーマ・`RETURNING`・列・`ON CONFLICT` の束縛と、台帳の事前照合。内側 SELECT の評価
+    /// （と採番）より前に決まる拒否はここで返す。
+    fn prepare_insert_select(
+        &self,
+        mode: &InsertSelectTxn<'_>,
+        ctx: &PolicyContext,
+        session: &SessionState,
+        req: &InsertSelectRequest<'_>,
+    ) -> Result<PreparedInsertSelect, SqlSurfaceError> {
+        let target = &mode.target(&self.storage);
+        // 挿入先スキーマは書き込み先に合わせた読み取り源から引く（Issue #3548・SQL-80。`InTxn` は共有 write txn
+        // で、同じ Tx の `CREATE TABLE`・`ALTER TABLE` の結果を含む。`Autocommit` は確定済みカタログ）。
+        // 書き込み段の `expected_schema` 照合と同じ読み取り源にそろえる。エラーの写像は `dml_table_schema` が持つ
+        // （`TableNotFound` は `42P01`、他は格納済みカタログ断片・I/O 情報を出さない固定文言の `XX000`）。
+        let schema: TableSchema = self.dml_table_schema(target, req.table_name)?;
+        // RETURNING は評価より前に束縛する（未知の列は SELECT を走らせる前に `42703`）。
+        let returning =
+            crate::sql::parser::bind_returning_with_udfs(req.returning, &schema, session.udfs())?;
+        // Issue #3564: Bind 後に定義が変わっていれば、台帳・内側 SELECT・書き込みの前に拒否する。
+        if let Some(projection) = returning.as_ref() {
+            super::returning_expect::verify(req.returning, || {
+                crate::sql::returning::column_meta(projection, &schema)
+            })?;
+        }
+        let targets = resolve_target_columns(&schema, req.columns)?;
+
+        // `ON CONFLICT` の静的束縛（対象解決・SET 右辺）は台帳照合・内側 SELECT の評価より前に行う
+        // （Issue #2614。誤りは何も評価せず返す）。移行済み表で `id` を省略した UPSERT は VALUES 形と
+        // 同じく fail-closed（衝突時の欠番と `DO UPDATE` の意味が未設計。Issue #1699）。
+        let upsert_plan = match req.on_conflict {
+            None => None,
+            Some(clause) => {
+                // 索引名の判定も書き込み先と同じ読み取り源から行う（Issue #3548。`InTxn` は共有 write txn）。
+                let writer = mode.writer();
+                self.reject_index_derived_conflict_constraint(
+                    req.table_name,
+                    Some(clause),
+                    writer,
+                )?;
+                let plan = crate::sql::parser::bind_conflict_clause(clause, &schema)?;
+                crate::sql::insert_select::reject_omitted_id_upsert(&schema, &targets)?;
+                Some(plan)
+            }
+        };
+
+        // 台帳の事前照合は内側 SELECT の評価より前に行う（SQL-51 (5)・RECOVER-10/11）。既に記録済みの
+        // `operation_id` は、結果が変わっていても同一文なら `23505`、別文なら `22023` で、SELECT を
+        // 評価せずに拒否する。
+        crate::sql::exec::precheck_insert_select_ledger(
+            target,
+            ctx,
+            req.table_name,
+            req.operation_id.as_ref(),
+            self.ledger_mode,
+            &req.statement_hash,
+        )?;
+        Ok(PreparedInsertSelect {
+            schema,
+            returning,
+            targets,
+            upsert_plan,
+        })
+    }
+
+    /// 内側の結果行を照合・上限判定・変換して書き込む（0 行は台帳記録だけ）。
+    fn write_insert_select_rows(
+        &self,
+        mode: &InsertSelectTxn<'_>,
+        ctx: &PolicyContext,
+        req: &InsertSelectWrite<'_>,
+        prepared: PreparedInsertSelect,
+        columns: Vec<crate::sql::exec::ColumnMeta>,
+        rows: Vec<crate::sql::exec::ResultRow>,
+    ) -> Result<SqlOutcome, SqlSurfaceError> {
+        let PreparedInsertSelect {
+            schema,
+            returning,
+            targets,
+            upsert_plan,
+        } = prepared;
+        let InsertSelectWrite { cap, clock, .. } = *req;
         if columns.len() != targets.len() {
             return Err(SqlSurfaceError::Internal {
                 detail: "INSERT ... SELECT result shape changed during the statement".to_string(),
@@ -277,7 +382,7 @@ impl EngineCore {
             &schema,
             &targets,
             rows,
-            req.operation_id.as_ref(),
+            req.operation_id,
             clock,
             &plan,
         )?;
@@ -300,10 +405,10 @@ impl EngineCore {
             // 束縛済みの通過証は引数の間だけ生かす必要がある（`LedgerOnlyTriggers` が借用する）。
             let bound_triggers = self.trigger_runtime.bind(self);
             crate::sql::exec::record_insert_select_ledger_only(
-                make_target(),
+                mode.target(&self.storage),
                 ctx,
                 req.table_name,
-                req.operation_id.as_ref(),
+                req.operation_id,
                 self.ledger_mode,
                 &req.statement_hash,
                 // INSERT 文トリガは 0 行でも 1 回発火する（Issue #1726）。RETURNING 付きでも同様で、
@@ -358,10 +463,10 @@ impl EngineCore {
                 conflict_target,
                 conflict_action,
                 &schema,
-                req.operation_id.clone(),
+                req.operation_id.cloned(),
             )?;
             self.validate_upsert_batch_limits(&bound.rows)?;
-            let target = make_target();
+            let target = mode.target(&self.storage);
             return match returning {
                 None => crate::sql::exec::execute_upsert_in(
                     target,
@@ -389,7 +494,7 @@ impl EngineCore {
 
         // `id` を省略した行（移行済み表）の採番は書き込み段が文脈から行う。autocommit で文脈が無い
         // 場合だけ、セッション状態なしの採番スコープを張る（`execute_insert_returning_in` と同じ）。
-        let _local_scope = match (&mode, bounds.iter().any(|b| b.id_omitted)) {
+        let _local_scope = match (mode, bounds.iter().any(|b| b.id_omitted)) {
             (InsertSelectTxn::Autocommit, true)
                 if crate::sql::sequence_scope::current().is_none() =>
             {
@@ -401,7 +506,7 @@ impl EngineCore {
             }
             _ => None,
         };
-        let target = make_target();
+        let target = mode.target(&self.storage);
         match returning {
             None => crate::sql::exec::execute_insert_batch_with_schema_in(
                 target,
