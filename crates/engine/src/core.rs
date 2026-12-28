@@ -10821,6 +10821,24 @@ impl EngineCore {
         }
     }
 
+    /// 内側 SELECT の結果列メタ（Describe と同じ導出）。`skip` は束縛で読み飛ばすリテラルの指定。
+    fn describe_insert_select_source_with(
+        &self,
+        session: &crate::sql::mode::SessionState,
+        stmt: &crate::sql::allowlist::ValidatedInsertSelect,
+        skip: &crate::sql::parser::LiteralSkip,
+        limits: &crate::result_limits::ResultLimits,
+        writer: Option<&redb::WriteTransaction>,
+    ) -> Result<Vec<crate::sql::exec::ColumnMeta>, crate::sql::allowlist::SqlSurfaceError> {
+        let query = ParsedSql::Statement((*stmt.query).clone());
+        // 内側の列の導出の間だけ開く（`ON CONFLICT`・`RETURNING` の束縛へは漏らさない）。
+        let _schema_fn = schema_fn_scope::describe_schema_fn_scope(&query);
+        self.describe_parsed_in_session_src(session, &query, skip, &[], limits, None, None, writer)?
+            .ok_or_else(|| crate::sql::allowlist::SqlSurfaceError::Internal {
+                detail: "internal error".to_string(),
+            })
+    }
+
     /// `INSERT ... SELECT` の束縛（SQL-51・Issue #1732）。挿入先スキーマと内側 SELECT の結果列メタ
     /// （既存の Describe で導出）を突き合わせ、列数・型の不整合を拒否する。実行腕・Describe 腕が呼ぶ。
     /// 内側とのスナップショット一致は要求しない（実行時の再検証は後続 Issue が write txn 内で行う）。
@@ -10856,24 +10874,8 @@ impl EngineCore {
             .and_then(|n| usize::try_from(n).ok())
             .map(crate::result_limits::ResultLimits::new);
         let limits = implicit_limits.as_ref().unwrap_or(limits);
-        let source = {
-            let query = ParsedSql::Statement((*stmt.query).clone());
-            // 内側の列の導出の間だけ開く（`ON CONFLICT`・`RETURNING` の束縛へは漏らさない）。
-            let _schema_fn = schema_fn_scope::describe_schema_fn_scope(&query);
-            self.describe_parsed_in_session_src(
-                session,
-                &query,
-                skip,
-                &[],
-                limits,
-                None,
-                None,
-                writer,
-            )?
-        }
-        .ok_or_else(|| crate::sql::allowlist::SqlSurfaceError::Internal {
-            detail: "internal error".to_string(),
-        })?;
+        let source =
+            self.describe_insert_select_source_with(session, stmt, skip, limits, writer)?;
         // `writer` が無くても、DDL 済みの Tx の重ね見の区間（拡張クエリの Describe。Issue #3551）は挿入先スキーマを
         // write txn 上のスキーマで見る（内側 SELECT の列導出と同じ読み取り源。確定済みカタログの古い表・列で束縛しない）。
         // 重ね見が無ければ従来どおり確定済みカタログ（`describe_schema_overlaid` が `read_txn_with_schema` へ戻る）。
@@ -14727,13 +14729,17 @@ impl EngineCore {
                     crate::tenant::trigger_writes::TriggerWrittenTablesScope::enter();
                 // DDL を積んだ Tx は、束縛（挿入先スキーマ・内側 SELECT の結果列・索引名の判定）も共有 write txn から
                 // 読む（Issue #3548・SQL-80。`check_post_ddl_statement` が受理する形だけがここへ来る）。
-                let outcome = self.execute_parsed_insert_select(
-                    crate::core::insert_select_exec::InsertSelectTxn::InTxn(write_txn),
-                    ctx,
-                    session,
-                    stmt,
-                    txn.has_ddl(),
-                )?;
+                let outcome = if insert_select_exec::insert_select_calls_sequence(session, stmt) {
+                    self.execute_numbering_insert_select(ctx, session, txn, stmt)?
+                } else {
+                    self.execute_parsed_insert_select(
+                        crate::core::insert_select_exec::InsertSelectTxn::InTxn(write_txn),
+                        ctx,
+                        session,
+                        stmt,
+                        txn.has_ddl(),
+                    )?
+                };
                 txn.mark_written(ctx.tenant_id(), &stmt.table_name);
                 for table in trigger_scope.take() {
                     txn.mark_written(ctx.tenant_id(), &table);

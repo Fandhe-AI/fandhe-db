@@ -467,3 +467,53 @@ fn extended_explain_of_a_numbering_scan() {
     let (_, rows, _) = read_until_ready(&mut stream);
     assert!(rows[0].ends_with('3'), "{rows:?}");
 }
+
+/// `INSERT ... SELECT` の内側の採番（Issue #4587）: 簡易クエリのタグと値、拡張クエリの Describe・Execute の
+/// 繰り返し、明示 Tx の `ROLLBACK` 後も値が戻らないこと。
+#[test]
+fn insert_select_numbers_rows_on_simple_and_extended_queries() {
+    let (core, _guard) = setup();
+    ddl(&core, "CREATE TABLE src (a BIGINT)");
+    ddl(&core, "CREATE TABLE dst (n BIGINT, a BIGINT)");
+    ddl(&core, "INSERT INTO src (a) VALUES (10), (20), (30)");
+    let mut stream = connect(Arc::clone(&core));
+    let sql = "INSERT INTO dst (n, a) SELECT nextval('s'), a FROM src";
+
+    send_simple_query(&mut stream, sql);
+    assert_eq!(read_command_complete(&mut stream), "INSERT 0 3");
+    read_ready_for_query(&mut stream);
+
+    let returning = format!("{sql} RETURNING n");
+    for first in [4, 7] {
+        send_length_prefixed_message(&mut stream, b'P', &parse_body("", &returning, 0));
+        send_length_prefixed_message(&mut stream, b'B', &bind_body("", ""));
+        send_length_prefixed_message(&mut stream, b'D', b"P\0");
+        send_length_prefixed_message(&mut stream, b'E', &execute_body("", 0));
+        send_length_prefixed_message(&mut stream, b'S', b"");
+        assert_eq!(read_message(&mut stream).0, b'1', "ParseComplete");
+        assert_eq!(read_message(&mut stream).0, b'2', "BindComplete");
+        assert_eq!(read_message(&mut stream).0, b'T', "RowDescription");
+        for value in first..first + 3 {
+            let (kind, row) = read_message(&mut stream);
+            assert_eq!(kind, b'D', "DataRow");
+            assert!(String::from_utf8_lossy(&row).ends_with(&value.to_string()));
+        }
+        assert_eq!(read_command_complete(&mut stream), "INSERT 0 3");
+        assert_eq!(read_message(&mut stream).0, b'Z', "ReadyForQuery");
+    }
+
+    send_simple_query(&mut stream, "BEGIN");
+    assert_eq!(read_command_complete(&mut stream), "BEGIN");
+    read_ready_for_query(&mut stream);
+    send_simple_query(&mut stream, sql);
+    assert_eq!(read_command_complete(&mut stream), "INSERT 0 3");
+    read_ready_for_query(&mut stream);
+    send_simple_query(&mut stream, "ROLLBACK");
+    assert_eq!(read_command_complete(&mut stream), "ROLLBACK");
+    read_ready_for_query(&mut stream);
+    send_simple_query(&mut stream, "SELECT nextval('s')");
+    let _ = read_row_description(&mut stream);
+    assert_eq!(read_data_row(&mut stream), vec![Some("13".to_string())]);
+    assert_eq!(read_command_complete(&mut stream), "SELECT 1");
+    read_ready_for_query(&mut stream);
+}
