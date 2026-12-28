@@ -1114,9 +1114,108 @@ pub(crate) struct SchemaFnValues {
     explicit: Vec<String>,
     /// セッションに一時表があるか（暗黙の一時スキーマを `current_schemas(true)` に含める条件）。
     temp_visible: bool,
+    /// `current_user` 等の値。未解決なら `None` で、束縛が当たると `identity_miss` に印が付く。
+    identity: Option<SessionIdentity>,
+    identity_miss: Rc<Cell<bool>>,
+}
+
+/// 文の束縛が要する、セッションから 1 回だけ解決する値。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SessionCalls {
+    /// `current_schema()`・`current_schemas()`。
+    pub(crate) schema: bool,
+    /// 裸の `current_user` 等。
+    pub(crate) identity: bool,
+}
+
+impl SessionCalls {
+    pub(crate) fn any(self) -> bool {
+        self.schema || self.identity
+    }
+}
+
+impl std::ops::BitOr for SessionCalls {
+    type Output = Self;
+    fn bitor(self, other: Self) -> Self {
+        Self {
+            schema: self.schema || other.schema,
+            identity: self.identity || other.identity,
+        }
+    }
+}
+
+impl std::iter::Sum for SessionCalls {
+    fn sum<I: Iterator<Item = Self>>(iter: I) -> Self {
+        iter.fold(Self::default(), |a, b| a | b)
+    }
+}
+
+/// ロール名・ユーザー名の解決結果。解決できない理由は、値を束縛した文だけがエラーにする。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum IdentityName {
+    Known(String),
+    /// 束縛中のロール ID の行が無い（削除済み）。ユーザー名へは代替しない。
+    RoleMissing,
+    /// セッションに名前が無い、または値を固定できない文（`DECLARE`）。
+    #[default]
+    Unavailable,
+}
+
+/// 1 文の間だけ有効な、セッションの識別情報。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SessionIdentity {
+    pub(crate) current_user: IdentityName,
+    pub(crate) session_user: IdentityName,
+    pub(crate) catalog: Option<String>,
+}
+
+impl SessionIdentity {
+    /// `kind` の値。削除済みロールは `42501`、名前が無い・固定できない文脈は `0A000`。
+    pub(crate) fn value(
+        &self,
+        kind: crate::sql::udf_call::ValueFunctionKind,
+    ) -> Result<String, SqlSurfaceError> {
+        use crate::sql::udf_call::ValueFunctionKind as K;
+        let unsupported = || SqlSurfaceError::FeatureNotSupported {
+            detail: format!("{} is not supported in this context", kind.as_sql()),
+        };
+        let name = match kind {
+            K::CurrentUser | K::User | K::CurrentRole => &self.current_user,
+            K::SessionUser => &self.session_user,
+            K::CurrentCatalog => return self.catalog.clone().ok_or_else(unsupported),
+            K::CurrentTimestamp
+            | K::CurrentDate
+            | K::CurrentTime
+            | K::LocalTimestamp
+            | K::LocalTime => return Err(unsupported()),
+        };
+        match name {
+            IdentityName::Known(n) => Ok(n.clone()),
+            IdentityName::RoleMissing => Err(SqlSurfaceError::InsufficientPrivilege),
+            IdentityName::Unavailable => Err(unsupported()),
+        }
+    }
 }
 
 impl SchemaFnValues {
+    /// 裸の `current_user` 等の値。解決していなければ印を付けて `None`。
+    pub(crate) fn identity(&self) -> Option<&SessionIdentity> {
+        if self.identity.is_none() {
+            self.identity_miss.set(true);
+        }
+        self.identity.as_ref()
+    }
+
+    pub(crate) fn with_identity(mut self, identity: SessionIdentity) -> Self {
+        self.identity = Some(identity);
+        self
+    }
+
+    /// [`Self::identity`] が未解決の値に当たったかの印。
+    pub(crate) fn identity_miss(&self) -> Rc<Cell<bool>> {
+        Rc::clone(&self.identity_miss)
+    }
+
     /// `current_schema()` の値（明示リストの先頭。無ければ `None`）。
     pub(crate) fn current(&self) -> Option<&str> {
         self.explicit.first().map(String::as_str)
@@ -1171,6 +1270,8 @@ pub(crate) fn resolve_schema_functions(
     Ok(SchemaFnValues {
         explicit,
         temp_visible,
+        identity: None,
+        identity_miss: Rc::default(),
     })
 }
 
@@ -1181,8 +1282,8 @@ pub(crate) enum SchemaFnMode {
     Values(SchemaFnValues),
     /// Describe 用（型だけ公告する。カタログを引かない）。
     TypesOnly,
-    /// 値が未解決。束縛が 2 関数に当たったら印を付けて拒否し、呼び出し元が解決してやり直す。
-    Unresolved(Rc<Cell<bool>>),
+    /// 値が未解決。束縛が 2 関数か `current_user` 等に当たったら印を付けて拒否し、呼び出し元が解決してやり直す。
+    Unresolved(Rc<Cell<SessionCalls>>),
 }
 
 thread_local! {
@@ -1213,8 +1314,8 @@ impl SchemaFnScope {
     }
 
     /// 値が未解決のスコープと、束縛が当たったかの印。
-    pub(crate) fn unresolved() -> (Self, Rc<Cell<bool>>) {
-        let miss = Rc::new(Cell::new(false));
+    pub(crate) fn unresolved() -> (Self, Rc<Cell<SessionCalls>>) {
+        let miss = Rc::new(Cell::new(SessionCalls::default()));
         let scope = Self::enter(SchemaFnMode::Unresolved(Rc::clone(&miss)));
         (scope, miss)
     }

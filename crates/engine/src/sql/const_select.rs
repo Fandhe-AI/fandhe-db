@@ -413,6 +413,19 @@ pub(crate) fn uses_schema_fn(validated: &ValidatedConstSelect) -> bool {
     uses_leaf(validated, &is_schema_fn_leaf)
 }
 
+/// 検証済みの FROM なし SELECT が、セッションから解決するどの値を要するか。
+pub(crate) fn session_calls(
+    validated: &ValidatedConstSelect,
+) -> crate::sql::search_path::SessionCalls {
+    crate::sql::search_path::SessionCalls {
+        schema: uses_schema_fn(validated),
+        identity: uses_leaf(
+            validated,
+            &|e| matches!(e, Expr::ValueFunction { kind, .. } if kind.is_session_identity()),
+        ),
+    }
+}
+
 /// 検証済みの FROM なし SELECT が接続情報の関数（`version` 等）を含むか。
 pub(crate) fn uses_session_info_fn(validated: &ValidatedConstSelect) -> bool {
     uses_leaf(validated, &|e| {

@@ -51,6 +51,44 @@ pub(super) fn ident<E>(name: &str) -> Result<String, SchemaDdlError<E>> {
     Ok(s)
 }
 
+/// 保存済みの本文に列・別名として残る裸の `user` 等を引用符で囲む。復元の字句解析では裸の語が値に
+/// なり、定義として拒否されるため。文字列リテラルと引用識別子の中は触らず、`c.user` の形は字句解析が
+/// 常に名前として読むので対象にしない。入力の前提は [`Namer::externalize`] と同じ。
+pub(super) fn quote_session_names(sql: &str) -> String {
+    let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut out = String::with_capacity(sql.len());
+    let mut quote: Option<char> = None;
+    let mut rest = sql;
+    while let Some(c) = rest.chars().next() {
+        if quote.is_none() && is_word(c) {
+            let end = rest.find(|c| !is_word(c)).unwrap_or(rest.len());
+            let (word, tail) = rest.split_at(end);
+            let is_name = crate::sql::session_word::SessionWord::from_word(word).is_some()
+                && !out.ends_with('.')
+                && !tail.starts_with('.');
+            if is_name {
+                out.push('"');
+            }
+            out.push_str(word);
+            if is_name {
+                out.push('"');
+            }
+            rest = tail;
+            continue;
+        }
+        if matches!(c, '\'' | '"') {
+            quote = match quote {
+                None => Some(c),
+                Some(q) if q == c => None,
+                open => open,
+            };
+        }
+        out.push(c);
+        rest = rest.get(c.len_utf8()..).unwrap_or("");
+    }
+    out
+}
+
 /// 照合名を `"名前"` の形で `out` へ追記する。照合名は本リポの固定の許可リスト（`Collation`）の値だけで、
 /// ハイフン入りの名前（`und-x-icu`）は識別子の検査（[`check_name`]）を通らないため別の入口にする。
 pub(super) fn push_collation(out: &mut String, c: crate::collation::Collation) {
@@ -185,9 +223,10 @@ impl Namer {
         kind: &'static str,
         sql: &str,
     ) -> Result<String, SchemaDdlError<E>> {
+        let sql = quote_session_names(sql);
         let mut out = String::with_capacity(sql.len());
         let mut in_literal = false;
-        let mut rest = sql;
+        let mut rest = sql.as_str();
         while let Some(c) = rest.chars().next() {
             if c == '\'' {
                 in_literal = !in_literal;

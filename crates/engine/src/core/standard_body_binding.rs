@@ -255,7 +255,8 @@ impl EngineCore {
         let decls = super::function_define::param_decls(params, param_types)?;
         let limits = &self.plpgsql_limits;
         let opts = ParseOptions::new(decls, ReturnShape::Scalar)
-            .with_limits(limits.max_nesting_depth(), limits.max_body_bytes());
+            .with_limits(limits.max_nesting_depth(), limits.max_body_bytes())
+            .for_new_body();
         let mut body = parse_sql_function_body(body_source, &opts)?;
         let checker = BindingChecker {
             lookup: RecordingLookup {

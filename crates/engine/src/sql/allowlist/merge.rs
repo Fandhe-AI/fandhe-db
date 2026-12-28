@@ -119,7 +119,7 @@ pub struct ValidatedMerge {
     /// 除いたトークン列だけが材料）。全検証の後に算出する。
     pub(crate) statement_hash: crate::recovery::content_hash::ContentHash,
     /// 文が `current_schema` 系を呼ぶか（束縛前の値の解決の判定に使う）。
-    pub(crate) calls_schema_fn: bool,
+    pub(crate) calls_schema_fn: crate::sql::search_path::SessionCalls,
 }
 
 impl ValidatedMerge {

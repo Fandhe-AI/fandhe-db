@@ -14,7 +14,9 @@ use super::super::{
     ForeignKeyDeferrability, ForeignKeyMatch, HnswOpClassFamily, IdentityKind, IndexDef, IndexKind,
     ReferentialAction, RowIdentity, TableSchema, TimeDefault, ViewCheckOption, ViewDef,
 };
-use super::quote::{ensure_no_internal_key, literal, push_collation, push_ident, Namer};
+use super::quote::{
+    ensure_no_internal_key, literal, push_collation, push_ident, quote_session_names, Namer,
+};
 use super::{unsupported, Ctx, SchemaDdlError};
 use std::collections::BTreeMap;
 
@@ -311,7 +313,7 @@ fn render_column<E>(
     // （DEFAULT は出さない。復元時に構文段・束縛段が同じ正規描画へ戻す往復を保つ）。
     if let Some(generated) = &col.generated {
         s.push_str(" GENERATED ALWAYS AS (");
-        s.push_str(&generated.expression);
+        s.push_str(&quote_session_names(&generated.expression));
         s.push_str(") STORED");
     }
     Ok(s)
@@ -399,7 +401,7 @@ fn render_check<E>(ck: &CheckConstraint) -> Result<String, SchemaDdlError<E>> {
     let mut s = String::from("CONSTRAINT ");
     push_ident(&mut s, &ck.name)?;
     s.push_str(" CHECK (");
-    s.push_str(&ck.predicate_sql);
+    s.push_str(&quote_session_names(&ck.predicate_sql));
     s.push(')');
     Ok(s)
 }

@@ -229,6 +229,7 @@ fn ends_expression(tok: Option<&Token>) -> bool {
                 | Token::QuotedBoolWord(_)
                 | Token::QuotedCollationName(_)
                 | Token::QuotedNull(_)
+                | Token::SessionValue(_)
                 | Token::StringLiteral(_)
                 | Token::Number(_)
                 | Token::Param(_)

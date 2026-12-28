@@ -1372,6 +1372,12 @@ pub(crate) fn sync_login_names_in_txn(write_txn: &redb::WriteTransaction) -> Res
 }
 
 impl Storage {
+    /// 内部 ID でロールを引く（テナントの範囲だけを走査する）。
+    pub(crate) fn role_by_id(&self, tenant: &str, id: u64) -> Result<Option<RoleDef>> {
+        let rt = self.db().begin_read()?;
+        get_role_by_id_in_txn(&rt, tenant, id)
+    }
+
     /// `tenant` にロールを作り、内部 ID を返す（単一 write txn・1 回の commit。表の世代は進めない）。
     pub(crate) fn create_role(&self, tenant: &str, def: &RoleDef) -> Result<u64> {
         self.create_role_in(None, tenant, def)

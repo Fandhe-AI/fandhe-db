@@ -1107,12 +1107,15 @@ mod tests {
 
     #[test]
     fn left_columns_named_like_session_functions_are_bound_as_outer_refs() {
-        // 本エンジンの値関数は日時系 5 種のみ。`user` 等は通常の識別子として外部参照に束縛する。
+        // 引用付きの `"user"` 等は通常の識別子。裸の語はセッションの値で、左の列を読まない。
         let p = TableRef::with_alias("people", "p");
         for col in ["user", "current_user"] {
-            let sql = format!("SELECT lang FROM other WHERE k = {col}");
+            let sql = format!("SELECT lang FROM other WHERE k = \"{col}\"");
             let b = bind(&sql, std::slice::from_ref(&p)).expect("bind");
             assert!(b.binding.is_correlated(), "{col} must bind as outer ref");
+            let sql = format!("SELECT lang FROM other WHERE k = {col}");
+            let b = bind(&sql, std::slice::from_ref(&p)).expect("bind");
+            assert!(!b.binding.is_correlated(), "bare {col} is not a column");
         }
     }
 

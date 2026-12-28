@@ -147,7 +147,7 @@ pub(super) fn try_build(
     lookup: &impl TableLookup,
     limits: crate::nesting_limits::NestingLimits,
 ) -> Result<Option<Statement>, SqlSurfaceError> {
-    if !looks_like_join(tokens) || !body_calls_schema_fn(tokens) {
+    if !looks_like_join(tokens) || !body_calls_schema_fn(tokens).any() {
         return Ok(None);
     }
     let tokens = strip_trailing_semicolons(tokens);

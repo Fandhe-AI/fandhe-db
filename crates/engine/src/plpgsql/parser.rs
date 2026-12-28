@@ -310,6 +310,39 @@ pub(super) fn strip_outer_parens((t, q): QTokens) -> QTokens {
     )
 }
 
+/// 埋め込みの断片の種類。裸の `current_user` 等が名前か値かの読み始めが違う。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fragment {
+    /// 式。先頭の語は文の種類にならない。
+    Expr,
+    /// SQL の文。
+    Sql,
+    /// `PERFORM` の後。`SELECT` を補った文として読む。
+    Perform,
+}
+
+/// 埋め込みの断片 `t` が、値の位置に裸の `current_user` 等を持つか。
+fn has_session_value(t: &[Token], q: &[bool], kind: Fragment) -> bool {
+    use crate::sql::session_word::{value_positions, Input, SessionWord};
+    let input = match kind {
+        Fragment::Expr => Input::Expression,
+        Fragment::Sql | Fragment::Perform => Input::Statement,
+    };
+    let quoted: Vec<usize> = (0..q.len())
+        .filter(|i| q.get(*i).copied().unwrap_or(false))
+        .collect();
+    let candidates: Vec<usize> = t
+        .iter()
+        .enumerate()
+        .filter(|(i, t)| {
+            matches!(t, Token::Ident(w) if SessionWord::from_word(w).is_some())
+                && !q.get(*i).copied().unwrap_or(false)
+        })
+        .map(|(i, _)| i)
+        .collect();
+    !value_positions(t, &candidates, &quoted, input).is_empty()
+}
+
 fn sql_tokens(text: &str) -> Result<QTokens, SqlSurfaceError> {
     let (t, q) = tokenize_with_params_quoted(text).map_err(|e| {
         // 受理しない `OPERATOR()` は他の入口と同じ `0A000` にする。
@@ -326,6 +359,19 @@ fn sql_tokens(text: &str) -> Result<QTokens, SqlSurfaceError> {
 }
 
 impl<'a> Parser<'a> {
+    /// `[a, b)` の断片を字句解析する。
+    fn fragment(&self, a: usize, b: usize, kind: Fragment) -> Result<QTokens, SqlSurfaceError> {
+        let (mut t, mut q) = sql_tokens(self.span_text(a, b)?)?;
+        if kind == Fragment::Perform {
+            t.insert(0, Token::Keyword(Keyword::Select));
+            q.insert(0, false);
+        }
+        if self.opts.reject_session_values && has_session_value(&t, &q, kind) {
+            return Err(crate::sql::allowlist::session_value_not_here());
+        }
+        Ok((t, q))
+    }
+
     // ---- 基本操作 ----
 
     fn kind(&self, off: usize) -> Option<&TokKind> {
@@ -709,7 +755,7 @@ impl<'a> Parser<'a> {
     // ---- 式・SQL の構築 ----
 
     fn build_expr(&self, a: usize, b: usize, cond: bool) -> Result<SqlExpr, SqlSurfaceError> {
-        let (tokens, _quoted) = sql_tokens(self.span_text(a, b)?)?;
+        let (tokens, _quoted) = self.fragment(a, b, Fragment::Expr)?;
         self.check_params(&tokens)?;
         Ok(SqlExpr {
             tokens,
@@ -1538,7 +1584,7 @@ impl<'a> Parser<'a> {
             }
             return Err(syn_err("malformed PL/pgSQL FOR loop"));
         }
-        let tokens = strip_outer_parens(sql_tokens(self.span_text(a, e)?)?);
+        let tokens = strip_outer_parens(self.fragment(a, e, Fragment::Sql)?);
         let kind = head_kind(&tokens.0, &tokens.1)?;
         let query = self.build_sql(tokens, kind, false)?;
         self.pos = e;
@@ -1646,7 +1692,7 @@ impl<'a> Parser<'a> {
             let a = self.pos;
             let e = self.find_end(a, &|_| false)?;
             // `FOR ... IN` と同じく外側の括弧を剥がす（`RETURN QUERY (SELECT ...)`）。
-            let tokens = strip_outer_parens(sql_tokens(self.span_text(a, e)?)?);
+            let tokens = strip_outer_parens(self.fragment(a, e, Fragment::Sql)?);
             let kind = head_kind(&tokens.0, &tokens.1)?;
             let q = self.build_sql(tokens, kind, false)?;
             self.pos = e;
@@ -1677,7 +1723,7 @@ impl<'a> Parser<'a> {
     fn parse_set_constraints(&mut self) -> Result<Stmt, SqlSurfaceError> {
         let a = self.pos;
         let e = self.find_end(a, &|_| false)?;
-        let (tokens, _) = sql_tokens(self.span_text(a, e)?)?;
+        let (tokens, _) = self.fragment(a, e, Fragment::Sql)?;
         let v = crate::sql::set_constraints::validate_set_constraints_tokens(&tokens)?;
         self.pos = e;
         self.expect_punct(';')?;
@@ -1688,12 +1734,8 @@ impl<'a> Parser<'a> {
         self.pos = self.pos.saturating_add(1);
         let a = self.pos;
         let e = self.find_end(a, &|_| false)?;
-        let mut tokens = vec![Token::Keyword(Keyword::Select)];
-        let mut quoted = vec![false];
-        let (t, qd) = sql_tokens(self.span_text(a, e)?)?;
-        tokens.extend(t);
-        quoted.extend(qd);
-        let q = self.build_sql((tokens, quoted), EmbeddedKind::Perform, false)?;
+        let tokens = self.fragment(a, e, Fragment::Perform)?;
+        let q = self.build_sql(tokens, EmbeddedKind::Perform, false)?;
         self.pos = e;
         self.expect_punct(';')?;
         Ok(Stmt::Perform(q))
@@ -1702,7 +1744,7 @@ impl<'a> Parser<'a> {
     fn parse_sql(&mut self, word: &str) -> Result<Stmt, SqlSurfaceError> {
         let a = self.pos;
         let e = self.find_end(a, &|_| false)?;
-        let tokens = sql_tokens(self.span_text(a, e)?)?;
+        let tokens = self.fragment(a, e, Fragment::Sql)?;
         let kind = match word {
             "INSERT" => EmbeddedKind::Insert,
             "UPDATE" => EmbeddedKind::Update,

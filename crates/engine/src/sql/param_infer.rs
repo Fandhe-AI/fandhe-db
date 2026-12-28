@@ -351,6 +351,9 @@ impl Inferrer<'_> {
                 | crate::sql::udf_call::JsonAccessOp::PathMatch
                 | crate::sql::udf_call::JsonAccessOp::Overlap => Ty::Untyped,
             },
+            Expr::ValueFunction { kind, .. } if kind.is_session_identity() => {
+                Ty::Known(PreparedParamType::Text)
+            }
             // DATE／TIMESTAMP は式内 `$n` の対象外型。`Text` へ倒さず `assign` の
             // 対象外型判定（`0A000`）に落として fail-closed にする。
             Expr::DateLiteral(_)

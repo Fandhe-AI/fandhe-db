@@ -1,0 +1,22 @@
+# Issue #4609: 書き込みの値。
+# 接続ユーザー名を両側で alice にそろえる（PG 側の接続は postgres）。
+@pg
+Q CREATE ROLE alice SUPERUSER
+@pg
+Q SET SESSION AUTHORIZATION alice
+Q CREATE TABLE c (id bigint PRIMARY KEY, "user" text)
+Q INSERT INTO c (id, "user") VALUES (1, 'b'), (2, 'a')
+Q CREATE TABLE d (k bigint PRIMARY KEY, x text)
+Q INSERT INTO d (k, x) VALUES (1, 'alice'), (5, 'other')
+Q UPDATE c SET "user" = user WHERE id = 1
+Q UPDATE c SET "user" = upper(user::text) WHERE "user" = user
+Q INSERT INTO c (id, "user") SELECT 3, current_user FROM d WHERE x = user
+Q INSERT INTO c (id, "user") VALUES (2, 'q') ON CONFLICT (id) DO UPDATE SET "user" = current_role
+Q MERGE INTO c USING d ON c.id = d.k WHEN MATCHED THEN UPDATE SET "user" = session_user WHEN NOT MATCHED THEN INSERT (id, "user") VALUES (d.k, user)
+Q SELECT id, "user" FROM c ORDER BY id
+Q UPDATE d SET x = upper(user::text) FROM c WHERE c.id = d.k RETURNING d.k
+Q DELETE FROM c WHERE user IS DISTINCT FROM "user"
+Q DELETE FROM c WHERE "user" = user AND id = 1 RETURNING id, user::text
+Q CREATE TABLE ct AS SELECT id, user::text FROM c
+Q SELECT id, "user" FROM ct ORDER BY id
+Q SELECT x FROM d ORDER BY k
