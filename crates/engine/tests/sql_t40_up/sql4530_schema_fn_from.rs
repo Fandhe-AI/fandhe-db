@@ -1871,6 +1871,7 @@ fn constant_item_diff(
 
 /// 本文の列は型（`VECTOR`・配列を含む）・項目の種類・キー・JOIN の種類によらず、定数項目の無い
 /// 同じ JOIN と同じ列メタ・行・エラーになる。
+// tracked: #4530
 #[test]
 fn join_select_list_carries_every_body_column_type() {
     let (core, _g) = world("sql4530-join-list-types", false);
@@ -1976,4 +1977,9 @@ fn join_select_list_carries_every_body_column_type() {
         assert!(r.starts_with("rows"), "{list}: {r}");
     }
     assert!(diffs.is_empty(), "{}\n{}", diffs.len(), diffs.join("\n"));
+    // 上の比較は両方が同じエラーでも通るため、受理する形は行が返ることを固定する。
+    for list in ["a.e", "a.tags", "a.e, a.tags"] {
+        let r = run(&core, &mut s, &format!("SELECT {cs}, {list} {on}"));
+        assert!(r.starts_with("rows"), "{list}: {r}");
+    }
 }
