@@ -1468,7 +1468,7 @@ fn is_word(tokens: &[Token], i: usize, word: &str) -> bool {
     matches!(tokens.get(i), Some(Token::Ident(w)) if w.eq_ignore_ascii_case(word))
 }
 
-fn is_from_word(tokens: &[Token], i: usize, words: &[&str]) -> bool {
+fn is_any_word(tokens: &[Token], i: usize, words: &[&str]) -> bool {
     words.iter().any(|w| is_word(tokens, i, w))
 }
 
@@ -1500,7 +1500,7 @@ fn parse_derived_join_from(tokens: &[Token], start: usize) -> Option<DerivedJoin
             None | Some(Token::Keyword(
                 Keyword::Where | Keyword::Order | Keyword::Limit
             )) | Some(Token::Punct(';'))
-        ) || is_from_word(tokens, i, &END_WORDS)
+        ) || is_any_word(tokens, i, &END_WORDS)
     };
     let mut tables = Vec::new();
     let mut derived_aliases = Vec::new();
@@ -1532,7 +1532,7 @@ fn parse_derived_join_from(tokens: &[Token], start: usize) -> Option<DerivedJoin
             Some(Token::Ident(n) | Token::QuotedNull(n))
                 if explicit_as
                     || !(at_end(i)
-                        || is_from_word(tokens, i, &JOIN_WORDS)
+                        || is_any_word(tokens, i, &JOIN_WORDS)
                         || is_word(tokens, i, "ON")) =>
             {
                 i = i.saturating_add(1);
@@ -1560,7 +1560,7 @@ fn parse_derived_join_from(tokens: &[Token], start: usize) -> Option<DerivedJoin
                 match tokens.get(i) {
                     Some(Token::Punct('(')) => depth = depth.saturating_add(1),
                     Some(Token::Punct(')')) => depth = depth.checked_sub(1)?,
-                    _ if depth == 0 && (at_end(i) || is_from_word(tokens, i, &JOIN_WORDS)) => break,
+                    _ if depth == 0 && (at_end(i) || is_any_word(tokens, i, &JOIN_WORDS)) => break,
                     _ => {}
                 }
                 i = i.saturating_add(1);
@@ -1574,10 +1574,10 @@ fn parse_derived_join_from(tokens: &[Token], start: usize) -> Option<DerivedJoin
                 end: i,
             });
         }
-        if !is_from_word(tokens, i, &JOIN_WORDS) {
+        if !is_any_word(tokens, i, &JOIN_WORDS) {
             return None;
         }
-        while is_from_word(tokens, i, &JOIN_WORDS) || is_word(tokens, i, "OUTER") {
+        while is_any_word(tokens, i, &JOIN_WORDS) || is_word(tokens, i, "OUTER") {
             let joined = is_word(tokens, i, "JOIN");
             i = i.saturating_add(1);
             if joined {
