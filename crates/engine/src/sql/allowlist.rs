@@ -4189,9 +4189,10 @@ pub(crate) enum JoinWherePredicate {
         rhs: ColumnRef,
     },
     /// 数値リテラルとの比較 `<colref> <op> [-]<number>`（`op` は `= < <= > >=`）。
-    /// **`UPDATE ... FROM`／`DELETE ... USING` の WHERE（Issue #3295）だけが生成する**。SELECT の
-    /// JOIN の WHERE／ON の文法は生成しない（`42601` のまま）。値は通常の WHERE の数値比較と同じ
-    /// 文字列形で、型に応じた解析は束縛器が行う。`sql::join` の SELECT 計画器は受理しない。
+    /// 生成するのは、`UPDATE ... FROM`／`DELETE ... USING` などの DML の WHERE・ON 条件（Issue #3295）と、
+    /// `SELECT` の JOIN の WHERE の整数等値（`<列> = <整数リテラル>`。最上位の `AND` の要素だけ。
+    /// Issue #4532）。`SELECT` の JOIN の ON と、WHERE のそれ以外の数値比較は `42601`。値は通常の
+    /// WHERE の数値比較と同じ文字列形で、型に応じた解析は束縛器が行う。
     NumericCompare {
         column: ColumnRef,
         op: BinOp,
@@ -4201,7 +4202,7 @@ pub(crate) enum JoinWherePredicate {
     },
     /// `<colref> IS [NOT] NULL`。**`UPDATE ... FROM`／`DELETE ... USING` の WHERE（Issue #3295）
     /// だけが生成する**。NULL に対して真になりうる（非 strict）ため、外部結合の簡約規則が前提と
-    /// する `is_null_rejecting` は偽を返す。SELECT 計画器は受理しない。
+    /// する `is_null_rejecting` は偽を返す。SELECT の JOIN の文法は生成しない。
     IsNull {
         column: ColumnRef,
         negated: bool,

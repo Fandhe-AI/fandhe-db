@@ -1763,7 +1763,7 @@ mod tests {
                 op: crate::sql::udf_call::BinOp::Lt,
                 rhs: column.clone(),
             },
-            // DML 専用の数値リテラル比較（Issue #3295）も strict。
+            // 数値リテラル比較（Issue #3295・#4532）も strict。
             JoinWherePredicate::NumericCompare {
                 column: column.clone(),
                 op: crate::sql::udf_call::BinOp::Gt,
