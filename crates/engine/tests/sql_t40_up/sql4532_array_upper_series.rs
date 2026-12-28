@@ -587,7 +587,7 @@ fn other_join_body_forms_are_rejected() {
              JOIN ns AS b USING (id)) AS d"
         )
     };
-    // 再帰 CTE と派生表の組み合わせは、JOIN 本文の検査より前の構文段で拒否される。
+    // 再帰 CTE・データ変更 CTE と派生表の組み合わせは、JOIN 本文の CTE 読み取り検査より前の段で拒否される。
     for (with, code) in [
         (
             "WITH RECURSIVE w(id) AS (SELECT id FROM ns UNION ALL SELECT id FROM w WHERE id < 0)",
