@@ -789,7 +789,11 @@ fn schema_added_allows(session: &SessionState, parsed: &ParsedSql) -> bool {
         ParsedSql::AlterTable(stmt) => schema_added_alter_allowed(stmt),
         // `current_schema()`・`current_schemas()` を含む定数 SELECT も受理する（Issue #4037。SCHEMA の実在は
         // 共有 write txn から引く）。
-        ParsedSql::InsertSelect(_) | ParsedSql::ExplainInsert(_) => true,
+        // 内側に採番を持つ形は、素の採番つき走査と同じく SCHEMA の DDL の後は受理しない。
+        ParsedSql::InsertSelect(v) => {
+            !super::insert_select_exec::insert_select_calls_sequence(session, v)
+        }
+        ParsedSql::ExplainInsert(_) => true,
         // Issue #4035: 結合 DML とその EXPLAIN は、DDL 済みの Tx と同じ述語（形が実表・許可された元）を共有する。
         ParsedSql::UpdateFrom(_) | ParsedSql::DeleteUsing(_) | ParsedSql::Merge(_) => {
             joined_dml_shape_allowed(session, parsed)
@@ -906,6 +910,12 @@ fn schema_usage_only_allows(
         | ParsedSql::Update(_)
         | ParsedSql::Delete(_)
         | ParsedSql::Truncate(_) => true,
+        // 内側に採番を持つ形は、採番側の条件だけを課す（読む形は単一表走査か `FROM` なし）。
+        ParsedSql::InsertSelect(v)
+            if super::insert_select_exec::insert_select_calls_sequence(session, v) =>
+        {
+            open && post_ddl_sequence_state_allowed(txn)
+        }
         ParsedSql::InsertSelect(v) => post_ddl_insert_select_inner_allowed(session, &v.query),
         ParsedSql::Statement(Statement::Explain(_))
         | ParsedSql::ExplainInsert(_)
@@ -1184,6 +1194,12 @@ pub(super) fn check_post_ddl_statement(
         // 評価後射影形ビュー・単純形ビューは Issue #3769 で受理した（形の判定は [`check_view_read_shape`]）。再帰 CTE・
         // 集合返却関数・`USING PLAN` は構文の段の拒否で DDL の有無に依らない。`removed` の Tx は #3533 まで `0A000`、
         // `dropped` の Tx（#3549）は受理し、トリガは実行本体の発火に任せる（Issue #3771 で事前拒否を外した）。
+        // 内側に採番を持つ形は、採番側の条件も課す（`post_ddl_sequence_state_allowed` は `removed` を含む）。
+        ParsedSql::InsertSelect(v)
+            if super::insert_select_exec::insert_select_calls_sequence(session, v) =>
+        {
+            post_ddl_sequence_state_allowed(txn) && !temp_routed
+        }
         ParsedSql::InsertSelect(v) => {
             !removed && post_ddl_insert_select_inner_allowed(session, &v.query)
         }

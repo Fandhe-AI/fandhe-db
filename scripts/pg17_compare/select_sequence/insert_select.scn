@@ -1,0 +1,65 @@
+# INSERT ... SELECT の内側の採番（Issue #4587）。値・順・消費数を照合する。
+# 本実装が受理しない形（同じ SEQUENCE の併用・BEFORE トリガ・省略列の SEQUENCE の DEFAULT/IDENTITY）と
+# 途中の失敗の消費数（既知の差）は流さない。
+Q CREATE TABLE t (a int)
+Q INSERT INTO t VALUES (3)
+Q INSERT INTO t VALUES (1)
+Q INSERT INTO t VALUES (2)
+Q CREATE TABLE u (n bigint, a int)
+Q CREATE SEQUENCE s
+# 投影の順と ORDER BY。
+Q INSERT INTO u (n, a) SELECT nextval('s'), a FROM t ORDER BY a
+Q SELECT n, a FROM u ORDER BY n
+Q TRUNCATE u
+Q INSERT INTO u (n, a) SELECT nextval('s') AS x, a FROM t ORDER BY x DESC LIMIT 1
+Q SELECT n, a FROM u ORDER BY n
+Q TRUNCATE u
+Q INSERT INTO u (n, a) SELECT nextval('s'), a FROM t ORDER BY a LIMIT 1 OFFSET 1
+Q SELECT n, a FROM u ORDER BY n
+Q TRUNCATE u
+Q SELECT nextval('s')
+# FROM なし・0 行。
+Q INSERT INTO u (n) SELECT nextval('s')
+Q INSERT INTO u (n) SELECT nextval('s') WHERE false
+Q INSERT INTO u (n, a) SELECT nextval('s'), a FROM t WHERE a > 100
+Q SELECT n, a FROM u ORDER BY n
+Q TRUNCATE u
+Q SELECT nextval('s')
+# RETURNING・currval。
+Q INSERT INTO u (n, a) SELECT nextval('s'), a FROM t RETURNING n, a
+Q INSERT INTO u (n, a) SELECT currval('s'), a FROM t RETURNING n, a
+Q TRUNCATE u
+# 自己参照。
+Q CREATE TABLE r (a bigint)
+Q INSERT INTO r VALUES (100)
+Q INSERT INTO r (a) SELECT nextval('s') FROM r
+Q SELECT a FROM r ORDER BY a
+# ON CONFLICT。
+Q CREATE TABLE k (n bigint, a int UNIQUE)
+Q INSERT INTO k VALUES (99, 1)
+Q INSERT INTO k (n, a) SELECT nextval('s'), a FROM t ON CONFLICT (a) DO NOTHING
+Q SELECT n, a FROM k ORDER BY a
+Q INSERT INTO k (n, a) SELECT nextval('s'), a FROM t ON CONFLICT (a) DO UPDATE SET n = excluded.n
+Q SELECT n, a FROM k ORDER BY a
+# 明示 Tx の後の ROLLBACK。
+Q BEGIN
+Q INSERT INTO u (n, a) SELECT nextval('s'), a FROM t
+Q ROLLBACK
+Q SELECT nextval('s')
+# 代入変換と静的なエラー（消費しない）。
+Q CREATE TABLE w (x text)
+Q INSERT INTO w (x) SELECT nextval('s') FROM t
+Q SELECT x FROM w ORDER BY x
+Q CREATE TABLE b (x boolean)
+Q INSERT INTO b (x) SELECT nextval('s') FROM t
+Q INSERT INTO u (n) SELECT nextval('s'), a FROM t
+Q SELECT nextval('s')
+# AFTER トリガは全行の採番の後に動く。
+Q CREATE SCHEMA sc
+Q CREATE TABLE sc.u (n bigint, a int)
+Q CREATE TABLE log (n bigint)
+Q CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO log (n) VALUES (nextval('s')); RETURN NEW; END $$
+Q CREATE TRIGGER g AFTER INSERT ON sc.u FOR EACH ROW EXECUTE FUNCTION f()
+Q INSERT INTO sc.u (n, a) SELECT nextval('s'), a FROM t ORDER BY a
+Q SELECT n, a FROM sc.u ORDER BY n
+Q SELECT n FROM log ORDER BY n
