@@ -11289,7 +11289,12 @@ impl EngineCore {
                 .iter()
                 .cloned()
                 .map(|t| match t {
-                    crate::sql::lexer::Token::QuotedNull(s) => crate::sql::lexer::Token::Ident(s),
+                    // 引用付きの `"user"` 等は印を残す（`Ident` にすると値に化ける）。
+                    crate::sql::lexer::Token::QuotedNull(s)
+                        if !crate::sql::lexer::is_session_identity_keyword(&s) =>
+                    {
+                        crate::sql::lexer::Token::Ident(s)
+                    }
                     other => other,
                 })
                 .collect();

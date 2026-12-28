@@ -114,23 +114,42 @@ fn values_are_the_session_identity_in_reads() {
 #[test]
 fn bare_words_never_read_the_column_of_the_same_name() {
     let (core, _g, mut s) = world("sql4609-sentinel");
+    assert_eq!(
+        run(&core, &mut s, "SELECT user AS z, id FROM c WHERE id = 1"),
+        "rows [[Text(\"login_u\"), SignedInteger(1)]]"
+    );
+    // キーも値（全行が同じ値なので 1 行。列を読むなら 2 行になる）。
+    assert_eq!(
+        run(
+            &core,
+            &mut s,
+            "SELECT DISTINCT ON (user) user, id FROM c ORDER BY user, id"
+        ),
+        "rows [[Text(\"login_u\"), SignedInteger(1)]]"
+    );
+    assert_eq!(
+        run(
+            &core,
+            &mut s,
+            "SELECT \"user\" FROM c a JOIN d ON a.id = d.k"
+        ),
+        rows(&[&["SENT_B"], &["SENT_A"]])
+    );
+    // 列名を直接読む位置は、列の値も順序も返さず拒否する。
+    // tracked: #4609
     for sql in [
-        "SELECT user FROM c",
-        "SELECT user AS z, id FROM c",
         "SELECT DISTINCT user FROM c",
-        "SELECT DISTINCT ON (user) user, id FROM c ORDER BY user, id",
         "SELECT user, count(*) FROM c GROUP BY user",
         "SELECT count(*) FROM c GROUP BY ROLLUP (user)",
         "SELECT row_number() OVER (ORDER BY user), id FROM c",
         "SELECT count(*) OVER (PARTITION BY user), id FROM c",
-        "SELECT string_agg(user, ',') FROM c",
         "SELECT a.id, user FROM c a JOIN d ON a.id = d.k",
         "SELECT a.id FROM c a JOIN d ON a.id = d.k WHERE user = 'SENT_B'",
         "SELECT user, count(*) FROM c a JOIN d ON a.id = d.k GROUP BY user",
     ] {
-        let got = run(&core, &mut s, sql);
-        assert!(!got.contains("SENT"), "{sql}: {got}");
+        assert_eq!(code(&core, &mut s, sql), "0A000", "{sql}");
     }
+    assert!(!run(&core, &mut s, "SELECT string_agg(user, ',') FROM c").contains("SENT"));
     for sql in [
         "SELECT id FROM c WHERE user = 'SENT_A'",
         "SELECT id FROM c WHERE 'SENT_A' = user",
@@ -149,6 +168,45 @@ fn bare_words_never_read_the_column_of_the_same_name() {
     assert_eq!(
         run(&core, &mut s, "SELECT \"user\" FROM c ORDER BY id"),
         rows(&[&["SENT_B"], &["SENT_A"]])
+    );
+}
+
+#[test]
+fn update_from_and_copy_distinguish_quoted_and_bare_words() {
+    use engine::core::CopyPlan;
+    let (core, _g, mut s) = world("sql4609-copy");
+    for (sql, want) in [
+        ("COPY c (\"user\") TO STDOUT", ["SENT_B", "SENT_A"]),
+        (
+            "COPY (SELECT \"user\" FROM c) TO STDOUT",
+            ["SENT_B", "SENT_A"],
+        ),
+        (
+            "COPY (SELECT user FROM c) TO STDOUT",
+            ["login_u", "login_u"],
+        ),
+    ] {
+        let Ok(CopyPlan::To(_, result, _)) = core.begin_copy(&ctx("alice"), &s, sql) else {
+            panic!("{sql}");
+        };
+        let got: Vec<_> = result
+            .rows
+            .iter()
+            .map(|r| format!("{:?}", r.cells))
+            .collect();
+        let want: Vec<_> = want.iter().map(|w| format!("[Text({w:?})]")).collect();
+        assert_eq!(got, want, "{sql}");
+    }
+    let got = run(
+        &core,
+        &mut s,
+        "UPDATE d SET x = upper(user) FROM c WHERE c.id = d.k RETURNING d.x \
+         USING OPERATION_ID 'u1'",
+    );
+    assert!(got.contains("LOGIN_U") && !got.contains("SENT"), "{got}");
+    assert_eq!(
+        run(&core, &mut s, "SELECT x FROM d ORDER BY k"),
+        rows(&[&["LOGIN_U"], &["LOGIN_U"]])
     );
 }
 
@@ -205,10 +263,10 @@ fn writes_use_the_executing_session_value() {
 }
 
 /// 定義の文脈・定数式・関数形は拒否し、定義も行も残さず、同じ `OPERATION_ID` を使える。
+// intentional: docs/design/role-privilege-model.md
 #[test]
 fn definitions_and_constant_positions_reject_without_side_effects() {
     let (core, _g, mut s) = world("sql4609-reject");
-    // intentional: docs/design/role-privilege-model.md
     for (sql, want) in [
         (
             "INSERT INTO c (id, \"user\") VALUES (30, user) USING OPERATION_ID 'r1'",
@@ -236,6 +294,14 @@ fn definitions_and_constant_positions_reject_without_side_effects() {
         ),
         ("CREATE INDEX i ON c ((user))", "42P17"),
         ("CREATE INDEX i ON c (id) WHERE user = 'a'", "42P17"),
+        ("CREATE INDEX i ON c (lower(user))", "42P17"),
+        ("ALTER TABLE c ADD CHECK (user <> 'x')", "42601"),
+        ("CREATE POLICY p ON c USING (user = 'x')", "0A000"),
+        ("CREATE FUNCTION e() RETURNS TEXT AS current_user", "0A000"),
+        (
+            "DELETE FROM d WHERE x = current_user USING OPERATION_ID 'r1' PARTITIONED",
+            "0A000",
+        ),
     ] {
         assert_eq!(code(&core, &mut s, sql), want, "{sql}");
     }
@@ -255,7 +321,91 @@ fn definitions_and_constant_positions_reject_without_side_effects() {
     );
 }
 
+/// 引用付きの列名は定義の文脈で列参照のまま保存され、再読込後も同じ列を読む。
+#[test]
+fn quoted_columns_stay_usable_in_definitions() {
+    let (core, _g, mut s) = world("sql4609-definitions");
+    for sql in [
+        "ALTER TABLE c ADD CHECK (\"user\" <> 'x')",
+        "CREATE POLICY p ON c USING (\"user\" <> 'x')",
+        "CREATE INDEX i ON c (lower(\"user\"))",
+        "CREATE INDEX ip ON c (id) WHERE \"user\" = 'SENT_A'",
+        "CREATE VIEW v1 AS SELECT id FROM c WHERE \"user\" = 'SENT_A'",
+        "CREATE TABLE g (id BIGINT PRIMARY KEY, \"user\" TEXT, \
+         t TEXT GENERATED ALWAYS AS (upper(\"user\")) STORED)",
+        "INSERT INTO g (id, \"user\") VALUES (1, 'ab') USING OPERATION_ID 'g1'",
+    ] {
+        assert_ne!(code(&core, &mut s, sql), "42601", "{sql}");
+    }
+    assert_eq!(run(&core, &mut s, "SELECT t FROM g"), rows(&[&["AB"]]));
+    assert_eq!(run(&core, &mut s, "SELECT id FROM v1"), ids(&[2]));
+    assert_eq!(
+        code(
+            &core,
+            &mut s,
+            "INSERT INTO c (id, \"user\") VALUES (3, 'x') USING OPERATION_ID 'g2'"
+        ),
+        "23514"
+    );
+}
+
+/// 値は `$n` と併用できる。
+#[test]
+fn values_combine_with_parameters() {
+    let (core, _g, mut s) = world("sql4609-params");
+    for (sql, want) in [
+        ("SELECT k FROM d WHERE current_user = $1", ids(&[])),
+        (
+            "SELECT k FROM d WHERE x = current_user AND k = $1",
+            ids(&[1]),
+        ),
+        (
+            "SELECT k FROM d WHERE x = current_user OR x = $1",
+            ids(&[1]),
+        ),
+        (
+            "SELECT current_user FROM d WHERE k = $1",
+            rows(&[&["login_u"]]),
+        ),
+    ] {
+        let got = core
+            .parse_sql_prepared(sql)
+            .and_then(|p| core.bind_prepared(&p, &[Some(b"1".to_vec())]))
+            .and_then(|p| core.execute_parsed_in_session(&ctx("alice"), &mut s, &p));
+        assert_eq!(verdict(&got), want, "{sql}");
+    }
+}
+
+/// 列権限: 引用付きの列名を書き込み先にする文は、その列の読み取り権限を要求しない。
+#[test]
+fn quoted_write_targets_do_not_demand_column_reads() {
+    let (core, _g, _s) = world("sql4609-privilege");
+    let mut op = session_for("alice");
+    assert_eq!(code(&core, &mut op, "CREATE ROLE adm"), "ok");
+    assert_eq!(code(&core, &mut op, "CREATE ROLE writer"), "ok");
+    let mut adm = session_for("alice");
+    assert!(adm.bind_resolution_tenant("alice"));
+    adm.bind_role_ids(1, 1);
+    for sql in [
+        "GRANT SELECT (id), UPDATE ON c TO writer",
+        "GRANT INSERT ON c TO writer",
+    ] {
+        assert_eq!(code(&core, &mut adm, sql), "ok", "{sql}");
+    }
+    let mut writer = engine::sql::mode::SessionState::default();
+    assert!(writer.bind_resolution_tenant("alice"));
+    writer.bind_role_ids(2, 2);
+    assert_eq!(code(&core, &mut writer, "SELECT \"user\" FROM c"), "42501");
+    for sql in [
+        "UPDATE c SET \"user\" = 'z' WHERE id = 1 USING OPERATION_ID 'p1'",
+        "INSERT INTO c (id, \"user\") VALUES (9, 'z') USING OPERATION_ID 'p2'",
+    ] {
+        assert_eq!(code(&core, &mut writer, sql), "ok", "{sql}");
+    }
+}
+
 /// 名前を持たないセッションは値を返さない。
+// intentional: docs/design/role-privilege-model.md
 #[test]
 fn sessions_without_a_name_are_rejected() {
     let (core, _g, _s) = world("sql4609-anonymous");
@@ -291,6 +441,7 @@ fn role_world(label: &str) -> (EngineCore, crate::temp_db::CleanupGuard, Session
     (core, g, s)
 }
 
+// intentional: docs/design/role-privilege-model.md
 #[test]
 fn values_follow_set_role_rename_and_drop() {
     let (core, _g, mut s) = role_world("sql4609-roles");
@@ -317,6 +468,7 @@ fn values_follow_set_role_rename_and_drop() {
 }
 
 /// 同じ準備済み文は実行のたびに現在のロールの値を返す。`DECLARE` は拒否してカーソルを残さない。
+// tracked: #4609
 #[test]
 fn prepared_statements_follow_the_role_and_cursors_are_rejected() {
     let (core, _g, mut s) = role_world("sql4609-prepared");
@@ -367,4 +519,34 @@ fn function_bodies_return_the_invoker_value() {
             assert_eq!(run(&core, &mut s, sql), rows(&[&[name]]), "{sql}");
         }
     }
+}
+
+/// トリガ本体も呼び出し側の値を読む。`WHEN` 句は `NEW`／`OLD` の列に限る。
+// tracked: #4609
+#[test]
+fn trigger_bodies_read_the_invoker_value_and_when_rejects() {
+    let (core, _g, mut s) = world("sql4609-trigger");
+    for sql in [
+        "CREATE SCHEMA s",
+        "CREATE TABLE s.t (id BIGINT PRIMARY KEY, x TEXT)",
+        "CREATE FUNCTION tg() RETURNS trigger LANGUAGE plpgsql \
+         AS $$ BEGIN NEW.x := current_user; RETURN NEW; END $$",
+        "CREATE TRIGGER t1 BEFORE INSERT ON s.t FOR EACH ROW EXECUTE FUNCTION tg()",
+        "INSERT INTO s.t (id, x) VALUES (1, 'z') USING OPERATION_ID 'tg1'",
+    ] {
+        assert_ne!(code(&core, &mut s, sql), "42601", "{sql}");
+    }
+    assert_eq!(
+        run(&core, &mut s, "SELECT x FROM s.t"),
+        rows(&[&["login_u"]])
+    );
+    assert_eq!(
+        code(
+            &core,
+            &mut s,
+            "CREATE TRIGGER t2 BEFORE INSERT ON s.t FOR EACH ROW \
+             WHEN (NEW.x = current_user) EXECUTE FUNCTION tg()"
+        ),
+        "0A000"
+    );
 }
