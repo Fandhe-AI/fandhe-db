@@ -100,6 +100,7 @@ mod wire_sql42_text_concat;
 mod wire_sql4351_txn_udf_refresh;
 mod wire_sql43_from_less_select;
 mod wire_sql45_param_infer;
+mod wire_sql4609_session_identity;
 mod wire_sql49_upsert_add_param;
 mod wire_sql50_update_delete_param;
 mod wire_sql53_dml_from_using;
