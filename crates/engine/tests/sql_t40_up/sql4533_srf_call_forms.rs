@@ -743,6 +743,10 @@ fn new_forms_require_select_on_the_whole_table() {
             format!("SELECT id, unnest(arr) FROM {t}"),
             format!("SELECT id, generate_subscripts(tags, 1) FROM {t}"),
             format!("SELECT x.id FROM {t} x, unnest(x.arr, x.tags) AS k(a, b)"),
+            format!("SELECT * FROM (SELECT id, unnest(arr) FROM {t}) d"),
+            format!(
+                "SELECT d.id FROM u JOIN (SELECT id, unnest(arr) AS v FROM {t}) d ON u.id = d.id"
+            ),
         ]
     };
     for sql in forms("u") {
@@ -1293,6 +1297,12 @@ fn internal_column_names_never_reach_any_response() {
         format!("EXPLAIN SELECT a.id, row_number() OVER (ORDER BY a.id) {JOINED}"),
         format!("EXPLAIN (VERBOSE) SELECT a.id, row_number() OVER (ORDER BY a.d) {JOINED}"),
         format!("SELECT a.id, row_number() OVER (ORDER BY a.id) AS n {JOINED} ORDER BY nope"),
+        "SELECT * FROM (SELECT unnest(ta) FROM p) t".to_string(),
+        "SELECT * FROM (SELECT unnest(ta) FROM p) t ORDER BY nope".to_string(),
+        "SELECT a.id FROM p a JOIN (SELECT id, unnest(ta) FROM p) t ON a.id = t.id".to_string(),
+        "SELECT * FROM p a JOIN (SELECT id, unnest(ta), unnest(ta) FROM p) t ON a.id = t.id"
+            .to_string(),
+        "SELECT t.nope FROM p a JOIN (SELECT id, unnest(ta) FROM p) t ON a.id = t.id".to_string(),
     ] {
         match run(&core, "alice", &sql) {
             Ok(SqlOutcome::Query(r)) => assert_no_internal_name(&sql, &format!("{r:?}")),
@@ -1656,6 +1666,8 @@ fn derived_call_forms_stay_rejected_in_unsupported_positions() {
             .to_string(),
         "SELECT g.gid FROM g JOIN (SELECT id, unnest(arr) AS v FROM s LIMIT 2) t ON g.id = t.id"
             .to_string(),
+        format!("CREATE TABLE copy_s AS SELECT g.gid FROM g JOIN {srf} ON g.id = t.id"),
+        format!("INSERT INTO g (gid, id) SELECT t.v, g.id FROM g JOIN {srf} ON g.id = t.id"),
     ];
     for sql in statements.drain(..) {
         let mut session = SessionState::default();
@@ -1722,4 +1734,128 @@ fn derived_call_forms_work_in_explicit_and_ddl_transactions() {
         }
         step("ROLLBACK");
     }
+}
+
+#[test]
+fn derived_call_forms_reject_a_same_name_user_function() {
+    let (core, _g) = open();
+    let mut session = SessionState::default();
+    session.allow_ddl();
+    core.execute_sql_in_session(
+        &ctx("alice"),
+        &mut session,
+        "CREATE FUNCTION unnest(x) AS x",
+    )
+    .expect("function");
+    // intentional: docs/design/system-catalog-tenant-boundary.md
+    for sql in [DERIVED_FORMS[0], DERIVED_FORMS[1]] {
+        let err = core
+            .execute_sql_in_session(&ctx("alice"), &mut session, sql)
+            .expect_err(sql);
+        assert_eq!(err.wire_code(), "0A000", "{sql}");
+    }
+}
+
+#[test]
+fn derived_call_forms_can_be_described_inside_ddl_transactions() {
+    let (core, _g) = open();
+    for ddl in [
+        None,
+        Some("CREATE TABLE fresh (id int PRIMARY KEY, arr int[])"),
+    ] {
+        let mut session = ddl_session();
+        let mut txn = core.new_session_transaction();
+        let table = if ddl.is_some() { "fresh" } else { "s" };
+        for sql in ["BEGIN"].into_iter().chain(ddl) {
+            core.execute_sql_in_txn(&ctx("alice"), &mut session, &mut txn, sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        for sql in [
+            format!("SELECT * FROM (SELECT id, unnest(arr) AS v FROM {table}) t"),
+            format!(
+                "SELECT g.gid, t.v FROM g JOIN (SELECT id, unnest(arr) AS v FROM {table}) t \
+                 ON g.id = t.id"
+            ),
+        ] {
+            let prepared = core
+                .parse_sql_prepared_with_declared_in_txn(&session, &txn, &sql, &[])
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let columns = core
+                .describe_prepared_in_txn(&session, &txn, &prepared)
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+            assert_eq!(columns.map(|c| c.len()), Some(2), "{sql}");
+        }
+    }
+}
+
+// 受理しない位置・形（PostgreSQL は受理する）。
+// tracked: #4533
+#[test]
+fn derived_call_forms_stay_rejected_in_cursors_and_over_catalogs() {
+    let (core, _g) = open();
+    for (sql, expected) in [
+        (
+            "SELECT * FROM (SELECT unnest(indkey) FROM pg_catalog.pg_index) t",
+            "0A000",
+        ),
+        (
+            "SELECT g.gid FROM g JOIN (SELECT indexrelid AS id, unnest(indkey) AS k \
+             FROM pg_catalog.pg_index) t ON g.id = t.id",
+            "42601",
+        ),
+        // 同じ名前の 2 列を持つ派生表は JOIN の入力にできない。
+        (
+            "SELECT g.gid FROM g JOIN (SELECT id, unnest(arr), unnest(tags) FROM s) t \
+             ON g.id = t.id",
+            "0A000",
+        ),
+        // 棚卸しの原文が併せ持つ形で、派生表を含む文ではまだ受理しないもの。
+        (
+            "SELECT * FROM (SELECT id, unnest(arr) AS v FROM s WHERE id = $1) t",
+            "42601",
+        ),
+        (
+            "SELECT * FROM (SELECT g.gid, t.v FROM g JOIN (SELECT id, unnest(arr) AS v FROM s) t \
+             ON g.id = t.id) x",
+            "42601",
+        ),
+        (
+            "SELECT t.id, array_agg(t.v ORDER BY t.v) FROM (SELECT id, unnest(arr) AS v FROM s) t \
+             GROUP BY t.id",
+            "42601",
+        ),
+        (
+            "SELECT t.id, array_agg(t.v ORDER BY t.v) FROM g JOIN \
+             (SELECT id, unnest(arr) AS v FROM s) t ON g.id = t.id GROUP BY t.id",
+            "0A000",
+        ),
+    ] {
+        assert_eq!(code(&core, "alice", sql), expected, "{sql}");
+    }
+    for sql in [
+        "SELECT * FROM (SELECT id, unnest(arr) AS v FROM s) t",
+        "SELECT g.gid FROM g JOIN (SELECT id, unnest(arr) AS v FROM s) t ON g.id = t.id",
+    ] {
+        let mut session = SessionState::default();
+        let mut txn = core.new_session_transaction();
+        core.execute_sql_in_txn(&ctx("alice"), &mut session, &mut txn, "BEGIN")
+            .expect("begin");
+        let declare = format!("DECLARE c CURSOR FOR {sql}");
+        let err = core
+            .execute_sql_in_txn(&ctx("alice"), &mut session, &mut txn, &declare)
+            .expect_err(&declare);
+        assert_ne!(err.wire_code(), "XX000", "{declare}: {err}");
+        assert!(!err.to_string().contains('\u{1}'), "{declare}: {err}");
+    }
+}
+
+/// JOIN の入力の内側の走査は、展開で行が減っても結果行数の上限を超えたら `54000`（黙って切り詰めない）。
+#[test]
+fn derived_join_input_never_truncates_the_inner_scan() {
+    let (core, _g) = open_with(|c| c.with_result_limits(ResultLimits::new(3)));
+    // 内側は 4 行、展開できるのは 2 行だけ。
+    let sql =
+        "SELECT g.gid FROM g JOIN (SELECT id, unnest(m) AS v FROM s WHERE id = 4 OR id < 4) t \
+               ON g.id = t.id LIMIT 1";
+    assert_eq!(code(&core, "alice", sql), "54000");
 }

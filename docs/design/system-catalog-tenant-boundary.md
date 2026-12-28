@@ -267,6 +267,18 @@ Django `introspection.py`（6cff020）、pgjdbc `PgDatabaseMetaData.java`（REL4
 | C | pgjdbc | `row_number() OVER (PARTITION BY ... ORDER BY ...)` を JOIN の上で使い、派生表を `SELECT * ... WHERE ... ORDER BY` で包む | 42601 | 受理。本文の選択リストに式を併せる形（`getColumns` の原文）は 42601（#4533） |
 | D | Django の制約の内省（相関の `ARRAY`） | `array(SELECT ... FROM unnest(s.arr) WITH ORDINALITY ... ORDER BY ...)` | 0A000 | 変わらない（#4533） |
 
+上表の受理は利用者の表へ置き換えた最小の形の結果で、原文の文全体は次の要素が残るため通らない
+（2026-12-28 に engine で確認。いずれもカタログ relation の提供は別）。
+
+| 原文が併せ持つ要素 | 関係する形 | 本実装 |
+| ------------------ | ---------- | ------ |
+| `$n`（派生表を含む文） | A1・A2・C | 42601（#4532） |
+| 派生表を入力にする JOIN を、さらに派生表にする | A1・A2 | 42601（#4533） |
+| 外側の `array_agg(... ORDER BY ...)` | A1・A2 | 単独の派生表は 42601、JOIN は 0A000（#4533） |
+| 本文の選択リストの式 | C（`getColumns`） | 42601（#4533） |
+
+本文の `WHERE true` は受理する。
+
 受理する形は次のとおり。
 
 - `FROM` の後続位置の `unnest(<列>[, ...])`（`LATERAL` の有無を問わず、カンマ・`INNER`・`CROSS`・`LEFT`）。引数は先行する

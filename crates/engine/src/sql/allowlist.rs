@@ -32179,6 +32179,7 @@ fn check_expanded_join_input(
         {
             vec![scan.table_name.clone()]
         }
+        // JOIN の本文は利用者の `WHERE` に副問い合わせを書けず（文の分割が拒否する）、ビューも入力にできない。
         Statement::Join(join) if join.cte_inputs.is_none() => {
             super::join::collect_join_tables(join)
         }
