@@ -487,3 +487,60 @@ fn qualified_keys_stay_input_columns_in_nested_and_cte_queries() {
                GROUP BY a ORDER BY t.a";
     assert_eq!(column(&core, sql, 0), ["2", "2", "3"]);
 }
+
+/// 引用した列名 `as` を `ELSE` に置く項目は、別名を書いていない。
+#[test]
+fn quoted_as_column_in_else_is_not_a_written_alias() {
+    let (path, _g) = setup("sql4608-quoted-as");
+    let core = open(&path);
+    ok(&core, "CREATE TABLE q (id INTEGER, \"as\" INTEGER)");
+    for (id, v) in [(1, 1), (2, 2), (3, 3)] {
+        ok(
+            &core,
+            &format!("INSERT INTO q (id, \"as\") VALUES ({id}, {v}) USING OPERATION_ID 'q-{id}'"),
+        );
+    }
+    let c = case_else("\"as\"");
+    let sql = format!("CREATE VIEW d AS SELECT \"as\", {c} FROM q LIMIT 10");
+    assert_eq!(code(&core, &sql), "42701");
+    // `END` を別名に書いた項目は、明示の別名のまま。
+    let sql = format!("SELECT {c} AS end FROM q ORDER BY id LIMIT 10");
+    assert_eq!(names(&core, &sql), ["end"], "{sql}");
+}
+
+/// `CASE` の出力名でない名前は、修飾の有無を混ぜても拒否しない。
+#[test]
+fn mixed_qualification_of_other_names_is_accepted() {
+    let (path, _g) = setup("sql4608-mixed-other");
+    let core = open(&path);
+    let c = case_else("a");
+    for sql in [
+        format!("SELECT {c}, u AS w FROM t ORDER BY t.a, u, t.u LIMIT 10"),
+        format!("SELECT DISTINCT ON (t.a, u) {c}, u AS w FROM t ORDER BY t.a, t.u LIMIT 10"),
+    ] {
+        assert_eq!(column(&core, &sql, 0), ["9", "2", "3"], "{sql}");
+    }
+    let d = "CASE WHEN a = 1 THEN 9 ELSE a END";
+    let sql = format!("SELECT {d}, u, count(*) FROM t GROUP BY a, u ORDER BY t.a, u, t.u");
+    assert_eq!(column(&core, &sql, 0), ["9", "2", "3"], "{sql}");
+}
+
+/// `ELSE extract(...)` の項目も、修飾したキーは入力列を指す。
+#[test]
+fn qualified_key_stays_input_column_for_extract_else() {
+    let (path, _g) = setup("sql4608-extract");
+    let core = open(&path);
+    ok(&core, "CREATE TABLE e (id INTEGER, extract INTEGER)");
+    for (id, v) in [(1, 3), (2, 2), (3, 1)] {
+        ok(
+            &core,
+            &format!("INSERT INTO e (id, extract) VALUES ({id}, {v}) USING OPERATION_ID 'e-{id}'"),
+        );
+    }
+    let c = "CASE WHEN id = 0 THEN 9 ELSE EXTRACT(year FROM TIMESTAMP '2024-01-02 00:00:00') END";
+    {
+        let expr = c;
+        let sql = format!("SELECT id, {expr} FROM e ORDER BY e.extract LIMIT 10");
+        assert_eq!(column(&core, &sql, 0), ["3", "2", "1"], "{sql}");
+    }
+}

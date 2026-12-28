@@ -21503,9 +21503,10 @@ pub(crate) fn is_out_of_projection_item(item: &[Token]) -> bool {
                 .is_some_and(|at| p.is_select_item_end_at(at)))
 }
 
-/// SELECT リストの 1 項目が、別名を書かずに `ELSE` の式から名前を得る `CASE` なら
-/// 以前の既定列名を返す（`sql::case_item_name` が使う）。
-pub(crate) fn renamed_case_item_legacy_name(item: &[Token]) -> Option<String> {
+/// SELECT リストの 1 項目を、通常の項目か集計を含む式項目として末尾まで読む。戻り値は式と列名。
+/// 補助の解析のため、列参照は記録しない。
+pub(crate) fn parse_whole_select_item(item: &[Token]) -> Option<(Expr, String)> {
+    let _suspended = super::colref_sink::suspend();
     // ビュー本文は修飾の正規化前に届く。名前の判定には列名だけが要るため、修飾を外した複製を読む。
     let unqualified: Vec<Token> = item
         .iter()
@@ -21514,20 +21515,38 @@ pub(crate) fn renamed_case_item_legacy_name(item: &[Token]) -> Option<String> {
             other => other.clone(),
         })
         .collect();
-    let item = unqualified.as_slice();
-    let mut p = Parser::new(item);
-    let parsed = p.parse_select_item().ok()?;
-    if p.pos != item.len() {
-        return None;
+    let mut p = Parser::new(&unqualified);
+    if let Ok(SelectItem::Expr { expr, alias }) = p.parse_select_item() {
+        if p.pos == unqualified.len() {
+            let name = alias.unwrap_or_else(|| super::parser::default_expr_alias(&expr));
+            return Some((expr, name));
+        }
     }
-    let SelectItem::Expr { expr, alias } = parsed else {
-        return None;
-    };
+    // 集計呼び出しは、トップレベルの集計 `SELECT` と同じ文法でだけ読める。
+    let mut p = Parser::new(&unqualified);
+    p.allow_aggregate_expr_items = true;
+    match p.parse_aggregate_select_item() {
+        Ok(AggregateSelectItem::Expr {
+            expr,
+            aggregates,
+            alias,
+            ..
+        }) if p.pos == unqualified.len() => {
+            let name = alias.unwrap_or_else(|| aggregate_expr_default_name(&expr, &aggregates));
+            Some((expr, name))
+        }
+        _ => None,
+    }
+}
+
+/// SELECT リストの 1 項目が、別名を書かずに `ELSE` の式から名前を得る `CASE` なら
+/// 以前の既定列名を返す（`sql::case_item_name` が使う）。
+pub(crate) fn renamed_case_item_legacy_name(item: &[Token]) -> Option<String> {
+    let (expr, current) = parse_whole_select_item(item)?;
     let legacy = super::parser::legacy_case_name(&expr)?;
     if super::case_item_name::has_alias(item) {
         return None;
     }
-    let current = alias.unwrap_or_else(|| super::parser::default_expr_alias(&expr));
     (current != legacy).then_some(legacy)
 }
 
@@ -34492,7 +34511,11 @@ fn distinct_on_key_projection(
                 _ => None,
             }));
         }
-        super::parser::reject_mixed_qualification(&keys, qualified_order_names)?;
+        super::parser::reject_mixed_qualification(
+            &keys,
+            qualified_order_names,
+            &super::parser::hidden_case_names(&shape.projection, &projection),
+        )?;
     }
     Ok(projection.into_owned())
 }

@@ -2400,7 +2400,9 @@ pub(crate) fn hide_qualified_case_aliases<'a>(
             if unaliased.contains(&position)
                 && qualified.contains(alias)
                 && legacy_case_name(expr).is_some_and(|legacy| legacy != *alias)
-                && default_expr_alias(expr) == *alias)
+                // `EXTRACT(...)` は脱糖後の式の名前が `date_part` で、暗黙の出力名は `extract`。
+                && (default_expr_alias(expr) == *alias
+                    || (alias == "extract" && default_expr_alias(expr) == "date_part")))
     };
     match projection {
         Projection::Items(items) if items.iter().enumerate().any(is_hidden) => {
@@ -2418,17 +2420,42 @@ pub(crate) fn hide_qualified_case_aliases<'a>(
     }
 }
 
-/// 同じ名前を修飾付きと修飾なしの両方で列キーに書くと、どれが修飾付きかを区別できない。`CASE` の
-/// 出力名と入力列を取り違えないよう拒否する。`qualified` は修飾付きのキー 1 つにつき 1 要素なので、
-/// 列キーの数がそれを上回る名前は修飾なしのキーを含む。
+/// [`hide_qualified_case_aliases`] が名前解決から外した出力名。
+pub(crate) fn hidden_case_names<'a>(original: &'a Projection, hidden: &Projection) -> Vec<&'a str> {
+    use crate::sql::allowlist::SelectItem;
+    let (Projection::Items(original), Projection::Items(hidden)) = (original, hidden) else {
+        return Vec::new();
+    };
+    original
+        .iter()
+        .zip(hidden)
+        .filter_map(|pair| match pair {
+            (
+                SelectItem::Expr {
+                    alias: Some(name), ..
+                },
+                SelectItem::Expr { alias: None, .. },
+            ) => Some(name.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `CASE` の出力名と同じ名前を修飾付きと修飾なしの両方で列キーに書くと、どれが修飾付きかを区別
+/// できないため、取り違えないよう拒否する。`qualified` は修飾付きのキー 1 つにつき 1 要素なので、
+/// 列キーの数がそれを上回る名前は修飾なしのキーを含む。`case_names` 以外の名前は判定しない。
 pub(crate) fn reject_mixed_qualification(
     keys: &[&str],
     qualified: &[String],
+    case_names: &[&str],
 ) -> Result<(), SqlSurfaceError> {
-    let mixed = qualified.iter().any(|name| {
-        keys.iter().filter(|k| **k == name.as_str()).count()
-            > qualified.iter().filter(|q| *q == name).count()
-    });
+    let mixed = qualified
+        .iter()
+        .filter(|name| case_names.contains(&name.as_str()))
+        .any(|name| {
+            keys.iter().filter(|k| **k == name.as_str()).count()
+                > qualified.iter().filter(|q| *q == name).count()
+        });
     if mixed {
         return Err(SqlSurfaceError::unsupported(
             "ORDER BY repeats a name both as a qualified and an output column",
@@ -12857,7 +12884,11 @@ pub(crate) fn bind_scan_with_dummy_flags(
                 _ => None,
             })
             .collect();
-        reject_mixed_qualification(&column_keys, &stmt.qualified_order_names)?;
+        reject_mixed_qualification(
+            &column_keys,
+            &stmt.qualified_order_names,
+            &hidden_case_names(stmt.projection(), &key_projection),
+        )?;
     }
     let resolved_keys = resolve_scan_order_aliases(
         &key_projection,
@@ -13319,7 +13350,8 @@ fn bind_group_by_clause(
             .filter(|o| o.expr.is_none() && o.ordinal.is_none())
             .map(|o| o.target.as_str())
             .collect();
-        reject_mixed_qualification(&column_keys, &clause.qualified_order_names)?;
+        let names: Vec<&str> = case_order_names.iter().map(|(name, _)| *name).collect();
+        reject_mixed_qualification(&column_keys, &clause.qualified_order_names, &names)?;
     }
     // `clause.order_by` の長さは構文段が `MAX_SCALAR_ORDER_KEYS` 以下へ検査済み。
     let mut order_by = Vec::with_capacity(clause.order_by.len());

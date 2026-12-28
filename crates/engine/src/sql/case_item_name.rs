@@ -57,10 +57,19 @@ pub(crate) fn unaliased_case_item_positions(tokens: &[Token]) -> Vec<usize> {
 
 /// 項目の末尾が `AS <名前>` か。
 pub(crate) fn has_alias(item: &[Token]) -> bool {
-    item.len()
-        .checked_sub(2)
-        .and_then(|i| item.get(i))
-        .is_some_and(|t| is_word(Some(t), "AS"))
+    let Some(at) = item.len().checked_sub(2) else {
+        return false;
+    };
+    if !is_word(item.get(at), "AS") {
+        return false;
+    }
+    // 別名 `end` と `ELSE "as" END` は同じ形になるため、手前が項目として読めるかで分ける。
+    !is_word(item.last(), "END")
+        || at == 1
+        || item
+            .get(..at)
+            .and_then(super::allowlist::parse_whole_select_item)
+            .is_some()
 }
 
 /// 名前が以前の版と変わる項目の終端位置と、以前の名前。
@@ -160,4 +169,30 @@ fn skip_quantifier(tokens: &[Token], from: usize) -> usize {
 fn is_distinct_from(tokens: &[Token], at: usize) -> bool {
     let back = |n: usize| at.checked_sub(n).and_then(|i| tokens.get(i));
     is_word(back(1), "DISTINCT") && (is_word(back(2), "IS") || is_word(back(2), "NOT"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 集計呼び出しを含む `CASE` の項目も以前の名前を引ける（今はこの形の本文を持つビューを作れない）。
+    #[test]
+    fn aggregate_case_item_is_recognized_as_renamed() {
+        for (item, alias) in [
+            ("CASE WHEN count(*) > 0 THEN 1 ELSE sum(a) END", "case"),
+            (
+                "CAST(CASE WHEN count(*) > 0 THEN 1 ELSE sum(a) END AS BIGINT)",
+                "int8",
+            ),
+        ] {
+            let sql = format!("SELECT {item} FROM t");
+            let mut tokens = super::super::lexer::tokenize(&sql).expect("tokenize");
+            assert!(pin_legacy_case_item_names(&mut tokens), "{sql}");
+            assert!(
+                tokens.windows(2).any(|w| is_word(w.first(), "AS")
+                    && matches!(w.get(1), Some(Token::Ident(n)) if n == alias)),
+                "{sql}: {tokens:?}"
+            );
+        }
+    }
 }
