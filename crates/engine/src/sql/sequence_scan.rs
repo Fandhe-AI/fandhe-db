@@ -431,7 +431,11 @@ pub(crate) fn split(
     }
     let resolved = resolve_keys(v);
     // 修飾付きのキーは入力列を指すが、解決は修飾なしの名前で行う。採番項目の出力名と重なる形は拒否する。
-    if v.qualified_order_names.iter().any(|q| {
+    let mut qualified = v
+        .qualified_order_names
+        .iter()
+        .chain(&v.qualified_order_expr_names);
+    if qualified.any(|q| {
         seq_items
             .iter()
             .any(|i| i.alias.as_deref() == Some(q.as_str()))
@@ -451,7 +455,9 @@ pub(crate) fn split(
         }
         // 並べ替えをここで行う文では、修飾付きのキーが別の式の出力名と重なる形も拒否する。
         if items_of(v).iter().map(output_of).any(|(name, expr)| {
-            v.qualified_order_names.contains(&name) && expr != Expr::Ident(name)
+            (v.qualified_order_names.contains(&name)
+                || v.qualified_order_expr_names.contains(&name))
+                && expr != Expr::Ident(name)
         }) {
             return Err(unsupported());
         }
@@ -503,6 +509,13 @@ pub(crate) fn split(
     };
     let mut remaining = v.clone();
     remaining.projection = projection;
+    // 採番項目を抜いた分だけ、後ろの項目の位置を詰める。
+    remaining.unaliased_case_items = v
+        .unaliased_case_items
+        .iter()
+        .filter(|p| !positions.contains(p))
+        .map(|p| p - positions.iter().filter(|q| *q < p).count())
+        .collect();
     if let Some(keys) = new_keys {
         remaining.order_keys = keys;
     }

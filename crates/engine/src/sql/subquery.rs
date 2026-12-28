@@ -4328,6 +4328,7 @@ fn prepare_correlated_scalar_aggregate(
         items,
         where_predicates: plain.where_predicates.clone(),
         group_by: Some(GroupByClause {
+            qualified_order_names: Vec::new(),
             columns: analysis
                 .keys
                 .iter()

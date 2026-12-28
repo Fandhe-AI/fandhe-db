@@ -173,6 +173,13 @@ where
     ColrefGuard { prev }
 }
 
+/// 記録区間を一時的に止める（返すガードの Drop で戻る）。ルート外のトークン列を解析し直す
+/// 補助処理が、記録に混ざらないようにする。
+pub(crate) fn suspend() -> ColrefGuard {
+    let prev = SINK.with(|c| c.replace(None));
+    ColrefGuard { prev }
+}
+
 impl ColrefGuard {
     /// 記録を取り出して区間を終える（前の状態へ戻す）。
     pub(crate) fn finish(self) -> ColrefReport {

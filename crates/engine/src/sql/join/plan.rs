@@ -1349,6 +1349,8 @@ pub(super) fn build_plan<'a>(
             scalar_subquery_items: Vec::new(),
             physical_order_keys: Vec::new(),
             qualified_order_names: Vec::new(),
+            qualified_order_expr_names: Vec::new(),
+            unaliased_case_items: Vec::new(),
             embedded_scalar_subqueries: Vec::new(),
             with_ties: false,
             distinct_on: None,

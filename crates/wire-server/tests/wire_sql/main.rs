@@ -78,6 +78,7 @@ mod wire_set_op_except_all;
 mod wire_set_op_expr_projection;
 mod wire_set_op_intersect_all;
 mod wire_sql25_distinct;
+mod wire_sql26_case_names;
 mod wire_sql26_explain_expression_order_having;
 mod wire_sql26_extract_order_having;
 mod wire_sql26_simple_case;

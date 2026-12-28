@@ -5699,6 +5699,8 @@ pub(crate) struct HavingExprPredicate {
 /// 意味論的検査は束縛段）、`having`/`order_by`/`limit` はいずれも省略可能。
 #[derive(Debug, Clone, PartialEq)]
 pub struct GroupByClause {
+    /// `ORDER BY` に修飾付き（`t.col`）で書かれた列名。`CASE` の暗黙の出力名より入力列を優先する。
+    pub(crate) qualified_order_names: Vec<String>,
     /// キーの宣言順の名前列。式キー（Issue #1817・SQL-58）の位置には予約内部名
     /// [`group_key_expr_placeholder`]`(j)` が入り、実体は `key_exprs[j]` にある。
     pub(crate) columns: Vec<String>,
@@ -5839,8 +5841,12 @@ pub struct ValidatedScan {
     /// 別の列で並べ替わるのを防ぐ）。通常の文では空。
     pub(crate) physical_order_keys: Vec<usize>,
     /// `ORDER BY` で修飾付き（`t.col`）に書かれた列名。修飾は解析前に外れるため原文から拾う。
-    /// 読むのは採番の併用拒否（`sql::sequence_scan`）だけで、束縛には使わない。
+    /// 採番の併用拒否（`sql::sequence_scan`）と、`CASE` の暗黙の出力名より入力列を優先する束縛が読む。
     pub(crate) qualified_order_names: Vec<String>,
+    /// `ORDER BY` の式の中に修飾付きで書かれた列名（`sql::sequence_scan` の拒否判定だけが読む）。
+    pub(crate) qualified_order_expr_names: Vec<String>,
+    /// 修飾付きのキーがある文の、別名の無い `CASE` の項目位置（暗黙の出力名を名前解決から外す対象）。
+    pub(crate) unaliased_case_items: Vec<usize>,
     /// `FETCH FIRST n ROWS WITH TIES`（SQL-56 (3)・Issue #1793）。最後の行と `ORDER BY` の
     /// 値が等しい行を結果へ加える。単一表のスカラー `ORDER BY` 広域取得だけが真になり、
     /// 束縛段（`sql::parser::bind_scan_with_dummy_flags`）が `BoundScan` へ伝える。
@@ -7475,6 +7481,8 @@ struct Parser<'a> {
     /// 対で管理する（構文段の計測。束縛段の独立検査は `udf_call::BindEnv::
     /// case_nesting` 参照）。
     case_nesting: usize,
+    /// 直近に読み終えた `CASE` の `ELSE` の式の開始位置（[`Parser::implicit_case_alias`] が使う）。
+    case_else_at: Option<usize>,
     /// `NULL` を裸の識別子ではなくリテラル（[`Expr::Null`]）として解釈してよい文脈かどうか。VECTOR 列名 `null` を
     /// 参照するクエリ（例: `vec_norm(null)`）が `parse_primary_expr` の無条件リテラル化で列参照として束縛されなく
     /// なるのを防ぐため、`Expr::Null` の束縛が実際に許可される 3 箇所（`CASE` の THEN／ELSE 値・`COALESCE`／`NULLIF`
@@ -7693,6 +7701,7 @@ impl<'a> Parser<'a> {
             nesting_limits: crate::nesting_limits::NestingLimits::default(),
             max_window_keys: MAX_WINDOW_KEYS,
             case_nesting: 0,
+            case_else_at: None,
             allow_null_literal: false,
             const_expr_null_args: false,
             using_keyword_literals: false,
@@ -8503,9 +8512,48 @@ impl<'a> Parser<'a> {
             // 既定列名は `extract`（明示の `date_part(...)` は `date_part` のまま）。
             Some("extract".to_string())
         } else {
-            None
+            self.implicit_case_alias(&expr)
         };
         Ok(SelectItem::Expr { expr, alias })
+    }
+
+    /// 別名の無い項目が `ELSE` の式から名前を得る `CASE` なら、その名前を別名として確定させる
+    /// （SQL-26。`ORDER BY` 等が出力名として参照でき、式の書き換え後も名前がずれない）。
+    /// DML の `FROM`／`USING` 句を持つ `RETURNING`（式が内部名を持つ）では確定させない。
+    fn implicit_case_alias(&self, expr: &Expr) -> Option<String> {
+        if self.dml_from_set_refs.is_some() {
+            return None;
+        }
+        let Expr::Case { else_result, .. } = super::parser::wrapped_case(expr)? else {
+            return None;
+        };
+        let legacy = super::parser::legacy_case_name(expr)?;
+        let name = super::parser::default_expr_alias(expr);
+        if name == legacy {
+            return None;
+        }
+        // 脱糖で構文が失われる `EXTRACT(...)` と `<~>`／`<%>` は、`ELSE` の先頭のトークンから補う。
+        if let Some(Expr::Call { name: f, .. }) = else_result.as_deref() {
+            let written_as_call = matches!(
+                self.case_else_head(),
+                Some(Token::Ident(head)) if head.eq_ignore_ascii_case(f)
+            );
+            if !written_as_call && f == "date_part" {
+                return Some("extract".to_string());
+            }
+            if !written_as_call && (f == "hamming_distance" || f == "jaccard_distance") {
+                return Some(legacy);
+            }
+        }
+        Some(name)
+    }
+
+    /// 直近に読み終えた `CASE`（項目の最も外側）の `ELSE` の式の先頭トークン（括弧は飛ばす）。
+    fn case_else_head(&self) -> Option<&Token> {
+        self.tokens
+            .get(self.case_else_at?..)?
+            .iter()
+            .find(|t| !matches!(t, Token::Punct('(')))
     }
 
     /// 投影トップレベルの距離列 1 項目 `<列> <距離演算子> <文字列リテラル> [AS <別名>]` を読む
@@ -13711,8 +13759,10 @@ impl<'a> Parser<'a> {
             }
             break;
         }
+        let mut else_at = None;
         let else_result = if self.peek_ident_matches("ELSE") {
             self.advance();
+            else_at = Some(self.pos);
             // ELSE の結果値も THEN と同じく `Expr::Null` 許可箇所。
             Some(Box::new(
                 self.parse_value_expr_with_null_context(depth + 1, true)?,
@@ -13722,6 +13772,8 @@ impl<'a> Parser<'a> {
         };
         self.expect_ident_matching("END")?;
         self.consume_expr_node()?;
+        // 内側の `CASE` が先に読み終わるため、最後に残るのは最も外側の位置。
+        self.case_else_at = else_at;
         Ok(Expr::Case {
             operand,
             whens,
@@ -14983,7 +15035,7 @@ impl<'a> Parser<'a> {
                 self.advance();
                 Some(self.expect_ident()?)
             } else {
-                None
+                self.implicit_case_alias(&expr)
             };
             items.push(ConstSelectItem {
                 expr,
@@ -19992,7 +20044,8 @@ fn parse_cte_distinct_on_body(
     let prefix_len = if prefix_mismatch {
         0
     } else {
-        finalize_distinct_on(&on_exprs, &mut shape)?
+        let projection = shape.projection.clone();
+        finalize_distinct_on(&on_exprs, &mut shape, &projection)?
     };
     check_body_predicates_with(&shape.where_predicates, BodyPredicateTable::CteStrict)?;
     super::parser::validate_search_offset(shape.offset)?;
@@ -21419,6 +21472,8 @@ pub struct ValidatedCreateView {
     /// `search_path` による作成先の判定を行わず `public` へ作る。構文段は常に `false` で、
     /// `core::EngineCore` が名前解決（`sql::relation_name`）の結果から設定する。
     pub(crate) public_qualified: bool,
+    /// `CASE` の列名を `ELSE` の式から決めた本文か。真なら列別名リストが無くても出力列名の重複を検査する。
+    pub(crate) case_names_from_else: bool,
 }
 
 impl ValidatedCreateView {
@@ -21516,7 +21571,7 @@ pub(crate) fn validate_create_view_tokens(
     let (name, column_aliases, rest_tokens, or_replace) = p.parse_create_view()?;
     // 末尾の `WITH [CASCADED | LOCAL] CHECK OPTION`（Issue #1673）を本文から剥がす。
     let (body_tokens, check_option) = split_view_check_option(rest_tokens);
-    let (relations, body_sql, buffered) =
+    let (relations, body_sql, buffered, case_names_from_else) =
         validate_view_body_for_storage(body_tokens, &column_aliases, true)?;
     // 評価後射影形（LIMIT・集計・JOIN 等）の本文は自動更新できないため、CHECK OPTION は宣言できない
     // （構文段の拒否の後に判定する。カタログは照会しない）。
@@ -21535,6 +21590,7 @@ pub(crate) fn validate_create_view_tokens(
         or_replace,
         check_option,
         public_qualified: false,
+        case_names_from_else,
     })
 }
 
@@ -21544,6 +21600,63 @@ pub(crate) fn not_auto_updatable_check_option() -> SqlSurfaceError {
     SqlSurfaceError::feature_not_supported(
         "WITH CHECK OPTION is supported only on automatically updatable views",
     )
+}
+
+/// SELECT リストの 1 項目が、`Projection` の外で保持するウィンドウ項目かスカラーサブクエリ項目か
+/// （`parse_select_list_with_windows` の振り分けと同じ判定）。
+pub(crate) fn is_out_of_projection_item(item: &[Token]) -> bool {
+    let p = Parser::new(item);
+    p.peek_is_window_item_start()
+        || (p.peek_is_scalar_subquery_start()
+            && p.after_paren_select()
+                .is_some_and(|at| p.is_select_item_end_at(at)))
+}
+
+/// SELECT リストの 1 項目を、通常の項目か集計を含む式項目として末尾まで読む。戻り値は式と列名。
+/// 補助の解析のため、列参照は記録しない。
+pub(crate) fn parse_whole_select_item(item: &[Token]) -> Option<(Expr, String)> {
+    let _suspended = super::colref_sink::suspend();
+    // ビュー本文は修飾の正規化前に届く。名前の判定には列名だけが要るため、修飾を外した複製を読む。
+    let unqualified: Vec<Token> = item
+        .iter()
+        .map(|t| match t {
+            Token::QualifiedIdent { name, .. } => super::lexer::alias_name_token(name.clone()),
+            other => other.clone(),
+        })
+        .collect();
+    let mut p = Parser::new(&unqualified);
+    if let Ok(SelectItem::Expr { expr, alias }) = p.parse_select_item() {
+        if p.pos == unqualified.len() {
+            let name = alias.unwrap_or_else(|| super::parser::default_expr_alias(&expr));
+            return Some((expr, name));
+        }
+    }
+    // 集計呼び出しは、トップレベルの集計 `SELECT` と同じ文法でだけ読める。
+    let mut p = Parser::new(&unqualified);
+    p.allow_aggregate_expr_items = true;
+    match p.parse_aggregate_select_item() {
+        Ok(AggregateSelectItem::Expr {
+            expr,
+            aggregates,
+            alias,
+            ..
+        }) if p.pos == unqualified.len() => {
+            let name = alias.unwrap_or_else(|| aggregate_expr_default_name(&expr, &aggregates));
+            Some((expr, name))
+        }
+        _ => None,
+    }
+}
+
+/// SELECT リストの 1 項目が、別名を書かずに `ELSE` の式から名前を得る `CASE` なら
+/// 以前の既定列名を返す（`sql::case_item_name` が使う）。
+pub(crate) fn renamed_case_item_legacy_name(item: &[Token]) -> Option<String> {
+    let (expr, current) = parse_whole_select_item(item)?;
+    let legacy = super::parser::legacy_case_name(&expr)?;
+    if super::case_item_name::has_alias(item) {
+        return None;
+    }
+    (current != legacy).then_some(legacy)
 }
 
 /// `CREATE VIEW` の本文トークン列の末尾から `WITH [CASCADED | LOCAL] CHECK OPTION`
@@ -21584,13 +21697,13 @@ type MatviewHead<'a> = (String, bool, Vec<String>, &'a [Token]);
 
 /// ビュー本文（`CREATE VIEW`・`CREATE MATERIALIZED VIEW` 共通。TABLE-18・TABLE-42）の構造検証と
 /// 永続化形の生成。戻り値は `(本文が読む relation の一覧〔先頭が主クエリの最初の FROM〕, 正規化
-/// 描画した本文 SQL)`。判定順序（構文 `42601` → 本文サイズ `54000`）を保つため、構造検証は
+/// 描画した本文 SQL, 評価後射影形か, `CASE` の名前を `ELSE` から決めたか)`。判定順序（構文 `42601` → 本文サイズ `54000`）を保つため、構造検証は
 /// カタログを照会しない [`StructuralOnlyLookup`] で行う。
 fn validate_view_body_for_storage(
     body_tokens: &[Token],
     column_aliases: &[String],
     allow_lateral: bool,
-) -> Result<(Vec<String>, String, bool), SqlSurfaceError> {
+) -> Result<(Vec<String>, String, bool, bool), SqlSurfaceError> {
     // 新しく作る本文は 2 関数を持てない。保存済みの本文を読む分類には置かない（下の `DISTINCT ON` と同じ理由）。
     if body_calls_schema_fn(body_tokens) {
         return Err(SqlSurfaceError::feature_not_supported(
@@ -21615,6 +21728,7 @@ fn validate_view_body_for_storage(
             "SELECT DISTINCT ON is not supported in this context",
         ));
     }
+    let mut case_names_from_else = false;
     let (relations, body_sql, buffered) = match kind {
         ViewBodyKind::Simple(body) => {
             // 列名を明示した単純形本文は出力列数が構造から確定するため、別名の件数超過を
@@ -21632,13 +21746,19 @@ fn validate_view_body_for_storage(
         ViewBodyKind::Buffered { relations, .. } | ViewBodyKind::LateralDeferred { relations } => {
             // 検証済みトークン列そのものを正規化描画して永続化する
             // （AST からの再描画による丸め・形状取りこぼしを避ける）。
-            let stripped = strip_trailing_semicolons(body_tokens);
-            let mut sql = super::lexer::render_tokens(stripped)
+            let stripped = strip_trailing_semicolons(body_tokens).to_vec();
+            case_names_from_else = super::case_item_name::has_renamed_case_item(&stripped);
+            let mut sql = super::lexer::render_tokens(&stripped)
                 .ok_or_else(|| SqlSurfaceError::unsupported("view body is not supported"))?;
+            // `ELSE` から `CASE` の名前を決める本文には印を付ける（印の無い以前の本文は旧名で読む）。
+            // 本文は利用者の書いたまま保ち、暗黙の出力名と明示の別名の区別を失わない。
+            if case_names_from_else {
+                sql.insert_str(0, super::lexer::STORED_BODY_CASE_NAME_MARKER);
+            }
             // 述語葉位置に未引用の `true`／`false`（真偽リテラル）が残る本文には、旧版が
             // 列参照として未引用で保存した本文と区別するマーカーを付ける（Issue #1526・
             // PR #2297 指摘。読み出し側は `lexer::tokenize_stored_view_body`）。
-            if super::lexer::stored_body_needs_bool_literal_marker(stripped) {
+            if super::lexer::stored_body_needs_bool_literal_marker(&stripped) {
                 sql.insert_str(0, super::lexer::STORED_BODY_BOOL_LITERAL_MARKER);
             }
             (relations, sql, true)
@@ -21649,7 +21769,7 @@ fn validate_view_body_for_storage(
             "view body exceeds the allowed size",
         ));
     }
-    Ok((relations, body_sql, buffered))
+    Ok((relations, body_sql, buffered, case_names_from_else))
 }
 
 /// `CREATE MATERIALIZED VIEW [IF NOT EXISTS] <name> [(<alias>, ...)] AS <SELECT 本文>
@@ -21928,7 +22048,7 @@ pub(crate) fn validate_create_materialized_view_tokens(
     let mut p = Parser::new(tokens);
     let (name, if_not_exists, column_aliases, rest) = p.parse_create_materialized_view()?;
     let (body_tokens, with_data) = split_matview_data_clause(rest);
-    let (mut base_relations, body_sql, _buffered) =
+    let (mut base_relations, body_sql, _buffered, _case_names_from_else) =
         validate_view_body_for_storage(body_tokens, &column_aliases, false)?;
     base_relations.sort();
     base_relations.dedup();
@@ -27652,6 +27772,8 @@ fn parse_set_branch(
             scalar_subquery_items: Vec::new(),
             physical_order_keys: Vec::new(),
             qualified_order_names: Vec::new(),
+            qualified_order_expr_names: Vec::new(),
+            unaliased_case_items: Vec::new(),
             embedded_scalar_subqueries: Vec::new(),
             with_ties: false,
             distinct_on: None,
@@ -27696,6 +27818,8 @@ fn parse_set_branch(
                 scalar_subquery_items: Vec::new(),
                 physical_order_keys: Vec::new(),
                 qualified_order_names: Vec::new(),
+                qualified_order_expr_names: Vec::new(),
+                unaliased_case_items: Vec::new(),
                 embedded_scalar_subqueries: Vec::new(),
                 with_ties: false,
                 distinct_on: None,
@@ -27752,7 +27876,7 @@ fn build_set_distinct_on_branch(
     )?;
     reject_aggregate_in_branch_items(&shape.projection)?;
     let resolved = super::view::resolve_from(lookup, &shape.table_name)?;
-    check_distinct_on_prefix(&on_exprs, &shape, &resolved, lookup)?;
+    check_distinct_on_prefix(&on_exprs, &shape, &shape.projection, &resolved, lookup)?;
     // 括弧付きの枝の `LIMIT` 必須は先頭一致の検査の後（PostgreSQL と同じく不一致を先に報告する）。
     if limited && shape.limit.is_none() {
         return Err(SqlSurfaceError::unsupported(
@@ -27787,7 +27911,8 @@ fn build_set_distinct_on_branch(
             "LIMIT/OFFSET/ORDER BY are not allowed inside an unparenthesized set operation branch",
         ));
     }
-    let prefix_len = finalize_distinct_on(&on_exprs, &mut shape)?;
+    let projection = shape.projection.clone();
+    let prefix_len = finalize_distinct_on(&on_exprs, &mut shape, &projection)?;
     if shape
         .order_keys
         .iter()
@@ -29224,6 +29349,7 @@ fn parse_aggregate_shape(
         }
         let offset = p.parse_optional_offset()?.unwrap_or(0);
         Some(GroupByClause {
+            qualified_order_names: Vec::new(),
             columns,
             key_exprs,
             grouping_sets,
@@ -29250,6 +29376,7 @@ fn parse_aggregate_shape(
         }
         let (having, having_exprs, having_aggregates) = p.parse_having(true)?;
         Some(GroupByClause {
+            qualified_order_names: Vec::new(),
             columns: Vec::new(),
             key_exprs: Vec::new(),
             grouping_sets: None,
@@ -29387,6 +29514,7 @@ fn parse_distinct_shape(tokens: &[Token]) -> Result<ParsedAggregateShape, SqlSur
         items,
         where_predicates,
         group_by: Some(GroupByClause {
+            qualified_order_names: Vec::new(),
             columns,
             key_exprs: Vec::new(),
             grouping_sets: None,
@@ -30939,10 +31067,27 @@ pub fn validate_sql(sql: &str, lookup: &impl TableLookup) -> Result<Statement, S
     validate_sql_tokens(&tokens, lookup)
 }
 
-/// 正規化前のトークン列 `src` から、`ORDER BY` の修飾付き列名を走査へ控える。
-fn with_qualified_order_names(mut scan: ValidatedScan, src: &[Token]) -> ValidatedScan {
-    scan.qualified_order_names = super::qualified_column::qualified_order_names(src);
-    scan
+/// 正規化前のトークン列 `src` から、`ORDER BY` の修飾付き列名を走査・集計へ控える。
+fn with_qualified_order_names(mut statement: Statement, src: &[Token]) -> Statement {
+    let names = super::qualified_column::qualified_order_names(src);
+    match &mut statement {
+        Statement::Scan(scan) => {
+            if !names.is_empty() {
+                scan.unaliased_case_items =
+                    super::case_item_name::unaliased_case_item_positions(src);
+            }
+            scan.qualified_order_names = names;
+            scan.qualified_order_expr_names =
+                super::qualified_column::qualified_order_expr_names(src);
+        }
+        Statement::Aggregate(aggregate) => {
+            if let Some(group_by) = aggregate.group_by.as_mut() {
+                group_by.qualified_order_names = names;
+            }
+        }
+        _ => {}
+    }
+    statement
 }
 
 /// `sql::view::resolve_from`・`sql::cte::resolve_relation` いずれの名前解決結果（[`super::view::Resolved`]）からも、
@@ -30983,6 +31128,8 @@ fn build_scan_from_resolved(
             scalar_subquery_items,
             physical_order_keys: Vec::new(),
             qualified_order_names: Vec::new(),
+            qualified_order_expr_names: Vec::new(),
+            unaliased_case_items: Vec::new(),
             embedded_scalar_subqueries: Vec::new(),
             with_ties: false,
             distinct_on: None,
@@ -31055,6 +31202,8 @@ fn build_scan_from_resolved(
                 scalar_subquery_items,
                 physical_order_keys,
                 qualified_order_names: Vec::new(),
+                qualified_order_expr_names: Vec::new(),
+                unaliased_case_items: Vec::new(),
                 embedded_scalar_subqueries: Vec::new(),
                 with_ties: false,
                 distinct_on: None,
@@ -31503,7 +31652,8 @@ fn parse_with_main(
             limits,
         )?)
     } else if distinct_on_main {
-        MainShape::Scan(parse_distinct_on_main(main_tokens, limits)?)
+        let qualified = super::qualified_column::qualified_order_names(remaining);
+        MainShape::Scan(parse_distinct_on_main(main_tokens, &qualified, limits)?)
     } else if is_distinct_modifier(main_tokens, 1) {
         MainShape::Aggregate(parse_distinct_shape(main_tokens)?)
     } else if main_is_aggregate_select {
@@ -31545,6 +31695,7 @@ fn parse_with_main(
 /// FROM の解決（`42P01`）より後に報告するため [`ParsedScanShape`] に載せる。
 fn parse_distinct_on_main(
     tokens: &[Token],
+    qualified_order_names: &[String],
     limits: crate::nesting_limits::NestingLimits,
 ) -> Result<ParsedScanShape, SqlSurfaceError> {
     let (on_exprs, mut shape) = parse_distinct_on_shape(tokens, None, false, limits)?;
@@ -31553,9 +31704,11 @@ fn parse_distinct_on_main(
             "SELECT DISTINCT ON cannot be combined with aggregates, GROUP BY, HAVING or window functions",
         ));
     }
+    let key_projection =
+        distinct_on_key_projection(&on_exprs, &shape, qualified_order_names, tokens)?;
     let mismatch = match super::distinct::check_distinct_on_order_prefix(
         &on_exprs,
-        &shape.projection,
+        &key_projection,
         &shape.order_by,
         &shape.order_keys,
     ) {
@@ -31566,7 +31719,11 @@ fn parse_distinct_on_main(
     if mismatch {
         shape.distinct_on_prefix_mismatch = Some(on_exprs);
     } else {
-        shape.distinct_on = Some(finalize_distinct_on(&on_exprs, &mut shape)?);
+        shape.distinct_on = Some(finalize_distinct_on(
+            &on_exprs,
+            &mut shape,
+            &key_projection,
+        )?);
     }
     Ok(shape)
 }
@@ -31654,17 +31811,20 @@ pub(super) fn single_relation_main_over_ctes(
         &mut budget,
     )?;
     match main {
-        MainShape::Scan(shape) => Ok(Statement::Scan(with_qualified_order_names(
-            inline_main_scan(shape, resolved)?,
+        MainShape::Scan(shape) => Ok(with_qualified_order_names(
+            Statement::Scan(inline_main_scan(shape, resolved)?),
             main_src,
-        ))),
-        MainShape::Aggregate(shape) => Ok(Statement::Aggregate(build_aggregate_from_resolved(
-            shape.table_name,
-            resolved,
-            shape.items,
-            shape.where_predicates,
-            shape.group_by,
-        )?)),
+        )),
+        MainShape::Aggregate(shape) => Ok(with_qualified_order_names(
+            Statement::Aggregate(build_aggregate_from_resolved(
+                shape.table_name,
+                resolved,
+                shape.items,
+                shape.where_predicates,
+                shape.group_by,
+            )?),
+            main_src,
+        )),
     }
 }
 
@@ -33429,17 +33589,20 @@ fn validate_with_statement(
     let main_for_materialize = materialized_idx.map(|_| main.clone());
     let main_for_dm = execute_dm.then(|| main.clone());
     let inline: Result<Statement, SqlSurfaceError> = (|| match main {
-        MainShape::Scan(shape) => Ok(Statement::Scan(with_qualified_order_names(
-            inline_main_scan(shape, resolved)?,
+        MainShape::Scan(shape) => Ok(with_qualified_order_names(
+            Statement::Scan(inline_main_scan(shape, resolved)?),
             main_src,
-        ))),
-        MainShape::Aggregate(shape) => Ok(Statement::Aggregate(build_aggregate_from_resolved(
-            shape.table_name,
-            resolved,
-            shape.items,
-            shape.where_predicates,
-            shape.group_by,
-        )?)),
+        )),
+        MainShape::Aggregate(shape) => Ok(with_qualified_order_names(
+            Statement::Aggregate(build_aggregate_from_resolved(
+                shape.table_name,
+                resolved,
+                shape.items,
+                shape.where_predicates,
+                shape.group_by,
+            )?),
+            main_src,
+        )),
     })();
     // SQL-63: データ変更 CTE を含む文は、構文・名前・列の検証をすべて通過してから実行形のゲートへ進む
     // （読み取りプランへ化けさせない）。固定文言で入力断片を含めない。
@@ -34524,6 +34687,7 @@ fn select_range_contains_aggregate_call(tokens: &[Token], start: usize, item_onl
 /// 距離順位付け形、`USING PLAN` も `0A000`。`GROUP BY` を持つ文は [`parse_distinct_on_group_by`] へ分ける。
 fn validate_distinct_on_select(
     tokens: &[Token],
+    qualified_order_names: &[String],
     lookup: &impl TableLookup,
     subquery_ctx: Option<usize>,
     limits: crate::nesting_limits::NestingLimits,
@@ -34550,7 +34714,9 @@ fn validate_distinct_on_select(
     let (on_exprs, mut shape) = parse_distinct_on_shape(tokens, subquery_ctx, false, limits)?;
     // FROM の存在確認（テーブル・ビュー。ビュー別名の書き換えより前に、利用者が書いた名前で比較する）。
     let resolved = super::view::resolve_from(lookup, &shape.table_name)?;
-    check_distinct_on_prefix(&on_exprs, &shape, &resolved, lookup)?;
+    let key_projection =
+        distinct_on_key_projection(&on_exprs, &shape, qualified_order_names, tokens)?;
+    check_distinct_on_prefix(&on_exprs, &shape, &key_projection, &resolved, lookup)?;
     if !allow_exec {
         return Err(distinct_on_not_here(
             "SELECT DISTINCT ON is only supported as a top-level SELECT statement",
@@ -34561,7 +34727,7 @@ fn validate_distinct_on_select(
             "SELECT DISTINCT ON is not supported over a view with an aggregate/LIMIT body",
         ));
     }
-    let prefix_len = finalize_distinct_on(&on_exprs, &mut shape)?;
+    let prefix_len = finalize_distinct_on(&on_exprs, &mut shape, &key_projection)?;
     match scan_statement_from_resolved(shape, resolved)? {
         Statement::Scan(mut scan) => {
             scan.distinct_on = Some(prefix_len);
@@ -34671,12 +34837,50 @@ fn parse_distinct_on_shape(
     Ok((on_exprs, shape))
 }
 
+/// `DISTINCT ON` と `ORDER BY` のキーの名前解決に使う投影（最上位の文と `WITH` の主クエリが共有）。
+/// 修飾付きで書かれたキーは、`CASE` の暗黙の出力名ではなく入力列を指す。
+fn distinct_on_key_projection(
+    on_exprs: &[Expr],
+    shape: &ParsedScanShape,
+    qualified_order_names: &[String],
+    tokens: &[Token],
+) -> Result<Projection, SqlSurfaceError> {
+    let projection = super::parser::hide_qualified_case_aliases(
+        &shape.projection,
+        qualified_order_names,
+        &super::case_item_name::unaliased_case_item_positions(tokens),
+    );
+    if let std::borrow::Cow::Owned(_) = &projection {
+        let on_keys = on_exprs.iter().filter_map(|e| match e {
+            Expr::Ident(name) => Some(name.as_str()),
+            _ => None,
+        });
+        // 並べ替えキーは `order_keys` があればそちらだけが正（`order_by` は同じ内容の写し）。
+        let mut keys: Vec<&str> = on_keys.collect();
+        if shape.order_keys.is_empty() {
+            keys.extend(shape.order_by.iter().map(|k| k.column.as_str()));
+        } else {
+            keys.extend(shape.order_keys.iter().filter_map(|k| match k {
+                ScanOrderKey::Column { key, .. } => Some(key.column.as_str()),
+                _ => None,
+            }));
+        }
+        super::parser::reject_mixed_qualification(
+            &keys,
+            qualified_order_names,
+            &super::parser::hidden_case_names(&shape.projection, &projection),
+        )?;
+    }
+    Ok(projection.into_owned())
+}
+
 /// FROM 解決後の検査。窓項目・投影のスカラーサブクエリは `0A000`。続けて `ORDER BY` 先頭一致（42P10）を
 /// 検査し、直前に FROM の公開列で未知列（42703）を先に判定する（PostgreSQL と同順。
 /// もともとエラーになる経路で SQLSTATE が変わるだけ）。
 fn check_distinct_on_prefix(
     on_exprs: &[Expr],
     shape: &ParsedScanShape,
+    key_projection: &Projection,
     resolved: &super::view::Resolved,
     lookup: &impl TableLookup,
 ) -> Result<(), SqlSurfaceError> {
@@ -34687,7 +34891,7 @@ fn check_distinct_on_prefix(
     }
     if let Err(e) = super::distinct::check_distinct_on_order_prefix(
         on_exprs,
-        &shape.projection,
+        key_projection,
         &shape.order_by,
         &shape.order_keys,
     ) {
@@ -34706,6 +34910,7 @@ fn check_distinct_on_prefix(
 fn finalize_distinct_on(
     on_exprs: &[Expr],
     shape: &mut ParsedScanShape,
+    key_projection: &Projection,
 ) -> Result<usize, SqlSurfaceError> {
     if shape.with_ties {
         return Err(distinct_on_not_here(
@@ -34719,7 +34924,7 @@ fn finalize_distinct_on(
     }
     let (effective, prefix_len) = super::distinct::distinct_on_effective_order(
         on_exprs,
-        &shape.projection,
+        key_projection,
         &shape.order_by,
         &shape.order_keys,
     )?;
@@ -34944,13 +35149,16 @@ fn validate_select_statement(
     // 重複排除つきの広域取得として受理する（他の入口は `0A000`。fail-closed）。共有の検証経路に置くため
     // Parse／Describe・ビュー本文・カーソル等の入口も同じ分類になる。
     if super::distinct::is_distinct_on_head(tokens, 1) {
+        let qualified = super::qualified_column::qualified_order_names(original_tokens);
         return validate_distinct_on_select(
             tokens,
+            &qualified,
             lookup,
             subquery_ctx,
             limits,
             allow_distinct_on,
-        );
+        )
+        .map(|statement| with_qualified_order_names(statement, original_tokens));
     }
     // TASK-166（SQL-13）: `SELECT` の直後（2 番目・3 番目のトークン）が
     // 集計関数名 `'('` なら集計 SELECT 形状（[`parse_aggregate_shape`]）へ、それ
@@ -35044,7 +35252,8 @@ fn validate_select_statement(
             shape.items,
             shape.where_predicates,
             shape.group_by,
-        );
+        )
+        .map(|statement| with_qualified_order_names(statement, original_tokens));
     }
     match parse_select_shape(tokens, subquery_ctx, false, limits)? {
         ParsedSelect::Search(shape) => {
@@ -35077,12 +35286,8 @@ fn validate_select_statement(
         // すべて既存経路をそのまま通る（第 2 の実行器を作らない）。
         ParsedSelect::Scan(shape) => {
             let resolved = super::view::resolve_from(lookup, &shape.table_name)?;
-            let mut statement = scan_statement_from_resolved(shape, resolved)?;
-            if let Statement::Scan(scan) = &mut statement {
-                scan.qualified_order_names =
-                    super::qualified_column::qualified_order_names(original_tokens);
-            }
-            Ok(statement)
+            let statement = scan_statement_from_resolved(shape, resolved)?;
+            Ok(with_qualified_order_names(statement, original_tokens))
         }
     }
 }
@@ -36957,6 +37162,8 @@ fn validate_copy_table_to_tokens(
         scalar_subquery_items: Vec::new(),
         physical_order_keys: Vec::new(),
         qualified_order_names: Vec::new(),
+        qualified_order_expr_names: Vec::new(),
+        unaliased_case_items: Vec::new(),
         embedded_scalar_subqueries: Vec::new(),
         with_ties: false,
         distinct_on: None,

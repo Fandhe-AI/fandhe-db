@@ -550,7 +550,11 @@ pub(super) fn render_create_view<E>(
     view_key: &str,
     def: &ViewDef,
 ) -> Result<String, SchemaDdlError<E>> {
-    let body = ctx.namer.externalize::<E>("view", &def.body_sql)?;
+    // 名前の無い `CASE` を持つ以前の本文は、復元先で列名が変わらないよう名前を補って出す。
+    let repinned = crate::sql::lexer::repinned_stored_view_body(&def.body_sql);
+    let body = ctx
+        .namer
+        .externalize::<E>("view", repinned.as_deref().unwrap_or(&def.body_sql))?;
     let mut s = String::from("CREATE VIEW ");
     s.push_str(&ctx.namer.qualified_required::<E>(view_key)?);
     if !def.column_aliases.is_empty() {
