@@ -64,6 +64,15 @@ struct RoutineCallHost<'a, 'e> {
     ctx: &'a PolicyContext,
     session: &'a mut SessionState,
     txn: &'a mut SessionTransaction<'e>,
+    /// 呼び出しを禁じる SEQUENCE の内部 ID（書き込み段が同じ SEQUENCE から採番する `INSERT ... SELECT`）。
+    forbidden_sequence: Option<u64>,
+}
+
+/// 採番つきの走査・定数 SELECT を、別の文の内側として実行するときの採番前の条件。
+pub(super) struct NumberingGuard<'a> {
+    pub(super) forbidden_sequence: Option<u64>,
+    /// 返す行数の上界を受け取る。残りの走査の後・最初の採番の前に呼ぶ。
+    pub(super) check_rows: &'a dyn Fn(usize) -> Result<(), SqlSurfaceError>,
 }
 
 impl EngineCore {
@@ -122,6 +131,36 @@ impl RoutineCallHost<'_, '_> {
         self.core
             .resolve_sequence_key_in(self.ctx, self.session, Some(self.txn), name)
     }
+
+    /// `key` が禁じた SEQUENCE なら `0A000`。内部 ID で比べる（名前の書き方に依らない）。
+    /// 一致しても権限の無い主体には先に `42501` を返す（どれが禁じた SEQUENCE かを知らせない）。
+    fn reject_forbidden(&self, func: SequenceFunc, key: &str) -> Result<(), SqlSurfaceError> {
+        let Some(forbidden) = self.forbidden_sequence else {
+            return Ok(());
+        };
+        // 判定できない状態は拒否する（呼び出し元は writer を取得済み）。
+        let write_txn = self
+            .txn
+            .write_txn()
+            .ok_or_else(|| SqlSurfaceError::Internal {
+                detail: "internal error".to_string(),
+            })?;
+        let def = crate::catalog::sequence::resolve_sequence_in_src(write_txn, key)
+            .map_err(|e| crate::sql::ddl::map_sequence_error(e, "nextval failed"))?;
+        if def.id == forbidden {
+            crate::sql::sequence_fn::check_sequence_access(
+                write_txn,
+                self.session,
+                self.ctx.tenant_id(),
+                func,
+                key,
+            )?;
+            return Err(SqlSurfaceError::feature_not_supported(
+                "INSERT ... SELECT cannot call nextval or currval on the sequence that fills the id column of the target table",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// 静的な `EXPLAIN` 用の事前検証だけを行う側（名前の解決と権限。値は消費しない）。
@@ -172,13 +211,14 @@ impl SequenceInvoker for RoutineCallHost<'_, '_> {
         let key = self.resolve_sequence_key(name)?;
         let tenant = self.ctx.tenant_id();
         if let Some(write_txn) = self.txn.write_txn() {
-            return crate::sql::sequence_fn::check_sequence_access(
+            crate::sql::sequence_fn::check_sequence_access(
                 write_txn,
                 self.session,
                 tenant,
                 func,
                 &key,
-            );
+            )?;
+            return self.reject_forbidden(func, &key);
         }
         let crate::sql::transaction::TxnReadSource::BeginSnapshot(snap) = self.txn.read_source()?
         else {
@@ -186,7 +226,9 @@ impl SequenceInvoker for RoutineCallHost<'_, '_> {
                 detail: "internal error".to_string(),
             });
         };
-        crate::sql::sequence_fn::check_sequence_access(snap, self.session, tenant, func, &key)
+        crate::sql::sequence_fn::check_sequence_access(snap, self.session, tenant, func, &key)?;
+        // 禁じる SEQUENCE の指定は writer 取得後の文だけが使う（指定があればここで拒否される）。
+        self.reject_forbidden(func, &key)
     }
 
     /// 式位置の `nextval`／`currval`（Issue #4211）。名前の解決・権限・採番は standalone の `nextval` と
@@ -198,6 +240,8 @@ impl SequenceInvoker for RoutineCallHost<'_, '_> {
         name: &SequenceArgName,
     ) -> Result<i64, SqlSurfaceError> {
         let key = self.resolve_sequence_key(name)?;
+        // 事前検証を通らない呼び出しが届いても消費させない（消費の直前にも確かめる）。
+        self.reject_forbidden(func, &key)?;
         let tenant = self.ctx.tenant_id();
         let storage = &self.core.storage;
         if func == SequenceFunc::Currval {
@@ -290,6 +334,10 @@ impl EngineCore {
             // 一時表の採番つき走査も、採番を永続側の Tx へ載せるため暗黙 Tx で実行する。
             super::ParsedSql::SessionRouted(_) => {
                 super::temp_route::is_temp_sequence_scan(parsed, session)
+            }
+            // 内側に採番を持つ `INSERT ... SELECT` は、台帳の照合・採番・書き込みを 1 つの Tx で行う。
+            super::ParsedSql::InsertSelect(v) => {
+                super::insert_select_exec::insert_select_calls_sequence(session, v)
             }
             _ => false,
         }
@@ -537,18 +585,39 @@ impl EngineCore {
         txn: &mut SessionTransaction<'e>,
         validated: &ValidatedConstSelect,
     ) -> Result<crate::sql::SqlOutcome, SqlSurfaceError> {
+        self.execute_const_select_guarded(ctx, session, txn, validated, None)
+    }
+
+    /// [`Self::execute_const_select_routines`] の本体。`guard` があれば、全呼び出しの名前と条件を
+    /// 最初の採番の前に確かめる（高々 1 行なので行数は 1 で確かめる）。
+    pub(super) fn execute_const_select_guarded<'e>(
+        &'e self,
+        ctx: &PolicyContext,
+        session: &mut SessionState,
+        txn: &mut SessionTransaction<'e>,
+        validated: &ValidatedConstSelect,
+        guard: Option<&NumberingGuard<'_>>,
+    ) -> Result<crate::sql::SqlOutcome, SqlSurfaceError> {
         // 本体の実行がセッションを可変借用するため、束縛・畳み込みにはレジストリの複製を使う
         // （本体は DDL を実行できず、実行中にレジストリは変わらない）。
         let udfs = session.udfs().clone();
         let writer = EngineCore::schema_added_writer(txn)?;
         let _schema_fn = self.enter_schema_fn_scope(ctx, session, validated, writer)?;
         let _session_info = self.enter_session_info_scope(session, validated, txn.access_mode());
+        let forbidden_sequence = guard.and_then(|g| g.forbidden_sequence);
         let mut host = RoutineCallHost {
             core: self,
             ctx,
             session,
             txn,
+            forbidden_sequence,
         };
+        if let Some(guard) = guard {
+            if forbidden_sequence.is_some() {
+                crate::sql::const_select::preflight_sequences(validated, &udfs, &mut host)?;
+            }
+            (guard.check_rows)(1)?;
+        }
         let result = crate::sql::const_select::run_with_routines(validated, &udfs, &mut host)?;
         Ok(crate::sql::SqlOutcome::Query(result))
     }
@@ -568,6 +637,20 @@ impl EngineCore {
         validated: &crate::sql::allowlist::ValidatedScan,
         temp: Option<&TempRowStore>,
     ) -> Result<crate::sql::SqlOutcome, SqlSurfaceError> {
+        self.execute_scan_with_sequences_guarded(ctx, session, txn, validated, temp, None)
+    }
+
+    /// [`Self::execute_scan_with_sequences`] の本体。`guard` は別の文の内側として実行するときの採番前の条件。
+    pub(super) fn execute_scan_with_sequences_guarded<'e>(
+        &'e self,
+        ctx: &PolicyContext,
+        session: &mut SessionState,
+        txn: &mut SessionTransaction<'e>,
+        validated: &crate::sql::allowlist::ValidatedScan,
+        temp: Option<&TempRowStore>,
+        guard: Option<&NumberingGuard<'_>>,
+    ) -> Result<crate::sql::SqlOutcome, SqlSurfaceError> {
+        let forbidden_sequence = guard.and_then(|g| g.forbidden_sequence);
         let udfs = session.udfs().clone();
         let plan = crate::sql::sequence_scan::split(validated, &udfs, &self.result_limits)?;
         // 採番項目の式の `current_schema` 系は、採番より前に値を解決する（やり直すと採番が二重に進む）。
@@ -615,6 +698,7 @@ impl EngineCore {
                 ctx,
                 session,
                 txn,
+                forbidden_sequence,
             };
             let items = plan.items_for_row(&plan.items, &udfs, &columns, None)?;
             crate::sql::const_select::preflight_sequences(&items, &udfs, &mut host)?.columns()
@@ -673,6 +757,15 @@ impl EngineCore {
         let hidden_total = columns.len().saturating_add(plan.sort_hidden);
         // 式評価器が正確に扱えない大きさの参照値は、採番の前に拒否する。
         crate::sql::sequence_scan::check_hidden_values(&result, hidden_total, columns.len())?;
+        if let Some(guard) = guard {
+            let total = result.rows.len();
+            let returned = match &plan.post_sort {
+                Some(post) => post.returned_upper_bound(total),
+                None if plan.ties => ties_rows.saturating_sub(plan.skip),
+                None => total.saturating_sub(plan.skip),
+            };
+            (guard.check_rows)(returned)?;
+        }
         let mut per_row: Vec<Vec<crate::sql::exec::Cell>> = Vec::new();
         per_row
             .try_reserve(result.rows.len())
@@ -685,6 +778,7 @@ impl EngineCore {
                 ctx,
                 session,
                 txn,
+                forbidden_sequence,
             };
             // 走査結果の分を先に計上し、採番結果は 1 行ごとに保持前へ累計して上限（1 GiB）で打ち切る。
             let mut total = crate::sql::cursor::estimate_result_value_bytes(&result);

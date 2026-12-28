@@ -4738,6 +4738,8 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 対象外: 残る形は `tracked: #4587`。
 - 3 本目: 永続表の採番つき単一表走査を `EXPLAIN`・`EXPLAIN ANALYZE`・`COPY (SELECT ...) TO STDOUT` の内側でも受理する（`core/{routine_call,temp_route,txn_ddl,insert_explain_exec}.rs`・`core.rs`・`sql/mode.rs`・`wire-server/src/copy.rs`）。テストは `sql_t40_up/sql4587_explain_copy_sequence.rs`・`wire_sql/wire_sequence_nextval.rs`。公開 API に `sql::mode::SessionState::set_copy_binary_support` を追加した。
 - **挙動の変更（3 本目）**: `0A000` だった形が結果を返し、`EXPLAIN ANALYZE`・`COPY` は値を消費する。自動コミットの `COPY TO` は採番があれば commit を伴う。関数の EXECUTE 権限の無い主体の `COPY`（採番の無い形も）は `42501` になる。
+- 4 本目: `INSERT ... SELECT` の内側の採番を受理し、実行を束縛・評価・書き込みの段に分けた（`core/{insert_select_exec,routine_call,txn_ddl,explain_analyze_exec}.rs`・`core.rs`・`sql/sequence_scan.rs`）。テストは `sql_t40_up/sql4587_insert_select_sequence.rs`・`wire_sql/wire_sequence_nextval.rs`。公開 API の変更なし。
+- **挙動の変更（4 本目）**: `0A000` だった形が値を消費して書き込む。CTAS・ビュー本文は引き続き拒否する。
 
 ## Issue #4530: 表を読む SELECT の `current_schema()`・`current_schemas()`（TABLE-27 ポインタ。親 #3562）
 
