@@ -118,6 +118,39 @@
 - **パラメータ**: 拡張クエリの `$n` を単純 CASE の被演算子・比較値に置く形は、パラメータ位置の許可リスト
   （`sql::params`）の外のため Parse で `42601`（fail-closed）。型推論（`param_infer`）は下げた条件を辿る。
 
+## 既定の列名（Issue #4608・SQL-26 ポインタ）
+
+`AS` の無い `CASE` は、PostgreSQL 17 と同じく `ELSE` の式の名前を列名にする。`ELSE` が無い・名前を持たない式（定数・
+演算・`NULL`・`true`／`false` 等）なら `case`。`CASE` を `CAST` で包んだ形は `ELSE` の名前、無ければ型名。判断は
+`sql::parser::default_expr_alias` の 1 か所に置く。
+
+### 名前を参照する側
+
+- 広域取得・`FROM` なし・`RETURNING` は、構文段で名前を別名として確定する。`ORDER BY`・`DISTINCT ON`・CTE の列名は
+  この名前を見る。`t.a` のように修飾したキーは入力列を指す。
+- 集計は別名として確定せず（`HAVING`・`GROUP BY` は入力列を指す）、`ORDER BY` の裸の名前だけを同じ位置の序数キーに
+  読み替える。
+- 同じ名前で別の対象を指す出力があれば `42702`。ウィンドウ関数と併用した同名の `ORDER BY` は `42601`（黙って別の列で
+  並べない）。
+
+### 保存済みのビュー
+
+ビューの本文は列名を持たず参照のたびに導出するため、作成時に名前を `AS <名前>` として本文へ固定する
+（`sql::case_item_name`）。名前の無い項目が保存本文にあれば以前の版の本文なので、読み取り
+（`lexer::tokenize_stored_view_body`）と DDL エクスポートは以前の名前（`case`・型名）を補う。保存形式の版は持たない。
+名前を固定した本文は、列別名リストが無くても出力列名の重複を `42701` にする。
+
+PG17 との照合は `scripts/pg17_compare/case_default_name/`（差なし。下の残る差はシナリオに含めない）。
+
+### PostgreSQL との残る差
+
+- `ELSE` がスカラーサブクエリ: PostgreSQL は内側の列名、本 DB は `case`。
+- 集計式の `ELSE extract(...)`: `date_part` になる。
+- 引用付きの列 `"true"`／`"false"` を `ELSE` に置く形: `case`。
+- `(CASE ... ELSE arr END)[1]`: `?column?`（以前の名前が `AS` で書けず、保存済みビューで固定できないため）。
+- データ変更 CTE の `RETURNING` で名前が重複する形は、参照の有無によらず `42702`。
+- `CASE` 以外の既定名（`CAST(a AS text)` 等）を `ORDER BY` で参照すると、従来どおり入力列を指す。
+
 ## 対象外（out-of-scope-tracking）
 
 - 単純 CASE の被演算子に比較・論理式を書く形（`CASE a > 1 WHEN true …`）: 値式の文法外で `42601`。
