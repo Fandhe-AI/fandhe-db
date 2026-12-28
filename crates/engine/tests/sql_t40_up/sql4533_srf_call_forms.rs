@@ -1736,6 +1736,7 @@ fn derived_call_forms_work_in_explicit_and_ddl_transactions() {
     }
 }
 
+// intentional: docs/design/system-catalog-tenant-boundary.md
 #[test]
 fn derived_call_forms_reject_a_same_name_user_function() {
     let (core, _g) = open();
