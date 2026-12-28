@@ -4688,6 +4688,7 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 続けて受理: サブクエリ内側・CTE 本文・派生表・集合演算の枝・JOIN の `GROUP BY` 併用と `ROLLUP` 系併用、FROM なし・定数枝の `ORDER BY` と式キー。`ORDER BY` 先頭不一致と未知列が同時なら、単一表・ビュー・`WITH` 主クエリ・派生表・集合演算の枝で、どの句の未知列も `42703` を先に返す（`select-distinct-on.md` §9）。
 - 続けて受理: `DISTINCT ON` を持つ非集計 JOIN の ON キーと `ORDER BY` の式（`WITH` 主クエリ・派生表・LATERAL を入力にする JOIN を含む。`select-distinct-on.md` §7）。依存・`unsafe`・公開 API の変更なし。照合は `join.scn`。
 - `DISTINCT ON`／`ORDER BY` のキー位置の引用付き `"true"`・`"false"`・`"null"` は列参照として読み（`WITH` 主クエリを含む。CTE の本文は対象外）、引用なしの値関数だけの JOIN のキーを受理した（`select-distinct-on.md` §7）。
+- 続けて受理: `GROUP BY` を持つ JOIN の `DISTINCT ON` の、集計呼び出し 1 つのキーと `GROUP BY` キー列の式キー（`select-distinct-on.md` §10）。依存・`unsafe`・公開 API の変更なし。照合は `group_by.scn`。
 - 対象外（受け皿 #4586）: `select-distinct-on.md` §11。単一表の `DISTINCT ON`／`ORDER BY` の整数の式キーは浮動小数で除算し PostgreSQL と代表が異なる（本節の変更前からの挙動）。
 
 ## Issue #4527（OPERATOR(pg_catalog.~) と COLLATE pg_catalog.default。SQL-55・TABLE-28 のポインタ。親 #3562）

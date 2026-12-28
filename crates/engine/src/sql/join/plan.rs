@@ -24,9 +24,9 @@ use std::collections::HashMap;
 use crate::catalog::{ColumnDef, ColumnType, TableSchema};
 use crate::collation::Collation;
 use crate::sql::allowlist::{
-    JoinAggregate, JoinCondition, JoinKeyTarget, JoinKind, JoinOrderKey, JoinProjection,
-    JoinSelectItem, JoinWhereExpr, JoinWherePredicate, Projection, SqlSurfaceError, ValidatedJoin,
-    ValidatedScan, WherePredicate,
+    AggregateFunc, JoinAggregate, JoinCondition, JoinKeyTarget, JoinKind, JoinOrderKey,
+    JoinProjection, JoinSelectItem, JoinWhereExpr, JoinWherePredicate, Projection, SqlSurfaceError,
+    ValidatedJoin, ValidatedScan, WherePredicate,
 };
 use crate::sql::exec::ColumnMeta;
 use crate::sql::expr_program::ExprProgram;
@@ -276,6 +276,15 @@ pub(super) enum AggOut {
 pub(super) enum AggOrderTarget {
     Key(usize),
     Item(usize),
+    /// [`AggPlan::order_exprs`] の添字。
+    Expr(usize),
+}
+
+/// `GROUP BY` キー列を入力とする式キー 1 つ（入力の並びは [`AggPlan::keys`]）。
+pub(super) struct AggExprKey {
+    pub(super) program: ExprProgram,
+    pub(super) kind: OrderKind,
+    pub(super) collation: Collation,
 }
 
 #[derive(Clone, Copy)]
@@ -295,6 +304,10 @@ pub(super) struct AggPlan {
     pub(super) order: Vec<AggOrder>,
     /// `DISTINCT ON` のグループ前置長（`order` の先頭 `k` キーが ON 集合）。
     pub(super) distinct_prefix: Option<usize>,
+    /// 式キー（グループごとに 1 回評価する）。
+    pub(super) order_exprs: Vec<AggExprKey>,
+    /// 式キーが読む `keys` の添字。ほかのキーは評価の入力へ写さない。
+    pub(super) order_expr_inputs: Vec<usize>,
 }
 
 /// 束縛済みの JOIN 実行計画。[`crate::sql::join::execute_with_limits`]・
@@ -1284,7 +1297,7 @@ pub(super) fn build_plan<'a>(
 
     let shape = match &validated.aggregate {
         None => build_plain_shape(validated, &mut b, udfs)?,
-        Some(agg) => Shape::Aggregate(build_aggregate_shape(validated, agg, &mut b)?),
+        Some(agg) => Shape::Aggregate(build_aggregate_shape(validated, agg, &mut b, udfs)?),
     };
 
     let mut scans: Vec<ValidatedScan> = Vec::with_capacity(relations.len());
@@ -1498,12 +1511,46 @@ fn bind_plain_expr_key(
         names.push(format!("{KEY_INPUT_PREFIX}{k}"));
     }
     let mapped = crate::sql::dml_from::restore_set_refs(expr, &names);
+    let input_types: Vec<ColumnType> = keys.inputs.iter().map(|i| i.ty.clone()).collect();
+    let compiled = compile_key_expr(
+        &mapped,
+        &names,
+        refs,
+        &input_types,
+        &used,
+        keys.udfs,
+        &mut keys.node_budget,
+    )?;
+    let order = PlainOrder {
+        source: PlainSource::Expr {
+            program: compiled.program,
+            kind: compiled.kind,
+            collation: compiled.collation,
+        },
+        descending,
+        nulls: nulls.unwrap_or_else(|| NullPlacement::pg_default(descending)),
+    };
+    Ok((order, KeyId::Expr(mapped)))
+}
+
+/// 入力列の合成名へ書き戻した式キー `mapped` を型付きで束縛する（非集計形と集計形が共有する）。
+/// `input_types` は合成スキーマの列型（添字が合成名の番号）、`used` は式が読む添字、`names`／`refs`
+/// はエラーの合成名を元の列名へ戻すための対応。
+fn compile_key_expr(
+    mapped: &Expr,
+    names: &[String],
+    refs: &[ColumnRef],
+    input_types: &[ColumnType],
+    used: &[usize],
+    udfs: &UdfRegistry,
+    node_budget: &mut usize,
+) -> Result<AggExprKey, SqlSurfaceError> {
     let schema = TableSchema::new(
         KEY_INPUT_PREFIX,
-        keys.inputs
+        input_types
             .iter()
             .enumerate()
-            .map(|(k, i)| ColumnDef::new(format!("{KEY_INPUT_PREFIX}{k}"), i.ty.clone(), true))
+            .map(|(k, ty)| ColumnDef::new(format!("{KEY_INPUT_PREFIX}{k}"), ty.clone(), true))
             .collect(),
     );
     let scrub: Vec<(String, String)> = names
@@ -1511,36 +1558,27 @@ fn bind_plain_expr_key(
         .zip(refs)
         .map(|(n, r)| (n.clone(), r.name().to_string()))
         .collect();
-    let (explicit, target) = crate::sql::parser::split_order_collation(&mapped);
-    let (bound, ty, _) = crate::sql::udf_call::bind_projection_expr_json_ok(
-        target,
-        &schema,
-        keys.udfs,
-        &mut keys.node_budget,
-    )
-    .map_err(|e| {
-        crate::sql::dml_from_returning::scrub_synthetic_names(e, KEY_INPUT_PREFIX, &scrub)
-    })?;
+    let (explicit, target) = crate::sql::parser::split_order_collation(mapped);
+    let (bound, ty, _) =
+        crate::sql::udf_call::bind_projection_expr_json_ok(target, &schema, udfs, node_budget)
+            .map_err(|e| {
+                crate::sql::dml_from_returning::scrub_synthetic_names(e, KEY_INPUT_PREFIX, &scrub)
+            })?;
     let (kind, collation) = crate::sql::parser::order_expr_rule(explicit, ty)?;
     if used.iter().any(|k| {
-        keys.inputs
+        input_types
             .get(*k)
-            .is_none_or(|i| !key_input_type_supported(&i.ty))
+            .is_none_or(|ty| !key_input_type_supported(ty))
     }) {
         return Err(SqlSurfaceError::feature_not_supported(
             "this column type is not supported in a DISTINCT ON key expression over a JOIN",
         ));
     }
-    let order = PlainOrder {
-        source: PlainSource::Expr {
-            program: ExprProgram::compile(&bound),
-            kind,
-            collation,
-        },
-        descending,
-        nulls: nulls.unwrap_or_else(|| NullPlacement::pg_default(descending)),
-    };
-    Ok((order, KeyId::Expr(mapped)))
+    Ok(AggExprKey {
+        program: ExprProgram::compile(&bound),
+        kind,
+        collation,
+    })
 }
 
 impl Binder<'_, '_> {
@@ -1729,6 +1767,12 @@ fn bind_plain_order_key(
         JoinKeyTarget::Expr { expr, refs } => {
             return bind_plain_expr_key(b, exprs, expr, refs, key.descending, key.nulls)
         }
+        // 集計キーは `GROUP BY` 併用の構文だけが作る。
+        JoinKeyTarget::Aggregate { .. } => {
+            return Err(SqlSurfaceError::Internal {
+                detail: "aggregate key in a non-aggregate JOIN".to_string(),
+            })
+        }
         JoinKeyTarget::Ordinal(position) => Err(*position),
         JoinKeyTarget::Column(colref) => Ok(colref),
     };
@@ -1844,21 +1888,235 @@ impl AggNames<'_> {
     }
 }
 
-/// キー 1 つを GROUP BY キー（修飾／非修飾／別名／序数）か集計項目へ解決する。
+/// 集計形の式キー・集計キーの束縛で文全体が共有する状態。`items` へ足す項目は出力（`out`）に
+/// 載らない隠し集計になる。
+struct AggKeys<'k, 'u> {
+    udfs: &'u UdfRegistry,
+    items: &'k mut Vec<AggItemPlan>,
+    exprs: Vec<AggExprKey>,
+    /// `exprs` と同じ並びの、書き戻し後の式（同じ式を同じ添字へ寄せる）。
+    expr_ids: Vec<Expr>,
+    /// 式が読む `GROUP BY` キーの添字。
+    expr_inputs: Vec<usize>,
+    node_budget: usize,
+}
+
+/// 集計呼び出し 1 つを束縛する（SELECT リストとキーが共有する）。
+fn bind_join_aggregate(
+    b: &mut Binder<'_, '_>,
+    func: AggregateFunc,
+    arg: Option<&ColumnRef>,
+) -> Result<AggItemPlan, SqlSurfaceError> {
+    let Some(colref) = arg else {
+        let star_schema = *b.schemas.first().ok_or_else(|| SqlSurfaceError::Internal {
+            detail: "JOIN has no relations".to_string(),
+        })?;
+        return Ok(AggItemPlan {
+            item: BoundAggregateItem::bind(func, AggregateTarget::Star, star_schema)?,
+            rel: None,
+            column: None,
+        });
+    };
+    let c = b.col(colref)?;
+    // CTE が公開した行 `id`（符号なし整数のセル）への集計は、集計の入力写像が
+    // 符号付き `BIGINT` のセルを前提とするため未対応。内部エラーや `i64` への
+    // 変換で値を壊さず、固定文言の `0A000` で拒否する（fail-closed）。
+    if c.cte_id {
+        return Err(SqlSurfaceError::feature_not_supported(
+            "an aggregate over a CTE row id column is not supported in JOIN",
+        ));
+    }
+    let schema = *b
+        .schemas
+        .get(c.rel)
+        .ok_or_else(|| SqlSurfaceError::Internal {
+            detail: "JOIN relation index out of range".to_string(),
+        })?;
+    let item = BoundAggregateItem::bind(func, AggregateTarget::Column(c.name.clone()), schema)?;
+    if matches!(
+        item.input,
+        AggregateInput::ScalarExpr { .. }
+            | AggregateInput::TypedExpr { .. }
+            | AggregateInput::VectorColumnPresence
+            | AggregateInput::VectorColumn { .. }
+            | AggregateInput::VectorExpr { .. }
+    ) {
+        return Err(SqlSurfaceError::unsupported(
+            "aggregate over this column type is not supported in JOIN",
+        ));
+    }
+    let column = match (c.schema_idx, c.ty.clone()) {
+        (Some(idx), Some(ty)) => Some((idx, c.pos, ty)),
+        _ => None,
+    };
+    Ok(AggItemPlan {
+        item,
+        rel: Some(c.rel),
+        column,
+    })
+}
+
+/// 同じ集計（関数・入力・DISTINCT・FILTER・relation）か。出力名の違いは無視する。
+fn same_aggregate(a: &AggItemPlan, b: &AggItemPlan) -> bool {
+    a.rel == b.rel
+        && a.item.func == b.item.func
+        && a.item.input == b.item.input
+        && a.item.distinct == b.item.distinct
+        && a.item.filter == b.item.filter
+}
+
+/// 列参照が指す `GROUP BY` キーの添字（解決の失敗はそのまま返し、キーでなければ `None`）。
+fn group_key_index(
+    b: &Binder<'_, '_>,
+    key_cols: &[Col],
+    colref: &ColumnRef,
+) -> Result<Option<usize>, SqlSurfaceError> {
+    let r = b.scope.resolve(colref)?;
+    let name = slot_name(
+        r.slot(),
+        b.schemas
+            .get(r.relation())
+            .copied()
+            .ok_or_else(|| SqlSurfaceError::Internal {
+                detail: "JOIN relation index out of range".to_string(),
+            })?,
+    )?;
+    Ok(key_cols
+        .iter()
+        .position(|k| k.rel == r.relation() && k.name == name))
+}
+
+/// `GROUP BY` キーでない列を `DISTINCT ON` を持つ文で参照した拒否（`42803`）。
+fn ungrouped_column() -> SqlSurfaceError {
+    SqlSurfaceError::GroupingError {
+        detail: "column must appear in the GROUP BY clause or be used in an aggregate function",
+    }
+}
+
+/// キー 1 つの名前解決（と序数の範囲検査）だけを行う。
+///
+/// 全キーをこれに通してから束縛し、後ろのキーの未知・曖昧な列を前のキーの `42803` より
+/// 先に返す。出力名・集計項目名に一致する非修飾名は列として解決しない。
+fn check_aggregate_key_names(
+    names: &AggNames<'_>,
+    b: &Binder<'_, '_>,
+    key: &JoinOrderKey,
+) -> Result<(), SqlSurfaceError> {
+    let refs: &[ColumnRef] = match &key.target {
+        JoinKeyTarget::Column(colref) => {
+            let is_output_name = colref.qualifier().is_none()
+                && (names.key_aliases.iter().any(|(_, a)| a == colref.name())
+                    || names.item_names.iter().any(|n| n == colref.name()));
+            if is_output_name {
+                &[]
+            } else {
+                std::slice::from_ref(colref)
+            }
+        }
+        JoinKeyTarget::Ordinal(position) => {
+            let position = *position;
+            let in_list = usize::try_from(position).is_ok_and(|p| p >= 1 && p <= names.out.len());
+            if !in_list {
+                return Err(SqlSurfaceError::OrderByPositionNotInSelectList { position });
+            }
+            &[]
+        }
+        JoinKeyTarget::Expr { refs, .. } => refs,
+        JoinKeyTarget::Aggregate { arg, .. } => arg.as_slice(),
+    };
+    for colref in refs {
+        b.scope.resolve(colref)?;
+    }
+    Ok(())
+}
+
+/// 式キーを束縛して [`AggKeys::exprs`] の添字を返す。参照はすべて `GROUP BY` キー列でなければ
+/// `42803`。
+fn bind_aggregate_expr_key(
+    names: &AggNames<'_>,
+    b: &mut Binder<'_, '_>,
+    keys: &mut AggKeys<'_, '_>,
+    expr: &Expr,
+    refs: &[ColumnRef],
+) -> Result<usize, SqlSurfaceError> {
+    // 全参照の名前解決を先に済ませ、未知・曖昧な列を `42803` より優先する。
+    let used: Vec<usize> = refs
+        .iter()
+        .map(|colref| group_key_index(b, names.key_cols, colref))
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(ungrouped_column)?;
+    let synthetic: Vec<String> = used
+        .iter()
+        .map(|k| format!("{KEY_INPUT_PREFIX}{k}"))
+        .collect();
+    let mapped = crate::sql::dml_from::restore_set_refs(expr, &synthetic);
+    if let Some(i) = keys.expr_ids.iter().position(|e| *e == mapped) {
+        return Ok(i);
+    }
+    let input_types: Vec<ColumnType> = names
+        .key_cols
+        .iter()
+        .map(|c| c.ty.clone().unwrap_or(ColumnType::BigInt))
+        .collect();
+    let compiled = compile_key_expr(
+        &mapped,
+        &synthetic,
+        refs,
+        &input_types,
+        &used,
+        keys.udfs,
+        &mut keys.node_budget,
+    )?;
+    keys.expr_inputs.extend_from_slice(&used);
+    keys.exprs.push(compiled);
+    keys.expr_ids.push(mapped);
+    Ok(keys.exprs.len() - 1)
+}
+
+/// 集計キーを束縛して `items` の添字を返す。同じ集計があれば再利用し、無ければ隠し項目を足す。
+fn bind_aggregate_call_key(
+    b: &mut Binder<'_, '_>,
+    keys: &mut AggKeys<'_, '_>,
+    func: AggregateFunc,
+    arg: Option<&ColumnRef>,
+) -> Result<usize, SqlSurfaceError> {
+    let mut plan = bind_join_aggregate(b, func, arg)?;
+    if let Some(i) = keys.items.iter().position(|o| same_aggregate(o, &plan)) {
+        return Ok(i);
+    }
+    crate::sql::allowlist::check_aggregate_item_count(keys.items.len().saturating_add(1))?;
+    plan.item.name = item_effective_name(func, &None);
+    keys.items.push(plan);
+    Ok(keys.items.len() - 1)
+}
+
+/// キー 1 つを GROUP BY キー（修飾／非修飾／別名／序数）・集計項目・式へ解決する。
 fn bind_aggregate_order_key(
     names: &AggNames<'_>,
     b: &mut Binder<'_, '_>,
+    keys: &mut AggKeys<'_, '_>,
     key: &JoinOrderKey,
 ) -> Result<AggOrder, SqlSurfaceError> {
+    let resolved_as = |target| AggOrder {
+        target,
+        descending: key.descending,
+        nulls: key
+            .nulls
+            .unwrap_or_else(|| NullPlacement::pg_default(key.descending)),
+    };
     // SQL-56 (2)・Issue #1792: 序数は SELECT リスト（`out`）の位置。範囲外は `42P10`。
-    // 式キーは非集計形だけが持つ（構文段の不変条件）。
     let column = match &key.target {
         JoinKeyTarget::Column(colref) => Ok(colref),
         JoinKeyTarget::Ordinal(position) => Err(*position),
-        JoinKeyTarget::Expr { .. } => {
-            return Err(SqlSurfaceError::Internal {
-                detail: "expression key in an aggregate JOIN".to_string(),
-            })
+        JoinKeyTarget::Expr { expr, refs } => {
+            let i = bind_aggregate_expr_key(names, b, keys, expr, refs)?;
+            return Ok(resolved_as(AggOrderTarget::Expr(i)));
+        }
+        JoinKeyTarget::Aggregate { func, arg } => {
+            let i = bind_aggregate_call_key(b, keys, *func, arg.as_ref())?;
+            return Ok(resolved_as(AggOrderTarget::Item(i)));
         }
     };
     if let Err(position) = column {
@@ -1876,13 +2134,7 @@ fn bind_aggregate_order_key(
                 })
             }
         };
-        return Ok(AggOrder {
-            target,
-            descending: key.descending,
-            nulls: key
-                .nulls
-                .unwrap_or_else(|| NullPlacement::pg_default(key.descending)),
-        });
+        return Ok(resolved_as(target));
     }
     let Ok(target) = column else {
         return Err(SqlSurfaceError::Internal {
@@ -1926,27 +2178,9 @@ fn bind_aggregate_order_key(
         return Err(ambiguous());
     }
     let resolved = if alias_keys.is_empty() && item_match.is_none() {
-        let r = b.scope.resolve(target)?;
-        let name = slot_name(
-            r.slot(),
-            b.schemas
-                .get(r.relation())
-                .copied()
-                .ok_or_else(|| SqlSurfaceError::Internal {
-                    detail: "JOIN relation index out of range".to_string(),
-                })?,
-        )?;
-        match names
-            .key_cols
-            .iter()
-            .position(|k| k.rel == r.relation() && k.name == name)
-        {
+        match group_key_index(b, names.key_cols, target)? {
             Some(k) => AggOrderTarget::Key(k),
-            None if names.distinct_on => {
-                return Err(SqlSurfaceError::GroupingError {
-                    detail: "column must appear in the GROUP BY clause or be used in an aggregate function",
-                });
-            }
+            None if names.distinct_on => return Err(ungrouped_column()),
             None => {
                 return Err(SqlSurfaceError::invalid_input(format!(
                     "ORDER BY target {:?} is not a GROUP BY column or aggregate item",
@@ -1962,38 +2196,24 @@ fn bind_aggregate_order_key(
             ([], None) => return Err(ambiguous()),
         }
     };
-    Ok(AggOrder {
-        target: resolved,
-        descending: key.descending,
-        nulls: key
-            .nulls
-            .unwrap_or_else(|| NullPlacement::pg_default(key.descending)),
-    })
+    Ok(resolved_as(resolved))
 }
 
 /// `DISTINCT ON` の先頭一致を検査し、実効のソートキー列とグループ前置長を返す。
-/// 同じ集計（関数・入力・DISTINCT・FILTER・relation）は出力名が違っても同じキーにする。
+/// 同じ集計（[`same_aggregate`]）は出力名が違っても同じキーにする。
 fn apply_aggregate_distinct_on(
     order: &[AggOrder],
     on: &[AggOrder],
     items: &[AggItemPlan],
 ) -> Result<(Vec<AggOrder>, usize), SqlSurfaceError> {
     let identity = |k: &AggOrder| match k.target {
-        AggOrderTarget::Key(k) => AggOrderTarget::Key(k),
         AggOrderTarget::Item(i) => AggOrderTarget::Item(
             items
                 .get(i)
-                .and_then(|it| {
-                    items.iter().position(|o| {
-                        o.rel == it.rel
-                            && o.item.func == it.item.func
-                            && o.item.input == it.item.input
-                            && o.item.distinct == it.item.distinct
-                            && o.item.filter == it.item.filter
-                    })
-                })
+                .and_then(|it| items.iter().position(|o| same_aggregate(o, it)))
                 .unwrap_or(i),
         ),
+        other => other,
     };
     let on_ids: Vec<AggOrderTarget> = on.iter().map(identity).collect();
     let sort_ids: Vec<AggOrderTarget> = order.iter().map(identity).collect();
@@ -2028,6 +2248,7 @@ fn build_aggregate_shape(
     validated: &ValidatedJoin,
     agg: &JoinAggregate,
     b: &mut Binder<'_, '_>,
+    udfs: &UdfRegistry,
 ) -> Result<AggPlan, SqlSurfaceError> {
     // GROUP BY キー。
     let mut keys: Vec<KeyPlan> = Vec::with_capacity(agg.group_by.len());
@@ -2056,9 +2277,6 @@ fn build_aggregate_shape(
     // 出力名（キー別名・集計項目名）→ 出力の索引。ORDER BY／HAVING の名前解決に使う。
     let mut key_aliases: Vec<(usize, String)> = Vec::new();
     let mut item_names: Vec<String> = Vec::new();
-    let star_schema = *b.schemas.first().ok_or_else(|| SqlSurfaceError::Internal {
-        detail: "JOIN has no relations".to_string(),
-    })?;
     for sel in &agg.items {
         match sel {
             JoinSelectItem::Key { column, alias } => {
@@ -2085,62 +2303,18 @@ fn build_aggregate_shape(
                 metas.push(meta);
             }
             JoinSelectItem::Aggregate { func, arg, alias } => {
-                let (mut item, rel, column) = match arg {
-                    None => (
-                        BoundAggregateItem::bind(*func, AggregateTarget::Star, star_schema)?,
-                        None,
-                        None,
-                    ),
-                    Some(colref) => {
-                        let c = b.col(colref)?;
-                        // CTE が公開した行 `id`（符号なし整数のセル）への集計は、集計の入力写像が
-                        // 符号付き `BIGINT` のセルを前提とするため未対応。内部エラーや `i64` への
-                        // 変換で値を壊さず、固定文言の `0A000` で拒否する（fail-closed）。
-                        if c.cte_id {
-                            return Err(SqlSurfaceError::feature_not_supported(
-                                "an aggregate over a CTE row id column is not supported in JOIN",
-                            ));
-                        }
-                        let schema =
-                            *b.schemas
-                                .get(c.rel)
-                                .ok_or_else(|| SqlSurfaceError::Internal {
-                                    detail: "JOIN relation index out of range".to_string(),
-                                })?;
-                        let item = BoundAggregateItem::bind(
-                            *func,
-                            AggregateTarget::Column(c.name.clone()),
-                            schema,
-                        )?;
-                        if matches!(
-                            item.input,
-                            AggregateInput::ScalarExpr { .. }
-                                | AggregateInput::TypedExpr { .. }
-                                | AggregateInput::VectorColumnPresence
-                                | AggregateInput::VectorColumn { .. }
-                                | AggregateInput::VectorExpr { .. }
-                        ) {
-                            return Err(SqlSurfaceError::unsupported(
-                                "aggregate over this column type is not supported in JOIN",
-                            ));
-                        }
-                        let column = match (c.schema_idx, c.ty.clone()) {
-                            (Some(idx), Some(ty)) => Some((idx, c.pos, ty)),
-                            _ => None,
-                        };
-                        (item, Some(c.rel), column)
-                    }
-                };
+                let mut plan = bind_join_aggregate(b, *func, arg.as_ref())?;
                 let name = item_effective_name(*func, alias);
-                item.name = name.clone();
-                let ty = crate::sql::aggregate::aggregate_result_type(item.func, &item.input);
+                plan.item.name = name.clone();
+                let ty =
+                    crate::sql::aggregate::aggregate_result_type(plan.item.func, &plan.item.input);
                 metas.push(ColumnMeta::Computed {
                     name: name.clone(),
                     ty,
                 });
                 out.push(AggOut::Item(items.len()));
                 item_names.push(name);
-                items.push(AggItemPlan { item, rel, column });
+                items.push(plan);
             }
         }
     }
@@ -2200,17 +2374,31 @@ fn build_aggregate_shape(
         item_names: &item_names,
         distinct_on: validated.distinct_on.is_some(),
     };
+    if let Some(on_keys) = &validated.distinct_on {
+        for key in validated.order_by.iter().chain(on_keys) {
+            check_aggregate_key_names(&names, b, key)?;
+        }
+    }
+    let mut agg_keys = AggKeys {
+        udfs,
+        items: &mut items,
+        exprs: Vec::new(),
+        expr_ids: Vec::new(),
+        expr_inputs: Vec::new(),
+        node_budget: crate::sql::udf_call::MAX_EXPR_NODES,
+    };
     let mut order: Vec<AggOrder> = Vec::with_capacity(validated.order_by.len());
     for key in &validated.order_by {
-        order.push(bind_aggregate_order_key(&names, b, key)?);
+        order.push(bind_aggregate_order_key(&names, b, &mut agg_keys, key)?);
     }
     let mut distinct_prefix = None;
     if let Some(on_keys) = &validated.distinct_on {
         let mut on: Vec<AggOrder> = Vec::with_capacity(on_keys.len());
         for key in on_keys {
-            on.push(bind_aggregate_order_key(&names, b, key)?);
+            on.push(bind_aggregate_order_key(&names, b, &mut agg_keys, key)?);
         }
-        let (effective, prefix_len) = apply_aggregate_distinct_on(&order, &on, &items)?;
+        let items = &*agg_keys.items;
+        let (effective, prefix_len) = apply_aggregate_distinct_on(&order, &on, items)?;
         // `INTERVAL` はグループ同一性の規則が未確定のため、実効の ON キーの結果型で拒否する。
         for key in effective.iter().take(prefix_len) {
             let is_interval = match key.target {
@@ -2221,6 +2409,8 @@ fn build_aggregate_shape(
                         ..
                     })
                 ),
+                // `INTERVAL` を返す式は `order_expr_rule` が束縛時に `0A000` にする。
+                AggOrderTarget::Expr(_) => false,
                 AggOrderTarget::Item(i) => items.get(i).is_some_and(|it| {
                     matches!(
                         crate::sql::aggregate::aggregate_result_type(it.item.func, &it.item.input),
@@ -2238,8 +2428,12 @@ fn build_aggregate_shape(
         distinct_prefix = Some(prefix_len);
     }
 
+    let order_exprs = agg_keys.exprs;
+    let order_expr_inputs = agg_keys.expr_inputs;
     Ok(AggPlan {
         keys,
+        order_exprs,
+        order_expr_inputs,
         items,
         out,
         metas,

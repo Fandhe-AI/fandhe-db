@@ -913,3 +913,56 @@ fn distinct_on_join_quoted_keyword_column_keys_over_simple_and_extended() {
         &[&["3"]],
     );
 }
+
+/// JOIN の `GROUP BY` 併用の集計キー・式キーは簡易・拡張クエリで同じ行を返し、隠しキーは
+/// Describe に現れない。alice の可視行は id=1 ja・id=2 en・id=3 ja・id=11 xx。
+// 集計を含む式のキーは未対応の形。
+// tracked: #4586
+// intentional: docs/design/select-distinct-on.md
+#[test]
+fn distinct_on_join_group_by_keys_over_simple_and_extended() {
+    let (core, _guard) = new_core_aggregate_docs();
+    let (mut stream, _users_path) = spawn_with_alice(core);
+    let from = "FROM docs a JOIN docs b ON a.id = b.id GROUP BY a.lang";
+
+    assert_rows_over_both(
+        &mut stream,
+        &format!("SELECT DISTINCT ON (count(*)) a.lang {from} ORDER BY count(*), a.lang"),
+        &[&["en"], &["ja"]],
+    );
+    assert_rows_over_both(
+        &mut stream,
+        &format!(
+            "SELECT DISTINCT ON (upper(a.lang)) a.lang, count(*) {from} \
+             ORDER BY upper(a.lang) DESC"
+        ),
+        &[&["xx", "1"], &["ja", "2"], &["en", "1"]],
+    );
+
+    // `COPY` の入口は受理しない。
+    let copy = format!("COPY (SELECT DISTINCT ON (count(*)) a.lang {from}) TO STDOUT");
+    send_simple_query(&mut stream, &copy);
+    expect_error_response_with_sqlstate(&mut stream, "0A000");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'I', "{copy}");
+
+    for (key, code) in [
+        ("count(*) + 1", "0A000"),
+        ("nextval('s')", "0A000"),
+        ("upper(b.lang)", "42803"),
+    ] {
+        let sql = format!("SELECT DISTINCT ON ({key}) a.lang {from}");
+        send_simple_query(&mut stream, &sql);
+        expect_error_response_with_sqlstate(&mut stream, code);
+        assert_eq!(read_ready_for_query_status(&mut stream), b'I', "{sql}");
+
+        send_length_prefixed_message(&mut stream, b'P', &parse_body("", &sql, 0));
+        send_length_prefixed_message(&mut stream, b'D', b"S\0");
+        send_length_prefixed_message(&mut stream, b'S', &[]);
+        // `42803` は束縛段の検査のため、Parse は通り Describe で返る。
+        if code == "42803" {
+            assert_eq!(read_message(&mut stream).0, b'1', "{sql}");
+        }
+        expect_error_response_with_sqlstate(&mut stream, code);
+        assert_eq!(read_ready_for_query_status(&mut stream), b'I', "{sql}");
+    }
+}

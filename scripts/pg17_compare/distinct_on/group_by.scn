@@ -34,3 +34,33 @@ Q SELECT k, c FROM (SELECT DISTINCT ON (k) k, count(*) AS c FROM g GROUP BY k) t
 Q WITH c AS (SELECT DISTINCT ON (k) k, sub, count(*) AS n FROM g GROUP BY k, sub ORDER BY k, sub) SELECT k, sub, n FROM c ORDER BY k
 Q SELECT DISTINCT ON (k) k, count(*) AS c FROM g GROUP BY ROLLUP (k) ORDER BY k, c DESC
 Q SELECT DISTINCT ON (k) k, count(*) FROM g GROUP BY k UNION ALL SELECT k, count(*) FROM g GROUP BY k ORDER BY 1, 2
+# JOIN と GROUP BY の併用: ON キーと ORDER BY の集計呼び出し・式（Issue #4586）。
+Q CREATE TABLE ga (id int PRIMARY KEY, k text, sub text, n int)
+Q CREATE TABLE gb (id int PRIMARY KEY, m int)
+Q INSERT INTO ga VALUES (1, 'a', 'x', 5), (2, 'a', 'y', 7), (3, 'a', 'y', 1), (4, 'b', 'x', 2), (5, 'b', 'z', 2), (6, NULL, 'x', 9), (7, NULL, 'z', 3), (8, 'c', 'x', 4)
+Q INSERT INTO gb VALUES (1, 10), (2, 20), (3, 30), (4, 40), (5, 50), (6, 60), (7, 70)
+Q SELECT DISTINCT ON (a.k) a.k, a.sub, count(*) FROM ga a JOIN gb b ON a.id = b.id GROUP BY a.k, a.sub ORDER BY a.k, count(*) DESC, a.sub
+Q SELECT DISTINCT ON (a.k) a.k, a.sub FROM ga a JOIN gb b ON a.id = b.id GROUP BY a.k, a.sub ORDER BY a.k, sum(a.n) DESC, a.sub
+Q SELECT DISTINCT ON (a.k) a.k, a.sub FROM ga a JOIN gb b ON a.id = b.id GROUP BY a.k, a.sub ORDER BY a.k, min(a.n) NULLS FIRST, a.sub
+Q SELECT DISTINCT ON (a.k) a.k, a.sub FROM ga a JOIN gb b ON a.id = b.id GROUP BY a.k, a.sub ORDER BY a.k, max(b.m) DESC, a.sub
+Q SELECT DISTINCT ON (a.k) a.k, a.sub FROM ga a JOIN gb b ON a.id = b.id GROUP BY a.k, a.sub ORDER BY a.k, avg(b.m), a.sub
+Q SELECT DISTINCT ON (sum(b.m)) a.k, sum(b.m) FROM ga a JOIN gb b ON a.id = b.id GROUP BY a.k ORDER BY sum(b.m), a.k
+Q SELECT DISTINCT ON (sum(b.m)) a.k, sum(b.m) AS s FROM ga a JOIN gb b ON a.id = b.id GROUP BY a.k ORDER BY s, a.k
+Q SELECT DISTINCT ON (sum(b.m)) a.k, sum(b.m) FROM ga a JOIN gb b ON a.id = b.id GROUP BY a.k ORDER BY 2, 1
+Q SELECT DISTINCT ON (2) a.k, sum(b.m) FROM ga a JOIN gb b ON a.id = b.id GROUP BY a.k ORDER BY sum(b.m), a.k
+Q SELECT DISTINCT ON (count(*)) a.k FROM ga a JOIN gb b ON a.id = b.id GROUP BY a.k ORDER BY count(*), a.k
+Q SELECT DISTINCT ON (count(a.n)) a.k, count(*) FROM ga a JOIN gb b ON a.id = b.id GROUP BY a.k ORDER BY count(a.n) DESC, a.k LIMIT 2 OFFSET 1
+Q SELECT DISTINCT ON (upper(a.k)) a.k, a.sub, count(*) FROM ga a JOIN gb b ON a.id = b.id GROUP BY a.k, a.sub ORDER BY upper(a.k), a.sub
+Q SELECT DISTINCT ON (upper(k)) a.k, a.sub FROM ga a JOIN gb b ON a.id = b.id GROUP BY a.k, a.sub ORDER BY upper(a.k) DESC, a.sub
+Q SELECT DISTINCT ON (a.n / 2) a.n FROM ga a JOIN gb b ON a.id = b.id GROUP BY a.n ORDER BY a.n / 2, a.n DESC
+Q SELECT DISTINCT ON (a.k || a.sub) a.k, a.sub FROM ga a JOIN gb b ON a.id = b.id GROUP BY a.k, a.sub ORDER BY a.k || a.sub, a.sub
+Q SELECT DISTINCT ON (upper(a.k)) a.k, count(*) FROM ga a JOIN gb b ON a.id = b.id GROUP BY a.k ORDER BY upper(a.k) NULLS FIRST LIMIT 3
+Q SELECT DISTINCT ON (upper(b.m::text)) a.k, b.m FROM ga a LEFT JOIN gb b ON a.id = b.id GROUP BY a.k, b.m ORDER BY upper(b.m::text), a.k
+Q SELECT DISTINCT ON (sum(b.m)) a.k, sum(b.m) FROM ga a LEFT JOIN gb b ON a.id = b.id GROUP BY a.k ORDER BY sum(b.m) DESC, a.k
+Q WITH c AS (SELECT id, k, sub FROM ga) SELECT DISTINCT ON (upper(c.k)) c.k, c.sub, count(*) FROM c JOIN gb b ON c.id = b.id GROUP BY c.k, c.sub ORDER BY upper(c.k), count(*) DESC, c.sub
+Q SELECT DISTINCT ON (upper(a.sub)) a.k FROM ga a JOIN gb b ON a.id = b.id GROUP BY a.k
+Q SELECT DISTINCT ON (upper(a.k)) a.k FROM ga a JOIN gb b ON a.id = b.id GROUP BY a.k ORDER BY a.k
+Q SELECT DISTINCT ON (upper(a.nope)) a.k FROM ga a JOIN gb b ON a.id = b.id GROUP BY a.k
+Q SELECT DISTINCT ON (a.id + 1) a.k FROM ga a JOIN gb b ON a.id = b.id GROUP BY a.k
+Q SELECT DISTINCT ON (count(*)) a.k FROM ga a JOIN gb b ON a.id = b.id GROUP BY a.k ORDER BY a.k
+Q SELECT DISTINCT ON (a.k) a.k, count(*) FROM ga a JOIN gb b ON a.id = b.id GROUP BY a.k ORDER BY a.k, count(*)
