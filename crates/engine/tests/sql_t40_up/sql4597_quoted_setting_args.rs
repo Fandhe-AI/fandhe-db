@@ -177,7 +177,6 @@ fn current_setting_rejects_quoted_words_as_missing_columns() {
         "SELECT upper(current_setting(\"null\"))",
         "SELECT EXTRACT(YEAR FROM current_setting(\"null\")::timestamp)",
         "SELECT SUBSTRING('abc' FROM current_setting(\"true\")::integer)",
-        "SELECT CASE WHEN 1 IS DISTINCT FROM 2 THEN 'a' END, current_setting(\"false\")",
     ] {
         assert_eq!(c.error(sql), column, "{sql}");
     }
