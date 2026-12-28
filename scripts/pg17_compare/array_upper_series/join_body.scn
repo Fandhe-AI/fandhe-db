@@ -1,0 +1,9 @@
+# Issue #4532: JOIN を本文に持つ派生表と、JOIN の WHERE の整数列の等値。
+Q CREATE TABLE jb4532 (id integer primary key, n integer, s text)
+Q INSERT INTO jb4532 (id, n, s) VALUES (1, 10, 'a'), (2, -20, 'b'), (3, NULL, 'c')
+Q SELECT * FROM jb4532 AS a LEFT JOIN (SELECT b.id AS bid FROM jb4532 AS b JOIN jb4532 AS c USING (id)) AS d ON true ORDER BY a.id, d.bid
+Q SELECT a.id, d.bid, d.bn FROM jb4532 AS a LEFT JOIN (SELECT b.id AS bid, b.n AS bn FROM jb4532 AS b JOIN jb4532 AS c USING (id) WHERE c.n = 10) AS d ON a.id = d.bid ORDER BY a.id
+Q SELECT a.id, d.bid FROM jb4532 AS a JOIN (SELECT b.id AS bid FROM jb4532 AS b JOIN jb4532 AS c USING (id) WHERE c.n = -20) AS d ON a.id = d.bid
+Q SELECT a.id FROM jb4532 AS a JOIN jb4532 AS b USING (id) WHERE a.n = 10
+Q SELECT a.id FROM jb4532 AS a JOIN jb4532 AS b USING (id) WHERE a.n = 10 AND b.s = 'a'
+Q SELECT a.id FROM jb4532 AS a LEFT JOIN jb4532 AS b ON a.id = b.id WHERE b.n = 99

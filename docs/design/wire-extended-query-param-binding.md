@@ -560,3 +560,12 @@ SET 右辺・WHERE の `<列|公開名.列> = $n`（`AND` 区切りの連言）�
 - 拒否（`42601`）: 外側の WHERE・投影・ON・LIMIT・`OR`・括弧・`::` 付き・`$n = <列>`・外側参照の列との比較・LATERAL を 2 つ持つ文・非 LATERAL の派生表・`EXPLAIN` 前置・本文の部分クエリ内側の `$n`
 - Describe 用の等価述語の序数フラグは LATERAL 文では渡さない（空＝すべての実リテラルを検証する）。TEXT 系に限るためダミー値の語彙照合の省略は要らず、本文の外の実リテラルへフラグが誤適用される経路を作らない
 - Bind は検証済みのリテラルへ置換して再解析するため、実行結果は簡易クエリと同一（`sql62_lateral_params.rs`・`rls10_lateral_paths.rs`・wire の `wire_lateral.rs` で固定）。設計は [lateral-derived-table.md](lateral-derived-table.md)
+
+## Issue #4532 追記: 派生表と実表を JOIN する文の `$n`（WIRE-12 のポインタ）
+
+- 受理位置: `SELECT` 先頭で、外側の FROM が派生表と実表の JOIN の文の、外側の `WHERE` の最上位の `AND` の要素
+  `<実表の列> = $n`。未修飾名も可（`sql::params::derived_join_param_layout` が受理位置の単一情報源）。
+- 型: 実表の列から引く。文字列系と整数の列に限り、ほかの型は固定の `42601`。列を 1 つに決められなければ `Text` として
+  束縛段に任せる。
+- 拒否: ほかの位置の `$n` は `42601`。`NULL` の束縛は、JOIN の `WHERE` に `= NULL` の葉が無いため固定の `0A000`。
+- Describe 用の等価述語の序数フラグは LATERAL 文と同じく渡さない（派生表の本文の実リテラルへ誤適用しない）。

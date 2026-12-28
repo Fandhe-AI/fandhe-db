@@ -549,6 +549,12 @@ pgjdbc の `TypeInfoCache`（REL42.7.8、`TypeInfoCache.java` の L253-266・L41
   行数上限は評価後の引数に `54000`。
 - **LATERAL**: `generate_series(整数, array_upper(<左側の配列列>, 整数) [, 整数])` だけを受理し、別名を必須にする。
   件数は確保の前に総和で判定する。
+- **JOIN を本文に持つ派生表**: 本文は列参照と `WHERE` だけ（`JOIN`・カンマ結合・入れ子の JOIN 本文・系列の派生表を
+  入力にする形を含む）。`*`・`DISTINCT`・集計・`GROUP BY`・`ORDER BY`・`LIMIT`・`OFFSET`・CTE の読み取り・照合順序つきの列・
+  `EXPLAIN` は固定の `0A000`。読み取り権限・RLS は各入力の表に通常どおり掛かり、評価は文全体の JOIN の予算を共有する。
+  - 形を狭める理由: 後処理を持たない形は JOIN の既存の予算と行数上限の内側で閉じる。
+- **JOIN の `WHERE` の整数の等値**: `SELECT` の JOIN の `WHERE` は、実表の整数列の `<列> = <整数>` を最上位の `AND` で受理する。
+  `OR` の下は `42601`、派生表・CTE の列との比較は `0A000`。
 - **PG17.11 との差**（`scripts/pg17_compare/array_upper_series/` で照合）:
 
 | 形 | PG17 | 本 DB |
@@ -564,14 +570,17 @@ pgjdbc の `TypeInfoCache`（REL42.7.8、`TypeInfoCache.java` の L253-266・L41
 | 派生表の中の `current_schemas` | 受理 | `0A000` |
 | LATERAL の系列の他の引数の形・別名なし | 受理 | `0A000` |
 | LATERAL 語の無い相関 `generate_series` | 受理 | `42601` |
-| JOIN を本文に持つ派生表 | 受理 | `42601` |
+| JOIN を本文に持つ派生表の、列参照と `WHERE` 以外の形（上の一覧） | 受理 | `0A000`（一部の形は既存の SQLSTATE） |
+| 派生表と実表を JOIN する文の `$n` への `NULL` の束縛 | 受理（該当行なし） | `0A000` |
+| 派生表と実表を JOIN する文の、外側の `WHERE` の `<実表の列> = $n` 以外の位置の `$n` | 受理 | `42601` |
 | 系列の派生表の `EXPLAIN` | 受理 | 単独は `42601`、JOIN の入力は `0A000` |
 | 系列の派生表を持つ `CREATE VIEW` | 受理 | `42601` |
 
 - **名前による拒否**: 系列の派生表の本文は、`current_schema`・`current_schemas` という識別子があれば呼び出しの形かを
   区別せず `0A000` にする。同じ名前の別名・列参照も拒否する（受け入れる限界）。
-- **残る形と受け皿**: pgjdbc の原文はカタログの表に加え、JOIN を本文に持つ派生表・派生表を含む文の `$n`・
-  派生表の中の `current_schemas` が未対応で通らない（#4532）。LATERAL 語の無い相関、系列の派生表の `EXPLAIN`・ビュー・入れ子・LATERAL からの
+- **残る形と受け皿**: pgjdbc の原文は、カタログの表（#3346）に加え、派生表の中の `current_schemas`（#4530）と
+  JOIN の選択リストの型の式が未対応で通らない。派生表を含む文の残りの `$n` の位置は #4532、本文のウィンドウ関数は #4533。
+  LATERAL 語の無い相関、系列の派生表の `EXPLAIN`・ビュー・入れ子・LATERAL からの
   参照は #3534。JOIN の入力で絞った形の拡張は #4532。
   Tx 内の DDL の後の単独の派生表は、最上位の `generate_series` と同じ拒否（#3533）。
 

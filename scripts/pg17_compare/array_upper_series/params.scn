@@ -1,0 +1,18 @@
+# Issue #4532: 派生表と実表を JOIN する文の外側の WHERE の $n。
+Q CREATE TABLE pa4532 (id integer primary key, n integer, s text)
+Q INSERT INTO pa4532 (id, n, s) VALUES (1, 10, 'a'), (2, -20, 'b')
+P p1 SELECT a.id, d.bid FROM pa4532 AS a LEFT JOIN (SELECT b.id AS bid FROM pa4532 AS b JOIN pa4532 AS c USING (id) WHERE c.n = 10) AS d ON a.id = d.bid WHERE s = $1
+D S p1
+B pp1 p1 a
+E pp1
+S
+P p2 SELECT a.id, d.bid FROM pa4532 AS a LEFT JOIN (SELECT b.id AS bid FROM pa4532 AS b JOIN pa4532 AS c USING (id)) AS d ON a.id = d.bid WHERE a.n = $1
+D S p2
+B pp2 p2 -20
+E pp2
+S
+B pp3 p2 ten
+S
+B pp4 p2 \N
+E pp4
+S

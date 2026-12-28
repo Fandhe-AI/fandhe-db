@@ -426,4 +426,6 @@ CTE 本文の集計・`GROUP BY`・`SELECT DISTINCT`・ウィンドウ関数を�
 - 単独の派生表の本文の射影・`WHERE`・`ORDER BY`・`LIMIT`・`WITH ORDINALITY`・集計は、最上位の FROM の関数呼び出しと
   同じ範囲。JOIN の入力は、必要量が行を作る前に決まる形（系列の列と定数配列の添字）だけを受理する
   （`system-catalog-tenant-boundary.md`「P9 の実装（#4532）」）。
-- 他の関数・JOIN を本文に持つ形の応答は変わらない。
+- 他の関数を本文に持つ形の応答は変わらない。
+- JOIN を本文に持つ派生表は、列参照と `WHERE` だけの形を `CteBody::Join` にして slot（`CteSlotSource::Join`）で
+  具体化する。JOIN の予算は文全体で 1 つを共有する（範囲は同じ節）。
