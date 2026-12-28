@@ -2325,12 +2325,6 @@ impl Accumulator {
         }
     }
 
-    /// `TextMin`/`TextMax` が現在保持している文字列のバイト数（未保持なら 0、
-    /// それ以外の集計種別は常に 0）。呼び出し元（`sql::group_by`）が `observe`
-    /// 前後でこの値を比較し、`GROUP BY` 全体での TEXT アキュムレータ累計バイト数を
-    /// 予算管理するために公開する（`GROUP BY` はグループ数に比例して
-    /// `TextMin`/`TextMax` インスタンスが増えるため、単一行集計の「項目ごとに高々 1 本」
-    /// という有界性だけでは不十分）。
     /// 確定時に、蓄えた要素を持ったまま追加で確保する量の見積り（`array_agg`・`string_agg`）。
     /// JSON 形の `array_agg` は文字の escape と中間の値で要素より大きくなる。
     pub(crate) fn finish_scratch_bytes(&self) -> usize {
@@ -2341,6 +2335,12 @@ impl Accumulator {
         }
     }
 
+    /// `TextMin`/`TextMax` が現在保持している文字列のバイト数（未保持なら 0、
+    /// それ以外の集計種別は常に 0）。呼び出し元（`sql::group_by`）が `observe`
+    /// 前後でこの値を比較し、`GROUP BY` 全体での TEXT アキュムレータ累計バイト数を
+    /// 予算管理するために公開する（`GROUP BY` はグループ数に比例して
+    /// `TextMin`/`TextMax` インスタンスが増えるため、単一行集計の「項目ごとに高々 1 本」
+    /// という有界性だけでは不十分）。
     pub(crate) fn text_len(&self) -> usize {
         match self {
             Accumulator::TextMin(m, _) | Accumulator::TextMax(m, _) => {
@@ -4788,7 +4788,6 @@ mod tests {
         );
     }
 
-    /// Issue #1488: `observe_distinct` は新規キーのときだけ予算へ計上する。
     #[test]
     fn boxed_states_fit_the_group_fixed_estimate() {
         for size in [
@@ -4804,6 +4803,7 @@ mod tests {
         }
     }
 
+    /// Issue #1488: `observe_distinct` は新規キーのときだけ予算へ計上する。
     #[test]
     fn observe_distinct_charges_only_new_keys() {
         let mut acc = Accumulator::CountDistinct(Box::default());

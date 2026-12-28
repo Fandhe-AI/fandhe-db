@@ -307,6 +307,7 @@ impl OffsetEvaluator {
         let scratch = &mut self.scratch;
         let result_ty = args.result_type.as_ref();
 
+        let _offset_limit = eval_limit(*state_bytes, state_cap);
         // オフセットは全行で評価する（PostgreSQL と同じ。エラーは即時）。
         let offset = match (&args.offset, &programs.offset) {
             (None, _) => Some(1),
@@ -329,6 +330,7 @@ impl OffsetEvaluator {
                     .value
                     .as_ref()
                     .ok_or_else(|| window_bug("value program missing at evaluation"))?;
+                let _value_limit = eval_limit(*state_bytes, state_cap);
                 let evaluated = program
                     .eval(id, embedding, scanned, scratch)
                     .and_then(|v| computed_value_to_cell(v, result_ty, state_bytes, state_cap));
@@ -336,6 +338,7 @@ impl OffsetEvaluator {
             }
         };
 
+        let _default_limit = eval_limit(*state_bytes, state_cap);
         // 既定値は現在行で評価し、パーティション外を指したときだけ使う。
         let default = if let Some((index, ty)) = &args.default_column {
             Some(Ok(scalar_cell(
@@ -924,6 +927,7 @@ fn execute_window_scan_with_caps(
             frames.get(item_index).and_then(|f| f.as_ref()),
             &mut state_bytes,
             state_cap,
+            false,
         )?);
     }
 
@@ -1347,10 +1351,24 @@ fn collect_window_row_values(
             )?;
             pkeys.push(value);
         }
+        let shared = crate::sql::expr_program::row_budget_active();
+        if shared {
+            // 件数表へ渡すキーは、行が持つキーと二重に保持するので、作る前に照らす。
+            check_room(*state_bytes, partition_key_len(&pkeys), state_cap)?;
+        }
         let partition_bytes = partition_key_bytes(&pkeys);
         let counts = partition_counts
             .get_mut(item_index)
             .ok_or_else(|| window_bug("partition count table missing for a window item"))?;
+        if shared && !counts.contains_key(&partition_bytes) {
+            // 件数表に残るキーと表の伸長を計上する（共有予算下だけ。既定の上限の判定は変えない）。
+            let bytes = partition_bytes.len().saturating_add(map_growth_bytes(
+                counts.len(),
+                counts.capacity(),
+                std::mem::size_of::<(Vec<u8>, usize)>(),
+            ));
+            *state_bytes = try_accumulate_state_budget(*state_bytes, bytes, state_cap)?;
+        }
         let is_new_partition = !counts.contains_key(&partition_bytes);
         if is_new_partition {
             check_new_partition_capacity(counts.len(), MAX_WINDOW_PARTITIONS)?;
@@ -1375,6 +1393,7 @@ fn collect_window_row_values(
         // FILTER は集計引数の評価より先に判定する（除外行の引数を評価しない。PostgreSQL と同じく
         // `sum(10 / k) FILTER (WHERE k <> 0)` が除外行で `22012` を返さない。Issue #1895）。
         // 可視性判定・文の WHERE を通過した行にだけ到達する（FILTER は母集合を広げない）。
+        let _filter_limit = eval_limit(*state_bytes, state_cap);
         let passes = match &item.filter {
             None => true,
             Some(filter) => {
@@ -1399,6 +1418,7 @@ fn collect_window_row_values(
             }
         };
 
+        let _arg_limit = eval_limit(*state_bytes, state_cap);
         let agg_value = match &item.input {
             None => WindowInputValue::None,
             Some(input) => {
@@ -1483,6 +1503,9 @@ pub(crate) struct CellWindowEvaluator<'a> {
     state_bytes: usize,
     /// 状態予算の上限（既定は [`MAX_WINDOW_STATE_BYTES`]。[`Self::limit_state`] が下げる）。
     state_cap: usize,
+    /// 文の共有バイト予算の内側で動かすか（[`Self::limit_state`]）。真のときだけ、状態の見積りに
+    /// 現れない確保（走査中の値・区画の表の伸長など）も確保の前に残量と照らす。
+    shared: bool,
     partition_counts: Vec<HashMap<Vec<u8>, usize>>,
     offset_eval: OffsetEvaluator,
     /// 実行開始時に解決した `ROWS`／`RANGE` フレーム（項目ごと。[`resolve_frames`]）。
@@ -1589,6 +1612,7 @@ impl<'a> CellWindowEvaluator<'a> {
             rows: Vec::new(),
             state_bytes: 0,
             state_cap: MAX_WINDOW_STATE_BYTES,
+            shared: false,
             partition_counts: vec![HashMap::new(); items.len()],
             offset_eval: OffsetEvaluator::new(items),
             frames,
@@ -1598,6 +1622,7 @@ impl<'a> CellWindowEvaluator<'a> {
     /// 状態予算の上限を `max` まで下げる（文の共有バイト予算の残量。超過は `54000`）。
     pub(crate) fn limit_state(&mut self, max: usize) {
         self.state_cap = self.state_cap.min(max);
+        self.shared = true;
     }
 
     /// 保持中の状態の見積りバイト数。
@@ -1610,11 +1635,39 @@ impl<'a> CellWindowEvaluator<'a> {
         &mut self,
         scanned: &[Option<row_codec::ScalarRef<'_>>],
     ) -> Result<(), SqlSurfaceError> {
-        self.state_bytes = try_accumulate_state_budget(
-            self.state_bytes,
-            std::mem::size_of::<MaterializedRow>(),
-            self.state_cap,
-        )?;
+        if !self.shared {
+            self.state_bytes = try_accumulate_state_budget(
+                self.state_bytes,
+                std::mem::size_of::<MaterializedRow>(),
+                self.state_cap,
+            )?;
+        } else if self.rows.len() == self.rows.capacity() {
+            // 空き容量も保持量なので、行ごとではなく容量ぶんを伸長の前に計上する。
+            let grown = self.rows.capacity().saturating_mul(2).max(4);
+            let added = grown.saturating_sub(self.rows.len());
+            self.state_bytes = try_accumulate_state_budget(
+                self.state_bytes,
+                added.saturating_mul(std::mem::size_of::<MaterializedRow>()),
+                self.state_cap,
+            )?;
+            self.rows.try_reserve_exact(added).map_err(|_| {
+                SqlSurfaceError::payload_too_large("window state exceeds available memory")
+            })?;
+        }
+        // 共有予算下では、行ごとの固定領域と母集合の伸長を確保の前に照らし、行の中の複製と
+        // 式の評価は行の台帳の下で行う。
+        let _row = if self.shared {
+            check_room(
+                self.state_bytes,
+                window_row_fixed_bytes(self.items),
+                self.state_cap,
+            )?;
+            Some(crate::sql::expr_program::RowAllocBudget::enter(
+                self.state_cap.saturating_sub(self.state_bytes),
+            ))
+        } else {
+            None
+        };
         let WindowRowValues {
             partition_keys,
             order_keys,
@@ -1658,6 +1711,7 @@ impl<'a> CellWindowEvaluator<'a> {
                 self.frames.get(item_index).and_then(|f| f.as_ref()),
                 &mut self.state_bytes,
                 self.state_cap,
+                self.shared,
             )?);
         }
         Ok(out)
@@ -2161,12 +2215,84 @@ fn window_cell_state_bytes(cell: &Cell) -> usize {
     }
 }
 
+/// 状態予算の残量に `extra` が収まるかだけを照らす（計上しない）。
+fn check_room(state_bytes: usize, extra: usize, state_cap: usize) -> Result<(), SqlSurfaceError> {
+    try_accumulate_state_budget(state_bytes, extra, state_cap).map(|_| ())
+}
+
+/// 共有予算下の取り込み中の式評価を、その時点の残量で抑えるガード。
+fn eval_limit(
+    state_bytes: usize,
+    state_cap: usize,
+) -> Option<crate::sql::expr_program::LiveByteLimit> {
+    crate::sql::expr_program::row_budget_active().then(|| {
+        crate::sql::expr_program::LiveByteLimit::enter(Some(state_cap.saturating_sub(state_bytes)))
+    })
+}
+
+/// 取り込み 1 行が、値の中身とは別に確保する固定領域の見積り。
+fn window_row_fixed_bytes(items: &[BoundWindowItem]) -> usize {
+    items.iter().fold(0usize, |total, item| {
+        let keys = item.partition_by.len().saturating_add(item.order_by.len());
+        total
+            .saturating_add(keys.saturating_mul(std::mem::size_of::<Option<WindowKeyValue>>()))
+            .saturating_add(2 * std::mem::size_of::<Vec<Option<WindowKeyValue>>>())
+            .saturating_add(std::mem::size_of::<WindowInputValue>())
+            .saturating_add(std::mem::size_of::<Option<OffsetRowValues>>())
+            .saturating_add(std::mem::size_of::<bool>())
+    })
+}
+
+/// 要素 `slot` バイトの `Vec` へ 1 件足すときに確保する量（伸長しなければ 0）。
+fn vec_growth_bytes(len: usize, cap: usize, slot: usize) -> usize {
+    if len < cap {
+        0
+    } else {
+        cap.saturating_mul(2).max(4).saturating_mul(slot)
+    }
+}
+
+/// 要素 `slot` バイトの `HashMap` へ新しいキーを足すときに確保する量（伸長しなければ 0）。
+fn map_growth_bytes(len: usize, cap: usize, slot: usize) -> usize {
+    if len < cap {
+        0
+    } else {
+        let buckets = cap.saturating_add(1).saturating_mul(16) / 7;
+        buckets.max(8).saturating_mul(slot.saturating_add(1))
+    }
+}
+
+/// [`partition_key_bytes`] が作るバイト列の長さ（値を複製せずに求める。実際の長さと一致する）。
+fn partition_key_len(keys: &[Option<WindowKeyValue>]) -> usize {
+    keys.iter().fold(0usize, |total, key| {
+        let len = match key {
+            None => 1,
+            Some(WindowKeyValue::Text(s)) => s.len().saturating_add(9),
+            Some(WindowKeyValue::Boolean(_)) => 2,
+            Some(
+                WindowKeyValue::Integer(_) | WindowKeyValue::Real(_) | WindowKeyValue::Date(_),
+            ) => 5,
+            Some(
+                WindowKeyValue::Id(_)
+                | WindowKeyValue::BigInt(_)
+                | WindowKeyValue::Double(_)
+                | WindowKeyValue::Timestamp(_)
+                | WindowKeyValue::Time(_)
+                | WindowKeyValue::TimestampTz(_),
+            ) => 9,
+            Some(WindowKeyValue::Uuid(_)) => 17,
+            Some(WindowKeyValue::Numeric(_)) => 18,
+        };
+        total.saturating_add(len)
+    })
+}
+
 /// パーティションキー（複数列）の同値判定用の正準バイト列を作る。NULL 同士は
 /// 常に同じタグ（`0`）にエンコードされるため、`GROUP BY` と同じ「NULL 同士は
 /// 同値」の規則を自然に満たす。ハッシュ照合専用の識別子であり、順序は保証しない
 /// （順序が必要な箇所は [`cmp_window_key`] を使う）。
 fn partition_key_bytes(keys: &[Option<WindowKeyValue>]) -> Vec<u8> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(partition_key_len(keys));
     for key in keys {
         match key {
             None => out.push(0u8),
@@ -2175,6 +2301,7 @@ fn partition_key_bytes(keys: &[Option<WindowKeyValue>]) -> Vec<u8> {
                 out.extend_from_slice(&v.to_be_bytes());
             }
             Some(WindowKeyValue::Text(s)) => {
+                crate::sql::expr_program::note_value_copy(s.len());
                 out.push(2);
                 out.extend_from_slice(&(s.len() as u64).to_be_bytes());
                 out.extend_from_slice(s.as_bytes());
@@ -2226,6 +2353,7 @@ fn partition_key_bytes(keys: &[Option<WindowKeyValue>]) -> Vec<u8> {
             }
         }
     }
+    debug_assert_eq!(out.len(), partition_key_len(keys));
     out
 }
 
@@ -2288,10 +2416,15 @@ fn evaluate_window_item(
     frame: Option<&ResolvedFrame>,
     state_bytes: &mut usize,
     state_cap: usize,
+    shared: bool,
 ) -> Result<Vec<Cell>, SqlSurfaceError> {
     let mut partitions: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
     for (row_idx, row) in materialized.iter().enumerate() {
-        let bytes = partition_key_bytes(&row.partition_keys[item_index]);
+        let keys = &row.partition_keys[item_index];
+        // 下の計上と同じ量を、作る前に照らす。
+        let slot = partition_key_len(keys).saturating_add(std::mem::size_of::<usize>());
+        try_accumulate_state_budget(*state_bytes, slot, state_cap)?;
+        let bytes = partition_key_bytes(keys);
         // `partitions` の `Vec<u8>` キー・`Vec<usize>` 値本体（行ごとに 1
         // `usize` を追加）の確保も他の materialize 段の確保と同じ予算で
         // 有界にする（キー本体は同一パーティションの 2 行目
@@ -2301,6 +2434,18 @@ fn evaluate_window_item(
             bytes.len().saturating_add(std::mem::size_of::<usize>()),
             state_cap,
         )?;
+        if shared {
+            let growth = match partitions.get(&bytes) {
+                Some(v) => vec_growth_bytes(v.len(), v.capacity(), std::mem::size_of::<usize>()),
+                None => map_growth_bytes(
+                    partitions.len(),
+                    partitions.capacity(),
+                    std::mem::size_of::<(Vec<u8>, Vec<usize>)>(),
+                )
+                .saturating_add(4 * std::mem::size_of::<usize>()),
+            };
+            *state_bytes = try_accumulate_state_budget(*state_bytes, growth, state_cap)?;
+        }
         partitions.entry(bytes).or_default().push(row_idx);
     }
 
@@ -2314,8 +2459,20 @@ fn evaluate_window_item(
     )?;
     let mut result: Vec<Option<Cell>> = vec![None; materialized.len()];
     for indices in partitions.into_values() {
-        let part = SortedPartition::new(item, item_index, materialized, indices);
+        if shared {
+            // 安定ソートの作業領域。
+            let scratch = indices.len().saturating_mul(std::mem::size_of::<usize>());
+            check_room(*state_bytes, scratch, state_cap)?;
+        }
+        let mut part = SortedPartition::new(item, item_index, materialized, indices);
+        part.shared = shared;
         evaluate_partition(&part, frame, &mut result, state_bytes, state_cap)?;
+    }
+    if shared {
+        let cells = materialized
+            .len()
+            .saturating_mul(std::mem::size_of::<Cell>());
+        check_room(*state_bytes, cells, state_cap)?;
     }
     result
         .into_iter()
@@ -2736,7 +2893,8 @@ fn evaluate_partition(
         if let (Some(acc_mut), Some(input)) = (acc.as_mut(), &item.input) {
             for pos in idx..peer_end {
                 let row = part.row(pos)?;
-                observe_window_row_at(acc_mut, input, row, item_index, &mut scratch)?;
+                let room = part.observe_room(*state_bytes, state_cap, 0);
+                observe_window_row_at(acc_mut, input, row, item_index, &mut scratch, room)?;
             }
         }
 
@@ -2765,7 +2923,7 @@ fn evaluate_partition(
             | WindowFunc::Min
             | WindowFunc::Max => {
                 let held = acc.as_ref().map_or(0, Accumulator::text_len);
-                try_accumulate_state_budget(*state_bytes, held, state_cap)?;
+                check_room(*state_bytes, part.copy_bytes(held, 1), state_cap)?;
                 let acc_ref = acc.clone().ok_or_else(|| {
                     window_bug("aggregate window function is missing its accumulator")
                 })?;
@@ -2802,7 +2960,14 @@ fn evaluate_partition(
                     })?;
                     // 行ごとの複製の前に、下の計上と同じ量が残るかを照らす。
                     let bytes = window_cell_state_bytes(cell);
-                    try_accumulate_state_budget(*state_bytes, bytes, state_cap)?;
+                    if part.shared {
+                        // 走査中の状態と peer グループの値を持ったまま、行の値を複製する。
+                        let held = acc.as_ref().map_or(0, Accumulator::text_len);
+                        let held = held.saturating_add(bytes);
+                        check_room(*state_bytes, held.saturating_add(bytes), state_cap)?;
+                    } else {
+                        check_room(*state_bytes, bytes, state_cap)?;
+                    }
                     cell.clone()
                 }
             };
@@ -2869,10 +3034,11 @@ fn evaluate_rows_frame_partition(
 
     let observe_at = |acc: &mut Accumulator,
                       pos: usize,
-                      scratch: &mut Vec<StackValue>|
+                      scratch: &mut Vec<StackValue>,
+                      room: Option<usize>|
      -> Result<(), SqlSurfaceError> {
         let row = part.row(pos)?;
-        observe_window_row_at(acc, input, row, item_index, scratch)
+        observe_window_row_at(acc, input, row, item_index, scratch, room)
     };
 
     let cumulative = frame.start == ResolvedBound::UnboundedPreceding
@@ -2887,10 +3053,15 @@ fn evaluate_rows_frame_partition(
             let (start, end) = rows_frame_bounds(pos, len, frame);
             let cell = if cumulative {
                 while observed < end {
-                    observe_at(&mut running, observed, &mut scratch)?;
+                    let room = part.observe_room(*state_bytes, state_cap, 0);
+                    observe_at(&mut running, observed, &mut scratch, room)?;
                     observed += 1;
                 }
-                try_accumulate_state_budget(*state_bytes, running.text_len(), state_cap)?;
+                check_room(
+                    *state_bytes,
+                    part.copy_bytes(running.text_len(), 1),
+                    state_cap,
+                )?;
                 running.clone().finish()?
             } else {
                 let mut acc = Accumulator::new(agg_func, input)?;
@@ -2903,7 +3074,8 @@ fn evaluate_rows_frame_partition(
                     };
                     if !excluded {
                         crate::interrupt::check()?;
-                        observe_at(&mut acc, q, &mut scratch)?;
+                        let room = part.observe_room(*state_bytes, state_cap, running.text_len());
+                        observe_at(&mut acc, q, &mut scratch, room)?;
                     }
                 }
                 acc.finish()?
@@ -3039,10 +3211,11 @@ fn evaluate_groups_frame_partition(
 
     let observe_at = |acc: &mut Accumulator,
                       pos: usize,
-                      scratch: &mut Vec<StackValue>|
+                      scratch: &mut Vec<StackValue>,
+                      room: Option<usize>|
      -> Result<(), SqlSurfaceError> {
         let row = part.row(pos)?;
-        observe_window_row_at(acc, input, row, item_index, scratch)
+        observe_window_row_at(acc, input, row, item_index, scratch, room)
     };
 
     let cumulative = frame.start == ResolvedBound::UnboundedPreceding
@@ -3060,10 +3233,15 @@ fn evaluate_groups_frame_partition(
             crate::interrupt::check()?;
             let cell = if cumulative && end >= observed {
                 while observed < end {
-                    observe_at(&mut running, observed, &mut scratch)?;
+                    let room = part.observe_room(*state_bytes, state_cap, 0);
+                    observe_at(&mut running, observed, &mut scratch, room)?;
                     observed += 1;
                 }
-                try_accumulate_state_budget(*state_bytes, running.text_len(), state_cap)?;
+                check_room(
+                    *state_bytes,
+                    part.copy_bytes(running.text_len(), 1),
+                    state_cap,
+                )?;
                 running.clone().finish()?
             } else {
                 let mut acc = Accumulator::new(agg_func, input)?;
@@ -3076,7 +3254,8 @@ fn evaluate_groups_frame_partition(
                     };
                     if !excluded {
                         crate::interrupt::check()?;
-                        observe_at(&mut acc, q, &mut scratch)?;
+                        let room = part.observe_room(*state_bytes, state_cap, running.text_len());
+                        observe_at(&mut acc, q, &mut scratch, room)?;
                     }
                 }
                 acc.finish()?
@@ -3127,10 +3306,11 @@ fn evaluate_range_frame_partition(
 
     let observe_at = |acc: &mut Accumulator,
                       pos: usize,
-                      scratch: &mut Vec<StackValue>|
+                      scratch: &mut Vec<StackValue>,
+                      room: Option<usize>|
      -> Result<(), SqlSurfaceError> {
         let row = part.row(pos)?;
-        observe_window_row_at(acc, input, row, item_index, scratch)
+        observe_window_row_at(acc, input, row, item_index, scratch, room)
     };
 
     let cumulative = matches!(frame.start, ResolvedRangeBound::UnboundedPreceding)
@@ -3145,10 +3325,15 @@ fn evaluate_range_frame_partition(
             let (start, end) = range_frame_bounds(part, non_null, pos, (g_start, g_end), frame)?;
             let cell = if cumulative && end >= observed {
                 while observed < end {
-                    observe_at(&mut running, observed, &mut scratch)?;
+                    let room = part.observe_room(*state_bytes, state_cap, 0);
+                    observe_at(&mut running, observed, &mut scratch, room)?;
                     observed += 1;
                 }
-                try_accumulate_state_budget(*state_bytes, running.text_len(), state_cap)?;
+                check_room(
+                    *state_bytes,
+                    part.copy_bytes(running.text_len(), 1),
+                    state_cap,
+                )?;
                 running.clone().finish()?
             } else {
                 let mut acc = Accumulator::new(agg_func, input)?;
@@ -3161,7 +3346,8 @@ fn evaluate_range_frame_partition(
                     };
                     if !excluded {
                         crate::interrupt::check()?;
-                        observe_at(&mut acc, q, &mut scratch)?;
+                        let room = part.observe_room(*state_bytes, state_cap, running.text_len());
+                        observe_at(&mut acc, q, &mut scratch, room)?;
                     }
                 }
                 acc.finish()?
@@ -3570,6 +3756,8 @@ struct SortedPartition<'a> {
     materialized: &'a [MaterializedRow],
     /// 並べ替え済み（位置 → `materialized` の添字）。
     indices: Vec<usize>,
+    /// 共有バイト予算の内側で評価するか（[`CellWindowEvaluator::limit_state`]）。
+    shared: bool,
 }
 
 impl<'a> SortedPartition<'a> {
@@ -3589,7 +3777,20 @@ impl<'a> SortedPartition<'a> {
             item_index,
             materialized,
             indices,
+            shared: false,
         }
+    }
+
+    /// 走査中の観測で確保できる残量（共有予算下だけ `Some`）。`held` は観測先とは別に保持中の量。
+    fn observe_room(&self, state_bytes: usize, state_cap: usize, held: usize) -> Option<usize> {
+        self.shared
+            .then(|| state_cap.saturating_sub(state_bytes.saturating_add(held)))
+    }
+
+    /// `len` バイトの保持中の値を `copies` 回複製する前に照らす量。共有予算下では原本も数える。
+    fn copy_bytes(&self, len: usize, copies: usize) -> usize {
+        let held = if self.shared { len } else { 0 };
+        len.saturating_mul(copies).saturating_add(held)
     }
 
     fn len(&self) -> usize {
@@ -3745,12 +3946,16 @@ fn window_func_to_aggregate_func(
 fn build_scanned(
     index: usize,
     value: Option<row_codec::ScalarRef<'_>>,
-) -> Vec<Option<row_codec::ScalarRef<'_>>> {
-    let mut out = vec![None; index + 1];
+) -> Result<Vec<Option<row_codec::ScalarRef<'_>>>, SqlSurfaceError> {
+    let slots = index.saturating_add(1);
+    crate::sql::expr_program::reserve_row_alloc(
+        slots.saturating_mul(std::mem::size_of::<Option<row_codec::ScalarRef<'_>>>()),
+    )?;
+    let mut out = vec![None; slots];
     if let Some(slot) = out.get_mut(index) {
         *slot = value;
     }
-    out
+    Ok(out)
 }
 
 /// `row` の `item_index` 番目の項目について、FILTER を通過した場合だけ累積器へ観測させる
@@ -3763,6 +3968,7 @@ fn observe_window_row_at(
     row: &MaterializedRow,
     item_index: usize,
     scratch: &mut Vec<StackValue>,
+    room: Option<usize>,
 ) -> Result<(), SqlSurfaceError> {
     let pass = row
         .filter_pass
@@ -3776,6 +3982,10 @@ fn observe_window_row_at(
         .agg_values
         .get(item_index)
         .ok_or_else(|| window_bug("aggregate window values missing for a row"))?;
+    // 共有予算下では、観測の中の複製（`MIN`／`MAX` の置き換えは旧値を持ったまま）を先に照らす。
+    let _row = room.map(|room| {
+        crate::sql::expr_program::RowAllocBudget::enter(room.saturating_sub(acc.text_len()))
+    });
     observe_window_row(acc, input, row.id, agg_value, scratch)
 }
 
@@ -3806,46 +4016,46 @@ fn observe_window_row(
             acc.observe(input, id, &vector, &[], scratch)
         }
         (AggregateInput::TextColumn(index), WindowInputValue::Text(v)) => {
-            let scanned = build_scanned(*index, v.as_deref().map(row_codec::ScalarRef::Text));
+            let scanned = build_scanned(*index, v.as_deref().map(row_codec::ScalarRef::Text))?;
             acc.observe(input, id, &no_vector, &scanned, scratch)
         }
         (
             AggregateInput::IntegerColumn(index) | AggregateInput::SmallIntColumn(index),
             WindowInputValue::Integer(v),
         ) => {
-            let scanned = build_scanned(*index, v.map(row_codec::ScalarRef::Integer));
+            let scanned = build_scanned(*index, v.map(row_codec::ScalarRef::Integer))?;
             acc.observe(input, id, &no_vector, &scanned, scratch)
         }
         (AggregateInput::BigIntColumn(index), WindowInputValue::BigInt(v)) => {
-            let scanned = build_scanned(*index, v.map(row_codec::ScalarRef::BigInt));
+            let scanned = build_scanned(*index, v.map(row_codec::ScalarRef::BigInt))?;
             acc.observe(input, id, &no_vector, &scanned, scratch)
         }
         (AggregateInput::RealColumn(index), WindowInputValue::Real(v)) => {
-            let scanned = build_scanned(*index, v.map(row_codec::ScalarRef::Real));
+            let scanned = build_scanned(*index, v.map(row_codec::ScalarRef::Real))?;
             acc.observe(input, id, &no_vector, &scanned, scratch)
         }
         (AggregateInput::DoubleColumn(index), WindowInputValue::Double(v)) => {
-            let scanned = build_scanned(*index, v.map(row_codec::ScalarRef::Double));
+            let scanned = build_scanned(*index, v.map(row_codec::ScalarRef::Double))?;
             acc.observe(input, id, &no_vector, &scanned, scratch)
         }
         (AggregateInput::DateColumn(index), WindowInputValue::Date(v)) => {
-            let scanned = build_scanned(*index, v.map(row_codec::ScalarRef::Date));
+            let scanned = build_scanned(*index, v.map(row_codec::ScalarRef::Date))?;
             acc.observe(input, id, &no_vector, &scanned, scratch)
         }
         (AggregateInput::TimestampColumn(index), WindowInputValue::Timestamp(v)) => {
-            let scanned = build_scanned(*index, v.map(row_codec::ScalarRef::Timestamp));
+            let scanned = build_scanned(*index, v.map(row_codec::ScalarRef::Timestamp))?;
             acc.observe(input, id, &no_vector, &scanned, scratch)
         }
         (AggregateInput::TimestampTzColumn(index), WindowInputValue::TimestampTz(v)) => {
-            let scanned = build_scanned(*index, v.map(row_codec::ScalarRef::TimestampTz));
+            let scanned = build_scanned(*index, v.map(row_codec::ScalarRef::TimestampTz))?;
             acc.observe(input, id, &no_vector, &scanned, scratch)
         }
         (AggregateInput::TimeColumn(index), WindowInputValue::Time(v)) => {
-            let scanned = build_scanned(*index, v.map(row_codec::ScalarRef::Time));
+            let scanned = build_scanned(*index, v.map(row_codec::ScalarRef::Time))?;
             acc.observe(input, id, &no_vector, &scanned, scratch)
         }
         (AggregateInput::NumericColumn { index, .. }, WindowInputValue::Numeric(v)) => {
-            let scanned = build_scanned(*index, v.map(row_codec::ScalarRef::Numeric));
+            let scanned = build_scanned(*index, v.map(row_codec::ScalarRef::Numeric))?;
             acc.observe(input, id, &no_vector, &scanned, scratch)
         }
         (
@@ -3867,7 +4077,7 @@ fn observe_window_row(
                 } else {
                     None
                 },
-            );
+            )?;
             acc.observe(input, id, &no_vector, &scanned, scratch)
         }
         (
@@ -4178,6 +4388,33 @@ mod budget_regression_tests {
     }
 
     /// `LAG`／`LEAD` の結果型は値（既定値があれば統一後）の型（SQL-64 (1)・Issue #1880）。
+    /// 確保前の検査に使う長さが、実際に作る区画キーの長さと全型で一致する。
+    #[test]
+    fn partition_key_len_matches_the_built_key() {
+        let keys = [
+            None,
+            Some(WindowKeyValue::Id(1)),
+            Some(WindowKeyValue::Text("abc".to_string())),
+            Some(WindowKeyValue::Integer(1)),
+            Some(WindowKeyValue::BigInt(1)),
+            Some(WindowKeyValue::Real(1.0)),
+            Some(WindowKeyValue::Double(1.0)),
+            Some(WindowKeyValue::Boolean(true)),
+            Some(WindowKeyValue::Date(1)),
+            Some(WindowKeyValue::Timestamp(1)),
+            Some(WindowKeyValue::Time(1)),
+            Some(WindowKeyValue::TimestampTz(1)),
+            Some(WindowKeyValue::Numeric(
+                crate::numeric::Decimal::from_parts(1, 0).expect("numeric"),
+            )),
+            Some(WindowKeyValue::Uuid(crate::uuid::Uuid::from_bytes([1; 16]))),
+        ];
+        for key in keys {
+            let one = [key];
+            assert_eq!(partition_key_bytes(&one).len(), partition_key_len(&one));
+        }
+    }
+
     #[test]
     fn window_result_type_for_lag_lead_follows_value_type() {
         use crate::sql::parser::{BoundWindowOffsetArgs, BoundWindowValue};

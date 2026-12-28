@@ -123,6 +123,7 @@ fn try_alloc_text_for_budget(
         .map_err(|e| SqlSurfaceError::Internal {
             detail: format!("failed to reserve scalar text field: {e}"),
         })?;
+    crate::sql::expr_program::note_value_copy(text.len());
     owned.push_str(text);
     Ok(owned)
 }

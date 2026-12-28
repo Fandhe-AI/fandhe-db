@@ -2289,6 +2289,123 @@ mod tests {
         v
     }
 
+    /// `func(a) OVER (PARTITION BY <partition_by> <frame>)`。
+    fn window_on_a(
+        func: crate::sql::allowlist::WindowFunc,
+        partition_by: Vec<String>,
+        frame: Option<crate::sql::allowlist::WindowFrame>,
+    ) -> ValidatedBufferedView {
+        let mut v = view(
+            Projection::Columns(vec!["count".to_string()]),
+            vec![],
+            vec![],
+            10,
+            0,
+        );
+        if let BufferedOuter::Rows(rows) = &mut v.outer {
+            rows.window_items = vec![crate::sql::allowlist::WindowSelectItem {
+                position: 1,
+                func,
+                arg: Some(AggregateArg::Expr(Expr::Ident("a".to_string()))),
+                offset_args: None,
+                partition_by,
+                order_by: Vec::new(),
+                frame,
+                filter: Vec::new(),
+                alias: None,
+            }];
+        }
+        v
+    }
+
+    /// `ROWS BETWEEN <start> AND CURRENT ROW`。
+    fn rows_frame(
+        start: crate::sql::allowlist::WindowFrameBound,
+    ) -> Option<crate::sql::allowlist::WindowFrame> {
+        Some(crate::sql::allowlist::WindowFrame {
+            mode: crate::sql::allowlist::WindowFrameMode::Rows,
+            start,
+            end: crate::sql::allowlist::WindowFrameBound::CurrentRow,
+            exclusion: crate::sql::allowlist::WindowFrameExclusion::NoOthers,
+        })
+    }
+
+    /// `lag(a) OVER ()`。
+    fn lag_on_a() -> ValidatedBufferedView {
+        let mut v = window_on_a(crate::sql::allowlist::WindowFunc::Lag, vec![], None);
+        if let BufferedOuter::Rows(rows) = &mut v.outer {
+            for item in &mut rows.window_items {
+                item.arg = None;
+                item.offset_args = Some(crate::sql::allowlist::WindowOffsetArgs {
+                    value: Expr::Ident("a".to_string()),
+                    offset: None,
+                    default: None,
+                });
+            }
+        }
+        v
+    }
+
+    /// 収まる最小の上限が `min` の近く（下へ 2 万・上へ 1 万以内）にある。計上が欠けても、
+    /// 数えすぎても失敗する。
+    fn assert_min_fit(v: &ValidatedBufferedView, min: usize) {
+        let err = run_within(v, min - 20_000).expect_err("below the minimum");
+        assert_eq!(err.wire_code(), "54000");
+        run_within(v, min + 10_000).expect("fits the budget");
+    }
+
+    // 母集合への取り込みで各行の `a`（計 20 万バイト）を複製したあと、走査中の極値が複製する。
+    #[test]
+    fn shared_budget_rejects_window_extremum_copies_before_making_them() {
+        use crate::sql::allowlist::{WindowFrameBound, WindowFunc};
+        for func in [WindowFunc::Min, WindowFunc::Max] {
+            // 最初の値の複製。
+            assert_copy_boundary(&window_on_a(func, vec![], None), 250_000, 200_000, 620_000);
+        }
+        // 置き換えは旧値を持ったまま新値を複製する（2 行目の `max`）。
+        let v = window_on_a(WindowFunc::Max, vec![], None);
+        assert_copy_boundary(&v, 350_000, 300_000, 620_000);
+        // 走査中の値・グループの値・計上済みのセルを持ったまま、行の値を複製する。
+        assert_min_fit(&v, 600_000);
+        // 累積フレームと、移動するフレーム（行ごとに走査し直す）。
+        for start in [
+            WindowFrameBound::UnboundedPreceding,
+            WindowFrameBound::Preceding(Expr::Number("1".to_string())),
+        ] {
+            let v = window_on_a(WindowFunc::Max, vec![], rows_frame(start));
+            assert_copy_boundary(&v, 250_000, 200_000, 520_000);
+            assert_min_fit(&v, 500_000);
+        }
+        // 置き換えが無くても、走査中の値を持ったまま結果の値を複製する。
+        let cumulative = rows_frame(WindowFrameBound::UnboundedPreceding);
+        let v = window_on_a(WindowFunc::Min, vec![], cumulative);
+        assert_min_fit(&v, 500_000);
+    }
+
+    #[test]
+    fn shared_budget_rejects_window_partition_keys_before_copying() {
+        let v = window_on_a(
+            crate::sql::allowlist::WindowFunc::Count,
+            vec!["a".to_string()],
+            None,
+        );
+        // 行が持つ区画キーは収まり、件数表へ入れる 2 本目が超える。
+        assert_copy_boundary(&v, 150_000, 100_000, 820_000);
+        // 確定段で作る区画キーも、作る前に照らす。
+        assert_copy_boundary(&v, 750_000, 700_000, 820_000);
+        // 件数表に残るキーは計上し続ける。
+        assert_min_fit(&v, 800_000);
+    }
+
+    #[test]
+    fn shared_budget_rejects_window_offset_values_before_copying() {
+        let v = lag_on_a();
+        assert_copy_boundary(&v, 150_000, 100_000, 320_000);
+        // 取り込んだ値を持ったまま、結果の複製を照らす。
+        assert_copy_boundary(&v, 250_000, 200_000, 320_000);
+        assert_min_fit(&v, 300_000);
+    }
+
     #[test]
     fn shared_budget_rejects_count_distinct_keys_before_copying() {
         let v = agg_view(vec![item_on_a(AggregateFunc::Count, true)], vec![]);
