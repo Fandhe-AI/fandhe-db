@@ -678,25 +678,39 @@ fn privileges_are_checked_before_consuming() {
 
 #[test]
 fn describe_matches_execute_and_consumes_nothing() {
-    let (core, _g, mut s) = setup("sql4587i_describe");
-    for sql in [
-        BASIC.to_string(),
-        format!("{BASIC} RETURNING n, a"),
-        "INSERT INTO u (n) SELECT nextval('sq') RETURNING n".to_string(),
-    ] {
+    for (i, (sql, after)) in [
+        (BASIC.to_string(), 4),
+        (format!("{BASIC} RETURNING n, a"), 4),
+        (
+            "INSERT INTO u (n) SELECT nextval('sq') RETURNING n".to_string(),
+            2,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // Describe だけの後の値と、Describe に続けて実行した後の値を別々の DB で固定する。
+        let (core, _g, mut s) = setup(&format!("sql4587i_describe_only_{i}"));
+        let prepared = core
+            .parse_sql_prepared(&sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        core.describe_prepared_in_session(&s, &prepared)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        assert_eq!(next(&core, &mut s, "sq"), 1, "{sql}");
+
+        let (core, _g, mut s) = setup(&format!("sql4587i_describe_exec_{i}"));
         let prepared = core
             .parse_sql_prepared(&sql)
             .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
         let described = core
             .describe_prepared_in_session(&s, &prepared)
             .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
-        let before = next(&core, &mut s, "sq");
         match auto(&core, &mut s, &sql).unwrap_or_else(|e| panic!("{sql}: {e:?}")) {
             SqlOutcome::Returning(o) => assert_eq!(described, Some(o.result.columns), "{sql}"),
             SqlOutcome::Insert(_) => assert_eq!(described, None, "{sql}"),
             other => panic!("unexpected: {other:?}"),
         }
-        assert!(next(&core, &mut s, "sq") > before + 1, "{sql}");
+        assert_eq!(next(&core, &mut s, "sq"), after, "{sql}");
     }
 }
 
