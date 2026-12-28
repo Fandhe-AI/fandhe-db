@@ -941,6 +941,19 @@ impl<'a> Walker<'a> {
             }
             return;
         }
+        // `DEFAULT` の式の後に続く列制約。名前が続く形だけを制約とみなす（式の中の同名の列と区別する）。
+        let starts_constraint = f.state == State::DdlExpr
+            && matches!(f.kind, Kind::Table | Kind::Alter)
+            && self.w.any(i, &["REFERENCES", "CONSTRAINT"])
+            && (self.w.is_name_token(i.saturating_add(1))
+                || matches!(
+                    self.w.get(i.saturating_add(1)),
+                    Some(Token::QualifiedIdent { .. })
+                ));
+        if starts_constraint {
+            self.set_state(State::Names);
+            return;
+        }
         let state = if self.w.is(i, "DEFAULT")
             || (f.kind == Kind::Alter
                 && depth_zero
@@ -1145,6 +1158,23 @@ mod tests {
             ),
             (
                 "CREATE TABLE t (a TEXT GENERATED ALWAYS AS (upper(user)) STORED)",
+                "V",
+            ),
+            (
+                "CREATE TABLE t (a TEXT DEFAULT user REFERENCES user (user) CHECK (user <> 'a'), user TEXT)",
+                "VNNVN",
+            ),
+            (
+                "CREATE TABLE t (a TEXT DEFAULT 'x' CONSTRAINT user REFERENCES s.u (user), \
+                 b TEXT DEFAULT (user))",
+                "NNV",
+            ),
+            (
+                "ALTER TABLE t ADD COLUMN a TEXT DEFAULT 'x' REFERENCES u (user)",
+                "N",
+            ),
+            (
+                "ALTER TABLE t ALTER COLUMN a TYPE TEXT USING references || user",
                 "V",
             ),
             ("CREATE TABLE t (user) AS SELECT user FROM user", "NVN"),
