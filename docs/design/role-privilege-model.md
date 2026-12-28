@@ -1027,3 +1027,26 @@ GRANT a, dep TO op WITH ADMIN TRUE; GRANT cr2, plain TO op WITH SET TRUE;
 ### 対象外
 
 - DDL の後の `SET ROLE`・`RESET ROLE` と、現在ロールが実在しない ID を指す場合の扱い: #4354。
+
+## Issue #4609 実装記録（裸のセッション値の語）
+
+`current_user`・`session_user`・`user`・`current_role`・`current_catalog` の引用なしの語を値関数として読む（SQL-37 ポインタ）。
+
+### 決定
+
+- 値は `current_schema()` と同じ文ごとのスコープ（`core::schema_fn_scope`）で解決する。ロール名は自テナントのロールを ID で引く。束縛中のロールが削除済みなら `42501`（ユーザー名へ代替しない）、名前を持たないセッションは `0A000`。`current_catalog` はセッションの `current_database()` と同じ値。
+- 裸の語は列参照にならない。列名を直接読む位置（`GROUP BY`・`DISTINCT`・ウィンドウのキー・JOIN・`UPDATE ... FROM` などの列の位置）は `0A000` で拒否し、同名の列の値を返さない。引用付きの `"user"` は列・名前のまま。
+- 定義の文脈（ビュー・マテリアライズドビュー・`CHECK`・`DEFAULT`・生成列・索引・ポリシー・式本体の関数・トリガの `WHEN`）は拒否する。保存済みの式・述語にある裸の語は、以前に保存した列・引数の参照として読む。
+- SQL・PL/pgSQL の関数本体とトリガ本体は、呼び出し側のセッションの値を返す。
+- 内容ハッシュは、引用付きの語を従来と同じ値、裸の語を別のタグにする（RECOVER-10 ポインタ）。
+
+### PostgreSQL 17 との差（対象外を含む）
+
+受け皿は #4609。
+
+- 型は `name` ではなく `text`。
+- `INSERT ... VALUES` の要素と `DEFAULT` は `42601`。`current_user()` の形は `42601`。
+- `DECLARE` はこれらの語を含むと `0A000`。`PARTITIONED` の DML も受理しない。
+- 上記の列の位置の拒否（PostgreSQL は受理する）。裸の語は列権限の要求の計算では同名の列に数える（要求が増える側）。
+- PG17 との照合シナリオは追加していない。
+

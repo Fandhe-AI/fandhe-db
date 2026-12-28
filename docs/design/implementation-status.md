@@ -4801,3 +4801,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: `sql_t40_up/sql4532_array_upper_series.rs`・`sql_named/sql_array_fn.rs`。PG17 照合:
   `scripts/pg17_compare/array_upper_series/`。
 - 記録先: `system-catalog-tenant-boundary.md`「P9 の実装（#4532）」。
+
+## Issue #4609: 裸の current_user などを表を読む文で値として読む
+
+- 内容と PG17 との差は [role-privilege-model.md](role-privilege-model.md)「Issue #4609 実装記録」。
+- テスト: `crates/engine/tests/sql_t40_up/sql4609_{quoted_names,session_identity}.rs`・`crates/engine/tests/table_rls/sql4609_identity_tenant_boundary.rs`・`crates/wire-server/tests/wire_sql/wire_sql4609_session_identity.rs`。
+

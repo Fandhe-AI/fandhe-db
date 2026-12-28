@@ -9,6 +9,8 @@
 
 ### Changed
 
+- 裸の `current_user`・`session_user`・`user`・`current_role`・`current_catalog` を、表を読む文と式の内側で値として読む（Issue #4609・SQL-37 ポインタ。範囲と PG17 との差は [role-privilege-model.md](docs/design/role-privilege-model.md)「Issue #4609 実装記録」）。
+  BREAKING CHANGE: これらと同名の列・別名を裸の語で参照していた文は、セッションの値になるか拒否される。列を指すには `"user"` のように引用符を付ける。公開 enum `ValueFunctionKind` に `CurrentUser`・`SessionUser`・`User`・`CurrentRole`・`CurrentCatalog` を追加した（網羅 `match` の下流は腕の追加が必要）。
 - `current_schema()`・`current_schemas()` を結合 DML（`UPDATE ... FROM`・`DELETE ... USING`）の `WHERE`、`MERGE` の `ON`・`WHEN ... AND`、JOIN の選択リストで受理した（Issue #4530・TABLE-27 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P6 の実装（#4530）」）。公開 API の変更はない。**挙動の変更**: 従来の `42601` が結果を返す。
 - `INSERT ... SELECT` の内側の `nextval`・`currval` を受理した（Issue #4587・SQL-80・TABLE-24 ポインタ。範囲と PG17 との差は [sequence-namespace-and-ledger.md](docs/design/sequence-namespace-and-ledger.md)「Issue #4587 実装記録」）。公開 API の変更はない。
   BREAKING CHANGE: これまで `0A000` だった形が値を消費して書き込む。
