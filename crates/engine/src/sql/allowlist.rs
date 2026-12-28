@@ -4300,15 +4300,21 @@ pub(crate) enum JoinKeyTarget {
     Column(ColumnRef),
     /// 出力列の位置（`ORDER BY 1`。1 始まり。範囲外は束縛段が `42P10`）。
     Ordinal(i64),
-    /// 式（`DISTINCT ON` を持つ非集計形だけが作る）。式中の列参照はプレースホルダ識別子
+    /// 式（`DISTINCT ON` を持つ文だけが作る）。式中の列参照はプレースホルダ識別子
     /// （`dml_from::SET_REF_PREFIX` + k）へ置き換え済みで、`refs[k]` が元の参照。
     Expr {
         expr: crate::sql::udf_call::Expr,
         refs: Vec<ColumnRef>,
     },
+    /// 集計呼び出し 1 つ（`GROUP BY` と `DISTINCT ON` を併用する形だけが作る）。`arg == None` は
+    /// `COUNT(*)`。
+    Aggregate {
+        func: AggregateFunc,
+        arg: Option<ColumnRef>,
+    },
 }
 
-/// 非集計形の JOIN の `ORDER BY`／`DISTINCT ON` の 1 キー。
+/// JOIN の `ORDER BY`／`DISTINCT ON` の 1 キー。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct JoinOrderKey {
     pub(crate) target: JoinKeyTarget,
@@ -4316,6 +4322,21 @@ pub(crate) struct JoinOrderKey {
     /// `NULLS FIRST|LAST` の明示指定（`None` は未指定で束縛段が既定で確定）。
     pub(crate) nulls: Option<NullPlacement>,
 }
+
+/// JOIN のキー位置で列参照・出力位置のほかに受理する形。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JoinKeyMode {
+    /// 列参照・出力位置だけ（`DISTINCT ON` の無い文）。
+    Columns,
+    /// 式も読む（`DISTINCT ON` を持つ非集計形）。
+    Exprs,
+    /// 式と集計呼び出し 1 つを読む（`DISTINCT ON` と `GROUP BY` の併用）。
+    ExprsAndAggregates,
+}
+
+/// 式キー・集計キーの拒否に共通の文言。
+const JOIN_KEY_UNSUPPORTED: &str =
+    "SELECT DISTINCT ON over a JOIN does not support this key expression";
 
 /// JOIN 集計形の SELECT リスト項目（Issue #1190）。宣言順を出力列順として保持する。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24654,14 +24675,18 @@ impl<'a> Parser<'a> {
         self.parse_join_colref_as(super::colref_sink::Role::Value)
     }
 
-    /// JOIN のキー 1 つの対象を読む。`exprs` が偽、または列名 1 語のキーは列参照として読む。
-    /// 集計・窓・距離を含むキーも列参照の経路へ回し、従来の拒否（SQLSTATE）を保つ。
-    fn parse_join_key_target(&mut self, exprs: bool) -> Result<JoinKeyTarget, SqlSurfaceError> {
+    /// JOIN のキー 1 つの対象を読む。`mode` が列のみ、または列名 1 語のキーは列参照として読む。
+    /// 窓・距離を含むキーは列参照の経路へ回して拒否する。集計を含むキーは、`GROUP BY` 併用では
+    /// 呼び出し 1 つだけの形を受理し、それ以外を `0A000` にする（併用しない文は列参照の経路）。
+    fn parse_join_key_target(
+        &mut self,
+        mode: JoinKeyMode,
+    ) -> Result<JoinKeyTarget, SqlSurfaceError> {
         if let Some((position, len)) = self.peek_order_ordinal() {
             self.pos = self.pos.saturating_add(len);
             return Ok(JoinKeyTarget::Ordinal(position));
         }
-        if exprs && !self.peek_is_bare_join_key() {
+        if mode != JoinKeyMode::Columns && !self.peek_is_bare_join_key() {
             let key = join_key_tokens(&self.tokens, self.pos);
             if key
                 .windows(2)
@@ -24673,6 +24698,13 @@ impl<'a> Parser<'a> {
             }
             if !join_key_needs_column_path(key) {
                 return self.parse_join_expr_key();
+            }
+            if mode == JoinKeyMode::ExprsAndAggregates && join_key_has_aggregate_call(key) {
+                if !self.peek_is_single_aggregate_key() {
+                    return Err(SqlSurfaceError::feature_not_supported(JOIN_KEY_UNSUPPORTED));
+                }
+                let (func, arg) = parse_join_aggregate_call(self)?;
+                return Ok(JoinKeyTarget::Aggregate { func, arg });
             }
         }
         Ok(JoinKeyTarget::Column(self.parse_join_colref_as(
@@ -24689,20 +24721,28 @@ impl<'a> Parser<'a> {
         {
             return false;
         }
-        if !matches!(
+        matches!(
             self.peek(),
             Some(Token::Ident(_) | Token::QuotedBoolWord(_) | Token::QualifiedIdent { .. })
-        ) {
-            return false;
-        }
-        match self.tokens.get(self.pos.saturating_add(1)) {
-            None => true,
-            Some(Token::Punct(',' | ';' | ')')) | Some(Token::Keyword(Keyword::Limit)) => true,
-            Some(Token::Ident(w)) => ["ASC", "DESC", "OFFSET", "NULLS", "FETCH"]
-                .iter()
-                .any(|k| w.eq_ignore_ascii_case(k)),
-            _ => false,
-        }
+        ) && is_join_key_end(self.tokens.get(self.pos.saturating_add(1)))
+    }
+
+    /// キー全体が `<集計名> ( * | <列参照> )` だけか。
+    fn peek_is_single_aggregate_key(&self) -> bool {
+        let at = |i: usize| self.tokens.get(self.pos.saturating_add(i));
+        matches!(at(0), Some(Token::Ident(name)) if is_aggregate_function_name(name))
+            && matches!(at(1), Some(Token::Punct('(')))
+            && matches!(
+                at(2),
+                Some(
+                    Token::Punct('*')
+                        | Token::Ident(_)
+                        | Token::QuotedBoolWord(_)
+                        | Token::QualifiedIdent { .. }
+                )
+            )
+            && matches!(at(3), Some(Token::Punct(')')))
+            && is_join_key_end(at(4))
     }
 
     /// 式のキー。列参照はプレースホルダへ置き換え（解決は束縛段）、括弧だけで囲んだ列は列キーへ
@@ -24722,9 +24762,9 @@ impl<'a> Parser<'a> {
         // 条件式を含むキーで式の文法が受理しない形（`CASE` の比較でない条件など）は固定文言の
         // `0A000` にする。条件式の無いキーの構文誤りは `42601` のまま。
         let expr = parsed.map_err(|e| match e.wire_code() {
-            "42601" if has_predicate => SqlSurfaceError::feature_not_supported(
-                "SELECT DISTINCT ON over a JOIN does not support this key expression",
-            ),
+            "42601" if has_predicate => {
+                SqlSurfaceError::feature_not_supported(JOIN_KEY_UNSUPPORTED)
+            }
             _ => e,
         })?;
         // 1 語の判定は式の解析が実際に消費した範囲で行う（後続の句の語を混ぜない）。
@@ -25396,6 +25436,15 @@ fn parse_join_optional_alias(p: &mut Parser<'_>) -> Result<Option<String>, SqlSu
 /// JOIN 集計形の集計項目 1 つ（`F '(' ('*' | colref) ')' [AS alias]`）。
 /// `DISTINCT`・式引数・`*`（`COUNT` 以外）・空引数は構文段で `42601`。
 fn parse_join_aggregate_item(p: &mut Parser<'_>) -> Result<JoinSelectItem, SqlSurfaceError> {
+    let (func, arg) = parse_join_aggregate_call(p)?;
+    let alias = parse_join_optional_alias(p)?;
+    Ok(JoinSelectItem::Aggregate { func, arg, alias })
+}
+
+/// 集計呼び出し部（`F '(' ('*' | colref) ')'`）。SELECT リストとキーが共有する。
+fn parse_join_aggregate_call(
+    p: &mut Parser<'_>,
+) -> Result<(AggregateFunc, Option<ColumnRef>), SqlSurfaceError> {
     let name = p.expect_ident()?;
     let func = AggregateFunc::from_name(&name).ok_or_else(|| {
         SqlSurfaceError::unsupported(format!("unsupported aggregate function: {name}"))
@@ -25449,8 +25498,7 @@ fn parse_join_aggregate_item(p: &mut Parser<'_>) -> Result<JoinSelectItem, SqlSu
         Some(p.parse_join_colref()?)
     };
     p.expect_punct(')')?;
-    let alias = parse_join_optional_alias(p)?;
-    Ok(JoinSelectItem::Aggregate { func, arg, alias })
+    Ok((func, arg))
 }
 
 /// `ON` 条件（Issue #1829・#1839・SQL-60 ポインタ）。WHERE と同じ文法
@@ -26459,11 +26507,11 @@ fn parse_join_having(p: &mut Parser<'_>) -> Result<Vec<JoinHavingPredicate>, Sql
     Ok(preds)
 }
 
-/// `ORDER BY <キー> [ASC|DESC] {, ...}`（任意）。キーは列参照・出力位置で、`exprs` が真なら式も
-/// 読む。ベクトル順位付け形（距離演算子・関数呼び出し）との併用は対象外（`42601`。SQL-28）。
+/// `ORDER BY <キー> [ASC|DESC] {, ...}`（任意）。キーは列参照・出力位置と、`mode` が許す形。
+/// ベクトル順位付け形（距離演算子・関数呼び出し）との併用は対象外（`42601`。SQL-28）。
 fn parse_join_order_by(
     p: &mut Parser<'_>,
-    exprs: bool,
+    mode: JoinKeyMode,
 ) -> Result<Vec<JoinOrderKey>, SqlSurfaceError> {
     if !matches!(p.peek(), Some(Token::Keyword(Keyword::Order))) {
         return Ok(Vec::new());
@@ -26477,7 +26525,7 @@ fn parse_join_order_by(
                 "too many JOIN ORDER BY keys",
             ));
         }
-        let target = p.parse_join_key_target(exprs)?;
+        let target = p.parse_join_key_target(mode)?;
         if matches!(
             p.peek(),
             Some(Token::DistanceOp(_)) | Some(Token::Punct('('))
@@ -26547,8 +26595,12 @@ fn parse_join_syntax(
 ) -> Result<ValidatedJoin, SqlSurfaceError> {
     let mut p = Parser::new(tokens);
     p.expect_keyword(Keyword::Select)?;
-    // 式キーは非集計形だけ。`GROUP BY` を持つ文のキーは列参照・出力位置に限る。
-    let expr_keys = !has_top_level_group_by(tokens);
+    let grouped = has_top_level_group_by(tokens);
+    let distinct_key_mode = if grouped {
+        JoinKeyMode::ExprsAndAggregates
+    } else {
+        JoinKeyMode::Exprs
+    };
     let distinct_on = if super::distinct::is_distinct_on_head(tokens, 1) {
         if !allow_distinct_on {
             return Err(distinct_on_not_here(
@@ -26557,7 +26609,7 @@ fn parse_join_syntax(
         }
         p.advance();
         p.advance();
-        Some(parse_join_distinct_on_list(&mut p, expr_keys)?)
+        Some(parse_join_distinct_on_list(&mut p, distinct_key_mode)?)
     } else {
         None
     };
@@ -26707,7 +26759,13 @@ fn parse_join_syntax(
             "SELECT DISTINCT ON cannot be combined with aggregates, GROUP BY, HAVING or window functions",
         ));
     }
-    let order_by = parse_join_order_by(&mut p, distinct_on.is_some() && aggregate.is_none())?;
+    // `ORDER BY` が式・集計を読むのは `DISTINCT ON` を持つ文だけ。
+    let order_key_mode = if distinct_on.is_some() && (has_group_by || aggregate.is_none()) {
+        distinct_key_mode
+    } else {
+        JoinKeyMode::Columns
+    };
+    let order_by = parse_join_order_by(&mut p, order_key_mode)?;
 
     // Issue #1796・SQL-34: 非集計形も `LIMIT` 省略・`LIMIT ALL` を受理する
     // （`None` は暗黙の結果行数上限の対象。実行段が超過を `54000` にする）。
@@ -26809,12 +26867,31 @@ fn join_key_needs_column_path(key: &[Token]) -> bool {
     })
 }
 
+/// キーの直後に来うるトークン（区切り・閉じ括弧・後続の句・並び順の指定・文末）か。
+fn is_join_key_end(next: Option<&Token>) -> bool {
+    match next {
+        None => true,
+        Some(Token::Punct(',' | ';' | ')')) | Some(Token::Keyword(Keyword::Limit)) => true,
+        Some(Token::Ident(w)) => ["ASC", "DESC", "OFFSET", "NULLS", "FETCH"]
+            .iter()
+            .any(|k| w.eq_ignore_ascii_case(k)),
+        _ => false,
+    }
+}
+
+/// キーのどこかに集計呼び出しがあるか。
+fn join_key_has_aggregate_call(key: &[Token]) -> bool {
+    key.windows(2).any(|w| {
+        matches!(w, [Token::Ident(name), Token::Punct('(')] if is_aggregate_function_name(name))
+    })
+}
+
 /// JOIN の `DISTINCT ON (<キー>, ...)`。個数は [`MAX_SCALAR_ORDER_KEYS`] 以下（超過は確保前に
-/// `54000`）。空リスト・閉じ括弧欠落・末尾カンマは `42601`。`exprs` が偽（`GROUP BY` 併用）なら
-/// 列参照・位置以外は `0A000`。キーの解決は `ORDER BY` と同じ束縛段が行う。
+/// `54000`）。空リスト・閉じ括弧欠落・末尾カンマは `42601`。キーの後に続きがある形は `0A000`。
+/// キーの解決は `ORDER BY` と同じ束縛段が行う。
 fn parse_join_distinct_on_list(
     p: &mut Parser<'_>,
-    exprs: bool,
+    mode: JoinKeyMode,
 ) -> Result<Vec<JoinOrderKey>, SqlSurfaceError> {
     p.expect_punct('(')?;
     let mut keys: Vec<JoinOrderKey> = Vec::new();
@@ -26824,7 +26901,7 @@ fn parse_join_distinct_on_list(
                 "too many DISTINCT ON expressions",
             ));
         }
-        let target = p.parse_join_key_target(exprs)?;
+        let target = p.parse_join_key_target(mode)?;
         keys.push(JoinOrderKey {
             target,
             descending: false,
@@ -26836,11 +26913,7 @@ fn parse_join_distinct_on_list(
             }
             Some(Token::Punct(')')) | None => break,
             Some(_) => {
-                return Err(SqlSurfaceError::feature_not_supported(if exprs {
-                    "SELECT DISTINCT ON over a JOIN does not support this key expression"
-                } else {
-                    "SELECT DISTINCT ON over a JOIN supports only column references or output positions"
-                }));
+                return Err(SqlSurfaceError::feature_not_supported(JOIN_KEY_UNSUPPORTED));
             }
         }
     }
@@ -51870,6 +51943,43 @@ mod set_branch_end_tests {
                     if n.eq_ignore_ascii_case("OFFSET") || n.eq_ignore_ascii_case("FETCH")),
                 "{sql}: cut at {end}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod join_aggregate_key_tests {
+    use super::*;
+
+    fn on_key(key: &str) -> Result<JoinKeyTarget, String> {
+        let sql =
+            format!("SELECT DISTINCT ON ({key}) a.k FROM a JOIN b ON a.id = b.id GROUP BY a.k");
+        let tokens = lexer::tokenize(&sql).expect("tokenize");
+        let join = parse_join_syntax(&tokens, true).map_err(|e| e.wire_code().to_string())?;
+        let key = join.distinct_on.and_then(|k| k.into_iter().next());
+        Ok(key.expect("ON key").target)
+    }
+
+    // 集計を含む式のキーは未対応。
+    // tracked: #4586
+    // intentional: docs/design/select-distinct-on.md
+    #[test]
+    fn grouped_join_keys_accept_only_a_single_aggregate_call() {
+        assert!(matches!(
+            on_key("count(*)"),
+            Ok(JoinKeyTarget::Aggregate { arg: None, .. })
+        ));
+        assert!(matches!(
+            on_key("sum(a.n)"),
+            Ok(JoinKeyTarget::Aggregate { arg: Some(_), .. })
+        ));
+        for key in [
+            "count(*) + 1",
+            "(count(*))",
+            "count(*) AS x",
+            "sum(a.n + 1)",
+        ] {
+            assert_eq!(on_key(key), Err("0A000".to_string()), "{key}");
         }
     }
 }

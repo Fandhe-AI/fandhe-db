@@ -5,4 +5,3 @@ Q INSERT INTO dv VALUES (1, 'k', 'a'), (2, 'k', 'b'), (3, 'm', 'a'), (4, 'm', 'b
 Q INSERT INTO dw VALUES (1, 'k', 'x'), (2, 'k', 'y'), (4, 'm', 'z'), (5, NULL, 'w'), (7, 'q', 'v')
 Q SELECT DISTINCT ON (grp) grp FROM dv WHERE id IN (SELECT id FROM dw GROUP BY id) ORDER BY grp
 Q WITH c AS (SELECT grp, id FROM dv) SELECT DISTINCT ON (g) grp AS g, id FROM c ORDER BY g, id
-Q SELECT DISTINCT ON (a.grp) a.grp, count(*) FROM dv a JOIN dw b ON a.id = b.id GROUP BY a.grp ORDER BY a.grp, count(*)

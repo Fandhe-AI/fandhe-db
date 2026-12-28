@@ -12,6 +12,7 @@
 //! NULL 補完された relation を参照する葉を偽（不定）として 2 値で評価しても、
 //! 「真の行だけを残す」結果は 3 値論理と一致する。
 
+use crate::catalog::ColumnType;
 use crate::row_codec::ScalarRef;
 use crate::sql::allowlist::SqlSurfaceError;
 use crate::sql::exec::{Cell, ResultRow};
@@ -275,9 +276,7 @@ fn compare_key(
     }
 }
 
-/// 式キーの入力行を 1 タプル分組み立てる（NULL 補完された側は NULL）。行 `id` の符号なしセル
-/// （疑似列・CTE。`USING` の代替ソースを含む）は `BIGINT` として読み、収まらない値は `22003`
-/// （NULL へ丸めない）。
+/// 式キーの入力行を 1 タプル分組み立てる（NULL 補完された側は NULL）。
 fn key_input_row<'a>(
     inputs: &[KeyInput],
     sides: &'a [Vec<ResultRow>],
@@ -286,18 +285,27 @@ fn key_input_row<'a>(
 ) -> Result<(), SqlSurfaceError> {
     out.clear();
     for i in inputs {
-        let value = match cell_with_fallbacks(sides, tuple, i.rel, i.pos, &i.fallbacks)? {
-            None | Some(Cell::Null) => None,
-            Some(Cell::Integer(v)) => Some(
-                i64::try_from(*v)
-                    .map(ScalarRef::BigInt)
-                    .map_err(|_| SqlSurfaceError::numeric_out_of_range("bigint out of range"))?,
-            ),
-            Some(cell) => super::dml::source_scalar(cell, &i.ty, None)?,
-        };
-        out.push(value);
+        let cell = cell_with_fallbacks(sides, tuple, i.rel, i.pos, &i.fallbacks)?;
+        out.push(key_scalar(cell, &i.ty)?);
     }
     Ok(())
+}
+
+/// 式キーの入力 1 セルを列型 `ty` の値として読む。行 `id` の符号なしセル（疑似列・CTE。`USING` の
+/// 代替ソースを含む）は `BIGINT` として読み、収まらない値は `22003`（NULL へ丸めない）。
+pub(super) fn key_scalar<'a>(
+    cell: Option<&'a Cell>,
+    ty: &ColumnType,
+) -> Result<Option<ScalarRef<'a>>, SqlSurfaceError> {
+    Ok(match cell {
+        None | Some(Cell::Null) => None,
+        Some(Cell::Integer(v)) => Some(
+            i64::try_from(*v)
+                .map(ScalarRef::BigInt)
+                .map_err(|_| SqlSurfaceError::numeric_out_of_range("bigint out of range"))?,
+        ),
+        Some(cell) => super::dml::source_scalar(cell, ty, None)?,
+    })
 }
 
 /// 非集計形のスカラー `ORDER BY` と `DISTINCT ON` の重複排除。キー値はタプルごとに 1 回だけ

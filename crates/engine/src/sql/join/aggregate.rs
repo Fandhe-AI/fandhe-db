@@ -15,20 +15,25 @@
 //! 0 行を返す。`ORDER BY` が無いときのグループ順は、キー昇順（NULL 末尾）の
 //! 決定的な順序にする。
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 
+use crate::catalog::ColumnType;
 use crate::sql::aggregate::{Accumulator, RowVector};
 use crate::sql::allowlist::SqlSurfaceError;
-use crate::sql::exec::{Cell, QueryResult, ResultRow};
+use crate::sql::exec::{Cell, ColumnMeta, QueryResult, ResultRow};
 use crate::sql::expr_program::StackValue;
 use crate::sql::parser::AggregateInput;
 
 use super::exec::Tuples;
-use super::plan::{AggOrderTarget, AggOut, AggPlan};
-use super::residual::row_at;
+use super::plan::{AggOrder, AggOrderTarget, AggOut, AggPlan};
+use super::residual::{key_scalar, row_at};
 use super::values::{cell_scalar, cmp_val, compare_order, encode_key_component};
 use super::{cell_payload_bytes, JoinBudget};
-use crate::sql::order_value::NullPlacement;
+use crate::sql::order_value::{
+    compare_order_key, expr_value_to_order_value, NullPlacement, OrderValue,
+};
+use crate::sql::udf_call::ExprValue;
 
 struct Group {
     key_cells: Vec<Cell>,
@@ -68,6 +73,60 @@ fn new_group(agg: &AggPlan, key_cells: Vec<Cell>) -> Result<Group, SqlSurfaceErr
         accs.push(Accumulator::new(it.item.func, &it.item.input)?);
     }
     Ok(Group { key_cells, accs })
+}
+
+/// 確定したグループ。`expr_values` は [`AggPlan::order_exprs`] と同じ並び。
+struct Finished {
+    key_cells: Vec<Cell>,
+    item_cells: Vec<Cell>,
+    expr_values: Vec<Option<OrderValue>>,
+}
+
+/// 式キーをグループキーの値で評価して各グループへ持たせる。保持分は確保前に予算へ計上する。
+fn eval_order_exprs(
+    agg: &AggPlan,
+    finished: &mut [Finished],
+    budget: &mut JoinBudget,
+) -> Result<(), SqlSurfaceError> {
+    if agg.order_exprs.is_empty() {
+        return Ok(());
+    }
+    budget.charge(
+        finished
+            .len()
+            .saturating_mul(agg.order_exprs.len())
+            .saturating_mul(std::mem::size_of::<Option<OrderValue>>()),
+    )?;
+    let mut scratch: Vec<StackValue> = Vec::new();
+    for f in finished {
+        crate::interrupt::check()?;
+        let mut row = Vec::with_capacity(agg.keys.len());
+        for (k, (cell, kp)) in f.key_cells.iter().zip(agg.keys.iter()).enumerate() {
+            // 式が読まないキーは写さない（型・値の制約で文を失敗させない）。
+            if !agg.order_expr_inputs.contains(&k) {
+                row.push(None);
+                continue;
+            }
+            // CTE の行 `id`（型なし）は `BIGINT` として読む。
+            let ty = match &kp.meta {
+                ColumnMeta::Scalar { ty, .. } => ty,
+                _ => &ColumnType::BigInt,
+            };
+            row.push(key_scalar(Some(cell), ty)?);
+        }
+        let mut values = Vec::with_capacity(agg.order_exprs.len());
+        for e in &agg.order_exprs {
+            let value = e.program.eval(0, &[], &row, &mut scratch)?;
+            // 所有値化（文字列の複製）の前に可変長の実バイト数を計上する。
+            budget.charge(match &value {
+                ExprValue::Text(t) | ExprValue::Json(t) => t.len(),
+                _ => 0,
+            })?;
+            values.push(expr_value_to_order_value(&value, e.kind, e.collation)?);
+        }
+        f.expr_values = values;
+    }
+    Ok(())
 }
 
 /// 集計形を実行して結果行を返す。`limit`／`offset` は検証済みの値。
@@ -222,10 +281,6 @@ pub(super) fn run_aggregate(
     }
 
     // 確定: 各グループの集計値を確定し、HAVING で絞る。
-    struct Finished {
-        key_cells: Vec<Cell>,
-        item_cells: Vec<Cell>,
-    }
     let mut finished: Vec<Finished> = Vec::with_capacity(groups.len());
     for g in groups {
         // Issue #1952: 協調的中断の確認点（グループ確定・HAVING 評価のグループごと）。
@@ -254,9 +309,13 @@ pub(super) fn run_aggregate(
             finished.push(Finished {
                 key_cells: g.key_cells,
                 item_cells,
+                expr_values: Vec::new(),
             });
         }
     }
+    // 式キーは `HAVING` を通ったグループだけを、並べ替えの前に 1 回ずつ評価する（`LIMIT` に
+    // よらず評価エラーを返す）。
+    eval_order_exprs(agg, &mut finished, budget)?;
 
     // 決定的な既定順序（キー昇順・NULL 末尾）→ 明示 ORDER BY（安定ソート）。
     // ソート前に全グループのキー値を比較値へ変換して検証する。宣言にないラベルの
@@ -274,12 +333,15 @@ pub(super) fn run_aggregate(
             cmp_val(cell, &kp.cmp_class)?;
         }
         for o in &agg.order {
-            if let AggOrderTarget::Item(i) = o.target {
-                if i >= f.item_cells.len() {
-                    return Err(SqlSurfaceError::Internal {
-                        detail: "JOIN ORDER BY item index out of range".to_string(),
-                    });
-                }
+            let in_range = match o.target {
+                AggOrderTarget::Key(k) => k < f.key_cells.len(),
+                AggOrderTarget::Item(i) => i < f.item_cells.len(),
+                AggOrderTarget::Expr(i) => i < f.expr_values.len(),
+            };
+            if !in_range {
+                return Err(SqlSurfaceError::Internal {
+                    detail: "JOIN ORDER BY key index out of range".to_string(),
+                });
             }
         }
     }
@@ -289,43 +351,57 @@ pub(super) fn run_aggregate(
         let (Some(ca), Some(cb), Some(kp)) =
             (a.key_cells.get(k), b.key_cells.get(k), agg.keys.get(k))
         else {
-            return std::cmp::Ordering::Equal;
+            return None;
         };
         match (cmp_val(ca, &kp.cmp_class), cmp_val(cb, &kp.cmp_class)) {
-            (Ok(va), Ok(vb)) => compare_order(va.as_ref(), vb.as_ref(), descending, nulls),
-            _ => std::cmp::Ordering::Equal,
+            (Ok(va), Ok(vb)) => Some(compare_order(va.as_ref(), vb.as_ref(), descending, nulls)),
+            _ => None,
         }
+    };
+    // 整列と `DISTINCT ON` の同値判定が共有する 1 キー分の比較（`None` は比較不能）。
+    let order_cmp = |a: &Finished, b: &Finished, o: &AggOrder| match o.target {
+        AggOrderTarget::Key(k) => key_cmp(a, b, k, o.descending, o.nulls),
+        AggOrderTarget::Item(i) => match (a.item_cells.get(i), b.item_cells.get(i)) {
+            // `DISTINCT ON` は同値の判定と整列を同じ比較器にする（`-0.0` と `0.0` 等）。
+            (Some(x), Some(y)) if agg.distinct_prefix.is_some() => Some(
+                crate::sql::group_by::cmp_distinct_on_cells(x, y, o.descending, o.nulls),
+            ),
+            (Some(x), Some(y)) => Some(crate::sql::group_by::cmp_cells_pg_nulls(
+                x,
+                y,
+                o.descending,
+                o.nulls,
+            )),
+            _ => None,
+        },
+        AggOrderTarget::Expr(i) => match (a.expr_values.get(i), b.expr_values.get(i)) {
+            (Some(x), Some(y)) => Some(compare_order_key(
+                x.as_ref(),
+                y.as_ref(),
+                o.descending,
+                o.nulls,
+            )),
+            _ => None,
+        },
     };
     finished.sort_by(|a, b| {
         for k in 0..agg.keys.len() {
-            let ord = key_cmp(a, b, k, false, NullPlacement::Last);
-            if ord != std::cmp::Ordering::Equal {
+            let ord = key_cmp(a, b, k, false, NullPlacement::Last).unwrap_or(Ordering::Equal);
+            if ord != Ordering::Equal {
                 return ord;
             }
         }
-        std::cmp::Ordering::Equal
+        Ordering::Equal
     });
     if !agg.order.is_empty() {
         finished.sort_by(|a, b| {
             for o in &agg.order {
-                let ord = match o.target {
-                    AggOrderTarget::Key(k) => key_cmp(a, b, k, o.descending, o.nulls),
-                    AggOrderTarget::Item(i) => match (a.item_cells.get(i), b.item_cells.get(i)) {
-                        // `DISTINCT ON` は同値の判定と整列を同じ比較器にする（`-0.0` と `0.0` 等）。
-                        (Some(x), Some(y)) if agg.distinct_prefix.is_some() => {
-                            crate::sql::group_by::cmp_distinct_on_cells(x, y, o.descending, o.nulls)
-                        }
-                        (Some(x), Some(y)) => {
-                            crate::sql::group_by::cmp_cells_pg_nulls(x, y, o.descending, o.nulls)
-                        }
-                        _ => std::cmp::Ordering::Equal,
-                    },
-                };
-                if ord != std::cmp::Ordering::Equal {
+                let ord = order_cmp(a, b, o).unwrap_or(Ordering::Equal);
+                if ord != Ordering::Equal {
                     return ord;
                 }
             }
-            std::cmp::Ordering::Equal
+            Ordering::Equal
         });
     }
     // Issue #1952: ソート本体の比較関数内では中断しない（panic 回避）。直後に 1 回確認する。
@@ -341,23 +417,8 @@ pub(super) fn run_aggregate(
                 detail: "JOIN DISTINCT ON prefix out of range".to_string(),
             })?;
         finished.dedup_by(|later, kept| {
-            on.iter().all(|o| {
-                let ord = match o.target {
-                    AggOrderTarget::Key(k) => key_cmp(kept, later, k, o.descending, o.nulls),
-                    AggOrderTarget::Item(i) => {
-                        match (kept.item_cells.get(i), later.item_cells.get(i)) {
-                            (Some(x), Some(y)) => crate::sql::group_by::cmp_distinct_on_cells(
-                                x,
-                                y,
-                                o.descending,
-                                o.nulls,
-                            ),
-                            _ => std::cmp::Ordering::Less,
-                        }
-                    }
-                };
-                ord == std::cmp::Ordering::Equal
-            })
+            on.iter()
+                .all(|o| order_cmp(kept, later, o) == Some(Ordering::Equal))
         });
     }
 
@@ -408,7 +469,6 @@ pub(super) fn run_aggregate(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sql::exec::ColumnMeta;
     use crate::sql::join::plan::KeyPlan;
     use crate::sql::join::values::{CmpClass, JoinKeyClass};
 
@@ -434,6 +494,8 @@ mod tests {
             having: Vec::new(),
             order: Vec::new(),
             distinct_prefix: None,
+            order_exprs: Vec::new(),
+            order_expr_inputs: Vec::new(),
         };
         let row = |id: u64, v: &str| ResultRow {
             id,
