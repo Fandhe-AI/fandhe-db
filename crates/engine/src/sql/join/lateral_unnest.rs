@@ -348,10 +348,9 @@ pub(super) fn unnest_front(
         }
         let mut rows: Vec<ResultRow> = Vec::with_capacity(n);
         for k in 0..n {
-            let mut cells: Vec<Cell> = columns
-                .iter_mut()
-                .map(|c| c.next().unwrap_or(Cell::Null))
-                .collect();
+            // 序数の `push` で伸びないよう、最初から出力列数の容量にする（作業領域の見積り内）。
+            let mut cells: Vec<Cell> = Vec::with_capacity(rt.columns.len());
+            cells.extend(columns.iter_mut().map(|c| c.next().unwrap_or(Cell::Null)));
             if rt.ordinality {
                 let n = i64::try_from(k.saturating_add(1))
                     .map_err(|_| too_large("JOIN row count exceeds limit"))?;

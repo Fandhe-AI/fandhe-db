@@ -776,7 +776,12 @@ pub(crate) fn apply_rows_layer(
     plan: &OuterPlan,
 ) -> Result<QueryResult, SqlSurfaceError> {
     match &plan.kind {
-        OuterKind::Rows(rows) => apply_rows(result, rows, &plan.columns),
+        OuterKind::Rows(rows) => apply_rows(
+            result,
+            rows,
+            &plan.columns,
+            crate::arena::MAX_ARENA_TOTAL_BYTES,
+        ),
         OuterKind::Aggregate(_) => Err(internal_error()),
     }
 }
@@ -1307,15 +1312,24 @@ pub(crate) fn apply_outer(
     group_limits: crate::group_by_limits::GroupByLimits,
 ) -> Result<QueryResult, SqlSurfaceError> {
     match &plan.kind {
-        OuterKind::Rows(rows) => apply_rows(result, rows, &plan.columns),
+        OuterKind::Rows(rows) => apply_rows(
+            result,
+            rows,
+            &plan.columns,
+            crate::arena::MAX_ARENA_TOTAL_BYTES,
+        ),
         OuterKind::Aggregate(agg) => apply_aggregate(result, agg, group_limits),
     }
 }
 
+/// 行形の後処理。`max_output_bytes` は射影で複製する出力セルの本体の累計の上限で、同じ列を
+/// 何度も選ぶ射影が本文の結果を際限なく増やせないようにする（複製の前に検査して `54000`。
+/// 本番の呼び出しは [`crate::arena::MAX_ARENA_TOTAL_BYTES`]）。
 fn apply_rows(
     result: QueryResult,
     plan: &RowsPlan,
     columns: &[ColumnMeta],
+    max_output_bytes: usize,
 ) -> Result<QueryResult, SqlSurfaceError> {
     let mut rows = result.rows;
     if plan.scan.has_where {
@@ -1371,6 +1385,7 @@ fn apply_rows(
     }
     let mut out_rows = Vec::new();
     let mut expr_bytes = 0usize;
+    let mut output_bytes = 0usize;
     let mut expr_scratch: Vec<StackValue> = Vec::new();
     for row in rows.into_iter().skip(plan.offset).take(plan.limit) {
         // Issue #1952: 協調的中断の確認点（外側射影の行ごと）。
@@ -1392,15 +1407,22 @@ fn apply_rows(
         }
         let mut cells = Vec::with_capacity(plan.out.len());
         for col in &plan.out {
-            let index = match col {
-                OutCol::Plain(i) => *i,
-                OutCol::Window(k) => body_len.checked_add(*k).ok_or_else(internal_error)?,
-                OutCol::Expr(k) => {
-                    cells.push(expr_cells.get(*k).cloned().ok_or_else(internal_error)?);
-                    continue;
+            let source = match col {
+                OutCol::Plain(i) => row.cells.get(*i),
+                OutCol::Window(k) => {
+                    let index = body_len.checked_add(*k).ok_or_else(internal_error)?;
+                    row.cells.get(index)
                 }
+                OutCol::Expr(k) => expr_cells.get(*k),
             };
-            cells.push(row.cells.get(index).cloned().ok_or_else(internal_error)?);
+            let source = source.ok_or_else(internal_error)?;
+            output_bytes = output_bytes.saturating_add(super::join::cell_payload_bytes(source));
+            if output_bytes > max_output_bytes {
+                return Err(SqlSurfaceError::payload_too_large(
+                    "scan result exceeds capacity",
+                ));
+            }
+            cells.push(source.clone());
         }
         out_rows.push(ResultRow {
             id: row.id,
@@ -1646,6 +1668,27 @@ mod tests {
     fn run(r: QueryResult, v: &ValidatedBufferedView) -> Result<QueryResult, SqlSurfaceError> {
         let plan = plan_outer(&r.columns, v, &UdfRegistry::default())?;
         apply_outer(r, &plan, crate::group_by_limits::GroupByLimits::default())
+    }
+
+    /// 射影で複製する出力セルの本体は累計で上限と比べる。同じ列を 2 回選ぶと 2 回ぶん数える。
+    #[test]
+    fn projected_cells_are_bounded_by_the_output_byte_cap() {
+        let v = view(
+            Projection::Columns(vec!["a".to_string(), "a".to_string()]),
+            Vec::new(),
+            Vec::new(),
+            5,
+            0,
+        );
+        let plan = plan_outer(&result().columns, &v, &UdfRegistry::default()).expect("plan");
+        let OuterKind::Rows(rows) = &plan.kind else {
+            panic!("rows plan");
+        };
+        // `r0`..`r4`（各 2 バイト）を 2 回ずつで 20 バイト。
+        let out = apply_rows(result(), rows, &plan.columns, 20).expect("fits");
+        assert_eq!(out.rows.len(), 5);
+        let err = apply_rows(result(), rows, &plan.columns, 19).expect_err("one byte short");
+        assert_eq!(err.wire_code(), "54000");
     }
 
     /// `count >= n`（整数の比較はパーサーが式述語として生成する）。
