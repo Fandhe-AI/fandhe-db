@@ -373,6 +373,8 @@ PostgreSQL 17.11（`scripts/pg17_compare/srf_call_forms/`）との差は次の�
 - 拒否は構文段で行う（`Parser::parse_call_expr`）。適用の前なので設定は変わらない。裸の語と `$n` は変えない。
 - 引用の印は字句段の `quoted_keyword_positions` が付ける。範囲は `SELECT` から同じ深さの `FROM` までの呼び出し。
   `FROM` より後ろに広げないので、2 関数と同じ名前の表・別名の列の並びは影響を受けない。
+- FROM の無い SELECT でも、深さ 0 の `IS [NOT] DISTINCT FROM` より前に書いた `current_setting("null")` は、
+  この `FROM` を数えて `0A000`（同じ位置の普通の列名・文字列定数は `42601`）。どちらも拒否なので許容する。
 - `UNION` で始まる定数の枝は `42703`（`current_setting(foo)` は集合演算の拒否 `0A000`）。CTE の本体は `42601`。
 - 定義・書き込みの文脈の `current_setting("null")` は `0A000` で、定数の引数の応答（索引式の `42P17` など）とは
   異なる。`set_config` の引数の `"null"` はそれらの文脈でも `42601`。どれも拒否。
