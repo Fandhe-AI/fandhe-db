@@ -11854,11 +11854,14 @@ impl EngineCore {
                         // Issue #4532: 文字列系と整数の列だけを受理する。列を引けない場合は `Text` とし、
                         // エラーは束縛段に任せる。
                         ParamPosition::DerivedJoinColumn { tables, column } => {
+                            // 同じ列名を持つ実表が複数あるのは、`USING`／`NATURAL` の統合列（型は一致する
+                            // 必要がある）か、曖昧な参照。型が全て同じならその型を採り、曖昧さの判定
+                            // （`42702`）は束縛段に任せる。型が食い違えば `Text`。
                             let mut hits = tables.iter().filter_map(|t| column_type(t, column));
-                            let ty = match (hits.next(), hits.next()) {
-                                (Some(t), None) => Some(t),
-                                _ => None,
-                            };
+                            let first = hits.next();
+                            let rest: Vec<_> = hits.collect();
+                            let single = rest.is_empty();
+                            let mut ty = first.filter(|first| rest.iter().all(|t| t == first));
                             if let Some(t) = &ty {
                                 let supported = match t {
                                     PreparedParamType::Column(ColumnMeta::Id) => true,
@@ -11876,9 +11879,13 @@ impl EngineCore {
                                     _ => false,
                                 };
                                 if !supported {
-                                    return Err(SqlSurfaceError::unsupported(
-                                        "parameter placeholders in a JOIN with derived tables are supported only for text and integer columns",
-                                    ));
+                                    if single {
+                                        return Err(SqlSurfaceError::unsupported(
+                                            "parameter placeholders in a JOIN with derived tables are supported only for text and integer columns",
+                                        ));
+                                    }
+                                    // 複数の候補は束縛段の解決（`42702` 等）を先に返すため、型を採らない。
+                                    ty = None;
                                 }
                             }
                             (ty, Some(ParamContextKind::Operator))

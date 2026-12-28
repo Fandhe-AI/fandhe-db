@@ -1464,6 +1464,10 @@ struct DerivedJoinFrom {
     end: usize,
 }
 
+/// FROM の並び・外側の WHERE を終える、識別子として字句化される語（`WHERE`・`ORDER`・`LIMIT` は
+/// [`Keyword`] なので呼び出し側が別に見る）。[`derived_join_param_layout`] の 2 箇所で共有する。
+const FROM_WHERE_END_WORDS: [&str; 5] = ["GROUP", "HAVING", "OFFSET", "FETCH", "USING"];
+
 fn is_word(tokens: &[Token], i: usize, word: &str) -> bool {
     matches!(tokens.get(i), Some(Token::Ident(w)) if w.eq_ignore_ascii_case(word))
 }
@@ -1493,14 +1497,13 @@ fn matching_paren(tokens: &[Token], open: usize) -> Option<usize> {
 /// `start` からの FROM の並びを読む。カンマ区切り・読めない形は `None`。
 fn parse_derived_join_from(tokens: &[Token], start: usize) -> Option<DerivedJoinFrom> {
     const JOIN_WORDS: [&str; 7] = ["JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "NATURAL"];
-    const END_WORDS: [&str; 5] = ["GROUP", "HAVING", "OFFSET", "FETCH", "USING"];
     let at_end = |i: usize| {
         matches!(
             tokens.get(i),
             None | Some(Token::Keyword(
                 Keyword::Where | Keyword::Order | Keyword::Limit
             )) | Some(Token::Punct(';'))
-        ) || is_any_word(tokens, i, &END_WORDS)
+        ) || is_any_word(tokens, i, &FROM_WHERE_END_WORDS)
     };
     let mut tables = Vec::new();
     let mut derived_aliases = Vec::new();
@@ -1642,14 +1645,7 @@ pub(crate) fn derived_join_param_layout(tokens: &[Token]) -> Option<DerivedJoinP
             Token::Keyword(Keyword::Order | Keyword::Limit) | Token::Punct(';') if depth == 0 => {
                 break
             }
-            Token::Ident(w)
-                if depth == 0
-                    && ["GROUP", "HAVING", "OFFSET", "FETCH", "USING"]
-                        .iter()
-                        .any(|k| w.eq_ignore_ascii_case(k)) =>
-            {
-                break
-            }
+            _ if depth == 0 && is_any_word(tokens, i, &FROM_WHERE_END_WORDS) => break,
             _ => {}
         }
         i = i.saturating_add(1);

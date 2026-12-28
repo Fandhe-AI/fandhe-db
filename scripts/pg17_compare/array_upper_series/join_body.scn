@@ -7,3 +7,10 @@ Q SELECT a.id, d.bid FROM jb4532 AS a JOIN (SELECT b.id AS bid FROM jb4532 AS b 
 Q SELECT a.id FROM jb4532 AS a JOIN jb4532 AS b USING (id) WHERE a.n = 10
 Q SELECT a.id FROM jb4532 AS a JOIN jb4532 AS b USING (id) WHERE a.n = 10 AND b.s = 'a'
 Q SELECT a.id FROM jb4532 AS a LEFT JOIN jb4532 AS b ON a.id = b.id WHERE b.n = 99
+# Issue #4532: 再帰項の JOIN の作業表の整数列の等値。
+Q CREATE TABLE seed4532 (id integer primary key, n integer, t text)
+Q CREATE TABLE link4532 (id integer primary key, prev integer)
+Q INSERT INTO seed4532 (id, n, t) VALUES (1, 1, 'q'), (2, 2, 'r')
+Q INSERT INTO link4532 (id, prev) VALUES (10, 1), (20, 2)
+Q WITH RECURSIVE w(i, v) AS (SELECT id, n FROM seed4532 UNION ALL SELECT link4532.id, w.v FROM w JOIN link4532 ON w.i = link4532.prev WHERE w.v = 1) SELECT i, v FROM w ORDER BY i
+Q WITH RECURSIVE w(i, v) AS (SELECT id, t FROM seed4532 UNION ALL SELECT link4532.id, w.v FROM w JOIN link4532 ON w.i = link4532.prev WHERE w.v = 1) SELECT i, v FROM w ORDER BY i

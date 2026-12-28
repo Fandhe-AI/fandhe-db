@@ -1309,3 +1309,151 @@ fn nested_and_lateral_references_to_a_series_derived_table_stay_unsupported() {
     let out = run(&core, &mut s, &sql);
     assert!(out.starts_with("42601|"), "{sql}: {out}");
 }
+
+/// `USING`・`NATURAL` で統合した列を未修飾で参照する `$n` は、統合した列の型を公告し、その型のリテラルの
+/// 文と同じ応答になる。統合していない同名の列の曖昧さは、束縛と同じく `42702` のまま。
+// intentional: docs/design/wire-extended-query-param-binding.md
+// tracked: #4532
+#[test]
+fn parameters_on_merged_join_columns_take_the_column_type() {
+    let (core, _g) = integer_world("sql4532-params-merged");
+    for q in [
+        "CREATE TABLE e (id BIGINT PRIMARY KEY, n INTEGER)",
+        "CREATE TABLE m (id BIGINT PRIMARY KEY, n INTEGER, s TEXT)",
+        "INSERT INTO e (id, n) VALUES (1, 10)",
+        "INSERT INTO m (id, n, s) VALUES (1, 10, 'x')",
+    ] {
+        auto(&core, "alice", q);
+    }
+    let mut s = session_for("alice");
+    // 外側の WHERE の受理には、FROM に派生表が 1 つ要る。
+    let d = "(SELECT x.id AS did FROM b AS x JOIN b AS y USING (id)) AS d";
+    let dn = "(SELECT x.n AS n FROM b AS x JOIN b AS y USING (id)) AS d";
+    let on_d = |from: &str, key: &str| format!("SELECT m.s FROM {from} JOIN {d} ON {key} = d.did");
+    let mut failures = Vec::new();
+    // (FROM と SELECT, `$1` を使う述語, 値, 公告する型)。
+    let cases = [
+        (on_d("m JOIN e USING (n)", "m.id"), "n = $1", "10", "int4"),
+        (
+            on_d("m LEFT JOIN e USING (n)", "m.id"),
+            "n = $1",
+            "10",
+            "int4",
+        ),
+        (
+            on_d("m RIGHT JOIN e USING (n)", "m.id"),
+            "n = $1",
+            "10",
+            "int4",
+        ),
+        // `FULL` の統合列は、リテラルの文でも拒否される。
+        (
+            on_d("m FULL JOIN e USING (n)", "m.id"),
+            "n = $1",
+            "10",
+            "int4",
+        ),
+        (on_d("m JOIN e USING (id)", "m.id"), "id = $1", "1", "int8"),
+        (on_d("m NATURAL JOIN e", "m.id"), "id = $1", "1", "int8"),
+        (on_d("m NATURAL JOIN e", "m.id"), "n = $1", "10", "int4"),
+        (
+            on_d("m JOIN e USING (n) JOIN b USING (n)", "m.id"),
+            "n = $1",
+            "10",
+            "int4",
+        ),
+        (
+            on_d("m AS p JOIN m AS q USING (n)", "p.id").replace("m.s", "p.s"),
+            "n = $1",
+            "10",
+            "int4",
+        ),
+        (on_d("m JOIN a USING (s)", "m.id"), "s = $1", "x", "text"),
+        (
+            format!("SELECT m.s FROM m JOIN e USING (n) JOIN {dn} USING (n)"),
+            "n = $1",
+            "10",
+            "int4",
+        ),
+        // 統合していない同名の列は曖昧のまま。
+        (
+            on_d("m JOIN e ON m.id = e.id", "m.id"),
+            "id = $1",
+            "1",
+            "int8",
+        ),
+        (
+            on_d("m JOIN e ON m.id = e.id", "m.id"),
+            "n = $1",
+            "10",
+            "int4",
+        ),
+    ];
+    for (base, predicate, value, kind) in cases {
+        let sql = format!("{base} WHERE {predicate}");
+        let literal = match kind {
+            "text" => sql.replace("$1", &format!("'{value}'")),
+            _ => sql.replace("$1", value),
+        };
+        let expected = run(&core, &mut s, &literal);
+        let ambiguous = base.contains("m.id = e.id");
+        assert_eq!(
+            expected.starts_with("42702|"),
+            ambiguous,
+            "{literal}: {expected}"
+        );
+        let out = bound(&core, &sql, &[Some(value)]);
+        if out != expected {
+            failures.push(format!("{sql}: {out} != {expected}"));
+        }
+        let types = core.parse_sql_prepared(&sql).expect("parse");
+        let advertised = format!("{:?}", types.param_types());
+        let want = match kind {
+            "int8" => "[Column(Scalar { name: \"id\", ty: BigInt })]".to_string(),
+            "int4" => "[Column(Scalar { name: \"n\", ty: Integer })]".to_string(),
+            _ => "[Column(Scalar { name: \"s\", ty: Text })]".to_string(),
+        };
+        if advertised != want {
+            failures.push(format!("{sql}: advertised {advertised}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// 再帰項の JOIN では、作業表の整数列の等値を受理し、整数でない列は拒否する。
+// intentional: docs/design/system-catalog-tenant-boundary.md
+#[test]
+fn integer_equality_on_a_recursive_working_table_column() {
+    let (core, _g) = world("sql4532-rec-inteq", false);
+    for q in [
+        "CREATE TABLE seed (id BIGINT PRIMARY KEY, n INTEGER, t TEXT)",
+        "CREATE TABLE link (id BIGINT PRIMARY KEY, prev INTEGER)",
+        "INSERT INTO seed (id, n, t) VALUES (1, 1, 'q'), (2, 2, 'r')",
+        "INSERT INTO link (id, prev) VALUES (10, 1), (20, 2)",
+    ] {
+        auto(&core, "alice", q);
+    }
+    let mut s = session_for("alice");
+    let mut q = |seed: &str, predicate: &str| {
+        run(
+            &core,
+            &mut s,
+            &format!(
+                "WITH RECURSIVE w(i, v) AS (SELECT id, {seed} FROM seed UNION ALL \
+                 SELECT link.id, w.v FROM w JOIN link ON w.i = link.prev WHERE {predicate}) \
+                 SELECT i, v FROM w ORDER BY i"
+            ),
+        )
+    };
+    let expected = int_rows(&[
+        &[Some(1), Some(1)],
+        &[Some(2), Some(2)],
+        &[Some(10), Some(1)],
+    ]);
+    assert_eq!(q("n", "w.v = 1"), expected);
+    assert_eq!(q("n", "v = 1"), expected);
+    for seed in ["t", "1.5"] {
+        let out = q(seed, "w.v = 1");
+        assert!(out.starts_with("42601|"), "{seed}: {out}");
+    }
+}

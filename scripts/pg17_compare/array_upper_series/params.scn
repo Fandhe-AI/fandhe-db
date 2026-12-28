@@ -16,3 +16,20 @@ S
 B pp4 p2 \N
 E pp4
 S
+# USING で統合した列を未修飾で参照する $n。公告する型・結果と、統合していない同名の列の曖昧さ。
+Q CREATE TABLE pm4532 (id integer primary key, n integer)
+Q CREATE TABLE pe4532 (id integer primary key, n integer)
+Q INSERT INTO pm4532 (id, n) VALUES (1, 10), (2, -20)
+Q INSERT INTO pe4532 (id, n) VALUES (1, 10)
+P m1 SELECT m.id FROM pm4532 AS m JOIN pe4532 AS e USING (n) JOIN (SELECT x.id AS did FROM pe4532 AS x JOIN pe4532 AS y USING (id)) AS d ON m.id = d.did WHERE n = $1
+D S m1
+B pm1 m1 10
+E pm1
+S
+P m2 SELECT m.id FROM pm4532 AS m LEFT JOIN pe4532 AS e USING (id) JOIN (SELECT x.id AS did FROM pe4532 AS x JOIN pe4532 AS y USING (id)) AS d ON m.id = d.did WHERE id = $1
+D S m2
+B pm2 m2 1
+E pm2
+S
+P m3 SELECT m.id FROM pm4532 AS m JOIN pe4532 AS e ON m.id = e.id JOIN (SELECT x.id AS did FROM pe4532 AS x JOIN pe4532 AS y USING (id)) AS d ON m.id = d.did WHERE n = $1
+S

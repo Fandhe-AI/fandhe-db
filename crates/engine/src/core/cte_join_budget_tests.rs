@@ -246,16 +246,17 @@ fn join_body_slots_share_the_statement_budget() {
     let two = "SELECT d.id FROM docs d JOIN (SELECT y.id, y.body FROM \
                (SELECT a.id, b.body FROM docs a JOIN docs b USING (id)) AS y \
                JOIN docs c ON y.id = c.id) AS x ON d.id = x.id LIMIT 1";
+    // 予算の上限は実行経路で丸められるため、超えても通らない文は探索が終わらない。上限を付けて失敗させる。
+    const SEARCH_LIMIT: usize = 4 * 1024 * 1024;
     let smallest_passing = |core: &mut EngineCore, sql: &str| {
-        let mut cap = 4_000usize;
-        loop {
+        for cap in (4_000..=SEARCH_LIMIT).step_by(2_000) {
             core.cte_join_budget_cap_for_test = Some(cap);
             match run(core, sql) {
                 Ok(_) => return cap,
                 Err(e) => assert_eq!(e.wire_code(), "54000", "{sql}: {e}"),
             }
-            cap += 2_000;
         }
+        panic!("{sql}: no budget up to {SEARCH_LIMIT} bytes is enough");
     };
     let one_cap = smallest_passing(&mut core, one);
     let two_cap = smallest_passing(&mut core, two);
