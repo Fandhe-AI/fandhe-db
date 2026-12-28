@@ -9,6 +9,8 @@
 
 ### Changed
 
+- `INSERT ... SELECT` の内側の `nextval`・`currval` を受理した（Issue #4587・SQL-80・TABLE-24 ポインタ。範囲と PG17 との差は [sequence-namespace-and-ledger.md](docs/design/sequence-namespace-and-ledger.md)「Issue #4587 実装記録」）。公開 API の変更はない。
+  BREAKING CHANGE: これまで `0A000` だった形が値を消費して書き込む。
 - 選択リストの `unnest`・`generate_subscripts`、`FROM` の `LATERAL` を付けない `unnest` と複数引数の `unnest`、JOIN の選択リストの順位付け窓関数を受理した（Issue #4533・SQL-62・SQL-64 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P10 の実装（#4533）」）。
   BREAKING CHANGE: 同じ名前のユーザー定義関数があるセッションでは、選択リストで列を引数にした `unnest`・`generate_subscripts` は `0A000` になる。JOIN の名前付きウィンドウは、`WINDOW` の定義に修飾した列を書ける。
 - テナントで名前空間を分けた `pg_advisory_lock`・`pg_try_advisory_lock`・`pg_advisory_unlock`・`pg_advisory_unlock_all` を追加した（Issue #4531。範囲と PG17 との差は [advisory-lock.md](docs/design/advisory-lock.md)）。`READ COMMITTED` の明示 Tx は、表を読む前（`READ ONLY` は読んだ後でも）なら、ロックを取得した時点の確定状態から読み直す。
