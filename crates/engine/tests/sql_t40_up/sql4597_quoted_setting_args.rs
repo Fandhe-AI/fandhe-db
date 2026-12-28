@@ -211,6 +211,7 @@ fn current_setting_with_quoted_words_stays_rejected_in_other_statements() {
 }
 
 /// 裸の `NULL`・`true`・`false` の扱いは引用付きの語の拒否に影響されない。
+/// intentional: docs/design/system-catalog-tenant-boundary.md
 #[test]
 fn bare_keywords_keep_their_meaning() {
     let (core, _g) = new_core("sql4597-bare");
