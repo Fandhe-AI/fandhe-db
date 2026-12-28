@@ -1612,6 +1612,50 @@ production コード（`crates/wire-server/src/`）は無変更・テスト専�
 - **PostgreSQL との既知の差**: 一時表への書き込みと `COPY FROM`、弱いモードの `LOCK TABLE` も拒否する
   （fail-closed）。緩和が必要なら別 Issue で扱う。
 - HTTP の射影は 403。NoSQL にはトランザクション制御が無く到達しない。
+- 明示の `BEGIN` を伴わない文は次節。
+
+## 既定 READ ONLY の自動コミット・暗黙のトランザクション（SQL-38・ERR-6・Issue #4627）
+
+契約は spec のポインタ先に従い、本節は実装の構造・PG17 の実測との差・試験の場所だけを記す。
+
+- **アクセスモードの保持**: `SessionTransaction` の `autocommit_block`（`AutocommitBlock`）が持ち、
+  `autocommit_access_mode` が読む。wire-server の `execute_and_respond` と `extended_query.rs` の Sync 区間が
+  `enter_autocommit_block`・`leave_autocommit_block` で入れ外しする。`SessionState` に置かないのは、巻き戻しが使う
+  セッションの写しに終わった通の記録を残さないため。
+- **文の種類による判定**: 前節の `read_only_permits` を、自動コミットの文は `execute_parsed_in_session_body`、Tx の中の
+  文は `execute_in_active_txn_inner` が呼ぶ。`COPY FROM` は `begin_copy_validated`・`begin_copy_temp`、束縛済みの
+  書き込みの入口（NoSQL）は `reject_if_read_only` が見る。
+- **`read_only_permits` では決まらない文**: 採番を含む `SELECT`・`COPY TO`、ルーチン呼び出し、`DO`、行ロック句は、
+  文単位の暗黙 Tx を READ ONLY で始め、本体の文の判定か writer の取得（`ensure_writer_with`）が止める。Tx の外の
+  カーソル文は `execute_cursor_outside_txn` へ直行し、`read_only_permits` を通らない。カーソルの問い合わせは採番と
+  SQL／PL 関数の呼び出しを束縛の段で受理しないため、READ ONLY でなくても書き込みに届かない。次の安全網も包む。
+- **安全網**: `storage/read_only_scope.rs` が 1 文を区間で包む。区間に入ったのと同じスレッドが `Storage` の
+  `begin_write_txn`・`begin_explicit_write_txn_nowait`・`begin_partitioned_chunk_txn` を通るときだけ writer を拒否し、
+  区間の出口（`StatementModeScope::finish`）が文のエラーへ写す。別スレッドの処理・複製の適用・一時表専用の DB・
+  redb を直接開く経路は対象外。拒否の印は非公開の型で、公開の `StorageError` に variant を足さない。
+- **表示**: `SHOW transaction_read_only`・`current_setting` は `session_settings::transaction_read_only` が、Tx のモード・
+  安全網の区間の値・セッションの既定の順に見る。
+
+`postgres:17.11` の実測との差（`scripts/pg17_compare/read_only_default/`。READ ONLY の判定は、表に無い形では一致した）。
+
+| 形（既定 READ ONLY） | PG17 の実測 | 本実装 |
+| -- | ---- | ------ |
+| 一時表への `INSERT`・`UPDATE`・`DELETE` | 受理 | `25006`（明示の READ ONLY と同じ差） |
+| `SET SESSION CHARACTERISTICS ... READ WRITE; BEGIN` の後の `ROLLBACK` | 既定は READ ONLY へ戻る | READ WRITE のまま（#4554 で「対応しない」とした差） |
+| 1 つの Sync 区間の `SET SESSION CHARACTERISTICS ... READ WRITE` → `SELECT <利用者関数>()` → `ROLLBACK` の次の通の `INSERT` | `25006`（既定も戻る） | 受理（既定は READ WRITE のまま。同じ差） |
+| `SET SESSION CHARACTERISTICS ... READ WRITE; COMMIT; INSERT` | 受理 | `0A000`（メッセージ全体を実行しない。#3534） |
+| `SET TRANSACTION READ WRITE; INSERT` を 1 通で | 受理 | `25P01`（何も実行しない） |
+| 既定 READ WRITE での `SET TRANSACTION READ ONLY; INSERT` を 1 通で | `25006` | `25P01`（何も実行しない） |
+| 権限の無い主体の `INSERT`・`TRUNCATE` | `25006` | `42501`（明示の READ ONLY と同じ差） |
+| 権限の無い主体の `nextval`・`setval` | `42501` | `25006`（明示の READ ONLY と同じ差） |
+| `START TRANSACTION READ WRITE` | 受理 | `42601`（従来から） |
+| 無いスキーマを修飾名で指す `DROP TABLE`・`TRUNCATE` | `25006` | `3F000`（明示の READ ONLY と同じ差） |
+| 列リストの無い `INSERT INTO <ビュー> VALUES` | `25006` | `0A000`（従来から） |
+| `SELECT nextval(..)`・`setval(..)`・書き込む関数 | RowDescription の後に `25006` | `25006` だけ |
+| 拡張クエリの `SELECT ... FOR UPDATE` | Bind で `25006` | Execute で `25006` |
+
+- テスト: `sql_t01_39/sql38_read_only_default.rs`・`wire_proto/sql4627_read_only_default.rs`・
+  `storage/read_only_scope.rs` の単体試験。
 
 ## READ ONLY の読み取りトランザクション（SQL-38・SQL-31・SQL-46・Issue #1933）
 

@@ -278,10 +278,9 @@ pub struct SessionState {
     /// セッションのロール ID（`SESSION_USER` 相当。認証層の束縛だけで決まり、SQL 文から書き換える経路は
     /// 持たない。`SET ROLE` の認可の起点）。
     session_role_id: Option<u64>,
-    /// `SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY|READ WRITE` で設定した、以後の明示
-    /// トランザクション（`BEGIN`／`START TRANSACTION`）の既定アクセスモード（Issue #1939）。`None` は
-    /// 未設定（`READ WRITE`）。autocommit の文・暗黙トランザクションには効かない。接続単位の値型で、
-    /// ROLLBACK／abort の巻き戻しで取り消される。
+    /// `SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY|READ WRITE` で設定した既定アクセスモード
+    /// （Issue #1939・#4627）。`None` は未設定（`READ WRITE`）。接続単位の値型で、ROLLBACK／abort の
+    /// 巻き戻しで取り消される。文の実行は直接読まず `SessionTransaction::autocommit_access_mode` を通す。
     default_access_mode: Option<crate::sql::transaction::TxnAccessMode>,
     /// 同じく既定の要求分離レベル（記録のみ。実行の保証は変えない）。
     default_isolation_level: Option<crate::sql::transaction::RequestedIsolationLevel>,

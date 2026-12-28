@@ -3101,10 +3101,14 @@ fn execute_portal<'e, S: WireStream>(
                 }
                 return Err(err);
             }
-            let section = state.section.get_or_insert_with(|| SyncSection {
-                start: session.clone(),
-                tx_start: None,
-                autocommitted_effect: false,
+            let section = state.section.get_or_insert_with(|| {
+                // 区間のアクセスモードを記録する（Issue #4627。`handle_sync` が捨てる）。
+                txn.enter_autocommit_block(session);
+                SyncSection {
+                    start: session.clone(),
+                    tx_start: None,
+                    autocommitted_effect: false,
+                }
             });
             if section.autocommitted_effect
                 && matches!(
@@ -3863,6 +3867,7 @@ pub(crate) fn handle_sync<'e, S: WireStream>(
     }
     state.section = None;
     state.executed_in_cycle = false;
+    txn.leave_autocommit_block();
 
     // WIRE-11・SQL-31・TASK-221: 明示トランザクション中（`InTransaction` かつ世代確定）は、
     // 同世代で Bind した名前付き portal のみ Sync を越えて保持する。それ以外

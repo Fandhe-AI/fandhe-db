@@ -42,6 +42,7 @@ mod panic_boundary;
 #[cfg(test)]
 mod power_loss_model;
 pub mod read_only;
+pub(crate) mod read_only_scope;
 pub(crate) mod read_source;
 pub(crate) mod restore_generation;
 pub(crate) mod rowid;
@@ -1141,9 +1142,20 @@ impl Storage {
     /// commit/abort されるまで保持する（`redb` のライタが生きている間はゲートも
     /// 占有する。[`writer_gate`] モジュールドキュメント参照）。
     pub(crate) fn begin_write_txn(&self) -> Result<GatedWriteTxn> {
+        self.refuse_in_read_only_statement()?;
         let permit = self.acquire_writer_permit()?;
         let txn = self.begin_write_txn_raw()?;
         self.wrap_gated(txn, permit)
+    }
+
+    /// 読み取り専用の文の実行中なら、ゲートを待つ前に書き込みを拒否する（SQL-38 の安全網。Issue #4627。
+    /// 対象の範囲とエラーの扱いは [`read_only_scope`]）。一時表専用の DB は対象外（`ON COMMIT` の適用は
+    /// 読み取りの文の後にも走る。一時表への DML は文の判定が拒否する）。
+    fn refuse_in_read_only_statement(&self) -> Result<()> {
+        if self.temp_scoped {
+            return Ok(());
+        }
+        read_only_scope::check_writer()
     }
 
     /// `txn`・`permit` を [`GatedWriteTxn`] にまとめ、永続ストレージなら commit 記録の frame を登録する。
@@ -1546,6 +1558,7 @@ impl Storage {
     /// `WriteLockTimeout`（`55P03`）。
     // tenant::partitioned_dml の実行器がチャンクごとに呼ぶ（Issue #1129 で結線）。
     pub(crate) fn begin_partitioned_chunk_txn(&self) -> Result<GatedWriteTxn> {
+        self.refuse_in_read_only_statement()?;
         let permit = self
             .writer_gate
             .acquire_yielding(crate::interrupt::effective_lock_wait(self.write_lock_wait))
@@ -1599,6 +1612,7 @@ impl Storage {
     /// 他者が保持していれば即座に `WriteLockTimeout`（`55P03`）を返す。取得後の扱いは
     /// [`Self::begin_explicit_write_txn`] と同一。
     pub(crate) fn begin_explicit_write_txn_nowait(&self) -> Result<GatedWriteTxn> {
+        self.refuse_in_read_only_statement()?;
         let permit = self
             .writer_gate
             .acquire(std::time::Duration::ZERO)

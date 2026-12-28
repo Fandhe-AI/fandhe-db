@@ -9,6 +9,8 @@
 
 ### Changed
 
+- `SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY` を、明示の `BEGIN` を伴わない文にも効かせた（Issue #4627・SQL-38・ERR-6 ポインタ。PG17 との差は [explicit-transaction.md](docs/design/explicit-transaction.md)「既定 READ ONLY の自動コミット・暗黙のトランザクション」）。公開 API に `SessionTransaction::enter_autocommit_block`・`leave_autocommit_block` を足した。
+  BREAKING CHANGE: 既定を READ ONLY にしたセッションでは、これまで成功していた明示の `BEGIN` を伴わない書き込みが `25006` になり、`SHOW transaction_read_only` は `on` を返す。書き込むには、先に `SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE` か `RESET ALL` で既定を戻す。
 - `AS` の無い `CASE` の既定の列名を、PostgreSQL 17 と同じく `ELSE` の式の名前（無ければ `case`）にした（Issue #4608・SQL-26 ポインタ。[case-coalesce-nullif.md](docs/design/case-coalesce-nullif.md)「既定の列名」）。`CASE` を包む `CAST` も同じ。公開 API の形の変更はない。
   BREAKING CHANGE: 結果・CTAS・新しいビュー・CTE の列名が `case` から変わる。同じ名前の `ORDER BY`・`DISTINCT ON` は入力列ではなく `CASE` の値を指し、同名の別の出力があれば `42702`、ウィンドウ関数との併用は `42601` になる。その名前を修飾付きと修飾なしの列キーの両方で書く形（`ORDER BY a, t.a`・`DISTINCT ON (a) ... ORDER BY t.a`）も `42601`。新しいビューは列名が重複すれば `42701`、既存ビューを同じ本文で `CREATE OR REPLACE` すると `42P16`。保存済みのビューと表の列名は変わらない。SQL／PL 関数の本文で列名 `"case"` を参照する形は書き換えが要る。
 - `set_config()`・`current_setting()` の引数の引用付き `"null"`・`"true"`・`"false"` を、定数ではなく列参照として拒否するようにした（Issue #4597・SQL-43 ポインタ。範囲は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P4 の実装（#4528）」）。公開 API の変更はない。

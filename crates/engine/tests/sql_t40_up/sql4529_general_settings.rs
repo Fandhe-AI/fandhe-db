@@ -221,12 +221,15 @@ fn transaction_read_only_follows_the_running_transaction() {
         }
         c.ok("SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE");
     }
-    // 既定の READ ONLY は自動コミットの文に効かないので `off`（書き込みを実際に受理する）。
+    // 既定の READ ONLY は自動コミットの文にも効く（PG17.11 と同じく `on` で、書き込みを拒否する。#4627）。
     c.ok("CREATE TABLE t (id INTEGER PRIMARY KEY)");
     c.ok("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY");
-    assert_eq!(observe(&mut c), "off");
+    assert_eq!(observe(&mut c), "on");
     assert_eq!(c.show("default_transaction_read_only"), "on");
-    c.ok("INSERT INTO t (id) VALUES (1) USING OPERATION_ID 'op-4529'");
+    let insert = "INSERT INTO t (id) VALUES (1) USING OPERATION_ID 'op-4529'";
+    assert_eq!(c.code(insert), "25006");
+    c.ok("SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE");
+    c.ok(insert);
 }
 
 #[test]
