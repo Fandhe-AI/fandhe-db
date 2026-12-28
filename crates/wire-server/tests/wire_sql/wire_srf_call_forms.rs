@@ -89,7 +89,7 @@ type Case = (
 #[test]
 fn describe_and_simple_query_agree_on_names_types_and_rows() {
     let (mut s, _g) = connect("wire-srf-call-forms");
-    let cases: [Case; 3] = [
+    let cases: [Case; 5] = [
         (
             "SELECT unnest(arr), generate_subscripts(arr, 1) FROM docs ORDER BY id",
             &[("unnest", OID_INT4), ("generate_subscripts", OID_INT4)],
@@ -104,6 +104,18 @@ fn describe_and_simple_query_agree_on_names_types_and_rows() {
             "SELECT a.id, row_number() OVER (ORDER BY a.id) AS n FROM docs a JOIN docs b ON a.id = b.id",
             &[("id", 1700), ("n", OID_INT8)],
             &[&["1", "1"]],
+        ),
+        (
+            "SELECT * FROM (SELECT unnest(arr) AS v, generate_subscripts(arr, 1) AS o FROM docs) t \
+             ORDER BY o",
+            &[("v", OID_INT4), ("o", OID_INT4)],
+            &[&["7", "1"], &["8", "2"]],
+        ),
+        (
+            "SELECT t.v, t.o FROM docs d JOIN (SELECT id, unnest(arr) AS v, \
+             generate_subscripts(arr, 1) AS o FROM docs) t ON d.id = t.id ORDER BY t.o",
+            &[("v", OID_INT4), ("o", OID_INT4)],
+            &[&["7", "1"], &["8", "2"]],
         ),
     ];
     for (sql, columns, rows) in cases {
