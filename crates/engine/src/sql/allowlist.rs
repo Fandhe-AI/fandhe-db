@@ -5830,8 +5830,10 @@ pub struct ValidatedScan {
     /// 別の列で並べ替わるのを防ぐ）。通常の文では空。
     pub(crate) physical_order_keys: Vec<usize>,
     /// `ORDER BY` で修飾付き（`t.col`）に書かれた列名。修飾は解析前に外れるため原文から拾う。
-    /// 読むのは採番の併用拒否（`sql::sequence_scan`）だけで、束縛には使わない。
+    /// 採番の併用拒否（`sql::sequence_scan`）と、`CASE` の暗黙の出力名より入力列を優先する束縛が読む。
     pub(crate) qualified_order_names: Vec<String>,
+    /// `ORDER BY` の式の中に修飾付きで書かれた列名（`sql::sequence_scan` の拒否判定だけが読む）。
+    pub(crate) qualified_order_expr_names: Vec<String>,
     /// `FETCH FIRST n ROWS WITH TIES`（SQL-56 (3)・Issue #1793）。最後の行と `ORDER BY` の
     /// 値が等しい行を結果へ加える。単一表のスカラー `ORDER BY` 広域取得だけが真になり、
     /// 束縛段（`sql::parser::bind_scan_with_dummy_flags`）が `BoundScan` へ伝える。
@@ -27353,6 +27355,7 @@ fn parse_set_branch(
             scalar_subquery_items: Vec::new(),
             physical_order_keys: Vec::new(),
             qualified_order_names: Vec::new(),
+            qualified_order_expr_names: Vec::new(),
             embedded_scalar_subqueries: Vec::new(),
             with_ties: false,
             distinct_on: None,
@@ -27397,6 +27400,7 @@ fn parse_set_branch(
                 scalar_subquery_items: Vec::new(),
                 physical_order_keys: Vec::new(),
                 qualified_order_names: Vec::new(),
+                qualified_order_expr_names: Vec::new(),
                 embedded_scalar_subqueries: Vec::new(),
                 with_ties: false,
                 distinct_on: None,
@@ -30648,7 +30652,11 @@ pub fn validate_sql(sql: &str, lookup: &impl TableLookup) -> Result<Statement, S
 fn with_qualified_order_names(mut statement: Statement, src: &[Token]) -> Statement {
     let names = super::qualified_column::qualified_order_names(src);
     match &mut statement {
-        Statement::Scan(scan) => scan.qualified_order_names = names,
+        Statement::Scan(scan) => {
+            scan.qualified_order_names = names;
+            scan.qualified_order_expr_names =
+                super::qualified_column::qualified_order_expr_names(src);
+        }
         Statement::Aggregate(aggregate) => {
             if let Some(group_by) = aggregate.group_by.as_mut() {
                 group_by.qualified_order_names = names;
@@ -30697,6 +30705,7 @@ fn build_scan_from_resolved(
             scalar_subquery_items,
             physical_order_keys: Vec::new(),
             qualified_order_names: Vec::new(),
+            qualified_order_expr_names: Vec::new(),
             embedded_scalar_subqueries: Vec::new(),
             with_ties: false,
             distinct_on: None,
@@ -30769,6 +30778,7 @@ fn build_scan_from_resolved(
                 scalar_subquery_items,
                 physical_order_keys,
                 qualified_order_names: Vec::new(),
+                qualified_order_expr_names: Vec::new(),
                 embedded_scalar_subqueries: Vec::new(),
                 with_ties: false,
                 distinct_on: None,
@@ -31211,7 +31221,8 @@ fn parse_with_main(
             limits,
         )?)
     } else if distinct_on_main {
-        MainShape::Scan(parse_distinct_on_main(main_tokens, limits)?)
+        let qualified = super::qualified_column::qualified_order_names(remaining);
+        MainShape::Scan(parse_distinct_on_main(main_tokens, &qualified, limits)?)
     } else if is_distinct_modifier(main_tokens, 1) {
         MainShape::Aggregate(parse_distinct_shape(main_tokens)?)
     } else if main_is_aggregate_select {
@@ -31253,6 +31264,7 @@ fn parse_with_main(
 /// FROM の解決（`42P01`）より後に報告するため [`ParsedScanShape`] に載せる。
 fn parse_distinct_on_main(
     tokens: &[Token],
+    qualified_order_names: &[String],
     limits: crate::nesting_limits::NestingLimits,
 ) -> Result<ParsedScanShape, SqlSurfaceError> {
     let (on_exprs, mut shape) = parse_distinct_on_shape(tokens, None, false, limits)?;
@@ -31261,9 +31273,10 @@ fn parse_distinct_on_main(
             "SELECT DISTINCT ON cannot be combined with aggregates, GROUP BY, HAVING or window functions",
         ));
     }
+    let key_projection = distinct_on_key_projection(&on_exprs, &shape, qualified_order_names)?;
     let mismatch = match super::distinct::check_distinct_on_order_prefix(
         &on_exprs,
-        &shape.projection,
+        &key_projection,
         &shape.order_by,
         &shape.order_keys,
     ) {
@@ -31274,8 +31287,11 @@ fn parse_distinct_on_main(
     if mismatch {
         shape.distinct_on_prefix_mismatch = Some(on_exprs);
     } else {
-        let projection = shape.projection.clone();
-        shape.distinct_on = Some(finalize_distinct_on(&on_exprs, &mut shape, &projection)?);
+        shape.distinct_on = Some(finalize_distinct_on(
+            &on_exprs,
+            &mut shape,
+            &key_projection,
+        )?);
     }
     Ok(shape)
 }
@@ -34138,10 +34154,7 @@ fn validate_distinct_on_select(
     let (on_exprs, mut shape) = parse_distinct_on_shape(tokens, subquery_ctx, false, limits)?;
     // FROM の存在確認（テーブル・ビュー。ビュー別名の書き換えより前に、利用者が書いた名前で比較する）。
     let resolved = super::view::resolve_from(lookup, &shape.table_name)?;
-    // 修飾付きで書かれたキーは、`CASE` の暗黙の出力名ではなく入力列を指す。
-    let key_projection =
-        super::parser::hide_qualified_case_aliases(&shape.projection, qualified_order_names)
-            .into_owned();
+    let key_projection = distinct_on_key_projection(&on_exprs, &shape, qualified_order_names)?;
     check_distinct_on_prefix(&on_exprs, &shape, &key_projection, &resolved, lookup)?;
     if !allow_exec {
         return Err(distinct_on_not_here(
@@ -34261,6 +34274,35 @@ fn parse_distinct_on_shape(
         ));
     };
     Ok((on_exprs, shape))
+}
+
+/// `DISTINCT ON` と `ORDER BY` のキーの名前解決に使う投影（最上位の文と `WITH` の主クエリが共有）。
+/// 修飾付きで書かれたキーは、`CASE` の暗黙の出力名ではなく入力列を指す。
+fn distinct_on_key_projection(
+    on_exprs: &[Expr],
+    shape: &ParsedScanShape,
+    qualified_order_names: &[String],
+) -> Result<Projection, SqlSurfaceError> {
+    let projection =
+        super::parser::hide_qualified_case_aliases(&shape.projection, qualified_order_names);
+    if let std::borrow::Cow::Owned(_) = &projection {
+        let on_keys = on_exprs.iter().filter_map(|e| match e {
+            Expr::Ident(name) => Some(name.as_str()),
+            _ => None,
+        });
+        // 並べ替えキーは `order_keys` があればそちらだけが正（`order_by` は同じ内容の写し）。
+        let mut keys: Vec<&str> = on_keys.collect();
+        if shape.order_keys.is_empty() {
+            keys.extend(shape.order_by.iter().map(|k| k.column.as_str()));
+        } else {
+            keys.extend(shape.order_keys.iter().filter_map(|k| match k {
+                ScanOrderKey::Column { key, .. } => Some(key.column.as_str()),
+                _ => None,
+            }));
+        }
+        super::parser::reject_mixed_qualification(&keys, qualified_order_names)?;
+    }
+    Ok(projection.into_owned())
 }
 
 /// FROM 解決後の検査。窓項目・投影のスカラーサブクエリは `0A000`。続けて `ORDER BY` 先頭一致（42P10）を
@@ -36550,6 +36592,7 @@ fn validate_copy_table_to_tokens(
         scalar_subquery_items: Vec::new(),
         physical_order_keys: Vec::new(),
         qualified_order_names: Vec::new(),
+        qualified_order_expr_names: Vec::new(),
         embedded_scalar_subqueries: Vec::new(),
         with_ties: false,
         distinct_on: None,

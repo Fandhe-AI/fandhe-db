@@ -2415,21 +2415,21 @@ pub(crate) fn hide_qualified_case_aliases<'a>(
     }
 }
 
-/// 修飾付きと同じ名前の列キーが 2 つ以上あると、どれが修飾付きかを区別できない。`CASE` の出力名と
-/// 入力列を取り違えないよう拒否する。
-fn reject_mixed_qualification<'a>(
-    keys: impl Iterator<Item = &'a str>,
-    capacity: usize,
+/// 同じ名前を修飾付きと修飾なしの両方で列キーに書くと、どれが修飾付きかを区別できない。`CASE` の
+/// 出力名と入力列を取り違えないよう拒否する。`qualified` は修飾付きのキー 1 つにつき 1 要素なので、
+/// 列キーの数がそれを上回る名前は修飾なしのキーを含む。
+pub(crate) fn reject_mixed_qualification(
+    keys: &[&str],
     qualified: &[String],
 ) -> Result<(), SqlSurfaceError> {
-    let mut seen: Vec<&str> = Vec::with_capacity(capacity.min(qualified.len()));
-    for name in keys.filter(|k| qualified.iter().any(|q| q == k)) {
-        if seen.contains(&name) {
-            return Err(SqlSurfaceError::unsupported(
-                "ORDER BY repeats a name both as a qualified and an output column",
-            ));
-        }
-        seen.push(name);
+    let mixed = qualified.iter().any(|name| {
+        keys.iter().filter(|k| **k == name.as_str()).count()
+            > qualified.iter().filter(|q| *q == name).count()
+    });
+    if mixed {
+        return Err(SqlSurfaceError::unsupported(
+            "ORDER BY repeats a name both as a qualified and an output column",
+        ));
     }
     Ok(())
 }
@@ -12841,12 +12841,17 @@ pub(crate) fn bind_scan_with_dummy_flags(
         };
     let key_projection =
         hide_qualified_case_aliases(stmt.projection(), &stmt.qualified_order_names);
-    if let std::borrow::Cow::Owned(Projection::Items(items)) = &key_projection {
-        let column_keys = raw_keys.iter().filter_map(|k| match k.as_ref() {
-            crate::sql::allowlist::ScanOrderKey::Column { key, .. } => Some(key.column.as_str()),
-            _ => None,
-        });
-        reject_mixed_qualification(column_keys, items.len(), &stmt.qualified_order_names)?;
+    if let std::borrow::Cow::Owned(_) = &key_projection {
+        let column_keys: Vec<&str> = raw_keys
+            .iter()
+            .filter_map(|k| match k.as_ref() {
+                crate::sql::allowlist::ScanOrderKey::Column { key, .. } => {
+                    Some(key.column.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        reject_mixed_qualification(&column_keys, &stmt.qualified_order_names)?;
     }
     let resolved_keys = resolve_scan_order_aliases(
         &key_projection,
@@ -13302,15 +13307,13 @@ fn bind_group_by_clause(
         .iter()
         .any(|(name, _)| clause.qualified_order_names.iter().any(|q| q == name))
     {
-        reject_mixed_qualification(
-            clause
-                .order_by
-                .iter()
-                .filter(|o| o.expr.is_none() && o.ordinal.is_none())
-                .map(|o| o.target.as_str()),
-            clause.order_by.len(),
-            &clause.qualified_order_names,
-        )?;
+        let column_keys: Vec<&str> = clause
+            .order_by
+            .iter()
+            .filter(|o| o.expr.is_none() && o.ordinal.is_none())
+            .map(|o| o.target.as_str())
+            .collect();
+        reject_mixed_qualification(&column_keys, &clause.qualified_order_names)?;
     }
     // `clause.order_by` の長さは構文段が `MAX_SCALAR_ORDER_KEYS` 以下へ検査済み。
     let mut order_by = Vec::with_capacity(clause.order_by.len());

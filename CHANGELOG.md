@@ -10,7 +10,7 @@
 ### Changed
 
 - `AS` の無い `CASE` の既定の列名を、PostgreSQL 17 と同じく `ELSE` の式の名前（無ければ `case`）にした（Issue #4608・SQL-26 ポインタ。[case-coalesce-nullif.md](docs/design/case-coalesce-nullif.md)「既定の列名」）。`CASE` を包む `CAST` も同じ。公開 API の形の変更はない。
-  BREAKING CHANGE: 結果・CTAS・新しいビュー・CTE の列名が `case` から変わる。同じ名前の `ORDER BY`・`DISTINCT ON` は入力列ではなく `CASE` の値を指し、同名の別の出力があれば `42702`、ウィンドウ関数との併用は `42601` になる。新しいビューは列名が重複すれば `42701`、既存ビューを同じ本文で `CREATE OR REPLACE` すると `42P16`。保存済みのビューと表の列名は変わらない。SQL／PL 関数の本文で列名 `"case"` を参照する形は書き換えが要る。
+  BREAKING CHANGE: 結果・CTAS・新しいビュー・CTE の列名が `case` から変わる。同じ名前の `ORDER BY`・`DISTINCT ON` は入力列ではなく `CASE` の値を指し、同名の別の出力があれば `42702`、ウィンドウ関数との併用は `42601` になる。その名前を修飾付きと修飾なしの列キーの両方で書く形（`ORDER BY a, t.a`・`DISTINCT ON (a) ... ORDER BY t.a`）も `42601`。新しいビューは列名が重複すれば `42701`、既存ビューを同じ本文で `CREATE OR REPLACE` すると `42P16`。保存済みのビューと表の列名は変わらない。SQL／PL 関数の本文で列名 `"case"` を参照する形は書き換えが要る。
 - `GROUP BY` を持つ JOIN の `DISTINCT ON` で、ON キーと `ORDER BY` に集計呼び出し 1 つ（選択リストに無い集計を含む）と `GROUP BY` キー列だけを読む組み込みの式を受理した（Issue #4586・SQL-25 ポインタ。判断は [select-distinct-on.md](docs/design/select-distinct-on.md) §10）。公開 API の変更はない。
   BREAKING CHANGE: 従来の `0A000`／`42601` が結果を返す。拒否のままの形も SQLSTATE が変わる（`GROUP BY` キー以外の列を読む式は `42803`、集計を含む未対応の `ORDER BY` キーは `42601` から `0A000`）。
 - 選択リストの `unnest`・`generate_subscripts`、`FROM` の `LATERAL` を付けない `unnest` と複数引数の `unnest`、JOIN の選択リストの順位付け窓関数を受理した（Issue #4533・SQL-62・SQL-64 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P10 の実装（#4533）」）。

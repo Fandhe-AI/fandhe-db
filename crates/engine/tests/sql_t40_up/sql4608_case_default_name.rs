@@ -365,3 +365,65 @@ fn derived_table_and_data_modifying_cte_use_the_same_names() {
                RETURNING a, CASE WHEN id = 1 THEN 9 ELSE a END) SELECT * FROM c";
     assert_eq!(code(&core, sql), "42702");
 }
+
+/// サブクエリの内側・`WITH` の主クエリでも、修飾したキーは入力列を指す。
+#[test]
+fn qualified_keys_stay_input_columns_in_nested_and_cte_queries() {
+    let (path, _g) = setup("sql4608-nested");
+    let core = open(&path);
+    let c = case_else("a");
+    let d = "CASE WHEN id = 1 THEN 2 ELSE a END";
+    let empty: [&str; 0] = [];
+    let sql =
+        format!("SELECT id FROM t WHERE a IN (SELECT {c} FROM t ORDER BY t.a LIMIT 1) LIMIT 10");
+    assert_eq!(column(&core, &sql, 0), empty, "{sql}");
+    for from in ["t ORDER BY t.a", "t AS x ORDER BY x.a"] {
+        let sql = format!(
+            "SELECT id FROM t WHERE a = (SELECT {c} FROM {from} LIMIT 1 OFFSET 1) LIMIT 10"
+        );
+        assert_eq!(column(&core, &sql, 0), ["2"], "{sql}");
+    }
+    let sql = format!(
+        "SELECT id FROM t WHERE a IN (SELECT a FROM t WHERE a IN \
+         (SELECT {c} FROM t ORDER BY t.a LIMIT 1) ORDER BY t.a) LIMIT 10"
+    );
+    assert_eq!(column(&core, &sql, 0), empty, "{sql}");
+    // 修飾しないキーは内側でも出力名を指す。
+    let sql =
+        format!("SELECT id FROM t WHERE a IN (SELECT {c} FROM t ORDER BY a LIMIT 1) LIMIT 10");
+    assert_eq!(column(&core, &sql, 0), ["2"], "{sql}");
+
+    let cte = "WITH q AS (SELECT id, a FROM t)";
+    for sql in [
+        format!("SELECT DISTINCT ON (abs(t.id - t.id), t.a) id, {d} FROM t LIMIT 10"),
+        format!("{cte} SELECT DISTINCT ON (q.a) id, {d} FROM q ORDER BY q.a LIMIT 10"),
+        format!("SELECT DISTINCT ON (s.a) id, {d} FROM (SELECT id, a FROM t) AS s ORDER BY s.a LIMIT 10"),
+        format!("SELECT DISTINCT ON (t.a) id, {d} FROM t ORDER BY t.a, id LIMIT 10"),
+        // ON の直後の項目が修飾付き・括弧付きのキー。
+        format!("SELECT DISTINCT ON (t.a) t.id, {d} FROM t LIMIT 10"),
+        format!("SELECT DISTINCT ON (t.a) t.id, {d} FROM t ORDER BY t.a LIMIT 10"),
+        format!("SELECT DISTINCT ON ((t.a)) t.id, {d} FROM t LIMIT 10"),
+    ] {
+        assert_eq!(column(&core, &sql, 0), ["1", "2", "3"], "{sql}");
+    }
+    // 式の中の修飾した列は、同じ名前の裸のキーを入力列へ変えない。
+    let sql = format!("SELECT id, {c} FROM t ORDER BY a, abs(t.a) LIMIT 10");
+    assert_eq!(column(&core, &sql, 0), ["2", "3", "1"]);
+    // `COLLATE` を付けたキーは式で、裸のキーは出力名を指したまま。
+    let sql = "SELECT id, CASE WHEN id = 1 THEN 'zz' ELSE u END FROM t \
+               ORDER BY u, t.u COLLATE \"C\" LIMIT 10";
+    assert_eq!(column(&core, sql, 0), ["2", "3", "1"]);
+    let sql = format!("SELECT id, {c} FROM t ORDER BY t.a, t.a LIMIT 10");
+    assert_eq!(column(&core, &sql, 0), ["1", "2", "3"]);
+    // intentional: docs/design/case-coalesce-nullif.md
+    for sql in [
+        format!("SELECT DISTINCT ON (a) id, {d} FROM t ORDER BY t.a LIMIT 10"),
+        format!("SELECT DISTINCT ON (t.a) id, {d} FROM t ORDER BY a LIMIT 10"),
+        format!("{cte} SELECT DISTINCT ON (a) id, {d} FROM q ORDER BY q.a LIMIT 10"),
+    ] {
+        assert_eq!(code(&core, &sql), "42601", "{sql}");
+    }
+    let sql = "SELECT DISTINCT ON (t.a) CASE WHEN a = 1 THEN 2 ELSE a END, count(*) FROM t \
+               GROUP BY a ORDER BY t.a";
+    assert_eq!(column(&core, sql, 0), ["2", "2", "3"]);
+}

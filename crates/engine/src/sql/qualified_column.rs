@@ -47,6 +47,8 @@ struct ScopeInfo {
     from_ref: TableRef,
     proj: (usize, usize),
     tail: (usize, usize),
+    /// 内側のスコープで、キー全体が修飾付きの列である位置。正規化せず内側の検証へ引き継ぐ。
+    keys: Vec<usize>,
 }
 
 /// 修飾列参照を非修飾へ正規化する。修飾が無ければ `Cow::Borrowed`。
@@ -142,6 +144,10 @@ pub(crate) fn normalize_single_table_qualifiers(
                 Err(e) => return Err(e),
             }
         };
+        // 内側の検証が自分で正規化し、修飾付きで書かれたことを `qualified_order_names` へ控える。
+        if own && info.keys.binary_search(&i).is_ok() {
+            continue;
+        }
         if own || outer_levels_up.is_some() {
             let buf = out.get_or_insert_with(|| tokens.to_vec());
             if let Some(slot) = buf.get_mut(i) {
@@ -210,20 +216,92 @@ pub(crate) fn normalize_single_table_qualifiers(
     })
 }
 
-/// 最上位の `ORDER BY` 以降と `DISTINCT ON (...)` に修飾付きで書かれた列名。正規化前のトークン列を渡す。
+/// 最上位の `ORDER BY`・`DISTINCT ON (...)` のキーに、修飾付きの列だけを書いた名前。
+/// 正規化前のトークン列を渡す。
 pub(crate) fn qualified_order_names(tokens: &[Token]) -> Vec<String> {
+    qualified_key_positions(tokens)
+        .into_iter()
+        .filter_map(|i| match tokens.get(i) {
+            Some(Token::QualifiedIdent { name, .. }) => Some(name.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `SELECT` から始まる `tokens` で、並べ替え・重複排除のキー全体が修飾付きの列 1 つである位置
+/// （昇順）。式の中の列（`abs(t.a)`・`t.a + 1`・`t.a COLLATE "C"`）は含めない（裸の同名キーは
+/// 出力名を指したまま）。
+fn qualified_key_positions(tokens: &[Token]) -> Vec<usize> {
+    let distinct_on = crate::sql::distinct::is_distinct_on_head(tokens, 1);
+    let mut depth = 0usize;
+    let mut in_on = false;
+    let mut in_order_by = false;
+    // キーの先頭にいる間だけ `Some`（値はキーが開いた括弧の数）。
+    let mut key_parens: Option<usize> = None;
+    let mut positions = Vec::new();
+    for (i, tok) in tokens.iter().enumerate() {
+        let parens = key_parens.take();
+        match tok {
+            Token::Punct('(') => {
+                depth = depth.saturating_add(1);
+                // `SELECT DISTINCT ON (` の `(`。
+                if distinct_on && i == 3 {
+                    in_on = true;
+                    key_parens = Some(0);
+                } else {
+                    key_parens = parens.map(|n| n.saturating_add(1));
+                }
+            }
+            Token::Punct(')') => {
+                depth = depth.saturating_sub(1);
+                in_on &= depth > 0;
+            }
+            Token::Punct(',') if (in_on && depth == 1) || (in_order_by && depth == 0) => {
+                key_parens = Some(0);
+            }
+            Token::Keyword(Keyword::By)
+                if depth == 0
+                    && i.checked_sub(1).and_then(|p| tokens.get(p))
+                        == Some(&Token::Keyword(Keyword::Order)) =>
+            {
+                in_order_by = true;
+                key_parens = Some(0);
+            }
+            Token::QualifiedIdent { .. }
+                if parens.is_some_and(|n| ends_key(tokens, i.saturating_add(1), n)) =>
+            {
+                positions.push(i);
+            }
+            _ => {}
+        }
+    }
+    positions
+}
+
+/// `at` から、キーが開いた `parens` 個の括弧を閉じた直後にキーが終わるか。続けてよい語は限定し、
+/// それ以外（演算子・`::`・`[`・`COLLATE` 等）は式の一部とみなす。
+fn ends_key(tokens: &[Token], at: usize, parens: usize) -> bool {
+    let close_end = at.saturating_add(parens);
+    let closed = tokens
+        .get(at..close_end)
+        .is_some_and(|t| t.iter().all(|t| *t == Token::Punct(')')));
+    closed
+        && match tokens.get(close_end) {
+            None | Some(Token::Punct(',' | ';' | ')') | Token::Keyword(Keyword::Limit)) => true,
+            Some(Token::Ident(w)) => ["asc", "desc", "nulls", "offset", "fetch", "using", "hint"]
+                .iter()
+                .any(|k| w.eq_ignore_ascii_case(k)),
+            _ => false,
+        }
+}
+
+/// 最上位の `ORDER BY` 以降で、キー全体ではなく式の中に修飾付きで書かれた列名（`sql::sequence_scan`
+/// が採番項目の出力名との重なりを拒否するために使う）。
+pub(crate) fn qualified_order_expr_names(tokens: &[Token]) -> Vec<String> {
+    let keys = qualified_key_positions(tokens);
     let mut depth = 0usize;
     let mut in_order_by = false;
     let mut names = Vec::new();
-    if crate::sql::distinct::is_distinct_on_head(tokens, 1) {
-        for tok in tokens.iter().skip(3) {
-            match tok {
-                Token::QualifiedIdent { name, .. } => names.push(name.clone()),
-                Token::Punct(')') => break,
-                _ => {}
-            }
-        }
-    }
     for (i, tok) in tokens.iter().enumerate() {
         match tok {
             Token::Punct('(') => depth = depth.saturating_add(1),
@@ -234,7 +312,11 @@ pub(crate) fn qualified_order_names(tokens: &[Token]) -> Vec<String> {
                     Some(Token::Keyword(Keyword::By))
                 );
             }
-            Token::QualifiedIdent { name, .. } if in_order_by => names.push(name.clone()),
+            Token::QualifiedIdent { name, .. }
+                if in_order_by && keys.binary_search(&i).is_err() =>
+            {
+                names.push(name.clone());
+            }
             _ => {}
         }
     }
@@ -550,6 +632,14 @@ fn scope_info(tokens: &[Token], scopes: &[Scope], idx: usize) -> Option<ScopeInf
         from_ref,
         proj: (start + 1, from_idx),
         tail: (tail_start, tail_end),
+        // 最上位のスコープは呼び出し側が正規化前のトークン列から控えるため、引き継がない。
+        keys: match scope.parent {
+            Some(_) => qualified_key_positions(body.get(start..)?)
+                .into_iter()
+                .map(|i| i.saturating_add(start))
+                .collect(),
+            None => Vec::new(),
+        },
     })
 }
 
