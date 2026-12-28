@@ -1072,5 +1072,6 @@ GRANT a, dep TO op WITH ADMIN TRUE; GRANT cr2, plain TO op WITH SET TRUE;
 | `SELECT id user` | 別名 | `42601`（`AS` なしの列別名は未対応） |
 | `SELECT * FROM user` | 値の 1 行を返す | 従来どおり表 `user` を読む |
 
+- 語によらない式の制限も残る（普通の列でも同じ。`reject.scn` に対照がある）。`WHERE` の `... = current_database()` と `length(...)::bigint` は `0A000`、`length(...)` の型は `float8`。
 - 更新前の版で、裸の語を列の参照として含む書き込みを `OPERATION_ID` つきで実行し、更新後に同じ文を再送すると、意味の変わった別の文として `22023` になる。
 - 以前の版で値の位置に裸の語を列・変数の名前として書いた関数は、書き出した DDL を復元すると `0A000` になる。以前の版で書き出した DDL に裸の語が残る場合も同じ。本文の語に引用符を付けて復元する。
