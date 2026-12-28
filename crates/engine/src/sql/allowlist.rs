@@ -26507,7 +26507,8 @@ fn parse_join_having(p: &mut Parser<'_>) -> Result<Vec<JoinHavingPredicate>, Sql
     Ok(preds)
 }
 
-/// `ORDER BY <キー> [ASC|DESC] {, ...}`（任意）。キーは列参照・出力位置と、`mode` が許す形。ベクトル順位付け形（距離演算子・関数呼び出し）との併用は対象外（`42601`。SQL-28）。
+/// `ORDER BY <キー> [ASC|DESC] {, ...}`（任意）。キーは列参照・出力位置と、`mode` が許す形。
+/// ベクトル順位付け形（距離演算子・関数呼び出し）との併用は対象外（`42601`。SQL-28）。
 fn parse_join_order_by(
     p: &mut Parser<'_>,
     mode: JoinKeyMode,
