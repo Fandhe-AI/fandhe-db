@@ -1,0 +1,304 @@
+//! `AS` の無い `CASE` の既定列名を `ELSE` の式から決める（SQL-26。Issue #4608。
+//! 設計記録: `docs/design/case-coalesce-nullif.md`）。
+//!
+//! 列名・エラーコードは PostgreSQL 17 の実測の絶対値で固定する。
+
+use engine::core::EngineCore;
+use engine::kernel::CpuScalarProvider;
+use engine::policy::PolicyContext;
+use engine::sql::allowlist::SqlSurfaceError;
+use engine::sql::exec::{Cell, ColumnMeta};
+use engine::sql::mode::SessionState;
+use engine::sql::SqlOutcome;
+use engine::storage::{Storage, Visibility};
+
+use crate::temp_db;
+use temp_db::{unique_db_path, CleanupGuard};
+
+fn open(path: &std::path::Path) -> EngineCore {
+    EngineCore::from_storage(
+        Storage::open(path).expect("open storage"),
+        Box::new(CpuScalarProvider),
+    )
+}
+
+fn run_as(core: &EngineCore, tenant: &str, sql: &str) -> Result<SqlOutcome, SqlSurfaceError> {
+    let ctx = PolicyContext::with_visibilities(tenant, [Visibility::Public, Visibility::Private])
+        .expect("valid tenant");
+    let mut session = SessionState::default();
+    session.allow_ddl();
+    core.execute_sql_in_session(&ctx, &mut session, sql)
+}
+
+fn run(core: &EngineCore, sql: &str) -> Result<SqlOutcome, SqlSurfaceError> {
+    run_as(core, "alice", sql)
+}
+
+fn ok(core: &EngineCore, sql: &str) -> SqlOutcome {
+    run(core, sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"))
+}
+
+fn code(core: &EngineCore, sql: &str) -> &'static str {
+    match run(core, sql) {
+        Ok(_) => panic!("must fail: {sql}"),
+        Err(e) => e.wire_code(),
+    }
+}
+
+/// 列名と、全セルを文字列にした行。
+fn table(core: &EngineCore, sql: &str) -> (Vec<String>, Vec<Vec<String>>) {
+    let q = match ok(core, sql) {
+        SqlOutcome::Query(q) => q,
+        other => panic!("{sql}: unexpected outcome {other:?}"),
+    };
+    let names = q
+        .columns
+        .iter()
+        .map(|c| match c {
+            ColumnMeta::Id => "id".to_string(),
+            ColumnMeta::AliasedId { name }
+            | ColumnMeta::Scalar { name, .. }
+            | ColumnMeta::Computed { name, .. }
+            | ColumnMeta::Record { name, .. } => name.clone(),
+        })
+        .collect();
+    let rows = q
+        .rows
+        .iter()
+        .map(|r| {
+            r.cells
+                .iter()
+                .map(|c| match c {
+                    Cell::SignedInteger(v) => v.to_string(),
+                    Cell::Integer(v) => v.to_string(),
+                    Cell::Text(v) => v.to_string(),
+                    Cell::Null => "NULL".to_string(),
+                    other => format!("{other:?}"),
+                })
+                .collect()
+        })
+        .collect();
+    (names, rows)
+}
+
+fn names(core: &EngineCore, sql: &str) -> Vec<String> {
+    table(core, sql).0
+}
+
+fn column(core: &EngineCore, sql: &str, at: usize) -> Vec<String> {
+    table(core, sql)
+        .1
+        .into_iter()
+        .map(|mut r| r.swap_remove(at))
+        .collect()
+}
+
+/// `t(id, a, u, arr)` を作る。`CASE WHEN id = 1 THEN 9 ELSE a END` の順は `a` の順と異なる。
+fn setup(label: &str) -> (std::path::PathBuf, CleanupGuard) {
+    let path = unique_db_path(label);
+    let guard = CleanupGuard(path.clone());
+    let core = open(&path);
+    ok(
+        &core,
+        "CREATE TABLE t (id INTEGER, a INTEGER, u TEXT, arr INTEGER[])",
+    );
+    for (id, a, u) in [(1, 1, "x"), (2, 2, "y"), (3, 3, "z")] {
+        ok(
+            &core,
+            &format!(
+                "INSERT INTO t (id, a, u, arr) VALUES ({id}, {a}, '{u}', ARRAY[{a}]) \
+                 USING OPERATION_ID 'op-{id}'"
+            ),
+        );
+    }
+    drop(core);
+    (path, guard)
+}
+
+fn case_else(else_expr: &str) -> String {
+    format!("CASE WHEN id = 1 THEN 9 ELSE {else_expr} END")
+}
+
+#[test]
+fn default_name_follows_the_else_expression() {
+    let (path, _g) = setup("sql4608-names");
+    let core = open(&path);
+    for (expr, want) in [
+        (case_else("a"), "a"),
+        (case_else("(a)"), "a"),
+        (case_else("arr[1]"), "arr"),
+        (case_else("abs(a)"), "abs"),
+        (case_else("coalesce(a, 0)"), "coalesce"),
+        (case_else("nullif(a, 1)"), "nullif"),
+        (case_else("CAST(a AS INTEGER)"), "a"),
+        (case_else("CASE WHEN id = 2 THEN 8 ELSE a END"), "a"),
+        (case_else("-a"), "case"),
+        (case_else("5"), "case"),
+        (case_else("NULL"), "case"),
+        (case_else("CAST(5 AS INTEGER)"), "case"),
+        (case_else("CASE WHEN id = 2 THEN 8 ELSE 5 END"), "case"),
+        ("CASE WHEN id = 1 THEN 9 END".to_string(), "case"),
+        ("CASE WHEN id = 1 THEN 'p' ELSE u END".to_string(), "u"),
+        ("CASE WHEN id = 1 THEN 'p' ELSE 'q' END".to_string(), "case"),
+        ("CASE a WHEN 1 THEN 9 ELSE a END".to_string(), "a"),
+        (
+            "CASE WHEN id = 1 THEN 9 ELSE EXTRACT(year FROM TIMESTAMP '2024-01-02 00:00:00') END"
+                .to_string(),
+            "extract",
+        ),
+        (
+            "CAST(CASE WHEN id = 1 THEN 'p' ELSE u END AS TEXT)".to_string(),
+            "u",
+        ),
+        (
+            "CAST(CASE WHEN id = 1 THEN 'p' ELSE 'q' END AS TEXT)".to_string(),
+            "text",
+        ),
+    ] {
+        let sql = format!("SELECT {expr} FROM t ORDER BY id LIMIT 10");
+        assert_eq!(names(&core, &sql), [want], "{sql}");
+        let sql = format!("SELECT {expr} AS z FROM t LIMIT 10");
+        assert_eq!(names(&core, &sql), ["z"], "{sql}");
+    }
+    for (sql, want) in [
+        ("SELECT CASE WHEN 1 = 1 THEN 1 ELSE abs(-2) END", "abs"),
+        (
+            "SELECT CASE WHEN count(*) > 0 THEN 1 ELSE sum(a) END FROM t",
+            "sum",
+        ),
+        (
+            "SELECT CASE WHEN count(*) > 0 THEN 1 ELSE count(*) END FROM t",
+            "count",
+        ),
+        (
+            "SELECT CASE WHEN count(*) > 0 THEN 1 ELSE sum(a) + 1 END FROM t",
+            "case",
+        ),
+        (
+            "SELECT CASE WHEN a > 0 THEN 1 ELSE a END FROM t GROUP BY a",
+            "a",
+        ),
+        (
+            "INSERT INTO t (id, a) VALUES (10, 10) USING OPERATION_ID 'op-ret' \
+             RETURNING CASE WHEN id = 1 THEN 9 ELSE a END",
+            "a",
+        ),
+    ] {
+        assert_eq!(names(&core, sql), [want], "{sql}");
+    }
+}
+
+#[test]
+fn order_by_output_name_sorts_by_the_case_value() {
+    let (path, _g) = setup("sql4608-order");
+    let core = open(&path);
+    let c = case_else("a");
+    // 出力名が `a` の CASE の値（9, 2, 3）で並ぶ。
+    let sql = format!("SELECT id, {c} FROM t ORDER BY a LIMIT 10");
+    assert_eq!(column(&core, &sql, 0), ["2", "3", "1"]);
+    // 修飾・式の形は入力列を指す。
+    for key in ["a + 0", "t.a"] {
+        let sql = format!("SELECT id, {c} FROM t ORDER BY {key} LIMIT 10");
+        assert_eq!(column(&core, &sql, 0), ["1", "2", "3"], "{key}");
+    }
+    let sql = format!("SELECT DISTINCT ON (a) id, {c} FROM t ORDER BY a LIMIT 10");
+    assert_eq!(column(&core, &sql, 0), ["2", "3", "1"]);
+    // 同じ名前の別の出力があれば曖昧。
+    let sql = format!("SELECT a, {c} FROM t ORDER BY a LIMIT 10");
+    assert_eq!(code(&core, &sql), "42702");
+    let sql = format!("SELECT {c} FROM t ORDER BY \"case\" LIMIT 10");
+    assert_eq!(code(&core, &sql), "42703");
+}
+
+#[test]
+fn grouped_order_by_output_name_sorts_by_the_case_value() {
+    let (path, _g) = setup("sql4608-group");
+    let core = open(&path);
+    let c = "CASE WHEN a = 1 THEN 9 ELSE a END";
+    let sql = format!("SELECT {c}, count(*) FROM t GROUP BY a ORDER BY a");
+    assert_eq!(column(&core, &sql, 0), ["2", "3", "9"]);
+    let sql = format!("SELECT {c}, count(*) FROM t GROUP BY a ORDER BY a DESC");
+    assert_eq!(column(&core, &sql, 0), ["9", "3", "2"]);
+    let sql = format!("SELECT a, {c} FROM t GROUP BY a ORDER BY a");
+    assert_eq!(code(&core, &sql), "42702");
+    // `HAVING` は入力列を指し続ける（キー列は数値比較の対象外）。
+    let sql = format!("SELECT {c} FROM t GROUP BY a HAVING a > 1");
+    assert_eq!(code(&core, &sql), "22000");
+}
+
+#[test]
+fn ctas_and_views_use_the_same_names_and_reject_duplicates() {
+    let (path, _g) = setup("sql4608-ctas");
+    let core = open(&path);
+    let c = case_else("a");
+    ok(&core, &format!("CREATE TABLE c AS SELECT {c} FROM t"));
+    assert_eq!(names(&core, "SELECT * FROM c LIMIT 1"), ["a"]);
+    let sql = format!("CREATE TABLE d AS SELECT a, {c} FROM t");
+    assert_eq!(code(&core, &sql), "42701");
+
+    ok(
+        &core,
+        &format!("CREATE VIEW v AS SELECT {c} FROM t LIMIT 10"),
+    );
+    ok(
+        &core,
+        "CREATE VIEW v2 AS SELECT CAST(CASE WHEN id = 1 THEN 'p' ELSE u END AS TEXT), id \
+         FROM t ORDER BY u DESC LIMIT 2",
+    );
+    ok(
+        &core,
+        &format!("CREATE VIEW v3(x) AS SELECT a, {c} FROM t LIMIT 10"),
+    );
+    let sql = format!("CREATE VIEW d AS SELECT a, {c} FROM t LIMIT 10");
+    assert_eq!(code(&core, &sql), "42701");
+    let sql = format!("CREATE VIEW d AS SELECT {c}, {c} FROM t");
+    assert_eq!(code(&core, &sql), "42701");
+    let sql =
+        "CREATE OR REPLACE VIEW v AS SELECT CASE WHEN id = 1 THEN 9 ELSE 5 END FROM t LIMIT 10";
+    assert_eq!(code(&core, sql), "42P16");
+    drop(core);
+
+    let core = open(&path);
+    assert_eq!(names(&core, "SELECT * FROM v"), ["a"]);
+    assert_eq!(names(&core, "SELECT a FROM v"), ["a"]);
+    assert_eq!(names(&core, "SELECT * FROM v2"), ["u", "id"]);
+    assert_eq!(column(&core, "SELECT * FROM v2", 1), ["3", "2"]);
+    assert_eq!(names(&core, "SELECT * FROM v3"), ["x", "a"]);
+    ok(&core, "ALTER TABLE t ADD COLUMN extra INTEGER");
+    assert_eq!(names(&core, "SELECT * FROM v"), ["a"]);
+}
+
+/// エラー応答は他テナントの行の有無に依存しない。
+#[test]
+fn name_errors_are_the_same_for_any_tenant() {
+    let (path, _g) = setup("sql4608-tenant");
+    let core = open(&path);
+    let c = case_else("a");
+    for sql in [
+        format!("SELECT a, {c} FROM t ORDER BY a LIMIT 10"),
+        format!("SELECT {c} FROM t ORDER BY \"case\" LIMIT 10"),
+        format!("CREATE TABLE d AS SELECT a, {c} FROM t"),
+    ] {
+        let err = |tenant| format!("{:?}", run_as(&core, tenant, &sql).expect_err("must fail"));
+        assert_eq!(err("alice"), err("bob"), "{sql}");
+    }
+}
+
+/// `ELSE` が内部名を持つ式に束縛される形でも、列名へ内部名を出さない。
+#[test]
+fn internal_names_never_become_column_names() {
+    let (path, _g) = setup("sql4608-internal");
+    let core = open(&path);
+    for sql in [
+        "SELECT CASE WHEN count(*) > 0 THEN 1 ELSE a + 1 END FROM t GROUP BY a + 1",
+        "SELECT CASE WHEN count(*) > 0 THEN 1 ELSE (a + 1) END FROM t GROUP BY a + 1",
+        "SELECT CASE WHEN id = 1 THEN 1 ELSE (SELECT max(a) FROM t) END FROM t LIMIT 10",
+        "SELECT CASE WHEN id = 1 THEN 1 ELSE a = ANY(arr) END FROM t LIMIT 10",
+    ] {
+        match run(&core, sql) {
+            Ok(SqlOutcome::Query(_)) => assert_eq!(names(&core, sql), ["case"], "{sql}"),
+            Ok(other) => panic!("{sql}: {other:?}"),
+            Err(_) => {}
+        }
+    }
+}
