@@ -15226,9 +15226,10 @@ impl EngineCore {
     > {
         // やり直すのは内側の読み取りだけ（記録と登録は包まない）。
         if !hold {
-            let outcome = self.run_with_schema_fn(ctx, session, schema_writer, inner, |s| {
-                self.execute_cursor_inner_query(ctx, s, inner, remaining_bytes, src)
-            })?;
+            let outcome =
+                self.run_with_schema_fn_for_cursor(ctx, session, schema_writer, inner, |s| {
+                    self.execute_cursor_inner_query(ctx, s, inner, remaining_bytes, src)
+                })?;
             return Ok((outcome, None));
         }
         let record = crate::sql::privilege_gate::read::require_read_privileges_declared_in_txn(
@@ -15251,9 +15252,10 @@ impl EngineCore {
         )?;
         #[cfg(test)]
         declare_stage_hook::fire(declare_stage_hook::DeclareStage::PremiseCaptured);
-        let outcome = self.run_with_schema_fn(ctx, session, schema_writer, inner, |s| {
-            self.execute_cursor_inner_query(ctx, s, inner, rows_budget, src)
-        })?;
+        let outcome =
+            self.run_with_schema_fn_for_cursor(ctx, session, schema_writer, inner, |s| {
+                self.execute_cursor_inner_query(ctx, s, inner, rows_budget, src)
+            })?;
         Ok((outcome, Some(premise)))
     }
 

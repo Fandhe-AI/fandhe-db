@@ -16,7 +16,7 @@ use crate::catalog::{CheckConstraint, TableSchema};
 use crate::declarative_filter::MetadataFilter;
 use crate::sql::allowlist::{ParsedCheck, SqlSurfaceError, WherePredicate};
 use crate::sql::expr_program::StackValue;
-use crate::sql::udf_call::{self, Expr, ValueFunctionKind};
+use crate::sql::udf_call::{self, Expr};
 use crate::sql::where_tree::{BoundConjunction, BoundOrGroup, Truth};
 use crate::tenant::TenantWriteError;
 

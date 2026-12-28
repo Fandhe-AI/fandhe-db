@@ -18,7 +18,8 @@ use crate::sql::explain_dml::ExplainDml;
 use crate::sql::insert_explain::ExplainInsertTarget;
 use crate::sql::mode::SessionState;
 use crate::sql::search_path::{
-    current_schema_fn_mode, SchemaFnMode, SchemaFnScope, SchemaFnValues,
+    current_schema_fn_mode, IdentityName, SchemaFnMode, SchemaFnScope, SchemaFnValues,
+    SessionIdentity,
 };
 use crate::sql::transaction::{SessionTransaction, TxnReadSource};
 use crate::sql::udf_call::Expr;
@@ -206,9 +207,12 @@ fn delete_calls(stmt: &DeleteStatement) -> bool {
 }
 
 fn expr_calls(expr: &Expr) -> bool {
-    crate::sql::const_select::expr_any(expr, &|e| {
-        matches!(e, Expr::Call { name, .. }
-            if crate::sql::udf_call::is_schema_fn_name(&name.to_ascii_lowercase()))
+    crate::sql::const_select::expr_any(expr, &|e| match e {
+        Expr::Call { name, .. } => {
+            crate::sql::udf_call::is_schema_fn_name(&name.to_ascii_lowercase())
+        }
+        Expr::ValueFunction { kind, .. } => kind.is_session_identity(),
+        _ => false,
     })
 }
 
@@ -284,7 +288,41 @@ impl EngineCore {
         writer: Option<&redb::WriteTransaction>,
     ) -> Result<SchemaFnValues, SqlSurfaceError> {
         let probe = |schema: &str| self.schema_visible_for_src(ctx, session, schema, writer);
-        crate::sql::search_path::resolve_schema_functions(session, &probe)
+        let values = crate::sql::search_path::resolve_schema_functions(session, &probe)?;
+        Ok(values.with_identity(self.session_identity(ctx, session, writer)?))
+    }
+
+    /// `current_user` 等の値。ロール名は呼び出し元テナントの範囲だけを ID で引く
+    /// （他テナントのロールには構造上届かない）。
+    fn session_identity(
+        &self,
+        ctx: &PolicyContext,
+        session: &SessionState,
+        writer: Option<&redb::WriteTransaction>,
+    ) -> Result<SessionIdentity, SqlSurfaceError> {
+        let tenant = ctx.tenant_id();
+        let name_of = |role: Option<u64>| -> Result<IdentityName, SqlSurfaceError> {
+            let Some(id) = role else {
+                return Ok(session
+                    .session_user()
+                    .map_or(IdentityName::Unavailable, |u| {
+                        IdentityName::Known(u.to_string())
+                    }));
+            };
+            let found = match writer {
+                Some(w) => crate::catalog::role::get_role_by_id_in_txn(w, tenant, id),
+                None => self.storage.role_by_id(tenant, id),
+            }
+            .map_err(crate::catalog::table_lookup_error)?;
+            Ok(found.map_or(IdentityName::RoleMissing, |def| {
+                IdentityName::Known(def.name)
+            }))
+        };
+        Ok(SessionIdentity {
+            current_user: name_of(session.current_role_id())?,
+            session_user: name_of(session.session_role_id())?,
+            catalog: Some(session.current_database().to_string()),
+        })
     }
 
     /// 2 関数を含む書き込み文（[`write_calls_schema_fn`]）の値を解決して張る。
@@ -301,6 +339,28 @@ impl EngineCore {
         }
         let values = self.schema_fn_values(ctx, session, writer)?;
         Ok(Some(SchemaFnScope::enter(SchemaFnMode::Values(values))))
+    }
+
+    /// `DECLARE` の内側の読み取り用。行は `DECLARE` の時点で確定し `FETCH` までに `SET ROLE` が
+    /// 変わりうるため、`current_user` 等は束縛が `0A000` で拒否する。
+    pub(super) fn run_with_schema_fn_for_cursor<T>(
+        &self,
+        ctx: &PolicyContext,
+        session: &mut SessionState,
+        writer: Option<&redb::WriteTransaction>,
+        stmt: &Statement,
+        run: impl FnMut(&mut SessionState) -> Result<T, SqlSurfaceError>,
+    ) -> Result<T, SqlSurfaceError> {
+        drive(
+            resolution(stmt),
+            session,
+            |s| {
+                Ok(self
+                    .schema_fn_values(ctx, s, writer)?
+                    .with_identity(SessionIdentity::default()))
+            },
+            run,
+        )
     }
 
     /// 読み取り文 `stmt` を `run` で実行する。2 関数の束縛に当たったら値を解決して 1 回だけやり直す。

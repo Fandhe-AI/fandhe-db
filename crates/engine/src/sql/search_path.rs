@@ -1123,9 +1123,67 @@ pub(crate) struct SchemaFnValues {
     explicit: Vec<String>,
     /// セッションに一時表があるか（暗黙の一時スキーマを `current_schemas(true)` に含める条件）。
     temp_visible: bool,
+    /// `current_user` 等の値。
+    identity: SessionIdentity,
+}
+
+/// ロール名・ユーザー名の解決結果。解決できない理由は、値を束縛した文だけがエラーにする。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum IdentityName {
+    Known(String),
+    /// 束縛中のロール ID の行が無い（削除済み）。ユーザー名へは代替しない。
+    RoleMissing,
+    /// セッションに名前が無い、または値を固定できない文（`DECLARE`）。
+    #[default]
+    Unavailable,
+}
+
+/// 1 文の間だけ有効な、セッションの識別情報。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SessionIdentity {
+    pub(crate) current_user: IdentityName,
+    pub(crate) session_user: IdentityName,
+    pub(crate) catalog: Option<String>,
+}
+
+impl SessionIdentity {
+    /// `kind` の値。削除済みロールは `42501`、名前が無い・固定できない文脈は `0A000`。
+    pub(crate) fn value(
+        &self,
+        kind: crate::sql::udf_call::ValueFunctionKind,
+    ) -> Result<String, SqlSurfaceError> {
+        use crate::sql::udf_call::ValueFunctionKind as K;
+        let unsupported = || SqlSurfaceError::FeatureNotSupported {
+            detail: format!("{} is not supported in this context", kind.as_sql()),
+        };
+        let name = match kind {
+            K::CurrentUser | K::User | K::CurrentRole => &self.current_user,
+            K::SessionUser => &self.session_user,
+            K::CurrentCatalog => return self.catalog.clone().ok_or_else(unsupported),
+            K::CurrentTimestamp
+            | K::CurrentDate
+            | K::CurrentTime
+            | K::LocalTimestamp
+            | K::LocalTime => return Err(unsupported()),
+        };
+        match name {
+            IdentityName::Known(n) => Ok(n.clone()),
+            IdentityName::RoleMissing => Err(SqlSurfaceError::InsufficientPrivilege),
+            IdentityName::Unavailable => Err(unsupported()),
+        }
+    }
 }
 
 impl SchemaFnValues {
+    pub(crate) fn identity(&self) -> &SessionIdentity {
+        &self.identity
+    }
+
+    pub(crate) fn with_identity(mut self, identity: SessionIdentity) -> Self {
+        self.identity = identity;
+        self
+    }
+
     /// `current_schema()` の値（明示リストの先頭。無ければ `None`）。
     pub(crate) fn current(&self) -> Option<&str> {
         self.explicit.first().map(String::as_str)
@@ -1180,6 +1238,7 @@ pub(crate) fn resolve_schema_functions(
     Ok(SchemaFnValues {
         explicit,
         temp_visible,
+        identity: SessionIdentity::default(),
     })
 }
 

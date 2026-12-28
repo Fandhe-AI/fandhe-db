@@ -823,6 +823,11 @@ pub enum ValueFunctionKind {
     CurrentTime,
     LocalTimestamp,
     LocalTime,
+    CurrentUser,
+    SessionUser,
+    User,
+    CurrentRole,
+    CurrentCatalog,
 }
 
 impl ValueFunctionKind {
@@ -834,6 +839,11 @@ impl ValueFunctionKind {
             "current_time" => Some(Self::CurrentTime),
             "localtimestamp" => Some(Self::LocalTimestamp),
             "localtime" => Some(Self::LocalTime),
+            "current_user" => Some(Self::CurrentUser),
+            "session_user" => Some(Self::SessionUser),
+            "user" => Some(Self::User),
+            "current_role" => Some(Self::CurrentRole),
+            "current_catalog" => Some(Self::CurrentCatalog),
             _ => None,
         }
     }
@@ -846,12 +856,29 @@ impl ValueFunctionKind {
             Self::CurrentTime => "current_time",
             Self::LocalTimestamp => "localtimestamp",
             Self::LocalTime => "localtime",
+            Self::CurrentUser => "current_user",
+            Self::SessionUser => "session_user",
+            Self::User => "user",
+            Self::CurrentRole => "current_role",
+            Self::CurrentCatalog => "current_catalog",
         }
     }
 
     /// 精度指定（`(p)`）を取りうる種別か（`CURRENT_DATE` は取らない）。
     pub fn accepts_precision(self) -> bool {
-        !matches!(self, Self::CurrentDate)
+        !matches!(self, Self::CurrentDate) && !self.is_session_identity()
+    }
+
+    /// セッションの識別情報を返す種別か（時刻の値関数とは受理する文脈が異なる）。
+    pub fn is_session_identity(self) -> bool {
+        matches!(
+            self,
+            Self::CurrentUser
+                | Self::SessionUser
+                | Self::User
+                | Self::CurrentRole
+                | Self::CurrentCatalog
+        )
     }
 
     /// `content_hash` 用の安定した 1 バイト識別子（変更禁止）。
@@ -862,6 +889,11 @@ impl ValueFunctionKind {
             Self::CurrentTime => 3,
             Self::LocalTimestamp => 4,
             Self::LocalTime => 5,
+            Self::CurrentUser => 6,
+            Self::SessionUser => 7,
+            Self::User => 8,
+            Self::CurrentRole => 9,
+            Self::CurrentCatalog => 10,
         }
     }
 }
@@ -2513,8 +2545,14 @@ pub(crate) fn first_non_builtin_call_with(
         }),
         // 現在時刻関数（SQL-37・Issue #1586）は組み込みだが、CHECK（TABLE-16）・連鎖ビュー本文
         // （TABLE-18）では決定的でないため禁止要素として報告する（`42601`）。
+        // セッションの識別情報は、値のスコープが開いている書き込み文だけが許す。
         Expr::ValueFunction { kind, .. } => {
-            if allow_current_time {
+            let allowed = if kind.is_session_identity() {
+                allow_schema_fns
+            } else {
+                allow_current_time
+            };
+            if allowed {
                 None
             } else {
                 Some(kind.as_sql())
@@ -4512,6 +4550,12 @@ fn validate_closed_expr(
         | Expr::IntervalLiteral(_)
         | Expr::TimeLiteral(_)
         | Expr::TimestampTzLiteral { .. } => Ok(()),
+        // 本体にセッションの識別情報は書けない（定義時点のセッションに依存させない）。
+        Expr::ValueFunction { kind, .. } if kind.is_session_identity() => {
+            Err(SqlSurfaceError::FeatureNotSupported {
+                detail: format!("{} is not supported in a function body", kind.as_sql()),
+            })
+        }
         // 時刻の値関数は呼び出し側の文脈（読み取り文）の時刻へ展開時に束縛される。
         Expr::ValueFunction { .. } => Ok(()),
     }
@@ -8261,6 +8305,11 @@ fn bind_value_function(
     env: &BindEnv<'_>,
 ) -> Result<(BoundExpr, ExprType), SqlSurfaceError> {
     match kind {
+        ValueFunctionKind::CurrentUser
+        | ValueFunctionKind::SessionUser
+        | ValueFunctionKind::User
+        | ValueFunctionKind::CurrentRole
+        | ValueFunctionKind::CurrentCatalog => bind_session_identity(kind),
         // `CURRENT_TIME` は戻り値が timetz（TIMETZ 未実装）のため `0A000` のまま。
         ValueFunctionKind::CurrentTime => Err(SqlSurfaceError::FeatureNotSupported {
             detail: "TIME WITH TIME ZONE values are not supported".to_string(),
@@ -8302,6 +8351,26 @@ fn bind_value_function(
             Ok((BoundExpr::Timestamp(micros), ExprType::Timestamp))
         }
     }
+}
+
+/// 裸の `current_user` 等を束縛時に確定した `text` の定数へ解決する。値は
+/// [`crate::sql::search_path::SchemaFnScope`] から読み、スコープが無い文脈は `0A000`（fail-closed）。
+fn bind_session_identity(
+    kind: ValueFunctionKind,
+) -> Result<(BoundExpr, ExprType), SqlSurfaceError> {
+    use crate::sql::search_path::{current_schema_fn_mode, SchemaFnMode};
+    let unsupported = || SqlSurfaceError::FeatureNotSupported {
+        detail: format!("{} is not supported in this context", kind.as_sql()),
+    };
+    let text = match current_schema_fn_mode().ok_or_else(unsupported)? {
+        SchemaFnMode::Unresolved(miss) => {
+            miss.set(true);
+            return Err(unsupported());
+        }
+        SchemaFnMode::TypesOnly => String::new(),
+        SchemaFnMode::Values(v) => v.identity().value(kind)?,
+    };
+    Ok((BoundExpr::Text(text), ExprType::Text))
 }
 
 /// `expr` が PostgreSQL の int4 になる式（int4 範囲の整数リテラル・INTEGER 列・

@@ -7585,6 +7585,9 @@ struct Parser<'a> {
     /// `Parser::new` が `Token::QuotedNull` 等を降格した複製を持つ間だけ、元のトークン列への 1 対 1 の
     /// 別名を `colref_sink` へ登録しておくガード（記録区間が無ければ何もしない）。
     _colref_alias: super::colref_sink::AliasGuard,
+    _colref_source_alias: super::colref_sink::AliasGuard,
+    /// [`Self::source`] の複製（引用付きのセッション値の語が無ければ `None`）。
+    source: Option<Vec<Token>>,
 }
 
 /// WHERE の式述語 1 葉の解析結果（[`Parser::parse_expression_predicate`]）。`<>` は式の AST に
@@ -7651,8 +7654,29 @@ impl<'a> Parser<'a> {
             std::borrow::Cow::Owned(copy) => super::colref_sink::register_alias(copy, original),
             std::borrow::Cow::Borrowed(_) => super::colref_sink::AliasGuard::none(),
         };
+        // 本文の切り出し用の複製。引用付きのセッション値の語は印を残し、切り出した先でも名前として
+        // 読ませる（降格した `tokens` から切り出すと裸の語＝値に化ける）。
+        let quoted_identity = |i: &usize| {
+            matches!(original.get(*i), Some(Token::QuotedNull(s))
+                if lexer::is_session_identity_keyword(s))
+        };
+        let source = quoted_null.iter().any(quoted_identity).then(|| {
+            let mut view = tokens.to_vec();
+            for i in quoted_null.iter().filter(|i| quoted_identity(i)) {
+                if let (Some(slot), Some(marked)) = (view.get_mut(*i), original.get(*i)) {
+                    *slot = marked.clone();
+                }
+            }
+            view
+        });
+        let _colref_source_alias = match &source {
+            Some(view) => super::colref_sink::register_alias(view, original),
+            None => super::colref_sink::AliasGuard::none(),
+        };
         Self {
             _colref_alias,
+            _colref_source_alias,
+            source,
             tokens,
             quoted_null,
             pos: 0,
@@ -7693,10 +7717,23 @@ impl<'a> Parser<'a> {
     }
 
     /// 位置 `idx` のトークンを列参照として `colref_sink` へ記録する（記録区間が無ければ何もしない）。
-    fn sink_mark(&self, idx: usize, role: super::colref_sink::Role) {
+    ///
+    /// 列名を直接読む経路はすべてここを通る。裸の `current_user` 等は値であって列名ではないため、
+    /// 式として読まない位置では `0A000` にし、同名の列の値を返さない。
+    fn sink_mark(&self, idx: usize, role: super::colref_sink::Role) -> Result<(), SqlSurfaceError> {
         if let Some(t) = self.tokens.get(idx) {
+            if let Token::Ident(name) = t {
+                if !self.quoted_null.contains(&idx)
+                    && crate::sql::lexer::is_session_identity_keyword(name)
+                {
+                    return Err(SqlSurfaceError::feature_not_supported(
+                        "current_user and similar values are not supported in this context",
+                    ));
+                }
+            }
             super::colref_sink::record(t, role);
         }
+        Ok(())
     }
 
     /// 現在位置のトークンがスコープ内変数の名前の `Ident` か（記録区間が無ければ常に偽）。
@@ -7719,10 +7756,13 @@ impl<'a> Parser<'a> {
     /// `false` で何も消費しない＝従来どおりの構文エラー経路へ進む）。呼び出し側は戻り値が真のとき
     /// 値の代わりにプレースホルダを返す（ガード下の AST は分類専用で実行しない）。
     fn take_scope_var_slot(&mut self) -> bool {
-        if !self.peek_is_scope_var_at(self.pos) {
+        if !self.peek_is_scope_var_at(self.pos)
+            || self
+                .sink_mark(self.pos, super::colref_sink::Role::LiteralSlot)
+                .is_err()
+        {
             return false;
         }
-        self.sink_mark(self.pos, super::colref_sink::Role::LiteralSlot);
         self.advance();
         true
     }
@@ -7827,7 +7867,7 @@ impl<'a> Parser<'a> {
                     )));
                 }
                 let inner_tokens = self
-                    .tokens
+                    .source()
                     .get(open_idx.saturating_add(1)..close_idx)
                     .ok_or_else(|| {
                         SqlSurfaceError::unsupported("malformed scalar subquery boundary")
@@ -8391,7 +8431,7 @@ impl<'a> Parser<'a> {
                 } else if next_is_op {
                     self.parse_projection_infix(0)?
                 } else {
-                    self.sink_mark(self.pos, super::colref_sink::Role::SelectItemBare);
+                    self.sink_mark(self.pos, super::colref_sink::Role::SelectItemBare)?;
                     let col = self.expect_ident()?;
                     // Issue #1540（SQL-42）: 裸の列・疑似列 `id` への `AS` 別名。
                     // 別名なしは従来どおり `Column`（`Projection::Columns` を保つ）。
@@ -8426,7 +8466,7 @@ impl<'a> Parser<'a> {
                 self.parse_projection_infix(0)?
             }
             _ => {
-                self.sink_mark(self.pos, super::colref_sink::Role::SelectItemBare);
+                self.sink_mark(self.pos, super::colref_sink::Role::SelectItemBare)?;
                 return Ok(SelectItem::Column(self.expect_ident()?));
             }
         };
@@ -8470,7 +8510,7 @@ impl<'a> Parser<'a> {
     /// 入れ子・逆向き・算術との合成は後続トークンの期待外れで従来どおり `42601` に落ちる。
     /// ORDER BY との一致検査は [`parse_select_shape`] の各出口と束縛段が行う。
     fn parse_projection_distance_item(&mut self) -> Result<SelectItem, SqlSurfaceError> {
-        self.sink_mark(self.pos, super::colref_sink::Role::Value);
+        self.sink_mark(self.pos, super::colref_sink::Role::Value)?;
         let column = self.expect_ident()?;
         let kind = match self.peek() {
             Some(Token::DistanceOp(kind)) => *kind,
@@ -8620,7 +8660,7 @@ impl<'a> Parser<'a> {
             SqlSurfaceError::unsupported("unmatched parenthesis in scalar subquery")
         })?;
         let inner_tokens = self
-            .tokens
+            .source()
             .get((open_idx + 1)..close_idx)
             .ok_or_else(|| SqlSurfaceError::unsupported("malformed scalar subquery boundary"))?
             .to_vec_registered();
@@ -8795,7 +8835,7 @@ impl<'a> Parser<'a> {
         if self.peek_contextual_keyword("PARTITION") {
             self.advance();
             self.expect_keyword(Keyword::By)?;
-            self.sink_mark(self.pos, super::colref_sink::Role::Value);
+            self.sink_mark(self.pos, super::colref_sink::Role::Value)?;
             partition_by.push(self.expect_ident()?);
             while matches!(self.peek(), Some(Token::Punct(','))) {
                 self.advance();
@@ -8804,7 +8844,7 @@ impl<'a> Parser<'a> {
                         "too many PARTITION BY columns",
                     ));
                 }
-                self.sink_mark(self.pos, super::colref_sink::Role::Value);
+                self.sink_mark(self.pos, super::colref_sink::Role::Value)?;
                 partition_by.push(self.expect_ident()?);
             }
         }
@@ -8816,7 +8856,7 @@ impl<'a> Parser<'a> {
                 if order_by.len() >= self.max_window_keys {
                     return Err(SqlSurfaceError::payload_too_large("too many ORDER BY keys"));
                 }
-                self.sink_mark(self.pos, super::colref_sink::Role::Value);
+                self.sink_mark(self.pos, super::colref_sink::Role::Value)?;
                 let column = self.expect_ident()?;
                 let descending = if self.peek_ident_matches("DESC") {
                     self.advance();
@@ -9681,7 +9721,7 @@ impl<'a> Parser<'a> {
         {
             return self.parse_aggregate_expr_item(None);
         }
-        self.sink_mark(self.pos, super::colref_sink::Role::SelectItemBare);
+        self.sink_mark(self.pos, super::colref_sink::Role::SelectItemBare)?;
         let column = self.expect_ident()?;
         let alias = if self.peek_ident_matches("AS") {
             self.advance();
@@ -9705,7 +9745,7 @@ impl<'a> Parser<'a> {
                 .get(self.pos.saturating_add(1))
                 .is_none_or(is_group_key_boundary);
         if is_plain_column || !self.allow_aggregate_expr_items {
-            self.sink_mark(self.pos, super::colref_sink::Role::GroupKey);
+            self.sink_mark(self.pos, super::colref_sink::Role::GroupKey)?;
             return Ok(RawGroupKey::Column(self.expect_ident()?));
         }
         let start = self.pos;
@@ -10320,7 +10360,7 @@ impl<'a> Parser<'a> {
                 other => (String::new(), Some(other), None),
             }
         } else {
-            self.sink_mark(self.pos, super::colref_sink::Role::OrderKey);
+            self.sink_mark(self.pos, super::colref_sink::Role::OrderKey)?;
             (self.expect_ident()?, None, None)
         })
     }
@@ -11855,7 +11895,7 @@ impl<'a> Parser<'a> {
         let head = self.pos;
         let leaf = self.try_parse_numeric_list_leaf_inner()?;
         if leaf.is_some() {
-            self.sink_mark(head, super::colref_sink::Role::WhereHead);
+            self.sink_mark(head, super::colref_sink::Role::WhereHead)?;
         }
         Ok(leaf)
     }
@@ -12070,7 +12110,7 @@ impl<'a> Parser<'a> {
             Some(ref p)
                 if !matches!(p, WherePredicate::Exists { .. } | WherePredicate::PredicateCall { .. })
         ) {
-            self.sink_mark(head, super::colref_sink::Role::WhereHead);
+            self.sink_mark(head, super::colref_sink::Role::WhereHead)?;
         }
         Ok(leaf)
     }
@@ -12113,7 +12153,7 @@ impl<'a> Parser<'a> {
                 SqlSurfaceError::unsupported("unmatched parenthesis in EXISTS subquery")
             })?;
             let inner_tokens = self
-                .tokens
+                .source()
                 .get((open_idx + 1)..close_idx)
                 .ok_or_else(|| SqlSurfaceError::unsupported("malformed EXISTS subquery boundary"))?
                 .to_vec_registered();
@@ -12140,7 +12180,7 @@ impl<'a> Parser<'a> {
                 SqlSurfaceError::unsupported("unmatched parenthesis in IN subquery")
             })?;
             let inner_tokens = self
-                .tokens
+                .source()
                 .get((open_idx + 1)..close_idx)
                 .ok_or_else(|| SqlSurfaceError::unsupported("malformed IN subquery boundary"))?
                 .to_vec_registered();
@@ -12180,7 +12220,7 @@ impl<'a> Parser<'a> {
                                 )
                             })?;
                     let inner_tokens = self
-                        .tokens
+                        .source()
                         .get((open_idx + 2)..close_idx)
                         .ok_or_else(|| {
                             SqlSurfaceError::unsupported("malformed ANY/ALL subquery boundary")
@@ -12228,7 +12268,7 @@ impl<'a> Parser<'a> {
                     SqlSurfaceError::unsupported("unmatched parenthesis in scalar subquery")
                 })?;
                 let inner_tokens = self
-                    .tokens
+                    .source()
                     .get((open_idx + 1)..close_idx)
                     .ok_or_else(|| {
                         SqlSurfaceError::unsupported("malformed scalar subquery boundary")
@@ -12438,7 +12478,7 @@ impl<'a> Parser<'a> {
                     SqlSurfaceError::unsupported("unmatched parenthesis in NOT IN subquery")
                 })?;
                 let inner_tokens = self
-                    .tokens
+                    .source()
                     .get((open_idx + 1)..close_idx)
                     .ok_or_else(|| {
                         SqlSurfaceError::unsupported("malformed NOT IN subquery boundary")
@@ -13420,7 +13460,15 @@ impl<'a> Parser<'a> {
                             }
                         }
                     }
-                    (Some(Token::Punct('(')), _, _) => None,
+                    (Some(Token::Punct('(')), _, _) => {
+                        // `current_user()` は PostgreSQL でも構文エラー。同名の関数へ落とさない。
+                        if kind.is_session_identity() {
+                            return Err(SqlSurfaceError::unsupported(
+                                "this value function does not take parentheses",
+                            ));
+                        }
+                        None
+                    }
                     _ => Some(None),
                 };
                 match precision {
@@ -13443,7 +13491,7 @@ impl<'a> Parser<'a> {
             }
             // `ON CONFLICT ... DO UPDATE SET` の右辺だけで有効な修飾列参照（SQL-49、Issue #1739）。
             Some(Token::QualifiedIdent { qualifier, name }) if self.upsert_table.is_some() => {
-                self.sink_mark(self.pos, super::colref_sink::Role::Value);
+                self.sink_mark(self.pos, super::colref_sink::Role::Value)?;
                 self.advance();
                 self.consume_expr_node()?;
                 self.resolve_upsert_qualified_column(&qualifier, name)
@@ -13451,7 +13499,7 @@ impl<'a> Parser<'a> {
             // `UPDATE ... SET <式> ... FROM` の右辺の修飾列参照（Issue #3296）。修飾の有無を保ったまま
             // プレースホルダへ置き換え、解決は束縛段に任せる（FROM 側の列も参照できる）。
             Some(Token::QualifiedIdent { qualifier, name }) if self.dml_from_set_refs.is_some() => {
-                self.sink_mark(self.pos, super::colref_sink::Role::Value);
+                self.sink_mark(self.pos, super::colref_sink::Role::Value)?;
                 self.advance();
                 self.consume_expr_node()?;
                 self.push_dml_from_set_ref(ColumnRef::qualified(qualifier, name))
@@ -13459,7 +13507,7 @@ impl<'a> Parser<'a> {
             // `UPDATE ... SET <式> ... FROM` の右辺だけで有効な修飾列参照（SQL-53 (b)、Issue #1754）。
             // `RETURNING` の式項目はこちらを使い、FROM 側の修飾は `0A000` のまま。
             Some(Token::QualifiedIdent { qualifier, name }) if self.dml_from_target.is_some() => {
-                self.sink_mark(self.pos, super::colref_sink::Role::Value);
+                self.sink_mark(self.pos, super::colref_sink::Role::Value)?;
                 self.advance();
                 self.consume_expr_node()?;
                 if self.dml_from_target.as_deref() == Some(qualifier.as_str()) {
@@ -13476,7 +13524,7 @@ impl<'a> Parser<'a> {
             Some(Token::QualifiedIdent { qualifier, name })
                 if super::colref_sink::is_scope_var(&qualifier) =>
             {
-                self.sink_mark(self.pos, super::colref_sink::Role::Value);
+                self.sink_mark(self.pos, super::colref_sink::Role::Value)?;
                 self.advance();
                 self.consume_expr_node()?;
                 Ok(Expr::Ident(name))
@@ -13495,14 +13543,14 @@ impl<'a> Parser<'a> {
                     self.parse_call_expr(name, depth)
                 } else if self.dml_from_set_refs.is_some() {
                     self.consume_expr_node()?;
-                    self.sink_mark(ident_at, super::colref_sink::Role::Value);
+                    self.sink_mark(ident_at, super::colref_sink::Role::Value)?;
                     self.push_dml_from_set_ref(ColumnRef::unqualified(name))
                 } else {
                     self.consume_expr_node()?;
                     if self.dml_from_target.is_some() {
                         self.dml_from_unqualified.push(name.clone());
                     }
-                    self.sink_mark(ident_at, super::colref_sink::Role::Value);
+                    self.sink_mark(ident_at, super::colref_sink::Role::Value)?;
                     Ok(Expr::Ident(name))
                 }
             }
@@ -14404,7 +14452,7 @@ impl<'a> Parser<'a> {
         match self.peek() {
             Some(Token::DistanceOp(kind)) => {
                 let kind = *kind;
-                self.sink_mark(name_at, super::colref_sink::Role::OrderKey);
+                self.sink_mark(name_at, super::colref_sink::Role::OrderKey)?;
                 self.advance();
                 let literal = self.expect_string_literal()?;
                 Ok((
@@ -14475,7 +14523,7 @@ impl<'a> Parser<'a> {
                 self.bit_distance_expr_allowed = prev_bit;
                 Key::Expr(parsed?)
             } else {
-                self.sink_mark(self.pos, super::colref_sink::Role::OrderKey);
+                self.sink_mark(self.pos, super::colref_sink::Role::OrderKey)?;
                 Key::Column(self.expect_ident()?)
             };
             if matches!(
@@ -14700,13 +14748,13 @@ impl<'a> Parser<'a> {
         match name.to_ascii_uppercase().as_str() {
             "HYBRID_RRF" | "HYBRID" => {
                 let mut args = Vec::new();
-                self.sink_mark(self.pos, super::colref_sink::Role::Value);
+                self.sink_mark(self.pos, super::colref_sink::Role::Value)?;
                 args.push(FunctionArg::Ident(self.expect_ident()?));
                 self.expect_punct(',')?;
                 args.push(FunctionArg::StringLiteral(self.expect_string_literal()?));
                 if matches!(self.peek(), Some(Token::Punct(','))) && !self.peek_named_arg_at(1) {
                     self.advance();
-                    self.sink_mark(self.pos, super::colref_sink::Role::Value);
+                    self.sink_mark(self.pos, super::colref_sink::Role::Value)?;
                     args.push(FunctionArg::Ident(self.expect_ident()?));
                     self.expect_punct(',')?;
                     args.push(FunctionArg::StringLiteral(self.expect_string_literal()?));
@@ -16039,7 +16087,7 @@ impl<'a> Parser<'a> {
         } else {
             // 加算形が確定したときだけ、右辺の左オペランド（既存行の列）と `EXCLUDED.<col>` の
             // オペランドを列参照として記録する（棄却した試行では記録しない）。
-            self.sink_mark(start, super::colref_sink::Role::Value);
+            self.sink_mark(start, super::colref_sink::Role::Value)?;
             if matches!(
                 parsed,
                 Ok(Some(UpsertValue::Add {
@@ -16047,7 +16095,7 @@ impl<'a> Parser<'a> {
                     ..
                 }))
             ) {
-                self.sink_mark(start.saturating_add(2), super::colref_sink::Role::Value);
+                self.sink_mark(start.saturating_add(2), super::colref_sink::Role::Value)?;
             }
         }
         parsed
@@ -16133,7 +16181,7 @@ impl<'a> Parser<'a> {
             if qualifier.eq_ignore_ascii_case("EXCLUDED")
                 && self.at_upsert_value_end(self.pos.saturating_add(1))
             {
-                self.sink_mark(self.pos, super::colref_sink::Role::Value);
+                self.sink_mark(self.pos, super::colref_sink::Role::Value)?;
                 self.advance();
                 return Ok((column, UpsertValue::Excluded(name)));
             }
@@ -18953,7 +19001,13 @@ impl<'a> Parser<'a> {
                 ValueFunctionKind::CurrentDate => Some(TimeDefault::CurrentDate),
                 ValueFunctionKind::LocalTime => Some(TimeDefault::LocalTime(precision)),
                 // `CURRENT_TIME` は timetz（未実装）のため従来の経路（0A000）に任せる。
-                ValueFunctionKind::CurrentTime => return Ok(None),
+                // セッションの識別情報は定数式の経路で拒否する。
+                ValueFunctionKind::CurrentTime
+                | ValueFunctionKind::CurrentUser
+                | ValueFunctionKind::SessionUser
+                | ValueFunctionKind::User
+                | ValueFunctionKind::CurrentRole
+                | ValueFunctionKind::CurrentCatalog => return Ok(None),
             };
         }
         if !self.time_default_tail_is_terminal(pos + consumed) {
@@ -19049,8 +19103,13 @@ impl<'a> Parser<'a> {
     /// 現在位置から末尾までの未消費トークン列（TABLE-18・SQL-23・TASK-205、
     /// Issue #909）。`CREATE VIEW <name> AS <body>` の `<body>` 部分を
     /// [`parse_view_body`] へ独立した文として渡すために使う。
+    /// 本文を切り出して別の解析・保存へ渡すときの元。`tokens` と位置が 1 対 1。
+    fn source(&self) -> &[Token] {
+        self.source.as_deref().unwrap_or(&self.tokens)
+    }
+
     fn remaining(&self) -> &[Token] {
-        match self.tokens.get(self.pos..) {
+        match self.source().get(self.pos..) {
             Some(rest) => rest,
             None => &[],
         }
@@ -20302,14 +20361,33 @@ pub(crate) fn classify_view_body_opts(
 
 /// トークン列（定義の本文または文全体）が `current_schema(`・`current_schemas(` の呼び出しを含むか。
 pub(crate) fn body_calls_schema_fn(tokens: &[Token]) -> bool {
-    tokens.windows(2).any(|w| {
-        let name = match w.first() {
-            Some(Token::Ident(n)) => n,
-            Some(Token::QualifiedIdent { name, .. }) => name,
-            _ => return false,
-        };
-        matches!(w.get(1), Some(Token::Punct('(')))
-            && crate::sql::udf_call::is_schema_fn_name(&name.to_ascii_lowercase())
+    body_uses_session_identity(tokens)
+        || tokens.windows(2).any(|w| {
+            let name = match w.first() {
+                Some(Token::Ident(n)) => n,
+                Some(Token::QualifiedIdent { name, .. }) => name,
+                _ => return false,
+            };
+            matches!(w.get(1), Some(Token::Punct('(')))
+                && crate::sql::udf_call::is_schema_fn_name(&name.to_ascii_lowercase())
+        })
+}
+
+/// 裸の `current_user` 等が値の位置にあるか（引用付きは `QuotedNull`、修飾は `QualifiedIdent`）。
+/// 直前が別名・relation 名を置く語の位置は名前として除く。過大判定は照会が増えるか拒否になるだけ。
+fn body_uses_session_identity(tokens: &[Token]) -> bool {
+    tokens.iter().enumerate().any(|(i, t)| {
+        let Token::Ident(name) = t else { return false };
+        if !crate::sql::lexer::is_session_identity_keyword(name) {
+            return false;
+        }
+        match i.checked_sub(1).and_then(|j| tokens.get(j)) {
+            Some(Token::Keyword(super::lexer::Keyword::From)) => false,
+            Some(Token::Ident(prev)) => !["AS", "JOIN", "INTO", "UPDATE", "TABLE"]
+                .iter()
+                .any(|k| prev.eq_ignore_ascii_case(k)),
+            _ => true,
+        }
     })
 }
 
@@ -21485,7 +21563,11 @@ fn validate_view_body_for_storage(
     // 新しく作る本文は 2 関数を持てない。保存済みの本文を読む分類には置かない（下の `DISTINCT ON` と同じ理由）。
     if body_calls_schema_fn(body_tokens) {
         return Err(SqlSurfaceError::feature_not_supported(
-            "current_schema() is not supported in this context",
+            if body_uses_session_identity(body_tokens) {
+                "current_user and similar values are not supported in this context"
+            } else {
+                "current_schema() is not supported in this context"
+            },
         ));
     }
     let kind = classify_view_body_opts(
@@ -23291,7 +23373,7 @@ impl Parser<'_> {
         let lone = self.ends_setval_arg(self.pos.saturating_add(1));
         // PL/pgSQL の単独の変数は分類専用のプレースホルダで受け、置換後に再検証する。
         if lone && self.peek_is_scope_var_at(self.pos) {
-            self.sink_mark(self.pos, super::colref_sink::Role::SequenceValue);
+            self.sink_mark(self.pos, super::colref_sink::Role::SequenceValue)?;
             self.advance();
             return Ok(SetvalArg::Value(0));
         }
@@ -23374,7 +23456,7 @@ impl Parser<'_> {
                 Some(Token::Punct('('))
             );
             if !called && (self.peek_is_scope_var_at(i) || self.peek_is_scope_record_at(i)) {
-                self.sink_mark(i, super::colref_sink::Role::SequenceExpr);
+                self.sink_mark(i, super::colref_sink::Role::SequenceExpr)?;
             }
         }
         if !self.ends_setval_arg(self.pos) {
@@ -24821,7 +24903,7 @@ impl<'a> Parser<'a> {
             self.peek(),
             Some(Token::Ident(_) | Token::QuotedBoolWord(_) | Token::QualifiedIdent { .. })
         ) {
-            self.sink_mark(self.pos, role);
+            self.sink_mark(self.pos, role)?;
         }
         match self.advance() {
             // 引用付き `"true"`／`"false"` は列名（従来経路。Issue #1526・PR #2297 指摘）。
@@ -29010,7 +29092,7 @@ fn parse_distinct_shape(tokens: &[Token]) -> Result<ParsedAggregateShape, SqlSur
     let mut columns: Vec<String> = Vec::new();
     let mut items: Vec<AggregateSelectItem> = Vec::new();
     loop {
-        p.sink_mark(p.pos, super::colref_sink::Role::SelectItemBare);
+        p.sink_mark(p.pos, super::colref_sink::Role::SelectItemBare)?;
         let column = p.expect_ident()?;
         let alias = if p.peek_ident_matches("AS") {
             p.advance();

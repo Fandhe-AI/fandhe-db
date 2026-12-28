@@ -2611,9 +2611,10 @@ fn prefix_mismatch_code_follows_name_resolution() {
         ("GRP", "", "42703", "42703"),
         ("grp, ID", "", "42703", "42703"),
         ("grp, current_schema", "", "42703", "42703"),
-        ("grp, current_user", "", "42703", "42703"),
+        // 裸の `current_user` は値（Issue #4609）。セッションを持たない入口には名前が無い。
+        ("grp, current_user", "", "0A000", "42P10"),
         ("grp", " WHERE GRP = 'k'", "42703", "42703"),
-        ("grp", " WHERE grp = current_user", "42703", "42703"),
+        ("grp", " WHERE grp = current_user", "0A000", "42P10"),
         ("grp, current_date", "", "0A000", "42P10"),
         ("grp, CAST(id AS text)", "", "0A000", "42P10"),
     ];
@@ -2626,13 +2627,13 @@ fn prefix_mismatch_code_follows_name_resolution() {
         }
     }
     // `DISTINCT ON` を外した同じ形も、名前の解決は同じ。
-    for sql in [
-        "SELECT GRP FROM dv",
-        "SELECT grp, current_user FROM dv",
-        "SELECT grp, current_schema FROM vn",
-    ] {
+    for sql in ["SELECT GRP FROM dv", "SELECT grp, current_schema FROM vn"] {
         assert_eq!(code(sql), Err("42703".to_string()), "{sql}");
     }
+    assert_eq!(
+        code("SELECT grp, current_user FROM dv"),
+        Err("0A000".to_string())
+    );
     // 列別名（ビュー・CTE・派生表）は別名が公開名で、元の列名は見えない。
     exec_ddl(
         &core,

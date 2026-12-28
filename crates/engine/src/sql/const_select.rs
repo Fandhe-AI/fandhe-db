@@ -361,6 +361,7 @@ fn is_schema_fn_leaf(expr: &Expr) -> bool {
         Expr::Call { name, .. } => {
             crate::sql::udf_call::is_schema_fn_name(&name.to_ascii_lowercase())
         }
+        Expr::ValueFunction { kind, .. } => kind.is_session_identity(),
         _ => false,
     }
 }
