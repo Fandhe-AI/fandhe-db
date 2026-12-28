@@ -690,6 +690,72 @@ fn join_body_output_is_bounded_by_the_result_row_limit() {
     assert!(out.starts_with("54000|"), "{out}");
 }
 
+fn integer_world(label: &str) -> (EngineCore, crate::temp_db::CleanupGuard) {
+    let (core, g) = world(label, false);
+    for q in [
+        "CREATE TABLE a (id BIGINT PRIMARY KEY, n INTEGER, s TEXT)",
+        "CREATE TABLE b (id BIGINT PRIMARY KEY, n INTEGER)",
+        "INSERT INTO a (id, n, s) VALUES (1, 10, 'x'), (2, -20, 'y'), (3, NULL, 'z')",
+        "INSERT INTO b (id, n) VALUES (1, 10), (2, 30)",
+    ] {
+        auto(&core, "alice", q);
+    }
+    (core, g)
+}
+
+/// SELECT の JOIN の WHERE は、実表の整数列の等値を最上位の `AND` で受理する。
+#[test]
+fn integer_equality_in_a_join_where_matches_pg() {
+    let (core, _g) = integer_world("sql4532-inteq");
+    let mut s = session_for("alice");
+    let mut q = |sql: &str| run(&core, &mut s, sql);
+    let from = "FROM a LEFT JOIN b ON a.id = b.id";
+    assert_eq!(
+        q(&format!("SELECT a.s {from} WHERE a.n = 10 ORDER BY a.s")),
+        "rows [[Text(\"x\")]]"
+    );
+    assert_eq!(
+        q(&format!("SELECT a.s {from} WHERE a.n = -20 AND a.id = 2")),
+        "rows [[Text(\"y\")]]"
+    );
+    assert_eq!(q(&format!("SELECT a.s {from} WHERE a.n = 99")), "rows []");
+    // NULL を補う側の列への等値は、内部結合と同じ結果になる。
+    assert_eq!(
+        q(&format!("SELECT a.s {from} WHERE b.n = 30")),
+        "rows [[Text(\"y\")]]"
+    );
+    // `FULL` の統合列は WHERE の葉の種類に依らず参照できない（既存の制約）。
+    for kind in ["", "LEFT", "RIGHT"] {
+        assert_eq!(
+            q(&format!(
+                "SELECT a.s FROM a {kind} JOIN b USING (n) WHERE n = 10"
+            )),
+            "rows [[Text(\"x\")]]",
+            "{kind}"
+        );
+    }
+    for (sql, code) in [
+        (
+            format!("SELECT a.s {from} WHERE a.n = 1 OR a.n = 10"),
+            "42601",
+        ),
+        (format!("SELECT a.s {from} WHERE NOT a.n = 10"), "42601"),
+        (
+            "SELECT a.s FROM a JOIN b ON a.id = b.id AND a.n = 10".into(),
+            "42601",
+        ),
+        (format!("SELECT a.s {from} WHERE a.n = 1.5"), "42601"),
+        (
+            "SELECT a.s FROM a JOIN (SELECT id, n FROM b) AS d ON a.id = d.id WHERE d.n = 10"
+                .into(),
+            "0A000",
+        ),
+    ] {
+        let out = q(&sql);
+        assert!(out.starts_with(&format!("{code}|")), "{sql}: {out}");
+    }
+}
+
 /// DDL を積んだ Tx では、JOIN の入力は読める。単独の形は固定の拒否。
 // tracked: #3533
 #[test]

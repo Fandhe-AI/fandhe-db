@@ -1236,6 +1236,25 @@ pub(super) fn build_plan<'a>(
         for c in &conjuncts {
             refs_mask(c, &b.scope)?;
         }
+        // 整数等値の葉は実表の列だけを受理する。CTE・派生表の列は拒否する（DML の畳み込みは CTE 入力を持たない）。
+        if let Some(inputs) = validated.cte_inputs.as_deref() {
+            for c in &conjuncts {
+                if !matches!(
+                    c,
+                    JoinWhereExpr::Leaf(JoinWherePredicate::NumericCompare { .. })
+                ) {
+                    continue;
+                }
+                let mask = refs_mask(c, &b.scope)?;
+                for (r, slot) in inputs.relation_slot.iter().enumerate() {
+                    if slot.is_some() && mask & relation_bit(r)? != 0 {
+                        return Err(SqlSurfaceError::feature_not_supported(
+                            "integer comparison on a derived table or CTE column is not supported in JOIN WHERE",
+                        ));
+                    }
+                }
+            }
+        }
         for c in conjuncts {
             let strict = strict_mask(c, &b.scope)?;
             for r in 0..relations.len() {

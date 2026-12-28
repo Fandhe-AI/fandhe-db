@@ -25657,6 +25657,7 @@ fn parse_join_on_conditions(
         dml_leaves: false,
         dml_ext: false,
         schema_fn: select_join,
+        int_eq: false,
     };
     let mut leaves = 0usize;
     parse_join_where_or(p, 0, &mut leaves, &cap, false)
@@ -25703,8 +25704,29 @@ fn parse_join_where(p: &mut Parser<'_>) -> Result<JoinWhereExpr, SqlSurfaceError
         dml_leaves: false,
         dml_ext: false,
         schema_fn: true,
+        int_eq: true,
     };
-    parse_join_where_or(p, 0, &mut leaves, &cap, false)
+    let expr = parse_join_where_or(p, 0, &mut leaves, &cap, false)?;
+    check_integer_equality_position(&expr)?;
+    Ok(expr)
+}
+
+/// `SELECT` の JOIN の WHERE の整数等値は、最上位の `AND` の要素だけで受理する。`OR` の内側は `42601`。
+fn check_integer_equality_position(expr: &JoinWhereExpr) -> Result<(), SqlSurfaceError> {
+    fn contains(expr: &JoinWhereExpr) -> bool {
+        match expr {
+            JoinWhereExpr::Leaf(p) => matches!(p, JoinWherePredicate::NumericCompare { .. }),
+            JoinWhereExpr::And(ch) | JoinWhereExpr::Or(ch) => ch.iter().any(contains),
+        }
+    }
+    match expr {
+        JoinWhereExpr::Leaf(_) => Ok(()),
+        JoinWhereExpr::And(ch) => ch.iter().try_for_each(check_integer_equality_position),
+        JoinWhereExpr::Or(_) if contains(expr) => Err(SqlSurfaceError::unsupported(
+            "integer comparison in JOIN WHERE is only supported as an AND condition",
+        )),
+        JoinWhereExpr::Or(_) => Ok(()),
+    }
 }
 
 /// `MERGE` の ON・WHEN 条件（Issue #3295）。[`parse_join_where`] と同じ論理木文法で、葉に数値リテラルとの
@@ -25718,6 +25740,7 @@ fn parse_join_where_dml(p: &mut Parser<'_>) -> Result<JoinWhereExpr, SqlSurfaceE
         dml_leaves: true,
         dml_ext: false,
         schema_fn: false,
+        int_eq: false,
     };
     parse_join_where_or(p, 0, &mut leaves, &cap, false)
 }
@@ -25733,6 +25756,7 @@ fn parse_join_where_dml_from(p: &mut Parser<'_>) -> Result<JoinWhereExpr, SqlSur
         dml_leaves: true,
         dml_ext: true,
         schema_fn: false,
+        int_eq: false,
     };
     parse_join_where_or(p, 0, &mut leaves, &cap, false)
 }
@@ -25748,6 +25772,8 @@ struct LeafCap {
     dml_ext: bool,
     /// `current_schema` 系を右辺に持つ葉（`SELECT` の JOIN 専用）を受理するか。
     schema_fn: bool,
+    /// `<列> = <整数リテラル>`（`SELECT` の JOIN の WHERE 専用）を受理するか。
+    int_eq: bool,
 }
 
 /// `negated` は直上に奇数個の `NOT` があること。真のとき `OR` は `AND` に、`AND` は `OR` に読み替える
@@ -25935,10 +25961,33 @@ fn parse_join_where_leaf_expr(
             JoinWhereExpr::Or(branches)
         });
     }
-    Ok(JoinWhereExpr::Leaf(parse_join_where_leaf(
+    let column = p.parse_join_colref()?;
+    if cap.int_eq
+        && matches!(p.peek(), Some(Token::Punct('=')))
+        && integer_literal_at(p, p.pos.saturating_add(1))
+    {
+        p.advance(); // =
+        let value = p.expect_signed_number("JOIN WHERE comparison")?;
+        return Ok(JoinWhereExpr::Leaf(JoinWherePredicate::NumericCompare {
+            column,
+            op: BinOp::Eq,
+            value,
+        }));
+    }
+    Ok(JoinWhereExpr::Leaf(parse_join_where_leaf_after_column(
         p,
         cap.dml_leaves,
+        column,
     )?))
+}
+
+/// `pos` から整数リテラル（`-` は任意。小数・指数は含まない）が始まるか。
+fn integer_literal_at(p: &Parser<'_>, pos: usize) -> bool {
+    let digits = match p.tokens.get(pos) {
+        Some(Token::Punct('-')) => p.tokens.get(pos.saturating_add(1)),
+        other => other,
+    };
+    matches!(digits, Some(Token::Number(n)) if n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// `pos + n` から `(current_schemas(` が始まるか（添字形の先頭）。
@@ -37224,7 +37273,6 @@ mod tests {
         assert_eq!(e.wire_code(), "54000");
         let lookup = catalog_with(&["a", "b"]);
         for sql in [
-            "SELECT * FROM a JOIN b ON a.id = b.id WHERE a.n = 1 LIMIT 1",
             "SELECT * FROM a JOIN b ON a.id = b.id WHERE a.n > 1 LIMIT 1",
             "SELECT * FROM a JOIN b ON a.id = b.id WHERE b.m IS NULL LIMIT 1",
             "SELECT * FROM a JOIN b ON a.id = b.id AND a.n IS NULL LIMIT 1",
