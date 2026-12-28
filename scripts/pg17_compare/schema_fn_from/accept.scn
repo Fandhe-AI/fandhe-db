@@ -34,8 +34,7 @@ Q SELECT a.ns, current_schema(), count(*) FROM n4530 a JOIN m4530 b ON a.id = b.
 Q CREATE TABLE ar4530 (id integer primary key, tags text[])
 Q INSERT INTO ar4530 VALUES (1, ARRAY['x','y']), (2, NULL), (3, ARRAY['z'])
 Q SELECT a.tags, current_schema() FROM ar4530 a JOIN ar4530 b ON a.id = b.id ORDER BY a.id
-Q SELECT current_schema(), a.tags AS t, b.tags, a.id FROM ar4530 a LEFT JOIN ar4530 b ON a.id = b.id + 1 ORDER BY a.id
-Q SELECT a.tags, current_schema(), count(*) FROM ar4530 a JOIN ar4530 b ON a.id = b.id GROUP BY a.tags ORDER BY a.tags
+Q SELECT current_schema(), a.tags AS t, b.id FROM ar4530 a RIGHT JOIN n4530 b ON a.id = b.id ORDER BY b.id
 # === 値が左の JOIN の条件
 Q SELECT a.id FROM n4530 a JOIN m4530 b ON a.id = b.id WHERE current_schema() = a.ns ORDER BY a.id
 Q SELECT a.id FROM n4530 a JOIN m4530 b ON a.id = b.id AND (current_schemas(false))[2] = b.ns ORDER BY a.id
