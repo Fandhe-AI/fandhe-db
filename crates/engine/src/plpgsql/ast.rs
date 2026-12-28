@@ -40,6 +40,8 @@ pub(crate) struct ParseOptions {
     pub(crate) returns: ReturnShape,
     pub(crate) max_nesting_depth: usize,
     pub(crate) max_body_bytes: usize,
+    /// 値の位置の裸の `current_user` 等を拒否するか。保存済みの本体の実行では偽で、名前として読む。
+    pub(crate) reject_session_values: bool,
 }
 
 impl ParseOptions {
@@ -50,7 +52,14 @@ impl ParseOptions {
             returns,
             max_nesting_depth: HARD_MAX_PLPGSQL_NESTING_DEPTH,
             max_body_bytes: HARD_MAX_PLPGSQL_BODY_BYTES,
+            reject_session_values: false,
         }
+    }
+
+    /// 利用者が今書いた本体（定義・`DO`）の解析にする。
+    pub(crate) fn for_new_body(mut self) -> Self {
+        self.reject_session_values = true;
+        self
     }
 
     /// 上限を下げる（ハード上限へ飽和させる。#2225 が `PlpgsqlLimits` の値を渡す入口）。

@@ -1517,15 +1517,7 @@ fn push_token(b: &mut HashInputBuilder, t: &crate::sql::lexer::Token) -> Result<
                 Keyword::Limit => 7,
             });
         }
-        // 裸のセッション値の語は値、引用付き（下の `QuotedNull`）は名前。引用付きは引用の印を
-        // 持たなかった時のバイト列（タグ 2）を保ち、裸の語は別のタグにして衝突させない（RECOVER-10）。
-        Token::Ident(s) if crate::sql::lexer::is_session_identity_keyword(s) => {
-            push_token_str(b, 40, s)?
-        }
         Token::Ident(s) => push_token_str(b, 2, s)?,
-        Token::QuotedNull(s) if crate::sql::lexer::is_session_identity_keyword(s) => {
-            push_token_str(b, 2, s)?
-        }
         Token::QuotedBoolWord(s) => push_token_str(b, 3, s)?,
         Token::QuotedCollationName(s) => push_token_str(b, 4, s)?,
         Token::QuotedDollarUser => b.push_u8(5),
@@ -1570,6 +1562,8 @@ fn push_token(b: &mut HashInputBuilder, t: &crate::sql::lexer::Token) -> Result<
         }
         Token::QualifiedStar { qualifier } => push_token_str(b, 28, qualifier)?,
         Token::QuotedNull(s) => push_token_str(b, 29, s)?,
+        // 名前（タグ 2）と別のタグにし、`"user"` の文と衝突させない（RECOVER-10）。
+        Token::SessionValue(w) => push_token_str(b, 40, w.as_str())?,
         // 正規表現マッチ演算子（SQL-55・Issue #1787）。既存タグと衝突しない 30 以降を割り当てる。
         Token::RegexMatch => b.push_u8(30),
         Token::RegexMatchCi => b.push_u8(31),
@@ -7826,6 +7820,30 @@ mod tests {
         for_insert_select(strip_operation_id_clause(&toks)).expect("hash")
     }
 
+    /// Issue #4609: 引用付きの `"user"` 等は以前と同じ識別子としてハッシュし、値の位置の裸の語だけを
+    /// 別の材料にする（以前の版が記録した `OPERATION_ID` の再送が引用付きの文で一致するように）。
+    #[test]
+    fn insert_select_hash_separates_session_values_from_quoted_names() {
+        use crate::sql::lexer::Token;
+        for word in crate::sql::session_word::SessionWord::ALL {
+            let w = word.as_str();
+            let mut ident =
+                crate::sql::lexer::tokenize("INSERT INTO t (z) SELECT z FROM t").expect("tokenize");
+            for t in &mut ident {
+                if matches!(t, Token::Ident(n) if n == "z") {
+                    *t = Token::Ident(w.to_string());
+                }
+            }
+            let want = for_insert_select(&ident).expect("hash");
+            for target in [format!("\"{w}\""), w.to_string()] {
+                let sql = format!("INSERT INTO t ({target}) SELECT \"{w}\" FROM t");
+                assert_eq!(sel_hash(&sql), want, "{sql}");
+                let sql = format!("INSERT INTO t ({target}) SELECT {w} FROM t");
+                assert_ne!(sel_hash(&sql), want, "{sql}");
+            }
+        }
+    }
+
     // ---- Issue #1876: データ変更 CTE の content_hash（SQL-63 (5)・RECOVER-1・RECOVER-11）----
 
     fn dm_cte_hash(sql: &str) -> ContentHash {
@@ -8433,41 +8451,5 @@ mod like_lhs_expr_tests {
         assert_ne!(base, hash(lower_of("name"), "a%", true));
         assert_ne!(base, hash(lower_of("other"), "a%", false));
         assert_ne!(base, hash(lower_of("name"), "b%", false));
-    }
-}
-
-/// 引用付きのセッション値の語（`"user"` 等）を含む文のハッシュは、台帳の再送照合のため変えない
-/// （Issue #4609・RECOVER-10）。
-#[cfg(test)]
-mod quoted_identity_word_hash_tests {
-    use super::*;
-    use crate::sql::lexer::{demote_quoted_null, tokenize_marked};
-
-    const SQL: &str = "UPDATE t SET \"user\" = \"current_user\" FROM s \
-                       WHERE \"session_user\" = \"current_role\" AND \"current_catalog\" = 'x'";
-
-    fn hex(h: ContentHash) -> String {
-        h.as_bytes().iter().map(|b| format!("{b:02x}")).collect()
-    }
-
-    #[test]
-    fn bare_and_quoted_identity_words_hash_differently() {
-        let hash = |sql: &str| {
-            let tokens = tokenize_marked(sql).unwrap();
-            hex(for_update_from(&tokens).unwrap())
-        };
-        assert_ne!(hash("SELECT user FROM t"), hash("SELECT \"user\" FROM t"));
-    }
-
-    #[test]
-    fn quoted_identity_words_keep_their_hash() {
-        let marked = tokenize_marked(SQL).unwrap();
-        let demoted = demote_quoted_null(marked.clone());
-        for tokens in [marked, demoted] {
-            assert_eq!(
-                hex(for_update_from(&tokens).unwrap()),
-                "9bfc4b60b3db8206624704f52382c1380ba95b59e4481e8b9622aafb0612c3f9"
-            );
-        }
     }
 }

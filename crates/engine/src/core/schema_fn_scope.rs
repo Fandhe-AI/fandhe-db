@@ -19,7 +19,7 @@ use crate::sql::insert_explain::ExplainInsertTarget;
 use crate::sql::mode::SessionState;
 use crate::sql::search_path::{
     current_schema_fn_mode, IdentityName, SchemaFnMode, SchemaFnScope, SchemaFnValues,
-    SessionIdentity,
+    SessionCalls, SessionIdentity,
 };
 use crate::sql::transaction::{SessionTransaction, TxnReadSource};
 use crate::sql::udf_call::Expr;
@@ -49,8 +49,8 @@ enum Resolution {
     None,
     /// 束縛が 2 関数に当たってから解決してやり直す。
     OnDemand,
-    /// 束縛の前に解決する。
-    Eager,
+    /// 束縛の前に、文が要する値だけを解決する。
+    Eager(SessionCalls),
 }
 
 /// `USING PLAN` は束縛の前後に LLM 呼び出しを持つためやり直せない。構文上 2 関数を含む文だけ
@@ -63,21 +63,27 @@ fn resolution(stmt: &Statement) -> Resolution {
             resolution(&crate::sql::explain_analyze::executable_statement(target))
         }
         Statement::Select(v) if v.using_plan().is_some() => {
-            if v.calls_schema_fn {
-                Resolution::Eager
+            if v.calls_schema_fn.any() {
+                Resolution::Eager(v.calls_schema_fn)
             } else {
                 Resolution::None
             }
         }
         // 本文の実行の後に外側の定数項目を束縛するため、やり直すと JOIN が 2 回走る。
         Statement::BufferedView(v)
-            if v.origin == BufferedOrigin::JoinWindow
-                && matches!(&v.outer, BufferedOuter::Rows(r) if returning_calls(Some(&r.projection))) =>
+            if v.origin == BufferedOrigin::JoinWindow && outer_calls(&v.outer).any() =>
         {
-            Resolution::Eager
+            Resolution::Eager(outer_calls(&v.outer))
         }
         _ if opens_schema_fn(stmt) => Resolution::OnDemand,
         _ => Resolution::None,
+    }
+}
+
+fn outer_calls(outer: &BufferedOuter) -> SessionCalls {
+    match outer {
+        BufferedOuter::Rows(r) => returning_calls(Some(&r.projection)),
+        _ => SessionCalls::default(),
     }
 }
 
@@ -117,10 +123,10 @@ fn is_partitioned_delete(stmt: &DeleteStatement) -> bool {
     matches!(stmt, DeleteStatement::Predicate(v) if v.partitioned.is_some())
 }
 
-/// 書き込み文が 2 関数を含むかを構文から判定する（含まない文は SCHEMA を照会しない）。
+/// 書き込み文が 2 関数・裸の `current_user` 等を含むかを構文から判定する（含まない文は SCHEMA を照会しない）。
 /// 読み取り部分（`INSERT ... SELECT` の内側など）は [`EngineCore::run_with_schema_fn`] が扱う。
 /// 過大判定は照会が増えるだけ、過小判定は束縛が `0A000` で拒否する（どちらも fail-closed）。
-pub(super) fn write_calls_schema_fn(parsed: &super::ParsedSql) -> bool {
+pub(super) fn write_calls_schema_fn(parsed: &super::ParsedSql) -> SessionCalls {
     use super::ParsedSql;
     match parsed {
         ParsedSql::SessionRouted(routed) => write_calls_schema_fn(routed.inner()),
@@ -129,7 +135,7 @@ pub(super) fn write_calls_schema_fn(parsed: &super::ParsedSql) -> bool {
         }
         ParsedSql::Insert(v) => insert_calls(v),
         ParsedSql::InsertSelect(v) => {
-            returning_calls(v.returning.as_ref()) || on_conflict_calls(v.on_conflict.as_ref())
+            returning_calls(v.returning.as_ref()) | on_conflict_calls(v.on_conflict.as_ref())
         }
         ParsedSql::Update(v) => update_calls(v),
         ParsedSql::Delete(v) => delete_calls(v),
@@ -146,126 +152,160 @@ pub(super) fn write_calls_schema_fn(parsed: &super::ParsedSql) -> bool {
             ExplainAnalyzeDmlTarget::Dml(explain) => explain_dml_calls(explain),
             ExplainAnalyzeDmlTarget::Insert(target) => explain_insert_calls(target),
         },
-        _ => false,
+        _ => SessionCalls::default(),
     }
 }
 
-fn explain_insert_calls(target: &ExplainInsertTarget) -> bool {
+fn explain_insert_calls(target: &ExplainInsertTarget) -> SessionCalls {
     match target {
         ExplainInsertTarget::Values(v) => insert_calls(v),
         ExplainInsertTarget::Select { insert, .. } => {
             returning_calls(insert.returning.as_ref())
-                || on_conflict_calls(insert.on_conflict.as_ref())
+                | on_conflict_calls(insert.on_conflict.as_ref())
         }
     }
 }
 
-fn explain_dml_calls(explain: &ExplainDml) -> bool {
+fn explain_dml_calls(explain: &ExplainDml) -> SessionCalls {
     match explain {
-        ExplainDml::Delete(v) => {
-            v.partitioned.is_none()
-                && (predicates_call(&v.where_predicates) || returning_calls(v.returning.as_ref()))
-        }
-        ExplainDml::Update(v) => {
-            v.partitioned.is_none()
-                && (assignments_call(&v.assignments)
-                    || predicates_call(&v.where_predicates)
-                    || returning_calls(v.returning.as_ref()))
-        }
+        ExplainDml::Delete(v) => when_whole(
+            v.partitioned.is_some(),
+            predicates_call(&v.where_predicates) | returning_calls(v.returning.as_ref()),
+        ),
+        ExplainDml::Update(v) => when_whole(
+            v.partitioned.is_some(),
+            assignments_call(&v.assignments)
+                | predicates_call(&v.where_predicates)
+                | returning_calls(v.returning.as_ref()),
+        ),
         ExplainDml::UpdateFrom(v) => v.calls_schema_fn,
         ExplainDml::DeleteUsing(v) => v.calls_schema_fn,
         ExplainDml::Merge(v) => v.calls_schema_fn,
     }
 }
 
-fn insert_calls(v: &ValidatedInsert) -> bool {
-    returning_calls(v.returning.as_ref()) || on_conflict_calls(v.on_conflict.as_ref())
+fn insert_calls(v: &ValidatedInsert) -> SessionCalls {
+    returning_calls(v.returning.as_ref()) | on_conflict_calls(v.on_conflict.as_ref())
 }
 
-fn update_calls(form: &ValidatedUpdateForm) -> bool {
+fn update_calls(form: &ValidatedUpdateForm) -> SessionCalls {
     match form {
         ValidatedUpdateForm::Single(v) => {
-            assignments_call(&v.assignments) || returning_calls(v.returning.as_ref())
+            assignments_call(&v.assignments) | returning_calls(v.returning.as_ref())
         }
-        ValidatedUpdateForm::Predicate(v) => {
-            v.partitioned.is_none()
-                && (assignments_call(&v.assignments)
-                    || predicates_call(&v.where_predicates)
-                    || returning_calls(v.returning.as_ref()))
-        }
+        ValidatedUpdateForm::Predicate(v) => when_whole(
+            v.partitioned.is_some(),
+            assignments_call(&v.assignments)
+                | predicates_call(&v.where_predicates)
+                | returning_calls(v.returning.as_ref()),
+        ),
     }
 }
 
-fn delete_calls(stmt: &DeleteStatement) -> bool {
+/// 分割実行の文は値を開かないため、何も要さない。
+fn when_whole(partitioned: bool, calls: SessionCalls) -> SessionCalls {
+    if partitioned {
+        SessionCalls::default()
+    } else {
+        calls
+    }
+}
+
+fn delete_calls(stmt: &DeleteStatement) -> SessionCalls {
     match stmt {
         DeleteStatement::SingleRow(v) => returning_calls(v.returning.as_ref()),
-        DeleteStatement::Predicate(v) => {
-            v.partitioned.is_none()
-                && (predicates_call(&v.where_predicates) || returning_calls(v.returning.as_ref()))
-        }
+        DeleteStatement::Predicate(v) => when_whole(
+            v.partitioned.is_some(),
+            predicates_call(&v.where_predicates) | returning_calls(v.returning.as_ref()),
+        ),
     }
 }
 
-fn expr_calls(expr: &Expr) -> bool {
-    crate::sql::const_select::expr_any(expr, &|e| match e {
-        Expr::Call { name, .. } => {
-            crate::sql::udf_call::is_schema_fn_name(&name.to_ascii_lowercase())
-        }
-        Expr::ValueFunction { kind, .. } => kind.is_session_identity(),
-        _ => false,
-    })
+fn expr_calls(expr: &Expr) -> SessionCalls {
+    use crate::sql::const_select::expr_any;
+    SessionCalls {
+        schema: expr_any(expr, &|e| {
+            matches!(e, Expr::Call { name, .. }
+                if crate::sql::udf_call::is_schema_fn_name(&name.to_ascii_lowercase()))
+        }),
+        identity: expr_any(
+            expr,
+            &|e| matches!(e, Expr::ValueFunction { kind, .. } if kind.is_session_identity()),
+        ),
+    }
 }
 
-fn assignments_call(assignments: &[(String, SetValue)]) -> bool {
+fn assignments_call(assignments: &[(String, SetValue)]) -> SessionCalls {
     assignments
         .iter()
-        .any(|(_, v)| matches!(v, SetValue::Expr(e) if expr_calls(e)))
+        .map(|(_, v)| match v {
+            SetValue::Expr(e) => expr_calls(e),
+            _ => SessionCalls::default(),
+        })
+        .sum()
 }
 
-fn returning_calls(returning: Option<&Projection>) -> bool {
-    matches!(returning, Some(Projection::Items(items))
-        if items.iter().any(|i| matches!(i, SelectItem::Expr { expr, .. } if expr_calls(expr))))
+fn returning_calls(returning: Option<&Projection>) -> SessionCalls {
+    let Some(Projection::Items(items)) = returning else {
+        return SessionCalls::default();
+    };
+    items
+        .iter()
+        .map(|i| match i {
+            SelectItem::Expr { expr, .. } => expr_calls(expr),
+            SelectItem::Column(_) => SessionCalls::default(),
+        })
+        .sum()
 }
 
-fn on_conflict_calls(clause: Option<&OnConflictClause>) -> bool {
+fn on_conflict_calls(clause: Option<&OnConflictClause>) -> SessionCalls {
     let Some(OnConflictAction::DoUpdate {
         assignments,
         condition,
     }) = clause.map(|c| &c.action)
     else {
-        return false;
+        return SessionCalls::default();
     };
-    assignments
+    let assigned: SessionCalls = assignments
         .iter()
-        .any(|(_, v)| matches!(v, UpsertValue::Expr(e) if expr_calls(e)))
-        || predicates_call(condition)
+        .map(|(_, v)| match v {
+            UpsertValue::Expr(e) => expr_calls(e),
+            _ => SessionCalls::default(),
+        })
+        .sum();
+    assigned | predicates_call(condition)
 }
 
 /// `_ =>` を置かず網羅する（variant の追加で判定漏れに気づく）。
-fn predicates_call(predicates: &[WherePredicate]) -> bool {
-    predicates.iter().any(|p| match p {
-        WherePredicate::Prefix { lhs, .. } => expr_calls(lhs),
-        WherePredicate::Expression(e) => expr_calls(e),
-        WherePredicate::RowCompare { lhs, rhs, .. } => lhs.iter().chain(rhs).any(expr_calls),
-        WherePredicate::Not(inner) => predicates_call(std::slice::from_ref(inner)),
-        WherePredicate::Or(branches) => branches.iter().any(|b| predicates_call(b)),
-        WherePredicate::InSubquery { inner_tokens, .. }
-        | WherePredicate::Exists { inner_tokens, .. }
-        | WherePredicate::ScalarSubqueryCompare { inner_tokens, .. }
-        | WherePredicate::QuantifiedSubqueryCompare { inner_tokens, .. } => {
-            crate::sql::allowlist::body_calls_schema_fn(inner_tokens)
-        }
-        WherePredicate::Equality { .. }
-        | WherePredicate::PredicateCall { .. }
-        | WherePredicate::BoolEquality { .. }
-        | WherePredicate::BoolColumn { .. }
-        | WherePredicate::Compare { .. }
-        | WherePredicate::InList { .. }
-        | WherePredicate::Between { .. }
-        | WherePredicate::IsNull { .. }
-        | WherePredicate::IdCompare { .. }
-        | WherePredicate::CorrelatedExists(_) => false,
-    })
+fn predicates_call(predicates: &[WherePredicate]) -> SessionCalls {
+    predicates
+        .iter()
+        .map(|p| match p {
+            WherePredicate::Prefix { lhs, .. } => expr_calls(lhs),
+            WherePredicate::Expression(e) => expr_calls(e),
+            WherePredicate::RowCompare { lhs, rhs, .. } => {
+                lhs.iter().chain(rhs).map(expr_calls).sum()
+            }
+            WherePredicate::Not(inner) => predicates_call(std::slice::from_ref(inner)),
+            WherePredicate::Or(branches) => branches.iter().map(|b| predicates_call(b)).sum(),
+            WherePredicate::InSubquery { inner_tokens, .. }
+            | WherePredicate::Exists { inner_tokens, .. }
+            | WherePredicate::ScalarSubqueryCompare { inner_tokens, .. }
+            | WherePredicate::QuantifiedSubqueryCompare { inner_tokens, .. } => {
+                crate::sql::allowlist::body_calls_schema_fn(inner_tokens)
+            }
+            WherePredicate::Equality { .. }
+            | WherePredicate::PredicateCall { .. }
+            | WherePredicate::BoolEquality { .. }
+            | WherePredicate::BoolColumn { .. }
+            | WherePredicate::Compare { .. }
+            | WherePredicate::InList { .. }
+            | WherePredicate::Between { .. }
+            | WherePredicate::IsNull { .. }
+            | WherePredicate::IdCompare { .. }
+            | WherePredicate::CorrelatedExists(_) => SessionCalls::default(),
+        })
+        .sum()
 }
 
 impl EngineCore {
@@ -281,14 +321,19 @@ impl EngineCore {
     }
 
     /// `search_path` を `writer`（無ければ確定済みカタログ）で解決した値。
+    /// ロール表は `calls.identity` の文だけが読む（`current_schema()` だけの文を巻き込まない）。
     pub(super) fn schema_fn_values(
         &self,
         ctx: &PolicyContext,
         session: &SessionState,
         writer: Option<&redb::WriteTransaction>,
+        calls: SessionCalls,
     ) -> Result<SchemaFnValues, SqlSurfaceError> {
         let probe = |schema: &str| self.schema_visible_for_src(ctx, session, schema, writer);
         let values = crate::sql::search_path::resolve_schema_functions(session, &probe)?;
+        if !calls.identity {
+            return Ok(values);
+        }
         Ok(values.with_identity(self.session_identity(ctx, session, writer)?))
     }
 
@@ -333,11 +378,12 @@ impl EngineCore {
         ctx: &PolicyContext,
         session: &SessionState,
         writer: Option<&redb::WriteTransaction>,
+        calls: SessionCalls,
     ) -> Result<Option<SchemaFnScope>, SqlSurfaceError> {
         if matches!(current_schema_fn_mode(), Some(SchemaFnMode::Values(_))) {
             return Ok(None);
         }
-        let values = self.schema_fn_values(ctx, session, writer)?;
+        let values = self.schema_fn_values(ctx, session, writer, calls)?;
         Ok(Some(SchemaFnScope::enter(SchemaFnMode::Values(values))))
     }
 
@@ -354,10 +400,9 @@ impl EngineCore {
         drive(
             resolution(stmt),
             session,
-            |s| {
-                Ok(self
-                    .schema_fn_values(ctx, s, writer)?
-                    .with_identity(SessionIdentity::default()))
+            |s, _| {
+                let values = self.schema_fn_values(ctx, s, writer, SessionCalls::default())?;
+                Ok(values.with_identity(SessionIdentity::default()))
             },
             run,
         )
@@ -377,7 +422,7 @@ impl EngineCore {
         drive(
             resolution(stmt),
             session,
-            |s| self.schema_fn_values(ctx, s, writer),
+            |s, calls| self.schema_fn_values(ctx, s, writer, calls),
             run,
         )
     }
@@ -394,7 +439,7 @@ impl EngineCore {
         drive(
             Resolution::OnDemand,
             &mut (),
-            |_| self.schema_fn_values(ctx, session, writer),
+            |_, calls| self.schema_fn_values(ctx, session, writer, calls),
             |_| scan(),
         )
     }
@@ -412,11 +457,12 @@ impl EngineCore {
     }
 }
 
-/// 解決の時期 `resolution` に従ってスコープを張り、`run` を実行する（やり直しは最大 1 回）。
+/// 解決の時期 `resolution` に従ってスコープを張り、`run` を実行する。やり直しは最大 2 回で、
+/// 2 回目は 1 回目のやり直しで初めて `current_user` 等に当たった文だけに起きる。
 fn drive<S, T>(
     resolution: Resolution,
     state: &mut S,
-    values: impl Fn(&S) -> Result<SchemaFnValues, SqlSurfaceError>,
+    values: impl Fn(&S, SessionCalls) -> Result<SchemaFnValues, SqlSurfaceError>,
     mut run: impl FnMut(&mut S) -> Result<T, SqlSurfaceError>,
 ) -> Result<T, SqlSurfaceError> {
     match resolution {
@@ -425,8 +471,8 @@ fn drive<S, T>(
             let _mask = SchemaFnScope::mask();
             return run(state);
         }
-        Resolution::Eager => {
-            let values = values(state)?;
+        Resolution::Eager(calls) => {
+            let values = values(state, calls)?;
             let _scope = SchemaFnScope::enter(SchemaFnMode::Values(values));
             return run(state);
         }
@@ -437,11 +483,26 @@ fn drive<S, T>(
     let (scope, miss) = SchemaFnScope::unresolved();
     let result = run(state);
     drop(scope);
-    if !miss.get() {
+    let calls = miss.get();
+    if !calls.any() {
         return result;
     }
-    let values = values(state)?;
-    let _scope = SchemaFnScope::enter(SchemaFnMode::Values(values));
+    let first = values(state, calls)?;
+    let identity_miss = first.identity_miss();
+    let scope = SchemaFnScope::enter(SchemaFnMode::Values(first));
+    let result = run(state);
+    drop(scope);
+    if calls.identity || !identity_miss.get() {
+        return result;
+    }
+    let all = values(
+        state,
+        SessionCalls {
+            schema: true,
+            identity: true,
+        },
+    )?;
+    let _scope = SchemaFnScope::enter(SchemaFnMode::Values(all));
     run(state)
 }
 
@@ -449,6 +510,11 @@ fn drive<S, T>(
 mod tests {
     use super::*;
     use crate::sql::allowlist::validate_sql;
+
+    const SCHEMA: SessionCalls = SessionCalls {
+        schema: true,
+        identity: false,
+    };
 
     /// 表の実在だけを答える（値の解決の時期は構文の形で決まる）。
     struct AnyTable;
@@ -481,7 +547,7 @@ mod tests {
         let tail = "FROM a JOIN b ON a.id = b.id";
         assert_eq!(
             of(&format!("SELECT a.id, current_schema() {tail}")),
-            Resolution::Eager
+            Resolution::Eager(SCHEMA)
         );
         for sql in [
             format!("SELECT a.id, row_number() OVER (ORDER BY a.id) {tail}"),
@@ -506,7 +572,7 @@ mod tests {
             format!("SELECT path FROM files WHERE path = current_schema() {tail}"),
             format!("SELECT path FROM files WHERE path = ANY (current_schemas(false)) {tail}"),
         ] {
-            assert_eq!(of(&sql), Resolution::Eager, "{sql}");
+            assert_eq!(of(&sql), Resolution::Eager(SCHEMA), "{sql}");
         }
         assert_eq!(of("SELECT path FROM files LIMIT 1"), Resolution::OnDemand);
         // `EXPLAIN` は対象の文と同じ。
@@ -522,7 +588,75 @@ mod tests {
             of(&format!(
                 "EXPLAIN SELECT current_schema() FROM files {tail}"
             )),
-            Resolution::Eager
+            Resolution::Eager(SCHEMA)
+        );
+    }
+
+    /// ロール表を読むのは裸の `current_user` 等を束縛する文だけで、`current_schema()` だけの文は
+    /// 読まない。束縛の途中で初めて当たった語は、値を足してもう 1 度だけやり直す。
+    #[test]
+    fn identity_is_resolved_only_when_the_statement_binds_it() {
+        const IDENTITY: SessionCalls = SessionCalls {
+            schema: false,
+            identity: true,
+        };
+        let both = SCHEMA | IDENTITY;
+        // `touches` は 1 回の束縛が順に当たる値。戻り値は解決に渡った要求と束縛の回数。
+        let observe = |resolution: Resolution, touches: &[SessionCalls]| {
+            let resolved = std::cell::RefCell::new(Vec::new());
+            let mut runs = 0usize;
+            let out = drive(
+                resolution,
+                &mut runs,
+                |_, calls| {
+                    resolved.borrow_mut().push(calls);
+                    let values = crate::sql::search_path::resolve_schema_functions(
+                        &SessionState::default(),
+                        &|_| Ok(true),
+                    )?;
+                    Ok(if calls.identity {
+                        values.with_identity(SessionIdentity::default())
+                    } else {
+                        values
+                    })
+                },
+                |runs| {
+                    *runs += 1;
+                    for touch in touches {
+                        match current_schema_fn_mode() {
+                            Some(SchemaFnMode::Unresolved(miss)) => {
+                                miss.set(*touch);
+                                return Err(crate::sql::udf_call::schema_fn_unsupported());
+                            }
+                            Some(SchemaFnMode::Values(v)) if touch.identity => {
+                                v.identity()
+                                    .ok_or_else(crate::sql::udf_call::schema_fn_unsupported)?;
+                            }
+                            _ => {}
+                        }
+                    }
+                    Ok(())
+                },
+            );
+            (out.is_ok(), resolved.into_inner(), runs)
+        };
+        let on_demand = |touches: &[SessionCalls]| observe(Resolution::OnDemand, touches);
+        assert_eq!(on_demand(&[]), (true, vec![], 1));
+        assert_eq!(on_demand(&[SCHEMA]), (true, vec![SCHEMA], 2));
+        assert_eq!(on_demand(&[IDENTITY]), (true, vec![IDENTITY], 2));
+        assert_eq!(on_demand(&[IDENTITY, SCHEMA]), (true, vec![IDENTITY], 2));
+        assert_eq!(
+            on_demand(&[SCHEMA, IDENTITY]),
+            (true, vec![SCHEMA, both], 3)
+        );
+        // 先に解決する形は、構文から求めた要求どおりに 1 回だけ実行する。
+        assert_eq!(
+            observe(Resolution::Eager(both), &[SCHEMA, IDENTITY]),
+            (true, vec![both], 1)
+        );
+        assert_eq!(
+            observe(Resolution::Eager(SCHEMA), &[IDENTITY]),
+            (false, vec![SCHEMA], 1)
         );
     }
 }

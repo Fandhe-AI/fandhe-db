@@ -100,7 +100,8 @@ impl EngineCore {
         let decls = param_decls(params, param_types)?;
         let limits = &self.plpgsql_limits;
         let opts = ParseOptions::new(decls, ReturnShape::Scalar)
-            .with_limits(limits.max_nesting_depth(), limits.max_body_bytes());
+            .with_limits(limits.max_nesting_depth(), limits.max_body_bytes())
+            .for_new_body();
         let mut body = parse_sql_function_body(body_source, &opts)?;
         validate_embedded(&mut body, self)?;
         check_result_shape(&body)?;
@@ -125,7 +126,8 @@ impl EngineCore {
         };
         let limits = &self.plpgsql_limits;
         let opts = ParseOptions::new(decls, shape)
-            .with_limits(limits.max_nesting_depth(), limits.max_body_bytes());
+            .with_limits(limits.max_nesting_depth(), limits.max_body_bytes())
+            .for_new_body();
         let mut body = parse_body(body_source, &opts)?;
         validate_embedded(&mut body, self)?;
         reject_reg_casts(body_source)

@@ -16,7 +16,7 @@ use crate::catalog::{CheckConstraint, TableSchema};
 use crate::declarative_filter::MetadataFilter;
 use crate::sql::allowlist::{ParsedCheck, SqlSurfaceError, WherePredicate};
 use crate::sql::expr_program::StackValue;
-use crate::sql::udf_call::{self, Expr};
+use crate::sql::udf_call::{self, Expr, ValueFunctionKind};
 use crate::sql::where_tree::{BoundConjunction, BoundOrGroup, Truth};
 use crate::tenant::TenantWriteError;
 
@@ -47,19 +47,10 @@ fn render_predicates_with(predicates: &[WherePredicate], consts: bool) -> String
         .join(" AND ")
 }
 
-/// 列名を左辺に置く述語の描画用。`user` 等は引用して、書き出した SQL が値でなく列を指すようにする。
-fn column_sql(column: &str) -> String {
-    if crate::sql::lexer::is_session_identity_keyword(column) {
-        format!("\"{column}\"")
-    } else {
-        column.to_string()
-    }
-}
-
 fn render_predicate(predicate: &WherePredicate, consts: bool) -> String {
     match predicate {
         WherePredicate::Equality { column, value } => {
-            format!("{} = '{}'", column_sql(column), escape_literal(value))
+            format!("{column} = '{}'", escape_literal(value))
         }
         WherePredicate::Prefix {
             lhs,
@@ -68,19 +59,17 @@ fn render_predicate(predicate: &WherePredicate, consts: bool) -> String {
         } => {
             let kw = if *case_insensitive { "ILIKE" } else { "LIKE" };
             let lhs_sql = match lhs.as_bare_column() {
-                Some(column) => column_sql(column),
+                Some(column) => column.to_string(),
                 None => render_expr(lhs),
             };
             format!("{lhs_sql} {kw} '{}'", escape_literal(pattern))
         }
         WherePredicate::PredicateCall { name } => format!("{name}()"),
         WherePredicate::BoolEquality { column, value } => {
-            let value = if *value { "true" } else { "false" };
-            format!("{} = {value}", column_sql(column))
+            format!("{column} = {}", if *value { "true" } else { "false" })
         }
-        WherePredicate::BoolColumn { column } => column_sql(column),
+        WherePredicate::BoolColumn { column } => column.clone(),
         WherePredicate::Compare { column, op, value } => {
-            let column = column_sql(column);
             format!(
                 "{column} {} '{}'",
                 compare_op_str(*op),
@@ -97,10 +86,9 @@ fn render_predicate(predicate: &WherePredicate, consts: bool) -> String {
                 .map(|v| format!("'{}'", escape_literal(v)))
                 .collect::<Vec<_>>()
                 .join(", ");
-            format!("{} IN ({items})", column_sql(column))
+            format!("{column} IN ({items})")
         }
         WherePredicate::Between { column, low, high } => {
-            let column = column_sql(column);
             format!(
                 "{column} BETWEEN '{}' AND '{}'",
                 escape_literal(low),
@@ -108,7 +96,6 @@ fn render_predicate(predicate: &WherePredicate, consts: bool) -> String {
             )
         }
         WherePredicate::IsNull { column, negated } => {
-            let column = column_sql(column);
             if *negated {
                 format!("{column} IS NOT NULL")
             } else {
@@ -207,8 +194,7 @@ pub(crate) fn render_expr(expr: &Expr) -> String {
         Expr::Ident(name) => {
             // 列名 `null` も裸で出すと再解析で `Expr::Null` に化ける（単純 CASE の被演算子・
             // 比較値は NULL リテラルを許す文脈。Issue #3279）ため引用して出す。
-            if crate::sql::lexer::is_quote_sensitive_keyword(name)
-                || name.eq_ignore_ascii_case("null")
+            if ValueFunctionKind::from_keyword(name).is_some() || name.eq_ignore_ascii_case("null")
             {
                 format!("\"{name}\"")
             } else {

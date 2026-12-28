@@ -263,10 +263,9 @@ fn load_defs_into(
         let Some((params, param_types, return_type)) = representable(&def) else {
             continue;
         };
-        let Ok(mut tokens) = crate::sql::lexer::tokenize_rendered(&def.body_source) else {
+        let Ok(tokens) = crate::sql::lexer::tokenize_rendered(&def.body_source) else {
             continue;
         };
-        crate::sql::lexer::requote_legacy_identity_columns(&mut tokens);
         let Ok(body) = parse_stored_function_body(&tokens) else {
             continue;
         };

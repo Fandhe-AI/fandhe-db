@@ -42,15 +42,17 @@ fn simple(stream: &mut TcpStream, sql: &str) {
     }
 }
 
-/// `s` を Describe(S) して RowDescription の列名と型 OID を返し、続けて Bind・Execute して 1 行目の値を返す。
+/// `s` を Describe(S)・Bind・Describe(P)・Execute して、RowDescription の列名と型 OID・1 行目の値を返す。
 fn describe_and_execute(stream: &mut TcpStream) -> (Vec<(String, i32)>, Vec<Option<String>>) {
     send_length_prefixed_message(stream, b'D', b"Ss\0");
     send_length_prefixed_message(stream, b'B', &bind_body("", "s"));
+    send_length_prefixed_message(stream, b'D', b"P\0");
     send_length_prefixed_message(stream, b'E', &execute_body("", 0));
     send_length_prefixed_message(stream, b'S', &[]);
     assert_eq!(read_message(stream).0, b't', "ParameterDescription");
     let columns = read_row_description_with_oids(stream);
     assert_eq!(read_message(stream).0, b'2', "BindComplete");
+    assert_eq!(read_row_description_with_oids(stream), columns, "portal");
     let row = read_data_row(stream);
     let _ = read_command_complete(stream);
     read_ready_for_query(stream);

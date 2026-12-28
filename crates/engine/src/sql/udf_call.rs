@@ -830,6 +830,19 @@ pub enum ValueFunctionKind {
     CurrentCatalog,
 }
 
+impl From<crate::sql::session_word::SessionWord> for ValueFunctionKind {
+    fn from(word: crate::sql::session_word::SessionWord) -> Self {
+        use crate::sql::session_word::SessionWord as W;
+        match word {
+            W::CurrentUser => Self::CurrentUser,
+            W::SessionUser => Self::SessionUser,
+            W::User => Self::User,
+            W::CurrentRole => Self::CurrentRole,
+            W::CurrentCatalog => Self::CurrentCatalog,
+        }
+    }
+}
+
 impl ValueFunctionKind {
     /// 予約語（大文字小文字不問）から種別を引く。
     pub fn from_keyword(name: &str) -> Option<Self> {
@@ -839,11 +852,6 @@ impl ValueFunctionKind {
             "current_time" => Some(Self::CurrentTime),
             "localtimestamp" => Some(Self::LocalTimestamp),
             "localtime" => Some(Self::LocalTime),
-            "current_user" => Some(Self::CurrentUser),
-            "session_user" => Some(Self::SessionUser),
-            "user" => Some(Self::User),
-            "current_role" => Some(Self::CurrentRole),
-            "current_catalog" => Some(Self::CurrentCatalog),
             _ => None,
         }
     }
@@ -8364,11 +8372,14 @@ fn bind_session_identity(
     };
     let text = match current_schema_fn_mode().ok_or_else(unsupported)? {
         SchemaFnMode::Unresolved(miss) => {
-            miss.set(true);
+            miss.set(crate::sql::search_path::SessionCalls {
+                schema: false,
+                identity: true,
+            });
             return Err(unsupported());
         }
         SchemaFnMode::TypesOnly => String::new(),
-        SchemaFnMode::Values(v) => v.identity().value(kind)?,
+        SchemaFnMode::Values(v) => v.identity().ok_or_else(unsupported)?.value(kind)?,
     };
     Ok((BoundExpr::Text(text), ExprType::Text))
 }
@@ -10841,7 +10852,10 @@ fn bind_schema_fn(
     }
     let mode = current_schema_fn_mode().ok_or_else(schema_fn_unsupported)?;
     if let SchemaFnMode::Unresolved(miss) = &mode {
-        miss.set(true);
+        miss.set(crate::sql::search_path::SessionCalls {
+            schema: true,
+            identity: false,
+        });
         return Err(schema_fn_unsupported());
     }
     if !is_one {

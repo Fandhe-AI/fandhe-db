@@ -223,6 +223,9 @@ mod view_precheck_source_tests;
 // 保存済みビュー本文の `DISTINCT ON` の互換性（SQL-25・Issue #4586）。
 #[cfg(test)]
 mod view_stored_distinct_on_tests;
+// 裸の `user` 等を名前として保存した定義の互換性（SQL-37・Issue #4609）。
+#[cfg(test)]
+mod session_word_stored_body_tests;
 // 別名なしの `CASE` を持つ保存済みビュー本文の互換性（SQL-26・Issue #4608）。
 #[cfg(test)]
 mod view_stored_case_name_tests;
@@ -7208,10 +7211,11 @@ impl EngineCore {
         Option<crate::sql::search_path::SchemaFnScope>,
         crate::sql::allowlist::SqlSurfaceError,
     > {
-        if !crate::sql::const_select::uses_schema_fn(validated) {
+        let calls = crate::sql::const_select::session_calls(validated);
+        if !calls.any() {
             return Ok(None);
         }
-        let values = self.schema_fn_values(ctx, session, writer)?;
+        let values = self.schema_fn_values(ctx, session, writer, calls)?;
         Ok(Some(
             crate::sql::search_path::SchemaFnScope::enter_fromless(
                 crate::sql::search_path::SchemaFnMode::Values(values),
@@ -9691,6 +9695,7 @@ impl EngineCore {
     ) -> Result<ParsedSql, crate::sql::allowlist::SqlSurfaceError> {
         // 各入口で正規化済みでも冪等のため、ここでも最終的な保証として適用する（Issue #1793）。
         let mut tokens = Self::normalize_row_count_clauses(tokens)?;
+        crate::sql::allowlist::reject_session_value_in_definition(&tokens)?;
         // `schema.table` のテーブル参照を解決して未修飾の名前（public）または内部キー
         // （テナントの SCHEMA 配下。`#<id>.<name>`）へ置き換える（TABLE-27・Issue #1714・#1717）。
         // 以降の検証は 1 個の名前として扱うため、修飾の有無で経路・エラー契約が変わらない。
@@ -11293,12 +11298,7 @@ impl EngineCore {
                 .iter()
                 .cloned()
                 .map(|t| match t {
-                    // 引用付きの `"user"` 等は印を残す（`Ident` にすると値に化ける）。
-                    crate::sql::lexer::Token::QuotedNull(s)
-                        if !crate::sql::lexer::is_session_identity_keyword(&s) =>
-                    {
-                        crate::sql::lexer::Token::Ident(s)
-                    }
+                    crate::sql::lexer::Token::QuotedNull(s) => crate::sql::lexer::Token::Ident(s),
                     other => other,
                 })
                 .collect();
@@ -12465,8 +12465,9 @@ impl EngineCore {
         // セッション TimeZone を文ごとに張る（`SET TIME ZONE; INSERT` の後続文が新しい値を見る）。
         let _session_tz_scope = session_time_zone_scope(session);
         // TABLE-27: 2 関数を含む書き込み文は束縛の前に 1 回だけ値を解決する（書き込みはやり直せない）。
-        let _write_schema_fn = if schema_fn_scope::write_calls_schema_fn(parsed) {
-            self.enter_write_schema_fn_scope(ctx, session, None)?
+        let calls = schema_fn_scope::write_calls_schema_fn(parsed);
+        let _write_schema_fn = if calls.any() {
+            self.enter_write_schema_fn_scope(ctx, session, None, calls)?
         } else {
             None
         };
@@ -14226,9 +14227,10 @@ impl EngineCore {
         // セッション TimeZone を文ごとに張る（`SET TIME ZONE; INSERT` の後続文が新しい値を見る）。
         let _session_tz_scope = session_time_zone_scope(session);
         // TABLE-27: 2 関数を含む書き込み文は束縛の前に 1 回だけ値を解決する（書き込みはやり直せない）。
-        let _write_schema_fn = if schema_fn_scope::write_calls_schema_fn(parsed) {
+        let calls = schema_fn_scope::write_calls_schema_fn(parsed);
+        let _write_schema_fn = if calls.any() {
             let writer = Self::schema_fn_writer(txn)?;
-            self.enter_write_schema_fn_scope(ctx, session, writer)?
+            self.enter_write_schema_fn_scope(ctx, session, writer, calls)?
         } else {
             None
         };

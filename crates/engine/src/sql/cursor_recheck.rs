@@ -171,6 +171,7 @@ fn token_bytes(t: &Token) -> usize {
         }
         Token::Keyword(_)
         | Token::QuotedDollarUser
+        | Token::SessionValue(_)
         | Token::Punct(_)
         | Token::NamedArgArrow
         | Token::Arrow

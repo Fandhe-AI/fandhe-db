@@ -974,16 +974,6 @@ struct CreationResolution {
     self_refs: Vec<usize>,
 }
 
-/// 作成名として扱う綴り。引用付きのセッション値の語（`"user"` 等）は `QuotedNull` で来る。
-/// その他の `QuotedNull`（`"null"`・`"current_date"` 等）は対象外のまま（呼び出し先が `0A000`）。
-fn creation_name_of(token: &Token) -> Option<&str> {
-    match token {
-        Token::Ident(n) => Some(n),
-        Token::QuotedNull(n) if crate::sql::lexer::is_session_identity_keyword(n) => Some(n),
-        _ => None,
-    }
-}
-
 /// 作成系 DDL（`CREATE TABLE`／`VIEW`／`SEQUENCE`／`TYPE`・CTAS）の未修飾の作成対象名を、`search_path` の先頭が
 /// 自テナントの SCHEMA なら内部キー（`#<schema_id>.<name>`）へ置き換える対象として返す（Issue #3196）。
 /// 修飾名 `q1.t` の解決後と同じトークン列になるので、以降の ACL・実行は修飾形と同じ経路に乗る。
@@ -1004,7 +994,7 @@ fn resolve_creation_name(
     // `CREATE TYPE <名> AS ENUM (..)`（Issue #3288）。型名は relation の位置走査に載らないため、3 語目を
     // 作成名として直接扱う。作成先の判定・書き換えは表・SEQUENCE と同じ（自己参照は無い）。
     if crate::sql::allowlist::is_create_type_statement(tokens) {
-        let Some(name) = tokens.get(2).and_then(creation_name_of) else {
+        let Some(Token::Ident(name)) = tokens.get(2) else {
             return Ok(None);
         };
         if name.starts_with('#') || crate::sql::relation_name::collides_with_syntax_word(name) {
@@ -1020,7 +1010,7 @@ fn resolve_creation_name(
             CreateTarget::Schema(schema_id) => Some(
                 RelationKey::InSchema {
                     schema_id,
-                    name: name.to_string(),
+                    name: name.clone(),
                 }
                 .encode(),
             ),
@@ -1045,7 +1035,7 @@ fn resolve_creation_name(
     else {
         return Ok(None);
     };
-    let Some(name) = tokens.get(pos.index).and_then(creation_name_of) else {
+    let Some(Token::Ident(name)) = tokens.get(pos.index) else {
         return Ok(None);
     };
     if name.starts_with('#') || crate::sql::relation_name::collides_with_syntax_word(name) {
@@ -1067,7 +1057,7 @@ fn resolve_creation_name(
             CreateTarget::Schema(schema_id) => Some(
                 RelationKey::InSchema {
                     schema_id,
-                    name: name.to_string(),
+                    name: name.clone(),
                 }
                 .encode(),
             ),
@@ -1091,7 +1081,8 @@ fn resolve_creation_name(
                 .is_some_and(
                     |t| matches!(t, Token::Ident(w) if w.eq_ignore_ascii_case("REFERENCES")),
                 );
-            if after_references && tokens.get(p.index).and_then(creation_name_of) == Some(name) {
+            if after_references && matches!(tokens.get(p.index), Some(Token::Ident(n)) if n == name)
+            {
                 self_refs.push(p.index);
             }
         }
@@ -1123,8 +1114,40 @@ pub(crate) struct SchemaFnValues {
     explicit: Vec<String>,
     /// セッションに一時表があるか（暗黙の一時スキーマを `current_schemas(true)` に含める条件）。
     temp_visible: bool,
-    /// `current_user` 等の値。
-    identity: SessionIdentity,
+    /// `current_user` 等の値。未解決なら `None` で、束縛が当たると `identity_miss` に印が付く。
+    identity: Option<SessionIdentity>,
+    identity_miss: Rc<Cell<bool>>,
+}
+
+/// 文の束縛が要する、セッションから 1 回だけ解決する値。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SessionCalls {
+    /// `current_schema()`・`current_schemas()`。
+    pub(crate) schema: bool,
+    /// 裸の `current_user` 等。
+    pub(crate) identity: bool,
+}
+
+impl SessionCalls {
+    pub(crate) fn any(self) -> bool {
+        self.schema || self.identity
+    }
+}
+
+impl std::ops::BitOr for SessionCalls {
+    type Output = Self;
+    fn bitor(self, other: Self) -> Self {
+        Self {
+            schema: self.schema || other.schema,
+            identity: self.identity || other.identity,
+        }
+    }
+}
+
+impl std::iter::Sum for SessionCalls {
+    fn sum<I: Iterator<Item = Self>>(iter: I) -> Self {
+        iter.fold(Self::default(), |a, b| a | b)
+    }
 }
 
 /// ロール名・ユーザー名の解決結果。解決できない理由は、値を束縛した文だけがエラーにする。
@@ -1175,13 +1198,22 @@ impl SessionIdentity {
 }
 
 impl SchemaFnValues {
-    pub(crate) fn identity(&self) -> &SessionIdentity {
-        &self.identity
+    /// 裸の `current_user` 等の値。解決していなければ印を付けて `None`。
+    pub(crate) fn identity(&self) -> Option<&SessionIdentity> {
+        if self.identity.is_none() {
+            self.identity_miss.set(true);
+        }
+        self.identity.as_ref()
     }
 
     pub(crate) fn with_identity(mut self, identity: SessionIdentity) -> Self {
-        self.identity = identity;
+        self.identity = Some(identity);
         self
+    }
+
+    /// [`Self::identity`] が未解決の値に当たったかの印。
+    pub(crate) fn identity_miss(&self) -> Rc<Cell<bool>> {
+        Rc::clone(&self.identity_miss)
     }
 
     /// `current_schema()` の値（明示リストの先頭。無ければ `None`）。
@@ -1238,7 +1270,8 @@ pub(crate) fn resolve_schema_functions(
     Ok(SchemaFnValues {
         explicit,
         temp_visible,
-        identity: SessionIdentity::default(),
+        identity: None,
+        identity_miss: Rc::default(),
     })
 }
 
@@ -1249,8 +1282,8 @@ pub(crate) enum SchemaFnMode {
     Values(SchemaFnValues),
     /// Describe 用（型だけ公告する。カタログを引かない）。
     TypesOnly,
-    /// 値が未解決。束縛が 2 関数に当たったら印を付けて拒否し、呼び出し元が解決してやり直す。
-    Unresolved(Rc<Cell<bool>>),
+    /// 値が未解決。束縛が 2 関数か `current_user` 等に当たったら印を付けて拒否し、呼び出し元が解決してやり直す。
+    Unresolved(Rc<Cell<SessionCalls>>),
 }
 
 thread_local! {
@@ -1281,8 +1314,8 @@ impl SchemaFnScope {
     }
 
     /// 値が未解決のスコープと、束縛が当たったかの印。
-    pub(crate) fn unresolved() -> (Self, Rc<Cell<bool>>) {
-        let miss = Rc::new(Cell::new(false));
+    pub(crate) fn unresolved() -> (Self, Rc<Cell<SessionCalls>>) {
+        let miss = Rc::new(Cell::new(SessionCalls::default()));
         let scope = Self::enter(SchemaFnMode::Unresolved(Rc::clone(&miss)));
         (scope, miss)
     }

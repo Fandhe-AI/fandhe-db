@@ -405,12 +405,13 @@ impl EngineCore {
     ) -> Result<crate::sql::SqlOutcome, SqlSurfaceError> {
         let udfs = session.udfs().clone();
         let plan = crate::sql::sequence_scan::split(validated, &udfs, &self.result_limits)?;
-        let _schema_fn = if crate::sql::const_select::uses_schema_fn(&plan.items) {
+        let calls = crate::sql::const_select::session_calls(&plan.items);
+        let _schema_fn = if calls.any() {
             let writer = match txn {
                 Some(txn) => EngineCore::schema_fn_writer(txn)?,
                 None => None,
             };
-            let values = self.schema_fn_values(ctx, session, writer)?;
+            let values = self.schema_fn_values(ctx, session, writer, calls)?;
             Some(crate::sql::search_path::SchemaFnScope::enter(
                 crate::sql::search_path::SchemaFnMode::Values(values),
             ))
@@ -654,9 +655,10 @@ impl EngineCore {
         let udfs = session.udfs().clone();
         let plan = crate::sql::sequence_scan::split(validated, &udfs, &self.result_limits)?;
         // 採番項目の式の `current_schema` 系は、採番より前に値を解決する（やり直すと採番が二重に進む）。
-        let _schema_fn = if crate::sql::const_select::uses_schema_fn(&plan.items) {
+        let calls = crate::sql::const_select::session_calls(&plan.items);
+        let _schema_fn = if calls.any() {
             let writer = EngineCore::schema_fn_writer(txn)?;
-            let values = self.schema_fn_values(ctx, session, writer)?;
+            let values = self.schema_fn_values(ctx, session, writer, calls)?;
             Some(crate::sql::search_path::SchemaFnScope::enter(
                 crate::sql::search_path::SchemaFnMode::Values(values),
             ))

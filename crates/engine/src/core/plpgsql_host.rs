@@ -1322,6 +1322,10 @@ impl PlHost for CorePlHost<'_, '_> {
                 SqlSurfaceError::unsupported("syntax error in the EXECUTE string")
             }
         })?;
+        // 本体の他の文と同じく、値の位置の `current_user` 等は受理しない。
+        if crate::sql::session_word::contains_value(&toks) {
+            return Err(crate::sql::allowlist::session_value_not_here());
+        }
         let toks = subst::substitute_params(&toks, using, subst::NumStyle::Typed)?;
         let out = self.run_tokens(toks)?;
         map_outcome(out, demand)

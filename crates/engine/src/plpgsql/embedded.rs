@@ -315,8 +315,7 @@ fn prepare(
     let mut spelled: HashSet<String> = HashSet::new();
     for t in &all {
         match t {
-            // 引用付きの `"user"` 等は `QuotedNull` で来る変数参照。
-            Token::Ident(n) | Token::QuotedNull(n) if view.is_known(&n.to_ascii_lowercase()) => {
+            Token::Ident(n) if view.is_known(&n.to_ascii_lowercase()) => {
                 spelled.insert(n.clone());
             }
             Token::QualifiedIdent { qualifier, .. }
@@ -447,7 +446,7 @@ fn failure_is_variable_position(cx: &Cx<'_>, prep: &Prepared) -> bool {
             .analysis
             .iter()
             .map(|t| match t {
-                Token::Ident(n) | Token::QuotedNull(n) if prep.spelled.contains(n) => lit.clone(),
+                Token::Ident(n) if prep.spelled.contains(n) => lit.clone(),
                 other => other.clone(),
             })
             .collect();
@@ -466,9 +465,6 @@ fn resolve_site(cx: &Cx<'_>, view: &ScopeView, tok: &Token) -> Option<VarRef> {
             }
             None => view.lookup_var(&n.to_ascii_lowercase()).map(VarRef::Var),
         },
-        Token::QuotedNull(n) if crate::sql::lexer::is_session_identity_keyword(n) => {
-            view.lookup_var(&n.to_ascii_lowercase()).map(VarRef::Var)
-        }
         Token::QualifiedIdent { qualifier, name } => {
             view.lookup_qualified(&|id| cx.record_like(id), qualifier, name)
         }
@@ -522,7 +518,7 @@ fn classify_prepared(cx: &Cx<'_>, view: &ScopeView, prep: &Prepared) -> Result<C
         let recorded: HashSet<usize> = run.report.records.iter().map(|r| r.pos).collect();
         for (i, t) in prep.analysis.iter().enumerate().skip(prep.prefix_len) {
             let named = match t {
-                Token::Ident(n) | Token::QuotedNull(n) => prep.spelled.contains(n),
+                Token::Ident(n) => prep.spelled.contains(n),
                 Token::QualifiedIdent { qualifier, .. } => prep.spelled.contains(qualifier),
                 _ => false,
             };

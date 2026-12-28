@@ -32,6 +32,14 @@ fn rows(values: &[&[&str]]) -> String {
     format!("rows [{}]", rows.join(", "))
 }
 
+const WORDS: [&str; 5] = [
+    "current_user",
+    "session_user",
+    "user",
+    "current_role",
+    "current_catalog",
+];
+
 fn ids(v: &[i64]) -> String {
     let rows: Vec<String> = v.iter().map(|i| format!("[SignedInteger({i})]")).collect();
     format!("rows [{}]", rows.join(", "))
@@ -48,7 +56,7 @@ fn world(label: &str) -> (EngineCore, crate::temp_db::CleanupGuard, SessionState
         "CREATE TABLE d (k BIGINT PRIMARY KEY, x TEXT)",
         "INSERT INTO d (k, x) VALUES (1, 'login_u'), (2, 'other') USING OPERATION_ID 'o2'",
     ] {
-        assert_ne!(code(&core, &mut s, sql), "42601", "{sql}");
+        assert_eq!(code(&core, &mut s, sql), "ok", "{sql}");
     }
     (core, g, s)
 }
@@ -104,6 +112,45 @@ fn values_are_the_session_identity_in_reads() {
             ids(&[1]),
         ),
         ("SELECT id FROM c ORDER BY user, id", ids(&[1, 2])),
+        ("SELECT k FROM d WHERE x IS DISTINCT FROM user", ids(&[2])),
+        (
+            "SELECT k FROM d WHERE x IS NOT DISTINCT FROM user",
+            ids(&[1]),
+        ),
+        (
+            "SELECT id FROM c WHERE 'login_u' IS DISTINCT FROM user",
+            ids(&[]),
+        ),
+        (
+            "SELECT substring(user FROM 1 FOR 5) FROM c WHERE id = 1",
+            rows(&[&["login"]]),
+        ),
+        (
+            "SELECT user::text, (user), CAST(user AS text) FROM c WHERE id = 1",
+            rows(&[&[me, me, me]]),
+        ),
+        (
+            "SELECT k FROM d WHERE x = ANY (ARRAY[user, 'zzz'])",
+            ids(&[1]),
+        ),
+        ("SELECT k FROM d WHERE (x, k) = (user, 1)", ids(&[1])),
+        ("SELECT k FROM d WHERE NOT (x = user)", ids(&[2])),
+        (
+            "SELECT x FROM d EXCEPT SELECT user FROM d",
+            rows(&[&["other"]]),
+        ),
+        (
+            "SELECT max(user) FROM c UNION ALL SELECT max(user) FROM d",
+            rows(&[&[me], &[me]]),
+        ),
+        (
+            "SELECT string_agg(DISTINCT user, ',') FROM c",
+            rows(&[&[me]]),
+        ),
+        (
+            "SELECT id FROM c WHERE user = 'login_u' AND \"user\" = 'SENT_A'",
+            ids(&[2]),
+        ),
     ] {
         assert_eq!(run(&core, &mut s, sql), want, "{sql}");
     }
@@ -136,19 +183,64 @@ fn bare_words_never_read_the_column_of_the_same_name() {
         ),
         rows(&[&["SENT_B"], &["SENT_A"]])
     );
-    // 列名を直接読む位置は、列の値も順序も返さず拒否する。
-    // tracked: #4609
-    for sql in [
-        "SELECT DISTINCT user FROM c",
-        "SELECT user, count(*) FROM c GROUP BY user",
-        "SELECT count(*) FROM c GROUP BY ROLLUP (user)",
-        "SELECT row_number() OVER (ORDER BY user), id FROM c",
-        "SELECT count(*) OVER (PARTITION BY user), id FROM c",
-        "SELECT a.id, user FROM c a JOIN d ON a.id = d.k",
-        "SELECT a.id FROM c a JOIN d ON a.id = d.k WHERE user = 'SENT_B'",
-        "SELECT user, count(*) FROM c a JOIN d ON a.id = d.k GROUP BY user",
+    // 全行が同じ値のキーなので 1 グループになる（列を読むなら 2 グループ）。
+    for (sql, want) in [
+        (
+            "SELECT count(*) FROM c GROUP BY user",
+            "rows [[Integer(2)]]",
+        ),
+        (
+            "SELECT user, count(*) FROM c GROUP BY user",
+            "rows [[Text(\"login_u\"), Integer(2)]]",
+        ),
+        (
+            "SELECT count(*) FROM c GROUP BY ROLLUP (user)",
+            "rows [[Integer(2)], [Integer(2)]]",
+        ),
     ] {
-        assert_eq!(code(&core, &mut s, sql), "0A000", "{sql}");
+        assert_eq!(run(&core, &mut s, sql), want, "{sql}");
+    }
+    // 式を読まない位置は、列の値も順序も返さず拒否する。
+    // tracked: #4609
+    for (sql, want) in [
+        ("SELECT DISTINCT user FROM c", "0A000"),
+        ("SELECT DISTINCT id, user FROM c", "0A000"),
+        (
+            "SELECT row_number() OVER (ORDER BY user), id FROM c",
+            "0A000",
+        ),
+        (
+            "SELECT count(*) OVER (PARTITION BY user), id FROM c",
+            "0A000",
+        ),
+        ("SELECT a.id, user FROM c a JOIN d ON a.id = d.k", "0A000"),
+        (
+            "SELECT a.id FROM c a JOIN d ON a.id = d.k WHERE user = 'SENT_B'",
+            "0A000",
+        ),
+        (
+            "SELECT a.id FROM c a JOIN d ON a.id = d.k WHERE d.x = user",
+            "0A000",
+        ),
+        ("SELECT a.id FROM c a JOIN d ON d.x = user", "0A000"),
+        (
+            "SELECT a.id FROM c a JOIN d ON a.id = d.k ORDER BY user",
+            "0A000",
+        ),
+        (
+            "SELECT user, count(*) FROM c a JOIN d ON a.id = d.k GROUP BY user",
+            "0A000",
+        ),
+        ("SELECT id FROM c WHERE \"user\" IN (user, 'q')", "0A000"),
+        (
+            "SELECT id FROM c WHERE \"user\" BETWEEN user AND user",
+            "0A000",
+        ),
+        ("SELECT id user FROM c", "42601"),
+        ("SELECT CASE user WHEN 'login_u' THEN 1 END FROM c", "42601"),
+        ("SELECT user FROM (SELECT user FROM c) q", "42601"),
+    ] {
+        assert_eq!(code(&core, &mut s, sql), want, "{sql}");
     }
     assert!(!run(&core, &mut s, "SELECT string_agg(user, ',') FROM c").contains("SENT"));
     for sql in [
@@ -182,7 +274,7 @@ fn bare_words_are_values_over_relations_exposing_the_column() {
         "CREATE TEMP TABLE tt (id BIGINT PRIMARY KEY, \"user\" TEXT)",
         "INSERT INTO tt (id, \"user\") VALUES (1, 'SENT_B'), (2, 'SENT_A')",
     ] {
-        assert_ne!(code(&core, &mut s, sql), "42601", "{sql}");
+        assert_eq!(code(&core, &mut s, sql), "ok", "{sql}");
     }
     assert_eq!(
         run(&core, &mut s, "SELECT \"user\" FROM tt ORDER BY id"),
@@ -202,6 +294,17 @@ fn bare_words_are_values_over_relations_exposing_the_column() {
         let sql = format!("{prefix}SELECT id FROM {from} ORDER BY user, id");
         assert_eq!(run(&core, &mut s, &sql), ids(&[1, 2]), "{sql}");
     }
+    // `LATERAL` の本文でも、左の表の列 `"user"` へは束縛しない。
+    // tracked: #4609
+    assert_eq!(
+        code(
+            &core,
+            &mut s,
+            "SELECT c.id, l.x FROM c JOIN LATERAL \
+             (SELECT x FROM d y WHERE y.x = user ORDER BY y.x LIMIT 1) l ON true ORDER BY c.id"
+        ),
+        "42601"
+    );
 }
 
 #[test]
@@ -295,54 +398,126 @@ fn writes_use_the_executing_session_value() {
     assert_eq!(out.rows_affected, 1);
 }
 
-/// 定義の文脈・定数式・関数形は拒否し、定義も行も残さず、同じ `OPERATION_ID` を使える。
-// intentional: docs/design/role-privilege-model.md
+/// 裸の語と引用付きの語は別の文なので、同じ `OPERATION_ID` の再送にならない。
+#[test]
+fn operation_ids_distinguish_the_value_from_the_column() {
+    let (core, _g, mut s) = world("sql4609-operation-id");
+    for (i, template) in [
+        "UPDATE c SET \"user\" = {w} WHERE id = 1 USING OPERATION_ID '{op}'",
+        "INSERT INTO c (id, \"user\") SELECT 9, {w} FROM c WHERE id = 1 USING OPERATION_ID '{op}'",
+        "DELETE FROM c WHERE id = 9 AND {w} = 'none' USING OPERATION_ID '{op}'",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let sql = |w: &str| {
+            template
+                .replace("{w}", w)
+                .replace("{op}", &format!("op-{i}"))
+        };
+        assert_eq!(code(&core, &mut s, &sql("\"user\"")), "ok");
+        let replay = code(&core, &mut s, &sql("\"user\""));
+        let other = code(&core, &mut s, &sql("user"));
+        assert_eq!(
+            (replay.as_str(), other.as_str()),
+            ("23505", "22023"),
+            "{template}"
+        );
+    }
+}
+
+/// `MERGE` の書き込みの値も実行中のセッションの値になり、結合条件の形は拒否する。
+// tracked: #4609
+#[test]
+fn merge_writes_the_session_value_and_rejects_it_in_conditions() {
+    let (core, _g, mut s) = world("sql4609-merge");
+    for sql in [
+        "MERGE INTO c USING d ON c.id = d.k WHEN MATCHED THEN UPDATE SET \"user\" = user \
+         USING OPERATION_ID 'm1'",
+        "INSERT INTO d (k, x) VALUES (3, 'new') USING OPERATION_ID 'm2'",
+        "MERGE INTO c USING d ON c.id = d.k \
+         WHEN NOT MATCHED THEN INSERT (id, \"user\") VALUES (d.k, current_role) \
+         USING OPERATION_ID 'm3'",
+    ] {
+        assert_eq!(code(&core, &mut s, sql), "ok", "{sql}");
+    }
+    let want = rows(&[&["login_u"], &["login_u"], &["login_u"]]);
+    let read = "SELECT \"user\" FROM c ORDER BY id";
+    assert_eq!(run(&core, &mut s, read), want);
+    for sql in [
+        "MERGE INTO c USING d ON c.id = d.k AND d.x = user WHEN MATCHED THEN DELETE \
+         USING OPERATION_ID 'm4'",
+        "MERGE INTO c USING d ON c.id = d.k WHEN MATCHED AND d.x = user THEN DELETE \
+         USING OPERATION_ID 'm4'",
+        "DELETE FROM c USING d WHERE c.id = d.k AND d.x = user USING OPERATION_ID 'm4'",
+        "UPDATE c SET \"user\" = 'z' FROM d WHERE c.id = d.k AND d.x = user \
+         USING OPERATION_ID 'm4'",
+    ] {
+        assert_eq!(code(&core, &mut s, sql), "0A000", "{sql}");
+    }
+    assert_eq!(run(&core, &mut s, read), want);
+}
+
+/// 定義の文脈・定数式は拒否し、定義も行も残さず、同じ `OPERATION_ID` を使える。
+// tracked: #4609
 #[test]
 fn definitions_and_constant_positions_reject_without_side_effects() {
     let (core, _g, mut s) = world("sql4609-reject");
-    for (sql, want) in [
-        (
-            "INSERT INTO c (id, \"user\") VALUES (30, user) USING OPERATION_ID 'r1'",
-            "42601",
-        ),
-        ("SELECT current_user()", "42601"),
-        ("SELECT current_user() FROM c", "42601"),
-        ("CREATE VIEW v AS SELECT user FROM c", "0A000"),
-        (
-            "CREATE VIEW v AS SELECT id FROM c WHERE user = 'a'",
-            "0A000",
-        ),
-        ("CREATE MATERIALIZED VIEW v AS SELECT user FROM c", "0A000"),
-        (
-            "CREATE TABLE k (id BIGINT PRIMARY KEY, t TEXT CHECK (t <> user))",
-            "42601",
-        ),
-        (
-            "CREATE TABLE k (id BIGINT PRIMARY KEY, t TEXT DEFAULT user)",
-            "42601",
-        ),
-        (
-            "CREATE TABLE k (id BIGINT PRIMARY KEY, t TEXT GENERATED ALWAYS AS (user) STORED)",
-            "42P17",
-        ),
-        ("CREATE INDEX i ON c ((user))", "42P17"),
-        ("CREATE INDEX i ON c (id) WHERE user = 'a'", "42P17"),
-        ("CREATE INDEX i ON c (lower(user))", "42P17"),
-        ("ALTER TABLE c ADD CHECK (user <> 'x')", "42601"),
-        ("CREATE POLICY p ON c USING (user = 'x')", "0A000"),
-        ("CREATE FUNCTION e() RETURNS TEXT AS current_user", "0A000"),
-        (
-            "DELETE FROM d WHERE x = current_user USING OPERATION_ID 'r1' PARTITIONED",
-            "0A000",
-        ),
-    ] {
-        assert_eq!(code(&core, &mut s, sql), want, "{sql}");
+    let templates = [
+        "INSERT INTO c (id, \"user\") VALUES (30, {w}) USING OPERATION_ID 'r1'",
+        "CREATE VIEW v AS SELECT {w} FROM c",
+        "CREATE VIEW v AS SELECT id FROM c WHERE {w} = 'a'",
+        "CREATE VIEW v AS SELECT id FROM c WHERE 'a' IS DISTINCT FROM {w}",
+        "CREATE VIEW v AS SELECT id {w} FROM c",
+        "CREATE OR REPLACE VIEW v AS SELECT id FROM c ORDER BY {w}",
+        "CREATE MATERIALIZED VIEW v AS SELECT {w} FROM c",
+        "CREATE TABLE k (id BIGINT PRIMARY KEY, t TEXT CHECK (t <> {w}))",
+        "CREATE TABLE k (id BIGINT PRIMARY KEY, {w} TEXT CHECK ({w} <> 'x'))",
+        "CREATE TABLE k (id BIGINT PRIMARY KEY, t TEXT DEFAULT {w})",
+        "CREATE TABLE k (id BIGINT PRIMARY KEY, t TEXT GENERATED ALWAYS AS (upper({w})) STORED)",
+        "CREATE INDEX i ON c ({w})",
+        "CREATE UNIQUE INDEX i ON c ({w})",
+        "CREATE INDEX i ON c (({w}))",
+        "CREATE INDEX i ON c (lower({w}))",
+        "CREATE INDEX i ON c (id) WHERE {w} = 'a'",
+        "ALTER TABLE c ADD CHECK ({w} <> 'x')",
+        "ALTER TABLE c ADD COLUMN n TEXT DEFAULT {w}",
+        "ALTER TABLE c ALTER COLUMN \"user\" SET DEFAULT {w}",
+        "ALTER TABLE c ALTER COLUMN \"user\" TYPE TEXT USING {w}",
+        "CREATE POLICY p ON c USING ({w} = 'x')",
+        "CREATE POLICY p ON c USING (id > 0) WITH CHECK ({w} = 'x')",
+        "CREATE FUNCTION e() RETURNS TEXT AS {w}",
+        "CREATE FUNCTION e({w} TEXT) RETURNS TEXT AS {w}",
+        "CREATE FUNCTION e() RETURNS TEXT LANGUAGE sql AS 'SELECT {w}'",
+        "CREATE FUNCTION e() RETURNS TEXT LANGUAGE sql RETURN {w}",
+        "CREATE FUNCTION e() RETURNS TEXT LANGUAGE sql BEGIN ATOMIC SELECT {w}; END",
+        "CREATE FUNCTION e() RETURNS TEXT LANGUAGE plpgsql AS 'BEGIN RETURN {w}; END'",
+        "CREATE FUNCTION e() RETURNS TEXT LANGUAGE plpgsql AS \
+         'DECLARE a text := {w}; BEGIN RETURN a; END'",
+        "CREATE FUNCTION e() RETURNS TEXT LANGUAGE plpgsql AS \
+         'DECLARE a text; BEGIN SELECT \"user\" INTO a FROM c WHERE \"user\" = {w}; RETURN a; END'",
+        "DO 'BEGIN UPDATE c SET \"user\" = {w}; END'",
+        "DO $$ BEGIN EXECUTE 'UPDATE c SET \"user\" = {w}'; END $$",
+        "CREATE SCHEMA k CREATE TABLE t (a TEXT) CREATE VIEW v AS SELECT {w} FROM t",
+        "INSERT INTO c (id, \"user\") VALUES (1, 'q') ON CONFLICT ({w}) DO NOTHING \
+         USING OPERATION_ID 'r1'",
+        "DELETE FROM d WHERE x = {w} USING OPERATION_ID 'r1' PARTITIONED",
+    ];
+    for template in templates {
+        for word in WORDS {
+            let sql = template.replace("{w}", word);
+            assert_eq!(code(&core, &mut s, &sql), "0A000", "{sql}");
+        }
     }
+    assert_eq!(code(&core, &mut s, "SELECT current_user()"), "42883");
+    assert_eq!(code(&core, &mut s, "SELECT current_user() FROM c"), "42883");
     assert_eq!(code(&core, &mut s, "SELECT * FROM v"), "42P01");
     assert_eq!(code(&core, &mut s, "SELECT * FROM k"), "42P01");
+    assert_eq!(code(&core, &mut s, "SELECT e()"), "42883");
+    assert_eq!(code(&core, &mut s, "CREATE SCHEMA k"), "ok");
     assert_eq!(
-        run(&core, &mut s, "SELECT count(*) FROM c"),
-        "rows [[Integer(2)]]"
+        run(&core, &mut s, "SELECT \"user\" FROM c ORDER BY id"),
+        rows(&[&["SENT_B"], &["SENT_A"]])
     );
     assert_eq!(
         code(
@@ -352,6 +527,103 @@ fn definitions_and_constant_positions_reject_without_side_effects() {
         ),
         "ok"
     );
+}
+
+/// 名前の位置の裸の語は、普通の名前と同じに受理する（以前から動いていた文を変えない）。
+// tracked: #4609
+#[test]
+fn bare_words_in_name_positions_behave_like_ordinary_names() {
+    let statements = [
+        "CREATE TABLE c ({w} TEXT, id BIGINT PRIMARY KEY, b TEXT, UNIQUE (b, {w}))",
+        "INSERT INTO c (id, {w}, b) VALUES (1, 'x', 'p') USING OPERATION_ID 'n1'",
+        "SELECT c.{w} FROM c",
+        "SELECT {w}.id FROM c {w}",
+        "SELECT {w}.id FROM c AS {w} WHERE {w}.id = 1",
+        "SELECT id AS {w} FROM c",
+        "UPDATE c SET {w} = 'z' WHERE id = 1 USING OPERATION_ID 'n2'",
+        "INSERT INTO c (id, {w}) VALUES (1, 'y') ON CONFLICT (id) DO UPDATE \
+         SET {w} = EXCLUDED.{w} USING OPERATION_ID 'n3'",
+        "WITH {w} AS (SELECT id FROM c) SELECT id FROM {w}",
+        "WITH q ({w}) AS (SELECT id FROM c) SELECT q.{w} FROM q",
+        "SELECT q.{w} FROM (SELECT id FROM c) AS q({w})",
+        "SELECT id, row_number() OVER {w} FROM c WINDOW {w} AS (ORDER BY id) LIMIT 5",
+        "ALTER TABLE c RENAME COLUMN {w} TO other",
+        "ALTER TABLE c RENAME COLUMN other TO {w}",
+        "ALTER TABLE c ALTER COLUMN {w} SET DEFAULT 'q'",
+        "CREATE VIEW v ({w}) AS SELECT id FROM c",
+        "SELECT v.{w} FROM v",
+        "CREATE TABLE {w} (id BIGINT PRIMARY KEY, x TEXT)",
+        "INSERT INTO {w} (id, x) VALUES (1, 'a') USING OPERATION_ID 'n4'",
+        "SELECT x FROM {w}",
+        "SELECT id FROM public.{w}",
+        "SELECT {w}.x FROM {w} JOIN c ON {w}.id = c.id",
+        "UPDATE {w} SET x = 'b' WHERE id = 1 USING OPERATION_ID 'n5'",
+        "CREATE INDEX i ON {w} (x)",
+        "DELETE FROM {w} WHERE id = 1 USING OPERATION_ID 'n6'",
+        "TRUNCATE {w}",
+        "DROP TABLE {w}",
+        "CREATE INDEX {w} ON c (id)",
+        "DROP INDEX {w}",
+        "CREATE POLICY {w} ON c USING (id > 0)",
+        "CREATE SEQUENCE {w}",
+        "DROP SEQUENCE {w}",
+        "CREATE TYPE {w} AS ENUM ('a')",
+        "CREATE SCHEMA {w}",
+        "CREATE TABLE ct ({w}) AS SELECT id FROM c USING OPERATION_ID 'n7'",
+        "SELECT ct.{w} FROM ct",
+        "CREATE FUNCTION {w}(a INTEGER) RETURNS INTEGER AS a",
+        "SELECT {w}(1)",
+        "SELECT {w}(1) FROM c",
+    ];
+    let observe = |word: &str| -> Vec<String> {
+        let (core, _g) = new_core(&format!("sql4609-names-{word}"));
+        let mut s = session_for("alice");
+        s.set_session_user("login_u");
+        statements
+            .iter()
+            .map(|t| run(&core, &mut s, &t.replace("{w}", word)).replace(word, "?"))
+            .collect()
+    };
+    let plain = observe("plain_w");
+    for (sql, got) in statements.iter().zip(&plain) {
+        assert!(got.get(5..6) != Some("|"), "control: {sql}: {got}");
+    }
+    for word in WORDS {
+        for ((sql, got), want) in statements.iter().zip(&observe(word)).zip(&plain) {
+            assert_eq!(got, want, "{word}: {sql}");
+        }
+    }
+}
+
+/// 既定の列名は語そのもの。式の中では PG17 と同じ規則（CAST は中の式、CASE は ELSE から決める）。
+#[test]
+fn default_column_names_follow_the_word() {
+    use engine::sql::exec::ColumnMeta;
+    let (core, _g, mut s) = world("sql4609-names-default");
+    for word in WORDS {
+        for (item, want) in [
+            ("{w}", word),
+            ("({w})", word),
+            ("{w}::text", word),
+            ("CAST({w} AS text)", word),
+            ("CASE WHEN id = 1 THEN 'a' ELSE {w} END", word),
+            ("CASE WHEN id = 1 THEN 'a' ELSE upper({w}) END", "upper"),
+            ("CASE WHEN id = 1 THEN {w} END", "case"),
+            ("coalesce({w}, 'n')", "coalesce"),
+            ("{w} || 'x'", "?column?"),
+        ] {
+            let sql = format!("SELECT {} FROM c", item.replace("{w}", word));
+            let Ok(SqlOutcome::Query(q)) = core.execute_sql_in_session(&ctx("alice"), &mut s, &sql)
+            else {
+                panic!("{sql}");
+            };
+            let name = match q.columns.first() {
+                Some(ColumnMeta::Computed { name, .. } | ColumnMeta::Scalar { name, .. }) => name,
+                other => panic!("{sql}: {other:?}"),
+            };
+            assert_eq!(name, want, "{sql}");
+        }
+    }
 }
 
 /// 引用付きの列名は定義の文脈で列参照のまま保存され、再読込後も同じ列を読む。
@@ -368,7 +640,7 @@ fn quoted_columns_stay_usable_in_definitions() {
          t TEXT GENERATED ALWAYS AS (upper(\"user\")) STORED)",
         "INSERT INTO g (id, \"user\") VALUES (1, 'ab') USING OPERATION_ID 'g1'",
     ] {
-        assert_ne!(code(&core, &mut s, sql), "42601", "{sql}");
+        assert_eq!(code(&core, &mut s, sql), "ok", "{sql}");
     }
     assert_eq!(run(&core, &mut s, "SELECT t FROM g"), rows(&[&["AB"]]));
     assert_eq!(run(&core, &mut s, "SELECT id FROM v1"), ids(&[2]));
@@ -387,7 +659,10 @@ fn quoted_columns_stay_usable_in_definitions() {
 fn values_combine_with_parameters() {
     let (core, _g, mut s) = world("sql4609-params");
     for (sql, want) in [
-        ("SELECT k FROM d WHERE current_user = $1", ids(&[])),
+        (
+            "SELECT k FROM d WHERE current_user = 'login_u' AND k = $1",
+            ids(&[1]),
+        ),
         (
             "SELECT k FROM d WHERE x = current_user AND k = $1",
             ids(&[1]),
@@ -406,6 +681,19 @@ fn values_combine_with_parameters() {
             .and_then(|p| core.bind_prepared(&p, &[Some(b"1".to_vec())]))
             .and_then(|p| core.execute_parsed_in_session(&ctx("alice"), &mut s, &p));
         assert_eq!(verdict(&got), want, "{sql}");
+    }
+    // `$n` の型は列から決めるため、値と直接比べる形は `current_schema() = $1` と同じく受理しない。
+    // tracked: #4609
+    for sql in [
+        "SELECT k FROM d WHERE current_user = $1",
+        "SELECT k FROM d WHERE current_schema() = $1",
+        "SELECT k FROM d WHERE current_user IS DISTINCT FROM $1",
+    ] {
+        let got = core
+            .parse_sql_prepared(sql)
+            .map(|_| ())
+            .map_err(|e| e.wire_code());
+        assert_eq!(got, Err("42601"), "{sql}");
     }
 }
 
@@ -536,50 +824,33 @@ fn prepared_statements_follow_the_role_and_cursors_are_rejected() {
     }
 }
 
-/// SQL 関数の本体は呼び出し側のセッション（`SECURITY INVOKER`）の値を返す。
+/// 値は Bind ではなく Execute の時点で決まる。
 #[test]
-fn function_bodies_return_the_invoker_value() {
-    let (core, _g, mut s) = world("sql4609-bodies");
-    for sql in [
-        "CREATE FUNCTION p() RETURNS TEXT LANGUAGE sql AS 'SELECT current_user'",
-        "CREATE FUNCTION q() RETURNS TEXT LANGUAGE plpgsql AS 'BEGIN RETURN current_user; END'",
-    ] {
-        assert_eq!(code(&core, &mut s, sql), "ok", "{sql}");
-    }
-    for name in ["login_u", "other_u"] {
-        s.set_session_user(name);
-        for sql in ["SELECT p()", "SELECT q()"] {
-            assert_eq!(run(&core, &mut s, sql), rows(&[&[name]]), "{sql}");
-        }
+fn the_value_is_resolved_at_execute() {
+    let (core, _g, mut s) = role_world("sql4609-execute-time");
+    let sql = "SELECT current_user FROM c WHERE id = $1";
+    let prepared = core.parse_sql_prepared(sql).expect("parse");
+    let parsed = core
+        .bind_prepared(&prepared, &[Some(b"1".to_vec())])
+        .expect("bind");
+    for (statement, want) in [("SET ROLE r_two", "r_two"), ("RESET ROLE", "member")] {
+        assert_eq!(code(&core, &mut s, statement), "ok");
+        let got = core.execute_parsed_in_session(&ctx("alice"), &mut s, &parsed);
+        assert_eq!(verdict(&got), rows(&[&[want]]), "{statement}");
     }
 }
 
-/// トリガ本体も呼び出し側の値を読む。`WHEN` 句は `NEW`／`OLD` の列に限る。
-// tracked: #4609
+/// `current_schema()` だけの文は、削除済みのロールのセッションでも以前と同じに動く。
 #[test]
-fn trigger_bodies_read_the_invoker_value_and_when_rejects() {
-    let (core, _g, mut s) = world("sql4609-trigger");
-    for sql in [
-        "CREATE SCHEMA s",
-        "CREATE TABLE s.t (id BIGINT PRIMARY KEY, x TEXT)",
-        "CREATE FUNCTION tg() RETURNS trigger LANGUAGE plpgsql \
-         AS $$ BEGIN NEW.x := current_user; RETURN NEW; END $$",
-        "CREATE TRIGGER t1 BEFORE INSERT ON s.t FOR EACH ROW EXECUTE FUNCTION tg()",
-        "INSERT INTO s.t (id, x) VALUES (1, 'z') USING OPERATION_ID 'tg1'",
+fn statements_without_the_words_do_not_need_the_role_name() {
+    let (core, _g, _s) = world("sql4609-lazy");
+    let mut ghost = session_for("alice");
+    ghost.bind_role_ids(99, 99);
+    for (sql, want) in [
+        ("SELECT current_schema()", "ok"),
+        ("SELECT current_schema(), current_catalog", "ok"),
+        ("SELECT current_schema(), current_user", "42501"),
     ] {
-        assert_ne!(code(&core, &mut s, sql), "42601", "{sql}");
+        assert_eq!(code(&core, &mut ghost, sql), want, "{sql}");
     }
-    assert_eq!(
-        run(&core, &mut s, "SELECT x FROM s.t"),
-        rows(&[&["login_u"]])
-    );
-    assert_eq!(
-        code(
-            &core,
-            &mut s,
-            "CREATE TRIGGER t2 BEFORE INSERT ON s.t FOR EACH ROW \
-             WHEN (NEW.x = current_user) EXECUTE FUNCTION tg()"
-        ),
-        "0A000"
-    );
 }

@@ -138,7 +138,7 @@ impl EngineCore {
                 session,
                 &query,
                 txn.ddl_schema_changed(),
-                crate::sql::allowlist::body_calls_schema_fn(&stmt.query_tokens),
+                crate::sql::allowlist::body_calls_schema_fn(&stmt.query_tokens).any(),
             )?;
         }
         // 内側の `now()` を同じ Tx の他の文と揃える（CTAS は入口の時刻の束縛対象外のため、ここで Tx 開始時刻を張る）。

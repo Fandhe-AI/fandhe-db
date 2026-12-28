@@ -34,7 +34,8 @@ impl EngineCore {
     ) -> Result<crate::sql::SqlOutcome, SqlSurfaceError> {
         let limits = &self.plpgsql_limits;
         let opts = ParseOptions::new(Vec::new(), ReturnShape::Void)
-            .with_limits(limits.max_nesting_depth(), limits.max_body_bytes());
+            .with_limits(limits.max_nesting_depth(), limits.max_body_bytes())
+            .for_new_body();
         let mut body = parse_body(&stmt.body_source, &opts)?;
         validate_embedded(&mut body, self)?;
         let ret = ReturnSpec {

@@ -111,19 +111,9 @@ fn is_literal_word(n: &str) -> bool {
         .any(|w| n.eq_ignore_ascii_case(w))
 }
 
-/// 括弧なしで書ける SQL 値関数（`CURRENT_DATE`・`current_user` 等）か。裸の綴り（`Ident`）は
-/// 列名ではないので列探索・未知列判定から除外する。
+/// 括弧なしで書ける SQL 値関数（`CURRENT_DATE` 等）か。列名ではないので列探索・未知列判定から除外する。
 fn is_value_function_keyword(n: &str) -> bool {
-    crate::sql::lexer::is_quote_sensitive_keyword(n)
-}
-
-/// 列名になりうる 1 語。引用付きのセッション値の語（`"user"` 等）は `QuotedNull` で来る列名。
-fn column_word(t: &Token) -> Option<&String> {
-    match t {
-        Token::Ident(n) if !is_value_function_keyword(n) => Some(n),
-        Token::QuotedNull(n) if crate::sql::lexer::is_session_identity_keyword(n) => Some(n),
-        _ => None,
-    }
+    crate::sql::lexer::is_value_function_keyword(n)
 }
 
 fn find_col<'a>(cols: &'a [String], name: &str) -> Option<&'a String> {
@@ -407,10 +397,10 @@ where
                     column: col,
                 });
             }
-            Token::Ident(n) | Token::QuotedNull(n) if depth == 0 => {
+            Token::Ident(n) if depth == 0 => {
                 if is_syntax_word(n)
                     || is_literal_word(n)
-                    || column_word(tok).is_none()
+                    || is_value_function_keyword(n)
                     || is_non_column_position(body, i)
                 {
                     continue;
@@ -574,7 +564,9 @@ fn qualify_bare(
 pub(crate) fn is_column_ref(tokens: &[Token]) -> bool {
     match tokens {
         [Token::QualifiedIdent { .. }] => true,
-        [t] => column_word(t).is_some_and(|n| !is_syntax_word(n) && !is_literal_word(n)),
+        [Token::Ident(n)] => {
+            !is_syntax_word(n) && !is_literal_word(n) && !is_value_function_keyword(n)
+        }
         _ => false,
     }
 }
@@ -649,10 +641,9 @@ where
                 column: col,
             })
         }
-        [t] if column_word(t).is_some_and(|n| !is_syntax_word(n) && !is_literal_word(n)) => {
-            let Some(n) = column_word(t) else {
-                return Err(unresolvable_left_columns());
-            };
+        [Token::Ident(n)]
+            if !is_syntax_word(n) && !is_literal_word(n) && !is_value_function_keyword(n) =>
+        {
             let mut hit: Option<LateralOuterRef> = None;
             let mut all_known = true;
             let mut first_unknown: Option<usize> = None;
@@ -854,11 +845,11 @@ fn check_dropped_conjunct(
                     return Err(SqlSurfaceError::undefined_column(name.clone()));
                 }
             }
-            Token::Ident(n) | Token::QuotedNull(n) => {
+            Token::Ident(n) => {
                 if parse_lateral_ref_placeholder(n).is_some()
                     || is_syntax_word(n)
                     || is_literal_word(n)
-                    || column_word(t).is_none()
+                    || is_value_function_keyword(n)
                     || is_non_column_position(toks, i)
                 {
                     continue;
@@ -1115,15 +1106,16 @@ mod tests {
     }
 
     #[test]
-    fn left_columns_named_like_session_functions_need_quotes() {
-        // 裸の語は値関数、引用付きは列名として外部参照に束縛する（Issue #4609）。
+    fn left_columns_named_like_session_functions_are_bound_as_outer_refs() {
+        // 引用付きの `"user"` 等は通常の識別子。裸の語はセッションの値で、左の列を読まない。
         let p = TableRef::with_alias("people", "p");
         for col in ["user", "current_user"] {
-            for (rhs, correlated) in [(col.to_string(), false), (format!("\"{col}\""), true)] {
-                let sql = format!("SELECT lang FROM other WHERE k = {rhs}");
-                let b = bind(&sql, std::slice::from_ref(&p)).expect("bind");
-                assert_eq!(b.binding.is_correlated(), correlated, "{rhs}");
-            }
+            let sql = format!("SELECT lang FROM other WHERE k = \"{col}\"");
+            let b = bind(&sql, std::slice::from_ref(&p)).expect("bind");
+            assert!(b.binding.is_correlated(), "{col} must bind as outer ref");
+            let sql = format!("SELECT lang FROM other WHERE k = {col}");
+            let b = bind(&sql, std::slice::from_ref(&p)).expect("bind");
+            assert!(!b.binding.is_correlated(), "bare {col} is not a column");
         }
     }
 

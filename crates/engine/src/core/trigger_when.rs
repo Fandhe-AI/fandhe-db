@@ -88,7 +88,8 @@ impl EngineCore {
         let source = compose_when_body(when_sql, only_delete)?;
         let limits = &self.plpgsql_limits;
         let opts = ParseOptions::new(Vec::new(), ReturnShape::Trigger)
-            .with_limits(limits.max_nesting_depth(), limits.max_body_bytes());
+            .with_limits(limits.max_nesting_depth(), limits.max_body_bytes())
+            .for_new_body();
         let mut body = parse_body(&source, &opts)?;
         validate_embedded(&mut body, self)?;
         super::function_define::reject_reg_casts(&source)?;

@@ -17,6 +17,8 @@
 //! [`quoted_identifier_end`]）は `sql::statement_splitter` と共有し、分割器と lexer の
 //! 解釈が食い違わないようにしている。
 
+use super::session_word::SessionWord;
+
 /// 受理しない `OPERATOR()` 構文の固定文言（`0A000`。入力値を含めない）。
 pub(crate) const UNSUPPORTED_OPERATOR_SYNTAX: &str =
     "only OPERATOR(pg_catalog.<regular expression match operator>) is supported";
@@ -219,6 +221,9 @@ pub enum Token {
     /// （テーブル名・列名等）では受理し、値位置（`expect_literal`）でだけ
     /// NULL 定数として受理せず `42601` で拒否する（`SET lang = "NULL"` が NULL 更新に化けるのを防ぐ）。
     QuotedNull(String),
+    /// 値の位置に裸で書かれた `current_user` 等。引用付きの語と名前の位置の語は [`Token::Ident`] のまま。
+    /// 分類は [`crate::sql::session_word`] が字句解析の出口で 1 回だけ行い、保存済み本文の読み直しでは作らない。
+    SessionValue(SessionWord),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -342,7 +347,8 @@ pub(crate) fn render_tokens(tokens: &[Token]) -> Option<String> {
                 out.push_str(s);
                 out.push('"');
             }
-            Token::Param(_) => return None,
+            // 値はセッションごとに変わるため、保存する定義の本文には描画しない。
+            Token::Param(_) | Token::SessionValue(_) => return None,
         }
     }
     Some(out)
@@ -632,20 +638,7 @@ pub(crate) fn has_case_name_marker(input: &str) -> bool {
 pub(crate) fn requote_legacy_value_function_columns(tokens: &mut [Token]) {
     for slot in tokens.iter_mut() {
         if let Token::Ident(w) = slot {
-            if is_quote_sensitive_keyword(w) {
-                *slot = Token::QuotedNull(std::mem::take(w));
-            }
-        }
-    }
-}
-
-/// 保存済みの式・述語（索引式・生成列・部分索引の述語・ポリシー式・UDF 本体）にある未引用の
-/// `user` 等を引用付きトークンへ戻す（Issue #4609）。これらの本文は値としての識別情報を保存
-/// しないため、裸の語は以前に引用なしで保存した列・引数の参照である。値へ化けると定義が壊れる。
-pub(crate) fn requote_legacy_identity_columns(tokens: &mut [Token]) {
-    for slot in tokens.iter_mut() {
-        if let Token::Ident(w) = slot {
-            if is_session_identity_keyword(w) {
+            if is_value_function_keyword(w) {
                 *slot = Token::QuotedNull(std::mem::take(w));
             }
         }
@@ -678,7 +671,7 @@ pub(crate) fn repinned_stored_view_body(input: &str) -> Option<String> {
 }
 
 fn tokenize_stored_view_body_pinned(input: &str) -> Result<(Vec<Token>, bool), LexError> {
-    let mut tokens = tokenize_impl(input, false, true, true, None)?;
+    let mut tokens = tokenize_impl(input, false, true, true, BareSessionWords::Names, None)?;
     requote_legacy_value_function_columns(&mut tokens);
     if !input.starts_with(STORED_BODY_BOOL_LITERAL_MARKER) {
         for i in bare_bool_leaf_positions(&tokens) {
@@ -803,14 +796,14 @@ pub(crate) fn quoted_bool_word_in_leaf_position(tokens: &[Token], i: usize) -> b
 /// のみが受理する。両者は [`tokenize_impl`] を共有し、この関数の既存の受理・拒否
 /// 契約は一切変えない）。
 pub fn tokenize(input: &str) -> Result<Vec<Token>, LexError> {
-    tokenize_impl(input, false, false, false, None)
+    tokenize_impl(input, false, false, false, BareSessionWords::Classify, None)
 }
 
 /// 本実装自身が描画した SQL（[`render_tokens`]・ビュー本文の正規化描画）の再字句解析。
 /// [`tokenize`] と同一だが、SCHEMA 配下の内部キーの引用形（`"#<id>.<name>"`）を受理する
 /// （利用者入力には使わない。Issue #1717）。
 pub(crate) fn tokenize_rendered(input: &str) -> Result<Vec<Token>, LexError> {
-    tokenize_impl(input, false, false, true, None)
+    tokenize_impl(input, false, false, true, BareSessionWords::Names, None)
 }
 
 /// 括弧なし SQL 値関数の予約語か（大小無視。SQL-37・Issue #1586。引用付きの同名識別子を
@@ -827,31 +820,19 @@ pub(crate) fn is_value_function_keyword(s: &str) -> bool {
     .any(|k| s.eq_ignore_ascii_case(k))
 }
 
-/// セッションの識別情報を返す括弧なし値関数の予約語か（大小無視。SQL-37・Issue #4609）。
-pub(crate) fn is_session_identity_keyword(s: &str) -> bool {
-    [
-        "current_user",
-        "session_user",
-        "user",
-        "current_role",
-        "current_catalog",
-    ]
-    .iter()
-    .any(|k| s.eq_ignore_ascii_case(k))
-}
-
-/// 引用の有無で意味が変わる語（[`is_value_function_keyword`] と [`is_session_identity_keyword`]）。
-pub(crate) fn is_quote_sensitive_keyword(s: &str) -> bool {
-    is_value_function_keyword(s) || is_session_identity_keyword(s)
-}
-
 /// [`tokenize`] と同一だが、二重引用符付き `NULL` を [`Token::QuotedNull`] として返す版
 /// （Issue #1524）。値位置で裸の `NULL` と引用付き `"NULL"` を区別する必要がある
 /// INSERT／UPDATE／CREATE TABLE／ALTER TABLE の許可リスト検証経路だけが使う。
 /// 返したトークン列を許可リストの `Parser` 以外へ渡す場合は [`demote_quoted_null`] で
 /// `Ident` へ戻す（識別子位置では従来どおり `Ident` として扱うため）。
 pub fn tokenize_marked(input: &str) -> Result<Vec<Token>, LexError> {
-    tokenize_impl(input, false, true, false, None)
+    tokenize_impl(input, false, true, false, BareSessionWords::Classify, None)
+}
+
+/// カタログに保存した式・述語の読み直し。[`tokenize_marked`] と同じだが、裸の `current_user` 等は
+/// 以前の版が保存した列・引数の参照なので [`Token::Ident`] のまま返す。
+pub(crate) fn tokenize_stored_expression(input: &str) -> Result<Vec<Token>, LexError> {
+    tokenize_impl(input, false, true, false, BareSessionWords::Names, None)
 }
 
 /// 引用付き `NULL` の [`Token::QuotedNull`] を `Token::Ident` へ戻す（引用情報を捨てる。
@@ -867,7 +848,7 @@ pub fn demote_quoted_null(tokens: Vec<Token>) -> Vec<Token> {
             // 引用付き `NULL` だけを `Ident` へ戻す）。
             // [`quoted_keyword_positions`] の `"true"`／`"false"`／`"null"` は列参照の印を残す。
             Token::QuotedNull(s)
-                if !is_quote_sensitive_keyword(&s)
+                if !is_value_function_keyword(&s)
                     && !s.eq_ignore_ascii_case("ARRAY")
                     && !(in_key
                         && ["true", "false", "null"]
@@ -886,7 +867,7 @@ pub fn demote_quoted_null(tokens: Vec<Token>) -> Vec<Token> {
 /// プロトコル・許可リスト構造検証（`sql::allowlist`）は引き続き [`tokenize`]
 /// （`$` を拒否する既定の字句解析）を使う。
 pub fn tokenize_with_params(input: &str) -> Result<Vec<Token>, LexError> {
-    tokenize_impl(input, true, true, false, None)
+    tokenize_impl(input, true, true, false, BareSessionWords::Classify, None)
 }
 
 /// [`tokenize_with_params`] と同一の字句解析に、各トークンが二重引用符付き識別子から作られたかを
@@ -896,10 +877,19 @@ pub fn tokenize_with_params(input: &str) -> Result<Vec<Token>, LexError> {
 /// （`"into"` と `into` が同じ `Ident("into")`）、句のキーワードと列名・別名を `Token` だけでは
 /// 区別できない。PL/pgSQL 層はこの配列で「引用付きは常に識別子」として扱う。`Token` の定義と
 /// 既存の字句解析の結果は変えない（既存の呼び出し元は影響を受けない）。
+/// 裸の `current_user` 等は印を付けない（保存済みの本体では変数・列の名前。新しい本体での拒否は呼び出し元）。
 pub(crate) fn tokenize_with_params_quoted(
     input: &str,
 ) -> Result<(Vec<Token>, Vec<bool>), LexError> {
-    let (tokens, quoted_at) = tokenize_with_params_quoted_at(input)?;
+    let mut quoted_at: Vec<usize> = Vec::new();
+    let tokens = tokenize_impl(
+        input,
+        true,
+        true,
+        false,
+        BareSessionWords::Names,
+        Some(&mut quoted_at),
+    )?;
     let mut quoted = vec![false; tokens.len()];
     for i in quoted_at {
         if let Some(q) = quoted.get_mut(i) {
@@ -913,7 +903,14 @@ pub(crate) fn tokenize_with_params_quoted(
 /// 位置は昇順で、各値は返したトークン列の長さ未満（引用が無ければ空で、確保も起きない）。
 pub(crate) fn tokenize_marked_quoted_at(input: &str) -> Result<(Vec<Token>, Vec<usize>), LexError> {
     let mut quoted_at: Vec<usize> = Vec::new();
-    let tokens = tokenize_impl(input, false, true, false, Some(&mut quoted_at))?;
+    let tokens = tokenize_impl(
+        input,
+        false,
+        true,
+        false,
+        BareSessionWords::Classify,
+        Some(&mut quoted_at),
+    )?;
     Ok((tokens, quoted_at))
 }
 
@@ -923,8 +920,24 @@ pub(crate) fn tokenize_with_params_quoted_at(
     input: &str,
 ) -> Result<(Vec<Token>, Vec<usize>), LexError> {
     let mut quoted_at: Vec<usize> = Vec::new();
-    let tokens = tokenize_impl(input, true, true, false, Some(&mut quoted_at))?;
+    let tokens = tokenize_impl(
+        input,
+        true,
+        true,
+        false,
+        BareSessionWords::Classify,
+        Some(&mut quoted_at),
+    )?;
     Ok((tokens, quoted_at))
+}
+
+/// 裸の `current_user` 等の扱い。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BareSessionWords {
+    /// 利用者の文。値の位置の語を [`Token::SessionValue`] にする。
+    Classify,
+    /// 保存済みの本文。列・変数の名前として [`Token::Ident`] のまま返す。
+    Names,
 }
 
 #[cfg(test)]
@@ -946,7 +959,8 @@ fn tokenize_impl(
     allow_params: bool,
     mark_quoted_null: bool,
     allow_internal_keys: bool,
-    mut quoted_out: Option<&mut Vec<usize>>,
+    session_words: BareSessionWords,
+    quoted_out: Option<&mut Vec<usize>>,
 ) -> Result<Vec<Token>, LexError> {
     #[cfg(test)]
     TOKENIZE_IMPL_CALLS.with(|c| c.set(c.get() + 1));
@@ -962,6 +976,8 @@ fn tokenize_impl(
     // 直近の引用なし `COLLATE` を積んだ直後のトークン数。直後の照合名だけを正規化する。
     let mut after_collate_at: Option<usize> = None;
     let mut saw_pg_catalog = false;
+    let mut quoted_at: Vec<usize> = Vec::new();
+    let mut session_at: Vec<usize> = Vec::new();
 
     while let Some(&(offset, c)) = chars.peek() {
         // 空白の読み飛ばしはトークンを生成しないため、上限判定より先に処理する。
@@ -1126,9 +1142,7 @@ fn tokenize_impl(
         // なる語に限る（モジュールドキュメント参照）。それ以外は fail-closed に拒否。
         if c == '"' {
             // この分岐は成功時にちょうど 1 トークンを積む。積む前の位置を並走配列用に記録する。
-            if let Some(q) = quoted_out.as_deref_mut() {
-                q.push(tokens.len());
-            }
+            quoted_at.push(tokens.len());
             let Some(end) = quoted_identifier_end(input, offset) else {
                 return Err(LexError {
                     message: "unterminated quoted identifier".to_string(),
@@ -1192,7 +1206,7 @@ fn tokenize_impl(
                     || content.eq_ignore_ascii_case("CASE")
                     || (is_create_function_head(&tokens)
                         && (is_clause_word(content) || is_standard_body_started(&tokens)))))
-                || is_quote_sensitive_keyword(content)
+                || is_value_function_keyword(content)
             {
                 // 引用付きの `NULL`・`DEFAULT`（`VALUES` 要素の `DEFAULT` キーワードと区別する。
                 // SQL-50・Issue #1730）・`ARRAY`（配列コンストラクタと区別する。TABLE-35・Issue #1602）・
@@ -1524,6 +1538,11 @@ fn tokenize_impl(
                 }
             }
             let is_collate = word.eq_ignore_ascii_case("collate");
+            if session_words == BareSessionWords::Classify
+                && SessionWord::from_word(&word).is_some()
+            {
+                session_at.push(tokens.len());
+            }
             match keyword_from_str(&word) {
                 Some(kw) => tokens.push(Token::Keyword(kw)),
                 None => tokens.push(Token::Ident(word)),
@@ -1541,6 +1560,10 @@ fn tokenize_impl(
         });
     }
 
+    crate::sql::session_word::mark_values(&mut tokens, &session_at, &quoted_at);
+    if let Some(out) = quoted_out {
+        *out = quoted_at;
+    }
     demote_unneeded_quoted_bool_words(&mut tokens);
     if saw_pg_catalog {
         crate::sql::pg_catalog_name::resolve_builtin_names(&mut tokens);
@@ -3744,40 +3767,5 @@ mod bit_distance_op_tests {
         assert_eq!(strip_one_trailing_semicolon(&none).len(), none.len());
         assert!(strip_one_trailing_semicolon(&[]).is_empty());
         assert!(strip_one_trailing_semicolon(&[Token::Punct(';')]).is_empty());
-    }
-}
-
-/// 引用なしで保存された旧形式の本文の `user` 列は、再読込で列参照のまま（Issue #4609）。
-#[cfg(test)]
-mod legacy_identity_column_tests {
-    use crate::sql::allowlist::{
-        parse_check_predicate_text, parse_generated_expression_text, parse_index_expression_text,
-        parse_index_predicate_text, WherePredicate,
-    };
-    use crate::sql::udf_call::Expr;
-
-    #[test]
-    fn stored_bare_words_stay_column_references() {
-        let view =
-            super::tokenize_stored_view_body("SELECT user FROM c WHERE user = 'a'").expect("view");
-        let columns = view
-            .iter()
-            .filter(|t| matches!(t, super::Token::QuotedNull(w) if w == "user"))
-            .count();
-        assert_eq!(columns, 2, "{view:?}");
-        for parse in [parse_check_predicate_text, parse_index_predicate_text] {
-            let preds = parse("user = 'a'").expect("predicate");
-            assert!(
-                matches!(preds.as_slice(), [WherePredicate::Equality { column, .. }] if column == "user"),
-                "{preds:?}"
-            );
-        }
-        for parse in [parse_index_expression_text, parse_generated_expression_text] {
-            let expr = parse("lower(current_user)").expect("expression");
-            let Expr::Call { args, .. } = expr else {
-                panic!("expected a call");
-            };
-            assert!(matches!(args.as_slice(), [Expr::Ident(n)] if n == "current_user"));
-        }
     }
 }
