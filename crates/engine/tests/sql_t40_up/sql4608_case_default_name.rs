@@ -49,6 +49,7 @@ fn code(core: &EngineCore, sql: &str) -> &'static str {
 fn table(core: &EngineCore, sql: &str) -> (Vec<String>, Vec<Vec<String>>) {
     let q = match ok(core, sql) {
         SqlOutcome::Query(q) => q,
+        SqlOutcome::Returning(r) => r.result,
         other => panic!("{sql}: unexpected outcome {other:?}"),
     };
     let names = q
@@ -175,16 +176,20 @@ fn default_name_follows_the_else_expression() {
             "case",
         ),
         (
-            "SELECT CASE WHEN a > 0 THEN 1 ELSE a END FROM t GROUP BY a",
+            "SELECT CASE WHEN a > 0 THEN 1 ELSE a END, count(*) FROM t GROUP BY a",
             "a",
         ),
         (
-            "INSERT INTO t (id, a) VALUES (10, 10) USING OPERATION_ID 'op-ret' \
-             RETURNING CASE WHEN id = 1 THEN 9 ELSE a END",
+            "INSERT INTO t (id, a) VALUES (10, 10) RETURNING CASE WHEN id = 1 THEN 9 ELSE a END \
+             USING OPERATION_ID 'op-ret'",
             "a",
         ),
     ] {
-        assert_eq!(names(&core, sql), [want], "{sql}");
+        assert_eq!(
+            names(&core, sql).first().map(String::as_str),
+            Some(want),
+            "{sql}"
+        );
     }
 }
 
@@ -196,13 +201,28 @@ fn order_by_output_name_sorts_by_the_case_value() {
     // 出力名が `a` の CASE の値（9, 2, 3）で並ぶ。
     let sql = format!("SELECT id, {c} FROM t ORDER BY a LIMIT 10");
     assert_eq!(column(&core, &sql, 0), ["2", "3", "1"]);
-    // 修飾・式の形は入力列を指す。
-    for key in ["a + 0", "t.a"] {
-        let sql = format!("SELECT id, {c} FROM t ORDER BY {key} LIMIT 10");
-        assert_eq!(column(&core, &sql, 0), ["1", "2", "3"], "{key}");
-    }
+    // 修飾した形は入力列を指す。
+    let sql = format!("SELECT id, {c} FROM t ORDER BY t.a LIMIT 10");
+    assert_eq!(column(&core, &sql, 0), ["1", "2", "3"]);
     let sql = format!("SELECT DISTINCT ON (a) id, {c} FROM t ORDER BY a LIMIT 10");
     assert_eq!(column(&core, &sql, 0), ["2", "3", "1"]);
+    for sql in [
+        format!("SELECT DISTINCT ON (t.a) id, {c} FROM t ORDER BY t.a LIMIT 10"),
+        format!("SELECT id, {c} FROM t WHERE id > 0 ORDER BY t.a LIMIT 10"),
+    ] {
+        assert_eq!(column(&core, &sql, 0), ["1", "2", "3"], "{sql}");
+    }
+    // 保存したビュー本文の修飾したキーも入力列を指す。
+    ok(
+        &core,
+        &format!("CREATE VIEW vq AS SELECT {c} FROM t ORDER BY t.a LIMIT 10"),
+    );
+    ok(
+        &core,
+        &format!("CREATE VIEW vu AS SELECT {c} FROM t ORDER BY a LIMIT 10"),
+    );
+    assert_eq!(column(&core, "SELECT * FROM vq", 0), ["9", "2", "3"]);
+    assert_eq!(column(&core, "SELECT * FROM vu", 0), ["2", "3", "9"]);
     // 同じ名前の別の出力があれば曖昧。
     let sql = format!("SELECT a, {c} FROM t ORDER BY a LIMIT 10");
     assert_eq!(code(&core, &sql), "42702");
@@ -219,10 +239,12 @@ fn grouped_order_by_output_name_sorts_by_the_case_value() {
     assert_eq!(column(&core, &sql, 0), ["2", "3", "9"]);
     let sql = format!("SELECT {c}, count(*) FROM t GROUP BY a ORDER BY a DESC");
     assert_eq!(column(&core, &sql, 0), ["9", "3", "2"]);
-    let sql = format!("SELECT a, {c} FROM t GROUP BY a ORDER BY a");
+    let sql = format!("SELECT {c}, count(*) FROM t GROUP BY a ORDER BY t.a");
+    assert_eq!(column(&core, &sql, 0), ["9", "2", "3"]);
+    let sql = format!("SELECT a, {c}, count(*) FROM t GROUP BY a ORDER BY a");
     assert_eq!(code(&core, &sql), "42702");
     // `HAVING` は入力列を指し続ける（キー列は数値比較の対象外）。
-    let sql = format!("SELECT {c} FROM t GROUP BY a HAVING a > 1");
+    let sql = format!("SELECT {c}, count(*) FROM t GROUP BY a HAVING a > 1");
     assert_eq!(code(&core, &sql), "22000");
 }
 

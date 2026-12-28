@@ -210,11 +210,20 @@ pub(crate) fn normalize_single_table_qualifiers(
     })
 }
 
-/// 最上位の `ORDER BY` 以降に修飾付きで書かれた列名。正規化前のトークン列を渡す。
+/// 最上位の `ORDER BY` 以降と `DISTINCT ON (...)` に修飾付きで書かれた列名。正規化前のトークン列を渡す。
 pub(crate) fn qualified_order_names(tokens: &[Token]) -> Vec<String> {
     let mut depth = 0usize;
     let mut in_order_by = false;
     let mut names = Vec::new();
+    if crate::sql::distinct::is_distinct_on_head(tokens, 1) {
+        for tok in tokens.iter().skip(3) {
+            match tok {
+                Token::QualifiedIdent { name, .. } => names.push(name.clone()),
+                Token::Punct(')') => break,
+                _ => {}
+            }
+        }
+    }
     for (i, tok) in tokens.iter().enumerate() {
         match tok {
             Token::Punct('(') => depth = depth.saturating_add(1),

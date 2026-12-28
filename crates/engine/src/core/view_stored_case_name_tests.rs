@@ -147,3 +147,28 @@ fn replacing_an_old_view_with_the_same_body_is_rejected() {
     let replace = format!("CREATE OR REPLACE VIEW v AS {body}");
     assert_eq!(run(&open(&path), &replace), Err("42P16"));
 }
+
+/// エクスポートは以前の名前を本文へ補うため、復元先でも列名が変わらない。
+#[test]
+fn exported_old_view_restores_with_the_same_column_name() {
+    let body = format!("SELECT {CASE} FROM t LIMIT 10");
+    let (path, _g) = seed("view-case-export", &body, "");
+    let mut statements = Vec::new();
+    open(&path)
+        .export_schema_ddl(
+            &crate::catalog::ddl_export::SchemaDdlScope::shared_and_tenant("tenant-a"),
+            |st| {
+                statements.push(st.sql.to_string());
+                Ok::<(), std::convert::Infallible>(())
+            },
+        )
+        .expect("export");
+    let restored = unique_db_path("view-case-restore");
+    let _restored_guard = CleanupGuard(restored.clone());
+    let core = open(&restored);
+    for sql in &statements {
+        run(&core, sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let (names, _) = run(&core, "SELECT * FROM v").expect("read");
+    assert_eq!(names, strings(&["case"]));
+}

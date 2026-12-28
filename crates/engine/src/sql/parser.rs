@@ -2301,9 +2301,10 @@ pub(crate) fn default_expr_alias(expr: &Expr) -> String {
         Expr::Call { name, .. } => crate::catalog::namespace::relation_name_part(name).to_string(),
         // SQL/JSON 問い合わせ関数の既定列名は PostgreSQL と同じ小文字の関数名（Issue #2187）。
         Expr::SqlJsonQuery(q) => q.kind.as_str().to_string(),
-        // PostgreSQL にならった既定エイリアス（対象ビヘイビア: SQL-26。
-        // Issue #921）。
-        Expr::Case { .. } => "case".to_string(),
+        // PostgreSQL と同じく `ELSE` の式の名前、無ければ `case`（SQL-26）。
+        Expr::Case { else_result, .. } => {
+            case_else_name(else_result.as_deref()).unwrap_or_else(|| CASE_COLUMN_NAME.to_string())
+        }
         Expr::Coalesce(_) => "coalesce".to_string(),
         Expr::NullIf(..) => "nullif".to_string(),
         // 括弧なし値関数の既定列名は小文字のキーワード名（SQL-37・Issue #1586）。
@@ -2316,9 +2317,10 @@ pub(crate) fn default_expr_alias(expr: &Expr) -> String {
         // 配列コンストラクタの既定列名は `array`、添字・スライスは基底の列名（PostgreSQL の
         // `FigureColname` と同じ。`SELECT tags[1]` は `tags`。TABLE-35・Issue #1602）。
         Expr::ArrayConstructor(_) => "array".to_string(),
-        Expr::Subscript { base, .. } => {
-            cast_operand_name(base).unwrap_or_else(|| ANONYMOUS_COLUMN_NAME.to_string())
-        }
+        // `CASE` を基底にする添字は `?column?` のまま（旧名が `AS` で書けず、保存済みビューで固定できない）。
+        Expr::Subscript { base, .. } => cast_operand_name(base)
+            .filter(|_| wrapped_case(base).is_none())
+            .unwrap_or_else(|| ANONYMOUS_COLUMN_NAME.to_string()),
         // PostgreSQL の既定列名（SQL-42）。
         _ => ANONYMOUS_COLUMN_NAME.to_string(),
     }
@@ -2339,10 +2341,77 @@ fn cast_operand_name(expr: &Expr) -> Option<String> {
         | Expr::ValueFunction { .. } => Some(default_expr_alias(expr)),
         Expr::Cast { expr, .. } => cast_operand_name(expr),
         Expr::Collate { expr, .. } => cast_operand_name(expr),
+        Expr::Case { else_result, .. } => case_else_name(else_result.as_deref()),
         Expr::ArrayConstructor(_) | Expr::Subscript { .. } | Expr::Quantified { .. } => {
             Some(default_expr_alias(expr))
         }
         _ => None,
+    }
+}
+
+/// `ELSE` に名前が無い `CASE` の既定列名。
+const CASE_COLUMN_NAME: &str = "case";
+
+/// `ELSE` の式が `CASE` へ与える列名。名前の無い形・内部名は `None`。集計呼び出しの内部名だけは
+/// 通し、呼び出し側（`aggregate_expr_default_name`）が関数名へ写す。
+fn case_else_name(else_result: Option<&Expr>) -> Option<String> {
+    let name = cast_operand_name(else_result?)?;
+    // 裸の `true`／`false` は構文段で識別子になる。
+    let unnamed = name == ANONYMOUS_COLUMN_NAME
+        || name.eq_ignore_ascii_case("true")
+        || name.eq_ignore_ascii_case("false")
+        || name.starts_with(crate::sql::udf_call::TYPED_VALUE_PREFIX);
+    let internal = name.starts_with(|c: char| c.is_control())
+        && crate::sql::allowlist::aggregate_placeholder_index(&name).is_none();
+    (!unnamed && !internal).then_some(name)
+}
+
+/// `expr` が `CASE` か、`CAST`／`COLLATE` だけで包んだ `CASE` なら、その `CASE` を返す。
+pub(crate) fn wrapped_case(expr: &Expr) -> Option<&Expr> {
+    match expr {
+        Expr::Case { .. } => Some(expr),
+        Expr::Cast { expr, .. } | Expr::Collate { expr, .. } => wrapped_case(expr),
+        _ => None,
+    }
+}
+
+/// `ELSE` から名前を決める形の項目が、以前の版で持っていた既定列名（`case`・`CAST` で包んだ形は型名）。
+/// 名前が `ELSE` に依存しない形は `None`。
+pub(crate) fn legacy_case_name(expr: &Expr) -> Option<String> {
+    wrapped_case(expr)?;
+    match expr {
+        Expr::Case { .. } => Some(CASE_COLUMN_NAME.to_string()),
+        Expr::Cast { ty, .. } => Some(ty.catalog_name().to_string()),
+        _ => None,
+    }
+}
+
+/// 修飾付き（`t.col`）で書かれた名前と同じ `CASE` の暗黙の出力名を、名前解決の対象から外した投影を返す。
+/// 修飾した参照は PostgreSQL と同じく入力列を指す。
+pub(crate) fn hide_qualified_case_aliases<'a>(
+    projection: &'a Projection,
+    qualified: &[String],
+) -> std::borrow::Cow<'a, Projection> {
+    use crate::sql::allowlist::SelectItem;
+    let is_hidden = |item: &SelectItem| {
+        matches!(item, SelectItem::Expr { expr, alias: Some(alias) }
+            if qualified.contains(alias)
+                && legacy_case_name(expr).is_some_and(|legacy| legacy != *alias)
+                && default_expr_alias(expr) == *alias)
+    };
+    match projection {
+        Projection::Items(items) if items.iter().any(is_hidden) => {
+            let mut items = items.clone();
+            for item in &mut items {
+                if is_hidden(item) {
+                    if let SelectItem::Expr { alias, .. } = item {
+                        *alias = None;
+                    }
+                }
+            }
+            std::borrow::Cow::Owned(Projection::Items(items))
+        }
+        _ => std::borrow::Cow::Borrowed(projection),
     }
 }
 
@@ -9769,6 +9838,9 @@ pub(crate) fn bind_aggregate_with_dummy_flags(
         name: String,
     }
     let mut pending_exprs: Vec<PendingProjectionExpr> = Vec::new();
+    // `ELSE` から名前を得た別名なしの `CASE` 項目（出力位置と名前。Issue #4608）。`ORDER BY` の裸の名前
+    // だけが参照する（`HAVING`／`GROUP BY` は入力列を指すため別名にはしない）。
+    let mut case_outputs: Vec<(usize, String)> = Vec::new();
     for item in stmt.items() {
         match item {
             AggregateSelectItem::Aggregate(item) => {
@@ -9846,6 +9918,11 @@ pub(crate) fn bind_aggregate_with_dummy_flags(
                             let name = alias
                                 .clone()
                                 .unwrap_or_else(|| default_expr_alias(original_expr));
+                            if alias.is_none()
+                                && legacy_case_name(original_expr).is_some_and(|l| l != name)
+                            {
+                                case_outputs.push((projection.len(), name.clone()));
+                            }
                             if let Some(alias) = alias.clone() {
                                 group_key_aliases.push((key_index, alias));
                             }
@@ -9887,13 +9964,17 @@ pub(crate) fn bind_aggregate_with_dummy_flags(
                     item_asts.push(agg);
                     hidden.push(item_index);
                 }
+                let name = alias.clone().unwrap_or_else(|| {
+                    super::allowlist::aggregate_expr_default_name(original_expr, aggregates)
+                });
+                if alias.is_none() && legacy_case_name(original_expr).is_some_and(|l| l != name) {
+                    case_outputs.push((projection.len(), name.clone()));
+                }
                 pending_exprs.push(PendingProjectionExpr {
                     position: projection.len(),
                     expr: expr.clone(),
                     hidden_items: hidden,
-                    name: alias.clone().unwrap_or_else(|| {
-                        super::allowlist::aggregate_expr_default_name(original_expr, aggregates)
-                    }),
+                    name,
                 });
                 // 式の束縛後に差し替える一時項目（差し替え漏れは下で `Internal`）。
                 projection.push(ProjectionColumn::Aggregate {
@@ -9956,6 +10037,25 @@ pub(crate) fn bind_aggregate_with_dummy_flags(
         }
         crate::sql::allowlist::check_aggregate_item_count(items.len())?;
     }
+    // `ORDER BY <名前>` が指す出力位置（1 始まり）。同じ名前で別の対象の出力があれば `None`（曖昧）。
+    let case_order_names: Vec<(&str, Option<usize>)> = case_outputs
+        .iter()
+        .map(|(position, name)| {
+            let ambiguous = projection.iter().enumerate().any(|(i, column)| {
+                let other = match column {
+                    ProjectionColumn::GroupKey { name, .. }
+                    | ProjectionColumn::Aggregate { name, .. }
+                    | ProjectionColumn::Expr { name, .. } => pending_exprs
+                        .iter()
+                        .find(|p| p.position == i)
+                        .map_or(name.as_str(), |p| p.name.as_str()),
+                };
+                other == name && stmt.items().get(i) != stmt.items().get(*position)
+            });
+            let ordinal = (!ambiguous).then(|| position.saturating_add(1));
+            (name.as_str(), ordinal)
+        })
+        .collect();
     let bound_clause = match stmt.group_by() {
         None => None,
         Some(clause) => Some(bind_group_by_clause(
@@ -9966,6 +10066,7 @@ pub(crate) fn bind_aggregate_with_dummy_flags(
             &group_key_aliases,
             &projection,
             &projection_expr_refs,
+            &case_order_names,
             udfs,
             &mut node_budget,
         )?),
@@ -12720,7 +12821,7 @@ pub(crate) fn bind_scan_with_dummy_flags(
                 .collect()
         };
     let resolved_keys = resolve_scan_order_aliases(
-        stmt.projection(),
+        &hide_qualified_case_aliases(stmt.projection(), &stmt.qualified_order_names),
         &projection,
         raw_keys,
         &stmt.window_items,
@@ -13016,6 +13117,7 @@ fn bind_group_by_clause(
     group_key_aliases: &[(usize, String)],
     projection: &[ProjectionColumn],
     projection_exprs: &[(usize, &Expr, &[usize])],
+    case_order_names: &[(&str, Option<usize>)],
     udfs: &crate::sql::udf_call::UdfRegistry,
     node_budget: &mut usize,
 ) -> Result<BoundGroupBy, SqlSurfaceError> {
@@ -13176,6 +13278,19 @@ fn bind_group_by_clause(
     for ob in &clause.order_by {
         let target = match (&ob.expr, ob.ordinal) {
             (None, ordinal) => {
+                // `ELSE` から名前を得た出力は、入力列・キー名より先に同じ位置の序数キーとして扱う。
+                let ordinal = match (
+                    ordinal,
+                    case_order_names.iter().find(|(n, _)| {
+                        *n == ob.target && !clause.qualified_order_names.contains(&ob.target)
+                    }),
+                ) {
+                    (None, Some((_, Some(position)))) => i64::try_from(*position).ok(),
+                    (None, Some((_, None))) => {
+                        return Err(SqlSurfaceError::ambiguous_column(&ob.target))
+                    }
+                    (ordinal, _) => ordinal,
+                };
                 let target = match ordinal {
                     None => resolve_having(&ob.target)?,
                     Some(position) => {
