@@ -594,6 +594,7 @@ mod tests {
 
     /// ロール表を読むのは裸の `current_user` 等を束縛する文だけで、`current_schema()` だけの文は
     /// 読まない。束縛の途中で初めて当たった語は、値を足してもう 1 度だけやり直す。
+    // intentional: docs/design/role-privilege-model.md
     #[test]
     fn identity_is_resolved_only_when_the_statement_binds_it() {
         const IDENTITY: SessionCalls = SessionCalls {

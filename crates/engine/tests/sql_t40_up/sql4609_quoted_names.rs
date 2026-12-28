@@ -367,7 +367,7 @@ fn routines_and_triggers() {
 }
 
 /// 列権限の記録と検査は、引用付きの列名を普通の列名と同じに扱う。
-// intentional: PG17 と同じ
+// intentional: docs/design/role-privilege-model.md
 #[test]
 fn column_privileges_follow_the_quoted_name() {
     let codes = |name: &str| -> Vec<String> {
@@ -418,7 +418,7 @@ fn column_privileges_follow_the_quoted_name() {
 }
 
 /// PL/pgSQL の変数と列が同じ名前なら曖昧（`42702`）になり、黙って変数を書き込まない。
-// intentional: PG17 と同じ
+// intentional: docs/design/plpgsql-subset.md
 #[test]
 fn variables_with_the_name_of_a_column_are_ambiguous() {
     const WORLD: [&str; 6] = [
