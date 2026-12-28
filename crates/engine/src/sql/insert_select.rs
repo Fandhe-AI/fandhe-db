@@ -544,6 +544,8 @@ pub(crate) struct BoundInsertSelectTarget {
     pub(crate) omitted: Vec<usize>,
     /// `RETURNING` の束縛済み投影。
     pub(crate) returning: Option<Vec<ProjectedColumn>>,
+    /// 内側の結果列メタ（束縛に使った導出。実行側が同じ導出を繰り返さない）。
+    pub(crate) source: Vec<ColumnMeta>,
 }
 
 /// 出力列の由来（疑似列 `id` への代入可否が値族で決まるため、型だけに潰さず区別する）。
@@ -687,6 +689,7 @@ pub(crate) fn bind(
         id_omitted,
         omitted,
         returning,
+        source: source.to_vec(),
     })
 }
 

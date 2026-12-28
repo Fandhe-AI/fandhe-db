@@ -755,7 +755,13 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 | `FROM` つきの `WHERE` の中の呼び出し | PG は条件をコスト順に並べ替え、消費数が計画に依存する |
 | `DISTINCT`・集計・`GROUP BY`・窓 | 重複除去・集計の方式に依存する |
 | サブクエリ・派生表・CTE・JOIN・集合演算・評価後射影形ビュー | 結合方式・引き上げに依存する |
-| `INSERT ... SELECT`・CTAS・ビュー本文 | 台帳の再送・content hash の契約に触れる |
+| CTAS・ビュー本文 | 表の作成と台帳の再送の扱いが未実装 |
+| 採番を持つ `INSERT ... SELECT` で、`id` を採番する SEQUENCE を内側でも呼ぶ（移行した旧表） | 書き込み段の採番と順が交ざる |
+| 同じく、挿入先に発火しうる `BEFORE` トリガがある（`DO UPDATE` は `BEFORE UPDATE` も） | PG は行ごとに採番とトリガを交互に実行し、値と行の対応が変わる |
+| `INSERT ... SELECT` の省略列が `SERIAL`・`IDENTITY`・SEQUENCE の `DEFAULT` | 採番の有無によらず `0A000`（本 Issue の前から）。PG は受理する |
+| 採番を持つ `INSERT ... SELECT` の `ON CONFLICT ... RETURNING` で、挿入先に発火しうるトリガがある（`DO UPDATE` は UPDATE 側と参照アクションの子表も） | 書き込み段が `RETURNING` 付きの UPSERT でトリガを発火しない（本 Issue の前から）。採番の前に拒否する。内側が 0 行でも同じ |
+| 採番を持つ `INSERT ... SELECT` の `RETURNING` に式項目がある | PG は定数の評価エラー（`1/0`・`n + 1/0`）を計画時に返し 0 消費。本実装の評価は書き込みの中なので、式項目は採番の前にすべて拒否する（定数だけの `1/0` は構文段の `42601`）。内側が 0 行でも同じ。PG は `n + 1` などを受理する |
+| 採番を持つ `INSERT ... SELECT` の `RETURNING` で、文脈が自テナントの `Private` 行を読めない（`engine` を直接使う場合だけ） | 書き込み段が返せない行は `XX000`。採番の前に同じエラーを返す。内側が 0 行の文と、全行が衝突する `DO NOTHING` も拒否する |
 | カーソル | `DECLARE` で行を確定するため、`FETCH` した行だけ消費する PG と数が合わない |
 | 一時表の走査の `EXPLAIN`・`COPY TO` | 一時コアと `COPY` の一時表経路へ先に振り分ける別経路 |
 | `FROM` なしの `SELECT` の `EXPLAIN`・`COPY TO` | 構文段で拒否する（採番と無関係） |
@@ -778,7 +784,7 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 
 次の候補は、この順に扱う。
 
-1. `INSERT ... SELECT`・CTAS（台帳の再送の照合を採番より前に置く）
+1. CTAS（台帳の再送の照合を採番より前に置く。実測は「INSERT ... SELECT の内側」節）
 2. 型なしの `NULL`・定数関数などの省略と、型・2^53 の制限
 3. 一時表の `EXPLAIN`・`COPY TO`
 4. 実行計画に依存する形（`WHERE`・`DISTINCT`・集計・JOIN など）とカーソルの扱いは、オーナー判断
@@ -805,6 +811,46 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 - 読み取りレプリカの挙動は未検証。
 - 静的な `EXPLAIN` も名前と権限を実行と同じ順で検査するため、表の名前は `42809`、USAGE の無いロールは `42501`（PG はどちらも計画を表示する）。
 - 引用付きの `"null"` という名前の列を採番項目の式で参照すると `0A000`（ほかの引用付きの列は受理する）。値は消費せず、採番が黙って省かれる形は再現しない（PG 実機では未確認。`tracked: #4587`）。
+
+### `INSERT ... SELECT` の内側
+
+内側の `SELECT` の投影（`FROM` なしは式・`WHERE`）の採番を受理する。実行の段は `insert-select.md`「内側の採番」。
+受理する形・値・順は素の `SELECT` と同じで、`RETURNING`・`ON CONFLICT`・明示 Tx・ルーチン本体（トリガ本体を除く）でも使える。
+`EXPLAIN ANALYZE` と、SCHEMA の DDL を積んだ Tx では受理しない。
+
+値に依らない拒否（権限・列数と型・上表の形・`READ ONLY`・行数の上限・RLS 有効な挿入先への `row_security = off`）は最初の採番より前に返し、値を消費しない。
+所有 SEQUENCE の無い移行済み表で `id` を省略した文の `23502` も同じ段で返す（内側が 0 行でも同じ）。
+`DEFAULT` の無い `NOT NULL` 列を省略した文と、その列を `DO UPDATE` の `EXCLUDED` で `NOT NULL` 列へ代入する文も同じ。
+行数の上限は、採番後の行数ではなく走査が返しうる行数の上界で判定する。
+
+実測（PostgreSQL 17.11。2026-12-28。使い捨てコンテナ・`--network none`）。`t(a)` は 3,1,2 の順、`s` は 1 から。
+
+| 形 | PG の結果（括弧は `(n, a)`。`DEFAULT`・`IDENTITY` の行は `n` と省略列 `k` の組） | 消費 |
+| ---- | ---- | ---- |
+| `SELECT nextval('s'), a FROM t ORDER BY a` | (1,1),(2,2),(3,3) | 3 |
+| 同じ SEQUENCE の `DEFAULT` を持つ列を省略 | `(n,k)`=(1,2),(3,4),(5,6)。省略列が先なら `(k,n)`=(2,1),(4,3),(6,5) | 6 |
+| 別の SEQUENCE の `DEFAULT` を省略 | `(k,n)`=(100,1),(101,2),(102,3)。`lastval` は 102 | 3 |
+| `IDENTITY ALWAYS` の列を省略 | `(k,n)`=(1,1),(2,2),(3,3) | 3 |
+| `nextval` を呼ぶ `BEFORE ROW` トリガ | 投影が 1,3,5、トリガが 2,4,6 | 6 |
+| `LIMIT 0` | 0 行 | 0 |
+| 途中の `23505`（1 行目）／`23514`（2 行目）／`22003`（2 行目）／`23502` | 失敗 | 1／2／2／1 |
+| CTAS `ORDER BY a` | (1,1),(2,2),(3,3)。列は `bigint` | 3 |
+| CTAS の `42P07`・`IF NOT EXISTS`・`WITH NO DATA`・`42701` | 作らない・行なし | 0 |
+| CTAS の後の `ROLLBACK` | 払い出した値は戻らない | 3 |
+| `RETURNING 1/0`・`RETURNING n + 1/0` | `22012` | 0 |
+| RLS 有効な表へ `row_security = off` のロールで挿入 | `42501` | 0 |
+| `b int NOT NULL` を省略して `SELECT nextval('s') FROM t`（3 行） | `23502` | 1 |
+| 同じ形で内側が 0 行 | 成功（0 行） | 0 |
+| `NOT NULL` の `n` へ省略列の `excluded.c` を代入する `DO UPDATE`（衝突なし・3 行） | 成功（3 行） | 3 |
+
+値・順・消費数の照合は `scripts/pg17_compare/select_sequence/insert_select.scn`（2026-12-28 の実行で一致）。
+
+既知の差:
+
+- 書き込みの途中の失敗（制約違反など）では、本実装は全行を採番した後なので、消費数が PG より多くなる。
+- 代入できない値（`smallint` の範囲外など）のエラーは採番の後に返る。
+- 省略列で決まる `23502` は 0 消費で返し、内側が 0 行でも失敗する。PG は 1 行目まで消費して失敗し、0 行なら成功する（`EXCLUDED` の代入は衝突が無ければ成功する。`tracked: #4587`）。
+- `LIMIT 0` は本実装では `22000`（本 Issue の前から）。値は消費しない。
 
 ## Issue #4599 実装記録（`setval` の式の大きい整数。SQL-80・TABLE-24 のポインタ）
 
