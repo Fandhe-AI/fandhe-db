@@ -14867,7 +14867,7 @@ impl EngineCore {
                     cte,
                     self.result_limits,
                     schemas,
-                    self.cte_join_budget().capped_at(max_result_bytes),
+                    &mut self.cte_join_budget().capped_at(max_result_bytes),
                 )?,
             };
             return Ok(crate::sql::SqlOutcome::Query(result));
@@ -18425,7 +18425,7 @@ impl EngineCore {
                         cte,
                         limits,
                         schemas,
-                        self.cte_join_budget(),
+                        &mut self.cte_join_budget(),
                     )?,
                 };
                 Ok(crate::sql::SqlOutcome::Query(result))
@@ -18653,7 +18653,7 @@ impl EngineCore {
         cte: &crate::sql::allowlist::JoinCteInputs,
         limits: crate::result_limits::ResultLimits,
         mut schemas: std::collections::HashMap<String, crate::catalog::TableSchema>,
-        mut budget: crate::sql::join::JoinBudget,
+        budget: &mut crate::sql::join::JoinBudget,
     ) -> Result<crate::sql::exec::QueryResult, crate::sql::allowlist::SqlSurfaceError> {
         let (inputs, cte_ids) = self.evaluate_join_cte_inputs(
             ctx,
@@ -18663,7 +18663,7 @@ impl EngineCore {
             cte,
             limits,
             &mut schemas,
-            &mut budget,
+            budget,
         )?;
         crate::sql::join::execute_with_cte_inputs(
             read_txn,
