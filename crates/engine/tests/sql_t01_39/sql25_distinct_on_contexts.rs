@@ -2750,7 +2750,8 @@ fn join_expression_keys_keep_column_privileges_and_have_no_side_effects() {
         let sql = format!("SELECT DISTINCT ON ({key}) x.a {from}");
         assert_eq!(code_as_r(&mut r, &sql), column, "{sql}");
     }
-    // `GROUP BY` 併用の集計の引数・式キーだけに現れる列にも同じ判定が掛かる。
+    // `GROUP BY` 併用でも同じ表単位の拒否（`x.b` はグループキーでもあり、
+    // 集計の引数・式キー側の判定は切り分けない）。
     for key in ["count(x.b)", "max(x.b)", "upper(x.b)"] {
         let sql = format!("SELECT DISTINCT ON ({key}) x.a {from} GROUP BY x.a, x.b");
         assert_eq!(code_as_r(&mut r, &sql), column, "{sql}");
