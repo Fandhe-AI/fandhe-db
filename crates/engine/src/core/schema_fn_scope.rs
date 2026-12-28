@@ -9,8 +9,9 @@
 use super::EngineCore;
 use crate::policy::PolicyContext;
 use crate::sql::allowlist::{
-    DeleteStatement, OnConflictAction, OnConflictClause, Projection, SelectItem, SetValue,
-    SqlSurfaceError, Statement, UpsertValue, ValidatedInsert, ValidatedUpdateForm, WherePredicate,
+    BufferedOrigin, BufferedOuter, DeleteStatement, OnConflictAction, OnConflictClause, Projection,
+    SelectItem, SetValue, SqlSurfaceError, Statement, UpsertValue, ValidatedInsert,
+    ValidatedUpdateForm, WherePredicate,
 };
 use crate::sql::explain_analyze::ExplainAnalyzeDmlTarget;
 use crate::sql::explain_dml::ExplainDml;
@@ -66,6 +67,13 @@ fn resolution(stmt: &Statement) -> Resolution {
             } else {
                 Resolution::None
             }
+        }
+        // 本文の実行の後に外側の定数項目を束縛するため、やり直すと JOIN が 2 回走る。
+        Statement::BufferedView(v)
+            if v.origin == BufferedOrigin::JoinWindow
+                && matches!(&v.outer, BufferedOuter::Rows(r) if returning_calls(Some(&r.projection))) =>
+        {
+            Resolution::Eager
         }
         _ if opens_schema_fn(stmt) => Resolution::OnDemand,
         _ => Resolution::None,
@@ -393,6 +401,34 @@ mod tests {
 
     fn of(sql: &str) -> Resolution {
         resolution(&validate_sql(sql, &AnyTable).expect("validate"))
+    }
+
+    /// JOIN の定数項目の形は先に解決し、JOIN を 1 回だけ実行する。
+    #[test]
+    fn join_constant_items_resolve_before_the_join_runs() {
+        // 選択リストの書き換えはセッション最上位の入口だけが行う。
+        let of = |sql: &str| {
+            let tokens = crate::sql::lexer::tokenize(sql).expect("lex");
+            let stmt = crate::sql::allowlist::validate_session_sql_tokens(
+                &tokens,
+                &AnyTable,
+                0,
+                Default::default(),
+            )
+            .expect("validate");
+            resolution(&stmt)
+        };
+        let tail = "FROM a JOIN b ON a.id = b.id";
+        assert_eq!(
+            of(&format!("SELECT a.id, current_schema() {tail}")),
+            Resolution::Eager
+        );
+        for sql in [
+            format!("SELECT a.id, row_number() OVER (ORDER BY a.id) {tail}"),
+            format!("SELECT a.id {tail} WHERE a.ns = current_schema()"),
+        ] {
+            assert_eq!(of(&sql), Resolution::OnDemand, "{sql}");
+        }
     }
 
     /// `USING PLAN` の文は、2 関数を含むときだけ先に解決する（含まない文は照会しない）。
