@@ -18,3 +18,8 @@ Q SELECT set_config('TimeZone', 'Bad/Zone', false)
 Q SELECT set_config('TimeZone', 'UTC', 'maybe')
 Q SELECT set_config('TimeZone', 'UTC', false), 1
 Q SELECT * FROM pg_catalog.pg_settings LIMIT 0
+# Issue #4597: 引用付きの語は列参照（set_config は本実装では 42601 の固定拒否）。
+Q SELECT set_config('TimeZone', "null", false)
+Q SELECT set_config('TimeZone', 'UTC', "false")
+Q SELECT current_setting("null")
+Q SELECT current_setting('TimeZone', "true")

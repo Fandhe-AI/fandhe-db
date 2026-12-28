@@ -28,7 +28,7 @@ type Stream = TcpStream;
 /// 外側 `docs` と LATERAL の内側が同じ表。`(id, lang)`。ja = {1, 2}・en = {3}。
 const ROWS: [(u64, &str); 3] = [(1, "ja"), (2, "ja"), (3, "en")];
 
-fn setup(name: &str) -> (SocketAddr, temp_db::CleanupGuard) {
+pub(crate) fn setup(name: &str) -> (SocketAddr, temp_db::CleanupGuard) {
     let path = temp_db::unique_db_path(name);
     let guard = temp_db::CleanupGuard(path.clone());
     let storage = Storage::open(&path).expect("open storage");
@@ -67,7 +67,7 @@ fn setup(name: &str) -> (SocketAddr, temp_db::CleanupGuard) {
     (spawn_server_with_engine(&users, core), guard)
 }
 
-fn connect(addr: SocketAddr, user: &str) -> Stream {
+pub(crate) fn connect(addr: SocketAddr, user: &str) -> Stream {
     authenticate_to_ready_for_query(addr, user, "pw")
 }
 
@@ -75,17 +75,17 @@ fn connect(addr: SocketAddr, user: &str) -> Stream {
 
 /// `Z` までに受けた応答の観測結果。
 #[derive(Debug, Default, PartialEq)]
-struct Outcome {
+pub(crate) struct Outcome {
     /// `RowDescription` の `(列名, 型 OID)`。
-    columns: Vec<(String, i32)>,
-    rows: Vec<Vec<Option<String>>>,
-    tag: String,
+    pub(crate) columns: Vec<(String, i32)>,
+    pub(crate) rows: Vec<Vec<Option<String>>>,
+    pub(crate) tag: String,
     /// 最初の `ErrorResponse` の SQLSTATE（`C` フィールド）。
-    sqlstate: Option<String>,
+    pub(crate) sqlstate: Option<String>,
     /// 最初の `ErrorResponse` の全文（秘密値の非混入確認用）。
-    error_text: Option<String>,
+    pub(crate) error_text: Option<String>,
     /// `ParameterDescription` の OID 列。
-    param_oids: Option<Vec<i32>>,
+    pub(crate) param_oids: Option<Vec<i32>>,
 }
 
 fn cstr(body: &[u8], pos: &mut usize) -> Option<String> {
@@ -166,7 +166,7 @@ fn param_description_oids(body: &[u8]) -> Vec<i32> {
 }
 
 /// `Z('I')` までのメッセージを順序保存で集める（`1`・`2`・`3` は読み捨てる）。
-fn collect(stream: &mut Stream) -> Outcome {
+pub(crate) fn collect(stream: &mut Stream) -> Outcome {
     let mut out = Outcome::default();
     loop {
         let (k, body) = read_message(stream);
@@ -194,20 +194,20 @@ fn collect(stream: &mut Stream) -> Outcome {
     }
 }
 
-fn simple(stream: &mut Stream, sql: &str) -> Outcome {
+pub(crate) fn simple(stream: &mut Stream, sql: &str) -> Outcome {
     send_simple_query(stream, sql);
     collect(stream)
 }
 
-fn send(stream: &mut Stream, kind: u8, body: &[u8]) {
+pub(crate) fn send(stream: &mut Stream, kind: u8, body: &[u8]) {
     send_length_prefixed_message(stream, kind, body);
 }
 
-fn parse_msg(name: &str, sql: &str) -> Vec<u8> {
+pub(crate) fn parse_msg(name: &str, sql: &str) -> Vec<u8> {
     parse_body(name, sql, 0)
 }
 
-fn bind_msg(values: &[&str]) -> Vec<u8> {
+pub(crate) fn bind_msg(values: &[&str]) -> Vec<u8> {
     let mut body = vec![0u8, 0u8]; // portal "", statement ""
     body.extend_from_slice(&0i16.to_be_bytes()); // param format codes: 全て text
     body.extend_from_slice(&(values.len() as i16).to_be_bytes());
@@ -219,7 +219,7 @@ fn bind_msg(values: &[&str]) -> Vec<u8> {
     body
 }
 
-fn describe_msg(kind: u8, name: &str) -> Vec<u8> {
+pub(crate) fn describe_msg(kind: u8, name: &str) -> Vec<u8> {
     let mut body = vec![kind];
     body.extend_from_slice(name.as_bytes());
     body.push(0);
@@ -227,7 +227,7 @@ fn describe_msg(kind: u8, name: &str) -> Vec<u8> {
 }
 
 /// Parse→Bind→Describe(Portal)→Execute→Sync。列名・OID も得るため portal を Describe する。
-fn extended(stream: &mut Stream, sql: &str, values: &[&str]) -> Outcome {
+pub(crate) fn extended(stream: &mut Stream, sql: &str, values: &[&str]) -> Outcome {
     send(stream, b'P', &parse_msg("", sql));
     send(stream, b'B', &bind_msg(values));
     send(stream, b'D', &describe_msg(b'P', ""));

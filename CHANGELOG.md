@@ -11,7 +11,14 @@
 
 - 裸の `current_user`・`session_user`・`user`・`current_role`・`current_catalog` を、表を読む文と式の内側で値として読む（Issue #4609・SQL-37 ポインタ。範囲と PG17 との差は [role-privilege-model.md](docs/design/role-privilege-model.md)「Issue #4609 実装記録」）。
   BREAKING CHANGE: これらと同名の列・別名を裸の語で参照していた文は、セッションの値になるか拒否される。列を指すには `"user"` のように引用符を付ける。保存済みの PL/pgSQL・SQL 本体の裸の語（同名の変数・引数・列のつもりのもの）も意味が変わる。公開 enum `ValueFunctionKind` に `CurrentUser`・`SessionUser`・`User`・`CurrentRole`・`CurrentCatalog` を追加した（網羅 `match` の下流は腕の追加が必要）。
-- `current_schema()`・`current_schemas()` を結合 DML（`UPDATE ... FROM`・`DELETE ... USING`）の `WHERE`、`MERGE` の `ON`・`WHEN ... AND`、JOIN の選択リストで受理した（Issue #4530・TABLE-27 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P6 の実装（#4530）」）。公開 API の変更はない。**挙動の変更**: 従来の `42601` が結果を返す。
+- `set_config()`・`current_setting()` の引数の引用付き `"null"`・`"true"`・`"false"` を、定数ではなく列参照として拒否するようにした（Issue #4597・SQL-43 ポインタ。範囲は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P4 の実装（#4528）」）。公開 API の変更はない。
+  BREAKING CHANGE: 従来は成功した形（`set_config('TimeZone', "null", false)` で既定へ戻す、`current_setting("null")` が NULL を返す、ルーチン本体の同じ形など）が `42601`・`42703`・`0A000` になる。もとから拒否だった形も、`UNION` の枝や定義の文脈などで SQLSTATE が変わる。
+- `current_schema()`・`current_schemas()` を結合 DML（`UPDATE ... FROM`・`DELETE ... USING`）の `WHERE`、`MERGE` の `ON`・`WHEN ... AND`、JOIN の選択リストで受理した（Issue #4530・TABLE-27 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P6 の実装（#4530）」）。公開 API の変更はない。
+  BREAKING CHANGE: 従来の `42601` が結果を返す。
+- JOIN を本文に持つ派生表（列参照と `WHERE` だけの形。集合返却関数の派生表を入力にする JOIN も含む）と、派生表と実表の JOIN の外側の `WHERE` の `<実表の列> = $n` を受理した（Issue #4532・SQL-67・WIRE-12 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P9 の実装（#4532）」）。公開 API の変更はない。
+  BREAKING CHANGE: 受理しない形の JOIN 本文の派生表は、`42601` から `0A000` になる。
+- `SELECT` の JOIN の `WHERE` で、実表の整数列の等値を受理した（Issue #4532）。
+  BREAKING CHANGE: 従来の `42601` が結果を返す。`OR` の下の整数の比較は `42601` のまま文言が変わる。
 - `INSERT ... SELECT` の内側の `nextval`・`currval` を受理した（Issue #4587・SQL-80・TABLE-24 ポインタ。範囲と PG17 との差は [sequence-namespace-and-ledger.md](docs/design/sequence-namespace-and-ledger.md)「Issue #4587 実装記録」）。公開 API の変更はない。
   BREAKING CHANGE: これまで `0A000` だった形が値を消費して書き込む。
 - `GROUP BY` を持つ JOIN の `DISTINCT ON` で、ON キーと `ORDER BY` に集計呼び出し 1 つ（選択リストに無い集計を含む）と `GROUP BY` キー列だけを読む組み込みの式を受理した（Issue #4586・SQL-25 ポインタ。判断は [select-distinct-on.md](docs/design/select-distinct-on.md) §10）。公開 API の変更はない。

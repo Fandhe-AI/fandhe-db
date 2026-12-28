@@ -272,8 +272,8 @@ Django `introspection.py`（6cff020）、pgjdbc `PgDatabaseMetaData.java`（REL4
 
 | 原文が併せ持つ要素 | 関係する形 | 本実装 |
 | ------------------ | ---------- | ------ |
-| `$n`（派生表を含む文） | A1・A2・C | 42601（#4532） |
-| 派生表を入力にする JOIN を、さらに派生表にする | A1・A2 | 42601（#4533） |
+| `$n`（派生表を含む文。外側の `WHERE` の `<実表の列> = $n` を除く） | A1・A2・C | 42601（#4532） |
+| 派生表を入力にする JOIN を、さらに派生表にする | A1・A2 | 列参照と `WHERE` だけの形は受理（#4532）。それ以外は `0A000` か既存の SQLSTATE |
 | 外側の `array_agg(... ORDER BY ...)` | A1・A2 | 単独の派生表は 42601、JOIN は 0A000（#4533） |
 | 本文の選択リストの式 | C（`getColumns`） | 42601（#4533） |
 
@@ -324,7 +324,7 @@ PostgreSQL 17.11（`scripts/pg17_compare/srf_call_forms/`。派生表の形は `
 | `json` の列を並べ替え・窓のキーにする（素の走査と同じ） | 42883 | 22000 |
 | `WHERE` の中の `unnest` | 0A000 | 42883 |
 | `FROM` で後ろの relation の列を参照 | 42P01 | 0A000 |
-| JOIN の `ON`・`WHERE` の数値リテラルとの比較（本 Issue 以前からの JOIN の制約） | 受理 | 42601 |
+| JOIN の `ON`・`WHERE` の数値リテラルとの比較（本 Issue 以前からの JOIN の制約。`WHERE` の整数列の等値は「P9 の実装（#4532）」で受理） | 受理 | 42601 |
 | 窓の別名・序数での `ORDER BY`（JOIN の上） | 受理 | 42601 |
 | 集合返却関数と同じ名前のユーザー定義関数があるセッションの選択リスト | 組み込みを選ぶ | 0A000 |
 | 列単位の `SELECT` だけを持つロール | 受理 | 42501（表の `SELECT` を要る） |
@@ -365,7 +365,7 @@ PostgreSQL 17.11（`scripts/pg17_compare/srf_call_forms/`。派生表の形は `
 | `version()` の値 | 版・ビルド情報 | 固定値 |
 | `current_database()` の型 OID | 19（`name`） | 25（`text`） |
 | 一覧に無いキー・禁止キーの `current_setting` | `42704`（キー名を載せる） | `42704`（固定文言。区別しない） |
-| `current_setting(k, missing_ok)`・引数が定数でない形 | 受理 | `0A000`（引数が `$n` の場合は `42601`） |
+| `current_setting(k, missing_ok)`・引数が定数でない形 | 受理 | `0A000`（引数が `$n` の場合は `42601`。引用付きの語は下の表） |
 | `set_config` の `server_version` | `55P02` | `42601` |
 | `set_config` の `role`・`session_authorization`（存在しないロール） | `22023` | `42601` |
 | `set_config` の `fandhe_db.tenant`・`row_security`・`search_path` | 受理 | `42601` |
@@ -384,6 +384,27 @@ PostgreSQL 17.11（`scripts/pg17_compare/srf_call_forms/`。派生表の形は `
   索引式・生成列の `42P17`。
 - 既定の `TimeZone` の表記の差（`Etc/UTC` と `UTC`）は本 Issue より前からのもの。
 - `set_config` の SQLSTATE を PG17 に寄せるかは未決（#3562）。
+
+引数の引用付きの `"null"`・`"true"`・`"false"`（大小無視）は列参照として拒否する（Issue #4597）。定数として読まない。
+基準は、同じ位置に普通の列名を書いたときの既存の拒否に揃えること。
+
+| 形 | PG17 | 本実装 | 理由 |
+| -- | ---- | ------ | ---- |
+| `set_config` の第 1〜3 引数 | `42703` | `42601`（`set_config is not supported`） | 定数でない引数と同じ。キーによる拒否の違いを応答に出さない（RLS-6） |
+| FROM の無い SELECT で始まる文の `current_setting` | `42703` | `42703` | PG17 と一致（`current_setting(foo)` と同じ） |
+| それ以外の文の `current_setting`（FROM のある文など） | 列があれば受理 | `0A000` | 列が実在しうるので、列が無いとは答えない |
+
+- 拒否は構文段で行う（`Parser::parse_call_expr`）。適用の前なので設定は変わらない。裸の語と `$n` は変えない。
+- 引用の印は字句段の `quoted_keyword_positions` が付ける。範囲は `SELECT` から同じ深さの `FROM` までの呼び出し。
+  `FROM` より後ろに広げないので、2 関数と同じ名前の表・別名の列の並びは影響を受けない。
+- FROM の無い SELECT でも、深さ 0 の `IS [NOT] DISTINCT FROM` より前に書いた `current_setting("null")` は、
+  この `FROM` を数えて `0A000`（同じ位置の普通の列名・文字列定数は `42601`）。どちらも拒否なので許容する。
+- `UNION` で始まる定数の枝は `42703`（`current_setting(foo)` は集合演算の拒否 `0A000`）。CTE の本体は `42601`。
+- 定義・書き込みの文脈の `current_setting("null")` は `0A000` で、定数の引数の応答（索引式の `42P17` など）とは
+  異なる。`set_config` の引数の `"null"` はそれらの文脈でも `42601`。どれも拒否。
+- ルーチン本体・`DO` の `current_setting("null")` は、実行した時点で `42703`（`CREATE FUNCTION` は通る）。
+- ルーチン本体の `set_config` の引数の `"null"` は、`CREATE FUNCTION`（`LANGUAGE sql` の `AS`・`RETURN`、
+  plpgsql）の時点で `42601`。`DO` も `42601`。
 
 #### P5・P8 の実装（#4529）
 
@@ -587,6 +608,15 @@ pgjdbc の `TypeInfoCache`（REL42.7.8、`TypeInfoCache.java` の L253-266・L41
   行数上限は評価後の引数に `54000`。
 - **LATERAL**: `generate_series(整数, array_upper(<左側の配列列>, 整数) [, 整数])` だけを受理し、別名を必須にする。
   件数は確保の前に総和で判定する。
+- **JOIN を本文に持つ派生表**: 集合返却関数も順位付け窓関数も持たない本文は、列参照と `WHERE` だけ（`JOIN`・カンマ結合・入れ子の JOIN 本文・系列の派生表を
+  入力にする形を含む）。`*`・`DISTINCT`・集計・`GROUP BY`・`ORDER BY`・`LIMIT`・`OFFSET`・CTE の読み取り・照合順序つきの列・
+  `EXPLAIN` は固定の `0A000`。読み取り権限・RLS は各入力の表に通常どおり掛かり、評価は文全体の JOIN の予算を共有する。
+  - 形を狭める理由: 後処理を持たない形は JOIN の既存の予算と行数上限の内側で閉じる。
+  - 集合返却関数・順位付け窓関数を持つ本文は、この形の判定より先に「P10 の実装（#4533）」の組み立てで受理する。
+    その派生表は、JOIN を本文に持つ派生表の入力にもできる（P10 が JOIN の入力にできる形に限る）。
+- **JOIN の `WHERE` の整数の等値**: `SELECT` の JOIN の `WHERE` は、実表の整数列の `<列> = <整数>` を最上位の `AND` で受理する。
+  整数列は `SMALLINT`・`INTEGER`・`BIGINT` と `id` で、ほかの型の列は `42601`。`OR` の下は `42601`、派生表・非再帰の CTE の列との
+  比較は `0A000`。再帰 CTE の再帰項の JOIN では、作業表の列は実表の列と同じ扱いになる（整数の列は受理し、ほかの型は `42601`）。
 - **PG17.11 との差**（`scripts/pg17_compare/array_upper_series/` で照合）:
 
 | 形 | PG17 | 本 DB |
@@ -602,14 +632,24 @@ pgjdbc の `TypeInfoCache`（REL42.7.8、`TypeInfoCache.java` の L253-266・L41
 | 派生表の中の `current_schemas` | 受理 | `0A000` |
 | LATERAL の系列の他の引数の形・別名なし | 受理 | `0A000` |
 | LATERAL 語の無い相関 `generate_series` | 受理 | `42601` |
-| JOIN を本文に持つ派生表 | 受理 | `42601` |
+| JOIN を本文に持つ派生表の、列参照と `WHERE` 以外の形（上の一覧） | 受理 | `0A000`（一部の形は既存の SQLSTATE） |
+| JOIN の `WHERE` の文字列・真偽値の列と整数リテラルの等値（再帰項の作業表の列を含む） | `42883` | `42601` |
+| JOIN の `WHERE` の浮動小数・`NUMERIC` の列と整数リテラルの等値 | 受理 | `42601` |
+| JOIN の `WHERE` の派生表・非再帰の CTE の列との整数の等値 | 受理 | `0A000` |
+| JOIN の `WHERE` の `OR` の下の整数の比較 | 受理 | `42601` |
+| 派生表と実表を JOIN する文の `$n` の比較相手の列が、文字列系でも整数でもない実表の列（`BOOLEAN` など。1 つの実表だけが持つ列） | 受理 | `42601` |
+| 派生表と実表を JOIN する文の `$n` の比較相手の列名が曖昧 | Parse で `42702` | Parse は成功し、Describe・Execute で `42702` |
+| 派生表と実表を JOIN する文の `$n` への `NULL` の束縛 | 受理（該当行なし） | `0A000` |
+| 派生表と実表を JOIN する文の、外側の `WHERE` の `<実表の列> = $n` 以外の位置の `$n` | 受理 | `42601` |
 | 系列の派生表の `EXPLAIN` | 受理 | 単独は `42601`、JOIN の入力は `0A000` |
 | 系列の派生表を持つ `CREATE VIEW` | 受理 | `42601` |
 
 - **名前による拒否**: 系列の派生表の本文は、`current_schema`・`current_schemas` という識別子があれば呼び出しの形かを
   区別せず `0A000` にする。同じ名前の別名・列参照も拒否する（受け入れる限界）。
-- **残る形と受け皿**: pgjdbc の原文はカタログの表に加え、JOIN を本文に持つ派生表・派生表を含む文の `$n`・
-  派生表の中の `current_schemas` が未対応で通らない（#4532）。LATERAL 語の無い相関、系列の派生表の `EXPLAIN`・ビュー・入れ子・LATERAL からの
+- **残る形と受け皿**: pgjdbc の原文は、カタログの表（#3346）に加え、派生表の中の `current_schemas`（#4530）と
+  JOIN の選択リストの型の式（#4532）が未対応で通らない。派生表を含む文の残りの `$n` の位置は #4532、本文の順位付けウィンドウ関数は「P10 の実装（#4533）」で受理した（JOIN の入力にする形は受理しない）。
+  JOIN の `WHERE` の整数の等値の残り（`OR` の下、派生表・非再帰の CTE の列、浮動小数・`NUMERIC` の列）は #4532。
+  LATERAL 語の無い相関、系列の派生表の `EXPLAIN`・ビュー・入れ子・LATERAL からの
   参照は #3534。JOIN の入力で絞った形の拡張は #4532。
   Tx 内の DDL の後の単独の派生表は、最上位の `generate_series` と同じ拒否（#3533）。
 

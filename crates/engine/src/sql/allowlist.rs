@@ -4191,17 +4191,20 @@ pub(crate) enum JoinWherePredicate {
         rhs: ColumnRef,
     },
     /// 数値リテラルとの比較 `<colref> <op> [-]<number>`（`op` は `= < <= > >=`）。
-    /// **`UPDATE ... FROM`／`DELETE ... USING` の WHERE（Issue #3295）だけが生成する**。SELECT の
-    /// JOIN の WHERE／ON の文法は生成しない（`42601` のまま）。値は通常の WHERE の数値比較と同じ
-    /// 文字列形で、型に応じた解析は束縛器が行う。`sql::join` の SELECT 計画器は受理しない。
+    /// 生成するのは、`UPDATE ... FROM`／`DELETE ... USING` などの DML の WHERE・ON 条件（Issue #3295）と、
+    /// `SELECT` の JOIN の WHERE の整数等値（`<列> = <整数リテラル>`。最上位の `AND` の要素だけ。
+    /// Issue #4532）。`SELECT` の JOIN の ON と、WHERE のそれ以外の数値比較は `42601`。値は通常の
+    /// WHERE の数値比較と同じ文字列形で、型に応じた解析は束縛器が行う。
     NumericCompare {
         column: ColumnRef,
         op: BinOp,
         value: String,
+        /// `SELECT` の JOIN の WHERE が作った葉（実表の整数列と `id` だけを受理する。型は束縛段が検査する）。
+        integer_only: bool,
     },
     /// `<colref> IS [NOT] NULL`。**`UPDATE ... FROM`／`DELETE ... USING` の WHERE（Issue #3295）
     /// だけが生成する**。NULL に対して真になりうる（非 strict）ため、外部結合の簡約規則が前提と
-    /// する `is_null_rejecting` は偽を返す。SELECT 計画器は受理しない。
+    /// する `is_null_rejecting` は偽を返す。SELECT の JOIN の文法は生成しない。
     IsNull {
         column: ColumnRef,
         negated: bool,
@@ -4505,6 +4508,8 @@ pub(crate) enum CteSlotSource {
     },
     /// 組み込みの `generate_series` の派生表（[`super::cte::CteBody::Series`]）。表を読まない。
     Series(Box<Statement>),
+    /// JOIN を本文に持つ派生表（[`super::cte::CteBody::Join`]）。文の JOIN と同じ予算で評価する。
+    Join(Box<ValidatedJoin>),
     /// 選択リストの集合返却関数を持つ派生表（[`super::cte::CteBody::Expanded`]）。内側の表を読んでから
     /// 展開する。
     Expanded(Box<Statement>),
@@ -13955,8 +13960,8 @@ impl<'a> Parser<'a> {
     }
 
     /// 現在位置（任意個の `(` を挟む）が引用付きの `"true"`・`"false"`・`"null"` か。
-    /// 引用の位置は、字句段が `current_schemas` の引数と `DISTINCT ON` のキー位置に残した印から
-    /// [`Self::new`] が記録する。
+    /// 引用の位置は、字句段が `current_schemas`・`set_config`・`current_setting` の引数と `DISTINCT ON`
+    /// のキー位置に残した印から [`Self::new`] が記録する。
     fn starts_with_quoted_keyword(&self) -> bool {
         let mut i = self.pos;
         while matches!(self.tokens.get(i), Some(Token::Punct('('))) {
@@ -13965,6 +13970,33 @@ impl<'a> Parser<'a> {
         self.quoted_null.contains(&i)
             && matches!(self.tokens.get(i), Some(Token::Ident(w))
                 if ["true", "false", "null"].iter().any(|k| w.eq_ignore_ascii_case(k)))
+    }
+
+    /// 定数を引数に取る関数の引数が引用付きの語（列参照）なら拒否する。定数として読む束縛段へ
+    /// 届かせないため、引数を読む前に呼ぶ。文言に入力値は載せない。
+    ///
+    /// - `set_config`: キーや位置によらず、定数でない引数と同じ `42601`（RLS-6）
+    /// - `current_setting`: FROM の無い SELECT は `42703`、それ以外は `0A000`
+    fn reject_quoted_keyword_argument(&self, name: &str) -> Result<(), SqlSurfaceError> {
+        if !self.starts_with_quoted_keyword() {
+            return Ok(());
+        }
+        match name.to_ascii_lowercase().as_str() {
+            "current_schemas" => Err(SqlSurfaceError::feature_not_supported(
+                "current_schemas() accepts only a boolean constant",
+            )),
+            "set_config" => Err(SqlSurfaceError::unsupported("set_config is not supported")),
+            "current_setting" => Err(
+                if matches!(self.tokens.first(), Some(Token::Keyword(Keyword::Select)))
+                    && is_from_less_select(&self.tokens)
+                {
+                    SqlSurfaceError::ColumnReferenceWithoutFrom
+                } else {
+                    crate::sql::session_settings::unsupported_here()
+                },
+            ),
+            _ => Ok(()),
+        }
     }
 
     /// 関数呼び出し式 `<name> '(' [expr {',' expr}] ')'` を解析する。呼び出し元は
@@ -14180,14 +14212,9 @@ impl<'a> Parser<'a> {
             || is_distance_fn_call
             || crate::sql::json_fn::is_json_fn_name(&name.to_ascii_lowercase());
         let is_schema_array_call = name.eq_ignore_ascii_case("current_schemas");
-        // 引用付きの真偽語・`NULL` は列参照。下の正規化で定数にしないよう、引数を読む前に拒否する。
-        if is_schema_array_call && self.starts_with_quoted_keyword() {
-            return Err(SqlSurfaceError::feature_not_supported(
-                "current_schemas() accepts only a boolean constant",
-            ));
-        }
         let mut args = Vec::new();
         if !matches!(self.peek(), Some(Token::Punct(')'))) {
+            self.reject_quoted_keyword_argument(&name)?;
             args.push(
                 self.parse_value_expr_with_null_context(depth + 1, allow_null_for_this_call)?,
             );
@@ -14197,6 +14224,10 @@ impl<'a> Parser<'a> {
                     return Err(SqlSurfaceError::TooManyArguments {
                         detail: crate::sql::udf_call::TOO_MANY_FUNCTION_ARGS_DETAIL,
                     });
+                }
+                // `current_schemas` の 2 個目以降は個数の誤り（`42883`）を保つ。
+                if !is_schema_array_call {
+                    self.reject_quoted_keyword_argument(&name)?;
                 }
                 args.push(
                     self.parse_value_expr_with_null_context(depth + 1, allow_null_for_this_call)?,
@@ -20646,9 +20677,9 @@ fn check_buffered_body_shape_with(
                         }
                         CteSlotSource::Derived { .. } => {}
                         // 派生表を持つ本文はビューに保存できない。到達したら拒否する。
-                        CteSlotSource::Series(_) | CteSlotSource::Expanded(_) => {
-                            return Err(body_form_unsupported())
-                        }
+                        CteSlotSource::Series(_)
+                        | CteSlotSource::Join(_)
+                        | CteSlotSource::Expanded(_) => return Err(body_form_unsupported()),
                     }
                 }
             }
@@ -24687,6 +24718,158 @@ fn is_join_keyword_at(tokens: &[Token], i: usize) -> bool {
     }
 }
 
+/// `SELECT` 本文の最初の `FROM` 句が、JOIN の語かカンマで続くか。先頭要素は表名か、括弧の派生表と
+/// 別名（`[AS] <別名> [(<列名>, ...)]`）。
+pub(super) fn body_starts_join(tokens: &[Token]) -> bool {
+    let mut depth: usize = 0;
+    for (i, tok) in tokens.iter().enumerate() {
+        match tok {
+            Token::Punct('(') => depth = depth.saturating_add(1),
+            Token::Punct(')') => depth = depth.saturating_sub(1),
+            // `IS [NOT] DISTINCT FROM` は FROM 句の開始ではない。
+            Token::Keyword(Keyword::From)
+                if depth == 0
+                    && !matches!(
+                        i.checked_sub(1).and_then(|p| tokens.get(p)),
+                        Some(Token::Ident(w)) if w.eq_ignore_ascii_case("DISTINCT")
+                    ) =>
+            {
+                let first = i.saturating_add(1);
+                return if matches!(tokens.get(first), Some(Token::Punct('('))) {
+                    parenthesized_from_item_starts_join(tokens, first)
+                } else {
+                    from_clause_starts_join(tokens, first)
+                };
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// `open` の `(` で始まる FROM 要素の閉じ括弧と別名部の後ろが、JOIN の語かカンマか。
+fn parenthesized_from_item_starts_join(tokens: &[Token], open: usize) -> bool {
+    let mut depth: usize = 0;
+    let close = tokens.iter().enumerate().skip(open).find_map(|(i, t)| {
+        match t {
+            Token::Punct('(') => depth = depth.saturating_add(1),
+            Token::Punct(')') => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        None
+    });
+    let Some(close) = close else {
+        return false;
+    };
+    let after = tokens.get(close.saturating_add(1)..).unwrap_or(&[]);
+    match parse_derived_alias_head(after) {
+        Ok((_, _, consumed)) => is_join_keyword_at(after, consumed),
+        Err(_) => false,
+    }
+}
+
+/// JOIN を本文に持つ派生表の固定の拒否（`0A000`）。
+fn derived_join_body_unsupported() -> SqlSurfaceError {
+    SqlSurfaceError::feature_not_supported(
+        "a derived table with a JOIN body supports only column references and WHERE",
+    )
+}
+
+/// `name` から派生定義の from をたどり、行き着く表名を返す。途中で利用者の CTE（`scope` の先頭
+/// `user_ctes` 件）を読むか、定義の数を超えてたどる場合は `None`（fail-closed）。
+fn derived_join_source<'a>(
+    mut name: &'a str,
+    scope: &'a [super::cte::CteDef],
+    user_ctes: usize,
+) -> Option<&'a str> {
+    for _ in 0..=scope.len() {
+        let found = scope
+            .iter()
+            .enumerate()
+            .find(|(_, d)| d.name.eq_ignore_ascii_case(name));
+        match found {
+            None => return Some(name),
+            Some((i, _)) if i < user_ctes => return None,
+            Some((_, def)) => name = def.relation_name(),
+        }
+    }
+    None
+}
+
+/// JOIN を本文に持つ派生表を検証して本文の文を返す。`body` は入れ子の派生表を内部名へ置き換えた
+/// トークン列、`scope` は本文から見える定義（先頭 `user_ctes` 件が利用者の CTE）。受理するのは
+/// 列参照だけの選択リストと `WHERE` で、ほかの形と利用者の CTE を読む本文は `0A000`。
+pub(super) fn derived_join_body(
+    body: &[Token],
+    scope: &[super::cte::CteDef],
+    user_ctes: usize,
+    lookup: &impl TableLookup,
+    limits: crate::nesting_limits::NestingLimits,
+) -> Result<Statement, SqlSurfaceError> {
+    // `DISTINCT` という名前の列は直後が `FROM` か `,`。
+    let distinct = matches!(body.get(1), Some(Token::Ident(w)) if w.eq_ignore_ascii_case("DISTINCT"))
+        && !matches!(
+            body.get(2),
+            Some(Token::Keyword(Keyword::From) | Token::Punct(','))
+        );
+    if distinct {
+        return Err(derived_join_body_unsupported());
+    }
+    let Statement::Join(join) = validate_with_join_main(body, scope, lookup, limits, false)? else {
+        return Err(derived_join_body_unsupported());
+    };
+    if join.aggregate.is_some()
+        || !matches!(join.projection, JoinProjection::Columns(_))
+        || !join.order_by.is_empty()
+        || join.limit.is_some()
+        || join.offset != 0
+    {
+        return Err(derived_join_body_unsupported());
+    }
+    for relation in &join.relations {
+        // 派生定義の from を実表か利用者の CTE に着くまでたどる。
+        let Some(source) = derived_join_source(relation.table(), scope, user_ctes) else {
+            return Err(SqlSurfaceError::feature_not_supported(
+                "a derived table with a JOIN body cannot read a CTE",
+            ));
+        };
+        // 結合は列型だけで比較し、照合を運ばない（TABLE-28）。系列・JOIN 本文・集合返却関数か窓を持つ定義は
+        // 表名が空（後者 2 つは内側を組む段が同じ検査をする）。
+        if !source.is_empty() && lookup.table_has_non_byte_collation(source)? {
+            return Err(SqlSurfaceError::feature_not_supported(
+                "a derived table with a JOIN body cannot read a collated column",
+            ));
+        }
+    }
+    Ok(Statement::Join(join))
+}
+
+/// JOIN を本文に持つ派生表の出力列名（列名リストを当てる前）。
+fn join_output_names(body: &Statement) -> Vec<Option<String>> {
+    let Statement::Join(join) = body else {
+        return Vec::new();
+    };
+    let JoinProjection::Columns(columns) = &join.projection else {
+        return Vec::new();
+    };
+    columns
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            join.column_aliases
+                .get(i)
+                .cloned()
+                .flatten()
+                .or_else(|| Some(c.name().to_string()))
+        })
+        .collect()
+}
+
 /// JOIN 文脈専用の `Parser` ヘルパー（Issue #925）。既存の `impl<'a> Parser<'a>`
 /// 本体とは別ブロックに分離し、JOIN 追加による差分を局所化する。
 impl<'a> Parser<'a> {
@@ -25608,6 +25791,7 @@ fn parse_join_on_conditions(
         dml_leaves: false,
         dml_ext: false,
         schema_fn: select_join,
+        int_eq: false,
     };
     let mut leaves = 0usize;
     parse_join_where_or(p, 0, &mut leaves, &cap, false)
@@ -25654,8 +25838,29 @@ fn parse_join_where(p: &mut Parser<'_>) -> Result<JoinWhereExpr, SqlSurfaceError
         dml_leaves: false,
         dml_ext: false,
         schema_fn: true,
+        int_eq: true,
     };
-    parse_join_where_or(p, 0, &mut leaves, &cap, false)
+    let expr = parse_join_where_or(p, 0, &mut leaves, &cap, false)?;
+    check_integer_equality_position(&expr)?;
+    Ok(expr)
+}
+
+/// `SELECT` の JOIN の WHERE の整数等値は、最上位の `AND` の要素だけで受理する。`OR` の内側は `42601`。
+fn check_integer_equality_position(expr: &JoinWhereExpr) -> Result<(), SqlSurfaceError> {
+    fn contains(expr: &JoinWhereExpr) -> bool {
+        match expr {
+            JoinWhereExpr::Leaf(p) => matches!(p, JoinWherePredicate::NumericCompare { .. }),
+            JoinWhereExpr::And(ch) | JoinWhereExpr::Or(ch) => ch.iter().any(contains),
+        }
+    }
+    match expr {
+        JoinWhereExpr::Leaf(_) => Ok(()),
+        JoinWhereExpr::And(ch) => ch.iter().try_for_each(check_integer_equality_position),
+        JoinWhereExpr::Or(_) if contains(expr) => Err(SqlSurfaceError::unsupported(
+            "integer comparison in JOIN WHERE is only supported as an AND condition",
+        )),
+        JoinWhereExpr::Or(_) => Ok(()),
+    }
 }
 
 /// `MERGE` の ON・WHEN 条件（Issue #3295）。[`parse_join_where`] と同じ論理木文法で、葉に数値リテラルとの
@@ -25669,6 +25874,7 @@ fn parse_join_where_dml(p: &mut Parser<'_>) -> Result<JoinWhereExpr, SqlSurfaceE
         dml_leaves: true,
         dml_ext: false,
         schema_fn: true,
+        int_eq: false,
     };
     parse_join_where_or(p, 0, &mut leaves, &cap, false)
 }
@@ -25684,6 +25890,7 @@ fn parse_join_where_dml_from(p: &mut Parser<'_>) -> Result<JoinWhereExpr, SqlSur
         dml_leaves: true,
         dml_ext: true,
         schema_fn: true,
+        int_eq: false,
     };
     parse_join_where_or(p, 0, &mut leaves, &cap, false)
 }
@@ -25700,6 +25907,8 @@ struct LeafCap {
     /// `current_schema` 系と列を比較する葉を受理するか（`UPDATE ... FROM`／`DELETE ... USING` の
     /// `FROM` 内の `JOIN ... ON` は受理しない）。
     schema_fn: bool,
+    /// `<列> = <整数リテラル>`（`SELECT` の JOIN の WHERE 専用）を受理するか。
+    int_eq: bool,
 }
 
 /// `negated` は直上に奇数個の `NOT` があること。真のとき `OR` は `AND` に、`AND` は `OR` に読み替える
@@ -25832,6 +26041,7 @@ fn parse_numeric_in_branches(
             column: column.clone(),
             op: BinOp::Eq,
             value,
+            integer_only: false,
         }));
         if matches!(p.peek(), Some(Token::Punct(','))) {
             p.advance();
@@ -25887,10 +26097,34 @@ fn parse_join_where_leaf_expr(
             JoinWhereExpr::Or(branches)
         });
     }
-    Ok(JoinWhereExpr::Leaf(parse_join_where_leaf(
+    let column = p.parse_join_colref()?;
+    if cap.int_eq
+        && matches!(p.peek(), Some(Token::Punct('=')))
+        && integer_literal_at(p, p.pos.saturating_add(1))
+    {
+        p.advance(); // =
+        let value = p.expect_signed_number("JOIN WHERE comparison")?;
+        return Ok(JoinWhereExpr::Leaf(JoinWherePredicate::NumericCompare {
+            column,
+            op: BinOp::Eq,
+            value,
+            integer_only: true,
+        }));
+    }
+    Ok(JoinWhereExpr::Leaf(parse_join_where_leaf_after_column(
         p,
         cap.dml_leaves,
+        column,
     )?))
+}
+
+/// `pos` から整数リテラル（`-` は任意。小数・指数は含まない）が始まるか。
+fn integer_literal_at(p: &Parser<'_>, pos: usize) -> bool {
+    let digits = match p.tokens.get(pos) {
+        Some(Token::Punct('-')) => p.tokens.get(pos.saturating_add(1)),
+        other => other,
+    };
+    matches!(digits, Some(Token::Number(n)) if n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// `pos + n` から `(current_schemas(` が始まるか（添字形の先頭）。
@@ -26273,25 +26507,29 @@ fn negate_join_leaf(pred: JoinWherePredicate) -> Result<JoinWhereExpr, SqlSurfac
             column,
             op: BinOp::Eq,
             value,
+            integer_only: _,
         } => JoinWhereExpr::Or(vec![
             leaf(JoinWherePredicate::NumericCompare {
                 column: column.clone(),
                 op: BinOp::Lt,
                 value: value.clone(),
+                integer_only: false,
             }),
             leaf(JoinWherePredicate::NumericCompare {
                 column,
                 op: BinOp::Gt,
                 value,
+                integer_only: false,
             }),
         ]),
-        JoinWherePredicate::NumericCompare { column, op, value } => {
-            leaf(JoinWherePredicate::NumericCompare {
-                column,
-                op: negate_bin_op(op)?,
-                value,
-            })
-        }
+        JoinWherePredicate::NumericCompare {
+            column, op, value, ..
+        } => leaf(JoinWherePredicate::NumericCompare {
+            column,
+            op: negate_bin_op(op)?,
+            value,
+            integer_only: false,
+        }),
         JoinWherePredicate::ColumnCompare {
             lhs,
             op: BinOp::Eq,
@@ -26383,6 +26621,7 @@ fn parse_join_eq_rhs(
             column,
             op: BinOp::Eq,
             value,
+            integer_only: false,
         });
     }
     if join_rhs_is_colref(p.peek()) {
@@ -26497,6 +26736,7 @@ fn parse_join_where_leaf_after_column(
                     column,
                     op: bin,
                     value,
+                    integer_only: false,
                 });
             }
             let value = p.expect_string_literal()?;
@@ -31547,7 +31787,7 @@ fn forced_cte_body(
             )?))
         }
         super::cte::CteBody::DataModifying(_) => Err(super::cte::data_modifying_cte_unsupported()),
-        super::cte::CteBody::Series(body) => Ok((**body).clone()),
+        super::cte::CteBody::Series(body) | super::cte::CteBody::Join(body) => Ok((**body).clone()),
         super::cte::CteBody::Expanded { statement, .. } => Ok((**statement).clone()),
     }
 }
@@ -32199,6 +32439,19 @@ fn build_join_cte_inputs(
                 super::series_join::SeriesJoinShape::of(body)?;
                 CteSlotSource::Series(body.clone())
             }
+            None if matches!(def.body, super::cte::CteBody::Join(_)) => {
+                let super::cte::CteBody::Join(body) = &def.body else {
+                    return Err(SqlSurfaceError::Internal {
+                        detail: "join CTE body missing".to_string(),
+                    });
+                };
+                let Statement::Join(join) = body.as_ref() else {
+                    return Err(SqlSurfaceError::Internal {
+                        detail: "join CTE body is not a JOIN".to_string(),
+                    });
+                };
+                CteSlotSource::Join(Box::new(join.clone()))
+            }
             None if matches!(def.body, super::cte::CteBody::Expanded { .. }) => {
                 let super::cte::CteBody::Expanded { statement, .. } = &def.body else {
                     return Err(SqlSurfaceError::Internal {
@@ -32491,6 +32744,10 @@ pub(super) fn validate_cte_definition_at(
         check_cte_column_list_static(def, &series_output_names(body))?;
         return Ok(None);
     }
+    if let super::cte::CteBody::Join(body) = &def.body {
+        check_cte_column_list_static(def, &join_output_names(body))?;
+        return Ok(None);
+    }
     if let super::cte::CteBody::Expanded { output_names, .. } = &def.body {
         check_cte_column_list_static(def, output_names)?;
         return Ok(None);
@@ -32695,6 +32952,8 @@ pub(super) fn derived_output_names(
     };
     let mut names: Vec<Option<String>> = if let super::cte::CteBody::Series(body) = &def.body {
         series_output_names(body)
+    } else if let super::cte::CteBody::Join(body) = &def.body {
+        join_output_names(body)
     } else if let super::cte::CteBody::Expanded { output_names, .. } = &def.body {
         output_names.clone()
     } else if let super::cte::CteBody::Aggregate(agg) = &def.body {
@@ -33126,6 +33385,7 @@ fn validate_with_statement(
             super::cte::CteBody::Select(_)
             | super::cte::CteBody::Aggregate(_)
             | super::cte::CteBody::Series(_)
+            | super::cte::CteBody::Join(_)
             | super::cte::CteBody::Expanded { .. } => {
                 return Err(super::cte::data_modifying_cte_unsupported());
             }
@@ -33247,6 +33507,13 @@ pub(crate) fn series_explain_unsupported() -> SqlSurfaceError {
     )
 }
 
+/// JOIN を本文に持つ派生表は `EXPLAIN` の段の木を持たない（`0A000`）。
+pub(crate) fn join_body_explain_unsupported() -> SqlSurfaceError {
+    SqlSurfaceError::feature_not_supported(
+        "EXPLAIN is not supported for a derived table with a JOIN body",
+    )
+}
+
 /// CTE・派生表の検証結果を `EXPLAIN` の対象にする（Issue #2048・#2976）。インライン展開で畳み込まれた
 /// 単一表の広域取得・集計（`ExplainTarget::Cte`）、具体化経路・再帰 CTE の評価後射影形
 /// （`CteExplainMain::Buffered`）、CTE・派生表を入力にする JOIN（`ExplainTarget::Join`）を受理する。
@@ -33362,6 +33629,9 @@ fn explain_cte_target(
                     }
                     if matches!(slot.source, CteSlotSource::Series(_)) {
                         return Err(series_explain_unsupported());
+                    }
+                    if matches!(slot.source, CteSlotSource::Join(_)) {
+                        return Err(join_body_explain_unsupported());
                     }
                     if matches!(slot.source, CteSlotSource::Expanded(_)) {
                         return Err(expanded_explain_unsupported());
@@ -37308,7 +37578,6 @@ mod tests {
         assert_eq!(e.wire_code(), "54000");
         let lookup = catalog_with(&["a", "b"]);
         for sql in [
-            "SELECT * FROM a JOIN b ON a.id = b.id WHERE a.n = 1 LIMIT 1",
             "SELECT * FROM a JOIN b ON a.id = b.id WHERE a.n > 1 LIMIT 1",
             "SELECT * FROM a JOIN b ON a.id = b.id WHERE b.m IS NULL LIMIT 1",
             "SELECT * FROM a JOIN b ON a.id = b.id AND a.n IS NULL LIMIT 1",

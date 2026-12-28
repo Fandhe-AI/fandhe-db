@@ -116,7 +116,10 @@ impl CteDef {
         self.tail.is_some()
             || matches!(
                 self.body,
-                CteBody::Aggregate(_) | CteBody::Series(_) | CteBody::Expanded { .. }
+                CteBody::Aggregate(_)
+                    | CteBody::Series(_)
+                    | CteBody::Join(_)
+                    | CteBody::Expanded { .. }
             )
     }
 
@@ -128,6 +131,8 @@ impl CteDef {
             CteBody::DataModifying(b) => b.target_table.as_str(),
             // 系列は表・ビュー・CTE を読まない。
             CteBody::Series(_) => "",
+            // JOIN は複数の relation を読むため 1 つの名前を持たない。
+            CteBody::Join(_) => "",
             // 読む表は組み立て済みの文が持つ。
             CteBody::Expanded { .. } => "",
         }
@@ -141,6 +146,7 @@ impl CteDef {
             CteBody::Aggregate(_)
             | CteBody::DataModifying(_)
             | CteBody::Series(_)
+            | CteBody::Join(_)
             | CteBody::Expanded { .. } => None,
         }
     }
@@ -163,6 +169,8 @@ pub(crate) enum CteBody {
     /// 組み込みの `generate_series` を FROM に持つ派生表の本文。文は FROM の関数呼び出しの
     /// [`super::allowlist::Statement::BufferedView`]。利用者の CTE には現れない。
     Series(Box<super::allowlist::Statement>),
+    /// JOIN を本文に持つ派生表の本文（文は [`super::allowlist::Statement::Join`]）。利用者の CTE には現れない。
+    Join(Box<super::allowlist::Statement>),
     /// 選択リストの集合返却関数か JOIN の順位付け窓関数を持つ派生表の本文。`statement` は最上位の文と同じ
     /// 組み立ての [`super::allowlist::Statement::BufferedView`]、`output_names` は出力順の公開名。
     /// 利用者の CTE には現れない。
@@ -293,6 +301,11 @@ pub(crate) fn resolve_relation(
         // （`sql::allowlist` が組む `BufferedView`・JOIN の slot）以外から名前解決された場合は、ここで
         // 1 箇所だけ固定文言の `0A000` で拒否する（連鎖・InlineOnly 文脈・具体化の本文構築を含む）。
         if def.requires_materialization() {
+            if matches!(def.body, CteBody::Join(_)) {
+                return Err(SqlSurfaceError::feature_not_supported(
+                    "a derived table with a JOIN body cannot be referenced here",
+                ));
+            }
             if matches!(def.body, CteBody::Series(_)) {
                 return Err(SqlSurfaceError::feature_not_supported(
                     "a generate_series derived table cannot be referenced here",

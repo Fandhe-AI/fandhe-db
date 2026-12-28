@@ -19,3 +19,6 @@ Q SELECT * FROM (SELECT unnest(arr), id FROM s) t(x, y) ORDER BY y, x LIMIT 2
 Q SELECT * FROM (SELECT unnest(arr), unnest(tags) FROM s WHERE id = 1) t
 Q SELECT unnest FROM (SELECT unnest(arr), unnest(tags) FROM s) t
 Q SELECT * FROM (SELECT g.label, unnest(s.arr) AS v FROM s JOIN g ON s.id = g.id) t WHERE t.label = 'uno' ORDER BY v
+# 派生表を入力にする JOIN を派生表に包む（Issue #4532）。
+Q SELECT * FROM (SELECT g.gid, t.v FROM g JOIN (SELECT id, unnest(arr) AS v FROM s) t ON g.id = t.id) x
+Q SELECT x.gid, x.v FROM g JOIN (SELECT g.gid, t.v FROM g JOIN (SELECT id, unnest(arr) AS v FROM s) t ON g.id = t.id) x ON g.gid = x.gid ORDER BY x.gid, x.v

@@ -3173,29 +3173,30 @@ fn buffered_body_tables(stmt: &crate::sql::allowlist::Statement, out: &mut Vec<S
         Statement::Select(v) => out.push(v.table_name().to_string()),
         Statement::Aggregate(v) => out.push(v.table_name().to_string()),
         Statement::Scan(v) => out.push(v.table_name().to_string()),
-        Statement::Join(v) => {
-            out.extend(crate::sql::join::collect_join_tables(v));
-            // Issue #3324: LATERAL 派生表を本文に持つビューの CTE 入力（slot）が読む表も含める
-            // （照合の検査が内側の表を取りこぼさない）。
-            if let Some(inputs) = v.cte_inputs.as_deref() {
-                for slot in &inputs.slots {
-                    match &slot.source {
-                        crate::sql::allowlist::CteSlotSource::Scan(scan) => {
-                            out.push(scan.table_name().to_string())
-                        }
-                        crate::sql::allowlist::CteSlotSource::Expanded(body) => {
-                            buffered_body_tables(body, out)
-                        }
-                        crate::sql::allowlist::CteSlotSource::Derived { .. }
-                        | crate::sql::allowlist::CteSlotSource::Series(_) => {}
-                    }
-                }
-            }
-        }
+        Statement::Join(v) => buffered_join_tables(v, out),
         Statement::SetOperation(v) => crate::sql::set_op::collect_branch_tables(&v.tree, out),
         Statement::BufferedView(v) => buffered_body_tables(&v.body, out),
         Statement::RecursiveCte(v) => recursive_cte_tables(v, out),
         _ => {}
+    }
+}
+
+/// JOIN が読む表の名前を、CTE 入力（slot）の内側まで集める（照合の検査が内側の表を取りこぼさない。
+/// LATERAL 派生表・JOIN を本文に持つ派生表・集合返却関数か窓を持つ派生表）。
+fn buffered_join_tables(join: &crate::sql::allowlist::ValidatedJoin, out: &mut Vec<String>) {
+    use crate::sql::allowlist::CteSlotSource;
+    out.extend(crate::sql::join::collect_join_tables(join));
+    let Some(inputs) = join.cte_inputs.as_deref() else {
+        return;
+    };
+    for slot in &inputs.slots {
+        match &slot.source {
+            CteSlotSource::Scan(scan) => out.push(scan.table_name().to_string()),
+            CteSlotSource::Join(inner) => buffered_join_tables(inner, out),
+            CteSlotSource::Expanded(body) => buffered_body_tables(body, out),
+            // 親の slot は同じ一覧に含まれる。系列は表を読まない。
+            CteSlotSource::Derived { .. } | CteSlotSource::Series(_) => {}
+        }
     }
 }
 
@@ -11419,7 +11420,11 @@ impl EngineCore {
         let where_equality_dummy_flags = if crate::sql::allowlist::looks_like_merge(&tokens) {
             // SQL-79・Issue #3352: MERGE は「WHEN 句ごとに SET の代入／INSERT の値の宣言順」のフラグ。
             crate::sql::params_merge::dummy_flags(&tokens, &kinds)
-        } else if param_count > 0 && crate::sql::params::lateral_param_layout(&tokens).is_some() {
+        } else if param_count > 0
+            && (crate::sql::params::lateral_param_layout(&tokens).is_some()
+                // Issue #4532: 派生表の本文の実リテラルへ序数フラグを誤適用しないよう、同じく空にする。
+                || crate::sql::params::derived_join_param_layout(&tokens).is_some())
+        {
             Vec::new()
         } else if crate::sql::params::is_joined_dml(&tokens) {
             crate::sql::params::joined_dml_dummy_flags(&tokens, &kinds)
@@ -11854,6 +11859,45 @@ impl EngineCore {
                             }
                             (ty, Some(ParamContextKind::Operator))
                         }
+                        // Issue #4532: 文字列系と整数の列だけを受理する。列を引けない場合は `Text` とし、
+                        // エラーは束縛段に任せる。
+                        ParamPosition::DerivedJoinColumn { tables, column } => {
+                            // 同じ列名を持つ実表が複数あるのは、`USING`／`NATURAL` の統合列（型は一致する
+                            // 必要がある）か、曖昧な参照。型が全て同じならその型を採り、曖昧さの判定
+                            // （`42702`）は束縛段に任せる。型が食い違えば `Text`。
+                            let mut hits = tables.iter().filter_map(|t| column_type(t, column));
+                            let first = hits.next();
+                            let rest: Vec<_> = hits.collect();
+                            let single = rest.is_empty();
+                            let mut ty = first.filter(|first| rest.iter().all(|t| t == first));
+                            if let Some(t) = &ty {
+                                let supported = match t {
+                                    PreparedParamType::Column(ColumnMeta::Id) => true,
+                                    PreparedParamType::Column(ColumnMeta::Scalar {
+                                        ty, ..
+                                    }) => {
+                                        ty.is_text_like()
+                                            || matches!(
+                                                ty,
+                                                crate::catalog::ColumnType::SmallInt
+                                                    | crate::catalog::ColumnType::Integer
+                                                    | crate::catalog::ColumnType::BigInt
+                                            )
+                                    }
+                                    _ => false,
+                                };
+                                if !supported {
+                                    if single {
+                                        return Err(SqlSurfaceError::unsupported(
+                                            "parameter placeholders in a JOIN with derived tables are supported only for text and integer columns",
+                                        ));
+                                    }
+                                    // 複数の候補は束縛段の解決（`42702` 等）を先に返すため、型を採らない。
+                                    ty = None;
+                                }
+                            }
+                            (ty, Some(ParamContextKind::Operator))
+                        }
                         ParamPosition::SetColumn(col) => (
                             where_table.as_deref().and_then(|t| column_type(t, col)),
                             Some(ParamContextKind::Assignment),
@@ -12135,6 +12179,16 @@ impl EngineCore {
             .iter()
             .map(|t| t.literal_kind())
             .collect();
+        // Issue #4532: JOIN の WHERE には `= NULL` の葉が無いため、NULL は固定文言で拒否する。
+        if decoded.iter().any(Option::is_none)
+            && crate::sql::params::derived_join_param_layout(&prepared.tokens).is_some()
+        {
+            return Err(
+                crate::sql::allowlist::SqlSurfaceError::feature_not_supported(
+                    "a NULL parameter is not supported in a JOIN with derived tables",
+                ),
+            );
+        }
         let substituted = crate::sql::params::substitute_values_typed_split(
             &prepared.tokens,
             &decoded,
@@ -14885,7 +14939,7 @@ impl EngineCore {
                     cte,
                     self.result_limits,
                     schemas,
-                    self.cte_join_budget().capped_at(max_result_bytes),
+                    &mut self.cte_join_budget().capped_at(max_result_bytes),
                 )?,
             };
             return Ok(crate::sql::SqlOutcome::Query(result));
@@ -18461,7 +18515,7 @@ impl EngineCore {
                         cte,
                         limits,
                         schemas,
-                        self.cte_join_budget(),
+                        &mut self.cte_join_budget(),
                     )?,
                 };
                 Ok(crate::sql::SqlOutcome::Query(result))
@@ -18689,7 +18743,7 @@ impl EngineCore {
         cte: &crate::sql::allowlist::JoinCteInputs,
         limits: crate::result_limits::ResultLimits,
         mut schemas: std::collections::HashMap<String, crate::catalog::TableSchema>,
-        mut budget: crate::sql::join::JoinBudget,
+        budget: &mut crate::sql::join::JoinBudget,
     ) -> Result<crate::sql::exec::QueryResult, crate::sql::allowlist::SqlSurfaceError> {
         let (inputs, cte_ids) = self.evaluate_join_cte_inputs(
             ctx,
@@ -18699,7 +18753,7 @@ impl EngineCore {
             cte,
             limits,
             &mut schemas,
-            &mut budget,
+            budget,
         )?;
         crate::sql::join::execute_with_cte_inputs(
             read_txn,
@@ -18939,6 +18993,30 @@ impl EngineCore {
                 budget.charge_result(&result)?;
                 result
             }
+            // 出力行は JOIN の実行器が `budget` へ計上済みのため、結果を重ねて計上しない。
+            CteSlotSource::Join(join) => {
+                let schemas =
+                    table_schemas_in(read_txn, &crate::sql::join::collect_join_tables(join))?;
+                match join.cte_inputs.as_deref() {
+                    Some(inner) => self.execute_cte_join(
+                        ctx, session, read_txn, join, inner, limits, schemas, budget,
+                    )?,
+                    None => crate::sql::join::execute_with_cte_inputs(
+                        read_txn,
+                        ctx,
+                        &schemas,
+                        join,
+                        session.udfs(),
+                        self.group_by_limits,
+                        self.join_limits,
+                        limits,
+                        &crate::sql::join::CteIdColumns::new(),
+                        Vec::new(),
+                        budget,
+                        self.correlated_limits,
+                    )?,
+                }
+            }
             CteSlotSource::Expanded(body) => {
                 self.evaluate_expanded_slot(ctx, session, read_txn, body, limits, budget)?
             }
@@ -19153,6 +19231,20 @@ impl EngineCore {
                 .describe_parsed_in_session_src(
                     session,
                     &ParsedSql::Statement(Statement::Scan((**scan).clone())),
+                    skip_vector_literal_validation,
+                    &[],
+                    limits,
+                    snap,
+                    None,
+                    writer,
+                )?
+                .ok_or_else(|| SqlSurfaceError::Internal {
+                    detail: "internal error".to_string(),
+                })?,
+            CteSlotSource::Join(join) => self
+                .describe_parsed_in_session_src(
+                    session,
+                    &ParsedSql::Statement(Statement::Join((**join).clone())),
                     skip_vector_literal_validation,
                     &[],
                     limits,
@@ -21674,6 +21766,9 @@ impl EngineCore {
             }
             CteSlotSource::Series(_) => {
                 return Err(crate::sql::allowlist::series_explain_unsupported())
+            }
+            CteSlotSource::Join(_) => {
+                return Err(crate::sql::allowlist::join_body_explain_unsupported())
             }
             CteSlotSource::Expanded(_) => {
                 return Err(crate::sql::allowlist::expanded_explain_unsupported())

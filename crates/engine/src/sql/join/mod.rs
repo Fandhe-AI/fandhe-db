@@ -166,7 +166,8 @@ impl JoinBudget {
         }
     }
 
-    /// 再評価回数の上限を差し替える（起動時設定 `--max-correlated-reevaluations`。ハード上限以下）。
+    /// 再評価回数の上限を差し替える（テスト専用）。
+    #[cfg(test)]
     pub(crate) fn with_max_reevaluations(mut self, max: usize) -> Self {
         self.max_reevaluations = max;
         self
@@ -496,11 +497,12 @@ pub(crate) fn execute_with_cte_inputs(
     result_limits: crate::result_limits::ResultLimits,
     cte_ids: &CteIdColumns,
     inputs: Vec<Option<QueryResult>>,
-    budget: JoinBudget,
+    budget: &mut JoinBudget,
     correlated_limits: crate::correlated_limits::CorrelatedLimits,
 ) -> Result<QueryResult, SqlSurfaceError> {
-    // LATERAL の再評価回数の上限は相関サブクエリと同じ設定（`--max-correlated-reevaluations`。Issue #3322・L8）。
-    let budget = budget.with_max_reevaluations(correlated_limits.max_reevaluations());
+    // LATERAL の再評価回数の上限は相関サブクエリと同じ設定（`--max-correlated-reevaluations`。ハード上限以下。
+    // Issue #3322・L8）。
+    budget.max_reevaluations = correlated_limits.max_reevaluations();
     execute_with_inputs(
         read_txn,
         ctx,
@@ -533,7 +535,7 @@ pub(crate) fn execute_with_limits(
         limits,
         &CteIdColumns::new(),
         Vec::new(),
-        JoinBudget::new(limits.budget_cap),
+        &mut JoinBudget::new(limits.budget_cap),
     )
 }
 
@@ -550,7 +552,7 @@ fn execute_with_inputs(
     limits: &JoinLimits,
     cte_ids: &CteIdColumns,
     mut inputs: Vec<Option<QueryResult>>,
-    mut budget: JoinBudget,
+    budget: &mut JoinBudget,
 ) -> Result<QueryResult, SqlSurfaceError> {
     let prepared = prepare_join(schemas, cte_ids, validated, udfs, limits)?;
     let plan = &prepared.plan;
@@ -656,7 +658,7 @@ fn execute_with_inputs(
                 charged_before_apply = true;
                 apply_cte_side_scan(
                     body,
-                    &mut budget,
+                    budget,
                     plan.scans.get(i).ok_or_else(|| SqlSurfaceError::Internal {
                         detail: "JOIN side scan missing".to_string(),
                     })?,
@@ -803,7 +805,7 @@ impl PreparedJoin<'_> {
             let columns = self.bound.get(side).map_or(0, |b| b.projection.len());
             budget.charge(result_bytes(columns, rows))?;
         }
-        run_join_with_sides(self, sides, limits, budget, provenance_side)
+        run_join_with_sides(self, sides, limits, &mut budget, provenance_side)
     }
 }
 
@@ -862,12 +864,12 @@ fn run_join_with_sides(
     prepared: &PreparedJoin<'_>,
     sides: &[Vec<ResultRow>],
     limits: &JoinLimits,
-    mut budget: JoinBudget,
+    budget: &mut JoinBudget,
     provenance_side: Option<usize>,
 ) -> Result<(QueryResult, Vec<usize>), SqlSurfaceError> {
     let plan = &prepared.plan;
     let final_stop = final_stop_of(prepared, limits);
-    let (tuples, order) = exec::run_joins(sides, &plan.steps, &mut budget, limits, final_stop)?;
+    let (tuples, order) = exec::run_joins(sides, &plan.steps, budget, limits, final_stop)?;
     finish_join(
         prepared,
         sides,
@@ -886,18 +888,12 @@ fn run_join_lateral(
     mut sides: Vec<Vec<ResultRow>>,
     lateral: &[Option<lateral::LateralRuntime>],
     limits: &JoinLimits,
-    mut budget: JoinBudget,
+    budget: &mut JoinBudget,
 ) -> Result<QueryResult, SqlSurfaceError> {
     let plan = &prepared.plan;
     let final_stop = final_stop_of(prepared, limits);
-    let (tuples, order) = exec::run_joins_lateral(
-        &mut sides,
-        lateral,
-        &plan.steps,
-        &mut budget,
-        limits,
-        final_stop,
-    )?;
+    let (tuples, order) =
+        exec::run_joins_lateral(&mut sides, lateral, &plan.steps, budget, limits, final_stop)?;
     finish_join(prepared, &sides, tuples, order, limits, budget, None).map(|(result, _)| result)
 }
 
@@ -930,12 +926,12 @@ fn finish_join(
     tuples: exec::Tuples,
     order: Vec<u32>,
     limits: &JoinLimits,
-    mut budget: JoinBudget,
+    budget: &mut JoinBudget,
     provenance_side: Option<usize>,
 ) -> Result<(QueryResult, Vec<usize>), SqlSurfaceError> {
     let plan = &prepared.plan;
     let (limit, offset) = (prepared.limit, prepared.offset);
-    let order = residual::filter_tuples(order, &tuples, &plan.residual, sides, &mut budget)?;
+    let order = residual::filter_tuples(order, &tuples, &plan.residual, sides, budget)?;
 
     match &plan.shape {
         Shape::Aggregate(agg) => {
@@ -946,7 +942,7 @@ fn finish_join(
                 &order,
                 (limit, offset),
                 limits.max_groups,
-                &mut budget,
+                budget,
             )?;
             // Issue #1796・SQL-34: `LIMIT` 省略・`LIMIT ALL` は OFFSET 適用後の件数が結果行数上限を
             // 超えたら `54000`（黙って切り詰めない）。
@@ -981,7 +977,7 @@ fn finish_join(
                 key_inputs,
                 *distinct_prefix,
                 sides,
-                &mut budget,
+                budget,
             )?;
             if distinct_prefix.is_some()
                 && limit.is_none()
@@ -1767,11 +1763,12 @@ mod tests {
                 op: crate::sql::udf_call::BinOp::Lt,
                 rhs: column.clone(),
             },
-            // DML 専用の数値リテラル比較（Issue #3295）も strict。
+            // 数値リテラル比較（Issue #3295・#4532）も strict。
             JoinWherePredicate::NumericCompare {
                 column: column.clone(),
                 op: crate::sql::udf_call::BinOp::Gt,
                 value: "1".to_string(),
+                integer_only: false,
             },
         ];
         for pred in &preds {

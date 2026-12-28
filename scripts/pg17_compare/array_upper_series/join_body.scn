@@ -1,0 +1,22 @@
+# Issue #4532: JOIN を本文に持つ派生表と、JOIN の WHERE の整数列の等値。
+Q CREATE TABLE jb4532 (id integer primary key, n integer, s text)
+Q INSERT INTO jb4532 (id, n, s) VALUES (1, 10, 'a'), (2, -20, 'b'), (3, NULL, 'c')
+Q SELECT * FROM jb4532 AS a LEFT JOIN (SELECT b.id AS bid FROM jb4532 AS b JOIN jb4532 AS c USING (id)) AS d ON true ORDER BY a.id, d.bid
+Q SELECT a.id, d.bid, d.bn FROM jb4532 AS a LEFT JOIN (SELECT b.id AS bid, b.n AS bn FROM jb4532 AS b JOIN jb4532 AS c USING (id) WHERE c.n = 10) AS d ON a.id = d.bid ORDER BY a.id
+Q SELECT a.id, d.bid FROM jb4532 AS a JOIN (SELECT b.id AS bid FROM jb4532 AS b JOIN jb4532 AS c USING (id) WHERE c.n = -20) AS d ON a.id = d.bid
+Q SELECT a.id FROM jb4532 AS a JOIN jb4532 AS b USING (id) WHERE a.n = 10
+Q SELECT a.id FROM jb4532 AS a JOIN jb4532 AS b USING (id) WHERE a.n = 10 AND b.s = 'a'
+Q SELECT a.id FROM jb4532 AS a LEFT JOIN jb4532 AS b ON a.id = b.id WHERE b.n = 99
+# Issue #4532: 再帰項の JOIN の作業表の整数列の等値。
+Q CREATE TABLE seed4532 (id integer primary key, n integer, t text)
+Q CREATE TABLE link4532 (id integer primary key, prev integer)
+Q INSERT INTO seed4532 (id, n, t) VALUES (1, 1, 'q'), (2, 2, 'r')
+Q INSERT INTO link4532 (id, prev) VALUES (10, 1), (20, 2)
+Q WITH RECURSIVE w(i, v) AS (SELECT id, n FROM seed4532 UNION ALL SELECT link4532.id, w.v FROM w JOIN link4532 ON w.i = link4532.prev WHERE w.v = 1) SELECT i, v FROM w ORDER BY i
+Q WITH RECURSIVE w(i, v) AS (SELECT id, t FROM seed4532 UNION ALL SELECT link4532.id, w.v FROM w JOIN link4532 ON w.i = link4532.prev WHERE w.v = 1) SELECT i, v FROM w ORDER BY i
+# Issue #4532: JOIN の WHERE の整数でない数値の列・真偽値の列と整数リテラルの等値。
+Q CREATE TABLE ty4532 (id integer primary key, f double precision, num numeric(10,2), flag boolean)
+Q INSERT INTO ty4532 (id, f, num, flag) VALUES (1, 1, 1, true)
+Q SELECT a.id FROM ty4532 AS a JOIN ty4532 AS b USING (id) WHERE a.f = 1
+Q SELECT a.id FROM ty4532 AS a JOIN ty4532 AS b USING (id) WHERE a.num = 1
+Q SELECT a.id FROM ty4532 AS a JOIN ty4532 AS b USING (id) WHERE a.flag = 1
