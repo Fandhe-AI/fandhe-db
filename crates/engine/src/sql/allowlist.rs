@@ -51959,6 +51959,9 @@ mod join_aggregate_key_tests {
         Ok(key.expect("ON key").target)
     }
 
+    // 集計を含む式のキーは未対応。
+    // tracked: #4586
+    // intentional: docs/design/select-distinct-on.md
     #[test]
     fn grouped_join_keys_accept_only_a_single_aggregate_call() {
         assert!(matches!(
