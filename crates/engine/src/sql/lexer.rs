@@ -589,6 +589,19 @@ pub(crate) fn requote_legacy_value_function_columns(tokens: &mut [Token]) {
     }
 }
 
+/// 保存済みの式・述語（索引式・生成列・部分索引の述語・ポリシー式・UDF 本体）にある未引用の
+/// `user` 等を引用付きトークンへ戻す（Issue #4609）。これらの本文は値としての識別情報を保存
+/// しないため、裸の語は以前に引用なしで保存した列・引数の参照である。値へ化けると定義が壊れる。
+pub(crate) fn requote_legacy_identity_columns(tokens: &mut [Token]) {
+    for slot in tokens.iter_mut() {
+        if let Token::Ident(w) = slot {
+            if is_session_identity_keyword(w) {
+                *slot = Token::QuotedNull(std::mem::take(w));
+            }
+        }
+    }
+}
+
 /// 永続化ビュー本文を再解析用にトークン化する（Issue #1526・PR #2297 指摘）。
 /// 旧版は WHERE 述語葉位置の列参照 `"true"`／`"false"` を引用なしで保存した（単純形・
 /// 評価後射影形の双方）。マーカーなしの本文はこの旧形式として扱い、述語葉位置の未引用
@@ -3598,5 +3611,33 @@ mod bit_distance_op_tests {
         assert_eq!(strip_one_trailing_semicolon(&none).len(), none.len());
         assert!(strip_one_trailing_semicolon(&[]).is_empty());
         assert!(strip_one_trailing_semicolon(&[Token::Punct(';')]).is_empty());
+    }
+}
+
+/// 引用なしで保存された旧形式の本文の `user` 列は、再読込で列参照のまま（Issue #4609）。
+#[cfg(test)]
+mod legacy_identity_column_tests {
+    use crate::sql::allowlist::{
+        parse_check_predicate_text, parse_generated_expression_text, parse_index_expression_text,
+        parse_index_predicate_text, WherePredicate,
+    };
+    use crate::sql::udf_call::Expr;
+
+    #[test]
+    fn stored_bare_words_stay_column_references() {
+        for parse in [parse_check_predicate_text, parse_index_predicate_text] {
+            let preds = parse("user = 'a'").expect("predicate");
+            assert!(
+                matches!(preds.as_slice(), [WherePredicate::Equality { column, .. }] if column == "user"),
+                "{preds:?}"
+            );
+        }
+        for parse in [parse_index_expression_text, parse_generated_expression_text] {
+            let expr = parse("lower(current_user)").expect("expression");
+            let Expr::Call { args, .. } = expr else {
+                panic!("expected a call");
+            };
+            assert!(matches!(args.as_slice(), [Expr::Ident(n)] if n == "current_user"));
+        }
     }
 }

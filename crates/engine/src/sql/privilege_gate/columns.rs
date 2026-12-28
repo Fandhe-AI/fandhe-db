@@ -181,6 +181,15 @@ fn ident_names(tok: &Token) -> Vec<&str> {
     }
 }
 
+/// 書き込み先の列名として置かれるトークン（引用付きのセッション値の語は `QuotedNull`）。
+fn is_write_target_name(tok: &Token) -> bool {
+    match tok {
+        Token::Ident(_) => true,
+        Token::QuotedNull(s) => crate::sql::lexer::is_session_identity_keyword(s),
+        _ => false,
+    }
+}
+
 fn is_ident(tok: Option<&Token>, word: &str) -> bool {
     matches!(tok, Some(Token::Ident(s)) if s.eq_ignore_ascii_case(word))
 }
@@ -252,7 +261,7 @@ fn write_target_exclusions(tokens: &[Token]) -> Vec<usize> {
             while let Some(t) = tokens.get(i) {
                 match t {
                     Token::Punct(')') => break,
-                    Token::Ident(_) => out.push(i),
+                    t if is_write_target_name(t) => out.push(i),
                     _ => {}
                 }
                 i += 1;
@@ -283,10 +292,10 @@ fn write_target_exclusions(tokens: &[Token]) -> Vec<usize> {
                     Token::Punct('(') => depth += 1,
                     Token::Punct(')') => depth = depth.saturating_sub(1),
                     Token::Punct(',') if depth == 0 => expect_lhs = true,
-                    Token::Ident(_)
-                        if depth == 0
-                            && expect_lhs
-                            && matches!(tokens.get(i + 1), Some(Token::Punct('='))) =>
+                    t if is_write_target_name(t)
+                        && depth == 0
+                        && expect_lhs
+                        && matches!(tokens.get(i + 1), Some(Token::Punct('='))) =>
                     {
                         out.push(i);
                         expect_lhs = false;
