@@ -376,7 +376,9 @@ PostgreSQL 17.11（`scripts/pg17_compare/srf_call_forms/`）との差は次の�
 - `UNION` で始まる定数の枝は `42703`（`current_setting(foo)` は集合演算の拒否 `0A000`）。CTE の本体は `42601`。
 - 定義・書き込みの文脈の `current_setting("null")` は `0A000` で、定数の引数の応答（索引式の `42P17` など）とは
   異なる。`set_config` の引数の `"null"` はそれらの文脈でも `42601`。どれも拒否。
-- ルーチン本体・`DO` は、実行した時点で拒否する（`CREATE FUNCTION` は通る）。
+- ルーチン本体・`DO` の `current_setting("null")` は、実行した時点で `42703`（`CREATE FUNCTION` は通る）。
+- ルーチン本体の `set_config` の引数の `"null"` は、`CREATE FUNCTION`（`LANGUAGE sql` の `AS`・`RETURN`、
+  plpgsql）の時点で `42601`。`DO` も `42601`。
 
 #### P5・P8 の実装（#4529）
 
