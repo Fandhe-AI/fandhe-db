@@ -922,6 +922,40 @@ fn collated_tables_reject_sorting_and_window_forms() {
     ] {
         assert_eq!(code(&core, "alice", sql), "0A000", "{sql}");
     }
+    // 単独の派生表は、外側が順序・比較に依存しなければ読める。
+    assert_eq!(
+        rows(
+            &core,
+            "alice",
+            "SELECT * FROM (SELECT id, unnest(arr) AS v FROM c) t"
+        ),
+        vec![vec![i(1), i(1)]]
+    );
+    let outer = "this collation is not supported in this expression";
+    let join_input = "a CTE reading a collated column cannot be a JOIN input";
+    for (sql, message) in [
+        (
+            "SELECT * FROM (SELECT id, unnest(arr) AS v FROM c) t ORDER BY v",
+            outer,
+        ),
+        (
+            "SELECT * FROM (SELECT id, unnest(arr) AS v FROM c) t WHERE t.v > 0",
+            outer,
+        ),
+        (
+            "SELECT g.gid FROM g JOIN (SELECT id, unnest(arr) AS v FROM c) t ON g.id = t.id",
+            join_input,
+        ),
+        (
+            "SELECT g.gid FROM g JOIN (SELECT c.id, unnest(c.arr) AS v FROM g h JOIN c \
+             ON h.id = c.id) t ON g.id = t.id",
+            join_input,
+        ),
+    ] {
+        let err = run(&core, "alice", sql).expect_err(sql);
+        assert_eq!(err.wire_code(), "0A000", "{sql}");
+        assert!(err.to_string().ends_with(message), "{sql}: {err}");
+    }
 }
 
 // ---- 拡張クエリの `Describe(Statement)` と `$n` ---------------------------
@@ -1681,6 +1715,63 @@ fn derived_call_forms_stay_rejected_in_unsupported_positions() {
     assert_eq!(code(&core, "alice", "SELECT * FROM copy_s"), "42P01");
     assert_eq!(code(&core, "alice", "SELECT * FROM v"), "42P01");
     assert_eq!(rows(&core, "alice", "SELECT gid FROM g").len(), 4);
+}
+
+// 派生表の呼び出し形を置けない位置の SQLSTATE（PostgreSQL は受理する）。
+// tracked: #4533
+#[test]
+fn derived_call_forms_report_fixed_codes_in_unsupported_positions() {
+    let (core, _g) = open();
+    let srf = "(SELECT id, unnest(arr) AS v, tags FROM s) t";
+    let window = "(SELECT s.id, s.tags, row_number() OVER (ORDER BY g.gid) AS n \
+                  FROM s JOIN g ON s.id = g.id) t";
+    let mut cases = vec![
+        (
+            "SELECT * FROM (SELECT unnest(arr) FROM (SELECT arr FROM s) a) b".to_string(),
+            "42601",
+        ),
+        (
+            "SELECT * FROM (SELECT a.id, row_number() OVER (ORDER BY g.gid) \
+             FROM (SELECT id FROM s) a JOIN g ON a.id = g.id) b"
+                .to_string(),
+            "42601",
+        ),
+        (
+            "SELECT g.gid FROM g, LATERAL (SELECT unnest(arr) AS v FROM s \
+             WHERE s.id = g.id) t"
+                .to_string(),
+            "42601",
+        ),
+        (
+            "SELECT g.gid FROM g, LATERAL (SELECT s.id, row_number() OVER (ORDER BY g2.gid) \
+             FROM s JOIN g g2 ON s.id = g2.id) t"
+                .to_string(),
+            "42601",
+        ),
+    ];
+    for derived in [srf, window] {
+        cases.extend([
+            (
+                format!("SELECT id FROM {derived} UNION SELECT id FROM g"),
+                "42601",
+            ),
+            (
+                format!("SELECT gid FROM g WHERE EXISTS (SELECT id FROM {derived})"),
+                "42601",
+            ),
+            (
+                format!("SELECT k.a FROM {derived}, unnest(t.tags) AS k(a)"),
+                "0A000",
+            ),
+            (
+                format!("SELECT * FROM (SELECT * FROM {derived}) b"),
+                "0A000",
+            ),
+        ]);
+    }
+    for (sql, expected) in cases {
+        assert_eq!(code(&core, "alice", &sql), expected, "{sql}");
+    }
 }
 
 #[test]
