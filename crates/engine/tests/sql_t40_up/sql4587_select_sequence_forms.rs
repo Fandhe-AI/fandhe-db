@@ -1105,7 +1105,6 @@ fn new_positions_stay_rejected_through_other_entry_points() {
             format!("DECLARE c CURSOR WITH HOLD FOR {body}"),
             format!("CREATE VIEW v AS {body}"),
             format!("CREATE TABLE c AS {body}"),
-            format!("INSERT INTO t (a) {body}"),
             format!("SELECT ({body}) FROM t"),
         ] {
             assert!(auto(&core, &mut s, &sql).is_err(), "{sql}");

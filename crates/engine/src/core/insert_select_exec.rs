@@ -17,8 +17,12 @@
 //! スナップショット: autocommit は確定済みスナップショットで評価し、挿入は `WriteTarget::Autocommit`
 //! （DEFERRED の FK 検査を含む）で行う。明示トランザクションは共有 write txn を読み取り源にも書き込み先にも
 //! 使う（未 commit の変更が見え、ROLLBACK で破棄される）。設計: `docs/design/insert-select.md`。
+//!
+//! 内側に採番（`nextval`／`currval`）を持つ形は [`EngineCore::execute_numbering_insert_select`] が扱う
+//! （autocommit も暗黙 Tx に載る）。
 //! 呼び出し元: `core.rs` の autocommit 腕・明示トランザクション腕の `ParsedSql::InsertSelect`。
 
+use super::routine_call::NumberingGuard;
 use super::write_input_cap::WriteInputCap;
 use super::EngineCore;
 use crate::catalog::TableSchema;
@@ -29,6 +33,7 @@ use crate::sql::allowlist::{OnConflictClause, Projection, SqlSurfaceError, State
 use crate::sql::exec::{InsertOutcome, QueryResult, ReturningOutcome};
 use crate::sql::insert_select::{resolve_target_columns, rows_to_bound_inserts, ConversionPlan};
 use crate::sql::mode::SessionState;
+use crate::sql::transaction::SessionTransaction;
 use crate::sql::SqlOutcome;
 use crate::tenant::WriteTarget;
 
@@ -101,6 +106,12 @@ impl StatementClockScopes {
     }
 }
 
+fn internal_error() -> SqlSurfaceError {
+    SqlSurfaceError::Internal {
+        detail: "internal error".to_string(),
+    }
+}
+
 /// 書き込み段へ渡す文の属性。
 struct InsertSelectWrite<'a> {
     table_name: &'a str,
@@ -136,7 +147,191 @@ pub(super) struct InsertSelectRequest<'a> {
     pub limit_injected: bool,
 }
 
+/// 内側 SELECT が投影（`FROM` なしは式）で `nextval`／`currval` を呼ぶか。振り分け・許可リスト・実行の腕が
+/// この述語を共有する。利用者ルーチンとの混在は偽（通常の経路が `0A000` にする）。
+pub(super) fn insert_select_calls_sequence(
+    session: &SessionState,
+    stmt: &crate::sql::allowlist::ValidatedInsertSelect,
+) -> bool {
+    match &*stmt.query {
+        Statement::Scan(v) => crate::sql::sequence_scan::scan_calls_sequence(v, session.udfs()),
+        Statement::ConstSelect(v) => {
+            crate::sql::const_select::calls_sequence_only(v, session.udfs())
+        }
+        _ => false,
+    }
+}
+
 impl EngineCore {
+    /// 内側に採番を持つ `INSERT ... SELECT`（[`insert_select_calls_sequence`] が真）を、開いている Tx の上で
+    /// 実行する。
+    /// - 順序: 束縛と台帳の事前照合 → 決定的な拒否 → 内側の評価と採番 → 書き込み。採番した値は戻らない。
+    /// - テナント境界: 内側は `ctx` の RLS で読み、トリガは自テナントの定義だけを見る。
+    /// - エラー: 書き込み段が同じ SEQUENCE を使う形・`BEFORE` トリガのある表・省略列が SEQUENCE の
+    ///   `DEFAULT`／IDENTITY の形は `0A000`、行数の上限は `54000`（どれも採番の前）。
+    pub(super) fn execute_numbering_insert_select<'e>(
+        &'e self,
+        ctx: &PolicyContext,
+        session: &mut SessionState,
+        txn: &mut SessionTransaction<'e>,
+        stmt: &crate::sql::allowlist::ValidatedInsertSelect,
+    ) -> Result<SqlOutcome, SqlSurfaceError> {
+        // 暗黙 `LIMIT` の付く内側は単一表走査と定数 SELECT では起きない（付いていれば拒否する）。
+        if stmt.implicit_limit.is_some() {
+            return Err(crate::sql::sequence_scan::unsupported());
+        }
+        let bind_from_writer = txn.has_ddl();
+        txn.ensure_writer(ctx)?;
+        let WriteInputCap { cap, .. } = self.write_input_cap()?;
+        let clocks = StatementClockScopes::enter()?;
+        let (prepared, forbidden_sequence, columns) = {
+            let write_txn = txn.write_txn().ok_or_else(internal_error)?;
+            let writer = bind_from_writer.then_some(write_txn);
+            let (bound, _) = self.bind_insert_select(
+                session,
+                stmt,
+                &crate::sql::parser::LiteralSkip::NONE,
+                &self.result_limits,
+                writer,
+                None,
+            )?;
+            let mode = InsertSelectTxn::InTxn(write_txn);
+            let prepared = self.prepare_insert_select(
+                &mode,
+                ctx,
+                session,
+                &InsertSelectRequest {
+                    table_name: &stmt.table_name,
+                    columns: Some(&bound.columns),
+                    select: (*stmt.query).clone(),
+                    operation_id: stmt.operation_id.clone(),
+                    statement_hash: stmt.statement_hash,
+                    returning: stmt.returning.as_ref(),
+                    on_conflict: stmt.on_conflict.as_ref(),
+                    limit_injected: false,
+                },
+            )?;
+            let source =
+                self.describe_insert_select_source(session, stmt, &self.result_limits, writer)?;
+            let forbidden =
+                self.check_numbering_insert_target(ctx, write_txn, &stmt.table_name, &prepared)?;
+            // 値に依らない変換・列指定の拒否は、書き込み段と同じ関数を空の行で通して採番の前に返す。
+            let plan = ConversionPlan::build(&prepared.schema, &prepared.targets, &source)?;
+            rows_to_bound_inserts(
+                &stmt.table_name,
+                &prepared.schema,
+                &prepared.targets,
+                Vec::new(),
+                stmt.operation_id.as_ref(),
+                clocks.clock,
+                &plan,
+            )?;
+            (prepared, forbidden, bound.columns.len())
+        };
+        let check_rows = |rows: usize| {
+            self.check_insert_row_count_limit(rows)?;
+            self.validate_row_count_chunk_limit(rows)
+        };
+        let guard = NumberingGuard {
+            forbidden_sequence,
+            check_rows: &check_rows,
+        };
+        let outcome = match &*stmt.query {
+            Statement::Scan(v) => {
+                self.execute_scan_with_sequences_guarded(ctx, session, txn, v, None, Some(&guard))?
+            }
+            Statement::ConstSelect(v) => {
+                self.execute_const_select_guarded(ctx, session, txn, v, Some(&guard))?
+            }
+            _ => return Err(internal_error()),
+        };
+        let SqlOutcome::Query(QueryResult {
+            columns: result_columns,
+            rows,
+        }) = outcome
+        else {
+            return Err(internal_error());
+        };
+        if result_columns.len() != columns {
+            return Err(internal_error());
+        }
+        let write_txn = txn.write_txn().ok_or_else(internal_error)?;
+        self.write_insert_select_rows(
+            &InsertSelectTxn::InTxn(write_txn),
+            ctx,
+            &InsertSelectWrite {
+                table_name: &stmt.table_name,
+                operation_id: stmt.operation_id.as_ref(),
+                statement_hash: stmt.statement_hash,
+                clock: clocks.clock,
+                cap,
+            },
+            prepared,
+            result_columns,
+            rows,
+        )
+    }
+
+    /// 書き込み段が内側の採番と値の順を崩す形を、採番の前に拒否する。戻り値は内側が呼んではならない
+    /// SEQUENCE（`id` を省略した移行済み表の所有 SEQUENCE）の内部 ID。
+    fn check_numbering_insert_target(
+        &self,
+        ctx: &PolicyContext,
+        write_txn: &redb::WriteTransaction,
+        table_name: &str,
+        prepared: &PreparedInsertSelect,
+    ) -> Result<Option<u64>, SqlSurfaceError> {
+        use crate::catalog::trigger::{TriggerEvents, TriggerTiming};
+        use crate::sql::insert_select::TargetColumn;
+        // 省略列の SEQUENCE の `DEFAULT`・IDENTITY は書き込み段が受けない（0 行でも同じ扱いにする）。
+        let omitted_sequence_default =
+            prepared
+                .schema
+                .columns
+                .iter()
+                .enumerate()
+                .any(|(idx, column)| {
+                    column.generated.is_none()
+                        && !prepared.targets.contains(&TargetColumn::Column(idx))
+                        && column
+                            .default_expr
+                            .as_ref()
+                            .is_some_and(|d| d.sequence_name().is_some())
+                });
+        if omitted_sequence_default {
+            return Err(crate::sql::parser::reject_sequence_call_literal());
+        }
+        // `BEFORE` トリガは本体が行ごとに採番しうる。読み取りの失敗は拒否する。
+        let updates = matches!(
+            prepared.upsert_plan,
+            Some((_, crate::sql::parser::BoundConflictAction::DoUpdate { .. }))
+        );
+        let triggers = crate::catalog::trigger::list_triggers_in_source(
+            write_txn,
+            ctx.tenant_id(),
+            table_name,
+        )
+        .map_err(|_| internal_error())?;
+        if triggers.iter().any(|t| {
+            t.timing == TriggerTiming::Before
+                && (t.events.contains(TriggerEvents::INSERT)
+                    || (updates && t.events.contains(TriggerEvents::UPDATE)))
+        }) {
+            return Err(SqlSurfaceError::feature_not_supported(
+                "INSERT ... SELECT that calls nextval or currval is not supported on a table with BEFORE triggers",
+            ));
+        }
+        let fills_id = prepared.schema.has_pseudo_id()
+            && prepared.schema.is_migrated_id()
+            && !prepared.targets.contains(&TargetColumn::Id);
+        if !fills_id {
+            return Ok(None);
+        }
+        let owned = crate::catalog::sequence::migrated_id_sequence_in_txn(write_txn, table_name)
+            .map_err(|_| internal_error())?;
+        Ok(owned.map(|(_, def)| def.id))
+    }
+
     /// `ParsedSql::InsertSelect` の実行腕から呼ぶ入口（SQL-51・Issue #1732・#1733）。束縛（列数・型の
     /// 静的照合。内側 SELECT の結果列メタは Describe で導出）を挿入より前に通し、検証済みの文を
     /// [`InsertSelectRequest`] へ詰めて [`Self::execute_insert_select`] へ渡す。`ON CONFLICT` 句は
@@ -193,6 +388,17 @@ impl EngineCore {
         session: &mut SessionState,
         req: InsertSelectRequest<'_>,
     ) -> Result<SqlOutcome, SqlSurfaceError> {
+        // 内側の採番は [`Self::execute_numbering_insert_select`] だけが扱う（この経路に届けば拒否する）。
+        let numbering = match &req.select {
+            Statement::Scan(v) => crate::sql::sequence_scan::scan_calls_sequence(v, session.udfs()),
+            Statement::ConstSelect(v) => {
+                crate::sql::const_select::calls_sequence_only(v, session.udfs())
+            }
+            _ => false,
+        };
+        if numbering {
+            return Err(crate::sql::sequence_scan::unsupported());
+        }
         let PreparedInsertSelect {
             schema,
             returning,
