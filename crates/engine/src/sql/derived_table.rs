@@ -772,14 +772,18 @@ fn resolve_level(
     for r in raw {
         // 入れ子の派生表は本文の解析より前に切り出す（深さ超過 `54000` が本文の構文 `42601` に先行）。
         let mut has_nested = false;
+        // JOIN を本文に持つ派生表は、入れ子の派生表の別名を本文に残す。
+        let join_body = r.lateral.is_none()
+            && r.func.is_none()
+            && crate::sql::allowlist::body_starts_join(&r.body);
         let body_tokens = match if r.func.is_some() {
             None
         } else {
-            extract_at(&r.body, st, depth_level.saturating_add(1), false)?
+            extract_at(&r.body, st, depth_level.saturating_add(1), join_body)?
         } {
             Some((inner, replaced)) => {
                 has_nested = true;
-                resolve_level(
+                let nested = resolve_level(
                     inner,
                     ctes,
                     acc,
@@ -792,6 +796,9 @@ fn resolve_level(
                     lookup,
                     limits,
                 )?;
+                if join_body && nested.iter().any(|t| t.alias.is_none()) {
+                    return Err(alias_required_in_join());
+                }
                 replaced
             }
             None => r.body.clone(),
@@ -960,8 +967,8 @@ fn resolve_level(
             }
         };
         let series = match r.lateral {
-            None => series_body(&body_tokens, limits)?,
-            Some(_) => None,
+            None if !join_body => series_body(&body_tokens, limits)?,
+            _ => None,
         };
         // 定義を開かない文脈（ビュー本文など）と LATERAL は対象にせず、従来の応答を保つ。
         let expanded = match (&series, r.lateral) {
@@ -972,9 +979,24 @@ fn resolve_level(
             }
             _ => None,
         };
+        // JOIN を本文に持つ形の判定は、集合返却関数・順位付け窓の判定より後に置く（先に置くと、
+        // それらを持つ JOIN の本文が列参照だけの形の拒否に狭まる）。
         let (body, tail) = match (series, expanded) {
             (Some(body), _) => (CteBody::Series(Box::new(body)), None),
             (None, Some(body)) => (body, None),
+            (None, None) if join_body => {
+                reject_schema_functions(&r.body)?;
+                let mut scope: Vec<CteDef> = ctes.to_vec();
+                scope.extend(acc.iter().cloned());
+                let body = crate::sql::allowlist::derived_join_body(
+                    &body_tokens,
+                    &scope,
+                    ctes.len(),
+                    lookup,
+                    limits,
+                )?;
+                (CteBody::Join(Box::new(body)), None)
+            }
             (None, None) => parse_cte_select_body(&body_tokens, limits)?,
         };
         let mut def = CteDef {
@@ -1104,17 +1126,7 @@ fn series_body(
     if !crate::sql::function_scan::is_series_name(&parts.name) {
         return Ok(None);
     }
-    // 呼び出しの形かを区別せず名前で拒否する（fail-closed。別名・列参照も対象。
-    // docs/design/system-catalog-tenant-boundary.md「P9 の実装（#4532）」）。
-    let uses_schema_fn = body.iter().any(|t| {
-        matches!(t, Token::Ident(n) if n.eq_ignore_ascii_case("current_schema")
-            || n.eq_ignore_ascii_case("current_schemas"))
-    });
-    if uses_schema_fn {
-        return Err(SqlSurfaceError::feature_not_supported(
-            "current_schema() is not supported in this context",
-        ));
-    }
+    reject_schema_functions(body)?;
     parts.outer_tokens = normalize_single_table_qualifiers(&parts.outer_tokens)?.into_owned();
     let mut statement = crate::sql::allowlist::validate_function_scan_query(parts, limits)?;
     // 派生表の系列は組み込み専用（同名の関数があるセッションは実行段の `plan` が拒否する）。
@@ -1124,6 +1136,21 @@ fn series_body(
         }
     }
     Ok(Some(statement))
+}
+
+/// 本文に `current_schema(s)` の名前があれば固定 `0A000`。呼び出しの形かを区別せず名前で拒否する
+/// （fail-closed。別名・列参照も対象。docs/design/system-catalog-tenant-boundary.md「P9 の実装（#4532）」）。
+fn reject_schema_functions(body: &[Token]) -> Result<(), SqlSurfaceError> {
+    let uses = body.iter().any(|t| {
+        matches!(t, Token::Ident(n) if n.eq_ignore_ascii_case("current_schema")
+            || n.eq_ignore_ascii_case("current_schemas"))
+    });
+    if uses {
+        return Err(SqlSurfaceError::feature_not_supported(
+            "current_schema() is not supported in this context",
+        ));
+    }
+    Ok(())
 }
 
 /// 本文が選択リストの集合返却関数か JOIN の順位付け窓関数を持つ形なら [`CteBody::Expanded`] を組む。

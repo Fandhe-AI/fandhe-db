@@ -1,0 +1,35 @@
+# Issue #4532: 派生表と実表を JOIN する文の外側の WHERE の $n。
+Q CREATE TABLE pa4532 (id integer primary key, n integer, s text)
+Q INSERT INTO pa4532 (id, n, s) VALUES (1, 10, 'a'), (2, -20, 'b')
+P p1 SELECT a.id, d.bid FROM pa4532 AS a LEFT JOIN (SELECT b.id AS bid FROM pa4532 AS b JOIN pa4532 AS c USING (id) WHERE c.n = 10) AS d ON a.id = d.bid WHERE s = $1
+D S p1
+B pp1 p1 a
+E pp1
+S
+P p2 SELECT a.id, d.bid FROM pa4532 AS a LEFT JOIN (SELECT b.id AS bid FROM pa4532 AS b JOIN pa4532 AS c USING (id)) AS d ON a.id = d.bid WHERE a.n = $1
+D S p2
+B pp2 p2 -20
+E pp2
+S
+B pp3 p2 ten
+S
+B pp4 p2 \N
+E pp4
+S
+# USING で統合した列を未修飾で参照する $n。公告する型・結果と、統合していない同名の列の曖昧さ。
+Q CREATE TABLE pm4532 (id integer primary key, n integer)
+Q CREATE TABLE pe4532 (id integer primary key, n integer)
+Q INSERT INTO pm4532 (id, n) VALUES (1, 10), (2, -20)
+Q INSERT INTO pe4532 (id, n) VALUES (1, 10)
+P m1 SELECT m.id FROM pm4532 AS m JOIN pe4532 AS e USING (n) JOIN (SELECT x.id AS did FROM pe4532 AS x JOIN pe4532 AS y USING (id)) AS d ON m.id = d.did WHERE n = $1
+D S m1
+B pm1 m1 10
+E pm1
+S
+P m2 SELECT m.id FROM pm4532 AS m LEFT JOIN pe4532 AS e USING (id) JOIN (SELECT x.id AS did FROM pe4532 AS x JOIN pe4532 AS y USING (id)) AS d ON m.id = d.did WHERE id = $1
+D S m2
+B pm2 m2 1
+E pm2
+S
+P m3 SELECT m.id FROM pm4532 AS m JOIN pe4532 AS e ON m.id = e.id JOIN (SELECT x.id AS did FROM pe4532 AS x JOIN pe4532 AS y USING (id)) AS d ON m.id = d.did WHERE n = $1
+S
