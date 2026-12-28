@@ -491,6 +491,12 @@ fn other_tenants_do_not_change_the_responses() {
         "SELECT current_schemas(false) FROM public.n FOR UPDATE",
         "UPDATE public.t SET body = current_schema() WHERE id = 1 RETURNING body",
         "DELETE FROM public.t WHERE body <> current_schema() RETURNING id",
+        "UPDATE public.n SET ns = 'j' FROM public.m b WHERE n.id = b.id AND b.ns <> current_schema() \
+         RETURNING n.id",
+        "DELETE FROM public.n USING public.m b WHERE n.id = b.id \
+         AND b.ns = ANY (current_schemas(true)) RETURNING n.id",
+        "MERGE INTO public.n USING public.m b ON n.id = b.id AND n.ns = current_schema() \
+         WHEN MATCHED THEN DELETE",
     ];
     let [alone, shared] = [false, true].map(|with_others| {
         let (core, g) = world(&format!("sql4530-dml-tenants-{with_others}"), with_others);
@@ -596,17 +602,10 @@ fn closed_read_shapes_stay_closed_inside_writes() {
 fn remaining_forms_stay_closed() {
     let (core, _g) = world("sql4530-dml-closed", false);
     let mut s = alice(&core);
-    const TRAILING: &str =
-        "42601|unsupported SQL syntax: unexpected trailing tokens after statement \
-                            (multiple statements are not supported)";
     for (sql, want) in [
         (
             "INSERT INTO n (id, ns) VALUES (9, current_schema())",
             "42601|unsupported SQL syntax: only built-in functions are allowed in a constant expression",
-        ),
-        (
-            "UPDATE n SET ns = 'z' FROM public.m b WHERE n.id = b.id AND n.ns = current_schema()",
-            TRAILING,
         ),
         // 分割実行は 2 関数を開かない（`SET` 側・`WHERE` 側・`DELETE`）。
         (
@@ -628,4 +627,239 @@ fn remaining_forms_stay_closed() {
         rows(&core, BY_ID),
         texts(&["public", "s0", "NULL", "other"])
     );
+}
+
+/// 結合 DML の WHERE を 1 件ずつ試し、書いた行の `id`（昇順）を返す。書き込みは `ROLLBACK` で戻す。
+fn hit_ids(core: &EngineCore, s: &mut SessionState, sql: &str) -> Vec<i64> {
+    let mut t = core.new_session_transaction();
+    tx_ok(core, s, &mut t, "BEGIN");
+    let r = tx_as(core, "alice", s, &mut t, sql);
+    let Ok(SqlOutcome::Returning(o)) = &r else {
+        panic!("{sql}: {}", verdict(&r))
+    };
+    let mut out: Vec<i64> = o
+        .result
+        .rows
+        .iter()
+        .map(|row| match row.cells.first() {
+            Some(cell) => format!("{cell:?}")
+                .chars()
+                .filter(char::is_ascii_digit)
+                .collect::<String>()
+                .parse()
+                .expect("id"),
+            None => panic!("{sql}: empty row"),
+        })
+        .collect();
+    tx_ok(core, s, &mut t, "ROLLBACK");
+    out.sort_unstable();
+    out
+}
+
+/// 結合 DML の WHERE の葉。NULL の行は、否定の形でも対象にならない。
+#[test]
+fn joined_dml_where_accepts_schema_functions() {
+    let (core, _g) = world("sql4530-dml-join-where", false);
+    let mut s = alice(&core);
+    let cases: &[(&str, &[i64])] = &[
+        ("n.ns = current_schema()", &[2]),
+        ("current_schema() = n.ns", &[2]),
+        ("n.ns <> current_schema()", &[1, 4]),
+        ("n.ns != current_schema()", &[1, 4]),
+        ("current_schema() <> n.ns", &[1, 4]),
+        ("NOT n.ns = current_schema()", &[1, 4]),
+        ("NOT current_schema() = n.ns", &[1, 4]),
+        ("NOT (n.ns <> current_schema())", &[2]),
+        ("n.ns < current_schema()", &[1, 4]),
+        ("current_schema() > n.ns", &[1, 4]),
+        ("NOT n.ns < current_schema()", &[2]),
+        ("n.ns >= current_schema()", &[2]),
+        ("n.ns = ANY (current_schemas(false))", &[1, 2]),
+        ("n.ns = SOME (current_schemas(false))", &[1, 2]),
+        ("n.ns = (current_schemas(false))[2]", &[1]),
+        ("(current_schemas(false))[1] = n.ns", &[2]),
+        ("(current_schemas(false))[1] <> n.ns", &[1, 4]),
+        ("NOT (current_schemas(false))[1] = n.ns", &[1, 4]),
+        ("b.ns = current_schema()", &[2]),
+        ("b.ns <> current_schema()", &[1, 4]),
+        ("(n.ns = current_schema() OR b.ns = 'x')", &[2, 4]),
+        ("NOT (n.ns = current_schema() OR b.ns = 'x')", &[1]),
+    ];
+    for (cond, want) in cases {
+        for sql in [
+            format!(
+                "UPDATE public.n SET ns = 'z' FROM public.m b WHERE n.id = b.id AND {cond} \
+                 RETURNING n.id"
+            ),
+            format!(
+                "DELETE FROM public.n USING public.m b WHERE n.id = b.id AND {cond} RETURNING n.id"
+            ),
+            // 元が複数 relation の形。
+            format!(
+                "UPDATE public.n SET ns = 'z' FROM public.m b, public.m c \
+                 WHERE n.id = b.id AND b.id = c.id AND {cond} RETURNING n.id"
+            ),
+            format!(
+                "UPDATE public.n SET ns = 'z' FROM public.m b, public.m c \
+                 WHERE n.id = c.id AND c.id = b.id AND {cond} RETURNING n.id"
+            ),
+        ] {
+            assert_eq!(hit_ids(&core, &mut s, &sql), *want, "{sql}");
+        }
+    }
+    // 値が NULL（該当 SCHEMA なし）なら、どの向きでも 0 行。
+    run(&core, &mut s, "SET search_path TO nosuch");
+    for cond in [
+        "n.ns = current_schema()",
+        "n.ns <> current_schema()",
+        "NOT n.ns = current_schema()",
+        "NOT n.ns < current_schema()",
+    ] {
+        let sql = format!(
+            "DELETE FROM public.n USING public.m b WHERE n.id = b.id AND {cond} RETURNING n.id"
+        );
+        assert!(hit_ids(&core, &mut s, &sql).is_empty(), "{sql}");
+    }
+}
+
+/// `ANY` の否定は `ALL` が要るので受理しない。`<>` は結合 DML の外へ広げない。何も書かない。
+// tracked: #4530
+#[test]
+fn joined_dml_negated_any_stays_closed() {
+    let (core, _g) = world("sql4530-dml-join-any", false);
+    let mut s = alice(&core);
+    let head = "DELETE FROM public.n USING public.m b WHERE n.id = b.id AND";
+    for sql in [
+        format!("{head} NOT (n.ns = ANY (current_schemas(false)))"),
+        format!("{head} n.ns <> ANY (current_schemas(false))"),
+        format!("{head} NOT (n.ns <> ANY (current_schemas(false)))"),
+        format!("{head} n.ns = ALL (current_schemas(false))"),
+        format!("{head} n.ns <> current_schema() AND current_schema() <> current_schema()"),
+        "MERGE INTO public.n USING public.m b ON n.id = b.id AND n.ns <> current_schema() \
+         WHEN MATCHED THEN DELETE"
+            .to_string(),
+        "MERGE INTO public.n USING public.m b ON n.id = b.id \
+         WHEN MATCHED AND current_schema() <> n.ns THEN DELETE"
+            .to_string(),
+        "SELECT n.id FROM public.n JOIN public.m b ON n.id = b.id WHERE n.ns <> current_schema()"
+            .to_string(),
+    ] {
+        let r = run(&core, &mut s, &sql);
+        assert!(r.starts_with("42601|"), "{sql}: {r}");
+    }
+    assert_eq!(
+        rows(&core, BY_ID),
+        texts(&["public", "s0", "NULL", "other"])
+    );
+}
+
+#[test]
+fn merge_conditions_accept_schema_functions() {
+    for (i, (sql, want)) in [
+        (
+            "MERGE INTO public.n USING public.m b ON n.id = b.id AND n.ns = current_schema() \
+             WHEN MATCHED THEN UPDATE SET ns = 'hit'",
+            ["public", "hit", "NULL", "other"],
+        ),
+        (
+            "MERGE INTO public.n USING public.m b ON n.id = b.id AND b.ns = ANY (current_schemas(false)) \
+             WHEN MATCHED THEN UPDATE SET ns = 'hit'",
+            ["hit", "hit", "NULL", "other"],
+        ),
+        (
+            "MERGE INTO public.n USING public.m b ON n.id = b.id \
+             WHEN MATCHED AND current_schema() = n.ns THEN UPDATE SET ns = 'hit'",
+            ["public", "hit", "NULL", "other"],
+        ),
+        (
+            "MERGE INTO public.n USING public.m b ON n.id = b.id \
+             WHEN MATCHED AND b.ns = (current_schemas(false))[2] THEN UPDATE SET ns = 'hit'",
+            ["hit", "s0", "NULL", "other"],
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (core, _g) = world(&format!("sql4530-dml-merge-{i}"), false);
+        let mut s = alice(&core);
+        ok(&core, &mut s, sql);
+        assert_eq!(rows(&core, BY_ID), texts(&want), "{sql}");
+    }
+    let (core, _g) = world("sql4530-dml-merge-insert", false);
+    let mut s = alice(&core);
+    auto(&core, "alice", "DELETE FROM n WHERE id > 1");
+    ok(
+        &core,
+        &mut s,
+        "MERGE INTO public.n USING public.m b ON n.id = b.id \
+         WHEN NOT MATCHED AND b.ns = current_schema() THEN INSERT (id, ns) VALUES (b.id, 'new')",
+    );
+    assert_eq!(rows(&core, BY_ID), texts(&["public", "new"]));
+}
+
+/// 結合 DML の葉は、`$n`・`EXPLAIN`・未 commit の SCHEMA・台帳の再送と併せて使える。
+#[test]
+fn joined_dml_leaves_follow_path_and_parameters() {
+    let (core, _g) = world("sql4530-dml-join-prep", false);
+    let mut s = session_for("alice");
+    let sql = "UPDATE public.n SET ns = 'z' FROM public.m b \
+               WHERE n.id = b.id AND b.id = $1 AND b.ns = current_schema() RETURNING n.id";
+    let prepared = core.parse_sql_prepared(sql).expect("parse");
+    let described = core
+        .describe_prepared_in_session(&s, &prepared)
+        .expect("describe")
+        .expect("columns");
+    for (path, n) in [("public", 1), ("s0, public", 0)] {
+        run(&core, &mut s, &format!("SET search_path TO {path}"));
+        let parsed = core
+            .bind_prepared(&prepared, &[Some(b"1".to_vec())])
+            .expect("bind");
+        let outcome = core
+            .execute_parsed_in_session(&ctx("alice"), &mut s, &parsed)
+            .expect("execute");
+        let engine::sql::SqlOutcome::Returning(o) = outcome else {
+            panic!("returning")
+        };
+        assert_eq!(o.result.columns, described, "{path}");
+        assert_eq!(o.rows_affected, n, "{path}");
+    }
+    run(&core, &mut s, "SET search_path TO s0, public");
+    ok(
+        &core,
+        &mut s,
+        "EXPLAIN DELETE FROM public.n USING public.m b \
+         WHERE n.id = b.id AND n.ns <> current_schema()",
+    );
+    assert_eq!(rows(&core, BY_ID), texts(&["z", "s0", "NULL", "other"]));
+
+    let keyed = "UPDATE public.n SET ns = 'k' FROM public.m b \
+                 WHERE n.id = b.id AND n.ns = current_schema() USING OPERATION_ID 'sql4530-join'";
+    ok(&core, &mut s, keyed);
+    let same = run(&core, &mut s, keyed);
+    run(&core, &mut s, "SET search_path TO public");
+    assert_eq!(run(&core, &mut s, keyed), same);
+
+    let mut t = core.new_session_transaction();
+    tx_ok(&core, &mut s, &mut t, "BEGIN");
+    tx_ok(&core, &mut s, &mut t, "SET search_path TO fresh, public");
+    tx_ok(&core, &mut s, &mut t, "CREATE SCHEMA fresh");
+    tx_ok(
+        &core,
+        &mut s,
+        &mut t,
+        "INSERT INTO public.m (id, ns) VALUES (50, 'fresh')",
+    );
+    tx_ok(
+        &core,
+        &mut s,
+        &mut t,
+        "INSERT INTO public.n (id, ns) VALUES (50, 'q')",
+    );
+    let update = "UPDATE public.n SET ns = 'seen' FROM public.m b \
+                  WHERE n.id = b.id AND b.ns = current_schema() RETURNING n.ns";
+    assert_eq!(
+        verdict(&tx_as(&core, "alice", &mut s, &mut t, update)),
+        texts(&["seen"])
+    );
+    tx_ok(&core, &mut s, &mut t, "ROLLBACK");
 }
