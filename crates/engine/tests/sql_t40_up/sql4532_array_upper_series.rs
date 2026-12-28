@@ -671,6 +671,10 @@ fn join_body_requires_privileges_on_the_tables_it_reads() {
                USING (id) ORDER BY ns.id LIMIT 1";
     let denied = run_as(&mut acl, sql);
     assert!(denied.starts_with("42501"), "{denied}");
+    // 拡張クエリは Describe の段で同じ拒否になり、列の情報を返さない。
+    let prepared = core.parse_sql_prepared(sql).expect("parse");
+    let described = core.describe_prepared_in_session(&acl, &prepared);
+    assert_eq!(described.expect_err("describe").wire_code(), "42501");
     let out = run_as(&mut owner, "GRANT SELECT ON t TO rb");
     assert!(!out.contains('|'), "{out}");
     assert_eq!(run_as(&mut acl, sql), int_rows(&[&[Some(1)]]));
@@ -705,6 +709,7 @@ fn integer_world(label: &str) -> (EngineCore, crate::temp_db::CleanupGuard) {
 
 /// SELECT の JOIN の WHERE は、実表の整数列の等値を最上位の `AND` で受理する。
 // intentional: docs/design/system-catalog-tenant-boundary.md
+// tracked: #4532
 #[test]
 fn integer_equality_in_a_join_where_matches_pg() {
     let (core, _g) = integer_world("sql4532-inteq");
@@ -759,16 +764,20 @@ fn integer_equality_in_a_join_where_matches_pg() {
 
 /// Parse → Describe → Bind → Execute（拡張クエリの経路）。失敗は `<SQLSTATE>|...`。
 fn bound(core: &EngineCore, sql: &str, values: &[Option<&str>]) -> String {
+    bound_as(core, "alice", sql, values)
+}
+
+fn bound_as(core: &EngineCore, tenant: &str, sql: &str, values: &[Option<&str>]) -> String {
     let run = || {
         let prepared = core.parse_sql_prepared(sql)?;
-        let mut session = session_for("alice");
+        let mut session = session_for(tenant);
         let described = core.describe_prepared_in_session(&session, &prepared)?;
         let values: Vec<_> = values
             .iter()
             .map(|v| v.map(|v| v.as_bytes().to_vec()))
             .collect();
         let parsed = core.bind_prepared(&prepared, &values)?;
-        let out = core.execute_parsed_in_session(&ctx("alice"), &mut session, &parsed);
+        let out = core.execute_parsed_in_session(&ctx(tenant), &mut session, &parsed);
         if let (Some(columns), Ok(engine::sql::SqlOutcome::Query(r))) = (&described, &out) {
             assert_eq!(columns, &r.columns, "{sql}");
         }
@@ -779,6 +788,7 @@ fn bound(core: &EngineCore, sql: &str, values: &[Option<&str>]) -> String {
 
 /// 派生表と実表を JOIN する文の外側の WHERE の `<列> = $n` は、同じ値のリテラルの文と同じ結果になる。
 // intentional: docs/design/wire-extended-query-param-binding.md
+// tracked: #4532
 #[test]
 fn parameters_in_the_outer_where_match_the_literal_form() {
     let (core, _g) = integer_world("sql4532-params");
@@ -806,6 +816,31 @@ fn parameters_in_the_outer_where_match_the_literal_form() {
         let expected = run(&core, &mut s, &literal);
         assert!(expected.starts_with("rows"), "{literal}: {expected}");
         assert_eq!(bound(&core, &sql, &values), expected, "{sql}");
+        // 他テナントの応答もリテラルの文と同じ。
+        for tenant in ["bob", "carol"] {
+            let literal =
+                core.execute_sql_in_session(&ctx(tenant), &mut session_for(tenant), &literal);
+            assert_eq!(
+                bound_as(&core, tenant, &sql, &values),
+                verdict(&literal),
+                "{sql} ({tenant})"
+            );
+        }
+    }
+    // 修飾名の大文字小文字・派生表だけの未修飾名・型の違う列への同じ `$n` も、文字列リテラルの文と同じ応答。
+    for (predicate, value) in [
+        ("A.n = $1", "10"),
+        ("D.bid = $1", "1"),
+        ("bid = $1", "1"),
+        ("a.n = $1 AND a.s = $1", "10"),
+    ] {
+        let sql = format!("SELECT a.s {from} WHERE {predicate}");
+        let literal = sql.replace("$1", &format!("'{value}'"));
+        assert_eq!(
+            bound(&core, &sql, &[Some(value)]),
+            run(&core, &mut s, &literal),
+            "{sql}"
+        );
     }
     // 系列を JOIN した派生表を外側の表へ LEFT JOIN する形（pgjdbc の形）。
     let sql = format!(
@@ -839,6 +874,8 @@ fn parameters_outside_the_outer_where_stay_unsupported() {
     let d = "(SELECT x.id AS bid FROM b AS x JOIN b AS y USING (id)) AS d";
     for sql in [
         format!("SELECT a.s FROM a JOIN {d} ON a.id = d.bid WHERE a.n = $1 OR a.n = 1"),
+        format!("SELECT a.s FROM a JOIN {d} ON a.id = d.bid WHERE a.s = $1 AND a.n = 1 OR a.n = 2"),
+        format!("SELECT a.s FROM a JOIN {d} ON a.id = d.bid WHERE a.n = 1 OR a.n = 2 AND a.s = $1"),
         format!("SELECT a.s FROM a JOIN {d} ON a.id = d.bid WHERE (a.n = $1)"),
         format!("SELECT a.s FROM a JOIN {d} ON a.id = d.bid WHERE a.n = $1::int"),
         format!("SELECT a.s FROM a JOIN {d} ON a.id = d.bid WHERE d.bid = $1"),
@@ -856,6 +893,7 @@ fn parameters_outside_the_outer_where_stay_unsupported() {
 
 /// 対応していない型の列への `$n` は固定の拒否。
 // intentional: docs/design/wire-extended-query-param-binding.md
+// tracked: #4532
 #[test]
 fn parameters_on_other_column_types_are_rejected() {
     let (core, _g) = integer_world("sql4532-params-type");
