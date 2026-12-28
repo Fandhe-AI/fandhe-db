@@ -249,6 +249,7 @@ pub(crate) mod schema_privilege;
 pub mod search_path;
 pub(crate) mod sequence_fn;
 pub(crate) mod sequence_scope;
+pub(crate) mod series_join;
 pub mod session_settings;
 pub mod set_constraints;
 pub(crate) mod set_op;

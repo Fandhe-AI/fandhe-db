@@ -751,11 +751,7 @@ impl OuterPlan {
         let OuterKind::Rows(plan) = &self.kind else {
             return None;
         };
-        let per_row = plan
-            .out
-            .len()
-            .saturating_mul(std::mem::size_of::<Cell>())
-            .saturating_add(std::mem::size_of::<ResultRow>());
+        let per_row = output_row_fixed_bytes(plan.out.len());
         let mut total = per_row.saturating_mul(parent.rows.len());
         for row in &parent.rows {
             for col in &plan.out {
@@ -770,13 +766,26 @@ impl OuterPlan {
     }
 }
 
+/// 出力行 1 行の固定分（列数ぶんの `Cell` と `ResultRow`。本体は含まない）。
+/// [`OuterPlan::rows_output_bytes`] の見積もりと [`apply_rows`] の上限が同じ数え方を使う。
+fn output_row_fixed_bytes(columns: usize) -> usize {
+    columns
+        .saturating_mul(std::mem::size_of::<Cell>())
+        .saturating_add(std::mem::size_of::<ResultRow>())
+}
+
 /// [`plan_rows_layer`] の計画を評価済みの行へ適用する。集計形の計画は受け付けない（`Internal`）。
 pub(crate) fn apply_rows_layer(
     result: QueryResult,
     plan: &OuterPlan,
 ) -> Result<QueryResult, SqlSurfaceError> {
     match &plan.kind {
-        OuterKind::Rows(rows) => apply_rows(result, rows, &plan.columns),
+        OuterKind::Rows(rows) => apply_rows(
+            result,
+            rows,
+            &plan.columns,
+            crate::arena::MAX_ARENA_TOTAL_BYTES,
+        ),
         OuterKind::Aggregate(_) => Err(internal_error()),
     }
 }
@@ -1307,15 +1316,24 @@ pub(crate) fn apply_outer(
     group_limits: crate::group_by_limits::GroupByLimits,
 ) -> Result<QueryResult, SqlSurfaceError> {
     match &plan.kind {
-        OuterKind::Rows(rows) => apply_rows(result, rows, &plan.columns),
+        OuterKind::Rows(rows) => apply_rows(
+            result,
+            rows,
+            &plan.columns,
+            crate::arena::MAX_ARENA_TOTAL_BYTES,
+        ),
         OuterKind::Aggregate(agg) => apply_aggregate(result, agg, group_limits),
     }
 }
 
+/// 行形の後処理。`max_output_bytes` は射影の出力行の大きさ（行ごとの固定分＋セルの本体）の累計の
+/// 上限で、同じ列を何度も選ぶ射影が本文の結果を際限なく増やせないようにする（確保・複製の前に
+/// 検査して `54000`。本番の呼び出しは [`crate::arena::MAX_ARENA_TOTAL_BYTES`]）。
 fn apply_rows(
     result: QueryResult,
     plan: &RowsPlan,
     columns: &[ColumnMeta],
+    max_output_bytes: usize,
 ) -> Result<QueryResult, SqlSurfaceError> {
     let mut rows = result.rows;
     if plan.scan.has_where {
@@ -1371,10 +1389,22 @@ fn apply_rows(
     }
     let mut out_rows = Vec::new();
     let mut expr_bytes = 0usize;
+    let mut output_bytes = 0usize;
+    // 出力の確保ぶんを足し、上限を超えれば確保させない。
+    let mut charge_output = |bytes: usize| {
+        output_bytes = output_bytes.saturating_add(bytes);
+        if output_bytes > max_output_bytes {
+            return Err(SqlSurfaceError::payload_too_large(
+                "scan result exceeds capacity",
+            ));
+        }
+        Ok(())
+    };
     let mut expr_scratch: Vec<StackValue> = Vec::new();
     for row in rows.into_iter().skip(plan.offset).take(plan.limit) {
         // Issue #1952: 協調的中断の確認点（外側射影の行ごと）。
         crate::interrupt::check()?;
+        charge_output(output_row_fixed_bytes(plan.out.len()))?;
         let mut expr_cells: Vec<Cell> = Vec::with_capacity(plan.exprs.len());
         if !plan.exprs.is_empty() {
             with_scanned(&plan.scan.types, &plan.scan.referenced, &row, |scanned| {
@@ -1392,15 +1422,17 @@ fn apply_rows(
         }
         let mut cells = Vec::with_capacity(plan.out.len());
         for col in &plan.out {
-            let index = match col {
-                OutCol::Plain(i) => *i,
-                OutCol::Window(k) => body_len.checked_add(*k).ok_or_else(internal_error)?,
-                OutCol::Expr(k) => {
-                    cells.push(expr_cells.get(*k).cloned().ok_or_else(internal_error)?);
-                    continue;
+            let source = match col {
+                OutCol::Plain(i) => row.cells.get(*i),
+                OutCol::Window(k) => {
+                    let index = body_len.checked_add(*k).ok_or_else(internal_error)?;
+                    row.cells.get(index)
                 }
+                OutCol::Expr(k) => expr_cells.get(*k),
             };
-            cells.push(row.cells.get(index).cloned().ok_or_else(internal_error)?);
+            let source = source.ok_or_else(internal_error)?;
+            charge_output(super::join::cell_payload_bytes(source))?;
+            cells.push(source.clone());
         }
         out_rows.push(ResultRow {
             id: row.id,
@@ -1646,6 +1678,32 @@ mod tests {
     fn run(r: QueryResult, v: &ValidatedBufferedView) -> Result<QueryResult, SqlSurfaceError> {
         let plan = plan_outer(&r.columns, v, &UdfRegistry::default())?;
         apply_outer(r, &plan, crate::group_by_limits::GroupByLimits::default())
+    }
+
+    /// 射影の出力行は、行の固定分とセルの本体の累計で上限と比べる。同じ列を 2 回選ぶと 2 回ぶん
+    /// 数え、本体が 0 と数えられる整数だけの射影も固定分で拒否される。
+    #[test]
+    fn projected_rows_are_bounded_by_the_output_byte_cap() {
+        let fixed = 2 * std::mem::size_of::<Cell>() + std::mem::size_of::<ResultRow>();
+        // `a` は `r0`..`r4`（各 2 バイト）、`count` は整数（本体 0）。
+        for (column, payload) in [("a", 2 * 2), ("count", 0)] {
+            let v = view(
+                Projection::Columns(vec![column.to_string(), column.to_string()]),
+                Vec::new(),
+                Vec::new(),
+                5,
+                0,
+            );
+            let plan = plan_outer(&result().columns, &v, &UdfRegistry::default()).expect("plan");
+            let OuterKind::Rows(rows) = &plan.kind else {
+                panic!("rows plan");
+            };
+            let cap = 5 * (fixed + payload);
+            let out = apply_rows(result(), rows, &plan.columns, cap).expect("fits");
+            assert_eq!(out.rows.len(), 5, "{column}");
+            let err = apply_rows(result(), rows, &plan.columns, cap - 1).expect_err("one short");
+            assert_eq!(err.wire_code(), "54000", "{column}");
+        }
     }
 
     /// `count >= n`（整数の比較はパーサーが式述語として生成する）。

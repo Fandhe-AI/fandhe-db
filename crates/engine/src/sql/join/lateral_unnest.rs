@@ -11,6 +11,9 @@
 //! `bigint` を末尾へ足す）、外側の文の側スキャンを適用して出力領域（arena）へ追記する。NULL 配列・空配列は
 //! 0 行、NULL 要素は値 NULL の行、多次元配列は行優先で平坦化する（PostgreSQL 17.12 と照合済み）。
 //!
+//! `LATERAL generate_series(開始, array_upper(<左側の配列列>, 次元) [, 刻み])` も同じ経路で処理する
+//! （`LateralUnnest::series`）。行の値は要素ではなく系列で、件数は `series_count` で確保の前に判定する。
+//!
 //! 上限（`54000`。L22）: 評価の前に、通過した外側タプルの配列の要素数の総和を `checked_add` で求め、出力行数の
 //! 上限・比較数の予算と照合する。判定は可視行だけで行い、`LIMIT`／`OFFSET` の値に依存させない。
 //! RLS（L23）: 関数は記憶域を読まない。入力は呼び出したセッションの `PolicyContext`・同じ `read_txn` で
@@ -21,7 +24,7 @@ use std::collections::HashMap;
 use crate::catalog::{ColumnType, TableSchema};
 use crate::row_codec::ArrayValue;
 use crate::sql::allowlist::{
-    JoinLateral, LateralUnnest, SqlSurfaceError, ValidatedJoin, ValidatedScan,
+    JoinLateral, LateralSeries, LateralUnnest, SqlSurfaceError, ValidatedJoin, ValidatedScan,
 };
 use crate::sql::array_expand::{element_cells, element_column_type, expansion_bytes};
 use crate::sql::exec::{Cell, ColumnMeta, QueryResult, ResultRow};
@@ -38,6 +41,7 @@ pub(super) struct UnnestRuntime {
     /// 引数の列の位置（書かれた順）。`(左側 relation の添字, 側スキャン結果内のセル位置)`。
     args: Vec<(usize, usize)>,
     ordinality: bool,
+    series: Option<LateralSeries>,
     /// 出力列（要素列 [＋ 序数列]）。側スキャンはこの列に対して計画する。
     columns: Vec<ColumnMeta>,
     /// 外側の文の側スキャンの計画（出力列 → 側投影）。
@@ -53,11 +57,12 @@ pub(crate) fn unnest_columns(
     let mut tys = Vec::with_capacity(arg_tys.len().saturating_add(1));
     for ty in arg_tys {
         let Some(ColumnType::Array(at)) = ty else {
-            return Err(SqlSurfaceError::undefined_function(
-                "function unnest does not exist for the argument type",
-            ));
+            return Err(argument_type_error(un));
         };
-        tys.push(element_column_type(at)?);
+        tys.push(match un.series {
+            Some(_) => ColumnType::Integer,
+            None => element_column_type(at)?,
+        });
     }
     if un.ordinality {
         tys.push(ColumnType::BigInt);
@@ -82,10 +87,17 @@ pub(crate) fn unnest_columns_for(
     validated: &ValidatedJoin,
     schemas: &HashMap<String, TableSchema>,
     lat: &JoinLateral,
+    udfs: &UdfRegistry,
 ) -> Result<Vec<ColumnMeta>, SqlSurfaceError> {
     let Some(un) = lat.unnest.as_ref() else {
         return Err(internal("LATERAL relation is not an unnest"));
     };
+    // Describe・Execute・EXPLAIN が共通して通る位置で、同名の関数があるセッションを拒否する。
+    if un.series.is_some() && crate::sql::function_scan::series_is_shadowed(udfs) {
+        return Err(SqlSurfaceError::feature_not_supported(
+            "LATERAL generate_series is not supported while a function of the same name exists",
+        ));
+    }
     let mut tys = Vec::with_capacity(lat.outer_refs.len());
     for (rel, column) in &lat.outer_refs {
         let table = validated
@@ -102,6 +114,14 @@ pub(crate) fn unnest_columns_for(
         );
     }
     unnest_columns(&tys, un)
+}
+
+/// 配列でない引数の `42883`。
+fn argument_type_error(un: &LateralUnnest) -> SqlSurfaceError {
+    SqlSurfaceError::undefined_function(match un.series {
+        Some(_) => "function array_upper does not exist for the argument type",
+        None => "function unnest does not exist for the argument type",
+    })
 }
 
 impl UnnestRuntime {
@@ -138,10 +158,47 @@ impl UnnestRuntime {
         Ok(Self {
             args,
             ordinality: un.ordinality,
+            series: un.series,
             columns,
             side,
         })
     }
+}
+
+/// 系列の `generate_series(start, array_upper(a, dim), step)` の件数。上限が NULL（空配列・範囲外の
+/// 次元）なら 0。件数は値を確保せずに求める。
+fn series_len(a: &ArrayValue, s: LateralSeries, cap: usize) -> Result<usize, SqlSurfaceError> {
+    match series_upper(a, s.dim) {
+        Some(upper) => crate::sql::function_scan::series_count(
+            i64::from(s.start),
+            upper,
+            i64::from(s.step),
+            cap,
+        ),
+        None => Ok(0),
+    }
+}
+
+/// `array_upper(a, dim)`（下限は常に 1 なので次元の長さ）。
+fn series_upper(a: &ArrayValue, dim: i32) -> Option<i64> {
+    if a.len() == 0 {
+        return None;
+    }
+    let i = usize::try_from(dim).ok()?.checked_sub(1)?;
+    a.dims().get(i).map(|n| i64::from(*n))
+}
+
+/// 系列 1 件分の作業領域の上界。
+fn series_bytes(n: usize, ordinality: bool) -> usize {
+    let width = if ordinality { 2usize } else { 1usize };
+    let per_row = std::mem::size_of::<ResultRow>()
+        .saturating_add(
+            width
+                .saturating_add(1)
+                .saturating_mul(std::mem::size_of::<Cell>()),
+        )
+        .saturating_add(std::mem::size_of::<i64>());
+    n.saturating_mul(per_row)
 }
 
 /// 展開の作業領域の実ピーク（これまでの最大値と外側行 1 件分の上界の大きい方）。展開用ベクタは外側行ごとに
@@ -216,14 +273,26 @@ pub(super) fn unnest_front(
             continue;
         }
         let arrays = outer_arrays(sides, acc, rt, ti)?;
+        let present: Vec<&ArrayValue> = arrays.iter().copied().flatten().collect();
+        let n = match rt.series {
+            // 系列は配列の列を 1 本だけ持つ。
+            Some(s) => match present.first() {
+                Some(a) => series_len(a, s, limits.max_output_rows)?,
+                None => 0,
+            },
+            None => row_count(&arrays),
+        };
         total = total
-            .checked_add(row_count(&arrays))
+            .checked_add(n)
             .ok_or_else(|| too_large("JOIN result exceeds the row limit"))?;
-        let present: Vec<&ArrayValue> = arrays.into_iter().flatten().collect();
-        work_bytes = peak_work_bytes(work_bytes, &present, rt.columns.len());
-    }
-    if total > limits.max_output_rows {
-        return Err(too_large("JOIN result exceeds the row limit"));
+        // 上限の判定は総和で行い、超えた時点で打ち切る。
+        if total > limits.max_output_rows {
+            return Err(too_large("JOIN result exceeds the row limit"));
+        }
+        work_bytes = match rt.series {
+            Some(_) => work_bytes.max(series_bytes(n, rt.ordinality)),
+            None => peak_work_bytes(work_bytes, &present, rt.columns.len()),
+        };
     }
     // 候補行の総和を比較数の見積りとして一括消費する（ON の評価回数の上界。実際の評価数に依存させない）。
     budget.charge_comparisons(total, limits.max_comparisons)?;
@@ -238,24 +307,50 @@ pub(super) fn unnest_front(
             continue;
         }
         let arrays = outer_arrays(sides, acc, rt, ti)?;
-        let n = row_count(&arrays);
+        let mut columns: Vec<std::vec::IntoIter<Cell>> = Vec::with_capacity(arrays.len());
+        let n = match rt.series {
+            Some(sr) => {
+                let values: Vec<Cell> = match arrays.first().copied().flatten() {
+                    Some(array) => match series_upper(array, sr.dim) {
+                        Some(upper) => crate::sql::function_scan::series_rows(
+                            i64::from(sr.start),
+                            upper,
+                            i64::from(sr.step),
+                            limits.max_output_rows,
+                        )?
+                        .into_iter()
+                        .map(Cell::SignedInteger)
+                        .collect(),
+                        None => Vec::new(),
+                    },
+                    None => Vec::new(),
+                };
+                let n = values.len();
+                columns.push(values.into_iter());
+                n
+            }
+            None => {
+                let n = row_count(&arrays);
+                if n > 0 {
+                    for array in &arrays {
+                        let elems = match array {
+                            Some(a) => element_cells(a)?,
+                            None => Vec::new(),
+                        };
+                        columns.push(elems.into_iter());
+                    }
+                }
+                n
+            }
+        };
         if n == 0 {
             continue;
         }
-        let mut columns = Vec::with_capacity(arrays.len());
-        for array in &arrays {
-            let elems = match array {
-                Some(a) => element_cells(a)?,
-                None => Vec::new(),
-            };
-            columns.push(elems.into_iter());
-        }
         let mut rows: Vec<ResultRow> = Vec::with_capacity(n);
         for k in 0..n {
-            let mut cells: Vec<Cell> = columns
-                .iter_mut()
-                .map(|c| c.next().unwrap_or(Cell::Null))
-                .collect();
+            // 序数の `push` で伸びないよう、最初から出力列数の容量にする（作業領域の見積り内）。
+            let mut cells: Vec<Cell> = Vec::with_capacity(rt.columns.len());
+            cells.extend(columns.iter_mut().map(|c| c.next().unwrap_or(Cell::Null)));
             if rt.ordinality {
                 let n = i64::try_from(k.saturating_add(1))
                     .map_err(|_| too_large("JOIN row count exceeds limit"))?;
@@ -297,6 +392,7 @@ mod tests {
         LateralUnnest {
             ordinality,
             column_names: names.iter().map(|n| n.to_string()).collect(),
+            series: None,
         }
     }
 

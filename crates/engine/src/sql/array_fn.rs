@@ -1,4 +1,4 @@
-//! 配列関数（`array_length`／`cardinality`／`array_append`／`array_prepend`／`array_cat`／
+//! 配列関数（`array_length`／`array_upper`／`cardinality`／`array_append`／`array_prepend`／`array_cat`／
 //! `array_position`／`array_remove`／`array_to_string`）の束縛と評価
 //! （対象ビヘイビア: TABLE-35。Issue #1604 のポインタ）。
 //!
@@ -24,8 +24,8 @@ use crate::catalog::{ArrayElemType, MAX_ARRAY_ELEMENTS};
 use crate::row_codec::{ArrayValue, ScalarRef, MAX_SCALAR_PAYLOAD_LEN, MAX_TEXT_FIELD_LEN};
 use crate::sql::allowlist::SqlSurfaceError;
 use crate::sql::array_expr::{
-    array_of, bind_subscript_index, classify_item, common_element_type, index_value, own,
-    unsupported, ItemClass,
+    array_of, bind_int4_position, bind_subscript_index, classify_item, common_element_type,
+    index_value, own, unsupported, ItemClass,
 };
 use crate::sql::cast::{
     bind_cast, bind_operand, cast_bound, charge_node, source_cast_kind, CastKind, CastType,
@@ -62,7 +62,7 @@ pub struct BoundArrayFn {
 }
 
 impl BoundArrayFn {
-    /// 結果が int4 か（`array_length`・`cardinality`・`array_position`。結果列の型 OID を 23 にする）。
+    /// 結果が int4 か（`array_length`・`array_upper`・`cardinality`・`array_position`。結果列の型 OID を 23 にする）。
     pub(crate) fn result_is_int4(&self) -> bool {
         matches!(
             self.kind,
@@ -76,6 +76,7 @@ pub(crate) fn is_array_fn_name(lower: &str) -> bool {
     matches!(
         lower,
         "array_length"
+            | "array_upper"
             | "cardinality"
             | "array_append"
             | "array_prepend"
@@ -328,12 +329,16 @@ pub(super) fn bind_array_fn(
         ));
     }
     match name {
-        "array_length" => {
+        // 配列の下限は常に 1（下限つきリテラルは受理しない）なので、`array_upper` の値は
+        // `array_length` と一致し、束縛種別を共有する。
+        "array_length" | "array_upper" => {
             let [a, d] = args else {
                 return Err(arity_error(name, "2", args.len()));
             };
             let arr = require_array(bind_array_arg(name, a, env, node_budget)?)?;
-            let dim = bind_subscript_index(d, env, node_budget)?;
+            // `array_upper` の次元は int4 の引数として型を検査する。`array_length` は従来どおり。
+            let int4_arg_of = (name == "array_upper").then_some(name);
+            let dim = bind_int4_position(d, env, node_budget, int4_arg_of)?;
             Ok(make(
                 ArrayFnKind::Length,
                 None,

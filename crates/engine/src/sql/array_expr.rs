@@ -311,11 +311,33 @@ pub(super) fn bind_subscript_index(
     env: &mut BindEnv<'_>,
     node_budget: &mut usize,
 ) -> Result<BoundExpr, SqlSurfaceError> {
+    bind_int4_position(expr, env, node_budget, None)
+}
+
+/// [`bind_subscript_index`] の本体。`int4_arg_of` は値が関数の int4 引数であることを示し、
+/// int4 へ暗黙に広げられない型（`bigint`・浮動小数点・`numeric`）を PostgreSQL と同じ
+/// `42883` にする（添字は代入変換なので受理・`0A000` のまま）。
+pub(super) fn bind_int4_position(
+    expr: &Expr,
+    env: &mut BindEnv<'_>,
+    node_budget: &mut usize,
+    int4_arg_of: Option<&str>,
+) -> Result<BoundExpr, SqlSurfaceError> {
+    let no_function = |name: &str| {
+        SqlSurfaceError::undefined_function(format!(
+            "function {name} does not exist for the given argument types"
+        ))
+    };
     let not_integer =
         || SqlSurfaceError::datatype_mismatch("array subscript must have type integer");
     match expr {
         Expr::Null | Expr::String(_) => {}
         Expr::Number(raw) => {
+            if let Some(name) = int4_arg_of {
+                if number_literal_kind(raw) != CastKind::Int4 {
+                    return Err(no_function(name));
+                }
+            }
             if exceeds_exact_integer(raw) || number_literal_kind(raw) == CastKind::Numeric {
                 return Err(unsupported(
                     "a non-integer array subscript is not supported yet",
@@ -326,7 +348,17 @@ pub(super) fn bind_subscript_index(
             // 1 度だけ束縛し、その結果を再束縛せずに int4 へ変換する（入れ子の添字式で束縛が
             // 指数的に重複しないようにする）。
             let (bound, ty) = bind_operand(other, env, node_budget)?;
-            match source_cast_kind(other, &bound, ty, env.schema()) {
+            let kind = source_cast_kind(other, &bound, ty, env.schema());
+            if let (
+                Some(name),
+                SourceKind::Known(
+                    CastKind::Int8 | CastKind::Float4 | CastKind::Float8 | CastKind::Numeric,
+                ),
+            ) = (int4_arg_of, &kind)
+            {
+                return Err(no_function(name));
+            }
+            match kind {
                 SourceKind::Known(CastKind::Int2 | CastKind::Int4 | CastKind::Int8) => {}
                 SourceKind::Known(CastKind::Float4 | CastKind::Float8 | CastKind::Numeric)
                 | SourceKind::UnknownNumeric => {

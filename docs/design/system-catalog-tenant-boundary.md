@@ -200,7 +200,7 @@ Rails の `pg_get_partkeydef` の呼び出し条件の出典（いずれも `htt
 | P6 | `current_schemas(...)`・`current_schema()` を FROM のある文の中で使う（`nspname = ANY(current_schemas(false))`） | pgjdbc・Rails | #4530 で表を読む `SELECT` とその内側の読み取りに実装済み（下の「P6 の実装（#4530）」）。残りの形は #4530 |
 | P7 | `pg_advisory_lock`（ロックの名前空間は認証済みテナントとキーの組。同じテナントの別セッション間では競合し、別テナント間では同じキーでも競合しない）。テナントをまたいで直列化しないため、Prisma の `migrate deploy` の検証はテナント固有の SCHEMA に限る（§5 の I4 の (g)） | Prisma | #4531 で FROM の無い SELECT の単独の呼び出しに実装済み（下の「P7 の実装（#4531）」） |
 | P8 | `pg_is_in_recovery()` | libpq・pgx・Npgsql（条件付き） | #4529 で FROM の無い SELECT に実装済み |
-| P9 | `generate_series`（FROM 句の集合返却関数）・`array_upper` | pgjdbc（`TypeInfoCache`） | `generate_series` は既存の実装の範囲を確かめる。`array_upper` は無い |
+| P9 | `generate_series`（FROM 句の集合返却関数）・`array_upper` | pgjdbc（`TypeInfoCache`） | #4532 で `array_upper` と派生表・LATERAL の系列の形を実装済み（下の「P9 の実装（#4532）」）。原文の残りは #4532 |
 | P10 | `unnest`（`WITH ORDINALITY` を含む）・`generate_subscripts`・`row_number() OVER`（棚卸しの各行が使う呼び出し形） | SQLAlchemy（reflection）・Django（introspection）・pgjdbc（メタデータ API） | #4533 で確かめ、不足していた形（`generate_subscripts`、選択リストの集合返却関数、`LATERAL` を付けない `FROM unnest`、複数引数、JOIN の上の順位付け窓関数）を足した。残る形と受け皿は下の「P10 の実装（#4533）」。§5 では I5 の前提 |
 
 #### P1 の実装（#4526）
@@ -247,7 +247,7 @@ Rails の `pg_get_partkeydef` の呼び出し条件の出典（いずれも `htt
   - psql が修飾して呼ぶ名前のうち実装済みは `array_length`・`array_to_string`・`lower`・`string_agg`、型は
     `oid`・`int2`・`text`・`regproc`・`regtype`・`regnamespace`。
   - 未実装は `format_type`・`pg_get_*`・`*_is_visible`・`obj_description`・`quote_ident`・`quote_literal`・`format`・
-    `btrim`・`concat_ws`・`array_upper` などで、`42883` になる（#3346。`current_setting`・`version` は #4528 で実装）。型は
+    `btrim`・`concat_ws` などで、`42883` になる（`array_upper` は #4532 で実装）（#3346。`current_setting`・`version` は #4528 で実装）。型は
     `regclass`・`regprocedure`（#4387・#4388）、`regoperator`・`regdictionary`・`char`（#3562）。
   - FROM 句の `pg_catalog.generate_series` は #4532。`pg_catalog.unnest` の修飾形は #4533。`OPERATOR(...)`・`COLLATE pg_catalog.default` は #4527 で実装済み（§3.4 の P2）。
   - SQLAlchemy の `base.py` が修飾して呼ぶ SQL の文字列には、版数の取得 `select pg_catalog.version()` がある
@@ -523,6 +523,57 @@ COPY (SELECT id FROM n4530 WHERE ns = ANY (current_schemas(false)) ORDER BY id) 
 #### P7 の実装（#4531）
 
 `pg_advisory_lock`・`pg_try_advisory_lock`・`pg_advisory_unlock`・`pg_advisory_unlock_all` を実装した。受理する形・上限・待ち・PostgreSQL 17 との差は [advisory-lock.md](advisory-lock.md)。`pg_locks` などの一覧は提供しない（#3346）。
+
+#### P9 の実装（#4532）
+
+pgjdbc の `TypeInfoCache`（REL42.7.8、`TypeInfoCache.java` の L253-266・L415-426）は、SCHEMA の並びを
+`generate_series(1, array_upper(<配列>, 1))` で行へ展開して JOIN する。
+
+- **`array_upper(配列, 次元)`**: 配列の下限は常に 1（下限つきリテラルは `22P02`）なので、値は `array_length` と
+  同じで束縛も共有する。予約名になり、同名の関数は作れない。次元は int4 の引数で、`bigint`・浮動小数点・
+  `numeric` は PG17 と同じ `42883`（`array_length` の次元は従来どおり添字と同じ型検査）。
+- **系列の派生表**: 組み込みの整数 `generate_series` 1 件を FROM に持つ本文は、単独でも JOIN の入力でも受理する。
+  本文は FROM の関数呼び出しと同じ文へ組んで具体化する（記憶域・カタログ・テナントを読まない）。
+  常に組み込みとして扱い、同名の関数があるセッションは `0A000`。
+- **JOIN の入力で受理する形**: 量が行を作る前に決まる形だけ（`sql/series_join.rs`）。それ以外は固定の `0A000`。
+  - 項目: 系列の列・序数列（`*` を含む）と `(<定数の配列>)[<列または整数定数>]`
+  - 引数: 整数リテラルと `array_upper(<定数の配列>, <整数リテラル>)`
+  - 定数の配列: 文字列・整数・`NULL` のリテラルの `ARRAY[...]`。`text[]`・`varchar[]`・整数の配列への型変換を 1 つ付けてよい
+  - `WHERE`・`DISTINCT`・`GROUP BY`・集計・ウィンドウ・`ORDER BY`・`LIMIT`・ほかの式は書けない（JOIN の外側では書ける）
+- **形を絞る理由**: JOIN の入力は文全体の共有バイト予算の内側で動くが、後処理の実行器は確保ごとに予算を照らさない。
+  量が事前に決まる形だけを受理し、行数 × 1 行の最大量（固定長＋射影する配列の最長要素。中間行と出力行、定数配列の
+  写しを含む）の上界を、行を作る前に残量と照らして `54000` にする。引数の配列は引数を評価する前に照らす。
+  単独の派生表と LATERAL の系列は、この制限を受けず、既存の行数上限と結果の上限に従う。
+  単独の派生表の外側の射影（ビュー・CTE の外側と共通）は、出力行の大きさの合計が 1 GiB を超えれば `54000`。
+- **系列の引数**: 副作用の無い組み込みだけ。UDF（宣言的・WASM・`LANGUAGE sql`／`plpgsql`）と採番は起動せず拒否する。
+  行数上限は評価後の引数に `54000`。
+- **LATERAL**: `generate_series(整数, array_upper(<左側の配列列>, 整数) [, 整数])` だけを受理し、別名を必須にする。
+  件数は確保の前に総和で判定する。
+- **PG17.11 との差**（`scripts/pg17_compare/array_upper_series/` で照合）:
+
+| 形 | PG17 | 本 DB |
+| -- | ---- | ----- |
+| 多次元の配列定数 | 次元ごとの長さ | `0A000`（多次元の定数が無い） |
+| 下限つきリテラル | 受理 | `22P02` |
+| 系列の引数の `LANGUAGE sql` 関数・`nextval` | 受理 | `0A000` |
+| JOIN の入力の系列の派生表の `WHERE`・集計・ウィンドウ・`ORDER BY`・`LIMIT`・ほかの式や引数の形 | 受理 | `0A000` |
+| 同名の関数（`generate_series`）を持つセッションの系列の派生表・LATERAL の系列 | 受理（組み込みが先） | `0A000` |
+| 系列の派生表の入れ子（単独・JOIN の入力） | 受理 | `0A000` |
+| 系列の派生表の配列列を引数にする `LATERAL unnest` | 受理 | `0A000` |
+| FROM の無い LATERAL 副問い合わせから系列の派生表の列を参照 | 受理 | `42601` |
+| 派生表の中の `current_schemas` | 受理 | `0A000` |
+| LATERAL の系列の他の引数の形・別名なし | 受理 | `0A000` |
+| LATERAL 語の無い相関 `generate_series` | 受理 | `42601` |
+| JOIN を本文に持つ派生表 | 受理 | `42601` |
+| 系列の派生表の `EXPLAIN` | 受理 | 単独は `42601`、JOIN の入力は `0A000` |
+| 系列の派生表を持つ `CREATE VIEW` | 受理 | `42601` |
+
+- **名前による拒否**: 系列の派生表の本文は、`current_schema`・`current_schemas` という識別子があれば呼び出しの形かを
+  区別せず `0A000` にする。同じ名前の別名・列参照も拒否する（受け入れる限界）。
+- **残る形と受け皿**: pgjdbc の原文はカタログの表に加え、JOIN を本文に持つ派生表・派生表を含む文の `$n`・
+  派生表の中の `current_schemas` が未対応で通らない（#4532）。LATERAL 語の無い相関、系列の派生表の `EXPLAIN`・ビュー・入れ子・LATERAL からの
+  参照は #3534。JOIN の入力で絞った形の拡張は #4532。
+  Tx 内の DDL の後の単独の派生表は、最上位の `generate_series` と同じ拒否（#3533）。
 
 ## 4. 決定
 

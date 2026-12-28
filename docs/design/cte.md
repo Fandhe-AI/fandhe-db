@@ -418,3 +418,12 @@ CTE 本文の集計・`GROUP BY`・`SELECT DISTINCT`・ウィンドウ関数を�
 - **numeric の scale**: `avg` の結果などは値ごとに scale が違う。`SUM`／`AVG`／分散の累積器は最初の値の scale で始め、大きい scale が来たら checked で桁合わせする（あふれは `22003`。桁は落とさない）。`MIN`／`MAX` は極値を元の scale のまま返す。`count(DISTINCT)` は scale が違っても同じ値を 1 つに数える。保存列の結果は変わらない。
 - **PostgreSQL 17.11 との照合**: `INTERVAL` 列の `min`／`max`／`sum`／`avg`／`count` と `avg(int)` の再集計の値が一致することを確かめた。numeric の表示の桁数は PostgreSQL と異なる場合がある。
 - **テスト**: `sql_t40_up/sql4598_buffered_aggregate_types.rs`・`wire_sql/wire_cte.rs`。
+
+## Issue #4532 追記: 組み込みの `generate_series` の派生表（SQL-62・SQL-67 ポインタ）
+
+- 組み込みの整数 `generate_series` 1 件を FROM に持つ派生表の本文は、`CteBody::Series`（FROM の関数呼び出しと
+  同じ文）にして具体化する。単独は具体化経路、JOIN の入力は slot（`CteSlotSource::Series`）で評価する。
+- 単独の派生表の本文の射影・`WHERE`・`ORDER BY`・`LIMIT`・`WITH ORDINALITY`・集計は、最上位の FROM の関数呼び出しと
+  同じ範囲。JOIN の入力は、必要量が行を作る前に決まる形（系列の列と定数配列の添字）だけを受理する
+  （`system-catalog-tenant-boundary.md`「P9 の実装（#4532）」）。
+- 他の関数・JOIN を本文に持つ形の応答は変わらない。

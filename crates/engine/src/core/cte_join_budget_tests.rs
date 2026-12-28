@@ -178,3 +178,60 @@ fn repeated_projection_in_a_derived_layer_is_charged_and_correct() {
         "54000"
     );
 }
+
+/// 系列の派生表を JOIN の入力にする文は、行数と最長の要素から求めた上界が残量を超えれば、行を作る
+/// 前に `54000` にする。長い要素の定数配列は行数ぶん数える。
+#[test]
+fn series_slot_is_bounded_before_rows_are_built() {
+    let (mut core, _g) = open();
+    let wide = "x".repeat(BODY_LEN);
+    let join = |rows: u32| {
+        format!(
+            "SELECT d.id FROM docs d JOIN (SELECT s.r, (ARRAY['{wide}'])[s.r] AS t \
+             FROM generate_series(1, {rows}) AS s(r)) AS x ON d.id = x.r LIMIT 5"
+        )
+    };
+    // 10 行は本文の量（約 20 KB）と定数の写しが収まる上限で通り、1,000 行（約 2 MB）は拒否する。
+    core.cte_join_budget_cap_for_test = Some(128 * 1024);
+    run(&core, &join(10)).expect("fits");
+    assert_eq!(
+        run(&core, &join(1000))
+            .expect_err("long elements")
+            .wire_code(),
+        "54000"
+    );
+    core.cte_join_budget_cap_for_test = Some(16 * 1024 * 1024);
+    run(&core, &join(1000)).expect("fits");
+    // 行数が行数上限に収まっても、残量に収まらなければ拒否する。
+    let narrow = "SELECT d.id FROM docs d JOIN (SELECT s.r FROM generate_series(1, 10000) \
+         AS s(r)) AS x ON d.id = x.r LIMIT 5";
+    core.cte_join_budget_cap_for_test = Some(64 * 1024);
+    assert_eq!(run(&core, narrow).expect_err("rows").wire_code(), "54000");
+}
+
+/// 拒否は行を作る前の上界の検査で起きる。作った後の結果の計上だけなら収まる上限でも拒否する。
+#[test]
+fn series_slot_rejects_on_the_bound_not_only_on_the_built_result() {
+    let (mut core, _g) = open();
+    let sql = "SELECT d.id FROM docs d JOIN (SELECT s.r FROM generate_series(1, 1000) \
+         AS s(r)) AS x ON d.id = x.r LIMIT 5";
+    core.cte_join_budget_cap_for_test = Some(256 * 1024);
+    assert_eq!(run(&core, sql).expect_err("bound").wire_code(), "54000");
+    core.cte_join_budget_cap_for_test = Some(4 * 1024 * 1024);
+    run(&core, sql).expect("fits");
+}
+
+/// 引数の定数配列は、引数を評価する前に残量と照らす。
+#[test]
+fn series_slot_checks_argument_arrays_before_evaluating_them() {
+    let (mut core, _g) = open();
+    let wide = "x".repeat(200_000);
+    let sql = format!(
+        "SELECT d.id FROM docs d JOIN (SELECT s.r FROM \
+         generate_series(1, array_upper(ARRAY['{wide}'], 1)) AS s(r)) AS x ON d.id = x.r LIMIT 5"
+    );
+    core.cte_join_budget_cap_for_test = Some(4 * 1024 * 1024);
+    run(&core, &sql).expect("fits");
+    core.cte_join_budget_cap_for_test = Some(300_000);
+    assert_eq!(run(&core, &sql).expect_err("argument").wire_code(), "54000");
+}

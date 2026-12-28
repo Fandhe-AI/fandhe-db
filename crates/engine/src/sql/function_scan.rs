@@ -237,6 +237,11 @@ pub(crate) fn plan(
             "function does not exist or its argument count does not match",
         )
     };
+    if scan.builtin_only && series_is_shadowed(registry) {
+        return Err(unsupported(
+            "generate_series in a derived table is not supported while a function of the same name exists",
+        ));
+    }
     let Some(def) = registry.get_routine(&scan.name).cloned() else {
         if scan.name.eq_ignore_ascii_case(SERIES_NAME)
             && !registry.is_name_taken(&scan.name.to_ascii_lowercase())
@@ -368,6 +373,18 @@ pub(crate) fn is_series_name(name: &str) -> bool {
 /// 組み込みの整数 `generate_series` の関数名。
 const SERIES_NAME: &str = "generate_series";
 
+/// セッションの関数（ルーチン・宣言的 UDF・WASM UDF）が `generate_series` の名前を使っているか。
+/// `true` のセッションでは組み込みとして解決しない。
+pub(crate) fn series_is_shadowed(registry: &UdfRegistry) -> bool {
+    registry.is_name_taken(SERIES_NAME)
+}
+
+/// 式がセッションの関数（UDF）を呼ぶか。組み込みでも登録済みでもない名前は束縛段の `42883` に任せる。
+fn calls_session_function(registry: &UdfRegistry, arg: &crate::sql::udf_call::Expr) -> bool {
+    crate::sql::udf_call::first_non_builtin_call_with(arg, true, true, true)
+        .is_some_and(|n| registry.is_name_taken(&n.to_ascii_lowercase()))
+}
+
 /// 組み込みの `generate_series(start, stop [, step])` の解決。引数は整数型だけ（全部 `integer` なら
 /// `integer`、1 つでも `bigint` なら `bigint`）。それ以外の型は固定文言の `0A000`。
 fn plan_series(
@@ -383,7 +400,8 @@ fn plan_series(
     for arg in &scan.args {
         let mut detect = Folder::new(registry, FoldMode::Detect);
         detect.fold(arg, crate::sql::routine_fold::Position::Always)?;
-        if detect.found() {
+        // 宣言的 UDF・WASM UDF も、集合返却でないルーチンと同じ固定の拒否にする。
+        if detect.found() || calls_session_function(registry, arg) {
             return Err(unsupported(
                 "a function call as an argument of a function in FROM is not supported",
             ));
@@ -429,6 +447,30 @@ pub(crate) fn eval_series(
     scan: &ValidatedFunctionScan,
     cap: usize,
 ) -> Result<Vec<i64>, SqlSurfaceError> {
+    match eval_series_args(registry, scan)? {
+        Some((start, stop, step)) => series_rows(start, stop, step, cap),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// [`eval_series`] の行数だけを、値を確保せずに求める（同じエラー契約）。JOIN の入力の派生表が、
+/// 行を作る前に共有予算と照らすために使う。
+pub(crate) fn series_len(
+    registry: &UdfRegistry,
+    scan: &ValidatedFunctionScan,
+    cap: usize,
+) -> Result<usize, SqlSurfaceError> {
+    match eval_series_args(registry, scan)? {
+        Some((start, stop, step)) => series_count(start, stop, step, cap),
+        None => Ok(0),
+    }
+}
+
+/// `(開始, 終了, 刻み)`。NULL 引数があれば `None`（空集合）。
+fn eval_series_args(
+    registry: &UdfRegistry,
+    scan: &ValidatedFunctionScan,
+) -> Result<Option<(i64, i64, i64)>, SqlSurfaceError> {
     let mut vals: Vec<Option<i64>> = Vec::with_capacity(scan.args.len());
     for arg in &scan.args {
         let v = eval_arg(registry, arg, &CastType::Int8)?;
@@ -443,14 +485,14 @@ pub(crate) fn eval_series(
         });
     }
     let (Some(Some(start)), Some(Some(stop))) = (vals.first(), vals.get(1)) else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
     let step = match vals.get(2) {
         None => 1,
         Some(Some(s)) => *s,
-        Some(None) => return Ok(Vec::new()),
+        Some(None) => return Ok(None),
     };
-    series_rows(*start, *stop, step, cap)
+    Ok(Some((*start, *stop, step)))
 }
 
 /// [`eval_series`] の値を、ルーチンの行と同じ形（1 列の型付きスカラー）へ包む。
@@ -476,6 +518,34 @@ pub(crate) fn series_cells(
         .collect())
 }
 
+/// [`series_rows`] の件数を、値を確保せずに求める（同じエラー契約）。
+pub(crate) fn series_count(
+    start: i64,
+    stop: i64,
+    step: i64,
+    cap: usize,
+) -> Result<usize, SqlSurfaceError> {
+    if step == 0 {
+        return Err(SqlSurfaceError::InvalidParameterValue {
+            detail: "step size cannot equal zero",
+        });
+    }
+    let (start, stop, step) = (i128::from(start), i128::from(stop), i128::from(step));
+    let span = if step > 0 { stop - start } else { start - stop };
+    if span < 0 {
+        return Ok(0);
+    }
+    let count = span / step.abs() + 1;
+    if count > i128::try_from(cap).unwrap_or(i128::MAX) {
+        return Err(SqlSurfaceError::payload_too_large(
+            "set-returning function exceeds the row limit",
+        ));
+    }
+    usize::try_from(count).map_err(|_| SqlSurfaceError::Internal {
+        detail: "internal error".to_string(),
+    })
+}
+
 /// `start` から `stop` まで `step` 刻みの値（両端を含む。PostgreSQL と同じ）。
 /// - 件数は `i128` で先に求め、`cap` 超過は確保せず `54000`
 /// - `step == 0` は `22023`
@@ -485,27 +555,10 @@ pub(crate) fn series_rows(
     step: i64,
     cap: usize,
 ) -> Result<Vec<i64>, SqlSurfaceError> {
-    if step == 0 {
-        return Err(SqlSurfaceError::InvalidParameterValue {
-            detail: "step size cannot equal zero",
-        });
-    }
-    let (start, stop, step) = (i128::from(start), i128::from(stop), i128::from(step));
-    let span = if step > 0 { stop - start } else { start - stop };
-    if span < 0 {
-        return Ok(Vec::new());
-    }
-    let count = span / step.abs() + 1;
-    if count > i128::try_from(cap).unwrap_or(i128::MAX) {
-        return Err(SqlSurfaceError::payload_too_large(
-            "set-returning function exceeds the row limit",
-        ));
-    }
-    let n = usize::try_from(count).map_err(|_| SqlSurfaceError::Internal {
-        detail: "internal error".to_string(),
-    })?;
+    let n = series_count(start, stop, step, cap)?;
+    let step = i128::from(step);
     let mut out = Vec::with_capacity(n);
-    let mut cur = start;
+    let mut cur = i128::from(start);
     for _ in 0..n {
         out.push(i64::try_from(cur).map_err(|_| SqlSurfaceError::Internal {
             detail: "internal error".to_string(),

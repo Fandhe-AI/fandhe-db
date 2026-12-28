@@ -17065,8 +17065,12 @@ impl EngineCore {
                         // `LATERAL unnest(...)`（Issue #3360）は Execute と同じ導出（足場の slot は使わない）。
                         if let Some(Some(lat)) = cte.lateral.get(rel_idx) {
                             if lat.unnest.is_some() {
-                                let cols =
-                                    crate::sql::join::unnest_columns_for(validated, &schemas, lat)?;
+                                let cols = crate::sql::join::unnest_columns_for(
+                                    validated,
+                                    &schemas,
+                                    lat,
+                                    session.udfs(),
+                                )?;
                                 let (schema, id_columns) =
                                     crate::sql::join::cte_schema(rel.table(), &cols)?;
                                 schemas.insert(rel.table().to_string(), schema);
@@ -18728,7 +18732,12 @@ impl EngineCore {
                 // `LATERAL unnest(...)`（Issue #3360）は slot の足場を評価せず（記憶域を読まず）、左側 relation の
                 // スキーマから出力列を導く（Describe と同じ `unnest_columns_for`）。行は JOIN の段が作る。
                 if lat.unnest.is_some() {
-                    let cols = crate::sql::join::unnest_columns_for(validated, schemas, lat)?;
+                    let cols = crate::sql::join::unnest_columns_for(
+                        validated,
+                        schemas,
+                        lat,
+                        session.udfs(),
+                    )?;
                     let (schema, id_columns) = crate::sql::join::cte_schema(rel.table(), &cols)?;
                     schemas.insert(rel.table().to_string(), schema);
                     cte_ids.insert(rel.table().to_string(), id_columns);
@@ -18889,6 +18898,11 @@ impl EngineCore {
                 budget.charge_result(&result)?;
                 result
             }
+            CteSlotSource::Series(body) => {
+                let result = self.evaluate_series_slot(session, read_txn, body, limits, budget)?;
+                budget.charge_result(&result)?;
+                result
+            }
             CteSlotSource::Derived { from, layer } => {
                 // tail CTE の `LIMIT` 省略（`limit_implicit`）は `OFFSET` 適用後の件数で上限を判定し、
                 // 明示 `LIMIT`（`limit_explicit`）は `ORDER BY`／`LIMIT` 適用後の件数（設定値の範囲で
@@ -18960,6 +18974,50 @@ impl EngineCore {
         Ok(result)
     }
 
+    /// 系列の派生表の slot を評価する。受理する形は行数と 1 行の最大量が行を作る前に決まるもの
+    /// だけ（[`crate::sql::series_join::SeriesJoinShape`]）。必要量の上界を `budget` の残量と照らして
+    /// から生成し（超過は `54000`）、後処理は単独の派生表と同じ経路を使う。出力の計上は呼び出し元。
+    fn evaluate_series_slot<R: crate::storage::read_source::ReadSource>(
+        &self,
+        session: &crate::sql::mode::SessionState,
+        read_txn: &R,
+        body: &crate::sql::allowlist::Statement,
+        limits: crate::result_limits::ResultLimits,
+        budget: &mut crate::sql::join::JoinBudget,
+    ) -> Result<crate::sql::exec::QueryResult, crate::sql::allowlist::SqlSurfaceError> {
+        use crate::sql::allowlist::{SqlSurfaceError, Statement};
+        use crate::sql::function_scan::ScanSource;
+        let internal = || SqlSurfaceError::Internal {
+            detail: "internal error".to_string(),
+        };
+        let Statement::BufferedView(view) = body else {
+            return Err(internal());
+        };
+        let Statement::FunctionScan(scan) = view.body.as_ref() else {
+            return Err(internal());
+        };
+        let shape = crate::sql::series_join::SeriesJoinShape::of(body)?;
+        Self::check_buffered_outer_limit(view, &limits)?;
+        check_buffered_view_collations(read_txn, view)?;
+        // 引数の束縛（`plan`）と評価が定数配列の写しを作るので、その分は先に照らす。
+        let series_width = 1 + usize::from(scan.ordinality);
+        shape.check(0, series_width, budget.remaining())?;
+        let plan = crate::sql::function_scan::plan(session.udfs(), scan)?;
+        let ScanSource::Series { wide } = plan.source else {
+            return Err(internal());
+        };
+        let width = crate::sql::function_scan::column_metas(&plan)?.len();
+        let count =
+            crate::sql::function_scan::series_len(session.udfs(), scan, limits.max_result_rows())?;
+        shape.check(count, width, budget.remaining())?;
+        let rows = crate::sql::function_scan::series_cells(session.udfs(), scan, wide, count)?;
+        let result = crate::sql::function_scan::result_from_rows(&plan, scan.ordinality, rows)?;
+        match self.finish_buffered_view(session, view, result, &limits)? {
+            crate::sql::SqlOutcome::Query(result) => Ok(result),
+            _ => Err(internal()),
+        }
+    }
+
     /// CTE slot `k` の結果列（列名リスト適用後）を、本文を実行せずに導出する（Describe 用。
     /// [`Self::evaluate_cte_slot`] の結果列と一致する）。`snap` は基底表のスキーマ解決の読み取り源。
     #[allow(clippy::too_many_arguments)]
@@ -18982,6 +19040,20 @@ impl EngineCore {
                 .describe_parsed_in_session_src(
                     session,
                     &ParsedSql::Statement(Statement::Scan((**scan).clone())),
+                    skip_vector_literal_validation,
+                    &[],
+                    limits,
+                    snap,
+                    None,
+                    writer,
+                )?
+                .ok_or_else(|| SqlSurfaceError::Internal {
+                    detail: "internal error".to_string(),
+                })?,
+            CteSlotSource::Series(body) => self
+                .describe_parsed_in_session_src(
+                    session,
+                    &ParsedSql::Statement((**body).clone()),
                     skip_vector_literal_validation,
                     &[],
                     limits,
@@ -21374,7 +21446,12 @@ impl EngineCore {
                 // `LATERAL unnest` は Execute・Describe と同じ導出で、足場の slot は評価しない。
                 if let Some(Some(lat)) = cte.lateral.get(rel_idx) {
                     if lat.unnest.is_some() {
-                        let cols = crate::sql::join::unnest_columns_for(validated, &schemas, lat)?;
+                        let cols = crate::sql::join::unnest_columns_for(
+                            validated,
+                            &schemas,
+                            lat,
+                            session.udfs(),
+                        )?;
                         let (schema, id_columns) =
                             crate::sql::join::cte_schema(rel.table(), &cols)?;
                         schemas.insert(rel.table().to_string(), schema);
@@ -21406,6 +21483,9 @@ impl EngineCore {
                 .and_then(|l| l.as_ref())
                 .and_then(|l| l.unnest.as_ref())
             {
+                if lat.series.is_some() {
+                    return Err(crate::sql::allowlist::series_explain_unsupported());
+                }
                 side_nodes.push(
                     crate::sql::join::unnest_side_node(side, lat.ordinality)
                         .map_err(Self::explain_tree_error)?,
@@ -21478,6 +21558,9 @@ impl EngineCore {
                 let shape = crate::sql::view_buffered::rows_layer_shape(layer)?;
                 crate::sql::cte_explain::outer_layer_stages(&shape, parent)
                     .map_err(Self::explain_tree_error)?
+            }
+            CteSlotSource::Series(_) => {
+                return Err(crate::sql::allowlist::series_explain_unsupported())
             }
         };
         crate::sql::cte_explain::cte_input_node(relation, source, slot.shared, tree)
