@@ -4502,6 +4502,8 @@ pub(crate) enum CteSlotSource {
     },
     /// 組み込みの `generate_series` の派生表（[`super::cte::CteBody::Series`]）。表を読まない。
     Series(Box<Statement>),
+    /// JOIN を本文に持つ派生表（[`super::cte::CteBody::Join`]）。文の JOIN と同じ予算で評価する。
+    Join(Box<ValidatedJoin>),
 }
 
 /// `UPDATE ... FROM` の SET 右辺 1 個（SQL-53 (b)、Issue #1754）。列参照 1 個（修飾あり・なし）は
@@ -20562,7 +20564,9 @@ fn check_buffered_body_shape_with(
                         }
                         CteSlotSource::Derived { .. } => {}
                         // 派生表を持つ本文はビューに保存できない。到達したら拒否する。
-                        CteSlotSource::Series(_) => return Err(body_form_unsupported()),
+                        CteSlotSource::Series(_) | CteSlotSource::Join(_) => {
+                            return Err(body_form_unsupported())
+                        }
                     }
                 }
             }
@@ -24593,6 +24597,143 @@ fn is_join_keyword_at(tokens: &[Token], i: usize) -> bool {
         }
         _ => false,
     }
+}
+
+/// `SELECT` 本文の最初の `FROM` 句が、JOIN の語かカンマで続くか。先頭要素は表名か、括弧の派生表と
+/// 別名（`[AS] <別名> [(<列名>, ...)]`）。
+pub(super) fn body_starts_join(tokens: &[Token]) -> bool {
+    let mut depth: usize = 0;
+    for (i, tok) in tokens.iter().enumerate() {
+        match tok {
+            Token::Punct('(') => depth = depth.saturating_add(1),
+            Token::Punct(')') => depth = depth.saturating_sub(1),
+            // `IS [NOT] DISTINCT FROM` は FROM 句の開始ではない。
+            Token::Keyword(Keyword::From)
+                if depth == 0
+                    && !matches!(
+                        i.checked_sub(1).and_then(|p| tokens.get(p)),
+                        Some(Token::Ident(w)) if w.eq_ignore_ascii_case("DISTINCT")
+                    ) =>
+            {
+                let first = i.saturating_add(1);
+                return if matches!(tokens.get(first), Some(Token::Punct('('))) {
+                    parenthesized_from_item_starts_join(tokens, first)
+                } else {
+                    from_clause_starts_join(tokens, first)
+                };
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// `open` の `(` で始まる FROM 要素の閉じ括弧と別名部の後ろが、JOIN の語かカンマか。
+fn parenthesized_from_item_starts_join(tokens: &[Token], open: usize) -> bool {
+    let mut depth: usize = 0;
+    let close = tokens.iter().enumerate().skip(open).find_map(|(i, t)| {
+        match t {
+            Token::Punct('(') => depth = depth.saturating_add(1),
+            Token::Punct(')') => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        None
+    });
+    let Some(close) = close else {
+        return false;
+    };
+    let after = tokens.get(close.saturating_add(1)..).unwrap_or(&[]);
+    match parse_derived_alias_head(after) {
+        Ok((_, _, consumed)) => is_join_keyword_at(after, consumed),
+        Err(_) => false,
+    }
+}
+
+/// JOIN を本文に持つ派生表の固定の拒否（`0A000`）。
+fn derived_join_body_unsupported() -> SqlSurfaceError {
+    SqlSurfaceError::feature_not_supported(
+        "a derived table with a JOIN body supports only column references and WHERE",
+    )
+}
+
+/// JOIN を本文に持つ派生表を検証して本文の文を返す。`body` は入れ子の派生表を内部名へ置き換えた
+/// トークン列、`scope` は本文から見える定義（先頭 `user_ctes` 件が利用者の CTE）。受理するのは
+/// 列参照だけの選択リストと `WHERE` で、ほかの形と利用者の CTE を読む本文は `0A000`。
+pub(super) fn derived_join_body(
+    body: &[Token],
+    scope: &[super::cte::CteDef],
+    user_ctes: usize,
+    lookup: &impl TableLookup,
+    limits: crate::nesting_limits::NestingLimits,
+) -> Result<Statement, SqlSurfaceError> {
+    // `DISTINCT` という名前の列は直後が `FROM` か `,`。
+    let distinct = matches!(body.get(1), Some(Token::Ident(w)) if w.eq_ignore_ascii_case("DISTINCT"))
+        && !matches!(
+            body.get(2),
+            Some(Token::Keyword(Keyword::From) | Token::Punct(','))
+        );
+    if distinct {
+        return Err(derived_join_body_unsupported());
+    }
+    let Statement::Join(join) = validate_with_join_main(body, scope, lookup, limits, false)? else {
+        return Err(derived_join_body_unsupported());
+    };
+    if join.aggregate.is_some()
+        || !matches!(join.projection, JoinProjection::Columns(_))
+        || !join.order_by.is_empty()
+        || join.limit.is_some()
+        || join.offset != 0
+    {
+        return Err(derived_join_body_unsupported());
+    }
+    let is_user_cte = |name: &str| {
+        scope
+            .iter()
+            .take(user_ctes)
+            .any(|d| d.name.eq_ignore_ascii_case(name))
+    };
+    for relation in &join.relations {
+        let name = relation.table();
+        let inner = scope.iter().find(|d| d.name.eq_ignore_ascii_case(name));
+        if is_user_cte(name) || inner.is_some_and(|d| is_user_cte(d.relation_name())) {
+            return Err(SqlSurfaceError::feature_not_supported(
+                "a derived table with a JOIN body cannot read a CTE",
+            ));
+        }
+        // 結合は列型だけで比較し、照合を運ばない（TABLE-28）。
+        if inner.is_none() && lookup.table_has_non_byte_collation(name)? {
+            return Err(SqlSurfaceError::feature_not_supported(
+                "a derived table with a JOIN body cannot read a collated column",
+            ));
+        }
+    }
+    Ok(Statement::Join(join))
+}
+
+/// JOIN を本文に持つ派生表の出力列名（列名リストを当てる前）。
+fn join_output_names(body: &Statement) -> Vec<Option<String>> {
+    let Statement::Join(join) = body else {
+        return Vec::new();
+    };
+    let JoinProjection::Columns(columns) = &join.projection else {
+        return Vec::new();
+    };
+    columns
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            join.column_aliases
+                .get(i)
+                .cloned()
+                .flatten()
+                .or_else(|| Some(c.name().to_string()))
+        })
+        .collect()
 }
 
 /// JOIN 文脈専用の `Parser` ヘルパー（Issue #925）。既存の `impl<'a> Parser<'a>`
@@ -31391,7 +31532,7 @@ fn forced_cte_body(
             )?))
         }
         super::cte::CteBody::DataModifying(_) => Err(super::cte::data_modifying_cte_unsupported()),
-        super::cte::CteBody::Series(body) => Ok((**body).clone()),
+        super::cte::CteBody::Series(body) | super::cte::CteBody::Join(body) => Ok((**body).clone()),
     }
 }
 
@@ -32042,6 +32183,19 @@ fn build_join_cte_inputs(
                 super::series_join::SeriesJoinShape::of(body)?;
                 CteSlotSource::Series(body.clone())
             }
+            None if matches!(def.body, super::cte::CteBody::Join(_)) => {
+                let super::cte::CteBody::Join(body) = &def.body else {
+                    return Err(SqlSurfaceError::Internal {
+                        detail: "join CTE body missing".to_string(),
+                    });
+                };
+                let Statement::Join(join) = body.as_ref() else {
+                    return Err(SqlSurfaceError::Internal {
+                        detail: "join CTE body is not a JOIN".to_string(),
+                    });
+                };
+                CteSlotSource::Join(Box::new(join.clone()))
+            }
             None => {
                 // 集計本文の slot は、集計の実行器が JoinBudget のバイト予算（確保前の計上）を受け取れない
                 // ため未対応（SQL-62・Issue #1863。fail-closed。後続 Issue の対象）。
@@ -32272,6 +32426,10 @@ pub(super) fn validate_cte_definition_at(
         check_cte_column_list_static(def, &series_output_names(body))?;
         return Ok(None);
     }
+    if let super::cte::CteBody::Join(body) = &def.body {
+        check_cte_column_list_static(def, &join_output_names(body))?;
+        return Ok(None);
+    }
     let Some(select_body) = def.select_body() else {
         return super::cte::validate_data_modifying_cte(lookup, ctes, idx, def);
     };
@@ -32472,6 +32630,8 @@ pub(super) fn derived_output_names(
     };
     let mut names: Vec<Option<String>> = if let super::cte::CteBody::Series(body) = &def.body {
         series_output_names(body)
+    } else if let super::cte::CteBody::Join(body) = &def.body {
+        join_output_names(body)
     } else if let super::cte::CteBody::Aggregate(agg) = &def.body {
         aggregate_output_names(&agg.items)
     } else if let Some(select_body) = def.select_body() {
@@ -32886,7 +33046,8 @@ fn validate_with_statement(
             super::cte::CteBody::DataModifying(b) => b.target_table.clone(),
             super::cte::CteBody::Select(_)
             | super::cte::CteBody::Aggregate(_)
-            | super::cte::CteBody::Series(_) => {
+            | super::cte::CteBody::Series(_)
+            | super::cte::CteBody::Join(_) => {
                 return Err(super::cte::data_modifying_cte_unsupported());
             }
         };
@@ -32997,6 +33158,13 @@ fn explain_with_statement(
 pub(crate) fn series_explain_unsupported() -> SqlSurfaceError {
     SqlSurfaceError::feature_not_supported(
         "EXPLAIN is not supported for a generate_series derived table",
+    )
+}
+
+/// JOIN を本文に持つ派生表は `EXPLAIN` の段の木を持たない（`0A000`）。
+pub(crate) fn join_body_explain_unsupported() -> SqlSurfaceError {
+    SqlSurfaceError::feature_not_supported(
+        "EXPLAIN is not supported for a derived table with a JOIN body",
     )
 }
 
@@ -33115,6 +33283,9 @@ fn explain_cte_target(
                     }
                     if matches!(slot.source, CteSlotSource::Series(_)) {
                         return Err(series_explain_unsupported());
+                    }
+                    if matches!(slot.source, CteSlotSource::Join(_)) {
+                        return Err(join_body_explain_unsupported());
                     }
                     if let CteSlotSource::Scan(scan) = &slot.source {
                         if scan.distinct_on.is_some() {

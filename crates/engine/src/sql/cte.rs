@@ -113,7 +113,11 @@ impl CteDef {
     /// インライン展開できず、常に具体化経路で評価する CTE か（tail・窓・集計の本文。SQL-62・
     /// Issue #1862・#1863）。
     pub(crate) fn requires_materialization(&self) -> bool {
-        self.tail.is_some() || matches!(self.body, CteBody::Aggregate(_) | CteBody::Series(_))
+        self.tail.is_some()
+            || matches!(
+                self.body,
+                CteBody::Aggregate(_) | CteBody::Series(_) | CteBody::Join(_)
+            )
     }
 
     /// 本文の FROM のリレーション名（SELECT・集計・データ変更 CTE の対象表のいずれも）。
@@ -124,6 +128,8 @@ impl CteDef {
             CteBody::DataModifying(b) => b.target_table.as_str(),
             // 系列は表・ビュー・CTE を読まない。
             CteBody::Series(_) => "",
+            // JOIN は複数の relation を読むため 1 つの名前を持たない。
+            CteBody::Join(_) => "",
         }
     }
 
@@ -132,7 +138,10 @@ impl CteDef {
     pub(crate) fn select_body(&self) -> Option<&ParsedViewBody> {
         match &self.body {
             CteBody::Select(body) => Some(body),
-            CteBody::Aggregate(_) | CteBody::DataModifying(_) | CteBody::Series(_) => None,
+            CteBody::Aggregate(_)
+            | CteBody::DataModifying(_)
+            | CteBody::Series(_)
+            | CteBody::Join(_) => None,
         }
     }
 
@@ -154,6 +163,8 @@ pub(crate) enum CteBody {
     /// 組み込みの `generate_series` を FROM に持つ派生表の本文。文は FROM の関数呼び出しの
     /// [`super::allowlist::Statement::BufferedView`]。利用者の CTE には現れない。
     Series(Box<super::allowlist::Statement>),
+    /// JOIN を本文に持つ派生表の本文（文は [`super::allowlist::Statement::Join`]）。利用者の CTE には現れない。
+    Join(Box<super::allowlist::Statement>),
 }
 
 /// 構造検証済みの DML 本文（既存の DML 検証済み型をそのまま保持する）。
@@ -277,6 +288,11 @@ pub(crate) fn resolve_relation(
         // （`sql::allowlist` が組む `BufferedView`・JOIN の slot）以外から名前解決された場合は、ここで
         // 1 箇所だけ固定文言の `0A000` で拒否する（連鎖・InlineOnly 文脈・具体化の本文構築を含む）。
         if def.requires_materialization() {
+            if matches!(def.body, CteBody::Join(_)) {
+                return Err(SqlSurfaceError::feature_not_supported(
+                    "a derived table with a JOIN body cannot be referenced here",
+                ));
+            }
             if matches!(def.body, CteBody::Series(_)) {
                 return Err(SqlSurfaceError::feature_not_supported(
                     "a generate_series derived table cannot be referenced here",

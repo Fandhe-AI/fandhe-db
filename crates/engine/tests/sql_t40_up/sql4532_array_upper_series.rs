@@ -409,30 +409,308 @@ fn contexts_without_series_support_stay_unsupported() {
     }
 }
 
-/// pgjdbc の原文に残る形（JOIN を本文に持つ派生表・派生表を含む文の `$n`・派生表の中の
-/// `current_schemas`）は受理していない。
+/// pgjdbc の原文に残る形（派生表を含む文の `$n` の残り・派生表の中の `current_schemas`）は受理していない。
 // tracked: #4532
 #[test]
-fn join_bodies_and_parameters_stay_unsupported() {
+fn other_parameters_with_a_derived_table_stay_unsupported() {
     let (core, _g) = world("sql4532-remaining", false);
-    let mut s = session_for("alice");
-    let out = run(
-        &core,
-        &mut s,
-        "SELECT * FROM ns LEFT JOIN (SELECT a.id FROM ns AS a JOIN ns AS b USING (id)) AS d ON true",
-    );
-    assert!(out.starts_with("42601|"), "{out}");
-    let out = run(
-        &core,
-        &mut s,
-        "SELECT * FROM (SELECT current_schemas(true) FROM generate_series(1, 2)) AS r",
-    );
-    assert!(out.starts_with("0A000|"), "{out}");
     let err = core
         .parse_sql_prepared(&format!("SELECT * FROM {SERIES} AS r WHERE r = $1"))
         .map(|_| ())
         .expect_err("$n with a derived table");
     assert_eq!(err.wire_code(), "42601");
+}
+
+/// 派生表の中の `current_schemas` は、JOIN を本文に持つ形でも受理していない。
+// tracked: #4530
+#[test]
+fn current_schemas_inside_a_derived_table_stays_unsupported() {
+    let (core, _g) = world("sql4532-schemas", false);
+    let mut s = session_for("alice");
+    for sql in [
+        "SELECT * FROM (SELECT current_schemas(true) FROM generate_series(1, 2)) AS r",
+        "SELECT * FROM (SELECT a.id FROM ns AS a JOIN ns AS b USING (id) \
+         WHERE a.nspname = ANY(current_schemas(true))) AS d",
+    ] {
+        let out = run(&core, &mut s, sql);
+        assert!(out.starts_with("0A000|"), "{sql}: {out}");
+    }
+}
+
+/// pgjdbc の `TypeInfoCache` と同じ、系列を JOIN した派生表を包んで外側の表へ LEFT JOIN する形。
+fn pgjdbc_shape() -> String {
+    format!(
+        "SELECT t.id, d.r FROM t LEFT JOIN (SELECT n.id AS nsid, r.r FROM ns AS n \
+         JOIN {SERIES} AS r USING (nspname)) AS d ON t.id = d.nsid ORDER BY d.r, t.id DESC"
+    )
+}
+
+#[test]
+fn derived_table_with_a_join_body_returns_pg_rows() {
+    let (core, _g) = world("sql4532-body", false);
+    let mut s = session_for("alice");
+    let mut q = |sql: String| run(&core, &mut s, &sql);
+    assert_eq!(
+        q(pgjdbc_shape()),
+        int_rows(&[&[Some(1), Some(1)], &[Some(2), Some(2)]])
+    );
+    assert_eq!(
+        q(format!("{} LIMIT 1", pgjdbc_shape())),
+        int_rows(&[&[Some(1), Some(1)]])
+    );
+    // 単独の派生表・系列を含まない本文・列名リスト・カンマ結合。
+    assert_eq!(
+        q("SELECT * FROM (SELECT a.id, b.nspname FROM ns AS a JOIN ns AS b USING (id)) AS d(i, n) \
+           WHERE i < 3 ORDER BY i"
+            .into()),
+        "rows [[SignedInteger(1), Text(\"public\")], [SignedInteger(2), Text(\"s0\")]]"
+    );
+    assert_eq!(
+        q(
+            "SELECT d.x, d.y FROM (SELECT a.id AS x, b.id AS y FROM ns AS a, ns AS b \
+           WHERE a.id = b.id) AS d ORDER BY d.x LIMIT 2"
+                .into()
+        ),
+        int_rows(&[&[Some(1), Some(1)], &[Some(2), Some(2)]])
+    );
+    // 派生表を先頭要素にする本文と、入れ子の JOIN 本文。
+    assert_eq!(
+        q(format!(
+            "SELECT d.r FROM (SELECT x.r FROM (SELECT y.r FROM {SERIES} AS y JOIN ns AS m \
+             USING (nspname)) AS x JOIN ns AS n ON x.r = n.id) AS d ORDER BY d.r"
+        )),
+        int_rows(&[&[Some(1)], &[Some(2)]])
+    );
+    // 外部結合の NULL 補完と空の結果。
+    for (kind, rows) in [
+        (
+            "LEFT",
+            int_rows(&[&[Some(1), Some(1)], &[Some(2), Some(2)], &[Some(3), None]]),
+        ),
+        (
+            "RIGHT",
+            int_rows(&[&[Some(1), Some(1)], &[Some(2), Some(2)]]),
+        ),
+        (
+            "FULL",
+            int_rows(&[&[Some(1), Some(1)], &[Some(2), Some(2)], &[Some(3), None]]),
+        ),
+    ] {
+        assert_eq!(
+            q(format!(
+                "SELECT d.a, d.b FROM (SELECT n.id AS a, r.r AS b FROM ns AS n {kind} JOIN \
+                 {SERIES} AS r USING (nspname)) AS d ORDER BY d.a"
+            )),
+            rows,
+            "{kind}"
+        );
+    }
+    assert_eq!(
+        q("SELECT * FROM (SELECT a.id FROM ns AS a JOIN ns AS b USING (id) WHERE a.nspname = 'x') \
+           AS d"
+            .into()),
+        "rows []"
+    );
+    assert_eq!(
+        q("SELECT count(*) FROM (SELECT a.id FROM ns AS a CROSS JOIN ns AS b) AS d".into()),
+        "rows [[Integer(9)]]"
+    );
+}
+
+#[test]
+fn derived_table_with_a_join_body_matches_extended_protocol() {
+    let (core, _g) = world("sql4532-body-ext", false);
+    let mut s = session_for("alice");
+    let mut t = core.new_session_transaction();
+    for sql in [
+        pgjdbc_shape(),
+        "SELECT * FROM (SELECT a.id, b.nspname FROM ns AS a JOIN ns AS b USING (id)) AS d".into(),
+    ] {
+        let simple = run(&core, &mut s, &sql);
+        assert!(simple.starts_with("rows"), "{sql}: {simple}");
+        assert_eq!(
+            verdict(&wire_ext(&core, "alice", &mut s, &mut t, &sql)),
+            simple,
+            "{sql}"
+        );
+    }
+}
+
+const JOIN_BODY_SHAPE: &str = "0A000|feature not supported: a derived table with a JOIN body \
+     supports only column references and WHERE";
+
+/// JOIN を本文に持つ派生表は、列参照と `WHERE` だけを受理する。
+// intentional: docs/design/system-catalog-tenant-boundary.md
+#[test]
+fn other_join_body_forms_are_rejected() {
+    let (core, _g) = world("sql4532-body-rej", false);
+    auto(
+        &core,
+        "alice",
+        "CREATE TABLE col (id BIGINT PRIMARY KEY, v TEXT COLLATE \"und-x-icu\")",
+    );
+    let mut s = session_for("alice");
+    let join = "FROM ns AS a JOIN ns AS b USING (id)";
+    for body in [
+        format!("SELECT * {join}"),
+        format!("SELECT count(*) AS n {join}"),
+        format!("SELECT a.id {join} GROUP BY a.id"),
+        format!("SELECT DISTINCT a.id {join}"),
+        format!("SELECT DISTINCT ON (a.id) a.id {join}"),
+        format!("SELECT a.id {join} ORDER BY a.id"),
+        format!("SELECT a.id {join} LIMIT 1"),
+        format!("SELECT a.id {join} OFFSET 1"),
+    ] {
+        let sql = format!("SELECT * FROM ({body}) AS d");
+        assert_eq!(run(&core, &mut s, &sql), JOIN_BODY_SHAPE, "{sql}");
+    }
+    for (sql, expected) in [
+        (
+            format!("WITH w AS (SELECT id FROM ns) SELECT * FROM (SELECT a.id FROM w AS a JOIN ns AS b USING (id)) AS d"),
+            "0A000|feature not supported: a derived table with a JOIN body cannot read a CTE",
+        ),
+        (
+            "SELECT * FROM (SELECT a.id FROM col AS a JOIN ns AS b USING (id)) AS d".to_string(),
+            "0A000|feature not supported: a derived table with a JOIN body cannot read a collated column",
+        ),
+        (
+            format!("SELECT * FROM (SELECT id FROM (SELECT a.id {join}) AS x) AS d"),
+            "0A000|feature not supported: a derived table with a JOIN body cannot be referenced here",
+        ),
+    ] {
+        assert_eq!(run(&core, &mut s, &sql), expected, "{sql}");
+    }
+    for (sql, code) in [
+        (
+            format!("SELECT * FROM (SELECT a.id {join}) AS d(i, j)"),
+            "42P10",
+        ),
+        (
+            format!("SELECT * FROM (SELECT a.id, count(*) OVER () AS n {join}) AS d"),
+            "42601",
+        ),
+        (
+            format!("EXPLAIN SELECT * FROM (SELECT a.id {join}) AS d"),
+            "42601",
+        ),
+        (
+            format!("EXPLAIN SELECT ns.id FROM ns JOIN (SELECT a.id {join}) AS d USING (id)"),
+            "0A000",
+        ),
+        (
+            format!("CREATE VIEW vw AS SELECT * FROM (SELECT a.id {join}) AS d"),
+            "42601",
+        ),
+        (
+            format!("CREATE TABLE ct AS SELECT * FROM (SELECT a.id {join}) AS d"),
+            "42601",
+        ),
+        (
+            format!("DECLARE c CURSOR FOR SELECT * FROM (SELECT a.id {join}) AS d"),
+            "42601",
+        ),
+        (
+            format!("SELECT * FROM (SELECT a.id {join}) AS d FOR UPDATE"),
+            "0A000",
+        ),
+        (
+            "SELECT * FROM (SELECT b.id FROM ns AS b JOIN pg_catalog.pg_class AS c \
+             ON c.oid = b.id) AS d"
+                .to_string(),
+            // JOIN の文法はスキーマ修飾の表名を読まない（通常の JOIN と同じ）。
+            "42601",
+        ),
+    ] {
+        let out = run(&core, &mut s, &sql);
+        assert!(out.starts_with(&format!("{code}|")), "{sql}: {out}");
+    }
+}
+
+/// 本文だけが読む表の権限も検査し、他テナントの行の有無で応答が変わらない。
+#[test]
+fn join_body_reads_only_the_callers_rows() {
+    let observe = |core: &EngineCore| {
+        let mut s = session_for("alice");
+        [
+            pgjdbc_shape(),
+            "SELECT * FROM (SELECT a.id, b.body FROM t AS a JOIN t AS b USING (id)) AS d".into(),
+        ]
+        .iter()
+        .map(|q| run(core, &mut s, q))
+        .collect::<Vec<_>>()
+    };
+    let (alone, _g1) = world("sql4532-body-alone", false);
+    let (shared, _g2) = world("sql4532-body-shared", true);
+    let seen = observe(&shared);
+    assert!(seen.iter().all(|r| r.starts_with("rows")), "{seen:?}");
+    assert_eq!(seen, observe(&alone));
+}
+
+/// 本文だけで読む表の `SELECT` 権限も要る。
+#[test]
+fn join_body_requires_privileges_on_the_tables_it_reads() {
+    let (core, _g) = world("sql4532-body-acl", false);
+    let run_as = |s: &mut SessionState, sql: &str| run(&core, s, sql);
+    let mut operator = session_for("alice");
+    operator.allow_ddl();
+    for sql in ["CREATE ROLE ra", "CREATE ROLE rb"] {
+        let out = run_as(&mut operator, sql);
+        assert!(!out.contains('|'), "{sql}: {out}");
+    }
+    // 付与は束縛ロール 1（DDL 許可）で行い、ロール 2（rb）で読む。
+    let mut owner = SessionState::default();
+    assert!(owner.bind_resolution_tenant("alice"));
+    owner.bind_role_ids(1, 1);
+    owner.allow_ddl();
+    let out = run_as(&mut owner, "GRANT SELECT ON ns TO rb");
+    assert!(!out.contains('|'), "{out}");
+    let mut acl = SessionState::default();
+    assert!(acl.bind_resolution_tenant("alice"));
+    acl.bind_role_ids(2, 2);
+    let sql = "SELECT ns.id FROM ns JOIN (SELECT a.id FROM ns AS a JOIN t AS b USING (id)) AS d \
+               USING (id) ORDER BY ns.id LIMIT 1";
+    let denied = run_as(&mut acl, sql);
+    assert!(denied.starts_with("42501"), "{denied}");
+    let out = run_as(&mut owner, "GRANT SELECT ON t TO rb");
+    assert!(!out.contains('|'), "{out}");
+    assert_eq!(run_as(&mut acl, sql), int_rows(&[&[Some(1)]]));
+}
+
+/// 内側の件数は結果行数上限に従い、外側の `LIMIT` があっても切り詰めず `54000`。
+#[test]
+fn join_body_output_is_bounded_by_the_result_row_limit() {
+    let (core, _g) = world("sql4532-body-cap", false);
+    let core = core.with_result_limits(engine::result_limits::ResultLimits::new(2));
+    let mut s = session_for("alice");
+    let out = run(
+        &core,
+        &mut s,
+        "SELECT * FROM (SELECT a.id FROM ns AS a JOIN ns AS b USING (id)) AS d LIMIT 1",
+    );
+    assert!(out.starts_with("54000|"), "{out}");
+}
+
+/// DDL を積んだ Tx では、JOIN の入力は読める。単独の形は固定の拒否。
+// tracked: #3533
+#[test]
+fn join_body_inside_a_transaction_with_ddl() {
+    let (core, _g) = world("sql4532-body-txn", false);
+    let body = "(SELECT a.id FROM ns AS a JOIN ns AS b USING (id))";
+    for (sql, expected) in [
+        (
+            format!("SELECT ns.id FROM ns JOIN {body} AS d USING (id) ORDER BY ns.id LIMIT 1"),
+            int_rows(&[&[Some(1)]]),
+        ),
+        (format!("SELECT * FROM {body} AS d"), "0A000|".to_string()),
+    ] {
+        let mut s = session_for("alice");
+        let mut t = core.new_session_transaction();
+        tx_ok(&core, &mut s, &mut t, "BEGIN");
+        tx_ok(&core, &mut s, &mut t, "CREATE SCHEMA s1");
+        let out = verdict(&tx_as(&core, "alice", &mut s, &mut t, &sql));
+        assert!(out.starts_with(&expected), "{sql}: {out}");
+        tx_ok(&core, &mut s, &mut t, "ROLLBACK");
+    }
 }
 
 /// 他テナントの行・同名の関数の有無で、結果も拒否も変わらない。

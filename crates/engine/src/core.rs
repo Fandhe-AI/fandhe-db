@@ -3173,22 +3173,29 @@ fn buffered_body_tables(stmt: &crate::sql::allowlist::Statement, out: &mut Vec<S
         Statement::Select(v) => out.push(v.table_name().to_string()),
         Statement::Aggregate(v) => out.push(v.table_name().to_string()),
         Statement::Scan(v) => out.push(v.table_name().to_string()),
-        Statement::Join(v) => {
-            out.extend(crate::sql::join::collect_join_tables(v));
-            // Issue #3324: LATERAL 派生表を本文に持つビューの CTE 入力（slot）が読む表も含める
-            // （照合の検査が内側の表を取りこぼさない）。
-            if let Some(inputs) = v.cte_inputs.as_deref() {
-                for slot in &inputs.slots {
-                    if let crate::sql::allowlist::CteSlotSource::Scan(scan) = &slot.source {
-                        out.push(scan.table_name().to_string());
-                    }
-                }
-            }
-        }
+        Statement::Join(v) => buffered_join_tables(v, out),
         Statement::SetOperation(v) => crate::sql::set_op::collect_branch_tables(&v.tree, out),
         Statement::BufferedView(v) => buffered_body_tables(&v.body, out),
         Statement::RecursiveCte(v) => recursive_cte_tables(v, out),
         _ => {}
+    }
+}
+
+/// JOIN が読む表の名前を、CTE 入力（slot）の内側まで集める（照合の検査が内側の表を取りこぼさない。
+/// LATERAL 派生表・JOIN を本文に持つ派生表）。
+fn buffered_join_tables(join: &crate::sql::allowlist::ValidatedJoin, out: &mut Vec<String>) {
+    use crate::sql::allowlist::CteSlotSource;
+    out.extend(crate::sql::join::collect_join_tables(join));
+    let Some(inputs) = join.cte_inputs.as_deref() else {
+        return;
+    };
+    for slot in &inputs.slots {
+        match &slot.source {
+            CteSlotSource::Scan(scan) => out.push(scan.table_name().to_string()),
+            CteSlotSource::Join(inner) => buffered_join_tables(inner, out),
+            // 親の slot は同じ一覧に含まれる。系列は表を読まない。
+            CteSlotSource::Derived { .. } | CteSlotSource::Series(_) => {}
+        }
     }
 }
 
@@ -18903,6 +18910,30 @@ impl EngineCore {
                 budget.charge_result(&result)?;
                 result
             }
+            // 出力行は JOIN の実行器が `budget` へ計上済みのため、結果を重ねて計上しない。
+            CteSlotSource::Join(join) => {
+                let schemas =
+                    table_schemas_in(read_txn, &crate::sql::join::collect_join_tables(join))?;
+                match join.cte_inputs.as_deref() {
+                    Some(inner) => self.execute_cte_join(
+                        ctx, session, read_txn, join, inner, limits, schemas, budget,
+                    )?,
+                    None => crate::sql::join::execute_with_cte_inputs(
+                        read_txn,
+                        ctx,
+                        &schemas,
+                        join,
+                        session.udfs(),
+                        self.group_by_limits,
+                        self.join_limits,
+                        limits,
+                        &crate::sql::join::CteIdColumns::new(),
+                        Vec::new(),
+                        budget,
+                        self.correlated_limits,
+                    )?,
+                }
+            }
             CteSlotSource::Derived { from, layer } => {
                 // tail CTE の `LIMIT` 省略（`limit_implicit`）は `OFFSET` 適用後の件数で上限を判定し、
                 // 明示 `LIMIT`（`limit_explicit`）は `ORDER BY`／`LIMIT` 適用後の件数（設定値の範囲で
@@ -19040,6 +19071,20 @@ impl EngineCore {
                 .describe_parsed_in_session_src(
                     session,
                     &ParsedSql::Statement(Statement::Scan((**scan).clone())),
+                    skip_vector_literal_validation,
+                    &[],
+                    limits,
+                    snap,
+                    None,
+                    writer,
+                )?
+                .ok_or_else(|| SqlSurfaceError::Internal {
+                    detail: "internal error".to_string(),
+                })?,
+            CteSlotSource::Join(join) => self
+                .describe_parsed_in_session_src(
+                    session,
+                    &ParsedSql::Statement(Statement::Join((**join).clone())),
                     skip_vector_literal_validation,
                     &[],
                     limits,
@@ -21561,6 +21606,9 @@ impl EngineCore {
             }
             CteSlotSource::Series(_) => {
                 return Err(crate::sql::allowlist::series_explain_unsupported())
+            }
+            CteSlotSource::Join(_) => {
+                return Err(crate::sql::allowlist::join_body_explain_unsupported())
             }
         };
         crate::sql::cte_explain::cte_input_node(relation, source, slot.shared, tree)

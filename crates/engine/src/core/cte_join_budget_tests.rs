@@ -235,3 +235,31 @@ fn series_slot_checks_argument_arrays_before_evaluating_them() {
     core.cte_join_budget_cap_for_test = Some(300_000);
     assert_eq!(run(&core, &sql).expect_err("argument").wire_code(), "54000");
 }
+
+/// JOIN を本文に持つ派生表は、入れ子を含めて文の予算 1 つを共有する。1 段ぶんだけ収まる上限では、
+/// 入れ子にした文が `54000` になる。
+#[test]
+fn join_body_slots_share_the_statement_budget() {
+    let (mut core, _g) = open();
+    let one = "SELECT d.id FROM docs d JOIN (SELECT a.id, b.body FROM docs a JOIN docs b \
+               USING (id)) AS x ON d.id = x.id LIMIT 1";
+    let two = "SELECT d.id FROM docs d JOIN (SELECT y.id, y.body FROM \
+               (SELECT a.id, b.body FROM docs a JOIN docs b USING (id)) AS y \
+               JOIN docs c ON y.id = c.id) AS x ON d.id = x.id LIMIT 1";
+    let smallest_passing = |core: &mut EngineCore, sql: &str| {
+        let mut cap = 4_000usize;
+        loop {
+            core.cte_join_budget_cap_for_test = Some(cap);
+            match run(core, sql) {
+                Ok(_) => return cap,
+                Err(e) => assert_eq!(e.wire_code(), "54000", "{sql}: {e}"),
+            }
+            cap += 2_000;
+        }
+    };
+    let one_cap = smallest_passing(&mut core, one);
+    let two_cap = smallest_passing(&mut core, two);
+    assert!(two_cap > one_cap, "{one_cap} {two_cap}");
+    core.cte_join_budget_cap_for_test = Some(one_cap);
+    assert_eq!(run(&core, two).expect_err("nested").wire_code(), "54000");
+}
