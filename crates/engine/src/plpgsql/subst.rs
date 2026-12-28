@@ -506,7 +506,7 @@ fn charge(total: &mut usize, n: usize) -> Result<(), SqlSurfaceError> {
 /// 変数参照の位置にあった元のトークンから、出力列名として使う名前を取る（`rec.f` はフィールド名）。
 fn alias_name(tok: &Token) -> Option<&str> {
     match tok {
-        Token::Ident(n) => Some(n.as_str()),
+        Token::Ident(n) | Token::QuotedNull(n) => Some(n.as_str()),
         Token::QualifiedIdent { name, .. } => Some(name.as_str()),
         _ => None,
     }

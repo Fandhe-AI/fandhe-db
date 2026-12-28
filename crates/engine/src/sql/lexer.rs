@@ -582,7 +582,7 @@ pub(crate) const STORED_BODY_BOOL_LITERAL_MARKER: &str = "/*fandhe:bool-literal*
 pub(crate) fn requote_legacy_value_function_columns(tokens: &mut [Token]) {
     for slot in tokens.iter_mut() {
         if let Token::Ident(w) = slot {
-            if is_value_function_keyword(w) {
+            if is_quote_sensitive_keyword(w) {
                 *slot = Token::QuotedNull(std::mem::take(w));
             }
         }
@@ -731,6 +731,24 @@ pub(crate) fn is_value_function_keyword(s: &str) -> bool {
     .any(|k| s.eq_ignore_ascii_case(k))
 }
 
+/// セッションの識別情報を返す括弧なし値関数の予約語か（大小無視。SQL-37・Issue #4609）。
+pub(crate) fn is_session_identity_keyword(s: &str) -> bool {
+    [
+        "current_user",
+        "session_user",
+        "user",
+        "current_role",
+        "current_catalog",
+    ]
+    .iter()
+    .any(|k| s.eq_ignore_ascii_case(k))
+}
+
+/// 引用の有無で意味が変わる語（[`is_value_function_keyword`] と [`is_session_identity_keyword`]）。
+pub(crate) fn is_quote_sensitive_keyword(s: &str) -> bool {
+    is_value_function_keyword(s) || is_session_identity_keyword(s)
+}
+
 /// [`tokenize`] と同一だが、二重引用符付き `NULL` を [`Token::QuotedNull`] として返す版
 /// （Issue #1524）。値位置で裸の `NULL` と引用付き `"NULL"` を区別する必要がある
 /// INSERT／UPDATE／CREATE TABLE／ALTER TABLE の許可リスト検証経路だけが使う。
@@ -753,7 +771,7 @@ pub fn demote_quoted_null(tokens: Vec<Token>) -> Vec<Token> {
             // 引用付き `NULL` だけを `Ident` へ戻す）。
             // `DISTINCT ON` のキー位置の `"true"`／`"false"`／`"null"` は列参照の印を残す。
             Token::QuotedNull(s)
-                if !is_value_function_keyword(&s)
+                if !is_quote_sensitive_keyword(&s)
                     && !s.eq_ignore_ascii_case("ARRAY")
                     && !(in_key
                         && ["true", "false", "null"]
@@ -1078,7 +1096,7 @@ fn tokenize_impl(
                     || content.eq_ignore_ascii_case("CASE")
                     || (is_create_function_head(&tokens)
                         && (is_clause_word(content) || is_standard_body_started(&tokens)))))
-                || is_value_function_keyword(content)
+                || is_quote_sensitive_keyword(content)
             {
                 // 引用付きの `NULL`・`DEFAULT`（`VALUES` 要素の `DEFAULT` キーワードと区別する。
                 // SQL-50・Issue #1730）・`ARRAY`（配列コンストラクタと区別する。TABLE-35・Issue #1602）・

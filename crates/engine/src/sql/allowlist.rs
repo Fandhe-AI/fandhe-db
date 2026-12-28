@@ -21143,7 +21143,7 @@ fn escape_string_literal(s: &str) -> String {
 fn render_column_name(column: &str) -> String {
     if column.eq_ignore_ascii_case("true")
         || column.eq_ignore_ascii_case("false")
-        || ValueFunctionKind::from_keyword(column).is_some()
+        || crate::sql::lexer::is_quote_sensitive_keyword(column)
     {
         format!("\"{column}\"")
     } else {

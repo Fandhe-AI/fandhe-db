@@ -1517,7 +1517,15 @@ fn push_token(b: &mut HashInputBuilder, t: &crate::sql::lexer::Token) -> Result<
                 Keyword::Limit => 7,
             });
         }
+        // 裸のセッション値の語は値、引用付き（下の `QuotedNull`）は名前。引用付きは引用の印を
+        // 持たなかった時のバイト列（タグ 2）を保ち、裸の語は別のタグにして衝突させない（RECOVER-10）。
+        Token::Ident(s) if crate::sql::lexer::is_session_identity_keyword(s) => {
+            push_token_str(b, 40, s)?
+        }
         Token::Ident(s) => push_token_str(b, 2, s)?,
+        Token::QuotedNull(s) if crate::sql::lexer::is_session_identity_keyword(s) => {
+            push_token_str(b, 2, s)?
+        }
         Token::QuotedBoolWord(s) => push_token_str(b, 3, s)?,
         Token::QuotedCollationName(s) => push_token_str(b, 4, s)?,
         Token::QuotedDollarUser => b.push_u8(5),
@@ -8440,6 +8448,15 @@ mod quoted_identity_word_hash_tests {
 
     fn hex(h: ContentHash) -> String {
         h.as_bytes().iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn bare_and_quoted_identity_words_hash_differently() {
+        let hash = |sql: &str| {
+            let tokens = tokenize_marked(sql).unwrap();
+            hex(for_update_from(&tokens).unwrap())
+        };
+        assert_ne!(hash("SELECT user FROM t"), hash("SELECT \"user\" FROM t"));
     }
 
     #[test]

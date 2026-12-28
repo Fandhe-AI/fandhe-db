@@ -276,7 +276,7 @@ pub(crate) fn normalize(tokens: Vec<Token>) -> Result<Vec<Token>, SqlSurfaceErro
                 }
                 out.push(if leaf {
                     Token::QuotedBoolWord(name.clone())
-                } else if crate::sql::lexer::is_value_function_keyword(name) {
+                } else if crate::sql::lexer::is_quote_sensitive_keyword(name) {
                     Token::QuotedNull(name.clone())
                 } else {
                     Token::Ident(name.clone())

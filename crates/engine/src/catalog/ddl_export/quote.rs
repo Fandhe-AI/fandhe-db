@@ -24,7 +24,7 @@ fn check_name<E>(name: &str) -> Result<(), SchemaDdlError<E>> {
     let special = ["null", "array", "default", "true", "false"]
         .iter()
         .any(|w| name.eq_ignore_ascii_case(w))
-        || crate::sql::lexer::is_value_function_keyword(name);
+        || crate::sql::lexer::is_quote_sensitive_keyword(name);
     if !plain || special {
         return Err(unsupported(
             "identifier",

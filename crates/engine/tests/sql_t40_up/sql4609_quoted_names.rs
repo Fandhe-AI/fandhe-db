@@ -217,3 +217,47 @@ fn quoted_identity_words_behave_like_ordinary_names() {
     // `current_catalog` は予約ロール名ではない。
     assert_eq!(got.len(), 4 * role_statements.len(), "{got:#?}");
 }
+
+/// 拡張クエリの `$n` の型推論・束縛も、引用付きの名前を普通の名前と同じに扱う。
+#[test]
+fn quoted_identity_words_infer_parameters_like_ordinary_names() {
+    const WITH_PARAM: &[&str] = &[
+        "INSERT INTO c (id, {n}) VALUES (2, $1) USING OPERATION_ID 'p1'",
+        "SELECT id FROM c WHERE {n} = $1",
+        "SELECT id FROM c WHERE $1 = {n}",
+        "SELECT id FROM c WHERE {n} IN ($1) ORDER BY {n}",
+        "SELECT a.id FROM c a JOIN c b ON a.id = b.id WHERE a.{n} = $1",
+        "UPDATE c SET {n} = $1 WHERE {n} = 'x' USING OPERATION_ID 'p2'",
+        "DELETE FROM c WHERE {n} = $1 USING OPERATION_ID 'p3'",
+    ];
+    let run_all = |name: &str| -> Vec<String> {
+        let (core, _g) = new_core(&format!("sql4609-params-{name}"));
+        let mut s = session_for("alice");
+        let q = format!("\"{name}\"");
+        for sql in [
+            "CREATE TABLE c (id BIGINT PRIMARY KEY, {n} TEXT)",
+            "INSERT INTO c (id, {n}) VALUES (1, 'x') USING OPERATION_ID 'o1'",
+        ] {
+            run(&core, &mut s, &sql.replace("{n}", &q));
+        }
+        WITH_PARAM
+            .iter()
+            .map(|template| {
+                let sql = template.replace("{n}", &q);
+                let result = core
+                    .parse_sql_prepared(&sql)
+                    .and_then(|p| core.bind_prepared(&p, &[Some(b"x".to_vec())]))
+                    .and_then(|p| core.execute_parsed_in_session(&ctx("alice"), &mut s, &p));
+                format!("{template} => {}", verdict(&result).replace(name, "?"))
+            })
+            .collect()
+    };
+    let control = run_all("plain_u");
+    assert!(
+        control.iter().any(|l| l.contains("=> rows [[")),
+        "{control:#?}"
+    );
+    for name in NAMES {
+        assert_eq!(run_all(name), control, "{name}");
+    }
+}

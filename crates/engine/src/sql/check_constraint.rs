@@ -194,7 +194,8 @@ pub(crate) fn render_expr(expr: &Expr) -> String {
         Expr::Ident(name) => {
             // 列名 `null` も裸で出すと再解析で `Expr::Null` に化ける（単純 CASE の被演算子・
             // 比較値は NULL リテラルを許す文脈。Issue #3279）ため引用して出す。
-            if ValueFunctionKind::from_keyword(name).is_some() || name.eq_ignore_ascii_case("null")
+            if crate::sql::lexer::is_quote_sensitive_keyword(name)
+                || name.eq_ignore_ascii_case("null")
             {
                 format!("\"{name}\"")
             } else {

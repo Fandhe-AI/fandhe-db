@@ -974,6 +974,16 @@ struct CreationResolution {
     self_refs: Vec<usize>,
 }
 
+/// 作成名として扱う綴り。引用付きのセッション値の語（`"user"` 等）は `QuotedNull` で来る。
+/// その他の `QuotedNull`（`"null"`・`"current_date"` 等）は対象外のまま（呼び出し先が `0A000`）。
+fn creation_name_of(token: &Token) -> Option<&str> {
+    match token {
+        Token::Ident(n) => Some(n),
+        Token::QuotedNull(n) if crate::sql::lexer::is_session_identity_keyword(n) => Some(n),
+        _ => None,
+    }
+}
+
 /// 作成系 DDL（`CREATE TABLE`／`VIEW`／`SEQUENCE`／`TYPE`・CTAS）の未修飾の作成対象名を、`search_path` の先頭が
 /// 自テナントの SCHEMA なら内部キー（`#<schema_id>.<name>`）へ置き換える対象として返す（Issue #3196）。
 /// 修飾名 `q1.t` の解決後と同じトークン列になるので、以降の ACL・実行は修飾形と同じ経路に乗る。
@@ -994,7 +1004,7 @@ fn resolve_creation_name(
     // `CREATE TYPE <名> AS ENUM (..)`（Issue #3288）。型名は relation の位置走査に載らないため、3 語目を
     // 作成名として直接扱う。作成先の判定・書き換えは表・SEQUENCE と同じ（自己参照は無い）。
     if crate::sql::allowlist::is_create_type_statement(tokens) {
-        let Some(Token::Ident(name)) = tokens.get(2) else {
+        let Some(name) = tokens.get(2).and_then(creation_name_of) else {
             return Ok(None);
         };
         if name.starts_with('#') || crate::sql::relation_name::collides_with_syntax_word(name) {
@@ -1010,7 +1020,7 @@ fn resolve_creation_name(
             CreateTarget::Schema(schema_id) => Some(
                 RelationKey::InSchema {
                     schema_id,
-                    name: name.clone(),
+                    name: name.to_string(),
                 }
                 .encode(),
             ),
@@ -1035,7 +1045,7 @@ fn resolve_creation_name(
     else {
         return Ok(None);
     };
-    let Some(Token::Ident(name)) = tokens.get(pos.index) else {
+    let Some(name) = tokens.get(pos.index).and_then(creation_name_of) else {
         return Ok(None);
     };
     if name.starts_with('#') || crate::sql::relation_name::collides_with_syntax_word(name) {
@@ -1057,7 +1067,7 @@ fn resolve_creation_name(
             CreateTarget::Schema(schema_id) => Some(
                 RelationKey::InSchema {
                     schema_id,
-                    name: name.clone(),
+                    name: name.to_string(),
                 }
                 .encode(),
             ),
@@ -1081,8 +1091,7 @@ fn resolve_creation_name(
                 .is_some_and(
                     |t| matches!(t, Token::Ident(w) if w.eq_ignore_ascii_case("REFERENCES")),
                 );
-            if after_references && matches!(tokens.get(p.index), Some(Token::Ident(n)) if n == name)
-            {
+            if after_references && tokens.get(p.index).and_then(creation_name_of) == Some(name) {
                 self_refs.push(p.index);
             }
         }
