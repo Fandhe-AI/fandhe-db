@@ -930,6 +930,13 @@ fn error_contract_is_identical_for_all_tenants() {
         // 集計形の式キーは `GROUP BY` キー以外の列で `42803`。`DISTINCT ON` の無い式・距離の
         // `ORDER BY` は従来の応答。
         (format!("SELECT DISTINCT ON (a.id + 1) a.grp, count(*) {J_BASE} GROUP BY a.grp"), "42803"),
+        // 後ろのキーの未知列は、前のキーの `42803` より先に返す。
+        (format!("SELECT DISTINCT ON (upper(a.owner), upper(a.nope)) a.grp {J_BASE} GROUP BY a.grp"), "42703"),
+        (format!("SELECT DISTINCT ON (upper(a.nope)) a.grp {J_BASE} GROUP BY a.grp ORDER BY upper(a.owner)"), "42703"),
+        (format!("SELECT DISTINCT ON (upper(a.owner), count(a.nope)) a.grp {J_BASE} GROUP BY a.grp"), "42703"),
+        (format!("SELECT DISTINCT ON (a.owner, a.nope) a.grp {J_BASE} GROUP BY a.grp"), "42703"),
+        (format!("SELECT DISTINCT ON (upper(a.owner), z.id) a.grp {J_BASE} GROUP BY a.grp"), "42P01"),
+        (format!("SELECT DISTINCT ON (upper(a.owner), id) a.grp {J_BASE} GROUP BY a.grp"), "42702"),
         (format!("SELECT a.grp, a.id, a.owner {J_BASE} ORDER BY a.id + 1"), "42601"),
         (format!("SELECT DISTINCT ON (a.grp) a.grp, a.id, a.owner {J_BASE} ORDER BY a.grp, a.embedding <-> '[0,0]'"), "42601"),
         // `INTERVAL` 等の並べ替えられない結果型。

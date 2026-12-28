@@ -1993,6 +1993,43 @@ fn ungrouped_column() -> SqlSurfaceError {
     }
 }
 
+/// キー 1 つの名前解決（と序数の範囲検査）だけを行う。
+///
+/// 全キーをこれに通してから束縛し、後ろのキーの未知・曖昧な列を前のキーの `42803` より
+/// 先に返す。出力名・集計項目名に一致する非修飾名は列として解決しない。
+fn check_aggregate_key_names(
+    names: &AggNames<'_>,
+    b: &Binder<'_, '_>,
+    key: &JoinOrderKey,
+) -> Result<(), SqlSurfaceError> {
+    let refs: &[ColumnRef] = match &key.target {
+        JoinKeyTarget::Column(colref) => {
+            let is_output_name = colref.qualifier().is_none()
+                && (names.key_aliases.iter().any(|(_, a)| a == colref.name())
+                    || names.item_names.iter().any(|n| n == colref.name()));
+            if is_output_name {
+                &[]
+            } else {
+                std::slice::from_ref(colref)
+            }
+        }
+        JoinKeyTarget::Ordinal(position) => {
+            let position = *position;
+            let in_list = usize::try_from(position).is_ok_and(|p| p >= 1 && p <= names.out.len());
+            if !in_list {
+                return Err(SqlSurfaceError::OrderByPositionNotInSelectList { position });
+            }
+            &[]
+        }
+        JoinKeyTarget::Expr { refs, .. } => refs,
+        JoinKeyTarget::Aggregate { arg, .. } => arg.as_slice(),
+    };
+    for colref in refs {
+        b.scope.resolve(colref)?;
+    }
+    Ok(())
+}
+
 /// 式キーを束縛して [`AggKeys::exprs`] の添字を返す。参照はすべて `GROUP BY` キー列でなければ
 /// `42803`。
 fn bind_aggregate_expr_key(
@@ -2337,6 +2374,11 @@ fn build_aggregate_shape(
         item_names: &item_names,
         distinct_on: validated.distinct_on.is_some(),
     };
+    if let Some(on_keys) = &validated.distinct_on {
+        for key in validated.order_by.iter().chain(on_keys) {
+            check_aggregate_key_names(&names, b, key)?;
+        }
+    }
     let mut agg_keys = AggKeys {
         udfs,
         items: &mut items,
