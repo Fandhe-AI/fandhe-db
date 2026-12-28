@@ -148,17 +148,24 @@ fn copy_cursor_and_insert_select_carry_the_resolved_value() {
     assert!(rows.len() == 1 && rows[0].ends_with('s'), "{rows:?}");
 }
 
-/// 書き込み文の `RETURNING` と行ロック句つき `SELECT` も、拡張クエリで Execute 時点の値を返す。
+/// 書き込み文の `RETURNING`・行ロック句つき `SELECT`・JOIN も、拡張クエリで Execute 時点の値を返す。
 #[test]
 fn extended_query_write_and_locking_select_follow_the_current_path() {
     for query in [
         "UPDATE n SET ns = 'public' WHERE ns = 'public' RETURNING current_schema()",
         "SELECT current_schema() FROM n FOR UPDATE",
+        // 結合 DML の WHERE の葉。
+        "UPDATE n SET ns = 'public' FROM m WHERE n.id = m.id AND n.ns <> current_schema() \
+         OR n.id = m.id AND n.ns = 'public' RETURNING current_schema()",
+        // JOIN の選択リストの定数項目。
+        "SELECT current_schema() FROM n a JOIN m b ON a.id = b.id",
     ] {
         let (mut alice, _g) = setup();
         for sql in [
             "CREATE TABLE n (id BIGINT PRIMARY KEY, ns TEXT);",
             "INSERT INTO n (id, ns) VALUES (1, 'public') USING OPERATION_ID 'op-1';",
+            "CREATE TABLE m (id BIGINT PRIMARY KEY);",
+            "INSERT INTO m (id) VALUES (1) USING OPERATION_ID 'op-m';",
             "CREATE SCHEMA s;",
         ] {
             simple(&mut alice, sql);
@@ -180,4 +187,32 @@ fn extended_query_write_and_locking_select_follow_the_current_path() {
             "{query}"
         );
     }
+}
+
+/// 簡易クエリの JOIN の定数項目と `MERGE` の条件。
+#[test]
+fn simple_query_join_and_merge_resolve_the_current_path() {
+    let (mut alice, _g) = setup();
+    for sql in [
+        "CREATE TABLE n (id BIGINT PRIMARY KEY, ns TEXT);",
+        "INSERT INTO n (id, ns) VALUES (1, 's') USING OPERATION_ID 'op-1';",
+        "CREATE TABLE m (id BIGINT PRIMARY KEY);",
+        "INSERT INTO m (id) VALUES (1) USING OPERATION_ID 'op-m';",
+        "CREATE SCHEMA s;",
+        "SET search_path = s, public;",
+    ] {
+        simple(&mut alice, sql);
+    }
+    let rows = collect(
+        &mut alice,
+        "SELECT current_schema() FROM public.n a JOIN public.m b ON a.id = b.id;",
+    );
+    assert!(rows.len() == 1 && rows[0].ends_with('s'), "{rows:?}");
+    simple(
+        &mut alice,
+        "MERGE INTO public.n USING public.m b ON n.id = b.id AND n.ns = current_schema() \
+         WHEN MATCHED THEN UPDATE SET ns = 'hit';",
+    );
+    let rows = collect(&mut alice, "SELECT ns FROM public.n;");
+    assert!(rows.len() == 1 && rows[0].ends_with("hit"), "{rows:?}");
 }

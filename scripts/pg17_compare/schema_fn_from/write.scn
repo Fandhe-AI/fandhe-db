@@ -19,7 +19,14 @@ Q UPDATE public.d4530 SET ns = current_schema() FROM public.e4530 b WHERE d4530.
 Q MERGE INTO public.d4530 USING public.e4530 b ON d4530.id = b.id WHEN MATCHED AND b.id = 2 THEN UPDATE SET ns = current_schema() WHEN NOT MATCHED THEN INSERT (id, ns) VALUES (b.id, current_schema())
 Q DELETE FROM public.d4530 USING public.e4530 b WHERE d4530.id = b.id AND d4530.id = 5 RETURNING current_schema()
 Q SELECT id, ns FROM public.d4530 ORDER BY id
-# === データ変更 CTE の副文
+Q UPDATE public.d4530 SET ns = 'z' FROM public.e4530 b WHERE d4530.id = b.id AND d4530.ns = current_schema()
+Q UPDATE public.d4530 SET ns = 'ne' FROM public.e4530 b WHERE d4530.id = b.id AND d4530.ns <> current_schema() RETURNING d4530.id
+Q UPDATE public.d4530 SET ns = 'no' FROM public.e4530 b WHERE d4530.id = b.id AND NOT (current_schema() = b.ns OR b.ns IS NULL) RETURNING d4530.id
+Q UPDATE public.d4530 SET ns = 'any' FROM public.e4530 b WHERE d4530.id = b.id AND b.ns = ANY (current_schemas(false)) RETURNING d4530.id
+Q DELETE FROM public.d4530 USING public.e4530 b WHERE d4530.id = b.id AND b.ns >= current_schema() AND b.id = 5 RETURNING d4530.id
+Q MERGE INTO public.d4530 USING public.e4530 b ON d4530.id = b.id AND b.ns = current_schema() WHEN MATCHED THEN UPDATE SET ns = 'm'
+Q SELECT id, ns FROM public.d4530 ORDER BY id
+Q DELETE FROM public.d4530 USING public.e4530 b WHERE d4530.id = b.id AND NOT (b.ns = ANY (current_schemas(false)))
 Q WITH x AS (UPDATE public.d4530 SET ns = current_schema() WHERE id > 8 AND id < 10 RETURNING current_schema() AS s) SELECT s FROM x
 # === 行ロック句
 Q SELECT id FROM public.d4530 WHERE ns = current_schema() ORDER BY id FOR UPDATE
@@ -28,7 +35,6 @@ Q SELECT id FROM public.d4530 WHERE ns = current_schema() ORDER BY id FOR UPDATE
 # === 型の違う代入・残る形
 Q UPDATE public.d4530 SET ns = current_schemas(false) WHERE id = 1
 Q INSERT INTO public.d4530 (id, ns) VALUES (50, current_schema())
-Q UPDATE public.d4530 SET ns = 'z' FROM public.e4530 b WHERE d4530.id = b.id AND d4530.ns = current_schema()
 Q SELECT id, ns FROM public.d4530 ORDER BY id
 # === 拡張クエリ（Parse の後の search_path の変更に追随する）
 P w1 UPDATE public.d4530 SET ns = 'public' WHERE id = 1 RETURNING current_schema()

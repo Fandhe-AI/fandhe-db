@@ -123,6 +123,15 @@ impl PostSort {
         Ok(true)
     }
 
+    /// 走査 `total` 行に `OFFSET`・`LIMIT` を適用したときに返る行数の上界（`WITH TIES` は全行）。
+    pub(crate) fn returned_upper_bound(&self, total: usize) -> usize {
+        let rest = total.saturating_sub(self.offset);
+        match self.limit {
+            Some(limit) if !self.with_ties => limit.min(rest),
+            _ => rest,
+        }
+    }
+
     pub(crate) fn apply(
         &self,
         mut result: QueryResult,

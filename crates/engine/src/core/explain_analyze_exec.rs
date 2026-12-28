@@ -120,6 +120,12 @@ impl EngineCore {
         mut run: impl FnMut(&mut SessionState, &ParsedSql) -> Result<SqlOutcome, SqlSurfaceError>,
     ) -> Result<SqlOutcome, SqlSurfaceError> {
         let exec = exec_parsed(ea);
+        // 内側に採番を持つ `INSERT ... SELECT` は未対応（`FROM` なしは計画の段が通るためここで拒否する）。
+        if let ParsedSql::InsertSelect(v) = &exec {
+            if super::insert_select_exec::insert_select_calls_sequence(session, v) {
+                return Err(crate::sql::sequence_scan::unsupported());
+            }
+        }
         // 部分クエリ述語の DML は暗黙トランザクションへの振り分けが要る。EXPLAIN DML の構文段が拒否済みで
         // 到達しない想定だが、振り分けを黙って飛ばさないための保険（fail-closed）。
         if Self::is_subquery_predicate_dml(&exec) {

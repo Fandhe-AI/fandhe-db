@@ -217,3 +217,13 @@ NULL 許容は NULL・DEFAULT の無い NOT NULL は `23502`）。`DEFAULT nextv
 `EXPLAIN INSERT ... SELECT` は実行せず、`insert` 段の下の `select` 段に内側 SELECT の計画を子として示す。列数・型の
 不一致は `bind_insert_select`（Describe・実行と共有）が返すため `wire_code` が一致する。暗黙 `LIMIT`（#2615）は
 内側の再検証に付けるため `limit: present` と表示される。詳細は [explain-search-engine-exposure.md](explain-search-engine-exposure.md) の #2051 追記。
+
+## Issue #4587 追記（内側の採番）
+
+内側が `nextval`／`currval` を持つ文（`insert_select_calls_sequence`）は、`execute_numbering_insert_select` が扱う。
+受理する形・拒否・PostgreSQL との差は `sequence-namespace-and-ledger.md`「Issue #4587 実装記録」。
+
+- 実行は束縛（`prepare_insert_select`）・内側の評価（走査と採番）・書き込み（`write_insert_select_rows`）の 3 段。
+  採番を持たない文も同じ段を使う。
+- 採番は台帳の照合・書き込みと同じ Tx で行う。autocommit の文は暗黙 Tx に載せる。
+- 内側の評価は、`SELECT` と同じ採番経路（`core/routine_call.rs`）に行数の上限と禁止する SEQUENCE を渡して使う。

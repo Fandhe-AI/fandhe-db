@@ -141,12 +141,17 @@ pub(crate) fn map_refs(
                 column: f(column)?,
                 negated: *negated,
             },
-            // 構文段は `SELECT` の JOIN でしか作らない葉（書き込みの結合条件は fail-closed）。
-            JoinWherePredicate::SchemaFn { .. } => {
-                return Err(SqlSurfaceError::Internal {
-                    detail: "unexpected JOIN leaf in a MERGE condition".to_string(),
-                })
-            }
+            JoinWherePredicate::SchemaFn {
+                column,
+                op,
+                any,
+                rhs,
+            } => JoinWherePredicate::SchemaFn {
+                column: f(column)?,
+                op: *op,
+                any: *any,
+                rhs: rhs.clone(),
+            },
             // MERGE の文法は生成しない。到達しても列参照だけを書き換えて形を保つ。
             JoinWherePredicate::Not(inner) => {
                 match map_refs(&JoinWhereExpr::Leaf((**inner).clone()), f)? {
