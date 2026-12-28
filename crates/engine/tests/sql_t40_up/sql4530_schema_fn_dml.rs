@@ -863,3 +863,54 @@ fn joined_dml_leaves_follow_path_and_parameters() {
     );
     tx_ok(&core, &mut s, &mut t, "ROLLBACK");
 }
+
+/// 結合 DML の葉を持つトリガ本体へも、外側の値は渡さない。
+// tracked: #4530
+#[test]
+fn trigger_bodies_with_joined_leaves_stay_closed() {
+    for (i, body) in [
+        "UPDATE blog SET ns = 'y' FROM m WHERE blog.id = m.id AND blog.ns = current_schema();",
+        "MERGE INTO blog USING m ON blog.id = m.id AND blog.ns = current_schema() \
+         WHEN MATCHED THEN DELETE;",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (core, _g) = world(&format!("sql4530-dml-trigger-join-{i}"), false);
+        for q in [
+            "CREATE TABLE blog (id BIGINT PRIMARY KEY, ns TEXT)",
+            "INSERT INTO blog (id, ns) VALUES (1, 's0')",
+            "CREATE TABLE s0.tr (id BIGINT PRIMARY KEY, ns TEXT)",
+            "INSERT INTO s0.tr (id, ns) VALUES (1, 'a')",
+        ] {
+            auto(&core, "alice", q);
+        }
+        let define = run(
+            &core,
+            &mut session_for("alice"),
+            &format!(
+                "CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN {body} RETURN NEW; END $$"
+            ),
+        );
+        if define.starts_with("42601|") || define.starts_with("0A000|") {
+            continue;
+        }
+        auto(
+            &core,
+            "alice",
+            "CREATE TRIGGER g BEFORE UPDATE ON s0.tr FOR EACH ROW EXECUTE FUNCTION f()",
+        );
+        let mut s = alice(&core);
+        for sql in [
+            "UPDATE s0.tr SET ns = 'q' WHERE id = 1",
+            "UPDATE s0.tr SET ns = current_schema() WHERE id = 1",
+        ] {
+            let r = run(&core, &mut s, sql);
+            assert!(
+                r.starts_with("42601|") || r.starts_with("0A000|"),
+                "{body} {sql}: {r}"
+            );
+        }
+        assert_eq!(rows(&core, "SELECT ns FROM public.blog"), texts(&["s0"]));
+    }
+}

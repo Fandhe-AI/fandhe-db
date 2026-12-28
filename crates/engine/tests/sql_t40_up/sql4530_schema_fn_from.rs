@@ -1543,6 +1543,11 @@ fn join_select_list_keeps_the_row_cap() {
                 base.starts_with("rows"),
                 "{items}{slice}: {got:.80} / {base:.80}"
             );
+            assert_eq!(
+                got.matches("], [").count(),
+                base.matches("], [").count(),
+                "{items}{slice}"
+            );
             if !base.starts_with("rows") {
                 assert_eq!(got, base, "{items}{slice}");
             }
@@ -1628,4 +1633,57 @@ fn join_select_list_closed_shapes() {
             "{sql}: {r}"
         );
     }
+}
+
+/// 定数項目だけの選択リストでも、本文の `ORDER BY`・`USING` は列を選ぶ JOIN と同じ行数になる。
+#[test]
+fn join_constant_only_list_follows_the_column_form() {
+    let (core, _g) = world("sql4530-join-const-only", false);
+    let mut s = session_for("alice");
+    for tail in [
+        "FROM public.n a JOIN public.m b ON a.id = b.id ORDER BY b.ns DESC LIMIT 2",
+        "FROM public.n a JOIN public.m b ON a.id = b.id ORDER BY b.ns",
+        "FROM public.n a JOIN public.m b USING (ns) ORDER BY ns",
+    ] {
+        let base = run(&core, &mut s, &format!("SELECT a.id {tail}"));
+        let got = run(&core, &mut s, &format!("SELECT current_schema() {tail}"));
+        assert!(base.starts_with("rows"), "{tail}: {base}");
+        assert!(got.starts_with("rows"), "{tail}: {got}");
+        assert_eq!(
+            got.matches("], [").count(),
+            base.matches("], [").count(),
+            "{tail}"
+        );
+    }
+    let locked = run(
+        &core,
+        &mut s,
+        "SELECT a.id, current_schema() FROM public.n a JOIN public.m b ON a.id = b.id FOR UPDATE",
+    );
+    assert!(!locked.starts_with("XX000"), "{locked}");
+}
+
+/// 一時表どうしの JOIN は列を選べば読めるが、定数項目を持つ形は一時側へ振り分けず閉じる。
+// tracked: #4530
+#[test]
+fn join_constant_items_stay_closed_on_temp_tables() {
+    let (core, _g) = world("sql4530-join-const-temp", false);
+    let mut s = session_for("alice");
+    for q in [
+        "CREATE TEMP TABLE t1 (id BIGINT PRIMARY KEY)",
+        "INSERT INTO t1 (id) VALUES (1)",
+        "CREATE TEMP TABLE t2 (id BIGINT PRIMARY KEY)",
+        "INSERT INTO t2 (id) VALUES (1)",
+    ] {
+        run(&core, &mut s, q);
+    }
+    let tail = "FROM t1 a JOIN t2 b ON a.id = b.id";
+    let base = run(&core, &mut s, &format!("SELECT a.id {tail}"));
+    assert!(base.starts_with("rows"), "{base}");
+    let got = run(
+        &core,
+        &mut s,
+        &format!("SELECT a.id, current_schema() {tail}"),
+    );
+    assert!(got.starts_with("0A000|"), "{got}");
 }

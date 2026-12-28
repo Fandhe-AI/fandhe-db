@@ -280,6 +280,7 @@ pub(crate) fn plan_outer(
         &view.column_aliases,
         &view.outer,
         udfs,
+        view.origin == crate::sql::allowlist::BufferedOrigin::JoinWindow,
     )?;
     // 集計結果行への窓（SQL-64・Issue #1898）: 外側の束縛のために本文の結果列を内部名へ
     // 改名しているため、利用者に見せる列名（`sum`・別名など）は改名前の本文列メタへ戻す。
@@ -314,6 +315,7 @@ pub(crate) fn plan_outer_parts(
     column_aliases: &[String],
     outer: &BufferedOuter,
     udfs: &UdfRegistry,
+    allow_schema_fns: bool,
 ) -> Result<OuterPlan, SqlSurfaceError> {
     // 列別名付きビュー（TABLE-41 (1)・Issue #1659）の層は、外側の束縛より前に本文の結果列を
     // 先頭から改名する。Describe と Execute はどちらもこの入口を通るため列名が一致する。
@@ -325,7 +327,9 @@ pub(crate) fn plan_outer_parts(
         renamed.as_slice()
     };
     match outer {
-        BufferedOuter::Rows(rows) => plan_rows(body_columns, view_name, rows, udfs),
+        BufferedOuter::Rows(rows) => {
+            plan_rows(body_columns, view_name, rows, udfs, allow_schema_fns)
+        }
         BufferedOuter::Aggregate(agg) => plan_aggregate(body_columns, agg, udfs),
     }
 }
@@ -408,11 +412,13 @@ fn meta_named(meta: &ColumnMeta, name: &str) -> ColumnMeta {
 /// 外側の式項目を本文の結果列（合成スキーマ）へ束縛する。
 /// - 受理: 組み込み関数だけの式と列参照（`*` との併用は不可）
 /// - 拒否: 本文が公開しない列（疑似列 `id` を含む）は `22000`、UDF 呼び出しは `42601`
+/// - `allow_schema_fns`: `current_schema` 系を許す（`join_schema_fn` が組む層だけが真にする）
 fn plan_items(
     body_columns: &[ColumnMeta],
     view_name: &str,
     items: &[SelectItem],
     udfs: &UdfRegistry,
+    allow_schema_fns: bool,
 ) -> Result<ItemsPlan, SqlSurfaceError> {
     let mut idents = HashSet::new();
     let mut expr_idents = HashSet::new();
@@ -427,8 +433,13 @@ fn plan_items(
                 idents.insert(n.clone());
             }
             SelectItem::Expr { expr, .. } => {
-                // `current_schema` 系は外側の組み立て側（`join_schema_fn`）だけが置ける。
-                if super::udf_call::first_non_builtin_call_with(expr, false, false, true).is_some()
+                if super::udf_call::first_non_builtin_call_with(
+                    expr,
+                    false,
+                    false,
+                    allow_schema_fns,
+                )
+                .is_some()
                 {
                     return Err(SqlSurfaceError::unsupported(
                         "only built-in functions are supported in expression projection items over this view",
@@ -498,6 +509,7 @@ fn plan_rows(
     view_name: &str,
     rows: &BufferedRows,
     udfs: &UdfRegistry,
+    allow_schema_fns: bool,
 ) -> Result<OuterPlan, SqlSurfaceError> {
     // 選択リストの集合返却関数: 本文の列を内部名で受け、展開で足す列を後ろへ並べて計画する。
     let srf_columns = match &rows.expand {
@@ -507,9 +519,13 @@ fn plan_rows(
     let source_columns = body_columns;
     let body_columns = srf_columns.as_deref().unwrap_or(body_columns);
     let items_plan = match &rows.projection {
-        Projection::Items(items) if rows.window_items.is_empty() => {
-            Some(plan_items(body_columns, view_name, items, udfs)?)
-        }
+        Projection::Items(items) if rows.window_items.is_empty() => Some(plan_items(
+            body_columns,
+            view_name,
+            items,
+            udfs,
+            allow_schema_fns,
+        )?),
         _ => None,
     };
     let (indices, metas) = match &items_plan {
@@ -738,7 +754,7 @@ pub(crate) fn plan_rows_layer(
             other => other.clone(),
         })
         .collect();
-    plan_rows(&unsigned_ids, view_name, rows, udfs)
+    plan_rows(&unsigned_ids, view_name, rows, udfs, false)
 }
 
 impl OuterPlan {
