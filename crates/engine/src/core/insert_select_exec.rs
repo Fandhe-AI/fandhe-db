@@ -261,12 +261,10 @@ impl EngineCore {
                     limit_injected: false,
                 },
             )?;
-            let source =
-                self.describe_insert_select_source(session, stmt, &self.result_limits, writer)?;
             let forbidden =
                 self.check_numbering_insert_target(ctx, write_txn, &stmt.table_name, &prepared)?;
             // 値に依らない変換・列指定の拒否は、書き込み段と同じ関数を空の行で通して採番の前に返す。
-            let plan = ConversionPlan::build(&prepared.schema, &prepared.targets, &source)?;
+            let plan = ConversionPlan::build(&prepared.schema, &prepared.targets, &bound.source)?;
             rows_to_bound_inserts(
                 &stmt.table_name,
                 &prepared.schema,

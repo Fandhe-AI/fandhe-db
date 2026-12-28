@@ -10839,23 +10839,6 @@ impl EngineCore {
             })
     }
 
-    /// 内側 SELECT の結果列メタ（Describe と同じ導出）。
-    fn describe_insert_select_source(
-        &self,
-        session: &crate::sql::mode::SessionState,
-        stmt: &crate::sql::allowlist::ValidatedInsertSelect,
-        limits: &crate::result_limits::ResultLimits,
-        writer: Option<&redb::WriteTransaction>,
-    ) -> Result<Vec<crate::sql::exec::ColumnMeta>, crate::sql::allowlist::SqlSurfaceError> {
-        self.describe_insert_select_source_with(
-            session,
-            stmt,
-            &crate::sql::parser::LiteralSkip::NONE,
-            limits,
-            writer,
-        )
-    }
-
     /// `INSERT ... SELECT` の束縛（SQL-51・Issue #1732）。挿入先スキーマと内側 SELECT の結果列メタ
     /// （既存の Describe で導出）を突き合わせ、列数・型の不整合を拒否する。実行腕・Describe 腕が呼ぶ。
     /// 内側とのスナップショット一致は要求しない（実行時の再検証は後続 Issue が write txn 内で行う）。
