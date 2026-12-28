@@ -222,7 +222,59 @@ const CASES: &[Case] = &[
         "CREATE VIEW v (a, b) AS SELECT id, m FROM u",
         Some("42P01"),
     ),
+    // 別名なしの `CASE` は `ELSE` の式から列名が決まる（Issue #4608）。
+    (
+        "case name after sequence",
+        &["CREATE SEQUENCE zz"],
+        "CREATE VIEW v AS SELECT id, CASE WHEN id = 11 THEN 9 ELSE n END FROM t LIMIT 10",
+        None,
+    ),
+    (
+        "case name over table created in tx",
+        &["CREATE TABLE w (id BIGINT PRIMARY KEY, k BIGINT)"],
+        "CREATE VIEW v AS SELECT id, CASE WHEN id = 41 THEN 9 ELSE k END FROM w LIMIT 10",
+        None,
+    ),
+    (
+        "duplicate case name without ddl",
+        &[],
+        "CREATE VIEW v AS SELECT n, CASE WHEN id = 1 THEN 9 ELSE n END FROM t LIMIT 10",
+        Some("42701"),
+    ),
+    (
+        "duplicate case name after sequence",
+        &["CREATE SEQUENCE zz"],
+        "CREATE VIEW v AS SELECT n, CASE WHEN id = 1 THEN 9 ELSE n END FROM t LIMIT 10",
+        Some("42701"),
+    ),
+    (
+        "duplicate case name over added column",
+        &["ALTER TABLE t ADD COLUMN z BIGINT"],
+        "CREATE VIEW v AS SELECT z, CASE WHEN id = 1 THEN 9 ELSE z END FROM t LIMIT 10",
+        Some("42701"),
+    ),
 ];
+
+/// 検査できない DDL の後は、別名なしの `CASE` のビューも固定文言で拒否する（重複検査を省いて通さない）。
+// tracked: #3533
+#[test]
+fn case_named_view_is_rejected_after_unwired_ddl() {
+    let (_c, _g, obs) = target(
+        "sql3750-case-blocked",
+        &["ALTER TABLE u RENAME TO u2"],
+        "CREATE VIEW v AS SELECT n, CASE WHEN id = 1 THEN 9 ELSE n END FROM t LIMIT 10",
+        false,
+    );
+    assert_eq!(
+        obs,
+        Obs::Err(
+            "0A000",
+            "not supported inside an explicit transaction: CREATE VIEW with a CASE column named \
+             from its ELSE expression is not supported after DDL inside a transaction block yet"
+                .to_string()
+        )
+    );
+}
 
 #[test]
 fn matrix_matches_the_oracle_and_pins_absolute_codes() {

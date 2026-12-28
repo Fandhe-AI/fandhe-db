@@ -223,6 +223,9 @@ mod view_precheck_source_tests;
 // 保存済みビュー本文の `DISTINCT ON` の互換性（SQL-25・Issue #4586）。
 #[cfg(test)]
 mod view_stored_distinct_on_tests;
+// 別名なしの `CASE` を持つ保存済みビュー本文の互換性（SQL-26・Issue #4608）。
+#[cfg(test)]
+mod view_stored_case_name_tests;
 // commit 記録（SQL-38・Issue #2404）。
 #[cfg(test)]
 mod commit_log_tests;
@@ -16216,7 +16219,8 @@ impl EngineCore {
     ) -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
         use crate::sql::allowlist::SqlSurfaceError;
         let aliases = stmt.column_aliases();
-        if aliases.is_empty() {
+        // 別名リストが無くても、`CASE` の名前を `ELSE` から決めた本文は重複を `42701` にする。
+        if aliases.is_empty() && !stmt.case_names_from_else {
             return Ok(());
         }
         let names = match writer {

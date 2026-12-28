@@ -422,6 +422,8 @@ TABLE-41 (1) のポインタ。TABLE-18 の RLS 契約（参照したセッシ�
 - 判定順序は「構文 → 本文サイズ → DDL 権限（`42501`）→ カタログ判定」を保つ。`*` の本文・評価後射影形の
   本文との長さ突合と最終名の重複検査（`42701`）は権限ゲートの後（`EngineCore::check_create_view_column_aliases`）。
   権限のない主体へ列構成を返さない
+- 別名リストが無くても、`CASE` の列名を `ELSE` の式から決めた文は同じ重複検査を通す（Issue #4608。
+  [case-coalesce-nullif.md](case-coalesce-nullif.md)「既定の列名」）
 
 ### 出力列の規則
 

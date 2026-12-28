@@ -611,6 +611,18 @@ fn quoted_bool_word_after_join_on(tokens: &[Token], i: usize) -> bool {
 /// 真偽リテラルとして保存した本文（マーカーあり）を保存形式の段階で区別する。
 pub(crate) const STORED_BODY_BOOL_LITERAL_MARKER: &str = "/*fandhe:bool-literal*/ ";
 
+/// `CASE` の列名を `ELSE` の式から決める版が保存した本文の印（SQL-26）。印の無い本文は旧名で読む。
+/// [`STORED_BODY_BOOL_LITERAL_MARKER`] と併せて付く場合は、その後ろに置く。
+pub(crate) const STORED_BODY_CASE_NAME_MARKER: &str = "/*fandhe:case-name*/ ";
+
+/// 保存本文が [`STORED_BODY_CASE_NAME_MARKER`] を持つか。
+pub(crate) fn has_case_name_marker(input: &str) -> bool {
+    input
+        .strip_prefix(STORED_BODY_BOOL_LITERAL_MARKER)
+        .unwrap_or(input)
+        .starts_with(STORED_BODY_CASE_NAME_MARKER)
+}
+
 /// 旧版が引用なしで保存した `"current_date"` 等の列参照を引用付きトークンへ戻す
 /// （SQL-37・Issue #1586）。新版の保存本文（ビュー・CHECK）は列名位置で必ず引用付きにし、
 /// 値関数そのものは保存しない（CHECK は値関数を禁止）ため、保存本文中の未引用の値関数
@@ -633,21 +645,54 @@ pub(crate) fn requote_legacy_value_function_columns(tokens: &mut [Token]) {
 /// `true`／`false` を `QuotedBoolWord`（列述語）へ戻す。マーカー付きの本文（新版が保存した、
 /// 未引用が真偽リテラルを意味する形式）は戻さない。`= true` のような値位置は対象外。
 /// 呼び出し元は `sql::view`（参照時）・カタログのビュー本文検査・作成時の自己検証。
+/// 名前の無い `CASE` の項目には以前の既定列名を補う（Issue #4608）。
 pub(crate) fn tokenize_stored_view_body(input: &str) -> Result<Vec<Token>, LexError> {
+    tokenize_stored_view_body_pinned(input).map(|(tokens, _)| tokens)
+}
+
+/// [`tokenize_stored_view_body`] が名前を補った本文だけ、補った後の本文テキストを返す
+/// （DDL エクスポート用。復元先で列名が変わらないようにする）。
+pub(crate) fn repinned_stored_view_body(input: &str) -> Option<String> {
+    let (tokens, pinned) = tokenize_stored_view_body_pinned(input).ok()?;
+    if !pinned {
+        return None;
+    }
+    let mut sql = render_tokens(&tokens)?;
+    if input.starts_with(STORED_BODY_BOOL_LITERAL_MARKER) {
+        sql.insert_str(0, STORED_BODY_BOOL_LITERAL_MARKER);
+    }
+    Some(sql)
+}
+
+fn tokenize_stored_view_body_pinned(input: &str) -> Result<(Vec<Token>, bool), LexError> {
     let mut tokens = tokenize_impl(input, false, true, true, None)?;
     requote_legacy_value_function_columns(&mut tokens);
-    if input.starts_with(STORED_BODY_BOOL_LITERAL_MARKER) {
-        return Ok(tokens);
-    }
-    for i in bare_bool_leaf_positions(&tokens) {
-        if let Some(slot) = tokens.get_mut(i) {
-            if let Token::Ident(w) = slot {
-                let word = std::mem::take(w);
-                *slot = Token::QuotedBoolWord(word);
+    if !input.starts_with(STORED_BODY_BOOL_LITERAL_MARKER) {
+        for i in bare_bool_leaf_positions(&tokens) {
+            if let Some(slot) = tokens.get_mut(i) {
+                if let Token::Ident(w) = slot {
+                    let word = std::mem::take(w);
+                    *slot = Token::QuotedBoolWord(word);
+                }
             }
         }
     }
-    Ok(tokens)
+    let pinned = !has_case_name_marker(input)
+        && super::case_item_name::pin_legacy_case_item_names(&mut tokens);
+    Ok((tokens, pinned))
+}
+
+/// 列名 `name` を `AS` の直後へ置くトークン。裸で書くと別の意味になる語は引用形にする。
+pub(crate) fn alias_name_token(name: String) -> Token {
+    if ["null", "array", "default"]
+        .iter()
+        .any(|w| name.eq_ignore_ascii_case(w))
+        || is_value_function_keyword(&name)
+    {
+        Token::QuotedNull(name)
+    } else {
+        Token::Ident(name)
+    }
 }
 
 /// 新版が保存する本文に [`STORED_BODY_BOOL_LITERAL_MARKER`] が必要か（述語葉位置に未引用の

@@ -9,6 +9,8 @@
 
 ### Changed
 
+- `AS` の無い `CASE` の既定の列名を、PostgreSQL 17 と同じく `ELSE` の式の名前（無ければ `case`）にした（Issue #4608・SQL-26 ポインタ。[case-coalesce-nullif.md](docs/design/case-coalesce-nullif.md)「既定の列名」）。`CASE` を包む `CAST` も同じ。公開 API の形の変更はない。
+  BREAKING CHANGE: 結果・CTAS・新しいビュー・CTE の列名が `case` から変わる。同じ名前の `ORDER BY`・`DISTINCT ON` は入力列ではなく `CASE` の値を指し、同名の別の出力があれば `42702`、ウィンドウ関数との併用は `42601` になる。その名前を修飾付きと修飾なしの列キーの両方で書く形（`ORDER BY a, t.a`・`DISTINCT ON (a) ... ORDER BY t.a`）も `42601`。新しいビューは列名が重複すれば `42701`、既存ビューを同じ本文で `CREATE OR REPLACE` すると `42P16`。保存済みのビューと表の列名は変わらない。SQL／PL 関数の本文で列名 `"case"` を参照する形は書き換えが要る。
 - `set_config()`・`current_setting()` の引数の引用付き `"null"`・`"true"`・`"false"` を、定数ではなく列参照として拒否するようにした（Issue #4597・SQL-43 ポインタ。範囲は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P4 の実装（#4528）」）。公開 API の変更はない。
   BREAKING CHANGE: 従来は成功した形（`set_config('TimeZone', "null", false)` で既定へ戻す、`current_setting("null")` が NULL を返す、ルーチン本体の同じ形など）が `42601`・`42703`・`0A000` になる。もとから拒否だった形も、`UNION` の枝や定義の文脈などで SQLSTATE が変わる。
 - `current_schema()`・`current_schemas()` を結合 DML（`UPDATE ... FROM`・`DELETE ... USING`）の `WHERE`、`MERGE` の `ON`・`WHEN ... AND`、JOIN の選択リストで受理した（Issue #4530・TABLE-27 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P6 の実装（#4530）」）。公開 API の変更はない。

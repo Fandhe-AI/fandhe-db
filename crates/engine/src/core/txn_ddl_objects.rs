@@ -37,7 +37,7 @@ fn internal() -> SqlSurfaceError {
 }
 
 /// write txn の Describe から見えない・名前の結線が未対応の状態を積んだ Tx か（`recreated` を除く）。
-/// 真なら、DDL 後の `CREATE VIEW`（列別名・CHECK OPTION）は writer を取る前に
+/// 真なら、DDL 後の `CREATE VIEW`（列別名・CHECK OPTION・`ELSE` から名前を決める `CASE`）は writer を取る前に
 /// 固定文言の `0A000` で拒否する。作り直し（`recreated`）の後でも、これらの検査は旧定義・確定済みの ACL を
 /// 読まず write txn だけを読むため閉じない。
 pub(super) fn view_definition_precheck_blocked(txn: &SessionTransaction<'_>) -> bool {
@@ -97,16 +97,22 @@ impl EngineCore {
                 if stmt.or_replace() {
                     return self.execute_create_or_replace_view_in_txn(ctx, session, txn, stmt);
                 }
-                let needs_catalog_precheck = !stmt.column_aliases().is_empty()
+                let declares_aliases_or_check = !stmt.column_aliases().is_empty()
                     || !matches!(stmt.check_option(), ViewCheckOption::None);
-                // 列別名の突合・`WITH CHECK OPTION` の宣言検査はカタログを読む（Issue #3750・SQL-80）。DDL を
+                // `ELSE` から `CASE` の名前を決める本文は、別名が無くても出力列名の重複を検査する（Issue #4608）。
+                let needs_catalog_precheck = declares_aliases_or_check || stmt.case_names_from_else;
+                // 列別名と `CASE` 由来の列名の突合・`WITH CHECK OPTION` の宣言検査はカタログを読む（Issue #3750・SQL-80）。DDL を
                 // 積む前（`!has_ddl`）は writer 保持中の確定済みカタログが write txn の起点と一致するため従来どおり
                 // 確定済みカタログで行い、積んだ後は共有 write txn の上で行う（下の `precheck_writer`）。
                 // write txn の Describe から見えない・名前の結線が未対応の状態（関数・権限等の guarded・`removed`・
                 // SCHEMA の DDL）を積んだ Tx は、確定済みの古い内容で通さず writer を取る前に固定文言で拒否する。
                 if needs_catalog_precheck && view_definition_precheck_blocked(txn) {
                     return Err(SqlSurfaceError::transaction_feature_not_supported(
-                        "CREATE VIEW with column aliases or CHECK OPTION is not supported after DDL inside a transaction block yet",
+                        if declares_aliases_or_check {
+                            "CREATE VIEW with column aliases or CHECK OPTION is not supported after DDL inside a transaction block yet"
+                        } else {
+                            "CREATE VIEW with a CASE column named from its ELSE expression is not supported after DDL inside a transaction block yet"
+                        },
                     ));
                 }
                 txn.ensure_writer(ctx)?;
