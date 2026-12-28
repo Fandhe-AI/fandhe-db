@@ -123,6 +123,58 @@ const STATEMENTS: &[&str] = &[
     "SELECT {n} FROM c",
     "SELECT id FROM c",
     "RESET ROLE",
+    // その他の名前の位置
+    "CREATE ROLE {n}",
+    "GRANT SELECT ON c TO {n}",
+    "REVOKE SELECT ON c FROM {n}",
+    "GRANT {n} TO r",
+    "SET ROLE {n}",
+    "RESET ROLE",
+    "ALTER ROLE {n} RENAME TO renamed_role",
+    "DROP ROLE renamed_role",
+    "CREATE SCHEMA {n}",
+    "SET search_path TO {n}, public",
+    "CREATE TABLE in_named (n INTEGER)",
+    "SELECT current_schema()",
+    "SET search_path TO public",
+    "DROP SCHEMA {n} CASCADE",
+    "CREATE SEQUENCE {n}",
+    "SELECT nextval('{raw}')",
+    "DROP SEQUENCE {n}",
+    "CREATE FUNCTION {n}(a INTEGER) RETURNS INTEGER AS 'a'",
+    "SELECT {n}(1)",
+    "DROP FUNCTION {n}",
+    "CREATE FUNCTION g({n} INTEGER) RETURNS INTEGER AS '\"{raw}\" + 1'",
+    "SELECT g(1)",
+    "CREATE VIEW {n} AS SELECT id FROM c",
+    "SELECT id FROM {n}",
+    "DROP VIEW {n}",
+    "CREATE MATERIALIZED VIEW {n} AS SELECT id FROM c",
+    "SELECT id FROM {n}",
+    "DROP MATERIALIZED VIEW {n}",
+    "CREATE TYPE {n} AS ENUM ('a')",
+    "CREATE TABLE ty (v {n})",
+    "CREATE INDEX {n} ON c (id)",
+    "DROP INDEX {n}",
+    "ALTER TABLE c ADD CONSTRAINT {n} CHECK (id > 0)",
+    "ALTER TABLE c DROP CONSTRAINT {n}",
+    "CREATE TRIGGER {n} AFTER INSERT ON c FOR EACH ROW EXECUTE FUNCTION g()",
+    "ALTER TABLE c RENAME TO {n}",
+    "TRUNCATE TABLE {n} USING OPERATION_ID 'tr'",
+    "ALTER TABLE {n} RENAME TO c",
+    "CREATE TABLE ct AS SELECT {n} FROM c USING OPERATION_ID 'ctas'",
+    "SELECT {n} FROM ct",
+    "CREATE TABLE fk (id BIGINT PRIMARY KEY, {n} BIGINT REFERENCES c (id))",
+    "CREATE TABLE u (id BIGINT PRIMARY KEY, {n} TEXT, UNIQUE ({n}))",
+    "SELECT {n} FROM u WHERE {n} = ANY (ARRAY['x'])",
+    "SELECT {n} FROM c WHERE {n} BETWEEN 'a' AND 'z'",
+    "SELECT {n} FROM c WHERE NOT ({n} = 'x' OR {n} IS NULL)",
+    "SELECT {n} FROM c WHERE ({n}, id) = ('x', 1)",
+    "SELECT {n}, count(*) FROM c GROUP BY {n} HAVING count(*) > 0 ORDER BY {n}",
+    "SELECT id FROM c a WHERE {n} = (SELECT max({n}) FROM c)",
+    "SELECT id FROM c, LATERAL (SELECT c.{n} AS z) AS l",
+    "SELECT d.z FROM c, LATERAL (SELECT {n} AS z FROM c c2 LIMIT 1) AS d",
+    "WITH d AS (DELETE FROM c WHERE {n} = 'none' RETURNING {n}) SELECT {n} FROM d USING OPERATION_ID 'cte'",
 ];
 
 /// 対照の名前 `plain_u` と違う結果になる文だけを `(名前, 文 => 結果)` で返す。
@@ -146,5 +198,22 @@ fn differences() -> Vec<String> {
 #[test]
 fn quoted_identity_words_behave_like_ordinary_names() {
     let got = differences();
-    assert!(got.is_empty(), "{}", got.join("\n"));
+    // 予約ロール名の拒否だけが普通の名前と異なる。
+    let role_statements = [
+        "CREATE ROLE {n}",
+        "SET ROLE {n}",
+        "ALTER ROLE {n} RENAME TO renamed_role",
+        "DROP ROLE renamed_role",
+    ];
+    let unexpected: Vec<&String> = got
+        .iter()
+        .filter(|line| {
+            !role_statements
+                .iter()
+                .any(|r| line.contains(&format!(": {r} =>")))
+        })
+        .collect();
+    assert!(unexpected.is_empty(), "{unexpected:#?}");
+    // `current_catalog` は予約ロール名ではない。
+    assert_eq!(got.len(), 4 * role_statements.len(), "{got:#?}");
 }
