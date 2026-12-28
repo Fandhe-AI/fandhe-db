@@ -567,7 +567,7 @@ pub(super) fn is_null_rejecting(pred: &JoinWherePredicate) -> bool {
         | JoinWherePredicate::BoolColumn { .. }
         | JoinWherePredicate::InList { .. }
         | JoinWherePredicate::ColumnCompare { .. }
-        // 数値リテラルとの比較も strict（DML 専用の葉。SELECT 計画器は入口で拒否する）。
+        // 数値リテラルとの比較も strict（DML と、SELECT の JOIN の WHERE の整数等値が作る）。
         | JoinWherePredicate::NumericCompare { .. }
         // 値が NULL（該当 SCHEMA なし）でも偽になる（`ALL` は構文段が作らない）。
         | JoinWherePredicate::SchemaFn { .. } => true,
@@ -659,8 +659,10 @@ fn has_compare(expr: &JoinWhereExpr) -> bool {
     }
 }
 
-/// 部分木に DML 専用の葉（[`JoinWherePredicate::NumericCompare`]・[`JoinWherePredicate::IsNull`]・
-/// [`JoinWherePredicate::Not`]）が含まれるか。新しい葉は網羅 `match` で分類を強制する。
+/// 部分木に [`JoinWherePredicate::NumericCompare`]・[`JoinWherePredicate::IsNull`]・
+/// [`JoinWherePredicate::Not`] の葉が含まれるか。`IsNull`・`Not` は DML だけが作り、`NumericCompare` は
+/// `SELECT` の JOIN の WHERE の整数等値（最上位の `AND` の要素だけ）も作る。新しい葉は網羅 `match` で
+/// 分類を強制する。
 pub(super) fn contains_dml_only_leaf(expr: &JoinWhereExpr) -> bool {
     match expr {
         JoinWhereExpr::Leaf(p) => match p {
@@ -1025,9 +1027,9 @@ pub(super) fn build_plan<'a>(
             detail: "JOIN relation/step count is inconsistent".to_string(),
         });
     }
-    // 多重防御: DML 専用の葉（数値リテラル比較・`IS [NOT] NULL`。Issue #3295）は SELECT の JOIN
-    // の文法が生成しない。WHERE には畳み込み source の source 側述語（`dml_plan`）として現れうるため
-    // 受理し（非 strict な葉は下の振り分けで必ず残余へ回す）、ON 条件にはどの経路でも現れないため拒否する。
+    // 多重防御: 数値リテラル比較・`IS [NOT] NULL`・否定の葉は、ここで扱う ON 条件には現れないため拒否する。
+    // WHERE には、SELECT の整数等値（最上位の `AND` の要素だけ）と、畳み込み source の source 側述語
+    // （`dml_plan`）として現れうるため受理する（非 strict な葉は下の振り分けで必ず残余へ回す）。
     if validated.steps.iter().any(|st| match &st.condition {
         crate::sql::allowlist::JoinCondition::On(e) => contains_dml_only_leaf(e),
         _ => false,
@@ -1235,6 +1237,35 @@ pub(super) fn build_plan<'a>(
         // 列参照エラー（未知列・曖昧列・未知修飾子）を、振り分けより前にすべて確定させる。
         for c in &conjuncts {
             refs_mask(c, &b.scope)?;
+        }
+        // `SELECT` の整数等値の葉は、実表の整数列と `id` だけを受理する。CTE・派生表の列は拒否する。
+        for c in &conjuncts {
+            let JoinWhereExpr::Leaf(JoinWherePredicate::NumericCompare {
+                column,
+                integer_only: true,
+                ..
+            }) = c
+            else {
+                continue;
+            };
+            if let Some(inputs) = validated.cte_inputs.as_deref() {
+                let mask = refs_mask(c, &b.scope)?;
+                for (r, slot) in inputs.relation_slot.iter().enumerate() {
+                    if slot.is_some() && mask & relation_bit(r)? != 0 {
+                        return Err(SqlSurfaceError::feature_not_supported(
+                            "integer comparison on a derived table or CTE column is not supported in JOIN WHERE",
+                        ));
+                    }
+                }
+            }
+            if !matches!(
+                b.scope.resolve(column)?.column_type(),
+                None | Some(ColumnType::SmallInt | ColumnType::Integer | ColumnType::BigInt)
+            ) {
+                return Err(SqlSurfaceError::unsupported(
+                    "integer comparison in JOIN WHERE is only supported for integer columns",
+                ));
+            }
         }
         for c in conjuncts {
             let strict = strict_mask(c, &b.scope)?;

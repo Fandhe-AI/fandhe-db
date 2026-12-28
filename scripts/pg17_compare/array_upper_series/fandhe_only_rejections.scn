@@ -6,7 +6,6 @@ Q SELECT * FROM f4532 AS d, LATERAL generate_series(1, array_length(d.arr, 1)) A
 Q SELECT * FROM f4532 AS d, LATERAL generate_series(1, array_upper(d.arr, 1))
 Q SELECT * FROM f4532 AS d, generate_series(1, array_upper(d.arr, 1)) AS s(r)
 Q SELECT * FROM (SELECT current_schemas(true) FROM generate_series(1, 2)) AS r
-Q SELECT * FROM f4532 AS a LEFT JOIN (SELECT b.id FROM f4532 AS b JOIN f4532 AS c USING (id)) AS d ON true
 Q EXPLAIN SELECT * FROM (SELECT * FROM generate_series(1, 2)) AS r
 # 系列の派生表の入れ子・LATERAL からの参照。
 Q SELECT * FROM (SELECT * FROM (SELECT * FROM generate_series(1, 2) AS s(r)) AS x) AS y
@@ -25,3 +24,20 @@ Q CREATE FUNCTION generate_series(a integer, b integer) RETURNS SETOF integer LA
 Q SELECT s.r FROM f4532 AS d, LATERAL generate_series(1, array_upper(d.arr, 1)) AS s(r)
 Q SELECT * FROM (SELECT * FROM generate_series(1, 2) AS s(r)) AS x
 Q SELECT f.id FROM f4532 AS f JOIN (SELECT * FROM generate_series(1, 2) AS s(r)) AS x ON f.id = x.r
+# Issue #4532: JOIN 本文の派生表・JOIN の整数の等値・$n の受理範囲の外。
+Q CREATE TABLE r4532 (id integer primary key, n integer, f boolean)
+Q INSERT INTO r4532 (id, n, f) VALUES (1, 10, true)
+Q SELECT * FROM (SELECT * FROM r4532 AS a JOIN r4532 AS b USING (id)) AS d
+Q SELECT * FROM (SELECT count(*) AS c FROM r4532 AS a JOIN r4532 AS b USING (id)) AS d
+Q SELECT * FROM (SELECT a.id FROM r4532 AS a JOIN r4532 AS b USING (id) ORDER BY a.id LIMIT 1) AS d
+Q SELECT a.id FROM r4532 AS a JOIN r4532 AS b USING (id) WHERE a.n = 10 OR a.n = 11
+Q SELECT a.id FROM r4532 AS a JOIN (SELECT n FROM r4532) AS d ON a.n = d.n WHERE d.n = 10
+P r1 SELECT a.id FROM r4532 AS a JOIN (SELECT id FROM r4532) AS d ON a.id = d.id WHERE a.n > $1
+B pr1 r1 1
+S
+P r2 SELECT a.id FROM r4532 AS a JOIN (SELECT id FROM r4532) AS d ON a.id = d.id LIMIT $1
+B pr2 r2 1
+S
+P r3 SELECT a.id FROM r4532 AS a JOIN (SELECT id FROM r4532) AS d ON a.id = d.id WHERE a.f = $1
+B pr3 r3 t
+S

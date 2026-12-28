@@ -1919,11 +1919,6 @@ fn derived_call_forms_stay_rejected_in_cursors_and_over_catalogs() {
             "42601",
         ),
         (
-            "SELECT * FROM (SELECT g.gid, t.v FROM g JOIN (SELECT id, unnest(arr) AS v FROM s) t \
-             ON g.id = t.id) x",
-            "42601",
-        ),
-        (
             "SELECT t.id, array_agg(t.v ORDER BY t.v) FROM (SELECT id, unnest(arr) AS v FROM s) t \
              GROUP BY t.id",
             "42601",
@@ -1936,6 +1931,24 @@ fn derived_call_forms_stay_rejected_in_cursors_and_over_catalogs() {
     ] {
         assert_eq!(code(&core, "alice", sql), expected, "{sql}");
     }
+    // 集合返却関数の派生表を入力にする JOIN は、列参照と `WHERE` だけの形なら派生表に包める（Issue #4532）。
+    let wrapped = "SELECT * FROM (SELECT g.gid, t.v FROM g \
+                   JOIN (SELECT id, unnest(arr) AS v FROM s) t ON g.id = t.id) x";
+    let expected: Vec<Vec<Cell>> = [
+        (1, Some(10)),
+        (1, Some(20)),
+        (1, Some(30)),
+        (2, Some(10)),
+        (2, Some(20)),
+        (2, Some(30)),
+        (3, Some(7)),
+        (3, None),
+        (3, Some(9)),
+    ]
+    .iter()
+    .map(|(g, v)| vec![i(*g), v.map_or(N, i)])
+    .collect();
+    assert_eq!(rows(&core, "alice", wrapped), expected);
     for sql in [
         "SELECT * FROM (SELECT id, unnest(arr) AS v FROM s) t",
         "SELECT g.gid FROM g JOIN (SELECT id, unnest(arr) AS v FROM s) t ON g.id = t.id",

@@ -4801,6 +4801,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: `sql_t40_up/sql4532_array_upper_series.rs`・`sql_named/sql_array_fn.rs`。PG17 照合:
   `scripts/pg17_compare/array_upper_series/`。
 - 記録先: `system-catalog-tenant-boundary.md`「P9 の実装（#4532）」。
+- 追加分: JOIN を本文に持つ派生表（狭い形）、`SELECT` の JOIN の `WHERE` の整数列の等値、派生表と実表の JOIN の
+  外側の `WHERE` の `$n`。変更は `sql/{allowlist,derived_table,cte,params}.rs`・`sql/join/{mod,plan}.rs`・`core.rs`。
+  wire の検証は `wire_sql4532_derived_join_params.rs`。
 
 ## Issue #4608: `CASE` の既定の列名を `ELSE` の式から決める（SQL-26 ポインタ）
 
