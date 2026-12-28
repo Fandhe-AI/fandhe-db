@@ -2,7 +2,8 @@
 //!
 //! 評価順は「WHERE → 展開 → ORDER BY → OFFSET／LIMIT」。評価後射影形ビュー（[`Statement::BufferedView`]）を
 //! 再利用し、本文は引数の列を含む素の `SELECT`、外側は展開指定（[`SrfExpand`]）を持つ行形にする。
-//! 呼び出し元はセッション最上位の入口だけ。受理しない形は `Ok(None)` で、従来の応答を保つ。
+//! 呼び出し元はセッション最上位の入口（文そのもの、または派生表の本文）だけ。受理しない形は `Ok(None)` で、
+//! 従来の応答を保つ。
 //! 文の分割と `ORDER BY` の解決は `join_window` と共有する。
 //! テナント境界: 行は本文が参照者の `PolicyContext` で確定し、展開はそのセルだけを読む。
 //! トークン列は既存トークンの複写と `Token` の直接構築だけで組み立てる。
@@ -266,6 +267,12 @@ pub(super) fn outer_order_by<'a>(
     Ok(order_tokens)
 }
 
+/// 本文のトークン列をカタログへ束縛する直前の検査。`Err` は文全体を拒否する。
+pub(super) type BodyCheck<'a> = &'a dyn Fn(&[Token]) -> Result<(), SqlSurfaceError>;
+
+/// 組み立てた文と、その出力列の公開名（出力順）。
+pub(super) type BuiltSelect = (Statement, Vec<String>);
+
 /// 本文のトークン列（列の並び＋`FROM` 以降）と外側のトークン列から、評価後射影形ビューの部品を組む。
 /// 本文が Scan／Join でなければ `None`。
 #[allow(clippy::too_many_arguments)]
@@ -278,10 +285,12 @@ pub(super) fn body_and_outer(
     view_name: &str,
     order_tokens: Vec<Token>,
     slice: &[Token],
+    check: BodyCheck<'_>,
 ) -> Result<Option<(Statement, BufferedOuter)>, SqlSurfaceError> {
     let mut body = vec![Token::Keyword(Keyword::Select)];
     body.extend(body_columns.join(&Token::Punct(',')));
     body.extend(from.iter().cloned());
+    check(&body)?;
     let body = validate_sql_tokens_impl(&body, lookup, Some(0), limits, CteEvaluation::InlineOnly)?;
     if !matches!(body, Statement::Scan(_) | Statement::Join(_)) {
         return Ok(None);
@@ -309,12 +318,14 @@ pub(super) fn body_and_outer(
     Ok(Some((body, outer)))
 }
 
-/// 文が対象の形なら [`Statement::BufferedView`]（`origin = SelectSrf`）を組む。対象外は `Ok(None)`。
+/// 文が対象の形なら [`Statement::BufferedView`]（`origin = SelectSrf`）と出力列の公開名を組む。
+/// 対象外は `Ok(None)`。`check` は形の判定を通った本文にだけ呼ぶ。
 pub(super) fn try_build(
     tokens: &[Token],
     lookup: &impl TableLookup,
     limits: crate::nesting_limits::NestingLimits,
-) -> Result<Option<Statement>, SqlSurfaceError> {
+    check: BodyCheck<'_>,
+) -> Result<Option<BuiltSelect>, SqlSurfaceError> {
     let Some(parts) = split_select(tokens) else {
         return Ok(None);
     };
@@ -386,10 +397,12 @@ pub(super) fn try_build(
         &view_name,
         order_tokens,
         parts.slice,
+        check,
     )?
     else {
         return Ok(None);
     };
+    let public_names = public_names.into_iter().map(str::to_string).collect();
     if let BufferedOuter::Rows(rows) = &mut outer {
         rows.expand = Some(Box::new(SrfExpand {
             input_names: (0..body_columns.len())
@@ -400,11 +413,12 @@ pub(super) fn try_build(
             output_names,
         }));
     }
-    Ok(Some(Statement::BufferedView(ValidatedBufferedView {
+    let statement = Statement::BufferedView(ValidatedBufferedView {
         view_name,
         body: Box::new(body),
         outer,
         column_aliases: Vec::new(),
         origin: BufferedOrigin::SelectSrf,
-    })))
+    });
+    Ok(Some((statement, public_names)))
 }

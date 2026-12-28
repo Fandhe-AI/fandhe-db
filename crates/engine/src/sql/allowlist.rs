@@ -4505,6 +4505,9 @@ pub(crate) enum CteSlotSource {
     },
     /// 組み込みの `generate_series` の派生表（[`super::cte::CteBody::Series`]）。表を読まない。
     Series(Box<Statement>),
+    /// 選択リストの集合返却関数を持つ派生表（[`super::cte::CteBody::Expanded`]）。内側の表を読んでから
+    /// 展開する。
+    Expanded(Box<Statement>),
 }
 
 /// `UPDATE ... FROM` の SET 右辺 1 個（SQL-53 (b)、Issue #1754）。列参照 1 個（修飾あり・なし）は
@@ -20565,7 +20568,9 @@ fn check_buffered_body_shape_with(
                         }
                         CteSlotSource::Derived { .. } => {}
                         // 派生表を持つ本文はビューに保存できない。到達したら拒否する。
-                        CteSlotSource::Series(_) => return Err(body_form_unsupported()),
+                        CteSlotSource::Series(_) | CteSlotSource::Expanded(_) => {
+                            return Err(body_form_unsupported())
+                        }
                     }
                 }
             }
@@ -31459,6 +31464,7 @@ fn forced_cte_body(
         }
         super::cte::CteBody::DataModifying(_) => Err(super::cte::data_modifying_cte_unsupported()),
         super::cte::CteBody::Series(body) => Ok((**body).clone()),
+        super::cte::CteBody::Expanded { statement, .. } => Ok((**statement).clone()),
     }
 }
 
@@ -32109,6 +32115,15 @@ fn build_join_cte_inputs(
                 super::series_join::SeriesJoinShape::of(body)?;
                 CteSlotSource::Series(body.clone())
             }
+            None if matches!(def.body, super::cte::CteBody::Expanded { .. }) => {
+                let super::cte::CteBody::Expanded { statement, .. } = &def.body else {
+                    return Err(SqlSurfaceError::Internal {
+                        detail: "derived table body missing".to_string(),
+                    });
+                };
+                check_expanded_join_input(statement, lookup)?;
+                CteSlotSource::Expanded(statement.clone())
+            }
             None => {
                 // 集計本文の slot は、集計の実行器が JoinBudget のバイト予算（確保前の計上）を受け取れない
                 // ため未対応（SQL-62・Issue #1863。fail-closed。後続 Issue の対象）。
@@ -32193,6 +32208,59 @@ fn build_join_cte_inputs(
         relation_slot,
         lateral,
     })
+}
+
+/// 集合返却関数を持つ本文を JOIN の入力にできる形か（Describe と Execute が同じ判定になる）。本文に
+/// `ORDER BY`・`LIMIT`・`OFFSET`・副問い合わせが無く、内側が単一表の走査か CTE 入力の無い JOIN に限る。
+/// それ以外（順位付け窓関数の本文を含む）と、非バイト列順の照合を持つ表を読む形は固定の `0A000`。
+fn check_expanded_join_input(
+    statement: &Statement,
+    lookup: &impl TableLookup,
+) -> Result<(), SqlSurfaceError> {
+    let unsupported = || {
+        SqlSurfaceError::feature_not_supported(
+            "this derived table with a set-returning function or window function cannot be a JOIN input",
+        )
+    };
+    let Statement::BufferedView(view) = statement else {
+        return Err(unsupported());
+    };
+    let BufferedOuter::Rows(rows) = &view.outer else {
+        return Err(unsupported());
+    };
+    if view.origin != BufferedOrigin::SelectSrf
+        || !rows.order_by.is_empty()
+        || !rows.order_keys.is_empty()
+        || !rows.limit_implicit
+        || rows.offset != 0
+    {
+        return Err(unsupported());
+    }
+    let tables = match view.body.as_ref() {
+        Statement::Scan(scan)
+            if !scan.has_value_subqueries()
+                && !scan
+                    .where_predicates
+                    .iter()
+                    .any(super::subquery::predicate_contains_subquery) =>
+        {
+            vec![scan.table_name.clone()]
+        }
+        // JOIN の本文は利用者の `WHERE` に副問い合わせを書けず（文の分割が拒否する）、ビューも入力にできない。
+        Statement::Join(join) if join.cte_inputs.is_none() => {
+            super::join::collect_join_tables(join)
+        }
+        _ => return Err(unsupported()),
+    };
+    for table in tables {
+        // 展開した行は列型だけで結合・比較され、照合は運ばれない（TABLE-28）。
+        if lookup.table_has_non_byte_collation(&table)? {
+            return Err(SqlSurfaceError::feature_not_supported(
+                "a CTE reading a collated column cannot be a JOIN input",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// 集計本文の CTE 1 件の事前検証（SQL-62・Issue #1863）。FROM を解決して公開列集合を得て、集計引数・
@@ -32337,6 +32405,10 @@ pub(super) fn validate_cte_definition_at(
     }
     if let super::cte::CteBody::Series(body) = &def.body {
         check_cte_column_list_static(def, &series_output_names(body))?;
+        return Ok(None);
+    }
+    if let super::cte::CteBody::Expanded { output_names, .. } = &def.body {
+        check_cte_column_list_static(def, output_names)?;
         return Ok(None);
     }
     let Some(select_body) = def.select_body() else {
@@ -32539,6 +32611,8 @@ pub(super) fn derived_output_names(
     };
     let mut names: Vec<Option<String>> = if let super::cte::CteBody::Series(body) = &def.body {
         series_output_names(body)
+    } else if let super::cte::CteBody::Expanded { output_names, .. } = &def.body {
+        output_names.clone()
     } else if let super::cte::CteBody::Aggregate(agg) = &def.body {
         aggregate_output_names(&agg.items)
     } else if let Some(select_body) = def.select_body() {
@@ -32601,6 +32675,20 @@ pub(super) fn derived_output_names(
         *slot = Some(alias.clone());
     }
     Ok(names)
+}
+
+/// 派生表の本文が選択リストの集合返却関数か JOIN の順位付け窓関数を持つ形なら、最上位の文と同じ
+/// 組み立てで（文, 出力列の公開名）を返す。対象外は `Ok(None)`。`check` は本文の束縛の直前に呼ぶ。
+pub(super) fn expanded_select_body(
+    tokens: &[Token],
+    lookup: &impl TableLookup,
+    limits: crate::nesting_limits::NestingLimits,
+    check: select_srf::BodyCheck<'_>,
+) -> Result<Option<select_srf::BuiltSelect>, SqlSurfaceError> {
+    if let Some(built) = select_srf::try_build(tokens, lookup, limits, check)? {
+        return Ok(Some(built));
+    }
+    join_window::try_build(tokens, lookup, limits, check)
 }
 
 /// FROM の派生表 1 件の別名部 `[[AS] <別名> [(<列名>, ...)]]` を `after`（派生表本文の閉じ括弧の
@@ -32953,7 +33041,8 @@ fn validate_with_statement(
             super::cte::CteBody::DataModifying(b) => b.target_table.clone(),
             super::cte::CteBody::Select(_)
             | super::cte::CteBody::Aggregate(_)
-            | super::cte::CteBody::Series(_) => {
+            | super::cte::CteBody::Series(_)
+            | super::cte::CteBody::Expanded { .. } => {
                 return Err(super::cte::data_modifying_cte_unsupported());
             }
         };
@@ -33058,6 +33147,13 @@ fn explain_with_statement(
         WithOutcome::Read(stmt) => explain_cte_target(stmt, CteExplainSource::With),
         WithOutcome::DataModifying(_) => Err(super::cte::data_modifying_cte_unsupported()),
     }
+}
+
+/// 集合返却関数の派生表を JOIN の入力にする文の `EXPLAIN` の固定エラー。
+pub(crate) fn expanded_explain_unsupported() -> SqlSurfaceError {
+    SqlSurfaceError::feature_not_supported(
+        "EXPLAIN is not supported for a derived table with a set-returning function",
+    )
 }
 
 /// 系列の派生表は描画する段を持たないため `EXPLAIN` しない。
@@ -33182,6 +33278,9 @@ fn explain_cte_target(
                     }
                     if matches!(slot.source, CteSlotSource::Series(_)) {
                         return Err(series_explain_unsupported());
+                    }
+                    if matches!(slot.source, CteSlotSource::Expanded(_)) {
+                        return Err(expanded_explain_unsupported());
                     }
                     if let CteSlotSource::Scan(scan) = &slot.source {
                         if scan.distinct_on.is_some() {
@@ -33634,11 +33733,11 @@ fn validate_sql_tokens_impl(
             return Ok(stmt);
         }
         // 選択リストの `unnest`・`generate_subscripts`（`select_srf`）。
-        if let Some(stmt) = select_srf::try_build(tokens, lookup, limits)? {
+        if let Some((stmt, _)) = select_srf::try_build(tokens, lookup, limits, &|_| Ok(()))? {
             return Ok(stmt);
         }
         // JOIN の選択リストの順位付け窓関数（`join_window`）。
-        if let Some(stmt) = join_window::try_build(tokens, lookup, limits)? {
+        if let Some((stmt, _)) = join_window::try_build(tokens, lookup, limits, &|_| Ok(()))? {
             return Ok(stmt);
         }
         // JOIN の選択リストの `current_schema` 系（`join_schema_fn`）。

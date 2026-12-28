@@ -3179,8 +3179,15 @@ fn buffered_body_tables(stmt: &crate::sql::allowlist::Statement, out: &mut Vec<S
             // （照合の検査が内側の表を取りこぼさない）。
             if let Some(inputs) = v.cte_inputs.as_deref() {
                 for slot in &inputs.slots {
-                    if let crate::sql::allowlist::CteSlotSource::Scan(scan) = &slot.source {
-                        out.push(scan.table_name().to_string());
+                    match &slot.source {
+                        crate::sql::allowlist::CteSlotSource::Scan(scan) => {
+                            out.push(scan.table_name().to_string())
+                        }
+                        crate::sql::allowlist::CteSlotSource::Expanded(body) => {
+                            buffered_body_tables(body, out)
+                        }
+                        crate::sql::allowlist::CteSlotSource::Derived { .. }
+                        | crate::sql::allowlist::CteSlotSource::Series(_) => {}
                     }
                 }
             }
@@ -16603,6 +16610,22 @@ impl EngineCore {
                                 | Statement::Aggregate(_)
                                 | Statement::RecursiveCte(_)
                         )
+                    ) || matches!(
+                        // 集合返却関数・JOIN の窓を持つ派生表（本文が組み立て済みの文）。
+                        (v.origin, v.body.as_ref()),
+                        (
+                            crate::sql::allowlist::BufferedOrigin::MaterializedCte,
+                            Statement::BufferedView(inner)
+                        ) if matches!(
+                            (inner.origin, inner.body.as_ref()),
+                            (
+                                crate::sql::allowlist::BufferedOrigin::SelectSrf,
+                                Statement::Scan(_) | Statement::Join(_)
+                            ) | (
+                                crate::sql::allowlist::BufferedOrigin::JoinWindow,
+                                Statement::Join(_)
+                            )
+                        )
                     )
                 }
                 ParsedSql::Statement(Statement::RecursiveCte(_)) => true,
@@ -18909,6 +18932,9 @@ impl EngineCore {
                 budget.charge_result(&result)?;
                 result
             }
+            CteSlotSource::Expanded(body) => {
+                self.evaluate_expanded_slot(ctx, session, read_txn, body, limits, budget)?
+            }
             CteSlotSource::Derived { from, layer } => {
                 // tail CTE の `LIMIT` 省略（`limit_implicit`）は `OFFSET` 適用後の件数で上限を判定し、
                 // 明示 `LIMIT`（`limit_explicit`）は `ORDER BY`／`LIMIT` 適用後の件数（設定値の範囲で
@@ -19024,6 +19050,80 @@ impl EngineCore {
         }
     }
 
+    /// 選択リストの集合返却関数を持つ派生表の slot を評価する（受理する形は構文段の
+    /// `check_expanded_join_input` が絞る）。内側の走査・結合は `budget` の残量を上限にし、結果・展開・射影は
+    /// それぞれ確保の前に `budget` へ計上する（出力の計上を含むので呼び出し元は計上しない）。
+    fn evaluate_expanded_slot<R: crate::storage::read_source::ReadSource>(
+        &self,
+        ctx: &PolicyContext,
+        session: &mut crate::sql::mode::SessionState,
+        read_txn: &R,
+        body: &crate::sql::allowlist::Statement,
+        limits: crate::result_limits::ResultLimits,
+        budget: &mut crate::sql::join::JoinBudget,
+    ) -> Result<crate::sql::exec::QueryResult, crate::sql::allowlist::SqlSurfaceError> {
+        use crate::sql::allowlist::{BufferedOuter, SqlSurfaceError, Statement};
+        let internal = || SqlSurfaceError::Internal {
+            detail: "internal error".to_string(),
+        };
+        let Statement::BufferedView(view) = body else {
+            return Err(internal());
+        };
+        let BufferedOuter::Rows(rows) = &view.outer else {
+            return Err(internal());
+        };
+        let spec = rows.expand.as_ref().ok_or_else(internal)?;
+        check_buffered_view_collations(read_txn, view)?;
+        // 本文が走査でも結合でも、slot の評価 1 回として数える。
+        self.count_materialized_cte_eval();
+        let inner = match view.body.as_ref() {
+            Statement::Scan(scan) => {
+                let schema = table_schema_in(read_txn, scan.table_name())?;
+                let bound = crate::sql::parser::bind_scan_with_dummy_flags(
+                    scan,
+                    &schema,
+                    session.udfs(),
+                    &[],
+                    &limits,
+                )?;
+                crate::sql::scan::execute_scan_with_budget(
+                    read_txn,
+                    ctx,
+                    &schema,
+                    &bound,
+                    budget.remaining(),
+                )?
+            }
+            Statement::Join(join) => {
+                let names = crate::sql::join::collect_join_tables(join);
+                let schemas = table_schemas_in(read_txn, &names)?;
+                crate::sql::join::execute_with_result_byte_cap(
+                    read_txn,
+                    ctx,
+                    &schemas,
+                    join,
+                    session.udfs(),
+                    self.group_by_limits,
+                    self.join_limits,
+                    limits,
+                    budget.remaining(),
+                )?
+            }
+            _ => return Err(internal()),
+        };
+        budget.charge_result(&inner)?;
+        let plan = crate::sql::view_buffered::plan_outer(&inner.columns, view, session.udfs())?;
+        let expanded = crate::sql::array_expand::expand_rows(
+            inner,
+            spec,
+            limits.max_result_rows(),
+            budget.remaining(),
+        )?;
+        budget.charge_result(&expanded)?;
+        budget.charge_layer_output(&expanded, &plan)?;
+        crate::sql::view_buffered::apply_outer(expanded, &plan, self.group_by_limits)
+    }
+
     /// CTE slot `k` の結果列（列名リスト適用後）を、本文を実行せずに導出する（Describe 用。
     /// [`Self::evaluate_cte_slot`] の結果列と一致する）。`snap` は基底表のスキーマ解決の読み取り源。
     #[allow(clippy::too_many_arguments)]
@@ -19056,7 +19156,7 @@ impl EngineCore {
                 .ok_or_else(|| SqlSurfaceError::Internal {
                     detail: "internal error".to_string(),
                 })?,
-            CteSlotSource::Series(body) => self
+            CteSlotSource::Series(body) | CteSlotSource::Expanded(body) => self
                 .describe_parsed_in_session_src(
                     session,
                     &ParsedSql::Statement((**body).clone()),
@@ -21567,6 +21667,9 @@ impl EngineCore {
             }
             CteSlotSource::Series(_) => {
                 return Err(crate::sql::allowlist::series_explain_unsupported())
+            }
+            CteSlotSource::Expanded(_) => {
+                return Err(crate::sql::allowlist::expanded_explain_unsupported())
             }
         };
         crate::sql::cte_explain::cte_input_node(relation, source, slot.shared, tree)
