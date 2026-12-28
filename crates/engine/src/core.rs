@@ -10821,19 +10821,7 @@ impl EngineCore {
         }
     }
 
-    /// `INSERT ... SELECT` の束縛（SQL-51・Issue #1732）。挿入先スキーマと内側 SELECT の結果列メタ
-    /// （既存の Describe で導出）を突き合わせ、列数・型の不整合を拒否する。実行腕・Describe 腕が呼ぶ。
-    /// 内側とのスナップショット一致は要求しない（実行時の再検証は後続 Issue が write txn 内で行う）。
-    ///
-    /// `writer` は、DDL を積んだ Tx の実行腕だけが `Some(共有 write txn)` を渡す（Issue #3548・SQL-80）。
-    /// `Some` のとき、挿入先スキーマ・内側 SELECT の結果列・`ON CONFLICT ON CONSTRAINT` の索引名判定を、
-    /// 確定済みカタログではなく write txn から読む（同じ Tx の DDL の結果を見る。実行本体の
-    /// `dml_table_schema` と同じ読み取り源）。それ以外（autocommit・DDL 済みでない Tx・Describe・EXPLAIN）は
-    /// `None` で、従来どおり確定済みカタログを読む。
-    ///
-    /// `target_snap` は `writer` が無いときの挿入先スキーマの読み取り元（呼び出し側が開いた最新の確定済み
-    /// スナップショット。重ね見があればそちらが優先。`None` なら新しく開く）。束縛に使った挿入先スキーマを
-    /// 返し、呼び出し側は `RETURNING` の列の導出に同じ定義を使う（束縛と列を別の定義で読まない）。
+    /// 内側 SELECT の結果列メタ（Describe と同じ導出）。`skip` は束縛で読み飛ばすリテラルの指定。
     fn describe_insert_select_source_with(
         &self,
         session: &crate::sql::mode::SessionState,
@@ -10868,6 +10856,19 @@ impl EngineCore {
         )
     }
 
+    /// `INSERT ... SELECT` の束縛（SQL-51・Issue #1732）。挿入先スキーマと内側 SELECT の結果列メタ
+    /// （既存の Describe で導出）を突き合わせ、列数・型の不整合を拒否する。実行腕・Describe 腕が呼ぶ。
+    /// 内側とのスナップショット一致は要求しない（実行時の再検証は後続 Issue が write txn 内で行う）。
+    ///
+    /// `writer` は、DDL を積んだ Tx の実行腕だけが `Some(共有 write txn)` を渡す（Issue #3548・SQL-80）。
+    /// `Some` のとき、挿入先スキーマ・内側 SELECT の結果列・`ON CONFLICT ON CONSTRAINT` の索引名判定を、
+    /// 確定済みカタログではなく write txn から読む（同じ Tx の DDL の結果を見る。実行本体の
+    /// `dml_table_schema` と同じ読み取り源）。それ以外（autocommit・DDL 済みでない Tx・Describe・EXPLAIN）は
+    /// `None` で、従来どおり確定済みカタログを読む。
+    ///
+    /// `target_snap` は `writer` が無いときの挿入先スキーマの読み取り元（呼び出し側が開いた最新の確定済み
+    /// スナップショット。重ね見があればそちらが優先。`None` なら新しく開く）。束縛に使った挿入先スキーマを
+    /// 返し、呼び出し側は `RETURNING` の列の導出に同じ定義を使う（束縛と列を別の定義で読まない）。
     fn bind_insert_select(
         &self,
         session: &crate::sql::mode::SessionState,

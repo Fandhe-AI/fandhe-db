@@ -153,7 +153,12 @@ pub(super) fn insert_select_calls_sequence(
     session: &SessionState,
     stmt: &crate::sql::allowlist::ValidatedInsertSelect,
 ) -> bool {
-    match &*stmt.query {
+    select_calls_sequence(session, &stmt.query)
+}
+
+/// [`insert_select_calls_sequence`] の判定本体（内側の `SELECT` だけを持つ呼び出し元と共有する）。
+fn select_calls_sequence(session: &SessionState, query: &Statement) -> bool {
+    match query {
         Statement::Scan(v) => crate::sql::sequence_scan::scan_calls_sequence(v, session.udfs()),
         Statement::ConstSelect(v) => {
             crate::sql::const_select::calls_sequence_only(v, session.udfs())
@@ -389,14 +394,7 @@ impl EngineCore {
         req: InsertSelectRequest<'_>,
     ) -> Result<SqlOutcome, SqlSurfaceError> {
         // 内側の採番は [`Self::execute_numbering_insert_select`] だけが扱う（この経路に届けば拒否する）。
-        let numbering = match &req.select {
-            Statement::Scan(v) => crate::sql::sequence_scan::scan_calls_sequence(v, session.udfs()),
-            Statement::ConstSelect(v) => {
-                crate::sql::const_select::calls_sequence_only(v, session.udfs())
-            }
-            _ => false,
-        };
-        if numbering {
+        if select_calls_sequence(session, &req.select) {
             return Err(crate::sql::sequence_scan::unsupported());
         }
         let PreparedInsertSelect {
