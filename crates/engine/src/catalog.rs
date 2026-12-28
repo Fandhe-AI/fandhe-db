@@ -7404,6 +7404,10 @@ fn qualified_view_def_in_txn(
         .ok()
         .flatten()?;
     let mut sql = crate::sql::lexer::render_tokens(&out)?;
+    // 描画し直すと印（コメント）が落ちるため付け直す。
+    if crate::sql::lexer::has_case_name_marker(&def.body_sql) {
+        sql.insert_str(0, crate::sql::lexer::STORED_BODY_CASE_NAME_MARKER);
+    }
     if crate::sql::lexer::stored_body_needs_bool_literal_marker(&out) {
         sql.insert_str(0, crate::sql::lexer::STORED_BODY_BOOL_LITERAL_MARKER);
     }

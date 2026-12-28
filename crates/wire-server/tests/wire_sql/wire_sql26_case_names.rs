@@ -11,7 +11,9 @@ use std::sync::Arc;
 use engine::catalog::{ColumnDef, ColumnType, TableSchema};
 use engine::core::EngineCore;
 use engine::kernel::CpuScalarProvider;
-use engine::storage::Storage;
+use engine::policy::PolicyContext;
+use engine::sql::mode::SessionState;
+use engine::storage::{Storage, Visibility};
 
 use common::*;
 
@@ -32,6 +34,13 @@ fn connect() -> (TcpStream, temp_db::CleanupGuard) {
         storage,
         Box::new(CpuScalarProvider),
     ));
+    // wire の利用者は DDL 権限を持たないため、シーケンスは engine 側で作る。
+    let ctx =
+        PolicyContext::with_visibilities("tenant-a", [Visibility::Public]).expect("valid tenant");
+    let mut session = SessionState::default();
+    session.allow_ddl();
+    core.execute_sql_in_session(&ctx, &mut session, "CREATE SEQUENCE s")
+        .expect("create sequence");
     let users_path = write_user_store_file(&[("alice", "tenant-a", "correct-horse")]);
     let addr = spawn_server_with_engine(&users_path, core);
     let mut stream = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
@@ -44,7 +53,7 @@ fn connect() -> (TcpStream, temp_db::CleanupGuard) {
     (stream, guard)
 }
 
-const CASES: [(&str, &str); 6] = [
+const CASES: &[(&str, &str)] = &[
     ("CASE WHEN id = 1 THEN 9 ELSE a END", "a"),
     ("CASE WHEN id = 1 THEN 9 END", "case"),
     ("CASE WHEN id = 1 THEN 9 ELSE abs(a) END", "abs"),
@@ -54,6 +63,16 @@ const CASES: [(&str, &str); 6] = [
     ),
     ("CAST(CASE WHEN id = 1 THEN 'p' ELSE u END AS TEXT)", "u"),
     ("CAST(CASE WHEN id = 1 THEN 'p' END AS TEXT)", "text"),
+    ("CASE a WHEN 1 THEN 0 ELSE id END", "id"),
+    ("CASE WHEN id = 1 THEN 1 ELSE CAST(a AS BIGINT) END", "a"),
+    ("CASE WHEN a = 1 THEN 0 ELSE nextval('s') END", "nextval"),
+    (
+        "CASE WHEN id = 1 THEN 0 ELSE CASE WHEN id = 2 THEN 1 ELSE a END END",
+        "a",
+    ),
+    ("CASE WHEN id = 1 THEN 9 ELSE 5 END", "case"),
+    ("CASE WHEN id = 1 THEN 9 ELSE a + 1 END", "case"),
+    ("CASE WHEN id = 1 THEN 9 ELSE CAST(5 AS BIGINT) END", "case"),
 ];
 
 fn row_description_names(body: &[u8]) -> Vec<String> {
@@ -84,7 +103,7 @@ fn expect(stream: &mut TcpStream, kind: u8) -> Vec<u8> {
 #[test]
 fn simple_query_names_follow_the_else_expression() {
     let (mut s, _g) = connect();
-    for (expr, want) in CASES {
+    for &(expr, want) in CASES {
         send_simple_query(&mut s, &format!("SELECT {expr} FROM t LIMIT 1"));
         let names: Vec<String> = read_row_description_with_types(&mut s)
             .into_iter()
@@ -100,7 +119,7 @@ fn simple_query_names_follow_the_else_expression() {
 #[test]
 fn extended_describe_matches_the_simple_query_names() {
     let (mut s, _g) = connect();
-    for (n, (expr, want)) in CASES.into_iter().enumerate() {
+    for (n, &(expr, want)) in CASES.iter().enumerate() {
         let statement = format!("s{n}");
         let sql = format!("SELECT {expr} FROM t LIMIT 1");
         send_length_prefixed_message(&mut s, b'P', &parse_body(&statement, &sql, 0));

@@ -573,6 +573,18 @@ fn quoted_bool_word_after_join_on(tokens: &[Token], i: usize) -> bool {
 /// 真偽リテラルとして保存した本文（マーカーあり）を保存形式の段階で区別する。
 pub(crate) const STORED_BODY_BOOL_LITERAL_MARKER: &str = "/*fandhe:bool-literal*/ ";
 
+/// `CASE` の列名を `ELSE` の式から決める版が保存した本文の印（SQL-26）。印の無い本文は旧名で読む。
+/// [`STORED_BODY_BOOL_LITERAL_MARKER`] と併せて付く場合は、その後ろに置く。
+pub(crate) const STORED_BODY_CASE_NAME_MARKER: &str = "/*fandhe:case-name*/ ";
+
+/// 保存本文が [`STORED_BODY_CASE_NAME_MARKER`] を持つか。
+pub(crate) fn has_case_name_marker(input: &str) -> bool {
+    input
+        .strip_prefix(STORED_BODY_BOOL_LITERAL_MARKER)
+        .unwrap_or(input)
+        .starts_with(STORED_BODY_CASE_NAME_MARKER)
+}
+
 /// 旧版が引用なしで保存した `"current_date"` 等の列参照を引用付きトークンへ戻す
 /// （SQL-37・Issue #1586）。新版の保存本文（ビュー・CHECK）は列名位置で必ず引用付きにし、
 /// 値関数そのものは保存しない（CHECK は値関数を禁止）ため、保存本文中の未引用の値関数
@@ -627,10 +639,8 @@ fn tokenize_stored_view_body_pinned(input: &str) -> Result<(Vec<Token>, bool), L
             }
         }
     }
-    let pinned = super::case_item_name::pin_case_item_names(
-        &mut tokens,
-        super::case_item_name::PinnedName::Legacy,
-    );
+    let pinned = !has_case_name_marker(input)
+        && super::case_item_name::pin_legacy_case_item_names(&mut tokens);
     Ok((tokens, pinned))
 }
 

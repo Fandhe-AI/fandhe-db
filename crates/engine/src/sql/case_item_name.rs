@@ -1,53 +1,16 @@
-//! 別名の無い `CASE` の項目へ `AS <名前>` をトークン列上で書き込む（SQL-26。Issue #4608。
+//! `SELECT` リストの別名の無い `CASE` の項目をトークン列上で扱う（SQL-26。Issue #4608。
 //! 設計記録: `docs/design/case-coalesce-nullif.md`）。
 //!
-//! 保存済みのビュー本文は名前を持たないため、作成の入口は現行の名前を本文へ固定し、読み取り
-//! （`lexer::tokenize_stored_view_body`）は名前の無い本文へ以前の名前を補う。対象は最上位の
-//! `SELECT` リストだけで、項目の解析は構文解析器（`allowlist`）に任せる。解析できない項目は変えない。
+//! 保存済みのビュー本文は名前を持たないため、現行の作成の入口は本文へ印を付け
+//! （`lexer::STORED_BODY_CASE_NAME_MARKER`）、読み取りは印の無い本文にだけ以前の名前を補う。
+//! 対象は最上位の `SELECT` リストだけで、項目の解析は構文解析器（`allowlist`）に任せる。
+//! 解析できない項目は変えない。
 
 use super::lexer::{Keyword, Token};
 
-/// 書き込む名前。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PinnedName {
-    /// 以前の版の既定列名（保存済み本文の読み取り）。
-    Legacy,
-    /// 現行の既定列名（作成の入口）。
-    Current,
-}
-
-/// `tokens` の対象項目の直後へ `AS <名前>` を挿入し、挿入したら `true` を返す。
-pub(crate) fn pin_case_item_names(tokens: &mut Vec<Token>, which: PinnedName) -> bool {
-    if !tokens.iter().any(|t| is_word(Some(t), "case")) {
-        return false;
-    }
-    // 補助の再解析を、呼び出し元の列参照の記録へ混ぜない。
-    let _suspended = super::colref_sink::suspend();
-    let mut inserts: Vec<(usize, String)> = Vec::new();
-    let mut depth = 0usize;
-    for (at, token) in tokens.iter().enumerate() {
-        match token {
-            Token::Punct('(' | '[') => depth = depth.saturating_add(1),
-            Token::Punct(')' | ']') => depth = depth.saturating_sub(1),
-            Token::Keyword(Keyword::Select) if depth == 0 => {
-                for (start, end) in select_items(tokens, at.saturating_add(1)) {
-                    let Some(item) = tokens.get(start..end) else {
-                        continue;
-                    };
-                    if let Some((legacy, current)) =
-                        super::allowlist::unaliased_case_item_names(item)
-                    {
-                        let name = match which {
-                            PinnedName::Legacy => legacy,
-                            PinnedName::Current => current,
-                        };
-                        inserts.push((end, name));
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
+/// 名前が以前の版と変わった項目の直後へ `AS <以前の名前>` を挿入し、挿入したら `true` を返す。
+pub(crate) fn pin_legacy_case_item_names(tokens: &mut Vec<Token>) -> bool {
+    let inserts = renamed_case_items(tokens);
     let changed = !inserts.is_empty();
     // 後ろから挿入して、手前の位置をずらさない。
     for (at, name) in inserts.into_iter().rev() {
@@ -58,6 +21,74 @@ pub(crate) fn pin_case_item_names(tokens: &mut Vec<Token>, which: PinnedName) ->
         tokens.splice(at..at, alias);
     }
     changed
+}
+
+/// 名前が以前の版と変わる項目があるか（作成の入口が本文へ印を付けるかの判定）。
+pub(crate) fn has_renamed_case_item(tokens: &[Token]) -> bool {
+    !renamed_case_items(tokens).is_empty()
+}
+
+/// 最上位の `SELECT` リストのうち、`CASE` を含み `AS` の別名を書いていない項目の位置。
+/// 暗黙の出力名を、利用者が同じ名前で書いた別名と区別するために使う。
+pub(crate) fn unaliased_case_item_positions(tokens: &[Token]) -> Vec<usize> {
+    let mut depth = 0usize;
+    for (at, token) in tokens.iter().enumerate() {
+        match token {
+            Token::Punct('(' | '[') => depth = depth.saturating_add(1),
+            Token::Punct(')' | ']') => depth = depth.saturating_sub(1),
+            Token::Keyword(Keyword::Select) if depth == 0 => {
+                return select_items(tokens, at.saturating_add(1))
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(_, (start, end))| {
+                        tokens.get(*start..*end).is_some_and(|item| {
+                            item.iter().any(|t| is_word(Some(t), "case")) && !has_alias(item)
+                        })
+                    })
+                    .map(|(position, _)| position)
+                    .collect();
+            }
+            _ => {}
+        }
+    }
+    Vec::new()
+}
+
+/// 項目の末尾が `AS <名前>` か。
+pub(crate) fn has_alias(item: &[Token]) -> bool {
+    item.len()
+        .checked_sub(2)
+        .and_then(|i| item.get(i))
+        .is_some_and(|t| is_word(Some(t), "AS"))
+}
+
+/// 名前が以前の版と変わる項目の終端位置と、以前の名前。
+fn renamed_case_items(tokens: &[Token]) -> Vec<(usize, String)> {
+    if !tokens.iter().any(|t| is_word(Some(t), "case")) {
+        return Vec::new();
+    }
+    // 補助の再解析を、呼び出し元の列参照の記録へ混ぜない。
+    let _suspended = super::colref_sink::suspend();
+    let mut found = Vec::new();
+    let mut depth = 0usize;
+    for (at, token) in tokens.iter().enumerate() {
+        match token {
+            Token::Punct('(' | '[') => depth = depth.saturating_add(1),
+            Token::Punct(')' | ']') => depth = depth.saturating_sub(1),
+            Token::Keyword(Keyword::Select) if depth == 0 => {
+                for (start, end) in select_items(tokens, at.saturating_add(1)) {
+                    let Some(item) = tokens.get(start..end) else {
+                        continue;
+                    };
+                    if let Some(legacy) = super::allowlist::renamed_case_item_legacy_name(item) {
+                        found.push((end, legacy));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    found
 }
 
 fn is_word(token: Option<&Token>, word: &str) -> bool {

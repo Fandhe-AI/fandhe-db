@@ -5834,6 +5834,8 @@ pub struct ValidatedScan {
     pub(crate) qualified_order_names: Vec<String>,
     /// `ORDER BY` の式の中に修飾付きで書かれた列名（`sql::sequence_scan` の拒否判定だけが読む）。
     pub(crate) qualified_order_expr_names: Vec<String>,
+    /// 修飾付きのキーがある文の、別名の無い `CASE` の項目位置（暗黙の出力名を名前解決から外す対象）。
+    pub(crate) unaliased_case_items: Vec<usize>,
     /// `FETCH FIRST n ROWS WITH TIES`（SQL-56 (3)・Issue #1793）。最後の行と `ORDER BY` の
     /// 値が等しい行を結果へ加える。単一表のスカラー `ORDER BY` 広域取得だけが真になり、
     /// 束縛段（`sql::parser::bind_scan_with_dummy_flags`）が `BoundScan` へ伝える。
@@ -21353,8 +21355,8 @@ pub struct ValidatedCreateView {
     /// `search_path` による作成先の判定を行わず `public` へ作る。構文段は常に `false` で、
     /// `core::EngineCore` が名前解決（`sql::relation_name`）の結果から設定する。
     pub(crate) public_qualified: bool,
-    /// 本文へ `CASE` の列名を固定したか。真なら列別名リストが無くても出力列名の重複を検査する。
-    pub(crate) case_names_pinned: bool,
+    /// `CASE` の列名を `ELSE` の式から決めた本文か。真なら列別名リストが無くても出力列名の重複を検査する。
+    pub(crate) case_names_from_else: bool,
 }
 
 impl ValidatedCreateView {
@@ -21452,7 +21454,7 @@ pub(crate) fn validate_create_view_tokens(
     let (name, column_aliases, rest_tokens, or_replace) = p.parse_create_view()?;
     // 末尾の `WITH [CASCADED | LOCAL] CHECK OPTION`（Issue #1673）を本文から剥がす。
     let (body_tokens, check_option) = split_view_check_option(rest_tokens);
-    let (relations, body_sql, buffered, case_names_pinned) =
+    let (relations, body_sql, buffered, case_names_from_else) =
         validate_view_body_for_storage(body_tokens, &column_aliases, true)?;
     // 評価後射影形（LIMIT・集計・JOIN 等）の本文は自動更新できないため、CHECK OPTION は宣言できない
     // （構文段の拒否の後に判定する。カタログは照会しない）。
@@ -21471,7 +21473,7 @@ pub(crate) fn validate_create_view_tokens(
         or_replace,
         check_option,
         public_qualified: false,
-        case_names_pinned,
+        case_names_from_else,
     })
 }
 
@@ -21484,8 +21486,8 @@ pub(crate) fn not_auto_updatable_check_option() -> SqlSurfaceError {
 }
 
 /// SELECT リストの 1 項目が、別名を書かずに `ELSE` の式から名前を得る `CASE` なら
-/// `(以前の既定列名, 現行の既定列名)` を返す（`sql::case_item_name` が使う）。
-pub(crate) fn unaliased_case_item_names(item: &[Token]) -> Option<(String, String)> {
+/// 以前の既定列名を返す（`sql::case_item_name` が使う）。
+pub(crate) fn renamed_case_item_legacy_name(item: &[Token]) -> Option<String> {
     // ビュー本文は修飾の正規化前に届く。名前の判定には列名だけが要るため、修飾を外した複製を読む。
     let unqualified: Vec<Token> = item
         .iter()
@@ -21504,16 +21506,11 @@ pub(crate) fn unaliased_case_item_names(item: &[Token]) -> Option<(String, Strin
         return None;
     };
     let legacy = super::parser::legacy_case_name(&expr)?;
-    let written_alias = item
-        .len()
-        .checked_sub(2)
-        .and_then(|i| item.get(i))
-        .is_some_and(|t| matches!(t, Token::Ident(w) if w.eq_ignore_ascii_case("AS")));
-    if written_alias {
+    if super::case_item_name::has_alias(item) {
         return None;
     }
     let current = alias.unwrap_or_else(|| super::parser::default_expr_alias(&expr));
-    (current != legacy).then_some((legacy, current))
+    (current != legacy).then_some(legacy)
 }
 
 /// `CREATE VIEW` の本文トークン列の末尾から `WITH [CASCADED | LOCAL] CHECK OPTION`
@@ -21554,7 +21551,7 @@ type MatviewHead<'a> = (String, bool, Vec<String>, &'a [Token]);
 
 /// ビュー本文（`CREATE VIEW`・`CREATE MATERIALIZED VIEW` 共通。TABLE-18・TABLE-42）の構造検証と
 /// 永続化形の生成。戻り値は `(本文が読む relation の一覧〔先頭が主クエリの最初の FROM〕, 正規化
-/// 描画した本文 SQL, 評価後射影形か, `CASE` の名前を固定したか)`。判定順序（構文 `42601` → 本文サイズ `54000`）を保つため、構造検証は
+/// 描画した本文 SQL, 評価後射影形か, `CASE` の名前を `ELSE` から決めたか)`。判定順序（構文 `42601` → 本文サイズ `54000`）を保つため、構造検証は
 /// カタログを照会しない [`StructuralOnlyLookup`] で行う。
 fn validate_view_body_for_storage(
     body_tokens: &[Token],
@@ -21581,7 +21578,7 @@ fn validate_view_body_for_storage(
             "SELECT DISTINCT ON is not supported in this context",
         ));
     }
-    let mut case_names_pinned = false;
+    let mut case_names_from_else = false;
     let (relations, body_sql, buffered) = match kind {
         ViewBodyKind::Simple(body) => {
             // 列名を明示した単純形本文は出力列数が構造から確定するため、別名の件数超過を
@@ -21599,14 +21596,15 @@ fn validate_view_body_for_storage(
         ViewBodyKind::Buffered { relations, .. } | ViewBodyKind::LateralDeferred { relations } => {
             // 検証済みトークン列そのものを正規化描画して永続化する
             // （AST からの再描画による丸め・形状取りこぼしを避ける）。
-            // `ELSE` から決まる `CASE` の名前は本文へ固定する（保存本文は名前を持たないため）。
-            let mut stripped = strip_trailing_semicolons(body_tokens).to_vec();
-            case_names_pinned = super::case_item_name::pin_case_item_names(
-                &mut stripped,
-                super::case_item_name::PinnedName::Current,
-            );
+            let stripped = strip_trailing_semicolons(body_tokens).to_vec();
+            case_names_from_else = super::case_item_name::has_renamed_case_item(&stripped);
             let mut sql = super::lexer::render_tokens(&stripped)
                 .ok_or_else(|| SqlSurfaceError::unsupported("view body is not supported"))?;
+            // `ELSE` から `CASE` の名前を決める本文には印を付ける（印の無い以前の本文は旧名で読む）。
+            // 本文は利用者の書いたまま保ち、暗黙の出力名と明示の別名の区別を失わない。
+            if case_names_from_else {
+                sql.insert_str(0, super::lexer::STORED_BODY_CASE_NAME_MARKER);
+            }
             // 述語葉位置に未引用の `true`／`false`（真偽リテラル）が残る本文には、旧版が
             // 列参照として未引用で保存した本文と区別するマーカーを付ける（Issue #1526・
             // PR #2297 指摘。読み出し側は `lexer::tokenize_stored_view_body`）。
@@ -21621,7 +21619,7 @@ fn validate_view_body_for_storage(
             "view body exceeds the allowed size",
         ));
     }
-    Ok((relations, body_sql, buffered, case_names_pinned))
+    Ok((relations, body_sql, buffered, case_names_from_else))
 }
 
 /// `CREATE MATERIALIZED VIEW [IF NOT EXISTS] <name> [(<alias>, ...)] AS <SELECT 本文>
@@ -21900,7 +21898,7 @@ pub(crate) fn validate_create_materialized_view_tokens(
     let mut p = Parser::new(tokens);
     let (name, if_not_exists, column_aliases, rest) = p.parse_create_materialized_view()?;
     let (body_tokens, with_data) = split_matview_data_clause(rest);
-    let (mut base_relations, body_sql, _buffered, _case_names_pinned) =
+    let (mut base_relations, body_sql, _buffered, _case_names_from_else) =
         validate_view_body_for_storage(body_tokens, &column_aliases, false)?;
     base_relations.sort();
     base_relations.dedup();
@@ -27356,6 +27354,7 @@ fn parse_set_branch(
             physical_order_keys: Vec::new(),
             qualified_order_names: Vec::new(),
             qualified_order_expr_names: Vec::new(),
+            unaliased_case_items: Vec::new(),
             embedded_scalar_subqueries: Vec::new(),
             with_ties: false,
             distinct_on: None,
@@ -27401,6 +27400,7 @@ fn parse_set_branch(
                 physical_order_keys: Vec::new(),
                 qualified_order_names: Vec::new(),
                 qualified_order_expr_names: Vec::new(),
+                unaliased_case_items: Vec::new(),
                 embedded_scalar_subqueries: Vec::new(),
                 with_ties: false,
                 distinct_on: None,
@@ -30653,6 +30653,10 @@ fn with_qualified_order_names(mut statement: Statement, src: &[Token]) -> Statem
     let names = super::qualified_column::qualified_order_names(src);
     match &mut statement {
         Statement::Scan(scan) => {
+            if !names.is_empty() {
+                scan.unaliased_case_items =
+                    super::case_item_name::unaliased_case_item_positions(src);
+            }
             scan.qualified_order_names = names;
             scan.qualified_order_expr_names =
                 super::qualified_column::qualified_order_expr_names(src);
@@ -30706,6 +30710,7 @@ fn build_scan_from_resolved(
             physical_order_keys: Vec::new(),
             qualified_order_names: Vec::new(),
             qualified_order_expr_names: Vec::new(),
+            unaliased_case_items: Vec::new(),
             embedded_scalar_subqueries: Vec::new(),
             with_ties: false,
             distinct_on: None,
@@ -30779,6 +30784,7 @@ fn build_scan_from_resolved(
                 physical_order_keys,
                 qualified_order_names: Vec::new(),
                 qualified_order_expr_names: Vec::new(),
+                unaliased_case_items: Vec::new(),
                 embedded_scalar_subqueries: Vec::new(),
                 with_ties: false,
                 distinct_on: None,
@@ -31273,7 +31279,8 @@ fn parse_distinct_on_main(
             "SELECT DISTINCT ON cannot be combined with aggregates, GROUP BY, HAVING or window functions",
         ));
     }
-    let key_projection = distinct_on_key_projection(&on_exprs, &shape, qualified_order_names)?;
+    let key_projection =
+        distinct_on_key_projection(&on_exprs, &shape, qualified_order_names, tokens)?;
     let mismatch = match super::distinct::check_distinct_on_order_prefix(
         &on_exprs,
         &key_projection,
@@ -34154,7 +34161,8 @@ fn validate_distinct_on_select(
     let (on_exprs, mut shape) = parse_distinct_on_shape(tokens, subquery_ctx, false, limits)?;
     // FROM の存在確認（テーブル・ビュー。ビュー別名の書き換えより前に、利用者が書いた名前で比較する）。
     let resolved = super::view::resolve_from(lookup, &shape.table_name)?;
-    let key_projection = distinct_on_key_projection(&on_exprs, &shape, qualified_order_names)?;
+    let key_projection =
+        distinct_on_key_projection(&on_exprs, &shape, qualified_order_names, tokens)?;
     check_distinct_on_prefix(&on_exprs, &shape, &key_projection, &resolved, lookup)?;
     if !allow_exec {
         return Err(distinct_on_not_here(
@@ -34282,9 +34290,13 @@ fn distinct_on_key_projection(
     on_exprs: &[Expr],
     shape: &ParsedScanShape,
     qualified_order_names: &[String],
+    tokens: &[Token],
 ) -> Result<Projection, SqlSurfaceError> {
-    let projection =
-        super::parser::hide_qualified_case_aliases(&shape.projection, qualified_order_names);
+    let projection = super::parser::hide_qualified_case_aliases(
+        &shape.projection,
+        qualified_order_names,
+        &super::case_item_name::unaliased_case_item_positions(tokens),
+    );
     if let std::borrow::Cow::Owned(_) = &projection {
         let on_keys = on_exprs.iter().filter_map(|e| match e {
             Expr::Ident(name) => Some(name.as_str()),
@@ -36593,6 +36605,7 @@ fn validate_copy_table_to_tokens(
         physical_order_keys: Vec::new(),
         qualified_order_names: Vec::new(),
         qualified_order_expr_names: Vec::new(),
+        unaliased_case_items: Vec::new(),
         embedded_scalar_subqueries: Vec::new(),
         with_ties: false,
         distinct_on: None,

@@ -1,8 +1,8 @@
 //! 別名なしの `CASE` を本文に持つ保存済みビューの互換性（SQL-26。Issue #4608）。以前に作られた本文は
 //! 名前を持たないため、読み取りは旧来の列名（`case`・`CAST` で包んだ形は型名）のまま扱う。
 //!
-//! 現行の作成の入口は名前を本文へ固定するため、対照の本文でビューを作ってから `VIEWS_TABLE` の値を
-//! 名前なしの本文へ差し替える。カタログの内部へ書くので crate 内に置く。
+//! 現行の作成の入口は本文へ印を付けるため、対照の本文でビューを作ってから `VIEWS_TABLE` の値を
+//! 印の無い本文へ差し替える。カタログの内部へ書くので crate 内に置く。
 
 use super::EngineCore;
 use crate::catalog::{encode_view_def, ViewCheckOption, ViewDef, VIEWS_TABLE};
@@ -187,4 +187,38 @@ fn exported_old_view_restores_with_the_same_column_name() {
     }
     let (names, _) = run(&core, "SELECT * FROM v").expect("read");
     assert_eq!(names, strings(&["case"]));
+}
+
+/// 印を持つ現行の本文は、DDL エクスポートの復元先でも `ELSE` から決めた列名と行順を保つ。
+#[test]
+fn exported_new_view_restores_with_the_else_name() {
+    let path = unique_db_path("view-case-new-export");
+    let _guard = CleanupGuard(path.clone());
+    let core = open(&path);
+    run(&core, "CREATE TABLE t (id INTEGER, a INTEGER)").expect("create table");
+    for id in 1..=3 {
+        let sql = format!("INSERT INTO t (id, a) VALUES ({id}, {id}) USING OPERATION_ID 'op-{id}'");
+        run(&core, &sql).expect("insert");
+    }
+    let create = format!("CREATE VIEW v AS SELECT {CASE} FROM t ORDER BY t.a LIMIT 10");
+    run(&core, &create).expect("view");
+    let want = Ok((strings(&["a"]), strings(&["9", "2", "3"])));
+    assert_eq!(run(&core, "SELECT * FROM v"), want);
+    let mut statements = Vec::new();
+    core.export_schema_ddl(
+        &crate::catalog::ddl_export::SchemaDdlScope::shared_and_tenant("tenant-a"),
+        |st| {
+            statements.push(st.sql.to_string());
+            Ok::<(), std::convert::Infallible>(())
+        },
+    )
+    .expect("export");
+    let restored = unique_db_path("view-case-new-restore");
+    let _restored_guard = CleanupGuard(restored.clone());
+    let core = open(&restored);
+    for sql in &statements {
+        run(&core, sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let (names, _) = run(&core, "SELECT * FROM v").expect("read");
+    assert_eq!(names, strings(&["a"]));
 }

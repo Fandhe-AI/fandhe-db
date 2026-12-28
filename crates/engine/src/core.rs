@@ -16152,8 +16152,8 @@ impl EngineCore {
     ) -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
         use crate::sql::allowlist::SqlSurfaceError;
         let aliases = stmt.column_aliases();
-        // 別名リストが無くても、本文へ `CASE` の名前を固定した場合は重複を `42701` にする。
-        if aliases.is_empty() && !stmt.case_names_pinned {
+        // 別名リストが無くても、`CASE` の名前を `ELSE` から決めた本文は重複を `42701` にする。
+        if aliases.is_empty() && !stmt.case_names_from_else {
             return Ok(());
         }
         let names = match writer {

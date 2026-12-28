@@ -137,6 +137,9 @@ fn default_name_follows_the_else_expression() {
         (case_else("5"), "case"),
         (case_else("NULL"), "case"),
         (case_else("CAST(5 AS INTEGER)"), "case"),
+        (case_else("CAST(a AS BIGINT)"), "a"),
+        (case_else("a + 1"), "case"),
+        ("CASE a WHEN 1 THEN 0 ELSE id END".to_string(), "id"),
         (case_else("CASE WHEN id = 2 THEN 8 ELSE 5 END"), "case"),
         ("CASE WHEN id = 1 THEN 9 END".to_string(), "case"),
         ("CASE WHEN id = 1 THEN 'p' ELSE u END".to_string(), "u"),
@@ -191,6 +194,45 @@ fn default_name_follows_the_else_expression() {
             "{sql}"
         );
     }
+    ok(&core, "CREATE SEQUENCE s");
+    let sql = format!("SELECT {} FROM t LIMIT 10", case_else("nextval('s')"));
+    assert_eq!(names(&core, &sql), ["nextval"], "{sql}");
+}
+
+/// `ELSE` の名前と同じ別名を利用者が書いた場合は明示の別名のままで、修飾したキーの扱いも変えない。
+#[test]
+fn written_alias_matching_the_else_name_stays_explicit() {
+    let (path, _g) = setup("sql4608-written");
+    let core = open(&path);
+    let c = case_else("a");
+    let mut n = 0;
+    // intentional: docs/design/case-coalesce-nullif.md
+    for tail in ["ORDER BY t.a", "ORDER BY a, t.a", "ORDER BY a"] {
+        let select = format!("SELECT {c} AS a FROM t {tail} LIMIT 10");
+        assert_eq!(column(&core, &select, 0), ["2", "3", "9"], "{select}");
+        n += 1;
+        ok(&core, &format!("CREATE VIEW x{n} AS {select}"));
+        let read = format!("SELECT * FROM x{n}");
+        assert_eq!(column(&core, &read, 0), ["2", "3", "9"], "{select}");
+        assert_eq!(names(&core, &read), ["a"], "{select}");
+    }
+    let sql = format!("SELECT id FROM t WHERE a = (SELECT {c} AS a FROM t ORDER BY t.a LIMIT 1)");
+    assert_eq!(column(&core, &sql, 0), ["2"], "{sql}");
+    let sql = format!(
+        "WITH q AS (SELECT id, a FROM t) SELECT DISTINCT ON (q.a) {c} AS a FROM q LIMIT 10"
+    );
+    assert_eq!(column(&core, &sql, 0), ["2", "3", "9"], "{sql}");
+    // ビューの列は、表名で修飾して指してもビューの出力列（`CASE` の値）。
+    ok(
+        &core,
+        &format!("CREATE VIEW vs AS SELECT {c} FROM t LIMIT 10"),
+    );
+    let sql = "SELECT * FROM vs ORDER BY vs.a LIMIT 10";
+    assert_eq!(column(&core, sql, 0), ["2", "3", "9"], "{sql}");
+    drop(core);
+    // 作り直した接続でも、保存したビューは同じ順で読める。
+    let core = open(&path);
+    assert_eq!(column(&core, "SELECT * FROM x2", 0), ["2", "3", "9"]);
 }
 
 #[test]

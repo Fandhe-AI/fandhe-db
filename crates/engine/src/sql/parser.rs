@@ -2387,23 +2387,26 @@ pub(crate) fn legacy_case_name(expr: &Expr) -> Option<String> {
 }
 
 /// 修飾付き（`t.col`）で書かれた名前と同じ `CASE` の暗黙の出力名を、名前解決の対象から外した投影を返す。
-/// 修飾した参照は PostgreSQL と同じく入力列を指す。
+/// 修飾した参照は PostgreSQL と同じく入力列を指す。`unaliased` はこの文の `AS` を書いていない項目の位置で、
+/// 利用者が書いた別名と、ビューから持ち込んだ項目は外さない。
 pub(crate) fn hide_qualified_case_aliases<'a>(
     projection: &'a Projection,
     qualified: &[String],
+    unaliased: &[usize],
 ) -> std::borrow::Cow<'a, Projection> {
     use crate::sql::allowlist::SelectItem;
-    let is_hidden = |item: &SelectItem| {
+    let is_hidden = |(position, item): (usize, &SelectItem)| {
         matches!(item, SelectItem::Expr { expr, alias: Some(alias) }
-            if qualified.contains(alias)
+            if unaliased.contains(&position)
+                && qualified.contains(alias)
                 && legacy_case_name(expr).is_some_and(|legacy| legacy != *alias)
                 && default_expr_alias(expr) == *alias)
     };
     match projection {
-        Projection::Items(items) if items.iter().any(is_hidden) => {
+        Projection::Items(items) if items.iter().enumerate().any(is_hidden) => {
             let mut items = items.clone();
-            for item in &mut items {
-                if is_hidden(item) {
+            for (position, item) in items.iter_mut().enumerate() {
+                if is_hidden((position, item)) {
                     if let SelectItem::Expr { alias, .. } = item {
                         *alias = None;
                     }
@@ -12839,8 +12842,11 @@ pub(crate) fn bind_scan_with_dummy_flags(
                 .map(std::borrow::Cow::Borrowed)
                 .collect()
         };
-    let key_projection =
-        hide_qualified_case_aliases(stmt.projection(), &stmt.qualified_order_names);
+    let key_projection = hide_qualified_case_aliases(
+        stmt.projection(),
+        &stmt.qualified_order_names,
+        &stmt.unaliased_case_items,
+    );
     if let std::borrow::Cow::Owned(_) = &key_projection {
         let column_keys: Vec<&str> = raw_keys
             .iter()
