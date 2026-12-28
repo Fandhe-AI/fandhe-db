@@ -306,10 +306,10 @@ fn column_lists_after_the_function_names_keep_working() {
     }
 }
 
-/// ルーチン本体と `DO` の引用付きの語も定数として読まない。作成は通り、実行が拒否になる。
+/// ルーチン本体と `DO` の `current_setting` は、作成は通り、実行が拒否になる。
 /// intentional: docs/design/system-catalog-tenant-boundary.md
 #[test]
-fn routine_bodies_reject_quoted_words_when_executed() {
+fn current_setting_in_routine_bodies_is_rejected_when_executed() {
     let (core, _g) = new_core("sql4597-routine");
     let mut c = Conn::new(&core, "alice");
     for sql in [
@@ -330,4 +330,58 @@ fn routine_bodies_reject_quoted_words_when_executed() {
     for sql in ["SELECT f_pl()", "SELECT f_sql()", "SELECT f_std()"] {
         assert_eq!(c.code(sql), "42703", "{sql}");
     }
+}
+
+/// ルーチン本体の `set_config` は定義の時点で `42601`。`DO` も同じで、どれも設定は変わらない。
+/// intentional: docs/design/system-catalog-tenant-boundary.md
+#[test]
+fn set_config_in_routine_bodies_is_rejected_when_defined() {
+    let (core, _g) = new_core("sql4597-routine-set");
+    let mut c = Conn::new(&core, "alice");
+    c.ok("SET TIME ZONE 'Europe/Paris'");
+    for sql in [
+        "CREATE FUNCTION f_pl() RETURNS text LANGUAGE plpgsql AS $$ \
+         BEGIN RETURN set_config('TimeZone', \"null\", false); END $$",
+        "CREATE FUNCTION f_sql() RETURNS text LANGUAGE sql AS \
+         'SELECT set_config(''TimeZone'', \"null\", false)'",
+        "CREATE FUNCTION f_std() RETURNS text LANGUAGE sql \
+         RETURN set_config('TimeZone', \"null\", false)",
+        "DO $$ BEGIN PERFORM set_config('TimeZone', \"null\", false); END $$",
+        "DO $$ DECLARE v text; BEGIN v := set_config('TimeZone', \"null\", false); END $$",
+        "DO $$ BEGIN EXECUTE 'SELECT set_config(''TimeZone'', \"null\", false)'; END $$",
+    ] {
+        c.rejects_without_applying(sql, "42601");
+    }
+    for name in ["f_pl", "f_sql", "f_std"] {
+        assert_eq!(c.code(&format!("SELECT {name}()")), "42883", "{name}");
+    }
+}
+
+/// 定義・書き込みの文脈でも引用付きの語は定数にならない。
+/// intentional: docs/design/system-catalog-tenant-boundary.md
+#[test]
+fn definition_and_write_contexts_reject_quoted_words() {
+    let (core, _g) = new_core("sql4597-definitions");
+    let mut c = Conn::new(&core, "alice");
+    c.ok("SET TIME ZONE 'Europe/Paris'");
+    c.ok("CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT)");
+    c.ok("INSERT INTO t (id, a) VALUES (1, 'x')");
+    for (call, code) in [
+        ("set_config('TimeZone', \"null\", false)", "42601"),
+        ("current_setting(\"null\")", "0A000"),
+    ] {
+        for sql in [
+            format!("CREATE TABLE d (id INTEGER PRIMARY KEY, a TEXT DEFAULT {call})"),
+            format!("CREATE TABLE k (id INTEGER PRIMARY KEY, a TEXT CHECK (a = {call}))"),
+            format!("CREATE INDEX i ON t ({call})"),
+            format!("CREATE INDEX i ON t (({call}))"),
+            format!("INSERT INTO t (id, a) VALUES (2, {call})"),
+            format!("UPDATE t SET a = {call} WHERE id = 1"),
+        ] {
+            c.rejects_without_applying(&sql, code);
+        }
+    }
+    let r = c.query("SELECT a FROM t");
+    let cells: Vec<Cell> = r.rows.iter().flat_map(|row| row.cells.clone()).collect();
+    assert_eq!(cells, [Cell::Text("x".to_string())]);
 }
