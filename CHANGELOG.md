@@ -9,7 +9,12 @@
 
 ### Changed
 
-- `current_schema()`・`current_schemas()` を結合 DML（`UPDATE ... FROM`・`DELETE ... USING`）の `WHERE`、`MERGE` の `ON`・`WHEN ... AND`、JOIN の選択リストで受理した（Issue #4530・TABLE-27 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P6 の実装（#4530）」）。公開 API の変更はない。**挙動の変更**: 従来の `42601` が結果を返す。
+- `current_schema()`・`current_schemas()` を結合 DML（`UPDATE ... FROM`・`DELETE ... USING`）の `WHERE`、`MERGE` の `ON`・`WHEN ... AND`、JOIN の選択リストで受理した（Issue #4530・TABLE-27 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P6 の実装（#4530）」）。公開 API の変更はない。
+  BREAKING CHANGE: 従来の `42601` が結果を返す。
+- JOIN を本文に持つ派生表（列参照と `WHERE` だけの形。集合返却関数の派生表を入力にする JOIN も含む）と、派生表と実表の JOIN の外側の `WHERE` の `<実表の列> = $n` を受理した（Issue #4532・SQL-67・WIRE-12 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P9 の実装（#4532）」）。公開 API の変更はない。
+  BREAKING CHANGE: 受理しない形の JOIN 本文の派生表は、`42601` から `0A000` になる。
+- `SELECT` の JOIN の `WHERE` で、実表の整数列の等値を受理した（Issue #4532）。
+  BREAKING CHANGE: 従来の `42601` が結果を返す。`OR` の下の整数の比較は `42601` のまま文言が変わる。
 - `INSERT ... SELECT` の内側の `nextval`・`currval` を受理した（Issue #4587・SQL-80・TABLE-24 ポインタ。範囲と PG17 との差は [sequence-namespace-and-ledger.md](docs/design/sequence-namespace-and-ledger.md)「Issue #4587 実装記録」）。公開 API の変更はない。
   BREAKING CHANGE: これまで `0A000` だった形が値を消費して書き込む。
 - `GROUP BY` を持つ JOIN の `DISTINCT ON` で、ON キーと `ORDER BY` に集計呼び出し 1 つ（選択リストに無い集計を含む）と `GROUP BY` キー列だけを読む組み込みの式を受理した（Issue #4586・SQL-25 ポインタ。判断は [select-distinct-on.md](docs/design/select-distinct-on.md) §10）。公開 API の変更はない。

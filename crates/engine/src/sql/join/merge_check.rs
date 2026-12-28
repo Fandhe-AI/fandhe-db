@@ -130,13 +130,14 @@ pub(crate) fn map_refs(
                     rhs: f(rhs)?,
                 }
             }
-            JoinWherePredicate::NumericCompare { column, op, value } => {
-                JoinWherePredicate::NumericCompare {
-                    column: f(column)?,
-                    op: *op,
-                    value: value.clone(),
-                }
-            }
+            JoinWherePredicate::NumericCompare {
+                column, op, value, ..
+            } => JoinWherePredicate::NumericCompare {
+                column: f(column)?,
+                op: *op,
+                value: value.clone(),
+                integer_only: false,
+            },
             JoinWherePredicate::IsNull { column, negated } => JoinWherePredicate::IsNull {
                 column: f(column)?,
                 negated: *negated,

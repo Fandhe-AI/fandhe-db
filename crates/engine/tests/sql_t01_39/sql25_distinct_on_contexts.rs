@@ -3687,7 +3687,7 @@ fn join_group_by_keys_stay_rejected_in_other_entries_without_side_effects() {
         }
     }
     // CTE 本文・派生表・集合演算の枝・サブクエリは、JOIN の集計本文を入力にできない一般の制限で
-    // 拒否する（`DISTINCT ON` の無い同形も同じ）。
+    // 拒否する（`DISTINCT ON` の無い同形も同じ）。派生表は JOIN 本文の形の固定の `0A000`。
     for key in ["count(*)", "upper(a.grp)"] {
         for distinct in [format!("DISTINCT ON ({key}) "), String::new()] {
             let body = format!("SELECT {distinct}a.grp {JG_FROM} GROUP BY a.grp");
@@ -3698,7 +3698,12 @@ fn join_group_by_keys_stay_rejected_in_other_entries_without_side_effects() {
                 format!("SELECT grp FROM dv WHERE grp IN ({body})"),
             ] {
                 let err = exec(&sql).expect_err("must be rejected");
-                assert_eq!(err.wire_code(), "42601", "{sql}: {err}");
+                let code = if sql.starts_with("SELECT * FROM (") {
+                    "0A000"
+                } else {
+                    "42601"
+                };
+                assert_eq!(err.wire_code(), code, "{sql}: {err}");
             }
         }
     }
