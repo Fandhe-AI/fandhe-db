@@ -328,20 +328,28 @@ impl EngineCore {
                 "INSERT ... SELECT that calls nextval or currval is not supported on a table with BEFORE triggers",
             ));
         }
-        // `ON CONFLICT` の `RETURNING` はトリガの発火が未結線。書き込み段と同じ計画関数を通過証なしで通し、
-        // 参照アクションの子表のトリガを含めて同じ条件で拒否する。
-        if prepared.returning.is_some() && prepared.upsert_plan.is_some() {
+        // `ON CONFLICT` 付きの発火計画は値に依らず拒否しうる（参照アクションが及ぶ子表の文トリガなど）。
+        // 書き込み段と同じ計画関数・同じ通過証（`RETURNING` 付きは未結線）で、採番の前に拒否する。
+        if let Some((_, action)) = &prepared.upsert_plan {
             let tenant = ctx.tenant_id();
-            crate::trigger::plan::plan_insert(write_txn, tenant, table_name, None)
+            let bound_triggers = self.trigger_runtime.bind(self);
+            let runtime = prepared.returning.is_none().then_some(&bound_triggers);
+            crate::trigger::plan::plan_insert(write_txn, tenant, table_name, runtime)
                 .map_err(crate::sql::exec::map_insert_write_error)?;
-            if updates {
+            if let crate::sql::parser::BoundConflictAction::DoUpdate { assignments, .. } = action {
+                let mut set_columns: Vec<usize> = assignments.iter().map(|(idx, _)| *idx).collect();
+                set_columns.sort_unstable();
+                set_columns.dedup();
                 crate::trigger::plan::plan_row_triggers(
                     write_txn,
                     tenant,
                     table_name,
                     TriggerEvents::UPDATE,
-                    None,
-                    None,
+                    Some(&crate::trigger::plan::UpdateTarget {
+                        schema: &prepared.schema,
+                        set_columns: &set_columns,
+                    }),
+                    runtime,
                 )
                 .map_err(crate::sql::exec::map_insert_write_error)?;
             }

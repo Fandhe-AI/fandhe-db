@@ -809,6 +809,41 @@ fn upsert_returning_with_triggers_is_rejected_before_consuming() {
     assert_eq!(next(&core, &mut s, "sq"), 4);
 }
 
+/// `RETURNING` の無い `DO UPDATE` も、参照アクションが及ぶ子表の文トリガは採番の前に拒否する。
+#[test]
+// intentional: docs/design/trigger-execution-model.md
+fn referential_child_statement_trigger_closes_do_update_before_consuming() {
+    let (core, _g, mut s) = setup("sql4587i_upsert_ref_child");
+    ok(&core, &mut s, "CREATE SCHEMA s");
+    ok(
+        &core,
+        &mut s,
+        "CREATE TABLE s.k (n BIGINT, a INTEGER UNIQUE)",
+    );
+    ok(
+        &core,
+        &mut s,
+        "CREATE TABLE s.c (a INTEGER REFERENCES s.k (a) ON UPDATE CASCADE)",
+    );
+    ok(
+        &core,
+        &mut s,
+        "CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$",
+    );
+    ok(
+        &core,
+        &mut s,
+        "CREATE TRIGGER g AFTER UPDATE ON s.c FOR EACH STATEMENT EXECUTE FUNCTION f()",
+    );
+    let base = "INSERT INTO s.k (n, a) SELECT nextval('sq'), a FROM t ON CONFLICT (a)";
+    let update = format!("{base} DO UPDATE SET n = excluded.n");
+    assert_eq!(code(auto(&core, &mut s, &update)), "0A000");
+    assert_eq!(next(&core, &mut s, "sq"), 1);
+    // `DO NOTHING` は UPDATE を行わないので子表のトリガでは閉じない。
+    ok(&core, &mut s, &format!("{base} DO NOTHING"));
+    assert_eq!(next(&core, &mut s, "sq"), 5);
+}
+
 fn upsert_trigger_setup(label: &str, clause: &str) -> (EngineCore, CleanupGuard, SessionState) {
     let (core, g, mut s) = setup(label);
     ok(&core, &mut s, "CREATE SCHEMA s");
