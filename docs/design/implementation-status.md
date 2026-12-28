@@ -4786,8 +4786,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 
 - 依存の追加・更新・`unsafe`・CI 構成の変更なし。公開 API の変更なし。
 - 変更: engine の `sql/{array_fn,function_scan,derived_table,cte,allowlist,pg_catalog_name,param_infer}.rs`・
-  `sql/join/lateral_unnest.rs`・`core.rs`。
+  `sql/join/lateral_unnest.rs`・`sql/series_join.rs`（新設）・`sql/array_expr.rs`・`sql/udf_call.rs`・`core.rs`。
 - **挙動の変更**: `array_upper` は予約名になる。系列の引数の UDF は `0A000` に揃える。
+- JOIN の入力の系列の派生表は、必要量が行を作る前に決まる形だけを受理し、上界を共有バイト予算の残量と
+  照らす。後処理の実行器には予算の検査を持ち込まない。
 - テスト: `sql_t40_up/sql4532_array_upper_series.rs`・`sql_named/sql_array_fn.rs`。PG17 照合:
   `scripts/pg17_compare/array_upper_series/`。
 - 記録先: `system-catalog-tenant-boundary.md`「P9 の実装（#4532）」。

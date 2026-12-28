@@ -256,6 +256,95 @@ fn describe_and_extended_protocol_match_execute() {
     }
 }
 
+const NARROW_JOIN: &str = "0A000|feature not supported: only a constant projection over \
+     generate_series is supported in a JOIN input";
+
+/// JOIN の入力の系列の派生表は、系列の列・序数列・定数配列の添字だけを受理する。
+#[test]
+fn constant_projections_over_a_series_are_accepted_as_join_inputs() {
+    let (core, _g) = world("sql4532-narrow-ok", false);
+    let mut s = session_for("alice");
+    let pairs = int_rows(&[&[Some(1), Some(10)], &[Some(2), Some(20)]]);
+    for body in [
+        "SELECT s.r, (ARRAY[10,20]::int[])[s.r] AS v FROM generate_series(1, 2) AS s(r)",
+        "SELECT r, (ARRAY['10','20']::int[])[r] FROM generate_series(+1, \
+         array_upper(ARRAY['a',NULL]::text[], 1), 1) AS s(r)",
+    ] {
+        let sql = format!(
+            "SELECT x.r, x.v FROM ns JOIN ({body}) AS x(r, v) ON ns.id = x.r ORDER BY x.r LIMIT 5"
+        );
+        assert_eq!(run(&core, &mut s, &sql), pairs, "{sql}");
+    }
+    for body in [
+        "SELECT * FROM generate_series(1, 2) WITH ORDINALITY",
+        "SELECT s.* FROM generate_series(1, 2) WITH ORDINALITY AS s(r, o)",
+        "SELECT o, r FROM generate_series(1, 2) WITH ORDINALITY AS s(r, o)",
+    ] {
+        let sql = format!(
+            "SELECT x.a, x.b FROM ns JOIN ({body}) AS x(a, b) ON ns.id = x.a ORDER BY x.a LIMIT 5"
+        );
+        assert_eq!(
+            run(&core, &mut s, &sql),
+            int_rows(&[&[Some(1), Some(1)], &[Some(2), Some(2)]]),
+            "{sql}"
+        );
+    }
+    let sql = "SELECT x.r, x.t FROM ns JOIN (SELECT s.r, (ARRAY['a','b'])[2] AS t \
+               FROM generate_series(1, 1) AS s(r)) AS x ON ns.id = x.r";
+    assert_eq!(
+        run(&core, &mut s, sql),
+        "rows [[SignedInteger(1), Text(\"b\")]]"
+    );
+}
+
+/// JOIN の入力の系列の派生表は、必要量が行を作る前に決まらない形を固定の `0A000` にする。
+/// 簡易・拡張の両プロトコルで同じ応答になる。
+// tracked: #4532
+#[test]
+fn other_forms_of_a_series_join_input_stay_unsupported() {
+    let (core, _g) = world("sql4532-narrow", false);
+    let mut s = session_for("alice");
+    let mut t = core.new_session_transaction();
+    let series = "FROM generate_series(1, 2) AS s(r)";
+    let bodies = [
+        format!("SELECT s.r {series} WHERE s.r > 1"),
+        format!("SELECT DISTINCT s.r {series}"),
+        format!("SELECT s.r, count(*) AS n {series} GROUP BY s.r"),
+        format!("SELECT count(*) AS r {series}"),
+        format!("SELECT max(s.r) AS r {series}"),
+        format!("SELECT s.r, count(*) OVER () AS n {series}"),
+        format!("SELECT s.r {series} ORDER BY s.r"),
+        format!("SELECT s.r {series} LIMIT 1"),
+        format!("SELECT s.r {series} OFFSET 1"),
+        format!("SELECT s.r + 1 AS r {series}"),
+        format!("SELECT upper('a') AS t, s.r {series}"),
+        format!("SELECT ARRAY[s.r] AS a, s.r {series}"),
+        format!("SELECT (ARRAY[upper('a')])[1] AS t, s.r {series}"),
+        format!("SELECT (ARRAY['a']::varchar(9)[])[1] AS t, s.r {series}"),
+        format!("SELECT (ARRAY['a'])[s.r + 0] AS t, s.r {series}"),
+        "SELECT s.r FROM generate_series(1, 1 + 1) AS s(r)".to_string(),
+        "SELECT s.r FROM generate_series(1, NULL) AS s(r)".to_string(),
+        "SELECT s.r FROM generate_series(1, abs(2)) AS s(r)".to_string(),
+        "SELECT s.r FROM generate_series(1, array_upper(ARRAY[upper('a')], 1)) AS s(r)".to_string(),
+        "SELECT s.r FROM generate_series(1, array_upper(ARRAY[1], 0 + 1)) AS s(r)".to_string(),
+    ];
+    for body in &bodies {
+        let sql = format!("SELECT ns.id FROM ns JOIN ({body}) AS x ON ns.id = x.r");
+        assert_eq!(run(&core, &mut s, &sql), NARROW_JOIN, "{sql}");
+        assert_eq!(
+            verdict(&wire_ext(&core, "alice", &mut s, &mut t, &sql)),
+            NARROW_JOIN,
+            "{sql}"
+        );
+        // Describe（実行前の列の導出）も同じ拒否になる。
+        let err = core
+            .parse_sql_prepared(&sql)
+            .map(|_| ())
+            .expect_err("rejected at describe");
+        assert_eq!(err.wire_code(), "0A000", "{sql}");
+    }
+}
+
 /// DDL を積んだ Tx では、JOIN の入力は読める。単独の派生表は、最上位の `generate_series` と同じ固定の拒否。
 // tracked: #3533
 #[test]

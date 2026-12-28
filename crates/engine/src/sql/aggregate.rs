@@ -1586,15 +1586,8 @@ impl Accumulator {
             }
         };
         if let Some(key) = key {
-            let key_len = key.len();
-            if crate::sql::expr_program::row_budget_active() && !seen.contains(&key) {
-                crate::sql::expr_program::reserve_set_insert(
-                    seen.len(),
-                    seen.capacity(),
-                    std::mem::size_of::<Vec<u8>>(),
-                )?;
-            }
-            if seen.insert(key) {
+            if seen.insert(key.clone()) {
+                let key_len = key.len();
                 *bytes = bytes.checked_add(key_len).ok_or_else(|| {
                     accumulator_bug("DISTINCT aggregate accumulated byte count overflowed")
                 })?;
@@ -1626,9 +1619,6 @@ impl Accumulator {
         let acc = match state {
             Some(acc) => acc,
             None => {
-                crate::sql::expr_program::reserve_row_alloc(
-                    v.len().saturating_mul(std::mem::size_of::<f64>()),
-                )?;
                 let mut fresh: Vec<f64> = Vec::new();
                 fresh.try_reserve_exact(v.len()).map_err(|_| {
                     SqlSurfaceError::payload_too_large(format!("{label} state allocation failed"))
@@ -2325,16 +2315,6 @@ impl Accumulator {
         }
     }
 
-    /// 確定時に、蓄えた要素を持ったまま追加で確保する量の見積り（`array_agg`・`string_agg`）。
-    /// JSON 形の `array_agg` は文字の escape と中間の値で要素より大きくなる。
-    pub(crate) fn finish_scratch_bytes(&self) -> usize {
-        match self {
-            Accumulator::ArrayAgg(state) => state.finish_scratch_bytes(),
-            Accumulator::StringAgg(_) => self.text_len(),
-            _ => 0,
-        }
-    }
-
     /// `TextMin`/`TextMax` が現在保持している文字列のバイト数（未保持なら 0、
     /// それ以外の集計種別は常に 0）。呼び出し元（`sql::group_by`）が `observe`
     /// 前後でこの値を比較し、`GROUP BY` 全体での TEXT アキュムレータ累計バイト数を
@@ -2682,12 +2662,10 @@ pub(crate) fn numeric_avg_result_scale(precision: u8, scale: u8) -> u8 {
 /// 1 本。`.claude/rules/security.md`「不安全な設計」対応で `try_reserve_exact` を
 /// 使い、確保失敗を abort ではなく `54000` として返す）。
 pub(crate) fn try_clone_str(value: &str) -> Result<String, SqlSurfaceError> {
-    crate::sql::expr_program::reserve_row_alloc(value.len())?;
     let mut owned = String::new();
     owned.try_reserve_exact(value.len()).map_err(|_| {
         SqlSurfaceError::payload_too_large("aggregate text value exceeds available memory")
     })?;
-    crate::sql::expr_program::note_value_copy(value.len());
     owned.push_str(value);
     Ok(owned)
 }
@@ -3625,7 +3603,6 @@ fn finish_aggregate_result(
             &cells,
             max_result_bytes,
             text_state_bytes,
-            false,
         )?
     } else {
         cells
@@ -4786,21 +4763,6 @@ mod tests {
             result.expect_err("shared budget exceeded").wire_code(),
             "54000"
         );
-    }
-
-    #[test]
-    fn boxed_states_fit_the_group_fixed_estimate() {
-        for size in [
-            std::mem::size_of::<CountDistinctState>(),
-            std::mem::size_of::<DistinctFoldState>(),
-            std::mem::size_of::<crate::sql::array_agg::ArrayAggState>(),
-            std::mem::size_of::<crate::sql::string_agg::StringAggState>(),
-        ] {
-            assert!(
-                size <= crate::sql::group_by::GROUP_STATE_BOX_BYTES,
-                "{size}"
-            );
-        }
     }
 
     /// Issue #1488: `observe_distinct` は新規キーのときだけ予算へ計上する。

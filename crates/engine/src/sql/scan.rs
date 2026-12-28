@@ -96,15 +96,12 @@ fn try_accumulate_budget(current: usize, add: usize, cap: usize) -> Result<usize
 /// `Computed` 列（式）が返した所有済みベクトルを累計予算へ計上する（`try_clone_embedding_for_budget` を
 /// 通らないため、これが無いと `VECTOR` 列直接投影と異なり `MAX_SCAN_RESULT_BYTES` を迂回して無制限に
 /// メモリを蓄積できる。`vec_div`/`vec_mul` 等 embedding と同じ次元のベクトルを返す組み込み関数の結果が対象）。
-fn try_accumulate_vector_budget<V: AsRef<[f32]>>(
-    vector: V,
+fn try_accumulate_vector_budget(
+    vector: Vec<f32>,
     budget: &mut usize,
     cap: usize,
-) -> Result<V, SqlSurfaceError> {
-    let bytes = vector
-        .as_ref()
-        .len()
-        .saturating_mul(std::mem::size_of::<f32>());
+) -> Result<Vec<f32>, SqlSurfaceError> {
+    let bytes = vector.len().saturating_mul(std::mem::size_of::<f32>());
     *budget = try_accumulate_budget(*budget, bytes, cap)?;
     Ok(vector)
 }
@@ -123,27 +120,8 @@ fn try_alloc_text_for_budget(
         .map_err(|e| SqlSurfaceError::Internal {
             detail: format!("failed to reserve scalar text field: {e}"),
         })?;
-    crate::sql::expr_program::note_value_copy(text.len());
     owned.push_str(text);
     Ok(owned)
-}
-
-/// 式の結果の文字列をセルへ渡す。所有値は移し（原本と複製を同時に持たない）、借用だけを
-/// 複製する。累計の数え方と超過時のエラーはどちらも [`try_alloc_text_for_budget`] と同じ。
-fn try_take_text_for_budget(
-    text: std::borrow::Cow<'_, str>,
-    budget: &mut usize,
-    cap: usize,
-) -> Result<String, SqlSurfaceError> {
-    match text {
-        std::borrow::Cow::Owned(mut owned) => {
-            *budget = try_accumulate_budget(*budget, owned.len(), cap)?;
-            // 余剰容量を残すと、保持量が計上量（長さ）を超える。
-            owned.shrink_to_fit();
-            Ok(owned)
-        }
-        std::borrow::Cow::Borrowed(t) => try_alloc_text_for_budget(t, budget, cap),
-    }
 }
 
 /// ベクトルセルの選択的複製（累計バイト量を確保前に検証。上記テキスト版と同方針）。
@@ -1073,18 +1051,23 @@ pub(crate) fn computed_value_to_cell(
             // `Computed` 列のベクトル結果も `VECTOR` 列直接投影と同じ累計予算（`MAX_SCAN_RESULT_BYTES`）へ
             // 計上する。所有化（`into_owned_vector`）は `try_reserve_exact` で単発の確保失敗には強いが、
             // 累計を見ないと行数分の蓄積で予算を回避できてしまうため。
-            // 借用値は複製になるため、複製の前に計上する。
-            let counted = try_accumulate_vector_budget(v, byte_budget, max_result_bytes)?;
-            Cell::Vector(udf_call::into_owned_vector(counted)?)
+            let owned = udf_call::into_owned_vector(v)?;
+            Cell::Vector(try_accumulate_vector_budget(
+                owned,
+                byte_budget,
+                max_result_bytes,
+            )?)
         }
         ExprValue::Bool(b) => Cell::Bool(b),
         // Issue #919・SQL-26（AC2）: 投影の式結果は `Cell::Text`/
         // `Cell::Null` へそのまま写像する（wire 層は既存の
         // `Computed` → text OID 25 の経路をそのまま使うため
         // wire 側の変更は不要）。
-        ExprValue::Text(t) => {
-            Cell::Text(try_take_text_for_budget(t, byte_budget, max_result_bytes)?)
-        }
+        ExprValue::Text(t) => Cell::Text(try_alloc_text_for_budget(
+            &t,
+            byte_budget,
+            max_result_bytes,
+        )?),
         // 対象ビヘイビア: SQL-26（Issue #920）。`DATE`／`TIMESTAMP`
         // を返す式（`date_trunc` 等）を `Cell::Date`／
         // `Cell::Timestamp` へ写像する。
@@ -1100,9 +1083,11 @@ pub(crate) fn computed_value_to_cell(
         // TEXT 結果と同じ累計バイト予算に計上する（行数分の蓄積で予算を
         // 回避させない）。
         // `json`（原文保存）式の結果（Issue #2180）も同じ累計バイト予算に計上する。
-        ExprValue::Json(j) | ExprValue::JsonText(j) => {
-            Cell::Json(try_take_text_for_budget(j, byte_budget, max_result_bytes)?)
-        }
+        ExprValue::Json(j) | ExprValue::JsonText(j) => Cell::Json(try_alloc_text_for_budget(
+            &j,
+            byte_budget,
+            max_result_bytes,
+        )?),
         // `CAST(.. AS numeric)` の結果（Issue #1591）。固定長の値で確保は伴わない。
         ExprValue::Numeric(d) => Cell::Numeric(d),
         ExprValue::Uuid(u) => Cell::Uuid(u),
@@ -3733,48 +3718,6 @@ mod tests {
             "NULL vector 行 (id=2) の CASE 投影が選択されない分岐の embedding 参照 \
              だけを理由に誤って NULL 化された"
         );
-    }
-
-    /// 所有している式の結果はセルへ移し、借用は複製する。累計の数え方はどちらも同じ。
-    #[test]
-    fn computed_value_to_cell_moves_owned_strings() {
-        use std::borrow::Cow;
-        let owned = "x".repeat(64);
-        let ptr = owned.as_ptr();
-        let borrowed = "x".repeat(64);
-        let mut used_owned = 0;
-        let mut used_borrowed = 0;
-        let moved = computed_value_to_cell(
-            ExprValue::Text(Cow::Owned(owned)),
-            None,
-            &mut used_owned,
-            64,
-        )
-        .expect("fits");
-        let copied = computed_value_to_cell(
-            ExprValue::Text(Cow::Borrowed(&borrowed)),
-            None,
-            &mut used_borrowed,
-            64,
-        )
-        .expect("fits");
-        assert!(matches!(&moved, Cell::Text(s) if s.as_ptr() == ptr));
-        assert!(matches!(&copied, Cell::Text(s) if s.as_ptr() != borrowed.as_ptr()));
-        assert_eq!((used_owned, used_borrowed), (64, 64));
-        // 余剰容量を持つ所有値は、長さに縮めて持つ。
-        let mut slack = String::with_capacity(1 << 20);
-        slack.push('x');
-        let cell = computed_value_to_cell(ExprValue::Text(Cow::Owned(slack)), None, &mut 0, 64)
-            .expect("fits");
-        assert!(matches!(&cell, Cell::Text(s) if s.capacity() < 64));
-        let err = computed_value_to_cell(
-            ExprValue::Text(Cow::Owned("x".repeat(65))),
-            None,
-            &mut 0,
-            64,
-        )
-        .expect_err("over the cap");
-        assert_eq!(err.wire_code(), "54000");
     }
 
     #[test]

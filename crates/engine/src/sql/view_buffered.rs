@@ -38,16 +38,13 @@ use super::allowlist::{
 use super::array_expand::SrfExpand;
 use super::cell_sort::{reorder, sort_rows, OrderClass, OrderKeyPlan};
 use super::exec::{Cell, ColumnMeta, QueryResult, ResultRow};
-use super::expr_program::LiveByteLimit;
 use super::expr_program::StackValue;
 use super::join::values::{cell_scalar, cmp_class, CmpClass};
 use super::order_value::{
-    compare_order_key, expr_value_into_order_value, extract_order_value_ref,
-    scalar_key_ref_to_owned, NullPlacement, OrderValue, ScalarKeyRef,
+    compare_order_key, expr_value_to_order_value, extract_order_value_ref, scalar_key_ref_to_owned,
+    NullPlacement, OrderValue,
 };
-use super::parser::{
-    BoundAggregate, BoundOrderKey, BoundOrderTarget, BoundScan, BoundWindowItem, OrderKind,
-};
+use super::parser::{BoundAggregate, BoundOrderKey, BoundOrderTarget, BoundScan, BoundWindowItem};
 use super::udf_call::{ExprValue, UdfRegistry};
 use super::window::{window_result_type, CellWindowEvaluator};
 
@@ -779,7 +776,7 @@ pub(crate) fn apply_rows_layer(
     plan: &OuterPlan,
 ) -> Result<QueryResult, SqlSurfaceError> {
     match &plan.kind {
-        OuterKind::Rows(rows) => apply_rows(result, rows, &plan.columns, None),
+        OuterKind::Rows(rows) => apply_rows(result, rows, &plan.columns),
         OuterKind::Aggregate(_) => Err(internal_error()),
     }
 }
@@ -1310,36 +1307,8 @@ pub(crate) fn apply_outer(
     group_limits: crate::group_by_limits::GroupByLimits,
 ) -> Result<QueryResult, SqlSurfaceError> {
     match &plan.kind {
-        OuterKind::Rows(rows) => apply_rows(result, rows, &plan.columns, None),
-        OuterKind::Aggregate(agg) => apply_aggregate(
-            result,
-            agg,
-            group_limits,
-            super::aggregate::MAX_AGGREGATE_RESULT_BYTES,
-            false,
-        ),
-    }
-}
-
-/// [`apply_outer`] と同じ後処理を、出力を `max_bytes`（文全体の共有予算の残量）以内に抑えて適用する。
-/// 行形は出力行を積むたびに検査して超過分を作らずに `54000`、集計形は集計器の結果上限を縮める。
-pub(crate) fn apply_outer_within(
-    result: QueryResult,
-    plan: &OuterPlan,
-    group_limits: crate::group_by_limits::GroupByLimits,
-    max_bytes: usize,
-) -> Result<QueryResult, SqlSurfaceError> {
-    // この後処理で評価する式（`WHERE`・`OR` 群・ウィンドウ・集計）は、途中の所有値も残量で抑える。
-    let _limit = LiveByteLimit::enter(Some(max_bytes));
-    match &plan.kind {
-        OuterKind::Rows(rows) => apply_rows(result, rows, &plan.columns, Some(max_bytes)),
-        OuterKind::Aggregate(agg) => apply_aggregate(
-            result,
-            agg,
-            group_limits,
-            max_bytes.min(super::aggregate::MAX_AGGREGATE_RESULT_BYTES),
-            true,
-        ),
+        OuterKind::Rows(rows) => apply_rows(result, rows, &plan.columns),
+        OuterKind::Aggregate(agg) => apply_aggregate(result, agg, group_limits),
     }
 }
 
@@ -1347,19 +1316,11 @@ fn apply_rows(
     result: QueryResult,
     plan: &RowsPlan,
     columns: &[ColumnMeta],
-    max_bytes: Option<usize>,
 ) -> Result<QueryResult, SqlSurfaceError> {
     let mut rows = result.rows;
-    // `max_bytes` がある経路の計上量。各領域は確保する前に加える。
-    let mut out_bytes = 0usize;
     if plan.scan.has_where {
         let mut scratch: Vec<StackValue> = Vec::new();
-        // 絞り込み後の行の置き場（元の行列と同時に持つ）を確保の前に検査する。
-        let kept_bytes = rows.len().saturating_mul(std::mem::size_of::<ResultRow>());
-        check_within(out_bytes, kept_bytes, max_bytes)?;
         let mut kept = Vec::with_capacity(rows.len());
-        // 行配列の分を引いた残量を、述語の式の評価にも適用する。
-        let _limit = max_bytes.map(|_| LiveByteLimit::enter(room(max_bytes, kept_bytes)));
         for row in rows {
             // Issue #1952: 協調的中断の確認点（外側 WHERE の行ごと。commit 前の読み取り経路）。
             crate::interrupt::check()?;
@@ -1383,126 +1344,48 @@ fn apply_rows(
     let windows = plan.scan.bound.windows();
     let body_len = plan.scan.types.len();
     if !windows.is_empty() {
-        let window_bytes = rows
-            .len()
-            .saturating_mul(windows.len())
-            .saturating_mul(std::mem::size_of::<Cell>());
-        charge_within(&mut out_bytes, window_bytes, max_bytes)?;
-        // 状態予算に数えない固定長の作業領域（行番号の並べ替え・パーティションキーの対応表）。
-        let partition_columns: usize = windows.iter().map(|w| w.partition_by.len()).sum();
-        let work_bytes = rows.len().saturating_mul(
-            partition_columns
-                .saturating_mul(PARTITION_KEY_SLOT_BYTES)
-                .saturating_add(windows.len().saturating_mul(std::mem::size_of::<usize>())),
-        );
-        charge_within(&mut out_bytes, work_bytes, max_bytes)?;
         let mut evaluator = CellWindowEvaluator::new(windows, &plan.scan.types)?;
-        // ウィンドウ状態は残量の内側に収める。
-        if let Some(left) = room(max_bytes, out_bytes) {
-            evaluator.limit_state(left);
-        }
         for row in &rows {
             // Issue #1952: 協調的中断の確認点（ウィンドウ母集合への取り込みの行ごと）。
             crate::interrupt::check()?;
-            // 式引数の評価は、保持中の状態を引いた残量で抑える。
-            let held = out_bytes.saturating_add(evaluator.state_bytes());
-            let _limit = max_bytes.map(|_| LiveByteLimit::enter(room(max_bytes, held)));
             with_scanned(&plan.scan.types, &plan.scan.referenced, row, |scanned| {
                 evaluator.push_row(scanned)
             })?;
         }
-        let mut values: Vec<_> = evaluator
-            .finish()?
-            .into_iter()
-            .map(Vec::into_iter)
-            .collect();
-        for row in rows.iter_mut() {
+        let values = evaluator.finish()?;
+        for (r, row) in rows.iter_mut().enumerate() {
             // Issue #1952: 協調的中断の確認点（ウィンドウ値の付与の行ごと）。
             crate::interrupt::check()?;
-            // 値は複製せず移し、行が保持する本文ぶんを計上する。
-            row.cells.reserve_exact(values.len());
-            for item_values in &mut values {
-                let cell = item_values.next().ok_or_else(internal_error)?;
-                if max_bytes.is_some() {
-                    let payload = super::join::cell_payload_bytes(&cell);
-                    charge_within(&mut out_bytes, payload, max_bytes)?;
-                }
-                row.cells.push(cell);
+            for item_values in &values {
+                row.cells
+                    .push(item_values.get(r).cloned().ok_or_else(internal_error)?);
             }
         }
     }
     match &plan.order {
-        // ソートキーは並べ替えの間だけ保持するため、残量の検査だけに使い累計へは残さない。
-        RowOrder::Keys => {
-            rows = sort_rows_by_keys(rows, &plan.scan, plan.distinct_on, out_bytes, max_bytes)?
-        }
+        RowOrder::Keys => rows = sort_rows_by_keys(rows, &plan.scan, plan.distinct_on)?,
         // `DISTINCT ON` の実効キーは必ず `Keys` へ入る。崩れていれば重複排除を落とさず失敗する。
         _ if plan.distinct_on.is_some() => return Err(internal_error()),
         RowOrder::None => {}
-        RowOrder::Columns(order) => {
-            // 作業領域に加え、並べ替え後の行配列を元の行配列と同時に持つ。
-            let work = super::cell_sort::sort_alloc_bytes(rows.len(), order.len())
-                .unwrap_or(usize::MAX)
-                .saturating_add(rows.len().saturating_mul(std::mem::size_of::<ResultRow>()));
-            check_within(out_bytes, work, max_bytes)?;
-            rows = sort_rows(rows, order)?
-        }
+        RowOrder::Columns(order) => rows = sort_rows(rows, order)?,
     }
-    let out_len = rows.len().saturating_sub(plan.offset).min(plan.limit);
-    check_within(
-        out_bytes,
-        out_len.saturating_mul(std::mem::size_of::<ResultRow>()),
-        max_bytes,
-    )?;
-    let mut out_rows = Vec::with_capacity(out_len);
+    let mut out_rows = Vec::new();
     let mut expr_bytes = 0usize;
     let mut expr_scratch: Vec<StackValue> = Vec::new();
     for row in rows.into_iter().skip(plan.offset).take(plan.limit) {
         // Issue #1952: 協調的中断の確認点（外側射影の行ごと）。
         crate::interrupt::check()?;
-        if max_bytes.is_some() {
-            let fixed = plan
-                .out
-                .len()
-                .saturating_mul(std::mem::size_of::<Cell>())
-                .saturating_add(std::mem::size_of::<ResultRow>());
-            charge_within(&mut out_bytes, fixed, max_bytes)?;
-        }
-        check_within(
-            out_bytes,
-            plan.exprs
-                .len()
-                .saturating_mul(std::mem::size_of::<Option<Cell>>()),
-            max_bytes,
-        )?;
-        let mut expr_cells: Vec<Option<Cell>> = Vec::with_capacity(plan.exprs.len());
+        let mut expr_cells: Vec<Cell> = Vec::with_capacity(plan.exprs.len());
         if !plan.exprs.is_empty() {
             with_scanned(&plan.scan.types, &plan.scan.referenced, &row, |scanned| {
                 for e in &plan.exprs {
-                    let left = room(max_bytes, out_bytes);
-                    let value = e
-                        .program
-                        .eval_within(0, &[], scanned, &mut expr_scratch, left)?;
-                    // セル化の上限は、式結果の累計上限と共有予算の残量の小さい方。
-                    let arena_left = crate::arena::MAX_ARENA_TOTAL_BYTES.saturating_sub(expr_bytes);
-                    let cap = left.map_or(arena_left, |left| arena_left.min(left));
-                    // `reg*` の名前はセル化の中で作ってから数えるので、先に余裕を照らす。
-                    if matches!(value, super::udf_call::ExprValue::Reg(..)) {
-                        check_within(out_bytes, super::window::SMALL_STRING_ROOM, max_bytes)?;
-                    }
-                    let mut used = 0usize;
-                    let cell = crate::sql::scan::computed_value_to_cell(
+                    let value = e.program.eval(0, &[], scanned, &mut expr_scratch)?;
+                    expr_cells.push(crate::sql::scan::computed_value_to_cell(
                         value,
                         e.result_ty.as_ref(),
-                        &mut used,
-                        cap,
-                    )?;
-                    expr_bytes = expr_bytes.saturating_add(used);
-                    if max_bytes.is_some() {
-                        let payload = super::join::cell_payload_bytes(&cell);
-                        charge_within(&mut out_bytes, payload, max_bytes)?;
-                    }
-                    expr_cells.push(Some(cell));
+                        &mut expr_bytes,
+                        crate::arena::MAX_ARENA_TOTAL_BYTES,
+                    )?);
                 }
                 Ok(())
             })?;
@@ -1512,19 +1395,12 @@ fn apply_rows(
             let index = match col {
                 OutCol::Plain(i) => *i,
                 OutCol::Window(k) => body_len.checked_add(*k).ok_or_else(internal_error)?,
-                // 式の結果は出力列ごとに 1 つなので、複製せず移す。
                 OutCol::Expr(k) => {
-                    let cell = expr_cells.get_mut(*k).and_then(Option::take);
-                    cells.push(cell.ok_or_else(internal_error)?);
+                    cells.push(expr_cells.get(*k).cloned().ok_or_else(internal_error)?);
                     continue;
                 }
             };
-            let cell = row.cells.get(index).ok_or_else(internal_error)?;
-            if max_bytes.is_some() {
-                let payload = super::join::cell_payload_bytes(cell);
-                charge_within(&mut out_bytes, payload, max_bytes)?;
-            }
-            cells.push(cell.clone());
+            cells.push(row.cells.get(index).cloned().ok_or_else(internal_error)?);
         }
         out_rows.push(ResultRow {
             id: row.id,
@@ -1538,55 +1414,22 @@ fn apply_rows(
     })
 }
 
-/// パーティションキー 1 列あたりの固定長の見積り（正準バイト列と対応表の 1 件分）。
-const PARTITION_KEY_SLOT_BYTES: usize = 64;
-
-/// 保持中の量 `held` を引いた残量（`max` が無ければ無制限）。式の評価・ウィンドウ状態へ渡す
-/// 上限はすべてここから作り、確保前の検査は [`charge_within`]／[`check_within`] を通す。
-fn room(max: Option<usize>, held: usize) -> Option<usize> {
-    max.map(|max| max.saturating_sub(held))
-}
-
-/// `used` に `add` を加え、`max` を超えるなら `54000`（`max` が無ければ検査しない）。
-fn charge_within(used: &mut usize, add: usize, max: Option<usize>) -> Result<(), SqlSurfaceError> {
-    *used = used.saturating_add(add);
-    if max.is_some_and(|max| *used > max) {
-        return Err(SqlSurfaceError::payload_too_large(
-            "JOIN exceeds the shared result byte budget",
-        ));
-    }
-    Ok(())
-}
-
-/// 一時領域 `add` が `used` と合わせて `max` に収まるかだけを調べる（累計には残さない）。
-fn check_within(used: usize, add: usize, max: Option<usize>) -> Result<(), SqlSurfaceError> {
-    let mut peak = used;
-    charge_within(&mut peak, add, max)
-}
-
 /// 集計形の実行。`WHERE` を通過した行を [`super::group_by::GroupedRowAccumulator`] へ流す。
 fn apply_aggregate(
     result: QueryResult,
     plan: &AggregatePlan,
     group_limits: crate::group_by_limits::GroupByLimits,
-    max_result_bytes: usize,
-    shared: bool,
 ) -> Result<QueryResult, SqlSurfaceError> {
     let mut acc = super::group_by::GroupedRowAccumulator::new(
         &plan.bound,
         &plan.schema,
-        max_result_bytes,
+        super::aggregate::MAX_AGGREGATE_RESULT_BYTES,
         group_limits,
     )?;
-    if shared {
-        acc.limit_to_shared_budget();
-    }
     let mut scratch: Vec<StackValue> = Vec::new();
     for row in &result.rows {
         // Issue #1952: 協調的中断の確認点（集計形の外側取り込みの行ごと）。
         crate::interrupt::check()?;
-        // 式の評価は、集計状態を引いた残量で抑える。
-        let _limit = shared.then(|| LiveByteLimit::enter(Some(acc.room())));
         with_scanned(&plan.types, &plan.referenced, row, |scanned| {
             if !where_matches(
                 &plan.bound.metadata_filters,
@@ -1611,19 +1454,8 @@ fn sort_rows_by_keys(
     rows: Vec<ResultRow>,
     scan: &ScanPlan,
     distinct_prefix: Option<usize>,
-    mut held_bytes: usize,
-    max_bytes: Option<usize>,
 ) -> Result<Vec<ResultRow>, SqlSurfaceError> {
     let spec: &[BoundOrderKey] = &scan.bound.order_by;
-    // 行ごとのキー列・整列用の添字（作業領域込み）・並べ替え用の 2 つの行配列の固定分。
-    let fixed = spec
-        .len()
-        .saturating_mul(std::mem::size_of::<Option<OrderValue>>())
-        .saturating_add(std::mem::size_of::<Vec<Option<OrderValue>>>())
-        .saturating_add(std::mem::size_of::<usize>().saturating_mul(2))
-        .saturating_add(std::mem::size_of::<Option<ResultRow>>())
-        .saturating_add(std::mem::size_of::<ResultRow>());
-    charge_within(&mut held_bytes, fixed.saturating_mul(rows.len()), max_bytes)?;
     let mut scratch: Vec<StackValue> = Vec::new();
     let mut keys: Vec<Vec<Option<OrderValue>>> = Vec::with_capacity(rows.len());
     for row in &rows {
@@ -1636,47 +1468,13 @@ fn sort_rows_by_keys(
                     BoundOrderTarget::Expr(i) => {
                         let (_, program) =
                             scan.bound.order_exprs.get(i).ok_or_else(internal_error)?;
-                        let left = room(max_bytes, held_bytes);
-                        let value = program.eval_within(0, &[], scanned, &mut scratch, left)?;
-                        // 文字列キーは所有値なら移し、借用なら複製する前に計上する。jsonb の
-                        // キーは原本を持ったまま作るため、原本＋上界を作る前に検査する。
-                        match &value {
-                            ExprValue::Text(t) => {
-                                charge_within(&mut held_bytes, t.len(), max_bytes)?;
-                            }
-                            ExprValue::Json(t) if key.kind == OrderKind::Jsonb => {
-                                let source = match t {
-                                    Cow::Owned(s) => s.len(),
-                                    Cow::Borrowed(_) => 0,
-                                };
-                                check_within(
-                                    held_bytes,
-                                    source
-                                        .saturating_add(crate::json::jsonb_sort_key_alloc_bound(t)),
-                                    max_bytes,
-                                )?;
-                            }
-                            _ => {}
-                        }
-                        let order_value =
-                            expr_value_into_order_value(value, key.kind, key.collation)?;
-                        if let Some(OrderValue::JsonbKey(k)) = &order_value {
-                            charge_within(&mut held_bytes, k.capacity(), max_bytes)?;
-                        }
-                        out.push(order_value);
+                        let value = program.eval(0, &[], scanned, &mut scratch)?;
+                        out.push(expr_value_to_order_value(&value, key.kind, key.collation)?);
                     }
                     BoundOrderTarget::Column(_) => {
                         out.push(
                             match extract_order_value_ref(&scan.schema, key, 0, scanned)? {
-                                Some(r) => {
-                                    // 列の文字列キーは複製になるため、複製の前に計上する。
-                                    if let ScalarKeyRef::Bytes(b)
-                                    | ScalarKeyRef::Collated { text: b, .. } = &r
-                                    {
-                                        charge_within(&mut held_bytes, b.len(), max_bytes)?;
-                                    }
-                                    Some(scalar_key_ref_to_owned(r)?)
-                                }
+                                Some(r) => Some(scalar_key_ref_to_owned(r)?),
                                 None => None,
                             },
                         );
@@ -1723,7 +1521,7 @@ fn dedup_by_key_prefix(
 ) -> Result<Vec<ResultRow>, SqlSurfaceError> {
     let spec = spec.get(..prefix).ok_or_else(internal_error)?;
     let mut slots: Vec<Option<ResultRow>> = rows.into_iter().map(Some).collect();
-    let mut out: Vec<ResultRow> = Vec::with_capacity(slots.len());
+    let mut out: Vec<ResultRow> = Vec::new();
     let mut previous: Option<usize> = None;
     for &i in idx {
         crate::interrupt::check()?;
@@ -1869,7 +1667,7 @@ mod tests {
     #[test]
     fn dedup_by_key_prefix_merges_signed_zero_and_nan() {
         use crate::sql::order_value::{NullPlacement, OrderValue};
-        use crate::sql::parser::{BoundOrderKey, BoundOrderTarget};
+        use crate::sql::parser::{BoundOrderKey, BoundOrderTarget, OrderKind};
         let spec = [BoundOrderKey {
             target: BoundOrderTarget::Id,
             kind: OrderKind::Float,
@@ -2213,376 +2011,6 @@ mod tests {
             order_by: Vec::new(),
             filter: Vec::new(),
         })
-    }
-
-    /// `a` が 10 万バイトの互いに異なる文字列、`count` が 0..2 の 2 行。
-    fn wide_result() -> QueryResult {
-        let mut r = result();
-        r.rows.truncate(2);
-        for (row, head) in r.rows.iter_mut().zip(["a", "b"]) {
-            row.cells[0] = Cell::Text(head.repeat(100_000));
-        }
-        r
-    }
-
-    fn run_within(v: &ValidatedBufferedView, max: usize) -> Result<QueryResult, SqlSurfaceError> {
-        let r = wide_result();
-        let plan = plan_outer(&r.columns, v, &UdfRegistry::default())?;
-        apply_outer_within(
-            r,
-            &plan,
-            crate::group_by_limits::GroupByLimits::default(),
-            max,
-        )
-    }
-
-    fn assert_boundary(v: &ValidatedBufferedView, rejected: usize, fits: usize) {
-        let err = run_within(v, rejected).expect_err("held plus new exceeds the budget");
-        assert_eq!(err.wire_code(), "54000");
-        run_within(v, fits).expect("fits the budget");
-    }
-
-    /// `cap` では `54000`（拒否までの値の複製は `max_copied` 以内）、`fits` では成功する。
-    fn assert_copy_boundary(v: &ValidatedBufferedView, cap: usize, max_copied: usize, fits: usize) {
-        let _ = crate::sql::expr_program::take_value_copy_probe();
-        let err = run_within(v, cap).expect_err("exceeds the budget");
-        assert_eq!(err.wire_code(), "54000");
-        let copied = crate::sql::expr_program::take_value_copy_probe();
-        assert!(
-            copied <= max_copied,
-            "copied {copied} bytes before rejecting"
-        );
-        run_within(v, fits).expect("fits the budget");
-    }
-
-    /// `func(a)`（`distinct` は `DISTINCT` 指定）。
-    fn item_on_a(func: AggregateFunc, distinct: bool) -> AggregateSelectItem {
-        let mut item = agg_item(func, Some("a"));
-        if let AggregateSelectItem::Aggregate(a) = &mut item {
-            a.distinct = distinct;
-            if func == AggregateFunc::StringAgg {
-                a.extra_args = vec![Expr::String(",".to_string())];
-            }
-        }
-        item
-    }
-
-    /// `GROUP BY a` を付けた外側集計。
-    fn grouped_by_a(items: Vec<AggregateSelectItem>) -> ValidatedBufferedView {
-        let mut all = vec![AggregateSelectItem::GroupKey {
-            column: "a".to_string(),
-            alias: None,
-        }];
-        all.extend(items);
-        let mut v = agg_view(all, vec![]);
-        if let BufferedOuter::Aggregate(agg) = &mut v.outer {
-            agg.group_by = Some(crate::sql::allowlist::GroupByClause {
-                columns: vec!["a".to_string()],
-                key_exprs: Vec::new(),
-                grouping_sets: None,
-                having: Vec::new(),
-                having_exprs: Vec::new(),
-                having_aggregates: Vec::new(),
-                order_by: Vec::new(),
-                limit: None,
-                offset: 0,
-                with_ties: false,
-                distinct_on_keys: 0,
-            });
-        }
-        v
-    }
-
-    /// `func(a) OVER (PARTITION BY <partition_by> <frame>)`。
-    fn window_on_a(
-        func: crate::sql::allowlist::WindowFunc,
-        partition_by: Vec<String>,
-        frame: Option<crate::sql::allowlist::WindowFrame>,
-    ) -> ValidatedBufferedView {
-        let mut v = view(
-            Projection::Columns(vec!["count".to_string()]),
-            vec![],
-            vec![],
-            10,
-            0,
-        );
-        if let BufferedOuter::Rows(rows) = &mut v.outer {
-            rows.window_items = vec![crate::sql::allowlist::WindowSelectItem {
-                position: 1,
-                func,
-                arg: Some(AggregateArg::Expr(Expr::Ident("a".to_string()))),
-                offset_args: None,
-                partition_by,
-                order_by: Vec::new(),
-                frame,
-                filter: Vec::new(),
-                alias: None,
-            }];
-        }
-        v
-    }
-
-    /// `ROWS BETWEEN <start> AND CURRENT ROW`。
-    fn rows_frame(
-        start: crate::sql::allowlist::WindowFrameBound,
-    ) -> Option<crate::sql::allowlist::WindowFrame> {
-        Some(crate::sql::allowlist::WindowFrame {
-            mode: crate::sql::allowlist::WindowFrameMode::Rows,
-            start,
-            end: crate::sql::allowlist::WindowFrameBound::CurrentRow,
-            exclusion: crate::sql::allowlist::WindowFrameExclusion::NoOthers,
-        })
-    }
-
-    /// `lag(a) OVER ()`。
-    fn lag_on_a() -> ValidatedBufferedView {
-        let mut v = window_on_a(crate::sql::allowlist::WindowFunc::Lag, vec![], None);
-        if let BufferedOuter::Rows(rows) = &mut v.outer {
-            for item in &mut rows.window_items {
-                item.arg = None;
-                item.offset_args = Some(crate::sql::allowlist::WindowOffsetArgs {
-                    value: Expr::Ident("a".to_string()),
-                    offset: None,
-                    default: None,
-                });
-            }
-        }
-        v
-    }
-
-    /// 収まる最小の上限が `min` の近く（下へ 2 万・上へ 1 万以内）にある。計上が欠けても、
-    /// 数えすぎても失敗する。
-    fn assert_min_fit(v: &ValidatedBufferedView, min: usize) {
-        let err = run_within(v, min - 20_000).expect_err("below the minimum");
-        assert_eq!(err.wire_code(), "54000");
-        run_within(v, min + 10_000).expect("fits the budget");
-    }
-
-    // 母集合への取り込みで各行の `a`（計 20 万バイト）を複製したあと、走査中の極値が複製する。
-    #[test]
-    fn shared_budget_rejects_window_extremum_copies_before_making_them() {
-        use crate::sql::allowlist::{WindowFrameBound, WindowFunc};
-        for func in [WindowFunc::Min, WindowFunc::Max] {
-            // 最初の値の複製。
-            assert_copy_boundary(&window_on_a(func, vec![], None), 250_000, 200_000, 620_000);
-        }
-        // 置き換えは旧値を持ったまま新値を複製する（2 行目の `max`）。
-        let v = window_on_a(WindowFunc::Max, vec![], None);
-        assert_copy_boundary(&v, 350_000, 300_000, 620_000);
-        // 走査中の値・グループの値・計上済みのセルを持ったまま、行の値を複製する。
-        assert_min_fit(&v, 600_000);
-        // 累積フレームと、移動するフレーム（行ごとに走査し直す）。
-        for start in [
-            WindowFrameBound::UnboundedPreceding,
-            WindowFrameBound::Preceding(Expr::Number("1".to_string())),
-        ] {
-            let v = window_on_a(WindowFunc::Max, vec![], rows_frame(start));
-            assert_copy_boundary(&v, 250_000, 200_000, 520_000);
-            assert_min_fit(&v, 500_000);
-        }
-        // 置き換えが無くても、走査中の値を持ったまま結果の値を複製する。
-        let cumulative = rows_frame(WindowFrameBound::UnboundedPreceding);
-        let v = window_on_a(WindowFunc::Min, vec![], cumulative);
-        assert_min_fit(&v, 500_000);
-    }
-
-    #[test]
-    fn shared_budget_rejects_window_partition_keys_before_copying() {
-        let v = window_on_a(
-            crate::sql::allowlist::WindowFunc::Count,
-            vec!["a".to_string()],
-            None,
-        );
-        // 行が持つ区画キーは収まり、件数表へ入れる 2 本目が超える。
-        assert_copy_boundary(&v, 150_000, 100_000, 820_000);
-        // 確定段で作る区画キーも、作る前に照らす。
-        assert_copy_boundary(&v, 750_000, 700_000, 820_000);
-        // 件数表に残るキーは計上し続ける。
-        assert_min_fit(&v, 800_000);
-    }
-
-    #[test]
-    fn shared_budget_rejects_window_offset_values_before_copying() {
-        let v = lag_on_a();
-        assert_copy_boundary(&v, 150_000, 100_000, 320_000);
-        // 取り込んだ値を持ったまま、結果の複製を照らす。
-        assert_copy_boundary(&v, 250_000, 200_000, 320_000);
-        assert_min_fit(&v, 300_000);
-    }
-
-    // 遅延しうる式（値の式）を評価する前に、短い固定の文字列の余裕を残量に求める。
-    #[test]
-    fn shared_budget_keeps_room_for_deferred_strings() {
-        let min_fit = |value: Expr| {
-            let mut v = lag_on_a();
-            if let BufferedOuter::Rows(rows) = &mut v.outer {
-                for item in &mut rows.window_items {
-                    if let Some(args) = &mut item.offset_args {
-                        args.value = value.clone();
-                    }
-                }
-            }
-            let (mut low, mut high) = (0usize, 4_000_000usize);
-            while high - low > 1 {
-                let mid = (low + high) / 2;
-                match run_within(&v, mid) {
-                    Ok(_) => high = mid,
-                    Err(_) => low = mid,
-                }
-            }
-            high
-        };
-        let column = min_fit(Expr::Ident("count".to_string()));
-        let expr = min_fit(Expr::Binary {
-            op: crate::sql::udf_call::BinOp::Add,
-            lhs: Box::new(Expr::Ident("count".to_string())),
-            rhs: Box::new(Expr::Number("0".to_string())),
-        });
-        // 列の値の形は余裕を求めないので、式の値の形だけ収まる最小の上限が上がる。
-        assert!(expr > column + 100, "column {column}, expr {expr}");
-    }
-
-    #[test]
-    fn shared_budget_rejects_count_distinct_keys_before_copying() {
-        let v = agg_view(vec![item_on_a(AggregateFunc::Count, true)], vec![]);
-        assert_copy_boundary(&v, 50_000, 0, 250_000);
-    }
-
-    #[test]
-    fn shared_budget_rejects_group_keys_before_copying() {
-        let v = grouped_by_a(vec![agg_item(AggregateFunc::Count, None)]);
-        assert_copy_boundary(&v, 50_000, 0, 450_000);
-        // キーは収まり、同じ行の `DISTINCT` のキーの複製で超える。
-        let v = grouped_by_a(vec![item_on_a(AggregateFunc::Count, true)]);
-        assert_copy_boundary(&v, 150_000, 100_000, 650_000);
-    }
-
-    #[test]
-    fn shared_budget_rejects_min_max_values_before_copying() {
-        for func in [AggregateFunc::Min, AggregateFunc::Max] {
-            let v = agg_view(vec![item_on_a(func, false)], vec![]);
-            assert_copy_boundary(&v, 50_000, 0, 250_000);
-        }
-        // 置き換えは旧値を持ったまま新値を複製する（2 行目の `max`）。
-        let v = agg_view(vec![item_on_a(AggregateFunc::Max, false)], vec![]);
-        assert_copy_boundary(&v, 150_000, 100_000, 250_000);
-    }
-
-    #[test]
-    fn shared_budget_adds_up_copies_made_by_each_item() {
-        let items = vec![
-            item_on_a(AggregateFunc::Min, false),
-            item_on_a(AggregateFunc::Max, false),
-        ];
-        // 1 項目ぶんは収まるが、同じ行の 2 項目ぶんは超える。
-        assert_copy_boundary(&agg_view(items, vec![]), 150_000, 100_000, 450_000);
-    }
-
-    // `array_agg`・`string_agg` は SQL からこの外側では束縛段が拒否する。ここでは束縛済みの形を
-    // 直接組んで、アキュムレータの検査を固定する。
-    #[test]
-    fn shared_budget_rejects_array_agg_elements_before_copying() {
-        let v = agg_view(vec![item_on_a(AggregateFunc::ArrayAgg, false)], vec![]);
-        assert_copy_boundary(&v, 50_000, 0, 450_000);
-    }
-
-    #[test]
-    fn shared_budget_rejects_string_agg_values_before_copying() {
-        let v = agg_view(vec![item_on_a(AggregateFunc::StringAgg, false)], vec![]);
-        assert_copy_boundary(&v, 50_000, 0, 650_000);
-    }
-
-    #[test]
-    fn shared_budget_counts_column_sort_key_copies() {
-        let projection = Projection::Columns(vec!["count".to_string()]);
-        let mut v = view(projection, vec![], vec![], 10, 0);
-        // 列キーと式キーの混在は、キーを所有値へ展開する経路を通る。
-        if let BufferedOuter::Rows(rows) = &mut v.outer {
-            rows.order_keys = vec![
-                crate::sql::allowlist::ScanOrderKey::Column {
-                    key: key("a", false),
-                    nulls: None,
-                },
-                crate::sql::allowlist::ScanOrderKey::Expr {
-                    expr: Expr::Ident("count".to_string()),
-                    descending: false,
-                    nulls: None,
-                },
-            ];
-        }
-        // 出力は小さいが、ソートキーが 2 行ぶんの文字列を複製する。
-        assert_boundary(&v, 150_000, 300_000);
-    }
-
-    #[test]
-    fn shared_budget_counts_column_projection_copies() {
-        let v = view(Projection::All, vec![], vec![], 10, 0);
-        assert_boundary(&v, 150_000, 300_000);
-    }
-
-    #[test]
-    fn shared_budget_bounds_window_state_by_the_remaining_bytes() {
-        let projection = Projection::Columns(vec!["count".to_string()]);
-        let mut v = view(projection, vec![], vec![], 10, 0);
-        // `count(a) OVER ()` は出力が整数でも、状態は各行の `a` を持つ。
-        if let BufferedOuter::Rows(rows) = &mut v.outer {
-            rows.window_items = vec![crate::sql::allowlist::WindowSelectItem {
-                position: 1,
-                func: crate::sql::allowlist::WindowFunc::Count,
-                arg: Some(AggregateArg::Expr(Expr::Ident("a".to_string()))),
-                offset_args: None,
-                partition_by: Vec::new(),
-                order_by: Vec::new(),
-                frame: None,
-                filter: Vec::new(),
-                alias: None,
-            }];
-        }
-        assert_boundary(&v, 150_000, 400_000);
-    }
-
-    #[test]
-    fn shared_budget_counts_aggregate_state_with_its_output_copy() {
-        let v = agg_view(vec![agg_item(AggregateFunc::Max, Some("a"))], vec![]);
-        // 状態の 1 本（10 万）だけなら収まる上限でも、出力への複製を足すと超える。
-        assert_boundary(&v, 150_000, 300_000);
-    }
-
-    #[test]
-    fn shared_budget_checks_distinct_sets_row_by_row() {
-        let mut item = agg_item(AggregateFunc::Count, Some("a"));
-        if let AggregateSelectItem::Aggregate(a) = &mut item {
-            a.distinct = true;
-        }
-        // 2 行目の `WHERE` は `22012` になる。1 行目の集合の超過を先に返せば `54000`。
-        let failing = WherePredicate::Expression(Expr::Binary {
-            op: BinOp::Gt,
-            lhs: Box::new(Expr::Binary {
-                op: BinOp::Div,
-                lhs: Box::new(Expr::Number("10".to_string())),
-                rhs: Box::new(Expr::Binary {
-                    op: BinOp::Sub,
-                    lhs: Box::new(Expr::Number("1".to_string())),
-                    rhs: Box::new(Expr::Ident("count".to_string())),
-                }),
-            }),
-            rhs: Box::new(Expr::Number("0".to_string())),
-        });
-        let v = agg_view(vec![item], vec![failing]);
-        let err = run_within(&v, 1_000_000).expect_err("second row");
-        assert_eq!(err.wire_code(), "22012");
-        let err = run_within(&v, 50_000).expect_err("first row");
-        assert_eq!(err.wire_code(), "54000");
-    }
-
-    #[test]
-    fn shared_budget_counts_distinct_sets() {
-        let mut item = agg_item(AggregateFunc::Count, Some("a"));
-        if let AggregateSelectItem::Aggregate(a) = &mut item {
-            a.distinct = true;
-        }
-        let v = agg_view(vec![item], vec![]);
-        assert_boundary(&v, 150_000, 300_000);
     }
 
     #[test]

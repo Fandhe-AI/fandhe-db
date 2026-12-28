@@ -423,5 +423,7 @@ CTE 本文の集計・`GROUP BY`・`SELECT DISTINCT`・ウィンドウ関数を�
 
 - 組み込みの整数 `generate_series` 1 件を FROM に持つ派生表の本文は、`CteBody::Series`（FROM の関数呼び出しと
   同じ文）にして具体化する。単独は具体化経路、JOIN の入力は slot（`CteSlotSource::Series`）で評価する。
-- 本文の射影・`WHERE`・`ORDER BY`・`LIMIT`・`WITH ORDINALITY`・集計は、最上位の FROM の関数呼び出しと同じ範囲。
-  他の関数・JOIN を本文に持つ形の応答は変わらない。
+- 単独の派生表の本文の射影・`WHERE`・`ORDER BY`・`LIMIT`・`WITH ORDINALITY`・集計は、最上位の FROM の関数呼び出しと
+  同じ範囲。JOIN の入力は、必要量が行を作る前に決まる形（系列の列と定数配列の添字）だけを受理する
+  （`system-catalog-tenant-boundary.md`「P9 の実装（#4532）」）。
+- 他の関数・JOIN を本文に持つ形の応答は変わらない。

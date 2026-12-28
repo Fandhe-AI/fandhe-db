@@ -179,230 +179,47 @@ fn repeated_projection_in_a_derived_layer_is_charged_and_correct() {
     );
 }
 
-/// 系列の派生表を JOIN の入力にする文は、共有予算の超過を行の生成の途中で返す（生成後の計上では
-/// ない）。後ろの行で起きる評価エラー（`22012`）や、全行を落とす述語より予算の拒否が先に出る。
+/// 系列の派生表を JOIN の入力にする文は、行数と最長の要素から求めた上界が残量を超えれば、行を作る
+/// 前に `54000` にする。長い要素の定数配列は行数ぶん数える。
 #[test]
-fn series_slot_is_checked_against_the_shared_budget_while_it_is_built() {
+fn series_slot_is_bounded_before_rows_are_built() {
     let (mut core, _g) = open();
     let wide = "x".repeat(BODY_LEN);
-    let projected = format!(
-        "SELECT d.id FROM docs d JOIN (SELECT s.r, (ARRAY['{wide}'])[1] AS t, 100 / (100 - s.r) AS q \
-         FROM generate_series(1, 100) AS s(r)) AS x ON d.id = x.r LIMIT 5"
-    );
-    // 並べ替えキーも行ごとに計上する（全行のキーを作り切る前に拒否する）。
-    let ordered = format!(
-        "SELECT d.id FROM docs d JOIN (SELECT s.r FROM generate_series(1, 100) AS s(r) \
-         ORDER BY upper('{wide}'), abs(100 / (100 - s.r))) AS x ON d.id = x.r LIMIT 5"
-    );
-    let filtered = "SELECT d.id FROM docs d JOIN (SELECT s.r FROM generate_series(1, 1000) \
-         AS s(r) WHERE s.r < 0) AS x ON d.id = x.r LIMIT 5";
-
-    core.cte_join_budget_cap_for_test = Some(64 * 1024 * 1024);
+    let join = |rows: u32| {
+        format!(
+            "SELECT d.id FROM docs d JOIN (SELECT s.r, (ARRAY['{wide}'])[s.r] AS t \
+             FROM generate_series(1, {rows}) AS s(r)) AS x ON d.id = x.r LIMIT 5"
+        )
+    };
+    // 10 行は本文の量（約 20 KB）と定数の写しが収まる上限で通り、1,000 行（約 2 MB）は拒否する。
+    core.cte_join_budget_cap_for_test = Some(128 * 1024);
+    run(&core, &join(10)).expect("fits");
     assert_eq!(
-        run(&core, &projected).expect_err("row 100").wire_code(),
-        "22012"
-    );
-    assert_eq!(
-        run(&core, &ordered).expect_err("row 100 key").wire_code(),
-        "22012"
-    );
-    assert!(run(&core, filtered).expect("fits").rows.is_empty());
-
-    // 1 行の中でも、セル化は後ろの式の評価より前に予算で拒否する。
-    let one_row = format!(
-        "SELECT d.id FROM docs d JOIN (SELECT s.r, (ARRAY['{wide}'])[1] AS t, 100 / (100 - s.r) AS q \
-         FROM generate_series(100, 100) AS s(r)) AS x ON d.id = x.r LIMIT 5"
-    );
-    core.cte_join_budget_cap_for_test = Some(BODY_LEN - 1);
-    assert_eq!(run(&core, &one_row).expect_err("cell").wire_code(), "54000");
-
-    core.cte_join_budget_cap_for_test = Some(30_000);
-    assert_eq!(
-        run(&core, &projected).expect_err("output").wire_code(),
+        run(&core, &join(1000))
+            .expect_err("long elements")
+            .wire_code(),
         "54000"
     );
-    assert_eq!(
-        run(&core, &ordered).expect_err("sort keys").wire_code(),
-        "54000"
-    );
-    assert_eq!(
-        run(&core, filtered).expect_err("input").wire_code(),
-        "54000"
-    );
+    core.cte_join_budget_cap_for_test = Some(16 * 1024 * 1024);
+    run(&core, &join(1000)).expect("fits");
+    // 行数が行数上限に収まっても、残量に収まらなければ拒否する。
+    let narrow = "SELECT d.id FROM docs d JOIN (SELECT s.r FROM generate_series(1, 10000) \
+         AS s(r)) AS x ON d.id = x.r LIMIT 5";
+    core.cte_join_budget_cap_for_test = Some(64 * 1024);
+    assert_eq!(run(&core, narrow).expect_err("rows").wire_code(), "54000");
 }
 
-/// 射影・ソートキーの式は、評価の途中で同時に保持する所有値も共有予算の残量で抑える。最終結果が
-/// NULL で出力ぶんが予算内でも、途中の文字列 2 本が残量を超えれば `54000`。
+/// 引数の定数配列は、引数を評価する前に残量と照らす。
 #[test]
-fn series_slot_bounds_intermediate_expression_values_by_the_shared_budget() {
+fn series_slot_checks_argument_arrays_before_evaluating_them() {
     let (mut core, _g) = open();
     let wide = "x".repeat(200_000);
-    let projected = format!(
-        "SELECT d.id FROM docs d JOIN (SELECT s.r, nullif(upper('{wide}'), upper('{wide}')) AS e \
-         FROM generate_series(1, 1) AS s(r)) AS x ON d.id = x.r LIMIT 5"
+    let sql = format!(
+        "SELECT d.id FROM docs d JOIN (SELECT s.r FROM \
+         generate_series(1, array_upper(ARRAY['{wide}'], 1)) AS s(r)) AS x ON d.id = x.r LIMIT 5"
     );
-    let ordered = format!(
-        "SELECT d.id FROM docs d JOIN (SELECT s.r FROM generate_series(1, 1) AS s(r) \
-         ORDER BY nullif(upper('{wide}'), upper('{wide}'))) AS x ON d.id = x.r LIMIT 5"
-    );
-    for sql in [&projected, &ordered] {
-        // 2 本目の `upper` の実行中は、引数 2 個と結果の 3 本ぶん（600,000 バイト）を持つ。
-        core.cte_join_budget_cap_for_test = Some(700_000);
-        assert_eq!(run(&core, sql).expect("fits").rows.len(), 1);
-        core.cte_join_budget_cap_for_test = Some(300_000);
-        assert_eq!(
-            run(&core, sql).expect_err("intermediates").wire_code(),
-            "54000"
-        );
-    }
-}
-
-/// 所有している式の結果はセル・ソートキーへ移すため、残量の半分を超える文字列定数は、評価の
-/// 途中で同時に持つ量が残量に収まれば通る。
-#[test]
-fn series_slot_accepts_wide_values_that_fit_and_rejects_those_that_do_not() {
-    let (mut core, _g) = open();
-    let wide = "x".repeat(200_000);
-    let hex = "ab".repeat(200_000);
-    let join =
-        |body: String| format!("SELECT d.id FROM docs d JOIN ({body}) AS x ON d.id = x.r LIMIT 5");
-    let series = "FROM generate_series(1, 1) AS s(r)";
-    // `(文, 拒否する上限, 通る上限)`。通る下限は式の評価の上界で決まる。配列は組み立ての上界が
-    // 値より大きく、jsonb の並べ替えキーは解析した木と伸長ぶんを見込むため、余裕を持たせる。
-    let cases = [
-        (
-            join(format!("SELECT s.r, coalesce('{wide}', 'a') AS t {series}")),
-            150_000,
-            300_000,
-        ),
-        (
-            join(format!(
-                "SELECT s.r {series} ORDER BY coalesce('{wide}', 'a')"
-            )),
-            150_000,
-            300_000,
-        ),
-        (
-            join(format!("SELECT s.r {series} ORDER BY upper('{wide}')")),
-            300_000,
-            500_000,
-        ),
-        (
-            join(format!(
-                "SELECT s.r, CAST('{{\"a\":\"{wide}\"}}' AS jsonb) AS j {series}"
-            )),
-            150_000,
-            500_000,
-        ),
-        (
-            join(format!("SELECT s.r, ARRAY['{wide}'] AS a {series}")),
-            150_000,
-            1_000_000,
-        ),
-        (
-            join(format!(
-                "SELECT s.r, CAST('\\x{hex}' AS bytea) AS b {series}"
-            )),
-            150_000,
-            1_500_000,
-        ),
-        // jsonb のソートキーは原本を持ったまま作るため、原本だけなら収まる上限では拒否する。
-        (
-            join(format!(
-                "SELECT s.r {series} ORDER BY CAST('{{\"a\":\"{wide}\"}}' AS jsonb)"
-            )),
-            500_000,
-            2 * 1024 * 1024,
-        ),
-        // ウィンドウの状態は行ごとに引数の値を持つため、状態の合計を残量で抑える。
-        (
-            join(format!(
-                "SELECT s.r, count(coalesce('{wide}', 'a')) OVER () AS n \
-                 FROM generate_series(1, 10) AS s(r)"
-            )),
-            1_000_000,
-            8 * 1024 * 1024,
-        ),
-        // 引数の値を全行ぶん持ったまま結果の値を複製するため、状態の上限そのものを残量にする。
-        (
-            join(format!(
-                "SELECT s.r, max(coalesce('{wide}', 'a')) OVER () AS n \
-                 FROM generate_series(1, 10) AS s(r)"
-            )),
-            3_000_000,
-            16 * 1024 * 1024,
-        ),
-    ];
-    for (i, (sql, rejected, fits)) in cases.iter().enumerate() {
-        core.cte_join_budget_cap_for_test = Some(*fits);
-        if let Err(e) = run(&core, sql) {
-            panic!("case {i} must fit: {} {e:?}", e.wire_code());
-        }
-        core.cte_join_budget_cap_for_test = Some(*rejected);
-        match run(&core, sql) {
-            Ok(_) => panic!("case {i} must be rejected"),
-            Err(e) => assert_eq!(e.wire_code(), "54000", "case {i}"),
-        }
-    }
-}
-
-/// 系列の派生表の後処理は、リテラル・`upper`・配列・jsonb の部分木・`WHERE`・集計・ウィンドウの
-/// どの式でも、残量を超える確保を始める前に `54000` にする。
-#[test]
-fn series_slot_rejects_oversized_expression_allocations_before_making_them() {
-    let (mut core, _g) = open();
-    let wide = "x".repeat(200_000);
-    let join =
-        |body: String| format!("SELECT d.id FROM docs d JOIN ({body}) AS x ON d.id = x.r LIMIT 5");
-    let series = "FROM generate_series(1, 1) AS s(r)";
-    // 残量 150,000 は定数 1 本にも、300,000 は定数と `upper` の結果の組にも足りない。
-    let cases = [
-        (
-            join(format!("SELECT s.r, coalesce('{wide}', 'a') AS t {series}")),
-            150_000,
-        ),
-        (
-            join(format!("SELECT s.r, upper('{wide}') AS t {series}")),
-            300_000,
-        ),
-        (
-            join(format!("SELECT s.r, (ARRAY['{wide}'])[1] AS t {series}")),
-            300_000,
-        ),
-        (
-            join(format!(
-                "SELECT s.r, CAST('{{\"a\":\"{wide}\"}}' AS jsonb) ->> 'a' AS t {series}"
-            )),
-            300_000,
-        ),
-        (
-            join(format!("SELECT s.r {series} WHERE upper('{wide}') = 'a'")),
-            300_000,
-        ),
-        (
-            join(format!(
-                "SELECT s.r {series} WHERE s.r < 0 OR upper('{wide}') = 'a'"
-            )),
-            300_000,
-        ),
-        (
-            join(format!(
-                "SELECT max(s.r) AS r {series} WHERE upper('{wide}') = 'a'"
-            )),
-            300_000,
-        ),
-        (
-            join(format!(
-                "SELECT s.r, count(upper('{wide}')) OVER () AS n {series}"
-            )),
-            300_000,
-        ),
-    ];
-    for (sql, cap) in &cases {
-        core.cte_join_budget_cap_for_test = Some(64 * 1024 * 1024);
-        run(&core, sql).expect("fits");
-        core.cte_join_budget_cap_for_test = Some(*cap);
-        let err = run(&core, sql).expect_err("over budget");
-        assert_eq!(err.wire_code(), "54000");
-    }
+    core.cte_join_budget_cap_for_test = Some(4 * 1024 * 1024);
+    run(&core, &sql).expect("fits");
+    core.cte_join_budget_cap_for_test = Some(300_000);
+    assert_eq!(run(&core, &sql).expect_err("argument").wire_code(), "54000");
 }

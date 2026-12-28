@@ -18593,52 +18593,26 @@ impl EngineCore {
         result: crate::sql::exec::QueryResult,
         limits: &crate::result_limits::ResultLimits,
     ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
-        self.finish_buffered_view_within(session, validated, result, limits, None)
-    }
-
-    /// [`Self::finish_buffered_view`] の本体。`max_bytes` があれば出力をその範囲に抑える。
-    fn finish_buffered_view_within(
-        &self,
-        session: &crate::sql::mode::SessionState,
-        validated: &crate::sql::allowlist::ValidatedBufferedView,
-        result: crate::sql::exec::QueryResult,
-        limits: &crate::result_limits::ResultLimits,
-        max_bytes: Option<usize>,
-    ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
         // Issue #1360: 外側の WHERE・ORDER BY・射影・LIMIT/OFFSET は
         // 評価済みの本文結果に対する後処理（Describe と同じ
         // `plan_outer` で束縛する）。
         let plan =
             crate::sql::view_buffered::plan_outer(&result.columns, validated, session.udfs())?;
-        // 選択リストの集合返却関数は、外側の処理（並べ替え・切り出し）の前に展開する。共有バイト予算が
-        // ある経路は展開の確保を残量で検査し、展開後の行を持ったまま使える残りを後処理へ渡す。
-        let mut max_bytes = max_bytes;
+        // 選択リストの集合返却関数は、外側の処理（並べ替え・切り出し）の前に展開する。
         let result = match &validated.outer {
             crate::sql::allowlist::BufferedOuter::Rows(r) => match &r.expand {
-                Some(spec) => {
-                    let cap = crate::arena::MAX_ARENA_TOTAL_BYTES;
-                    let (expanded, bytes) = crate::sql::array_expand::expand_rows_counted(
-                        result,
-                        spec,
-                        limits.max_result_rows(),
-                        max_bytes.map_or(cap, |max| max.min(cap)),
-                    )?;
-                    max_bytes = max_bytes.map(|max| max.saturating_sub(bytes));
-                    expanded
-                }
+                Some(spec) => crate::sql::array_expand::expand_rows(
+                    result,
+                    spec,
+                    limits.max_result_rows(),
+                    crate::arena::MAX_ARENA_TOTAL_BYTES,
+                )?,
                 None => result,
             },
             crate::sql::allowlist::BufferedOuter::Aggregate(_) => result,
         };
-        let processed = match max_bytes {
-            Some(max) => crate::sql::view_buffered::apply_outer_within(
-                result,
-                &plan,
-                self.group_by_limits,
-                max,
-            )?,
-            None => crate::sql::view_buffered::apply_outer(result, &plan, self.group_by_limits)?,
-        };
+        let processed =
+            crate::sql::view_buffered::apply_outer(result, &plan, self.group_by_limits)?;
         // Issue #1796・SQL-34: 外側の `LIMIT` 省略・`LIMIT ALL` は後処理後の
         // 件数が結果行数上限を超えたら `54000`（連鎖の素通しは対象外）。
         let processed = match &validated.outer {
@@ -19000,8 +18974,9 @@ impl EngineCore {
         Ok(result)
     }
 
-    /// 系列の派生表の slot を評価する。中間行は生成の前に、出力行は積むたびに `budget` の残量で
-    /// 検査する（超過は `54000`）。出力の計上は呼び出し元が行う。
+    /// 系列の派生表の slot を評価する。受理する形は行数と 1 行の最大量が行を作る前に決まるもの
+    /// だけ（[`crate::sql::series_join::SeriesJoinShape`]）。必要量の上界を `budget` の残量と照らして
+    /// から生成し（超過は `54000`）、後処理は単独の派生表と同じ経路を使う。出力の計上は呼び出し元。
     fn evaluate_series_slot<R: crate::storage::read_source::ReadSource>(
         &self,
         session: &crate::sql::mode::SessionState,
@@ -19021,34 +18996,22 @@ impl EngineCore {
         let Statement::FunctionScan(scan) = view.body.as_ref() else {
             return Err(internal());
         };
+        let shape = crate::sql::series_join::SeriesJoinShape::of(body)?;
         Self::check_buffered_outer_limit(view, &limits)?;
         check_buffered_view_collations(read_txn, view)?;
         let plan = crate::sql::function_scan::plan(session.udfs(), scan)?;
         let ScanSource::Series { wide } = plan.source else {
             return Err(internal());
         };
-        let columns = crate::sql::function_scan::column_metas(&plan)?.len();
-        let row_bytes = columns
-            .saturating_mul(std::mem::size_of::<crate::sql::exec::Cell>())
-            .saturating_add(std::mem::size_of::<crate::sql::exec::ResultRow>());
-        // 件数の上限は、生成途中の中間行（`series_cells`）も同時に持つ前提で決める。
-        let peak_row_bytes = row_bytes
-            .saturating_add(std::mem::size_of::<Vec<crate::plpgsql::host::PlScalar>>())
-            .saturating_add(std::mem::size_of::<crate::plpgsql::host::PlScalar>())
-            .saturating_add(std::mem::size_of::<i64>());
-        let cap = limits
-            .max_result_rows()
-            .min(budget.remaining() / peak_row_bytes.max(1));
-        let rows = crate::sql::function_scan::series_cells(session.udfs(), scan, wide, cap)?;
-        budget.charge(rows.len().saturating_mul(row_bytes))?;
+        let width = crate::sql::function_scan::column_metas(&plan)?.len();
+        // 引数の評価が定数配列を作るので、その分は評価の前に照らす。
+        shape.check(0, width, budget.remaining())?;
+        let count =
+            crate::sql::function_scan::series_len(session.udfs(), scan, limits.max_result_rows())?;
+        shape.check(count, width, budget.remaining())?;
+        let rows = crate::sql::function_scan::series_cells(session.udfs(), scan, wide, count)?;
         let result = crate::sql::function_scan::result_from_rows(&plan, scan.ordinality, rows)?;
-        match self.finish_buffered_view_within(
-            session,
-            view,
-            result,
-            &limits,
-            Some(budget.remaining()),
-        )? {
+        match self.finish_buffered_view(session, view, result, &limits)? {
             crate::sql::SqlOutcome::Query(result) => Ok(result),
             _ => Err(internal()),
         }

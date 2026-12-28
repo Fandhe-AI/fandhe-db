@@ -180,15 +180,6 @@ impl StringAggState {
         if total > MAX_STRING_AGG_RESULT_BYTES {
             return Err(SqlSurfaceError::payload_too_large(RESULT_TOO_LARGE_DETAIL));
         }
-        let free = self.buf.capacity().saturating_sub(self.buf.len());
-        if free < add {
-            let new_cap = self.buf.capacity().saturating_mul(2).max(total);
-            crate::sql::expr_program::reserve_row_growth(
-                new_cap,
-                new_cap.saturating_sub(self.buf.capacity()),
-            )?;
-        }
-        crate::sql::expr_program::note_value_copy(add);
         self.buf
             .try_reserve(add)
             .map_err(|_| SqlSurfaceError::payload_too_large(RESULT_TOO_LARGE_DETAIL))?;
@@ -247,18 +238,6 @@ impl StringAggState {
         if next_values > MAX_STRING_AGG_RESULT_BYTES {
             return Err(SqlSurfaceError::payload_too_large(RESULT_TOO_LARGE_DETAIL));
         }
-        if canon.is_some() {
-            crate::sql::expr_program::reserve_set_insert(
-                self.seen.len(),
-                self.seen.capacity(),
-                std::mem::size_of::<Vec<u8>>(),
-            )?;
-        }
-        crate::sql::expr_program::reserve_vec_push(
-            self.entries.len(),
-            self.entries.capacity(),
-            std::mem::size_of::<Entry>(),
-        )?;
         if let Some(canon) = canon {
             self.seen_bytes = self
                 .seen_bytes
@@ -447,13 +426,6 @@ fn eval_key(
 /// `DISTINCT` の重複判定キー（値, 区切り）の正準バイト列。NULL と空文字列を区別し、長さ接頭辞で
 /// 境界の曖昧さをなくす（`("a","bc")` と `("ab","c")` を同一視しない）。
 fn canonical_pair(value: &str, delimiter: Option<&str>) -> Result<Vec<u8>, SqlSurfaceError> {
-    crate::sql::expr_program::reserve_row_alloc(
-        value
-            .len()
-            .saturating_add(delimiter.map_or(0, str::len))
-            .saturating_add(10),
-    )?;
-    crate::sql::expr_program::note_value_copy(value.len());
     let mut key = Vec::new();
     let cap = value
         .len()

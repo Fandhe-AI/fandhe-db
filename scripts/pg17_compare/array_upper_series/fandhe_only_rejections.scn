@@ -13,6 +13,13 @@ Q SELECT * FROM (SELECT * FROM (SELECT * FROM generate_series(1, 2) AS s(r)) AS 
 Q SELECT f.id FROM f4532 AS f JOIN (SELECT * FROM (SELECT * FROM generate_series(1, 2) AS s(r)) AS x) AS y ON f.id = y.r
 Q SELECT * FROM (SELECT ARRAY[s.r] AS a FROM generate_series(1, 2) AS s(r)) AS x, LATERAL unnest(x.a) AS u(e)
 Q SELECT * FROM (SELECT * FROM generate_series(1, 2) AS s(r)) AS x, LATERAL (SELECT x.r) AS u
+# JOIN の入力の系列の派生表で、量が事前に決まらない形。
+Q SELECT f.id FROM f4532 AS f JOIN (SELECT s.r FROM generate_series(1, 2) AS s(r) WHERE s.r > 1) AS x ON f.id = x.r
+Q SELECT f.id FROM f4532 AS f JOIN (SELECT count(*) AS r FROM generate_series(1, 2) AS s(r)) AS x ON f.id = x.r
+Q SELECT f.id FROM f4532 AS f JOIN (SELECT s.r, count(*) OVER () AS n FROM generate_series(1, 2) AS s(r)) AS x ON f.id = x.r
+Q SELECT f.id FROM f4532 AS f JOIN (SELECT s.r FROM generate_series(1, 2) AS s(r) ORDER BY s.r LIMIT 1) AS x ON f.id = x.r
+Q SELECT f.id FROM f4532 AS f JOIN (SELECT s.r + 1 AS r FROM generate_series(1, 2) AS s(r)) AS x ON f.id = x.r
+Q SELECT f.id FROM f4532 AS f JOIN (SELECT s.r FROM generate_series(1, 1 + 1) AS s(r)) AS x ON f.id = x.r
 # 同名の関数を作った後の LATERAL の系列・系列の派生表。
 Q CREATE FUNCTION generate_series(a integer, b integer) RETURNS SETOF integer LANGUAGE sql AS 'select 9'
 Q SELECT s.r FROM f4532 AS d, LATERAL generate_series(1, array_upper(d.arr, 1)) AS s(r)

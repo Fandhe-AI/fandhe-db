@@ -64,11 +64,6 @@ pub(crate) struct DistinctBudget {
 }
 
 impl DistinctBudget {
-    /// 計上済みのバイト数。
-    pub(crate) fn bytes(&self) -> usize {
-        self.bytes
-    }
-
     pub(crate) fn new() -> Self {
         Self {
             entries: 0,

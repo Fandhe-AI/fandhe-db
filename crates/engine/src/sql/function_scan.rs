@@ -447,6 +447,30 @@ pub(crate) fn eval_series(
     scan: &ValidatedFunctionScan,
     cap: usize,
 ) -> Result<Vec<i64>, SqlSurfaceError> {
+    match eval_series_args(registry, scan)? {
+        Some((start, stop, step)) => series_rows(start, stop, step, cap),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// [`eval_series`] の行数だけを、値を確保せずに求める（同じエラー契約）。JOIN の入力の派生表が、
+/// 行を作る前に共有予算と照らすために使う。
+pub(crate) fn series_len(
+    registry: &UdfRegistry,
+    scan: &ValidatedFunctionScan,
+    cap: usize,
+) -> Result<usize, SqlSurfaceError> {
+    match eval_series_args(registry, scan)? {
+        Some((start, stop, step)) => series_count(start, stop, step, cap),
+        None => Ok(0),
+    }
+}
+
+/// `(開始, 終了, 刻み)`。NULL 引数があれば `None`（空集合）。
+fn eval_series_args(
+    registry: &UdfRegistry,
+    scan: &ValidatedFunctionScan,
+) -> Result<Option<(i64, i64, i64)>, SqlSurfaceError> {
     let mut vals: Vec<Option<i64>> = Vec::with_capacity(scan.args.len());
     for arg in &scan.args {
         let v = eval_arg(registry, arg, &CastType::Int8)?;
@@ -461,14 +485,14 @@ pub(crate) fn eval_series(
         });
     }
     let (Some(Some(start)), Some(Some(stop))) = (vals.first(), vals.get(1)) else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
     let step = match vals.get(2) {
         None => 1,
         Some(Some(s)) => *s,
-        Some(None) => return Ok(Vec::new()),
+        Some(None) => return Ok(None),
     };
-    series_rows(*start, *stop, step, cap)
+    Ok(Some((*start, *stop, step)))
 }
 
 /// [`eval_series`] の値を、ルーチンの行と同じ形（1 列の型付きスカラー）へ包む。

@@ -108,7 +108,7 @@ impl SrfKind {
 }
 
 /// 選択リストの集合返却関数の展開指定（`sql::allowlist::select_srf` が組み、`sql::view_buffered` が
-/// 列の導出に、[`expand_rows_counted`] が行の展開に使う）。
+/// 列の導出に、[`expand_rows`] が行の展開に使う）。
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct SrfExpand {
     /// 本文の結果列を外側が受ける内部名（本文の列順）。
@@ -192,24 +192,12 @@ fn subscript_count(a: &ArrayValue, dim: Option<i64>) -> usize {
 /// 本文の結果行を展開する。複数の関数は横並びで進み、短い側は NULL。引数の配列列は出力に使わないため
 /// NULL へ落とす（行ごとの複製を避ける）。行数（`max_rows`）と推定バイト量（`max_bytes`）は確保の前に
 /// 検査し、超過は `LIMIT` に依らず `54000`。
-#[cfg(test)]
 pub(crate) fn expand_rows(
     result: QueryResult,
     spec: &SrfExpand,
     max_rows: usize,
     max_bytes: usize,
 ) -> Result<QueryResult, SqlSurfaceError> {
-    expand_rows_counted(result, spec, max_rows, max_bytes).map(|(expanded, _)| expanded)
-}
-
-/// [`expand_rows`] の本体。展開に見込んだバイト量も返す（共有バイト予算の経路が、展開後の行を
-/// 持ったまま使える残りを求める）。
-pub(crate) fn expand_rows_counted(
-    result: QueryResult,
-    spec: &SrfExpand,
-    max_rows: usize,
-    max_bytes: usize,
-) -> Result<(QueryResult, usize), SqlSurfaceError> {
     let mut total = 0usize;
     let mut bytes = 0usize;
     for row in &result.rows {
@@ -278,13 +266,10 @@ pub(crate) fn expand_rows_counted(
             });
         }
     }
-    Ok((
-        QueryResult {
-            columns: result.columns,
-            rows,
-        },
-        bytes,
-    ))
+    Ok(QueryResult {
+        columns: result.columns,
+        rows,
+    })
 }
 
 #[cfg(test)]
