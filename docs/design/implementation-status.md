@@ -4804,3 +4804,14 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 追加分: JOIN を本文に持つ派生表（狭い形）、`SELECT` の JOIN の `WHERE` の整数列の等値、派生表と実表の JOIN の
   外側の `WHERE` の `$n`。変更は `sql/{allowlist,derived_table,cte,params}.rs`・`sql/join/{mod,plan}.rs`・`core.rs`。
   wire の検証は `wire_sql4532_derived_join_params.rs`。
+
+## Issue #4597: `set_config`・`current_setting` の引数の引用付きの語（SQL-43 ポインタ）
+
+- 依存の追加・更新・`unsafe`・CI 構成の変更なし。公開 API の変更なし。
+- 変更: engine の `sql/{lexer,allowlist,session_settings}.rs`。
+- **挙動の変更**: 引数の引用付きの `"null"`・`"true"`・`"false"` を定数として読まず拒否する（`set_config` は `42601`、
+  `current_setting` は `42703` か `0A000`）。
+- テスト: `sql_t40_up/sql4597_quoted_setting_args.rs`・`wire_sql/wire_session_info_fns.rs`・`sql::lexer` の単体テスト。
+  PG17 照合（`scripts/pg17_compare/session_info_fns/reject.scn`、`postgres:17.11`）は、`current_setting` の形が一致し、
+  `set_config` の形は `42703` と `42601` の差（意図した差）。
+- 記録先: `system-catalog-tenant-boundary.md`「P4 の実装（#4528）」。

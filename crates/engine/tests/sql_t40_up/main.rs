@@ -403,6 +403,7 @@ mod sql4531_advisory_lock;
 mod sql4532_array_upper_series;
 mod sql4553_regnamespace_txn;
 mod sql4588_returning_source_vector_bit;
+mod sql4597_quoted_setting_args;
 mod sql45_insert_const_expr;
 mod sql45_update_set_expr;
 mod sql45_update_set_expr_resend;

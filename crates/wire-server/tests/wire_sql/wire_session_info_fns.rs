@@ -401,3 +401,33 @@ fn rejections_are_identical_for_forbidden_and_unknown_keys() {
         assert!(!types(&msgs).contains('T'), "{sql}: {}", types(&msgs));
     }
 }
+
+/// 引数の引用付きの語は列参照として拒否し、設定を変えない（簡易・拡張クエリ。Issue #4597）。
+/// intentional: docs/design/system-catalog-tenant-boundary.md
+#[test]
+fn quoted_keyword_arguments_are_rejected_without_applying() {
+    let (core, _g) = new_core();
+    let mut s = connect(&core, "app_db");
+    simple(&mut s, "SET TIME ZONE 'Asia/Tokyo'");
+    for (sql, code) in [
+        ("SELECT set_config('TimeZone', \"null\", false)", "42601"),
+        ("SELECT set_config('TimeZone', 'UTC', \"false\")", "42601"),
+        ("SELECT current_setting(\"null\")", "42703"),
+    ] {
+        assert_eq!(sqlstate_of(&simple(&mut s, sql)), code, "{sql}");
+        assert_eq!(sqlstate_of(&extended(&mut s, sql, &[])), code, "{sql}");
+        assert_eq!(show_time_zone(&mut s), "Asia/Tokyo", "{sql}");
+    }
+    // `$1` は定数のまま。同じ文の引用付きの語は Describe の前に拒否する。
+    let bound = "SELECT set_config('TimeZone', $1, false)";
+    for value in [Some("UTC"), None] {
+        let msgs = extended(&mut s, bound, &[value]);
+        assert!(msgs.iter().all(|(t, _)| *t != b'E'), "{}", types(&msgs));
+    }
+    let quoted = "SELECT set_config('TimeZone', $1, \"false\")";
+    let before = show_time_zone(&mut s);
+    let msgs = extended(&mut s, quoted, &[Some("Asia/Tokyo")]);
+    assert_eq!(sqlstate_of(&msgs), "42601");
+    assert!(!types(&msgs).contains('T'), "{}", types(&msgs));
+    assert_eq!(show_time_zone(&mut s), before);
+}

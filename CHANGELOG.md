@@ -9,6 +9,8 @@
 
 ### Changed
 
+- `set_config()`・`current_setting()` の引数の引用付き `"null"`・`"true"`・`"false"` を、定数ではなく列参照として拒否するようにした（Issue #4597・SQL-43 ポインタ。範囲は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P4 の実装（#4528）」）。公開 API の変更はない。
+  BREAKING CHANGE: 従来は成功した形（`set_config('TimeZone', "null", false)` で既定へ戻す、`current_setting("null")` が NULL を返す、ルーチン本体の同じ形など）が `42601`・`42703`・`0A000` になる。もとから拒否だった形も、`UNION` の枝や定義の文脈などで SQLSTATE が変わる。
 - `current_schema()`・`current_schemas()` を結合 DML（`UPDATE ... FROM`・`DELETE ... USING`）の `WHERE`、`MERGE` の `ON`・`WHEN ... AND`、JOIN の選択リストで受理した（Issue #4530・TABLE-27 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P6 の実装（#4530）」）。公開 API の変更はない。
   BREAKING CHANGE: 従来の `42601` が結果を返す。
 - JOIN を本文に持つ派生表（列参照と `WHERE` だけの形。集合返却関数の派生表を入力にする JOIN も含む）と、派生表と実表の JOIN の外側の `WHERE` の `<実表の列> = $n` を受理した（Issue #4532・SQL-67・WIRE-12 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P9 の実装（#4532）」）。公開 API の変更はない。

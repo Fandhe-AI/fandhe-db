@@ -365,7 +365,7 @@ PostgreSQL 17.11（`scripts/pg17_compare/srf_call_forms/`。派生表の形は `
 | `version()` の値 | 版・ビルド情報 | 固定値 |
 | `current_database()` の型 OID | 19（`name`） | 25（`text`） |
 | 一覧に無いキー・禁止キーの `current_setting` | `42704`（キー名を載せる） | `42704`（固定文言。区別しない） |
-| `current_setting(k, missing_ok)`・引数が定数でない形 | 受理 | `0A000`（引数が `$n` の場合は `42601`） |
+| `current_setting(k, missing_ok)`・引数が定数でない形 | 受理 | `0A000`（引数が `$n` の場合は `42601`。引用付きの語は下の表） |
 | `set_config` の `server_version` | `55P02` | `42601` |
 | `set_config` の `role`・`session_authorization`（存在しないロール） | `22023` | `42601` |
 | `set_config` の `fandhe_db.tenant`・`row_security`・`search_path` | 受理 | `42601` |
@@ -384,6 +384,27 @@ PostgreSQL 17.11（`scripts/pg17_compare/srf_call_forms/`。派生表の形は `
   索引式・生成列の `42P17`。
 - 既定の `TimeZone` の表記の差（`Etc/UTC` と `UTC`）は本 Issue より前からのもの。
 - `set_config` の SQLSTATE を PG17 に寄せるかは未決（#3562）。
+
+引数の引用付きの `"null"`・`"true"`・`"false"`（大小無視）は列参照として拒否する（Issue #4597）。定数として読まない。
+基準は、同じ位置に普通の列名を書いたときの既存の拒否に揃えること。
+
+| 形 | PG17 | 本実装 | 理由 |
+| -- | ---- | ------ | ---- |
+| `set_config` の第 1〜3 引数 | `42703` | `42601`（`set_config is not supported`） | 定数でない引数と同じ。キーによる拒否の違いを応答に出さない（RLS-6） |
+| FROM の無い SELECT で始まる文の `current_setting` | `42703` | `42703` | PG17 と一致（`current_setting(foo)` と同じ） |
+| それ以外の文の `current_setting`（FROM のある文など） | 列があれば受理 | `0A000` | 列が実在しうるので、列が無いとは答えない |
+
+- 拒否は構文段で行う（`Parser::parse_call_expr`）。適用の前なので設定は変わらない。裸の語と `$n` は変えない。
+- 引用の印は字句段の `quoted_keyword_positions` が付ける。範囲は `SELECT` から同じ深さの `FROM` までの呼び出し。
+  `FROM` より後ろに広げないので、2 関数と同じ名前の表・別名の列の並びは影響を受けない。
+- FROM の無い SELECT でも、深さ 0 の `IS [NOT] DISTINCT FROM` より前に書いた `current_setting("null")` は、
+  この `FROM` を数えて `0A000`（同じ位置の普通の列名・文字列定数は `42601`）。どちらも拒否なので許容する。
+- `UNION` で始まる定数の枝は `42703`（`current_setting(foo)` は集合演算の拒否 `0A000`）。CTE の本体は `42601`。
+- 定義・書き込みの文脈の `current_setting("null")` は `0A000` で、定数の引数の応答（索引式の `42P17` など）とは
+  異なる。`set_config` の引数の `"null"` はそれらの文脈でも `42601`。どれも拒否。
+- ルーチン本体・`DO` の `current_setting("null")` は、実行した時点で `42703`（`CREATE FUNCTION` は通る）。
+- ルーチン本体の `set_config` の引数の `"null"` は、`CREATE FUNCTION`（`LANGUAGE sql` の `AS`・`RETURN`、
+  plpgsql）の時点で `42601`。`DO` も `42601`。
 
 #### P5・P8 の実装（#4529）
 
