@@ -500,6 +500,13 @@ pub(crate) fn split(
     };
     let mut remaining = v.clone();
     remaining.projection = projection;
+    // 採番項目を抜いた分だけ、後ろの項目の位置を詰める。
+    remaining.unaliased_case_items = v
+        .unaliased_case_items
+        .iter()
+        .filter(|p| !positions.contains(p))
+        .map(|p| p - positions.iter().filter(|q| *q < p).count())
+        .collect();
     if let Some(keys) = new_keys {
         remaining.order_keys = keys;
     }

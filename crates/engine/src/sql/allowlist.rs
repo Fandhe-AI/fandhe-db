@@ -21485,6 +21485,16 @@ pub(crate) fn not_auto_updatable_check_option() -> SqlSurfaceError {
     )
 }
 
+/// SELECT リストの 1 項目が、`Projection` の外で保持するウィンドウ項目かスカラーサブクエリ項目か
+/// （`parse_select_list_with_windows` の振り分けと同じ判定）。
+pub(crate) fn is_out_of_projection_item(item: &[Token]) -> bool {
+    let p = Parser::new(item);
+    p.peek_is_window_item_start()
+        || (p.peek_is_scalar_subquery_start()
+            && p.after_paren_select()
+                .is_some_and(|at| p.is_select_item_end_at(at)))
+}
+
 /// SELECT リストの 1 項目が、別名を書かずに `ELSE` の式から名前を得る `CASE` なら
 /// 以前の既定列名を返す（`sql::case_item_name` が使う）。
 pub(crate) fn renamed_case_item_legacy_name(item: &[Token]) -> Option<String> {

@@ -408,6 +408,24 @@ fn derived_table_and_data_modifying_cte_use_the_same_names() {
     assert_eq!(code(&core, sql), "42702");
 }
 
+/// `CASE` の前に投影外の項目や採番項目があっても、修飾したキーは入力列を指す。
+#[test]
+fn qualified_keys_stay_input_columns_after_other_item_kinds() {
+    let (path, _g) = setup("sql4608-positions");
+    let core = open(&path);
+    ok(&core, "CREATE SEQUENCE s");
+    let c = case_else("a");
+    for first in [
+        "(SELECT max(a) FROM t)",
+        "nextval('s')",
+        "count(*) OVER ()",
+        "id",
+    ] {
+        let sql = format!("SELECT {first}, {c} FROM t ORDER BY t.a LIMIT 10");
+        assert_eq!(column(&core, &sql, 1), ["9", "2", "3"], "{sql}");
+    }
+}
+
 /// サブクエリの内側・`WITH` の主クエリでも、修飾したキーは入力列を指す。
 #[test]
 fn qualified_keys_stay_input_columns_in_nested_and_cte_queries() {

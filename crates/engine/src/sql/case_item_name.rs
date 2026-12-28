@@ -29,7 +29,8 @@ pub(crate) fn has_renamed_case_item(tokens: &[Token]) -> bool {
 }
 
 /// 最上位の `SELECT` リストのうち、`CASE` を含み `AS` の別名を書いていない項目の位置。
-/// 暗黙の出力名を、利用者が同じ名前で書いた別名と区別するために使う。
+/// 暗黙の出力名を、利用者が同じ名前で書いた別名と区別するために使う。位置は `Projection::Items` の
+/// 添字で、投影に含まれないウィンドウ項目とスカラーサブクエリ項目は数えない。
 pub(crate) fn unaliased_case_item_positions(tokens: &[Token]) -> Vec<usize> {
     let mut depth = 0usize;
     for (at, token) in tokens.iter().enumerate() {
@@ -39,11 +40,11 @@ pub(crate) fn unaliased_case_item_positions(tokens: &[Token]) -> Vec<usize> {
             Token::Keyword(Keyword::Select) if depth == 0 => {
                 return select_items(tokens, at.saturating_add(1))
                     .into_iter()
+                    .filter_map(|(start, end)| tokens.get(start..end))
+                    .filter(|item| !super::allowlist::is_out_of_projection_item(item))
                     .enumerate()
-                    .filter(|(_, (start, end))| {
-                        tokens.get(*start..*end).is_some_and(|item| {
-                            item.iter().any(|t| is_word(Some(t), "case")) && !has_alias(item)
-                        })
+                    .filter(|(_, item)| {
+                        item.iter().any(|t| is_word(Some(t), "case")) && !has_alias(item)
                     })
                     .map(|(position, _)| position)
                     .collect();
