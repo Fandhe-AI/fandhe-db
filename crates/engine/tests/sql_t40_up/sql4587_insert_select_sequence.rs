@@ -865,6 +865,102 @@ fn upsert_trigger_setup(label: &str, clause: &str) -> (EngineCore, CleanupGuard,
     (core, g, s)
 }
 
+/// 書き込み段が値に依らず拒否する形は、内側の行数（1 行・複数行・0 行）と `ON CONFLICT` の有無によらず
+/// 採番の前に返し、値を消費しない。
+const WRITE_STAGE_SHAPES: [&str; 4] = [
+    "SELECT nextval('sq'), 1",
+    "SELECT nextval('sq'), a FROM t",
+    "SELECT nextval('sq'), a FROM t WHERE a > 100",
+    "SELECT nextval('sq'), 1 WHERE false",
+];
+
+fn write_stage_statements(returning: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for select in WRITE_STAGE_SHAPES {
+        out.push(format!("INSERT INTO u (n, a) {select}{returning}"));
+        out.push(format!(
+            "INSERT INTO k (n, a) {select} ON CONFLICT (a) DO NOTHING{returning}"
+        ));
+        out.push(format!(
+            "INSERT INTO k (n, a) {select} ON CONFLICT (a) DO UPDATE SET n = excluded.n{returning}"
+        ));
+    }
+    out
+}
+
+fn setup_write_stage(label: &str) -> (EngineCore, CleanupGuard, SessionState) {
+    let (core, g, mut s) = setup(label);
+    ok(&core, &mut s, "CREATE TABLE k (n BIGINT, a INTEGER UNIQUE)");
+    (core, g, s)
+}
+
+/// 挿入行が文脈から見えない（`Public` のみ）`RETURNING` は、採番の前に `XX000`。
+#[test]
+fn invisible_returning_rows_are_rejected_before_consuming() {
+    let (core, _g, mut s) = setup_write_stage("sql4587i_ret_invisible");
+    let public_only = PolicyContext::new("alice").expect("valid tenant");
+    for sql in write_stage_statements(" RETURNING n") {
+        let result = core.execute_sql_in_session(&public_only, &mut s, &sql);
+        assert_eq!(next_and_reset(&core, &mut s), 1, "{sql}");
+        assert_eq!(code(result), "XX000", "{sql}");
+    }
+    assert!(rows_of(&core, &mut s, "u").is_empty());
+}
+
+/// RLS 有効な挿入先への `row_security = off` は、採番の前に `42501`。
+#[test]
+fn row_security_off_is_rejected_before_consuming() {
+    let (core, _g, mut s) = setup_write_stage("sql4587i_rls_off");
+    ok(&core, &mut s, "ALTER TABLE u ENABLE ROW LEVEL SECURITY");
+    ok(&core, &mut s, "ALTER TABLE k ENABLE ROW LEVEL SECURITY");
+    for returning in ["", " RETURNING n"] {
+        for sql in write_stage_statements(returning) {
+            ok(&core, &mut s, "SET row_security = off");
+            let result = auto(&core, &mut s, &sql);
+            ok(&core, &mut s, "SET row_security = on");
+            assert_eq!(next_and_reset(&core, &mut s), 1, "{sql}");
+            assert_eq!(code(result), "42501", "{sql}");
+        }
+    }
+}
+
+/// `RETURNING` の式項目は、採番の前に `0A000`（定数の評価エラーを PostgreSQL は計画時に返す）。
+// tracked: #4587
+#[test]
+fn computed_returning_is_rejected_before_consuming() {
+    let (core, _g, mut s) = setup_write_stage("sql4587i_ret_expr");
+    for returning in [" RETURNING n + 1/0", " RETURNING n + 1"] {
+        for sql in write_stage_statements(returning) {
+            let result = auto(&core, &mut s, &sql);
+            assert_eq!(next_and_reset(&core, &mut s), 1, "{sql}");
+            assert_eq!(code(result), "0A000", "{sql}");
+        }
+    }
+}
+
+/// 次の値を読み、`sq` を 1 から払い直せる状態へ戻す。
+fn next_and_reset(core: &EngineCore, s: &mut SessionState) -> i64 {
+    let value = next(core, s, "sq");
+    grid(auto(core, s, "SELECT setval('sq', 1, false)"));
+    value
+}
+
+/// `ON CONFLICT DO UPDATE` の `WHERE` が値に依らず拒否される形も、値を消費しない。
+#[test]
+fn rejected_upsert_conditions_consume_nothing() {
+    let (core, _g, mut s) = setup_write_stage("sql4587i_upsert_where");
+    for condition in ["visible()", "nope(k.n) > 0", "k.nope = 1", "k.n = 'x'"] {
+        for select in WRITE_STAGE_SHAPES {
+            let sql = format!(
+                "INSERT INTO k (n, a) {select} ON CONFLICT (a) DO UPDATE SET n = excluded.n WHERE {condition}"
+            );
+            let result = auto(&core, &mut s, &sql);
+            assert_eq!(next_and_reset(&core, &mut s), 1, "{sql}");
+            assert!(result.is_err(), "{sql}");
+        }
+    }
+}
+
 /// 書き込み段が `id` を採番する文は、`RETURNING` の式項目を採番の前に拒否する（0 行でも同じ）。
 // tracked: #4587
 #[test]
@@ -879,11 +975,11 @@ fn computed_returning_with_stage_numbered_id_is_rejected_before_consuming() {
     }
     assert_eq!(next(&core, &mut s, "sq"), 1);
     assert_eq!(next(&core, &mut s, "items_id_seq"), 11);
-    // `id` を明示すれば書き込み段は採番しないので、式項目も受理する。
+    // `id` を明示すれば書き込み段は採番しない。列だけの `RETURNING` は受理する。
     ok(
         &core,
         &mut s,
-        "INSERT INTO items (id, n, a) SELECT nextval('sq') + 100, 0, a FROM t RETURNING n + 1",
+        "INSERT INTO items (id, n, a) SELECT nextval('sq') + 100, 0, a FROM t RETURNING n",
     );
 }
 

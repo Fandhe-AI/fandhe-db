@@ -6739,6 +6739,17 @@ pub(crate) fn computed_returning_with_sequence_unsupported() -> SqlSurfaceError 
 /// `INSERT` の挿入行に固定で付く可視性（書き込み側と RETURNING の可視性検査で共有する）。
 const INSERT_ROW_VISIBILITY: crate::storage::Visibility = crate::storage::Visibility::Private;
 
+/// 挿入行が `ctx` から見えなければ `XX000`（`RETURNING` を返せないため、行も台帳も書かない。SQL-21・RLS-7）。
+/// 書き込み段と `INSERT ... SELECT` の採番前の検査が共有する。
+pub(crate) fn ensure_inserted_rows_returnable(ctx: &PolicyContext) -> Result<(), SqlSurfaceError> {
+    if ctx.is_visible(ctx.tenant_id(), INSERT_ROW_VISIBILITY) {
+        return Ok(());
+    }
+    Err(SqlSurfaceError::Internal {
+        detail: "RETURNING row is not visible under the policy context".to_string(),
+    })
+}
+
 /// [`execute_insert_returning`] の本体（明示トランザクション対応版。SQL-31・TASK-221、Issue #1179）。
 /// `target` が `InTxn` の場合は呼び出し元（`core::EngineCore::execute_in_active_txn`）が
 /// 保持する共有 `redb::WriteTransaction` へ書き込み、commit は行わない
@@ -6767,15 +6778,9 @@ pub(crate) fn execute_insert_returning_in(
     // コールバックとして commit の**前**（トランザクション内）に呼ばせる、
     // 同じ目的の別経路を使う。ドキュメント参照）。
     let columns = crate::sql::returning::column_meta(returning, schema)?;
-    // 挿入行の可視性は書き込み側（`execute_insert_batch_with_schema_in` が渡す
-    // `Visibility::Private`）と同じ値で判定する。不可視なら書き込み**前**に `XX000`
-    // で拒否する（行も台帳も消費しない。黙って空にして「影響 n 行・返却 0 行」の
-    // ずれを作らない。docs/design/sql-returning.md・SQL-21・RLS-7）。
-    if !ctx.is_visible(ctx.tenant_id(), INSERT_ROW_VISIBILITY) {
-        return Err(SqlSurfaceError::Internal {
-            detail: "RETURNING row is not visible under the policy context".to_string(),
-        });
-    }
+    // 不可視なら書き込み**前**に拒否する（黙って空にして「影響 n 行・返却 0 行」のずれを作らない。
+    // docs/design/sql-returning.md）。
+    ensure_inserted_rows_returnable(ctx)?;
     // `nextval`／`currval` の列（TABLE-24・Issue #1690）は束縛時点では仮値 `Null` のため、書き込み前の
     // 投影（バイト予算の検査）には列型の代表値を置き、書き込み後に払い出された値で投影し直す
     // （どちらも整数セルで大きさが同じなので、再投影は失敗しない）。印が無い文は従来どおり。

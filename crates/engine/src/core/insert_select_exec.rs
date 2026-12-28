@@ -173,8 +173,8 @@ impl EngineCore {
     /// - 順序: 束縛と台帳の事前照合 → 決定的な拒否 → 内側の評価と採番 → 書き込み。採番した値は戻らない。
     /// - テナント境界: 内側は `ctx` の RLS で読み、トリガは自テナントの定義だけを見る。
     /// - エラー: 書き込み段が同じ SEQUENCE を使う形・`BEFORE` トリガのある表・省略列が SEQUENCE の
-    ///   `DEFAULT`／IDENTITY の形・書き込み段が受けない `RETURNING` の形（[`Self::check_numbering_insert_target`]）
-    ///   は `0A000`、`id` を採番できない表は `23502`、行数の上限は `54000`（どれも採番の前）。
+    ///   `DEFAULT`／IDENTITY の形・`RETURNING` の式項目（[`Self::check_numbering_insert_target`]）は `0A000`、
+    ///   `id` を採番できない表は `23502`、行数の上限は `54000`（どれも採番の前）。
     pub(super) fn execute_numbering_insert_select<'e>(
         &'e self,
         ctx: &PolicyContext,
@@ -290,6 +290,22 @@ impl EngineCore {
     ) -> Result<Option<u64>, SqlSurfaceError> {
         use crate::catalog::trigger::{TriggerEvents, TriggerTiming};
         use crate::sql::insert_select::TargetColumn;
+        // `RETURNING` は、返せない行（`XX000`）と式項目（`0A000`）を採番の前に拒否する。式項目の評価は
+        // 書き込みの中なので、定数の `1/0` のような値に依らないエラーも採番の後になる。
+        if let Some(projection) = prepared.returning.as_ref() {
+            crate::sql::exec::ensure_inserted_rows_returnable(ctx)?;
+            if crate::sql::returning::ReturningProjector::new(projection, &prepared.schema)
+                .has_computed()
+            {
+                return Err(crate::sql::exec::computed_returning_with_sequence_unsupported());
+            }
+        }
+        crate::sql::policy_eval::reject_row_security_off_in_txn(
+            write_txn,
+            ctx.tenant_id(),
+            table_name,
+        )
+        .map_err(crate::sql::exec::map_insert_write_error)?;
         // 省略列の SEQUENCE の `DEFAULT`・IDENTITY は書き込み段が受けない（0 行でも同じ扱いにする）。
         let omitted_sequence_default =
             prepared
@@ -359,13 +375,6 @@ impl EngineCore {
             && !prepared.targets.contains(&TargetColumn::Id);
         if !fills_id {
             return Ok(None);
-        }
-        // 書き込み段は、採番する `id` を持つ行の `RETURNING` の式項目を受けない。
-        if prepared.returning.as_ref().is_some_and(|projection| {
-            crate::sql::returning::ReturningProjector::new(projection, &prepared.schema)
-                .has_computed()
-        }) {
-            return Err(crate::sql::exec::computed_returning_with_sequence_unsupported());
         }
         let Some((_, def)) =
             crate::catalog::sequence::migrated_id_sequence_in_txn(write_txn, table_name)

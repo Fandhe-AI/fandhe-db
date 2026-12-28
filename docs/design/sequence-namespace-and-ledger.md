@@ -760,7 +760,8 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 | 同じく、挿入先に発火しうる `BEFORE` トリガがある（`DO UPDATE` は `BEFORE UPDATE` も） | PG は行ごとに採番とトリガを交互に実行し、値と行の対応が変わる |
 | `INSERT ... SELECT` の省略列が `SERIAL`・`IDENTITY`・SEQUENCE の `DEFAULT` | 採番の有無によらず `0A000`（本 Issue の前から）。PG は受理する |
 | 採番を持つ `INSERT ... SELECT` の `ON CONFLICT ... RETURNING` で、挿入先に発火しうるトリガがある（`DO UPDATE` は UPDATE 側と参照アクションの子表も） | 書き込み段が `RETURNING` 付きの UPSERT でトリガを発火しない（本 Issue の前から）。採番の前に拒否する。内側が 0 行でも同じ |
-| 採番を持つ `INSERT ... SELECT` で、`id` を省略した移行済み表の `RETURNING` に式項目がある | 書き込み段が採番値の式投影を持たない（本 Issue の前から）。採番の前に拒否する。内側が 0 行でも同じ |
+| 採番を持つ `INSERT ... SELECT` の `RETURNING` に式項目がある | PG は定数の評価エラー（`1/0`・`n + 1/0`）を計画時に返し 0 消費。本実装の評価は書き込みの中なので、式項目は採番の前にすべて拒否する。内側が 0 行でも同じ。PG は `n + 1` などを受理する |
+| 採番を持つ `INSERT ... SELECT` の `RETURNING` で、文脈が自テナントの `Private` 行を読めない（`engine` を直接使う場合だけ） | 書き込み段が返せない行は `XX000`。採番の前に同じエラーを返す。内側が 0 行の文と、全行が衝突する `DO NOTHING` も拒否する |
 | カーソル | `DECLARE` で行を確定するため、`FETCH` した行だけ消費する PG と数が合わない |
 | 一時表の走査の `EXPLAIN`・`COPY TO` | 一時コアと `COPY` の一時表経路へ先に振り分ける別経路 |
 | `FROM` なしの `SELECT` の `EXPLAIN`・`COPY TO` | 構文段で拒否する（採番と無関係） |
@@ -817,7 +818,7 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 受理する形・値・順は素の `SELECT` と同じで、`RETURNING`・`ON CONFLICT`・明示 Tx・ルーチン本体（トリガ本体を除く）でも使える。
 `EXPLAIN ANALYZE` と、SCHEMA の DDL を積んだ Tx では受理しない。
 
-値に依らない拒否（権限・列数と型・上表の形・`READ ONLY`・行数の上限）は最初の採番より前に返し、値を消費しない。
+値に依らない拒否（権限・列数と型・上表の形・`READ ONLY`・行数の上限・RLS 有効な挿入先への `row_security = off`）は最初の採番より前に返し、値を消費しない。
 所有 SEQUENCE の無い移行済み表で `id` を省略した文の `23502` も同じ段で返す（内側が 0 行でも同じ）。
 行数の上限は、採番後の行数ではなく走査が返しうる行数の上界で判定する。
 
@@ -835,6 +836,8 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 | CTAS `ORDER BY a` | (1,1),(2,2),(3,3)。列は `bigint` | 3 |
 | CTAS の `42P07`・`IF NOT EXISTS`・`WITH NO DATA`・`42701` | 作らない・行なし | 0 |
 | CTAS の後の `ROLLBACK` | 払い出した値は戻らない | 3 |
+| `RETURNING 1/0`・`RETURNING n + 1/0` | `22012` | 0 |
+| RLS 有効な表へ `row_security = off` のロールで挿入 | `42501` | 0 |
 
 値・順・消費数の照合は `scripts/pg17_compare/select_sequence/insert_select.scn`（2026-12-28 の実行で一致）。
 
