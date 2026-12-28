@@ -1442,6 +1442,251 @@ fn where_noneq_param_slots_and_bounds(
     (out, bounds, distinct)
 }
 
+/// 派生表と実表を JOIN する文の、外側の WHERE に置いた `$n` の受理位置（`$n` のトークン添字 → 比較相手）。
+#[derive(Debug, Clone)]
+pub(crate) struct DerivedJoinParamLayout {
+    pub(crate) slots: HashMap<usize, DerivedJoinParamSlot>,
+}
+
+/// [`DerivedJoinParamLayout`] の 1 件。`tables` は型を引く実表の候補（修飾名はその表、未修飾名は全実表）。
+#[derive(Debug, Clone)]
+pub(crate) struct DerivedJoinParamSlot {
+    pub(crate) tables: Vec<String>,
+    pub(crate) column: String,
+}
+
+/// FROM の深さ 0 の並び（JOIN の語でつないだ表と派生表）の読み取り結果。
+struct DerivedJoinFrom {
+    /// 実表の `(公開名, 表名)`。
+    tables: Vec<(String, String)>,
+    derived_aliases: Vec<String>,
+    /// FROM の並びの直後のトークン添字。
+    end: usize,
+}
+
+fn is_word(tokens: &[Token], i: usize, word: &str) -> bool {
+    matches!(tokens.get(i), Some(Token::Ident(w)) if w.eq_ignore_ascii_case(word))
+}
+
+fn is_from_word(tokens: &[Token], i: usize, words: &[&str]) -> bool {
+    words.iter().any(|w| is_word(tokens, i, w))
+}
+
+/// `open` の `(` に対応する `)` の添字。
+fn matching_paren(tokens: &[Token], open: usize) -> Option<usize> {
+    let mut depth: usize = 0;
+    for (i, t) in tokens.iter().enumerate().skip(open) {
+        match t {
+            Token::Punct('(') => depth = depth.saturating_add(1),
+            Token::Punct(')') => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// `start` からの FROM の並びを読む。カンマ区切り・読めない形は `None`。
+fn parse_derived_join_from(tokens: &[Token], start: usize) -> Option<DerivedJoinFrom> {
+    const JOIN_WORDS: [&str; 7] = ["JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "NATURAL"];
+    const END_WORDS: [&str; 5] = ["GROUP", "HAVING", "OFFSET", "FETCH", "USING"];
+    let at_end = |i: usize| {
+        matches!(
+            tokens.get(i),
+            None | Some(Token::Keyword(
+                Keyword::Where | Keyword::Order | Keyword::Limit
+            )) | Some(Token::Punct(';'))
+        ) || is_from_word(tokens, i, &END_WORDS)
+    };
+    let mut tables = Vec::new();
+    let mut derived_aliases = Vec::new();
+    let mut i = start;
+    loop {
+        // 1. 項目（派生表か表名）と別名。
+        let table = match tokens.get(i)? {
+            Token::Punct('(') => {
+                if !matches!(
+                    tokens.get(i.saturating_add(1)),
+                    Some(Token::Keyword(Keyword::Select))
+                ) {
+                    return None;
+                }
+                i = matching_paren(tokens, i)?.saturating_add(1);
+                None
+            }
+            Token::Ident(n) | Token::QuotedNull(n) => {
+                i = i.saturating_add(1);
+                Some(n.clone())
+            }
+            _ => return None,
+        };
+        let explicit_as = is_word(tokens, i, "AS");
+        if explicit_as {
+            i = i.saturating_add(1);
+        }
+        let alias = match tokens.get(i) {
+            Some(Token::Ident(n) | Token::QuotedNull(n))
+                if explicit_as
+                    || !(at_end(i)
+                        || is_from_word(tokens, i, &JOIN_WORDS)
+                        || is_word(tokens, i, "ON")) =>
+            {
+                i = i.saturating_add(1);
+                Some(n.clone())
+            }
+            _ => None,
+        };
+        match table {
+            Some(table) => tables.push((alias.unwrap_or_else(|| table.clone()), table)),
+            None => {
+                derived_aliases.push(alias?);
+                if matches!(tokens.get(i), Some(Token::Punct('('))) {
+                    i = matching_paren(tokens, i)?.saturating_add(1);
+                }
+            }
+        }
+        // 2. 結合条件。
+        if is_word(tokens, i, "USING")
+            && matches!(tokens.get(i.saturating_add(1)), Some(Token::Punct('(')))
+        {
+            i = matching_paren(tokens, i.saturating_add(1))?.saturating_add(1);
+        } else if is_word(tokens, i, "ON") {
+            let mut depth: usize = 0;
+            while i < tokens.len() {
+                match tokens.get(i) {
+                    Some(Token::Punct('(')) => depth = depth.saturating_add(1),
+                    Some(Token::Punct(')')) => depth = depth.checked_sub(1)?,
+                    _ if depth == 0 && (at_end(i) || is_from_word(tokens, i, &JOIN_WORDS)) => break,
+                    _ => {}
+                }
+                i = i.saturating_add(1);
+            }
+        }
+        // 3. 次の結合の語、または並びの終わり。
+        if at_end(i) {
+            return Some(DerivedJoinFrom {
+                tables,
+                derived_aliases,
+                end: i,
+            });
+        }
+        if !is_from_word(tokens, i, &JOIN_WORDS) {
+            return None;
+        }
+        while is_from_word(tokens, i, &JOIN_WORDS) || is_word(tokens, i, "OUTER") {
+            let joined = is_word(tokens, i, "JOIN");
+            i = i.saturating_add(1);
+            if joined {
+                break;
+            }
+        }
+    }
+}
+
+/// 文が「`SELECT` 先頭で、外側の FROM が派生表と実表の JOIN」のとき、外側の WHERE の最上位の `AND` の
+/// 要素 `<列> = $n` の `$n` の位置を返す。
+///
+/// 呼び出し元は `validate_param_positions`（受理判定）と `infer_param_positions`（型の引き当て）で、
+/// 受理位置の単一情報源。LATERAL・集合演算・カンマ区切り・WHERE の深さ 0 の `OR` を持つ形は `None`
+/// （`$n` は従来の一律拒否に任せる）。
+pub(crate) fn derived_join_param_layout(tokens: &[Token]) -> Option<DerivedJoinParamLayout> {
+    if !matches!(tokens.first(), Some(Token::Keyword(Keyword::Select)))
+        || !tokens.iter().any(|t| matches!(t, Token::Param(_)))
+        || tokens
+            .iter()
+            .any(|t| matches!(t, Token::Ident(w) if w.eq_ignore_ascii_case("LATERAL")))
+        || has_set_operator_branch(tokens)
+    {
+        return None;
+    }
+    let mut depth: usize = 0;
+    let mut from_at = None;
+    for (i, t) in tokens.iter().enumerate() {
+        match t {
+            Token::Punct('(') => depth = depth.saturating_add(1),
+            Token::Punct(')') => depth = depth.saturating_sub(1),
+            Token::Keyword(Keyword::From)
+                if depth == 0 && !is_word(tokens, i.wrapping_sub(1), "DISTINCT") =>
+            {
+                from_at = Some(i);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let from = parse_derived_join_from(tokens, from_at?.saturating_add(1))?;
+    if from.tables.is_empty()
+        || from.derived_aliases.is_empty()
+        || !matches!(tokens.get(from.end), Some(Token::Keyword(Keyword::Where)))
+    {
+        return None;
+    }
+    // WHERE を深さ 0 の `AND` で区切る。
+    let mut conjuncts: Vec<(usize, usize)> = Vec::new();
+    let mut start = from.end.saturating_add(1);
+    let mut depth: usize = 0;
+    let mut i = start;
+    while i < tokens.len() {
+        match tokens.get(i)? {
+            Token::Punct('(') => depth = depth.saturating_add(1),
+            Token::Punct(')') => depth = depth.checked_sub(1)?,
+            Token::Ident(w) if depth == 0 && w.eq_ignore_ascii_case("OR") => return None,
+            Token::Keyword(Keyword::And) if depth == 0 => {
+                conjuncts.push((start, i));
+                start = i.saturating_add(1);
+            }
+            Token::Keyword(Keyword::Order | Keyword::Limit) | Token::Punct(';') if depth == 0 => {
+                break
+            }
+            Token::Ident(w)
+                if depth == 0
+                    && ["GROUP", "HAVING", "OFFSET", "FETCH", "USING"]
+                        .iter()
+                        .any(|k| w.eq_ignore_ascii_case(k)) =>
+            {
+                break
+            }
+            _ => {}
+        }
+        i = i.saturating_add(1);
+    }
+    conjuncts.push((start, i));
+    let mut slots = HashMap::new();
+    for (start, end) in conjuncts {
+        let Some([column, Token::Punct('='), Token::Param(_)]) = tokens.get(start..end) else {
+            continue;
+        };
+        let slot = match column {
+            Token::Ident(name) | Token::QuotedNull(name) => DerivedJoinParamSlot {
+                tables: from.tables.iter().map(|(_, t)| t.clone()).collect(),
+                column: name.clone(),
+            },
+            Token::QualifiedIdent { qualifier, name } => {
+                // 派生表の列は受理位置に含めない。
+                if from.derived_aliases.iter().any(|a| a == qualifier) {
+                    continue;
+                }
+                DerivedJoinParamSlot {
+                    tables: from
+                        .tables
+                        .iter()
+                        .filter(|(exposed, _)| exposed == qualifier)
+                        .map(|(_, t)| t.clone())
+                        .collect(),
+                    column: name.clone(),
+                }
+            }
+            _ => continue,
+        };
+        slots.insert(end.saturating_sub(1), slot);
+    }
+    Some(DerivedJoinParamLayout { slots })
+}
+
 /// LATERAL 派生表の本文の WHERE に置いた `$n` の受理位置の解析結果（Issue #3324・SQL-62 (7)）。
 #[derive(Debug, Clone)]
 pub(crate) struct LateralParamLayout {
@@ -2228,6 +2473,27 @@ pub fn validate_param_positions(tokens: &[Token]) -> Result<u16, SqlSurfaceError
         }
     }
 
+    // Issue #4532: 派生表と実表を JOIN する文は、全 `$n` が外側の WHERE の受理位置にあるときだけ通す。
+    // それ以外は下の一律拒否（`42601`）に任せる。
+    if let Some(layout) = derived_join_param_layout(tokens) {
+        let mut max_index: u16 = 0;
+        let all_accepted = tokens.iter().enumerate().all(|(i, t)| match t {
+            Token::Param(n) => {
+                max_index = max_index.max(*n);
+                layout.slots.contains_key(&i)
+            }
+            _ => true,
+        });
+        if all_accepted {
+            if max_index > MAX_PARAMS {
+                return Err(SqlSurfaceError::payload_too_large(format!(
+                    "parameter number ${max_index} exceeds the allowed maximum (${MAX_PARAMS})"
+                )));
+            }
+            return Ok(max_index);
+        }
+    }
+
     // SQL-62・Issue #1866: FROM の派生表を含む文も `$n` を一律拒否する（fail-closed）。内側の述語が
     // 外側の述語の前へ合成され、パターン 4 のトークン位置と束縛先がずれうるため（`WITH` と同じ理由）。
     if matches!(tokens.first(), Some(Token::Keyword(Keyword::Select)))
@@ -2495,6 +2761,9 @@ pub(crate) enum ParamPosition {
     /// LATERAL 派生表の本文の WHERE の `<内側列> <比較> $n`（Issue #3324）。型は本文の FROM の表
     /// （`table`）の列から引く（引けなければ `Text`）。
     LateralColumn { table: String, column: String },
+    /// 派生表と実表を JOIN する文の外側の WHERE の `<列> = $n`。型は候補の実表のうち列を持つものが
+    /// ちょうど 1 つのとき引く（それ以外は `Text`）。
+    DerivedJoinColumn { tables: Vec<String>, column: String },
     /// `SELECT` の `WHERE` で `$n op $m`（両辺とも `$n`）の出現。型を決められない
     /// （Issue #2430。同じ番号の別の出現で決まればそれを使い、無ければ宣言型、
     /// それも無ければ `42P18`）。
@@ -3055,6 +3324,7 @@ pub(crate) fn infer_param_positions(tokens: &[Token], param_count: u16) -> Vec<V
     let joined_dml = is_joined_dml(tokens);
     let layout = ParamLayout::build(tokens);
     let lateral = lateral_param_layout(tokens);
+    let derived_join = derived_join_param_layout(tokens);
     for (i, token) in tokens.iter().enumerate() {
         let Token::Param(n) = token else { continue };
         let Some(slot) = usize::from(*n).checked_sub(1).and_then(|k| out.get_mut(k)) else {
@@ -3064,6 +3334,13 @@ pub(crate) fn infer_param_positions(tokens: &[Token], param_count: u16) -> Vec<V
             slot.push(ParamPosition::LateralColumn {
                 table: l.table.clone(),
                 column: col.clone(),
+            });
+            continue;
+        }
+        if let Some(s) = derived_join.as_ref().and_then(|l| l.slots.get(&i)) {
+            slot.push(ParamPosition::DerivedJoinColumn {
+                tables: s.tables.clone(),
+                column: s.column.clone(),
             });
             continue;
         }

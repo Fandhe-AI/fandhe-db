@@ -756,6 +756,121 @@ fn integer_equality_in_a_join_where_matches_pg() {
     }
 }
 
+/// Parse → Describe → Bind → Execute（拡張クエリの経路）。失敗は `<SQLSTATE>|...`。
+fn bound(core: &EngineCore, sql: &str, values: &[Option<&str>]) -> String {
+    let run = || {
+        let prepared = core.parse_sql_prepared(sql)?;
+        let mut session = session_for("alice");
+        let described = core.describe_prepared_in_session(&session, &prepared)?;
+        let values: Vec<_> = values
+            .iter()
+            .map(|v| v.map(|v| v.as_bytes().to_vec()))
+            .collect();
+        let parsed = core.bind_prepared(&prepared, &values)?;
+        let out = core.execute_parsed_in_session(&ctx("alice"), &mut session, &parsed);
+        if let (Some(columns), Ok(engine::sql::SqlOutcome::Query(r))) = (&described, &out) {
+            assert_eq!(columns, &r.columns, "{sql}");
+        }
+        out
+    };
+    verdict(&run())
+}
+
+/// 派生表と実表を JOIN する文の外側の WHERE の `<列> = $n` は、同じ値のリテラルの文と同じ結果になる。
+#[test]
+fn parameters_in_the_outer_where_match_the_literal_form() {
+    let (core, _g) = integer_world("sql4532-params");
+    let mut s = session_for("alice");
+    let from =
+        "FROM a LEFT JOIN (SELECT x.id AS bid, x.n AS bn FROM b AS x JOIN b AS y USING (id) \
+                WHERE y.n > x.id AND y.n = 10) AS d ON a.id = d.bid";
+    for (predicate, literal, values) in [
+        ("s = $1", "s = 'x'", vec!["x"]),
+        ("a.s = $1", "a.s = 'y'", vec!["y"]),
+        ("a.n = $1", "a.n = 10", vec!["10"]),
+        ("a.n = $1", "a.n = -20", vec!["-20"]),
+        ("a.n = $1", "a.n = 99", vec!["99"]),
+        ("a.n = $1 AND n = $1", "a.n = 10 AND n = 10", vec!["10"]),
+        (
+            "a.n = $2 AND a.s = $1",
+            "a.n = 10 AND a.s = 'x'",
+            vec!["x", "10"],
+        ),
+        ("a.id = $1", "a.id = 2", vec!["2"]),
+    ] {
+        let sql = format!("SELECT a.s, d.bn {from} WHERE {predicate}");
+        let literal = format!("SELECT a.s, d.bn {from} WHERE {literal}");
+        let values: Vec<_> = values.iter().map(|v| Some(*v)).collect();
+        let expected = run(&core, &mut s, &literal);
+        assert!(expected.starts_with("rows"), "{literal}: {expected}");
+        assert_eq!(bound(&core, &sql, &values), expected, "{sql}");
+    }
+    // 系列を JOIN した派生表を外側の表へ LEFT JOIN する形（pgjdbc の形）。
+    let sql = format!(
+        "SELECT t.id, d.r FROM t LEFT JOIN (SELECT n.id AS nsid, r.r FROM ns AS n \
+         JOIN {SERIES} AS r USING (nspname)) AS d ON t.id = d.nsid WHERE t.body = $1"
+    );
+    assert_eq!(
+        bound(&core, &sql, &[Some("b")]),
+        int_rows(&[&[Some(2), Some(2)]])
+    );
+    let sql = format!("SELECT a.s {from} WHERE a.n = $1");
+    assert!(bound(&core, &sql, &[Some("ten")]).starts_with("22P02|"));
+    assert!(bound(&core, &sql, &[None]).starts_with("0A000|"));
+    // 列を引けないときは、リテラルの文と同じ応答。
+    for (column, literal) in [("a.nosuch", "a.nosuch"), ("id", "id")] {
+        let sql = format!("SELECT a.s {from} JOIN b ON a.id = b.id WHERE {column} = $1");
+        let literal = format!("SELECT a.s {from} JOIN b ON a.id = b.id WHERE {literal} = '1'");
+        assert_eq!(
+            bound(&core, &sql, &[Some("1")]),
+            run(&core, &mut s, &literal),
+            "{sql}"
+        );
+    }
+}
+
+/// 受理位置の外の `$n` は拒否のまま。
+// tracked: #4532
+#[test]
+fn parameters_outside_the_outer_where_stay_unsupported() {
+    let (core, _g) = integer_world("sql4532-params-rej");
+    let d = "(SELECT x.id AS bid FROM b AS x JOIN b AS y USING (id)) AS d";
+    for sql in [
+        format!("SELECT a.s FROM a JOIN {d} ON a.id = d.bid WHERE a.n = $1 OR a.n = 1"),
+        format!("SELECT a.s FROM a JOIN {d} ON a.id = d.bid WHERE (a.n = $1)"),
+        format!("SELECT a.s FROM a JOIN {d} ON a.id = d.bid WHERE a.n = $1::int"),
+        format!("SELECT a.s FROM a JOIN {d} ON a.id = d.bid WHERE d.bid = $1"),
+        format!("SELECT a.s FROM a JOIN {d} ON a.id = d.bid WHERE a.n > $1"),
+        format!("SELECT a.s FROM a JOIN {d} ON a.id = d.bid AND a.n = $1"),
+        format!("SELECT a.s FROM a JOIN {d} ON a.id = d.bid LIMIT $1"),
+        format!("SELECT a.s FROM a, {d} WHERE a.n = $1"),
+        "SELECT a.s FROM a JOIN (SELECT id FROM b WHERE n = $1) AS d ON a.id = d.id".to_string(),
+        "SELECT a.s FROM a JOIN b ON a.id = b.id WHERE a.n = $1".to_string(),
+    ] {
+        let out = bound(&core, &sql, &[Some("1")]);
+        assert!(out.starts_with("42601|"), "{sql}: {out}");
+    }
+}
+
+/// 対応していない型の列への `$n` は固定の拒否。
+// intentional: docs/design/wire-extended-query-param-binding.md
+#[test]
+fn parameters_on_other_column_types_are_rejected() {
+    let (core, _g) = integer_world("sql4532-params-type");
+    auto(
+        &core,
+        "alice",
+        "CREATE TABLE f (id BIGINT PRIMARY KEY, v BOOLEAN)",
+    );
+    let out = bound(
+        &core,
+        "SELECT f.id FROM f JOIN (SELECT x.id AS bid FROM b AS x JOIN b AS y USING (id)) AS d \
+         ON f.id = d.bid WHERE f.v = $1",
+        &[Some("t")],
+    );
+    assert!(out.starts_with("42601|"), "{out}");
+}
+
 /// DDL を積んだ Tx では、JOIN の入力は読める。単独の形は固定の拒否。
 // tracked: #3533
 #[test]

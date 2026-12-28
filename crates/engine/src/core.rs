@@ -11412,7 +11412,11 @@ impl EngineCore {
         let where_equality_dummy_flags = if crate::sql::allowlist::looks_like_merge(&tokens) {
             // SQL-79・Issue #3352: MERGE は「WHEN 句ごとに SET の代入／INSERT の値の宣言順」のフラグ。
             crate::sql::params_merge::dummy_flags(&tokens, &kinds)
-        } else if param_count > 0 && crate::sql::params::lateral_param_layout(&tokens).is_some() {
+        } else if param_count > 0
+            && (crate::sql::params::lateral_param_layout(&tokens).is_some()
+                // Issue #4532: 派生表の本文の実リテラルへ序数フラグを誤適用しないよう、同じく空にする。
+                || crate::sql::params::derived_join_param_layout(&tokens).is_some())
+        {
             Vec::new()
         } else if crate::sql::params::is_joined_dml(&tokens) {
             crate::sql::params::joined_dml_dummy_flags(&tokens, &kinds)
@@ -11847,6 +11851,38 @@ impl EngineCore {
                             }
                             (ty, Some(ParamContextKind::Operator))
                         }
+                        // Issue #4532: 文字列系と整数の列だけを受理する。列を引けない場合は `Text` とし、
+                        // エラーは束縛段に任せる。
+                        ParamPosition::DerivedJoinColumn { tables, column } => {
+                            let mut hits = tables.iter().filter_map(|t| column_type(t, column));
+                            let ty = match (hits.next(), hits.next()) {
+                                (Some(t), None) => Some(t),
+                                _ => None,
+                            };
+                            if let Some(t) = &ty {
+                                let supported = match t {
+                                    PreparedParamType::Column(ColumnMeta::Id) => true,
+                                    PreparedParamType::Column(ColumnMeta::Scalar {
+                                        ty, ..
+                                    }) => {
+                                        ty.is_text_like()
+                                            || matches!(
+                                                ty,
+                                                crate::catalog::ColumnType::SmallInt
+                                                    | crate::catalog::ColumnType::Integer
+                                                    | crate::catalog::ColumnType::BigInt
+                                            )
+                                    }
+                                    _ => false,
+                                };
+                                if !supported {
+                                    return Err(SqlSurfaceError::unsupported(
+                                        "parameter placeholders in a JOIN with derived tables are supported only for text and integer columns",
+                                    ));
+                                }
+                            }
+                            (ty, Some(ParamContextKind::Operator))
+                        }
                         ParamPosition::SetColumn(col) => (
                             where_table.as_deref().and_then(|t| column_type(t, col)),
                             Some(ParamContextKind::Assignment),
@@ -12128,6 +12164,16 @@ impl EngineCore {
             .iter()
             .map(|t| t.literal_kind())
             .collect();
+        // Issue #4532: JOIN の WHERE には `= NULL` の葉が無いため、NULL は固定文言で拒否する。
+        if decoded.iter().any(Option::is_none)
+            && crate::sql::params::derived_join_param_layout(&prepared.tokens).is_some()
+        {
+            return Err(
+                crate::sql::allowlist::SqlSurfaceError::feature_not_supported(
+                    "a NULL parameter is not supported in a JOIN with derived tables",
+                ),
+            );
+        }
         let substituted = crate::sql::params::substitute_values_typed_split(
             &prepared.tokens,
             &decoded,
