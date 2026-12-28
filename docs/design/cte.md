@@ -427,3 +427,9 @@ CTE 本文の集計・`GROUP BY`・`SELECT DISTINCT`・ウィンドウ関数を�
   同じ範囲。JOIN の入力は、必要量が行を作る前に決まる形（系列の列と定数配列の添字）だけを受理する
   （`system-catalog-tenant-boundary.md`「P9 の実装（#4532）」）。
 - 他の関数・JOIN を本文に持つ形の応答は変わらない。
+
+## Issue #4533 追記: 集合返却関数・JOIN の窓を本文に持つ派生表（SQL-62・SQL-64 ポインタ）
+
+- 本文は最上位の文と同じ組み立ての文（`CteBody::Expanded`）にし、必ず具体化する。利用者の CTE には現れない。
+- この組み立ては `FROM` の名前をカタログから直接引くため、CTE と同じ名前の relation は `0A000`。
+- JOIN の入力にできる形と予算の計上は `system-catalog-tenant-boundary.md`「P10 の実装（#4533）」。

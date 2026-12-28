@@ -6,7 +6,8 @@
 //! テナント境界: 行は本文が参照者の `PolicyContext` で確定し、番号は可視行だけに付く。
 
 use super::select_srf::{
-    alias_tail, body_and_outer, outer_order_by, parse_order_key, split_select, COL_PREFIX,
+    alias_tail, body_and_outer, outer_order_by, parse_order_key, split_select, BodyCheck,
+    BuiltSelect, COL_PREFIX,
 };
 use super::*;
 
@@ -100,7 +101,7 @@ fn window_item(item: &[Token], body: &mut Vec<Vec<Token>>) -> Option<(Vec<Token>
 
 /// JOIN の本文の射影を、先頭の relation の 1 列へ差し替える。権限の判定は表の単位（どの列を選んでも
 /// 同じ）で、行は参照者に見える結合結果のまま変わらない。列を引けない relation は `false`。
-fn project_one_column(
+pub(super) fn project_one_column(
     body: &mut Statement,
     lookup: &impl TableLookup,
 ) -> Result<bool, SqlSurfaceError> {
@@ -128,12 +129,14 @@ fn project_one_column(
     Ok(true)
 }
 
-/// 文が対象の形なら [`Statement::BufferedView`]（`origin = JoinWindow`）を組む。対象外は `Ok(None)`。
+/// 文が対象の形なら [`Statement::BufferedView`]（`origin = JoinWindow`）と出力列の公開名を組む。
+/// 対象外は `Ok(None)`。`check` は形の判定を通った本文にだけ呼ぶ。
 pub(super) fn try_build(
     tokens: &[Token],
     lookup: &impl TableLookup,
     limits: crate::nesting_limits::NestingLimits,
-) -> Result<Option<Statement>, SqlSurfaceError> {
+    check: BodyCheck<'_>,
+) -> Result<Option<BuiltSelect>, SqlSurfaceError> {
     if !looks_like_join(tokens) || !tokens_contain_window_over(tokens) {
         return Ok(None);
     }
@@ -223,6 +226,7 @@ pub(super) fn try_build(
         &view_name,
         order_tokens,
         parts.slice,
+        check,
     )?
     else {
         return Ok(None);
@@ -230,11 +234,12 @@ pub(super) fn try_build(
     if needs_row_column && !project_one_column(&mut body, lookup)? {
         return Ok(None);
     }
-    Ok(Some(Statement::BufferedView(ValidatedBufferedView {
+    let statement = Statement::BufferedView(ValidatedBufferedView {
         view_name,
         body: Box::new(body),
         outer,
         column_aliases: aliases,
         origin: BufferedOrigin::JoinWindow,
-    })))
+    });
+    Ok(Some((statement, public_names)))
 }

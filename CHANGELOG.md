@@ -11,10 +11,13 @@
 
 - `set_config()`・`current_setting()` の引数の引用付き `"null"`・`"true"`・`"false"` を、定数ではなく列参照として拒否するようにした（Issue #4597・SQL-43 ポインタ。範囲は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P4 の実装（#4528）」）。公開 API の変更はない。
   BREAKING CHANGE: 従来は成功した形（`set_config('TimeZone', "null", false)` で既定へ戻す、`current_setting("null")` が NULL を返す、ルーチン本体の同じ形など）が `42601`・`42703`・`0A000` になる。もとから拒否だった形も、`UNION` の枝や定義の文脈などで SQLSTATE が変わる。
+- `current_schema()`・`current_schemas()` を結合 DML（`UPDATE ... FROM`・`DELETE ... USING`）の `WHERE`、`MERGE` の `ON`・`WHEN ... AND`、JOIN の選択リストで受理した（Issue #4530・TABLE-27 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P6 の実装（#4530）」）。公開 API の変更はない。**挙動の変更**: 従来の `42601` が結果を返す。
 - `INSERT ... SELECT` の内側の `nextval`・`currval` を受理した（Issue #4587・SQL-80・TABLE-24 ポインタ。範囲と PG17 との差は [sequence-namespace-and-ledger.md](docs/design/sequence-namespace-and-ledger.md)「Issue #4587 実装記録」）。公開 API の変更はない。
   BREAKING CHANGE: これまで `0A000` だった形が値を消費して書き込む。
 - `GROUP BY` を持つ JOIN の `DISTINCT ON` で、ON キーと `ORDER BY` に集計呼び出し 1 つ（選択リストに無い集計を含む）と `GROUP BY` キー列だけを読む組み込みの式を受理した（Issue #4586・SQL-25 ポインタ。判断は [select-distinct-on.md](docs/design/select-distinct-on.md) §10）。公開 API の変更はない。
   BREAKING CHANGE: 従来の `0A000`／`42601` が結果を返す。拒否のままの形も SQLSTATE が変わる（`GROUP BY` キー以外の列を読む式は `42803`、集計を含む未対応の `ORDER BY` キーは `42601` から `0A000`）。
+- 派生表の本文で選択リストの `unnest`・`generate_subscripts` と JOIN の順位付け窓関数を受理した。単一表か JOIN を読む集合返却関数の派生表は JOIN の入力にもできる（Issue #4533・SQL-62・SQL-64 ポインタ。従来は `42601`）
+  BREAKING CHANGE: 従来 `42601` だった形が結果を返す。該当する本文が CTE を読む形は `0A000` になる。
 - 選択リストの `unnest`・`generate_subscripts`、`FROM` の `LATERAL` を付けない `unnest` と複数引数の `unnest`、JOIN の選択リストの順位付け窓関数を受理した（Issue #4533・SQL-62・SQL-64 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P10 の実装（#4533）」）。
   BREAKING CHANGE: 同じ名前のユーザー定義関数があるセッションでは、選択リストで列を引数にした `unnest`・`generate_subscripts` は `0A000` になる。JOIN の名前付きウィンドウは、`WINDOW` の定義に修飾した列を書ける。
 - テナントで名前空間を分けた `pg_advisory_lock`・`pg_try_advisory_lock`・`pg_advisory_unlock`・`pg_advisory_unlock_all` を追加した（Issue #4531。範囲と PG17 との差は [advisory-lock.md](docs/design/advisory-lock.md)）。`READ COMMITTED` の明示 Tx は、表を読む前（`READ ONLY` は読んだ後でも）なら、ロックを取得した時点の確定状態から読み直す。

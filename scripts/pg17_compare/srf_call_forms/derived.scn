@@ -11,3 +11,11 @@ Q SELECT t.id, t.v FROM (SELECT id, unnest(arr) AS v FROM s WHERE id > 1) t WHER
 Q SELECT g.label, t.v, t.o FROM g JOIN (SELECT id, unnest(arr) AS v, generate_subscripts(arr, 1) AS o FROM s) t ON g.id = t.id ORDER BY g.gid, t.o
 Q SELECT count(*) FROM (SELECT unnest(arr) FROM s) t
 Q SELECT * FROM (SELECT g.label, unnest(s.arr) AS v FROM s JOIN g ON s.id = g.id) t ORDER BY label, v
+# JOIN の入力にする派生表と列名リスト。
+Q SELECT g.label, t.v, t.o FROM g LEFT JOIN (SELECT id, unnest(arr) AS v, generate_subscripts(arr, 1) AS o FROM s) t ON g.id = t.id ORDER BY g.gid, t.o
+Q SELECT s.name, con.label, con.v FROM s JOIN (SELECT s.id, g.label, unnest(s.arr) AS v, generate_subscripts(s.arr, 1) AS o FROM s JOIN g ON s.id = g.id) con ON s.id = con.id ORDER BY s.id, con.label, con.o
+Q SELECT a.id, a.v, b.tag FROM (SELECT id, unnest(arr) AS v, generate_subscripts(arr, 1) AS o FROM s) a JOIN (SELECT id, unnest(tags) AS tag, generate_subscripts(tags, 1) AS o FROM s) b ON a.id = b.id AND a.o = b.o ORDER BY a.id, a.o
+Q SELECT * FROM (SELECT unnest(arr), id FROM s) t(x, y) ORDER BY y, x LIMIT 2
+Q SELECT * FROM (SELECT unnest(arr), unnest(tags) FROM s WHERE id = 1) t
+Q SELECT unnest FROM (SELECT unnest(arr), unnest(tags) FROM s) t
+Q SELECT * FROM (SELECT g.label, unnest(s.arr) AS v FROM s JOIN g ON s.id = g.id) t WHERE t.label = 'uno' ORDER BY v

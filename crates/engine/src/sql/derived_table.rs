@@ -14,6 +14,8 @@
 //!   別名を実表名として走査へ流す経路は無い（例外は [`is_derived_placeholder`]）。
 //! - 組み込みの `generate_series` 1 件を FROM に持つ本文は、最上位の FROM の関数呼び出しと同じ文へ組んで
 //!   具体化する（[`series_body`]）。
+//! - 選択リストの `unnest`・`generate_subscripts`、または JOIN の順位付け窓関数を持つ本文は、最上位の文と
+//!   同じ組み立ての文にして具体化する（[`expanded_body`]）。本文の FROM が CTE・派生表を指す形は `0A000`。
 //! - `LATERAL`（Issue #3321。`docs/design/lateral-derived-table.md`）: `LATERAL` 語と `ON true` を
 //!   落として同じプレースホルダへ置き換え、左側の列参照は `sql::lateral_bind` が束縛する。
 //!   参照する形は外側の行ごとに `sql::join::lateral` が再評価する（[`attach_lateral_inputs`]）。
@@ -24,11 +26,11 @@
 use crate::nesting_limits::NestingLimits;
 use crate::sql::allowlist::Statement;
 use crate::sql::allowlist::{
-    derived_output_names, is_set_operator_ident, join_relations_of, looks_like_join,
-    parse_cte_select_body, parse_derived_alias_head, parse_view_body, parse_with_clause_and_main,
-    set_operator_is_followed_by_branch, single_relation_main_over_ctes, split_parenthesized,
-    validate_cte_definition_at, validate_cte_definitions, validate_with_join_main, SqlSurfaceError,
-    TableLookup,
+    derived_output_names, expanded_select_body, is_set_operator_ident, join_relations_of,
+    looks_like_join, parse_cte_select_body, parse_derived_alias_head, parse_view_body,
+    parse_with_clause_and_main, set_operator_is_followed_by_branch, single_relation_main_over_ctes,
+    split_parenthesized, validate_cte_definition_at, validate_cte_definitions,
+    validate_with_join_main, SqlSurfaceError, TableLookup,
 };
 use crate::sql::allowlist::{JoinCondition, JoinKind};
 use crate::sql::allowlist::{JoinLateral, LateralSeries, LateralUnnest};
@@ -961,9 +963,19 @@ fn resolve_level(
             None => series_body(&body_tokens, limits)?,
             Some(_) => None,
         };
-        let (body, tail) = match series {
-            Some(body) => (CteBody::Series(Box::new(body)), None),
-            None => parse_cte_select_body(&body_tokens, limits)?,
+        // 定義を開かない文脈（ビュー本文など）と LATERAL は対象にせず、従来の応答を保つ。
+        let expanded = match (&series, r.lateral) {
+            (None, None)
+                if st.extended_unnest && mode == LateralBindMode::Resolve && !has_nested =>
+            {
+                expanded_body(&body_tokens, ctes, acc, lookup, limits)?
+            }
+            _ => None,
+        };
+        let (body, tail) = match (series, expanded) {
+            (Some(body), _) => (CteBody::Series(Box::new(body)), None),
+            (None, Some(body)) => (body, None),
+            (None, None) => parse_cte_select_body(&body_tokens, limits)?,
         };
         let mut def = CteDef {
             name: placeholder.clone(),
@@ -1112,6 +1124,57 @@ fn series_body(
         }
     }
     Ok(Some(statement))
+}
+
+/// 本文が選択リストの集合返却関数か JOIN の順位付け窓関数を持つ形なら [`CteBody::Expanded`] を組む。
+/// この組み立ては FROM の名前をカタログから直接引くため、CTE・派生表の名前と一致する relation は
+/// 固定の `0A000` にする（CTE に隠れた同名の実表を読まない。fail-closed）。
+fn expanded_body(
+    body: &[Token],
+    ctes: &[CteDef],
+    acc: &[CteDef],
+    lookup: &impl TableLookup,
+    limits: NestingLimits,
+) -> Result<Option<CteBody>, SqlSurfaceError> {
+    let check = |bound: &[Token]| {
+        let names: Vec<String> = if looks_like_join(bound) {
+            join_relations_of(bound)?
+                .iter()
+                .map(|r| r.table().to_string())
+                .collect()
+        } else {
+            bound
+                .iter()
+                .position(|t| matches!(t, Token::Keyword(Keyword::From)))
+                .and_then(|i| bound.get(i.saturating_add(1)))
+                .and_then(|t| match t {
+                    Token::Ident(n) => Some(n.clone()),
+                    Token::QualifiedIdent { name, .. } => Some(name.clone()),
+                    _ => None,
+                })
+                .into_iter()
+                .collect()
+        };
+        let shadowed = names.iter().any(|n| {
+            ctes.iter()
+                .chain(acc)
+                .any(|d| d.name.eq_ignore_ascii_case(n))
+        });
+        if shadowed {
+            return Err(SqlSurfaceError::feature_not_supported(
+                "a derived table with a set-returning function or window function cannot read a CTE",
+            ));
+        }
+        Ok(())
+    };
+    Ok(
+        expanded_select_body(body, lookup, limits, &check)?.map(|(statement, names)| {
+            CteBody::Expanded {
+                statement: Box::new(statement),
+                output_names: names.into_iter().map(Some).collect(),
+            }
+        }),
+    )
 }
 
 fn lateral_series_unsupported() -> SqlSurfaceError {
