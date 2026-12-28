@@ -566,7 +566,7 @@ fn other_join_body_forms_are_rejected() {
     }
     for (sql, expected) in [
         (
-            format!("WITH w AS (SELECT id FROM ns) SELECT * FROM (SELECT a.id FROM w AS a JOIN ns AS b USING (id)) AS d"),
+            "WITH w AS (SELECT id FROM ns) SELECT * FROM (SELECT a.id FROM w AS a JOIN ns AS b USING (id)) AS d".to_string(),
             "0A000|feature not supported: a derived table with a JOIN body cannot read a CTE",
         ),
         (
