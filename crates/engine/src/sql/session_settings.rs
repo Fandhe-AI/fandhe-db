@@ -279,7 +279,7 @@ pub(crate) fn is_session_info_fn_name(lower: &str) -> bool {
     )
 }
 
-fn unsupported_here() -> SqlSurfaceError {
+pub(crate) fn unsupported_here() -> SqlSurfaceError {
     SqlSurfaceError::FeatureNotSupported {
         detail: "session information functions are only supported in a SELECT without FROM"
             .to_string(),
