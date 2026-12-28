@@ -315,7 +315,7 @@ pub(crate) fn plan_outer_parts(
     column_aliases: &[String],
     outer: &BufferedOuter,
     udfs: &UdfRegistry,
-    allow_schema_fns: bool,
+    join_layer: bool,
 ) -> Result<OuterPlan, SqlSurfaceError> {
     // 列別名付きビュー（TABLE-41 (1)・Issue #1659）の層は、外側の束縛より前に本文の結果列を
     // 先頭から改名する。Describe と Execute はどちらもこの入口を通るため列名が一致する。
@@ -327,9 +327,7 @@ pub(crate) fn plan_outer_parts(
         renamed.as_slice()
     };
     match outer {
-        BufferedOuter::Rows(rows) => {
-            plan_rows(body_columns, view_name, rows, udfs, allow_schema_fns)
-        }
+        BufferedOuter::Rows(rows) => plan_rows(body_columns, view_name, rows, udfs, join_layer),
         BufferedOuter::Aggregate(agg) => plan_aggregate(body_columns, agg, udfs),
     }
 }
@@ -517,7 +515,7 @@ fn plan_rows(
     view_name: &str,
     rows: &BufferedRows,
     udfs: &UdfRegistry,
-    allow_schema_fns: bool,
+    join_layer: bool,
 ) -> Result<OuterPlan, SqlSurfaceError> {
     // 選択リストの集合返却関数: 本文の列を内部名で受け、展開で足す列を後ろへ並べて計画する。
     let srf_columns = match &rows.expand {
@@ -532,7 +530,7 @@ fn plan_rows(
             view_name,
             items,
             udfs,
-            allow_schema_fns,
+            join_layer,
         )?),
         _ => None,
     };
