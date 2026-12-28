@@ -111,6 +111,7 @@ fn values_are_the_session_identity_in_reads() {
 }
 
 /// 裸の語は、同名の列があっても列の値を返さない（値になるか拒否になる）。
+// tracked: #4609
 #[test]
 fn bare_words_never_read_the_column_of_the_same_name() {
     let (core, _g, mut s) = world("sql4609-sentinel");

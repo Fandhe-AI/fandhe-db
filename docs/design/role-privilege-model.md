@@ -1049,4 +1049,3 @@ GRANT a, dep TO op WITH ADMIN TRUE; GRANT cr2, plain TO op WITH SET TRUE;
 - `DECLARE` はこれらの語を含むと `0A000`。`PARTITIONED` の DML も受理しない。
 - 上記の列の位置の拒否（PostgreSQL は受理する）。裸の語は列権限の要求の計算では同名の列に数える（要求が増える側）。
 - PG17 との照合シナリオは追加していない。
-
