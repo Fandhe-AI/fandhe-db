@@ -227,10 +227,19 @@ pub(crate) fn clean_application_name(value: &str) -> String {
     out
 }
 
-/// `transaction_read_only` の値。レプリカか、実行中のトランザクションが READ ONLY なら `true`。
-/// セッション既定の READ ONLY は自動コミットの文に効かないため含めない。
-pub(crate) fn transaction_read_only(is_replica: bool, txn_mode: Option<TxnAccessMode>) -> bool {
-    is_replica || txn_mode == Some(TxnAccessMode::ReadOnly)
+/// `transaction_read_only` の値。`txn_mode` は実行中の Tx のモード、`default_mode` はセッションの既定。
+/// Tx の外の文は `storage::read_only_scope` の値を先に見て、区間の外だけ `default_mode` を使う。
+pub(crate) fn transaction_read_only(
+    is_replica: bool,
+    txn_mode: Option<TxnAccessMode>,
+    default_mode: Option<TxnAccessMode>,
+) -> bool {
+    is_replica
+        || match txn_mode {
+            Some(mode) => mode == TxnAccessMode::ReadOnly,
+            None => crate::storage::read_only_scope::current()
+                .unwrap_or(default_mode == Some(TxnAccessMode::ReadOnly)),
+        }
 }
 
 /// 1 文の間だけ有効な、読み取り関数が返す値の写し。

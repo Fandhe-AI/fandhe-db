@@ -4826,6 +4826,18 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
   `wire_sql/wire_sql26_case_names.rs`。PG17 照合: `scripts/pg17_compare/case_default_name/`。
 - 記録先: `case-coalesce-nullif.md`「既定の列名」。
 
+## Issue #4627: 既定 READ ONLY を自動コミットの文に効かせる（SQL-38・ERR-6 ポインタ）
+
+- 依存の追加・更新・`unsafe`・CI 構成の変更なし。公開 API は `SessionTransaction::enter_autocommit_block`・
+  `leave_autocommit_block` を追加。
+- 変更: engine の `core.rs`・`core/{dml_subquery_exec,row_lock_exec,temp_route}.rs`・`sql/{transaction,mode,session_settings}.rs`・
+  `storage.rs`・`storage/read_only_scope.rs`（新設）、wire-server の `simple_query.rs`・`extended_query.rs`・`handshake.rs`。
+- **挙動の変更**: `CHANGELOG.md` の BREAKING CHANGE のとおり。
+- テスト: `sql_t01_39/sql38_read_only_default.rs`・`wire_proto/sql4627_read_only_default.rs`・`storage/read_only_scope.rs`。
+  `sql_t40_up/sql4529_general_settings.rs` の旧挙動の期待値は PG17.11 の実測に合わせて変えた。
+  PG17 照合: `scripts/pg17_compare/read_only_default/`。
+- 記録先: `explicit-transaction.md`「既定 READ ONLY の自動コミット・暗黙のトランザクション」。
+
 ## Issue #4609: 裸の current_user などを表を読む文で値として読む
 
 - 値の位置の裸の語だけを専用のトークン（`Token::SessionValue`）にする（SQL-39 ポインタ）。分類は `crates/engine/src/sql/session_word.rs`。

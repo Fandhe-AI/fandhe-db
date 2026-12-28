@@ -1,0 +1,130 @@
+# Issue #4627（SQL-38 のポインタ）: 既定 READ ONLY の自動コミットで、文種ごとの判定（簡易・拡張クエリ）。
+Q CREATE TABLE t (id int PRIMARY KEY, v int)
+Q INSERT INTO t VALUES (1, 10)
+Q CREATE TABLE src (id int PRIMARY KEY, v int)
+Q INSERT INTO src VALUES (1, 11), (2, 22)
+Q CREATE SEQUENCE sq
+Q SELECT nextval('sq')
+Q CREATE VIEW vw AS SELECT id, v FROM t
+Q CREATE FUNCTION fw(x int) RETURNS int LANGUAGE sql AS $$ INSERT INTO t VALUES (x, x); SELECT x $$
+Q CREATE FUNCTION fr() RETURNS int LANGUAGE sql AS $$ SELECT 7 $$
+Q SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY
+Q SHOW transaction_read_only
+Q SHOW default_transaction_read_only
+Q SELECT current_setting('transaction_read_only')
+# === DML
+Q INSERT INTO t VALUES (2, 20)
+Q INSERT INTO t SELECT id + 10, v FROM src
+Q INSERT INTO t VALUES (1, 0) ON CONFLICT (id) DO UPDATE SET v = 0
+Q INSERT INTO t VALUES (2, 20) RETURNING id
+Q UPDATE t SET v = 99 WHERE id = 1
+Q UPDATE t SET v = 99 WHERE id = 100
+Q UPDATE t SET v = src.v FROM src WHERE t.id = src.id
+Q DELETE FROM t WHERE id = 1
+Q DELETE FROM t USING src WHERE t.id = src.id
+Q MERGE INTO t USING src ON t.id = src.id WHEN MATCHED THEN UPDATE SET v = src.v
+Q WITH d AS (DELETE FROM t WHERE id = 1 RETURNING id) SELECT id FROM d
+Q TRUNCATE t
+Q INSERT INTO vw (id, v) VALUES (3, 30)
+Q COPY t FROM STDIN
+# === DDL
+Q CREATE TABLE t2 (id int)
+Q CREATE TABLE t3 AS SELECT id FROM t
+Q CREATE INDEX ix ON t (v)
+Q ALTER TABLE t ADD COLUMN w int
+Q DROP TABLE t
+Q CREATE SCHEMA s1
+Q CREATE SCHEMA s2 CREATE TABLE s2t (id int)
+Q CREATE SEQUENCE sq2
+Q ALTER SEQUENCE sq RESTART WITH 5
+Q CREATE VIEW vw2 AS SELECT id FROM t
+Q CREATE MATERIALIZED VIEW mv AS SELECT id FROM t
+Q CREATE TYPE en AS ENUM ('a')
+Q CREATE FUNCTION f2() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$
+Q DROP FUNCTION fr()
+Q CREATE ROLE r4627
+Q GRANT SELECT ON t TO PUBLIC
+# === ロック・採番
+Q SELECT id FROM t FOR UPDATE
+Q SELECT id FROM t FOR SHARE
+Q SELECT id FROM t WHERE id = 1 FOR UPDATE NOWAIT
+Q SELECT id FROM t WHERE id = 1 FOR UPDATE SKIP LOCKED
+Q LOCK TABLE t
+Q LOCK TABLE t IN ACCESS SHARE MODE
+Q SELECT nextval('sq')
+Q SELECT nextval('sq') FROM src
+Q SELECT setval('sq', 50)
+Q SELECT lastval()
+Q SELECT currval('sq')
+Q SELECT pg_advisory_lock(4627)
+Q SELECT pg_advisory_unlock(4627)
+# === EXPLAIN・関数・DO・カーソル
+Q! EXPLAIN INSERT INTO t VALUES (2, 20)
+Q! EXPLAIN ANALYZE SELECT id FROM t
+Q! EXPLAIN ANALYZE INSERT INTO t VALUES (2, 20)
+Q! EXPLAIN ANALYZE DELETE FROM t WHERE id = 1
+Q SELECT fr()
+Q SELECT fw(5)
+Q DO $$ BEGIN INSERT INTO t VALUES (6, 6); END $$
+Q DO $$ BEGIN PERFORM 1; END $$
+Q DECLARE c CURSOR WITH HOLD FOR SELECT id FROM t
+Q FETCH ALL FROM c
+Q CLOSE c
+# === セッションだけを変える文
+Q SET application_name = 'x'
+Q RESET application_name
+Q SELECT set_config('application_name', 'y', false)
+Q SHOW application_name
+Q DEALLOCATE ALL
+# === 拡張クエリ
+P s1 INSERT INTO t VALUES ($1, $2)
+B p1 s1 2 20
+E p1
+S
+P s2 SELECT id, v FROM t ORDER BY id
+B p2 s2
+E p2
+S
+P s3 CREATE TABLE t2 (id int)
+B p3 s3
+E p3
+S
+P s4 SELECT nextval('sq')
+B p4 s4
+E p4
+S
+P s5 SHOW transaction_read_only
+B p5 s5
+E p5
+S
+P s6 DELETE FROM t WHERE id = $1
+B p6 s6 1
+E p6
+S
+P s7 UPDATE t SET v = $1
+B p7 s7 1
+E p7
+S
+P s8 SELECT fw(8)
+B p8 s8
+E p8
+S
+P s9 SELECT id FROM t FOR UPDATE
+B p9 s9
+E p9
+S
+P s10 TRUNCATE t
+B p10 s10
+E p10
+S
+P s11 SHOW default_transaction_read_only
+B p11 s11
+E p11
+S
+# === 副作用が無いこと
+Q SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE
+Q SELECT id, v FROM t ORDER BY id
+Q SELECT nextval('sq')
+Q CREATE TABLE t2 (id int)
+Q INSERT INTO t VALUES (2, 20)
+Q SELECT id, v FROM t ORDER BY id

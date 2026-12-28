@@ -217,8 +217,10 @@ impl EngineCore {
         ctx: &PolicyContext,
         session: &mut SessionState,
         parsed: &super::ParsedSql,
+        access_mode: crate::sql::transaction::TxnAccessMode,
     ) -> Result<crate::sql::SqlOutcome, SqlSurfaceError> {
         let mut txn = self.new_session_transaction();
+        txn.enter_autocommit_block_with(access_mode);
         txn.begin_implicit(&self.storage, session)?;
         // 粗い一時表ゲートは呼び出し元（`execute_parsed_in_session_inner` の振り分け展開後）で通過済み。
         // 振り分け済みの永続側の文へ再適用すると一時表を持つセッションで `0A000` になるため inner へ委譲する。

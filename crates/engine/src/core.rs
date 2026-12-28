@@ -3446,12 +3446,47 @@ fn oid_prefetch_class(parsed: &ParsedSql) -> crate::catalog::oid_ddl::OidPrefetc
     }
 }
 
+/// `postgres:17.11` の実測でスナップショットを取る文に当たるか（`SessionTransaction::mark_autocommit_queried` を
+/// 呼ぶ条件。Issue #4627。照合は `scripts/pg17_compare/read_only_default/begin_after_query.scn`）。
+/// セッションの設定・カーソルの操作だけの文は取らず、それ以外は取るとみなす。
+fn takes_snapshot(parsed: &ParsedSql) -> bool {
+    use crate::sql::allowlist::Statement;
+    match parsed.peel_session_route() {
+        ParsedSql::Statement(stmt) => matches!(
+            stmt,
+            Statement::Select(_)
+                | Statement::Aggregate(_)
+                | Statement::Scan(_)
+                | Statement::Explain(_)
+                | Statement::Join(_)
+                | Statement::BufferedView(_)
+                | Statement::ConstSelect(_)
+                | Statement::SetOperation(_)
+                | Statement::MaterializedView(_)
+                | Statement::RecursiveCte(_)
+                | Statement::FunctionScan(_)
+        ),
+        ParsedSql::Cursor(stmt) => {
+            matches!(stmt, crate::sql::cursor::CursorStatement::Declare { .. })
+        }
+        ParsedSql::SetRole(_)
+        | ParsedSql::DiscardAll
+        | ParsedSql::Transaction(_)
+        | ParsedSql::SetTransaction(_)
+        | ParsedSql::SetConstraints(_) => false,
+        _ => true,
+    }
+}
+
 /// 読み取り専用トランザクション（`BEGIN READ ONLY`。SQL-38 (3)・Issue #1934）が実行してよい文か。
 /// 許可リスト方式で、明示的に読み取りと分かる文だけを許し、DML・DDL・`COPY FROM`・ロック・
 /// `USING OPERATION_ID` 付きの文と、将来追加される未知の variant（`_`）は拒否する（fail-closed）。
 /// 文の種類だけで判定し、表名・テナント・件数は参照しない（応答で存在を漏らさない）。
-/// [`EngineCore::execute_in_active_txn_inner`] の先頭が呼ぶ。`DO`・ルーチン呼び出しの外側は許し、
-/// 本体の各文は `execute_in_active_txn` を再び通って個別に判定される。
+/// 明示・暗黙の Tx は [`EngineCore::execute_in_active_txn_inner`]、自動コミットの文（既定 READ ONLY・
+/// 読み取りレプリカ）は [`EngineCore::execute_parsed_in_session_inner`] が先頭で呼ぶ。`DO`・ルーチン
+/// 呼び出しの外側は許し、本体の各文は `execute_in_active_txn` を再び通って個別に判定される。
+/// 採番を含む問い合わせもここでは許し、writer の取得（`ensure_writer_with`）と
+/// `storage::read_only_scope` が止める。Tx の外のカーソル文は本関数を通らない。
 fn read_only_permits(parsed: &ParsedSql) -> bool {
     use crate::sql::allowlist::Statement;
     if parsed_operation_id(parsed).is_some() {
@@ -4150,10 +4185,18 @@ impl EngineCore {
         Ok(self)
     }
 
-    /// 読み取りレプリカなら `25006`（`ReadOnlySqlTransaction`）を返す。NoSQL（HTTP）の書き込み入口が、
-    /// 副作用の前に呼ぶ判定（SQL 表層は分類ゲートが担う。ストレージ側の拒否は安全網として残す）。
-    fn reject_if_read_replica(&self) -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
-        if self.storage.is_read_replica() {
+    /// 読み取りレプリカか、`session` の既定が READ ONLY なら `25006`（`ReadOnlySqlTransaction`）を返す。
+    /// 束縛済みの書き込みを直接受け取る入口（NoSQL）が、副作用の前に呼ぶ判定（SQL 表層は分類ゲートが
+    /// 担う。ストレージ側の拒否は安全網として残す）。
+    fn reject_if_read_only(
+        &self,
+        session: &crate::sql::mode::SessionState,
+    ) -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
+        let read_only = crate::storage::read_only_scope::current().unwrap_or_else(|| {
+            crate::sql::transaction::session_access_mode(session)
+                == crate::sql::transaction::TxnAccessMode::ReadOnly
+        });
+        if self.storage.is_read_replica() || read_only {
             return Err(crate::sql::allowlist::SqlSurfaceError::ReadOnlySqlTransaction);
         }
         Ok(())
@@ -7224,7 +7267,8 @@ impl EngineCore {
     }
 
     /// 設定の現在値を文字列にする。`SHOW` と `current_setting` が共有する（値がずれないようにする）。
-    /// `txn_mode` は実行中のトランザクションのアクセスモード（自動コミット・Describe は `None`）。
+    /// `txn_mode` は実行中のトランザクションのアクセスモード。自動コミット・Describe は `None` で、
+    /// `transaction_read_only` は文の区間（`storage::read_only_scope`）の値、無ければ既定から求める。
     fn setting_text(
         &self,
         session: &crate::sql::mode::SessionState,
@@ -7247,6 +7291,7 @@ impl EngineCore {
             SettingKey::TransactionReadOnly => on_off(settings::transaction_read_only(
                 self.storage.is_read_replica(),
                 txn_mode,
+                session.default_access_mode(),
             )),
             SettingKey::DefaultTransactionReadOnly => on_off(
                 session.default_access_mode()
@@ -9220,7 +9265,8 @@ impl EngineCore {
         parsed: &ParsedSql,
     ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
         Self::coarse_temp_gate(session, parsed)?;
-        self.execute_parsed_in_session_inner(ctx, session, parsed)
+        let access_mode = crate::sql::transaction::session_access_mode(session);
+        self.execute_parsed_in_session_inner(ctx, session, parsed, access_mode)
     }
 
     /// `execute_parsed_in_session_unscrubbed` の公開入口。判定順序・エラー契約・実行結果は同関数と同一で、
@@ -12316,23 +12362,50 @@ impl EngineCore {
     /// 作らない設計を踏襲する）。各分岐は [`Self::execute_sql_in_session`] が
     /// 従来インライン実行していた本体をそのまま移設したもので、実行順序・
     /// エラー契約は不変。
+    ///
+    /// `access_mode` はこの文のアクセスモード（SQL-38・Issue #4627）。`Tx` を持つ接続では
+    /// `SessionTransaction::autocommit_access_mode`、持たない入口では `session_access_mode` の値を渡す。
     fn execute_parsed_in_session_inner(
         &self,
         ctx: &PolicyContext,
         session: &mut crate::sql::mode::SessionState,
         parsed: &ParsedSql,
+        access_mode: crate::sql::transaction::TxnAccessMode,
+    ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
+        let scope = crate::storage::read_only_scope::StatementModeScope::enter(
+            access_mode == crate::sql::transaction::TxnAccessMode::ReadOnly,
+        );
+        let result = self.execute_parsed_in_session_body(ctx, session, parsed, access_mode);
+        scope.finish(result)
+    }
+
+    /// [`Self::execute_parsed_in_session_inner`] の本体（文の区間の内側で実行される）。
+    fn execute_parsed_in_session_body(
+        &self,
+        ctx: &PolicyContext,
+        session: &mut crate::sql::mode::SessionState,
+        parsed: &ParsedSql,
+        access_mode: crate::sql::transaction::TxnAccessMode,
     ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
         let _function_acl_scope = self.function_acl_scope(ctx, session)?;
         // 永続側の文を包んだ形（世代の検査は公開入口の粗いゲートが済ませている）は中身を実行する。
         if let ParsedSql::SessionRouted(routed) = parsed {
             if routed.is_persistent() {
-                return self.execute_parsed_in_session_inner(ctx, session, routed.inner());
+                return self.execute_parsed_in_session_body(
+                    ctx,
+                    session,
+                    routed.inner(),
+                    access_mode,
+                );
             }
         }
-        // RECOVER-15・Issue #2175: 読み取りレプリカでは、読み取りと分かる文だけを許可する（許可リストは
-        // 明示 READ ONLY Tx と共通の `read_only_permits`）。副作用（台帳・採番・カタログ・writer）に触れる
-        // 前に `25006` で拒否する。トランザクション制御文は専用の分岐が先に扱う。
-        if self.storage.is_read_replica()
+        // RECOVER-15・SQL-38: 読み取りレプリカと既定 READ ONLY では、読み取りと分かる文だけを許可する（許可
+        // リストは明示 READ ONLY Tx と共通の `read_only_permits`）。副作用（台帳・採番・カタログ・writer）に
+        // 触れる前に `25006` で拒否する。トランザクション制御文は専用の分岐が先に扱う。
+        // Tx の外の `LOCK` は本体の `25P01` に任せる（`postgres:17.11` の実測と同じ）。
+        let read_only = access_mode == crate::sql::transaction::TxnAccessMode::ReadOnly
+            && !matches!(parsed, ParsedSql::Lock(_));
+        if (self.storage.is_read_replica() || read_only)
             && !matches!(
                 parsed,
                 ParsedSql::Transaction(_)
@@ -12346,7 +12419,7 @@ impl EngineCore {
         // Issue #4528: `set_config` の専用形は対応する `SET` 文として同じ経路で実行する。
         if let Some(v) = set_config_of(parsed) {
             return self.execute_set_config(session, v, |session, set| {
-                self.execute_parsed_in_session_inner(ctx, session, set)
+                self.execute_parsed_in_session_inner(ctx, session, set, access_mode)
             });
         }
         // Issue #4531: アドバイザリロックの専用形。autocommit は writer を持たないので待てる。
@@ -12376,13 +12449,13 @@ impl EngineCore {
             || matches!(parsed, ParsedSql::DataModifyingCte(_) | ParsedSql::Do(_))
             || Self::calls_session_routine(session, parsed)
         {
-            return self.execute_subquery_dml_autocommit(ctx, session, parsed);
+            return self.execute_subquery_dml_autocommit(ctx, session, parsed, access_mode);
         }
         // SQL-38・Issue #2230: 行ロック句つき SELECT は文単位の暗黙トランザクションで writer を取得し、
         // 文の終わりに解放する（`NOWAIT` は暗黙 Tx の開始時点で効かせる）。
         if matches!(parsed, ParsedSql::LockingSelect(_)) {
             // `ON COMMIT` の適用は `commit_implicit`（`commit_active`）側が行うため、ここでは呼ばない。
-            return self.execute_locking_select_autocommit(ctx, session, parsed);
+            return self.execute_locking_select_autocommit(ctx, session, parsed, access_mode);
         }
         let outcome = self.execute_parsed_statement(ctx, session, parsed)?;
         // 自動コミットの文が成功した直後に、一時表の `ON COMMIT` 動作を適用する
@@ -13490,7 +13563,8 @@ impl EngineCore {
         };
         // 一時カタログに対する細かいゲートは上の parse で通過済みのため、粗いゲートを持たない
         // 内部版を呼ぶ（TABLE-44・Issue #1681）。
-        self.execute_parsed_in_session_inner(ctx, session, &parsed)
+        let access_mode = crate::sql::transaction::session_access_mode(session);
+        self.execute_parsed_in_session_inner(ctx, session, &parsed, access_mode)
     }
 
     /// 認証済みテナントの UDF カタログをセッションの UDF レジストリへロードする（SQL-66・Issue #1921）。
@@ -13943,6 +14017,7 @@ impl EngineCore {
         if let ParsedSql::Transaction(ctrl) = parsed {
             // Issue #1939: 修飾子が無い項目は `SET SESSION CHARACTERISTICS` の既定で補う
             // （明示した修飾子が優先）。実行中の Tx は自分の値を持つため既定の変更に影響されない。
+            // アクセスモードは `SessionTransaction::autocommit_access_mode` で補う（Issue #4627）。
             // RECOVER-15・Issue #2175: 読み取りレプリカで明示された `READ WRITE` は拒否する
             // （修飾子なしは `begin_with_origin` が READ ONLY へ強制する）。
             if self.storage.is_read_replica()
@@ -13956,8 +14031,7 @@ impl EngineCore {
             }
             let access_mode = ctrl
                 .access_mode
-                .or(session.default_access_mode())
-                .unwrap_or(crate::sql::transaction::TxnAccessMode::ReadWrite);
+                .unwrap_or_else(|| txn.autocommit_access_mode(session));
             let isolation_level = ctrl.isolation_level.or(session.default_isolation_level());
             return match ctrl.control {
                 TxnControl::Begin | TxnControl::StartTransaction => {
@@ -14007,6 +14081,32 @@ impl EngineCore {
             };
         }
 
+        let access_mode = txn.statement_access_mode(session);
+        let scope = crate::storage::read_only_scope::StatementModeScope::enter(
+            access_mode == crate::sql::transaction::TxnAccessMode::ReadOnly,
+        );
+        let result = scope.finish(self.dispatch_parsed_in_txn(ctx, session, txn, parsed));
+        if let Err(e) = &result {
+            // 文の本体は失敗を Tx へ反映済み。安全網（`finish`）だけが拒否した場合もここで失敗にする。
+            txn.fail_for(e);
+        }
+        result
+    }
+
+    /// [`Self::execute_parsed_in_txn_inner`] のうち、Tx 制御以外の文を Tx の状態で振り分ける部分
+    /// （文の区間 `read_only_scope` の内側で実行される）。
+    fn dispatch_parsed_in_txn<'e>(
+        &'e self,
+        ctx: &PolicyContext,
+        session: &mut crate::sql::mode::SessionState,
+        txn: &mut crate::sql::transaction::SessionTransaction<'e>,
+        parsed: &ParsedSql,
+    ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
+        use crate::sql::transaction::TransactionStatus;
+
+        if txn.status() == TransactionStatus::Idle && takes_snapshot(parsed) {
+            txn.mark_autocommit_queried();
+        }
         match txn.status() {
             // 持ち越したカーソルの操作と Tx 外の `DECLARE ... WITH HOLD` は held 登録簿を引く。
             TransactionStatus::Idle => match parsed {
@@ -14022,7 +14122,10 @@ impl EngineCore {
                     txn.request_deallocate_all();
                     Ok(crate::sql::SqlOutcome::DeallocateAll)
                 }
-                _ => self.execute_parsed_in_session_inner(ctx, session, parsed),
+                _ => {
+                    let access_mode = txn.autocommit_access_mode(session);
+                    self.execute_parsed_in_session_inner(ctx, session, parsed, access_mode)
+                }
             },
             TransactionStatus::Failed => Err(txn.take_failed_error()),
             TransactionStatus::InTransaction => {
@@ -22329,8 +22432,8 @@ impl EngineCore {
             crate::sql::allowlist::SqlSurfaceError,
         >,
     {
-        // RECOVER-15・Issue #2175: 読み取りレプリカでは NoSQL の書き込みも副作用の前に `25006` で拒否する。
-        self.reject_if_read_replica()?;
+        // RECOVER-15・SQL-38: 読み取りレプリカ・既定 READ ONLY では NoSQL の書き込みも副作用の前に `25006` で拒否する。
+        self.reject_if_read_only(session)?;
         self.execute_bound_insert_with_target(
             crate::tenant::WriteTarget::Autocommit(&self.storage),
             ctx,
@@ -22374,8 +22477,8 @@ impl EngineCore {
             crate::sql::allowlist::SqlSurfaceError,
         >,
     {
-        // RECOVER-15・Issue #2175: 読み取りレプリカでは NoSQL の書き込みも副作用の前に `25006` で拒否する。
-        self.reject_if_read_replica()?;
+        // RECOVER-15・SQL-38: 読み取りレプリカ・既定 READ ONLY では NoSQL の書き込みも副作用の前に `25006` で拒否する。
+        self.reject_if_read_only(session)?;
         // 束縛クロージャで得た投影を、書き込みクロージャへ受け渡す（両者は同時に生存するため RefCell）。
         let projected: std::cell::RefCell<Option<Vec<crate::sql::parser::ProjectedColumn>>> =
             std::cell::RefCell::new(None);
@@ -22635,8 +22738,8 @@ impl EngineCore {
             crate::sql::allowlist::SqlSurfaceError,
         >,
     {
-        // RECOVER-15・Issue #2175: 読み取りレプリカでは NoSQL の書き込みも副作用の前に `25006` で拒否する。
-        self.reject_if_read_replica()?;
+        // RECOVER-15・SQL-38: 読み取りレプリカ・既定 READ ONLY では NoSQL の書き込みも副作用の前に `25006` で拒否する。
+        self.reject_if_read_only(session)?;
         // 生成列（TABLE-50・Issue #3329）: NoSQL・COPY の公開入口も SQL 表層と同じ計算点へ結線する。
         let _generated_scope = crate::sql::generated_column::GeneratedComputeScope::enter(table);
         use crate::sql::allowlist::SqlSurfaceError;
@@ -22729,6 +22832,23 @@ impl EngineCore {
         session: &crate::sql::mode::SessionState,
         sql: &str,
         pin: Option<&[(usize, crate::sql::lexer::Token)]>,
+        access_mode: crate::sql::transaction::TxnAccessMode,
+    ) -> Result<CopyPlan, crate::sql::allowlist::SqlSurfaceError> {
+        let scope = crate::storage::read_only_scope::StatementModeScope::enter(
+            access_mode == crate::sql::transaction::TxnAccessMode::ReadOnly,
+        );
+        let result = self.begin_copy_autocommit(ctx, session, sql, pin, access_mode);
+        scope.finish(result)
+    }
+
+    /// [`Self::begin_copy_unscrubbed`] の本体（文の区間 `read_only_scope` の内側で実行される）。
+    fn begin_copy_autocommit(
+        &self,
+        ctx: &PolicyContext,
+        session: &crate::sql::mode::SessionState,
+        sql: &str,
+        pin: Option<&[(usize, crate::sql::lexer::Token)]>,
+        access_mode: crate::sql::transaction::TxnAccessMode,
     ) -> Result<CopyPlan, crate::sql::allowlist::SqlSurfaceError> {
         // 素の `SELECT` と同じく、束縛から実行（採番を含む）までを関数 EXECUTE の拒否集合の区間にする。
         let _function_acl_scope = self.function_acl_scope_pinned(ctx, session)?;
@@ -22739,6 +22859,7 @@ impl EngineCore {
             session,
             None::<&mut crate::sql::transaction::SessionTransaction<'_>>,
             sql,
+            access_mode,
         )? {
             return Ok(plan);
         }
@@ -22773,6 +22894,7 @@ impl EngineCore {
             if let crate::sql::allowlist::CopyToSource::Scan(scan) = &v.inner {
                 if crate::sql::sequence_scan::scan_calls_sequence(scan, session.udfs()) {
                     let mut txn = self.new_session_transaction();
+                    txn.enter_autocommit_block_with(access_mode);
                     txn.begin_implicit(&self.storage, session)?;
                     let plan = self.begin_copy_active(ctx, session, &mut txn, sql, pin)?;
                     txn.commit_implicit(&mut session.clone())?;
@@ -22780,7 +22902,7 @@ impl EngineCore {
                 }
             }
         }
-        self.begin_copy_validated(ctx, session, stmt, None, None, None)
+        self.begin_copy_validated(ctx, session, stmt, None, None, None, access_mode)
     }
 
     /// `COPY` の未修飾テーブル参照に対する `search_path` の参照ゲート（TABLE-27・Issue #1715）。
@@ -22888,11 +23010,13 @@ impl EngineCore {
             session.row_security(),
             session.current_role_id(),
         );
-        self.begin_copy_unscrubbed(ctx, session, sql, None)
+        let access_mode = crate::sql::transaction::session_access_mode(session);
+        self.begin_copy_unscrubbed(ctx, session, sql, None, access_mode)
             .map_err(|e| self.scrub_error(ctx, e))
     }
 
     /// [`Self::begin_copy`] の検証済み文を受け取る本体（[`Self::begin_copy_in_txn`] と共有）。
+    #[allow(clippy::too_many_arguments)]
     fn begin_copy_validated(
         &self,
         ctx: &PolicyContext,
@@ -22901,12 +23025,15 @@ impl EngineCore {
         txn_start_micros: Option<i64>,
         defer_override: Option<bool>,
         schema_txn: Option<&redb::WriteTransaction>,
+        access_mode: crate::sql::transaction::TxnAccessMode,
     ) -> Result<CopyPlan, crate::sql::allowlist::SqlSurfaceError> {
         match stmt {
             crate::sql::allowlist::CopyStatement::From(v) => {
-                // RECOVER-15・Issue #2175: 読み取りレプリカの `COPY FROM` は CopyInResponse の前に拒否する
+                // RECOVER-15・SQL-38: 読み取りレプリカ・読み取り専用の `COPY FROM` は CopyInResponse の前に拒否する
                 // （権限検査の後に呼ばれるため、権限エラーが先に返る既存の順序を保つ）。
-                if self.storage.is_read_replica() {
+                if self.storage.is_read_replica()
+                    || access_mode == crate::sql::transaction::TxnAccessMode::ReadOnly
+                {
                     return Err(crate::sql::allowlist::SqlSurfaceError::ReadOnlySqlTransaction);
                 }
                 // Issue #3550: DDL を積んだ Tx（`schema_txn` が `Some`）は束縛スキーマを write txn から読む
@@ -23001,7 +23128,11 @@ impl EngineCore {
     ) -> Result<CopyPlan, crate::sql::allowlist::SqlSurfaceError> {
         use crate::sql::transaction::TransactionStatus;
         match txn.status() {
-            TransactionStatus::Idle => self.begin_copy_unscrubbed(ctx, session, sql, pin),
+            TransactionStatus::Idle => {
+                let access_mode = txn.autocommit_access_mode(session);
+                txn.mark_autocommit_queried();
+                self.begin_copy_unscrubbed(ctx, session, sql, pin, access_mode)
+            }
             TransactionStatus::Failed => Err(txn.take_failed_error()),
             TransactionStatus::InTransaction => {
                 // SQL-80・Issue #3550（受け皿は #3533）: DDL を積んだ Tx の `COPY` は、許可リストと同じ条件
@@ -23039,7 +23170,11 @@ impl EngineCore {
                     }
                 };
                 let pin = if txn.has_ddl() { None } else { pin };
-                let result = self.begin_copy_active(ctx, session, txn, sql, pin);
+                let scope = crate::storage::read_only_scope::StatementModeScope::enter(
+                    txn.statement_access_mode(session)
+                        == crate::sql::transaction::TxnAccessMode::ReadOnly,
+                );
+                let result = scope.finish(self.begin_copy_active(ctx, session, txn, sql, pin));
                 if let Err(e) = &result {
                     txn.fail_for(e);
                 }
@@ -23213,7 +23348,8 @@ impl EngineCore {
                 pin,
             )?;
         }
-        if let Some(plan) = self.begin_copy_temp(ctx, session, Some(&mut *txn), sql)? {
+        let access_mode = txn.statement_access_mode(session);
+        if let Some(plan) = self.begin_copy_temp(ctx, session, Some(&mut *txn), sql, access_mode)? {
             return Ok(CopyStep::Plan(plan));
         }
         let resolver =
@@ -23410,6 +23546,7 @@ impl EngineCore {
             txn.txn_start_micros(),
             defer_override,
             schema_txn,
+            txn.statement_access_mode(session),
         )
         .map(CopyStep::Plan)
     }
@@ -23767,8 +23904,8 @@ impl EngineCore {
             crate::sql::allowlist::SqlSurfaceError,
         >,
     {
-        // RECOVER-15・Issue #2175: 読み取りレプリカでは NoSQL の書き込みも副作用の前に `25006` で拒否する。
-        self.reject_if_read_replica()?;
+        // RECOVER-15・SQL-38: 読み取りレプリカ・既定 READ ONLY では NoSQL の書き込みも副作用の前に `25006` で拒否する。
+        self.reject_if_read_only(session)?;
         // 生成列（TABLE-50・Issue #3329）: NoSQL・COPY の公開入口も SQL 表層と同じ計算点へ結線する。
         let _generated_scope = crate::sql::generated_column::GeneratedComputeScope::enter(table);
         // Issue #3282: 発火元の主体の写しを書き込み区間へ張る（SQL 表層と同じ実行器・同じ発火計画）。
@@ -23842,8 +23979,8 @@ impl EngineCore {
         session: &crate::sql::mode::SessionState,
         bound: &crate::sql::parser::BoundDelete,
     ) -> Result<crate::sql::exec::DeleteOutcome, crate::sql::allowlist::SqlSurfaceError> {
-        // RECOVER-15・Issue #2175: 読み取りレプリカでは NoSQL の書き込みも副作用の前に `25006` で拒否する。
-        self.reject_if_read_replica()?;
+        // RECOVER-15・SQL-38: 読み取りレプリカ・既定 READ ONLY では NoSQL の書き込みも副作用の前に `25006` で拒否する。
+        self.reject_if_read_only(session)?;
         // Issue #3282: 発火元の主体の写しを書き込み区間へ張る。
         let _trigger_subject = crate::trigger::subject::TriggerSubjectScope::enter(session);
         // SQL-40・Issue #1969: 判定順は「名前解決 `42P01` → 権限 `42501`」。束縛済みの主体のときだけ
@@ -23884,8 +24021,8 @@ impl EngineCore {
             &crate::catalog::TableSchema,
         ) -> Result<(), crate::sql::allowlist::SqlSurfaceError>,
     {
-        // RECOVER-15・Issue #2175: 読み取りレプリカでは NoSQL の書き込みも副作用の前に `25006` で拒否する。
-        self.reject_if_read_replica()?;
+        // RECOVER-15・SQL-38: 読み取りレプリカ・既定 READ ONLY では NoSQL の書き込みも副作用の前に `25006` で拒否する。
+        self.reject_if_read_only(session)?;
         // Issue #3282: 発火元の主体の写しを書き込み区間へ張る。
         let _trigger_subject = crate::trigger::subject::TriggerSubjectScope::enter(session);
         let ledger_write = self
@@ -23962,8 +24099,8 @@ impl EngineCore {
             crate::sql::allowlist::SqlSurfaceError,
         >,
     {
-        // RECOVER-15・Issue #2175: 読み取りレプリカでは NoSQL の書き込みも副作用の前に `25006` で拒否する。
-        self.reject_if_read_replica()?;
+        // RECOVER-15・SQL-38: 読み取りレプリカ・既定 READ ONLY では NoSQL の書き込みも副作用の前に `25006` で拒否する。
+        self.reject_if_read_only(session)?;
         // 生成列（TABLE-50・Issue #3329）: NoSQL・COPY の公開入口も SQL 表層と同じ計算点へ結線する。
         let _generated_scope = crate::sql::generated_column::GeneratedComputeScope::enter(table);
         // Issue #3282: 発火元の主体の写しを書き込み区間へ張る。
@@ -24038,8 +24175,8 @@ impl EngineCore {
             crate::sql::allowlist::SqlSurfaceError,
         >,
     {
-        // RECOVER-15・Issue #2175: 読み取りレプリカでは NoSQL の書き込みも副作用の前に `25006` で拒否する。
-        self.reject_if_read_replica()?;
+        // RECOVER-15・SQL-38: 読み取りレプリカ・既定 READ ONLY では NoSQL の書き込みも副作用の前に `25006` で拒否する。
+        self.reject_if_read_only(session)?;
         // Issue #3282: 発火元の主体の写しを書き込み区間へ張る。
         let _trigger_subject = crate::trigger::subject::TriggerSubjectScope::enter(session);
         self.ledger_mode
@@ -24102,8 +24239,8 @@ impl EngineCore {
             crate::sql::allowlist::SqlSurfaceError,
         >,
     {
-        // RECOVER-15・Issue #2175: 読み取りレプリカでは NoSQL の書き込みも副作用の前に `25006` で拒否する。
-        self.reject_if_read_replica()?;
+        // RECOVER-15・SQL-38: 読み取りレプリカ・既定 READ ONLY では NoSQL の書き込みも副作用の前に `25006` で拒否する。
+        self.reject_if_read_only(session)?;
         // 生成列（TABLE-50・Issue #3329）: NoSQL・COPY の公開入口も SQL 表層と同じ計算点へ結線する。
         let _generated_scope = crate::sql::generated_column::GeneratedComputeScope::enter(table);
         self.ledger_mode
@@ -24158,8 +24295,8 @@ impl EngineCore {
             &crate::catalog::TableSchema,
         ) -> Result<(), crate::sql::allowlist::SqlSurfaceError>,
     {
-        // RECOVER-15・Issue #2175: 読み取りレプリカでは NoSQL の書き込みも副作用の前に `25006` で拒否する。
-        self.reject_if_read_replica()?;
+        // RECOVER-15・SQL-38: 読み取りレプリカ・既定 READ ONLY では NoSQL の書き込みも副作用の前に `25006` で拒否する。
+        self.reject_if_read_only(session)?;
         self.ledger_mode
             .resolve(bound.operation_id.as_ref())
             .map_err(|_| crate::sql::allowlist::SqlSurfaceError::MissingOperationId)?;
@@ -24212,8 +24349,8 @@ impl EngineCore {
             crate::sql::allowlist::SqlSurfaceError,
         >,
     {
-        // RECOVER-15・Issue #2175: 読み取りレプリカでは NoSQL の書き込みも副作用の前に `25006` で拒否する。
-        self.reject_if_read_replica()?;
+        // RECOVER-15・SQL-38: 読み取りレプリカ・既定 READ ONLY では NoSQL の書き込みも副作用の前に `25006` で拒否する。
+        self.reject_if_read_only(session)?;
         // 生成列（TABLE-50・Issue #3329）: NoSQL・COPY の公開入口も SQL 表層と同じ計算点へ結線する。
         let _generated_scope = crate::sql::generated_column::GeneratedComputeScope::enter(table);
         self.ledger_mode
@@ -24276,8 +24413,8 @@ impl EngineCore {
             crate::sql::allowlist::SqlSurfaceError,
         >,
     {
-        // RECOVER-15・Issue #2175: 読み取りレプリカでは NoSQL の書き込みも副作用の前に `25006` で拒否する。
-        self.reject_if_read_replica()?;
+        // RECOVER-15・SQL-38: 読み取りレプリカ・既定 READ ONLY では NoSQL の書き込みも副作用の前に `25006` で拒否する。
+        self.reject_if_read_only(session)?;
         self.ledger_mode
             .resolve(operation_id)
             .map_err(|_| crate::sql::allowlist::SqlSurfaceError::MissingOperationId)?;
@@ -24361,8 +24498,8 @@ impl EngineCore {
             crate::sql::allowlist::SqlSurfaceError,
         >,
     {
-        // RECOVER-15・Issue #2175: 読み取りレプリカでは NoSQL の書き込みも副作用の前に `25006` で拒否する。
-        self.reject_if_read_replica()?;
+        // RECOVER-15・SQL-38: 読み取りレプリカ・既定 READ ONLY では NoSQL の書き込みも副作用の前に `25006` で拒否する。
+        self.reject_if_read_only(session)?;
         // 生成列（TABLE-50・Issue #3329）: NoSQL・COPY の公開入口も SQL 表層と同じ計算点へ結線する。
         let _generated_scope = crate::sql::generated_column::GeneratedComputeScope::enter(table);
         // 分割実行は構成に関わらず operation_id 必須（Issue #1704・RECOVER-1）。
@@ -24423,8 +24560,8 @@ impl EngineCore {
             crate::sql::allowlist::SqlSurfaceError,
         >,
     {
-        // RECOVER-15・Issue #2175: 読み取りレプリカでは NoSQL の書き込みも副作用の前に `25006` で拒否する。
-        self.reject_if_read_replica()?;
+        // RECOVER-15・SQL-38: 読み取りレプリカ・既定 READ ONLY では NoSQL の書き込みも副作用の前に `25006` で拒否する。
+        self.reject_if_read_only(session)?;
         // 分割実行は構成に関わらず operation_id 必須（Issue #1704・RECOVER-1）。
         crate::recovery::required_op_id::require_partitioned(operation_id)
             .map_err(|_| crate::sql::allowlist::SqlSurfaceError::MissingOperationId)?;
