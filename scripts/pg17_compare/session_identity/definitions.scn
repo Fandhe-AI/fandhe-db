@@ -1,0 +1,26 @@
+# Issue #4609: 定義の文脈（本実装は 0A000 で拒否する）。
+# 接続ユーザー名を両側で alice にそろえる（PG 側の接続は postgres）。
+@pg
+Q CREATE ROLE alice SUPERUSER
+@pg
+Q SET SESSION AUTHORIZATION alice
+Q CREATE TABLE c (id bigint PRIMARY KEY, "user" text)
+Q CREATE VIEW v1 AS SELECT id, user::text AS u FROM c
+Q CREATE VIEW v2 AS SELECT id FROM c WHERE "user" = user
+Q CREATE MATERIALIZED VIEW m1 AS SELECT user::text AS u FROM c
+Q CREATE TABLE k1 (id bigint, t text CHECK (t <> user))
+Q CREATE TABLE k2 (id bigint, t text DEFAULT user)
+Q CREATE TABLE k3 (id bigint, t text GENERATED ALWAYS AS (upper(user::text)) STORED)
+Q CREATE INDEX i1 ON c (user)
+Q CREATE INDEX i2 ON c (lower(user::text))
+Q CREATE INDEX i3 ON c (id) WHERE user = 'a'
+Q CREATE POLICY p1 ON c USING ("user" = user)
+Q CREATE FUNCTION f1() RETURNS text LANGUAGE sql AS 'SELECT user::text'
+Q CREATE FUNCTION f2() RETURNS text LANGUAGE plpgsql AS 'BEGIN RETURN user; END'
+# 引用付きは列
+Q CREATE VIEW q1 AS SELECT id, "user" FROM c WHERE "user" = 'a'
+Q CREATE INDEX q2 ON c (lower("user"))
+Q ALTER TABLE c ADD CHECK ("user" <> 'x')
+Q INSERT INTO c (id, "user") VALUES (1, 'a'), (2, 'b')
+Q SELECT "user" FROM q1
+Q INSERT INTO c (id, "user") VALUES (3, 'x')

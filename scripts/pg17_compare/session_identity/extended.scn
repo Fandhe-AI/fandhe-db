@@ -1,0 +1,27 @@
+# Issue #4609: 拡張クエリの列名・型 OID・$n との併用。
+# 接続ユーザー名を両側で alice にそろえる（PG 側の接続は postgres）。
+@pg
+Q CREATE ROLE alice SUPERUSER
+@pg
+Q SET SESSION AUTHORIZATION alice
+Q CREATE TABLE d (k bigint PRIMARY KEY, x text)
+Q INSERT INTO d (k, x) VALUES (1, 'alice'), (2, 'other')
+P s1 SELECT current_user::text, k FROM d WHERE x = user AND k = $1
+D S s1
+B p1 s1 1
+D P p1
+E p1
+S
+P s2 SELECT k FROM d WHERE x = user OR x = $1 ORDER BY k
+D S s2
+B p2 s2 other
+E p2
+S
+# 型は name と text で異なる
+P s3 SELECT user FROM d
+D S s3
+S
+# 値と直接比べる $n
+P s4 SELECT k FROM d WHERE current_user = $1
+D S s4
+S

@@ -1,0 +1,36 @@
+# Issue #4609: 本実装が式を読まない位置（拒否する）と、PG17 が予約語として拒否する名前の位置。
+# 接続ユーザー名を両側で alice にそろえる（PG 側の接続は postgres）。
+@pg
+Q CREATE ROLE alice SUPERUSER
+@pg
+Q SET SESSION AUTHORIZATION alice
+Q CREATE TABLE c (id bigint PRIMARY KEY, "user" text)
+Q INSERT INTO c (id, "user") VALUES (1, 'b'), (2, 'a')
+Q CREATE TABLE d (k bigint PRIMARY KEY, x text)
+Q INSERT INTO d (k, x) VALUES (1, 'alice'), (2, 'other')
+# === 値の位置
+Q SELECT DISTINCT user::text FROM c
+Q SELECT row_number() OVER (ORDER BY user), id FROM c ORDER BY id
+Q SELECT a.id, user::text FROM c a JOIN d ON a.id = d.k ORDER BY a.id
+Q SELECT a.id FROM c a JOIN d ON a.id = d.k WHERE d.x = user
+Q SELECT k FROM d WHERE x IN (user, 'q')
+Q SELECT k FROM d WHERE x BETWEEN user AND user
+Q SELECT q.u FROM (SELECT user::text AS u FROM c) q
+Q INSERT INTO c (id, "user") VALUES (9, user)
+Q DELETE FROM c WHERE id = 9
+Q SELECT current_user()
+Q SELECT current_user() FROM c
+Q BEGIN
+Q DECLARE cur CURSOR FOR SELECT user::text FROM c
+Q ROLLBACK
+# === 名前の位置（PG17 は予約語として構文エラー）
+Q SELECT id FROM c user
+Q SELECT id AS user FROM c ORDER BY id
+Q SELECT id user FROM c ORDER BY id
+Q WITH user AS (SELECT id FROM c) SELECT id FROM user
+Q CREATE TABLE user (id bigint)
+Q CREATE TABLE t1 (user text)
+Q INSERT INTO c (id, user) VALUES (8, 'z')
+Q UPDATE c SET user = 'z' WHERE id = 1
+Q ALTER TABLE c RENAME COLUMN user TO u2
+Q SELECT * FROM user

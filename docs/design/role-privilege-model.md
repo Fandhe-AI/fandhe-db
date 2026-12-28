@@ -1034,18 +1034,43 @@ GRANT a, dep TO op WITH ADMIN TRUE; GRANT cr2, plain TO op WITH SET TRUE;
 
 ### 決定
 
-- 値は `current_schema()` と同じ文ごとのスコープ（`core::schema_fn_scope`）で解決する。ロール名は自テナントのロールを ID で引く。束縛中のロールが削除済みなら `42501`（ユーザー名へ代替しない）、名前を持たないセッションは `0A000`。`current_catalog` はセッションの `current_database()` と同じ値。
-- 裸の語は列参照にならない。列名を直接読む位置（`GROUP BY`・`DISTINCT`・ウィンドウのキー・JOIN・`UPDATE ... FROM` などの列の位置）は `0A000` で拒否し、同名の列の値を返さない。引用付きの `"user"` は列・名前のまま。
-- 定義の文脈（ビュー・マテリアライズドビュー・`CHECK`・`DEFAULT`・生成列・索引・ポリシー・式本体の関数・トリガの `WHEN`）は拒否する。保存済みの式・述語にある裸の語は、以前に保存した列・引数の参照として読む。
-- SQL・PL/pgSQL の関数本体とトリガ本体は、呼び出し側のセッションの値を返す。
-- 内容ハッシュは、引用付きの語を従来と同じ値、裸の語を別のタグにする（RECOVER-10 ポインタ）。
+- 値は `current_schema()` と同じ文ごとのスコープ（`core::schema_fn_scope`）で、実行の時点に 1 回解決する。ロール表は、これらの語を束縛する文だけが読む。ロール名は自テナントのロールを ID で引く。束縛中のロールが削除済みなら `42501`（ユーザー名へ代替しない）、名前を持たないセッションは `0A000`。`current_catalog` はセッションの `current_database()` と同じ値。
+- 印は引用付きの語ではなく、値として読む裸の語に付ける（字句の種別 `Token::SessionValue`）。引用付きの `"user"` 等は従来と同じ `Token::Ident` のままで、名前を読む処理は変わらない。
+- 名前か値かは `sql/session_word.rs` が字句解析の出口で 1 回だけ決める。名前とみなすのは値が来られない位置（relation・別名・CTE 名・列リスト・`SET` の左辺・ウィンドウ名・定義や削除の対象の名前・関数呼び出しの名前など）だけで、迷う位置は値にする。値を読まない構文は拒否になり、同名の列の値を返さない。
+- 保存済みの本文（ビュー・マテリアライズドビュー・`CHECK`・生成列・索引・ポリシー・関数・トリガ）を読み直す字句解析は裸の語を `Token::Ident` のまま返す。以前の版で列・引数・変数の参照として保存した定義は、同じ列・引数・変数を読む。
+- 新しい定義に値として入る形は `0A000` で拒否する。対象はビュー・マテリアライズドビュー・`CHECK`・`DEFAULT`・生成列・索引・ポリシー・関数とトリガの本体・`DO`・`EXECUTE` の文字列・`CREATE SCHEMA` の要素。保存すると名前として読み直され、別の意味になるため。`CREATE TABLE AS` の問い合わせは実行時の値を書く。
+- DDL の書き出しは、保存済みの本文に引用なしで残る語へ引用符を付ける（復元時に値と読まれないように）。関数の本体は原文のまま書き出す。
+- 内容ハッシュは、引用付きの語と名前の位置の語が従来とバイト単位で同じで、値の語だけ別のタグにする（RECOVER-10 ポインタ）。
+
+### 引用の印の仕組みを共有しなかった理由
+
+`"current_date"` 等は、引用付きの語に印（`Token::QuotedNull`）を付ける仕組みで区別している。5 語にも同じ仕組みを使うと、`Token::Ident` だけを見る既存の処理が引用付きの名前を読み落とす。集合演算の枝が `"user"` を値と読む、`MERGE` の対象名しだいで元の表が別の SCHEMA に解決される、PL/pgSQL の変数と列の曖昧さを検出しない、といった誤読がエラーにならずに起きた。`user` は列名・表名として普通に使われるため影響が大きい。印を裸の語の側に置くと、印を知らない処理は拒否に倒れる。
+
+### 受理する位置
+
+- 読み取りの `SELECT`: 選択リスト・`WHERE`・`GROUP BY`・`HAVING`・`ORDER BY`・`DISTINCT ON`・集計とウィンドウ関数の引数・式の内側・集合演算の枝・`IN`／`EXISTS`／スカラのサブクエリ・FROM なしの `SELECT`・`COPY (SELECT ...)`。
+- 書き込み: `UPDATE ... SET` の右辺と `WHERE`（`UPDATE ... FROM` は右辺だけ）・`INSERT ... SELECT`・`ON CONFLICT DO UPDATE SET` の右辺・`MERGE` の `SET` の右辺と `INSERT` の値・`DELETE` の `WHERE`・`RETURNING`・`CREATE TABLE AS`。
 
 ### PostgreSQL 17 との差（対象外を含む）
 
-受け皿は #4609。
+`scripts/pg17_compare/session_identity/`（`postgres:17.11`）で照合した。`values.scn`・`write.scn` は差が無い。既定の列名（語そのもの。`CASE` は `ELSE` の式から決まる）も一致する。残る差の受け皿は #4609。
 
-- 型は `name` ではなく `text`。
-- `INSERT ... VALUES` の要素と `DEFAULT` は `42601`。`current_user()` の形は `42601`。
-- `DECLARE` はこれらの語を含むと `0A000`。`PARTITIONED` の DML も受理しない。
-- 上記の列の位置の拒否（PostgreSQL は受理する）。裸の語は列権限の要求の計算では同名の列に数える（要求が増える側）。
-- PG17 との照合シナリオは追加していない。
+| 形 | PostgreSQL 17 | 本実装 |
+| -- | -- | -- |
+| 値の型 | `name`（`current_catalog` も） | `text` |
+| `SELECT DISTINCT`・ウィンドウのキー・JOIN の選択リストと条件・`IN (user, ...)`・`BETWEEN` の境界 | 受理 | `0A000` |
+| 派生表・CTE・`LATERAL` の本文の選択リストなど、式を受理しない本文 | 受理 | `42601` |
+| `INSERT ... VALUES` の要素 | 受理 | `0A000`（`upper(user)` のような式は `42601`） |
+| `UPDATE ... FROM`・`DELETE ... USING`・`MERGE` の条件 | 受理 | `0A000` |
+| `current_user = $1`・`current_user IS DISTINCT FROM $1` | 受理 | `42601`（`current_schema() = $1` も同じ） |
+| `DECLARE` の問い合わせ・`PARTITIONED` の DML | `DECLARE` は受理 | `0A000` |
+| ビュー・`CHECK`・`DEFAULT`・ポリシー・関数本体などの定義 | 受理 | `0A000` |
+| 生成列・索引の式 | `42P17` | `0A000` |
+| 索引キー `(user)` | `42P17` | `0A000`（列は `("user")`） |
+| `current_user()` | `42601` | `42883` |
+| `FROM c user`・`WITH user AS`・`CREATE TABLE user`・`CREATE TABLE t (user text)`・`INSERT INTO c (id, user)`・`SET user = ...`・`RENAME COLUMN user` など名前の位置 | `42601` | 従来どおり名前として受理 |
+| `SELECT id user` | 別名 | `42601`（`AS` なしの列別名は未対応） |
+| `SELECT * FROM user` | 値の 1 行を返す | 従来どおり表 `user` を読む |
+
+- 更新前の版で、裸の語を列の参照として含む書き込みを `OPERATION_ID` つきで実行し、更新後に同じ文を再送すると、意味の変わった別の文として `22023` になる。
+- 以前の版で値の位置に裸の語を列・変数の名前として書いた関数は、書き出した DDL を復元すると `0A000` になる。以前の版で書き出した DDL に裸の語が残る場合も同じ。本文の語に引用符を付けて復元する。

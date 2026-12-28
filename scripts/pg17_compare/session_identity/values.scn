@@ -1,0 +1,53 @@
+# Issue #4609（SQL-37 のポインタ）: 裸の current_user 等の値と列名。型は text と name で異なるため text へ変換する。
+# 接続ユーザー名を両側で alice にそろえる（PG 側の接続は postgres）。
+@pg
+Q CREATE ROLE alice SUPERUSER
+@pg
+Q SET SESSION AUTHORIZATION alice
+Q CREATE TABLE c (id bigint PRIMARY KEY, "user" text)
+Q INSERT INTO c (id, "user") VALUES (1, 'b'), (2, 'a')
+Q CREATE TABLE d (k bigint PRIMARY KEY, x text)
+Q INSERT INTO d (k, x) VALUES (1, 'alice'), (2, 'other')
+# === 値と既定の列名
+Q SELECT user::text, current_user::text, session_user::text, current_role::text FROM c WHERE id = 1
+Q SELECT CASE WHEN id = 1 THEN 'a' ELSE user::text END FROM c ORDER BY c.id
+Q SELECT CASE WHEN id = 1 THEN 'a' ELSE current_user::text END FROM c ORDER BY c.id
+Q SELECT CASE WHEN id = 1 THEN 'a' ELSE session_user::text END FROM c ORDER BY c.id
+Q SELECT CASE WHEN id = 1 THEN 'a' ELSE current_role::text END FROM c ORDER BY c.id
+Q SELECT CASE WHEN id < 3 THEN 'a' ELSE current_catalog::text END FROM c ORDER BY c.id
+Q SELECT CASE WHEN id = 1 THEN 'a' ELSE upper(user::text) END FROM c ORDER BY c.id
+Q SELECT upper(user::text), user || 'y' FROM c WHERE id = 1
+Q SELECT coalesce(NULL, user::text) FROM c WHERE id = 1
+Q SELECT substring(user::text FROM 1 FOR 2) FROM c WHERE id = 1
+# === 条件・並び・集約
+Q SELECT k FROM d WHERE x = current_user
+Q SELECT k FROM d WHERE current_user = x
+Q SELECT k FROM d WHERE x <> user
+Q SELECT k FROM d WHERE x IS DISTINCT FROM user
+Q SELECT k FROM d WHERE x IS NOT DISTINCT FROM user
+Q SELECT k FROM d WHERE NOT (x = user)
+Q SELECT id FROM c WHERE user LIKE 'ali%' ORDER BY id
+Q SELECT id FROM c WHERE user IS NULL
+Q SELECT id FROM c WHERE user = 'alice' AND "user" = 'a'
+Q SELECT id FROM c WHERE "user" = user
+Q SELECT id FROM c ORDER BY user, id
+Q SELECT id FROM c ORDER BY user DESC, id DESC
+Q SELECT count(DISTINCT user), max(user::text) FROM c
+Q SELECT count(*) FROM c GROUP BY user
+Q SELECT count(*) FROM c GROUP BY ROLLUP (user)
+Q SELECT DISTINCT ON (user) id FROM c ORDER BY user, id
+Q SELECT max(user::text) FROM c UNION ALL SELECT max(user::text) FROM d
+Q SELECT x FROM d EXCEPT SELECT user::text FROM d
+Q SELECT id FROM c WHERE EXISTS (SELECT 1 FROM d WHERE x = current_user) ORDER BY id
+Q SELECT (SELECT max(user::text) FROM d) FROM c
+# === 引用付きは列・表の名前
+Q SELECT "user" FROM c ORDER BY "user"
+Q SELECT max("user") FROM c UNION ALL SELECT max("user") FROM c
+Q SELECT id, row_number() OVER "user" FROM c WINDOW "user" AS (ORDER BY id) LIMIT 5
+Q SELECT c.user FROM c ORDER BY id
+Q CREATE TABLE "user" (id bigint PRIMARY KEY, "user" text)
+Q INSERT INTO "user" (id, "user") VALUES (1, 'q')
+Q SELECT "user" FROM "user"
+Q SELECT id FROM public.user
+Q UPDATE "user" AS u SET "user" = 'r' WHERE u.id = 1
+Q SELECT "user" FROM "user"
