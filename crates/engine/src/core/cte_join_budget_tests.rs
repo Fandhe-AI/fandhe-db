@@ -209,6 +209,18 @@ fn series_slot_is_bounded_before_rows_are_built() {
     assert_eq!(run(&core, narrow).expect_err("rows").wire_code(), "54000");
 }
 
+/// 拒否は行を作る前の上界の検査で起きる。作った後の結果の計上だけなら収まる上限でも拒否する。
+#[test]
+fn series_slot_rejects_on_the_bound_not_only_on_the_built_result() {
+    let (mut core, _g) = open();
+    let sql = "SELECT d.id FROM docs d JOIN (SELECT s.r FROM generate_series(1, 1000) \
+         AS s(r)) AS x ON d.id = x.r LIMIT 5";
+    core.cte_join_budget_cap_for_test = Some(256 * 1024);
+    assert_eq!(run(&core, sql).expect_err("bound").wire_code(), "54000");
+    core.cte_join_budget_cap_for_test = Some(4 * 1024 * 1024);
+    run(&core, sql).expect("fits");
+}
+
 /// 引数の定数配列は、引数を評価する前に残量と照らす。
 #[test]
 fn series_slot_checks_argument_arrays_before_evaluating_them() {

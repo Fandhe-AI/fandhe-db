@@ -18999,13 +18999,14 @@ impl EngineCore {
         let shape = crate::sql::series_join::SeriesJoinShape::of(body)?;
         Self::check_buffered_outer_limit(view, &limits)?;
         check_buffered_view_collations(read_txn, view)?;
+        // 引数の束縛（`plan`）と評価が定数配列の写しを作るので、その分は先に照らす。
+        let series_width = 1 + usize::from(scan.ordinality);
+        shape.check(0, series_width, budget.remaining())?;
         let plan = crate::sql::function_scan::plan(session.udfs(), scan)?;
         let ScanSource::Series { wide } = plan.source else {
             return Err(internal());
         };
         let width = crate::sql::function_scan::column_metas(&plan)?.len();
-        // 引数の評価が定数配列を作るので、その分は評価の前に照らす。
-        shape.check(0, width, budget.remaining())?;
         let count =
             crate::sql::function_scan::series_len(session.udfs(), scan, limits.max_result_rows())?;
         shape.check(count, width, budget.remaining())?;
