@@ -704,6 +704,7 @@ fn integer_world(label: &str) -> (EngineCore, crate::temp_db::CleanupGuard) {
 }
 
 /// SELECT の JOIN の WHERE は、実表の整数列の等値を最上位の `AND` で受理する。
+// intentional: docs/design/system-catalog-tenant-boundary.md
 #[test]
 fn integer_equality_in_a_join_where_matches_pg() {
     let (core, _g) = integer_world("sql4532-inteq");
@@ -777,6 +778,7 @@ fn bound(core: &EngineCore, sql: &str, values: &[Option<&str>]) -> String {
 }
 
 /// 派生表と実表を JOIN する文の外側の WHERE の `<列> = $n` は、同じ値のリテラルの文と同じ結果になる。
+// intentional: docs/design/wire-extended-query-param-binding.md
 #[test]
 fn parameters_in_the_outer_where_match_the_literal_form() {
     let (core, _g) = integer_world("sql4532-params");
