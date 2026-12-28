@@ -256,6 +256,7 @@ const CASES: &[Case] = &[
 ];
 
 /// 検査できない DDL の後は、別名なしの `CASE` のビューも固定文言で拒否する（重複検査を省いて通さない）。
+// tracked: #3533
 #[test]
 fn case_named_view_is_rejected_after_unwired_ddl() {
     let (_c, _g, obs) = target(
