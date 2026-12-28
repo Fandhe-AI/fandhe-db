@@ -69,3 +69,14 @@ Q SELECT g.gid FROM g JOIN (SELECT id, unnest(arr) AS v FROM s ORDER BY v) t ON 
 Q SELECT g.gid FROM g JOIN (SELECT id, unnest(arr) AS v FROM s LIMIT 2) t ON g.id = t.id ORDER BY g.gid
 Q SELECT g.gid FROM g JOIN (SELECT s.id, row_number() OVER (ORDER BY g.gid) AS n FROM s JOIN g ON s.id = g.id) t ON g.id = t.id ORDER BY g.gid
 Q SELECT c.id, c.attnum FROM (SELECT s.id, s.name AS label, row_number() OVER (PARTITION BY s.id ORDER BY g.gid) AS attnum, s.id + 0 AS e FROM s JOIN g ON s.id = g.id) c ORDER BY id
+Q SELECT * FROM (SELECT unnest(arr) FROM (SELECT arr FROM s) a) b
+Q SELECT * FROM (SELECT a.id, row_number() OVER (ORDER BY g.gid) AS n FROM (SELECT id FROM s) a JOIN g ON a.id = g.id) b ORDER BY id, n
+Q SELECT g.gid, t.v FROM g, LATERAL (SELECT unnest(arr) AS v FROM s WHERE s.id = g.id) t ORDER BY g.gid, t.v
+Q SELECT g.gid, t.n FROM g, LATERAL (SELECT s.id, row_number() OVER (ORDER BY g2.gid) AS n FROM s JOIN g g2 ON s.id = g2.id) t ORDER BY g.gid, t.n
+Q SELECT id FROM (SELECT id, unnest(arr) AS v FROM s) t UNION SELECT id FROM g ORDER BY id
+Q SELECT id FROM g UNION SELECT id FROM (SELECT s.id, row_number() OVER (ORDER BY g.gid) AS n FROM s JOIN g ON s.id = g.id) t ORDER BY id
+Q SELECT gid FROM g WHERE EXISTS (SELECT id FROM (SELECT id, unnest(arr) AS v FROM s) t) ORDER BY gid
+Q SELECT gid FROM g WHERE EXISTS (SELECT id FROM (SELECT s.id, row_number() OVER (ORDER BY g.gid) AS n FROM s JOIN g ON s.id = g.id) t) ORDER BY gid
+Q SELECT k.a FROM (SELECT unnest(arr) AS v, tags FROM s) t, unnest(t.tags) AS k(a) ORDER BY 1
+Q SELECT k.a FROM (SELECT s.tags, row_number() OVER (ORDER BY g.gid) AS n FROM s JOIN g ON s.id = g.id) t, unnest(t.tags) AS k(a) ORDER BY 1
+Q SELECT * FROM (SELECT * FROM (SELECT s.id, row_number() OVER (ORDER BY g.gid) AS n FROM s JOIN g ON s.id = g.id) t) b ORDER BY id, n

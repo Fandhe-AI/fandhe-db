@@ -431,5 +431,5 @@ CTE 本文の集計・`GROUP BY`・`SELECT DISTINCT`・ウィンドウ関数を�
 ## Issue #4533 追記: 集合返却関数・JOIN の窓を本文に持つ派生表（SQL-62・SQL-64 ポインタ）
 
 - 本文は最上位の文と同じ組み立ての文（`CteBody::Expanded`）にし、必ず具体化する。利用者の CTE には現れない。
-- この組み立ては `FROM` の名前をカタログから直接引くため、CTE・派生表と同じ名前の relation は `0A000`。
+- この組み立ては `FROM` の名前をカタログから直接引くため、CTE と同じ名前の relation は `0A000`。
 - JOIN の入力にできる形と予算の計上は `system-catalog-tenant-boundary.md`「P10 の実装（#4533）」。
