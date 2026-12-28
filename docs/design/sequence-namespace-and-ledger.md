@@ -820,6 +820,7 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 
 値に依らない拒否（権限・列数と型・上表の形・`READ ONLY`・行数の上限・RLS 有効な挿入先への `row_security = off`）は最初の採番より前に返し、値を消費しない。
 所有 SEQUENCE の無い移行済み表で `id` を省略した文の `23502` も同じ段で返す（内側が 0 行でも同じ）。
+`DEFAULT` の無い `NOT NULL` 列を省略した文と、その列を `DO UPDATE` の `EXCLUDED` で `NOT NULL` 列へ代入する文も同じ。
 行数の上限は、採番後の行数ではなく走査が返しうる行数の上界で判定する。
 
 実測（PostgreSQL 17.11。2026-12-28。使い捨てコンテナ・`--network none`）。`t(a)` は 3,1,2 の順、`s` は 1 から。
@@ -845,6 +846,7 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 
 - 書き込みの途中の失敗（制約違反など）では、本実装は全行を採番した後なので、消費数が PG より多くなる。
 - 代入できない値（`smallint` の範囲外など）のエラーは採番の後に返る。
+- 省略列で決まる `23502` は 0 消費で返し、内側が 0 行でも失敗する。PG は 1 行目まで消費して失敗し、0 行なら成功する（`EXCLUDED` の代入は衝突が無ければ成功する。`tracked: #4587`）。
 - `LIMIT 0` は本実装では `22000`（本 Issue の前から）。値は消費しない。
 
 ## Issue #4599 実装記録（`setval` の式の大きい整数。SQL-80・TABLE-24 のポインタ）

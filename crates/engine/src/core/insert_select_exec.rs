@@ -167,6 +167,50 @@ fn select_calls_sequence(session: &SessionState, query: &Statement) -> bool {
     }
 }
 
+/// 省略列だけで決まる `23502`（`DEFAULT` の無い `NOT NULL` 列と、それを読む `EXCLUDED` の代入）を、書き込み段と
+/// 同じ補完関数で採番の前に返す。内側が 0 行でも同じ扱い。
+fn check_omitted_not_null(
+    table_name: &str,
+    prepared: &PreparedInsertSelect,
+    operation_id: Option<&OperationId>,
+    clock: crate::sql::time_fn::StatementClock,
+) -> Result<(), SqlSurfaceError> {
+    use crate::sql::insert_select::TargetColumn;
+    use crate::sql::parser::{BoundConflictAction, BoundUpsertValue};
+    let columns = &prepared.schema.columns;
+    let provided: Vec<bool> = (0..columns.len())
+        .map(|idx| prepared.targets.contains(&TargetColumn::Column(idx)))
+        .collect();
+    let omitted = crate::sql::insert_select::finish_bound_insert(
+        table_name,
+        &prepared.schema,
+        0,
+        vec![crate::row_codec::Value::Null; columns.len()],
+        &provided,
+        false,
+        operation_id,
+        clock,
+    )?;
+    let Some((_, BoundConflictAction::DoUpdate { assignments, .. })) = &prepared.upsert_plan else {
+        return Ok(());
+    };
+    for (target, value) in assignments {
+        let BoundUpsertValue::Excluded(source) = value else {
+            continue;
+        };
+        let always_null = provided.get(*source) == Some(&false)
+            && columns.get(*source).is_some_and(|c| c.generated.is_none())
+            && matches!(
+                omitted.values.get(*source),
+                Some(crate::row_codec::Value::Null)
+            );
+        if let Some(column) = columns.get(*target).filter(|c| always_null && !c.nullable) {
+            return Err(SqlSurfaceError::not_null_violation(column.name.clone()));
+        }
+    }
+    Ok(())
+}
+
 impl EngineCore {
     /// 内側に採番を持つ `INSERT ... SELECT`（[`insert_select_calls_sequence`] が真）を、開いている Tx の上で
     /// 実行する。
@@ -174,7 +218,7 @@ impl EngineCore {
     /// - テナント境界: 内側は `ctx` の RLS で読み、トリガは自テナントの定義だけを見る。
     /// - エラー: 書き込み段が同じ SEQUENCE を使う形・`BEFORE` トリガのある表・省略列が SEQUENCE の
     ///   `DEFAULT`／IDENTITY の形・`RETURNING` の式項目（[`Self::check_numbering_insert_target`]）は `0A000`、
-    ///   `id` を採番できない表は `23502`、行数の上限は `54000`（どれも採番の前）。
+    ///   省略列で決まる `NOT NULL` 違反と `id` を採番できない表は `23502`、行数の上限は `54000`（どれも採番の前）。
     pub(super) fn execute_numbering_insert_select<'e>(
         &'e self,
         ctx: &PolicyContext,
@@ -231,6 +275,12 @@ impl EngineCore {
                 stmt.operation_id.as_ref(),
                 clocks.clock,
                 &plan,
+            )?;
+            check_omitted_not_null(
+                &stmt.table_name,
+                &prepared,
+                stmt.operation_id.as_ref(),
+                clocks.clock,
             )?;
             (prepared, forbidden, bound.columns.len())
         };

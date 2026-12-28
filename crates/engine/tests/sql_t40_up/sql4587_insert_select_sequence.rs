@@ -938,6 +938,42 @@ fn computed_returning_is_rejected_before_consuming() {
     }
 }
 
+/// 省略した `NOT NULL` 列（`DEFAULT` なし）と、それを参照する `EXCLUDED` の代入は、内側が 0 行でも採番の
+/// 前に `23502`（PostgreSQL は 1 行目で失敗し、0 行や衝突なしなら成功する）。
+// tracked: #4587
+#[test]
+fn omitted_not_null_columns_are_rejected_before_consuming() {
+    let (core, _g, mut s) = setup("sql4587i_not_null");
+    ok(
+        &core,
+        &mut s,
+        "CREATE TABLE d (n BIGINT, b INTEGER NOT NULL)",
+    );
+    ok(
+        &core,
+        &mut s,
+        "CREATE TABLE dv (n BIGINT, b VECTOR(2) NOT NULL)",
+    );
+    ok(
+        &core,
+        &mut s,
+        "CREATE TABLE nn (n BIGINT NOT NULL, a INTEGER UNIQUE, c BIGINT)",
+    );
+    for select in WRITE_STAGE_SHAPES {
+        for sql in [
+            "INSERT INTO d (n) SELECT nextval('sq')".to_string(),
+            "INSERT INTO d (n) SELECT nextval('sq') FROM t".to_string(),
+            "INSERT INTO d (n) SELECT nextval('sq') WHERE false".to_string(),
+            "INSERT INTO dv (n) SELECT nextval('sq')".to_string(),
+            format!("INSERT INTO nn (n, a) {select} ON CONFLICT (a) DO UPDATE SET n = excluded.c"),
+        ] {
+            let result = auto(&core, &mut s, &sql);
+            assert_eq!(next_and_reset(&core, &mut s), 1, "{sql}");
+            assert_eq!(code(result), "23502", "{sql}");
+        }
+    }
+}
+
 /// 次の値を読み、`sq` を 1 から払い直せる状態へ戻す。
 fn next_and_reset(core: &EngineCore, s: &mut SessionState) -> i64 {
     let value = next(core, s, "sq");
@@ -981,6 +1017,10 @@ fn computed_returning_with_stage_numbered_id_is_rejected_before_consuming() {
         &mut s,
         "INSERT INTO items (id, n, a) SELECT nextval('sq') + 100, 0, a FROM t RETURNING n",
     );
+    // 式項目は `id` を明示しても採番の前に拒否する（PostgreSQL は受理する）。
+    let sql =
+        "INSERT INTO items (id, n, a) SELECT nextval('sq') + 200, 0, a FROM t RETURNING n + 1";
+    assert_eq!(code(auto(&core, &mut s, sql)), "0A000");
 }
 
 /// 残る拒否。どれも値を消費しない。
