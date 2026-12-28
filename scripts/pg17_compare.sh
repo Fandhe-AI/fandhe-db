@@ -65,7 +65,7 @@ cleanup() {
         kill "${server_pid}" 2>/dev/null || true
         wait "${server_pid}" 2>/dev/null || true
     fi
-    docker rm -f "${CONTAINER}" >/dev/null 2>&1 || true
+    docker rm -fv "${CONTAINER}" >/dev/null 2>&1 || true
     rm -rf "${WORKDIR}"
 }
 trap cleanup EXIT

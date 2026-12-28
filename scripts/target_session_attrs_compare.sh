@@ -55,7 +55,7 @@ cleanup() {
         wait "${p}" 2>/dev/null || true
     done
     for c in "${containers[@]}"; do
-        docker rm -f "${c}" >/dev/null 2>&1 || true
+        docker rm -fv "${c}" >/dev/null 2>&1 || true
     done
     rm -rf "${WORKDIR}"
 }
