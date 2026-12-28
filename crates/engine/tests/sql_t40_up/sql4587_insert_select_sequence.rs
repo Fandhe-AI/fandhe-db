@@ -1034,14 +1034,19 @@ fn next_and_reset(core: &EngineCore, s: &mut SessionState) -> i64 {
 #[test]
 fn rejected_upsert_conditions_consume_nothing() {
     let (core, _g, mut s) = setup_write_stage("sql4587i_upsert_where");
-    for condition in ["visible()", "nope(k.n) > 0", "k.nope = 1", "k.n = 'x'"] {
+    for (condition, sqlstate) in [
+        ("visible()", "42601"),
+        ("nope(k.n) > 0", "42601"),
+        ("k.nope = 1", "42703"),
+        ("k.n = 'x'", "22P02"),
+    ] {
         for select in WRITE_STAGE_SHAPES {
             let sql = format!(
                 "INSERT INTO k (n, a) {select} ON CONFLICT (a) DO UPDATE SET n = excluded.n WHERE {condition}"
             );
             let result = auto(&core, &mut s, &sql);
             assert_eq!(next_and_reset(&core, &mut s), 1, "{sql}");
-            assert!(result.is_err(), "{sql}");
+            assert_eq!(code(result), sqlstate, "{sql}");
         }
     }
 }
