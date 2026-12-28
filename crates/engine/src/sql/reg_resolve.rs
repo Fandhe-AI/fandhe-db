@@ -848,6 +848,25 @@ pub(crate) fn format_reg(kind: RegKind, oid: u32) -> Result<String, SqlSurfaceEr
 mod tests {
     use super::*;
 
+    /// 共有予算下で先に照らす余裕が、最長の `reg*` 名（引用で二重になる文字だけの 63 バイトの
+    /// スキーマと型の配列）を超える。
+    #[test]
+    fn longest_reg_name_fits_the_small_string_room() {
+        let name = "\"".repeat(63);
+        let snap = RegSnapshot {
+            enums: vec![EnumEntry {
+                schema: name.clone(),
+                name,
+                oid: Some(16500),
+                array_oid: Some(16501),
+            }],
+            ..snap()
+        };
+        let text = format_regtype(&snap, 16501);
+        assert!(text.len() > 4 * 63, "{}", text.len());
+        assert!(text.len() <= crate::sql::window::SMALL_STRING_ROOM);
+    }
+
     fn snap() -> RegSnapshot {
         RegSnapshot {
             search_path: vec!["app".into(), "public".into()],

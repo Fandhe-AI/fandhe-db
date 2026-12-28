@@ -1486,6 +1486,10 @@ fn apply_rows(
                     // セル化の上限は、式結果の累計上限と共有予算の残量の小さい方。
                     let arena_left = crate::arena::MAX_ARENA_TOTAL_BYTES.saturating_sub(expr_bytes);
                     let cap = left.map_or(arena_left, |left| arena_left.min(left));
+                    // `reg*` の名前はセル化の中で作ってから数えるので、先に余裕を照らす。
+                    if matches!(value, super::udf_call::ExprValue::Reg(..)) {
+                        check_within(out_bytes, super::window::SMALL_STRING_ROOM, max_bytes)?;
+                    }
                     let mut used = 0usize;
                     let cell = crate::sql::scan::computed_value_to_cell(
                         value,
@@ -2404,6 +2408,38 @@ mod tests {
         // 取り込んだ値を持ったまま、結果の複製を照らす。
         assert_copy_boundary(&v, 250_000, 200_000, 320_000);
         assert_min_fit(&v, 300_000);
+    }
+
+    // 遅延しうる式（値の式）を評価する前に、短い固定の文字列の余裕を残量に求める。
+    #[test]
+    fn shared_budget_keeps_room_for_deferred_strings() {
+        let min_fit = |value: Expr| {
+            let mut v = lag_on_a();
+            if let BufferedOuter::Rows(rows) = &mut v.outer {
+                for item in &mut rows.window_items {
+                    if let Some(args) = &mut item.offset_args {
+                        args.value = value.clone();
+                    }
+                }
+            }
+            let (mut low, mut high) = (0usize, 4_000_000usize);
+            while high - low > 1 {
+                let mid = (low + high) / 2;
+                match run_within(&v, mid) {
+                    Ok(_) => high = mid,
+                    Err(_) => low = mid,
+                }
+            }
+            high
+        };
+        let column = min_fit(Expr::Ident("count".to_string()));
+        let expr = min_fit(Expr::Binary {
+            op: crate::sql::udf_call::BinOp::Add,
+            lhs: Box::new(Expr::Ident("count".to_string())),
+            rhs: Box::new(Expr::Number("0".to_string())),
+        });
+        // 列の値の形は余裕を求めないので、式の値の形だけ収まる最小の上限が上がる。
+        assert!(expr > column + 100, "column {column}, expr {expr}");
     }
 
     #[test]

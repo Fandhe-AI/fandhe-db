@@ -323,6 +323,7 @@ impl OffsetEvaluator {
                 Ok(scalar_cell(ty, *index, scanned, state_bytes, state_cap)?)
             }
             BoundWindowValue::PseudoId => {
+                check_small_string_room(*state_bytes, state_cap)?;
                 defer_data_exception(pseudo_id_cell(id), state_bytes, state_cap)?
             }
             BoundWindowValue::Expr { .. } => {
@@ -330,6 +331,7 @@ impl OffsetEvaluator {
                     .value
                     .as_ref()
                     .ok_or_else(|| window_bug("value program missing at evaluation"))?;
+                check_small_string_room(*state_bytes, state_cap)?;
                 let _value_limit = eval_limit(*state_bytes, state_cap);
                 let evaluated = program
                     .eval(id, embedding, scanned, scratch)
@@ -349,12 +351,14 @@ impl OffsetEvaluator {
                 state_cap,
             )?))
         } else if args.default_pseudo_id {
+            check_small_string_room(*state_bytes, state_cap)?;
             Some(defer_data_exception(
                 pseudo_id_cell(id),
                 state_bytes,
                 state_cap,
             )?)
         } else if let (Some(_), Some(program)) = (&args.default, &programs.default) {
+            check_small_string_room(*state_bytes, state_cap)?;
             let evaluated = program
                 .eval(id, embedding, scanned, scratch)
                 .and_then(|v| computed_value_to_cell(v, result_ty, state_bytes, state_cap));
@@ -1427,6 +1431,7 @@ fn collect_window_row_values(
                     AggregateInput::ScalarExpr { .. } | AggregateInput::TypedExpr { .. }
                 ) {
                     if passes {
+                        check_small_string_room(*state_bytes, state_cap)?;
                         // 式引数は FILTER を通過した行でだけ評価する（Issue #1895）。
                         eval_window_expr_input(
                             input,
@@ -2215,9 +2220,22 @@ fn window_cell_state_bytes(cell: &Cell) -> usize {
     }
 }
 
+/// 作った後に状態へ計上する短い文字列（`reg*` の名前、遅延するデータ例外の文言）の上界。
+/// 名前は引用したスキーマ名と型名（各 63 バイトまで）に `[]` を足した長さ、文言は
+/// [`crate::error_format::MAX_MESSAGE_LEN`] で切り詰めた詳細に固定の前置きを足した長さ。
+pub(crate) const SMALL_STRING_ROOM: usize = 1024;
+
 /// 状態予算の残量に `extra` が収まるかだけを照らす（計上しない）。
 fn check_room(state_bytes: usize, extra: usize, state_cap: usize) -> Result<(), SqlSurfaceError> {
     try_accumulate_state_budget(state_bytes, extra, state_cap).map(|_| ())
+}
+
+/// 共有予算下で、短い固定の文字列を作る（または作りうる式を評価する）前に余裕を照らす。
+fn check_small_string_room(state_bytes: usize, state_cap: usize) -> Result<(), SqlSurfaceError> {
+    if crate::sql::expr_program::row_budget_active() {
+        check_room(state_bytes, SMALL_STRING_ROOM, state_cap)?;
+    }
+    Ok(())
 }
 
 /// 共有予算下の取り込み中の式評価を、その時点の残量で抑えるガード。
@@ -4387,7 +4405,6 @@ mod budget_regression_tests {
         }
     }
 
-    /// `LAG`／`LEAD` の結果型は値（既定値があれば統一後）の型（SQL-64 (1)・Issue #1880）。
     /// 確保前の検査に使う長さが、実際に作る区画キーの長さと全型で一致する。
     #[test]
     fn partition_key_len_matches_the_built_key() {
@@ -4415,6 +4432,7 @@ mod budget_regression_tests {
         }
     }
 
+    /// `LAG`／`LEAD` の結果型は値（既定値があれば統一後）の型（SQL-64 (1)・Issue #1880）。
     #[test]
     fn window_result_type_for_lag_lead_follows_value_type() {
         use crate::sql::parser::{BoundWindowOffsetArgs, BoundWindowValue};

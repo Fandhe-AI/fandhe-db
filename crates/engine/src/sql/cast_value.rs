@@ -1534,6 +1534,15 @@ mod tests {
         }
     }
 
+    /// 共有予算下で先に照らす余裕が、入力の先頭を含むデータ例外の文言を超える。
+    #[test]
+    fn echoed_error_text_fits_the_small_string_room() {
+        let input = "\u{1F600}".repeat(ECHO_LIMIT * 4);
+        let error = syntax_error("timestamp without time zone", &input);
+        assert_eq!(error.wire_code(), "22P02");
+        assert!(error.to_string().len() <= crate::sql::window::SMALL_STRING_ROOM);
+    }
+
     #[test]
     fn float_to_int_rounds_half_to_even() {
         for (input, want) in [(2.5, 2.0), (3.5, 4.0), (-2.5, -2.0), (0.5, 0.0), (1.5, 2.0)] {
