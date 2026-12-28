@@ -623,7 +623,7 @@ fn failures_at_write_time_leave_no_rows_but_keep_the_values() {
     assert_eq!(next(&core, &mut s, "sq"), 17);
 }
 
-// intentional: docs/design/sequence-namespace-and-ledger.md
+// tracked: #4587
 #[test]
 fn static_errors_consume_nothing() {
     let (core, _g, mut s) = setup("sql4587i_static");
