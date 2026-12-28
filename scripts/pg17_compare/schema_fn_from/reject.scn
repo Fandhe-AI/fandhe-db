@@ -9,6 +9,8 @@ Q SELECT a.id FROM r4530 a JOIN r4530 b ON a.id = b.id WHERE a.ns = ALL (current
 Q SELECT *, current_schema() FROM r4530 a JOIN r4530 b ON a.id = b.id
 Q SELECT a.id, current_schema() FROM r4530 a JOIN r4530 b ON a.id = b.id ORDER BY 2
 Q SELECT DISTINCT a.id, current_schema() FROM r4530 a JOIN r4530 b ON a.id = b.id
+Q SELECT a.id, current_schema() FROM (SELECT id FROM r4530) a JOIN r4530 b ON a.id = b.id
+Q SELECT a.id, current_schema() FROM r4530 a JOIN LATERAL (SELECT id FROM r4530 WHERE id = a.id) b ON true
 Q CREATE VIEW v4530 AS SELECT current_schema() AS s FROM r4530
 Q SELECT * FROM pg_catalog.pg_namespace WHERE nspname = ANY (current_schemas(false))
 Q SELECT a.id FROM r4530 a JOIN r4530 b ON a.id = b.id WHERE a.ns = (current_schemas(false))[id]

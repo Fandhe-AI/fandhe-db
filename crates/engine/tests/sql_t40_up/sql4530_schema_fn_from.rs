@@ -1687,3 +1687,64 @@ fn join_constant_items_stay_closed_on_temp_tables() {
     );
     assert!(got.starts_with("0A000|"), "{got}");
 }
+
+/// 句の語と同名の列（`having`・`offset`）をキーにしても、後ろの序数は定数項目の無い形と同じ列を指す。
+#[test]
+fn join_ordinals_after_clause_named_columns_point_to_the_same_column() {
+    let (core, _g) = world("sql4530-join-clause-names", false);
+    let mut s = session_for("alice");
+    for q in [
+        "CREATE TABLE a (id BIGINT PRIMARY KEY, having BIGINT, offset BIGINT, x BIGINT, y BIGINT)",
+        "INSERT INTO a (id, having, offset, x, y) VALUES (1, 0, 0, 1, 2), (2, 0, 0, 2, 1)",
+        "CREATE TABLE b (id BIGINT PRIMARY KEY)",
+        "INSERT INTO b (id) VALUES (1), (2)",
+    ] {
+        auto(&core, "alice", q);
+    }
+    let tail = "FROM a JOIN b ON a.id = b.id";
+    for keys in ["having", "offset", "a.having", "offset DESC", "\"having\""] {
+        // 定数項目を 2 番目に置くため、`x`・`y` は序数 3・4 になる。
+        for (ordinal, id, x, y) in [(3, 1, 1, 2), (4, 2, 2, 1)] {
+            let sql = format!(
+                "SELECT a.id, current_schema(), a.x, a.y {tail} ORDER BY {keys}, {ordinal} LIMIT 1"
+            );
+            let want = format!(
+                "rows [[SignedInteger({id}), Text(\"public\"), SignedInteger({x}), SignedInteger({y})]]"
+            );
+            assert_eq!(run(&core, &mut s, &sql), want, "{sql}");
+        }
+    }
+    // 式を続ける数値は序数ではないため、本文の拒否は入力の値を報告する。
+    let r = run(
+        &core,
+        &mut s,
+        &format!("SELECT current_schema(), a.id {tail} ORDER BY 2 + a.x"),
+    );
+    assert!(
+        r.starts_with("42601|") && !r.contains("Number(\"1\")"),
+        "{r}"
+    );
+}
+
+/// `FROM` が派生表・`LATERAL` の JOIN は、定数項目が無ければ受理し、足すと拒否する。
+// tracked: #4530
+// intentional: docs/design/system-catalog-tenant-boundary.md
+#[test]
+fn join_constant_items_stay_closed_on_derived_and_lateral_sources() {
+    let (core, _g) = world("sql4530-join-const-derived", false);
+    let mut s = session_for("alice");
+    for tail in [
+        "FROM (SELECT id FROM public.n) a JOIN public.m b ON a.id = b.id",
+        "FROM public.n a JOIN (SELECT id FROM public.m) b ON a.id = b.id",
+        "FROM public.n a JOIN LATERAL (SELECT id FROM public.m WHERE m.id = a.id) b ON true",
+    ] {
+        let base = run(&core, &mut s, &format!("SELECT a.id {tail}"));
+        assert!(base.starts_with("rows"), "{tail}: {base}");
+        let got = run(
+            &core,
+            &mut s,
+            &format!("SELECT a.id, current_schema() {tail}"),
+        );
+        assert!(got.starts_with("42601|"), "{tail}: {got}");
+    }
+}

@@ -473,6 +473,7 @@ libpq の実測（`scripts/target_session_attrs_compare.sh`。`postgres:17.11` �
 | 結合 DML の `WHERE` の `ANY` の否定 | 受理 | `42601` |
 | JOIN の選択リストの 2 関数を内側の読み取り（`EXPLAIN`・`COPY`・`DECLARE`・`INSERT ... SELECT`・CTAS）で使う | 受理 | `42601`・`0A000` |
 | 一時表どうしの JOIN の選択リストの 2 関数 | 受理 | `0A000` |
+| `FROM` が派生表・`LATERAL` の JOIN の選択リストの 2 関数 | 受理 | `42601` |
 | `MERGE` の条件の `<>`・`NOT`、結合 DML の `FROM` の中の `JOIN ... ON` の葉 | 受理 | `42601` |
 | ビュー・matview の本文での使用 | 受理 | `0A000` |
 | `DECLARE` の後に `search_path` を変えて `FETCH` した値 | `FETCH` 時点の値 | 宣言時点の値 |

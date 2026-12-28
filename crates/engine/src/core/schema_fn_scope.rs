@@ -403,7 +403,7 @@ mod tests {
         resolution(&validate_sql(sql, &AnyTable).expect("validate"))
     }
 
-    /// `USING PLAN` の文は、2 関数を含むときだけ先に解決する（含まない文は照会しない）。
+    /// JOIN の定数項目の形は先に解決し、JOIN を 1 回だけ実行する。
     #[test]
     fn join_constant_items_resolve_before_the_join_runs() {
         // 選択リストの書き換えはセッション最上位の入口だけが行う。
@@ -431,6 +431,7 @@ mod tests {
         }
     }
 
+    /// `USING PLAN` の文は、2 関数を含むときだけ先に解決する（含まない文は照会しない）。
     #[test]
     fn using_plan_resolves_only_when_the_statement_calls_the_functions() {
         let tail = "USING PLAN('find alpha') LIMIT 10";

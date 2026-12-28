@@ -868,10 +868,17 @@ fn joined_dml_leaves_follow_path_and_parameters() {
 // tracked: #4530
 #[test]
 fn trigger_bodies_with_joined_leaves_stay_closed() {
-    for (i, body) in [
-        "UPDATE blog SET ns = 'y' FROM m WHERE blog.id = m.id AND blog.ns = current_schema();",
-        "MERGE INTO blog USING m ON blog.id = m.id AND blog.ns = current_schema() \
-         WHEN MATCHED THEN DELETE;",
+    // 2 要素目は定義の可否。結合 `UPDATE` は定義でき発火で拒否、`MERGE` は定義の段で拒否する。
+    for (i, (body, definable)) in [
+        (
+            "UPDATE blog SET ns = 'y' FROM m WHERE blog.id = m.id AND blog.ns = current_schema();",
+            true,
+        ),
+        (
+            "MERGE INTO blog USING m ON blog.id = m.id AND blog.ns = current_schema() \
+             WHEN MATCHED THEN DELETE;",
+            false,
+        ),
     ]
     .into_iter()
     .enumerate()
@@ -892,9 +899,11 @@ fn trigger_bodies_with_joined_leaves_stay_closed() {
                 "CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN {body} RETURN NEW; END $$"
             ),
         );
-        if define.starts_with("42601|") || define.starts_with("0A000|") {
+        if !definable {
+            assert!(define.starts_with("0A000|"), "{body}: {define}");
             continue;
         }
+        assert!(define.starts_with("CreateFunction"), "{body}: {define}");
         auto(
             &core,
             "alice",

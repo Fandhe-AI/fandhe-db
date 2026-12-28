@@ -55,6 +55,14 @@ fn parse_item(item: &[Token]) -> Option<Item<'_>> {
     (aggregate || column).then_some(Item::Body(item))
 }
 
+/// キー先頭の数値の直後が、式を続けるトークン（語と区切り以外）か。
+fn continues_as_expr(next: Option<&Token>) -> bool {
+    !matches!(
+        next,
+        None | Some(Token::Keyword(_) | Token::Ident(_) | Token::Punct(',' | ';' | ')'))
+    )
+}
+
 /// `tail`（`FROM` 以降）の `GROUP BY`・`ORDER BY` の序数を、項目を抜いた後の位置へ詰めて書き換える。
 /// 抜く項目を指すキー（序数・出力名）や範囲外の序数があれば `None`。
 fn rewrite_keys(tail: &[Token], items: &[Item<'_>]) -> Option<Vec<Token>> {
@@ -75,13 +83,10 @@ fn rewrite_keys(tail: &[Token], items: &[Item<'_>]) -> Option<Vec<Token>> {
                 key_start = in_keys;
             }
             Token::Punct(',') => key_start = in_keys,
+            // `OFFSET`・`HAVING` は同名の列があるため区切りに使わない（両句の直下に `,` は現れない）。
             Token::Keyword(Keyword::Limit) => in_keys = false,
-            Token::Ident(n)
-                if n.eq_ignore_ascii_case("OFFSET") || n.eq_ignore_ascii_case("HAVING") =>
-            {
-                in_keys = false
-            }
-            Token::Number(n) if starts_key => {
+            // 後ろに演算子が続く数値は序数ではないため、書き換えずに本文の解析へ渡す。
+            Token::Number(n) if starts_key && !continues_as_expr(tail.get(i.saturating_add(1))) => {
                 let index = n.parse::<usize>().ok()?.checked_sub(1)?;
                 if !matches!(items.get(index), Some(Item::Body(_))) {
                     return None;
