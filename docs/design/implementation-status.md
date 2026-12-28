@@ -4799,8 +4799,8 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 ## Issue #4608: `CASE` の既定の列名を `ELSE` の式から決める（SQL-26 ポインタ）
 
 - 依存の追加・更新・`unsafe`・CI 構成の変更なし。公開 API の形の変更なし。
-- 変更: engine の `sql/{parser,allowlist,lexer,colref_sink,qualified_column,subquery}.rs`・`sql/case_item_name.rs`（新設）・
-  `core.rs`・`catalog/ddl_export/table.rs`。
+- 変更: engine の `sql/{parser,allowlist,lexer,colref_sink,qualified_column,sequence_scan,subquery,set_op,view_buffered,halfvec_knn,int8vec_knn}.rs`・
+  `sql/join/{plan,dml}.rs`・`sql/case_item_name.rs`（新設）・`sql.rs`・`core.rs`・`catalog.rs`・`catalog/ddl_export/table.rs`。
 - **挙動の変更**: `CASE` の列名と、その名前を使う `ORDER BY`・`DISTINCT ON`・ビューの重複検査。保存済みのビューの列名は不変。
 - テスト: `sql_t40_up/sql4608_case_default_name.rs`・`core/view_stored_case_name_tests.rs`・
   `wire_sql/wire_sql26_case_names.rs`。PG17 照合: `scripts/pg17_compare/case_default_name/`。
