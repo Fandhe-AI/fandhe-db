@@ -347,6 +347,7 @@ fn migrated_setup(label: &str) -> (CleanupGuard, EngineCore, SessionState) {
     (guard, core, s)
 }
 
+// tracked: #4587
 #[test]
 fn write_stage_id_numbering_and_same_sequence() {
     let (_g, core, mut s) = migrated_setup("sql4587i_stage");
@@ -622,6 +623,7 @@ fn failures_at_write_time_leave_no_rows_but_keep_the_values() {
     assert_eq!(next(&core, &mut s, "sq"), 17);
 }
 
+// intentional: PostgreSQL も同じく失敗し、値を消費しない
 #[test]
 fn static_errors_consume_nothing() {
     let (core, _g, mut s) = setup("sql4587i_static");
@@ -698,6 +700,7 @@ fn describe_matches_execute_and_consumes_nothing() {
     }
 }
 
+// tracked: #4587
 #[test]
 fn procedural_bodies() {
     let (core, _g, mut s) = setup("sql4587i_bodies");
@@ -783,6 +786,7 @@ fn remaining_forms_are_rejected_without_consuming() {
     assert_eq!(next(&core, &mut s, "sq"), 1);
 }
 
+// tracked: #4587
 #[test]
 fn transactions_with_ddl() {
     let (core, _g, mut s) = setup("sql4587i_ddl");
