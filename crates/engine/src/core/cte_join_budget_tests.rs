@@ -264,3 +264,57 @@ fn join_body_slots_share_the_statement_budget() {
     core.cte_join_budget_cap_for_test = Some(one_cap);
     assert_eq!(run(&core, two).expect_err("nested").wire_code(), "54000");
 }
+
+fn array_reader() -> PolicyContext {
+    PolicyContext::with_visibilities("alice", [Visibility::Public, Visibility::Private])
+        .expect("tenant")
+}
+
+fn run_arrays(core: &EngineCore, sql: &str) -> Result<usize, SqlSurfaceError> {
+    match core.execute_sql_in_session(&array_reader(), &mut SessionState::default(), sql)? {
+        crate::sql::SqlOutcome::Query(r) => Ok(r.rows.len()),
+        other => panic!("expected Query outcome, got {other:?}"),
+    }
+}
+
+/// 配列列を持つ表（`body` は長い文字列）。展開で `body` が要素数だけ複製される。
+fn open_with_arrays() -> (EngineCore, CleanupGuard) {
+    let (core, guard) = open();
+    let ctx = array_reader();
+    let mut session = SessionState::default();
+    session.allow_ddl();
+    let body = "x".repeat(BODY_LEN);
+    let statements = [
+        "CREATE TABLE a (id int PRIMARY KEY, body text, arr int[])".to_string(),
+        format!("INSERT INTO a VALUES (1, '{body}', '{{1,2,3,4}}')"),
+    ];
+    for sql in statements {
+        core.execute_sql_in_session(&ctx, &mut session, &sql)
+            .expect("seed");
+    }
+    (core, guard)
+}
+
+/// 集合返却関数を持つ派生表を JOIN の入力にすると、内側の走査・結合と展開後の行が同じ予算へ計上される。
+/// 本文が単一表でも結合でも、結果が 1 行に絞られる文まで小さい上限では `54000`、足りる上限では成功する。
+#[test]
+fn expanded_derived_join_input_is_charged_to_the_shared_budget() {
+    let bodies = [
+        "SELECT id, body, unnest(arr) AS v FROM a",
+        "SELECT x.id, x.body, unnest(x.arr) AS v FROM a x JOIN a y ON x.id = y.id",
+    ];
+    for body in bodies {
+        let sql = format!("SELECT t.v FROM a JOIN ({body}) t ON a.id = t.id LIMIT 1");
+        let (mut core, _g) = open_with_arrays();
+        // 内側の 1 行（約 2 KB）は収まり、展開後の 4 行は収まらない。
+        core.cte_join_budget_cap_for_test = Some(8_000);
+        let err = run_arrays(&core, &sql).expect_err("budget must reject");
+        assert_eq!(err.wire_code(), "54000", "{sql}");
+        // 内側の走査・結合の段でも上限が効く。
+        core.cte_join_budget_cap_for_test = Some(100);
+        let err = run_arrays(&core, &sql).expect_err("budget must reject");
+        assert_eq!(err.wire_code(), "54000", "{sql}");
+        core.cte_join_budget_cap_for_test = Some(1_000_000);
+        assert_eq!(run_arrays(&core, &sql).expect("fits"), 1, "{sql}");
+    }
+}

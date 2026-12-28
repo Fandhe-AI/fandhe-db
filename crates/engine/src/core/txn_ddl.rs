@@ -451,6 +451,18 @@ fn post_ddl_materialized_cte_allowed(view: &crate::sql::allowlist::ValidatedBuff
         )
 }
 
+/// 集合返却関数・JOIN の窓を持つ派生表を外側が読む文か。本文が最上位の読み取りと同じ判定を通る形だけ
+/// 受理する。`EXPLAIN` はこの形を解析の段で拒否するため、素の `SELECT` だけが使う。
+fn post_ddl_expanded_derived_allowed(
+    session: &SessionState,
+    view: &crate::sql::allowlist::ValidatedBufferedView,
+) -> bool {
+    matches!(view.origin, BufferedOrigin::MaterializedCte)
+        && matches!(view.body.as_ref(), Statement::BufferedView(inner)
+            if matches!(inner.origin, BufferedOrigin::SelectSrf | BufferedOrigin::JoinWindow)
+                && post_ddl_read_allowed(session, inner.body.as_ref()))
+}
+
 /// DDL を積んだ Tx での `EXPLAIN (VERBOSE)` の SELECT 系対象を受理してよい形か（Issue #4044。SQL-80・SQL-76 のポインタ）。
 /// 入口（[`explain_allowed_after_ddl_inner`]）と `verbose_lines` の多重防御が共有する唯一の述語。素の `EXPLAIN` と同じ判定
 /// （[`explain_target_allowed`]。具体化経路・再帰 CTE・CTE／派生表を入力にする JOIN・`USING PLAN` 検索を含む）と同値。
@@ -1629,6 +1641,7 @@ fn post_ddl_top_level_read_allowed(session: &SessionState, stmt: &Statement) -> 
         // Issue #3776: 具体化経路・再帰 CTE。`INSERT ... SELECT` の内側には開かない（本関数は最上位専用）。
         Statement::BufferedView(v) => {
             post_ddl_materialized_cte_allowed(v)
+                || post_ddl_expanded_derived_allowed(session, v)
                 || (matches!(
                     v.origin,
                     BufferedOrigin::SelectSrf | BufferedOrigin::JoinWindow

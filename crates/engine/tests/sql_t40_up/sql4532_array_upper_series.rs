@@ -1623,3 +1623,142 @@ fn outer_where_parameters_combine_with_schema_function_conditions() {
         }
     }
 }
+
+/// JOIN を本文に持つ派生表と、集合返却関数を本文に持つ派生表の併用（SQL-64 ポインタ）。
+fn mixed_world(label: &str) -> (EngineCore, crate::temp_db::CleanupGuard) {
+    let (core, g) = integer_world(label);
+    for q in [
+        "CREATE TABLE arrs (id BIGINT PRIMARY KEY, arr INTEGER[])",
+        "INSERT INTO arrs (id, arr) VALUES (1, ARRAY[1,2]), (2, ARRAY[3])",
+    ] {
+        auto(&core, "alice", q);
+    }
+    (core, g)
+}
+
+const JOIN_BODY: &str = "(SELECT x.id AS bid FROM b x JOIN b y USING (id))";
+const SRF_BODY: &str = "(SELECT id AS eid, unnest(arr) AS v FROM arrs)";
+const SRF_JOIN_BODY: &str =
+    "(SELECT x.id AS eid, unnest(x.arr) AS v FROM arrs x JOIN a y ON x.id = y.id)";
+
+fn mixed_statements() -> Vec<String> {
+    vec![
+        // 1 つの文で 2 種類を JOIN する（走査と結合の本文）。
+        format!(
+            "SELECT d.bid, e.v FROM {JOIN_BODY} AS d JOIN a ON a.id = d.bid \
+             JOIN {SRF_BODY} AS e ON a.id = e.eid"
+        ),
+        format!(
+            "SELECT d.bid, e.v FROM a JOIN {JOIN_BODY} AS d ON a.id = d.bid \
+             JOIN {SRF_JOIN_BODY} AS e ON a.id = e.eid"
+        ),
+        // JOIN を本文に持つ派生表の中へ入れ子にする（単独と JOIN の入力）。
+        format!(
+            "SELECT * FROM (SELECT e.eid, e.v FROM {SRF_BODY} AS e JOIN a ON a.id = e.eid) AS z"
+        ),
+        format!(
+            "SELECT z.eid, z.v FROM a JOIN (SELECT e.eid, e.v FROM a JOIN {SRF_JOIN_BODY} AS e \
+             ON a.id = e.eid) AS z ON a.id = z.eid"
+        ),
+    ]
+}
+
+#[test]
+fn join_body_and_set_returning_derived_tables_combine() {
+    let (core, _g) = mixed_world("sql4532-mixed");
+    let mut s = session_for("alice");
+    let expected = int_rows(&[
+        &[Some(1), Some(1)],
+        &[Some(1), Some(2)],
+        &[Some(2), Some(3)],
+    ]);
+    for sql in mixed_statements() {
+        assert_eq!(run(&core, &mut s, &sql), expected, "{sql}");
+        assert_eq!(bound(&core, &sql, &[]), expected, "{sql}");
+    }
+    // 他テナントの同じキーの行は、どの段の読み取りにも現れない。
+    for q in [
+        "INSERT INTO a (id, n, s) VALUES (1, 10, 'x')",
+        "INSERT INTO b (id, n) VALUES (1, 10)",
+        "INSERT INTO arrs (id, arr) VALUES (1, ARRAY[7,8,9]), (2, ARRAY[7])",
+    ] {
+        auto(&core, "bob", q);
+    }
+    for sql in mixed_statements() {
+        assert_eq!(run(&core, &mut s, &sql), expected, "{sql}");
+    }
+}
+
+/// 集合返却関数の派生表を含む文の外側の `WHERE` は、`$n`・整数の等値・2 関数の条件を併用できる。
+#[test]
+fn outer_where_over_a_set_returning_derived_table() {
+    let (core, _g) = mixed_world("sql4532-mixed-params");
+    let mut s = session_for("alice");
+    let from = format!("FROM a JOIN {SRF_BODY} AS e ON a.id = e.eid");
+    let expected = "rows [[Text(\"x\"), SignedInteger(1)], [Text(\"x\"), SignedInteger(2)]]";
+    assert_eq!(
+        run(
+            &core,
+            &mut s,
+            &format!("SELECT a.s, e.v {from} WHERE a.n = 10")
+        ),
+        expected
+    );
+    for (predicate, literal, value, kind) in [
+        (
+            "a.n = $1",
+            "a.n = 10",
+            "10",
+            "[Column(Scalar { name: \"n\", ty: Integer })]",
+        ),
+        (
+            "a.s = $1 AND a.n = 10",
+            "a.s = 'x' AND a.n = 10",
+            "x",
+            "[Column(Scalar { name: \"s\", ty: Text })]",
+        ),
+    ] {
+        let sql = format!("SELECT a.s, e.v {from} WHERE {predicate}");
+        let literal = format!("SELECT a.s, e.v {from} WHERE {literal}");
+        assert_eq!(run(&core, &mut s, &literal), expected, "{literal}");
+        assert_eq!(bound(&core, &sql, &[Some(value)]), expected, "{sql}");
+        let prepared = core.parse_sql_prepared(&sql).expect("parse");
+        assert_eq!(format!("{:?}", prepared.param_types()), kind, "{sql}");
+    }
+    let sql = format!("SELECT a.s, e.v {from} WHERE a.n = $1 AND a.s = current_schema()");
+    assert_eq!(bound(&core, &sql, &[Some("10")]), "rows []");
+}
+
+/// 2 種類の派生表の本文だけが読む表にも `SELECT` 権限が要る（Describe も同じ）。
+#[test]
+fn mixed_derived_tables_require_privileges_on_every_table() {
+    let (core, _g) = mixed_world("sql4532-mixed-acl");
+    let mut operator = session_for("alice");
+    operator.allow_ddl();
+    for sql in ["CREATE ROLE ra", "CREATE ROLE rb"] {
+        let out = run(&core, &mut operator, sql);
+        assert!(!out.contains('|'), "{sql}: {out}");
+    }
+    let mut owner = SessionState::default();
+    assert!(owner.bind_resolution_tenant("alice"));
+    owner.bind_role_ids(1, 1);
+    owner.allow_ddl();
+    for sql in ["GRANT SELECT ON a TO rb", "GRANT SELECT ON b TO rb"] {
+        let out = run(&core, &mut owner, sql);
+        assert!(!out.contains('|'), "{sql}: {out}");
+    }
+    let mut acl = SessionState::default();
+    assert!(acl.bind_resolution_tenant("alice"));
+    acl.bind_role_ids(2, 2);
+    for sql in mixed_statements() {
+        let denied = run(&core, &mut acl, &sql);
+        assert!(denied.starts_with("42501"), "{sql}: {denied}");
+        let prepared = core.parse_sql_prepared(&sql).expect("parse");
+        let described = core.describe_prepared_in_session(&acl, &prepared);
+        assert_eq!(
+            described.expect_err("describe").wire_code(),
+            "42501",
+            "{sql}"
+        );
+    }
+}

@@ -116,7 +116,10 @@ impl CteDef {
         self.tail.is_some()
             || matches!(
                 self.body,
-                CteBody::Aggregate(_) | CteBody::Series(_) | CteBody::Join(_)
+                CteBody::Aggregate(_)
+                    | CteBody::Series(_)
+                    | CteBody::Join(_)
+                    | CteBody::Expanded { .. }
             )
     }
 
@@ -130,6 +133,8 @@ impl CteDef {
             CteBody::Series(_) => "",
             // JOIN は複数の relation を読むため 1 つの名前を持たない。
             CteBody::Join(_) => "",
+            // 読む表は組み立て済みの文が持つ。
+            CteBody::Expanded { .. } => "",
         }
     }
 
@@ -141,7 +146,8 @@ impl CteDef {
             CteBody::Aggregate(_)
             | CteBody::DataModifying(_)
             | CteBody::Series(_)
-            | CteBody::Join(_) => None,
+            | CteBody::Join(_)
+            | CteBody::Expanded { .. } => None,
         }
     }
 
@@ -165,6 +171,13 @@ pub(crate) enum CteBody {
     Series(Box<super::allowlist::Statement>),
     /// JOIN を本文に持つ派生表の本文（文は [`super::allowlist::Statement::Join`]）。利用者の CTE には現れない。
     Join(Box<super::allowlist::Statement>),
+    /// 選択リストの集合返却関数か JOIN の順位付け窓関数を持つ派生表の本文。`statement` は最上位の文と同じ
+    /// 組み立ての [`super::allowlist::Statement::BufferedView`]、`output_names` は出力順の公開名。
+    /// 利用者の CTE には現れない。
+    Expanded {
+        statement: Box<super::allowlist::Statement>,
+        output_names: Vec<Option<String>>,
+    },
 }
 
 /// 構造検証済みの DML 本文（既存の DML 検証済み型をそのまま保持する）。
@@ -296,6 +309,11 @@ pub(crate) fn resolve_relation(
             if matches!(def.body, CteBody::Series(_)) {
                 return Err(SqlSurfaceError::feature_not_supported(
                     "a generate_series derived table cannot be referenced here",
+                ));
+            }
+            if matches!(def.body, CteBody::Expanded { .. }) {
+                return Err(SqlSurfaceError::feature_not_supported(
+                    "a derived table with a set-returning function or window function cannot be referenced here",
                 ));
             }
             let aggregate_or_window = matches!(def.body, CteBody::Aggregate(_))

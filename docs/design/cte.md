@@ -426,6 +426,12 @@ CTE 本文の集計・`GROUP BY`・`SELECT DISTINCT`・ウィンドウ関数を�
 - 単独の派生表の本文の射影・`WHERE`・`ORDER BY`・`LIMIT`・`WITH ORDINALITY`・集計は、最上位の FROM の関数呼び出しと
   同じ範囲。JOIN の入力は、必要量が行を作る前に決まる形（系列の列と定数配列の添字）だけを受理する
   （`system-catalog-tenant-boundary.md`「P9 の実装（#4532）」）。
-- 他の関数を本文に持つ形の応答は変わらない。
-- JOIN を本文に持つ派生表は、列参照と `WHERE` だけの形を `CteBody::Join` にして slot（`CteSlotSource::Join`）で
+- 集合返却関数・JOIN の順位付け窓関数を本文に持つ形は下の「Issue #4533 追記」。他の関数を本文に持つ形の応答は変わらない。
+- 集合返却関数も順位付け窓も持たない JOIN を本文に持つ派生表は、列参照と `WHERE` だけの形を `CteBody::Join` にして slot（`CteSlotSource::Join`）で
   具体化する。JOIN の予算は文全体で 1 つを共有する（範囲は同じ節）。
+
+## Issue #4533 追記: 集合返却関数・JOIN の窓を本文に持つ派生表（SQL-62・SQL-64 ポインタ）
+
+- 本文は最上位の文と同じ組み立ての文（`CteBody::Expanded`）にし、必ず具体化する。利用者の CTE には現れない。
+- この組み立ては `FROM` の名前をカタログから直接引くため、CTE と同じ名前の relation は `0A000`。
+- JOIN の入力にできる形と予算の計上は `system-catalog-tenant-boundary.md`「P10 の実装（#4533）」。
