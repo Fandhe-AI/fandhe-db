@@ -1618,10 +1618,11 @@ fn derived_table_with_a_join_window_can_be_filtered_and_sorted() {
     );
 }
 
+// PostgreSQL は CTE を読んで受理するが、本実装は実表へ解決し直さず拒否する。
+// tracked: #4533
 #[test]
 fn derived_call_forms_never_read_a_table_hidden_by_a_cte() {
     let (core, _g) = open();
-    // intentional: docs/design/system-catalog-tenant-boundary.md
     for sql in [
         "WITH s AS (SELECT id, arr FROM s) SELECT * FROM (SELECT unnest(arr) FROM s) t",
         "WITH S AS (SELECT gid, id FROM g) SELECT * FROM (SELECT unnest(arr) FROM s) t",
