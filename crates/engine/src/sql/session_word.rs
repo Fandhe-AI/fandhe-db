@@ -49,11 +49,11 @@ impl SessionWord {
 pub(crate) const NOT_HERE: &str =
     "current_user and similar values are not supported in this context";
 
-/// 分類の対象が文全体か、式の断片かもしれないもの（PL/pgSQL の埋め込み）か。
+/// 分類の対象が文か式か。式の先頭の語は `start`・`comment` などでも名前なので、文の種類として読まない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Input {
     Statement,
-    Fragment,
+    Expression,
 }
 
 /// `candidates`（裸の 5 語の位置。昇順）のうち、値の位置にあるものを返す。
@@ -412,7 +412,7 @@ impl<'a> Walker<'a> {
         while i <= last {
             if self.candidates.get(next) == Some(&i) {
                 next = next.saturating_add(1);
-                if !self.is_name(i, input) {
+                if !self.is_name(i) {
                     self.values.push(i);
                 }
             }
@@ -424,6 +424,9 @@ impl<'a> Walker<'a> {
 
     /// 文の種類を決め、読み始める位置と最初の段を返す。
     fn root(&mut self, input: Input) -> (usize, Frame) {
+        if input == Input::Expression {
+            return (0, Frame::expr());
+        }
         let mut at = 0usize;
         if self.w.is(at, "EXPLAIN") {
             at = 1;
@@ -456,10 +459,7 @@ impl<'a> Walker<'a> {
             Kind::Declare
         } else if self.w.is(at, "PREPARE") {
             Kind::Prepare
-        } else if input == Input::Statement
-            && self.w.get(at.saturating_add(1)).is_none()
-            && self.w.is_name_token(at)
-        {
+        } else if self.w.get(at.saturating_add(1)).is_none() && self.w.is_name_token(at) {
             // 1 語だけの入力は、名前が引用なしで書けるかの確認に使われる。
             Kind::Utility
         } else {
@@ -525,7 +525,7 @@ impl<'a> Walker<'a> {
     }
 
     /// 位置 `i` の裸の語が名前か。
-    fn is_name(&self, i: usize, input: Input) -> bool {
+    fn is_name(&self, i: usize) -> bool {
         let next = i.saturating_add(1);
         // 関数呼び出しの名前。
         if self.w.punct(next, '(') || self.w.as_paren_at(next) {
@@ -533,7 +533,7 @@ impl<'a> Walker<'a> {
         }
         let f = self.frame();
         if i == 0 {
-            return input == Input::Statement && f.state == State::Names;
+            return f.state == State::Names;
         }
         let body_as = f.kind == Kind::Function && f.state == State::Expr;
         if matches!(
@@ -1193,6 +1193,35 @@ mod tests {
         ] {
             let n = sql.matches("user").count();
             assert_eq!(classify(sql).len(), n, "{sql}");
+        }
+    }
+
+    /// 文の先頭になれる語で始まる式でも、裸の語は値になる。
+    #[test]
+    fn expressions_do_not_read_the_first_word_as_a_statement() {
+        let heads = [
+            "EXPLAIN", "SELECT", "WITH", "VALUES", "INSERT", "UPDATE", "DELETE", "MERGE", "TABLE",
+            "CREATE", "ALTER", "CALL", "EXECUTE", "COPY", "DECLARE", "PREPARE",
+        ];
+        for head in UTILITY_WORDS.into_iter().chain(heads) {
+            for (tail, values) in [
+                (" = user", 1),
+                (" || user", 1),
+                (" || 'a', user, coalesce(x, user)", 2),
+                (" IS DISTINCT FROM user", 1),
+                (" = (SELECT max(a) FROM user WHERE b = user)", 1),
+                (" || user(1) || x::user", 0),
+            ] {
+                for sql in [format!("{head}{tail}"), format!("({head}{tail})")] {
+                    let (tokens, _) = crate::sql::lexer::tokenize_with_params_quoted(&sql)
+                        .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+                    let candidates: Vec<usize> = (0..tokens.len())
+                        .filter(|i| matches!(tokens.get(*i), Some(Token::Ident(w)) if w == "user"))
+                        .collect();
+                    let got = value_positions(&tokens, &candidates, &[], Input::Expression);
+                    assert_eq!(got.len(), values, "{sql}");
+                }
+            }
         }
     }
 }

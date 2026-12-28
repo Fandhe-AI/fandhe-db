@@ -1,4 +1,4 @@
-//! 裸の `current_user` 等を wire 越しに固定する（SQL-37 のポインタ。Issue #4609）。
+//! 裸の `current_user` 等を wire 越しに固定する（SQL-39 のポインタ。Issue #4609）。
 //! 列名・型 OID が公告され、値が認証ユーザー名になり、引用付きの列は列のまま読まれること。
 
 use crate::common;

@@ -1,4 +1,4 @@
-//! 裸の `current_user`・`session_user`・`user`・`current_role`・`current_catalog`（SQL-37 のポインタ。
+//! 裸の `current_user`・`session_user`・`user`・`current_role`・`current_catalog`（SQL-39 のポインタ。
 //! Issue #4609）。
 //!
 //! 検証する契約: 表を読む文と式の内側で実行中のセッションの値になる／裸の語は同名の列の値を返さない／
@@ -474,12 +474,6 @@ fn definitions_and_constant_positions_reject_without_side_effects() {
         "CREATE TABLE k (id BIGINT PRIMARY KEY, t TEXT CHECK (t <> {w}))",
         "CREATE TABLE k (id BIGINT PRIMARY KEY, {w} TEXT CHECK ({w} <> 'x'))",
         "CREATE TABLE k (id BIGINT PRIMARY KEY, t TEXT DEFAULT {w})",
-        "CREATE TABLE k (id BIGINT PRIMARY KEY, t TEXT GENERATED ALWAYS AS (upper({w})) STORED)",
-        "CREATE INDEX i ON c ({w})",
-        "CREATE UNIQUE INDEX i ON c ({w})",
-        "CREATE INDEX i ON c (({w}))",
-        "CREATE INDEX i ON c (lower({w}))",
-        "CREATE INDEX i ON c (id) WHERE {w} = 'a'",
         "ALTER TABLE c ADD CHECK ({w} <> 'x')",
         "ALTER TABLE c ADD COLUMN n TEXT DEFAULT {w}",
         "ALTER TABLE c ALTER COLUMN \"user\" SET DEFAULT {w}",
@@ -511,8 +505,6 @@ fn definitions_and_constant_positions_reject_without_side_effects() {
             assert_eq!(code(&core, &mut s, &sql), "0A000", "{sql}");
         }
     }
-    assert_eq!(code(&core, &mut s, "SELECT current_user()"), "42883");
-    assert_eq!(code(&core, &mut s, "SELECT current_user() FROM c"), "42883");
     assert_eq!(code(&core, &mut s, "SELECT * FROM v"), "42P01");
     assert_eq!(code(&core, &mut s, "SELECT * FROM k"), "42P01");
     assert_eq!(code(&core, &mut s, "SELECT e()"), "42883");
@@ -529,6 +521,31 @@ fn definitions_and_constant_positions_reject_without_side_effects() {
         ),
         "ok"
     );
+}
+
+/// 索引・生成列は値が変わる語を受理しない（PG17 も拒否する。SQLSTATE は異なる）。
+// intentional: docs/design/role-privilege-model.md
+#[test]
+fn stored_keys_and_call_forms_are_rejected_like_postgres() {
+    let (core, _g, mut s) = world("sql4609-stored-keys");
+    for template in [
+        "CREATE TABLE k (id BIGINT PRIMARY KEY, t TEXT GENERATED ALWAYS AS (upper({w})) STORED)",
+        "CREATE INDEX i ON c ({w})",
+        "CREATE UNIQUE INDEX i ON c ({w})",
+        "CREATE INDEX i ON c (({w}))",
+        "CREATE INDEX i ON c (lower({w}))",
+        "CREATE INDEX i ON c (id) WHERE {w} = 'a'",
+    ] {
+        for word in WORDS {
+            let sql = template.replace("{w}", word);
+            assert_eq!(code(&core, &mut s, &sql), "0A000", "{sql}");
+        }
+    }
+    for sql in ["SELECT current_user()", "SELECT current_user() FROM c"] {
+        assert_eq!(code(&core, &mut s, sql), "42883", "{sql}");
+    }
+    assert_eq!(code(&core, &mut s, "SELECT * FROM k"), "42P01");
+    assert_eq!(code(&core, &mut s, "CREATE INDEX i ON c (id)"), "ok");
 }
 
 /// 明示 Tx の中と拡張クエリの経路でも、定義は拒否して何も残さない。
@@ -571,11 +588,9 @@ fn definitions_are_rejected_in_transactions_and_extended_queries() {
     );
 }
 
-/// 自テナントの SCHEMA の表のトリガでも、`WHEN` の値と修飾なしの列は拒否する。
-// tracked: #4609
-#[test]
-fn trigger_when_rejects_the_value_and_unqualified_names() {
-    let (core, _g, mut s) = world("sql4609-when");
+/// `s.t` とトリガ関数を作り、`WHEN` の条件ごとに `CREATE TRIGGER` の結果を返す。
+fn trigger_when_codes(label: &str, conditions: &[&str]) -> Vec<String> {
+    let (core, _g, mut s) = world(label);
     for sql in [
         "CREATE SCHEMA s",
         "CREATE TABLE s.t (id BIGINT PRIMARY KEY, \"user\" TEXT, plain_w TEXT)",
@@ -583,22 +598,44 @@ fn trigger_when_rejects_the_value_and_unqualified_names() {
     ] {
         assert_eq!(code(&core, &mut s, sql), "ok", "{sql}");
     }
-    let create = |when: &str| {
-        format!(
-            "CREATE TRIGGER t1 BEFORE INSERT ON s.t FOR EACH ROW WHEN ({when}) \
-             EXECUTE FUNCTION tg()"
-        )
-    };
-    for when in [
+    conditions
+        .iter()
+        .enumerate()
+        .map(|(i, when)| {
+            let sql = format!(
+                "CREATE TRIGGER t{i} BEFORE INSERT ON s.t FOR EACH ROW WHEN ({when}) \
+                 EXECUTE FUNCTION tg()"
+            );
+            code(&core, &mut s, &sql)
+        })
+        .collect()
+}
+
+/// 自テナントの SCHEMA の表のトリガでも、`WHEN` の値は拒否する。
+// tracked: #4609
+#[test]
+fn trigger_when_rejects_the_value() {
+    let conditions = [
+        "NEW.user = 'x'",
         "NEW.user = current_user",
         "NEW.user IS DISTINCT FROM user",
         "user = 'x'",
-        "\"user\" = 'x'",
-        "plain_w = 'x'",
-    ] {
-        assert_eq!(code(&core, &mut s, &create(when)), "0A000", "{when}");
-    }
-    assert_eq!(code(&core, &mut s, &create("NEW.user = 'x'")), "ok");
+    ];
+    assert_eq!(
+        trigger_when_codes("sql4609-when", &conditions),
+        ["ok", "0A000", "0A000", "0A000"]
+    );
+}
+
+/// `WHEN` の修飾なしの列は、引用付きの語でも普通の名前と同じに拒否する。
+// intentional: docs/design/trigger-execution-model.md
+#[test]
+fn trigger_when_rejects_unqualified_columns() {
+    let conditions = ["\"user\" = 'x'", "plain_w = 'x'"];
+    assert_eq!(
+        trigger_when_codes("sql4609-when-columns", &conditions),
+        ["0A000", "0A000"]
+    );
 }
 
 /// 名前の位置の裸の語は、普通の名前と同じに受理する（以前から動いていた文を変えない）。
@@ -931,4 +968,143 @@ fn statements_without_the_words_do_not_need_the_role_name() {
     ] {
         assert_eq!(code(&core, &mut ghost, sql), want, "{sql}");
     }
+}
+
+/// 文の先頭になれる語。PL/pgSQL の式の先頭では変数の名前になる。
+const STATEMENT_HEADS: [&str; 49] = [
+    "grant",
+    "revoke",
+    "drop",
+    "set",
+    "reset",
+    "show",
+    "begin",
+    "start",
+    "commit",
+    "rollback",
+    "abort",
+    "end",
+    "savepoint",
+    "release",
+    "fetch",
+    "move",
+    "close",
+    "truncate",
+    "analyze",
+    "vacuum",
+    "reindex",
+    "refresh",
+    "lock",
+    "comment",
+    "discard",
+    "listen",
+    "unlisten",
+    "notify",
+    "deallocate",
+    "checkpoint",
+    "cluster",
+    "reassign",
+    "security",
+    "do",
+    "call",
+    "execute",
+    "copy",
+    "declare",
+    "prepare",
+    "create",
+    "alter",
+    "explain",
+    "insert",
+    "update",
+    "delete",
+    "merge",
+    "table",
+    "values",
+    "with",
+];
+
+/// 文の先頭になれる語で始まる式でも、値の位置の裸の語は拒否し、同名の変数を読まない。
+// tracked: #4609
+#[test]
+fn expressions_starting_with_a_statement_word_reject_the_value() {
+    let (core, _g, mut s) = world("sql4609-heads");
+    for head in STATEMENT_HEADS {
+        for body in [
+            "IF {h} = {v} THEN RETURN 'hit'; END IF; RETURN 'miss';",
+            "RETURN {h} || {v};",
+            "RETURN ({h} || {v});",
+            "t := {h} || {v}; RETURN t;",
+            "WHILE {h} = {v} LOOP RETURN 'x'; END LOOP; RETURN 'y';",
+            "RAISE NOTICE '%', {h} || {v}; RETURN 'y';",
+        ] {
+            let create = |value: &str| {
+                let body = body.replace("{h}", head).replace("{v}", value);
+                format!(
+                    "CREATE OR REPLACE FUNCTION f() RETURNS TEXT LANGUAGE plpgsql AS \
+                     $f$ DECLARE \"{head}\" text := 'a'; \"user\" text := 'VAR'; t text; \
+                     BEGIN {body} END $f$"
+                )
+            };
+            for (value, want) in [("'x'", "ok"), ("\"user\"", "ok"), ("user", "0A000")] {
+                let sql = create(value);
+                assert_eq!(code(&core, &mut s, &sql), want, "{sql}");
+            }
+        }
+    }
+}
+
+/// `PERFORM` の `FROM` の後は表の名前で、式の裸の語は値として拒否する。
+// tracked: #4609
+#[test]
+fn perform_reads_the_table_and_rejects_the_value() {
+    for name in ["plain_w"].into_iter().chain(WORDS) {
+        let (core, _g) = new_core(&format!("sql4609-perform-{name}"));
+        let mut s = session_for("alice");
+        for sql in [
+            "CREATE TABLE \"{n}\" (id BIGINT PRIMARY KEY, x TEXT)",
+            "DO $$ BEGIN PERFORM id FROM {n}; END $$",
+            "DO $$ BEGIN PERFORM id FROM {n} WHERE x = 'q'; END $$",
+            "DO $$ BEGIN PERFORM {n}.id FROM {n}; END $$",
+            "DO $$ BEGIN PERFORM count(*) FROM {n} a JOIN {n} b ON a.id = b.id; END $$",
+        ] {
+            let sql = sql.replace("{n}", name);
+            assert_eq!(code(&core, &mut s, &sql), "ok", "{sql}");
+        }
+    }
+    let (core, _g, mut s) = world("sql4609-perform-value");
+    for word in WORDS {
+        for sql in [
+            "DO $$ BEGIN PERFORM {w} FROM c; END $$",
+            "DO $$ BEGIN PERFORM {w}; END $$",
+            "DO $$ BEGIN PERFORM id FROM c WHERE \"user\" = {w}; END $$",
+            "DO $$ BEGIN PERFORM id FROM c WHERE \"user\" IS DISTINCT FROM {w}; END $$",
+        ] {
+            let sql = sql.replace("{w}", word);
+            assert_eq!(code(&core, &mut s, &sql), "0A000", "{sql}");
+        }
+    }
+}
+
+/// 再送の判定は送られた文で行うため、`SET ROLE` の後の同じ文も再送になり、最初の値を保つ。
+#[test]
+fn a_replay_after_set_role_keeps_the_first_value() {
+    let (core, _g, mut s) = role_world("sql4609-replay-role");
+    let mut op = session_for("alice");
+    op.bind_role_ids(1, 1);
+    for sql in ["GRANT INSERT ON c TO member", "GRANT INSERT ON c TO r_two"] {
+        assert_eq!(code(&core, &mut op, sql), "ok", "{sql}");
+    }
+    let insert = |op: &str| {
+        format!(
+            "INSERT INTO c (id, \"user\") SELECT 70, current_user FROM c WHERE id = 1 \
+             USING OPERATION_ID '{op}'"
+        )
+    };
+    let read = "SELECT \"user\" FROM c WHERE id = 70";
+    assert_eq!(code(&core, &mut s, &insert("role-1")), "ok");
+    assert_eq!(run(&core, &mut s, read), rows(&[&["member"]]));
+    assert_eq!(code(&core, &mut s, "SET ROLE r_two"), "ok");
+    assert_eq!(code(&core, &mut s, "SELECT current_user FROM c"), "ok");
+    assert_eq!(code(&core, &mut s, &insert("role-1")), "23505");
+    assert_eq!(run(&core, &mut s, read), rows(&[&["member"]]));
 }

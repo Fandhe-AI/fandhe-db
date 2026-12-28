@@ -1,4 +1,4 @@
-//! 裸の `user` 等が列・引数・変数の名前だった頃に保存された定義の互換性（SQL-37 のポインタ。Issue #4609）。
+//! 裸の `user` 等が列・引数・変数の名前だった頃に保存された定義の互換性（SQL-39 のポインタ。Issue #4609）。
 //! 保存済みの本文では、値ではなく同名の列・引数のまま読む。
 //!
 //! 現行の作成の入口は値の位置の裸の語を拒否するため、引用付きの本文で作ってから、カタログの本文を
@@ -181,5 +181,28 @@ fn stored_expressions_keep_the_unquoted_spelling_and_read_the_column() {
         assert_eq!(run_as_reader(&core, &insert(4, "four")), "ok", "{word}");
         let blocked = run_as_reader(&core, &insert(5, "blocked"));
         assert!(blocked.starts_with("42501"), "{word}: {blocked}");
+    }
+}
+
+/// `EXECUTE` の文字列は実行のたびに読むので、保存済みの関数でも値の位置の裸の語は拒否する。
+// tracked: #4609
+#[test]
+fn stored_dynamic_sql_rejects_the_bare_word() {
+    for word in SessionWord::ALL {
+        let word = word.as_str();
+        let setup = [
+            "CREATE TABLE c (id BIGINT PRIMARY KEY, {n} TEXT)",
+            "INSERT INTO c (id, {n}) VALUES (1, 'stored') USING OPERATION_ID 'o1'",
+            "CREATE FUNCTION f() RETURNS TEXT LANGUAGE plpgsql AS \
+             'DECLARE v text; BEGIN EXECUTE ''SELECT {n} FROM c'' INTO v; RETURN v; END'",
+        ];
+        let (core, _g) = seed(word, &setup);
+        let got = run(&core, "SELECT f()");
+        assert!(got.starts_with("0A000"), "{word}: {got}");
+        let sql = setup[2]
+            .replace("CREATE", "CREATE OR REPLACE")
+            .replace("{n}", &format!("\"{word}\""));
+        assert_eq!(run(&core, &sql), "ok", "{sql}");
+        assert_eq!(run(&core, "SELECT f()"), "[[Text(\"stored\")]]", "{word}");
     }
 }

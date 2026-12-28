@@ -1,12 +1,12 @@
 //! 引用付きの `"user"`・`"current_user"`・`"session_user"`・`"current_role"`・`"current_catalog"` は
-//! 名前であり、同じ文を普通の名前で書いたときと同じ結果になる（SQL-37 のポインタ。Issue #4609）。
+//! 名前であり、同じ文を普通の名前で書いたときと同じ結果になる（SQL-39 のポインタ。Issue #4609）。
 //!
 //! 対照（普通の名前）の文はすべて成功する。拒否の一致は、期待する SQLSTATE を持つ別の表で固定する。
 
 use engine::core::EngineCore;
 use engine::sql::mode::SessionState;
 
-use crate::sql3748_common::{ctx, new_core, session_for, tx_as, verdict};
+use crate::sql3748_common::{ctx, new_core, session_for, tx_as, tx_ok, verdict, wire_ext};
 
 const NAMES: [&str; 5] = [
     "user",
@@ -502,6 +502,9 @@ fn exported_ddl_restores_the_same_definitions() {
             "CREATE VIEW v2 AS SELECT {n}, count(*) AS k FROM {n} GROUP BY {n}",
             "CREATE VIEW v3 AS SELECT CASE WHEN id = 1 THEN 'q' ELSE {n} END FROM {n}",
             "CREATE MATERIALIZED VIEW m1 AS SELECT {n} FROM {n} WHERE {n} <> 'b'",
+            "CREATE FUNCTION fs() RETURNS TEXT LANGUAGE sql AS $$ SELECT max({n}) FROM {n} $$",
+            "CREATE FUNCTION fp() RETURNS TEXT LANGUAGE plpgsql AS \
+             $$ DECLARE v text; BEGIN SELECT max({n}) INTO v FROM {n}; RETURN v; END $$",
         ] {
             ok(&core, &mut s, &template.replace("{n}", &q));
         }
@@ -525,6 +528,13 @@ fn exported_ddl_restores_the_same_definitions() {
                 "rows [[SignedInteger(1), Text(\"a\")]]",
                 "{name}"
             );
+            for call in ["SELECT fs()", "SELECT fp()"] {
+                assert_eq!(
+                    verdict(&core.execute_sql_in_session(&ctx("alice"), s, call)),
+                    "rows [[Text(\"a\")]]",
+                    "{name}: {call}"
+                );
+            }
         }
     }
 }
@@ -570,5 +580,74 @@ fn quoted_identity_words_infer_parameters_like_ordinary_names() {
     assert!(control.iter().all(|l| !l.contains("|")), "{control:#?}");
     for name in NAMES {
         assert_eq!(run_all(name), control, "{name}");
+    }
+}
+
+/// SQL 標準形の本体は引用符を保って保存され、どの経路で作っても同じ列・表を読む。
+#[test]
+fn standard_function_bodies_read_the_quoted_names() {
+    let statements = [
+        "CREATE FUNCTION f1() RETURNS TEXT LANGUAGE sql BEGIN ATOMIC SELECT max({n}) FROM c; END",
+        "CREATE FUNCTION f2() RETURNS TEXT LANGUAGE sql BEGIN ATOMIC SELECT {n} FROM c WHERE {n} = 'y'; END",
+        "CREATE FUNCTION f4() RETURNS TEXT LANGUAGE sql BEGIN ATOMIC SELECT max(x) FROM {n}; END",
+        "CREATE FUNCTION f5() RETURNS TEXT LANGUAGE sql BEGIN ATOMIC SELECT max(x) AS {n} FROM {n}; END",
+        "CREATE FUNCTION f6() RETURNS TEXT LANGUAGE sql BEGIN ATOMIC \
+         UPDATE c SET {n} = 'w' WHERE {n} = 'x'; SELECT max({n}) FROM c; END",
+        "CREATE OR REPLACE FUNCTION f7() RETURNS TEXT LANGUAGE sql BEGIN ATOMIC \
+         SELECT CASE WHEN {n} = 'y' THEN {n} ELSE 'z' END FROM c WHERE id = 2; END",
+        "CREATE FUNCTION f8({n} TEXT) RETURNS TEXT AS upper({n})",
+    ];
+    for route in ["autocommit", "transaction", "extended"] {
+        let mut plain: Option<Vec<String>> = None;
+        for name in std::iter::once(PLAIN).chain(NAMES) {
+            let q = format!("\"{name}\"");
+            let (core, _g) = new_core(&format!("sql4609-standard-{route}-{name}"));
+            let mut s = session_for("alice");
+            for sql in [
+                "CREATE TABLE c (id BIGINT PRIMARY KEY, {n} TEXT)",
+                "INSERT INTO c (id, {n}) VALUES (1, 'x'), (2, 'y') USING OPERATION_ID 'o1'",
+                "CREATE TABLE {n} (id BIGINT PRIMARY KEY, x TEXT)",
+                "INSERT INTO {n} (id, x) VALUES (1, 'tbl') USING OPERATION_ID 'o2'",
+            ] {
+                ok(&core, &mut s, &sql.replace("{n}", &q));
+            }
+            let mut got = Vec::new();
+            for sql in statements {
+                let sql = sql.replace("{n}", &q);
+                let mut txn = core.new_session_transaction();
+                let created = match route {
+                    "autocommit" => {
+                        verdict(&core.execute_sql_in_session(&ctx("alice"), &mut s, &sql))
+                    }
+                    "transaction" => {
+                        tx_ok(&core, &mut s, &mut txn, "BEGIN");
+                        let out = verdict(&tx_as(&core, "alice", &mut s, &mut txn, &sql));
+                        tx_ok(&core, &mut s, &mut txn, "COMMIT");
+                        out
+                    }
+                    _ => verdict(&wire_ext(&core, "alice", &mut s, &mut txn, &sql)),
+                };
+                assert!(!is_error(&created), "{route}: {sql}: {created}");
+            }
+            for call in ["f1()", "f2()", "f4()", "f5()", "f6()", "f7()", "f8('a')"] {
+                let out = verdict(&core.execute_sql_in_session(
+                    &ctx("alice"),
+                    &mut s,
+                    &format!("SELECT {call}"),
+                ));
+                assert!(!is_error(&out), "{route} {name}: {call}: {out}");
+                got.push(out);
+            }
+            // 標準形の関数の書き出しは、名前によらず未対応。
+            let scope = engine::catalog::ddl_export::SchemaDdlScope::shared_and_tenant("alice");
+            assert!(core
+                .export_schema_ddl(&scope, |_| Ok::<(), ()>(()))
+                .is_err());
+            assert_eq!(
+                plain.get_or_insert_with(|| got.clone()),
+                &got,
+                "{route}: {name}"
+            );
+        }
     }
 }
