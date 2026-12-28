@@ -623,8 +623,6 @@ fn window_over_a_join_keeps_unsupported_forms_rejected() {
     for sql in [
         "SELECT s.id, row_number() OVER (ORDER BY g.gid) AS n FROM s JOIN g ON s.id = g.id ORDER BY n",
         "SELECT s.id, count(*) OVER () FROM s JOIN g ON s.id = g.id",
-        "SELECT * FROM (SELECT s.id, row_number() OVER (ORDER BY g.gid) AS n \
-         FROM s JOIN g ON s.id = g.id) c",
     ] {
         assert_eq!(code(&core, "alice", sql), "42601", "{sql}");
     }
@@ -1491,4 +1489,236 @@ fn join_window_specs_beyond_direction_stay_rejected() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+// ---- 派生表の本文に置いた呼び出し形 ------------------------------------------
+
+/// 単独の派生表と、JOIN の入力にする派生表の代表形（いずれも棚卸しの原文を利用者の表へ置き換えたもの）。
+const DERIVED_FORMS: [&str; 4] = [
+    "SELECT * FROM (SELECT id, unnest(arr) AS v, generate_subscripts(arr, 1) AS o FROM s) t \
+     ORDER BY id, o",
+    "SELECT g.label, t.v, t.o FROM g LEFT JOIN (SELECT id, unnest(arr) AS v, \
+     generate_subscripts(arr, 1) AS o FROM s) t ON g.id = t.id ORDER BY g.gid, t.o",
+    "SELECT s.name, con.label, con.v FROM s JOIN (SELECT s.id, g.label, unnest(s.arr) AS v, \
+     generate_subscripts(s.arr, 1) AS o FROM s JOIN g ON s.id = g.id) con ON s.id = con.id \
+     ORDER BY s.id, con.label, con.o",
+    "SELECT * FROM (SELECT s.id, g.label, row_number() OVER (PARTITION BY s.name ORDER BY g.gid) \
+     AS attnum FROM s JOIN g ON s.id = g.id) c WHERE c.attnum = 1 ORDER BY id",
+];
+
+#[test]
+fn derived_table_with_select_list_srfs_is_read_like_a_table() {
+    let (core, _g) = open();
+    let sql = DERIVED_FORMS[0];
+    assert_eq!(names(&core, "alice", sql), ["id", "v", "o"]);
+    assert_eq!(
+        rows(&core, "alice", sql),
+        vec![
+            vec![i(1), i(10), i(1)],
+            vec![i(1), i(20), i(2)],
+            vec![i(1), i(30), i(3)],
+            vec![i(4), i(7), i(1)],
+            vec![i(4), N, i(2)],
+            vec![i(4), i(9), i(3)],
+        ]
+    );
+    assert_eq!(
+        rows(
+            &core,
+            "alice",
+            "SELECT t.id, t.v FROM (SELECT id, unnest(arr) AS v FROM s WHERE id > 1) t \
+             WHERE t.v > 7 ORDER BY t.id, t.v"
+        ),
+        vec![vec![i(4), i(9)]]
+    );
+    assert_eq!(
+        rows(
+            &core,
+            "alice",
+            "SELECT count(*) FROM (SELECT unnest(arr) FROM s) t"
+        ),
+        vec![vec![n(6)]]
+    );
+    let sql = "SELECT * FROM (SELECT unnest(arr), id FROM s) t(x, y) ORDER BY y, x LIMIT 2";
+    assert_eq!(names(&core, "alice", sql), ["x", "y"]);
+    assert_eq!(
+        rows(&core, "alice", sql),
+        vec![vec![i(10), i(1)], vec![i(20), i(1)]]
+    );
+    // 同じ関数名の 2 列は名前で引けない。
+    // intentional: docs/design/system-catalog-tenant-boundary.md
+    assert_eq!(
+        code(
+            &core,
+            "alice",
+            "SELECT unnest FROM (SELECT unnest(arr), unnest(tags) FROM s) t"
+        ),
+        "42702"
+    );
+    // 本文が結合でも同じ。
+    assert_eq!(
+        rows(
+            &core,
+            "alice",
+            "SELECT * FROM (SELECT g.label, unnest(s.arr) AS v FROM s JOIN g ON s.id = g.id) t \
+             WHERE t.label = 'uno' ORDER BY v"
+        ),
+        vec![
+            vec![t("uno"), i(10)],
+            vec![t("uno"), i(20)],
+            vec![t("uno"), i(30)]
+        ]
+    );
+}
+
+#[test]
+fn derived_table_with_select_list_srfs_is_a_join_input() {
+    let (core, _g) = open();
+    let got = rows(&core, "alice", DERIVED_FORMS[1]);
+    // `two` の相手は空配列だけなので NULL 補完になる。
+    assert_eq!(got.len(), 10);
+    assert_eq!(got.first(), Some(&vec![t("one"), i(10), i(1)]));
+    assert_eq!(got.last(), Some(&vec![t("two"), N, N]));
+
+    let got = rows(&core, "alice", DERIVED_FORMS[2]);
+    assert_eq!(got.len(), 9);
+    assert_eq!(got.first(), Some(&vec![t("a"), t("one"), i(10)]));
+
+    // 同じ文で 2 個の派生表。
+    let got = rows(
+        &core,
+        "alice",
+        "SELECT a.id, a.v, b.tag FROM (SELECT id, unnest(arr) AS v, generate_subscripts(arr, 1) AS o \
+         FROM s) a JOIN (SELECT id, unnest(tags) AS tag, generate_subscripts(tags, 1) AS o FROM s) b \
+         ON a.id = b.id AND a.o = b.o ORDER BY a.id, a.o",
+    );
+    assert_eq!(
+        got,
+        vec![
+            vec![i(1), i(10), t("x")],
+            vec![i(1), i(20), t("y")],
+            vec![i(4), i(7), N],
+            vec![i(4), N, t("q r")],
+        ]
+    );
+}
+
+#[test]
+fn derived_table_with_a_join_window_can_be_filtered_and_sorted() {
+    let (core, _g) = open();
+    let sql = DERIVED_FORMS[3];
+    assert_eq!(names(&core, "alice", sql), ["id", "label", "attnum"]);
+    assert_eq!(
+        rows(&core, "alice", sql),
+        vec![
+            vec![i(1), t("one"), n(1)],
+            vec![i(2), t("two"), n(1)],
+            vec![i(4), t("four"), n(1)],
+        ]
+    );
+}
+
+#[test]
+fn derived_call_forms_never_read_a_table_hidden_by_a_cte() {
+    let (core, _g) = open();
+    // intentional: docs/design/system-catalog-tenant-boundary.md
+    for sql in [
+        "WITH s AS (SELECT id, arr FROM s) SELECT * FROM (SELECT unnest(arr) FROM s) t",
+        "WITH S AS (SELECT gid, id FROM g) SELECT * FROM (SELECT unnest(arr) FROM s) t",
+        "WITH g AS (SELECT gid, id FROM g) SELECT * FROM \
+         (SELECT s.id, row_number() OVER (ORDER BY g.gid) FROM s JOIN g ON s.id = g.id) c",
+    ] {
+        assert_eq!(code(&core, "alice", sql), "0A000", "{sql}");
+    }
+}
+
+// 受理しない形は内部エラーにならず、書き込みも起きない（PostgreSQL は受理する）。
+// tracked: #4533
+#[test]
+fn derived_call_forms_stay_rejected_in_unsupported_positions() {
+    let (core, _g) = open();
+    let srf = "(SELECT id, unnest(arr) AS v FROM s) t";
+    let window = "(SELECT s.id, row_number() OVER (ORDER BY g.gid) AS n \
+                  FROM s JOIN g ON s.id = g.id) t";
+    let mut statements = vec![
+        format!("SELECT g.gid FROM g JOIN {window} ON g.id = t.id"),
+        format!("EXPLAIN SELECT * FROM {srf}"),
+        format!("EXPLAIN SELECT g.gid FROM g JOIN {srf} ON g.id = t.id"),
+        format!("CREATE VIEW v AS SELECT * FROM {srf}"),
+        format!("CREATE TABLE copy_s AS SELECT * FROM {srf}"),
+        format!("SELECT id FROM g WHERE id IN (SELECT id FROM {srf})"),
+        format!("INSERT INTO g (gid, id) SELECT v, id FROM {srf}"),
+        "WITH w AS (SELECT id, unnest(arr) FROM s) SELECT * FROM w".to_string(),
+        "SELECT * FROM (SELECT * FROM (SELECT unnest(arr) FROM s) a) b".to_string(),
+        "SELECT g.gid FROM g JOIN (SELECT id, unnest(arr) AS v FROM s ORDER BY v) t \
+         ON g.id = t.id"
+            .to_string(),
+        "SELECT g.gid FROM g JOIN (SELECT id, unnest(arr) AS v FROM s LIMIT 2) t ON g.id = t.id"
+            .to_string(),
+    ];
+    for sql in statements.drain(..) {
+        let mut session = SessionState::default();
+        session.allow_ddl();
+        let err = core
+            .execute_sql_in_session(&ctx("alice"), &mut session, &sql)
+            .expect_err(&sql);
+        assert_ne!(err.wire_code(), "XX000", "{sql}: {err}");
+        assert!(!err.to_string().contains('\u{1}'), "{sql}: {err}");
+    }
+    assert_eq!(code(&core, "alice", "SELECT * FROM copy_s"), "42P01");
+    assert_eq!(code(&core, "alice", "SELECT * FROM v"), "42P01");
+    assert_eq!(rows(&core, "alice", "SELECT gid FROM g").len(), 4);
+}
+
+#[test]
+fn derived_call_forms_ignore_invisible_rows_and_enforce_the_row_cap() {
+    let (core, _g) = open();
+    let before: Vec<_> = DERIVED_FORMS
+        .iter()
+        .map(|q| rows(&core, "alice", q))
+        .collect();
+    add_other_tenants(&core);
+    for (sql, expected) in DERIVED_FORMS.iter().zip(before) {
+        assert_eq!(rows(&core, "alice", sql), expected, "{sql}");
+    }
+
+    let (core, _g) = open_with(|c| c.with_result_limits(ResultLimits::new(5)));
+    // alice の展開後の行数は 6。外側の `LIMIT` に依らない。
+    for sql in [
+        "SELECT * FROM (SELECT unnest(arr) FROM s) t LIMIT 1",
+        "SELECT g.gid FROM g JOIN (SELECT id, unnest(arr) AS v FROM s) t ON g.id = t.id LIMIT 1",
+    ] {
+        assert_eq!(code(&core, "alice", sql), "54000", "{sql}");
+    }
+}
+
+#[test]
+fn derived_call_forms_work_in_explicit_and_ddl_transactions() {
+    let (core, _g) = open();
+    for ddl in [false, true] {
+        let mut session = SessionState::default();
+        session.allow_ddl();
+        let mut txn = core.new_session_transaction();
+        let mut step = |sql: &str| {
+            core.execute_sql_in_txn(&ctx("alice"), &mut session, &mut txn, sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e}"))
+        };
+        step("BEGIN");
+        if ddl {
+            step("CREATE TABLE fresh (id int PRIMARY KEY, arr int[])");
+            step("INSERT INTO fresh VALUES (1, '{5,6}')");
+            step("ALTER TABLE g ADD COLUMN extra int[]");
+            for sql in [
+                "SELECT * FROM (SELECT id, unnest(arr) AS v FROM fresh) t ORDER BY v",
+                "SELECT g.gid FROM g JOIN (SELECT id, unnest(arr) AS v FROM fresh) t ON g.id = t.id",
+                "SELECT * FROM (SELECT gid, unnest(extra) AS v FROM g) t",
+            ] {
+                step(sql);
+            }
+        }
+        for sql in DERIVED_FORMS {
+            step(sql);
+        }
+        step("ROLLBACK");
+    }
 }
