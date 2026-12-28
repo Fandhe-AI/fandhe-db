@@ -25,9 +25,20 @@ fn session() -> SessionState {
 }
 
 fn run(core: &EngineCore, sql: &str) -> String {
+    run_as(core, session(), sql)
+}
+
+/// ポリシーの対象になる接続（DDL 権限なし）で流す。
+fn run_as_reader(core: &EngineCore, sql: &str) -> String {
+    let mut s = SessionState::default();
+    assert!(s.bind_resolution_tenant(TENANT));
+    s.set_session_user("login_u");
+    run_as(core, s, sql)
+}
+
+fn run_as(core: &EngineCore, mut s: SessionState, sql: &str) -> String {
     let ctx = PolicyContext::with_visibilities(TENANT, [Visibility::Public, Visibility::Private])
         .expect("valid tenant");
-    let mut s = session();
     core.load_session_udfs(&ctx, &mut s)
         .expect("load functions");
     match core.execute_sql_in_session(&ctx, &mut s, sql) {
@@ -115,12 +126,13 @@ fn stored_expressions_keep_the_unquoted_spelling_and_read_the_column() {
             for sql in [
                 "CREATE TABLE c (id BIGINT PRIMARY KEY, {n} TEXT CHECK ({n} <> 'bad'), \
                  g TEXT GENERATED ALWAYS AS (upper({n})) STORED)",
-                "CREATE INDEX ie ON c (lower({n}))",
+                "CREATE UNIQUE INDEX ie ON c (lower({n}))",
                 "CREATE INDEX ip ON c (id) WHERE {n} = 'one'",
-                "CREATE POLICY p ON c USING ({n} <> 'hidden')",
+                "CREATE POLICY p ON c USING ({n} = 'one') WITH CHECK ({n} <> 'blocked')",
+                "ALTER TABLE c ENABLE ROW LEVEL SECURITY",
                 "CREATE VIEW v AS SELECT id, {n} FROM c WHERE {n} = 'one'",
                 "CREATE VIEW vm AS SELECT max({n}) AS m FROM c",
-                "CREATE MATERIALIZED VIEW mv AS SELECT {n} FROM c WHERE {n} = 'none'",
+                "CREATE MATERIALIZED VIEW mv AS SELECT {n} FROM c WHERE {n} = 'one'",
             ] {
                 let sql = sql.replace("{n}", &format!("\"{word}\""));
                 assert_eq!(run(&core, &sql), "ok", "{sql}");
@@ -148,17 +160,26 @@ fn stored_expressions_keep_the_unquoted_spelling_and_read_the_column() {
         assert_eq!(run(&core, &insert(1, "one")), "ok");
         assert_eq!(run(&core, &insert(2, "two")), "ok");
         assert!(run(&core, &insert(3, "bad")).starts_with("23514"), "{word}");
+        assert!(run(&core, &insert(3, "ONE")).starts_with("23505"), "{word}");
         for (sql, want) in [
-            (
-                "SELECT g FROM c ORDER BY id",
-                "[[Text(\"ONE\")], [Text(\"TWO\")]]",
-            ),
+            // ポリシーの `USING` は列の値で絞る。
+            ("SELECT g FROM c", "[[Text(\"ONE\")]]"),
             ("SELECT id FROM v", "[[SignedInteger(1)]]"),
-            ("SELECT m FROM vm", "[[Text(\"two\")]]"),
+            ("SELECT m FROM vm", "[[Text(\"one\")]]"),
             ("SELECT count(*) FROM mv", "[[Integer(0)]]"),
             ("REFRESH MATERIALIZED VIEW mv", "ok"),
+            ("SELECT count(*) FROM mv", "[[Integer(1)]]"),
         ] {
             assert_eq!(run(&core, sql), want, "{word}: {sql}");
         }
+        // ポリシーの `USING` は列で絞り、`WITH CHECK` は列の値で拒否する。
+        assert_eq!(
+            run_as_reader(&core, "SELECT id FROM c ORDER BY id"),
+            "[[SignedInteger(1)]]",
+            "{word}"
+        );
+        assert_eq!(run_as_reader(&core, &insert(4, "four")), "ok", "{word}");
+        let blocked = run_as_reader(&core, &insert(5, "blocked"));
+        assert!(blocked.starts_with("42501"), "{word}: {blocked}");
     }
 }

@@ -499,6 +499,8 @@ fn definitions_and_constant_positions_reject_without_side_effects() {
         "DO 'BEGIN UPDATE c SET \"user\" = {w}; END'",
         "DO $$ BEGIN EXECUTE 'UPDATE c SET \"user\" = {w}'; END $$",
         "CREATE SCHEMA k CREATE TABLE t (a TEXT) CREATE VIEW v AS SELECT {w} FROM t",
+        "CREATE TRIGGER t2 BEFORE INSERT ON c FOR EACH ROW WHEN (NEW.id = 1 AND {w} = 'a') \
+         EXECUTE FUNCTION e()",
         "INSERT INTO c (id, \"user\") VALUES (1, 'q') ON CONFLICT ({w}) DO NOTHING \
          USING OPERATION_ID 'r1'",
         "DELETE FROM d WHERE x = {w} USING OPERATION_ID 'r1' PARTITIONED",
@@ -529,6 +531,76 @@ fn definitions_and_constant_positions_reject_without_side_effects() {
     );
 }
 
+/// 明示 Tx の中と拡張クエリの経路でも、定義は拒否して何も残さない。
+// tracked: #4609
+#[test]
+fn definitions_are_rejected_in_transactions_and_extended_queries() {
+    let templates = [
+        "CREATE VIEW v AS SELECT id FROM c WHERE \"user\" = {w}",
+        "CREATE MATERIALIZED VIEW v AS SELECT {w} FROM c",
+        "CREATE TABLE v (id BIGINT PRIMARY KEY, t TEXT CHECK (t <> {w}))",
+        "CREATE TABLE v (id BIGINT PRIMARY KEY, t TEXT DEFAULT {w})",
+        "CREATE INDEX v ON c (lower({w}))",
+        "CREATE POLICY v ON c USING (\"user\" = {w})",
+        "CREATE FUNCTION v() RETURNS TEXT LANGUAGE sql AS 'SELECT {w}'",
+        "CREATE FUNCTION v() RETURNS TEXT LANGUAGE plpgsql AS 'BEGIN RETURN {w}; END'",
+        "DO 'BEGIN UPDATE c SET \"user\" = {w}; END'",
+    ];
+    let (core, _g, mut s) = world("sql4609-reject-txn");
+    for template in templates {
+        let sql = template.replace("{w}", "user");
+        let mut txn = core.new_session_transaction();
+        tx_ok(&core, &mut s, &mut txn, "BEGIN");
+        let got = verdict(&tx_as(&core, "alice", &mut s, &mut txn, &sql));
+        assert!(got.starts_with("0A000"), "{sql}: {got}");
+        tx_ok(&core, &mut s, &mut txn, "ROLLBACK");
+        let got = verdict(&wire_ext(&core, "alice", &mut s, &mut txn, &sql));
+        assert!(got.starts_with("0A000"), "{sql}: {got}");
+    }
+    // 同じ名前の定義がどれも残っていない。
+    for sql in [
+        "CREATE VIEW v AS SELECT id FROM c",
+        "CREATE POLICY v ON c USING (id > 0)",
+        "CREATE FUNCTION v() RETURNS BIGINT LANGUAGE sql AS 'SELECT count(*) FROM c'",
+    ] {
+        assert_eq!(code(&core, &mut s, sql), "ok", "{sql}");
+    }
+    assert_eq!(
+        run(&core, &mut s, "SELECT \"user\" FROM c ORDER BY id"),
+        rows(&[&["SENT_B"], &["SENT_A"]])
+    );
+}
+
+/// 自テナントの SCHEMA の表のトリガでも、`WHEN` の値と修飾なしの列は拒否する。
+// tracked: #4609
+#[test]
+fn trigger_when_rejects_the_value_and_unqualified_names() {
+    let (core, _g, mut s) = world("sql4609-when");
+    for sql in [
+        "CREATE SCHEMA s",
+        "CREATE TABLE s.t (id BIGINT PRIMARY KEY, \"user\" TEXT, plain_w TEXT)",
+        "CREATE FUNCTION tg() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'",
+    ] {
+        assert_eq!(code(&core, &mut s, sql), "ok", "{sql}");
+    }
+    let create = |when: &str| {
+        format!(
+            "CREATE TRIGGER t1 BEFORE INSERT ON s.t FOR EACH ROW WHEN ({when}) \
+             EXECUTE FUNCTION tg()"
+        )
+    };
+    for when in [
+        "NEW.user = current_user",
+        "NEW.user IS DISTINCT FROM user",
+        "user = 'x'",
+        "\"user\" = 'x'",
+        "plain_w = 'x'",
+    ] {
+        assert_eq!(code(&core, &mut s, &create(when)), "0A000", "{when}");
+    }
+    assert_eq!(code(&core, &mut s, &create("NEW.user = 'x'")), "ok");
+}
+
 /// 名前の位置の裸の語は、普通の名前と同じに受理する（以前から動いていた文を変えない）。
 // tracked: #4609
 #[test]
@@ -552,6 +624,12 @@ fn bare_words_in_name_positions_behave_like_ordinary_names() {
         "ALTER TABLE c ALTER COLUMN {w} SET DEFAULT 'q'",
         "CREATE VIEW v ({w}) AS SELECT id FROM c",
         "SELECT v.{w} FROM v",
+        "CREATE VIEW v2 AS SELECT upper(b) AS {w} FROM c",
+        "SELECT v2.{w} FROM v2",
+        "CREATE VIEW v3 AS SELECT count(*) AS {w} FROM c",
+        "SELECT v3.{w} FROM v3",
+        "CREATE VIEW v4 AS SELECT id, b FROM c {w} ORDER BY id LIMIT 3",
+        "SELECT id FROM v4",
         "CREATE TABLE {w} (id BIGINT PRIMARY KEY, x TEXT)",
         "INSERT INTO {w} (id, x) VALUES (1, 'a') USING OPERATION_ID 'n4'",
         "SELECT x FROM {w}",

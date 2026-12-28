@@ -23,6 +23,16 @@ Q SELECT current_user() FROM c
 Q BEGIN
 Q DECLARE cur CURSOR FOR SELECT user::text FROM c
 Q ROLLBACK
+# === 語によらない式の制限（各組の 2 行目以降は普通の列・ほかの関数の対照）
+Q SELECT k FROM d WHERE current_catalog::text = current_database()::text ORDER BY k
+Q SELECT k FROM d WHERE x::text = current_database()::text ORDER BY k
+Q SELECT k FROM d WHERE current_schema()::text = current_database()::text ORDER BY k
+Q SELECT k FROM d WHERE current_catalog = current_database() ORDER BY k
+Q SELECT k FROM d WHERE x = current_database() ORDER BY k
+Q SELECT length(user::text)::bigint FROM d WHERE k = 1
+Q SELECT length(x::text)::bigint FROM d WHERE k = 1
+Q SELECT length(user::text) FROM d WHERE k = 1
+Q SELECT length(x::text) FROM d WHERE k = 1
 # === 名前の位置（PG17 は予約語として構文エラー）
 Q SELECT id FROM c user
 Q SELECT id AS user FROM c ORDER BY id
