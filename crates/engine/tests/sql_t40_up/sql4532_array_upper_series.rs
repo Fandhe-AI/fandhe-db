@@ -1499,3 +1499,127 @@ fn integer_equality_on_a_recursive_working_table_column() {
         );
     }
 }
+
+/// `current_schema()` の受理と、整数の等値・派生表の `$n` の併用。
+fn schema_fn_world(label: &str) -> (EngineCore, crate::temp_db::CleanupGuard) {
+    let (core, g) = integer_world(label);
+    auto(
+        &core,
+        "alice",
+        "INSERT INTO a (id, n, s) VALUES (4, 10, 'public')",
+    );
+    auto(&core, "alice", "INSERT INTO b (id, n) VALUES (4, 10)");
+    (core, g)
+}
+
+const JOINED_DERIVED: &str = "FROM a JOIN (SELECT x.id AS did FROM b AS x JOIN b AS y USING (id)) \
+     AS d ON a.id = d.did";
+
+#[test]
+fn join_select_list_schema_function_combines_with_an_integer_equality() {
+    let (core, _g) = schema_fn_world("sql4532-schemafn-int");
+    let mut s = session_for("alice");
+    let from = "FROM a JOIN b ON a.id = b.id";
+    for (sql, expected) in [
+        (
+            format!("SELECT current_schema(), a.s {from} WHERE a.n = 10"),
+            "rows [[Text(\"public\"), Text(\"x\")], [Text(\"public\"), Text(\"public\")]]",
+        ),
+        (
+            format!(
+                "SELECT current_schema(), a.s {from} WHERE a.s = current_schema() AND a.n = 10"
+            ),
+            "rows [[Text(\"public\"), Text(\"public\")]]",
+        ),
+    ] {
+        assert_eq!(run(&core, &mut s, &sql), expected, "{sql}");
+        assert_eq!(bound(&core, &sql, &[]), expected, "{sql}");
+    }
+}
+
+/// JOIN の選択リストの `current_schema()` は、派生表を持つ `FROM` では受理しない（`$n` の有無・
+/// 拡張クエリによらず同じ固定の拒否）。派生表の中の呼び出しも同じ。
+// intentional: docs/design/system-catalog-tenant-boundary.md
+// tracked: #4530
+#[test]
+fn join_select_list_schema_function_with_a_derived_table_stays_rejected() {
+    let (core, _g) = schema_fn_world("sql4532-schemafn-derived");
+    let mut s = session_for("alice");
+    const FROM_ITEM: &str =
+        "42601|unsupported SQL syntax: expected keyword From, got Some(Punct('('))";
+    for (sql, values) in [
+        (
+            format!("SELECT current_schema(), a.s {JOINED_DERIVED}"),
+            vec![],
+        ),
+        (
+            format!("SELECT current_schema(), a.s {JOINED_DERIVED} WHERE a.n = 10"),
+            vec![],
+        ),
+        (
+            format!("SELECT current_schema(), a.s {JOINED_DERIVED} WHERE a.s = $1"),
+            vec![Some("public")],
+        ),
+        (
+            format!(
+                "SELECT current_schema(), a.s {JOINED_DERIVED} WHERE a.n = $1 \
+                 AND a.s = current_schema()"
+            ),
+            vec![Some("10")],
+        ),
+    ] {
+        if values.is_empty() {
+            assert_eq!(run(&core, &mut s, &sql), FROM_ITEM, "{sql}");
+        }
+        assert_eq!(bound(&core, &sql, &values), FROM_ITEM, "{sql}");
+    }
+    for sql in [
+        "SELECT * FROM (SELECT current_schema(), a.id FROM a JOIN b USING (id)) AS d",
+        "SELECT a.s FROM a JOIN (SELECT x.id AS did FROM a AS x JOIN b AS y USING (id) \
+         WHERE x.s = current_schema()) AS d ON a.id = d.did",
+    ] {
+        let expected =
+            "0A000|feature not supported: current_schema() is not supported in this context";
+        assert_eq!(run(&core, &mut s, sql), expected, "{sql}");
+        assert_eq!(bound(&core, sql, &[]), expected, "{sql}");
+    }
+}
+
+/// 派生表を含む文の外側の `WHERE` は、`<列> = $n` と 2 関数の条件を併用できる。
+#[test]
+fn outer_where_parameters_combine_with_schema_function_conditions() {
+    let (core, _g) = schema_fn_world("sql4532-schemafn-params");
+    let mut s = session_for("alice");
+    let int4 = "[Column(Scalar { name: \"n\", ty: Integer })]";
+    let text = "[Column(Scalar { name: \"s\", ty: Text })]";
+    for (predicate, value, kind) in [
+        ("a.n = $1 AND a.s = current_schema()", "10", int4),
+        ("a.s = current_schema() AND a.n = $1", "10", int4),
+        ("a.s = $1 AND current_schema() = a.s", "public", text),
+        (
+            "a.n = $1 AND a.s = ANY (current_schemas(false))",
+            "10",
+            int4,
+        ),
+        ("a.n = $1 AND a.s = (current_schemas(false))[1]", "10", int4),
+    ] {
+        let sql = format!("SELECT a.s {JOINED_DERIVED} WHERE {predicate}");
+        let literal = match kind {
+            k if k == text => sql.replace("$1", &format!("'{value}'")),
+            _ => sql.replace("$1", value),
+        };
+        let expected = "rows [[Text(\"public\")]]";
+        assert_eq!(run(&core, &mut s, &literal), expected, "{literal}");
+        assert_eq!(bound(&core, &sql, &[Some(value)]), expected, "{sql}");
+        let prepared = core.parse_sql_prepared(&sql).expect("parse");
+        assert_eq!(format!("{:?}", prepared.param_types()), kind, "{sql}");
+        for tenant in ["bob", "carol"] {
+            let out = core.execute_sql_in_session(&ctx(tenant), &mut session_for(tenant), &literal);
+            assert_eq!(
+                bound_as(&core, tenant, &sql, &[Some(value)]),
+                verdict(&out),
+                "{sql} ({tenant})"
+            );
+        }
+    }
+}

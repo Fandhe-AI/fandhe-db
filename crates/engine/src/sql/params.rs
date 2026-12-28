@@ -2757,8 +2757,9 @@ pub(crate) enum ParamPosition {
     /// LATERAL 派生表の本文の WHERE の `<内側列> <比較> $n`（Issue #3324）。型は本文の FROM の表
     /// （`table`）の列から引く（引けなければ `Text`）。
     LateralColumn { table: String, column: String },
-    /// 派生表と実表を JOIN する文の外側の WHERE の `<列> = $n`。型は候補の実表のうち列を持つものが
-    /// ちょうど 1 つのとき引く（それ以外は `Text`）。
+    /// 派生表と実表を JOIN する文の外側の WHERE の `<列> = $n`。型は候補の実表のうち列を持つものの型が
+    /// すべて同じとき引く（`USING`／`NATURAL` の統合列を含む。型が食い違う・列を引けない場合と、複数の
+    /// 表が持つ非対応の型は `Text`）。
     DerivedJoinColumn { tables: Vec<String>, column: String },
     /// `SELECT` の `WHERE` で `$n op $m`（両辺とも `$n`）の出現。型を決められない
     /// （Issue #2430。同じ番号の別の出現で決まればそれを使い、無ければ宣言型、
