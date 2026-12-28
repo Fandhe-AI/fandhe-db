@@ -412,7 +412,8 @@ fn meta_named(meta: &ColumnMeta, name: &str) -> ColumnMeta {
 /// 外側の式項目を本文の結果列（合成スキーマ）へ束縛する。
 /// - 受理: 組み込み関数だけの式と列参照（`*` との併用は不可）
 /// - 拒否: 本文が公開しない列（疑似列 `id` を含む）は `22000`、UDF 呼び出しは `42601`
-/// - `allow_schema_fns`: `current_schema` 系を許す（`join_schema_fn` が組む層だけが真にする）
+/// - `allow_schema_fns`: `current_schema` 系を許す（`origin = JoinWindow` の層で真。`join_schema_fn` と
+///   `join_window` が組む層）
 fn plan_items(
     body_columns: &[ColumnMeta],
     view_name: &str,

@@ -1636,6 +1636,7 @@ fn join_select_list_closed_shapes() {
 }
 
 /// 定数項目だけの選択リストでも、本文の `ORDER BY`・`USING` は列を選ぶ JOIN と同じ行数になる。
+// tracked: #4530
 #[test]
 fn join_constant_only_list_follows_the_column_form() {
     let (core, _g) = world("sql4530-join-const-only", false);
@@ -1660,7 +1661,7 @@ fn join_constant_only_list_follows_the_column_form() {
         &mut s,
         "SELECT a.id, current_schema() FROM public.n a JOIN public.m b ON a.id = b.id FOR UPDATE",
     );
-    assert!(!locked.starts_with("XX000"), "{locked}");
+    assert!(locked.starts_with("0A000|"), "{locked}");
 }
 
 /// 一時表どうしの JOIN は列を選べば読めるが、定数項目を持つ形は一時側へ振り分けず閉じる。
@@ -1724,6 +1725,51 @@ fn join_ordinals_after_clause_named_columns_point_to_the_same_column() {
         r.starts_with("42601|") && !r.contains("Number(\"1\")"),
         "{r}"
     );
+}
+
+/// 定数項目だけの選択リストでは、`having`・`group` という列の参照を句と数えない。
+/// 句の `GROUP BY`・`HAVING` は拒否のまま。
+// tracked: #4530
+#[test]
+fn join_constant_only_list_reads_clause_named_columns() {
+    let (core, _g) = world("sql4530-join-const-clause-names", false);
+    let mut s = session_for("alice");
+    for q in [
+        "CREATE TABLE a (id BIGINT PRIMARY KEY, having TEXT, group TEXT)",
+        "INSERT INTO a (id, having, group) VALUES (1, 'n', 'y'), (2, 'y', 'n')",
+        "CREATE TABLE b (id BIGINT PRIMARY KEY)",
+        "INSERT INTO b (id) VALUES (1), (2)",
+    ] {
+        auto(&core, "alice", q);
+    }
+    let from = "FROM a JOIN b ON a.id = b.id";
+    for (rest, count) in [
+        ("ORDER BY having", 2),
+        ("ORDER BY group DESC", 2),
+        ("WHERE having = 'n'", 1),
+        ("WHERE group = 'n' ORDER BY having LIMIT 1", 1),
+        (
+            "WHERE group = 'y' AND having = 'n' ORDER BY group, having",
+            1,
+        ),
+    ] {
+        let sql = format!("SELECT current_schema() {from} {rest}");
+        let want = cells(&vec![r#"[Text("public")]"#; count]);
+        assert_eq!(run(&core, &mut s, &sql), want, "{sql}");
+    }
+    for rest in [
+        "GROUP BY a.id",
+        "GROUP BY group",
+        "HAVING count > 0",
+        "WHERE having = 'n' GROUP BY a.id HAVING count > 0",
+    ] {
+        let sql = format!("SELECT current_schema() {from} {rest}");
+        let r = run(&core, &mut s, &sql);
+        assert!(
+            r.starts_with("42601|") || r.starts_with("0A000|"),
+            "{sql}: {r}"
+        );
+    }
 }
 
 /// `FROM` が派生表・`LATERAL` の JOIN は、定数項目が無ければ受理し、足すと拒否する。

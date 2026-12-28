@@ -753,6 +753,37 @@ fn joined_dml_negated_any_stays_closed() {
     );
 }
 
+/// 結合 DML の `FROM` の中の `JOIN ... ON` の葉は、2 関数を受理しない。何も書かない。
+// tracked: #4530
+// intentional: docs/design/system-catalog-tenant-boundary.md
+#[test]
+fn joined_dml_from_join_on_leaf_stays_closed() {
+    let (core, _g) = world("sql4530-dml-join-on-leaf", false);
+    let mut s = alice(&core);
+    let from = "public.m b JOIN public.m c ON b.id = c.id";
+    // 対照: 2 関数を足さない形は受理する。
+    let control = format!("DELETE FROM public.n USING {from} WHERE n.id = b.id RETURNING n.id");
+    assert!(!hit_ids(&core, &mut s, &control).is_empty(), "{control}");
+    for leaf in [
+        "c.ns = current_schema()",
+        "current_schema() = c.ns",
+        "c.ns = ANY (current_schemas(false))",
+        "c.ns = (current_schemas(false))[1]",
+    ] {
+        for sql in [
+            format!("UPDATE public.n SET ns = 'z' FROM {from} AND {leaf} WHERE n.id = b.id"),
+            format!("DELETE FROM public.n USING {from} AND {leaf} WHERE n.id = b.id"),
+        ] {
+            let r = run(&core, &mut s, &sql);
+            assert!(r.starts_with("42601|"), "{sql}: {r}");
+        }
+    }
+    assert_eq!(
+        rows(&core, BY_ID),
+        texts(&["public", "s0", "NULL", "other"])
+    );
+}
+
 #[test]
 fn merge_conditions_accept_schema_functions() {
     for (i, (sql, want)) in [

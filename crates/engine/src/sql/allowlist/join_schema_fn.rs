@@ -112,6 +112,35 @@ fn rewrite_keys(tail: &[Token], items: &[Item<'_>]) -> Option<Vec<Token>> {
     Some(out)
 }
 
+/// `tail` の深さ 0 に句としての `GROUP BY`・`HAVING` があるか。`group`・`having` は列名にも使うため、
+/// 後ろの並び（`BY`、JOIN の文法の `HAVING <項目名> <比較>`）で判定する。見落としても本文の `*` との
+/// 併用として `42601` になり、受理はしない。
+fn has_grouping_clause(tail: &[Token]) -> bool {
+    let mut depth = 0usize;
+    for (i, token) in tail.iter().enumerate() {
+        let next = tail.get(i.saturating_add(1));
+        match token {
+            Token::Punct('(' | '[') => depth = depth.saturating_add(1),
+            Token::Punct(')' | ']') => depth = depth.saturating_sub(1),
+            Token::Ident(n) if depth == 0 => {
+                let group_by = n.eq_ignore_ascii_case("GROUP")
+                    && matches!(next, Some(Token::Keyword(Keyword::By)));
+                let having = n.eq_ignore_ascii_case("HAVING")
+                    && matches!(next, Some(Token::Ident(_) | Token::QuotedNull(_)))
+                    && matches!(
+                        tail.get(i.saturating_add(2)),
+                        Some(Token::Punct('<' | '>' | '=') | Token::Ge | Token::Le)
+                    );
+                if group_by || having {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// 文が対象の形なら [`Statement::BufferedView`] を組む。対象外は `Ok(None)`。
 pub(super) fn try_build(
     tokens: &[Token],
@@ -173,14 +202,8 @@ pub(super) fn try_build(
     }
     // 列の項目が無い形は本文の射影が空になるため、`*` で束縛してから隠し列 1 つへ差し替える。
     let needs_row_column = body_columns.is_empty();
-    if needs_row_column {
-        let grouped = tail.iter().any(|t| {
-            matches!(t, Token::Ident(n)
-                if n.eq_ignore_ascii_case("GROUP") || n.eq_ignore_ascii_case("HAVING"))
-        });
-        if grouped {
-            return Ok(None);
-        }
+    if needs_row_column && has_grouping_clause(&tail) {
+        return Ok(None);
     }
     let mut body = vec![Token::Keyword(Keyword::Select)];
     if needs_row_column {
