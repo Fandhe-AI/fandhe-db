@@ -760,7 +760,7 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 | 同じく、挿入先に発火しうる `BEFORE` トリガがある（`DO UPDATE` は `BEFORE UPDATE` も） | PG は行ごとに採番とトリガを交互に実行し、値と行の対応が変わる |
 | `INSERT ... SELECT` の省略列が `SERIAL`・`IDENTITY`・SEQUENCE の `DEFAULT` | 採番の有無によらず `0A000`（本 Issue の前から）。PG は受理する |
 | 採番を持つ `INSERT ... SELECT` の `ON CONFLICT ... RETURNING` で、挿入先に発火しうるトリガがある（`DO UPDATE` は UPDATE 側と参照アクションの子表も） | 書き込み段が `RETURNING` 付きの UPSERT でトリガを発火しない（本 Issue の前から）。採番の前に拒否する。内側が 0 行でも同じ |
-| 採番を持つ `INSERT ... SELECT` の `RETURNING` に式項目がある | PG は定数の評価エラー（`1/0`・`n + 1/0`）を計画時に返し 0 消費。本実装の評価は書き込みの中なので、式項目は採番の前にすべて拒否する。内側が 0 行でも同じ。PG は `n + 1` などを受理する |
+| 採番を持つ `INSERT ... SELECT` の `RETURNING` に式項目がある | PG は定数の評価エラー（`1/0`・`n + 1/0`）を計画時に返し 0 消費。本実装の評価は書き込みの中なので、式項目は採番の前にすべて拒否する（定数だけの `1/0` は構文段の `42601`）。内側が 0 行でも同じ。PG は `n + 1` などを受理する |
 | 採番を持つ `INSERT ... SELECT` の `RETURNING` で、文脈が自テナントの `Private` 行を読めない（`engine` を直接使う場合だけ） | 書き込み段が返せない行は `XX000`。採番の前に同じエラーを返す。内側が 0 行の文と、全行が衝突する `DO NOTHING` も拒否する |
 | カーソル | `DECLARE` で行を確定するため、`FETCH` した行だけ消費する PG と数が合わない |
 | 一時表の走査の `EXPLAIN`・`COPY TO` | 一時コアと `COPY` の一時表経路へ先に振り分ける別経路 |
@@ -839,6 +839,9 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 | CTAS の後の `ROLLBACK` | 払い出した値は戻らない | 3 |
 | `RETURNING 1/0`・`RETURNING n + 1/0` | `22012` | 0 |
 | RLS 有効な表へ `row_security = off` のロールで挿入 | `42501` | 0 |
+| `b int NOT NULL` を省略して `SELECT nextval('s') FROM t`（3 行） | `23502` | 1 |
+| 同じ形で内側が 0 行 | 成功（0 行） | 0 |
+| `NOT NULL` の `n` へ省略列の `excluded.c` を代入する `DO UPDATE`（衝突なし・3 行） | 成功（3 行） | 3 |
 
 値・順・消費数の照合は `scripts/pg17_compare/select_sequence/insert_select.scn`（2026-12-28 の実行で一致）。
 
