@@ -1322,6 +1322,12 @@ fn parameters_on_merged_join_columns_take_the_column_type() {
         "CREATE TABLE m (id BIGINT PRIMARY KEY, n INTEGER, s TEXT)",
         "INSERT INTO e (id, n) VALUES (1, 10)",
         "INSERT INTO m (id, n, s) VALUES (1, 10, 'x')",
+        "CREATE TABLE g (id BIGINT PRIMARY KEY, s TEXT, flag BOOLEAN)",
+        "CREATE TABLE h (id BIGINT PRIMARY KEY, flag BOOLEAN)",
+        "CREATE TABLE k (id BIGINT PRIMARY KEY, n TEXT)",
+        "INSERT INTO g (id, s, flag) VALUES (1, 'x', true)",
+        "INSERT INTO h (id, flag) VALUES (1, true)",
+        "INSERT INTO k (id, n) VALUES (1, '10')",
     ] {
         auto(&core, "alice", q);
     }
@@ -1375,53 +1381,84 @@ fn parameters_on_merged_join_columns_take_the_column_type() {
             "10",
             "int4",
         ),
-        // 統合していない同名の列は曖昧のまま。
+        // 対応していない型の統合列は型を採らず、文字列リテラルの文と同じ応答。
         (
-            on_d("m JOIN e ON m.id = e.id", "m.id"),
-            "id = $1",
-            "1",
-            "int8",
-        ),
-        (
-            on_d("m JOIN e ON m.id = e.id", "m.id"),
-            "n = $1",
-            "10",
-            "int4",
+            "SELECT g.s FROM g JOIN h USING (flag) JOIN (SELECT x.id AS did FROM b AS x \
+             JOIN b AS y USING (id)) AS d ON g.id = d.did"
+                .to_string(),
+            "flag = $1",
+            "t",
+            "unmerged",
         ),
     ];
     for (base, predicate, value, kind) in cases {
         let sql = format!("{base} WHERE {predicate}");
         let literal = match kind {
-            "text" => sql.replace("$1", &format!("'{value}'")),
+            "text" | "unmerged" => sql.replace("$1", &format!("'{value}'")),
             _ => sql.replace("$1", value),
         };
         let expected = run(&core, &mut s, &literal);
-        let ambiguous = base.contains("m.id = e.id");
-        assert_eq!(
-            expected.starts_with("42702|"),
-            ambiguous,
-            "{literal}: {expected}"
-        );
+        // `FULL` の統合列だけが拒否で、ほかは 1 行を返す。
+        if base.contains("FULL JOIN") {
+            assert!(expected.starts_with("0A000|"), "{literal}: {expected}");
+        } else {
+            assert_eq!(expected, "rows [[Text(\"x\")]]", "{literal}");
+        }
         let out = bound(&core, &sql, &[Some(value)]);
         if out != expected {
             failures.push(format!("{sql}: {out} != {expected}"));
         }
+        for tenant in ["bob", "carol"] {
+            let literal =
+                core.execute_sql_in_session(&ctx(tenant), &mut session_for(tenant), &literal);
+            let out = bound_as(&core, tenant, &sql, &[Some(value)]);
+            if out != verdict(&literal) {
+                failures.push(format!("{sql} ({tenant}): {out}"));
+            }
+        }
         let types = core.parse_sql_prepared(&sql).expect("parse");
         let advertised = format!("{:?}", types.param_types());
         let want = match kind {
-            "int8" => "[Column(Scalar { name: \"id\", ty: BigInt })]".to_string(),
-            "int4" => "[Column(Scalar { name: \"n\", ty: Integer })]".to_string(),
-            _ => "[Column(Scalar { name: \"s\", ty: Text })]".to_string(),
+            "int8" => "[Column(Scalar { name: \"id\", ty: BigInt })]",
+            "int4" => "[Column(Scalar { name: \"n\", ty: Integer })]",
+            "text" => "[Column(Scalar { name: \"s\", ty: Text })]",
+            _ => "[Text]",
         };
         if advertised != want {
             failures.push(format!("{sql}: advertised {advertised}"));
         }
+    }
+    // 統合していない同名の列は曖昧のまま。型が非対応・食い違う場合も型のエラーにせず、Describe が `42702`。
+    let ambiguous = [
+        (on_d("m JOIN e ON m.id = e.id", "m.id"), "id = $1", "1"),
+        (on_d("m JOIN e ON m.id = e.id", "m.id"), "n = $1", "10"),
+        (on_d("m JOIN k ON m.id = k.id", "m.id"), "n = $1", "10"),
+        (
+            "SELECT g.s FROM g JOIN h ON g.id = h.id JOIN (SELECT x.id AS did FROM b AS x \
+             JOIN b AS y USING (id)) AS d ON g.id = d.did"
+                .to_string(),
+            "flag = $1",
+            "t",
+        ),
+    ];
+    for (base, predicate, value) in ambiguous {
+        let sql = format!("{base} WHERE {predicate}");
+        let prepared = core.parse_sql_prepared(&sql).expect("parse");
+        let described = core.describe_prepared_in_session(&session_for("alice"), &prepared);
+        assert_eq!(
+            described.expect_err("describe").wire_code(),
+            "42702",
+            "{sql}"
+        );
+        let out = bound(&core, &sql, &[Some(value)]);
+        assert!(out.starts_with("42702|"), "{sql}: {out}");
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// 再帰項の JOIN では、作業表の整数列の等値を受理し、整数でない列は拒否する。
 // intentional: docs/design/system-catalog-tenant-boundary.md
+// tracked: #4532
 #[test]
 fn integer_equality_on_a_recursive_working_table_column() {
     let (core, _g) = world("sql4532-rec-inteq", false);
@@ -1454,6 +1491,11 @@ fn integer_equality_on_a_recursive_working_table_column() {
     assert_eq!(q("n", "v = 1"), expected);
     for seed in ["t", "1.5"] {
         let out = q(seed, "w.v = 1");
-        assert!(out.starts_with("42601|"), "{seed}: {out}");
+        assert_eq!(
+            out,
+            "42601|unsupported SQL syntax: integer comparison in JOIN WHERE is only supported \
+             for integer columns",
+            "{seed}"
+        );
     }
 }

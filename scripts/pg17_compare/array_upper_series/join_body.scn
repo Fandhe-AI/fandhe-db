@@ -14,3 +14,9 @@ Q INSERT INTO seed4532 (id, n, t) VALUES (1, 1, 'q'), (2, 2, 'r')
 Q INSERT INTO link4532 (id, prev) VALUES (10, 1), (20, 2)
 Q WITH RECURSIVE w(i, v) AS (SELECT id, n FROM seed4532 UNION ALL SELECT link4532.id, w.v FROM w JOIN link4532 ON w.i = link4532.prev WHERE w.v = 1) SELECT i, v FROM w ORDER BY i
 Q WITH RECURSIVE w(i, v) AS (SELECT id, t FROM seed4532 UNION ALL SELECT link4532.id, w.v FROM w JOIN link4532 ON w.i = link4532.prev WHERE w.v = 1) SELECT i, v FROM w ORDER BY i
+# Issue #4532: JOIN の WHERE の整数でない数値の列・真偽値の列と整数リテラルの等値。
+Q CREATE TABLE ty4532 (id integer primary key, f double precision, num numeric(10,2), flag boolean)
+Q INSERT INTO ty4532 (id, f, num, flag) VALUES (1, 1, 1, true)
+Q SELECT a.id FROM ty4532 AS a JOIN ty4532 AS b USING (id) WHERE a.f = 1
+Q SELECT a.id FROM ty4532 AS a JOIN ty4532 AS b USING (id) WHERE a.num = 1
+Q SELECT a.id FROM ty4532 AS a JOIN ty4532 AS b USING (id) WHERE a.flag = 1
