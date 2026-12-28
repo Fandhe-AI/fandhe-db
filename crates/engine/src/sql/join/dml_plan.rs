@@ -334,10 +334,17 @@ fn qualify_leaf(
         JoinWherePredicate::Not(inner) => {
             JoinWherePredicate::Not(Box::new(qualify_leaf(inner, scope, relations, schemas)?))
         }
-        // 構文段は `SELECT` の JOIN でしか作らない葉（書き込みの結合条件は fail-closed）。
-        JoinWherePredicate::SchemaFn { .. } => {
-            return Err(internal("unexpected JOIN leaf in a DML condition"))
-        }
+        JoinWherePredicate::SchemaFn {
+            column,
+            op,
+            any,
+            rhs,
+        } => JoinWherePredicate::SchemaFn {
+            column: q(column)?,
+            op: *op,
+            any: *any,
+            rhs: rhs.clone(),
+        },
     })
 }
 

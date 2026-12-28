@@ -147,6 +147,7 @@ impl EngineCore {
             column_aliases,
             outer,
             session.udfs(),
+            false,
         )
         .map(Some)
     }
@@ -490,6 +491,7 @@ impl EngineCore {
             column_aliases,
             outer,
             session.udfs(),
+            false,
         )?;
         let processed =
             crate::sql::view_buffered::apply_outer(result, &plan, self.group_by_limits)?;
