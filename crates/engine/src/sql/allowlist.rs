@@ -13901,8 +13901,8 @@ impl<'a> Parser<'a> {
     }
 
     /// 現在位置（任意個の `(` を挟む）が引用付きの `"true"`・`"false"`・`"null"` か。
-    /// 引用の位置は、字句段が `current_schemas` の引数と `DISTINCT ON` のキー位置に残した印から
-    /// [`Self::new`] が記録する。
+    /// 引用の位置は、字句段が `current_schemas`・`set_config`・`current_setting` の引数と `DISTINCT ON`
+    /// のキー位置に残した印から [`Self::new`] が記録する。
     fn starts_with_quoted_keyword(&self) -> bool {
         let mut i = self.pos;
         while matches!(self.tokens.get(i), Some(Token::Punct('('))) {
@@ -13911,6 +13911,33 @@ impl<'a> Parser<'a> {
         self.quoted_null.contains(&i)
             && matches!(self.tokens.get(i), Some(Token::Ident(w))
                 if ["true", "false", "null"].iter().any(|k| w.eq_ignore_ascii_case(k)))
+    }
+
+    /// 定数を引数に取る関数の引数が引用付きの語（列参照）なら拒否する。定数として読む束縛段へ
+    /// 届かせないため、引数を読む前に呼ぶ。文言に入力値は載せない。
+    ///
+    /// - `set_config`: キーや位置によらず、定数でない引数と同じ `42601`（RLS-6）
+    /// - `current_setting`: FROM の無い SELECT は `42703`、それ以外は `0A000`
+    fn reject_quoted_keyword_argument(&self, name: &str) -> Result<(), SqlSurfaceError> {
+        if !self.starts_with_quoted_keyword() {
+            return Ok(());
+        }
+        match name.to_ascii_lowercase().as_str() {
+            "current_schemas" => Err(SqlSurfaceError::feature_not_supported(
+                "current_schemas() accepts only a boolean constant",
+            )),
+            "set_config" => Err(SqlSurfaceError::unsupported("set_config is not supported")),
+            "current_setting" => Err(
+                if matches!(self.tokens.first(), Some(Token::Keyword(Keyword::Select)))
+                    && is_from_less_select(&self.tokens)
+                {
+                    SqlSurfaceError::ColumnReferenceWithoutFrom
+                } else {
+                    crate::sql::session_settings::unsupported_here()
+                },
+            ),
+            _ => Ok(()),
+        }
     }
 
     /// 関数呼び出し式 `<name> '(' [expr {',' expr}] ')'` を解析する。呼び出し元は
@@ -14126,14 +14153,9 @@ impl<'a> Parser<'a> {
             || is_distance_fn_call
             || crate::sql::json_fn::is_json_fn_name(&name.to_ascii_lowercase());
         let is_schema_array_call = name.eq_ignore_ascii_case("current_schemas");
-        // 引用付きの真偽語・`NULL` は列参照。下の正規化で定数にしないよう、引数を読む前に拒否する。
-        if is_schema_array_call && self.starts_with_quoted_keyword() {
-            return Err(SqlSurfaceError::feature_not_supported(
-                "current_schemas() accepts only a boolean constant",
-            ));
-        }
         let mut args = Vec::new();
         if !matches!(self.peek(), Some(Token::Punct(')'))) {
+            self.reject_quoted_keyword_argument(&name)?;
             args.push(
                 self.parse_value_expr_with_null_context(depth + 1, allow_null_for_this_call)?,
             );
@@ -14143,6 +14165,10 @@ impl<'a> Parser<'a> {
                     return Err(SqlSurfaceError::TooManyArguments {
                         detail: crate::sql::udf_call::TOO_MANY_FUNCTION_ARGS_DETAIL,
                     });
+                }
+                // `current_schemas` の 2 個目以降は個数の誤り（`42883`）を保つ。
+                if !is_schema_array_call {
+                    self.reject_quoted_keyword_argument(&name)?;
                 }
                 args.push(
                     self.parse_value_expr_with_null_context(depth + 1, allow_null_for_this_call)?,
