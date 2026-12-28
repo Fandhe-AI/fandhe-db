@@ -592,6 +592,7 @@ impl EngineCore {
         session: &SessionState,
         txn: Option<&mut SessionTransaction<'e>>,
         sql: &str,
+        access_mode: crate::sql::transaction::TxnAccessMode,
     ) -> Result<Option<super::CopyPlan>, SqlSurfaceError> {
         let temp = session.temp_tables();
         if temp.is_empty() {
@@ -623,11 +624,9 @@ impl EngineCore {
         let epoch = temp.epoch();
         match stmt {
             crate::sql::allowlist::CopyStatement::From(v) => {
-                // Issue #1934・SQL-38 (3): 読み取り専用 Tx は一時表への `COPY FROM` も拒否する
+                // Issue #1934・SQL-38 (3): 読み取り専用の Tx・自動コミットは一時表への `COPY FROM` も拒否する
                 // （fail-closed。PostgreSQL と異なり一時表を除外しない）。
-                if txn.as_ref().and_then(|t| t.access_mode())
-                    == Some(crate::sql::transaction::TxnAccessMode::ReadOnly)
-                {
+                if access_mode == crate::sql::transaction::TxnAccessMode::ReadOnly {
                     return Err(SqlSurfaceError::ReadOnlySqlTransaction);
                 }
                 if v.operation_id.is_some() {
@@ -641,6 +640,7 @@ impl EngineCore {
                     txn_start,
                     None,
                     None,
+                    access_mode,
                 )?;
                 Ok(Some(match plan {
                     super::CopyPlan::From(copy) => super::CopyPlan::From(copy.with_temp(

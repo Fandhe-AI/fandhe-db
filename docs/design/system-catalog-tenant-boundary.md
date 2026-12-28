@@ -421,7 +421,7 @@ PostgreSQL 17.11（`scripts/pg17_compare/srf_call_forms/`。派生表の形は `
 | `extra_float_digits` | 可 | 1〜3 の整数（既定 1。出力はどれも最短往復表記） | -15〜0 | その他 |
 | `application_name` | 可 | 任意（既定は空） | なし | なし |
 | `standard_conforming_strings` | 可 | 真を表す語（`on`） | 偽を表す語 | その他 |
-| `transaction_read_only` | 不可 | レプリカか、実行中の Tx が READ ONLY なら `on` | — | — |
+| `transaction_read_only` | 不可 | `session_settings::transaction_read_only` の値（#4627） | — | — |
 | `default_transaction_read_only` | 不可 | `SET SESSION CHARACTERISTICS` の既定が READ ONLY なら `on` | — | — |
 
 - `application_name` は PG17 と同じ順（63 バイトで文字境界に切り詰め、印字可能 ASCII 以外のバイトを `\xNN`）で
@@ -437,9 +437,9 @@ PostgreSQL 17.11（`scripts/pg17_compare/srf_call_forms/`。派生表の形は `
 - 上の表の「対応できない値」は、受理して黙って無視する形を作らないために拒否する。二重引用符の値の制限は字句解析が
   引用識別子を識別子とハイフン区切りの語に限るためで、空白などを含む値は単一引用符で指定できる。
 - `client_min_messages` は通知の下限として作用する（`INFO` は常に送る。エラー応答は対象外）。
-- `transaction_read_only` は実際に書き込みを拒否する状態だけを `on` と返す。セッション既定の READ ONLY は
-  自動コミットの文に効かないため、Tx の外では `off` になる。自動コミットへの適用は SQL-38 の契約変更になるので
-  #3562 に残す。
+- `transaction_read_only` は実際に書き込みを拒否する状態だけを `on` と返す。値の求め方は
+  [explicit-transaction.md](explicit-transaction.md)「既定 READ ONLY の自動コミット・暗黙のトランザクション」。
+  #4627 の後も `target_session_attrs` の判定は変わらない（`scripts/target_session_attrs_compare.sh` で確認）。
 - 一覧に無い名前の `SHOW <名前>` は、禁止名と区別せず `42704`（固定文言）。`SHOW ALL` とその他の形は `42601`。
   未知の名前の `SET` は `42601` のままで、文言から名前を外した。
 - `pg_is_in_recovery()` は P4 の関数と同じ位置（FROM の無い SELECT）で受理し、レプリカで `true`。予約名にした。
@@ -471,7 +471,6 @@ PG17.11 との差（`scripts/pg17_compare/general_settings/`。受け皿は #356
 | `application_name` の切り詰めの `NOTICE`（`42622`） | 送る | 送らない |
 | `application_name` の ParameterStatus（起動時・`SET` の後） | 送る（`GUC_REPORT`） | 送らない |
 | 起動パラメータ `options` の `-c application_name=...` | 反映する | 読み捨てる |
-| 既定 READ ONLY の後の Tx の外の `transaction_read_only` | `on` | `off` |
 
 libpq の実測（`scripts/target_session_attrs_compare.sh`。`postgres:17.11` の psql）。
 

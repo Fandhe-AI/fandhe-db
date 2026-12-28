@@ -71,6 +71,7 @@ impl EngineCore {
         ctx: &PolicyContext,
         session: &mut SessionState,
         parsed: &super::ParsedSql,
+        access_mode: crate::sql::transaction::TxnAccessMode,
     ) -> Result<crate::sql::SqlOutcome, SqlSurfaceError> {
         let super::ParsedSql::LockingSelect(locking) = parsed else {
             return Err(SqlSurfaceError::Internal {
@@ -78,6 +79,7 @@ impl EngineCore {
             });
         };
         let mut txn = self.new_session_transaction();
+        txn.enter_autocommit_block_with(access_mode);
         match locking.locking().writer_wait() {
             WriterWait::Block => txn.begin_implicit_with(&self.storage, session, false)?,
             WriterWait::NoWait => txn.begin_implicit_with(&self.storage, session, true)?,

@@ -804,6 +804,8 @@ fn post_auth_loop<'e, S: WireStream>(
                         // 失敗したら本文を実行せず、`XX000` と失敗状態の `ReadyForQuery` を返す。
                         if let Err(e) = engine.refresh_session_udfs_in_txn(ctx, session, txn) {
                             crate::simple_query::revert_carried_settings(session, carried.as_ref());
+                            // 引き継いだ区間はここで終わる（`execute_and_respond` を通らない）。
+                            txn.leave_autocommit_block();
                             crate::simple_query::respond_refresh_failure(stream, session, txn, &e)?;
                             stream.flush()?;
                             continue;

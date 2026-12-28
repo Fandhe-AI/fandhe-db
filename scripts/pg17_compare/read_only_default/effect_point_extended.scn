@@ -1,0 +1,108 @@
+# Issue #4627（SQL-38・WIRE-11 のポインタ）: Sync 区間の途中で既定を変えたときの効き始め（拡張クエリ）。
+Q CREATE TABLE t (id int PRIMARY KEY)
+P ro SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY
+P rw SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE
+P ins INSERT INTO t VALUES ($1)
+P shw SHOW transaction_read_only
+P bg BEGIN
+P bgw BEGIN READ WRITE
+P cm COMMIT
+P rb ROLLBACK
+S
+# === 区間の途中で READ ONLY にする（効くのは次の区間から）
+B a1 ro
+E a1
+B a2 ins 1
+E a2
+B a3 shw
+E a3
+S
+B b1 ins 2
+E b1
+S
+# === 区間の途中で READ WRITE にする
+B c1 rw
+E c1
+B c2 shw
+E c2
+B c3 ins 3
+E c3
+S
+Q SHOW default_transaction_read_only
+B d1 rw
+E d1
+S
+B d2 ins 4
+E d2
+B d3 ro
+E d3
+B d4 ins 5
+E d4
+S
+B e1 ins 6
+E e1
+S
+# === 区間の途中の BEGIN・COMMIT・ROLLBACK
+B f1 bgw
+E f1
+B f2 ins 7
+E f2
+B f3 cm
+E f3
+B f4 shw
+E f4
+B f5 ins 8
+E f5
+S
+B g1 rw
+E g1
+B g2 bg
+E g2
+B g3 shw
+E g3
+S
+Q ROLLBACK
+Q SHOW default_transaction_read_only
+B h1 rw
+E h1
+B h2 cm
+E h2
+B h3 shw
+E h3
+B h4 ins 9
+E h4
+S
+B i1 ro
+E i1
+B i2 rb
+E i2
+B i3 ins 10
+E i3
+S
+Q SHOW default_transaction_read_only
+B j1 ro
+E j1
+B j2 bg
+E j2
+B j3 ins 11
+E j3
+B j4 cm
+E j4
+S
+# === 区間へ割り込んだ簡易クエリ
+B k1 rw
+E k1
+H
+QI SHOW transaction_read_only; INSERT INTO t VALUES (12)
+S
+Q SHOW default_transaction_read_only
+Q RESET ALL
+B l1 ro
+E l1
+H
+QI INSERT INTO t VALUES (13)
+B l2 ins 14
+E l2
+S
+Q RESET ALL
+Q SELECT id FROM t ORDER BY id

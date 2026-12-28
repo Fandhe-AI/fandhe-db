@@ -1192,6 +1192,25 @@ pub struct SessionTransaction<'e> {
     oid_prefetch_class: Option<crate::catalog::oid_ddl::OidPrefetchClass>,
     /// 暗黙 Tx が [`Self::release_if_expired`] で破棄されたことの印（[`Self::take_implicit_expired`]）。
     implicit_expired: bool,
+    /// 実行中の簡易クエリ 1 通・Sync 区間の記録（無ければ `None`）。`SessionState` ではなくここに置くのは、
+    /// 巻き戻しが使うセッションの写しに、終わった通の記録を残さないため。
+    autocommit_block: Option<AutocommitBlock>,
+}
+
+/// 明示の `BEGIN` を伴わない文が属する 1 通・1 区間の記録（Issue #4627）。
+/// [`SessionTransaction::enter_autocommit_block`] が作り、`leave_autocommit_block` が捨てる。
+#[derive(Debug, Clone, Copy)]
+struct AutocommitBlock {
+    access_mode: TxnAccessMode,
+    /// 問い合わせを実行したか（[`SessionTransaction::begin_with_modes`] が読む）。
+    queried: bool,
+}
+
+/// 既定のアクセスモード。未指定は読み書き。
+pub(crate) fn session_access_mode(session: &SessionState) -> TxnAccessMode {
+    session
+        .default_access_mode()
+        .unwrap_or(TxnAccessMode::ReadWrite)
 }
 
 impl<'e> SessionTransaction<'e> {
@@ -1213,6 +1232,52 @@ impl<'e> SessionTransaction<'e> {
             deallocate_all_requested: false,
             oid_prefetch_class: None,
             implicit_expired: false,
+            autocommit_block: None,
+        }
+    }
+
+    /// 簡易クエリ 1 通・Sync 区間の始まりに呼び、`session` の既定のアクセスモードを記録する。
+    /// 記録は [`Self::autocommit_access_mode`] が読み、[`Self::leave_autocommit_block`] まで有効。
+    pub fn enter_autocommit_block(&mut self, session: &SessionState) {
+        self.enter_autocommit_block_with(session_access_mode(session));
+    }
+
+    /// [`Self::enter_autocommit_block`] のモード指定版（文単位の暗黙 Tx が、属する通のモードを継ぐ）。
+    pub(crate) fn enter_autocommit_block_with(&mut self, access_mode: TxnAccessMode) {
+        self.autocommit_block = Some(AutocommitBlock {
+            access_mode,
+            queried: false,
+        });
+    }
+
+    /// 簡易クエリ 1 通・Sync 区間の終わりに呼び、記録を捨てる。
+    pub fn leave_autocommit_block(&mut self) {
+        self.autocommit_block = None;
+    }
+
+    /// 明示 Tx の外の文のアクセスモード。通・区間の記録があればその値、無ければ `session` の既定。
+    pub(crate) fn autocommit_access_mode(&self, session: &SessionState) -> TxnAccessMode {
+        self.autocommit_block
+            .map_or_else(|| session_access_mode(session), |b| b.access_mode)
+    }
+
+    /// 次の文のアクセスモード。`Active` なら Tx のモード、それ以外は [`Self::autocommit_access_mode`]。
+    pub(crate) fn statement_access_mode(&self, session: &SessionState) -> TxnAccessMode {
+        self.access_mode()
+            .unwrap_or_else(|| self.autocommit_access_mode(session))
+    }
+
+    /// 自動コミットの文が問い合わせを実行したことを、通・区間に記録する。
+    pub(crate) fn mark_autocommit_queried(&mut self) {
+        if let Some(block) = &mut self.autocommit_block {
+            block.queried = true;
+        }
+    }
+
+    /// 通・区間の記録を `session` の既定で作り直す（[`Self::commit`]・[`Self::rollback`] の終わりに呼ぶ）。
+    fn restart_autocommit_block(&mut self, session: &SessionState) {
+        if self.autocommit_block.is_some() {
+            self.enter_autocommit_block(session);
         }
     }
 
@@ -1345,6 +1410,15 @@ impl<'e> SessionTransaction<'e> {
         if self.is_sync_section_active() {
             return self.promote_sync_section(isolation_level, access_mode);
         }
+        // `postgres:17.11` の実測（`read_only_default/begin_after_query.scn`）に合わせる。
+        if matches!(self.state, TxnState::Idle)
+            && access_mode == TxnAccessMode::ReadWrite
+            && self
+                .autocommit_block
+                .is_some_and(|b| b.queried && b.access_mode == TxnAccessMode::ReadOnly)
+        {
+            return Err(SqlSurfaceError::SetTransactionAfterQuery);
+        }
         // メッセージ内で完結する暗黙 Tx に `BEGIN` が届くのは呼び出し側の不変条件違反なので、
         // abort して `Idle` へ戻し、内部エラーで拒否する。
         if self.abort_if_implicit() {
@@ -1369,7 +1443,7 @@ impl<'e> SessionTransaction<'e> {
     /// `Idle` からだけ遷移できる。それ以外の状態は呼び出し側の不変条件違反
     /// （`Failed` のセッションは暗黙にせず個々の文で `25P02` を返す設計）なので
     /// `Internal`（`XX000`）で拒否し、状態は変えない。書き込みゲートの待機上限を
-    /// 超えたら `55P03`。
+    /// 超えたら `55P03`。アクセスモードは [`Self::autocommit_access_mode`]（READ ONLY なら writer を取らない）。
     pub fn begin_implicit(
         &mut self,
         storage: &'e crate::storage::Storage,
@@ -1390,11 +1464,12 @@ impl<'e> SessionTransaction<'e> {
         if !matches!(self.state, TxnState::Idle) {
             return Err(internal_error());
         }
+        let access_mode = self.autocommit_access_mode(session);
         self.begin_with_origin(
             storage,
             session,
             TxnOrigin::Implicit,
-            TxnAccessMode::ReadWrite,
+            access_mode,
             None,
             if nowait {
                 WriterAcquire::NoWait
@@ -1416,11 +1491,12 @@ impl<'e> SessionTransaction<'e> {
         if !matches!(self.state, TxnState::Idle) {
             return Err(internal_error());
         }
+        let access_mode = self.autocommit_access_mode(session);
         self.begin_with_origin(
             storage,
             session,
             TxnOrigin::Implicit,
-            TxnAccessMode::ReadWrite,
+            access_mode,
             None,
             WriterAcquire::Try,
         )
@@ -1446,11 +1522,12 @@ impl<'e> SessionTransaction<'e> {
             SectionWriterWait::SkipLocked => WriterAcquire::Try,
         };
         self.implicit_expired = false;
+        let access_mode = self.autocommit_access_mode(section_session);
         let started = self.begin_with_origin(
             storage,
             section_session,
             TxnOrigin::Implicit,
-            TxnAccessMode::ReadWrite,
+            access_mode,
             None,
             acquire,
         )?;
@@ -1482,11 +1559,18 @@ impl<'e> SessionTransaction<'e> {
     /// 区間 Tx を明示 Tx へ昇格する（`BEGIN`）。writer は保持したまま。開始時に permit を持った状態で
     /// スナップショットを開いているため、登録簿への登録が無くても他者の commit は挟まらない。
     /// `READ ONLY` の指定は昇格後の書き込みを `25006` にする（PG17 と同じ。writer は commit まで保持する）。
+    /// 読み取り専用の区間 Tx は `40001` 判定用の登録を持たないため、読み書きへは昇格させない。
     fn promote_sync_section(
         &mut self,
         isolation_level: Option<RequestedIsolationLevel>,
         access_mode: TxnAccessMode,
     ) -> Result<(), SqlSurfaceError> {
+        if self.access_mode() == Some(TxnAccessMode::ReadOnly)
+            && access_mode == TxnAccessMode::ReadWrite
+        {
+            self.fail();
+            return Err(SqlSurfaceError::SetTransactionAfterQuery);
+        }
         if let TxnState::Active(active) = &mut self.state {
             active.origin = TxnOrigin::Explicit;
             active.scope = ImplicitScope::Message;
@@ -1640,7 +1724,7 @@ impl<'e> SessionTransaction<'e> {
                             .map_err(|_| internal_error())?;
                         (None, snap, reg)
                     }
-                    // 読み取りレプリカの暗黙 Tx は writer を取らず、読み取りスナップショットだけを開く
+                    // 読み取り専用の暗黙 Tx（レプリカ・既定 READ ONLY）は writer を取らず、読み取りスナップショットだけを開く
                     // （書き込み文は `25006`。`SKIP LOCKED` でも「取得せず」ではなく常に開始できる）。
                     TxnOrigin::Implicit if access_mode == TxnAccessMode::ReadOnly => {
                         (None, open_read_snapshot(storage)?, None)
@@ -1756,6 +1840,12 @@ impl<'e> SessionTransaction<'e> {
     /// - commit 自体が失敗した場合は、PostgreSQL と同じくロールバック扱いとし、
     ///   `session` を `BEGIN` 時点の状態へ復元してから `Idle` へ戻る。
     pub fn commit(&mut self, session: &mut SessionState) -> Result<(), SqlSurfaceError> {
+        let result = self.commit_inner(session);
+        self.restart_autocommit_block(session);
+        result
+    }
+
+    fn commit_inner(&mut self, session: &mut SessionState) -> Result<(), SqlSurfaceError> {
         // 区間内の `COMMIT` は区間 Tx を確定する（`Idle` へ戻る）。
         if self.is_sync_section_active() {
             return self.commit_implicit(session);
@@ -1845,6 +1935,12 @@ impl<'e> SessionTransaction<'e> {
     /// `SessionState`（`SET search_mode`・`CREATE FUNCTION` 等）を復元する。
     /// `Idle` からの `ROLLBACK` は何もせず、`25P01` の警告を積んで成功する（Issue #4540）。
     pub fn rollback(&mut self, session: &mut SessionState) -> Result<(), SqlSurfaceError> {
+        let result = self.rollback_inner(session);
+        self.restart_autocommit_block(session);
+        result
+    }
+
+    fn rollback_inner(&mut self, session: &mut SessionState) -> Result<(), SqlSurfaceError> {
         // 区間内の `ROLLBACK` は区間 Tx を破棄して区間開始時点へ戻す。
         if let TxnState::Active(active) = &self.state {
             if active.origin == TxnOrigin::Implicit && active.scope == ImplicitScope::SyncSection {

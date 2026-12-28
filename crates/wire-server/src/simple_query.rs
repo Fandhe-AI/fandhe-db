@@ -149,8 +149,30 @@ enum StatementStatus {
 /// `carried` は割り込まれた拡張クエリの区間（`Idle` のときだけ渡る）。この本文の文が失敗したら、
 /// 設定を区間の開始前へ `ReadyForQuery` より先に戻す（Issue #4554。[`revert_carried_settings`]）。
 ///
+/// 1 通のアクセスモードの記録（`SessionTransaction::enter_autocommit_block`）を作り、応答の後に捨てる
+/// （Issue #4627）。`carried` があれば区間の記録を使う。
+///
 /// SQL 本文・テナント ID はログへ出さない（security.md P0）。
 pub(crate) fn execute_and_respond<'e, S: WireStream>(
+    stream: &mut S,
+    engine: &'e EngineCore,
+    ctx: &PolicyContext,
+    session: &mut SessionState,
+    txn: &mut SessionTransaction<'e>,
+    sql: &str,
+    carried: Option<CarriedSection>,
+) -> io::Result<LoopSignal> {
+    // 引き継いだ区間のモードは `txn` が持ち続けている（区間の最初の Execute が入れる）。
+    if carried.is_none() {
+        txn.enter_autocommit_block(session);
+    }
+    let result = execute_message(stream, engine, ctx, session, txn, sql, carried);
+    txn.leave_autocommit_block();
+    result
+}
+
+/// [`execute_and_respond`] の本体。
+fn execute_message<'e, S: WireStream>(
     stream: &mut S,
     engine: &'e EngineCore,
     ctx: &PolicyContext,

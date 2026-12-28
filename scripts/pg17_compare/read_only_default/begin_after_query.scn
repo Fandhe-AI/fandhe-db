@@ -1,0 +1,53 @@
+# Issue #4627（SQL-38・WIRE-11 のポインタ）: 既定 READ ONLY の区間・メッセージで、問い合わせの後に BEGIN READ WRITE を送ったとき。
+Q CREATE TABLE t (id int PRIMARY KEY)
+Q CREATE FUNCTION fr() RETURNS int LANGUAGE sql AS $$ SELECT 7 $$
+Q SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY
+P fr SELECT fr()
+P one SELECT 1
+P sh SHOW transaction_read_only
+P bg BEGIN
+P bgw BEGIN READ WRITE
+P ins INSERT INTO t VALUES ($1)
+P cm COMMIT
+P lk LOCK TABLE t
+S
+B a1 fr
+E a1
+B a2 bgw
+E a2
+B a3 ins 1
+E a3
+B a4 cm
+E a4
+S
+Q ROLLBACK
+B b1 fr
+E b1
+B b2 bg
+E b2
+B b3 sh
+E b3
+B b4 ins 2
+E b4
+S
+Q ROLLBACK
+B c1 lk
+E c1
+S
+B d1 one
+E d1
+B d2 bgw
+E d2
+B d3 ins 3
+E d3
+B d4 cm
+E d4
+S
+Q ROLLBACK
+Q SELECT 1; BEGIN READ WRITE; INSERT INTO t VALUES (4); COMMIT
+Q ROLLBACK
+Q SHOW application_name; BEGIN READ WRITE; INSERT INTO t VALUES (5); COMMIT
+Q SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE; COMMIT; INSERT INTO t VALUES (6)
+Q SHOW default_transaction_read_only
+Q RESET ALL
+Q SELECT id FROM t ORDER BY id

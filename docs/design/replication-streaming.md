@@ -162,7 +162,7 @@
    暗黙トランザクションも writer を取らず読み取りスナップショットだけを開く。既存の READ ONLY の機構（許可リスト方式の判定・
    `ensure_writer` の `25006`・COPY FROM の事前拒否）をそのまま再利用する。`BEGIN READ WRITE`・`SET TRANSACTION READ WRITE`・
    `SET SESSION CHARACTERISTICS ... READ WRITE` は `25006`。修飾子なしの `BEGIN` は READ ONLY として始まる
-2. autocommit の分類層: `execute_parsed_in_session_inner` の先頭で、許可リスト（`read_only_permits`）に無い文を台帳・採番・
+2. autocommit の分類層（既定 READ ONLY のセッションと共通。#4627）: `execute_parsed_in_session_inner` の先頭で、許可リスト（`read_only_permits`）に無い文を台帳・採番・
    カタログ・writer に触れる前に `25006` で拒否する。`COPY FROM` は権限検査の後・CopyInResponse の前に拒否する
 3. ストレージの choke point: `Storage::wrap_gated` が read-replica フラグを見て書き込みトランザクションの生成を拒否する（安全網。
    `54000` 相当で、ログ行は出さない）。適用専用の `begin_replica_apply_txn` は通らないため適用は動く
