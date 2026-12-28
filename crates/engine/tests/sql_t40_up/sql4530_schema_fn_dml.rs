@@ -761,9 +761,11 @@ fn joined_dml_from_join_on_leaf_stays_closed() {
     let (core, _g) = world("sql4530-dml-join-on-leaf", false);
     let mut s = alice(&core);
     let from = "public.m b JOIN public.m c ON b.id = c.id";
-    // 対照: 2 関数を足さない形は受理する。
-    let control = format!("DELETE FROM public.n USING {from} WHERE n.id = b.id RETURNING n.id");
-    assert!(!hit_ids(&core, &mut s, &control).is_empty(), "{control}");
+    // 対照: 2 関数でない葉を足した形は受理する（拒否は葉の中身による）。
+    let control = format!(
+        "DELETE FROM public.n USING {from} AND c.ns = 's0' WHERE n.id = b.id RETURNING n.id"
+    );
+    assert_eq!(hit_ids(&core, &mut s, &control), [2], "{control}");
     for leaf in [
         "c.ns = current_schema()",
         "current_schema() = c.ns",

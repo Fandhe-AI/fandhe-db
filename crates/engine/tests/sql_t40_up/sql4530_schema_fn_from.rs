@@ -1656,6 +1656,12 @@ fn join_constant_only_list_follows_the_column_form() {
             "{tail}"
         );
     }
+    let lock_base = run(
+        &core,
+        &mut s,
+        "SELECT a.id FROM public.n a JOIN public.m b ON a.id = b.id FOR UPDATE",
+    );
+    assert!(lock_base.starts_with("rows"), "{lock_base}");
     let locked = run(
         &core,
         &mut s,
