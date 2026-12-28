@@ -122,3 +122,15 @@ fn extended_describe_matches_the_simple_query_names() {
         expect(&mut s, b'Z');
     }
 }
+
+/// `$n` を `ELSE` に置く形は、パラメータ位置の許可リストの外のため Parse で `42601` になる。
+// intentional: docs/design/case-coalesce-nullif.md
+#[test]
+fn placeholder_in_else_is_rejected_at_parse() {
+    let (mut s, _g) = connect();
+    let sql = "SELECT CASE WHEN id = 1 THEN 9 ELSE $1 END FROM t LIMIT 1";
+    send_length_prefixed_message(&mut s, b'P', &parse_body("p", sql, 0));
+    send_length_prefixed_message(&mut s, b'S', b"");
+    expect_error_response_with_sqlstate(&mut s, "42601");
+    read_ready_for_query(&mut s);
+}

@@ -212,6 +212,9 @@ fn order_by_output_name_sorts_by_the_case_value() {
     ] {
         assert_eq!(column(&core, &sql, 0), ["1", "2", "3"], "{sql}");
     }
+    // intentional: docs/design/case-coalesce-nullif.md
+    let sql = format!("SELECT {c} FROM t ORDER BY a, t.a LIMIT 10");
+    assert_eq!(code(&core, &sql), "42601");
     // 保存したビュー本文の修飾したキーも入力列を指す。
     ok(
         &core,
@@ -275,6 +278,14 @@ fn ctas_and_views_use_the_same_names_and_reject_duplicates() {
     assert_eq!(code(&core, &sql), "42701");
     let sql = format!("CREATE VIEW d AS SELECT {c}, {c} FROM t");
     assert_eq!(code(&core, &sql), "42701");
+    for from in ["t", "t AS x"] {
+        let q = from.rsplit(' ').next().expect("name");
+        let sql = format!(
+            "CREATE VIEW d AS SELECT a, CASE WHEN {q}.id = 1 THEN 9 ELSE {q}.a END \
+             FROM {from} LIMIT 10"
+        );
+        assert_eq!(code(&core, &sql), "42701", "{sql}");
+    }
     let sql =
         "CREATE OR REPLACE VIEW v AS SELECT CASE WHEN id = 1 THEN 9 ELSE 5 END FROM t LIMIT 10";
     assert_eq!(code(&core, sql), "42P16");
@@ -311,6 +322,11 @@ fn name_errors_are_the_same_for_any_tenant() {
 fn internal_names_never_become_column_names() {
     let (path, _g) = setup("sql4608-internal");
     let core = open(&path);
+    ok(&core, "CREATE TABLE s (id INTEGER, b INTEGER)");
+    ok(
+        &core,
+        "INSERT INTO s (id, b) VALUES (1, 7) USING OPERATION_ID 'op-s'",
+    );
     for sql in [
         "SELECT CASE WHEN count(*) > 0 THEN 1 ELSE a + 1 END FROM t GROUP BY a + 1",
         "SELECT CASE WHEN count(*) > 0 THEN 1 ELSE (a + 1) END FROM t GROUP BY a + 1",
@@ -320,7 +336,32 @@ fn internal_names_never_become_column_names() {
         match run(&core, sql) {
             Ok(SqlOutcome::Query(_)) => assert_eq!(names(&core, sql), ["case"], "{sql}"),
             Ok(other) => panic!("{sql}: {other:?}"),
-            Err(_) => {}
+            // intentional: docs/design/case-coalesce-nullif.md
+            Err(e) => assert_eq!(e.wire_code(), "42601", "{sql}"),
         }
     }
+    // `FROM`／`USING` 句を持つ `RETURNING` は式が内部名を持つ。
+    for sql in [
+        "UPDATE t SET a = 2 FROM s WHERE t.id = s.id \
+         RETURNING CASE WHEN t.id = 1 THEN 9 ELSE s.b END",
+        "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET a = s.b \
+         RETURNING CASE WHEN t.id = 1 THEN 9 ELSE s.b END",
+        "DELETE FROM t USING s WHERE t.id = s.id \
+         RETURNING CASE WHEN s.id = 1 THEN 9 ELSE s.b END",
+    ] {
+        assert_eq!(names(&core, sql), ["b"], "{sql}");
+    }
+}
+
+/// 系列の派生表の本文とデータ変更 CTE も同じ名前にする。
+#[test]
+fn derived_table_and_data_modifying_cte_use_the_same_names() {
+    let (path, _g) = setup("sql4608-derived");
+    let core = open(&path);
+    let sql = "SELECT * FROM (SELECT CASE WHEN g > 1 THEN g ELSE g END \
+               FROM generate_series(1,3) AS g) AS s";
+    assert_eq!(names(&core, sql), ["g"]);
+    let sql = "WITH c AS (INSERT INTO t (id, a) VALUES (5, 5) \
+               RETURNING a, CASE WHEN id = 1 THEN 9 ELSE a END) SELECT * FROM c";
+    assert_eq!(code(&core, sql), "42702");
 }

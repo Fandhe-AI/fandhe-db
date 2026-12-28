@@ -129,6 +129,22 @@ fn stored_body_without_alias_keeps_the_old_column_name_and_order() {
     }
 }
 
+/// 項目が表名や別名で修飾した列を読む本文も同じ扱いにする。
+#[test]
+fn stored_body_with_qualified_columns_keeps_the_old_column_name() {
+    for (n, body) in [
+        "SELECT CASE WHEN t.id = 1 THEN 9 ELSE t.a END FROM t LIMIT 10",
+        "SELECT CASE WHEN x.id = 1 THEN 9 ELSE x.a END FROM t AS x LIMIT 10",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (path, _g) = seed(&format!("view-case-qualified-{n}"), body, "");
+        let (names, _) = run(&open(&path), "SELECT * FROM v").expect("read");
+        assert_eq!(names, strings(&["case"]), "{body}");
+    }
+}
+
 #[test]
 fn stored_cast_of_case_keeps_the_type_name() {
     let body =

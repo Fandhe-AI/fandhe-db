@@ -2415,6 +2415,25 @@ pub(crate) fn hide_qualified_case_aliases<'a>(
     }
 }
 
+/// 修飾付きと同じ名前の列キーが 2 つ以上あると、どれが修飾付きかを区別できない。`CASE` の出力名と
+/// 入力列を取り違えないよう拒否する。
+fn reject_mixed_qualification<'a>(
+    keys: impl Iterator<Item = &'a str>,
+    capacity: usize,
+    qualified: &[String],
+) -> Result<(), SqlSurfaceError> {
+    let mut seen: Vec<&str> = Vec::with_capacity(capacity.min(qualified.len()));
+    for name in keys.filter(|k| qualified.iter().any(|q| q == k)) {
+        if seen.contains(&name) {
+            return Err(SqlSurfaceError::unsupported(
+                "ORDER BY repeats a name both as a qualified and an output column",
+            ));
+        }
+        seen.push(name);
+    }
+    Ok(())
+}
+
 /// 別名・既定名を持たない式項目の列名（PostgreSQL 互換。`sql::const_select` と共有）。
 pub(crate) const ANONYMOUS_COLUMN_NAME: &str = "?column?";
 
@@ -12820,8 +12839,17 @@ pub(crate) fn bind_scan_with_dummy_flags(
                 .map(std::borrow::Cow::Borrowed)
                 .collect()
         };
+    let key_projection =
+        hide_qualified_case_aliases(stmt.projection(), &stmt.qualified_order_names);
+    if let std::borrow::Cow::Owned(Projection::Items(items)) = &key_projection {
+        let column_keys = raw_keys.iter().filter_map(|k| match k.as_ref() {
+            crate::sql::allowlist::ScanOrderKey::Column { key, .. } => Some(key.column.as_str()),
+            _ => None,
+        });
+        reject_mixed_qualification(column_keys, items.len(), &stmt.qualified_order_names)?;
+    }
     let resolved_keys = resolve_scan_order_aliases(
-        &hide_qualified_case_aliases(stmt.projection(), &stmt.qualified_order_names),
+        &key_projection,
         &projection,
         raw_keys,
         &stmt.window_items,
@@ -13270,6 +13298,20 @@ fn bind_group_by_clause(
         having_exprs.push(crate::sql::expr_program::ExprProgram::compile(&bound));
     }
 
+    if case_order_names
+        .iter()
+        .any(|(name, _)| clause.qualified_order_names.iter().any(|q| q == name))
+    {
+        reject_mixed_qualification(
+            clause
+                .order_by
+                .iter()
+                .filter(|o| o.expr.is_none() && o.ordinal.is_none())
+                .map(|o| o.target.as_str()),
+            clause.order_by.len(),
+            &clause.qualified_order_names,
+        )?;
+    }
     // `clause.order_by` の長さは構文段が `MAX_SCALAR_ORDER_KEYS` 以下へ検査済み。
     let mut order_by = Vec::with_capacity(clause.order_by.len());
     let mut order_exprs = Vec::new();

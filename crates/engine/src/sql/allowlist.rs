@@ -21484,6 +21484,15 @@ pub(crate) fn not_auto_updatable_check_option() -> SqlSurfaceError {
 /// SELECT リストの 1 項目が、別名を書かずに `ELSE` の式から名前を得る `CASE` なら
 /// `(以前の既定列名, 現行の既定列名)` を返す（`sql::case_item_name` が使う）。
 pub(crate) fn unaliased_case_item_names(item: &[Token]) -> Option<(String, String)> {
+    // ビュー本文は修飾の正規化前に届く。名前の判定には列名だけが要るため、修飾を外した複製を読む。
+    let unqualified: Vec<Token> = item
+        .iter()
+        .map(|t| match t {
+            Token::QualifiedIdent { name, .. } => super::lexer::alias_name_token(name.clone()),
+            other => other.clone(),
+        })
+        .collect();
+    let item = unqualified.as_slice();
     let mut p = Parser::new(item);
     let parsed = p.parse_select_item().ok()?;
     if p.pos != item.len() {
