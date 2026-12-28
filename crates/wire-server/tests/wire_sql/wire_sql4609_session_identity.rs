@@ -95,6 +95,16 @@ fn extended_and_simple_queries_return_the_authenticated_user() {
     );
     let _ = read_command_complete(&mut alice);
     read_ready_for_query(&mut alice);
+    // 拡張クエリの Parse も、引用付きの列名を列のまま受理する。
+    for (name, sql) in [
+        ("c1", "COPY n (\"user\") TO STDOUT"),
+        ("c2", "COPY (SELECT \"user\" FROM n) TO STDOUT"),
+    ] {
+        send_length_prefixed_message(&mut alice, b'P', &parse_body(name, sql, 0));
+        send_length_prefixed_message(&mut alice, b'S', &[]);
+        assert_eq!(read_message(&mut alice).0, b'1', "{sql}");
+        read_ready_for_query(&mut alice);
+    }
     assert_eq!(
         collect(&mut alice, "COPY (SELECT \"user\" FROM n) TO STDOUT;"),
         vec!["d:stored\n".to_string()]

@@ -172,6 +172,38 @@ fn bare_words_never_read_the_column_of_the_same_name() {
     );
 }
 
+/// ビュー・CTE・派生表・一時表の列 `"user"` に対しても、裸の語は値になる
+/// （列の順で並べると `[2, 1]`、値の順なら `[1, 2]`）。
+#[test]
+fn bare_words_are_values_over_relations_exposing_the_column() {
+    let (core, _g, mut s) = world("sql4609-relations");
+    for sql in [
+        "CREATE VIEW v AS SELECT id, \"user\" FROM c",
+        "CREATE TEMP TABLE tt (id BIGINT PRIMARY KEY, \"user\" TEXT)",
+        "INSERT INTO tt (id, \"user\") VALUES (1, 'SENT_B'), (2, 'SENT_A')",
+    ] {
+        assert_ne!(code(&core, &mut s, sql), "42601", "{sql}");
+    }
+    assert_eq!(
+        run(&core, &mut s, "SELECT \"user\" FROM tt ORDER BY id"),
+        rows(&[&["SENT_B"], &["SENT_A"]])
+    );
+    let cte = "WITH q AS (SELECT \"user\", id FROM c) ";
+    let derived = "(SELECT \"user\", id FROM c) q";
+    for (prefix, from) in [("", "v"), (cte, "q"), ("", derived), ("", "tt")] {
+        let sql = format!("{prefix}SELECT user FROM {from}");
+        assert_eq!(
+            run(&core, &mut s, &sql),
+            rows(&[&["login_u"], &["login_u"]]),
+            "{sql}"
+        );
+        let sql = format!("{prefix}SELECT id FROM {from} WHERE user = 'SENT_A'");
+        assert_eq!(run(&core, &mut s, &sql), ids(&[]), "{sql}");
+        let sql = format!("{prefix}SELECT id FROM {from} ORDER BY user, id");
+        assert_eq!(run(&core, &mut s, &sql), ids(&[1, 2]), "{sql}");
+    }
+}
+
 #[test]
 fn update_from_and_copy_distinguish_quoted_and_bare_words() {
     use engine::core::CopyPlan;

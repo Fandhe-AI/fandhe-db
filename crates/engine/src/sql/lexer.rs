@@ -3625,6 +3625,13 @@ mod legacy_identity_column_tests {
 
     #[test]
     fn stored_bare_words_stay_column_references() {
+        let view =
+            super::tokenize_stored_view_body("SELECT user FROM c WHERE user = 'a'").expect("view");
+        let columns = view
+            .iter()
+            .filter(|t| matches!(t, super::Token::QuotedNull(w) if w == "user"))
+            .count();
+        assert_eq!(columns, 2, "{view:?}");
         for parse in [parse_check_predicate_text, parse_index_predicate_text] {
             let preds = parse("user = 'a'").expect("predicate");
             assert!(
