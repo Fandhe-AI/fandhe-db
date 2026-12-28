@@ -6729,6 +6729,13 @@ fn table_has_insert_triggers<R: crate::storage::read_source::ReadSource>(
     }))
 }
 
+/// 採番する値を持つ行の `RETURNING` に式項目がある形の拒否（`INSERT ... SELECT` の採番前の検査と共有する）。
+pub(crate) fn computed_returning_with_sequence_unsupported() -> SqlSurfaceError {
+    SqlSurfaceError::feature_not_supported(
+        "RETURNING expressions are not supported with sequence-assigned values yet",
+    )
+}
+
 /// `INSERT` の挿入行に固定で付く可視性（書き込み側と RETURNING の可視性検査で共有する）。
 const INSERT_ROW_VISIBILITY: crate::storage::Visibility = crate::storage::Visibility::Private;
 
@@ -6782,9 +6789,7 @@ pub(crate) fn execute_insert_returning_in(
     // 失敗しうる（commit 成功境界の違反）ため、この組み合わせは書き込み前に fail-closed で拒否する。
     let mut projector = crate::sql::returning::ReturningProjector::new(returning, schema);
     if projector.has_computed() && has_sequence {
-        return Err(SqlSurfaceError::feature_not_supported(
-            "RETURNING expressions are not supported with sequence-assigned values yet",
-        ));
+        return Err(computed_returning_with_sequence_unsupported());
     }
     let mut rows = Vec::new();
     let mut budget = 0usize;

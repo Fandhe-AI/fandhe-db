@@ -769,6 +769,89 @@ fn trigger_function_bodies_stay_closed() {
     assert_eq!(next(&core, &mut s, "sq"), 1);
 }
 
+/// `RETURNING` 付きの `ON CONFLICT` はトリガの発火が未結線のため、該当トリガがあれば採番の前に拒否する。
+// tracked: #4587
+#[test]
+fn upsert_returning_with_triggers_is_rejected_before_consuming() {
+    for (label, timing, action) in [
+        (
+            "insert_row",
+            "AFTER INSERT ON s.k FOR EACH ROW",
+            "DO NOTHING",
+        ),
+        (
+            "insert_stmt",
+            "AFTER INSERT ON s.k FOR EACH STATEMENT",
+            "DO NOTHING",
+        ),
+        (
+            "update_row",
+            "AFTER UPDATE ON s.k FOR EACH ROW",
+            "DO UPDATE SET n = excluded.n",
+        ),
+    ] {
+        let (core, _g, mut s) =
+            upsert_trigger_setup(&format!("sql4587i_upsert_ret_{label}"), timing);
+        let sql = format!(
+            "INSERT INTO s.k (n, a) SELECT nextval('sq'), a FROM t ON CONFLICT (a) {action} RETURNING n"
+        );
+        assert_eq!(code(auto(&core, &mut s, &sql)), "0A000", "{label}");
+        assert_eq!(next(&core, &mut s, "sq"), 1, "{label}");
+    }
+    // `DO NOTHING` は UPDATE を行わないので UPDATE トリガでは閉じない。
+    let (core, _g, mut s) = upsert_trigger_setup(
+        "sql4587i_upsert_ret_ctrl",
+        "AFTER UPDATE ON s.k FOR EACH ROW",
+    );
+    let sql =
+        "INSERT INTO s.k (n, a) SELECT nextval('sq'), a FROM t ON CONFLICT (a) DO NOTHING RETURNING n";
+    assert_eq!(affected(auto(&core, &mut s, sql)), 3);
+    assert_eq!(next(&core, &mut s, "sq"), 4);
+}
+
+fn upsert_trigger_setup(label: &str, clause: &str) -> (EngineCore, CleanupGuard, SessionState) {
+    let (core, g, mut s) = setup(label);
+    ok(&core, &mut s, "CREATE SCHEMA s");
+    ok(
+        &core,
+        &mut s,
+        "CREATE TABLE s.k (n BIGINT, a INTEGER UNIQUE)",
+    );
+    ok(
+        &core,
+        &mut s,
+        "CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$",
+    );
+    ok(
+        &core,
+        &mut s,
+        &format!("CREATE TRIGGER g {clause} EXECUTE FUNCTION f()"),
+    );
+    (core, g, s)
+}
+
+/// 書き込み段が `id` を採番する文は、`RETURNING` の式項目を採番の前に拒否する（0 行でも同じ）。
+// tracked: #4587
+#[test]
+fn computed_returning_with_stage_numbered_id_is_rejected_before_consuming() {
+    let (_g, core, mut s) = migrated_setup("sql4587i_ret_computed");
+    for sql in [
+        "INSERT INTO items (n, a) SELECT nextval('sq'), a FROM t RETURNING n + 1",
+        "INSERT INTO items (n, a) SELECT nextval('sq'), 0 RETURNING n + 1",
+        "INSERT INTO items (n, a) SELECT nextval('sq'), a FROM t WHERE a > 100 RETURNING n + 1",
+    ] {
+        assert_eq!(code(auto(&core, &mut s, sql)), "0A000", "{sql}");
+    }
+    assert_eq!(next(&core, &mut s, "sq"), 1);
+    assert_eq!(next(&core, &mut s, "items_id_seq"), 11);
+    // `id` を明示すれば書き込み段は採番しないので、式項目も受理する。
+    ok(
+        &core,
+        &mut s,
+        "INSERT INTO items (id, n, a) SELECT nextval('sq') + 100, 0, a FROM t RETURNING n + 1",
+    );
+}
+
 /// 残る拒否。どれも値を消費しない。
 // tracked: #4587
 #[test]

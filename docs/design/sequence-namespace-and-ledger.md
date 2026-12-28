@@ -759,6 +759,8 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 | 採番を持つ `INSERT ... SELECT` で、`id` を採番する SEQUENCE を内側でも呼ぶ（移行した旧表） | 書き込み段の採番と順が交ざる |
 | 同じく、挿入先に発火しうる `BEFORE` トリガがある（`DO UPDATE` は `BEFORE UPDATE` も） | PG は行ごとに採番とトリガを交互に実行し、値と行の対応が変わる |
 | `INSERT ... SELECT` の省略列が `SERIAL`・`IDENTITY`・SEQUENCE の `DEFAULT` | 採番の有無によらず `0A000`（本 Issue の前から）。PG は受理する |
+| 採番を持つ `INSERT ... SELECT` の `ON CONFLICT ... RETURNING` で、挿入先に発火しうるトリガがある（`DO UPDATE` は UPDATE 側と参照アクションの子表も） | 書き込み段が `RETURNING` 付きの UPSERT でトリガを発火しない（本 Issue の前から）。採番の前に拒否する。内側が 0 行でも同じ |
+| 採番を持つ `INSERT ... SELECT` で、`id` を省略した移行済み表の `RETURNING` に式項目がある | 書き込み段が採番値の式投影を持たない（本 Issue の前から）。採番の前に拒否する。内側が 0 行でも同じ |
 | カーソル | `DECLARE` で行を確定するため、`FETCH` した行だけ消費する PG と数が合わない |
 | 一時表の走査の `EXPLAIN`・`COPY TO` | 一時コアと `COPY` の一時表経路へ先に振り分ける別経路 |
 | `FROM` なしの `SELECT` の `EXPLAIN`・`COPY TO` | 構文段で拒否する（採番と無関係） |
@@ -816,6 +818,7 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 `EXPLAIN ANALYZE` と、SCHEMA の DDL を積んだ Tx では受理しない。
 
 値に依らない拒否（権限・列数と型・上表の形・`READ ONLY`・行数の上限）は最初の採番より前に返し、値を消費しない。
+所有 SEQUENCE の無い移行済み表で `id` を省略した文の `23502` も同じ段で返す（内側が 0 行でも同じ）。
 行数の上限は、採番後の行数ではなく走査が返しうる行数の上界で判定する。
 
 実測（PostgreSQL 17.11。2026-12-28。使い捨てコンテナ・`--network none`）。`t(a)` は 3,1,2 の順、`s` は 1 から。

@@ -173,7 +173,8 @@ impl EngineCore {
     /// - 順序: 束縛と台帳の事前照合 → 決定的な拒否 → 内側の評価と採番 → 書き込み。採番した値は戻らない。
     /// - テナント境界: 内側は `ctx` の RLS で読み、トリガは自テナントの定義だけを見る。
     /// - エラー: 書き込み段が同じ SEQUENCE を使う形・`BEFORE` トリガのある表・省略列が SEQUENCE の
-    ///   `DEFAULT`／IDENTITY の形は `0A000`、行数の上限は `54000`（どれも採番の前）。
+    ///   `DEFAULT`／IDENTITY の形・書き込み段が受けない `RETURNING` の形（[`Self::check_numbering_insert_target`]）
+    ///   は `0A000`、`id` を採番できない表は `23502`、行数の上限は `54000`（どれも採番の前）。
     pub(super) fn execute_numbering_insert_select<'e>(
         &'e self,
         ctx: &PolicyContext,
@@ -277,8 +278,9 @@ impl EngineCore {
         )
     }
 
-    /// 書き込み段が内側の採番と値の順を崩す形を、採番の前に拒否する。戻り値は内側が呼んではならない
-    /// SEQUENCE（`id` を省略した移行済み表の所有 SEQUENCE）の内部 ID。
+    /// 書き込み段が内側の採番と値の順を崩す形と、書き込み段が値に依らず拒否する形を、採番の前に拒否する
+    /// （内側が 0 行でも同じ扱い）。戻り値は内側が呼んではならない SEQUENCE（`id` を省略した移行済み表の
+    /// 所有 SEQUENCE）の内部 ID。
     fn check_numbering_insert_target(
         &self,
         ctx: &PolicyContext,
@@ -326,15 +328,48 @@ impl EngineCore {
                 "INSERT ... SELECT that calls nextval or currval is not supported on a table with BEFORE triggers",
             ));
         }
+        // `ON CONFLICT` の `RETURNING` はトリガの発火が未結線。書き込み段と同じ計画関数を通過証なしで通し、
+        // 参照アクションの子表のトリガを含めて同じ条件で拒否する。
+        if prepared.returning.is_some() && prepared.upsert_plan.is_some() {
+            let tenant = ctx.tenant_id();
+            crate::trigger::plan::plan_insert(write_txn, tenant, table_name, None)
+                .map_err(crate::sql::exec::map_insert_write_error)?;
+            if updates {
+                crate::trigger::plan::plan_row_triggers(
+                    write_txn,
+                    tenant,
+                    table_name,
+                    TriggerEvents::UPDATE,
+                    None,
+                    None,
+                )
+                .map_err(crate::sql::exec::map_insert_write_error)?;
+            }
+        }
         let fills_id = prepared.schema.has_pseudo_id()
             && prepared.schema.is_migrated_id()
             && !prepared.targets.contains(&TargetColumn::Id);
         if !fills_id {
             return Ok(None);
         }
-        let owned = crate::catalog::sequence::migrated_id_sequence_in_txn(write_txn, table_name)
-            .map_err(|_| internal_error())?;
-        Ok(owned.map(|(_, def)| def.id))
+        // 書き込み段は、採番する `id` を持つ行の `RETURNING` の式項目を受けない。
+        if prepared.returning.as_ref().is_some_and(|projection| {
+            crate::sql::returning::ReturningProjector::new(projection, &prepared.schema)
+                .has_computed()
+        }) {
+            return Err(crate::sql::exec::computed_returning_with_sequence_unsupported());
+        }
+        let Some((_, def)) =
+            crate::catalog::sequence::migrated_id_sequence_in_txn(write_txn, table_name)
+                .map_err(|_| internal_error())?
+        else {
+            return Err(crate::sql::exec::map_insert_write_error(
+                crate::tenant::TenantWriteError::Catalog(
+                    crate::catalog::CatalogError::NotNullConstraintViolation("id".to_string()),
+                ),
+            ));
+        };
+        Ok(Some(def.id))
     }
 
     /// `ParsedSql::InsertSelect` の実行腕から呼ぶ入口（SQL-51・Issue #1732・#1733）。束縛（列数・型の
@@ -839,6 +874,43 @@ mod tests {
                 limit_injected: false,
             },
         )
+    }
+
+    // 対象ビヘイビア: SQL-51・TABLE-24（ポインタ）。所有 SEQUENCE の無い移行済み表で `id` を省略すると、
+    // 内側の採番の前に `23502`（内側が 0 行でも同じ）。SQL ではこの状態を作れないため移行の 1 段目だけを通す。
+    #[test]
+    fn migrated_table_without_id_sequence_is_rejected_before_consuming() {
+        let dir = tempdir();
+        let storage = Storage::open(dir.path().join("db.redb")).expect("open storage");
+        storage
+            .create_table(&TableSchema::new(
+                "items",
+                vec![ColumnDef::new("n", ColumnType::BigInt, true)],
+            ))
+            .expect("create items");
+        crate::catalog::legacy_id_migration::migrate_marks_only(&storage).expect("migrate");
+        let core = EngineCore::from_storage(storage, Box::new(crate::kernel::CpuScalarProvider));
+        let a = ctx("tenant-a");
+        let mut s = SessionState::default();
+        s.allow_ddl();
+        core.execute_sql_in_session(&a, &mut s, "CREATE SEQUENCE sq START 1")
+            .expect("create sequence");
+        for sql in [
+            "INSERT INTO items (n) SELECT nextval('sq')",
+            "INSERT INTO items (n) SELECT nextval('sq') WHERE false",
+        ] {
+            let err = core
+                .execute_sql_in_session(&a, &mut s, sql)
+                .expect_err("must fail");
+            assert_eq!(err.wire_code(), "23502", "{sql}");
+        }
+        let SqlOutcome::Query(q) = core
+            .execute_sql_in_session(&a, &mut s, "SELECT nextval('sq')")
+            .expect("nextval")
+        else {
+            panic!("expected query");
+        };
+        assert_eq!(q.rows[0].cells[0], Cell::SignedInteger(1));
     }
 
     // 対象ビヘイビア: SQL-51（ポインタ）。`FROM` なしの定数式 SELECT も内部エラーにならず挿入できる。
