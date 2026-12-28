@@ -8427,3 +8427,30 @@ mod like_lhs_expr_tests {
         assert_ne!(base, hash(lower_of("name"), "b%", false));
     }
 }
+
+/// 引用付きのセッション値の語（`"user"` 等）を含む文のハッシュは、台帳の再送照合のため変えない
+/// （Issue #4609・RECOVER-10）。
+#[cfg(test)]
+mod quoted_identity_word_hash_tests {
+    use super::*;
+    use crate::sql::lexer::{demote_quoted_null, tokenize_marked};
+
+    const SQL: &str = "UPDATE t SET \"user\" = \"current_user\" FROM s \
+                       WHERE \"session_user\" = \"current_role\" AND \"current_catalog\" = 'x'";
+
+    fn hex(h: ContentHash) -> String {
+        h.as_bytes().iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn quoted_identity_words_keep_their_hash() {
+        let marked = tokenize_marked(SQL).unwrap();
+        let demoted = demote_quoted_null(marked.clone());
+        for tokens in [marked, demoted] {
+            assert_eq!(
+                hex(for_update_from(&tokens).unwrap()),
+                "9bfc4b60b3db8206624704f52382c1380ba95b59e4481e8b9622aafb0612c3f9"
+            );
+        }
+    }
+}

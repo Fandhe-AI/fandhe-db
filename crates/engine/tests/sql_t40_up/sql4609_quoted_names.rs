@@ -1,0 +1,150 @@
+//! 引用付きの `"user"`・`"current_user"`・`"session_user"`・`"current_role"`・`"current_catalog"` は
+//! 名前であり、同じ文を普通の名前で書いたときと同じ結果になる（SQL-37 のポインタ。Issue #4609）。
+
+use engine::core::EngineCore;
+use engine::sql::mode::SessionState;
+
+use crate::sql3748_common::{ctx, new_core, session_for, verdict};
+
+const NAMES: [&str; 5] = [
+    "user",
+    "current_user",
+    "session_user",
+    "current_role",
+    "current_catalog",
+];
+
+/// 1 つの世界で `name` を名前に使う文を順に流し、各文の結果を返す。名前の綴りは `?` にそろえる。
+fn script(name: &str, label: &str) -> Vec<String> {
+    let (core, _g) = new_core(label);
+    let mut s = session_for("alice");
+    let q = format!("\"{name}\"");
+    let mut out = Vec::new();
+    for template in STATEMENTS {
+        let sql = template.replace("{n}", &q).replace("{raw}", name);
+        // 字句エラーの位置は名前の長さで変わるため落とす。
+        let mut got = run(&core, &mut s, &sql).replace(name, "?");
+        if let Some(at) = got.find(" (near byte ") {
+            got.truncate(at);
+        }
+        out.push(format!("{template} => {got}"));
+    }
+    out
+}
+
+fn run(core: &EngineCore, s: &mut SessionState, sql: &str) -> String {
+    verdict(&core.execute_sql_in_session(&ctx("alice"), s, sql))
+}
+
+const STATEMENTS: &[&str] = &[
+    // 列名・別名
+    "CREATE TABLE c (id BIGINT PRIMARY KEY, {n} TEXT)",
+    "INSERT INTO c (id, {n}) VALUES (1, 'x') USING OPERATION_ID 'o1'",
+    "SELECT {n} FROM c",
+    "SELECT c.{n} FROM c",
+    "SELECT {n} AS {n} FROM c WHERE {n} = 'x' ORDER BY {n}",
+    "SELECT upper({n}) FROM c WHERE {n} IN ('x') AND {n} IS NOT NULL",
+    "SELECT {n} FROM c WHERE {n} LIKE 'x%'",
+    "SELECT count({n}) FROM c GROUP BY {n}",
+    "SELECT DISTINCT ON ({n}) {n} FROM c ORDER BY {n}",
+    "SELECT a.{n} FROM c a JOIN c b ON a.{n} = b.{n}",
+    "SELECT a.id FROM c a JOIN c b ON a.id = b.id WHERE a.{n} = 'x'",
+    "SELECT id FROM c WHERE id IN (SELECT id FROM c WHERE {n} = 'x')",
+    "SELECT id FROM c a WHERE EXISTS (SELECT 1 FROM c b WHERE b.id = a.id AND b.{n} = 'x')",
+    "WITH w AS (SELECT {n} FROM c) SELECT {n} FROM w",
+    "SELECT {n} FROM (SELECT {n} FROM c) AS d",
+    "SELECT {n} FROM c UNION SELECT {n} FROM c",
+    "SELECT {n} || 'y' FROM c",
+    "SELECT CASE WHEN {n} = 'x' THEN {n} ELSE {n} END FROM c",
+    "SELECT row_number() OVER (ORDER BY {n}), {n} FROM c",
+    "EXPLAIN SELECT {n} FROM c WHERE {n} = 'x'",
+    "SELECT {n} FROM c ORDER BY {n} LIMIT 1 FOR UPDATE",
+    "CREATE VIEW v AS SELECT {n} FROM c",
+    "SELECT {n} FROM v",
+    "CREATE VIEW v2 AS SELECT id FROM c WHERE {n} = 'x'",
+    "SELECT id FROM v2",
+    "CREATE INDEX ON c ({n})",
+    "UPDATE c SET {n} = 'x' WHERE {n} = 'x' RETURNING {n} USING OPERATION_ID 'o2'",
+    "UPDATE c SET {n} = {n} || '' WHERE id = 1 RETURNING {n} USING OPERATION_ID 'o3'",
+    "INSERT INTO c (id, {n}) VALUES (1, 'x') ON CONFLICT (id) DO UPDATE SET {n} = EXCLUDED.{n} USING OPERATION_ID 'o4'",
+    "MERGE INTO c USING c AS src ON c.id = src.id WHEN MATCHED THEN UPDATE SET {n} = src.{n} USING OPERATION_ID 'o5'",
+    "INSERT INTO c (id, {n}) SELECT 2, {n} FROM c WHERE id = 1 USING OPERATION_ID 'o6'",
+    "DELETE FROM c WHERE {n} = 'x' AND id = 2 USING OPERATION_ID 'o7'",
+    "ALTER TABLE c ADD COLUMN extra TEXT",
+    "ALTER TABLE c ADD CHECK ({n} IS NOT NULL)",
+    "SELECT {n} FROM c",
+    "ALTER TABLE c RENAME COLUMN {n} TO renamed",
+    "ALTER TABLE c RENAME COLUMN renamed TO {n}",
+    "CREATE TABLE ck (id BIGINT PRIMARY KEY, {n} TEXT CHECK ({n} <> ''))",
+    "INSERT INTO ck (id, {n}) VALUES (1, 'ok') USING OPERATION_ID 'o8'",
+    // 表名（public）
+    "CREATE TABLE {n} (n INTEGER)",
+    "INSERT INTO {n} (n) VALUES (1) USING OPERATION_ID 't1'",
+    "SELECT n FROM {n}",
+    "SELECT {n}.n FROM {n}",
+    "SELECT * FROM {n} WHERE n = 1",
+    "SELECT count(*) FROM {n}",
+    "SELECT a.n FROM {n} a JOIN c b ON a.n = b.id",
+    "UPDATE {n} SET n = 2 WHERE n = 1 USING OPERATION_ID 't2'",
+    "DELETE FROM {n} WHERE n = 2 USING OPERATION_ID 't3'",
+    "ALTER TABLE {n} ADD COLUMN m TEXT",
+    "CREATE INDEX ON {n} (m)",
+    "DROP TABLE {n}",
+    // 表の別名
+    "SELECT {n}.id FROM c AS {n}",
+    "SELECT {n}.id FROM c {n} WHERE {n}.id = 1",
+    // SCHEMA 配下と型
+    "CREATE SCHEMA s",
+    "SET search_path TO s, public",
+    "CREATE TABLE {n} (n INTEGER)",
+    "INSERT INTO {n} (n) VALUES (1) USING OPERATION_ID 's1'",
+    "SELECT n FROM {n}",
+    "CREATE TYPE {n} AS ENUM ('a')",
+    "SET search_path TO public",
+    // 明示トランザクション・カーソル・セーブポイント
+    "BEGIN",
+    "CREATE TABLE {n} (n INTEGER)",
+    "INSERT INTO {n} (n) VALUES (1) USING OPERATION_ID 'x1'",
+    "SELECT n FROM {n}",
+    "SAVEPOINT {n}",
+    "ROLLBACK TO SAVEPOINT {n}",
+    "RELEASE SAVEPOINT {n}",
+    "DECLARE {n} CURSOR FOR SELECT id FROM c",
+    "FETCH 1 FROM {n}",
+    "CLOSE {n}",
+    "COMMIT",
+    // PL/pgSQL の変数とトリガ
+    "CREATE FUNCTION f() RETURNS TEXT LANGUAGE plpgsql AS 'DECLARE {n} text; BEGIN {n} := ''v''; RETURN {n}; END'",
+    "SELECT f()",
+    // 列単位の権限
+    "CREATE ROLE r",
+    "GRANT SELECT ({n}) ON c TO r",
+    "SET ROLE r",
+    "SELECT {n} FROM c",
+    "SELECT id FROM c",
+    "RESET ROLE",
+];
+
+/// 対照の名前 `plain_u` と違う結果になる文だけを `(名前, 文 => 結果)` で返す。
+fn differences() -> Vec<String> {
+    let control = script("plain_u", "sql4609-names-plain");
+    let mut out = Vec::new();
+    for name in NAMES {
+        for (i, (got, want)) in script(name, &format!("sql4609-names-{name}"))
+            .iter()
+            .zip(&control)
+            .enumerate()
+        {
+            if got != want {
+                out.push(format!("{name} #{i}: {got}"));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn quoted_identity_words_behave_like_ordinary_names() {
+    let got = differences();
+    assert!(got.is_empty(), "{}", got.join("\n"));
+}

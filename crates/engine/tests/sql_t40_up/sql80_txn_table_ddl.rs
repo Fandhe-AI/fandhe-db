@@ -2286,6 +2286,9 @@ fn quoted_reserved_word_table_names_resolve_to_the_earlier_path_table_after_ddl(
         !exercised.is_empty(),
         "no quoted name could be created inside a schema"
     );
+    for required in ["user", "current_user", "session_user"] {
+        assert!(exercised.contains(&required), "{required} was skipped");
+    }
 }
 
 /// `CREATE MATERIALIZED VIEW` を積んだ Tx の基底表への UPDATE・DELETE・TRUNCATE は、autocommit と同じ結果になる
