@@ -396,6 +396,55 @@ fn write_stage_id_numbering_and_same_sequence() {
     );
 }
 
+/// `id` を採番する SEQUENCE の呼び出しは、権限の無い主体には `0A000` ではなく `42501` を返す。列の値で
+/// 名前が決まる呼び出しは、指す先と権限に依らず同じ `0A000`。どちらも消費しない。
+// tracked: #4587
+#[test]
+fn privilege_is_checked_before_the_id_sequence_rejection() {
+    let (_g, core, mut op) = migrated_setup("sql4587i_stage_priv");
+    ok(&core, &mut op, "CREATE TABLE names (x TEXT)");
+    ok(
+        &core,
+        &mut op,
+        "INSERT INTO names (x) VALUES ('items_id_seq')",
+    );
+    ok(&core, &mut op, "CREATE ROLE ra");
+    ok(&core, &mut op, "CREATE ROLE rb");
+    let mut owner = SessionState::default();
+    owner.bind_role_ids(1, 1);
+    owner.allow_ddl();
+    ok(&core, &mut owner, "GRANT INSERT ON items TO rb");
+    ok(&core, &mut owner, "GRANT SELECT ON names TO rb");
+    ok(&core, &mut owner, "GRANT USAGE ON SEQUENCE sq TO rb");
+    let mut b = SessionState::default();
+    assert!(b.bind_resolution_tenant("alice"));
+    b.bind_role_ids(2, 2);
+    let literal = ["nextval", "currval"].map(|f| {
+        format!(
+            "INSERT INTO items (n, a) SELECT CASE WHEN x = 'a' THEN nextval('sq') \
+             ELSE {f}('items_id_seq') END, 0 FROM names"
+        )
+    });
+    let column = ["nextval", "currval"]
+        .map(|f| format!("INSERT INTO items (n, a) SELECT {f}(x), 0 FROM names"));
+    for sql in &literal {
+        assert_eq!(code(auto(&core, &mut b, sql)), "42501", "{sql}");
+    }
+    for sql in &column {
+        assert_eq!(code(auto(&core, &mut b, sql)), "0A000", "{sql}");
+    }
+    ok(
+        &core,
+        &mut owner,
+        "GRANT USAGE ON SEQUENCE items_id_seq TO rb",
+    );
+    for sql in literal.iter().chain(&column) {
+        assert_eq!(code(auto(&core, &mut b, sql)), "0A000", "{sql}");
+    }
+    assert_eq!(next(&core, &mut op, "sq"), 1);
+    assert_eq!(next(&core, &mut op, "items_id_seq"), 11);
+}
+
 /// `id` の列指定が必須の表は、採番の前に拒否する。
 #[test]
 fn a_table_requiring_id_is_rejected_before_consuming() {
@@ -1023,27 +1072,27 @@ fn computed_returning_with_stage_numbered_id_is_rejected_before_consuming() {
     assert_eq!(code(auto(&core, &mut s, sql)), "0A000");
 }
 
-/// 残る拒否。どれも値を消費しない。
+/// 残る拒否。どれも値を消費しない。`DISTINCT` と JOIN は素の `SELECT` と同じく構文段の `42601`。
 // tracked: #4587
 #[test]
 fn remaining_forms_are_rejected_without_consuming() {
     let (core, _g, mut s) = setup("sql4587i_reject");
     ok(&core, &mut s, "CREATE TEMP TABLE tt (n BIGINT, a INTEGER)");
     ok(&core, &mut s, "INSERT INTO tt (n, a) VALUES (1, 1)");
-    for sql in [
-        "WITH w AS (INSERT INTO u (n, a) SELECT nextval('sq'), a FROM t RETURNING n) SELECT * FROM w",
-        "INSERT INTO tt (n, a) SELECT nextval('sq'), a FROM t",
-        "INSERT INTO u (n, a) SELECT nextval('sq'), a FROM tt",
-        "EXPLAIN INSERT INTO u (n, a) SELECT nextval('sq'), a FROM t",
-        "EXPLAIN ANALYZE INSERT INTO u (n, a) SELECT nextval('sq'), a FROM t",
-        "EXPLAIN ANALYZE INSERT INTO u (n, a) SELECT nextval('sq'), 1",
-        "INSERT INTO u (n, a) SELECT DISTINCT nextval('sq'), a FROM t",
-        "INSERT INTO u (n, a) SELECT max(a), nextval('sq') FROM t",
-        "INSERT INTO u (n, a) SELECT nextval('sq'), x.a FROM t x JOIN t y ON x.a = y.a",
-        "INSERT INTO u (n, a) SELECT a, a FROM t WHERE nextval('sq') > 0",
-        "CREATE TABLE cc AS SELECT nextval('sq') AS n FROM t",
+    for (sql, sqlstate) in [
+        ("WITH w AS (INSERT INTO u (n, a) SELECT nextval('sq'), a FROM t RETURNING n) SELECT * FROM w", "0A000"),
+        ("INSERT INTO tt (n, a) SELECT nextval('sq'), a FROM t", "0A000"),
+        ("INSERT INTO u (n, a) SELECT nextval('sq'), a FROM tt", "0A000"),
+        ("EXPLAIN INSERT INTO u (n, a) SELECT nextval('sq'), a FROM t", "0A000"),
+        ("EXPLAIN ANALYZE INSERT INTO u (n, a) SELECT nextval('sq'), a FROM t", "0A000"),
+        ("EXPLAIN ANALYZE INSERT INTO u (n, a) SELECT nextval('sq'), 1", "0A000"),
+        ("INSERT INTO u (n, a) SELECT DISTINCT nextval('sq'), a FROM t", "42601"),
+        ("INSERT INTO u (n, a) SELECT max(a), nextval('sq') FROM t", "0A000"),
+        ("INSERT INTO u (n, a) SELECT nextval('sq'), x.a FROM t x JOIN t y ON x.a = y.a", "42601"),
+        ("INSERT INTO u (n, a) SELECT a, a FROM t WHERE nextval('sq') > 0", "0A000"),
+        ("CREATE TABLE cc AS SELECT nextval('sq') AS n FROM t", "0A000"),
     ] {
-        assert!(auto(&core, &mut s, sql).is_err(), "{sql}");
+        assert_eq!(code(auto(&core, &mut s, sql)), sqlstate, "{sql}");
     }
     let mut txn = core.new_session_transaction();
     tx(&core, &mut s, &mut txn, "BEGIN").unwrap();

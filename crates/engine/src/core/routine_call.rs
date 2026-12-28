@@ -133,7 +133,8 @@ impl RoutineCallHost<'_, '_> {
     }
 
     /// `key` が禁じた SEQUENCE なら `0A000`。内部 ID で比べる（名前の書き方に依らない）。
-    fn reject_forbidden(&self, key: &str) -> Result<(), SqlSurfaceError> {
+    /// 一致しても権限の無い主体には先に `42501` を返す（どれが禁じた SEQUENCE かを知らせない）。
+    fn reject_forbidden(&self, func: SequenceFunc, key: &str) -> Result<(), SqlSurfaceError> {
         let Some(forbidden) = self.forbidden_sequence else {
             return Ok(());
         };
@@ -147,6 +148,13 @@ impl RoutineCallHost<'_, '_> {
         let def = crate::catalog::sequence::resolve_sequence_in_src(write_txn, key)
             .map_err(|e| crate::sql::ddl::map_sequence_error(e, "nextval failed"))?;
         if def.id == forbidden {
+            crate::sql::sequence_fn::check_sequence_access(
+                write_txn,
+                self.session,
+                self.ctx.tenant_id(),
+                func,
+                key,
+            )?;
             return Err(SqlSurfaceError::feature_not_supported(
                 "INSERT ... SELECT cannot call nextval or currval on the sequence that fills the id column of the target table",
             ));
@@ -210,17 +218,17 @@ impl SequenceInvoker for RoutineCallHost<'_, '_> {
                 func,
                 &key,
             )?;
-            return self.reject_forbidden(&key);
+            return self.reject_forbidden(func, &key);
         }
-        // 禁じる SEQUENCE の指定は writer 取得後の文だけが使う（指定があればここで拒否される）。
-        self.reject_forbidden(&key)?;
         let crate::sql::transaction::TxnReadSource::BeginSnapshot(snap) = self.txn.read_source()?
         else {
             return Err(SqlSurfaceError::Internal {
                 detail: "internal error".to_string(),
             });
         };
-        crate::sql::sequence_fn::check_sequence_access(snap, self.session, tenant, func, &key)
+        crate::sql::sequence_fn::check_sequence_access(snap, self.session, tenant, func, &key)?;
+        // 禁じる SEQUENCE の指定は writer 取得後の文だけが使う（指定があればここで拒否される）。
+        self.reject_forbidden(func, &key)
     }
 
     /// 式位置の `nextval`／`currval`（Issue #4211）。名前の解決・権限・採番は standalone の `nextval` と
@@ -232,8 +240,8 @@ impl SequenceInvoker for RoutineCallHost<'_, '_> {
         name: &SequenceArgName,
     ) -> Result<i64, SqlSurfaceError> {
         let key = self.resolve_sequence_key(name)?;
-        // 列の値で名前が決まる呼び出しは事前検証が名前を見られないため、消費の直前にも確かめる。
-        self.reject_forbidden(&key)?;
+        // 事前検証を通らない呼び出しが届いても消費させない（消費の直前にも確かめる）。
+        self.reject_forbidden(func, &key)?;
         let tenant = self.ctx.tenant_id();
         let storage = &self.core.storage;
         if func == SequenceFunc::Currval {
