@@ -4828,6 +4828,6 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 
 ## Issue #4609: 裸の current_user などを表を読む文で値として読む
 
-- 値の位置の裸の語だけを専用のトークン（`Token::SessionValue`）にする。分類は `crates/engine/src/sql/session_word.rs`。
+- 値の位置の裸の語だけを専用のトークン（`Token::SessionValue`）にする（SQL-39 ポインタ）。分類は `crates/engine/src/sql/session_word.rs`。
 - 内容と PG17 との差は [role-privilege-model.md](role-privilege-model.md)「Issue #4609 実装記録」。
 - テスト: `crates/engine/tests/sql_t40_up/sql4609_{quoted_names,session_identity}.rs`・`crates/engine/tests/table_rls/sql4609_identity_tenant_boundary.rs`・`crates/wire-server/tests/wire_sql/wire_sql4609_session_identity.rs`・`crates/engine/src/core/session_word_stored_body_tests.rs`。PG17 照合: `scripts/pg17_compare/session_identity/`。

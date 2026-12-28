@@ -1,4 +1,4 @@
-# Issue #4609（SQL-37 のポインタ）: 裸の current_user 等の値と列名。型は text と name で異なるため text へ変換する。
+# Issue #4609（SQL-39 のポインタ）: 裸の current_user 等の値と列名。型は text と name で異なるため text へ変換する。
 # 接続ユーザー名を両側で alice にそろえる（PG 側の接続は postgres）。
 @pg
 Q CREATE ROLE alice SUPERUSER
