@@ -662,3 +662,87 @@ fn search_and_caches_reflect_each_committed_chunk() {
     drive_delete(&core, "ta", JOB, &mut hook).expect("job completes");
     assert!(ids(&core).is_empty());
 }
+
+/// 整数の条件の計算が変わる前（Issue #4647）に中断したジョブは、同じ文を再送しても続きから
+/// 実行しない。カーソルの前後で別の計算の行を消さないため、`22023` で拒否し、取り消しはできる。
+/// 計算の変わらない条件のジョブは続きから実行できる。
+#[test]
+fn jobs_interrupted_before_integer_conditions_are_not_resumed() {
+    use crate::sql::allowlist::WherePredicate;
+    use crate::sql::udf_call::{BinOp, Expr};
+    let ident = || Box::new(Expr::Ident("n".to_string()));
+    let number = |n: &str| Box::new(Expr::Number(n.to_string()));
+    let half = Expr::Binary {
+        op: BinOp::Eq,
+        lhs: Box::new(Expr::Binary {
+            op: BinOp::Div,
+            lhs: ident(),
+            rhs: number("2"),
+        }),
+        rhs: number("2"),
+    };
+    let interrupt = |core: &EngineCore, predicates: &[WherePredicate]| {
+        let operation = OperationId::parse(JOB).expect("valid op");
+        run_partitioned(
+            core.storage_for_test(),
+            TABLE,
+            &ctx("ta"),
+            LedgerWrite::Record(&operation),
+            &content_hash::partitioned_delete_hash_before_integer_conditions(TABLE, predicates),
+            None,
+            false,
+            &core_limits(core),
+            NonZeroUsize::new(CHUNK),
+            None,
+            Kind::Delete,
+            None,
+            |c: &DmlCandidate<'_>| Ok::<bool, Infallible>(c.id <= 3),
+            &mut Hooks {
+                clock: &Instant::now,
+                sleep: &no_sleep,
+                after_chunk: None,
+                privilege: None,
+            },
+        )
+        .expect_err("stopped by the row limit after the first chunk")
+    };
+    let rows: Vec<(u64, &str)> = (1..=5).map(|i| (i, "x")).collect();
+    let remaining = |core: &EngineCore| -> Vec<u64> {
+        rows_direct(core.storage_for_test(), "ta")
+            .iter()
+            .map(|(id, _)| *id)
+            .collect()
+    };
+
+    let (core, _g) = new_core("pdml-scn-before-int", limits(1, 4));
+    seed(&core, "ta", &rows);
+    interrupt(&core, &[WherePredicate::Expression(half)]);
+    assert_eq!(remaining(&core), vec![3, 4, 5]);
+    let sql = format!("DELETE FROM docs WHERE n / 2 = 2 USING OPERATION_ID '{JOB}' PARTITIONED");
+    let err = exec(&core, "ta", &sql).expect_err("must not resume");
+    assert_eq!(err.wire_code(), "22023");
+    assert_eq!(remaining(&core), vec![3, 4, 5]);
+    exec_ok(
+        &core,
+        "ta",
+        &format!("CANCEL PARTITIONED DML '{JOB}' ON docs"),
+    );
+    // 取り消したあとは、新しい `operation_id` で残りを実行できる。
+    exec_ok(&core, "ta", &sql.replace(JOB, "job-2"));
+    assert_eq!(remaining(&core), vec![3]);
+
+    let (core, _g) = new_core("pdml-scn-before-int-plain", limits(1, 4));
+    seed(&core, "ta", &rows);
+    let plain = Expr::Binary {
+        op: BinOp::Gt,
+        lhs: ident(),
+        rhs: number("0"),
+    };
+    interrupt(&core, &[WherePredicate::Expression(plain)]);
+    exec_ok(
+        &core,
+        "ta",
+        &format!("DELETE FROM docs WHERE n > 0 USING OPERATION_ID '{JOB}' PARTITIONED"),
+    );
+    assert!(remaining(&core).is_empty());
+}
