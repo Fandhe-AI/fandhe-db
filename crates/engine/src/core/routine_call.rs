@@ -335,6 +335,16 @@ impl EngineCore {
             super::ParsedSql::SessionRouted(_) => {
                 super::temp_route::is_temp_sequence_scan(parsed, session)
             }
+            // 採番の関数を持つ CTAS も暗黙 Tx で実行する（カタログを読まず広めに拾う）。DDL 権限の無い主体は
+            // 振り分けず（writer の取得と OID の先取りを起こさせない）、自動コミットの腕が `42501` を返す。
+            super::ParsedSql::CreateTableAs(v) => {
+                crate::sql::privilege_gate::require_ddl(
+                    session,
+                    crate::sql::privilege_gate::DdlStatementKind::CreateTableAs,
+                )
+                .is_ok()
+                    && super::txn_ddl::uses_sequence_function(&v.query_tokens)
+            }
             // 内側に採番を持つ `INSERT ... SELECT` は、台帳の照合・採番・書き込みを 1 つの Tx で行う。
             super::ParsedSql::InsertSelect(v) => {
                 super::insert_select_exec::insert_select_calls_sequence(session, v)
@@ -450,6 +460,48 @@ impl EngineCore {
             Self::sequence_result_columns(&plan, &schema, &udfs, columns)?;
         }
         Ok(outcome)
+    }
+
+    /// 採番を持つ内側の問い合わせの、採番前の検査。名前と権限を行の有無によらず確かめ、値は消費しない。
+    /// - 前提: `query` は単一表走査か定数 SELECT で、`txn` は writer を取得済み
+    /// - エラー: 不在は `42P01`、SEQUENCE でなければ `42809`、権限なしは `42501`。接続情報の関数との併用は
+    ///   `0A000`（値を保存する文では、定数式の実行本体が張る接続情報の区間を使わせない）
+    pub(super) fn preflight_numbering_query<'e>(
+        &'e self,
+        ctx: &PolicyContext,
+        session: &mut SessionState,
+        txn: &mut SessionTransaction<'e>,
+        query: &crate::sql::allowlist::Statement,
+    ) -> Result<(), SqlSurfaceError> {
+        use crate::sql::allowlist::Statement;
+        match query {
+            // 残りの走査の `current_schema` 系は、実行と同じく値を解決してやり直す（検査は消費しない）。
+            Statement::Scan(v) => {
+                let writer = EngineCore::schema_fn_writer(txn)?;
+                self.run_with_schema_fn(ctx, session, writer, query, |s| {
+                    self.explain_sequence_scan(ctx, s, Some(txn), v).map(drop)
+                })
+            }
+            Statement::ConstSelect(v) => {
+                if crate::sql::const_select::uses_session_info_fn(v) {
+                    return Err(crate::sql::session_settings::unsupported_here());
+                }
+                let udfs = session.udfs().clone();
+                let writer = EngineCore::schema_added_writer(txn)?;
+                let _schema_fn = self.enter_schema_fn_scope(ctx, session, v, writer)?;
+                let mut host = RoutineCallHost {
+                    core: self,
+                    ctx,
+                    session,
+                    txn,
+                    forbidden_sequence: None,
+                };
+                crate::sql::const_select::preflight_sequences(v, &udfs, &mut host).map(drop)
+            }
+            _ => Err(SqlSurfaceError::Internal {
+                detail: "internal error".to_string(),
+            }),
+        }
     }
 
     /// 残りの走査の結果列 `columns` から、採番項目を合流した文の結果列を作る（値は消費しない）。

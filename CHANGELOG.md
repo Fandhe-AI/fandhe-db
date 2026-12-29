@@ -11,6 +11,8 @@
 
 - `current_schema()`・`current_schemas()` を派生表の中（組み込みの `generate_series` を本文に持つ形と、JOIN を本文に持つ形の `ON`・`WHERE`）で受理した（Issue #4530・TABLE-27 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P6 の実装（#4530）」）。公開 API の変更はない。
   BREAKING CHANGE: 従来の `0A000` が結果を返す。JOIN の入力の系列の派生表で受理しない形の 2 関数は、同じ `0A000` のまま文言が JOIN の入力の固定文言になる。
+- `CREATE TABLE ... AS` の内側の `nextval`・`currval` を受理した（Issue #4587・SQL-52・TABLE-24 ポインタ。範囲と PG17 との差は [sequence-namespace-and-ledger.md](docs/design/sequence-namespace-and-ledger.md)「CTAS の内側」）。公開 API の変更はない。
+  BREAKING CHANGE: これまで `0A000` だった形が値を消費して表を作る。これまで成功していた `WITH NO DATA` も、内側の SEQUENCE 名が不在なら `42P01`、SEQUENCE でなければ `42809` になる。
 - JOIN の選択リストの `<列参照> = <定数>` を受理した（Issue #4532・SQL-67・TABLE-35 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P9 の実装（#4532）」）。公開 API の変更はない。
   BREAKING CHANGE: 従来の `42601` が結果を返すか、`0A000`・`42883`・`22003`・`42P01` などになる。
 - 裸の `current_user`・`session_user`・`user`・`current_role`・`current_catalog` を、表を読む文と式の内側で値として読む（Issue #4609・SQL-39 ポインタ。範囲と PG17 との差は [role-privilege-model.md](docs/design/role-privilege-model.md)「Issue #4609 実装記録」）。

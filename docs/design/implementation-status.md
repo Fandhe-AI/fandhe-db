@@ -4740,6 +4740,8 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - **挙動の変更（3 本目）**: `0A000` だった形が結果を返し、`EXPLAIN ANALYZE`・`COPY` は値を消費する。自動コミットの `COPY TO` は採番があれば commit を伴う。関数の EXECUTE 権限の無い主体の `COPY`（採番の無い形も）は `42501` になる。
 - 4 本目: `INSERT ... SELECT` の内側の採番を受理し、実行を束縛・評価・書き込みの段に分けた（`core/{insert_select_exec,routine_call,txn_ddl,explain_analyze_exec}.rs`・`core.rs`・`sql/sequence_scan.rs`）。テストは `sql_t40_up/sql4587_insert_select_sequence.rs`・`wire_sql/wire_sequence_nextval.rs`。公開 API の変更なし。
 - **挙動の変更（4 本目）**: `0A000` だった形が値を消費して書き込む。CTAS・ビュー本文は引き続き拒否する。
+- 5 本目: CTAS の内側の採番を受理し、実行本体を作成・書き込み・確定の段に分けた（`core/{ctas_exec,txn_ctas,routine_call,txn_ddl,insert_select_exec}.rs`）。テストは `sql_t40_up/sql4587_ctas_sequence.rs`・`wire_sql/wire_sequence_nextval.rs`。PG17 照合は `scripts/pg17_compare/select_sequence/ctas.scn`。公開 API の変更なし。
+- **挙動の変更（5 本目）**: `0A000` だった形が値を消費して表を作る。`WITH NO DATA` は不在の SEQUENCE 名を `42P01` にする（従来は成功）。ビュー本文は引き続き拒否する。
 
 ## Issue #4530: 表を読む SELECT の `current_schema()`・`current_schemas()`（TABLE-27 ポインタ。親 #3562）
 

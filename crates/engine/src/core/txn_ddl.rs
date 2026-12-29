@@ -1615,6 +1615,20 @@ pub(super) fn check_post_ddl_ctas_inner(
     }
 }
 
+/// DDL を積んだ Tx で、内側に採番を持つ CTAS を受理してよいか。採番側の条件を満たし、SCHEMA の DDL を積んで
+/// いないこと。マテリアライズドビューの本文には使わない（[`check_post_ddl_ctas_inner`] が閉じる）。
+pub(super) fn check_post_ddl_numbering_ctas(
+    txn: &SessionTransaction<'_>,
+) -> Result<(), SqlSurfaceError> {
+    if post_ddl_sequence_state_allowed(txn) && !txn.ddl_schema_changed() {
+        Ok(())
+    } else {
+        Err(SqlSurfaceError::transaction_feature_not_supported(
+            "this statement is not supported after DDL inside a transaction block yet",
+        ))
+    }
+}
+
 /// DDL を積んだ Tx の `DECLARE` の内側の問い合わせが、write txn で評価してよい形か（Issue #4337）。
 /// 最上位の読み取りと同じ判定を再利用する。入口（`core.rs` の `declare_cursor_rows`）が、内側の検証の後・
 /// 実行と登録の前に呼ぶ。文言は固定で、対象の名前・存在を含めない。
@@ -1798,7 +1812,7 @@ pub(super) fn check_prepared_portal_after_ddl(
 }
 
 /// トークン列が SEQUENCE の関数（`nextval`・`currval`・`setval`・`lastval`）を呼ぶか。
-fn uses_sequence_function(tokens: &[crate::sql::lexer::Token]) -> bool {
+pub(super) fn uses_sequence_function(tokens: &[crate::sql::lexer::Token]) -> bool {
     use crate::sql::lexer::Token;
     tokens.windows(2).any(|w| {
         matches!(w, [Token::Ident(name), Token::Punct('(')]

@@ -755,7 +755,8 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 | `FROM` つきの `WHERE` の中の呼び出し | PG は条件をコスト順に並べ替え、消費数が計画に依存する |
 | `DISTINCT`・集計・`GROUP BY`・窓 | 重複除去・集計の方式に依存する |
 | サブクエリ・派生表・CTE・JOIN・集合演算・評価後射影形ビュー | 結合方式・引き上げに依存する |
-| CTAS・ビュー本文 | 表の作成と台帳の再送の扱いが未実装 |
+| ビュー・マテリアライズドビューの本文 | 本文の採番は未対応 |
+| SCHEMA の DDL を積んだ Tx の CTAS の採番（`tracked: #3533`） | 名前の解決が未結線 |
 | 採番を持つ `INSERT ... SELECT` で、`id` を採番する SEQUENCE を内側でも呼ぶ（移行した旧表） | 書き込み段の採番と順が交ざる |
 | 同じく、挿入先に発火しうる `BEFORE` トリガがある（`DO UPDATE` は `BEFORE UPDATE` も） | PG は行ごとに採番とトリガを交互に実行し、値と行の対応が変わる |
 | `INSERT ... SELECT` の省略列が `SERIAL`・`IDENTITY`・SEQUENCE の `DEFAULT` | 採番の有無によらず `0A000`（本 Issue の前から）。PG は受理する |
@@ -784,10 +785,9 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 
 次の候補は、この順に扱う。
 
-1. CTAS（台帳の再送の照合を採番より前に置く。実測は「INSERT ... SELECT の内側」節）
-2. 型なしの `NULL`・定数関数などの省略と、型・2^53 の制限
-3. 一時表の `EXPLAIN`・`COPY TO`
-4. 実行計画に依存する形（`WHERE`・`DISTINCT`・集計・JOIN など）とカーソルの扱いは、オーナー判断
+1. 型なしの `NULL`・定数関数などの省略と、型・2^53 の制限
+2. 一時表の `EXPLAIN`・`COPY TO`
+3. 実行計画に依存する形（`WHERE`・`DISTINCT`・集計・JOIN など）とカーソルの扱いは、オーナー判断
 
 ### 既知の差
 
@@ -851,6 +851,42 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 - 代入できない値（`smallint` の範囲外など）のエラーは採番の後に返る。
 - 省略列で決まる `23502` は 0 消費で返し、内側が 0 行でも失敗する。PG は 1 行目まで消費して失敗し、0 行なら成功する（`EXCLUDED` の代入は衝突が無ければ成功する。`tracked: #4587`）。
 - `LIMIT 0` は本実装では `22000`（本 Issue の前から）。値は消費しない。
+
+### CTAS の内側
+
+`CREATE TABLE ... AS` の内側の採番を受理する。受理する内側の形・値・順は素の `SELECT` と同じで、明示 Tx・同じ Tx で作った SEQUENCE や表・`USING OPERATION_ID` でも使える。
+自動コミットの文は暗黙 Tx で実行するため、Tx の持続時間の上限（`54000`）が掛かる。
+
+実行の順: `READ ONLY`・DDL 権限・作成先 → 台帳の照合 → 名前の確認 → 内側の検証と `23502` → 採番の事前検査（名前・権限・接続情報の関数との併用）→ 列定義の導出と表の作成 → 走査 → 行数の上限（`54000`）→ 採番 → 行と台帳の書き込み。
+値に依らない拒否は最初の採番より前に返し、表・台帳・値を残さない。
+DDL を積んだ Tx は、CTAS と採番の両方の条件を満たし、SCHEMA の DDL を積んでいないときだけ受理する。
+
+計画時の実測（PostgreSQL 17.11。2026-12-29。使い捨てコンテナ・`--network none`）。`t(a)` は 3,1,2 の順、`s` は 1 から。
+
+| 形 | PG の結果 | 消費 |
+| ---- | ---- | ---- |
+| `ORDER BY a LIMIT 1 OFFSET 1` | 2 番目の値の 1 行 | 2 |
+| `ORDER BY n DESC LIMIT 1` | 走査順に採番し、最後の 1 行 | 3 |
+| `CASE WHEN a > 1 THEN nextval('s') ELSE 0 END` | 枝に届いた行だけ採番 | 2 |
+| `FROM` なし／`SELECT 7 n WHERE nextval('s') > 0` | 1 行 | 1 |
+| 別名の無い `nextval('s')` | 列名 `nextval`、型 `bigint` | 行数分 |
+| `WITH NO DATA`・`IF NOT EXISTS`（表が既存）で SEQUENCE が不在 | `42P01` | 0 |
+| `WITH NO DATA` または 0 行で、名前が表を指す | 成功 | 0 |
+| USAGE の無いロール: 行あり／`WITH NO DATA`・0 行 | `42501`／成功 | 0 |
+| 明示 Tx の `ROLLBACK`・`ROLLBACK TO` | 表は残らず、値は戻らない | 行数分 |
+
+受理する形の値・順・消費数は `scripts/pg17_compare/select_sequence/ctas.scn` で照合した（`postgres:17.11`、2026-12-29 の実行で一致）。
+USAGE の無いロール・表を指す名前・`IF NOT EXISTS` と不在の SEQUENCE の行は、照合に含めず計画時の実測だけによる。
+
+既知の差:
+
+- 名前は `WITH NO DATA` と 0 行でも検査する（PG は表の名前を許す）。CTAS は DDL 権限を要し、その主体には SEQUENCE の ACL を適用しないため、USAGE の差は表に出ない。
+- `IF NOT EXISTS` で表が既にある文は、内側を検証せず no-op を返す（PG は不在の SEQUENCE 名を `42P01`。本 Issue の前からの扱い）。
+- 採番以外の項目の評価エラーは採番の前に返る。PG は失敗した行までの分を消費する。
+- 値のバイト量の上限は採番の後に判定する。
+- 小数リテラルを含む式の列型は `double precision`（PG は `numeric`。採番の有無によらない）。
+- 名前の無い式は `42601`（PG は `?column?` の列を作る。本 Issue の前から）。
+- `WITH TIES` は CTAS の内側では `0A000`（採番の有無によらない）。
 
 ## Issue #4599 実装記録（`setval` の式の大きい整数。SQL-80・TABLE-24 のポインタ）
 
