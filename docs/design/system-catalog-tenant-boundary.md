@@ -545,7 +545,7 @@ libpq の実測（`scripts/target_session_attrs_compare.sh`。`postgres:17.11` �
 | JOIN の条件の左辺が裸の `true`・`false`・`null` | キーワード | `42601` |
 | `OPERATOR(pg_catalog.=) ANY (...)` | 受理 | `0A000`（`OPERATOR()` は正規表現の演算子だけ。#4527） |
 
-照合は `accept.scn`・`extended.scn`・`reject.scn`・`txn.scn`・`derived.scn`（`postgres:17.11`）。`derived.scn` の受理する形の行は一致し、差は結果列の型（系列の派生表の添字の列を含む）と末尾の本 DB だけが拒否する 2 文だった。`EXPLAIN`（`FORMAT JSON`・`VERBOSE`・`ANALYZE`・`EXPLAIN [ANALYZE] INSERT ... SELECT`）は計画の文面が元から違うため、`accept.scn` の `Q!` でタグと SQLSTATE の一致（`ANALYZE` の書き込みは書いた行も）を見る。
+照合は `accept.scn`・`extended.scn`・`reject.scn`・`txn.scn`・`derived.scn`（`postgres:17.11`）。`derived.scn` の受理する形の行は一致し、差は結果列の型（系列の派生表の添字の列を含む）と末尾の本 DB だけが拒否する 7 文だった。`EXPLAIN`（`FORMAT JSON`・`VERBOSE`・`ANALYZE`・`EXPLAIN [ANALYZE] INSERT ... SELECT`）は計画の文面が元から違うため、`accept.scn` の `Q!` でタグと SQLSTATE の一致（`ANALYZE` の書き込みは書いた行も）を見る。
 
 `COPY ... TO` は照合ハーネスが扱わないため、`psql`（18.7）で手動照合した（サーバーは `postgres:17.11`。PG17 と wire-server に同じ SQL を流し、出力が一致）。
 
