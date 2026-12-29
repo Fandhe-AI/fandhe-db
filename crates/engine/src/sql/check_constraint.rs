@@ -192,9 +192,11 @@ pub(crate) fn render_expr(expr: &Expr) -> String {
         // `Expr::ValueFunction` に化けないよう二重引用符付きで出す（SQL-37・Issue #1586）。
         // 予約語以外は従来どおり引用なし（既存の保存形式との互換維持）。
         Expr::Ident(name) => {
-            // 列名 `null` も裸で出すと再解析で `Expr::Null` に化ける（単純 CASE の被演算子・
-            // 比較値は NULL リテラルを許す文脈。Issue #3279）ため引用して出す。
-            if ValueFunctionKind::from_keyword(name).is_some() || name.eq_ignore_ascii_case("null")
+            // 列名 `null`・`true`・`false` も裸で出すと再解析でリテラルに化けるため引用して出す。
+            if ValueFunctionKind::from_keyword(name).is_some()
+                || ["null", "true", "false"]
+                    .iter()
+                    .any(|w| name.eq_ignore_ascii_case(w))
             {
                 format!("\"{name}\"")
             } else {

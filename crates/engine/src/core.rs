@@ -11337,17 +11337,9 @@ impl EngineCore {
             }) {
                 return Err(crate::sql::allowlist::SqlSurfaceError::UndefinedParameter { param });
             }
-            // 簡易クエリの `begin_copy`（印なしの `tokenize`）と同じ字句に揃えるため、引用付きの
-            // `NULL`／`ARRAY`／SQL 値関数予約語（`QuotedNull`）もすべて `Ident` へ戻す
-            // （`demote_quoted_null` は引用付き `ARRAY` を残し、表名・列名 `"array"` が 42601 になる）。
-            let copy_tokens: Vec<crate::sql::lexer::Token> = tokens
-                .iter()
-                .cloned()
-                .map(|t| match t {
-                    crate::sql::lexer::Token::QuotedNull(s) => crate::sql::lexer::Token::Ident(s),
-                    other => other,
-                })
-                .collect();
+            // 簡易クエリの `begin_copy` と同じ字句に揃える。
+            let mut copy_tokens = tokens.to_vec();
+            crate::sql::allowlist::strip_copy_name_marks(&mut copy_tokens);
             // 明示 Tx の再 Parse（`read_snap` あり）では、読み取りの `COPY TO` の宛先を `BEGIN` 時点の
             // スナップショットで検証する（名前解決と同じ読み取り源。簡易クエリの `begin_copy` と同じ規則で、
             // `COPY FROM`〔書き込み〕は最新のカタログ。Issue #2403）。
@@ -22870,7 +22862,10 @@ impl EngineCore {
             false,
             Some(&resolver),
             // Tx 外（重ね見なし）なので点照会の窓口は要らない。
-            |t| self.resolve_copy_tokens_path(ctx.tenant_id(), session, t, None, None, pin),
+            |t| {
+                crate::sql::allowlist::strip_copy_name_marks(t);
+                self.resolve_copy_tokens_path(ctx.tenant_id(), session, t, None, None, pin)
+            },
         )?;
         let stmt = crate::sql::allowlist::validate_copy_tokens(
             &copy_tokens,
@@ -23362,6 +23357,7 @@ impl EngineCore {
                 false,
                 Some(&resolver),
                 |t| {
+                    crate::sql::allowlist::strip_copy_name_marks(t);
                     self.resolve_copy_tokens_path(
                         ctx.tenant_id(),
                         session,

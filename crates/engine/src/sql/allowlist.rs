@@ -7857,12 +7857,10 @@ impl<'a> Parser<'a> {
                     )));
                 }
                 let inner_tokens = self
-                    .tokens
-                    .get(open_idx.saturating_add(1)..close_idx)
+                    .capture_subquery(open_idx.saturating_add(1)..close_idx)
                     .ok_or_else(|| {
                         SqlSurfaceError::unsupported("malformed scalar subquery boundary")
-                    })?
-                    .to_vec_registered();
+                    })?;
                 self.embedded_scalars.push((
                     open_idx,
                     EmbeddedScalarSubquery {
@@ -8037,14 +8035,14 @@ impl<'a> Parser<'a> {
         }
         let word_at = |i: usize, w: &str| {
             matches!(self.tokens.get(i), Some(Token::Ident(n)) if n.eq_ignore_ascii_case(w)
-                && !self.quoted_null.contains(&i))
+                && !self.is_quoted_at(i))
         };
         let first = pos.saturating_add(1);
         if matches!(self.tokens.get(first), Some(Token::Ident(n)) if n.eq_ignore_ascii_case("WHEN"))
         {
             return true;
         }
-        if self.quoted_null.contains(&pos) {
+        if self.is_quoted_at(pos) {
             return false;
         }
         // 直後が被演算子の開始（識別子・修飾列・数値・文字列・`(`）でなければ列名 `case` の参照
@@ -8343,7 +8341,7 @@ impl<'a> Parser<'a> {
         match self.tokens.get(pos) {
             Some(Token::SessionValue(_)) => true,
             Some(Token::Ident(name)) => {
-                !self.quoted_null.contains(&pos) && ValueFunctionKind::from_keyword(name).is_some()
+                !self.is_quoted_at(pos) && ValueFunctionKind::from_keyword(name).is_some()
             }
             _ => false,
         }
@@ -8374,7 +8372,7 @@ impl<'a> Parser<'a> {
                 // TABLE-35・Issue #1602: 識別子の直後の `[`（添字・スライス）と、引用なしの
                 // `ARRAY[...]`／`ARRAY(...)`（配列コンストラクタ）も式項目の開始。
                 let starts_array = name.eq_ignore_ascii_case("ARRAY")
-                    && !self.quoted_null.contains(&self.pos)
+                    && !self.is_quoted_at(self.pos)
                     && matches!(self.tokens.get(self.pos + 1), Some(Token::Punct('[' | '(')));
                 let next_is_op = self.tokens.get(self.pos + 1).is_some_and(|t| {
                     matches!(t, Token::Punct('+' | '-' | '*' | '/' | '%' | '['))
@@ -8695,10 +8693,8 @@ impl<'a> Parser<'a> {
             SqlSurfaceError::unsupported("unmatched parenthesis in scalar subquery")
         })?;
         let inner_tokens = self
-            .tokens
-            .get((open_idx + 1)..close_idx)
-            .ok_or_else(|| SqlSurfaceError::unsupported("malformed scalar subquery boundary"))?
-            .to_vec_registered();
+            .capture_subquery(open_idx + 1..close_idx)
+            .ok_or_else(|| SqlSurfaceError::unsupported("malformed scalar subquery boundary"))?;
         self.pos = close_idx + 1;
         let alias = if self.peek_ident_matches("AS") {
             self.advance();
@@ -9631,7 +9627,7 @@ impl<'a> Parser<'a> {
                 let next = self.tokens.get(self.pos + 1);
                 self.case_expr_starts_at(self.pos)
                     || (name.eq_ignore_ascii_case("ARRAY")
-                        && !self.quoted_null.contains(&self.pos)
+                        && !self.is_quoted_at(self.pos)
                         && matches!(next, Some(Token::Punct('[' | '('))))
                     || self.is_value_function_keyword_at(self.pos)
                     || matches!(next, Some(Token::Punct('(')))
@@ -10209,9 +10205,7 @@ impl<'a> Parser<'a> {
             return None;
         };
         let word = word.to_ascii_uppercase();
-        if !matches!(word.as_str(), "TRUE" | "FALSE" | "NULL")
-            || self.quoted_null.contains(&self.pos)
-        {
+        if !matches!(word.as_str(), "TRUE" | "FALSE" | "NULL") || self.is_quoted_at(self.pos) {
             return None;
         }
         let at_boundary = matches!(
@@ -10939,6 +10933,9 @@ impl<'a> Parser<'a> {
         } else {
             return None;
         };
+        if self.is_quoted_at(self.pos) {
+            return None;
+        }
         if !is_where_predicate_boundary_token(
             self.tokens.get(self.pos.saturating_add(1)),
             extra_close_paren,
@@ -10973,7 +10970,7 @@ impl<'a> Parser<'a> {
         // 左辺が引用なしの裸の `NULL` で直後が `IS [NOT] DISTINCT FROM` なら `NULL` リテラル
         // （SQL-54・Issue #1783。それ以外の位置の `NULL` は従来どおり列参照として読む）。
         let null_lhs = matches!(self.peek(), Some(Token::Ident(w)) if w.eq_ignore_ascii_case("NULL"))
-            && !self.quoted_null.contains(&self.pos)
+            && !self.is_quoted_at(self.pos)
             && self.distinct_from_at(self.pos + 1).is_some();
         let lhs = if null_lhs {
             self.advance();
@@ -11295,7 +11292,7 @@ impl<'a> Parser<'a> {
             } else {
                 (false, idx.checked_add(1)?)
             };
-            if word(null_at, "NULL") && !self.quoted_null.contains(&null_at) {
+            if word(null_at, "NULL") && !self.is_quoted_at(null_at) {
                 return Some(ExprPostfix::IsNull {
                     negated,
                     kw_len: null_at.checked_add(1)?.checked_sub(idx)?,
@@ -11365,7 +11362,7 @@ impl<'a> Parser<'a> {
         self.pos = self.pos.saturating_add(kw_len);
         if matches!(self.peek(), Some(Token::Ident(w))
             if (w.eq_ignore_ascii_case("SYMMETRIC") || w.eq_ignore_ascii_case("ASYMMETRIC"))
-                && !self.quoted_null.contains(&self.pos))
+                && !self.is_quoted_at(self.pos))
         {
             return Err(SqlSurfaceError::unsupported(
                 "BETWEEN SYMMETRIC/ASYMMETRIC is not supported",
@@ -11511,7 +11508,7 @@ impl<'a> Parser<'a> {
             Some(Token::Ident(w)) => {
                 super::colref_sink::is_scope_var(w)
                     || (w.eq_ignore_ascii_case("NULL")
-                        && !self.quoted_null.contains(&pat)
+                        && !self.is_quoted_at(pat)
                         && !matches!(
                             self.tokens.get(pat.saturating_add(1)),
                             Some(Token::TypeCast)
@@ -11581,7 +11578,7 @@ impl<'a> Parser<'a> {
             Some(Token::StringLiteral(_)) => !literal_followed_by_typecast(&self.tokens, pat),
             Some(Token::Ident(w)) => {
                 w.eq_ignore_ascii_case("NULL")
-                    && !self.quoted_null.contains(&pat)
+                    && !self.is_quoted_at(pat)
                     && !matches!(
                         self.tokens.get(pat.saturating_add(1)),
                         Some(Token::TypeCast)
@@ -12223,10 +12220,10 @@ impl<'a> Parser<'a> {
                 SqlSurfaceError::unsupported("unmatched parenthesis in EXISTS subquery")
             })?;
             let inner_tokens = self
-                .tokens
-                .get((open_idx + 1)..close_idx)
-                .ok_or_else(|| SqlSurfaceError::unsupported("malformed EXISTS subquery boundary"))?
-                .to_vec_registered();
+                .capture_subquery(open_idx + 1..close_idx)
+                .ok_or_else(|| {
+                    SqlSurfaceError::unsupported("malformed EXISTS subquery boundary")
+                })?;
             self.pos = close_idx + 1;
             return Ok(Some(WherePredicate::Exists {
                 inner_tokens,
@@ -12250,10 +12247,8 @@ impl<'a> Parser<'a> {
                 SqlSurfaceError::unsupported("unmatched parenthesis in IN subquery")
             })?;
             let inner_tokens = self
-                .tokens
-                .get((open_idx + 1)..close_idx)
-                .ok_or_else(|| SqlSurfaceError::unsupported("malformed IN subquery boundary"))?
-                .to_vec_registered();
+                .capture_subquery(open_idx + 1..close_idx)
+                .ok_or_else(|| SqlSurfaceError::unsupported("malformed IN subquery boundary"))?;
             self.pos = close_idx + 1;
             return Ok(Some(WherePredicate::InSubquery {
                 column: name,
@@ -12289,13 +12284,11 @@ impl<'a> Parser<'a> {
                                     "unmatched parenthesis in ANY/ALL subquery",
                                 )
                             })?;
-                    let inner_tokens = self
-                        .tokens
-                        .get((open_idx + 2)..close_idx)
-                        .ok_or_else(|| {
-                            SqlSurfaceError::unsupported("malformed ANY/ALL subquery boundary")
-                        })?
-                        .to_vec_registered();
+                    let inner_tokens =
+                        self.capture_subquery(open_idx + 2..close_idx)
+                            .ok_or_else(|| {
+                                SqlSurfaceError::unsupported("malformed ANY/ALL subquery boundary")
+                            })?;
                     self.pos = close_idx + 1;
                     return Ok(Some(WherePredicate::QuantifiedSubqueryCompare {
                         column: name,
@@ -12337,13 +12330,11 @@ impl<'a> Parser<'a> {
                 let close_idx = self.find_matching_close_paren(open_idx).ok_or_else(|| {
                     SqlSurfaceError::unsupported("unmatched parenthesis in scalar subquery")
                 })?;
-                let inner_tokens = self
-                    .tokens
-                    .get((open_idx + 1)..close_idx)
-                    .ok_or_else(|| {
-                        SqlSurfaceError::unsupported("malformed scalar subquery boundary")
-                    })?
-                    .to_vec_registered();
+                let inner_tokens =
+                    self.capture_subquery(open_idx + 1..close_idx)
+                        .ok_or_else(|| {
+                            SqlSurfaceError::unsupported("malformed scalar subquery boundary")
+                        })?;
                 self.pos = close_idx + 1;
                 return Ok(Some(WherePredicate::ScalarSubqueryCompare {
                     column: name,
@@ -12436,6 +12427,8 @@ impl<'a> Parser<'a> {
         }
         if matches!(self.tokens.get(self.pos + 1), Some(Token::Punct('=')))
             && matches!(self.tokens.get(self.pos + 2), Some(Token::Ident(w)) if w.eq_ignore_ascii_case("true") || w.eq_ignore_ascii_case("false"))
+            // 引用付きの語は列参照なので式述語へ回す。
+            && !self.is_quoted_at(self.pos.saturating_add(2))
             // `flag = true::bool` の `true` は `::` の被演算子（式）であり、構造葉の
             // BoolEquality にはしない（Issue #1593。式述語へ回す）。
             && !matches!(self.tokens.get(self.pos + 3), Some(Token::TypeCast))
@@ -12551,13 +12544,11 @@ impl<'a> Parser<'a> {
                 let close_idx = self.find_matching_close_paren(open_idx).ok_or_else(|| {
                     SqlSurfaceError::unsupported("unmatched parenthesis in NOT IN subquery")
                 })?;
-                let inner_tokens = self
-                    .tokens
-                    .get((open_idx + 1)..close_idx)
-                    .ok_or_else(|| {
-                        SqlSurfaceError::unsupported("malformed NOT IN subquery boundary")
-                    })?
-                    .to_vec_registered();
+                let inner_tokens =
+                    self.capture_subquery(open_idx + 1..close_idx)
+                        .ok_or_else(|| {
+                            SqlSurfaceError::unsupported("malformed NOT IN subquery boundary")
+                        })?;
                 self.pos = close_idx + 1;
                 return Ok(Some(WherePredicate::Not(Box::new(
                     WherePredicate::InSubquery {
@@ -13092,7 +13083,7 @@ impl<'a> Parser<'a> {
                 if self.using_keyword_literals
                     && (name.eq_ignore_ascii_case("true")
                         || name.eq_ignore_ascii_case("false"))
-                    && !self.quoted_null.contains(&self.pos) =>
+                    && !self.is_quoted_at(self.pos) =>
             {
                 let literal = name.to_ascii_lowercase();
                 self.advance();
@@ -13107,7 +13098,7 @@ impl<'a> Parser<'a> {
                     && (self.allow_null_literal
                         || self.using_keyword_literals
                         || matches!(self.tokens.get(self.pos + 1), Some(Token::TypeCast)))
-                    && !self.quoted_null.contains(&self.pos) =>
+                    && !self.is_quoted_at(self.pos) =>
             {
                 self.advance();
                 self.consume_expr_node()?;
@@ -13117,7 +13108,7 @@ impl<'a> Parser<'a> {
             // 引用されていない `ARRAY` の直後が `[`／`(` のときだけ（引用識別子 `"array"` は列参照）。
             Some(Token::Ident(name))
                 if name.eq_ignore_ascii_case("ARRAY")
-                    && !self.quoted_null.contains(&self.pos)
+                    && !self.is_quoted_at(self.pos)
                     && matches!(self.tokens.get(self.pos + 1), Some(Token::Punct('[' | '('))) =>
             {
                 self.parse_array_constructor(depth)
@@ -13344,7 +13335,7 @@ impl<'a> Parser<'a> {
             // 丸め）が未対応のため、別名として黙って解釈せず `0A000` で拒否する。
             Some(Token::Ident(name))
                 if name.eq_ignore_ascii_case("INTERVAL")
-                    && !self.quoted_null.contains(&self.pos)
+                    && !self.is_quoted_at(self.pos)
                     && matches!(
                         (
                             self.tokens.get(self.pos + 1),
@@ -13367,7 +13358,7 @@ impl<'a> Parser<'a> {
                     });
                 }
                 if let Some(Token::Ident(q)) = self.tokens.get(self.pos + 2) {
-                    if !self.quoted_null.contains(&(self.pos + 2))
+                    if !self.is_quoted_at(self.pos + 2)
                         && ["YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND"]
                             .iter()
                             .any(|f| q.eq_ignore_ascii_case(f))
@@ -13510,7 +13501,7 @@ impl<'a> Parser<'a> {
             // 括弧内が整数リテラル 1 個のときだけ（それ以外の `KW(...)` は従来どおり関数呼び出し
             // として解析し、同名 UDF の呼び出し形を壊さない）。
             Some(Token::Ident(name))
-                if !self.quoted_null.contains(&self.pos)
+                if !self.is_quoted_at(self.pos)
                     && ValueFunctionKind::from_keyword(&name).is_some() =>
             {
                 let Some(kind) = ValueFunctionKind::from_keyword(&name) else {
@@ -13872,7 +13863,7 @@ impl<'a> Parser<'a> {
         }
         self.expect_punct('(')?;
         let operand = if self.peek_ident_matches("NULL")
-            && !self.quoted_null.contains(&self.pos)
+            && !self.is_quoted_at(self.pos)
             && self.peek_ident_matches_at(1, "AS")
         {
             self.advance();
@@ -13920,7 +13911,7 @@ impl<'a> Parser<'a> {
     /// `Ok(None)`（従来の分岐へ回す）。ただし `halfvec(0) '...'` は `::halfvec(0)`／`CAST` と同じく
     /// `22000` を `Err` で返す。
     fn peek_halfvec_typed_literal(&self) -> Result<Option<(usize, String)>, SqlSurfaceError> {
-        if self.quoted_null.contains(&self.pos) {
+        if self.is_quoted_at(self.pos) {
             return Ok(None);
         }
         let mut pos = self.pos;
@@ -13954,9 +13945,7 @@ impl<'a> Parser<'a> {
         let Some(Token::Ident(head)) = self.tokens.get(self.pos) else {
             return None;
         };
-        if self.quoted_null.contains(&self.pos)
-            || !crate::sql::ddl_column_type::is_type_name_head(head)
-        {
+        if self.is_quoted_at(self.pos) || !crate::sql::ddl_column_type::is_type_name_head(head) {
             return None;
         }
         let mut pos = self.pos;
@@ -14034,14 +14023,12 @@ impl<'a> Parser<'a> {
     }
 
     /// 現在位置（任意個の `(` を挟む）が引用付きの `"true"`・`"false"`・`"null"` か。
-    /// 引用の位置は、字句段が `current_schemas`・`set_config`・`current_setting` の引数と `DISTINCT ON`
-    /// のキー位置に残した印から [`Self::new`] が記録する。
     fn starts_with_quoted_keyword(&self) -> bool {
         let mut i = self.pos;
         while matches!(self.tokens.get(i), Some(Token::Punct('('))) {
             i = i.saturating_add(1);
         }
-        self.quoted_null.contains(&i)
+        self.is_quoted_at(i)
             && matches!(self.tokens.get(i), Some(Token::Ident(w))
                 if ["true", "false", "null"].iter().any(|k| w.eq_ignore_ascii_case(k)))
     }
@@ -14333,7 +14320,7 @@ impl<'a> Parser<'a> {
         let Some(Token::Ident(w)) = self.peek() else {
             return false;
         };
-        if self.quoted_null.contains(&self.pos) {
+        if self.is_quoted_at(self.pos) {
             return false;
         }
         [
@@ -15212,12 +15199,14 @@ impl<'a> Parser<'a> {
         is_having: bool,
     ) -> Result<ConstSelectCondition, SqlSurfaceError> {
         if let Some(Token::Ident(w)) = self.peek() {
-            let literal = if w.eq_ignore_ascii_case("TRUE") {
+            let literal = if self.is_quoted_at(self.pos) {
+                // 引用付きの語は識別子（列参照）のまま値式へ回し、定数にしない。
+                None
+            } else if w.eq_ignore_ascii_case("TRUE") {
                 Some(ConstSelectCondition::Bool(true))
             } else if w.eq_ignore_ascii_case("FALSE") {
                 Some(ConstSelectCondition::Bool(false))
-            } else if w.eq_ignore_ascii_case("NULL") && !self.quoted_null.contains(&self.pos) {
-                // 引用 `"NULL"` は識別子（列参照）のまま値式へ回し、NULL リテラルにしない。
+            } else if w.eq_ignore_ascii_case("NULL") {
                 Some(ConstSelectCondition::Null)
             } else {
                 None
@@ -15318,7 +15307,7 @@ impl<'a> Parser<'a> {
         let is_expr_start = match self.peek() {
             Some(Token::Punct('(')) => true,
             Some(Token::Ident(s)) => {
-                let plain_keyword = !self.quoted_null.contains(&self.pos)
+                let plain_keyword = !self.is_quoted_at(self.pos)
                     && (s.eq_ignore_ascii_case("true")
                         || s.eq_ignore_ascii_case("false")
                         || s.eq_ignore_ascii_case("null"));
@@ -15415,7 +15404,7 @@ impl<'a> Parser<'a> {
                 !matches!(self.tokens.get(self.pos + 1), Some(Token::Number(_)))
             }
             Some(Token::Ident(s)) => {
-                let plain_keyword = !self.quoted_null.contains(&self.pos)
+                let plain_keyword = !self.is_quoted_at(self.pos)
                     && (s.eq_ignore_ascii_case("true")
                         || s.eq_ignore_ascii_case("false")
                         || s.eq_ignore_ascii_case("null"));
@@ -15500,7 +15489,7 @@ impl<'a> Parser<'a> {
         // `['-'] <Number>` の文法を先読みで判定）。`Number` 以外（文字列・
         // ベクトルリテラル）の直前の `-` は許可リスト外のまま拒否する。
         if matches!(self.peek(), Some(Token::Ident(s)) if s.eq_ignore_ascii_case("NULL"))
-            && !self.quoted_null.contains(&self.pos)
+            && !self.is_quoted_at(self.pos)
         {
             self.advance();
             return Ok(InsertLiteral::Null);
@@ -15514,16 +15503,17 @@ impl<'a> Parser<'a> {
                 ))),
             };
         }
+        let quoted = self.is_quoted_at(self.pos);
         match self.advance() {
             Some(Token::StringLiteral(s)) => Ok(InsertLiteral::String(s.clone())),
             Some(Token::Number(n)) => Ok(InsertLiteral::Number(n.clone())),
             // BOOLEAN 列向けの `true`/`false` リテラル（大小無視、Issue #883・D-d）。
             // 従来 `Token::Ident` はここで一律拒否されていたため、この 2 語のみを
             // 追加で受理しても既存の受理範囲は変わらない（純粋な追加）。
-            Some(Token::Ident(s)) if s.eq_ignore_ascii_case("true") => {
+            Some(Token::Ident(s)) if !quoted && s.eq_ignore_ascii_case("true") => {
                 Ok(InsertLiteral::Bool(true))
             }
-            Some(Token::Ident(s)) if s.eq_ignore_ascii_case("false") => {
+            Some(Token::Ident(s)) if !quoted && s.eq_ignore_ascii_case("false") => {
                 Ok(InsertLiteral::Bool(false))
             }
             // 符号付き数値リテラル（`-1.5`・`+1.5` 等）。
@@ -15583,8 +15573,7 @@ impl<'a> Parser<'a> {
         // 表名の直後は 3 通り（SQL-50・Issue #1730）: `DEFAULT VALUES`・`(<列>, ...)` 付き・
         // 列リスト省略（`VALUES` が直接続く）。引用付き `"DEFAULT"` は `quoted_null` に位置が残り
         // キーワード扱いにならない（`INSERT INTO t "DEFAULT" VALUES` 等は `42601`）。
-        let default_values =
-            self.peek_ident_matches("DEFAULT") && !self.quoted_null.contains(&self.pos);
+        let default_values = self.peek_ident_matches("DEFAULT") && !self.is_quoted_at(self.pos);
         let mut columns: Vec<String> = Vec::new();
         let mut columns_omitted = false;
         if default_values {
@@ -16173,7 +16162,7 @@ impl<'a> Parser<'a> {
         match self.tokens.get(idx) {
             None | Some(Token::Punct(',' | ';')) | Some(Token::Keyword(Keyword::Where)) => true,
             Some(Token::Ident(s)) => {
-                !self.quoted_null.contains(&idx)
+                !self.is_quoted_at(idx)
                     && (s.eq_ignore_ascii_case("RETURNING") || s.eq_ignore_ascii_case("USING"))
             }
             _ => false,
@@ -16218,7 +16207,7 @@ impl<'a> Parser<'a> {
         // 引用なしの `true`／`false`／`NULL` は左オペランド（列名）ではなく定数。
         let is_lhs = match self.peek() {
             Some(Token::Ident(s)) => {
-                (self.quoted_null.contains(&self.pos)
+                (self.is_quoted_at(self.pos)
                     || !(s.eq_ignore_ascii_case("NULL")
                         || s.eq_ignore_ascii_case("true")
                         || s.eq_ignore_ascii_case("false")))
@@ -16280,7 +16269,7 @@ impl<'a> Parser<'a> {
         }
         // `SET c = DEFAULT` は未対応のまま `42601`（列参照 `DEFAULT` として一般の式へ流さない）。
         if self.peek_ident_matches("DEFAULT")
-            && !self.quoted_null.contains(&self.pos)
+            && !self.is_quoted_at(self.pos)
             && self.at_upsert_value_end(self.pos.saturating_add(1))
         {
             return Err(SqlSurfaceError::unsupported(
@@ -16314,7 +16303,7 @@ impl<'a> Parser<'a> {
         // 単独の `DEFAULT` キーワード（SQL-50・Issue #1730）。直後が `,` または `)` のときだけ
         // 受理し、`DEFAULT + 1` 等は従来の経路（`42601`）へ落とす。引用付き `"DEFAULT"` は対象外。
         if self.peek_ident_matches("DEFAULT")
-            && !self.quoted_null.contains(&self.pos)
+            && !self.is_quoted_at(self.pos)
             && matches!(
                 self.tokens.get(self.pos.saturating_add(1)),
                 Some(Token::Punct(',' | ')'))
@@ -16618,7 +16607,7 @@ impl<'a> Parser<'a> {
     /// それ以外は [`Self::expect_literal_or_set_expr`]（Issue #1544・SQL-45）。
     /// 引用付き `"DEFAULT"` は lexer が `quoted_null` に記録するため列参照のまま。
     fn parse_update_set_rhs(&mut self) -> Result<SetValue, SqlSurfaceError> {
-        if self.peek_ident_matches("DEFAULT") && !self.quoted_null.contains(&self.pos) {
+        if self.peek_ident_matches("DEFAULT") && !self.is_quoted_at(self.pos) {
             self.advance();
             return Ok(SetValue::Default);
         }
@@ -16672,7 +16661,7 @@ impl<'a> Parser<'a> {
         };
         let mut explicit_row = false;
         if self.peek_ident_matches("ROW")
-            && !self.quoted_null.contains(&self.pos)
+            && !self.is_quoted_at(self.pos)
             && matches!(self.tokens.get(self.pos + 1), Some(Token::Punct('(')))
         {
             self.advance();
@@ -19063,7 +19052,7 @@ impl<'a> Parser<'a> {
     ) -> Result<Option<crate::catalog::TimeDefault>, SqlSurfaceError> {
         use crate::catalog::TimeDefault;
         let pos = self.pos;
-        if self.quoted_null.contains(&pos) {
+        if self.is_quoted_at(pos) {
             return Ok(None);
         }
         let Some(Token::Ident(name)) = self.tokens.get(pos) else {
@@ -19148,7 +19137,7 @@ impl<'a> Parser<'a> {
     /// `DEFAULT` では `nextval` のみ保存できる（`currval` は `sql::ddl` が `0A000`）。
     fn try_parse_sequence_call(&mut self) -> Result<Option<InsertLiteral>, SqlSurfaceError> {
         let pos = self.pos;
-        if self.quoted_null.contains(&pos) {
+        if self.is_quoted_at(pos) {
             return Ok(None);
         }
         let Some(Token::Ident(word)) = self.tokens.get(pos) else {
@@ -19244,7 +19233,7 @@ impl<'a> Parser<'a> {
     #[allow(clippy::type_complexity)]
     fn parse_create_view(
         &mut self,
-    ) -> Result<(String, Vec<String>, &[Token], bool), SqlSurfaceError> {
+    ) -> Result<(String, Vec<String>, Vec<Token>, bool), SqlSurfaceError> {
         self.expect_ident_matching("CREATE")?;
         // `OR REPLACE` は VIEW 専用（Issue #1660）。`OR` だけ・後続が `VIEW` 以外は `42601`。
         let or_replace = if self.peek_ident_matches("OR") {
@@ -19270,7 +19259,7 @@ impl<'a> Parser<'a> {
         // （[`validate_create_view_tokens`]）が [`classify_view_body`] で行う。
         // 本文が末尾まで消費し尽くされたことの検証も同関数群が担うため、この
         // Parser 側で追加のトークンを消費する必要はない。
-        Ok((name, aliases, self.remaining(), or_replace))
+        Ok((name, aliases, self.requoted_remaining(), or_replace))
     }
 
     /// ビュー名の直後に置かれる任意の列別名リスト `(a, b, ...)`（TABLE-41 (1)・Issue #1659、
@@ -19311,7 +19300,7 @@ impl<'a> Parser<'a> {
     /// パラメータ・`TABLESPACE`・`USING` は `AS` の前に現れるため、ここで `42601` になる。
     /// 末尾の `WITH [NO] DATA` の剥離と本文の構造検証は呼び出し元
     /// （[`validate_create_materialized_view_tokens`]）が担う。
-    fn parse_create_materialized_view(&mut self) -> Result<MatviewHead<'_>, SqlSurfaceError> {
+    fn parse_create_materialized_view(&mut self) -> Result<MatviewHead, SqlSurfaceError> {
         self.expect_ident_matching("CREATE")?;
         self.expect_ident_matching("MATERIALIZED")?;
         self.expect_ident_matching("VIEW")?;
@@ -19319,7 +19308,7 @@ impl<'a> Parser<'a> {
         let name = self.expect_ident()?;
         let aliases = self.parse_optional_view_column_aliases()?;
         self.expect_ident_matching("AS")?;
-        Ok((name, if_not_exists, aliases, self.remaining()))
+        Ok((name, if_not_exists, aliases, self.requoted_remaining()))
     }
 
     /// `REFRESH MATERIALIZED VIEW [CONCURRENTLY] <name>` の前置部を読む（TABLE-42・Issue #1665）。
@@ -19328,7 +19317,7 @@ impl<'a> Parser<'a> {
     /// （[`validate_refresh_materialized_view_tokens`]）が担う。
     fn parse_refresh_materialized_view(
         &mut self,
-    ) -> Result<(String, bool, &[Token]), SqlSurfaceError> {
+    ) -> Result<(String, bool, Vec<Token>), SqlSurfaceError> {
         self.expect_ident_matching("REFRESH")?;
         self.expect_ident_matching("MATERIALIZED")?;
         self.expect_ident_matching("VIEW")?;
@@ -19339,7 +19328,7 @@ impl<'a> Parser<'a> {
             false
         };
         let name = self.expect_ident()?;
-        Ok((name, concurrently, self.remaining()))
+        Ok((name, concurrently, self.requoted_remaining()))
     }
 
     /// `DROP VIEW [IF EXISTS] <name> [CASCADE | RESTRICT] [;]`（TABLE-18・SQL-23・TASK-205、
@@ -19429,7 +19418,9 @@ impl<'a> Parser<'a> {
                     "expected '(' to start CTE body",
                 ));
             }
-            let (inner, after) = split_parenthesized(self.remaining())?;
+            let rest = self.requoted_remaining();
+            let _alias = super::colref_sink::register_alias(&rest, self.remaining());
+            let (inner, after) = split_parenthesized(&rest)?;
             if inner.iter().any(|t| matches!(t, Token::Punct(';'))) {
                 return Err(SqlSurfaceError::unsupported(
                     "CTE body must not contain a statement separator",
@@ -19511,7 +19502,10 @@ impl<'a> Parser<'a> {
                     "duplicate CTE name: {name}"
                 )));
             }
-            let body = inner.to_vec_registered();
+            let inner_start = self.pos.saturating_add(1);
+            let body = self
+                .capture_subquery(inner_start..inner_start.saturating_add(inner.len()))
+                .unwrap_or_default();
             self.pos = self.tokens.len().saturating_sub(after.len());
             defs.push(RawRecursiveDef {
                 name,
@@ -19565,7 +19559,9 @@ impl<'a> Parser<'a> {
         }
         Ok(RecursiveWithHeader {
             defs,
-            main_tokens: self.remaining().to_vec_registered(),
+            main_tokens: self
+                .capture_subquery(self.pos..self.tokens.len())
+                .unwrap_or_default(),
         })
     }
 }
@@ -21624,7 +21620,7 @@ pub(crate) fn validate_create_view_tokens(
     let mut p = Parser::new(tokens);
     let (name, column_aliases, rest_tokens, or_replace) = p.parse_create_view()?;
     // 末尾の `WITH [CASCADED | LOCAL] CHECK OPTION`（Issue #1673）を本文から剥がす。
-    let (body_tokens, check_option) = split_view_check_option(rest_tokens);
+    let (body_tokens, check_option) = split_view_check_option(&rest_tokens);
     let (relations, body_sql, buffered, case_names_from_else) =
         validate_view_body_for_storage(body_tokens, &column_aliases, true)?;
     // 評価後射影形（LIMIT・集計・JOIN 等）の本文は自動更新できないため、CHECK OPTION は宣言できない
@@ -21747,7 +21743,7 @@ fn split_view_check_option(tokens: &[Token]) -> (&[Token], crate::catalog::ViewC
 }
 
 /// `CREATE MATERIALIZED VIEW` の前置部の解析結果（名前・`IF NOT EXISTS`・列別名・`AS` 以降）。
-type MatviewHead<'a> = (String, bool, Vec<String>, &'a [Token]);
+type MatviewHead = (String, bool, Vec<String>, Vec<Token>);
 
 /// ビュー本文（`CREATE VIEW`・`CREATE MATERIALIZED VIEW` 共通。TABLE-18・TABLE-42）の構造検証と
 /// 永続化形の生成。戻り値は `(本文が読む relation の一覧〔先頭が主クエリの最初の FROM〕, 正規化
@@ -22101,7 +22097,7 @@ pub(crate) fn validate_create_materialized_view_tokens(
 ) -> Result<ValidatedCreateMaterializedView, SqlSurfaceError> {
     let mut p = Parser::new(tokens);
     let (name, if_not_exists, column_aliases, rest) = p.parse_create_materialized_view()?;
-    let (body_tokens, with_data) = split_matview_data_clause(rest);
+    let (body_tokens, with_data) = split_matview_data_clause(&rest);
     let (mut base_relations, body_sql, _buffered, _case_names_from_else) =
         validate_view_body_for_storage(body_tokens, &column_aliases, false)?;
     base_relations.sort();
@@ -22158,7 +22154,7 @@ pub(crate) fn validate_refresh_materialized_view_tokens(
 ) -> Result<ValidatedRefreshMaterializedView, SqlSurfaceError> {
     let mut p = Parser::new(tokens);
     let (name, concurrently, rest) = p.parse_refresh_materialized_view()?;
-    let (leftover, with_data) = split_matview_data_clause(rest);
+    let (leftover, with_data) = split_matview_data_clause(&rest);
     if !leftover.is_empty() {
         return Err(SqlSurfaceError::unsupported(
             "unexpected tokens after REFRESH MATERIALIZED VIEW target",
@@ -22191,7 +22187,7 @@ pub struct ValidatedCreateTableAs {
     /// 列名リスト（空なら問い合わせの出力列名を使う。重複・識別子検査は列定義導出が担う）。
     pub(crate) column_names: Vec<String>,
     /// 内側の問い合わせのトークン列（`WITH [NO] DATA`・`USING OPERATION_ID`・末尾 `;` を除く。
-    /// FROM なし以外は引用付き `NULL` を通常の識別子へ戻し済み）。
+    /// 引用の印の扱いは [`normalize_inner_query_tokens`]）。
     pub(crate) query_tokens: Vec<Token>,
     /// `WITH DATA`（省略時の既定）なら真。
     pub(crate) with_data: bool,
@@ -22371,8 +22367,21 @@ pub(crate) fn has_top_level_limit(tokens: &[Token]) -> bool {
     false
 }
 
-/// CTAS の内側トークン列を、`INSERT ... SELECT` と同じ規則で単独の SELECT と同じ引用付き `NULL` の
-/// 扱いへ揃える（FROM なし SELECT だけ引用情報を保持する）。
+/// `COPY <表> [(<列>, ...)]` 形の引用の印をすべて落とす（表名・列名の位置。引用付き `"array"` が
+/// 42601 にならないようにする）。`COPY (<問い合わせ>)` 形は列参照とリテラルの区別に要るので残す。
+pub(crate) fn strip_copy_name_marks(tokens: &mut [Token]) {
+    if matches!(tokens.get(1), Some(Token::Punct('('))) {
+        return;
+    }
+    for slot in tokens.iter_mut() {
+        if let Token::QuotedNull(s) = slot {
+            *slot = Token::Ident(std::mem::take(s));
+        }
+    }
+}
+
+/// CTAS の内側トークン列を、`INSERT ... SELECT` と同じ規則で単独の SELECT と同じ引用の印の扱いへ揃える
+/// （[`lexer::demote_quoted_null`]。FROM なし SELECT はすべての印を保つ）。
 pub(crate) fn normalize_inner_query_tokens(tokens: Vec<Token>) -> Vec<Token> {
     let from_less = matches!(tokens.first(), Some(Token::Keyword(lexer::Keyword::Select)))
         && is_from_less_select(&tokens);
@@ -22422,7 +22431,8 @@ pub(crate) fn validate_create_table_as_tokens(
         }
     }
     p.expect_contextual_keyword("AS")?;
-    let (rest, operation_id) = split_ctas_operation_id(p.remaining())?;
+    let requoted = p.requoted_remaining();
+    let (rest, operation_id) = split_ctas_operation_id(&requoted)?;
     let (query_tokens, with_data) = split_matview_data_clause(rest);
     if query_tokens.is_empty() {
         return Err(SqlSurfaceError::unsupported(
@@ -23612,14 +23622,15 @@ impl Parser<'_> {
         if lone && self.take_scope_var_slot() {
             return Ok(SetvalArg::Value(true));
         }
+        let lone_bare = lone && !self.is_quoted_at(self.pos);
         let literal = match self.peek() {
-            Some(Token::Ident(w)) if lone && w.eq_ignore_ascii_case("TRUE") => {
+            Some(Token::Ident(w)) if lone_bare && w.eq_ignore_ascii_case("TRUE") => {
                 SetvalArg::Value(true)
             }
-            Some(Token::Ident(w)) if lone && w.eq_ignore_ascii_case("FALSE") => {
+            Some(Token::Ident(w)) if lone_bare && w.eq_ignore_ascii_case("FALSE") => {
                 SetvalArg::Value(false)
             }
-            Some(Token::Ident(w)) if lone && w.eq_ignore_ascii_case("NULL") => SetvalArg::Null,
+            Some(Token::Ident(w)) if lone_bare && w.eq_ignore_ascii_case("NULL") => SetvalArg::Null,
             Some(Token::StringLiteral(_) | Token::Param(_)) if lone => return Err(not_standalone()),
             _ => return self.parse_setval_expr(not_standalone),
         };
@@ -25163,7 +25174,7 @@ impl<'a> Parser<'a> {
     /// 列名ではなく式として読む。
     fn peek_is_bare_join_key(&self) -> bool {
         if matches!(self.peek(), Some(Token::Ident(w))
-            if !self.quoted_null.contains(&self.pos)
+            if !self.is_quoted_at(self.pos)
                 && ValueFunctionKind::from_keyword(w).is_some())
         {
             return false;
@@ -25484,7 +25495,7 @@ impl<'a> Parser<'a> {
             Some(Token::QualifiedIdent { .. }) => true,
             Some(Token::QuotedBoolWord(_)) => true,
             Some(Token::Ident(w)) => {
-                self.quoted_null.contains(&self.pos)
+                self.is_quoted_at(self.pos)
                     || !(w.eq_ignore_ascii_case("true")
                         // `CASE WHEN ...` は式の開始。後続の `WHEN` 境界判定で列 `CASE` と誤認しない。
                         || w.eq_ignore_ascii_case("case")
@@ -26310,10 +26321,14 @@ fn starts_schema_fn_subscript(p: &Parser<'_>, n: usize) -> bool {
 
 /// `pos + n` が列参照か。裸の `true`・`false`・`null` はキーワードなので、同じ名前の列として読まない。
 fn is_join_column_at(p: &Parser<'_>, n: usize) -> bool {
-    match p.tokens.get(p.pos.saturating_add(n)) {
-        Some(Token::Ident(w)) => !["true", "false", "null"]
-            .iter()
-            .any(|k| w.eq_ignore_ascii_case(k)),
+    let pos = p.pos.saturating_add(n);
+    match p.tokens.get(pos) {
+        Some(Token::Ident(w)) => {
+            p.is_quoted_at(pos)
+                || !["true", "false", "null"]
+                    .iter()
+                    .any(|k| w.eq_ignore_ascii_case(k))
+        }
         Some(Token::QuotedBoolWord(_) | Token::QualifiedIdent { .. }) => true,
         _ => false,
     }
@@ -26617,9 +26632,11 @@ fn parse_join_where_leaf_ext(
 /// `pos + off` から `[NOT] TRUE|FALSE|UNKNOWN` が続くか。
 fn join_is_bool_test_at(p: &Parser<'_>, off: usize) -> bool {
     let kw = |n: usize| match p.tokens.get(p.pos.saturating_add(n)) {
-        Some(Token::Ident(w)) => ["TRUE", "FALSE", "UNKNOWN"]
-            .iter()
-            .any(|k| w.eq_ignore_ascii_case(k)),
+        Some(Token::Ident(w)) if !p.is_quoted_at(p.pos.saturating_add(n)) => {
+            ["TRUE", "FALSE", "UNKNOWN"]
+                .iter()
+                .any(|k| w.eq_ignore_ascii_case(k))
+        }
         _ => false,
     };
     let is_not = matches!(
@@ -26817,11 +26834,12 @@ fn negate_join_leaf(pred: JoinWherePredicate) -> Result<JoinWhereExpr, SqlSurfac
 }
 
 /// 比較演算子の右辺が列参照（`Ident`／`QualifiedIdent`。`true`／`false` を除く）か。
-fn join_rhs_is_colref(tok: Option<&Token>) -> bool {
-    match tok {
+fn join_rhs_is_colref(p: &Parser<'_>) -> bool {
+    match p.peek() {
         Some(Token::QualifiedIdent { .. }) => true,
         Some(Token::Ident(w)) => {
-            !w.eq_ignore_ascii_case("true") && !w.eq_ignore_ascii_case("false")
+            p.is_quoted_at(p.pos)
+                || (!w.eq_ignore_ascii_case("true") && !w.eq_ignore_ascii_case("false"))
         }
         _ => false,
     }
@@ -26850,7 +26868,7 @@ fn parse_join_eq_rhs(
             integer_only: false,
         });
     }
-    if join_rhs_is_colref(p.peek()) {
+    if join_rhs_is_colref(p) {
         let rhs = p.parse_join_colref()?;
         return Ok(JoinWherePredicate::ColumnCompare {
             lhs: column,
@@ -26937,7 +26955,7 @@ fn parse_join_where_leaf_after_column(
                 detail: "JOIN WHERE compare operator vanished after lookahead".to_string(),
             })?;
             p.advance();
-            if join_rhs_is_colref(p.peek()) {
+            if join_rhs_is_colref(p) {
                 let rhs = p.parse_join_colref()?;
                 let bin = match op {
                     CompareOp::Lt => BinOp::Lt,
@@ -27785,7 +27803,12 @@ fn parse_set_branch(
     // までのスライスを既存の集計形状パーサーへ渡す。
     let branch_start = p.pos;
     let branch_end = set_branch_end(&p.tokens, branch_start);
-    if let Some(slice) = p.tokens.get(branch_start..branch_end) {
+    if let Some(requoted) = p.requoted_range(branch_start..branch_end) {
+        let slice: &[Token] = &requoted;
+        let _alias = super::colref_sink::register_alias(
+            slice,
+            p.tokens.get(branch_start..branch_end).unwrap_or_default(),
+        );
         // Issue #3270（SQL-42 ポインタ）: 深さ 0 に `FROM` が無い枝は定数枝。トップレベルの
         // `validate_select_statement` と同じく、集計形の判定より前に振り分ける。
         if matches!(slice.first(), Some(Token::Keyword(Keyword::Select)))
@@ -28534,7 +28557,12 @@ fn parse_set_primary(
         // （括弧なしの末尾句は集合演算全体に掛かるため対象外）。それ以外は従来どおり
         // 入れ子の集合演算式として再帰する。
         if let Some(close_idx) = set_paren_close(&p.tokens, p.pos) {
-            if let Some(inner) = p.tokens.get(p.pos..close_idx) {
+            if let Some(requoted) = p.requoted_range(p.pos..close_idx) {
+                let inner: &[Token] = &requoted;
+                let _alias = super::colref_sink::register_alias(
+                    inner,
+                    p.tokens.get(p.pos..close_idx).unwrap_or_default(),
+                );
                 if is_limited_single_select(inner) {
                     *branch_count = branch_count.checked_add(1).ok_or_else(|| {
                         SqlSurfaceError::payload_too_large("too many set operation branches")
@@ -30227,7 +30255,7 @@ fn parse_set_general(tokens: &[Token]) -> Result<Option<String>, SqlSurfaceError
     } else {
         p.expect_punct('=').map_err(|_| expected())?;
     }
-    let quoted = p.quoted_null.contains(&p.pos);
+    let quoted = p.is_quoted_at(p.pos);
     let value = match p.advance() {
         Some(Token::Ident(w)) if !quoted && w.eq_ignore_ascii_case("DEFAULT") => None,
         Some(Token::Ident(w)) if !quoted && w.eq_ignore_ascii_case("NULL") => {
@@ -30892,14 +30920,36 @@ fn check_return_expression(tokens: &[Token]) -> Result<(), SqlSurfaceError> {
 const MAX_STANDARD_BODY_STATEMENTS: usize = 256;
 
 impl Parser<'_> {
+    /// 位置 `pos` が引用付き識別子から `Ident` へ戻したトークンか。`quoted_null` は昇順。
+    fn is_quoted_at(&self, pos: usize) -> bool {
+        self.quoted_null.binary_search(&pos).is_ok()
+    }
+
+    /// 現在位置から末尾までの [`Self::requoted_range`]。
+    fn requoted_remaining(&self) -> Vec<Token> {
+        self.requoted_range(self.pos..self.tokens.len())
+            .unwrap_or_default()
+    }
+
+    /// `range` のトークンを引用の印を戻して複製する。別の `Parser` へ渡す部分列は必ずこれで作る
+    /// （`self.tokens` をそのまま渡すと引用付きの `"null"` 等がリテラルに化ける）。
+    fn requoted_range(&self, range: std::ops::Range<usize>) -> Option<Vec<Token>> {
+        self.tokens.get(range.clone())?;
+        Some(range.filter_map(|i| self.requoted_token_at(i)).collect())
+    }
+
+    /// [`Self::requoted_range`] と同時に、元の範囲をサブクエリ本体として `colref_sink` へ登録する。
+    fn capture_subquery(&self, range: std::ops::Range<usize>) -> Option<Vec<Token>> {
+        super::colref_sink::register_subquery(self.tokens.get(range.clone())?);
+        self.requoted_range(range)
+    }
+
     /// 位置 `i` のトークンを返す。元が引用付き識別子だった `Ident` は [`Token::QuotedNull`] の印へ戻す
     /// （`Parser::new` が `Ident` へ潰した引用情報を、標準形の本体の検査・描画へ引き継ぐ。Issue #2219）。
     fn requoted_token_at(&self, i: usize) -> Option<Token> {
         let tok = self.tokens.get(i)?;
         Some(match tok {
-            Token::Ident(s) if self.quoted_null.binary_search(&i).is_ok() => {
-                Token::QuotedNull(s.clone())
-            }
+            Token::Ident(s) if self.is_quoted_at(i) => Token::QuotedNull(s.clone()),
             other => other.clone(),
         })
     }

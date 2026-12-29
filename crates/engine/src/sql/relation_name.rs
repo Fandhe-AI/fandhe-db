@@ -1279,10 +1279,13 @@ pub(crate) fn tokenize_resolved_with_pre(
     resolver: Option<SchemaResolver<'_>>,
     pre: impl FnOnce(&mut [Token]) -> Result<(), SqlSurfaceError>,
 ) -> Result<Vec<Token>, SqlSurfaceError> {
+    // `marked` でなくても、裸で書くとリテラルになる引用付きの語の印は残す（`demote_quoted_null`。
+    // 印なしの字句解析は引用付きの `"null"` 等を列参照と区別できない。Issue #4620）。
+    let tokens = crate::sql::lexer::tokenize_marked(sql)?;
     let tokens = if marked {
-        crate::sql::lexer::tokenize_marked(sql)?
+        tokens
     } else {
-        crate::sql::lexer::tokenize(sql)?
+        crate::sql::lexer::demote_quoted_null(tokens)
     };
     // 標準 SQL の行数制限句（`FETCH FIRST n ROWS ONLY` 等）を正規形へ書き換える（Issue #1793）。
     let mut tokens = crate::sql::fetch_clause::normalize_statement_tokens(tokens)?;
