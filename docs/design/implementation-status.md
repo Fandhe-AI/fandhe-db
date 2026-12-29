@@ -4857,6 +4857,7 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 ## Issue #4621: 単一表の整数の式キーを整数除算で計算する（SQL-25・SQL-26・SQL-42 のポインタ）
 
 - 走査の式キーと集計文の式 `ORDER BY` を、投影と同じ型付き算術で束縛する。式索引と集計の内側の `ORDER BY` は f64 のまま。
+- 整数以外への影響: `REAL` どうしの演算の式キーは単精度になり、範囲超えは `22003`。集計文の `ORDER BY` で `INTERVAL` の集計を読む式は `22000` から `0A000`。
 - 例外: `DISTINCT ON` の無い集計文で疑似列 `id` の `sum`／`min`／`max` を読む式は、精密な行ビューが扱えないため f64 の束縛を使う。
 - 走査の `ORDER BY` で「列名 + 算術演算子」始まりのキーを受理した。
 - テスト: `sql_t01_39/sql4621_integer_order_keys.rs`・`wire_sql/wire_sql25_distinct.rs`。PG17 照合: `scripts/pg17_compare/distinct_on/single_table_expr.scn`（差は実行時エラー前の列定義の有無だけ）。
