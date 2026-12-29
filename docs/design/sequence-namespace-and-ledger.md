@@ -566,7 +566,7 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 - 修飾名: `public.<名>` は search_path を介さず public の名前、組み込み SCHEMA・`pg_temp` の修飾は SEQUENCE が無いため `42P01`、テナント SCHEMA の修飾は従来どおり解決器が内部キーへ置き換える。解決は `sql::sequence_fn::normalize_sequence_name` の 1 箇所。`setval`・INSERT の `VALUES`・列 `DEFAULT` の修飾名は変えない。
 - `$n`: `SELECT` の `nextval($n)`・`currval($n)` の唯一の引数だけ受理する（`setval`・`lastval` の `$n` は従来どおり `0A000`）。公告する引数型は text（OID 25）、結果列は bigint（OID 20）。
 - DDL を積んだ Tx: 呼び出しが `nextval`・`currval` だけの `SELECT` は、`SequenceFunction` と同じ条件（`removed` でなく、SCHEMA の DDL を積んでいない〔`added_only` は可〕）で受理する。
-- 既知の差・制限（fail-closed。`FROM` つきで行に依存しない形の受理は #4280。`ORDER BY`・`LIMIT`・`OFFSET` と `FROM` なしの `LIMIT`・`OFFSET` は #4363、行に依存する式・条件つきの枝・`FROM` なしの `WHERE` は #4587 で受理。残る形の受け皿は #4587）:
+- 既知の差・制限（fail-closed。`FROM` つきで行に依存しない形の受理は #4280。`ORDER BY`・`LIMIT`・`OFFSET` と `FROM` なしの `LIMIT`・`OFFSET` は #4363、行に依存する式・条件つきの枝・`FROM` なしの `WHERE` は #4587 で受理。残る形の受け皿は #3534 の F31）:
   - `FROM` つき・行に依存する式・投影以外の位置（`WHERE`・`ORDER BY` 等）・`CASE` の分岐や `COALESCE` の第 2 引数以降・集計・`LIMIT`／`OFFSET`・サブクエリ・`INSERT ... SELECT`・CTAS・ビュー本文は固定文言の `0A000` のまま。PL/pgSQL 本体は、VOLATILE 関数の本体の式位置だけ SELECT と同じ畳み込みで受理し、STABLE／IMMUTABLE 等の書き込み禁止の関数の本体は `0A000`。受理しない形は値を消費しない。
   - 式評価器は整数を f64 で運ぶため、2^53 を超える値は、呼び出しだけを返す項目（i32 を超える値は整数リテラルとして bigint になる）以外の演算・キャストで `22003` になる（値は消費済み）。
   - 単項マイナス（`-nextval(..)`）は既存の構文段が受理しない。
@@ -583,7 +583,7 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 - READ ONLY Tx: `currval` だけの形は成功し、`nextval` を含む形は行が 1 件以上のとき `25006`。PL/pgSQL 本体は VOLATILE の関数だけ受理し、STABLE／IMMUTABLE は `0A000`。DDL を積んだ Tx は、走査の受理条件と式位置の採番の条件（`removed` でなく、SCHEMA の DDL を積んでいないか `added_only`）の論理積で受理する。
 - Describe: 採番項目を抜き取って残りだけを束縛し、列メタを位置へ合流する（値は消費しない）。結果列は bigint（OID 20）。`$n` の名前引数は #4211 と同じ（Bind 後に再解析）。
 - 既知の差（fail-closed）: PG は 0 行の結果では項目を評価しないため `42809`・`42501` を返さないが、本実装は走査前に検査するため 0 行でも返す。
-- 残る拒否（#4280 の時点の一覧。現状は「Issue #4587 実装記録」。`0A000` または構文段の拒否。値は消費しない。受け皿は #4587。`ORDER BY`・`LIMIT`・`OFFSET` の併用は #4363、行に依存する式・`WITH TIES`・行ロック句は #4587 で受理）: 行に依存する式（`a + nextval(..)`）・`DISTINCT`・`WITH TIES`・窓・集計・`GROUP BY`・サブクエリ・JOIN・集合演算・評価後射影形ビュー・一時表・`WHERE` の中の呼び出し・`INSERT ... SELECT`・CTAS・ビュー本文・カーソル・`EXPLAIN`・行ロック句・`COPY TO`。PG の評価位置（並べ替え後・読み飛ばし行）を実測で確かめられない形は受理しない。
+- 残る拒否（#4280 の時点の一覧。現状は「Issue #4587 実装記録」。`0A000` または構文段の拒否。値は消費しない。受け皿は #3534 の F31。`ORDER BY`・`LIMIT`・`OFFSET` の併用は #4363、行に依存する式・`WITH TIES`・行ロック句は #4587 で受理）: 行に依存する式（`a + nextval(..)`）・`DISTINCT`・`WITH TIES`・窓・集計・`GROUP BY`・サブクエリ・JOIN・集合演算・評価後射影形ビュー・一時表・`WHERE` の中の呼び出し・`INSERT ... SELECT`・CTAS・ビュー本文・カーソル・`EXPLAIN`・行ロック句・`COPY TO`。PG の評価位置（並べ替え後・読み飛ばし行）を実測で確かめられない形は受理しない。
 - 未検証: PG17 との照合は未実施（docker 環境が無いため。期待値は PG の評価規則〔投影は出力行ごと・左から右、`nextval` は非トランザクション〕から導いた絶対値）。読み取りレプリカの `25006` は結合テストから構築できないため未検証（#4211 の `ConstSelect` と同じ入口を通る）。
 
 ## Issue #4363 実装記録（`SELECT` の採番と `ORDER BY`・`LIMIT`・`OFFSET`、PL/pgSQL の整数変数の `setval`。SQL-40・SQL-80・TABLE-24 のポインタ）
@@ -710,7 +710,7 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 - READ ONLY の Tx の一時表の `25006` の前に、PG は RowDescription を送る。
 - 名前の `$1` の Describe のパラメータ型は、PG が regclass（2205）、本実装が text（25。#3344）。
 
-一時表の走査の採番項目の `current_schema()`・`current_schemas(false)` の値と、引数の個数の違反（`42883`。定数の `NULL` で評価されない枝の中も同じ）は、採番を進めないことも含めて PostgreSQL 17.11 の `psql` で直接測った（2026-12-26）。`current_schemas` の列引数は本実装が `0A000` にする（`tracked: #4530`）。
+一時表の走査の採番項目の `current_schema()`・`current_schemas(false)` の値と、引数の個数の違反（`42883`。定数の `NULL` で評価されない枝の中も同じ）は、採番を進めないことも含めて PostgreSQL 17.11 の `psql` で直接測った（2026-12-26）。`current_schemas` の列引数は本実装が `0A000` にする（`tracked: #3534`）。
 
 ### `EXPLAIN`・`COPY TO` の内側（PostgreSQL 17.11。2026-12-27。`postgres:17.11` の使い捨てコンテナ・`--network none`・`psql`）
 
@@ -746,7 +746,7 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 - 採番項目を参照する `ORDER BY`（別名・序数・既定の列名・同じ式。採番項目が 1 つの文だけ）。全行を走査順に採番してから並べ替える。`FETCH FIRST n ROWS WITH TIES`、行ロック句。
 - `setval` の値と第 3 引数の、`NULL`・定数式・`EXECUTE ... USING` の `$n`。名前の解決（`42P01`／`42809`）→ 引数の評価 → `NULL` なら何もしない → 権限 → 範囲、の順。
 
-### 残る拒否（`tracked: #4587`）
+### 残る拒否（`tracked: #3534`）
 
 `0A000` または構文段の拒否で、値は消費しない。
 
@@ -792,25 +792,25 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 ### 既知の差
 
 - `NULLIF(int, nextval(..))` の列の型は bigint（PG は integer。値は同じ。`FROM` なしの形も同じで、本 Issue の前からの型付け）。
-- 型なしの `NULL` を片側に持つ `FROM` つきの演算（`NULL + nextval(..)`）は `0A000`、投影の比較（`NULL::int = nextval(..)`）は `42601`。PG はいずれも 0 消費で受理する（本 Issue の前から。`tracked: #4587`）。
-- 型なしの `NULL` の `||` も拒否する（`FROM` つきは `0A000`、`FROM` なしは `42703`）。PG は 0 消費で受理する（`tracked: #4587`）。
-- 配列の `||` は、型を問わず束縛の事前検証で拒否し消費しない。このため省略は `||` の被演算子の型を見ない。配列の連結を受理するときは条件の見直しが要る。PG はこれらを受理する（`tracked: #4587`）。
-- 定数の `NULL` を引数にした関数（`abs(NULL::int) + nextval(..)`）の畳み込みと、利用者定義関数を含む部分式は対象外で、本実装は消費する（`tracked: #4587`）。
-- 単純形 `CASE` の比較値がすべて型付きの定数 `NULL` で、被演算子が利用者定義関数を含む場合は、本実装は被演算子を評価する（素の `NULL` だけの場合は評価しない。`tracked: #4587`）。
-- `||` 以外の非二項演算子は省かない。`NULL::jsonb @> to_jsonb(nextval(..))` は、PG は 0 消費、本実装は消費する。`->`・`->>` は `nextval` を添字にした形が `42883`、`~` は投影では構文段の `42601` で、どちらも消費しない（`tracked: #4587`）。
+- 型なしの `NULL` を片側に持つ `FROM` つきの演算（`NULL + nextval(..)`）は `0A000`、投影の比較（`NULL::int = nextval(..)`）は `42601`。PG はいずれも 0 消費で受理する（本 Issue の前から。`tracked: #3534`）。
+- 型なしの `NULL` の `||` も拒否する（`FROM` つきは `0A000`、`FROM` なしは `42703`）。PG は 0 消費で受理する（`tracked: #3534`）。
+- 配列の `||` は、型を問わず束縛の事前検証で拒否し消費しない。このため省略は `||` の被演算子の型を見ない。配列の連結を受理するときは条件の見直しが要る。PG はこれらを受理する（`tracked: #3534`）。
+- 定数の `NULL` を引数にした関数（`abs(NULL::int) + nextval(..)`）の畳み込みと、利用者定義関数を含む部分式は対象外で、本実装は消費する（`tracked: #3534`）。
+- 単純形 `CASE` の比較値がすべて型付きの定数 `NULL` で、被演算子が利用者定義関数を含む場合は、本実装は被演算子を評価する（素の `NULL` だけの場合は評価しない。`tracked: #3534`）。
+- `||` 以外の非二項演算子は省かない。`NULL::jsonb @> to_jsonb(nextval(..))` は、PG は 0 消費、本実装は消費する。`->`・`->>` は `nextval` を添字にした形が `42883`、`~` は投影では構文段の `42601` で、どちらも消費しない（`tracked: #3534`）。
 - 採番を含む投影の式と `FROM` なしの `WHERE` の `$n` は Parse で `42601`。PG は受理し、名前付き準備文は汎用計画へ移ると消費数が変わる。
-- 全要素が定数の `NULL` の `COALESCE`・`CASE`（`COALESCE(NULL::int, NULL::int) + nextval(..)` など）は定数の `NULL` と扱わず、本実装は消費する。PostgreSQL は定数畳み込みで呼ばないと考えられる（PG 実機では未確認。`tracked: #4587`）。
+- 全要素が定数の `NULL` の `COALESCE`・`CASE`（`COALESCE(NULL::int, NULL::int) + nextval(..)` など）は定数の `NULL` と扱わず、本実装は消費する。PostgreSQL は定数畳み込みで呼ばないと考えられる（PG 実機では未確認。`tracked: #3534`）。
 - 定数の `NULL` により呼ばれない採番でも、名前と権限は検査する（`42P01`・`42501`）。
-- ルーチン本体（`DO`・関数・トリガ）では省かず消費する。本体の変数が定数の `NULL` と区別できないため。PG 17.11 は、変数の代入式 `y := v + nextval(..)` は毎回消費、`SELECT v + nextval(..) INTO y` は 7 回の呼び出しで 2 回消費（`FROM` つきは 0）で、後の 2 形と本体のリテラル `NULL::int`（単純形 `CASE` の比較値を含む）は本実装が多く消費する（`tracked: #4587`）。
+- ルーチン本体（`DO`・関数・トリガ）では省かず消費する。本体の変数が定数の `NULL` と区別できないため。PG 17.11 は、変数の代入式 `y := v + nextval(..)` は毎回消費、`SELECT v + nextval(..) INTO y` は 7 回の呼び出しで 2 回消費（`FROM` つきは 0）で、後の 2 形と本体のリテラル `NULL::int`（単純形 `CASE` の比較値を含む）は本実装が多く消費する（`tracked: #3534`）。
 - 途中の失敗では採番を先に評価するため、PG が 0 消費の形（`a / 0 + nextval(..)`）でも消費することがある。行は返さない。
-- `SELECT` の式で 2^53 を超える整数の演算は `22003`（#4211 からの差）。払い出し値が 2^53 を超える `CASE`・`COALESCE` の枝も評価時に `22003` で、消費は戻らない（`tracked: #4587`）。PG は受理する。
+- `SELECT` の式で 2^53 を超える整数の演算は `22003`（#4211 からの差）。払い出し値が 2^53 を超える `CASE`・`COALESCE` の枝も評価時に `22003` で、消費は戻らない（`tracked: #3534`）。PG は受理する。
 - 名前と権限は走査の前に検査するため、0 行でも `42P01`・`42501` を返す（#4280 からの差）。
 - `ORDER BY` が採番項目を参照する形は全行を読むため、`LIMIT` が小さくても結果行数上限で `54000` になりうる（採番前）。
 - 型なしの `NULL` を被演算子にして数値と比べる単純形（`CASE NULL WHEN 1`）は、PG は `42883`。本実装は一致しない分岐として受理する（本 Issue の前から）。
 - READ ONLY の Tx の `setval('s', NULL)` は文の種類で `25006`。
 - 読み取りレプリカの挙動は未検証。
 - 静的な `EXPLAIN` も名前と権限を実行と同じ順で検査するため、表の名前は `42809`、USAGE の無いロールは `42501`（PG はどちらも計画を表示する）。
-- 引用付きの `"null"` という名前の列を採番項目の式で参照すると `0A000`（ほかの引用付きの列は受理する）。値は消費せず、採番が黙って省かれる形は再現しない（PG 実機では未確認。`tracked: #4587`）。
+- 引用付きの `"null"` という名前の列を採番項目の式で参照すると `0A000`（ほかの引用付きの列は受理する）。値は消費せず、採番が黙って省かれる形は再現しない（PG 実機では未確認。`tracked: #3534`）。
 
 ### `INSERT ... SELECT` の内側
 
@@ -849,7 +849,7 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 
 - 書き込みの途中の失敗（制約違反など）では、本実装は全行を採番した後なので、消費数が PG より多くなる。
 - 代入できない値（`smallint` の範囲外など）のエラーは採番の後に返る。
-- 省略列で決まる `23502` は 0 消費で返し、内側が 0 行でも失敗する。PG は 1 行目まで消費して失敗し、0 行なら成功する（`EXCLUDED` の代入は衝突が無ければ成功する。`tracked: #4587`）。
+- 省略列で決まる `23502` は 0 消費で返し、内側が 0 行でも失敗する。PG は 1 行目まで消費して失敗し、0 行なら成功する（`EXCLUDED` の代入は衝突が無ければ成功する。`tracked: #3534`）。
 - `LIMIT 0` は本実装では `22000`（本 Issue の前から）。値は消費しない。
 
 ### CTAS の内側

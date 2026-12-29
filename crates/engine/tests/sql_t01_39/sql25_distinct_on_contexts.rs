@@ -884,7 +884,7 @@ fn from_less_distinct_on_returns_the_single_row() {
 
 /// 不一致・個数超過・併用・未知列の SQLSTATE は全テナントで同一（文言も同一）で、値・テナントを含まない。
 // JOIN の式キーのうち、サブクエリ・ルーチン・集計形は未対応の形。
-// tracked: #4586
+// tracked: #3534
 // intentional: docs/design/select-distinct-on.md
 #[test]
 fn error_contract_is_identical_for_all_tenants() {
@@ -1463,7 +1463,7 @@ fn lateral_distinct_on_rejected_entries_and_unprojected_key() {
 /// `WITH RECURSIVE` の主クエリの `DISTINCT ON`: GROUP BY 併用と、全定義が非再帰の JOIN は
 /// 通常の `WITH` と同じ結果になる。自己参照を持つ JOIN 主クエリと他の入口は拒否する。
 // 自己参照 CTE を読む主クエリの JOIN は PG17 が受理する未対応。他の入口の拒否は設計上の対象外。
-// tracked: #4586
+// tracked: #3534
 // intentional: docs/design/select-distinct-on.md
 #[test]
 fn with_recursive_main_distinct_on_group_by_and_join() {
@@ -2150,7 +2150,7 @@ fn group_by_distinct_on_in_cte_derived_and_set_branches_matches_oracle() {
 
 /// 層を通る `GROUP BY` 併用の拒否は固定の SQLSTATE で、重複排除を黙って落とさない。
 // LATERAL の内側の `GROUP BY` は、集計本文を JOIN の入力にできない一般の制限で拒否する。
-// tracked: #4586
+// tracked: #3534
 // intentional: docs/design/select-distinct-on.md
 #[test]
 fn group_by_distinct_on_layer_rejections() {
@@ -2324,7 +2324,7 @@ fn join_group_by_distinct_on_cap_and_rejections() {
 
 /// FROM なしの `ORDER BY` と式キー。期待値は PostgreSQL 17 と同じ。
 // キー内の関数呼び出し・連番と、`DISTINCT ON` の無い FROM なしの `ORDER BY` は未対応。
-// tracked: #4586
+// tracked: #3534
 // intentional: docs/design/select-distinct-on.md
 #[test]
 fn from_less_distinct_on_order_by_and_expression_keys() {
@@ -2391,7 +2391,7 @@ fn from_less_distinct_on_order_by_and_expression_keys() {
 
 /// FROM なしのキーは、`AS` が無くても項目の暗黙の出力名を指せる。裸の `current_schema` は式。
 // 定数枝の裸の `current_schema` の拒否は未対応の形。
-// tracked: #4586
+// tracked: #3534
 // intentional: docs/design/select-distinct-on.md
 #[test]
 fn from_less_distinct_on_implicit_output_names() {
@@ -2557,7 +2557,7 @@ fn unknown_column_in_any_clause_precedes_prefix_mismatch() {
 /// `ORDER BY` を直せば受理される形は、先頭一致を崩すと 42P10（未知列の判定が束縛より厳しく
 /// ならないこと）。束縛器が受理しない形は、直した文と崩した文のコードを両方固定する。
 // 大文字の列名・裸の値関数などを受理しないのは `DISTINCT ON` の無い同形と同じ。
-// tracked: #4586
+// tracked: #3534
 // intentional: docs/design/select-distinct-on.md
 #[test]
 fn prefix_mismatch_code_follows_name_resolution() {
@@ -2663,7 +2663,7 @@ fn prefix_mismatch_code_follows_name_resolution() {
 /// ON 式・`ORDER BY` 式の内側の裸の `true`・`false`・`null` は定数（投影・`WHERE` と同じ）で、
 /// 先頭不一致は 42P10。同じ式に未知列があれば 42703。式の中の引用付き `"true"` は裸の語と
 /// 区別できず定数扱い（PostgreSQL は列参照で 42703）。キー全体の `"true"` は列参照のまま。
-// tracked: #4586
+// tracked: #3534
 // intentional: docs/design/select-distinct-on.md
 #[test]
 fn constant_words_inside_keys_are_not_unknown_columns() {
@@ -2854,7 +2854,7 @@ fn join_expression_keys_read_boolean_and_null_words_as_literals() {
 }
 
 /// 受理しない形の式キーは、固定文言の `0A000` にする。
-// tracked: #4586
+// tracked: #3534
 // intentional: docs/design/select-distinct-on.md
 #[test]
 fn join_expression_keys_rejected_forms_use_a_fixed_message() {
@@ -3250,7 +3250,7 @@ fn quoted_null_in_cte_body_keys_is_read_as_the_column() {
 /// 裸の 1 語は単一表の列キーと同じ応答（列の経路。PostgreSQL は `42601`）、括弧で囲んだ
 /// 引用付きの列は、括弧の無い単一表の列キーと同じ行を返す（単一表は括弧つきの `ORDER BY` キーを
 /// 受理しない）。
-// tracked: #4586
+// tracked: #3534
 // intentional: docs/design/select-distinct-on.md
 #[test]
 fn join_order_key_judgement_ignores_trailing_clauses() {
@@ -3540,7 +3540,7 @@ fn join_group_by_expression_keys_are_evaluated_on_visible_kept_groups_only() {
 
 /// 受理しない集計形・式は固定の SQLSTATE と文言で、テナントによらず同じ。
 // 集計を含む式のキーは未対応。
-// tracked: #4586
+// tracked: #3534
 // intentional: docs/design/select-distinct-on.md
 #[test]
 fn join_group_by_key_rejections_are_identical_for_all_tenants() {

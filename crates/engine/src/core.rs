@@ -152,6 +152,9 @@ mod oid_ledger_three_tenant_tests;
 // 明示トランザクションの読み取り集合（SQL-38・Issue #2404）。
 #[cfg(test)]
 mod read_set_tests;
+// 「結果列を持つ文か」の静的な分類と Describe の一致（WIRE-11・Issue #4583）。
+#[cfg(test)]
+mod returns_rows_tests;
 // ダンプの matview 列構成検査がスナップショットを読むこと（Issue #3097）。
 #[cfg(test)]
 mod matview_dump_snapshot_tests;
@@ -3658,6 +3661,129 @@ pub struct PreparedSql {
     catalog_view: Option<crate::sql::transaction::TxnCatalogView>,
 }
 
+impl ParsedSql {
+    /// 結果列を持つ文か。構文形だけで決め、カタログ・セッション・Tx は引かない（判定は
+    /// `describe_parsed_in_session_src` の `Some`／`None` と一致させる）。
+    /// 失敗した Tx の Describe(Statement) が照会せずに応答を決めるために使う（WIRE-11）。
+    pub(crate) fn returns_rows(&self) -> bool {
+        use crate::sql::allowlist::{DeleteStatement, Statement, ValidatedUpdateForm};
+        use crate::sql::cursor::CursorStatement;
+
+        let delete = |d: &DeleteStatement| match d {
+            DeleteStatement::SingleRow(v) => v.returning.is_some(),
+            DeleteStatement::Predicate(v) => v.returning().is_some(),
+        };
+        let update = |u: &ValidatedUpdateForm| match u {
+            ValidatedUpdateForm::Single(v) => v.returning.is_some(),
+            ValidatedUpdateForm::Predicate(v) => v.returning().is_some(),
+        };
+        // `_` 腕を置かない（variant の追加時に判定漏れをコンパイルエラーにする）。
+        match self {
+            Self::Statement(statement) => match statement {
+                Statement::Select(_)
+                | Statement::Aggregate(_)
+                | Statement::Explain(_)
+                | Statement::Scan(_)
+                | Statement::SetOperation(_)
+                | Statement::Join(_)
+                | Statement::BufferedView(_)
+                | Statement::ConstSelect(_)
+                | Statement::MaterializedView(_)
+                | Statement::RecursiveCte(_)
+                | Statement::FunctionScan(_)
+                | Statement::ShowTimeZone
+                | Statement::ShowSetting(_)
+                | Statement::ShowSearchPath
+                | Statement::ShowRowSecurity
+                | Statement::ShowRestoreGeneration
+                | Statement::ShowStatementTimeout
+                | Statement::ShowHnswEfSearch
+                | Statement::ShowHnswScanSetting(_) => true,
+                Statement::SetSearchMode { .. }
+                | Statement::SetTimeZone { .. }
+                | Statement::SetSearchPath { .. }
+                | Statement::SetSetting { .. }
+                | Statement::SetRowSecurity { .. }
+                | Statement::SetStatementTimeout { .. }
+                | Statement::SetHnswEfSearch { .. }
+                | Statement::SetHnswScanSetting { .. }
+                | Statement::CreateFunction { .. }
+                | Statement::ResetAll
+                | Statement::DeallocateAll => false,
+            },
+            Self::LockingSelect(_)
+            | Self::SequenceFunction(_)
+            | Self::Partitioned(_)
+            | Self::DataModifyingCte(_)
+            | Self::ExplainInsert(_)
+            | Self::ExplainDml(_)
+            | Self::ExplainAnalyze(_)
+            | Self::ExplainVerbose(_)
+            | Self::ExplainAnalyzeDml(_) => true,
+            Self::ExplainJson(inner) => inner.returns_rows(),
+            Self::SessionRouted(routed) => routed.inner().returns_rows(),
+            Self::Insert(stmt) => stmt.returning.is_some(),
+            Self::InsertSelect(stmt) => stmt.returning.is_some(),
+            Self::Delete(stmt) => delete(stmt),
+            Self::Update(stmt) => update(stmt),
+            Self::UpdateFrom(stmt) => stmt.returning.is_some(),
+            Self::DeleteUsing(stmt) => stmt.returning.is_some(),
+            Self::Merge(stmt) => stmt.returning.is_some(),
+            Self::ViewInsert(stmt) => stmt.shape.returning.is_some(),
+            Self::ViewDelete(stmt) => delete(&stmt.shape),
+            Self::ViewUpdate(stmt) => update(&stmt.shape),
+            Self::Cursor(stmt) => match stmt {
+                CursorStatement::Fetch { .. } => true,
+                CursorStatement::Declare { .. }
+                | CursorStatement::Move { .. }
+                | CursorStatement::Close { .. }
+                | CursorStatement::CloseAll => false,
+            },
+            Self::Truncate(_)
+            | Self::Transaction(_)
+            | Self::SetTransaction(_)
+            | Self::SetConstraints(_)
+            | Self::DropTable(_)
+            | Self::CreateTable(_)
+            | Self::CreateTempTable(_)
+            | Self::Copy(_)
+            | Self::AlterTable(_)
+            | Self::CreateView(_)
+            | Self::DropView(_)
+            | Self::DropMaterializedView(_)
+            | Self::CreateMaterializedView(_)
+            | Self::CreateTableAs(_)
+            | Self::RefreshMaterializedView(_)
+            | Self::CreateIndex(_)
+            | Self::DropIndex(_)
+            | Self::CreateType(_)
+            | Self::DropType(_)
+            | Self::CreateSequence(_)
+            | Self::DropSequence(_)
+            | Self::DropFunction(_)
+            | Self::CreateTrigger(_)
+            | Self::DropTrigger(_)
+            | Self::CreatePolicy(_)
+            | Self::AlterPolicy(_)
+            | Self::DropPolicy(_)
+            | Self::GrantRevoke(_)
+            | Self::AlterDefaultPrivileges(_)
+            | Self::AlterOwner(_)
+            | Self::CreateRole(_)
+            | Self::DropRole(_)
+            | Self::AlterRole(_)
+            | Self::SetRole(_)
+            | Self::DiscardAll
+            | Self::Do(_)
+            | Self::Lock(_)
+            | Self::CreateSchema(_)
+            | Self::DropSchema(_)
+            | Self::AlterSchema(_)
+            | Self::AlterSequence(_) => false,
+        }
+    }
+}
+
 /// `search_path` 解決の読み取り源（Issue #3547）。確定済み・`BEGIN` 時点のスナップショットか、
 /// 同じ Tx の未 commit 変更（`CREATE TYPE`・`CREATE SCHEMA` 等）を含む共有 write txn。
 #[derive(Clone, Copy)]
@@ -3763,6 +3889,11 @@ impl PreparedSql {
     /// 文を保持する portal の保持量へ算入するために使う（Issue #3197）。
     pub fn retained_sql_bytes(&self) -> usize {
         self.path_stamp.as_ref().map_or(0, |s| s.source_sql.len())
+    }
+
+    /// 結果列を持つ文か（Parse 時の構文形だけで決め、照会しない。WIRE-11）。
+    pub fn returns_rows(&self) -> bool {
+        self.dummy_parsed.returns_rows()
     }
 
     /// `$n` ごとの宣言型（`param_count()` と同じ長さ。宣言なしは `None`）。

@@ -1,0 +1,182 @@
+# Issue #4583（WIRE-11・SQL-31 のポインタ）: 失敗済みの Tx の Describe(Statement)。1 形 1 Tx。
+# 文は Tx の外で Parse し、失敗した後に Describe する。
+Q CREATE TABLE dsw (k int PRIMARY KEY, v int)
+Q INSERT INTO dsw VALUES (1, 1), (2, 2)
+# === 行を返す文
+# --- SELECT k FROM dsw
+P s_r0 SELECT k FROM dsw
+S
+Q BEGIN
+Q SELECT nope FROM dsw
+D S s_r0
+S
+Q ROLLBACK
+# --- SELECT k FROM dsw WHERE v = $1
+P s_r1 SELECT k FROM dsw WHERE v = $1
+S
+Q BEGIN
+Q SELECT nope FROM dsw
+D S s_r1
+S
+Q ROLLBACK
+# --- INSERT INTO dsw VALUES (3, 3) RETURNING k
+P s_r2 INSERT INTO dsw VALUES (3, 3) RETURNING k
+S
+Q BEGIN
+Q SELECT nope FROM dsw
+D S s_r2
+S
+Q ROLLBACK
+# --- UPDATE dsw SET v = 1 WHERE k = 1 RETURNING v
+P s_r3 UPDATE dsw SET v = 1 WHERE k = 1 RETURNING v
+S
+Q BEGIN
+Q SELECT nope FROM dsw
+D S s_r3
+S
+Q ROLLBACK
+# --- DELETE FROM dsw WHERE k = 1 RETURNING v
+P s_r4 DELETE FROM dsw WHERE k = 1 RETURNING v
+S
+Q BEGIN
+Q SELECT nope FROM dsw
+D S s_r4
+S
+Q ROLLBACK
+# --- EXPLAIN SELECT k FROM dsw
+P s_r5 EXPLAIN SELECT k FROM dsw
+S
+Q BEGIN
+Q SELECT nope FROM dsw
+D S s_r5
+S
+Q ROLLBACK
+# --- SHOW search_path
+P s_r6 SHOW search_path
+S
+Q BEGIN
+Q SELECT nope FROM dsw
+D S s_r6
+S
+Q ROLLBACK
+# --- FETCH 1 FROM c_f
+Q DECLARE c_f CURSOR WITH HOLD FOR SELECT k FROM dsw ORDER BY k
+P s_rf FETCH 1 FROM c_f
+S
+Q BEGIN
+Q SELECT nope FROM dsw
+D S s_rf
+S
+Q ROLLBACK
+Q CLOSE c_f
+# === 行を返さない文
+# --- INSERT INTO dsw VALUES (4, 4)
+P s_n0 INSERT INTO dsw VALUES (4, 4)
+S
+Q BEGIN
+Q SELECT nope FROM dsw
+D S s_n0
+S
+Q ROLLBACK
+# --- INSERT INTO dsw VALUES ($1, $2)
+P s_n1 INSERT INTO dsw VALUES ($1, $2)
+S
+Q BEGIN
+Q SELECT nope FROM dsw
+D S s_n1
+S
+Q ROLLBACK
+# --- UPDATE dsw SET v = 9 WHERE k = 2
+P s_n2 UPDATE dsw SET v = 9 WHERE k = 2
+S
+Q BEGIN
+Q SELECT nope FROM dsw
+D S s_n2
+S
+Q ROLLBACK
+# --- DELETE FROM dsw WHERE k = 2
+P s_n3 DELETE FROM dsw WHERE k = 2
+S
+Q BEGIN
+Q SELECT nope FROM dsw
+D S s_n3
+S
+Q ROLLBACK
+# --- SET search_path TO public
+P s_n4 SET search_path TO public
+S
+Q BEGIN
+Q SELECT nope FROM dsw
+D S s_n4
+S
+Q ROLLBACK
+# --- SAVEPOINT sp
+P s_n5 SAVEPOINT sp
+S
+Q BEGIN
+Q SELECT nope FROM dsw
+D S s_n5
+S
+Q ROLLBACK
+# --- ROLLBACK
+P s_n6 ROLLBACK
+S
+Q BEGIN
+Q SELECT nope FROM dsw
+D S s_n6
+S
+Q ROLLBACK
+# --- COMMIT
+P s_n7 COMMIT
+S
+Q BEGIN
+Q SELECT nope FROM dsw
+D S s_n7
+S
+Q ROLLBACK
+# --- MOVE 1 IN c_m
+P s_n8 MOVE 1 IN c_m
+S
+Q BEGIN
+Q SELECT nope FROM dsw
+D S s_n8
+S
+Q ROLLBACK
+# --- /* empty */
+P s_n9 /* empty */
+S
+Q BEGIN
+Q SELECT nope FROM dsw
+D S s_n9
+S
+Q ROLLBACK
+# --- CREATE TABLE dsw_ddl (a int)
+P s_n10 CREATE TABLE dsw_ddl (a int)
+S
+Q BEGIN
+Q SELECT nope FROM dsw
+D S s_n10
+S
+Q ROLLBACK
+# === 回復後の対照: ROLLBACK
+P s_c1 SELECT k FROM dsw ORDER BY k
+S
+Q BEGIN
+Q SELECT nope FROM dsw
+Q ROLLBACK
+D S s_c1
+B "" s_c1
+E ""
+S
+# === 回復後の対照: ROLLBACK TO
+P s_c2 SELECT k FROM dsw ORDER BY k
+S
+Q BEGIN
+Q SAVEPOINT sp
+Q SELECT nope FROM dsw
+Q ROLLBACK TO SAVEPOINT sp
+D S s_c2
+B "" s_c2
+E ""
+S
+Q ROLLBACK

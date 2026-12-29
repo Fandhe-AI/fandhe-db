@@ -498,7 +498,7 @@ fn ledgered_mode_requires_operation_id_before_consuming() {
     assert_eq!(next(&core, &mut s, "sq"), 1);
 }
 
-// tracked: #4587
+// tracked: #3534
 #[test]
 fn rejections_leave_no_table_and_consume_nothing() {
     let (core, _g, mut s) = setup("sql4587c_reject");
