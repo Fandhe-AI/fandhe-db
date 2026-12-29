@@ -1066,6 +1066,7 @@ GRANT a, dep TO op WITH ADMIN TRUE; GRANT cr2, plain TO op WITH SET TRUE;
 | `SELECT` の JOIN の条件の `<>`（定数でも未対応） | 受理 | 語が右辺は `42601`、左辺は `0A000` |
 | JOIN の選択リストの語を含む式（`user::text` など）・条件の列を伴わない比較（`user = 'x'`）や `IN` リスト | 受理 | `0A000` |
 | 派生表・CTE・`LATERAL` の本文の選択リストなど、式を受理しない本文 | 受理 | `42601` |
+| `CREATE TABLE AS`・`INSERT ... SELECT`・派生表の問い合わせが JOIN で、その選択リストに語がある形 | 受理 | `0A000` |
 | `UPDATE ... FROM`・`DELETE ... USING` の `FROM` 内の `JOIN ... ON` の語 | 受理 | `0A000` |
 | 単一表の `WHERE` で `BETWEEN` の下限が語で始まらない 2 トークン以上の式（`x BETWEEN 'a'::text AND user`。上限が文字列でも同じ） | 受理 | `42601` |
 | ファイル形 `INSERT`（疑似列 `id` を持つ表への `path`・`body`。本 DB 固有の形）の `VALUES` の語 | 受理（通常の INSERT） | `0A000` |

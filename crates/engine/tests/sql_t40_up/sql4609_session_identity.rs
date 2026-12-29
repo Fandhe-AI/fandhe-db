@@ -578,6 +578,33 @@ fn join_select_list_returns_the_session_value() {
     }
 }
 
+/// JOIN の選択リストの語は、その JOIN が `CREATE TABLE AS`・`INSERT ... SELECT`・派生表の
+/// 問い合わせになる形では受理せず、表も `OPERATION_ID` の記録も残さない。
+// tracked: #4609
+#[test]
+fn join_select_list_word_is_rejected_inside_another_statement() {
+    let (core, _g, mut s) = world("sql4609-join-list-nested");
+    s.allow_ddl();
+    let create = "CREATE TABLE e (k BIGINT PRIMARY KEY, x TEXT)";
+    assert_eq!(code(&core, &mut s, create), "ok");
+    let join = |item: &str| format!("SELECT c.id, {item} FROM c JOIN d ON c.id = d.k");
+    let ctas = |item: &str| format!("CREATE TABLE c2 AS {}", join(item));
+    let insert = |item: &str| format!("INSERT INTO e (k, x) {} USING OPERATION_ID 'x'", join(item));
+    let derived = |item: &str| format!("SELECT q.id FROM ({}) q", join(item));
+    for sql in [
+        ctas("current_user"),
+        insert("current_user"),
+        derived("current_user"),
+    ] {
+        assert_eq!(code(&core, &mut s, &sql), "0A000", "{sql}");
+    }
+    assert_eq!(run(&core, &mut s, "SELECT k FROM e"), "rows []");
+    // 対照: 語を普通の列に置き換えた同じ形は受理する（表 `c2` と `OPERATION_ID` は未使用のまま）。
+    for sql in [ctas("d.x"), insert("d.x"), derived("d.x")] {
+        assert_eq!(code(&core, &mut s, &sql), "ok", "{sql}");
+    }
+}
+
 /// `FROM` 内の `JOIN ... ON`・ファイル形 `INSERT` の `VALUES`・文字列リテラルでない下限の後の上限は、
 /// 語を受理せず副作用を残さない。
 // tracked: #4609
