@@ -132,6 +132,7 @@ psycopg 3 の既定 Cursor・node pg・JDBC・psql の `\bind` 等、拡張プ�
   での `COMMIT` 後の挙動（`Done` portal の完了タグ再送）は変えない。名前付き
   prepared statement〔`PreparedStatementStore`〕は Sync を越えて残る。
 - 失敗した Tx の中では、破棄済みの portal を含め、見つからない portal の Describe(Portal) は `25P02`（#4571。PG17 との差は [sql-cursor-with-hold.md](sql-cursor-with-hold.md)「PG17 との差」）。
+- 失敗した Tx の Describe(Statement) は、結果列を持てば `25P02`、持たなければ `NoData`。空文の Bind は `25P02`（#4583。[sql-cursor-with-hold.md](sql-cursor-with-hold.md)「実装記録（#4583）」）。
 - 失敗した Tx の中の生きている portal の Describe(Portal) は、結果列を持てば `25P02`、持たなければ `NoData`（#4574。[sql-cursor-with-hold.md](sql-cursor-with-hold.md)「実装記録（#4574）」）。
 
 ## Execute と応答整形の共有（第 2 の実行器を作らない）
@@ -618,16 +619,29 @@ Tx を開始していない区間へ割り込んだ簡易クエリの文が失�
   （従来は残った）。`SKIP LOCKED` で writer を取れなかった行ロックの文の後の `ROLLBACK` もこの形で、
   `25P01` になる点は従来と同じ。
 
-## PG17 との差（`42703` の段。Issue #4574）
+## PG17 との差（`42703` の段。Issue #4574・#4583）
 
 存在しない列を指す文は、PG17 が Parse で `42703` を返す。本実装は ParseComplete を返し、後の段で `42703` を返す。
-2026-12-24 に `postgres:17.11`（`sha256:ff87138949ad`）で `scripts/pg17_compare/with_hold/failed_txn_live_portal.scn` の
-(19)〜(23) を照合した。コードは変えていない。揃えるかどうかは #4583 で決める。
+**揃えない**（#4583 の決定）。`postgres:17.11`（`sha256:ff87138949ad`）と照合した（2026-12-24 と 2026-12-29）。
+シナリオは `scripts/pg17_compare/with_hold/failed_txn_live_portal.scn` の (19)〜(23) と
+`scripts/pg17_compare/undefined_column_stage/stages.scn`。
 
 | 文の形 | PG17 | 本実装 |
 | ------ | ---- | ------ |
-| `SELECT`（結果列・`WHERE` の列・`$n` つき） | Parse | Bind |
-| `INSERT` の列指定・`UPDATE` の `SET` 句 | Parse | Execute（Bind は成功し、Describe は `NoData`） |
+| `SELECT` の結果列・`WHERE` の列（`= 1`・`= $1`・`> $1`） | Parse | Bind |
+| `INSERT ... RETURNING`・`UPDATE ... RETURNING`・`DELETE ... RETURNING` の列 | Parse | Bind |
+| `INSERT` の列指定（`$n` の有無）・`UPDATE` の `SET` 句 | Parse | Execute（Bind は成功し、Describe は `NoData`） |
+| `UPDATE`・`DELETE`（`RETURNING` なし）の `WHERE` の列（`$n` の有無） | Parse | Execute（同上） |
+
+揃えない理由:
+
+1. **権限**: 拡張クエリの Parse は SCHEMA の USAGE を検査しない（[schema-tenant-namespace.md](schema-tenant-namespace.md)。
+   表の SELECT 権限があれば Parse を通り、Bind・Describe で `42501`）。このまま Parse で `42703` を返すと、列の有無が
+   USAGE の検査より先に分かる。
+2. **読み取りの時点**: Parse の列の導出は、Bind と読み取り源が違う形がある（writer 取得前の `BEGIN` 時点のスナップショット、
+   DDL 済みの Tx の重ね見）。Parse はその失敗を捨てており、そのまま返すと正しい文を誤って拒否しうる。
+3. **網羅**: `INSERT` の列指定と `UPDATE` の `SET` の列は Execute で検証する。Parse に揃えるには第 2 の束縛器が要る。
+4. **効果**: Bind・Execute の再検証は残るため、変わるのはエラーの段だけになる。どの形も行を書く前に失敗し、SQLSTATE は同じ。
 
 ## 実装記録（#4569）
 
