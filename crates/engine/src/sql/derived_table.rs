@@ -991,13 +991,21 @@ fn resolve_level(
                 reject_schema_names_in_join_body(&body_tokens, opens_schema_fn)?;
                 let mut scope: Vec<CteDef> = ctes.to_vec();
                 scope.extend(acc.iter().cloned());
+                // 呼び出しを受理しない位置の構文拒否は、2 関数を含む本文では固定の `0A000` のままにする。
                 let body = crate::sql::allowlist::derived_join_body(
                     &body_tokens,
                     &scope,
                     ctes.len(),
                     lookup,
                     limits,
-                )?;
+                )
+                .map_err(|e| {
+                    if e.wire_code() == "42601" && r.body.iter().any(is_schema_fn_ident) {
+                        crate::sql::udf_call::schema_fn_unsupported()
+                    } else {
+                        e
+                    }
+                })?;
                 (CteBody::Join(Box::new(body)), None)
             }
             (None, None) => parse_cte_select_body(&body_tokens, limits)?,
@@ -1131,6 +1139,14 @@ fn series_body(
         return Ok(None);
     }
     reject_schema_names(body, opens_schema_fn)?;
+    // 別名は列別名リストの `(` が続いても呼び出しではない。
+    if parts
+        .alias
+        .as_deref()
+        .is_some_and(|a| crate::sql::udf_call::is_schema_fn_name(&a.to_ascii_lowercase()))
+    {
+        return Err(crate::sql::udf_call::schema_fn_unsupported());
+    }
     parts.outer_tokens = normalize_single_table_qualifiers(&parts.outer_tokens)?.into_owned();
     let mut statement =
         crate::sql::allowlist::validate_function_scan_query(parts, limits, opens_schema_fn)?;

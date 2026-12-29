@@ -317,6 +317,35 @@ fn unsupported_positions_stay_rejected() {
             FIXED,
         ),
         (
+            "SELECT * FROM (SELECT * FROM generate_series(1, 2) AS current_schema(r)) AS d"
+                .to_string(),
+            FIXED,
+        ),
+        (
+            "SELECT * FROM (SELECT * FROM generate_series(1, 2) current_schemas(r)) AS d"
+                .to_string(),
+            FIXED,
+        ),
+        (
+            "SELECT * FROM (SELECT * FROM generate_series(1, 2) WITH ORDINALITY \
+             current_schema(r, o)) AS d"
+                .to_string(),
+            FIXED,
+        ),
+        (
+            "SELECT ns.id FROM ns JOIN (SELECT * FROM generate_series(1, 2) AS \
+             current_schemas(r)) AS x ON ns.id = x.r"
+                .to_string(),
+            FIXED,
+        ),
+        (
+            format!(
+                "SELECT * FROM (SELECT a.id {body} WHERE EXISTS \
+                 (SELECT 1 FROM ns WHERE nspname = current_schema())) AS d"
+            ),
+            FIXED,
+        ),
+        (
             "EXPLAIN SELECT ns.id FROM ns JOIN (SELECT x.id FROM ns AS x JOIN ns AS y USING (id) \
              WHERE x.nspname = current_schema()) AS d USING (id)"
                 .to_string(),
@@ -344,10 +373,6 @@ fn unsupported_positions_stay_rejected() {
     assert_eq!(code.wire_code(), "42601");
     // 本文のほかの形（部分クエリ・単一の表・選択リストの集合返却関数）は構文として閉じる。
     for sql in [
-        format!(
-            "SELECT * FROM (SELECT a.id {body} WHERE EXISTS \
-             (SELECT 1 FROM ns WHERE nspname = current_schema())) AS d"
-        ),
         "SELECT * FROM (SELECT a.id FROM (SELECT id FROM ns WHERE nspname = current_schema()) AS a \
          JOIN ns AS b USING (id)) AS d"
             .to_string(),
