@@ -514,6 +514,7 @@ fn read_only_and_missing_ddl_privilege() {
     assert_eq!(next(&core, &mut s, "sq"), 1);
 }
 
+// intentional: docs/design/ctas-column-inference.md
 #[test]
 fn byte_order_collation_is_still_required() {
     let (core, _g, mut s) = setup("sql4587c_collate");
@@ -554,6 +555,7 @@ fn row_limits_are_checked_before_consuming() {
     assert_eq!(next(&core, &mut s, "sq"), 1);
 }
 
+// tracked: #3533
 #[test]
 fn schema_ddl_in_the_transaction_stays_closed() {
     let (core, _g, mut s) = setup("sql4587c_schema_ddl");
@@ -609,4 +611,68 @@ fn ordering_and_filter_forms_pass_the_preflight() {
         let sql = format!("CREATE TABLE c{idx} AS {query}");
         assert_eq!(created(ok(&core, &mut s, &sql)), Some(count), "{sql}");
     }
+}
+
+/// DDL を積んだ Tx で素の採番 `SELECT` が拒否される状態では、CTAS も拒否して消費しない。
+// tracked: #3533
+#[test]
+fn ddl_states_are_no_wider_than_the_bare_select() {
+    let states: [&[&str]; 5] = [
+        &["CREATE TABLE s1.x (a INTEGER)"],
+        &["GRANT SELECT ON t TO r1"],
+        &["ALTER SEQUENCE other RENAME TO renamed"],
+        &["DROP SEQUENCE other"],
+        &["ALTER TABLE t2 RENAME TO t3"],
+    ];
+    for (idx, ddl) in states.into_iter().enumerate() {
+        let (core, _g, mut s) = setup(&format!("sql4587c_state{idx}"));
+        for sql in [
+            "CREATE SCHEMA s1",
+            "CREATE ROLE ra",
+            "CREATE ROLE r1",
+            "CREATE SEQUENCE other",
+            "CREATE TABLE t2 (a INTEGER)",
+        ] {
+            ok(&core, &mut s, sql);
+        }
+        // `GRANT` は所有者（ロール `ra`）の文脈が要る。
+        let mut owner = ddl_session();
+        owner.bind_role_ids(1, 1);
+        let mut consumed = 0;
+        for (query, is_ctas) in [
+            ("SELECT nextval('sq') AS n, a FROM t", false),
+            (BASIC, true),
+        ] {
+            let mut txn = core.new_session_transaction();
+            tx_ok(&core, &mut owner, &mut txn, "BEGIN");
+            for sql in ddl {
+                tx_ok(&core, &mut owner, &mut txn, sql);
+            }
+            let got = tx(&core, &mut owner, &mut txn, query);
+            if is_ctas && consumed == 0 {
+                assert!(got.is_err(), "{ddl:?}: bare select is closed");
+            }
+            if got.is_ok() {
+                consumed += 3;
+            }
+            tx_ok(&core, &mut owner, &mut txn, "ROLLBACK");
+        }
+        assert_eq!(next(&core, &mut s, "sq"), consumed + 1, "{ddl:?}");
+    }
+}
+
+/// OID 別名型への変換は、採番の有無で受理が変わらず、拒否は消費の前。
+// intentional: docs/design/ctas-column-inference.md
+#[test]
+fn reg_type_casts_are_rejected_before_consuming() {
+    let (core, _g, mut s) = setup("sql4587c_reg");
+    for from in ["", " FROM t"] {
+        let plain = format!("CREATE TABLE c AS SELECT 't'::regclass AS r{from}");
+        let numbered =
+            format!("CREATE TABLE c AS SELECT nextval('sq') AS n, 't'::regclass AS r{from}");
+        let want = code(auto(&core, &mut s, &plain));
+        assert_eq!(code(auto(&core, &mut s, &numbered)), want, "{numbered}");
+        absent(&core, &mut s, "c");
+    }
+    assert_eq!(next(&core, &mut s, "sq"), 1);
 }

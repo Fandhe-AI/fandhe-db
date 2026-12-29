@@ -861,7 +861,7 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 値に依らない拒否は最初の採番より前に返し、表・台帳・値を残さない。
 DDL を積んだ Tx は、CTAS と採番の両方の条件を満たし、SCHEMA の DDL を積んでいないときだけ受理する。
 
-実測（PostgreSQL 17.11。2026-12-29。使い捨てコンテナ・`--network none`）。`t(a)` は 3,1,2 の順、`s` は 1 から。
+計画時の実測（PostgreSQL 17.11。2026-12-29。使い捨てコンテナ・`--network none`）。`t(a)` は 3,1,2 の順、`s` は 1 から。
 
 | 形 | PG の結果 | 消費 |
 | ---- | ---- | ---- |
@@ -875,7 +875,8 @@ DDL を積んだ Tx は、CTAS と採番の両方の条件を満たし、SCHEMA 
 | USAGE の無いロール: 行あり／`WITH NO DATA`・0 行 | `42501`／成功 | 0 |
 | 明示 Tx の `ROLLBACK`・`ROLLBACK TO` | 表は残らず、値は戻らない | 行数分 |
 
-値・順・消費数の照合は `scripts/pg17_compare/select_sequence/ctas.scn`（2026-12-29 の実行で一致）。
+受理する形の値・順・消費数は `scripts/pg17_compare/select_sequence/ctas.scn` で照合した（`postgres:17.11`、2026-12-29 の実行で一致）。
+USAGE の無いロール・表を指す名前・`IF NOT EXISTS` と不在の SEQUENCE の行は、照合に含めず計画時の実測だけによる。
 
 既知の差:
 
