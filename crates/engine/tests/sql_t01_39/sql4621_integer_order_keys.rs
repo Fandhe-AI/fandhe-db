@@ -258,6 +258,8 @@ fn every_single_table_path_agrees_with_projection() {
     assert_eq!(column(&r, 0), vec![Some(3)]);
 }
 
+/// 括弧始まり・数値始まり・`||`・順位付けとの混在などは拒否のまま。
+/// tracked: #3534
 #[test]
 fn unsupported_key_shapes_stay_rejected() {
     let (core, _g) = setup("sql4621-reject");
