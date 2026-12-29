@@ -94,6 +94,18 @@ fn bind_after_expiry_reports_54000_once() {
 }
 
 #[test]
+fn bind_of_empty_statement_after_expiry_reports_54000_once() {
+    let (_w, mut a, other) = setup("wire27-expiry-bind-empty");
+    a.parse("se", "");
+    a.sync();
+    a.ok("BEGIN");
+    expire();
+    assert_reported_once(&mut a, other, |a| {
+        send_expecting_error(a, b'B', &common::bind_body("pe", "se"))
+    });
+}
+
+#[test]
 fn execute_after_expiry_reports_54000_once() {
     let (_w, mut a, other) = setup("wire27-expiry-execute");
     a.parse("sf", "FETCH 1 FROM c");

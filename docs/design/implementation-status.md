@@ -4856,6 +4856,13 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: `crates/engine/tests/sql_t40_up/sql4609_{quoted_names,session_identity}.rs`・`crates/engine/tests/table_rls/sql4609_identity_tenant_boundary.rs`・`crates/wire-server/tests/wire_sql/wire_sql4609_session_identity.rs`・`crates/engine/src/core/session_word_stored_body_tests.rs`。PG17 照合: `scripts/pg17_compare/session_identity/`。
 - 追加で受理した位置: JOIN・結合 DML・`MERGE` の条件、JOIN の選択リスト、単一表の `IN`・`BETWEEN`、`INSERT ... VALUES` の要素。残る形の受け皿は #3534 の F32。
 
+## Issue #4583: 失敗した Tx の Describe(Statement) と空文の Bind を PostgreSQL 17 に揃える
+
+- 失敗した明示 Tx の Describe(Statement) は、結果列を持つ文を `25P02`、持たない文を照会なしの `NoData` にする（例外: Parse の時点で Describe できなかった主体には `25P02` のことがある）。空文の Bind は `25P02`（WIRE-11・SQL-31 ポインタ）。
+- 分類は `PreparedSql::returns_rows`。存在しない列の `42703` の段は揃えない（理由は [wire-extended-query-bind-execute-sync.md](wire-extended-query-bind-execute-sync.md)「PG17 との差（`42703` の段）」）。
+- テスト: `crates/engine/src/core/returns_rows_tests.rs`・`crates/wire-server/tests/wire_proto/wire11_failed_txn_describe_statement.rs`。PG17 照合: `scripts/pg17_compare/{failed_txn,undefined_column_stage}/`。
+- 記録先: `sql-cursor-with-hold.md`「実装記録（#4583）」。
+
 ## Issue #4621: 単一表の整数の式キーを整数除算で計算する（SQL-25・SQL-26・SQL-42 のポインタ）
 
 - 走査の式キーと集計文の式 `ORDER BY` を、投影と同じ型付き算術で束縛する。式索引と集計の内側の `ORDER BY` は f64 のまま。
