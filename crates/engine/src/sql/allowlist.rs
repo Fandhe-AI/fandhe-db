@@ -31423,6 +31423,38 @@ fn aggregate_statement_from_resolved(
     )?))
 }
 
+/// 派生表の外側だけで追加受理する集計の形（Issue #4533）。`array_agg(<列>)`・
+/// `array_agg(CAST(<列> AS text))`（内側 `ORDER BY` は列参照だけ）と `bool_and`・`bool_or`・
+/// `every` の列引数。`DISTINCT`・`FILTER`・ほかの式は含めない。
+fn is_derived_outer_collection_aggregate(agg: &AggregateItem) -> bool {
+    if agg.distinct || !agg.extra_args.is_empty() || !agg.filter.is_empty() {
+        return false;
+    }
+    let AggregateArg::Expr(arg) = &agg.arg else {
+        return false;
+    };
+    match agg.func {
+        AggregateFunc::ArrayAgg => {
+            let column_arg = match arg {
+                Expr::Cast {
+                    expr,
+                    ty: super::cast::CastType::Text,
+                } => expr.as_ref(),
+                other => other,
+            };
+            matches!(column_arg, Expr::Ident(_))
+                && agg
+                    .order_by
+                    .iter()
+                    .all(|k| matches!(k.expr, Expr::Ident(_)))
+        }
+        AggregateFunc::BoolAnd | AggregateFunc::BoolOr | AggregateFunc::Every => {
+            matches!(arg, Expr::Ident(_)) && agg.order_by.is_empty()
+        }
+        _ => false,
+    }
+}
+
 /// [`aggregate_statement_from_resolved`] の評価後射影形（外側集計）部分の検証と組み立て。
 /// データ変更 CTE の主クエリ（SQL-63・Issue #1876）も同じ外側を使うため検証規則を共有する。
 /// `view_name` は束縛時に合成スキーマの表名になる（本文の結果列に対して束縛する）。
@@ -31432,6 +31464,8 @@ fn buffered_aggregate_outer(
     where_predicates: Vec<WherePredicate>,
     group_by: Option<GroupByClause>,
 ) -> Result<BufferedOuter, SqlSurfaceError> {
+    // 派生表の合成名は利用者が書けないため、名前だけで派生表の外側と判定できる。
+    let derived = super::derived_table::is_derived_placeholder(&view_name);
     {
         if group_by.as_ref().is_some_and(|g| g.with_ties) {
             return Err(SqlSurfaceError::feature_not_supported(
@@ -31453,6 +31487,8 @@ fn buffered_aggregate_outer(
         }
         for item in &items {
             match item {
+                AggregateSelectItem::Aggregate(agg)
+                    if derived && is_derived_outer_collection_aggregate(agg) => {}
                 AggregateSelectItem::Aggregate(agg) => {
                     // `string_agg`（SQL-57）は評価後射影形ビューの外側では評価しない（fail-closed）。
                     if agg.func == AggregateFunc::StringAgg

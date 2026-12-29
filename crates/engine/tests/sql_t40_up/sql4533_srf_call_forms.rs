@@ -747,6 +747,7 @@ fn new_forms_require_select_on_the_whole_table() {
             format!(
                 "SELECT d.id FROM u JOIN (SELECT id, unnest(arr) AS v FROM {t}) d ON u.id = d.id"
             ),
+            format!("SELECT array_agg(d.v) FROM (SELECT unnest(arr) AS v FROM {t}) d"),
         ]
     };
     for sql in forms("u") {
@@ -1538,7 +1539,7 @@ fn join_window_specs_beyond_direction_stay_rejected() {
 // ---- 派生表の本文に置いた呼び出し形 ------------------------------------------
 
 /// 単独の派生表と、JOIN の入力にする派生表の代表形（いずれも棚卸しの原文を利用者の表へ置き換えたもの）。
-const DERIVED_FORMS: [&str; 4] = [
+const DERIVED_FORMS: [&str; 5] = [
     "SELECT * FROM (SELECT id, unnest(arr) AS v, generate_subscripts(arr, 1) AS o FROM s) t \
      ORDER BY id, o",
     "SELECT g.label, t.v, t.o FROM g LEFT JOIN (SELECT id, unnest(arr) AS v, \
@@ -1548,6 +1549,10 @@ const DERIVED_FORMS: [&str; 4] = [
      ORDER BY s.id, con.label, con.o",
     "SELECT * FROM (SELECT s.id, g.label, row_number() OVER (PARTITION BY s.name ORDER BY g.gid) \
      AS attnum FROM s JOIN g ON s.id = g.id) c WHERE c.attnum = 1 ORDER BY id",
+    "SELECT attr.gid, attr.label, array_agg(CAST(attr.v AS TEXT) ORDER BY attr.o) AS cols, \
+     min(attr.v) AS low FROM (SELECT g.gid, g.label, con.v, con.o FROM g JOIN (SELECT id, \
+     unnest(arr) AS v, generate_subscripts(arr, 1) AS o FROM s) con ON g.id = con.id) AS attr \
+     GROUP BY attr.gid, attr.label ORDER BY attr.gid, attr.label",
 ];
 
 #[test]
@@ -1832,10 +1837,38 @@ fn derived_call_forms_work_in_explicit_and_ddl_transactions() {
                 step(sql);
             }
         }
-        for sql in DERIVED_FORMS {
+        for sql in &DERIVED_FORMS[..4] {
             step(sql);
         }
-        step("ROLLBACK");
+        step("SELECT array_agg(v ORDER BY v) FROM (SELECT unnest(arr) AS v FROM s) t");
+        // 本文が結合の派生表を外側が読む文は、DDL を積んだ Tx では受理しない。
+        // tracked: #4533
+        if ddl {
+            for sql in [
+                DERIVED_FORMS[4],
+                "SELECT * FROM (SELECT g.gid FROM g JOIN s ON s.id = g.id) x",
+            ] {
+                let err = core
+                    .execute_sql_in_txn(&ctx("alice"), &mut session, &mut txn, sql)
+                    .expect_err(sql);
+                assert_eq!(err.wire_code(), "0A000", "{sql}");
+                core.execute_sql_in_txn(&ctx("alice"), &mut session, &mut txn, "ROLLBACK")
+                    .expect("rollback");
+                core.execute_sql_in_txn(&ctx("alice"), &mut session, &mut txn, "BEGIN")
+                    .expect("begin");
+                core.execute_sql_in_txn(
+                    &ctx("alice"),
+                    &mut session,
+                    &mut txn,
+                    "ALTER TABLE g ADD COLUMN extra int[]",
+                )
+                .expect("ddl");
+            }
+        } else {
+            step(DERIVED_FORMS[4]);
+        }
+        core.execute_sql_in_txn(&ctx("alice"), &mut session, &mut txn, "ROLLBACK")
+            .expect("rollback");
     }
 }
 
@@ -1919,11 +1952,6 @@ fn derived_call_forms_stay_rejected_in_cursors_and_over_catalogs() {
             "42601",
         ),
         (
-            "SELECT t.id, array_agg(t.v ORDER BY t.v) FROM (SELECT id, unnest(arr) AS v FROM s) t \
-             GROUP BY t.id",
-            "42601",
-        ),
-        (
             "SELECT t.id, array_agg(t.v ORDER BY t.v) FROM g JOIN \
              (SELECT id, unnest(arr) AS v FROM s) t ON g.id = t.id GROUP BY t.id",
             "0A000",
@@ -1975,4 +2003,230 @@ fn derived_join_input_never_truncates_the_inner_scan() {
         "SELECT g.gid FROM g JOIN (SELECT id, unnest(m) AS v FROM s WHERE id = 4 OR id < 4) t \
                ON g.id = t.id LIMIT 1";
     assert_eq!(code(&core, "alice", sql), "54000");
+}
+
+// ---- 派生表の外側の集計 ----------------------------------------------------
+
+fn int_array(values: &[Option<i32>]) -> Cell {
+    Cell::Array(engine::row_codec::ArrayValue::Integer(values.to_vec()))
+}
+
+fn text_array(values: &[Option<&str>]) -> Cell {
+    Cell::Array(engine::row_codec::ArrayValue::Text(
+        values.iter().map(|v| v.map(str::to_string)).collect(),
+    ))
+}
+
+#[test]
+fn derived_outer_aggregates_the_catalog_constraint_shape() {
+    let (core, _g) = open();
+    let sql = DERIVED_FORMS[4];
+    assert_eq!(names(&core, "alice", sql), ["gid", "label", "cols", "low"]);
+    assert_eq!(
+        rows(&core, "alice", sql),
+        vec![
+            vec![
+                i(1),
+                t("one"),
+                text_array(&[Some("10"), Some("20"), Some("30")]),
+                i(10)
+            ],
+            vec![
+                i(2),
+                t("uno"),
+                text_array(&[Some("10"), Some("20"), Some("30")]),
+                i(10)
+            ],
+            vec![
+                i(3),
+                t("four"),
+                text_array(&[Some("7"), None, Some("9")]),
+                i(7)
+            ],
+        ]
+    );
+}
+
+#[test]
+fn derived_outer_array_agg_orders_and_keeps_nulls() {
+    let (core, _g) = open();
+    // 索引の形（`array_agg` を複数・`min`）。
+    let body = "(SELECT id, unnest(arr) AS v, generate_subscripts(arr, 1) AS o FROM s) t";
+    assert_eq!(
+        rows(
+            &core,
+            "alice",
+            &format!(
+                "SELECT t.id, min(t.o), array_agg(t.v ORDER BY t.o), \
+                 array_agg(t.o ORDER BY t.o DESC) FROM {body} GROUP BY t.id ORDER BY t.id"
+            )
+        ),
+        vec![
+            vec![
+                i(1),
+                i(1),
+                int_array(&[Some(10), Some(20), Some(30)]),
+                int_array(&[Some(3), Some(2), Some(1)])
+            ],
+            vec![
+                i(4),
+                i(1),
+                int_array(&[Some(7), None, Some(9)]),
+                int_array(&[Some(3), Some(2), Some(1)])
+            ],
+        ]
+    );
+    // `GROUP BY` なし・`NULLS` 指定・`::text`。同順位は入力順を保つ。
+    assert_eq!(
+        rows(
+            &core,
+            "alice",
+            &format!(
+                "SELECT array_agg(t.v ORDER BY t.v DESC NULLS LAST), \
+                 array_agg(t.v::text ORDER BY t.o) FROM {body}"
+            )
+        ),
+        vec![vec![
+            int_array(&[Some(30), Some(20), Some(10), Some(9), Some(7), None]),
+            text_array(&[
+                Some("10"),
+                Some("7"),
+                Some("20"),
+                None,
+                Some("30"),
+                Some("9")
+            ]),
+        ]]
+    );
+    // 0 行は NULL。単一表の `LIMIT` 本文。
+    assert_eq!(
+        rows(
+            &core,
+            "alice",
+            "SELECT array_agg(v) FROM (SELECT unnest(arr) AS v FROM s WHERE id > 100) t"
+        ),
+        vec![vec![N]]
+    );
+    assert_eq!(
+        rows(
+            &core,
+            "alice",
+            "SELECT array_agg(name ORDER BY id) FROM (SELECT id, name FROM s ORDER BY id LIMIT 2) t"
+        ),
+        vec![vec![text_array(&[Some("a"), Some("b")])]]
+    );
+}
+
+#[test]
+fn derived_outer_accepts_boolean_aggregates() {
+    let (core, _g) = open();
+    exec(
+        &core,
+        "alice",
+        "CREATE TABLE b (id int PRIMARY KEY, ok bool)",
+    );
+    exec(
+        &core,
+        "alice",
+        "INSERT INTO b VALUES (1, true), (2, false), (4, NULL)",
+    );
+    assert_eq!(
+        rows(
+            &core,
+            "alice",
+            "SELECT bool_and(t.ok), bool_or(t.ok), every(t.ok) FROM \
+             (SELECT b.ok, s.name FROM b JOIN s ON b.id = s.id) t"
+        ),
+        vec![vec![Cell::Bool(false), Cell::Bool(true), Cell::Bool(false)]]
+    );
+}
+
+// `DISTINCT`・`FILTER`・式・ほかの集計と、派生表でない外側は受理しない（PostgreSQL は受理する）。
+// tracked: #4533
+#[test]
+fn derived_outer_keeps_other_aggregate_forms_rejected() {
+    let (core, _g) = open();
+    let body = "(SELECT id, unnest(arr) AS v, generate_subscripts(arr, 1) AS o FROM s) t";
+    for item in [
+        "array_agg(DISTINCT v)",
+        "array_agg(v) FILTER (WHERE v > 1)",
+        "array_agg(v + 1)",
+        "array_agg(CAST(v AS bigint))",
+        "array_agg(CAST(v + 1 AS text))",
+        "array_agg(v ORDER BY v + 1)",
+        "bool_and(v > 1)",
+        "string_agg(CAST(v AS text), ',')",
+        "json_agg(v)",
+        "jsonb_agg(v)",
+        "variance(v)",
+    ] {
+        let sql = format!("SELECT {item} FROM {body}");
+        let (code, message) = outcome(&core, &sql).expect_err(&sql);
+        assert_eq!(code, "42601", "{sql}: {message}");
+        assert!(
+            !message.contains('\u{1}') && !message.contains("?derived"),
+            "{sql}: {message}"
+        );
+    }
+    for (sql, expected) in [
+        (format!("SELECT array_agg(nope) FROM {body}"), "42703"),
+        (
+            format!("SELECT array_agg(v ORDER BY nope) FROM {body}"),
+            "42703",
+        ),
+        (format!("SELECT bool_and(v) FROM {body}"), "42883"),
+        // 本文の配列列は外側の集計の引数にできない。
+        (
+            "SELECT array_agg(a) FROM (SELECT arr AS a, unnest(arr) FROM s) t".to_string(),
+            "42703",
+        ),
+        // 利用者の `WITH` の外側は派生表ではない。
+        (
+            "WITH w AS (SELECT id FROM s ORDER BY id LIMIT 3) SELECT array_agg(id) FROM w"
+                .to_string(),
+            "42601",
+        ),
+    ] {
+        let (code, message) = outcome(&core, &sql).expect_err(&sql);
+        assert_eq!(code, expected, "{sql}: {message}");
+        assert!(
+            !message.contains('\u{1}') && !message.contains("?derived"),
+            "{sql}: {message}"
+        );
+    }
+    exec(
+        &core,
+        "alice",
+        "CREATE TABLE c (id int PRIMARY KEY, name text, col text COLLATE \"ja-x-icu\")",
+    );
+    assert_eq!(
+        code(
+            &core,
+            "alice",
+            "SELECT array_agg(name ORDER BY col) FROM (SELECT name, col FROM c ORDER BY name) t"
+        ),
+        "0A000"
+    );
+}
+
+#[test]
+fn derived_outer_array_agg_state_is_capped_like_a_table_scan() {
+    let (core, _g) = open();
+    exec(&core, "alice", "CREATE TABLE big (grp int, body text)");
+    let body = "x".repeat(1_000_000);
+    for n in 0..20 {
+        exec(
+            &core,
+            "alice",
+            &format!("INSERT INTO big (grp, body) VALUES ({}, '{body}')", n % 2),
+        );
+    }
+    for sql in [
+        "SELECT array_agg(body) FROM big",
+        "SELECT array_agg(body) FROM (SELECT grp, body FROM big ORDER BY grp) t",
+        // 1 グループは上限内で、合計が超える。
+        "SELECT grp, array_agg(body) FROM (SELECT grp, body FROM big ORDER BY grp) t GROUP BY grp",
+    ] {
+        assert_eq!(code(&core, "alice", sql), "54000", "{sql}");
+    }
 }
