@@ -89,7 +89,7 @@ type Case = (
 #[test]
 fn describe_and_simple_query_agree_on_names_types_and_rows() {
     let (mut s, _g) = connect("wire-srf-call-forms");
-    let cases: [Case; 6] = [
+    let cases: [Case; 7] = [
         (
             "SELECT unnest(arr), generate_subscripts(arr, 1) FROM docs ORDER BY id",
             &[("unnest", OID_INT4), ("generate_subscripts", OID_INT4)],
@@ -122,6 +122,12 @@ fn describe_and_simple_query_agree_on_names_types_and_rows() {
              WITH ORDINALITY k(v, o)) x ON d.id = x.id ORDER BY x.o",
             &[("v", OID_INT4), ("o", OID_INT8)],
             &[&["7", "1"], &["8", "2"]],
+        ),
+        // 疑似列 `id` は numeric として運ぶため、配列は numeric[]。
+        (
+            "SELECT array_agg(t.id) FROM (SELECT id FROM docs ORDER BY id) t",
+            &[("array_agg", 1231)],
+            &[&["{1}"]],
         ),
     ];
     for (sql, columns, rows) in cases {

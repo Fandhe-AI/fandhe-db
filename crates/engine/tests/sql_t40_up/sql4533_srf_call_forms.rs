@@ -2423,3 +2423,31 @@ fn derived_join_body_unnest_enforces_the_row_cap_on_visible_rows() {
     );
     assert_eq!(code(&core, "alice", sql), "54000");
 }
+
+#[test]
+fn derived_outer_array_agg_is_explained_like_other_aggregates() {
+    let (core, _g) = open();
+    let body = "(SELECT id, name FROM s ORDER BY id LIMIT 2) t";
+    for prefix in ["EXPLAIN", "EXPLAIN ANALYZE", "EXPLAIN (VERBOSE)"] {
+        for item in ["min(name)", "array_agg(name ORDER BY id)"] {
+            let sql = format!("{prefix} SELECT {item} FROM {body}");
+            assert!(
+                matches!(run(&core, "alice", &sql), Ok(SqlOutcome::Explain(_))),
+                "{sql}"
+            );
+        }
+    }
+}
+
+/// `FROM` の `unnest` は組み込みを指す。同名のユーザー定義関数があっても、最上位と派生表の本文で同じ。
+#[test]
+fn from_unnest_ignores_a_same_name_user_function_at_both_levels() {
+    let (core, _g) = open();
+    exec(&core, "alice", "CREATE FUNCTION unnest(x) AS x");
+    for sql in [
+        "SELECT s.id, k.v FROM s, unnest(s.arr) k(v)",
+        "SELECT * FROM (SELECT s.id, k.v FROM s, unnest(s.arr) k(v)) x",
+    ] {
+        assert_eq!(rows(&core, "alice", sql).len(), 6, "{sql}");
+    }
+}

@@ -86,3 +86,4 @@ Q SELECT array_agg(t.v ORDER BY t.v) FROM g JOIN (SELECT id, unnest(arr) AS v FR
 Q WITH w AS (SELECT id FROM s ORDER BY id LIMIT 3) SELECT array_agg(id) FROM w
 Q SELECT * FROM (SELECT * FROM s, LATERAL unnest(s.arr) AS k(v)) x ORDER BY id, v
 Q SELECT * FROM (SELECT * FROM s, unnest(s.arr) AS k(name)) x
+Q SELECT g.gid, x.a FROM g JOIN (SELECT t.id, array_agg(t.v ORDER BY t.v) AS a FROM (SELECT id, unnest(arr) AS v FROM s) t GROUP BY t.id) x ON g.id = x.id ORDER BY g.gid
