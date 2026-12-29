@@ -346,6 +346,11 @@ fn unsupported_positions_stay_rejected() {
             FIXED,
         ),
         (
+            "SELECT * FROM (SELECT b.id FROM ns AS a JOIN ns AS current_schema(id) USING (id)) AS d"
+                .to_string(),
+            FIXED,
+        ),
+        (
             "EXPLAIN SELECT ns.id FROM ns JOIN (SELECT x.id FROM ns AS x JOIN ns AS y USING (id) \
              WHERE x.nspname = current_schema()) AS d USING (id)"
                 .to_string(),
@@ -371,7 +376,7 @@ fn unsupported_positions_stay_rejected() {
                array_upper(current_schemas($1), 1)) AS s(r)) AS x ON ns.id = x.r";
     let code = core.parse_sql_prepared(sql).map(|_| ()).expect_err("$n");
     assert_eq!(code.wire_code(), "42601");
-    // 本文のほかの形（部分クエリ・単一の表・選択リストの集合返却関数）は構文として閉じる。
+    // 本文のほかの形（入れ子の単一の表・選択リストの集合返却関数）は構文として閉じる。
     for sql in [
         "SELECT * FROM (SELECT a.id FROM (SELECT id FROM ns WHERE nspname = current_schema()) AS a \
          JOIN ns AS b USING (id)) AS d"
