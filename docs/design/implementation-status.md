@@ -4877,3 +4877,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - カタログの走査を、結果を溜めない形にした。上限は呼び出し元に見える範囲か、結果の件数で数える。
 - 対象・対象外の棚卸しと方式は [schema-tenant-namespace.md](schema-tenant-namespace.md)「追記（Issue #4550）」。
 - テスト: `crates/engine/src/catalog/table_count_tests.rs`・`catalog/ddl_export/tests.rs`。
+
+## Issue #4636: 引用付きの日時の語を名前として読む（SQL-37・RECOVER-10 のポインタ）
+
+- 値の位置の裸の 5 語を `Token::TimeValue` にし、引用付きの語と名前の位置の語は `Ident` にした。分類は `sql/session_word.rs`。
+- 設計と残る差は [datetime-scalar-functions.md](datetime-scalar-functions.md)「実装記録（#4636）」。
+- テスト: `sql_t40_up/sql4636_bare_time_words.rs`・`sql4636_quoted_time_names.rs`・`core/time_word_stored_body_tests.rs`・`wire_sql/wire_sql4636_quoted_time_names.rs`。
+- 依存・`unsafe`・CI の変更なし。公開 API は `Token::TimeValue` の追加。

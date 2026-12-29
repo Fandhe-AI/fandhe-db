@@ -132,7 +132,7 @@ Issue #1186）。設計は [now-evaluated-value-ledger.md](now-evaluated-value-l
   分割実行 DML の SET・WHERE（トランザクション固定の関数のみ）。`INSERT … VALUES` の合成式
   （`now() + …`）は引き続き `42601`。
 - `LOCALTIME[(p)]` は `TIME`（UTC。Issue #2188）。`CURRENT_TIME` は timetz 未実装のため `0A000`。引用付き識別子（`"current_date"`）は
-  従来どおり列参照。
+  常に名前（「実装記録（#4636）」）。
 
 ### UDF 予約名
 
@@ -202,3 +202,22 @@ is_not_masked_out` で分岐内参照のみの回帰を固定する）。
 - **NULL**: 第 1 引数が裸の NULL のときは strict に NULL。結果型は `date_part` が Scalar、`date_trunc` が INTERVAL。
 - **CHECK**: セッション TZ に依存しないため CHECK 本体で使える。
 - **既知差分・対象外**: EXTRACT の戻り型は f64（PG は numeric）、未知 field の SQLSTATE は `22000`（PG は `22023`）、`age()`、`make_interval`、infinity の interval、DecodeUnits の略記、`date_trunc` の INTERVAL 版の定数畳み込み、INTERVAL 式の比較・ORDER BY・GROUP BY・集計（列参照のみ #1580 で解禁済み）。
+
+## 実装記録（#4636）: 引用付きの日時の語を名前として読む
+
+対象は `current_date`・`current_time`・`current_timestamp`・`localtime`・`localtimestamp`（SQL-37 ポインタ）。
+
+| 決定 | 内容 |
+| ---- | ---- |
+| D1 印の向き | 引用付きの語ではなく、値として読む裸の語を `Token::TimeValue` にする。引用付きの語と名前の位置の語は `Token::Ident`。印を知らない処理は拒否に倒れる |
+| D2 分類 | 値か名前かは `sql/session_word.rs` の 1 か所で決める（裸のセッション値の語と同じ走査）。精度を持てる語は `( 数値 )` が続いても値 |
+| D3 入口 | 文は先頭の 1 語を名前とする。保存式と `tokenize_rendered` は先頭も値。保存済みのビュー本文・`CHECK`・引数つきのビュー本文は値の位置の裸の語も名前（以前の版が引用なしで保存した列名） |
+| D4 描画 | 名前は引用し、値は裸で描く |
+| D5 内容ハッシュ | 値の語と引用付きの語は従来とバイト単位で同じ。名前の位置の裸の語だけ変わる（RECOVER-10 ポインタ） |
+
+残る差:
+
+- 値の位置のうち式を受け付けない所（JOIN の選択リストと条件、ウィンドウの `ORDER BY` など）の裸の語は `0A000`。PostgreSQL 17 は値を返す。
+- `current_time` は timetz が未実装のため `0A000`。
+- 引用付きの修飾部（`"x".col`）は字句解析が受理しない（本件の対象外）。
+- 引用付きの `"null"`・`"true"`（#4620）と、裸のセッション値の語の未対応の位置（#4609）は別の Issue。

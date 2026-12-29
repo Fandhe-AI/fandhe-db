@@ -55,6 +55,7 @@ fn run(name: &str, extended: bool) -> Vec<String> {
 /// 列の値は `stored` の 1 つ、値の語はそれ以外。`current_time`（timetz）と、名前しか受けない位置の
 /// 裸の語は拒否になる。どちらも同名の列の値を返さないことを確かめる。
 #[test]
+// intentional: docs/design/datetime-scalar-functions.md
 fn a_quoted_name_and_the_bare_value_stay_apart() {
     let mut bad = Vec::new();
     for name in TIME_NAMES {

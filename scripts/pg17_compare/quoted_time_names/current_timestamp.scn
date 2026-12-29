@@ -1,0 +1,24 @@
+# Issue #4636（SQL-37 のポインタ）: 引用付きの "current_timestamp" は名前。集合演算の枝・MERGE の解決・SCHEMA 配下の作成。
+Q CREATE TABLE c (id bigint PRIMARY KEY, "current_timestamp" text)
+Q INSERT INTO c (id, "current_timestamp") VALUES (1, 'x'), (2, 'y')
+Q SELECT max("current_timestamp") FROM c UNION ALL SELECT max("current_timestamp") FROM c
+P "" SELECT max("current_timestamp") FROM c UNION ALL SELECT max("current_timestamp") FROM c
+D S ""
+B "" ""
+E ""
+S
+Q CREATE TABLE src (id bigint PRIMARY KEY, x text)
+Q INSERT INTO src (id, x) VALUES (1, 'public')
+Q CREATE SCHEMA s
+Q SET search_path TO s, public
+Q CREATE TABLE src (id bigint PRIMARY KEY, x text)
+Q INSERT INTO src (id, x) VALUES (1, 'schema')
+Q CREATE TABLE "current_timestamp" (id bigint PRIMARY KEY, x text)
+Q INSERT INTO "current_timestamp" (id, x) VALUES (1, 'a')
+Q MERGE INTO "current_timestamp" AS u USING src ON u.id = src.id WHEN MATCHED THEN UPDATE SET x = src.x
+Q SELECT x FROM "current_timestamp"
+P "" MERGE INTO "current_timestamp" AS u USING src ON u.id = src.id WHEN MATCHED THEN UPDATE SET x = src.x
+B "" ""
+E ""
+S
+Q SELECT x FROM "current_timestamp"

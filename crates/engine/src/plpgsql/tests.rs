@@ -930,6 +930,7 @@ fn first_sql_refs(b: &Body) -> usize {
 }
 
 #[test]
+// intentional: docs/design/plpgsql-subset.md
 fn reserved_names_are_rejected_at_declaration() {
     // PL/pgSQL の予約語は 42601、SQL の予約語（`true`・`false`・`null` を含む）は 0A000。引用付きでも同じ。
     for name in [

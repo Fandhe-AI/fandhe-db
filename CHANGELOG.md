@@ -9,6 +9,10 @@
 
 ### Changed
 
+- 引用付きの `"current_date"`・`"current_time"`・`"current_timestamp"`・`"localtime"`・`"localtimestamp"` を、常に名前として読む（Issue #4636・SQL-37 ポインタ。範囲と PG17 との差は [datetime-scalar-functions.md](docs/design/datetime-scalar-functions.md)「実装記録（#4636）」）。同じ名前の表・別名・列は、SCHEMA 配下の表の作成と PL/pgSQL の変数名を含めて、ほかの名前と同じく扱う。
+  BREAKING CHANGE: 引用付きの名前が今日の日時の値として読まれていた文の結果が変わる（集合演算の枝・`UPDATE ... FROM`・`MERGE` の代入などは、同名の列を読む）。
+  BREAKING CHANGE: 裸の 5 語も、同名の列を読んでいた位置では値になるか拒否される。`GROUP BY current_date` は値でまとめる。`UPDATE ... FROM`・`MERGE` の `SET n = current_date` は値を代入し、型が違えば `42804`。JOIN の選択リストと条件、ウィンドウの `ORDER BY` は `0A000`。
+  BREAKING CHANGE: 名前の位置に裸の 5 語を書く文（別名・表名など）を以前の版で実行した `OPERATION_ID` の再送は、別の文として `22023` になる。公開 enum `Token` に `TimeValue` を追加した（網羅 `match` の下流は腕の追加が必要）。
 - 失敗した明示トランザクションの Describe(Statement) と空文の Bind を PostgreSQL 17 に揃えた（Issue #4583・WIRE-11・SQL-31 ポインタ。[sql-cursor-with-hold.md](docs/design/sql-cursor-with-hold.md)「実装記録（#4583）」）。公開 API に `PreparedSql::returns_rows` を追加した。
   BREAKING CHANGE: 失敗した Tx で受理していた、結果列を持つ文の Describe(Statement) と空文の Bind が `25P02` になる。`$n` を持つ文と Parse 時にセッション TimeZone を読んだ文は、Parse の時点で Describe できなかった主体には、結果列を持たなくても `25P02` になる。
 - 全テナントの表の合計が 1 万件を超えても、名前つき `SET CONSTRAINTS`・SEQUENCE の削除と改名・SEQUENCE を伴う `SET SCHEMA`・外部キーの参照先の検査・`DROP TABLE`・論理ダンプ・`Storage::list_tables` が失敗しないようにした（Issue #4550・TABLE-27 ポインタ。[schema-tenant-namespace.md](docs/design/schema-tenant-namespace.md)「追記（Issue #4550）」）。公開 API の形の変更はない。
