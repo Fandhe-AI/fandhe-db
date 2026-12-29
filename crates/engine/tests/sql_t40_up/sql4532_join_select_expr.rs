@@ -484,6 +484,7 @@ fn temporary_tables_stay_unsupported() {
     assert!(out.starts_with("0A000|"), "{out}");
 }
 
+// intentional: docs/design/system-catalog-tenant-boundary.md
 #[test]
 fn signed_and_oversized_constants_never_match_wrongly() {
     let (core, _g) = world("sql4532-eq-signed", false);
@@ -520,6 +521,7 @@ fn signed_and_oversized_constants_never_match_wrongly() {
 }
 
 /// 派生表を先頭にした FROM、`current_schema()` の条件との併用。`a.*` との併用は受理しない。
+// intentional: docs/design/system-catalog-tenant-boundary.md
 #[test]
 fn derived_first_and_schema_function_where() {
     let (core, _g) = world("sql4532-eq-first", false);

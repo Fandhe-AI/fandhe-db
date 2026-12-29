@@ -626,6 +626,7 @@ fn plan_rows(
 /// 本文の列を内部名で受ける層（`SelectSrf`・`JoinWindow`）の並べ替え・窓のキーを、束縛の前に型で
 /// 確かめる。束縛器へ任せると内部名がエラー文に出て、`VECTOR`・配列は「列が無い」になるため、
 /// 利用者の列名で素の走査と同じエラーを返す。判定は型だけで、行には依存しない（Issue #4533）。
+/// `JoinWindow` は `<列> = <定数>` の列型もここで確かめる（`check_equality_operand_types`）。
 fn check_internal_sort_keys(
     body_columns: &[ColumnMeta],
     view: &ValidatedBufferedView,
