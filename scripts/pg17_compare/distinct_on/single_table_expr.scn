@@ -30,3 +30,14 @@ Q SELECT id FROM t ORDER BY a / 0
 Q SELECT id FROM t ORDER BY a % 0
 Q SELECT id FROM t ORDER BY a + 2147483647
 Q SELECT id FROM t ORDER BY s * 10000::smallint
+# Issue の 2 文の拡張クエリ。
+P s1 SELECT DISTINCT ON (a / 2) id, a FROM t ORDER BY a / 2, id
+D S s1
+B p1 s1
+E p1
+S
+P s2 SELECT id FROM t ORDER BY a / 2, id
+D S s2
+B p2 s2
+E p2
+S

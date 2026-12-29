@@ -328,6 +328,14 @@ fn integer_key_errors_and_bounds_follow_the_projection() {
     ] {
         assert_eq!(code(sql), "22003", "{sql}");
     }
+    insert(&core, "t1", 32, [None, None, Some(i64::MAX)]);
+    insert(&core, "t1", 33, [None, None, Some(i64::MIN)]);
+    for sql in [
+        "SELECT id FROM t WHERE id = 32 ORDER BY b / 2",
+        "SELECT id FROM t WHERE id = 33 ORDER BY b % 2",
+    ] {
+        assert_eq!(code(sql), "22003", "{sql}");
+    }
 }
 
 /// 式索引の有無で行順と `WHERE` の結果が変わらない。
@@ -364,6 +372,14 @@ fn invisible_rows_of_other_tenants_do_not_affect_keys() {
     }
     let after: Vec<Vec<u64>> = sqls.iter().map(|s| ids(&core, s)).collect();
     assert_eq!(before, after);
+    // 対照: 行を持つテナントでは同じ形がエラーになる。
+    for (tenant, sql, code) in [
+        ("t2", "SELECT id FROM t ORDER BY abs(100 % a)", "22012"),
+        ("t2", "SELECT id FROM t ORDER BY a * 100000000", "22003"),
+    ] {
+        let err = run(&core, tenant, sql).expect_err(sql);
+        assert_eq!(err.wire_code(), code, "{sql}");
+    }
 }
 
 /// 列権限は式キーが読む列にも効き、付与の無い列を並べ替え・重複排除の手掛かりにできない。
@@ -404,5 +420,41 @@ fn column_privilege_applies_to_key_columns() {
     ] {
         let err = exec(&mut r, sql).expect_err(sql);
         assert_eq!(err.wire_code(), "42501", "{sql}");
+    }
+}
+
+/// 列名 + 算術のキーは、どの入口でも関数始まりのキー（`abs(a) / 2`）と同じ応答になる。
+/// 受理しない入口の拒否は既存のまま。
+/// tracked: #3534
+#[test]
+fn every_entrance_treats_column_arithmetic_like_function_leading_keys() {
+    let (core, _g) = setup("sql4621-entrances");
+    ok(&core, "t1", "CREATE VIEW v AS SELECT id, a FROM t");
+    ok(&core, "t1", "CREATE VIEW narrow AS SELECT id FROM t");
+    let outcome = |sql: &str| match run(&core, "t1", sql) {
+        Ok(_) => "ok".to_string(),
+        Err(e) => e.wire_code().to_string(),
+    };
+    for template in [
+        "CREATE VIEW {name} AS SELECT id FROM t ORDER BY {key}",
+        "DECLARE c CURSOR WITH HOLD FOR SELECT id FROM t ORDER BY {key}",
+        "EXPLAIN SELECT id FROM t ORDER BY {key}",
+        "CREATE TABLE {name} AS SELECT id FROM t ORDER BY {key}",
+        "INSERT INTO t (a) SELECT a FROM t ORDER BY {key} USING OPERATION_ID '{name}'",
+        "COPY (SELECT id FROM t ORDER BY {key}) TO STDOUT",
+        "WITH c AS (SELECT a FROM t ORDER BY {key}) SELECT a FROM c",
+        "SELECT a FROM (SELECT a FROM t ORDER BY {key}) d",
+        "(SELECT a FROM t ORDER BY {key}) UNION ALL SELECT a FROM t",
+        "SELECT a FROM t UNION ALL SELECT a FROM t ORDER BY {key}",
+        "SELECT a, row_number() OVER (ORDER BY id) FROM t ORDER BY {key}",
+        "SELECT string_agg('x', ',' ORDER BY {key}) FROM t",
+        "SELECT array_agg(a ORDER BY {key}) FROM t",
+        "SELECT id FROM v ORDER BY {key}",
+        "SELECT id FROM narrow ORDER BY {key}",
+    ] {
+        let of = |key: &str, name: &str| {
+            outcome(&template.replace("{key}", key).replace("{name}", name))
+        };
+        assert_eq!(of("a / 2", "e1"), of("abs(a) / 2", "e2"), "{template}");
     }
 }
