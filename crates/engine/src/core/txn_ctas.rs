@@ -12,7 +12,7 @@
 //! DDL 済みで閉じる形の `0A000`（writer を取る前・カタログを読む前）→ writer の取得（`55P03`・`40001`）→
 //! SCHEMA 配下なら write txn 上の作成先の再判定（生存 → USAGE → CREATE。#3861）→ 台帳の事前照合（`operation_id` 指定時。同じ文の再送は `23505`、別の文は `22023`。`42P07` より前）→ 名前の存在確認
 //! （write txn 上。既存なら `42P07`・no-op・台帳だけの記録）→ 内側の問い合わせの検証・台帳必須モードの `23502` →
-//! DDL 済みなら内側の形のゲート → DDL の印 → 本体。本体が失敗した Tx は `Failed` になる（前の savepoint への
+//! DDL 済みなら内側の形のゲート → 採番を持つ形の事前検査 → DDL の印 → 本体。本体が失敗した Tx は `Failed` になる（前の savepoint への
 //! `ROLLBACK TO` を除く）。
 //!
 //! 台帳（SQL-52・SQL-80）: 記録は本体が共有 write txn に積み、Tx の COMMIT だけが確定する（ROLLBACK・`ROLLBACK TO`・
