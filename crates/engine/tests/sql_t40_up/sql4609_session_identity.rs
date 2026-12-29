@@ -619,6 +619,169 @@ fn in_and_between_take_the_session_value() {
     assert_eq!(run(&core, &mut s, "SELECT k FROM d"), ids(&[2]));
 }
 
+/// `INSERT ... VALUES` の語 1 個の要素は、複数行・`RETURNING`・`ON CONFLICT`・ビュー・一時表・
+/// データ変更 CTE・明示 Tx のいずれでもセッションの値を書く。
+#[test]
+fn insert_values_write_the_session_value() {
+    let (core, _g, mut s) = world("sql4609-insert");
+    for sql in [
+        "CREATE VIEW v AS SELECT id, \"user\" FROM c",
+        "CREATE TEMP TABLE tt (id BIGINT PRIMARY KEY, t TEXT)",
+        "INSERT INTO c (id, \"user\") VALUES (10, user), (11, current_role) USING OPERATION_ID 'i1'",
+        "INSERT INTO c (id, \"user\") VALUES (10, 'x') ON CONFLICT (id) DO NOTHING \
+         USING OPERATION_ID 'i2'",
+        "INSERT INTO c (id, \"user\") VALUES (12, current_user) ON CONFLICT (id) DO UPDATE \
+         SET \"user\" = 'z' USING OPERATION_ID 'i3'",
+        "INSERT INTO v (id, \"user\") VALUES (13, session_user) USING OPERATION_ID 'i4'",
+        "INSERT INTO tt (id, t) VALUES (1, current_catalog)",
+        "WITH w AS (INSERT INTO c (id, \"user\") VALUES (14, user) RETURNING id) \
+         SELECT id FROM w USING OPERATION_ID 'i5'",
+        "EXPLAIN INSERT INTO c (id, \"user\") VALUES (15, user) USING OPERATION_ID 'i6'",
+    ] {
+        assert_eq!(code(&core, &mut s, sql), "ok", "{sql}");
+    }
+    assert_eq!(
+        run(
+            &core,
+            &mut s,
+            "SELECT \"user\" FROM c WHERE id >= 10 ORDER BY id"
+        ),
+        rows(&[&["login_u"][..]; 5])
+    );
+    assert_eq!(
+        run(&core, &mut s, "SELECT t FROM tt"),
+        rows(&[&["fandhe_db"]])
+    );
+    let got = run(
+        &core,
+        &mut s,
+        "INSERT INTO c (id, \"user\") VALUES (16, user) RETURNING \"user\" \
+         USING OPERATION_ID 'i7'",
+    );
+    assert!(got.contains("login_u"), "{got}");
+    let mut txn = core.new_session_transaction();
+    tx_ok(&core, &mut s, &mut txn, "BEGIN");
+    tx_ok(
+        &core,
+        &mut s,
+        &mut txn,
+        "INSERT INTO c (id, \"user\") VALUES (17, user) USING OPERATION_ID 'i8'",
+    );
+    tx_ok(&core, &mut s, &mut txn, "COMMIT");
+    assert_eq!(
+        run(&core, &mut s, "SELECT \"user\" FROM c WHERE id = 17"),
+        rows(&[&["login_u"]])
+    );
+}
+
+/// 拒否した `INSERT` は行も台帳も残さず、同じ `OPERATION_ID` を使える。
+// intentional: docs/design/role-privilege-model.md
+#[test]
+fn rejected_insert_values_leave_no_side_effects() {
+    let (core, _g, mut s) = world("sql4609-insert-reject");
+    for sql in [
+        "CREATE TABLE n (id BIGINT PRIMARY KEY, v VARCHAR(3), big BIGINT, \
+         t TEXT CHECK (t <> 'login_u'))",
+    ] {
+        assert_eq!(code(&core, &mut s, sql), "ok", "{sql}");
+    }
+    // tracked: #4609
+    for (sql, want) in [
+        (
+            "INSERT INTO n (id, big) VALUES (1, user) USING OPERATION_ID 'x'",
+            "42804",
+        ),
+        (
+            "INSERT INTO n (id, v) VALUES (1, user) USING OPERATION_ID 'x'",
+            "22001",
+        ),
+        (
+            "INSERT INTO n (id, t) VALUES (1, user) USING OPERATION_ID 'x'",
+            "23514",
+        ),
+        (
+            "INSERT INTO n (id, t) VALUES (user, 'a') USING OPERATION_ID 'x'",
+            "42804",
+        ),
+        (
+            "INSERT INTO n (id, t) VALUES (1, upper(user)) USING OPERATION_ID 'x'",
+            "42601",
+        ),
+        (
+            "INSERT INTO n (id, t) VALUES (1, user || 'y') USING OPERATION_ID 'x'",
+            "0A000",
+        ),
+    ] {
+        assert_eq!(code(&core, &mut s, sql), want, "{sql}");
+    }
+    let mut anonymous = session_for("alice");
+    let ok = "INSERT INTO n (id, t) VALUES (1, current_catalog) USING OPERATION_ID 'x'";
+    assert_eq!(
+        code(
+            &core,
+            &mut anonymous,
+            "INSERT INTO n (id, t) VALUES (1, user) USING OPERATION_ID 'x'"
+        ),
+        "0A000"
+    );
+    let mut ghost = session_for("alice");
+    ghost.bind_role_ids(99, 99);
+    assert_eq!(
+        code(
+            &core,
+            &mut ghost,
+            "INSERT INTO n (id, t) VALUES (1, current_user) USING OPERATION_ID 'x'"
+        ),
+        "42501"
+    );
+    assert_eq!(
+        run(&core, &mut s, "SELECT count(*) FROM n"),
+        "rows [[Integer(0)]]"
+    );
+    assert_eq!(code(&core, &mut s, ok), "ok");
+}
+
+/// 再送の判定は構文形で行う。`SET ROLE` の後の同じ文は `23505` で最初の値を保ち、文字列リテラル・
+/// 別の語の文は別の文（`22023`）。値は Bind ではなく Execute の時点のロールになる。
+#[test]
+fn insert_values_hash_the_word_not_the_resolved_name() {
+    let (core, _g, mut s) = role_world("sql4609-insert-replay");
+    let mut op = session_for("alice");
+    op.bind_role_ids(1, 1);
+    for sql in ["GRANT INSERT ON c TO member", "GRANT INSERT ON c TO r_two"] {
+        assert_eq!(code(&core, &mut op, sql), "ok", "{sql}");
+    }
+    let insert = |value: &str| {
+        format!("INSERT INTO c (id, \"user\") VALUES (70, {value}) USING OPERATION_ID 'h'")
+    };
+    let read = "SELECT \"user\" FROM c WHERE id = 70";
+    assert_eq!(code(&core, &mut s, &insert("current_user")), "ok");
+    assert_eq!(code(&core, &mut s, "SET ROLE r_two"), "ok");
+    assert_eq!(code(&core, &mut s, &insert("current_user")), "23505");
+    assert_eq!(code(&core, &mut s, &insert("'member'")), "22023");
+    assert_eq!(code(&core, &mut s, &insert("user")), "22023");
+    assert_eq!(run(&core, &mut s, read), rows(&[&["member"]]));
+
+    assert_eq!(code(&core, &mut s, "RESET ROLE"), "ok");
+    let prepared = core
+        .parse_sql_prepared(
+            "INSERT INTO c (id, \"user\") VALUES ($1, current_user) USING OPERATION_ID 'p'",
+        )
+        .expect("parse");
+    core.describe_prepared_in_session(&s, &prepared)
+        .expect("describe");
+    let parsed = core
+        .bind_prepared(&prepared, &[Some(b"71".to_vec())])
+        .expect("bind");
+    assert_eq!(code(&core, &mut s, "SET ROLE r_two"), "ok");
+    let got = core.execute_parsed_in_session(&ctx("alice"), &mut s, &parsed);
+    assert!(got.is_ok(), "{}", verdict(&got));
+    assert_eq!(
+        run(&core, &mut s, "SELECT \"user\" FROM c WHERE id = 71"),
+        rows(&[&["r_two"]])
+    );
+}
+
 /// JOIN の条件は、列 比較 語とその左右を逆にした形を受理する。列が NULL の行は一致しない。
 #[test]
 fn join_conditions_compare_with_the_session_value() {
@@ -680,7 +843,6 @@ fn join_conditions_compare_with_the_session_value() {
 fn definitions_and_constant_positions_reject_without_side_effects() {
     let (core, _g, mut s) = world("sql4609-reject");
     let templates = [
-        "INSERT INTO c (id, \"user\") VALUES (30, {w}) USING OPERATION_ID 'r1'",
         "CREATE VIEW v AS SELECT {w} FROM c",
         "CREATE VIEW v AS SELECT id FROM c WHERE {w} = 'a'",
         "CREATE VIEW v AS SELECT id FROM c WHERE 'a' IS DISTINCT FROM {w}",

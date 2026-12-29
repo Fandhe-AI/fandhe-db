@@ -6067,6 +6067,10 @@ pub enum InsertLiteral {
     /// 他の束縛経路（UPDATE・UPSERT の SET・ファイル形・内容照合ハッシュの材料化）へ到達した
     /// 場合は fail-closed で `0A000` に拒否する。
     Default,
+    /// `INSERT ... VALUES` の要素が裸の `current_user` 等の 1 語だった場合の構文形（SQL-39 の
+    /// ポインタ）。`Parser::expect_insert_value` だけが生成する。値は束縛段がセッションから解決し、
+    /// 内容照合ハッシュは構文形から計算する。ほかの束縛経路は `0A000` で拒否する。
+    SessionIdentity(crate::sql::udf_call::ValueFunctionKind),
 }
 
 /// [`InsertLiteral::SequenceCall`] の関数種別（許可リスト。TABLE-24・Issue #1690）。
@@ -16306,6 +16310,17 @@ impl<'a> Parser<'a> {
         {
             self.advance();
             return Ok(InsertLiteral::Default);
+        }
+        // 裸の語 1 個だけの要素。語を含む式は下の定数式の経路が拒否する。
+        if let Some(Token::SessionValue(word)) = self.peek() {
+            let kind = (*word).into();
+            if matches!(
+                self.tokens.get(self.pos.saturating_add(1)),
+                Some(Token::Punct(',' | ')'))
+            ) {
+                self.advance();
+                return Ok(InsertLiteral::SessionIdentity(kind));
+            }
         }
         if let Some(t) = self.try_parse_time_default()? {
             return Ok(InsertLiteral::CurrentTime(t));

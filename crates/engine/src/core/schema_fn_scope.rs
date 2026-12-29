@@ -9,7 +9,7 @@
 use super::EngineCore;
 use crate::policy::PolicyContext;
 use crate::sql::allowlist::{
-    BufferedOrigin, BufferedOuter, DeleteStatement, JoinCondition, JoinWhereExpr,
+    BufferedOrigin, BufferedOuter, DeleteStatement, InsertLiteral, JoinCondition, JoinWhereExpr,
     JoinWherePredicate, OnConflictAction, OnConflictClause, Projection, SelectItem, SetValue,
     SqlSurfaceError, Statement, UpsertValue, ValidatedInsert, ValidatedUpdateForm, WherePredicate,
 };
@@ -232,7 +232,15 @@ fn explain_dml_calls(explain: &ExplainDml) -> SessionCalls {
 }
 
 fn insert_calls(v: &ValidatedInsert) -> SessionCalls {
-    returning_calls(v.returning.as_ref()) | on_conflict_calls(v.on_conflict.as_ref())
+    let values = SessionCalls {
+        schema: false,
+        identity: v
+            .rows
+            .iter()
+            .flatten()
+            .any(|l| matches!(l, InsertLiteral::SessionIdentity(_))),
+    };
+    values | returning_calls(v.returning.as_ref()) | on_conflict_calls(v.on_conflict.as_ref())
 }
 
 fn update_calls(form: &ValidatedUpdateForm) -> SessionCalls {
