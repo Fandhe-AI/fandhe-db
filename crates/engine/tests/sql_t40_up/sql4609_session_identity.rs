@@ -680,12 +680,9 @@ fn insert_values_write_the_session_value() {
 #[test]
 fn rejected_insert_values_leave_no_side_effects() {
     let (core, _g, mut s) = world("sql4609-insert-reject");
-    for sql in [
-        "CREATE TABLE n (id BIGINT PRIMARY KEY, v VARCHAR(3), big BIGINT, \
-         t TEXT CHECK (t <> 'login_u'))",
-    ] {
-        assert_eq!(code(&core, &mut s, sql), "ok", "{sql}");
-    }
+    let table = "CREATE TABLE n (id BIGINT PRIMARY KEY, v VARCHAR(3), big BIGINT, \
+                 t TEXT CHECK (t <> 'login_u'))";
+    assert_eq!(code(&core, &mut s, table), "ok");
     // tracked: #4609
     for (sql, want) in [
         (

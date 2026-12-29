@@ -71,7 +71,6 @@ fn observe(label: &str, others: bool) -> Vec<String> {
             assert_eq!(run(&core, t, &mut op, &format!("CREATE ROLE {name}")), "ok");
         }
     }
-    let mut op = operator("alice");
     for sql in [
         "CREATE TABLE docs (id BIGINT PRIMARY KEY, owner TEXT)",
         "INSERT INTO docs (id, owner) VALUES (1, 'member'), (2, 'login_name') \
