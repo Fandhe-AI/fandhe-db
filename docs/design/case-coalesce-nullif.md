@@ -181,15 +181,15 @@ PG17 との照合は `scripts/pg17_compare/case_default_name/`（差なし。下
 
 ### PostgreSQL 17 との照合
 
-入力は `scripts/pg17_compare/quoted_keyword_columns/`。受理する形の値に違いは無い。同じ台本の 3 語を普通の名前に置き換えた結果とも比べ、引用付きの語だけに起きる拒否は下の「残る拒否」に限られることを確かめた。
+入力は `scripts/pg17_compare/quoted_keyword_columns/`。両方が受理する形の値に違いは無い（一部の表の行の違いは、手前の書き込みを本 DB だけが拒否したことによる。列名の違いは上の「`ELSE` に置く形」だけ）。同じ台本の 3 語を普通の名前に置き換えた結果とも比べ、引用付きの語だけに起きる拒否は下の「残る拒否」に限られることを確かめた。
 
 | 位置 | 結果 |
 | -- | -- |
 | 選択リスト（列・`coalesce`・`nullif`・`greatest`・`concat`・検索形と単純形の `CASE`・`CAST`・`::`・`\|\|`・集計・ウィンドウ・配列・スカラーサブクエリ） | 受理する形は一致 |
 | `WHERE`・`HAVING`・`GROUP BY`・`ORDER BY`・`DISTINCT ON`・JOIN の `ON`／`WHERE` | 受理する形は一致 |
 | CTE・派生表・LATERAL・集合演算の枝・サブクエリ・ビュー・CTAS・`INSERT ... SELECT`・`UPDATE`・`DELETE`・`MERGE`・`ON CONFLICT`・`RETURNING`・カーソル・`PREPARE`・SQL／PL/pgSQL 関数・`CHECK`・生成列・索引・行ポリシー | 受理する形は一致（`COPY (SELECT ...)` は結合試験で固定） |
-| `INSERT ... VALUES`・`DEFAULT`・`FROM` の無い `SELECT` | 列は見えないので拒否（`42703`） |
-| `currval`・`nextval`・`setval`・アドバイザリロック・`generate_series` の引数 | 拒否。以前は `NULL` や真偽の定数として実行していた形がある |
+| `INSERT ... VALUES`・`DEFAULT`・`FROM` の無い `SELECT` | 列は見えないので拒否（`42703`。`DEFAULT` は PostgreSQL が `0A000`、`SELECT 1 WHERE "null" IS NULL` は本 DB が `42601`） |
+| `currval`・`nextval`・`setval`・アドバイザリロック・`generate_series` の引数 | 拒否。以前は `NULL` や真偽の定数として実行していた形がある。`FROM` の無い形は PostgreSQL も `42703` で拒否するが、本 DB は `nextval` が `42601`、アドバイザリロックが `0A000`、`generate_series` の表関数が `22000` |
 | 行値の比較の要素 | `"true"`／`"false"` は列。値の式に使えない `BOOLEAN` 列は `22000` |
 
 ### 残る拒否
@@ -198,6 +198,8 @@ PG17 との照合は `scripts/pg17_compare/case_default_name/`（差なし。下
 
 - 採番関数と引用付きの 3 語を同じ項目に書く形（`nextval('s') + length("true")`）: `0A000`
 - `"null" ~ "null"`（パターンが列）: `42601`
+- `setval`・`nextval` の引数に表の列を渡す形（`setval('s', 5, "true") FROM t`）: `0A000`（普通の名前の列でも同じ）
+- 行値の比較に `BOOLEAN` 列を値として置く形（`(b, n) = ("true", 1)`）: `22000`（普通の名前の列でも同じ）
 - 述語の外の修飾付きの列（`t."null"`・`t."true"`）: `42601`
 - 名前の位置の `"null"`・`"array"`（本変更の前から）: CTAS の列名リスト・`ALTER TABLE ... OWNER TO`・別名付きの DML などは `42601`、SCHEMA の中の名前は `42601` または `0A000`
 

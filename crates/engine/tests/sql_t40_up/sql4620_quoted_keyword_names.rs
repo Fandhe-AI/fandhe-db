@@ -667,8 +667,9 @@ fn shown(r: Result<SqlOutcome, SqlSurfaceError>) -> String {
     }
 }
 
-/// 台本の 1 件を最初から流す。`@reopen` で DB を開き直し、`@a`・`@b` はロール 1・2 のセッションで流す。
-fn run_case(name: &str, lines: &[&str], word: &str, extended: bool) {
+/// 台本の 1 件を最初から流し、期待値と違う文を返す。`@reopen` で DB を開き直し、`@a`・`@b` はロール 1・2 のセッションで流す。
+fn run_case(name: &str, lines: &[&str], word: &str, extended: bool) -> Vec<String> {
+    let mut failures = Vec::new();
     let path = unique_db_path("sql4620-names");
     let _guard = CleanupGuard(path.clone());
     for part in lines.split(|l| *l == "@reopen") {
@@ -701,21 +702,28 @@ fn run_case(name: &str, lines: &[&str], word: &str, extended: bool) {
             } else {
                 shown(core.execute_sql_in_txn(&ctx("alice"), s, txn, &sql))
             };
-            assert_eq!(got, want, "[{name}] extended={extended}: {sql}");
+            if got != want {
+                failures.push(format!(
+                    "[{name}] extended={extended}: {sql}: got {got}, want {want}"
+                ));
+            }
         }
     }
+    failures
 }
 
 fn run_script(script: &str, words: &[&str]) {
+    let mut failures = Vec::new();
     for case in script.split("\n-- ").filter(|c| !c.trim().is_empty()) {
         let (name, body) = case.split_once('\n').expect("case name");
         let lines: Vec<&str> = body.lines().filter(|l| !l.is_empty()).collect();
         for word in std::iter::once(&"zz").chain(words) {
             for extended in [false, true] {
-                run_case(name, &lines, word, extended);
+                failures.extend(run_case(name, &lines, word, extended));
             }
         }
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]
@@ -799,5 +807,55 @@ fn remaining_quoted_keyword_forms_are_rejected() {
         ("UPDATE \"null\" \"null\" SET v = 1", "42601"),
     ] {
         assert_eq!(run(sql), code, "{sql}");
+    }
+}
+
+/// 引用付きの語を、採番・アドバイザリロック・`generate_series`・行値の比較の定数として実行しない。以前は `NULL` や
+/// 真偽の定数として実行し、`setval` は値を動かしていた。行のある表の列を渡す形は PostgreSQL 17 が受理することがある。
+// tracked: #4620
+#[test]
+fn quoted_keywords_are_never_executed_as_constant_arguments() {
+    for word in ["true", "false", "null"] {
+        for extended in [false, true] {
+            let path = unique_db_path("sql4620-constants");
+            let _guard = CleanupGuard(path.clone());
+            let core = open(&path);
+            let mut s = session(0);
+            let mut txn = core.new_session_transaction();
+            let mut run = |sql: &str| {
+                let sql = sql.replace("{w}", &format!("\"{word}\""));
+                if extended {
+                    shown(ext(&core, "alice", &mut s, &mut txn, &sql))
+                } else {
+                    shown(core.execute_sql_in_txn(&ctx("alice"), &mut s, &mut txn, &sql))
+                }
+            };
+            for sql in [
+                "CREATE TABLE t (n int PRIMARY KEY, {w} boolean, b boolean)",
+                "INSERT INTO t VALUES (1, false, true)",
+                "CREATE SEQUENCE s",
+            ] {
+                assert_eq!(run(sql), "ok", "{sql}");
+            }
+            for (sql, code) in [
+                ("SELECT nextval({w})", "42601"),
+                ("SELECT nextval({w}) FROM t", "0A000"),
+                ("SELECT setval('s', {w})", "0A000"),
+                ("SELECT setval('s', 4, {w})", "0A000"),
+                ("SELECT setval('s', {w}) FROM t", "0A000"),
+                ("SELECT setval('s', 4, {w}) FROM t", "0A000"),
+                ("SELECT pg_try_advisory_lock({w})", "0A000"),
+                ("SELECT pg_try_advisory_lock(1, {w})", "0A000"),
+                ("SELECT pg_advisory_unlock({w})", "0A000"),
+                ("SELECT * FROM generate_series(1, {w}) g", "22000"),
+                ("SELECT * FROM generate_series({w}, 3) g", "22000"),
+                ("SELECT n FROM t WHERE (b, n) = ({w}, 1)", "22000"),
+                ("SELECT n FROM t WHERE (b, n) IN (({w}, 1))", "22000"),
+            ] {
+                assert_eq!(run(sql), code, "{word} extended={extended}: {sql}");
+            }
+            // 拒否した文は、シーケンスの値も動かさない。
+            assert_eq!(run("SELECT nextval('s')"), "rows 1", "{word}");
+        }
     }
 }
