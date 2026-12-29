@@ -1,0 +1,41 @@
+# Issue #4532: JOIN の選択リストの <列> = <定数>（pgjdbc の TypeInfoCache の形）。
+Q CREATE TABLE pns4532 (id integer primary key, oid bigint, nspname text)
+Q INSERT INTO pns4532 (id, oid, nspname) VALUES (1, 11, 'public'), (2, 12, 's0')
+Q CREATE TABLE pty4532 (id integer primary key, oid bigint, typname text, typtype text, typinput text, typnamespace bigint)
+Q INSERT INTO pty4532 (id, oid, typname, typtype, typinput, typnamespace) VALUES (1, 100, 'a', 'b', 'array_in', 11), (2, 101, 'a', 'b', NULL, 12), (3, 102, 'c', 'b', 'x', 99)
+Q SELECT typinput='array_in'::text as is_array, typtype, typname, pty4532.oid FROM pty4532 LEFT JOIN (select ns.oid as nspoid, ns.nspname, r.r from pns4532 as ns join ( select s.r, (ARRAY['public','s0'])[s.r] as nspname from generate_series(1, array_upper(ARRAY['public','s0'], 1)) as s(r) ) as r using ( nspname ) ) as sp ON sp.nspoid = typnamespace ORDER BY sp.r, pty4532.oid DESC
+Q SELECT typinput='array_in'::text as is_array, typtype, typname, pty4532.oid FROM pty4532 LEFT JOIN (select ns.oid as nspoid, ns.nspname, r.r from pns4532 as ns join ( select s.r, (ARRAY['public','s0'])[s.r] as nspname from generate_series(1, array_upper(ARRAY['public','s0'], 1)) as s(r) ) as r using ( nspname ) ) as sp ON sp.nspoid = typnamespace WHERE typname = 'a' ORDER BY sp.r, pty4532.oid DESC
+Q SELECT pty4532.oid, typname FROM pty4532 LEFT JOIN (select ns.oid as nspoid, ns.nspname, r.r from pns4532 as ns join ( select s.r, (ARRAY['public','s0'])[s.r] as nspname from generate_series(1, array_upper(ARRAY['public','s0'], 1)) as s(r) ) as r using ( nspname ) ) as sp ON sp.nspoid = typnamespace WHERE typname = 'a' ORDER BY sp.r, pty4532.oid DESC LIMIT 1
+P j1 SELECT typinput='array_in'::text as is_array, typtype, typname, pty4532.oid FROM pty4532 LEFT JOIN (select ns.oid as nspoid, ns.nspname, r.r from pns4532 as ns join ( select s.r, (ARRAY['public','s0'])[s.r] as nspname from generate_series(1, array_upper(ARRAY['public','s0'], 1)) as s(r) ) as r using ( nspname ) ) as sp ON sp.nspoid = typnamespace WHERE typname = $1 ORDER BY sp.r, pty4532.oid DESC
+D S j1
+B pj1 j1 a
+E pj1
+S
+P j2 SELECT typinput='array_in'::text as is_array, typtype, typname, pty4532.oid FROM pty4532 LEFT JOIN (select ns.oid as nspoid, ns.nspname, r.r from pns4532 as ns join ( select s.r, (ARRAY['public','s0'])[s.r] as nspname from generate_series(1, array_upper(ARRAY['public','s0'], 1)) as s(r) ) as r using ( nspname ) ) as sp ON sp.nspoid = typnamespace WHERE pty4532.oid = $1 ORDER BY sp.r, pty4532.oid DESC
+D S j2
+B pj2 j2 100
+E pj2
+S
+Q CREATE TABLE v4532e (id integer primary key, sm smallint, n integer, big bigint, c char(3), vc varchar(10), s text, f boolean)
+Q INSERT INTO v4532e (id, sm, n, big, c, vc, s, f) VALUES (1, 1, -5, 7, 'a', 'a', 'a', true), (2, 2, 7, 8, 'ab', 'b', NULL, false)
+Q SELECT a.s = 'a' FROM v4532e AS a JOIN v4532e AS b ON a.id = b.id ORDER BY a.id
+Q SELECT a.s = 'a'::varchar FROM v4532e AS a JOIN v4532e AS b ON a.id = b.id ORDER BY a.id
+Q SELECT a.vc = 'ax'::varchar(1) FROM v4532e AS a JOIN v4532e AS b ON a.id = b.id ORDER BY a.id
+Q SELECT a.c = 'a' FROM v4532e AS a JOIN v4532e AS b ON a.id = b.id ORDER BY a.id
+Q SELECT a.c = 'a  ' FROM v4532e AS a JOIN v4532e AS b ON a.id = b.id ORDER BY a.id
+Q SELECT a.c = 'a'::text FROM v4532e AS a JOIN v4532e AS b ON a.id = b.id ORDER BY a.id
+Q SELECT a.c = 'a '::text FROM v4532e AS a JOIN v4532e AS b ON a.id = b.id ORDER BY a.id
+Q SELECT a.sm = 1 FROM v4532e AS a JOIN v4532e AS b ON a.id = b.id ORDER BY a.id
+Q SELECT a.sm = 100000 FROM v4532e AS a JOIN v4532e AS b ON a.id = b.id ORDER BY a.id
+Q SELECT a.n = -5 FROM v4532e AS a JOIN v4532e AS b ON a.id = b.id ORDER BY a.id
+Q SELECT a.n = '-5' FROM v4532e AS a JOIN v4532e AS b ON a.id = b.id ORDER BY a.id
+Q SELECT a.n = 7::smallint FROM v4532e AS a JOIN v4532e AS b ON a.id = b.id ORDER BY a.id
+Q SELECT a.big = 7::bigint FROM v4532e AS a JOIN v4532e AS b ON a.id = b.id ORDER BY a.id
+Q SELECT a.id = 2 FROM v4532e AS a JOIN v4532e AS b ON a.id = b.id ORDER BY a.id
+Q SELECT a.s = 'a' AS e FROM v4532e AS a JOIN v4532e AS b ON a.id = b.id ORDER BY a.id
+Q SELECT a.s = 1 FROM v4532e AS a JOIN v4532e AS b ON a.id = b.id ORDER BY a.id
+Q SELECT a.n = '1'::text FROM v4532e AS a JOIN v4532e AS b ON a.id = b.id ORDER BY a.id
+Q SELECT a.n = 'abc' FROM v4532e AS a JOIN v4532e AS b ON a.id = b.id ORDER BY a.id
+Q SELECT a.sm = '100000' FROM v4532e AS a JOIN v4532e AS b ON a.id = b.id ORDER BY a.id
+Q SELECT a.s, a.s = 'a', a.id FROM v4532e AS a JOIN v4532e AS b ON a.id = b.id ORDER BY 3 DESC LIMIT 1 OFFSET 1
+Q SELECT b.nspname = 'public', a.oid FROM pty4532 AS a LEFT JOIN pns4532 AS b ON a.typnamespace = b.oid ORDER BY a.oid

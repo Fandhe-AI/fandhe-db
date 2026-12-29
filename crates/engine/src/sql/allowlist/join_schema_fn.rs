@@ -64,8 +64,9 @@ fn continues_as_expr(next: Option<&Token>) -> bool {
 }
 
 /// `tail`（`FROM` 以降）の `GROUP BY`・`ORDER BY` の序数を、項目を抜いた後の位置へ詰めて書き換える。
-/// 抜く項目を指すキー（序数・出力名）や範囲外の序数があれば `None`。
-fn rewrite_keys(tail: &[Token], items: &[Item<'_>]) -> Option<Vec<Token>> {
+/// `moved` は選択リストの項目順で、外側へ移した項目が公開名、本文に残す項目が `None`。
+/// 移した項目を指すキー（序数・出力名）や範囲外の序数があれば `None`。
+pub(super) fn rewrite_keys(tail: &[Token], moved: &[Option<&str>]) -> Option<Vec<Token>> {
     let mut out = tail.to_vec();
     let mut depth = 0usize;
     let mut in_keys = false;
@@ -88,23 +89,16 @@ fn rewrite_keys(tail: &[Token], items: &[Item<'_>]) -> Option<Vec<Token>> {
             // 後ろに演算子が続く数値は序数ではないため、書き換えずに本文の解析へ渡す。
             Token::Number(n) if starts_key && !continues_as_expr(tail.get(i.saturating_add(1))) => {
                 let index = n.parse::<usize>().ok()?.checked_sub(1)?;
-                if !matches!(items.get(index), Some(Item::Body(_))) {
+                if !matches!(moved.get(index), Some(None)) {
                     return None;
                 }
-                let kept = items
-                    .get(..=index)?
-                    .iter()
-                    .filter(|i| matches!(i, Item::Body(_)))
-                    .count();
+                let kept = moved.get(..=index)?.iter().filter(|m| m.is_none()).count();
                 *out.get_mut(i)? = Token::Number(kept.to_string());
             }
-            Token::Ident(n) if starts_key => {
-                let constant = items.iter().any(
-                    |i| matches!(i, Item::SchemaFn { name, .. } if name.eq_ignore_ascii_case(n)),
-                );
-                if constant {
-                    return None;
-                }
+            Token::Ident(n)
+                if starts_key && moved.iter().flatten().any(|m| m.eq_ignore_ascii_case(n)) =>
+            {
+                return None;
             }
             _ => {}
         }
@@ -113,9 +107,9 @@ fn rewrite_keys(tail: &[Token], items: &[Item<'_>]) -> Option<Vec<Token>> {
 }
 
 /// `tail` の深さ 0 に句としての `GROUP BY`・`HAVING` があるか。`group`・`having` は列名にも使うため、
-/// 後ろの並び（`BY`、JOIN の文法の `HAVING <項目名> <比較>`）で判定する。見落としても本文の `*` との
-/// 併用として `42601` になり、受理はしない。
-fn has_grouping_clause(tail: &[Token]) -> bool {
+/// 後ろの並び（`BY`、JOIN の文法の `HAVING <項目名> <比較>`）で判定する。ここで拾わない形の `HAVING` は
+/// 呼び出し元が組む本文に残り、本文は列参照か `*` だけで集計を持たないため、本文の解析が `42601` にする。
+pub(super) fn has_grouping_clause(tail: &[Token]) -> bool {
     let mut depth = 0usize;
     for (i, token) in tail.iter().enumerate() {
         let next = tail.get(i.saturating_add(1));
@@ -183,7 +177,14 @@ pub(super) fn try_build(
         Some(Token::Ident(name)) => name.clone(),
         _ => return Ok(None),
     };
-    let Some(tail) = rewrite_keys(tail, &items) else {
+    let moved: Vec<Option<&str>> = items
+        .iter()
+        .map(|i| match i {
+            Item::Body(_) => None,
+            Item::SchemaFn { name, .. } => Some(*name),
+        })
+        .collect();
+    let Some(tail) = rewrite_keys(tail, &moved) else {
         return Ok(None);
     };
     let mut body_columns: Vec<&[Token]> = Vec::new();

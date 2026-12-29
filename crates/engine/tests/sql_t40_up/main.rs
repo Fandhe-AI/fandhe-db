@@ -404,6 +404,7 @@ mod sql4530_schema_fn_dml;
 mod sql4530_schema_fn_from;
 mod sql4531_advisory_lock;
 mod sql4532_array_upper_series;
+mod sql4532_join_select_expr;
 mod sql4553_regnamespace_txn;
 mod sql4588_returning_source_vector_bit;
 mod sql4597_quoted_setting_args;
