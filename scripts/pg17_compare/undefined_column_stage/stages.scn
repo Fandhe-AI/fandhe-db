@@ -1,0 +1,94 @@
+# Issue #4583（WIRE-11 のポインタ）: 存在しない列の 42703 がどの段で返るか。段ごとに H を挟み、1 形 1 サイクル。
+# 列指定のない INSERT・UPDATE の SET 列・SELECT の列と条件は ../with_hold/failed_txn_live_portal.scn が扱う。
+Q CREATE TABLE dsw (k int PRIMARY KEY, v int)
+Q INSERT INTO dsw VALUES (1, 1)
+# --- INSERT INTO dsw (k, nope) VALUES ($1, 1)
+P x0 INSERT INTO dsw (k, nope) VALUES ($1, 1)
+H
+B q0 x0 7
+H
+D P q0
+H
+E q0
+H
+S
+# --- UPDATE dsw SET v = 1 WHERE nope = 1
+P x1 UPDATE dsw SET v = 1 WHERE nope = 1
+H
+B q1 x1
+H
+D P q1
+H
+E q1
+H
+S
+# --- UPDATE dsw SET v = 1 WHERE nope = $1
+P x2 UPDATE dsw SET v = 1 WHERE nope = $1
+H
+B q2 x2 1
+H
+D P q2
+H
+E q2
+H
+S
+# --- DELETE FROM dsw WHERE nope = 1
+P x3 DELETE FROM dsw WHERE nope = 1
+H
+B q3 x3
+H
+D P q3
+H
+E q3
+H
+S
+# --- DELETE FROM dsw WHERE nope = $1
+P x4 DELETE FROM dsw WHERE nope = $1
+H
+B q4 x4 1
+H
+D P q4
+H
+E q4
+H
+S
+# --- INSERT INTO dsw VALUES (8, 8) RETURNING nope
+P x5 INSERT INTO dsw VALUES (8, 8) RETURNING nope
+H
+B q5 x5
+H
+D P q5
+H
+E q5
+H
+S
+# --- UPDATE dsw SET v = 1 WHERE k = 1 RETURNING nope
+P x6 UPDATE dsw SET v = 1 WHERE k = 1 RETURNING nope
+H
+B q6 x6
+H
+D P q6
+H
+E q6
+H
+S
+# --- DELETE FROM dsw WHERE k = 1 RETURNING nope
+P x7 DELETE FROM dsw WHERE k = 1 RETURNING nope
+H
+B q7 x7
+H
+D P q7
+H
+E q7
+H
+S
+# --- SELECT k FROM dsw WHERE nope > $1
+P x8 SELECT k FROM dsw WHERE nope > $1
+H
+B q8 x8 1
+H
+D P q8
+H
+E q8
+H
+S

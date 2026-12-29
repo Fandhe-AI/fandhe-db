@@ -1,0 +1,26 @@
+# Issue #4583（WIRE-11・SQL-31 のポインタ）: 失敗済みの Tx の空文の Parse・Bind。空文はコメントだけの文で表す。
+Q CREATE TABLE dsw (k int PRIMARY KEY)
+# --- 失敗した後の Parse → Bind
+Q BEGIN
+Q SELECT nope FROM dsw
+P e1 /* empty */
+H
+B p1 e1
+H
+S
+Q ROLLBACK
+# --- 失敗する前に Parse した空文の Bind
+P e2 /* empty */
+S
+Q BEGIN
+Q SELECT nope FROM dsw
+B p2 e2
+S
+Q ROLLBACK
+# --- 回復後の Bind・Execute
+Q BEGIN
+Q SELECT nope FROM dsw
+Q ROLLBACK
+B "" e2
+E ""
+S

@@ -1161,17 +1161,17 @@ production コード（`crates/wire-server/src/`）は無変更・テスト専�
 | 入口 | `Active` 中のエラー → `Failed` | `Failed` 中の拒否 |
 | ---- | ---- | ---- |
 | 簡易クエリ: 複数文の分割・位置検証（`simple_query::respond_splitter_error`） | `txn.fail()` | `25P02` |
-| 簡易クエリ: 各文（`EngineCore::execute_sql_in_txn`） | 字句・構文・許可リスト検証のエラーは `fail()`、上限超過・`operation_id` 再利用・実行エラーは `execute_parsed_in_txn` が `fail()` | parse より前に先頭トークンで判定し、`ROLLBACK` 以外は `25P02` |
+| 簡易クエリ: 各文（`EngineCore::execute_sql_in_txn`） | 字句・構文・許可リスト検証のエラーは `fail()`、上限超過・`operation_id` 再利用・実行エラーは `execute_parsed_in_txn` が `fail()` | parse より前に先頭トークンで判定し、`ROLLBACK`・`ROLLBACK TO` 以外は `25P02` |
 | 最初の書き込み文での `40001`（writer 取得時の判定。#2396・1a） | `execute_parsed_in_txn` が `fail()`（write txn は書き込み前に abort） | `25P02` |
 | 簡易クエリ: `BEGIN` | 入れ子は `25001` で `fail()` | `25P02` |
 | 簡易クエリ: `COMMIT` | 期限切れは abort して `Failed`・`54000`。commit 失敗はロールバック扱いで `Idle` | `25P02` |
 | 簡易クエリ: `COPY`（`handshake::post_auth_loop`） | 実行エラー・CopyFail は `copy::run` が `fail()`（Issue #1179。正常終了は `'T'` のまま） | `25P02`（`crate::copy::run` へ委譲しない） |
 | 簡易クエリ: 空文字列 | 対象外（エラーにならない） | EmptyQueryResponse（副作用なし） |
 | 簡易クエリ: 応答のエンコード失敗（`RowDescription`・`DataRow`・`CommandComplete`） | 文の実行後でも `txn.fail()` | — |
-| 拡張: Parse | エラー応答は `respond_error_and_await_sync` を通り、`post_auth_loop` が `ignore_till_sync` を見て `fail()` | `ROLLBACK`・空文字列以外は、本体の構造検証（`08P01`）の後、パラメータ型 OID 指定の検査（`0A000`）・parse より前に `25P02` |
-| 拡張: Bind | 同上 | `ROLLBACK`・空文字列以外のステートメントは、本体の構造検証の後、format code の検証・ステートメントの存在確認より前に `25P02`（未登録・`Failed` 前に Parse 済みのものを含む） |
-| 拡張: Describe | 同上 | 受理（副作用なし。実行は Execute で拒否される）。例外: 結果列を持つ portal の Describe(Portal)（#4574）、`FETCH` の Describe(Statement)（オーナーの決定、2026-12-22）、見つからない portal の Describe(Portal)（#4571。Sync を越えて破棄された portal を含む）は `25P02`。結果列の無い portal は `NoData`（[sql-cursor-with-hold.md](sql-cursor-with-hold.md) の D2 の優先順位） |
-| 拡張: Execute | 実行エラーは `execute_parsed_in_txn` が `fail()`。後処理のエラー応答は `ignore_till_sync` 経由で `fail()` | 未実行の `ROLLBACK`・空文字列以外の portal は、本体の構造検証の後、portal の存在確認・実行状態より前に `25P02`（期限切れの未報告分は `54000`）で拒否し、portal を終端状態 `Failed` にする（実行を開始済みの `Suspended`・`Done` も残り行の送出・タグの再送をしない） |
+| 拡張: Parse | エラー応答は `respond_error_and_await_sync` を通り、`post_auth_loop` が `ignore_till_sync` を見て `fail()` | `ROLLBACK`・`ROLLBACK TO`・空文字列以外は、本体の構造検証（`08P01`）の後、パラメータ型 OID 指定の検査（`0A000`）・parse より前に `25P02` |
+| 拡張: Bind | 同上 | `ROLLBACK`・`ROLLBACK TO` 以外のステートメント（空文を含む。#4583）は、本体の構造検証の後、format code の検証・ステートメントの存在確認より前に `25P02`（未登録・`Failed` 前に Parse 済みのものを含む） |
+| 拡張: Describe | 同上 | 結果列を持たない statement・portal は受理（副作用なし。statement は照会もしない。例外: Parse の時点で Describe できなかった主体には、結果列を持たない statement でも `25P02` のことがある。[sql-cursor-with-hold.md](sql-cursor-with-hold.md)「実装記録（#4583）」）。結果列を持つ portal の Describe(Portal)（#4574）、結果列を持つ文の Describe(Statement)（#4583。`FETCH` はオーナーの決定、2026-12-22）、見つからない portal の Describe(Portal)（#4571。Sync を越えて破棄された portal を含む）は `25P02`（[sql-cursor-with-hold.md](sql-cursor-with-hold.md) の D2 の優先順位） |
+| 拡張: Execute | 実行エラーは `execute_parsed_in_txn` が `fail()`。後処理のエラー応答は `ignore_till_sync` 経由で `fail()` | 未実行の `ROLLBACK`・`ROLLBACK TO`・空文字列以外の portal は、本体の構造検証の後、portal の存在確認・実行状態より前に `25P02`（期限切れの未報告分は `54000`）で拒否し、portal を終端状態 `Failed` にする（実行を開始済みの `Suspended`・`Done` も残り行の送出・タグの再送をしない） |
 | 拡張: Close・Sync・Flush | 対象外（エラー応答は `ignore_till_sync` 経由で `fail()`） | 受理（副作用なし） |
 | フレーミング・プロトコル違反 | 接続を切断し、`SessionTransaction` の drop で abort | 同左 |
 | 全メッセージ共通（受信直後） | 期限切れなら `release_if_expired` で `Failed` にしてライタを解放 | — |
@@ -6402,7 +6402,7 @@ Tx は `Failed`。拡張クエリの Parse の段で拒否される形は `InTra
 - **テナント境界**: 定義はカタログ共有で、現在値・`currval`・`lastval` はテナントごと。不在の応答は名前以外が一致する。
 - **PG17 の再照合**: `scripts/pg17_compare.sh` で `serial_identity.scn`・`isolated_forms.scn` を流し、`nextval` の値（`5`・`100`・`501`、`ROLLBACK` 後の `42P01`・`ALTER SEQUENCE RESTART` の取り消し）の記録が PG17 と一致した。両シナリオの他の差は別 Issue の既知の差（`ADD COLUMN serial` など）で本 Issue の範囲外。engine のテストは同じ絶対値で固定した。
 - テスト: engine の `sql3798_select_nextval`・allowlist の単体テスト、wire-server の `wire_sequence_setval::select_nextval_simple_and_extended`。
-- **対象外**: `SELECT` の中の `nextval`・`currval` の式位置・`$n`・`currval` の単独形・修飾名は #4211 で受理した（記録は `sequence-namespace-and-ledger.md`「Issue #4211」）。`FROM` つきで行に依存しない形は #4280 で受理した（行に依存する式などは #4587 で受理し、残る形の受け皿は #4587）。PL/pgSQL 本体の `nextval` は #3763 で受理し、VOLATILE 関数の式位置は #4211 で受理した。
+- **対象外**: `SELECT` の中の `nextval`・`currval` の式位置・`$n`・`currval` の単独形・修飾名は #4211 で受理した（記録は `sequence-namespace-and-ledger.md`「Issue #4211」）。`FROM` つきで行に依存しない形は #4280 で受理した（行に依存する式などは #4587 で受理し、残る形の受け皿は #3534 の F31）。PL/pgSQL 本体の `nextval` は #3763 で受理し、VOLATILE 関数の式位置は #4211 で受理した。
 
 ## #4208 の実装記録（`DROP COLUMN` の後に同名の列を `ADD COLUMN` したときの旧列の列 ACL。SQL-80・SQL-40 のポインタ。親 #3533）
 

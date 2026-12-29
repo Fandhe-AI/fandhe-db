@@ -185,7 +185,7 @@ fn stored_expressions_keep_the_unquoted_spelling_and_read_the_column() {
 }
 
 /// `EXECUTE` の文字列は実行のたびに読むので、保存済みの関数でも値の位置の裸の語は拒否する。
-// tracked: #4609
+// tracked: #3534
 #[test]
 fn stored_dynamic_sql_rejects_the_bare_word() {
     for word in SessionWord::ALL {

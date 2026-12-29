@@ -387,7 +387,7 @@ fn never_exposes_internal_keys_after_schema_churn() {
     assert_eq!(v[0], "keep");
 }
 
-// tracked: #4530
+// tracked: #3534
 // intentional: docs/design/schema-tenant-namespace.md
 #[test]
 fn other_contexts_fail_closed() {

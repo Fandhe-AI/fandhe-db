@@ -69,7 +69,7 @@ fn texts(v: &[&str]) -> String {
 }
 
 // `text` の列への配列の代入は未対応（`ARRAY[..]` の代入と同じ拒否）。
-// tracked: #4530
+// tracked: #3534
 #[test]
 fn update_and_delete_accept_schema_functions() {
     let (core, _g) = world("sql4530-dml-ud", false);
@@ -408,7 +408,7 @@ fn writes_are_not_repeated() {
 
 /// 外側の文が 2 関数を使っても、トリガ本体の DML へは値を渡さない。本体の 2 関数は、外側の文の書き方に
 /// 依らず同じ拒否になる。
-// tracked: #4530
+// tracked: #3534
 #[test]
 fn trigger_bodies_do_not_see_the_outer_value() {
     for (i, (body, code)) in [
@@ -563,7 +563,7 @@ fn view_subquery_merge_source_and_cte_main() {
 }
 
 /// 読み取りの側で開かない形は、書き込み側が 2 関数を使うかに依らず閉じる。
-// tracked: #4530
+// tracked: #3534
 #[test]
 fn closed_read_shapes_stay_closed_inside_writes() {
     let (core, _g) = world("sql4530-dml-closed-read", false);
@@ -597,7 +597,7 @@ fn closed_read_shapes_stay_closed_inside_writes() {
 }
 
 /// 残る拒否は固定の文言で閉じ、何も書かない。
-// tracked: #4530
+// tracked: #3534
 #[test]
 fn remaining_forms_stay_closed() {
     let (core, _g) = world("sql4530-dml-closed", false);
@@ -723,7 +723,7 @@ fn joined_dml_where_accepts_schema_functions() {
 }
 
 /// `ANY` の否定は `ALL` が要るので受理しない。`<>` は結合 DML の外へ広げない。何も書かない。
-// tracked: #4530
+// tracked: #3534
 #[test]
 fn joined_dml_negated_any_stays_closed() {
     let (core, _g) = world("sql4530-dml-join-any", false);
@@ -754,7 +754,7 @@ fn joined_dml_negated_any_stays_closed() {
 }
 
 /// 結合 DML の `FROM` の中の `JOIN ... ON` の葉は、2 関数を受理しない。何も書かない。
-// tracked: #4530
+// tracked: #3534
 // intentional: docs/design/system-catalog-tenant-boundary.md
 #[test]
 fn joined_dml_from_join_on_leaf_stays_closed() {
@@ -898,7 +898,7 @@ fn joined_dml_leaves_follow_path_and_parameters() {
 }
 
 /// 結合 DML の葉を持つトリガ本体へも、外側の値は渡さない。
-// tracked: #4530
+// tracked: #3534
 #[test]
 fn trigger_bodies_with_joined_leaves_stay_closed() {
     // 2 要素目は定義の可否。結合 `UPDATE` は定義でき発火で拒否、`MERGE` は定義の段で拒否する。

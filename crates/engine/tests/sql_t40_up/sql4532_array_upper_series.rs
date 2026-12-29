@@ -1554,7 +1554,7 @@ fn join_select_list_schema_function_combines_with_an_integer_equality() {
 /// JOIN の選択リストの `current_schema()` は、派生表を持つ `FROM` では受理しない（`$n` の有無・
 /// 拡張クエリによらず同じ固定の拒否）。派生表の本文の選択リストも同じ。
 // intentional: docs/design/system-catalog-tenant-boundary.md
-// tracked: #4530
+// tracked: #3534
 #[test]
 fn join_select_list_schema_function_with_a_derived_table_stays_rejected() {
     let (core, _g) = schema_fn_world("sql4532-schemafn-derived");

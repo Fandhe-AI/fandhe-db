@@ -241,7 +241,7 @@ fn values_and_conditions_inside_derived_tables() {
 
 /// 受理しない位置は固定の拒否。
 // intentional: docs/design/system-catalog-tenant-boundary.md
-// tracked: #4530
+// tracked: #3534
 #[test]
 fn unsupported_positions_stay_rejected() {
     let (core, _g) = world("sql4530-derived-closed", false);

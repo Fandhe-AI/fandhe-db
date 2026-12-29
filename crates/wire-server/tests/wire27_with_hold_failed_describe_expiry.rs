@@ -248,3 +248,18 @@ fn describe_of_live_portal_after_expiry_is_25p02_without_consuming_54000() {
     assert_code(simple_result(&mut s, "SELECT 1"), "25P02");
     simple_ok(&mut s, "ROLLBACK");
 }
+
+/// 行を返す文の Describe(Statement) も、未通知の `54000` を消費せず `25P02` にする（Issue #4583）。
+#[test]
+fn describe_of_row_statement_after_expiry_is_25p02_without_consuming_54000() {
+    let max_duration = Duration::from_secs(2);
+    let (mut s, _g) = serve("wire27-failed-describe-expiry-statement", max_duration);
+    parse(&mut s, "ps", "SELECT id FROM t");
+    sync(&mut s);
+    simple_ok(&mut s, "BEGIN");
+    std::thread::sleep(max_duration + Duration::from_millis(500));
+    assert_describe_code(describe(&mut s, b'S', "ps"), "25P02");
+    assert_code(simple_result(&mut s, "SELECT 1"), "54000");
+    assert_code(simple_result(&mut s, "SELECT 1"), "25P02");
+    simple_ok(&mut s, "ROLLBACK");
+}

@@ -314,7 +314,7 @@ fn every_write_form_is_rejected_like_an_explicit_read_only_transaction() {
 ///
 /// カーソルの問い合わせの採番・SQL／PL 関数の呼び出しと、カタログの表の読み取りは既存の未対応。
 ///
-/// tracked: #4587, #3534, #3562
+/// tracked: #3534, #3562
 #[test]
 fn forms_unsupported_everywhere_keep_their_sqlstate_and_have_no_effect() {
     let (core, _g) = fixture("sql38-ro-default-unsupported");

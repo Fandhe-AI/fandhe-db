@@ -54,8 +54,10 @@
 //!   重複作成・Bind のパラメータ数不一致・format code の個数不正・値不正（0/1 以外）・パラメータ binary 値の
 //!   長さ不正（WIRE-14）・結果 format code の個数不正・値不正（[`result_encoder::BinaryFormatError`]）・
 //!   body の構造不正（NUL 終端欠落・余剰バイト・負の件数・非 UTF-8・種別バイト不正）・プレースホルダ数超過（WIRE-12）
-//!   （失敗した Tx の中の Describe(Portal)・Execute は、portal が無くても `25P02`。生きている portal の Describe は、
-//!   結果列を持てば `25P02`、持たなければ `NoData`）
+//!   （失敗した Tx の中の Describe(Portal)・Execute は、portal が無くても `25P02`。Describe は statement・portal の
+//!   どちらも、結果列を持てば `25P02`、持たなければ `NoData`。ただし `Parameterized` の文（`$n` を持つ文と、
+//!   Parse 時にセッション TimeZone を読んだ文）の Describe(Statement) は、Parse の時点で Describe できなかった
+//!   主体には `25P02`。空文の Bind は `25P02`）
 //! - `0A000`（`FeatureNotSupported`。「未対応機能」区分を fail-closed なガードとして流用）: Bind の binary
 //!   パラメータで対象スロットが復号非対応（int4/int8/float4/float8/bool/bytea/uuid・numeric〔`NUMERIC` 列・`id`
 //!   スロット〕・time/timestamptz・text 系以外。WIRE-12）・結果 format code が非対応型の列を binary 指定
@@ -422,12 +424,15 @@ pub(crate) enum PreparedStatement {
         parsed: Box<ParsedSql>,
         prepared: std::sync::Arc<PreparedSql>,
     },
-    /// `$n` を含む文（WIRE-12）。engine の [`PreparedSql`] テンプレートと、
+    /// `$n` を含む文（WIRE-12）と、Parse 時の畳み込みがセッション TimeZone を読んだ文。engine の [`PreparedSql`] テンプレートと、
     /// `$n` ごとの公告 OID・バイナリ可否（[`ParamSlot`]）を保持する。Bind が
     /// `engine.bind_prepared` で値を束縛して [`ParsedSql`] を得る。
     Parameterized {
         prepared: std::sync::Arc<PreparedSql>,
         slots: Vec<ParamSlot>,
+        /// Parse の時点で Describe(Statement) が成功した主体（現在ロール ID）。失敗した Tx は照会せず、
+        /// この主体にだけ公告 OID を返す。`None` は返さない。行を返す文は常に `None`。
+        described_for: Option<Option<u64>>,
     },
 }
 
@@ -2006,9 +2011,17 @@ fn handle_parse_body(
             }
             None => {
                 let slots = build_param_slots(&prepared, &declared_oids)?;
+                // Parse は権限を見ないため、正常時の Describe と同じ判定をここで 1 回だけ掛けて結果を残す
+                // （失敗した Tx の Describe は照会できない）。失敗は Parse のエラーにしない。
+                let described_for = (!prepared.returns_rows()
+                    && engine
+                        .describe_prepared_in_txn(session, txn, &prepared)
+                        .is_ok())
+                .then(|| session.current_role_id());
                 PreparedStatement::Parameterized {
                     prepared: std::sync::Arc::new(prepared),
                     slots,
+                    described_for,
                 }
             }
         }
@@ -2194,7 +2207,7 @@ fn recheck_held_fetch_for_describe(
     txn: &mut engine::sql::transaction::SessionTransaction<'_>,
     parsed: &ParsedSql,
 ) -> Result<(), HandlerError> {
-    // 失敗済みの Tx は `describe_statement_rejected_while_failed` が先に拒否する（多層防御）。
+    // 失敗済みの Tx は呼び出し元が先に応答を決める（多層防御）。
     if txn.status() == engine::sql::transaction::TransactionStatus::Failed {
         return Ok(());
     }
@@ -2222,16 +2235,11 @@ fn recheck_held_fetch_for_describe(
     Ok(())
 }
 
-/// 失敗済みの Tx の Describe(Statement) を `25P02` で拒否する文か（`FETCH`）。登録簿は引かず、
-/// 指す個体に依らず拒否する（`docs/design/sql-cursor-with-hold.md`「決定（Describe(Statement)）」）。
+/// 失敗済みの Tx の Describe(Statement) を `25P02` で拒否する文か（結果列を持つ文。PostgreSQL 17 と同じ）。
+/// 構文形だけで決め、カタログ・カーソル登録簿は引かない
+/// （`docs/design/sql-cursor-with-hold.md`「決定（Describe(Statement)）」）。
 fn describe_statement_rejected_while_failed(statement: &PreparedStatement) -> bool {
-    match statement {
-        PreparedStatement::Parsed { parsed, .. } => matches!(
-            parsed.peel_session_route(),
-            ParsedSql::Cursor(engine::sql::cursor::CursorStatement::Fetch { .. })
-        ),
-        _ => false,
-    }
+    prepared_arc(statement).is_some_and(|prepared| prepared.returns_rows())
 }
 
 /// 失敗済みの Tx の Describe(Portal) を `25P02` で拒否する portal か。結果列を持つ portal が対象で、
@@ -2255,13 +2263,32 @@ fn handle_describe_body(
                 .statements
                 .get(&msg.name)
                 .ok_or(HandlerError::UnknownStatement)?;
-            // 失敗済みの Tx は照会も再検査もせず拒否する（`54000` の未通知を消費しない）。
-            if txn.status() == engine::sql::transaction::TransactionStatus::Failed
-                && describe_statement_rejected_while_failed(statement)
-            {
-                return Err(HandlerError::Sql(
-                    engine::sql::allowlist::SqlSurfaceError::InFailedSqlTransaction,
-                ));
+            // 失敗済みの Tx は照会も再検査もせず応答を決める（権限は Parse 時点の判定結果だけを使う。
+            // relation の有無は応答に出さず、`54000` の未通知は消費しない）。
+            if txn.status() == engine::sql::transaction::TransactionStatus::Failed {
+                if describe_statement_rejected_while_failed(statement) {
+                    return Err(HandlerError::Sql(
+                        engine::sql::allowlist::SqlSurfaceError::InFailedSqlTransaction,
+                    ));
+                }
+                let param_oids = match statement {
+                    // 公告 OID は表の列型に由来する。正常時の Describe が拒否される主体には返さない
+                    // （SQL-40・RLS-12・WIRE-11 ポインタ。fail-closed）。
+                    PreparedStatement::Parameterized {
+                        slots,
+                        described_for,
+                        ..
+                    } => {
+                        if *described_for != Some(session.current_role_id()) {
+                            return Err(HandlerError::Sql(
+                                engine::sql::allowlist::SqlSurfaceError::InFailedSqlTransaction,
+                            ));
+                        }
+                        slots.iter().map(|s| s.oid).collect()
+                    }
+                    PreparedStatement::Empty | PreparedStatement::Parsed { .. } => Vec::new(),
+                };
+                return Ok(DescribeResult::Statement(None, param_oids));
             }
             // 持ち越した個体への `FETCH` は、列を導く前に行 5 → 6（ロール → D4 の再検査）を掛ける。
             if let PreparedStatement::Parsed { parsed, .. } = statement {
@@ -2272,7 +2299,9 @@ fn handle_describe_body(
                 PreparedStatement::Empty => None,
                 // WIRE-12: 値未確定のままダミー束縛済みの結果列を返し、
                 // `ParameterDescription` には Parse が確定した公告 OID を返す。
-                PreparedStatement::Parameterized { prepared, slots } => {
+                PreparedStatement::Parameterized {
+                    prepared, slots, ..
+                } => {
                     param_oids = slots.iter().map(|s| s.oid).collect();
                     engine
                         .describe_prepared_in_txn(session, txn, prepared)
@@ -2464,13 +2493,12 @@ fn handle_bind_body(
     // フレーム本体の構造検証（`08P01`）だけを先に行う。
     let msg = parse_bind_body(body)?;
 
-    // 明示トランザクションが `Failed` の間は、`ROLLBACK` と空文字列以外の
-    // ステートメントの Bind を `25P02` で拒否する（`Failed` になる前に Parse 済みの
+    // 明示トランザクションが `Failed` の間は、`ROLLBACK`・`ROLLBACK TO` 以外の
+    // ステートメント（空文を含む）の Bind を `25P02` で拒否する（`Failed` になる前に Parse 済みの
     // ステートメントを含む。SQL-31・TASK-221）。format code の検証や未登録
     // ステートメントの判定より先に行う（機能・対象の検証が先行すると `Failed` 中でも `25P02` 以外が返る）。
     if txn.status() == engine::sql::transaction::TransactionStatus::Failed {
-        let is_exit_or_empty = match state.statements.get(&msg.statement_name) {
-            Some(PreparedStatement::Empty) => true,
+        let is_exit = match state.statements.get(&msg.statement_name) {
             Some(PreparedStatement::Parsed { parsed, .. }) => matches!(
                 &**parsed,
                 ParsedSql::Transaction(engine::sql::transaction::ValidatedTxnControl {
@@ -2481,7 +2509,7 @@ fn handle_bind_body(
             ),
             _ => false,
         };
-        if !is_exit_or_empty {
+        if !is_exit {
             return Err(HandlerError::Sql(txn.take_failed_error()));
         }
     }
@@ -2531,7 +2559,7 @@ fn handle_bind_body(
     let mut bound_bytes = 0usize;
     let (portal_body, columns) = match statement {
         PreparedStatement::Empty => (PortalBody::Empty, None),
-        PreparedStatement::Parameterized { prepared: _, slots } => {
+        PreparedStatement::Parameterized { slots, .. } => {
             let prepared = refreshed.as_ref().ok_or_else(|| {
                 HandlerError::Internal("refreshed prepared statement missing".to_string())
             })?;

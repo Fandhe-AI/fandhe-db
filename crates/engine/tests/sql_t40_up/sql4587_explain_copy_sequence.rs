@@ -359,7 +359,7 @@ const UNSUPPORTED_FORMS: [(&str, &str); 5] = [
 ];
 
 /// 受理していない形は `EXPLAIN` で包んでも拒否で、何も消費しない。
-// tracked: #4587
+// tracked: #3534
 #[test]
 fn unsupported_forms_stay_rejected_inside_explain() {
     let (core, _g, mut s) = setup("sql4587x_unsupported");
@@ -691,7 +691,7 @@ fn copy_binary_without_declared_support_is_rejected_before_numbering() {
 }
 
 /// 受理していない形は `COPY` で包んでも拒否で、何も消費しない。
-// tracked: #4587
+// tracked: #3534
 #[test]
 fn unsupported_forms_stay_rejected_inside_copy() {
     let (core, _g, mut s) = setup("sql4587x_copy_unsupported");
@@ -708,7 +708,7 @@ fn unsupported_forms_stay_rejected_inside_copy() {
 }
 
 /// 引用付きの `"null"` という名前の列を採番項目の式で参照する形は、採番を黙って省かず拒否する。
-// tracked: #4587
+// tracked: #3534
 #[test]
 fn column_named_null_is_rejected_instead_of_skipping_the_call() {
     let (core, _g, mut s) = setup("sql4587x_quoted_null");
