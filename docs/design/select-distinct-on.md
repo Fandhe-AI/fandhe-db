@@ -225,7 +225,7 @@ PostgreSQL は受理するが本実装が拒否する形。拒否は固定文言
 | 集合演算の定数枝の裸の `current_schema`（キーを含む） | `22000` | `DISTINCT ON` が無くても同じ |
 | LATERAL の内側の `GROUP BY` | `0A000` | 集計本文を JOIN の入力にできない |
 | FROM なし・定数枝のキー内の関数呼び出し・連番 | `0A000` | |
-| 表の走査（一時表を含む）の `DISTINCT ON` と `nextval`・`currval` の併用 | `0A000` | 採番の前に拒否する。表の走査の受け皿は #4587（`sequence-namespace-and-ledger.md`） |
+| 表の走査（一時表を含む）の `DISTINCT ON` と `nextval`・`currval` の併用 | `0A000` | 採番の前に拒否する。表の走査の受け皿は #3534 の F31（`sequence-namespace-and-ledger.md`） |
 | 出力項目に無い式キーを持つ FROM なしの `set_config` | `0A000` | 値を適用せず拒否する |
 | 集計の無い `GROUP BY` サブクエリ（`IN (SELECT id FROM t GROUP BY id)`） | `42601` | サブクエリの一般の制限 |
 

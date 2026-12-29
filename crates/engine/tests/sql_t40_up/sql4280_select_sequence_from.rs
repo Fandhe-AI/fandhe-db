@@ -409,7 +409,7 @@ fn tenants_are_isolated() {
 }
 
 /// 残る拒否。いずれも値を消費しない。
-// tracked: #4587
+// tracked: #3534
 #[test]
 fn unsupported_combinations_are_rejected_without_consuming() {
     let (core, _g, mut s) = setup("sql4280_reject", 2);

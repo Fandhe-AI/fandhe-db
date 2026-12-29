@@ -286,7 +286,7 @@ fn rollback_does_not_rewind() {
     assert_eq!(consumed(&core, &mut s), 3);
 }
 
-// tracked: #4587
+// tracked: #3534
 #[test]
 fn failures_and_rejected_forms() {
     let (core, _g, mut s) = setup_rows("sql4587_reject", &[3, 1, 2]);
@@ -395,7 +395,7 @@ fn row_locking_clauses() {
     );
 }
 
-// tracked: #4587
+// tracked: #3534
 #[test]
 fn unsupported_order_and_describe() {
     let (core, _g, mut s) = setup_rows("sql4587_order_rej", &[3, 1, 2]);
@@ -417,7 +417,7 @@ fn unsupported_order_and_describe() {
     assert_eq!(consumed(&core, &mut s), 0);
 }
 
-// tracked: #4587
+// tracked: #3534
 /// 修飾付きのキー（入力列を指す）が採番項目や別の式の出力名と重なる形は、採番の前に拒否する。
 #[test]
 fn qualified_order_key_colliding_with_output_name_is_rejected() {
@@ -539,7 +539,7 @@ fn read_only_rejects_only_reached_branches() {
 }
 
 /// DDL を積んだ Tx の行ロック句つきの採番は閉じたまま。
-// tracked: #4587
+// tracked: #3534
 #[test]
 fn row_locking_after_ddl_stays_rejected() {
     let (core, _g, mut s) = setup_rows("sql4587_ddl", &[1]);
@@ -829,7 +829,7 @@ fn with_ties_at_the_result_row_limit() {
         assert_eq!(consumed(&core, &mut s), 3, "{sql}");
     }
     // PostgreSQL は結果行数上限を持たず受理する。
-    // tracked: #4587
+    // tracked: #3534
     for tail in [
         "FETCH FIRST 3 ROWS WITH TIES",
         "OFFSET 1 ROWS FETCH FIRST 3 ROWS WITH TIES",
@@ -897,7 +897,7 @@ fn tenants_order_and_setval_stay_inside_the_tenant() {
 }
 
 /// 採番後の並べ替えはバイト順だけを扱うため、ほかの照合の列を持つ表の文字列キーは閉じる。
-// tracked: #4587
+// tracked: #3534
 #[test]
 fn collated_text_sort_key_stays_rejected() {
     let (core, _g, mut s) = setup_rows("sql4587_collation", &[1]);
@@ -911,7 +911,7 @@ fn collated_text_sort_key_stays_rejected() {
 
 /// 照合の検査は並べ替えキーが参照する列だけを見る。キーに関係ない照合の列があっても受理し、
 /// 照合の列を指すキー（別名・序数・列名・列の別名を持つビューの経由）は採番の前に拒否する。
-// tracked: #4587
+// tracked: #3534
 #[test]
 fn collation_check_looks_only_at_the_sort_key_columns() {
     let (core, _g, mut s) = setup_rows("sql4587_collation_key", &[1]);
@@ -956,7 +956,7 @@ fn collation_check_looks_only_at_the_sort_key_columns() {
 
 /// バイト順でない照合を式に明示した形（`CASE`・`COALESCE`・関数の引数・`CAST` の内側、`ORDER BY` 側）は、
 /// 束縛器が採番の前に拒否する（採番後のバイト順の並べ替えには届かない）。
-// tracked: #4587
+// tracked: #3534
 #[test]
 fn explicit_collation_in_sort_key_is_rejected_before_numbering() {
     let (core, _g, mut s) = setup_rows("sql4587_explicit_collation", &[1]);
@@ -983,7 +983,7 @@ fn explicit_collation_in_sort_key_is_rejected_before_numbering() {
 }
 
 /// 行の値をリテラルへ置き換えると列の照合が落ちるため、バイト順でない照合の列を採番項目の式で参照する形は閉じる。
-// tracked: #4587
+// tracked: #3534
 #[test]
 fn collated_column_in_sequence_item_stays_rejected() {
     let (core, _g, mut s) = setup_rows("sql4587_collation_item", &[1]);
@@ -1044,7 +1044,7 @@ fn row_values_of_various_types_round_trip() {
 }
 
 /// 型付きリテラルへ戻して評価できない値（`NUMERIC` 列・2^53 超の整数）は、採番の前に拒否する。
-// tracked: #4587
+// tracked: #3534
 #[test]
 fn unevaluable_column_values_are_rejected_before_numbering() {
     let (core, _g, mut s) = typed_table("sql4587_unevaluable");
@@ -1062,7 +1062,7 @@ fn unevaluable_column_values_are_rejected_before_numbering() {
 }
 
 /// `UUID`・`BYTEA`・`JSONB` の列を採番項目の式で参照する形は、採番の前に拒否する。
-// tracked: #4587
+// tracked: #3534
 #[test]
 fn uuid_bytea_jsonb_column_references_are_rejected_before_numbering() {
     let (core, _g, mut s) = setup_rows("sql4587_binary_types", &[1]);
@@ -1086,7 +1086,7 @@ fn simple_case_over_text_and_mid_statement_failure() {
 }
 
 /// 採番の新しい位置は、ほかの実行経路では閉じたまま。
-// tracked: #4587
+// tracked: #3534
 #[test]
 fn new_positions_stay_rejected_through_other_entry_points() {
     let (core, _g, mut s) = setup_rows("sql4587_entries", &[3, 1, 2]);
@@ -1183,7 +1183,7 @@ fn nullif_result_type_is_the_unified_type() {
 
 /// 2^53 を超える払い出し値は、`CASE`・`COALESCE` の枝でも評価時に `22003` になり、消費は戻らない
 /// （PostgreSQL は受理する。式評価器の整数の範囲の制限）。
-// tracked: #4587
+// tracked: #3534
 #[test]
 fn values_beyond_the_exact_range_fail_at_evaluation() {
     let (core, _g, mut s) = setup_rows("sql4587_beyond", &[1]);
@@ -1215,7 +1215,7 @@ fn all_null_when_values_skip_a_volatile_function_operand() {
 
 /// `DISTINCT ON` と採番の併用は、最上位・`WITH` 主クエリ・`GROUP BY` 併用・LATERAL の内側のどれでも
 /// 採番の前に拒否し、値を消費しない（SQL-25・SQL-80）。
-// tracked: #4587
+// tracked: #3534
 #[test]
 fn distinct_on_with_numbering_is_rejected_before_numbering() {
     let (core, _g, mut s) = setup_rows("sql4587_distinct_on", &[1, 2]);

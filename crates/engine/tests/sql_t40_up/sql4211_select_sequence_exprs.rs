@@ -152,7 +152,7 @@ fn expression_positions_and_multiple_items() {
     assert_eq!(one(&core, &mut s, "SELECT nextval('sq')", "nextval"), 10);
 }
 
-// tracked: #4587
+// tracked: #3534
 #[test]
 fn rejected_forms_do_not_consume() {
     let (core, _g) = new_core("sql4211_rej");

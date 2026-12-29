@@ -3528,13 +3528,13 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 
 - 内容: `FROM` なし `SELECT` の式位置・複数項目・`currval` 単独形・`nextval(NULL)` を畳み込み（`sql::routine_fold`）で評価し、`nextval($n)`・`currval($n)` の `$n`、`public.`・組み込み SCHEMA・`pg_temp` の修飾名を受理した。autocommit は暗黙 Tx、明示 Tx は共有 write txn。DDL を積んだ Tx は `SequenceFunction` と同じ条件で受理。
 - 記録: `sequence-namespace-and-ledger.md`「Issue #4211」。依存・`unsafe`・公開 API・CI 構成の変更なし。PG17 照合ハーネスでの再照合は未実施（値は SEQUENCE の定義から決まる絶対値で固定）。
-- 対象外・残件: `FROM` つきの受理は #4280 で完了、行に依存する式などは #4587 で受理し、残る拒否の受け皿は #4587、PL/pgSQL 本体の数値変数の `setval`（#4363 で整数変数を受理）、`$n` の引数 OID の regclass 化（#3344）。
+- 対象外・残件: `FROM` つきの受理は #4280 で完了、行に依存する式などは #4587 で受理し、残る拒否の受け皿は #3534 の F31、PL/pgSQL 本体の数値変数の `setval`（#4363 で整数変数を受理）、`$n` の引数 OID の regclass 化（#3344）。
 
 ### #4280 `SELECT ... FROM` の投影位置の `nextval`・`currval` を行ごとに払い出す（SQL-40・SQL-80・TABLE-24・TABLE-27 のポインタ）
 
 - 内容: 最上位の単一表走査の実行時に、投影の採番項目を抜き取って残りを走査し、出力行ごと・項目の左から右に採番して位置へ合流する（`sql::sequence_scan`。共有の束縛器の拒否は緩めない）。解決・権限は走査より前に全項目で検査し、行が 0 件なら採番しない。
 - 記録: `sequence-namespace-and-ledger.md`「Issue #4280」。依存・`unsafe`・公開 API・CI 構成の変更なし。PG17 照合は未実施（値は SEQUENCE の定義から決まる絶対値で固定）。
-- 対象外・残件: 行に依存する式・`ORDER BY`・`LIMIT`・`DISTINCT`・集計・窓・サブクエリ・JOIN・一時表・`INSERT ... SELECT` などとの併用の拒否（受け皿は #4587。`ORDER BY`・`LIMIT`・`OFFSET` は #4363、行に依存する式は #4587 で受理）。
+- 対象外・残件: 行に依存する式・`ORDER BY`・`LIMIT`・`DISTINCT`・集計・窓・サブクエリ・JOIN・一時表・`INSERT ... SELECT` などとの併用の拒否（受け皿は #3534 の F31。`ORDER BY`・`LIMIT`・`OFFSET` は #4363、行に依存する式は #4587 で受理）。
 
 ### #3798 `SELECT nextval('<名>')` の単独形を受理する（SQL-80・TABLE-24・TASK-349 のポインタ。親 #3533）
 
@@ -4311,7 +4311,7 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 変更: FROM なしの集計項目・`HAVING` と、集合演算の FROM なし定数枝の DISTINCT ON を受理（キー検証は共有関数 `check_from_less_distinct_on_keys`）。
 - テスト: 単体 1 本追加・既存の固定を更新。結合テスト `sql25_distinct_on_contexts` を更新。PG17 照合 `from_less_const.scn` が全件一致。
 - 設計記録: `select-distinct-on.md` §8。
-- 対象外（受け皿 #4586）: JOIN の式キー（非集計形は後続の #4586 で受理。下の「Issue #4586」節）
+- 対象外（受け皿 #3534 の F30）: JOIN の式キー（非集計形は後続の #4586 で受理。下の「Issue #4586」節）
 - 依存・`unsafe`・CI の変更: なし
 
 ## Issue #4359: 小数リテラルの `%` の結果を算術・`CASE`・関数引数へ渡す形と numeric 型との組を受理する（SQL-42 のポインタ。親 #3534）
@@ -4352,7 +4352,7 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 依存の追加・更新・`unsafe`・CI 構成の変更なし。PG 17.12 の実測で評価位置を確定し、記録は `sequence-namespace-and-ledger.md`「Issue #4363 実装記録」。
 - 実装: `sql::sequence_scan::split` が `ORDER BY`（採番項目を参照しないキー。序数は付け替え）・`LIMIT`・`OFFSET` を受理し、`OFFSET` は組み替えて読み飛ばし行も採番する。`sql::const_select` は `FROM` なしの `LIMIT 0` を起動しない。`SELECT setval(<名>, <整数変数>)` は `colref_sink::Role::SequenceValue` で整数だけを裸の整数へ置換する。
 - テスト: `sql_t40_up/sql4363_select_sequence_order_limit.rs`・`sql3763_body_sequence.rs`・`wire_sql/wire_sequence_nextval.rs`。
-- 対象外: 残る拒否は `tracked: #4587`。受け皿の付け替え・`intentional:` への切り替えはオーナー判断（#3534 への記録後）。一時表の `SERIAL`・`IDENTITY` は #3604。`EXECUTE ... USING` の `setval` は #4587 で受理した。
+- 対象外: 残る拒否は `tracked: #3534`。受け皿の付け替え・`intentional:` への切り替えはオーナー判断（#3534 への記録後）。一時表の `SERIAL`・`IDENTITY` は #3604。`EXECUTE ... USING` の `setval` は #4587 で受理した。
 
 ## Issue #4364: LATERAL を含むビューの作成時の解決と基表への `ADD COLUMN`
 
@@ -4735,7 +4735,7 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: `sql_t40_up/sql4587_select_sequence_forms.rs`・`sql3763_body_sequence.rs`・`table24_sequence_setval.rs`・`wire_sql/wire_sequence_{nextval,setval}.rs`。
 - 2 本目: 一時表の単一表走査の採番を受理し（`core/{routine_call,temp_route,txn_ddl}.rs`）、定数の `NULL` により PostgreSQL が呼ばない採番を除く（`sql::{routine_fold,sequence_scan,const_select}`）。テストは `sql_t40_up/sql4587_temp_table_sequence.rs`・`wire_temp_table.rs`。PG17 照合は `scripts/pg17_compare/select_sequence/`。
 - **挙動の変更（2 本目）**: 一時表の採番が `0A000` から結果を返す。定数の `NULL` との演算は値を消費しない。
-- 対象外: 残る形は `tracked: #4587`。
+- 対象外: 残る形は `tracked: #3534`。
 - 3 本目: 永続表の採番つき単一表走査を `EXPLAIN`・`EXPLAIN ANALYZE`・`COPY (SELECT ...) TO STDOUT` の内側でも受理する（`core/{routine_call,temp_route,txn_ddl,insert_explain_exec}.rs`・`core.rs`・`sql/mode.rs`・`wire-server/src/copy.rs`）。テストは `sql_t40_up/sql4587_explain_copy_sequence.rs`・`wire_sql/wire_sequence_nextval.rs`。公開 API に `sql::mode::SessionState::set_copy_binary_support` を追加した。
 - **挙動の変更（3 本目）**: `0A000` だった形が結果を返し、`EXPLAIN ANALYZE`・`COPY` は値を消費する。自動コミットの `COPY TO` は採番があれば commit を伴う。関数の EXECUTE 権限の無い主体の `COPY`（採番の無い形も）は `42501` になる。
 - 4 本目: `INSERT ... SELECT` の内側の採番を受理し、実行を束縛・評価・書き込みの段に分けた（`core/{insert_select_exec,routine_call,txn_ddl,explain_analyze_exec}.rs`・`core.rs`・`sql/sequence_scan.rs`）。テストは `sql_t40_up/sql4587_insert_select_sequence.rs`・`wire_sql/wire_sequence_nextval.rs`。公開 API の変更なし。
@@ -4854,7 +4854,7 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 値の位置の裸の語だけを専用のトークン（`Token::SessionValue`）にする（SQL-39 ポインタ）。分類は `crates/engine/src/sql/session_word.rs`。
 - 内容と PG17 との差は [role-privilege-model.md](role-privilege-model.md)「Issue #4609 実装記録」。
 - テスト: `crates/engine/tests/sql_t40_up/sql4609_{quoted_names,session_identity}.rs`・`crates/engine/tests/table_rls/sql4609_identity_tenant_boundary.rs`・`crates/wire-server/tests/wire_sql/wire_sql4609_session_identity.rs`・`crates/engine/src/core/session_word_stored_body_tests.rs`。PG17 照合: `scripts/pg17_compare/session_identity/`。
-- 追加で受理した位置: JOIN・結合 DML・`MERGE` の条件、JOIN の選択リスト、単一表の `IN`・`BETWEEN`、`INSERT ... VALUES` の要素。残る形の受け皿は #4609。
+- 追加で受理した位置: JOIN・結合 DML・`MERGE` の条件、JOIN の選択リスト、単一表の `IN`・`BETWEEN`、`INSERT ... VALUES` の要素。残る形の受け皿は #3534 の F32。
 
 ## Issue #4621: 単一表の整数の式キーを整数除算で計算する（SQL-25・SQL-26・SQL-42 のポインタ）
 
