@@ -27,7 +27,7 @@ use crate::catalog::{
     ColumnType, CreateIndexError, IndexDef, IndexKind, TableSchema, MAX_COLUMN_DEFAULT_LEN,
 };
 use crate::policy::PolicyContext;
-use crate::schema_limits::SchemaLimits;
+use crate::schema_limits::{ObjectCountLimits, SchemaLimits};
 use crate::sql::allowlist::AlterSequenceAction;
 use crate::sql::allowlist::{
     InsertLiteral, SqlSurfaceError, ValidatedAlterSchema, ValidatedAlterSequence,
@@ -361,7 +361,7 @@ pub(crate) fn execute_create_table(
         storage.create_table(&schema)
     } else {
         storage
-            .create_table_with_implicit_sequences(&schema, &serials)
+            .create_table_with_implicit_sequences(&schema, &serials, limits.object_counts())
             .map(|_| ())
     };
     match created {
@@ -443,6 +443,7 @@ pub(crate) fn execute_create_table_in_txn(
             write_txn,
             &schema,
             &serials,
+            limits.object_counts(),
         )
         .and_then(|_| {
             crate::storage::commit_log::note_ddl(write_txn, &schema.name);
@@ -1274,12 +1275,7 @@ fn add_implicit_sequence_column_in_txn(
     };
     let seq_id = storage
         .alter_table_add_implicit_sequence_column_in_txn(
-            txn,
-            table_name,
-            column,
-            &params,
-            identity,
-            limits.max_table_columns(),
+            txn, table_name, column, &params, identity, limits,
         )
         .map_err(|e| match e {
             AlterCheckError::Catalog(c) => alter_in_txn_error(c, map_add_column_error),
@@ -4478,14 +4474,16 @@ impl DropViewOutcome {
 pub(crate) fn execute_create_view(
     storage: &Storage,
     validated: &ValidatedCreateView,
+    limits: ObjectCountLimits,
 ) -> Result<CreateViewOutcome, SqlSurfaceError> {
     storage
-        .create_view_with_check_option(
+        .create_view_with_object_limits(
             validated.name(),
             validated.base_relation(),
             validated.body_sql(),
             validated.column_aliases(),
             validated.check_option(),
+            limits,
         )
         .map_err(map_create_view_error)?;
     Ok(CreateViewOutcome {})
@@ -4673,6 +4671,7 @@ pub(crate) fn execute_create_or_replace_view(
     expected_old: Option<&crate::catalog::ViewDef>,
     expected_fingerprint: Option<&[u8]>,
     appends_columns: bool,
+    limits: ObjectCountLimits,
 ) -> Result<CreateViewOutcome, CatalogError> {
     storage.create_or_replace_view_checked(
         validated.name(),
@@ -4683,6 +4682,7 @@ pub(crate) fn execute_create_or_replace_view(
         expected_fingerprint,
         appends_columns,
         validated.check_option(),
+        limits,
     )?;
     Ok(CreateViewOutcome {})
 }
@@ -4764,6 +4764,7 @@ pub(crate) fn execute_create_index(
     storage: &Storage,
     ctx: &PolicyContext,
     validated: &ValidatedCreateIndex,
+    limits: ObjectCountLimits,
 ) -> Result<CreateIndexOutcome, SqlSurfaceError> {
     let def = build_create_index_def(validated)?;
     // `IF NOT EXISTS`（TABLE-36、Issue #1613）。`create_index` の write txn は名前衝突を最初に
@@ -4777,6 +4778,7 @@ pub(crate) fn execute_create_index(
             validated.predicate(),
             validated.hnsw_family(),
             Some(&ContextKey::from_context(ctx)),
+            limits,
         ),
         validated,
     )
@@ -4789,6 +4791,7 @@ pub(crate) fn execute_create_index_in_txn(
     write_txn: &redb::WriteTransaction,
     ctx: &PolicyContext,
     validated: &ValidatedCreateIndex,
+    limits: ObjectCountLimits,
 ) -> Result<CreateIndexOutcome, SqlSurfaceError> {
     let def = build_create_index_def(validated)?;
     finish_create_index(
@@ -4799,6 +4802,7 @@ pub(crate) fn execute_create_index_in_txn(
             validated.predicate(),
             validated.hnsw_family(),
             Some(&ContextKey::from_context(ctx)),
+            limits,
         ),
         validated,
     )
@@ -5055,10 +5059,11 @@ fn resolve_sequence_params(
 pub(crate) fn execute_create_sequence(
     storage: &Storage,
     validated: &ValidatedCreateSequence,
+    limits: ObjectCountLimits,
 ) -> Result<CreateSequenceOutcome, SqlSurfaceError> {
     let params = resolve_sequence_params(validated)?;
     storage
-        .create_sequence(validated.name(), &params)
+        .create_sequence_with_object_limits(validated.name(), &params, limits)
         .map_err(|e| map_sequence_error(e, "CREATE SEQUENCE failed"))?;
     Ok(CreateSequenceOutcome {})
 }
@@ -5094,6 +5099,7 @@ pub(crate) fn create_table_element_in_txn(
             write_txn,
             &schema,
             &serials,
+            limits.object_counts(),
         )
         .map(|_| ())
     };
@@ -5110,6 +5116,7 @@ pub(crate) fn create_table_element_in_txn(
 pub(crate) fn create_view_element_in_txn(
     write_txn: &redb::WriteTransaction,
     validated: &ValidatedCreateView,
+    limits: ObjectCountLimits,
 ) -> Result<(), SqlSurfaceError> {
     crate::sql::schema_dependency::check_view_body(validated.name(), validated.body_sql())?;
     let (encoded, shape) = Storage::prepare_create_view(
@@ -5127,6 +5134,7 @@ pub(crate) fn create_view_element_in_txn(
         validated.body_sql(),
         &encoded,
         &shape,
+        limits,
     )
     .map_err(map_create_view_error)
 }
@@ -5137,6 +5145,7 @@ pub(crate) fn create_sequence_element_in_txn(
     storage: &Storage,
     write_txn: &redb::WriteTransaction,
     validated: &ValidatedCreateSequence,
+    limits: ObjectCountLimits,
 ) -> Result<(), SqlSurfaceError> {
     let params = resolve_sequence_params(validated)?;
     crate::catalog::sequence::create_sequence_with_default_acl_in_txn(
@@ -5144,6 +5153,7 @@ pub(crate) fn create_sequence_element_in_txn(
         write_txn,
         validated.name(),
         &params,
+        limits,
     )
     .map(|_| ())
     .map_err(|e| map_sequence_error(e, "CREATE SEQUENCE failed"))
@@ -5362,7 +5372,11 @@ pub(crate) fn execute_create_type(
         return Err(SqlSurfaceError::payload_too_large("too many enum labels"));
     }
     storage
-        .create_enum_type(validated.name(), validated.labels().to_vec())
+        .create_enum_type_with_object_limits(
+            validated.name(),
+            validated.labels().to_vec(),
+            limits.object_counts(),
+        )
         .map_err(map_create_type_error)?;
     Ok(CreateTypeOutcome {})
 }
@@ -5447,6 +5461,7 @@ pub(crate) fn map_drop_type_error(e: CatalogError) -> SqlSurfaceError {
 pub(crate) fn execute_create_view_in_txn(
     write_txn: &redb::WriteTransaction,
     validated: &ValidatedCreateView,
+    limits: ObjectCountLimits,
 ) -> Result<CreateViewOutcome, SqlSurfaceError> {
     let (encoded, shape) = Storage::prepare_create_view(
         validated.name(),
@@ -5463,6 +5478,7 @@ pub(crate) fn execute_create_view_in_txn(
         validated.body_sql(),
         &encoded,
         &shape,
+        limits,
     )
     .map_err(map_create_view_error)?;
     Ok(CreateViewOutcome {})
@@ -5480,6 +5496,7 @@ pub(crate) fn execute_create_or_replace_view_in_txn(
     expected_old: Option<&crate::catalog::ViewDef>,
     expected_fingerprint: Option<&[u8]>,
     appends_columns: bool,
+    limits: ObjectCountLimits,
 ) -> Result<(CreateViewOutcome, bool), SqlSurfaceError> {
     let (shape, encoded) = Storage::prepare_replace_view(
         validated.name(),
@@ -5499,6 +5516,7 @@ pub(crate) fn execute_create_or_replace_view_in_txn(
         appends_columns,
         &shape,
         &encoded,
+        limits,
     )
     .map_err(|e| match e {
         CatalogError::ViewDefinitionChanged(_) => SqlSurfaceError::Internal {
@@ -5541,8 +5559,9 @@ pub(crate) fn execute_create_sequence_in_txn(
     storage: &Storage,
     write_txn: &redb::WriteTransaction,
     validated: &ValidatedCreateSequence,
+    limits: ObjectCountLimits,
 ) -> Result<CreateSequenceOutcome, SqlSurfaceError> {
-    create_sequence_element_in_txn(storage, write_txn, validated)?;
+    create_sequence_element_in_txn(storage, write_txn, validated, limits)?;
     Ok(CreateSequenceOutcome {})
 }
 
@@ -5787,8 +5806,13 @@ pub(crate) fn execute_create_type_in_txn(
     }
     let encoded = Storage::prepare_create_enum_type(validated.name(), validated.labels())
         .map_err(map_create_type_error)?;
-    Storage::create_enum_type_in_txn(write_txn, validated.name(), &encoded)
-        .map_err(map_create_type_error)?;
+    Storage::create_enum_type_in_txn(
+        write_txn,
+        validated.name(),
+        &encoded,
+        limits.object_counts(),
+    )
+    .map_err(map_create_type_error)?;
     Ok(CreateTypeOutcome {})
 }
 
@@ -6360,8 +6384,13 @@ mod tests {
             hnsw_options: None,
             hnsw_family: None,
         };
-        execute_create_index(&storage, &PolicyContext::new("t").expect("ctx"), &index)
-            .expect("create index");
+        execute_create_index(
+            &storage,
+            &PolicyContext::new("t").expect("ctx"),
+            &index,
+            Default::default(),
+        )
+        .expect("create index");
         let snapshot = |storage: &Storage| {
             use redb::ReadableDatabase;
             let read = storage.db().begin_read().expect("read");
@@ -6374,8 +6403,13 @@ mod tests {
         execute_create_table(&storage, &validated, &SchemaLimits::default()).expect("noop table");
         validated.table_name = "i".to_string();
         execute_create_table(&storage, &validated, &SchemaLimits::default()).expect("noop name");
-        execute_create_index(&storage, &PolicyContext::new("t").expect("ctx"), &index)
-            .expect("noop index");
+        execute_create_index(
+            &storage,
+            &PolicyContext::new("t").expect("ctx"),
+            &index,
+            Default::default(),
+        )
+        .expect("noop index");
         assert_eq!(before, snapshot(&storage));
     }
 

@@ -1236,6 +1236,7 @@ fn nested_view_replacement_is_premise_changed() {
             None,
             false,
             ViewCheckOption::None,
+            Default::default(),
         )
         .expect("replace inner view");
     assert_eq!(

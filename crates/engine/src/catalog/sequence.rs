@@ -19,6 +19,7 @@
 //!
 //! fail-closed: 定義 blob の未知の版・未知のタグ・長さ不一致・範囲不変条件の違反は `CorruptSchema` とし、黙って補正しない。
 
+use crate::schema_limits::{ObjectCountLimits, SchemaLimits};
 use crate::storage::change_log::CaptureWriteTxn as _;
 use redb::{ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
 
@@ -1445,7 +1446,8 @@ pub(crate) fn create_sequence_in_txn(
     name: &str,
     params: &SequenceParams,
 ) -> Result<u64> {
-    create_sequence_in_txn_evicting(None, write_txn, name, params)
+    // 移行は単位ごとの上限を受けない（下げた構成での再起動を失敗させない）。
+    create_sequence_in_txn_evicting(None, write_txn, name, params, Default::default())
 }
 
 /// [`create_sequence_in_txn`] に、払い出した内部 ID のメモリ上のカーソルを捨てる処理を足した本体
@@ -1460,6 +1462,7 @@ pub(crate) fn create_sequence_in_txn_evicting(
     write_txn: &redb::WriteTransaction,
     name: &str,
     params: &SequenceParams,
+    limits: ObjectCountLimits,
 ) -> Result<u64> {
     validate_relation_key(name)?;
     params.validate()?;
@@ -1474,7 +1477,9 @@ pub(crate) fn create_sequence_in_txn_evicting(
         allocator.bump_generation(id);
     }
     let mut table = write_txn.open_table_logged(SEQUENCES_TABLE)?;
-    if table.len()? >= MAX_SEQUENCES as u64 {
+    if table.len()? >= MAX_SEQUENCES as u64
+        || super::object_count::sequence_limit_reached(write_txn, name, limits, &table)?
+    {
         return Err(CatalogError::ViewLimitExceeded(
             "too many sequences".to_string(),
         ));
@@ -1501,10 +1506,11 @@ pub(crate) fn create_sequence_with_default_acl_in_txn(
     write_txn: &redb::WriteTransaction,
     name: &str,
     params: &SequenceParams,
+    limits: ObjectCountLimits,
 ) -> Result<u64> {
     validate_relation_key(name)?;
     params.validate()?;
-    let id = create_sequence_in_txn_evicting(Some(allocator), write_txn, name, params)?;
+    let id = create_sequence_in_txn_evicting(Some(allocator), write_txn, name, params, limits)?;
     if let Some((tenant, role)) = super::privilege::owner::pending_creator_for_key(name) {
         super::privilege::default_acl::apply_default_acl_to_sequence_in_txn(
             write_txn, &tenant, role, name, id,
@@ -1534,6 +1540,7 @@ pub(crate) fn create_table_with_implicit_sequences_in_txn(
     write_txn: &redb::WriteTransaction,
     schema: &TableSchema,
     serials: &[ImplicitSequence],
+    limits: ObjectCountLimits,
 ) -> Result<Vec<String>> {
     if relation_name_taken_in_txn(write_txn, &schema.name)? {
         return Err(CatalogError::TableAlreadyExists(schema.name.clone()));
@@ -1556,6 +1563,7 @@ pub(crate) fn create_table_with_implicit_sequences_in_txn(
             write_txn,
             &seq_name,
             &implicit.params,
+            limits,
         )?;
         created_ids.push(seq_id);
         let col = named_schema
@@ -1799,7 +1807,7 @@ pub(crate) fn add_column_with_implicit_sequence_in_txn(
     mut column: super::ColumnDef,
     params: &SequenceParams,
     identity: Option<super::IdentityKind>,
-    max_columns: usize,
+    schema_limits: &SchemaLimits,
 ) -> std::result::Result<u64, super::AlterCheckError> {
     use super::AlterCheckError;
     validate_relation_key(table_name)?;
@@ -1817,7 +1825,13 @@ pub(crate) fn add_column_with_implicit_sequence_in_txn(
     crate::interrupt::check_now_reason_at("add_column_sequence")
         .map_err(CatalogError::Interrupted)?;
     let seq_name = choose_implicit_sequence_name_in_txn(write_txn, table_name, &column.name, &[])?;
-    let seq_id = create_sequence_in_txn_evicting(Some(allocator), write_txn, &seq_name, params)?;
+    let seq_id = create_sequence_in_txn_evicting(
+        Some(allocator),
+        write_txn,
+        &seq_name,
+        params,
+        schema_limits.object_counts(),
+    )?;
     let default = match identity {
         Some(kind) => ColumnDefault::Identity {
             sequence: seq_name.clone(),
@@ -1828,7 +1842,9 @@ pub(crate) fn add_column_with_implicit_sequence_in_txn(
     // 既存行へは埋め戻しで値を入れるため補完値（fast default）は持たない。`NOT NULL` のまま足せる。
     column.default_expr = Some(default);
     let column_name = column.name.clone();
-    let max_columns = max_columns.min(super::MAX_COLUMN_COUNT);
+    let max_columns = schema_limits
+        .max_table_columns()
+        .min(super::MAX_COLUMN_COUNT);
     let (old_schema, new_schema) =
         Storage::add_column_to_catalog_in_txn(write_txn, table_name, column, max_columns, true)?;
     let new_index = new_schema
@@ -2429,10 +2445,21 @@ impl Storage {
         crate::recovery::commit_boundary::commit(write_txn).map_err(super::convert_storage_error)
     }
 
+    /// 単位ごとの上限を持たない [`Self::create_sequence_with_object_limits`]（テスト用）。
+    #[cfg(test)]
+    pub(crate) fn create_sequence(&self, name: &str, params: &SequenceParams) -> Result<()> {
+        self.create_sequence_with_object_limits(name, params, Default::default())
+    }
+
     /// SEQUENCE を作成する。判定順は同一 write txn 内で名前の衝突（`TableAlreadyExists`。
     /// 表・ビュー・索引・matview・SEQUENCE）→ 件数上限（`ViewLimitExceeded`）→ 保存。
     /// `sql::ddl::execute_create_sequence` から呼ばれる（権限ゲート通過後）。
-    pub(crate) fn create_sequence(&self, name: &str, params: &SequenceParams) -> Result<()> {
+    pub(crate) fn create_sequence_with_object_limits(
+        &self,
+        name: &str,
+        params: &SequenceParams,
+        limits: ObjectCountLimits,
+    ) -> Result<()> {
         validate_relation_key(name)?;
         params.validate()?;
         let write_txn = self
@@ -2443,6 +2470,7 @@ impl Storage {
             &write_txn,
             name,
             params,
+            limits,
         )?;
         crate::recovery::commit_boundary::commit(write_txn).map_err(super::convert_storage_error)
     }
@@ -2460,6 +2488,7 @@ impl Storage {
         &self,
         schema: &TableSchema,
         serials: &[ImplicitSequence],
+        limits: ObjectCountLimits,
     ) -> Result<Vec<String>> {
         let write_txn = self
             .begin_write_txn()
@@ -2469,6 +2498,7 @@ impl Storage {
             &write_txn,
             schema,
             serials,
+            limits,
         )?;
         // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログ・実体を変える書き込みは DDL として記録する。
         crate::storage::commit_log::note_ddl(&write_txn, &schema.name);
@@ -2782,6 +2812,7 @@ mod tests {
                 &txn,
                 &schema,
                 &serials,
+                Default::default(),
             )
             .expect("create without a deadline");
         }
@@ -2799,6 +2830,7 @@ mod tests {
             &txn,
             &schema,
             &serials,
+            Default::default(),
         )
         .expect_err("the per-column immediate check fires");
         assert!(matches!(err, CatalogError::Interrupted(_)), "{err:?}");
@@ -2834,6 +2866,7 @@ mod tests {
             &txn,
             schema,
             serials,
+            Default::default(),
         )
     }
 
@@ -2913,8 +2946,14 @@ mod tests {
             cycle: false,
         };
         let txn = storage.begin_write_txn().expect("txn");
-        let id = create_sequence_in_txn_evicting(Some(storage.sequence_allocator()), &txn, "s", &p)
-            .expect("create");
+        let id = create_sequence_in_txn_evicting(
+            Some(storage.sequence_allocator()),
+            &txn,
+            "s",
+            &p,
+            Default::default(),
+        )
+        .expect("create");
         let mut numbering = BackfillNumbering::new(id, p);
         let mut got = Vec::new();
         for tenant in ["a", "a", "a", "b", "b"] {

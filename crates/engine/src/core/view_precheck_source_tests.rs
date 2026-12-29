@@ -279,6 +279,7 @@ fn replace_plan_reads_the_write_txn() {
         plan.old.as_ref(),
         Some(fp),
         plan.appends_columns,
+        Default::default(),
     )
     .expect("replace with the same-txn fingerprint");
     assert!(replaced);

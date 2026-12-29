@@ -13049,7 +13049,11 @@ impl EngineCore {
                 let outcome = if stmt.or_replace() {
                     self.create_or_replace_view_in_session(session, stmt)?
                 } else {
-                    crate::sql::ddl::execute_create_view(&self.storage, stmt)?
+                    crate::sql::ddl::execute_create_view(
+                        &self.storage,
+                        stmt,
+                        self.schema_limits.object_counts(),
+                    )?
                 };
                 Ok(crate::sql::SqlOutcome::CreateView(outcome))
             }
@@ -13128,7 +13132,12 @@ impl EngineCore {
                         pending,
                     ));
                 }
-                let outcome = crate::sql::ddl::execute_create_index(&self.storage, ctx, stmt)?;
+                let outcome = crate::sql::ddl::execute_create_index(
+                    &self.storage,
+                    ctx,
+                    stmt,
+                    self.schema_limits.object_counts(),
+                )?;
                 Ok(crate::sql::SqlOutcome::CreateIndex(outcome))
             }
             ParsedSql::DropIndex(stmt) => {
@@ -13173,7 +13182,11 @@ impl EngineCore {
                 // 作成者の `SEQUENCES` の既定権限（`ALTER DEFAULT PRIVILEGES`、Issue #2237）を作成と同じ write txn で
                 // 初期 ACL へ適用するため、作成の直前に作成者を予約する（SEQUENCE は所有者行を持たない）。
                 let _owner_guard = self.arm_created_relation_owner(ctx, session, stmt.name());
-                let outcome = crate::sql::ddl::execute_create_sequence(&self.storage, stmt)?;
+                let outcome = crate::sql::ddl::execute_create_sequence(
+                    &self.storage,
+                    stmt,
+                    self.schema_limits.object_counts(),
+                )?;
                 Ok(crate::sql::SqlOutcome::CreateSequence(outcome))
             }
             ParsedSql::DropSequence(stmt) => {
@@ -16048,6 +16061,7 @@ impl EngineCore {
                 plan.old.as_ref(),
                 plan.fingerprint.as_deref(),
                 plan.appends_columns,
+                self.schema_limits.object_counts(),
             ) {
                 Ok(outcome) => return Ok(outcome),
                 Err(CatalogError::ViewDefinitionChanged(_)) => continue,

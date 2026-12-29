@@ -202,11 +202,15 @@ fn every_create_path_stores_v2_with_version_one() {
     }
     {
         let w = s.db().begin_write().expect("write");
-        crate::catalog::materialized::begin_streamed_create_in_txn(&w, &def("p2"))
-            .expect("streamed no data");
+        crate::catalog::materialized::begin_streamed_create_in_txn(
+            &w,
+            &def("p2"),
+            Default::default(),
+        )
+        .expect("streamed no data");
         let mut d = def("p3");
         d.populated = true;
-        crate::catalog::materialized::begin_streamed_create_in_txn(&w, &d)
+        crate::catalog::materialized::begin_streamed_create_in_txn(&w, &d, Default::default())
             .expect("streamed with data");
         w.commit().expect("commit");
     }
