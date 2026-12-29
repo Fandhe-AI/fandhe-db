@@ -1,0 +1,33 @@
+# 拡張クエリの 3 形（Issue #4620）。
+Q CREATE TABLE qk (n int PRIMARY KEY, "null" text)
+Q INSERT INTO qk VALUES (1, 'n1'), (2, 'n2'), (3, NULL)
+P s0 SELECT n, coalesce("null", 'z') FROM qk ORDER BY n
+D S s0
+B "" s0
+D P ""
+E ""
+S
+P s1 SELECT n, CASE WHEN n > 0 THEN "null" ELSE 'z' END FROM qk ORDER BY n
+D S s1
+B "" s1
+D P ""
+E ""
+S
+P s2 WITH c AS (SELECT DISTINCT ON (coalesce("null", 'z')) n FROM qk) SELECT n FROM c ORDER BY n
+D S s2
+B "" s2
+D P ""
+E ""
+S
+P s3 SELECT n, coalesce("null", $1) FROM qk ORDER BY n
+D S s3
+B "" s3 z
+D P ""
+E ""
+S
+P s4 SELECT n FROM qk WHERE coalesce("null", 'z') = $1 ORDER BY n
+D S s4
+B "" s4 z
+D P ""
+E ""
+S

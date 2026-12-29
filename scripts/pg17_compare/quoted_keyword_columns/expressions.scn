@@ -1,0 +1,330 @@
+# 引用付きの列 "null"・"true"・"false" を式の各位置で読む（Issue #4620。SQL-25・SQL-26 のポインタ）。
+# 列の値は、リテラルとして読んだときに必ず違う結果になるものにする。
+Q CREATE TABLE qk (n int PRIMARY KEY, "null" text, "true" boolean, "false" boolean, b boolean)
+Q CREATE TABLE qn (n int PRIMARY KEY, b boolean)
+Q INSERT INTO qk VALUES (1, 'n1', false, true, false), (2, 'n2', true, false, true), (3, NULL, false, false, false)
+Q INSERT INTO qn VALUES (1, false), (2, true), (3, false)
+# --- "null" ---
+Q SELECT n, "null" FROM qk ORDER BY n
+Q SELECT n, coalesce("null", 'z') FROM qk ORDER BY n
+Q SELECT n, nullif("null", 'z') FROM qk ORDER BY n
+Q SELECT n, greatest("null", 'z') FROM qk ORDER BY n
+Q SELECT n, concat("null", 'z') FROM qk ORDER BY n
+Q SELECT n, CASE WHEN n > 0 THEN "null" ELSE 'z' END FROM qk ORDER BY n
+Q SELECT n, CASE WHEN n > 9 THEN 'z' ELSE "null" END FROM qk ORDER BY n
+Q SELECT n, CASE "null" WHEN "null" THEN 'eq' ELSE 'ne' END FROM qk ORDER BY n
+Q SELECT n, CASE 'z' WHEN "null" THEN 'eq' ELSE 'ne' END FROM qk ORDER BY n
+Q SELECT n, CASE WHEN "null" = 'z' THEN 'eq' ELSE 'ne' END FROM qk ORDER BY n
+Q SELECT n, CASE WHEN "null" IS NULL THEN 'isnull' ELSE 'val' END FROM qk ORDER BY n
+Q SELECT n, CAST("null" AS text) FROM qk ORDER BY n
+Q SELECT n, "null"::text FROM qk ORDER BY n
+Q SELECT n, "null" || 'x' FROM qk ORDER BY n
+Q SELECT n, "null" = 'z' FROM qk ORDER BY n
+Q SELECT n, "null" IS NULL FROM qk ORDER BY n
+Q SELECT n, "null" IS NOT NULL FROM qk ORDER BY n
+Q SELECT count("null") FROM qk
+Q SELECT max("null"::text) FROM qk
+Q SELECT count(*) FILTER (WHERE "null" IS NULL) FROM qk
+Q SELECT string_agg("null"::text, "null"::text) FROM qk
+Q SELECT array_agg("null") FROM qk
+Q SELECT n, max("null"::text) OVER (ORDER BY n) FROM qk ORDER BY n
+Q SELECT n, ARRAY["null"] FROM qk ORDER BY n
+Q SELECT n, (SELECT coalesce("null", 'z') FROM qk k WHERE k.n = 1) FROM qk ORDER BY n
+Q SELECT n FROM qk WHERE "null" IS NULL ORDER BY n
+Q SELECT n FROM qk WHERE "null" IS NOT NULL ORDER BY n
+Q SELECT n FROM qk WHERE "null"::text = 'true' ORDER BY n
+Q SELECT n FROM qk WHERE "null" = "null" ORDER BY n
+Q SELECT n FROM qk WHERE "null" = 'z' ORDER BY n
+Q SELECT n FROM qk WHERE 'z' = "null" ORDER BY n
+Q SELECT n FROM qk WHERE "null" IN ("null") ORDER BY n
+Q SELECT n FROM qk WHERE "null" BETWEEN "null" AND "null" ORDER BY n
+Q SELECT n FROM qk WHERE "null" IS DISTINCT FROM 'z' ORDER BY n
+Q SELECT n FROM qk WHERE "null" IS NOT DISTINCT FROM "null" ORDER BY n
+Q SELECT n FROM qk WHERE ("null", n) = ('z', 1) ORDER BY n
+Q SELECT n FROM qk WHERE coalesce("null", 'z') = 'z' ORDER BY n
+Q SELECT n FROM qk WHERE "null" LIKE "null" ORDER BY n
+Q SELECT n FROM qk WHERE "null" ~ "null" ORDER BY n
+Q SELECT n FROM qk WHERE 'n1' = "null" ORDER BY n
+Q SELECT "null", count(*) FROM qk GROUP BY "null" ORDER BY "null"
+Q SELECT count(*) FROM qk GROUP BY "null" HAVING "null" IS NOT NULL ORDER BY 1
+Q SELECT coalesce("null", 'z'), count(*) FROM qk GROUP BY coalesce("null", 'z') ORDER BY 1
+Q SELECT n FROM qk ORDER BY "null", n
+Q SELECT n FROM qk ORDER BY coalesce("null", 'z') DESC, n
+Q WITH c AS (SELECT n, coalesce("null", 'z') AS v FROM qk) SELECT n, v FROM c ORDER BY n
+Q WITH c AS (SELECT n, "null" FROM qk) SELECT n, "null" FROM c ORDER BY n
+Q WITH c AS MATERIALIZED (SELECT n, coalesce("null", 'z') AS v FROM qk) SELECT n, v FROM c ORDER BY n
+Q WITH c AS (SELECT DISTINCT ON (coalesce("null", 'z')) n FROM qk) SELECT n FROM c ORDER BY n
+Q WITH c AS (SELECT n FROM qk WHERE "null" IS NULL) SELECT n FROM c ORDER BY n
+Q WITH c AS (SELECT n, coalesce("null", 'z') AS v FROM qk), d AS (SELECT n, "null" AS v FROM qk) SELECT c.n, c.v, d.v FROM c JOIN d ON c.n = d.n ORDER BY c.n
+Q WITH c AS (SELECT n FROM qn) SELECT a.n, coalesce(a."null", 'z') FROM qk a JOIN c ON a.n = c.n ORDER BY a.n
+Q WITH c AS (SELECT n FROM qn) SELECT n, coalesce("null", 'z') FROM qk WHERE n IN (SELECT n FROM c) ORDER BY n
+Q WITH RECURSIVE r AS (SELECT n, coalesce("null", 'z') AS v FROM qk WHERE n = 1 UNION ALL SELECT qk.n, coalesce(qk."null", 'z') AS v FROM qk JOIN r ON qk.n = r.n + 1) SELECT n, v FROM r ORDER BY n
+Q SELECT n, v FROM (SELECT n, coalesce("null", 'z') AS v FROM qk) t ORDER BY n
+Q SELECT b.n, x.v FROM qn b, LATERAL (SELECT coalesce("null", 'z') AS v FROM qk WHERE qk.n = b.n) x ORDER BY b.n
+Q SELECT coalesce("null", 'z') FROM qk WHERE n = 1 UNION ALL SELECT coalesce("null", 'z') FROM qk WHERE n = 2
+Q (SELECT coalesce("null", 'z') FROM qk WHERE n = 1) UNION ALL (SELECT 'z')
+Q SELECT 'z' UNION ALL SELECT coalesce("null", 'z') FROM qk WHERE n = 2
+Q SELECT n FROM qn WHERE n IN (SELECT n FROM qk WHERE "null" IS NULL) ORDER BY n
+Q SELECT n FROM qn WHERE EXISTS (SELECT 1 FROM qk WHERE qk.n = qn.n AND "null" IS NOT NULL) ORDER BY n
+Q SELECT n FROM qn WHERE n = ANY (SELECT n FROM qk WHERE coalesce("null", 'z') = 'z') ORDER BY n
+Q SELECT a.n, "null" FROM qk a JOIN qn x ON a.n = x.n ORDER BY a.n
+Q SELECT a.n, coalesce("null", 'z') FROM qk a JOIN qn x ON a.n = x.n ORDER BY a.n
+Q SELECT a.n, CASE WHEN a.n > 0 THEN "null" ELSE 'z' END FROM qk a JOIN qn x ON a.n = x.n ORDER BY a.n
+Q SELECT a.n FROM qk a JOIN qn x ON a.n = x.n AND "null" IS NOT NULL ORDER BY a.n
+Q SELECT a.n FROM qk a JOIN qn x ON a.n = x.n WHERE "null" IS NULL ORDER BY a.n
+Q SELECT "null"
+Q SELECT coalesce("null", 'z')
+Q SELECT 1 WHERE "null" IS NULL
+Q SELECT coalesce("null", 'z') FROM qn
+Q SELECT n FROM qn WHERE "null" IS NULL
+Q WITH c AS (SELECT coalesce("null", 'z') FROM qn) SELECT * FROM c
+# --- "true" ---
+Q SELECT n, "true" FROM qk ORDER BY n
+Q SELECT n, coalesce("true", false) FROM qk ORDER BY n
+Q SELECT n, nullif("true", false) FROM qk ORDER BY n
+Q SELECT n, greatest("true", false) FROM qk ORDER BY n
+Q SELECT n, concat("true", false) FROM qk ORDER BY n
+Q SELECT n, CASE WHEN n > 0 THEN "true" ELSE false END FROM qk ORDER BY n
+Q SELECT n, CASE WHEN n > 9 THEN false ELSE "true" END FROM qk ORDER BY n
+Q SELECT n, CASE "true" WHEN "true" THEN 'eq' ELSE 'ne' END FROM qk ORDER BY n
+Q SELECT n, CASE false WHEN "true" THEN 'eq' ELSE 'ne' END FROM qk ORDER BY n
+Q SELECT n, CASE WHEN "true" = false THEN 'eq' ELSE 'ne' END FROM qk ORDER BY n
+Q SELECT n, CASE WHEN "true" IS NULL THEN 'isnull' ELSE 'val' END FROM qk ORDER BY n
+Q SELECT n, CAST("true" AS text) FROM qk ORDER BY n
+Q SELECT n, "true"::text FROM qk ORDER BY n
+Q SELECT n, "true" || 'x' FROM qk ORDER BY n
+Q SELECT n, "true" = false FROM qk ORDER BY n
+Q SELECT n, "true" IS NULL FROM qk ORDER BY n
+Q SELECT n, "true" IS NOT NULL FROM qk ORDER BY n
+Q SELECT count("true") FROM qk
+Q SELECT max("true"::text) FROM qk
+Q SELECT count(*) FILTER (WHERE "true" IS NULL) FROM qk
+Q SELECT string_agg("true"::text, "true"::text) FROM qk
+Q SELECT array_agg("true") FROM qk
+Q SELECT n, max("true"::text) OVER (ORDER BY n) FROM qk ORDER BY n
+Q SELECT n, ARRAY["true"] FROM qk ORDER BY n
+Q SELECT n, (SELECT coalesce("true", false) FROM qk k WHERE k.n = 1) FROM qk ORDER BY n
+Q SELECT n FROM qk WHERE "true" IS NULL ORDER BY n
+Q SELECT n FROM qk WHERE "true" IS NOT NULL ORDER BY n
+Q SELECT n FROM qk WHERE "true"::text = 'true' ORDER BY n
+Q SELECT n FROM qk WHERE "true" = "true" ORDER BY n
+Q SELECT n FROM qk WHERE "true" = false ORDER BY n
+Q SELECT n FROM qk WHERE false = "true" ORDER BY n
+Q SELECT n FROM qk WHERE "true" IN ("true") ORDER BY n
+Q SELECT n FROM qk WHERE "true" BETWEEN "true" AND "true" ORDER BY n
+Q SELECT n FROM qk WHERE "true" IS DISTINCT FROM false ORDER BY n
+Q SELECT n FROM qk WHERE "true" IS NOT DISTINCT FROM "true" ORDER BY n
+Q SELECT n FROM qk WHERE ("true", n) = (false, 1) ORDER BY n
+Q SELECT n FROM qk WHERE coalesce("true", false) = false ORDER BY n
+Q SELECT n FROM qk WHERE "true" ORDER BY n
+Q SELECT n FROM qk WHERE NOT "true" ORDER BY n
+Q SELECT n FROM qk WHERE "true" AND n > 0 ORDER BY n
+Q SELECT n FROM qk WHERE n > 0 AND "true" ORDER BY n
+Q SELECT n FROM qk WHERE b = "true" ORDER BY n
+Q SELECT n FROM qk WHERE b IN ("true") ORDER BY n
+Q SELECT n FROM qk WHERE b <> "true" ORDER BY n
+Q SELECT n FROM qk WHERE "true" = true ORDER BY n
+Q SELECT n FROM qk WHERE "true" IS TRUE ORDER BY n
+Q SELECT n FROM qk WHERE ("true") OR n = 3 ORDER BY n
+Q SELECT "true", count(*) FROM qk GROUP BY "true" ORDER BY "true"
+Q SELECT count(*) FROM qk GROUP BY "true" HAVING "true" IS NOT NULL ORDER BY 1
+Q SELECT coalesce("true", false), count(*) FROM qk GROUP BY coalesce("true", false) ORDER BY 1
+Q SELECT n FROM qk ORDER BY "true", n
+Q SELECT n FROM qk ORDER BY coalesce("true", false) DESC, n
+Q WITH c AS (SELECT n, coalesce("true", false) AS v FROM qk) SELECT n, v FROM c ORDER BY n
+Q WITH c AS (SELECT n, "true" FROM qk) SELECT n, "true" FROM c ORDER BY n
+Q WITH c AS MATERIALIZED (SELECT n, coalesce("true", false) AS v FROM qk) SELECT n, v FROM c ORDER BY n
+Q WITH c AS (SELECT DISTINCT ON (coalesce("true", false)) n FROM qk) SELECT n FROM c ORDER BY n
+Q WITH c AS (SELECT n FROM qk WHERE "true" IS NULL) SELECT n FROM c ORDER BY n
+Q WITH c AS (SELECT n, coalesce("true", false) AS v FROM qk), d AS (SELECT n, "true" AS v FROM qk) SELECT c.n, c.v, d.v FROM c JOIN d ON c.n = d.n ORDER BY c.n
+Q WITH c AS (SELECT n FROM qn) SELECT a.n, coalesce(a."true", false) FROM qk a JOIN c ON a.n = c.n ORDER BY a.n
+Q WITH c AS (SELECT n FROM qn) SELECT n, coalesce("true", false) FROM qk WHERE n IN (SELECT n FROM c) ORDER BY n
+Q WITH RECURSIVE r AS (SELECT n, coalesce("true", false) AS v FROM qk WHERE n = 1 UNION ALL SELECT qk.n, coalesce(qk."true", false) AS v FROM qk JOIN r ON qk.n = r.n + 1) SELECT n, v FROM r ORDER BY n
+Q SELECT n, v FROM (SELECT n, coalesce("true", false) AS v FROM qk) t ORDER BY n
+Q SELECT b.n, x.v FROM qn b, LATERAL (SELECT coalesce("true", false) AS v FROM qk WHERE qk.n = b.n) x ORDER BY b.n
+Q SELECT coalesce("true", false) FROM qk WHERE n = 1 UNION ALL SELECT coalesce("true", false) FROM qk WHERE n = 2
+Q (SELECT coalesce("true", false) FROM qk WHERE n = 1) UNION ALL (SELECT false)
+Q SELECT false UNION ALL SELECT coalesce("true", false) FROM qk WHERE n = 2
+Q SELECT n FROM qn WHERE n IN (SELECT n FROM qk WHERE "true" IS NULL) ORDER BY n
+Q SELECT n FROM qn WHERE EXISTS (SELECT 1 FROM qk WHERE qk.n = qn.n AND "true" IS NOT NULL) ORDER BY n
+Q SELECT n FROM qn WHERE n = ANY (SELECT n FROM qk WHERE coalesce("true", false) = false) ORDER BY n
+Q SELECT a.n, "true" FROM qk a JOIN qn x ON a.n = x.n ORDER BY a.n
+Q SELECT a.n, coalesce("true", false) FROM qk a JOIN qn x ON a.n = x.n ORDER BY a.n
+Q SELECT a.n, CASE WHEN a.n > 0 THEN "true" ELSE false END FROM qk a JOIN qn x ON a.n = x.n ORDER BY a.n
+Q SELECT a.n FROM qk a JOIN qn x ON a.n = x.n AND "true" IS NOT NULL ORDER BY a.n
+Q SELECT a.n FROM qk a JOIN qn x ON x.b = "true" ORDER BY a.n, x.n
+Q SELECT a.n FROM qk a JOIN qn x ON "true" = x.b ORDER BY a.n, x.n
+Q SELECT a.n FROM qk a JOIN qn x ON a.n = x.n AND "true" ORDER BY a.n
+Q SELECT a.n FROM qk a JOIN qn x ON a.n = x.n WHERE "true" IS NULL ORDER BY a.n
+Q SELECT "true"
+Q SELECT coalesce("true", false)
+Q SELECT 1 WHERE "true" IS NULL
+Q SELECT coalesce("true", false) FROM qn
+Q SELECT n FROM qn WHERE "true" IS NULL
+Q WITH c AS (SELECT coalesce("true", false) FROM qn) SELECT * FROM c
+# --- "false" ---
+Q SELECT n, "false" FROM qk ORDER BY n
+Q SELECT n, coalesce("false", false) FROM qk ORDER BY n
+Q SELECT n, nullif("false", false) FROM qk ORDER BY n
+Q SELECT n, greatest("false", false) FROM qk ORDER BY n
+Q SELECT n, concat("false", false) FROM qk ORDER BY n
+Q SELECT n, CASE WHEN n > 0 THEN "false" ELSE false END FROM qk ORDER BY n
+Q SELECT n, CASE WHEN n > 9 THEN false ELSE "false" END FROM qk ORDER BY n
+Q SELECT n, CASE "false" WHEN "false" THEN 'eq' ELSE 'ne' END FROM qk ORDER BY n
+Q SELECT n, CASE false WHEN "false" THEN 'eq' ELSE 'ne' END FROM qk ORDER BY n
+Q SELECT n, CASE WHEN "false" = false THEN 'eq' ELSE 'ne' END FROM qk ORDER BY n
+Q SELECT n, CASE WHEN "false" IS NULL THEN 'isnull' ELSE 'val' END FROM qk ORDER BY n
+Q SELECT n, CAST("false" AS text) FROM qk ORDER BY n
+Q SELECT n, "false"::text FROM qk ORDER BY n
+Q SELECT n, "false" || 'x' FROM qk ORDER BY n
+Q SELECT n, "false" = false FROM qk ORDER BY n
+Q SELECT n, "false" IS NULL FROM qk ORDER BY n
+Q SELECT n, "false" IS NOT NULL FROM qk ORDER BY n
+Q SELECT count("false") FROM qk
+Q SELECT max("false"::text) FROM qk
+Q SELECT count(*) FILTER (WHERE "false" IS NULL) FROM qk
+Q SELECT string_agg("false"::text, "false"::text) FROM qk
+Q SELECT array_agg("false") FROM qk
+Q SELECT n, max("false"::text) OVER (ORDER BY n) FROM qk ORDER BY n
+Q SELECT n, ARRAY["false"] FROM qk ORDER BY n
+Q SELECT n, (SELECT coalesce("false", false) FROM qk k WHERE k.n = 1) FROM qk ORDER BY n
+Q SELECT n FROM qk WHERE "false" IS NULL ORDER BY n
+Q SELECT n FROM qk WHERE "false" IS NOT NULL ORDER BY n
+Q SELECT n FROM qk WHERE "false"::text = 'true' ORDER BY n
+Q SELECT n FROM qk WHERE "false" = "false" ORDER BY n
+Q SELECT n FROM qk WHERE "false" = false ORDER BY n
+Q SELECT n FROM qk WHERE false = "false" ORDER BY n
+Q SELECT n FROM qk WHERE "false" IN ("false") ORDER BY n
+Q SELECT n FROM qk WHERE "false" BETWEEN "false" AND "false" ORDER BY n
+Q SELECT n FROM qk WHERE "false" IS DISTINCT FROM false ORDER BY n
+Q SELECT n FROM qk WHERE "false" IS NOT DISTINCT FROM "false" ORDER BY n
+Q SELECT n FROM qk WHERE ("false", n) = (false, 1) ORDER BY n
+Q SELECT n FROM qk WHERE coalesce("false", false) = false ORDER BY n
+Q SELECT n FROM qk WHERE "false" ORDER BY n
+Q SELECT n FROM qk WHERE NOT "false" ORDER BY n
+Q SELECT n FROM qk WHERE "false" AND n > 0 ORDER BY n
+Q SELECT n FROM qk WHERE n > 0 AND "false" ORDER BY n
+Q SELECT n FROM qk WHERE b = "false" ORDER BY n
+Q SELECT n FROM qk WHERE b IN ("false") ORDER BY n
+Q SELECT n FROM qk WHERE b <> "false" ORDER BY n
+Q SELECT n FROM qk WHERE "false" = true ORDER BY n
+Q SELECT n FROM qk WHERE "false" IS TRUE ORDER BY n
+Q SELECT n FROM qk WHERE ("false") OR n = 3 ORDER BY n
+Q SELECT "false", count(*) FROM qk GROUP BY "false" ORDER BY "false"
+Q SELECT count(*) FROM qk GROUP BY "false" HAVING "false" IS NOT NULL ORDER BY 1
+Q SELECT coalesce("false", false), count(*) FROM qk GROUP BY coalesce("false", false) ORDER BY 1
+Q SELECT n FROM qk ORDER BY "false", n
+Q SELECT n FROM qk ORDER BY coalesce("false", false) DESC, n
+Q WITH c AS (SELECT n, coalesce("false", false) AS v FROM qk) SELECT n, v FROM c ORDER BY n
+Q WITH c AS (SELECT n, "false" FROM qk) SELECT n, "false" FROM c ORDER BY n
+Q WITH c AS MATERIALIZED (SELECT n, coalesce("false", false) AS v FROM qk) SELECT n, v FROM c ORDER BY n
+Q WITH c AS (SELECT DISTINCT ON (coalesce("false", false)) n FROM qk) SELECT n FROM c ORDER BY n
+Q WITH c AS (SELECT n FROM qk WHERE "false" IS NULL) SELECT n FROM c ORDER BY n
+Q WITH c AS (SELECT n, coalesce("false", false) AS v FROM qk), d AS (SELECT n, "false" AS v FROM qk) SELECT c.n, c.v, d.v FROM c JOIN d ON c.n = d.n ORDER BY c.n
+Q WITH c AS (SELECT n FROM qn) SELECT a.n, coalesce(a."false", false) FROM qk a JOIN c ON a.n = c.n ORDER BY a.n
+Q WITH c AS (SELECT n FROM qn) SELECT n, coalesce("false", false) FROM qk WHERE n IN (SELECT n FROM c) ORDER BY n
+Q WITH RECURSIVE r AS (SELECT n, coalesce("false", false) AS v FROM qk WHERE n = 1 UNION ALL SELECT qk.n, coalesce(qk."false", false) AS v FROM qk JOIN r ON qk.n = r.n + 1) SELECT n, v FROM r ORDER BY n
+Q SELECT n, v FROM (SELECT n, coalesce("false", false) AS v FROM qk) t ORDER BY n
+Q SELECT b.n, x.v FROM qn b, LATERAL (SELECT coalesce("false", false) AS v FROM qk WHERE qk.n = b.n) x ORDER BY b.n
+Q SELECT coalesce("false", false) FROM qk WHERE n = 1 UNION ALL SELECT coalesce("false", false) FROM qk WHERE n = 2
+Q (SELECT coalesce("false", false) FROM qk WHERE n = 1) UNION ALL (SELECT false)
+Q SELECT false UNION ALL SELECT coalesce("false", false) FROM qk WHERE n = 2
+Q SELECT n FROM qn WHERE n IN (SELECT n FROM qk WHERE "false" IS NULL) ORDER BY n
+Q SELECT n FROM qn WHERE EXISTS (SELECT 1 FROM qk WHERE qk.n = qn.n AND "false" IS NOT NULL) ORDER BY n
+Q SELECT n FROM qn WHERE n = ANY (SELECT n FROM qk WHERE coalesce("false", false) = false) ORDER BY n
+Q SELECT a.n, "false" FROM qk a JOIN qn x ON a.n = x.n ORDER BY a.n
+Q SELECT a.n, coalesce("false", false) FROM qk a JOIN qn x ON a.n = x.n ORDER BY a.n
+Q SELECT a.n, CASE WHEN a.n > 0 THEN "false" ELSE false END FROM qk a JOIN qn x ON a.n = x.n ORDER BY a.n
+Q SELECT a.n FROM qk a JOIN qn x ON a.n = x.n AND "false" IS NOT NULL ORDER BY a.n
+Q SELECT a.n FROM qk a JOIN qn x ON x.b = "false" ORDER BY a.n, x.n
+Q SELECT a.n FROM qk a JOIN qn x ON "false" = x.b ORDER BY a.n, x.n
+Q SELECT a.n FROM qk a JOIN qn x ON a.n = x.n AND "false" ORDER BY a.n
+Q SELECT a.n FROM qk a JOIN qn x ON a.n = x.n WHERE "false" IS NULL ORDER BY a.n
+Q SELECT "false"
+Q SELECT coalesce("false", false)
+Q SELECT 1 WHERE "false" IS NULL
+Q SELECT coalesce("false", false) FROM qn
+Q SELECT n FROM qn WHERE "false" IS NULL
+Q WITH c AS (SELECT coalesce("false", false) FROM qn) SELECT * FROM c
+# --- 裸の語 ---
+Q SELECT n, NULL, coalesce(NULL, b), CASE WHEN n > 1 THEN NULL ELSE b END FROM qk ORDER BY n
+Q WITH c AS (SELECT n, coalesce(NULL, b) AS v FROM qk) SELECT n, v FROM c ORDER BY n
+Q SELECT n FROM qk WHERE b = NULL ORDER BY n
+Q SELECT NULL
+Q SELECT n, TRUE, coalesce(TRUE, b), CASE WHEN n > 1 THEN TRUE ELSE b END FROM qk ORDER BY n
+Q WITH c AS (SELECT n, coalesce(TRUE, b) AS v FROM qk) SELECT n, v FROM c ORDER BY n
+Q SELECT n FROM qk WHERE b = TRUE ORDER BY n
+Q SELECT TRUE
+Q SELECT n, FALSE, coalesce(FALSE, b), CASE WHEN n > 1 THEN FALSE ELSE b END FROM qk ORDER BY n
+Q WITH c AS (SELECT n, coalesce(FALSE, b) AS v FROM qk) SELECT n, v FROM c ORDER BY n
+Q SELECT n FROM qk WHERE b = FALSE ORDER BY n
+Q SELECT FALSE
+# --- DML ---
+Q CREATE TABLE d (n int PRIMARY KEY, "null" text, "true" boolean, v text, w boolean)
+Q INSERT INTO d VALUES (1, 'n1', false, 'a', true), (2, 'n2', true, 'b', false)
+Q INSERT INTO d (n, v, w) VALUES (9, NULL, TRUE)
+Q INSERT INTO d (n, v) VALUES (10, coalesce("null", 'z'))
+Q INSERT INTO d (n, v, w) SELECT n + 10, coalesce("null", 'z'), "true" FROM qk
+Q UPDATE d SET v = coalesce("null", 'z') WHERE n = 1
+Q UPDATE d SET w = "true", v = "null" WHERE n = 2
+Q UPDATE d SET v = CASE WHEN n > 0 THEN "null" ELSE 'z' END WHERE n = 1 RETURNING n, v, coalesce("null", 'z'), "true"
+Q UPDATE d SET v = coalesce(qk."null", 'z'), w = "false" FROM qk WHERE d.n = qk.n
+Q UPDATE d SET v = 'm' FROM qn WHERE d.n = qn.n AND "true" = false
+Q SELECT n, "null", "true", v, w FROM d ORDER BY n
+Q DELETE FROM d USING qn WHERE d.n = qn.n AND "true" = true AND d.n = 2 RETURNING d.n
+Q INSERT INTO d VALUES (1, 'x', true, 'x', true) ON CONFLICT (n) DO UPDATE SET v = coalesce(d."null", 'z'), w = d."true"
+Q INSERT INTO d VALUES (1, 'x', true, 'x', true) ON CONFLICT (n) DO UPDATE SET v = coalesce(excluded."null", 'z') RETURNING "null", "true", v
+Q MERGE INTO d USING qn ON d.n = qn.n WHEN MATCHED THEN UPDATE SET v = coalesce("null", 'z'), w = "true" WHEN NOT MATCHED THEN INSERT (n) VALUES (qn.n)
+Q MERGE INTO d USING qk ON d.n = qk.n WHEN MATCHED AND d."true" = false THEN UPDATE SET v = coalesce(qk."null", 'z') WHEN NOT MATCHED THEN INSERT (n, v) VALUES (qk.n, qk."null")
+Q DELETE FROM d WHERE "true" RETURNING n, coalesce("null", 'z')
+Q SELECT n, "null", "true", v, w FROM d ORDER BY n
+# --- 定義 ---
+Q CREATE TABLE ck (n int PRIMARY KEY, "null" text, "true" boolean, CHECK (coalesce("null", 'z') <> 'z'), CHECK ("true" = true))
+Q INSERT INTO ck VALUES (1, 'a', true)
+Q INSERT INTO ck VALUES (2, NULL, true)
+Q INSERT INTO ck VALUES (3, 'a', false)
+Q CREATE TABLE gc (n int PRIMARY KEY, "null" text, "true" boolean, g text GENERATED ALWAYS AS (coalesce("null", 'z')) STORED, h boolean GENERATED ALWAYS AS ("true") STORED)
+Q INSERT INTO gc (n, "null", "true") VALUES (1, 'a', false), (2, NULL, true)
+Q SELECT n, g, h FROM gc ORDER BY n
+Q CREATE TABLE df (n int PRIMARY KEY, v text DEFAULT "null")
+Q CREATE TABLE ix (n int PRIMARY KEY, "null" text, "true" boolean)
+Q CREATE INDEX ix_e ON ix ((coalesce("null", 'z')))
+Q CREATE UNIQUE INDEX ix_p ON ix (n) WHERE "true"
+Q INSERT INTO ix VALUES (1, 'a', true), (2, NULL, false)
+Q SELECT n FROM ix WHERE coalesce("null", 'z') = 'a'
+Q CREATE TABLE au (n int PRIMARY KEY, "null" text)
+Q INSERT INTO au VALUES (1, 'a'), (2, NULL)
+Q ALTER TABLE au ALTER COLUMN "null" TYPE text USING coalesce("null", 'z')
+Q SELECT n, "null" FROM au ORDER BY n
+Q CREATE VIEW v1 AS SELECT n, coalesce("null", 'z') AS v, "true" AS t FROM qk
+Q SELECT n, v, t FROM v1 ORDER BY n
+Q CREATE VIEW v2 AS WITH c AS (SELECT n, coalesce("null", 'z') AS v FROM qk) SELECT n, v FROM c
+Q SELECT n, v FROM v2 ORDER BY n
+Q CREATE VIEW v3 AS SELECT n, coalesce("null", 'z') AS v, count(*) AS c FROM qk GROUP BY n, "null"
+Q SELECT n, v, c FROM v3 ORDER BY n
+Q CREATE VIEW v4 AS SELECT n FROM qk WHERE "true" = false
+Q SELECT n FROM v4 ORDER BY n
+Q CREATE MATERIALIZED VIEW m1 AS SELECT n, coalesce("null", 'z') AS v FROM qk
+Q SELECT n, v FROM m1 ORDER BY n
+Q CREATE MATERIALIZED VIEW m2 AS WITH c AS (SELECT n, coalesce("null", 'z') AS v FROM qk) SELECT n, v FROM c
+Q SELECT n, v FROM m2 ORDER BY n
+Q CREATE TABLE ct AS SELECT n, coalesce("null", 'z') AS v, "true" AS t FROM qk
+Q SELECT n, v, t FROM ct ORDER BY n
+Q CREATE TABLE ct2 AS WITH c AS (SELECT n, coalesce("null", 'z') AS v FROM qk) SELECT n, v FROM c
+Q SELECT n, v FROM ct2 ORDER BY n
+Q WITH w AS (UPDATE d SET v = coalesce("null", 'z') RETURNING n, v) SELECT n, v FROM w ORDER BY n
+Q WITH w AS (INSERT INTO d (n, v) VALUES (50, 'q') RETURNING n, coalesce("null", 'z') AS c) SELECT n, c FROM w
+# --- カーソル（COPY は照合ドライバが扱えないため結合試験で固定する） ---
+Q BEGIN
+Q DECLARE c CURSOR FOR SELECT n, coalesce("null", 'z') FROM qk ORDER BY n
+Q FETCH ALL FROM c
+Q COMMIT
+Q PREPARE p AS SELECT n, coalesce("null", 'z') FROM qk ORDER BY n
+Q EXECUTE p
+# --- ルーチン ---
+Q CREATE FUNCTION f1() RETURNS text LANGUAGE sql AS $$ SELECT coalesce("null", 'z') FROM qk WHERE n = 1 $$
+Q SELECT f1()
+Q CREATE FUNCTION f2() RETURNS text LANGUAGE sql RETURN (SELECT coalesce("null", 'z') FROM qk WHERE n = 1)
+Q SELECT f2()
+Q CREATE FUNCTION f3() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x text; BEGIN SELECT coalesce("null", 'z') INTO x FROM qk WHERE n = 1; RETURN x; END $$
+Q SELECT f3()

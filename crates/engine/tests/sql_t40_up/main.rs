@@ -205,6 +205,7 @@ mod sql4587_temp_table_sequence;
 mod sql4598_buffered_aggregate_types;
 mod sql4609_quoted_names;
 mod sql4609_session_identity;
+mod sql4620_quoted_keyword_columns;
 
 mod sql3636_plpgsql_top_level_from_conflict;
 mod sql3643_join_on_true;
