@@ -1,0 +1,350 @@
+current_date	SELECT {w} FROM c WHERE id = 1	rows [[Date()]]
+current_date	SELECT {w} AS v, x FROM c ORDER BY id	rows [[Date(), Text("p")], [Date(), Text("q")]]
+current_date	SELECT {w}	rows [[Date()]]
+current_date	SELECT {w}(3) FROM c WHERE id = 1	42883|undefined function: function current_date does not exist
+current_date	SELECT {w}() FROM c WHERE id = 1	42883|undefined function: function current_date does not exist
+current_date	SELECT {w}(99) FROM c WHERE id = 1	42883|undefined function: function current_date does not exist
+current_date	SELECT {w}::text FROM c WHERE id = 1	rows [[Text("--")]]
+current_date	SELECT {w} AT TIME ZONE 'UTC' FROM c WHERE id = 1	rows [[Timestamp()]]
+current_date	SELECT extract(year FROM {w}) > 0 FROM c WHERE id = 1	42601|unsupported SQL syntax: expected keyword From, got Some(Punct('>'))
+current_date	SELECT id FROM c WHERE {w} = {w}	rows [[SignedInteger()], [SignedInteger()]]
+current_date	SELECT id FROM c WHERE x = {w}	42883|undefined function: operator does not exist: comparison operands must be both scalar, both text, both date/timestamp/timestamptz, both time, or both jsonb
+current_date	SELECT id FROM c WHERE {w} IS NOT NULL	rows [[SignedInteger()], [SignedInteger()]]
+current_date	SELECT id FROM c WHERE {w} IN ({w})	rows [[SignedInteger()], [SignedInteger()]]
+current_date	SELECT id FROM c WHERE {w} BETWEEN {w} AND {w}	rows [[SignedInteger()], [SignedInteger()]]
+current_date	SELECT count(*) FROM c GROUP BY {w}	rows [[Integer()], [Integer()]]
+current_date	SELECT x FROM c ORDER BY {w}, x	rows [[Text("p")], [Text("q")]]
+current_date	SELECT DISTINCT ON ({w}) x FROM c ORDER BY {w}	rows [[Text("p")]]
+current_date	SELECT max({w}) FROM c	rows [[Date()]]
+current_date	SELECT count({w}) OVER (ORDER BY {w}) FROM c	rows [[Integer()], [Integer()]]
+current_date	SELECT a.id, {w} FROM c a JOIN c b ON a.id = b.id ORDER BY a.id	42702|column reference "current_date" is ambiguous
+current_date	SELECT a.id FROM c a JOIN c b ON a.id = b.id AND {w} IS NOT NULL ORDER BY a.id	42601|unsupported SQL syntax: unsupported JOIN WHERE predicate shape
+current_date	SELECT q.v FROM (SELECT {w} AS v FROM c WHERE id = 1) q	42601|unsupported SQL syntax: view body does not support expression projection items
+current_date	WITH w AS (SELECT {w} AS v FROM c WHERE id = 1) SELECT v FROM w	42601|unsupported SQL syntax: view body does not support expression projection items
+current_date	SELECT id FROM c WHERE id IN (SELECT id FROM c WHERE {w} IS NOT NULL)	rows [[SignedInteger()], [SignedInteger()]]
+current_date	SELECT {w} FROM c WHERE id = 1 UNION ALL SELECT {w} FROM c WHERE id = 2	rows [[Date()], [Date()]]
+current_date	SELECT max({w}) FROM c UNION ALL SELECT max({w}) FROM c	rows [[Date()], [Date()]]
+current_date	VALUES ({w})	42601|unsupported SQL syntax: expected SELECT, SET, CREATE FUNCTION, or EXPLAIN, got Some(Ident("VALUES"))
+current_date	SELECT CASE WHEN id = 1 THEN {w} ELSE {w} END FROM c	rows [[Date()], [Date()]]
+current_date	SELECT coalesce({w}, {w}) FROM c WHERE id = 1	rows [[Date()]]
+current_date	SELECT ARRAY[{w}] FROM c WHERE id = 1	rows [[Array(Date([Some()]))]]
+current_date	INSERT INTO ev (id, d, ts) VALUES (1, {w}, {w}) USING OPERATION_ID 'v1'	22000|invalid input: column "ts" type does not match the time function
+current_date	INSERT INTO ev (id, n) VALUES (2, {w}) USING OPERATION_ID 'v2'	22000|invalid input: column "n" type does not match the time function
+current_date	INSERT INTO ev (id, tm) VALUES (3, {w}) USING OPERATION_ID 'v3'	22000|invalid input: column "tm" type does not match the time function
+current_date	INSERT INTO ev (id) SELECT id + 3 FROM c WHERE {w} IS NOT NULL USING OPERATION_ID 'v4'	Insert(InsertOutcome { rows_affected: , incremental: None })
+current_date	UPDATE ev SET n = {w} WHERE id = 1 USING OPERATION_ID 'u1'	42804|datatype mismatch: column "n" cannot be assigned a value of a different type
+current_date	UPDATE ev SET n = {w} FROM src WHERE ev.id = src.id USING OPERATION_ID 'u2'	42703|column does not exist: current_date
+current_date	INSERT INTO ev (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET n = {w} USING OPERATION_ID 'u3'	42804|datatype mismatch: column "n" cannot be assigned a value of a different type
+current_date	MERGE INTO ev USING src ON ev.id = src.id WHEN MATCHED THEN UPDATE SET n = {w} USING OPERATION_ID 'm1'	42703|column does not exist: current_date
+current_date	UPDATE ev SET n = 'z' WHERE id = 1 RETURNING {w} USING OPERATION_ID 'u4'	Returning(ReturningOutcome { command: Update, rows_affected: , result: QueryResult { columns: [Computed { name: "current_date", ty: Some(Date) }], rows: [] } })
+current_date	DELETE FROM ev WHERE n = {w} AND id = 9 USING OPERATION_ID 'd1'	42883|undefined function: operator does not exist: comparison operands must be both scalar, both text, both date/timestamp/timestamptz, both time, or both jsonb
+current_date	CREATE TABLE ct AS SELECT {w} AS v FROM c USING OPERATION_ID 'c1'	CreateTableAs(CreateTableAsOutcome { skipped: false, populated: true, rows: Some() })
+current_date	SELECT v FROM ct LIMIT 1	rows [[Date()]]
+current_date	COPY (SELECT {w} FROM c WHERE id = 1) TO STDOUT	42601|unsupported SQL syntax: expected SELECT, SET, CREATE FUNCTION, or EXPLAIN, got Some(Ident("COPY"))
+current_date	CREATE TABLE df (id BIGINT PRIMARY KEY, v TEXT DEFAULT {w})	42601|unsupported SQL syntax: column "v" DEFAULT time function does not match the column type
+current_date	INSERT INTO df (id) VALUES (1) USING OPERATION_ID 'f1'	42P01|undefined table: df
+current_date	SELECT v IS NOT NULL FROM df	42601|unsupported SQL syntax: expected keyword From, got Some(Ident("IS"))
+current_date	CREATE FUNCTION f() RETURNS TEXT AS {w}	CreateFunction { name: "f" }
+current_date	SELECT f() FROM c WHERE id = 1	rows [[Text("--")]]
+current_date	CREATE FUNCTION fs() RETURNS TEXT LANGUAGE sql AS $$ SELECT {w} $$	CreateFunction { name: "fs" }
+current_date	SELECT fs()	0A000|feature not supported: unsupported type conversion in PL/pgSQL assignment
+current_date	CREATE FUNCTION fp() RETURNS TEXT LANGUAGE plpgsql AS $$ BEGIN RETURN {w}; END $$	CreateFunction { name: "fp" }
+current_date	SELECT fp()	0A000|feature not supported: unsupported type conversion in PL/pgSQL assignment
+current_date	CREATE FUNCTION fd() RETURNS TEXT LANGUAGE plpgsql AS $$ DECLARE v text := {w}; BEGIN IF v IS NOT NULL THEN v := {w}; END IF; RETURN v; END $$	CreateFunction { name: "fd" }
+current_date	SELECT fd()	0A000|feature not supported: unsupported type conversion in PL/pgSQL assignment
+current_date	DO $$ BEGIN EXECUTE 'SELECT {w}'; END $$	Do
+current_date	DO $$ BEGIN UPDATE c SET x = {w} WHERE id = 2; END $$	42804|datatype mismatch: column "x" cannot be assigned a value of a different type
+current_date	SELECT x = 'q' FROM c WHERE id = 2	42601|unsupported SQL syntax: expected keyword From, got Some(Punct('='))
+current_date	CREATE VIEW bv AS SELECT id, {w} FROM c	42601|unsupported SQL syntax: view body form is not supported
+current_date	CREATE VIEW bw AS SELECT id FROM c WHERE {w} IS NOT NULL	42601|unsupported SQL syntax: view body form is not supported
+current_date	SELECT * FROM bw ORDER BY id	42P01|undefined table: bw
+current_date	ALTER TABLE c ADD CONSTRAINT ck CHECK (x <> {w})	42601|unsupported SQL syntax: CHECK constraint predicate must not call non-builtin function current_date()
+current_date	CREATE POLICY pol ON c USING (x <> {w})	0A000|feature not supported: current time functions are not supported in this context
+current_date	CREATE INDEX bi ON c (id) WHERE x = {w}	42P17|functions in index predicate must be marked IMMUTABLE
+current_date	CREATE INDEX be ON c ({w})	42P17|functions in index expression must be marked IMMUTABLE
+current_date	SELECT x FROM c AS {w}	rows [[Text("p")], [Text("q")]]
+current_date	SELECT x AS {w} FROM c WHERE id = 1	rows [[Text("p")]]
+current_date	BEGIN	Begin
+current_date	DECLARE cur CURSOR FOR SELECT {w} FROM c WHERE id = 1	0A000|feature not supported: current time functions are not supported in this context
+current_date	FETCH 1 FROM cur	25P02|current transaction is aborted, commands ignored until end of transaction block
+current_date	COMMIT	25P02|current transaction is aborted, commands ignored until end of transaction block
+current_time	SELECT {w} FROM c WHERE id = 1	0A000|feature not supported: TIME WITH TIME ZONE values are not supported
+current_time	SELECT {w} AS v, x FROM c ORDER BY id	0A000|feature not supported: TIME WITH TIME ZONE values are not supported
+current_time	SELECT {w}	0A000|feature not supported: TIME WITH TIME ZONE values are not supported
+current_time	SELECT {w}(3) FROM c WHERE id = 1	0A000|feature not supported: TIME WITH TIME ZONE values are not supported
+current_time	SELECT {w}() FROM c WHERE id = 1	42883|undefined function: function current_time does not exist
+current_time	SELECT {w}(99) FROM c WHERE id = 1	0A000|feature not supported: TIME WITH TIME ZONE values are not supported
+current_time	SELECT {w}::text FROM c WHERE id = 1	0A000|feature not supported: TIME WITH TIME ZONE values are not supported
+current_time	SELECT {w} AT TIME ZONE 'UTC' FROM c WHERE id = 1	0A000|feature not supported: TIME WITH TIME ZONE values are not supported
+current_time	SELECT extract(year FROM {w}) > 0 FROM c WHERE id = 1	42601|unsupported SQL syntax: expected keyword From, got Some(Punct('>'))
+current_time	SELECT id FROM c WHERE {w} = {w}	0A000|feature not supported: TIME WITH TIME ZONE values are not supported
+current_time	SELECT id FROM c WHERE x = {w}	0A000|feature not supported: TIME WITH TIME ZONE values are not supported
+current_time	SELECT id FROM c WHERE {w} IS NOT NULL	0A000|feature not supported: TIME WITH TIME ZONE values are not supported
+current_time	SELECT id FROM c WHERE {w} IN ({w})	0A000|feature not supported: TIME WITH TIME ZONE values are not supported
+current_time	SELECT id FROM c WHERE {w} BETWEEN {w} AND {w}	0A000|feature not supported: TIME WITH TIME ZONE values are not supported
+current_time	SELECT count(*) FROM c GROUP BY {w}	rows [[Integer()], [Integer()]]
+current_time	SELECT x FROM c ORDER BY {w}, x	0A000|feature not supported: TIME WITH TIME ZONE values are not supported
+current_time	SELECT DISTINCT ON ({w}) x FROM c ORDER BY {w}	0A000|feature not supported: TIME WITH TIME ZONE values are not supported
+current_time	SELECT max({w}) FROM c	0A000|feature not supported: TIME WITH TIME ZONE values are not supported
+current_time	SELECT count({w}) OVER (ORDER BY {w}) FROM c	0A000|feature not supported: TIME WITH TIME ZONE values are not supported
+current_time	SELECT a.id, {w} FROM c a JOIN c b ON a.id = b.id ORDER BY a.id	42702|column reference "current_time" is ambiguous
+current_time	SELECT a.id FROM c a JOIN c b ON a.id = b.id AND {w} IS NOT NULL ORDER BY a.id	42601|unsupported SQL syntax: unsupported JOIN WHERE predicate shape
+current_time	SELECT q.v FROM (SELECT {w} AS v FROM c WHERE id = 1) q	42601|unsupported SQL syntax: view body does not support expression projection items
+current_time	WITH w AS (SELECT {w} AS v FROM c WHERE id = 1) SELECT v FROM w	42601|unsupported SQL syntax: view body does not support expression projection items
+current_time	SELECT id FROM c WHERE id IN (SELECT id FROM c WHERE {w} IS NOT NULL)	0A000|feature not supported: TIME WITH TIME ZONE values are not supported
+current_time	SELECT {w} FROM c WHERE id = 1 UNION ALL SELECT {w} FROM c WHERE id = 2	0A000|feature not supported: TIME WITH TIME ZONE values are not supported
+current_time	SELECT max({w}) FROM c UNION ALL SELECT max({w}) FROM c	0A000|feature not supported: TIME WITH TIME ZONE values are not supported
+current_time	VALUES ({w})	42601|unsupported SQL syntax: expected SELECT, SET, CREATE FUNCTION, or EXPLAIN, got Some(Ident("VALUES"))
+current_time	SELECT CASE WHEN id = 1 THEN {w} ELSE {w} END FROM c	0A000|feature not supported: TIME WITH TIME ZONE values are not supported
+current_time	SELECT coalesce({w}, {w}) FROM c WHERE id = 1	0A000|feature not supported: TIME WITH TIME ZONE values are not supported
+current_time	SELECT ARRAY[{w}] FROM c WHERE id = 1	0A000|feature not supported: TIME WITH TIME ZONE values are not supported
+current_time	INSERT INTO ev (id, d, ts) VALUES (1, {w}, {w}) USING OPERATION_ID 'v1'	42601|unsupported SQL syntax: volatile or session-dependent value is not allowed in a constant expression
+current_time	INSERT INTO ev (id, n) VALUES (2, {w}) USING OPERATION_ID 'v2'	42601|unsupported SQL syntax: volatile or session-dependent value is not allowed in a constant expression
+current_time	INSERT INTO ev (id, tm) VALUES (3, {w}) USING OPERATION_ID 'v3'	42601|unsupported SQL syntax: volatile or session-dependent value is not allowed in a constant expression
+current_time	INSERT INTO ev (id) SELECT id + 3 FROM c WHERE {w} IS NOT NULL USING OPERATION_ID 'v4'	0A000|feature not supported: TIME WITH TIME ZONE values are not supported
+current_time	UPDATE ev SET n = {w} WHERE id = 1 USING OPERATION_ID 'u1'	0A000|feature not supported: TIME WITH TIME ZONE values are not supported
+current_time	UPDATE ev SET n = {w} FROM src WHERE ev.id = src.id USING OPERATION_ID 'u2'	42703|column does not exist: current_time
+current_time	INSERT INTO ev (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET n = {w} USING OPERATION_ID 'u3'	0A000|feature not supported: TIME WITH TIME ZONE values are not supported
+current_time	MERGE INTO ev USING src ON ev.id = src.id WHEN MATCHED THEN UPDATE SET n = {w} USING OPERATION_ID 'm1'	42703|column does not exist: current_time
+current_time	UPDATE ev SET n = 'z' WHERE id = 1 RETURNING {w} USING OPERATION_ID 'u4'	0A000|feature not supported: TIME WITH TIME ZONE values are not supported
+current_time	DELETE FROM ev WHERE n = {w} AND id = 9 USING OPERATION_ID 'd1'	0A000|feature not supported: TIME WITH TIME ZONE values are not supported
+current_time	CREATE TABLE ct AS SELECT {w} AS v FROM c USING OPERATION_ID 'c1'	0A000|feature not supported: TIME WITH TIME ZONE values are not supported
+current_time	SELECT v FROM ct LIMIT 1	42P01|undefined table: ct
+current_time	COPY (SELECT {w} FROM c WHERE id = 1) TO STDOUT	42601|unsupported SQL syntax: expected SELECT, SET, CREATE FUNCTION, or EXPLAIN, got Some(Ident("COPY"))
+current_time	CREATE TABLE df (id BIGINT PRIMARY KEY, v TEXT DEFAULT {w})	42601|unsupported SQL syntax: volatile or session-dependent value is not allowed in a constant expression
+current_time	INSERT INTO df (id) VALUES (1) USING OPERATION_ID 'f1'	42P01|undefined table: df
+current_time	SELECT v IS NOT NULL FROM df	42601|unsupported SQL syntax: expected keyword From, got Some(Ident("IS"))
+current_time	CREATE FUNCTION f() RETURNS TEXT AS {w}	0A000|feature not supported: TIME WITH TIME ZONE values are not supported
+current_time	SELECT f() FROM c WHERE id = 1	42883|undefined function: function f does not exist
+current_time	CREATE FUNCTION fs() RETURNS TEXT LANGUAGE sql AS $$ SELECT {w} $$	CreateFunction { name: "fs" }
+current_time	SELECT fs()	0A000|feature not supported: TIME WITH TIME ZONE values are not supported
+current_time	CREATE FUNCTION fp() RETURNS TEXT LANGUAGE plpgsql AS $$ BEGIN RETURN {w}; END $$	CreateFunction { name: "fp" }
+current_time	SELECT fp()	0A000|feature not supported: TIME WITH TIME ZONE values are not supported
+current_time	CREATE FUNCTION fd() RETURNS TEXT LANGUAGE plpgsql AS $$ DECLARE v text := {w}; BEGIN IF v IS NOT NULL THEN v := {w}; END IF; RETURN v; END $$	CreateFunction { name: "fd" }
+current_time	SELECT fd()	0A000|feature not supported: TIME WITH TIME ZONE values are not supported
+current_time	DO $$ BEGIN EXECUTE 'SELECT {w}'; END $$	0A000|feature not supported: TIME WITH TIME ZONE values are not supported
+current_time	DO $$ BEGIN UPDATE c SET x = {w} WHERE id = 2; END $$	0A000|feature not supported: TIME WITH TIME ZONE values are not supported
+current_time	SELECT x = 'q' FROM c WHERE id = 2	42601|unsupported SQL syntax: expected keyword From, got Some(Punct('='))
+current_time	CREATE VIEW bv AS SELECT id, {w} FROM c	42601|unsupported SQL syntax: view body form is not supported
+current_time	CREATE VIEW bw AS SELECT id FROM c WHERE {w} IS NOT NULL	42601|unsupported SQL syntax: view body form is not supported
+current_time	SELECT * FROM bw ORDER BY id	42P01|undefined table: bw
+current_time	ALTER TABLE c ADD CONSTRAINT ck CHECK (x <> {w})	42601|unsupported SQL syntax: CHECK constraint predicate must not call non-builtin function current_time()
+current_time	CREATE POLICY pol ON c USING (x <> {w})	0A000|feature not supported: TIME WITH TIME ZONE values are not supported
+current_time	CREATE INDEX bi ON c (id) WHERE x = {w}	42P17|functions in index predicate must be marked IMMUTABLE
+current_time	CREATE INDEX be ON c ({w})	42P17|functions in index expression must be marked IMMUTABLE
+current_time	SELECT x FROM c AS {w}	rows [[Text("p")], [Text("q")]]
+current_time	SELECT x AS {w} FROM c WHERE id = 1	rows [[Text("p")]]
+current_time	BEGIN	Begin
+current_time	DECLARE cur CURSOR FOR SELECT {w} FROM c WHERE id = 1	0A000|feature not supported: TIME WITH TIME ZONE values are not supported
+current_time	FETCH 1 FROM cur	25P02|current transaction is aborted, commands ignored until end of transaction block
+current_time	COMMIT	25P02|current transaction is aborted, commands ignored until end of transaction block
+current_timestamp	SELECT {w} FROM c WHERE id = 1	rows [[Timestamp()]]
+current_timestamp	SELECT {w} AS v, x FROM c ORDER BY id	rows [[Timestamp(), Text("p")], [Timestamp(), Text("q")]]
+current_timestamp	SELECT {w}	rows [[Timestamp()]]
+current_timestamp	SELECT {w}(3) FROM c WHERE id = 1	rows [[Timestamp()]]
+current_timestamp	SELECT {w}() FROM c WHERE id = 1	42883|undefined function: function current_timestamp does not exist
+current_timestamp	SELECT {w}(99) FROM c WHERE id = 1	22023|timestamp precision must be between  and 
+current_timestamp	SELECT {w}::text FROM c WHERE id = 1	rows [[Text("-- ::.")]]
+current_timestamp	SELECT {w} AT TIME ZONE 'UTC' FROM c WHERE id = 1	rows [[TimestampTz()]]
+current_timestamp	SELECT extract(year FROM {w}) > 0 FROM c WHERE id = 1	42601|unsupported SQL syntax: expected keyword From, got Some(Punct('>'))
+current_timestamp	SELECT id FROM c WHERE {w} = {w}	rows [[SignedInteger()], [SignedInteger()]]
+current_timestamp	SELECT id FROM c WHERE x = {w}	42883|undefined function: operator does not exist: comparison operands must be both scalar, both text, both date/timestamp/timestamptz, both time, or both jsonb
+current_timestamp	SELECT id FROM c WHERE {w} IS NOT NULL	rows [[SignedInteger()], [SignedInteger()]]
+current_timestamp	SELECT id FROM c WHERE {w} IN ({w})	rows [[SignedInteger()], [SignedInteger()]]
+current_timestamp	SELECT id FROM c WHERE {w} BETWEEN {w} AND {w}	rows [[SignedInteger()], [SignedInteger()]]
+current_timestamp	SELECT count(*) FROM c GROUP BY {w}	rows [[Integer()], [Integer()]]
+current_timestamp	SELECT x FROM c ORDER BY {w}, x	rows [[Text("p")], [Text("q")]]
+current_timestamp	SELECT DISTINCT ON ({w}) x FROM c ORDER BY {w}	rows [[Text("p")]]
+current_timestamp	SELECT max({w}) FROM c	rows [[Timestamp()]]
+current_timestamp	SELECT count({w}) OVER (ORDER BY {w}) FROM c	rows [[Integer()], [Integer()]]
+current_timestamp	SELECT a.id, {w} FROM c a JOIN c b ON a.id = b.id ORDER BY a.id	42702|column reference "current_timestamp" is ambiguous
+current_timestamp	SELECT a.id FROM c a JOIN c b ON a.id = b.id AND {w} IS NOT NULL ORDER BY a.id	42601|unsupported SQL syntax: unsupported JOIN WHERE predicate shape
+current_timestamp	SELECT q.v FROM (SELECT {w} AS v FROM c WHERE id = 1) q	42601|unsupported SQL syntax: view body does not support expression projection items
+current_timestamp	WITH w AS (SELECT {w} AS v FROM c WHERE id = 1) SELECT v FROM w	42601|unsupported SQL syntax: view body does not support expression projection items
+current_timestamp	SELECT id FROM c WHERE id IN (SELECT id FROM c WHERE {w} IS NOT NULL)	rows [[SignedInteger()], [SignedInteger()]]
+current_timestamp	SELECT {w} FROM c WHERE id = 1 UNION ALL SELECT {w} FROM c WHERE id = 2	rows [[Timestamp()], [Timestamp()]]
+current_timestamp	SELECT max({w}) FROM c UNION ALL SELECT max({w}) FROM c	rows [[Timestamp()], [Timestamp()]]
+current_timestamp	VALUES ({w})	42601|unsupported SQL syntax: expected SELECT, SET, CREATE FUNCTION, or EXPLAIN, got Some(Ident("VALUES"))
+current_timestamp	SELECT CASE WHEN id = 1 THEN {w} ELSE {w} END FROM c	rows [[Timestamp()], [Timestamp()]]
+current_timestamp	SELECT coalesce({w}, {w}) FROM c WHERE id = 1	rows [[Timestamp()]]
+current_timestamp	SELECT ARRAY[{w}] FROM c WHERE id = 1	rows [[Array(Timestamp([Some()]))]]
+current_timestamp	INSERT INTO ev (id, d, ts) VALUES (1, {w}, {w}) USING OPERATION_ID 'v1'	22000|invalid input: column "d" type does not match the time function
+current_timestamp	INSERT INTO ev (id, n) VALUES (2, {w}) USING OPERATION_ID 'v2'	22000|invalid input: column "n" type does not match the time function
+current_timestamp	INSERT INTO ev (id, tm) VALUES (3, {w}) USING OPERATION_ID 'v3'	22000|invalid input: column "tm" type does not match the time function
+current_timestamp	INSERT INTO ev (id) SELECT id + 3 FROM c WHERE {w} IS NOT NULL USING OPERATION_ID 'v4'	Insert(InsertOutcome { rows_affected: , incremental: None })
+current_timestamp	UPDATE ev SET n = {w} WHERE id = 1 USING OPERATION_ID 'u1'	42804|datatype mismatch: column "n" cannot be assigned a value of a different type
+current_timestamp	UPDATE ev SET n = {w} FROM src WHERE ev.id = src.id USING OPERATION_ID 'u2'	42703|column does not exist: current_timestamp
+current_timestamp	INSERT INTO ev (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET n = {w} USING OPERATION_ID 'u3'	42804|datatype mismatch: column "n" cannot be assigned a value of a different type
+current_timestamp	MERGE INTO ev USING src ON ev.id = src.id WHEN MATCHED THEN UPDATE SET n = {w} USING OPERATION_ID 'm1'	42703|column does not exist: current_timestamp
+current_timestamp	UPDATE ev SET n = 'z' WHERE id = 1 RETURNING {w} USING OPERATION_ID 'u4'	Returning(ReturningOutcome { command: Update, rows_affected: , result: QueryResult { columns: [Computed { name: "current_timestamp", ty: Some(Timestamp) }], rows: [] } })
+current_timestamp	DELETE FROM ev WHERE n = {w} AND id = 9 USING OPERATION_ID 'd1'	42883|undefined function: operator does not exist: comparison operands must be both scalar, both text, both date/timestamp/timestamptz, both time, or both jsonb
+current_timestamp	CREATE TABLE ct AS SELECT {w} AS v FROM c USING OPERATION_ID 'c1'	CreateTableAs(CreateTableAsOutcome { skipped: false, populated: true, rows: Some() })
+current_timestamp	SELECT v FROM ct LIMIT 1	rows [[Timestamp()]]
+current_timestamp	COPY (SELECT {w} FROM c WHERE id = 1) TO STDOUT	42601|unsupported SQL syntax: expected SELECT, SET, CREATE FUNCTION, or EXPLAIN, got Some(Ident("COPY"))
+current_timestamp	CREATE TABLE df (id BIGINT PRIMARY KEY, v TEXT DEFAULT {w})	42601|unsupported SQL syntax: column "v" DEFAULT time function does not match the column type
+current_timestamp	INSERT INTO df (id) VALUES (1) USING OPERATION_ID 'f1'	42P01|undefined table: df
+current_timestamp	SELECT v IS NOT NULL FROM df	42601|unsupported SQL syntax: expected keyword From, got Some(Ident("IS"))
+current_timestamp	CREATE FUNCTION f() RETURNS TEXT AS {w}	CreateFunction { name: "f" }
+current_timestamp	SELECT f() FROM c WHERE id = 1	rows [[Text("-- ::.")]]
+current_timestamp	CREATE FUNCTION fs() RETURNS TEXT LANGUAGE sql AS $$ SELECT {w} $$	CreateFunction { name: "fs" }
+current_timestamp	SELECT fs()	0A000|feature not supported: unsupported type conversion in PL/pgSQL assignment
+current_timestamp	CREATE FUNCTION fp() RETURNS TEXT LANGUAGE plpgsql AS $$ BEGIN RETURN {w}; END $$	CreateFunction { name: "fp" }
+current_timestamp	SELECT fp()	0A000|feature not supported: unsupported type conversion in PL/pgSQL assignment
+current_timestamp	CREATE FUNCTION fd() RETURNS TEXT LANGUAGE plpgsql AS $$ DECLARE v text := {w}; BEGIN IF v IS NOT NULL THEN v := {w}; END IF; RETURN v; END $$	CreateFunction { name: "fd" }
+current_timestamp	SELECT fd()	0A000|feature not supported: unsupported type conversion in PL/pgSQL assignment
+current_timestamp	DO $$ BEGIN EXECUTE 'SELECT {w}'; END $$	Do
+current_timestamp	DO $$ BEGIN UPDATE c SET x = {w} WHERE id = 2; END $$	42804|datatype mismatch: column "x" cannot be assigned a value of a different type
+current_timestamp	SELECT x = 'q' FROM c WHERE id = 2	42601|unsupported SQL syntax: expected keyword From, got Some(Punct('='))
+current_timestamp	CREATE VIEW bv AS SELECT id, {w} FROM c	42601|unsupported SQL syntax: view body form is not supported
+current_timestamp	CREATE VIEW bw AS SELECT id FROM c WHERE {w} IS NOT NULL	42601|unsupported SQL syntax: view body form is not supported
+current_timestamp	SELECT * FROM bw ORDER BY id	42P01|undefined table: bw
+current_timestamp	ALTER TABLE c ADD CONSTRAINT ck CHECK (x <> {w})	42601|unsupported SQL syntax: CHECK constraint predicate must not call non-builtin function current_timestamp()
+current_timestamp	CREATE POLICY pol ON c USING (x <> {w})	0A000|feature not supported: current time functions are not supported in this context
+current_timestamp	CREATE INDEX bi ON c (id) WHERE x = {w}	42P17|functions in index predicate must be marked IMMUTABLE
+current_timestamp	CREATE INDEX be ON c ({w})	42P17|functions in index expression must be marked IMMUTABLE
+current_timestamp	SELECT x FROM c AS {w}	rows [[Text("p")], [Text("q")]]
+current_timestamp	SELECT x AS {w} FROM c WHERE id = 1	rows [[Text("p")]]
+current_timestamp	BEGIN	Begin
+current_timestamp	DECLARE cur CURSOR FOR SELECT {w} FROM c WHERE id = 1	0A000|feature not supported: current time functions are not supported in this context
+current_timestamp	FETCH 1 FROM cur	25P02|current transaction is aborted, commands ignored until end of transaction block
+current_timestamp	COMMIT	25P02|current transaction is aborted, commands ignored until end of transaction block
+localtime	SELECT {w} FROM c WHERE id = 1	rows [[Time()]]
+localtime	SELECT {w} AS v, x FROM c ORDER BY id	rows [[Time(), Text("p")], [Time(), Text("q")]]
+localtime	SELECT {w}	rows [[Time()]]
+localtime	SELECT {w}(3) FROM c WHERE id = 1	rows [[Time()]]
+localtime	SELECT {w}() FROM c WHERE id = 1	42883|undefined function: function localtime does not exist
+localtime	SELECT {w}(99) FROM c WHERE id = 1	22023|time precision must be between  and 
+localtime	SELECT {w}::text FROM c WHERE id = 1	rows [[Text("::.")]]
+localtime	SELECT {w} AT TIME ZONE 'UTC' FROM c WHERE id = 1	0A000|feature not supported: AT TIME ZONE on a time value (timetz) is not supported
+localtime	SELECT extract(year FROM {w}) > 0 FROM c WHERE id = 1	42601|unsupported SQL syntax: expected keyword From, got Some(Punct('>'))
+localtime	SELECT id FROM c WHERE {w} = {w}	rows [[SignedInteger()], [SignedInteger()]]
+localtime	SELECT id FROM c WHERE x = {w}	42883|undefined function: operator does not exist: comparison operands must be both scalar, both text, both date/timestamp/timestamptz, both time, or both jsonb
+localtime	SELECT id FROM c WHERE {w} IS NOT NULL	rows [[SignedInteger()], [SignedInteger()]]
+localtime	SELECT id FROM c WHERE {w} IN ({w})	rows [[SignedInteger()], [SignedInteger()]]
+localtime	SELECT id FROM c WHERE {w} BETWEEN {w} AND {w}	rows [[SignedInteger()], [SignedInteger()]]
+localtime	SELECT count(*) FROM c GROUP BY {w}	rows [[Integer()], [Integer()]]
+localtime	SELECT x FROM c ORDER BY {w}, x	rows [[Text("p")], [Text("q")]]
+localtime	SELECT DISTINCT ON ({w}) x FROM c ORDER BY {w}	rows [[Text("p")]]
+localtime	SELECT max({w}) FROM c	rows [[Time()]]
+localtime	SELECT count({w}) OVER (ORDER BY {w}) FROM c	rows [[Integer()], [Integer()]]
+localtime	SELECT a.id, {w} FROM c a JOIN c b ON a.id = b.id ORDER BY a.id	42702|column reference "localtime" is ambiguous
+localtime	SELECT a.id FROM c a JOIN c b ON a.id = b.id AND {w} IS NOT NULL ORDER BY a.id	42601|unsupported SQL syntax: unsupported JOIN WHERE predicate shape
+localtime	SELECT q.v FROM (SELECT {w} AS v FROM c WHERE id = 1) q	42601|unsupported SQL syntax: view body does not support expression projection items
+localtime	WITH w AS (SELECT {w} AS v FROM c WHERE id = 1) SELECT v FROM w	42601|unsupported SQL syntax: view body does not support expression projection items
+localtime	SELECT id FROM c WHERE id IN (SELECT id FROM c WHERE {w} IS NOT NULL)	rows [[SignedInteger()], [SignedInteger()]]
+localtime	SELECT {w} FROM c WHERE id = 1 UNION ALL SELECT {w} FROM c WHERE id = 2	rows [[Time()], [Time()]]
+localtime	SELECT max({w}) FROM c UNION ALL SELECT max({w}) FROM c	rows [[Time()], [Time()]]
+localtime	VALUES ({w})	42601|unsupported SQL syntax: expected SELECT, SET, CREATE FUNCTION, or EXPLAIN, got Some(Ident("VALUES"))
+localtime	SELECT CASE WHEN id = 1 THEN {w} ELSE {w} END FROM c	rows [[Time()], [Time()]]
+localtime	SELECT coalesce({w}, {w}) FROM c WHERE id = 1	rows [[Time()]]
+localtime	SELECT ARRAY[{w}] FROM c WHERE id = 1	rows [[Array(Time([Some()]))]]
+localtime	INSERT INTO ev (id, d, ts) VALUES (1, {w}, {w}) USING OPERATION_ID 'v1'	22000|invalid input: column "d" type does not match the time function
+localtime	INSERT INTO ev (id, n) VALUES (2, {w}) USING OPERATION_ID 'v2'	22000|invalid input: column "n" type does not match the time function
+localtime	INSERT INTO ev (id, tm) VALUES (3, {w}) USING OPERATION_ID 'v3'	Insert(InsertOutcome { rows_affected: , incremental: None })
+localtime	INSERT INTO ev (id) SELECT id + 3 FROM c WHERE {w} IS NOT NULL USING OPERATION_ID 'v4'	Insert(InsertOutcome { rows_affected: , incremental: None })
+localtime	UPDATE ev SET n = {w} WHERE id = 1 USING OPERATION_ID 'u1'	42804|datatype mismatch: column "n" cannot be assigned a value of a different type
+localtime	UPDATE ev SET n = {w} FROM src WHERE ev.id = src.id USING OPERATION_ID 'u2'	42703|column does not exist: localtime
+localtime	INSERT INTO ev (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET n = {w} USING OPERATION_ID 'u3'	42804|datatype mismatch: column "n" cannot be assigned a value of a different type
+localtime	MERGE INTO ev USING src ON ev.id = src.id WHEN MATCHED THEN UPDATE SET n = {w} USING OPERATION_ID 'm1'	42703|column does not exist: localtime
+localtime	UPDATE ev SET n = 'z' WHERE id = 1 RETURNING {w} USING OPERATION_ID 'u4'	Returning(ReturningOutcome { command: Update, rows_affected: , result: QueryResult { columns: [Computed { name: "localtime", ty: Some(Time) }], rows: [] } })
+localtime	DELETE FROM ev WHERE n = {w} AND id = 9 USING OPERATION_ID 'd1'	42883|undefined function: operator does not exist: comparison operands must be both scalar, both text, both date/timestamp/timestamptz, both time, or both jsonb
+localtime	CREATE TABLE ct AS SELECT {w} AS v FROM c USING OPERATION_ID 'c1'	CreateTableAs(CreateTableAsOutcome { skipped: false, populated: true, rows: Some() })
+localtime	SELECT v FROM ct LIMIT 1	rows [[Time()]]
+localtime	COPY (SELECT {w} FROM c WHERE id = 1) TO STDOUT	42601|unsupported SQL syntax: expected SELECT, SET, CREATE FUNCTION, or EXPLAIN, got Some(Ident("COPY"))
+localtime	CREATE TABLE df (id BIGINT PRIMARY KEY, v TEXT DEFAULT {w})	42601|unsupported SQL syntax: column "v" DEFAULT time function does not match the column type
+localtime	INSERT INTO df (id) VALUES (1) USING OPERATION_ID 'f1'	42P01|undefined table: df
+localtime	SELECT v IS NOT NULL FROM df	42601|unsupported SQL syntax: expected keyword From, got Some(Ident("IS"))
+localtime	CREATE FUNCTION f() RETURNS TEXT AS {w}	CreateFunction { name: "f" }
+localtime	SELECT f() FROM c WHERE id = 1	rows [[Text("::.")]]
+localtime	CREATE FUNCTION fs() RETURNS TEXT LANGUAGE sql AS $$ SELECT {w} $$	CreateFunction { name: "fs" }
+localtime	SELECT fs()	0A000|feature not supported: unsupported type conversion in PL/pgSQL assignment
+localtime	CREATE FUNCTION fp() RETURNS TEXT LANGUAGE plpgsql AS $$ BEGIN RETURN {w}; END $$	CreateFunction { name: "fp" }
+localtime	SELECT fp()	0A000|feature not supported: unsupported type conversion in PL/pgSQL assignment
+localtime	CREATE FUNCTION fd() RETURNS TEXT LANGUAGE plpgsql AS $$ DECLARE v text := {w}; BEGIN IF v IS NOT NULL THEN v := {w}; END IF; RETURN v; END $$	CreateFunction { name: "fd" }
+localtime	SELECT fd()	0A000|feature not supported: unsupported type conversion in PL/pgSQL assignment
+localtime	DO $$ BEGIN EXECUTE 'SELECT {w}'; END $$	Do
+localtime	DO $$ BEGIN UPDATE c SET x = {w} WHERE id = 2; END $$	42804|datatype mismatch: column "x" cannot be assigned a value of a different type
+localtime	SELECT x = 'q' FROM c WHERE id = 2	42601|unsupported SQL syntax: expected keyword From, got Some(Punct('='))
+localtime	CREATE VIEW bv AS SELECT id, {w} FROM c	42601|unsupported SQL syntax: view body form is not supported
+localtime	CREATE VIEW bw AS SELECT id FROM c WHERE {w} IS NOT NULL	42601|unsupported SQL syntax: view body form is not supported
+localtime	SELECT * FROM bw ORDER BY id	42P01|undefined table: bw
+localtime	ALTER TABLE c ADD CONSTRAINT ck CHECK (x <> {w})	42601|unsupported SQL syntax: CHECK constraint predicate must not call non-builtin function localtime()
+localtime	CREATE POLICY pol ON c USING (x <> {w})	0A000|feature not supported: current time functions are not supported in this context
+localtime	CREATE INDEX bi ON c (id) WHERE x = {w}	42P17|functions in index predicate must be marked IMMUTABLE
+localtime	CREATE INDEX be ON c ({w})	42P17|functions in index expression must be marked IMMUTABLE
+localtime	SELECT x FROM c AS {w}	rows [[Text("p")], [Text("q")]]
+localtime	SELECT x AS {w} FROM c WHERE id = 1	rows [[Text("p")]]
+localtime	BEGIN	Begin
+localtime	DECLARE cur CURSOR FOR SELECT {w} FROM c WHERE id = 1	0A000|feature not supported: current time functions are not supported in this context
+localtime	FETCH 1 FROM cur	25P02|current transaction is aborted, commands ignored until end of transaction block
+localtime	COMMIT	25P02|current transaction is aborted, commands ignored until end of transaction block
+localtimestamp	SELECT {w} FROM c WHERE id = 1	rows [[Timestamp()]]
+localtimestamp	SELECT {w} AS v, x FROM c ORDER BY id	rows [[Timestamp(), Text("p")], [Timestamp(), Text("q")]]
+localtimestamp	SELECT {w}	rows [[Timestamp()]]
+localtimestamp	SELECT {w}(3) FROM c WHERE id = 1	rows [[Timestamp()]]
+localtimestamp	SELECT {w}() FROM c WHERE id = 1	42883|undefined function: function localtimestamp does not exist
+localtimestamp	SELECT {w}(99) FROM c WHERE id = 1	22023|timestamp precision must be between  and 
+localtimestamp	SELECT {w}::text FROM c WHERE id = 1	rows [[Text("-- ::.")]]
+localtimestamp	SELECT {w} AT TIME ZONE 'UTC' FROM c WHERE id = 1	rows [[TimestampTz()]]
+localtimestamp	SELECT extract(year FROM {w}) > 0 FROM c WHERE id = 1	42601|unsupported SQL syntax: expected keyword From, got Some(Punct('>'))
+localtimestamp	SELECT id FROM c WHERE {w} = {w}	rows [[SignedInteger()], [SignedInteger()]]
+localtimestamp	SELECT id FROM c WHERE x = {w}	42883|undefined function: operator does not exist: comparison operands must be both scalar, both text, both date/timestamp/timestamptz, both time, or both jsonb
+localtimestamp	SELECT id FROM c WHERE {w} IS NOT NULL	rows [[SignedInteger()], [SignedInteger()]]
+localtimestamp	SELECT id FROM c WHERE {w} IN ({w})	rows [[SignedInteger()], [SignedInteger()]]
+localtimestamp	SELECT id FROM c WHERE {w} BETWEEN {w} AND {w}	rows [[SignedInteger()], [SignedInteger()]]
+localtimestamp	SELECT count(*) FROM c GROUP BY {w}	rows [[Integer()], [Integer()]]
+localtimestamp	SELECT x FROM c ORDER BY {w}, x	rows [[Text("p")], [Text("q")]]
+localtimestamp	SELECT DISTINCT ON ({w}) x FROM c ORDER BY {w}	rows [[Text("p")]]
+localtimestamp	SELECT max({w}) FROM c	rows [[Timestamp()]]
+localtimestamp	SELECT count({w}) OVER (ORDER BY {w}) FROM c	rows [[Integer()], [Integer()]]
+localtimestamp	SELECT a.id, {w} FROM c a JOIN c b ON a.id = b.id ORDER BY a.id	42702|column reference "localtimestamp" is ambiguous
+localtimestamp	SELECT a.id FROM c a JOIN c b ON a.id = b.id AND {w} IS NOT NULL ORDER BY a.id	42601|unsupported SQL syntax: unsupported JOIN WHERE predicate shape
+localtimestamp	SELECT q.v FROM (SELECT {w} AS v FROM c WHERE id = 1) q	42601|unsupported SQL syntax: view body does not support expression projection items
+localtimestamp	WITH w AS (SELECT {w} AS v FROM c WHERE id = 1) SELECT v FROM w	42601|unsupported SQL syntax: view body does not support expression projection items
+localtimestamp	SELECT id FROM c WHERE id IN (SELECT id FROM c WHERE {w} IS NOT NULL)	rows [[SignedInteger()], [SignedInteger()]]
+localtimestamp	SELECT {w} FROM c WHERE id = 1 UNION ALL SELECT {w} FROM c WHERE id = 2	rows [[Timestamp()], [Timestamp()]]
+localtimestamp	SELECT max({w}) FROM c UNION ALL SELECT max({w}) FROM c	rows [[Timestamp()], [Timestamp()]]
+localtimestamp	VALUES ({w})	42601|unsupported SQL syntax: expected SELECT, SET, CREATE FUNCTION, or EXPLAIN, got Some(Ident("VALUES"))
+localtimestamp	SELECT CASE WHEN id = 1 THEN {w} ELSE {w} END FROM c	rows [[Timestamp()], [Timestamp()]]
+localtimestamp	SELECT coalesce({w}, {w}) FROM c WHERE id = 1	rows [[Timestamp()]]
+localtimestamp	SELECT ARRAY[{w}] FROM c WHERE id = 1	rows [[Array(Timestamp([Some()]))]]
+localtimestamp	INSERT INTO ev (id, d, ts) VALUES (1, {w}, {w}) USING OPERATION_ID 'v1'	22000|invalid input: column "d" type does not match the time function
+localtimestamp	INSERT INTO ev (id, n) VALUES (2, {w}) USING OPERATION_ID 'v2'	22000|invalid input: column "n" type does not match the time function
+localtimestamp	INSERT INTO ev (id, tm) VALUES (3, {w}) USING OPERATION_ID 'v3'	22000|invalid input: column "tm" type does not match the time function
+localtimestamp	INSERT INTO ev (id) SELECT id + 3 FROM c WHERE {w} IS NOT NULL USING OPERATION_ID 'v4'	Insert(InsertOutcome { rows_affected: , incremental: None })
+localtimestamp	UPDATE ev SET n = {w} WHERE id = 1 USING OPERATION_ID 'u1'	42804|datatype mismatch: column "n" cannot be assigned a value of a different type
+localtimestamp	UPDATE ev SET n = {w} FROM src WHERE ev.id = src.id USING OPERATION_ID 'u2'	42703|column does not exist: localtimestamp
+localtimestamp	INSERT INTO ev (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET n = {w} USING OPERATION_ID 'u3'	42804|datatype mismatch: column "n" cannot be assigned a value of a different type
+localtimestamp	MERGE INTO ev USING src ON ev.id = src.id WHEN MATCHED THEN UPDATE SET n = {w} USING OPERATION_ID 'm1'	42703|column does not exist: localtimestamp
+localtimestamp	UPDATE ev SET n = 'z' WHERE id = 1 RETURNING {w} USING OPERATION_ID 'u4'	Returning(ReturningOutcome { command: Update, rows_affected: , result: QueryResult { columns: [Computed { name: "localtimestamp", ty: Some(Timestamp) }], rows: [] } })
+localtimestamp	DELETE FROM ev WHERE n = {w} AND id = 9 USING OPERATION_ID 'd1'	42883|undefined function: operator does not exist: comparison operands must be both scalar, both text, both date/timestamp/timestamptz, both time, or both jsonb
+localtimestamp	CREATE TABLE ct AS SELECT {w} AS v FROM c USING OPERATION_ID 'c1'	CreateTableAs(CreateTableAsOutcome { skipped: false, populated: true, rows: Some() })
+localtimestamp	SELECT v FROM ct LIMIT 1	rows [[Timestamp()]]
+localtimestamp	COPY (SELECT {w} FROM c WHERE id = 1) TO STDOUT	42601|unsupported SQL syntax: expected SELECT, SET, CREATE FUNCTION, or EXPLAIN, got Some(Ident("COPY"))
+localtimestamp	CREATE TABLE df (id BIGINT PRIMARY KEY, v TEXT DEFAULT {w})	42601|unsupported SQL syntax: column "v" DEFAULT time function does not match the column type
+localtimestamp	INSERT INTO df (id) VALUES (1) USING OPERATION_ID 'f1'	42P01|undefined table: df
+localtimestamp	SELECT v IS NOT NULL FROM df	42601|unsupported SQL syntax: expected keyword From, got Some(Ident("IS"))
+localtimestamp	CREATE FUNCTION f() RETURNS TEXT AS {w}	CreateFunction { name: "f" }
+localtimestamp	SELECT f() FROM c WHERE id = 1	rows [[Text("-- ::.")]]
+localtimestamp	CREATE FUNCTION fs() RETURNS TEXT LANGUAGE sql AS $$ SELECT {w} $$	CreateFunction { name: "fs" }
+localtimestamp	SELECT fs()	0A000|feature not supported: unsupported type conversion in PL/pgSQL assignment
+localtimestamp	CREATE FUNCTION fp() RETURNS TEXT LANGUAGE plpgsql AS $$ BEGIN RETURN {w}; END $$	CreateFunction { name: "fp" }
+localtimestamp	SELECT fp()	0A000|feature not supported: unsupported type conversion in PL/pgSQL assignment
+localtimestamp	CREATE FUNCTION fd() RETURNS TEXT LANGUAGE plpgsql AS $$ DECLARE v text := {w}; BEGIN IF v IS NOT NULL THEN v := {w}; END IF; RETURN v; END $$	CreateFunction { name: "fd" }
+localtimestamp	SELECT fd()	0A000|feature not supported: unsupported type conversion in PL/pgSQL assignment
+localtimestamp	DO $$ BEGIN EXECUTE 'SELECT {w}'; END $$	Do
+localtimestamp	DO $$ BEGIN UPDATE c SET x = {w} WHERE id = 2; END $$	42804|datatype mismatch: column "x" cannot be assigned a value of a different type
+localtimestamp	SELECT x = 'q' FROM c WHERE id = 2	42601|unsupported SQL syntax: expected keyword From, got Some(Punct('='))
+localtimestamp	CREATE VIEW bv AS SELECT id, {w} FROM c	42601|unsupported SQL syntax: view body form is not supported
+localtimestamp	CREATE VIEW bw AS SELECT id FROM c WHERE {w} IS NOT NULL	42601|unsupported SQL syntax: view body form is not supported
+localtimestamp	SELECT * FROM bw ORDER BY id	42P01|undefined table: bw
+localtimestamp	ALTER TABLE c ADD CONSTRAINT ck CHECK (x <> {w})	42601|unsupported SQL syntax: CHECK constraint predicate must not call non-builtin function localtimestamp()
+localtimestamp	CREATE POLICY pol ON c USING (x <> {w})	0A000|feature not supported: current time functions are not supported in this context
+localtimestamp	CREATE INDEX bi ON c (id) WHERE x = {w}	42P17|functions in index predicate must be marked IMMUTABLE
+localtimestamp	CREATE INDEX be ON c ({w})	42P17|functions in index expression must be marked IMMUTABLE
+localtimestamp	SELECT x FROM c AS {w}	rows [[Text("p")], [Text("q")]]
+localtimestamp	SELECT x AS {w} FROM c WHERE id = 1	rows [[Text("p")]]
+localtimestamp	BEGIN	Begin
+localtimestamp	DECLARE cur CURSOR FOR SELECT {w} FROM c WHERE id = 1	0A000|feature not supported: current time functions are not supported in this context
+localtimestamp	FETCH 1 FROM cur	25P02|current transaction is aborted, commands ignored until end of transaction block
+localtimestamp	COMMIT	25P02|current transaction is aborted, commands ignored until end of transaction block
