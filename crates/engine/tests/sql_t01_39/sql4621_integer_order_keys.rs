@@ -475,3 +475,43 @@ fn every_entrance_treats_column_arithmetic_like_function_leading_keys() {
         assert_eq!(of("a / 2", "e1"), of("abs(a) / 2", "e2"), "{template}");
     }
 }
+
+/// `REAL` どうしの演算の式キーは単精度で丸め、単精度の範囲超えは `22003`。
+#[test]
+fn real_arithmetic_keys_use_single_precision() {
+    let path = unique_db_path("sql4621-real");
+    let _guard = CleanupGuard(path.clone());
+    let storage = Storage::open(&path).expect("open storage");
+    let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
+    ok(&core, "t1", "CREATE TABLE f (n INTEGER, r REAL, q REAL)");
+    // 2^24 + 1 は単精度で 2^24 へ丸まる（倍精度なら 2 行は別の値で、順序も逆になる）。
+    for (n, q) in [(1, 1), (2, 0)] {
+        ok(
+            &core,
+            "t1",
+            &format!(
+                "INSERT INTO f (n, r, q) VALUES ({n}, 16777216, {q}) USING OPERATION_ID 'f{n}'"
+            ),
+        );
+    }
+    let keys = |sql: &str| column(&query(&core, "t1", sql), 0);
+    let sql = "SELECT n FROM f ORDER BY r + q, n";
+    assert_eq!(keys(sql), vec![Some(1), Some(2)], "{sql}");
+    let sql = "SELECT DISTINCT ON (r + q) n FROM f";
+    assert_eq!(keys(sql), vec![Some(1)], "{sql}");
+    // 倍精度では有限でも単精度の範囲を超える。
+    ok(
+        &core,
+        "t1",
+        "INSERT INTO f (n, r, q) VALUES (3, 3e38, 0) USING OPERATION_ID 'f3'",
+    );
+    for sql in [
+        "SELECT n FROM f ORDER BY r + r",
+        "SELECT n FROM f ORDER BY r * r",
+        "SELECT DISTINCT ON (r + r) n FROM f",
+        "SELECT DISTINCT ON (r * r) n FROM f",
+    ] {
+        let err = run(&core, "t1", sql).expect_err(sql);
+        assert_eq!(err.wire_code(), "22003", "{sql}");
+    }
+}
