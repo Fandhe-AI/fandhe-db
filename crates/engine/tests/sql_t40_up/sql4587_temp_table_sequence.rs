@@ -229,7 +229,7 @@ fn schema_functions_resolve_on_the_permanent_side_without_consuming_twice() {
 
 /// 一時表の採番項目の `current_schemas` は、列引数が `0A000`、引数の個数の違反が `42883` で、
 /// どちらも採番の前に拒否する。定数の `NULL` で評価されない枝の中の呼び出しも同じ。
-// tracked: #4530
+// tracked: #3534
 #[test]
 fn invalid_schema_function_calls_are_rejected_before_consuming() {
     let (core, _g, mut s) = setup("sql4587_temp_schema_fn_args");
@@ -568,7 +568,7 @@ fn tenants_are_isolated() {
 }
 
 /// 一時表の他の経路と、永続表との混在は閉じたまま。いずれも値を消費しない。
-// tracked: #4587
+// tracked: #3534
 #[test]
 fn other_temp_paths_stay_rejected() {
     let (core, _g, mut s) = setup("sql4587_temp_rejected");
@@ -652,7 +652,7 @@ fn bind<'a>(
 }
 
 /// DDL を積んだ Tx は、簡易・DDL 前後の portal・Describe のいずれも `0A000` で、値を消費しない。
-// tracked: #4587
+// tracked: #3534
 #[test]
 fn ddl_in_transaction_closes_the_temp_scan() {
     let sql = "SELECT nextval('sq') FROM tt";
@@ -718,7 +718,7 @@ fn ddl_in_transaction_closes_the_temp_scan() {
     }
 }
 
-// tracked: #4587
+// tracked: #3534
 /// text の `||` は STRICT で、定数の `NULL` があれば採番しない（PostgreSQL 17.11 と同じ消費数）。
 #[test]
 fn constant_null_concat_does_not_consume() {
@@ -807,7 +807,7 @@ fn projection_parameter_is_rejected_before_binding() {
 /// Issue #4586: `DISTINCT ON` は、表の走査では採番と併用できず、FROM なしと定数枝ではキーの採番を
 /// 持てない。拒否は採番の前で、定数の `NULL` で呼ばれない採番の形でも同じ。一時表でも永続表でも
 /// 同じで、PostgreSQL 17.11 は受理する（`0A000` は本実装の差）。
-// tracked: #4586, #4587
+// tracked: #3534
 // intentional: docs/design/select-distinct-on.md
 #[test]
 fn distinct_on_with_sequences_rejects_before_consuming() {

@@ -159,7 +159,7 @@ fn join_conditions_accept_schema_functions() {
         assert_eq!(run(&core, &mut s, &sql), ids(&want), "{tail}");
     }
     // `ALL` は構文として受理しない。
-    // tracked: #4530
+    // tracked: #3534
     let sql = "SELECT a.id FROM public.n a JOIN public.m b ON a.id = b.id \
                WHERE a.ns = ALL (current_schemas(false))";
     let r = run(&core, &mut s, sql);
@@ -167,7 +167,7 @@ fn join_conditions_accept_schema_functions() {
 }
 
 /// JOIN の条件の添字は数値リテラルだけを受理する。列名を含む式は、左辺の表へ押し下げて解決せず拒否する。
-// tracked: #4530
+// tracked: #3534
 // intentional: docs/design/system-catalog-tenant-boundary.md
 #[test]
 fn join_subscript_accepts_only_numeric_literals() {
@@ -203,7 +203,7 @@ fn join_subscript_accepts_only_numeric_literals() {
 }
 
 /// CTE の本体と派生表の中の 2 関数はビュー本文の文法で閉じる。
-// tracked: #4530
+// tracked: #3534
 #[test]
 fn cte_body_and_derived_table_stay_closed() {
     let (core, _g) = world("sql4530-inner", false);
@@ -324,7 +324,7 @@ fn prepared_statement_follows_the_current_path() {
 
 /// 開かない文脈は固定文言で閉じ、何も作らず、行も変えない。定義の文脈は意図した拒否で、
 /// FROM のある文の裸の形は未対応。
-// tracked: #4530
+// tracked: #3534
 // intentional: docs/design/schema-tenant-namespace.md
 #[test]
 fn definition_and_write_contexts_stay_closed() {
@@ -1121,7 +1121,7 @@ fn keyword_probes() -> (EngineCore, crate::temp_db::CleanupGuard) {
 }
 
 /// `current_schemas` の引数は真偽の定数だけ。列名（引用付きの真偽語・`NULL` を含む）を定数として読まない。
-// tracked: #4530
+// tracked: #3534
 // intentional: docs/design/system-catalog-tenant-boundary.md
 #[test]
 fn column_names_are_not_read_as_boolean_constants() {
@@ -1221,7 +1221,7 @@ fn keyword_arguments_stay_constants() {
 }
 
 /// 引数の位置の `$n` は構文として受理しない（FROM の有無を問わない）。
-// tracked: #4530
+// tracked: #3534
 #[test]
 fn parameter_argument_is_not_accepted() {
     let (core, _g) = keyword_probes();
@@ -1287,7 +1287,7 @@ fn quoted_words_after_a_same_named_relation_stay_identifiers() {
 }
 
 /// `DISTINCT ON` の形も同じ境界に従う。定義は閉じ、最上位は受理し、CTE の本体・派生表・LATERAL の内側は閉じる。
-// tracked: #4530
+// tracked: #3534
 // intentional: docs/design/system-catalog-tenant-boundary.md
 #[test]
 fn distinct_on_forms_keep_the_same_boundaries() {
@@ -1335,7 +1335,7 @@ fn values_follow_reset_search_path() {
 }
 
 /// Issue #4586: `current_schema()` を内側で受理する入口（#4530）でも、`DISTINCT ON` は閉じたまま。
-// tracked: #4586
+// tracked: #3534
 // intentional: docs/design/select-distinct-on.md
 #[test]
 fn distinct_on_stays_closed_in_entries_that_accept_schema_functions() {
@@ -1599,7 +1599,7 @@ fn join_select_list_follows_path_and_uncommitted_schema() {
 }
 
 /// 受理しない形は固定の拒否に保ち、内部エラーにしない（内側・定義の文脈を含む）。
-// tracked: #4530
+// tracked: #3534
 #[test]
 fn join_select_list_closed_shapes() {
     let (core, _g) = world("sql4530-join-list-closed", false);
@@ -1636,7 +1636,7 @@ fn join_select_list_closed_shapes() {
 }
 
 /// 定数項目だけの選択リストでも、本文の `ORDER BY`・`USING` は列を選ぶ JOIN と同じ行数になる。
-// tracked: #4530
+// tracked: #3534
 #[test]
 fn join_constant_only_list_follows_the_column_form() {
     let (core, _g) = world("sql4530-join-const-only", false);
@@ -1671,7 +1671,7 @@ fn join_constant_only_list_follows_the_column_form() {
 }
 
 /// 一時表どうしの JOIN は列を選べば読めるが、定数項目を持つ形は一時側へ振り分けず閉じる。
-// tracked: #4530
+// tracked: #3534
 #[test]
 fn join_constant_items_stay_closed_on_temp_tables() {
     let (core, _g) = world("sql4530-join-const-temp", false);
@@ -1735,7 +1735,7 @@ fn join_ordinals_after_clause_named_columns_point_to_the_same_column() {
 
 /// 定数項目だけの選択リストでは、`having`・`group` という列の参照を句と数えない。
 /// 句の `GROUP BY`・`HAVING` は拒否のまま。
-// tracked: #4530
+// tracked: #3534
 #[test]
 fn join_constant_only_list_reads_clause_named_columns() {
     let (core, _g) = world("sql4530-join-const-clause-names", false);
@@ -1779,7 +1779,7 @@ fn join_constant_only_list_reads_clause_named_columns() {
 }
 
 /// `FROM` が派生表・`LATERAL` の JOIN は、定数項目が無ければ受理し、足すと拒否する。
-// tracked: #4530
+// tracked: #3534
 // intentional: docs/design/system-catalog-tenant-boundary.md
 #[test]
 fn join_constant_items_stay_closed_on_derived_and_lateral_sources() {
@@ -1871,7 +1871,7 @@ fn constant_item_diff(
 
 /// 本文の列は型（`VECTOR`・配列を含む）・項目の種類・キー・JOIN の種類によらず、定数項目の無い
 /// 同じ JOIN と同じ列メタ・行・エラーになる。
-// tracked: #4530
+// tracked: #3534
 #[test]
 fn join_select_list_carries_every_body_column_type() {
     let (core, _g) = world("sql4530-join-list-types", false);

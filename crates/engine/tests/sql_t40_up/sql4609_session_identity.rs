@@ -161,7 +161,7 @@ fn values_are_the_session_identity_in_reads() {
 }
 
 /// 裸の語は、同名の列があっても列の値を返さない（値になるか拒否になる）。
-// tracked: #4609
+// tracked: #3534
 #[test]
 fn bare_words_never_read_the_column_of_the_same_name() {
     let (core, _g, mut s) = world("sql4609-sentinel");
@@ -204,7 +204,7 @@ fn bare_words_never_read_the_column_of_the_same_name() {
         assert_eq!(run(&core, &mut s, sql), want, "{sql}");
     }
     // 式を読まない位置は、列の値も順序も返さず拒否する。
-    // tracked: #4609
+    // tracked: #3534
     for (sql, want) in [
         ("SELECT DISTINCT user FROM c", "0A000"),
         ("SELECT DISTINCT id, user FROM c", "0A000"),
@@ -309,7 +309,7 @@ fn bare_words_are_values_over_relations_exposing_the_column() {
         assert_eq!(run(&core, &mut s, &sql), ids(&[1, 2]), "{sql}");
     }
     // `LATERAL` の本文でも、左の表の列 `"user"` へは束縛しない。
-    // tracked: #4609
+    // tracked: #3534
     assert_eq!(
         code(
             &core,
@@ -529,7 +529,7 @@ fn column_name(meta: &ColumnMeta) -> &str {
 }
 
 /// JOIN の選択リストの語は値と列名になり、条件だけ・一覧だけに書いた値も同じ文で解決する。
-// tracked: #4609
+// tracked: #3534
 #[test]
 fn join_select_list_returns_the_session_value() {
     let (core, _g, mut s) = world("sql4609-join-list");
@@ -567,7 +567,7 @@ fn join_select_list_returns_the_session_value() {
         assert_eq!(names, columns, "{sql}");
     }
     // 語を含む式・語を指すキーは受理しない。
-    // tracked: #4609
+    // tracked: #3534
     for tail in [
         format!("SELECT user::text {from}"),
         format!("SELECT c.id, user {from} ORDER BY user"),
@@ -580,7 +580,7 @@ fn join_select_list_returns_the_session_value() {
 
 /// JOIN の選択リストの語は、その JOIN が `CREATE TABLE AS`・`INSERT ... SELECT`・派生表の
 /// 問い合わせになる形では受理せず、表も `OPERATION_ID` の記録も残さない。
-// tracked: #4609
+// tracked: #3534
 #[test]
 fn join_select_list_word_is_rejected_inside_another_statement() {
     let (core, _g, mut s) = world("sql4609-join-list-nested");
@@ -607,7 +607,7 @@ fn join_select_list_word_is_rejected_inside_another_statement() {
 
 /// `FROM` 内の `JOIN ... ON`・ファイル形 `INSERT` の `VALUES`・文字列リテラルでない下限の後の上限は、
 /// 語を受理せず副作用を残さない。
-// tracked: #4609
+// tracked: #3534
 #[test]
 fn unsupported_shapes_reject_the_value_without_side_effects() {
     let (core, _g, mut s) = world("sql4609-unsupported");
@@ -785,7 +785,7 @@ fn rejected_insert_values_leave_no_side_effects() {
     let table = "CREATE TABLE n (id BIGINT PRIMARY KEY, v VARCHAR(3), big BIGINT, \
                  t TEXT CHECK (t <> 'login_u'))";
     assert_eq!(code(&core, &mut s, table), "ok");
-    // tracked: #4609
+    // tracked: #3534
     for (sql, want) in [
         (
             "INSERT INTO n (id, big) VALUES (1, user) USING OPERATION_ID 'x'",
@@ -883,7 +883,7 @@ fn insert_values_hash_the_word_not_the_resolved_name() {
 }
 
 /// `INSTEAD OF INSERT` トリガを持つビューへの `VALUES` の語は拒否し、行を残さない。
-// tracked: #4609
+// tracked: #3534
 #[test]
 fn instead_of_view_insert_rejects_the_value() {
     let (core, _g, mut s) = world("sql4609-instead-of");
@@ -904,7 +904,7 @@ fn instead_of_view_insert_rejects_the_value() {
 }
 
 /// `SELECT` の JOIN の条件は `<>` を持たない（値でも定数でも同じ）。
-// tracked: #4609
+// tracked: #3534
 #[test]
 fn select_join_conditions_have_no_not_equal() {
     let (core, _g, mut s) = world("sql4609-join-ne");
@@ -915,7 +915,7 @@ fn select_join_conditions_have_no_not_equal() {
 }
 
 /// JOIN の条件は、列 比較 語とその左右を逆にした形を受理する。列が NULL の行は一致しない。
-// tracked: #4609
+// tracked: #3534
 #[test]
 fn join_conditions_compare_with_the_session_value() {
     let (core, _g, mut s) = world("sql4609-join");
@@ -957,7 +957,7 @@ fn join_conditions_compare_with_the_session_value() {
         assert_eq!(run(&core, &mut s, sql), want, "{sql}");
     }
     // 列を伴わない比較・語を含む式は受理しない。
-    // tracked: #4609
+    // tracked: #3534
     for predicate in [
         "user = 'x'",
         "user = user",
@@ -973,7 +973,7 @@ fn join_conditions_compare_with_the_session_value() {
 }
 
 /// 定義の文脈・定数式は拒否し、定義も行も残さず、同じ `OPERATION_ID` を使える。
-// tracked: #4609
+// tracked: #3534
 #[test]
 fn definitions_and_constant_positions_reject_without_side_effects() {
     let (core, _g, mut s) = world("sql4609-reject");
@@ -1062,7 +1062,7 @@ fn stored_keys_and_call_forms_are_rejected_like_postgres() {
 }
 
 /// 明示 Tx の中と拡張クエリの経路でも、定義は拒否して何も残さない。
-// tracked: #4609
+// tracked: #3534
 #[test]
 fn definitions_are_rejected_in_transactions_and_extended_queries() {
     let templates = [
@@ -1125,7 +1125,7 @@ fn trigger_when_codes(label: &str, conditions: &[&str]) -> Vec<String> {
 }
 
 /// 自テナントの SCHEMA の表のトリガでも、`WHEN` の値は拒否する。
-// tracked: #4609
+// tracked: #3534
 #[test]
 fn trigger_when_rejects_the_value() {
     let conditions = [
@@ -1152,7 +1152,7 @@ fn trigger_when_rejects_unqualified_columns() {
 }
 
 /// 名前の位置の裸の語は、普通の名前と同じに受理する（以前から動いていた文を変えない）。
-// tracked: #4609
+// tracked: #3534
 #[test]
 fn bare_words_in_name_positions_behave_like_ordinary_names() {
     let statements = [
@@ -1314,7 +1314,7 @@ fn values_combine_with_parameters() {
         assert_eq!(verdict(&got), want, "{sql}");
     }
     // `$n` の型は列から決めるため、値と直接比べる形は `current_schema() = $1` と同じく受理しない。
-    // tracked: #4609
+    // tracked: #3534
     for sql in [
         "SELECT k FROM d WHERE current_user = $1",
         "SELECT k FROM d WHERE current_schema() = $1",
@@ -1420,7 +1420,7 @@ fn values_follow_set_role_rename_and_drop() {
 }
 
 /// 同じ準備済み文は実行のたびに現在のロールの値を返す。`DECLARE` は拒否してカーソルを残さない。
-// tracked: #4609
+// tracked: #3534
 #[test]
 fn prepared_statements_follow_the_role_and_cursors_are_rejected() {
     let (core, _g, mut s) = role_world("sql4609-prepared");
@@ -1591,7 +1591,7 @@ const STATEMENT_HEADS: [&str; 49] = [
 ];
 
 /// 文の先頭になれる語で始まる式でも、値の位置の裸の語は拒否し、同名の変数を読まない。
-// tracked: #4609
+// tracked: #3534
 #[test]
 fn expressions_starting_with_a_statement_word_reject_the_value() {
     let (core, _g, mut s) = world("sql4609-heads");
@@ -1621,7 +1621,7 @@ fn expressions_starting_with_a_statement_word_reject_the_value() {
 }
 
 /// `PERFORM` の `FROM` の後は表の名前で、式の裸の語は値として拒否する。
-// tracked: #4609
+// tracked: #3534
 #[test]
 fn perform_reads_the_table_and_rejects_the_value() {
     for name in ["plain_w"].into_iter().chain(WORDS) {

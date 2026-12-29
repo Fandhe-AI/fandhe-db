@@ -737,7 +737,7 @@ fn distinct_on_grouped_contexts_and_from_less_over_simple_and_extended() {
 
 /// Issue #4586: FROM なしの隠しキーは列に現れず、拒否は Describe でも同じ SQLSTATE。
 // 式キーを持つ `set_config` の拒否は未対応の形、ほかは固定の拒否。
-// tracked: #4586
+// tracked: #3534
 // intentional: docs/design/select-distinct-on.md
 #[test]
 fn distinct_on_describe_hides_keys_and_rejects_like_execute() {
@@ -796,7 +796,7 @@ fn distinct_on_describe_hides_keys_and_rejects_like_execute() {
 /// JOIN の式キーは簡易・拡張クエリで同じ行を返し、隠しキーは Describe に現れない。拒否は
 /// 拡張クエリの Parse／Describe でも同じ SQLSTATE。alice の可視行は id=1 ja・id=2 en・id=3 ja・id=11 xx。
 // サブクエリ・ルーチンを含むキーは未対応の形。
-// tracked: #4586
+// tracked: #3534
 // intentional: docs/design/select-distinct-on.md
 #[test]
 fn distinct_on_join_expression_keys_over_simple_and_extended() {
@@ -917,7 +917,7 @@ fn distinct_on_join_quoted_keyword_column_keys_over_simple_and_extended() {
 /// JOIN の `GROUP BY` 併用の集計キー・式キーは簡易・拡張クエリで同じ行を返し、隠しキーは
 /// Describe に現れない。alice の可視行は id=1 ja・id=2 en・id=3 ja・id=11 xx。
 // 集計を含む式のキーは未対応の形。
-// tracked: #4586
+// tracked: #3534
 // intentional: docs/design/select-distinct-on.md
 #[test]
 fn distinct_on_join_group_by_keys_over_simple_and_extended() {

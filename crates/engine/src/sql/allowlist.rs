@@ -20483,7 +20483,7 @@ pub(crate) fn classify_view_body_opts(
     })
 }
 
-/// 裸の `current_user` 等を式として読まない位置の拒否（固定文言。tracked: #4609）。
+/// 裸の `current_user` 等を式として読まない位置の拒否（固定文言。tracked: #3534）。
 pub(crate) fn session_value_not_here() -> SqlSurfaceError {
     SqlSurfaceError::feature_not_supported(super::session_word::NOT_HERE)
 }
@@ -52443,7 +52443,7 @@ mod sequence_function_tests {
         assert_eq!(v.column_name(), "lastval");
     }
 
-    // tracked: #4587
+    // tracked: #3534
     #[test]
     fn rejects_other_shapes_fail_closed() {
         for (sql, code) in [
@@ -52864,7 +52864,7 @@ mod join_aggregate_key_tests {
     }
 
     // 集計を含む式のキーは未対応。
-    // tracked: #4586
+    // tracked: #3534
     // intentional: docs/design/select-distinct-on.md
     #[test]
     fn grouped_join_keys_accept_only_a_single_aggregate_call() {

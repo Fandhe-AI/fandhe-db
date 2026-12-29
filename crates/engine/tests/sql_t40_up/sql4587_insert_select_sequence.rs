@@ -347,7 +347,7 @@ fn migrated_setup(label: &str) -> (CleanupGuard, EngineCore, SessionState) {
     (guard, core, s)
 }
 
-// tracked: #4587
+// tracked: #3534
 #[test]
 fn write_stage_id_numbering_and_same_sequence() {
     let (_g, core, mut s) = migrated_setup("sql4587i_stage");
@@ -367,7 +367,7 @@ fn write_stage_id_numbering_and_same_sequence() {
     );
 
     // 同じ SEQUENCE は PostgreSQL の行ごとに交互の値にならないため拒否し、消費しない。
-    // tracked: #4587
+    // tracked: #3534
     for sql in [
         "INSERT INTO items (n, a) SELECT nextval('items_id_seq'), a FROM t",
         "INSERT INTO items (n, a) SELECT currval('items_id_seq'), a FROM t",
@@ -398,7 +398,7 @@ fn write_stage_id_numbering_and_same_sequence() {
 
 /// `id` を採番する SEQUENCE の呼び出しは、権限の無い主体には `0A000` ではなく `42501` を返す。列の値で
 /// 名前が決まる呼び出しは、指す先と権限に依らず同じ `0A000`。どちらも消費しない。
-// tracked: #4587
+// tracked: #3534
 #[test]
 fn privilege_is_checked_before_the_id_sequence_rejection() {
     let (_g, core, mut op) = migrated_setup("sql4587i_stage_priv");
@@ -464,7 +464,7 @@ fn a_table_requiring_id_is_rejected_before_consuming() {
 
 /// 省略した列の SEQUENCE の `DEFAULT`・IDENTITY は、`INSERT ... SELECT` の書き込み段が受けないため、
 /// 採番の前に拒否する。
-// tracked: #4587
+// tracked: #3534
 #[test]
 fn omitted_sequence_default_columns_are_rejected_before_consuming() {
     let (core, _g, mut s) = setup("sql4587i_default");
@@ -533,7 +533,7 @@ fn after_triggers_run_after_every_row_is_numbered() {
     }
 }
 
-// tracked: #4587
+// tracked: #3534
 #[test]
 fn before_triggers_are_rejected_before_consuming() {
     for (label, timing) in [
@@ -547,7 +547,7 @@ fn before_triggers_are_rejected_before_consuming() {
     }
 }
 
-// tracked: #4587
+// tracked: #3534
 #[test]
 fn before_update_trigger_closes_only_do_update() {
     let (core, _g, mut s) = setup("sql4587i_before_update");
@@ -672,7 +672,7 @@ fn failures_at_write_time_leave_no_rows_but_keep_the_values() {
     assert_eq!(next(&core, &mut s, "sq"), 17);
 }
 
-// tracked: #4587
+// tracked: #3534
 #[test]
 fn static_errors_consume_nothing() {
     let (core, _g, mut s) = setup("sql4587i_static");
@@ -763,7 +763,7 @@ fn describe_matches_execute_and_consumes_nothing() {
     }
 }
 
-// tracked: #4587
+// tracked: #3534
 #[test]
 fn procedural_bodies() {
     let (core, _g, mut s) = setup("sql4587i_bodies");
@@ -795,7 +795,7 @@ fn procedural_bodies() {
     assert_eq!(next(&core, &mut s, "sq"), 11);
 }
 
-// tracked: #4587
+// tracked: #3534
 #[test]
 fn trigger_function_bodies_stay_closed() {
     let (core, _g, mut s) = setup("sql4587i_trgbody");
@@ -819,7 +819,7 @@ fn trigger_function_bodies_stay_closed() {
 }
 
 /// `RETURNING` 付きの `ON CONFLICT` はトリガの発火が未結線のため、該当トリガがあれば採番の前に拒否する。
-// tracked: #4587
+// tracked: #3534
 #[test]
 fn upsert_returning_with_triggers_is_rejected_before_consuming() {
     for (label, timing, action) in [
@@ -974,7 +974,7 @@ fn row_security_off_is_rejected_before_consuming() {
 }
 
 /// `RETURNING` の式項目は、採番の前に `0A000`（定数の評価エラーを PostgreSQL は計画時に返す）。
-// tracked: #4587
+// tracked: #3534
 #[test]
 fn computed_returning_is_rejected_before_consuming() {
     let (core, _g, mut s) = setup_write_stage("sql4587i_ret_expr");
@@ -989,7 +989,7 @@ fn computed_returning_is_rejected_before_consuming() {
 
 /// 省略した `NOT NULL` 列（`DEFAULT` なし）と、それを参照する `EXCLUDED` の代入は、内側が 0 行でも採番の
 /// 前に `23502`（PostgreSQL は 1 行目で失敗し、0 行や衝突なしなら成功する）。
-// tracked: #4587
+// tracked: #3534
 #[test]
 fn omitted_not_null_columns_are_rejected_before_consuming() {
     let (core, _g, mut s) = setup("sql4587i_not_null");
@@ -1052,7 +1052,7 @@ fn rejected_upsert_conditions_consume_nothing() {
 }
 
 /// 書き込み段が `id` を採番する文は、`RETURNING` の式項目を採番の前に拒否する（0 行でも同じ）。
-// tracked: #4587
+// tracked: #3534
 #[test]
 fn computed_returning_with_stage_numbered_id_is_rejected_before_consuming() {
     let (_g, core, mut s) = migrated_setup("sql4587i_ret_computed");
@@ -1078,7 +1078,7 @@ fn computed_returning_with_stage_numbered_id_is_rejected_before_consuming() {
 }
 
 /// 残る拒否。どれも値を消費しない。`DISTINCT` と JOIN は素の `SELECT` と同じく構文段の `42601`。
-// tracked: #4587
+// tracked: #3534
 #[test]
 fn remaining_forms_are_rejected_without_consuming() {
     let (core, _g, mut s) = setup("sql4587i_reject");
@@ -1107,7 +1107,7 @@ fn remaining_forms_are_rejected_without_consuming() {
     assert_eq!(next(&core, &mut s, "sq"), 1);
 }
 
-// tracked: #4587
+// tracked: #3534
 #[test]
 fn transactions_with_ddl() {
     let (core, _g, mut s) = setup("sql4587i_ddl");
