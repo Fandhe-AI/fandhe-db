@@ -780,6 +780,38 @@ fn insert_values_hash_the_word_not_the_resolved_name() {
     );
 }
 
+/// `INSTEAD OF INSERT` トリガを持つビューへの `VALUES` の語は拒否し、行を残さない。
+// tracked: #4609
+#[test]
+fn instead_of_view_insert_rejects_the_value() {
+    let (core, _g, mut s) = world("sql4609-instead-of");
+    for sql in [
+        "CREATE SCHEMA s",
+        "CREATE TABLE s.t (id BIGINT PRIMARY KEY, body TEXT)",
+        "CREATE VIEW s.v AS SELECT id, body FROM s.t",
+        "CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$",
+        "CREATE TRIGGER tg INSTEAD OF INSERT ON s.v FOR EACH ROW EXECUTE FUNCTION f()",
+    ] {
+        assert_eq!(code(&core, &mut s, sql), "ok", "{sql}");
+    }
+    let insert = "INSERT INTO s.v (id, body) VALUES (40, user)";
+    assert_eq!(code(&core, &mut s, insert), "0A000");
+    // 同じ文の定数は受理するため、拒否は語だけが理由。
+    let literal = "INSERT INTO s.v (id, body) VALUES (40, 'x')";
+    assert_eq!(code(&core, &mut s, literal), "ok");
+}
+
+/// `SELECT` の JOIN の条件は `<>` を持たない（値でも定数でも同じ）。
+// tracked: #4609
+#[test]
+fn select_join_conditions_have_no_not_equal() {
+    let (core, _g, mut s) = world("sql4609-join-ne");
+    for predicate in ["d.x <> user", "d.x <> 'a'"] {
+        let sql = format!("SELECT d.k FROM d JOIN c ON d.k = c.id WHERE {predicate}");
+        assert_eq!(code(&core, &mut s, &sql), "42601", "{sql}");
+    }
+}
+
 /// JOIN の条件は、列 比較 語とその左右を逆にした形を受理する。列が NULL の行は一致しない。
 // tracked: #4609
 #[test]
@@ -830,6 +862,8 @@ fn join_conditions_compare_with_the_session_value() {
         "d.x = user || 'y'",
         "d.x = user::text",
         "user IS NULL",
+        "d.x IN (user, 'q')",
+        "user <> d.x",
     ] {
         let sql = format!("SELECT d.k FROM d JOIN c ON d.k = c.id WHERE {predicate}");
         assert_eq!(code(&core, &mut s, &sql), "0A000", "{sql}");

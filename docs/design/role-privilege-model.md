@@ -1063,6 +1063,7 @@ GRANT a, dep TO op WITH ADMIN TRUE; GRANT cr2, plain TO op WITH SET TRUE;
 | -- | -- | -- |
 | 値の型 | `name`（`current_catalog` も） | `text` |
 | `SELECT DISTINCT`・ウィンドウのキー | 受理 | `0A000` |
+| `SELECT` の JOIN の条件の `<>`（定数でも未対応） | 受理 | 語が右辺は `42601`、左辺は `0A000` |
 | JOIN の選択リストの語を含む式（`user::text` など）・条件の列を伴わない比較（`user = 'x'`）や `IN` リスト | 受理 | `0A000` |
 | 派生表・CTE・`LATERAL` の本文の選択リストなど、式を受理しない本文 | 受理 | `42601` |
 | `INSERT ... VALUES` の語を含む式 | 受理 | `user \|\| 'y'` は `0A000`、`upper(user)` は `42601` |
