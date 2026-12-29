@@ -107,8 +107,8 @@ pub(super) fn rewrite_keys(tail: &[Token], moved: &[Option<&str>]) -> Option<Vec
 }
 
 /// `tail` の深さ 0 に句としての `GROUP BY`・`HAVING` があるか。`group`・`having` は列名にも使うため、
-/// 後ろの並び（`BY`、JOIN の文法の `HAVING <項目名> <比較>`）で判定する。見落としても本文の `*` との
-/// 併用として `42601` になり、受理はしない。
+/// 後ろの並び（`BY`、JOIN の文法の `HAVING <項目名> <比較>`）で判定する。ここで拾わない形の `HAVING` は
+/// 呼び出し元が組む本文に残り、本文は列参照か `*` だけで集計を持たないため、本文の解析が `42601` にする。
 pub(super) fn has_grouping_clause(tail: &[Token]) -> bool {
     let mut depth = 0usize;
     for (i, token) in tail.iter().enumerate() {

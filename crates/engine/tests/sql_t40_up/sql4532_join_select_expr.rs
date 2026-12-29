@@ -298,6 +298,10 @@ fn other_select_list_forms_stay_rejected() {
         (join_v("current_schema(), a.s = 'a'"), "42601"),
         (join_v("a.s = 'a', row_number() OVER ()"), "42601"),
         (format!("SELECT a.s = 'a' {j} GROUP BY a.s"), "42601"),
+        (format!("SELECT a.s = 'a' {j} HAVING count(*) > 0"), "42601"),
+        (format!("SELECT a.s = 'a' {j} HAVING a.s = 'a'"), "42601"),
+        (format!("SELECT a.s = 'a' {j} HAVING s = 'a'"), "42601"),
+        (format!("SELECT a.s = 'a' {j} HAVING 1 = 1"), "42601"),
         (format!("SELECT a.s = 'a' AS e {j} ORDER BY e"), "42601"),
         (format!("SELECT a.s = 'a' {j} ORDER BY 1"), "42601"),
         // 別名が実在の列名でも、入力の列での並べ替えにはしない。
@@ -507,7 +511,7 @@ fn signed_and_oversized_constants_never_match_wrongly() {
         "a.big = 9007199254740993",
     ] {
         let out = run(&core, &mut s, &format!("SELECT {item} {j}"));
-        assert!(!out.contains("Bool(true)"), "{item}: {out}");
+        assert!(out.starts_with("22003|"), "{item}: {out}");
     }
     // PostgreSQL は符号より先に `::` を結合するため、符号付きの定数の型変換は受理しない。
     for item in [
