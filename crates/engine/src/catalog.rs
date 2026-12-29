@@ -18059,11 +18059,10 @@ impl Storage {
         if table.get(name)?.is_some() {
             return Err(CatalogError::TypeAlreadyExists(name.to_string()));
         }
-        let count = table.len()?;
-        if count >= MAX_ENUM_TYPES as u64 {
-            return Err(CatalogError::Invalid(format!(
-                "too many enum types registered: {count}"
-            )));
+        if table.len()? >= MAX_ENUM_TYPES as u64 {
+            return Err(CatalogError::ViewLimitExceeded(
+                "too many enum types".to_string(),
+            ));
         }
         table.insert(name, encoded)?;
         drop(table);

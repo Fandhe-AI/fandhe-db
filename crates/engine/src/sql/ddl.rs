@@ -5400,6 +5400,7 @@ fn map_create_type_error(e: CatalogError) -> SqlSurfaceError {
         CatalogError::Invalid(_) => {
             SqlSurfaceError::unsupported("invalid enum type definition in CREATE TYPE")
         }
+        CatalogError::ViewLimitExceeded(detail) => SqlSurfaceError::PayloadTooLarge { detail },
         CatalogError::WriteLockTimeout => crate::interrupt::lock_wait_error(),
         CatalogError::CommitFootprintUnrecordable => SqlSurfaceError::PayloadTooLarge {
             detail: "commit footprint limit exceeded".to_string(),
