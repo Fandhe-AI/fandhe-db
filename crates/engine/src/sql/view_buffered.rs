@@ -36,6 +36,7 @@ use super::allowlist::{
     SqlSurfaceError, ValidatedAggregate, ValidatedBufferedView, ValidatedScan,
 };
 use super::array_expand::SrfExpand;
+use super::cast::CastType;
 use super::cell_sort::{reorder, sort_rows, OrderClass, OrderKeyPlan};
 use super::exec::{Cell, ColumnMeta, QueryResult, ResultRow};
 use super::expr_program::StackValue;
@@ -45,7 +46,7 @@ use super::order_value::{
     NullPlacement, OrderValue,
 };
 use super::parser::{BoundAggregate, BoundOrderKey, BoundOrderTarget, BoundScan, BoundWindowItem};
-use super::udf_call::{ExprValue, UdfRegistry};
+use super::udf_call::{BinOp, Expr, ExprValue, UdfRegistry};
 use super::window::{window_result_type, CellWindowEvaluator};
 
 /// 列メタデータの名前（疑似列 `id` は `"id"`）。
@@ -625,6 +626,7 @@ fn plan_rows(
 /// 本文の列を内部名で受ける層（`SelectSrf`・`JoinWindow`）の並べ替え・窓のキーを、束縛の前に型で
 /// 確かめる。束縛器へ任せると内部名がエラー文に出て、`VECTOR`・配列は「列が無い」になるため、
 /// 利用者の列名で素の走査と同じエラーを返す。判定は型だけで、行には依存しない（Issue #4533）。
+/// `JoinWindow` は `<列> = <定数>` の列型もここで確かめる（`check_equality_operand_types`）。
 fn check_internal_sort_keys(
     body_columns: &[ColumnMeta],
     view: &ValidatedBufferedView,
@@ -637,7 +639,10 @@ fn check_internal_sort_keys(
             &spec.input_names,
             Some((spec, srf_input_columns(body_columns, spec, udfs)?)),
         ),
-        None if view.origin == BufferedOrigin::JoinWindow => (&view.column_aliases, None),
+        None if view.origin == BufferedOrigin::JoinWindow => {
+            check_equality_operand_types(body_columns, view, rows)?;
+            (&view.column_aliases, None)
+        }
         None => return Ok(()),
     };
     // 内部名から、利用者に見える名前と型を引く（該当しない名前は束縛段の判定に任せる）。
@@ -666,6 +671,72 @@ fn check_internal_sort_keys(
     for key in order_keys.chain(rows.order_by.iter().map(|k| &k.column)) {
         if let Some((name, ty)) = resolve(key) {
             super::parser::check_order_key_type(name, ty)?;
+        }
+    }
+    Ok(())
+}
+
+/// `JoinWindow` の `<列> = <定数>` の列の型を、束縛より前に確かめる。`VECTOR`・配列は束縛器が
+/// 「列が無い」として内部名を文言に出すため、対象外の型は固定の `0A000` にする。判定は型だけ。
+fn check_equality_operand_types(
+    body_columns: &[ColumnMeta],
+    view: &ValidatedBufferedView,
+    rows: &BufferedRows,
+) -> Result<(), SqlSurfaceError> {
+    let Projection::Items(items) = &rows.projection else {
+        return Ok(());
+    };
+    for item in items {
+        let SelectItem::Expr {
+            expr:
+                Expr::Binary {
+                    op: BinOp::Eq,
+                    lhs,
+                    rhs,
+                },
+            ..
+        } = item
+        else {
+            continue;
+        };
+        let Expr::Ident(internal) = lhs.as_ref() else {
+            continue;
+        };
+        let ty = view
+            .column_aliases
+            .iter()
+            .position(|n| n == internal)
+            .and_then(|i| body_columns.get(i))
+            .and_then(meta_type);
+        if !matches!(
+            ty,
+            Some(
+                ColumnType::Text
+                    | ColumnType::Varchar(_)
+                    | ColumnType::Bpchar(_)
+                    | ColumnType::SmallInt
+                    | ColumnType::Integer
+                    | ColumnType::BigInt
+            )
+        ) {
+            return Err(SqlSurfaceError::feature_not_supported(
+                "only text and integer columns can be compared in a JOIN select list",
+            ));
+        }
+        // PostgreSQL は `character(n) = varchar` で定数側の末尾の空白も無視するが、式の評価は
+        // 無視しないため拒否する。
+        if matches!(ty, Some(ColumnType::Bpchar(_)))
+            && matches!(
+                rhs.as_ref(),
+                Expr::Cast {
+                    ty: CastType::Varchar(_),
+                    ..
+                }
+            )
+        {
+            return Err(SqlSurfaceError::feature_not_supported(
+                "a character column cannot be compared with a varchar constant in a JOIN select list",
+            ));
         }
     }
     Ok(())

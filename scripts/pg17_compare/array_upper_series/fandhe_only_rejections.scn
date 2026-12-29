@@ -41,3 +41,36 @@ S
 P r3 SELECT a.id FROM r4532 AS a JOIN (SELECT id FROM r4532) AS d ON a.id = d.id WHERE a.f = $1
 B pr3 r3 t
 S
+# Issue #4532: JOIN の選択リストの式で、PostgreSQL 17 は受理し、本 DB は拒否する形。
+Q CREATE TABLE o4532 (id integer primary key, n integer, s text, big bigint, c char(3), f boolean)
+Q INSERT INTO o4532 (id, n, s, big, c, f) VALUES (1, 10, 'a', 9007199254740993, 'a', true)
+Q SELECT a.c = 'a '::varchar FROM o4532 AS a JOIN o4532 AS b ON a.id = b.id
+Q SELECT a.f = 'true' FROM o4532 AS a JOIN o4532 AS b ON a.id = b.id
+Q SELECT a.n = 'pg_catalog.array_in'::regproc FROM o4532 AS a JOIN o4532 AS b ON a.id = b.id
+Q SELECT a.s = 'pg_catalog.array_in'::regproc FROM o4532 AS a JOIN o4532 AS b ON a.id = b.id
+Q SELECT a.big = 9007199254740992 FROM o4532 AS a JOIN o4532 AS b ON a.id = b.id
+Q SELECT a.s <> 'a' FROM o4532 AS a JOIN o4532 AS b ON a.id = b.id
+Q SELECT 'a' = a.s FROM o4532 AS a JOIN o4532 AS b ON a.id = b.id
+Q SELECT a.s = b.s FROM o4532 AS a JOIN o4532 AS b ON a.id = b.id
+Q SELECT a.n = 1.5 FROM o4532 AS a JOIN o4532 AS b ON a.id = b.id
+Q SELECT a.s = 'a' AS e FROM o4532 AS a JOIN o4532 AS b ON a.id = b.id ORDER BY e
+Q SELECT a.s = 'a' FROM o4532 AS a JOIN o4532 AS b ON a.id = b.id ORDER BY 1
+Q SELECT s = 'a' FROM o4532
+P x1 SELECT a.s = $1 FROM o4532 AS a JOIN o4532 AS b ON a.id = b.id
+B px1 x1 a
+E px1
+S
+# Issue #4532: 符号付きの定数の型変換・2^53 の境界・`*` との併用。
+Q CREATE TABLE o4532x (id integer primary key, sm smallint, n integer, s text)
+Q INSERT INTO o4532x (id, sm, n, s) VALUES (1, 1, -5, 'a')
+Q SELECT a.s = -5::text FROM o4532x AS a JOIN o4532x AS b ON a.id = b.id ORDER BY a.id
+Q SELECT a.sm = -32768::smallint FROM o4532x AS a JOIN o4532x AS b ON a.id = b.id ORDER BY a.id
+Q SELECT a.n = -5::integer FROM o4532x AS a JOIN o4532x AS b ON a.id = b.id ORDER BY a.id
+Q SELECT a.n = -5::text FROM o4532x AS a JOIN o4532x AS b ON a.id = b.id ORDER BY a.id
+Q CREATE TABLE w4532 (id integer primary key, big bigint)
+Q INSERT INTO w4532 (id, big) VALUES (1, 9007199254740992)
+Q SELECT a.big = 9007199254740993::bigint FROM w4532 AS a JOIN w4532 AS b ON a.id = b.id
+Q SELECT a.big = '9007199254740993'::bigint FROM w4532 AS a JOIN w4532 AS b ON a.id = b.id
+Q SELECT a.big = '9007199254740993' FROM w4532 AS a JOIN w4532 AS b ON a.id = b.id
+Q SELECT a.big = 9007199254740993 FROM w4532 AS a JOIN w4532 AS b ON a.id = b.id
+Q SELECT a.*, a.s = 'a' FROM o4532x AS a JOIN o4532x AS b ON a.id = b.id ORDER BY a.id
