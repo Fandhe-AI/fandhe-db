@@ -21,6 +21,7 @@
 
 use crate::storage::change_log::CaptureWriteTxn as _;
 use std::fmt;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use redb::{ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
@@ -66,6 +67,8 @@ pub(crate) mod rowid_alloc;
 #[cfg(test)]
 mod rowid_gate_tests;
 pub(crate) mod sequence;
+#[cfg(test)]
+mod table_count_tests;
 // SCHEMA（テナント内側の名前空間）のカタログ（TABLE-27・Issue #1713。設計記録:
 // `docs/design/schema-tenant-namespace.md`）。`public` は仮想 SCHEMA で行を持たない。
 #[allow(dead_code)]
@@ -6689,44 +6692,33 @@ fn drop_targets_with_dependents_in_txn(
         .iter()
         .map(|v| format!("{v}\n").into_bytes())
         .collect();
-    let candidates: Vec<(String, Vec<u8>)> = {
-        let table = match write_txn.open_table_logged(CATALOG_TABLE) {
-            Ok(t) => t,
-            Err(redb::TableError::TableDoesNotExist(_)) => {
-                return Ok((view_dependent, HashSet::new()));
-            }
-            Err(e) => return Err(e.into()),
-        };
-        let mut candidates = Vec::new();
-        for entry in table.iter()? {
-            if interruptible {
-                crate::interrupt::check_reason_at("drop_deps_catalog")
-                    .map_err(CatalogError::Interrupted)?;
-            }
-            let (key, value) = entry?;
-            // 削除対象の子は依存に数えないため decode 不要。
-            if target_set.contains(key.value()) {
-                continue;
-            }
-            if !prefixes.iter().any(|p| value.value().starts_with(p)) {
-                continue;
-            }
-            if candidates.len() >= MAX_LIST_TABLES {
-                return Err(CatalogError::Invalid(format!(
-                    "too many tables: exceeds {MAX_LIST_TABLES}"
-                )));
-            }
-            candidates.push((key.value().to_string(), value.value().to_vec()));
-        }
-        candidates
-    };
     let mut fk_dependent: HashSet<String> = HashSet::new();
-    for (name, bytes) in candidates {
+    let table = match write_txn.open_table_logged(CATALOG_TABLE) {
+        Ok(t) => t,
+        Err(redb::TableError::TableDoesNotExist(_)) => {
+            return Ok((view_dependent, fk_dependent));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    // 値を溜めず 1 件ずつ復号する（FK を持つ表の総数では失敗しない。結果は `targets` の部分集合）。
+    for entry in table.iter()? {
+        if interruptible {
+            crate::interrupt::check_reason_at("drop_deps_catalog")
+                .map_err(CatalogError::Interrupted)?;
+        }
+        let (key, value) = entry?;
+        // 削除対象の子は依存に数えないため decode 不要。
+        if target_set.contains(key.value()) {
+            continue;
+        }
+        if !prefixes.iter().any(|p| value.value().starts_with(p)) {
+            continue;
+        }
         if interruptible {
             crate::interrupt::check_reason_at("drop_deps_fk").map_err(CatalogError::Interrupted)?;
         }
         let mut resolve = |type_name: &str| get_enum_type_in_write_txn(write_txn, type_name);
-        let schema = decode_schema_with_resolver(&name, &bytes, &mut resolve)?;
+        let schema = decode_schema_with_resolver(key.value(), value.value(), &mut resolve)?;
         for fk in &schema.foreign_keys {
             if target_set.contains(fk.parent_table.as_str()) {
                 fk_dependent.insert(fk.parent_table.clone());
@@ -19455,18 +19447,15 @@ impl Storage {
         table_generation_in_txn(&read_txn, table_name)
     }
 
-    /// 定義済みテーブル名の一覧をスナップショット読み取りで返す。件数上限
+    /// 定義済みテーブル名の一覧をスナップショット読み取りで返す。返す件数が上限
     /// （[`MAX_LIST_TABLES`]）を超える場合は `Err`（無制限 `Vec` 確保を防ぐ）。
     ///
     /// 返すのは `public`（裸の名前）の表だけで、SCHEMA 配下の表の内部キー（`#<id>.<name>`。
     /// TABLE-27・Issue #1717）は含めない（他テナントの SCHEMA 配下の表名・内部 ID を、一覧を
-    /// 取得できる呼び出し元へ漏らさないため。P0）。カタログ全体の走査が要る内部処理は
-    /// `list_tables_in_txn` を直接使う。
+    /// 取得できる呼び出し元へ漏らさないため。P0）。
     pub fn list_tables(&self) -> Result<Vec<String>> {
         let read_txn = self.db().begin_read()?;
-        let mut names = list_tables_in_txn(&read_txn)?;
-        names.retain(|n| !n.starts_with('#'));
-        Ok(names)
+        list_tables_in_txn(&read_txn)
     }
 
     /// テーブルスコープで 1 行挿入する（TASK-146、対象ビヘイビア: EXT-1, EXT-2）。
@@ -20679,11 +20668,46 @@ pub(crate) struct NamedConstraintHit {
     pub(crate) fk_deferrable: Option<bool>,
 }
 
+/// [`CATALOG_TABLE`] をキー順にたどり、`select` が真の表だけを復号して `visit` へ 1 件ずつ渡す（溜めないため、
+/// 表の総数で失敗しない）。1 件ごとの順は `site` の確認点（間引き付き）・キーの検証・`select`・復号・`visit`。
+/// 復号は `require_live = false`（`DROP COLUMN` 直後の生存列 0 本の表も読む）。`visit` の間は
+/// `CATALOG_TABLE` を開いたままなので、`visit` の中で開いてはならない（`TableAlreadyOpen`）。
+/// 読み取り集合には記録しないため、必要なら呼び出し元が記録する。
+fn visit_table_schemas(
+    src: &impl crate::storage::read_source::ReadSource,
+    site: Option<&'static str>,
+    select: &mut dyn FnMut(&str) -> Result<bool>,
+    visit: &mut dyn FnMut(&str, TableSchema) -> Result<ControlFlow<()>>,
+) -> Result<()> {
+    let table = match src.open_table(CATALOG_TABLE) {
+        Ok(t) => t,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    for entry in table.iter()? {
+        if let Some(site) = site {
+            crate::interrupt::check_reason_at(site).map_err(CatalogError::Interrupted)?;
+        }
+        let (key, value) = entry?;
+        let key = key.value();
+        validate_relation_key(key)?;
+        if !select(key)? {
+            continue;
+        }
+        let mut resolve = |name: &str| get_enum_type_in_read_txn(src, name);
+        let schema = decode_schema_with_resolver_impl(key, value.value(), &mut resolve, false)?;
+        if visit(key, schema)?.is_break() {
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// `names` のいずれかを制約名に持つ主キー・UNIQUE・CHECK・外部キーを、`public` の関係と `tenant_id` 自身の
 /// SCHEMA 配下の関係から 1 回の走査で集める（`SET CONSTRAINTS` の名前解決。Issue #4242）。他テナントの
-/// SCHEMA 配下の関係は、復号する前にキーだけで捨てる（存在も件数も観測できない）。カタログの走査は
-/// [`MAX_LIST_TABLES`] で打ち切り、`site` の確認点で文の期限・切断を確認する。読み取り集合へは記録しない
-/// （呼び出し元が `ReadSetScope` の外で呼ぶ）。
+/// SCHEMA 配下の関係は、復号する前にキーだけで捨てる（存在も件数も観測できない）。表の総数では失敗せず、
+/// 一致した制約を持つ関係が [`MAX_LIST_TABLES`] を超えた場合だけ `Err`。`set_constraints_scan` の確認点で
+/// 文の期限・切断を確認する。ワイルドカードは記録せず、見える関係だけを読み取り集合へ記録する。
 pub(crate) fn find_constraints_by_name_in_txn(
     read_txn: &impl crate::storage::read_source::ReadSource,
     tenant_id: &str,
@@ -20694,88 +20718,76 @@ pub(crate) fn find_constraints_by_name_in_txn(
         return Ok(hits);
     }
     let own_schemas = namespace::schema_names_for_tenant_in_txn(read_txn, tenant_id)?;
-    let keys: Vec<String> = {
-        let table = match read_txn.open_table(CATALOG_TABLE) {
-            Ok(t) => t,
-            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(hits),
-            Err(e) => return Err(e.into()),
-        };
-        let mut keys = Vec::new();
-        for (scanned, entry) in table.iter()?.enumerate() {
-            crate::interrupt::check_reason_at("set_constraints_scan")
-                .map_err(CatalogError::Interrupted)?;
-            if scanned >= MAX_LIST_TABLES {
-                return Err(CatalogError::Invalid(format!(
-                    "too many tables: exceeds {MAX_LIST_TABLES}"
-                )));
-            }
-            let (key, _) = entry?;
-            let key = key.value();
-            match namespace::RelationKey::parse(key)? {
-                namespace::RelationKey::Public(_) => keys.push(key.to_string()),
-                namespace::RelationKey::InSchema { schema_id, .. }
-                    if own_schemas.contains_key(&schema_id) =>
-                {
-                    keys.push(key.to_string());
+    let mut matched_relations = 0usize;
+    visit_table_schemas(
+        read_txn,
+        Some("set_constraints_scan"),
+        &mut |key| {
+            let visible = match namespace::RelationKey::parse(key)? {
+                namespace::RelationKey::Public(_) => true,
+                namespace::RelationKey::InSchema { schema_id, .. } => {
+                    own_schemas.contains_key(&schema_id)
                 }
-                namespace::RelationKey::InSchema { .. } => {}
+            };
+            if visible {
+                crate::sql::read_set::record(key);
+                crate::interrupt::check_reason_at("set_constraints_scan")
+                    .map_err(CatalogError::Interrupted)?;
             }
-        }
-        keys
-    };
-    for key in keys {
-        crate::interrupt::check_reason_at("set_constraints_scan")
-            .map_err(CatalogError::Interrupted)?;
-        let schema_id = match namespace::RelationKey::parse(&key)? {
-            namespace::RelationKey::Public(_) => None,
-            namespace::RelationKey::InSchema { schema_id, .. } => Some(schema_id),
-        };
-        let schema = get_table_schema_in_txn_impl(read_txn, &key, false)?;
-        let mut push = |name: &str, fk_deferrable: Option<bool>| {
-            if names.contains(name) {
-                hits.push(NamedConstraintHit {
-                    schema_id,
-                    name: name.to_string(),
-                    relation_key: key.clone(),
-                    fk_deferrable,
-                });
+            Ok(visible)
+        },
+        &mut |key, schema| {
+            let schema_id = match namespace::RelationKey::parse(key)? {
+                namespace::RelationKey::Public(_) => None,
+                namespace::RelationKey::InSchema { schema_id, .. } => Some(schema_id),
+            };
+            let before = hits.len();
+            let mut push = |name: &str, fk_deferrable: Option<bool>| {
+                if names.contains(name) {
+                    hits.push(NamedConstraintHit {
+                        schema_id,
+                        name: name.to_string(),
+                        relation_key: key.to_string(),
+                        fk_deferrable,
+                    });
+                }
+            };
+            if let Some(pk) = schema.primary_key_constraint_name_effective() {
+                push(&pk, None);
             }
-        };
-        if let Some(pk) = schema.primary_key_constraint_name_effective() {
-            push(&pk, None);
-        }
-        for u in schema.unique_constraints() {
-            push(u.name(), None);
-        }
-        for c in schema.checks() {
-            push(&c.name, None);
-        }
-        for fk in schema.foreign_keys() {
-            push(
-                fk.name(),
-                Some(!matches!(
-                    fk.deferrability(),
-                    ForeignKeyDeferrability::NotDeferrable
-                )),
-            );
-        }
-    }
+            for u in schema.unique_constraints() {
+                push(u.name(), None);
+            }
+            for c in schema.checks() {
+                push(&c.name, None);
+            }
+            for fk in schema.foreign_keys() {
+                push(
+                    fk.name(),
+                    Some(!matches!(
+                        fk.deferrability(),
+                        ForeignKeyDeferrability::NotDeferrable
+                    )),
+                );
+            }
+            if hits.len() > before {
+                matched_relations += 1;
+                if matched_relations > MAX_LIST_TABLES {
+                    return Err(CatalogError::Invalid(format!(
+                        "too many tables: exceeds {MAX_LIST_TABLES}"
+                    )));
+                }
+            }
+            Ok(ControlFlow::Continue(()))
+        },
+    )?;
     Ok(hits)
 }
 
-/// [`Storage::list_tables`] が共有するトランザクションスコープの実装本体。
+/// [`Storage::list_tables`] の本体。`public`（裸の名前）の表だけを返し、件数の上限も `public` だけで数える
+/// （他テナントの SCHEMA 配下の表の数で成否を変えない）。
 fn list_tables_in_txn(
     read_txn: &impl crate::storage::read_source::ReadSource,
-) -> Result<Vec<String>> {
-    list_tables_with(read_txn, None)
-}
-
-/// [`list_tables_in_txn`] の本体。`site` が `Some` ならカタログの走査中にその名前の確認点（間引き付き）で
-/// 文の期限・切断検出を確認する（Issue #3552 の SET SCHEMA、Issue #3647 の `DROP SEQUENCE` の依存確認用。
-/// 確認点の名前は入口ごとに分け、試験でどの走査かを識別する。他の呼び出し元は `None` で従来どおり中断しない）。
-fn list_tables_with(
-    read_txn: &impl crate::storage::read_source::ReadSource,
-    site: Option<&'static str>,
 ) -> Result<Vec<String>> {
     // カタログ全体の列挙は参照先を確定できない読み取り（読み取り集合ではワイルドカード。Issue #2404）。
     crate::sql::read_set::record_wildcard();
@@ -20786,21 +20798,18 @@ fn list_tables_with(
     };
     let mut names = Vec::new();
     for entry in table.iter()? {
-        if let Some(site) = site {
-            crate::interrupt::check_reason_at(site).map_err(CatalogError::Interrupted)?;
-        }
         let (key, _value) = entry?;
+        let name = key.value();
+        // 手書きの不正なキーを一覧へ紛れ込ませない（fail-closed）。
+        validate_relation_key(name)?;
+        if name.starts_with('#') {
+            continue;
+        }
         if names.len() >= MAX_LIST_TABLES {
             return Err(CatalogError::Invalid(format!(
                 "too many tables: exceeds {MAX_LIST_TABLES}"
             )));
         }
-        let name = key.value();
-        // `get_table_schema_in_txn` と同じ検証をここでも通す。通常経路で書かれるキーは
-        // すべて `create_table` の `validate_schema` を経ているため常に合法だが、
-        // 手書きの不正データが直接 redb へ書き込まれていた場合に、そのまま
-        // 一覧へ紛れ込ませない（`decode_schema` と同じ fail-closed 方針）。
-        validate_relation_key(name)?;
         names.push(name.to_string());
     }
     Ok(names)
@@ -21659,8 +21668,8 @@ fn resolve_foreign_keys_in_txn(
 /// （`constraint::enforce_referencing_rows_in_txn` 経由の DELETE／TRUNCATE／
 /// キー UPDATE）と `DROP TABLE` の依存検査（`2BP01`）が効かなくなる fail-open
 /// 経路になる。
-/// [`MAX_LIST_TABLES`] を超える v8／v9／v10／v11 エントリは無制限 `Vec` 確保を
-/// 避けて `Err`。呼び出し元は `CATALOG_TABLE` のハンドルを保持していない状態で
+/// 表の総数では失敗せず、参照している子表が [`MAX_LIST_TABLES`] を超えた場合だけ
+/// `Err`。呼び出し元は `CATALOG_TABLE` のハンドルを保持していない状態で
 /// 呼ぶこと。
 pub(crate) fn referencing_foreign_keys_in_txn(
     write_txn: &redb::WriteTransaction,
@@ -21693,42 +21702,42 @@ pub(crate) fn referencing_foreign_keys_with(
         .iter()
         .map(|v| format!("{v}\n").into_bytes())
         .collect();
-    let candidates: Vec<(String, Vec<u8>)> = {
-        let table = match write_txn.open_table_logged(CATALOG_TABLE) {
-            Ok(t) => t,
-            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
-            Err(e) => return Err(e.into()),
-        };
-        let mut candidates = Vec::new();
-        for entry in table.iter()? {
-            if interruptible {
-                crate::interrupt::check_reason_at("referencing_fks_scan")
-                    .map_err(CatalogError::Interrupted)?;
-            }
-            let (key, value) = entry?;
-            if !prefixes.iter().any(|p| value.value().starts_with(p)) {
-                continue;
-            }
-            if candidates.len() >= MAX_LIST_TABLES {
-                return Err(CatalogError::Invalid(format!(
-                    "too many tables: exceeds {MAX_LIST_TABLES}"
-                )));
-            }
-            candidates.push((key.value().to_string(), value.value().to_vec()));
-        }
-        candidates
+    let table = match write_txn.open_table_logged(CATALOG_TABLE) {
+        Ok(t) => t,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
     };
+    // 値を溜めず 1 件ずつ復号し、上限は実際に参照している子表の数で数える（FK は同じ所属の中だけで
+    // 張れるため、他テナントの SCHEMA 配下の表はこの数に入らない）。
     let mut referencing = Vec::new();
-    for (name, bytes) in candidates {
+    let mut children = 0usize;
+    for entry in table.iter()? {
+        if interruptible {
+            crate::interrupt::check_reason_at("referencing_fks_scan")
+                .map_err(CatalogError::Interrupted)?;
+        }
+        let (key, value) = entry?;
+        if !prefixes.iter().any(|p| value.value().starts_with(p)) {
+            continue;
+        }
         if interruptible {
             crate::interrupt::check_now_at("referencing_fks_decode")
                 .map_err(CatalogError::Interrupted)?;
         }
         let mut resolve = |type_name: &str| get_enum_type_in_write_txn(write_txn, type_name);
-        let schema = decode_schema_with_resolver(&name, &bytes, &mut resolve)?;
+        let schema = decode_schema_with_resolver(key.value(), value.value(), &mut resolve)?;
+        let before = referencing.len();
         for fk in &schema.foreign_keys {
             if fk.parent_table == parent_table {
                 referencing.push((schema.clone(), fk.clone()));
+            }
+        }
+        if referencing.len() > before {
+            children += 1;
+            if children > MAX_LIST_TABLES {
+                return Err(CatalogError::Invalid(format!(
+                    "too many tables: exceeds {MAX_LIST_TABLES}"
+                )));
             }
         }
     }
