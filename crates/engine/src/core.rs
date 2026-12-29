@@ -1835,7 +1835,8 @@ pub struct EngineCore {
     dml_limits: crate::sql::parser::DmlLimits,
     /// スキーマ定義系の上限（列数・配列要素数・ENUM ラベル数・オブジェクト数。#1548・#4551）。
     /// 差し替えは [`Self::with_schema_limits`] のみ（起動時 1 回）。定義が増える DDL の
-    /// 実行段（`sql::ddl`）にだけ効き、永続化済みデータの読み出しには効かない。
+    /// 実行段（`sql::ddl`）に効き、オブジェクト数の上限はカタログの write txn と matview の
+    /// 作成経路で判定する。永続化済みデータの読み出しには効かない。
     schema_limits: crate::schema_limits::SchemaLimits,
     /// 1 文あたりの総走査行数上限（Issue #1549。起動時 CLI `--max-scanned-rows`）。
     /// 差し替えは [`Self::with_scan_limits`] のみ（起動時 1 回）。原子経路の述語形
@@ -4867,9 +4868,10 @@ impl EngineCore {
     }
 
     /// スキーマ定義系の上限（[`crate::schema_limits::SchemaLimits`]）を差し替えた
-    /// ビルダーを返す（Issue #1548）。`wire-server` の起動時 CLI フラグ
-    /// （`--max-table-columns`・`--max-array-elements`・`--max-enum-labels`）から
-    /// のみ呼ぶ。未呼び出しならハード上限と同値の既定（現行挙動）。
+    /// ビルダーを返す（Issue #1548・#4551）。`wire-server` の起動時 CLI フラグ
+    /// （`--max-table-columns`・`--max-array-elements`・`--max-enum-labels`・
+    /// `--max-catalog-objects-per-tenant`・`--max-public-catalog-objects`）の反映に使う。
+    /// 未呼び出しならハード上限と同値の既定（現行挙動）。
     pub fn with_schema_limits(mut self, limits: crate::schema_limits::SchemaLimits) -> Self {
         self.schema_limits = limits;
         self
