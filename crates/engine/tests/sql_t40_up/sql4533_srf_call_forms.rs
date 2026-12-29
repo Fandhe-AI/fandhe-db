@@ -2175,6 +2175,11 @@ fn derived_outer_keeps_other_aggregate_forms_rejected() {
             "{sql}: {message}"
         );
     }
+    exec(
+        &core,
+        "alice",
+        "CREATE TABLE vt (id int PRIMARY KEY, emb vector(2))",
+    );
     for (sql, expected) in [
         (format!("SELECT array_agg(nope) FROM {body}"), "42703"),
         (
@@ -2186,6 +2191,21 @@ fn derived_outer_keeps_other_aggregate_forms_rejected() {
         (
             "SELECT array_agg(a) FROM (SELECT arr AS a, unnest(arr) FROM s) t".to_string(),
             "42703",
+        ),
+        // 内側の `ORDER BY` のキーと `VECTOR` 列も同じ。
+        (
+            "SELECT array_agg(id ORDER BY arr) FROM (SELECT id, arr FROM s ORDER BY id) t"
+                .to_string(),
+            "42703",
+        ),
+        (
+            "SELECT array_agg(emb) FROM (SELECT emb FROM vt ORDER BY id) t".to_string(),
+            "42703",
+        ),
+        // 素の `SELECT` の本文はインライン展開するため、ビュー越しの規則で拒否する。
+        (
+            "SELECT array_agg(arr) FROM (SELECT arr FROM s) t".to_string(),
+            "0A000",
         ),
         // 利用者の `WITH` の外側は派生表ではない。
         (
@@ -2333,7 +2353,24 @@ fn derived_join_body_keeps_other_forms_rejected() {
         "alice",
         "CREATE TABLE c (id int PRIMARY KEY, name text COLLATE \"ja-x-icu\", arr int[])",
     );
+    exec(&core, "alice", "CREATE VIEW sv AS SELECT id, arr FROM s");
+    // 本文の `unnest` は入れ子 1 段に数えるため、外側を 4 段重ねると段数の上限を超える。
+    let too_deep = (1..=4).fold(
+        "SELECT s.id, k.v FROM s, unnest(s.arr) k(v)".to_string(),
+        |body, n| format!("SELECT * FROM ({body}) d{n}"),
+    );
+    // 本文の `unnest` も派生表 1 件に数えるため、派生表 5 件の結合は件数の上限を超える。
+    let unnest_body = "(SELECT s.id, k.v FROM s, unnest(s.arr) k(v))";
+    let too_many = (1..5).fold(format!("SELECT d0.id FROM {unnest_body} d0"), |sql, n| {
+        format!("{sql} JOIN {unnest_body} d{n} ON d0.id = d{n}.id")
+    });
     for (sql, expected) in [
+        (too_deep.as_str(), "54000"),
+        (too_many.as_str(), "54000"),
+        (
+            "SELECT * FROM (SELECT * FROM sv, unnest(sv.arr) k(v)) x",
+            "0A000",
+        ),
         (
             "SELECT * FROM (SELECT * FROM s, LATERAL unnest(s.arr) k(v)) x",
             "0A000",
