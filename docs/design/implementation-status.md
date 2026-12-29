@@ -4855,3 +4855,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 内容と PG17 との差は [role-privilege-model.md](role-privilege-model.md)「Issue #4609 実装記録」。
 - テスト: `crates/engine/tests/sql_t40_up/sql4609_{quoted_names,session_identity}.rs`・`crates/engine/tests/table_rls/sql4609_identity_tenant_boundary.rs`・`crates/wire-server/tests/wire_sql/wire_sql4609_session_identity.rs`・`crates/engine/src/core/session_word_stored_body_tests.rs`。PG17 照合: `scripts/pg17_compare/session_identity/`。
 - 追加で受理した位置: JOIN・結合 DML・`MERGE` の条件、JOIN の選択リスト、単一表の `IN`・`BETWEEN`、`INSERT ... VALUES` の要素。残る形の受け皿は #4609。
+
+## Issue #4550: 表の総数が上限を超えても制御文と DDL を失敗させない（TABLE-27 ポインタ）
+
+- カタログの走査を、結果を溜めない形にした。上限は呼び出し元に見える範囲か、結果の件数で数える。
+- 対象・対象外の棚卸しと方式は [schema-tenant-namespace.md](schema-tenant-namespace.md)「追記（Issue #4550）」。
+- テスト: `crates/engine/src/catalog/table_count_tests.rs`・`catalog/ddl_export/tests.rs`。
