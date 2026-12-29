@@ -274,18 +274,25 @@ pub(crate) fn plan_outer(
     if let BufferedOuter::Rows(rows) = &view.outer {
         check_internal_sort_keys(body_columns, view, rows, udfs)?;
     }
+    use crate::sql::allowlist::BufferedOrigin;
     let mut plan = plan_outer_parts(
         body_columns,
         &view.view_name,
         &view.column_aliases,
         &view.outer,
         udfs,
-        view.origin == crate::sql::allowlist::BufferedOrigin::JoinWindow,
+        OuterLayer {
+            join_window: view.origin == BufferedOrigin::JoinWindow,
+            // 系列の外側の 2 関数は、値を解決する形だけを構文段が通す。
+            schema_fns: matches!(
+                view.origin,
+                BufferedOrigin::JoinWindow | BufferedOrigin::FunctionScan
+            ),
+        },
     )?;
     // 集計結果行への窓（SQL-64・Issue #1898）: 外側の束縛のために本文の結果列を内部名へ
     // 改名しているため、利用者に見せる列名（`sum`・別名など）は改名前の本文列メタへ戻す。
     // 窓列のメタ（別名または関数の既定名）はそのまま使う。Describe と Execute が同じ入口を通る。
-    use crate::sql::allowlist::BufferedOrigin;
     if matches!(
         view.origin,
         BufferedOrigin::GroupedWindow | BufferedOrigin::JoinWindow
@@ -305,6 +312,16 @@ pub(crate) fn plan_outer(
     Ok(plan)
 }
 
+/// 外側の層の種類ごとの違い。既定はどちらも偽。
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct OuterLayer {
+    /// `origin = JoinWindow`。列の項目は束縛せず本文の列をそのまま運ぶ（式で評価できない型の列も
+    /// 内部名のまま解決できる）。
+    join_window: bool,
+    /// 式項目で `current_schema` 系を許す。
+    schema_fns: bool,
+}
+
 /// [`plan_outer`] の本体。外側の形（`view_name`・`column_aliases`・`outer`）だけを受け取る。
 /// データ変更 CTE（SQL-63・Issue #1876）の主クエリは、本文が `Statement` ではなく副文の
 /// `RETURNING` 行であるため、ダミーの本文を作らずここへ直接渡す（Describe と Execute が
@@ -315,7 +332,7 @@ pub(crate) fn plan_outer_parts(
     column_aliases: &[String],
     outer: &BufferedOuter,
     udfs: &UdfRegistry,
-    join_layer: bool,
+    layer: OuterLayer,
 ) -> Result<OuterPlan, SqlSurfaceError> {
     // 列別名付きビュー（TABLE-41 (1)・Issue #1659）の層は、外側の束縛より前に本文の結果列を
     // 先頭から改名する。Describe と Execute はどちらもこの入口を通るため列名が一致する。
@@ -327,7 +344,7 @@ pub(crate) fn plan_outer_parts(
         renamed.as_slice()
     };
     match outer {
-        BufferedOuter::Rows(rows) => plan_rows(body_columns, view_name, rows, udfs, join_layer),
+        BufferedOuter::Rows(rows) => plan_rows(body_columns, view_name, rows, udfs, layer),
         BufferedOuter::Aggregate(agg) => plan_aggregate(body_columns, agg, udfs),
     }
 }
@@ -410,14 +427,12 @@ fn meta_named(meta: &ColumnMeta, name: &str) -> ColumnMeta {
 /// 外側の式項目を本文の結果列（合成スキーマ）へ束縛する。
 /// - 受理: 組み込み関数だけの式と列参照（`*` との併用は不可）
 /// - 拒否: 本文が公開しない列（疑似列 `id` を含む）は `22000`、UDF 呼び出しは `42601`
-/// - `join_layer`: `origin = JoinWindow` の層。`current_schema` 系を許し、列の項目は束縛せず本文の列を
-///   そのまま運ぶ（式で評価できない型の列も内部名のまま解決できる）
 fn plan_items(
     body_columns: &[ColumnMeta],
     view_name: &str,
     items: &[SelectItem],
     udfs: &UdfRegistry,
-    join_layer: bool,
+    layer: OuterLayer,
 ) -> Result<ItemsPlan, SqlSurfaceError> {
     let mut idents = HashSet::new();
     let mut expr_idents = HashSet::new();
@@ -432,8 +447,13 @@ fn plan_items(
                 idents.insert(n.clone());
             }
             SelectItem::Expr { expr, .. } => {
-                if super::udf_call::first_non_builtin_call_with(expr, false, false, join_layer)
-                    .is_some()
+                if super::udf_call::first_non_builtin_call_with(
+                    expr,
+                    false,
+                    false,
+                    layer.schema_fns,
+                )
+                .is_some()
                 {
                     return Err(SqlSurfaceError::unsupported(
                         "only built-in functions are supported in expression projection items over this view",
@@ -454,7 +474,7 @@ fn plan_items(
     let (schema, _types) = synth_schema(view_name, body_columns);
     let mut budget = super::udf_call::MAX_EXPR_NODES;
     let carried = |item: &SelectItem| match item {
-        SelectItem::Column(n) if join_layer => names.iter().position(|name| name == n),
+        SelectItem::Column(n) if layer.join_window => names.iter().position(|name| name == n),
         _ => None,
     };
     let to_bind: Vec<SelectItem> = items
@@ -515,7 +535,7 @@ fn plan_rows(
     view_name: &str,
     rows: &BufferedRows,
     udfs: &UdfRegistry,
-    join_layer: bool,
+    layer: OuterLayer,
 ) -> Result<OuterPlan, SqlSurfaceError> {
     // 選択リストの集合返却関数: 本文の列を内部名で受け、展開で足す列を後ろへ並べて計画する。
     let srf_columns = match &rows.expand {
@@ -525,13 +545,9 @@ fn plan_rows(
     let source_columns = body_columns;
     let body_columns = srf_columns.as_deref().unwrap_or(body_columns);
     let items_plan = match &rows.projection {
-        Projection::Items(items) if rows.window_items.is_empty() => Some(plan_items(
-            body_columns,
-            view_name,
-            items,
-            udfs,
-            join_layer,
-        )?),
+        Projection::Items(items) if rows.window_items.is_empty() => {
+            Some(plan_items(body_columns, view_name, items, udfs, layer)?)
+        }
         _ => None,
     };
     let (indices, metas) = match &items_plan {
@@ -760,7 +776,7 @@ pub(crate) fn plan_rows_layer(
             other => other.clone(),
         })
         .collect();
-    plan_rows(&unsigned_ids, view_name, rows, udfs, false)
+    plan_rows(&unsigned_ids, view_name, rows, udfs, OuterLayer::default())
 }
 
 impl OuterPlan {

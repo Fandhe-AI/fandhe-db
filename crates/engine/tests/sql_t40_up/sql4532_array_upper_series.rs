@@ -122,7 +122,6 @@ fn side_effecting_and_user_functions_stay_rejected_as_series_arguments() {
         "currval('sq')::int",
         "setval('sq', 3)::int",
         "lastval()::int",
-        "array_upper(current_schemas(true),1)",
     ] {
         for sql in [
             format!("SELECT * FROM generate_series(1, {expr})"),
@@ -131,6 +130,16 @@ fn side_effecting_and_user_functions_stay_rejected_as_series_arguments() {
             assert!(run(&core, &mut s, &sql).starts_with("0A000|"), "{sql}");
         }
     }
+    // `current_schemas` は派生表の中だけで引数にできる。
+    let call = "generate_series(1, array_upper(current_schemas(true),1))";
+    let top = run(&core, &mut s, &format!("SELECT * FROM {call}"));
+    assert!(top.starts_with("0A000|"), "{top}");
+    let derived = run(
+        &core,
+        &mut s,
+        &format!("SELECT * FROM (SELECT * FROM {call}) AS r"),
+    );
+    assert_eq!(derived, int_rows(&[&[Some(1)], &[Some(2)]]));
     assert!(run(
         &core,
         &mut s,
@@ -409,7 +418,7 @@ fn contexts_without_series_support_stay_unsupported() {
     }
 }
 
-/// pgjdbc の原文に残る形（派生表を含む文の `$n` の残り・派生表の中の `current_schemas`）は受理していない。
+/// pgjdbc の原文に残る形（派生表を含む文の `$n` の残り）は受理していない。
 // tracked: #4532
 #[test]
 fn other_parameters_with_a_derived_table_stay_unsupported() {
@@ -421,10 +430,9 @@ fn other_parameters_with_a_derived_table_stay_unsupported() {
     assert_eq!(err.wire_code(), "42601");
 }
 
-/// 派生表の中の `current_schemas` は、JOIN を本文に持つ形でも受理していない。
-// tracked: #4530
+/// 派生表の中の `current_schemas` は、系列の本文と JOIN の本文の `WHERE` で受理する。
 #[test]
-fn current_schemas_inside_a_derived_table_stays_unsupported() {
+fn current_schemas_inside_a_derived_table_is_evaluated() {
     let (core, _g) = world("sql4532-schemas", false);
     let mut s = session_for("alice");
     for sql in [
@@ -433,7 +441,7 @@ fn current_schemas_inside_a_derived_table_stays_unsupported() {
          WHERE a.nspname = ANY(current_schemas(true))) AS d",
     ] {
         let out = run(&core, &mut s, sql);
-        assert!(out.starts_with("0A000|"), "{sql}: {out}");
+        assert!(out.starts_with("rows"), "{sql}: {out}");
     }
 }
 
@@ -1538,7 +1546,7 @@ fn join_select_list_schema_function_combines_with_an_integer_equality() {
 }
 
 /// JOIN の選択リストの `current_schema()` は、派生表を持つ `FROM` では受理しない（`$n` の有無・
-/// 拡張クエリによらず同じ固定の拒否）。派生表の中の呼び出しも同じ。
+/// 拡張クエリによらず同じ固定の拒否）。派生表の本文の選択リストも同じ。
 // intentional: docs/design/system-catalog-tenant-boundary.md
 // tracked: #4530
 #[test]
@@ -1573,16 +1581,15 @@ fn join_select_list_schema_function_with_a_derived_table_stays_rejected() {
         }
         assert_eq!(bound(&core, &sql, &values), FROM_ITEM, "{sql}");
     }
-    for sql in [
-        "SELECT * FROM (SELECT current_schema(), a.id FROM a JOIN b USING (id)) AS d",
-        "SELECT a.s FROM a JOIN (SELECT x.id AS did FROM a AS x JOIN b AS y USING (id) \
-         WHERE x.s = current_schema()) AS d ON a.id = d.did",
-    ] {
-        let expected =
-            "0A000|feature not supported: current_schema() is not supported in this context";
-        assert_eq!(run(&core, &mut s, sql), expected, "{sql}");
-        assert_eq!(bound(&core, sql, &[]), expected, "{sql}");
-    }
+    let sql = "SELECT * FROM (SELECT current_schema(), a.id FROM a JOIN b USING (id)) AS d";
+    let expected = "0A000|feature not supported: current_schema() is not supported in this context";
+    assert_eq!(run(&core, &mut s, sql), expected, "{sql}");
+    assert_eq!(bound(&core, sql, &[]), expected, "{sql}");
+    // 派生表の本文の条件は受理する。
+    let sql = "SELECT a.s FROM a JOIN (SELECT x.id AS did FROM a AS x JOIN b AS y USING (id) \
+               WHERE x.s = current_schema()) AS d ON a.id = d.did";
+    let expected = "rows [[Text(\"public\")]]";
+    assert_eq!(run(&core, &mut s, sql), expected, "{sql}");
 }
 
 /// 派生表を含む文の外側の `WHERE` は、`<列> = $n` と 2 関数の条件を併用できる。

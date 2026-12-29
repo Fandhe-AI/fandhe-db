@@ -966,8 +966,10 @@ fn resolve_level(
                 }
             }
         };
+        // 2 関数を呼び出せるのは、セッションの値を解決して実行する文脈だけ。
+        let opens_schema_fn = st.extended_unnest && mode == LateralBindMode::Resolve;
         let series = match r.lateral {
-            None if !join_body => series_body(&body_tokens, limits)?,
+            None if !join_body => series_body(&body_tokens, limits, opens_schema_fn)?,
             _ => None,
         };
         // 定義を開かない文脈（ビュー本文など）と LATERAL は対象にせず、従来の応答を保つ。
@@ -985,7 +987,8 @@ fn resolve_level(
             (Some(body), _) => (CteBody::Series(Box::new(body)), None),
             (None, Some(body)) => (body, None),
             (None, None) if join_body => {
-                reject_schema_functions(&r.body)?;
+                // 入れ子の派生表は自身の階層で検査済みなので、置き換え後の本文だけを見る。
+                reject_schema_names_in_join_body(&body_tokens, opens_schema_fn)?;
                 let mut scope: Vec<CteDef> = ctes.to_vec();
                 scope.extend(acc.iter().cloned());
                 let body = crate::sql::allowlist::derived_join_body(
@@ -1119,6 +1122,7 @@ fn resolve_level(
 fn series_body(
     body: &[Token],
     limits: NestingLimits,
+    opens_schema_fn: bool,
 ) -> Result<Option<Statement>, SqlSurfaceError> {
     let Ok(Some(mut parts)) = crate::sql::function_scan::extract(body) else {
         return Ok(None);
@@ -1126,9 +1130,10 @@ fn series_body(
     if !crate::sql::function_scan::is_series_name(&parts.name) {
         return Ok(None);
     }
-    reject_schema_functions(body)?;
+    reject_schema_names(body, opens_schema_fn)?;
     parts.outer_tokens = normalize_single_table_qualifiers(&parts.outer_tokens)?.into_owned();
-    let mut statement = crate::sql::allowlist::validate_function_scan_query(parts, limits)?;
+    let mut statement =
+        crate::sql::allowlist::validate_function_scan_query(parts, limits, opens_schema_fn)?;
     // 派生表の系列は組み込み専用（同名の関数があるセッションは実行段の `plan` が拒否する）。
     if let Statement::BufferedView(view) = &mut statement {
         if let Statement::FunctionScan(scan) = view.body.as_mut() {
@@ -1138,19 +1143,41 @@ fn series_body(
     Ok(Some(statement))
 }
 
-/// 本文に `current_schema(s)` の名前があれば固定 `0A000`。呼び出しの形かを区別せず名前で拒否する
-/// （fail-closed。別名・列参照も対象。docs/design/system-catalog-tenant-boundary.md「P9 の実装（#4532）」）。
-fn reject_schema_functions(body: &[Token]) -> Result<(), SqlSurfaceError> {
-    let uses = body.iter().any(|t| {
-        matches!(t, Token::Ident(n) if n.eq_ignore_ascii_case("current_schema")
-            || n.eq_ignore_ascii_case("current_schemas"))
+/// 受理しない `current_schema(s)` の名前を固定 `0A000` にする。
+/// - `opens` が真: `(` を伴わない名前（列・別名）だけを拒否し、呼び出しの可否は束縛が決める
+/// - `opens` が偽（定義・依存列挙など値を解決しない文脈）: 名前すべてを拒否する
+fn reject_schema_names(body: &[Token], opens: bool) -> Result<(), SqlSurfaceError> {
+    let rejected = body.iter().enumerate().any(|(i, t)| {
+        is_schema_fn_ident(t)
+            && !(opens && matches!(body.get(i.saturating_add(1)), Some(Token::Punct('('))))
     });
-    if uses {
-        return Err(SqlSurfaceError::feature_not_supported(
-            "current_schema() is not supported in this context",
-        ));
+    if rejected {
+        return Err(crate::sql::udf_call::schema_fn_unsupported());
     }
     Ok(())
+}
+
+/// JOIN の本文は、選択リスト（深さ 0 の `FROM` より前）では呼び出しも受理しない。
+/// 呼び出せるのは `ON`・`WHERE` だけ。
+fn reject_schema_names_in_join_body(body: &[Token], opens: bool) -> Result<(), SqlSurfaceError> {
+    let mut depth = 0usize;
+    let from = body.iter().position(|t| {
+        match t {
+            Token::Punct('(') => depth = depth.saturating_add(1),
+            Token::Punct(')') => depth = depth.saturating_sub(1),
+            Token::Keyword(Keyword::From) => return depth == 0,
+            _ => {}
+        }
+        false
+    });
+    let projection = from.and_then(|i| body.get(..i)).unwrap_or(body);
+    reject_schema_names(projection, false)?;
+    reject_schema_names(body, opens)
+}
+
+fn is_schema_fn_ident(token: &Token) -> bool {
+    matches!(token, Token::Ident(n)
+        if crate::sql::udf_call::is_schema_fn_name(&n.to_ascii_lowercase()))
 }
 
 /// 本文が選択リストの集合返却関数か JOIN の順位付け窓関数を持つ形なら [`CteBody::Expanded`] を組む。

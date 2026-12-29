@@ -5,7 +5,6 @@ Q SELECT * FROM f4532 AS d, LATERAL generate_series(1, d.id) AS s(r)
 Q SELECT * FROM f4532 AS d, LATERAL generate_series(1, array_length(d.arr, 1)) AS s(r)
 Q SELECT * FROM f4532 AS d, LATERAL generate_series(1, array_upper(d.arr, 1))
 Q SELECT * FROM f4532 AS d, generate_series(1, array_upper(d.arr, 1)) AS s(r)
-Q SELECT * FROM (SELECT current_schemas(true) FROM generate_series(1, 2)) AS r
 Q EXPLAIN SELECT * FROM (SELECT * FROM generate_series(1, 2)) AS r
 # 系列の派生表の入れ子・LATERAL からの参照。
 Q SELECT * FROM (SELECT * FROM (SELECT * FROM generate_series(1, 2) AS s(r)) AS x) AS y
