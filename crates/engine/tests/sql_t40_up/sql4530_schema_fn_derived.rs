@@ -316,9 +316,32 @@ fn unsupported_positions_stay_rejected() {
             ),
             FIXED,
         ),
+        (
+            "EXPLAIN SELECT ns.id FROM ns JOIN (SELECT x.id FROM ns AS x JOIN ns AS y USING (id) \
+             WHERE x.nspname = current_schema()) AS d USING (id)"
+                .to_string(),
+            "0A000|feature not supported: EXPLAIN is not supported for a derived table with a JOIN body",
+        ),
+        (
+            "SELECT * FROM (SELECT a.id FROM ns AS a JOIN ns AS b USING (id), \
+             LATERAL (SELECT current_schema() AS c FROM ns) AS l) AS d"
+                .to_string(),
+            "0A000|feature not supported: LATERAL inside a derived table is not supported yet",
+        ),
     ] {
         assert_eq!(run(&core, &mut s, &sql), want, "{sql}");
+        // 拡張クエリ（Describe を含む）も同じ拒否になる。
+        if sql.starts_with("SELECT") {
+            let mut t = core.new_session_transaction();
+            let ext = verdict(&wire_ext(&core, "alice", &mut s, &mut t, &sql));
+            assert_eq!(ext, want, "{sql}");
+        }
     }
+    // 引数の `$n` は派生表を持つ文では受理しない。
+    let sql = "SELECT ns.id FROM ns JOIN (SELECT s.r FROM generate_series(1, \
+               array_upper(current_schemas($1), 1)) AS s(r)) AS x ON ns.id = x.r";
+    let code = core.parse_sql_prepared(sql).map(|_| ()).expect_err("$n");
+    assert_eq!(code.wire_code(), "42601");
     // 本文のほかの形（部分クエリ・単一の表・選択リストの集合返却関数）は構文として閉じる。
     for sql in [
         format!(
@@ -395,4 +418,85 @@ fn other_tenants_do_not_change_the_response() {
         "{seen:?}"
     );
     assert_eq!(seen, observe(&alone));
+}
+
+/// 派生表の本文の形ごとに、定数を書いた同じ文と簡易・拡張・Describe が一致し、path の変更に追随する。
+#[test]
+fn accepted_bodies_match_the_literal_form_in_both_protocols() {
+    let (core, _g) = world("sql4530-derived-ext", false);
+    let mut s = session_for("alice");
+    let mut t = core.new_session_transaction();
+    let join = "FROM ns AS x JOIN ns AS y USING (id)";
+    for (path, schema, array) in [
+        ("public", "'public'", "'public'"),
+        ("s0, public", "'s0'", "'s0','public'"),
+    ] {
+        set_path(&core, &mut s, path);
+        for template in [
+            format!("SELECT * FROM (SELECT x.id {join} WHERE x.nspname = @one) AS d"),
+            "SELECT ns.id FROM ns JOIN (SELECT x.id FROM ns AS x JOIN ns AS y \
+             ON x.id = y.id AND y.nspname = ANY (@all)) AS d USING (id) ORDER BY ns.id LIMIT 5"
+                .to_string(),
+            format!(
+                "SELECT * FROM (SELECT x.id, row_number() OVER (ORDER BY x.id) AS rn {join} \
+                 WHERE x.nspname = @one) AS d"
+            ),
+            format!(
+                "SELECT * FROM (SELECT a.id FROM (SELECT x.id {join} WHERE x.nspname = @one) AS a \
+                 JOIN ns AS b USING (id)) AS d"
+            ),
+        ] {
+            let sql = template
+                .replace("@one", "current_schema()")
+                .replace("@all", "current_schemas(false)");
+            let literal = template
+                .replace("@one", schema)
+                .replace("@all", &format!("ARRAY[{array}]"));
+            // 定数を書いた形を受理しない文法の葉は、行だけを期待値と比べる。
+            let simple = run(&core, &mut s, &sql);
+            assert!(simple.starts_with("rows [["), "{path}: {sql}: {simple}");
+            let want = run(&core, &mut s, &literal);
+            if want.starts_with("rows") {
+                assert_eq!(simple, want, "{path}: {sql}");
+            }
+            assert_eq!(
+                verdict(&wire_ext(&core, "alice", &mut s, &mut t, &sql)),
+                simple,
+                "{path}: {sql}"
+            );
+            let prepared = core.parse_sql_prepared(&sql).expect("parse");
+            let described = core
+                .describe_prepared_in_session(&s, &prepared)
+                .expect("describe")
+                .expect("columns");
+            let outcome = core
+                .execute_sql_in_session(&ctx("alice"), &mut s, &sql)
+                .expect("execute");
+            let engine::sql::SqlOutcome::Query(q) = outcome else {
+                panic!("query")
+            };
+            assert_eq!(described, q.columns, "{path}: {sql}");
+        }
+    }
+}
+
+/// DDL の無い Tx では、単独の系列の派生表も値を返す。
+#[test]
+fn standalone_series_is_readable_in_a_transaction_without_ddl() {
+    let (core, _g) = world("sql4530-derived-plain-txn", false);
+    let mut s = session_for("alice");
+    let mut t = core.new_session_transaction();
+    tx_ok(&core, &mut s, &mut t, "BEGIN");
+    tx_ok(&core, &mut s, &mut t, "SET search_path TO s0, public");
+    let out = verdict(&tx_as(
+        &core,
+        "alice",
+        &mut s,
+        &mut t,
+        &format!("SELECT * FROM {SERIES_FN} AS r"),
+    ));
+    assert_eq!(
+        out,
+        "rows [[SignedInteger(1), Text(\"s0\")], [SignedInteger(2), Text(\"public\")]]"
+    );
 }

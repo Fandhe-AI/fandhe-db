@@ -1590,6 +1590,7 @@ fn join_select_list_schema_function_with_a_derived_table_stays_rejected() {
                WHERE x.s = current_schema()) AS d ON a.id = d.did";
     let expected = "rows [[Text(\"public\")]]";
     assert_eq!(run(&core, &mut s, sql), expected, "{sql}");
+    assert_eq!(bound(&core, sql, &[]), expected, "{sql}");
 }
 
 /// 派生表を含む文の外側の `WHERE` は、`<列> = $n` と 2 関数の条件を併用できる。
