@@ -9,7 +9,9 @@ use engine::sql::exec::ColumnMeta;
 use engine::sql::mode::SessionState;
 use engine::sql::SqlOutcome;
 
+use crate::legacy_table;
 use crate::sql3748_common::{ctx, new_core, session_for, tx_as, tx_ok, verdict, wire_ext};
+use legacy_table::LegacyExec as _;
 
 fn run(core: &EngineCore, s: &mut SessionState, sql: &str) -> String {
     verdict(&core.execute_sql_in_session(&ctx("alice"), s, sql))
@@ -573,6 +575,75 @@ fn join_select_list_returns_the_session_value() {
         format!("SELECT c.id, user {from} ORDER BY 2"),
     ] {
         assert_eq!(code(&core, &mut s, &tail), "0A000", "{tail}");
+    }
+}
+
+/// `FROM` 内の `JOIN ... ON`・ファイル形 `INSERT` の `VALUES`・文字列リテラルでない下限の後の上限は、
+/// 語を受理せず副作用を残さない。
+// tracked: #4609
+#[test]
+fn unsupported_shapes_reject_the_value_without_side_effects() {
+    let (core, _g, mut s) = world("sql4609-unsupported");
+    assert_eq!(
+        code(&core, &mut s, "CREATE TABLE e (k BIGINT PRIMARY KEY)"),
+        "ok"
+    );
+    // ファイル形の `INSERT` は疑似列 `id` を持つ従来方式の表だけが対象。
+    let mut ddl = session_for("alice");
+    ddl.allow_ddl();
+    core.execute_sql_in_session_legacy(
+        &ctx("alice"),
+        &mut ddl,
+        "CREATE TABLE files (embedding VECTOR(8), path TEXT, body TEXT)",
+    )
+    .expect("create table");
+    for (sql, want) in [
+        (
+            "UPDATE c SET \"user\" = 'z' FROM d JOIN e ON e.k = d.k AND d.x = user \
+             WHERE c.id = d.k USING OPERATION_ID 'x'",
+            "0A000",
+        ),
+        (
+            "DELETE FROM c USING d JOIN e ON e.k = d.k AND d.x = user WHERE c.id = d.k \
+             USING OPERATION_ID 'x'",
+            "0A000",
+        ),
+        (
+            "INSERT INTO files (path, body) VALUES (user, 'a') USING OPERATION_ID 'x'",
+            "0A000",
+        ),
+        (
+            "INSERT INTO files (path, body) VALUES ('a.md', user) USING OPERATION_ID 'x'",
+            "0A000",
+        ),
+        (
+            "SELECT k FROM d WHERE x BETWEEN 'a'::text AND user",
+            "42601",
+        ),
+    ] {
+        assert_eq!(code(&core, &mut s, sql), want, "{sql}");
+    }
+    assert_eq!(
+        run(&core, &mut s, "SELECT \"user\" FROM c ORDER BY id"),
+        rows(&[&["SENT_B"], &["SENT_A"]])
+    );
+    assert_eq!(run(&core, &mut s, "SELECT path FROM files"), "rows []");
+    // 対照: 語を文字列に置き換えた結合 DML は受理する（拒否は語が理由）。下限の形は語によらず拒否する。
+    assert_eq!(
+        code(
+            &core,
+            &mut s,
+            "SELECT k FROM d WHERE x BETWEEN 'a'::text AND 'z'"
+        ),
+        "42601"
+    );
+    for sql in [
+        "UPDATE c SET \"user\" = 'z' FROM d JOIN e ON e.k = d.k AND d.x = 'login_u' \
+         WHERE c.id = d.k USING OPERATION_ID 'x'",
+        "DELETE FROM c USING d JOIN e ON e.k = d.k AND d.x = 'login_u' WHERE c.id = d.k \
+         USING OPERATION_ID 'y'",
+    ] {
+        assert_eq!(code(&core, &mut s, sql), "ok", "{sql}");
     }
 }
 
@@ -1351,6 +1422,57 @@ fn prepared_statements_follow_the_role_and_cursors_are_rejected() {
         tx_ok(&core, &mut s, &mut txn, "ROLLBACK");
         tx_ok(&core, &mut s, &mut txn, "BEGIN");
     }
+}
+
+/// JOIN の一覧と条件・`IN`・`BETWEEN`・結合 DML の同じ準備済み文も、実行のたびに現在のロールの値を使う。
+#[test]
+fn prepared_joins_and_conditions_follow_the_role() {
+    let (core, _g, mut s) = role_world("sql4609-prepared-shapes");
+    let mut op = session_for("alice");
+    for sql in [
+        "INSERT INTO c (id, \"user\") VALUES (3, 'm'), (4, 'r') USING OPERATION_ID 'p1'",
+        "INSERT INTO d (k, x) VALUES (3, 'member'), (4, 'r_two') USING OPERATION_ID 'p2'",
+    ] {
+        assert_eq!(code(&core, &mut op, sql), "ok", "{sql}");
+    }
+    let mut adm = session_for("alice");
+    adm.bind_role_ids(1, 1);
+    for sql in [
+        "GRANT SELECT ON d TO member",
+        "GRANT SELECT ON d TO r_two",
+        "GRANT DELETE ON c TO r_two",
+    ] {
+        assert_eq!(code(&core, &mut adm, sql), "ok", "{sql}");
+    }
+    let prepare = |sql: &str| {
+        core.parse_sql_prepared(sql)
+            .and_then(|p| core.bind_prepared(&p, &[]))
+            .expect("prepare")
+    };
+    let reads = [
+        "SELECT current_user FROM c JOIN d ON c.id = d.k WHERE d.k = 3",
+        "SELECT d.x FROM c JOIN d ON c.id = d.k WHERE d.x = current_user",
+        "SELECT x FROM d WHERE x IN (current_user, 'zzz')",
+        "SELECT x FROM d WHERE x BETWEEN current_user AND current_user",
+    ]
+    .map(|sql| (sql, prepare(sql)));
+    let delete = prepare(
+        "DELETE FROM c USING d WHERE c.id = d.k AND d.x = current_user USING OPERATION_ID 'p3'",
+    );
+    for role in ["member", "r_two"] {
+        assert_eq!(code(&core, &mut s, &format!("SET ROLE {role}")), "ok");
+        for (sql, parsed) in &reads {
+            let got = core.execute_parsed_in_session(&ctx("alice"), &mut s, parsed);
+            assert_eq!(verdict(&got), rows(&[&[role]]), "{role}: {sql}");
+        }
+    }
+    // `member` の間に束縛した削除は、実行時の `r_two` の行だけを消す。
+    let got = core.execute_parsed_in_session(&ctx("alice"), &mut s, &delete);
+    assert!(got.is_ok(), "{}", verdict(&got));
+    assert_eq!(
+        run(&core, &mut op, "SELECT id FROM c ORDER BY id"),
+        ids(&[1, 2, 3])
+    );
 }
 
 /// 値は Bind ではなく Execute の時点で決まる。
