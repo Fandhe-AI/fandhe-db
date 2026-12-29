@@ -755,6 +755,48 @@ MATERIALIZED VIEW を SCHEMA 配下に置けるようにした（ポインタ: T
 | `wire_recreated_table_identity.rs` の `wire_autocommit_column_type_change_after_bind_is_rejected_at_execute` | 自動コミットで Bind の後に列の型が変わる作り直しは Execute で固定文言の `0A000`、列が同一なら新しい表の行を返す |
 | `crates/wire-server/tests/wire_sql/wire_schema_usage_extended.rs` の `wire_suspended_write_portal_resume_is_rejected_with_may_be_committed` | commit 済みの書き込み文の保持行も `42501`、detail は `state=may_be_committed` |
 
+## 追記（Issue #4550）: 表の総数の上限に頼らないカタログ走査（TABLE-27 ポインタ）
+
+`CATALOG_TABLE` は全テナントの表を持ち、`CREATE TABLE` に総数の上限は無い。走査の結果を溜めて `MAX_LIST_TABLES` で失敗させると、他テナントの表の数で無関係なテナントの文の成否が変わる。エラーになる件数に他テナントの表が入り、数える表に作成数の上限が無い走査を対象にした。
+
+### 棚卸し
+
+| 走査（`crates/engine/src/`） | 影響する文 | 変更後の上限 |
+| --- | --- | --- |
+| `catalog.rs` の `find_constraints_by_name_in_txn` | 名前つき `SET CONSTRAINTS` | 一致した制約を持つ関係の数 |
+| `catalog/sequence.rs` の `sequence_has_dependents_with` | `DROP SEQUENCE`・`ALTER SEQUENCE RENAME`・所有 SEQUENCE の削除 | なし（有無だけを返す） |
+| `catalog/sequence.rs` の `plan_owned_sequence_moves_in_txn` | SEQUENCE を伴う `SET SCHEMA` | なし（依存があれば拒否） |
+| `catalog.rs` の `referencing_foreign_keys_with` | FK の親への DML・`TRUNCATE`・改名・制約 DDL | 実際に参照している子表の数 |
+| `catalog.rs` の `drop_targets_with_dependents_in_txn` | `DROP TABLE` の RESTRICT 判定 | なし（結果は対象表の部分集合） |
+| `catalog/ddl_export/object.rs` の表のキー列挙 | 論理ダンプ | 範囲内の表の数 |
+| `catalog.rs` の `list_tables_in_txn`（`Storage::list_tables`） | 公開 Rust API | `public` の表の数 |
+
+対象外と理由は次のとおり。
+
+| 走査 | 理由 |
+| --- | --- |
+| `dependent_tables_with` | 数えるのは、その ENUM 型を参照する表だけ |
+| `dependency.rs` の `truncate_closure_in_txn` | 数えるのは `CASCADE` で空にする表だけ（内側の逆引きは上の対象） |
+| `namespace.rs` の `str_keys_in_range` を使う列挙 | 1 つの SCHEMA の範囲だけを読む |
+| `drop_schema_enum_types_in_txn`・`legacy_id_migration.rs` の `candidates_with`・`next_catalog_key_after`・`ddl_export/access.rs` の `relation_keys_in` | 件数で失敗しない |
+| ビュー・索引・ENUM・SEQUENCE・matview の走査 | 作成時に総数の上限がある（分け方は #4551） |
+| そのほかの `CATALOG_TABLE` の利用 | キー 1 件の点照会 |
+
+`CREATE TABLE` への総数上限の追加と `MAX_LIST_TABLES` の引き上げはしない。
+
+### 方式
+
+- `SET CONSTRAINTS` と SEQUENCE の 2 経路は `catalog.rs` の `visit_table_schemas` で 1 件ずつ復号する。`SET CONSTRAINTS` は他テナントの SCHEMA 配下を復号前に捨てる。SEQUENCE の依存判定は全テナントの表を見る（範囲は狭めない）。
+- FK の 2 経路は、版の接頭辞で絞った値を同じループで復号し、候補を溜めない。
+- 中断の確認点の名前と、1 件ごとに通る位置は変えない。`SET CONSTRAINTS` はワイルドカードを記録せず、SEQUENCE の 2 経路は記録する（従来どおり）。
+
+### 既知の性質
+
+- 走査の時間は表の総数に比例したまま残る。中断できない入口（DML の FK 検査など）には確認点が無く、本変更では増やしていない。
+- キーの検証と依存の判定は 1 件ずつ進むため、壊れたエントリと依存の両方があると、`CorruptSchema` より先に `2BP01` が返りうる（どちらも拒否）。
+
+固定テストは `crates/engine/src/catalog/table_count_tests.rs` と `catalog/ddl_export/tests.rs`。
+
 ## 追記（Issue #4551）
 
 ENUM 型・ビュー・索引・SEQUENCE・matview の数の上限を、単位ごとに起動時の設定で下げられるようにした（ポインタ: SQL-46・TABLE-27・RLS-7）。起動フラグは [schema-limits-cli.md](schema-limits-cli.md)。
