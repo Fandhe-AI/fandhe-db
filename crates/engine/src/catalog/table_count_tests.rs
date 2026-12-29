@@ -137,6 +137,8 @@ fn set_constraints_ignores_other_tenants_table_count() {
     );
 }
 
+// intentional: docs/design/sequence-namespace-and-ledger.md
+// 9.2 節: DEFAULT から参照される SEQUENCE の RENAME は `0A000`（fail-closed）。
 #[test]
 fn sequence_ddl_ignores_other_tenants_table_count() {
     assert_same_in_both_worlds(
