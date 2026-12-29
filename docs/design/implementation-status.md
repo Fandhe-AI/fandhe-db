@@ -4806,6 +4806,12 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 追加分: JOIN を本文に持つ派生表（狭い形）、`SELECT` の JOIN の `WHERE` の整数列の等値、派生表と実表の JOIN の
   外側の `WHERE` の `$n`。変更は `sql/{allowlist,derived_table,cte,params}.rs`・`sql/join/{mod,plan}.rs`・`core.rs`。
   wire の検証は `wire_sql4532_derived_join_params.rs`。
+- JOIN の選択リストの `<列> = <定数>`（pgjdbc `TypeInfoCache` の `is_array`）を受理した。
+  `sql/allowlist/join_select_expr.rs` が式の項目を抜いた JOIN を本文にする `BufferedView`（`origin = JoinWindow`）へ
+  書き換える。照合の検査（`depends_on_order`）と列型の事前検査（`view_buffered.rs`）を足した。
+  テスト: `sql_t40_up/sql4532_join_select_expr.rs`・`wire_sql4532_join_select_expr.rs`。PG17 照合:
+  `scripts/pg17_compare/array_upper_series/join_select_expr.scn`（一致）。受理する形と差は
+  `system-catalog-tenant-boundary.md`「P9 の実装（#4532）」。
 
 ## Issue #4597: `set_config`・`current_setting` の引数の引用付きの語（SQL-43 ポインタ）
 
