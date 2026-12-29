@@ -4884,7 +4884,11 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
   式引数の集計は、同じ数値種別の列と同じ累積器・結果型を使う。
 - 保存される定義（`CHECK`・式索引と部分索引・UDF 本体・ポリシー）の計算は変えない。計算の違う索引は条件に使わず全走査する。
   受け皿は #4647。疑似列 `id` を読む算術と 2^53 を超える中間値の差は #3534。
-- 再送の照合: 述語形の `UPDATE`・`DELETE` の `WHERE` で `a / 2` と `a / 2.0` を別の内容にする。区別が要る文だけバイト列が
-  変わり、ハッシュの版は上げない。
+- 再送の照合: 述語形の `UPDATE`・`DELETE` と `ON CONFLICT DO UPDATE` の `WHERE` で `a / 2` と `a / 2.0` を別の内容にする。
+  区別が要る文だけバイト列が変わり、ハッシュの版は上げない。分割実行は、条件に算術などを含む文に印を足し、
+  更新前に中断したジョブの再開を `22023` で止める（[partitioned-dml.md](partitioned-dml.md) 6 節）。
+- 式引数の集計の numeric 結果を読む式（集計後の投影・`HAVING`・`ORDER BY`）は、numeric のまま計算・比較・並べ替えする。
+  倍精度へ変換するのは、浮動小数と混ざる所と、倍精度版しかない関数の引数だけ。
+- UDF 呼び出しの数値種別は、展開後の本体だけから決める（`udf_call::bound_numeric_kind`）。
 - テスト: `crates/engine/tests/sql_t01_39/sql4647_integer_condition_arith.rs`・`tests/core_misc/expression_index_planner.rs`。
   照合: `scripts/pg17_compare/integer_arith_conditions/`。
