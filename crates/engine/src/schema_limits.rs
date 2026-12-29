@@ -60,7 +60,7 @@ impl ObjectCountLimits {
 }
 
 /// スキーマ系の上限の設定値。フィールドは非公開で、[`SchemaLimits::new`] は
-/// ハード上限で飽和させるため範囲外の値を保持しない。`Default` は 3 つとも
+/// ハード上限で飽和させるため範囲外の値を保持しない。`Default` はすべて
 /// ハード上限と同値＝現行挙動。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SchemaLimits {

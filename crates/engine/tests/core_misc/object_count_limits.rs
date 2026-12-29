@@ -204,6 +204,50 @@ fn explicit_transaction_counts_uncommitted_objects() {
 }
 
 #[test]
+fn explicit_transaction_limits_implicit_creations() {
+    let alice = ctx("alice");
+    // Tx 内の未コミットの 1 件で上限に達した状態で、別の経路の作成が超過することを確認する。
+    let check = |first: String, excess: String| {
+        let (core, _g) = core("object-count-txn-implicit", limits(1, 1));
+        for prefix in [setup(&core, "alice", "app"), setup(&core, "alice", "")] {
+            ok(
+                &core,
+                "alice",
+                &format!("CREATE TABLE {prefix}u (a INTEGER)"),
+            );
+            let mut s = session();
+            let mut txn = core.new_session_transaction();
+            let fill = first.replace("{p}", &prefix);
+            let sql = excess.replace("{p}", &prefix);
+            for stmt in ["BEGIN", &fill] {
+                core.execute_sql_in_txn(&alice, &mut s, &mut txn, stmt)
+                    .unwrap_or_else(|e| panic!("{stmt}: {e:?}"));
+            }
+            let err = core
+                .execute_sql_in_txn(&alice, &mut s, &mut txn, &sql)
+                .expect_err(&sql);
+            assert_eq!(err.wire_code(), "54000", "{sql}");
+            core.execute_sql_in_txn(&alice, &mut s, &mut txn, "ROLLBACK")
+                .expect("rollback");
+        }
+    };
+    for serial in ["SERIAL", "INTEGER GENERATED ALWAYS AS IDENTITY"] {
+        check(
+            format!("CREATE TABLE {{p}}t1 (n {serial})"),
+            format!("CREATE TABLE {{p}}t2 (n {serial})"),
+        );
+        check(
+            format!("CREATE TABLE {{p}}t1 (n {serial})"),
+            format!("ALTER TABLE {{p}}u ADD COLUMN n {serial}"),
+        );
+    }
+    check(
+        "CREATE OR REPLACE VIEW {p}v1 AS SELECT a FROM {p}t".to_string(),
+        "CREATE OR REPLACE VIEW {p}v2 AS SELECT a FROM {p}t".to_string(),
+    );
+}
+
+#[test]
 fn create_schema_with_elements_leaves_nothing_on_excess() {
     for elements in [
         "CREATE TABLE t (a INTEGER) CREATE VIEW v1 AS SELECT a FROM t \

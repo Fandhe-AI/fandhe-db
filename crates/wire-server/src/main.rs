@@ -2579,7 +2579,7 @@ fn run_server(args: &[String]) -> ExitCode {
         engine::log_stderr!("warning: {old} is no longer read; use {new}");
     }
 
-    // Issue #1548: スキーマ定義系 3 上限（列数・配列要素数・ENUM ラベル数）を bind・
+    // Issue #1548・#4551: スキーマ定義系の上限（列数・配列要素数・ENUM ラベル数・オブジェクト数）を bind・
     // ユーザーストア読込より前に解決する（fail-closed。範囲外・非数値は listen へ
     // 進まず起動エラー）。未指定は `SchemaLimits::default()`＝ハード上限＝現行挙動。
     let schema_limits = match wire_server::schema_limits_opt::resolve(

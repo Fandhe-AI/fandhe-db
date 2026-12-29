@@ -1830,7 +1830,7 @@ pub struct EngineCore {
     /// 差し替えは [`Self::with_dml_limits`] のみ。`crate::sql::parser::DmlLimits`
     /// モジュールドキュメント参照。
     dml_limits: crate::sql::parser::DmlLimits,
-    /// スキーマ定義系 3 上限（列数・配列要素数・ENUM ラベル数。Issue #1548）。
+    /// スキーマ定義系の上限（列数・配列要素数・ENUM ラベル数・オブジェクト数。#1548・#4551）。
     /// 差し替えは [`Self::with_schema_limits`] のみ（起動時 1 回）。定義が増える DDL の
     /// 実行段（`sql::ddl`）にだけ効き、永続化済みデータの読み出しには効かない。
     schema_limits: crate::schema_limits::SchemaLimits,
@@ -4735,7 +4735,7 @@ impl EngineCore {
         self
     }
 
-    /// スキーマ定義系 3 上限（[`crate::schema_limits::SchemaLimits`]）を差し替えた
+    /// スキーマ定義系の上限（[`crate::schema_limits::SchemaLimits`]）を差し替えた
     /// ビルダーを返す（Issue #1548）。`wire-server` の起動時 CLI フラグ
     /// （`--max-table-columns`・`--max-array-elements`・`--max-enum-labels`）から
     /// のみ呼ぶ。未呼び出しならハード上限と同値の既定（現行挙動）。
@@ -4744,7 +4744,7 @@ impl EngineCore {
         self
     }
 
-    /// 現在のスキーマ定義系 3 上限（Issue #1548）。
+    /// 現在のスキーマ定義系の上限（Issue #1548・#4551）。
     pub fn schema_limits(&self) -> crate::schema_limits::SchemaLimits {
         self.schema_limits
     }
