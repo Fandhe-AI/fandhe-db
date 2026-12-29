@@ -228,7 +228,9 @@ fn foreign_key_lookups_ignore_other_tenants_table_count() {
         "table-count-foreign-key",
         &[
             "CREATE TABLE par (id BIGINT PRIMARY KEY)",
-            "CREATE TABLE chi (id BIGINT PRIMARY KEY, pid BIGINT, FOREIGN KEY (pid) REFERENCES par)",
+            // ENUM 列を持つ子表で、カタログを開いたままの型解決が通ることも固定する。
+            "CREATE TYPE color AS ENUM ('red')",
+            "CREATE TABLE chi (id BIGINT PRIMARY KEY, pid BIGINT, c color, FOREIGN KEY (pid) REFERENCES par)",
             "CREATE TABLE lonely (id BIGINT PRIMARY KEY)",
             "INSERT INTO par (id) VALUES (1), (2) USING OPERATION_ID 'op-par'",
             "INSERT INTO chi (id, pid) VALUES (1, 1) USING OPERATION_ID 'op-chi'",
