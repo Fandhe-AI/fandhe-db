@@ -219,11 +219,6 @@ fn bare_words_never_read_the_column_of_the_same_name() {
             "0A000",
         ),
         (
-            "SELECT a.id FROM c a JOIN d ON a.id = d.k WHERE d.x = user",
-            "0A000",
-        ),
-        ("SELECT a.id FROM c a JOIN d ON d.x = user", "0A000"),
-        (
             "SELECT a.id FROM c a JOIN d ON a.id = d.k ORDER BY user",
             "0A000",
         ),
@@ -241,6 +236,18 @@ fn bare_words_never_read_the_column_of_the_same_name() {
         ("SELECT user FROM (SELECT user FROM c) q", "42601"),
     ] {
         assert_eq!(code(&core, &mut s, sql), want, "{sql}");
+    }
+    for (sql, want) in [
+        (
+            "SELECT a.id FROM c a JOIN d ON a.id = d.k WHERE d.x = user",
+            ids(&[1]),
+        ),
+        (
+            "SELECT a.id FROM c a JOIN d ON d.x = user ORDER BY a.id",
+            ids(&[1, 2]),
+        ),
+    ] {
+        assert_eq!(run(&core, &mut s, sql), want, "{sql}");
     }
     assert!(!run(&core, &mut s, "SELECT string_agg(user, ',') FROM c").contains("SENT"));
     for sql in [
@@ -426,10 +433,9 @@ fn operation_ids_distinguish_the_value_from_the_column() {
     }
 }
 
-/// `MERGE` の書き込みの値も実行中のセッションの値になり、結合条件の形は拒否する。
-// tracked: #4609
+/// `MERGE` の書き込みの値と条件の値は、実行中のセッションの値になる。
 #[test]
-fn merge_writes_the_session_value_and_rejects_it_in_conditions() {
+fn merge_writes_and_matches_the_session_value() {
     let (core, _g, mut s) = world("sql4609-merge");
     for sql in [
         "MERGE INTO c USING d ON c.id = d.k WHEN MATCHED THEN UPDATE SET \"user\" = user \
@@ -444,18 +450,120 @@ fn merge_writes_the_session_value_and_rejects_it_in_conditions() {
     let want = rows(&[&["login_u"], &["login_u"], &["login_u"]]);
     let read = "SELECT \"user\" FROM c ORDER BY id";
     assert_eq!(run(&core, &mut s, read), want);
-    for sql in [
-        "MERGE INTO c USING d ON c.id = d.k AND d.x = user WHEN MATCHED THEN DELETE \
-         USING OPERATION_ID 'm4'",
-        "MERGE INTO c USING d ON c.id = d.k WHEN MATCHED AND d.x = user THEN DELETE \
-         USING OPERATION_ID 'm4'",
-        "DELETE FROM c USING d WHERE c.id = d.k AND d.x = user USING OPERATION_ID 'm4'",
-        "UPDATE c SET \"user\" = 'z' FROM d WHERE c.id = d.k AND d.x = user \
-         USING OPERATION_ID 'm4'",
+}
+
+/// 結合 DML と `MERGE` の条件の裸の語は、値が一致する行だけを対象にする（`d.x` は k=1 が `login_u`）。
+#[test]
+fn join_dml_conditions_compare_with_the_session_value() {
+    let read = "SELECT \"user\" FROM c ORDER BY id";
+    for (sql, want) in [
+        (
+            "MERGE INTO c USING d ON c.id = d.k AND d.x = user WHEN MATCHED THEN DELETE \
+             USING OPERATION_ID 'm'",
+            rows(&[&["SENT_A"]]),
+        ),
+        (
+            "MERGE INTO c USING d ON c.id = d.k WHEN MATCHED AND current_user = d.x THEN DELETE \
+             USING OPERATION_ID 'm'",
+            rows(&[&["SENT_A"]]),
+        ),
+        (
+            "DELETE FROM c USING d WHERE c.id = d.k AND d.x = user USING OPERATION_ID 'm'",
+            rows(&[&["SENT_A"]]),
+        ),
+        (
+            "DELETE FROM c USING d WHERE c.id = d.k AND d.x <> session_user \
+             USING OPERATION_ID 'm'",
+            rows(&[&["SENT_B"]]),
+        ),
+        (
+            "UPDATE c SET \"user\" = 'z' FROM d WHERE c.id = d.k AND d.x = current_role \
+             USING OPERATION_ID 'm'",
+            rows(&[&["z"], &["SENT_A"]]),
+        ),
     ] {
-        assert_eq!(code(&core, &mut s, sql), "0A000", "{sql}");
+        let (core, _g, mut s) = world("sql4609-dml-conditions");
+        assert_eq!(code(&core, &mut s, sql), "ok", "{sql}");
+        assert_eq!(run(&core, &mut s, read), want, "{sql}");
     }
-    assert_eq!(run(&core, &mut s, read), want);
+    // 値と `$n` を混ぜても、`$n` は自分の葉へ束縛される。
+    let (core, _g, mut s) = world("sql4609-dml-params");
+    for (sql, value, want) in [
+        (
+            "UPDATE c SET \"user\" = 'p' FROM d WHERE c.id = d.k AND d.x = user AND d.k = $1 \
+             USING OPERATION_ID 'p1'",
+            "2",
+            rows(&[&["SENT_B"], &["SENT_A"]]),
+        ),
+        (
+            "UPDATE c SET \"user\" = 'p' FROM d WHERE c.id = d.k AND d.x = user AND d.k = $1 \
+             USING OPERATION_ID 'p2'",
+            "1",
+            rows(&[&["p"], &["SENT_A"]]),
+        ),
+    ] {
+        let got = core
+            .parse_sql_prepared(sql)
+            .and_then(|p| core.bind_prepared(&p, &[Some(value.as_bytes().to_vec())]))
+            .and_then(|p| core.execute_parsed_in_session(&ctx("alice"), &mut s, &p));
+        assert!(got.is_ok(), "{sql}: {}", verdict(&got));
+        assert_eq!(run(&core, &mut s, read), want, "{sql}");
+    }
+}
+
+/// JOIN の条件は、列 比較 語とその左右を逆にした形を受理する。列が NULL の行は一致しない。
+#[test]
+fn join_conditions_compare_with_the_session_value() {
+    let (core, _g, mut s) = world("sql4609-join");
+    assert_eq!(
+        code(
+            &core,
+            &mut s,
+            "INSERT INTO d (k, x) VALUES (3, NULL) USING OPERATION_ID 'n'"
+        ),
+        "ok"
+    );
+    for (sql, want) in [
+        (
+            "SELECT d.k FROM d JOIN c ON d.k = c.id WHERE user = d.x",
+            ids(&[1]),
+        ),
+        (
+            "SELECT d.k FROM d JOIN c ON d.k = c.id WHERE d.x <= current_role",
+            ids(&[1]),
+        ),
+        (
+            "SELECT d.k FROM d JOIN c ON d.k = c.id WHERE current_user < d.x",
+            ids(&[2]),
+        ),
+        (
+            "SELECT d.k FROM d LEFT JOIN c ON d.k = c.id AND d.x = user \
+             WHERE d.x = user OR d.x > session_user ORDER BY d.k",
+            ids(&[1, 2]),
+        ),
+        (
+            "SELECT d.k FROM d FULL JOIN c ON d.k = c.id WHERE d.x = current_user",
+            ids(&[1]),
+        ),
+        (
+            "SELECT d.k FROM d JOIN c ON d.k = c.id WHERE d.x = current_catalog",
+            ids(&[]),
+        ),
+    ] {
+        assert_eq!(run(&core, &mut s, sql), want, "{sql}");
+    }
+    // 列を伴わない比較・語を含む式は受理しない。
+    // tracked: #4609
+    for predicate in [
+        "user = 'x'",
+        "user = user",
+        "d.x = user || 'y'",
+        "d.x = user::text",
+        "user IS NULL",
+    ] {
+        let sql = format!("SELECT d.k FROM d JOIN c ON d.k = c.id WHERE {predicate}");
+        assert_eq!(code(&core, &mut s, &sql), "0A000", "{sql}");
+    }
 }
 
 /// 定義の文脈・定数式は拒否し、定義も行も残さず、同じ `OPERATION_ID` を使える。
