@@ -611,5 +611,5 @@ SET 右辺・WHERE の `<列|公開名.列> = $n`（`AND` 区切りの連言）�
   （外側の層の束縛が印を受け取らない）。
 - ウィンドウの無い集計文の `HAVING count(*) FILTER (WHERE <ENUM 列> = $2)` は、`GROUP BY` が無く `WHERE` が
   あると Parse を通り、`Describe` が `22P02` になる。
-- DDL を積んだ明示 Tx では、この形の Execute は `0A000` になる。Describe は、確定済みの表なら成功し、
-  同じ Tx で作った表なら `42P01` になる（`$n` の有無に依らない）。
+- DDL を積んだ明示 Tx では、この形の Execute は `0A000` になる。Describe は確定済みの表なら成功する。
+  同じ Tx で作った表を読む文は、Parse が `42P01` になる（`$n` の有無に依らない）。
