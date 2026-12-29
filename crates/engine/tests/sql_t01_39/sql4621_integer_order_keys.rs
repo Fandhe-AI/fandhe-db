@@ -363,3 +363,44 @@ fn invisible_rows_of_other_tenants_do_not_affect_keys() {
     let after: Vec<Vec<u64>> = sqls.iter().map(|s| ids(&core, s)).collect();
     assert_eq!(before, after);
 }
+
+/// 列権限は式キーが読む列にも効き、付与の無い列を並べ替え・重複排除の手掛かりにできない。
+#[test]
+fn column_privilege_applies_to_key_columns() {
+    let path = unique_db_path("sql4621-acl");
+    let _guard = CleanupGuard(path.clone());
+    let storage = Storage::open(&path).expect("open storage");
+    let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
+    let ctx = ctx_for("t1");
+    let exec = |s: &mut SessionState, sql: &str| core.execute_sql_in_session(&ctx, s, sql);
+    let session = |role: u64| {
+        let mut s = SessionState::default();
+        s.bind_role_ids(role, role);
+        assert!(s.bind_resolution_tenant("t1"));
+        s
+    };
+    let mut operator = SessionState::default();
+    operator.allow_ddl();
+    assert!(operator.bind_resolution_tenant("t1"));
+    for sql in ["CREATE ROLE own", "CREATE ROLE r"] {
+        exec(&mut operator, sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    let mut owner = session(1);
+    owner.allow_ddl();
+    for sql in [
+        "CREATE TABLE p (n INTEGER, m INTEGER)",
+        "INSERT INTO p (n, m) VALUES (1, 1) USING OPERATION_ID 'p1'",
+        "GRANT SELECT (n) ON p TO r",
+    ] {
+        exec(&mut owner, sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    let mut r = session(2);
+    exec(&mut r, "SELECT n FROM p ORDER BY n / 2").expect("granted column");
+    for sql in [
+        "SELECT n FROM p ORDER BY m / 2",
+        "SELECT DISTINCT ON (m / 2) n FROM p",
+    ] {
+        let err = exec(&mut r, sql).expect_err(sql);
+        assert_eq!(err.wire_code(), "42501", "{sql}");
+    }
+}
