@@ -1068,7 +1068,7 @@ GRANT a, dep TO op WITH ADMIN TRUE; GRANT cr2, plain TO op WITH SET TRUE;
 | 派生表・CTE・`LATERAL` の本文の選択リストなど、式を受理しない本文 | 受理 | `42601` |
 | `UPDATE ... FROM`・`DELETE ... USING` の `FROM` 内の `JOIN ... ON` の語 | 受理 | `0A000` |
 | 単一表の `WHERE` で `BETWEEN` の下限が語で始まらない 2 トークン以上の式（`x BETWEEN 'a'::text AND user`。上限が文字列でも同じ） | 受理 | `42601` |
-| ファイル形 `INSERT`（疑似列 `id` を持つ表への `path`・`body`。本 DB 固有の形）の `VALUES` の語 | （対応する形なし） | `0A000` |
+| ファイル形 `INSERT`（疑似列 `id` を持つ表への `path`・`body`。本 DB 固有の形）の `VALUES` の語 | 受理（通常の INSERT） | `0A000` |
 | `INSERT ... VALUES` の語を含む式 | 受理 | `user \|\| 'y'` は `0A000`、`upper(user)` は `42601` |
 | `INSTEAD OF INSERT` トリガを持つビューへの `VALUES` の語 | 受理 | `0A000` |
 | `current_user = $1`・`current_user IS DISTINCT FROM $1` | 受理 | `42601`（`current_schema() = $1` も同じ） |

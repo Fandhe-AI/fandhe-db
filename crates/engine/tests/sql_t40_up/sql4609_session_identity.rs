@@ -584,6 +584,9 @@ fn join_select_list_returns_the_session_value() {
 #[test]
 fn unsupported_shapes_reject_the_value_without_side_effects() {
     let (core, _g, mut s) = world("sql4609-unsupported");
+    // 対照のファイル形 `INSERT` を実行できるように埋め込み器を付ける。
+    let embedder = engine::embedding::HashingEmbedder::new(8).expect("valid dim");
+    let core = core.with_embedder(Box::new(embedder));
     assert_eq!(
         code(&core, &mut s, "CREATE TABLE e (k BIGINT PRIMARY KEY)"),
         "ok"
@@ -642,6 +645,7 @@ fn unsupported_shapes_reject_the_value_without_side_effects() {
          WHERE c.id = d.k USING OPERATION_ID 'x'",
         "DELETE FROM c USING d JOIN e ON e.k = d.k AND d.x = 'login_u' WHERE c.id = d.k \
          USING OPERATION_ID 'y'",
+        "INSERT INTO files (path, body) VALUES ('a.md', 'a') USING OPERATION_ID 'x'",
     ] {
         assert_eq!(code(&core, &mut s, sql), "ok", "{sql}");
     }
