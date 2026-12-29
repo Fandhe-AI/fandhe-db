@@ -616,6 +616,21 @@ pgjdbc の `TypeInfoCache`（REL42.7.8、`TypeInfoCache.java` の L253-266・L41
 - **JOIN の `WHERE` の整数の等値**: `SELECT` の JOIN の `WHERE` は、実表の整数列の `<列> = <整数>` を最上位の `AND` で受理する。
   整数列は `SMALLINT`・`INTEGER`・`BIGINT` と `id` で、ほかの型の列は `42601`。`OR` の下は `42601`、派生表・非再帰の CTE の列との
   比較は `0A000`。再帰 CTE の再帰項の JOIN では、作業表の列は実表の列と同じ扱いになる（整数の列は受理し、ほかの型は `42601`）。
+- **JOIN の選択リストの等値**（`sql/allowlist/join_select_expr.rs`）: 最上位の `SELECT` の JOIN（派生表を含んでよい）で、
+  列参照 `[AS 別名]` と `<列参照> = <定数> [AS 別名]` だけの選択リストを受理する。
+  - 定数: 文字列・符号付き整数のリテラル。型変換は `text`・`varchar`・`smallint`・`integer`・`bigint` を 1 つまで
+    （符号付きの整数には付けられない。PostgreSQL は `::` を符号より先に結合する）
+  - 比べる列の型: `text`・`varchar`・`character(n)`・`smallint`・`integer`・`bigint`。ほかの型と、`character(n)` と
+    `varchar` の定数の組は固定の `0A000`
+  - 結果: 型は `boolean`、別名が無い列名は `?column?`、NULL の行は NULL
+  - 併用できない形（従来の応答のまま）: ほかの演算子・式・関数・`$n`、`*`・`DISTINCT`・集計・`GROUP BY`・`HAVING`・
+    窓関数・集合演算・`LATERAL`、式の項目を指す `ORDER BY`（別名・序数）。`EXPLAIN`・ビュー・CTAS・`DECLARE`・
+    `INSERT ... SELECT`・`WITH` の主クエリ・派生表の本文にも書けない
+  - 一時表を読む JOIN は固定の `0A000`
+  - 読み取り権限・RLS は本文の JOIN が読む表すべてに掛かる。非バイト列順の照合の列を持つ表を読む文は固定の `0A000`
+  - 形を狭める理由: 結果が 1 行あたり固定長の真偽値になり、式の評価中の行ごとの可変長の確保が共有予算の外に出ない
+  - pgjdbc の版の境界（2026-12-29 確認）: 系列を使う `TypeInfoCache` の形は REL42.7.14 まで。42.7.15 は
+    `pg_type_is_visible` と `OPERATOR(pg_catalog.=)` を使う形に変わった
 - **PG17.11 との差**（`scripts/pg17_compare/array_upper_series/` で照合）:
 
 | 形 | PG17 | 本 DB |
@@ -642,11 +657,19 @@ pgjdbc の `TypeInfoCache`（REL42.7.8、`TypeInfoCache.java` の L253-266・L41
 | 派生表と実表を JOIN する文の、外側の `WHERE` の `<実表の列> = $n` 以外の位置の `$n` | 受理 | `42601` |
 | 系列の派生表の `EXPLAIN` | 受理 | 単独は `42601`、JOIN の入力は `0A000` |
 | 系列の派生表を持つ `CREATE VIEW` | 受理 | `42601` |
+| JOIN の選択リストの `<整数の列> = '<関数>'::regproc` | 受理（`oid` への暗黙変換） | `42601` |
+| JOIN の選択リストの 2^53 を超える `BIGINT` の列・定数の比較 | 受理 | `22003` |
+| JOIN の選択リストの `BOOLEAN` などの列との比較、`character(n) = <定数>::varchar` | 受理 | `0A000` |
+| JOIN の選択リストの `<>`・逆順・列どうし・小数の定数・`$n`・式の項目を指す `ORDER BY` | 受理 | `42601` |
+| JOIN でない `SELECT` の選択リストの比較 | 受理 | `42601` |
+| 一時表を読む JOIN の選択リストの比較 | 受理 | `0A000` |
+| JOIN の選択リストで比較と `*`・`<別名>.*` を併用 | 受理 | `42601` |
+| JOIN の選択リストの `-<整数>::<型>`（`-5::integer` など、PostgreSQL が値を返す組） | 受理 | `42601` |
 
 - **名前による拒否**: 系列の派生表の本文は、`current_schema`・`current_schemas` という識別子があれば呼び出しの形かを
   区別せず `0A000` にする。同じ名前の別名・列参照も拒否する（受け入れる限界）。
 - **残る形と受け皿**: pgjdbc の原文は、カタログの表（#3346）に加え、派生表の中の `current_schemas`（#4530）と
-  JOIN の選択リストの型の式（#4532）が未対応で通らない。派生表を含む文の残りの `$n` の位置は #4532、本文の順位付けウィンドウ関数は「P10 の実装（#4533）」で受理した（JOIN の入力にする形は受理しない）。
+  `typinput` を比べる `::regproc`（FROM のある文。#4532）が未対応で通らない。派生表を含む文の残りの `$n` の位置は #4532、本文の順位付けウィンドウ関数は「P10 の実装（#4533）」で受理した（JOIN の入力にする形は受理しない）。
   JOIN の `WHERE` の整数の等値の残り（`OR` の下、派生表・非再帰の CTE の列、浮動小数・`NUMERIC` の列）は #4532。
   LATERAL 語の無い相関、系列の派生表の `EXPLAIN`・ビュー・入れ子・LATERAL からの
   参照は #3534。JOIN の入力で絞った形の拡張は #4532。

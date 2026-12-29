@@ -37,6 +37,7 @@ use crate::sql::where_negation::{expr_node_count, negate_conjunction};
 
 mod grouped_window;
 mod join_schema_fn;
+mod join_select_expr;
 mod join_window;
 mod select_srf;
 // 要素つき `CREATE SCHEMA` の要素分割・構文検証（TABLE-27・Issue #3286）。
@@ -4092,6 +4093,16 @@ pub(crate) struct BufferedRows {
     pub(crate) expand: Option<Box<crate::sql::array_expand::SrfExpand>>,
 }
 
+impl BufferedRows {
+    /// 射影が列の値を比べる項目（`join_select_expr` の `<列> = <定数>`）を持つか。
+    fn projects_equality(&self) -> bool {
+        matches!(&self.projection, Projection::Items(items) if items.iter().any(|item| {
+            matches!(item, SelectItem::Expr { expr: Expr::Binary { op, .. }, .. }
+                if *op == crate::sql::udf_call::BinOp::Eq)
+        }))
+    }
+}
+
 impl BufferedOuter {
     /// 外側が本文の結果列の順序・比較に依存するか（[`ValidatedBufferedView::outer_depends_on_order`]
     /// の本体。データ変更 CTE の主クエリ〔SQL-63・Issue #1876〕も同じ判定を共有する）。
@@ -4103,6 +4114,7 @@ impl BufferedOuter {
                     || !rows.order_keys.is_empty()
                     || !rows.window_items.is_empty()
                     || rows.distinct_on.is_some()
+                    || rows.projects_equality()
             }
             BufferedOuter::Aggregate(_) => true,
         }
@@ -34233,6 +34245,11 @@ fn validate_sql_tokens_impl(
     // 他の入口は従来どおり下流の既存パーサーが `42601` にする。検出器の多くが括弧深さを追わないため、
     // 内側の `GROUP BY`／`OVER` による誤振り分けを避けるよう、他の判定より前に置く。
     if cte_evaluation == CteEvaluation::AllowMaterialize {
+        // JOIN の選択リストの `<列> = <定数>`（`join_select_expr`）。派生表を含む FROM も扱うため、
+        // `derived_table::gate` より前に置く。
+        if let Some(stmt) = join_select_expr::try_build(tokens, lookup, limits)? {
+            return Ok(stmt);
+        }
         if let Some(stmt) =
             super::derived_table::gate(tokens, lookup, limits, allow_distinct_on, true)?
         {
