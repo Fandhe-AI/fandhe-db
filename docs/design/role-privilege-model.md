@@ -1057,7 +1057,7 @@ GRANT a, dep TO op WITH ADMIN TRUE; GRANT cr2, plain TO op WITH SET TRUE;
 
 ### PostgreSQL 17 との差（対象外を含む）
 
-`scripts/pg17_compare/session_identity/`（`postgres:17.11`）で照合した。`values.scn`・`write.scn` は差が無い（`INSTEAD OF` の行は照合していない）。既定の列名（語そのもの。`CASE` は `ELSE` の式から決まる）も一致する。残る差の受け皿は #4609。
+`scripts/pg17_compare/session_identity/`（`postgres:17.11`）で照合した。`values.scn`・`write.scn` は差が無い（`INSTEAD OF` の行は照合していない）。既定の列名（語そのもの。`CASE` は `ELSE` の式から決まる）も一致する。残る差の受け皿は #3534 の F32。
 
 | 形 | PostgreSQL 17 | 本実装 |
 | -- | -- | -- |

@@ -442,7 +442,7 @@ fn variables_with_the_name_of_a_column_are_ambiguous() {
 }
 
 /// 予約ロール名は引用しても使えない（以前からの制限）。`current_catalog` は予約ロール名ではない。
-// tracked: #4609
+// tracked: #3534
 #[test]
 fn role_names() {
     for name in std::iter::once(PLAIN).chain(NAMES) {
