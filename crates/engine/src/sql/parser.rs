@@ -601,6 +601,9 @@ pub enum VolatileColumn {
     /// 読む。仮値・採番の扱いは [`VolatileColumn::Sequence`] と同じで、ハッシュ材料からは
     /// [`VolatileColumn::Default`] と同様に除外する（Issue #1629 D1）。
     DefaultSequence(usize),
+    /// `VALUES` の要素が裸の `current_user` 等だった列（位置と種別。SQL-39 のポインタ）。`values` には
+    /// 解決した値が入り、内容照合ハッシュは構文形（種別 `1`）を使う（解決した名前は材料にしない）。
+    SessionIdentity(usize, crate::sql::udf_call::ValueFunctionKind),
 }
 
 impl VolatileColumn {
@@ -612,7 +615,8 @@ impl VolatileColumn {
             | VolatileColumn::MissingNotNull(i)
             | VolatileColumn::DeferredNull(i)
             | VolatileColumn::Sequence(i, _, _)
-            | VolatileColumn::DefaultSequence(i) => *i,
+            | VolatileColumn::DefaultSequence(i)
+            | VolatileColumn::SessionIdentity(i, _) => *i,
         }
     }
 }
@@ -741,6 +745,9 @@ pub(crate) fn bind_numeric_literal(
         }
         InsertLiteral::SequenceCall { .. } => return Err(reject_sequence_call_literal()),
         InsertLiteral::Default => return Err(reject_default_keyword_literal()),
+        InsertLiteral::SessionIdentity(_) => {
+            return Err(crate::sql::allowlist::session_value_not_here())
+        }
         // 呼び出し元（`bind_insert`／`bind_set_assignments`／
         // `bind_upsert_assignments`）はいずれも `InsertLiteral::Null` を
         // 本関数へ渡すより前に nullable 判定込みで独自に処理するため実際には
@@ -1056,6 +1063,9 @@ pub(crate) fn bind_integer_literal(
         }
         InsertLiteral::SequenceCall { .. } => return Err(reject_sequence_call_literal()),
         InsertLiteral::Default => return Err(reject_default_keyword_literal()),
+        InsertLiteral::SessionIdentity(_) => {
+            return Err(crate::sql::allowlist::session_value_not_here())
+        }
         InsertLiteral::Bool(_) | InsertLiteral::Null | InsertLiteral::Vector(_) => {
             return Err(SqlSurfaceError::invalid_input(format!(
                 "column {name:?} expects an integer literal, got a non-integer literal"
@@ -4685,6 +4695,7 @@ fn bind_insert_row(
             | InsertLiteral::CurrentTime(_)
             | InsertLiteral::TimestampTz(_)
             | InsertLiteral::SequenceCall { .. }
+            | InsertLiteral::SessionIdentity(_)
             | InsertLiteral::Default
             | InsertLiteral::Vector(_) => {
                 return Err(SqlSurfaceError::invalid_input(
@@ -4767,6 +4778,26 @@ fn bind_insert_row(
             volatile_values.push(VolatileColumn::Sequence(col_idx, *func, seq.clone()));
             continue;
         }
+        if let InsertLiteral::SessionIdentity(kind) = literal {
+            if !matches!(
+                column.ty,
+                ColumnType::Text | ColumnType::Varchar(_) | ColumnType::Bpchar(_)
+            ) {
+                return Err(SqlSurfaceError::datatype_mismatch(format!(
+                    "column {name:?} type does not match the session value"
+                )));
+            }
+            let text = crate::sql::udf_call::session_identity_text(*kind)?;
+            let value = bind_text_literal(&column.ty, &text)?;
+            if let Some(slot) = bound_values.get_mut(col_idx) {
+                *slot = value;
+            }
+            if let Some(flag) = provided.get_mut(col_idx) {
+                *flag = true;
+            }
+            volatile_values.push(VolatileColumn::SessionIdentity(col_idx, *kind));
+            continue;
+        }
         let value = match (&column.ty, literal) {
             // 時刻関数の単独形（Issue #2188）は `bind_insert_row` だけが評価する。
             (_, InsertLiteral::CurrentTime(_)) => {
@@ -4778,6 +4809,9 @@ fn bind_insert_row(
             }
             (_, InsertLiteral::Default) => {
                 return Err(reject_default_keyword_literal());
+            }
+            (_, InsertLiteral::SessionIdentity(_)) => {
+                return Err(crate::sql::allowlist::session_value_not_here());
             }
             // 定数式の TIMESTAMPTZ 結果は代入先の列型で変換する（Issue #1576）。
             (ty, InsertLiteral::TimestampTz(micros)) => bind_tstz_literal(name, ty, *micros)?,
@@ -5358,6 +5392,9 @@ pub(crate) fn bind_set_assignments(
             }
             (_, InsertLiteral::Default) => {
                 return Err(reject_default_keyword_literal());
+            }
+            (_, InsertLiteral::SessionIdentity(_)) => {
+                return Err(crate::sql::allowlist::session_value_not_here());
             }
             (ColumnType::Vector(dim), InsertLiteral::String(s)) => {
                 crate::row_codec::Value::Vector(parse_vector_literal(s, *dim)?)
@@ -7087,6 +7124,9 @@ fn bind_upsert_assignments(
             (_, InsertLiteral::Default) => {
                 return Err(reject_default_keyword_literal());
             }
+            (_, InsertLiteral::SessionIdentity(_)) => {
+                return Err(crate::sql::allowlist::session_value_not_here());
+            }
                     (ColumnType::Vector(dim), InsertLiteral::String(s)) => {
                         crate::row_codec::Value::Vector(parse_vector_literal(s, *dim)?)
                     }
@@ -7376,6 +7416,9 @@ fn bind_file_insert(
             }
             (_, InsertLiteral::Default) => {
                 return Err(reject_default_keyword_literal());
+            }
+            (_, InsertLiteral::SessionIdentity(_)) => {
+                return Err(crate::sql::allowlist::session_value_not_here());
             }
             (ColumnType::Text | ColumnType::Varchar(_) | ColumnType::Bpchar(_), InsertLiteral::String(s)) => {
                 bind_text_literal(&column.ty, s)?

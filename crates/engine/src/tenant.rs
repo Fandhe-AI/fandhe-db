@@ -1514,7 +1514,8 @@ fn vector_embedding_slice<'a>(
 }
 
 /// `volatile` のいずれかの行が `VALUES` 内の単独時刻関数（[`VolatileColumn::Values`]）または
-/// 単独の `nextval`／`currval`（[`VolatileColumn::Sequence`]。TABLE-24・Issue #1690）を持つか。
+/// 単独の `nextval`／`currval`（[`VolatileColumn::Sequence`]。TABLE-24・Issue #1690）、裸の
+/// `current_user` 等（[`VolatileColumn::SessionIdentity`]）を持つか。
 /// 持つ行がある文だけ `*Expr` ドメインでハッシュする。省略列への DEFAULT 適用
 /// （[`VolatileColumn::Default`]・[`VolatileColumn::DefaultSequence`]）は経路選択に影響させない
 /// （Issue #1629 D1）。
@@ -1522,10 +1523,16 @@ fn any_values_time(volatile: VolatileDefaultColumns<'_>) -> bool {
     volatile.iter().any(|row| has_values_expr(row))
 }
 
-/// 1 行分の印に、構文形でハッシュする `VALUES` 要素（時刻関数・`nextval`／`currval`）があるか。
+/// 1 行分の印に、構文形でハッシュする `VALUES` 要素（時刻関数・`nextval`／`currval`・裸の語）があるか。
 fn has_values_expr(row: &[VolatileColumn]) -> bool {
-    row.iter()
-        .any(|c| matches!(c, VolatileColumn::Values(..) | VolatileColumn::Sequence(..)))
+    row.iter().any(|c| {
+        matches!(
+            c,
+            VolatileColumn::Values(..)
+                | VolatileColumn::Sequence(..)
+                | VolatileColumn::SessionIdentity(..)
+        )
+    })
 }
 
 /// 1 行分の印に、採番が要る列（[`VolatileColumn::Sequence`]・[`VolatileColumn::DefaultSequence`]）
@@ -1572,6 +1579,14 @@ fn check_volatile_columns(
                     crate::catalog::ColumnType::SmallInt
                         | crate::catalog::ColumnType::Integer
                         | crate::catalog::ColumnType::BigInt
+                )
+            }),
+            VolatileColumn::SessionIdentity(..) => schema.columns.get(idx).is_some_and(|c| {
+                matches!(
+                    c.ty,
+                    crate::catalog::ColumnType::Text
+                        | crate::catalog::ColumnType::Varchar(_)
+                        | crate::catalog::ColumnType::Bpchar(_)
                 )
             }),
             VolatileColumn::DefaultSequence(_) => schema.columns.get(idx).is_some_and(|c| {
@@ -1627,6 +1642,7 @@ fn named_value_columns<'a>(
                     | VolatileColumn::MissingNotNull(i)
                     | VolatileColumn::DefaultSequence(i)
                     | VolatileColumn::Sequence(i, _, _)
+                    | VolatileColumn::SessionIdentity(i, _)
                     if *i == idx
             )
         }) {
@@ -1672,6 +1688,10 @@ fn named_expr_columns<'a>(
             Some(VolatileColumn::Values(_, t)) => out.push((
                 column.name.as_str(),
                 content_hash::HashColumnInput::ValuesTime(*t),
+            )),
+            Some(VolatileColumn::SessionIdentity(_, kind)) => out.push((
+                column.name.as_str(),
+                content_hash::HashColumnInput::ValuesSessionIdentity(*kind),
             )),
             Some(VolatileColumn::Sequence(_, func, seq)) => out.push((
                 column.name.as_str(),

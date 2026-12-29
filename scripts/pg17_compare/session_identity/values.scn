@@ -51,3 +51,13 @@ Q SELECT "user" FROM "user"
 Q SELECT id FROM public.user
 Q UPDATE "user" AS u SET "user" = 'r' WHERE u.id = 1
 Q SELECT "user" FROM "user"
+# === JOIN の選択リストと条件
+Q SELECT c.id FROM c JOIN d ON c.id = d.k AND d.x = user
+Q SELECT d.k FROM d JOIN c ON d.k = c.id WHERE d.x = user
+Q SELECT d.k FROM d JOIN c ON d.k = c.id WHERE current_user < d.x
+Q SELECT d.k FROM d LEFT JOIN c ON d.k = c.id AND d.x = session_user WHERE d.x >= current_role ORDER BY d.k
+# === IN・BETWEEN
+Q SELECT k FROM d WHERE x IN (user, 'q') ORDER BY k
+Q SELECT k FROM d WHERE x NOT IN (current_user, 'q') ORDER BY k
+Q SELECT k FROM d WHERE x BETWEEN user AND user
+Q SELECT k FROM d WHERE x NOT BETWEEN 'a' AND current_user ORDER BY k

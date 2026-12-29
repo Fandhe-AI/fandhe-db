@@ -5,10 +5,13 @@
 //! `SET ROLE`・改名・削除に追随する／定義の文脈と値を固定できない文は拒否して副作用を残さない。
 
 use engine::core::EngineCore;
+use engine::sql::exec::ColumnMeta;
 use engine::sql::mode::SessionState;
 use engine::sql::SqlOutcome;
 
+use crate::legacy_table;
 use crate::sql3748_common::{ctx, new_core, session_for, tx_as, tx_ok, verdict, wire_ext};
+use legacy_table::LegacyExec as _;
 
 fn run(core: &EngineCore, s: &mut SessionState, sql: &str) -> String {
     verdict(&core.execute_sql_in_session(&ctx("alice"), s, sql))
@@ -213,16 +216,10 @@ fn bare_words_never_read_the_column_of_the_same_name() {
             "SELECT count(*) OVER (PARTITION BY user), id FROM c",
             "0A000",
         ),
-        ("SELECT a.id, user FROM c a JOIN d ON a.id = d.k", "0A000"),
         (
             "SELECT a.id FROM c a JOIN d ON a.id = d.k WHERE user = 'SENT_B'",
             "0A000",
         ),
-        (
-            "SELECT a.id FROM c a JOIN d ON a.id = d.k WHERE d.x = user",
-            "0A000",
-        ),
-        ("SELECT a.id FROM c a JOIN d ON d.x = user", "0A000"),
         (
             "SELECT a.id FROM c a JOIN d ON a.id = d.k ORDER BY user",
             "0A000",
@@ -231,16 +228,33 @@ fn bare_words_never_read_the_column_of_the_same_name() {
             "SELECT user, count(*) FROM c a JOIN d ON a.id = d.k GROUP BY user",
             "0A000",
         ),
-        ("SELECT id FROM c WHERE \"user\" IN (user, 'q')", "0A000"),
-        (
-            "SELECT id FROM c WHERE \"user\" BETWEEN user AND user",
-            "0A000",
-        ),
         ("SELECT id user FROM c", "42601"),
         ("SELECT CASE user WHEN 'login_u' THEN 1 END FROM c", "42601"),
         ("SELECT user FROM (SELECT user FROM c) q", "42601"),
     ] {
         assert_eq!(code(&core, &mut s, sql), want, "{sql}");
+    }
+    for (sql, want) in [
+        ("SELECT id FROM c WHERE \"user\" IN (user, 'q')", ids(&[])),
+        (
+            "SELECT id FROM c WHERE \"user\" BETWEEN user AND user",
+            ids(&[]),
+        ),
+        (
+            "SELECT a.id, user FROM c a JOIN d ON a.id = d.k WHERE d.k = a.id",
+            "rows [[SignedInteger(1), Text(\"login_u\")], [SignedInteger(2), Text(\"login_u\")]]"
+                .to_string(),
+        ),
+        (
+            "SELECT a.id FROM c a JOIN d ON a.id = d.k WHERE d.x = user",
+            ids(&[1]),
+        ),
+        (
+            "SELECT a.id FROM c a JOIN d ON d.x = user ORDER BY a.id",
+            ids(&[1, 2]),
+        ),
+    ] {
+        assert_eq!(run(&core, &mut s, sql), want, "{sql}");
     }
     assert!(!run(&core, &mut s, "SELECT string_agg(user, ',') FROM c").contains("SENT"));
     for sql in [
@@ -426,10 +440,9 @@ fn operation_ids_distinguish_the_value_from_the_column() {
     }
 }
 
-/// `MERGE` の書き込みの値も実行中のセッションの値になり、結合条件の形は拒否する。
-// tracked: #4609
+/// `MERGE` の書き込みの値と条件の値は、実行中のセッションの値になる。
 #[test]
-fn merge_writes_the_session_value_and_rejects_it_in_conditions() {
+fn merge_writes_and_matches_the_session_value() {
     let (core, _g, mut s) = world("sql4609-merge");
     for sql in [
         "MERGE INTO c USING d ON c.id = d.k WHEN MATCHED THEN UPDATE SET \"user\" = user \
@@ -444,18 +457,519 @@ fn merge_writes_the_session_value_and_rejects_it_in_conditions() {
     let want = rows(&[&["login_u"], &["login_u"], &["login_u"]]);
     let read = "SELECT \"user\" FROM c ORDER BY id";
     assert_eq!(run(&core, &mut s, read), want);
-    for sql in [
-        "MERGE INTO c USING d ON c.id = d.k AND d.x = user WHEN MATCHED THEN DELETE \
-         USING OPERATION_ID 'm4'",
-        "MERGE INTO c USING d ON c.id = d.k WHEN MATCHED AND d.x = user THEN DELETE \
-         USING OPERATION_ID 'm4'",
-        "DELETE FROM c USING d WHERE c.id = d.k AND d.x = user USING OPERATION_ID 'm4'",
-        "UPDATE c SET \"user\" = 'z' FROM d WHERE c.id = d.k AND d.x = user \
-         USING OPERATION_ID 'm4'",
+}
+
+/// 結合 DML と `MERGE` の条件の裸の語は、値が一致する行だけを対象にする（`d.x` は k=1 が `login_u`）。
+#[test]
+fn join_dml_conditions_compare_with_the_session_value() {
+    let read = "SELECT \"user\" FROM c ORDER BY id";
+    for (sql, want) in [
+        (
+            "MERGE INTO c USING d ON c.id = d.k AND d.x = user WHEN MATCHED THEN DELETE \
+             USING OPERATION_ID 'm'",
+            rows(&[&["SENT_A"]]),
+        ),
+        (
+            "MERGE INTO c USING d ON c.id = d.k WHEN MATCHED AND current_user = d.x THEN DELETE \
+             USING OPERATION_ID 'm'",
+            rows(&[&["SENT_A"]]),
+        ),
+        (
+            "DELETE FROM c USING d WHERE c.id = d.k AND d.x = user USING OPERATION_ID 'm'",
+            rows(&[&["SENT_A"]]),
+        ),
+        (
+            "DELETE FROM c USING d WHERE c.id = d.k AND d.x <> session_user \
+             USING OPERATION_ID 'm'",
+            rows(&[&["SENT_B"]]),
+        ),
+        (
+            "UPDATE c SET \"user\" = 'z' FROM d WHERE c.id = d.k AND d.x = current_role \
+             USING OPERATION_ID 'm'",
+            rows(&[&["z"], &["SENT_A"]]),
+        ),
     ] {
-        assert_eq!(code(&core, &mut s, sql), "0A000", "{sql}");
+        let (core, _g, mut s) = world("sql4609-dml-conditions");
+        assert_eq!(code(&core, &mut s, sql), "ok", "{sql}");
+        assert_eq!(run(&core, &mut s, read), want, "{sql}");
     }
-    assert_eq!(run(&core, &mut s, read), want);
+    // 値と `$n` を混ぜても、`$n` は自分の葉へ束縛される。
+    let (core, _g, mut s) = world("sql4609-dml-params");
+    for (sql, value, want) in [
+        (
+            "UPDATE c SET \"user\" = 'p' FROM d WHERE c.id = d.k AND d.x = user AND d.k = $1 \
+             USING OPERATION_ID 'p1'",
+            "2",
+            rows(&[&["SENT_B"], &["SENT_A"]]),
+        ),
+        (
+            "UPDATE c SET \"user\" = 'p' FROM d WHERE c.id = d.k AND d.x = user AND d.k = $1 \
+             USING OPERATION_ID 'p2'",
+            "1",
+            rows(&[&["p"], &["SENT_A"]]),
+        ),
+    ] {
+        let got = core
+            .parse_sql_prepared(sql)
+            .and_then(|p| core.bind_prepared(&p, &[Some(value.as_bytes().to_vec())]))
+            .and_then(|p| core.execute_parsed_in_session(&ctx("alice"), &mut s, &p));
+        assert!(got.is_ok(), "{sql}: {}", verdict(&got));
+        assert_eq!(run(&core, &mut s, read), want, "{sql}");
+    }
+}
+
+fn column_name(meta: &ColumnMeta) -> &str {
+    match meta {
+        ColumnMeta::Id => "id",
+        ColumnMeta::Scalar { name, .. }
+        | ColumnMeta::Computed { name, .. }
+        | ColumnMeta::AliasedId { name }
+        | ColumnMeta::Record { name, .. } => name,
+    }
+}
+
+/// JOIN の選択リストの語は値と列名になり、条件だけ・一覧だけに書いた値も同じ文で解決する。
+// tracked: #4609
+#[test]
+fn join_select_list_returns_the_session_value() {
+    let (core, _g, mut s) = world("sql4609-join-list");
+    let from = "FROM c JOIN d ON c.id = d.k";
+    for (sql, columns, want) in [
+        (
+            format!("SELECT USER, \"user\", current_catalog AS z {from} WHERE d.k = 1"),
+            vec!["user", "user", "z"],
+            rows(&[&["login_u", "SENT_B", "fandhe_db"]]),
+        ),
+        (
+            format!("SELECT current_schema(), current_role {from} WHERE d.x = user"),
+            vec!["current_schema", "current_role"],
+            rows(&[&["public", "login_u"]]),
+        ),
+        // 一覧に `current_schema()`、条件に語。逆も同じ。
+        (
+            format!("SELECT current_schema() {from} WHERE d.x = session_user"),
+            vec!["current_schema"],
+            rows(&[&["public"]]),
+        ),
+        (
+            "SELECT current_user FROM c JOIN d ON c.id = d.k AND d.x = current_schema()"
+                .to_string(),
+            vec!["current_user"],
+            "rows []".to_string(),
+        ),
+    ] {
+        let got = core.execute_sql_in_session(&ctx("alice"), &mut s, &sql);
+        assert_eq!(verdict(&got), want, "{sql}");
+        let Ok(SqlOutcome::Query(result)) = got else {
+            panic!("{sql}");
+        };
+        let names: Vec<&str> = result.columns.iter().map(column_name).collect();
+        assert_eq!(names, columns, "{sql}");
+    }
+    // 語を含む式・語を指すキーは受理しない。
+    // tracked: #4609
+    for tail in [
+        format!("SELECT user::text {from}"),
+        format!("SELECT c.id, user {from} ORDER BY user"),
+        format!("SELECT c.id, user AS z {from} ORDER BY z"),
+        format!("SELECT c.id, user {from} ORDER BY 2"),
+    ] {
+        assert_eq!(code(&core, &mut s, &tail), "0A000", "{tail}");
+    }
+}
+
+/// JOIN の選択リストの語は、その JOIN が `CREATE TABLE AS`・`INSERT ... SELECT`・派生表の
+/// 問い合わせになる形では受理せず、表も `OPERATION_ID` の記録も残さない。
+// tracked: #4609
+#[test]
+fn join_select_list_word_is_rejected_inside_another_statement() {
+    let (core, _g, mut s) = world("sql4609-join-list-nested");
+    s.allow_ddl();
+    let create = "CREATE TABLE e (k BIGINT PRIMARY KEY, x TEXT)";
+    assert_eq!(code(&core, &mut s, create), "ok");
+    let join = |item: &str| format!("SELECT c.id, {item} FROM c JOIN d ON c.id = d.k");
+    let ctas = |item: &str| format!("CREATE TABLE c2 AS {}", join(item));
+    let insert = |item: &str| format!("INSERT INTO e (k, x) {} USING OPERATION_ID 'x'", join(item));
+    let derived = |item: &str| format!("SELECT q.id FROM ({}) q", join(item));
+    for sql in [
+        ctas("current_user"),
+        insert("current_user"),
+        derived("current_user"),
+    ] {
+        assert_eq!(code(&core, &mut s, &sql), "0A000", "{sql}");
+    }
+    assert_eq!(run(&core, &mut s, "SELECT k FROM e"), "rows []");
+    // 対照: 語を普通の列に置き換えた同じ形は受理する（表 `c2` と `OPERATION_ID` は未使用のまま）。
+    for sql in [ctas("d.x"), insert("d.x"), derived("d.x")] {
+        assert_eq!(code(&core, &mut s, &sql), "ok", "{sql}");
+    }
+}
+
+/// `FROM` 内の `JOIN ... ON`・ファイル形 `INSERT` の `VALUES`・文字列リテラルでない下限の後の上限は、
+/// 語を受理せず副作用を残さない。
+// tracked: #4609
+#[test]
+fn unsupported_shapes_reject_the_value_without_side_effects() {
+    let (core, _g, mut s) = world("sql4609-unsupported");
+    // 対照のファイル形 `INSERT` を実行できるように埋め込み器を付ける。
+    let embedder = engine::embedding::HashingEmbedder::new(8).expect("valid dim");
+    let core = core.with_embedder(Box::new(embedder));
+    assert_eq!(
+        code(&core, &mut s, "CREATE TABLE e (k BIGINT PRIMARY KEY)"),
+        "ok"
+    );
+    // ファイル形の `INSERT` は疑似列 `id` を持つ従来方式の表だけが対象。
+    let mut ddl = session_for("alice");
+    ddl.allow_ddl();
+    core.execute_sql_in_session_legacy(
+        &ctx("alice"),
+        &mut ddl,
+        "CREATE TABLE files (embedding VECTOR(8), path TEXT, body TEXT)",
+    )
+    .expect("create table");
+    for (sql, want) in [
+        (
+            "UPDATE c SET \"user\" = 'z' FROM d JOIN e ON e.k = d.k AND d.x = user \
+             WHERE c.id = d.k USING OPERATION_ID 'x'",
+            "0A000",
+        ),
+        (
+            "DELETE FROM c USING d JOIN e ON e.k = d.k AND d.x = user WHERE c.id = d.k \
+             USING OPERATION_ID 'x'",
+            "0A000",
+        ),
+        (
+            "INSERT INTO files (path, body) VALUES (user, 'a') USING OPERATION_ID 'x'",
+            "0A000",
+        ),
+        (
+            "INSERT INTO files (path, body) VALUES ('a.md', user) USING OPERATION_ID 'x'",
+            "0A000",
+        ),
+        (
+            "SELECT k FROM d WHERE x BETWEEN 'a'::text AND user",
+            "42601",
+        ),
+    ] {
+        assert_eq!(code(&core, &mut s, sql), want, "{sql}");
+    }
+    assert_eq!(
+        run(&core, &mut s, "SELECT \"user\" FROM c ORDER BY id"),
+        rows(&[&["SENT_B"], &["SENT_A"]])
+    );
+    assert_eq!(run(&core, &mut s, "SELECT path FROM files"), "rows []");
+    // 対照: 語を文字列に置き換えた結合 DML は受理する（拒否は語が理由）。下限の形は語によらず拒否する。
+    assert_eq!(
+        code(
+            &core,
+            &mut s,
+            "SELECT k FROM d WHERE x BETWEEN 'a'::text AND 'z'"
+        ),
+        "42601"
+    );
+    for sql in [
+        "UPDATE c SET \"user\" = 'z' FROM d JOIN e ON e.k = d.k AND d.x = 'login_u' \
+         WHERE c.id = d.k USING OPERATION_ID 'x'",
+        "DELETE FROM c USING d JOIN e ON e.k = d.k AND d.x = 'login_u' WHERE c.id = d.k \
+         USING OPERATION_ID 'y'",
+        "INSERT INTO files (path, body) VALUES ('a.md', 'a') USING OPERATION_ID 'x'",
+    ] {
+        assert_eq!(code(&core, &mut s, sql), "ok", "{sql}");
+    }
+}
+
+/// 単一表の `IN`・`BETWEEN` の要素と境界の語は値になる（`d.x` は k=1 が `login_u`、k=2 が `other`）。
+#[test]
+fn in_and_between_take_the_session_value() {
+    let (core, _g, mut s) = world("sql4609-in-between");
+    for (predicate, want) in [
+        ("x IN (user)", ids(&[1])),
+        ("x IN ('zzz', current_user)", ids(&[1])),
+        ("x IN (session_user, 'other')", ids(&[1, 2])),
+        ("x NOT IN (current_role, 'zzz')", ids(&[2])),
+        ("NOT x IN (user)", ids(&[2])),
+        ("x BETWEEN user AND user", ids(&[1])),
+        ("x BETWEEN 'm' AND user", ids(&[])),
+        ("x BETWEEN 'a' AND current_user", ids(&[1])),
+        ("x BETWEEN current_user AND 'p'", ids(&[1, 2])),
+        ("x NOT BETWEEN user AND user", ids(&[2])),
+        ("x IN (user, 'q') AND k = 1", ids(&[1])),
+    ] {
+        let sql = format!("SELECT k FROM d WHERE {predicate} ORDER BY k");
+        assert_eq!(run(&core, &mut s, &sql), want, "{sql}");
+    }
+    let over = format!("SELECT k FROM d WHERE x IN ({}user)", "'a', ".repeat(1000));
+    assert_eq!(code(&core, &mut s, &over), "54000");
+    // `$n` は葉の前後どちらでも自分の列へ束縛する。
+    for sql in [
+        "SELECT k FROM d WHERE x = $1 AND x IN (user, 'q')",
+        "SELECT k FROM d WHERE x IN (user, 'q') AND x = $1",
+        "SELECT k FROM d WHERE x BETWEEN user AND 'p' AND x = $1",
+        "SELECT k FROM d WHERE x = $1 AND x BETWEEN 'a' AND user",
+    ] {
+        let got = core
+            .parse_sql_prepared(sql)
+            .and_then(|p| {
+                core.describe_prepared_in_session(&s, &p)?;
+                core.bind_prepared(&p, &[Some(b"login_u".to_vec())])
+            })
+            .and_then(|p| core.execute_parsed_in_session(&ctx("alice"), &mut s, &p));
+        assert_eq!(verdict(&got), ids(&[1]), "{sql}");
+    }
+    // 削除も同じ条件で行う。
+    let delete = "DELETE FROM d WHERE x IN (user, 'q') USING OPERATION_ID 'del'";
+    assert_eq!(code(&core, &mut s, delete), "ok");
+    assert_eq!(run(&core, &mut s, "SELECT k FROM d"), ids(&[2]));
+}
+
+/// `INSERT ... VALUES` の語 1 個の要素は、複数行・`RETURNING`・`ON CONFLICT`・ビュー・一時表・
+/// データ変更 CTE・明示 Tx のいずれでもセッションの値を書く。
+#[test]
+fn insert_values_write_the_session_value() {
+    let (core, _g, mut s) = world("sql4609-insert");
+    for sql in [
+        "CREATE VIEW v AS SELECT id, \"user\" FROM c",
+        "CREATE TEMP TABLE tt (id BIGINT PRIMARY KEY, t TEXT)",
+        "INSERT INTO c (id, \"user\") VALUES (10, user), (11, current_role) USING OPERATION_ID 'i1'",
+        "INSERT INTO c (id, \"user\") VALUES (10, 'x') ON CONFLICT (id) DO NOTHING \
+         USING OPERATION_ID 'i2'",
+        "INSERT INTO c (id, \"user\") VALUES (12, current_user) ON CONFLICT (id) DO UPDATE \
+         SET \"user\" = 'z' USING OPERATION_ID 'i3'",
+        "INSERT INTO v (id, \"user\") VALUES (13, session_user) USING OPERATION_ID 'i4'",
+        "INSERT INTO tt (id, t) VALUES (1, current_catalog)",
+        "WITH w AS (INSERT INTO c (id, \"user\") VALUES (14, user) RETURNING id) \
+         SELECT id FROM w USING OPERATION_ID 'i5'",
+        "EXPLAIN INSERT INTO c (id, \"user\") VALUES (15, user) USING OPERATION_ID 'i6'",
+    ] {
+        assert_eq!(code(&core, &mut s, sql), "ok", "{sql}");
+    }
+    assert_eq!(
+        run(
+            &core,
+            &mut s,
+            "SELECT \"user\" FROM c WHERE id >= 10 ORDER BY id"
+        ),
+        rows(&[&["login_u"][..]; 5])
+    );
+    assert_eq!(
+        run(&core, &mut s, "SELECT t FROM tt"),
+        rows(&[&["fandhe_db"]])
+    );
+    let got = run(
+        &core,
+        &mut s,
+        "INSERT INTO c (id, \"user\") VALUES (16, user) RETURNING \"user\" \
+         USING OPERATION_ID 'i7'",
+    );
+    assert!(got.contains("login_u"), "{got}");
+    let mut txn = core.new_session_transaction();
+    tx_ok(&core, &mut s, &mut txn, "BEGIN");
+    tx_ok(
+        &core,
+        &mut s,
+        &mut txn,
+        "INSERT INTO c (id, \"user\") VALUES (17, user) USING OPERATION_ID 'i8'",
+    );
+    tx_ok(&core, &mut s, &mut txn, "COMMIT");
+    assert_eq!(
+        run(&core, &mut s, "SELECT \"user\" FROM c WHERE id = 17"),
+        rows(&[&["login_u"]])
+    );
+}
+
+/// 拒否した `INSERT` は行も台帳も残さず、同じ `OPERATION_ID` を使える。
+// intentional: docs/design/role-privilege-model.md
+#[test]
+fn rejected_insert_values_leave_no_side_effects() {
+    let (core, _g, mut s) = world("sql4609-insert-reject");
+    let table = "CREATE TABLE n (id BIGINT PRIMARY KEY, v VARCHAR(3), big BIGINT, \
+                 t TEXT CHECK (t <> 'login_u'))";
+    assert_eq!(code(&core, &mut s, table), "ok");
+    // tracked: #4609
+    for (sql, want) in [
+        (
+            "INSERT INTO n (id, big) VALUES (1, user) USING OPERATION_ID 'x'",
+            "42804",
+        ),
+        (
+            "INSERT INTO n (id, v) VALUES (1, user) USING OPERATION_ID 'x'",
+            "22001",
+        ),
+        (
+            "INSERT INTO n (id, t) VALUES (1, user) USING OPERATION_ID 'x'",
+            "23514",
+        ),
+        (
+            "INSERT INTO n (id, t) VALUES (user, 'a') USING OPERATION_ID 'x'",
+            "42804",
+        ),
+        (
+            "INSERT INTO n (id, t) VALUES (1, upper(user)) USING OPERATION_ID 'x'",
+            "42601",
+        ),
+        (
+            "INSERT INTO n (id, t) VALUES (1, user || 'y') USING OPERATION_ID 'x'",
+            "0A000",
+        ),
+    ] {
+        assert_eq!(code(&core, &mut s, sql), want, "{sql}");
+    }
+    let mut anonymous = session_for("alice");
+    let ok = "INSERT INTO n (id, t) VALUES (1, current_catalog) USING OPERATION_ID 'x'";
+    assert_eq!(
+        code(
+            &core,
+            &mut anonymous,
+            "INSERT INTO n (id, t) VALUES (1, user) USING OPERATION_ID 'x'"
+        ),
+        "0A000"
+    );
+    let mut ghost = session_for("alice");
+    ghost.bind_role_ids(99, 99);
+    assert_eq!(
+        code(
+            &core,
+            &mut ghost,
+            "INSERT INTO n (id, t) VALUES (1, current_user) USING OPERATION_ID 'x'"
+        ),
+        "42501"
+    );
+    assert_eq!(
+        run(&core, &mut s, "SELECT count(*) FROM n"),
+        "rows [[Integer(0)]]"
+    );
+    assert_eq!(code(&core, &mut s, ok), "ok");
+}
+
+/// 再送の判定は構文形で行う。`SET ROLE` の後の同じ文は `23505` で最初の値を保ち、文字列リテラル・
+/// 別の語の文は別の文（`22023`）。値は Bind ではなく Execute の時点のロールになる。
+#[test]
+fn insert_values_hash_the_word_not_the_resolved_name() {
+    let (core, _g, mut s) = role_world("sql4609-insert-replay");
+    let mut op = session_for("alice");
+    op.bind_role_ids(1, 1);
+    for sql in ["GRANT INSERT ON c TO member", "GRANT INSERT ON c TO r_two"] {
+        assert_eq!(code(&core, &mut op, sql), "ok", "{sql}");
+    }
+    let insert = |value: &str| {
+        format!("INSERT INTO c (id, \"user\") VALUES (70, {value}) USING OPERATION_ID 'h'")
+    };
+    let read = "SELECT \"user\" FROM c WHERE id = 70";
+    assert_eq!(code(&core, &mut s, &insert("current_user")), "ok");
+    assert_eq!(code(&core, &mut s, "SET ROLE r_two"), "ok");
+    assert_eq!(code(&core, &mut s, &insert("current_user")), "23505");
+    assert_eq!(code(&core, &mut s, &insert("'member'")), "22023");
+    assert_eq!(code(&core, &mut s, &insert("user")), "22023");
+    assert_eq!(run(&core, &mut s, read), rows(&[&["member"]]));
+
+    assert_eq!(code(&core, &mut s, "RESET ROLE"), "ok");
+    let prepared = core
+        .parse_sql_prepared(
+            "INSERT INTO c (id, \"user\") VALUES ($1, current_user) USING OPERATION_ID 'p'",
+        )
+        .expect("parse");
+    core.describe_prepared_in_session(&s, &prepared)
+        .expect("describe");
+    let parsed = core
+        .bind_prepared(&prepared, &[Some(b"71".to_vec())])
+        .expect("bind");
+    assert_eq!(code(&core, &mut s, "SET ROLE r_two"), "ok");
+    let got = core.execute_parsed_in_session(&ctx("alice"), &mut s, &parsed);
+    assert!(got.is_ok(), "{}", verdict(&got));
+    assert_eq!(
+        run(&core, &mut s, "SELECT \"user\" FROM c WHERE id = 71"),
+        rows(&[&["r_two"]])
+    );
+}
+
+/// `INSTEAD OF INSERT` トリガを持つビューへの `VALUES` の語は拒否し、行を残さない。
+// tracked: #4609
+#[test]
+fn instead_of_view_insert_rejects_the_value() {
+    let (core, _g, mut s) = world("sql4609-instead-of");
+    for sql in [
+        "CREATE SCHEMA s",
+        "CREATE TABLE s.t (id BIGINT PRIMARY KEY, body TEXT)",
+        "CREATE VIEW s.v AS SELECT id, body FROM s.t",
+        "CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$",
+        "CREATE TRIGGER tg INSTEAD OF INSERT ON s.v FOR EACH ROW EXECUTE FUNCTION f()",
+    ] {
+        assert_eq!(code(&core, &mut s, sql), "ok", "{sql}");
+    }
+    let insert = "INSERT INTO s.v (id, body) VALUES (40, user)";
+    assert_eq!(code(&core, &mut s, insert), "0A000");
+    // 同じ文の定数は受理するため、拒否は語だけが理由。
+    let literal = "INSERT INTO s.v (id, body) VALUES (40, 'x')";
+    assert_eq!(code(&core, &mut s, literal), "ok");
+}
+
+/// `SELECT` の JOIN の条件は `<>` を持たない（値でも定数でも同じ）。
+// tracked: #4609
+#[test]
+fn select_join_conditions_have_no_not_equal() {
+    let (core, _g, mut s) = world("sql4609-join-ne");
+    for predicate in ["d.x <> user", "d.x <> 'a'"] {
+        let sql = format!("SELECT d.k FROM d JOIN c ON d.k = c.id WHERE {predicate}");
+        assert_eq!(code(&core, &mut s, &sql), "42601", "{sql}");
+    }
+}
+
+/// JOIN の条件は、列 比較 語とその左右を逆にした形を受理する。列が NULL の行は一致しない。
+// tracked: #4609
+#[test]
+fn join_conditions_compare_with_the_session_value() {
+    let (core, _g, mut s) = world("sql4609-join");
+    assert_eq!(
+        code(
+            &core,
+            &mut s,
+            "INSERT INTO d (k, x) VALUES (3, NULL) USING OPERATION_ID 'n'"
+        ),
+        "ok"
+    );
+    for (sql, want) in [
+        (
+            "SELECT d.k FROM d JOIN c ON d.k = c.id WHERE user = d.x",
+            ids(&[1]),
+        ),
+        (
+            "SELECT d.k FROM d JOIN c ON d.k = c.id WHERE d.x <= current_role",
+            ids(&[1]),
+        ),
+        (
+            "SELECT d.k FROM d JOIN c ON d.k = c.id WHERE current_user < d.x",
+            ids(&[2]),
+        ),
+        (
+            "SELECT d.k FROM d LEFT JOIN c ON d.k = c.id AND d.x = user \
+             WHERE d.x = user OR d.x > session_user ORDER BY d.k",
+            ids(&[1, 2]),
+        ),
+        (
+            "SELECT d.k FROM d FULL JOIN c ON d.k = c.id WHERE d.x = current_user",
+            ids(&[1]),
+        ),
+        (
+            "SELECT d.k FROM d JOIN c ON d.k = c.id WHERE d.x = current_catalog",
+            ids(&[]),
+        ),
+    ] {
+        assert_eq!(run(&core, &mut s, sql), want, "{sql}");
+    }
+    // 列を伴わない比較・語を含む式は受理しない。
+    // tracked: #4609
+    for predicate in [
+        "user = 'x'",
+        "user = user",
+        "d.x = user || 'y'",
+        "d.x = user::text",
+        "user IS NULL",
+        "d.x IN (user, 'q')",
+        "user <> d.x",
+    ] {
+        let sql = format!("SELECT d.k FROM d JOIN c ON d.k = c.id WHERE {predicate}");
+        assert_eq!(code(&core, &mut s, &sql), "0A000", "{sql}");
+    }
 }
 
 /// 定義の文脈・定数式は拒否し、定義も行も残さず、同じ `OPERATION_ID` を使える。
@@ -464,7 +978,6 @@ fn merge_writes_the_session_value_and_rejects_it_in_conditions() {
 fn definitions_and_constant_positions_reject_without_side_effects() {
     let (core, _g, mut s) = world("sql4609-reject");
     let templates = [
-        "INSERT INTO c (id, \"user\") VALUES (30, {w}) USING OPERATION_ID 'r1'",
         "CREATE VIEW v AS SELECT {w} FROM c",
         "CREATE VIEW v AS SELECT id FROM c WHERE {w} = 'a'",
         "CREATE VIEW v AS SELECT id FROM c WHERE 'a' IS DISTINCT FROM {w}",
@@ -940,6 +1453,57 @@ fn prepared_statements_follow_the_role_and_cursors_are_rejected() {
         tx_ok(&core, &mut s, &mut txn, "ROLLBACK");
         tx_ok(&core, &mut s, &mut txn, "BEGIN");
     }
+}
+
+/// JOIN の一覧と条件・`IN`・`BETWEEN`・結合 DML の同じ準備済み文も、実行のたびに現在のロールの値を使う。
+#[test]
+fn prepared_joins_and_conditions_follow_the_role() {
+    let (core, _g, mut s) = role_world("sql4609-prepared-shapes");
+    let mut op = session_for("alice");
+    for sql in [
+        "INSERT INTO c (id, \"user\") VALUES (3, 'm'), (4, 'r') USING OPERATION_ID 'p1'",
+        "INSERT INTO d (k, x) VALUES (3, 'member'), (4, 'r_two') USING OPERATION_ID 'p2'",
+    ] {
+        assert_eq!(code(&core, &mut op, sql), "ok", "{sql}");
+    }
+    let mut adm = session_for("alice");
+    adm.bind_role_ids(1, 1);
+    for sql in [
+        "GRANT SELECT ON d TO member",
+        "GRANT SELECT ON d TO r_two",
+        "GRANT DELETE ON c TO r_two",
+    ] {
+        assert_eq!(code(&core, &mut adm, sql), "ok", "{sql}");
+    }
+    let prepare = |sql: &str| {
+        core.parse_sql_prepared(sql)
+            .and_then(|p| core.bind_prepared(&p, &[]))
+            .expect("prepare")
+    };
+    let reads = [
+        "SELECT current_user FROM c JOIN d ON c.id = d.k WHERE d.k = 3",
+        "SELECT d.x FROM c JOIN d ON c.id = d.k WHERE d.x = current_user",
+        "SELECT x FROM d WHERE x IN (current_user, 'zzz')",
+        "SELECT x FROM d WHERE x BETWEEN current_user AND current_user",
+    ]
+    .map(|sql| (sql, prepare(sql)));
+    let delete = prepare(
+        "DELETE FROM c USING d WHERE c.id = d.k AND d.x = current_user USING OPERATION_ID 'p3'",
+    );
+    for role in ["member", "r_two"] {
+        assert_eq!(code(&core, &mut s, &format!("SET ROLE {role}")), "ok");
+        for (sql, parsed) in &reads {
+            let got = core.execute_parsed_in_session(&ctx("alice"), &mut s, parsed);
+            assert_eq!(verdict(&got), rows(&[&[role]]), "{role}: {sql}");
+        }
+    }
+    // `member` の間に束縛した削除は、実行時の `r_two` の行だけを消す。
+    let got = core.execute_parsed_in_session(&ctx("alice"), &mut s, &delete);
+    assert!(got.is_ok(), "{}", verdict(&got));
+    assert_eq!(
+        run(&core, &mut op, "SELECT id FROM c ORDER BY id"),
+        ids(&[1, 2, 3])
+    );
 }
 
 /// 値は Bind ではなく Execute の時点で決まる。

@@ -9,9 +9,9 @@
 use super::EngineCore;
 use crate::policy::PolicyContext;
 use crate::sql::allowlist::{
-    BufferedOrigin, BufferedOuter, DeleteStatement, OnConflictAction, OnConflictClause, Projection,
-    SelectItem, SetValue, SqlSurfaceError, Statement, UpsertValue, ValidatedInsert,
-    ValidatedUpdateForm, WherePredicate,
+    BufferedOrigin, BufferedOuter, DeleteStatement, InsertLiteral, JoinCondition, JoinWhereExpr,
+    JoinWherePredicate, OnConflictAction, OnConflictClause, Projection, SelectItem, SetValue,
+    SqlSurfaceError, Statement, UpsertValue, ValidatedInsert, ValidatedUpdateForm, WherePredicate,
 };
 use crate::sql::explain_analyze::ExplainAnalyzeDmlTarget;
 use crate::sql::explain_dml::ExplainDml;
@@ -73,10 +73,57 @@ fn resolution(stmt: &Statement) -> Resolution {
         Statement::BufferedView(v)
             if v.origin == BufferedOrigin::JoinWindow && outer_calls(&v.outer).any() =>
         {
-            Resolution::Eager(outer_calls(&v.outer))
+            // 先に解決してやり直さないため、本文の条件が要る値もここで合算する。
+            Resolution::Eager(outer_calls(&v.outer) | join_condition_calls(&v.body))
         }
         _ if opens_schema_fn(stmt) => Resolution::OnDemand,
         _ => Resolution::None,
+    }
+}
+
+/// JOIN の本文の `ON`・`WHERE` が要る値。
+fn join_condition_calls(body: &Statement) -> SessionCalls {
+    let Statement::Join(join) = body else {
+        return SessionCalls::default();
+    };
+    let on: SessionCalls = join
+        .steps
+        .iter()
+        .map(|step| match &step.condition {
+            JoinCondition::On(expr) => join_expr_calls(expr),
+            JoinCondition::Using(_) | JoinCondition::Natural | JoinCondition::Cross => {
+                SessionCalls::default()
+            }
+        })
+        .sum();
+    join.where_clause
+        .as_deref()
+        .map_or(on, |expr| on | join_expr_calls(expr))
+}
+
+fn join_expr_calls(expr: &JoinWhereExpr) -> SessionCalls {
+    match expr {
+        JoinWhereExpr::And(children) | JoinWhereExpr::Or(children) => {
+            children.iter().map(join_expr_calls).sum()
+        }
+        JoinWhereExpr::Leaf(pred) => join_leaf_calls(pred),
+    }
+}
+
+/// `_ =>` を置かず網羅する（variant の追加で判定漏れに気づく）。
+fn join_leaf_calls(pred: &JoinWherePredicate) -> SessionCalls {
+    match pred {
+        JoinWherePredicate::SchemaFn { rhs, .. } => expr_calls(rhs),
+        JoinWherePredicate::Not(inner) => join_leaf_calls(inner),
+        JoinWherePredicate::Equality { .. }
+        | JoinWherePredicate::Prefix { .. }
+        | JoinWherePredicate::Compare { .. }
+        | JoinWherePredicate::BoolEquality { .. }
+        | JoinWherePredicate::BoolColumn { .. }
+        | JoinWherePredicate::InList { .. }
+        | JoinWherePredicate::ColumnCompare { .. }
+        | JoinWherePredicate::NumericCompare { .. }
+        | JoinWherePredicate::IsNull { .. } => SessionCalls::default(),
     }
 }
 
@@ -185,7 +232,15 @@ fn explain_dml_calls(explain: &ExplainDml) -> SessionCalls {
 }
 
 fn insert_calls(v: &ValidatedInsert) -> SessionCalls {
-    returning_calls(v.returning.as_ref()) | on_conflict_calls(v.on_conflict.as_ref())
+    let values = SessionCalls {
+        schema: false,
+        identity: v
+            .rows
+            .iter()
+            .flatten()
+            .any(|l| matches!(l, InsertLiteral::SessionIdentity(_))),
+    };
+    values | returning_calls(v.returning.as_ref()) | on_conflict_calls(v.on_conflict.as_ref())
 }
 
 fn update_calls(form: &ValidatedUpdateForm) -> SessionCalls {
