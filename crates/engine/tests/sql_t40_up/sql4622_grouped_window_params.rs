@@ -161,6 +161,7 @@ fn bound_values_return_the_same_rows_as_inline_values() {
         ("d", ">", "2026-01-02"),
         ("ts", ">", "2026-01-02 03:04:05"),
         ("n", ">", "1.50"),
+        ("jb", "=", "{\"a\": 1}"),
     ] {
         assert_matches_literal(
             &core,
@@ -199,6 +200,27 @@ fn several_and_reused_params_match_inline_values() {
             &values,
             &format!("{E1} WHERE {inline} GROUP BY e"),
         );
+    }
+}
+
+/// 実リテラルと `$n` が混在しても、印は `$n` の位置にだけ掛かる。
+#[test]
+fn real_literals_next_to_params_match_inline_values() {
+    let (core, _g) = open_typed();
+    add_rows(&core, "alice", 2);
+    let head = format!("SELECT e, {WINDOW} FROM p");
+    let filtered = "count(*) FILTER (WHERE e = 'happy')";
+    for sql in [
+        format!("{head} WHERE e = 'happy' AND e = $1 GROUP BY e"),
+        format!("{head} WHERE e = $1 AND e = 'happy' GROUP BY e"),
+        format!("{head} WHERE e <> 'sad' AND e = $1 GROUP BY e"),
+        format!("{head} WHERE (e = $1 OR e = 'sad') GROUP BY e"),
+        format!("SELECT e, {filtered}, {WINDOW} FROM p WHERE e = $1 GROUP BY e"),
+        format!("SELECT e, row_number() OVER (ORDER BY {filtered}) FROM p WHERE e = $1 GROUP BY e"),
+        format!("SELECT e, sum({filtered}) OVER () FROM p WHERE e = $1 GROUP BY e"),
+        format!("{head} WHERE e = $1 GROUP BY e HAVING {filtered} > 0"),
+    ] {
+        assert_matches_literal(&core, &sql, &["happy"], &sql.replace("$1", "'happy'"));
     }
 }
 
