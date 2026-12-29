@@ -790,18 +790,26 @@ pub(crate) fn is_distinct_modifier(tokens: &[Token], pos: usize) -> bool {
                 match tokens.get(pos + 2) {
                     Some(Token::Ident(next2))
                         if next2.eq_ignore_ascii_case("AS")
-                            && matches!(tokens.get(pos + 3), Some(Token::Ident(_))) =>
+                            && tokens.get(pos + 3).is_some_and(is_name_token) =>
                     {
                         true
                     }
-                    Some(Token::Ident(_)) => false,
+                    Some(t) if is_name_token(t) => false,
                     _ => true,
                 }
             }
-            Some(Token::Ident(_) | Token::SessionValue(_)) => true,
+            Some(t) if is_name_token(t) || matches!(t, Token::SessionValue(_)) => true,
             Some(Token::Punct('*')) => true,
             _ => false,
         }
+}
+
+/// 名前になり得るトークン（引用付きの語を含む）。
+fn is_name_token(t: &Token) -> bool {
+    matches!(
+        t,
+        Token::Ident(_) | Token::QuotedNull(_) | Token::QuotedBoolWord(_)
+    )
 }
 
 /// 1 文の集計項目リストが持てる要素数の上限（TASK-166・SQL-13）。無制限 `Vec` 確保を
