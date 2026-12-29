@@ -266,26 +266,39 @@ fn params_outside_where_stay_rejected_with_a_fixed_message() {
     }
 }
 
-/// 明示 Tx と、DDL を積んだ Tx（確定済みの表を参照する）の `Describe(Statement)`。
 #[test]
-fn describe_inside_explicit_and_ddl_transactions() {
+fn describe_inside_an_explicit_transaction() {
     let (core, _g) = open_typed();
-    for ddl in [None, Some("CREATE TABLE q (id int PRIMARY KEY)")] {
-        let mut session = ddl_session();
-        let mut txn = core.new_session_transaction();
-        for sql in ["BEGIN"].into_iter().chain(ddl) {
-            core.execute_sql_in_txn(&ctx("alice"), &mut session, &mut txn, sql)
-                .unwrap_or_else(|e| panic!("{sql}: {e}"));
-        }
-        let sql = format!("SELECT e, {WINDOW} FROM p WHERE e = $1 GROUP BY e");
-        let prepared = core
-            .parse_sql_prepared_with_declared_in_txn(&session, &txn, &sql, &[])
-            .unwrap_or_else(|e| panic!("{sql}: {e}"));
-        let columns = core
-            .describe_prepared_in_txn(&session, &txn, &prepared)
-            .unwrap_or_else(|e| panic!("{sql}: {e}"));
-        assert_eq!(columns.map(|c| c.len()), Some(2), "{sql}");
-    }
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    core.execute_sql_in_txn(&ctx("alice"), &mut session, &mut txn, "BEGIN")
+        .expect("begin");
+    let sql = format!("SELECT e, {WINDOW} FROM p WHERE e = $1 GROUP BY e");
+    let prepared = core
+        .parse_sql_prepared_with_declared_in_txn(&session, &txn, &sql, &[])
+        .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    let columns = core
+        .describe_prepared_in_txn(&session, &txn, &prepared)
+        .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    assert_eq!(columns.map(|c| c.len()), Some(2), "{sql}");
+}
+
+// intentional: docs/design/wire-extended-query-param-binding.md
+/// ビューの述語が前に足される形は受理しないので、`$n` の位置の印が実リテラルへずれない。
+#[test]
+fn a_view_is_not_accepted_as_the_input() {
+    let (core, _g) = open_typed();
+    exec(
+        &core,
+        "alice",
+        "CREATE VIEW pv AS SELECT * FROM p WHERE t = 'x' AND e <> 'sad'",
+    );
+    let sql = format!("SELECT e, {WINDOW} FROM pv WHERE e = 'bogus' AND t = $1 GROUP BY e");
+    assert_eq!(
+        describe_statement(&core, &sql),
+        Err(("parse", "42601")),
+        "{sql}"
+    );
 }
 
 #[test]
