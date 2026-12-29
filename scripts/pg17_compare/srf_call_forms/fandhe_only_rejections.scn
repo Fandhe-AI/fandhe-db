@@ -61,8 +61,6 @@ Q SELECT s.id, row_number() OVER (ORDER BY g.gid ROWS UNBOUNDED PRECEDING) FROM 
 Q SELECT s.id, row_number() OVER (ORDER BY g.gid + 1) FROM s JOIN g ON s.id = g.id
 Q SELECT s.id, row_number() OVER (PARTITION BY s.id + 1 ORDER BY g.gid) FROM s JOIN g ON s.id = g.id
 # 派生表の本文の呼び出し形のうち受理しない位置。
-Q SELECT * FROM (SELECT s.id, k.a, k.n FROM s, unnest(s.arr, s.tags) WITH ORDINALITY AS k(a, b, n)) x ORDER BY id, n
-Q SELECT * FROM (SELECT * FROM s, unnest(s.arr) WITH ORDINALITY AS k(a, n)) x ORDER BY id, n
 Q SELECT * FROM (SELECT * FROM (SELECT unnest(arr) FROM s) a) b
 Q WITH c AS (SELECT id, arr FROM s) SELECT * FROM (SELECT unnest(arr) FROM c) t
 Q SELECT g.gid FROM g JOIN (SELECT id, unnest(arr) AS v FROM s ORDER BY v) t ON g.id = t.id ORDER BY g.gid
@@ -80,3 +78,11 @@ Q SELECT gid FROM g WHERE EXISTS (SELECT id FROM (SELECT s.id, row_number() OVER
 Q SELECT k.a FROM (SELECT unnest(arr) AS v, tags FROM s) t, unnest(t.tags) AS k(a) ORDER BY 1
 Q SELECT k.a FROM (SELECT s.tags, row_number() OVER (ORDER BY g.gid) AS n FROM s JOIN g ON s.id = g.id) t, unnest(t.tags) AS k(a) ORDER BY 1
 Q SELECT * FROM (SELECT * FROM (SELECT s.id, row_number() OVER (ORDER BY g.gid) AS n FROM s JOIN g ON s.id = g.id) t) b ORDER BY id, n
+# 派生表の外側の集計と、本文の FROM の unnest のうち受理しない形（Issue #4533）。
+Q SELECT array_agg(DISTINCT v) FROM (SELECT unnest(arr) AS v FROM s) t
+Q SELECT array_agg(v + 1 ORDER BY v) FROM (SELECT unnest(arr) AS v FROM s) t
+Q SELECT array_agg(v) FILTER (WHERE v > 9) FROM (SELECT unnest(arr) AS v FROM s) t
+Q SELECT array_agg(t.v ORDER BY t.v) FROM g JOIN (SELECT id, unnest(arr) AS v FROM s) t ON g.id = t.id
+Q WITH w AS (SELECT id FROM s ORDER BY id LIMIT 3) SELECT array_agg(id) FROM w
+Q SELECT * FROM (SELECT * FROM s, LATERAL unnest(s.arr) AS k(v)) x ORDER BY id, v
+Q SELECT * FROM (SELECT * FROM s, unnest(s.arr) AS k(name)) x
