@@ -384,7 +384,8 @@ fn resource_limits_and_tenant_isolation() {
     assert!(!all.contains("SECRET"));
 }
 
-/// 未対応の形は fail-closed（`wire_code` を固定）。
+/// 未対応の形は fail-closed（`wire_code` を固定）。PostgreSQL 17 が受理する形を含む。
+/// tracked: #3534
 #[test]
 fn unsupported_forms_are_rejected() {
     let (core, path) = build_core("sql57-js-reject");

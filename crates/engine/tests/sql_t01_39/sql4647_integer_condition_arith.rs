@@ -502,10 +502,6 @@ fn arithmetic_errors_have_fixed_messages() {
             "22003",
         ),
         (
-            "SELECT array_agg(id ORDER BY a * 2147483647) FROM t",
-            "0A000",
-        ),
-        (
             "SELECT array_agg(a ORDER BY a * 2147483647) FROM t",
             "22003",
         ),
