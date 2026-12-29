@@ -184,7 +184,7 @@ held 登録簿と Tx 登録簿を判別できないため、held の個体だけ
 wire の `describe_statement_rejected_while_failed`（Statement の腕の早期ゲート）、engine の `describe_parsed_in_txn_unscrubbed_at` の
 `Failed` の判定（多層防御）、試験（`wire27_with_hold_portal_binding.rs` の `failed_tx_describe_statement_*`・
 `wire27_with_hold_failed_describe_expiry.rs`）。
-#4583 で、この早期ゲートの対象を `FETCH` から結果列を持つ文の全体へ広げた（engine の `PreparedSql::returns_rows` の静的な分類）。
+Issue #4583 で、この早期ゲートの対象を `FETCH` から結果列を持つ文の全体へ広げた（engine の `PreparedSql::returns_rows` の静的な分類）。
 結果列を持たない文は、照会せずに `ParameterDescription` と `NoData` を返す（「実装記録（#4583）」）。
 
 #### 未送信の行を残した portal と COMMIT
