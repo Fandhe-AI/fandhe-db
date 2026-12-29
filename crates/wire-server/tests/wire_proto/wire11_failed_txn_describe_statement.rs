@@ -371,9 +371,9 @@ fn describe_statement_in_failed_txn_hides_param_types_after_set_role() {
     let mut op = SessionState::default();
     op.allow_ddl();
     run(&core, &mut op, "CREATE ROLE bob");
-    run(&core, &mut op, "GRANT bob TO alice");
     let mut owner = owner_session();
     for sql in [
+        "GRANT bob TO alice",
         "CREATE SCHEMA s",
         "CREATE TABLE s.t (id BIGINT PRIMARY KEY, name TEXT)",
         "GRANT USAGE ON SCHEMA s TO alice",
