@@ -815,5 +815,5 @@ ENUM 型・ビュー・索引・SEQUENCE・matview の数の上限を、単位�
 
 - 上限を下げて再起動しても、既存のオブジェクトは読めて使え、削除できる。上限以上の単位では新規作成だけが `54000`。
 - 上限に達していても、`CREATE OR REPLACE VIEW` の置換と、同名の `IF NOT EXISTS` は成功する。
-- 残る性質: 複数テナントの合計が全体のハード上限に達すると、単位の上限内でも作成は拒否される。運用者は「単位の上限 × テナント数」で見積もる。
+- 残る性質: 全テナントと `public` の合計が全体のハード上限に達すると、単位の上限内でも作成は拒否される。分離するには両方のフラグを指定し、「テナント単位の上限 × テナント数 ＋ `public` の上限」を全体の上限以下にする。
 - テスト: `crates/engine/tests/core_misc/object_count_limits.rs`、`schema_limits`・`catalog::object_count` の単体、`crates/wire-server/tests/wire_cli/wire_schema_limits_cli.rs`。
