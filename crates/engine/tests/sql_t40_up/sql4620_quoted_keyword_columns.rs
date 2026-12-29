@@ -427,6 +427,8 @@ fn quoted_keyword_target_keeps_the_source_privilege_check() {
 }
 
 /// 引用付きの語の表と同名の CTE があるとき、`public.` 修飾は CTE の行を返さず拒否する（簡易・拡張の両方）。
+/// 普通の名前と同じ応答で、PostgreSQL 17 は表の行を返す。
+// tracked: #3534
 #[test]
 fn quoted_keyword_cte_keeps_the_public_qualifier_guard() {
     use crate::sql3746_common::{auto_as, auto_ok, begin_session, ext, new_core};
