@@ -72,3 +72,4 @@ mod sql38_read_only_default;
 mod sql38_read_only_write_rejection;
 mod sql38_row_lock_clause;
 mod sql38_set_transaction;
+mod sql4621_integer_order_keys;
