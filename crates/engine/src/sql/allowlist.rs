@@ -11208,6 +11208,25 @@ impl<'a> Parser<'a> {
         }))
     }
 
+    /// `range` から読んだ行値の成分 `e` が裸の `true`・`false` 1 語（括弧の有無を問わない）なら、同じ字面の
+    /// 引用付きの列と区別できる真偽値リテラルの形にする。裸か引用付きかは、読んだトークンで決める。
+    fn mark_bare_bool_word(&self, range: std::ops::Range<usize>, e: Expr) -> Expr {
+        let Expr::Ident(word) = &e else {
+            return e;
+        };
+        if !super::row_compare::is_bool_word(word) {
+            return e;
+        }
+        let bare = range
+            .filter(|&i| matches!(self.tokens.get(i), Some(Token::Ident(w)) if w == word))
+            .any(|i| !self.is_quoted_at(i));
+        if bare {
+            super::row_compare::bool_literal_expr(word)
+        } else {
+            e
+        }
+    }
+
     /// 行の 1 辺 `( e1 , e2 , ... )` を読む。成分数は `limit` 以下に抑え、`push` の**前**に検査する
     /// （左辺は [`MAX_ROW_COMPARE_COMPONENTS`] 超で `54000`。右辺は左辺の個数を超えた時点で `42601`
     /// として打ち切り、`parse_update_row_assignment` と同じく無制限に読み進めない）。
@@ -11228,28 +11247,9 @@ impl<'a> Parser<'a> {
                 }
                 _ => {}
             }
-            let lone_bool = match self.peek() {
-                Some(Token::Ident(w))
-                    if !self.is_quoted_at(self.pos)
-                        && matches!(
-                            self.tokens.get(self.pos.saturating_add(1)),
-                            Some(Token::Punct(',' | ')'))
-                        ) =>
-                {
-                    [true, false]
-                        .into_iter()
-                        .find(|b| w.eq_ignore_ascii_case(if *b { "true" } else { "false" }))
-                }
-                _ => None,
-            };
-            // 成分全体が裸の真偽値リテラルなら、同じ字面の引用付きの列と区別できる形にする。
-            if let Some(value) = lone_bool {
-                self.advance();
-                self.consume_expr_node()?;
-                items.push(super::row_compare::bool_literal_expr(value));
-            } else {
-                items.push(self.parse_value_expr(1)?);
-            }
+            let start = self.pos;
+            let item = self.parse_value_expr(1)?;
+            items.push(self.mark_bare_bool_word(start..self.pos, item));
             if matches!(self.peek(), Some(Token::Punct(','))) {
                 self.advance();
                 continue;
@@ -14348,9 +14348,15 @@ impl<'a> Parser<'a> {
                 if !is_schema_array_call {
                     self.reject_quoted_keyword_argument(&name)?;
                 }
-                args.push(
-                    self.parse_value_expr_with_null_context(depth + 1, allow_null_for_this_call)?,
-                );
+                let quoted = self.starts_with_quoted_keyword();
+                let arg =
+                    self.parse_value_expr_with_null_context(depth + 1, allow_null_for_this_call)?;
+                args.push(super::jsonpath_fn::silent_column_arg(
+                    &name,
+                    args.len(),
+                    quoted,
+                    arg,
+                ));
             }
         }
         self.expect_punct(')')?;
@@ -19628,6 +19634,7 @@ impl<'a> Parser<'a> {
                 // 構文（42601）は機能ゲート（0A000）より先に確定させる。
                 let (search, cycle) = validate_search_cycle_clause(
                     self.tokens.get(clause_start..self.pos).unwrap_or(&[]),
+                    |i| self.is_quoted_at(clause_start.saturating_add(i)),
                 )?;
                 if let Some(def) = defs.last_mut() {
                     def.search = search;
@@ -19668,8 +19675,10 @@ pub(crate) fn validate_data_modifying_cte_syntax(
 /// （`CYCLE` 単独も可。`USING` は必須）。定数は PostgreSQL の `AexprConst` に合わせ、符号なしの数値・
 /// 文字列・引用符なしの `TRUE`／`FALSE`／`NULL`・型名付き文字列に限る。固定文言で入力断片を含めない。
 /// BY 列・CYCLE 列は CTE の列数上限（`MAX_COLUMN_COUNT`）を超えると `54000`（無制限の確保をしない）。
+/// `quoted` は句の中の位置が引用付き識別子か。
 fn validate_search_cycle_clause(
     clause: &[Token],
+    quoted: impl Fn(usize) -> bool,
 ) -> Result<(Option<SearchClause>, Option<CycleClause>), SqlSurfaceError> {
     let bad = || SqlSurfaceError::unsupported("invalid SEARCH or CYCLE clause");
     let mut i = 0usize;
@@ -19717,13 +19726,13 @@ fn validate_search_cycle_clause(
                 ))
             }
             Some(Token::StringLiteral(s)) => Some((CycleConst::Text(s.clone()), next)),
-            Some(Token::Ident(w)) if w.eq_ignore_ascii_case("TRUE") => {
+            Some(Token::Ident(w)) if !quoted(i) && w.eq_ignore_ascii_case("TRUE") => {
                 Some((CycleConst::Bool(true), next))
             }
-            Some(Token::Ident(w)) if w.eq_ignore_ascii_case("FALSE") => {
+            Some(Token::Ident(w)) if !quoted(i) && w.eq_ignore_ascii_case("FALSE") => {
                 Some((CycleConst::Bool(false), next))
             }
-            Some(Token::Ident(w)) if w.eq_ignore_ascii_case("NULL") => {
+            Some(Token::Ident(w)) if !quoted(i) && w.eq_ignore_ascii_case("NULL") => {
                 Some((CycleConst::Null, next))
             }
             Some(Token::Ident(_)) if matches!(clause.get(next), Some(Token::StringLiteral(_))) => {
@@ -31005,9 +31014,9 @@ impl Parser<'_> {
     }
 
     /// `range` のトークンを、引用の印を戻して返す。別の `Parser` へ渡す部分列は必ずこれで作る
-    /// （`self.tokens` をそのまま渡すと引用付きの `"null"` 等がリテラルに化ける）。`range` は問い合わせで、印を
-    /// 戻すのは値の位置だけ（名前を読む走査へ印を見せない）。範囲に印が無ければ複製しない（括弧の入れ子ごとに
-    /// 呼ばれるため）。
+    /// （`self.tokens` をそのまま渡すと引用付きの `"null"` 等がリテラルに化ける）。`"null"` 等の印は字句段が
+    /// 値の位置だけに付けているので、ここでは位置を判定し直さない。範囲に印が無ければ複製しない（括弧の入れ子
+    /// ごとに呼ばれるため）。
     fn requoted_range(
         &self,
         range: std::ops::Range<usize>,
@@ -31015,23 +31024,12 @@ impl Parser<'_> {
         let slice = self.tokens.get(range.clone())?;
         let from = self.quoted_null.partition_point(|&q| q < range.start);
         let to = self.quoted_null.partition_point(|&q| q < range.end);
-        let quoted: Vec<usize> = self
-            .quoted_null
-            .get(from..to)?
-            .iter()
-            .filter_map(|q| q.checked_sub(range.start))
-            .collect();
-        let values = super::session_word::value_positions(
-            slice,
-            &quoted,
-            &quoted,
-            super::session_word::Input::Statement,
-        );
-        if values.is_empty() {
+        let quoted = self.quoted_null.get(from..to)?;
+        if quoted.is_empty() {
             return Some(std::borrow::Cow::Borrowed(slice));
         }
         let mut requoted = slice.to_vec();
-        for i in values {
+        for i in quoted.iter().filter_map(|q| q.checked_sub(range.start)) {
             if let Some(slot) = requoted.get_mut(i) {
                 if let Token::Ident(s) = slot {
                     *slot = Token::QuotedNull(std::mem::take(s));

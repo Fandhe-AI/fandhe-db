@@ -2544,7 +2544,7 @@ fn push_dml_where_predicate(
                 let count = u32::try_from(side.len()).map_err(|_| dml_hash_field_too_large())?;
                 b.push_raw(&count.to_le_bytes());
                 for expr in side {
-                    push_dml_expr(b, expr, None)?;
+                    push_row_item(b, expr)?;
                     collect_referenced_udfs(expr, udf_registry, referenced)?;
                 }
             }
@@ -2558,6 +2558,26 @@ fn push_dml_where_predicate(
         }
     }
     Ok(())
+}
+
+/// 行値の成分を直列化する。裸の `true`・`false` は、以前の版と同じ識別子の形（変更禁止。更新をまたぐ同じ
+/// `OPERATION_ID` の再送を同じ文と判定するため）。引用付きの列 `"true"` は引用符を含む名前にして、裸の語と
+/// 別の文にする（識別子は引用符を含まないので、ほかの名前とは衝突しない）。
+fn push_row_item(
+    b: &mut HashInputBuilder,
+    expr: &crate::sql::udf_call::Expr,
+) -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
+    use crate::sql::row_compare::{bool_literal_word, is_bool_word};
+    use crate::sql::udf_call::Expr;
+    if let Some(word) = bool_literal_word(expr) {
+        return push_dml_expr(b, &Expr::Ident(word.to_string()), None);
+    }
+    match expr {
+        Expr::Ident(name) if is_bool_word(name) => {
+            push_dml_expr(b, &Expr::Ident(format!("\"{name}\"")), None)
+        }
+        _ => push_dml_expr(b, expr, None),
+    }
 }
 
 /// サブクエリ内側のトークン列を「件数（u32 LE）→ 各トークン」で直列化する（Issue #1752・
@@ -8332,6 +8352,78 @@ mod tests {
                 b.push_u8(4);
             })
         );
+    }
+
+    /// `DELETE FROM t WHERE <cond>` の述語の content hash（16 進）。
+    fn delete_hash_hex(cond: &str) -> String {
+        use crate::sql::allowlist::{parse_delete_statement_shape_tokens, DeleteStatement};
+        let sql = format!("DELETE FROM t WHERE {cond}");
+        let tokens = crate::sql::lexer::tokenize(&sql).expect("tokenize");
+        let mode = crate::recovery::required_op_id::LedgerMode::Optional;
+        let DeleteStatement::Predicate(delete) =
+            parse_delete_statement_shape_tokens(&tokens, mode).expect("parse")
+        else {
+            panic!("{sql}: expected the predicate form");
+        };
+        del_hash(&delete.where_predicates)
+            .as_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    /// 裸の `true`・`false` を成分に持つ行値の DML は、以前の版と同じハッシュになる（更新をまたぐ同じ
+    /// `OPERATION_ID` の再送を `22023` にしない。Issue #4620）。定数は変更前の実装から採取した値のまま更新しない。
+    #[test]
+    fn row_compare_boolean_words_keep_the_golden_hashes() {
+        for (cond, want) in [
+            (
+                "(b, n) = (true, 1)",
+                "498817c6d3499a0432dba6311d02f5505a752922cb2bc1fe57b28f83940522af",
+            ),
+            (
+                "(b, n) = (TRUE, 1)",
+                "c72a04969a10f4c4221ea6b810661db30929e1bba11ab337151d28aea887b672",
+            ),
+            (
+                "(b, n) = (True, 1)",
+                "413f0edcbb9ddad922ebc1a67b83be4afcce206a66ef1d98838e79d8ed30c479",
+            ),
+            (
+                "(b, n) = ((true), 1)",
+                "498817c6d3499a0432dba6311d02f5505a752922cb2bc1fe57b28f83940522af",
+            ),
+            (
+                "(b, n) = (((FALSE)), 2)",
+                "2574085444199f7bdd55d9b6cb25e850f989643bb52c18d34a9a1f26c7132a32",
+            ),
+            (
+                "(false, n) <> (b, 3)",
+                "9a38f5e3e9f89a71baee3578cbd0c1c5e2875d69f4ff03ae0825ac3527251983",
+            ),
+            (
+                "(b, n) IN ((true, 1), (false, 2))",
+                "85143cb220b5015339b08b3c6aea0c64907165e6035c56111f85275f9666d36b",
+            ),
+        ] {
+            assert_eq!(delete_hash_hex(cond), want, "{cond}");
+        }
+    }
+
+    /// 引用付きの列 `"true"` は、裸の `true` とも、ほかの列とも別のハッシュになる。
+    #[test]
+    fn quoted_boolean_columns_hash_differently_from_the_bare_words() {
+        for word in ["true", "TRUE", "false"] {
+            let bare = delete_hash_hex(&format!("(b, n) = ({word}, 1)"));
+            let quoted = delete_hash_hex(&format!("(b, n) = (\"{word}\", 1)"));
+            assert_ne!(bare, quoted, "{word}");
+            assert_eq!(
+                quoted,
+                delete_hash_hex(&format!("(b, n) = ((\"{word}\"), 1)")),
+                "{word}"
+            );
+            assert_ne!(quoted, delete_hash_hex("(b, n) = (zz, 1)"), "{word}");
+        }
     }
 
     /// Issue #3255（SQL-9）: 行値比較の述語形 DML の content hash。演算子・成分順・成分数・

@@ -146,8 +146,8 @@ fn render_column_operand(name: &str) -> String {
 pub(crate) fn render_row_compare(lhs: &[Expr], op: udf_call::ArrayCmpOp, rhs: &[Expr]) -> String {
     use udf_call::ArrayCmpOp;
     // 真偽値リテラルは、利用者が書いた裸の語で保存する。
-    let item = |e: &Expr| match super::row_compare::bool_literal(e) {
-        Some(value) => value.to_string(),
+    let item = |e: &Expr| match super::row_compare::bool_literal_word(e) {
+        Some(word) => word.to_string(),
         None => render_expr(e),
     };
     let side = |items: &[Expr]| items.iter().map(item).collect::<Vec<_>>().join(", ");

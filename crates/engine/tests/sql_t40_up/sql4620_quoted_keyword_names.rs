@@ -11,7 +11,7 @@ use engine::sql::mode::SessionState;
 use engine::sql::SqlOutcome;
 use engine::storage::Storage;
 
-use crate::sql3746_common::{ctx, ext};
+use crate::sql3746_common::{ctx, ext, ext_parse};
 use crate::temp_db::{unique_db_path, CleanupGuard};
 
 /// 名前の位置（表・列・制約・SCHEMA の要素・別名・カーソルなど）。作成先と権限の検査も含む。
@@ -276,6 +276,9 @@ INSERT INTO {w} VALUES (1, 7) => ok
 COPY {w} TO STDOUT => rows 1,7
 COPY {w} ({w}) TO STDOUT => rows 7
 COPY {w} ({w}, id) TO STDOUT => rows 7,1
+-- schema copy
+CREATE TABLE {w} (id int PRIMARY KEY, {w} int) => ok
+INSERT INTO {w} VALUES (1, 7) => ok
 COPY public.{b} TO STDOUT => rows 1,7
 COPY {w} FROM STDIN => ok
 COPY {w} (id, {w}) FROM STDIN => ok
@@ -503,6 +506,17 @@ CREATE TABLE x (a int DEFAULT {w}) => 42703
 CREATE TABLE x (a int, g int GENERATED ALWAYS AS ({w}) STORED) => 42703
 CREATE VIEW v AS SELECT {w} FROM t => ok
 CREATE TABLE x AS SELECT {w} FROM t => 42703
+CREATE TABLE js (n int PRIMARY KEY, j jsonb) => ok
+INSERT INTO js VALUES (1, '{"a": true}') => ok
+SELECT jsonb_path_exists(j, '$.a', '{}', {w}) FROM js => 42703
+SELECT jsonb_path_exists(j, '$.a', '{}', ({w})) FROM js => 42703
+SELECT jsonb_path_match(j, '$.a', '{}', (({w}))) FROM js => 42703
+SELECT jsonb_path_query_first(j, '$.a', '{}', {w}) FROM js => 42703
+SELECT jsonb_path_query_array(j, '$.a', '{}', {w}) FROM js => 42703
+SELECT n FROM js WHERE jsonb_path_exists(j, '$.a', '{}', {w}) => 42703
+SELECT jsonb_path_exists('{"a": 1}', '$.a', '{}', {w}) => 42703
+SELECT n FROM js WHERE jsonb_path_exists(j, '$.a', '{}', (TRUE)) => rows 1
+SELECT n FROM js WHERE jsonb_path_match(j, '$.a', '{}', false) => rows 1
 -- quoted clause words beside
 CREATE TABLE t (n int PRIMARY KEY, {w} text, "using" int, "as" int, "window" int, "set" int, "over" int, "join" int, "with" int, "values" int, "on" int, "union" int) => ok
 INSERT INTO t VALUES (1, 'a', 1, 1, 1, 1, 1, 1, 1, 1, 1, 1) => ok
@@ -518,6 +532,19 @@ SELECT "on", coalesce({w}, 'z') FROM t => rows 1,a
 SELECT "union", coalesce({w}, 'z') FROM t => rows 1,a
 SELECT coalesce({w}, 'z') FROM t ORDER BY "using", coalesce({w}, 'z') => rows a
 SELECT n FROM t WHERE "window" = 1 AND coalesce({w}, 'z') = 'a' => rows 1
+-- quoted relation words before the values
+CREATE TABLE "only" (x text) => ok
+CREATE TABLE "lateral" (x text) => ok
+INSERT INTO "only" VALUES ({w}) => 42703
+WITH q AS (INSERT INTO "only" VALUES ({w}) RETURNING x) SELECT x FROM q => 42703
+WITH q AS (INSERT INTO "lateral" VALUES ({w}) RETURNING x) SELECT x FROM q => 42703
+SELECT x FROM "only" UNION ALL SELECT x FROM "lateral" => rows
+-- cycle marks
+CREATE TABLE t (n int PRIMARY KEY) => ok
+WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT 1 FROM r) CYCLE n SET c TO {w} DEFAULT false USING p SELECT n, c FROM r => 42601
+WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT 1 FROM r) CYCLE n SET c TO true DEFAULT {w} USING p SELECT n, c FROM r => 42601
+WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT 1 FROM r) CYCLE n SET c TO TRUE DEFAULT false USING p SELECT n, c FROM r => rows 1,false | 1,true
+WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT 1 FROM r) CYCLE n SET {w} TO true DEFAULT false USING p SELECT n, {w} FROM r => rows 1,false | 1,true
 -- triggers and merge
 CREATE TABLE t (n int PRIMARY KEY, {w} int) => ok
 CREATE TABLE lg (m int, x int) => ok
@@ -619,6 +646,35 @@ SELECT n FROM t WHERE (n, b) <> (1, false) ORDER BY n => rows 1 | 2 | 6
 INSERT INTO t VALUES (5, 'a', true) => 23514
 INSERT INTO t VALUES (7, 'a', true) => ok
 SELECT n FROM t WHERE (b, n) = (TRUE, 1) => rows 1
+-- parenthesized bare words in row values
+CREATE TABLE t (n int PRIMARY KEY, {w} boolean, b boolean) => ok
+INSERT INTO t VALUES (1, false, true), (2, true, false), (3, NULL, NULL) => ok
+SELECT n FROM t WHERE (b, n) = ((true), 1) => rows 1
+SELECT n FROM t WHERE (b, n) = (((TRUE)), (1)) => rows 1
+SELECT n FROM t WHERE ((b), n) = ((((False))), 2) => rows 2
+SELECT n FROM t WHERE ({w}, n) = ((false), 1) => rows 1
+SELECT n FROM t WHERE (({w}), n) = ((true), 2) => rows 2
+SELECT n FROM t WHERE (b, n) <> (((true)), 1) ORDER BY n => rows 2 | 3
+SELECT n FROM t WHERE (b, n) IN (((true), 1), (((false)), 2)) ORDER BY n => rows 1 | 2
+SELECT n FROM t WHERE (b, n) NOT IN (((true), 1)) ORDER BY n => rows 2 | 3
+SELECT n FROM t WHERE NOT (b, n) = ((true), 1) ORDER BY n => rows 2 | 3
+COPY (SELECT n FROM t WHERE (b, n) = ((true), 1)) TO STDOUT => rows 1
+CREATE FUNCTION f() RETURNS int LANGUAGE sql AS $$ SELECT n FROM t WHERE (b, n) = ((true), 1) $$ => ok
+CREATE FUNCTION g() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT n FROM t WHERE (b, n) = (((false)), 2); END => ok
+CREATE FUNCTION h() RETURNS int LANGUAGE plpgsql AS $$ DECLARE r int; BEGIN SELECT n INTO r FROM t WHERE (b, n) = ((true), 1); RETURN r; END $$ => ok
+CREATE VIEW v AS SELECT n FROM t WHERE (b, n) = ((true), 1) => ok
+CREATE TABLE c (n int, {w} boolean, CHECK (({w}, n) <> ((true), 5))) => ok
+CREATE INDEX i ON t (n) WHERE (b, n) = ((true), 1) => ok
+SELECT f() => rows 1
+SELECT g() => rows 2
+SELECT h() => rows 1
+@reopen
+SELECT n FROM v => rows 1
+INSERT INTO c VALUES (5, true) => 23514
+INSERT INTO c VALUES (5, false) => ok
+UPDATE t SET b = false WHERE (b, n) = ((true), 1) RETURNING n => ok
+DELETE FROM t WHERE (b, n) = ((false), 1) RETURNING n => ok
+SELECT n FROM t ORDER BY n => rows 2 | 3
 "#;
 
 fn open(path: &std::path::Path) -> EngineCore {
@@ -692,7 +748,12 @@ fn run_case(name: &str, lines: &[&str], word: &str, extended: bool) -> Vec<Strin
                 .replace("{b}", word);
             let (s, txn) = (&mut sessions[who], &mut txns[who]);
             let got = if sql.starts_with("COPY") {
-                match core.begin_copy(&ctx("alice"), s, &sql) {
+                let parsed = if extended {
+                    ext_parse(&core, s, txn, &sql).map(|_| ())
+                } else {
+                    Ok(())
+                };
+                match parsed.and_then(|()| core.begin_copy(&ctx("alice"), s, &sql)) {
                     Ok(CopyPlan::To(_, q, _)) => rows(&q),
                     Ok(_) => "ok".to_string(),
                     Err(e) => e.wire_code().to_string(),
@@ -713,8 +774,14 @@ fn run_case(name: &str, lines: &[&str], word: &str, extended: bool) -> Vec<Strin
 }
 
 fn run_script(script: &str, words: &[&str]) {
+    run_cases(script, words, |_| true);
+}
+
+/// `keep` が真を返す名前の件だけを流す。
+fn run_cases(script: &str, words: &[&str], keep: fn(&str) -> bool) {
     let mut failures = Vec::new();
-    for case in script.split("\n-- ").filter(|c| !c.trim().is_empty()) {
+    let cases = script.split("\n-- ").filter(|c| !c.trim().is_empty());
+    for case in cases.filter(|c| keep(c)) {
         let (name, body) = case.split_once('\n').expect("case name");
         let lines: Vec<&str> = body.lines().filter(|l| !l.is_empty()).collect();
         for word in std::iter::once(&"zz").chain(words) {
@@ -729,6 +796,31 @@ fn run_script(script: &str, words: &[&str]) {
 #[test]
 fn quoted_keywords_behave_like_any_other_name() {
     run_script(NAMES, &["true", "false"]);
+}
+
+/// `"null"` は SCHEMA の中の名前と `public.` 修飾の名前にできない（下の 2 件が拒否を固定する）。それ以外は同じ結果になる。
+#[test]
+fn quoted_null_behaves_like_any_other_name_outside_schemas() {
+    run_cases(NAMES, &["null"], |name| {
+        !name.starts_with("schema ") && !name.starts_with("search path ")
+    });
+}
+
+/// `search_path` の先頭がテナントの SCHEMA のとき、`"null"` という名前の作成は拒否し、`public` にも作らない。
+// tracked: #4620
+#[test]
+fn quoted_null_is_not_created_outside_the_search_path_schema() {
+    let path = unique_db_path("sql4620-null-path");
+    let _guard = CleanupGuard(path.clone());
+    let core = open(&path);
+    let mut s = session(0);
+    let mut txn = core.new_session_transaction();
+    let mut run = |sql: &str| shown(core.execute_sql_in_txn(&ctx("alice"), &mut s, &mut txn, sql));
+    assert_eq!(run("CREATE SCHEMA s1"), "ok");
+    assert_eq!(run("SET search_path TO s1, public"), "ok");
+    assert_eq!(run("CREATE TABLE \"null\" (id int)"), "0A000");
+    assert_eq!(run("SET search_path TO public"), "ok");
+    assert_eq!(run("SELECT id FROM \"null\""), "42P01");
 }
 
 #[test]
@@ -792,8 +884,6 @@ fn remaining_quoted_keyword_forms_are_rejected() {
         "CREATE TABLE t (n int PRIMARY KEY, \"true\" text, \"null\" text)",
         "INSERT INTO t VALUES (1, 'a', 'b')",
         "CREATE SEQUENCE s",
-        "CREATE ROLE rr",
-        "CREATE TABLE \"null\" (n int PRIMARY KEY, v int)",
     ] {
         assert_eq!(run(sql), "ok", "{sql}");
     }
@@ -802,9 +892,6 @@ fn remaining_quoted_keyword_forms_are_rejected() {
         ("SELECT n FROM t WHERE \"null\" ~ \"null\"", "42601"),
         ("SELECT t.\"null\" FROM t", "42601"),
         ("SELECT t.\"true\" FROM t", "42601"),
-        ("CREATE TABLE c (\"null\") AS SELECT n FROM t", "42601"),
-        ("ALTER TABLE \"null\" OWNER TO rr", "42601"),
-        ("UPDATE \"null\" \"null\" SET v = 1", "42601"),
     ] {
         assert_eq!(run(sql), code, "{sql}");
     }
@@ -857,5 +944,59 @@ fn quoted_keywords_are_never_executed_as_constant_arguments() {
             // 拒否した文は、シーケンスの値も動かさない。
             assert_eq!(run("SELECT nextval('s')"), "rows 1", "{word}");
         }
+    }
+}
+
+/// 拡張クエリの Parse は、簡易クエリと同じ字句で `COPY` を検証する。引用付きの語を定数として読むと、簡易クエリが
+/// 拒否する文を Parse だけが受理する。
+#[test]
+fn copy_is_validated_with_the_same_tokens_in_both_protocols() {
+    let path = unique_db_path("sql4620-copy");
+    let _guard = CleanupGuard(path.clone());
+    let core = open(&path);
+    let mut s = session(0);
+    let mut txn = core.new_session_transaction();
+    for sql in [
+        "CREATE TABLE t (n int PRIMARY KEY, \"true\" boolean, \"null\" text, \"join\" text, x text)",
+        "CREATE TABLE \"array\" (\"array\" int, \"null\" int, \"default\" int, \"case\" int, \"true\" int)",
+        "CREATE SEQUENCE s",
+    ] {
+        let got = shown(core.execute_sql_in_txn(&ctx("alice"), &mut s, &mut txn, sql));
+        assert_eq!(got, "ok", "{sql}");
+    }
+    for (body, want) in [
+        ("(SELECT current_schemas(\"true\") FROM t)", "0A000"),
+        ("(SELECT nextval(\"null\") FROM t)", "0A000"),
+        (
+            "(SELECT n FROM t WHERE \"join\" = x AND nextval(\"null\") = 1)",
+            "0A000",
+        ),
+        (
+            "(SELECT set_config('application_name', 'a', \"true\") FROM t)",
+            "42601",
+        ),
+        (
+            "(SELECT current_setting('application_name', \"true\") FROM t)",
+            "0A000",
+        ),
+        ("(SELECT \"join\", coalesce(\"null\", x) FROM t)", "ok"),
+        (
+            "(SELECT \"array\", \"default\", \"case\" FROM \"array\")",
+            "ok",
+        ),
+        ("\"array\"", "ok"),
+        (
+            "\"array\" (\"array\", \"null\", \"default\", \"case\", \"true\")",
+            "ok",
+        ),
+    ] {
+        let sql = format!("COPY {body} TO STDOUT");
+        let code = |r: Result<(), SqlSurfaceError>| match r {
+            Ok(()) => "ok".to_string(),
+            Err(e) => e.wire_code().to_string(),
+        };
+        let simple = code(core.begin_copy(&ctx("alice"), &s, &sql).map(|_| ()));
+        let extended = code(ext_parse(&core, &mut s, &mut txn, &sql).map(|_| ()));
+        assert_eq!((simple.as_str(), extended.as_str()), (want, want), "{sql}");
     }
 }

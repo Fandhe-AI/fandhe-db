@@ -405,8 +405,10 @@ fn demote_unneeded_quoted_bool_words(tokens: &mut [Token], quoted: &[usize], inp
         .filter(|&i| matches!(tokens.get(i), Some(Token::QuotedBoolWord(_))))
         .collect();
     let values = super::session_word::value_positions(tokens, &candidates, quoted, input);
+    // 走査中に `tokens` を書き換えるため、文の頭だけを先に写す。
+    let tokens_head = &tokens.get(..5).unwrap_or(tokens).to_vec();
     let demoted = |i: usize, word: String| {
-        if values.binary_search(&i).is_ok() {
+        if values.binary_search(&i).is_ok() || is_setting_value(tokens_head, i) {
             Token::QuotedNull(word)
         } else {
             Token::Ident(word)
@@ -454,6 +456,20 @@ fn demote_unneeded_quoted_bool_words(tokens: &mut [Token], quoted: &[usize], inp
             }
         }
     }
+}
+
+/// `tokens[i]` が `SET [SESSION|LOCAL] <設定名> {TO|=}` の直後の値か。裸の `NULL`（キーワード）と引用付きの
+/// `"null"`（文字列の値）を区別するため印を残す（`sql::allowlist::parse_set_general`）。
+fn is_setting_value(tokens: &[Token], i: usize) -> bool {
+    let word = |i: usize, w: &str| matches!(tokens.get(i), Some(Token::Ident(t)) if t.eq_ignore_ascii_case(w));
+    let name = if word(1, "SESSION") || word(1, "LOCAL") {
+        2
+    } else {
+        1
+    };
+    word(0, "SET")
+        && i == name + 2
+        && (word(name + 1, "TO") || matches!(tokens.get(name + 1), Some(Token::Punct('='))))
 }
 
 /// 裸で書くとリテラルになる語か（引用付きなら列参照）。
@@ -790,34 +806,32 @@ pub(crate) fn tokenize_stored_expression(input: &str) -> Result<Vec<Token>, LexE
 /// 引用付きの SQL 値関数予約語と、値の位置の `"true"`／`"false"`／`"null"` は `QuotedNull` のまま残す）。
 /// `INSERT`・`CREATE` 等の許可リスト検証以外の文種（SELECT・DDL 制御等）へ渡す前に使う。
 pub fn demote_quoted_null(tokens: Vec<Token>) -> Vec<Token> {
-    let marked_at = |f: fn(&str) -> bool| -> Vec<usize> {
-        tokens
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| matches!(t, Token::QuotedNull(s) | Token::QuotedBoolWord(s) if f(s)))
-            .map(|(i, _)| i)
-            .collect()
-    };
-    let values = super::session_word::value_positions(
-        &tokens,
-        &marked_at(is_literal_word),
-        &marked_at(|_| true),
-        Input::Statement,
-    );
     tokens
         .into_iter()
-        .enumerate()
-        .map(|(i, t)| match t {
+        .map(|t| match t {
             // 引用付きの SQL 値関数予約語（`"current_date"` 等。SQL-37・Issue #1586）は
             // 引用情報を保持する（`Parser::new` が式項で列参照として扱うために必要。
-            // 引用付き `NULL` だけを `Ident` へ戻す）。値の位置の 3 語も列参照の印を残す。
+            // 引用付き `NULL` だけを `Ident` へ戻す）。3 語の印は字句段が値の位置だけに付けているので、
+            // 位置を判定し直さずに残す（ここでは印の無い引用付きの語、列 `"join"` 等が見えない）。
             Token::QuotedNull(s)
                 if !is_value_function_keyword(&s)
                     && !s.eq_ignore_ascii_case("ARRAY")
-                    && values.binary_search(&i).is_err() =>
+                    && !is_literal_word(&s) =>
             {
                 Token::Ident(s)
             }
+            other => other,
+        })
+        .collect()
+}
+
+/// 印つきの字句（[`tokenize_marked`]・[`tokenize_with_params`]）を、[`tokenize`] が返す印だけの字句にする。
+/// 拡張クエリの `COPY` の検証が、簡易クエリと同じ字句を読むために使う。
+pub(crate) fn demote_to_plain(tokens: Vec<Token>) -> Vec<Token> {
+    demote_quoted_null(tokens)
+        .into_iter()
+        .map(|t| match t {
+            Token::QuotedNull(s) if s.eq_ignore_ascii_case("ARRAY") => Token::Ident(s),
             other => other,
         })
         .collect()
@@ -1167,15 +1181,13 @@ fn tokenize_impl(
             if content.eq_ignore_ascii_case("true")
                 || content.eq_ignore_ascii_case("false")
                 // `current_schemas` の引数の引用付き `"null"` も、キーワードと区別する印を同じ形で付ける。
-                // 印付けをしない字句解析でも、値の位置かを決めるまでは同じ印を持たせる
-                // （値の位置でなければ [`demote_unneeded_quoted_bool_words`] が `Ident` へ戻す）。
-                || (content.eq_ignore_ascii_case("null")
-                    && (!mark_quoted_null || is_current_schemas_argument(&tokens, tokens.len())))
+                // 値の位置かを決めるまでは同じ印を持たせ、[`demote_unneeded_quoted_bool_words`] が値の位置だけに
+                // 印を残す（引用の位置をすべて知っているのは、この字句段だけ）。
+                || content.eq_ignore_ascii_case("null")
             {
                 tokens.push(Token::QuotedBoolWord(content.to_string()));
             } else if (mark_quoted_null
-                && (content.eq_ignore_ascii_case("NULL")
-                    || content.eq_ignore_ascii_case("ARRAY")
+                && (content.eq_ignore_ascii_case("ARRAY")
                     || content.eq_ignore_ascii_case("DEFAULT")
                     // 引用付き `"case"` は SET 右辺で `CASE WHEN ...` の開始と区別して列参照にする（Issue #3351）。
                     || content.eq_ignore_ascii_case("CASE")
@@ -2238,8 +2250,169 @@ mod tests {
                 (r#"COPY current_setting (id, "true") FROM STDIN"#, vec![]),
                 (r#"SAVEPOINT "true""#, vec![]),
                 (r#"CLOSE "null""#, vec![]),
+                // 設定の値は、裸の `NULL` と区別するため印を残す。
+                (r#"SET SESSION application_name TO "null""#, vec!["null"]),
+                (r#"SET application_name = "null""#, vec!["null"]),
             ] {
                 assert_eq!(marked(tokens_of(sql)), want, "{sql}");
+            }
+        }
+    }
+
+    /// 印つきの字句を後から読み直しても、値の位置の引用付きの語が [`tokenize`] と同じ印を持つ。引用付きの句の語
+    /// （列 `"join"` 等）が印を持たないことで、後ろの語の位置を取り違えない（Issue #4620）。
+    #[test]
+    fn marks_do_not_depend_on_other_quoted_words() {
+        let words = [
+            "join",
+            "set",
+            "returning",
+            "using",
+            "window",
+            "when",
+            "as",
+            "over",
+            "into",
+            "on",
+            "or",
+            "not",
+            "values",
+            "union",
+            "group",
+            "having",
+            "offset",
+            "fetch",
+            "for",
+            "left",
+            "right",
+            "inner",
+            "cross",
+            "full",
+            "natural",
+            "default",
+            "array",
+            "case",
+            "end",
+            "with",
+            "table",
+            "only",
+            "lateral",
+            "insert",
+            "update",
+            "delete",
+            "merge",
+            "distinct",
+            "is",
+            "in",
+            "check",
+            "references",
+            "constraint",
+            "atomic",
+            "begin",
+            "user",
+            "zz",
+            "like",
+            "between",
+            "then",
+            "else",
+            "create",
+            "grant",
+            "recursive",
+            "materialized",
+            "rows",
+            "partition",
+            "except",
+            "intersect",
+            "tablesample",
+            "overriding",
+            "collate",
+            "of",
+            "all",
+            "any",
+            "exists",
+        ];
+        for template in [
+            r#"SELECT t.n FROM t JOIN u ON t.x = {w} OR coalesce("null", y) = 'N'"#,
+            r#"SELECT t.n FROM t JOIN u ON {w} = t.x OR coalesce("null", y) = 'N'"#,
+            r#"SELECT t.n FROM t JOIN u ON {w} OR coalesce("null", y) = 'N'"#,
+            r#"SELECT t.n FROM t JOIN u ON t.x || {w} = "null""#,
+            r#"SELECT t.n FROM t JOIN u ON t.x = {w} AND coalesce("null", y) = 'N'"#,
+            r#"SELECT t.n FROM t JOIN u ON t.x = {w} AND x = "null""#,
+            r#"SELECT t.n FROM t JOIN u ON t.x < {w} OR "null" = 'N'"#,
+            r#"SELECT t.n FROM t JOIN u ON t.x = {w}, v WHERE "null" = 'N'"#,
+            r#"MERGE INTO t USING u ON t.x = {w} OR coalesce("null", y) = 'N' WHEN MATCHED THEN DELETE"#,
+            r#"MERGE INTO t USING u ON t.x = {w} AND coalesce("null", y) = 'N' WHEN MATCHED THEN DELETE"#,
+            r#"MERGE INTO t USING u ON t.n = u.n WHEN MATCHED AND t.x = {w} OR coalesce("null", y) = 'N' THEN DELETE"#,
+            r#"MERGE INTO t USING u ON t.n = u.n WHEN MATCHED AND t.x = {w} THEN UPDATE SET x = coalesce("null", y)"#,
+            r#"MERGE INTO t USING u ON t.n = u.n WHEN MATCHED THEN UPDATE SET x = {w}, y = coalesce("null", y)"#,
+            r#"UPDATE t SET x = {w}, y = coalesce("null", y)"#,
+            r#"UPDATE t SET {w} = 1, y = coalesce("null", y)"#,
+            r#"UPDATE t SET x = {w} || coalesce("null", y) WHERE "null" = 'a' RETURNING "null""#,
+            r#"UPDATE t SET x = 1 FROM u WHERE t.x = {w} RETURNING coalesce("null", y)"#,
+            r#"UPDATE t SET x = 1 RETURNING {w}, coalesce("null", y)"#,
+            r#"UPDATE {w} SET x = coalesce("null", y)"#,
+            r#"DELETE FROM t WHERE x = {w} OR coalesce("null", y) = 'N' RETURNING "null""#,
+            r#"DELETE FROM t USING u WHERE x = {w} OR coalesce("null", y) = 'N'"#,
+            r#"DELETE FROM {w} WHERE coalesce("null", y) = 'N'"#,
+            r#"INSERT INTO t (n, {w}) VALUES (1, "null")"#,
+            r#"INSERT INTO t ({w}) SELECT coalesce("null", y) FROM u"#,
+            r#"INSERT INTO t VALUES ({w}, "null") RETURNING "null""#,
+            r#"INSERT INTO t VALUES (1) ON CONFLICT (n) DO UPDATE SET x = {w}, y = coalesce("null", y) WHERE "null" = 'a'"#,
+            r#"INSERT INTO {w} VALUES ("null")"#,
+            r#"SELECT {w}, coalesce("null", y), "null" FROM t"#,
+            r#"SELECT {w} FROM t WHERE coalesce("null", y) = 'a' AND "null" = 'b'"#,
+            r#"SELECT n AS {w}, coalesce("null", y) FROM t"#,
+            r#"SELECT n {w}, coalesce("null", y) FROM t"#,
+            r#"SELECT DISTINCT {w}, coalesce("null", y) FROM t"#,
+            r#"SELECT DISTINCT ON ({w}) coalesce("null", y) FROM t"#,
+            r#"SELECT DISTINCT ON ({w}, "null") n FROM t"#,
+            r#"SELECT 1 FROM {w} WHERE coalesce("null", y) = 'a'"#,
+            r#"SELECT 1 FROM t {w} WHERE coalesce("null", y) = 'a'"#,
+            r#"SELECT 1 FROM t AS {w} JOIN u ON coalesce("null", y) = 'a'"#,
+            r#"SELECT 1 FROM t {w} JOIN u ON coalesce("null", y) = 'a'"#,
+            r#"SELECT 1 FROM {w} JOIN u ON coalesce("null", y) = 'a'"#,
+            r#"SELECT 1 FROM t, {w}, f("null", y) g"#,
+            r#"SELECT 1 FROM f({w}, "null") g"#,
+            r#"SELECT 1 FROM t JOIN u USING ({w}) WHERE coalesce("null", y) = 'a'"#,
+            r#"SELECT x IS DISTINCT FROM {w}, coalesce("null", y) FROM t"#,
+            r#"SELECT x IS DISTINCT FROM {w} OR coalesce("null", y) = 'a' FROM t"#,
+            r#"SELECT x FROM t WHERE x BETWEEN {w} AND coalesce("null", y)"#,
+            r#"SELECT x FROM t WHERE x LIKE {w} OR x = "null""#,
+            r#"SELECT x FROM t WHERE x IN ({w}, "null")"#,
+            r#"SELECT CASE {w} WHEN "null" THEN "null" ELSE "null" END FROM t"#,
+            r#"SELECT rank() OVER (PARTITION BY {w} ORDER BY coalesce("null", y)) FROM t"#,
+            r#"SELECT rank() OVER ({w} ORDER BY coalesce("null", y)) FROM t WINDOW {w} AS (ORDER BY "null")"#,
+            r#"SELECT rank() OVER {w}, coalesce("null", y) FROM t WINDOW {w} AS (PARTITION BY "null")"#,
+            r#"SELECT x FROM t GROUP BY {w}, coalesce("null", y) HAVING "null" = 'a' ORDER BY {w}, "null""#,
+            r#"SELECT x FROM t ORDER BY {w} DESC, coalesce("null", y)"#,
+            r#"WITH {w} AS (SELECT coalesce("null", y) FROM t) SELECT "null" FROM {w}"#,
+            r#"WITH {w} ({w}, b) AS (SELECT "null", 1) SELECT coalesce("null", {w}) FROM {w}"#,
+            r#"WITH RECURSIVE {w} (a) AS (SELECT "null" UNION ALL SELECT coalesce("null", {w}) FROM {w}) SELECT "null" FROM {w}"#,
+            r#"CREATE TABLE c (n int DEFAULT 1, {w} text DEFAULT "null", CHECK ({w} = "null"))"#,
+            r#"CREATE TABLE c AS SELECT {w}, coalesce("null", y) FROM t"#,
+            r#"CREATE VIEW {w} AS SELECT coalesce("null", y) FROM t WHERE x = {w}"#,
+            r#"CREATE INDEX i ON t ({w}) WHERE "null" = 'a'"#,
+            r#"CREATE POLICY {w} ON t USING ("null" = {w})"#,
+            r#"COPY (SELECT {w}, coalesce("null", y) FROM t) TO STDOUT"#,
+            r#"COPY {w} ("null") TO STDOUT"#,
+            r#"SELECT x FROM t WHERE x = {w} UNION SELECT coalesce("null", y) FROM u"#,
+            r#"SELECT x FROM t LIMIT {w} OFFSET "null""#,
+        ] {
+            for word in words {
+                for literal in ["null", "current_date"] {
+                    let sql = template
+                        .replace("\"null\"", &format!("\"{literal}\""))
+                        .replace("{w}", &format!("\"{word}\""));
+                    // SCHEMA の中の名前などで受理しない字句は、どちらの経路でも同じ。
+                    let Ok(want) = tokenize(&sql) else {
+                        assert!(tokenize_marked(&sql).is_err(), "{sql}");
+                        continue;
+                    };
+                    for marked in [tokenize_marked(&sql), tokenize_with_params(&sql)] {
+                        let got = demote_to_plain(marked.expect("tokenize"));
+                        assert_eq!(got, want, "{sql}");
+                    }
+                }
             }
         }
     }

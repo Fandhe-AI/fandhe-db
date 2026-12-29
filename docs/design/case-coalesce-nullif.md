@@ -166,12 +166,12 @@ PG17 との照合は `scripts/pg17_compare/case_default_name/`（差なし。下
 
 ### 仕組みと選んだ理由
 
-字句段の出口で、値の位置か名前の位置かを 1 回だけ分類する（`sql/session_word.rs` の `value_positions`。`current_user` などの分類と共用）。値の位置の語だけに引用の印（`Token::QuotedNull`）を残し、名前の位置の語は従来どおり普通の識別子にする。名前を読む側（権限の検査・`search_path`・SCHEMA の要素・DDL・別名など）が見る字句は変わらない。
+字句段の出口で、値の位置か名前の位置かを 1 回だけ分類する（`sql/session_word.rs` の `value_positions`。`current_user` などの分類と共用）。値の位置の語だけに引用の印（`Token::QuotedNull`）を残し、名前の位置の語は従来どおり普通の識別子にする。名前を読む側（権限の検査・`search_path`・SCHEMA の要素・DDL・別名など）が見る字句は変わらない。`SET <設定名> {TO|=} "null"` の値にも、裸の `NULL` と区別するため印を残す。
 
 - 却下: 名前の位置にも印を残す形。名前を読む箇所が約 60 ファイルにあり、1 か所の見落としが「別の SCHEMA に作る」「権限があるのに拒否する」誤りになる。
 - 却下: 識別子のトークンに引用の有無を持たせる形。公開型の形が変わり、全利用箇所の書き換えになる。
 
-部分列を別の解析器へ渡すときは、値の位置の印だけを戻す（`Parser::requoted_range`）。保存する式の描画（`render_expr`・述語の真偽の列）は 3 語の列名を引用し、真偽のリテラルは裸で書く。裸で保存された語の読み方は変わらない。
+分類するのは、引用の位置をすべて知っている字句段だけにする。部分列を別の解析器へ渡すとき（`Parser::requoted_range`）と、印つきの字句を通常の字句へ戻すとき（`lexer::demote_quoted_null`）は、残っている印をそのまま使う。ここで分類し直すと、印の無い引用付きの語（列 `"join"` など）を句の語と取り違え、後ろの `"null"` が定数になる。保存する式の描画（`render_expr`・述語の真偽の列）は 3 語の列名を引用し、真偽のリテラルは裸で書く。裸で保存された語の読み方は変わらない。
 
 併せて直した既存の誤り:
 
@@ -190,7 +190,9 @@ PG17 との照合は `scripts/pg17_compare/case_default_name/`（差なし。下
 | CTE・派生表・LATERAL・集合演算の枝・サブクエリ・ビュー・CTAS・`INSERT ... SELECT`・`UPDATE`・`DELETE`・`MERGE`・`ON CONFLICT`・`RETURNING`・カーソル・`PREPARE`・SQL／PL/pgSQL 関数・`CHECK`・生成列・索引・行ポリシー | 受理する形は一致（`COPY (SELECT ...)` は結合試験で固定） |
 | `INSERT ... VALUES`・`DEFAULT`・`FROM` の無い `SELECT` | 列は見えないので拒否（`42703`。`DEFAULT` は PostgreSQL が `0A000`、`SELECT 1 WHERE "null" IS NULL` は本 DB が `42601`） |
 | `currval`・`nextval`・`setval`・アドバイザリロック・`generate_series` の引数 | 拒否。以前は `NULL` や真偽の定数として実行していた形がある。`FROM` の無い形は PostgreSQL も `42703` で拒否するが、本 DB は `nextval` が `42601`、アドバイザリロックが `0A000`、`generate_series` の表関数が `22000` |
-| 行値の比較の要素 | `"true"`／`"false"` は列。値の式に使えない `BOOLEAN` 列は `22000` |
+| 行値の比較の要素 | `"true"`／`"false"` は列。値の式に使えない `BOOLEAN` 列は `22000`。裸の語は、括弧で囲んでも真偽の定数（`(b, n) = ((true), 1)`） |
+| `jsonb_path_*` の silent 引数 | 同名の列が無ければ `42703`。列があれば `0A000`（定数だけを受理する。普通の名前の列でも同じ） |
+| `CYCLE` 句の `TO`・`DEFAULT` の値 | 定数だけを書ける位置なので、引用付きの語は `42601` |
 
 ### 残る拒否
 
@@ -201,7 +203,8 @@ PG17 との照合は `scripts/pg17_compare/case_default_name/`（差なし。下
 - `setval`・`nextval` の引数に表の列を渡す形（`setval('s', 5, "true") FROM t`）: `0A000`（普通の名前の列でも同じ）
 - 行値の比較に `BOOLEAN` 列を値として置く形（`(b, n) = ("true", 1)`）: `22000`（普通の名前の列でも同じ）
 - 述語の外の修飾付きの列（`t."null"`・`t."true"`）: `42601`
-- 名前の位置の `"null"`・`"array"`（本変更の前から）: CTAS の列名リスト・`ALTER TABLE ... OWNER TO`・別名付きの DML などは `42601`、SCHEMA の中の名前は `42601` または `0A000`
+- 名前の位置の `"array"`（本変更の前から）: CTAS の列名リスト・`ALTER TABLE ... OWNER TO`・別名付きの DML などは `42601`
+- SCHEMA の中の名前と `public.` 修飾の名前に使う `"null"`: `42601` または `0A000`（ほかの名前の位置では普通の名前と同じ）
 
 `BOOLEAN` 列を値の式に置く形（`SET w = "true"` など）の `22000` と、式を持つ CTE・派生表の受け渡しの拒否は、普通の名前の列でも同じ。
 

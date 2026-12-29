@@ -557,7 +557,9 @@ impl<'a> Walker<'a> {
         }
         match f.state {
             State::Expr | State::DdlExpr | State::Start => false,
-            State::Names | State::With | State::WindowDef => true,
+            // `CYCLE` 句の印の値（`TO <定数> DEFAULT <定数>`）は値。
+            State::With => !self.w.prev_any(i, &["TO", "DEFAULT"]),
+            State::Names | State::WindowDef => true,
             State::Relation { slot, .. } => matches!(slot, Slot::Name | Slot::Alias),
             State::Set { target } => target,
         }
@@ -1037,16 +1039,59 @@ mod tests {
                     .iter()
                     .filter_map(|t| match t {
                         Token::QuotedNull(w) if w == word => Some('V'),
-                        // 述語葉の印（`USING ("true")` にも付く）は位置の分類とは別なので数えない。
-                        Token::QuotedBoolWord(w) if w == word => Some('B'),
+                        // 述語葉の印は値の位置にだけ付く（付く位置は `leaf_marks_are_fixed` が固定する）。
+                        Token::QuotedBoolWord(w) if w == word => Some('V'),
                         Token::Ident(w) if w == word => Some('N'),
                         _ => None,
                     })
                     .collect();
-                assert_eq!(got.len(), want.len(), "{text}");
-                for (g, w) in got.chars().zip(want.chars()) {
-                    assert!(g == w || g == 'B', "{text}: {got} / {want}");
-                }
+                assert_eq!(got, *want, "{text}");
+            }
+        }
+    }
+
+    /// 引用付きの `"true"`・`"false"` の印の種類を位置ごとに固定する。`B` は述語葉の印
+    /// （[`Token::QuotedBoolWord`]）、`V` は値の印（[`Token::QuotedNull`]）、`N` は印なし。
+    #[test]
+    fn leaf_marks_are_fixed() {
+        for (sql, want) in [
+            ("SELECT 1 FROM t WHERE {w}", "B"),
+            ("SELECT 1 FROM t WHERE NOT ({w}) OR {w} ORDER BY {w}", "BBV"),
+            (
+                "SELECT {w} FROM {w} {w} WHERE a = 1 AND {w} GROUP BY {w}",
+                "VNNBV",
+            ),
+            ("SELECT 1 FROM t WHERE {w} = 'a' AND {w} IS NULL", "VV"),
+            ("SELECT 1 FROM t WHERE (a, {w}) = ({w}, 1)", "VV"),
+            ("SELECT 1 FROM t WHERE coalesce({w}, a) = 'a'", "V"),
+            (
+                "SELECT 1 AS {w} FROM (SELECT 1 FROM t WHERE {w}) {w}",
+                "NBN",
+            ),
+            ("SELECT 1 FROM t JOIN {w} ON {w} JOIN u USING ({w})", "NBN"),
+            ("SELECT 1 FROM t JOIN u ON {w} = 'a' WHERE ({w})", "BB"),
+            ("DELETE FROM {w} WHERE {w} RETURNING {w}", "NBV"),
+            ("UPDATE {w} SET {w} = {w} WHERE {w}", "NNVB"),
+            ("CREATE POLICY {w} ON {w} USING ({w})", "NNV"),
+            ("CREATE TABLE {w} ({w} boolean, CHECK ({w}))", "NNV"),
+            ("ALTER TABLE {w} ALTER COLUMN {w} TYPE int USING {w}", "NNB"),
+            ("ALTER TABLE {w} RENAME COLUMN {w} TO {w}", "NNN"),
+            ("SELECT current_schemas({w})", "B"),
+            ("INSERT INTO current_schemas ({w}) VALUES ({w})", "NV"),
+        ] {
+            for word in ["true", "false"] {
+                let text = sql.replace("{w}", &format!("\"{word}\""));
+                let got: String = tokenize(&text)
+                    .unwrap_or_else(|e| panic!("{text}: {e:?}"))
+                    .iter()
+                    .filter_map(|t| match t {
+                        Token::QuotedBoolWord(w) if w == word => Some('B'),
+                        Token::QuotedNull(w) if w == word => Some('V'),
+                        Token::Ident(w) if w == word => Some('N'),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(got, want, "{text}");
             }
         }
     }

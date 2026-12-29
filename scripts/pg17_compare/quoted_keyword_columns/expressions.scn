@@ -328,3 +328,23 @@ Q CREATE FUNCTION f2() RETURNS text LANGUAGE sql RETURN (SELECT coalesce("null",
 Q SELECT f2()
 Q CREATE FUNCTION f3() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x text; BEGIN SELECT coalesce("null", 'z') INTO x FROM qk WHERE n = 1; RETURN x; END $$
 Q SELECT f3()
+# --- 括弧で囲んだ裸の真偽値（行値の比較） ---
+Q SELECT n FROM qk WHERE (b, n) = ((true), 2) ORDER BY n
+Q SELECT n FROM qk WHERE (((FALSE)), n) = (b, 1) ORDER BY n
+Q SELECT n FROM qk WHERE (b, n) <> (((true)), 2) ORDER BY n
+Q SELECT n FROM qk WHERE (b, n) IN (((true), 2), ((false), 3)) ORDER BY n
+Q SELECT n FROM qk WHERE ("true", n) = ((false), 1) ORDER BY n
+Q SELECT n FROM qk WHERE (b, n) = (("true"), 2) ORDER BY n
+Q SELECT n FROM qn WHERE (b, n) = (("true"), 2) ORDER BY n
+# --- silent 引数と CYCLE の値 ---
+Q SELECT jsonb_path_exists(to_jsonb(n), '$', '{}', "true") FROM qn ORDER BY n
+Q SELECT jsonb_path_exists(to_jsonb(n), '$', '{}', ("false")) FROM qn ORDER BY n
+Q SELECT jsonb_path_exists(to_jsonb(n), '$', '{}', (true)) FROM qn ORDER BY n
+Q WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT 1 FROM r) CYCLE n SET c TO "true" DEFAULT "false" USING p SELECT n, c FROM r
+Q WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT 1 FROM r) CYCLE n SET c TO true DEFAULT false USING p SELECT n, c FROM r
+# --- 引用付きの句の語を表名にした INSERT ---
+Q CREATE TABLE "only" (x text)
+Q INSERT INTO "only" VALUES ("null")
+Q WITH w AS (INSERT INTO "only" VALUES ("null") RETURNING x) SELECT x FROM w
+Q WITH w AS (INSERT INTO "only" VALUES (null) RETURNING x) SELECT x FROM w
+Q SELECT count(*) FROM "only"

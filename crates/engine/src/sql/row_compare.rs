@@ -108,18 +108,36 @@ fn charge(budget: &mut usize, n: usize) -> Result<(), SqlSurfaceError> {
 }
 
 /// 行値の成分に書いた裸の `true`／`false` の形。`Expr::Ident` にすると引用付きの列 `"true"` と区別できない。
-pub(crate) fn bool_literal_expr(value: bool) -> Expr {
+/// 綴り（`TRUE` など）は、保存する式と content hash のために保つ。
+pub(crate) fn bool_literal_expr(word: &str) -> Expr {
     Expr::Cast {
-        expr: Box::new(Expr::String(value.to_string())),
+        expr: Box::new(Expr::String(word.to_string())),
         ty: crate::sql::cast::CastType::Bool,
     }
 }
 
+/// [`bool_literal_expr`] の綴り。
+pub(crate) fn bool_literal_word(e: &Expr) -> Option<&str> {
+    match e {
+        Expr::Cast {
+            expr,
+            ty: crate::sql::cast::CastType::Bool,
+        } => match expr.as_ref() {
+            Expr::String(w) if is_bool_word(w) => Some(w),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `true`・`false`（大小無視）か。
+pub(crate) fn is_bool_word(w: &str) -> bool {
+    w.eq_ignore_ascii_case("true") || w.eq_ignore_ascii_case("false")
+}
+
 /// [`bool_literal_expr`] の値。
-pub(crate) fn bool_literal(e: &Expr) -> Option<bool> {
-    [true, false]
-        .into_iter()
-        .find(|b| *e == bool_literal_expr(*b))
+fn bool_literal(e: &Expr) -> Option<bool> {
+    bool_literal_word(e).map(|w| w.eq_ignore_ascii_case("true"))
 }
 
 /// `<col> <op> '<lit>'`（または逆向き）を宣言的な `Equality`／`Compare` へ写す。
