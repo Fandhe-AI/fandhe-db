@@ -146,6 +146,7 @@ fn ends_expression(prev: Option<&Token>) -> bool {
             Token::Number(_)
             | Token::StringLiteral(_)
             | Token::QuotedBoolWord(_)
+            | Token::TimeValue(_)
             | Token::Punct(')' | ']'),
         ) => true,
         _ => false,

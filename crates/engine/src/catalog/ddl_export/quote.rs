@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 /// 識別子が本リポの字句解析器で「引用符の有無によらず 1 個の素の識別子」として読める名前かを確かめる。
 /// 字句解析器は二重引用符識別子を、引用符なしでも同じ 1 個の `Ident` になる語に限って受理する
 /// （予約語・記号入りの名前は引用しても受理されない）。受理されない名前や、引用すると別の意味を
-/// 持つ語（`NULL`・`DEFAULT`・`ARRAY`・`TRUE`・`FALSE`・SQL 値関数名）は、再実行で別物になるか
+/// 持つ語（`NULL`・`DEFAULT`・`ARRAY`・`TRUE`・`FALSE`）は、再実行で別物になるか
 /// 失敗するため書き出せない（黙って別の名前にしない）。
 fn check_name<E>(name: &str) -> Result<(), SchemaDdlError<E>> {
     let plain = matches!(
@@ -23,8 +23,7 @@ fn check_name<E>(name: &str) -> Result<(), SchemaDdlError<E>> {
     );
     let special = ["null", "array", "default", "true", "false"]
         .iter()
-        .any(|w| name.eq_ignore_ascii_case(w))
-        || crate::sql::lexer::is_value_function_keyword(name);
+        .any(|w| name.eq_ignore_ascii_case(w));
     if !plain || special {
         return Err(unsupported(
             "identifier",

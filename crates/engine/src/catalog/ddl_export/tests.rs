@@ -28,21 +28,8 @@ fn identifiers_are_always_double_quoted() {
 fn identifiers_the_lexer_cannot_read_back_are_refused() {
     // 二重引用符・空白・記号・予約語・引用すると意味が変わる語は、連結せず拒否する。
     for bad in [
-        "a\"b",
-        "a b",
-        "a-b",
-        "",
-        "a.b",
-        "a;b",
-        "select",
-        "ORDER",
-        "null",
-        "Default",
-        "true",
-        "current_date",
-        "a\0b",
-        "1abc",
-        "名前",
+        "a\"b", "a b", "a-b", "", "a.b", "a;b", "select", "ORDER", "null", "Default", "true",
+        "a\0b", "1abc", "名前",
     ] {
         assert_eq!(
             unsupported_kind(ident::<Infallible>(bad)),
@@ -50,6 +37,17 @@ fn identifiers_the_lexer_cannot_read_back_are_refused() {
             "{bad:?}"
         );
         assert!(bare_ident::<Infallible>(bad).is_err(), "{bad:?}");
+    }
+}
+
+/// 日時の語と同じ綴りの名前は、引用すれば名前として読み戻せる（SQL-37 のポインタ）。
+#[test]
+fn time_words_are_exported_as_names() {
+    for name in ["current_date", "localtime"] {
+        assert_eq!(
+            ident::<Infallible>(name).expect("ident"),
+            format!("\"{name}\"")
+        );
     }
 }
 

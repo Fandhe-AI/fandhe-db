@@ -199,6 +199,7 @@ fn strip_explain(tokens: &[Token]) -> &[Token] {
 /// `UPDATE ... FROM`／`DELETE ... USING`（`EXPLAIN` 前置を含む）か（Issue #3297）。位置規則が
 /// 結合 DML にだけ修飾付き列（`s.k = $1`）を認めるための判定。
 pub(crate) fn is_joined_dml(tokens: &[Token]) -> bool {
+    let tokens = &*super::lexer::time_words_as_names(tokens);
     let body = strip_explain(tokens);
     crate::sql::allowlist::looks_like_update_from(body)
         || crate::sql::allowlist::looks_like_delete_using(body)
@@ -209,6 +210,7 @@ pub(crate) fn is_joined_dml(tokens: &[Token]) -> bool {
 /// 「WHERE の連言分ごと」（[`joined_where_conjunct_flags`]）を並べる。`DELETE ... USING` は WHERE 分だけ。
 /// 消費側（`core::dml_from_exec`）が代入数で前後を分け、個数が合わなければ全て検証側へ倒す。
 pub(crate) fn joined_dml_dummy_flags(tokens: &[Token], kinds: &[ParamLiteralKind]) -> Vec<bool> {
+    let tokens = &*super::lexer::time_words_as_names(tokens);
     let body = strip_explain(tokens);
     let mut flags = Vec::new();
     if crate::sql::allowlist::looks_like_update_from(body) {
@@ -327,6 +329,7 @@ pub(crate) fn joined_where_conjunct_flags(
     tokens: &[Token],
     kinds: &[ParamLiteralKind],
 ) -> Vec<bool> {
+    let tokens = &*super::lexer::time_words_as_names(tokens);
     let Some((start, end)) = where_region(tokens) else {
         return Vec::new();
     };
@@ -430,6 +433,7 @@ fn has_top_level_or(seg: &[Token]) -> bool {
 /// を返し、呼び出し側は型を決められない `Text` へ倒す（束縛段が `42703`／`42702`／`42P01` を返す。
 /// 存在を観測させない）。個数は `MAX_TABLE_REFS` で頭打ち。
 pub(crate) fn joined_dml_relations(tokens: &[Token]) -> Option<Vec<(String, String)>> {
+    let tokens = &*super::lexer::time_words_as_names(tokens);
     use crate::sql::allowlist::is_dml_target_reserved_word as reserved;
     let body = strip_explain(tokens);
     let name_of = |t: Option<&Token>| match t {
@@ -644,6 +648,7 @@ fn where_region(tokens: &[Token]) -> Option<(usize, usize)> {
 /// `sql::params` が受理する `$n` 位置（パターン 4）の対象外（`Ident '=' $n`
 /// の形にしかならない）であり、本関数の走査対象にもならない。
 pub fn where_equality_literal_is_param(tokens: &[Token]) -> Vec<bool> {
+    let tokens = &*super::lexer::time_words_as_names(tokens);
     where_equality_literal_is_param_typed(tokens, &[])
 }
 
@@ -658,6 +663,7 @@ pub(crate) fn where_equality_literal_is_param_typed(
     tokens: &[Token],
     kinds: &[ParamLiteralKind],
 ) -> Vec<bool> {
+    let tokens = &*super::lexer::time_words_as_names(tokens);
     if !has_set_operator_branch(tokens) {
         return where_literal_flags_in_region(tokens, kinds);
     }
@@ -1325,6 +1331,7 @@ fn qualified_first_table_joins(tokens: &[Token]) -> bool {
 /// パターン 12 の `$n` のうち、相手成分が列のもの（トークン添字 → 列名）。`core.rs` が Describe・構造検証用の
 /// 型付きダミーを作るために使う（受理・推論と同じ [`row_compare_param_slots`] を参照する）。
 pub(crate) fn row_compare_column_slots(tokens: &[Token]) -> HashMap<usize, String> {
+    let tokens = &*super::lexer::time_words_as_names(tokens);
     let head_ok = matches!(
         tokens.first(),
         Some(Token::Keyword(crate::sql::lexer::Keyword::Select))
@@ -1597,6 +1604,7 @@ fn parse_derived_join_from(tokens: &[Token], start: usize) -> Option<DerivedJoin
 /// 受理位置の単一情報源。LATERAL・集合演算・カンマ区切り・WHERE の深さ 0 の `OR` を持つ形は `None`
 /// （`$n` は従来の一律拒否に任せる）。
 pub(crate) fn derived_join_param_layout(tokens: &[Token]) -> Option<DerivedJoinParamLayout> {
+    let tokens = &*super::lexer::time_words_as_names(tokens);
     if !matches!(tokens.first(), Some(Token::Keyword(Keyword::Select)))
         || !tokens.iter().any(|t| matches!(t, Token::Param(_)))
         || tokens
@@ -1702,6 +1710,7 @@ pub(crate) struct LateralParamLayout {
 /// 外側の WHERE・投影・ON・LIMIT の `$n` と、外側参照の列（`d.k`）への `$n` 比較は受理位置に含めない。
 /// Bind 後は検証済みのリテラルへ置換して再解析するため、ここは Parse／Describe の整合だけを担う。
 pub(crate) fn lateral_param_layout(tokens: &[Token]) -> Option<LateralParamLayout> {
+    let tokens = &*super::lexer::time_words_as_names(tokens);
     if !matches!(tokens.first(), Some(Token::Keyword(Keyword::Select))) {
         return None;
     }
@@ -2382,6 +2391,7 @@ impl ParamLayout {
 /// パターン 7 の式セグメント（`sql::param_infer` が型推論に使う）を返す。
 /// [`infer_param_positions`] の `ParamPosition::InExpr(i)` の `i` は本戻り値の添字。
 pub(crate) fn expr_param_segments(tokens: &[Token]) -> Vec<ExprSegment> {
+    let tokens = &*super::lexer::time_words_as_names(tokens);
     // `MERGE` は式の内側の `$n` を受理しない（Issue #3352。`sql::params_merge`）。
     if crate::sql::allowlist::looks_like_merge(tokens) {
         return Vec::new();
@@ -2397,6 +2407,7 @@ pub(crate) fn expr_param_segments(tokens: &[Token]) -> Vec<ExprSegment> {
 /// - `$n` の番号が [`MAX_PARAMS`] を超える場合は
 ///   [`SqlSurfaceError::payload_too_large`]（`54000`）。
 pub fn validate_param_positions(tokens: &[Token]) -> Result<u16, SqlSurfaceError> {
+    let tokens = &*super::lexer::time_words_as_names(tokens);
     // SQL-79・Issue #3352: `MERGE` は `WHEN` 句ごとに SET／VALUES を持つため、専用の走査に閉じる
     // （汎用の位置規則は広げない。他の文の判定は変えない）。
     if crate::sql::allowlist::looks_like_merge(tokens) {
@@ -3304,6 +3315,7 @@ fn boolean_literal_tokens(n: u16, value: &str) -> Result<Vec<Token>, SqlSurfaceE
 /// 本関数は種別の分類だけを行う（判定境界は [`where_region`]・
 /// [`values_region_bounds`] を共有）。
 pub(crate) fn infer_param_positions(tokens: &[Token], param_count: u16) -> Vec<Vec<ParamPosition>> {
+    let tokens = &*super::lexer::time_words_as_names(tokens);
     let mut out: Vec<Vec<ParamPosition>> = vec![Vec::new(); usize::from(param_count)];
     // `MERGE`（Issue #3352）: 許可位置の分類は専用の走査が返す。それ以外（`USING OPERATION_ID $n`）は `Text`。
     if crate::sql::allowlist::looks_like_merge(tokens) {
@@ -3416,6 +3428,7 @@ pub(crate) fn infer_param_positions(tokens: &[Token], param_count: u16) -> Vec<V
 /// `$n` はスコープ外として `42601` で拒否するため、この形のベクトルリテラルは
 /// 常に元の SQL テキストの実リテラルのまま——本関数の対象外で構わない）。
 pub fn order_by_distance_literal_is_param(tokens: &[Token]) -> bool {
+    let tokens = &*super::lexer::time_words_as_names(tokens);
     // Issue #2036（#2035 からの申し送り）: WHERE 内の距離式 `embedding <=> $1 < r` も同じ字句形
     // （`<=>` の直後の `$n`）になるため、最初の `ORDER` キーワード以降だけを見る。WHERE 側の
     // `$n` を ORDER BY の位置と取り違えると、Prepared Describe が ORDER BY 側の実リテラルの
@@ -3449,6 +3462,7 @@ pub fn order_by_distance_literal_is_param(tokens: &[Token]) -> bool {
 /// だけを有効なゼロベクトルへ置き換える対象判定に使う（値の一致では判定しない。実リテラルの
 /// `'0'` を誤って置換しないため）。ORDER BY・投影側の `$n` は別の印で扱うため含めない。
 pub fn where_distance_param_mask(tokens: &[Token]) -> Vec<bool> {
+    let tokens = &*super::lexer::time_words_as_names(tokens);
     let mut depth: usize = 0;
     let mut start: Option<usize> = None;
     let mut end = tokens.len();
@@ -3490,6 +3504,7 @@ pub fn where_distance_param_mask(tokens: &[Token]) -> Vec<bool> {
 /// 構造一致からの推定はせずトークンだけで決める。順序を確定できない形（副問い合わせ・空リスト・
 /// 右被演算子が単一トークンでない・入れ子の複製）は空（呼び出し側は置換を断念する。fail-closed）。
 pub fn where_distance_ast_order(tokens: &[Token]) -> Vec<usize> {
+    let tokens = &*super::lexer::time_words_as_names(tokens);
     let mut depth: usize = 0;
     let mut start: Option<usize> = None;
     let mut end = tokens.len();
@@ -3707,6 +3722,7 @@ fn in_list_parts(region: &[Token], from: usize) -> Option<Vec<(usize, usize)>> {
 /// （片側・片項目に `$n` があるだけで他の実リテラルの検証を省かない）。括弧内（関数引数・
 /// ウィンドウ・副問い合わせ）・角括弧内は対象外。
 pub fn select_list_distance_param_mask(tokens: &[Token]) -> Vec<bool> {
+    let tokens = &*super::lexer::time_words_as_names(tokens);
     let mut depth: usize = 0;
     let mut prev_is_distance_op = false;
     let mut item: usize = 0;
@@ -3741,6 +3757,7 @@ pub fn select_list_distance_param_mask(tokens: &[Token]) -> Vec<bool> {
 
 /// 括弧深度 0 の識別子 `returning` の位置（句のキーワードと、別名・列名としての出現の両方）。
 pub(crate) fn depth_zero_returning_idents(tokens: &[Token]) -> Vec<usize> {
+    let tokens = &*super::lexer::time_words_as_names(tokens);
     let mut depth: usize = 0;
     let mut positions = Vec::new();
     for (i, t) in tokens.iter().enumerate() {
@@ -3760,6 +3777,7 @@ pub(crate) fn depth_zero_returning_idents(tokens: &[Token]) -> Vec<usize> {
 /// 右辺が `$n` かの印）。`idents_after`（構文段が数えた、句のキーワードより後ろの `returning` の数）で
 /// 句の開始を特定する。特定できなければ印を付けない（Describe がすべて検証する）。
 pub(crate) fn returning_distance_param_mask(tokens: &[Token], idents_after: usize) -> Vec<bool> {
+    let tokens = &*super::lexer::time_words_as_names(tokens);
     let positions = depth_zero_returning_idents(tokens);
     let Some(&start) = positions.iter().rev().nth(idents_after) else {
         return Vec::new();
@@ -4215,6 +4233,7 @@ pub(crate) fn decode_bind_values_nullable_typed(
             // `"$user"`（TABLE-27・Issue #1715）は固定 7 バイト。
             Token::QuotedDollarUser => 7,
             Token::SessionValue(word) => word.as_str().len(),
+            Token::TimeValue(word) => word.len(),
             Token::QualifiedIdent { qualifier, name } => {
                 qualifier.len().checked_add(name.len()).ok_or_else(|| {
                     SqlSurfaceError::payload_too_large(

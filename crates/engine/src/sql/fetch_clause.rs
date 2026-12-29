@@ -83,6 +83,7 @@ pub(crate) fn follows_operand(prev: Option<&Token>) -> bool {
                 | Token::QuotedBoolWord(_)
                 | Token::QuotedNull(_)
                 | Token::SessionValue(_)
+                | Token::TimeValue(_)
                 | Token::QuotedCollationName(_)
                 | Token::Punct(')' | ']')
         )

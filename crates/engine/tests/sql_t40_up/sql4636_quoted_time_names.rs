@@ -52,17 +52,25 @@ fn run(name: &str, extended: bool) -> Vec<String> {
         .collect()
 }
 
+/// 列の値は `stored` の 1 つ、値の語はそれ以外。`current_time`（timetz）と、名前しか受けない位置の
+/// 裸の語は拒否になる。どちらも同名の列の値を返さないことを確かめる。
 #[test]
 fn a_quoted_name_and_the_bare_value_stay_apart() {
     let mut bad = Vec::new();
     for name in TIME_NAMES {
         for extended in [false, true] {
             for (template, got) in MIXED.iter().zip(run(name, extended)) {
-                // 修飾名（`a.{w}`・`c.{w}`）は列、それ以外の 2 項目目は値。
-                let qualified = template.contains("a.{w}") || template.contains("c.{w}");
-                let ok = got.starts_with("rows ")
-                    && (got == "rows []" || got.contains("Text(\"stored\")"))
-                    && (got == "rows []" || qualified || !is_two_texts(&got));
+                // 修飾名（`a.{w}`・`c.{w}`）は列。
+                let name_only = template.starts_with("SELECT a.{w}")
+                    || template.contains("c.{w}")
+                    || template.contains("OVER (ORDER BY {n}, {w})");
+                let ok = if got.starts_with("0A000|") {
+                    name_only || name == "current_time"
+                } else {
+                    !got.contains('|')
+                        && !got.contains("Text(\"stored\"), Text(\"stored\")")
+                        && (got.contains("Text(\"stored\")") || got.contains("rows: []"))
+                };
                 if !ok {
                     bad.push(format!("{name} extended={extended}: {template} => {got}"));
                 }
@@ -70,9 +78,4 @@ fn a_quoted_name_and_the_bare_value_stay_apart() {
         }
     }
     assert!(bad.is_empty(), "{bad:#?}");
-}
-
-/// 値の語が列の値になっていれば、同じ行に `stored` が 2 回現れる。
-fn is_two_texts(got: &str) -> bool {
-    got.contains("Text(\"stored\"), Text(\"stored\")")
 }

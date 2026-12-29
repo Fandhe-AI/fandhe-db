@@ -798,7 +798,7 @@ pub(crate) fn is_distinct_modifier(tokens: &[Token], pos: usize) -> bool {
                     _ => true,
                 }
             }
-            Some(Token::Ident(_) | Token::SessionValue(_)) => true,
+            Some(Token::Ident(_) | Token::SessionValue(_) | Token::TimeValue(_)) => true,
             Some(Token::Punct('*')) => true,
             _ => false,
         }
@@ -7989,6 +7989,7 @@ impl<'a> Parser<'a> {
             Some(Token::Ident(name)) => Ok(name.clone()),
             // 列名だけを受ける位置の裸の `current_user` 等。同名の列とは読まない。
             Some(Token::SessionValue(_)) => Err(session_value_not_here()),
+            Some(Token::TimeValue(_)) => Err(time_value_not_here()),
             other => Err(SqlSurfaceError::unsupported(format!(
                 "expected identifier, got {other:?}"
             ))),
@@ -8055,6 +8056,7 @@ impl<'a> Parser<'a> {
             Some(
                 Token::QualifiedIdent { .. }
                 | Token::Number(_)
+                | Token::TimeValue(_)
                 | Token::StringLiteral(_)
                 | Token::Punct('('),
             ) => true,
@@ -8098,6 +8100,7 @@ impl<'a> Parser<'a> {
                                 Some(
                                     Token::Ident(_)
                                         | Token::QualifiedIdent { .. }
+                                        | Token::TimeValue(_)
                                         | Token::Number(_)
                                         | Token::StringLiteral(_)
                                         | Token::Punct('(')
@@ -8335,18 +8338,12 @@ impl<'a> Parser<'a> {
     /// 文字列リテラル始まり・`NULL` 等は式トリガーに含めない（従来どおり `42601`）。
     /// 関数始まりは頭を従来と同じ深さで読み、直後が算術演算子のときだけ中置式へ継続する
     /// ため、`MAX_EXPR_DEPTH` 境界の既存入力の挙動は変わらない。
-    /// `pos` のトークンが**引用されていない**括弧なし SQL 値関数の予約語か
-    /// （SQL-37・Issue #1586。`parse_primary_expr` の生成条件と同一）。
-    ///
-    /// 裸の `current_user` 等は字句段が [`Token::SessionValue`] にしている。
+    /// `pos` のトークンが値の位置の語（[`Token::SessionValue`]・[`Token::TimeValue`]）か。
     fn is_value_function_keyword_at(&self, pos: usize) -> bool {
-        match self.tokens.get(pos) {
-            Some(Token::SessionValue(_)) => true,
-            Some(Token::Ident(name)) => {
-                !self.quoted_null.contains(&pos) && ValueFunctionKind::from_keyword(name).is_some()
-            }
-            _ => false,
-        }
+        matches!(
+            self.tokens.get(pos),
+            Some(Token::SessionValue(_) | Token::TimeValue(_))
+        )
     }
 
     fn parse_select_item(&mut self) -> Result<SelectItem, SqlSurfaceError> {
@@ -8442,9 +8439,12 @@ impl<'a> Parser<'a> {
                     return Ok(SelectItem::Column(col));
                 }
             }
-            Some(Token::Punct('(' | '-') | Token::Number(_) | Token::SessionValue(_)) => {
-                self.parse_projection_infix(0)?
-            }
+            Some(
+                Token::Punct('(' | '-')
+                | Token::Number(_)
+                | Token::SessionValue(_)
+                | Token::TimeValue(_),
+            ) => self.parse_projection_infix(0)?,
             // 記録区間でのスコープ内レコード変数の `rec.field`（式の列参照の腕が受理して記録する。
             // 記録区間が無ければ守りが偽で、下の既定腕の `42601` のまま）。
             Some(Token::QualifiedIdent { .. }) if self.peek_is_scope_record_at(self.pos) => {
@@ -9619,7 +9619,8 @@ impl<'a> Parser<'a> {
     /// 呼び出し側が [`select_range_contains_aggregate_call`] で別に確認する。
     fn aggregate_item_starts_expr(&self) -> bool {
         match self.peek() {
-            Some(Token::Number(_) | Token::SessionValue(_)) | Some(Token::Punct('-')) => true,
+            Some(Token::Number(_) | Token::SessionValue(_) | Token::TimeValue(_))
+            | Some(Token::Punct('-')) => true,
             Some(Token::Punct('(')) => !self.peek_is_scalar_subquery_start(),
             Some(Token::StringLiteral(_)) => {
                 matches!(
@@ -9633,7 +9634,6 @@ impl<'a> Parser<'a> {
                     || (name.eq_ignore_ascii_case("ARRAY")
                         && !self.quoted_null.contains(&self.pos)
                         && matches!(next, Some(Token::Punct('[' | '('))))
-                    || self.is_value_function_keyword_at(self.pos)
                     || matches!(next, Some(Token::Punct('(')))
                     || next.is_some_and(|t| {
                         matches!(t, Token::Punct('+' | '-' | '*' | '/' | '%' | '['))
@@ -12200,11 +12200,6 @@ impl<'a> Parser<'a> {
         }) else {
             return Ok(None);
         };
-        // 引用なしの SQL 値関数予約語（`CURRENT_DATE = ...` 等。SQL-37・Issue #1586）は
-        // 列名付きの確定形ではなく式なので、式述語フォールバックへ渡す。
-        if self.is_value_function_keyword_at(self.pos) {
-            return Ok(None);
-        }
         if name.eq_ignore_ascii_case("EXISTS")
             && matches!(self.tokens.get(self.pos + 1), Some(Token::Punct('(')))
             && matches!(
@@ -13504,15 +13499,9 @@ impl<'a> Parser<'a> {
                     ty,
                 })
             }
-            // SQL-37（Issue #1586）: 括弧なし SQL 値関数（`CURRENT_TIMESTAMP`・`CURRENT_DATE`・
-            // `LOCALTIMESTAMP` 等）。**引用されていない**識別子の予約語一致だけで生成する
-            // （`quoted_null` に位置が残る引用付き識別子は列参照のまま）。精度形 `KW(p)` は
-            // 括弧内が整数リテラル 1 個のときだけ（それ以外の `KW(...)` は従来どおり関数呼び出し
-            // として解析し、同名 UDF の呼び出し形を壊さない）。
-            Some(Token::Ident(name))
-                if !self.quoted_null.contains(&self.pos)
-                    && ValueFunctionKind::from_keyword(&name).is_some() =>
-            {
+            // SQL-37: 括弧なし SQL 値関数。引用付きの語は `Ident` なのでここへ来ない。精度形 `KW(p)` は
+            // 括弧内が整数リテラル 1 個のときだけ。
+            Some(Token::TimeValue(name)) => {
                 let Some(kind) = ValueFunctionKind::from_keyword(&name) else {
                     return Err(SqlSurfaceError::unsupported("unsupported expression term"));
                 };
@@ -14744,7 +14733,8 @@ impl<'a> Parser<'a> {
 
     /// 現在位置が「識別子 + 算術演算子」（`n / 2`）の先頭か。
     fn ident_followed_by_arithmetic(&self) -> bool {
-        matches!(self.peek(), Some(Token::Ident(_))) && self.arithmetic_op_follows()
+        matches!(self.peek(), Some(Token::Ident(_) | Token::TimeValue(_)))
+            && self.arithmetic_op_follows()
     }
 
     /// 次のトークンが `+ - * / %` か。
@@ -14763,7 +14753,7 @@ impl<'a> Parser<'a> {
             Some(Token::Punct('(')) if self.embedded_scalar_ok && self.at_paren_select() => true,
             // 記録区間でのスコープ内レコード変数の `rec.field`（記録区間が無ければ偽）。
             Some(Token::QualifiedIdent { .. }) if self.peek_is_scope_record_at(self.pos) => true,
-            Some(Token::SessionValue(_)) => true,
+            Some(Token::SessionValue(_) | Token::TimeValue(_)) => true,
             // `ORDER BY '2026-10-10'::date`／`1::int`（CAST 形と同じく式キー）。
             Some(Token::StringLiteral(_) | Token::Number(_))
                 if matches!(self.tokens.get(self.pos + 1), Some(Token::TypeCast)) =>
@@ -14782,10 +14772,6 @@ impl<'a> Parser<'a> {
                 }
                 // bit 列の距離式（TABLE-48・Issue #2970）: `ORDER BY v <~> '1010'`。
                 if matches!(self.tokens.get(self.pos + 1), Some(Token::BitDistanceOp(_))) {
-                    return true;
-                }
-                // 引用なしの括弧なし SQL 値関数（SQL-37・Issue #1586）は式キー。
-                if self.is_value_function_keyword_at(self.pos) {
                     return true;
                 }
                 // Issue #1597: `ORDER BY docb -> 'k'` のように識別子の直後に jsonb パス演算子が
@@ -15323,7 +15309,7 @@ impl<'a> Parser<'a> {
     /// なる）。文全体の大きさは字句解析の入力長上限が抑える。
     fn expect_literal_or_const_expr(&mut self) -> Result<InsertLiteral, SqlSurfaceError> {
         let is_expr_start = match self.peek() {
-            Some(Token::Punct('(')) => true,
+            Some(Token::Punct('(') | Token::TimeValue(_)) => true,
             Some(Token::Ident(s)) => {
                 let plain_keyword = !self.quoted_null.contains(&self.pos)
                     && (s.eq_ignore_ascii_case("true")
@@ -15433,7 +15419,7 @@ impl<'a> Parser<'a> {
             Some(Token::QualifiedIdent { .. }) => {
                 self.dml_from_target.is_some() || self.peek_is_scope_record_at(self.pos)
             }
-            Some(Token::SessionValue(_)) => true,
+            Some(Token::SessionValue(_) | Token::TimeValue(_)) => true,
             _ => false,
         };
         if !is_expr_start {
@@ -15663,6 +15649,7 @@ impl<'a> Parser<'a> {
                 | Token::QualifiedIdent { .. }
                 | Token::QuotedNull(_)
                 | Token::SessionValue(_)
+                | Token::TimeValue(_)
                 | Token::Punct(')' | ']'),
             ) => true,
             // `AS` 直後の別名として消費された語は、綴りが演算子語と同じでも式の終端として扱う
@@ -15696,8 +15683,12 @@ impl<'a> Parser<'a> {
         };
         let next_starts_projection = matches!(
             self.tokens.get(idx.saturating_add(1)),
-            Some(Token::Ident(_) | Token::QualifiedIdent { .. } | Token::QualifiedStar { .. })
-                | Some(Token::Punct('*'))
+            Some(
+                Token::Ident(_)
+                    | Token::TimeValue(_)
+                    | Token::QualifiedIdent { .. }
+                    | Token::QualifiedStar { .. }
+            ) | Some(Token::Punct('*'))
         );
         prev_ends_expr && next_starts_projection
     }
@@ -15735,6 +15726,7 @@ impl<'a> Parser<'a> {
                 | Token::QualifiedIdent { .. }
                 | Token::QuotedNull(_)
                 | Token::SessionValue(_)
+                | Token::TimeValue(_)
                 | Token::Punct(')' | ']'),
             ) => true,
             Some(Token::Ident(p)) => ![
@@ -16903,11 +16895,6 @@ impl<'a> Parser<'a> {
             self.peek(),
             Some(Token::QualifiedIdent { .. } | Token::Ident(_))
         ) {
-            return false;
-        }
-        // 引用なしの括弧なし SQL 値関数（`CURRENT_DATE` 等）は列参照ではなく式として読む。
-        // 引用付きの同名識別子は列参照のまま。
-        if self.is_value_function_keyword_at(self.pos) {
             return false;
         }
         Self::returning_item_boundary(self.tokens.get(self.pos.saturating_add(1)))
@@ -19073,8 +19060,10 @@ impl<'a> Parser<'a> {
         if self.quoted_null.contains(&pos) {
             return Ok(None);
         }
-        let Some(Token::Ident(name)) = self.tokens.get(pos) else {
-            return Ok(None);
+        let (name, is_time_value) = match self.tokens.get(pos) {
+            Some(Token::Ident(name)) => (name, false),
+            Some(Token::TimeValue(name)) => (name, true),
+            _ => return Ok(None),
         };
         let lower = name.to_ascii_lowercase();
         let empty_call = matches!(
@@ -19094,7 +19083,8 @@ impl<'a> Parser<'a> {
             }
         }
         if parsed.is_none() {
-            let Some(kind) = ValueFunctionKind::from_keyword(&lower) else {
+            let Some(kind) = ValueFunctionKind::from_keyword(&lower).filter(|_| is_time_value)
+            else {
                 return Ok(None);
             };
             let precision = match (
@@ -20486,6 +20476,13 @@ pub(crate) fn classify_view_body_opts(
 /// 裸の `current_user` 等を式として読まない位置の拒否（固定文言。tracked: #3534）。
 pub(crate) fn session_value_not_here() -> SqlSurfaceError {
     SqlSurfaceError::feature_not_supported(super::session_word::NOT_HERE)
+}
+
+/// 名前だけを受ける位置の裸の日時の語。同名の列とは読まない。
+fn time_value_not_here() -> SqlSurfaceError {
+    SqlSurfaceError::feature_not_supported(
+        "current time functions are not supported in this context",
+    )
 }
 
 /// 保存する定義の文が、値の位置に裸の `current_user` 等を含めば拒否する（CTAS の問い合わせは除く）。
@@ -25166,15 +25163,8 @@ impl<'a> Parser<'a> {
         )?))
     }
 
-    /// 列名 1 語だけのキーか（直後がキーの終端）。引用なしの SQL 値関数（`CURRENT_DATE` 等）は
-    /// 列名ではなく式として読む。
+    /// 列名 1 語だけのキーか（直後がキーの終端）。
     fn peek_is_bare_join_key(&self) -> bool {
-        if matches!(self.peek(), Some(Token::Ident(w))
-            if !self.quoted_null.contains(&self.pos)
-                && ValueFunctionKind::from_keyword(w).is_some())
-        {
-            return false;
-        }
         matches!(
             self.peek(),
             Some(Token::Ident(_) | Token::QuotedBoolWord(_) | Token::QualifiedIdent { .. })
@@ -25279,6 +25269,7 @@ impl<'a> Parser<'a> {
                 Ok(ColumnRef::qualified(qualifier.clone(), name.clone()))
             }
             Some(Token::SessionValue(_)) => Err(session_value_not_here()),
+            Some(Token::TimeValue(_)) => Err(time_value_not_here()),
             other => Err(SqlSurfaceError::unsupported(format!(
                 "expected column reference, got {other:?}"
             ))),
@@ -26188,6 +26179,7 @@ fn join_not_is_column(p: &Parser<'_>) -> bool {
             Token::QualifiedIdent { .. }
             | Token::QuotedBoolWord(_)
             | Token::Number(_)
+            | Token::TimeValue(_)
             | Token::StringLiteral(_),
         ) => true,
         Some(Token::Ident(w)) => !["IS", "IN", "LIKE", "AND", "OR", "RETURNING", "USING"]
@@ -28080,7 +28072,8 @@ fn expr_ends_operand(t: &Token) -> bool {
         | Token::QualifiedIdent { .. }
         | Token::QuotedBoolWord(_)
         | Token::QuotedNull(_)
-        | Token::SessionValue(_) => true,
+        | Token::SessionValue(_)
+        | Token::TimeValue(_) => true,
         Token::Punct(c) => matches!(c, ')' | ']'),
         _ => false,
     }
@@ -28318,7 +28311,12 @@ fn has_top_level_having_clause(tokens: &[Token]) -> bool {
             Token::Ident(name) if depth == 0 && name.eq_ignore_ascii_case("HAVING") && i > 0 => {
                 let prev_ends_expr = match tokens.get(i - 1) {
                     Some(Token::Ident(prev)) => !prev.eq_ignore_ascii_case("AS"),
-                    Some(Token::Number(_) | Token::StringLiteral(_) | Token::Punct(')')) => true,
+                    Some(
+                        Token::Number(_)
+                        | Token::TimeValue(_)
+                        | Token::StringLiteral(_)
+                        | Token::Punct(')'),
+                    ) => true,
                     _ => false,
                 };
                 let next_starts_expr = match tokens.get(i + 1) {
@@ -28329,6 +28327,7 @@ fn has_top_level_having_clause(tokens: &[Token]) -> bool {
                         Token::Number(_)
                         | Token::StringLiteral(_)
                         | Token::QuotedBoolWord(_)
+                        | Token::TimeValue(_)
                         | Token::Param(_)
                         | Token::Punct('(' | '-' | '+'),
                     ) => true,
@@ -36245,10 +36244,7 @@ pub(crate) fn parse_check_predicate_text(
 ) -> Result<Vec<WherePredicate>, SqlSurfaceError> {
     // 引用付き `"null"` の列参照を保存本文から復元できるよう、引用付き NULL を区別する字句解析を使う
     // （単純 CASE の被演算子・比較値は NULL リテラルを許すため。Issue #3279）。
-    let mut tokens = lexer::tokenize_stored_expression(sql)?;
-    // 旧版は時刻キーワード名の列参照を引用なしで保存した。CHECK は値関数を禁止しているため、
-    // 保存本文中の未引用の予約語は旧形式の列参照として復元する（書き込み不能化を防ぐ）。
-    lexer::requote_legacy_value_function_columns(&mut tokens);
+    let tokens = lexer::tokenize_stored_check(sql)?;
     let mut p = Parser::new(&tokens);
     let predicates = p.parse_where()?;
     p.expect_end_of_statement()?;
@@ -47398,12 +47394,11 @@ mod tests {
         let tokens = lexer::tokenize_marked("SELECT events.current_date FROM events").expect("lex");
         let normalized = super::super::qualified_column::normalize_single_table_qualifiers(&tokens)
             .expect("normalize");
+        // 修飾を外した後も名前のトークンで、値の語にならない。
         assert!(normalized
             .iter()
-            .any(|t| matches!(t, Token::QuotedNull(n) if n == "current_date")));
-        assert!(!normalized
-            .iter()
             .any(|t| matches!(t, Token::Ident(n) if n == "current_date")));
+        assert!(!normalized.iter().any(|t| matches!(t, Token::TimeValue(_))));
     }
 
     /// SQL-37・Issue #1586（PR #2382 指摘）: 引用付き値関数予約語名の表名・別名でも

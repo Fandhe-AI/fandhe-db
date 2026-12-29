@@ -1531,7 +1531,11 @@ fn push_token(b: &mut HashInputBuilder, t: &crate::sql::lexer::Token) -> Result<
                 Keyword::Limit => 7,
             });
         }
-        Token::Ident(s) => push_token_str(b, 2, s)?,
+        // 日時の語と同じ綴りの名前は引用付きの語と同じタグにし、値（タグ 2）と衝突させない（RECOVER-10）。
+        Token::Ident(s) if crate::sql::lexer::is_value_function_keyword(s) => {
+            push_token_str(b, 29, s)?
+        }
+        Token::Ident(s) | Token::TimeValue(s) => push_token_str(b, 2, s)?,
         Token::QuotedBoolWord(s) => push_token_str(b, 3, s)?,
         Token::QuotedCollationName(s) => push_token_str(b, 4, s)?,
         Token::QuotedDollarUser => b.push_u8(5),
