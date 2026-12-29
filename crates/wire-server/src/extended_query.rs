@@ -54,8 +54,8 @@
 //!   重複作成・Bind のパラメータ数不一致・format code の個数不正・値不正（0/1 以外）・パラメータ binary 値の
 //!   長さ不正（WIRE-14）・結果 format code の個数不正・値不正（[`result_encoder::BinaryFormatError`]）・
 //!   body の構造不正（NUL 終端欠落・余剰バイト・負の件数・非 UTF-8・種別バイト不正）・プレースホルダ数超過（WIRE-12）
-//!   （失敗した Tx の中の Describe(Portal)・Execute は、portal が無くても `25P02`。生きている portal の Describe は、
-//!   結果列を持てば `25P02`、持たなければ `NoData`）
+//!   （失敗した Tx の中の Describe(Portal)・Execute は、portal が無くても `25P02`。Describe は statement・portal の
+//!   どちらも、結果列を持てば `25P02`、持たなければ `NoData`。空文の Bind は `25P02`）
 //! - `0A000`（`FeatureNotSupported`。「未対応機能」区分を fail-closed なガードとして流用）: Bind の binary
 //!   パラメータで対象スロットが復号非対応（int4/int8/float4/float8/bool/bytea/uuid・numeric〔`NUMERIC` 列・`id`
 //!   スロット〕・time/timestamptz・text 系以外。WIRE-12）・結果 format code が非対応型の列を binary 指定
@@ -2194,7 +2194,7 @@ fn recheck_held_fetch_for_describe(
     txn: &mut engine::sql::transaction::SessionTransaction<'_>,
     parsed: &ParsedSql,
 ) -> Result<(), HandlerError> {
-    // 失敗済みの Tx は `describe_statement_rejected_while_failed` が先に拒否する（多層防御）。
+    // 失敗済みの Tx は呼び出し元が先に応答を決める（多層防御）。
     if txn.status() == engine::sql::transaction::TransactionStatus::Failed {
         return Ok(());
     }
@@ -2222,16 +2222,11 @@ fn recheck_held_fetch_for_describe(
     Ok(())
 }
 
-/// 失敗済みの Tx の Describe(Statement) を `25P02` で拒否する文か（`FETCH`）。登録簿は引かず、
-/// 指す個体に依らず拒否する（`docs/design/sql-cursor-with-hold.md`「決定（Describe(Statement)）」）。
+/// 失敗済みの Tx の Describe(Statement) を `25P02` で拒否する文か（結果列を持つ文。PostgreSQL 17 と同じ）。
+/// 構文形だけで決め、カタログ・カーソル登録簿は引かない
+/// （`docs/design/sql-cursor-with-hold.md`「決定（Describe(Statement)）」）。
 fn describe_statement_rejected_while_failed(statement: &PreparedStatement) -> bool {
-    match statement {
-        PreparedStatement::Parsed { parsed, .. } => matches!(
-            parsed.peel_session_route(),
-            ParsedSql::Cursor(engine::sql::cursor::CursorStatement::Fetch { .. })
-        ),
-        _ => false,
-    }
+    prepared_arc(statement).is_some_and(|prepared| prepared.returns_rows())
 }
 
 /// 失敗済みの Tx の Describe(Portal) を `25P02` で拒否する portal か。結果列を持つ portal が対象で、
@@ -2255,13 +2250,21 @@ fn handle_describe_body(
                 .statements
                 .get(&msg.name)
                 .ok_or(HandlerError::UnknownStatement)?;
-            // 失敗済みの Tx は照会も再検査もせず拒否する（`54000` の未通知を消費しない）。
-            if txn.status() == engine::sql::transaction::TransactionStatus::Failed
-                && describe_statement_rejected_while_failed(statement)
-            {
-                return Err(HandlerError::Sql(
-                    engine::sql::allowlist::SqlSurfaceError::InFailedSqlTransaction,
-                ));
+            // 失敗済みの Tx は照会も再検査もせず応答を決める（relation の有無・権限を応答に出さない。
+            // `54000` の未通知は消費しない）。
+            if txn.status() == engine::sql::transaction::TransactionStatus::Failed {
+                if describe_statement_rejected_while_failed(statement) {
+                    return Err(HandlerError::Sql(
+                        engine::sql::allowlist::SqlSurfaceError::InFailedSqlTransaction,
+                    ));
+                }
+                let param_oids = match statement {
+                    PreparedStatement::Parameterized { slots, .. } => {
+                        slots.iter().map(|s| s.oid).collect()
+                    }
+                    PreparedStatement::Empty | PreparedStatement::Parsed { .. } => Vec::new(),
+                };
+                return Ok(DescribeResult::Statement(None, param_oids));
             }
             // 持ち越した個体への `FETCH` は、列を導く前に行 5 → 6（ロール → D4 の再検査）を掛ける。
             if let PreparedStatement::Parsed { parsed, .. } = statement {
@@ -2464,13 +2467,12 @@ fn handle_bind_body(
     // フレーム本体の構造検証（`08P01`）だけを先に行う。
     let msg = parse_bind_body(body)?;
 
-    // 明示トランザクションが `Failed` の間は、`ROLLBACK` と空文字列以外の
-    // ステートメントの Bind を `25P02` で拒否する（`Failed` になる前に Parse 済みの
+    // 明示トランザクションが `Failed` の間は、`ROLLBACK`・`ROLLBACK TO` 以外の
+    // ステートメント（空文を含む）の Bind を `25P02` で拒否する（`Failed` になる前に Parse 済みの
     // ステートメントを含む。SQL-31・TASK-221）。format code の検証や未登録
     // ステートメントの判定より先に行う（機能・対象の検証が先行すると `Failed` 中でも `25P02` 以外が返る）。
     if txn.status() == engine::sql::transaction::TransactionStatus::Failed {
-        let is_exit_or_empty = match state.statements.get(&msg.statement_name) {
-            Some(PreparedStatement::Empty) => true,
+        let is_exit = match state.statements.get(&msg.statement_name) {
             Some(PreparedStatement::Parsed { parsed, .. }) => matches!(
                 &**parsed,
                 ParsedSql::Transaction(engine::sql::transaction::ValidatedTxnControl {
@@ -2481,7 +2483,7 @@ fn handle_bind_body(
             ),
             _ => false,
         };
-        if !is_exit_or_empty {
+        if !is_exit {
             return Err(HandlerError::Sql(txn.take_failed_error()));
         }
     }
