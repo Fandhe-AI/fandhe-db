@@ -10769,9 +10769,13 @@ impl EngineCore {
         // 組み込みの `generate_series` を FROM に置く内側だけ、FROM の関数呼び出しの検証器へ回す
         // （ルーチンの集合返却関数は従来どおり拒否。解決・実行段が同名ルーチンの有無を見る）。
         let series_inner = match crate::sql::function_scan::extract(&inner_tokens)? {
-            Some(parts) if crate::sql::function_scan::is_series_name(&parts.name) => Some(
-                crate::sql::allowlist::validate_function_scan_query(parts, self.nesting_limits)?,
-            ),
+            Some(parts) if crate::sql::function_scan::is_series_name(&parts.name) => {
+                Some(crate::sql::allowlist::validate_function_scan_query(
+                    parts,
+                    self.nesting_limits,
+                    false,
+                )?)
+            }
             _ => None,
         };
         let validate_inner = |tokens: &[crate::sql::lexer::Token]| match &series_inner {

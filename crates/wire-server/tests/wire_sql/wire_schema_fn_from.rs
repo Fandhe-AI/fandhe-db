@@ -13,6 +13,8 @@ use engine::storage::Storage;
 
 use common::*;
 
+const INT8_OID: i32 = 20;
+const INT4_OID: i32 = 23;
 const TEXT_OID: i32 = 25;
 const TEXT_ARRAY_OID: i32 = 1009;
 
@@ -89,6 +91,35 @@ fn extended_query_describes_and_follows_the_current_search_path() {
         describe_and_execute(&mut alice),
         (columns, row("s", "{s,public}"))
     );
+}
+
+/// 派生表の中の系列が `current_schemas` を使う形も、Describe と Execute が現在の `search_path` に従う。
+#[test]
+fn extended_query_over_a_derived_series_follows_the_current_search_path() {
+    let (mut alice, _g) = setup();
+    for sql in [
+        "CREATE TABLE ns (id BIGINT PRIMARY KEY, nspname TEXT);",
+        "INSERT INTO ns (id, nspname) VALUES (1, 'public') USING OPERATION_ID 'op-1';",
+        "CREATE SCHEMA s;",
+    ] {
+        simple(&mut alice, sql);
+    }
+    let query = "SELECT n.id, r.r FROM ns AS n JOIN (SELECT s.r, \
+                 (current_schemas(false))[s.r] AS nspname FROM generate_series(1, \
+                 array_upper(current_schemas(false), 1)) AS s(r)) AS r USING (nspname)";
+    send_length_prefixed_message(&mut alice, b'P', &parse_body("s", query, 0));
+    send_length_prefixed_message(&mut alice, b'S', &[]);
+    assert_eq!(read_message(&mut alice).0, b'1', "ParseComplete");
+    read_ready_for_query(&mut alice);
+
+    let columns = vec![("id".to_string(), INT8_OID), ("r".to_string(), INT4_OID)];
+    let row = |position: &str| vec![Some("1".to_string()), Some(position.to_string())];
+    assert_eq!(
+        describe_and_execute(&mut alice),
+        (columns.clone(), row("1"))
+    );
+    simple(&mut alice, "SET search_path = s, public;");
+    assert_eq!(describe_and_execute(&mut alice), (columns, row("2")));
 }
 
 /// 簡易クエリを流して、`ReadyForQuery` までのエラー以外の本体（`CopyData` と `DataRow`）を集める。

@@ -44,6 +44,9 @@ pub const MAX_SEARCH_PATH_ELEMENTS: usize = 64;
 /// 本実装は拒否する（意図的な差。ADR §10）。
 pub const MAX_SEARCH_PATH_ELEMENT_BYTES: usize = 63;
 
+/// `current_schemas(..)` が返す要素数の上限。path の要素に、暗黙の一時スキーマと `pg_catalog` を足す。
+pub(crate) const MAX_CURRENT_SCHEMAS_ITEMS: usize = MAX_SEARCH_PATH_ELEMENTS + 2;
+
 /// 不正な `search_path` 値の固定文言（`22023`。入力を反射しない）。
 pub(crate) const INVALID_SEARCH_PATH_DETAIL: &str = "invalid value for parameter \"search_path\"";
 
@@ -1353,6 +1356,20 @@ mod tests {
             .into_iter()
             .map(|r| r.name)
             .collect()
+    }
+
+    /// path の要素がすべて実在し一時表があるときも、要素数は上限を超えない。
+    #[test]
+    fn current_schemas_length_is_bounded() {
+        let values = SchemaFnValues {
+            explicit: (0..MAX_SEARCH_PATH_ELEMENTS)
+                .map(|i| format!("s{i}"))
+                .collect(),
+            temp_visible: true,
+            identity: None,
+            identity_miss: Rc::default(),
+        };
+        assert_eq!(values.schemas(true).len(), MAX_CURRENT_SCHEMAS_ITEMS);
     }
 
     #[test]
