@@ -5035,9 +5035,9 @@ pub(super) struct BindEnv<'a> {
     case_nesting: usize,
     /// 投影モード（Issue #1539・SQL-42）。`true` のとき、`+ - * /` の両オペランドが
     /// 整数／単精度と判定できれば [`BuiltinFn::TypedArith`] で束縛し、結果型を
-    /// PostgreSQL に揃える。`SELECT` 投影項目と `FROM` なし SELECT の入口
-    /// （[`bind_projection_expr`]・[`bind_const_expr`]）だけが立て、`WHERE`／
-    /// `ORDER BY`／`CHECK`／UDF 本体は従来の f64 意味論のまま（`false`）。
+    /// PostgreSQL に揃える。投影・`FROM` なし SELECT・走査と集計の式キーの束縛が立てる
+    /// （[`bind_projection_expr`]・[`bind_const_expr`]）。`WHERE`／`HAVING`／`CHECK`／
+    /// UDF 本体・式索引・集計の内側の `ORDER BY` は f64 意味論のまま（`false`）。
     typed_arith: bool,
     /// 読み取り文の入口が確定した時刻（SQL-37・Issue #1586。[`time_fn::current_clock`]）。
     /// `None` の文脈では時刻関数を `0A000` で拒否する。UDF 本体の展開（`inner_env`）は
@@ -6001,9 +6001,9 @@ pub(crate) fn bind_aggregate_projection_expr_top(
     Ok(r)
 }
 
-/// [`bind_projection_expr`] の jsonb 結果許容版（Issue #1596）。投影項目
-/// （`sql::parser::bind_projection`）だけが使い、HAVING／ORDER BY 等の他の呼び出し元は
-/// jsonb 結果を `0A000` で拒否する [`bind_projection_expr`] を使う。
+/// [`bind_projection_expr`] の jsonb 結果許容版。jsonb の値を扱える呼び出し元（投影項目・
+/// 走査と `GROUP BY` の式キー）が使い、それ以外は jsonb 結果を `0A000` で拒否する
+/// [`bind_projection_expr`] を使う。
 pub(crate) fn bind_projection_expr_json_ok(
     expr: &Expr,
     schema: &TableSchema,
@@ -6152,9 +6152,9 @@ pub(crate) fn require_wired_collation(
     }
 }
 
-/// ORDER BY の式キーを束縛する（Issue #1597・TABLE-25）。[`bind_expr`] との違いは jsonb
-/// 結果（パス演算子・jsonb 列）を許す点（並べ替えは jsonb のソートキーで行う）。それ以外の
-/// 位置の拒否規則は [`bind_expr`] と同じ。
+/// f64 意味論の式キーを束縛する（式索引と集計の内側の `ORDER BY` が使う。TABLE-25）。
+/// [`bind_expr`] との違いは jsonb 結果（パス演算子・jsonb 列）を許す点だけ。
+/// 走査の `ORDER BY` は投影と同じ [`bind_projection_expr_json_ok`] を使う。
 pub(crate) fn bind_order_expr(
     expr: &Expr,
     schema: &TableSchema,
