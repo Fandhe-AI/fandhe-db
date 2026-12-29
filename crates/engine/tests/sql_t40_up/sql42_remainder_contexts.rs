@@ -4,8 +4,7 @@
 //! 文脈ごとの先読み・束縛環境の差で `%` だけ通らなくならないこと、未対応の形が fail-closed で
 //! 拒否されること、値依存エラー（22012・23514）が自テナントの可視行にだけ出ること（他テナントの
 //! 行の有無を応答から推測できないこと）を `EngineCore::execute_sql_in_session` 経由で確かめる。
-//! 素の走査の `ORDER BY` が算術で始まるキーを `+ - * /` と同じく 42601 で拒否する既存制限は
-//! `%` にも同様に適用される（拒否は意図した制限であり `tracked:` の受け皿は未起票）。
+//! 素の走査の `ORDER BY` の「列名 + 算術演算子」のキーは `%` も `* /` と同じく受理する。
 
 use engine::catalog::{ColumnDef, ColumnType, TableSchema};
 use engine::core::EngineCore;
@@ -192,19 +191,25 @@ fn order_by_expression_keys_accept_remainder() {
     }
 }
 
-/// 素の走査の `ORDER BY` が算術で始まるキーを拒否する既存制限は `%` にも `* /` と同じコードで
-/// 適用する（`%` だけ受理範囲を広げない。fail-closed）。
-/// intentional: docs/design/order-by-having-expressions.md
-/// 根拠の節: 広域取得の ORDER BY 式キー
 #[test]
-fn plain_scan_order_by_arithmetic_key_is_rejected_alike() {
-    let (core, _p, _g) = setup("sql42-rem-order-reject");
-    for sql in [
-        "SELECT id FROM t ORDER BY n % 2 LIMIT 5",
-        "SELECT id FROM t ORDER BY n * 2 LIMIT 5",
-        "SELECT id FROM t ORDER BY n / 2 LIMIT 5",
+fn plain_scan_order_by_arithmetic_keys_are_accepted_alike() {
+    let (core, _p, _g) = setup("sql42-rem-order-arith");
+    // n = 1, 7, -7, 4, 6（id 1..=5）。
+    for (sql, expected) in [
+        (
+            "SELECT id FROM t ORDER BY n % 2, id LIMIT 5",
+            vec![3, 4, 5, 1, 2],
+        ),
+        (
+            "SELECT id FROM t ORDER BY n * 2 LIMIT 5",
+            vec![3, 1, 4, 5, 2],
+        ),
+        (
+            "SELECT id FROM t ORDER BY n / 2, id LIMIT 5",
+            vec![3, 1, 4, 2, 5],
+        ),
     ] {
-        assert_eq!(code(&core, "t1", sql), "42601", "{sql}");
+        assert_eq!(ids_in_order(&query(&core, "t1", sql)), expected, "{sql}");
     }
 }
 

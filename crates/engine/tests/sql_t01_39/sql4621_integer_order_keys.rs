@@ -175,3 +175,191 @@ fn grouped_order_by_expression_uses_integer_division() {
     );
     assert_eq!(column(&r, 0), vec![Some(2), Some(1)]);
 }
+
+/// `SELECT DISTINCT ON`／`ORDER BY` の「列名 + 算術演算子」のキー。
+#[test]
+fn column_arithmetic_keys_are_accepted_with_direction_and_window() {
+    let (core, _g) = setup("sql4621-arith");
+    let sql = "SELECT DISTINCT ON (a / 2) id, a FROM t ORDER BY a / 2";
+    assert_eq!(ids(&core, sql), expected_distinct(|a| a / 2), "{sql}");
+    for (expr, key) in [
+        ("a / 2", (|a| a / 2) as fn(i64) -> i64),
+        ("a % 2", |a| a % 2),
+        ("a * 2", |a| a * 2),
+        ("a + 2", |a| a + 2),
+        ("a - 2", |a| a - 2),
+        ("t.a / 2", |a| a / 2),
+    ] {
+        let sql = format!("SELECT id FROM t ORDER BY {expr}, id");
+        assert_eq!(ids(&core, &sql), expected_order(key), "{sql}");
+    }
+    // NULL は末尾（ASC の既定）で、同じ組の中は id 昇順。
+    let all = expected_order(|a| a / 2);
+    assert_eq!(
+        ids(
+            &core,
+            "SELECT id FROM t ORDER BY a / 2 ASC, id LIMIT 3 OFFSET 2"
+        ),
+        all[2..5].to_vec()
+    );
+    assert_eq!(
+        ids(&core, "SELECT id FROM t ORDER BY a / 2 DESC, id"),
+        vec![8, 1, 2, 3, 4, 5, 6, 7]
+    );
+    assert_eq!(
+        ids(&core, "SELECT id FROM t ORDER BY a / 2 DESC NULLS LAST, id"),
+        vec![1, 2, 3, 4, 5, 6, 7, 8]
+    );
+}
+
+/// 選択リストの `a / 2` の値の並びと、キーで決まる行順・組が一致する（経路ごと）。
+#[test]
+fn every_single_table_path_agrees_with_projection() {
+    let (core, _g) = setup("sql4621-paths");
+    ok(&core, "t1", "CREATE VIEW v AS SELECT id, a FROM t");
+    let expected: Vec<Option<i64>> = expected_distinct(|a| a / 2)
+        .into_iter()
+        .map(|id| A[usize::try_from(id).expect("small id") - 1].map(|a| a / 2))
+        .collect();
+    for sql in [
+        "SELECT DISTINCT ON (a / 2) a / 2 FROM t ORDER BY a / 2",
+        "SELECT DISTINCT ON (a / 2) a / 2 FROM v ORDER BY a / 2",
+        "SELECT a FROM (SELECT DISTINCT ON (a / 2) a FROM t) d",
+        "WITH c AS (SELECT DISTINCT ON (a / 2) a FROM t) SELECT a FROM c",
+        "WITH c AS (SELECT a FROM t) SELECT DISTINCT ON (a / 2) a / 2 FROM c ORDER BY a / 2",
+        "WITH c AS (SELECT a FROM t LIMIT 100) SELECT DISTINCT ON (a / 2) a FROM c ORDER BY a / 2",
+        "SELECT DISTINCT ON (a / 2) a / 2, count(*) FROM t GROUP BY a / 2, a ORDER BY a / 2",
+    ] {
+        let got = column(&query(&core, "t1", sql), 0);
+        // `a` を返す形は、値の側で組に直して比べる。
+        let got: Vec<Option<i64>> = if sql.contains("DISTINCT ON (a / 2) a / 2") {
+            got
+        } else {
+            got.into_iter().map(|a| a.map(|a| a / 2)).collect()
+        };
+        assert_eq!(got, expected, "{sql}");
+    }
+    // 再帰 CTE の主クエリと LATERAL の内側。
+    let sql = "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 5) \
+               SELECT DISTINCT ON (n / 2) n FROM r ORDER BY n / 2, n";
+    assert_eq!(
+        column(&query(&core, "t1", sql), 0),
+        vec![Some(1), Some(2), Some(4)],
+        "{sql}"
+    );
+    let sql = "SELECT d.id, x.id FROM t d, LATERAL (SELECT DISTINCT ON (a / 2) id FROM t \
+               WHERE t.id <= d.id ORDER BY a / 2, id) x WHERE d.id = 5 ORDER BY x.id";
+    assert_eq!(
+        column(&query(&core, "t1", sql), 1),
+        vec![Some(1), Some(3)],
+        "{sql}"
+    );
+    let r = query(&core, "t1", "SELECT DISTINCT ON (7 / 2) 7 / 2");
+    assert_eq!(column(&r, 0), vec![Some(3)]);
+}
+
+#[test]
+fn unsupported_key_shapes_stay_rejected() {
+    let (core, _g) = setup("sql4621-reject");
+    let code = |sql: &str| match run(&core, "t1", sql) {
+        Ok(o) => panic!("{sql:?} should be rejected, got {o:?}"),
+        Err(e) => e.wire_code().to_string(),
+    };
+    for (sql, expected) in [
+        ("SELECT id FROM t ORDER BY (a / 2)", "42601"),
+        ("SELECT id FROM t ORDER BY 2 * a", "42601"),
+        ("SELECT id FROM t ORDER BY 1 + 0", "42601"),
+        ("SELECT id FROM t ORDER BY a || 'x'", "42601"),
+        ("SELECT id FROM t ORDER BY a / 2 <=> '[0.1,0.1]'", "42601"),
+        (
+            "SELECT x.id FROM t x JOIN t y ON x.id = y.id ORDER BY x.a + 1",
+            "42601",
+        ),
+        (
+            "SELECT a FROM t UNION ALL SELECT a FROM t ORDER BY a / 2",
+            "0A000",
+        ),
+    ] {
+        assert_eq!(code(sql), expected, "{sql}");
+    }
+}
+
+/// 型の範囲外・ゼロ除算は fail-closed。疑似列 `id` を読まない整数列は ±2^53 まで正確。
+#[test]
+fn integer_key_errors_and_bounds_follow_the_projection() {
+    let (core, _g) = setup("sql4621-bounds");
+    let code = |sql: &str| match run(&core, "t1", sql) {
+        Ok(o) => panic!("{sql:?} should be rejected, got {o:?}"),
+        Err(e) => e.wire_code().to_string(),
+    };
+    for sql in [
+        "SELECT id FROM t ORDER BY a / 0",
+        "SELECT id FROM t ORDER BY a % 0",
+        "SELECT DISTINCT ON (a / 0) id FROM t",
+    ] {
+        assert_eq!(code(sql), "22012", "{sql}");
+    }
+    insert(
+        &core,
+        "t1",
+        30,
+        [Some(32767), Some(2147483647), Some(1 << 53)],
+    );
+    for sql in [
+        "SELECT id FROM t ORDER BY s + s",
+        "SELECT id FROM t ORDER BY a + 1",
+        "SELECT id FROM t ORDER BY a * 2",
+    ] {
+        assert_eq!(code(sql), "22003", "{sql}");
+    }
+    let sql = "SELECT id FROM t ORDER BY b - 1 DESC NULLS LAST LIMIT 1";
+    assert_eq!(ids(&core, sql), vec![30], "{sql}");
+    insert(
+        &core,
+        "t1",
+        31,
+        [None, Some(-2147483648), Some((1 << 53) + 1)],
+    );
+    for sql in [
+        "SELECT id FROM t WHERE id = 31 ORDER BY abs(a) / 2",
+        "SELECT id FROM t WHERE id = 31 ORDER BY b / 2",
+    ] {
+        assert_eq!(code(sql), "22003", "{sql}");
+    }
+}
+
+/// 式索引の有無で行順と `WHERE` の結果が変わらない。
+#[test]
+fn expression_index_does_not_change_key_order() {
+    let (core, _g) = setup("sql4621-index");
+    let order = "SELECT id FROM t ORDER BY a / 2, id";
+    let filter = "SELECT id FROM t WHERE a / 2 = 1 ORDER BY id";
+    let (before_order, before_filter) = (ids(&core, order), ids(&core, filter));
+    ok(&core, "t1", "CREATE INDEX ix ON t ((a / 2))");
+    assert_eq!(ids(&core, order), before_order);
+    assert_eq!(ids(&core, order), expected_order(|a| a / 2));
+    assert_eq!(ids(&core, filter), before_filter);
+}
+
+/// 他テナントの不可視行だけがゼロ除算・範囲外になっても、結果もエラーも変わらない。
+#[test]
+fn invisible_rows_of_other_tenants_do_not_affect_keys() {
+    let (core, _g) = setup("sql4621-tenant");
+    // `id = 4`（`a = 0`）は除くが、他テナントの行はこの条件を通り、可視性だけが除外する。
+    let sqls = [
+        "SELECT DISTINCT ON (a / 2) id FROM t",
+        "SELECT id FROM t WHERE id <> 4 ORDER BY abs(100 % a), id",
+        "SELECT id FROM t ORDER BY a * 100000000, id",
+        "SELECT id FROM t ORDER BY abs(a) / 2, id",
+    ];
+    let before: Vec<Vec<u64>> = sqls.iter().map(|s| ids(&core, s)).collect();
+    for (tenant, id, a) in [
+        ("t2", 40, Some(0)),
+        ("t2", 41, Some(2147483647)),
+        ("t3", 42, Some(-2147483648)),
+    ] {
+        insert(&core, tenant, id, [None, a, None]);
+    }
+    let after: Vec<Vec<u64>> = sqls.iter().map(|s| ids(&core, s)).collect();
+    assert_eq!(before, after);
+}

@@ -483,6 +483,8 @@ fn null_propagation_and_case_coalesce_branches() {
     assert_eq!(r[2], vec!["3", "iv:1 day", "NULL"]);
 }
 
+/// `INTERVAL` 型の式キーの並べ替えは `0A000`。
+/// tracked: #3534
 #[test]
 fn literal_errors_and_unsupported_forms_fail_closed() {
     let (_g, core) = open("ivar-errors");
@@ -552,7 +554,7 @@ fn literal_errors_and_unsupported_forms_fail_closed() {
     assert_eq!(code(&core, &mut s, "SELECT SUM(v * 2) FROM ev"), "0A000");
     assert_eq!(
         code(&core, &mut s, "SELECT id FROM ev ORDER BY v * 2 LIMIT 5"),
-        "42601"
+        "0A000"
     );
     // 列名 `interval` は引き続き使える。
     ok(
