@@ -5,6 +5,7 @@
 //! `SET ROLE`・改名・削除に追随する／定義の文脈と値を固定できない文は拒否して副作用を残さない。
 
 use engine::core::EngineCore;
+use engine::sql::exec::ColumnMeta;
 use engine::sql::mode::SessionState;
 use engine::sql::SqlOutcome;
 
@@ -213,7 +214,6 @@ fn bare_words_never_read_the_column_of_the_same_name() {
             "SELECT count(*) OVER (PARTITION BY user), id FROM c",
             "0A000",
         ),
-        ("SELECT a.id, user FROM c a JOIN d ON a.id = d.k", "0A000"),
         (
             "SELECT a.id FROM c a JOIN d ON a.id = d.k WHERE user = 'SENT_B'",
             "0A000",
@@ -238,6 +238,11 @@ fn bare_words_never_read_the_column_of_the_same_name() {
         assert_eq!(code(&core, &mut s, sql), want, "{sql}");
     }
     for (sql, want) in [
+        (
+            "SELECT a.id, user FROM c a JOIN d ON a.id = d.k WHERE d.k = a.id",
+            "rows [[SignedInteger(1), Text(\"login_u\")], [SignedInteger(2), Text(\"login_u\")]]"
+                .to_string(),
+        ),
         (
             "SELECT a.id FROM c a JOIN d ON a.id = d.k WHERE d.x = user",
             ids(&[1]),
@@ -508,6 +513,65 @@ fn join_dml_conditions_compare_with_the_session_value() {
             .and_then(|p| core.execute_parsed_in_session(&ctx("alice"), &mut s, &p));
         assert!(got.is_ok(), "{sql}: {}", verdict(&got));
         assert_eq!(run(&core, &mut s, read), want, "{sql}");
+    }
+}
+
+fn column_name(meta: &ColumnMeta) -> &str {
+    match meta {
+        ColumnMeta::Id => "id",
+        ColumnMeta::Scalar { name, .. }
+        | ColumnMeta::Computed { name, .. }
+        | ColumnMeta::AliasedId { name }
+        | ColumnMeta::Record { name, .. } => name,
+    }
+}
+
+/// JOIN の選択リストの語は値と列名になり、条件だけ・一覧だけに書いた値も同じ文で解決する。
+#[test]
+fn join_select_list_returns_the_session_value() {
+    let (core, _g, mut s) = world("sql4609-join-list");
+    let from = "FROM c JOIN d ON c.id = d.k";
+    for (sql, columns, want) in [
+        (
+            format!("SELECT USER, \"user\", current_catalog AS z {from} WHERE d.k = 1"),
+            vec!["user", "user", "z"],
+            rows(&[&["login_u", "SENT_B", "fandhe_db"]]),
+        ),
+        (
+            format!("SELECT current_schema(), current_role {from} WHERE d.x = user"),
+            vec!["current_schema", "current_role"],
+            rows(&[&["public", "login_u"]]),
+        ),
+        // 一覧に `current_schema()`、条件に語。逆も同じ。
+        (
+            format!("SELECT current_schema() {from} WHERE d.x = session_user"),
+            vec!["current_schema"],
+            rows(&[&["public"]]),
+        ),
+        (
+            "SELECT current_user FROM c JOIN d ON c.id = d.k AND d.x = current_schema()"
+                .to_string(),
+            vec!["current_user"],
+            "rows []".to_string(),
+        ),
+    ] {
+        let got = core.execute_sql_in_session(&ctx("alice"), &mut s, &sql);
+        assert_eq!(verdict(&got), want, "{sql}");
+        let Ok(SqlOutcome::Query(result)) = got else {
+            panic!("{sql}");
+        };
+        let names: Vec<&str> = result.columns.iter().map(column_name).collect();
+        assert_eq!(names, columns, "{sql}");
+    }
+    // 語を含む式・語を指すキーは受理しない。
+    // tracked: #4609
+    for tail in [
+        format!("SELECT user::text {from}"),
+        format!("SELECT c.id, user {from} ORDER BY user"),
+        format!("SELECT c.id, user AS z {from} ORDER BY z"),
+        format!("SELECT c.id, user {from} ORDER BY 2"),
+    ] {
+        assert_eq!(code(&core, &mut s, &tail), "0A000", "{tail}");
     }
 }
 
