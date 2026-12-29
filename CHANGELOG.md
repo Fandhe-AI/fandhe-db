@@ -10,7 +10,7 @@
 ### Changed
 
 - 失敗した明示トランザクションの Describe(Statement) と空文の Bind を PostgreSQL 17 に揃えた（Issue #4583・WIRE-11・SQL-31 ポインタ。[sql-cursor-with-hold.md](docs/design/sql-cursor-with-hold.md)「実装記録（#4583）」）。公開 API に `PreparedSql::returns_rows` を追加した。
-  BREAKING CHANGE: 失敗した Tx で受理していた、結果列を持つ文の Describe(Statement) と空文の Bind が `25P02` になる。
+  BREAKING CHANGE: 失敗した Tx で受理していた、結果列を持つ文の Describe(Statement) と空文の Bind が `25P02` になる。`$n` を持つ文と Parse 時にセッション TimeZone を読んだ文は、Parse の時点で Describe できなかった主体には、結果列を持たなくても `25P02` になる。
 - 評価後射影形の本文（`ORDER BY`・`LIMIT`・JOIN・集合返却関数など）を持つ派生表の外側の `array_agg(<列>)`・`array_agg(CAST(<列> AS text))` と `bool_and`・`bool_or`・`every` を受理した。JOIN を本文に持つ派生表の直下の `LATERAL` を付けない `unnest` と、その本文の `SELECT *` も受理した（Issue #4533・SQL-62・SQL-64 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P10 の実装（#4533）」）。公開 API の変更はない。
   BREAKING CHANGE: 従来の `42601`・`0A000` の一部が結果を返す。拒否のままの本文は SQLSTATE が変わることがある。
 - `current_schema()`・`current_schemas()` を派生表の中（組み込みの `generate_series` を本文に持つ形と、JOIN を本文に持つ形の `ON`・`WHERE`）で受理した（Issue #4530・TABLE-27 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P6 の実装（#4530）」）。公開 API の変更はない。

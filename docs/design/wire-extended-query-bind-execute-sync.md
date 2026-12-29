@@ -132,7 +132,7 @@ psycopg 3 の既定 Cursor・node pg・JDBC・psql の `\bind` 等、拡張プ�
   での `COMMIT` 後の挙動（`Done` portal の完了タグ再送）は変えない。名前付き
   prepared statement〔`PreparedStatementStore`〕は Sync を越えて残る。
 - 失敗した Tx の中では、破棄済みの portal を含め、見つからない portal の Describe(Portal) は `25P02`（#4571。PG17 との差は [sql-cursor-with-hold.md](sql-cursor-with-hold.md)「PG17 との差」）。
-- 失敗した Tx の Describe(Statement) は、結果列を持てば `25P02`、持たなければ `NoData`。空文の Bind は `25P02`（#4583。[sql-cursor-with-hold.md](sql-cursor-with-hold.md)「実装記録（#4583）」）。
+- 失敗した Tx の Describe(Statement) は、結果列を持てば `25P02`、持たなければ `NoData`（例外: Parse の時点で Describe できなかった主体には `25P02` のことがある）。空文の Bind は `25P02`（#4583。[sql-cursor-with-hold.md](sql-cursor-with-hold.md)「実装記録（#4583）」）。
 - 失敗した Tx の中の生きている portal の Describe(Portal) は、結果列を持てば `25P02`、持たなければ `NoData`（#4574。[sql-cursor-with-hold.md](sql-cursor-with-hold.md)「実装記録（#4574）」）。
 
 ## Execute と応答整形の共有（第 2 の実行器を作らない）

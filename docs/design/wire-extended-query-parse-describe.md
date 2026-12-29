@@ -117,7 +117,7 @@ prepared statement）に相当する分類は `ErrorClass` に無く、本実装
 使う（WIRE-11・ERR-2・ERR-6 ポインタ）。
 
 失敗した明示 Tx の Describe(Statement) は、結果列を持つ文を `25P02` にし、持たない文は照会せず `NoData` を返す
-（[sql-cursor-with-hold.md](sql-cursor-with-hold.md)「実装記録（#4583）」）。
+（例外: Parse の時点で Describe できなかった主体には `25P02` のことがある。[sql-cursor-with-hold.md](sql-cursor-with-hold.md)「実装記録（#4583）」）。
 
 ## 暫定契約（#934 で置換済み）
 

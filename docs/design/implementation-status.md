@@ -4858,7 +4858,7 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 
 ## Issue #4583: 失敗した Tx の Describe(Statement) と空文の Bind を PostgreSQL 17 に揃える
 
-- 失敗した明示 Tx の Describe(Statement) は、結果列を持つ文を `25P02`、持たない文を照会なしの `NoData` にする。空文の Bind は `25P02`（WIRE-11・SQL-31 ポインタ）。
+- 失敗した明示 Tx の Describe(Statement) は、結果列を持つ文を `25P02`、持たない文を照会なしの `NoData` にする（例外: Parse の時点で Describe できなかった主体には `25P02` のことがある）。空文の Bind は `25P02`（WIRE-11・SQL-31 ポインタ）。
 - 分類は `PreparedSql::returns_rows`。存在しない列の `42703` の段は揃えない（理由は [wire-extended-query-bind-execute-sync.md](wire-extended-query-bind-execute-sync.md)「PG17 との差（`42703` の段）」）。
 - テスト: `crates/engine/src/core/returns_rows_tests.rs`・`crates/wire-server/tests/wire_proto/wire11_failed_txn_describe_statement.rs`。PG17 照合: `scripts/pg17_compare/{failed_txn,undefined_column_stage}/`。
 - 記録先: `sql-cursor-with-hold.md`「実装記録（#4583）」。

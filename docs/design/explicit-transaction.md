@@ -1170,7 +1170,7 @@ production コード（`crates/wire-server/src/`）は無変更・テスト専�
 | 簡易クエリ: 応答のエンコード失敗（`RowDescription`・`DataRow`・`CommandComplete`） | 文の実行後でも `txn.fail()` | — |
 | 拡張: Parse | エラー応答は `respond_error_and_await_sync` を通り、`post_auth_loop` が `ignore_till_sync` を見て `fail()` | `ROLLBACK`・空文字列以外は、本体の構造検証（`08P01`）の後、パラメータ型 OID 指定の検査（`0A000`）・parse より前に `25P02` |
 | 拡張: Bind | 同上 | `ROLLBACK` 以外のステートメント（空文を含む。#4583）は、本体の構造検証の後、format code の検証・ステートメントの存在確認より前に `25P02`（未登録・`Failed` 前に Parse 済みのものを含む） |
-| 拡張: Describe | 同上 | 結果列を持たない statement・portal は受理（副作用なし。statement は照会もしない）。結果列を持つ portal の Describe(Portal)（#4574）、結果列を持つ文の Describe(Statement)（#4583。`FETCH` はオーナーの決定、2026-12-22）、見つからない portal の Describe(Portal)（#4571。Sync を越えて破棄された portal を含む）は `25P02`（[sql-cursor-with-hold.md](sql-cursor-with-hold.md) の D2 の優先順位） |
+| 拡張: Describe | 同上 | 結果列を持たない statement・portal は受理（副作用なし。statement は照会もしない。例外: Parse の時点で Describe できなかった主体には、結果列を持たない statement でも `25P02` のことがある。[sql-cursor-with-hold.md](sql-cursor-with-hold.md)「実装記録（#4583）」）。結果列を持つ portal の Describe(Portal)（#4574）、結果列を持つ文の Describe(Statement)（#4583。`FETCH` はオーナーの決定、2026-12-22）、見つからない portal の Describe(Portal)（#4571。Sync を越えて破棄された portal を含む）は `25P02`（[sql-cursor-with-hold.md](sql-cursor-with-hold.md) の D2 の優先順位） |
 | 拡張: Execute | 実行エラーは `execute_parsed_in_txn` が `fail()`。後処理のエラー応答は `ignore_till_sync` 経由で `fail()` | 未実行の `ROLLBACK`・空文字列以外の portal は、本体の構造検証の後、portal の存在確認・実行状態より前に `25P02`（期限切れの未報告分は `54000`）で拒否し、portal を終端状態 `Failed` にする（実行を開始済みの `Suspended`・`Done` も残り行の送出・タグの再送をしない） |
 | 拡張: Close・Sync・Flush | 対象外（エラー応答は `ignore_till_sync` 経由で `fail()`） | 受理（副作用なし） |
 | フレーミング・プロトコル違反 | 接続を切断し、`SessionTransaction` の drop で abort | 同左 |

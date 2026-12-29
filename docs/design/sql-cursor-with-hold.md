@@ -167,7 +167,7 @@ D4 と D7 は Tx 登録簿の個体を再検査しない側に揃える）。状
   | （共通） | 先行するメッセージがエラーになった場合、Sync までの後続は読み捨てる。portal の後始末は Sync などの別経路で行う（D6）。`08P01` はメッセージ層の検査で、この表の SQLSTATE ではない |
   | Parse・Bind | Parse は `ROLLBACK`・`ROLLBACK TO SAVEPOINT`（`FailedRecoverable` で受理）・空文字列、Bind は `ROLLBACK`・`ROLLBACK TO SAVEPOINT` を受理する（空文の Bind は `25P02`。#4583）。それ以外は、構造検証の後、解析・個体の照会より前に行 1・2 |
   | Describe(Portal) | 結果列を持つ portal は `25P02` で拒否し、持たない portal は `NoData` を返す（#4574。PG17 の実測と同じ）。再検査・照会をせず、個体を閉じず、列情報を返さない。期限切れの未通知の `54000` は消費せず `25P02` 固定にする（Describe の副作用なしの契約を保つ）。Sync を越えた名前付き portal は、この応答より前に破棄される。失敗済みの Tx では、見つからない portal の Describe も `25P02` にする（#4571） |
-  | Describe(Statement) | 結果列を持つ文は `25P02` で拒否し、持たない文は `ParameterDescription` と `NoData` を返す（#4583。PG17 の実測と同じ。下の「決定（Describe(Statement)）」）。登録簿を引かず、再検査・照会をせず、`54000` は消費しない |
+  | Describe(Statement) | 結果列を持つ文は `25P02` で拒否し、持たない文は `ParameterDescription` と `NoData` を返す（#4583。PG17 の実測と同じ。下の「決定（Describe(Statement)）」）。例外: Parse の時点で Describe できなかった主体には、結果列を持たない文でも `25P02` を返すことがある（「実装記録（#4583）」）。登録簿を引かず、再検査・照会をせず、`54000` は消費しない |
   | Execute | 未実行の `ROLLBACK`・`ROLLBACK TO SAVEPOINT`（`FailedRecoverable` で受理）の portal と空 portal 以外は行 1・2 で、portal を `Failed` にする。保持行を捨てる `Suspended` の portal だけは、束縛した個体も閉じる（後始末） |
   | Close・Sync・Flush | 受理する。破棄に伴う閉鎖は D6 に従う |
 
@@ -185,7 +185,7 @@ wire の `describe_statement_rejected_while_failed`（Statement の腕の早期�
 `Failed` の判定（多層防御）、試験（`wire27_with_hold_portal_binding.rs` の `failed_tx_describe_statement_*`・
 `wire27_with_hold_failed_describe_expiry.rs`）。
 Issue #4583 で、この早期ゲートの対象を `FETCH` から結果列を持つ文の全体へ広げた（engine の `PreparedSql::returns_rows` の静的な分類）。
-結果列を持たない文は、照会せずに `ParameterDescription` と `NoData` を返す（「実装記録（#4583）」）。
+結果列を持たない文は、照会せずに `ParameterDescription` と `NoData` を返す（Parse の時点で Describe できなかった主体への例外を含め、「実装記録（#4583）」）。
 
 #### 未送信の行を残した portal と COMMIT
 
@@ -990,7 +990,7 @@ Q2（保持時間・プロセス全体の常駐量の上限）の再判断の材
 | 失敗済みの Tx の Describe(Portal)（Sync を越えた名前付き portal。結果列なし。`INSERT`） | `NoData`（実測） | `25P02`（Sync を越えて破棄済み） | **差**（実測）。fail-closed |
 | Tx の外・正常な Tx で見つからない portal の Describe | `34000`（実測。Tx の外） | `08P01` | **差**（実測）。既存の写像（[wire-extended-query-bind-execute-sync.md](wire-extended-query-bind-execute-sync.md)） |
 | 失敗済みの Tx の Describe(Statement)（`FETCH`） | `25P02`（実測） | `25P02`（D2。指す個体に依らない） | PG17 と一致 |
-| 失敗済みの Tx の Describe(Statement)（結果列を持つ文・持たない文。#4583） | 持つ文は `25P02`、持たない文は `NoData`（実測） | 同じ | PG17 と一致 |
+| 失敗済みの Tx の Describe(Statement)（結果列を持つ文・持たない文。#4583） | 持つ文は `25P02`、持たない文は `NoData`（実測） | 同じ。例外: Parse の時点で Describe できなかった主体には、持たない文でも `25P02` のことがある（「実装記録（#4583）」） | PG17 と一致（例外の形は PG17 と未実測） |
 | savepoint より前に作った `FETCH` portal を、失敗 → `ROLLBACK TO` の後に再開（Sync を越えた名前付き portal） | 残りの行を返し、以後の `FETCH` も続く（`WITH HOLD`・`WITHOUT HOLD` とも） | **差**: 失敗の後の次のメッセージで portal を破棄して個体を閉じる。再開は `08P01`。Describe も `08P01`（PG17 は列情報を返す。実測） | 位置だけが進んだ個体で行を飛ばさない（Issue #4504） |
 | 上限を過ぎた Tx の最初の文 | — | `54000`（1 回だけ。D2 の行 1） | 本 DB 固有の既存契約 |
 | 後の Tx の `ROLLBACK` 後の位置・`CLOSE` | 巻き戻さない（実測） | 巻き戻さない | PG17 と一致 |
@@ -1353,8 +1353,9 @@ PR #3544 のレビューで加わった規則も、オーナーが同日に決�
 - Describe(Statement) は、文を引いた直後に状態を見て応答を決める。結果列を持つ文は固定文言の `25P02`、持たない文は
   公告 OID の `ParameterDescription` と `NoData`。照会・再解決・権限の再検査・列の導出へ進まない（`DROP`・`REVOKE` の後も
   応答が変わらない）。`take_failed_error` は呼ばない
-- 例外: `$n` を持つ文の公告 OID は表の列型に由来するため、Parse の時点で Describe が成功した主体（現在ロール）にだけ返す。
-  それ以外は `25P02`。Parse の時点で正常時と同じ Describe の判定を 1 回掛けて結果を文に残し、失敗した Tx では照会しない
+- 例外: 対象は `Parameterized` で保持する文（`$n` を持つ文と、Parse 時の畳み込みがセッション TimeZone を読んだ文）。
+  公告 OID は表の列型に由来するため、Parse の時点で Describe が成功した主体（現在ロール）にだけ受理して返す。
+  それ以外は `25P02`（`$n` が無く公告 OID が空の文も同じ判定）。Parse の時点で正常時と同じ Describe の判定を 1 回掛けて結果を文に残し、失敗した Tx では照会しない
   （SCHEMA の USAGE が無いロールへ型を返さない。SQL-40・RLS-12 ポインタ。このロールの形の PG17 との照合は未実測）。
   Parse の後の `GRANT`・`REVOKE` は、失敗した Tx の応答に反映しない
 - 「結果列を持つ文か」は engine の `PreparedSql::returns_rows`（構文形だけの網羅 `match`）で決める。Describe の

@@ -55,8 +55,9 @@
 //!   長さ不正（WIRE-14）・結果 format code の個数不正・値不正（[`result_encoder::BinaryFormatError`]）・
 //!   body の構造不正（NUL 終端欠落・余剰バイト・負の件数・非 UTF-8・種別バイト不正）・プレースホルダ数超過（WIRE-12）
 //!   （失敗した Tx の中の Describe(Portal)・Execute は、portal が無くても `25P02`。Describe は statement・portal の
-//!   どちらも、結果列を持てば `25P02`、持たなければ `NoData`。ただし `$n` を持つ文の Describe(Statement) は、
-//!   Parse の時点で Describe できなかった主体には `25P02`。空文の Bind は `25P02`）
+//!   どちらも、結果列を持てば `25P02`、持たなければ `NoData`。ただし `Parameterized` の文（`$n` を持つ文と、
+//!   Parse 時にセッション TimeZone を読んだ文）の Describe(Statement) は、Parse の時点で Describe できなかった
+//!   主体には `25P02`。空文の Bind は `25P02`）
 //! - `0A000`（`FeatureNotSupported`。「未対応機能」区分を fail-closed なガードとして流用）: Bind の binary
 //!   パラメータで対象スロットが復号非対応（int4/int8/float4/float8/bool/bytea/uuid・numeric〔`NUMERIC` 列・`id`
 //!   スロット〕・time/timestamptz・text 系以外。WIRE-12）・結果 format code が非対応型の列を binary 指定
@@ -423,7 +424,7 @@ pub(crate) enum PreparedStatement {
         parsed: Box<ParsedSql>,
         prepared: std::sync::Arc<PreparedSql>,
     },
-    /// `$n` を含む文（WIRE-12）。engine の [`PreparedSql`] テンプレートと、
+    /// `$n` を含む文（WIRE-12）と、Parse 時の畳み込みがセッション TimeZone を読んだ文。engine の [`PreparedSql`] テンプレートと、
     /// `$n` ごとの公告 OID・バイナリ可否（[`ParamSlot`]）を保持する。Bind が
     /// `engine.bind_prepared` で値を束縛して [`ParsedSql`] を得る。
     Parameterized {
