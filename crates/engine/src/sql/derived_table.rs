@@ -991,7 +991,8 @@ fn resolve_level(
                 reject_schema_names_in_join_body(&body_tokens, opens_schema_fn)?;
                 let mut scope: Vec<CteDef> = ctes.to_vec();
                 scope.extend(acc.iter().cloned());
-                // 呼び出しを受理しない位置の構文拒否は、2 関数を含む本文では固定の `0A000` のままにする。
+                // 本文（入れ子の中を含む）に 2 関数の名前があれば、呼び出しと無関係な構文誤りの `42601` も
+                // 固定の `0A000` にする（原因の位置は切り分けない）。
                 let body = crate::sql::allowlist::derived_join_body(
                     &body_tokens,
                     &scope,
