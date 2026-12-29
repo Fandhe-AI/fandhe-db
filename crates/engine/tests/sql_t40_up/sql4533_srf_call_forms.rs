@@ -964,7 +964,7 @@ fn collated_tables_reject_sorting_and_window_forms() {
 // ---- 拡張クエリの `Describe(Statement)` と `$n` ---------------------------
 
 /// `$n` の型推論・ダミー値の型検査を通る列型を 1 表に集める（全て同じ 1 行）。
-fn open_typed() -> (EngineCore, CleanupGuard) {
+pub(crate) fn open_typed() -> (EngineCore, CleanupGuard) {
     let (core, guard) = open();
     exec(&core, "alice", "CREATE TYPE mood AS ENUM ('happy', 'sad')");
     exec(
@@ -987,7 +987,7 @@ fn open_typed() -> (EngineCore, CleanupGuard) {
 }
 
 /// `(列, 一致する値)`。
-const TYPED_COLUMNS: &[(&str, &str)] = &[
+pub(crate) const TYPED_COLUMNS: &[(&str, &str)] = &[
     ("id", "1"),
     ("e", "happy"),
     ("u", "550e8400-e29b-41d4-a716-446655440000"),
@@ -1014,7 +1014,7 @@ const TYPED_COLUMNS: &[(&str, &str)] = &[
 ];
 
 /// `Parse`→`Describe(Statement)`。成功なら `(パラメータ型)`、失敗なら `(段階, SQLSTATE)`。
-fn describe_statement(
+pub(crate) fn describe_statement(
     core: &EngineCore,
     sql: &str,
 ) -> Result<String, (&'static str, &'static str)> {
@@ -1027,7 +1027,11 @@ fn describe_statement(
 }
 
 /// `Parse`→`Bind`→`Execute` の行数。
-fn execute_prepared(core: &EngineCore, sql: &str, values: &[&str]) -> Result<usize, String> {
+pub(crate) fn execute_prepared(
+    core: &EngineCore,
+    sql: &str,
+    values: &[&str],
+) -> Result<usize, String> {
     let prepared = core.parse_sql_prepared(sql).map_err(|e| e.to_string())?;
     let mut session = SessionState::default();
     let values: Vec<Option<Vec<u8>>> = values.iter().map(|v| Some(v.as_bytes().to_vec())).collect();
