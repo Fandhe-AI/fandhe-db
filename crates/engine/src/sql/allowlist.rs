@@ -25734,7 +25734,7 @@ pub(crate) fn validate_delete_using_tokens_with_limits(
 
 /// JOIN の SELECT リスト項目数の構文段上限（無制限確保の防止用）。集計形は別途
 /// [`MAX_AGGREGATE_ITEMS`] で頭打ちにし、非集計形は従来の受理範囲を維持する。
-const MAX_JOIN_SELECT_ITEMS: usize = 4096;
+pub(super) const MAX_JOIN_SELECT_ITEMS: usize = 4096;
 
 /// JOIN の SELECT リスト（Issue #925・#1190）。`*`・列参照の並び（非集計形）、
 /// または集計項目（`COUNT(*)`・`F(colref)`）を 1 つ以上含む並び（集計形）を
