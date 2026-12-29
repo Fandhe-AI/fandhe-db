@@ -1,9 +1,12 @@
 //! 失敗した明示トランザクションの中の Describe(Statement) と空文の Bind の契約
 //! （WIRE-11・SQL-31・Issue #4583）の結合テスト。応答は PostgreSQL 17 の実測と同じ
-//! （`scripts/pg17_compare/failed_txn/`）。
+//! （`scripts/pg17_compare/failed_txn/`）。あわせて、存在しない列の `42703` を返す段を固定する
+//! （PostgreSQL 17 は Parse で返す。揃えない決定は
+//! `docs/design/wire-extended-query-bind-execute-sync.md`「PG17 との差（`42703` の段）」）。
 
 use crate::common;
 use crate::temp_db;
+use crate::wire11_idle_sync_implicit_txn::bind_with_params;
 
 use std::net::TcpStream;
 use std::sync::Arc;
@@ -424,4 +427,133 @@ fn recoverable_failed_txn_describes_and_binds_like_failed_txn() {
     simple(&mut s, "ROLLBACK TO SAVEPOINT sp");
     assert_eq!(bind_execute(&mut s, "empty").kinds(), "2I");
     simple(&mut s, "ROLLBACK");
+}
+
+/// SCHEMA の USAGE が無い主体には、`$n` が無くても Parse 時にセッション TimeZone を読んだ文の
+/// Describe を `25P02` にする（`$n` を持つ文と同じ扱い）。ゾーンを明示した文は `NoData` のまま。
+#[test]
+fn describe_statement_in_failed_txn_treats_time_zone_dependent_statement_as_parameterized() {
+    const LOCAL: &str = "INSERT INTO s.t (id, at) VALUES (1, TIMESTAMPTZ '2020-01-01 00:00:00')";
+    const ZONED: &str = "INSERT INTO s.t (id, at) VALUES (1, TIMESTAMPTZ '2020-01-01 00:00:00+09')";
+    let (mut s, core, _g) = serve();
+    let mut owner = owner_session();
+    for sql in [
+        "CREATE SCHEMA s",
+        "CREATE TABLE s.t (id BIGINT PRIMARY KEY, at TIMESTAMPTZ)",
+        "GRANT INSERT ON s.t TO alice",
+    ] {
+        run(&core, &mut owner, sql);
+    }
+    parse(&mut s, "local", LOCAL);
+    parse(&mut s, "zoned", ZONED);
+    fail_txn(&mut s);
+    let r = describe(&mut s, "local");
+    assert_eq!(r.kinds(), "E");
+    assert_eq!(r.status, b'E');
+    let e = r.error().expect("error body");
+    assert!(e.contains("C25P02"), "{e}");
+    assert_eq!(describe(&mut s, "zoned").kinds(), "tn");
+    simple(&mut s, "ROLLBACK");
+
+    run(&core, &mut owner, "GRANT USAGE ON SCHEMA s TO alice");
+    parse(&mut s, "allowed", LOCAL);
+    fail_txn(&mut s);
+    let r = describe(&mut s, "allowed");
+    assert_eq!(r.kinds(), "tn", "{:?}", r.error());
+    assert_eq!(r.status, b'E');
+    assert_eq!(r.body_of(b't'), Some([0u8, 0].as_slice()));
+    simple(&mut s, "ROLLBACK");
+}
+
+/// `42703` が返る段。どの段でも Parse は成功する。
+#[derive(Clone, Copy)]
+enum UndefinedColumnStage {
+    /// Bind が失敗する。
+    Bind,
+    /// Bind は成功し（Describe(Portal) は `NoData`）、Execute が失敗する。
+    Execute,
+}
+
+#[test]
+fn undefined_column_is_reported_at_bind_or_execute() {
+    use UndefinedColumnStage::{Bind, Execute};
+    const CASES: &[(&str, &[&str], UndefinedColumnStage)] = &[
+        // SELECT の結果列・WHERE の列。
+        ("SELECT nope FROM secret_tbl", &[], Bind),
+        ("SELECT id FROM secret_tbl WHERE nope = 1", &[], Bind),
+        ("SELECT id FROM secret_tbl WHERE nope = $1", &["1"], Bind),
+        ("SELECT id FROM secret_tbl WHERE nope > $1", &["1"], Bind),
+        // RETURNING の列。
+        (
+            "INSERT INTO secret_tbl (id, secret_col) VALUES (8, 'x') RETURNING nope",
+            &[],
+            Bind,
+        ),
+        (
+            "UPDATE secret_tbl SET secret_col = 'y' WHERE id = 1 RETURNING nope",
+            &[],
+            Bind,
+        ),
+        (
+            "DELETE FROM secret_tbl WHERE id = 1 RETURNING nope",
+            &[],
+            Bind,
+        ),
+        // INSERT の列指定・UPDATE の SET 句。
+        ("INSERT INTO secret_tbl (nope) VALUES (1)", &[], Execute),
+        (
+            "INSERT INTO secret_tbl (id, nope) VALUES (7, 1)",
+            &[],
+            Execute,
+        ),
+        (
+            "INSERT INTO secret_tbl (id, nope) VALUES ($1, 1)",
+            &["7"],
+            Execute,
+        ),
+        ("UPDATE secret_tbl SET nope = 1", &[], Execute),
+        ("UPDATE secret_tbl SET nope = $1", &["1"], Execute),
+        // RETURNING の無い UPDATE・DELETE の WHERE の列。
+        (
+            "UPDATE secret_tbl SET secret_col = 'y' WHERE nope = 1",
+            &[],
+            Execute,
+        ),
+        (
+            "UPDATE secret_tbl SET secret_col = 'y' WHERE nope = $1",
+            &["1"],
+            Execute,
+        ),
+        ("DELETE FROM secret_tbl WHERE nope = 1", &[], Execute),
+        ("DELETE FROM secret_tbl WHERE nope = $1", &["1"], Execute),
+    ];
+    let (mut s, _core, _g) = serve();
+    for (i, (sql, values, stage)) in CASES.iter().enumerate() {
+        let (statement, portal) = (format!("c{i}"), format!("p{i}"));
+        parse(&mut s, &statement, sql);
+        send_length_prefixed_message(&mut s, b'B', &bind_with_params(&portal, &statement, values));
+        let mut target = vec![b'P'];
+        target.extend_from_slice(portal.as_bytes());
+        target.push(0);
+        send_length_prefixed_message(&mut s, b'D', &target);
+        send_length_prefixed_message(&mut s, b'E', &execute_body(&portal, 0));
+        let r = sync(&mut s);
+        let expected = match stage {
+            Bind => "E",
+            Execute => "2nE",
+        };
+        assert_eq!(r.kinds(), expected, "{sql}: {:?}", r.error());
+        assert_eq!(r.status, b'I', "{sql}");
+        let e = r.error().expect("error body");
+        assert!(e.contains("C42703"), "{sql}: {e}");
+    }
+
+    // どの形も行を書く前に失敗する（初期の 1 行のまま）。
+    send_simple_query(&mut s, "SELECT id, secret_col FROM secret_tbl");
+    let r = drain(&mut s);
+    assert_eq!(r.kinds(), "TDC", "{:?}", r.error());
+    assert_eq!(
+        r.body_of(b'D'),
+        Some(b"\0\x02\0\0\0\x011\0\0\0\x01a".as_slice())
+    );
 }
