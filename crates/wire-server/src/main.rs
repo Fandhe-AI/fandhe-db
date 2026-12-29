@@ -82,6 +82,9 @@
 //!   列数・配列列 1 個の要素数・ENUM 型 1 個のラベル数。定義が増える DDL（`CREATE TABLE`・`ADD COLUMN`・
 //!   `CREATE TYPE`）にだけ効き、永続化済みスキーマの読み出しには効かない（`schema_limits_opt`。
 //!   `docs/design/schema-limits-cli.md`）
+//! - `--max-catalog-objects-per-tenant`・`--max-public-catalog-objects`（`1`〜`10000`）: テナントの全 SCHEMA の合計・
+//!   共有の `public` が持てる ENUM 型・ビュー・索引・SEQUENCE・matview の数（種別ごと）。作成だけに効き、超過は
+//!   `54000`（`schema_limits_opt`。`docs/design/schema-limits-cli.md`）
 //! - `--max-scanned-rows`（`1`〜`1,000,000`）: 1 文あたりの総走査行数。原子経路の述語形 `UPDATE`／`DELETE`・
 //!   辞書スナップショット・ファイル形 `INSERT` の置換走査に効き、`--partitioned-dml-scan-budget` とは連動しない
 //!   （`scan_limits_opt`。`docs/design/scan-limits-cli.md`）
@@ -493,6 +496,8 @@ fn run_server(args: &[String]) -> ExitCode {
     let mut max_table_columns_raw: Option<String> = None;
     let mut max_array_elements_raw: Option<String> = None;
     let mut max_enum_labels_raw: Option<String> = None;
+    let mut max_catalog_objects_per_tenant_raw: Option<String> = None;
+    let mut max_public_catalog_objects_raw: Option<String> = None;
     let mut max_scanned_rows_raw: Option<String> = None;
     let mut max_group_by_columns_raw: Option<String> = None;
     let mut max_groups_raw: Option<String> = None;
@@ -922,6 +927,46 @@ fn run_server(args: &[String]) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
                 max_enum_labels_raw = Some(v.clone());
+                i += 2;
+            }
+            wire_server::schema_limits_opt::MAX_CATALOG_OBJECTS_PER_TENANT_FLAG => {
+                let Some(v) = args.get(i + 1) else {
+                    engine::log_stderr!(
+                        "wire-server: {} requires a non-negative integer argument",
+                        wire_server::schema_limits_opt::MAX_CATALOG_OBJECTS_PER_TENANT_FLAG
+                    );
+                    return ExitCode::FAILURE;
+                };
+                // Issue #4551: 他の起動時構成フラグと同じく 2 回目以降の指定を
+                // fail-closed に拒否する（last-wins にしない）。
+                if max_catalog_objects_per_tenant_raw.is_some() {
+                    engine::log_stderr!(
+                        "wire-server: {} specified more than once",
+                        wire_server::schema_limits_opt::MAX_CATALOG_OBJECTS_PER_TENANT_FLAG
+                    );
+                    return ExitCode::FAILURE;
+                }
+                max_catalog_objects_per_tenant_raw = Some(v.clone());
+                i += 2;
+            }
+            wire_server::schema_limits_opt::MAX_PUBLIC_CATALOG_OBJECTS_FLAG => {
+                let Some(v) = args.get(i + 1) else {
+                    engine::log_stderr!(
+                        "wire-server: {} requires a non-negative integer argument",
+                        wire_server::schema_limits_opt::MAX_PUBLIC_CATALOG_OBJECTS_FLAG
+                    );
+                    return ExitCode::FAILURE;
+                };
+                // Issue #4551: 他の起動時構成フラグと同じく 2 回目以降の指定を
+                // fail-closed に拒否する（last-wins にしない）。
+                if max_public_catalog_objects_raw.is_some() {
+                    engine::log_stderr!(
+                        "wire-server: {} specified more than once",
+                        wire_server::schema_limits_opt::MAX_PUBLIC_CATALOG_OBJECTS_FLAG
+                    );
+                    return ExitCode::FAILURE;
+                }
+                max_public_catalog_objects_raw = Some(v.clone());
                 i += 2;
             }
             wire_server::scan_limits_opt::MAX_SCANNED_ROWS_FLAG => {
@@ -2542,6 +2587,8 @@ fn run_server(args: &[String]) -> ExitCode {
             max_table_columns: max_table_columns_raw.as_deref(),
             max_array_elements: max_array_elements_raw.as_deref(),
             max_enum_labels: max_enum_labels_raw.as_deref(),
+            max_catalog_objects_per_tenant: max_catalog_objects_per_tenant_raw.as_deref(),
+            max_public_catalog_objects: max_public_catalog_objects_raw.as_deref(),
         },
     ) {
         Ok(limits) => limits,
