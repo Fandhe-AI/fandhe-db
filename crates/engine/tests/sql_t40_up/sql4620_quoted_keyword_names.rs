@@ -949,6 +949,7 @@ fn quoted_keywords_are_never_executed_as_constant_arguments() {
 
 /// 拡張クエリの Parse は、簡易クエリと同じ字句で `COPY` を検証する。引用付きの語を定数として読むと、簡易クエリが
 /// 拒否する文を Parse だけが受理する。
+// tracked: #4620
 #[test]
 fn copy_is_validated_with_the_same_tokens_in_both_protocols() {
     let path = unique_db_path("sql4620-copy");

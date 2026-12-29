@@ -333,6 +333,7 @@ fn equal_to_and_default_stops_everything() {
 }
 
 /// 型の解決エラー: boolean と integer は `42804`・解釈できない文字列は `22P02`・未対応の定数形は `0A000`。
+// intentional: 小数・NULL・型名付きの値の 0A000 は設計上の対象外（recursive-cte.md「PostgreSQL との差分」）。ほかは PG17 と同じ。
 #[test]
 fn mark_value_errors() {
     let (core, _g) = open_core_with(seed_cycle);
