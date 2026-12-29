@@ -8361,11 +8361,19 @@ fn bind_value_function(
     }
 }
 
-/// 裸の `current_user` 等を束縛時に確定した `text` の定数へ解決する。値は
-/// [`crate::sql::search_path::SchemaFnScope`] から読み、スコープが無い文脈は `0A000`（fail-closed）。
+/// 裸の `current_user` 等を束縛時に確定した `text` の定数へ解決する。
 fn bind_session_identity(
     kind: ValueFunctionKind,
 ) -> Result<(BoundExpr, ExprType), SqlSurfaceError> {
+    Ok((
+        BoundExpr::Text(session_identity_text(kind)?),
+        ExprType::Text,
+    ))
+}
+
+/// 裸の `current_user` 等の値。[`crate::sql::search_path::SchemaFnScope`] から読み、スコープが無い
+/// 文脈は `0A000`（fail-closed）。型の公告だけの文脈では空文字を返す。
+pub(crate) fn session_identity_text(kind: ValueFunctionKind) -> Result<String, SqlSurfaceError> {
     use crate::sql::search_path::{current_schema_fn_mode, SchemaFnMode};
     let unsupported = || SqlSurfaceError::FeatureNotSupported {
         detail: format!("{} is not supported in this context", kind.as_sql()),
@@ -8381,7 +8389,7 @@ fn bind_session_identity(
         SchemaFnMode::TypesOnly => String::new(),
         SchemaFnMode::Values(v) => v.identity().ok_or_else(unsupported)?.value(kind)?,
     };
-    Ok((BoundExpr::Text(text), ExprType::Text))
+    Ok(text)
 }
 
 /// `expr` が PostgreSQL の int4 になる式（int4 範囲の整数リテラル・INTEGER 列・

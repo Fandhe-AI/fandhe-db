@@ -4227,8 +4227,8 @@ pub(crate) enum JoinWherePredicate {
     /// 内側がこれ以外の葉になることはない（構文段が演算子反転・`negated` 反転で表す）。
     Not(Box<JoinWherePredicate>),
     /// `<colref> <op> current_schema()`／`(current_schemas(b))[n]`／`ANY|SOME (current_schemas(b))`
-    /// （`any` が真）。`SELECT` の JOIN の WHERE／ON、結合 DML の WHERE、`MERGE` の条件が生成する。
-    /// `rhs` は束縛時に定数になる式で、
+    /// （`any` が真）と、裸の `current_user` 等の 1 語。`SELECT` の JOIN の WHERE／ON、結合 DML の
+    /// WHERE、`MERGE` の条件が生成する。`rhs` は束縛時に定数になる式で、
     /// 添字 `n` は数値リテラルに限る（列を含む式は受理しない）。
     /// `ALL` は空配列で NULL でも真になり strict の前提を壊すため受理しない。
     SchemaFn {
@@ -6079,6 +6079,10 @@ pub enum InsertLiteral {
     /// 他の束縛経路（UPDATE・UPSERT の SET・ファイル形・内容照合ハッシュの材料化）へ到達した
     /// 場合は fail-closed で `0A000` に拒否する。
     Default,
+    /// `INSERT ... VALUES` の要素が裸の `current_user` 等の 1 語だった場合の構文形（SQL-39 の
+    /// ポインタ）。`Parser::expect_insert_value` だけが生成する。値は束縛段がセッションから解決し、
+    /// 内容照合ハッシュは構文形から計算する。ほかの束縛経路は `0A000` で拒否する。
+    SessionIdentity(crate::sql::udf_call::ValueFunctionKind),
 }
 
 /// [`InsertLiteral::SequenceCall`] の関数種別（許可リスト。TABLE-24・Issue #1690）。
@@ -12146,6 +12150,41 @@ impl<'a> Parser<'a> {
         Ok(leaf)
     }
 
+    /// 現在位置の `<列> [NOT] IN (...)`（サブクエリを除く）の要素か、`<列> [NOT] BETWEEN` の境界の
+    /// 先頭に裸の `current_user` 等があるか（消費しない）。下限が 1 トークンでない形の上限は見ない。
+    fn in_or_between_has_session_value(&self) -> bool {
+        let at = |n: usize| self.tokens.get(self.pos.saturating_add(n));
+        let word =
+            |n: usize, w: &str| matches!(at(n), Some(Token::Ident(x)) if x.eq_ignore_ascii_case(w));
+        let value = |n: usize| matches!(at(n), Some(Token::SessionValue(_)));
+        let kw = if word(1, "NOT") { 2 } else { 1 };
+        if word(kw, "BETWEEN") {
+            let low = kw.saturating_add(1);
+            return value(low)
+                || (matches!(
+                    at(low.saturating_add(1)),
+                    Some(Token::Keyword(Keyword::And))
+                ) && value(low.saturating_add(2)));
+        }
+        let open = kw.saturating_add(1);
+        if !word(kw, "IN")
+            || !matches!(at(open), Some(Token::Punct('(')))
+            || matches!(
+                at(open.saturating_add(1)),
+                Some(Token::Keyword(Keyword::Select))
+            )
+        {
+            return false;
+        }
+        let open = self.pos.saturating_add(open);
+        let Some(close) = self.find_matching_close_paren(open) else {
+            return false;
+        };
+        self.tokens
+            .get(open.saturating_add(1)..close)
+            .is_some_and(super::session_word::contains_value)
+    }
+
     /// [`Self::try_parse_structural_leaf`] の本体（先頭の列識別子の記録は呼び出し側が行う）。
     fn try_parse_structural_leaf_inner(
         &mut self,
@@ -12476,6 +12515,10 @@ impl<'a> Parser<'a> {
             return Err(SqlSurfaceError::unsupported(
                 "only IS NULL / IS NOT NULL are supported",
             ));
+        }
+        // 要素・境界に裸の `current_user` 等がある形は、値の式の経路へ渡す。
+        if self.in_or_between_has_session_value() {
+            return Ok(None);
         }
         // `<col> [NOT] IN ('<lit>'[, ...])`（SQL-24。TASK-208 ポインタ）。
         if matches!(self.tokens.get(self.pos + 1), Some(Token::Ident(w)) if w.eq_ignore_ascii_case("IN"))
@@ -16279,6 +16322,17 @@ impl<'a> Parser<'a> {
         {
             self.advance();
             return Ok(InsertLiteral::Default);
+        }
+        // 裸の語 1 個だけの要素。語を含む式は下の定数式の経路が拒否する。
+        if let Some(Token::SessionValue(word)) = self.peek() {
+            let kind = (*word).into();
+            if matches!(
+                self.tokens.get(self.pos.saturating_add(1)),
+                Some(Token::Punct(',' | ')'))
+            ) {
+                self.advance();
+                return Ok(InsertLiteral::SessionIdentity(kind));
+            }
         }
         if let Some(t) = self.try_parse_time_default()? {
             return Ok(InsertLiteral::CurrentTime(t));
@@ -26023,7 +26077,7 @@ struct LeafCap {
     dml_leaves: bool,
     /// `UPDATE ... FROM`／`DELETE ... USING` 専用の文法（否定・`<>`・`IS TRUE` 系）を受理するか。
     dml_ext: bool,
-    /// `current_schema` 系と列を比較する葉を受理するか（`UPDATE ... FROM`／`DELETE ... USING` の
+    /// `current_schema` 系・裸の `current_user` 等と列を比較する葉を受理するか（`UPDATE ... FROM`／`DELETE ... USING` の
     /// `FROM` 内の `JOIN ... ON` は受理しない）。
     schema_fn: bool,
     /// `<列> = <整数リテラル>`（`SELECT` の JOIN の WHERE 専用）を受理するか。
@@ -26311,7 +26365,35 @@ fn check_join_schema_fn_shape(rhs: &Expr, any: bool) -> Result<(), SqlSurfaceErr
     }
 }
 
-/// 片側が `current_schema` 系の葉を読む。先頭が該当しなければ何も消費せず `None`。
+/// 現在位置の裸の語 1 個を値の式として消費する（前提: 現在位置が [`Token::SessionValue`]）。
+fn parse_session_value_token(p: &mut Parser<'_>) -> Result<Expr, SqlSurfaceError> {
+    let Some(Token::SessionValue(word)) = p.peek() else {
+        return Err(session_value_not_here());
+    };
+    let kind = (*word).into();
+    p.advance();
+    p.consume_expr_node()?;
+    Ok(Expr::ValueFunction {
+        kind,
+        precision: None,
+    })
+}
+
+/// 葉の右辺の裸の語。語を含む式（`user || 'y'`・`user::text` 等）は `0A000`。
+fn parse_join_session_value(p: &mut Parser<'_>) -> Result<Expr, SqlSurfaceError> {
+    let value = parse_session_value_token(p)?;
+    let ends = matches!(
+        p.peek(),
+        None | Some(Token::Keyword(_) | Token::Ident(_) | Token::Punct(',' | ';' | ')'))
+    );
+    if ends {
+        Ok(value)
+    } else {
+        Err(session_value_not_here())
+    }
+}
+
+/// 片側が `current_schema` 系・裸の `current_user` 等の葉を読む。先頭が該当しなければ何も消費せず `None`。
 /// 値が左に書かれた形は、演算子を反転して列が左の葉にする。
 /// `allow_ne` が真なら `<>` も読み、`=` の葉と「呼び出し元が否定する」印（真）を返す。
 /// `<> ANY` は `= ANY` の否定ではないため受理しない。
@@ -26323,7 +26405,14 @@ fn parse_join_schema_fn_leaf(
     let word =
         |n: usize, w: &str| matches!(at(n), Some(Token::Ident(x)) if x.eq_ignore_ascii_case(w));
     let paren = |n: usize| matches!(at(n), Some(Token::Punct('(')));
-    if (word(0, "current_schema") && paren(1)) || starts_schema_fn_subscript(p, 0) {
+    let session_word = |n: usize| matches!(at(n), Some(Token::SessionValue(_)));
+    // 語が左の葉は、比較演算子が続くときだけ扱う。ほかの形は列参照の経路が `0A000` にする。
+    let word_first = session_word(0)
+        && (join_compare_op(at(1)).is_some()
+            || (allow_ne
+                && matches!(at(1), Some(Token::Punct('<')))
+                && matches!(at(2), Some(Token::Punct('>')))));
+    if word_first || (word(0, "current_schema") && paren(1)) || starts_schema_fn_subscript(p, 0) {
         return parse_join_schema_fn_reversed(p, allow_ne).map(Some);
     }
     let ne = allow_ne
@@ -26343,7 +26432,8 @@ fn parse_join_schema_fn_leaf(
         && word(rhs_at + 2, "current_schemas");
     let value = word(rhs_at, "current_schema") && paren(rhs_at + 1);
     let subscript = starts_schema_fn_subscript(p, rhs_at);
-    if !is_join_column_at(p, 0) || !(any || value || subscript) || (ne && any) {
+    let identity = session_word(rhs_at);
+    if !is_join_column_at(p, 0) || !(any || value || subscript || identity) || (ne && any) {
         return Ok(None);
     }
     let column = p.parse_join_colref()?;
@@ -26355,11 +26445,16 @@ fn parse_join_schema_fn_leaf(
         p.advance(); // ANY／SOME
         p.expect_punct('(')?;
     }
-    let rhs = p.parse_value_expr(1)?;
-    if any {
-        p.expect_punct(')')?;
-    }
-    check_join_schema_fn_shape(&rhs, any)?;
+    let rhs = if identity {
+        parse_join_session_value(p)?
+    } else {
+        let rhs = p.parse_value_expr(1)?;
+        if any {
+            p.expect_punct(')')?;
+        }
+        check_join_schema_fn_shape(&rhs, any)?;
+        rhs
+    };
     let leaf = JoinWherePredicate::SchemaFn {
         column,
         op,
@@ -26369,14 +26464,21 @@ fn parse_join_schema_fn_leaf(
     Ok(Some((leaf, ne)))
 }
 
-/// `current_schema() <op> <列>`・`(current_schemas(b))[n] <op> <列>`。
+/// `current_schema() <op> <列>`・`(current_schemas(b))[n] <op> <列>`・`<語> <op> <列>`。
 fn parse_join_schema_fn_reversed(
     p: &mut Parser<'_>,
     allow_ne: bool,
 ) -> Result<(JoinWherePredicate, bool), SqlSurfaceError> {
     let unsupported = || SqlSurfaceError::unsupported("unsupported JOIN WHERE predicate shape");
-    let value = p.parse_value_expr(1)?;
-    check_join_schema_fn_shape(&value, false)?;
+    let from_word = matches!(p.peek(), Some(Token::SessionValue(_)));
+    let value = if from_word {
+        // 直後は比較演算子（呼び出し元が確認済み）。
+        parse_session_value_token(p)?
+    } else {
+        let value = p.parse_value_expr(1)?;
+        check_join_schema_fn_shape(&value, false)?;
+        value
+    };
     let ne = allow_ne
         && matches!(p.peek(), Some(Token::Punct('<')))
         && matches!(
@@ -26397,7 +26499,12 @@ fn parse_join_schema_fn_reversed(
     };
     p.advance();
     if !is_join_column_at(p, 0) {
-        return Err(unsupported());
+        // 語どうし・語とリテラルの比較は、列を伴わないため受理しない。
+        return Err(if from_word {
+            session_value_not_here()
+        } else {
+            unsupported()
+        });
     }
     let column = p.parse_join_colref()?;
     let leaf = JoinWherePredicate::SchemaFn {
@@ -31292,7 +31399,7 @@ fn buffered_scan_statement(
     body: Box<Statement>,
     shape: ParsedScanShape,
 ) -> Result<Statement, SqlSurfaceError> {
-    buffered_scan_statement_with(view_name, body, shape, false)
+    buffered_scan_statement_with(view_name, body, shape, false, false)
 }
 
 /// [`buffered_scan_statement`] の本体。`allow_items` が真のときだけ、組み込み関数だけの式項目を外側に許す
@@ -31302,8 +31409,9 @@ fn buffered_scan_statement_with(
     body: Box<Statement>,
     shape: ParsedScanShape,
     allow_items: bool,
+    allow_schema_fns: bool,
 ) -> Result<Statement, SqlSurfaceError> {
-    let outer = buffered_scan_outer_with(shape, allow_items, false)?;
+    let outer = buffered_scan_outer_with(shape, allow_items, allow_schema_fns)?;
     Ok(Statement::BufferedView(ValidatedBufferedView {
         view_name,
         body,
@@ -31320,7 +31428,7 @@ fn buffered_scan_outer(shape: ParsedScanShape) -> Result<BufferedOuter, SqlSurfa
 }
 
 /// [`buffered_scan_outer`] の本体（`allow_items` は [`buffered_scan_statement_with`] を参照。
-/// `allow_schema_fns` は `join_schema_fn` だけが真にする）。
+/// `allow_schema_fns` は値を解決する形〔`join_schema_fn`・系列の派生表〕だけが真にする）。
 /// 式項目はウィンドウ項目・UDF 呼び出し・サブクエリと併用できない。
 fn buffered_scan_outer_with(
     mut shape: ParsedScanShape,
@@ -34158,6 +34266,7 @@ fn recursive_cte_statement(
 fn function_scan_statement(
     parts: super::function_scan::FunctionScanParts,
     limits: crate::nesting_limits::NestingLimits,
+    allow_schema_fns: bool,
 ) -> Result<Statement, SqlSurfaceError> {
     let super::function_scan::FunctionScanParts {
         name,
@@ -34198,7 +34307,9 @@ fn function_scan_statement(
     }));
     let view_name = main_table_name;
     let stmt = match main {
-        MainShape::Scan(shape) => buffered_scan_statement_with(view_name, body, shape, true)?,
+        MainShape::Scan(shape) => {
+            buffered_scan_statement_with(view_name, body, shape, true, allow_schema_fns)?
+        }
         MainShape::Aggregate(shape) => aggregate_statement_from_resolved(
             shape.table_name,
             super::view::Resolved::Buffered { view_name, body },
@@ -34224,8 +34335,9 @@ fn function_scan_statement(
 pub(crate) fn validate_function_scan_query(
     parts: super::function_scan::FunctionScanParts,
     limits: crate::nesting_limits::NestingLimits,
+    allow_schema_fns: bool,
 ) -> Result<Statement, SqlSurfaceError> {
-    function_scan_statement(parts, limits)
+    function_scan_statement(parts, limits, allow_schema_fns)
 }
 
 /// [`validate_sql_tokens`]／[`validate_sql_tokens_with_subquery_ctx`] が共有する
@@ -34305,7 +34417,7 @@ fn validate_sql_tokens_impl(
         }
         // Issue #2220: FROM が集合返却関数の呼び出し 1 件の `SELECT`（`sql::function_scan`）。
         if let Some(parts) = super::function_scan::extract(tokens)? {
-            return function_scan_statement(parts, limits);
+            return function_scan_statement(parts, limits, false);
         }
     }
     if looks_like_join(tokens) {

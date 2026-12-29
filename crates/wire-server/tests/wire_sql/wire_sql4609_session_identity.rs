@@ -113,6 +113,41 @@ fn extended_and_simple_queries_return_the_authenticated_user() {
     );
 }
 
+/// 準備済みの `INSERT` は Describe の仮の値ではなく実行時の認証ユーザー名を書き、JOIN の
+/// 選択リストの語は列名と型 OID を公告する。
+#[test]
+fn prepared_insert_and_join_return_the_authenticated_user() {
+    let (mut alice, _g) = setup();
+    for sql in [
+        "CREATE TABLE n (id BIGINT PRIMARY KEY, \"user\" TEXT);",
+        "CREATE TABLE m (k BIGINT PRIMARY KEY);",
+        "INSERT INTO m (k) VALUES (1) USING OPERATION_ID 'op-m';",
+    ] {
+        simple(&mut alice, sql);
+    }
+    let insert = "INSERT INTO n (id, \"user\") VALUES (1, user) USING OPERATION_ID 'op-p'";
+    send_length_prefixed_message(&mut alice, b'P', &parse_body("i", insert, 0));
+    send_length_prefixed_message(&mut alice, b'D', b"Si\0");
+    send_length_prefixed_message(&mut alice, b'B', &bind_body("", "i"));
+    send_length_prefixed_message(&mut alice, b'E', &execute_body("", 0));
+    send_length_prefixed_message(&mut alice, b'S', &[]);
+    loop {
+        match read_message(&mut alice) {
+            (b'Z', _) => break,
+            (b'E', body) => panic!("{:?}", String::from_utf8_lossy(&body)),
+            _ => {}
+        }
+    }
+    let query = "SELECT user, id FROM n JOIN m ON n.id = m.k WHERE \"user\" = current_user";
+    send_length_prefixed_message(&mut alice, b'P', &parse_body("s", query, 0));
+    send_length_prefixed_message(&mut alice, b'S', &[]);
+    assert_eq!(read_message(&mut alice).0, b'1', "ParseComplete");
+    read_ready_for_query(&mut alice);
+    let (columns, row) = describe_and_execute(&mut alice);
+    assert_eq!(columns.first(), Some(&("user".to_string(), TEXT_OID)));
+    assert_eq!(row.first(), Some(&Some("alice".to_string())));
+}
+
 /// 簡易クエリを流して、`ReadyForQuery` までのエラー以外の本体（`CopyData` と `DataRow`）を集める。
 fn collect(stream: &mut TcpStream, sql: &str) -> Vec<String> {
     send_simple_query(stream, sql);

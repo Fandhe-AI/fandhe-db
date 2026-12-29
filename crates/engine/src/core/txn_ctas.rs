@@ -4,6 +4,7 @@
 //! `core/txn_ddl.rs` の `execute_table_ddl_in_txn_inner` が委ねる。本体は autocommit と同じ `ctas_exec.rs` の
 //! `create_table_as_body` で、Tx の共有 write txn を受け取り begin も commit もしない（commit は Tx の COMMIT が
 //! 1 回だけ行う）。内側の問い合わせは write txn を読み取り源にするため、同じ Tx の先行 DML の結果を読む。
+//! 内側に `nextval`・`currval` を持つ形は、名前と権限を事前に確かめてから採番用の本体へ進む（採番した値は戻らない）。
 //! DDL を積んだ Tx（#3860）では、出力列の導出・ENUM の解決も write txn を読み、内側の検証は Tx の重ね見の区間で行う。
 //!
 //! 判定順（権限の無い主体へ表の有無を返さない）: READ ONLY（`25006`。入口の前段）→ 同じ Tx 内の `operation_id` の
@@ -11,7 +12,7 @@
 //! DDL 済みで閉じる形の `0A000`（writer を取る前・カタログを読む前）→ writer の取得（`55P03`・`40001`）→
 //! SCHEMA 配下なら write txn 上の作成先の再判定（生存 → USAGE → CREATE。#3861）→ 台帳の事前照合（`operation_id` 指定時。同じ文の再送は `23505`、別の文は `22023`。`42P07` より前）→ 名前の存在確認
 //! （write txn 上。既存なら `42P07`・no-op・台帳だけの記録）→ 内側の問い合わせの検証・台帳必須モードの `23502` →
-//! DDL 済みなら内側の形のゲート → DDL の印 → 本体。本体が失敗した Tx は `Failed` になる（前の savepoint への
+//! DDL 済みなら内側の形のゲート → 採番を持つ形の事前検査 → DDL の印 → 本体。本体が失敗した Tx は `Failed` になる（前の savepoint への
 //! `ROLLBACK TO` を除く）。
 //!
 //! 台帳（SQL-52・SQL-80）: 記録は本体が共有 write txn に積み、Tx の COMMIT だけが確定する（ROLLBACK・`ROLLBACK TO`・
@@ -131,9 +132,12 @@ impl EngineCore {
         }
         // 内側の問い合わせの実カタログ検証と台帳必須モードの `23502`（autocommit の包みと共有）。
         let query = self.validate_ctas_query_for_write(stmt)?;
+        let numbering = super::insert_select_exec::select_calls_sequence(session, &query);
         // `42P01`・`42703` をオラクルと同じく先に返すため、形のゲートは検証の後。DDL の印の前なので
         // `ROLLBACK TO` で戻せる状態のまま拒否できる。
-        if after_ddl {
+        if after_ddl && numbering {
+            super::txn_ddl::check_post_ddl_numbering_ctas(txn)?;
+        } else if after_ddl {
             super::txn_ddl::check_post_ddl_ctas_inner(
                 session,
                 &query,
@@ -142,6 +146,7 @@ impl EngineCore {
             )?;
         }
         // 内側の `now()` を同じ Tx の他の文と揃える（CTAS は入口の時刻の束縛対象外のため、ここで Tx 開始時刻を張る）。
+        // 採番の事前検査も束縛を行うため、検査より前に張る。
         let _clock_scope = if crate::sql::time_fn::current_clock().is_none() {
             let txn_start_micros = txn.txn_start_micros().ok_or_else(internal)?;
             Some(crate::sql::time_fn::ClockScope::enter(
@@ -153,11 +158,18 @@ impl EngineCore {
         } else {
             None
         };
+        // 名前と権限は `WITH NO DATA`・0 行でも確かめる。拒否は DDL の印と最初の採番より前に返す。
+        if numbering {
+            self.preflight_numbering_query(ctx, session, txn, &query)?;
+        }
         let snap = txn.mark_ddl_started();
         let write_txn = txn.write_txn().ok_or_else(internal)?;
         let _owner_guard = self.arm_created_relation_owner(ctx, session, stmt.table_name());
-        let (outcome, effect) =
-            self.create_table_as_body(write_txn, ctx, session, stmt, query, after_ddl)?;
+        let (outcome, effect) = if numbering && stmt.with_data() {
+            self.create_numbering_table_as_body(ctx, session, txn, stmt, query, after_ddl)?
+        } else {
+            self.create_table_as_body(write_txn, ctx, session, stmt, query, after_ddl)?
+        };
         match effect {
             CtasTxnEffect::Created => {
                 // 同じ Tx で空けた名前の作成は `CREATE TABLE` と同じ区分（省くと旧 ACL を読む fail-open）。

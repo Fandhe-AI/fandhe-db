@@ -20,3 +20,12 @@ Q DELETE FROM c WHERE "user" = user AND id = 1 RETURNING id, user::text
 Q CREATE TABLE ct AS SELECT id, user::text FROM c
 Q SELECT id, "user" FROM ct ORDER BY id
 Q SELECT x FROM d ORDER BY k
+# === VALUES の要素と結合 DML の条件
+Q INSERT INTO c (id, "user") VALUES (8, user), (9, current_role)
+Q SELECT id, "user" FROM c WHERE id >= 8 ORDER BY id
+Q INSERT INTO c (id, "user") VALUES (10, session_user) RETURNING "user"
+Q INSERT INTO c (id, "user") VALUES (user, 'a')
+Q UPDATE c SET "user" = 'joined' FROM d WHERE c.id = d.k AND d.x = user
+Q DELETE FROM c USING d WHERE c.id = d.k AND d.x <> current_user
+Q MERGE INTO c USING d ON c.id = d.k AND d.x = session_user WHEN MATCHED THEN DELETE
+Q SELECT id, "user" FROM c ORDER BY id

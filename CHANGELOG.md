@@ -11,12 +11,19 @@
 
 - 評価後射影形の本文（`ORDER BY`・`LIMIT`・JOIN・集合返却関数など）を持つ派生表の外側の `array_agg(<列>)`・`array_agg(CAST(<列> AS text))` と `bool_and`・`bool_or`・`every` を受理した。JOIN を本文に持つ派生表の直下の `LATERAL` を付けない `unnest` と、その本文の `SELECT *` も受理した（Issue #4533・SQL-62・SQL-64 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P10 の実装（#4533）」）。公開 API の変更はない。
   BREAKING CHANGE: 従来の `42601`・`0A000` の一部が結果を返す。拒否のままの本文は SQLSTATE が変わることがある。
+- `current_schema()`・`current_schemas()` を派生表の中（組み込みの `generate_series` を本文に持つ形と、JOIN を本文に持つ形の `ON`・`WHERE`）で受理した（Issue #4530・TABLE-27 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P6 の実装（#4530）」）。公開 API の変更はない。
+  BREAKING CHANGE: 従来の `0A000` が結果を返す。JOIN の入力の系列の派生表で受理しない形の 2 関数は、同じ `0A000` のまま文言が JOIN の入力の固定文言になる。
+- `CREATE TABLE ... AS` の内側の `nextval`・`currval` を受理した（Issue #4587・SQL-52・TABLE-24 ポインタ。範囲と PG17 との差は [sequence-namespace-and-ledger.md](docs/design/sequence-namespace-and-ledger.md)「CTAS の内側」）。公開 API の変更はない。
+  BREAKING CHANGE: これまで `0A000` だった形が値を消費して表を作る。これまで成功していた `WITH NO DATA` も、内側の SEQUENCE 名が不在なら `42P01`、SEQUENCE でなければ `42809` になる。
 - JOIN の選択リストの `<列参照> = <定数>` を受理した（Issue #4532・SQL-67・TABLE-35 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P9 の実装（#4532）」）。公開 API の変更はない。
   BREAKING CHANGE: 従来の `42601` が結果を返すか、`0A000`・`42883`・`22003`・`42P01` などになる。
 - 裸の `current_user`・`session_user`・`user`・`current_role`・`current_catalog` を、表を読む文と式の内側で値として読む（Issue #4609・SQL-39 ポインタ。範囲と PG17 との差は [role-privilege-model.md](docs/design/role-privilege-model.md)「Issue #4609 実装記録」）。
   BREAKING CHANGE: **引用しない列名 `user`（ほか 4 語）を条件に使う `UPDATE`・`DELETE` は、エラーにならずに対象の行が変わる。** `DELETE FROM t WHERE user = 'alice'` は列ではなく接続中のユーザー名と比べるため、`alice` のセッションでは全行を消し、ほかのセッションでは 1 行も消さない。更新する前に、列を指す箇所を `WHERE "user" = 'alice'` のように引用符付きへ直すこと。
-  BREAKING CHANGE: 同名の列を裸の語で参照していたほかの文も、セッションの値になるか拒否される（`SELECT user` は値、索引キー `(user)`・`ON CONFLICT (user)`・JOIN の列は `0A000`）。表名・別名・列リストなど名前の位置の裸の語は変わらない。値の位置に裸の語を持つ新しい定義（ビュー・`CHECK`・関数本体・`DO` など）は `0A000` で拒否し、保存済みの定義は従来どおり同名の列・引数・変数を読む。例外として、保存済みの関数でも `EXECUTE 'SELECT user FROM t'` のように動的 SQL の文字列に持つ裸の語は `0A000` になる（`"user"` と書く）。
+  BREAKING CHANGE: 同名の列を裸の語で参照していたほかの文も、セッションの値になるか拒否される（`SELECT user` は値、索引キー `(user)`・`ON CONFLICT (user)`・JOIN の `ORDER BY` は `0A000`）。表名・別名・列リストなど名前の位置の裸の語は変わらない。値の位置に裸の語を持つ新しい定義（ビュー・`CHECK`・関数本体・`DO` など）は `0A000` で拒否し、保存済みの定義は従来どおり同名の列・引数・変数を読む。例外として、保存済みの関数でも `EXECUTE 'SELECT user FROM t'` のように動的 SQL の文字列に持つ裸の語は `0A000` になる（`"user"` と書く）。
   BREAKING CHANGE: 更新前に裸の語を列として含む文を実行した `OPERATION_ID` の再送は、別の文として `22023` になる。以前の版で書き出した DDL に値の位置の裸の語が残る場合は、復元が `0A000` になる（引用符を付けて復元する）。公開 enum `Token` に `SessionValue`、`ValueFunctionKind` に `CurrentUser`・`SessionUser`・`User`・`CurrentRole`・`CurrentCatalog` を追加した（網羅 `match` の下流は腕の追加が必要）。
+- 裸の `current_user` などを、JOIN・`UPDATE ... FROM`・`DELETE ... USING`・`MERGE` の条件（列との比較）、JOIN の選択リスト、単一表の `IN`・`BETWEEN`、`INSERT ... VALUES` の要素でも値として読む（Issue #4609・SQL-39 ポインタ）。
+  **挙動の変更**: これまで拒否していた文が実行される。`DELETE ... USING`・`MERGE`・`INSERT` などの書き込みは行を変える。
+  BREAKING CHANGE: 公開 enum `InsertLiteral` と `VolatileColumn` に `SessionIdentity` を追加した（網羅 `match` の下流は腕の追加が必要）。
 - `SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY` を、明示の `BEGIN` を伴わない文にも効かせた（Issue #4627・SQL-38・ERR-6 ポインタ。PG17 との差は [explicit-transaction.md](docs/design/explicit-transaction.md)「既定 READ ONLY の自動コミット・暗黙のトランザクション」）。公開 API に `SessionTransaction::enter_autocommit_block`・`leave_autocommit_block` を足した。
   BREAKING CHANGE: 既定を READ ONLY にしたセッションでは、これまで成功していた明示の `BEGIN` を伴わない書き込みが `25006` になり、`SHOW transaction_read_only` は `on` を返す。書き込むには、先に `SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE` か `RESET ALL` で既定を戻す。
 - `AS` の無い `CASE` の既定の列名を、PostgreSQL 17 と同じく `ELSE` の式の名前（無ければ `case`）にした（Issue #4608・SQL-26 ポインタ。[case-coalesce-nullif.md](docs/design/case-coalesce-nullif.md)「既定の列名」）。`CASE` を包む `CAST` も同じ。公開 API の形の変更はない。

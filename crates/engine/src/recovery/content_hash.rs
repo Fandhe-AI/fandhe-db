@@ -1208,6 +1208,9 @@ pub(crate) enum HashColumnInput<'a> {
         func: crate::sql::allowlist::SequenceFunc,
         name: &'a str,
     },
+    /// `INSERT … VALUES` の要素に書かれた裸の `current_user` 等（種別バイト `1`）。解決した値ではなく
+    /// 構文形をハッシュするため、`SET ROLE` の後の再送も同一ハッシュになる。
+    ValuesSessionIdentity(crate::sql::udf_call::ValueFunctionKind),
 }
 
 /// [`for_typed_insert_batch_expr`]・[`for_typed_upsert_expr`]・`tenant.rs` が共有する
@@ -1309,6 +1312,17 @@ fn push_expr_row_body(
                 b.push_bytes(name.as_bytes())?;
                 b.push_u8(1);
                 push_dml_expr(b, &time_default_expr(*time), None).map_err(|_| {
+                    StorageError::Codec("content hash values expression too large".to_string())
+                })?;
+            }
+            HashColumnInput::ValuesSessionIdentity(kind) => {
+                b.push_bytes(name.as_bytes())?;
+                b.push_u8(1);
+                let expr = crate::sql::udf_call::Expr::ValueFunction {
+                    kind: *kind,
+                    precision: None,
+                };
+                push_dml_expr(b, &expr, None).map_err(|_| {
                     StorageError::Codec("content hash values expression too large".to_string())
                 })?;
             }
@@ -2195,6 +2209,10 @@ fn push_dml_assignments(
             // リテラルとしての到達は fail-closed で拒否する。
             InsertLiteral::Default => {
                 return Err(crate::sql::parser::reject_default_keyword_literal());
+            }
+            // 裸の語のリテラル表現は `INSERT ... VALUES` の要素に限る。
+            InsertLiteral::SessionIdentity(_) => {
+                return Err(crate::sql::allowlist::session_value_not_here());
             }
         }
     }

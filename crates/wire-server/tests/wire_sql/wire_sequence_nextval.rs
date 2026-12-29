@@ -517,3 +517,52 @@ fn insert_select_numbers_rows_on_simple_and_extended_queries() {
     assert_eq!(read_command_complete(&mut stream), "SELECT 1");
     read_ready_for_query(&mut stream);
 }
+
+/// CTAS の内側の採番（Issue #4587）: 簡易クエリのタグ、拡張クエリの Describe（`NoData`・消費なし）と Execute、
+/// 明示 Tx の `ROLLBACK` 後も値が戻らないこと。
+#[test]
+fn ctas_numbers_rows_on_simple_and_extended_queries() {
+    let (core, _guard) = setup();
+    ddl(&core, "CREATE TABLE src (a BIGINT)");
+    ddl(&core, "INSERT INTO src (a) VALUES (10), (20), (30)");
+    let users_path = write_user_store_file(&[("alice", "tenant-a", "pw-alice")]);
+    let addr = spawn_server_with_engine_ddl_users(&users_path, Arc::clone(&core), &["alice"]);
+    let mut stream = authenticate_to_ready_for_query(addr, "alice", "pw-alice");
+
+    send_simple_query(
+        &mut stream,
+        "CREATE TABLE c1 AS SELECT nextval('s') AS n, a FROM src",
+    );
+    assert_eq!(read_command_complete(&mut stream), "SELECT 3");
+    read_ready_for_query(&mut stream);
+
+    let sql = "CREATE TABLE c2 AS SELECT nextval('s') AS n, a FROM src";
+    send_length_prefixed_message(&mut stream, b'P', &parse_body("", sql, 0));
+    send_length_prefixed_message(&mut stream, b'B', &bind_body("", ""));
+    send_length_prefixed_message(&mut stream, b'D', b"P\0");
+    send_length_prefixed_message(&mut stream, b'E', &execute_body("", 0));
+    send_length_prefixed_message(&mut stream, b'S', b"");
+    assert_eq!(read_message(&mut stream).0, b'1', "ParseComplete");
+    assert_eq!(read_message(&mut stream).0, b'2', "BindComplete");
+    assert_eq!(read_message(&mut stream).0, b'n', "NoData");
+    assert_eq!(read_command_complete(&mut stream), "SELECT 3");
+    assert_eq!(read_message(&mut stream).0, b'Z', "ReadyForQuery");
+
+    send_simple_query(&mut stream, "BEGIN");
+    assert_eq!(read_command_complete(&mut stream), "BEGIN");
+    read_ready_for_query(&mut stream);
+    send_simple_query(
+        &mut stream,
+        "CREATE TABLE c3 AS SELECT nextval('s') AS n, a FROM src",
+    );
+    assert_eq!(read_command_complete(&mut stream), "SELECT 3");
+    read_ready_for_query(&mut stream);
+    send_simple_query(&mut stream, "ROLLBACK");
+    assert_eq!(read_command_complete(&mut stream), "ROLLBACK");
+    read_ready_for_query(&mut stream);
+    send_simple_query(&mut stream, "SELECT nextval('s')");
+    let _ = read_row_description(&mut stream);
+    assert_eq!(read_data_row(&mut stream), vec![Some("10".to_string())]);
+    assert_eq!(read_command_complete(&mut stream), "SELECT 1");
+    read_ready_for_query(&mut stream);
+}
