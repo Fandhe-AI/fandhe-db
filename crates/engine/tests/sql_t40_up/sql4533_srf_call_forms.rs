@@ -2513,6 +2513,17 @@ fn derived_star_over_unnest_qualifies_schema_tables_by_public_name() {
             SqlOutcome::Query(r) => r,
             other => panic!("expected Query outcome for {sql}, got {other:?}"),
         };
+        let columns: Vec<&str> = result
+            .columns
+            .iter()
+            .map(|c| match c {
+                ColumnMeta::Scalar { name, .. } | ColumnMeta::Computed { name, .. } => {
+                    name.as_str()
+                }
+                other => panic!("unexpected column for {sql}: {other:?}"),
+            })
+            .collect();
+        assert_eq!(columns, ["id", "arr", "v"], "{sql}");
         let cells: Vec<Vec<Cell>> = result.rows.into_iter().map(|r| r.cells).collect();
         let arr = int_array(&[Some(10), Some(20)]);
         assert_eq!(
