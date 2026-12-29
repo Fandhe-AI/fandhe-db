@@ -74,13 +74,25 @@ fn show(c: &Cell) -> String {
 }
 
 /// 結果を `列,列|列,列` の形にする。
-fn table(core: &EngineCore, sql: &str) -> String {
-    query(core, "t1", sql)
-        .rows
+fn rows_text(r: &QueryResult) -> String {
+    r.rows
         .iter()
         .map(|r| r.cells.iter().map(show).collect::<Vec<_>>().join(","))
         .collect::<Vec<_>>()
         .join("|")
+}
+
+fn table(core: &EngineCore, sql: &str) -> String {
+    rows_text(&query(core, "t1", sql))
+}
+
+/// 成功なら結果、失敗ならエラーコード（複数の文の差をまとめて示す試験で使う）。
+fn outcome_text(core: &EngineCore, sql: &str) -> String {
+    match run(core, "t1", sql) {
+        Ok(SqlOutcome::Query(r)) => rows_text(&r),
+        Ok(other) => format!("{other:?}"),
+        Err(e) => e.wire_code().to_string(),
+    }
 }
 
 fn ids_as(core: &EngineCore, tenant: &str, sql: &str) -> Vec<u64> {
@@ -466,6 +478,15 @@ fn expressions_over_numeric_aggregates_stay_accepted() {
         ),
         ("SELECT sum(b * 2) * avg(d) FROM t", "14"),
         ("SELECT sqrt(sum(b * 2) + 2) FROM t", "4"),
+        // 疑似列 `id` の集計と組み合わせた式。
+        (
+            "SELECT count(*) FROM t HAVING sum(id) - 1 > sum(b * 2)",
+            "8",
+        ),
+        (
+            "SELECT n FROM t GROUP BY n ORDER BY sum(id) + sum(b * 2)",
+            "0",
+        ),
         (
             "SELECT n FROM t GROUP BY n ORDER BY sum(b * 2) * avg(d)",
             "0",
@@ -671,4 +692,199 @@ fn replayed_operations_are_not_applied_twice() {
         assert_eq!(code(&core, "t1", &other), "22023", "{cond}");
     }
     assert_eq!(ids(&core, "n = 1"), vec![1, 2]);
+}
+
+/// UDF 呼び出しの結果の型は展開後の本体だけから決める。実引数の並びから決めると、本体の最上位が
+/// `abs`・`greatest`・`least` のとき、別の引数の型で除算して浮動小数の値を切り捨てる。
+#[test]
+fn udf_results_take_their_type_from_the_expanded_body() {
+    let (core, _g) = setup("sql4647-udf-kind");
+    // `CREATE FUNCTION` の定義はセッションに閉じるため、1 つのセッションで続けて実行する。
+    let mut s = SessionState::default();
+    s.allow_ddl();
+    let mut exec = |sql: &str| {
+        core.execute_sql_in_session(&ctx_for("t1"), &mut s, sql)
+            .map_err(|e| e.wire_code().to_string())
+    };
+    for sql in [
+        "CREATE TABLE w (id int PRIMARY KEY, a int, d double precision)",
+        "INSERT INTO w VALUES (1, 3, 4.0), (2, 5, 3.0), (3, 7, 1.5), (4, 9, NULL)",
+        "CREATE FUNCTION dist(x, y) AS abs(y - x)",
+        "CREATE FUNCTION hi(x, y) AS greatest(y * 0.5, x * 0.5)",
+        "CREATE FUNCTION lo(x, y) AS least(y * 0.5, x * 0.5)",
+        "CREATE FUNCTION mag(x) AS abs(x)",
+        "CREATE FUNCTION rdist(x int, y double precision) RETURNS double precision AS abs(y - x)",
+        "CREATE FUNCTION rmag(x int) RETURNS int AS abs(x)",
+        "CREATE FUNCTION outer_dist(x, y) AS dist(x, y)",
+    ] {
+        exec(sql).unwrap_or_else(|e| panic!("{sql:?} should succeed: {e}"));
+    }
+    let mut wrong = Vec::new();
+    for (sql, expected) in [
+        (
+            "SELECT dist(1, d) / 2 FROM w ORDER BY id",
+            "1.5|1|0.25|NULL",
+        ),
+        ("SELECT dist(1, d) FROM w ORDER BY id", "3|2|0.5|NULL"),
+        (
+            "SELECT hi(CAST(a AS int), 1) / 2 FROM w ORDER BY id",
+            "0.75|1.25|1.75|2.25",
+        ),
+        (
+            "SELECT lo(CAST(a AS int), 9) / 2 FROM w ORDER BY id",
+            "0.75|1.25|1.75|2.25",
+        ),
+        (
+            "SELECT rdist(1, d) / 2 FROM w ORDER BY id",
+            "1.5|1|0.25|NULL",
+        ),
+        // 呼び出しを包む式と、UDF から呼ぶ UDF。
+        (
+            "SELECT coalesce(dist(1, d), 0) / 2 FROM w ORDER BY id",
+            "1.5|1|0.25|0",
+        ),
+        (
+            "SELECT greatest(dist(1, d), 0) / 2 FROM w ORDER BY id",
+            "1.5|1|0.25|0",
+        ),
+        ("SELECT abs(dist(1, d)) / 2 FROM w WHERE id = 1", "1.5"),
+        ("SELECT outer_dist(1, d) / 2 FROM w WHERE id = 1", "1.5"),
+        // `%` の被演算子は整数と証明できるものだけ。
+        ("SELECT mag(a) % 2 FROM w ORDER BY id", "1|1|1|1"),
+        ("SELECT dist(1, d) % 2 FROM w ORDER BY id", "42883"),
+        (
+            "SELECT hi(CAST(a AS int), 1) % 2 FROM w ORDER BY id",
+            "42883",
+        ),
+        // 本体が整数の列そのものの絶対値なら整数のまま。
+        ("SELECT mag(a) / 2 FROM w ORDER BY id", "1|2|3|4"),
+        ("SELECT rmag(a) / 2 FROM w ORDER BY id", "1|2|3|4"),
+        ("SELECT id FROM w WHERE dist(1, d) / 2 = 1 ORDER BY id", "2"),
+        (
+            "SELECT id FROM w WHERE dist(1, d) / 2 = 1.5 ORDER BY id",
+            "1",
+        ),
+        (
+            "SELECT id FROM w WHERE hi(CAST(a AS int), 1) / 2 = 0.75 ORDER BY id",
+            "1",
+        ),
+        (
+            "SELECT id FROM w WHERE lo(CAST(a AS int), 9) / 2 > 1.5 ORDER BY id",
+            "3|4",
+        ),
+        (
+            "SELECT id FROM w WHERE rdist(1, d) / 2 = 1.5 ORDER BY id",
+            "1",
+        ),
+        ("SELECT id FROM w WHERE rmag(a) / 2 = 1 ORDER BY id", "1"),
+        ("SELECT sum(dist(1, d)) FROM w", "5.5"),
+        ("SELECT avg(dist(1, d) / 2) * 3 FROM w", "2.75"),
+        ("SELECT sum(hi(CAST(a AS int), 1)) FROM w", "12"),
+        (
+            "SELECT count(*) FROM w HAVING sum(dist(1, d)) / 2 > 2.7",
+            "4",
+        ),
+        (
+            "SELECT count(*) FROM w HAVING dist(1, sum(d)) / 2 > 3.7",
+            "4",
+        ),
+        ("SELECT count(*) FROM w HAVING lo(9, max(a)) / 2 > 2.2", "4"),
+    ] {
+        let got = match exec(sql) {
+            Ok(SqlOutcome::Query(r)) => rows_text(&r),
+            Ok(other) => format!("{other:?}"),
+            Err(code) => code,
+        };
+        if got != expected {
+            wrong.push(format!("{sql}: got {got}, want {expected}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    exec("DELETE FROM w WHERE dist(1, d) / 2 = 1").expect("delete");
+    assert_eq!(table(&core, "SELECT id FROM w ORDER BY id"), "1|3|4");
+    exec("UPDATE w SET a = 0 WHERE hi(CAST(a AS int), 1) / 2 = 0.75").expect("update");
+    assert_eq!(
+        table(&core, "SELECT id, a FROM w ORDER BY id"),
+        "1,0|3,7|4,9"
+    );
+}
+
+/// 2^53 と 2^53 + 1 になる 2 つのグループ。倍精度では同じ値になる。
+fn setup_wide_sums(label: &str) -> (EngineCore, CleanupGuard) {
+    let (core, g) = setup(label);
+    for sql in [
+        "CREATE TABLE k (id int PRIMARY KEY, g int, b bigint, d double precision)",
+        "INSERT INTO k VALUES (1, 1, 9007199254740991, 1.5), (2, 1, 2, 1.5), \
+         (3, 2, 9007199254740991, 2.5), (4, 2, 1, 2.5)",
+    ] {
+        ok(&core, "t1", sql);
+    }
+    (core, g)
+}
+
+/// numeric を返す集計の式は、並べ替えも比較も倍精度へ丸めずに行う。
+#[test]
+fn numeric_group_expressions_compare_without_rounding() {
+    let (core, _g) = setup_wide_sums("sql4647-wide-sums");
+    let mut wrong = Vec::new();
+    let mut check = |sql: &str, got: String, expected: &str| {
+        if got != expected {
+            wrong.push(format!("{sql}: got {got}, want {expected}"));
+        }
+    };
+    for key in ["2", "sum(b + 0) + 0", "sum(b + 0) * 1 - 5"] {
+        for (dir, expected) in [("", "2|1"), (" DESC", "1|2")] {
+            let sql =
+                format!("SELECT g, sum(b + 0) + 0 AS s FROM k GROUP BY g ORDER BY {key}{dir}");
+            let got = table(&core, &sql);
+            let groups: Vec<&str> = got.split('|').map(|r| &r[..1]).collect();
+            check(&sql, groups.join("|"), expected);
+        }
+    }
+    for (having, expected) in [
+        ("sum(b + 0) > 9007199254740992", "1"),
+        ("sum(b + 0) + 0 > 9007199254740992", "1"),
+        ("sum(b + 0) + 0 = 9007199254740993", "1"),
+        ("9007199254740993 = sum(b + 0) + 0", "1"),
+        ("sum(b + 0) = '9007199254740993'", "1"),
+        ("sum(b + 0) - 9007199254740992 > 0", "1"),
+        ("sum(b + 0) > max(b) + 1", "1"),
+        ("sum(b + 0) / 2 > 4503599627370496", "1"),
+        ("abs(sum(b + 0)) > 9007199254740992", "1"),
+        ("greatest(sum(b + 0), 0) > 9007199254740992", "1"),
+        ("nullif(sum(b + 0), 9007199254740992) > 0", "1"),
+        ("coalesce(sum(b + 0), 0) > 9007199254740992", "1"),
+        (
+            "CASE WHEN sum(b + 0) > 9007199254740992 THEN 1.5 ELSE max(d) END = 1.5",
+            "1",
+        ),
+        (
+            "least(sum(b + 0), 9007199254740993) > 9007199254740992",
+            "1",
+        ),
+        ("round(sum(b + 0), 0) > 9007199254740992", "1"),
+        // 倍精度と比べるときは PostgreSQL と同じく倍精度で比べる。
+        ("sum(b + 0) > max(d)", "1|2"),
+    ] {
+        let sql = format!("SELECT g FROM k GROUP BY g HAVING {having} ORDER BY g");
+        check(&sql, outcome_text(&core, &sql), expected);
+    }
+    for (item, expected) in [
+        (
+            "CASE WHEN sum(b + 0) > 9007199254740992 THEN 'y' ELSE 'n' END",
+            "y|n",
+        ),
+        (
+            "CASE WHEN sum(b + 0) > 9007199254740992 THEN max(d) ELSE 0 END",
+            "1.5|0",
+        ),
+        (
+            "nullif(sum(b + 0), 9007199254740992)",
+            "9007199254740993|NULL",
+        ),
+    ] {
+        let sql = format!("SELECT {item} FROM k GROUP BY g ORDER BY g");
+        check(&sql, outcome_text(&core, &sql), expected);
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
