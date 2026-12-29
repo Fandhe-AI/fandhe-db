@@ -21,6 +21,7 @@
 
 use crate::storage::change_log::CaptureWriteTxn as _;
 use redb::{ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
+use std::ops::ControlFlow;
 
 mod migrated_identity;
 
@@ -950,12 +951,11 @@ fn column_default_references_sequence(default: &ColumnDefault, name: &str) -> bo
     }
 }
 
-/// SEQUENCE `name` を DEFAULT に使う列が 1 つでもあるか（2BP01 判定）。表数は
-/// [`MAX_LIST_TABLES`] で打ち切られる（`list_tables_in_txn` の上限）。
-/// `interruptible` が真なら、所有者の走査・表の一覧・表ごとの
-/// スキーマ復号の各ループで間引き付きの確認点（`seq_dependents_*`）が文の期限・切断検出を確認し、中断なら
-/// commit 前の `CatalogError::Interrupted` を返す（Issue #3647。依存の数に比例するため。`DROP SEQUENCE`・
-/// `DROP COLUMN` の所有 SEQUENCE の削除が使う）。他の入口は偽で従来どおり中断しない。
+/// SEQUENCE `name` を DEFAULT に使う列が 1 つでもあるか（2BP01 判定）。全テナントの表を 1 件ずつ見るため、
+/// 表の総数では失敗しない。
+/// `interruptible` が真なら、所有者の走査と表の走査の確認点（`seq_dependents_*`。間引き付き）が文の期限・
+/// 切断検出を確認し、中断なら commit 前の `CatalogError::Interrupted` を返す（Issue #3647。`DROP SEQUENCE`・
+/// `DROP COLUMN` の所有 SEQUENCE の削除が使う）。他の入口は偽で中断しない。
 fn sequence_has_dependents_with(
     write_txn: &redb::WriteTransaction,
     name: &str,
@@ -979,25 +979,33 @@ fn sequence_has_dependents_with(
             }
         }
     }
-    let tables =
-        super::list_tables_with(write_txn, interruptible.then_some("seq_dependents_list"))?;
-    for table_name in tables {
-        if interruptible {
-            crate::interrupt::check_reason_at("seq_dependents_scan")
-                .map_err(CatalogError::Interrupted)?;
-        }
-        // 依存走査はカタログ情報だけを見る。複数アクション `ALTER TABLE` の中間状態（DROP COLUMN
-        // 直後で生存列 0 本）の表も読めるよう `require_live = false` で復号する（Issue #1694）。
-        let schema = get_table_schema_in_txn_impl(write_txn, &table_name, false)?;
-        if schema.columns.iter().any(|c| {
-            c.default_expr
-                .as_ref()
-                .is_some_and(|d| column_default_references_sequence(d, name))
-        }) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    // 表を列挙する読み取りは参照先を確定できない（読み取り集合ではワイルドカード。Issue #2404）。
+    crate::sql::read_set::record_wildcard();
+    let mut found = false;
+    super::visit_table_schemas(
+        write_txn,
+        interruptible.then_some("seq_dependents_list"),
+        &mut |_| {
+            if interruptible {
+                crate::interrupt::check_reason_at("seq_dependents_scan")
+                    .map_err(CatalogError::Interrupted)?;
+            }
+            Ok(true)
+        },
+        &mut |_, schema| {
+            found = schema.columns.iter().any(|c| {
+                c.default_expr
+                    .as_ref()
+                    .is_some_and(|d| column_default_references_sequence(d, name))
+            });
+            Ok(if found {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            })
+        },
+    )?;
+    Ok(found)
 }
 
 /// `(tenant_id, sequence_id)` の状態行から `sequence_id` が一致する行を全テナント分削除する。
@@ -2334,27 +2342,33 @@ pub(crate) fn plan_owned_sequence_moves_in_txn(
     if moves.is_empty() {
         return Ok(moves);
     }
-    for table_name in super::list_tables_with(write_txn, Some("catalog_scan_28"))? {
-        crate::interrupt::check_reason_at("sequence_move_scan_2")
-            .map_err(CatalogError::Interrupted)?;
-        if table_name == table_key {
-            continue;
-        }
-        let schema = get_table_schema_in_txn_impl(write_txn, &table_name, false)?;
-        for (old_name, _) in &moves {
-            crate::interrupt::check_reason_at("sequence_move_scan_3")
+    // 表を列挙する読み取りは参照先を確定できない（読み取り集合ではワイルドカード。Issue #2404）。
+    crate::sql::read_set::record_wildcard();
+    super::visit_table_schemas(
+        write_txn,
+        Some("catalog_scan_28"),
+        &mut |key| {
+            crate::interrupt::check_reason_at("sequence_move_scan_2")
                 .map_err(CatalogError::Interrupted)?;
-            if schema.columns.iter().any(|c| {
-                c.default_expr
-                    .as_ref()
-                    .is_some_and(|d| column_default_references_sequence(d, old_name))
-            }) {
-                return Err(CatalogError::DependentObjectsStillExist(
-                    super::namespace::relation_name_part(old_name).to_string(),
-                ));
+            Ok(key != table_key)
+        },
+        &mut |_, schema| {
+            for (old_name, _) in &moves {
+                crate::interrupt::check_reason_at("sequence_move_scan_3")
+                    .map_err(CatalogError::Interrupted)?;
+                if schema.columns.iter().any(|c| {
+                    c.default_expr
+                        .as_ref()
+                        .is_some_and(|d| column_default_references_sequence(d, old_name))
+                }) {
+                    return Err(CatalogError::DependentObjectsStillExist(
+                        super::namespace::relation_name_part(old_name).to_string(),
+                    ));
+                }
             }
-        }
-    }
+            Ok(ControlFlow::Continue(()))
+        },
+    )?;
     Ok(moves)
 }
 

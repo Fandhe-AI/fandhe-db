@@ -4871,3 +4871,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 走査の `ORDER BY` で「列名 + 算術演算子」始まりのキーを受理した。
 - テスト: `sql_t01_39/sql4621_integer_order_keys.rs`・`wire_sql/wire_sql25_distinct.rs`。PG17 照合: `scripts/pg17_compare/distinct_on/single_table_expr.scn`（差は実行時エラー前の列定義の有無だけ）。
 - 依存・`unsafe`・公開 API・CI の変更なし。残る差は `select-distinct-on.md` §11。
+
+## Issue #4550: 表の総数が上限を超えても制御文と DDL を失敗させない（TABLE-27 ポインタ）
+
+- カタログの走査を、結果を溜めない形にした。上限は呼び出し元に見える範囲か、結果の件数で数える。
+- 対象・対象外の棚卸しと方式は [schema-tenant-namespace.md](schema-tenant-namespace.md)「追記（Issue #4550）」。
+- テスト: `crates/engine/src/catalog/table_count_tests.rs`・`catalog/ddl_export/tests.rs`。

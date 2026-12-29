@@ -1345,7 +1345,7 @@ PR #3544 のレビューで加わった規則も、オーナーが同日に決�
 
 - 試験: `wire_proto/wire11_portal_txn_lifetime.rs`・`wire_proto/wire27_with_hold_portal_binding.rs`・`wire27_with_hold_failed_describe_expiry.rs`、単体は `extended_query.rs`
 - 対象外:
-  - Describe(Statement) の `FETCH` 以外は失敗済みの Tx でも受理する（PG17 は未実測）
+  - Describe(Statement) の `FETCH` 以外は失敗済みの Tx でも受理する（#4583 で、結果列を持つ文を `25P02` に変えた。下の「実装記録（#4583）」）
   - 拡張クエリの Parse は `;` だけの文を `42601` にする（PG17 は空の文として受理する。実測）
 
 ## 実装記録（#4583: 失敗済みの Tx の Describe(Statement) と空文の Bind）

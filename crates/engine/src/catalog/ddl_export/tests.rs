@@ -464,3 +464,55 @@ fn statement_debug_hides_the_sql_text() {
         "{shown}"
     );
 }
+
+/// 他テナントの表が上限を超えても、自テナントの定義と行の書き出しは変わらない（Issue #4550）。
+#[test]
+fn other_tenants_table_count_does_not_change_the_dump() {
+    let path = unique_db_path("ddl-export-table-count");
+    let _guard = CleanupGuard(path.clone());
+    let storage = Storage::open(&path).expect("open");
+    storage
+        .create_schema("tenant-z", "zzbig", false)
+        .expect("other schema");
+    let core =
+        crate::core::EngineCore::from_storage(storage, Box::new(crate::kernel::CpuScalarProvider));
+    let ctx = crate::policy::PolicyContext::with_visibilities(
+        "tenant-a",
+        [crate::storage::Visibility::Private],
+    )
+    .expect("ctx");
+    let mut session = crate::sql::mode::SessionState::default();
+    session.allow_ddl();
+    for sql in [
+        "CREATE TABLE docs (id BIGINT PRIMARY KEY, body TEXT)",
+        "INSERT INTO docs (id, body) VALUES (1, 'a') USING OPERATION_ID 'op-1'",
+    ] {
+        core.execute_sql_in_session(&ctx, &mut session, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    let storage = core.storage_for_test();
+    let dump = |s: &Storage| {
+        let scope = SchemaDdlScope::shared_and_tenant("tenant-a");
+        let ddl = dump_sql(s, &scope).expect("ddl");
+        let mut data = Vec::new();
+        s.export_table_data(&scope, TableDataFormat::Copy, |item| {
+            data.push((item.part, item.text.to_string()));
+            Ok::<(), Infallible>(())
+        })
+        .expect("data");
+        (ddl, data)
+    };
+    let before = dump(storage);
+    let value = crate::catalog::encode_schema(&crate::catalog::TableSchema::new(
+        "seed",
+        vec![crate::catalog::ColumnDef::new(
+            "body",
+            crate::catalog::ColumnType::Text,
+            false,
+        )],
+    ))
+    .expect("encode");
+    crate::catalog::table_count_tests::seed_other_tenant_tables(storage, &value);
+    assert!(!before.1.is_empty(), "the dump carries the row");
+    assert_eq!(dump(storage), before);
+}
