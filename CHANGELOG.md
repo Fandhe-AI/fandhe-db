@@ -15,7 +15,7 @@
   BREAKING CHANGE: 条件・集計の引数の中間の値が列の型の範囲を超えると `22003` になる。
   BREAKING CHANGE: 整数の算術を含む式索引・部分索引は、条件の絞り込みに使われず全走査になる（結果は正しい。`CHECK`・索引・関数の本体・ポリシーの式の計算はこれまでと同じ）。
   BREAKING CHANGE: 次の文は、更新前の `OPERATION_ID` の再送が `23505` でなく `22023` になる（どちらも二重には適用しない）。`22023` を見て新しい `OPERATION_ID` で送り直すと二重に適用されるので、更新をまたぐ再送は適用済みかを確かめること。(1) 述語形の `UPDATE`・`DELETE` と `ON CONFLICT DO UPDATE ... WHERE` のうち、条件の算術・関数の引数・条件式などの内側に `2.0`・`0.0` のような整数値の小数リテラルを含むもの（`a / 2.0 = 1`・`coalesce(d, 0.0) > 1`）。`a / 2` と `a / 2.0` を別の内容として区別するため。(2) `PARTITIONED` の `UPDATE`・`DELETE` のうち、条件に算術・`CASE`・`COALESCE`・`abs`・`GREATEST`・`LEAST` を含むもの。
-  BREAKING CHANGE: (2) の `PARTITIONED` のジョブは、更新前に中断したものを更新後に再開できない（`22023`）。カーソルの前後で計算の違う行を変更しないため。更新の前に完了させるか、`CANCEL PARTITIONED DML` で取り消すこと。更新後も取り消しはできる。
+  BREAKING CHANGE: (2) の `PARTITIONED` のジョブは、更新前に中断したものを更新後に再開できない（`22023`）。カーソルの前後で計算の違う行を変更しないため。更新の前に完了させるか、`CANCEL PARTITIONED DML` で取り消すこと。更新後も取り消しはできる。取り消しは適用済みの行を戻さないので、`SET n = n + 1` のような文を新しい `OPERATION_ID` で実行し直すと、適用済みの行へ二重に適用される。
   BREAKING CHANGE: 本体の最上位が `abs`・`GREATEST`・`LEAST` のユーザー定義関数の結果の型を、実引数の並びでなく展開後の本体から決める（投影も同じ）。`CREATE FUNCTION dist(x, y) AS abs(y - x)` の `dist(1, d)` は整数でなく `double precision` になり、除算で小数を切り捨てない。`RETURNS` の無い関数に整数リテラルを渡した結果（本体が `greatest(x, y)` の `f(a, 0)`）も `double precision` になる。結果を `%` の被演算子にする文は、整数と決められなければ `42883` になる。
 - 失敗した明示トランザクションの Describe(Statement) と空文の Bind を PostgreSQL 17 に揃えた（Issue #4583・WIRE-11・SQL-31 ポインタ。[sql-cursor-with-hold.md](docs/design/sql-cursor-with-hold.md)「実装記録（#4583）」）。公開 API に `PreparedSql::returns_rows` を追加した。
   BREAKING CHANGE: 失敗した Tx で受理していた、結果列を持つ文の Describe(Statement) と空文の Bind が `25P02` になる。`$n` を持つ文と Parse 時にセッション TimeZone を読んだ文は、Parse の時点で Describe できなかった主体には、結果列を持たなくても `25P02` になる。
