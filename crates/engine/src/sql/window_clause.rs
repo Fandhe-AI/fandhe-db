@@ -77,7 +77,7 @@ fn is_spec_word(t: Option<&Token>) -> bool {
         Some(Token::Ident(s)) => ["PARTITION", "ROWS", "RANGE", "GROUPS"]
             .iter()
             .any(|w| s.eq_ignore_ascii_case(w)),
-        _ => true,
+        other => name_at(other).is_none(),
     }
 }
 
