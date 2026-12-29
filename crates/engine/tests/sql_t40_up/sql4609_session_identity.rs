@@ -527,6 +527,7 @@ fn column_name(meta: &ColumnMeta) -> &str {
 }
 
 /// JOIN の選択リストの語は値と列名になり、条件だけ・一覧だけに書いた値も同じ文で解決する。
+// tracked: #4609
 #[test]
 fn join_select_list_returns_the_session_value() {
     let (core, _g, mut s) = world("sql4609-join-list");
@@ -783,6 +784,7 @@ fn insert_values_hash_the_word_not_the_resolved_name() {
 }
 
 /// JOIN の条件は、列 比較 語とその左右を逆にした形を受理する。列が NULL の行は一致しない。
+// tracked: #4609
 #[test]
 fn join_conditions_compare_with_the_session_value() {
     let (core, _g, mut s) = world("sql4609-join");
