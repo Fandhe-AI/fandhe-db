@@ -27,13 +27,13 @@
 
 ### 広域取得の ORDER BY 式キー
 
-- 受理形: キー先頭が `CASE WHEN`、または `<ident> '('`（順位付け関数 `HYBRID`／`HYBRID_RRF` を除く）。
-  `COALESCE`／`NULLIF`／`EXTRACT` も後者に含まれる。ベクトル順位付けとの混在
-  （`<=>`・`hybrid(...)`）・集計関数・位置指定・算術／括弧始まりのキーは従来どおり `42601`。
+- 受理形: キー先頭が `CASE WHEN`、`<ident> '('`（順位付け関数 `HYBRID`／`HYBRID_RRF` を除く）、
+  または列名に `+ - * / %` が続く形。`COALESCE`／`NULLIF`／`EXTRACT` は `<ident> '('` に含まれる。
+  ベクトル順位付けとの混在（`<=>`・`hybrid(...)`）・集計関数・括弧始まり・数値始まりのキーは `42601`。
 - 公開型 `ScalarOrderKey`・`ValidatedScan::order_by()` は変えない。式キーを含む文に限り crate 内の
   `ValidatedScan::order_keys`（`ScanOrderKey`）が全キーを出現順に保持し、そのとき `order_by()` は
   空になる（`has_expression_order_by()` で判別）。列キーのみの文は従来の表現のまま。
-- 束縛は `udf_call::bind_expr`（WHERE・投影と同じノード予算を共有）。静的型から比較規約を決める
+- 束縛は投影と同じ型付き算術の `udf_call::bind_projection_expr_json_ok`（ノード予算は WHERE・投影と共有）。整数の除算は整数になる。静的型から比較規約を決める
   （数値→`Float`・TEXT→`Bytes`・BOOLEAN→`Bool`・DATE／TIMESTAMP→`SignedInt`。VECTOR は `22000`）。
   未知関数・型不整合・未知列は既存の束縛エラー経路をそのまま使う。
 - 実行は経路 (B)（上位 N 件 2 パス）。式は RLS・TABLE-12 整合検査・WHERE を通過した可視行に対してだけ
@@ -75,7 +75,7 @@
 ## 対象外（Issue 起票なし・後続の管轄を除く）
 
 - `ORDER BY` 内・`HAVING` 内の集計関数呼び出しは Issue #1815・#1814 で対応した（下の各「追記」）。
-- 式位置での単項マイナス、`ORDER BY (expr)`・算術で始まるキー。位置指定 `ORDER BY 1` は
+- 式位置での単項マイナス、`ORDER BY (expr)`・数値で始まるキー。位置指定 `ORDER BY 1` は
   Issue #1792、`NULLS FIRST/LAST` は Issue #1791 で対応した（下の各「追記」）。
 - `SELECT DISTINCT ... ORDER BY <式>`・GROUP BY キー自体の式化（キーの束縛と評価は Issue #1817、SELECT／HAVING／ORDER BY の式との照合は #1818。下の「Issue #1817 追記」）。`GROUP BY` なしの `HAVING` は Issue #1819 で対応した（下の「追記」）。
 - NoSQL（HTTP）表層、JOIN・集合演算・ウィンドウと式 `ORDER BY` の併用。
@@ -184,8 +184,9 @@
 - `GROUP BY` なしの `HAVING` から SELECT リストの別名を参照する形（`SELECT count(*) AS n FROM t HAVING n > 1`）は、
   `GROUP BY` ありと同じ解決器を共有して受理する（PostgreSQL は `42703`）。`SELECT * ... HAVING` は `42601`
   （PostgreSQL は `42803`）。
-- 式形の `HAVING`／`ORDER BY` は `f64` 意味論。`2^53` を超える整数（`id`・`COUNT`・`SUM` 等の結果を含む）は
-  `WHERE`・投影の式と同じく丸めずに `22000` で拒否する。従来形の `HAVING` は厳密比較のまま。
+- 式形の `HAVING` は `f64` 意味論。`ORDER BY` の式は投影と同じ型付き算術（整数の除算は整数）。
+  どちらも `2^53` を超える整数（`id`・`COUNT`・`SUM` 等の結果を含む）は丸めずに `22003` で拒否する。
+  従来形の `HAVING` は厳密比較のまま。
 
 ## テスト
 

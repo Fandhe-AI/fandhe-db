@@ -9,6 +9,8 @@
 
 ### Changed
 
+- 単一表の `DISTINCT ON`・`ORDER BY` と集計文の `ORDER BY` の整数の式キーを、整数除算で計算する（Issue #4621・SQL-25・SQL-42 ポインタ。PG17 との差は [select-distinct-on.md](docs/design/select-distinct-on.md) §11）。走査の `ORDER BY` で列名に `+ - * / %` が続くキーを受理した。公開 API の変更はない。
+  BREAKING CHANGE: 整数の式キーで返る行数・代表・順序が変わる。これまで成功した文が、中間の値のあふれで `22003` になることがある。`ORDER BY <列> <算術演算子> ...` は `42601` でなく結果を返す（集合演算の全体と `INTERVAL` のキーは `0A000`）。集計文の `ORDER BY` で numeric の集計を読む式は SQLSTATE が変わる（`sum(b) + 1` は `22000` から `0A000`）。
 - `CREATE TABLE ... AS` の内側の `nextval`・`currval` を受理した（Issue #4587・SQL-52・TABLE-24 ポインタ。範囲と PG17 との差は [sequence-namespace-and-ledger.md](docs/design/sequence-namespace-and-ledger.md)「CTAS の内側」）。公開 API の変更はない。
   BREAKING CHANGE: これまで `0A000` だった形が値を消費して表を作る。これまで成功していた `WITH NO DATA` も、内側の SEQUENCE 名が不在なら `42P01`、SEQUENCE でなければ `42809` になる。
 - JOIN の選択リストの `<列参照> = <定数>` を受理した（Issue #4532・SQL-67・TABLE-35 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P9 の実装（#4532）」）。公開 API の変更はない。
