@@ -27851,6 +27851,36 @@ mod tests {
         assert_eq!(def.column_aliases, vec!["x".to_string()]);
     }
 
+    /// ENUM 型の全体上限の超過は、件数を含まない `ViewLimitExceeded`（`54000`）。
+    #[test]
+    fn create_enum_type_hard_limit_is_limit_exceeded_without_count() {
+        let path = unique_db_path("enum-type-hard-limit");
+        let _guard = CleanupGuard(path.clone());
+        let storage = Storage::open(&path).expect("open");
+        let labels = vec!["a".to_string()];
+        let encoded = encode_enum_type_def("seed", &labels).expect("encode");
+        let write_txn = storage.db().begin_write().expect("begin write");
+        {
+            let mut table = write_txn.open_table(ENUM_TYPES_TABLE).expect("open");
+            for i in 0..MAX_ENUM_TYPES - 1 {
+                table
+                    .insert(format!("t{i}").as_str(), encoded.as_slice())
+                    .expect("insert");
+            }
+        }
+        write_txn.commit().expect("commit");
+
+        storage
+            .create_enum_type("last", labels.clone())
+            .expect("the last slot is available");
+        match storage.create_enum_type("over", labels) {
+            Err(CatalogError::ViewLimitExceeded(detail)) => {
+                assert_eq!(detail, "too many enum types")
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
     /// ビュー数がちょうど [`MAX_VIEWS`] 件（`create_view` が許可する上限）でも、
     /// DROP COLUMN の依存ビュー走査は `ViewLimitExceeded` にならず、上限超過
     /// （`MAX_VIEWS + 1` 件の破損カタログ）のみ fail-closed に拒否する

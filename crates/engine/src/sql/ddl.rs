@@ -6035,6 +6035,12 @@ mod tests {
             "55P03"
         );
         assert_eq!(
+            code(map_create_type_error(CatalogError::ViewLimitExceeded(
+                "too many enum types".into()
+            ))),
+            "54000"
+        );
+        assert_eq!(
             code(map_drop_type_error(CatalogError::TypeNotFound("t".into()))),
             "42704"
         );
