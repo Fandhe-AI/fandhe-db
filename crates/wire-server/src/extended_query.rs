@@ -55,7 +55,8 @@
 //!   長さ不正（WIRE-14）・結果 format code の個数不正・値不正（[`result_encoder::BinaryFormatError`]）・
 //!   body の構造不正（NUL 終端欠落・余剰バイト・負の件数・非 UTF-8・種別バイト不正）・プレースホルダ数超過（WIRE-12）
 //!   （失敗した Tx の中の Describe(Portal)・Execute は、portal が無くても `25P02`。Describe は statement・portal の
-//!   どちらも、結果列を持てば `25P02`、持たなければ `NoData`。空文の Bind は `25P02`）
+//!   どちらも、結果列を持てば `25P02`、持たなければ `NoData`。ただし `$n` を持つ文の Describe(Statement) は、
+//!   Parse の時点で Describe できなかった主体には `25P02`。空文の Bind は `25P02`）
 //! - `0A000`（`FeatureNotSupported`。「未対応機能」区分を fail-closed なガードとして流用）: Bind の binary
 //!   パラメータで対象スロットが復号非対応（int4/int8/float4/float8/bool/bytea/uuid・numeric〔`NUMERIC` 列・`id`
 //!   スロット〕・time/timestamptz・text 系以外。WIRE-12）・結果 format code が非対応型の列を binary 指定
@@ -428,6 +429,9 @@ pub(crate) enum PreparedStatement {
     Parameterized {
         prepared: std::sync::Arc<PreparedSql>,
         slots: Vec<ParamSlot>,
+        /// Parse の時点で Describe(Statement) が成功した主体（現在ロール ID）。失敗した Tx は照会せず、
+        /// この主体にだけ公告 OID を返す。`None` は返さない。行を返す文は常に `None`。
+        described_for: Option<Option<u64>>,
     },
 }
 
@@ -2006,9 +2010,17 @@ fn handle_parse_body(
             }
             None => {
                 let slots = build_param_slots(&prepared, &declared_oids)?;
+                // Parse は権限を見ないため、正常時の Describe と同じ判定をここで 1 回だけ掛けて結果を残す
+                // （失敗した Tx の Describe は照会できない）。失敗は Parse のエラーにしない。
+                let described_for = (!prepared.returns_rows()
+                    && engine
+                        .describe_prepared_in_txn(session, txn, &prepared)
+                        .is_ok())
+                .then(|| session.current_role_id());
                 PreparedStatement::Parameterized {
                     prepared: std::sync::Arc::new(prepared),
                     slots,
+                    described_for,
                 }
             }
         }
@@ -2259,7 +2271,18 @@ fn handle_describe_body(
                     ));
                 }
                 let param_oids = match statement {
-                    PreparedStatement::Parameterized { slots, .. } => {
+                    // 公告 OID は表の列型に由来する。正常時の Describe が拒否される主体には返さない
+                    // （SQL-40・RLS-12・WIRE-11 ポインタ。fail-closed）。
+                    PreparedStatement::Parameterized {
+                        slots,
+                        described_for,
+                        ..
+                    } => {
+                        if *described_for != Some(session.current_role_id()) {
+                            return Err(HandlerError::Sql(
+                                engine::sql::allowlist::SqlSurfaceError::InFailedSqlTransaction,
+                            ));
+                        }
                         slots.iter().map(|s| s.oid).collect()
                     }
                     PreparedStatement::Empty | PreparedStatement::Parsed { .. } => Vec::new(),
@@ -2275,7 +2298,9 @@ fn handle_describe_body(
                 PreparedStatement::Empty => None,
                 // WIRE-12: 値未確定のままダミー束縛済みの結果列を返し、
                 // `ParameterDescription` には Parse が確定した公告 OID を返す。
-                PreparedStatement::Parameterized { prepared, slots } => {
+                PreparedStatement::Parameterized {
+                    prepared, slots, ..
+                } => {
                     param_oids = slots.iter().map(|s| s.oid).collect();
                     engine
                         .describe_prepared_in_txn(session, txn, prepared)
@@ -2533,7 +2558,7 @@ fn handle_bind_body(
     let mut bound_bytes = 0usize;
     let (portal_body, columns) = match statement {
         PreparedStatement::Empty => (PortalBody::Empty, None),
-        PreparedStatement::Parameterized { prepared: _, slots } => {
+        PreparedStatement::Parameterized { slots, .. } => {
             let prepared = refreshed.as_ref().ok_or_else(|| {
                 HandlerError::Internal("refreshed prepared statement missing".to_string())
             })?;

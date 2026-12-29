@@ -1353,6 +1353,10 @@ PR #3544 のレビューで加わった規則も、オーナーが同日に決�
 - Describe(Statement) は、文を引いた直後に状態を見て応答を決める。結果列を持つ文は固定文言の `25P02`、持たない文は
   公告 OID の `ParameterDescription` と `NoData`。照会・再解決・権限の再検査・列の導出へ進まない（`DROP`・`REVOKE` の後も
   応答が変わらない）。`take_failed_error` は呼ばない
+- 例外: `$n` を持つ文の公告 OID は表の列型に由来するため、Parse の時点で Describe が成功した主体（現在ロール）にだけ返す。
+  それ以外は `25P02`。Parse の時点で正常時と同じ Describe の判定を 1 回掛けて結果を文に残し、失敗した Tx では照会しない
+  （SCHEMA の USAGE が無いロールへ型を返さない。SQL-40・RLS-12 ポインタ。PG17 はこのロールの Parse を拒否する）。
+  Parse の後の `GRANT`・`REVOKE` は、失敗した Tx の応答に反映しない
 - 「結果列を持つ文か」は engine の `PreparedSql::returns_rows`（構文形だけの網羅 `match`）で決める。Describe の
   `Some`／`None` との一致は `core/returns_rows_tests.rs` が固定する
 - 空文の Bind は `25P02`（期限切れの未通知があれば `54000` を 1 回）。空文の Parse と、失敗前に Bind した空の portal の

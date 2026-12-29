@@ -318,3 +318,71 @@ fn rollback_leaves_failed_txn_through_describe_bind_execute() {
     assert_eq!(r.kinds(), "2C", "{:?}", r.error());
     assert_eq!(r.status, b'I');
 }
+
+/// SCHEMA の USAGE が無い主体には、表の権限があっても公告 OID（列型）を返さない（SQL-40・RLS-12）。
+#[test]
+fn describe_statement_in_failed_txn_hides_param_types_without_schema_usage() {
+    const SQLS: &[&str] = &[
+        "INSERT INTO s.t (id, name) VALUES ($1, $2)",
+        "UPDATE s.t SET name = $1 WHERE id = $2",
+        "DELETE FROM s.t WHERE id = $1",
+    ];
+    let (mut s, core, _g) = serve();
+    let mut owner = owner_session();
+    for sql in [
+        "CREATE SCHEMA s",
+        "CREATE TABLE s.t (id BIGINT PRIMARY KEY, name TEXT)",
+        "GRANT INSERT, UPDATE, DELETE, SELECT ON s.t TO alice",
+    ] {
+        run(&core, &mut owner, sql);
+    }
+    for (i, sql) in SQLS.iter().enumerate() {
+        let name = format!("u{i}");
+        parse(&mut s, &name, sql);
+        let e = describe(&mut s, &name).error().expect("denied");
+        assert!(e.contains("C42501"), "{sql}: {e}");
+    }
+    fail_txn(&mut s);
+    for (i, sql) in SQLS.iter().enumerate() {
+        let r = describe(&mut s, &format!("u{i}"));
+        assert_eq!(r.kinds(), "E", "{sql}");
+        assert_eq!(r.status, b'E', "{sql}");
+        let e = r.error().expect("error body");
+        assert!(e.contains("C25P02"), "{sql}: {e}");
+    }
+    simple(&mut s, "ROLLBACK");
+
+    // USAGE を持つ状態で Parse した文は、失敗した Tx でも公告 OID と `NoData` を返す。
+    run(&core, &mut owner, "GRANT USAGE ON SCHEMA s TO alice");
+    let params = parse_all(&mut s, "g", SQLS);
+    fail_txn(&mut s);
+    for (i, sql) in SQLS.iter().enumerate() {
+        let r = describe(&mut s, &format!("g{i}"));
+        assert_eq!(r.kinds(), "tn", "{sql}: {:?}", r.error());
+        assert_eq!(r.body_of(b't'), Some(params[i].as_slice()), "{sql}");
+    }
+}
+
+/// `ROLLBACK TO` で回復できる失敗状態（`SAVEPOINT` あり）でも、Describe と空文の Bind は同じ応答になる。
+#[test]
+fn recoverable_failed_txn_describes_and_binds_like_failed_txn() {
+    let (mut s, _core, _g) = serve();
+    let params = prepare_world(&mut s);
+    parse(&mut s, "empty", "");
+    simple(&mut s, "BEGIN");
+    simple(&mut s, "SAVEPOINT sp");
+    send_simple_query(&mut s, "SELECT nope FROM secret_tbl");
+    assert_eq!(drain(&mut s).status, b'E');
+
+    assert_rows_rejected(&mut s);
+    assert_no_rows_described(&mut s, &params);
+    let r = bind(&mut s, "empty");
+    assert_eq!(r.kinds(), "E");
+    assert_eq!(r.status, b'E');
+    let e = r.error().expect("error body");
+    assert!(e.contains("C25P02"), "{e}");
+
+    simple(&mut s, "ROLLBACK TO SAVEPOINT sp");
+    assert_eq!(bind_execute(&mut s, "empty").kinds(), "2I");
+    simple(&mut s, "ROLLBACK");
+}
