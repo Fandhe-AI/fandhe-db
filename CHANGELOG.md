@@ -9,6 +9,12 @@
 
 ### Changed
 
+- 文の条件（`WHERE`・`HAVING`・`FILTER`・`ON CONFLICT DO UPDATE ... WHERE` など）と、集計・ウィンドウ集計の引数・集計の内側の `ORDER BY` の整数どうしの算術を、投影と同じく整数で計算する（Issue #4647・SQL-24・SQL-42・SQL-57・SQL-58 ポインタ。残る差は [select-distinct-on.md](docs/design/select-distinct-on.md) §11）。
+  BREAKING CHANGE: **条件に整数の除算を使う `SELECT`・`UPDATE`・`DELETE` の対象の行が、エラーにならずに変わる。** `DELETE FROM t WHERE a / 2 = 1` は `a = 2` だけでなく `a = 3` の行も消す。小数で割りたい箇所は `a / 2.0` と書くこと。ビュー・マテリアライズドビュー・関数の中の文の条件も同じ（マテリアライズドビューの中身は次の `REFRESH` で変わる）。`REAL` どうしの演算は単精度で計算する。
+  BREAKING CHANGE: 整数の算術の式を引数に取る集計の値と結果型が変わる。`sum(a / 2)` は `double precision` から `bigint`（`bigint` の式は `numeric`）、`avg`・分散系は `numeric`、`min`・`max` は式の型になる。`CREATE TABLE AS` の列の型も変わる。集合演算の枝や `INSERT ... SELECT` で `double precision` の列と組み合わせていた文は、型の不一致で拒否されることがある。
+  BREAKING CHANGE: 条件・集計の引数の中間の値が列の型の範囲を超えると `22003` になる。
+  BREAKING CHANGE: 整数の算術を含む式索引・部分索引は、条件の絞り込みに使われず全走査になる（結果は正しい。`CHECK`・索引・関数の本体・ポリシーの式の計算はこれまでと同じ）。
+  BREAKING CHANGE: `WHERE` の算術などの中に `2.0` のような整数値の小数リテラルを含む述語形の `UPDATE`・`DELETE` は、更新前の `OPERATION_ID` の再送が `23505` でなく `22023` になる（どちらも二重には適用しない）。`a / 2` と `a / 2.0` を別の内容として区別するため。
 - 全テナントの表の合計が 1 万件を超えても、名前つき `SET CONSTRAINTS`・SEQUENCE の削除と改名・SEQUENCE を伴う `SET SCHEMA`・外部キーの参照先の検査・`DROP TABLE`・論理ダンプ・`Storage::list_tables` が失敗しないようにした（Issue #4550・TABLE-27 ポインタ。[schema-tenant-namespace.md](docs/design/schema-tenant-namespace.md)「追記（Issue #4550）」）。公開 API の形の変更はない。
 - 単一表の `DISTINCT ON`・`ORDER BY` と集計文の `ORDER BY` の整数の式キーを、整数除算で計算する（Issue #4621・SQL-25・SQL-42 ポインタ。PG17 との差は [select-distinct-on.md](docs/design/select-distinct-on.md) §11）。走査の `ORDER BY` で列名に `+ - * / %` が続くキーを受理した。公開 API の変更はない。
   BREAKING CHANGE: 整数の式キーで返る行数・代表・順序が変わる。これまで成功した文が、中間の値のあふれで `22003` になることがある。`ORDER BY <列> <算術演算子> ...` は `42601` でなく結果を返す（集合演算の全体と `INTERVAL` のキーは `0A000`。CTE の本文や集合演算の全体などの入口も、関数で始まるキーと同じ応答になる）。集計文の `ORDER BY` で numeric の集計を読む式は SQLSTATE が変わる（`sum(b) + 1` は `22000` から `0A000`）。`INTERVAL` の集計を読む式も同じく変わる（`max(iv) - min(iv)` は `22000` から `0A000`）。`REAL` どうしの演算の式キー（`r + r`・`r * r`）も、倍精度でなく単精度で計算する。丸めで組や順序が変わり得て、単精度の範囲を超えると `22003` になる。

@@ -88,7 +88,8 @@ fn sql3211_column_refs_match_expression_path() {
         "SELECT SUM(i + 0), SUM(s + 0), SUM(b + 0) FROM t",
     )
     .expect("via");
-    assert_eq!(via, "[Float(30.0), Float(5.0), Float(300.0)]");
+    // 式入力は、同じ型の列と値も型も同じ（Issue #4647）。
+    assert_eq!(via, direct);
     let avg = run(&core, "alice", "SELECT AVG(i), MIN(i), MAX(i) FROM t").expect("avg");
     assert_eq!(
         avg,
@@ -100,7 +101,7 @@ fn sql3211_column_refs_match_expression_path() {
         "SELECT AVG(i + 0), MIN(i + 0), MAX(i + 0) FROM t",
     )
     .expect("via");
-    assert_eq!(via, "[Float(15.0), Float(10.0), Float(20.0)]");
+    assert_eq!(via, avg);
 }
 
 #[test]

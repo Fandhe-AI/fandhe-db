@@ -2196,6 +2196,32 @@ pub enum NumericKind {
     Float4,
 }
 
+impl NumericKind {
+    /// 列型の数値種別。倍精度と数値以外は `None`（f64 意味論）。列参照・相関スカラーの種別の判定
+    /// （[`scalar_numeric_kind`]）と、集計の式引数の型の決定（`sql::parser`）が使う。
+    pub(crate) fn from_column_type(ty: &ColumnType) -> Option<Self> {
+        match ty {
+            ColumnType::SmallInt => Some(NumericKind::Int2),
+            ColumnType::Integer => Some(NumericKind::Int4),
+            ColumnType::BigInt => Some(NumericKind::Int8),
+            ColumnType::Real => Some(NumericKind::Float4),
+            _ => None,
+        }
+    }
+}
+
+/// 式の中の整数どうし・単精度どうしの算術の計算の仕方（Issue #4647・SQL-42 ポインタ）。
+/// [`bind_expr_with_arith`] と `sql::parser` の述語の束縛が受け取る。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExprArith {
+    /// PostgreSQL と同じ型付きの算術（整数の除算は整数。投影と同じ計算）。文の条件・集計の引数が使う。
+    Typed,
+    /// 倍精度のまま。保存される定義（`CHECK`・索引・ポリシー）と、疑似列 `id` の集計を読む式が使う。
+    /// 保存される定義の計算を変えると、保存済みの
+    /// キー・検査済みの行・見える行の範囲と食い違うため、切り替え方を決めるまで変えない（#4647）。
+    Float,
+}
+
 /// `name` が組み込み関数（[`BuiltinFn`]）の名前かどうかを判定する。`pub(crate)`:
 /// `sql::check_constraint`（TABLE-16・TASK-204、Issue #906）が `CHECK` 述語中の
 /// `Expr::Call` を束縛より**前**に検査し、組み込み関数以外（セッション UDF・
@@ -5033,11 +5059,12 @@ pub(super) struct BindEnv<'a> {
     /// ネストと呼び出し先本体のネストが合算され、構文段の計測値（各文が個別に
     /// 見た字面上のネスト）をすり抜けうるため（[`enter_case_nesting`] 参照）。
     case_nesting: usize,
-    /// 投影モード（Issue #1539・SQL-42）。`true` のとき、`+ - * /` の両オペランドが
+    /// 型付きの算術（Issue #1539・SQL-42）。`true` のとき、`+ - * / %` の両オペランドが
     /// 整数／単精度と判定できれば [`BuiltinFn::TypedArith`] で束縛し、結果型を
-    /// PostgreSQL に揃える。投影・`FROM` なし SELECT・走査と集計の式キーの束縛が立てる
-    /// （[`bind_projection_expr`]・[`bind_const_expr`]）。`WHERE`／`HAVING`／`CHECK`／
-    /// UDF 本体・式索引・集計の内側の `ORDER BY` は f64 意味論のまま（`false`）。
+    /// PostgreSQL に揃える。投影・`FROM` なし SELECT・式キー（[`bind_projection_expr`]・
+    /// [`bind_const_expr`]）と、文の条件・集計の引数（[`ExprArith::Typed`]。Issue #4647）が立てる。
+    /// 保存される定義（`CHECK`・索引・ポリシー。[`ExprArith::Float`]）と UDF 本体は
+    /// f64 意味論のまま（`false`）。
     typed_arith: bool,
     /// 読み取り文の入口が確定した時刻（SQL-37・Issue #1586。[`time_fn::current_clock`]）。
     /// `None` の文脈では時刻関数を `0A000` で拒否する。UDF 本体の展開（`inner_env`）は
@@ -5843,11 +5870,24 @@ impl Drop for CheckBindingGuard {
 /// 列参照は `schema` から、UDF 呼び出しは `registry` から解決し、UDF はインライン
 /// 展開して自己完結した [`BoundExpr`] を返す。`node_budget` は展開後のノード数上限
 /// （[`MAX_EXPR_NODES`]）を、呼び出し全体（1 つの `SELECT`/`WHERE` 式項目）で共有する。
+/// 整数どうしの算術は投影と同じく整数で計算する（[`ExprArith::Typed`]）。
 pub fn bind_expr(
     expr: &Expr,
     schema: &TableSchema,
     registry: &UdfRegistry,
     node_budget: &mut usize,
+) -> Result<(BoundExpr, ExprType), SqlSurfaceError> {
+    bind_expr_with_arith(expr, schema, registry, node_budget, ExprArith::Typed)
+}
+
+/// 算術の計算の仕方を選べる [`bind_expr`]。`sql::parser` の述語の束縛が、文の条件か保存される定義かに
+/// 応じて `arith` を渡す。
+pub(crate) fn bind_expr_with_arith(
+    expr: &Expr,
+    schema: &TableSchema,
+    registry: &UdfRegistry,
+    node_budget: &mut usize,
+    arith: ExprArith,
 ) -> Result<(BoundExpr, ExprType), SqlSurfaceError> {
     let mut env = BindEnv {
         schema: Some(schema),
@@ -5855,7 +5895,7 @@ pub fn bind_expr(
         param_decl: std::collections::HashMap::new(),
         registry,
         case_nesting: 0,
-        typed_arith: false,
+        typed_arith: arith == ExprArith::Typed,
         clock: time_fn::current_clock(),
         collation_leaf: false,
         numeric_arith: false,
@@ -5879,7 +5919,7 @@ pub(crate) fn bind_array_agg_element(
         param_decl: std::collections::HashMap::new(),
         registry,
         case_nesting: 0,
-        typed_arith: false,
+        typed_arith: true,
         clock: time_fn::current_clock(),
         collation_leaf: false,
         numeric_arith: false,
@@ -5891,11 +5931,12 @@ pub(crate) fn bind_array_agg_element(
 /// 式左辺の `<lhs> [NOT] LIKE|ILIKE '<pattern>'` を束縛する（対象ビヘイビア: SQL-54 (3)。
 /// Issue #1782）。`sql::parser::bind_where_predicates_recursive` が、左辺が裸の列でない
 /// [`WherePredicate::Prefix`](crate::sql::allowlist::WherePredicate::Prefix) に対して呼ぶ。
-/// 左辺は [`bind_expr`] で束縛し（ICU 照合の列・非バイト列順の `COLLATE` は式の内側として
+/// 左辺は [`bind_expr_with_arith`] で束縛し（ICU 照合の列・非バイト列順の `COLLATE` は式の内側として
 /// `0A000` で拒否される）、TEXT 以外は `42883`（undefined_function。SQL-54 (3)）で拒否する。
 /// パターンは `ILIKE` なら ASCII 畳み込み付き、`LIKE` なら一般形でコンパイルする（長さ超過は
 /// `54000`・末尾の孤立エスケープは `22025`）。Like ノード 1 個分を `node_budget` へ課金する。
 /// エラー文言は固定の英語で、値・列名を含めない。
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn bind_like_predicate(
     lhs: &Expr,
     pattern: &str,
@@ -5904,11 +5945,12 @@ pub(crate) fn bind_like_predicate(
     schema: &TableSchema,
     registry: &UdfRegistry,
     node_budget: &mut usize,
+    arith: ExprArith,
 ) -> Result<BoundExpr, SqlSurfaceError> {
     *node_budget = node_budget
         .checked_sub(1)
         .ok_or_else(|| SqlSurfaceError::payload_too_large("WHERE expression is too large"))?;
-    let (bound, ty) = bind_expr(lhs, schema, registry, node_budget)?;
+    let (bound, ty) = bind_expr_with_arith(lhs, schema, registry, node_budget, arith)?;
     if ty != ExprType::Text {
         return Err(SqlSurfaceError::undefined_function(
             "operator does not exist: LIKE/ILIKE on a non-text operand",
@@ -6152,10 +6194,10 @@ pub(crate) fn require_wired_collation(
     }
 }
 
-/// f64 意味論の式キーを束縛する（式索引と集計の内側の `ORDER BY` が使う。TABLE-25）。
-/// [`bind_expr`] との違いは jsonb 結果（パス演算子・jsonb 列）を許す点だけ。
-/// 走査の `ORDER BY` は投影と同じ [`bind_projection_expr_json_ok`] を使う。
-pub(crate) fn bind_order_expr(
+/// 式索引のキーの式を束縛する（`sql::index_expr` が使う。TABLE-25）。保存される定義なので整数の除算も
+/// f64 のまま（[`ExprArith::Float`]）で、jsonb 結果（パス演算子・jsonb 列）を許す。
+/// 文の式キー（`ORDER BY` など）は投影と同じ [`bind_projection_expr_json_ok`] を使う。
+pub(crate) fn bind_index_key_expr(
     expr: &Expr,
     schema: &TableSchema,
     registry: &UdfRegistry,
@@ -9440,13 +9482,7 @@ fn scalar_numeric_kind(
     match bound {
         BoundExpr::ColumnRef { index } => {
             let column = schema?.columns.get(*index)?;
-            match column.ty {
-                ColumnType::SmallInt => Some(NumericKind::Int2),
-                ColumnType::Integer => Some(NumericKind::Int4),
-                ColumnType::BigInt => Some(NumericKind::Int8),
-                ColumnType::Real => Some(NumericKind::Float4),
-                _ => None,
-            }
+            NumericKind::from_column_type(&column.ty)
         }
         BoundExpr::Builtin {
             f: BuiltinFn::TypedArith(_, k) | BuiltinFn::ExactIntArith(_, k),
@@ -9454,13 +9490,7 @@ fn scalar_numeric_kind(
         } => Some(*k),
         // 式の内側の相関スカラー（Issue #1848）は内側の結果列の型どおり（`count` は bigint、
         // `max(int4)` は int4、`real` は real）。倍精度・その他は `None`（f64 意味論）。
-        BoundExpr::CorrelatedScalar(leaf) => match leaf.column_type() {
-            ColumnType::SmallInt => Some(NumericKind::Int2),
-            ColumnType::Integer => Some(NumericKind::Int4),
-            ColumnType::BigInt => Some(NumericKind::Int8),
-            ColumnType::Real => Some(NumericKind::Float4),
-            _ => None,
-        },
+        BoundExpr::CorrelatedScalar(leaf) => NumericKind::from_column_type(leaf.column_type()),
         // 分岐の値変換・整数 `abs` の範囲検査が挿入する変換ノードは変換先の種別を持つ。
         BoundExpr::Builtin {
             f: BuiltinFn::Cast(c),
@@ -14286,7 +14316,7 @@ fn numeric_arith_eval(
 
 /// f64 で運ばれた整数値を i64 へ戻す。整数でない・|v| > 2^53 は束縛段の不変条件違反
 /// （[`typed_arith`] の呼び出し元は整数型のオペランドしか渡さない）として `Internal`。
-fn exact_int(v: f64) -> Result<i64, SqlSurfaceError> {
+pub(crate) fn exact_int(v: f64) -> Result<i64, SqlSurfaceError> {
     if v.is_finite() && v.fract() == 0.0 && v.abs() <= TYPED_INT_EXACT_MAX as f64 {
         Ok(v as i64)
     } else if v.is_finite() && v.fract() == 0.0 {

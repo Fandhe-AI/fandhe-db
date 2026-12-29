@@ -184,6 +184,7 @@ enum WindowKeyValue {
 #[derive(Debug, Clone)]
 enum EvaluatedAggValue {
     Null,
+    Int64(i64),
     Float(f64),
     Text(String),
     Bool(bool),
@@ -199,6 +200,7 @@ impl EvaluatedAggValue {
         use aggregate_input::AggregateRowValue as V;
         match self {
             EvaluatedAggValue::Null => V::Null,
+            EvaluatedAggValue::Int64(v) => V::Int64(*v),
             EvaluatedAggValue::Float(v) => V::Float(*v),
             EvaluatedAggValue::Text(s) => V::Text(std::borrow::Cow::Borrowed(s.as_str())),
             EvaluatedAggValue::Bool(b) => V::Bool(*b),
@@ -1941,6 +1943,7 @@ fn eval_window_expr_input(
         };
     let owned = match evaluated {
         V::Null => EvaluatedAggValue::Null,
+        V::Int64(v) => EvaluatedAggValue::Int64(v),
         V::Float(v) => EvaluatedAggValue::Float(v),
         V::Text(s) => EvaluatedAggValue::Text(aggregate::try_clone_str(s.as_ref())?),
         V::Bool(b) => EvaluatedAggValue::Bool(b),

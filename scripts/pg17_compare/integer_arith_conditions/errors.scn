@@ -1,0 +1,19 @@
+# 整数の算術のゼロ除算・範囲外（Issue #4647）。SQLSTATE は PG17 と同じ。PG17 は RowDescription を
+# エラーの前に送ることがあり、その 1 行（COLS）だけが差になる。
+Q CREATE TABLE t (id int PRIMARY KEY, g int, tag text, a int, b bigint, s smallint, n int)
+Q INSERT INTO t VALUES (1, 1, 'x', 3, 3, 3, 0), (2, 1, 'y', 2, 2, 2, 0), (3, 2, 'x', -3, -3, -3, 0), (4, 2, 'y', 5, 5, 5, 0), (5, 2, 'z', 0, 0, 0, 0)
+Q SELECT id FROM t WHERE a + 2147483647 > 0 ORDER BY id
+Q SELECT id FROM t WHERE s * s * s * s * s * s * s * s * s = 0 ORDER BY id
+Q SELECT id FROM t WHERE b * 4000000000000000000 > 0 ORDER BY id
+Q SELECT id FROM t WHERE a / 0 = 1 ORDER BY id
+Q SELECT id FROM t WHERE 1 / a = 1 ORDER BY id
+Q SELECT id FROM t WHERE a % 0 = 1 ORDER BY id
+Q SELECT g FROM t GROUP BY g HAVING min(a) + 2147483647 > 0 ORDER BY g
+Q SELECT g FROM t GROUP BY g HAVING max(a) / 0 = 1 ORDER BY g
+Q SELECT id, sum(a * 1000000000) OVER (ORDER BY id) FROM t ORDER BY id
+Q SELECT id, sum(a / 0) OVER (ORDER BY id) FROM t ORDER BY id
+Q SELECT sum(a * 1000000000) FROM t
+Q SELECT sum(a / 0) FROM t
+Q SELECT count(1 / a) FROM t
+Q SELECT array_agg(id ORDER BY a * 1000000000) FROM t
+Q SELECT count(*) FILTER (WHERE a + 2147483647 > 0) FROM t

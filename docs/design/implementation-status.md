@@ -4870,3 +4870,14 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - カタログの走査を、結果を溜めない形にした。上限は呼び出し元に見える範囲か、結果の件数で数える。
 - 対象・対象外の棚卸しと方式は [schema-tenant-namespace.md](schema-tenant-namespace.md)「追記（Issue #4550）」。
 - テスト: `crates/engine/src/catalog/table_count_tests.rs`・`catalog/ddl_export/tests.rs`。
+
+## Issue #4647（先行分）: 条件と集計の引数の整数の算術を PostgreSQL 17 に揃える（SQL-24・SQL-42・SQL-57・SQL-58 ポインタ）
+
+- 文の条件・集計の引数・集計の内側の `ORDER BY` を、投影と同じ型付きの算術で束縛する（`udf_call::ExprArith`・`parser::PredicateContext`）。
+  式引数の集計は、同じ数値種別の列と同じ累積器・結果型を使う。
+- 保存される定義（`CHECK`・式索引と部分索引・UDF 本体・ポリシー）の計算は変えない。計算の違う索引は条件に使わず全走査する。
+  受け皿は #4647。疑似列 `id` を読む算術と 2^53 を超える中間値の差は #3534。
+- 再送の照合: 述語形の `UPDATE`・`DELETE` の `WHERE` で `a / 2` と `a / 2.0` を別の内容にする。区別が要る文だけバイト列が
+  変わり、ハッシュの版は上げない。
+- テスト: `crates/engine/tests/sql_t01_39/sql4647_integer_condition_arith.rs`・`tests/core_misc/expression_index_planner.rs`。
+  照合: `scripts/pg17_compare/integer_arith_conditions/`。

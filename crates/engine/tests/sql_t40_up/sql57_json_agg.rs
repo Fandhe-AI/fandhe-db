@@ -391,7 +391,7 @@ fn unsupported_forms_are_rejected() {
     let _g = CleanupGuard(path);
     for (sql, code) in [
         ("SELECT json_agg(1)", "0A000"),
-        ("SELECT json_agg(k + 1) FROM t", "0A000"),
+        ("SELECT json_agg(k + 1.5) FROM t", "0A000"),
         ("SELECT jsonb_agg(k) OVER () FROM t", "42601"),
         ("SELECT json_agg(k, s) FROM t", "42883"),
         ("SELECT json_agg(*) FROM t", "42601"),

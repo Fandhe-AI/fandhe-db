@@ -401,7 +401,8 @@ fn integer_column_expression_projection_and_aggregate_work() {
     let result = core
         .execute_sql(&alice, &format!("SELECT SUM(qty * 2) FROM {TABLE}"))
         .expect("SUM over an expression must succeed");
-    assert_eq!(result.rows[0].cells[0], Cell::Float(6.0));
+    // PostgreSQL 17 で実測: `sum(<integer の式>)` は bigint（Issue #4647）。
+    assert_eq!(result.rows[0].cells[0], Cell::SignedInteger(6));
 }
 
 #[test]

@@ -239,10 +239,9 @@ pub(crate) fn bind_index_predicate(
         .map(|p| map_expression_leaves(p, &crate::sql::index_expr::fold_session_local_literals))
         .collect::<Result<_, _>>()?;
 
-    let udfs = crate::sql::udf_call::UdfRegistry::default();
     let mut budget = crate::sql::udf_call::MAX_EXPR_NODES;
     let (metadata_filters, expr_filters, rls_present, or_filters) =
-        crate::sql::parser::bind_where_predicates(&folded, schema, &udfs, &mut budget, &[])?;
+        crate::sql::parser::bind_stored_predicates(&folded, schema, &mut budget)?;
     if rls_present {
         return Err(SqlSurfaceError::unsupported(
             "visible() is not allowed in an index predicate",

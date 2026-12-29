@@ -62,6 +62,7 @@ mod sql4540_commit_outside_txn;
 mod sql4554_set_reverted_on_failure;
 mod sql4569_sync_section_function_writes;
 mod sql4627_read_only_default;
+mod sql4647_condition_arith_types;
 mod sql69_savepoint_syntax;
 mod sql69_txn_aliases;
 mod sql70_raise_notice;

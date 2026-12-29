@@ -355,10 +355,19 @@ pub(crate) fn eval_aggregate_input<'a>(
                 }
             }
         }
-        AggregateInput::ScalarExpr { source, program } => {
+        AggregateInput::ScalarExpr {
+            source,
+            program,
+            kind,
+        } => {
+            use crate::sql::udf_call::NumericKind::{Float4, Int2, Int4, Int8};
             let embedding = expr_embedding(source, vector, "ScalarExpr")?;
             match program.eval(id, embedding, scanned, scratch)? {
-                ExprValue::Scalar(v) => V::Float(v),
+                // 整数の式の値は f64 で運ばれてくるので、累積の前に整数へ戻す（Issue #4647）。
+                ExprValue::Scalar(v) => match kind {
+                    Some(Int2 | Int4 | Int8) => V::Int64(crate::sql::udf_call::exact_int(v)?),
+                    Some(Float4) | None => V::Float(v),
+                },
                 // NULL は集計対象から除外する（SQL-26 の共有契約）。
                 ExprValue::Null => V::Null,
                 // 束縛段が `ExprType::Scalar` のみを束縛するため到達しない。
