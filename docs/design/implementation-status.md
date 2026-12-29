@@ -4754,6 +4754,7 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 対象外: `INSERT ... VALUES`・`UPDATE`・`DELETE`・`RETURNING`・定義の文脈、CTE の本体・派生表の中、JOIN の選択リストの式・`ALL`、裸の `current_schema`、列・式・`$n` の引数ほか（一覧は下の記録先。#4530）。
 - 追加分（書き込み文と行ロック句つき `SELECT`）: `UPDATE`・`DELETE`・`INSERT` の `RETURNING`／`ON CONFLICT`・結合 DML・`MERGE`・データ変更 CTE の副文・`FOR UPDATE` 系で受理した（上の対象外のうち該当分は解消。`INSERT ... VALUES` の要素は未対応のまま）。変更は `core/{schema_fn_scope,dm_cte_exec,row_lock_exec,plpgsql_host}.rs`・`core.rs`・`sql/{udf_call,set_expr,upsert_where,allowlist}.rs`。テスト: `sql_t40_up/sql4530_schema_fn_dml.rs`・`wire_sql/wire_schema_fn_from.rs`。公開 API の変更なし。
 - 追加分（結合 DML・`MERGE` の条件と JOIN の選択リスト）: 結合 DML の `WHERE` と `MERGE` の `ON`・`WHEN ... AND` の葉（結合 DML は `<>`・`NOT` も）、JOIN の選択リストの 2 関数の項目を受理した。変更は `sql/allowlist.rs`・`sql/allowlist/{join_schema_fn（新設）,join_window}.rs`・`sql/join/{dml_plan,merge_check}.rs`・`sql/view_buffered.rs`・`core/schema_fn_scope.rs`。`INSERT ... VALUES` の要素は未対応のまま。公開 API の変更なし。
+- 追加分（派生表の中）: 系列を本文に持つ派生表と、JOIN を本文に持つ派生表の `ON`・`WHERE` で 2 関数を受理した（上の対象外の「派生表の中」は単一の表を読む本文が残る）。変更は `sql/{derived_table,series_join,search_path,allowlist,view_buffered}.rs`・`core.rs`・`core/dm_cte_exec.rs`。テスト: `sql_t40_up/sql4530_schema_fn_derived.rs`・`wire_sql/wire_schema_fn_from.rs`。PG17 照合: `scripts/pg17_compare/schema_fn_from/derived.scn`。公開 API の変更なし。
 - 記録先: `system-catalog-tenant-boundary.md`「P6 の実装（#4530）」。
 
 ## Issue #4598: 評価済みの行の集計が XX000 になる不具合（SQL-62・RLS-10 ポインタ）

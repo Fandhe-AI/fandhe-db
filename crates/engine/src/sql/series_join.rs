@@ -4,8 +4,9 @@
 //! そのため、行数と 1 行の最大量が行を作る前に決まる形だけを受理する。受理する形は次のとおりで、
 //! それ以外は固定文言の `0A000`。
 //!
-//! - 項目: 系列の列・序数列（`*` を含む）と `(<定数の配列>)[<列または整数定数>]`
-//! - 引数: 整数リテラルと `array_upper(<定数の配列>, <整数リテラル>)`
+//! - 項目: 系列の列・序数列（`*` を含む）と `(<配列>)[<列または整数定数>]`
+//! - 引数: 整数リテラルと `array_upper(<配列>, <整数リテラル>)`
+//! - 配列: 定数の配列か `current_schemas(<リテラル>)`（量は path の静的な上界で数える）
 //! - 定数の配列: `ARRAY[<文字列・整数・NULL のリテラル>, ...]`（`text[]`・`varchar[]`・整数の配列への
 //!   型変換を 1 つ付けてよい）
 //!
@@ -21,6 +22,7 @@ use crate::sql::allowlist::{
 };
 use crate::sql::cast::CastType;
 use crate::sql::exec::{Cell, ResultRow};
+use crate::sql::search_path::{MAX_CURRENT_SCHEMAS_ITEMS, MAX_SEARCH_PATH_ELEMENT_BYTES};
 use crate::sql::udf_call::{ArraySubscript, BoundExpr, Expr};
 
 /// 定数の配列 1 個が同時に存在しうる写しの数。束縛済みの式・評価プログラム・評価中の値の列・
@@ -30,7 +32,7 @@ const ARRAY_COPIES: usize = 6;
 /// 受理した形から決まる量。
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct SeriesJoinShape {
-    /// 文に現れる定数の配列（項目と引数）の大きさの合計。
+    /// 文に現れる配列（項目と引数）の大きさの合計。
     array_bytes: usize,
     /// 項目が取り出す要素の、最長のバイト数。
     max_element: usize,
@@ -123,6 +125,17 @@ impl SeriesJoinShape {
     /// 定数の配列を足し、最長の要素のバイト数を返す。要素の型変換後の長さは字面を超えない
     /// （受理する型変換は長さを伸ばさないものに限る）。
     fn add_array(&mut self, expr: &Expr) -> Result<usize, SqlSurfaceError> {
+        // 値は Execute まで決まらないため、path の中身によらない上界で数える（Describe と同じ判定に
+        // なる）。個数と型の誤りは束縛が拒否する。
+        if let Expr::Call { name, args } = expr {
+            if name.eq_ignore_ascii_case("current_schemas") && args.iter().all(is_literal) {
+                self.add_elements(
+                    MAX_CURRENT_SCHEMAS_ITEMS,
+                    MAX_CURRENT_SCHEMAS_ITEMS.saturating_mul(MAX_SEARCH_PATH_ELEMENT_BYTES),
+                );
+                return Ok(MAX_SEARCH_PATH_ELEMENT_BYTES);
+            }
+        }
         let items = match expr {
             Expr::ArrayConstructor(items) => items,
             Expr::Cast {
@@ -156,12 +169,17 @@ impl SeriesJoinShape {
             longest = longest.max(len);
             total = total.saturating_add(len);
         }
+        self.add_elements(items.len(), total);
+        Ok(longest)
+    }
+
+    /// 要素 `count` 個・合計 `bytes` バイトの配列を足す。
+    fn add_elements(&mut self, count: usize, bytes: usize) {
         let slot = size_of::<Expr>().max(size_of::<BoundExpr>());
         self.array_bytes = self
             .array_bytes
-            .saturating_add(items.len().saturating_mul(slot))
-            .saturating_add(total);
-        Ok(longest)
+            .saturating_add(count.saturating_mul(slot))
+            .saturating_add(bytes);
     }
 
     /// `rows` 行を作って射影するまでに同時に持つ量の上界。`width` は系列の列数（序数列を含む）。
@@ -202,6 +220,18 @@ impl SeriesJoinShape {
     }
 }
 
+/// 定数のリテラル（真偽語は構文段が `boolean` への型変換にする）。
+fn is_literal(expr: &Expr) -> bool {
+    match expr {
+        Expr::Number(_) | Expr::String(_) | Expr::Null => true,
+        Expr::Cast {
+            expr,
+            ty: CastType::Bool,
+        } => matches!(expr.as_ref(), Expr::String(_) | Expr::Null),
+        _ => false,
+    }
+}
+
 /// 整数リテラル（符号つきを含む。構文段が `-` を数値へ畳む）。
 fn is_integer(expr: &Expr) -> bool {
     matches!(expr, Expr::Number(n) if n.parse::<i64>().is_ok())
@@ -227,6 +257,28 @@ mod tests {
         shape.check(10, 1, bound).expect("fits");
         let err = shape.check(10, 1, bound - 1).expect_err("one byte short");
         assert_eq!(err.wire_code(), "54000");
+    }
+
+    /// `current_schemas` は項目と引数の両方を path の静的な上界で数える。
+    #[test]
+    fn current_schemas_counts_the_static_bound() {
+        let call = Expr::Call {
+            name: "current_schemas".to_string(),
+            args: vec![Expr::Null],
+        };
+        let mut shape = SeriesJoinShape::default();
+        let longest = shape.add_array(&call).expect("accepted");
+        assert_eq!(longest, MAX_SEARCH_PATH_ELEMENT_BYTES);
+        let slot = size_of::<Expr>().max(size_of::<BoundExpr>());
+        let one = MAX_CURRENT_SCHEMAS_ITEMS * (slot + MAX_SEARCH_PATH_ELEMENT_BYTES);
+        assert_eq!(shape.array_bytes, one);
+        shape
+            .add_argument(&Expr::Call {
+                name: "array_upper".to_string(),
+                args: vec![call, Expr::Number("1".to_string())],
+            })
+            .expect("accepted");
+        assert_eq!(shape.array_bytes, one * 2);
     }
 
     /// 長い要素は行数ぶん数え、桁あふれは飽和する。

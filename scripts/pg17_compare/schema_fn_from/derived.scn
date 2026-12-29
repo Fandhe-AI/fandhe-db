@@ -1,0 +1,42 @@
+# Issue #4530（TABLE-27 のポインタ）: 派生表の中の current_schema()・current_schemas()。
+Q CREATE TABLE ns4530d (id integer primary key, nspname text)
+Q INSERT INTO ns4530d VALUES (1, 'public'), (2, 's4530d'), (3, 'other')
+Q CREATE TABLE t4530d (id integer primary key)
+Q INSERT INTO t4530d VALUES (1), (2), (3)
+Q CREATE SCHEMA s4530d
+Q SELECT t.id, d.r FROM t4530d AS t LEFT JOIN (SELECT n.id AS nsid, r.r FROM ns4530d AS n JOIN (SELECT s.r, (current_schemas(false))[s.r] AS nspname FROM generate_series(1, array_upper(current_schemas(false), 1)) AS s(r)) AS r USING (nspname)) AS d ON t.id = d.nsid ORDER BY d.r, t.id DESC LIMIT 10
+Q SET search_path = s4530d, public
+Q SELECT t.id, d.r FROM t4530d AS t LEFT JOIN (SELECT n.id AS nsid, r.r FROM ns4530d AS n JOIN (SELECT s.r, (current_schemas(false))[s.r] AS nspname FROM generate_series(1, array_upper(current_schemas(false), 1)) AS s(r)) AS r USING (nspname)) AS d ON t.id = d.nsid ORDER BY d.r, t.id DESC LIMIT 10
+Q SELECT * FROM (SELECT s.r, (current_schemas(false))[s.r] AS nspname FROM generate_series(1, array_upper(current_schemas(false), 1)) AS s(r)) AS r
+Q SELECT n.id, r.r FROM ns4530d AS n JOIN (SELECT s.r, (current_schemas(false))[s.r] AS nspname FROM generate_series(1, array_upper(current_schemas(false), 1)) AS s(r)) AS r USING (nspname) ORDER BY n.id
+Q SELECT * FROM (SELECT current_schema() AS c FROM generate_series(1, 1)) AS d
+Q SELECT * FROM (SELECT current_schemas(true) FROM generate_series(1, 2)) AS r
+Q SELECT * FROM (SELECT s.r FROM generate_series(1, array_upper(current_schemas(NULL), 1)) AS s(r)) AS d
+Q SELECT * FROM (SELECT s.r FROM generate_series(1, 3) AS s(r) WHERE current_schema() = 's4530d') AS d ORDER BY r
+Q SELECT * FROM (SELECT s.r FROM generate_series(1, 3) AS s(r) WHERE 's4530d' = ANY (current_schemas(false))) AS d ORDER BY r
+Q SELECT * FROM (SELECT count(*) FROM generate_series(1, 3) AS s(r) WHERE current_schema() = 's4530d') AS d
+Q SELECT * FROM (SELECT count(s.r) FROM generate_series(1, 3) AS s(r) WHERE current_schema() = 'public') AS d
+Q SELECT * FROM (SELECT DISTINCT s.r FROM generate_series(1, 3) AS s(r) WHERE current_schema() = 's4530d') AS d ORDER BY r
+Q SELECT * FROM (SELECT s.r FROM generate_series(1, 3) AS s(r) WHERE current_schema() = 's4530d' ORDER BY s.r DESC LIMIT 2) AS d
+Q SELECT * FROM (SELECT s.r FROM generate_series(1, 3) AS s(r) ORDER BY current_schema(), s.r DESC) AS d
+Q SELECT * FROM (SELECT a.id FROM ns4530d AS a JOIN ns4530d AS b USING (id) WHERE a.nspname = current_schema()) AS d
+Q SELECT * FROM (SELECT a.id FROM ns4530d AS a JOIN ns4530d AS b ON a.id = b.id AND b.nspname = ANY (current_schemas(false))) AS d ORDER BY id
+Q SELECT * FROM (SELECT a.id, row_number() OVER (ORDER BY a.id) AS rn FROM ns4530d AS a JOIN ns4530d AS b USING (id) WHERE a.nspname = current_schema()) AS d
+# 準備済み文は Execute 時点の search_path に従う。
+P d1 SELECT t.id, d.r FROM t4530d AS t LEFT JOIN (SELECT n.id AS nsid, r.r FROM ns4530d AS n JOIN (SELECT s.r, (current_schemas(false))[s.r] AS nspname FROM generate_series(1, array_upper(current_schemas(false), 1)) AS s(r)) AS r USING (nspname)) AS d ON t.id = d.nsid ORDER BY d.r, t.id DESC LIMIT 10
+D S d1
+B pd1 d1
+E pd1
+S
+Q SET search_path = public
+B pd2 d1
+E pd2
+S
+# 本 DB だけが拒否する形（PostgreSQL 17 は受理する）。
+Q SELECT * FROM (SELECT current_schema() AS c, a.id FROM ns4530d AS a JOIN ns4530d AS b USING (id)) AS d
+Q SELECT * FROM generate_series(1, array_upper(current_schemas(false), 1))
+Q SELECT * FROM (SELECT s.r FROM generate_series(1, 2) AS s(r) WHERE (current_schemas(false))[1] = 'public') AS d
+Q SELECT * FROM (SELECT DISTINCT current_schema() AS c FROM generate_series(1, 2) AS s(r)) AS d
+Q SELECT * FROM (SELECT current_schema() AS c, count(*) FROM generate_series(1, 2) AS s(r) GROUP BY 1) AS d
+Q SELECT * FROM (SELECT count(current_schema()) FROM generate_series(1, 2) AS s(r)) AS d
+Q SELECT * FROM (SELECT count(*) FROM generate_series(1, 2) AS s(r) WHERE current_schema() = 'public' HAVING count(*) > 0) AS d

@@ -31406,7 +31406,7 @@ fn buffered_scan_statement(
     body: Box<Statement>,
     shape: ParsedScanShape,
 ) -> Result<Statement, SqlSurfaceError> {
-    buffered_scan_statement_with(view_name, body, shape, false)
+    buffered_scan_statement_with(view_name, body, shape, false, false)
 }
 
 /// [`buffered_scan_statement`] の本体。`allow_items` が真のときだけ、組み込み関数だけの式項目を外側に許す
@@ -31416,8 +31416,9 @@ fn buffered_scan_statement_with(
     body: Box<Statement>,
     shape: ParsedScanShape,
     allow_items: bool,
+    allow_schema_fns: bool,
 ) -> Result<Statement, SqlSurfaceError> {
-    let outer = buffered_scan_outer_with(shape, allow_items, false)?;
+    let outer = buffered_scan_outer_with(shape, allow_items, allow_schema_fns)?;
     Ok(Statement::BufferedView(ValidatedBufferedView {
         view_name,
         body,
@@ -31434,7 +31435,7 @@ fn buffered_scan_outer(shape: ParsedScanShape) -> Result<BufferedOuter, SqlSurfa
 }
 
 /// [`buffered_scan_outer`] の本体（`allow_items` は [`buffered_scan_statement_with`] を参照。
-/// `allow_schema_fns` は `join_schema_fn` だけが真にする）。
+/// `allow_schema_fns` は値を解決する形〔`join_schema_fn`・系列の派生表〕だけが真にする）。
 /// 式項目はウィンドウ項目・UDF 呼び出し・サブクエリと併用できない。
 fn buffered_scan_outer_with(
     mut shape: ParsedScanShape,
@@ -34236,6 +34237,7 @@ fn recursive_cte_statement(
 fn function_scan_statement(
     parts: super::function_scan::FunctionScanParts,
     limits: crate::nesting_limits::NestingLimits,
+    allow_schema_fns: bool,
 ) -> Result<Statement, SqlSurfaceError> {
     let super::function_scan::FunctionScanParts {
         name,
@@ -34276,7 +34278,9 @@ fn function_scan_statement(
     }));
     let view_name = main_table_name;
     let stmt = match main {
-        MainShape::Scan(shape) => buffered_scan_statement_with(view_name, body, shape, true)?,
+        MainShape::Scan(shape) => {
+            buffered_scan_statement_with(view_name, body, shape, true, allow_schema_fns)?
+        }
         MainShape::Aggregate(shape) => aggregate_statement_from_resolved(
             shape.table_name,
             super::view::Resolved::Buffered { view_name, body },
@@ -34302,8 +34306,9 @@ fn function_scan_statement(
 pub(crate) fn validate_function_scan_query(
     parts: super::function_scan::FunctionScanParts,
     limits: crate::nesting_limits::NestingLimits,
+    allow_schema_fns: bool,
 ) -> Result<Statement, SqlSurfaceError> {
-    function_scan_statement(parts, limits)
+    function_scan_statement(parts, limits, allow_schema_fns)
 }
 
 /// [`validate_sql_tokens`]／[`validate_sql_tokens_with_subquery_ctx`] が共有する
@@ -34383,7 +34388,7 @@ fn validate_sql_tokens_impl(
         }
         // Issue #2220: FROM が集合返却関数の呼び出し 1 件の `SELECT`（`sql::function_scan`）。
         if let Some(parts) = super::function_scan::extract(tokens)? {
-            return function_scan_statement(parts, limits);
+            return function_scan_statement(parts, limits, false);
         }
     }
     if looks_like_join(tokens) {
