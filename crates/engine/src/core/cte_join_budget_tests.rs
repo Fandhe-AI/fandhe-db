@@ -296,12 +296,13 @@ fn open_with_arrays() -> (EngineCore, CleanupGuard) {
 }
 
 /// 集合返却関数を持つ派生表を JOIN の入力にすると、内側の走査・結合と展開後の行が同じ予算へ計上される。
-/// 本文が単一表でも結合でも、結果が 1 行に絞られる文まで小さい上限では `54000`、足りる上限では成功する。
+/// 本文が単一表でも結合でも `FROM` の `unnest` でも、結果が 1 行に絞られる文まで小さい上限では `54000`、足りる上限では成功する。
 #[test]
 fn expanded_derived_join_input_is_charged_to_the_shared_budget() {
     let bodies = [
         "SELECT id, body, unnest(arr) AS v FROM a",
         "SELECT x.id, x.body, unnest(x.arr) AS v FROM a x JOIN a y ON x.id = y.id",
+        "SELECT x.id, x.body, k.v FROM a x, unnest(x.arr) AS k(v)",
     ];
     for body in bodies {
         let sql = format!("SELECT t.v FROM a JOIN ({body}) t ON a.id = t.id LIMIT 1");

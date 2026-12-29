@@ -9,6 +9,8 @@
 
 ### Changed
 
+- 評価後射影形の本文（`ORDER BY`・`LIMIT`・JOIN・集合返却関数など）を持つ派生表の外側の `array_agg(<列>)`・`array_agg(CAST(<列> AS text))` と `bool_and`・`bool_or`・`every` を受理した。JOIN を本文に持つ派生表の直下の `LATERAL` を付けない `unnest` と、その本文の `SELECT *` も受理した（Issue #4533・SQL-62・SQL-64 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P10 の実装（#4533）」）。公開 API の変更はない。
+  BREAKING CHANGE: 従来の `42601`・`0A000` の一部が結果を返す。拒否のままの本文は SQLSTATE が変わることがある。
 - `current_schema()`・`current_schemas()` を派生表の中（組み込みの `generate_series` を本文に持つ形と、JOIN を本文に持つ形の `ON`・`WHERE`）で受理した（Issue #4530・TABLE-27 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P6 の実装（#4530）」）。公開 API の変更はない。
   BREAKING CHANGE: 従来の `0A000` が結果を返す。JOIN の入力の系列の派生表で受理しない形の 2 関数は、同じ `0A000` のまま文言が JOIN の入力の固定文言になる。
 - `CREATE TABLE ... AS` の内側の `nextval`・`currval` を受理した（Issue #4587・SQL-52・TABLE-24 ポインタ。範囲と PG17 との差は [sequence-namespace-and-ledger.md](docs/design/sequence-namespace-and-ledger.md)「CTAS の内側」）。公開 API の変更はない。
