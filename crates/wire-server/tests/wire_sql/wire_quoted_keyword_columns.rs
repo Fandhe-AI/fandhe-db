@@ -87,4 +87,31 @@ fn quoted_null_column_is_read_as_a_column_in_both_protocols() {
         send_length_prefixed_message(&mut s, b'S', &[]);
         assert_eq!(first_cells(&mut s, sql), want, "extended: {sql}");
     }
+
+    // 引用付きの語の表名と別名を使う DML を、拡張クエリのパラメータ付きで実行する。
+    let sql = r#"CREATE TABLE "true" (id int PRIMARY KEY, v int)"#;
+    send_simple_query(&mut s, sql);
+    first_cells(&mut s, sql);
+    let sql = r#"INSERT INTO "true" (id, v) VALUES (1, 0) USING OPERATION_ID 'w-4620-t'"#;
+    send_simple_query(&mut s, sql);
+    first_cells(&mut s, sql);
+    let sql = r#"UPDATE "true" x SET v = $1 WHERE x.id = $2 USING OPERATION_ID 'w-4620-u'"#;
+    let mut parse = vec![0u8];
+    parse.extend_from_slice(sql.as_bytes());
+    parse.extend_from_slice(&[0, 0, 0]);
+    send_length_prefixed_message(&mut s, b'P', &parse);
+    // 無名ポータル・テキスト形式の値 2 個（`7` と `1`）。
+    let mut bind = vec![0u8, 0, 0, 0, 0, 2];
+    for value in [b"7", b"1"] {
+        bind.extend_from_slice(&1i32.to_be_bytes());
+        bind.extend_from_slice(value);
+    }
+    bind.extend_from_slice(&[0, 0]);
+    send_length_prefixed_message(&mut s, b'B', &bind);
+    send_length_prefixed_message(&mut s, b'E', &[0, 0, 0, 0, 0]);
+    send_length_prefixed_message(&mut s, b'S', &[]);
+    first_cells(&mut s, sql);
+    let sql = r#"SELECT v FROM "true""#;
+    send_simple_query(&mut s, sql);
+    assert_eq!(first_cells(&mut s, sql), ["7"]);
 }

@@ -25348,7 +25348,10 @@ pub(crate) fn looks_like_update_from(tokens: &[Token]) -> bool {
 pub(crate) fn looks_like_delete_using(tokens: &[Token]) -> bool {
     if !matches!(tokens.first(), Some(Token::Ident(w)) if w.eq_ignore_ascii_case("DELETE"))
         || !matches!(tokens.get(1), Some(Token::Keyword(Keyword::From)))
-        || !matches!(tokens.get(2), Some(Token::Ident(_)))
+        || tokens
+            .get(2)
+            .and_then(crate::sql::relation_name::unqualified_ident_name)
+            .is_none()
     {
         return false;
     }
@@ -25359,7 +25362,11 @@ pub(crate) fn looks_like_delete_using(tokens: &[Token]) -> bool {
     let mut pos: usize = 3;
     if matches!(tokens.get(pos), Some(Token::Ident(w)) if w.eq_ignore_ascii_case("AS")) {
         pos = pos.saturating_add(2);
-    } else if matches!(tokens.get(pos), Some(Token::Ident(w)) if !is_dml_target_reserved_word(w)) {
+    } else if tokens
+        .get(pos)
+        .and_then(crate::sql::relation_name::unqualified_ident_name)
+        .is_some_and(|w| !is_dml_target_reserved_word(w))
+    {
         pos = pos.saturating_add(1);
     }
     if !is_using(tokens.get(pos)) {

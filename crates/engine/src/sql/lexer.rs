@@ -412,7 +412,8 @@ fn demote_unneeded_quoted_bool_words(tokens: &mut [Token], mark: bool) {
         if !matches!(tokens.get(i), Some(Token::QuotedBoolWord(_))) {
             continue;
         }
-        // 引用付き `"null"` がここへ来るのは印なしの字句解析だけ（通常の識別子へ戻す）。
+        // 引用付き `"null"` がここへ来るのは、印なしの字句解析と、印つきでも `current_schemas(` の
+        // 直後の場合。引数の全体でなければ通常の識別子へ戻す。
         if matches!(tokens.get(i), Some(Token::QuotedBoolWord(s)) if s.eq_ignore_ascii_case("null"))
             && !is_quoted_schema_array_argument(tokens, i)
         {

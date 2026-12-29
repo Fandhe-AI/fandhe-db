@@ -292,9 +292,7 @@ fn statement_verb_position(branch: &[Token]) -> Option<usize> {
         p += 1;
     }
     loop {
-        if name_at(branch.get(p)).is_none() {
-            return None;
-        }
+        name_at(branch.get(p))?;
         p += 1;
         if matches!(branch.get(p), Some(Token::Punct('('))) {
             p = matching_close(branch, p)? + 1;

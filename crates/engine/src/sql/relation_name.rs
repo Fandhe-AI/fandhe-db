@@ -95,19 +95,16 @@ fn delete_using_opener(tokens: &[Token], i: usize) -> bool {
     let head_ok = (ident_is(tokens.first(), "DELETE")
         && matches!(tokens.get(1), Some(Token::Keyword(Keyword::From))))
         || (ident_is(tokens.first(), "MERGE") && ident_is(tokens.get(1), "INTO"));
-    if !head_ok
-        || !matches!(
-            tokens.get(2),
-            Some(Token::Ident(_) | Token::QualifiedIdent { .. })
-        )
-    {
+    if !head_ok || !tokens.get(2).is_some_and(is_ident_like) {
         return false;
     }
     let mut pos: usize = 3;
     if ident_is(tokens.get(pos), "AS") {
         pos = pos.saturating_add(2);
-    } else if matches!(tokens.get(pos), Some(Token::Ident(w))
-        if !crate::sql::allowlist::is_dml_target_reserved_word(w))
+    } else if tokens
+        .get(pos)
+        .and_then(unqualified_ident_name)
+        .is_some_and(|w| !crate::sql::allowlist::is_dml_target_reserved_word(w))
     {
         pos = pos.saturating_add(1);
     }
@@ -1303,6 +1300,30 @@ mod tests {
         let mut t = tokenize(sql).expect("lex");
         rewrite_relation_names(&mut t, None)?;
         Ok(t)
+    }
+
+    /// 対象表が引用付きの語でも、`USING` の元の表は表参照位置として数える（Issue #4620）。
+    #[test]
+    fn using_source_is_a_relation_position_after_a_quoted_keyword_target() {
+        use crate::sql::lexer::{demote_quoted_null, tokenize_marked};
+        for sql in [
+            r#"DELETE FROM "true" USING src WHERE id = 1"#,
+            r#"DELETE FROM "true" "false" USING src WHERE id = 1"#,
+            r#"DELETE FROM t "array" USING src WHERE id = 1"#,
+            r#"MERGE INTO "null" USING public.src ON id = 1 WHEN MATCHED THEN DELETE"#,
+        ] {
+            for tokens in [
+                tokenize(sql).expect("lex"),
+                demote_quoted_null(tokenize_marked(sql).expect("lex")),
+            ] {
+                let found = relation_positions(&tokens).positions.iter().any(|p| {
+                    matches!(tokens.get(p.index), Some(Token::Ident(n)) if n == "src")
+                        || matches!(tokens.get(p.index),
+                            Some(Token::QualifiedIdent { name, .. }) if name == "src")
+                });
+                assert!(found, "{sql}");
+            }
+        }
     }
 
     fn same(qualified: &str, plain: &str) {

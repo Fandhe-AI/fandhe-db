@@ -331,3 +331,92 @@ fn column_privileges_and_tenant_boundary_still_apply() {
     );
     assert_eq!(copy.err().map(|e| e.wire_code()), Some("42501"));
 }
+
+/// 引用付きの語を表名・対象表の別名にした DML は、二重引用符の無い名前と同じく実行できる。
+#[test]
+fn quoted_keyword_table_names_and_aliases_work_in_dml() {
+    for word in ["true", "false", "null", "array"] {
+        let path = unique_db_path(&format!("sql4620-dml-{word}"));
+        let _g = CleanupGuard(path.clone());
+        let core = open(&path);
+        let mut s = session("alice");
+        let t = format!("\"{word}\"");
+        for sql in [
+            format!("CREATE TABLE {t} (id int PRIMARY KEY, v int)"),
+            "CREATE TABLE u (uid int PRIMARY KEY, n int)".to_string(),
+            "CREATE TABLE p (id int PRIMARY KEY, v int)".to_string(),
+            format!(
+                "INSERT INTO {t} (id, v) VALUES (1, 0), (2, 0), (3, 0), (4, 0), (5, 0), (6, 0) \
+                 USING OPERATION_ID 'seed'"
+            ),
+            "INSERT INTO u (uid, n) VALUES (3, 30), (4, 40), (5, 50) USING OPERATION_ID 'seed-u'"
+                .to_string(),
+        ] {
+            ok(&core, &mut s, &sql);
+        }
+        for (i, sql) in [
+            format!("UPDATE {t} AS x SET v = 1 WHERE x.id = 1"),
+            format!("UPDATE {t} x SET v = 2 WHERE x.id = 2"),
+            format!("DELETE FROM {t} AS x WHERE x.id = 1"),
+            format!("DELETE FROM {t} x WHERE x.id = 2"),
+            format!("DELETE FROM {t} USING u WHERE id = uid AND n = 30"),
+            format!("DELETE FROM {t} AS x USING public.u WHERE x.id = u.uid AND u.n = 40"),
+            format!("MERGE INTO {t} USING public.u ON id = uid WHEN MATCHED THEN DELETE"),
+            // 対象表の裸の別名に引用付きの語を置く形。
+            format!("DELETE FROM p {t} USING u WHERE id = uid"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            ok(&core, &mut s, &format!("{sql} USING OPERATION_ID 'op-{i}'"));
+        }
+        assert_eq!(
+            rows(&core, &mut s, &format!("SELECT id FROM {t} ORDER BY id")),
+            "6",
+            "{word}"
+        );
+    }
+}
+
+/// 対象表が引用付きの語でも、USING／MERGE の元の表の読み取り権限は検査する。
+#[test]
+fn quoted_keyword_target_keeps_the_source_privilege_check() {
+    let (_p, _g, core, mut op) = setup("sql4620-using-acl");
+    for sql in [
+        "CREATE ROLE ra",
+        "CREATE ROLE rb",
+        r#"CREATE TABLE "true" (id int PRIMARY KEY, v int)"#,
+        "CREATE TABLE u (uid int PRIMARY KEY)",
+    ] {
+        ok(&core, &mut op, sql);
+    }
+    let mut owner = SessionState::default();
+    owner.bind_role_ids(1, 1);
+    owner.allow_ddl();
+    ok(
+        &core,
+        &mut owner,
+        r#"GRANT SELECT, UPDATE, DELETE ON "true" TO rb"#,
+    );
+    let mut b = SessionState::default();
+    assert!(b.bind_resolution_tenant("alice"));
+    b.bind_role_ids(2, 2);
+    let statements = [
+        r#"DELETE FROM "true" USING u WHERE id = uid USING OPERATION_ID 'a1'"#,
+        r#"DELETE FROM "true" x USING public.u WHERE x.id = u.uid USING OPERATION_ID 'a2'"#,
+        r#"MERGE INTO "true" USING public.u ON id = uid WHEN MATCHED THEN DELETE USING OPERATION_ID 'a3'"#,
+    ];
+    let mut execute = |sql: &str| {
+        core.execute_sql_in_session(&ctx("alice"), &mut b, sql)
+            .err()
+            .map(|e| e.wire_code())
+    };
+    for sql in statements {
+        assert_eq!(execute(sql), Some("42501"), "{sql}");
+    }
+    // 元の表の権限を与えれば通る（拒否の理由が元の表の権限であることの確認）。
+    ok(&core, &mut owner, "GRANT SELECT ON u TO rb");
+    for sql in statements {
+        assert_eq!(execute(sql), None, "{sql}");
+    }
+}
