@@ -1,6 +1,7 @@
-//! JOIN の選択リストの `current_schema()`・`current_schemas(<定数>)`（TABLE-27 のポインタ）。
+//! JOIN の選択リストの `current_schema()`・`current_schemas(<定数>)`・裸の `current_user` 等
+//! （TABLE-27・SQL-39 のポインタ）。
 //!
-//! 2 関数の項目は行に依存しないため、項目を抜いた JOIN を本文、元の位置へ戻す射影を外側にした
+//! これらの項目は行に依存しないため、項目を抜いた JOIN を本文、元の位置へ戻す射影を外側にした
 //! [`Statement::BufferedView`]（`origin = JoinWindow`）へ書き換える。`GROUP BY`・`ORDER BY`・`LIMIT`・
 //! `OFFSET` は本文に残す。受理しない形は `Ok(None)` で、従来の応答を保つ。
 //! テナント境界: 行は本文が参照者の `PolicyContext` で確定し、外側は定数を足すだけ。
@@ -14,12 +15,16 @@ use super::*;
 enum Item<'a> {
     /// 本文に残す列参照か集計呼び出し。
     Body(&'a [Token]),
-    /// 外側へ移す 2 関数の項目。`name` は別名か既定の列名で、`ORDER BY` がこれを指す文は受理しない。
+    /// 外側へ移す 2 関数・裸の語の項目。`name` は別名か既定の列名で、`ORDER BY` がこれを指す文は受理しない。
     SchemaFn { tokens: &'a [Token], name: &'a str },
 }
 
-/// 2 関数の呼び出しか添字の形なら、項目の末尾が `AS 別名` だけのときに公開名を返す。
+/// 2 関数の呼び出し・添字の形か裸の語 1 個なら、項目の末尾が `AS 別名` だけのときに公開名を返す。
 fn schema_fn_name(item: &[Token]) -> Option<&str> {
+    if let [Token::SessionValue(word), rest @ ..] = item {
+        let default = crate::sql::udf_call::ValueFunctionKind::from(*word).as_sql();
+        return Some(alias_tail(rest)?.unwrap_or(default));
+    }
     let is_call = matches!(item.first(), Some(Token::Ident(n))
         if crate::sql::udf_call::is_schema_fn_name(&n.to_ascii_lowercase()))
         && matches!(item.get(1), Some(Token::Punct('(')));

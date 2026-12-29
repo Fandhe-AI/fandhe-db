@@ -1050,18 +1050,28 @@ GRANT a, dep TO op WITH ADMIN TRUE; GRANT cr2, plain TO op WITH SET TRUE;
 
 - 読み取りの `SELECT`: 選択リスト・`WHERE`・`GROUP BY`・`HAVING`・`ORDER BY`・`DISTINCT ON`・集計とウィンドウ関数の引数・式の内側・集合演算の枝・`IN`／`EXISTS`／スカラのサブクエリ・FROM なしの `SELECT`・`COPY (SELECT ...)`。
 - 書き込み: `UPDATE ... SET` の右辺と `WHERE`（`UPDATE ... FROM` は右辺だけ）・`INSERT ... SELECT`・`ON CONFLICT DO UPDATE SET` の右辺・`MERGE` の `SET` の右辺と `INSERT` の値・`DELETE` の `WHERE`・`RETURNING`・`CREATE TABLE AS`。
+- JOIN の条件（`ON`・`WHERE`）、`UPDATE ... FROM`・`DELETE ... USING` の `WHERE`、`MERGE` の `ON`・`WHEN ... AND`: `<列> <比較> <語>` と左右を逆にした形だけ（`current_schema()` と同じ葉。比較は `= < <= > >=`、結合 DML の `WHERE` は `<>` も可）。`UPDATE ... FROM`・`DELETE ... USING` の `FROM` 内の `JOIN ... ON` は受理しない。
+- JOIN の選択リスト: 語 1 個の項目（`AS` 別名可）。`current_schema()` と同じ評価後射影の形で、値は本文の実行の前に 1 回解決する。
+- 単一表の `WHERE` の `<列> [NOT] IN (...)`・`<列> [NOT] BETWEEN ... AND ...`: 要素・境界に語があれば値の式の比較として読む。`BETWEEN` の下限が語で始まらない 2 トークン以上の式（`'a'::text` など）のときは、上限の語を検出せず拒否する。
+- `INSERT ... VALUES` の要素: 語 1 個だけの要素。代入先は `TEXT`・`VARCHAR`・`CHAR`（ほかは `42804`）。内容ハッシュは解決した値ではなく語の種別から作る。
 
 ### PostgreSQL 17 との差（対象外を含む）
 
-`scripts/pg17_compare/session_identity/`（`postgres:17.11`）で照合した。`values.scn`・`write.scn` は差が無い。既定の列名（語そのもの。`CASE` は `ELSE` の式から決まる）も一致する。残る差の受け皿は #4609。
+`scripts/pg17_compare/session_identity/`（`postgres:17.11`）で照合した。`values.scn`・`write.scn` は差が無い（`INSTEAD OF` の行は照合していない）。既定の列名（語そのもの。`CASE` は `ELSE` の式から決まる）も一致する。残る差の受け皿は #4609。
 
 | 形 | PostgreSQL 17 | 本実装 |
 | -- | -- | -- |
 | 値の型 | `name`（`current_catalog` も） | `text` |
-| `SELECT DISTINCT`・ウィンドウのキー・JOIN の選択リストと条件・`IN (user, ...)`・`BETWEEN` の境界 | 受理 | `0A000` |
+| `SELECT DISTINCT`・ウィンドウのキー | 受理 | `0A000` |
+| `SELECT` の JOIN の条件の `<>`（定数でも未対応） | 受理 | 語が右辺は `42601`、左辺は `0A000` |
+| JOIN の選択リストの語を含む式（`user::text` など）・条件の列を伴わない比較（`user = 'x'`）や `IN` リスト | 受理 | `0A000` |
 | 派生表・CTE・`LATERAL` の本文の選択リストなど、式を受理しない本文 | 受理 | `42601` |
-| `INSERT ... VALUES` の要素 | 受理 | `0A000`（`upper(user)` のような式は `42601`） |
-| `UPDATE ... FROM`・`DELETE ... USING`・`MERGE` の条件 | 受理 | `0A000` |
+| `CREATE TABLE AS`・`INSERT ... SELECT`・派生表の問い合わせが JOIN で、その選択リストに語がある形 | 受理 | `0A000` |
+| `UPDATE ... FROM`・`DELETE ... USING` の `FROM` 内の `JOIN ... ON` の語 | 受理 | `0A000` |
+| 単一表の `WHERE` で `BETWEEN` の下限が語で始まらない 2 トークン以上の式（`x BETWEEN 'a'::text AND user`。上限が文字列でも同じ） | 受理 | `42601` |
+| ファイル形 `INSERT`（疑似列 `id` を持つ表への `path`・`body`。本 DB 固有の形）の `VALUES` の語 | 受理（通常の INSERT） | `0A000` |
+| `INSERT ... VALUES` の語を含む式 | 受理 | `user \|\| 'y'` は `0A000`、`upper(user)` は `42601` |
+| `INSTEAD OF INSERT` トリガを持つビューへの `VALUES` の語 | 受理 | `0A000` |
 | `current_user = $1`・`current_user IS DISTINCT FROM $1` | 受理 | `42601`（`current_schema() = $1` も同じ） |
 | `DECLARE` の問い合わせ・`PARTITIONED` の DML | `DECLARE` は受理 | `0A000` |
 | ビュー・`CHECK`・`DEFAULT`・ポリシー・関数本体などの定義 | 受理 | `0A000` |
