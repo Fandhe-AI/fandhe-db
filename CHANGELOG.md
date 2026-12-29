@@ -9,7 +9,7 @@
 
 ### Changed
 
-- 派生表を読む外側の `array_agg(<列>)`・`array_agg(CAST(<列> AS text))` と `bool_and`・`bool_or`・`every` を受理した。JOIN を本文に持つ派生表の直下の `LATERAL` を付けない `unnest` と、その本文の `SELECT *` も受理した（Issue #4533・SQL-62・SQL-64 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P10 の実装（#4533）」）。公開 API の変更はない。
+- 評価後射影形の本文（`ORDER BY`・`LIMIT`・JOIN・集合返却関数など）を持つ派生表の外側の `array_agg(<列>)`・`array_agg(CAST(<列> AS text))` と `bool_and`・`bool_or`・`every` を受理した。JOIN を本文に持つ派生表の直下の `LATERAL` を付けない `unnest` と、その本文の `SELECT *` も受理した（Issue #4533・SQL-62・SQL-64 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P10 の実装（#4533）」）。公開 API の変更はない。
   BREAKING CHANGE: 従来の `42601`・`0A000` の一部が結果を返す。拒否のままの本文は SQLSTATE が変わることがある。
 - JOIN の選択リストの `<列参照> = <定数>` を受理した（Issue #4532・SQL-67・TABLE-35 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P9 の実装（#4532）」）。公開 API の変更はない。
   BREAKING CHANGE: 従来の `42601` が結果を返すか、`0A000`・`42883`・`22003`・`42P01` などになる。

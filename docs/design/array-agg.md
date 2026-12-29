@@ -89,7 +89,7 @@
 | ウィンドウ `OVER` | `42601` |
 | NoSQL（`BoundAggregateItem::bind`） | `42601` |
 | ビュー本体・評価後射影形ビューの外側 | 拒否 |
-| 派生表の外側 | 列の引数（`CAST(<列> AS text)` を含む）と列参照だけの内側 `ORDER BY` を受理。`DISTINCT`・`FILTER`・式は拒否（Issue #4533） |
+| 評価後射影形の本文を持つ派生表の外側（素の `SELECT` の本文はインライン展開し、ビュー越しの規則） | 列の引数（`CAST(<列> AS text)` を含む）と列参照だけの内側 `ORDER BY` を受理。`DISTINCT`・`FILTER`・式は拒否（Issue #4533） |
 
 ビュー越しでは値・内側 `ORDER BY` の式が公開列に限定され、別名は物理列へ写る（`string_agg` と同じ）。
 
