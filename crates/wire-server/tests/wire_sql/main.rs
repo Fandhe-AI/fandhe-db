@@ -101,6 +101,7 @@ mod wire_sql42_text_concat;
 mod wire_sql4351_txn_udf_refresh;
 mod wire_sql43_from_less_select;
 mod wire_sql4532_derived_join_params;
+mod wire_sql4532_join_select_expr;
 mod wire_sql45_param_infer;
 mod wire_sql4609_session_identity;
 mod wire_sql49_upsert_add_param;
