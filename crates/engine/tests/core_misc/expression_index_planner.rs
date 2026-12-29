@@ -70,7 +70,7 @@ fn ts_of(id: u64) -> Option<i64> {
 }
 
 fn price_of(id: u64) -> Option<f64> {
-    (!id.is_multiple_of(17)).then(|| (id % 9) as f64 * 0.5 - 1.0)
+    (!id.is_multiple_of(17)).then_some((id % 9) as f64 * 0.5 - 1.0)
 }
 
 fn insert(storage: &Storage, id: u64, vis: Visibility) {
