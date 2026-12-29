@@ -624,7 +624,8 @@ Tx を開始していない区間へ割り込んだ簡易クエリの文が失�
 存在しない列を指す文は、PG17 が Parse で `42703` を返す。本実装は ParseComplete を返し、後の段で `42703` を返す。
 **揃えない**（#4583 の決定）。`postgres:17.11`（`sha256:ff87138949ad`）と照合した（2026-12-24 と 2026-12-29）。
 シナリオは `scripts/pg17_compare/with_hold/failed_txn_live_portal.scn` の (19)〜(23) と
-`scripts/pg17_compare/undefined_column_stage/stages.scn`。
+`scripts/pg17_compare/undefined_column_stage/stages.scn`。本実装の段は
+`crates/wire-server/tests/wire_proto/wire11_failed_txn_describe_statement.rs` が固定する。
 
 | 文の形 | PG17 | 本実装 |
 | ------ | ---- | ------ |
