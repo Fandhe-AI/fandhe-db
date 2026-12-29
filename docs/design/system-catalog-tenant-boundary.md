@@ -197,7 +197,7 @@ Rails の `pg_get_partkeydef` の呼び出し条件の出典（いずれも `htt
 | P3 | `oid`・`name`・`"char"`・OID 別名の型（D3 の各段）、段 2 の `pg_node_tree`、段 3 以降の `int2vector`・`oidvector`、段 4 の `aclitem`、それらの text／binary 入出力 | 全般 | 型として無い。`oid` の text 入出力と int2・int4・int8・text・varchar とのキャスト・比較は #4385 で実装済み（式・結果列専用。binary・列型・並べ替えなどの消費者は未対応で #3562 に残す） |
 | P4 | `version()`・`current_database()`・`current_setting(...)`・`set_config(...)` | SQLAlchemy・Prisma・Npgsql・Django・pgjdbc | #4528 で FROM の無い SELECT に実装済み（下の「P4 の実装（#4528）」）。`set_config('fandhe_db.tenant', ...)` は `42601` のまま。`current_database()` と `pg_database.datname`（段 4）は同じ値を返す。値は接続時に一度だけ確定してセッションに持ち、両方がそれを読む（値の決め方は #3562 の U7）。確定の処理は P4 で作り、段 4 はそれを再利用する。`current_setting` の契約は §5 の P 群の行 |
 | P5 | `SHOW` の一般の GUC（`standard_conforming_strings`・`transaction_read_only`・`default_transaction_read_only`）・`SET SESSION <GUC>`（`intervalstyle`・`client_min_messages`・`extra_float_digits`・`application_name`） | SQLAlchemy・Rails・libpq・pgjdbc・Npgsql | #4529 で実装済み（下の「P5・P8 の実装（#4529）」） |
-| P6 | `current_schemas(...)`・`current_schema()` を FROM のある文の中で使う（`nspname = ANY(current_schemas(false))`） | pgjdbc・Rails | #4530 で表を読む `SELECT`（JOIN の選択リストを含む）とその内側の読み取り・書き込み文に実装済み（下の「P6 の実装（#4530）」）。残りの形は #4530 |
+| P6 | `current_schemas(...)`・`current_schema()` を FROM のある文の中で使う（`nspname = ANY(current_schemas(false))`） | pgjdbc・Rails | #4530 で表を読む `SELECT`（JOIN の選択リストを含む）とその内側の読み取り・書き込み文、系列・JOIN を本文に持つ派生表の中に実装済み（下の「P6 の実装（#4530）」）。残りの形は #4530 |
 | P7 | `pg_advisory_lock`（ロックの名前空間は認証済みテナントとキーの組。同じテナントの別セッション間では競合し、別テナント間では同じキーでも競合しない）。テナントをまたいで直列化しないため、Prisma の `migrate deploy` の検証はテナント固有の SCHEMA に限る（§5 の I4 の (g)） | Prisma | #4531 で FROM の無い SELECT の単独の呼び出しに実装済み（下の「P7 の実装（#4531）」） |
 | P8 | `pg_is_in_recovery()` | libpq・pgx・Npgsql（条件付き） | #4529 で FROM の無い SELECT に実装済み |
 | P9 | `generate_series`（FROM 句の集合返却関数）・`array_upper` | pgjdbc（`TypeInfoCache`） | #4532 で `array_upper` と派生表・LATERAL の系列の形を実装済み（下の「P9 の実装（#4532）」）。原文の残りは #4532 |
@@ -484,7 +484,7 @@ libpq の実測（`scripts/target_session_attrs_compare.sh`。`postgres:17.11` �
 
 `current_schema()`・`current_schemas()` を、利用者の表を読む `SELECT`、書き込み文の式、行ロック句つき `SELECT` で受理した（TABLE-27 ポインタ）。
 
-- 受理する形: 単一表の走査と検索・集計・JOIN・集合演算・CTE とビュー読みの `SELECT` の外側の条件・射影（CTE の本体と派生表の中は含まない。autocommit・明示 Tx・一時表・セッションを持たない入口・ルーチン本体の文・データ変更 CTE の主クエリ）と、その Describe
+- 受理する形: 単一表の走査と検索・集計・JOIN・集合演算・CTE とビュー読みの `SELECT` の外側の条件・射影（CTE の本体と単一の表を読む派生表の中は含まない。autocommit・明示 Tx・一時表・セッションを持たない入口・ルーチン本体の文・データ変更 CTE の主クエリ）と、その Describe
 - 内側の読み取りでも受理する: `EXPLAIN`（`FORMAT JSON`・`VERBOSE`・`ANALYZE` を含む）の対象の `SELECT`、`COPY (SELECT ...) TO STDOUT`、`DECLARE ... CURSOR` の問い合わせ、`INSERT ... SELECT`（`EXPLAIN [ANALYZE]` を含む）と `CREATE TABLE ... AS` の内側、採番項目の式
 - JOIN の条件（`ON`・`WHERE`）は専用の葉で、`<列> {= < <= > >=} current_schema()`／`(current_schemas(b))[n]`／`ANY|SOME (current_schemas(b))` と、前 2 つの値を左に書いた形（演算子を反転して同じ葉にする）だけを受理する。`b` は定数に限り、左辺の裸の `true`・`false`・`null` は列名として読まない。添字の `n` は数値リテラルに限る（葉は左辺の表へ押し下げるため、列名を含む式を通すと別の表の列や曖昧な列を黙って解決する）。`ALL` は空配列で NULL でも真になり、外部結合の簡約の前提（葉は NULL で偽）を壊すため受理しない
 - 結合 DML の `WHERE` と `MERGE` の `ON`・`WHEN ... AND` は JOIN の条件と同じ葉を受理する。結合 DML の `WHERE` はさらに `<>`／`!=`（`ANY` を除く）と `NOT` を受理し、比較演算子の反転（`=` は `<` と `>` の OR）で表すため、NULL の行と NULL になる値は対象にならない。`ANY`／`SOME` の否定は `ALL` が要るため受理しない。結合 DML の `FROM` の中の `JOIN ... ON` は受理しない
@@ -505,6 +505,13 @@ libpq の実測（`scripts/target_session_attrs_compare.sh`。`postgres:17.11` �
 - 値の解決: 束縛が 2 関数に当たった文だけが `search_path` を解決し、同じ文を 1 回だけやり直す（使わない文には照会が増えない）。`USING PLAN` は LLM 呼び出しを二重にしないため、文のトークンに 2 関数の呼び出しがある文だけが束縛の前に解決する（含まない文は照会しない）。2 関数を使う文は、束縛より前に評価する部分クエリを 2 回評価しうる
 - 自動コミットで認可の判定用に固定したスナップショットは、やり直しの区間だけ取り出さずに共有し（`RetainPinScope`）、2 回目も同じ時点を読む
 - 値は FROM の無い形と同じ解決（自テナントのキーの点照会と USAGE 判定）で、明示 Tx は文の読み取り元が共有 write txn ならそこから引く。準備済み文は値を持たず Execute のたびに解決する
+- 派生表の中（`SELECT` のセッション最上位の文。ビュー・依存列挙は値を解決せず、この形の派生表の `EXPLAIN` は対象外の拒否のまま）:
+  - 組み込みの `generate_series` を本文に持つ派生表は、項目・引数・`WHERE` の比較と `ANY`・式の並べ替えキーで呼び出せる。`WHERE` で呼び出す本文は、列を引数にする集計・列の `DISTINCT`・`ORDER BY`・`LIMIT` と併用できる。系列の本文の文法に無い形（`WHERE` の左辺の添字、式の `DISTINCT`・`GROUP BY`、`count(current_schema())`、`GROUP BY` の無い `HAVING`）は、定数を書いた場合と同じ `42601`。JOIN の入力では、引数か添字の配列に `current_schemas(<リテラル>)` を書ける（量は「P9 の実装（#4532）」の静的な上界で数える）
+  - JOIN を本文に持つ派生表は、`ON`・`WHERE` の JOIN の条件の葉で呼び出せる。選択リストでは受理しない
+  - `(` を伴わない名前（列・別名を含む）と、列別名リストを伴う系列の別名は固定の `0A000`
+  - JOIN を本文に持つ派生表は、本文（入れ子の中を含む）に 2 関数の名前があると、その本文の構文の `42601` をすべて固定の `0A000` にする（呼び出しを受理する `WHERE` を持つ本文の、無関係な構文誤りも含む。入れ子の派生表の中の誤りは、その階層の応答が先に返る）
+  - JOIN の入力の系列で受理しない項目の形は、名前の拒否ではなく JOIN の入力の固定の `0A000` になる
+  - 値は構文段で畳まず、Execute のたびに文全体の値の区間で解決する。SCHEMA の DDL を積んだ Tx の単独の派生表は従来の `0A000`（#3533）
 - 裸の `current_schema` は FROM のある文では列参照のまま
 - PG17 との差（`postgres:17.11`。`scripts/pg17_compare/schema_fn_from/`）:
 
@@ -522,7 +529,10 @@ libpq の実測（`scripts/target_session_attrs_compare.sh`。`postgres:17.11` �
 | `MERGE` の条件の `<>`・`NOT`、結合 DML の `FROM` の中の `JOIN ... ON` の葉 | 受理 | `42601` |
 | ビュー・matview の本文での使用 | 受理 | `0A000` |
 | `DECLARE` の後に `search_path` を変えて `FETCH` した値 | `FETCH` 時点の値 | 宣言時点の値 |
-| CTE の本体・派生表の中での使用 | 受理 | `42601` |
+| CTE の本体・単一の表を読む派生表の中での使用 | 受理 | `42601` |
+| 系列を本文に持つ派生表の `WHERE` の左辺の添字、式の `DISTINCT`・`GROUP BY`、`count(current_schema())`、`GROUP BY` の無い `HAVING` | 受理 | `42601` |
+| JOIN を本文に持つ派生表の選択リストの 2 関数 | 受理 | `0A000` |
+| 最上位の `FROM` の関数呼び出しの引数の 2 関数 | 受理 | `0A000` |
 | JOIN の条件の添字が数値リテラル以外（定数式・キャスト・列参照） | 受理（曖昧な列名は `42702`） | `42601` |
 | カタログの relation との結合 | 受理 | `0A000` |
 | `INSERT ... VALUES` の要素での使用 | 受理 | `42601` |
@@ -535,7 +545,7 @@ libpq の実測（`scripts/target_session_attrs_compare.sh`。`postgres:17.11` �
 | JOIN の条件の左辺が裸の `true`・`false`・`null` | キーワード | `42601` |
 | `OPERATOR(pg_catalog.=) ANY (...)` | 受理 | `0A000`（`OPERATOR()` は正規表現の演算子だけ。#4527） |
 
-照合は `accept.scn`・`extended.scn`・`reject.scn`・`txn.scn`（`postgres:17.11`）。`EXPLAIN`（`FORMAT JSON`・`VERBOSE`・`ANALYZE`・`EXPLAIN [ANALYZE] INSERT ... SELECT`）は計画の文面が元から違うため、`accept.scn` の `Q!` でタグと SQLSTATE の一致（`ANALYZE` の書き込みは書いた行も）を見る。
+照合は `accept.scn`・`extended.scn`・`reject.scn`・`txn.scn`・`derived.scn`（`postgres:17.11`）。`derived.scn` の受理する形の行は一致し、差は結果列の型（系列の派生表の添字の列を含む）と末尾の本 DB だけが拒否する 7 文だった。`EXPLAIN`（`FORMAT JSON`・`VERBOSE`・`ANALYZE`・`EXPLAIN [ANALYZE] INSERT ... SELECT`）は計画の文面が元から違うため、`accept.scn` の `Q!` でタグと SQLSTATE の一致（`ANALYZE` の書き込みは書いた行も）を見る。
 
 `COPY ... TO` は照合ハーネスが扱わないため、`psql`（18.7）で手動照合した（サーバーは `postgres:17.11`。PG17 と wire-server に同じ SQL を流し、出力が一致）。
 
@@ -568,11 +578,12 @@ JOIN の選択リスト（`accept.scn`）と結合 DML・`MERGE` の葉（`write
 | JOIN の選択リストの 2 関数の内側の読み取り | 書き換えはセッション最上位の入口だけが行う（評価後射影形を内側の実行経路へ運ばない） |
 | 一時表の JOIN の選択リストの 2 関数 | 評価後射影形を一時側のコアへ振り分けない |
 | JOIN の選択リストの 2 関数と行ロック句 | 行ロックは評価後射影形を対象にできない |
-| CTE の本体・派生表の中 | 本体の文法が式の射影と式述語を受け付けない |
+| CTE の本体・単一の表を読む派生表の中 | 本体の文法が式の射影と式述語を受け付けない |
+| JOIN を本文に持つ派生表の選択リスト | 本文の選択リストは列参照だけを受け付ける |
 | データ変更 CTE の FROM の無い主クエリ | FROM の無い主クエリ自体が未対応 |
 | JOIN の条件の `ALL` | 空配列では NULL でも真になり、外部結合の簡約の前提を壊す |
 | JOIN の条件の数値リテラル以外の添字・`COLLATE` | 葉を片側の表へ押し下げるため、列名を含む式は別の表の列に化ける |
-| FROM のある文の裸の `current_schema` | 字句が引用の有無を区別せず、引用付きの列名と見分けられない |
+| FROM のある文の裸の `current_schema` | 同名の列を裸の語で条件に使う `UPDATE`・`DELETE` の対象行が変わる破壊的変更になるため、分けて扱う（引用の有無は `sql/session_word.rs` の方式で区別できる） |
 | `current_schemas` の引数の列参照・式・型なし文字列・`$n` | 値を束縛時の定数にする設計と合わない |
 | `OPERATOR(pg_catalog.=) ANY (...)` | `OPERATOR()` が正規表現の演算子だけに対応している |
 
@@ -594,8 +605,10 @@ pgjdbc の `TypeInfoCache`（REL42.7.8、`TypeInfoCache.java` の L253-266・L41
   本文は FROM の関数呼び出しと同じ文へ組んで具体化する（記憶域・カタログ・テナントを読まない）。
   常に組み込みとして扱い、同名の関数があるセッションは `0A000`。
 - **JOIN の入力で受理する形**: 量が行を作る前に決まる形だけ（`sql/series_join.rs`）。それ以外は固定の `0A000`。
-  - 項目: 系列の列・序数列（`*` を含む）と `(<定数の配列>)[<列または整数定数>]`
-  - 引数: 整数リテラルと `array_upper(<定数の配列>, <整数リテラル>)`
+  - 項目: 系列の列・序数列（`*` を含む）と `(<配列>)[<列または整数定数>]`
+  - 引数: 整数リテラルと `array_upper(<配列>, <整数リテラル>)`
+  - 配列: 定数の配列か `current_schemas(<リテラル>)`。後者は `search_path` の中身によらず、要素数は path の要素の上限＋2、
+    1 要素は識別子の上限（63 バイト）で数える（配列の量は path によらない。系列の行数は実際の長さで数える）
   - 定数の配列: 文字列・整数・`NULL` のリテラルの `ARRAY[...]`。`text[]`・`varchar[]`・整数の配列への型変換を 1 つ付けてよい
   - `WHERE`・`DISTINCT`・`GROUP BY`・集計・ウィンドウ・`ORDER BY`・`LIMIT`・ほかの式は書けない（JOIN の外側では書ける）
 - **形を絞る理由**: JOIN の入力は文全体の共有バイト予算の内側で動くが、後処理の実行器は確保ごとに予算を照らさない。
@@ -643,7 +656,6 @@ pgjdbc の `TypeInfoCache`（REL42.7.8、`TypeInfoCache.java` の L253-266・L41
 | 系列の派生表の入れ子（単独・JOIN の入力） | 受理 | `0A000` |
 | 系列の派生表の配列列を引数にする `LATERAL unnest` | 受理 | `0A000` |
 | FROM の無い LATERAL 副問い合わせから系列の派生表の列を参照 | 受理 | `42601` |
-| 派生表の中の `current_schemas` | 受理 | `0A000` |
 | LATERAL の系列の他の引数の形・別名なし | 受理 | `0A000` |
 | LATERAL 語の無い相関 `generate_series` | 受理 | `42601` |
 | JOIN を本文に持つ派生表の、列参照と `WHERE` 以外の形（上の一覧） | 受理 | `0A000`（一部の形は既存の SQLSTATE） |
@@ -666,10 +678,11 @@ pgjdbc の `TypeInfoCache`（REL42.7.8、`TypeInfoCache.java` の L253-266・L41
 | JOIN の選択リストで比較と `*`・`<別名>.*` を併用 | 受理 | `42601` |
 | JOIN の選択リストの `-<整数>::<型>`（`-5::integer` など、PostgreSQL が値を返す組） | 受理 | `42601` |
 
-- **名前による拒否**: 系列の派生表の本文は、`current_schema`・`current_schemas` という識別子があれば呼び出しの形かを
-  区別せず `0A000` にする。同じ名前の別名・列参照も拒否する（受け入れる限界）。
-- **残る形と受け皿**: pgjdbc の原文は、カタログの表（#3346）に加え、派生表の中の `current_schemas`（#4530）と
-  `typinput` を比べる `::regproc`（FROM のある文。#4532）が未対応で通らない。派生表を含む文の残りの `$n` の位置は #4532、本文の順位付けウィンドウ関数は「P10 の実装（#4533）」で受理した（JOIN の入力にする形は受理しない）。
+- **名前による拒否**: 系列の派生表の本文と JOIN の本文は、`(` を伴わない `current_schema`・`current_schemas` という
+  識別子があれば `0A000` にする。同じ名前の別名・列参照も拒否する（系列の別名は `(` が続いても拒否する。受け入れる限界）。呼び出しの可否は束縛と
+  「P6 の実装（#4530）」の範囲が決める。値を解決しない文脈では呼び出しを含めすべて拒否する。
+- **残る形と受け皿**: pgjdbc の原文は、カタログの表（#3346）に加え、`typinput` を比べる `::regproc`（FROM のある文。#4532）が
+  未対応で通らない（派生表の中の `current_schemas` は「P6 の実装（#4530）」で受理した）。派生表を含む文の残りの `$n` の位置は #4532、本文の順位付けウィンドウ関数は「P10 の実装（#4533）」で受理した（JOIN の入力にする形は受理しない）。
   JOIN の `WHERE` の整数の等値の残り（`OR` の下、派生表・非再帰の CTE の列、浮動小数・`NUMERIC` の列）は #4532。
   LATERAL 語の無い相関、系列の派生表の `EXPLAIN`・ビュー・入れ子・LATERAL からの
   参照は #3534。JOIN の入力で絞った形の拡張は #4532。

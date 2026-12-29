@@ -157,7 +157,7 @@ pub(super) fn insert_select_calls_sequence(
 }
 
 /// [`insert_select_calls_sequence`] の判定本体（内側の `SELECT` だけを持つ呼び出し元と共有する）。
-fn select_calls_sequence(session: &SessionState, query: &Statement) -> bool {
+pub(super) fn select_calls_sequence(session: &SessionState, query: &Statement) -> bool {
     match query {
         Statement::Scan(v) => crate::sql::sequence_scan::scan_calls_sequence(v, session.udfs()),
         Statement::ConstSelect(v) => {

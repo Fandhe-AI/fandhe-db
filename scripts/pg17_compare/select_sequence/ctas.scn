@@ -1,0 +1,58 @@
+# CREATE TABLE ... AS の内側の採番（Issue #4587）。値・順・消費数を照合する。
+# 本実装が受理しない形（名前の無い式・`IF NOT EXISTS` の不在の SEQUENCE・0 行の権限の差）、小数リテラルを
+# 含む式の列型（PG は numeric）と途中の失敗の消費数（既知の差）は流さない。
+Q CREATE TABLE t (a int)
+Q INSERT INTO t VALUES (3)
+Q INSERT INTO t VALUES (1)
+Q INSERT INTO t VALUES (2)
+Q CREATE SEQUENCE s
+# 投影の順と ORDER BY。
+Q CREATE TABLE c1 AS SELECT nextval('s') AS n, a FROM t ORDER BY a
+Q SELECT n, a FROM c1 ORDER BY n
+Q CREATE TABLE c2 AS SELECT nextval('s') AS n, a FROM t ORDER BY n DESC LIMIT 1
+Q SELECT n, a FROM c2 ORDER BY n
+Q CREATE TABLE c3 AS SELECT nextval('s') AS n, a FROM t ORDER BY a LIMIT 1 OFFSET 1
+Q SELECT n, a FROM c3 ORDER BY n
+Q CREATE TABLE c4 AS SELECT a + nextval('s') AS x, a FROM t
+Q SELECT x, a FROM c4 ORDER BY a
+Q CREATE TABLE c5 AS SELECT CASE WHEN a > 1 THEN nextval('s') ELSE 0 END AS x, a FROM t
+Q SELECT x, a FROM c5 ORDER BY a
+Q SELECT nextval('s')
+# FROM なし・0 行・別名なし・currval。
+Q CREATE TABLE d1 AS SELECT nextval('s')
+Q SELECT nextval FROM d1
+Q CREATE TABLE d2 AS SELECT 7 AS n WHERE nextval('s') > 0
+Q SELECT n FROM d2
+Q CREATE TABLE d3 AS SELECT nextval('s') AS n FROM t WHERE a > 100
+Q CREATE TABLE d4 (k) AS SELECT currval('s') FROM t
+Q SELECT k FROM d4 ORDER BY k
+Q SELECT nextval('s')
+# キャスト。
+Q CREATE TABLE x1 AS SELECT nextval('s')::text AS x FROM t
+Q SELECT x FROM x1 ORDER BY x
+Q CREATE TABLE x2 AS SELECT nextval('s')::int AS x FROM t
+Q SELECT x FROM x2 ORDER BY x
+# WITH NO DATA と消費しないエラー。
+Q CREATE TABLE e1 AS SELECT nextval('s') AS n FROM t WITH NO DATA
+Q SELECT n FROM e1
+Q CREATE TABLE e2 AS SELECT nextval('nope') AS n FROM t WITH NO DATA
+Q CREATE TABLE e3 AS SELECT nextval('s') AS n, a AS n FROM t
+Q CREATE TABLE t AS SELECT nextval('s') AS n FROM t
+Q CREATE TABLE s AS SELECT nextval('s') AS n FROM t
+Q CREATE TABLE IF NOT EXISTS t AS SELECT nextval('s') AS n FROM t
+Q SELECT nextval('s')
+# 明示 Tx の後の ROLLBACK。
+Q BEGIN
+Q CREATE TABLE f1 AS SELECT nextval('s') AS n, a FROM t
+Q ROLLBACK
+Q SELECT n FROM f1
+Q SELECT nextval('s')
+# 同じ Tx で作った SEQUENCE と ROLLBACK TO。
+Q BEGIN
+Q CREATE SEQUENCE own START 100
+Q SAVEPOINT p
+Q CREATE TABLE f2 AS SELECT nextval('own') AS n FROM t
+Q ROLLBACK TO SAVEPOINT p
+Q CREATE TABLE f2 AS SELECT nextval('own') AS n FROM t
+Q COMMIT
+Q SELECT n FROM f2 ORDER BY n

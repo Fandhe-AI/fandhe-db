@@ -1104,9 +1104,13 @@ fn new_positions_stay_rejected_through_other_entry_points() {
         for sql in [
             format!("DECLARE c CURSOR WITH HOLD FOR {body}"),
             format!("CREATE VIEW v AS {body}"),
-            format!("CREATE TABLE c AS {body}"),
             format!("SELECT ({body}) FROM t"),
         ] {
+            assert!(auto(&core, &mut s, &sql).is_err(), "{sql}");
+        }
+        // `CASE` は列名が決まるため CTAS では受理する（`sql4587_ctas_sequence`）。
+        if !body.starts_with("SELECT CASE") {
+            let sql = format!("CREATE TABLE c AS {body}");
             assert!(auto(&core, &mut s, &sql).is_err(), "{sql}");
         }
     }

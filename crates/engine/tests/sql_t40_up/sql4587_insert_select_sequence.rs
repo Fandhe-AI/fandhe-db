@@ -1095,7 +1095,6 @@ fn remaining_forms_are_rejected_without_consuming() {
         ("INSERT INTO u (n, a) SELECT max(a), nextval('sq') FROM t", "0A000"),
         ("INSERT INTO u (n, a) SELECT nextval('sq'), x.a FROM t x JOIN t y ON x.a = y.a", "42601"),
         ("INSERT INTO u (n, a) SELECT a, a FROM t WHERE nextval('sq') > 0", "0A000"),
-        ("CREATE TABLE cc AS SELECT nextval('sq') AS n FROM t", "0A000"),
     ] {
         assert_eq!(code(auto(&core, &mut s, sql)), sqlstate, "{sql}");
     }
