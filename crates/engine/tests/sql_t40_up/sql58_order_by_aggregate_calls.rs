@@ -325,6 +325,8 @@ fn aggregate_item_limit_counts_order_by_items() {
     );
 }
 
+/// `sum(b)`（numeric）を読む式キーは、並べ替えの型として扱えないため `0A000`。
+/// tracked: #3534
 #[test]
 fn rejected_order_by_forms_keep_their_sqlstate() {
     let (core, _g) = build("sql58o-reject");
@@ -333,7 +335,7 @@ fn rejected_order_by_forms_keep_their_sqlstate() {
         ("ORDER BY sum(count(*))", "42601"),
         ("ORDER BY array_agg(n)", "0A000"),
         ("ORDER BY sum(zzz)", "42703"),
-        ("ORDER BY sum(b) + 1", "22000"),
+        ("ORDER BY sum(b) + 1", "0A000"),
     ];
     for (tail, code) in cases {
         let sql = format!("{BASE} {tail}");
