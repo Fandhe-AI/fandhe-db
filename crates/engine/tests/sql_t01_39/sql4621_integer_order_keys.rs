@@ -176,6 +176,23 @@ fn grouped_order_by_expression_uses_integer_division() {
     assert_eq!(column(&r, 0), vec![Some(2), Some(1)]);
 }
 
+/// 疑似列 `id` の `sum`／`min`／`max` を読む集計文の式 `ORDER BY` は、`DISTINCT ON` が無ければ
+/// 浮動小数のまま受理し、`DISTINCT ON` を付けると `22000`。
+#[test]
+fn grouped_order_by_over_pseudo_id_aggregates_keeps_float_binding() {
+    let (core, _g) = setup("sql4621-pseudo-id");
+    for agg in ["sum", "max", "min"] {
+        let key = format!("{agg}(id) / 2");
+        let body = format!("a, count(*) FROM t GROUP BY a ORDER BY {key}, a");
+        // 1 組 1 行なので `id` 順になる（整数除算なら `id` 2 と 3 が同じ値になり逆順）。
+        let r = query(&core, "t1", &format!("SELECT {body}"));
+        assert_eq!(column(&r, 0), A.to_vec(), "{key}");
+        let sql = format!("SELECT DISTINCT ON ({key}) {body}");
+        let err = run(&core, "t1", &sql).expect_err(&sql);
+        assert_eq!(err.wire_code(), "22000", "{sql}");
+    }
+}
+
 /// `SELECT DISTINCT ON`／`ORDER BY` の「列名 + 算術演算子」のキー。
 #[test]
 fn column_arithmetic_keys_are_accepted_with_direction_and_window() {

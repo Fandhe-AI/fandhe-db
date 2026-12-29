@@ -556,6 +556,14 @@ fn literal_errors_and_unsupported_forms_fail_closed() {
         code(&core, &mut s, "SELECT id FROM ev ORDER BY v * 2 LIMIT 5"),
         "0A000"
     );
+    assert_eq!(
+        code(
+            &core,
+            &mut s,
+            "SELECT id, count(*) FROM ev GROUP BY id ORDER BY max(v) - min(v)"
+        ),
+        "0A000"
+    );
     // 列名 `interval` は引き続き使える。
     ok(
         &core,
