@@ -19881,7 +19881,7 @@ fn tokens_contain_group_by(tokens: &[Token]) -> bool {
 }
 
 /// トークン列にウィンドウ項目の目印 `) OVER (` の並びがあるか（同上）。
-fn tokens_contain_window_over(tokens: &[Token]) -> bool {
+pub(crate) fn tokens_contain_window_over(tokens: &[Token]) -> bool {
     tokens.windows(3).any(|w| {
         matches!(w[0], Token::Punct(')'))
             && matches!(&w[1], Token::Ident(name) if name.eq_ignore_ascii_case("OVER"))
@@ -28310,6 +28310,11 @@ fn looks_like_aggregate_select(tokens: &[Token]) -> bool {
 /// `)`・`;`・文末・`GROUP`／`OFFSET`／`FETCH`／`AS` ではない）のときだけ真。サブクエリ内の
 /// `HAVING` は深さ 1 以上のため対象外（従来どおり）。
 fn has_top_level_having_clause(tokens: &[Token]) -> bool {
+    top_level_having_position(tokens).is_some()
+}
+
+/// [`has_top_level_having_clause`] が句と認める `HAVING` の添字。
+pub(crate) fn top_level_having_position(tokens: &[Token]) -> Option<usize> {
     let mut depth = 0usize;
     for (i, token) in tokens.iter().enumerate() {
         match token {
@@ -28318,7 +28323,12 @@ fn has_top_level_having_clause(tokens: &[Token]) -> bool {
             Token::Ident(name) if depth == 0 && name.eq_ignore_ascii_case("HAVING") && i > 0 => {
                 let prev_ends_expr = match tokens.get(i - 1) {
                     Some(Token::Ident(prev)) => !prev.eq_ignore_ascii_case("AS"),
-                    Some(Token::Number(_) | Token::StringLiteral(_) | Token::Punct(')')) => true,
+                    Some(
+                        Token::Number(_)
+                        | Token::StringLiteral(_)
+                        | Token::Param(_)
+                        | Token::Punct(')'),
+                    ) => true,
                     _ => false,
                 };
                 let next_starts_expr = match tokens.get(i + 1) {
@@ -28335,13 +28345,13 @@ fn has_top_level_having_clause(tokens: &[Token]) -> bool {
                     _ => false,
                 };
                 if prev_ends_expr && next_starts_expr {
-                    return true;
+                    return Some(i);
                 }
             }
             _ => {}
         }
     }
-    false
+    None
 }
 
 /// 集計形の枝を [`SetTree::AggregateBranch`] へ組み立てる。FROM は通常の集計 SELECT と
@@ -34915,7 +34925,7 @@ fn distinct_on_explain_unsupported() -> SqlSurfaceError {
 }
 
 /// 文の最上位（括弧の外）に `GROUP BY` があるか。サブクエリ内の `GROUP BY` は数えない。
-fn has_top_level_group_by(tokens: &[Token]) -> bool {
+pub(crate) fn has_top_level_group_by(tokens: &[Token]) -> bool {
     let mut depth = 0usize;
     tokens.windows(2).any(|w| match w {
         [Token::Punct('('), _] => {

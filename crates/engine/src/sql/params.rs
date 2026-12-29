@@ -2389,6 +2389,22 @@ pub(crate) fn expr_param_segments(tokens: &[Token]) -> Vec<ExprSegment> {
     ParamLayout::build(tokens).segments
 }
 
+/// ウィンドウ項目を持ち最上位の `GROUP BY` が無い `SELECT` で、`HAVING` より後ろにある `$n` の番号。
+fn window_having_param(tokens: &[Token]) -> Option<u16> {
+    use crate::sql::allowlist as al;
+    if !matches!(tokens.first(), Some(Token::Keyword(Keyword::Select)))
+        || !al::tokens_contain_window_over(tokens)
+        || al::has_top_level_group_by(tokens)
+    {
+        return None;
+    }
+    let having = al::top_level_having_position(tokens)?;
+    tokens.get(having..)?.iter().find_map(|t| match t {
+        Token::Param(n) => Some(*n),
+        _ => None,
+    })
+}
+
 /// `tokens` 中の `Token::Param` がすべて許可位置に収まっていることを検証し、
 /// 文が要求するパラメータ数（最大の `$n` 番号。1 始まり。`$n` が 1 つも
 /// 無ければ 0）を返す。
@@ -2582,6 +2598,14 @@ pub fn validate_param_positions(tokens: &[Token]) -> Result<u16, SqlSurfaceError
         return Err(SqlSurfaceError::unsupported(
             "parameter placeholders are not supported in EXPLAIN of INSERT statements",
         ));
+    }
+
+    // Issue #4622: `GROUP BY` の無いウィンドウ併用文は `WHERE` 領域が `HAVING` の中まで延び、
+    // `HAVING` 内の `$n` は Describe のダミー値で失敗する。`GROUP BY` がある文と同じく拒否する。
+    if let Some(n) = window_having_param(tokens) {
+        return Err(SqlSurfaceError::unsupported(format!(
+            "parameter placeholder ${n} is not supported at this position"
+        )));
     }
 
     // パターン 4（WHERE 等価）の受理範囲は [`where_region`] が単一情報源として
