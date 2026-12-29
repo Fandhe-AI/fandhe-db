@@ -452,16 +452,18 @@ fn accepted_bodies_match_the_literal_form_in_both_protocols() {
     let mut s = session_for("alice");
     let mut t = core.new_session_transaction();
     let join = "FROM ns AS x JOIN ns AS y USING (id)";
-    for (path, schema, array) in [
-        ("public", "'public'", "'public'"),
-        ("s0, public", "'s0'", "'s0','public'"),
+    for (path, schema, any_rows) in [
+        ("public", "'public'", "rows [[SignedInteger(1)]]"),
+        (
+            "s0, public",
+            "'s0'",
+            "rows [[SignedInteger(1)], [SignedInteger(2)]]",
+        ),
     ] {
         set_path(&core, &mut s, path);
+        let mut cases = Vec::new();
         for template in [
             format!("SELECT * FROM (SELECT x.id {join} WHERE x.nspname = @one) AS d"),
-            "SELECT ns.id FROM ns JOIN (SELECT x.id FROM ns AS x JOIN ns AS y \
-             ON x.id = y.id AND y.nspname = ANY (@all)) AS d USING (id) ORDER BY ns.id LIMIT 5"
-                .to_string(),
             format!(
                 "SELECT * FROM (SELECT x.id, row_number() OVER (ORDER BY x.id) AS rn {join} \
                  WHERE x.nspname = @one) AS d"
@@ -471,19 +473,22 @@ fn accepted_bodies_match_the_literal_form_in_both_protocols() {
                  JOIN ns AS b USING (id)) AS d"
             ),
         ] {
-            let sql = template
-                .replace("@one", "current_schema()")
-                .replace("@all", "current_schemas(false)");
-            let literal = template
-                .replace("@one", schema)
-                .replace("@all", &format!("ARRAY[{array}]"));
-            // 定数を書いた形を受理しない文法の葉は、行だけを期待値と比べる。
+            let sql = template.replace("@one", "current_schema()");
+            let want = run(&core, &mut s, &template.replace("@one", schema));
+            assert!(want.starts_with("rows [["), "{path}: {sql}: {want}");
+            cases.push((sql, want));
+        }
+        // 定数の配列を書いた `ANY` はこの位置で受理しないため、期待する行を直接書く。
+        cases.push((
+            "SELECT ns.id FROM ns JOIN (SELECT x.id FROM ns AS x JOIN ns AS y \
+             ON x.id = y.id AND y.nspname = ANY (current_schemas(false))) AS d USING (id) \
+             ORDER BY ns.id LIMIT 5"
+                .to_string(),
+            any_rows.to_string(),
+        ));
+        for (sql, want) in cases {
             let simple = run(&core, &mut s, &sql);
-            assert!(simple.starts_with("rows [["), "{path}: {sql}: {simple}");
-            let want = run(&core, &mut s, &literal);
-            if want.starts_with("rows") {
-                assert_eq!(simple, want, "{path}: {sql}");
-            }
+            assert_eq!(simple, want, "{path}: {sql}");
             assert_eq!(
                 verdict(&wire_ext(&core, "alice", &mut s, &mut t, &sql)),
                 simple,
