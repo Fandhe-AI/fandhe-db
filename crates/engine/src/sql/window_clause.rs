@@ -66,6 +66,11 @@ fn is_ident(t: Option<&Token>, word: &str) -> bool {
     matches!(t, Some(Token::Ident(s)) if s.eq_ignore_ascii_case(word))
 }
 
+/// 名前の位置の識別子。引用付きの語（`"null"` 等）も名前になる。
+fn name_at(t: Option<&Token>) -> Option<&str> {
+    t.and_then(super::relation_name::unqualified_ident_name)
+}
+
 /// `OVER (` の直後が窓名ではなく窓指定の語（または名前になりえないトークン）か。
 fn is_spec_word(t: Option<&Token>) -> bool {
     match t {
@@ -144,7 +149,7 @@ fn is_scope_open(tokens: &[Token], open: usize) -> bool {
             && matches!(tokens.get(k + 1), Some(Token::Keyword(Keyword::From))))
         || (is_ident(tokens.get(k), "INSERT") && is_ident(tokens.get(k + 1), "INTO"))
         || (is_ident(tokens.get(k), "UPDATE")
-            && matches!(tokens.get(k + 1), Some(Token::Ident(_)))
+            && name_at(tokens.get(k + 1)).is_some()
             && is_ident(tokens.get(k + 2), "SET"))
 }
 
@@ -287,7 +292,7 @@ fn statement_verb_position(branch: &[Token]) -> Option<usize> {
         p += 1;
     }
     loop {
-        if !matches!(branch.get(p), Some(Token::Ident(_))) {
+        if name_at(branch.get(p)).is_none() {
             return None;
         }
         p += 1;
@@ -318,7 +323,7 @@ fn statement_verb_position(branch: &[Token]) -> Option<usize> {
                     Some(Token::Keyword(Keyword::Select)) => break,
                     Some(Token::Punct(',')) => {
                         let after_name = branch.get(p + 2);
-                        if matches!(branch.get(p + 1), Some(Token::Ident(_)))
+                        if name_at(branch.get(p + 1)).is_some()
                             && (matches!(after_name, Some(Token::Punct('(')))
                                 || is_ident(after_name, "AS"))
                         {
@@ -388,7 +393,7 @@ fn process_branch(branch: &[Token], budget: &mut usize) -> Result<Vec<Token>, Sq
         d0.iter().copied().find(|&i| {
             i > f
                 && is_ident(branch.get(i), "WINDOW")
-                && matches!(branch.get(i + 1), Some(Token::Ident(_)))
+                && name_at(branch.get(i + 1)).is_some()
                 && is_ident(branch.get(i + 2), "AS")
         })
     });
@@ -398,7 +403,7 @@ fn process_branch(branch: &[Token], budget: &mut usize) -> Result<Vec<Token>, Sq
     // なってしまうため、除去せず拒否する（fail-closed。INSERT ... SELECT の SELECT 部も同様）。
     let has_window_clause = d0.iter().copied().any(|i| {
         is_ident(branch.get(i), "WINDOW")
-            && matches!(branch.get(i + 1), Some(Token::Ident(_)))
+            && name_at(branch.get(i + 1)).is_some()
             && is_ident(branch.get(i + 2), "AS")
     });
     if has_window_clause {
@@ -432,9 +437,8 @@ fn process_branch(branch: &[Token], budget: &mut usize) -> Result<Vec<Token>, Sq
             }
             let mut p = w + 1;
             loop {
-                let name = match branch.get(p) {
-                    Some(Token::Ident(n)) => n.clone(),
-                    _ => return Err(SqlSurfaceError::unsupported("malformed WINDOW clause")),
+                let Some(name) = name_at(branch.get(p)).map(str::to_string) else {
+                    return Err(SqlSurfaceError::unsupported("malformed WINDOW clause"));
                 };
                 if !is_ident(branch.get(p + 1), "AS")
                     || !matches!(branch.get(p + 2), Some(Token::Punct('(')))
@@ -488,9 +492,9 @@ struct Parts<'a> {
 fn split_spec(inner: &[Token]) -> Result<Parts<'_>, SqlSurfaceError> {
     let mut start = 0;
     let mut refname = None;
-    if let Some(Token::Ident(n)) = inner.first() {
+    if let Some(n) = name_at(inner.first()) {
         if !is_spec_word(inner.first()) {
-            refname = Some(n.as_str());
+            refname = Some(n);
             start = 1;
         }
     }
@@ -652,14 +656,14 @@ fn referenced_definitions(defs: &[Def], head: &[Token], tail: &[Token]) -> Vec<b
             if !is_call_over(tokens, i) {
                 continue;
             }
-            match tokens.get(i + 1) {
-                Some(Token::Ident(n)) => mark(n, &mut used),
-                Some(Token::Punct('(')) if !is_spec_word(tokens.get(i + 2)) => {
-                    if let Some(Token::Ident(n)) = tokens.get(i + 2) {
-                        mark(n, &mut used);
-                    }
+            if let Some(n) = name_at(tokens.get(i + 1)) {
+                mark(n, &mut used);
+            } else if matches!(tokens.get(i + 1), Some(Token::Punct('(')))
+                && !is_spec_word(tokens.get(i + 2))
+            {
+                if let Some(n) = name_at(tokens.get(i + 2)) {
+                    mark(n, &mut used);
                 }
-                _ => {}
             }
         }
     }
@@ -714,8 +718,8 @@ fn replace_refs(
             continue;
         }
         match tokens.get(i + 1) {
-            Some(Token::Ident(name)) => {
-                let def = find_def(defs, name)?;
+            Some(name_token) if name_at(Some(name_token)).is_some() => {
+                let def = find_def(defs, name_at(Some(name_token)).unwrap_or_default())?;
                 charge(budget, def.spec_len())?;
                 let spec = def.spec();
                 out.push(t.clone());
