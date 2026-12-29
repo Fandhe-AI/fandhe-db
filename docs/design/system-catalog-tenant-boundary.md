@@ -319,7 +319,7 @@ PostgreSQL 17.11（`scripts/pg17_compare/srf_call_forms/`。派生表の形は `
 | `ORDER BY`・`LIMIT` を持つ集合返却関数の本文、または JOIN の窓の本文を持つ派生表を JOIN の入力にする | 受理 | 0A000 |
 | 派生表の本文に置いた `LATERAL` 語つきの `unnest`・系列 | 受理 | 0A000 |
 | 派生表の本文の `SELECT *` で列名が重複する形 | 受理 | 0A000 |
-| `unnest` を持つ派生表の本文の `SELECT *` に、入れ子の派生表・CTE・ビュー・マテリアライズドビューを含む形 | 受理 | 0A000 |
+| `unnest` を持つ派生表の本文の `SELECT *` に、入れ子の派生表・CTE を含む形と、ビューを `unnest` の引数にする形 | 受理 | 0A000 |
 | 派生表の本文の `unnest` で、派生表の件数か入れ子の段数が上限を超える形 | 受理 | 54000 |
 | 評価後射影形の本文を持つ派生表の外側の、`array_agg` の `DISTINCT`・`FILTER`・式の引数やキー、`string_agg`・`json_agg`・`jsonb_agg`・分散 | 受理 | 42601 |
 | 評価後射影形の本文を持つビュー・`WITH`、データ変更 CTE の外側の `array_agg`・bool 系の集計 | 受理 | 42601 |
