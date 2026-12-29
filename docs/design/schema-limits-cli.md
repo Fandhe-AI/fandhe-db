@@ -1,9 +1,9 @@
-# スキーマ定義系 3 上限の起動時設定（CLI）
+# スキーマ定義系の上限の起動時設定（CLI）
 
 ## ステータス・対象
 
 - ステータス: 採用（Issue #1548・SQL-46 のポインタのみ。spec 本文は転記しない）
-- 対象フラグ: `--max-table-columns`・`--max-array-elements`・`--max-enum-labels`
+- 対象フラグ: `--max-table-columns`・`--max-array-elements`・`--max-enum-labels`。Issue #4551 で `--max-catalog-objects-per-tenant`・`--max-public-catalog-objects` を追加
 - 前提: 列数上限の定数は Issue #1518 で `catalog::MAX_COLUMN_COUNT` に一本化済み（[column-count-limit-consolidation.md](column-count-limit-consolidation.md)）
 
 ## 背景
@@ -21,7 +21,16 @@
 | D5 | `<型>[]`（要素数省略）は設定値を要素数上限にする。構文段が省略情報を失わないよう `ValidatedCreateTable::array_len_defaulted` で実行段へ運ぶ。ADD COLUMN・ALTER COLUMN TYPE は `to_static_column_type_with_array_default` に設定値を渡す |
 | D6 | 値の運搬は `DmlLimits` と同型。`engine::schema_limits::SchemaLimits`（フィールド非公開・ハード上限で飽和）を `EngineCore::with_schema_limits` で注入する。範囲検証は engine の `validate_*` に一本化し、wire-server は CLI 文字列を厳密パースして渡すだけ |
 
-## SQLSTATE（従来と同じ）
+## カタログオブジェクト数の上限（Issue #4551）
+
+| フラグ | 範囲（既定は上端） | 対象 |
+| ------ | ------------------ | ---- |
+| `--max-catalog-objects-per-tenant` | `1..=10000` | 1 テナントの全 SCHEMA の合計 |
+| `--max-public-catalog-objects` | `1..=10000` | 共有の `public` |
+
+ENUM 型・ビュー・索引・SEQUENCE・matview の種別ごとに適用する。下げる方向だけで、作成にだけ効く。判定は実行段ではなく、保存と同じ write txn の中で行う（D2・D3 とは判定位置が異なる）。設計は [schema-tenant-namespace.md](schema-tenant-namespace.md)「追記（Issue #4551）」。
+
+## SQLSTATE
 
 | 操作 | 超過時 |
 | ---- | ------ |
@@ -29,10 +38,11 @@
 | ADD COLUMN（物理スロット数が上限以上） | `54000` |
 | CREATE TYPE AS ENUM のラベル数 | `54000`（storage 呼び出しより前に判定。後だと `42601` に写像されるため） |
 | 配列 `[N]`（CREATE TABLE・ADD COLUMN・ALTER COLUMN TYPE） | `42601` |
+| ENUM 型・ビュー・索引・SEQUENCE・matview の数の超過（暗黙の SEQUENCE を含む） | `54000` |
 
 ## 既存データの保護
 
-上限を下げて再起動しても、すでに設定値を超える列数・要素数・ラベル数を持つテーブル・型は読み出し・INSERT・DROP COLUMN 等がこれまでどおり動く。設定値を decode 経路に入れると `CorruptSchema` で読めなくなる（可用性の喪失）ため、設定値は定義が増える操作にだけ効かせる。
+上限を下げて再起動しても、すでに設定値を超える列数・要素数・ラベル数を持つテーブル・型は読み出し・INSERT・DROP COLUMN 等がこれまでどおり動く。オブジェクト数の上限を下げた場合も、既存のオブジェクトは読めて使え、削除できる。上限より多いオブジェクトを持つ論理ダンプを下げた構成へ復元すると、超過した文は `54000` になる。設定値を decode 経路に入れると `CorruptSchema` で読めなくなる（可用性の喪失）ため、設定値は定義が増える操作にだけ効かせる。
 
 ## 上限を引き上げる場合の障害（対象外）
 

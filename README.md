@@ -156,6 +156,7 @@ cargo run -p fandhe-db-wire-server -- --users <ユーザーストアのパス> -
   [--max-dml-affected-rows <1-1000000>] [--max-insert-rows <1-1000000>] \
   [--batch-max-files <1-1000000>] \
   [--max-table-columns <1-256>] [--max-array-elements <1-1024>] [--max-enum-labels <1-256>] \
+  [--max-catalog-objects-per-tenant <1-10000>] [--max-public-catalog-objects <1-10000>] \
   [--max-scanned-rows <1-1000000>] \
   [--max-group-by-columns <1-8>] [--max-groups <1-10000>] \
   [--max-temp-tables <1-64>] [--max-temp-bytes <1-67108864>] \
@@ -698,6 +699,14 @@ NoSQL `insert` の `rows[]`・`COPY FROM STDIN` には効きません。Issue #3
 配列の `[N]` 宣言は `42601` です。`<型>[]`（要素数省略）は設定値を要素数上限にします。範囲外・非数値・
 値欠落・2 回目以降の重複指定は fail-closed で起動エラーです。上限を引き上げることはできません
 （詳細: [docs/design/schema-limits-cli.md](docs/design/schema-limits-cli.md)）。
+
+`--max-catalog-objects-per-tenant <N>`・`--max-public-catalog-objects <N>`（既定 10,000・範囲 `1`〜`10,000`）
+（Issue #4551・SQL-46）は、ENUM 型・ビュー・索引・SEQUENCE・matview の数の上限を、テナントの全 SCHEMA の
+合計と共有の `public` のそれぞれについて**下げる方向だけ**設定します。値は 5 種別それぞれに適用し、超過する
+作成は `54000` です。既存のオブジェクトは上限を超えていても読めて使え、削除できます。上限より多い
+オブジェクトを持つ論理ダンプを下げた構成へ復元すると、超過した文は `54000` になります。全体のハード上限
+（種別ごとに 10,000）は残るため、既定のままでは 1 テナントが使い切れます。テナントを分離するには、
+「単位の上限 × テナント数」が全体の上限に収まる値を指定してください。
 
 `--max-scanned-rows <N>`（既定・ハード上限 1,000,000・範囲 `1`〜`1,000,000`）（Issue #1549・SQL-46）は、
 1 文あたりの総走査行数上限を、プロセス全体に対して起動時に**下げる方向だけ**設定します（未指定は

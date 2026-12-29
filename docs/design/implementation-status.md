@@ -4864,3 +4864,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 走査の `ORDER BY` で「列名 + 算術演算子」始まりのキーを受理した。
 - テスト: `sql_t01_39/sql4621_integer_order_keys.rs`・`wire_sql/wire_sql25_distinct.rs`。PG17 照合: `scripts/pg17_compare/distinct_on/single_table_expr.scn`（差は実行時エラー前の列定義の有無だけ）。
 - 依存・`unsafe`・公開 API・CI の変更なし。残る差は `select-distinct-on.md` §11。
+
+## Issue #4551: カタログのオブジェクト数の上限をテナントと public ごとに設定する（SQL-46 のポインタ）
+
+- 起動フラグ `--max-catalog-objects-per-tenant`・`--max-public-catalog-objects`。判定は `crates/engine/src/catalog/object_count.rs`。
+- ENUM 型の数の上限の超過は `42601` から `54000` へ変わった（破壊的変更）。
+- 記録先: `schema-tenant-namespace.md`「追記（Issue #4551）」・`schema-limits-cli.md`・`enum-type-ddl.md`。
+- 依存・`unsafe`・CI の変更なし。
