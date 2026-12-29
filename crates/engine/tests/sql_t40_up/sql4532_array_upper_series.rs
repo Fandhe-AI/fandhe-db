@@ -435,13 +435,19 @@ fn other_parameters_with_a_derived_table_stay_unsupported() {
 fn current_schemas_inside_a_derived_table_is_evaluated() {
     let (core, _g) = world("sql4532-schemas", false);
     let mut s = session_for("alice");
-    for sql in [
-        "SELECT * FROM (SELECT current_schemas(true) FROM generate_series(1, 2)) AS r",
-        "SELECT * FROM (SELECT a.id FROM ns AS a JOIN ns AS b USING (id) \
-         WHERE a.nspname = ANY(current_schemas(true))) AS d",
+    let path = "Array(Text([Some(\"pg_catalog\"), Some(\"public\")]))";
+    for (sql, want) in [
+        (
+            "SELECT * FROM (SELECT current_schemas(true) FROM generate_series(1, 2)) AS r",
+            format!("rows [[{path}], [{path}]]"),
+        ),
+        (
+            "SELECT * FROM (SELECT a.id FROM ns AS a JOIN ns AS b USING (id) \
+             WHERE a.nspname = ANY(current_schemas(true))) AS d ORDER BY id",
+            "rows [[SignedInteger(1)]]".to_string(),
+        ),
     ] {
-        let out = run(&core, &mut s, sql);
-        assert!(out.starts_with("rows"), "{sql}: {out}");
+        assert_eq!(run(&core, &mut s, sql), want, "{sql}");
     }
 }
 

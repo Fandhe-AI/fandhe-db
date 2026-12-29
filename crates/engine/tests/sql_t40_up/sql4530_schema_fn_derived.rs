@@ -382,6 +382,9 @@ fn unsupported_positions_stay_rejected() {
          JOIN ns AS b USING (id)) AS d"
             .to_string(),
         "SELECT * FROM (SELECT unnest(current_schemas(false)) AS n FROM ns) AS d".to_string(),
+        "SELECT * FROM (SELECT s.r FROM generate_series(1, 2) AS s(r) \
+         WHERE (current_schemas(false))[1] = 'public') AS d"
+            .to_string(),
     ] {
         assert!(run(&core, &mut s, &sql).starts_with("42601|"), "{sql}");
     }
@@ -534,4 +537,82 @@ fn standalone_series_is_readable_in_a_transaction_without_ddl() {
         out,
         "rows [[SignedInteger(1), Text(\"s0\")], [SignedInteger(2), Text(\"public\")]]"
     );
+}
+
+/// 系列の本文の `WHERE` と、集計・`DISTINCT`・`ORDER BY`・`LIMIT` の併用は、簡易・拡張・Describe が
+/// 一致し、準備済み文も Execute 時点の `search_path` に従う。
+#[test]
+fn series_body_conditions_follow_the_path_in_both_protocols() {
+    let (core, _g) = world("sql4530-derived-series-where", false);
+    let mut s = session_for("alice");
+    let mut t = core.new_session_transaction();
+    let series = "FROM generate_series(1, 3) AS s(r)";
+    let on_s0 = "WHERE current_schema() = 's0'";
+    let any_s0 = "WHERE 's0' = ANY (current_schemas(false))";
+    let all = "rows [[SignedInteger(1)], [SignedInteger(2)], [SignedInteger(3)]]";
+    let desc = "rows [[SignedInteger(3)], [SignedInteger(2)], [SignedInteger(1)]]";
+    // (本文, path が `public` の行, path が `s0, public` の行)
+    let cases = [
+        (format!("SELECT s.r {series} {on_s0}"), "rows []", all),
+        (format!("SELECT s.r {series} {any_s0}"), "rows []", all),
+        (
+            format!("SELECT count(*) {series} {on_s0}"),
+            "rows [[Integer(0)]]",
+            "rows [[Integer(3)]]",
+        ),
+        (
+            format!("SELECT count(s.r) {series} {any_s0}"),
+            "rows [[Integer(0)]]",
+            "rows [[Integer(3)]]",
+        ),
+        (
+            format!("SELECT DISTINCT s.r {series} {on_s0}"),
+            "rows []",
+            all,
+        ),
+        (
+            format!("SELECT s.r {series} {on_s0} ORDER BY s.r DESC LIMIT 2"),
+            "rows []",
+            "rows [[SignedInteger(3)], [SignedInteger(2)]]",
+        ),
+        (
+            format!("SELECT s.r {series} ORDER BY current_schema(), s.r DESC"),
+            desc,
+            desc,
+        ),
+    ]
+    .map(|(body, public, s0)| {
+        let sql = format!("SELECT * FROM ({body}) AS d");
+        let prepared = core.parse_sql_prepared(&sql).expect("parse");
+        (sql, prepared, public, s0)
+    });
+    for path in ["public", "s0, public", "public"] {
+        set_path(&core, &mut s, path);
+        for (sql, prepared, public, s0) in &cases {
+            let want = if path == "public" { *public } else { *s0 };
+            assert_eq!(run(&core, &mut s, sql), want, "{path}: {sql}");
+            assert_eq!(
+                verdict(&wire_ext(&core, "alice", &mut s, &mut t, sql)),
+                want,
+                "{path}: {sql}"
+            );
+            let bound = core.bind_prepared(prepared, &[]).expect("bind");
+            assert_eq!(
+                verdict(&core.execute_parsed_in_session(&ctx("alice"), &mut s, &bound)),
+                want,
+                "{path}: {sql}"
+            );
+            let described = core
+                .describe_prepared_in_session(&s, prepared)
+                .expect("describe")
+                .expect("columns");
+            let outcome = core
+                .execute_sql_in_session(&ctx("alice"), &mut s, sql)
+                .expect("execute");
+            let engine::sql::SqlOutcome::Query(q) = outcome else {
+                panic!("query")
+            };
+            assert_eq!(described, q.columns, "{path}: {sql}");
+        }
+    }
 }
