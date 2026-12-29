@@ -15,6 +15,8 @@
   BREAKING CHANGE: 条件・集計の引数の中間の値が列の型の範囲を超えると `22003` になる。
   BREAKING CHANGE: 整数の算術を含む式索引・部分索引は、条件の絞り込みに使われず全走査になる（結果は正しい。`CHECK`・索引・関数の本体・ポリシーの式の計算はこれまでと同じ）。
   BREAKING CHANGE: `WHERE` の算術などの中に `2.0` のような整数値の小数リテラルを含む述語形の `UPDATE`・`DELETE` は、更新前の `OPERATION_ID` の再送が `23505` でなく `22023` になる（どちらも二重には適用しない）。`a / 2` と `a / 2.0` を別の内容として区別するため。
+- 失敗した明示トランザクションの Describe(Statement) と空文の Bind を PostgreSQL 17 に揃えた（Issue #4583・WIRE-11・SQL-31 ポインタ。[sql-cursor-with-hold.md](docs/design/sql-cursor-with-hold.md)「実装記録（#4583）」）。公開 API に `PreparedSql::returns_rows` を追加した。
+  BREAKING CHANGE: 失敗した Tx で受理していた、結果列を持つ文の Describe(Statement) と空文の Bind が `25P02` になる。`$n` を持つ文と Parse 時にセッション TimeZone を読んだ文は、Parse の時点で Describe できなかった主体には、結果列を持たなくても `25P02` になる。
 - 全テナントの表の合計が 1 万件を超えても、名前つき `SET CONSTRAINTS`・SEQUENCE の削除と改名・SEQUENCE を伴う `SET SCHEMA`・外部キーの参照先の検査・`DROP TABLE`・論理ダンプ・`Storage::list_tables` が失敗しないようにした（Issue #4550・TABLE-27 ポインタ。[schema-tenant-namespace.md](docs/design/schema-tenant-namespace.md)「追記（Issue #4550）」）。公開 API の形の変更はない。
 - 単一表の `DISTINCT ON`・`ORDER BY` と集計文の `ORDER BY` の整数の式キーを、整数除算で計算する（Issue #4621・SQL-25・SQL-42 ポインタ。PG17 との差は [select-distinct-on.md](docs/design/select-distinct-on.md) §11）。走査の `ORDER BY` で列名に `+ - * / %` が続くキーを受理した。公開 API の変更はない。
   BREAKING CHANGE: 整数の式キーで返る行数・代表・順序が変わる。これまで成功した文が、中間の値のあふれで `22003` になることがある。`ORDER BY <列> <算術演算子> ...` は `42601` でなく結果を返す（集合演算の全体と `INTERVAL` のキーは `0A000`。CTE の本文や集合演算の全体などの入口も、関数で始まるキーと同じ応答になる）。集計文の `ORDER BY` で numeric の集計を読む式は SQLSTATE が変わる（`sum(b) + 1` は `22000` から `0A000`）。`INTERVAL` の集計を読む式も同じく変わる（`max(iv) - min(iv)` は `22000` から `0A000`）。`REAL` どうしの演算の式キー（`r + r`・`r * r`）も、倍精度でなく単精度で計算する。丸めで組や順序が変わり得て、単精度の範囲を超えると `22003` になる。

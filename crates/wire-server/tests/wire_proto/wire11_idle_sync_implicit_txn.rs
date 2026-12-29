@@ -90,7 +90,7 @@ fn row(cells: &[&str]) -> Vec<Option<String>> {
     cells.iter().map(|c| Some((*c).to_string())).collect()
 }
 
-fn bind_with_params(portal: &str, statement: &str, values: &[&str]) -> Vec<u8> {
+pub(crate) fn bind_with_params(portal: &str, statement: &str, values: &[&str]) -> Vec<u8> {
     let mut body = Vec::new();
     body.extend_from_slice(portal.as_bytes());
     body.push(0);

@@ -71,6 +71,7 @@ mod sql80_txn_matview_generation_reuse;
 mod sql80_txn_object_ddl;
 mod sql80_txn_table_ddl;
 mod wire11_bind_execute_sync;
+mod wire11_failed_txn_describe_statement;
 mod wire11_idle_sync_implicit_txn;
 mod wire11_message_limits;
 mod wire11_parse_describe;
