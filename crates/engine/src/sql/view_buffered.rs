@@ -46,7 +46,7 @@ use super::order_value::{
     NullPlacement, OrderValue,
 };
 use super::parser::{BoundAggregate, BoundOrderKey, BoundOrderTarget, BoundScan, BoundWindowItem};
-use super::udf_call::{Expr, ExprValue, UdfRegistry};
+use super::udf_call::{BinOp, Expr, ExprValue, UdfRegistry};
 use super::window::{window_result_type, CellWindowEvaluator};
 
 /// 列メタデータの名前（疑似列 `id` は `"id"`）。
@@ -687,7 +687,12 @@ fn check_equality_operand_types(
     };
     for item in items {
         let SelectItem::Expr {
-            expr: Expr::Binary { lhs, rhs, .. },
+            expr:
+                Expr::Binary {
+                    op: BinOp::Eq,
+                    lhs,
+                    rhs,
+                },
             ..
         } = item
         else {

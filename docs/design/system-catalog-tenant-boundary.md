@@ -619,12 +619,14 @@ pgjdbc の `TypeInfoCache`（REL42.7.8、`TypeInfoCache.java` の L253-266・L41
 - **JOIN の選択リストの等値**（`sql/allowlist/join_select_expr.rs`）: 最上位の `SELECT` の JOIN（派生表を含んでよい）で、
   列参照 `[AS 別名]` と `<列参照> = <定数> [AS 別名]` だけの選択リストを受理する。
   - 定数: 文字列・符号付き整数のリテラル。型変換は `text`・`varchar`・`smallint`・`integer`・`bigint` を 1 つまで
+    （符号付きの整数には付けられない。PostgreSQL は `::` を符号より先に結合する）
   - 比べる列の型: `text`・`varchar`・`character(n)`・`smallint`・`integer`・`bigint`。ほかの型と、`character(n)` と
     `varchar` の定数の組は固定の `0A000`
   - 結果: 型は `boolean`、別名が無い列名は `?column?`、NULL の行は NULL
   - 併用できない形（従来の応答のまま）: ほかの演算子・式・関数・`$n`、`*`・`DISTINCT`・集計・`GROUP BY`・`HAVING`・
     窓関数・集合演算・`LATERAL`、式の項目を指す `ORDER BY`（別名・序数）。`EXPLAIN`・ビュー・CTAS・`DECLARE`・
     `INSERT ... SELECT`・`WITH` の主クエリ・派生表の本文にも書けない
+  - 一時表を読む JOIN は固定の `0A000`
   - 読み取り権限・RLS は本文の JOIN が読む表すべてに掛かる。非バイト列順の照合の列を持つ表を読む文は固定の `0A000`
   - 形を狭める理由: 結果が 1 行あたり固定長の真偽値になり、式の評価中の行ごとの可変長の確保が共有予算の外に出ない
   - pgjdbc の版の境界（2026-12-29 確認）: 系列を使う `TypeInfoCache` の形は REL42.7.14 まで。42.7.15 は
@@ -660,6 +662,9 @@ pgjdbc の `TypeInfoCache`（REL42.7.8、`TypeInfoCache.java` の L253-266・L41
 | JOIN の選択リストの `BOOLEAN` などの列との比較、`character(n) = <定数>::varchar` | 受理 | `0A000` |
 | JOIN の選択リストの `<>`・逆順・列どうし・小数の定数・`$n`・式の項目を指す `ORDER BY` | 受理 | `42601` |
 | JOIN でない `SELECT` の選択リストの比較 | 受理 | `42601` |
+| 一時表を読む JOIN の選択リストの比較 | 受理 | `0A000` |
+| JOIN の選択リストで比較と `*`・`<別名>.*` を併用 | 受理 | `42601` |
+| JOIN の選択リストの `-<整数>::<型>`（`-5::integer` など、PostgreSQL が値を返す組） | 受理 | `42601` |
 
 - **名前による拒否**: 系列の派生表の本文は、`current_schema`・`current_schemas` という識別子があれば呼び出しの形かを
   区別せず `0A000` にする。同じ名前の別名・列参照も拒否する（受け入れる限界）。

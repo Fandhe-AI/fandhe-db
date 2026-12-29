@@ -66,13 +66,13 @@ fn pgjdbc_type_info_shapes_return_pg_rows() {
     );
     for (sql, expected) in [
         (
-            pgjdbc(SQL_TYPE_HEAD, " ORDER BY sp.r, pty.oid DESC "),
+            pgjdbc(SQL_TYPE_HEAD, " ORDER BY sp.r, pty.oid DESC ;"),
             all.clone(),
         ),
         (
             pgjdbc(
                 SQL_TYPE_HEAD,
-                " WHERE typname = 'a'  ORDER BY sp.r, pty.oid DESC ",
+                " WHERE typname = 'a'  ORDER BY sp.r, pty.oid DESC ;",
             ),
             format!(
                 "rows [{}, {}]",
@@ -106,12 +106,13 @@ fn pgjdbc_shapes_bind_parameters_like_literals() {
     for (column, value, literal, declared) in [
         ("typname", "a", "'a'", None),
         ("typname", "a", "'a'", Some(DeclaredParamType::Text)),
+        ("typname", "a", "'a'", Some(DeclaredParamType::Varchar)),
         ("pty.oid", "100", "100", None),
         ("pty.oid", "100", "100", Some(DeclaredParamType::Int8)),
     ] {
         let sql = pgjdbc(
             SQL_TYPE_HEAD,
-            &format!(" WHERE {column} = $1  ORDER BY sp.r, pty.oid DESC "),
+            &format!(" WHERE {column} = $1  ORDER BY sp.r, pty.oid DESC ;"),
         );
         let literal_sql = sql.replace("$1", literal);
         let expected = run(&core, &mut s, &literal_sql);
@@ -463,7 +464,7 @@ fn other_tenants_do_not_change_the_answer() {
 }
 
 /// 一時表の JOIN の式の項目は受理していない。
-// tracked: #4532
+// intentional: docs/design/system-catalog-tenant-boundary.md
 #[test]
 fn temporary_tables_stay_unsupported() {
     let (core, _g) = world("sql4532-eq-temp", false);
@@ -481,4 +482,65 @@ fn temporary_tables_stay_unsupported() {
         "SELECT a.s = 'a' FROM ta a JOIN tb b ON a.id = b.id",
     );
     assert!(out.starts_with("0A000|"), "{out}");
+}
+
+#[test]
+fn signed_and_oversized_constants_never_match_wrongly() {
+    let (core, _g) = world("sql4532-eq-signed", false);
+    auto(
+        &core,
+        "alice",
+        "CREATE TABLE w (id BIGINT PRIMARY KEY, big BIGINT)",
+    );
+    auto(
+        &core,
+        "alice",
+        "INSERT INTO w (id, big) VALUES (1, 9007199254740992)",
+    );
+    let mut s = session_for("alice");
+    let j = "FROM w a JOIN w b ON a.id = b.id";
+    for item in [
+        "a.big = 9007199254740993::bigint",
+        "a.big = '9007199254740993'::bigint",
+        "a.big = '9007199254740993'",
+        "a.big = 9007199254740993",
+    ] {
+        let out = run(&core, &mut s, &format!("SELECT {item} {j}"));
+        assert!(!out.contains("Bool(true)"), "{item}: {out}");
+    }
+    // PostgreSQL は符号より先に `::` を結合するため、符号付きの定数の型変換は受理しない。
+    for item in [
+        "a.s = -5::text",
+        "a.sm = -32768::smallint",
+        "a.n = -5::integer",
+    ] {
+        let out = run(&core, &mut s, &join_v(item));
+        assert!(out.starts_with("42601|"), "{item}: {out}");
+    }
+}
+
+/// 派生表を先頭にした FROM、`current_schema()` の条件との併用。`a.*` との併用は受理しない。
+#[test]
+fn derived_first_and_schema_function_where() {
+    let (core, _g) = world("sql4532-eq-first", false);
+    let mut s = session_for("alice");
+    assert_eq!(
+        run(
+            &core,
+            &mut s,
+            "SELECT d.x = 'a' FROM (SELECT p.typname AS x, p.id AS i FROM pty p \
+             JOIN pns n ON p.typnamespace = n.oid) AS d JOIN v ON v.id = d.i ORDER BY v.id"
+        ),
+        "rows [[Bool(true)], [Bool(true)]]"
+    );
+    assert_eq!(
+        run(
+            &core,
+            &mut s,
+            "SELECT a.typname = 'a' FROM pty a JOIN pns n ON a.typnamespace = n.oid \
+             WHERE n.nspname = current_schema()"
+        ),
+        "rows [[Bool(true)]]"
+    );
+    assert!(run(&core, &mut s, &join_v("a.*, a.s = 'a'")).starts_with("42601|"));
 }

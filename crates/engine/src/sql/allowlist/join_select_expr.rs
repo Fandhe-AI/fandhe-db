@@ -52,6 +52,10 @@ fn parse_constant(tokens: &[Token]) -> Option<(Expr, &[Token])> {
     let Some((Token::TypeCast, after)) = rest.split_first() else {
         return Some((value, rest));
     };
+    // PostgreSQL の `::` は単項の `-` より先に結合するため、符号付きの定数の型変換は受理しない。
+    if used != 1 {
+        return None;
+    }
     let mut pos = 0;
     let ty = crate::sql::cast::parse_cast_type(after, &mut pos).ok()?;
     if !matches!(
