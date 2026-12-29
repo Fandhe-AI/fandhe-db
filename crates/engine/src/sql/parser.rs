@@ -10892,12 +10892,11 @@ enum ResolvedScanOrderKey<'a> {
 }
 
 /// 式キーを含む広域取得 `ORDER BY`（[`crate::sql::allowlist::ScanOrderKey`]）を束縛する
-/// （Issue #1188・SQL-26）。列名キーは [`bind_scalar_order_by`] を共有し、式キーは
-/// [`crate::sql::udf_call::bind_expr`]（未知関数・型不整合・未知列は既存の束縛エラー）で
-/// 束縛してステップ列へコンパイルする。戻り値の第 2 要素が
-/// [`BoundOrderTarget::Expr`] の添字先。Issue #1540（SQL-42）で、別名解決済みキー
-/// （[`ResolvedScanOrderKey`]）を受け取る形に広げた。別名の式は束縛済みの式を再利用し、
-/// ノード予算を再消費しない。
+/// （SQL-26）。戻り値の第 2 要素が [`BoundOrderTarget::Expr`] の添字先。
+///
+/// - 列名キーは [`bind_scalar_order_by`] を共有する
+/// - 式キーは投影と同じ型付き算術で束縛し、整数の除算を整数のまま評価する
+/// - 別名の式は束縛済みの式を再利用し、ノード予算を再消費しない
 fn bind_scan_order_keys(
     keys: &[ResolvedScanOrderKey<'_>],
     schema: &TableSchema,
@@ -10985,7 +10984,7 @@ fn bind_scan_order_keys(
                                 }
                             }
                             // 内側の式に非バイト列順の列が混じれば束縛側の `0A000` が拒否する。
-                            let (be, ty) = crate::sql::udf_call::bind_order_expr(
+                            let (be, ty, _) = crate::sql::udf_call::bind_projection_expr_json_ok(
                                 bind_target,
                                 schema,
                                 udfs,
@@ -13541,9 +13540,28 @@ fn bind_group_by_clause(
                         continue;
                     }
                 }
-                let rewritten = rewrite_group_row_idents(expr, &resolve_having)?;
-                // `DISTINCT ON` は出力列と同じ値で同一性を比べるため、投影と同じ精密な束縛にする。
-                let (bound, ty) = if clause.distinct_on_keys > 0 {
+                // 精密な行ビューが式で扱えない集計（疑似列 `id` の `sum`／`min`／`max`）を読むか。
+                let loose_only = std::cell::Cell::new(false);
+                let rewritten = rewrite_group_row_idents(expr, &|name| {
+                    let target = resolve_having(name)?;
+                    if let OrderTarget::Aggregate(item) = target {
+                        let column = keys.len().saturating_add(item);
+                        let is_opaque = |s: &TableSchema| {
+                            s.columns
+                                .get(column)
+                                .is_some_and(|c| c.ty == EXPR_UNSUPPORTED_COLUMN_TYPE)
+                        };
+                        if is_opaque(&precise_view_schema) && !is_opaque(&view_schema) {
+                            loose_only.set(true);
+                        }
+                    }
+                    Ok(target)
+                })?;
+                // 序数キーと同じく投影と同じ束縛にし、整数の除算を整数のまま評価する。
+                // `DISTINCT ON` の無い文が上の集計を読む場合だけ、f64 の束縛で受理を保つ。
+                let (bound, ty) = if loose_only.get() && clause.distinct_on_keys == 0 {
+                    crate::sql::udf_call::bind_expr(&rewritten, &view_schema, udfs, node_budget)?
+                } else {
                     let (bound, ty, _) = crate::sql::udf_call::bind_aggregate_projection_expr_top(
                         &rewritten,
                         &precise_view_schema,
@@ -13551,8 +13569,6 @@ fn bind_group_by_clause(
                         node_budget,
                     )?;
                     (bound, ty)
-                } else {
-                    crate::sql::udf_call::bind_expr(&rewritten, &view_schema, udfs, node_budget)?
                 };
                 let kind = order_kind_for_expr_type(ty)?;
                 crate::sql::udf_call::mark_referenced_scalar_columns(&bound, &mut group_row_mask);

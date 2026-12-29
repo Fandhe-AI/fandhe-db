@@ -966,3 +966,118 @@ fn distinct_on_join_group_by_keys_over_simple_and_extended() {
         assert_eq!(read_ready_for_query_status(&mut stream), b'I', "{sql}");
     }
 }
+
+/// `t(embedding VECTOR(2), a INTEGER, b BIGINT)`。id 1..=8 の `a` は 3, 2, -1, 0, 1, -2, -3, NULL。
+/// `b` は id 1 が `2^53`（倍精度で正確に運べる上限）、ほかは `a` と同じ。
+fn integer_key_stream() -> (std::net::TcpStream, temp_db::CleanupGuard) {
+    let path = temp_db::unique_db_path("wire-sql4621-keys");
+    let guard = temp_db::CleanupGuard(path.clone());
+    let storage = Storage::open(&path).expect("open storage");
+    storage
+        .create_table(&TableSchema::new(
+            "t",
+            vec![
+                ColumnDef::new("embedding", ColumnType::Vector(2), false),
+                ColumnDef::new("a", ColumnType::Integer, true),
+                ColumnDef::new("b", ColumnType::BigInt, true),
+            ],
+        ))
+        .expect("create table");
+    let core = Arc::new(EngineCore::from_storage(
+        storage,
+        Box::new(CpuScalarProvider),
+    ));
+    let (mut stream, _users_path) = spawn_with_alice(core);
+    for (id, a) in ["3", "2", "-1", "0", "1", "-2", "-3", "NULL"]
+        .iter()
+        .enumerate()
+        .map(|(i, a)| (i + 1, *a))
+    {
+        let b = if id == 1 { "9007199254740992" } else { a };
+        send_simple_query(
+            &mut stream,
+            &format!(
+                "INSERT INTO t (id, embedding, a, b) VALUES ({id}, '[0.1,0.1]', {a}, {b}) \
+                 USING OPERATION_ID 'seed-{id}'"
+            ),
+        );
+        assert_eq!(read_command_complete(&mut stream), "INSERT 0 1");
+        read_ready_for_query(&mut stream);
+    }
+    (stream, guard)
+}
+
+/// Issue #4621: 整数の式キーは整数除算で組と順序を決める（期待値は PostgreSQL 17 の意味論）。
+#[test]
+fn integer_expression_keys_use_integer_division_over_simple_and_extended() {
+    let (mut stream, _guard) = integer_key_stream();
+    assert_rows_over_both(
+        &mut stream,
+        "SELECT DISTINCT ON (a / 2) id, a FROM t WHERE a IS NOT NULL ORDER BY a / 2, id",
+        &[&["6", "-2"], &["3", "-1"], &["1", "3"]],
+    );
+    assert_rows_over_both(
+        &mut stream,
+        "SELECT DISTINCT ON (a / 2) id FROM t ORDER BY a / 2, id",
+        &[&["6"], &["3"], &["1"], &["8"]],
+    );
+    assert_rows_over_both(
+        &mut stream,
+        "SELECT id FROM t ORDER BY a / 2, id",
+        &[
+            &["6"],
+            &["7"],
+            &["3"],
+            &["4"],
+            &["5"],
+            &["1"],
+            &["2"],
+            &["8"],
+        ],
+    );
+    assert_rows_over_both(
+        &mut stream,
+        "SELECT id FROM t ORDER BY a % 2, id",
+        &[
+            &["3"],
+            &["7"],
+            &["2"],
+            &["4"],
+            &["6"],
+            &["1"],
+            &["5"],
+            &["8"],
+        ],
+    );
+    assert_rows_over_both(
+        &mut stream,
+        "SELECT id FROM t ORDER BY b - 1 DESC NULLS LAST LIMIT 1",
+        &[&["1"]],
+    );
+}
+
+/// ゼロ除算は `22012`、範囲外は `22003`、キー位置の `$n` は `42601`。失敗後も接続を使える。
+#[test]
+fn integer_expression_key_errors_keep_the_connection() {
+    let (mut stream, _guard) = integer_key_stream();
+    for (sql, code) in [
+        ("SELECT id FROM t ORDER BY a / 0", "22012"),
+        ("SELECT DISTINCT ON (a % 0) id FROM t", "22012"),
+        ("SELECT id FROM t ORDER BY a + 2147483647", "22003"),
+        ("SELECT id FROM t ORDER BY b + 1", "22003"),
+    ] {
+        send_simple_query(&mut stream, sql);
+        expect_error_response_with_sqlstate(&mut stream, code);
+        assert_eq!(read_ready_for_query_status(&mut stream), b'I', "{sql}");
+    }
+    let sql = "SELECT id FROM t ORDER BY a / $1";
+    send_length_prefixed_message(&mut stream, b'P', &parse_body("", sql, 0));
+    send_length_prefixed_message(&mut stream, b'S', &[]);
+    expect_error_response_with_sqlstate(&mut stream, "42601");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'I', "{sql}");
+    assert_rows_over_both(
+        &mut stream,
+        "SELECT id FROM t WHERE a = 3 ORDER BY a / 2",
+        &[&["1"]],
+    );
+}
