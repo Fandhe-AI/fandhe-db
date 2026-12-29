@@ -4782,6 +4782,8 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 追補（派生表の本文）: `sql::cte::CteBody::Expanded`・`CteSlotSource::Expanded`（いずれも `pub(crate)`）で、最上位の文と同じ
   組み立てを派生表の本文にも使う。変更は `sql/{cte,derived_table}.rs`・`sql/allowlist.rs`・`core.rs`・`core/txn_ddl.rs`。
   共有予算の単体テストは `core/cte_join_budget_tests.rs`。
+- 追補（外側の集計と本文の `FROM unnest`）: 派生表の外側の `array_agg`・bool 系の集計の判定は `sql/allowlist.rs` の
+  `buffered_aggregate_outer`、本文の `unnest` の抽出と `SELECT *` の展開は `sql/derived_table.rs`。実行経路の追加はない。
 
 ## Issue #4531: テナントで名前空間を分けた `pg_advisory_lock`
 

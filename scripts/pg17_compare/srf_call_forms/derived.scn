@@ -22,3 +22,20 @@ Q SELECT * FROM (SELECT g.label, unnest(s.arr) AS v FROM s JOIN g ON s.id = g.id
 # 派生表を入力にする JOIN を派生表に包む（Issue #4532）。
 Q SELECT * FROM (SELECT g.gid, t.v FROM g JOIN (SELECT id, unnest(arr) AS v FROM s) t ON g.id = t.id) x
 Q SELECT x.gid, x.v FROM g JOIN (SELECT g.gid, t.v FROM g JOIN (SELECT id, unnest(arr) AS v FROM s) t ON g.id = t.id) x ON g.gid = x.gid ORDER BY x.gid, x.v
+# 派生表の外側の array_agg と bool 系の集計（Issue #4533）。
+Q SELECT attr.gid, attr.label, array_agg(CAST(attr.v AS TEXT) ORDER BY attr.o) AS cols, min(attr.v) AS low FROM (SELECT g.gid, g.label, con.v, con.o FROM g JOIN (SELECT id, unnest(arr) AS v, generate_subscripts(arr, 1) AS o FROM s) con ON g.id = con.id) AS attr GROUP BY attr.gid, attr.label ORDER BY attr.gid, attr.label
+Q SELECT t.id, min(t.o), array_agg(t.v ORDER BY t.o), array_agg(t.o ORDER BY t.o DESC) FROM (SELECT id, unnest(arr) AS v, generate_subscripts(arr, 1) AS o FROM s) t GROUP BY t.id ORDER BY t.id
+Q SELECT array_agg(t.v ORDER BY t.v DESC NULLS LAST), array_agg(t.v::text ORDER BY t.o, t.id) FROM (SELECT id, unnest(arr) AS v, generate_subscripts(arr, 1) AS o FROM s) t
+Q SELECT array_agg(v) FROM (SELECT unnest(arr) AS v FROM s WHERE id > 100) t
+Q SELECT array_agg(name ORDER BY id) FROM (SELECT id, name FROM s ORDER BY id LIMIT 2) t
+Q CREATE TABLE bl (id int PRIMARY KEY, ok bool)
+Q INSERT INTO bl VALUES (1, true), (2, false), (4, NULL)
+Q SELECT bool_and(t.ok), bool_or(t.ok), every(t.ok) FROM (SELECT bl.ok, s.name FROM bl JOIN s ON bl.id = s.id) t
+# 派生表の本文の FROM の unnest（Issue #4533）。
+Q SELECT * FROM (SELECT s.id, k.a, k.n FROM s, unnest(s.arr, s.tags) WITH ORDINALITY AS k(a, b, n)) x ORDER BY id, n
+Q SELECT * FROM (SELECT * FROM s, unnest(s.arr) WITH ORDINALITY AS k(a, n)) x ORDER BY id, n
+Q SELECT * FROM (SELECT * FROM s, unnest(arr, tags) WITH ORDINALITY k(key, option, arridx)) x ORDER BY id, arridx
+Q SELECT g.label, x.key, x.option, x.arridx FROM g LEFT JOIN (SELECT * FROM s, unnest(s.arr, s.tags) WITH ORDINALITY k(key, option, arridx)) x ON g.id = x.id ORDER BY g.gid, x.arridx
+Q SELECT * FROM (SELECT s.id, k.v FROM s LEFT JOIN unnest(s.m) AS k(v) ON true WHERE s.name = 'b') x
+Q SELECT * FROM (SELECT s.id, unnest FROM s, unnest(s.arr) WHERE s.id = 4) x ORDER BY unnest
+Q SELECT y.id, min(y.arridx), array_agg(y.key ORDER BY y.arridx), array_agg(y.option ORDER BY y.arridx) FROM (SELECT x.id, x.key, x.option, x.arridx FROM (SELECT * FROM s, unnest(s.arr, s.tags) WITH ORDINALITY k(key, option, arridx)) x LEFT JOIN g ON x.id = g.id WHERE g.label = 'four') y GROUP BY y.id
