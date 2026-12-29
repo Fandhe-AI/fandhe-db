@@ -95,10 +95,10 @@ pub(super) fn rewrite_keys(tail: &[Token], moved: &[Option<&str>]) -> Option<Vec
                 let kept = moved.get(..=index)?.iter().filter(|m| m.is_none()).count();
                 *out.get_mut(i)? = Token::Number(kept.to_string());
             }
-            Token::Ident(n) if starts_key => {
-                if moved.iter().flatten().any(|m| m.eq_ignore_ascii_case(n)) {
-                    return None;
-                }
+            Token::Ident(n)
+                if starts_key && moved.iter().flatten().any(|m| m.eq_ignore_ascii_case(n)) =>
+            {
+                return None;
             }
             _ => {}
         }

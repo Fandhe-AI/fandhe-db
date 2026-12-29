@@ -36,6 +36,7 @@ use super::allowlist::{
     SqlSurfaceError, ValidatedAggregate, ValidatedBufferedView, ValidatedScan,
 };
 use super::array_expand::SrfExpand;
+use super::cast::CastType;
 use super::cell_sort::{reorder, sort_rows, OrderClass, OrderKeyPlan};
 use super::exec::{Cell, ColumnMeta, QueryResult, ResultRow};
 use super::expr_program::StackValue;
@@ -686,7 +687,7 @@ fn check_equality_operand_types(
     };
     for item in items {
         let SelectItem::Expr {
-            expr: Expr::Binary { lhs, .. },
+            expr: Expr::Binary { lhs, rhs, .. },
             ..
         } = item
         else {
@@ -714,6 +715,21 @@ fn check_equality_operand_types(
         ) {
             return Err(SqlSurfaceError::feature_not_supported(
                 "only text and integer columns can be compared in a JOIN select list",
+            ));
+        }
+        // PostgreSQL は `character(n) = varchar` で定数側の末尾の空白も無視するが、式の評価は
+        // 無視しないため拒否する。
+        if matches!(ty, Some(ColumnType::Bpchar(_)))
+            && matches!(
+                rhs.as_ref(),
+                Expr::Cast {
+                    ty: CastType::Varchar(_),
+                    ..
+                }
+            )
+        {
+            return Err(SqlSurfaceError::feature_not_supported(
+                "a character column cannot be compared with a varchar constant in a JOIN select list",
             ));
         }
     }

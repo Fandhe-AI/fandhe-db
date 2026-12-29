@@ -152,7 +152,7 @@ fn equality_values_follow_pg() {
         ("a.c = 'a'", "Bool(true)", "Bool(false)"),
         ("a.c = 'a  '", "Bool(true)", "Bool(false)"),
         ("a.c = 'a'::text", "Bool(true)", "Bool(false)"),
-        ("a.c = 'a '::varchar", "Bool(false)", "Bool(false)"),
+        ("a.c = 'a '::text", "Bool(false)", "Bool(false)"),
         ("a.sm = 1", "Bool(true)", "Bool(false)"),
         ("a.sm = 100000", "Bool(false)", "Bool(false)"),
         ("a.n = -5", "Bool(true)", "Bool(false)"),
@@ -224,6 +224,7 @@ fn mismatched_types_and_inexact_integers_are_errors() {
         ),
         (join_v("a.big = 9007199254740993"), "22003"),
         (join_v("a.f = 'true'"), "0A000"),
+        (join_v("a.c = 'a '::varchar"), "0A000"),
         (join_v("a.emb = 'x'"), "0A000"),
         (join_v("a.arr = 'x'"), "0A000"),
     ] {
