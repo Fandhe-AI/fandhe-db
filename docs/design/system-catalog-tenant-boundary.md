@@ -263,7 +263,7 @@ Django `introspection.py`（6cff020）、pgjdbc `PgDatabaseMetaData.java`（REL4
 | -- | ---- | -------------- | ---------- | ---- |
 | A1 | SQLAlchemy 制約 | JOIN を本文に持つ `SELECT ..., unnest(arr) AS v, generate_subscripts(arr, 1) AS o` を派生表にして外側で結合する | 42601 | 受理 |
 | A2 | SQLAlchemy 索引 | 単一表の本文で関数を展開し、派生表として外側で `LEFT JOIN` する | 42601 | 受理 |
-| B | Django の索引の内省（`get_constraints`） | `FROM s, unnest(s.arr, s.tags) WITH ORDINALITY k(key, option, arridx)` | 42601 | 最上位の文は受理。派生表の本文に置く形（原文の包み方）は 42601（#4533） |
+| B | Django の索引の内省（`get_constraints`） | `FROM s, unnest(s.arr, s.tags) WITH ORDINALITY k(key, option, arridx)` | 42601 | 受理（派生表の本文に置く原文の包み方も受理） |
 | C | pgjdbc | `row_number() OVER (PARTITION BY ... ORDER BY ...)` を JOIN の上で使い、派生表を `SELECT * ... WHERE ... ORDER BY` で包む | 42601 | 受理。本文の選択リストに式を併せる形（`getColumns` の原文）は 42601（#4533） |
 | D | Django の制約の内省（相関の `ARRAY`） | `array(SELECT ... FROM unnest(s.arr) WITH ORDINALITY ... ORDER BY ...)` | 0A000 | 変わらない（#4533） |
 
@@ -274,10 +274,14 @@ Django `introspection.py`（6cff020）、pgjdbc `PgDatabaseMetaData.java`（REL4
 | ------------------ | ---------- | ------ |
 | `$n`（派生表を含む文。外側の `WHERE` の `<実表の列> = $n` を除く） | A1・A2・C | 42601（#4532） |
 | 派生表を入力にする JOIN を、さらに派生表にする | A1・A2 | 列参照と `WHERE` だけの形は受理（#4532）。それ以外は `0A000` か既存の SQLSTATE |
-| 外側の `array_agg(... ORDER BY ...)` | A1・A2 | 単独の派生表は 42601、JOIN は 0A000（#4533） |
+| 外側の `array_agg(... ORDER BY ...)` | A1・A2 | 単独の派生表の外側は受理（本文の形ごとの範囲は下記）。JOIN の外側は 0A000（#4533） |
+| 集計を本文に持つ派生表を、さらに JOIN の入力にする | A2（`_index_query`） | 本文の `FROM` が派生表のとき 42601（#4533） |
 | 本文の選択リストの式 | C（`getColumns`） | 42601（#4533） |
 
 本文の `WHERE true` は受理する。
+
+2026-12-29 に固定した版の原文を読み直して残りを確かめた。pgjdbc `getColumns` は 2 つの relation にまたがる条件・`nullif`・
+`current_database()`・`pg_get_expr` を窓の本文に併せ、Django の制約は相関の `array(SELECT ...)` を使う。どちらも受理しない（#4533）。
 
 受理する形は次のとおり。
 
@@ -290,6 +294,13 @@ Django `introspection.py`（6cff020）、pgjdbc `PgDatabaseMetaData.java`（REL4
   併用できる。集合返却関数の本文は、`ORDER BY`・`LIMIT`・`OFFSET` が無く、単一表か実表どうしの JOIN を読むときに限り
   JOIN の入力にもできる（内側の走査・結合と展開後の行は文全体の共有予算に計上する）。DDL を積んだ Tx でも読める
 - 本文の `FROM` が `WITH` の CTE と同じ名前を指す形は 0A000（名前を実表へ解決し直さない）
+- 評価後射影形の本文（`ORDER BY`・`LIMIT`・`OFFSET`・集計・窓・JOIN・集合返却関数など）を持つ派生表の外側の
+  `array_agg(<列>)`・`array_agg(CAST(<列> AS text))`（内側 `ORDER BY` は列参照だけ）と `bool_and`・`bool_or`・`every`
+  （列引数）。状態の上限は表の走査の集計と同じ（超過は 54000）。素の `SELECT` を本文に持つ派生表はインライン展開し、
+  外側の集計にはビュー越しの規則を適用する
+- JOIN を本文に持つ派生表の直下の、`LATERAL` 語の無い `unnest`（複数引数・`WITH ORDINALITY` を含む）。本文の
+  `SELECT *` は、表の列と `unnest` の公開名を並べる（列名の重複、表と `unnest` 以外の relation を含む形は 0A000）。
+  本文の `unnest` は派生表 1 件・入れ子 1 段に数える（件数・サブクエリ深さの上限超過は 54000）
 
 並べ替え・窓のキーにできる型は素の走査と同じで、拒否の SQLSTATE と文言も利用者の列名で素の走査と同じにする
 （本文の列を受ける内部名は応答に出さない）。`WHERE` の `$n` は拡張クエリの `Describe(Statement)` でも素の走査と同じに扱う。
@@ -306,7 +317,14 @@ PostgreSQL 17.11（`scripts/pg17_compare/srf_call_forms/`。派生表の形は `
 | 集合返却関数か JOIN の窓の派生表を、`UNION`・`EXISTS` の中に置く | 受理 | 42601 |
 | 集合返却関数か JOIN の窓の派生表を、`FROM` の `unnest` の左側にする・外側の派生表でさらに包む | 受理 | 0A000 |
 | `ORDER BY`・`LIMIT` を持つ集合返却関数の本文、または JOIN の窓の本文を持つ派生表を JOIN の入力にする | 受理 | 0A000 |
-| 派生表の本文に置いた `FROM` の `unnest` | 受理 | 42601 |
+| 派生表の本文に置いた `LATERAL` 語つきの `unnest`・系列 | 受理 | 0A000 |
+| 派生表の本文の `SELECT *` で列名が重複する形 | 受理 | 0A000 |
+| `unnest` を持つ派生表の本文の `SELECT *` に、入れ子の派生表・CTE を含む形と、ビューを `unnest` の引数にする形 | 受理 | 0A000 |
+| 派生表の本文の `unnest` で、派生表の件数か入れ子の段数が上限を超える形 | 受理 | 54000 |
+| 評価後射影形の本文を持つ派生表の外側の、`array_agg` の `DISTINCT`・`FILTER`・式の引数やキー、`string_agg`・`json_agg`・`jsonb_agg`・分散 | 受理 | 42601 |
+| 評価後射影形の本文を持つ派生表の外側の `array_agg` で、本文の配列列を引数か内側 `ORDER BY` にする（`VECTOR` 列も同じ 42703。PG17 本体に型は無い） | 受理 | 42703 |
+| 評価後射影形の本文を持つビュー・`WITH`、データ変更 CTE の外側の `array_agg`・bool 系の集計 | 受理 | 42601 |
+| 本文が結合の派生表を外側が読む文（外側の集計を含む）を、DDL を積んだ Tx で実行する | 受理 | 0A000 |
 | JOIN の窓の本文の選択リストに式を併せる | 受理 | 42601 |
 | 式の中の関数・`*` との併用・`DISTINCT`・`GROUP BY`・定数配列の引数 | 受理 | 42883・42601・22000 |
 | `pg_catalog.unnest(<列>)`（選択リスト） | 受理 | 42883 |

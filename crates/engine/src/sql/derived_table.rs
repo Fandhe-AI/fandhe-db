@@ -394,8 +394,9 @@ fn extract_at(
                 }
                 // `LATERAL` 語の無い後続位置の `unnest(<列>, ...)`。引数が列参照でない形は抽出せず、
                 // 外側の構文解析の `42601` を保つ。
+                // 2 段目以降は、JOIN を本文に持つ派生表の直下（`keep_alias`）だけ開く。
                 let plain_func = st.extended_unnest
-                    && depth_level == 1
+                    && (depth_level == 1 || keep_alias)
                     && is_ident(Some(tok), "unnest")
                     && matches!(
                         position_before(tokens, i),
@@ -411,7 +412,7 @@ fn extract_at(
                     i
                 };
                 let func_kw = func_kw || plain_func;
-                if func_kw && depth_level > 1 {
+                if func_kw && !plain_func && depth_level > 1 {
                     return Err(SqlSurfaceError::feature_not_supported(
                         "LATERAL inside a derived table is not supported yet",
                     ));
@@ -772,6 +773,7 @@ fn resolve_level(
     for r in raw {
         // 入れ子の派生表は本文の解析より前に切り出す（深さ超過 `54000` が本文の構文 `42601` に先行）。
         let mut has_nested = false;
+        let mut nested_tables: Vec<DerivedTable> = Vec::new();
         // JOIN を本文に持つ派生表は、入れ子の派生表の別名を本文に残す。
         let join_body = r.lateral.is_none()
             && r.func.is_none()
@@ -783,20 +785,29 @@ fn resolve_level(
         } {
             Some((inner, replaced)) => {
                 has_nested = true;
-                let nested = resolve_level(
+                // `unnest` は本文の左側の relation を参照する。
+                let needs_left = inner
+                    .iter()
+                    .any(|n| matches!(n.lateral, Some(f) if f != LateralForm::Leading));
+                let inner_rels = if needs_left {
+                    Some(join_relations_of(&replaced)?)
+                } else {
+                    None
+                };
+                nested_tables = resolve_level(
                     inner,
                     ctes,
                     acc,
                     st,
                     LevelCtx {
                         depth_level: depth_level.saturating_add(1),
-                        outer_rels: None,
+                        outer_rels: inner_rels.as_deref(),
                         mode,
                     },
                     lookup,
                     limits,
                 )?;
-                if join_body && nested.iter().any(|t| t.alias.is_none()) {
+                if join_body && nested_tables.iter().any(|t| t.alias.is_none()) {
                     return Err(alias_required_in_join());
                 }
                 replaced
@@ -991,10 +1002,12 @@ fn resolve_level(
                 reject_schema_names_in_join_body(&body_tokens, opens_schema_fn)?;
                 let mut scope: Vec<CteDef> = ctes.to_vec();
                 scope.extend(acc.iter().cloned());
+                let expanded_tokens =
+                    expand_star_over_unnest(body_tokens.clone(), &nested_tables, &scope, lookup)?;
                 // 本文（入れ子の中を含む）に 2 関数の名前があれば、呼び出しと無関係な構文誤りの `42601` も
                 // 固定の `0A000` にする（原因の位置は切り分けない）。
                 let body = crate::sql::allowlist::derived_join_body(
-                    &body_tokens,
+                    &expanded_tokens,
                     &scope,
                     ctes.len(),
                     lookup,
@@ -1007,6 +1020,11 @@ fn resolve_level(
                         e
                     }
                 })?;
+                if let Some(err) = lateral_not_executable(&nested_tables) {
+                    return Err(err);
+                }
+                // 付け忘れると `unnest` の足場の行がそのまま返るため、付けられない形は `Internal`。
+                let body = attach_lateral_inputs(body, &nested_tables)?;
                 (CteBody::Join(Box::new(body)), None)
             }
             (None, None) => parse_cte_select_body(&body_tokens, limits)?,
@@ -1124,6 +1142,79 @@ fn resolve_level(
         });
     }
     Ok(tables)
+}
+
+/// `unnest` を FROM に持つ JOIN 本文の `SELECT *` を、修飾した列の並びへ展開する。それ以外の本文は
+/// そのまま返す（列参照以外の `*` は [`crate::sql::allowlist::derived_join_body`] が拒否する）。
+/// 列を決められない relation（`unnest` 以外の派生定義・CTE）と、列名が重複する形は固定の `0A000`。
+fn expand_star_over_unnest(
+    body: Vec<Token>,
+    nested: &[DerivedTable],
+    scope: &[CteDef],
+    lookup: &impl TableLookup,
+) -> Result<Vec<Token>, SqlSurfaceError> {
+    let unnest_columns = |name: &str| {
+        nested
+            .iter()
+            .find(|t| t.placeholder == name)
+            .and_then(|t| t.lateral_exec.as_ref())
+            .and_then(|e| e.unnest.as_ref())
+            .map(|u| u.column_names.clone())
+    };
+    let star = matches!(body.get(1), Some(Token::Punct('*')))
+        && matches!(body.get(2), Some(Token::Keyword(Keyword::From)));
+    if !star
+        || !nested
+            .iter()
+            .any(|t| unnest_columns(&t.placeholder).is_some())
+    {
+        return Ok(body);
+    }
+    let unexpandable = || {
+        SqlSurfaceError::feature_not_supported(
+            "SELECT * in this derived table requires distinct columns of tables and unnest",
+        )
+    };
+    let mut seen: Vec<String> = Vec::new();
+    let mut expanded: Vec<Token> = vec![Token::Keyword(Keyword::Select)];
+    for relation in join_relations_of(&body)? {
+        let columns = match unnest_columns(relation.table()) {
+            Some(columns) => columns,
+            None if scope
+                .iter()
+                .any(|d| d.name.eq_ignore_ascii_case(relation.table())) =>
+            {
+                return Err(unexpandable());
+            }
+            // 表でない名前は本文の検証が `42P01` 等で拒否する。
+            None => match lookup.table_star_columns(relation.table())? {
+                Some(columns) => columns,
+                None => return Ok(body),
+            },
+        };
+        // 内部キー（`#<id>.<name>`）でなく公開名で修飾する（束縛の照合規則と同じ）。
+        let qualifier = relation.exposed_name();
+        for name in columns {
+            if seen.iter().any(|s| s.eq_ignore_ascii_case(&name)) {
+                return Err(unexpandable());
+            }
+            if seen.len() >= crate::sql::allowlist::MAX_JOIN_SELECT_ITEMS {
+                return Err(SqlSurfaceError::payload_too_large(
+                    "too many JOIN SELECT items",
+                ));
+            }
+            if !seen.is_empty() {
+                expanded.push(Token::Punct(','));
+            }
+            seen.push(name.clone());
+            expanded.push(Token::QualifiedIdent {
+                qualifier: qualifier.to_string(),
+                name,
+            });
+        }
+    }
+    expanded.extend(body.into_iter().skip(2));
+    Ok(expanded)
 }
 
 /// 本文が組み込みの `generate_series` 1 件を FROM に持つ `SELECT` なら、FROM の関数呼び出しの文へ組む。

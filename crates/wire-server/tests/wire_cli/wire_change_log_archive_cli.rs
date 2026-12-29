@@ -97,6 +97,28 @@ fn insert(stream: &mut std::net::TcpStream, id: u32) {
     common::read_ready_for_query(stream);
 }
 
+/// 起動直後のアーカイブが水位を進めるまで、上限による `54000` に限って送り直す。それ以外の応答は失敗。
+/// セグメントの公開は水位の前進より先なので、ファイルの出現は完了の目印にならない。
+fn send_after_startup_archive(stream: &mut std::net::TcpStream, sql: &str, tag: &str) {
+    wait_until(
+        "the startup archive watermark",
+        Duration::from_secs(20),
+        || {
+            common::send_simple_query(stream, sql);
+            let mut kind = [0u8; 1];
+            assert_eq!(stream.peek(&mut kind).expect("peek response"), 1);
+            let accepted = kind[0] == b'C';
+            if accepted {
+                assert_eq!(common::read_command_complete(stream), tag);
+            } else {
+                common::expect_error_response_with_sqlstate(stream, "54000");
+            }
+            common::read_ready_for_query(stream);
+            accepted
+        },
+    );
+}
+
 /// 期限つきで `cond` が真になるのを待つ。
 fn wait_until(what: &str, timeout: Duration, mut cond: impl FnMut() -> bool) {
     let deadline = Instant::now() + timeout;
@@ -574,12 +596,12 @@ fn recover14_unarchived_limit_refuses_writes_with_54000_and_resumes_after_restar
         let (addr, _lines) = drain.wait_for_listening(Duration::from_secs(10));
         let addr = addr.expect("listening");
         let mut alice = common::authenticate_to_ready_for_query(addr, "alice", "pw-alice");
-        common::send_simple_query(
+        // 起動時点の記録だけで上限に達しているので、起動直後の周期を待つ。
+        send_after_startup_archive(
             &mut alice,
             "CREATE TABLE docs (id BIGINT PRIMARY KEY, embedding VECTOR(3))",
+            "CREATE TABLE",
         );
-        let _ = common::read_command_complete(&mut alice);
-        common::read_ready_for_query(&mut alice);
         insert(&mut alice, 1);
         insert(&mut alice, 2);
         // 未アーカイブが 3 件（上限）に達したので、次の書き込みは拒否される。
@@ -613,5 +635,9 @@ fn recover14_unarchived_limit_refuses_writes_with_54000_and_resumes_after_restar
         segments(&arc).len() > before
     });
     let mut alice = common::authenticate_to_ready_for_query(addr, "alice", "pw-alice");
-    insert(&mut alice, 3);
+    send_after_startup_archive(
+        &mut alice,
+        "INSERT INTO docs (id, embedding) VALUES (3, '[0.1,0.2,0.3]')",
+        "INSERT 0 1",
+    );
 }

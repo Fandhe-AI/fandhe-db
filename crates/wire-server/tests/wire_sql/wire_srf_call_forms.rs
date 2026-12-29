@@ -89,7 +89,7 @@ type Case = (
 #[test]
 fn describe_and_simple_query_agree_on_names_types_and_rows() {
     let (mut s, _g) = connect("wire-srf-call-forms");
-    let cases: [Case; 5] = [
+    let cases: [Case; 7] = [
         (
             "SELECT unnest(arr), generate_subscripts(arr, 1) FROM docs ORDER BY id",
             &[("unnest", OID_INT4), ("generate_subscripts", OID_INT4)],
@@ -116,6 +116,18 @@ fn describe_and_simple_query_agree_on_names_types_and_rows() {
              generate_subscripts(arr, 1) AS o FROM docs) t ON d.id = t.id ORDER BY t.o",
             &[("v", OID_INT4), ("o", OID_INT4)],
             &[&["7", "1"], &["8", "2"]],
+        ),
+        (
+            "SELECT x.v, x.o FROM docs d JOIN (SELECT * FROM docs, unnest(docs.arr) \
+             WITH ORDINALITY k(v, o)) x ON d.id = x.id ORDER BY x.o",
+            &[("v", OID_INT4), ("o", OID_INT8)],
+            &[&["7", "1"], &["8", "2"]],
+        ),
+        // 疑似列 `id` は numeric として運ぶため、配列は numeric[]。
+        (
+            "SELECT array_agg(t.id) FROM (SELECT id FROM docs ORDER BY id) t",
+            &[("array_agg", 1231)],
+            &[&["{1}"]],
         ),
     ];
     for (sql, columns, rows) in cases {
@@ -206,9 +218,9 @@ fn connect_typed(name: &str) -> (TcpStream, temp_db::CleanupGuard) {
     session.allow_ddl();
     for sql in [
         "CREATE TYPE mood AS ENUM ('happy', 'sad')",
-        "CREATE TABLE p (id int PRIMARY KEY, arr int[], e mood, u uuid, d date, j jsonb, ua uuid[])",
+        "CREATE TABLE p (id int PRIMARY KEY, arr int[], e mood, u uuid, d date, j jsonb, ua uuid[], bo boolean)",
         "INSERT INTO p VALUES (1, '{7,8}', 'happy', '550e8400-e29b-41d4-a716-446655440000', \
-         '2026-01-02', '{\"a\":1}', '{550e8400-e29b-41d4-a716-446655440000}')",
+         '2026-01-02', '{\"a\":1}', '{550e8400-e29b-41d4-a716-446655440000}', true)",
     ] {
         core.execute_sql_in_session(&ctx, &mut session, sql)
             .unwrap_or_else(|e| panic!("{sql}: {e}"));
@@ -302,4 +314,23 @@ fn error_responses_never_carry_internal_column_names() {
             assert!(text.contains(column), "{sql}: {text:?}");
         }
     }
+}
+
+/// 派生表の外側の集計は、`Describe` と実行で列名・型 OID・行が一致する。
+#[test]
+fn derived_outer_aggregates_describe_like_they_execute() {
+    let (mut s, _g) = connect_typed("wire-srf-outer-aggregate");
+    let sql = "SELECT array_agg(t.v ORDER BY t.o) AS ints, \
+               array_agg(CAST(t.v AS TEXT) ORDER BY t.o DESC) AS texts, bool_and(t.b) AS every_row \
+               FROM (SELECT unnest(p.arr) AS v, generate_subscripts(p.arr, 1) AS o, q.bo AS b \
+               FROM p JOIN p q ON p.id = q.id) t";
+    let columns =
+        [("ints", 1007), ("texts", 1009), ("every_row", 16)].map(|(n, o)| (n.to_string(), o));
+    assert_eq!(describe(&mut s, sql), columns);
+    send_simple_query(&mut s, &format!("{sql};"));
+    assert_eq!(read_row_description_with_oids(&mut s), columns);
+    let row = ["{7,8}", "{8,7}", "t"].map(|c| Some(c.to_string()));
+    assert_eq!(read_data_row(&mut s), row);
+    assert_eq!(read_command_complete(&mut s), "SELECT 1");
+    read_ready_for_query(&mut s);
 }

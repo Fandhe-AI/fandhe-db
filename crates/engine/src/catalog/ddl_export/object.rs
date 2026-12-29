@@ -53,40 +53,57 @@ fn read_str_table<E>(
 /// 書き出し対象に入る relation か（共有、または選択したテナントの SCHEMA 配下）。
 /// 他テナントのキーは `false`（存在を示す出力・エラーを作らない）。
 fn in_scope<E>(ctx: &Ctx<'_>, key: &str) -> Result<bool, SchemaDdlError<E>> {
-    Ok(match ctx.namer.scope::<E>(key)? {
+    Ok(scope_included(ctx, &ctx.namer.scope::<E>(key)?))
+}
+
+/// [`in_scope`] の判定（キーの範囲が分かった後）。
+fn scope_included(ctx: &Ctx<'_>, scope: &KeyScope) -> bool {
+    match scope {
         KeyScope::Shared => ctx.scope.includes_shared(),
         KeyScope::Tenant { .. } => ctx.scope.tenant().is_some(),
         KeyScope::Foreign => false,
-    })
+    }
 }
 
-/// 範囲内の表のキー一覧（昇順）。
-fn table_keys<E>(ctx: &Ctx<'_>) -> Result<Vec<String>, SchemaDdlError<E>> {
+/// `includes` が真の範囲に入る表のキー一覧（昇順）。表数に作成上限が無いため、キーだけを読み、
+/// 範囲外を捨ててから上限を数える（他テナントの表の数で成否を変えない）。
+fn table_keys_where<E>(
+    ctx: &Ctx<'_>,
+    includes: impl Fn(&KeyScope) -> bool,
+) -> Result<Vec<String>, SchemaDdlError<E>> {
+    let table = match ctx.rt.open_table(CATALOG_TABLE) {
+        Ok(t) => t,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+        Err(e) => return Err(CatalogError::from(e).into()),
+    };
     let mut keys = Vec::new();
-    for (k, _) in read_str_table::<E>(ctx, CATALOG_TABLE)? {
-        if in_scope(ctx, &k)? {
-            keys.push((ctx.namer.sort_key::<E>(&k)?, k));
+    for entry in table.iter().map_err(CatalogError::from)? {
+        let (k, _) = entry.map_err(CatalogError::from)?;
+        let k = k.value();
+        if !includes(&ctx.namer.scope::<E>(k)?) {
+            continue;
         }
+        if keys.len() >= MAX_LIST_TABLES {
+            return Err(SchemaDdlError::Catalog(CatalogError::CorruptSchema(
+                "catalog table exceeds the entry limit".to_string(),
+            )));
+        }
+        keys.push((ctx.namer.sort_key::<E>(k)?, k.to_string()));
     }
     keys.sort();
     Ok(keys.into_iter().map(|(_, k)| k).collect())
+}
+
+/// 範囲内の表のキー一覧（昇順）。[`in_scope`] と同じ範囲。
+fn table_keys<E>(ctx: &Ctx<'_>) -> Result<Vec<String>, SchemaDdlError<E>> {
+    table_keys_where(ctx, |scope| scope_included(ctx, scope))
 }
 
 /// データ書き出し（[`super::data`]）の対象になる表のキー一覧（昇順）。行はすべてテナント所有のため、
 /// 共有の表の行も範囲のテナント分は含める（範囲が共有の定義を出すかどうかとは独立）。他テナントの
 /// SCHEMA 配下の表は存在を示さず黙って対象外にする。
 pub(super) fn data_table_keys<E>(ctx: &Ctx<'_>) -> Result<Vec<String>, SchemaDdlError<E>> {
-    let mut keys = Vec::new();
-    for (k, _) in read_str_table::<E>(ctx, CATALOG_TABLE)? {
-        match ctx.namer.scope::<E>(&k)? {
-            KeyScope::Shared | KeyScope::Tenant { .. } => {
-                keys.push((ctx.namer.sort_key::<E>(&k)?, k));
-            }
-            KeyScope::Foreign => {}
-        }
-    }
-    keys.sort();
-    Ok(keys.into_iter().map(|(_, k)| k).collect())
+    table_keys_where(ctx, |scope| !matches!(scope, KeyScope::Foreign))
 }
 
 /// 範囲内の索引宣言（名前の昇順）。

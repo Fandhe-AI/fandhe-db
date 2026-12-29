@@ -363,7 +363,8 @@ v9 対応が前提）の両方について、COMMIT 直前の事後状態を全�
   Tx の外では PostgreSQL と同じ警告 `25P01` を出して成功し、効果は無い（名前の解決エラーは出る）。
   `SET CONSTRAINTS` は最初の問い合わせとして数えず、後続の `SET TRANSACTION` を妨げない。READ ONLY でも受理する。
 - **名前の解決**（`sql::set_constraints`・`catalog::find_constraints_by_name_in_txn`）: カタログを 1 回だけ走査し
-  （`MAX_LIST_TABLES`・期限・切断の確認点に乗る）、FK・PK・UNIQUE・CHECK の制約名を照合する。
+  （表の総数では失敗しない。一致した関係の数の上限 `MAX_LIST_TABLES` と、期限・切断の確認点がある。Issue #4550）、
+  FK・PK・UNIQUE・CHECK の制約名を照合する。
   対象は `public` と**自テナントの SCHEMA だけ**で、他テナントの schema の relation はキーの段階で捨てる。
   未修飾名は `search_path` の順に見て、最初に一致した schema の同名の制約すべて（複数の表にまたがってよい）。
   修飾名の schema が無ければ `3F000`、一致が無ければ `42704`、`DEFERRED` が `NOT DEFERRABLE` に当たれば `42809`
