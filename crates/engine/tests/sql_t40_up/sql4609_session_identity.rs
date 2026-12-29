@@ -226,11 +226,6 @@ fn bare_words_never_read_the_column_of_the_same_name() {
             "SELECT user, count(*) FROM c a JOIN d ON a.id = d.k GROUP BY user",
             "0A000",
         ),
-        ("SELECT id FROM c WHERE \"user\" IN (user, 'q')", "0A000"),
-        (
-            "SELECT id FROM c WHERE \"user\" BETWEEN user AND user",
-            "0A000",
-        ),
         ("SELECT id user FROM c", "42601"),
         ("SELECT CASE user WHEN 'login_u' THEN 1 END FROM c", "42601"),
         ("SELECT user FROM (SELECT user FROM c) q", "42601"),
@@ -238,6 +233,11 @@ fn bare_words_never_read_the_column_of_the_same_name() {
         assert_eq!(code(&core, &mut s, sql), want, "{sql}");
     }
     for (sql, want) in [
+        ("SELECT id FROM c WHERE \"user\" IN (user, 'q')", ids(&[])),
+        (
+            "SELECT id FROM c WHERE \"user\" BETWEEN user AND user",
+            ids(&[]),
+        ),
         (
             "SELECT a.id, user FROM c a JOIN d ON a.id = d.k WHERE d.k = a.id",
             "rows [[SignedInteger(1), Text(\"login_u\")], [SignedInteger(2), Text(\"login_u\")]]"
@@ -573,6 +573,50 @@ fn join_select_list_returns_the_session_value() {
     ] {
         assert_eq!(code(&core, &mut s, &tail), "0A000", "{tail}");
     }
+}
+
+/// 単一表の `IN`・`BETWEEN` の要素と境界の語は値になる（`d.x` は k=1 が `login_u`、k=2 が `other`）。
+#[test]
+fn in_and_between_take_the_session_value() {
+    let (core, _g, mut s) = world("sql4609-in-between");
+    for (predicate, want) in [
+        ("x IN (user)", ids(&[1])),
+        ("x IN ('zzz', current_user)", ids(&[1])),
+        ("x IN (session_user, 'other')", ids(&[1, 2])),
+        ("x NOT IN (current_role, 'zzz')", ids(&[2])),
+        ("NOT x IN (user)", ids(&[2])),
+        ("x BETWEEN user AND user", ids(&[1])),
+        ("x BETWEEN 'm' AND user", ids(&[])),
+        ("x BETWEEN 'a' AND current_user", ids(&[1])),
+        ("x BETWEEN current_user AND 'p'", ids(&[1, 2])),
+        ("x NOT BETWEEN user AND user", ids(&[2])),
+        ("x IN (user, 'q') AND k = 1", ids(&[1])),
+    ] {
+        let sql = format!("SELECT k FROM d WHERE {predicate} ORDER BY k");
+        assert_eq!(run(&core, &mut s, &sql), want, "{sql}");
+    }
+    let over = format!("SELECT k FROM d WHERE x IN ({}user)", "'a', ".repeat(1000));
+    assert_eq!(code(&core, &mut s, &over), "54000");
+    // `$n` は葉の前後どちらでも自分の列へ束縛する。
+    for sql in [
+        "SELECT k FROM d WHERE x = $1 AND x IN (user, 'q')",
+        "SELECT k FROM d WHERE x IN (user, 'q') AND x = $1",
+        "SELECT k FROM d WHERE x BETWEEN user AND 'p' AND x = $1",
+        "SELECT k FROM d WHERE x = $1 AND x BETWEEN 'a' AND user",
+    ] {
+        let got = core
+            .parse_sql_prepared(sql)
+            .and_then(|p| {
+                core.describe_prepared_in_session(&s, &p)?;
+                core.bind_prepared(&p, &[Some(b"login_u".to_vec())])
+            })
+            .and_then(|p| core.execute_parsed_in_session(&ctx("alice"), &mut s, &p));
+        assert_eq!(verdict(&got), ids(&[1]), "{sql}");
+    }
+    // 削除も同じ条件で行う。
+    let delete = "DELETE FROM d WHERE x IN (user, 'q') USING OPERATION_ID 'del'";
+    assert_eq!(code(&core, &mut s, delete), "ok");
+    assert_eq!(run(&core, &mut s, "SELECT k FROM d"), ids(&[2]));
 }
 
 /// JOIN の条件は、列 比較 語とその左右を逆にした形を受理する。列が NULL の行は一致しない。

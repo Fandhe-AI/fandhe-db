@@ -12134,6 +12134,41 @@ impl<'a> Parser<'a> {
         Ok(leaf)
     }
 
+    /// 現在位置の `<列> [NOT] IN (...)`（サブクエリを除く）の要素か、`<列> [NOT] BETWEEN` の境界の
+    /// 先頭に裸の `current_user` 等があるか（消費しない）。下限が 1 トークンでない形の上限は見ない。
+    fn in_or_between_has_session_value(&self) -> bool {
+        let at = |n: usize| self.tokens.get(self.pos.saturating_add(n));
+        let word =
+            |n: usize, w: &str| matches!(at(n), Some(Token::Ident(x)) if x.eq_ignore_ascii_case(w));
+        let value = |n: usize| matches!(at(n), Some(Token::SessionValue(_)));
+        let kw = if word(1, "NOT") { 2 } else { 1 };
+        if word(kw, "BETWEEN") {
+            let low = kw.saturating_add(1);
+            return value(low)
+                || (matches!(
+                    at(low.saturating_add(1)),
+                    Some(Token::Keyword(Keyword::And))
+                ) && value(low.saturating_add(2)));
+        }
+        let open = kw.saturating_add(1);
+        if !word(kw, "IN")
+            || !matches!(at(open), Some(Token::Punct('(')))
+            || matches!(
+                at(open.saturating_add(1)),
+                Some(Token::Keyword(Keyword::Select))
+            )
+        {
+            return false;
+        }
+        let open = self.pos.saturating_add(open);
+        let Some(close) = self.find_matching_close_paren(open) else {
+            return false;
+        };
+        self.tokens
+            .get(open.saturating_add(1)..close)
+            .is_some_and(super::session_word::contains_value)
+    }
+
     /// [`Self::try_parse_structural_leaf`] の本体（先頭の列識別子の記録は呼び出し側が行う）。
     fn try_parse_structural_leaf_inner(
         &mut self,
@@ -12464,6 +12499,10 @@ impl<'a> Parser<'a> {
             return Err(SqlSurfaceError::unsupported(
                 "only IS NULL / IS NOT NULL are supported",
             ));
+        }
+        // 要素・境界に裸の `current_user` 等がある形は、値の式の経路へ渡す。
+        if self.in_or_between_has_session_value() {
+            return Ok(None);
         }
         // `<col> [NOT] IN ('<lit>'[, ...])`（SQL-24。TASK-208 ポインタ）。
         if matches!(self.tokens.get(self.pos + 1), Some(Token::Ident(w)) if w.eq_ignore_ascii_case("IN"))
