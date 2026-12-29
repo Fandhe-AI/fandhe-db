@@ -5,6 +5,7 @@
 
 use std::num::NonZeroUsize;
 
+use engine::catalog::ColumnType;
 use engine::core::EngineCore;
 use engine::kernel::CpuScalarProvider;
 use engine::policy::PolicyContext;
@@ -86,6 +87,7 @@ fn text(c: &Cell) -> String {
         Cell::SignedInteger(v) => v.to_string(),
         Cell::Integer(v) => v.to_string(),
         Cell::Text(v) => v.to_string(),
+        Cell::Float(v) => v.to_string(),
         other => format!("{other:?}"),
     }
 }
@@ -330,28 +332,92 @@ fn schema_qualified_target_and_sequence() {
 #[test]
 fn casts_and_arithmetic_keep_the_static_column_type() {
     let cases = [
-        ("nextval('sq')::text", ["1", "2", "3"]),
-        ("nextval('sq')::int", ["1", "2", "3"]),
-        ("nextval('sq') + 0.5", ["1.5", "2.5", "3.5"]),
+        ("nextval('sq')::text", ColumnType::Text, ["1", "2", "3"]),
+        ("nextval('sq')::int", ColumnType::Integer, ["1", "2", "3"]),
+        (
+            "nextval('sq') + 0.5",
+            ColumnType::Double,
+            ["1.5", "2.5", "3.5"],
+        ),
     ];
-    for (idx, (expr, want)) in cases.into_iter().enumerate() {
+    for (idx, (expr, want_ty, want)) in cases.into_iter().enumerate() {
         let (core, _g, mut s) = setup(&format!("sql4587c_cast{idx}"));
         let sql = format!("CREATE TABLE c AS SELECT {expr} AS x FROM t");
         ok(&core, &mut s, &sql);
-        let got = rows(&core, &mut s, "SELECT x FROM c ORDER BY x LIMIT 10");
-        let got: Vec<String> = got
-            .into_iter()
-            .map(|r| {
-                r[0].replace("Numeric(Decimal(", "")
-                    .trim_end_matches("))")
-                    .into()
-            })
-            .collect();
-        for (g, w) in got.iter().zip(want) {
-            assert!(g.contains(w), "{sql}: {got:?}");
-        }
-        assert_eq!(got.len(), 3, "{sql}");
+        let SqlOutcome::Query(q) = ok(&core, &mut s, "SELECT x FROM c ORDER BY x LIMIT 10") else {
+            panic!("expected a query result: {sql}");
+        };
+        let [ColumnMeta::Scalar { ty, .. }] = q.columns.as_slice() else {
+            panic!("expected one scalar column: {sql}: {:?}", q.columns);
+        };
+        assert_eq!(ty, &want_ty, "{sql}");
+        let got: Vec<String> = q.rows.iter().map(|r| text(&r.cells[0])).collect();
+        assert_eq!(got, want, "{sql}");
         assert_eq!(next(&core, &mut s, "sq"), 4, "{sql}");
+    }
+}
+
+/// 別名の無い `FROM` なしの `CASE` も受理し、列名は `case`。
+#[test]
+fn from_less_case_without_alias() {
+    let (core, _g, mut s) = setup("sql4587c_case_fromless");
+    let sql = "CREATE TABLE c AS SELECT CASE WHEN 1 = 1 THEN nextval('sq') END";
+    assert_eq!(created(ok(&core, &mut s, sql)), Some(1));
+    let (names, got) = table(&core, "alice", &mut s, "SELECT * FROM c LIMIT 10");
+    assert_eq!(names, ["case"]);
+    assert_eq!(got, strs(&[&["1"]]));
+    assert_eq!(next(&core, &mut s, "sq"), 2);
+}
+
+/// 採番と時刻関数の併用は素の `SELECT` と同じく受理し、時刻は Tx 開始時刻に揃う。
+#[test]
+fn current_time_functions_are_accepted_next_to_numbering() {
+    let cases = [
+        ("SELECT nextval('sq') AS n, now() AS ts FROM t", "", 3),
+        (
+            "SELECT nextval('sq') AS n, CURRENT_TIMESTAMP AS ts FROM t",
+            "",
+            3,
+        ),
+        ("SELECT nextval('sq') AS n, now() AS ts", "", 1),
+        (
+            "SELECT nextval('sq') AS n, now() AS ts FROM t WHERE now() > TIMESTAMPTZ '2000-01-01 00:00:00'",
+            "",
+            3,
+        ),
+        (
+            "SELECT nextval('sq') AS n, now() AS ts FROM t",
+            " WITH NO DATA",
+            0,
+        ),
+    ];
+    for (idx, (query, suffix, count)) in cases.into_iter().enumerate() {
+        let (core, _g, mut s) = setup(&format!("sql4587c_clock{idx}"));
+        let sql = format!("CREATE TABLE c AS {query}{suffix}");
+        ok(&core, &mut s, &sql);
+        let got = rows(&core, &mut s, "SELECT n, ts FROM c ORDER BY n LIMIT 10");
+        assert_eq!(got.len(), count, "{sql}");
+        for (i, row) in got.iter().enumerate() {
+            assert_eq!(row[0], (i + 1).to_string(), "{sql}");
+            assert_eq!(row[1], got[0][1], "{sql}");
+        }
+        let used = i64::try_from(count).expect("count");
+        assert_eq!(next(&core, &mut s, "sq"), used + 1, "{sql}");
+
+        // 明示 Tx。同じ Tx の `now()` と同じ値になる。
+        let (core, _g, mut s) = setup(&format!("sql4587c_clock_tx{idx}"));
+        let mut txn = core.new_session_transaction();
+        tx_ok(&core, &mut s, &mut txn, "BEGIN");
+        let SqlOutcome::Query(q) = tx_ok(&core, &mut s, &mut txn, "SELECT now() AS ts") else {
+            panic!("expected a query result");
+        };
+        let now = text(&q.rows[0].cells[0]);
+        tx_ok(&core, &mut s, &mut txn, &sql);
+        tx_ok(&core, &mut s, &mut txn, "COMMIT");
+        let got = rows(&core, &mut s, "SELECT n, ts FROM c ORDER BY n LIMIT 10");
+        assert_eq!(got.len(), count, "{sql}");
+        assert!(got.iter().all(|r| r[1] == now), "{sql}: {now} {got:?}");
+        assert_eq!(next(&core, &mut s, "sq"), used + 1, "{sql}");
     }
 }
 

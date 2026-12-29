@@ -145,11 +145,8 @@ impl EngineCore {
                 crate::sql::allowlist::body_calls_schema_fn(&stmt.query_tokens).any(),
             )?;
         }
-        // 名前と権限は `WITH NO DATA`・0 行でも確かめる。拒否は DDL の印と最初の採番より前に返す。
-        if numbering {
-            self.preflight_numbering_query(ctx, session, txn, &query)?;
-        }
         // 内側の `now()` を同じ Tx の他の文と揃える（CTAS は入口の時刻の束縛対象外のため、ここで Tx 開始時刻を張る）。
+        // 採番の事前検査も束縛を行うため、検査より前に張る。
         let _clock_scope = if crate::sql::time_fn::current_clock().is_none() {
             let txn_start_micros = txn.txn_start_micros().ok_or_else(internal)?;
             Some(crate::sql::time_fn::ClockScope::enter(
@@ -161,6 +158,10 @@ impl EngineCore {
         } else {
             None
         };
+        // 名前と権限は `WITH NO DATA`・0 行でも確かめる。拒否は DDL の印と最初の採番より前に返す。
+        if numbering {
+            self.preflight_numbering_query(ctx, session, txn, &query)?;
+        }
         let snap = txn.mark_ddl_started();
         let write_txn = txn.write_txn().ok_or_else(internal)?;
         let _owner_guard = self.arm_created_relation_owner(ctx, session, stmt.table_name());
