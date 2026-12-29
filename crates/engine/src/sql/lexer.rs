@@ -3040,18 +3040,22 @@ mod tests {
                 Token::Ident("NULL".to_string()),
             ]
         );
-        // 既定の `tokenize` は従来どおり `Ident`（後方互換。識別子位置の "null"）。
+        // 既定の `tokenize` と降格は、値の位置だけ印を残し、名前の位置は `Ident` にする。
+        let sql = "SELECT \"NULL\", NULL AS \"null\" FROM \"NULL\"";
+        let want = vec![
+            Token::Keyword(Keyword::Select),
+            Token::QuotedNull("NULL".to_string()),
+            Token::Punct(','),
+            Token::Ident("NULL".to_string()),
+            Token::Ident("AS".to_string()),
+            Token::Ident("null".to_string()),
+            Token::Keyword(Keyword::From),
+            Token::Ident("NULL".to_string()),
+        ];
+        assert_eq!(tokenize(sql).expect("tokenize"), want);
         assert_eq!(
-            tokenize("\"NULL\" \"null\" NULL").expect("tokenize"),
-            vec![
-                Token::Ident("NULL".to_string()),
-                Token::Ident("null".to_string()),
-                Token::Ident("NULL".to_string()),
-            ]
-        );
-        assert_eq!(
-            demote_quoted_null(tokenize_marked("\"NULL\"").expect("tokenize")),
-            vec![Token::Ident("NULL".to_string())]
+            demote_quoted_null(tokenize_marked(sql).expect("tokenize")),
+            want
         );
     }
 

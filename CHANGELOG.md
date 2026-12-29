@@ -11,7 +11,7 @@
 
 - 失敗した明示トランザクションの Describe(Statement) と空文の Bind を PostgreSQL 17 に揃えた（Issue #4583・WIRE-11・SQL-31 ポインタ。[sql-cursor-with-hold.md](docs/design/sql-cursor-with-hold.md)「実装記録（#4583）」）。公開 API に `PreparedSql::returns_rows` を追加した。
   BREAKING CHANGE: 失敗した Tx で受理していた、結果列を持つ文の Describe(Statement) と空文の Bind が `25P02` になる。`$n` を持つ文と Parse 時にセッション TimeZone を読んだ文は、Parse の時点で Describe できなかった主体には、結果列を持たなくても `25P02` になる。
-- 引用付きの `"null"`・`"true"`・`"false"` を、値を書く位置のどこでも列参照として読む（Issue #4620・SQL-25・SQL-26 ポインタ。残る拒否は [case-coalesce-nullif.md](docs/design/case-coalesce-nullif.md)「引用付きの列」）。以前は `coalesce`・`CASE`・CTE の本文などで `NULL`・真偽の定数になっていた。公開 API の形の変更はない。
+- 引用付きの `"null"`・`"true"`・`"false"` を、値を書く位置のどこでも列参照として読む（Issue #4620・SQL-25・SQL-26 ポインタ。残る拒否は [case-coalesce-nullif.md](docs/design/case-coalesce-nullif.md)「引用付きの列」）。以前は `coalesce`・`CASE`・CTE の本文などで `NULL`・真偽の定数になっていた。公開 API の形の変更はないが、`sql::lexer::tokenize` は値の位置の 3 語を `Token::QuotedNull` で返す（名前の位置は `Token::Ident` のまま）。
   BREAKING CHANGE: これらを式に書いた `SELECT`・`UPDATE`・`MERGE`・SQL／PL/pgSQL 関数・`CHECK` などは列の値を使い、同名の列が無ければ `42703` になる。引用符を保って保存された既存のビューなどの結果も変わりうる。定数のつもりで引用符を付けていた場合は外すこと。`BOOLEAN` 列の `"true"`／`"false"` を値の式に置く形は `22000` になる。
   BREAKING CHANGE: 行ポリシーの `USING ("true")`・`USING (NOT "false")` などを列の値で判定する。以前は定数の真として保存し、全行を見せていた。保存済みのポリシーは定数のまま残るので、この形で作ったものは作り直すこと。
   BREAKING CHANGE: `"current_date"`・`"current_time"`・`"current_timestamp"`・`"localtime"`・`"localtimestamp"` という引用付きの列も、スカラーサブクエリ・`IN`／`EXISTS` のサブクエリ・CTAS・ビュー・マテリアライズドビュー・CTE の本文・`DISTINCT`・名前付きウィンドウを持つ文などで、当日の日付などの定数ではなく列の値を返す。

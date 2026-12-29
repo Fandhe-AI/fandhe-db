@@ -1024,6 +1024,10 @@ mod tests {
                 continue;
             }
             for word in ["true", "false", "null"] {
+                // `ON true` のように裸の同じ語も含む文は、引用付きの語だけを数えられないので除く。
+                if sql.contains(word) {
+                    continue;
+                }
                 let text = sql.replace("user", &format!("\"{word}\""));
                 // 修飾名の片側だけを引用する形は受理しない字句なので除く。
                 let Ok(tokens) = tokenize(&text) else {
