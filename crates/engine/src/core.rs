@@ -223,6 +223,9 @@ mod view_precheck_source_tests;
 // 保存済みビュー本文の `DISTINCT ON` の互換性（SQL-25・Issue #4586）。
 #[cfg(test)]
 mod view_stored_distinct_on_tests;
+// 保存済みビュー本文の引用付きの語の互換性（SQL-25・Issue #4620）。
+#[cfg(test)]
+mod view_stored_quoted_keyword_tests;
 // 裸の `user` 等を名前として保存した定義の互換性（SQL-39・Issue #4609）。
 #[cfg(test)]
 mod session_word_stored_body_tests;

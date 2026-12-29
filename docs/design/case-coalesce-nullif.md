@@ -160,6 +160,26 @@ PG17 との照合は `scripts/pg17_compare/case_default_name/`（差なし。下
   別名（本 Issue より前からの扱いで、保存済みビューの行順を変えないため残す）。
 - `CASE` 以外の既定名（`CAST(a AS text)` 等）を `ORDER BY` で参照すると、従来どおり入力列を指す。
 
+## 引用付きの列 "null"・"true"・"false"（Issue #4620。SQL-25・SQL-26 のポインタ）
+
+規則: 二重引用符を付けた 3 語は、文の位置によらず列参照（列が無ければ `42703`）。裸の `NULL`・`TRUE`・`FALSE` はリテラルのまま。表名・別名・列リストなど名前の位置は従来どおり。
+
+仕組み: 字句段の `Token::QuotedNull` を構文解析器が位置として記録する。部分列を別の解析器へ渡すときは印を戻して複製し（`Parser::requoted_range`）、定数として読む箇所は引用の有無を見る。保存する本文の描画（`render_expr`）は 3 語の列名を引用する。裸で保存された語の読み方は変わらない。
+
+### PostgreSQL 17 との照合
+
+入力は `scripts/pg17_compare/quoted_keyword_columns/`。名前の位置と拡張クエリに値の違いは無い。式の位置は次のとおり。
+
+| 位置 | 結果 |
+| -- | -- |
+| 選択リスト（列・`coalesce`・`nullif`・`greatest`・`concat`・検索形と単純形の `CASE`・`CAST`・`::`・`\|\|`・集計・ウィンドウ・配列・スカラーサブクエリ） | 受理する形は一致 |
+| `WHERE`・`HAVING`・`GROUP BY`・`ORDER BY`・JOIN の `ON`／`WHERE` | 受理する形は一致 |
+| CTE・派生表・LATERAL・集合演算の枝・サブクエリ・ビュー・CTAS・`INSERT ... SELECT`・`UPDATE`・`DELETE`・`MERGE`・`ON CONFLICT`・`RETURNING`・カーソル・`PREPARE`・SQL／PL/pgSQL 関数・`CHECK`・生成列・索引 | 受理する形は一致（`COPY (SELECT ...)` は結合試験で固定） |
+| `BOOLEAN` 列の `"true"`／`"false"` を値の式に置く形（`b = "true"`・`SET w = "true"`・`GENERATED ALWAYS AS ("true")`） | `22000`（`BOOLEAN` 列は値の式に使えない。以前は定数として読んでいた） |
+| `"null" ~ "null"`（パターンが列） | `42601` |
+
+照合で残る行の違いは、上の拒否で書き込みが行われないことに由来する。本実装だけが拒否する他の形（式項目を持つ CTE・派生表の受け渡し等）は本変更の前から拒否する。
+
 ## 対象外（out-of-scope-tracking）
 
 - 単純 CASE の被演算子に比較・論理式を書く形（`CASE a > 1 WHEN true …`）: 値式の文法外で `42601`。
