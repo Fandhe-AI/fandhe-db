@@ -2262,8 +2262,8 @@ fn handle_describe_body(
                 .statements
                 .get(&msg.name)
                 .ok_or(HandlerError::UnknownStatement)?;
-            // 失敗済みの Tx は照会も再検査もせず応答を決める（relation の有無・権限を応答に出さない。
-            // `54000` の未通知は消費しない）。
+            // 失敗済みの Tx は照会も再検査もせず応答を決める（権限は Parse 時点の判定結果だけを使う。
+            // relation の有無は応答に出さず、`54000` の未通知は消費しない）。
             if txn.status() == engine::sql::transaction::TransactionStatus::Failed {
                 if describe_statement_rejected_while_failed(statement) {
                     return Err(HandlerError::Sql(

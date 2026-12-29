@@ -1355,7 +1355,7 @@ PR #3544 のレビューで加わった規則も、オーナーが同日に決�
   応答が変わらない）。`take_failed_error` は呼ばない
 - 例外: `$n` を持つ文の公告 OID は表の列型に由来するため、Parse の時点で Describe が成功した主体（現在ロール）にだけ返す。
   それ以外は `25P02`。Parse の時点で正常時と同じ Describe の判定を 1 回掛けて結果を文に残し、失敗した Tx では照会しない
-  （SCHEMA の USAGE が無いロールへ型を返さない。SQL-40・RLS-12 ポインタ。PG17 はこのロールの Parse を拒否する）。
+  （SCHEMA の USAGE が無いロールへ型を返さない。SQL-40・RLS-12 ポインタ。このロールの形の PG17 との照合は未実測）。
   Parse の後の `GRANT`・`REVOKE` は、失敗した Tx の応答に反映しない
 - 「結果列を持つ文か」は engine の `PreparedSql::returns_rows`（構文形だけの網羅 `match`）で決める。Describe の
   `Some`／`None` との一致は `core/returns_rows_tests.rs` が固定する

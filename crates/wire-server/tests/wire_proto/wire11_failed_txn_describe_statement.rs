@@ -363,6 +363,45 @@ fn describe_statement_in_failed_txn_hides_param_types_without_schema_usage() {
     }
 }
 
+/// Parse の後に `SET ROLE` で Describe できないロールへ切り替えた場合も、公告 OID を返さない。
+#[test]
+fn describe_statement_in_failed_txn_hides_param_types_after_set_role() {
+    const SQL: &str = "INSERT INTO s.t (id, name) VALUES ($1, $2)";
+    let (mut s, core, _g) = serve();
+    let mut op = SessionState::default();
+    op.allow_ddl();
+    run(&core, &mut op, "CREATE ROLE bob");
+    run(&core, &mut op, "GRANT bob TO alice");
+    let mut owner = owner_session();
+    for sql in [
+        "CREATE SCHEMA s",
+        "CREATE TABLE s.t (id BIGINT PRIMARY KEY, name TEXT)",
+        "GRANT USAGE ON SCHEMA s TO alice",
+        "GRANT INSERT ON s.t TO alice",
+        "GRANT INSERT ON s.t TO bob",
+    ] {
+        run(&core, &mut owner, sql);
+    }
+    parse(&mut s, "ins", SQL);
+    assert_eq!(describe(&mut s, "ins").kinds(), "tn");
+    simple(&mut s, "SET ROLE bob");
+    let e = describe(&mut s, "ins").error().expect("denied");
+    assert!(e.contains("C42501"), "{e}");
+    fail_txn_without_read(&mut s);
+    let r = describe(&mut s, "ins");
+    assert_eq!(r.kinds(), "E");
+    assert_eq!(r.status, b'E');
+    let e = r.error().expect("error body");
+    assert!(e.contains("C25P02"), "{e}");
+}
+
+/// 表を読まないエラーで明示トランザクションを失敗させる。
+fn fail_txn_without_read(s: &mut TcpStream) {
+    simple(s, "BEGIN");
+    send_simple_query(s, "SELECT nope FROM missing_tbl");
+    assert_eq!(drain(s).status, b'E');
+}
+
 /// `ROLLBACK TO` で回復できる失敗状態（`SAVEPOINT` あり）でも、Describe と空文の Bind は同じ応答になる。
 #[test]
 fn recoverable_failed_txn_describes_and_binds_like_failed_txn() {
