@@ -423,7 +423,6 @@ fn unsupported_combinations_are_rejected_without_consuming() {
         "SELECT nextval('sq') FROM t x JOIN t y ON x.a = y.a",
         "SELECT nextval('sq') FROM t WHERE nextval('sq') > 0",
         "SELECT nextval('sq') FROM t UNION SELECT 1",
-        "CREATE TABLE c AS SELECT nextval('sq') AS n FROM t",
         "CREATE VIEW vv AS SELECT nextval('sq') AS n FROM t",
     ] {
         assert!(auto(&core, &mut s, q).is_err(), "{q}");

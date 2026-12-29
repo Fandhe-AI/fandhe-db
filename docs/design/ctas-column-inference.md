@@ -44,6 +44,8 @@ Describe は行を評価せず RLS の経路に触れない。見えない元表
 redb の単一 commit が保証する）。CTAS が作る表は FK・DEFAULT・SEQUENCE を持たないため、`WriteTarget::InTxn` で DEFERRED の
 検査が COMMIT へ先送りされる懸念は当たらない。
 
+内側に `nextval`・`currval` を持つ形（#4587）は暗黙・明示 Tx で実行し、名前と権限を事前に確かめたうえで、表の作成の後・行の書き込みの前に採番する（`sequence-namespace-and-ledger.md`「CTAS の内側」）。
+
 判定順（決定的）: 構文 `42601`（カタログ非参照）→ DDL 権限 `42501` → 作成先判定 → `USING OPERATION_ID` `0A000`
 → 同名の関係（`IF NOT EXISTS` は no-op、無指定は `42P07`）→ 内側の問い合わせの実カタログ検証（`42P01` など）
 → 台帳必須モードの `WITH DATA` `23502` → 書き込みゲート → 列定義の導出と検査 → 表の作成 → 評価・上限・投入 → 世代 bump → commit。

@@ -2,7 +2,7 @@
 //!
 //! 構文検証は `sql::allowlist`、出力列から列定義を導く純粋関数は `sql::ctas` が担い、本モジュールは
 //! `execute_parsed_in_session_inner` の `CreateTableAs` 腕（DDL 権限ゲート・作成先判定の通過後）から呼ばれ、
-//! それらを **1 つの write txn** に束ねる。実行本体（`create_table_as_body`）は呼び出し元の write txn を受け取り
+//! それらを **1 つの write txn** に束ねる。内側に採番を持つ形は暗黙・明示 Tx の経路だけで扱う。実行本体（`create_table_as_body`）は呼び出し元の write txn を受け取り
 //! begin も commit もしない。autocommit の包み（`execute_create_table_as`）が writer の取得と commit を担う（Issue #3851）。
 //! `USING OPERATION_ID` 付きは台帳の照合（表の重複判定 `42P07` より
 //! 前）を行い、記録は表の作成と同じ commit に入れる。台帳必須モード（`Ledgered`）で `operation_id` 無しの
@@ -19,6 +19,7 @@
 //! 表の存在を観測させない。評価中は書き込みゲートを保持するため、行数（`--max-result-rows`・
 //! `--max-insert-rows`・INDEX-4 のバッチ上限）で有界にする。
 
+use super::routine_call::NumberingGuard;
 use super::{EngineCore, ParsedSql};
 use crate::catalog::{ColumnDef, ColumnType};
 use crate::policy::PolicyContext;
@@ -27,6 +28,7 @@ use crate::sql::allowlist::{SqlSurfaceError, Statement, ValidatedCreateTableAs};
 use crate::sql::ddl::{map_create_table_catalog_error, CreateTableAsOutcome};
 use crate::sql::exec::QueryResult;
 use crate::sql::mode::SessionState;
+use crate::sql::transaction::SessionTransaction;
 use crate::sql::SqlOutcome;
 use crate::storage::Storage;
 use crate::tenant::WriteTarget;
@@ -258,6 +260,54 @@ impl EngineCore {
             self.record_ctas_ledger_only(ctx, write_txn, stmt)?;
         }
         self.finish_ctas_table(write_txn, stmt, inserted)
+    }
+
+    /// 内側に採番を持つ `WITH DATA` の CTAS の実行本体。[`Self::create_table_as_body`] と前段・後段を共有し、
+    /// 評価だけを採番つきの経路（Tx の可変借用が要る）にする。
+    /// - 前提: writer 取得済みの Tx で、呼び出し元が採番の名前と権限を事前に確かめていること
+    /// - 順序: 表の作成 → 残りの走査 → 行数の上限（`54000`）→ 採番 → 書き込み。採番した値は戻らない
+    pub(super) fn create_numbering_table_as_body<'e>(
+        &'e self,
+        ctx: &PolicyContext,
+        session: &mut SessionState,
+        txn: &mut SessionTransaction<'e>,
+        stmt: &ValidatedCreateTableAs,
+        query: Statement,
+        after_ddl: bool,
+    ) -> Result<(CreateTableAsOutcome, CtasTxnEffect), SqlSurfaceError> {
+        let internal = || SqlSurfaceError::Internal {
+            detail: "internal error".to_string(),
+        };
+        let _reg_block = crate::sql::reg_resolve::RegBlock::enter();
+        let write_txn = txn.write_txn().ok_or_else(internal)?;
+        if let CtasStart::Finished(outcome, effect) =
+            self.create_ctas_table(write_txn, ctx, session, stmt, &query, after_ddl)?
+        {
+            return Ok((outcome, effect));
+        }
+        let (clock, _clock_scope) = ctas_statement_clock()?;
+        let (cap, _) = self.ctas_input_row_limit()?;
+        let check_rows = |rows: usize| {
+            Self::check_ctas_input_rows(rows, cap)?;
+            self.check_insert_row_count_limit(rows)?;
+            self.validate_row_count_chunk_limit(rows)
+        };
+        let guard = NumberingGuard {
+            forbidden_sequence: None,
+            check_rows: &check_rows,
+        };
+        let outcome = match &query {
+            Statement::Scan(v) => {
+                self.execute_scan_with_sequences_guarded(ctx, session, txn, v, None, Some(&guard))?
+            }
+            Statement::ConstSelect(v) => {
+                self.execute_const_select_guarded(ctx, session, txn, v, Some(&guard))?
+            }
+            _ => return Err(internal()),
+        };
+        let write_txn = txn.write_txn().ok_or_else(internal)?;
+        let inserted = self.write_ctas_rows(ctx, write_txn, stmt, outcome, clock)?;
+        self.finish_ctas_table(write_txn, stmt, Some(inserted))
     }
 
     /// 本体の前段: 台帳の再照合・列定義の導出と検査・名前の確定・表の作成。行は書かない。
