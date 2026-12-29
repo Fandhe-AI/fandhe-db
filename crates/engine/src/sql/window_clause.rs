@@ -715,15 +715,16 @@ fn replace_refs(
             i += 1;
             continue;
         }
+        if let Some(name) = name_at(tokens.get(i + 1)) {
+            let def = find_def(defs, name)?;
+            charge(budget, def.spec_len())?;
+            let spec = def.spec();
+            out.push(t.clone());
+            out.extend(spec);
+            i += 2;
+            continue;
+        }
         match tokens.get(i + 1) {
-            Some(name_token) if name_at(Some(name_token)).is_some() => {
-                let def = find_def(defs, name_at(Some(name_token)).unwrap_or_default())?;
-                charge(budget, def.spec_len())?;
-                let spec = def.spec();
-                out.push(t.clone());
-                out.extend(spec);
-                i += 2;
-            }
             Some(Token::Punct('(')) if !is_spec_word(tokens.get(i + 2)) => {
                 let close = matching_close(tokens, i + 1)
                     .ok_or_else(|| SqlSurfaceError::unsupported("unbalanced parentheses"))?;
