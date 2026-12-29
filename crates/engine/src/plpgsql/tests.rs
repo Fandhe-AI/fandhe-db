@@ -1585,8 +1585,12 @@ fn many_declarations_resolve_in_linear_time() {
 #[test]
 fn quoted_flags_align_with_tokens() {
     use crate::sql::lexer::tokenize_with_params_quoted;
-    let (t, q) =
-        tokenize_with_params_quoted("SELECT \"into\" , into , \"true\" , \"x\"").expect("tokenize");
+    use crate::sql::session_word::Input;
+    let (t, q) = tokenize_with_params_quoted(
+        "SELECT \"into\" , into , \"true\" , \"x\"",
+        Input::Statement,
+    )
+    .expect("tokenize");
     assert_eq!(t.len(), q.len());
     let flagged: Vec<&Token> = t
         .iter()

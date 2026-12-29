@@ -17,7 +17,7 @@
 //! [`quoted_identifier_end`]）は `sql::statement_splitter` と共有し、分割器と lexer の
 //! 解釈が食い違わないようにしている。
 
-use super::session_word::SessionWord;
+use super::session_word::{Input, SessionWord};
 
 /// 受理しない `OPERATOR()` 構文の固定文言（`0A000`。入力値を含めない）。
 pub(crate) const UNSUPPORTED_OPERATOR_SYNTAX: &str =
@@ -386,9 +386,12 @@ fn like_word(case_insensitive: bool) -> &'static str {
 /// 必要な葉位置にだけ専用トークンを残し、互換性の影響範囲を最小化する。
 /// 境界の判定は `sql::allowlist` の述語境界判定の上位集合（`)` と集合演算子を常に含む）で、
 /// 取り違えても葉解析側が引用付き語を列参照として扱うため fail-closed を保つ。
-/// 印つきの字句解析（`mark`）では、葉の外の引用付き `"true"`／`"false"` を [`Token::QuotedNull`] にして
-/// 裸のリテラルと区別する（Issue #4620）。
-fn demote_unneeded_quoted_bool_words(tokens: &mut [Token], mark: bool) {
+///
+/// 葉の外では、値の位置（[`session_word::value_positions`]）の語だけを [`Token::QuotedNull`] にして裸の
+/// リテラルと区別する。名前の位置の語は `Ident` へ戻すので、名前を読む走査はこの印を意識しない。
+///
+/// [`session_word::value_positions`]: super::session_word::value_positions
+fn demote_unneeded_quoted_bool_words(tokens: &mut [Token], quoted: &[usize], input: Input) {
     let mut seen_where = false;
     // ALTER 文かどうかと `USING` 出現済みかを走査中に保持し、再走査（O(n^2)）を避ける。
     let is_alter =
@@ -396,6 +399,19 @@ fn demote_unneeded_quoted_bool_words(tokens: &mut [Token], mark: bool) {
     let mut seen_using = false;
     // `JOIN` 出現済みかも走査中に保持する（毎回の先頭からの再走査を避け O(n) を保つ）。
     let mut seen_join = false;
+    let candidates: Vec<usize> = quoted
+        .iter()
+        .copied()
+        .filter(|&i| matches!(tokens.get(i), Some(Token::QuotedBoolWord(_))))
+        .collect();
+    let values = super::session_word::value_positions(tokens, &candidates, quoted, input);
+    let demoted = |i: usize, word: String| {
+        if values.binary_search(&i).is_ok() {
+            Token::QuotedNull(word)
+        } else {
+            Token::Ident(word)
+        }
+    };
     for i in 0..tokens.len() {
         if matches!(tokens.get(i), Some(Token::Ident(j)) if j.eq_ignore_ascii_case("JOIN")) {
             seen_join = true;
@@ -412,14 +428,13 @@ fn demote_unneeded_quoted_bool_words(tokens: &mut [Token], mark: bool) {
         if !matches!(tokens.get(i), Some(Token::QuotedBoolWord(_))) {
             continue;
         }
-        // 引用付き `"null"` がここへ来るのは、印なしの字句解析と、印つきでも `current_schemas(` の
-        // 直後の場合。引数の全体でなければ通常の識別子へ戻す。
+        // 引用付き `"null"` は、述語葉の印の対象ではない。
         if matches!(tokens.get(i), Some(Token::QuotedBoolWord(s)) if s.eq_ignore_ascii_case("null"))
             && !is_quoted_schema_array_argument(tokens, i)
         {
             if let Some(Token::QuotedBoolWord(s)) = tokens.get(i).cloned() {
                 if let Some(slot) = tokens.get_mut(i) {
-                    *slot = Token::Ident(s);
+                    *slot = demoted(i, s);
                 }
             }
             continue;
@@ -434,15 +449,18 @@ fn demote_unneeded_quoted_bool_words(tokens: &mut [Token], mark: bool) {
         {
             if let Some(Token::QuotedBoolWord(s)) = tokens.get(i).cloned() {
                 if let Some(slot) = tokens.get_mut(i) {
-                    *slot = if mark {
-                        Token::QuotedNull(s)
-                    } else {
-                        Token::Ident(s)
-                    };
+                    *slot = demoted(i, s);
                 }
             }
         }
     }
+}
+
+/// 裸で書くとリテラルになる語か（引用付きなら列参照）。
+fn is_literal_word(s: &str) -> bool {
+    ["true", "false", "null"]
+        .iter()
+        .any(|w| s.eq_ignore_ascii_case(w))
 }
 
 /// `tokens[i]` が `current_schemas(` の引数の全体（任意個の括弧、または直後の `::`）か。同じ字面の表名に
@@ -564,7 +582,15 @@ pub(crate) fn repinned_stored_view_body(input: &str) -> Option<String> {
 }
 
 fn tokenize_stored_view_body_pinned(input: &str) -> Result<(Vec<Token>, bool), LexError> {
-    let mut tokens = tokenize_impl(input, false, true, true, BareSessionWords::Names, None)?;
+    let mut tokens = tokenize_impl(
+        input,
+        false,
+        true,
+        true,
+        BareSessionWords::Names,
+        Input::Statement,
+        None,
+    )?;
     requote_legacy_value_function_columns(&mut tokens);
     if !input.starts_with(STORED_BODY_BOOL_LITERAL_MARKER) {
         for i in bare_bool_leaf_positions(&tokens) {
@@ -689,14 +715,30 @@ pub(crate) fn quoted_bool_word_in_leaf_position(tokens: &[Token], i: usize) -> b
 /// のみが受理する。両者は [`tokenize_impl`] を共有し、この関数の既存の受理・拒否
 /// 契約は一切変えない）。
 pub fn tokenize(input: &str) -> Result<Vec<Token>, LexError> {
-    tokenize_impl(input, false, false, false, BareSessionWords::Classify, None)
+    tokenize_impl(
+        input,
+        false,
+        false,
+        false,
+        BareSessionWords::Classify,
+        Input::Statement,
+        None,
+    )
 }
 
 /// 本実装自身が描画した SQL（[`render_tokens`]・ビュー本文の正規化描画）の再字句解析。
-/// [`tokenize_marked`] と同じく引用の印を残し、SCHEMA 配下の内部キーの引用形（`"#<id>.<name>"`）を
-/// 受理する（利用者入力には使わない。Issue #1717）。
+/// [`tokenize`] と同一だが、SCHEMA 配下の内部キーの引用形（`"#<id>.<name>"`）を受理する
+/// （利用者入力には使わない。Issue #1717）。
 pub(crate) fn tokenize_rendered(input: &str) -> Result<Vec<Token>, LexError> {
-    tokenize_impl(input, false, true, true, BareSessionWords::Names, None)
+    tokenize_impl(
+        input,
+        false,
+        false,
+        true,
+        BareSessionWords::Names,
+        Input::Statement,
+        None,
+    )
 }
 
 /// 括弧なし SQL 値関数の予約語か（大小無視。SQL-37・Issue #1586。引用付きの同名識別子を
@@ -719,27 +761,60 @@ pub(crate) fn is_value_function_keyword(s: &str) -> bool {
 /// 返したトークン列を許可リストの `Parser` 以外へ渡す場合は [`demote_quoted_null`] で
 /// `Ident` へ戻す（識別子位置では従来どおり `Ident` として扱うため）。
 pub fn tokenize_marked(input: &str) -> Result<Vec<Token>, LexError> {
-    tokenize_impl(input, false, true, false, BareSessionWords::Classify, None)
+    tokenize_impl(
+        input,
+        false,
+        true,
+        false,
+        BareSessionWords::Classify,
+        Input::Statement,
+        None,
+    )
 }
 
 /// カタログに保存した式・述語の読み直し。[`tokenize_marked`] と同じだが、裸の `current_user` 等は
 /// 以前の版が保存した列・引数の参照なので [`Token::Ident`] のまま返す。
 pub(crate) fn tokenize_stored_expression(input: &str) -> Result<Vec<Token>, LexError> {
-    tokenize_impl(input, false, true, false, BareSessionWords::Names, None)
+    tokenize_impl(
+        input,
+        false,
+        true,
+        false,
+        BareSessionWords::Names,
+        Input::Expression,
+        None,
+    )
 }
 
-/// 引用付き `"DEFAULT"`・`"CASE"` 等の [`Token::QuotedNull`] を `Token::Ident` へ戻す（引用情報を捨てる）。
-/// 裸で書くとリテラル・値の式になる語（`"true"`／`"false"`／`"null"`・`"array"`・SQL 値関数予約語）は
-/// 印を残す（Issue #4620）。値位置の区別が不要な文種（SELECT・DDL 制御等）へ渡す前に使う。
+/// 引用付き `NULL` の [`Token::QuotedNull`] を `Token::Ident` へ戻す（引用情報を捨てる。
+/// 引用付きの SQL 値関数予約語と、値の位置の `"true"`／`"false"`／`"null"` は `QuotedNull` のまま残す）。
+/// `INSERT`・`CREATE` 等の許可リスト検証以外の文種（SELECT・DDL 制御等）へ渡す前に使う。
 pub fn demote_quoted_null(tokens: Vec<Token>) -> Vec<Token> {
+    let marked_at = |f: fn(&str) -> bool| -> Vec<usize> {
+        tokens
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| matches!(t, Token::QuotedNull(s) | Token::QuotedBoolWord(s) if f(s)))
+            .map(|(i, _)| i)
+            .collect()
+    };
+    let values = super::session_word::value_positions(
+        &tokens,
+        &marked_at(is_literal_word),
+        &marked_at(|_| true),
+        Input::Statement,
+    );
     tokens
         .into_iter()
-        .map(|t| match t {
+        .enumerate()
+        .map(|(i, t)| match t {
+            // 引用付きの SQL 値関数予約語（`"current_date"` 等。SQL-37・Issue #1586）は
+            // 引用情報を保持する（`Parser::new` が式項で列参照として扱うために必要。
+            // 引用付き `NULL` だけを `Ident` へ戻す）。値の位置の 3 語も列参照の印を残す。
             Token::QuotedNull(s)
                 if !is_value_function_keyword(&s)
-                    && !["true", "false", "null", "array"]
-                        .iter()
-                        .any(|k| s.eq_ignore_ascii_case(k)) =>
+                    && !s.eq_ignore_ascii_case("ARRAY")
+                    && values.binary_search(&i).is_err() =>
             {
                 Token::Ident(s)
             }
@@ -753,7 +828,15 @@ pub fn demote_quoted_null(tokens: Vec<Token>) -> Vec<Token> {
 /// プロトコル・許可リスト構造検証（`sql::allowlist`）は引き続き [`tokenize`]
 /// （`$` を拒否する既定の字句解析）を使う。
 pub fn tokenize_with_params(input: &str) -> Result<Vec<Token>, LexError> {
-    tokenize_impl(input, true, true, false, BareSessionWords::Classify, None)
+    tokenize_impl(
+        input,
+        true,
+        true,
+        false,
+        BareSessionWords::Classify,
+        Input::Statement,
+        None,
+    )
 }
 
 /// [`tokenize_with_params`] と同一の字句解析に、各トークンが二重引用符付き識別子から作られたかを
@@ -764,8 +847,10 @@ pub fn tokenize_with_params(input: &str) -> Result<Vec<Token>, LexError> {
 /// 区別できない。PL/pgSQL 層はこの配列で「引用付きは常に識別子」として扱う。`Token` の定義と
 /// 既存の字句解析の結果は変えない（既存の呼び出し元は影響を受けない）。
 /// 裸の `current_user` 等は印を付けない（保存済みの本体では変数・列の名前。新しい本体での拒否は呼び出し元）。
+/// `kind` は断片の種類で、引用付きの `"null"` 等が値の位置にあるかの読み始めを決める。
 pub(crate) fn tokenize_with_params_quoted(
     input: &str,
+    kind: Input,
 ) -> Result<(Vec<Token>, Vec<bool>), LexError> {
     let mut quoted_at: Vec<usize> = Vec::new();
     let tokens = tokenize_impl(
@@ -774,6 +859,7 @@ pub(crate) fn tokenize_with_params_quoted(
         true,
         false,
         BareSessionWords::Names,
+        kind,
         Some(&mut quoted_at),
     )?;
     let mut quoted = vec![false; tokens.len()];
@@ -795,6 +881,7 @@ pub(crate) fn tokenize_marked_quoted_at(input: &str) -> Result<(Vec<Token>, Vec<
         true,
         false,
         BareSessionWords::Classify,
+        Input::Statement,
         Some(&mut quoted_at),
     )?;
     Ok((tokens, quoted_at))
@@ -812,6 +899,7 @@ pub(crate) fn tokenize_with_params_quoted_at(
         true,
         false,
         BareSessionWords::Classify,
+        Input::Statement,
         Some(&mut quoted_at),
     )?;
     Ok((tokens, quoted_at))
@@ -846,6 +934,7 @@ fn tokenize_impl(
     mark_quoted_null: bool,
     allow_internal_keys: bool,
     session_words: BareSessionWords,
+    input_kind: Input,
     quoted_out: Option<&mut Vec<usize>>,
 ) -> Result<Vec<Token>, LexError> {
     #[cfg(test)]
@@ -1078,7 +1167,8 @@ fn tokenize_impl(
             if content.eq_ignore_ascii_case("true")
                 || content.eq_ignore_ascii_case("false")
                 // `current_schemas` の引数の引用付き `"null"` も、キーワードと区別する印を同じ形で付ける。
-                // 印付けをしない字句解析でも一旦同じ印を持たせ、[`demote_unneeded_quoted_bool_words`] が戻す。
+                // 印付けをしない字句解析でも、値の位置かを決めるまでは同じ印を持たせる
+                // （値の位置でなければ [`demote_unneeded_quoted_bool_words`] が `Ident` へ戻す）。
                 || (content.eq_ignore_ascii_case("null")
                     && (!mark_quoted_null || is_current_schemas_argument(&tokens, tokens.len())))
             {
@@ -1446,10 +1536,10 @@ fn tokenize_impl(
     }
 
     crate::sql::session_word::mark_values(&mut tokens, &session_at, &quoted_at);
+    demote_unneeded_quoted_bool_words(&mut tokens, &quoted_at, input_kind);
     if let Some(out) = quoted_out {
         *out = quoted_at;
     }
-    demote_unneeded_quoted_bool_words(&mut tokens, mark_quoted_null);
     if saw_pg_catalog {
         crate::sql::pg_catalog_name::resolve_builtin_names(&mut tokens);
     }
@@ -2073,12 +2163,15 @@ pub(crate) fn strip_one_trailing_semicolon(tokens: &[Token]) -> &[Token] {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    /// 引用付きの `"true"`／`"false"`／`"null"` は、位置によらず裸のリテラルと区別する印を保つ
-    /// （印を落とすのは名前の位置を読む側。Issue #4620）。
+    /// 引用付きの `"true"`・`"false"`・`"null"` は値の位置でだけ印を持ち、名前の位置では [`Token::Ident`] になる
+    /// （名前を読む走査へ印を見せない。Issue #4620）。どの字句解析の経路でも同じ。
     #[test]
-    fn quoted_keywords_keep_their_mark_on_marked_paths() {
+    fn quoted_keywords_are_marked_only_at_value_positions() {
+        let paths: [fn(&str) -> Vec<Token>; 3] = [
+            |sql| tokenize(sql).expect("tokenize"),
+            |sql| demote_quoted_null(tokenize_marked(sql).expect("tokenize")),
+            |sql| demote_quoted_null(tokenize_with_params(sql).expect("tokenize")),
+        ];
         let marked = |tokens: Vec<Token>| -> Vec<String> {
             tokens
                 .into_iter()
@@ -2088,16 +2181,67 @@ mod tests {
                 })
                 .collect()
         };
-        let sql = r#"SELECT coalesce("null", "true"), "false" FROM t ORDER BY "true""#;
-        let expected = ["null", "true", "false", "true"];
-        for tokens in [
-            demote_quoted_null(tokenize_marked(sql).expect("tokenize")),
-            demote_quoted_null(tokenize_with_params(sql).expect("tokenize")),
-        ] {
-            assert_eq!(marked(tokens), expected);
+        for tokens_of in paths {
+            for (sql, want) in [
+                (
+                    r#"SELECT coalesce("null", "true") AS "false" FROM "true" "null" ORDER BY "false""#,
+                    vec!["null", "true", "false"],
+                ),
+                (
+                    r#"SELECT DISTINCT ON (("null" || 'x')) a FROM t JOIN u USING ("null") ORDER BY "true""#,
+                    vec!["null", "true"],
+                ),
+                (
+                    r#"SELECT pg_catalog.current_setting("null", (("true"))) || "set_config"("false")"#,
+                    vec!["null", "true", "false"],
+                ),
+                (
+                    r#"SELECT 1 IS DISTINCT FROM "null", (SELECT "true" FROM "true") FROM "false""#,
+                    vec!["null", "true"],
+                ),
+                (
+                    r#"SELECT a FROM t WHERE current_setting("null") = 'x'"#,
+                    vec!["null"],
+                ),
+                (
+                    r#"CREATE TABLE set_config (id INT, "null" TEXT, "true" TEXT)"#,
+                    vec![],
+                ),
+                (
+                    r#"INSERT INTO set_config (id, "null", "false") VALUES (1, 'a', 'b')"#,
+                    vec![],
+                ),
+                (r#"CREATE TABLE c ("true", "null") AS SELECT 1"#, vec![]),
+                (
+                    r#"CREATE SCHEMA s CREATE TABLE "true" (id INT) CREATE SEQUENCE "false""#,
+                    vec![],
+                ),
+                (r#"ALTER TABLE "true" OWNER TO r"#, vec![]),
+                (r#"UPDATE t SET "true" = 1"#, vec![]),
+                (r#"GRANT SELECT ("true", "null") ON "false" TO r"#, vec![]),
+                (
+                    r#"CREATE VIEW current_setting (a, "true") AS SELECT 1"#,
+                    vec![],
+                ),
+                (
+                    r#"WITH q AS (SELECT 1), "true" (a, "null") AS (SELECT 1) SELECT 1"#,
+                    vec![],
+                ),
+                (
+                    r#"SELECT 1 FROM (SELECT 1) set_config (b, "false")"#,
+                    vec![],
+                ),
+                (
+                    r#"CREATE TABLE c (a INT REFERENCES set_config (id, "true"))"#,
+                    vec![],
+                ),
+                (r#"COPY current_setting (id, "true") FROM STDIN"#, vec![]),
+                (r#"SAVEPOINT "true""#, vec![]),
+                (r#"CLOSE "null""#, vec![]),
+            ] {
+                assert_eq!(marked(tokens_of(sql)), want, "{sql}");
+            }
         }
-        // 公開の `tokenize` は引用情報を持たない。
-        assert!(marked(tokenize(sql).expect("tokenize")).is_empty());
     }
 
     #[test]
@@ -2278,6 +2422,8 @@ mod tests {
     fn render_tokens_rejects_param() {
         assert!(render_tokens(&[Token::Param(1)]).is_none());
     }
+
+    use super::*;
 
     #[test]
     fn tokenizes_simple_select() {
@@ -2903,10 +3049,9 @@ mod tests {
                 Token::Ident("NULL".to_string()),
             ]
         );
-        // 裸で書くとリテラルになる語は、降格しても印が残る。
         assert_eq!(
             demote_quoted_null(tokenize_marked("\"NULL\"").expect("tokenize")),
-            vec![Token::QuotedNull("NULL".to_string())]
+            vec![Token::Ident("NULL".to_string())]
         );
     }
 

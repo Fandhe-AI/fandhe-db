@@ -4859,8 +4859,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 ## Issue #4620: 引用付きの列 "null"・"true"・"false" を列参照として読む
 
 - SQL-25・SQL-26 ポインタ。規則と照合結果は [case-coalesce-nullif.md](case-coalesce-nullif.md)「引用付きの列 "null"・"true"・"false"」。
-- テスト: `crates/engine/tests/sql_t40_up/sql4620_quoted_keyword_columns.rs`・`crates/engine/src/core/view_stored_quoted_keyword_tests.rs`・`crates/wire-server/tests/wire_sql/wire_quoted_keyword_columns.rs`。
+- テスト: `crates/engine/tests/sql_t40_up/sql4620_quoted_keyword_{columns,names}.rs`・`crates/engine/src/core/view_stored_quoted_keyword_tests.rs`・`crates/wire-server/tests/wire_sql/wire_quoted_keyword_columns.rs`。
 - PG17 照合: `scripts/pg17_compare/quoted_keyword_columns/`。
+- 残る拒否の受け皿は #4620（設計記録の「残る拒否」）。
 
 ## Issue #4621: 単一表の整数の式キーを整数除算で計算する（SQL-25・SQL-26・SQL-42 のポインタ）
 

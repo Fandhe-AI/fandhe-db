@@ -145,14 +145,10 @@ pub(crate) fn normalize(tokens: Vec<Token>) -> Result<Vec<Token>, SqlSurfaceErro
     if looks_like_update_from(&tokens) || looks_like_delete_using(&tokens) {
         return Ok(tokens);
     }
-    // 引用付きの `"true"`／`"null"` 等は印つきのトークンで来るため、表名として数える（Issue #4620）。
     let target_name = match tokens.get(target_idx) {
+        Some(Token::Ident(n)) => n.clone(),
         Some(Token::QualifiedIdent { name, .. }) => name.clone(),
-        Some(t) => match crate::sql::relation_name::unqualified_ident_name(t) {
-            Some(n) => n.to_string(),
-            None => return Ok(tokens),
-        },
-        None => return Ok(tokens),
+        _ => return Ok(tokens),
     };
     // `UPDATE ONLY t` / `DELETE FROM ONLY t` の ONLY を表名と誤認しないよう、書き換えず従来経路
     // （42601 拒否）へ渡す（fail-closed）。

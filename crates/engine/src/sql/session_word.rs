@@ -1,4 +1,5 @@
 //! 裸の `current_user`・`session_user`・`user`・`current_role`・`current_catalog` の位置の分類。
+//! 引用付きの `"true"`・`"false"`・`"null"` を列参照として読む位置の判定（`sql::lexer`）にも使う。
 //!
 //! 字句解析の出口で 1 回だけ走り、値の位置にある語を [`Token::SessionValue`] へ置き換える。引用付きの語と
 //! 名前の位置の語は [`Token::Ident`] のまま残るので、名前を読む処理はこの 5 語を意識しない。
@@ -54,9 +55,11 @@ pub(crate) const NOT_HERE: &str =
 pub(crate) enum Input {
     Statement,
     Expression,
+    /// 先頭の `SELECT` を省いた問い合わせ（PL/pgSQL の `PERFORM` の後）。
+    SelectList,
 }
 
-/// `candidates`（裸の 5 語の位置。昇順）のうち、値の位置にあるものを返す。
+/// `candidates`（裸の 5 語、または引用付きの `"true"` 等の位置。昇順）のうち、値の位置にあるものを返す。
 /// `quoted` は二重引用符付き識別子の位置（昇順）で、句の語として読まない。
 pub(crate) fn value_positions(
     tokens: &[Token],
@@ -427,6 +430,15 @@ impl<'a> Walker<'a> {
         if input == Input::Expression {
             return (0, Frame::expr());
         }
+        if input == Input::SelectList {
+            return (
+                0,
+                Frame {
+                    has_select: true,
+                    ..Frame::expr()
+                },
+            );
+        }
         let mut at = 0usize;
         if self.w.is(at, "EXPLAIN") {
             at = 1;
@@ -524,7 +536,7 @@ impl<'a> Walker<'a> {
         }
     }
 
-    /// 位置 `i` の裸の語が名前か。
+    /// 位置 `i` の候補の語が名前か。
     fn is_name(&self, i: usize) -> bool {
         let next = i.saturating_add(1);
         // 関数呼び出しの名前。
@@ -1007,6 +1019,31 @@ mod tests {
                     .collect();
                 assert_eq!(got, *want, "{text}");
             }
+            // 引用付きの `"true"` 等も同じ位置で値になる（`"user"` を含む文は二重の引用になるので除く）。
+            if sql.contains("\"user\"") {
+                continue;
+            }
+            for word in ["true", "false", "null"] {
+                let text = sql.replace("user", &format!("\"{word}\""));
+                // 修飾名の片側だけを引用する形は受理しない字句なので除く。
+                let Ok(tokens) = tokenize(&text) else {
+                    continue;
+                };
+                let got: String = tokens
+                    .iter()
+                    .filter_map(|t| match t {
+                        Token::QuotedNull(w) if w == word => Some('V'),
+                        // 述語葉の印（`USING ("true")` にも付く）は位置の分類とは別なので数えない。
+                        Token::QuotedBoolWord(w) if w == word => Some('B'),
+                        Token::Ident(w) if w == word => Some('N'),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(got.len(), want.len(), "{text}");
+                for (g, w) in got.chars().zip(want.chars()) {
+                    assert!(g == w || g == 'B', "{text}: {got} / {want}");
+                }
+            }
         }
     }
 
@@ -1243,8 +1280,9 @@ mod tests {
                 (" || user(1) || x::user", 0),
             ] {
                 for sql in [format!("{head}{tail}"), format!("({head}{tail})")] {
-                    let (tokens, _) = crate::sql::lexer::tokenize_with_params_quoted(&sql)
-                        .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+                    let (tokens, _) =
+                        crate::sql::lexer::tokenize_with_params_quoted(&sql, Input::Expression)
+                            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
                     let candidates: Vec<usize> = (0..tokens.len())
                         .filter(|i| matches!(tokens.get(*i), Some(Token::Ident(w)) if w == "user"))
                         .collect();

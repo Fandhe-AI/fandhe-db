@@ -374,18 +374,17 @@ impl EngineCore {
             }
         }
 
-        // (2) 未修飾の作成名は新しい SCHEMA に作る。
-        if let Some(i) = create_index {
-            if let Some(Token::Ident(name)) = tokens.get(i) {
-                if !new_positions.iter().any(|(p, _)| *p == i) {
-                    new_positions.push((i, name.clone()));
-                }
+        // (2) 未修飾の作成名は新しい SCHEMA に作る。`"array"`・`"null"` 等は引用の印を持つトークンで届くため、
+        //     印つきも名前として数える（見落とすと、成功扱いのまま共有の public に作ってしまう）。
+        let own_name = create_index
+            .and_then(|i| tokens.get(i))
+            .and_then(crate::sql::relation_name::unqualified_ident_name)
+            .map(str::to_string);
+        if let (Some(i), Some(name)) = (create_index, &own_name) {
+            if !new_positions.iter().any(|(p, _)| *p == i) {
+                new_positions.push((i, name.clone()));
             }
         }
-        let own_name = create_index.and_then(|i| match tokens.get(i) {
-            Some(Token::Ident(n)) => Some(n.clone()),
-            _ => None,
-        });
 
         // (3) 未修飾の参照。一時表と同名の参照は PostgreSQL では pg_temp が暗黙に先頭のため、永続オブジェクトが
         //     一時表へ依存する形になる。黙って新しい SCHEMA の同名へ束縛せず `0A000`（設計記録 D2）。

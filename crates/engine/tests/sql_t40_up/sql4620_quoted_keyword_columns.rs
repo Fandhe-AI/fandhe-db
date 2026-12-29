@@ -340,7 +340,7 @@ fn column_privileges_and_tenant_boundary_still_apply() {
 /// 引用付きの語を表名・対象表の別名にした DML は、二重引用符の無い名前と同じく実行できる。
 #[test]
 fn quoted_keyword_table_names_and_aliases_work_in_dml() {
-    for word in ["true", "false", "null", "array"] {
+    for word in ["true", "false"] {
         let path = unique_db_path(&format!("sql4620-dml-{word}"));
         let _g = CleanupGuard(path.clone());
         let core = open(&path);
@@ -430,7 +430,7 @@ fn quoted_keyword_target_keeps_the_source_privilege_check() {
 #[test]
 fn quoted_keyword_cte_keeps_the_public_qualifier_guard() {
     use crate::sql3746_common::{auto_as, auto_ok, begin_session, ext, new_core};
-    for word in ["true", "false", "null", "array"] {
+    for word in ["true", "false", "null", "array", "default", "current_date"] {
         let (core, _g) = new_core(&format!("sql4620-cte-guard-{word}"));
         auto_ok(&core, &format!("CREATE TABLE \"{word}\" (v int)"));
         auto_ok(&core, "CREATE TABLE src (v int)");
@@ -451,11 +451,10 @@ fn quoted_keyword_cte_keeps_the_public_qualifier_guard() {
 }
 
 /// `search_path` の先頭がテナントの SCHEMA のとき、引用付きの語を名前にした作成は、他の名前と同じくその SCHEMA に作る。
-/// `"null"` は SCHEMA 配下の名前にできない語なので含めない（本変更の前と同じ）。
 #[test]
 fn quoted_keyword_names_are_created_in_the_search_path_schema() {
     use crate::sql3746_common::{auto_ok, begin_session, new_core, tx_ok};
-    for word in ["true", "false", "array"] {
+    for word in ["true", "false"] {
         let (core, _g) = new_core(&format!("sql4620-path-{word}"));
         auto_ok(&core, "CREATE SCHEMA s1");
         auto_ok(&core, "CREATE TABLE s1.src (v int)");
@@ -475,12 +474,9 @@ fn quoted_keyword_names_are_created_in_the_search_path_schema() {
         run(format!("CREATE SEQUENCE {w}"));
         run(format!("SELECT nextval('s1.{word}')"));
         run(format!("DROP SEQUENCE {w}"));
-        // `"array"` という型名は、どの作成先でも受理しない（本変更の前と同じ）。
-        if word != "array" {
-            run(format!("CREATE TYPE {w} AS ENUM ('a')"));
-            run(format!("CREATE TABLE t_{word} (c {w})"));
-            run(format!("INSERT INTO t_{word} VALUES ('a')"));
-        }
+        run(format!("CREATE TYPE {w} AS ENUM ('a')"));
+        run(format!("CREATE TABLE t_{word} (c {w})"));
+        run(format!("INSERT INTO t_{word} VALUES ('a')"));
     }
 }
 

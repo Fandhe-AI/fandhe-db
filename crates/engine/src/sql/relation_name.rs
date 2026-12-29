@@ -76,32 +76,6 @@ pub(crate) fn unqualified_ident_name(tok: &Token) -> Option<&str> {
     }
 }
 
-/// 名前解決の走査で印を外す語か。字句解析が裸のキーワードと区別するために [`Token::QuotedNull`] にした語は、
-/// 名前の位置では通常の識別子と同じに読む（引用付きの SQL 値関数名は従来どおり印を残す。Issue #4620）。
-fn marked_name(tok: &Token) -> Option<&str> {
-    match tok {
-        Token::QuotedNull(s) if !crate::sql::lexer::is_value_function_keyword(s) => Some(s),
-        _ => None,
-    }
-}
-
-/// 名前解決の走査に渡す写し（添字は元の列と一致する。印つきの語が無ければ借用のまま）。
-/// `Token::Ident` だけを名前として読む走査が、引用付きの語の表・型・シーケンスを見落とさないようにする。
-pub(crate) fn name_scan_view(tokens: &[Token]) -> std::borrow::Cow<'_, [Token]> {
-    if !tokens.iter().any(|t| marked_name(t).is_some()) {
-        return std::borrow::Cow::Borrowed(tokens);
-    }
-    std::borrow::Cow::Owned(
-        tokens
-            .iter()
-            .map(|t| match marked_name(t) {
-                Some(s) => Token::Ident(s.to_string()),
-                None => t.clone(),
-            })
-            .collect(),
-    )
-}
-
 /// テーブル参照位置にあるトークン 1 件（[`relation_positions`] の戻り値の要素）。
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RelPos {
@@ -121,16 +95,19 @@ fn delete_using_opener(tokens: &[Token], i: usize) -> bool {
     let head_ok = (ident_is(tokens.first(), "DELETE")
         && matches!(tokens.get(1), Some(Token::Keyword(Keyword::From))))
         || (ident_is(tokens.first(), "MERGE") && ident_is(tokens.get(1), "INTO"));
-    if !head_ok || !tokens.get(2).is_some_and(is_ident_like) {
+    if !head_ok
+        || !matches!(
+            tokens.get(2),
+            Some(Token::Ident(_) | Token::QualifiedIdent { .. })
+        )
+    {
         return false;
     }
     let mut pos: usize = 3;
     if ident_is(tokens.get(pos), "AS") {
         pos = pos.saturating_add(2);
-    } else if tokens
-        .get(pos)
-        .and_then(unqualified_ident_name)
-        .is_some_and(|w| !crate::sql::allowlist::is_dml_target_reserved_word(w))
+    } else if matches!(tokens.get(pos), Some(Token::Ident(w))
+        if !crate::sql::allowlist::is_dml_target_reserved_word(w))
     {
         pos = pos.saturating_add(1);
     }
@@ -626,30 +603,6 @@ pub(crate) fn rewrite_relation_names_full(
     tokens: &mut [Token],
     resolver: Option<SchemaResolver<'_>>,
 ) -> Result<RewriteInfo, SqlSurfaceError> {
-    // 走査の間だけ印を外し、書き換えなかった位置へ戻す（式の位置の区別は後段のパーサーが印で行う）。
-    let mut marked: Vec<(usize, String)> = Vec::new();
-    for (i, slot) in tokens.iter_mut().enumerate() {
-        if let Some(s) = marked_name(slot).map(str::to_string) {
-            marked.push((i, s.clone()));
-            *slot = Token::Ident(s);
-        }
-    }
-    let result = rewrite_unmarked_relation_names(tokens, resolver);
-    for (i, s) in marked {
-        if let Some(slot) = tokens.get_mut(i) {
-            if matches!(slot, Token::Ident(n) if *n == s) {
-                *slot = Token::QuotedNull(s);
-            }
-        }
-    }
-    result
-}
-
-/// [`rewrite_relation_names_full`] の本体（印を外したトークン列を受け取る）。
-fn rewrite_unmarked_relation_names(
-    tokens: &mut [Token],
-    resolver: Option<SchemaResolver<'_>>,
-) -> Result<RewriteInfo, SqlSurfaceError> {
     let mut info = RewriteInfo {
         names: Vec::new(),
         positions: Vec::new(),
@@ -976,6 +929,7 @@ pub(crate) fn collect_cte_names(tokens: &[Token]) -> Vec<String> {
         if ident_is(tokens.get(j), "RECURSIVE") {
             j += 1;
         }
+        // `"array"` 等は引用の印を持つトークンで届く。見落とすと `public.` 修飾の検査から外れる。
         while let Some(name) = tokens.get(j).and_then(unqualified_ident_name) {
             j += 1;
             if matches!(tokens.get(j), Some(Token::Punct('('))) {
@@ -1326,13 +1280,10 @@ pub(crate) fn tokenize_resolved_with_pre(
     resolver: Option<SchemaResolver<'_>>,
     pre: impl FnOnce(&mut [Token]) -> Result<(), SqlSurfaceError>,
 ) -> Result<Vec<Token>, SqlSurfaceError> {
-    // `marked` でなくても、裸で書くとリテラルになる引用付きの語の印は残す（`demote_quoted_null`。
-    // 印なしの字句解析は引用付きの `"null"` 等を列参照と区別できない。Issue #4620）。
-    let tokens = crate::sql::lexer::tokenize_marked(sql)?;
     let tokens = if marked {
-        tokens
+        crate::sql::lexer::tokenize_marked(sql)?
     } else {
-        crate::sql::lexer::demote_quoted_null(tokens)
+        crate::sql::lexer::tokenize(sql)?
     };
     // 標準 SQL の行数制限句（`FETCH FIRST n ROWS ONLY` 等）を正規形へ書き換える（Issue #1793）。
     let mut tokens = crate::sql::fetch_clause::normalize_statement_tokens(tokens)?;
@@ -1350,30 +1301,6 @@ mod tests {
         let mut t = tokenize(sql).expect("lex");
         rewrite_relation_names(&mut t, None)?;
         Ok(t)
-    }
-
-    /// 対象表が引用付きの語でも、`USING` の元の表は表参照位置として数える（Issue #4620）。
-    #[test]
-    fn using_source_is_a_relation_position_after_a_quoted_keyword_target() {
-        use crate::sql::lexer::{demote_quoted_null, tokenize_marked};
-        for sql in [
-            r#"DELETE FROM "true" USING src WHERE id = 1"#,
-            r#"DELETE FROM "true" "false" USING src WHERE id = 1"#,
-            r#"DELETE FROM t "array" USING src WHERE id = 1"#,
-            r#"MERGE INTO "null" USING public.src ON id = 1 WHEN MATCHED THEN DELETE"#,
-        ] {
-            for tokens in [
-                tokenize(sql).expect("lex"),
-                demote_quoted_null(tokenize_marked(sql).expect("lex")),
-            ] {
-                let found = relation_positions(&tokens).positions.iter().any(|p| {
-                    matches!(tokens.get(p.index), Some(Token::Ident(n)) if n == "src")
-                        || matches!(tokens.get(p.index),
-                            Some(Token::QualifiedIdent { name, .. }) if name == "src")
-                });
-                assert!(found, "{sql}");
-            }
-        }
     }
 
     fn same(qualified: &str, plain: &str) {

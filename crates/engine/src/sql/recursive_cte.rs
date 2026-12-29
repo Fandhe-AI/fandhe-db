@@ -131,7 +131,7 @@ fn relation_refs(tokens: &[Token], name: &str) -> Vec<RelRef> {
                     f.expect_rel = false;
                 }
             }
-            Token::Ident(w) | Token::QuotedNull(w) | Token::QuotedBoolWord(w) => {
+            Token::Ident(w) => {
                 // 直前が `AS` なら、この識別子は中身（`GROUP`／`FETCH`／`WINDOW`／`JOIN` 等の語を含む）を
                 // 問わず無条件に別名であり、句の終端・結合・関係名としては扱わない（SQL の文法位置で決める）。
                 // `AS` の無い引用符付き予約語の別名（`FROM t "group"`）は lexer が区別しないため区別できない。
@@ -276,12 +276,7 @@ fn is_join_operator_position(tokens: &[Token], i: usize) -> bool {
     (prev_is_alias || ends_operand(i.checked_sub(1).and_then(|p| tokens.get(p))))
         && matches!(
             tokens.get(i.saturating_add(1)),
-            Some(
-                Token::Ident(_)
-                    | Token::QuotedNull(_)
-                    | Token::QuotedBoolWord(_)
-                    | Token::Punct('(')
-            )
+            Some(Token::Ident(_) | Token::Punct('('))
         )
 }
 

@@ -162,23 +162,48 @@ PG17 との照合は `scripts/pg17_compare/case_default_name/`（差なし。下
 
 ## 引用付きの列 "null"・"true"・"false"（Issue #4620。SQL-25・SQL-26 のポインタ）
 
-規則: 二重引用符を付けた 3 語は、文の位置によらず列参照（列が無ければ `42703`）。裸の `NULL`・`TRUE`・`FALSE` はリテラルのまま。表名・別名・列リストなど名前の位置は従来どおり。別名付きの `UPDATE`・`DELETE` と `DELETE ... USING`・`MERGE` の対象表・別名も同じ語を名前として読む（以前 `42601` だった `"null"`・`"array"` の一部の形も実行できる）。
+規則: 値の位置に書いた二重引用符付きの 3 語は列参照（列が無ければ `42703`）。裸の `NULL`・`TRUE`・`FALSE` はリテラルのまま。表名・別名・列リストなど名前の位置は変えない。
 
-仕組み: 字句段の `Token::QuotedNull` を構文解析器が位置として記録する。部分列を別の解析器へ渡すときは印を戻して複製し（`Parser::requoted_range`）、定数として読む箇所は引用の有無を見る。保存する本文の描画（`render_expr`）は 3 語の列名を引用する。裸で保存された語の読み方は変わらない。
+### 仕組みと選んだ理由
+
+字句段の出口で、値の位置か名前の位置かを 1 回だけ分類する（`sql/session_word.rs` の `value_positions`。`current_user` などの分類と共用）。値の位置の語だけに引用の印（`Token::QuotedNull`）を残し、名前の位置の語は従来どおり普通の識別子にする。名前を読む側（権限の検査・`search_path`・SCHEMA の要素・DDL・別名など）が見る字句は変わらない。
+
+- 却下: 名前の位置にも印を残す形。名前を読む箇所が約 60 ファイルにあり、1 か所の見落としが「別の SCHEMA に作る」「権限があるのに拒否する」誤りになる。
+- 却下: 識別子のトークンに引用の有無を持たせる形。公開型の形が変わり、全利用箇所の書き換えになる。
+
+部分列を別の解析器へ渡すときは、値の位置の印だけを戻す（`Parser::requoted_range`）。保存する式の描画（`render_expr`・述語の真偽の列）は 3 語の列名を引用し、真偽のリテラルは裸で書く。裸で保存された語の読み方は変わらない。
+
+併せて直した既存の誤り:
+
+- 行ポリシーの `USING ("true")`・`USING (NOT "false")` を定数の真として保存し、全行を見せていた。保存済みのポリシーは定数のまま残るため、作り直しが要る。
+- `CREATE SCHEMA s CREATE TABLE "array" ...` のように、要素の名前が引用付きの予約語だと、成功扱いで `public` に作っていた。`s` に作る。SCHEMA の中の名前にできない `"null"`・`"default"` は `42601` で文ごと拒否する。
+- 引用付きの予約語を名前にした CTE と `public.` 修飾の同名の併記が、検査を外れて CTE の行を返していた。
 
 ### PostgreSQL 17 との照合
 
-入力は `scripts/pg17_compare/quoted_keyword_columns/`。名前の位置と拡張クエリに値の違いは無い。式の位置は次のとおり。
+入力は `scripts/pg17_compare/quoted_keyword_columns/`。受理する形の値に違いは無い。同じ台本の 3 語を普通の名前に置き換えた結果とも比べ、引用付きの語だけに起きる拒否は下の「残る拒否」に限られることを確かめた。
 
 | 位置 | 結果 |
 | -- | -- |
 | 選択リスト（列・`coalesce`・`nullif`・`greatest`・`concat`・検索形と単純形の `CASE`・`CAST`・`::`・`\|\|`・集計・ウィンドウ・配列・スカラーサブクエリ） | 受理する形は一致 |
-| `WHERE`・`HAVING`・`GROUP BY`・`ORDER BY`・JOIN の `ON`／`WHERE` | 受理する形は一致 |
-| CTE・派生表・LATERAL・集合演算の枝・サブクエリ・ビュー・CTAS・`INSERT ... SELECT`・`UPDATE`・`DELETE`・`MERGE`・`ON CONFLICT`・`RETURNING`・カーソル・`PREPARE`・SQL／PL/pgSQL 関数・`CHECK`・生成列・索引 | 受理する形は一致（`COPY (SELECT ...)` は結合試験で固定） |
-| `BOOLEAN` 列の `"true"`／`"false"` を値の式に置く形（`b = "true"`・`SET w = "true"`・`GENERATED ALWAYS AS ("true")`） | `22000`（`BOOLEAN` 列は値の式に使えない。以前は定数として読んでいた） |
-| `"null" ~ "null"`（パターンが列） | `42601` |
+| `WHERE`・`HAVING`・`GROUP BY`・`ORDER BY`・`DISTINCT ON`・JOIN の `ON`／`WHERE` | 受理する形は一致 |
+| CTE・派生表・LATERAL・集合演算の枝・サブクエリ・ビュー・CTAS・`INSERT ... SELECT`・`UPDATE`・`DELETE`・`MERGE`・`ON CONFLICT`・`RETURNING`・カーソル・`PREPARE`・SQL／PL/pgSQL 関数・`CHECK`・生成列・索引・行ポリシー | 受理する形は一致（`COPY (SELECT ...)` は結合試験で固定） |
+| `INSERT ... VALUES`・`DEFAULT`・`FROM` の無い `SELECT` | 列は見えないので拒否（`42703`） |
+| `currval`・`nextval`・`setval`・アドバイザリロック・`generate_series` の引数 | 拒否。以前は `NULL` や真偽の定数として実行していた形がある |
+| 行値の比較の要素 | `"true"`／`"false"` は列。値の式に使えない `BOOLEAN` 列は `22000` |
 
-照合で残る行の違いは、上の拒否で書き込みが行われないことに由来する。本実装だけが拒否する他の形（式項目を持つ CTE・派生表の受け渡し等）は本変更の前から拒否する。
+### 残る拒否
+
+次は PostgreSQL 17 が受理し、本 DB が拒否する（受け皿は #4620）。
+
+- 採番関数と引用付きの 3 語を同じ項目に書く形（`nextval('s') + length("true")`）: `0A000`
+- `"null" ~ "null"`（パターンが列）: `42601`
+- 述語の外の修飾付きの列（`t."null"`・`t."true"`）: `42601`
+- 名前の位置の `"null"`・`"array"`（本変更の前から）: CTAS の列名リスト・`ALTER TABLE ... OWNER TO`・別名付きの DML などは `42601`、SCHEMA の中の名前は `42601` または `0A000`
+
+`BOOLEAN` 列を値の式に置く形（`SET w = "true"` など）の `22000` と、式を持つ CTE・派生表の受け渡しの拒否は、普通の名前の列でも同じ。
+
+裸の `null`・`true`・`false` を、同名の列がある表で列として読む形がある（`SELECT null FROM t` など）。列名の後方互換のための従来の扱いで、本変更では変えていない。
 
 ## 対象外（out-of-scope-tracking）
 

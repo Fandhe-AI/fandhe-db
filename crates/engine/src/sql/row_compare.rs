@@ -107,22 +107,28 @@ fn charge(budget: &mut usize, n: usize) -> Result<(), SqlSurfaceError> {
     Ok(())
 }
 
-/// 真偽値リテラルの `true` / `false`（構文段は行値の成分をそのまま `Expr::Ident` で保持する）。
-fn bool_literal(e: &Expr) -> Option<bool> {
-    match e {
-        Expr::Ident(w) if w.eq_ignore_ascii_case("true") => Some(true),
-        Expr::Ident(w) if w.eq_ignore_ascii_case("false") => Some(false),
-        _ => None,
+/// 行値の成分に書いた裸の `true`／`false` の形。`Expr::Ident` にすると引用付きの列 `"true"` と区別できない。
+pub(crate) fn bool_literal_expr(value: bool) -> Expr {
+    Expr::Cast {
+        expr: Box::new(Expr::String(value.to_string())),
+        ty: crate::sql::cast::CastType::Bool,
     }
 }
 
+/// [`bool_literal_expr`] の値。
+pub(crate) fn bool_literal(e: &Expr) -> Option<bool> {
+    [true, false]
+        .into_iter()
+        .find(|b| *e == bool_literal_expr(*b))
+}
+
 /// `<col> <op> '<lit>'`（または逆向き）を宣言的な `Equality`／`Compare` へ写す。
-/// 列は裸の識別子（真偽値リテラルを除く）に限る。該当しなければ `None`（式レーンへ回す）。
+/// 列は裸の識別子に限る。該当しなければ `None`（式レーンへ回す）。
 fn declarative_leaf(op: BinOp, l: &Expr, r: &Expr) -> Option<WherePredicate> {
     use crate::sql::allowlist::CompareOp;
     let (column, value, op) = match (l, r) {
-        (Expr::Ident(c), Expr::String(v)) if bool_literal(l).is_none() => (c, v, op),
-        (Expr::String(v), Expr::Ident(c)) if bool_literal(r).is_none() => {
+        (Expr::Ident(c), Expr::String(v)) => (c, v, op),
+        (Expr::String(v), Expr::Ident(c)) => {
             let flipped = match op {
                 BinOp::Lt => BinOp::Gt,
                 BinOp::Le => BinOp::Ge,
@@ -165,8 +171,8 @@ fn leaf(
 ) -> Result<WherePredicate, SqlSurfaceError> {
     if op == BinOp::Eq {
         let col_and_value = match (l, r) {
-            (Expr::Ident(c), v) if bool_literal(l).is_none() => bool_literal(v).map(|b| (c, b)),
-            (v, Expr::Ident(c)) if bool_literal(r).is_none() => bool_literal(v).map(|b| (c, b)),
+            (Expr::Ident(c), v) => bool_literal(v).map(|b| (c, b)),
+            (v, Expr::Ident(c)) => bool_literal(v).map(|b| (c, b)),
             _ => None,
         };
         if let Some((column, value)) = col_and_value {

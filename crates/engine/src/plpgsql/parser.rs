@@ -13,6 +13,7 @@ use std::sync::Arc;
 use crate::sql::allowlist::SqlSurfaceError;
 use crate::sql::ddl_column_type::{parse_column_type_name, SqlColumnTypeName};
 use crate::sql::lexer::{tokenize_with_params_quoted, Keyword, Token};
+use crate::sql::session_word::Input;
 
 use super::ast::{
     AssignTarget, Block, Body, DeclType, DiagItem, EmbeddedKind, EmbeddedSql, ExceptionVar,
@@ -321,9 +322,20 @@ enum Fragment {
     Perform,
 }
 
+impl Fragment {
+    /// 字句解析へ渡す読み始め。
+    fn input(self) -> Input {
+        match self {
+            Fragment::Expr => Input::Expression,
+            Fragment::Sql => Input::Statement,
+            Fragment::Perform => Input::SelectList,
+        }
+    }
+}
+
 /// 埋め込みの断片 `t` が、値の位置に裸の `current_user` 等を持つか。
 fn has_session_value(t: &[Token], q: &[bool], kind: Fragment) -> bool {
-    use crate::sql::session_word::{value_positions, Input, SessionWord};
+    use crate::sql::session_word::{value_positions, SessionWord};
     let input = match kind {
         Fragment::Expr => Input::Expression,
         Fragment::Sql | Fragment::Perform => Input::Statement,
@@ -343,8 +355,8 @@ fn has_session_value(t: &[Token], q: &[bool], kind: Fragment) -> bool {
     !value_positions(t, &candidates, &quoted, input).is_empty()
 }
 
-fn sql_tokens(text: &str) -> Result<QTokens, SqlSurfaceError> {
-    let (t, q) = tokenize_with_params_quoted(text).map_err(|e| {
+fn sql_tokens(text: &str, kind: Fragment) -> Result<QTokens, SqlSurfaceError> {
+    let (t, q) = tokenize_with_params_quoted(text, kind.input()).map_err(|e| {
         // 受理しない `OPERATOR()` は他の入口と同じ `0A000` にする。
         if e.message == crate::sql::lexer::UNSUPPORTED_OPERATOR_SYNTAX {
             SqlSurfaceError::from(e)
@@ -361,7 +373,7 @@ fn sql_tokens(text: &str) -> Result<QTokens, SqlSurfaceError> {
 impl<'a> Parser<'a> {
     /// `[a, b)` の断片を字句解析する。
     fn fragment(&self, a: usize, b: usize, kind: Fragment) -> Result<QTokens, SqlSurfaceError> {
-        let (mut t, mut q) = sql_tokens(self.span_text(a, b)?)?;
+        let (mut t, mut q) = sql_tokens(self.span_text(a, b)?, kind)?;
         if kind == Fragment::Perform {
             t.insert(0, Token::Keyword(Keyword::Select));
             q.insert(0, false);
@@ -1258,7 +1270,8 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        let (tokens, _) = sql_tokens(self.span_text(ts, te)?)?;
+        // 型名は名前の位置だけなので、文として読む（引用付きの語が値の印を持たない）。
+        let (tokens, _) = sql_tokens(self.span_text(ts, te)?, Fragment::Sql)?;
         let mut p = 0usize;
         let ty = parse_column_type_name(&tokens, &mut p)
             .map_err(|e| super::sanitize_delegated(&e, "a PL/pgSQL declaration type"))?;

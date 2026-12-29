@@ -1,4 +1,4 @@
-# 拡張クエリの 3 形（Issue #4620）。
+# 拡張クエリの 3 形とパラメータの位置（Issue #4620）。
 Q CREATE TABLE qk (n int PRIMARY KEY, "null" text)
 Q INSERT INTO qk VALUES (1, 'n1'), (2, 'n2'), (3, NULL)
 P s0 SELECT n, coalesce("null", 'z') FROM qk ORDER BY n
@@ -28,6 +28,80 @@ S
 P s4 SELECT n FROM qk WHERE coalesce("null", 'z') = $1 ORDER BY n
 D S s4
 B "" s4 z
+D P ""
+E ""
+S
+Q CREATE TABLE bk (n int PRIMARY KEY, "true" boolean, "false" int)
+Q INSERT INTO bk VALUES (1, false, 10), (2, true, 20)
+P s5 SELECT n FROM bk WHERE "true" = $1
+D S s5
+B "" s5 t
+D P ""
+E ""
+S
+P s6 SELECT n FROM bk WHERE "false" = $1
+D S s6
+B "" s6 10
+D P ""
+E ""
+S
+P s7 SELECT n FROM bk WHERE ("false", n) = ($1, $2)
+D S s7
+B "" s7 20 2
+D P ""
+E ""
+S
+P s8 SELECT n FROM bk WHERE "false" IN ($1, $2) ORDER BY n
+D S s8
+B "" s8 10 20
+D P ""
+E ""
+S
+P s9 SELECT n FROM bk WHERE "false" BETWEEN $1 AND 15
+D S s9
+B "" s9 5
+D P ""
+E ""
+S
+P s10 SELECT n, coalesce("false", $1) FROM bk ORDER BY n
+D S s10
+B "" s10 1
+D P ""
+E ""
+S
+P s11 UPDATE bk SET "false" = $1 WHERE n = $2 RETURNING "false"
+D S s11
+B "" s11 30 1
+D P ""
+E ""
+S
+P s12 INSERT INTO bk (n, "true", "false") VALUES ($1, $2, $3) RETURNING "true", "false"
+D S s12
+B "" s12 3 f 5
+D P ""
+E ""
+S
+P s13 UPDATE bk SET "false" = "false" + $1 WHERE "true" RETURNING n, "false"
+D S s13
+B "" s13 1
+D P ""
+E ""
+S
+P s14 DELETE FROM bk WHERE "false" = $1 RETURNING n
+D S s14
+B "" s14 5
+D P ""
+E ""
+S
+P s15 SELECT n FROM qk WHERE "null" = $1
+D S s15
+B "" s15 n1
+D P ""
+E ""
+S
+P s16 UPDATE qk SET "null" = $1 WHERE "null" IS NULL RETURNING n, "null"
+D S s16
+B "" s16 x
 D P ""
 E ""
 S

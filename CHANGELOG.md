@@ -9,12 +9,14 @@
 
 ### Changed
 
-- 引用付きの `"null"`・`"true"`・`"false"` を、式の位置によらず列参照として読む（Issue #4620・SQL-25・SQL-26 ポインタ。[case-coalesce-nullif.md](docs/design/case-coalesce-nullif.md)）。以前は選択リストの `coalesce`・`CASE`、CTE の本文などで `NULL`・真偽の定数になっていた。表名・別名が `"null"`・`"array"` の別名付き DML などで `42601` になっていた形の一部も実行できる。
-  BREAKING CHANGE: これらを式に書いた `SELECT`・`UPDATE`・`MERGE`・SQL／PL/pgSQL 関数などは列の値を返すようになり、同名の列が無ければ `42703` になる。引用符を保って保存された既存のビューなどの結果も変わりうる。定数のつもりで引用符を付けていた場合は外すこと。`BOOLEAN` 列の `"true"`／`"false"` を値の式に置く形は `22000`、`"null" ~ "null"` は `42601` になる。
-  BREAKING CHANGE: `"current_date"`・`"current_time"`・`"current_timestamp"`・`"localtime"`・`"localtimestamp"` という引用付きの列も、スカラーサブクエリや CTAS の中で当日の日付などの定数ではなく列の値を返す。
-  BREAKING CHANGE: `"array"` という名前の CTE と `public.array` を併記した問い合わせは、CTE の行を返さず `0A000` になる（他の名前と同じ扱い）。`"null"` という名前の CTE と `public.null` の併記も、`42601` ではなく `0A000` になる。
-  BREAKING CHANGE: `search_path` の先頭がテナントの SCHEMA のとき、`"array"` という名前の表・ビュー・シーケンスの作成は、`0A000` ではなくその SCHEMA に作る。
-  BREAKING CHANGE: これらの語を含む `INSERT ... SELECT`・CTAS・`MERGE`・結合 DML などを、更新前と同じ `OPERATION_ID` で再送すると、別の文として `22023` になりうる。
+- 引用付きの `"null"`・`"true"`・`"false"` を、式の位置によらず列参照として読む（Issue #4620・SQL-25・SQL-26 ポインタ。残る拒否は [case-coalesce-nullif.md](docs/design/case-coalesce-nullif.md)「引用付きの列」）。以前は `coalesce`・`CASE`・CTE の本文などで `NULL`・真偽の定数になっていた。公開 API の形の変更はない。
+  BREAKING CHANGE: これらを式に書いた `SELECT`・`UPDATE`・`MERGE`・SQL／PL/pgSQL 関数・`CHECK` などは列の値を使い、同名の列が無ければ `42703` になる。引用符を保って保存された既存のビューなどの結果も変わりうる。定数のつもりで引用符を付けていた場合は外すこと。`BOOLEAN` 列の `"true"`／`"false"` を値の式に置く形は `22000` になる。
+  BREAKING CHANGE: 行ポリシーの `USING ("true")`・`USING (NOT "false")` などを列の値で判定する。以前は定数の真として保存し、全行を見せていた。保存済みのポリシーは定数のまま残るので、この形で作ったものは作り直すこと。
+  BREAKING CHANGE: `"current_date"`・`"current_time"`・`"current_timestamp"`・`"localtime"`・`"localtimestamp"` という引用付きの列も、スカラーサブクエリ・`IN`／`EXISTS` のサブクエリ・CTAS・ビュー・マテリアライズドビュー・CTE の本文・`DISTINCT`・名前付きウィンドウを持つ文などで、当日の日付などの定数ではなく列の値を返す。
+  BREAKING CHANGE: 行値の比較 `(b, n) = ("true", 1)`、`INSERT ... VALUES` の `"true"`、`nextval`・`setval`・アドバイザリロック・`generate_series`・設定関数の引数の引用付きの 3 語を、定数として実行しない（列として読むか拒否する）。
+  BREAKING CHANGE: `CREATE SCHEMA s CREATE TABLE "array" ...` など、引用付きの予約語を名前にした SCHEMA の要素を、`public` ではなくその SCHEMA に作る。`"null"`・`"default"` は `42601` になる。
+  BREAKING CHANGE: `"array"`・`"null"`・`"default"`・`"current_date"` などを名前にした CTE と `public.` 修飾の同名を併記した問い合わせは、他の名前と同じく `0A000` になる。
+  BREAKING CHANGE: これらの語を含む文を、更新前と同じ `OPERATION_ID` で再送すると、別の文として `22023` になりうる。
 - 全テナントの表の合計が 1 万件を超えても、名前つき `SET CONSTRAINTS`・SEQUENCE の削除と改名・SEQUENCE を伴う `SET SCHEMA`・外部キーの参照先の検査・`DROP TABLE`・論理ダンプ・`Storage::list_tables` が失敗しないようにした（Issue #4550・TABLE-27 ポインタ。[schema-tenant-namespace.md](docs/design/schema-tenant-namespace.md)「追記（Issue #4550）」）。公開 API の形の変更はない。
 - 単一表の `DISTINCT ON`・`ORDER BY` と集計文の `ORDER BY` の整数の式キーを、整数除算で計算する（Issue #4621・SQL-25・SQL-42 ポインタ。PG17 との差は [select-distinct-on.md](docs/design/select-distinct-on.md) §11）。走査の `ORDER BY` で列名に `+ - * / %` が続くキーを受理した。公開 API の変更はない。
   BREAKING CHANGE: 整数の式キーで返る行数・代表・順序が変わる。これまで成功した文が、中間の値のあふれで `22003` になることがある。`ORDER BY <列> <算術演算子> ...` は `42601` でなく結果を返す（集合演算の全体と `INTERVAL` のキーは `0A000`。CTE の本文や集合演算の全体などの入口も、関数で始まるキーと同じ応答になる）。集計文の `ORDER BY` で numeric の集計を読む式は SQLSTATE が変わる（`sum(b) + 1` は `22000` から `0A000`）。`INTERVAL` の集計を読む式も同じく変わる（`max(iv) - min(iv)` は `22000` から `0A000`）。`REAL` どうしの演算の式キー（`r + r`・`r * r`）も、倍精度でなく単精度で計算する。丸めで組や順序が変わり得て、単精度の範囲を超えると `22003` になる。

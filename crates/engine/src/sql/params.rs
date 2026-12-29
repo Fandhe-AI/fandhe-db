@@ -2103,11 +2103,7 @@ fn set_param_slots(
                 depth = depth.saturating_sub(1);
                 false
             }
-            Some(Token::Ident(_) | Token::QuotedNull(_) | Token::QuotedBoolWord(_))
-                if depth == 0 && k == start =>
-            {
-                true
-            }
+            Some(Token::Ident(_)) if depth == 0 && k == start => true,
             Some(Token::Punct(',')) if depth == 0 => true,
             _ => false,
         };
@@ -3620,12 +3616,7 @@ fn distance_parts(region: &[Token], i: usize) -> Option<(Vec<(usize, usize)>, us
                 }
                 return Some((vec![(0, 0)], k));
             }
-            Token::Number(_)
-            | Token::Param(_)
-            | Token::StringLiteral(_)
-            | Token::Ident(_)
-            | Token::QuotedNull(_)
-            | Token::QuotedBoolWord(_)
+            Token::Number(_) | Token::Param(_) | Token::StringLiteral(_) | Token::Ident(_)
                 if expect_operand =>
             {
                 expect_operand = false;
@@ -3641,13 +3632,7 @@ fn distance_parts(region: &[Token], i: usize) -> Option<(Vec<(usize, usize)>, us
 fn operand_is_single(region: &[Token], i: usize) -> bool {
     matches!(
         i.checked_add(1).and_then(|n| region.get(n)),
-        Some(
-            Token::Param(_)
-                | Token::Ident(_)
-                | Token::QuotedNull(_)
-                | Token::QuotedBoolWord(_)
-                | Token::StringLiteral(_)
-        )
+        Some(Token::Param(_) | Token::Ident(_) | Token::StringLiteral(_))
     )
 }
 
