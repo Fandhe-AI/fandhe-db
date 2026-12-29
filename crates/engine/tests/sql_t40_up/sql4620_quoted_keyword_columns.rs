@@ -102,6 +102,11 @@ fn quoted_keyword_columns_are_read_as_columns_in_queries() {
             r#"SELECT n, coalesce("null", 'z') FROM qk ORDER BY n"#,
             "1,n1 2,n2 3,z",
         ),
+        // 修飾名の解決を通っても、式の位置の引用の印は保たれる。
+        (
+            r#"SELECT n, coalesce("null", 'z') FROM public.qk ORDER BY n"#,
+            "1,n1 2,n2 3,z",
+        ),
         (
             r#"SELECT n, CASE WHEN n > 0 THEN "null" ELSE 'z' END FROM qk ORDER BY n"#,
             "1,n1 2,n2 3,-",
@@ -419,4 +424,94 @@ fn quoted_keyword_target_keeps_the_source_privilege_check() {
     for sql in statements {
         assert_eq!(execute(sql), None, "{sql}");
     }
+}
+
+/// 引用付きの語の表と同名の CTE があるとき、`public.` 修飾は CTE の行を返さず拒否する（簡易・拡張の両方）。
+#[test]
+fn quoted_keyword_cte_keeps_the_public_qualifier_guard() {
+    use crate::sql3746_common::{auto_as, auto_ok, begin_session, ext, new_core};
+    for word in ["true", "false", "null", "array"] {
+        let (core, _g) = new_core(&format!("sql4620-cte-guard-{word}"));
+        auto_ok(&core, &format!("CREATE TABLE \"{word}\" (v int)"));
+        auto_ok(&core, "CREATE TABLE src (v int)");
+        auto_ok(&core, "INSERT INTO src VALUES (1)");
+        for sql in [
+            format!("WITH \"{word}\" AS (SELECT v FROM src) SELECT v FROM public.{word}"),
+            format!(
+                "WITH b AS (SELECT 1), \"{word}\" AS (SELECT v FROM src) SELECT v FROM public.{word}"
+            ),
+        ] {
+            let simple = auto_as(&core, "alice", &sql).map(|_| ());
+            assert_eq!(simple.map_err(|e| e.wire_code()), Err("0A000"), "{sql}");
+            let (mut s, mut txn) = begin_session(&core, None);
+            let prepared = ext(&core, "alice", &mut s, &mut txn, &sql).map(|_| ());
+            assert_eq!(prepared.map_err(|e| e.wire_code()), Err("0A000"), "{sql}");
+        }
+    }
+}
+
+/// `search_path` の先頭がテナントの SCHEMA のとき、引用付きの語を名前にした作成は、他の名前と同じくその SCHEMA に作る。
+/// `"null"` は SCHEMA 配下の名前にできない語なので含めない（本変更の前と同じ）。
+#[test]
+fn quoted_keyword_names_are_created_in_the_search_path_schema() {
+    use crate::sql3746_common::{auto_ok, begin_session, new_core, tx_ok};
+    for word in ["true", "false", "array"] {
+        let (core, _g) = new_core(&format!("sql4620-path-{word}"));
+        auto_ok(&core, "CREATE SCHEMA s1");
+        auto_ok(&core, "CREATE TABLE s1.src (v int)");
+        let (mut s, mut txn) = begin_session(&core, Some("s1, public"));
+        let mut run = |sql: String| tx_ok(&core, &mut s, &mut txn, &sql);
+        let w = format!("\"{word}\"");
+        run(format!(
+            "CREATE TABLE {w} (id int PRIMARY KEY, p int REFERENCES {w} (id))"
+        ));
+        run(format!("INSERT INTO {w} VALUES (1, 1)"));
+        run("COMMIT".to_string());
+        run(format!("SELECT id FROM s1.{word}"));
+        run(format!("DROP TABLE {w}"));
+        run(format!("CREATE VIEW {w} AS SELECT v FROM src"));
+        run(format!("SELECT v FROM s1.{word}"));
+        run(format!("DROP VIEW {w}"));
+        run(format!("CREATE SEQUENCE {w}"));
+        run(format!("SELECT nextval('s1.{word}')"));
+        run(format!("DROP SEQUENCE {w}"));
+        // `"array"` という型名は、どの作成先でも受理しない（本変更の前と同じ）。
+        if word != "array" {
+            run(format!("CREATE TYPE {w} AS ENUM ('a')"));
+            run(format!("CREATE TABLE t_{word} (c {w})"));
+            run(format!("INSERT INTO t_{word} VALUES ('a')"));
+        }
+    }
+}
+
+/// SQL の値関数と同じ名前の引用付きの列は、サブクエリと CTAS の中でも列の値を返す。
+#[test]
+fn quoted_value_function_columns_are_read_as_columns_in_subqueries_and_ctas() {
+    let path = unique_db_path("sql4620-value-fn");
+    let _g = CleanupGuard(path.clone());
+    let core = open(&path);
+    let mut s = session("alice");
+    ok(
+        &core,
+        &mut s,
+        r#"CREATE TABLE t (id int PRIMARY KEY, "current_date" text)"#,
+    );
+    ok(&core, &mut s, "INSERT INTO t VALUES (1, 'col')");
+    assert_eq!(
+        rows(
+            &core,
+            &mut s,
+            r#"SELECT (SELECT max("current_date") FROM t) FROM t"#
+        ),
+        "col"
+    );
+    ok(
+        &core,
+        &mut s,
+        r#"CREATE TABLE c AS SELECT id, "current_date" FROM t"#,
+    );
+    assert_eq!(
+        rows(&core, &mut s, r#"SELECT "current_date" FROM c"#),
+        "col"
+    );
 }

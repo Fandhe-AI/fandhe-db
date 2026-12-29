@@ -11,6 +11,9 @@
 
 - 引用付きの `"null"`・`"true"`・`"false"` を、式の位置によらず列参照として読む（Issue #4620・SQL-25・SQL-26 ポインタ。[case-coalesce-nullif.md](docs/design/case-coalesce-nullif.md)）。以前は選択リストの `coalesce`・`CASE`、CTE の本文などで `NULL`・真偽の定数になっていた。表名・別名が `"null"`・`"array"` の別名付き DML などで `42601` になっていた形の一部も実行できる。
   BREAKING CHANGE: これらを式に書いた `SELECT`・`UPDATE`・`MERGE`・SQL／PL/pgSQL 関数などは列の値を返すようになり、同名の列が無ければ `42703` になる。引用符を保って保存された既存のビューなどの結果も変わりうる。定数のつもりで引用符を付けていた場合は外すこと。`BOOLEAN` 列の `"true"`／`"false"` を値の式に置く形は `22000`、`"null" ~ "null"` は `42601` になる。
+  BREAKING CHANGE: `"current_date"`・`"current_time"`・`"current_timestamp"`・`"localtime"`・`"localtimestamp"` という引用付きの列も、スカラーサブクエリや CTAS の中で当日の日付などの定数ではなく列の値を返す。
+  BREAKING CHANGE: `"array"` という名前の CTE と `public.array` を併記した問い合わせは、CTE の行を返さず `0A000` になる（他の名前と同じ扱い）。`"null"` という名前の CTE と `public.null` の併記も、`42601` ではなく `0A000` になる。
+  BREAKING CHANGE: `search_path` の先頭がテナントの SCHEMA のとき、`"array"` という名前の表・ビュー・シーケンスの作成は、`0A000` ではなくその SCHEMA に作る。
   BREAKING CHANGE: これらの語を含む `INSERT ... SELECT`・CTAS・`MERGE`・結合 DML などを、更新前と同じ `OPERATION_ID` で再送すると、別の文として `22023` になりうる。
 - `current_schema()`・`current_schemas()` を派生表の中（組み込みの `generate_series` を本文に持つ形と、JOIN を本文に持つ形の `ON`・`WHERE`）で受理した（Issue #4530・TABLE-27 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P6 の実装（#4530）」）。公開 API の変更はない。
   BREAKING CHANGE: 従来の `0A000` が結果を返す。JOIN の入力の系列の派生表で受理しない形の 2 関数は、同じ `0A000` のまま文言が JOIN の入力の固定文言になる。

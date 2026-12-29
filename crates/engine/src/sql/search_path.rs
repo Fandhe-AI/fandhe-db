@@ -793,6 +793,9 @@ fn resolve_path_refs_inner(
     lookup: &PathLookup<'_>,
     with_creation: bool,
 ) -> Result<PathResolution, SqlSurfaceError> {
+    // 引用付きの語の名前を `Ident` として走査する（書き換えは添字で返すので元の列へ適用できる。Issue #4620）。
+    let view = crate::sql::relation_name::name_scan_view(tokens);
+    let tokens: &[Token] = &view;
     let mut out = PathResolution::default();
     let hides_public = session.search_path_hides_public();
     if !(session.search_path_may_hold_tenant_schema() || hides_public)

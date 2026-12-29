@@ -76,6 +76,32 @@ pub(crate) fn unqualified_ident_name(tok: &Token) -> Option<&str> {
     }
 }
 
+/// 名前解決の走査で印を外す語か。字句解析が裸のキーワードと区別するために [`Token::QuotedNull`] にした語は、
+/// 名前の位置では通常の識別子と同じに読む（引用付きの SQL 値関数名は従来どおり印を残す。Issue #4620）。
+fn marked_name(tok: &Token) -> Option<&str> {
+    match tok {
+        Token::QuotedNull(s) if !crate::sql::lexer::is_value_function_keyword(s) => Some(s),
+        _ => None,
+    }
+}
+
+/// 名前解決の走査に渡す写し（添字は元の列と一致する。印つきの語が無ければ借用のまま）。
+/// `Token::Ident` だけを名前として読む走査が、引用付きの語の表・型・シーケンスを見落とさないようにする。
+pub(crate) fn name_scan_view(tokens: &[Token]) -> std::borrow::Cow<'_, [Token]> {
+    if !tokens.iter().any(|t| marked_name(t).is_some()) {
+        return std::borrow::Cow::Borrowed(tokens);
+    }
+    std::borrow::Cow::Owned(
+        tokens
+            .iter()
+            .map(|t| match marked_name(t) {
+                Some(s) => Token::Ident(s.to_string()),
+                None => t.clone(),
+            })
+            .collect(),
+    )
+}
+
 /// テーブル参照位置にあるトークン 1 件（[`relation_positions`] の戻り値の要素）。
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RelPos {
@@ -600,6 +626,30 @@ pub(crate) fn rewrite_relation_names_full(
     tokens: &mut [Token],
     resolver: Option<SchemaResolver<'_>>,
 ) -> Result<RewriteInfo, SqlSurfaceError> {
+    // 走査の間だけ印を外し、書き換えなかった位置へ戻す（式の位置の区別は後段のパーサーが印で行う）。
+    let mut marked: Vec<(usize, String)> = Vec::new();
+    for (i, slot) in tokens.iter_mut().enumerate() {
+        if let Some(s) = marked_name(slot).map(str::to_string) {
+            marked.push((i, s.clone()));
+            *slot = Token::Ident(s);
+        }
+    }
+    let result = rewrite_unmarked_relation_names(tokens, resolver);
+    for (i, s) in marked {
+        if let Some(slot) = tokens.get_mut(i) {
+            if matches!(slot, Token::Ident(n) if *n == s) {
+                *slot = Token::QuotedNull(s);
+            }
+        }
+    }
+    result
+}
+
+/// [`rewrite_relation_names_full`] の本体（印を外したトークン列を受け取る）。
+fn rewrite_unmarked_relation_names(
+    tokens: &mut [Token],
+    resolver: Option<SchemaResolver<'_>>,
+) -> Result<RewriteInfo, SqlSurfaceError> {
     let mut info = RewriteInfo {
         names: Vec::new(),
         positions: Vec::new(),
@@ -926,7 +976,7 @@ pub(crate) fn collect_cte_names(tokens: &[Token]) -> Vec<String> {
         if ident_is(tokens.get(j), "RECURSIVE") {
             j += 1;
         }
-        while let Some(Token::Ident(name)) = tokens.get(j) {
+        while let Some(name) = tokens.get(j).and_then(unqualified_ident_name) {
             j += 1;
             if matches!(tokens.get(j), Some(Token::Punct('('))) {
                 // 列名リスト `(a, b)` を対応する `)` の直後まで読み飛ばす。
@@ -948,7 +998,7 @@ pub(crate) fn collect_cte_names(tokens: &[Token]) -> Vec<String> {
             if !matches!(tokens.get(j), Some(Token::Punct('('))) {
                 break;
             }
-            out.push(name.clone());
+            out.push(name.to_string());
             match skip_group(tokens, j) {
                 Some(next) => j = next,
                 None => break,
