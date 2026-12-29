@@ -1192,7 +1192,8 @@ fn expand_star_over_unnest(
                 None => return Ok(body),
             },
         };
-        let qualifier = relation.alias().unwrap_or(relation.table());
+        // 内部キー（`#<id>.<name>`）でなく公開名で修飾する（束縛の照合規則と同じ）。
+        let qualifier = relation.exposed_name();
         for name in columns {
             if seen.iter().any(|s| s.eq_ignore_ascii_case(&name)) {
                 return Err(unexpandable());

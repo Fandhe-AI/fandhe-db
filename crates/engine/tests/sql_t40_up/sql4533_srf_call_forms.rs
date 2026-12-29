@@ -2488,3 +2488,55 @@ fn from_unnest_ignores_a_same_name_user_function_at_both_levels() {
         assert_eq!(rows(&core, "alice", sql).len(), 6, "{sql}");
     }
 }
+
+#[test]
+fn derived_star_over_unnest_qualifies_schema_tables_by_public_name() {
+    let (core, _g) = open();
+    exec(&core, "alice", "CREATE SCHEMA sc");
+    exec(
+        &core,
+        "alice",
+        "CREATE TABLE sc.p (id int PRIMARY KEY, arr int[])",
+    );
+    exec(&core, "alice", "INSERT INTO sc.p VALUES (1, '{10,20}')");
+    let mut session = SessionState::default();
+    core.execute_sql_in_session(&ctx("alice"), &mut session, "SET search_path TO sc, public")
+        .expect("search_path");
+    // スキーマ修飾と `search_path` 経由の、別名の無い表。
+    for from in ["sc.p", "p"] {
+        let sql =
+            format!("SELECT * FROM (SELECT * FROM {from}, unnest(p.arr) AS k(v)) x ORDER BY x.v");
+        let result = match core
+            .execute_sql_in_session(&ctx("alice"), &mut session, &sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+        {
+            SqlOutcome::Query(r) => r,
+            other => panic!("expected Query outcome for {sql}, got {other:?}"),
+        };
+        let cells: Vec<Vec<Cell>> = result.rows.into_iter().map(|r| r.cells).collect();
+        let arr = int_array(&[Some(10), Some(20)]);
+        assert_eq!(
+            cells,
+            vec![vec![i(1), arr.clone(), i(10)], vec![i(1), arr, i(20)]],
+            "{sql}"
+        );
+    }
+}
+
+// 派生表向けに足した外側の集計は、ビューとデータ変更 CTE の外側へは広げない（PostgreSQL は受理する）。
+// tracked: #4533
+#[test]
+fn views_and_dml_ctes_keep_rejecting_outer_array_agg() {
+    let (core, _g) = open();
+    exec(
+        &core,
+        "alice",
+        "CREATE VIEW lv AS SELECT id FROM s ORDER BY id LIMIT 2",
+    );
+    for sql in [
+        "SELECT array_agg(id) FROM lv",
+        "WITH w AS (INSERT INTO g VALUES (9, 1, 'z') RETURNING gid) SELECT array_agg(gid) FROM w",
+    ] {
+        assert_eq!(code(&core, "alice", sql), "42601", "{sql}");
+    }
+}
