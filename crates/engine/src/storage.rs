@@ -1101,11 +1101,12 @@ impl Storage {
         &self.sequence_allocator
     }
 
-    /// OID の払い出し器（Issue #4375）。
+    /// Tx が残した一意キー索引の作り直しの登録（Issue #4661）。`constraint::rebuild` だけが使う。
     pub(crate) fn pending_rebuilds(&self) -> &crate::constraint::rebuild::PendingRebuilds {
         &self.pending_rebuilds
     }
 
+    /// OID の払い出し器（Issue #4375）。
     pub(crate) fn oid_allocator(&self) -> &std::sync::Arc<crate::catalog::oid_alloc::OidAllocator> {
         &self.oid_allocator
     }

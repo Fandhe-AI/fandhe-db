@@ -15,10 +15,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 const NAMES: Names<'static> = ["id", "a2", "k", "v"];
-const INSERT: &str = "INSERT INTO ux (id, a2, k, v) VALUES (900, 900, 900, 'n')";
+pub(super) const INSERT: &str = "INSERT INTO ux (id, a2, k, v) VALUES (900, 900, 900, 'n')";
 
 /// 索引を持たない（列の改名で消えた）大きい表 `ux` の DB。改名の前に作られたキーは残っていない。
-fn stuck(label: &str) -> (CleanupGuard, PathBuf) {
+pub(super) fn stuck(label: &str) -> (CleanupGuard, PathBuf) {
     let path = unique_db_path(label);
     let guard = CleanupGuard(path.clone());
     seed_all_kinds(&path);
@@ -28,7 +28,10 @@ fn stuck(label: &str) -> (CleanupGuard, PathBuf) {
 }
 
 /// 作り直しの commit のたびに（writer を放した後で）`f(core, 何回目か)` を呼ぶ。
-fn on_step(core: &Arc<EngineCore>, f: impl Fn(&EngineCore, usize) + Send + Sync + 'static) {
+pub(super) fn on_step(
+    core: &Arc<EngineCore>,
+    f: impl Fn(&EngineCore, usize) + Send + Sync + 'static,
+) {
     let weak = Arc::downgrade(core);
     let steps = AtomicUsize::new(0);
     core.storage_handle().set_sync_hook(Some(Arc::new(move |p| {
@@ -40,7 +43,7 @@ fn on_step(core: &Arc<EngineCore>, f: impl Fn(&EngineCore, usize) + Send + Sync 
 }
 
 /// 作り直しの commit の数を数えながら `f` を実行する。
-fn count_steps<T>(core: &Arc<EngineCore>, f: impl FnOnce() -> T) -> (T, usize) {
+pub(super) fn count_steps<T>(core: &Arc<EngineCore>, f: impl FnOnce() -> T) -> (T, usize) {
     let steps = Arc::new(AtomicUsize::new(0));
     let seen = Arc::clone(&steps);
     on_step(core, move |_, _| {
@@ -52,12 +55,12 @@ fn count_steps<T>(core: &Arc<EngineCore>, f: impl FnOnce() -> T) -> (T, usize) {
     (out, n)
 }
 
-fn limited(path: &Path) -> Arc<EngineCore> {
+pub(super) fn limited(path: &Path) -> Arc<EngineCore> {
     Arc::new(open_limited(path))
 }
 
 /// 完成した索引を持つか（作りかけ・無しは偽）。
-fn is_complete(path: &Path, tenant: &str) -> bool {
+pub(super) fn is_complete(path: &Path, tenant: &str) -> bool {
     marker(&entries(path, tenant))
         .is_some_and(|m| m.get(..4) == Some(FORMAT_VERSION.to_be_bytes().as_slice()))
 }
@@ -304,31 +307,32 @@ fn a_table_recreated_during_the_rebuild_is_written_with_its_new_definition() {
     exec(&core, "t1", ok).expect("only the new constraints apply");
 }
 
-const ADMIN: u64 = 1;
-const ALICE: u64 = 2;
+pub(super) const ADMIN: u64 = 1;
+pub(super) const ALICE: u64 = 2;
 
 /// 初期ロール（`ADMIN`）と、`ux` への `INSERT` だけを持つ `ALICE` を足す。
-fn with_roles(core: &EngineCore) {
+pub(super) fn with_roles(core: &EngineCore) {
     for name in ["admin_r", "alice"] {
         core.storage_handle()
-            .create_role(
-                "t1",
-                &RoleDef {
-                    id: 0,
-                    name: name.to_string(),
-                    attributes: RoleAttributes::default(),
-                    connection_limit: -1,
-                    valid_until: None,
-                    scram_verifier: Vec::new(),
-                    legacy_phc: Vec::new(),
-                },
-            )
+            .create_role("t1", &role(name))
             .expect("role");
     }
     as_role(core, ADMIN, "GRANT INSERT, SELECT ON ux TO alice").expect("grant");
 }
 
-fn role_session(role: u64) -> (PolicyContext, SessionState) {
+pub(super) fn role(name: &str) -> RoleDef {
+    RoleDef {
+        id: 0,
+        name: name.to_string(),
+        attributes: RoleAttributes::default(),
+        connection_limit: -1,
+        valid_until: None,
+        scram_verifier: Vec::new(),
+        legacy_phc: Vec::new(),
+    }
+}
+
+pub(super) fn role_session(role: u64) -> (PolicyContext, SessionState) {
     let ctx = PolicyContext::with_visibilities("t1", [Visibility::Public, Visibility::Private])
         .expect("valid tenant");
     let mut session = SessionState::default();
@@ -340,7 +344,7 @@ fn role_session(role: u64) -> (PolicyContext, SessionState) {
     (ctx, session)
 }
 
-fn as_role(core: &EngineCore, role: u64, sql: &str) -> Result<(), String> {
+pub(super) fn as_role(core: &EngineCore, role: u64, sql: &str) -> Result<(), String> {
     let (ctx, mut session) = role_session(role);
     core.execute_sql_in_session(&ctx, &mut session, sql)
         .map(|_| ())
@@ -372,7 +376,7 @@ fn section_as_role(core: &EngineCore, role: u64, sql: &str) -> Result<(), String
 }
 
 /// 区間が無ければ開き、その中で 1 文を実行する。区間の世代は、作り直しを挟んでも変わらない。
-fn in_section<'e>(
+pub(super) fn in_section<'e>(
     core: &'e EngineCore,
     ctx: &PolicyContext,
     session: &mut SessionState,
@@ -441,13 +445,13 @@ fn implicit_transactions_finish_the_rebuild() {
     }
 }
 
-const OTHER_TABLE: [&str; 2] = [
+pub(super) const OTHER_TABLE: [&str; 2] = [
     "CREATE TABLE other (id INT PRIMARY KEY)",
     "INSERT INTO other (id) VALUES (1)",
 ];
 
 /// `first` の後に、同じ Sync 区間で `ux` へ書く。
-fn section_pair(core: &EngineCore, first: &str, copy: bool) -> Result<(), String> {
+pub(super) fn section_pair(core: &EngineCore, first: &str, copy: bool) -> Result<(), String> {
     let (ctx, mut session) = role_session(ADMIN);
     let mut txn = core.new_session_transaction();
     in_section(core, &ctx, &mut session, &mut txn, first)?;
@@ -461,7 +465,7 @@ fn section_pair(core: &EngineCore, first: &str, copy: bool) -> Result<(), String
 }
 
 /// `first` の後に、同じメッセージの暗黙 Tx で `ux` へ書く（複数文の簡易クエリ）。
-fn message_pair(core: &EngineCore, first: &str, copy: bool) -> Result<(), String> {
+pub(super) fn message_pair(core: &EngineCore, first: &str, copy: bool) -> Result<(), String> {
     let (ctx, mut session) = role_session(ADMIN);
     let mut txn = core.new_session_transaction();
     core.begin_implicit_transaction(&mut txn, &session)
@@ -482,7 +486,7 @@ fn message_pair(core: &EngineCore, first: &str, copy: bool) -> Result<(), String
 }
 
 /// 開いている Tx の中で、`COPY` で 1 行を `ux` へ入れる。
-fn copy_in_txn<'e>(
+pub(super) fn copy_in_txn<'e>(
     core: &'e EngineCore,
     ctx: &PolicyContext,
     session: &mut SessionState,
@@ -563,7 +567,7 @@ fn privileges_and_policies_changed_during_the_rebuild_reject_the_statement() {
     }
 }
 
-/// 準備済み文の対象が作り直しの間に作り直されたら、古い束縛のまま別の表へ書かない。
+/// 準備済み文の対象が作り直しの間に消えたら、初回の Execute と同じ `0A000` で拒否する。
 #[test]
 fn a_prepared_statement_is_not_retried_against_a_different_relation() {
     let (_g, path) = stuck("uniq-resume-prepared");
@@ -576,7 +580,7 @@ fn a_prepared_statement_is_not_retried_against_a_different_relation() {
     });
     let result = prepared_as_role(&core, ADMIN, INSERT);
     core.storage_handle().set_sync_hook(None);
-    assert_eq!(result, Err("42P01".to_string()));
+    assert_eq!(result, Err("0A000".to_string()));
 }
 
 /// 権限の無い文・ポリシーに反する文は、作り直しも commit も起こさない。
@@ -604,7 +608,7 @@ fn a_rejected_statement_does_not_start_a_rebuild() {
 }
 
 /// 一意キー索引の表を全部消す（SCHEMA の中の表は内部の名前を持つため、接頭辞で探す）。
-fn delete_every_index_table(path: &Path) {
+pub(super) fn delete_every_index_table(path: &Path) {
     let db = redb::Database::create(path).expect("open raw");
     let txn = db.begin_write().expect("begin");
     let prefix = crate::catalog::user_uniq_table_name("");
@@ -749,7 +753,7 @@ fn retrying_an_explicit_transaction_always_makes_progress() {
 }
 
 /// 1 つの Tx を流し、最初の失敗の符号を返す（失敗したら `ROLLBACK` する）。
-fn try_txn(core: &EngineCore, tenant: &str, steps: &[&str]) -> Result<(), String> {
+pub(super) fn try_txn(core: &EngineCore, tenant: &str, steps: &[&str]) -> Result<(), String> {
     let ctx = PolicyContext::with_visibilities(tenant, [Visibility::Public, Visibility::Private])
         .expect("valid tenant");
     let mut session = SessionState::default();

@@ -4014,6 +4014,72 @@ fn upsert_typed_rows_impl(
                 &schema,
                 crate::sql::policy_eval::PolicyCheckKind::ConflictSelectUsing,
             )?;
+            // 対象省略の衝突判定は一意索引を要るので、`CHECK` を先に判定する（PostgreSQL と同順。Issue #4661）。
+            let proposed_checks = match target {
+                UpsertTarget::AnyUnique => {
+                    crate::sql::check_constraint::CompiledChecks::compile(&schema)?
+                }
+                UpsertTarget::RowId | UpsertTarget::Unique(_) => None,
+            };
+            // 提案行 1 行の、行 id・生成列の計算後の値（生成列が無ければ `None`）と、INSERT 側ポリシー・`CHECK` の検査
+            // （RLS-13・Issue #2277。衝突判定より前）。生成列は通常列が確定した直後に計算し、以降はすべて
+            // 計算後の提案行を見る（Issue #3328）。
+            let propose = |row_idx: usize,
+                           id: u64,
+                           orig_values: &[crate::row_codec::Value]|
+             -> Result<
+                (u64, Option<Vec<crate::row_codec::Value>>),
+                TenantWriteError,
+            > {
+                // 新規挿入分岐が使う行 id（採番方式の表は払い出し済みの rowid）。
+                let insert_id: u64 = match &new_row_ids {
+                    Some(ids) => ids.get(row_idx).map(|r| r.legacy_id()).ok_or_else(|| {
+                        TenantWriteError::Catalog(CatalogError::Invalid(
+                            "row id allocation count mismatch".to_string(),
+                        ))
+                    })?,
+                    None => id,
+                };
+                let computed_values: Option<Vec<crate::row_codec::Value>> = match &generated {
+                    Some(g) => {
+                        let mut v = orig_values.to_vec();
+                        let proposed_embedding: &[f32] = match vector_idx {
+                            Some(idx) => vector_embedding_slice(&schema, idx, orig_values)?,
+                            None => &[],
+                        };
+                        g.compute_values(insert_id, proposed_embedding, &mut v, None)?;
+                        Some(v)
+                    }
+                    None => None,
+                };
+                if policy_proposed.is_some() || proposed_checks.is_some() {
+                    let values = computed_values.as_deref().unwrap_or(orig_values);
+                    let proposed_embedding: &[f32] = match vector_idx {
+                        Some(idx) => vector_embedding_slice(&schema, idx, values)?,
+                        None => &[],
+                    };
+                    let proposed_metadata =
+                        crate::row_codec::encode_scalar_columns(&schema, values)
+                            .map_err(|e| CatalogError::Invalid(e.to_string()))?;
+                    if let Some(policy) = policy_proposed.as_ref() {
+                        policy.enforce(
+                            &schema,
+                            insert_id,
+                            proposed_embedding,
+                            &proposed_metadata,
+                        )?;
+                    }
+                    if let Some(checks) = proposed_checks.as_ref() {
+                        checks.enforce(
+                            &schema,
+                            insert_id,
+                            proposed_embedding,
+                            &proposed_metadata,
+                        )?;
+                    }
+                }
+                Ok((insert_id, computed_values))
+            };
             // 対象省略（SQL-49、Issue #1736）の衝突判定器。行の書き込み前に永続索引を最新にする。
             // 索引テーブルのハンドルは `enforce_row_constraints_in_txn` の前に drop する。
             let mut any_unique_probe: Option<crate::constraint::AnyUniqueProbe<'_>> =
@@ -4024,6 +4090,16 @@ fn upsert_typed_rows_impl(
                         &schema,
                         ctx.tenant_id(),
                         &row_table,
+                        || {
+                            if policy_proposed.is_none() && proposed_checks.is_none() {
+                                return Ok(());
+                            }
+                            for (row_idx, (id, orig_values)) in rows.iter().enumerate() {
+                                check_interrupt()?;
+                                propose(row_idx, *id, orig_values)?;
+                            }
+                            Ok(())
+                        },
                     )?)
                 } else {
                     None
@@ -4075,42 +4151,9 @@ fn upsert_typed_rows_impl(
             let mut pre_images = crate::constraint::UpdatedKeyPreImages::new();
             for (row_idx, (id, orig_values)) in rows.iter().enumerate() {
                 check_interrupt()?;
-                // 新規挿入分岐が使う行 id（採番方式の表は払い出し済みの rowid）。
-                let insert_id: u64 = match &new_row_ids {
-                    Some(ids) => ids.get(row_idx).map(|r| r.legacy_id()).ok_or_else(|| {
-                        TenantWriteError::Catalog(CatalogError::Invalid(
-                            "row id allocation count mismatch".to_string(),
-                        ))
-                    })?,
-                    None => *id,
-                };
-                // 生成列は提案行の通常列が確定した直後（INSERT 側ポリシー検査・衝突判定・`EXCLUDED` 参照の
-                // いずれより前）に計算する。以降はすべて計算後の提案行を見る（Issue #3328）。
-                let computed_values: Option<Vec<crate::row_codec::Value>> = match &generated {
-                    Some(g) => {
-                        let mut v = orig_values.to_vec();
-                        let proposed_embedding: &[f32] = match vector_idx {
-                            Some(idx) => vector_embedding_slice(&schema, idx, orig_values)?,
-                            None => &[],
-                        };
-                        g.compute_values(insert_id, proposed_embedding, &mut v, None)?;
-                        Some(v)
-                    }
-                    None => None,
-                };
+                let (insert_id, computed_values) = propose(row_idx, *id, orig_values)?;
                 let values: &[crate::row_codec::Value] =
                     computed_values.as_deref().unwrap_or(orig_values);
-                // 提案行への INSERT 側ポリシー検査（RLS-13・Issue #2277）。衝突判定より前。
-                if let Some(checks) = policy_proposed.as_ref() {
-                    let proposed_embedding: &[f32] = match vector_idx {
-                        Some(idx) => vector_embedding_slice(&schema, idx, values)?,
-                        None => &[],
-                    };
-                    let proposed_metadata =
-                        crate::row_codec::encode_scalar_columns(&schema, values)
-                            .map_err(|e| CatalogError::Invalid(e.to_string()))?;
-                    checks.enforce(&schema, insert_id, proposed_embedding, &proposed_metadata)?;
-                }
                 // 衝突判定の対象行 id を対象ごとに決定する（Issue #1074）。`(id)`
                 // 対象は常に VALUES 自身の `id` で判定する（既存挙動、無変更）。
                 // UNIQUE 対象は上記の事前走査で一致した既存行の `id` を使う（対象

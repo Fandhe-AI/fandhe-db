@@ -15,6 +15,7 @@
 use super::unique_index::{self, StepBudget, StepResult};
 use super::UniqueKeyPlan;
 use crate::catalog::CatalogError;
+use crate::interrupt::{InterruptReason, StatementDeadline};
 use crate::sql::allowlist::SqlSurfaceError;
 use crate::sql::transaction::{SessionTransaction, TransactionStatus};
 use crate::storage::change_log::CaptureWriteTxn as _;
@@ -69,11 +70,22 @@ enum ScopeKind {
     InTransaction,
 }
 
+/// 区間に置かれた依頼。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Found {
+    request: Request,
+    /// 文の外で作り直すか。偽は、文の中で作り終える小さい作り直しの控え。commit の上限に収まらなければ真になる
+    /// （[`note_commit_refused`]）。
+    large: bool,
+}
+
 #[derive(Debug)]
 struct ScopeState {
     kind: ScopeKind,
-    request: Option<Request>,
+    request: Option<Found>,
     irreversible: bool,
+    /// 作り直しのために文を終えると決めた（[`must_end_statement`]）。
+    must_end: bool,
 }
 
 thread_local! {
@@ -96,6 +108,7 @@ impl RebuildScope {
                 kind,
                 request: None,
                 irreversible: false,
+                must_end: false,
             })
         });
         Self {
@@ -118,7 +131,7 @@ impl RebuildScope {
     }
 
     /// 区間を閉じて、依頼と、文をやり直せるかを返す。
-    fn finish(self) -> Option<(Request, bool)> {
+    fn finish(self) -> Option<(Found, bool)> {
         SCOPE.with(|s| {
             s.borrow_mut()
                 .as_mut()
@@ -132,9 +145,10 @@ impl Drop for RebuildScope {
         let mut saved = self.saved.take();
         SCOPE.with(|s| {
             let mut slot = s.borrow_mut();
-            // 内側で起きた取り消せない効果は、外側の文にとっても取り消せない。
+            // 内側で起きた取り消せない効果は、外側の文にとっても取り消せない。文を終える決定も同じ。
             if let (Some(inner), Some(outer)) = (slot.as_ref(), saved.as_mut()) {
                 outer.irreversible |= inner.irreversible;
+                outer.must_end |= inner.must_end;
             }
             *slot = saved;
         });
@@ -150,19 +164,51 @@ pub(crate) fn mark_irreversible() {
     });
 }
 
-/// 検査点が、残りの大きい作り直しを見つけたときに呼ぶ。真なら [`deferred`] を返して文を終える。
-/// 区間が無いときと、一時表（commit 記録を持たない `Storage`）では、今までどおり文の中で作る。
-pub(super) fn request(write_txn: &redb::WriteTransaction, tenant: &str, table: &str) -> bool {
+/// 変更ログの大きさの上限で commit できないと分かったときに呼ぶ。文の中の小さい作り直しが上限の一部を使って
+/// いたなら、文の外で作り直す依頼に変える（同じ失敗を繰り返させない）。
+pub(crate) fn note_commit_refused() {
+    SCOPE.with(|s| {
+        let mut st = s.borrow_mut();
+        if let Some(st) = st.as_mut() {
+            if let Some(found) = st.request.as_mut() {
+                found.large = true;
+                st.must_end = true;
+            }
+        }
+    });
+}
+
+/// 作り直しのために文を終えると決めたか。真の間、ルーチンの `EXCEPTION` 節はどの条件でもエラーを捕まえない
+/// （捕まえると、文が成功と返るのに書き込みだけが落ちる）。
+pub(crate) fn must_end_statement() -> bool {
+    SCOPE.with(|s| s.borrow().as_ref().is_some_and(|st| st.must_end))
+}
+
+/// 検査点が、作り直しを見つけたときに呼ぶ。真なら [`deferred`] を返して文を終える（`large` のときだけ）。
+/// 区間が無いときと、一時表（commit 記録を持たない `Storage`）では、文の中で作る。
+pub(super) fn request(
+    write_txn: &redb::WriteTransaction,
+    tenant: &str,
+    table: &str,
+    large: bool,
+) -> bool {
     if !crate::storage::commit_log::is_recorded(write_txn) {
         return false;
     }
     SCOPE.with(|s| {
         s.borrow_mut().as_mut().is_some_and(|st| {
-            st.request = Some(Request {
-                tenant: tenant.into(),
-                table: table.into(),
-            });
-            st.kind == ScopeKind::Deferring
+            if large || st.request.as_ref().is_none_or(|f| !f.large) {
+                st.request = Some(Found {
+                    request: Request {
+                        tenant: tenant.into(),
+                        table: table.into(),
+                    },
+                    large,
+                });
+            }
+            let deferred = large && st.kind == ScopeKind::Deferring;
+            st.must_end |= deferred;
+            deferred
         })
     })
 }
@@ -175,11 +221,18 @@ const MAX_PENDING_TOTAL: usize = 4096;
 /// 登録し直す。最新の登録は必ず残るので、書き続ける限り進む。
 #[derive(Debug, Default)]
 pub(crate) struct PendingRebuilds {
-    queue: Mutex<VecDeque<Request>>,
+    queue: Mutex<VecDeque<Pending>>,
+}
+
+#[derive(Debug, Clone)]
+struct Pending {
+    request: Request,
+    /// この時刻まで、ほかの Tx の開始では試さない（[`RETRY_DELAY`]）。
+    retry_at: Option<Instant>,
 }
 
 impl PendingRebuilds {
-    fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<Request>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<Pending>> {
         self.queue
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -187,40 +240,83 @@ impl PendingRebuilds {
 
     fn register(&self, request: Request) {
         let mut queue = self.lock();
-        queue.retain(|r| *r != request);
-        let own = queue.iter().filter(|r| r.tenant == request.tenant).count();
-        if own >= MAX_PENDING_PER_TENANT {
-            if let Some(i) = queue.iter().position(|r| r.tenant == request.tenant) {
+        let known = queue.iter().position(|p| p.request == request);
+        let retry_at = known.and_then(|i| queue.remove(i)).and_then(|p| p.retry_at);
+        let is_own = |p: &Pending| p.request.tenant == request.tenant;
+        if queue.iter().filter(|p| is_own(p)).count() >= MAX_PENDING_PER_TENANT {
+            if let Some(i) = queue.iter().position(is_own) {
                 queue.remove(i);
             }
         } else if queue.len() >= MAX_PENDING_TOTAL {
             queue.pop_front();
         }
-        queue.push_back(request);
+        queue.push_back(Pending { request, retry_at });
     }
 
-    /// `tenant` の登録のうち、最後に書かれた表。
-    fn latest(&self, tenant: &str) -> Option<Request> {
-        self.find(|r| &*r.tenant == tenant)
+    /// しばらく [`Self::latest`] に出さない。
+    fn postpone(&self, request: &Request, until: Option<Instant>) {
+        if let Some(p) = self.lock().iter_mut().find(|p| p.request == *request) {
+            p.retry_at = until;
+        }
+    }
+
+    /// `tenant` の登録のうち、最後に書かれた表（`now` にまだ試さないものを除く）。
+    fn latest(&self, tenant: &str, now: Instant) -> Option<Request> {
+        self.find(|p| &*p.request.tenant == tenant && p.retry_at.is_none_or(|at| at <= now))
     }
 
     /// 条件に合う登録のうち、最後のもの。
-    fn find(&self, matches: impl Fn(&Request) -> bool) -> Option<Request> {
-        self.lock().iter().rev().find(|r| matches(r)).cloned()
+    fn find(&self, matches: impl Fn(&Pending) -> bool) -> Option<Request> {
+        let queue = self.lock();
+        let found = queue.iter().rev().find(|p| matches(p))?;
+        Some(found.request.clone())
     }
 
     fn remove(&self, request: &Request) {
-        self.lock().retain(|r| r != request);
+        self.lock().retain(|p| p.request != *request);
     }
 
     #[cfg(test)]
     pub(crate) fn tables_for_test(&self, tenant: &str) -> Vec<String> {
         self.lock()
             .iter()
-            .filter(|r| &*r.tenant == tenant)
-            .map(|r| r.table.to_string())
+            .filter(|p| &*p.request.tenant == tenant)
+            .map(|p| p.request.table.to_string())
             .collect()
     }
+}
+
+/// 今の区間に、文の外で作り直す依頼があるか。やり直しの入口が、作り直しの前の状態を記録するために使う。
+pub(crate) fn is_requested() -> bool {
+    SCOPE.with(|s| {
+        let st = s.borrow();
+        st.as_ref()
+            .and_then(|st| st.request.as_ref())
+            .is_some_and(|found| found.large)
+    })
+}
+
+/// 作り直しの 1 回の待ち・読み取りに使ってよい、残り時間に対する割合の逆数。残りは、その後の文と commit に使う。
+const TIME_SHARE: u32 = 4;
+
+/// Tx が writer を取る前に作り直しを進めてよい残り時間の下限。これより短ければ、1 行と commit だけでも期限を
+/// 使い切りうるので譲る。
+const MIN_REMAINING: Duration = Duration::from_millis(50);
+
+/// 失敗した・時間を使いすぎた作り直しを、ほかの Tx の開始で次に試すまでの間隔。
+const RETRY_DELAY: Duration = Duration::from_secs(5);
+
+/// `until`（Tx の上限の時刻）と文の期限のうち、早いほうまでの残り時間。どちらも無ければ `None`。
+fn remaining(until: Option<Instant>) -> Option<Duration> {
+    let now = crate::interrupt::clock_now();
+    let statement = crate::interrupt::current_deadline().remaining_at(now);
+    let txn = until.map(|at| at.saturating_duration_since(now));
+    [statement, txn].into_iter().flatten().min()
+}
+
+/// `limit` を、[`remaining`] の一部に縮める。
+fn share(limit: Duration, until: Option<Instant>) -> Duration {
+    remaining(until).map_or(limit, |left| limit.min(left / TIME_SHARE))
 }
 
 /// writer の待ち方。
@@ -248,9 +344,19 @@ fn begin(storage: &Storage, wait: Wait) -> Result<GatedWriteTxn, StorageError> {
 ///
 /// スキーマと索引の宣言は、この write txn で読み直す。表が消えた・一意キーが無くなった・完成済みなら何も
 /// 書かない。commit は表の世代もキャッシュの世代も進めない（行もスキーマも変えない）。
-fn step(storage: &Storage, request: &Request, wait: Wait) -> Result<bool, TenantWriteError> {
+/// `until` は、続けて動く Tx の上限の時刻（待ちと読み取りを、その残り時間の一部に縮める）。
+fn step(
+    storage: &Storage,
+    request: &Request,
+    wait: Wait,
+    until: Option<Instant>,
+) -> Result<bool, TenantWriteError> {
+    let wait = match wait {
+        Wait::AtMost(limit) => Wait::AtMost(share(limit, until)),
+        Wait::Yielding => wait,
+    };
     let write_txn = begin(storage, wait).map_err(crate::tenant::convert_write_txn_err)?;
-    let result = step_in_txn(&write_txn, request)?;
+    let result = step_in_txn(&write_txn, request, until)?;
     let StepResult::Advanced { complete } = result else {
         return Ok(true);
     };
@@ -265,6 +371,7 @@ fn step(storage: &Storage, request: &Request, wait: Wait) -> Result<bool, Tenant
 fn step_in_txn(
     write_txn: &redb::WriteTransaction,
     request: &Request,
+    until: Option<Instant>,
 ) -> Result<StepResult, TenantWriteError> {
     let table = &*request.table;
     let schema = match crate::catalog::require_table_schema_write_any_identity(write_txn, table) {
@@ -287,7 +394,7 @@ fn step_in_txn(
     let mut index_table = write_txn
         .open_table_logged(crate::catalog::user_uniq_table_def(&index_name))
         .map_err(CatalogError::from)?;
-    let budget = StepBudget::for_table(&index_table);
+    let budget = StepBudget::for_table(&index_table, share(unique_index::STEP_TIME, until));
     unique_index::advance(
         &row_table,
         &mut index_table,
@@ -309,12 +416,23 @@ enum Rebuilt {
 }
 
 /// 依頼された表の索引を、完成するか `until` を過ぎるまで作り直す。writer を持たないスレッドから呼ぶ。
-fn rebuild_table(storage: &Storage, request: &Request, until: Instant) -> Rebuilt {
+/// `deadline` は、[`crate::interrupt::suppressed`] の中で動く持ち主が自分で見る文の期限。
+fn rebuild_table(
+    storage: &Storage,
+    request: &Request,
+    until: Instant,
+    deadline: StatementDeadline,
+) -> Rebuilt {
     loop {
+        if deadline.is_expired_at(crate::interrupt::clock_now()) {
+            return Rebuilt::Canceled(SqlSurfaceError::QueryCanceled {
+                reason: InterruptReason::StatementTimeout,
+            });
+        }
         if let Err(e) = crate::interrupt::check_now() {
             return Rebuilt::Canceled(e);
         }
-        match step(storage, request, Wait::Yielding) {
+        match step(storage, request, Wait::Yielding, None) {
             Ok(true) => return Rebuilt::Complete,
             Ok(false) if Instant::now() < until => {}
             Err(TenantWriteError::TriggerFailed(e @ SqlSurfaceError::QueryCanceled { .. })) => {
@@ -325,11 +443,8 @@ fn rebuild_table(storage: &Storage, request: &Request, until: Instant) -> Rebuil
     }
 }
 
-/// 文が成功したのに依頼が残っている（本体の例外処理が `54000` を受け止めた）とき、次の文のために少しだけ
-/// 進める。文は確定済みなので、失敗は無視する。
-fn advance_after_success(storage: &Storage, request: &Request) {
-    let _ = step(storage, request, Wait::AtMost(REGISTERED_WAIT));
-}
+/// 自動コミットの文が成功したときに残る依頼は、文と一緒に確定した小さい作り直しだけなので、何もしない。
+fn nothing_after_success(_: &Storage, _: &Found) {}
 
 /// 自動コミットの文を、大きい作り直しを挟んでやり直しながら実行する。
 /// - 前提: 呼び出し元のスレッドは writer を持たない。`run` は、表の権限の判定を含む入口（引数はやり直した回数）
@@ -340,7 +455,10 @@ pub(crate) fn run_with_retry<T>(
     mut run: impl FnMut(usize) -> Result<T, SqlSurfaceError>,
 ) -> Result<T, SqlSurfaceError> {
     match RebuildScope::enter_if_absent() {
-        Some(scope) => retry_loop(storage, scope, |e| e, advance_after_success, run),
+        Some(scope) => {
+            let deadline = StatementDeadline::disabled();
+            retry_loop(storage, scope, deadline, |e| e, nothing_after_success, run)
+        }
         None => run(0),
     }
 }
@@ -353,7 +471,16 @@ pub(crate) fn run_chunks_with_retry<T, E>(
     run: impl FnMut(usize) -> Result<T, E>,
 ) -> Result<T, E> {
     let scope = RebuildScope::enter(ScopeKind::Deferring);
-    retry_loop(storage, scope, canceled, advance_after_success, run)
+    // 持ち主は `suppressed` の中で動くので、文の期限を自分で見る。
+    let deadline = crate::interrupt::current_deadline();
+    retry_loop(
+        storage,
+        scope,
+        deadline,
+        canceled,
+        nothing_after_success,
+        run,
+    )
 }
 
 /// Sync 区間の暗黙 Tx の最初の文を、大きい作り直しを挟んでやり直しながら実行する。失敗した暗黙 Tx は writer を放して
@@ -364,37 +491,44 @@ pub(crate) fn run_first_in_section<T>(
     run: impl FnMut(usize) -> Result<T, SqlSurfaceError>,
 ) -> Result<T, SqlSurfaceError> {
     let scope = RebuildScope::enter(ScopeKind::Deferring);
-    retry_loop(storage, scope, |e| e, register, run)
+    let deadline = StatementDeadline::disabled();
+    retry_loop(storage, scope, deadline, |e| e, register, run)
 }
 
-/// 文が成功した Tx は writer を持ち続けるので、残った依頼は登録だけする。
-fn register(storage: &Storage, request: &Request) {
-    storage.pending_rebuilds().register(request.clone());
+/// 文が成功した Tx は writer を持ち続けるので、残った依頼は登録だけする。小さい作り直しも、確定が失敗すれば
+/// 取り消されるので登録する。
+fn register(storage: &Storage, found: &Found) {
+    storage.pending_rebuilds().register(found.request.clone());
 }
 
 fn retry_loop<T, E>(
     storage: &Storage,
     mut scope: RebuildScope,
+    deadline: StatementDeadline,
     canceled: impl Fn(SqlSurfaceError) -> E,
-    after_success: impl Fn(&Storage, &Request),
+    after_success: impl Fn(&Storage, &Found),
     mut run: impl FnMut(usize) -> Result<T, E>,
 ) -> Result<T, E> {
     let mut until = None;
     let mut rebuilt: Vec<Request> = Vec::new();
     loop {
         let result = run(rebuilt.len());
-        let Some((request, retryable)) = scope.finish() else {
+        let Some((found, retryable)) = scope.finish() else {
             return result;
         };
         let error = match result {
             Ok(value) => {
-                after_success(storage, &request);
+                after_success(storage, &found);
                 return Ok(value);
             }
             Err(e) => e,
         };
+        if !found.large {
+            return Err(error);
+        }
+        let request = found.request;
         let until = *until.get_or_insert_with(|| Instant::now() + MAX_REBUILD_TIME);
-        match rebuild_table(storage, &request, until) {
+        match rebuild_table(storage, &request, until, deadline) {
             Rebuilt::Complete => {}
             Rebuilt::Unfinished => return Err(error),
             Rebuilt::Canceled(e) => return Err(canceled(e)),
@@ -428,25 +562,32 @@ pub(crate) fn finish_without_retry<T, E>(
     canceled: impl Fn(SqlSurfaceError) -> E,
     result: Result<T, E>,
 ) -> Result<T, E> {
-    finish_once(storage, scope, canceled, advance_after_success, result)
+    finish_once(storage, scope, canceled, nothing_after_success, result)
 }
 
 fn finish_once<T, E>(
     storage: &Storage,
     scope: Option<RebuildScope>,
     canceled: impl Fn(SqlSurfaceError) -> E,
-    after_success: impl Fn(&Storage, &Request),
+    after_success: impl Fn(&Storage, &Found),
     result: Result<T, E>,
 ) -> Result<T, E> {
-    let Some((request, _)) = scope.and_then(RebuildScope::finish) else {
+    let Some((found, _)) = scope.and_then(RebuildScope::finish) else {
         return result;
     };
+    let until = Instant::now() + MAX_REBUILD_TIME;
     match result {
         Ok(value) => {
-            after_success(storage, &request);
+            after_success(storage, &found);
             Ok(value)
         }
-        Err(e) => match rebuild_table(storage, &request, Instant::now() + MAX_REBUILD_TIME) {
+        Err(e) if !found.large => Err(e),
+        Err(e) => match rebuild_table(
+            storage,
+            &found.request,
+            until,
+            StatementDeadline::disabled(),
+        ) {
             Rebuilt::Canceled(c) => Err(canceled(c)),
             Rebuilt::Complete | Rebuilt::Unfinished => Err(e),
         },
@@ -473,10 +614,10 @@ pub(crate) fn run_in_transaction<'e, T>(
     }
     let scope = RebuildScope::enter(ScopeKind::InTransaction);
     let result = run(txn);
-    if let Some((request, _)) = scope.finish() {
-        register(storage, &request);
-        if txn.status() == TransactionStatus::Idle {
-            advance_one(storage, &request);
+    if let Some((found, _)) = scope.finish() {
+        register(storage, &found);
+        if found.large && txn.status() == TransactionStatus::Idle {
+            advance_one(storage, &found.request, None);
         }
     }
     result
@@ -485,31 +626,46 @@ pub(crate) fn run_in_transaction<'e, T>(
 /// Tx が writer を取る直前に、同じテナントの登録済みの作り直しを 1 commit 分だけ進める。
 /// - 前提: 呼び出し元は writer を持たず、文の権限の判定を終えている
 /// - 失敗・待ちの上限・中断は無視する（その Tx とは関係の無い作業なので、Tx を失敗させない）
-pub(crate) fn advance_registered(storage: &Storage, tenant: &str) {
-    if let Some(request) = storage.pending_rebuilds().latest(tenant) {
-        advance_one(storage, &request);
+/// - `until`: その Tx の時間の上限の時刻。これと文の期限までの残り時間の一部しか使わず、Tx の文と commit の分を
+///   残す。残りが [`MIN_REMAINING`] より短ければ何もしない
+/// - 失敗したか、残り時間の半分を超えて使ったら、[`RETRY_DELAY`] の間は試さない（続く Tx まで期限に当てない）
+pub(crate) fn advance_registered(storage: &Storage, tenant: &str, until: Option<Instant>) {
+    let left = remaining(until);
+    if left.is_some_and(|left| left < MIN_REMAINING) {
+        return;
+    }
+    let started = Instant::now();
+    let pending = storage.pending_rebuilds();
+    let Some(request) = pending.latest(tenant, started) else {
+        return;
+    };
+    let advanced = advance_one(storage, &request, until);
+    if !advanced || left.is_some_and(|left| started.elapsed() > left / 2) {
+        pending.postpone(&request, Instant::now().checked_add(RETRY_DELAY));
     }
 }
 
-/// 確定に失敗した暗黙 Tx が書いた表（`(テナント, 表)`）の登録を、1 つだけ 1 commit 分進める。暗黙 Tx の開始は登録を
-/// 進めないので、作り直しを含む commit が上限を超えたときに、同じ再試行が同じところで止まるのを防ぐ。
+/// 確定に失敗した・時間の上限で終わった暗黙 Tx が書いた表（`(テナント, 表)`）の登録を、1 つだけ 1 commit 分進める。
+/// 暗黙 Tx の開始は登録を進めないので、取り消した作り直しを同じ再試行が繰り返すのを防ぐ。
 /// - 前提: writer は放してある。書いた表だけを見るので、権限の判定は済んでいる
 pub(crate) fn advance_written(storage: &Storage, written: &BTreeSet<(String, String)>) {
-    let request = storage.pending_rebuilds().find(|r| {
+    let request = storage.pending_rebuilds().find(|p| {
         written
             .iter()
-            .any(|(tenant, table)| **tenant == *r.tenant && **table == *r.table)
+            .any(|(tenant, table)| **tenant == *p.request.tenant && **table == *p.request.table)
     });
     if let Some(request) = request {
-        advance_one(storage, &request);
+        advance_one(storage, &request, None);
     }
 }
 
-/// 登録済みの作り直しを 1 commit 分だけ進め、終わっていれば登録を外す。
-fn advance_one(storage: &Storage, request: &Request) {
-    if let Ok(true) = step(storage, request, Wait::AtMost(REGISTERED_WAIT)) {
+/// 登録済みの作り直しを 1 commit 分だけ進め、終わっていれば登録を外す。進められなければ偽。
+fn advance_one(storage: &Storage, request: &Request, until: Option<Instant>) -> bool {
+    let advanced = step(storage, request, Wait::AtMost(REGISTERED_WAIT), until);
+    if let Ok(true) = advanced {
         storage.pending_rebuilds().remove(request);
     }
+    advanced.is_ok()
 }
 
 #[cfg(test)]
@@ -535,10 +691,10 @@ mod tests {
         assert_eq!(own.len(), MAX_PENDING_PER_TENANT);
         assert_eq!(own.first().map(String::as_str), Some("t1"));
         assert_eq!(
-            pending.latest("own"),
+            pending.latest("own", Instant::now()),
             Some(request("own", &format!("t{MAX_PENDING_PER_TENANT}")))
         );
-        assert_eq!(pending.latest("missing"), None);
+        assert_eq!(pending.latest("missing", Instant::now()), None);
     }
 
     #[test]
@@ -546,17 +702,36 @@ mod tests {
         let pending = PendingRebuilds::default();
         for i in 0..MAX_PENDING_TOTAL + 10 {
             pending.register(request(&format!("tenant{i}"), "t"));
-            assert!(pending.latest(&format!("tenant{i}")).is_some());
+            assert!(pending
+                .latest(&format!("tenant{i}"), Instant::now())
+                .is_some());
         }
         assert_eq!(pending.lock().len(), MAX_PENDING_TOTAL);
     }
 
     #[test]
+    fn a_postponed_entry_is_skipped_until_its_time_even_if_registered_again() {
+        let pending = PendingRebuilds::default();
+        let (now, later) = (Instant::now(), Instant::now() + RETRY_DELAY);
+        for table in ["old", "new"] {
+            pending.register(request("a", table));
+        }
+        pending.postpone(&request("a", "new"), Some(later));
+        pending.register(request("a", "new"));
+        assert_eq!(pending.latest("a", now), Some(request("a", "old")));
+        assert_eq!(pending.latest("a", later), Some(request("a", "new")));
+    }
+
+    #[test]
     fn scopes_nest_and_do_not_leak_requests() {
+        let found = Found {
+            request: request("a", "t"),
+            large: true,
+        };
         let set = || {
             SCOPE.with(|s| {
                 if let Some(st) = s.borrow_mut().as_mut() {
-                    st.request = Some(request("a", "t"));
+                    st.request = Some(found.clone());
                 }
             });
         };
@@ -577,6 +752,19 @@ mod tests {
             inner
         });
         set();
-        assert_eq!(outer.finish(), Some((request("a", "t"), false)));
+        assert_eq!(outer.finish(), Some((found.clone(), false)));
+        assert!(!must_end_statement());
+
+        let outer = RebuildScope::enter(ScopeKind::InTransaction);
+        {
+            let _inner = RebuildScope::enter(ScopeKind::InTransaction);
+            note_commit_refused();
+            assert!(!must_end_statement(), "no rebuild took part");
+            set();
+            note_commit_refused();
+        }
+        assert!(must_end_statement(), "the outer block must not catch it");
+        drop(outer);
+        assert!(!must_end_statement());
     }
 }

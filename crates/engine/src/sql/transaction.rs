@@ -1650,6 +1650,7 @@ impl<'e> SessionTransaction<'e> {
                 } = *active;
                 if started_at.elapsed() > self.limits.max_duration {
                     drop(writer);
+                    crate::constraint::rebuild::advance_written(storage, &written_by_tenant);
                     *session = session_at_begin;
                     return Err(SqlSurfaceError::payload_too_large(LIMIT_EXCEEDED_MESSAGE));
                 }
@@ -1704,6 +1705,25 @@ impl<'e> SessionTransaction<'e> {
         }
         // `writer` は drop（abort）され、内包する permit はその後に解放される。
         self.state = TxnState::Idle;
+        true
+    }
+
+    /// 上限で終わる暗黙の `Active` の [`Self::abort_if_implicit`]。writer を放した後、書いた表に登録済みの一意キー索引の
+    /// 作り直しがあれば 1 回だけ進める（取り消した作り直しを再試行が繰り返さないため。Issue #4661）。
+    fn abort_implicit_over_limit(&mut self) -> bool {
+        if !self.is_implicit_active() {
+            return false;
+        }
+        if let TxnState::Active(active) = std::mem::replace(&mut self.state, TxnState::Idle) {
+            let ActiveTxn {
+                writer,
+                written_by_tenant,
+                storage,
+                ..
+            } = *active;
+            drop(writer);
+            crate::constraint::rebuild::advance_written(storage, &written_by_tenant);
+        }
         true
     }
 
@@ -2614,7 +2634,9 @@ impl<'e> SessionTransaction<'e> {
             || active.statements >= self.limits.max_statements
         {
             // 上限超過は復帰させない（DoS 対策。writer を即時に解放する。Issue #1947）。
-            self.fail_unrecoverable();
+            if !self.abort_implicit_over_limit() {
+                self.fail_unrecoverable();
+            }
             return Err(SqlSurfaceError::payload_too_large(LIMIT_EXCEEDED_MESSAGE));
         }
         if let Some(id) = operation_id {
@@ -3413,7 +3435,11 @@ impl<'e> SessionTransaction<'e> {
                 )?;
                 // 前の Tx が残した一意キー索引の作り直しを 1 commit 分だけ進める（Issue #4661）。
                 if !acquire.is_nowait() {
-                    crate::constraint::rebuild::advance_registered(active.storage, ctx.tenant_id());
+                    crate::constraint::rebuild::advance_registered(
+                        active.storage,
+                        ctx.tenant_id(),
+                        active.started_at.checked_add(self.limits.max_duration),
+                    );
                 }
                 let acquired = if acquire.is_nowait() {
                     active.storage.begin_explicit_write_txn_nowait()
@@ -3995,7 +4021,7 @@ impl<'e> SessionTransaction<'e> {
         }
         // 暗黙 Tx は `Failed` にせず abort して `Idle` へ戻す。Sync 区間の Tx はメッセージをまたぐため、
         // 破棄したことを印に残し、wire 層が次の要求で `54000` として報告する。
-        if self.abort_if_implicit() {
+        if self.abort_implicit_over_limit() {
             self.implicit_expired = true;
             return true;
         }

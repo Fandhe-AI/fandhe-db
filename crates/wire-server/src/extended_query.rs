@@ -2988,19 +2988,14 @@ fn recheck_portal_read_gate<'e>(
         }
     };
     match portal.prepared_snapshot.as_ref() {
-        Some(prepared) => engine
-            .check_prepared_relation_identity_at(
-                session,
-                txn,
-                prepared,
-                &portal.relation_identity,
-                point,
-            )
-            .and_then(|()| {
-                engine.recheck_prepared_read_privileges_in_txn_at(
-                    session, txn, prepared, parsed, point,
-                )
-            }),
+        Some(prepared) => engine.check_prepared_before_execute_at(
+            session,
+            txn,
+            prepared,
+            parsed,
+            &portal.relation_identity,
+            point,
+        ),
         None => Err(engine::sql::allowlist::SqlSurfaceError::InsufficientPrivilege),
     }
 }
@@ -3323,6 +3318,10 @@ fn execute_portal<'e, S: WireStream>(
             .portals
             .get(portal_name)
             .and_then(|portal| portal.prepared_snapshot.clone());
+        let identity = state
+            .portals
+            .get(portal_name)
+            .map(|portal| &portal.relation_identity);
         // `FETCH` の portal は、Bind で記録した個体の期待値を engine の行 5 の照合へ渡す（束縛が無ければ
         // `Some(None)` で `enter(None)` となり `34000`）。portal は上で `Failed` へ倒し済みで、Tx の失敗化は
         // エラー応答ごとに wire 層が行う。
@@ -3344,13 +3343,14 @@ fn execute_portal<'e, S: WireStream>(
             crate::simple_query::execute_with_emergency_registration_as(stream, inject, || {
                 match prepared_for_exec.as_deref() {
                     // Bind 時の結果列を渡し、`RETURNING` つきの書き込みは定義が変わっていれば書く前に拒否させる。
-                    Some(prepared) => engine.execute_prepared_in_txn_expecting_at(
+                    Some(prepared) => engine.execute_prepared_in_txn_with_identity_at(
                         ctx,
                         session,
                         txn,
                         prepared,
                         &parsed,
                         expected_columns.as_deref(),
+                        identity,
                         point,
                     ),
                     None => {
@@ -4014,7 +4014,7 @@ mod tests {
         }
         let scope = prod.find("BoundCursorScope::enter").expect("scope");
         let exec = prod
-            .find("execute_prepared_in_txn_expecting_at(")
+            .find("execute_prepared_in_txn_with_identity_at(")
             .expect("exec");
         assert!(scope < exec);
     }

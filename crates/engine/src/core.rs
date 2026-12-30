@@ -9619,24 +9619,27 @@ impl EngineCore {
         )
     }
 
-    /// 大きい一意キー索引を作り直した後に準備済み文をやり直す前の、Bind と同じ再検査（Issue #4661）。実行入口は
-    /// 権限を判定しないため、作り直しの間の `REVOKE` をここで拒否する。名前の解決が変わった文は、束縛済みの
-    /// `parsed` を使えないので、やり直さずに同じ `54000` を返す（クライアントの再試行は新しい Bind を通る）。
+    /// 大きい一意キー索引を作り直した後に準備済み文をやり直す前の再検査（Issue #4661）。1 つの時点で、Bind と同じ
+    /// 名前の解決と、portal の初回の Execute と同じ検査（[`Self::check_prepared_before_execute_at`]）を行う。
+    /// - 名前の解決が変わった文は、束縛済みの `parsed` を使えないので、やり直さずに同じ `54000` を返す
+    ///   （クライアントの再試行は新しい Bind を通る）
+    /// - `expected` が無い（作り直しの前に同一性を引けなかった）ときも、やり直さない
     fn recheck_prepared_for_retry(
         &self,
         session: &crate::sql::mode::SessionState,
         txn: &crate::sql::transaction::SessionTransaction<'_>,
         prepared: &PreparedSql,
         parsed: &ParsedSql,
+        expected: Option<&PreparedRelationIdentity>,
     ) -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
-        if self
-            .refresh_prepared_for_txn_at(session, txn, prepared, None)?
-            .is_some()
-        {
+        let point = self.open_autocommit_read_point(session, txn)?;
+        let resolved =
+            self.refresh_prepared_for_txn_at(session, txn, prepared, point.snapshot_for(txn))?;
+        let Some(expected) = expected.filter(|_| resolved.is_none()) else {
             return Err(crate::constraint::rebuild::incomplete());
-        }
+        };
         Self::check_prepared_for_session(session, prepared)?;
-        self.require_prepared_read_privileges_acl(session, prepared, parsed, None)
+        self.check_prepared_before_execute_at(session, txn, prepared, parsed, expected, &point)
     }
 
     /// [`Self::execute_prepared_in_txn_expecting`] に、自動コミットの共有スナップショット `point` を渡す版（Issue #4302）。
@@ -9654,6 +9657,34 @@ impl EngineCore {
         expected_columns: Option<&[crate::sql::exec::ColumnMeta]>,
         point: AutocommitReadPoint,
     ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
+        self.execute_prepared_in_txn_with_identity_at(
+            ctx,
+            session,
+            txn,
+            prepared,
+            parsed,
+            expected_columns,
+            None,
+            point,
+        )
+    }
+
+    /// [`Self::execute_prepared_in_txn_expecting_at`] に、portal が Bind で記録した参照先の同一性 `identity` を渡す版。
+    /// 一意キー索引の作り直しの後のやり直しが照合する（Issue #4661）。
+    /// - `identity` が無いか、権限を強制しないセッションなら、作り直しの直前の同一性を使う
+    /// - 前提: 呼び出し元は直前に [`Self::check_prepared_before_execute_at`] を通している
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_prepared_in_txn_with_identity_at<'e>(
+        &'e self,
+        ctx: &PolicyContext,
+        session: &mut crate::sql::mode::SessionState,
+        txn: &mut crate::sql::transaction::SessionTransaction<'e>,
+        prepared: &PreparedSql,
+        parsed: &ParsedSql,
+        expected_columns: Option<&[crate::sql::exec::ColumnMeta]>,
+        identity: Option<&PreparedRelationIdentity>,
+        point: AutocommitReadPoint,
+    ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
         let point = if txn.status() == crate::sql::transaction::TransactionStatus::Idle {
             point
         } else {
@@ -9663,23 +9694,40 @@ impl EngineCore {
         let _expect = returning_expect::ExpectScope::enter(parsed, expected_columns);
         Self::check_resolution_tenant(session, ctx)?;
         let names = self.txn_display_names(ctx.tenant_id(), txn);
+        let identity = identity.filter(|_| session.object_privileges_enforced());
+        // 記録が無ければ、作り直しを始める前（writer を放した直後）に引く。
+        let mut captured = None;
+        let capture = |session: &_, txn: &_, captured: &mut Option<_>| {
+            if identity.or(captured.as_ref()).is_none()
+                && crate::constraint::rebuild::is_requested()
+            {
+                let latest = AutocommitReadPoint::empty();
+                *captured = self
+                    .relation_identity_at(session, txn, prepared, &latest)
+                    .ok();
+            }
+        };
         let result = if txn.status() == crate::sql::transaction::TransactionStatus::Idle {
             crate::constraint::rebuild::run_with_retry(&self.storage, |retries| {
                 if retries > 0 {
-                    self.recheck_prepared_for_retry(session, txn, prepared, parsed)?;
+                    let expected = identity.or(captured.as_ref());
+                    self.recheck_prepared_for_retry(session, txn, prepared, parsed, expected)?;
                 }
                 self.execute_prepared_in_txn_unscrubbed(ctx, session, txn, prepared, parsed)
+                    .inspect_err(|_| capture(session, txn, &mut captured))
             })
         } else if let Some(generation) = txn.unused_sync_section() {
             crate::constraint::rebuild::run_first_in_section(&self.storage, |retries| {
                 if retries > 0 {
                     // 権限の無い主体に writer を取らせない判定と、開き直した Tx の中での判定。
-                    self.recheck_prepared_for_retry(session, txn, prepared, parsed)?;
+                    let expected = identity.or(captured.as_ref());
+                    self.recheck_prepared_for_retry(session, txn, prepared, parsed, expected)?;
                     txn.restart_sync_section(&self.storage, session, generation)?;
-                    self.recheck_prepared_for_retry(session, txn, prepared, parsed)
+                    self.recheck_prepared_for_retry(session, txn, prepared, parsed, expected)
                         .inspect_err(|e| txn.fail_for(e))?;
                 }
                 self.execute_prepared_in_txn_unscrubbed(ctx, session, txn, prepared, parsed)
+                    .inspect_err(|_| capture(session, txn, &mut captured))
             })
         } else {
             self.execute_prepared_in_txn_unscrubbed(ctx, session, txn, prepared, parsed)

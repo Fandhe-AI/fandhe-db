@@ -1843,12 +1843,15 @@ pub(crate) struct AnyUniqueProbe<'txn> {
 impl<'txn> AnyUniqueProbe<'txn> {
     /// 判定器を作り、自テナントの永続一意索引を最新にする（未構築なら既存行から再構築）。
     /// 主キー・UNIQUE 制約・一意索引がどれも無い表では索引を開かない。
+    /// - `authorize`: 提案行への `WITH CHECK` と `CHECK`。索引が未完成のときだけ、作り直しの前に呼ぶ（拒否する文に作り直しを
+    ///   始めさせない。Issue #4661）
     pub(crate) fn prepare<R>(
         write_txn: &'txn redb::WriteTransaction,
         table_name: &str,
         schema: &TableSchema,
         tenant_id: &str,
         row_table: &R,
+        authorize: impl FnOnce() -> Result<(), TenantWriteError>,
     ) -> Result<Self, TenantWriteError>
     where
         R: ReadableTable<(&'static str, u64), &'static [u8]>,
@@ -1866,6 +1869,15 @@ impl<'txn> AnyUniqueProbe<'txn> {
             let mut index_table = write_txn
                 .open_table_logged(crate::catalog::user_uniq_table_def(&index_table_name))
                 .map_err(|e| TenantWriteError::Catalog(CatalogError::from(e)))?;
+            if !unique_index::is_tenant_index_complete(
+                &index_table,
+                schema,
+                &plan,
+                compiled.as_ref(),
+                tenant_id,
+            )? {
+                authorize()?;
+            }
             unique_index::ensure_tenant_index(
                 (write_txn, table_name),
                 row_table,

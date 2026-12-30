@@ -323,7 +323,7 @@ TRUNCATE・分割実行の再判定は TOCTOU と閉包のための多重防御�
 | `git grep -n 'ddl_allowed()' -- crates/engine/src` | `sql/privilege_gate.rs`（`Principal::from_session`）と `sql/mode.rs`（定義・`owner_equivalent`）、`sql/grant_ddl.rs`・`sql/role_ddl.rs`（メンバーシップの root 判定。#2238 後も DDL 権限のまま）、テストのみ |
 | `git grep -n 'owner_equivalent()' -- crates/engine/src` | `sql/privilege_gate.rs`（`Principal::from_session`・`is_owner_equivalent`）と `sql/schema_privilege.rs`。初期ロールの全権限（#2238）はここだけに作用し、DDL の判定（`ddl_allowed`）には混ぜない |
 | `git grep -n 'allow_ddl()' -- crates/wire-server/src` | 本番注入点は `handshake.rs` と `http/query/ddl.rs`。`extended_query.rs` は `#[cfg(test)]` |
-| `git grep -n -e 'pub fn execute_parsed_in_' -e 'pub fn execute_prepared_in_' -- crates/engine/src` | `core.rs` の 5 入口（`execute_parsed_in_session`・`execute_parsed_in_txn`・`execute_parsed_in_txn_expecting`・`execute_prepared_in_txn`・`execute_prepared_in_txn_expecting`）。wire-server からの呼び出しは `extended_query.rs`（`execute_prepared_in_txn_expecting`・`execute_parsed_in_txn_expecting`）と `http/query/ddl.rs`（`execute_parsed_in_session`）だけ。#4273 の記録時点 |
+| `git grep -n -e 'pub fn execute_parsed_in_' -e 'pub fn execute_prepared_in_' -- crates/engine/src` | `core.rs` の 7 入口（`execute_parsed_in_session`・`execute_parsed_in_txn`・`execute_parsed_in_txn_expecting`・`execute_prepared_in_txn`・`execute_prepared_in_txn_expecting`・`execute_prepared_in_txn_expecting_at`・`execute_prepared_in_txn_with_identity_at`）。wire-server からの呼び出しは `extended_query.rs`（`execute_prepared_in_txn_with_identity_at`・`execute_parsed_in_txn_expecting`）と `http/query/ddl.rs`（`execute_parsed_in_session`）だけ。#4661 の記録時点 |
 | `git grep -n '42501' -- crates/engine/src crates/wire-server/src` | 権限ゲート以外の発生源は上表のとおり |
 
 ## セキュリティ観点（OWASP Top 10）

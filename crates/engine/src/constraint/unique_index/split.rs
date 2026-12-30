@@ -20,10 +20,7 @@ const PARTIAL_HEADER_LEN: usize = 12;
 /// 1 commit で読む行・書くキーのバイト数・writer を持つ時間の目安。
 const STEP_ROWS: usize = 4096;
 const STEP_KEY_BYTES: usize = 4 * 1024 * 1024;
-const STEP_TIME: Duration = Duration::from_secs(1);
-
-/// 時計を読む行の間隔。
-const CLOCK_CHECK_INTERVAL: usize = 64;
+pub(crate) const STEP_TIME: Duration = Duration::from_secs(1);
 
 /// 変更ログの上限に対する 1 commit の割合の逆数。記録には表の名前や長さの欄も入るため余裕を取る。
 const CAPTURE_SHARE: usize = 4;
@@ -84,13 +81,14 @@ pub(crate) struct StepBudget {
 }
 
 impl StepBudget {
-    /// 変更ログの上限が小さく設定されていれば、その中に収まる量まで縮める。
-    pub(crate) fn for_table(index_table: &IndexTable<'_>) -> Self {
+    /// `time` は行を読む時間（[`STEP_TIME`] 以下）。変更ログの上限が小さく設定されていれば、その中に収まる量まで
+    /// 縮める。
+    pub(crate) fn for_table(index_table: &IndexTable<'_>, time: Duration) -> Self {
         let mut out = Self {
             rows: STEP_ROWS,
             keys: usize::MAX,
             bytes: STEP_KEY_BYTES,
-            time: STEP_TIME,
+            time: time.min(STEP_TIME),
         };
         if let Some(limits) = index_table.capture_limits() {
             let share = |n: usize| (n / CAPTURE_SHARE).max(1);
@@ -100,6 +98,16 @@ impl StepBudget {
                 .min(share(limits.max_key_bytes.min(limits.max_payload_bytes)));
         }
         out
+    }
+
+    /// 1 回に消すキーの数。消す間は時計を読まないので、時間が短ければ同じ割合で減らす。
+    fn clear_keys(&self) -> usize {
+        let scaled = (CLEAR_CHUNK_LIMIT as u128).saturating_mul(self.time.as_micros())
+            / STEP_TIME.as_micros().max(1);
+        usize::try_from(scaled)
+            .unwrap_or(CLEAR_CHUNK_LIMIT)
+            .clamp(1, CLEAR_CHUNK_LIMIT)
+            .min(self.keys)
     }
 
     fn is_spent(&self, rows: usize, keys: usize, bytes: usize) -> bool {
@@ -132,13 +140,14 @@ pub(crate) fn advance<R>(
 where
     R: ReadableTable<(&'static str, u64), &'static [u8]>,
 {
+    let started = Instant::now();
     let signature = schema_signature(schema, plan, compiled)?;
     let (mut keys, mut bytes) = (0usize, 0usize);
     let mut next = match index_state(index_table, tenant_id, &signature)? {
         IndexState::Complete => return Ok(StepResult::AlreadyComplete),
         IndexState::Partial(next) => next,
         IndexState::Invalid => {
-            let max_keys = budget.keys.min(CLEAR_CHUNK_LIMIT);
+            let max_keys = budget.clear_keys();
             let cleared = clear_tenant_chunk(index_table, tenant_id, max_keys, budget.bytes)?;
             if cleared.more {
                 return Ok(StepResult::Advanced { complete: false });
@@ -148,7 +157,6 @@ where
         }
     };
 
-    let started = Instant::now();
     let mut complete = true;
     for (done, entry) in rows_from(row_table, tenant_id, next)?.enumerate() {
         let (k, v) = entry.map_err(storage_error)?;
@@ -157,10 +165,7 @@ where
             break;
         }
         // 1 行目は必ず読む（消したキーで予算を使い切っていても、位置を進める）。
-        let out_of_time = done > 0
-            && done.is_multiple_of(CLOCK_CHECK_INTERVAL)
-            && started.elapsed() >= budget.time;
-        if done > 0 && (out_of_time || budget.is_spent(done, keys, bytes)) {
+        if done > 0 && (budget.is_spent(done, keys, bytes) || started.elapsed() >= budget.time) {
             next = id;
             complete = false;
             break;
@@ -188,33 +193,55 @@ where
     Ok(StepResult::Advanced { complete })
 }
 
-/// 今の文の中で作り終えるには残りが大きすぎるか（行かキーが `limit` を超えて残っているか）。
-/// `written_ids`（今の文が書いた行）は、作り直しの対象ではないので数えない。
-pub(super) fn remaining_exceeds<R>(
+/// 今の文が書いた行のほかに残っている作り直しの量。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Remaining {
+    /// 消すキーも読む行も無い（新しい表など）。
+    Nothing,
+    /// 文の中で作り終えてよい。
+    Inline,
+    /// 文の外で分けて作る。
+    Split,
+}
+
+/// 作り直しの残りの量を測る。`limit` は文の中で作り終えてよい行数・消すキーの数（[`inline_limit`]）。
+/// - 作りかけの索引は、少しでも残っていれば分けて作る（文の中で作ると、短い上限の下で同じ所を繰り返しうる）
+/// - 書くキーのバイト数は行を読むまで分からないので、作りながら測る（[`exceeds_inline`]）
+/// - `written_ids`（今の文が書いた行）は、作り直しの対象ではないので数えない
+pub(super) fn remaining<R>(
     row_table: &R,
     index_table: &IndexTable<'_>,
     tenant_id: &str,
     state: IndexState,
     written_ids: &HashSet<RowId>,
     limit: usize,
-) -> Result<bool, TenantWriteError>
+) -> Result<Remaining, TenantWriteError>
 where
     R: ReadableTable<(&'static str, u64), &'static [u8]>,
 {
-    let from = match state {
-        IndexState::Complete => return Ok(false),
-        IndexState::Partial(next) => next,
+    let mut out = Remaining::Nothing;
+    let (from, limit) = match state {
+        IndexState::Complete => return Ok(Remaining::Nothing),
+        IndexState::Partial(next) => (next, 0),
         IndexState::Invalid => {
             let start = std::ops::Bound::Included((tenant_id, [].as_slice()));
             let end = std::ops::Bound::Excluded((tenant_id, [0xffu8].as_slice()));
-            let mut stale = index_table
+            let (mut keys, mut bytes) = (0usize, 0usize);
+            for entry in index_table
                 .range::<(&str, &[u8])>((start, end))
-                .map_err(storage_error)?;
-            if let Some(entry) = stale.nth(limit) {
-                entry.map_err(storage_error)?;
-                return Ok(true);
+                .map_err(storage_error)?
+            {
+                let (k, v) = entry.map_err(storage_error)?;
+                keys = keys.saturating_add(1);
+                bytes = bytes
+                    .saturating_add(k.value().1.len())
+                    .saturating_add(v.value().len());
+                if keys > limit || exceeds_inline(index_table, bytes) {
+                    return Ok(Remaining::Split);
+                }
+                out = Remaining::Inline;
             }
-            RowId::from_index_raw(0)
+            (RowId::from_index_raw(0), limit)
         }
     };
     let mut rows = 0usize;
@@ -227,20 +254,26 @@ where
         if !written_ids.contains(&id) {
             rows = rows.saturating_add(1);
             if rows > limit {
-                return Ok(true);
+                return Ok(Remaining::Split);
             }
+            out = Remaining::Inline;
         }
     }
-    Ok(false)
+    Ok(out)
+}
+
+/// 文の中の作り直しで書く（消す）キーのバイト数が、1 commit の目安を超えたか。
+pub(super) fn exceeds_inline(index_table: &IndexTable<'_>, bytes: usize) -> bool {
+    bytes >= StepBudget::for_table(index_table, STEP_TIME).bytes
 }
 
 /// 文の中で作り終えてよい残りの行数・キー数。
 const INLINE_LIMIT: usize = 1024;
 
-/// [`remaining_exceeds`] に渡す上限。変更ログの上限が小さければ、文の書き込みの分を残して縮める。
+/// [`remaining`] に渡す上限。変更ログの上限が小さければ、文の書き込みの分を残して縮める。
 pub(super) fn inline_limit(index_table: &IndexTable<'_>, plan: &UniqueKeyPlan) -> usize {
     let keys_per_row = plan.ordinal_count().saturating_add(1);
-    INLINE_LIMIT.min(StepBudget::for_table(index_table).keys / keys_per_row)
+    INLINE_LIMIT.min(StepBudget::for_table(index_table, STEP_TIME).keys / keys_per_row)
 }
 
 #[cfg(test)]

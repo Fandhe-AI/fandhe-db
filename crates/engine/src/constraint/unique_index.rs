@@ -22,7 +22,7 @@ use redb::{ReadableTable, TableHandle};
 use std::collections::{HashMap, HashSet};
 
 mod split;
-pub(super) use split::{advance, StepBudget, StepResult};
+pub(super) use split::{advance, StepBudget, StepResult, STEP_TIME};
 
 /// 索引エントリの永続フォーマットバージョン。列宣言のシグネチャと合わせて
 /// マーカーに書き込み、いずれかが変わった場合に自動再構築させる。
@@ -441,10 +441,13 @@ where
     let state = split::index_state(index_table, tenant_id, &signature)?;
     if state != split::IndexState::Complete {
         let limit = split::inline_limit(index_table, plan);
-        if split::remaining_exceeds(row_table, index_table, tenant_id, state, written_ids, limit)?
-            && super::rebuild::request(write_txn, tenant_id, table_name)
-        {
-            return Err(super::rebuild::deferred());
+        let remaining =
+            split::remaining(row_table, index_table, tenant_id, state, written_ids, limit)?;
+        if remaining != split::Remaining::Nothing {
+            let large = remaining == split::Remaining::Split;
+            if super::rebuild::request(write_txn, tenant_id, table_name, large) {
+                return Err(super::rebuild::deferred());
+            }
         }
     }
     let from = match state {
@@ -456,6 +459,8 @@ where
         }
     };
 
+    // 書いたキーのバイト数。目安を超えたら、残りの行数が少なくても大きい作り直しとして文の外へ回す。
+    let mut bytes = 0usize;
     // 行を走査しながら逐次書き込み、保持するのは 1 行分に限る（全行分を溜めると行数に比例して増える）。
     for (done, entry) in rows_from(row_table, tenant_id, from)?.enumerate() {
         let (k, v) = entry.map_err(storage_error)?;
@@ -465,7 +470,8 @@ where
         }
         check_progress(index_table, done)?;
         if !written_ids.contains(&id) {
-            index_row(
+            let was_within = !split::exceeds_inline(index_table, bytes);
+            let (_, written) = index_row(
                 row_table,
                 index_table,
                 schema,
@@ -475,9 +481,28 @@ where
                 id,
                 v.value(),
             )?;
+            bytes = bytes.saturating_add(written);
+            if was_within
+                && split::exceeds_inline(index_table, bytes)
+                && super::rebuild::request(write_txn, tenant_id, table_name, true)
+            {
+                return Err(super::rebuild::deferred());
+            }
         }
     }
     put_marker(index_table, tenant_id, &marker_value(&signature))
+}
+
+/// テナントの索引が完成しているか。偽なら、続く [`ensure_tenant_index`] が作り直しを始めうる。
+pub(super) fn is_tenant_index_complete(
+    index_table: &IndexTable<'_>,
+    schema: &TableSchema,
+    plan: &UniqueKeyPlan,
+    compiled: Option<&CompiledIndexExpressions>,
+    tenant_id: &str,
+) -> Result<bool, TenantWriteError> {
+    let signature = schema_signature(schema, plan, compiled)?;
+    Ok(split::index_state(index_table, tenant_id, &signature)? == split::IndexState::Complete)
 }
 
 /// テナントの行を、`from` から rowid の昇順に走査する。
@@ -507,6 +532,13 @@ fn put_marker(
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// 作り直しの 1 行にかかる時間（時間の上限の試験用）。
+    static ROW_DELAY: std::cell::Cell<std::time::Duration> =
+        const { std::cell::Cell::new(std::time::Duration::ZERO) };
+}
+
 /// 行 1 つのキーを索引へ足し、書いた `(件数, バイト数)` を返す。
 ///
 /// 別の行が同じキーを指していれば、その行を読み戻して確かめる。今もそのキーを持つなら重複（内部矛盾）で、
@@ -525,6 +557,8 @@ fn index_row<R>(
 where
     R: ReadableTable<(&'static str, u64), &'static [u8]>,
 {
+    #[cfg(test)]
+    std::thread::sleep(ROW_DELAY.with(std::cell::Cell::get));
     let mut forward_subs: Vec<Vec<u8>> = Vec::new();
     let mut bytes = 0usize;
     for (ordinal, key) in plan
