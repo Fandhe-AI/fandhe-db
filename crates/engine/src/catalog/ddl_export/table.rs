@@ -16,10 +16,10 @@ use super::super::{
 };
 use super::quote::{
     ensure_no_internal_key, literal, push_collation, push_ident, quote_check_names,
-    quote_session_names, quote_view_time_columns, Namer,
+    quote_session_names, Namer,
 };
 use super::{unsupported, Ctx, SchemaDdlError};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 /// 暗黙 SEQUENCE の索引（SEQUENCE の relation キー → 定義と所有者）。
 pub(super) type SequenceMap = BTreeMap<String, (SequenceDef, Option<SequenceOwner>)>;
@@ -552,12 +552,12 @@ pub(super) fn render_create_view<E>(
     ctx: &Ctx<'_>,
     view_key: &str,
     def: &ViewDef,
-    time_columns: &BTreeSet<String>,
 ) -> Result<String, SchemaDdlError<E>> {
     // 名前の無い `CASE` を持つ以前の本文は、復元先で列名が変わらないよう名前を補って出す。
     let repinned = crate::sql::lexer::repinned_stored_view_body(&def.body_sql);
-    let body = quote_view_time_columns(repinned.as_deref().unwrap_or(&def.body_sql), time_columns);
-    let body = ctx.namer.externalize::<E>("view", &body)?;
+    let body = ctx
+        .namer
+        .externalize::<E>("view", repinned.as_deref().unwrap_or(&def.body_sql))?;
     let mut s = String::from("CREATE VIEW ");
     s.push_str(&ctx.namer.qualified_required::<E>(view_key)?);
     if !def.column_aliases.is_empty() {
@@ -581,10 +581,10 @@ pub(super) fn render_create_materialized_view<E>(
     ctx: &Ctx<'_>,
     key: &str,
     def: &MaterializedViewDef,
-    time_columns: &BTreeSet<String>,
 ) -> Result<String, SchemaDdlError<E>> {
-    let body = quote_view_time_columns(&def.body_sql, time_columns);
-    let body = ctx.namer.externalize::<E>("materialized view", &body)?;
+    let body = ctx
+        .namer
+        .externalize::<E>("materialized view", &def.body_sql)?;
     let mut s = String::from("CREATE MATERIALIZED VIEW ");
     s.push_str(&ctx.namer.qualified_required::<E>(key)?);
     if !def.column_aliases.is_empty() {

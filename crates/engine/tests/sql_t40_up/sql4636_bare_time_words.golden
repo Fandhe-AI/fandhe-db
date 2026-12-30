@@ -12,13 +12,13 @@ current_date	SELECT id FROM c WHERE x = {w}	42883|undefined function: operator d
 current_date	SELECT id FROM c WHERE {w} IS NOT NULL	rows [[SignedInteger()], [SignedInteger()]]
 current_date	SELECT id FROM c WHERE {w} IN ({w})	rows [[SignedInteger()], [SignedInteger()]]
 current_date	SELECT id FROM c WHERE {w} BETWEEN {w} AND {w}	rows [[SignedInteger()], [SignedInteger()]]
-current_date	SELECT count(*) FROM c GROUP BY {w}	rows [[Integer()]]
+current_date	SELECT count(*) FROM c GROUP BY {w}	rows [[Integer()], [Integer()]]
 current_date	SELECT x FROM c ORDER BY {w}, x	rows [[Text("p")], [Text("q")]]
 current_date	SELECT DISTINCT ON ({w}) x FROM c ORDER BY {w}	rows [[Text("p")]]
 current_date	SELECT max({w}) FROM c	rows [[Date()]]
-current_date	SELECT count({w}) OVER (ORDER BY {w}) FROM c	0A000|feature not supported: current time functions are not supported in this context
-current_date	SELECT a.id, {w} FROM c a JOIN c b ON a.id = b.id ORDER BY a.id	0A000|feature not supported: current time functions are not supported in this context
-current_date	SELECT a.id FROM c a JOIN c b ON a.id = b.id AND {w} IS NOT NULL ORDER BY a.id	0A000|feature not supported: current time functions are not supported in this context
+current_date	SELECT count({w}) OVER (ORDER BY {w}) FROM c	rows [[Integer()], [Integer()]]
+current_date	SELECT a.id, {w} FROM c a JOIN c b ON a.id = b.id ORDER BY a.id	42702|column reference "current_date" is ambiguous
+current_date	SELECT a.id FROM c a JOIN c b ON a.id = b.id AND {w} IS NOT NULL ORDER BY a.id	42601|unsupported SQL syntax: unsupported JOIN WHERE predicate shape
 current_date	SELECT q.v FROM (SELECT {w} AS v FROM c WHERE id = 1) q	42601|unsupported SQL syntax: view body does not support expression projection items
 current_date	WITH w AS (SELECT {w} AS v FROM c WHERE id = 1) SELECT v FROM w	42601|unsupported SQL syntax: view body does not support expression projection items
 current_date	SELECT id FROM c WHERE id IN (SELECT id FROM c WHERE {w} IS NOT NULL)	rows [[SignedInteger()], [SignedInteger()]]
@@ -33,9 +33,9 @@ current_date	INSERT INTO ev (id, n) VALUES (2, {w}) USING OPERATION_ID 'v2'	2200
 current_date	INSERT INTO ev (id, tm) VALUES (3, {w}) USING OPERATION_ID 'v3'	22000|invalid input: column "tm" type does not match the time function
 current_date	INSERT INTO ev (id) SELECT id + 3 FROM c WHERE {w} IS NOT NULL USING OPERATION_ID 'v4'	Insert(InsertOutcome { rows_affected: , incremental: None })
 current_date	UPDATE ev SET n = {w} WHERE id = 1 USING OPERATION_ID 'u1'	42804|datatype mismatch: column "n" cannot be assigned a value of a different type
-current_date	UPDATE ev SET n = {w} FROM src WHERE ev.id = src.id USING OPERATION_ID 'u2'	42804|datatype mismatch: column "n" cannot be assigned a value of a different type
+current_date	UPDATE ev SET n = {w} FROM src WHERE ev.id = src.id USING OPERATION_ID 'u2'	42703|column does not exist: current_date
 current_date	INSERT INTO ev (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET n = {w} USING OPERATION_ID 'u3'	42804|datatype mismatch: column "n" cannot be assigned a value of a different type
-current_date	MERGE INTO ev USING src ON ev.id = src.id WHEN MATCHED THEN UPDATE SET n = {w} USING OPERATION_ID 'm1'	42804|datatype mismatch: column "n" cannot be assigned a value of a different type
+current_date	MERGE INTO ev USING src ON ev.id = src.id WHEN MATCHED THEN UPDATE SET n = {w} USING OPERATION_ID 'm1'	42703|column does not exist: current_date
 current_date	UPDATE ev SET n = 'z' WHERE id = 1 RETURNING {w} USING OPERATION_ID 'u4'	Returning(ReturningOutcome { command: Update, rows_affected: , result: QueryResult { columns: [Computed { name: "current_date", ty: Some(Date) }], rows: [] } })
 current_date	DELETE FROM ev WHERE n = {w} AND id = 9 USING OPERATION_ID 'd1'	42883|undefined function: operator does not exist: comparison operands must be both scalar, both text, both date/timestamp/timestamptz, both time, or both jsonb
 current_date	CREATE TABLE ct AS SELECT {w} AS v FROM c USING OPERATION_ID 'c1'	CreateTableAs(CreateTableAsOutcome { skipped: false, populated: true, rows: Some() })
@@ -64,19 +64,19 @@ current_date	CREATE INDEX bi ON c (id) WHERE x = {w}	42P17|functions in index pr
 current_date	CREATE INDEX be ON c ({w})	42P17|functions in index expression must be marked IMMUTABLE
 current_date	SELECT x FROM c AS {w}	rows [[Text("p")], [Text("q")]]
 current_date	SELECT x AS {w} FROM c WHERE id = 1	rows [[Text("p")]]
-current_date	SELECT id FROM c WHERE x IN ('a', {w})	0A000|feature not supported: current time functions are not supported in this context
-current_date	SELECT a.id FROM c a JOIN src b ON a.id = b.id WHERE a.x < {w}	0A000|feature not supported: current time functions are not supported in this context
-current_date	SELECT a.id FROM c a JOIN src b ON a.id = b.id AND a.x = {w}	0A000|feature not supported: current time functions are not supported in this context
-current_date	SELECT a.id FROM c a JOIN src b ON a.id = b.id WHERE a.x IN ('a', {w})	0A000|feature not supported: current time functions are not supported in this context
-current_date	UPDATE ev SET n = 'z' FROM src WHERE ev.id = src.id AND ev.n = {w} USING OPERATION_ID 'u5'	0A000|feature not supported: current time functions are not supported in this context
-current_date	DELETE FROM ev USING src WHERE ev.id = src.id AND ev.d < {w} USING OPERATION_ID 'd2'	0A000|feature not supported: current time functions are not supported in this context
-current_date	MERGE INTO ev USING src ON ev.id = src.id WHEN MATCHED AND ev.d < {w} THEN DELETE USING OPERATION_ID 'm2'	0A000|feature not supported: current time functions are not supported in this context
-current_date	SELECT DISTINCT {w} FROM c	0A000|feature not supported: current time functions are not supported in this context
-current_date	SELECT sum(id) OVER (PARTITION BY {w}) FROM c	0A000|feature not supported: current time functions are not supported in this context
-current_date	DELETE FROM ev USING s2 WHERE ev.id = s2.id AND {w} = 'zz' USING OPERATION_ID 'd3'	0A000|feature not supported: current time functions are not supported in this context
-current_date	MERGE INTO ev USING s2 ON ev.id = s2.id WHEN NOT MATCHED THEN INSERT (id, n) VALUES (s2.id, {w}) USING OPERATION_ID 'm3'	42804|datatype mismatch: column "n" cannot be assigned a value of a different type
-current_date	MERGE INTO ev USING s3 ON ev.id = s3.id WHEN NOT MATCHED THEN INSERT (id, d) VALUES (s3.id, {w}) USING OPERATION_ID 'm4'	Merge(MergeOutcome { rows_affected:  })
-current_date	SELECT id FROM ev WHERE id = 8 AND d IS NOT NULL	rows [[SignedInteger()]]
+current_date	SELECT id FROM c WHERE x IN ('a', {w})	42601|unsupported SQL syntax: IN list elements must be string literals, got Some(Ident("current_date"))
+current_date	SELECT a.id FROM c a JOIN src b ON a.id = b.id WHERE a.x < {w}	rows []
+current_date	SELECT a.id FROM c a JOIN src b ON a.id = b.id AND a.x = {w}	rows []
+current_date	SELECT a.id FROM c a JOIN src b ON a.id = b.id WHERE a.x IN ('a', {w})	42601|unsupported SQL syntax: expected string literal, got Some(Ident("current_date"))
+current_date	UPDATE ev SET n = 'z' FROM src WHERE ev.id = src.id AND ev.n = {w} USING OPERATION_ID 'u5'	42703|column does not exist: current_date
+current_date	DELETE FROM ev USING src WHERE ev.id = src.id AND ev.d < {w} USING OPERATION_ID 'd2'	42703|column does not exist: current_date
+current_date	MERGE INTO ev USING src ON ev.id = src.id WHEN MATCHED AND ev.d < {w} THEN DELETE USING OPERATION_ID 'm2'	42703|column does not exist: current_date
+current_date	SELECT DISTINCT {w} FROM c	rows [[Text("a")], [Text("b")]]
+current_date	SELECT sum(id) OVER (PARTITION BY {w}) FROM c	rows [[Numeric(Decimal { unscaled: , scale:  })], [Numeric(Decimal { unscaled: , scale:  })]]
+current_date	DELETE FROM ev USING s2 WHERE ev.id = s2.id AND {w} = 'zz' USING OPERATION_ID 'd3'	DELETE 
+current_date	MERGE INTO ev USING s2 ON ev.id = s2.id WHEN NOT MATCHED THEN INSERT (id, n) VALUES (s2.id, {w}) USING OPERATION_ID 'm3'	Merge(MergeOutcome { rows_affected:  })
+current_date	MERGE INTO ev USING s3 ON ev.id = s3.id WHEN NOT MATCHED THEN INSERT (id, d) VALUES (s3.id, {w}) USING OPERATION_ID 'm4'	42804|datatype mismatch: column "d" cannot be assigned a value of a different type
+current_date	SELECT id FROM ev WHERE id = 8 AND d IS NOT NULL	rows []
 current_date	BEGIN	Begin
 current_date	DECLARE cur CURSOR FOR SELECT {w} FROM c WHERE id = 1	0A000|feature not supported: current time functions are not supported in this context
 current_date	FETCH 1 FROM cur	25P02|current transaction is aborted, commands ignored until end of transaction block
@@ -95,13 +95,13 @@ current_time	SELECT id FROM c WHERE x = {w}	0A000|feature not supported: TIME WI
 current_time	SELECT id FROM c WHERE {w} IS NOT NULL	0A000|feature not supported: TIME WITH TIME ZONE values are not supported
 current_time	SELECT id FROM c WHERE {w} IN ({w})	0A000|feature not supported: TIME WITH TIME ZONE values are not supported
 current_time	SELECT id FROM c WHERE {w} BETWEEN {w} AND {w}	0A000|feature not supported: TIME WITH TIME ZONE values are not supported
-current_time	SELECT count(*) FROM c GROUP BY {w}	0A000|feature not supported: TIME WITH TIME ZONE values are not supported
+current_time	SELECT count(*) FROM c GROUP BY {w}	rows [[Integer()], [Integer()]]
 current_time	SELECT x FROM c ORDER BY {w}, x	0A000|feature not supported: TIME WITH TIME ZONE values are not supported
 current_time	SELECT DISTINCT ON ({w}) x FROM c ORDER BY {w}	0A000|feature not supported: TIME WITH TIME ZONE values are not supported
 current_time	SELECT max({w}) FROM c	0A000|feature not supported: TIME WITH TIME ZONE values are not supported
-current_time	SELECT count({w}) OVER (ORDER BY {w}) FROM c	0A000|feature not supported: current time functions are not supported in this context
-current_time	SELECT a.id, {w} FROM c a JOIN c b ON a.id = b.id ORDER BY a.id	0A000|feature not supported: current time functions are not supported in this context
-current_time	SELECT a.id FROM c a JOIN c b ON a.id = b.id AND {w} IS NOT NULL ORDER BY a.id	0A000|feature not supported: current time functions are not supported in this context
+current_time	SELECT count({w}) OVER (ORDER BY {w}) FROM c	0A000|feature not supported: TIME WITH TIME ZONE values are not supported
+current_time	SELECT a.id, {w} FROM c a JOIN c b ON a.id = b.id ORDER BY a.id	42702|column reference "current_time" is ambiguous
+current_time	SELECT a.id FROM c a JOIN c b ON a.id = b.id AND {w} IS NOT NULL ORDER BY a.id	42601|unsupported SQL syntax: unsupported JOIN WHERE predicate shape
 current_time	SELECT q.v FROM (SELECT {w} AS v FROM c WHERE id = 1) q	42601|unsupported SQL syntax: view body does not support expression projection items
 current_time	WITH w AS (SELECT {w} AS v FROM c WHERE id = 1) SELECT v FROM w	42601|unsupported SQL syntax: view body does not support expression projection items
 current_time	SELECT id FROM c WHERE id IN (SELECT id FROM c WHERE {w} IS NOT NULL)	0A000|feature not supported: TIME WITH TIME ZONE values are not supported
@@ -116,9 +116,9 @@ current_time	INSERT INTO ev (id, n) VALUES (2, {w}) USING OPERATION_ID 'v2'	4260
 current_time	INSERT INTO ev (id, tm) VALUES (3, {w}) USING OPERATION_ID 'v3'	42601|unsupported SQL syntax: volatile or session-dependent value is not allowed in a constant expression
 current_time	INSERT INTO ev (id) SELECT id + 3 FROM c WHERE {w} IS NOT NULL USING OPERATION_ID 'v4'	0A000|feature not supported: TIME WITH TIME ZONE values are not supported
 current_time	UPDATE ev SET n = {w} WHERE id = 1 USING OPERATION_ID 'u1'	0A000|feature not supported: TIME WITH TIME ZONE values are not supported
-current_time	UPDATE ev SET n = {w} FROM src WHERE ev.id = src.id USING OPERATION_ID 'u2'	0A000|feature not supported: TIME WITH TIME ZONE values are not supported
+current_time	UPDATE ev SET n = {w} FROM src WHERE ev.id = src.id USING OPERATION_ID 'u2'	42703|column does not exist: current_time
 current_time	INSERT INTO ev (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET n = {w} USING OPERATION_ID 'u3'	0A000|feature not supported: TIME WITH TIME ZONE values are not supported
-current_time	MERGE INTO ev USING src ON ev.id = src.id WHEN MATCHED THEN UPDATE SET n = {w} USING OPERATION_ID 'm1'	0A000|feature not supported: TIME WITH TIME ZONE values are not supported
+current_time	MERGE INTO ev USING src ON ev.id = src.id WHEN MATCHED THEN UPDATE SET n = {w} USING OPERATION_ID 'm1'	42703|column does not exist: current_time
 current_time	UPDATE ev SET n = 'z' WHERE id = 1 RETURNING {w} USING OPERATION_ID 'u4'	0A000|feature not supported: TIME WITH TIME ZONE values are not supported
 current_time	DELETE FROM ev WHERE n = {w} AND id = 9 USING OPERATION_ID 'd1'	0A000|feature not supported: TIME WITH TIME ZONE values are not supported
 current_time	CREATE TABLE ct AS SELECT {w} AS v FROM c USING OPERATION_ID 'c1'	0A000|feature not supported: TIME WITH TIME ZONE values are not supported
@@ -147,18 +147,18 @@ current_time	CREATE INDEX bi ON c (id) WHERE x = {w}	42P17|functions in index pr
 current_time	CREATE INDEX be ON c ({w})	42P17|functions in index expression must be marked IMMUTABLE
 current_time	SELECT x FROM c AS {w}	rows [[Text("p")], [Text("q")]]
 current_time	SELECT x AS {w} FROM c WHERE id = 1	rows [[Text("p")]]
-current_time	SELECT id FROM c WHERE x IN ('a', {w})	0A000|feature not supported: current time functions are not supported in this context
-current_time	SELECT a.id FROM c a JOIN src b ON a.id = b.id WHERE a.x < {w}	0A000|feature not supported: current time functions are not supported in this context
-current_time	SELECT a.id FROM c a JOIN src b ON a.id = b.id AND a.x = {w}	0A000|feature not supported: current time functions are not supported in this context
-current_time	SELECT a.id FROM c a JOIN src b ON a.id = b.id WHERE a.x IN ('a', {w})	0A000|feature not supported: current time functions are not supported in this context
-current_time	UPDATE ev SET n = 'z' FROM src WHERE ev.id = src.id AND ev.n = {w} USING OPERATION_ID 'u5'	0A000|feature not supported: current time functions are not supported in this context
-current_time	DELETE FROM ev USING src WHERE ev.id = src.id AND ev.d < {w} USING OPERATION_ID 'd2'	0A000|feature not supported: current time functions are not supported in this context
-current_time	MERGE INTO ev USING src ON ev.id = src.id WHEN MATCHED AND ev.d < {w} THEN DELETE USING OPERATION_ID 'm2'	0A000|feature not supported: current time functions are not supported in this context
-current_time	SELECT DISTINCT {w} FROM c	0A000|feature not supported: current time functions are not supported in this context
-current_time	SELECT sum(id) OVER (PARTITION BY {w}) FROM c	0A000|feature not supported: current time functions are not supported in this context
-current_time	DELETE FROM ev USING s2 WHERE ev.id = s2.id AND {w} = 'zz' USING OPERATION_ID 'd3'	0A000|feature not supported: current time functions are not supported in this context
-current_time	MERGE INTO ev USING s2 ON ev.id = s2.id WHEN NOT MATCHED THEN INSERT (id, n) VALUES (s2.id, {w}) USING OPERATION_ID 'm3'	0A000|feature not supported: TIME WITH TIME ZONE values are not supported
-current_time	MERGE INTO ev USING s3 ON ev.id = s3.id WHEN NOT MATCHED THEN INSERT (id, d) VALUES (s3.id, {w}) USING OPERATION_ID 'm4'	0A000|feature not supported: TIME WITH TIME ZONE values are not supported
+current_time	SELECT id FROM c WHERE x IN ('a', {w})	42601|unsupported SQL syntax: IN list elements must be string literals, got Some(Ident("current_time"))
+current_time	SELECT a.id FROM c a JOIN src b ON a.id = b.id WHERE a.x < {w}	rows []
+current_time	SELECT a.id FROM c a JOIN src b ON a.id = b.id AND a.x = {w}	rows []
+current_time	SELECT a.id FROM c a JOIN src b ON a.id = b.id WHERE a.x IN ('a', {w})	42601|unsupported SQL syntax: expected string literal, got Some(Ident("current_time"))
+current_time	UPDATE ev SET n = 'z' FROM src WHERE ev.id = src.id AND ev.n = {w} USING OPERATION_ID 'u5'	42703|column does not exist: current_time
+current_time	DELETE FROM ev USING src WHERE ev.id = src.id AND ev.d < {w} USING OPERATION_ID 'd2'	42703|column does not exist: current_time
+current_time	MERGE INTO ev USING src ON ev.id = src.id WHEN MATCHED AND ev.d < {w} THEN DELETE USING OPERATION_ID 'm2'	42703|column does not exist: current_time
+current_time	SELECT DISTINCT {w} FROM c	rows [[Text("a")], [Text("b")]]
+current_time	SELECT sum(id) OVER (PARTITION BY {w}) FROM c	rows [[Numeric(Decimal { unscaled: , scale:  })], [Numeric(Decimal { unscaled: , scale:  })]]
+current_time	DELETE FROM ev USING s2 WHERE ev.id = s2.id AND {w} = 'zz' USING OPERATION_ID 'd3'	DELETE 
+current_time	MERGE INTO ev USING s2 ON ev.id = s2.id WHEN NOT MATCHED THEN INSERT (id, n) VALUES (s2.id, {w}) USING OPERATION_ID 'm3'	Merge(MergeOutcome { rows_affected:  })
+current_time	MERGE INTO ev USING s3 ON ev.id = s3.id WHEN NOT MATCHED THEN INSERT (id, d) VALUES (s3.id, {w}) USING OPERATION_ID 'm4'	42804|datatype mismatch: column "d" cannot be assigned a value of a different type
 current_time	SELECT id FROM ev WHERE id = 8 AND d IS NOT NULL	rows []
 current_time	BEGIN	Begin
 current_time	DECLARE cur CURSOR FOR SELECT {w} FROM c WHERE id = 1	0A000|feature not supported: TIME WITH TIME ZONE values are not supported
@@ -178,13 +178,13 @@ current_timestamp	SELECT id FROM c WHERE x = {w}	42883|undefined function: opera
 current_timestamp	SELECT id FROM c WHERE {w} IS NOT NULL	rows [[SignedInteger()], [SignedInteger()]]
 current_timestamp	SELECT id FROM c WHERE {w} IN ({w})	rows [[SignedInteger()], [SignedInteger()]]
 current_timestamp	SELECT id FROM c WHERE {w} BETWEEN {w} AND {w}	rows [[SignedInteger()], [SignedInteger()]]
-current_timestamp	SELECT count(*) FROM c GROUP BY {w}	rows [[Integer()]]
+current_timestamp	SELECT count(*) FROM c GROUP BY {w}	rows [[Integer()], [Integer()]]
 current_timestamp	SELECT x FROM c ORDER BY {w}, x	rows [[Text("p")], [Text("q")]]
 current_timestamp	SELECT DISTINCT ON ({w}) x FROM c ORDER BY {w}	rows [[Text("p")]]
 current_timestamp	SELECT max({w}) FROM c	rows [[Timestamp()]]
-current_timestamp	SELECT count({w}) OVER (ORDER BY {w}) FROM c	0A000|feature not supported: current time functions are not supported in this context
-current_timestamp	SELECT a.id, {w} FROM c a JOIN c b ON a.id = b.id ORDER BY a.id	0A000|feature not supported: current time functions are not supported in this context
-current_timestamp	SELECT a.id FROM c a JOIN c b ON a.id = b.id AND {w} IS NOT NULL ORDER BY a.id	0A000|feature not supported: current time functions are not supported in this context
+current_timestamp	SELECT count({w}) OVER (ORDER BY {w}) FROM c	rows [[Integer()], [Integer()]]
+current_timestamp	SELECT a.id, {w} FROM c a JOIN c b ON a.id = b.id ORDER BY a.id	42702|column reference "current_timestamp" is ambiguous
+current_timestamp	SELECT a.id FROM c a JOIN c b ON a.id = b.id AND {w} IS NOT NULL ORDER BY a.id	42601|unsupported SQL syntax: unsupported JOIN WHERE predicate shape
 current_timestamp	SELECT q.v FROM (SELECT {w} AS v FROM c WHERE id = 1) q	42601|unsupported SQL syntax: view body does not support expression projection items
 current_timestamp	WITH w AS (SELECT {w} AS v FROM c WHERE id = 1) SELECT v FROM w	42601|unsupported SQL syntax: view body does not support expression projection items
 current_timestamp	SELECT id FROM c WHERE id IN (SELECT id FROM c WHERE {w} IS NOT NULL)	rows [[SignedInteger()], [SignedInteger()]]
@@ -199,9 +199,9 @@ current_timestamp	INSERT INTO ev (id, n) VALUES (2, {w}) USING OPERATION_ID 'v2'
 current_timestamp	INSERT INTO ev (id, tm) VALUES (3, {w}) USING OPERATION_ID 'v3'	22000|invalid input: column "tm" type does not match the time function
 current_timestamp	INSERT INTO ev (id) SELECT id + 3 FROM c WHERE {w} IS NOT NULL USING OPERATION_ID 'v4'	Insert(InsertOutcome { rows_affected: , incremental: None })
 current_timestamp	UPDATE ev SET n = {w} WHERE id = 1 USING OPERATION_ID 'u1'	42804|datatype mismatch: column "n" cannot be assigned a value of a different type
-current_timestamp	UPDATE ev SET n = {w} FROM src WHERE ev.id = src.id USING OPERATION_ID 'u2'	42804|datatype mismatch: column "n" cannot be assigned a value of a different type
+current_timestamp	UPDATE ev SET n = {w} FROM src WHERE ev.id = src.id USING OPERATION_ID 'u2'	42703|column does not exist: current_timestamp
 current_timestamp	INSERT INTO ev (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET n = {w} USING OPERATION_ID 'u3'	42804|datatype mismatch: column "n" cannot be assigned a value of a different type
-current_timestamp	MERGE INTO ev USING src ON ev.id = src.id WHEN MATCHED THEN UPDATE SET n = {w} USING OPERATION_ID 'm1'	42804|datatype mismatch: column "n" cannot be assigned a value of a different type
+current_timestamp	MERGE INTO ev USING src ON ev.id = src.id WHEN MATCHED THEN UPDATE SET n = {w} USING OPERATION_ID 'm1'	42703|column does not exist: current_timestamp
 current_timestamp	UPDATE ev SET n = 'z' WHERE id = 1 RETURNING {w} USING OPERATION_ID 'u4'	Returning(ReturningOutcome { command: Update, rows_affected: , result: QueryResult { columns: [Computed { name: "current_timestamp", ty: Some(Timestamp) }], rows: [] } })
 current_timestamp	DELETE FROM ev WHERE n = {w} AND id = 9 USING OPERATION_ID 'd1'	42883|undefined function: operator does not exist: comparison operands must be both scalar, both text, both date/timestamp/timestamptz, both time, or both jsonb
 current_timestamp	CREATE TABLE ct AS SELECT {w} AS v FROM c USING OPERATION_ID 'c1'	CreateTableAs(CreateTableAsOutcome { skipped: false, populated: true, rows: Some() })
@@ -230,17 +230,17 @@ current_timestamp	CREATE INDEX bi ON c (id) WHERE x = {w}	42P17|functions in ind
 current_timestamp	CREATE INDEX be ON c ({w})	42P17|functions in index expression must be marked IMMUTABLE
 current_timestamp	SELECT x FROM c AS {w}	rows [[Text("p")], [Text("q")]]
 current_timestamp	SELECT x AS {w} FROM c WHERE id = 1	rows [[Text("p")]]
-current_timestamp	SELECT id FROM c WHERE x IN ('a', {w})	0A000|feature not supported: current time functions are not supported in this context
-current_timestamp	SELECT a.id FROM c a JOIN src b ON a.id = b.id WHERE a.x < {w}	0A000|feature not supported: current time functions are not supported in this context
-current_timestamp	SELECT a.id FROM c a JOIN src b ON a.id = b.id AND a.x = {w}	0A000|feature not supported: current time functions are not supported in this context
-current_timestamp	SELECT a.id FROM c a JOIN src b ON a.id = b.id WHERE a.x IN ('a', {w})	0A000|feature not supported: current time functions are not supported in this context
-current_timestamp	UPDATE ev SET n = 'z' FROM src WHERE ev.id = src.id AND ev.n = {w} USING OPERATION_ID 'u5'	0A000|feature not supported: current time functions are not supported in this context
-current_timestamp	DELETE FROM ev USING src WHERE ev.id = src.id AND ev.d < {w} USING OPERATION_ID 'd2'	0A000|feature not supported: current time functions are not supported in this context
-current_timestamp	MERGE INTO ev USING src ON ev.id = src.id WHEN MATCHED AND ev.d < {w} THEN DELETE USING OPERATION_ID 'm2'	0A000|feature not supported: current time functions are not supported in this context
-current_timestamp	SELECT DISTINCT {w} FROM c	0A000|feature not supported: current time functions are not supported in this context
-current_timestamp	SELECT sum(id) OVER (PARTITION BY {w}) FROM c	0A000|feature not supported: current time functions are not supported in this context
-current_timestamp	DELETE FROM ev USING s2 WHERE ev.id = s2.id AND {w} = 'zz' USING OPERATION_ID 'd3'	0A000|feature not supported: current time functions are not supported in this context
-current_timestamp	MERGE INTO ev USING s2 ON ev.id = s2.id WHEN NOT MATCHED THEN INSERT (id, n) VALUES (s2.id, {w}) USING OPERATION_ID 'm3'	42804|datatype mismatch: column "n" cannot be assigned a value of a different type
+current_timestamp	SELECT id FROM c WHERE x IN ('a', {w})	42601|unsupported SQL syntax: IN list elements must be string literals, got Some(Ident("current_timestamp"))
+current_timestamp	SELECT a.id FROM c a JOIN src b ON a.id = b.id WHERE a.x < {w}	rows []
+current_timestamp	SELECT a.id FROM c a JOIN src b ON a.id = b.id AND a.x = {w}	rows []
+current_timestamp	SELECT a.id FROM c a JOIN src b ON a.id = b.id WHERE a.x IN ('a', {w})	42601|unsupported SQL syntax: expected string literal, got Some(Ident("current_timestamp"))
+current_timestamp	UPDATE ev SET n = 'z' FROM src WHERE ev.id = src.id AND ev.n = {w} USING OPERATION_ID 'u5'	42703|column does not exist: current_timestamp
+current_timestamp	DELETE FROM ev USING src WHERE ev.id = src.id AND ev.d < {w} USING OPERATION_ID 'd2'	42703|column does not exist: current_timestamp
+current_timestamp	MERGE INTO ev USING src ON ev.id = src.id WHEN MATCHED AND ev.d < {w} THEN DELETE USING OPERATION_ID 'm2'	42703|column does not exist: current_timestamp
+current_timestamp	SELECT DISTINCT {w} FROM c	rows [[Text("a")], [Text("b")]]
+current_timestamp	SELECT sum(id) OVER (PARTITION BY {w}) FROM c	rows [[Numeric(Decimal { unscaled: , scale:  })], [Numeric(Decimal { unscaled: , scale:  })]]
+current_timestamp	DELETE FROM ev USING s2 WHERE ev.id = s2.id AND {w} = 'zz' USING OPERATION_ID 'd3'	DELETE 
+current_timestamp	MERGE INTO ev USING s2 ON ev.id = s2.id WHEN NOT MATCHED THEN INSERT (id, n) VALUES (s2.id, {w}) USING OPERATION_ID 'm3'	Merge(MergeOutcome { rows_affected:  })
 current_timestamp	MERGE INTO ev USING s3 ON ev.id = s3.id WHEN NOT MATCHED THEN INSERT (id, d) VALUES (s3.id, {w}) USING OPERATION_ID 'm4'	42804|datatype mismatch: column "d" cannot be assigned a value of a different type
 current_timestamp	SELECT id FROM ev WHERE id = 8 AND d IS NOT NULL	rows []
 current_timestamp	BEGIN	Begin
@@ -261,13 +261,13 @@ localtime	SELECT id FROM c WHERE x = {w}	42883|undefined function: operator does
 localtime	SELECT id FROM c WHERE {w} IS NOT NULL	rows [[SignedInteger()], [SignedInteger()]]
 localtime	SELECT id FROM c WHERE {w} IN ({w})	rows [[SignedInteger()], [SignedInteger()]]
 localtime	SELECT id FROM c WHERE {w} BETWEEN {w} AND {w}	rows [[SignedInteger()], [SignedInteger()]]
-localtime	SELECT count(*) FROM c GROUP BY {w}	rows [[Integer()]]
+localtime	SELECT count(*) FROM c GROUP BY {w}	rows [[Integer()], [Integer()]]
 localtime	SELECT x FROM c ORDER BY {w}, x	rows [[Text("p")], [Text("q")]]
 localtime	SELECT DISTINCT ON ({w}) x FROM c ORDER BY {w}	rows [[Text("p")]]
 localtime	SELECT max({w}) FROM c	rows [[Time()]]
-localtime	SELECT count({w}) OVER (ORDER BY {w}) FROM c	0A000|feature not supported: current time functions are not supported in this context
-localtime	SELECT a.id, {w} FROM c a JOIN c b ON a.id = b.id ORDER BY a.id	0A000|feature not supported: current time functions are not supported in this context
-localtime	SELECT a.id FROM c a JOIN c b ON a.id = b.id AND {w} IS NOT NULL ORDER BY a.id	0A000|feature not supported: current time functions are not supported in this context
+localtime	SELECT count({w}) OVER (ORDER BY {w}) FROM c	rows [[Integer()], [Integer()]]
+localtime	SELECT a.id, {w} FROM c a JOIN c b ON a.id = b.id ORDER BY a.id	42702|column reference "localtime" is ambiguous
+localtime	SELECT a.id FROM c a JOIN c b ON a.id = b.id AND {w} IS NOT NULL ORDER BY a.id	42601|unsupported SQL syntax: unsupported JOIN WHERE predicate shape
 localtime	SELECT q.v FROM (SELECT {w} AS v FROM c WHERE id = 1) q	42601|unsupported SQL syntax: view body does not support expression projection items
 localtime	WITH w AS (SELECT {w} AS v FROM c WHERE id = 1) SELECT v FROM w	42601|unsupported SQL syntax: view body does not support expression projection items
 localtime	SELECT id FROM c WHERE id IN (SELECT id FROM c WHERE {w} IS NOT NULL)	rows [[SignedInteger()], [SignedInteger()]]
@@ -282,9 +282,9 @@ localtime	INSERT INTO ev (id, n) VALUES (2, {w}) USING OPERATION_ID 'v2'	22000|i
 localtime	INSERT INTO ev (id, tm) VALUES (3, {w}) USING OPERATION_ID 'v3'	Insert(InsertOutcome { rows_affected: , incremental: None })
 localtime	INSERT INTO ev (id) SELECT id + 3 FROM c WHERE {w} IS NOT NULL USING OPERATION_ID 'v4'	Insert(InsertOutcome { rows_affected: , incremental: None })
 localtime	UPDATE ev SET n = {w} WHERE id = 1 USING OPERATION_ID 'u1'	42804|datatype mismatch: column "n" cannot be assigned a value of a different type
-localtime	UPDATE ev SET n = {w} FROM src WHERE ev.id = src.id USING OPERATION_ID 'u2'	42804|datatype mismatch: column "n" cannot be assigned a value of a different type
+localtime	UPDATE ev SET n = {w} FROM src WHERE ev.id = src.id USING OPERATION_ID 'u2'	42703|column does not exist: localtime
 localtime	INSERT INTO ev (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET n = {w} USING OPERATION_ID 'u3'	42804|datatype mismatch: column "n" cannot be assigned a value of a different type
-localtime	MERGE INTO ev USING src ON ev.id = src.id WHEN MATCHED THEN UPDATE SET n = {w} USING OPERATION_ID 'm1'	42804|datatype mismatch: column "n" cannot be assigned a value of a different type
+localtime	MERGE INTO ev USING src ON ev.id = src.id WHEN MATCHED THEN UPDATE SET n = {w} USING OPERATION_ID 'm1'	42703|column does not exist: localtime
 localtime	UPDATE ev SET n = 'z' WHERE id = 1 RETURNING {w} USING OPERATION_ID 'u4'	Returning(ReturningOutcome { command: Update, rows_affected: , result: QueryResult { columns: [Computed { name: "localtime", ty: Some(Time) }], rows: [] } })
 localtime	DELETE FROM ev WHERE n = {w} AND id = 9 USING OPERATION_ID 'd1'	42883|undefined function: operator does not exist: comparison operands must be both scalar, both text, both date/timestamp/timestamptz, both time, or both jsonb
 localtime	CREATE TABLE ct AS SELECT {w} AS v FROM c USING OPERATION_ID 'c1'	CreateTableAs(CreateTableAsOutcome { skipped: false, populated: true, rows: Some() })
@@ -313,17 +313,17 @@ localtime	CREATE INDEX bi ON c (id) WHERE x = {w}	42P17|functions in index predi
 localtime	CREATE INDEX be ON c ({w})	42P17|functions in index expression must be marked IMMUTABLE
 localtime	SELECT x FROM c AS {w}	rows [[Text("p")], [Text("q")]]
 localtime	SELECT x AS {w} FROM c WHERE id = 1	rows [[Text("p")]]
-localtime	SELECT id FROM c WHERE x IN ('a', {w})	0A000|feature not supported: current time functions are not supported in this context
-localtime	SELECT a.id FROM c a JOIN src b ON a.id = b.id WHERE a.x < {w}	0A000|feature not supported: current time functions are not supported in this context
-localtime	SELECT a.id FROM c a JOIN src b ON a.id = b.id AND a.x = {w}	0A000|feature not supported: current time functions are not supported in this context
-localtime	SELECT a.id FROM c a JOIN src b ON a.id = b.id WHERE a.x IN ('a', {w})	0A000|feature not supported: current time functions are not supported in this context
-localtime	UPDATE ev SET n = 'z' FROM src WHERE ev.id = src.id AND ev.n = {w} USING OPERATION_ID 'u5'	0A000|feature not supported: current time functions are not supported in this context
-localtime	DELETE FROM ev USING src WHERE ev.id = src.id AND ev.d < {w} USING OPERATION_ID 'd2'	0A000|feature not supported: current time functions are not supported in this context
-localtime	MERGE INTO ev USING src ON ev.id = src.id WHEN MATCHED AND ev.d < {w} THEN DELETE USING OPERATION_ID 'm2'	0A000|feature not supported: current time functions are not supported in this context
-localtime	SELECT DISTINCT {w} FROM c	0A000|feature not supported: current time functions are not supported in this context
-localtime	SELECT sum(id) OVER (PARTITION BY {w}) FROM c	0A000|feature not supported: current time functions are not supported in this context
-localtime	DELETE FROM ev USING s2 WHERE ev.id = s2.id AND {w} = 'zz' USING OPERATION_ID 'd3'	0A000|feature not supported: current time functions are not supported in this context
-localtime	MERGE INTO ev USING s2 ON ev.id = s2.id WHEN NOT MATCHED THEN INSERT (id, n) VALUES (s2.id, {w}) USING OPERATION_ID 'm3'	42804|datatype mismatch: column "n" cannot be assigned a value of a different type
+localtime	SELECT id FROM c WHERE x IN ('a', {w})	42601|unsupported SQL syntax: IN list elements must be string literals, got Some(Ident("localtime"))
+localtime	SELECT a.id FROM c a JOIN src b ON a.id = b.id WHERE a.x < {w}	rows []
+localtime	SELECT a.id FROM c a JOIN src b ON a.id = b.id AND a.x = {w}	rows []
+localtime	SELECT a.id FROM c a JOIN src b ON a.id = b.id WHERE a.x IN ('a', {w})	42601|unsupported SQL syntax: expected string literal, got Some(Ident("localtime"))
+localtime	UPDATE ev SET n = 'z' FROM src WHERE ev.id = src.id AND ev.n = {w} USING OPERATION_ID 'u5'	42703|column does not exist: localtime
+localtime	DELETE FROM ev USING src WHERE ev.id = src.id AND ev.d < {w} USING OPERATION_ID 'd2'	42703|column does not exist: localtime
+localtime	MERGE INTO ev USING src ON ev.id = src.id WHEN MATCHED AND ev.d < {w} THEN DELETE USING OPERATION_ID 'm2'	42703|column does not exist: localtime
+localtime	SELECT DISTINCT {w} FROM c	rows [[Text("a")], [Text("b")]]
+localtime	SELECT sum(id) OVER (PARTITION BY {w}) FROM c	rows [[Numeric(Decimal { unscaled: , scale:  })], [Numeric(Decimal { unscaled: , scale:  })]]
+localtime	DELETE FROM ev USING s2 WHERE ev.id = s2.id AND {w} = 'zz' USING OPERATION_ID 'd3'	DELETE 
+localtime	MERGE INTO ev USING s2 ON ev.id = s2.id WHEN NOT MATCHED THEN INSERT (id, n) VALUES (s2.id, {w}) USING OPERATION_ID 'm3'	Merge(MergeOutcome { rows_affected:  })
 localtime	MERGE INTO ev USING s3 ON ev.id = s3.id WHEN NOT MATCHED THEN INSERT (id, d) VALUES (s3.id, {w}) USING OPERATION_ID 'm4'	42804|datatype mismatch: column "d" cannot be assigned a value of a different type
 localtime	SELECT id FROM ev WHERE id = 8 AND d IS NOT NULL	rows []
 localtime	BEGIN	Begin
@@ -344,13 +344,13 @@ localtimestamp	SELECT id FROM c WHERE x = {w}	42883|undefined function: operator
 localtimestamp	SELECT id FROM c WHERE {w} IS NOT NULL	rows [[SignedInteger()], [SignedInteger()]]
 localtimestamp	SELECT id FROM c WHERE {w} IN ({w})	rows [[SignedInteger()], [SignedInteger()]]
 localtimestamp	SELECT id FROM c WHERE {w} BETWEEN {w} AND {w}	rows [[SignedInteger()], [SignedInteger()]]
-localtimestamp	SELECT count(*) FROM c GROUP BY {w}	rows [[Integer()]]
+localtimestamp	SELECT count(*) FROM c GROUP BY {w}	rows [[Integer()], [Integer()]]
 localtimestamp	SELECT x FROM c ORDER BY {w}, x	rows [[Text("p")], [Text("q")]]
 localtimestamp	SELECT DISTINCT ON ({w}) x FROM c ORDER BY {w}	rows [[Text("p")]]
 localtimestamp	SELECT max({w}) FROM c	rows [[Timestamp()]]
-localtimestamp	SELECT count({w}) OVER (ORDER BY {w}) FROM c	0A000|feature not supported: current time functions are not supported in this context
-localtimestamp	SELECT a.id, {w} FROM c a JOIN c b ON a.id = b.id ORDER BY a.id	0A000|feature not supported: current time functions are not supported in this context
-localtimestamp	SELECT a.id FROM c a JOIN c b ON a.id = b.id AND {w} IS NOT NULL ORDER BY a.id	0A000|feature not supported: current time functions are not supported in this context
+localtimestamp	SELECT count({w}) OVER (ORDER BY {w}) FROM c	rows [[Integer()], [Integer()]]
+localtimestamp	SELECT a.id, {w} FROM c a JOIN c b ON a.id = b.id ORDER BY a.id	42702|column reference "localtimestamp" is ambiguous
+localtimestamp	SELECT a.id FROM c a JOIN c b ON a.id = b.id AND {w} IS NOT NULL ORDER BY a.id	42601|unsupported SQL syntax: unsupported JOIN WHERE predicate shape
 localtimestamp	SELECT q.v FROM (SELECT {w} AS v FROM c WHERE id = 1) q	42601|unsupported SQL syntax: view body does not support expression projection items
 localtimestamp	WITH w AS (SELECT {w} AS v FROM c WHERE id = 1) SELECT v FROM w	42601|unsupported SQL syntax: view body does not support expression projection items
 localtimestamp	SELECT id FROM c WHERE id IN (SELECT id FROM c WHERE {w} IS NOT NULL)	rows [[SignedInteger()], [SignedInteger()]]
@@ -365,9 +365,9 @@ localtimestamp	INSERT INTO ev (id, n) VALUES (2, {w}) USING OPERATION_ID 'v2'	22
 localtimestamp	INSERT INTO ev (id, tm) VALUES (3, {w}) USING OPERATION_ID 'v3'	22000|invalid input: column "tm" type does not match the time function
 localtimestamp	INSERT INTO ev (id) SELECT id + 3 FROM c WHERE {w} IS NOT NULL USING OPERATION_ID 'v4'	Insert(InsertOutcome { rows_affected: , incremental: None })
 localtimestamp	UPDATE ev SET n = {w} WHERE id = 1 USING OPERATION_ID 'u1'	42804|datatype mismatch: column "n" cannot be assigned a value of a different type
-localtimestamp	UPDATE ev SET n = {w} FROM src WHERE ev.id = src.id USING OPERATION_ID 'u2'	42804|datatype mismatch: column "n" cannot be assigned a value of a different type
+localtimestamp	UPDATE ev SET n = {w} FROM src WHERE ev.id = src.id USING OPERATION_ID 'u2'	42703|column does not exist: localtimestamp
 localtimestamp	INSERT INTO ev (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET n = {w} USING OPERATION_ID 'u3'	42804|datatype mismatch: column "n" cannot be assigned a value of a different type
-localtimestamp	MERGE INTO ev USING src ON ev.id = src.id WHEN MATCHED THEN UPDATE SET n = {w} USING OPERATION_ID 'm1'	42804|datatype mismatch: column "n" cannot be assigned a value of a different type
+localtimestamp	MERGE INTO ev USING src ON ev.id = src.id WHEN MATCHED THEN UPDATE SET n = {w} USING OPERATION_ID 'm1'	42703|column does not exist: localtimestamp
 localtimestamp	UPDATE ev SET n = 'z' WHERE id = 1 RETURNING {w} USING OPERATION_ID 'u4'	Returning(ReturningOutcome { command: Update, rows_affected: , result: QueryResult { columns: [Computed { name: "localtimestamp", ty: Some(Timestamp) }], rows: [] } })
 localtimestamp	DELETE FROM ev WHERE n = {w} AND id = 9 USING OPERATION_ID 'd1'	42883|undefined function: operator does not exist: comparison operands must be both scalar, both text, both date/timestamp/timestamptz, both time, or both jsonb
 localtimestamp	CREATE TABLE ct AS SELECT {w} AS v FROM c USING OPERATION_ID 'c1'	CreateTableAs(CreateTableAsOutcome { skipped: false, populated: true, rows: Some() })
@@ -396,17 +396,17 @@ localtimestamp	CREATE INDEX bi ON c (id) WHERE x = {w}	42P17|functions in index 
 localtimestamp	CREATE INDEX be ON c ({w})	42P17|functions in index expression must be marked IMMUTABLE
 localtimestamp	SELECT x FROM c AS {w}	rows [[Text("p")], [Text("q")]]
 localtimestamp	SELECT x AS {w} FROM c WHERE id = 1	rows [[Text("p")]]
-localtimestamp	SELECT id FROM c WHERE x IN ('a', {w})	0A000|feature not supported: current time functions are not supported in this context
-localtimestamp	SELECT a.id FROM c a JOIN src b ON a.id = b.id WHERE a.x < {w}	0A000|feature not supported: current time functions are not supported in this context
-localtimestamp	SELECT a.id FROM c a JOIN src b ON a.id = b.id AND a.x = {w}	0A000|feature not supported: current time functions are not supported in this context
-localtimestamp	SELECT a.id FROM c a JOIN src b ON a.id = b.id WHERE a.x IN ('a', {w})	0A000|feature not supported: current time functions are not supported in this context
-localtimestamp	UPDATE ev SET n = 'z' FROM src WHERE ev.id = src.id AND ev.n = {w} USING OPERATION_ID 'u5'	0A000|feature not supported: current time functions are not supported in this context
-localtimestamp	DELETE FROM ev USING src WHERE ev.id = src.id AND ev.d < {w} USING OPERATION_ID 'd2'	0A000|feature not supported: current time functions are not supported in this context
-localtimestamp	MERGE INTO ev USING src ON ev.id = src.id WHEN MATCHED AND ev.d < {w} THEN DELETE USING OPERATION_ID 'm2'	0A000|feature not supported: current time functions are not supported in this context
-localtimestamp	SELECT DISTINCT {w} FROM c	0A000|feature not supported: current time functions are not supported in this context
-localtimestamp	SELECT sum(id) OVER (PARTITION BY {w}) FROM c	0A000|feature not supported: current time functions are not supported in this context
-localtimestamp	DELETE FROM ev USING s2 WHERE ev.id = s2.id AND {w} = 'zz' USING OPERATION_ID 'd3'	0A000|feature not supported: current time functions are not supported in this context
-localtimestamp	MERGE INTO ev USING s2 ON ev.id = s2.id WHEN NOT MATCHED THEN INSERT (id, n) VALUES (s2.id, {w}) USING OPERATION_ID 'm3'	42804|datatype mismatch: column "n" cannot be assigned a value of a different type
+localtimestamp	SELECT id FROM c WHERE x IN ('a', {w})	42601|unsupported SQL syntax: IN list elements must be string literals, got Some(Ident("localtimestamp"))
+localtimestamp	SELECT a.id FROM c a JOIN src b ON a.id = b.id WHERE a.x < {w}	rows []
+localtimestamp	SELECT a.id FROM c a JOIN src b ON a.id = b.id AND a.x = {w}	rows []
+localtimestamp	SELECT a.id FROM c a JOIN src b ON a.id = b.id WHERE a.x IN ('a', {w})	42601|unsupported SQL syntax: expected string literal, got Some(Ident("localtimestamp"))
+localtimestamp	UPDATE ev SET n = 'z' FROM src WHERE ev.id = src.id AND ev.n = {w} USING OPERATION_ID 'u5'	42703|column does not exist: localtimestamp
+localtimestamp	DELETE FROM ev USING src WHERE ev.id = src.id AND ev.d < {w} USING OPERATION_ID 'd2'	42703|column does not exist: localtimestamp
+localtimestamp	MERGE INTO ev USING src ON ev.id = src.id WHEN MATCHED AND ev.d < {w} THEN DELETE USING OPERATION_ID 'm2'	42703|column does not exist: localtimestamp
+localtimestamp	SELECT DISTINCT {w} FROM c	rows [[Text("a")], [Text("b")]]
+localtimestamp	SELECT sum(id) OVER (PARTITION BY {w}) FROM c	rows [[Numeric(Decimal { unscaled: , scale:  })], [Numeric(Decimal { unscaled: , scale:  })]]
+localtimestamp	DELETE FROM ev USING s2 WHERE ev.id = s2.id AND {w} = 'zz' USING OPERATION_ID 'd3'	DELETE 
+localtimestamp	MERGE INTO ev USING s2 ON ev.id = s2.id WHEN NOT MATCHED THEN INSERT (id, n) VALUES (s2.id, {w}) USING OPERATION_ID 'm3'	Merge(MergeOutcome { rows_affected:  })
 localtimestamp	MERGE INTO ev USING s3 ON ev.id = s3.id WHEN NOT MATCHED THEN INSERT (id, d) VALUES (s3.id, {w}) USING OPERATION_ID 'm4'	42804|datatype mismatch: column "d" cannot be assigned a value of a different type
 localtimestamp	SELECT id FROM ev WHERE id = 8 AND d IS NOT NULL	rows []
 localtimestamp	BEGIN	Begin

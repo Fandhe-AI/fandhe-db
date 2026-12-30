@@ -65,7 +65,11 @@ fn a_quoted_name_and_the_bare_value_stay_apart() {
                 let name_only = template.starts_with("SELECT a.{w}")
                     || template.contains("c.{w}")
                     || template.contains("OVER (ORDER BY {n}, {w})");
-                let ok = if got.starts_with("0A000|") {
+                // `a.{w}, {w}` の裸の語は、結合では列名として読むので曖昧になる。
+                let ambiguous = template.starts_with("SELECT a.{w}") && got.starts_with("42702|");
+                let ok = if ambiguous {
+                    true
+                } else if got.starts_with("0A000|") {
                     name_only || name == "current_time"
                 } else {
                     !got.contains('|')

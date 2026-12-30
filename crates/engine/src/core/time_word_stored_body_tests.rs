@@ -182,79 +182,75 @@ fn legacy_unquoted_check_bodies_survive_dump_and_restore() {
     }
 }
 
-/// 以前の版が引用なしで保存したビュー本文の列参照は、ダンプで引用して出し、復元先でも列を読む。
-/// ビューの上のビューも同じ。同名の列が無い relation のビューは、語を変えずに出す。
+/// 列名だけが入る位置に裸の語を持つビュー・マテリアライズド VIEW（`main` が受理して保存する形）は、
+/// ダンプから復元でき、復元先でも同じ結果を返す。同名の列の無い形と大文字の語も含む。
 #[test]
-fn legacy_unquoted_view_columns_survive_dump_and_restore() {
+fn bare_words_in_name_positions_survive_dump_and_restore() {
     for word in WORDS {
-        let path = unique_db_path(&format!("sql4636-legacy-view-{word}"));
-        let target = unique_db_path(&format!("sql4636-legacy-view-to-{word}"));
-        let _g = CleanupGuard(path.clone());
-        let _t = CleanupGuard(target.clone());
-        {
-            let core = open(&path);
-            let n = format!("\"{word}\"");
-            for sql in [
-                format!("CREATE TABLE q (id BIGINT PRIMARY KEY, {n} TEXT)"),
-                format!("INSERT INTO q (id, {n}) VALUES (1, 'one') USING OPERATION_ID 'a'"),
-                format!("INSERT INTO q (id, {n}) VALUES (2, 'two') USING OPERATION_ID 'b'"),
-                "CREATE TABLE r (id BIGINT PRIMARY KEY, d DATE)".to_string(),
-            ] {
-                assert_eq!(run(&core, true, &sql), "ok", "{sql}");
+        for spelled in [word.to_string(), word.to_ascii_uppercase()] {
+            let path = unique_db_path(&format!("sql4636-names-{spelled}"));
+            let target = unique_db_path(&format!("sql4636-names-to-{spelled}"));
+            let _g = CleanupGuard(path.clone());
+            let _t = CleanupGuard(target.clone());
+            let w = spelled.as_str();
+            let source = open(&path);
+            let mut setup = vec![
+                "CREATE TABLE u (id BIGINT PRIMARY KEY, x TEXT)".to_string(),
+                format!(
+                    "CREATE VIEW v0 AS WITH c ({w}) AS (SELECT x FROM u) \
+                         SELECT count(*) AS n FROM c GROUP BY {w}"
+                ),
+                format!("CREATE VIEW w0 AS SELECT x AS {w}, count(*) AS n FROM u GROUP BY x"),
+                format!("CREATE VIEW w1 AS SELECT count(*) AS m FROM w0 GROUP BY {w}"),
+            ];
+            let mut reads = vec!["SELECT * FROM v0", "SELECT * FROM w0", "SELECT * FROM w1"];
+            // 同名の列がある表を読むのは、語の綴りが列名と一致するときだけ。
+            if w == word {
+                setup.push(format!(
+                    "CREATE TABLE q (id BIGINT PRIMARY KEY, \"{w}\" TEXT)"
+                ));
+                setup.push(format!(
+                    "CREATE VIEW v1 AS SELECT count(*) AS n FROM q GROUP BY {w}"
+                ));
+                setup.push(format!(
+                    "CREATE MATERIALIZED VIEW m1 AS SELECT count(*) AS n FROM q GROUP BY {w}"
+                ));
+                reads.push("SELECT * FROM v1");
+            } else {
+                // 列が無い形（読み出しは失敗するが、復元は止めない）。
+                setup.push(format!(
+                    "CREATE VIEW v1 AS SELECT count(*) AS n FROM u GROUP BY {w}"
+                ));
             }
-        }
-        {
-            let storage = Storage::open(&path).expect("open storage");
-            storage
-                .create_view(
-                    "v1",
-                    "q",
-                    &format!("SELECT id, {word} FROM q WHERE {word} = 'one'"),
-                )
-                .expect("legacy view");
-            storage
-                .create_view("v2", "v1", &format!("SELECT {word} FROM v1"))
-                .expect("legacy view on view");
-            // 同名の列が無い表のビュー。裸の語を引用しないことだけを確かめる（復元は対象外）。
-            storage
-                .create_view(
-                    "v3",
-                    "r",
-                    &format!("SELECT id FROM r ORDER BY {word} LIMIT 5"),
-                )
-                .expect("view without the column");
-        }
-        let source = open(&path);
-        let statements = dump(&source);
-        let v3 = statements
-            .iter()
-            .find(|s| s.contains("\"v3\""))
-            .expect("v3");
-        assert!(v3.contains(&format!("ORDER BY {word}")), "{v3}");
-        let restorable: Vec<String> = statements
-            .iter()
-            .filter(|s| !s.contains("\"v3\""))
-            .cloned()
-            .collect();
-        let restored = open(&target);
-        restore(&restorable, &restored);
-        for sql in [
-            format!("INSERT INTO q (id, \"{word}\") VALUES (1, 'one') USING OPERATION_ID 'a'"),
-            format!("INSERT INTO q (id, \"{word}\") VALUES (2, 'two') USING OPERATION_ID 'b'"),
-        ] {
-            assert_eq!(run(&restored, true, &sql), "ok", "{sql}");
-        }
-        for core in [&source, &restored] {
-            assert_eq!(
-                run(core, true, "SELECT * FROM v1"),
-                "[[SignedInteger(1), Text(\"one\")]]",
-                "{word}"
-            );
-            assert_eq!(
-                run(core, true, "SELECT * FROM v2"),
-                "[[Text(\"one\")]]",
-                "{word}"
-            );
+            for sql in &setup {
+                assert_eq!(run(&source, true, sql), "ok", "{sql}");
+            }
+            let rows = [("u", "x"), ("q", w)];
+            let fill = |core: &EngineCore| {
+                for (table, column) in rows.iter().take(if w == word { 2 } else { 1 }) {
+                    let sql = format!(
+                        "INSERT INTO {table} (id, \"{column}\") VALUES (1, 'a'), (2, 'a'), (3, 'b') \
+                         USING OPERATION_ID '{table}'"
+                    )
+                    .replace("\"x\"", "x");
+                    assert_eq!(run(core, true, &sql), "ok", "{sql}");
+                }
+            };
+            fill(&source);
+            let restored = open(&target);
+            restore(&dump(&source), &restored);
+            fill(&restored);
+            if w == word {
+                for core in [&source, &restored] {
+                    assert_eq!(run(core, true, "REFRESH MATERIALIZED VIEW m1"), "ok");
+                }
+                reads.push("SELECT * FROM m1");
+            }
+            for sql in reads {
+                let before = run(&source, true, sql);
+                assert!(!before.contains('|'), "{w}: {sql}: {before}");
+                assert_eq!(run(&restored, true, sql), before, "{w}: {sql}");
+            }
         }
     }
 }

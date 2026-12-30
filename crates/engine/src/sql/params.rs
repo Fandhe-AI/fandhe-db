@@ -2440,7 +2440,8 @@ fn awaits_operand(token: &Token) -> bool {
         | Token::QualifiedIdent { .. }
         | Token::QualifiedStar { .. }
         | Token::Param(_)
-        | Token::SessionValue(_) => false,
+        | Token::SessionValue(_)
+        | Token::TimeValue(_) => false,
         Token::NamedArgArrow
         | Token::Arrow
         | Token::ArrowText

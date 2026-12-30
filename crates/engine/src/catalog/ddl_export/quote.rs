@@ -9,7 +9,7 @@
 
 use super::super::namespace::RelationKey;
 use super::{unsupported, SchemaDdlError};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 /// 識別子が本リポの字句解析器で「引用符の有無によらず 1 個の素の識別子」として読める名前かを確かめる。
 /// 字句解析器は二重引用符識別子を、引用符なしでも同じ 1 個の `Ident` になる語に限って受理する
@@ -67,13 +67,6 @@ pub(super) fn quote_check_names(sql: &str) -> String {
         crate::sql::session_word::SessionWord::from_word(w).is_some()
             || crate::sql::lexer::is_value_function_keyword(w)
     })
-}
-
-/// VIEW・マテリアライズド VIEW の本文のうち、`columns`（本文が読む relation の列名にある日時の語）と
-/// 同じ裸の語を引用する。保存した本文の読み直し（`tokenize_stored_view_body`）は裸の語を列名として読むので、
-/// 引用しても意味は変わらない。該当する列が無い語は、出力を変えない。
-pub(super) fn quote_view_time_columns(sql: &str, columns: &BTreeSet<String>) -> String {
-    quote_bare_words(sql, |w| columns.contains(w))
 }
 
 /// `is_target` が真の裸の語を引用符で囲む。文字列リテラルと引用識別子の中と、`.` に隣り合う語は触らない。
