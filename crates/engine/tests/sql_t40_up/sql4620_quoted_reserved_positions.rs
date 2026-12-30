@@ -318,12 +318,17 @@ CREATE UNIQUE INDEX ki ON k (a) WHERE (a, {b}) = (2, {b}) => ok
 INSERT INTO k VALUES (1, 1, NULL) => 23514
 INSERT INTO k VALUES (2, 2, NULL) => ok
 INSERT INTO k VALUES (3, 2, NULL) => 23505
+CREATE TABLE k3 (id bigint PRIMARY KEY, a int, {w} int, CHECK (({b}, a) NOT IN (({b}, 1), ({b}, 5)))) => ok
+CREATE UNIQUE INDEX k3i ON k3 (a) WHERE (a, {b}) IN ((2, {b}), (3, {b})) => ok
 ALTER TABLE k RENAME COLUMN a TO a2 => ok
 ALTER TABLE k RENAME COLUMN {w} TO w2 => ok
 UPDATE c SET b = true WHERE ({b}, a) = ({b}, 1) USING OPERATION_ID 'r1' => ok
 @reopen
 UPDATE c SET b = true WHERE ({b}, a) = ({b}, 1) USING OPERATION_ID 'r1' => 23505
 SELECT id FROM v ORDER BY id => rows 1 | 3
+INSERT INTO k3 VALUES (1, 5, NULL) => 23514
+INSERT INTO k3 VALUES (2, 2, NULL) => ok
+INSERT INTO k3 VALUES (3, 2, NULL) => 23505
 INSERT INTO k VALUES (4, 1, NULL) => 23514
 INSERT INTO k VALUES (5, 2, NULL) => 23505
 DELETE FROM c WHERE ({b}, a) = ({b}, 1) => ok

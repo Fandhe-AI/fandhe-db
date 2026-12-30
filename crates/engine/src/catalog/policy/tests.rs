@@ -487,6 +487,9 @@ fn legacy_policy_records_drop_only_bare_boolean_words() {
         // 列として参照している（裸で保存した以前の形と、いまの形）。
         ("(a, true) = (1, 2)", None),
         ("(b, a) = (true, 1)", Some("\"true\" = 1")),
+        // 両辺とも裸の語の組は、以前の版の保存では列として読む。
+        ("(true, a) = (true, 1)", None),
+        ("(a, true) < (2, true)", None),
         // 裸の語が無い・別の語・読めない本文では、記録をそのまま信じる。
         ("a = 1", None),
         ("(b, a) = (false, 1)", None),

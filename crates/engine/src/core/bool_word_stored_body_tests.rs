@@ -395,3 +395,37 @@ fn legacy_reference_records_do_not_block_column_changes() {
         }
     }
 }
+
+/// 以前の版が保存した、両辺とも裸の語の組は列として読む。参照の記録も残り、その列は消せない。
+#[test]
+fn legacy_literal_pairs_keep_the_column_reference() {
+    for stored in ["(true, a) <> (true, 1)", "(a, true) > (1, true)"] {
+        let path = unique_db_path("sql4620-legacy-pairs");
+        let _g = CleanupGuard(path.clone());
+        {
+            let core = open(&path);
+            let sql = "CREATE TABLE c (id BIGINT PRIMARY KEY, a INTEGER, \"true\" INTEGER, \
+                       CHECK ((a, \"true\") <> (9, 9)))";
+            assert_eq!(run(&core, sql), "ok");
+        }
+        Storage::open(&path)
+            .expect("open storage")
+            .overwrite_check_predicates_for_test("c", &[stored])
+            .expect("legacy check");
+        let core = open(&path);
+        // 列と読むので、`"true"` が NULL の行は通る。
+        for (sql, want) in [
+            (
+                "INSERT INTO c VALUES (1, 1, NULL) USING OPERATION_ID 'o1'",
+                "ok",
+            ),
+            (
+                "INSERT INTO c VALUES (2, 1, 1) USING OPERATION_ID 'o2'",
+                "23514",
+            ),
+            ("ALTER TABLE c DROP COLUMN \"true\"", "2BP01"),
+        ] {
+            assert_eq!(run(&core, sql), want, "{stored}: {sql}");
+        }
+    }
+}
