@@ -28310,11 +28310,6 @@ fn looks_like_aggregate_select(tokens: &[Token]) -> bool {
 /// `)`・`;`・文末・`GROUP`／`OFFSET`／`FETCH`／`AS` ではない）のときだけ真。サブクエリ内の
 /// `HAVING` は深さ 1 以上のため対象外（従来どおり）。
 fn has_top_level_having_clause(tokens: &[Token]) -> bool {
-    top_level_having_position(tokens).is_some()
-}
-
-/// [`has_top_level_having_clause`] が句と認める `HAVING` の添字。
-pub(crate) fn top_level_having_position(tokens: &[Token]) -> Option<usize> {
     let mut depth = 0usize;
     for (i, token) in tokens.iter().enumerate() {
         match token {
@@ -28345,13 +28340,13 @@ pub(crate) fn top_level_having_position(tokens: &[Token]) -> Option<usize> {
                     _ => false,
                 };
                 if prev_ends_expr && next_starts_expr {
-                    return Some(i);
+                    return true;
                 }
             }
             _ => {}
         }
     }
-    None
+    false
 }
 
 /// 集計形の枝を [`SetTree::AggregateBranch`] へ組み立てる。FROM は通常の集計 SELECT と

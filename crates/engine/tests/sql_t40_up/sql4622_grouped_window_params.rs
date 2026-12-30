@@ -224,6 +224,19 @@ fn real_literals_next_to_params_match_inline_values() {
     }
 }
 
+#[test]
+fn params_in_where_without_group_by_match_inline_values() {
+    let (core, _g) = open_typed();
+    add_rows(&core, "alice", 2);
+    let head = format!("SELECT count(*), {WINDOW} FROM p");
+    for sql in [
+        format!("{head} WHERE e = $1"),
+        format!("{head} WHERE e = $1 HAVING count(*) > 0"),
+    ] {
+        assert_matches_literal(&core, &sql, &["happy"], &sql.replace("$1", "'happy'"));
+    }
+}
+
 // intentional: docs/design/wire-extended-query-param-binding.md
 /// ダミー値の語彙照合の省略は `$n` の位置だけで、本文の不正な実リテラルは `Describe` でも拒否する。
 #[test]
@@ -266,6 +279,9 @@ fn params_outside_where_stay_rejected_with_a_fixed_message() {
         format!("SELECT count(*), {WINDOW} FROM p WHERE e = $1 HAVING {filtered} > 0"),
         format!("SELECT count(*), {WINDOW} FROM p WHERE e = $1 HAVING (e = $2)"),
         format!("SELECT count(*), {WINDOW} FROM p HAVING (e = $1)"),
+        // `WHERE` が `]` で終わる形。
+        format!("SELECT count(*), {WINDOW} FROM p WHERE e = $1 AND ta = ARRAY[5,6] HAVING {filtered} > 0"),
+        format!("SELECT count(*), {WINDOW} FROM p WHERE e = $1 AND ta @> ARRAY[5] HAVING {filtered} > 0"),
         // 名前付きウィンドウ（`OVER w`）で書いた形も同じく拒否する。
         format!(
             "SELECT count(*), row_number() OVER w FROM p WHERE e = $1 HAVING {filtered} > 0 \

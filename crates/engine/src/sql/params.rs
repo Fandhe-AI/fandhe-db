@@ -2389,6 +2389,87 @@ pub(crate) fn expr_param_segments(tokens: &[Token]) -> Vec<ExprSegment> {
     ParamLayout::build(tokens).segments
 }
 
+/// 最上位（括弧の外）の `HAVING` 句の添字。[`window_having_param`] の拒否専用の判定で、
+/// 直前が被演算子を要求するトークンでない限り句とみなす（式終端の列挙漏れで fail-open にしない）。
+fn window_having_clause(tokens: &[Token]) -> Option<usize> {
+    let mut depth = 0usize;
+    tokens.iter().enumerate().find_map(|(i, token)| {
+        match token {
+            Token::Punct('(') => depth = depth.saturating_add(1),
+            Token::Punct(')') => depth = depth.saturating_sub(1),
+            Token::Ident(name) if depth == 0 && name.eq_ignore_ascii_case("HAVING") => {
+                let prev = i.checked_sub(1).and_then(|p| tokens.get(p))?;
+                if !awaits_operand(prev) && tokens.get(i + 1).is_some_and(starts_expr) {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        None
+    })
+}
+
+/// 直後に被演算子（名前）が要るトークンか。`_` を置かず、追加した variant の扱いを必ず決めさせる。
+fn awaits_operand(token: &Token) -> bool {
+    match token {
+        Token::Keyword(_) => true,
+        Token::Ident(name) => name.eq_ignore_ascii_case("AS"),
+        Token::Punct(c) => !matches!(c, ')' | ']'),
+        Token::QuotedBoolWord(_)
+        | Token::QuotedCollationName(_)
+        | Token::QuotedDollarUser
+        | Token::QuotedNull(_)
+        | Token::StringLiteral(_)
+        | Token::Number(_)
+        | Token::QualifiedIdent { .. }
+        | Token::QualifiedStar { .. }
+        | Token::Param(_)
+        | Token::SessionValue(_) => false,
+        Token::NamedArgArrow
+        | Token::Arrow
+        | Token::ArrowText
+        | Token::HashArrow
+        | Token::HashArrowText
+        | Token::HashMinus
+        | Token::JsonContains
+        | Token::JsonPathExists
+        | Token::JsonPathMatch
+        | Token::JsonContainedBy
+        | Token::JsonExists
+        | Token::JsonExistsAny
+        | Token::JsonExistsAll
+        | Token::ArrayOverlap
+        | Token::RegexMatch
+        | Token::RegexMatchCi
+        | Token::RegexNotMatch
+        | Token::RegexNotMatchCi
+        | Token::TypeCast
+        | Token::Concat
+        | Token::DistanceOp(_)
+        | Token::BitDistanceOp(_)
+        | Token::Le
+        | Token::Ge => true,
+    }
+}
+
+/// `HAVING` の条件式の先頭になれるトークンか。
+fn starts_expr(token: &Token) -> bool {
+    match token {
+        Token::Ident(name) => !["GROUP", "OFFSET", "FETCH", "AS"]
+            .iter()
+            .any(|w| name.eq_ignore_ascii_case(w)),
+        Token::Number(_)
+        | Token::StringLiteral(_)
+        | Token::QuotedBoolWord(_)
+        | Token::QuotedNull(_)
+        | Token::QualifiedIdent { .. }
+        | Token::SessionValue(_)
+        | Token::Param(_)
+        | Token::Punct('(' | '-' | '+') => true,
+        _ => false,
+    }
+}
+
 /// ウィンドウ項目を持ち最上位の `GROUP BY` が無い `SELECT` で、`HAVING` より後ろにある `$n` の番号。
 /// ウィンドウ項目の判定は名前付きウィンドウ（`OVER w`）の展開後に行う。`$n` の走査は元の列に対して行う
 /// （展開は `WINDOW` 句の本体を移すため）。展開の失敗は「ウィンドウなし」にせず返す。
@@ -2399,7 +2480,7 @@ fn window_having_param(tokens: &[Token]) -> Result<Option<u16>, SqlSurfaceError>
     {
         return Ok(None);
     }
-    let Some(param) = al::top_level_having_position(tokens)
+    let Some(param) = window_having_clause(tokens)
         .and_then(|having| tokens.get(having..))
         .and_then(|tail| {
             tail.iter().find_map(|t| match t {
@@ -4462,6 +4543,40 @@ mod tests {
     fn positions(sql: &str) -> Result<u16, SqlSurfaceError> {
         let tokens = tokenize_with_params(sql).expect("tokenize_with_params should succeed");
         validate_param_positions(&tokens)
+    }
+
+    /// `HAVING` の直前がどの式終端でも、後ろの `$n` は拒否する。
+    #[test]
+    fn window_having_param_is_rejected_after_any_expression_end() {
+        for before in [
+            "a = ARRAY[1]",
+            "a = \"true\"",
+            "a = \"null\"",
+            "a = b COLLATE \"und-x-icu\"",
+            "a = current_user",
+            "a = t.b",
+        ] {
+            let sql = format!(
+                "SELECT count(*), row_number() OVER () FROM t WHERE {before} HAVING (b = $1)"
+            );
+            assert!(positions(&sql).is_err(), "{sql}");
+        }
+    }
+
+    /// 識別子としての `having` は句とみなさず、`WHERE` の `$n` を受理する。
+    #[test]
+    fn having_used_as_an_identifier_keeps_where_params() {
+        const HEAD: &str = "SELECT count(*), row_number() OVER () FROM t";
+        for sql in [
+            "SELECT \"having\", row_number() OVER () FROM t WHERE a = $1".to_string(),
+            "SELECT a AS \"having\", row_number() OVER () FROM t WHERE a = $1".to_string(),
+            "SELECT a \"having\", row_number() OVER () FROM t WHERE a = $1".to_string(),
+            format!("{HEAD} WHERE \"having\" = $1"),
+            format!("{HEAD} WHERE x = \"having\" AND a = $1"),
+            format!("{HEAD} WHERE x = 1 AND \"having\" = $1"),
+        ] {
+            assert_eq!(positions(&sql).ok(), Some(1), "{sql}");
+        }
     }
 
     fn positions_of(sql: &str) -> Vec<Vec<ParamPosition>> {
