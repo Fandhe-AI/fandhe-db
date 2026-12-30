@@ -5063,7 +5063,7 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
   1 回返す。
   準備済み文のやり直しは、portal の初回の Execute と同じ検査（`check_prepared_before_execute_at`）を通す。
 - 明示 Tx は文の中で作り直しを試み、残りをテナントごとに登録する。次の Tx が writer を取る直前に 1 commit 分だけ、残り時間の
-  4 分の 1 までで進める。残りが 50 ms より短ければ譲る。文の中の小さい作り直しも、上限で取り消されたら文の外で進める。
+  4 分の 1 までで進める。残りが 50 ms 以下なら譲り、使いすぎたらテナントの全部の登録を 5 秒休ませる。文の中の小さい作り直しも、上限で取り消されたら文の外で進める。
 - ルーチンの `EXCEPTION` 節は、作り直しのための中断を捕まえない。対象省略の `ON CONFLICT` は、提案行の `WITH CHECK` と
   `CHECK` を衝突判定より先に判定する（飛ばす行の `CHECK` 違反は `23514`。動作の変更）。
 - テスト: `constraint/unique_index/rebuild_tests/{resume,retry_checks,limits,default_limits,exceptions}.rs`・`constraint/rebuild.rs`・`constraint/unique_index/split.rs`・

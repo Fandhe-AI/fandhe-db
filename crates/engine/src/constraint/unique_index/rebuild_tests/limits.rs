@@ -85,6 +85,75 @@ fn a_registered_rebuild_is_skipped_when_it_would_exhaust_the_time() {
     assert_eq!(advance(20_000), 0, "postponed");
 }
 
+/// 登録がいくつあっても、1 つが時間を使いすぎたらテナントの全部を休ませる。休みの後は順番に進み、全部が完成する。
+/// 別のテナントと、表へ書いた自動コミットの文は、休みに関わらず進む。
+#[test]
+fn one_overrun_rests_every_registered_rebuild_of_the_tenant() {
+    let (_g, path) = stuck("uniq-limits-rest");
+    let rows: Vec<String> = (1..=ROWS).map(|i| format!("({i}, {i})")).collect();
+    for table in ["uy", "uz", "uw"] {
+        run(
+            &path,
+            &[
+                &format!("CREATE TABLE {table} (id INT PRIMARY KEY, a INT UNIQUE)"),
+                &format!("INSERT INTO {table} (id, a) VALUES {}", rows.join(", ")),
+            ],
+        );
+    }
+    delete_every_index_table(&path);
+    let core = limited(&path);
+    let write = |table: &str| format!("INSERT INTO {table} (id, a) VALUES (900, 900)");
+    for (tenant, sql) in [
+        ("t1", INSERT.to_string()),
+        ("t1", write("uy")),
+        ("t1", write("uz")),
+        ("t1", write("uw")),
+        ("t2", INSERT.to_string()),
+    ] {
+        let failed = try_txn(&core, tenant, &["BEGIN", &sql, "COMMIT"]);
+        assert_eq!(failed, Err("54000".to_string()), "{tenant}: {sql}");
+        core.storage_handle()
+            .pending_rebuilds()
+            .end_rests_for_test();
+    }
+    let pending = |tenant| {
+        core.storage_handle()
+            .pending_rebuilds()
+            .tables_for_test(tenant)
+            .len()
+    };
+    let advance = |tenant: &str, left: u64| {
+        let until = Instant::now().checked_add(Duration::from_millis(left));
+        let storage = core.storage_handle();
+        count_steps(&core, || {
+            crate::constraint::rebuild::advance_registered(storage, tenant, until)
+        })
+        .1
+    };
+    let delay = RowDelay::set(60);
+    assert_eq!(advance("t1", 100), 1, "one row takes more than half");
+    drop(delay);
+    for _ in 0..5 {
+        assert_eq!(advance("t1", 60_000), 0, "resting");
+    }
+    assert_eq!(advance("t2", 60_000), 1, "another tenant is not resting");
+    let (result, steps) = count_steps(&core, || exec(&core, "t1", &write("uy")));
+    assert_eq!(result, Ok(()));
+    assert!(steps > 0, "an autocommit write is not affected by the rest");
+
+    let before = pending("t1");
+    assert!(before >= 3, "{before}");
+    let mut attempts = 0;
+    while pending("t1") > 0 {
+        core.storage_handle()
+            .pending_rebuilds()
+            .end_rests_for_test();
+        advance("t1", 60_000);
+        attempts += 1;
+        assert!(attempts < 200, "some entries never finish");
+    }
+}
+
 /// 文の期限が短い無関係な Tx は、Tx の上限が長くても、登録された作り直しに期限を使われない。
 #[test]
 fn a_registered_rebuild_is_skipped_under_a_short_statement_deadline() {

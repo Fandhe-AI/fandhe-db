@@ -22,7 +22,7 @@ use crate::storage::change_log::CaptureWriteTxn as _;
 use crate::storage::{GatedWriteTxn, Storage, StorageError};
 use crate::tenant::TenantWriteError;
 use std::cell::RefCell;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::marker::PhantomData;
 use std::rc::Rc;
 use std::sync::Mutex;
@@ -221,27 +221,54 @@ const MAX_PENDING_TOTAL: usize = 4096;
 /// 登録し直す。最新の登録は必ず残るので、書き続ける限り進む。
 #[derive(Debug, Default)]
 pub(crate) struct PendingRebuilds {
-    queue: Mutex<VecDeque<Pending>>,
+    state: Mutex<PendingState>,
+}
+
+#[derive(Debug, Default)]
+struct PendingState {
+    queue: VecDeque<Pending>,
+    /// ほかの Tx の開始では登録を試さないテナントと、その期限（[`RETRY_DELAY`]）。登録ごとに休ませると、登録の数だけの
+    /// Tx が続けて期限に当たる。
+    resting: HashMap<Box<str>, Instant>,
+    /// 試した回数の通し番号。
+    attempts: u64,
 }
 
 #[derive(Debug, Clone)]
 struct Pending {
     request: Request,
-    /// この時刻まで、ほかの Tx の開始では試さない（[`RETRY_DELAY`]）。
-    retry_at: Option<Instant>,
+    /// 最後に試したときの通し番号（未試行は 0）。
+    tried: u64,
+}
+
+impl PendingState {
+    /// 条件に合う登録を 1 つ選び、試した印を付ける。まだ試していないもの（新しい順）、最後に試したのが古いものの順に
+    /// 回すので、失敗し続ける登録があっても残りは進む。
+    fn pick(&mut self, matches: impl Fn(&Request) -> bool) -> Option<Request> {
+        let attempt = self.attempts.saturating_add(1);
+        let (_, found) = self
+            .queue
+            .iter_mut()
+            .enumerate()
+            .filter(|(_, p)| matches(&p.request))
+            .min_by_key(|(i, p)| (p.tried, std::cmp::Reverse(*i)))?;
+        found.tried = attempt;
+        self.attempts = attempt;
+        Some(found.request.clone())
+    }
 }
 
 impl PendingRebuilds {
-    fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<Pending>> {
-        self.queue
+    fn lock(&self) -> std::sync::MutexGuard<'_, PendingState> {
+        self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn register(&self, request: Request) {
-        let mut queue = self.lock();
+        let queue = &mut self.lock().queue;
         let known = queue.iter().position(|p| p.request == request);
-        let retry_at = known.and_then(|i| queue.remove(i)).and_then(|p| p.retry_at);
+        let tried = known.and_then(|i| queue.remove(i)).map_or(0, |p| p.tried);
         let is_own = |p: &Pending| p.request.tenant == request.tenant;
         if queue.iter().filter(|p| is_own(p)).count() >= MAX_PENDING_PER_TENANT {
             if let Some(i) = queue.iter().position(is_own) {
@@ -250,35 +277,48 @@ impl PendingRebuilds {
         } else if queue.len() >= MAX_PENDING_TOTAL {
             queue.pop_front();
         }
-        queue.push_back(Pending { request, retry_at });
+        queue.push_back(Pending { request, tried });
     }
 
-    /// しばらく [`Self::latest`] に出さない。
-    fn postpone(&self, request: &Request, until: Option<Instant>) {
-        if let Some(p) = self.lock().iter_mut().find(|p| p.request == *request) {
-            p.retry_at = until;
+    /// `tenant` の登録を 1 つ引き受ける。登録が無いか、テナントが休みの間は `None`。
+    /// - 引き受けると先に休みへ入れる（同時に始まる Tx が、それぞれ別の登録を試さない）。[`Self::settle`] で結果を返す
+    fn claim(&self, tenant: &str, now: Instant) -> Option<Request> {
+        let mut state = self.lock();
+        if state.resting.get(tenant).is_some_and(|until| now < *until) {
+            return None;
         }
+        let request = state.pick(|r| &*r.tenant == tenant)?;
+        state.resting.retain(|_, until| now < *until);
+        if let Some(until) = now.checked_add(RETRY_DELAY) {
+            state.resting.insert(tenant.into(), until);
+        }
+        Some(request)
     }
 
-    /// `tenant` の登録のうち、最後に書かれた表（`now` にまだ試さないものを除く）。
-    fn latest(&self, tenant: &str, now: Instant) -> Option<Request> {
-        self.find(|p| &*p.request.tenant == tenant && p.retry_at.is_none_or(|at| at <= now))
-    }
-
-    /// 条件に合う登録のうち、最後のもの。
-    fn find(&self, matches: impl Fn(&Pending) -> bool) -> Option<Request> {
-        let queue = self.lock();
-        let found = queue.iter().rev().find(|p| matches(p))?;
-        Some(found.request.clone())
+    /// [`Self::claim`] の結果。`rest` なら今から改めて休ませ、そうでなければ次の Tx がすぐ続けられる。
+    fn settle(&self, tenant: &str, rest: bool) {
+        let mut state = self.lock();
+        let until = Instant::now().checked_add(RETRY_DELAY).filter(|_| rest);
+        match until {
+            Some(until) => state.resting.insert(tenant.into(), until),
+            None => state.resting.remove(tenant),
+        };
     }
 
     fn remove(&self, request: &Request) {
-        self.lock().retain(|p| p.request != *request);
+        self.lock().queue.retain(|p| p.request != *request);
+    }
+
+    /// 休みを今終わらせる。
+    #[cfg(test)]
+    pub(crate) fn end_rests_for_test(&self) {
+        self.lock().resting.clear();
     }
 
     #[cfg(test)]
     pub(crate) fn tables_for_test(&self, tenant: &str) -> Vec<String> {
         self.lock()
+            .queue
             .iter()
             .filter(|p| &*p.request.tenant == tenant)
             .map(|p| p.request.table.to_string())
@@ -303,7 +343,7 @@ const TIME_SHARE: u32 = 4;
 /// 使い切りうるので譲る。
 const MIN_REMAINING: Duration = Duration::from_millis(50);
 
-/// 失敗した・時間を使いすぎた作り直しを、ほかの Tx の開始で次に試すまでの間隔。
+/// 登録された作り直しが失敗した・時間を使いすぎた後、そのテナントの登録を、ほかの Tx の開始で次に試すまでの間隔。
 const RETRY_DELAY: Duration = Duration::from_secs(5);
 
 /// `until`（Tx の上限の時刻）と文の期限のうち、早いほうまでの残り時間。どちらも無ければ `None`。
@@ -628,7 +668,8 @@ pub(crate) fn run_in_transaction<'e, T>(
 /// - 失敗・待ちの上限・中断は無視する（その Tx とは関係の無い作業なので、Tx を失敗させない）
 /// - `until`: その Tx の時間の上限の時刻。これと文の期限までの残り時間の一部しか使わず、Tx の文と commit の分を
 ///   残す。残りが [`MIN_REMAINING`] より短ければ何もしない
-/// - 失敗したか、残り時間の半分を超えて使ったら、[`RETRY_DELAY`] の間は試さない（続く Tx まで期限に当てない）
+/// - 失敗したか、残り時間の半分を超えて使ったら、テナントの全部の登録を [`RETRY_DELAY`] の間休ませる（続く Tx まで
+///   期限に当てない）。表へ書いた自動コミットの文による作り直しは、休みに関わらず進む
 pub(crate) fn advance_registered(storage: &Storage, tenant: &str, until: Option<Instant>) {
     let left = remaining(until);
     if left.is_some_and(|left| left < MIN_REMAINING) {
@@ -636,23 +677,22 @@ pub(crate) fn advance_registered(storage: &Storage, tenant: &str, until: Option<
     }
     let started = Instant::now();
     let pending = storage.pending_rebuilds();
-    let Some(request) = pending.latest(tenant, started) else {
+    let Some(request) = pending.claim(tenant, started) else {
         return;
     };
     let advanced = advance_one(storage, &request, until);
-    if !advanced || left.is_some_and(|left| started.elapsed() > left / 2) {
-        pending.postpone(&request, Instant::now().checked_add(RETRY_DELAY));
-    }
+    let overused = left.is_some_and(|left| started.elapsed() > left / 2);
+    pending.settle(tenant, !advanced || overused);
 }
 
 /// 確定に失敗した・時間の上限で終わった暗黙 Tx が書いた表（`(テナント, 表)`）の登録を、1 つだけ 1 commit 分進める。
 /// 暗黙 Tx の開始は登録を進めないので、取り消した作り直しを同じ再試行が繰り返すのを防ぐ。
 /// - 前提: writer は放してある。書いた表だけを見るので、権限の判定は済んでいる
 pub(crate) fn advance_written(storage: &Storage, written: &BTreeSet<(String, String)>) {
-    let request = storage.pending_rebuilds().find(|p| {
+    let request = storage.pending_rebuilds().lock().pick(|r| {
         written
             .iter()
-            .any(|(tenant, table)| **tenant == *p.request.tenant && **table == *p.request.table)
+            .any(|(tenant, table)| **tenant == *r.tenant && **table == *r.table)
     });
     if let Some(request) = request {
         advance_one(storage, &request, None);
@@ -691,10 +731,10 @@ mod tests {
         assert_eq!(own.len(), MAX_PENDING_PER_TENANT);
         assert_eq!(own.first().map(String::as_str), Some("t1"));
         assert_eq!(
-            pending.latest("own", Instant::now()),
+            pending.claim("own", Instant::now()),
             Some(request("own", &format!("t{MAX_PENDING_PER_TENANT}")))
         );
-        assert_eq!(pending.latest("missing", Instant::now()), None);
+        assert_eq!(pending.claim("missing", Instant::now()), None);
     }
 
     #[test]
@@ -703,23 +743,49 @@ mod tests {
         for i in 0..MAX_PENDING_TOTAL + 10 {
             pending.register(request(&format!("tenant{i}"), "t"));
             assert!(pending
-                .latest(&format!("tenant{i}"), Instant::now())
+                .claim(&format!("tenant{i}"), Instant::now())
                 .is_some());
         }
-        assert_eq!(pending.lock().len(), MAX_PENDING_TOTAL);
+        assert_eq!(pending.lock().queue.len(), MAX_PENDING_TOTAL);
     }
 
     #[test]
-    fn a_postponed_entry_is_skipped_until_its_time_even_if_registered_again() {
+    fn a_rest_covers_every_entry_of_its_tenant_only() {
         let pending = PendingRebuilds::default();
-        let (now, later) = (Instant::now(), Instant::now() + RETRY_DELAY);
-        for table in ["old", "new"] {
+        for (tenant, table) in [("a", "old"), ("a", "new"), ("b", "t")] {
+            pending.register(request(tenant, table));
+        }
+        let now = Instant::now();
+        assert_eq!(pending.claim("a", now), Some(request("a", "new")));
+        assert_eq!(pending.claim("a", now), None, "claimed by another Tx");
+        pending.settle("a", true);
+        pending.register(request("a", "new"));
+        pending.register(request("a", "third"));
+        assert_eq!(pending.claim("a", now), None, "resting");
+        assert_eq!(pending.claim("b", now), Some(request("b", "t")));
+
+        let later = Instant::now() + RETRY_DELAY;
+        assert_eq!(pending.claim("a", later), Some(request("a", "third")));
+        pending.settle("a", false);
+        assert_eq!(pending.claim("a", now), Some(request("a", "old")));
+    }
+
+    /// 失敗し続けて登録し直される表があっても、ほかの登録に順番が回る。
+    #[test]
+    fn entries_take_turns_even_if_one_is_registered_after_every_failure() {
+        let pending = PendingRebuilds::default();
+        for table in ["x", "y", "hot"] {
             pending.register(request("a", table));
         }
-        pending.postpone(&request("a", "new"), Some(later));
-        pending.register(request("a", "new"));
-        assert_eq!(pending.latest("a", now), Some(request("a", "old")));
-        assert_eq!(pending.latest("a", later), Some(request("a", "new")));
+        let mut turns = Vec::new();
+        for _ in 0..6 {
+            let claimed = pending.claim("a", Instant::now()).expect("an entry");
+            turns.push(claimed.table.to_string());
+            pending.settle("a", true);
+            pending.end_rests_for_test();
+            pending.register(request("a", "hot"));
+        }
+        assert_eq!(turns, ["hot", "y", "x", "hot", "y", "x"]);
     }
 
     #[test]

@@ -339,9 +339,14 @@ spec 側「別途」の扱いのまま（コードでの固定テストも追加
   進めず、台帳は記録する（既存の `DO NOTHING` と同じ）。
 - **content_hash**: `UpsertHashTarget::AnyUnique`（action tag `4`、列名部なし）。既存の tag `0`〜`3` の
   レイアウトは不変。
-- **`CHECK`**: 飛ばす行を含む全部の提案行に、行ポリシーの `WITH CHECK` の後・衝突判定の前に評価する（PostgreSQL と同順。
-  Issue #4661）。違反は `23514`。対象を指定した `DO NOTHING` は、飛ばす行に `CHECK` を評価しない（PostgreSQL との差異。
-  記録のみ）。
+- **`CHECK`**: 飛ばす行を含む全部の提案行に、行ポリシーの `WITH CHECK` の後・衝突判定の前に評価する（Issue #4661）。
+  違反は `23514`。
+- **PostgreSQL との差異（記録のみ）**:
+  - `NOT NULL` は、ハッシュ材料の組み立て時に全行で先に検査する。1 行目が `CHECK` に、2 行目が `NOT NULL` に反する文は
+    PostgreSQL で `23514`、本製品で `23502`。1 行が行ポリシーの `WITH CHECK` と `NOT NULL` の両方に反すれば、PostgreSQL で
+    `42501`、本製品で `23502`
+  - トリガが `NOT NULL` の列を `NULL` にすると、PostgreSQL で `23502`（行ポリシーにも反すれば `42501`）、本製品で `22000`
+  - 対象を指定した `DO NOTHING` は、飛ばす行に `CHECK` を評価しない
 - **対象外**: `DO UPDATE` の式・`WHERE`、`INSERT ... SELECT`
   との併用、NoSQL 表層の `upsert`。
 
