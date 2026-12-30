@@ -42522,6 +42522,7 @@ mod tests {
     /// 時刻値関数の `DEFAULT`（SQL-37・TABLE-16・Issue #1587）。単独形だけを時刻 DEFAULT として
     /// 受理し、複合式・入れ子・未対応の関数は従来どおり拒否する。
     #[test]
+    // intentional: docs/design/datetime-scalar-functions.md
     fn time_function_default_accepts_only_standalone_forms() {
         use crate::catalog::TimeDefault;
         let parse = |sql: &str| {

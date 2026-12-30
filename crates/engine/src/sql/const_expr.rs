@@ -1212,6 +1212,7 @@ mod tests {
     }
 
     #[test]
+    // intentional: docs/design/datetime-scalar-functions.md
     fn rejects_volatile_and_udf_with_42601() {
         for e in [
             Expr::ValueFunction {
