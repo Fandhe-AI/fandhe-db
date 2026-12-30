@@ -1,5 +1,6 @@
-//! スキーマ定義系 3 上限（1 テーブルの列数・配列列 1 個の要素数・ENUM 型 1 個の
-//! ラベル数）の起動時設定（ポインタ: `docs/spec/04-behavior/` SQL-46）。
+//! スキーマ定義系の上限（1 テーブルの列数・配列列 1 個の要素数・ENUM 型 1 個の
+//! ラベル数・テナント／`public` ごとのカタログオブジェクト数）の起動時設定
+//! （ポインタ: `docs/spec/04-behavior/` SQL-46）。
 //!
 //! `wire-server` の `schema_limits_opt` が CLI フラグを厳密パースし、本モジュールの
 //! `validate_*` で範囲検証して [`SchemaLimits`] を組み立て、`EngineCore::with_schema_limits`
@@ -10,24 +11,63 @@
 //!   decode 時のアロケーション上限やカタログ値長の静的アサーションの前提でもあるため、
 //!   引き上げは対象外。
 //! - **設定値は「新しく定義が増える操作」（CREATE TABLE・ALTER TABLE ADD COLUMN・
-//!   CREATE TYPE AS ENUM・新規宣言の配列 `[N]`）の実行段（`sql::ddl`）にだけ効く**。
+//!   CREATE TYPE AS ENUM・新規宣言の配列 `[N]`・オブジェクトの作成）にだけ効く**。
 //!   永続化済みデータの読み出し（`catalog` の decode・`validate_schema`・`row_codec`）には
 //!   入れない。入れると上限を下げて再起動した際に既存のテーブル・型が `CorruptSchema` で
 //!   読めなくなる（可用性喪失）ため。
 
-use crate::catalog::{MAX_ARRAY_ELEMENTS, MAX_COLUMN_COUNT, MAX_ENUM_LABELS};
+use crate::catalog::{MAX_ARRAY_ELEMENTS, MAX_CATALOG_OBJECTS, MAX_COLUMN_COUNT, MAX_ENUM_LABELS};
 
-/// 3 上限に設定できる最小値。
+/// 各上限に設定できる最小値。
 pub const MIN_SCHEMA_LIMIT: usize = 1;
 
-/// スキーマ系 3 上限の設定値。フィールドは非公開で、[`SchemaLimits::new`] は
-/// ハード上限で飽和させるため範囲外の値を保持しない。`Default` は 3 つとも
+/// 1 つの単位（テナントの全 SCHEMA の合計、または共有の `public`）が持てる ENUM 型・ビュー・
+/// 索引・SEQUENCE・matview の数の上限。種別ごとに個別に適用する。`Default` は全体のハード上限と
+/// 同値（単位の上限なし）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ObjectCountLimits {
+    per_tenant: usize,
+    public: usize,
+}
+
+impl Default for ObjectCountLimits {
+    fn default() -> Self {
+        Self {
+            per_tenant: MAX_CATALOG_OBJECTS,
+            public: MAX_CATALOG_OBJECTS,
+        }
+    }
+}
+
+impl ObjectCountLimits {
+    /// 範囲外の値はハード上限で飽和させ、保持しない（fail-closed）。
+    pub fn new(per_tenant: usize, public: usize) -> Self {
+        Self {
+            per_tenant: per_tenant.clamp(MIN_SCHEMA_LIMIT, MAX_CATALOG_OBJECTS),
+            public: public.clamp(MIN_SCHEMA_LIMIT, MAX_CATALOG_OBJECTS),
+        }
+    }
+
+    /// テナントの全 SCHEMA 配下の合計の上限。
+    pub fn per_tenant(&self) -> usize {
+        self.per_tenant
+    }
+
+    /// 共有の `public` の上限。
+    pub fn public(&self) -> usize {
+        self.public
+    }
+}
+
+/// スキーマ系の上限の設定値。フィールドは非公開で、[`SchemaLimits::new`] は
+/// ハード上限で飽和させるため範囲外の値を保持しない。`Default` はすべて
 /// ハード上限と同値＝現行挙動。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SchemaLimits {
     max_table_columns: usize,
     max_array_elements: u32,
     max_enum_labels: usize,
+    object_counts: ObjectCountLimits,
 }
 
 impl Default for SchemaLimits {
@@ -36,6 +76,7 @@ impl Default for SchemaLimits {
             max_table_columns: MAX_COLUMN_COUNT,
             max_array_elements: MAX_ARRAY_ELEMENTS,
             max_enum_labels: MAX_ENUM_LABELS,
+            object_counts: ObjectCountLimits::default(),
         }
     }
 }
@@ -48,7 +89,19 @@ impl SchemaLimits {
             max_table_columns: max_table_columns.clamp(MIN_SCHEMA_LIMIT, MAX_COLUMN_COUNT),
             max_array_elements: max_array_elements.clamp(1, MAX_ARRAY_ELEMENTS),
             max_enum_labels: max_enum_labels.clamp(MIN_SCHEMA_LIMIT, MAX_ENUM_LABELS),
+            object_counts: ObjectCountLimits::default(),
         }
+    }
+
+    /// オブジェクト数の上限を差し替える。
+    pub fn with_object_counts(mut self, object_counts: ObjectCountLimits) -> Self {
+        self.object_counts = object_counts;
+        self
+    }
+
+    /// テナント／`public` ごとのオブジェクト数の上限。
+    pub fn object_counts(&self) -> ObjectCountLimits {
+        self.object_counts
     }
 
     /// 1 テーブルの列数（ADD COLUMN では物理スロット数＝生存列＋墓標）の上限。
@@ -108,6 +161,18 @@ pub fn validate_max_enum_labels(value: usize) -> Result<usize, SchemaLimitOutOfR
     validate_in(value, MAX_ENUM_LABELS)
 }
 
+/// テナントごとのオブジェクト数上限の設定値を `1..=MAX_CATALOG_OBJECTS` で検証する単一情報源。
+pub fn validate_max_catalog_objects_per_tenant(
+    value: usize,
+) -> Result<usize, SchemaLimitOutOfRange> {
+    validate_in(value, MAX_CATALOG_OBJECTS)
+}
+
+/// `public` のオブジェクト数上限の設定値を `1..=MAX_CATALOG_OBJECTS` で検証する単一情報源。
+pub fn validate_max_public_catalog_objects(value: usize) -> Result<usize, SchemaLimitOutOfRange> {
+    validate_in(value, MAX_CATALOG_OBJECTS)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -148,6 +213,26 @@ mod tests {
     fn error_display_has_only_value_and_range() {
         let e = validate_max_table_columns(0).unwrap_err();
         assert_eq!(e.to_string(), "value 0 is out of range 1..=256");
+    }
+
+    #[test]
+    fn object_counts_validate_and_saturate() {
+        let d = SchemaLimits::default().object_counts();
+        assert_eq!((d.per_tenant(), d.public()), (10_000, 10_000));
+        for validate in [
+            validate_max_catalog_objects_per_tenant,
+            validate_max_public_catalog_objects,
+        ] {
+            assert!(validate(0).is_err());
+            assert_eq!(validate(1), Ok(1));
+            assert_eq!(validate(10_000), Ok(10_000));
+            assert!(validate(10_001).is_err());
+        }
+        assert_eq!(ObjectCountLimits::new(usize::MAX, usize::MAX), d);
+        let low = ObjectCountLimits::new(0, 0);
+        assert_eq!((low.per_tenant(), low.public()), (1, 1));
+        let l = SchemaLimits::default().with_object_counts(low);
+        assert_eq!(l.object_counts(), low);
     }
 
     #[test]

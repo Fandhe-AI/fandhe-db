@@ -1,0 +1,17 @@
+# 保存される定義の式の整数の算術。CHECK・索引・UDF 本体・ポリシーは PG17 との差が残る（受け皿 #4647）
+Q CREATE TABLE c (id int PRIMARY KEY, a int, CHECK (a / 2 = 1))
+Q INSERT INTO c VALUES (1, 2)
+Q INSERT INTO c VALUES (2, 3)
+Q SELECT id FROM c ORDER BY id
+Q CREATE TABLE u (id int PRIMARY KEY, a int, k int)
+Q CREATE UNIQUE INDEX ui ON u ((a / 2))
+Q INSERT INTO u VALUES (1, 2, 7)
+Q INSERT INTO u VALUES (2, 3, 7)
+Q SELECT id FROM u WHERE a / 2 = 1 ORDER BY id
+Q CREATE TABLE pu (id int PRIMARY KEY, a int, k int)
+Q CREATE UNIQUE INDEX pui ON pu (k) WHERE a / 2 = 1
+Q INSERT INTO pu VALUES (1, 2, 7)
+Q INSERT INTO pu VALUES (2, 3, 7)
+Q SELECT id FROM pu WHERE a / 2 = 1 AND k = 7 ORDER BY id
+Q CREATE FUNCTION half(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x / 2'
+Q SELECT half(3)

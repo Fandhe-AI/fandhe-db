@@ -1,8 +1,8 @@
 //! 集計引数の式（算術・関数・CASE）の結合テスト（SQL-57・Issue #1809。関連: SQL-13・SQL-25 (c)・
 //! RLS-7/RLS-8）。
 //!
-//! 期待値は PostgreSQL 17 の意味論に従う固定値（NULL 入力は無視・結果型は式の型。数値式の
-//! 結果型は本エンジンの式エンジン既定の double）。`unique_db_path`＋`CleanupGuard`、
+//! 期待値は PostgreSQL 17 の意味論に従う固定値（NULL 入力は無視・結果型は式の型。整数式の
+//! 集計の結果型は同じ型の列と同じ。Issue #4647）。`unique_db_path`＋`CleanupGuard`、
 //! `EngineCore::execute_sql` の production 経路で検証し、他テナントの Private 行が結果へ
 //! 影響しないこと（RLS）、式経由でも RLS 内部列を参照できないこと、未対応形の fail-closed な
 //! `wire_code` を固定する。
@@ -147,12 +147,27 @@ fn groups(core: &EngineCore, sql: &str) -> Vec<(String, Vec<Cell>)> {
 fn arithmetic_arguments() {
     let (core, path) = build_core("sql57-expr-arith");
     let _g = CleanupGuard(path);
-    assert_eq!(one(&core, "SELECT sum(k * 2) FROM t"), Cell::Float(30.0));
-    assert_eq!(one(&core, "SELECT avg(k + 1) FROM t"), Cell::Float(4.0));
-    assert_eq!(one(&core, "SELECT max(k * 2) FROM t"), Cell::Float(10.0));
+    assert_eq!(
+        one(&core, "SELECT sum(k * 2) FROM t"),
+        Cell::SignedInteger(30)
+    );
+    assert!(matches!(
+        one(&core, "SELECT avg(k + 1) FROM t"),
+        Cell::Numeric(d) if d.to_string() == "4.0000000000000000"
+    ));
+    assert_eq!(
+        one(&core, "SELECT max(k * 2) FROM t"),
+        Cell::SignedInteger(10)
+    );
     // 単項マイナス（集計引数の中でも受理する）。
-    assert_eq!(one(&core, "SELECT sum(-k) FROM t"), Cell::Float(-15.0));
-    assert_eq!(one(&core, "SELECT sum(abs(-k)) FROM t"), Cell::Float(15.0));
+    assert_eq!(
+        one(&core, "SELECT sum(-k) FROM t"),
+        Cell::SignedInteger(-15)
+    );
+    assert_eq!(
+        one(&core, "SELECT sum(abs(-k)) FROM t"),
+        Cell::SignedInteger(15)
+    );
     assert_eq!(
         one(&core, "SELECT count(DISTINCT (k + 1)) FROM t"),
         Cell::Integer(5)
@@ -274,11 +289,11 @@ fn group_by_results() {
         vec![
             (
                 "a".to_string(),
-                vec![text("a"), Cell::Integer(1), Cell::Float(8.0)]
+                vec![text("a"), Cell::Integer(1), Cell::SignedInteger(8)]
             ),
             (
                 "b".to_string(),
-                vec![text("b"), Cell::Integer(1), Cell::Float(14.0)]
+                vec![text("b"), Cell::Integer(1), Cell::SignedInteger(14)]
             ),
             (
                 "c".to_string(),
@@ -286,7 +301,7 @@ fn group_by_results() {
             ),
             (
                 "d".to_string(),
-                vec![text("d"), Cell::Integer(1), Cell::Float(8.0)]
+                vec![text("d"), Cell::Integer(1), Cell::SignedInteger(8)]
             ),
         ]
     );
@@ -358,6 +373,9 @@ fn other_tenant_rows_do_not_affect_results() {
         one(&core, "SELECT count(DISTINCT lower(g)) FROM t"),
         Cell::Integer(4)
     );
-    assert_eq!(one(&core, "SELECT sum(k * 2) FROM t"), Cell::Float(30.0));
+    assert_eq!(
+        one(&core, "SELECT sum(k * 2) FROM t"),
+        Cell::SignedInteger(30)
+    );
     assert_eq!(one(&core, "SELECT max(dt + 1) FROM t"), Cell::Date(19_006));
 }

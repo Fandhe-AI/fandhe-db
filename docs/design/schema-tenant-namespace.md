@@ -603,7 +603,7 @@ ENUM 型を自テナントの SCHEMA 配下に作成・削除できるように�
 - **K10 実行時のエラー**: 解析と実行の間に作成先の SCHEMA が消えた競合は、表・SEQUENCE の作成と同じ `42P01` に写す（名前は内部キーのまま渡し、ctx を持つ入口の出口が公開名へ戻す）
 - **判定順**: 修飾名の解決（`3F000`／`0A000`）は解析段で起こり、`CREATE SEQUENCE nosuch.q` と同じ順（DDL 権限の無いセッションでも同じ）。既存の SCHEMA でも権限の無いセッションは `42501`。他テナントの SCHEMA は不在と同じ応答（照会は `(自テナント, SCHEMA 名)` だけ）
 - **意図的な差**: `public` が隠れた path で未修飾 `DROP TYPE ty` の対象が無いとき、従来どおり `42P01`（PostgreSQL は `42704`。§10 の参照ゲートと同じ fail-closed）
-- **既知の制限**: 型の総数上限（`MAX_ENUM_TYPES`）は表全体の件数で数えるため、全テナントの public 型と SCHEMA 配下の型が共有する。1 テナントが上限を使い切れる点・上限エラーで総数を推測できる点は、既存の共有 public 型と同じ性質で本 Issue で新しく生じるものではない。テナント単位の割り当ては変えない（受け皿 Issue は未起票。起票にはユーザー承認が要る）
+- **既知の制限**: 型の総数上限（`MAX_ENUM_TYPES`）は表全体の件数で数えるため、全テナントの public 型と SCHEMA 配下の型が共有する。1 テナントが上限を使い切れる点・上限エラーで総数を推測できる点は、既存の共有 public 型と同じ性質で本 Issue で新しく生じるものではない。テナント単位の割り当ては #4551 で対応した（下の「追記（Issue #4551）」。上限を下げない既定の構成では共有のまま）
 - **残る未対応**: SCHEMA 配下の型を列型・キャスト・配列要素型で解決すること（#3289）。`DROP TYPE ... CASCADE`・要素つき `CREATE SCHEMA` の `CREATE TYPE` 要素・`ALTER TYPE ... SET SCHEMA`／`ADD VALUE` の SQL 表層・SCHEMA 配下の表の ENUM 列（D7）は既存の fail-closed のまま（受け皿 Issue 未起票。起票にはユーザー承認が要る）
 - **テスト**: `crates/engine/tests/table_rls/table27_enum_schema.rs`（共存・path・CASCADE・RENAME・2 テナント・判定順・未対応の形・上限・拡張クエリ）、`catalog::namespace`・`sql::relation_name`・`sql::search_path`・`catalog::ddl_export` の単体、`crates/wire-server/tests/wire_sql/wire_schema_ddl.rs`（簡易・拡張クエリ。末尾 `;` 付き）。拒否を固定していた `sql_enum_type_ddl.rs`・`table27_schema_objects.rs`・`table27_search_path.rs` は新挙動へ更新した。依存の追加・更新なし
 
@@ -622,7 +622,7 @@ SCHEMA 配下の ENUM 型を、列型（`CREATE TABLE`・`ALTER TABLE .. ADD COL
 - **L9 意図的な差と挙動の変化**: (1) `public` が隠れた path での未修飾の列型名は、path に無ければ `42704`（以前は public の型が黙って引かれていた。拒否側への変更）。`DROP TYPE` の `42P01`（#3288 の意図的な差）は変えない。(2) `::public.<組み込み型>`・列型の `public.<組み込み型>` は修飾なしと同じに受理される（以前は `42601`。拒否側から受理側への変化はこの形だけで、`public.` は裸の名前へ 1 対 1 で置き換わるだけ）。(3) `::pg_catalog.int4` 等は `42601` から `0A000`（D4。拒否のまま）。その後の Issue #4526 で組み込みの型名は受理に変えた（[system-catalog-tenant-boundary.md](system-catalog-tenant-boundary.md)「P1 の実装（#4526）」）。(4) 内部キーの `param` を持つ DB を旧バイナリで開くと、列定義の復号の検証で `CorruptSchema` になる（fail-closed。ビュー本文 D5 の前例に従い格納形式の版は上げない）
 - **一時表**: 一時表の ENUM 列は、型が public でも SCHEMA 配下でも従来どおり `0A000`
 - **NoSQL（HTTP）**: 修飾名を扱わず public の表だけ。public の表は D7 で SCHEMA 配下の型を持てないため、`columns[].type`（種別のみ）・エラー文言へ内部キーは届かない
-- **残る未対応（受け皿 Issue 未起票。起票にはユーザー承認が要る）**: ENUM ⇄ 文字列のキャスト変換本体（SQL-47）、`DROP TYPE ... CASCADE` の SQL 表層、要素つき `CREATE SCHEMA` の `CREATE TYPE` 要素と要素内の `CREATE TABLE` での SCHEMA 配下の型の解決（D8 の実行腕）、`ALTER TYPE ... SET SCHEMA`／`ADD VALUE` の SQL 表層、`CREATE FUNCTION` の引数型・`RETURNS`・PL/pgSQL の `DECLARE` での型名の解決、型の総数上限のテナント単位の割り当て。いずれも従来どおり fail-closed
+- **残る未対応（受け皿 Issue 未起票。起票にはユーザー承認が要る）**: ENUM ⇄ 文字列のキャスト変換本体（SQL-47）、`DROP TYPE ... CASCADE` の SQL 表層、要素つき `CREATE SCHEMA` の `CREATE TYPE` 要素と要素内の `CREATE TABLE` での SCHEMA 配下の型の解決（D8 の実行腕）、`ALTER TYPE ... SET SCHEMA`／`ADD VALUE` の SQL 表層、`CREATE FUNCTION` の引数型・`RETURNS`・PL/pgSQL の `DECLARE` での型名の解決。いずれも従来どおり fail-closed（型の総数上限のテナント単位の割り当ては #4551 で対応した）
 - **テスト**: `crates/engine/tests/table_rls/table27_enum_schema.rs`（列型・ALTER・配列・public との比較・path・D7 両向き・依存・改名・2 テナント・キャスト・一時表・拡張クエリ）、`logical_dump_schema.rs`（DDL 書き出しの往復）、`sql::type_name_position`・`sql::relation_name`・`sql::search_path`・`catalog` の単体、`crates/wire-server/tests/wire_sql/wire_schema_ddl.rs`（簡易・拡張クエリ。末尾 `;` 付き）。拒否を固定していた `unsupported_forms_stay_rejected`・`table27_schema_objects.rs`・`wire_schema_ddl.rs`・`relation_name.rs` の単体は新挙動へ更新した。`table_generation_bump_coverage.rs` の行番号を追随。依存の追加・更新なし
 
 ## 追記（Issue #3287）
@@ -796,3 +796,24 @@ MATERIALIZED VIEW を SCHEMA 配下に置けるようにした（ポインタ: T
 - キーの検証と依存の判定は 1 件ずつ進むため、壊れたエントリと依存の両方があると、`CorruptSchema` より先に `2BP01` が返りうる（どちらも拒否）。
 
 固定テストは `crates/engine/src/catalog/table_count_tests.rs` と `catalog/ddl_export/tests.rs`。
+
+## 追記（Issue #4551）
+
+ENUM 型・ビュー・索引・SEQUENCE・matview の数の上限を、単位ごとに起動時の設定で下げられるようにした（ポインタ: SQL-46・TABLE-27・RLS-7）。起動フラグは [schema-limits-cli.md](schema-limits-cli.md)。
+
+| # | 決定 | 理由 |
+| - | ---- | ---- |
+| D1 | 単位は「テナントの全 SCHEMA の合計」と「共有の `public`」の 2 つ。値は 5 種別それぞれに個別に適用する（合算しない） | `public` は作成者を記録していないため 1 つの単位として扱う |
+| D2 | 値は `schema_limits::ObjectCountLimits`（`1..=10,000` で飽和・既定はハード上限）を `SchemaLimits` に載せて運ぶ | 既存の注入点を使う |
+| D3 | 単位は保存するキーから導く。裸の名前は `public`、`#<id>.` は SCHEMA の所有テナントの全 SCHEMA | 呼び出し側の申告に頼らず、どの経路でも同じ判定になる |
+| D4 | 全体のハード上限は残し、その直後に単位の判定を足す。単位の上限がハード上限以上なら走査しない | 未設定の挙動とコストは変わらない |
+| D5 | 判定は保存と同じ write txn で、合流点が開いている表のキーだけを読み、上限に達したら打ち切る。ID を読めない `#` のキーはどの単位にも数えない | 並行作成で超えない。走査は 10,000 キーで有界 |
+| D6 | 超過は `54000` で、全体上限と同じ固定文言。件数・どちらの上限かを含めない | 他テナントの状態を応答から区別させない |
+| D7 | 公開の `Storage` API と起動時の移行は単位の上限を持たない | 下げた構成での再起動を失敗させない |
+| D8 | 一時表用のコアは単位の上限を引き継がない | 一時 DB はセッション専用で、件数と容量は一時表の上限が抑える |
+| D9 | `SET SCHEMA` に検査を足さない | 受理するのは `ALTER TABLE` だけで、`public` と SCHEMA の間は双方向とも `42501`（本書の設計判断 D7。上の表の D7 ではない）。同一テナントの SCHEMA 間の移動は合計を変えない |
+
+- 上限を下げて再起動しても、既存のオブジェクトは読めて使え、削除できる。上限以上の単位では新規作成だけが `54000`。
+- 上限に達していても、`CREATE OR REPLACE VIEW` の置換と、同名の `IF NOT EXISTS` は成功する。
+- 残る性質: 全テナントと `public` の合計が全体のハード上限に達すると、単位の上限内でも作成は拒否される。分離するには両方のフラグを指定し、「テナント単位の上限 × テナント数 ＋ `public` の上限」を全体の上限以下にする。
+- テスト: `crates/engine/tests/core_misc/object_count_limits.rs`、`schema_limits`・`catalog::object_count` の単体、`crates/wire-server/tests/wire_cli/wire_schema_limits_cli.rs`。

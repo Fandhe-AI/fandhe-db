@@ -65,6 +65,9 @@ const UDF_TYPED_PARAMS_FLAG: u32 = 0x8000_0000;
 /// 立てた定義は、引数の列の後・本体の前に戻り値型の正規綴りを連結する。立てない定義の直列化は
 /// 従来とビット同一。
 const UDF_RETURN_TYPE_FLAG: u32 = 0x4000_0000;
+/// 述語形 DML の `WHERE` の述語数に立てる印（Issue #4647）。述語列の直後に数値リテラルの整数分類
+/// （[`number_literal_form`]）の並びが続くことを示す。述語数は構文段の上限が抑えるため衝突しない。
+const WHERE_LITERAL_FORMS_FLAG: u32 = 0x8000_0000;
 
 /// 操作種別タグ（1 バイト）。同一フィールド列でも操作種別が異なれば必ず異なる
 /// ハッシュになるよう、[`HashInputBuilder::new`] が先頭に埋め込む。
@@ -1880,6 +1883,7 @@ fn update_where_with_tag(
     push_dml_where_predicates(&mut b, where_predicates, udf_registry)?;
     if matches!(tag, OpTag::UpdateWherePartitioned) {
         push_partitioned_time_zone(&mut b, schema)?;
+        push_partitioned_arithmetic_mark(&mut b, where_predicates);
     }
     Ok(b.finish())
 }
@@ -1924,6 +1928,56 @@ fn push_partitioned_time_zone(
         }
     }
     Ok(())
+}
+
+/// Issue #4647 の前に作られた分割実行ジョブのハッシュ（算術の印を持たない）を再現する。
+/// 更新前に中断したジョブの再開の試験だけが使う。
+#[cfg(test)]
+pub(crate) fn partitioned_delete_hash_before_integer_conditions(
+    table: &str,
+    where_predicates: &[crate::sql::allowlist::WherePredicate],
+) -> ContentHash {
+    let mut b = HashInputBuilder::new(OpTag::DeleteWherePartitioned);
+    b.push_bytes(table.as_bytes()).expect("table");
+    push_dml_where_predicates(
+        &mut b,
+        where_predicates,
+        &crate::sql::udf_call::UdfRegistry::default(),
+    )
+    .expect("predicates");
+    b.finish()
+}
+
+/// 分割実行の `WHERE` に、整数の計算を揃えた Issue #4647 で結果が変わりうる式がある文だけ、ハッシュの
+/// 入力に印を足す。更新の前に中断したジョブを続きから実行すると、カーソルの前後で計算の違う行を変更する。
+/// 印の無い記録とは内容が一致しないため、再送は `22023` で止まる（取り消しはハッシュを使わない）。
+fn push_partitioned_arithmetic_mark(
+    b: &mut HashInputBuilder,
+    predicates: &[crate::sql::allowlist::WherePredicate],
+) {
+    use crate::sql::udf_call::{BinOp, Expr};
+    let mut found = false;
+    for pred in predicates {
+        visit_predicate_exprs(pred, &mut |expr| {
+            visit_exprs(expr, false, &mut |e, _| {
+                found |= match e {
+                    Expr::Binary { op, .. } => matches!(
+                        op,
+                        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem
+                    ),
+                    // 分岐の型を揃える変換と、整数の `abs` の範囲検査が加わった。
+                    Expr::Case { .. } | Expr::Coalesce(_) => true,
+                    Expr::Call { name, .. } => ["abs", "greatest", "least"]
+                        .iter()
+                        .any(|f| name.eq_ignore_ascii_case(f)),
+                    _ => false,
+                };
+            });
+        });
+    }
+    if found {
+        b.push_u8(0xA2);
+    }
 }
 
 /// 分割実行版述語つき `UPDATE ... WHERE`（Issue #1127。ADR
@@ -2037,6 +2091,7 @@ fn delete_where_with_tag(
     push_dml_where_predicates(&mut b, where_predicates, udf_registry)?;
     if let Some(schema) = schema {
         push_partitioned_time_zone(&mut b, schema)?;
+        push_partitioned_arithmetic_mark(&mut b, where_predicates);
     }
     Ok(b.finish())
 }
@@ -2244,6 +2299,18 @@ fn push_dml_where_predicates(
     let predicates: Vec<&crate::sql::allowlist::WherePredicate> =
         predicates.iter().filter(|p| !is_marker(p)).collect();
     let count = u32::try_from(predicates.len()).map_err(|_| dml_hash_field_too_large())?;
+    // `a / 2`（整数除算）と `a / 2.0`（倍精度）は結果が違うのに、[`push_dml_expr`] は `2` と `2.0` を同じ
+    // バイト列にする。算術などの中に「整数値なのに整数形でない」リテラルがある文だけ、全リテラルの分類を
+    // 足して区別する（それ以外の文のバイト列は変えず、既存の台帳との再送照合を保つ。Issue #4647）。
+    let mut forms = LiteralForms::default();
+    for pred in &predicates {
+        collect_literal_forms(pred, &mut forms);
+    }
+    let count = if forms.ambiguous {
+        count | WHERE_LITERAL_FORMS_FLAG
+    } else {
+        count
+    };
     b.push_raw(&count.to_le_bytes());
 
     // 参照 UDF 集合（名前の辞書順。ADR §4.4.1「5. 決定的な順序」）。
@@ -2252,6 +2319,10 @@ fn push_dml_where_predicates(
 
     for pred in predicates {
         push_dml_where_predicate(b, pred, udf_registry, &mut referenced)?;
+    }
+    if forms.ambiguous {
+        b.push_bytes(&forms.classes)
+            .map_err(|_| dml_hash_field_too_large())?;
     }
 
     // 参照 UDF 定義セクション（ADR §4.4.1「6.」）。参照 UDF が無ければ件数
@@ -2310,6 +2381,51 @@ fn push_dml_where_predicates(
     }
 
     Ok(())
+}
+
+/// `WHERE` の、型の決まり方が字面で変わる位置にある数値リテラルの分類（[`push_dml_where_predicates`]）。
+#[derive(Default)]
+struct LiteralForms {
+    /// 出現順の [`number_literal_form`]。
+    classes: Vec<u8>,
+    /// `2.0` のように、整数リテラルと同じバイト列になるのに整数でないものを含むか。
+    ambiguous: bool,
+}
+
+/// 述語 1 つの式から [`LiteralForms`] を集める。部分クエリは字面のトークン列で直列化されるので対象外。
+fn collect_literal_forms(pred: &crate::sql::allowlist::WherePredicate, out: &mut LiteralForms) {
+    visit_predicate_exprs(pred, &mut |expr| {
+        visit_exprs(expr, false, &mut |e, typed_position| {
+            let (crate::sql::udf_call::Expr::Number(raw), true) = (e, typed_position) else {
+                return;
+            };
+            let form = number_literal_form(raw);
+            out.classes.push(form);
+            // 2^63 以上は整数形でも整数型にならず、字面の違いが計算を変えない。
+            out.ambiguous |= form == 0
+                && crate::sql::udf_call::parse_number_literal(raw)
+                    .is_ok_and(|v| v.fract() == 0.0 && v.abs() < 9_223_372_036_854_775_808.0);
+        });
+    });
+}
+
+/// 述語に直接書かれた式を順に `f` へ渡す（`NOT`・`OR` の内側を含み、部分クエリの内側を含まない）。
+fn visit_predicate_exprs(
+    pred: &crate::sql::allowlist::WherePredicate,
+    f: &mut dyn FnMut(&crate::sql::udf_call::Expr),
+) {
+    use crate::sql::allowlist::WherePredicate;
+    match pred {
+        WherePredicate::Expression(expr) | WherePredicate::Prefix { lhs: expr, .. } => f(expr),
+        WherePredicate::RowCompare { lhs, rhs, .. } => lhs.iter().chain(rhs).for_each(f),
+        WherePredicate::Not(inner) => visit_predicate_exprs(inner, f),
+        WherePredicate::Or(branches) => {
+            for p in branches.iter().flatten() {
+                visit_predicate_exprs(p, f);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// [`push_dml_where_predicates`] が各述語 1 個ぶんを直列化する再帰本体
@@ -2782,95 +2898,116 @@ fn f64_round_trips_decimal(v: f64, raw: &str) -> bool {
 /// リテラルを f64 へ正規化するため `2` と `2.0` が同一バイト列になるが、SET の束縛段
 /// （`bind_projection_expr`）は字面から整数算術（`n / 2` は整数除算）と倍精度算術
 /// （`n / 2.0`）を区別する。式違いを同一ハッシュ（再送扱いの `23505`）にしないよう、
-/// 構文木の直列化に続けて、前置き順の各数値リテラルの整数分類（0=整数形でない・
-/// 1=int4・2=int8）を追記する。WHERE 経路の既存ハッシュは変えない。
+/// 構文木の直列化に続けて、前置き順の各数値リテラルの整数分類（[`number_literal_form`]）を
+/// 追記する。WHERE は区別が要る文だけに足す（[`push_dml_where_predicates`]）。
 fn push_set_expr(
     b: &mut HashInputBuilder,
     expr: &crate::sql::udf_call::Expr,
 ) -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
-    use crate::sql::udf_call::{Expr, NumericKind};
-
     push_dml_expr(b, expr, None)?;
-    fn walk(b: &mut HashInputBuilder, expr: &Expr) {
-        match expr {
-            Expr::Number(raw) => {
-                b.push_u8(match crate::sql::udf_call::classify_integer_literal(raw) {
-                    None => 0,
-                    Some((_, NumericKind::Int4)) => 1,
-                    Some(_) => 2,
-                });
-            }
-            Expr::Call { args, .. } | Expr::Coalesce(args) => {
-                args.iter().for_each(|a| walk(b, a));
-            }
-            Expr::Binary { lhs, rhs, .. }
-            | Expr::NullIf(lhs, rhs)
-            | Expr::IsDistinctFrom { lhs, rhs, .. }
-            | Expr::RegexMatch {
-                lhs, pattern: rhs, ..
-            }
-            | Expr::JsonAccess { lhs, rhs, .. }
-            | Expr::VectorDistance { lhs, rhs, .. } => {
-                walk(b, lhs);
-                walk(b, rhs);
-            }
-            Expr::Collate { expr, .. } | Expr::Cast { expr, .. } => walk(b, expr),
-            Expr::ArrayConstructor(items) => items.iter().for_each(|e| walk(b, e)),
-            Expr::Quantified { lhs, rhs, .. } => {
-                walk(b, lhs);
-                walk(b, rhs);
-            }
-            Expr::Subscript { base, subscript } => {
-                use crate::sql::udf_call::ArraySubscript;
-                walk(b, base);
-                match subscript {
-                    ArraySubscript::Index(i) => walk(b, i),
-                    ArraySubscript::Slice { lo, hi } => {
-                        for e in [lo, hi].into_iter().flatten() {
-                            walk(b, e);
-                        }
-                    }
-                }
-            }
-            Expr::SqlJsonQuery(q) => {
-                walk(b, &q.context);
-                walk(b, &q.path);
-                q.passing.iter().for_each(|(_, e)| walk(b, e));
-                for beh in [&q.on_empty, &q.on_error].into_iter().flatten() {
-                    if let crate::sql::udf_call::SqlJsonBehavior::Default(e) = beh {
-                        walk(b, e);
-                    }
-                }
-            }
-            Expr::Case {
-                operand,
-                whens,
-                else_result,
-            } => {
-                if let Some(o) = operand {
-                    walk(b, o);
-                }
-                for (c, r) in whens {
-                    walk(b, c);
-                    walk(b, r);
-                }
-                if let Some(e) = else_result {
-                    walk(b, e);
-                }
-            }
-            Expr::String(_)
-            | Expr::Ident(_)
-            | Expr::Null
-            | Expr::DateLiteral(_)
-            | Expr::TimestampLiteral(_)
-            | Expr::IntervalLiteral(_)
-            | Expr::TimeLiteral(_)
-            | Expr::TimestampTzLiteral { .. }
-            | Expr::ValueFunction { .. } => {}
+    visit_exprs(expr, false, &mut |e, _| {
+        if let crate::sql::udf_call::Expr::Number(raw) = e {
+            b.push_u8(number_literal_form(raw));
         }
-    }
-    walk(b, expr);
+    });
     Ok(())
+}
+
+/// 数値リテラルの字面の整数分類（0=整数形でない・1=int4・2=int8）。
+fn number_literal_form(raw: &str) -> u8 {
+    use crate::sql::udf_call::NumericKind;
+    match crate::sql::udf_call::classify_integer_literal(raw) {
+        None => 0,
+        Some((_, NumericKind::Int4)) => 1,
+        Some(_) => 2,
+    }
+}
+
+/// `expr` とその部分式を前置き順に `f(式, 型の決まる位置か)` へ渡す。型の決まる位置は、算術・関数・
+/// 条件式の内側（整数形か小数形かで結果の型が変わる位置）で、比較の直接の被演算子は含まない。
+/// `typed_position` は `expr` 自身がその内側にあるか。
+fn visit_exprs(
+    expr: &crate::sql::udf_call::Expr,
+    typed_position: bool,
+    f: &mut dyn FnMut(&crate::sql::udf_call::Expr, bool),
+) {
+    use crate::sql::udf_call::{ArraySubscript, BinOp, Expr, SqlJsonBehavior};
+    f(expr, typed_position);
+    let mut inner = |e: &Expr| visit_exprs(e, true, f);
+    match expr {
+        Expr::Call { args, .. } | Expr::Coalesce(args) => args.iter().for_each(inner),
+        Expr::Binary { op, lhs, rhs } => {
+            let arithmetic = matches!(
+                op,
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem
+            );
+            for e in [lhs, rhs] {
+                visit_exprs(e, typed_position || arithmetic, f);
+            }
+        }
+        Expr::IsDistinctFrom { lhs, rhs, .. } => {
+            for e in [lhs, rhs] {
+                visit_exprs(e, typed_position, f);
+            }
+        }
+        Expr::NullIf(lhs, rhs)
+        | Expr::RegexMatch {
+            lhs, pattern: rhs, ..
+        }
+        | Expr::JsonAccess { lhs, rhs, .. }
+        | Expr::VectorDistance { lhs, rhs, .. }
+        | Expr::Quantified { lhs, rhs, .. } => {
+            inner(lhs);
+            inner(rhs);
+        }
+        Expr::Collate { expr, .. } | Expr::Cast { expr, .. } => inner(expr),
+        Expr::ArrayConstructor(items) => items.iter().for_each(inner),
+        Expr::Subscript { base, subscript } => {
+            inner(base);
+            match subscript {
+                ArraySubscript::Index(i) => inner(i),
+                ArraySubscript::Slice { lo, hi } => {
+                    [lo, hi].into_iter().flatten().for_each(|e| inner(e));
+                }
+            }
+        }
+        Expr::SqlJsonQuery(q) => {
+            inner(&q.context);
+            inner(&q.path);
+            q.passing.iter().for_each(|(_, e)| inner(e));
+            for behavior in [&q.on_empty, &q.on_error].into_iter().flatten() {
+                if let SqlJsonBehavior::Default(e) = behavior {
+                    inner(e);
+                }
+            }
+        }
+        Expr::Case {
+            operand,
+            whens,
+            else_result,
+        } => {
+            if let Some(o) = operand {
+                inner(o);
+            }
+            for (c, r) in whens {
+                inner(c);
+                inner(r);
+            }
+            if let Some(e) = else_result {
+                inner(e);
+            }
+        }
+        Expr::Number(_)
+        | Expr::String(_)
+        | Expr::Ident(_)
+        | Expr::Null
+        | Expr::DateLiteral(_)
+        | Expr::TimestampLiteral(_)
+        | Expr::IntervalLiteral(_)
+        | Expr::TimeLiteral(_)
+        | Expr::TimestampTzLiteral { .. }
+        | Expr::ValueFunction { .. } => {}
+    }
 }
 
 /// `Expr` をタグ付き前置順で直列化する（ADR §4.4）。`params` が `Some` の場合、
@@ -6608,6 +6745,64 @@ mod tests {
         assert_eq!(hash(&div("2")), hash(&div("2")));
     }
 
+    /// `WHERE` の算術の中の `2` と `2.0` は計算が違うため別の内容にする（Issue #4647）。小数形を算術に
+    /// 含まない文のバイト列は変えず、既存の台帳の再送を照合できる。
+    #[test]
+    fn where_hash_distinguishes_integer_and_decimal_literals_in_arithmetic() {
+        use crate::sql::allowlist::WherePredicate;
+        use crate::sql::udf_call::{BinOp, Expr, UdfRegistry};
+        let num = |s: &str| Expr::Number(s.to_string());
+        let bin = |op, l: Expr, r: Expr| Expr::Binary {
+            op,
+            lhs: Box::new(l),
+            rhs: Box::new(r),
+        };
+        let col = || Expr::Ident("a".to_string());
+        let hash = |preds: &[WherePredicate]| {
+            for_delete_where("t", preds, &UdfRegistry::default()).expect("hash")
+        };
+        let cond = |divisor: &str, rhs: &str| {
+            WherePredicate::Expression(bin(
+                BinOp::Eq,
+                bin(BinOp::Div, col(), num(divisor)),
+                num(rhs),
+            ))
+        };
+        let base = hash(&[cond("2", "1")]);
+        assert_ne!(base, hash(&[cond("2.0", "1")]));
+        assert_ne!(base, hash(&[cond("2e0", "1")]));
+        // 比較の右辺の字面は計算を変えない。
+        assert_eq!(base, hash(&[cond("2", "1.0")]));
+        // 入れ子の述語・条件式の内側も区別する。
+        let not = |p| [WherePredicate::Not(Box::new(p))];
+        assert_ne!(hash(&not(cond("2", "1"))), hash(&not(cond("2.0", "1"))));
+        let or = |d: &str| {
+            [WherePredicate::Or(vec![
+                vec![cond(d, "1")],
+                vec![cond("3", "1")],
+            ])]
+        };
+        assert_ne!(hash(&or("2")), hash(&or("2.0")));
+        let coalesce = |d: &str| {
+            let lhs = Expr::Coalesce(vec![col(), num(d)]);
+            [WherePredicate::Expression(bin(BinOp::Eq, lhs, num("1")))]
+        };
+        assert_ne!(hash(&coalesce("2")), hash(&coalesce("2.0")));
+
+        // 印を足さない文は、述語数 → 述語の従来のレイアウトのまま。
+        let mut legacy = HashInputBuilder::new(OpTag::DeleteWhere);
+        legacy.push_bytes(b"t").expect("push");
+        legacy.push_raw(&1u32.to_le_bytes());
+        legacy.push_u8(4);
+        push_dml_expr(
+            &mut legacy,
+            &bin(BinOp::Eq, bin(BinOp::Div, col(), num("2")), num("1")),
+            None,
+        )
+        .expect("push");
+        assert_eq!(base, legacy.finish());
+    }
+
     /// f64 で往復できる数値リテラル（小数・指数表記・先頭ドット
     /// 形を含む）は従来どおりタグ 1＋f64 ビット列で直列化され、既存の台帳ハッシュを変えない。
     /// f64 で往復できない十進値（`1` と `1.0000000000000001` 等）と 2^53 超の整数は
@@ -6815,6 +7010,56 @@ mod tests {
         expected_part.push_bytes(b"t").expect("push");
         push_dml_where_predicates(&mut expected_part, &predicates, &registry).expect("push");
         assert_eq!(part_del, expected_part.finish());
+    }
+
+    /// 分割版だけ、整数の計算で結果が変わりうる `WHERE` に印を足す（Issue #4647）。計算を含まない
+    /// 条件と原子版のハッシュは変えない。
+    #[test]
+    fn partitioned_hash_marks_conditions_with_arithmetic() {
+        use crate::sql::allowlist::WherePredicate;
+        use crate::sql::udf_call::{BinOp, Expr, UdfRegistry};
+        let registry = UdfRegistry::default();
+        let schema = crate::catalog::TableSchema::new(String::new(), Vec::new());
+        let ident = || Expr::Ident("n".to_string());
+        let number = || Expr::Number("2".to_string());
+        let binary = |op, lhs, rhs| Expr::Binary {
+            op,
+            lhs: Box::new(lhs),
+            rhs: Box::new(rhs),
+        };
+        let equals = |lhs| WherePredicate::Expression(binary(BinOp::Eq, lhs, number()));
+        let call = |name: &str| Expr::Call {
+            name: name.to_string(),
+            args: vec![ident()],
+        };
+        let half = || equals(binary(BinOp::Div, ident(), number()));
+        let cases = [
+            (half(), true),
+            (WherePredicate::Not(Box::new(half())), true),
+            (
+                WherePredicate::Or(vec![vec![equals(ident())], vec![half()]]),
+                true,
+            ),
+            (equals(Expr::Coalesce(vec![ident(), number()])), true),
+            (equals(call("ABS")), true),
+            (equals(ident()), false),
+            (equals(call("lower")), false),
+        ];
+        for (pred, marked) in cases {
+            let predicates = [pred];
+            let hash = for_delete_where_partitioned("t", &predicates, &registry, &schema)
+                .expect("partitioned hash");
+            let before = partitioned_delete_hash_before_integer_conditions("t", &predicates);
+            assert_eq!(hash != before, marked, "{predicates:?}");
+            let mut atomic = HashInputBuilder::new(OpTag::DeleteWhere);
+            atomic.push_bytes(b"t").expect("push");
+            push_dml_where_predicates(&mut atomic, &predicates, &registry).expect("push");
+            assert_eq!(
+                for_delete_where("t", &predicates, &registry).expect("atomic hash"),
+                atomic.finish(),
+                "{predicates:?}"
+            );
+        }
     }
 
     // --- Issue #1544: SET 右辺式の content_hash（SQL-45 のポインタ） ------------

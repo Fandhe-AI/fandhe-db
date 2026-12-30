@@ -1836,9 +1836,10 @@ pub struct EngineCore {
     /// 差し替えは [`Self::with_dml_limits`] のみ。`crate::sql::parser::DmlLimits`
     /// モジュールドキュメント参照。
     dml_limits: crate::sql::parser::DmlLimits,
-    /// スキーマ定義系 3 上限（列数・配列要素数・ENUM ラベル数。Issue #1548）。
+    /// スキーマ定義系の上限（列数・配列要素数・ENUM ラベル数・オブジェクト数。#1548・#4551）。
     /// 差し替えは [`Self::with_schema_limits`] のみ（起動時 1 回）。定義が増える DDL の
-    /// 実行段（`sql::ddl`）にだけ効き、永続化済みデータの読み出しには効かない。
+    /// 実行段（`sql::ddl`）に効き、オブジェクト数の上限はカタログの write txn と matview の
+    /// 作成経路で判定する。永続化済みデータの読み出しには効かない。
     schema_limits: crate::schema_limits::SchemaLimits,
     /// 1 文あたりの総走査行数上限（Issue #1549。起動時 CLI `--max-scanned-rows`）。
     /// 差し替えは [`Self::with_scan_limits`] のみ（起動時 1 回）。原子経路の述語形
@@ -3856,6 +3857,22 @@ fn attach_public_qualified(
     }
 }
 
+impl ParsedSql {
+    /// 結果をそのままクライアントへ返す最上位の `SELECT` の集計を、PostgreSQL と同じ型で計算する
+    /// （Issue #4647）。文の解析の入口のうち、利用者が送った文を解析するもの（[`EngineCore::parse_sql`]・
+    /// 簡易クエリ・拡張クエリの Parse／Bind／Describe）だけが呼ぶ（[`EngineCore::execute_sql`] は文へ直接印を
+    /// 付ける）。関数・トリガの本文、カーソル、`COPY`、`EXPLAIN`、書き込みの元は呼ばないか対象にならず、
+    /// 以前と同じ倍精度のまま。
+    /// Describe と実行は同じ印を読む。
+    fn use_typed_aggregates(&mut self) {
+        match self {
+            ParsedSql::Statement(s) => s.use_typed_aggregates(),
+            ParsedSql::SessionRouted(r) => r.inner_mut().use_typed_aggregates(),
+            _ => {}
+        }
+    }
+}
+
 /// 結合 DML の `RETURNING` の距離項目のうち右辺が `$n` のものへ印を付ける（Parse のダミー文だけ）。
 fn mark_returning_placeholders(parsed: &mut ParsedSql, tokens: &[crate::sql::lexer::Token]) {
     let returning = match parsed {
@@ -4869,16 +4886,17 @@ impl EngineCore {
         self
     }
 
-    /// スキーマ定義系 3 上限（[`crate::schema_limits::SchemaLimits`]）を差し替えた
-    /// ビルダーを返す（Issue #1548）。`wire-server` の起動時 CLI フラグ
-    /// （`--max-table-columns`・`--max-array-elements`・`--max-enum-labels`）から
-    /// のみ呼ぶ。未呼び出しならハード上限と同値の既定（現行挙動）。
+    /// スキーマ定義系の上限（[`crate::schema_limits::SchemaLimits`]）を差し替えた
+    /// ビルダーを返す（Issue #1548・#4551）。`wire-server` の起動時 CLI フラグ
+    /// （`--max-table-columns`・`--max-array-elements`・`--max-enum-labels`・
+    /// `--max-catalog-objects-per-tenant`・`--max-public-catalog-objects`）の反映に使う。
+    /// 未呼び出しならハード上限と同値の既定（現行挙動）。
     pub fn with_schema_limits(mut self, limits: crate::schema_limits::SchemaLimits) -> Self {
         self.schema_limits = limits;
         self
     }
 
-    /// 現在のスキーマ定義系 3 上限（Issue #1548）。
+    /// 現在のスキーマ定義系の上限（Issue #1548・#4551）。
     pub fn schema_limits(&self) -> crate::schema_limits::SchemaLimits {
         self.schema_limits
     }
@@ -6295,12 +6313,15 @@ impl EngineCore {
         let resolver = self.schema_resolver(ctx);
         let resolved_tokens =
             crate::sql::relation_name::tokenize_resolved_with(sql, false, Some(&resolver))?;
-        match crate::sql::allowlist::validate_session_sql_tokens(
+        let mut stmt = crate::sql::allowlist::validate_session_sql_tokens(
             &resolved_tokens,
             &self.storage,
             0,
             self.nesting_limits,
-        )? {
+        )?;
+        // 結果をそのまま返す最上位の文（`ParsedSql::use_typed_aggregates` と同じ扱い。Issue #4647）。
+        stmt.use_typed_aggregates();
+        match stmt {
             crate::sql::allowlist::Statement::SetSearchMode { .. } => {
                 Err(crate::sql::allowlist::SqlSurfaceError::unsupported(
                     "SET search_mode requires a session-aware entry point",
@@ -6934,7 +6955,9 @@ impl EngineCore {
         sql: &str,
     ) -> Result<ParsedSql, crate::sql::allowlist::SqlSurfaceError> {
         let tokens = crate::sql::cursor::tokenize_marked_motion(sql, &self.result_limits)?;
-        self.parse_tokens(tokens)
+        let mut parsed = self.parse_tokens(tokens)?;
+        parsed.use_typed_aggregates();
+        Ok(parsed)
     }
 
     /// TABLE-18・SQL-23・TASK-205（Issue #909）: `INSERT`／`TRUNCATE`／
@@ -11659,6 +11682,7 @@ impl EngineCore {
             // 実行は `dummy_parsed` を複製するため、ここで保持して実行時の衝突検査を通す。
             attach_public_qualified(&mut parsed, &public_qualified, create_public);
             mark_returning_placeholders(&mut parsed, &tokens);
+            parsed.use_typed_aggregates();
             parsed
         };
         // Issue #2437・WIRE-24 (1)(5): 宣言型と文脈の型の変換可否は、構造検証 parse の成功後に
@@ -12388,6 +12412,7 @@ impl EngineCore {
         // 簡易クエリ経路（`execute_sql_in_txn`）と検証の参照時点を揃える。
         let substituted = Self::normalize_row_count_clauses(substituted)?;
         let mut parsed = self.parse_tokens_r(substituted, None, read_snap)?;
+        parsed.use_typed_aggregates();
         attach_public_qualified(
             &mut parsed,
             &prepared.public_qualified,
@@ -13183,7 +13208,11 @@ impl EngineCore {
                 let outcome = if stmt.or_replace() {
                     self.create_or_replace_view_in_session(session, stmt)?
                 } else {
-                    crate::sql::ddl::execute_create_view(&self.storage, stmt)?
+                    crate::sql::ddl::execute_create_view(
+                        &self.storage,
+                        stmt,
+                        self.schema_limits.object_counts(),
+                    )?
                 };
                 Ok(crate::sql::SqlOutcome::CreateView(outcome))
             }
@@ -13262,7 +13291,12 @@ impl EngineCore {
                         pending,
                     ));
                 }
-                let outcome = crate::sql::ddl::execute_create_index(&self.storage, ctx, stmt)?;
+                let outcome = crate::sql::ddl::execute_create_index(
+                    &self.storage,
+                    ctx,
+                    stmt,
+                    self.schema_limits.object_counts(),
+                )?;
                 Ok(crate::sql::SqlOutcome::CreateIndex(outcome))
             }
             ParsedSql::DropIndex(stmt) => {
@@ -13307,7 +13341,11 @@ impl EngineCore {
                 // 作成者の `SEQUENCES` の既定権限（`ALTER DEFAULT PRIVILEGES`、Issue #2237）を作成と同じ write txn で
                 // 初期 ACL へ適用するため、作成の直前に作成者を予約する（SEQUENCE は所有者行を持たない）。
                 let _owner_guard = self.arm_created_relation_owner(ctx, session, stmt.name());
-                let outcome = crate::sql::ddl::execute_create_sequence(&self.storage, stmt)?;
+                let outcome = crate::sql::ddl::execute_create_sequence(
+                    &self.storage,
+                    stmt,
+                    self.schema_limits.object_counts(),
+                )?;
                 Ok(crate::sql::SqlOutcome::CreateSequence(outcome))
             }
             ParsedSql::DropSequence(stmt) => {
@@ -13685,7 +13723,7 @@ impl EngineCore {
         }
         // 定数式の畳み込み（INSERT VALUES・DEFAULT）は parse 中に行われるため、セッション
         // TimeZone を parse 区間へも張る（ゾーン無し `TIMESTAMPTZ` リテラル・`AT LOCAL`。Issue #1576）。
-        let parsed = {
+        let mut parsed = {
             let _session_tz_scope = session_time_zone_scope(session);
             let resolver = self.schema_resolver_for(ctx, session);
             // Tx 外の解析（重ね見なし）なので点照会の窓口は要らない。
@@ -13699,6 +13737,7 @@ impl EngineCore {
                 None,
             )?
         };
+        parsed.use_typed_aggregates();
         // 一時カタログに対する細かいゲートは上の parse で通過済みのため、粗いゲートを持たない
         // 内部版を呼ぶ（TABLE-44・Issue #1681）。
         let access_mode = crate::sql::transaction::session_access_mode(session);
@@ -14036,7 +14075,10 @@ impl EngineCore {
                 }
             })();
             match parsed {
-                Ok(parsed) => parsed,
+                Ok(mut parsed) => {
+                    parsed.use_typed_aggregates();
+                    parsed
+                }
                 Err(e) => {
                     // 点照会の読み取り失敗（`XX000`）は復帰不可に倒す（走査を `enter` で行っていた時と同じ。Issue #3633）。
                     txn.fail_for(&e);
@@ -15912,6 +15954,7 @@ impl EngineCore {
         let _session_tz_scope = session_time_zone_scope(session);
         let tokens = Self::normalize_row_count_clauses(dummy_tokens)?;
         let mut parsed = self.parse_tokens_r(tokens, None, Some(snap))?;
+        parsed.use_typed_aggregates();
         attach_public_qualified(
             &mut parsed,
             &prepared.public_qualified,
@@ -16182,6 +16225,7 @@ impl EngineCore {
                 plan.old.as_ref(),
                 plan.fingerprint.as_deref(),
                 plan.appends_columns,
+                self.schema_limits.object_counts(),
             ) {
                 Ok(outcome) => return Ok(outcome),
                 Err(CatalogError::ViewDefinitionChanged(_)) => continue,

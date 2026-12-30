@@ -75,10 +75,10 @@ fn sql3209_expression_inputs_match_column_inputs() {
     let (core, _g) = open("sql3209-expr");
     seed(&core, "alice", 1);
     let all = |sql: &str| run(&core, "alice", sql).expect(sql);
-    // i = {10, NULL, 20}。式入力は NULL 行を飛ばし、拡幅後の Float で集計される。
+    // i = {10, NULL, 20}。式入力は NULL 行を飛ばし、同じ型の列と同じく整数で集計される（Issue #4647）。
     assert_eq!(
         all("SELECT SUM(i + 1), COUNT(i + 1), MIN(i + 1), MAX(i + 1) FROM t"),
-        "[Float(32.0), Integer(2), Float(11.0), Float(21.0)]"
+        "[SignedInteger(32), Integer(2), SignedInteger(11), SignedInteger(21)]"
     );
     assert_eq!(all("SELECT AVG(d * 2) FROM t"), "[Float(6.0)]");
     // 空集合: COUNT は 0、SUM は NULL。
@@ -96,7 +96,7 @@ fn sql3209_window_aggregate_through_entry_point() {
         "SELECT SUM(i + 1) OVER () FROM t ORDER BY id",
     )
     .expect("w");
-    assert_eq!(w.matches("Float(32.0)").count(), 3, "{w}");
+    assert_eq!(w.matches("SignedInteger(32)").count(), 3, "{w}");
     let w = run(&core, "alice", "SELECT SUM(i) OVER () FROM t ORDER BY id").expect("w");
     assert!(w.contains("30"), "{w}");
 }
@@ -113,7 +113,17 @@ fn sql3209_wide_integer_sums_widen_without_wrapping() {
         )
         .expect("seed");
     }
-    assert!(run(&core, "alice", "SELECT SUM(i + 1) FROM t").is_ok());
+    // 式の値は i32 の範囲で計算し、合計だけを拡幅する（PostgreSQL 17 で実測。Issue #4647）。
+    assert_eq!(
+        run(&core, "alice", "SELECT SUM(i + 1) FROM t")
+            .expect_err("i + 1 exceeds integer")
+            .wire_code(),
+        "22003"
+    );
+    assert_eq!(
+        run(&core, "alice", "SELECT SUM(i - 1) FROM t").expect("sum i - 1"),
+        "[SignedInteger(4294967292)]"
+    );
     // BIGINT 最大値 2 行の SUM は i64 を超えるが、エラーにも wrap にもならず Numeric へ拡幅される。
     assert_eq!(
         run(&core, "alice", "SELECT SUM(b) FROM t").expect("sum b"),
@@ -130,9 +140,9 @@ fn sql3209_tenant_boundary_holds_for_expression_and_window() {
     seed(&core, "alice", 1);
     seed(&core, "bob", 100);
     let a = run(&core, "alice", "SELECT COUNT(i + 1), SUM(i + 1) FROM t").expect("a");
-    assert_eq!(a, "[Integer(2), Float(32.0)]");
+    assert_eq!(a, "[Integer(2), SignedInteger(32)]");
     let w = run(&core, "alice", "SELECT SUM(i + 1) OVER () FROM t").expect("w");
-    assert_eq!(w.matches("Float(32.0)").count(), 3, "{w}");
+    assert_eq!(w.matches("SignedInteger(32)").count(), 3, "{w}");
     let b = run(&core, "bob", "SELECT MAX(id) FROM t").expect("b");
     assert!(b.contains("102"), "{b}");
     assert!(!a.contains("102"));
