@@ -587,7 +587,7 @@ fn quoted_identity_words_infer_parameters_like_ordinary_names() {
     };
     let control = run_all(PLAIN);
     assert!(control.iter().all(|l| !l.contains("|")), "{control:#?}");
-    for name in NAMES {
+    for name in NAMES.into_iter().chain(TIME_NAMES) {
         assert_eq!(run_all(name), control, "{name}");
     }
 }
@@ -608,7 +608,7 @@ fn standard_function_bodies_read_the_quoted_names() {
     ];
     for route in ["autocommit", "transaction", "extended"] {
         let mut plain: Option<Vec<String>> = None;
-        for name in std::iter::once(PLAIN).chain(NAMES) {
+        for name in std::iter::once(PLAIN).chain(NAMES).chain(TIME_NAMES) {
             let q = format!("\"{name}\"");
             let (core, _g) = new_core(&format!("sql4609-standard-{route}-{name}"));
             let mut s = session_for("alice");
