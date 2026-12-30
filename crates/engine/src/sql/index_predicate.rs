@@ -53,6 +53,14 @@ pub(crate) struct BoundIndexPredicate {
 }
 
 impl BoundIndexPredicate {
+    /// `other` が、どの行にも同じ真偽を返すか（列は名前ではなく位置で比べる。列の改名の前後の照合用）。
+    pub(crate) fn same_membership(&self, other: &Self) -> bool {
+        self.group == other.group
+            && self.column_mask == other.column_mask
+            && self.references_embedding == other.references_embedding
+            && self.arith == other.arith
+    }
+
     /// 述語の唯一の AND 連言（含意判定 `sql::index_implication` の入力）。分岐が 1 個でなければ
     /// `None`（呼び出し側は含意しない扱いにする。束縛は常に単一分岐で作るため防御的な戻り値）。
     /// プランナ選択（`sql::index_implication::implied_partial_index_names`、Issue #1656）が呼ぶ。
