@@ -39,15 +39,11 @@ fn legacy_row_comparisons_keep_reading_the_quoted_column() {
         let _g = CleanupGuard(path.clone());
         {
             let core = open(&path);
-            for sql in [
-                "CREATE TABLE c (id BIGINT PRIMARY KEY, a INTEGER, {n} INTEGER, b BOOLEAN, \
-                 CHECK ((a, {n}) <> (1, 1)), CHECK ((a, b) <> (9, {w})))",
-            ] {
-                let sql = sql
-                    .replace("{n}", &format!("\"{word}\""))
-                    .replace("{w}", word);
-                assert_eq!(run(&core, &sql), "ok", "{sql}");
-            }
+            let sql = "CREATE TABLE c (id BIGINT PRIMARY KEY, a INTEGER, {n} INTEGER, b BOOLEAN, \
+                 CHECK ((a, {n}) <> (1, 1)), CHECK ((a, b) <> (9, {w})))"
+                .replace("{n}", &format!("\"{word}\""))
+                .replace("{w}", word);
+            assert_eq!(run(&core, &sql), "ok", "{sql}");
         }
         {
             let storage = Storage::open(&path).expect("open storage");
