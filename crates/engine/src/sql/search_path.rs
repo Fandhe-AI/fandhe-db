@@ -595,14 +595,16 @@ fn is_grant_head(tokens: &[Token]) -> bool {
 ///
 /// 免除するのは、権限の無い主体が `42501` より先に状態依存の応答（名前解決の結果）を受け取らないための形
 /// （SQL-40・Issue #2236）と、関係を参照しない文である。
-/// - DDL 実行権限の無いセッションの DDL 先頭（`ALTER ... OWNER TO` は束縛ロールが所有者経路で実行できる
-///   ので、運用者権限も束縛ロールも無いセッションだけを免除する）
+/// - DDL 実行権限の無いセッションの DDL 先頭（`ALTER ... OWNER TO` と `REFRESH MATERIALIZED VIEW`〔Issue #4665〕は
+///   束縛ロールが所有者・`MAINTAIN` の経路で実行できるので、運用者権限も束縛ロールも無いセッションだけを免除する。
+///   `REFRESH` の解決の失敗は、入口が `42501` に揃える〔`core.rs` の `mask_refresh_name_error`〕）
 /// - 現在ロールが未束縛の `GRANT`／`REVOKE`
 /// - `SET`／`RESET`／`SHOW`（設定値を文種と誤解釈して関係名として走査しない）
 fn gate_exempt(session: &SessionState, tokens: &[Token]) -> bool {
     if is_ddl_head(tokens)
         && crate::sql::ddl::require_ddl_permission(session).is_err()
-        && !(crate::sql::allowlist::is_alter_owner_statement(tokens)
+        && !((crate::sql::allowlist::is_alter_owner_statement(tokens)
+            || crate::sql::allowlist::is_refresh_materialized_view_statement(tokens))
             && crate::sql::privilege_gate::bound_principal(session).is_ok())
     {
         return true;

@@ -388,6 +388,7 @@ COPY <表> (<列>, ...) FROM STDIN;
 ### 15.4 既知の制約
 
 - 復元時の再計算は、復元セッションの文脈（CLI は認証済みセッションと同じ可視性集合）の実体だけを作る。元の DB で別の可視性集合の文脈にあった実体は、運用者が `REFRESH` するまで未実体化のまま
+- 復元時の再計算は、復元専用の入口（`EngineCore::restore_refresh_materialized_view`）で、復元済みの所有者として評価する（Issue #4665。所有者の `SELECT` の検査だけを省き、行ポリシーは所有者として適用する。詳細は [role-privilege-model.md](role-privilege-model.md)「matview の REFRESH」）。所有者の記録が無いダンプは、従来どおりロール無しで評価する
 - 最後の `REFRESH` 以降に基表が変わった実体は、そのまま運ばない。復元時点のデータで再計算される（`pg_dump` と同じ）
 - 再計算は全文脈の実体を作り直すので、同じ DB へ複数テナントを順に復元する用途には向かない（現行の CLI は単一テナントの新規 DB だけなので影響しない。全テナントのダンプ・復元の設計 §12.7 と合わせて扱う）
 - `SELECT *` の本文で、作成後に基表へ列を足したマテリアライズド VIEW は、復元すると列構成が変わりうる（元の DB では `REFRESH` が `0A000` になる状態）。この不一致は検出して拒否する: `EngineCore` の書き出し入口（CLI が通る経路）は、保存済みの列と本文から再導出した列が一致しなければ固定文言の `Unsupported` で全体を失敗させる。`Storage` の公開入口は再導出の手段を持たないため、範囲内にマテリアライズド VIEW があれば（列の一致を確かめられないので）拒否する
@@ -413,6 +414,7 @@ COPY <表> (<列>, ...) FROM STDIN;
 | 外部キーの参照先（SQL の枠） | 出力されない（作成が `42809`） |
 | 索引（SQL の枠） | 出力し、往復する（§15.1） |
 
-- `REFRESH` は DDL 権限を要し、所有者・`MAINTAIN` は見ない（[role-privilege-model.md](role-privilege-model.md) の既知の差）。復元の前後で変わらない
+- `REFRESH` できるロール（所有者・`MAINTAIN` の保持者・初期ロール）は、所有者と権限の往復により復元の前後で変わらない（Issue #4665。[role-privilege-model.md](role-privilege-model.md)「matview の REFRESH」）
+- `TO <ロール>` のポリシーがある表を読むマテリアライズド VIEW は、所有者の記録があれば所有者として再計算して往復する。記録が無ければ評価のロールが決まらず、復元全体が `0A000` で失敗する（黙って広い権限で評価しない。受け皿は #4666）
 - マテリアライズド VIEW を読む VIEW は作れない（`CREATE VIEW` が `42P01`。[create-view.md](create-view.md)「Issue #1668 追記」の対象外）ため、往復の対象にならない。マテリアライズド VIEW を読むマテリアライズド VIEW と、VIEW を読むマテリアライズド VIEW は往復する
 - 試験: `dump_users_cli.rs` の `matviews_created_by_bound_roles_round_trip_with_owners_and_privileges`、`logical_dump_schema.rs` の `restore_directives_accept_matviews_but_not_columns_or_foreign_names`

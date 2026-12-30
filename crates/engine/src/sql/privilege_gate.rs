@@ -127,7 +127,9 @@ impl DdlStatementKind {
     /// 文種と必要権限の表。ワイルドカード腕を使わない網羅 `match` で、文種の追加時に表の更新を強制する。
     /// 共有カタログを変える文種は運用者権限（`ServerDdl`）のまま。テナント別定義（SCHEMA・関数）の
     /// DROP・ALTER は所有者にも許す（`ServerDdlOrOwner`。ADR D6・Issue #2236）。`OWNER TO` は文種の
-    /// 段では運用者権限を要求せず、所有者判定を含む実行本体（`sql::owner_ddl`）が判定する。
+    /// 段では運用者権限を要求せず、所有者判定を含む実行本体（`sql::owner_ddl`）が判定する。`REFRESH MATERIALIZED VIEW` も
+    /// 同じで、この段は未束縛・DDL 権限なしの主体を落とすだけ（運用者権限で `Allowed` でも、所有者の記録がある matview では
+    /// 実行本体 `core/matview_subject.rs` が所有者・`MAINTAIN` を判定する。Issue #4665）。
     pub(crate) fn required_privilege(self) -> RequiredPrivilege {
         match self {
             Self::CreateTable
@@ -136,7 +138,6 @@ impl DdlStatementKind {
             | Self::AlterTable
             | Self::CreateView
             | Self::CreateMaterializedView
-            | Self::RefreshMaterializedView
             | Self::DropView
             | Self::DropMaterializedView
             | Self::CreateIndex
@@ -155,9 +156,11 @@ impl DdlStatementKind {
             | Self::DropRole
             | Self::CreateSchema
             | Self::CreateFunction => RequiredPrivilege::ServerDdl,
-            Self::DropSchema | Self::AlterSchema | Self::DropFunction | Self::AlterOwner => {
-                RequiredPrivilege::ServerDdlOrOwner
-            }
+            Self::DropSchema
+            | Self::AlterSchema
+            | Self::DropFunction
+            | Self::AlterOwner
+            | Self::RefreshMaterializedView => RequiredPrivilege::ServerDdlOrOwner,
         }
     }
 }

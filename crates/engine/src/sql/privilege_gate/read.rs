@@ -159,7 +159,8 @@ pub(crate) fn classify(parsed: &ParsedSql) -> ReadRequirement {
     }
 }
 
-fn classify_statement(s: &Statement) -> ReadRequirement {
+/// [`classify`] の `Statement` の部分。matview の本文の所有者の検査（`core/matview_subject.rs`）も同じ分類を使う。
+pub(crate) fn classify_statement(s: &Statement) -> ReadRequirement {
     match s {
         // 単一 relation の基本形。列の名指しは上位近似で精密化できる（relation が複数なら全列）。
         Statement::Select(_) | Statement::Aggregate(_) | Statement::Scan(_) => {

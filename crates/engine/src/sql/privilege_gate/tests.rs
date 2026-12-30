@@ -83,6 +83,7 @@ fn privilege_table_is_total_and_unique() {
                 | DdlStatementKind::AlterSchema
                 | DdlStatementKind::DropFunction
                 | DdlStatementKind::AlterOwner
+                | DdlStatementKind::RefreshMaterializedView
         );
         let expected = if owner_capable {
             RequiredPrivilege::ServerDdlOrOwner
