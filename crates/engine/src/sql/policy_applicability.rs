@@ -304,6 +304,7 @@ mod retain_tests {
             using_sql: None,
             check_sql: None,
             referenced_columns: Vec::new(),
+            arith: crate::sql::udf_call::ExprArith::Float,
         }
     }
 

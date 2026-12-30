@@ -34,6 +34,7 @@ fn pdef(name: &str) -> PolicyDef {
         using_sql: None,
         check_sql: None,
         referenced_columns: Vec::new(),
+        arith: ExprArith::Float,
     }
 }
 
