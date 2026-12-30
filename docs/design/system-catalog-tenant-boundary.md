@@ -298,7 +298,8 @@ Django `introspection.py`（6cff020）、pgjdbc `PgDatabaseMetaData.java`（REL4
 この理由でも受けない。読む列は本文の結果列にするので、権限・RLS・行ポリシー・行数の上限はほかの列と同じに掛かる。
 式の項目を指す `ORDER BY`（別名・序数）は受けない（読む列の値で並べ替えないため）。原文の `pg_get_expr`、古いサーバー
 向けの `null as <名前>`、原文に無い式（`CASE`・算術・ほかの関数）は受けない。照合は `window_join_expr.scn`
-（PostgreSQL 17.11。3 値論理の 27 通りを含む）。
+（PostgreSQL 17.11。3 値論理の 27 通りを含む）。`current_database()` を含む文の記録は、列の型とデータベース名が違うので
+一致にならない。
 
 受理する形は次のとおり。
 
@@ -345,6 +346,7 @@ PostgreSQL 17.11（`scripts/pg17_compare/srf_call_forms/`。派生表の形は `
 | JOIN の窓の本文の選択リストの、上の 3 形でない式・`ORDER BY` が式の項目を指す形 | 受理 | 42601 |
 | JOIN の窓の本文の式の、`text` でも `boolean` でもない列（`varchar`・`character(n)` の `nullif` を含む） | 受理するもの・型の誤りになるものがある | 0A000 |
 | JOIN の窓の本文の `current_database()` の列の型 | `name` | `text`（P4 と同じ） |
+| JOIN の窓の本文を、cursor・`EXPLAIN`・ビュー・matview・CTAS・`INSERT ... SELECT` に置く | 受理 | 42601 |
 | JOIN の窓の本文の式の値の合計が arena の上限を超える | 受理 | 54000 |
 | 式の中の関数・`*` との併用・`DISTINCT`・`GROUP BY`・定数配列の引数 | 受理 | 42883・42601・22000 |
 | `pg_catalog.unnest(<列>)`（選択リスト） | 受理 | 42883 |
