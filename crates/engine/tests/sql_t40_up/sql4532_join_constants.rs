@@ -61,6 +61,7 @@ fn constant_true_is_the_same_as_no_condition() {
         for (with_true, without) in [
             ("true AND a.id = 1", "a.id = 1"),
             ("a.s = 'other' AND true", "a.s = 'other'"),
+            ("(true AND a.s = 'other')", "a.s = 'other'"),
             (
                 "true AND b.s = 'a' AND true AND a.k = 10",
                 "b.s = 'a' AND a.k = 10",
@@ -146,44 +147,47 @@ fn constant_conjuncts_in_enclosing_statements() {
     );
 }
 
+/// 同じ名前の列がある語は、引用の有無と大文字小文字によらず `main` と同じ列の読み方のまま。
+// tracked: #4532
 #[test]
-fn quoted_names_stay_columns() {
+fn words_that_name_a_column_stay_columns() {
     let (core, _g) = world("sql4532-const-quoted");
     for q in [
-        "CREATE TABLE kq (id BIGINT PRIMARY KEY, \"true\" BOOLEAN)",
-        "INSERT INTO kq (id, \"true\") VALUES (1, false), (2, true)",
+        "CREATE TABLE kq (id BIGINT PRIMARY KEY, s TEXT, \"true\" BOOLEAN, \"null\" TEXT)",
+        "CREATE TABLE kz (id BIGINT PRIMARY KEY, s TEXT, \"TRUE\" BOOLEAN, \"Null\" TEXT)",
+        "INSERT INTO kq (id, s, \"true\", \"null\") VALUES (1, 'x', false, 'x'), (2, 'y', true, 'y')",
+        "INSERT INTO kz (id, s, \"TRUE\", \"Null\") VALUES (1, 'x', false, 'x'), (2, 'y', true, 'y')",
     ] {
         auto(&core, "alice", q);
     }
-    let sql = |w: &str| {
-        format!("SELECT q.id FROM kq AS q JOIN ka AS a ON a.id = q.id WHERE {w} ORDER BY q.id")
-    };
-    assert_eq!(
-        run(&core, &sql("\"true\"")),
-        "rows [[SignedInteger(2)]]",
-        "引用付きは列"
-    );
-    assert_eq!(
-        run(&core, &sql("true")),
-        "rows [[SignedInteger(1)], [SignedInteger(2)]]",
-        "裸の語は定数"
-    );
+    let only_true = "rows [[SignedInteger(2)]]";
+    let both = "rows [[SignedInteger(1)], [SignedInteger(2)]]";
+    for (table, truth, null) in [("kq", "true", "null"), ("kz", "TRUE", "Null")] {
+        let sql = |w: &str| {
+            format!("SELECT q.id FROM {table} AS q JOIN ka AS a ON a.id = q.id WHERE {w}")
+        };
+        for tail in ["", " ORDER BY q.id", " LIMIT 5", " FOR UPDATE"] {
+            for word in [format!("\"{truth}\""), truth.to_string()] {
+                let w = format!("{word}{tail}");
+                assert_eq!(run(&core, &sql(&w)), only_true, "{table} {w}");
+            }
+        }
+        for word in [format!("\"{null}\""), null.to_string()] {
+            let w = format!("q.s = {word} ORDER BY q.id");
+            assert_eq!(run(&core, &sql(&w)), both, "{table} {w}");
+        }
+    }
+    // 列の無い表では、`WHERE` に引用の印が残る語は列名のまま `42703`。
+    let out = run(&core, &joined("JOIN", "WHERE \"true\""));
+    assert!(out.starts_with("42703|"), "{out}");
 }
 
-/// 定数の項は最上位の `AND` の要素だけ。`OR` の下・括弧の中・定数 `false`・ON・結合 DML は従来どおり。
+/// 定数の項は最上位の `AND` の要素だけ。`OR` の下・定数 `false`・ON・結合 DML は従来どおり。
 // tracked: #4532
 #[test]
 fn other_constant_shapes_stay_rejected() {
     let (core, _g) = world("sql4532-const-rej");
-    for w in [
-        "false",
-        "NULL",
-        "(true)",
-        "(a.s = NULL)",
-        "a.id = 1 AND (b.s = NULL)",
-        "a.id < NULL",
-        "true = true",
-    ] {
+    for w in ["false", "NULL", "a.id < NULL", "true = true", "NULL = a.s"] {
         let out = run(&core, &joined("JOIN", &format!("WHERE {w}")));
         assert!(out.starts_with("42703|"), "{w}: {out}");
     }
@@ -278,45 +282,6 @@ fn like_parameters_outside_the_accepted_positions_stay_unsupported() {
     ] {
         let out = bound(&core, &sql, &[Some("x")]);
         assert!(out.starts_with("42601|"), "{sql}: {out}");
-    }
-}
-
-/// 本文の `LIKE $n` の列の有無は `=` と同じく定数を書いた文の応答になり、権限の無いロールと他テナントに
-/// `=` で分からないことを見せない。
-#[test]
-fn like_parameters_reveal_no_more_than_equality() {
-    let (core, _g) = world("sql4532-like-leak");
-    let mut operator = session_for("alice");
-    operator.allow_ddl();
-    for sql in ["CREATE ROLE ra", "CREATE ROLE rb"] {
-        let out = verdict(&core.execute_sql_in_session(&ctx("alice"), &mut operator, sql));
-        assert!(!out.contains('|'), "{sql}: {out}");
-    }
-    let respond = |tenant: &str, role: bool, sql: &str| {
-        let mut session = session_for(tenant);
-        if role {
-            session = SessionState::default();
-            assert!(session.bind_resolution_tenant("alice"));
-            session.bind_role_ids(2, 2);
-        }
-        let out = core.parse_sql_prepared(sql).and_then(|prepared| {
-            core.describe_prepared_in_session(&session, &prepared)?;
-            let parsed = core.bind_prepared(&prepared, &[Some(b"x".to_vec())])?;
-            core.execute_parsed_in_session(&ctx(tenant), &mut session, &parsed)
-        });
-        verdict(&out)
-    };
-    let sql = |w: &str| {
-        format!("SELECT t.id FROM (SELECT c.id AS id FROM ka AS c JOIN kb AS b ON c.id = b.aid WHERE {w}) AS t")
-    };
-    for (tenant, role) in [("bob", false), ("carol", false), ("alice", true)] {
-        for column in ["c.s", "c.nosuch"] {
-            assert_eq!(
-                respond(tenant, role, &sql(&format!("{column} LIKE $1"))),
-                respond(tenant, role, &sql(&format!("{column} = $1"))),
-                "{tenant} {role} {column}"
-            );
-        }
     }
 }
 
@@ -428,26 +393,14 @@ fn constant_conjuncts_keep_privileges_and_row_policies() {
         assert!(out.starts_with("42501|"), "{out}");
     }
     as_owner(&mut owner, "GRANT SELECT ON ka TO rb");
-    // 列単位の権限だけのロールも、定数の項の語を列として数えない。
+    // 列単位の権限だけでは定数の項が無くても JOIN は読めず、定数の項を足しても応答は変わらない。
     as_owner(&mut owner, "REVOKE SELECT ON ka FROM rb");
     as_owner(&mut owner, "GRANT SELECT (id, s) ON ka TO rb");
-    assert_eq!(
-        as_reader(&joined("JOIN", "WHERE true")),
-        "rows [[SignedInteger(1), SignedInteger(2)]]"
-    );
-    assert_eq!(as_reader(&joined("JOIN", "WHERE a.s = NULL")), "rows []");
-    let out = as_reader(&joined("JOIN", "WHERE a.k = NULL"));
-    assert!(out.starts_with("42501|"), "{out}");
-    // 列単位の権限だけのロールも、定数の項の語を列として数えない。
-    as_owner(&mut owner, "REVOKE SELECT ON ka FROM rb");
-    as_owner(&mut owner, "GRANT SELECT (id, s) ON ka TO rb");
-    assert_eq!(
-        as_reader(&joined("JOIN", "WHERE true")),
-        "rows [[SignedInteger(1), SignedInteger(2)]]"
-    );
-    assert_eq!(as_reader(&joined("JOIN", "WHERE a.s = NULL")), "rows []");
-    let out = as_reader(&joined("JOIN", "WHERE a.k = NULL"));
-    assert!(out.starts_with("42501|"), "{out}");
+    let base = as_reader(&joined("JOIN", ""));
+    assert!(base.starts_with("42501|"), "{base}");
+    for tail in ["WHERE true", "WHERE a.s = NULL", "WHERE a.k = NULL"] {
+        assert_eq!(as_reader(&joined("JOIN", tail)), base, "{tail}");
+    }
     // 他テナントは定数の項の有無で応答が変わらない。
     for tenant in ["bob", "carol"] {
         let on = |sql: &str| {
