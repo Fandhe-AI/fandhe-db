@@ -133,16 +133,19 @@ SET search_path TO {w} => ok
 CREATE TABLE t (n int) => 3F000
 "#;
 
+// intentional: PostgreSQL 17 と同じ拒否。`INSERT` の別名は `AS` を省けない。
 #[test]
 fn quoted_words_after_the_insert_target_are_not_default_values() {
     run_script(INSERTS, WORDS);
 }
 
+// intentional: PostgreSQL 17 と同じ拒否。引用付きの語は予約語にならない。
 #[test]
 fn quoted_words_are_not_read_as_null_or_case() {
     run_script(TESTS, WORDS);
 }
 
+// intentional: PostgreSQL 17 と同じ拒否。引用付きの語は予約語にならない。
 #[test]
 fn quoted_words_are_not_read_as_keywords_in_definitions() {
     run_script(DEFINITIONS, WORDS);

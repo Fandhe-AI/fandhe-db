@@ -175,7 +175,7 @@ PG17 との照合は `scripts/pg17_compare/case_default_name/`（差なし。下
 - `ALTER` の直後（`ALTER DEFAULT PRIVILEGES`）、`GRANT ... WITH {ADMIN|INHERIT|SET}` の直後
 - `COPY` の括弧の外のオプション（`"null" 'x'`）、`CYCLE` 句の `TO <定数>` の直後
 
-`EXPLAIN`・`COPY` の括弧の中のオプションと `SET` の真偽の設定では、`"true"` は文字列の `'true'` と同じ値として受理する（PostgreSQL 17 と同じ）。
+`EXPLAIN`・`COPY` の括弧の中のオプションと `SET` の真偽の設定では、`"true"` は文字列の `'true'` と同じ値として受理する（PostgreSQL 17 と同じ）。`SET role TO "none"` が解除になるのも PostgreSQL 17 と同じ（`none` は値の綴りで決まり、予約語ではない）。
 
 - 却下: 名前の位置にも印を残す形。名前を読む箇所が約 60 ファイルにあり、1 か所の見落としが「別の SCHEMA に作る」「権限があるのに拒否する」「再帰 CTE の自己参照を見落として同名の表を読む」誤りになる。
 - 却下: 識別子のトークンに引用の有無を持たせる形。公開型の形が変わり、全利用箇所の書き換えになる。
