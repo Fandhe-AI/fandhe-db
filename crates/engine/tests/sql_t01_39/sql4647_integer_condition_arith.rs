@@ -1168,6 +1168,27 @@ fn aggregates_inside_nested_queries_stay_usable_in_outer_expressions() {
     check_in_session(&core, &setup, &cases);
 }
 
+/// 一時表へ振り分けた文の結果の列も、永続の表と同じ計算にする。
+#[test]
+fn temporary_tables_use_the_same_arithmetic() {
+    let (core, _g) = setup("sql4647-temp");
+    let setup = [
+        "CREATE TEMP TABLE tt (id int PRIMARY KEY, a int)",
+        "INSERT INTO tt VALUES (1, 3), (2, 5)",
+    ];
+    check_in_session(
+        &core,
+        &setup,
+        &[
+            ("SELECT sum(a / 2) FROM tt", "3"),
+            (
+                "SELECT id, sum(a / 2) OVER (ORDER BY id) FROM tt ORDER BY id",
+                "1,1|2,3",
+            ),
+        ],
+    );
+}
+
 /// `HAVING` の比較は辺ごとに計算を決めるので、投影に書いた同じ式と同じ値で判定する。
 #[test]
 fn having_sides_are_evaluated_like_the_same_projection() {
