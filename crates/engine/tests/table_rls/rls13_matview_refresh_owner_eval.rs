@@ -466,6 +466,7 @@ fn resumed_jobs_evaluate_as_the_owner_after_a_restart() {
 /// 復元専用の入口は、評価するロールが決まらない matview（所有者の記録なし・`TO <ロール>` のポリシーあり）と、それを読む
 /// matview を、推測で評価せず中身なしのまま残して知らせる（Issue #4666）。中身がすでにあれば、中身なしとは報告せずに
 /// 失敗し、中身も変えない。ポリシーの無い表だけを読む matview は、所有者の記録が無くても従来どおり作り直す。
+// intentional: docs/design/logical-dump.md
 #[test]
 fn restore_leaves_matviews_without_a_known_role_unpopulated() {
     let (core, _g) = new_core("rls13-restore-ownerless", &[]);

@@ -732,3 +732,105 @@ fn ownerless_matviews_over_role_policies_are_restored_without_data() {
         ["1,2", "1,2"]
     );
 }
+
+/// Issue #4665 より前の版（`0e98c05e8`）の `dump` が書いたファイルそのもの。matview の所有者 `ow` には、許可・制限
+/// ポリシーで 2〜4 だけが見える。その版の `dump-restore` は、最初の `REFRESH` で全体を `0A000` で失敗させていた。
+const DUMP_BEFORE_OWNER_EVALUATION: &str = r#"-- fandhe-db logical dump v2
+-- scope: tenant=tenant-a
+-- parts: all
+-- format: copy
+-- restore-generation: 0
+-- body
+-- @stmt role 56
+CREATE ROLE "ow" NOLOGIN INHERIT NOCREATEROLE NOCREATEDB;
+-- @stmt role 56
+CREATE ROLE "rd" NOLOGIN INHERIT NOCREATEROLE NOCREATEDB;
+-- @stmt table 59
+CREATE TABLE "t" ("id" BIGINT NOT NULL, PRIMARY KEY ("id"));
+-- @stmt view 35
+CREATE VIEW "v" AS SELECT id FROM t;
+-- @stmt materialized-view 66
+CREATE MATERIALIZED VIEW "direct" AS SELECT id FROM t WITH NO DATA;
+-- @stmt materialized-view 65
+CREATE MATERIALIZED VIEW "empty" AS SELECT id FROM t WITH NO DATA;
+-- @stmt materialized-view 71
+CREATE MATERIALIZED VIEW "nested" AS SELECT id FROM direct WITH NO DATA;
+-- @stmt materialized-view 68
+CREATE MATERIALIZED VIEW "via_view" AS SELECT id FROM v WITH NO DATA;
+-- @copy 26
+COPY "t" ("id") FROM STDIN;
+1
+2
+3
+4
+\.
+-- @stmt index 49
+CREATE UNIQUE INDEX "direct_u" ON "direct" ("id");
+-- @stmt policy 70
+CREATE POLICY "p_ow" ON "t" AS PERMISSIVE FOR ALL TO "ow" USING (TRUE);
+-- @stmt policy 72
+CREATE POLICY "p_rd" ON "t" AS PERMISSIVE FOR ALL TO "rd" USING (id = 1);
+-- @stmt policy 74
+CREATE POLICY "r_ow" ON "t" AS RESTRICTIVE FOR ALL TO "ow" USING (id >= 2);
+-- @stmt row-security 41
+ALTER TABLE "t" ENABLE ROW LEVEL SECURITY;
+-- @stmt owner 36
+RESTORE OWNER TABLE "direct" TO "ow";
+-- @stmt owner 35
+RESTORE OWNER TABLE "empty" TO "ow";
+-- @stmt owner 36
+RESTORE OWNER TABLE "nested" TO "ow";
+-- @stmt owner 31
+RESTORE OWNER TABLE "t" TO "ow";
+-- @stmt owner 31
+RESTORE OWNER TABLE "v" TO "ow";
+-- @stmt owner 38
+RESTORE OWNER TABLE "via_view" TO "ow";
+-- @stmt privilege 70
+RESTORE ACL TABLE "direct" TO "rd" BY "ow" PRIVILEGES SELECT, MAINTAIN;
+-- @stmt materialized-view-refresh 34
+REFRESH MATERIALIZED VIEW "direct";
+-- @stmt materialized-view-refresh 34
+REFRESH MATERIALIZED VIEW "nested";
+-- @stmt materialized-view-refresh 36
+REFRESH MATERIALIZED VIEW "via_view";
+-- end
+"#;
+
+/// 修正前に書き出したダンプも復元できる（Issue #4666・RECOVER-16 ポインタ）。所有者の記録があれば中身は所有者に見える行に
+/// なり、matview の所有者の記録が無ければ中身なしで戻る。
+#[test]
+fn dumps_written_before_the_owner_evaluation_are_restored() {
+    let fx = common::TempFixtureDir::new("dump-before-owner-eval");
+    let dir = dir_of(&fx.db_path_str());
+    let mvs = ["direct", "via_view", "nested", "empty"];
+    let mut ownerless = String::new();
+    let mut lines = DUMP_BEFORE_OWNER_EVALUATION.lines().peekable();
+    while let Some(line) = lines.next() {
+        let of_matview = lines.peek().is_some_and(|next| {
+            next.starts_with("RESTORE OWNER TABLE") && mvs.iter().any(|m| next.contains(m))
+        });
+        if of_matview {
+            lines.next();
+        } else {
+            ownerless.push_str(line);
+            ownerless.push('\n');
+        }
+    }
+    for (label, text, exit, want) in [
+        (
+            "owned",
+            DUMP_BEFORE_OWNER_EVALUATION,
+            0,
+            ["2,3,4", "2,3,4", "2,3,4", "55000"],
+        ),
+        ("ownerless", ownerless.as_str(), 6, ["55000"; 4]),
+    ] {
+        let from = s(&dir.join(format!("{label}.sql"))).to_string();
+        std::fs::write(&from, text).expect("write dump");
+        let restored = s(&dir.join(format!("{label}.redb"))).to_string();
+        let o = run(&["dump-restore", "--from", &from, "--db", &restored]);
+        assert_eq!(code(&o), Some(exit), "{label}: stderr: {}", stderr(&o));
+        assert_eq!(matview_ids(&restored, "tenant-a", &mvs), want, "{label}");
+    }
+}
