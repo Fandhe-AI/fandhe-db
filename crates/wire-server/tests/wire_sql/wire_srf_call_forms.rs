@@ -22,6 +22,8 @@ use common::*;
 
 const OID_INT4: i32 = 23;
 const OID_INT8: i32 = 20;
+const OID_BOOL: i32 = 16;
+const OID_TEXT: i32 = 25;
 
 fn connect(name: &str) -> (TcpStream, temp_db::CleanupGuard) {
     let path = temp_db::unique_db_path(name);
@@ -376,4 +378,61 @@ fn correlated_array_subquery_describes_like_it_executes() {
     let out = extended(&mut s, sql, &[]);
     let kinds: Vec<u8> = out.iter().map(|m| m.0).collect();
     assert_eq!(kinds, b"12TDC", "{sql}");
+}
+
+/// JOIN の順位付け窓の本文に併せる式は、`Describe` と実行で列名・型 OID・行が一致する。
+#[test]
+fn join_window_expressions_describe_like_they_execute() {
+    let path = temp_db::unique_db_path("wire-srf-window-expr");
+    let _guard = temp_db::CleanupGuard(path.clone());
+    let storage = Storage::open(&path).expect("open storage");
+    let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
+    let ctx =
+        PolicyContext::with_visibilities("tenant-a", [Visibility::Public, Visibility::Private])
+            .expect("valid tenant");
+    let mut session = engine::sql::mode::SessionState::default();
+    session.allow_ddl();
+    for sql in [
+        "CREATE TABLE p (id int PRIMARY KEY, flag boolean, kind text)",
+        "CREATE TABLE q (qid int PRIMARY KEY, id int, ok boolean)",
+        "INSERT INTO p VALUES (1, false, 'd')",
+        "INSERT INTO q VALUES (1, 1, true)",
+    ] {
+        core.execute_sql_in_session(&ctx, &mut session, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let users = write_user_store_file(&[("alice", "tenant-a", "pw")]);
+    let addr = spawn_server_with_engine(&users, Arc::new(core));
+    let mut s = authenticate_to_ready_for_query(addr, "alice", "pw");
+
+    // FROM の無い形と同じ値を返す。
+    send_simple_query(&mut s, "SELECT current_database();");
+    read_row_description_with_oids(&mut s);
+    let database = read_data_row(&mut s);
+    read_command_complete(&mut s);
+    read_ready_for_query(&mut s);
+
+    let body = "SELECT current_database(), p.flag OR (p.kind = 'd' AND q.ok), \
+                nullif(p.kind, 'x') AS k, \
+                row_number() OVER (ORDER BY p.id) AS n FROM p JOIN q ON p.id = q.id";
+    let columns = [
+        ("current_database", OID_TEXT),
+        ("?column?", OID_BOOL),
+        ("k", OID_TEXT),
+        ("n", OID_INT8),
+    ]
+    .map(|(n, o)| (n.to_string(), o));
+    let mut row = database;
+    row.extend(["t", "d", "1"].map(|c| Some(c.to_string())));
+    for sql in [body.to_string(), format!("SELECT * FROM ({body}) d")] {
+        assert_eq!(describe(&mut s, &sql), columns, "{sql}");
+        send_simple_query(&mut s, &format!("{sql};"));
+        assert_eq!(read_row_description_with_oids(&mut s), columns, "{sql}");
+        assert_eq!(read_data_row(&mut s), row, "{sql}");
+        assert_eq!(read_command_complete(&mut s), "SELECT 1");
+        read_ready_for_query(&mut s);
+        let out = extended(&mut s, &sql, &[]);
+        let kinds: Vec<u8> = out.iter().map(|m| m.0).collect();
+        assert_eq!(kinds, b"12TDC", "{sql}");
+    }
 }

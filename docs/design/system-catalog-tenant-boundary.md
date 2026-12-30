@@ -264,7 +264,7 @@ Django `introspection.py`（6cff020）、pgjdbc `PgDatabaseMetaData.java`（REL4
 | A1 | SQLAlchemy 制約 | JOIN を本文に持つ `SELECT ..., unnest(arr) AS v, generate_subscripts(arr, 1) AS o` を派生表にして外側で結合する | 42601 | 受理 |
 | A2 | SQLAlchemy 索引 | 単一表の本文で関数を展開し、派生表として外側で `LEFT JOIN` する | 42601 | 受理 |
 | B | Django の索引の内省（`get_constraints`） | `FROM s, unnest(s.arr, s.tags) WITH ORDINALITY k(key, option, arridx)` | 42601 | 受理（派生表の本文に置く原文の包み方も受理） |
-| C | pgjdbc | `row_number() OVER (PARTITION BY ... ORDER BY ...)` を JOIN の上で使い、派生表を `SELECT * ... WHERE ... ORDER BY` で包む | 42601 | 受理。本文の選択リストに式を併せる形（`getColumns` の原文）は 42601（#4533） |
+| C | pgjdbc | `row_number() OVER (PARTITION BY ... ORDER BY ...)` を JOIN の上で使い、派生表を `SELECT * ... WHERE ... ORDER BY` で包む | 42601 | 受理。`getColumns` が本文の選択リストに併せる式は下の「JOIN の窓の本文の式」（`pg_get_expr` とカタログの表を除く） |
 | D | Django の制約の内省（相関の `ARRAY`） | `array(SELECT ... FROM unnest(s.arr) WITH ORDINALITY ... ORDER BY ...)` | 0A000 | 受理（下の「相関の `ARRAY`」） |
 
 上表の受理は利用者の表へ置き換えた最小の形の結果で、原文の文全体は次の要素が残るため通らない
@@ -276,12 +276,30 @@ Django `introspection.py`（6cff020）、pgjdbc `PgDatabaseMetaData.java`（REL4
 | 派生表を入力にする JOIN を、さらに派生表にする | A1・A2 | 列参照と `WHERE` だけの形は受理（#4532）。それ以外は `0A000` か既存の SQLSTATE |
 | 外側の `array_agg(... ORDER BY ...)` | A1・A2 | 単独の派生表の外側は受理（本文の形ごとの範囲は下記）。JOIN の外側は 0A000（#4533） |
 | 集計を本文に持つ派生表を、さらに JOIN の入力にする | A2（`_index_query`） | 本文の `FROM` が派生表のとき 42601（#4533） |
-| 本文の選択リストの式 | C（`getColumns`） | 42601（#4533） |
+| 本文の選択リストの式 | C（`getColumns`） | 下の「JOIN の窓の本文の式」の 3 形は受理。`pg_get_expr` は未提供 |
+| 本文の JOIN の `WHERE` の `a.attnum > 0`・`NOT a.attisdropped` | C（`getColumns`） | 42601（窓の有無によらない。#4533。2026-12-30 確認） |
+| 本文の `LEFT JOIN` の `ON` の定数条件（`dc.relname = 'pg_class'` など） | C（`getColumns`） | 42601（窓の有無によらない。#4533。2026-12-30 確認） |
+| 本文・外側の `LIKE ?` | C（`getColumns`） | #4532（`$n` の残りの位置） |
 
 本文の `WHERE true` は受理する。
 
 2026-12-29 に固定した版の原文を読み直して残りを確かめた。pgjdbc `getColumns` は 2 つの relation にまたがる条件・`nullif`・
-`current_database()`・`pg_get_expr` を窓の本文に併せる（受理しない。#4533）。Django の制約の相関の `array(SELECT ...)` は下で受理した。
+`current_database()`・`pg_get_expr` を窓の本文に併せる（`pg_get_expr` 以外は下の「JOIN の窓の本文の式」で受理）。Django の制約の相関の `array(SELECT ...)` は下で受理した。
+
+**JOIN の窓の本文の式**: pgjdbc `getColumns`（REL42.7.8。コミット 9a5492d。REL42.7.14 の本文の SQL も同じ）が
+`row_number()` と併せる式のうち、次の 3 形を字面のとおりに受ける。順位付け窓関数を持つ JOIN の本文（派生表の本文を含む）に限る。
+
+- `<列> OR (<列> = '<文字列>' AND <列>)`（`boolean`・`text`・`boolean` の列）。SQL の 3 値論理で、結果は `boolean`、
+  別名が無ければ `?column?`
+- `nullif(<列>, '<文字列>')`（`text` の列）。別名が無ければ `nullif`
+- `current_database()`（`pg_catalog.current_database()` も同じに受理する）。別名が無ければ `current_database`
+
+どれも行内で決まり実行時に失敗しないので、窓の計算の後に評価しても値は変わらない。失敗しうる演算・型変換は
+この理由でも受けない。読む列は本文の結果列にするので、権限・RLS・行ポリシー・行数の上限はほかの列と同じに掛かる。
+式の項目を指す `ORDER BY`（別名・序数）は受けない（読む列の値で並べ替えないため）。原文の `pg_get_expr`、古いサーバー
+向けの `null as <名前>`、原文に無い式（`CASE`・算術・ほかの関数）は受けない。照合は `window_join_expr.scn`
+（PostgreSQL 17.11。3 値論理の 27 通りを含む）。`current_database()` を含む文の記録は、列の型とデータベース名が違うので
+一致にならない。
 
 受理する形は次のとおり。
 
@@ -307,7 +325,7 @@ Django `introspection.py`（6cff020）、pgjdbc `PgDatabaseMetaData.java`（REL4
 
 選択リストの別名は `AS` を要る。同じ列参照を 2 回選んだ出力名は `ORDER BY` で曖昧にしない。
 
-PostgreSQL 17.11（`scripts/pg17_compare/srf_call_forms/`。派生表の形は `derived.scn` が全件一致）との差は次のとおり。下表の形は拒否し、結果が食い違う形は無い。
+PostgreSQL 17.11（`scripts/pg17_compare/srf_call_forms/`。派生表の形は `derived.scn` が全件一致）との差は次のとおり。下表の形は、拒否か列の型の違いのほか、引用付きの語を引用の無い語と同じに読んで受理する形を含む。そのうち利用者の同名の関数がある場合は、エラーなしで PostgreSQL と違う値を返す（2026-12-30 に 17.11 で確認。受け皿 #4620）。
 
 | 形 | PostgreSQL | 本実装 |
 | -- | ---------- | ------ |
@@ -325,7 +343,15 @@ PostgreSQL 17.11（`scripts/pg17_compare/srf_call_forms/`。派生表の形は `
 | 評価後射影形の本文を持つ派生表の外側の `array_agg` で、本文の配列列を引数か内側 `ORDER BY` にする（`VECTOR` 列も同じ 42703。PG17 本体に型は無い） | 受理 | 42703 |
 | 評価後射影形の本文を持つビュー・`WITH`、データ変更 CTE の外側の `array_agg`・bool 系の集計 | 受理 | 42601 |
 | 本文が結合の派生表を外側が読む文（外側の集計を含む）を、DDL を積んだ Tx で実行する | 受理 | 0A000 |
-| JOIN の窓の本文の選択リストに式を併せる | 受理 | 42601 |
+| JOIN の窓の本文の選択リストの、上の 3 形でない式・`ORDER BY` が式の項目を指す形 | 受理 | 42601 |
+| JOIN の窓の本文の式の、`text` でも `boolean` でもない列（`varchar`・`character(n)` の `nullif` を含む） | 受理するもの・型の誤りになるものがある | 0A000 |
+| JOIN の窓の本文の `current_database()` の列の型 | `name` | `text`（P4 と同じ） |
+| JOIN の窓の本文を、cursor・`EXPLAIN`・ビュー・matview・CTAS・`INSERT ... SELECT` に置く | 受理 | 42601 |
+| JOIN の窓の本文の `"nullif"(...)`・`"NULLIF"(...)`。`search_path` の先に利用者の `s1.nullif(text, text)` がある | 利用者の関数の値 | 組み込みの `nullif` の値（#4620） |
+| JOIN の窓の本文の `"nullif"(...)`・`"NULLIF"(...)`・`"CURRENT_DATABASE"()`。同名の関数が無い | 42883 | 受理（#4620） |
+| JOIN の窓の本文の `x "OR" (...)`・`... "AS" r` | 42601 | 受理（#4620） |
+| 単一表の `"nullif"(...)`、`WHERE` の `"OR"`、窓の `"OVER"`・`"PARTITION" BY`（従来からの読み方） | 42883・42601 | 受理（#4620） |
+| JOIN の窓の本文の式の値の合計が arena の上限を超える | 受理 | 54000 |
 | 式の中の関数・`*` との併用・`DISTINCT`・`GROUP BY`・定数配列の引数 | 受理 | 42883・42601・22000 |
 | `pg_catalog.unnest(<列>)`（選択リスト） | 受理 | 42883 |
 | 上の形でない `ARRAY(SELECT ...)`（`LIMIT`・降順・`DISTINCT`・集計・内側の追加の条件・逆順の `ON`／`WHERE`・非修飾の外側参照） | 受理 | 0A000 |
