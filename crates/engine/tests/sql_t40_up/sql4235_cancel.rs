@@ -83,7 +83,7 @@ fn surviving_references_after_cascade_cancel_sweep() {
         (&A_UPD_U, (7, 1)),
         (&A_DEL_U, (8, 1)),
         (&A_EXPLAIN, (2, 1)),
-        (&A_TRUNC_U, (10, 2)),
+        (&A_TRUNC_U, (15, 2)),
         (&A_VIEW_INS, (5, 1)),
     ] {
         pin(&check(t), cal);

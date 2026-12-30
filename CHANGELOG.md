@@ -9,6 +9,7 @@
 
 ### Changed
 
+- 主キー・`UNIQUE`・一意索引の列を `RENAME COLUMN` で改名した後、変更ログが有効な大きい表で、`INSERT` と一意キーを変える `UPDATE` が `54000` で失敗し続ける誤りを直した（Issue #4661・TABLE-16・TABLE-38 ポインタ。[alter-table-rename-column.md](docs/design/alter-table-rename-column.md)「Issue #4661 追記」）。改名は一意キーの索引を作り直さず、そのまま使う。索引の作り直しは、取り消しと `statement_timeout` で途中で止まるようになった。保存形式と公開 API の変更はない。以前の版で改名して書き込めなくなった表は、この変更では回復しない。
 - 順位付け窓関数を持つ JOIN の本文の選択リストに、pgjdbc の `getColumns` が併せる 3 形の式（`<列> OR (<列> = '<文字列>' AND <列>)`・`nullif(<列>, '<文字列>')`・`current_database()`）を受理した（Issue #4533・SQL-64・SQL-67 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P10 の実装（#4533）」）。公開 API の変更はない。
   BREAKING CHANGE: この形の文は `42601` でなく結果を返す。同じ形で列・型・上限に誤りがある文は、`42601` でなく `42703`・`42P01`・`42702`・`42501`・`0A000`（`text`・`boolean` でない列）・`54000` になる。
 - 選択リストの相関 `ARRAY(SELECT ... FROM unnest(<外側の配列列>) WITH ORDINALITY ... ORDER BY <序数>)`（Django の制約の内省の形）を受理した（Issue #4533・SQL-62・SQL-67 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P10 の実装（#4533）」）。公開 API の変更はない。

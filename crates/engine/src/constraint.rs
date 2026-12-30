@@ -450,6 +450,34 @@ impl UniqueKeyPlan {
         Ok(Some(key))
     }
 
+    /// `other` が、どの行からも同じ序数・同じキーを作るか（列は名前ではなく位置で比べる）。列の改名の前後で、
+    /// 既存のキーをそのまま使えることの照合用。列の型は呼び出し元が比べる。
+    fn same_keys(&self, other: &Self) -> bool {
+        self.specs.len() == other.specs.len()
+            && self
+                .specs
+                .iter()
+                .zip(&other.specs)
+                .all(|(a, b)| a.indices == b.indices && a.null_policy == b.null_policy)
+            && self.expr_specs.len() == other.expr_specs.len()
+            && self
+                .expr_specs
+                .iter()
+                .zip(&other.expr_specs)
+                .all(|(a, b)| a.index_name == b.index_name && a.elements == b.elements)
+            && self.partial_specs.len() == other.partial_specs.len()
+            && self
+                .partial_specs
+                .iter()
+                .zip(&other.partial_specs)
+                .all(|(a, b)| {
+                    a.index_name == b.index_name
+                        && a.elements == b.elements
+                        && a.predicate.same_membership(&b.predicate)
+                        && same_compiled_keys(a.compiled.as_ref(), b.compiled.as_ref())
+                })
+    }
+
     /// 永続一意索引のマーカーに載せるシグネチャの式一意索引部分を `out` へ足す。索引名・要素の
     /// 種別（列名と型タグ、または式の正規化 SQL・結果型・参照列の名前と型の指紋）を含めるため、
     /// 作成・削除・式の変更・参照列の改名や型変更のたびに変わり、古い正引きエントリは再構築で捨てられる。
@@ -517,6 +545,18 @@ impl UniqueKeyPlan {
             }
         }
         Ok(())
+    }
+}
+
+/// 式要素の評価器どうしの [`UniqueKeyPlan::same_keys`]（無い側があれば、両方とも無いときだけ真）。
+fn same_compiled_keys(
+    a: Option<&crate::sql::expression_key_index::CompiledIndexExpressions>,
+    b: Option<&crate::sql::expression_key_index::CompiledIndexExpressions>,
+) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.same_keys(b),
+        _ => false,
     }
 }
 
@@ -1476,6 +1516,85 @@ pub(crate) fn verify_gin_index_read_only(
             )
         }
         Err(e) => Err(TenantWriteError::Catalog(CatalogError::from(e))),
+    }
+}
+
+/// 列の改名（`catalog::Storage::alter_table_rename_column_in_txn`）が、永続一意索引のマーカーを付け替える
+/// ために、改名の前後で 1 回ずつ取る一意キーの宣言の写し。
+pub(crate) struct UniqueIndexSnapshot {
+    column_types: Vec<crate::catalog::ColumnType>,
+    plan: UniqueKeyPlan,
+    compiled: Option<crate::sql::expression_key_index::CompiledIndexExpressions>,
+    signature: Vec<u8>,
+}
+
+impl UniqueIndexSnapshot {
+    /// `schema` と索引カタログの今の内容から、書き込みの検査と同じ関数で宣言と署名を組み立てる。
+    /// - 戻り値: 宣言を束縛できなければ `None`（付け替えられない。索引の失効へ倒す）
+    /// - エラー: 索引カタログを読めない・中断
+    pub(crate) fn capture(
+        write_txn: &redb::WriteTransaction,
+        table_name: &str,
+        schema: &TableSchema,
+    ) -> Result<Option<Self>, CatalogError> {
+        let decls = crate::catalog::table_expression_decls_with(write_txn, table_name, true)?;
+        Ok(Self::from_decls(schema, &decls).ok())
+    }
+
+    /// [`Self::capture`] の束縛の部分（索引カタログを読まない）。
+    pub(crate) fn from_decls(
+        schema: &TableSchema,
+        decls: &crate::catalog::TableExpressionDecls,
+    ) -> Result<Self, TenantWriteError> {
+        let plan = UniqueKeyPlan::build(schema, decls)?;
+        let compiled = crate::sql::expression_key_index::CompiledIndexExpressions::compile(
+            schema,
+            &decls.keys,
+        )?;
+        let signature = unique_index::signature_for_read(schema, &plan, compiled.as_ref())?;
+        Ok(Self {
+            column_types: schema.columns.iter().map(|c| c.ty.clone()).collect(),
+            plan,
+            compiled,
+            signature,
+        })
+    }
+
+    /// `other` の宣言が、同じ行ストアのどの行からも同じ序数・同じキーを作るか。
+    pub(crate) fn same_keys(&self, other: &Self) -> bool {
+        self.column_types == other.column_types
+            && self.plan.same_keys(&other.plan)
+            && same_compiled_keys(self.compiled.as_ref(), other.compiled.as_ref())
+    }
+}
+
+/// 列の改名で、永続一意索引を作り直さずに使い続けられるようにする（全テナント分。Issue #4661）。
+/// - `before`: 改名の前（索引カタログを書き換える前）に取った写し
+/// - 前提: 改名後の宣言は、`schema` と索引カタログへ反映済み。行ストアは改名で変わらない
+/// - 前後で同じキーになると確かめられたときだけマーカーを付け替え、確かめられなければ索引を表ごと消す
+///   （次の書き込みで作り直す。古い索引を新しい宣言のものと誤認しない fail-closed）
+pub(crate) fn carry_unique_index_over_rename(
+    write_txn: &redb::WriteTransaction,
+    table_name: &str,
+    before: Option<&UniqueIndexSnapshot>,
+    schema: &TableSchema,
+) -> Result<(), CatalogError> {
+    let index_table_name = crate::catalog::user_uniq_table_name(table_name);
+    let after = UniqueIndexSnapshot::capture(write_txn, table_name, schema)?;
+    match (before, &after) {
+        (Some(before), Some(after)) if before.same_keys(after) => {
+            unique_index::reassign_markers_in_txn(
+                write_txn,
+                &index_table_name,
+                &before.signature,
+                &after.signature,
+            )
+        }
+        _ => {
+            write_txn
+                .delete_table_logged(crate::catalog::user_uniq_table_def(&index_table_name))?;
+            Ok(())
+        }
     }
 }
 

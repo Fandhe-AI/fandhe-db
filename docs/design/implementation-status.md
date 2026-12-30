@@ -5015,3 +5015,13 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 論理ダンプの復元は専用の入口で所有者として評価し、所有者の `SELECT` の検査だけを省く。
 - 記録先: [role-privilege-model.md](role-privilege-model.md)「Issue #4665 実装記録（matview の REFRESH）」。
 - 依存・`unsafe`・CI の変更なし。
+
+## Issue #4661: 一意キーの列の改名で索引を作り直さない（TABLE-16・TABLE-38・INDEX-9 ポインタ。一部）
+
+- `RENAME COLUMN` は `user_uniq` を消さず、改名前の署名と一致するマーカーだけを新しい署名へ付け替える。改名の前後の
+  宣言が同じキーを作ると確かめられなければ、以前と同じく索引を消す。
+- 索引の作り直しと消去のループに、中断（`57014`）と変更ログの上限の超過（`54000`）の確認点を足した。
+- テスト: `constraint/unique_index/rebuild_tests/rename.rs`・`sql/stored_arith_tests.rs`。
+- 残り（表の改名・一意キーの追加と削除・型の変更・復元の後などの作り直し）は #4661 で扱う。
+- 記録先: `alter-table-rename-column.md`「Issue #4661 追記」。
+- 依存・`unsafe`・公開 API・保存形式・CI の変更なし。

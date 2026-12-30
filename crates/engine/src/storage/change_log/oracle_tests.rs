@@ -193,6 +193,33 @@ fn ddl_and_dml_lifecycle() {
     assert!(n >= 15, "records: {n}");
 }
 
+/// 一意キーの列の改名（永続一意索引のマーカーの付け替え）と、その `ROLLBACK TO` を記録から再現できる。
+#[test]
+fn renaming_unique_key_columns_is_replayed() {
+    let n = scenario(
+        "oracle-rename-unique",
+        "tenant-a",
+        &[
+            "CREATE TABLE uq (id BIGINT PRIMARY KEY, a INTEGER, b TEXT, UNIQUE (a, b))",
+            "CREATE UNIQUE INDEX uq_expr ON uq ((lower(b))) WHERE a > 0",
+            "INSERT INTO uq (id, a, b) VALUES (1, 1, 'x'), (2, 2, 'y')",
+            "ALTER TABLE uq RENAME COLUMN a TO a2",
+            "INSERT INTO uq (id, a2, b) VALUES (3, 3, 'z')",
+            "BEGIN",
+            "INSERT INTO uq (id, a2, b) VALUES (4, 4, 'w')",
+            "SAVEPOINT s",
+            "ALTER TABLE uq RENAME COLUMN b TO b2",
+            "INSERT INTO uq (id, a2, b2) VALUES (5, 5, 'v')",
+            "ROLLBACK TO s",
+            "ALTER TABLE uq RENAME COLUMN id TO id2",
+            "INSERT INTO uq (id2, a2, b) VALUES (5, 5, 'v')",
+            "COMMIT",
+            "DELETE FROM uq WHERE id2 = 1",
+        ],
+    );
+    assert!(n >= 7, "records: {n}");
+}
+
 #[test]
 fn views_and_materialized_views() {
     scenario(
