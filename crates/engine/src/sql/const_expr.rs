@@ -1214,7 +1214,10 @@ mod tests {
     #[test]
     fn rejects_volatile_and_udf_with_42601() {
         for e in [
-            Expr::Ident("CURRENT_TIMESTAMP".into()),
+            Expr::ValueFunction {
+                kind: crate::sql::udf_call::ValueFunctionKind::CurrentTimestamp,
+                precision: None,
+            },
             call("now", vec![]),
             call("my_udf", vec![num("1")]),
         ] {
@@ -1226,6 +1229,11 @@ mod tests {
                 "{e:?}"
             );
         }
+        // 日時の語が `Ident` で届くのは引用付きの名前だけなので、列名として扱う。
+        assert!(matches!(
+            fold_const_literal(&Expr::Ident("current_timestamp".into())),
+            Err(SqlSurfaceError::UndefinedColumn { .. })
+        ));
         assert!(matches!(
             fold_const_literal(&Expr::Ident("true".into())),
             Err(SqlSurfaceError::FeatureNotSupported { .. })

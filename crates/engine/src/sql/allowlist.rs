@@ -42585,7 +42585,7 @@ mod tests {
         ] {
             assert_eq!(parse(sql).unwrap_err().wire_code(), code, "{sql}");
         }
-        // 引用付き識別子は時刻 DEFAULT にしない（定数式経路が従来どおり拒否する）。
+        // 引用付き識別子は時刻 DEFAULT にしない（列名として扱い、定数式経路が拒否する）。
         let marked =
             crate::sql::lexer::tokenize_marked("DEFAULT \"current_timestamp\"").expect("tokenize");
         assert_eq!(
@@ -42593,7 +42593,7 @@ mod tests {
                 .parse_column_constraints()
                 .unwrap_err()
                 .wire_code(),
-            "42601"
+            "42703"
         );
     }
 

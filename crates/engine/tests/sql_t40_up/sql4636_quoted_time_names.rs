@@ -83,6 +83,7 @@ fn a_quoted_name_and_the_bare_value_stay_apart() {
 
 /// トリガの `WHEN` は、値の位置の裸の日時の語を現在時刻の式として拒否する（精度つきの形も同じ）。
 #[test]
+// intentional: docs/design/datetime-scalar-functions.md
 fn trigger_when_rejects_bare_time_words() {
     let (core, _g) = new_core("sql4636-trigger-when");
     let mut s = session_for("alice");
@@ -140,6 +141,7 @@ fn trigger_when_rejects_bare_time_words() {
 /// 定数式（`VALUES`・`DEFAULT`）の引用付きの語は、普通の名前 `"zz"` と同じ結果になる。裸の語は値の扱いの
 /// まま。PL/pgSQL の同名の変数は `VALUES` に書ける。
 #[test]
+// intentional: docs/design/datetime-scalar-functions.md
 fn constant_expressions_read_a_quoted_name_as_a_name() {
     const TEMPLATES: &[&str] = &[
         "INSERT INTO d (id, v) VALUES (2, {w}) USING OPERATION_ID 'k2'",

@@ -515,3 +515,34 @@ fn other_tenants_table_count_does_not_change_the_dump() {
     assert!(!before.1.is_empty(), "the dump carries the row");
     assert_eq!(dump(storage), before);
 }
+
+impl Storage {
+    /// 以前の版が保存した `CHECK` 本文（現在の DDL 経路では作れない形）を再現する試験専用の書き込み。
+    /// `core::time_word_stored_body_tests` が使う。
+    pub(crate) fn overwrite_check_predicates_for_test(
+        &self,
+        table_name: &str,
+        predicates: &[&str],
+    ) -> super::super::Result<()> {
+        let schema = self.get_table_schema(table_name)?;
+        assert_eq!(schema.checks().len(), predicates.len(), "check count");
+        let checks = schema
+            .checks()
+            .iter()
+            .zip(predicates)
+            .map(|(c, p)| super::super::CheckConstraint {
+                predicate_sql: (*p).to_string(),
+                ..c.clone()
+            })
+            .collect();
+        let encoded = super::super::encode_schema(&schema.clone().with_checks(checks))?;
+        let w = self.db().begin_write()?;
+        {
+            #[allow(clippy::disallowed_methods)]
+            let mut t = w.open_table(super::super::CATALOG_TABLE)?;
+            t.insert(table_name, encoded.as_slice())?;
+        }
+        w.commit()?;
+        Ok(())
+    }
+}
