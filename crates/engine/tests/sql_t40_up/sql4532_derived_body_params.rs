@@ -162,6 +162,7 @@ fn null_parameters_match_no_rows_like_pg() {
     // 外側が集計でも同じ。
     let sql =
         format!("SELECT count(*) FROM ns AS a LEFT JOIN {d} ON a.id = d.ni WHERE a.name = $1");
+    assert!(bound(&core, &sql, &[None]).starts_with("rows ["), "{sql}");
     assert_eq!(
         bound(&core, &sql, &[None]),
         run_as(
@@ -290,5 +291,99 @@ fn join_body_parameters_respect_privileges_and_row_policies() {
             expected,
             "{tenant}"
         );
+    }
+}
+
+/// 外側の定数の `WHERE` を併用しても、本文の `$n` は本文の位置へ束縛される。
+#[test]
+fn body_parameters_combine_with_an_outer_literal_where() {
+    let (core, _g) = world("sql4532-bodyp-outer");
+    let mut s = session_for("alice");
+    let sql = |p: &str| {
+        format!(
+            "SELECT t.nm FROM (SELECT c.name AS nm, c.kind AS kd FROM ct AS c JOIN ns AS n \
+             ON c.nsid = n.id WHERE n.name = {p}) AS t WHERE kd = 'u'"
+        )
+    };
+    let expected = run_as(&core, "alice", &mut s, &sql("'public'"));
+    assert_eq!(expected, "rows [[Text(\"b\")]]");
+    assert_eq!(bound(&core, &sql("$1"), &[Some("public")]), expected);
+    assert_eq!(bound(&core, &sql("$1"), &[Some("u")]), "rows []");
+    assert_eq!(bound(&core, &sql("$1"), &[None]), "rows []");
+}
+
+/// NULL は列の型によらず該当なしで、外部結合の簡約も値を束縛した文と変わらない。
+#[test]
+fn null_parameters_cover_every_accepted_column_type() {
+    let (core, _g) = world("sql4532-nullp-types");
+    for q in [
+        "CREATE TABLE ty (id BIGINT PRIMARY KEY, a SMALLINT, b BIGINT, v VARCHAR(5), t TEXT)",
+        "INSERT INTO ty (id, a, b, v, t) VALUES (1, 1, 1, 'x', 'x')",
+    ] {
+        auto(&core, "alice", q);
+    }
+    let d = "(SELECT x.id AS did FROM ty AS x JOIN ty AS y USING (id)) AS d";
+    for column in ["id", "a", "b", "v", "t"] {
+        let sql =
+            format!("SELECT m.id FROM ty AS m JOIN {d} ON m.id = d.did WHERE m.{column} = $1");
+        let value = if matches!(column, "id" | "a" | "b") {
+            "1"
+        } else {
+            "x"
+        };
+        assert_eq!(
+            bound(&core, &sql, &[Some(value)]),
+            "rows [[SignedInteger(1)]]",
+            "{sql}"
+        );
+        assert_eq!(bound(&core, &sql, &[None]), "rows []", "{sql}");
+    }
+    // キーの無い `FULL JOIN` は WHERE の strict な条件で片側の保存に簡約される。NULL でも同じ。
+    let sql = "SELECT a.id FROM ns AS a FULL JOIN (SELECT c.nsid AS ni FROM ct AS c JOIN ns AS n \
+               ON c.nsid = n.id) AS d ON a.id < d.ni WHERE a.k = $1";
+    assert_eq!(bound(&core, sql, &[Some("999")]), "rows []");
+    assert_eq!(bound(&core, sql, &[None]), "rows []");
+}
+
+/// Describe を挟まない実行でも、権限は値と NULL の両方に掛かる。印は利用者の SQL から書けない。
+#[test]
+fn null_marker_is_not_writable_and_execution_checks_privileges() {
+    let (core, _g) = world("sql4532-nullp-marker");
+    let mut s = session_for("alice");
+    for literal in ["$null", "\"$null\""] {
+        let sql = single(&format!("n.name = {literal}"));
+        let out = run_as(&core, "alice", &mut s, &sql);
+        assert!(out.contains('|'), "{out}");
+        assert!(core.parse_sql_prepared(&sql).is_err(), "{sql}");
+    }
+    let mut operator = session_for("alice");
+    operator.allow_ddl();
+    for sql in ["CREATE ROLE ra", "CREATE ROLE rb"] {
+        let out = run_as(&core, "alice", &mut operator, sql);
+        assert!(!out.contains('|'), "{sql}: {out}");
+    }
+    let mut owner = SessionState::default();
+    assert!(owner.bind_resolution_tenant("alice"));
+    owner.bind_role_ids(1, 1);
+    owner.allow_ddl();
+    let mut reader = SessionState::default();
+    assert!(reader.bind_resolution_tenant("alice"));
+    reader.bind_role_ids(2, 2);
+    let body = single("n.name = $1");
+    let outer = "SELECT a.id FROM ns AS a JOIN (SELECT c.nsid AS ni FROM ct AS c JOIN ns AS n \
+                 ON c.nsid = n.id) AS d ON a.id = d.ni WHERE a.name = $1";
+    for grant in ["GRANT SELECT ON ct TO rb", "GRANT SELECT (id) ON ns TO rb"] {
+        let out = run_as(&core, "alice", &mut owner, grant);
+        assert!(!out.contains('|'), "{out}");
+        for sql in [body.as_str(), outer] {
+            for value in [Some(b"public".to_vec()), None] {
+                let prepared = core.parse_sql_prepared(sql).expect("parse");
+                let out = core
+                    .bind_prepared_in_session(&reader, &prepared, &[value])
+                    .and_then(|p| core.execute_parsed_in_session(&ctx("alice"), &mut reader, &p));
+                let out = verdict(&out);
+                assert!(out.starts_with("42501|"), "{grant}: {sql}: {out}");
+            }
+        }
     }
 }

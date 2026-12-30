@@ -4214,10 +4214,9 @@ pub(crate) enum JoinWherePredicate {
         /// `SELECT` の JOIN の WHERE が作った葉（実表の整数列と `id` だけを受理する。型は束縛段が検査する）。
         integer_only: bool,
     },
-    /// `<colref> IS [NOT] NULL`。生成するのは `UPDATE ... FROM`／`DELETE ... USING` の WHERE（Issue #3295）と、
-    /// `SELECT` の JOIN の WHERE の `<列> = $n` へ NULL を束縛した位置（Issue #4532）だけで、SQL の
-    /// `SELECT` の JOIN に書いた `IS NULL` は受理しない。NULL に対して真になりうる（非 strict）ため、
-    /// 外部結合の簡約規則が前提とする `is_null_rejecting` は偽を返す。
+    /// `<colref> IS [NOT] NULL`。**`UPDATE ... FROM`／`DELETE ... USING` の WHERE（Issue #3295）
+    /// だけが生成する**。NULL に対して真になりうる（非 strict）ため、外部結合の簡約規則が前提と
+    /// する `is_null_rejecting` は偽を返す。SELECT の JOIN の文法は生成しない。
     IsNull {
         column: ColumnRef,
         negated: bool,
@@ -26268,13 +26267,11 @@ fn parse_numeric_in_branches(
 }
 
 /// `<列> = $n` へ NULL を束縛した葉（[`crate::sql::params::NULL_EQUALITY_MARKER`]）を、どの行にも
-/// 成立しない `<列> IS NULL AND <列> IS NOT NULL` として読む。列の解決・権限・RLS は通常の葉と同じに
-/// 掛かる。非 strict な葉なので `sql::join::plan` は結合後の残余で評価する（外部結合でも行が残らない）。
+/// 成立しない `<列> < <列>` として読む。等値と同じく strict なので外部結合の簡約は値を束縛した文と
+/// 変わらず、列の解決・権限・RLS も通常の葉と同じに掛かる。
 fn parse_join_null_bound_equality(
     p: &mut Parser<'_>,
-    leaves: usize,
-    cap: &LeafCap,
-) -> Result<Option<JoinWhereExpr>, SqlSurfaceError> {
+) -> Result<Option<JoinWherePredicate>, SqlSurfaceError> {
     let marked = matches!(
         p.tokens.get(p.pos.saturating_add(1)),
         Some(Token::Punct('='))
@@ -26285,22 +26282,14 @@ fn parse_join_null_bound_equality(
     if !marked {
         return Ok(None);
     }
-    if leaves.saturating_add(1) >= cap.max {
-        return Err(SqlSurfaceError::payload_too_large(cap.msg));
-    }
     let column = p.parse_join_colref()?;
     p.advance(); // =
     p.advance(); // 印
-    let is_null = |negated| {
-        JoinWhereExpr::Leaf(JoinWherePredicate::IsNull {
-            column: column.clone(),
-            negated,
-        })
-    };
-    Ok(Some(JoinWhereExpr::And(vec![
-        is_null(false),
-        is_null(true),
-    ])))
+    Ok(Some(JoinWherePredicate::ColumnCompare {
+        lhs: column.clone(),
+        op: BinOp::Lt,
+        rhs: column,
+    }))
 }
 
 /// 葉 1 個を論理木として読む。DML 専用の数値 `IN` は等価の `OR` へ脱糖する（新しい variant を
@@ -26316,10 +26305,8 @@ fn parse_join_where_leaf_expr(
         return parse_join_where_leaf_ext(p, leaves, cap, negated);
     }
     if cap.int_eq {
-        if let Some(never) = parse_join_null_bound_equality(p, *leaves, cap)? {
-            // 2 個目の葉を加算する（先頭 1 個は呼び出し元が加算する）。
-            *leaves = leaves.saturating_add(1);
-            return Ok(never);
+        if let Some(never) = parse_join_null_bound_equality(p)? {
+            return Ok(JoinWhereExpr::Leaf(never));
         }
     }
     if cap.schema_fn {

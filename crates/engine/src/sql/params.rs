@@ -4292,7 +4292,7 @@ pub(crate) fn substitute_values_typed_with(
 
 /// JOIN の WHERE の `<列> = $n` へ NULL を束縛した位置の内部専用の印。字句解析器は `$` で始まる識別子を
 /// 利用者の入力から作らない（引用識別子も英数字と `_` だけ）ため偽装できない。`sql::allowlist` の
-/// JOIN の WHERE 構文が、この印との等値を常に偽の条件として読む。
+/// JOIN の WHERE 構文が、この印との等値をどの行にも成立しない条件として読む。
 pub(crate) const NULL_EQUALITY_MARKER: &str = "$null";
 
 /// [`substitute_values_typed_with`] の値分離版（Issue #2797）。型付き置換の位置には

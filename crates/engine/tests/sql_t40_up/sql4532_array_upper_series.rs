@@ -1743,6 +1743,31 @@ fn outer_where_over_a_set_returning_derived_table() {
     assert_eq!(bound(&core, &sql, &[Some("10")]), "rows []");
 }
 
+/// 受理済みの外側の位置は、派生表の種類・列の形によらず NULL の束縛が該当なしになる。
+#[test]
+fn null_parameters_over_other_derived_table_kinds_match_no_rows() {
+    let (core, _g) = mixed_world("sql4532-mixed-null");
+    let srf = format!("FROM a JOIN {SRF_BODY} AS e ON a.id = e.eid");
+    let join = format!("FROM a JOIN {JOIN_BODY} AS d ON a.id = d.bid");
+    let series = format!(
+        "FROM ns JOIN (SELECT n.id AS nsid, r.r FROM ns AS n JOIN {SERIES} AS r USING (nspname)) \
+         AS d ON ns.id = d.nsid"
+    );
+    for sql in [
+        format!("SELECT a.s {srf} WHERE a.n = $1"),
+        format!("SELECT a.s {srf} WHERE a.s = $1"),
+        format!("SELECT a.s {join} WHERE a.n = $1 AND a.s = current_schema()"),
+        format!("SELECT a.s {join} WHERE bid = $1"),
+        format!("SELECT count(*) {join} WHERE a.n = $1 GROUP BY a.n"),
+        format!(
+            "SELECT a.s FROM a JOIN {JOIN_BODY} AS d ON a.id = d.bid JOIN b USING (n) WHERE n = $1"
+        ),
+        format!("SELECT ns.id {series} WHERE ns.nspname = $1"),
+    ] {
+        assert_eq!(bound(&core, &sql, &[None]), "rows []", "{sql}");
+    }
+}
+
 /// 2 種類の派生表の本文だけが読む表にも `SELECT` 権限が要る（Describe も同じ）。
 #[test]
 fn mixed_derived_tables_require_privileges_on_every_table() {

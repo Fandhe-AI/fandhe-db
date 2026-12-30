@@ -706,8 +706,9 @@ pgjdbc の `TypeInfoCache`（REL42.7.8、`TypeInfoCache.java` の L253-266・L41
   - 版の確認（2026-12-30）: pgjdbc REL42.7.14 の `TypeInfoCache` は外側の位置、`getIndexInfo` は本文の位置に
     `?` を置く。`getColumns` は本文と外側に `LIKE ?` を置く。SQLAlchemy 2.0.36・2.1.10 の派生表を含む照会は、
     asyncpg・psycopg では `$n` に型変換（`::VARCHAR` など）が付き、`IN` を使う（psycopg2 は `$n` を送らない）。
-    定数を書いた形が通らないか、`$n` 自体を受理しないため、これらの位置は広げない。`getIndexInfo` の原文は、
-    本文の式とカタログの表が残るためまだ通らない。
+    定数を書いた形が通らないか、`$n` 自体を受理しないため、これらの位置は広げない。受理した位置も、
+    原文そのものは残る形のためまだ通らない（`getIndexInfo` は本文の `WHERE true`・式の項目、`getPrimaryKeys` は
+    本文の式・外側の括弧、どちらもカタログの表）。
   - 照合: `scripts/pg17_compare/array_upper_series/` の `params.scn`・`derived_body_params.scn`。
 - **名前による拒否**: 系列の派生表の本文と JOIN の本文は、`(` を伴わない `current_schema`・`current_schemas` という
   識別子があれば `0A000` にする。同じ名前の別名・列参照も拒否する（系列の別名は `(` が続いても拒否する。受け入れる限界）。呼び出しの可否は束縛と
