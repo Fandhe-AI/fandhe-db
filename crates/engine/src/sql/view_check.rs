@@ -37,11 +37,21 @@ pub(crate) struct CompiledLayer {
     references_embedding: bool,
 }
 
+/// 評価する述語の出どころ。整数どうしの算術の計算の仕方が違う（Issue #4647）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LayerSource {
+    /// ビューの `WHERE`。ビュー越しの読み取りと同じ計算にし、読める行だけを書けるようにする。
+    View,
+    /// 行セキュリティのポリシー。
+    Policy,
+}
+
 impl CompiledLayer {
     /// 部分クエリ・RLS 述語呼び出しを含む形は `0A000`。それ以外の束縛エラー（未知列等）は透過する。
     pub(crate) fn bind(
         preds: &[WherePredicate],
         schema: &TableSchema,
+        source: LayerSource,
     ) -> Result<Self, SqlSurfaceError> {
         // 部分クエリの検出は列写像の共有走査器へ恒等写像を渡し、部分クエリ葉で呼ばれる
         // `on_subquery` のエラーで行う（第 2 の走査器を作らない）。
@@ -52,10 +62,16 @@ impl CompiledLayer {
                 &unsupported_predicate,
             )?;
         }
-        let udfs = crate::sql::udf_call::UdfRegistry::default();
         let mut budget = crate::sql::udf_call::MAX_EXPR_NODES;
-        let (metadata_filters, expr_filters, rls_present, or_filters) =
-            crate::sql::parser::bind_where_predicates(preds, schema, &udfs, &mut budget, &[])?;
+        let (metadata_filters, expr_filters, rls_present, or_filters) = match source {
+            LayerSource::View => {
+                let udfs = crate::sql::udf_call::UdfRegistry::default();
+                crate::sql::parser::bind_where_predicates(preds, schema, &udfs, &mut budget, &[])?
+            }
+            LayerSource::Policy => {
+                crate::sql::parser::bind_stored_predicates(preds, schema, &mut budget)?
+            }
+        };
         if rls_present {
             return Err(unsupported_predicate());
         }
@@ -117,7 +133,7 @@ impl CompiledViewChecks {
         }
         let mut compiled = Vec::with_capacity(layers.len());
         for preds in layers {
-            compiled.push(CompiledLayer::bind(preds, schema)?);
+            compiled.push(CompiledLayer::bind(preds, schema, LayerSource::View)?);
         }
         Ok(Some(Self { layers: compiled }))
     }

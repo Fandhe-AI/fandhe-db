@@ -156,6 +156,11 @@ impl SessionRoutedSql {
         }
     }
 
+    /// 振り分け後の構文形を書き換える（`ParsedSql::use_typed_aggregates` が使う）。
+    pub(crate) fn inner_mut(&mut self) -> &mut ParsedSql {
+        &mut self.inner
+    }
+
     /// 振り分け後の構文形。
     pub(crate) fn inner(&self) -> &ParsedSql {
         &self.inner

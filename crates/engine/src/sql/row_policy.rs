@@ -174,10 +174,9 @@ pub(crate) fn reject_if_policies_apply<R: ReadSource>(
 fn bind_conjunction(sql: &str, schema: &TableSchema) -> Result<BoundConjunction, SqlSurfaceError> {
     let preds =
         crate::sql::allowlist::parse_index_predicate_text(sql).map_err(|_| unresolvable())?;
-    let udfs = crate::sql::udf_call::UdfRegistry::default();
     let mut budget = crate::sql::udf_call::MAX_EXPR_NODES;
     let (metadata, exprs, rls_present, or_filters) =
-        crate::sql::parser::bind_where_predicates(&preds, schema, &udfs, &mut budget, &[])
+        crate::sql::parser::bind_stored_predicates(&preds, schema, &mut budget)
             .map_err(|_| unresolvable())?;
     // 部分クエリ・`visible()` は DDL が拒否済み。出てきたら破損として拒否する（fail-closed）。
     if rls_present {

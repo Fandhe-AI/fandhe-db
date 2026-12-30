@@ -1177,13 +1177,10 @@ impl Accumulator {
             },
             (Min, AggregateInput::IdU64) => Accumulator::IdMin(None),
             (Max, AggregateInput::IdU64) => Accumulator::IdMax(None),
-            (Sum, AggregateInput::ScalarExpr { .. }) => Accumulator::FloatSum(None),
-            (Avg, AggregateInput::ScalarExpr { .. }) => Accumulator::FloatAvg {
-                sum: None,
-                count: 0,
-            },
-            (Min, AggregateInput::ScalarExpr { .. }) => Accumulator::FloatMin(None),
-            (Max, AggregateInput::ScalarExpr { .. }) => Accumulator::FloatMax(None),
+            // 式引数は、同じ数値種別の列と同じ累積器を使う（Issue #4647）。
+            (Sum | Avg | Min | Max, AggregateInput::ScalarExpr { kind, .. }) => {
+                Self::new(func, &column_input_of_kind(*kind))?
+            }
             (Min, AggregateInput::TextColumn(_)) => {
                 Accumulator::TextMin(None, crate::collation::Collation::DEFAULT)
             }
@@ -2595,9 +2592,23 @@ impl Accumulator {
     }
 }
 
+/// 式引数（[`AggregateInput::ScalarExpr`]）の数値種別 `kind` と同じ型の列入力。累積器と結果型を選ぶ
+/// ためだけに使い（添字は参照されない）、`sum(a / 2)` を `sum(<integer 列>)` と同じ計算・型にする
+/// （Issue #4647）。`None` は倍精度。
+fn column_input_of_kind(kind: Option<crate::sql::udf_call::NumericKind>) -> AggregateInput {
+    use crate::sql::udf_call::NumericKind;
+    match kind {
+        Some(NumericKind::Int2) => AggregateInput::SmallIntColumn(0),
+        Some(NumericKind::Int4) => AggregateInput::IntegerColumn(0),
+        Some(NumericKind::Int8) => AggregateInput::BigIntColumn(0),
+        Some(NumericKind::Float4) => AggregateInput::RealColumn(0),
+        None => AggregateInput::DoubleColumn(0),
+    }
+}
+
 /// 分散系関数（`variance`／`var_pop`／`var_samp`。SQL-57・Issue #1803）の累積器を入力の型から
-/// 選ぶ。整数系・`id`・`NUMERIC(p,s)` は正確演算（numeric 結果）、`REAL`／`DOUBLE PRECISION` 列と
-/// 数値スカラー式は浮動小数（double 結果）。それ以外は束縛層の実装バグとして `XX000`。
+/// 選ぶ。整数系・`id`・`NUMERIC(p,s)` は正確演算（numeric 結果）、`REAL`／`DOUBLE PRECISION` は
+/// 浮動小数（double 結果）。それ以外は束縛層の実装バグとして `XX000`。
 fn new_variance_accumulator(
     func: AggregateFunc,
     input: &AggregateInput,
@@ -2621,13 +2632,17 @@ fn new_variance_accumulator(
             output,
             state: Box::new(VarianceExact::new(*scale)),
         },
-        AggregateInput::RealColumn(_)
-        | AggregateInput::DoubleColumn(_)
-        | AggregateInput::ScalarExpr { .. } => Accumulator::VarianceFloat {
-            kind,
-            output,
-            state: VarianceFloat::new(),
-        },
+        AggregateInput::RealColumn(_) | AggregateInput::DoubleColumn(_) => {
+            Accumulator::VarianceFloat {
+                kind,
+                output,
+                state: VarianceFloat::new(),
+            }
+        }
+        // 式引数は、同じ数値種別の列と同じ累積器を使う（Issue #4647）。
+        AggregateInput::ScalarExpr { kind, .. } => {
+            return new_variance_accumulator(func, &column_input_of_kind(*kind))
+        }
         _ => {
             return Err(accumulator_bug(
                 "unsupported (variance func, input) combination",
@@ -3355,6 +3370,10 @@ pub(crate) fn aggregate_result_type(
 ) -> Option<crate::catalog::ColumnType> {
     use crate::catalog::ColumnType;
     use AggregateFunc::{Avg, Count, Max, Min, Sum};
+    // 式引数は、同じ数値種別の列と同じ結果型（Issue #4647）。
+    if let AggregateInput::ScalarExpr { kind, .. } = input {
+        return aggregate_result_type(func, &column_input_of_kind(*kind));
+    }
     Some(match (func, input) {
         (Count, _) => ColumnType::BigInt,
         // `id` は u64 全域を取りうるため `ColumnMeta::Id` と同じく numeric で公告する。
@@ -3391,7 +3410,6 @@ pub(crate) fn aggregate_result_type(
             AggregateInput::VectorColumn { dim } | AggregateInput::VectorExpr { dim, .. },
         ) => ColumnType::Vector(*dim),
         (Sum | Avg | Min | Max, AggregateInput::DoubleColumn(_)) => ColumnType::Double,
-        (Sum | Avg | Min | Max, AggregateInput::ScalarExpr { .. }) => ColumnType::Double,
         (
             Min | Max,
             AggregateInput::NumericColumn {
@@ -3439,7 +3457,7 @@ pub(crate) fn aggregate_result_type(
             crate::catalog::ArrayType::new(inp.elem, crate::catalog::MAX_ARRAY_ELEMENTS).ok()?,
         ),
         // SQL-57・Issue #1803: 分散系は整数系・`id`・numeric 列が numeric（名目 scale は列メタ用で、
-        // セルの scale は値ごとに変わる）、浮動小数列・数値式が double。
+        // セルの scale は値ごとに変わる）、浮動小数列が double。
         (
             AggregateFunc::Variance
             | AggregateFunc::VarPop
@@ -3473,9 +3491,7 @@ pub(crate) fn aggregate_result_type(
             | AggregateFunc::Stddev
             | AggregateFunc::StddevPop
             | AggregateFunc::StddevSamp,
-            AggregateInput::RealColumn(_)
-            | AggregateInput::DoubleColumn(_)
-            | AggregateInput::ScalarExpr { .. },
+            AggregateInput::RealColumn(_) | AggregateInput::DoubleColumn(_),
         ) => ColumnType::Double,
         _ => return None,
     })
