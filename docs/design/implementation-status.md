@@ -4869,7 +4869,7 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: `crates/engine/tests/sql_t40_up/sql4620_quoted_keyword_{columns,names}.rs`・`sql4620_quoted_relation_names.rs`・`sql4620_quoted_reserved_positions.rs`・`crates/engine/src/core/view_stored_quoted_keyword_tests.rs`・`crates/wire-server/tests/wire_sql/wire_quoted_keyword_columns.rs`。
 - PG17 照合: `scripts/pg17_compare/quoted_keyword_columns/`。
 - 残る拒否の受け皿は #4620（設計記録の「残る拒否」「残る誤読」）。
-- 列名が `user` などのマテリアライズドビューのダンプ: 印を外した本文の確認を、引用を付けた後の文面で行う（[logical-dump.md](logical-dump.md) §15.7。テスト: `dump_cli.rs` の `dump_round_trip_restores_matviews_with_session_value_names`）。
+- 列名が `user` などのマテリアライズドビューのダンプ: 印を外した本文の確認を、引用を付けた後の文面で行う（[logical-dump.md](logical-dump.md) §15.8。テスト: `dump_cli.rs` の `dump_round_trip_restores_matviews_with_session_value_names`）。
 - 名前が `true`・`false`・`null`・`default`・`array` の表・列などを含むダンプと、復元の文が受理しない名前の拒否（[logical-dump.md](logical-dump.md) §5.1。テスト: `wire_cli/dump_word_names.rs`）。
 
 ## Issue #4621: 単一表の整数の式キーを整数除算で計算する（SQL-25・SQL-26・SQL-42 のポインタ）
@@ -5024,6 +5024,14 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 論理ダンプの復元は専用の入口で所有者として評価し、所有者の `SELECT` の検査だけを省く。
 - 記録先: [role-privilege-model.md](role-privilege-model.md)「Issue #4665 実装記録（matview の REFRESH）」。
 - 依存・`unsafe`・CI の変更なし。
+
+## Issue #4666: 評価のロールが決まらない matview を含むダンプの復元（RECOVER-16・TABLE-42・RLS-13 ポインタ）
+
+- 所有者の記録が無く、`TO <ロール>` のポリシーがある表を読むマテリアライズド VIEW があっても、`dump-restore` が全体を失敗させず、
+  それ（とそれを読むもの）だけを中身なしで戻す。名前と直し方を標準エラーに出し、終了コード 6 を返す。
+- 文脈を注入しない埋め込み利用で、SCHEMA 配下の `REFRESH ... WITH NO DATA` も DDL 権限の無い主体には `42501` にした。
+- 記録先: [logical-dump.md](logical-dump.md) §15.7、[role-privilege-model.md](role-privilege-model.md)「matview の REFRESH」。
+- 依存・`unsafe`・CI・ダンプの形式の変更なし。
 
 ## Issue #4647: 論理ダンプで計算の版を保つ（RECOVER-16・TABLE-16・INDEX-10・INDEX-11・RLS-13 ポインタ）
 

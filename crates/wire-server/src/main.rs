@@ -353,7 +353,8 @@
 //! [--expect-tenant <id>]` は、ダンプを一時名の新規 DB へ流し込み、整合検査に通ったときだけ新規パスへ公開する
 //! （既存の復元先は拒否＝空の DB のみ。途中の失敗は何も公開しない）。終了コード: 0=成功、1=実行時の失敗、
 //! 2=引数／パスの拒否、3=公開済みだが後始末を確かめられなかった、4=ダンプファイルの拒否（`dump-restore` のみ）、
-//! 5=復元結果の整合検査の失敗（`dump-restore` のみ）。詳細は `dump_opt`・`dump_run`・`dump_restore`。
+//! 5=復元結果の整合検査の失敗（`dump-restore` のみ）、6=公開済みだが中身なしで戻したマテリアライズド VIEW がある
+//! （`dump-restore` のみ）。詳細は `dump_opt`・`dump_run`・`dump_restore`。
 //!
 //! `wire-server hash-password` は、ユーザーストア（`username:tenant_id:phc`）に登録する 1 行を生成する補助コマンド
 //! （stdin からパスワードを読み、平文をログ・引数に残さない）。
@@ -4510,17 +4511,33 @@ fn run_dump_restore(args: &[String]) -> ExitCode {
         }
     }
     let mut leftover = None;
+    let mut unpopulated = Vec::new();
     let result = dump_restore::restore(
         &parsed.from,
         &parsed.db,
         parsed.expect_tenant.as_deref(),
         &mut leftover,
+        &mut unpopulated,
     );
     if let Some(p) = &leftover {
         report_dump_leftover("dump-restore", p);
     }
     let (code, msg) = dump_restore::classify(&result);
+    // 中身なしで戻したマテリアライズド VIEW は、公開したとき（0・3）だけ知らせる。
+    if matches!(code, 0 | dump_opt::EXIT_PUBLISHED_UNVERIFIED) {
+        for line in &unpopulated {
+            engine::log_stderr!("wire-server: dump-restore: {line}");
+        }
+    }
     match code {
+        0 if !unpopulated.is_empty() => {
+            let n = unpopulated.len();
+            let line = format!("dump-restore written: {msg} matviews_not_populated={n}\n");
+            if write_stdout(&line).is_err() {
+                return ExitCode::from(dump_opt::EXIT_FAILURE);
+            }
+            ExitCode::from(dump_opt::EXIT_MATVIEWS_NOT_POPULATED)
+        }
         0 => {
             if write_stdout(&format!("dump-restore written: {msg}\n")).is_err() {
                 return ExitCode::from(dump_opt::EXIT_FAILURE);
