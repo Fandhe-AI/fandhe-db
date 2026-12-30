@@ -4863,6 +4863,13 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: `crates/engine/src/core/returns_rows_tests.rs`・`crates/wire-server/tests/wire_proto/wire11_failed_txn_describe_statement.rs`。PG17 照合: `scripts/pg17_compare/{failed_txn,undefined_column_stage}/`。
 - 記録先: `sql-cursor-with-hold.md`「実装記録（#4583）」。
 
+## Issue #4620: 引用付きの列 "null"・"true"・"false" を列参照として読む
+
+- SQL-25・SQL-26 ポインタ。規則と照合結果は [case-coalesce-nullif.md](case-coalesce-nullif.md)「引用付きの列 "null"・"true"・"false"」。
+- テスト: `crates/engine/tests/sql_t40_up/sql4620_quoted_keyword_{columns,names}.rs`・`sql4620_quoted_relation_names.rs`・`sql4620_quoted_reserved_positions.rs`・`crates/engine/src/core/view_stored_quoted_keyword_tests.rs`・`crates/wire-server/tests/wire_sql/wire_quoted_keyword_columns.rs`。
+- PG17 照合: `scripts/pg17_compare/quoted_keyword_columns/`。
+- 残る拒否の受け皿は #4620（設計記録の「残る拒否」「残る誤読」）。
+
 ## Issue #4621: 単一表の整数の式キーを整数除算で計算する（SQL-25・SQL-26・SQL-42 のポインタ）
 
 - 走査の式キーと集計文の式 `ORDER BY` を、投影と同じ型付き算術で束縛する。式索引と集計の内側の `ORDER BY` は f64 のまま。
@@ -4947,6 +4954,14 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
   `scripts/pg17_compare/srf_call_forms/array_subquery.scn`。
 - 記録先: `system-catalog-tenant-boundary.md`「P10 の実装（#4533）」。依存・`unsafe`・公開 API の変更なし。
 
+## Issue #4533: JOIN の窓の本文の式（SQL-64・SQL-67・RLS-10 ポインタ）
+
+- 式が読む列は本文の結果列にし、式の列は本文の結果の後ろへ足してから外側を適用する（`sql/join_window_expr.rs`。
+  形の判定は `sql/allowlist/join_window.rs`）。
+- テスト: `sql_t40_up/sql4533_window_expr.rs`・`wire_sql/wire_srf_call_forms.rs`。照合:
+  `scripts/pg17_compare/srf_call_forms/window_join_expr.scn`。
+- 記録先: `system-catalog-tenant-boundary.md`「P10 の実装（#4533）」。依存・`unsafe`・公開 API の変更なし。
+
 ## Issue #4532: 派生表の本文の `$n` と `NULL` の束縛（SQL-67・WIRE-12 ポインタ）
 
 - JOIN を本文に持つ派生表 1 つだけの `FROM` で、本文の `WHERE` の `<実表の列> = $n` を受理した。受理済みの位置と
@@ -5007,3 +5022,35 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: `parallel_search.rs`・`hnsw.rs`・`hnsw/parallel_build.rs`・`replication.rs` の単体テスト
   （生成の失敗をスレッドローカルのスイッチで注入する。公開 API には出さない）。
 - 依存・`unsafe`・公開 API・SQL の挙動の変更なし。
+
+## Issue #4665: REFRESH の認可と所有者での評価（SQL-40・RLS-12・RLS-13・TABLE-42 ポインタ）
+
+- `REFRESH MATERIALIZED VIEW` は、所有者の記録がある matview では所有者・`MAINTAIN` の保持者・初期ロールだけが実行でき、
+  本文を実行者ではなく所有者で評価する。autocommit・明示 Tx・拡張クエリ・commit 後の実体化ジョブ・起動時の再開が
+  同じ 1 つの評価の入口（主体を必須の引数で受け取る）を通る。
+- 所有者は評価する文脈のテナントの記録から引く。記録の無いテナントの動作は変えない。
+- 論理ダンプの復元は専用の入口で所有者として評価し、所有者の `SELECT` の検査だけを省く。
+- 記録先: [role-privilege-model.md](role-privilege-model.md)「Issue #4665 実装記録（matview の REFRESH）」。
+- 依存・`unsafe`・CI の変更なし。
+
+## Issue #4647: 論理ダンプで計算の版を保つ（RECOVER-16・TABLE-16・INDEX-10・INDEX-11・RLS-13 ポインタ）
+
+- ダンプの見出しを `v3` にし、式を持つ定義 1 件ごとに `RESTORE ARITHMETIC FLOAT FOR ...` を対象の文の直前へ書く。
+  `v2` は読めるままで、定義はすべて倍精度で作る。
+- `dump-restore` は表・索引・ポリシーを復元専用の入口（`EngineCore::restore_definition`）だけで作り、文が作る定義と指示が
+  過不足なく一致しなければ実行の前に拒否する。版は解析済みの文に付け、通常の SQL からは渡せない。
+- 型付きの計算の印は書式だけを決め、印のあるダンプは拒否する。新しい定義の計算は変えていない。
+- テスト: `wire_cli/dump_arithmetic_cli.rs`・`core/restore_definition.rs`・`restore_directive.rs`・`dump_file.rs`。
+- 記録先: [logical-dump.md](logical-dump.md) 第 16 節・[stored-definition-arithmetic.md](stored-definition-arithmetic.md) §7。残り（新しい定義の
+  切り替え・関数の引数の種別・一覧）の受け皿は #4647。
+- 依存・`unsafe`・CI の変更なし。
+
+## Issue #4661: 一意キーの列の改名で索引を作り直さない（TABLE-16・TABLE-38・INDEX-9 ポインタ。一部）
+
+- `RENAME COLUMN` は `user_uniq` を消さず、改名前の署名と一致するマーカーだけを新しい署名へ付け替える。改名の前後の
+  宣言が同じキーを作ると確かめられなければ、以前と同じく索引を消す。
+- 索引の作り直しと消去のループに、中断（`57014`）と変更ログの上限の超過（`54000`）の確認点を足した。
+- テスト: `constraint/unique_index/rebuild_tests/rename.rs`・`sql/stored_arith_tests.rs`。
+- 残り（表の改名・一意キーの追加と削除・型の変更・復元の後などの作り直し）は #4661 で扱う。
+- 記録先: `alter-table-rename-column.md`「Issue #4661 追記」。
+- 依存・`unsafe`・公開 API・保存形式・CI の変更なし。

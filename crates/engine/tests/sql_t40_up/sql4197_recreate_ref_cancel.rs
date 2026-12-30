@@ -109,7 +109,8 @@ fn recreated_table_delete_cancel_sweep() {
 
 #[test]
 fn recreated_table_truncate_cancel_sweep() {
-    pin(&check(&table("truncate", "TRUNCATE t", true)), (8, 2));
+    // 一意キーの索引の消去で、消すキーごとに確認する（3 行の正引きと逆引き、マーカーの 7 件）。
+    pin(&check(&table("truncate", "TRUNCATE t", true)), (15, 2));
 }
 
 #[test]
@@ -141,7 +142,7 @@ fn recreated_sequence_insert_cancel_sweep() {
             mutates: true,
             first_value_min: Some(100),
         }),
-        (3, 1),
+        (4, 1),
     );
 }
 

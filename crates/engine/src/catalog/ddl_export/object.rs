@@ -21,11 +21,14 @@ use super::super::{
     ENUM_TYPES_TABLE, INDEX_CATALOG_TABLE, MAX_LIST_TABLES, VIEWS_TABLE,
 };
 use super::quote::{literal, push_ident, KeyScope};
+use super::restore_directive::ArithTarget;
 use super::table::{
     render_create_index, render_create_materialized_view, render_create_table, render_create_view,
     render_foreign_key, SequenceMap,
 };
-use super::{access, unsupported, Ctx, DdlObjectKind, DdlSection, Emitter, SchemaDdlError};
+use super::{
+    access, emit_arithmetic, unsupported, Ctx, DdlObjectKind, DdlSection, Emitter, SchemaDdlError,
+};
 
 /// `&str` キーの表を（上限付きで）すべて `(キー, 値)` で読む。表が無ければ空。
 fn read_str_table<E>(
@@ -321,6 +324,13 @@ fn export_tables<E>(
             .map(|d| super::super::namespace::relation_name_part(&d.name).to_string())
             .collect();
         let sql = render_create_table(ctx, &key, &schema, seqs, &uniq_names)?;
+        for check in schema.checks() {
+            let target = ArithTarget::Check {
+                name: check.name.clone(),
+                table: ctx.namer.rel::<E>(&key)?,
+            };
+            emit_arithmetic(out, DdlSection::PreData, check.arith, &target)?;
+        }
         out.emit(DdlSection::PreData, DdlObjectKind::Table, &sql)?;
     }
     Ok(())
@@ -518,6 +528,12 @@ fn export_indexes<E>(ctx: &Ctx<'_>, out: &mut Emitter<'_, E>) -> Result<(), Sche
             Err(e) => return Err(e.into()),
         };
         let sql = render_create_index(ctx, &def, &table)?;
+        if let Some(arith) = super::super::uniform_index_arith(&def)? {
+            let target = ArithTarget::Index {
+                name: super::super::namespace::relation_name_part(&def.name).to_string(),
+            };
+            emit_arithmetic(out, DdlSection::PostData, arith, &target)?;
+        }
         out.emit(DdlSection::PostData, DdlObjectKind::Index, &sql)?;
     }
     Ok(())

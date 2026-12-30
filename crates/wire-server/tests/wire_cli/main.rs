@@ -16,6 +16,7 @@ mod tls_client;
 
 mod backup_cli;
 mod batch_max_files_parity;
+mod dump_arithmetic_cli;
 mod dump_cli;
 mod dump_restore_generation_cli;
 mod dump_roundtrip_cli;

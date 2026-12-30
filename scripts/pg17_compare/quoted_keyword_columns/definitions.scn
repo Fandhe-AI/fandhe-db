@@ -1,0 +1,147 @@
+# 引用付きの語を名前に使う定義文と、式の残りの位置（Issue #4620）。前半は名前の位置、後半は値の位置。
+# --- "null" ---
+Q CREATE TABLE src_null (id int PRIMARY KEY, v int)
+Q INSERT INTO src_null VALUES (1, 5), (2, 6)
+Q CREATE TABLE ct_null ("null") AS SELECT v FROM src_null
+Q CREATE TABLE cu_null (a, "null") AS SELECT id, v FROM src_null
+Q SELECT "null" FROM ct_null ORDER BY 1
+Q SELECT a, coalesce("null", 0) FROM cu_null ORDER BY 1
+Q CREATE TABLE "null" (n int PRIMARY KEY, "null" int, b boolean)
+Q INSERT INTO "null" VALUES (1, 7, true), (2, 8, false)
+Q ALTER TABLE "null" OWNER TO current_user
+Q WITH RECURSIVE "null" ("null") AS (SELECT 1 UNION ALL SELECT "null" + 1 FROM "null" WHERE "null" < 3) SELECT "null" FROM "null" ORDER BY 1
+Q SELECT n FROM "null" WHERE n IN (SELECT n FROM "null" WHERE "null" = 7)
+Q SELECT n, rank() OVER "null" FROM "null" WINDOW "null" AS (ORDER BY "null" DESC) ORDER BY n
+Q SELECT n FROM "null" WHERE (b, n) = (true, 1)
+Q SELECT n FROM "null" WHERE n BETWEEN 1 AND "null" ORDER BY n
+Q SELECT 1 WHERE "null"
+Q SELECT nextval("null")
+Q SELECT currval("null")
+Q SELECT pg_try_advisory_lock("null")
+Q SELECT * FROM generate_series(1, "null") g
+Q INSERT INTO "null" (n, "null") VALUES (9, "null")
+Q INSERT INTO "null" (n, "null") VALUES (9, coalesce("null", 1))
+Q CREATE TABLE dd_null (a int DEFAULT "null")
+Q CREATE TABLE bk_null (n int, "null" boolean, b boolean DEFAULT true, CHECK ("null"), CHECK (n > 5 OR NOT "null" OR b = true))
+Q INSERT INTO bk_null VALUES (1, true)
+Q INSERT INTO bk_null VALUES (2, false)
+Q INSERT INTO bk_null VALUES (3, true, false)
+Q SELECT * FROM bk_null ORDER BY n
+Q CREATE TABLE br_null (n int, "null" boolean, b boolean, CHECK (("null", b) = (true, false)))
+Q INSERT INTO br_null VALUES (1, true, false)
+Q INSERT INTO br_null VALUES (2, false, false)
+Q CREATE INDEX bi_null ON bk_null (n) WHERE "null"
+Q BEGIN
+Q SAVEPOINT "null"
+Q ROLLBACK TO SAVEPOINT "null"
+Q RELEASE SAVEPOINT "null"
+Q DECLARE "null" CURSOR FOR SELECT coalesce("null", 0) FROM "null" ORDER BY n
+Q FETCH 1 FROM "null"
+Q CLOSE "null"
+Q LOCK TABLE "null" IN SHARE MODE
+Q COMMIT
+Q DROP TABLE "null"
+# --- "true" ---
+Q CREATE SCHEMA s_true CREATE TABLE "true" (id int PRIMARY KEY) CREATE VIEW v AS SELECT id FROM "true" CREATE SEQUENCE sq
+Q INSERT INTO s_true."true" VALUES (1)
+Q SELECT id FROM s_true.v
+Q SELECT id FROM "true"
+Q CREATE TABLE src_true (id int PRIMARY KEY, v int)
+Q INSERT INTO src_true VALUES (1, 5), (2, 6)
+Q CREATE TABLE ct_true ("true") AS SELECT v FROM src_true
+Q CREATE TABLE cu_true (a, "true") AS SELECT id, v FROM src_true
+Q SELECT "true" FROM ct_true ORDER BY 1
+Q SELECT a, coalesce("true", 0) FROM cu_true ORDER BY 1
+Q CREATE TABLE "true" (n int PRIMARY KEY, "true" int, b boolean)
+Q INSERT INTO "true" VALUES (1, 7, true), (2, 8, false)
+Q ALTER TABLE "true" OWNER TO current_user
+Q WITH RECURSIVE "true" ("true") AS (SELECT 1 UNION ALL SELECT "true" + 1 FROM "true" WHERE "true" < 3) SELECT "true" FROM "true" ORDER BY 1
+Q SELECT n FROM "true" WHERE n IN (SELECT n FROM "true" WHERE "true" = 7)
+Q SELECT n, rank() OVER "true" FROM "true" WINDOW "true" AS (ORDER BY "true" DESC) ORDER BY n
+Q SELECT n FROM "true" WHERE (b, n) = (true, 1)
+Q SELECT n FROM "true" WHERE n BETWEEN 1 AND "true" ORDER BY n
+Q SELECT 1 WHERE "true"
+Q SELECT nextval("true")
+Q SELECT currval("true")
+Q SELECT pg_try_advisory_lock("true")
+Q SELECT * FROM generate_series(1, "true") g
+Q INSERT INTO "true" (n, "true") VALUES (9, "true")
+Q INSERT INTO "true" (n, "true") VALUES (9, coalesce("true", 1))
+Q CREATE TABLE dd_true (a int DEFAULT "true")
+Q CREATE TABLE bk_true (n int, "true" boolean, b boolean DEFAULT true, CHECK ("true"), CHECK (n > 5 OR NOT "true" OR b = true))
+Q INSERT INTO bk_true VALUES (1, true)
+Q INSERT INTO bk_true VALUES (2, false)
+Q INSERT INTO bk_true VALUES (3, true, false)
+Q SELECT * FROM bk_true ORDER BY n
+Q CREATE TABLE br_true (n int, "true" boolean, b boolean, CHECK (("true", b) = (true, false)))
+Q INSERT INTO br_true VALUES (1, true, false)
+Q INSERT INTO br_true VALUES (2, false, false)
+Q CREATE INDEX bi_true ON bk_true (n) WHERE "true"
+Q BEGIN
+Q SAVEPOINT "true"
+Q ROLLBACK TO SAVEPOINT "true"
+Q RELEASE SAVEPOINT "true"
+Q DECLARE "true" CURSOR FOR SELECT coalesce("true", 0) FROM "true" ORDER BY n
+Q FETCH 1 FROM "true"
+Q CLOSE "true"
+Q LOCK TABLE "true" IN SHARE MODE
+Q COMMIT
+Q DROP TABLE "true"
+# --- "false" ---
+Q CREATE SCHEMA s_false CREATE TABLE "false" (id int PRIMARY KEY) CREATE VIEW v AS SELECT id FROM "false" CREATE SEQUENCE sq
+Q INSERT INTO s_false."false" VALUES (1)
+Q SELECT id FROM s_false.v
+Q SELECT id FROM "false"
+Q CREATE TABLE src_false (id int PRIMARY KEY, v int)
+Q INSERT INTO src_false VALUES (1, 5), (2, 6)
+Q CREATE TABLE ct_false ("false") AS SELECT v FROM src_false
+Q CREATE TABLE cu_false (a, "false") AS SELECT id, v FROM src_false
+Q SELECT "false" FROM ct_false ORDER BY 1
+Q SELECT a, coalesce("false", 0) FROM cu_false ORDER BY 1
+Q CREATE TABLE "false" (n int PRIMARY KEY, "false" int, b boolean)
+Q INSERT INTO "false" VALUES (1, 7, true), (2, 8, false)
+Q ALTER TABLE "false" OWNER TO current_user
+Q WITH RECURSIVE "false" ("false") AS (SELECT 1 UNION ALL SELECT "false" + 1 FROM "false" WHERE "false" < 3) SELECT "false" FROM "false" ORDER BY 1
+Q SELECT n FROM "false" WHERE n IN (SELECT n FROM "false" WHERE "false" = 7)
+Q SELECT n, rank() OVER "false" FROM "false" WINDOW "false" AS (ORDER BY "false" DESC) ORDER BY n
+Q SELECT n FROM "false" WHERE (b, n) = (true, 1)
+Q SELECT n FROM "false" WHERE n BETWEEN 1 AND "false" ORDER BY n
+Q SELECT 1 WHERE "false"
+Q SELECT nextval("false")
+Q SELECT currval("false")
+Q SELECT pg_try_advisory_lock("false")
+Q SELECT * FROM generate_series(1, "false") g
+Q INSERT INTO "false" (n, "false") VALUES (9, "false")
+Q INSERT INTO "false" (n, "false") VALUES (9, coalesce("false", 1))
+Q CREATE TABLE dd_false (a int DEFAULT "false")
+Q CREATE TABLE bk_false (n int, "false" boolean, b boolean DEFAULT true, CHECK ("false"), CHECK (n > 5 OR NOT "false" OR b = true))
+Q INSERT INTO bk_false VALUES (1, true)
+Q INSERT INTO bk_false VALUES (2, false)
+Q INSERT INTO bk_false VALUES (3, true, false)
+Q SELECT * FROM bk_false ORDER BY n
+Q CREATE TABLE br_false (n int, "false" boolean, b boolean, CHECK (("false", b) = (true, false)))
+Q INSERT INTO br_false VALUES (1, true, false)
+Q INSERT INTO br_false VALUES (2, false, false)
+Q CREATE INDEX bi_false ON bk_false (n) WHERE "false"
+Q BEGIN
+Q SAVEPOINT "false"
+Q ROLLBACK TO SAVEPOINT "false"
+Q RELEASE SAVEPOINT "false"
+Q DECLARE "false" CURSOR FOR SELECT coalesce("false", 0) FROM "false" ORDER BY n
+Q FETCH 1 FROM "false"
+Q CLOSE "false"
+Q LOCK TABLE "false" IN SHARE MODE
+Q COMMIT
+Q DROP TABLE "false"
+# --- 行値比較の真偽の列 ---
+Q CREATE TABLE rb (n int PRIMARY KEY, "true" boolean, "false" boolean, b boolean)
+Q INSERT INTO rb VALUES (1, false, true, true), (2, true, false, false)
+Q SELECT n FROM rb WHERE ("true", n) = (false, 1)
+Q SELECT n FROM rb WHERE (b, n) = ("true", 1)
+Q SELECT n FROM rb WHERE (b, n) IN (("false", 1), ("true", 2)) ORDER BY n
+# ELSE に置いた引用付きの列の既定の列名
+Q CREATE TABLE cn (n int PRIMARY KEY, "true" text, "null" text)
+Q INSERT INTO cn VALUES (1, 'a', 'b')
+Q SELECT CASE WHEN n > 9 THEN 'z' ELSE "true" END FROM cn
+Q SELECT CASE WHEN n > 9 THEN 'z' ELSE "null" END FROM cn
+Q SELECT * FROM (SELECT CASE WHEN n > 9 THEN 'z' ELSE "true" END FROM cn) d

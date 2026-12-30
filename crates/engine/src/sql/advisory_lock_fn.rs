@@ -148,6 +148,13 @@ fn type_mismatch() -> SqlSurfaceError {
     )
 }
 
+const CONSTANT_ONLY: &str = "advisory lock arguments support only constant expressions";
+
+/// 定数でない引数の拒否。引用付きの `"null"`・`"true"`・`"false"` は構文段がこれで拒否する。
+pub(crate) fn non_constant_argument() -> SqlSurfaceError {
+    SqlSurfaceError::feature_not_supported(CONSTANT_ONLY)
+}
+
 fn is_null(e: &Expr) -> bool {
     match e {
         Expr::Null => true,
@@ -182,7 +189,7 @@ fn eval_integer(
         session,
         expr,
         accepts,
-        "advisory lock arguments support only constant expressions",
+        CONSTANT_ONLY,
         type_mismatch,
     )?;
     match cell {

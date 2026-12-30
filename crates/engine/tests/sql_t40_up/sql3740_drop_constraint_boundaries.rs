@@ -1277,8 +1277,9 @@ fn deadline_during_dml_after_drop_constraint_keeps_only_earlier_statements() {
             0 => 5,
             1 => 8,
             2 => 6,
-            // TRUNCATE: 閉包の走査の確認点（`truncate_closure` と逆参照の走査。Issue #3738 で実行本体へ移した）を含む。
-            3 => 20,
+            // TRUNCATE: 閉包の走査の確認点（`truncate_closure` と逆参照の走査。Issue #3738 で実行本体へ移した）と、
+            // 一意キーの索引の消去でキーごとに通る 7 点（3 行の正引きと逆引き、マーカー）を含む。
+            3 => 27,
             _ => 2,
         };
         assert_eq!(fired, expected, "{st}: number of sweep points");

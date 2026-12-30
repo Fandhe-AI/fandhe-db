@@ -8,6 +8,7 @@
 //! （黙って落とさない）。
 
 use super::super::namespace::RelationKey;
+use super::restore_directive::Rel;
 use super::{unsupported, SchemaDdlError};
 use std::collections::BTreeMap;
 
@@ -206,6 +207,24 @@ impl Namer {
         self.qualified(key)?.ok_or_else(|| {
             unsupported("relation", "reference to a relation outside the dump scope")
         })
+    }
+
+    /// 計算の版の指示（`RESTORE ARITHMETIC`）に書く relation 名。範囲の扱いは [`Self::qualified_required`] と同じ。
+    pub(super) fn rel<E>(&self, key: &str) -> Result<Rel, SchemaDdlError<E>> {
+        match self.scope(key)? {
+            KeyScope::Shared => Ok(Rel {
+                schema: None,
+                name: key.to_string(),
+            }),
+            KeyScope::Tenant { schema, name } => Ok(Rel {
+                schema: Some(schema),
+                name,
+            }),
+            KeyScope::Foreign => Err(unsupported(
+                "relation",
+                "reference to a relation outside the dump scope",
+            )),
+        }
     }
 
     /// `nextval('...')`・`setval('...')` の文字列内に書く SEQUENCE 名。これらは引用符付きの名前を

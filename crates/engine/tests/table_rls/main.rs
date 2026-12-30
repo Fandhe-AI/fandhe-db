@@ -4,6 +4,8 @@
 //! モジュール名（元のファイル名）で絞る。共通ヘルパー（`src/test_util/`）は本ファイルで
 //! 1 回だけ取り込み、各モジュールからは `use crate::<名前>;` で参照する。
 
+#[path = "../../src/test_util/dump_replay.rs"]
+mod dump_replay;
 #[path = "../../src/test_util/legacy_table.rs"]
 mod legacy_table;
 
@@ -63,8 +65,10 @@ mod rls10_sql_function_paths;
 mod rls10_ts_headline_paths;
 mod rls11_read_your_writes;
 mod rls12_column_privilege_paths;
+mod rls12_matview_refresh_authz;
 mod rls12_privilege_existence_oracle;
 mod rls12_unchecked_parsed_execute;
+mod rls13_matview_refresh_owner_eval;
 mod rls13_policy_constraint_scope;
 mod rls13_policy_ddl;
 mod rls13_policy_expr_scope;

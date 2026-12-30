@@ -146,7 +146,7 @@ fn recover17_tampered_generation_publishes_nothing() {
         ),
         (
             "v1",
-            text.replacen("dump v2", "dump v1", 1)
+            text.replacen("dump v3", "dump v1", 1)
                 .replacen("-- restore-generation: 0\n", "", 1),
             4,
         ),

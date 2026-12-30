@@ -304,6 +304,30 @@ fn dump_sql(s: &Storage, scope: &SchemaDdlScope) -> Result<Vec<String>, Err0> {
     Ok(v)
 }
 
+/// 型付きの計算の定義は、版を運ぶ書式がまだ無いので書き出しを失敗させる（版を落として書かない。Issue #4647）。
+// tracked: #4647
+#[test]
+fn typed_definitions_cannot_be_written() {
+    let mut seen = Vec::new();
+    let mut sink = |st: &DdlStatement<'_>| {
+        seen.push((st.section, st.kind, st.sql.to_string()));
+        Ok::<(), Infallible>(())
+    };
+    let mut out = Emitter {
+        sink: &mut sink,
+        count: 0,
+    };
+    let target = ArithTarget::Index { name: "ix".into() };
+    let post = DdlSection::PostData;
+    let typed = emit_arithmetic(&mut out, post, ExprArith::Typed, &target);
+    assert!(matches!(typed, Err(SchemaDdlError::Unsupported(_))));
+    assert_eq!(out.count, 0);
+    emit_arithmetic(&mut out, post, ExprArith::Float, &target).expect("float");
+    assert_eq!(out.count, 1);
+    let sql = "RESTORE ARITHMETIC FLOAT FOR INDEX \"ix\"".to_string();
+    assert_eq!(seen, [(post, DdlObjectKind::Arithmetic, sql)]);
+}
+
 /// カタログ表へ直接 1 行書く（SQL では SCHEMA 配下に作れない種別の行を再現する試験専用）。
 fn inject(storage: &Storage, table: &str, key: &str, value: &[u8]) {
     let w = storage.db().begin_write().expect("begin");
@@ -544,5 +568,37 @@ impl Storage {
         }
         w.commit()?;
         Ok(())
+    }
+
+    /// 以前の版が保存した索引の本文（列 `word` の引用が無い形）を再現する試験専用の書き込み。
+    /// `core::bool_word_stored_body_tests` が使う。書き換えた索引の数を返す。
+    pub(crate) fn replace_index_texts_for_test(
+        &self,
+        from: &str,
+        to: &str,
+    ) -> super::super::Result<usize> {
+        let w = self.db().begin_write()?;
+        let mut changed = Vec::new();
+        {
+            #[allow(clippy::disallowed_methods)]
+            let mut t = w.open_table(super::super::INDEX_CATALOG_TABLE)?;
+            for entry in redb::ReadableTable::iter(&t)? {
+                let (key, value) = entry?;
+                let mut def = super::super::decode_index_def(key.value(), value.value())?;
+                let texts = def.expressions.iter_mut().flatten().map(|e| &mut e.sql);
+                for sql in texts.chain(def.predicate.iter_mut().map(|p| &mut p.sql)) {
+                    *sql = sql.replace(from, to);
+                }
+                changed.push((
+                    key.value().to_string(),
+                    super::super::encode_index_def(&def)?,
+                ));
+            }
+            for (key, bytes) in &changed {
+                t.insert(key.as_str(), bytes.as_slice())?;
+            }
+        }
+        w.commit()?;
+        Ok(changed.len())
     }
 }

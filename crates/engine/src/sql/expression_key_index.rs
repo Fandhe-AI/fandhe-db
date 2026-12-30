@@ -132,6 +132,18 @@ impl CompiledIndexExpressions {
         Ok(Some(Self { elements }))
     }
 
+    /// `other` が、どの行からも同じ順に同じキーを作るか（列は名前ではなく位置で比べる。列の改名の前後の照合用）。
+    pub(crate) fn same_keys(&self, other: &Self) -> bool {
+        self.elements.len() == other.elements.len()
+            && self.elements.iter().zip(&other.elements).all(|(a, b)| {
+                a.bound.bound == b.bound.bound
+                    && a.bound.ty == b.bound.ty
+                    && a.bound.arith == b.bound.arith
+                    && a.bound.references_embedding == b.bound.references_embedding
+                    && a.mask == b.mask
+            })
+    }
+
     /// 1 行（`id`・`embedding`・`metadata`）で全式要素を評価し、索引化できなければ拒否する。
     /// 評価エラーは [`TenantWriteError::IndexExpressionEvaluationFailed`] で透過し、非有限値は
     /// `22003`、型不一致は内部事象（`XX000`）にする。NULL は可。

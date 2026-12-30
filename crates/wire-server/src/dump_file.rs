@@ -1,4 +1,4 @@
-//! 論理ダンプファイルの形式（版 2）の書き手と読み手（Issue #2162・RECOVER-16 ポインタ。
+//! 論理ダンプファイルの形式（版 3。読み手は版 2 も読む）の書き手と読み手（Issue #2162・RECOVER-16 ポインタ。
 //! 方式は `docs/design/logical-dump.md` の第 12 節）。
 //!
 //! 責務境界: ダンプファイルのバイト列と、`engine` が渡す DDL／データ断片の対応づけだけを担う。
@@ -20,8 +20,10 @@ use engine::catalog::ddl_export::DdlObjectKind;
 
 use crate::dump_opt::{DumpFormat, DumpParts, DumpScope};
 
-/// 先頭行（版を含む）。完全一致しなければ拒否する。
-pub const MAGIC: &str = "-- fandhe-db logical dump v2";
+/// 書き手が出す先頭行（版を含む）。読み手はこれか [`MAGIC_V2`] との完全一致だけを受け付ける。
+pub const MAGIC: &str = "-- fandhe-db logical dump v3";
+/// 計算の版を運ばない前の形式の先頭行（Issue #4647）。読み手だけが使う。
+pub const MAGIC_V2: &str = "-- fandhe-db logical dump v2";
 /// 復元元の世代番号を載せるヘッダ行の接頭辞（RECOVER-17・Issue #2451）。
 pub const GENERATION_PREFIX: &str = "-- restore-generation: ";
 /// ヘッダの終端行。
@@ -37,11 +39,25 @@ pub const MAX_STATEMENT_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_COPY_LINE: usize = 64 * 1024 * 1024;
 /// 枠の見出し行の最大バイト数。
 const MAX_MARKER_LINE: usize = 128;
+/// 型付きの計算の定義の印（この版の書き手は出さず、読み手は拒否する。書式は
+/// `docs/design/logical-dump.md` §16。Issue #4647）。
+const TYPED_MARK_PREFIX: &str = "-- @typed ";
+/// 型付きの計算の印の行の最大バイト数。定義と表の名前を載せるので見出しより長い。
+const MAX_TYPED_MARK_LINE: usize = 1024;
+
+/// ダンプファイルの形式の版。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DumpVersion {
+    /// 計算の版を運ばない。式を持つ定義はすべて倍精度で計算していた頃の形式。
+    V2,
+    /// 式を持つ定義ごとに計算の版を運ぶ（Issue #4647）。書き手は常にこれを出す。
+    V3,
+}
 
 /// ダンプファイルの読み書きの失敗（種別だけを持ち、文の内容・名前・パスは含めない）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileError {
-    /// ヘッダが版 2 の形式と一致しない。
+    /// ヘッダが版 2・版 3 の形式と一致しない。
     BadHeader,
     /// 枠の見出し・長さ・終端が形式と一致しない（改ざん・破損）。
     BadFrame,
@@ -51,6 +67,8 @@ pub enum FileError {
     Truncated,
     /// UTF-8 でない・NUL を含むなど、文として扱えない本文。
     BadText,
+    /// 型付きの計算の定義を含む（この版では復元できない。Issue #4647）。
+    TypedDefinition,
     /// 読み書きの I/O 失敗。
     Io(std::io::ErrorKind),
 }
@@ -70,6 +88,9 @@ impl FileError {
             FileError::TooLarge => "dump file contains an item larger than the supported limit",
             FileError::Truncated => "dump file is truncated",
             FileError::BadText => "dump file contains text that is not valid",
+            FileError::TypedDefinition => {
+                "dump file contains a definition that this version cannot restore"
+            }
             FileError::Io(_) => "failed to read or write the dump file",
         }
     }
@@ -90,6 +111,9 @@ pub enum StmtKind {
     Sequence,
     /// `SELECT setval(...)`。
     SequenceValue,
+    /// 続く `CREATE` 文が作る、倍精度で計算する定義の指示（`RESTORE ARITHMETIC FLOAT FOR ...`。SQL ではない。
+    /// Issue #4647）。版 3 の形式だけに現れる。
+    Arithmetic,
     /// `CREATE TABLE`。
     Table,
     /// 外部キー制約。
@@ -132,6 +156,7 @@ impl StmtKind {
             DdlObjectKind::EnumType => StmtKind::EnumType,
             DdlObjectKind::Sequence => StmtKind::Sequence,
             DdlObjectKind::SequenceValue => StmtKind::SequenceValue,
+            DdlObjectKind::Arithmetic => StmtKind::Arithmetic,
             DdlObjectKind::Table => StmtKind::Table,
             DdlObjectKind::ForeignKey => StmtKind::ForeignKey,
             DdlObjectKind::Index => StmtKind::Index,
@@ -158,6 +183,7 @@ impl StmtKind {
             StmtKind::EnumType => "enum-type",
             StmtKind::Sequence => "sequence",
             StmtKind::SequenceValue => "sequence-value",
+            StmtKind::Arithmetic => "arithmetic",
             StmtKind::Table => "table",
             StmtKind::ForeignKey => "foreign-key",
             StmtKind::Index => "index",
@@ -177,13 +203,14 @@ impl StmtKind {
     }
 
     fn from_token(t: &str) -> Option<Self> {
-        const ALL: [StmtKind; 21] = [
+        const ALL: [StmtKind; 22] = [
             StmtKind::Schema,
             StmtKind::Role,
             StmtKind::RoleMembership,
             StmtKind::EnumType,
             StmtKind::Sequence,
             StmtKind::SequenceValue,
+            StmtKind::Arithmetic,
             StmtKind::Table,
             StmtKind::ForeignKey,
             StmtKind::Index,
@@ -217,6 +244,7 @@ impl StmtKind {
             StmtKind::EnumType => &["CREATE TYPE "],
             StmtKind::Sequence => &["CREATE SEQUENCE ", "ALTER SEQUENCE "],
             StmtKind::SequenceValue => &["SELECT setval("],
+            StmtKind::Arithmetic => &["RESTORE ARITHMETIC "],
             StmtKind::Table => &["CREATE TABLE "],
             StmtKind::ForeignKey | StmtKind::RowSecurity => &["ALTER TABLE "],
             StmtKind::Index => &["CREATE INDEX ", "CREATE UNIQUE INDEX "],
@@ -232,13 +260,15 @@ impl StmtKind {
 
     /// 復元時に実行してよい段階。`engine` の `PreData`／`PostData` の区分と一致させ、データの投入中に
     /// 効いてしまうもの（外部キー・索引・トリガ・ポリシー・行セキュリティ・権限・採番の現在値）は
-    /// 後段でしか受け付けない。
+    /// 後段でしか受け付けない。`Arithmetic` は対象の文の段階に従うので、復元側（`dump_restore::apply`）は
+    /// この値を使わず、直後の文の段階だけを確かめる。
     pub fn phase(self) -> Phase {
         match self {
             StmtKind::Schema
             | StmtKind::Role
             | StmtKind::EnumType
             | StmtKind::Sequence
+            | StmtKind::Arithmetic
             | StmtKind::Table
             | StmtKind::View
             | StmtKind::MaterializedView
@@ -261,6 +291,7 @@ impl StmtKind {
 
     /// 復元専用の指示（SQL ではなく engine の復元用入口で適用する種別。Issue #3096）か。復元側はこの種別の
     /// 本文を SQL として実行せず、`scope: shared` のダンプでは受け付けない（テナント固有の状態のため）。
+    /// `Arithmetic` は共有の表・索引にも付くので含めない。
     pub fn is_restore_directive(self) -> bool {
         matches!(
             self,
@@ -541,7 +572,7 @@ fn format_token(f: DumpFormat) -> &'static str {
     }
 }
 
-/// ダンプファイルの書き手。出力先（`Write`）へ枠を順に書く。
+/// ダンプファイルの書き手。形式の版は常に [`DumpVersion::V3`]。出力先（`Write`）へ枠を順に書く。
 pub struct FileWriter<W: Write> {
     out: W,
 }
@@ -657,6 +688,7 @@ pub struct FileReader<R: BufRead> {
     inner: R,
     in_copy: bool,
     line: Vec<u8>,
+    version: DumpVersion,
 }
 
 impl<R: BufRead> FileReader<R> {
@@ -666,11 +698,13 @@ impl<R: BufRead> FileReader<R> {
             inner,
             in_copy: false,
             line: Vec::new(),
+            version: DumpVersion::V3,
         };
-        let magic = r.header_line()?;
-        if magic != MAGIC {
-            return Err(FileError::BadHeader);
-        }
+        r.version = match r.header_line()?.as_str() {
+            MAGIC => DumpVersion::V3,
+            MAGIC_V2 => DumpVersion::V2,
+            _ => return Err(FileError::BadHeader),
+        };
         let scope_line = r.header_line()?;
         let scope = match scope_line.strip_prefix("-- scope: ") {
             Some("shared") => DumpScope::Shared,
@@ -715,6 +749,11 @@ impl<R: BufRead> FileReader<R> {
         ))
     }
 
+    /// 読んだヘッダの形式の版。
+    pub fn version(&self) -> DumpVersion {
+        self.version
+    }
+
     /// 上限つきで 1 行（改行を除く）を `self.line` に読む。行が無ければ `Ok(false)`。
     /// 上限を超える行・改行なしで終わる行は拒否する。
     fn read_bounded_line(&mut self, max: usize, keep_newline: bool) -> Result<bool, FileError> {
@@ -757,11 +796,18 @@ impl<R: BufRead> FileReader<R> {
             return Err(FileError::BadFrame);
         }
         // 見出し行の長さ超過・途中終了・終端行の欠落は枠の破損（切り詰め）として扱う。
-        match self.read_bounded_line(MAX_MARKER_LINE, false) {
+        match self.read_bounded_line(MAX_TYPED_MARK_LINE, false) {
             Ok(true) => {}
             Ok(false) => return Err(FileError::Truncated),
             Err(FileError::TooLarge) => return Err(FileError::BadFrame),
             Err(e) => return Err(e),
+        }
+        // 型付きの計算の印は、黙って読み飛ばすと定義が別の計算で復元されるので、必ず拒否する（Issue #4647）。
+        if self.version == DumpVersion::V3 && self.line.starts_with(TYPED_MARK_PREFIX.as_bytes()) {
+            return Err(FileError::TypedDefinition);
+        }
+        if self.line.len() > MAX_MARKER_LINE {
+            return Err(FileError::BadFrame);
         }
         if self.line == END_MARK.as_bytes() {
             // 終端行の後ろには何も続かない（連結・追記された内容を黙って無視しない）。
@@ -782,6 +828,10 @@ impl<R: BufRead> FileReader<R> {
                     .next()
                     .and_then(StmtKind::from_token)
                     .ok_or(FileError::BadFrame)?;
+                // 前の形式には無い種別。前の版のバイナリと同じく、未知の種別として拒否する。
+                if kind == StmtKind::Arithmetic && self.version == DumpVersion::V2 {
+                    return Err(FileError::BadFrame);
+                }
                 let len = parse_len(parts.next())?;
                 if parts.next().is_some() {
                     return Err(FileError::BadFrame);
@@ -974,7 +1024,7 @@ mod tests {
         let bytes = sample();
         let text = String::from_utf8(bytes).expect("utf-8");
         for (from, to) in [
-            ("v2", "v1"),
+            ("dump v3", "dump v1"),
             ("-- restore-generation: 42", "-- restore-generation: "),
             ("-- restore-generation: 42", "-- restore-generation: 042"),
             ("-- restore-generation: 42", "-- restore-generation: +42"),
@@ -1004,7 +1054,9 @@ mod tests {
             );
         }
         assert!(FileReader::open(&b""[..]).is_err());
-        assert!(FileReader::open(&b"-- fandhe-db logical dump v2"[..]).is_err());
+        for magic in [MAGIC, MAGIC_V2] {
+            assert!(FileReader::open(magic.as_bytes()).is_err());
+        }
         let long = format!("{}{}\n", MAGIC, " ".repeat(MAX_HEADER_LINE));
         assert!(FileReader::open(long.as_bytes()).is_err());
     }
@@ -1057,6 +1109,56 @@ mod tests {
             FileReader::open(no_gen.as_bytes()).err(),
             Some(FileError::BadHeader)
         );
+    }
+
+    /// 書き手は版 3 だけを出し、読み手は版 2 と版 3 だけを受け付ける（Issue #4647）。
+    #[test]
+    fn only_versions_two_and_three_are_read_and_three_is_written() {
+        let text = String::from_utf8(sample()).expect("utf-8");
+        assert!(text.starts_with("-- fandhe-db logical dump v3\n"));
+        let open = |to: &str| {
+            let t = text.replacen("logical dump v3", to, 1);
+            FileReader::open(t.as_bytes()).map(|(r, _)| r.version())
+        };
+        assert_eq!(open("logical dump v3").ok(), Some(DumpVersion::V3));
+        assert_eq!(open("logical dump v2").ok(), Some(DumpVersion::V2));
+        for bad in ["v1", "v4", "v03", "v33", "v3 ", "V3", "v"] {
+            assert_eq!(
+                open(&format!("logical dump {bad}")).err(),
+                Some(FileError::BadHeader),
+                "{bad:?}"
+            );
+        }
+    }
+
+    /// 計算の版の指示の枠は版 3 でだけ読み、型付きの計算の印はどの版でも拒否する（Issue #4647）。
+    #[test]
+    fn arithmetic_frames_need_version_three_and_typed_marks_are_rejected() {
+        let mut w = FileWriter::begin(Vec::new(), &header()).expect("begin");
+        w.statement(
+            StmtKind::Arithmetic,
+            "RESTORE ARITHMETIC FLOAT FOR INDEX \"i\"",
+        )
+        .expect("write");
+        let v3 = String::from_utf8(w.finish().expect("finish")).expect("utf-8");
+        assert_eq!(read_all(v3.as_bytes()), Ok(1));
+        let v2 = v3.replacen(MAGIC, MAGIC_V2, 1);
+        assert_eq!(read_all(v2.as_bytes()), Err(FileError::BadFrame));
+
+        let long = "x".repeat(MAX_MARKER_LINE);
+        for mark in ["CHECK \"c\" ON TABLE \"t\"", "", long.as_str()] {
+            let line = format!("-- @typed {mark}\n-- @stmt");
+            let typed = v3.replacen("-- @stmt", &line, 1);
+            assert_eq!(
+                read_all(typed.as_bytes()),
+                Err(FileError::TypedDefinition),
+                "{mark}"
+            );
+            let old = typed.replacen(MAGIC, MAGIC_V2, 1);
+            assert_eq!(read_all(old.as_bytes()), Err(FileError::BadFrame), "{mark}");
+        }
+        let spaced = v3.replacen("-- @stmt", &format!("-- @stmt{}", " ".repeat(128)), 1);
+        assert_eq!(read_all(spaced.as_bytes()), Err(FileError::BadFrame));
     }
 
     fn read_all(bytes: &[u8]) -> Result<usize, FileError> {

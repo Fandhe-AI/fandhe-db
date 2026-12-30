@@ -67,7 +67,7 @@ SQL 表層のディスパッチは `EngineCore::execute_parsed_statement`（自�
 | `ALTER TABLE` | `AlterTable` | `core.rs` の腕 | |
 | `CREATE VIEW` | `CreateView` | `core.rs` の腕 | |
 | `CREATE MATERIALIZED VIEW` | `CreateMaterializedView` | `core.rs` の腕 | |
-| `REFRESH MATERIALIZED VIEW` | `RefreshMaterializedView` | `core.rs` の腕 | |
+| `REFRESH MATERIALIZED VIEW` | `RefreshMaterializedView` | `core.rs` の腕と `core/matview_subject.rs`（write txn の中） | 腕は未束縛・DDL 権限なしだけを `42501` で落とす。所有者の記録がある matview は所有者・`MAINTAIN`・初期ロール、無ければ DDL 権限（Issue #4665。[role-privilege-model.md](role-privilege-model.md)「matview の REFRESH」） |
 | `DROP VIEW` | `DropView` | `core.rs` の腕 | |
 | `DROP MATERIALIZED VIEW` | `DropMaterializedView` | `core.rs` の腕 | |
 | `CREATE INDEX` | `CreateIndex` | `core.rs` の腕 | 下記「`CREATE INDEX` の特例」 |
@@ -237,7 +237,7 @@ TRUNCATE・分割実行の再判定は TOCTOU と閉包のための多重防御�
 | トリガ起点の内部書き込み・FK の参照アクション | 呼び出し元の権限を検査しない | 所有者実行の意味（PostgreSQL と同じ）。文の入口で対象表を判定済み |
 | `LOCK TABLE` | 本 Issue（#1968）の対象外 | スコープ外の候補 |
 | UDF の呼び出し | DDL 権限の無いセッションでも呼べる（ACL の EXECUTE は別軸で、束縛ロールにだけ課す。次の行）。本体は呼び出し元の権限・可視性で実行し `SECURITY DEFINER` は拒否 | 根拠テスト `crates/engine/tests/sql_t40_up/sql67_function_privileges.rs` |
-| `search_path` の参照ゲート | `sql/search_path.rs` の `is_ddl_head`（先頭が CREATE／DROP／ALTER／REFRESH）かつ権限なしのときは参照走査を飛ばし、存在判定より前に `42501` を返す契約を保つ | 存在オラクル防止 |
+| `search_path` の参照ゲート | `sql/search_path.rs` の `is_ddl_head`（先頭が CREATE／DROP／ALTER／REFRESH）かつ権限なしのときは参照走査を飛ばし、存在判定より前に `42501` を返す契約を保つ。所有者の経路がある `ALTER ... OWNER TO` と `REFRESH MATERIALIZED VIEW` は、束縛ロールなら走査する。`REFRESH` は、DDL 権限の無い主体の名前解決の失敗を `42501` に揃える（`core.rs` の `mask_refresh_name_error`。Issue #4665） | 存在オラクル防止 |
 | NoSQL（HTTP `POST /v1/query`） | `create_table`／`alter_table`／`drop_table` の op だけがトークン列として SQL 表層と同じ実行器へ到達する（`http/query/ddl.rs`。第 2 の判定は無い）。それ以外の DDL 相当の op は `classify_op` の許可リストで `0A000` | `http/query/gate.rs`・`op.rs` |
 | engine の Rust API | `Storage::create_table`／`delete_table` 等の `PolicyContext` を取らない生 DDL はゲートを持たない。SQL 表層からはゲート通過後にだけ到達する | `catalog.rs` の doc コメント。移行先で扱う |
 

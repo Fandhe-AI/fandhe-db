@@ -21,7 +21,7 @@ use crate::catalog::{
     CheckConstraint, ColumnDef, ColumnType, DeclaredExpressionKey, IndexDef, IndexExpressionDef,
     IndexKind, IndexPredicateDef, TableSchema,
 };
-use crate::constraint::UniqueKeyPlan;
+use crate::constraint::{UniqueIndexSnapshot, UniqueKeyPlan};
 use crate::row_codec::Value;
 use crate::tenant::TenantWriteError;
 
@@ -147,7 +147,7 @@ fn index_def(arith: ExprArith, with_expression: bool, with_predicate: bool) -> I
     }))
 }
 
-fn unique_plan(schema: &TableSchema, def: &IndexDef) -> (UniqueKeyPlan, Vec<u8>, Vec<bool>) {
+fn unique_decls(def: &IndexDef) -> crate::catalog::TableExpressionDecls {
     use crate::catalog::{DeclaredPartialIndex, DeclaredUniqueExpressionIndex, UniqueElementDecl};
     let mut decls = crate::catalog::TableExpressionDecls::default();
     if let Some(partial) = DeclaredPartialIndex::from_def(def) {
@@ -168,6 +168,15 @@ fn unique_plan(schema: &TableSchema, def: &IndexDef) -> (UniqueKeyPlan, Vec<u8>,
             elements: vec![UniqueElementDecl::Expr(0)],
         });
     }
+    decls
+}
+
+fn unique_snapshot(schema: &TableSchema, def: &IndexDef) -> UniqueIndexSnapshot {
+    UniqueIndexSnapshot::from_decls(schema, &unique_decls(def)).expect("snapshot")
+}
+
+fn unique_plan(schema: &TableSchema, def: &IndexDef) -> (UniqueKeyPlan, Vec<u8>, Vec<bool>) {
+    let decls = unique_decls(def);
     let plan = UniqueKeyPlan::build(schema, &decls).expect("plan");
     let compiled = CompiledIndexExpressions::compile(schema, &decls.keys).expect("compile");
     let mut signature = Vec::new();
@@ -192,6 +201,36 @@ fn user_row(schema: &TableSchema, a: i32) -> Vec<u8> {
         metadata: &row(schema, a),
     })
     .expect("encode row")
+}
+
+/// 列の改名の前後の照合は、名前だけの違いを同じキーとみなし、計算の版・列の位置の違いは別のキーとみなす。
+#[test]
+fn same_keys_ignores_names_but_not_the_version_or_the_position() {
+    let renamed = |def: &IndexDef| {
+        let mut def = def.clone();
+        for e in def.expressions.iter_mut().flatten() {
+            e.sql = e.sql.replace("a /", "a2 /");
+        }
+        if let Some(p) = def.predicate.as_mut() {
+            p.sql = p.sql.replace("a /", "a2 /");
+        }
+        def
+    };
+    // `a` と `k` の位置だけを入れ替えたスキーマ。式の文字列は変わらない。
+    let swapped = TableSchema::new("t", schema("a").columns.iter().rev().cloned().collect());
+    for (e, p) in [(true, false), (false, true), (true, true)] {
+        let plans = BOTH.map(|arith| {
+            let def = index_def(arith, e, p);
+            let before = unique_snapshot(&schema("a"), &def);
+            let after = unique_snapshot(&schema("a2"), &renamed(&def));
+            assert!(before.same_keys(&after), "{arith:?} {e} {p}");
+            assert!(!before.same_keys(&unique_snapshot(&swapped, &def)));
+            (before, after)
+        });
+        let [(float, float_after), (typed, typed_after)] = plans;
+        assert!(!float.same_keys(&typed_after), "{e} {p}");
+        assert!(!typed.same_keys(&float_after), "{e} {p}");
+    }
 }
 
 /// 一意キー索引の署名は計算の版で変わる。式の文字列が同じでも、別の版で作ったキーを信用しない。
@@ -315,7 +354,9 @@ fn policy_check_is_evaluated_with_each_policy_version() {
 fn function_body_is_evaluated_with_its_version_regardless_of_the_caller() {
     let schema = schema("a");
     let parse = |text: &str| {
-        let tokens = crate::sql::lexer::tokenize_rendered(text).expect("tokenize");
+        let tokens =
+            crate::sql::lexer::tokenize_rendered(text, crate::sql::session_word::Input::Expression)
+                .expect("tokenize");
         crate::sql::allowlist::parse_stored_function_body(&tokens).expect("parse")
     };
     let mut registry = UdfRegistry::default();

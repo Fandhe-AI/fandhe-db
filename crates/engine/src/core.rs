@@ -77,6 +77,10 @@ mod matview_job;
 // 起動時の実体化の再開走査 1 ページ（無効な印の比較つき消去と有効な印の積み直し。TABLE-42・Issue #3942）。
 mod matview_resume;
 mod matview_startup_sweep;
+mod matview_subject;
+// 論理ダンプの復元で、式を持つ定義を元の計算の版のまま作る（RECOVER-16・Issue #4647）。
+mod restore_definition;
+pub use restore_definition::{RestoreDefinitionError, RestoredArithmetic};
 // 掃除要求を起点に旧世代の実体・印を消す掃除ジョブの 1 サイクル（TABLE-42・Issue #3949）。
 mod matview_cleanup;
 pub use matview_cleanup::MatviewCleanupCycle;
@@ -181,6 +185,9 @@ mod matview_job_tests;
 mod matview_resume_tests;
 #[cfg(test)]
 mod matview_startup_sweep_tests;
+// matview の本文を評価する主体（所有者）の欠落と束縛の後始末を検証する（TABLE-42・RLS-13・Issue #4665）。
+#[cfg(test)]
+mod matview_subject_tests;
 // matview の世代・版が他テナントの CREATE で変わらず、利用者へ出ないこと（Issue #3936）。
 #[cfg(test)]
 mod matview_lineage_tests;
@@ -226,9 +233,15 @@ mod view_precheck_source_tests;
 // 保存済みビュー本文の `DISTINCT ON` の互換性（SQL-25・Issue #4586）。
 #[cfg(test)]
 mod view_stored_distinct_on_tests;
+// 保存済みビュー本文の引用付きの語の互換性（SQL-25・Issue #4620）。
+#[cfg(test)]
+mod view_stored_quoted_keyword_tests;
 // 裸の `user` 等を名前として保存した定義の互換性（SQL-39・Issue #4609）。
 #[cfg(test)]
 mod session_word_stored_body_tests;
+// 行値の比較に列 `"true"`・`"false"` を裸で保存した定義の互換性（SQL-9・Issue #4620）。
+#[cfg(test)]
+mod bool_word_stored_body_tests;
 // 日時の語と同じ綴りの名前・裸の値を持つ保存済みの本文（SQL-37・Issue #4636）。
 #[cfg(test)]
 mod time_word_stored_body_tests;
@@ -2826,6 +2839,23 @@ fn row_lock_not_supported() -> crate::sql::allowlist::SqlSurfaceError {
 /// 暗黙 Tx を通らない経路（ネストした実行等）の `MERGE` が返す固定文言（SQL-79・Issue #3353。
 /// `UPDATE ... FROM` の `JOINED_DML_UNSUPPORTED_HERE` と同じ扱い）。入力断片・件数を含めない。
 const MERGE_NOT_SUPPORTED_HERE: &str = "MERGE is not supported for this statement";
+
+/// DDL 権限の無い主体の `REFRESH MATERIALIZED VIEW` で、名前解決の失敗（SCHEMA・relation の不在）を権限の拒否と同じ
+/// `42501` に揃える（Issue #4665。対象の有無を権限の無い主体へ示さない。`ALTER ... OWNER TO` の正規化と同じ契約）。
+/// 構文エラーなど状態に依存しない拒否は変えない。簡易クエリ・拡張クエリの Parse と再解決が呼ぶ。
+fn mask_refresh_name_error(
+    session: &crate::sql::mode::SessionState,
+    is_refresh: bool,
+    e: crate::sql::allowlist::SqlSurfaceError,
+) -> crate::sql::allowlist::SqlSurfaceError {
+    if is_refresh
+        && !session.ddl_allowed()
+        && matches!(e.wire_code(), "3F000" | "42P01" | "42704" | "42809")
+    {
+        return crate::sql::allowlist::SqlSurfaceError::InsufficientPrivilege;
+    }
+    e
+}
 
 fn statement_clock_scope(
     parsed: &ParsedSql,
@@ -7988,6 +8018,7 @@ impl EngineCore {
         // 読み取り先頭の文だけトークン列を書き換える（ACL 検査は SCHEMA 側、実行は public 側、という食い違いを
         // 作らない）。読み取り以外の文は書き換えず検出だけ行い、解決される参照があれば解析の後で `0A000`。
         let mut tokens = tokens;
+        let is_refresh = crate::sql::allowlist::is_refresh_materialized_view_statement(&tokens);
         let path_gate =
             self.resolve_search_path_for_statement(&mut tokens, session, tenant, path_src, probe)?;
         let gate_tokens = session.object_privileges_enforced().then(|| tokens.clone());
@@ -7997,6 +8028,7 @@ impl EngineCore {
         let parsed =
             self.parse_tokens_gated_grant_aware(tokens, session, resolver, read_snap, &hits);
         let parsed = path_gate.finish(parsed);
+        let parsed = parsed.map_err(|e| mask_refresh_name_error(session, is_refresh, e));
         let parsed = self.reclassify_dropped_index_in_parse(parsed, probe)?;
         if let Some(t) = gate_tokens {
             crate::sql::privilege_gate::read::require_read_privileges(
@@ -8511,6 +8543,31 @@ impl EngineCore {
     /// 再 Parse の入力（刻印）を持たない文は照合できないため `0A000`（fail-closed）。
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn refresh_prepared_src_view(
+        &self,
+        session: &crate::sql::mode::SessionState,
+        prepared: &PreparedSql,
+        path_src: Option<PathSnap<'_>>,
+        probe: Option<&dyn crate::sql::txn_overlay::NonTableProbe>,
+        current_view: Option<Option<crate::sql::transaction::TxnCatalogView>>,
+        insert_select_writer: Option<&redb::WriteTransaction>,
+        describe_gate: Option<&DescribeGate<'_>>,
+    ) -> Result<Option<PreparedSql>, crate::sql::allowlist::SqlSurfaceError> {
+        let is_refresh = matches!(prepared.dummy_parsed, ParsedSql::RefreshMaterializedView(_));
+        self.refresh_prepared_src_view_unmasked(
+            session,
+            prepared,
+            path_src,
+            probe,
+            current_view,
+            insert_select_writer,
+            describe_gate,
+        )
+        .map_err(|e| mask_refresh_name_error(session, is_refresh, e))
+    }
+
+    /// [`Self::refresh_prepared_src_view`] の本体（`REFRESH` の名前解決の失敗の正規化を持たない）。
+    #[allow(clippy::too_many_arguments)]
+    fn refresh_prepared_src_view_unmasked(
         &self,
         session: &crate::sql::mode::SessionState,
         prepared: &PreparedSql,
@@ -9954,44 +10011,7 @@ impl EngineCore {
         )
         .with_persistent_hit(hits.persistent_cell())
         .with_recorded_names(hits.names_cell());
-        // 引用付き `NULL`（`Token::QuotedNull`）を値位置で区別する必要があるのは
-        // INSERT／UPDATE／CREATE／ALTER（`WITH` 先頭の DML 含む）の許可リスト検証だけ
-        // （Issue #1524）。それ以外の文種は従来どおり `Ident` として扱う（識別子位置の
-        // `"null"` を受理し続けるため）。
-        // `EXPLAIN UPDATE ...` も実行時の UPDATE と同じ検証（`expect_literal`）へ渡すため、
-        // 対象が UPDATE のときは先頭が `EXPLAIN` でも保持する（EXPLAIN と実行でエラー契約を
-        // 食い違わせない）。
-        let literal_sensitive_head = matches!(
-            tokens.first(),
-            Some(crate::sql::lexer::Token::Ident(name))
-                if ["INSERT", "UPDATE", "CREATE", "ALTER", "WITH", "MERGE"]
-                    .iter()
-                    .any(|kw| name.eq_ignore_ascii_case(kw))
-        ) || matches!(
-            (tokens.first(), tokens.get(1)),
-            (
-                Some(crate::sql::lexer::Token::Ident(head)),
-                Some(crate::sql::lexer::Token::Ident(second)),
-            ) if head.eq_ignore_ascii_case("EXPLAIN")
-                && (second.eq_ignore_ascii_case("UPDATE") || second.eq_ignore_ascii_case("INSERT"))
-        );
-        // FROM なし SELECT の `WHERE "NULL"` は NULL リテラルではなく列参照として扱う
-        // 必要がある（Issue #2329）ため、引用情報をこの文種に限り保持する。
-        let from_less_select_head = matches!(
-            tokens.first(),
-            Some(crate::sql::lexer::Token::Keyword(
-                crate::sql::lexer::Keyword::Select
-            ))
-        ) && crate::sql::allowlist::is_from_less_select(&tokens);
-        // 汎用の `SET` は二重引用符の `"default"`・`"null"` を値として扱うため引用の印を残す（Issue #4529）。
-        let general_set_head = matches!(tokens.first(), Some(crate::sql::lexer::Token::Ident(w))
-            if w.eq_ignore_ascii_case("SET"))
-            && crate::sql::allowlist::set_general_head(&tokens).is_some();
-        let tokens = if literal_sensitive_head || from_less_select_head || general_set_head {
-            tokens
-        } else {
-            crate::sql::lexer::demote_quoted_null(tokens)
-        };
+        let tokens = crate::sql::allowlist::demote_query_marks(tokens);
         let txn_control_head = crate::sql::transaction::is_transaction_control_head(&tokens);
         if txn_control_head {
             let ctrl = crate::sql::transaction::validate_transaction_control_tokens(&tokens)?;
@@ -10941,8 +10961,7 @@ impl EngineCore {
                 SqlSurfaceError::undefined_table(shape.table_name),
             ));
         }
-        // `INSERT` 先頭のため `QuotedNull` が残っている。単独の SELECT と同じ扱いに揃える
-        // （FROM なし SELECT は引用情報を保持する。CTAS と共有）。
+        // `INSERT` 先頭のため印が残っている。単独の SELECT と同じ扱いに揃える（CTAS と共有）。
         let inner_tokens =
             crate::sql::allowlist::normalize_inner_query_tokens(shape.query_tokens.clone());
         // 内側 SELECT の `LIMIT` 省略（Issue #2615）。まず送られた形のまま検証し、受理されればそのまま使う
@@ -11315,6 +11334,13 @@ impl EngineCore {
         );
         gate_reached.set(gate.reached);
         gate.finish(result)
+            .map_err(|e| {
+                // 字句の先頭だけを見る（失敗した文だけの再字句解析。成功の経路には足さない）。
+                let is_refresh = crate::sql::lexer::tokenize_with_params(sql).is_ok_and(|t| {
+                    crate::sql::allowlist::is_refresh_materialized_view_statement(&t)
+                });
+                mask_refresh_name_error(session, is_refresh, e)
+            })
             .map(|mut prepared| {
                 prepared.resolution_tenant = tenant.map(Into::into);
                 prepared
@@ -11534,17 +11560,11 @@ impl EngineCore {
             }) {
                 return Err(crate::sql::allowlist::SqlSurfaceError::UndefinedParameter { param });
             }
-            // 簡易クエリの `begin_copy`（印なしの `tokenize`）と同じ字句に揃えるため、引用付きの
-            // `NULL`／`ARRAY` 等（`QuotedNull`）もすべて `Ident` へ戻す
-            // （`demote_quoted_null` は引用付き `ARRAY` を残し、表名・列名 `"array"` が 42601 になる）。
-            let copy_tokens: Vec<crate::sql::lexer::Token> = tokens
-                .iter()
-                .cloned()
-                .map(|t| match t {
-                    crate::sql::lexer::Token::QuotedNull(s) => crate::sql::lexer::Token::Ident(s),
-                    other => other,
-                })
-                .collect();
+            // 簡易クエリの `begin_copy`（[`tokenize_resolved_with_pre`]）と同じ字句で検証する。名前の位置の引用付きの
+            // 語は `Ident`、値の位置の `"true"`・`"false"`・`"null"` と値関数名は列参照の印を保つ。
+            //
+            // [`tokenize_resolved_with_pre`]: crate::sql::relation_name::tokenize_resolved_with_pre
+            let copy_tokens = crate::sql::allowlist::plain_tokens(tokens.clone());
             // 明示 Tx の再 Parse（`read_snap` あり）では、読み取りの `COPY TO` の宛先を `BEGIN` 時点の
             // スナップショットで検証する（名前解決と同じ読み取り源。簡易クエリの `begin_copy` と同じ規則で、
             // `COPY FROM`〔書き込み〕は最新のカタログ。Issue #2403）。
@@ -13302,8 +13322,10 @@ impl EngineCore {
                 Ok(crate::sql::SqlOutcome::CreateMaterializedView(outcome))
             }
             // TABLE-42・Issue #1665: 権限ゲートを名前解決より先に置く（`CREATE` と同じ）。
+            // 所有者・`MAINTAIN` の保持者は DDL 権限が無くても実行できるので、ここで落とすのは未束縛・DDL 権限なしの主体だけ。
+            // 権威ある判定は write txn の中の `authorize_refresh_in_txn`（Issue #4665）。
             ParsedSql::RefreshMaterializedView(stmt) => {
-                crate::sql::privilege_gate::require_ddl(
+                crate::sql::privilege_gate::require_ddl_or_owner(
                     session,
                     crate::sql::privilege_gate::DdlStatementKind::RefreshMaterializedView,
                 )?;
@@ -19109,6 +19131,17 @@ impl EngineCore {
         // `plan_outer` で束縛する）。
         let plan =
             crate::sql::view_buffered::plan_outer(&result.columns, validated, session.udfs())?;
+        // JOIN の窓の本文に併せる式の値は、外側の処理の前に足す。
+        let result = if validated.window_exprs.is_empty() {
+            result
+        } else {
+            crate::sql::join_window_expr::append(
+                result,
+                &validated.window_exprs,
+                session.current_database(),
+                crate::arena::MAX_ARENA_TOTAL_BYTES,
+            )?
+        };
         // 選択リストの集合返却関数は、外側の処理（並べ替え・切り出し）の前に展開する。
         let result = match &validated.outer {
             crate::sql::allowlist::BufferedOuter::Rows(r) => match &r.expand {

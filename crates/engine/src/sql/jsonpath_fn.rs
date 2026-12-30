@@ -179,6 +179,23 @@ fn bind_path_arg(
     }
 }
 
+/// 引用付きの `"true"` 等だけを書いた silent 引数（`index` が 3）を、列参照として束縛される形にする。
+/// 裸の `true` と同じ `Expr::Ident` のままだと [`bind_silent_arg`] が定数として読む。
+pub(crate) fn silent_column_arg(name: &str, index: usize, quoted: bool, arg: Expr) -> Expr {
+    if quoted
+        && index == 3
+        && matches!(arg, Expr::Ident(_))
+        && is_jsonpath_fn_name(&name.to_ascii_lowercase())
+    {
+        Expr::Cast {
+            expr: Box::new(arg),
+            ty: crate::sql::cast::CastType::Bool,
+        }
+    } else {
+        arg
+    }
+}
+
 /// silent 引数の束縛（定数のみ）。boolean 列・一般式は `0A000`（fail-closed）。
 fn bind_silent_arg(
     expr: &Expr,
@@ -201,6 +218,11 @@ fn bind_silent_arg(
                     detail: "invalid input syntax for type boolean".to_string(),
                 })
         }
+        // 引用付きの列（[`silent_column_arg`]）と、列の明示のキャスト。
+        Expr::Cast {
+            expr,
+            ty: crate::sql::cast::CastType::Bool,
+        } if matches!(expr.as_ref(), Expr::Ident(w) if env.has_identifier(w)) => Err(unsupported()),
         Expr::Ident(w) => {
             // 真偽リテラルは字句段で Ident になる。列名・仮引数名と一致するものは boolean 列の
             // 参照かもしれないので、行ごとの評価が無い初版では拒否する。

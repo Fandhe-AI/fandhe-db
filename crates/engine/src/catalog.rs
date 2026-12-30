@@ -940,6 +940,12 @@ fn decode_expression_index_tail<'a>(
                 referenced_columns.push(r.to_string());
             }
         }
+        let sql = crate::sql::index_expr::current_predicate_text(sql);
+        crate::sql::row_compare::drop_bare_bool_words(
+            &mut referenced_columns,
+            &[&sql],
+            crate::sql::allowlist::parse_index_predicate_text,
+        );
         Some(IndexPredicateDef {
             sql,
             referenced_columns,
@@ -996,7 +1002,7 @@ fn decode_expression_index_tail<'a>(
             }
         }
         out.push(Some(IndexExpressionDef {
-            sql,
+            sql: crate::sql::index_expr::current_expression_text(sql),
             referenced_columns,
             // 計算の版の記録が無い形式（`v4`〜`v7`）。
             arith: ExprArith::Float,
@@ -2932,7 +2938,7 @@ fn rewrite_views_for_renamed_column_in_txn(
 /// [`crate::sql::index_expr::rebind_stored_index_expression`]（再解析 → AST 上の識別子写像 → 再束縛・
 /// 往復一致）して正規化テキストと参照列を保存し直す。写像後の参照列の集合が再束縛結果と一致しなければ、
 /// どの段の失敗も `0A000` で全体を破棄する（旧名の参照を残す fail-open を作らない）。戻り値は
-/// 「一意の式索引を書き換えたか」で、呼び出し元が永続一意索引を失効させる判断に使う。
+/// 「一意の式索引・部分索引を書き換えたか」で、呼び出し元が永続一意索引を引き継ぐ判断に使う。
 fn rename_index_def_columns_in_txn(
     write_txn: &redb::WriteTransaction,
     table: &str,
@@ -7460,7 +7466,7 @@ fn qualified_view_def_in_txn(
     let out = crate::sql::view_resolution::qualify_stored_body(&tokens, &lookup)
         .ok()
         .flatten()?;
-    let mut sql = crate::sql::lexer::render_tokens(&out)?;
+    let mut sql = crate::sql::lexer::render_query_tokens(&out)?;
     // 描画し直すと印（コメント）が落ちるため付け直す。
     if crate::sql::lexer::has_case_name_marker(&def.body_sql) {
         sql.insert_str(0, crate::sql::lexer::STORED_BODY_CASE_NAME_MARKER);
@@ -12009,6 +12015,11 @@ fn parse_check_section<'a>(
         if predicate_sql.is_empty() {
             return Err(format!("CHECK constraint {name:?} predicate is empty"));
         }
+        crate::sql::row_compare::drop_bare_bool_words(
+            &mut columns,
+            &[&predicate_sql],
+            crate::sql::allowlist::parse_check_predicate_text,
+        );
         checks.push(CheckConstraint {
             name: name.to_string(),
             columns,
@@ -15713,8 +15724,9 @@ impl Storage {
     /// 追随後の本文サイズ超過は `54000`）。
     ///
     /// PRIMARY KEY・UNIQUE・CHECK・外部キー（子側・親側・自己参照）・索引宣言の列参照は同一 txn で新しい
-    /// 名前へ書き換える（制約名は維持。CHECK の書き換えに失敗したら `0A000` で全体を破棄）。列名を含む
-    /// 派生索引（`user_uniq`・`key_index`）は失効させ、次の検査で遅延再構築する。親側 FK を持つ他テーブルの
+    /// 名前へ書き換える（制約名は維持。CHECK の書き換えに失敗したら `0A000` で全体を破棄）。永続一意索引
+    /// （`user_uniq`）は作り直さず、マーカーだけを新しい宣言へ付け替える。`key_index` は失効させ、次の検査で
+    /// 遅延再構築する。親側 FK を持つ他テーブルの
     /// スキーマとテーブル世代、索引カタログ世代も更新する。
     pub(crate) fn alter_table_rename_column(
         &self,
@@ -15900,24 +15912,41 @@ impl Storage {
             bump_table_generation_in_txn(write_txn, &child.name)?;
             child_notes.push(child.name.clone());
         }
+        // 永続一意索引がある表だけ、索引カタログを書き換える前に、改名前の宣言の署名を控える。
+        let has_unique_index = crate::storage::table_listing::redb_table_exists(
+            write_txn,
+            &user_uniq_table_name(table_name),
+            Some("rename_column_unique_index"),
+        )
+        .map_err(crate::storage::table_listing::TableListingError::into_catalog)?;
+        let unique_before = if has_unique_index {
+            crate::constraint::UniqueIndexSnapshot::capture(write_txn, table_name, &old_schema)?
+        } else {
+            None
+        };
         // 式索引の式テキストも改名後のスキーマで再束縛して追随させる（INDEX-10、Issue #1651）。
         let unique_expression_touched =
             rename_index_def_columns_in_txn(write_txn, table_name, old_name, new_name, &schema)?;
-        // 列名を含む派生索引（永続一意索引・キー索引）を同一 txn で失効させる。stale な
+        // 永続一意索引は、キーが列名を含まないためマーカーだけを付け替える（失効させると、大きい表では
+        // 作り直しが変更ログの上限に当たり、書き込めなくなる）。キー索引は同一 txn で失効させる。stale な
         // 索引を後の同名列で「構築済み」と誤認する fail-open を防ぐ（Issue #1402 と同じ）。
-        if unique_expression_touched
-            || old_schema
-                .primary_key
-                .as_ref()
-                .is_some_and(|pk| pk.iter().any(|c| c == old_name))
-            || old_schema
-                .unique_constraints
-                .iter()
-                .any(|u| u.columns().iter().any(|c| c == old_name))
+        if has_unique_index
+            && (unique_expression_touched
+                || old_schema
+                    .primary_key
+                    .as_ref()
+                    .is_some_and(|pk| pk.iter().any(|c| c == old_name))
+                || old_schema
+                    .unique_constraints
+                    .iter()
+                    .any(|u| u.columns().iter().any(|c| c == old_name)))
         {
-            write_txn
-                .delete_table_logged(user_uniq_table_def(&user_uniq_table_name(table_name)))
-                .map_err(CatalogError::from)?;
+            crate::constraint::carry_unique_index_over_rename(
+                write_txn,
+                table_name,
+                unique_before.as_ref(),
+                &schema,
+            )?;
         }
         crate::key_index::drop_indexes_containing_column_in_txn(write_txn, table_name, old_name)?;
         crate::key_index::drop_indexes_containing_column_in_txn(write_txn, table_name, new_name)?;
@@ -18649,6 +18678,31 @@ impl Storage {
         executor: Option<&materialized::ContextKey>,
         limits: crate::schema_limits::ObjectCountLimits,
     ) -> std::result::Result<(), CreateIndexError> {
+        let arith = ExprArith::NEW_STORED_DEFINITION;
+        self.create_index_bound_with_arith(
+            def,
+            exprs,
+            predicate,
+            arith,
+            hnsw_family,
+            executor,
+            limits,
+        )
+    }
+
+    /// [`Self::create_index_bound`] に、式要素と述語の計算の版 `arith` を渡す版（Issue #4647）。
+    /// `sql::ddl::execute_create_index` が呼び、論理ダンプの復元が付けた版か新しい定義の版を渡す。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create_index_bound_with_arith(
+        &self,
+        def: &IndexDef,
+        exprs: &[Option<Expr>],
+        predicate: Option<&[WherePredicate]>,
+        arith: ExprArith,
+        hnsw_family: Option<HnswOpClassFamily>,
+        executor: Option<&materialized::ContextKey>,
+        limits: crate::schema_limits::ObjectCountLimits,
+    ) -> std::result::Result<(), CreateIndexError> {
         Self::validate_create_index_input(def, exprs, predicate)?;
         let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
         Self::create_index_bound_body(
@@ -18656,6 +18710,7 @@ impl Storage {
             def,
             exprs,
             predicate,
+            arith,
             hnsw_family,
             executor,
             limits,
@@ -18675,11 +18730,13 @@ impl Storage {
     /// `CREATE INDEX`。SQL-80・Issue #3313）。名前衝突・対象の判定・束縛・既存行の検証・保存・世代 bump は
     /// autocommit と同じ本体を通る。`Err` の場合は呼び出し側が Tx を復帰不可の失敗にし、部分的な書き込みを
     /// commit しない。メモリ上の状態は変えない（キャッシュは世代を鍵にし、commit 前の世代は誰にも見せない）。
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn create_index_in_shared_txn(
         write_txn: &redb::WriteTransaction,
         def: &IndexDef,
         exprs: &[Option<Expr>],
         predicate: Option<&[WherePredicate]>,
+        arith: ExprArith,
         hnsw_family: Option<HnswOpClassFamily>,
         executor: Option<&materialized::ContextKey>,
         limits: crate::schema_limits::ObjectCountLimits,
@@ -18690,6 +18747,7 @@ impl Storage {
             def,
             exprs,
             predicate,
+            arith,
             hnsw_family,
             executor,
             limits,
@@ -18795,11 +18853,13 @@ impl Storage {
     }
 
     /// [`Self::create_index_bound`] の write txn 内本体（begin・世代 bump・commit を含まない）。
+    #[allow(clippy::too_many_arguments)]
     fn create_index_bound_body(
         write_txn: &redb::WriteTransaction,
         def: &IndexDef,
         exprs: &[Option<Expr>],
         predicate: Option<&[WherePredicate]>,
+        arith: ExprArith,
         hnsw_family: Option<HnswOpClassFamily>,
         executor: Option<&materialized::ContextKey>,
         limits: crate::schema_limits::ObjectCountLimits,
@@ -18887,12 +18947,8 @@ impl Storage {
             let mut stored = def.clone();
             for (i, expr) in exprs.iter().enumerate() {
                 let Some(expr) = expr else { continue };
-                let bound = crate::sql::index_expr::bind_index_expression(
-                    expr,
-                    &schema,
-                    ExprArith::NEW_STORED_DEFINITION,
-                )
-                .map_err(CreateIndexError::Sql)?;
+                let bound = crate::sql::index_expr::bind_index_expression(expr, &schema, arith)
+                    .map_err(CreateIndexError::Sql)?;
                 if let Some(slot) = stored.expressions.get_mut(i) {
                     *slot = Some(IndexExpressionDef {
                         sql: bound.sql,
@@ -18905,12 +18961,9 @@ impl Storage {
             // 抽出した参照列だけ。式要素の束縛より後に行うため、要素の `42P17` が述語より先に報告される
             // （構文段と同じ順序）。
             if let Some(preds) = predicate {
-                let bound = crate::sql::index_predicate::bind_index_predicate(
-                    preds,
-                    &schema,
-                    ExprArith::NEW_STORED_DEFINITION,
-                )
-                .map_err(CreateIndexError::Sql)?;
+                let bound =
+                    crate::sql::index_predicate::bind_index_predicate(preds, &schema, arith)
+                        .map_err(CreateIndexError::Sql)?;
                 stored.predicate = Some(IndexPredicateDef {
                     sql: bound.sql,
                     referenced_columns: bound.referenced_columns,

@@ -313,8 +313,6 @@ fn to_and_default_values_pick_the_common_type() {
         ("TO true DEFAULT 'n'", "t", "f"),
         ("TO 'yes' DEFAULT false", "t", "f"),
         ("TO '7' DEFAULT 5", "7", "5"),
-        // 引用付き `"true"` は字句段が引用なしへ戻すため真偽値リテラルとして受理される（PG 差分。設計記録参照）。
-        ("TO \"true\" DEFAULT false", "t", "f"),
     ] {
         let sql = graph_cte(&format!(
             "CYCLE n SET c {clause} USING p SELECT n, c FROM t ORDER BY p"
@@ -335,6 +333,7 @@ fn equal_to_and_default_stops_everything() {
 }
 
 /// 型の解決エラー: boolean と integer は `42804`・解釈できない文字列は `22P02`・未対応の定数形は `0A000`。
+// intentional: docs/design/recursive-cte.md
 #[test]
 fn mark_value_errors() {
     let (core, _g) = open_core_with(seed_cycle);
@@ -350,8 +349,10 @@ fn mark_value_errors() {
         ("TO date '2020-01-01' DEFAULT 0", "0A000"),
         ("TO -1 DEFAULT 0", "42601"),
         ("TO foo DEFAULT 0", "42601"),
-        // 引用付き `"null"` は字句段が引用なしへ戻すため NULL 定数として未対応扱い（`0A000`）。
-        ("TO \"null\" DEFAULT false", "0A000"),
+        // 引用付きの語は定数ではない（PostgreSQL 17 と同じ構文エラー）。
+        ("TO \"true\" DEFAULT false", "42601"),
+        ("TO true DEFAULT \"false\"", "42601"),
+        ("TO \"null\" DEFAULT false", "42601"),
         ("TO 1", "42601"),
     ] {
         let sql = graph_cte(&format!("CYCLE n SET c {clause} USING p SELECT n FROM t"));

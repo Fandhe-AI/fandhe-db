@@ -328,7 +328,7 @@ must be marked IMMUTABLE`）にする。型を決められない部分式は判�
 | INSERT／UPDATE／UPSERT／COPY／NoSQL の重複 | `23505`（全書き込み経路が `enforce_row_constraints_in_txn` を通る）。不可視行とも衝突し、別テナントとは衝突しない |
 | `DROP INDEX` | 強制が外れる。`user_uniq` を失効させ、再作成ではマーカーを作り直す |
 | 参照列の `DROP COLUMN` | 一意・非一意とも索引を連鎖削除（PostgreSQL と同じ。`CASCADE` 不要）。一意の式索引を消したら `user_uniq` も失効 |
-| 参照列の `RENAME COLUMN` | 式テキスト・参照列・素の列要素を追随。追随できなければ `0A000`（無変化） |
+| 参照列の `RENAME COLUMN` | 式テキスト・参照列・素の列要素を追随。追随できなければ `0A000`（無変化）。一意の式索引の `user_uniq` はマーカーだけを付け替える（[alter-table-rename-column.md](alter-table-rename-column.md)「Issue #4661 追記」） |
 | 参照列の `ALTER COLUMN TYPE` | 再束縛の失敗はその SQLSTATE（`42883`／`42804`／`42P17`／`0A000`）、既存行の評価エラーはその SQLSTATE（固定文言）、一意の重複は `23505`。いずれも表・索引は無変化 |
 
 ### PostgreSQL との差

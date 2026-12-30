@@ -1,0 +1,885 @@
+# 引用付きの語を名前に持つ実表と CTE が両方あるとき、普通の名前 "zz" と同じ表を読むことの確認（Issue #4620）。
+Q CREATE TABLE u (n int PRIMARY KEY, k int)
+Q INSERT INTO u VALUES (1, 100), (3, 300)
+Q CREATE TABLE d (n int PRIMARY KEY, p int)
+Q INSERT INTO d VALUES (1, NULL), (2, 1), (3, 2)
+# --- "zz" ---
+Q CREATE TABLE "zz" (n int PRIMARY KEY, "zz" int)
+Q INSERT INTO "zz" VALUES (1, 10), (2, 20)
+Q WITH RECURSIVE "zz"(n) AS (SELECT n FROM "zz") SELECT n FROM "zz"
+Q WITH RECURSIVE "zz" AS (SELECT n FROM "zz") SELECT n FROM "zz"
+Q WITH RECURSIVE "zz"(n) AS (SELECT x.n FROM u x JOIN "zz" y ON x.n = y.n) SELECT n FROM "zz"
+Q WITH RECURSIVE "zz"(n) AS (SELECT n FROM "zz" UNION ALL SELECT n FROM d) SELECT n FROM "zz"
+Q WITH RECURSIVE "zz"(n) AS (SELECT 5 UNION ALL SELECT n + 1 FROM "zz" WHERE n < 7) SELECT n FROM "zz" ORDER BY n
+Q WITH RECURSIVE "zz"(n) AS (SELECT n FROM d WHERE n = 1 UNION ALL SELECT x.n FROM d x JOIN "zz" y ON x.p = y.n) SELECT n FROM "zz" ORDER BY n
+Q WITH RECURSIVE "zz"("zz") AS (SELECT 1 UNION ALL SELECT "zz" + 1 FROM "zz" WHERE "zz" < 3) SELECT "zz" FROM "zz" ORDER BY 1
+Q WITH RECURSIVE c(n) AS (SELECT n FROM "zz" WHERE n = 1 UNION ALL SELECT c.n + 1 FROM c WHERE c.n < 3) SELECT n FROM c ORDER BY n
+Q WITH "zz" AS (SELECT n FROM u) SELECT n FROM "zz" ORDER BY n
+Q WITH "zz" (n) AS (SELECT n FROM "zz") SELECT n FROM "zz" ORDER BY n
+Q WITH c AS (SELECT n FROM "zz"), "zz" AS (SELECT n FROM u) SELECT x.n FROM c x JOIN "zz" y ON x.n = y.n
+Q CREATE TABLE ct AS WITH "zz" AS (SELECT n FROM u) SELECT n FROM "zz"
+Q SELECT n FROM ct ORDER BY n
+Q DROP TABLE ct
+Q SELECT max("zz") AS m FROM "zz" UNION ALL SELECT max("zz") FROM "zz"
+Q SELECT DISTINCT "zz" AS m FROM "zz" ORDER BY m
+Q UPDATE u SET k = 5 FROM "zz" x WHERE u.n = x.n
+Q DELETE FROM "zz" USING u WHERE u.n = "zz".n
+Q DELETE FROM "zz" x USING u WHERE u.n = x.n
+Q SELECT n, "zz" FROM "zz" ORDER BY n
+Q MERGE INTO "zz" x USING u y ON x.n = y.n WHEN NOT MATCHED THEN INSERT (n, "zz") VALUES (y.n, y.k)
+Q INSERT INTO "zz" (n, "zz") VALUES (2, 21) ON CONFLICT (n) DO UPDATE SET "zz" = excluded."zz"
+Q SELECT n, "zz" FROM "zz" ORDER BY n
+Q PREPARE "zz" AS WITH "zz" AS (SELECT n FROM u) SELECT n FROM "zz" ORDER BY n
+Q EXECUTE "zz"
+Q DEALLOCATE "zz"
+Q PREPARE "zz" (int) AS SELECT max("zz") AS m FROM "zz" WHERE n > $1
+Q EXECUTE "zz" (0)
+Q DEALLOCATE "zz"
+Q BEGIN
+Q DECLARE "zz" CURSOR FOR SELECT "zz" FROM "zz" ORDER BY "zz"
+Q FETCH 1 FROM "zz"
+Q CLOSE "zz"
+Q SAVEPOINT "zz"
+Q DELETE FROM "zz" WHERE "zz" > 0
+Q ROLLBACK TO SAVEPOINT "zz"
+Q RELEASE SAVEPOINT "zz"
+Q COMMIT
+Q SELECT count("zz") AS m FROM "zz"
+Q SELECT sum(n) OVER "zz" AS m FROM "zz" WINDOW "zz" AS (ORDER BY "zz") ORDER BY m
+Q CREATE VIEW vv AS SELECT x.n, y."zz" FROM u x JOIN "zz" y ON x.n = y.n
+Q SELECT "zz" FROM vv
+Q DROP VIEW vv
+Q SET application_name = "zz"
+Q SHOW application_name
+Q CREATE TEMP TABLE "zz" (n int, "zz" int)
+Q INSERT INTO "zz" VALUES (77, 78)
+Q SELECT max("zz") AS m FROM "zz"
+Q WITH RECURSIVE "zz"(n) AS (SELECT n FROM "zz") SELECT n FROM "zz"
+Q DROP TABLE "zz"
+Q SELECT count(*) AS m FROM "zz"
+Q DROP TABLE "zz"
+# --- "null" ---
+Q CREATE TABLE "null" (n int PRIMARY KEY, "null" int)
+Q INSERT INTO "null" VALUES (1, 10), (2, 20)
+Q WITH RECURSIVE "null"(n) AS (SELECT n FROM "null") SELECT n FROM "null"
+Q WITH RECURSIVE "null" AS (SELECT n FROM "null") SELECT n FROM "null"
+Q WITH RECURSIVE "null"(n) AS (SELECT x.n FROM u x JOIN "null" y ON x.n = y.n) SELECT n FROM "null"
+Q WITH RECURSIVE "null"(n) AS (SELECT n FROM "null" UNION ALL SELECT n FROM d) SELECT n FROM "null"
+Q WITH RECURSIVE "null"(n) AS (SELECT 5 UNION ALL SELECT n + 1 FROM "null" WHERE n < 7) SELECT n FROM "null" ORDER BY n
+Q WITH RECURSIVE "null"(n) AS (SELECT n FROM d WHERE n = 1 UNION ALL SELECT x.n FROM d x JOIN "null" y ON x.p = y.n) SELECT n FROM "null" ORDER BY n
+Q WITH RECURSIVE "null"("null") AS (SELECT 1 UNION ALL SELECT "null" + 1 FROM "null" WHERE "null" < 3) SELECT "null" FROM "null" ORDER BY 1
+Q WITH RECURSIVE c(n) AS (SELECT n FROM "null" WHERE n = 1 UNION ALL SELECT c.n + 1 FROM c WHERE c.n < 3) SELECT n FROM c ORDER BY n
+Q WITH "null" AS (SELECT n FROM u) SELECT n FROM "null" ORDER BY n
+Q WITH "null" (n) AS (SELECT n FROM "null") SELECT n FROM "null" ORDER BY n
+Q WITH c AS (SELECT n FROM "null"), "null" AS (SELECT n FROM u) SELECT x.n FROM c x JOIN "null" y ON x.n = y.n
+Q CREATE TABLE ct AS WITH "null" AS (SELECT n FROM u) SELECT n FROM "null"
+Q SELECT n FROM ct ORDER BY n
+Q DROP TABLE ct
+Q SELECT max("null") AS m FROM "null" UNION ALL SELECT max("null") FROM "null"
+Q SELECT DISTINCT "null" AS m FROM "null" ORDER BY m
+Q UPDATE u SET k = 5 FROM "null" x WHERE u.n = x.n
+Q DELETE FROM "null" USING u WHERE u.n = "null".n
+Q DELETE FROM "null" x USING u WHERE u.n = x.n
+Q SELECT n, "null" FROM "null" ORDER BY n
+Q MERGE INTO "null" x USING u y ON x.n = y.n WHEN NOT MATCHED THEN INSERT (n, "null") VALUES (y.n, y.k)
+Q INSERT INTO "null" (n, "null") VALUES (2, 21) ON CONFLICT (n) DO UPDATE SET "null" = excluded."null"
+Q SELECT n, "null" FROM "null" ORDER BY n
+Q PREPARE "null" AS WITH "null" AS (SELECT n FROM u) SELECT n FROM "null" ORDER BY n
+Q EXECUTE "null"
+Q DEALLOCATE "null"
+Q PREPARE "null" (int) AS SELECT max("null") AS m FROM "null" WHERE n > $1
+Q EXECUTE "null" (0)
+Q DEALLOCATE "null"
+Q BEGIN
+Q DECLARE "null" CURSOR FOR SELECT "null" FROM "null" ORDER BY "null"
+Q FETCH 1 FROM "null"
+Q CLOSE "null"
+Q SAVEPOINT "null"
+Q DELETE FROM "null" WHERE "null" > 0
+Q ROLLBACK TO SAVEPOINT "null"
+Q RELEASE SAVEPOINT "null"
+Q COMMIT
+Q SELECT count("null") AS m FROM "null"
+Q SELECT sum(n) OVER "null" AS m FROM "null" WINDOW "null" AS (ORDER BY "null") ORDER BY m
+Q CREATE VIEW vv AS SELECT x.n, y."null" FROM u x JOIN "null" y ON x.n = y.n
+Q SELECT "null" FROM vv
+Q DROP VIEW vv
+Q SET application_name = "null"
+Q SHOW application_name
+Q CREATE TEMP TABLE "null" (n int, "null" int)
+Q INSERT INTO "null" VALUES (77, 78)
+Q SELECT max("null") AS m FROM "null"
+Q WITH RECURSIVE "null"(n) AS (SELECT n FROM "null") SELECT n FROM "null"
+Q DROP TABLE "null"
+Q SELECT count(*) AS m FROM "null"
+Q DROP TABLE "null"
+# --- "true" ---
+Q CREATE TABLE "true" (n int PRIMARY KEY, "true" int)
+Q INSERT INTO "true" VALUES (1, 10), (2, 20)
+Q WITH RECURSIVE "true"(n) AS (SELECT n FROM "true") SELECT n FROM "true"
+Q WITH RECURSIVE "true" AS (SELECT n FROM "true") SELECT n FROM "true"
+Q WITH RECURSIVE "true"(n) AS (SELECT x.n FROM u x JOIN "true" y ON x.n = y.n) SELECT n FROM "true"
+Q WITH RECURSIVE "true"(n) AS (SELECT n FROM "true" UNION ALL SELECT n FROM d) SELECT n FROM "true"
+Q WITH RECURSIVE "true"(n) AS (SELECT 5 UNION ALL SELECT n + 1 FROM "true" WHERE n < 7) SELECT n FROM "true" ORDER BY n
+Q WITH RECURSIVE "true"(n) AS (SELECT n FROM d WHERE n = 1 UNION ALL SELECT x.n FROM d x JOIN "true" y ON x.p = y.n) SELECT n FROM "true" ORDER BY n
+Q WITH RECURSIVE "true"("true") AS (SELECT 1 UNION ALL SELECT "true" + 1 FROM "true" WHERE "true" < 3) SELECT "true" FROM "true" ORDER BY 1
+Q WITH RECURSIVE c(n) AS (SELECT n FROM "true" WHERE n = 1 UNION ALL SELECT c.n + 1 FROM c WHERE c.n < 3) SELECT n FROM c ORDER BY n
+Q WITH "true" AS (SELECT n FROM u) SELECT n FROM "true" ORDER BY n
+Q WITH "true" (n) AS (SELECT n FROM "true") SELECT n FROM "true" ORDER BY n
+Q WITH c AS (SELECT n FROM "true"), "true" AS (SELECT n FROM u) SELECT x.n FROM c x JOIN "true" y ON x.n = y.n
+Q CREATE TABLE ct AS WITH "true" AS (SELECT n FROM u) SELECT n FROM "true"
+Q SELECT n FROM ct ORDER BY n
+Q DROP TABLE ct
+Q SELECT max("true") AS m FROM "true" UNION ALL SELECT max("true") FROM "true"
+Q SELECT DISTINCT "true" AS m FROM "true" ORDER BY m
+Q UPDATE u SET k = 5 FROM "true" x WHERE u.n = x.n
+Q DELETE FROM "true" USING u WHERE u.n = "true".n
+Q DELETE FROM "true" x USING u WHERE u.n = x.n
+Q SELECT n, "true" FROM "true" ORDER BY n
+Q MERGE INTO "true" x USING u y ON x.n = y.n WHEN NOT MATCHED THEN INSERT (n, "true") VALUES (y.n, y.k)
+Q INSERT INTO "true" (n, "true") VALUES (2, 21) ON CONFLICT (n) DO UPDATE SET "true" = excluded."true"
+Q SELECT n, "true" FROM "true" ORDER BY n
+Q PREPARE "true" AS WITH "true" AS (SELECT n FROM u) SELECT n FROM "true" ORDER BY n
+Q EXECUTE "true"
+Q DEALLOCATE "true"
+Q PREPARE "true" (int) AS SELECT max("true") AS m FROM "true" WHERE n > $1
+Q EXECUTE "true" (0)
+Q DEALLOCATE "true"
+Q BEGIN
+Q DECLARE "true" CURSOR FOR SELECT "true" FROM "true" ORDER BY "true"
+Q FETCH 1 FROM "true"
+Q CLOSE "true"
+Q SAVEPOINT "true"
+Q DELETE FROM "true" WHERE "true" > 0
+Q ROLLBACK TO SAVEPOINT "true"
+Q RELEASE SAVEPOINT "true"
+Q COMMIT
+Q SELECT count("true") AS m FROM "true"
+Q SELECT sum(n) OVER "true" AS m FROM "true" WINDOW "true" AS (ORDER BY "true") ORDER BY m
+Q CREATE VIEW vv AS SELECT x.n, y."true" FROM u x JOIN "true" y ON x.n = y.n
+Q SELECT "true" FROM vv
+Q DROP VIEW vv
+Q SET application_name = "true"
+Q SHOW application_name
+Q CREATE TEMP TABLE "true" (n int, "true" int)
+Q INSERT INTO "true" VALUES (77, 78)
+Q SELECT max("true") AS m FROM "true"
+Q WITH RECURSIVE "true"(n) AS (SELECT n FROM "true") SELECT n FROM "true"
+Q DROP TABLE "true"
+Q SELECT count(*) AS m FROM "true"
+Q DROP TABLE "true"
+# --- "false" ---
+Q CREATE TABLE "false" (n int PRIMARY KEY, "false" int)
+Q INSERT INTO "false" VALUES (1, 10), (2, 20)
+Q WITH RECURSIVE "false"(n) AS (SELECT n FROM "false") SELECT n FROM "false"
+Q WITH RECURSIVE "false" AS (SELECT n FROM "false") SELECT n FROM "false"
+Q WITH RECURSIVE "false"(n) AS (SELECT x.n FROM u x JOIN "false" y ON x.n = y.n) SELECT n FROM "false"
+Q WITH RECURSIVE "false"(n) AS (SELECT n FROM "false" UNION ALL SELECT n FROM d) SELECT n FROM "false"
+Q WITH RECURSIVE "false"(n) AS (SELECT 5 UNION ALL SELECT n + 1 FROM "false" WHERE n < 7) SELECT n FROM "false" ORDER BY n
+Q WITH RECURSIVE "false"(n) AS (SELECT n FROM d WHERE n = 1 UNION ALL SELECT x.n FROM d x JOIN "false" y ON x.p = y.n) SELECT n FROM "false" ORDER BY n
+Q WITH RECURSIVE "false"("false") AS (SELECT 1 UNION ALL SELECT "false" + 1 FROM "false" WHERE "false" < 3) SELECT "false" FROM "false" ORDER BY 1
+Q WITH RECURSIVE c(n) AS (SELECT n FROM "false" WHERE n = 1 UNION ALL SELECT c.n + 1 FROM c WHERE c.n < 3) SELECT n FROM c ORDER BY n
+Q WITH "false" AS (SELECT n FROM u) SELECT n FROM "false" ORDER BY n
+Q WITH "false" (n) AS (SELECT n FROM "false") SELECT n FROM "false" ORDER BY n
+Q WITH c AS (SELECT n FROM "false"), "false" AS (SELECT n FROM u) SELECT x.n FROM c x JOIN "false" y ON x.n = y.n
+Q CREATE TABLE ct AS WITH "false" AS (SELECT n FROM u) SELECT n FROM "false"
+Q SELECT n FROM ct ORDER BY n
+Q DROP TABLE ct
+Q SELECT max("false") AS m FROM "false" UNION ALL SELECT max("false") FROM "false"
+Q SELECT DISTINCT "false" AS m FROM "false" ORDER BY m
+Q UPDATE u SET k = 5 FROM "false" x WHERE u.n = x.n
+Q DELETE FROM "false" USING u WHERE u.n = "false".n
+Q DELETE FROM "false" x USING u WHERE u.n = x.n
+Q SELECT n, "false" FROM "false" ORDER BY n
+Q MERGE INTO "false" x USING u y ON x.n = y.n WHEN NOT MATCHED THEN INSERT (n, "false") VALUES (y.n, y.k)
+Q INSERT INTO "false" (n, "false") VALUES (2, 21) ON CONFLICT (n) DO UPDATE SET "false" = excluded."false"
+Q SELECT n, "false" FROM "false" ORDER BY n
+Q PREPARE "false" AS WITH "false" AS (SELECT n FROM u) SELECT n FROM "false" ORDER BY n
+Q EXECUTE "false"
+Q DEALLOCATE "false"
+Q PREPARE "false" (int) AS SELECT max("false") AS m FROM "false" WHERE n > $1
+Q EXECUTE "false" (0)
+Q DEALLOCATE "false"
+Q BEGIN
+Q DECLARE "false" CURSOR FOR SELECT "false" FROM "false" ORDER BY "false"
+Q FETCH 1 FROM "false"
+Q CLOSE "false"
+Q SAVEPOINT "false"
+Q DELETE FROM "false" WHERE "false" > 0
+Q ROLLBACK TO SAVEPOINT "false"
+Q RELEASE SAVEPOINT "false"
+Q COMMIT
+Q SELECT count("false") AS m FROM "false"
+Q SELECT sum(n) OVER "false" AS m FROM "false" WINDOW "false" AS (ORDER BY "false") ORDER BY m
+Q CREATE VIEW vv AS SELECT x.n, y."false" FROM u x JOIN "false" y ON x.n = y.n
+Q SELECT "false" FROM vv
+Q DROP VIEW vv
+Q SET application_name = "false"
+Q SHOW application_name
+Q CREATE TEMP TABLE "false" (n int, "false" int)
+Q INSERT INTO "false" VALUES (77, 78)
+Q SELECT max("false") AS m FROM "false"
+Q WITH RECURSIVE "false"(n) AS (SELECT n FROM "false") SELECT n FROM "false"
+Q DROP TABLE "false"
+Q SELECT count(*) AS m FROM "false"
+Q DROP TABLE "false"
+# --- "array" ---
+Q CREATE TABLE "array" (n int PRIMARY KEY, "array" int)
+Q INSERT INTO "array" VALUES (1, 10), (2, 20)
+Q WITH RECURSIVE "array"(n) AS (SELECT n FROM "array") SELECT n FROM "array"
+Q WITH RECURSIVE "array" AS (SELECT n FROM "array") SELECT n FROM "array"
+Q WITH RECURSIVE "array"(n) AS (SELECT x.n FROM u x JOIN "array" y ON x.n = y.n) SELECT n FROM "array"
+Q WITH RECURSIVE "array"(n) AS (SELECT n FROM "array" UNION ALL SELECT n FROM d) SELECT n FROM "array"
+Q WITH RECURSIVE "array"(n) AS (SELECT 5 UNION ALL SELECT n + 1 FROM "array" WHERE n < 7) SELECT n FROM "array" ORDER BY n
+Q WITH RECURSIVE "array"(n) AS (SELECT n FROM d WHERE n = 1 UNION ALL SELECT x.n FROM d x JOIN "array" y ON x.p = y.n) SELECT n FROM "array" ORDER BY n
+Q WITH RECURSIVE "array"("array") AS (SELECT 1 UNION ALL SELECT "array" + 1 FROM "array" WHERE "array" < 3) SELECT "array" FROM "array" ORDER BY 1
+Q WITH RECURSIVE c(n) AS (SELECT n FROM "array" WHERE n = 1 UNION ALL SELECT c.n + 1 FROM c WHERE c.n < 3) SELECT n FROM c ORDER BY n
+Q WITH "array" AS (SELECT n FROM u) SELECT n FROM "array" ORDER BY n
+Q WITH "array" (n) AS (SELECT n FROM "array") SELECT n FROM "array" ORDER BY n
+Q WITH c AS (SELECT n FROM "array"), "array" AS (SELECT n FROM u) SELECT x.n FROM c x JOIN "array" y ON x.n = y.n
+Q CREATE TABLE ct AS WITH "array" AS (SELECT n FROM u) SELECT n FROM "array"
+Q SELECT n FROM ct ORDER BY n
+Q DROP TABLE ct
+Q SELECT max("array") AS m FROM "array" UNION ALL SELECT max("array") FROM "array"
+Q SELECT DISTINCT "array" AS m FROM "array" ORDER BY m
+Q UPDATE u SET k = 5 FROM "array" x WHERE u.n = x.n
+Q DELETE FROM "array" USING u WHERE u.n = "array".n
+Q DELETE FROM "array" x USING u WHERE u.n = x.n
+Q SELECT n, "array" FROM "array" ORDER BY n
+Q MERGE INTO "array" x USING u y ON x.n = y.n WHEN NOT MATCHED THEN INSERT (n, "array") VALUES (y.n, y.k)
+Q INSERT INTO "array" (n, "array") VALUES (2, 21) ON CONFLICT (n) DO UPDATE SET "array" = excluded."array"
+Q SELECT n, "array" FROM "array" ORDER BY n
+Q PREPARE "array" AS WITH "array" AS (SELECT n FROM u) SELECT n FROM "array" ORDER BY n
+Q EXECUTE "array"
+Q DEALLOCATE "array"
+Q PREPARE "array" (int) AS SELECT max("array") AS m FROM "array" WHERE n > $1
+Q EXECUTE "array" (0)
+Q DEALLOCATE "array"
+Q BEGIN
+Q DECLARE "array" CURSOR FOR SELECT "array" FROM "array" ORDER BY "array"
+Q FETCH 1 FROM "array"
+Q CLOSE "array"
+Q SAVEPOINT "array"
+Q DELETE FROM "array" WHERE "array" > 0
+Q ROLLBACK TO SAVEPOINT "array"
+Q RELEASE SAVEPOINT "array"
+Q COMMIT
+Q SELECT count("array") AS m FROM "array"
+Q SELECT sum(n) OVER "array" AS m FROM "array" WINDOW "array" AS (ORDER BY "array") ORDER BY m
+Q CREATE VIEW vv AS SELECT x.n, y."array" FROM u x JOIN "array" y ON x.n = y.n
+Q SELECT "array" FROM vv
+Q DROP VIEW vv
+Q SET application_name = "array"
+Q SHOW application_name
+Q CREATE TEMP TABLE "array" (n int, "array" int)
+Q INSERT INTO "array" VALUES (77, 78)
+Q SELECT max("array") AS m FROM "array"
+Q WITH RECURSIVE "array"(n) AS (SELECT n FROM "array") SELECT n FROM "array"
+Q DROP TABLE "array"
+Q SELECT count(*) AS m FROM "array"
+Q DROP TABLE "array"
+# --- "default" ---
+Q CREATE TABLE "default" (n int PRIMARY KEY, "default" int)
+Q INSERT INTO "default" VALUES (1, 10), (2, 20)
+Q WITH RECURSIVE "default"(n) AS (SELECT n FROM "default") SELECT n FROM "default"
+Q WITH RECURSIVE "default" AS (SELECT n FROM "default") SELECT n FROM "default"
+Q WITH RECURSIVE "default"(n) AS (SELECT x.n FROM u x JOIN "default" y ON x.n = y.n) SELECT n FROM "default"
+Q WITH RECURSIVE "default"(n) AS (SELECT n FROM "default" UNION ALL SELECT n FROM d) SELECT n FROM "default"
+Q WITH RECURSIVE "default"(n) AS (SELECT 5 UNION ALL SELECT n + 1 FROM "default" WHERE n < 7) SELECT n FROM "default" ORDER BY n
+Q WITH RECURSIVE "default"(n) AS (SELECT n FROM d WHERE n = 1 UNION ALL SELECT x.n FROM d x JOIN "default" y ON x.p = y.n) SELECT n FROM "default" ORDER BY n
+Q WITH RECURSIVE "default"("default") AS (SELECT 1 UNION ALL SELECT "default" + 1 FROM "default" WHERE "default" < 3) SELECT "default" FROM "default" ORDER BY 1
+Q WITH RECURSIVE c(n) AS (SELECT n FROM "default" WHERE n = 1 UNION ALL SELECT c.n + 1 FROM c WHERE c.n < 3) SELECT n FROM c ORDER BY n
+Q WITH "default" AS (SELECT n FROM u) SELECT n FROM "default" ORDER BY n
+Q WITH "default" (n) AS (SELECT n FROM "default") SELECT n FROM "default" ORDER BY n
+Q WITH c AS (SELECT n FROM "default"), "default" AS (SELECT n FROM u) SELECT x.n FROM c x JOIN "default" y ON x.n = y.n
+Q CREATE TABLE ct AS WITH "default" AS (SELECT n FROM u) SELECT n FROM "default"
+Q SELECT n FROM ct ORDER BY n
+Q DROP TABLE ct
+Q SELECT max("default") AS m FROM "default" UNION ALL SELECT max("default") FROM "default"
+Q SELECT DISTINCT "default" AS m FROM "default" ORDER BY m
+Q UPDATE u SET k = 5 FROM "default" x WHERE u.n = x.n
+Q DELETE FROM "default" USING u WHERE u.n = "default".n
+Q DELETE FROM "default" x USING u WHERE u.n = x.n
+Q SELECT n, "default" FROM "default" ORDER BY n
+Q MERGE INTO "default" x USING u y ON x.n = y.n WHEN NOT MATCHED THEN INSERT (n, "default") VALUES (y.n, y.k)
+Q INSERT INTO "default" (n, "default") VALUES (2, 21) ON CONFLICT (n) DO UPDATE SET "default" = excluded."default"
+Q SELECT n, "default" FROM "default" ORDER BY n
+Q PREPARE "default" AS WITH "default" AS (SELECT n FROM u) SELECT n FROM "default" ORDER BY n
+Q EXECUTE "default"
+Q DEALLOCATE "default"
+Q PREPARE "default" (int) AS SELECT max("default") AS m FROM "default" WHERE n > $1
+Q EXECUTE "default" (0)
+Q DEALLOCATE "default"
+Q BEGIN
+Q DECLARE "default" CURSOR FOR SELECT "default" FROM "default" ORDER BY "default"
+Q FETCH 1 FROM "default"
+Q CLOSE "default"
+Q SAVEPOINT "default"
+Q DELETE FROM "default" WHERE "default" > 0
+Q ROLLBACK TO SAVEPOINT "default"
+Q RELEASE SAVEPOINT "default"
+Q COMMIT
+Q SELECT count("default") AS m FROM "default"
+Q SELECT sum(n) OVER "default" AS m FROM "default" WINDOW "default" AS (ORDER BY "default") ORDER BY m
+Q CREATE VIEW vv AS SELECT x.n, y."default" FROM u x JOIN "default" y ON x.n = y.n
+Q SELECT "default" FROM vv
+Q DROP VIEW vv
+Q SET application_name = "default"
+Q SHOW application_name
+Q CREATE TEMP TABLE "default" (n int, "default" int)
+Q INSERT INTO "default" VALUES (77, 78)
+Q SELECT max("default") AS m FROM "default"
+Q WITH RECURSIVE "default"(n) AS (SELECT n FROM "default") SELECT n FROM "default"
+Q DROP TABLE "default"
+Q SELECT count(*) AS m FROM "default"
+Q DROP TABLE "default"
+# --- "case" ---
+Q CREATE TABLE "case" (n int PRIMARY KEY, "case" int)
+Q INSERT INTO "case" VALUES (1, 10), (2, 20)
+Q WITH RECURSIVE "case"(n) AS (SELECT n FROM "case") SELECT n FROM "case"
+Q WITH RECURSIVE "case" AS (SELECT n FROM "case") SELECT n FROM "case"
+Q WITH RECURSIVE "case"(n) AS (SELECT x.n FROM u x JOIN "case" y ON x.n = y.n) SELECT n FROM "case"
+Q WITH RECURSIVE "case"(n) AS (SELECT n FROM "case" UNION ALL SELECT n FROM d) SELECT n FROM "case"
+Q WITH RECURSIVE "case"(n) AS (SELECT 5 UNION ALL SELECT n + 1 FROM "case" WHERE n < 7) SELECT n FROM "case" ORDER BY n
+Q WITH RECURSIVE "case"(n) AS (SELECT n FROM d WHERE n = 1 UNION ALL SELECT x.n FROM d x JOIN "case" y ON x.p = y.n) SELECT n FROM "case" ORDER BY n
+Q WITH RECURSIVE "case"("case") AS (SELECT 1 UNION ALL SELECT "case" + 1 FROM "case" WHERE "case" < 3) SELECT "case" FROM "case" ORDER BY 1
+Q WITH RECURSIVE c(n) AS (SELECT n FROM "case" WHERE n = 1 UNION ALL SELECT c.n + 1 FROM c WHERE c.n < 3) SELECT n FROM c ORDER BY n
+Q WITH "case" AS (SELECT n FROM u) SELECT n FROM "case" ORDER BY n
+Q WITH "case" (n) AS (SELECT n FROM "case") SELECT n FROM "case" ORDER BY n
+Q WITH c AS (SELECT n FROM "case"), "case" AS (SELECT n FROM u) SELECT x.n FROM c x JOIN "case" y ON x.n = y.n
+Q CREATE TABLE ct AS WITH "case" AS (SELECT n FROM u) SELECT n FROM "case"
+Q SELECT n FROM ct ORDER BY n
+Q DROP TABLE ct
+Q SELECT max("case") AS m FROM "case" UNION ALL SELECT max("case") FROM "case"
+Q SELECT DISTINCT "case" AS m FROM "case" ORDER BY m
+Q UPDATE u SET k = 5 FROM "case" x WHERE u.n = x.n
+Q DELETE FROM "case" USING u WHERE u.n = "case".n
+Q DELETE FROM "case" x USING u WHERE u.n = x.n
+Q SELECT n, "case" FROM "case" ORDER BY n
+Q MERGE INTO "case" x USING u y ON x.n = y.n WHEN NOT MATCHED THEN INSERT (n, "case") VALUES (y.n, y.k)
+Q INSERT INTO "case" (n, "case") VALUES (2, 21) ON CONFLICT (n) DO UPDATE SET "case" = excluded."case"
+Q SELECT n, "case" FROM "case" ORDER BY n
+Q PREPARE "case" AS WITH "case" AS (SELECT n FROM u) SELECT n FROM "case" ORDER BY n
+Q EXECUTE "case"
+Q DEALLOCATE "case"
+Q PREPARE "case" (int) AS SELECT max("case") AS m FROM "case" WHERE n > $1
+Q EXECUTE "case" (0)
+Q DEALLOCATE "case"
+Q BEGIN
+Q DECLARE "case" CURSOR FOR SELECT "case" FROM "case" ORDER BY "case"
+Q FETCH 1 FROM "case"
+Q CLOSE "case"
+Q SAVEPOINT "case"
+Q DELETE FROM "case" WHERE "case" > 0
+Q ROLLBACK TO SAVEPOINT "case"
+Q RELEASE SAVEPOINT "case"
+Q COMMIT
+Q SELECT count("case") AS m FROM "case"
+Q SELECT sum(n) OVER "case" AS m FROM "case" WINDOW "case" AS (ORDER BY "case") ORDER BY m
+Q CREATE VIEW vv AS SELECT x.n, y."case" FROM u x JOIN "case" y ON x.n = y.n
+Q SELECT "case" FROM vv
+Q DROP VIEW vv
+Q SET application_name = "case"
+Q SHOW application_name
+Q CREATE TEMP TABLE "case" (n int, "case" int)
+Q INSERT INTO "case" VALUES (77, 78)
+Q SELECT max("case") AS m FROM "case"
+Q WITH RECURSIVE "case"(n) AS (SELECT n FROM "case") SELECT n FROM "case"
+Q DROP TABLE "case"
+Q SELECT count(*) AS m FROM "case"
+Q DROP TABLE "case"
+# --- "current_date" ---
+Q CREATE TABLE "current_date" (n int PRIMARY KEY, "current_date" int)
+Q INSERT INTO "current_date" VALUES (1, 10), (2, 20)
+Q WITH RECURSIVE "current_date"(n) AS (SELECT n FROM "current_date") SELECT n FROM "current_date"
+Q WITH RECURSIVE "current_date" AS (SELECT n FROM "current_date") SELECT n FROM "current_date"
+Q WITH RECURSIVE "current_date"(n) AS (SELECT x.n FROM u x JOIN "current_date" y ON x.n = y.n) SELECT n FROM "current_date"
+Q WITH RECURSIVE "current_date"(n) AS (SELECT n FROM "current_date" UNION ALL SELECT n FROM d) SELECT n FROM "current_date"
+Q WITH RECURSIVE "current_date"(n) AS (SELECT 5 UNION ALL SELECT n + 1 FROM "current_date" WHERE n < 7) SELECT n FROM "current_date" ORDER BY n
+Q WITH RECURSIVE "current_date"(n) AS (SELECT n FROM d WHERE n = 1 UNION ALL SELECT x.n FROM d x JOIN "current_date" y ON x.p = y.n) SELECT n FROM "current_date" ORDER BY n
+Q WITH RECURSIVE "current_date"("current_date") AS (SELECT 1 UNION ALL SELECT "current_date" + 1 FROM "current_date" WHERE "current_date" < 3) SELECT "current_date" FROM "current_date" ORDER BY 1
+Q WITH RECURSIVE c(n) AS (SELECT n FROM "current_date" WHERE n = 1 UNION ALL SELECT c.n + 1 FROM c WHERE c.n < 3) SELECT n FROM c ORDER BY n
+Q WITH "current_date" AS (SELECT n FROM u) SELECT n FROM "current_date" ORDER BY n
+Q WITH "current_date" (n) AS (SELECT n FROM "current_date") SELECT n FROM "current_date" ORDER BY n
+Q WITH c AS (SELECT n FROM "current_date"), "current_date" AS (SELECT n FROM u) SELECT x.n FROM c x JOIN "current_date" y ON x.n = y.n
+Q CREATE TABLE ct AS WITH "current_date" AS (SELECT n FROM u) SELECT n FROM "current_date"
+Q SELECT n FROM ct ORDER BY n
+Q DROP TABLE ct
+Q SELECT max("current_date") AS m FROM "current_date" UNION ALL SELECT max("current_date") FROM "current_date"
+Q SELECT DISTINCT "current_date" AS m FROM "current_date" ORDER BY m
+Q UPDATE u SET k = 5 FROM "current_date" x WHERE u.n = x.n
+Q DELETE FROM "current_date" USING u WHERE u.n = "current_date".n
+Q DELETE FROM "current_date" x USING u WHERE u.n = x.n
+Q SELECT n, "current_date" FROM "current_date" ORDER BY n
+Q MERGE INTO "current_date" x USING u y ON x.n = y.n WHEN NOT MATCHED THEN INSERT (n, "current_date") VALUES (y.n, y.k)
+Q INSERT INTO "current_date" (n, "current_date") VALUES (2, 21) ON CONFLICT (n) DO UPDATE SET "current_date" = excluded."current_date"
+Q SELECT n, "current_date" FROM "current_date" ORDER BY n
+Q PREPARE "current_date" AS WITH "current_date" AS (SELECT n FROM u) SELECT n FROM "current_date" ORDER BY n
+Q EXECUTE "current_date"
+Q DEALLOCATE "current_date"
+Q PREPARE "current_date" (int) AS SELECT max("current_date") AS m FROM "current_date" WHERE n > $1
+Q EXECUTE "current_date" (0)
+Q DEALLOCATE "current_date"
+Q BEGIN
+Q DECLARE "current_date" CURSOR FOR SELECT "current_date" FROM "current_date" ORDER BY "current_date"
+Q FETCH 1 FROM "current_date"
+Q CLOSE "current_date"
+Q SAVEPOINT "current_date"
+Q DELETE FROM "current_date" WHERE "current_date" > 0
+Q ROLLBACK TO SAVEPOINT "current_date"
+Q RELEASE SAVEPOINT "current_date"
+Q COMMIT
+Q SELECT count("current_date") AS m FROM "current_date"
+Q SELECT sum(n) OVER "current_date" AS m FROM "current_date" WINDOW "current_date" AS (ORDER BY "current_date") ORDER BY m
+Q CREATE VIEW vv AS SELECT x.n, y."current_date" FROM u x JOIN "current_date" y ON x.n = y.n
+Q SELECT "current_date" FROM vv
+Q DROP VIEW vv
+Q SET application_name = "current_date"
+Q SHOW application_name
+Q CREATE TEMP TABLE "current_date" (n int, "current_date" int)
+Q INSERT INTO "current_date" VALUES (77, 78)
+Q SELECT max("current_date") AS m FROM "current_date"
+Q WITH RECURSIVE "current_date"(n) AS (SELECT n FROM "current_date") SELECT n FROM "current_date"
+Q DROP TABLE "current_date"
+Q SELECT count(*) AS m FROM "current_date"
+Q DROP TABLE "current_date"
+# --- "current_time" ---
+Q CREATE TABLE "current_time" (n int PRIMARY KEY, "current_time" int)
+Q INSERT INTO "current_time" VALUES (1, 10), (2, 20)
+Q WITH RECURSIVE "current_time"(n) AS (SELECT n FROM "current_time") SELECT n FROM "current_time"
+Q WITH RECURSIVE "current_time" AS (SELECT n FROM "current_time") SELECT n FROM "current_time"
+Q WITH RECURSIVE "current_time"(n) AS (SELECT x.n FROM u x JOIN "current_time" y ON x.n = y.n) SELECT n FROM "current_time"
+Q WITH RECURSIVE "current_time"(n) AS (SELECT n FROM "current_time" UNION ALL SELECT n FROM d) SELECT n FROM "current_time"
+Q WITH RECURSIVE "current_time"(n) AS (SELECT 5 UNION ALL SELECT n + 1 FROM "current_time" WHERE n < 7) SELECT n FROM "current_time" ORDER BY n
+Q WITH RECURSIVE "current_time"(n) AS (SELECT n FROM d WHERE n = 1 UNION ALL SELECT x.n FROM d x JOIN "current_time" y ON x.p = y.n) SELECT n FROM "current_time" ORDER BY n
+Q WITH RECURSIVE "current_time"("current_time") AS (SELECT 1 UNION ALL SELECT "current_time" + 1 FROM "current_time" WHERE "current_time" < 3) SELECT "current_time" FROM "current_time" ORDER BY 1
+Q WITH RECURSIVE c(n) AS (SELECT n FROM "current_time" WHERE n = 1 UNION ALL SELECT c.n + 1 FROM c WHERE c.n < 3) SELECT n FROM c ORDER BY n
+Q WITH "current_time" AS (SELECT n FROM u) SELECT n FROM "current_time" ORDER BY n
+Q WITH "current_time" (n) AS (SELECT n FROM "current_time") SELECT n FROM "current_time" ORDER BY n
+Q WITH c AS (SELECT n FROM "current_time"), "current_time" AS (SELECT n FROM u) SELECT x.n FROM c x JOIN "current_time" y ON x.n = y.n
+Q CREATE TABLE ct AS WITH "current_time" AS (SELECT n FROM u) SELECT n FROM "current_time"
+Q SELECT n FROM ct ORDER BY n
+Q DROP TABLE ct
+Q SELECT max("current_time") AS m FROM "current_time" UNION ALL SELECT max("current_time") FROM "current_time"
+Q SELECT DISTINCT "current_time" AS m FROM "current_time" ORDER BY m
+Q UPDATE u SET k = 5 FROM "current_time" x WHERE u.n = x.n
+Q DELETE FROM "current_time" USING u WHERE u.n = "current_time".n
+Q DELETE FROM "current_time" x USING u WHERE u.n = x.n
+Q SELECT n, "current_time" FROM "current_time" ORDER BY n
+Q MERGE INTO "current_time" x USING u y ON x.n = y.n WHEN NOT MATCHED THEN INSERT (n, "current_time") VALUES (y.n, y.k)
+Q INSERT INTO "current_time" (n, "current_time") VALUES (2, 21) ON CONFLICT (n) DO UPDATE SET "current_time" = excluded."current_time"
+Q SELECT n, "current_time" FROM "current_time" ORDER BY n
+Q PREPARE "current_time" AS WITH "current_time" AS (SELECT n FROM u) SELECT n FROM "current_time" ORDER BY n
+Q EXECUTE "current_time"
+Q DEALLOCATE "current_time"
+Q PREPARE "current_time" (int) AS SELECT max("current_time") AS m FROM "current_time" WHERE n > $1
+Q EXECUTE "current_time" (0)
+Q DEALLOCATE "current_time"
+Q BEGIN
+Q DECLARE "current_time" CURSOR FOR SELECT "current_time" FROM "current_time" ORDER BY "current_time"
+Q FETCH 1 FROM "current_time"
+Q CLOSE "current_time"
+Q SAVEPOINT "current_time"
+Q DELETE FROM "current_time" WHERE "current_time" > 0
+Q ROLLBACK TO SAVEPOINT "current_time"
+Q RELEASE SAVEPOINT "current_time"
+Q COMMIT
+Q SELECT count("current_time") AS m FROM "current_time"
+Q SELECT sum(n) OVER "current_time" AS m FROM "current_time" WINDOW "current_time" AS (ORDER BY "current_time") ORDER BY m
+Q CREATE VIEW vv AS SELECT x.n, y."current_time" FROM u x JOIN "current_time" y ON x.n = y.n
+Q SELECT "current_time" FROM vv
+Q DROP VIEW vv
+Q SET application_name = "current_time"
+Q SHOW application_name
+Q CREATE TEMP TABLE "current_time" (n int, "current_time" int)
+Q INSERT INTO "current_time" VALUES (77, 78)
+Q SELECT max("current_time") AS m FROM "current_time"
+Q WITH RECURSIVE "current_time"(n) AS (SELECT n FROM "current_time") SELECT n FROM "current_time"
+Q DROP TABLE "current_time"
+Q SELECT count(*) AS m FROM "current_time"
+Q DROP TABLE "current_time"
+# --- "current_timestamp" ---
+Q CREATE TABLE "current_timestamp" (n int PRIMARY KEY, "current_timestamp" int)
+Q INSERT INTO "current_timestamp" VALUES (1, 10), (2, 20)
+Q WITH RECURSIVE "current_timestamp"(n) AS (SELECT n FROM "current_timestamp") SELECT n FROM "current_timestamp"
+Q WITH RECURSIVE "current_timestamp" AS (SELECT n FROM "current_timestamp") SELECT n FROM "current_timestamp"
+Q WITH RECURSIVE "current_timestamp"(n) AS (SELECT x.n FROM u x JOIN "current_timestamp" y ON x.n = y.n) SELECT n FROM "current_timestamp"
+Q WITH RECURSIVE "current_timestamp"(n) AS (SELECT n FROM "current_timestamp" UNION ALL SELECT n FROM d) SELECT n FROM "current_timestamp"
+Q WITH RECURSIVE "current_timestamp"(n) AS (SELECT 5 UNION ALL SELECT n + 1 FROM "current_timestamp" WHERE n < 7) SELECT n FROM "current_timestamp" ORDER BY n
+Q WITH RECURSIVE "current_timestamp"(n) AS (SELECT n FROM d WHERE n = 1 UNION ALL SELECT x.n FROM d x JOIN "current_timestamp" y ON x.p = y.n) SELECT n FROM "current_timestamp" ORDER BY n
+Q WITH RECURSIVE "current_timestamp"("current_timestamp") AS (SELECT 1 UNION ALL SELECT "current_timestamp" + 1 FROM "current_timestamp" WHERE "current_timestamp" < 3) SELECT "current_timestamp" FROM "current_timestamp" ORDER BY 1
+Q WITH RECURSIVE c(n) AS (SELECT n FROM "current_timestamp" WHERE n = 1 UNION ALL SELECT c.n + 1 FROM c WHERE c.n < 3) SELECT n FROM c ORDER BY n
+Q WITH "current_timestamp" AS (SELECT n FROM u) SELECT n FROM "current_timestamp" ORDER BY n
+Q WITH "current_timestamp" (n) AS (SELECT n FROM "current_timestamp") SELECT n FROM "current_timestamp" ORDER BY n
+Q WITH c AS (SELECT n FROM "current_timestamp"), "current_timestamp" AS (SELECT n FROM u) SELECT x.n FROM c x JOIN "current_timestamp" y ON x.n = y.n
+Q CREATE TABLE ct AS WITH "current_timestamp" AS (SELECT n FROM u) SELECT n FROM "current_timestamp"
+Q SELECT n FROM ct ORDER BY n
+Q DROP TABLE ct
+Q SELECT max("current_timestamp") AS m FROM "current_timestamp" UNION ALL SELECT max("current_timestamp") FROM "current_timestamp"
+Q SELECT DISTINCT "current_timestamp" AS m FROM "current_timestamp" ORDER BY m
+Q UPDATE u SET k = 5 FROM "current_timestamp" x WHERE u.n = x.n
+Q DELETE FROM "current_timestamp" USING u WHERE u.n = "current_timestamp".n
+Q DELETE FROM "current_timestamp" x USING u WHERE u.n = x.n
+Q SELECT n, "current_timestamp" FROM "current_timestamp" ORDER BY n
+Q MERGE INTO "current_timestamp" x USING u y ON x.n = y.n WHEN NOT MATCHED THEN INSERT (n, "current_timestamp") VALUES (y.n, y.k)
+Q INSERT INTO "current_timestamp" (n, "current_timestamp") VALUES (2, 21) ON CONFLICT (n) DO UPDATE SET "current_timestamp" = excluded."current_timestamp"
+Q SELECT n, "current_timestamp" FROM "current_timestamp" ORDER BY n
+Q PREPARE "current_timestamp" AS WITH "current_timestamp" AS (SELECT n FROM u) SELECT n FROM "current_timestamp" ORDER BY n
+Q EXECUTE "current_timestamp"
+Q DEALLOCATE "current_timestamp"
+Q PREPARE "current_timestamp" (int) AS SELECT max("current_timestamp") AS m FROM "current_timestamp" WHERE n > $1
+Q EXECUTE "current_timestamp" (0)
+Q DEALLOCATE "current_timestamp"
+Q BEGIN
+Q DECLARE "current_timestamp" CURSOR FOR SELECT "current_timestamp" FROM "current_timestamp" ORDER BY "current_timestamp"
+Q FETCH 1 FROM "current_timestamp"
+Q CLOSE "current_timestamp"
+Q SAVEPOINT "current_timestamp"
+Q DELETE FROM "current_timestamp" WHERE "current_timestamp" > 0
+Q ROLLBACK TO SAVEPOINT "current_timestamp"
+Q RELEASE SAVEPOINT "current_timestamp"
+Q COMMIT
+Q SELECT count("current_timestamp") AS m FROM "current_timestamp"
+Q SELECT sum(n) OVER "current_timestamp" AS m FROM "current_timestamp" WINDOW "current_timestamp" AS (ORDER BY "current_timestamp") ORDER BY m
+Q CREATE VIEW vv AS SELECT x.n, y."current_timestamp" FROM u x JOIN "current_timestamp" y ON x.n = y.n
+Q SELECT "current_timestamp" FROM vv
+Q DROP VIEW vv
+Q SET application_name = "current_timestamp"
+Q SHOW application_name
+Q CREATE TEMP TABLE "current_timestamp" (n int, "current_timestamp" int)
+Q INSERT INTO "current_timestamp" VALUES (77, 78)
+Q SELECT max("current_timestamp") AS m FROM "current_timestamp"
+Q WITH RECURSIVE "current_timestamp"(n) AS (SELECT n FROM "current_timestamp") SELECT n FROM "current_timestamp"
+Q DROP TABLE "current_timestamp"
+Q SELECT count(*) AS m FROM "current_timestamp"
+Q DROP TABLE "current_timestamp"
+# --- "localtime" ---
+Q CREATE TABLE "localtime" (n int PRIMARY KEY, "localtime" int)
+Q INSERT INTO "localtime" VALUES (1, 10), (2, 20)
+Q WITH RECURSIVE "localtime"(n) AS (SELECT n FROM "localtime") SELECT n FROM "localtime"
+Q WITH RECURSIVE "localtime" AS (SELECT n FROM "localtime") SELECT n FROM "localtime"
+Q WITH RECURSIVE "localtime"(n) AS (SELECT x.n FROM u x JOIN "localtime" y ON x.n = y.n) SELECT n FROM "localtime"
+Q WITH RECURSIVE "localtime"(n) AS (SELECT n FROM "localtime" UNION ALL SELECT n FROM d) SELECT n FROM "localtime"
+Q WITH RECURSIVE "localtime"(n) AS (SELECT 5 UNION ALL SELECT n + 1 FROM "localtime" WHERE n < 7) SELECT n FROM "localtime" ORDER BY n
+Q WITH RECURSIVE "localtime"(n) AS (SELECT n FROM d WHERE n = 1 UNION ALL SELECT x.n FROM d x JOIN "localtime" y ON x.p = y.n) SELECT n FROM "localtime" ORDER BY n
+Q WITH RECURSIVE "localtime"("localtime") AS (SELECT 1 UNION ALL SELECT "localtime" + 1 FROM "localtime" WHERE "localtime" < 3) SELECT "localtime" FROM "localtime" ORDER BY 1
+Q WITH RECURSIVE c(n) AS (SELECT n FROM "localtime" WHERE n = 1 UNION ALL SELECT c.n + 1 FROM c WHERE c.n < 3) SELECT n FROM c ORDER BY n
+Q WITH "localtime" AS (SELECT n FROM u) SELECT n FROM "localtime" ORDER BY n
+Q WITH "localtime" (n) AS (SELECT n FROM "localtime") SELECT n FROM "localtime" ORDER BY n
+Q WITH c AS (SELECT n FROM "localtime"), "localtime" AS (SELECT n FROM u) SELECT x.n FROM c x JOIN "localtime" y ON x.n = y.n
+Q CREATE TABLE ct AS WITH "localtime" AS (SELECT n FROM u) SELECT n FROM "localtime"
+Q SELECT n FROM ct ORDER BY n
+Q DROP TABLE ct
+Q SELECT max("localtime") AS m FROM "localtime" UNION ALL SELECT max("localtime") FROM "localtime"
+Q SELECT DISTINCT "localtime" AS m FROM "localtime" ORDER BY m
+Q UPDATE u SET k = 5 FROM "localtime" x WHERE u.n = x.n
+Q DELETE FROM "localtime" USING u WHERE u.n = "localtime".n
+Q DELETE FROM "localtime" x USING u WHERE u.n = x.n
+Q SELECT n, "localtime" FROM "localtime" ORDER BY n
+Q MERGE INTO "localtime" x USING u y ON x.n = y.n WHEN NOT MATCHED THEN INSERT (n, "localtime") VALUES (y.n, y.k)
+Q INSERT INTO "localtime" (n, "localtime") VALUES (2, 21) ON CONFLICT (n) DO UPDATE SET "localtime" = excluded."localtime"
+Q SELECT n, "localtime" FROM "localtime" ORDER BY n
+Q PREPARE "localtime" AS WITH "localtime" AS (SELECT n FROM u) SELECT n FROM "localtime" ORDER BY n
+Q EXECUTE "localtime"
+Q DEALLOCATE "localtime"
+Q PREPARE "localtime" (int) AS SELECT max("localtime") AS m FROM "localtime" WHERE n > $1
+Q EXECUTE "localtime" (0)
+Q DEALLOCATE "localtime"
+Q BEGIN
+Q DECLARE "localtime" CURSOR FOR SELECT "localtime" FROM "localtime" ORDER BY "localtime"
+Q FETCH 1 FROM "localtime"
+Q CLOSE "localtime"
+Q SAVEPOINT "localtime"
+Q DELETE FROM "localtime" WHERE "localtime" > 0
+Q ROLLBACK TO SAVEPOINT "localtime"
+Q RELEASE SAVEPOINT "localtime"
+Q COMMIT
+Q SELECT count("localtime") AS m FROM "localtime"
+Q SELECT sum(n) OVER "localtime" AS m FROM "localtime" WINDOW "localtime" AS (ORDER BY "localtime") ORDER BY m
+Q CREATE VIEW vv AS SELECT x.n, y."localtime" FROM u x JOIN "localtime" y ON x.n = y.n
+Q SELECT "localtime" FROM vv
+Q DROP VIEW vv
+Q SET application_name = "localtime"
+Q SHOW application_name
+Q CREATE TEMP TABLE "localtime" (n int, "localtime" int)
+Q INSERT INTO "localtime" VALUES (77, 78)
+Q SELECT max("localtime") AS m FROM "localtime"
+Q WITH RECURSIVE "localtime"(n) AS (SELECT n FROM "localtime") SELECT n FROM "localtime"
+Q DROP TABLE "localtime"
+Q SELECT count(*) AS m FROM "localtime"
+Q DROP TABLE "localtime"
+# --- "localtimestamp" ---
+Q CREATE TABLE "localtimestamp" (n int PRIMARY KEY, "localtimestamp" int)
+Q INSERT INTO "localtimestamp" VALUES (1, 10), (2, 20)
+Q WITH RECURSIVE "localtimestamp"(n) AS (SELECT n FROM "localtimestamp") SELECT n FROM "localtimestamp"
+Q WITH RECURSIVE "localtimestamp" AS (SELECT n FROM "localtimestamp") SELECT n FROM "localtimestamp"
+Q WITH RECURSIVE "localtimestamp"(n) AS (SELECT x.n FROM u x JOIN "localtimestamp" y ON x.n = y.n) SELECT n FROM "localtimestamp"
+Q WITH RECURSIVE "localtimestamp"(n) AS (SELECT n FROM "localtimestamp" UNION ALL SELECT n FROM d) SELECT n FROM "localtimestamp"
+Q WITH RECURSIVE "localtimestamp"(n) AS (SELECT 5 UNION ALL SELECT n + 1 FROM "localtimestamp" WHERE n < 7) SELECT n FROM "localtimestamp" ORDER BY n
+Q WITH RECURSIVE "localtimestamp"(n) AS (SELECT n FROM d WHERE n = 1 UNION ALL SELECT x.n FROM d x JOIN "localtimestamp" y ON x.p = y.n) SELECT n FROM "localtimestamp" ORDER BY n
+Q WITH RECURSIVE "localtimestamp"("localtimestamp") AS (SELECT 1 UNION ALL SELECT "localtimestamp" + 1 FROM "localtimestamp" WHERE "localtimestamp" < 3) SELECT "localtimestamp" FROM "localtimestamp" ORDER BY 1
+Q WITH RECURSIVE c(n) AS (SELECT n FROM "localtimestamp" WHERE n = 1 UNION ALL SELECT c.n + 1 FROM c WHERE c.n < 3) SELECT n FROM c ORDER BY n
+Q WITH "localtimestamp" AS (SELECT n FROM u) SELECT n FROM "localtimestamp" ORDER BY n
+Q WITH "localtimestamp" (n) AS (SELECT n FROM "localtimestamp") SELECT n FROM "localtimestamp" ORDER BY n
+Q WITH c AS (SELECT n FROM "localtimestamp"), "localtimestamp" AS (SELECT n FROM u) SELECT x.n FROM c x JOIN "localtimestamp" y ON x.n = y.n
+Q CREATE TABLE ct AS WITH "localtimestamp" AS (SELECT n FROM u) SELECT n FROM "localtimestamp"
+Q SELECT n FROM ct ORDER BY n
+Q DROP TABLE ct
+Q SELECT max("localtimestamp") AS m FROM "localtimestamp" UNION ALL SELECT max("localtimestamp") FROM "localtimestamp"
+Q SELECT DISTINCT "localtimestamp" AS m FROM "localtimestamp" ORDER BY m
+Q UPDATE u SET k = 5 FROM "localtimestamp" x WHERE u.n = x.n
+Q DELETE FROM "localtimestamp" USING u WHERE u.n = "localtimestamp".n
+Q DELETE FROM "localtimestamp" x USING u WHERE u.n = x.n
+Q SELECT n, "localtimestamp" FROM "localtimestamp" ORDER BY n
+Q MERGE INTO "localtimestamp" x USING u y ON x.n = y.n WHEN NOT MATCHED THEN INSERT (n, "localtimestamp") VALUES (y.n, y.k)
+Q INSERT INTO "localtimestamp" (n, "localtimestamp") VALUES (2, 21) ON CONFLICT (n) DO UPDATE SET "localtimestamp" = excluded."localtimestamp"
+Q SELECT n, "localtimestamp" FROM "localtimestamp" ORDER BY n
+Q PREPARE "localtimestamp" AS WITH "localtimestamp" AS (SELECT n FROM u) SELECT n FROM "localtimestamp" ORDER BY n
+Q EXECUTE "localtimestamp"
+Q DEALLOCATE "localtimestamp"
+Q PREPARE "localtimestamp" (int) AS SELECT max("localtimestamp") AS m FROM "localtimestamp" WHERE n > $1
+Q EXECUTE "localtimestamp" (0)
+Q DEALLOCATE "localtimestamp"
+Q BEGIN
+Q DECLARE "localtimestamp" CURSOR FOR SELECT "localtimestamp" FROM "localtimestamp" ORDER BY "localtimestamp"
+Q FETCH 1 FROM "localtimestamp"
+Q CLOSE "localtimestamp"
+Q SAVEPOINT "localtimestamp"
+Q DELETE FROM "localtimestamp" WHERE "localtimestamp" > 0
+Q ROLLBACK TO SAVEPOINT "localtimestamp"
+Q RELEASE SAVEPOINT "localtimestamp"
+Q COMMIT
+Q SELECT count("localtimestamp") AS m FROM "localtimestamp"
+Q SELECT sum(n) OVER "localtimestamp" AS m FROM "localtimestamp" WINDOW "localtimestamp" AS (ORDER BY "localtimestamp") ORDER BY m
+Q CREATE VIEW vv AS SELECT x.n, y."localtimestamp" FROM u x JOIN "localtimestamp" y ON x.n = y.n
+Q SELECT "localtimestamp" FROM vv
+Q DROP VIEW vv
+Q SET application_name = "localtimestamp"
+Q SHOW application_name
+Q CREATE TEMP TABLE "localtimestamp" (n int, "localtimestamp" int)
+Q INSERT INTO "localtimestamp" VALUES (77, 78)
+Q SELECT max("localtimestamp") AS m FROM "localtimestamp"
+Q WITH RECURSIVE "localtimestamp"(n) AS (SELECT n FROM "localtimestamp") SELECT n FROM "localtimestamp"
+Q DROP TABLE "localtimestamp"
+Q SELECT count(*) AS m FROM "localtimestamp"
+Q DROP TABLE "localtimestamp"
+# --- "only" ---
+Q CREATE TABLE "only" (n int PRIMARY KEY, "only" int)
+Q INSERT INTO "only" VALUES (1, 10), (2, 20)
+Q WITH RECURSIVE "only"(n) AS (SELECT n FROM "only") SELECT n FROM "only"
+Q WITH RECURSIVE "only" AS (SELECT n FROM "only") SELECT n FROM "only"
+Q WITH RECURSIVE "only"(n) AS (SELECT x.n FROM u x JOIN "only" y ON x.n = y.n) SELECT n FROM "only"
+Q WITH RECURSIVE "only"(n) AS (SELECT n FROM "only" UNION ALL SELECT n FROM d) SELECT n FROM "only"
+Q WITH RECURSIVE "only"(n) AS (SELECT 5 UNION ALL SELECT n + 1 FROM "only" WHERE n < 7) SELECT n FROM "only" ORDER BY n
+Q WITH RECURSIVE "only"(n) AS (SELECT n FROM d WHERE n = 1 UNION ALL SELECT x.n FROM d x JOIN "only" y ON x.p = y.n) SELECT n FROM "only" ORDER BY n
+Q WITH RECURSIVE "only"("only") AS (SELECT 1 UNION ALL SELECT "only" + 1 FROM "only" WHERE "only" < 3) SELECT "only" FROM "only" ORDER BY 1
+Q WITH RECURSIVE c(n) AS (SELECT n FROM "only" WHERE n = 1 UNION ALL SELECT c.n + 1 FROM c WHERE c.n < 3) SELECT n FROM c ORDER BY n
+Q WITH "only" AS (SELECT n FROM u) SELECT n FROM "only" ORDER BY n
+Q WITH "only" (n) AS (SELECT n FROM "only") SELECT n FROM "only" ORDER BY n
+Q WITH c AS (SELECT n FROM "only"), "only" AS (SELECT n FROM u) SELECT x.n FROM c x JOIN "only" y ON x.n = y.n
+Q CREATE TABLE ct AS WITH "only" AS (SELECT n FROM u) SELECT n FROM "only"
+Q SELECT n FROM ct ORDER BY n
+Q DROP TABLE ct
+Q SELECT max("only") AS m FROM "only" UNION ALL SELECT max("only") FROM "only"
+Q SELECT DISTINCT "only" AS m FROM "only" ORDER BY m
+Q UPDATE u SET k = 5 FROM "only" x WHERE u.n = x.n
+Q DELETE FROM "only" USING u WHERE u.n = "only".n
+Q DELETE FROM "only" x USING u WHERE u.n = x.n
+Q SELECT n, "only" FROM "only" ORDER BY n
+Q MERGE INTO "only" x USING u y ON x.n = y.n WHEN NOT MATCHED THEN INSERT (n, "only") VALUES (y.n, y.k)
+Q INSERT INTO "only" (n, "only") VALUES (2, 21) ON CONFLICT (n) DO UPDATE SET "only" = excluded."only"
+Q SELECT n, "only" FROM "only" ORDER BY n
+Q PREPARE "only" AS WITH "only" AS (SELECT n FROM u) SELECT n FROM "only" ORDER BY n
+Q EXECUTE "only"
+Q DEALLOCATE "only"
+Q PREPARE "only" (int) AS SELECT max("only") AS m FROM "only" WHERE n > $1
+Q EXECUTE "only" (0)
+Q DEALLOCATE "only"
+Q BEGIN
+Q DECLARE "only" CURSOR FOR SELECT "only" FROM "only" ORDER BY "only"
+Q FETCH 1 FROM "only"
+Q CLOSE "only"
+Q SAVEPOINT "only"
+Q DELETE FROM "only" WHERE "only" > 0
+Q ROLLBACK TO SAVEPOINT "only"
+Q RELEASE SAVEPOINT "only"
+Q COMMIT
+Q SELECT count("only") AS m FROM "only"
+Q SELECT sum(n) OVER "only" AS m FROM "only" WINDOW "only" AS (ORDER BY "only") ORDER BY m
+Q CREATE VIEW vv AS SELECT x.n, y."only" FROM u x JOIN "only" y ON x.n = y.n
+Q SELECT "only" FROM vv
+Q DROP VIEW vv
+Q SET application_name = "only"
+Q SHOW application_name
+Q CREATE TEMP TABLE "only" (n int, "only" int)
+Q INSERT INTO "only" VALUES (77, 78)
+Q SELECT max("only") AS m FROM "only"
+Q WITH RECURSIVE "only"(n) AS (SELECT n FROM "only") SELECT n FROM "only"
+Q DROP TABLE "only"
+Q SELECT count(*) AS m FROM "only"
+Q DROP TABLE "only"
+# --- "lateral" ---
+Q CREATE TABLE "lateral" (n int PRIMARY KEY, "lateral" int)
+Q INSERT INTO "lateral" VALUES (1, 10), (2, 20)
+Q WITH RECURSIVE "lateral"(n) AS (SELECT n FROM "lateral") SELECT n FROM "lateral"
+Q WITH RECURSIVE "lateral" AS (SELECT n FROM "lateral") SELECT n FROM "lateral"
+Q WITH RECURSIVE "lateral"(n) AS (SELECT x.n FROM u x JOIN "lateral" y ON x.n = y.n) SELECT n FROM "lateral"
+Q WITH RECURSIVE "lateral"(n) AS (SELECT n FROM "lateral" UNION ALL SELECT n FROM d) SELECT n FROM "lateral"
+Q WITH RECURSIVE "lateral"(n) AS (SELECT 5 UNION ALL SELECT n + 1 FROM "lateral" WHERE n < 7) SELECT n FROM "lateral" ORDER BY n
+Q WITH RECURSIVE "lateral"(n) AS (SELECT n FROM d WHERE n = 1 UNION ALL SELECT x.n FROM d x JOIN "lateral" y ON x.p = y.n) SELECT n FROM "lateral" ORDER BY n
+Q WITH RECURSIVE "lateral"("lateral") AS (SELECT 1 UNION ALL SELECT "lateral" + 1 FROM "lateral" WHERE "lateral" < 3) SELECT "lateral" FROM "lateral" ORDER BY 1
+Q WITH RECURSIVE c(n) AS (SELECT n FROM "lateral" WHERE n = 1 UNION ALL SELECT c.n + 1 FROM c WHERE c.n < 3) SELECT n FROM c ORDER BY n
+Q WITH "lateral" AS (SELECT n FROM u) SELECT n FROM "lateral" ORDER BY n
+Q WITH "lateral" (n) AS (SELECT n FROM "lateral") SELECT n FROM "lateral" ORDER BY n
+Q WITH c AS (SELECT n FROM "lateral"), "lateral" AS (SELECT n FROM u) SELECT x.n FROM c x JOIN "lateral" y ON x.n = y.n
+Q CREATE TABLE ct AS WITH "lateral" AS (SELECT n FROM u) SELECT n FROM "lateral"
+Q SELECT n FROM ct ORDER BY n
+Q DROP TABLE ct
+Q SELECT max("lateral") AS m FROM "lateral" UNION ALL SELECT max("lateral") FROM "lateral"
+Q SELECT DISTINCT "lateral" AS m FROM "lateral" ORDER BY m
+Q UPDATE u SET k = 5 FROM "lateral" x WHERE u.n = x.n
+Q DELETE FROM "lateral" USING u WHERE u.n = "lateral".n
+Q DELETE FROM "lateral" x USING u WHERE u.n = x.n
+Q SELECT n, "lateral" FROM "lateral" ORDER BY n
+Q MERGE INTO "lateral" x USING u y ON x.n = y.n WHEN NOT MATCHED THEN INSERT (n, "lateral") VALUES (y.n, y.k)
+Q INSERT INTO "lateral" (n, "lateral") VALUES (2, 21) ON CONFLICT (n) DO UPDATE SET "lateral" = excluded."lateral"
+Q SELECT n, "lateral" FROM "lateral" ORDER BY n
+Q PREPARE "lateral" AS WITH "lateral" AS (SELECT n FROM u) SELECT n FROM "lateral" ORDER BY n
+Q EXECUTE "lateral"
+Q DEALLOCATE "lateral"
+Q PREPARE "lateral" (int) AS SELECT max("lateral") AS m FROM "lateral" WHERE n > $1
+Q EXECUTE "lateral" (0)
+Q DEALLOCATE "lateral"
+Q BEGIN
+Q DECLARE "lateral" CURSOR FOR SELECT "lateral" FROM "lateral" ORDER BY "lateral"
+Q FETCH 1 FROM "lateral"
+Q CLOSE "lateral"
+Q SAVEPOINT "lateral"
+Q DELETE FROM "lateral" WHERE "lateral" > 0
+Q ROLLBACK TO SAVEPOINT "lateral"
+Q RELEASE SAVEPOINT "lateral"
+Q COMMIT
+Q SELECT count("lateral") AS m FROM "lateral"
+Q SELECT sum(n) OVER "lateral" AS m FROM "lateral" WINDOW "lateral" AS (ORDER BY "lateral") ORDER BY m
+Q CREATE VIEW vv AS SELECT x.n, y."lateral" FROM u x JOIN "lateral" y ON x.n = y.n
+Q SELECT "lateral" FROM vv
+Q DROP VIEW vv
+Q SET application_name = "lateral"
+Q SHOW application_name
+Q CREATE TEMP TABLE "lateral" (n int, "lateral" int)
+Q INSERT INTO "lateral" VALUES (77, 78)
+Q SELECT max("lateral") AS m FROM "lateral"
+Q WITH RECURSIVE "lateral"(n) AS (SELECT n FROM "lateral") SELECT n FROM "lateral"
+Q DROP TABLE "lateral"
+Q SELECT count(*) AS m FROM "lateral"
+Q DROP TABLE "lateral"
+# --- "join" ---
+Q CREATE TABLE "join" (n int PRIMARY KEY, "join" int)
+Q INSERT INTO "join" VALUES (1, 10), (2, 20)
+Q WITH RECURSIVE "join"(n) AS (SELECT n FROM "join") SELECT n FROM "join"
+Q WITH RECURSIVE "join" AS (SELECT n FROM "join") SELECT n FROM "join"
+Q WITH RECURSIVE "join"(n) AS (SELECT x.n FROM u x JOIN "join" y ON x.n = y.n) SELECT n FROM "join"
+Q WITH RECURSIVE "join"(n) AS (SELECT n FROM "join" UNION ALL SELECT n FROM d) SELECT n FROM "join"
+Q WITH RECURSIVE "join"(n) AS (SELECT 5 UNION ALL SELECT n + 1 FROM "join" WHERE n < 7) SELECT n FROM "join" ORDER BY n
+Q WITH RECURSIVE "join"(n) AS (SELECT n FROM d WHERE n = 1 UNION ALL SELECT x.n FROM d x JOIN "join" y ON x.p = y.n) SELECT n FROM "join" ORDER BY n
+Q WITH RECURSIVE "join"("join") AS (SELECT 1 UNION ALL SELECT "join" + 1 FROM "join" WHERE "join" < 3) SELECT "join" FROM "join" ORDER BY 1
+Q WITH RECURSIVE c(n) AS (SELECT n FROM "join" WHERE n = 1 UNION ALL SELECT c.n + 1 FROM c WHERE c.n < 3) SELECT n FROM c ORDER BY n
+Q WITH "join" AS (SELECT n FROM u) SELECT n FROM "join" ORDER BY n
+Q WITH "join" (n) AS (SELECT n FROM "join") SELECT n FROM "join" ORDER BY n
+Q WITH c AS (SELECT n FROM "join"), "join" AS (SELECT n FROM u) SELECT x.n FROM c x JOIN "join" y ON x.n = y.n
+Q CREATE TABLE ct AS WITH "join" AS (SELECT n FROM u) SELECT n FROM "join"
+Q SELECT n FROM ct ORDER BY n
+Q DROP TABLE ct
+Q SELECT max("join") AS m FROM "join" UNION ALL SELECT max("join") FROM "join"
+Q SELECT DISTINCT "join" AS m FROM "join" ORDER BY m
+Q UPDATE u SET k = 5 FROM "join" x WHERE u.n = x.n
+Q DELETE FROM "join" USING u WHERE u.n = "join".n
+Q DELETE FROM "join" x USING u WHERE u.n = x.n
+Q SELECT n, "join" FROM "join" ORDER BY n
+Q MERGE INTO "join" x USING u y ON x.n = y.n WHEN NOT MATCHED THEN INSERT (n, "join") VALUES (y.n, y.k)
+Q INSERT INTO "join" (n, "join") VALUES (2, 21) ON CONFLICT (n) DO UPDATE SET "join" = excluded."join"
+Q SELECT n, "join" FROM "join" ORDER BY n
+Q PREPARE "join" AS WITH "join" AS (SELECT n FROM u) SELECT n FROM "join" ORDER BY n
+Q EXECUTE "join"
+Q DEALLOCATE "join"
+Q PREPARE "join" (int) AS SELECT max("join") AS m FROM "join" WHERE n > $1
+Q EXECUTE "join" (0)
+Q DEALLOCATE "join"
+Q BEGIN
+Q DECLARE "join" CURSOR FOR SELECT "join" FROM "join" ORDER BY "join"
+Q FETCH 1 FROM "join"
+Q CLOSE "join"
+Q SAVEPOINT "join"
+Q DELETE FROM "join" WHERE "join" > 0
+Q ROLLBACK TO SAVEPOINT "join"
+Q RELEASE SAVEPOINT "join"
+Q COMMIT
+Q SELECT count("join") AS m FROM "join"
+Q SELECT sum(n) OVER "join" AS m FROM "join" WINDOW "join" AS (ORDER BY "join") ORDER BY m
+Q CREATE VIEW vv AS SELECT x.n, y."join" FROM u x JOIN "join" y ON x.n = y.n
+Q SELECT "join" FROM vv
+Q DROP VIEW vv
+Q SET application_name = "join"
+Q SHOW application_name
+Q CREATE TEMP TABLE "join" (n int, "join" int)
+Q INSERT INTO "join" VALUES (77, 78)
+Q SELECT max("join") AS m FROM "join"
+Q WITH RECURSIVE "join"(n) AS (SELECT n FROM "join") SELECT n FROM "join"
+Q DROP TABLE "join"
+Q SELECT count(*) AS m FROM "join"
+Q DROP TABLE "join"
+# --- "using" ---
+Q CREATE TABLE "using" (n int PRIMARY KEY, "using" int)
+Q INSERT INTO "using" VALUES (1, 10), (2, 20)
+Q WITH RECURSIVE "using"(n) AS (SELECT n FROM "using") SELECT n FROM "using"
+Q WITH RECURSIVE "using" AS (SELECT n FROM "using") SELECT n FROM "using"
+Q WITH RECURSIVE "using"(n) AS (SELECT x.n FROM u x JOIN "using" y ON x.n = y.n) SELECT n FROM "using"
+Q WITH RECURSIVE "using"(n) AS (SELECT n FROM "using" UNION ALL SELECT n FROM d) SELECT n FROM "using"
+Q WITH RECURSIVE "using"(n) AS (SELECT 5 UNION ALL SELECT n + 1 FROM "using" WHERE n < 7) SELECT n FROM "using" ORDER BY n
+Q WITH RECURSIVE "using"(n) AS (SELECT n FROM d WHERE n = 1 UNION ALL SELECT x.n FROM d x JOIN "using" y ON x.p = y.n) SELECT n FROM "using" ORDER BY n
+Q WITH RECURSIVE "using"("using") AS (SELECT 1 UNION ALL SELECT "using" + 1 FROM "using" WHERE "using" < 3) SELECT "using" FROM "using" ORDER BY 1
+Q WITH RECURSIVE c(n) AS (SELECT n FROM "using" WHERE n = 1 UNION ALL SELECT c.n + 1 FROM c WHERE c.n < 3) SELECT n FROM c ORDER BY n
+Q WITH "using" AS (SELECT n FROM u) SELECT n FROM "using" ORDER BY n
+Q WITH "using" (n) AS (SELECT n FROM "using") SELECT n FROM "using" ORDER BY n
+Q WITH c AS (SELECT n FROM "using"), "using" AS (SELECT n FROM u) SELECT x.n FROM c x JOIN "using" y ON x.n = y.n
+Q CREATE TABLE ct AS WITH "using" AS (SELECT n FROM u) SELECT n FROM "using"
+Q SELECT n FROM ct ORDER BY n
+Q DROP TABLE ct
+Q SELECT max("using") AS m FROM "using" UNION ALL SELECT max("using") FROM "using"
+Q SELECT DISTINCT "using" AS m FROM "using" ORDER BY m
+Q UPDATE u SET k = 5 FROM "using" x WHERE u.n = x.n
+Q DELETE FROM "using" USING u WHERE u.n = "using".n
+Q DELETE FROM "using" x USING u WHERE u.n = x.n
+Q SELECT n, "using" FROM "using" ORDER BY n
+Q MERGE INTO "using" x USING u y ON x.n = y.n WHEN NOT MATCHED THEN INSERT (n, "using") VALUES (y.n, y.k)
+Q INSERT INTO "using" (n, "using") VALUES (2, 21) ON CONFLICT (n) DO UPDATE SET "using" = excluded."using"
+Q SELECT n, "using" FROM "using" ORDER BY n
+Q PREPARE "using" AS WITH "using" AS (SELECT n FROM u) SELECT n FROM "using" ORDER BY n
+Q EXECUTE "using"
+Q DEALLOCATE "using"
+Q PREPARE "using" (int) AS SELECT max("using") AS m FROM "using" WHERE n > $1
+Q EXECUTE "using" (0)
+Q DEALLOCATE "using"
+Q BEGIN
+Q DECLARE "using" CURSOR FOR SELECT "using" FROM "using" ORDER BY "using"
+Q FETCH 1 FROM "using"
+Q CLOSE "using"
+Q SAVEPOINT "using"
+Q DELETE FROM "using" WHERE "using" > 0
+Q ROLLBACK TO SAVEPOINT "using"
+Q RELEASE SAVEPOINT "using"
+Q COMMIT
+Q SELECT count("using") AS m FROM "using"
+Q SELECT sum(n) OVER "using" AS m FROM "using" WINDOW "using" AS (ORDER BY "using") ORDER BY m
+Q CREATE VIEW vv AS SELECT x.n, y."using" FROM u x JOIN "using" y ON x.n = y.n
+Q SELECT "using" FROM vv
+Q DROP VIEW vv
+Q SET application_name = "using"
+Q SHOW application_name
+Q CREATE TEMP TABLE "using" (n int, "using" int)
+Q INSERT INTO "using" VALUES (77, 78)
+Q SELECT max("using") AS m FROM "using"
+Q WITH RECURSIVE "using"(n) AS (SELECT n FROM "using") SELECT n FROM "using"
+Q DROP TABLE "using"
+Q SELECT count(*) AS m FROM "using"
+Q DROP TABLE "using"
