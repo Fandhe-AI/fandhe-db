@@ -370,6 +370,54 @@ fn open_limited(path: &Path) -> EngineCore {
     EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
 }
 
+/// 改名する列が、一意キーの 1 つの役割（制約・索引の素の列・式の中・述語）でだけ使われる表でも引き継ぐ。
+#[test]
+fn a_column_with_a_single_role_is_carried() {
+    let expression = "CREATE UNIQUE INDEX ux_i ON ux (k, (lower(v)))";
+    let partial = "CREATE UNIQUE INDEX ux_i ON ux (k) WHERE a > 0";
+    let constraint = "ALTER TABLE ux ADD CONSTRAINT ux_c UNIQUE (k)";
+    for (declare, column) in [
+        (expression, "k"),
+        (expression, "v"),
+        (partial, "k"),
+        (partial, "a"),
+        (constraint, "k"),
+        (constraint, "id"),
+    ] {
+        let path = unique_db_path("uniq-rename-single-role");
+        let _g = CleanupGuard(path.clone());
+        let values: Vec<String> = (1..=ROWS)
+            .map(|i| format!("({i}, {i}, {i}, 'V{i}')"))
+            .collect();
+        run(
+            &path,
+            &[
+                "CREATE TABLE ux (id INT PRIMARY KEY, a INT, k INT, v TEXT)",
+                declare,
+                &format!("INSERT INTO ux (id, a, k, v) VALUES {}", values.join(", ")),
+                &format!("ALTER TABLE ux RENAME COLUMN {column} TO renamed"),
+            ],
+        );
+        plant_sentinel(&path, "ux", "t1");
+        let columns = ["id", "a", "k", "v"].map(|c| if c == column { "renamed" } else { c });
+        let insert =
+            |values: &str| format!("INSERT INTO ux ({}) VALUES ({values})", columns.join(", "));
+        {
+            let core = open_limited(&path);
+            let case = format!("{declare} / {column}");
+            exec(&core, "t1", &insert("1000, 1000, 1000, 'n'")).expect(&case);
+            for duplicate in ["1001, 7, 7, 'V7'", "7, 1001, 1001, 'm'"] {
+                let got = exec(&core, "t1", &insert(duplicate));
+                assert_eq!(got, Err("23505".to_string()), "{case}: {duplicate}");
+            }
+        }
+        assert!(
+            has_sentinel(&entries(&path, "t1")),
+            "{declare} / {column}: the index was rebuilt"
+        );
+    }
+}
+
 /// 変更ログの上限を超える大きさの索引でも、改名の後に 1 行の `INSERT`・`UPDATE`・`DELETE` ができる。
 #[test]
 fn writes_after_a_rename_fit_the_change_log_limit() {

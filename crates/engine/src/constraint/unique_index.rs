@@ -435,12 +435,12 @@ where
             .range::<(&str, u64)>((start, end))
             .map_err(storage_error)?;
         for (done, entry) in iter.enumerate() {
-            check_progress(index_table, done)?;
             let (k, v) = entry.map_err(storage_error)?;
             let (key_tenant, id) = split_row_key(k.value());
             if key_tenant != tenant_id {
                 break;
             }
+            check_progress(index_table, done)?;
             if written_ids.contains(&id) {
                 // 今回の書き込み対象は `check_and_update` 側で処理する。
                 continue;
