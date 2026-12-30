@@ -129,7 +129,8 @@ pub struct HnswBuildProfile {
     /// `build_with_threads_observed` 呼び出し全体の壁時間（上記各段の合計
     /// より長くなり得る——検証・エラー分岐等の測定対象外区間を含むため）。
     pub total: std::time::Duration,
-    /// 並列フェーズの各ワーカースレッドの観測値。縮退経路では空。
+    /// 並列フェーズの各ワーカーの観測値。縮退経路では空。OS がスレッドを作れなかった場合は、
+    /// 作れた本数に呼び出し元で実行した 1 件を加えた件数になる。
     pub workers: Vec<HnswWorkerStats>,
     /// `repair_reachability` 内訳統計（Issue #447 追記: 修復対象ノード数・
     /// 反復回数の観測フック。`repair_reachability` フィールド（壁時間の
@@ -4324,34 +4325,44 @@ fn nearest_reachable(
 
     let chunk_len = reachable.len().div_ceil(workers).max(1);
     let first_error: std::sync::Mutex<Option<HnswError>> = std::sync::Mutex::new(None);
-    let (any_panicked, locals): (bool, Vec<Option<(u32, f32)>>) = std::thread::scope(|scope| {
-        let mut handles = Vec::new();
-        for chunk in reachable.chunks(chunk_len) {
-            let first_error_ref = &first_error;
-            handles.push(scope.spawn(move || -> Option<(u32, f32)> {
-                match nearest_reachable_scan(metric, vectors, dim, query, chunk) {
-                    Ok(best) => best,
-                    Err(e) => {
-                        let mut fe = first_error_ref
-                            .lock()
-                            .unwrap_or_else(|poison| poison.into_inner());
-                        if fe.is_none() {
-                            *fe = Some(e);
-                        }
-                        None
-                    }
+    let scan = |chunk: &[u32]| -> Option<(u32, f32)> {
+        match nearest_reachable_scan(metric, vectors, dim, query, chunk) {
+            Ok(best) => best,
+            Err(e) => {
+                let mut fe = first_error
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                if fe.is_none() {
+                    *fe = Some(e);
                 }
-            }));
+                None
+            }
+        }
+    };
+    let (any_panicked, locals): (bool, Vec<Option<(u32, f32)>>) = std::thread::scope(|scope| {
+        let scan = &scan;
+        let mut handles = Vec::new();
+        let mut inline = None;
+        for (index, chunk) in reachable.chunks(chunk_len).enumerate() {
+            match crate::parallel_search::spawn_scoped(scope, move || scan(chunk)) {
+                Ok(handle) => handles.push(handle),
+                Err(_) => {
+                    // 作れなかった区画以降の全候補を呼び出し元で走査する。
+                    let offset = index.saturating_mul(chunk_len);
+                    let rest = reachable.get(offset..).unwrap_or(&[]);
+                    inline = Some(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                        || scan(rest),
+                    )));
+                    break;
+                }
+            }
         }
         let mut any_panicked = false;
         let mut locals = Vec::with_capacity(handles.len());
-        for h in handles {
-            match h.join() {
+        for result in handles.into_iter().map(|h| h.join()).chain(inline) {
+            match result {
                 Ok(v) => locals.push(v),
-                Err(_) => {
-                    any_panicked = true;
-                    locals.push(None);
-                }
+                Err(_) => any_panicked = true,
             }
         }
         (any_panicked, locals)
@@ -7499,6 +7510,34 @@ mod tests {
             after_parallel > after_sequential,
             "workers>=2 の呼び出しで並列分岐が実際に起動しているはず（非 vacuous 性の検証）"
         );
+
+        // 生成失敗の注入（Issue #4660）。起動回数の検査と競合しないよう同じ試験で行う。
+        assert_nearest_scans_every_candidate_when_spawn_fails();
+    }
+
+    /// ワーカースレッドを作れなくても残りの候補を呼び出し元で走査することを確かめる
+    /// （最良の候補を末尾の区画に置き、区画を落とせば結果が変わる形にする）。
+    fn assert_nearest_scans_every_candidate_when_spawn_fails() {
+        let dim = 8usize;
+        let n = 1_003usize;
+        let mut vectors = gen_corpus(0x0053_5041_574E_u64, dim, n);
+        let query: Vec<f32> = vectors[..dim].to_vec();
+        for (v, q) in vectors[(n - 1) * dim..].iter_mut().zip(&query) {
+            *v = q * 100.0;
+        }
+        let reachable: Vec<u32> = (1..n as u32).collect();
+        let run = |workers| {
+            nearest_reachable(HnswMetric::default(), &vectors, dim, 0, &reachable, workers)
+                .expect("nearest_reachable must succeed")
+        };
+        let sequential = run(1);
+        assert_eq!(sequential.map(|(id, _)| id), Some(n as u32 - 1));
+        for successes in [0usize, 1, 3] {
+            let (got, injected) =
+                crate::parallel_search::spawn_fault::with_successes(successes, || run(4));
+            assert_eq!(injected, 1);
+            assert_eq!(got, sequential, "successes={successes}");
+        }
     }
 
     /// 全ノード挿入後・修復前の `GraphBuilder` を組み立てるテスト専用ヘルパ
