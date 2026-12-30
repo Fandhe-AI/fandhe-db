@@ -63,6 +63,7 @@ fn prev_ends_expression(tokens: &[Token], i: usize) -> bool {
             | Token::QuotedBoolWord(_)
             | Token::QuotedNull(_)
             | Token::SessionValue(_)
+            | Token::TimeValue(_)
             | Token::Param(_)
             | Token::Punct(')' | ']'),
         ) => true,

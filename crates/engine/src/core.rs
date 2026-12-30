@@ -229,6 +229,9 @@ mod view_stored_distinct_on_tests;
 // 裸の `user` 等を名前として保存した定義の互換性（SQL-39・Issue #4609）。
 #[cfg(test)]
 mod session_word_stored_body_tests;
+// 日時の語と同じ綴りの名前・裸の値を持つ保存済みの本文（SQL-37・Issue #4636）。
+#[cfg(test)]
+mod time_word_stored_body_tests;
 // 別名なしの `CASE` を持つ保存済みビュー本文の互換性（SQL-26・Issue #4608）。
 #[cfg(test)]
 mod view_stored_case_name_tests;
@@ -11501,7 +11504,7 @@ impl EngineCore {
                 return Err(crate::sql::allowlist::SqlSurfaceError::UndefinedParameter { param });
             }
             // 簡易クエリの `begin_copy`（印なしの `tokenize`）と同じ字句に揃えるため、引用付きの
-            // `NULL`／`ARRAY`／SQL 値関数予約語（`QuotedNull`）もすべて `Ident` へ戻す
+            // `NULL`／`ARRAY` 等（`QuotedNull`）もすべて `Ident` へ戻す
             // （`demote_quoted_null` は引用付き `ARRAY` を残し、表名・列名 `"array"` が 42601 になる）。
             let copy_tokens: Vec<crate::sql::lexer::Token> = tokens
                 .iter()

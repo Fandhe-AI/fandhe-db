@@ -1044,7 +1044,7 @@ GRANT a, dep TO op WITH ADMIN TRUE; GRANT cr2, plain TO op WITH SET TRUE;
 
 ### 引用の印の仕組みを共有しなかった理由
 
-`"current_date"` 等は、引用付きの語に印（`Token::QuotedNull`）を付ける仕組みで区別している。5 語にも同じ仕組みを使うと、`Token::Ident` だけを見る既存の処理が引用付きの名前を読み落とす。集合演算の枝が `"user"` を値と読む、`MERGE` の対象名しだいで元の表が別の SCHEMA に解決される、PL/pgSQL の変数と列の曖昧さを検出しない、といった誤読がエラーにならずに起きた。`user` は列名・表名として普通に使われるため影響が大きい。印を裸の語の側に置くと、印を知らない処理は拒否に倒れる。
+`"current_date"` 等は、当時は引用付きの語に印（`Token::QuotedNull`）を付ける仕組みで区別していた（#4636 で、5 語と同じく裸の値の側の `Token::TimeValue` に改めた。[datetime-scalar-functions.md](datetime-scalar-functions.md)「実装記録（#4636）」）。5 語にも同じ仕組みを使うと、`Token::Ident` だけを見る既存の処理が引用付きの名前を読み落とす。集合演算の枝が `"user"` を値と読む、`MERGE` の対象名しだいで元の表が別の SCHEMA に解決される、PL/pgSQL の変数と列の曖昧さを検出しない、といった誤読がエラーにならずに起きた。`user` は列名・表名として普通に使われるため影響が大きい。印を裸の語の側に置くと、印を知らない処理は拒否に倒れる。
 
 ### 受理する位置
 

@@ -146,6 +146,7 @@ fn ends_expression(prev: Option<&Token>) -> bool {
             Token::Number(_)
             | Token::StringLiteral(_)
             | Token::QuotedBoolWord(_)
+            | Token::TimeValue(_)
             | Token::Punct(')' | ']'),
         ) => true,
         _ => false,
@@ -389,7 +390,9 @@ fn column_ref_candidates(item: &[Token]) -> Vec<&str> {
     item.iter()
         .enumerate()
         .filter_map(|(i, t)| {
-            let Token::Ident(n) = t else { return None };
+            let (Token::Ident(n) | Token::TimeValue(n)) = t else {
+                return None;
+            };
             let next_is_call = matches!(item.get(i.saturating_add(1)), Some(Token::Punct('(')));
             let prev = i.checked_sub(1).and_then(|j| item.get(j));
             let after_as = matches!(prev, Some(Token::Ident(p)) if p.eq_ignore_ascii_case("AS"));
@@ -422,6 +425,29 @@ fn column_ref_candidates(item: &[Token]) -> Vec<&str> {
             (!(next_is_call || after_as || after_cast || reserved)).then_some(n.as_str())
         })
         .collect()
+}
+
+/// 本文に積む窓キーのトークン。裸の日時の語で書かれたキーは分類を保って値と読ませる。
+/// 同じ語が引用付き（名前）と裸の両方で現れる形は、AST から区別できないので拒否する。
+fn window_key_token(key: &str, list: &[ListItem<'_>]) -> Result<Token, SqlSurfaceError> {
+    let (mut bare, mut named) = (false, false);
+    for it in list {
+        let ListItem::Window(tokens, _) = it else {
+            continue;
+        };
+        for t in tokens {
+            match t {
+                Token::TimeValue(w) if w.eq_ignore_ascii_case(key) => bare = true,
+                Token::Ident(w) if w.eq_ignore_ascii_case(key) => named = true,
+                _ => {}
+            }
+        }
+    }
+    match (bare, named) {
+        (true, true) => Err(hoist_unsupported()),
+        (true, false) => Ok(Token::TimeValue(key.to_string())),
+        _ => Ok(ident(key)),
+    }
 }
 
 /// 集計 SELECT と窓項目の併用を [`Statement::BufferedView`]（`origin = GroupedWindow`）へ振り分ける。
@@ -600,7 +626,7 @@ pub(super) fn try_build(
     for (j, k) in keys.iter().enumerate() {
         push_sep(&mut body, &mut body_items);
         body.extend([
-            ident(k),
+            window_key_token(k, &list)?,
             ident("AS"),
             ident(&format!("{KEY_ALIAS_PREFIX}{j}")),
         ]);

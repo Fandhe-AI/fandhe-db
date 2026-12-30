@@ -111,11 +111,6 @@ fn is_literal_word(n: &str) -> bool {
         .any(|w| n.eq_ignore_ascii_case(w))
 }
 
-/// 括弧なしで書ける SQL 値関数（`CURRENT_DATE` 等）か。列名ではないので列探索・未知列判定から除外する。
-fn is_value_function_keyword(n: &str) -> bool {
-    crate::sql::lexer::is_value_function_keyword(n)
-}
-
 fn find_col<'a>(cols: &'a [String], name: &str) -> Option<&'a String> {
     cols.iter().find(|c| c.eq_ignore_ascii_case(name))
 }
@@ -398,11 +393,7 @@ where
                 });
             }
             Token::Ident(n) if depth == 0 => {
-                if is_syntax_word(n)
-                    || is_literal_word(n)
-                    || is_value_function_keyword(n)
-                    || is_non_column_position(body, i)
-                {
+                if is_syntax_word(n) || is_literal_word(n) || is_non_column_position(body, i) {
                     continue;
                 }
                 // ORDER BY の裸の出力別名は左側・内側の列探索へ進まず確定する。
@@ -564,9 +555,7 @@ fn qualify_bare(
 pub(crate) fn is_column_ref(tokens: &[Token]) -> bool {
     match tokens {
         [Token::QualifiedIdent { .. }] => true,
-        [Token::Ident(n)] => {
-            !is_syntax_word(n) && !is_literal_word(n) && !is_value_function_keyword(n)
-        }
+        [Token::Ident(n)] => !is_syntax_word(n) && !is_literal_word(n),
         _ => false,
     }
 }
@@ -641,9 +630,7 @@ where
                 column: col,
             })
         }
-        [Token::Ident(n)]
-            if !is_syntax_word(n) && !is_literal_word(n) && !is_value_function_keyword(n) =>
-        {
+        [Token::Ident(n)] if !is_syntax_word(n) && !is_literal_word(n) => {
             let mut hit: Option<LateralOuterRef> = None;
             let mut all_known = true;
             let mut first_unknown: Option<usize> = None;
@@ -849,7 +836,6 @@ fn check_dropped_conjunct(
                 if parse_lateral_ref_placeholder(n).is_some()
                     || is_syntax_word(n)
                     || is_literal_word(n)
-                    || is_value_function_keyword(n)
                     || is_non_column_position(toks, i)
                 {
                     continue;

@@ -142,13 +142,10 @@ pub(crate) fn int_magnitude_beyond_fold_range(magnitude: u64) -> bool {
     u128::from(magnitude) >= MAX_EXACT_F64 as u128
 }
 
-/// 揮発性・セッション依存の SQL 値関数名（定数畳み込み対象外。`42601`）。
+/// 揮発性・セッション依存の SQL 値関数名（定数畳み込み対象外。`42601`）。日時の語は含めない。
+/// 値として書いた裸の語は字句解析が値のトークンにして `Expr::ValueFunction` になるので、`Expr::Ident` で
+/// 届くのは引用付きの名前だけ（SQL-37 ポインタ）。
 const VALUE_FUNCTION_NAMES: &[&str] = &[
-    "CURRENT_TIMESTAMP",
-    "CURRENT_DATE",
-    "CURRENT_TIME",
-    "LOCALTIMESTAMP",
-    "LOCALTIME",
     "CURRENT_USER",
     "SESSION_USER",
     "USER",
@@ -1215,9 +1212,13 @@ mod tests {
     }
 
     #[test]
+    // intentional: docs/design/datetime-scalar-functions.md
     fn rejects_volatile_and_udf_with_42601() {
         for e in [
-            Expr::Ident("CURRENT_TIMESTAMP".into()),
+            Expr::ValueFunction {
+                kind: crate::sql::udf_call::ValueFunctionKind::CurrentTimestamp,
+                precision: None,
+            },
             call("now", vec![]),
             call("my_udf", vec![num("1")]),
         ] {
@@ -1229,6 +1230,11 @@ mod tests {
                 "{e:?}"
             );
         }
+        // 日時の語が `Ident` で届くのは引用付きの名前だけなので、列名として扱う。
+        assert!(matches!(
+            fold_const_literal(&Expr::Ident("current_timestamp".into())),
+            Err(SqlSurfaceError::UndefinedColumn { .. })
+        ));
         assert!(matches!(
             fold_const_literal(&Expr::Ident("true".into())),
             Err(SqlSurfaceError::FeatureNotSupported { .. })

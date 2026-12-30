@@ -256,7 +256,7 @@ impl<'a> Parser<'a> {
             let mut depth: usize = 1;
             let mut idx = start;
             let end = loop {
-                match self.tokens.get(idx) {
+                match self.tok(idx) {
                     None => {
                         return Err(SqlSurfaceError::unsupported(
                             "unterminated subquery in MERGE USING",

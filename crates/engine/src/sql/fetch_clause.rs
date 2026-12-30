@@ -83,6 +83,7 @@ pub(crate) fn follows_operand(prev: Option<&Token>) -> bool {
                 | Token::QuotedBoolWord(_)
                 | Token::QuotedNull(_)
                 | Token::SessionValue(_)
+                | Token::TimeValue(_)
                 | Token::QuotedCollationName(_)
                 | Token::Punct(')' | ']')
         )
@@ -390,7 +391,7 @@ mod tests {
 
     #[test]
     fn quoted_value_function_name_is_operand_end() {
-        // 引用付きの値関数名（`"current_date"` 等）は QuotedNull になるが識別子の終端
+        // 引用付きの日時の語（`"current_date"` 等）は名前で、識別子の終端
         same(
             "SELECT id FROM q ORDER BY \"current_date\" FETCH FIRST 2 ROWS ONLY",
             "SELECT id FROM q ORDER BY \"current_date\" LIMIT 2",
