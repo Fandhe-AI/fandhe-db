@@ -3235,6 +3235,11 @@ fn check_buffered_view_collations(
     }
     let mut names = Vec::new();
     buffered_body_tables(&view.body, &mut names);
+    for item in view.array_subqueries.iter().flat_map(|p| &p.items) {
+        if let Some(lookup) = &item.lookup {
+            buffered_body_tables(&lookup.body, &mut names);
+        }
+    }
     let schemas = table_schemas_in(read_txn, &names)?;
     let collated = schemas.values().any(|schema| {
         schema
@@ -17525,6 +17530,8 @@ impl EngineCore {
                     | crate::sql::allowlist::BufferedOrigin::MaterializedCte
                     | crate::sql::allowlist::BufferedOrigin::SelectSrf
                     | crate::sql::allowlist::BufferedOrigin::JoinWindow => writer,
+                    // DDL を積んだ Tx の中は実行側が受けない（共有 write txn から束縛しない）。
+                    crate::sql::allowlist::BufferedOrigin::ArraySubquery => None,
                     // Issue #3769: 評価後射影形ビューの本文も共有 write txn で束縛する（matview の葉は導出しない）。
                     crate::sql::allowlist::BufferedOrigin::View
                         if !matches!(validated.body.as_ref(), Statement::MaterializedView(_)) =>
@@ -17548,7 +17555,8 @@ impl EngineCore {
                         crate::sql::allowlist::BufferedOrigin::View
                         | crate::sql::allowlist::BufferedOrigin::MaterializedCte
                         | crate::sql::allowlist::BufferedOrigin::FunctionScan
-                        | crate::sql::allowlist::BufferedOrigin::JoinWindow => &[],
+                        | crate::sql::allowlist::BufferedOrigin::JoinWindow
+                        | crate::sql::allowlist::BufferedOrigin::ArraySubquery => &[],
                     },
                     // 本文の `LIMIT` は外側の設定値と連動させず独立した既定値で検証する
                     // （result-limits-cli.md の「内側 LIMIT は連動しない」）。具体化 CTE
@@ -17558,7 +17566,8 @@ impl EngineCore {
                         | crate::sql::allowlist::BufferedOrigin::GroupedWindow
                         | crate::sql::allowlist::BufferedOrigin::FunctionScan
                         | crate::sql::allowlist::BufferedOrigin::SelectSrf
-                        | crate::sql::allowlist::BufferedOrigin::JoinWindow => *limits,
+                        | crate::sql::allowlist::BufferedOrigin::JoinWindow
+                        | crate::sql::allowlist::BufferedOrigin::ArraySubquery => *limits,
                         crate::sql::allowlist::BufferedOrigin::View => {
                             crate::result_limits::ResultLimits::default()
                         }
@@ -17568,13 +17577,45 @@ impl EngineCore {
                     body_writer,
                 )?;
                 match body_columns {
-                    Some(cols) => {
+                    Some(mut cols) => {
+                        let names = validated
+                            .array_subqueries
+                            .as_ref()
+                            .map(|arrays| arrays.output_names(&cols));
+                        if let Some(arrays) = &validated.array_subqueries {
+                            let mut elements = Vec::with_capacity(arrays.items.len());
+                            for item in &arrays.items {
+                                let inner = match &item.lookup {
+                                    None => None,
+                                    Some(lookup) => self.describe_parsed_in_session_src(
+                                        session,
+                                        &ParsedSql::Statement((*lookup.body).clone()),
+                                        skip_vector_literal_validation,
+                                        &[],
+                                        limits,
+                                        snap,
+                                        None,
+                                        None,
+                                    )?,
+                                };
+                                elements.push(arrays.item_element_type(
+                                    item,
+                                    &cols,
+                                    inner.as_deref(),
+                                )?);
+                            }
+                            cols = arrays.columns(&cols, &elements)?;
+                        }
                         let plan = crate::sql::view_buffered::plan_outer(
                             &cols,
                             validated,
                             session.udfs(),
                         )?;
-                        Ok(Some(plan.columns().to_vec()))
+                        let mut columns = plan.columns().to_vec();
+                        if let Some(names) = &names {
+                            crate::sql::array_subquery::restore_names(&mut columns, names);
+                        }
+                        Ok(Some(columns))
                     }
                     None => Err(crate::sql::allowlist::SqlSurfaceError::Internal {
                         detail: "internal error".to_string(),
@@ -18830,7 +18871,8 @@ impl EngineCore {
                     | crate::sql::allowlist::BufferedOrigin::GroupedWindow
                     | crate::sql::allowlist::BufferedOrigin::FunctionScan
                     | crate::sql::allowlist::BufferedOrigin::SelectSrf
-                    | crate::sql::allowlist::BufferedOrigin::JoinWindow => limits,
+                    | crate::sql::allowlist::BufferedOrigin::JoinWindow
+                    | crate::sql::allowlist::BufferedOrigin::ArraySubquery => limits,
                     crate::sql::allowlist::BufferedOrigin::View => {
                         crate::result_limits::ResultLimits::default()
                     }
@@ -18846,7 +18888,25 @@ impl EngineCore {
                     body_limits,
                 )? {
                     crate::sql::SqlOutcome::Query(result) => {
-                        self.finish_buffered_view(&*session, &validated, result, &limits)
+                        let Some(plan) = &validated.array_subqueries else {
+                            return self
+                                .finish_buffered_view(&*session, &validated, result, &limits);
+                        };
+                        let names = plan.output_names(&result.columns);
+                        let result = self.append_array_subqueries(
+                            ctx,
+                            session,
+                            read_txn,
+                            body_limits,
+                            plan,
+                            result,
+                        )?;
+                        let mut outcome =
+                            self.finish_buffered_view(&*session, &validated, result, &limits)?;
+                        if let crate::sql::SqlOutcome::Query(query) = &mut outcome {
+                            crate::sql::array_subquery::restore_names(&mut query.columns, &names);
+                        }
+                        Ok(outcome)
                     }
                     _ => Err(crate::sql::allowlist::SqlSurfaceError::Internal {
                         detail: "internal error".to_string(),
@@ -19009,6 +19069,63 @@ impl EngineCore {
             _ => processed,
         };
         Ok(crate::sql::SqlOutcome::Query(processed))
+    }
+
+    /// 相関 `ARRAY(SELECT ...)`: 内側の表を参照者自身の `ctx`・本文と同じ `read_txn` で項目ごとに
+    /// 1 回走査し（RLS 暗黙適用）、本文の結果行へ配列列を足す。評価は [`crate::sql::array_subquery`]。
+    fn append_array_subqueries<R: crate::storage::read_source::ReadSource>(
+        &self,
+        ctx: &PolicyContext,
+        session: &mut crate::sql::mode::SessionState,
+        read_txn: &R,
+        limits: crate::result_limits::ResultLimits,
+        plan: &crate::sql::array_subquery::ArraySubqueryPlan,
+        mut body: crate::sql::exec::QueryResult,
+    ) -> Result<crate::sql::exec::QueryResult, crate::sql::allowlist::SqlSurfaceError> {
+        use crate::sql::allowlist::SqlSurfaceError;
+        let internal = || SqlSurfaceError::Internal {
+            detail: "internal error".to_string(),
+        };
+        let mut budget = crate::sql::array_subquery::Budget::default();
+        let mut elements = Vec::with_capacity(plan.items.len());
+        let mut arrays = Vec::with_capacity(plan.items.len());
+        for item in &plan.items {
+            let inner = match &item.lookup {
+                None => None,
+                Some(lookup) => match self.execute_read_statement_with_limits(
+                    ctx,
+                    session,
+                    (*lookup.body).clone(),
+                    read_txn,
+                    limits,
+                )? {
+                    crate::sql::SqlOutcome::Query(result) => Some(result),
+                    _ => return Err(internal()),
+                },
+            };
+            let element = plan.item_element_type(
+                item,
+                &body.columns,
+                inner.as_ref().map(|r| r.columns.as_slice()),
+            )?;
+            arrays.push(crate::sql::array_subquery::evaluate_item(
+                item,
+                &element,
+                &body,
+                inner.as_ref(),
+                &mut budget,
+            )?);
+            elements.push(element);
+        }
+        body.columns = plan.columns(&body.columns, &elements)?;
+        let mut arrays: Vec<_> = arrays.into_iter().map(Vec::into_iter).collect();
+        for row in &mut body.rows {
+            for values in &mut arrays {
+                let array = values.next().ok_or_else(internal)?;
+                row.cells.push(crate::sql::exec::Cell::Array(array));
+            }
+        }
+        Ok(body)
     }
 
     /// 具体化経路が CTE 本文を記憶域に対して 1 回実行したことを数える（観測専用。

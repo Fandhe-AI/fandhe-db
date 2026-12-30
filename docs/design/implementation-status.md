@@ -4930,3 +4930,11 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
   [wire-extended-query-param-binding.md](wire-extended-query-param-binding.md)「Issue #4622 追記」。
 - テスト: `sql_t40_up/sql4622_grouped_window_params.rs`・`wire_sql/wire_sql4622_grouped_window_params.rs`。
 - 依存・`unsafe`・公開 API・CI の変更なし。
+
+## Issue #4533: 相関の `ARRAY(SELECT ... unnest ... WITH ORDINALITY)`（SQL-62・SQL-67・RLS-10 ポインタ）
+
+- 外側は素の `SELECT`／JOIN を本文にした評価後射影形（`BufferedOrigin::ArraySubquery`）。内側の表は通常の走査で
+  項目ごとに 1 回読み、外側の行ごとに配列を組む（`sql/array_subquery.rs`・`sql/allowlist/array_subquery.rs`）。
+- テスト: `sql_t40_up/sql4533_array_subquery.rs`・`wire_sql/wire_srf_call_forms.rs`。照合:
+  `scripts/pg17_compare/srf_call_forms/array_subquery.scn`。
+- 記録先: `system-catalog-tenant-boundary.md`「P10 の実装（#4533）」。依存・`unsafe`・公開 API の変更なし。

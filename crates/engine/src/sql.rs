@@ -77,6 +77,7 @@ pub(crate) mod array_expand;
 mod array_expr;
 pub(crate) mod array_fn;
 mod array_ops;
+pub(crate) mod array_subquery;
 mod case_item_name;
 pub mod cast;
 pub mod cast_value;
