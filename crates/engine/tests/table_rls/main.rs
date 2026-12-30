@@ -65,6 +65,7 @@ mod rls11_read_your_writes;
 mod rls12_column_privilege_paths;
 mod rls12_privilege_existence_oracle;
 mod rls12_unchecked_parsed_execute;
+mod rls13_matview_refresh_owner_eval;
 mod rls13_policy_constraint_scope;
 mod rls13_policy_ddl;
 mod rls13_policy_expr_scope;

@@ -22,6 +22,7 @@
 //! 評価中は書き込みゲートを保持するため、文脈ごとの行数上限（`--max-result-rows`）と文脈数上限
 //! （`MAX_MATVIEW_CONTEXTS`）で有界にする。
 
+use super::matview_subject::{matview_owner_in_txn, BodySubject, OwnerSelectCheck, SubjectError};
 use super::EngineCore;
 use crate::catalog::materialized::lineage::MatviewLineage;
 use crate::catalog::materialized::materialization_marks::{
@@ -474,7 +475,7 @@ impl EngineCore {
                 let rows = self.eval_matview_body_for(
                     write_txn,
                     ctx,
-                    session,
+                    &BodySubject::creator(session),
                     &plan,
                     &columns,
                     EvalLimits {
@@ -647,6 +648,30 @@ impl EngineCore {
         let plan = self.matview_eval_plan(&def.body_sql)?;
         let cap = plan.cap;
         self.check_matview_body_collations(write_txn, &plan.stmt)?;
+        // 評価の主体は実行者ではなく、実行者のテナントに記録された所有者（Issue #4665）。同期で評価するのは実行者の
+        // 文脈だけなので、所有者も 1 人に決まる（他文脈はジョブがそれぞれのテナントの所有者で評価する）。
+        let owner = matview_owner_in_txn(write_txn, refresher.tenant_id(), &def.name)
+            .map_err(map_refresh_matview_error)?;
+        let subject = self
+            .matview_body_subject_in_txn(
+                write_txn,
+                refresher.tenant_id(),
+                owner,
+                session.time_zone(),
+                &def,
+                &plan.stmt,
+                if stmt.for_restore {
+                    OwnerSelectCheck::SkippedForRestore
+                } else {
+                    OwnerSelectCheck::Required {
+                        executor: Some(session),
+                    }
+                },
+            )
+            .map_err(|e| match e {
+                SubjectError::Catalog(e) => map_refresh_matview_error(e),
+                SubjectError::Denied(e) => e,
+            })?;
 
         let contexts = match targets {
             MatviewTargets::Autocommit(_) => {
@@ -676,7 +701,7 @@ impl EngineCore {
             let rows = self.eval_matview_body_for(
                 write_txn,
                 ctx,
-                session,
+                &subject,
                 &plan,
                 &def.columns,
                 EvalLimits {
@@ -757,8 +782,9 @@ impl EngineCore {
         Ok(())
     }
 
-    /// 本文を文脈 `ctx` の `PolicyContext` で評価し、実体の行値へ変換する。行数が `cap` を超えたら
-    /// `54000`（文脈ごとに数え、合計では数えない）。
+    /// 本文を文脈 `ctx` の `PolicyContext` で、主体 `subject` として評価し、実体の行値へ変換する。行数が `cap` を超えたら
+    /// `54000`（文脈ごとに数え、合計では数えない）。`subject` は `TO <ロール>` のポリシーが見るロールを決める
+    /// （`ctx` のテナントの所有者。`matview_subject`。Issue #4665）。束縛は本関数を抜けるときに戻る。
     ///
     /// `limits.interruptible` が真のとき、行値への変換ループで行ごとに期限・切断を確認する（Issue #3555）。
     /// 呼び出し元は `create_materialized_view_body`（Tx 内の CREATE のみ真）と
@@ -768,16 +794,17 @@ impl EngineCore {
         &self,
         read_txn: &impl crate::storage::read_source::ReadSource,
         ctx: &PolicyContext,
-        creator_session: &SessionState,
+        subject: &BodySubject,
         plan: &EvalPlan,
         columns: &[crate::catalog::ColumnDef],
         limits: EvalLimits,
     ) -> Result<Vec<Vec<Value>>, SqlSurfaceError> {
         let EvalLimits { cap, interruptible } = limits;
         // 評価用セッションは UDF・検索モードを引き継がず（本文は UDF に依存できない）、
-        // 作成者の TimeZone だけを写す。
+        // 主体の TimeZone だけを写す。
+        let _subject = subject.enter();
         let mut eval_session = SessionState::default();
-        eval_session.set_time_zone(creator_session.time_zone().clone());
+        eval_session.set_time_zone(subject.time_zone().clone());
         let outcome = self.execute_read_statement_with_limits(
             ctx,
             &mut eval_session,
