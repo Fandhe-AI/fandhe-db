@@ -28,7 +28,9 @@
 //! panic が伝播し fail-closed のエラー変換に到達しない）。ワーカー panic・ロック poison は
 //! [`super::HnswError::WorkerPanicked`] へ変換し、部分的に結線された索引を `Ok` で返さない。
 
+use crate::parallel_search::spawn_scoped;
 use std::cell::Cell;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
 use std::time::Instant;
@@ -764,41 +766,46 @@ pub(crate) fn build_parallel_graph(
 
     // 全ハンドルを必ず join してから判定する（モジュール冒頭「失敗契約」・
     // `parallel_search.rs::join_all_or_panicked` と同じ理由）。
+    let worker = || {
+        let mut visited = VisitedScratch::default();
+        loop {
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
+            let i = next.fetch_add(1, Ordering::SeqCst);
+            if i >= n {
+                break;
+            }
+            let node_id = i as u32;
+            if !graph.is_member(node_id) {
+                continue;
+            }
+            if let Err(e) = insert_node_locked(&graph, node_id, &mut visited) {
+                let mut fe = first_error
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                if fe.is_none() {
+                    *fe = Some(e);
+                }
+                stop.store(true, Ordering::SeqCst);
+                break;
+            }
+        }
+    };
+    // スレッドを作れなければ生成をやめ、同じワーカー本体を呼び出し元で実行する。ノードは
+    // 共有カウンタ `next` から引くので、作れた本数に依らず残りはすべて挿入される。
     let any_panicked = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(threads);
-        for _ in 0..threads {
-            let graph_ref = &graph;
-            let next_ref = &next;
-            let stop_ref = &stop;
-            let first_error_ref = &first_error;
-            handles.push(scope.spawn(move || {
-                let mut visited = VisitedScratch::default();
-                loop {
-                    if stop_ref.load(Ordering::SeqCst) {
-                        break;
-                    }
-                    let i = next_ref.fetch_add(1, Ordering::SeqCst);
-                    if i >= n {
-                        break;
-                    }
-                    let node_id = i as u32;
-                    if !graph_ref.is_member(node_id) {
-                        continue;
-                    }
-                    if let Err(e) = insert_node_locked(graph_ref, node_id, &mut visited) {
-                        let mut fe = first_error_ref
-                            .lock()
-                            .unwrap_or_else(|poison| poison.into_inner());
-                        if fe.is_none() {
-                            *fe = Some(e);
-                        }
-                        stop_ref.store(true, Ordering::SeqCst);
-                        break;
-                    }
-                }
-            }));
-        }
         let mut any_panicked = false;
+        for _ in 0..threads {
+            match spawn_scoped(scope, worker) {
+                Ok(handle) => handles.push(handle),
+                Err(_) => {
+                    any_panicked = catch_unwind(AssertUnwindSafe(worker)).is_err();
+                    break;
+                }
+            }
+        }
         for h in handles {
             if h.join().is_err() {
                 any_panicked = true;
@@ -896,62 +903,69 @@ pub(crate) fn build_parallel_graph_observed(
     // （共有 atomic ではなくワーカーローカルに集計する。モジュール冒頭
     // `LINK_LOCK_STATS`／`ENTRY_PROMOTION_COUNT` のドキュメンテーション
     // コメント参照）。
+    let worker = || -> HnswWorkerStats {
+        // 呼び出し元で実行する場合に、逐次プレフィックス分の統計を混ぜない
+        // （新規スレッドでは元からゼロ）。
+        reset_observation_tls();
+        let busy_start = Instant::now();
+        let mut visited = VisitedScratch::default();
+        let mut inserted_nodes: u64 = 0;
+        loop {
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
+            let i = next.fetch_add(1, Ordering::SeqCst);
+            if i >= n {
+                break;
+            }
+            let node_id = i as u32;
+            match insert_node_locked(&graph, node_id, &mut visited) {
+                Ok(()) => inserted_nodes = inserted_nodes.saturating_add(1),
+                Err(e) => {
+                    let mut fe = first_error
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner());
+                    if fe.is_none() {
+                        *fe = Some(e);
+                    }
+                    stop.store(true, Ordering::SeqCst);
+                    break;
+                }
+            }
+        }
+        let busy = busy_start.elapsed();
+        let (link_lock_blocked, link_lock_acquired) = read_worker_lock_stats();
+        let link_lock_wait = read_worker_lock_wait();
+        let entry_promotions = read_worker_entry_promotions();
+        let degenerate_layer_searches = read_worker_degenerate_layer_searches();
+        let reverse_link_reconnects = read_worker_reverse_link_reconnects();
+        HnswWorkerStats {
+            inserted_nodes,
+            busy,
+            link_lock_blocked,
+            link_lock_acquired,
+            link_lock_wait,
+            entry_promotions,
+            degenerate_layer_searches,
+            reverse_link_reconnects,
+        }
+    };
     let (any_panicked, workers) = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(threads);
+        let mut inline = None;
         for _ in 0..threads {
-            let graph_ref = &graph;
-            let next_ref = &next;
-            let stop_ref = &stop;
-            let first_error_ref = &first_error;
-            handles.push(scope.spawn(move || -> HnswWorkerStats {
-                let busy_start = Instant::now();
-                let mut visited = VisitedScratch::default();
-                let mut inserted_nodes: u64 = 0;
-                loop {
-                    if stop_ref.load(Ordering::SeqCst) {
-                        break;
-                    }
-                    let i = next_ref.fetch_add(1, Ordering::SeqCst);
-                    if i >= n {
-                        break;
-                    }
-                    let node_id = i as u32;
-                    match insert_node_locked(graph_ref, node_id, &mut visited) {
-                        Ok(()) => inserted_nodes = inserted_nodes.saturating_add(1),
-                        Err(e) => {
-                            let mut fe = first_error_ref
-                                .lock()
-                                .unwrap_or_else(|poison| poison.into_inner());
-                            if fe.is_none() {
-                                *fe = Some(e);
-                            }
-                            stop_ref.store(true, Ordering::SeqCst);
-                            break;
-                        }
-                    }
+            match spawn_scoped(scope, worker) {
+                Ok(handle) => handles.push(handle),
+                Err(_) => {
+                    inline = Some(catch_unwind(AssertUnwindSafe(worker)));
+                    break;
                 }
-                let busy = busy_start.elapsed();
-                let (link_lock_blocked, link_lock_acquired) = read_worker_lock_stats();
-                let link_lock_wait = read_worker_lock_wait();
-                let entry_promotions = read_worker_entry_promotions();
-                let degenerate_layer_searches = read_worker_degenerate_layer_searches();
-                let reverse_link_reconnects = read_worker_reverse_link_reconnects();
-                HnswWorkerStats {
-                    inserted_nodes,
-                    busy,
-                    link_lock_blocked,
-                    link_lock_acquired,
-                    link_lock_wait,
-                    entry_promotions,
-                    degenerate_layer_searches,
-                    reverse_link_reconnects,
-                }
-            }));
+            }
         }
         let mut any_panicked = false;
         let mut workers = Vec::with_capacity(threads);
-        for h in handles {
-            match h.join() {
+        for result in handles.into_iter().map(|h| h.join()).chain(inline) {
+            match result {
                 Ok(stats) => workers.push(stats),
                 Err(_) => any_panicked = true,
             }
@@ -1091,6 +1105,65 @@ mod tests {
             }
         }
         out
+    }
+
+    /// ワーカースレッドを作れなくても（全部・一部）、全ノードが挿入された索引になる。
+    #[test]
+    fn spawn_failures_still_build_every_node() {
+        let (dim, rows) = (8usize, 600usize);
+        let vectors = gen_corpus(11, dim, rows);
+        for successes in [0usize, 1, 3] {
+            let (built, injected) =
+                crate::parallel_search::spawn_fault::with_successes(successes, || {
+                    PubHnswIndex::build_with_threads(
+                        HnswParams::default(),
+                        dim as u32,
+                        &vectors,
+                        5,
+                        4,
+                    )
+                });
+            assert!(injected > 0, "successes={successes}");
+            let index = built.expect("build must succeed");
+            assert_eq!(index.len(), rows);
+            let hits = index
+                .search(
+                    &vectors[..dim],
+                    rows,
+                    rows,
+                    &mut crate::hnsw::HnswSearchScratch::default(),
+                )
+                .expect("search must succeed");
+            assert_eq!(hits.len(), rows, "successes={successes}");
+        }
+    }
+
+    /// 観測版も同じ。呼び出し元で実行した分を含めて挿入件数の合計が欠けない。
+    #[test]
+    fn spawn_failures_keep_observed_insert_counts_complete() {
+        let (dim, rows) = (8usize, 600usize);
+        let vectors = gen_corpus(13, dim, rows);
+        for successes in [0usize, 1] {
+            let (built, injected) =
+                crate::parallel_search::spawn_fault::with_successes(successes, || {
+                    PubHnswIndex::build_with_threads_observed(
+                        HnswParams::default(),
+                        dim as u32,
+                        &vectors,
+                        5,
+                        4,
+                    )
+                });
+            assert!(injected > 0);
+            let (index, profile) = built.expect("build must succeed");
+            assert_eq!(index.len(), rows);
+            assert_eq!(profile.workers.len(), successes + 1);
+            let inserted: u64 = profile.workers.iter().map(|w| w.inserted_nodes).sum();
+            assert_eq!(
+                inserted as usize,
+                rows - crate::hnsw::SEQUENTIAL_PREFIX_NODES
+            );
+        }
     }
 
     /// `BuildGraph` のノードロックが poison した場合（ワーカーがロック保持中に

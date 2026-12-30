@@ -23,6 +23,8 @@ use crate::kernel::{
     cosine_range, cosine_range_by_slots, dot, AscDistanceTopK, CandidateHit, CosineSearchInput,
     DistanceHit, KernelError, SearchInput, SearchProvider, SubsetSearchInput, TopKSelector,
 };
+use std::ops::Range;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// クエリ 1 件あたりのスレッド数上限（CORE-3 の並列度の趣旨に対応）。
@@ -54,10 +56,13 @@ impl WorkerBudgetGuard {
         });
         // 更新が成立した場合のみ確保済みとして扱う（fail-closed）。クロージャは常に Some を
         // 返すため通常は Ok だが、万一 Err なら未確保の枠を Drop で減算しないよう 0 件にする。
-        match updated {
-            Ok(_) => Self(reserved),
-            Err(_) => Self(0),
-        }
+        let granted = match updated {
+            Ok(_) => reserved,
+            Err(_) => 0,
+        };
+        #[cfg(test)]
+        spawn_fault::budget_acquired(granted);
+        Self(granted)
     }
 
     pub(crate) fn granted(&self) -> usize {
@@ -68,6 +73,8 @@ impl WorkerBudgetGuard {
 impl Drop for WorkerBudgetGuard {
     fn drop(&mut self) {
         GLOBAL_WORKER_BUDGET.fetch_sub(self.0, Ordering::SeqCst);
+        #[cfg(test)]
+        spawn_fault::budget_released(self.0);
     }
 }
 
@@ -104,62 +111,8 @@ impl SearchProvider for ParallelSearchProvider {
             return Ok(Vec::new());
         }
 
-        let row_count = input.ids.len();
-        let (effective_threads, _budget_guard) = acquire_execution_threads(row_count);
-
-        let partials: Vec<TopKSelector> =
-            if effective_threads <= 1 {
-                vec![search_range(
-                    input.ids,
-                    input.vectors,
-                    0,
-                    dim,
-                    input.query,
-                    input.k,
-                )]
-            } else {
-                // 行範囲を均等分割し、各スレッドが担当範囲だけで部分 Top-k を選出する。
-                // `TopKSelector` は事前確保をせず push 時に自然成長するため、中間バッファは
-                // 「実際に保持する要素数が高々 k」という意味で有界（無制限 `with_capacity`
-                // 禁止。coding-rust.md・`kernel.rs::TopKSelector::new` 参照）。
-                //
-                // `ids`・`vectors` はどちらも切り出さずスレッドへ丸ごと渡し、各ワーカーは
-                // 担当範囲の絶対行インデックス（`row_start` を起点とする）で `vectors` を
-                // 参照する（`search_range` 参照）。行単位の `get()` 失敗のみを skip するため、
-                // スレッド分割の有無・分割数に依らず `CpuScalarProvider` と同じ候補集合を走査する。
-                let rows_per_thread = row_count.div_ceil(effective_threads);
-                std::thread::scope(|scope| {
-                    let mut handles = Vec::with_capacity(effective_threads);
-                    let mut row_start = 0usize;
-                    while row_start < row_count {
-                        let row_end = row_start.saturating_add(rows_per_thread).min(row_count);
-                        // `ids` の担当範囲は `row_start..row_end ⊆ 0..row_count == ids.len()` と
-                        // なるよう構築しているため常に `Some` になるが、添字アクセスによる
-                        // panic を避けるため `get()` で防御的に取り出す。
-                        let ids_slice = input.ids.get(row_start..row_end).unwrap_or(&[]);
-                        let vectors = input.vectors;
-                        let query = input.query;
-                        let k = input.k;
-                        handles.push(scope.spawn(move || {
-                            search_range(ids_slice, vectors, row_start, dim, query, k)
-                        }));
-                        row_start = row_end;
-                    }
-                    join_all_or_panicked(handles)
-                })?
-            };
-
-        // 部分結果を最終セレクタへ再投入してマージする。`TopKSelector` は
-        // `kernel.rs::CpuScalarProvider` と共通の選出規約（スコア降順・同点 id
-        // 昇順・非有限値除外）を使うため、分割数・スレッド数に依らず選出集合・
-        // 順序が決定的になる（CORE-3・SEARCH-4）。
-        let mut merged = TopKSelector::new(input.k);
-        for partial in partials {
-            for hit in partial.into_sorted_vec() {
-                merged.push(hit);
-            }
-        }
-        Ok(merged.into_sorted_vec())
+        let (effective_threads, _budget_guard) = acquire_execution_threads(input.ids.len());
+        search_partitioned(input, effective_threads)
     }
 
     /// 行列全体（`input.vectors`）を複製せず借用したまま、`input.slots` が指す行
@@ -186,48 +139,8 @@ impl SearchProvider for ParallelSearchProvider {
             return Ok(Vec::new());
         }
 
-        let slot_count = input.slots.len();
-        let (effective_threads, _budget_guard) = acquire_execution_threads(slot_count);
-
-        let partials: Vec<TopKSelector> =
-            if effective_threads <= 1 {
-                vec![search_range_by_slots(
-                    input.slots,
-                    input.vectors,
-                    dim,
-                    input.query,
-                    input.k,
-                )]
-            } else {
-                // `search` の並列経路（行範囲の均等分割）と同型だが、分割対象が
-                // 「絶対行インデックス範囲」ではなく「`slots` 配列そのもの」である
-                // 点のみが異なる（`vectors` はどのワーカーへも切り出さず丸ごと渡す）。
-                let slots_per_thread = slot_count.div_ceil(effective_threads);
-                std::thread::scope(|scope| {
-                    let mut handles = Vec::with_capacity(effective_threads);
-                    let mut start = 0usize;
-                    while start < slot_count {
-                        let end = start.saturating_add(slots_per_thread).min(slot_count);
-                        let slots_slice = input.slots.get(start..end).unwrap_or(&[]);
-                        let vectors = input.vectors;
-                        let query = input.query;
-                        let k = input.k;
-                        handles.push(scope.spawn(move || {
-                            search_range_by_slots(slots_slice, vectors, dim, query, k)
-                        }));
-                        start = end;
-                    }
-                    join_all_or_panicked(handles)
-                })?
-            };
-
-        let mut merged = TopKSelector::new(input.k);
-        for partial in partials {
-            for hit in partial.into_sorted_vec() {
-                merged.push(hit);
-            }
-        }
-        Ok(merged.into_sorted_vec())
+        let (effective_threads, _budget_guard) = acquire_execution_threads(input.slots.len());
+        search_subset_partitioned(input, effective_threads)
     }
 
     /// コサイン距離（`<=>`）の並列 Top-k（Issue #3216。ポインタ: SQL-33・CORE-3）。
@@ -250,6 +163,93 @@ impl SearchProvider for ParallelSearchProvider {
         let (effective_threads, _budget_guard) = acquire_execution_threads(input.slots.len());
         search_cosine_subset_partitioned(input, effective_threads)
     }
+}
+
+/// [`ParallelSearchProvider::search`] の検証後の本体。分割数 `partitions` で行範囲を走査して
+/// 部分 Top-k をマージする（単体テストがコア数に依らず分割数を振るために分離している）。
+fn search_partitioned(
+    input: SearchInput<'_>,
+    partitions: usize,
+) -> Result<Vec<CandidateHit>, KernelError> {
+    let dim = input.dim as usize;
+    let row_count = input.ids.len();
+    let partials: Vec<TopKSelector> = if partitions <= 1 {
+        vec![search_range(
+            input.ids,
+            input.vectors,
+            0,
+            dim,
+            input.query,
+            input.k,
+        )]
+    } else {
+        // 行範囲を均等分割し、各スレッドが担当範囲だけで部分 Top-k を選出する。
+        // `TopKSelector` は事前確保をせず push 時に自然成長するため、中間バッファは
+        // 「実際に保持する要素数が高々 k」という意味で有界（無制限 `with_capacity`
+        // 禁止。coding-rust.md・`kernel.rs::TopKSelector::new` 参照）。
+        //
+        // `ids`・`vectors` はどちらも切り出さずスレッドへ丸ごと渡し、各ワーカーは
+        // 担当範囲の絶対行インデックス（`rows.start` を起点とする）で `vectors` を
+        // 参照する（`search_range` 参照）。行単位の `get()` 失敗のみを skip するため、
+        // スレッド分割の有無・分割数に依らず `CpuScalarProvider` と同じ候補集合を走査する。
+        scan_partitioned(row_count, partitions, |rows| {
+            // 担当範囲は `0..row_count == ids.len()` の部分範囲なので常に `Some` に
+            // なるが、添字アクセスによる panic を避けるため `get()` で取り出す。
+            let row_start = rows.start;
+            let ids_slice = input.ids.get(rows).unwrap_or(&[]);
+            search_range(
+                ids_slice,
+                input.vectors,
+                row_start,
+                dim,
+                input.query,
+                input.k,
+            )
+        })?
+    };
+
+    // 部分結果を最終セレクタへ再投入してマージする。`TopKSelector` は
+    // `kernel.rs::CpuScalarProvider` と共通の選出規約（スコア降順・同点 id
+    // 昇順・非有限値除外）を使うため、分割数・スレッド数に依らず選出集合・
+    // 順序が決定的になる（CORE-3・SEARCH-4）。
+    let mut merged = TopKSelector::new(input.k);
+    for partial in partials {
+        for hit in partial.into_sorted_vec() {
+            merged.push(hit);
+        }
+    }
+    Ok(merged.into_sorted_vec())
+}
+
+/// [`ParallelSearchProvider::search_subset`] の検証後の本体（[`search_partitioned`] の
+/// `slots` 版。分割対象が行インデックス範囲ではなく `slots` 配列そのものである点だけが違う）。
+fn search_subset_partitioned(
+    input: SubsetSearchInput<'_>,
+    partitions: usize,
+) -> Result<Vec<CandidateHit>, KernelError> {
+    let dim = input.dim as usize;
+    let partials: Vec<TopKSelector> = if partitions <= 1 {
+        vec![search_range_by_slots(
+            input.slots,
+            input.vectors,
+            dim,
+            input.query,
+            input.k,
+        )]
+    } else {
+        scan_partitioned(input.slots.len(), partitions, |range| {
+            let slots_slice = input.slots.get(range).unwrap_or(&[]);
+            search_range_by_slots(slots_slice, input.vectors, dim, input.query, input.k)
+        })?
+    };
+
+    let mut merged = TopKSelector::new(input.k);
+    for partial in partials {
+        for hit in partial.into_sorted_vec() {
+            merged.push(hit);
+        }
+    }
+    Ok(merged.into_sorted_vec())
 }
 
 /// 部分 Top-k を `AscDistanceTopK` へ再投入してマージし、距離昇順で確定する。
@@ -303,22 +303,19 @@ pub(crate) fn search_cosine_partitioned(
         .into_sorted_vec());
     }
 
-    let rows_per_thread = row_count.div_ceil(partitions);
-    let partials = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(partitions);
-        let mut row_start = 0usize;
-        while row_start < row_count {
-            let row_end = row_start.saturating_add(rows_per_thread).min(row_count);
-            let ids_slice = input.ids.get(row_start..row_end).unwrap_or(&[]);
-            let (vectors, query, k) = (input.vectors, input.query, input.k);
-            handles.push(scope.spawn(move || {
-                cosine_range(
-                    ids_slice, vectors, row_start, dim, query, q_norm_sq, norms, k,
-                )
-            }));
-            row_start = row_end;
-        }
-        join_all_or_panicked(handles)
+    let partials = scan_partitioned(row_count, partitions, |rows| {
+        let row_start = rows.start;
+        let ids_slice = input.ids.get(rows).unwrap_or(&[]);
+        cosine_range(
+            ids_slice,
+            input.vectors,
+            row_start,
+            dim,
+            input.query,
+            q_norm_sq,
+            norms,
+            input.k,
+        )
     })?;
     Ok(merge_cosine_partials(partials, input.k))
 }
@@ -357,20 +354,16 @@ pub(crate) fn search_cosine_subset_partitioned(
         .into_sorted_vec());
     }
 
-    let slots_per_thread = slot_count.div_ceil(partitions);
-    let partials = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(partitions);
-        let mut start = 0usize;
-        while start < slot_count {
-            let end = start.saturating_add(slots_per_thread).min(slot_count);
-            let slots_slice = input.slots.get(start..end).unwrap_or(&[]);
-            let (vectors, query, k) = (input.vectors, input.query, input.k);
-            handles.push(scope.spawn(move || {
-                cosine_range_by_slots(slots_slice, vectors, dim, query, q_norm_sq, k)
-            }));
-            start = end;
-        }
-        join_all_or_panicked(handles)
+    let partials = scan_partitioned(slot_count, partitions, |range| {
+        let slots_slice = input.slots.get(range).unwrap_or(&[]);
+        cosine_range_by_slots(
+            slots_slice,
+            input.vectors,
+            dim,
+            input.query,
+            q_norm_sq,
+            input.k,
+        )
     })?;
     Ok(merge_cosine_partials(partials, input.k))
 }
@@ -461,8 +454,62 @@ fn search_range_by_slots(
     selector
 }
 
+/// scoped スレッドの生成（検索と HNSW 構築の並列経路が共有する）。`Scope::spawn` は OS が
+/// スレッドを作れないと panic する（`fail_fast` 導入下ではプロセスごと終了する）ため使わない。
+/// `Err` を受けた呼び出し元は、残りの担当範囲を自分のスレッドで処理する。
+pub(crate) fn spawn_scoped<'scope, T: Send + 'scope>(
+    scope: &'scope std::thread::Scope<'scope, '_>,
+    f: impl FnOnce() -> T + Send + 'scope,
+) -> std::io::Result<std::thread::ScopedJoinHandle<'scope, T>> {
+    #[cfg(test)]
+    if spawn_fault::should_fail() {
+        return Err(std::io::ErrorKind::WouldBlock.into());
+    }
+    std::thread::Builder::new().spawn_scoped(scope, f)
+}
+
+/// `0..total` を `partitions` 個以下の連続区間へ分け、区間ごとに `scan` を別スレッドで実行して
+/// 部分結果を返す（4 つの並列 Top-k 経路が共有する）。`partitions >= 1` が呼び出し元契約。
+///
+/// スレッドを作れなかった時点で生成をやめ、残りの全区間（`start..total`）を呼び出し元の
+/// スレッドでまとめて走査する（行を落として成功を返さない。部分 Top-k のマージは全順序なので
+/// 区切り方に依らず結果は同じ）。呼び出し元で走査した分の panic もワーカーの panic と同じ
+/// `WorkerPanicked` にする。
+fn scan_partitioned<T: Send>(
+    total: usize,
+    partitions: usize,
+    scan: impl Fn(Range<usize>) -> T + Sync,
+) -> Result<Vec<T>, KernelError> {
+    let per_partition = total.div_ceil(partitions);
+    std::thread::scope(|scope| {
+        let scan = &scan;
+        let mut handles = Vec::with_capacity(partitions);
+        let mut inline = None;
+        let mut start = 0usize;
+        while start < total {
+            let end = start.saturating_add(per_partition).min(total);
+            match spawn_scoped(scope, move || scan(start..end)) {
+                Ok(handle) => handles.push(handle),
+                Err(_) => {
+                    inline = Some(catch_unwind(AssertUnwindSafe(|| scan(start..total))));
+                    break;
+                }
+            }
+            start = end;
+        }
+        // 呼び出し元の走査が失敗していても、先に全ハンドルを join する。
+        let mut partials = join_all_or_panicked(handles)?;
+        match inline {
+            Some(Ok(partial)) => partials.push(partial),
+            Some(Err(_)) => return Err(KernelError::WorkerPanicked),
+            None => {}
+        }
+        Ok(partials)
+    })
+}
+
 /// `std::thread::scope` 配下で spawn した全ハンドルを必ず `join()` してから結果をまとめる。
-/// [`ParallelSearchProvider::search`] の並列経路から呼ばれる。
+/// [`scan_partitioned`] から呼ばれる。
 ///
 /// `collect::<Result<_, _>>()` を直接使うと最初の `Err`（panic）で早期リターンし、
 /// 残りのハンドルが `join()` されないまま関数を抜ける。`std::thread::scope` は
@@ -603,9 +650,172 @@ fn push_score(selector: &mut TopKSelector, id: u64, score: f32) {
     selector.push(CandidateHit { id, score });
 }
 
+/// 試験だけが使う、スレッド生成の失敗の注入と予算の収支の記録。どちらも呼び出し元スレッドの
+/// TLS なので、並行して走るほかの試験へは影響しない。
+#[cfg(test)]
+pub(crate) mod spawn_fault {
+    use std::cell::Cell;
+
+    thread_local! {
+        /// 残り何回の生成を成功させるか（`None` は注入なし）。
+        static SUCCESSES_LEFT: Cell<Option<usize>> = const { Cell::new(None) };
+        static INJECTED: Cell<usize> = const { Cell::new(0) };
+        static BUDGET_HELD: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn should_fail() -> bool {
+        match SUCCESSES_LEFT.get() {
+            None => false,
+            Some(0) => {
+                INJECTED.set(INJECTED.get() + 1);
+                true
+            }
+            Some(n) => {
+                SUCCESSES_LEFT.set(Some(n - 1));
+                false
+            }
+        }
+    }
+
+    pub(super) fn budget_acquired(n: usize) {
+        BUDGET_HELD.set(BUDGET_HELD.get() + n);
+    }
+
+    pub(super) fn budget_released(n: usize) {
+        BUDGET_HELD.set(BUDGET_HELD.get() - n);
+    }
+
+    /// このスレッドが確保したまま返していないワーカー予算の枠数。
+    pub(crate) fn budget_held() -> usize {
+        BUDGET_HELD.get()
+    }
+
+    /// `successes` 回だけ生成を成功させ、以後を失敗させて `body` を実行する。
+    /// 戻り値は `body` の結果と、実際に失敗させた回数。
+    pub(crate) fn with_successes<R>(successes: usize, body: impl FnOnce() -> R) -> (R, usize) {
+        SUCCESSES_LEFT.set(Some(successes));
+        INJECTED.set(0);
+        let result = body();
+        SUCCESSES_LEFT.set(None);
+        (result, INJECTED.get())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 4 の倍数でも分割数の倍数でもない行数のデータ（同点を含む）。
+    fn fault_corpus() -> (Vec<u64>, Vec<u32>, Vec<f32>) {
+        let rows = 2311usize;
+        let ids: Vec<u64> = (0..rows as u64).collect();
+        let slots: Vec<u32> = (0..rows as u32).collect();
+        let vectors = (0..rows)
+            .flat_map(|i| [(i % 97) as f32 - 48.0, (i % 13) as f32])
+            .collect();
+        (ids, slots, vectors)
+    }
+
+    fn dot_bits(hits: Vec<CandidateHit>) -> Vec<(u64, u32)> {
+        hits.into_iter()
+            .map(|h| (h.id, h.score.to_bits()))
+            .collect()
+    }
+
+    fn cosine_bits(hits: Vec<DistanceHit>) -> Vec<(u64, u64)> {
+        hits.into_iter()
+            .map(|h| (h.id, h.distance.to_bits()))
+            .collect()
+    }
+
+    /// 全部失敗（0）・一部失敗（1・3）のどれでも、全部成功・単一区画と全順位が一致する。
+    fn assert_same_under_spawn_failures<R: PartialEq + std::fmt::Debug>(run: impl Fn(usize) -> R) {
+        let expected = run(1);
+        assert_eq!(run(5), expected, "all spawns succeed");
+        for successes in [0, 1, 3] {
+            let (got, injected) = spawn_fault::with_successes(successes, || run(5));
+            assert_eq!(injected, 1, "stops spawning at the first failure");
+            assert_eq!(got, expected, "successes={successes}");
+        }
+    }
+
+    #[test]
+    fn spawn_failures_keep_every_row_in_all_four_scans() {
+        let (ids, slots, vectors) = fault_corpus();
+        let query = [1.0f32, 0.5];
+        let (dim, k) = (2, ids.len());
+        assert_same_under_spawn_failures(|partitions| {
+            let input = SearchInput {
+                ids: &ids,
+                vectors: &vectors,
+                dim,
+                query: &query,
+                k,
+            };
+            dot_bits(search_partitioned(input, partitions).expect("search"))
+        });
+        assert_same_under_spawn_failures(|partitions| {
+            let input = SubsetSearchInput {
+                slots: &slots,
+                vectors: &vectors,
+                dim,
+                query: &query,
+                k,
+            };
+            dot_bits(search_subset_partitioned(input, partitions).expect("subset"))
+        });
+        assert_same_under_spawn_failures(|partitions| {
+            let input = CosineSearchInput {
+                ids: &ids,
+                vectors: &vectors,
+                dim,
+                query: &query,
+                k,
+                row_norms_sq: None,
+            };
+            cosine_bits(search_cosine_partitioned(input, partitions).expect("cosine"))
+        });
+        assert_same_under_spawn_failures(|partitions| {
+            let input = SubsetSearchInput {
+                slots: &slots,
+                vectors: &vectors,
+                dim,
+                query: &query,
+                k,
+            };
+            cosine_bits(search_cosine_subset_partitioned(input, partitions).expect("cosine subset"))
+        });
+    }
+
+    #[test]
+    fn repeated_spawn_failures_release_the_worker_budget() {
+        let (ids, _, vectors) = fault_corpus();
+        let query = [1.0f32, 0.5];
+        // 漏れれば枠の総数（64）を超える回数だけ失敗させる。
+        for _ in 0..100 {
+            let input = SearchInput {
+                ids: &ids,
+                vectors: &vectors,
+                dim: 2,
+                query: &query,
+                k: 3,
+            };
+            let (hits, _) = spawn_fault::with_successes(0, || ParallelSearchProvider.search(input));
+            assert_eq!(hits.expect("search").len(), 3);
+            assert_eq!(spawn_fault::budget_held(), 0);
+        }
+    }
+
+    #[test]
+    fn panic_in_the_caller_side_scan_is_reported_as_worker_panicked() {
+        let (result, injected) = spawn_fault::with_successes(1, || {
+            scan_partitioned(8, 4, |range| {
+                assert!(range.start == 0, "induced for test");
+            })
+        });
+        assert_eq!(injected, 1);
+        assert_eq!(result, Err(KernelError::WorkerPanicked));
+    }
 
     #[test]
     fn top_k_returns_highest_dot_product_scores() {
