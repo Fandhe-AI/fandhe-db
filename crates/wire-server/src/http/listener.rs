@@ -32,6 +32,7 @@ use std::net::{Shutdown, TcpListener};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::accept_failure::FailureStreak;
 use crate::http::conn::{self, RequestHandler};
 use crate::http::router::Router;
 use crate::http::tls_transport;
@@ -160,15 +161,26 @@ pub(crate) fn accept_loop_with_handler<H: RequestHandler + Send + Sync + 'static
     // 拒否応答ワーカースレッドの有界化専用リミッター（`limiter` とは別枠。
     // `crate::server::accept_loop_inner` と同じ review 是正方針）。
     let reject_limiter = RejectWorkerLimiter::new(limits::MAX_REJECT_WORKERS);
+    // 失敗時の待ちと記録の抑制は SQL wire の待受と同じ（Issue #4657）。
+    let mut accept_failures = FailureStreak::new("accept error");
+    let mut reject_spawn_failures = FailureStreak::new("failed to spawn reject worker thread");
+    let mut handler_spawn_failures =
+        FailureStreak::new("failed to spawn connection handler thread");
 
     for incoming in listener.incoming() {
         let stream = match incoming {
             Ok(s) => s,
             Err(e) => {
-                engine::log_stderr!("wire-server: accept error: {e}");
+                if let Some(line) = accept_failures.failed(&e) {
+                    engine::log_stderr!("{line}");
+                }
+                std::thread::sleep(limits::ACCEPT_FAILURE_BACKOFF);
                 continue;
             }
         };
+        if let Some(line) = accept_failures.succeeded() {
+            engine::log_stderr!("{line}");
+        }
 
         let Some(permit) = limiter.try_acquire() else {
             // 上限超過: ハンドラへ進ませず、スレッドを生成せずにクローズする
@@ -211,8 +223,8 @@ pub(crate) fn accept_loop_with_handler<H: RequestHandler + Send + Sync + 'static
                 Some(reject_permit) => {
                     // `std::thread::spawn` はスレッド生成失敗時に panic し、
                     // accept ループ自体を停止させうるため、panic しない
-                    // `Builder::spawn` を使い、失敗時はログのみで継続する。
-                    if let Err(e) = std::thread::Builder::new().spawn(move || {
+                    // `Builder::spawn` を使い、失敗時は記録して継続する。
+                    match std::thread::Builder::new().spawn(move || {
                         let _reject_permit = reject_permit;
                         if let Some(config) = tls_config_for_reject {
                             tls_transport::reject_or_close_over_limit(stream, config, read_timeout);
@@ -220,9 +232,17 @@ pub(crate) fn accept_loop_with_handler<H: RequestHandler + Send + Sync + 'static
                             conn::reject_too_many_connections(stream);
                         }
                     }) {
-                        engine::log_stderr!(
-                            "wire-server: failed to spawn reject worker thread: {e}"
-                        );
+                        Ok(_) => {
+                            if let Some(line) = reject_spawn_failures.succeeded() {
+                                engine::log_stderr!("{line}");
+                            }
+                        }
+                        Err(e) => {
+                            if let Some(line) = reject_spawn_failures.failed(&e) {
+                                engine::log_stderr!("{line}");
+                            }
+                            std::thread::sleep(limits::ACCEPT_FAILURE_BACKOFF);
+                        }
                     }
                 }
                 None => {
@@ -249,7 +269,7 @@ pub(crate) fn accept_loop_with_handler<H: RequestHandler + Send + Sync + 'static
         // 継続する（fail-closed。プロセス全体を落とさない）。
         let handler_for_thread = Arc::clone(&handler);
         let tls_for_thread = tls.clone();
-        if let Err(e) = std::thread::Builder::new().spawn(move || {
+        match std::thread::Builder::new().spawn(move || {
             // 接続処理中は `permit` を保持し続け、スレッド終了時（正常終了・
             // panic いずれも）に Drop で確実に枠を解放する。
             let _permit = permit;
@@ -272,11 +292,19 @@ pub(crate) fn accept_loop_with_handler<H: RequestHandler + Send + Sync + 'static
                 }
             }
         }) {
-            engine::log_stderr!("wire-server: failed to spawn connection handler thread: {e}");
-            // クロージャへ move された `permit` はスレッド生成失敗時に
-            // 即座に Drop され枠が解放される。ストリームは outgoing の
-            // `spawn` 失敗で誰も所有しなくなるため、OS の接続クローズに
-            // 任せる（追加の `shutdown` 呼び出しは不要）。
+            Ok(_) => {
+                if let Some(line) = handler_spawn_failures.succeeded() {
+                    engine::log_stderr!("{line}");
+                }
+            }
+            Err(e) => {
+                // クロージャへ move した `stream`・`permit` は生成の失敗で即座に
+                // Drop され、接続は閉じて枠が戻る。
+                if let Some(line) = handler_spawn_failures.failed(&e) {
+                    engine::log_stderr!("{line}");
+                }
+                std::thread::sleep(limits::ACCEPT_FAILURE_BACKOFF);
+            }
         }
     }
 }
