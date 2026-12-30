@@ -306,7 +306,7 @@ fn dump_round_trip_copy_respects_tenant_boundary() {
 
     // 他テナントの行・値・名前は出力に現れない。
     let text = read_text(&out);
-    assert!(text.starts_with("-- fandhe-db logical dump v2\n-- scope: tenant=tenant-a\n"));
+    assert!(text.starts_with("-- fandhe-db logical dump v3\n-- scope: tenant=tenant-a\n"));
     assert!(text.contains("COPY "), "copy format expected");
     for needle in [BOB_SECRET, BOB_SCHEMA, "tenant-b", "bob", "1000"] {
         assert!(!text.contains(needle), "dump leaked {needle:?}");
@@ -766,7 +766,10 @@ fn restore_rejects_tampered_and_malformed_dumps() {
     let n = "CREATE TABLE t (id BIGINT PRIMARY KEY, b TEXT)".len();
 
     let mut variants: Vec<(&str, Vec<u8>)> = vec![
-        ("version", text.replacen("v2", "v9", 1).into_bytes()),
+        (
+            "version",
+            text.replacen("dump v3", "dump v9", 1).into_bytes(),
+        ),
         (
             "scope",
             text.replacen("tenant=t1", "tenant=t 1", 1).into_bytes(),

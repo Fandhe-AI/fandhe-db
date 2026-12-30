@@ -18678,6 +18678,31 @@ impl Storage {
         executor: Option<&materialized::ContextKey>,
         limits: crate::schema_limits::ObjectCountLimits,
     ) -> std::result::Result<(), CreateIndexError> {
+        let arith = ExprArith::NEW_STORED_DEFINITION;
+        self.create_index_bound_with_arith(
+            def,
+            exprs,
+            predicate,
+            arith,
+            hnsw_family,
+            executor,
+            limits,
+        )
+    }
+
+    /// [`Self::create_index_bound`] に、式要素と述語の計算の版 `arith` を渡す版（Issue #4647）。
+    /// `sql::ddl::execute_create_index` が呼び、論理ダンプの復元が付けた版か新しい定義の版を渡す。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create_index_bound_with_arith(
+        &self,
+        def: &IndexDef,
+        exprs: &[Option<Expr>],
+        predicate: Option<&[WherePredicate]>,
+        arith: ExprArith,
+        hnsw_family: Option<HnswOpClassFamily>,
+        executor: Option<&materialized::ContextKey>,
+        limits: crate::schema_limits::ObjectCountLimits,
+    ) -> std::result::Result<(), CreateIndexError> {
         Self::validate_create_index_input(def, exprs, predicate)?;
         let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
         Self::create_index_bound_body(
@@ -18685,6 +18710,7 @@ impl Storage {
             def,
             exprs,
             predicate,
+            arith,
             hnsw_family,
             executor,
             limits,
@@ -18704,11 +18730,13 @@ impl Storage {
     /// `CREATE INDEX`。SQL-80・Issue #3313）。名前衝突・対象の判定・束縛・既存行の検証・保存・世代 bump は
     /// autocommit と同じ本体を通る。`Err` の場合は呼び出し側が Tx を復帰不可の失敗にし、部分的な書き込みを
     /// commit しない。メモリ上の状態は変えない（キャッシュは世代を鍵にし、commit 前の世代は誰にも見せない）。
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn create_index_in_shared_txn(
         write_txn: &redb::WriteTransaction,
         def: &IndexDef,
         exprs: &[Option<Expr>],
         predicate: Option<&[WherePredicate]>,
+        arith: ExprArith,
         hnsw_family: Option<HnswOpClassFamily>,
         executor: Option<&materialized::ContextKey>,
         limits: crate::schema_limits::ObjectCountLimits,
@@ -18719,6 +18747,7 @@ impl Storage {
             def,
             exprs,
             predicate,
+            arith,
             hnsw_family,
             executor,
             limits,
@@ -18824,11 +18853,13 @@ impl Storage {
     }
 
     /// [`Self::create_index_bound`] の write txn 内本体（begin・世代 bump・commit を含まない）。
+    #[allow(clippy::too_many_arguments)]
     fn create_index_bound_body(
         write_txn: &redb::WriteTransaction,
         def: &IndexDef,
         exprs: &[Option<Expr>],
         predicate: Option<&[WherePredicate]>,
+        arith: ExprArith,
         hnsw_family: Option<HnswOpClassFamily>,
         executor: Option<&materialized::ContextKey>,
         limits: crate::schema_limits::ObjectCountLimits,
@@ -18916,12 +18947,8 @@ impl Storage {
             let mut stored = def.clone();
             for (i, expr) in exprs.iter().enumerate() {
                 let Some(expr) = expr else { continue };
-                let bound = crate::sql::index_expr::bind_index_expression(
-                    expr,
-                    &schema,
-                    ExprArith::NEW_STORED_DEFINITION,
-                )
-                .map_err(CreateIndexError::Sql)?;
+                let bound = crate::sql::index_expr::bind_index_expression(expr, &schema, arith)
+                    .map_err(CreateIndexError::Sql)?;
                 if let Some(slot) = stored.expressions.get_mut(i) {
                     *slot = Some(IndexExpressionDef {
                         sql: bound.sql,
@@ -18934,12 +18961,9 @@ impl Storage {
             // 抽出した参照列だけ。式要素の束縛より後に行うため、要素の `42P17` が述語より先に報告される
             // （構文段と同じ順序）。
             if let Some(preds) = predicate {
-                let bound = crate::sql::index_predicate::bind_index_predicate(
-                    preds,
-                    &schema,
-                    ExprArith::NEW_STORED_DEFINITION,
-                )
-                .map_err(CreateIndexError::Sql)?;
+                let bound =
+                    crate::sql::index_predicate::bind_index_predicate(preds, &schema, arith)
+                        .map_err(CreateIndexError::Sql)?;
                 stored.predicate = Some(IndexPredicateDef {
                     sql: bound.sql,
                     referenced_columns: bound.referenced_columns,
