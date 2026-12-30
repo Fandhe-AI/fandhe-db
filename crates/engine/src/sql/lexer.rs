@@ -651,14 +651,20 @@ fn strip_stored_body_markers(input: &str) -> &str {
 }
 
 /// 論理ダンプに書くマテリアライズド VIEW の本文。復元（`wire_server::dump_file`）はコメントを含む文を拒否するので、
-/// 印を外す。外した文を `CREATE` し直しても、保存される本文の字句が元と同じと確かめられなければ `None`
-/// （意味の違う定義を復元させない）。呼び出し元は `catalog::ddl_export`。
-pub(crate) fn unmarked_matview_body(stored: &str) -> Option<&str> {
+/// 印を外し、`quote`（ダンプが語へ引用を付ける規則）を通す。その文面を `CREATE` し直しても、保存される本文の
+/// 字句が元と同じと確かめられなければ `None`（意味の違う定義を復元させない）。印の無い本文は `quote` だけを通す。
+/// `quote` を先に通すのは、保存本文の裸の `user` 等は列名だが、`CREATE` ではセッションの値になるため
+/// （Issue #4620）。呼び出し元は `catalog::ddl_export`。
+pub(crate) fn unmarked_matview_body(
+    stored: &str,
+    quote: impl Fn(&str) -> String,
+) -> Option<String> {
     let bare = strip_stored_body_markers(stored);
+    let written = quote(bare);
     if bare.len() == stored.len() {
-        return Some(stored);
+        return Some(written);
     }
-    let statement = format!("CREATE MATERIALIZED VIEW mv AS {bare} WITH NO DATA");
+    let statement = format!("CREATE MATERIALIZED VIEW mv AS {written} WITH NO DATA");
     // 本文の表名は内部キーのままなので、利用者の文と同じ読み方で内部キーだけを許す。
     let tokens = tokenize_impl(
         &statement,
@@ -673,7 +679,7 @@ pub(crate) fn unmarked_matview_body(stored: &str) -> Option<&str> {
     let again = super::allowlist::validate_create_materialized_view_tokens(&tokens).ok()?;
     let same = tokenize_stored_view_body(again.body_sql()).ok()?
         == tokenize_stored_view_body(stored).ok()?;
-    same.then_some(bare)
+    same.then_some(written)
 }
 
 /// 保存する本文に [`STORED_BODY_ROW_LITERAL_MARKER`] が必要か。`tokens` は引用付きの語に印を残した字句。
@@ -2358,7 +2364,10 @@ mod tests {
             // 印の無い本文はそのまま。
             "SELECT id FROM t WHERE (a, true) = (1, 2)",
         ] {
-            assert_eq!(unmarked_matview_body(bare), Some(bare));
+            assert_eq!(
+                unmarked_matview_body(bare, str::to_string).as_deref(),
+                Some(bare)
+            );
         }
         for (marks, bare) in [
             (bool_mark.to_string(), "SELECT id FROM t WHERE FALSE"),
@@ -2376,8 +2385,21 @@ mod tests {
             ),
         ] {
             let stored = format!("{marks}{bare}");
-            assert_eq!(unmarked_matview_body(&stored), Some(bare), "{stored}");
+            let body = unmarked_matview_body(&stored, str::to_string);
+            assert_eq!(body.as_deref(), Some(bare), "{stored}");
         }
+        // 裸の `user` は保存本文では列名。引用を付けた文面なら同じ意味で、裸のままなら拒否する。
+        let stored = format!("{bool_mark}SELECT user FROM t WHERE (a = 1 OR FALSE)");
+        let quoted = "SELECT \"user\" FROM t WHERE (a = 1 OR FALSE)";
+        let quote = |sql: &str| sql.replace("user", "\"user\"");
+        assert_eq!(
+            unmarked_matview_body(&stored, quote).as_deref(),
+            Some(quoted)
+        );
+        assert_eq!(unmarked_matview_body(&stored, str::to_string), None);
+        // 引用の付け方で意味が変わる文面も拒否する。
+        let other = |sql: &str| sql.replace("user", "\"uid\"");
+        assert_eq!(unmarked_matview_body(&stored, other), None);
         for stored in [
             // 行値の印が無いので `true` は列。作り直すと真偽値になる。
             format!("{bool_mark}SELECT id FROM t WHERE ((a, true) < (1, 2) OR FALSE)"),
@@ -2385,7 +2407,11 @@ mod tests {
             // 作り直せない本文。
             format!("{bool_mark}SELECT id FROM"),
         ] {
-            assert_eq!(unmarked_matview_body(&stored), None, "{stored}");
+            assert_eq!(
+                unmarked_matview_body(&stored, str::to_string),
+                None,
+                "{stored}"
+            );
         }
     }
 
