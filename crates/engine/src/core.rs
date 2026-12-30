@@ -19093,6 +19093,17 @@ impl EngineCore {
         // `plan_outer` で束縛する）。
         let plan =
             crate::sql::view_buffered::plan_outer(&result.columns, validated, session.udfs())?;
+        // JOIN の窓の本文に併せる式の値は、外側の処理の前に足す。
+        let result = if validated.window_exprs.is_empty() {
+            result
+        } else {
+            crate::sql::join_window_expr::append(
+                result,
+                &validated.window_exprs,
+                session.current_database(),
+                crate::arena::MAX_ARENA_TOTAL_BYTES,
+            )?
+        };
         // 選択リストの集合返却関数は、外側の処理（並べ替え・切り出し）の前に展開する。
         let result = match &validated.outer {
             crate::sql::allowlist::BufferedOuter::Rows(r) => match &r.expand {

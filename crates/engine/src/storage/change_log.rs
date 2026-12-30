@@ -1589,6 +1589,14 @@ impl<'txn, K: Key + 'static, V: Value + 'static> CapturingTable<'txn, K, V> {
         self.capture.is_some()
     }
 
+    /// このトランザクションの捕捉が上限を超えた・壊れたか（真なら、savepoint へ戻さない限り commit は必ず
+    /// 拒否される）。長い書き込みのループが、無駄な残りを打ち切るために見る。
+    pub(crate) fn capture_exhausted(&self) -> bool {
+        self.capture
+            .as_ref()
+            .is_some_and(|c| c.frame.lock().is_unrecordable())
+    }
+
     pub(crate) fn insert<'k, 'v>(
         &mut self,
         key: impl Borrow<K::SelfType<'k>>,
