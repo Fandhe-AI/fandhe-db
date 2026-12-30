@@ -115,7 +115,7 @@ pub(crate) fn validate_lock_tokens(
         {
             rest = skip(rest);
         }
-        // 引用付きの `NULL`／`DEFAULT`／現在時刻キーワード等は `QuotedNull` で来るため識別子へ降格する。
+        // 引用付きの `NULL`／`DEFAULT` 等は `QuotedNull` で来るため識別子へ降格する。
         let Some((Token::Ident(name) | Token::QuotedNull(name), tail)) = rest.split_first() else {
             return Err(malformed());
         };

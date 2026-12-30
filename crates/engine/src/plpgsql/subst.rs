@@ -423,6 +423,7 @@ pub(crate) fn ends_operand(t: Option<&Token>) -> bool {
             | Token::StringLiteral(_)
             | Token::Param(_)
             | Token::SessionValue(_)
+            | Token::TimeValue(_)
             | Token::QualifiedIdent { .. }
             | Token::Punct(')' | ']'),
         ) => true,

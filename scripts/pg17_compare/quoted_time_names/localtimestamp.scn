@@ -1,0 +1,24 @@
+# Issue #4636（SQL-37 のポインタ）: 引用付きの "localtimestamp" は名前。集合演算の枝・MERGE の解決・SCHEMA 配下の作成。
+Q CREATE TABLE c (id bigint PRIMARY KEY, "localtimestamp" text)
+Q INSERT INTO c (id, "localtimestamp") VALUES (1, 'x'), (2, 'y')
+Q SELECT max("localtimestamp") FROM c UNION ALL SELECT max("localtimestamp") FROM c
+P "" SELECT max("localtimestamp") FROM c UNION ALL SELECT max("localtimestamp") FROM c
+D S ""
+B "" ""
+E ""
+S
+Q CREATE TABLE src (id bigint PRIMARY KEY, x text)
+Q INSERT INTO src (id, x) VALUES (1, 'public')
+Q CREATE SCHEMA s
+Q SET search_path TO s, public
+Q CREATE TABLE src (id bigint PRIMARY KEY, x text)
+Q INSERT INTO src (id, x) VALUES (1, 'schema')
+Q CREATE TABLE "localtimestamp" (id bigint PRIMARY KEY, x text)
+Q INSERT INTO "localtimestamp" (id, x) VALUES (1, 'a')
+Q MERGE INTO "localtimestamp" AS u USING src ON u.id = src.id WHEN MATCHED THEN UPDATE SET x = src.x
+Q SELECT x FROM "localtimestamp"
+P "" MERGE INTO "localtimestamp" AS u USING src ON u.id = src.id WHEN MATCHED THEN UPDATE SET x = src.x
+B "" ""
+E ""
+S
+Q SELECT x FROM "localtimestamp"

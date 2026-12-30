@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 /// 識別子が本リポの字句解析器で「引用符の有無によらず 1 個の素の識別子」として読める名前かを確かめる。
 /// 字句解析器は二重引用符識別子を、引用符なしでも同じ 1 個の `Ident` になる語に限って受理する
 /// （予約語・記号入りの名前は引用しても受理されない）。受理されない名前や、引用すると別の意味を
-/// 持つ語（`NULL`・`DEFAULT`・`ARRAY`・`TRUE`・`FALSE`・SQL 値関数名）は、再実行で別物になるか
+/// 持つ語（`NULL`・`DEFAULT`・`ARRAY`・`TRUE`・`FALSE`）は、再実行で別物になるか
 /// 失敗するため書き出せない（黙って別の名前にしない）。
 fn check_name<E>(name: &str) -> Result<(), SchemaDdlError<E>> {
     let plain = matches!(
@@ -23,8 +23,7 @@ fn check_name<E>(name: &str) -> Result<(), SchemaDdlError<E>> {
     );
     let special = ["null", "array", "default", "true", "false"]
         .iter()
-        .any(|w| name.eq_ignore_ascii_case(w))
-        || crate::sql::lexer::is_value_function_keyword(name);
+        .any(|w| name.eq_ignore_ascii_case(w));
     if !plain || special {
         return Err(unsupported(
             "identifier",
@@ -55,6 +54,23 @@ pub(super) fn ident<E>(name: &str) -> Result<String, SchemaDdlError<E>> {
 /// なり、定義として拒否されるため。文字列リテラルと引用識別子の中は触らず、`c.user` の形は字句解析が
 /// 常に名前として読むので対象にしない。入力の前提は [`Namer::externalize`] と同じ。
 pub(super) fn quote_session_names(sql: &str) -> String {
+    quote_bare_words(sql, |w| {
+        crate::sql::session_word::SessionWord::from_word(w).is_some()
+    })
+}
+
+/// 保存した CHECK 述語の書き出し用。CHECK は値の語を保存できないので、裸の日時の語も以前の版が
+/// 引用を落として保存した列名であり、引用して出す（裸のままでは復元で値になる。SQL-37 ポインタ）。
+/// 裸の語が値になる本文（関数の本体・ポリシー・索引の述語）には使わない。
+pub(super) fn quote_check_names(sql: &str) -> String {
+    quote_bare_words(sql, |w| {
+        crate::sql::session_word::SessionWord::from_word(w).is_some()
+            || crate::sql::lexer::is_value_function_keyword(w)
+    })
+}
+
+/// `is_target` が真の裸の語を引用符で囲む。文字列リテラルと引用識別子の中と、`.` に隣り合う語は触らない。
+fn quote_bare_words(sql: &str, is_target: impl Fn(&str) -> bool) -> String {
     let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
     let mut out = String::with_capacity(sql.len());
     let mut quote: Option<char> = None;
@@ -63,9 +79,7 @@ pub(super) fn quote_session_names(sql: &str) -> String {
         if quote.is_none() && is_word(c) {
             let end = rest.find(|c| !is_word(c)).unwrap_or(rest.len());
             let (word, tail) = rest.split_at(end);
-            let is_name = crate::sql::session_word::SessionWord::from_word(word).is_some()
-                && !out.ends_with('.')
-                && !tail.starts_with('.');
+            let is_name = is_target(word) && !out.ends_with('.') && !tail.starts_with('.');
             if is_name {
                 out.push('"');
             }

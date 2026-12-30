@@ -220,8 +220,8 @@ fn parse_clause(tokens: &[Token], mut i: usize) -> Result<(RowLockClause, usize)
             match tokens.get(i) {
                 // `OF` / `,` の直後は名前が必須の位置なので、待機方針語と同じ綴りでも名前として受理する
                 // （`AS "nowait"` への `OF "nowait"`）。字句段は引用有無を保持しないため綴りでは区別できない。
-                // 引用付きの値関数名（`"current_date"` = QuotedNull）・真偽語（QuotedBoolWord）も FROM の
-                // 識別子解析と同様に受理する。
+                // 引用付きの `"null"` 等（QuotedNull）・真偽語（QuotedBoolWord）も FROM の識別子解析と
+                // 同様に受理する。
                 Some(
                     Token::Ident(name) | Token::QuotedNull(name) | Token::QuotedBoolWord(name),
                 ) => {
