@@ -9,6 +9,11 @@
 
 ### Changed
 
+- 論理ダンプの形式を `v3` にし、`CHECK`・式索引・部分索引・行ポリシーの計算の仕方（計算の版）をダンプと復元で保つようにした（Issue #4647・RECOVER-16 ポインタ。[logical-dump.md](docs/design/logical-dump.md) §16）。`v2` のダンプはこれまでどおり復元でき、定義はすべてこれまでと同じ倍精度で計算する。
+  BREAKING CHANGE: `dump` が書くファイルの見出しは `v3` になる。以前の版の `dump-restore` は `v3` を終了コード 4 で拒否し、何も公開しない。以前の版で復元する予定のダンプは、以前の版で取る。
+  BREAKING CHANGE: 式を持つ定義の直前に、復元専用の指示 `RESTORE ARITHMETIC FLOAT FOR ...` が入る。SQL ではないので、ファイルを `psql` へ流すと構文エラーになる。これまで指示を含まなかった `--shared-only` のダンプも同じ。`psql` は既定ではエラーの後も続けて定義を作るので、流し込む場合は `-v ON_ERROR_STOP=1` を付ける。
+  BREAKING CHANGE: `dump-restore` は、表の枠に書かれた `CREATE TABLE ... AS` を拒否する（`dump` は出力しない）。
+  BREAKING CHANGE: engine の公開 enum `DdlObjectKind` に `Arithmetic` を追加した。`export_schema_ddl`・`export_logical_dump` の出力を自分で流し直すコードは、この指示と続く `CREATE` 文を、追加した `EngineCore::restore_definition` へ一緒に渡す。`ParsedCheck` は構造体リテラルで作れなくなった。wire-server の公開 enum `dump_file::StmtKind`・`dump_file::FileError` に項目を追加し、`dump_file::MAGIC` の値を変えた（網羅 `match` の下流は腕の追加が必要）。
 - 主キー・`UNIQUE`・一意索引の列を `RENAME COLUMN` で改名した後、変更ログが有効な大きい表で、`INSERT` と一意キーを変える `UPDATE` が `54000` で失敗し続ける誤りを直した（Issue #4661・TABLE-16・TABLE-38 ポインタ。[alter-table-rename-column.md](docs/design/alter-table-rename-column.md)「Issue #4661 追記」）。改名は一意キーの索引を作り直さず、そのまま使う。索引の作り直しは、接続の切断と `statement_timeout` で途中で止まるようになった。保存形式と公開 API の変更はない。以前の版で改名して書き込めなくなった表の回復は、次の項目で行う。
 - 大きい一意キー索引（主キー・`UNIQUE`・一意索引）の作り直しが、変更ログの 1 commit の上限や `statement_timeout` に当たると、その表へ書き込めないままになる誤りを直した（Issue #4661・TABLE-16 ポインタ。[unique-index-split-rebuild.md](docs/design/unique-index-split-rebuild.md)）。残りが 1,024 行を超える作り直しは、小さい commit に分けて進め、失敗しても進んだ分を残す。自動コミットの 1 文は、作り直した後に内部でやり直すので失敗を見せない。すでに書き込めなくなった表も、普通に書き直すだけで回復する。
   動作の変更: `COPY`・HTTP・公開 API・ルーチンやトリガを実行した文・複数文の簡易クエリ・1 つの Sync 区間の 2 文目以降は、大きい作り直しが要るときに 1 回だけ `54000`（固定文言）を返し、再試行で通る（これまでは、上限の内側なら文の中で作り直していた）。明示トランザクションの中の文は、これまでどおり文の中で作り直しを試み、`BEGIN` からの再試行のたびに少なくとも 1 commit 分進む。作り直しの途中の索引を以前の版で開くと、最初から作り直す。

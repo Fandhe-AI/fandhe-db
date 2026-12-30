@@ -84,12 +84,10 @@ fn dump(
 /// 断片を空 DB へ順に流し込む。COPY はヘッダから終端行までを 1 つの COPY として駆動する。
 fn replay(core: &EngineCore, pieces: &[Piece]) {
     let mut copy: Option<(String, String, Vec<u8>)> = None;
+    let mut ddl = crate::dump_replay::DumpReplay::new(core, ctx(TENANT), SessionState::default());
     for p in pieces {
         match p {
-            Piece::Ddl(sql) if sql.starts_with("RESTORE ") => core
-                .apply_restore_directive(TENANT, sql)
-                .unwrap_or_else(|e| panic!("restore directive must apply: {e}")),
-            Piece::Ddl(sql) => ok(core, sql),
+            Piece::Ddl(sql) => ddl.apply(sql),
             Piece::Data(TableDataPart::Insert, _, sql) => ok(core, sql),
             Piece::Data(TableDataPart::CopyHeader, tenant, sql) => {
                 copy = Some((tenant.clone(), sql.clone(), Vec::new()));
@@ -114,6 +112,7 @@ fn replay(core: &EngineCore, pieces: &[Piece]) {
             }
         }
     }
+    ddl.finish();
     assert!(copy.is_none(), "unterminated COPY");
 }
 

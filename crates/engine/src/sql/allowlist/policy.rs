@@ -44,6 +44,9 @@ pub struct ValidatedCreatePolicy {
     pub(crate) roles: Vec<PolicyRoleSpec>,
     pub(crate) using: Option<Vec<WherePredicate>>,
     pub(crate) check: Option<Vec<WherePredicate>>,
+    /// 論理ダンプの復元だけが付ける計算の版（Issue #4647。`USING` と `WITH CHECK` に共通）。`EngineCore::restore_definition` が解析の後に入れる。
+    /// `None` は新しく作る定義で、実行段が `ExprArith::NEW_STORED_DEFINITION` を使う。
+    pub(crate) restored_arith: Option<crate::sql::udf_call::ExprArith>,
 }
 
 /// `ALTER POLICY` の動作。
@@ -300,6 +303,7 @@ pub(crate) fn validate_create_policy_tokens(
         roles,
         using,
         check,
+        restored_arith: None,
     })
 }
 

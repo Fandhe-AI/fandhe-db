@@ -51,6 +51,7 @@ fn round_trip_through_cli(label: &str, format: &str) {
         "enum-type",
         "sequence",
         "sequence-value",
+        "arithmetic",
         "table",
         "foreign-key",
         "index",
@@ -104,6 +105,8 @@ fn full_fixture_round_trips_through_cli_insert() {
 struct Frame {
     start: usize,
     end: usize,
+    /// 直前に並ぶ計算の版の指示（`arithmetic`）の先頭。無ければ `start`（Issue #4647）。
+    unit_start: usize,
     /// `@stmt` の種別語、COPY の枠は `copy`。
     kind: String,
 }
@@ -115,6 +118,7 @@ fn parse_frames(text: &str) -> (usize, Vec<Frame>, usize) {
     let header_end = text.find(body_mark).expect("body mark") + body_mark.len();
     let mut pos = header_end;
     let mut frames = Vec::new();
+    let mut unit_start = pos;
     loop {
         let nl = text[pos..].find('\n').expect("marker line") + pos;
         let line = &text[pos..nl];
@@ -150,8 +154,17 @@ fn parse_frames(text: &str) -> (usize, Vec<Frame>, usize) {
             }
         }
         assert!(end <= bytes.len());
-        frames.push(Frame { start, end, kind });
         pos = end;
+        let is_directive = kind == "arithmetic";
+        frames.push(Frame {
+            start,
+            end,
+            unit_start,
+            kind,
+        });
+        if !is_directive {
+            unit_start = pos;
+        }
     }
 }
 
@@ -327,7 +340,8 @@ fn damaged_full_fixture_dumps_are_rejected_and_publish_nothing() {
             .unwrap_or_else(|| panic!("fixture lacks {k}"))
             .clone()
     };
-    let slice = |f: &Frame| text[f.start..f.end].to_string();
+    // 計算の版の指示は対象の文の直前にだけ置けるので、入れ替え・重複では対象の文と一緒に動かす。
+    let slice = |f: &Frame| text[f.unit_start..f.end].to_string();
     let first_table = kind_first("table");
     let moves: Vec<(&str, Frame)> = vec![
         ("index-before-table", kind_first("index")),
@@ -343,9 +357,9 @@ fn damaged_full_fixture_dumps_are_rejected_and_publish_nothing() {
     ];
     for (name, moved) in &moves {
         let mut s2 = String::new();
-        s2.push_str(&text[..first_table.start]);
+        s2.push_str(&text[..first_table.unit_start]);
         s2.push_str(&slice(moved));
-        s2.push_str(&text[first_table.start..moved.start]);
+        s2.push_str(&text[first_table.unit_start..moved.unit_start]);
         s2.push_str(&text[moved.end..]);
         assert_rejected(&dir, s2.as_bytes(), name, Reject::Apply("42P01"));
     }
@@ -389,14 +403,16 @@ fn damaged_full_fixture_dumps_are_rejected_and_publish_nothing() {
         }
         let mut s2 = String::new();
         s2.push_str(&text[..f.end]);
-        s2.push_str(&slice(f));
+        let why = if f.kind == "arithmetic" {
+            // 同じ定義への指示は 1 つだけ（実行の前に拒否する）。
+            s2.push_str(&text[f.start..f.end]);
+            Reject::NotAllowed
+        } else {
+            s2.push_str(&slice(f));
+            Reject::Apply(duplicate_sqlstate(&f.kind))
+        };
         s2.push_str(&text[f.end..]);
-        assert_rejected(
-            &dir,
-            s2.as_bytes(),
-            &format!("duplicate {}", f.kind),
-            Reject::Apply(duplicate_sqlstate(&f.kind)),
-        );
+        assert_rejected(&dir, s2.as_bytes(), &format!("duplicate {}", f.kind), why);
     }
     // 主キーを持つ表（`child`）のデータの重複は、主キー違反（23505）で拒否される。COPY の枠は表名で
     // 指定する。INSERT 形式のダンプでも、先頭の INSERT 枠（`child` 表）の重複を同様に確かめる。

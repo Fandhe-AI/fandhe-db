@@ -122,15 +122,13 @@ fn dump(
 }
 
 fn replay(core: &EngineCore, tenant: &str, stmts: &[(DdlSection, String)]) {
+    // 復元指示・式を持つ定義は SQL ではなく engine の復元用入口で適用する（Issue #3096・#4647）。
+    let mut replay =
+        crate::dump_replay::DumpReplay::new(core, ctx(tenant), SessionState::default());
     for (_, sql) in stmts {
-        if sql.starts_with("RESTORE ") {
-            // ロール・権限の復元指示は SQL ではなく engine の復元用入口で適用する（Issue #3096）。
-            core.apply_restore_directive(tenant, sql)
-                .unwrap_or_else(|e| panic!("restore directive must apply: {e}"));
-        } else {
-            ok(core, tenant, sql);
-        }
+        replay.apply(sql);
     }
+    replay.finish();
 }
 
 fn populate(core: &EngineCore, t: &str) {
