@@ -21763,39 +21763,18 @@ fn split_view_check_option(tokens: &[Token]) -> (&[Token], crate::catalog::ViewC
 /// `CREATE MATERIALIZED VIEW` の前置部の解析結果（名前・`IF NOT EXISTS`・列別名・`AS` 以降）。
 type MatviewHead<'a> = (String, bool, Vec<String>, &'a [Token]);
 
-/// いずれかの `SELECT DISTINCT` の列挙に、裸の日時の語だけの項目があるか。
-fn distinct_list_has_lone_time_word(tokens: &[Token]) -> bool {
+/// いずれかの `SELECT DISTINCT` の先頭の項目が、裸の日時の語だけ（別名は可）か。
+fn distinct_list_starts_with_time_word(tokens: &[Token]) -> bool {
     (0..tokens.len()).any(|i| {
-        if !matches!(tokens.get(i), Some(Token::Keyword(Keyword::Select)))
-            || !is_distinct_modifier(tokens, i.saturating_add(1))
-        {
-            return false;
-        }
-        let mut depth = 0usize;
-        let mut at = i.saturating_add(2);
-        let mut item_start = true;
-        while let Some(t) = tokens.get(at) {
-            match t {
-                Token::Punct('(') => depth = depth.saturating_add(1),
-                Token::Punct(')') if depth == 0 => break,
-                Token::Punct(')') => depth = depth.saturating_sub(1),
-                Token::Keyword(Keyword::From) if depth == 0 => break,
-                Token::TimeValue(_)
-                    if depth == 0
-                        && item_start
-                        && matches!(
-                            tokens.get(at.saturating_add(1)),
-                            None | Some(Token::Punct(',' | ')') | Token::Keyword(Keyword::From))
-                        ) =>
-                {
-                    return true;
-                }
-                _ => {}
-            }
-            item_start = depth == 0 && matches!(t, Token::Punct(','));
-            at = at.saturating_add(1);
-        }
-        false
+        matches!(tokens.get(i), Some(Token::Keyword(Keyword::Select)))
+            && is_distinct_modifier(tokens, i.saturating_add(1))
+            && matches!(tokens.get(i.saturating_add(2)), Some(Token::TimeValue(_)))
+            && matches!(
+                tokens.get(i.saturating_add(3)),
+                None | Some(
+                    Token::Punct(',' | ')') | Token::Keyword(Keyword::From) | Token::Ident(_)
+                )
+            )
     })
 }
 
@@ -21832,8 +21811,8 @@ fn validate_view_body_for_storage(
             "SELECT DISTINCT ON is not supported in this context",
         ));
     }
-    // 保存した本文は `DISTINCT` の列挙に単独で書いた裸の日時の語を読み直せないので、作成の時点で拒否する。
-    if distinct_list_has_lone_time_word(body_tokens) {
+    // `DISTINCT` の先頭の裸の日時の語は、従来どおり作成の時点で拒否する。
+    if distinct_list_starts_with_time_word(body_tokens) {
         return Err(SqlSurfaceError::unsupported(
             crate::catalog::VIEW_BODY_SHAPE_MESSAGE,
         ));

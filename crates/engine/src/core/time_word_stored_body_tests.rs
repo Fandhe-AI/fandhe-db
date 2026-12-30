@@ -254,3 +254,83 @@ fn bare_words_in_name_positions_survive_dump_and_restore() {
         }
     }
 }
+
+/// 以前の版が引用なしで保存したビュー本文の列参照は、ダンプで引用して出し、復元先でも列を読む。
+/// ビューの上のビューと `DISTINCT` の列挙も同じ。`CREATE` がそのまま受理する本文は、語を変えずに出す。
+#[test]
+fn legacy_unquoted_view_columns_survive_dump_and_restore() {
+    for word in WORDS {
+        let path = unique_db_path(&format!("sql4636-legacy-view-{word}"));
+        let target = unique_db_path(&format!("sql4636-legacy-view-to-{word}"));
+        let _g = CleanupGuard(path.clone());
+        let _t = CleanupGuard(target.clone());
+        {
+            let core = open(&path);
+            let n = format!("\"{word}\"");
+            for sql in [
+                format!("CREATE TABLE q (id BIGINT PRIMARY KEY, {n} TEXT)"),
+                format!("INSERT INTO q (id, {n}) VALUES (1, 'one') USING OPERATION_ID 'a'"),
+                format!("INSERT INTO q (id, {n}) VALUES (2, 'two') USING OPERATION_ID 'b'"),
+                "CREATE TABLE r (id BIGINT PRIMARY KEY, d DATE)".to_string(),
+            ] {
+                assert_eq!(run(&core, true, &sql), "ok", "{sql}");
+            }
+        }
+        {
+            let storage = Storage::open(&path).expect("open storage");
+            storage
+                .create_view(
+                    "v1",
+                    "q",
+                    &format!("SELECT id, {word} FROM q WHERE {word} = 'one'"),
+                )
+                .expect("legacy view");
+            storage
+                .create_view("v2", "v1", &format!("SELECT {word} FROM v1"))
+                .expect("legacy view on view");
+            storage
+                .create_view("v4", "q", &format!("SELECT DISTINCT {word} FROM q"))
+                .expect("legacy distinct view");
+            // 同名の列が無い表のビュー。裸のままで受理されるので、語を変えない。
+            storage
+                .create_view(
+                    "v3",
+                    "r",
+                    &format!("SELECT id FROM r ORDER BY {word} LIMIT 5"),
+                )
+                .expect("view without the column");
+        }
+        let source = open(&path);
+        let statements = dump(&source);
+        let v3 = statements
+            .iter()
+            .find(|s| s.contains("\"v3\""))
+            .expect("v3");
+        assert!(v3.contains(&format!("ORDER BY {word}")), "{v3}");
+        let restored = open(&target);
+        restore(&statements, &restored);
+        for sql in [
+            format!("INSERT INTO q (id, \"{word}\") VALUES (1, 'one') USING OPERATION_ID 'a'"),
+            format!("INSERT INTO q (id, \"{word}\") VALUES (2, 'two') USING OPERATION_ID 'b'"),
+        ] {
+            assert_eq!(run(&restored, true, &sql), "ok", "{sql}");
+        }
+        for core in [&source, &restored] {
+            assert_eq!(
+                run(core, true, "SELECT * FROM v1"),
+                "[[SignedInteger(1), Text(\"one\")]]",
+                "{word}"
+            );
+            assert_eq!(
+                run(core, true, "SELECT * FROM v4"),
+                "[[Text(\"one\")], [Text(\"two\")]]",
+                "{word}"
+            );
+            assert_eq!(
+                run(core, true, "SELECT * FROM v2"),
+                "[[Text(\"one\")]]",
+                "{word}"
+            );
+        }
+    }
+}

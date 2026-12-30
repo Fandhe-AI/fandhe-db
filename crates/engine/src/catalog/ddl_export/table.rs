@@ -547,6 +547,25 @@ pub(super) fn render_create_index<E>(
     Ok(s)
 }
 
+/// 復元で作り直すときの VIEW・マテリアライズド VIEW の本文。保存した本文の読み直しは裸の日時の語を
+/// すべて列名とするが、`CREATE` は列名だけが入る位置でしかそう読まない（SQL-37 ポインタ）。
+/// 裸のままでは `CREATE` が受理しない本文だけ、語を引用して出す（以前の版が引用を落とした列名）。
+fn view_body_for_restore(body: String) -> String {
+    let quoted = quote_check_names(&body);
+    if quoted == body {
+        return body;
+    }
+    let statement = format!("CREATE VIEW v AS {body}");
+    let accepted = crate::sql::lexer::tokenize_marked(&statement)
+        .ok()
+        .is_some_and(|t| crate::sql::allowlist::validate_create_view_tokens(&t).is_ok());
+    if accepted {
+        body
+    } else {
+        quoted
+    }
+}
+
 /// VIEW 1 件の `CREATE VIEW` 文を作る。
 pub(super) fn render_create_view<E>(
     ctx: &Ctx<'_>,
@@ -558,6 +577,7 @@ pub(super) fn render_create_view<E>(
     let body = ctx
         .namer
         .externalize::<E>("view", repinned.as_deref().unwrap_or(&def.body_sql))?;
+    let body = view_body_for_restore(body);
     let mut s = String::from("CREATE VIEW ");
     s.push_str(&ctx.namer.qualified_required::<E>(view_key)?);
     if !def.column_aliases.is_empty() {
@@ -585,6 +605,7 @@ pub(super) fn render_create_materialized_view<E>(
     let body = ctx
         .namer
         .externalize::<E>("materialized view", &def.body_sql)?;
+    let body = view_body_for_restore(body);
     let mut s = String::from("CREATE MATERIALIZED VIEW ");
     s.push_str(&ctx.namer.qualified_required::<E>(key)?);
     if !def.column_aliases.is_empty() {

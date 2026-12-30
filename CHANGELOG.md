@@ -15,7 +15,7 @@
   BREAKING CHANGE: `VALUES`・列の `DEFAULT` などの定数式の引用付きの 5 語は、`42601` でなく普通の名前と同じ `42703` になる。PL/pgSQL で同名の変数を `VALUES` に書く形は受理する。
   BREAKING CHANGE: 集計と併用する窓の `PARTITION BY`・`ORDER BY` に、同じ語を裸と引用付きの両方で書く形は `0A000` になる。どちらか一方の書き方にする。
   BREAKING CHANGE: 名前の位置に裸の 5 語を書く文（別名・表名など）を以前の版で実行した `OPERATION_ID` の再送は、別の文として `22023` になる。公開 enum `Token` に `TimeValue` を追加した（網羅 `match` の下流は腕の追加が必要）。
-  論理ダンプは、同名の列を持つ表・ビューを書き出せるようになった（これまでは失敗した）。以前の版が引用を落として保存した `CHECK` の列名は、引用して出す。
+  論理ダンプは、同名の列を持つ表・ビューを書き出せるようになった（これまでは失敗した）。以前の版が引用を落として保存した `CHECK` の列名と、裸のままでは作り直せないビュー本文の列名は、引用して出す。
 - 集計とウィンドウ関数を併用する文の `WHERE` の `$n` で、`Describe(Statement)` が型の入力検査に落ちて失敗していたのを直した（Issue #4622・SQL-64 ポインタ。[wire-extended-query-param-binding.md](docs/design/wire-extended-query-param-binding.md)「Issue #4622 追記」）。公開 API の変更はない。
   BREAKING CHANGE: `GROUP BY` の無いウィンドウ併用文の `HAVING` より後ろの `$n` は、Parse で `42601` になる（整数列・文字列列では従来成功していた）。
 - ENUM 型・ビュー・索引・SEQUENCE・matview の数の上限を、テナントの全 SCHEMA の合計と共有の `public` ごとに起動時の `--max-catalog-objects-per-tenant`・`--max-public-catalog-objects` で下げられるようにした（Issue #4551・SQL-46 ポインタ。[schema-limits-cli.md](docs/design/schema-limits-cli.md)）。未指定の挙動は変わらない。公開 API に `schema_limits::ObjectCountLimits` と `SchemaLimits::with_object_counts` を追加した。

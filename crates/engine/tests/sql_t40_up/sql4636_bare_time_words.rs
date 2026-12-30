@@ -103,7 +103,7 @@ const STATEMENTS: &[&str] = &[
     "CREATE INDEX be ON c ({w})",
     "SELECT x FROM c AS {w}",
     "SELECT x AS {w} FROM c WHERE id = 1",
-    // 値を受け付けない右辺の形（エラー文にトークンの内部表現を出さない）。
+    // 値を受け付けない右辺の形（名前と同じエラーのまま）。
     "SELECT id FROM c WHERE x IN ('a', {w})",
     "SELECT a.id FROM c a JOIN src b ON a.id = b.id WHERE a.x < {w}",
     "SELECT a.id FROM c a JOIN src b ON a.id = b.id AND a.x = {w}",

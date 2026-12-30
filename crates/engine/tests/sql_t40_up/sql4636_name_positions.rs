@@ -1,7 +1,7 @@
 //! 列名だけが入る位置の裸の日時の語は、同名の列を読む（`main` の既存の結果を変えない。SQL-37 のポインタ。
 //! Issue #4636）。保存済みの関数の本体が同じ結果を返し、同じ行へ書くことと、列権限の要求も固定する。
 
-use crate::sql3748_common::{ctx, new_core, session_for, tx_as, verdict};
+use crate::sql3748_common::{ctx, new_core, session_for, tx_as, verdict, wire_ext};
 use engine::core::EngineCore;
 use engine::sql::mode::SessionState;
 
@@ -103,6 +103,18 @@ fn a_bare_word_in_a_name_only_position_reads_the_column() {
             if got.first() != got.last() || got.iter().any(|g| g.contains('|')) {
                 bad.push(format!("{word} read {k}: {template} => {got:?}"));
             }
+            // 拡張クエリでも同じ結果になる。
+            let mut txn = core.new_session_transaction();
+            let extended = verdict(&wire_ext(
+                &core,
+                "alice",
+                &mut s,
+                &mut txn,
+                &template.replace("{w}", word),
+            ));
+            if Some(&extended) != got.last() {
+                bad.push(format!("{word} extended {k}: {template} => {extended}"));
+            }
         }
         for (k, template) in WRITES.iter().enumerate() {
             let mut outcomes = Vec::new();
@@ -146,7 +158,7 @@ fn a_bare_word_in_a_name_only_position_reads_the_column() {
 }
 
 /// 集計と併用する窓のキーの裸の語は値のまま（全グループが 1 区画）。裸と引用付きの併記は拒否する。
-/// `SELECT DISTINCT` だけの裸の語を持つビューは作れない。
+/// `SELECT DISTINCT` の先頭が裸の語だけのビューは作れない。2 番目以降の列は作れる。
 #[test]
 // intentional: docs/design/datetime-scalar-functions.md
 fn grouped_window_keys_and_distinct_views_keep_the_previous_results() {
@@ -166,9 +178,11 @@ fn grouped_window_keys_and_distinct_views_keep_the_previous_results() {
                      GROUP BY x, \"{word}\" ORDER BY x"
                 ),
                 format!("CREATE VIEW v AS SELECT DISTINCT {word} FROM q"),
+                format!("CREATE VIEW va AS SELECT DISTINCT {word} AS a FROM q"),
+                format!("CREATE VIEW vx AS SELECT DISTINCT x, {word} FROM q"),
             ],
         );
-        let [whole, mixed, view] = got.as_slice() else {
+        let [whole, mixed, view, aliased, second] = got.as_slice() else {
             panic!("{got:?}");
         };
         // `current_time`（timetz）の値は未対応なので、値と読んだ結果は拒否になる。
@@ -179,6 +193,8 @@ fn grouped_window_keys_and_distinct_views_keep_the_previous_results() {
         }
         assert!(mixed.starts_with("0A000|"), "{word}: {mixed}");
         assert!(view.starts_with("42601|"), "{word}: {view}");
+        assert!(aliased.starts_with("42601|"), "{word}: {aliased}");
+        assert!(!second.contains('|'), "{word}: {second}");
     }
 }
 
