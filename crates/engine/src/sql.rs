@@ -258,6 +258,8 @@ pub(crate) mod set_op;
 pub(crate) mod set_op_explain;
 pub(crate) mod sparse_cache;
 pub mod statement_splitter;
+#[cfg(test)]
+mod stored_arith_tests;
 pub(crate) mod string_fn;
 pub(crate) mod subquery;
 pub(crate) mod time_fn;

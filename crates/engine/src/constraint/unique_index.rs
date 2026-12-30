@@ -28,7 +28,9 @@ use std::collections::{HashMap, HashSet};
 /// 旧版のマーカーを fail-closed に無効化するため（据え置くと、新しい序数の正引きがバックフィル
 /// されないまま「構築済み」と誤認され、強制漏れ＝fail-open になる）。無効化されたテナントは
 /// 次回の書き込みで 1 回だけ再構築される。
-const FORMAT_VERSION: u32 = 4;
+///
+/// 版 5 は、式要素と部分索引の述語の計算の版を署名に含める（Issue #4647）。
+const FORMAT_VERSION: u32 = 5;
 
 // [`check_and_update`] が行ストアを読み戻した回数（単体テスト専用の計測
 // フック。Issue #1070 受け入れ条件 1「検査コストがテナントの保有行数に
@@ -943,6 +945,9 @@ where
 }
 
 #[cfg(test)]
+mod rebuild_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -959,11 +964,11 @@ mod tests {
         assert_eq!(&rsub[1..], &42u64.to_be_bytes());
     }
 
-    /// 永続バイト列は rowid 化の前後で不変（`FORMAT_VERSION` を据え置く根拠。Issue #2194）:
-    /// 逆引きサブキーは `[0x02][u64 BE]`、正引き値は u64 BE の 8 バイト。
+    /// 行の参照の永続バイト列は rowid 化の前後で不変（Issue #2194）: 逆引きサブキーは `[0x02][u64 BE]`、
+    /// 正引き値は u64 BE の 8 バイト。版 5（Issue #4647）が変えたのは署名だけ。
     #[test]
     fn persisted_row_reference_bytes_are_unchanged_golden() {
-        assert_eq!(FORMAT_VERSION, 4);
+        assert_eq!(FORMAT_VERSION, 5);
         assert_eq!(
             reverse_subkey(RowId::from_legacy_id(0x0102_0304_0506_0708)),
             vec![REVERSE_TAG, 1, 2, 3, 4, 5, 6, 7, 8]

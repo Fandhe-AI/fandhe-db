@@ -462,7 +462,7 @@ impl UniqueKeyPlan {
         for spec in &self.expr_specs {
             Self::push_index_signature(&spec.index_name, &spec.elements, schema, compiled, out)?;
         }
-        // 部分 UNIQUE 索引（Issue #1657）。索引名・述語の正規化 SQL・要素の種別を含めるため、作成・
+        // 部分 UNIQUE 索引（Issue #1657）。索引名・述語の正規化 SQL と計算の版・要素の種別を含めるため、作成・
         // 削除・述語や式の変更・参照列の改名や型変更でマーカーが不一致になり再構築される。
         out.extend_from_slice(&(self.partial_specs.len() as u32).to_be_bytes());
         for spec in &self.partial_specs {
@@ -476,6 +476,8 @@ impl UniqueKeyPlan {
             let predicate = spec.predicate.sql.as_bytes();
             out.extend_from_slice(&(predicate.len() as u32).to_be_bytes());
             out.extend_from_slice(predicate);
+            // 述語が同じでも計算の版が違えば対象の行が違う（Issue #4647）。
+            out.push(spec.predicate.arith.signature_tag());
         }
         Ok(())
     }
