@@ -182,7 +182,7 @@ fn responses_without_select_privilege_do_not_depend_on_the_column() {
         &core,
         "alice",
         2,
-        &["s", "v", "k", "b", "c", "ts", "j", "ar", "nosuch"],
+        &["id", "s", "v", "k", "b", "c", "ts", "j", "ar", "nosuch"],
     );
 }
 
@@ -206,7 +206,7 @@ fn responses_of_another_tenant_do_not_depend_on_the_column() {
         &core,
         "bob",
         2,
-        &["s", "v", "k", "b", "c", "ts", "j", "ar", "nosuch"],
+        &["id", "s", "v", "k", "b", "c", "ts", "j", "ar", "nosuch"],
     );
 }
 
@@ -274,4 +274,38 @@ fn lateral_template_is_an_accepted_shape() {
     let sql = LATERAL.replace("{c}", "s");
     let out = respond(&core, "alice", &mut session, &sql, None, Some("x"));
     assert_eq!(out, "describe None execute None / simple None");
+}
+
+/// 他テナントの SCHEMA 配下の表は、どの列を指しても同じ応答になる。
+#[test]
+fn another_tenants_schema_responds_uniformly() {
+    let (core, _g) = world("sql4532-parse-schema");
+    let mut operator = session_for("alice");
+    operator.allow_ddl();
+    for sql in [
+        "CREATE SCHEMA hidden",
+        "CREATE TABLE hidden.t (id BIGINT PRIMARY KEY, s TEXT, k INTEGER)",
+    ] {
+        let out = verdict(&core.execute_sql_in_session(&ctx("alice"), &mut operator, sql));
+        assert!(!out.contains('|'), "{sql}: {out}");
+    }
+    let mut bob = session_for("bob");
+    bob.allow_ddl();
+    for sql in ["CREATE ROLE ra", "CREATE ROLE rb"] {
+        let out = verdict(&core.execute_sql_in_session(&ctx("bob"), &mut bob, sql));
+        assert!(!out.contains('|'), "{sql}: {out}");
+    }
+    let template = BODY
+        .replace("{w}", "a.{c} LIKE $1")
+        .replace("ka AS a", "hidden.t AS a");
+    let mut seen: Vec<String> = Vec::new();
+    for column in ["id", "s", "k", "nosuch"] {
+        let mut session = role_session("bob", 2);
+        let sql = template.replace("{c}", column);
+        let out = respond(&core, "bob", &mut session, &sql, None, Some("x"));
+        if !seen.contains(&out) {
+            seen.push(out);
+        }
+    }
+    assert_eq!(seen.len(), 1, "{seen:?}");
 }

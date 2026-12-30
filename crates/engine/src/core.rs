@@ -11913,6 +11913,10 @@ impl EngineCore {
             }
         };
         let column_type = |table: &str, column: &str| -> Option<PreparedParamType> {
+            // 列型を引かない区間では、疑似 `id` も型を持たせない（`id` だけ整数の誤りになるのを防ぐ）。
+            if blind {
+                return None;
+            }
             let id_type = || Some(PreparedParamType::Column(ColumnMeta::Id));
             let (schema, column) = match schema_of(table).ok_or(()) {
                 Ok(schema) if column == "id" && schema.has_pseudo_id() => return id_type(),
@@ -11923,7 +11927,6 @@ impl EngineCore {
                 // 解決できなければ、`id` は従来どおり疑似列、他は未解決（`Text`）。
                 Err(_) => {
                     let resolved = match read_snap {
-                        _ if blind => None,
                         // 再 Parse（Issue #3197）は BEGIN 時点のスナップショットでビューを引く。
                         Some(rs) => {
                             let view = crate::catalog::ViewWriteSnapshot::over(rs);
