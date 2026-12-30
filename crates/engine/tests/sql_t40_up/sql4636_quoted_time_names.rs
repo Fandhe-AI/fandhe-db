@@ -119,6 +119,11 @@ fn trigger_when_rejects_bare_time_words() {
     ] {
         cases.push((format!("{w}(3) IS NOT NULL"), CALL));
     }
+    // 裸の `current_user` 等も、同じ入口で従来の文言のまま拒否する。
+    cases.push((
+        "NEW.id = current_user".to_string(),
+        "0A000|feature not supported: current_user and similar values are not supported in this context",
+    ));
     let mut bad = Vec::new();
     for (i, (cond, want)) in cases.iter().enumerate() {
         let sql = format!(
