@@ -120,7 +120,7 @@ impl CompiledIndexExpressions {
         for decl in decls {
             let expr = crate::sql::allowlist::parse_index_expression_text(&decl.sql)
                 .map_err(|_| drifted())?;
-            let bound = crate::sql::index_expr::bind_index_expression(&expr, schema)
+            let bound = crate::sql::index_expr::bind_index_expression(&expr, schema, decl.arith)
                 .map_err(|_| drifted())?;
             if bound.sql != decl.sql {
                 return Err(drifted());
@@ -356,7 +356,7 @@ impl ExpressionKeyIndex {
         // 永続データは untrusted。再解析・再束縛し、保存形へ描き戻して一致することを確認する。
         let expr = crate::sql::allowlist::parse_index_expression_text(&decl.sql)
             .map_err(|_| ScalarIndexBuildError::Unbuildable)?;
-        let bound = crate::sql::index_expr::bind_index_expression(&expr, schema)
+        let bound = crate::sql::index_expr::bind_index_expression(&expr, schema, decl.arith)
             .map_err(|_| ScalarIndexBuildError::Unbuildable)?;
         if bound.sql != decl.sql {
             return Err(ScalarIndexBuildError::Unbuildable);
@@ -758,7 +758,9 @@ impl ExpressionIndexMatcher {
             let Ok(expr) = crate::sql::allowlist::parse_index_expression_text(&decl.sql) else {
                 continue;
             };
-            let Ok(bound) = crate::sql::index_expr::bind_index_expression(&expr, schema) else {
+            let Ok(bound) =
+                crate::sql::index_expr::bind_index_expression(&expr, schema, decl.arith)
+            else {
                 continue;
             };
             if bound.sql != decl.sql {
@@ -884,7 +886,12 @@ mod matcher_tests {
     /// 式テキストを束縛し、カタログに保存される正規化 SQL と束縛済み式木を得る。
     fn bind(text: &str) -> crate::sql::index_expr::BoundIndexExpression {
         let expr = crate::sql::allowlist::parse_index_expression_text(text).expect("parse");
-        crate::sql::index_expr::bind_index_expression(&expr, &schema()).expect("bind")
+        crate::sql::index_expr::bind_index_expression(
+            &expr,
+            &schema(),
+            crate::sql::udf_call::ExprArith::Float,
+        )
+        .expect("bind")
     }
 
     fn decl(name: &str, element: usize, text: &str) -> DeclaredExpressionKey {
@@ -892,6 +899,7 @@ mod matcher_tests {
             index_name: name.to_string(),
             element,
             sql: bind(text).sql,
+            arith: crate::sql::udf_call::ExprArith::Float,
         }
     }
 

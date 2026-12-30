@@ -134,9 +134,12 @@ pub(crate) fn bind_generated_column(
         let _ = crate::sql::set_expr::bind_set_expr(&column.name, &folded, column, schema)?;
     }
     // 型に依存する決定性（`TIMESTAMPTZ` の CAST 等）の再判定。式索引の文言を生成列の文言へ差し替える。
-    if let Err(e) =
-        crate::sql::index_expr::check_bound_index_expression_determinism(&folded, schema)
-    {
+    // 部分式の型（`TIMESTAMPTZ` か）だけを見る検査なので、計算の仕方は結果に影響しない。
+    if let Err(e) = crate::sql::index_expr::check_bound_index_expression_determinism(
+        &folded,
+        schema,
+        crate::sql::udf_call::ExprArith::Float,
+    ) {
         return Err(match e {
             SqlSurfaceError::InvalidObjectDefinition { .. } => {
                 crate::sql::index_expr::not_immutable_at(IndexExprSite::Generated)

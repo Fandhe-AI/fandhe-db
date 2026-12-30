@@ -31,7 +31,7 @@ use crate::sql::cast::CastType;
 use crate::sql::mode::SessionState;
 use crate::sql::udf_call::{
     body_reaches_function, commit_function_definition, prepare_function_replacement,
-    prepare_function_with_signature_prechecked, PreparedUdf, RoutineReturn,
+    prepare_function_with_signature_prechecked, ExprArith, PreparedUdf, RoutineReturn,
 };
 use crate::storage::Storage;
 
@@ -129,6 +129,7 @@ fn catalog_def_from_prepared(
         body_source: body_source.to_string(),
         attrs: attrs.clone(),
         standard_body: false,
+        arith: prepared.arith,
     })
 }
 
@@ -235,6 +236,7 @@ pub(crate) fn execute_create_function_persistent(
         param_types,
         return_type,
         body,
+        ExprArith::NEW_STORED_DEFINITION,
         &|| precheck_catalog_capacity(storage, tenant_id, name, max_functions, false),
     )?;
     reject_session_local_dependency(session, &prepared.body)?;
@@ -288,6 +290,7 @@ pub(crate) fn execute_create_or_replace_function_persistent(
         param_types,
         return_type,
         body,
+        ExprArith::NEW_STORED_DEFINITION,
         &|| precheck_catalog_capacity(storage, tenant_id, name, max_functions, true),
     )?;
     reject_session_local_dependency(session, &prepared.body)?;
@@ -476,6 +479,7 @@ pub(crate) fn execute_create_routine_persistent(
         body_source: spec.body_source.to_string(),
         attrs: spec.attrs.clone(),
         standard_body: spec.standard_body,
+        arith: ExprArith::NEW_STORED_DEFINITION,
     };
     if or_replace {
         // 関数間の循環は、標準形の依存辺について write txn 内で検査される（`replace_function_with_deps`）。
@@ -839,7 +843,8 @@ mod tests {
         let body_x = parse_body("x");
         let mut seed = SessionState::default();
         let _ = &mut seed;
-        let prepared_f = prepare_function_definition(a.udfs(), "f", &p, &body_x).expect("f");
+        let prepared_f =
+            prepare_function_definition(a.udfs(), "f", &p, &body_x, ExprArith::Float).expect("f");
         storage
             .create_function(
                 "t",
@@ -850,7 +855,8 @@ mod tests {
         commit_function_definition(a.udfs_mut(), prepared_f);
         // 実運用ではカタログ由来のロード・永続化が印を付ける（付けないとセッション限定の依存として拒否される）。
         a.udfs_mut().mark_catalog_origin("f");
-        let prepared_g = prepare_function_definition(a.udfs(), "g", &p, &body_x).expect("g");
+        let prepared_g =
+            prepare_function_definition(a.udfs(), "g", &p, &body_x, ExprArith::Float).expect("g");
         storage
             .create_function(
                 "t",
@@ -861,7 +867,8 @@ mod tests {
         commit_function_definition(a.udfs_mut(), prepared_g);
         a.udfs_mut().mark_catalog_origin("g");
         for key in ["f", "g"] {
-            let prep = prepare_function_definition(b.udfs(), key, &p, &body_x).expect("b");
+            let prep = prepare_function_definition(b.udfs(), key, &p, &body_x, ExprArith::Float)
+                .expect("b");
             commit_function_definition(b.udfs_mut(), prep);
             b.udfs_mut().mark_catalog_origin(key);
         }
@@ -1056,6 +1063,7 @@ mod tests {
             &[Some(CastType::Int4)],
             Some(&CastType::Int8),
             &parse_body("x + 1"),
+            ExprArith::Float,
         )
         .expect("prepare");
         let def = catalog_def_from_prepared(&prepared, "x + 1", &FunctionAttributes::default())

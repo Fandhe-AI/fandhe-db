@@ -44,6 +44,7 @@ use crate::sql::policy_applicability::{decide, PolicyActor, PolicyDecision};
 use crate::sql::privilege_gate::columns::Want;
 use crate::sql::privilege_gate::read::GateRecord;
 use crate::sql::privilege_gate::{read, Principal};
+use crate::sql::udf_call::ExprArith;
 use crate::storage::read_source::ReadSource;
 use crate::storage::Storage;
 
@@ -335,13 +336,17 @@ fn visibility_actor(session: &SessionState) -> PolicyActor {
 }
 
 /// 読み取りの可視性に効くポリシー定義の符号化。読み取り側 `compose_layer` が SELECT で評価する入力（PERMISSIVE／
-/// RESTRICTIVE の別と `USING` 式）だけを含め、`WITH CHECK`・名前・内部 ID・対象ロール・参照列は含めない
+/// RESTRICTIVE の別と `USING` 式とその計算の版）だけを含め、`WITH CHECK`・名前・内部 ID・対象ロール・参照列は含めない
 /// （書き込み専用の変更で `ALL` ポリシーの `WITH CHECK` が変わっても、読み取りの可視性は変わらないため閉じない）。
 fn encode_select_visibility(def: &crate::catalog::policy::PolicyDef) -> Vec<u8> {
     let mut out = vec![u8::from(def.permissive)];
     match &def.using_sql {
         Some(sql) => {
-            out.push(1);
+            // 式の有無（0 は無し）を、計算の版ごとに別の値で表す。
+            out.push(match def.arith {
+                ExprArith::Float => 1,
+                ExprArith::Typed => 2,
+            });
             out.extend_from_slice(&(sql.len() as u64).to_le_bytes());
             out.extend_from_slice(sql.as_bytes());
         }

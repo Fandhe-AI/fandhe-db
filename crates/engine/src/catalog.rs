@@ -34,7 +34,7 @@ use crate::sql::allowlist::{
     classify_view_body, parse_view_body, SqlSurfaceError, StructuralOnlyLookup, TableLookup,
     ViewBodyCheck, ViewBodyKind, WherePredicate,
 };
-use crate::sql::udf_call::Expr;
+use crate::sql::udf_call::{Expr, ExprArith};
 // `RowInput` / `Visibility` は `insert_row_into_table` / `insert_rows_into_table` /
 // `insert_typed_row`（いずれも `#[cfg(test)]` 限定。Issue #1078）とユニットテストのみが
 // 使う。
@@ -67,6 +67,8 @@ pub(crate) mod rowid_alloc;
 #[cfg(test)]
 mod rowid_gate_tests;
 pub(crate) mod sequence;
+#[cfg(test)]
+mod stored_arith_tests;
 #[cfg(test)]
 mod table_count_tests;
 // SCHEMA（テナント内側の名前空間）のカタログ（TABLE-27・Issue #1713。設計記録:
@@ -494,10 +496,13 @@ impl HnswIndexOptions {
 /// 正規化 SQL テキスト、`referenced_columns` は束縛時に抽出した参照列（重複なし・スキーマ宣言順。
 /// 疑似列 `id` は含めない）。`DROP COLUMN` の連鎖削除・`RENAME COLUMN` の追随・`ALTER COLUMN TYPE`
 /// の拒否の判定に使う。
+///
+/// `arith` は述語の計算の版（Issue #4647）。記録が無い定義は [`ExprArith::Float`]。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexPredicateDef {
     pub sql: String,
     pub referenced_columns: Vec<String>,
+    pub arith: ExprArith,
 }
 
 /// 式索引の式要素 1 個の永続形（INDEX-10、Issue #1648）。`sql` は
@@ -505,10 +510,13 @@ pub struct IndexPredicateDef {
 /// 正規化 SQL テキスト、`referenced_columns` は束縛時に抽出した参照列（重複なし・スキーマ宣言順）。
 /// 列の改名・削除・型変更が式索引に及ぶ範囲の判定（`DROP COLUMN` の連鎖削除、`RENAME COLUMN` の
 /// 式テキストの追随、`ALTER COLUMN TYPE` の再束縛。Issue #1651）に使う。
+///
+/// `arith` は式の計算の版（Issue #4647）。記録が無い定義は [`ExprArith::Float`]。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexExpressionDef {
     pub sql: String,
     pub referenced_columns: Vec<String>,
+    pub arith: ExprArith,
 }
 
 /// 式要素 1 個の正規化 SQL テキストの長さ上限（バイト。`MAX_CHECK_PREDICATE_SQL_LEN` と同値）。
@@ -758,6 +766,17 @@ fn encode_index_def(def: &IndexDef) -> Result<Vec<u8>> {
     Ok(text.into_bytes())
 }
 
+/// 計算の版の欄を持たない形式へ、[`ExprArith::Float`] 以外の定義を書こうとしていないかを確かめる
+/// （`CHECK`・式索引・部分索引・ポリシー・関数の符号化が共有する。Issue #4647）。
+pub(crate) fn require_float_arith(arith: ExprArith) -> Result<()> {
+    match arith {
+        ExprArith::Float => Ok(()),
+        ExprArith::Typed => Err(CatalogError::Invalid(
+            "typed arithmetic cannot be recorded in a stored definition".to_string(),
+        )),
+    }
+}
+
 /// 式索引（`v4`）のエンコード（INDEX-10、Issue #1648）。行構成:
 /// `v4`／テーブル／`scalar`／列 CSV（式の位置は空トークン）／照合行（全要素 `-`）／式行
 /// （列の位置は `-`、式の位置は正規化 SQL の UTF-8 を小文字 16 進にしたもの）／参照列行
@@ -765,7 +784,8 @@ fn encode_index_def(def: &IndexDef) -> Result<Vec<u8>> {
 /// 区切り文字と衝突しない 16 進で格納する。一意の式索引（Issue #1651）は版を `v5` にして末尾へ
 /// 固定行 `unique` を足す。述語付き（部分索引）は非一意が `v6`、一意が `v7`（述語行の前に `unique` 行。
 /// Issue #1657）。`hnsw`・照合付きの式要素は保存しない（構文段が拒否済みの組み合わせの
-/// 多層防御）。
+/// 多層防御）。計算の版が [`ExprArith::Typed`] の式・述語も保存しない（`v4`〜`v7` に版の欄は無く、
+/// 版を落として書くと、読み直したときにキーと合わない計算になる。Issue #4647）。
 fn encode_expression_index_def(def: &IndexDef, columns_csv: &str) -> Result<String> {
     let invalid = |msg: &str| CatalogError::Invalid(msg.to_string());
     if !matches!(def.kind, IndexKind::Scalar) {
@@ -773,6 +793,15 @@ fn encode_expression_index_def(def: &IndexDef, columns_csv: &str) -> Result<Stri
     }
     if def.expressions.len() != def.columns.len() || def.collations.len() != def.columns.len() {
         return Err(invalid("index expressions must match the column list"));
+    }
+    for arith in def
+        .expressions
+        .iter()
+        .flatten()
+        .map(|e| e.arith)
+        .chain(def.predicate.iter().map(|p| p.arith))
+    {
+        require_float_arith(arith)?;
     }
     let mut expr_tokens: Vec<String> = Vec::with_capacity(def.columns.len());
     let mut ref_segments: Vec<String> = Vec::with_capacity(def.columns.len());
@@ -899,6 +928,8 @@ fn decode_expression_index_tail<'a>(
         Some(IndexPredicateDef {
             sql,
             referenced_columns,
+            // 計算の版の記録が無い形式（`v6`／`v7`）。
+            arith: ExprArith::Float,
         })
     } else {
         None
@@ -952,6 +983,8 @@ fn decode_expression_index_tail<'a>(
         out.push(Some(IndexExpressionDef {
             sql,
             referenced_columns,
+            // 計算の版の記録が無い形式（`v4`〜`v7`）。
+            arith: ExprArith::Float,
         }));
     }
     // 式要素が 1 つも無い `v4`／`v5` は非正準形（`v1` で書くべき）。`v6`（部分索引）は列だけでもよい。
@@ -1429,6 +1462,8 @@ pub(crate) struct DeclaredPartialIndex {
     pub(crate) index_name: String,
     /// 保存済みの述語の正規化 SQL テキスト（untrusted として再解析・再束縛する）。
     pub(crate) predicate_sql: String,
+    /// 述語と式要素の計算の版（索引 1 本で 1 つ。[`encode_index_def`] が揃っていることを保証する）。
+    pub(crate) arith: ExprArith,
     /// 部分 UNIQUE 索引か（INDEX-11 (4)、Issue #1657）。真なら `constraint::UniqueKeyPlan` が述語 TRUE の
     /// 行だけを対象に一意性を強制する。DML ゲート・派生キーの構築には影響しない。
     pub(crate) unique: bool,
@@ -1447,13 +1482,14 @@ impl DeclaredPartialIndex {
                     index_name: self.index_name.clone(),
                     element,
                     sql: sql.clone(),
+                    arith: self.arith,
                 }),
                 PartialElementDecl::Column(_) => None,
             })
             .collect()
     }
 
-    fn from_def(def: &IndexDef) -> Option<Self> {
+    pub(crate) fn from_def(def: &IndexDef) -> Option<Self> {
         let p = def.predicate.as_ref()?;
         let elements = def
             .columns
@@ -1467,6 +1503,7 @@ impl DeclaredPartialIndex {
         Some(Self {
             index_name: def.name.clone(),
             predicate_sql: p.sql.clone(),
+            arith: p.arith,
             unique: def.unique,
             elements,
         })
@@ -1482,6 +1519,8 @@ pub(crate) struct DeclaredExpressionKey {
     pub(crate) element: usize,
     /// 保存済みの正規化 SQL テキスト（untrusted として再解析・再束縛する）。
     pub(crate) sql: String,
+    /// 式の計算の版。
+    pub(crate) arith: ExprArith,
 }
 
 /// スカラー宣言された列 1 つ分の宣言一覧（Issue #2191）。同じ列を覆う宣言が複数ある場合、
@@ -1552,6 +1591,7 @@ pub(crate) fn declared_index_targets_in_txn(
                         index_name: def.name.clone(),
                         element,
                         sql: e.sql.clone(),
+                        arith: e.arith,
                     });
                 }
             }
@@ -1710,6 +1750,7 @@ where
                     index_name: def.name.clone(),
                     element,
                     sql: e.sql.clone(),
+                    arith: e.arith,
                 });
             } else if def.unique {
                 unique_elements.push(UniqueElementDecl::Column(col.clone()));
@@ -2938,6 +2979,7 @@ fn rename_index_def_columns_in_txn(
                     &e.sql,
                     new_schema,
                     Some((old, new)),
+                    e.arith,
                 )
                 .map_err(|_| refuse())?;
                 let mut expected: Vec<&str> = e
@@ -2958,6 +3000,7 @@ fn rename_index_def_columns_in_txn(
                 *slot = Some(IndexExpressionDef {
                     sql: bound.sql,
                     referenced_columns: bound.referenced_columns,
+                    arith: bound.arith,
                 });
             }
             // 部分索引の述語（INDEX-11、Issue #1654）。式要素と同じく、改名後のスキーマで再束縛した
@@ -2968,6 +3011,7 @@ fn rename_index_def_columns_in_txn(
                         &p.sql,
                         new_schema,
                         Some((old, new)),
+                        p.arith,
                     )
                     .map_err(|_| refuse())?;
                     let mut expected: Vec<&str> = p
@@ -2988,6 +3032,7 @@ fn rename_index_def_columns_in_txn(
                     def.predicate = Some(IndexPredicateDef {
                         sql: bound.sql,
                         referenced_columns: bound.referenced_columns,
+                        arith: bound.arith,
                     });
                 }
             }
@@ -9008,6 +9053,8 @@ pub(crate) struct CheckConstraint {
     /// `sql::check_constraint::render_predicates` が正規化レンダリングした
     /// SQL 述語テキスト（AND 連結の `WHERE` 述語文法）。
     pub(crate) predicate_sql: String,
+    /// 述語の計算の版（Issue #4647）。記録が無い制約は [`ExprArith::Float`]。
+    pub(crate) arith: ExprArith,
 }
 
 /// `FOREIGN KEY` の参照アクション（Issue #1076・TABLE-17・TASK-205）。参照先の
@@ -10902,13 +10949,14 @@ fn rebuild_expression_indexes_after_type_change_in_txn(
                     continue;
                 }
                 let bound = crate::sql::index_expr::rebind_stored_index_expression(
-                    &e.sql, new_schema, None,
+                    &e.sql, new_schema, None, e.arith,
                 )
                 .map_err(AlterCheckError::Sql)?;
                 if bound.sql != e.sql || bound.referenced_columns != e.referenced_columns {
                     *slot = Some(IndexExpressionDef {
                         sql: bound.sql,
                         referenced_columns: bound.referenced_columns,
+                        arith: bound.arith,
                     });
                     changed = true;
                 }
@@ -11844,9 +11892,13 @@ fn parse_generated_section<'a>(
 /// 符号化する（`DEFAULT` の `x` 形式と同じ [`hex_encode_byte`] を共有）。
 /// 名前・列名は `validate_identifier`（[`validate_schema`] 経由で検証済み）に
 /// より `:`／`,`／改行を含み得ない。
+///
+/// 計算の版が [`ExprArith::Typed`] の制約は書かずに拒否する（この形式に版の欄は無く、版を落として書くと、
+/// 読み直したときに別の計算になる。Issue #4647）。
 fn encode_check_section(out: &mut String, checks: &[CheckConstraint]) -> Result<()> {
     out.push_str(&format!("checks:{}\n", checks.len()));
     for check in checks {
+        require_float_arith(check.arith)?;
         validate_identifier(&check.name)?;
         for column_name in &check.columns {
             validate_identifier(column_name)?;
@@ -11904,14 +11956,16 @@ fn parse_check_section<'a>(
             .ok_or_else(|| "catalog value truncated: missing check line".to_string())?;
         let body = line
             .strip_prefix("check:")
-            .ok_or_else(|| format!("malformed check line: {line:?}"))?;
+            .ok_or_else(|| "malformed check constraint record".to_string())?;
         let mut fields = body.split(':');
+        // 欄はちょうど 3 個。4 個目以降（計算の版など、このバイナリが知らない欄）を無視して読むと、別の計算で
+        // 検査してしまうため拒否する（Issue #4647）。文言に行の内容を含めない。
         let (Some(name), Some(columns_field), Some(hex_predicate), None) =
             (fields.next(), fields.next(), fields.next(), fields.next())
         else {
-            return Err(format!("malformed check line: {line:?}"));
+            return Err("check constraint record has an unexpected number of fields".to_string());
         };
-        validate_identifier(name).map_err(|_| format!("malformed check line: {line:?}"))?;
+        validate_identifier(name).map_err(|_| "malformed check constraint record".to_string())?;
         let mut columns: Vec<String> = Vec::new();
         if !columns_field.is_empty() {
             for (i, column_name) in columns_field.split(',').enumerate() {
@@ -11921,7 +11975,7 @@ fn parse_check_section<'a>(
                     ));
                 }
                 validate_identifier(column_name)
-                    .map_err(|_| format!("malformed check line: {line:?}"))?;
+                    .map_err(|_| "malformed check constraint record".to_string())?;
                 columns.push(column_name.to_string());
             }
         }
@@ -11944,6 +11998,8 @@ fn parse_check_section<'a>(
             name: name.to_string(),
             columns,
             predicate_sql,
+            // 計算の版の記録が無い形式。
+            arith: ExprArith::Float,
         });
     }
     Ok(checks)
@@ -17015,9 +17071,13 @@ impl Storage {
                 }
             };
 
-            let built =
-                crate::sql::check_constraint::build_check_constraint(&schema, parsed, name.clone())
-                    .map_err(AlterCheckError::Sql)?;
+            let built = crate::sql::check_constraint::build_check_constraint(
+                &schema,
+                parsed,
+                name.clone(),
+                ExprArith::NEW_STORED_DEFINITION,
+            )
+            .map_err(AlterCheckError::Sql)?;
 
             let mut checks = schema.checks.clone();
             checks.push(built.clone());
@@ -18812,12 +18872,17 @@ impl Storage {
             let mut stored = def.clone();
             for (i, expr) in exprs.iter().enumerate() {
                 let Some(expr) = expr else { continue };
-                let bound = crate::sql::index_expr::bind_index_expression(expr, &schema)
-                    .map_err(CreateIndexError::Sql)?;
+                let bound = crate::sql::index_expr::bind_index_expression(
+                    expr,
+                    &schema,
+                    ExprArith::NEW_STORED_DEFINITION,
+                )
+                .map_err(CreateIndexError::Sql)?;
                 if let Some(slot) = stored.expressions.get_mut(i) {
                     *slot = Some(IndexExpressionDef {
                         sql: bound.sql,
                         referenced_columns: bound.referenced_columns,
+                        arith: bound.arith,
                     });
                 }
             }
@@ -18825,11 +18890,16 @@ impl Storage {
             // 抽出した参照列だけ。式要素の束縛より後に行うため、要素の `42P17` が述語より先に報告される
             // （構文段と同じ順序）。
             if let Some(preds) = predicate {
-                let bound = crate::sql::index_predicate::bind_index_predicate(preds, &schema)
-                    .map_err(CreateIndexError::Sql)?;
+                let bound = crate::sql::index_predicate::bind_index_predicate(
+                    preds,
+                    &schema,
+                    ExprArith::NEW_STORED_DEFINITION,
+                )
+                .map_err(CreateIndexError::Sql)?;
                 stored.predicate = Some(IndexPredicateDef {
                     sql: bound.sql,
                     referenced_columns: bound.referenced_columns,
+                    arith: bound.arith,
                 });
             }
             // 一意の式索引（INDEX-9・INDEX-10、Issue #1651）の前提ゲート: 列要素の型ゲート →
@@ -18888,6 +18958,7 @@ impl Storage {
                             index_name: stored.name.clone(),
                             element,
                             sql: e.sql.clone(),
+                            arith: e.arith,
                         })
                     })
                     .collect();
@@ -27363,6 +27434,7 @@ mod tests {
                 name: "qty_pos".to_string(),
                 columns: vec!["qty".to_string()],
                 predicate_sql: "qty > 0".to_string(),
+                arith: ExprArith::Float,
             }])
             .with_foreign_keys(vec![fk(&["up"], "pt", &["code"])]);
             storage.create_table(&parent).expect("create parent");
@@ -27474,6 +27546,7 @@ mod tests {
             name: "docs_qty_check".to_string(),
             columns: vec!["qty".to_string()],
             predicate_sql: "qty > 0".to_string(),
+            arith: ExprArith::Float,
         }])
         .with_foreign_keys(vec![fk(&["up"], "docs", &["code"])]);
         storage.create_table(&docs).expect("create docs");
@@ -27627,6 +27700,7 @@ mod tests {
             columns: vec!["qty".to_string()],
             // 改名後に述語テキストが長さ上限を超える形（旧名 3 文字を 40 文字へ）。
             predicate_sql: vec!["qty > 0"; 200].join(" AND "),
+            arith: ExprArith::Float,
         }]);
         storage.create_table(&parent).expect("create parent");
         let child = TableSchema::new(
@@ -28693,6 +28767,7 @@ mod tests {
             name: name.to_string(),
             columns: columns.iter().map(|c| c.to_string()).collect(),
             predicate_sql: predicate_sql.to_string(),
+            arith: ExprArith::Float,
         }
     }
 
@@ -30579,6 +30654,7 @@ mod tests {
                     e.map(|(sql, refs)| IndexExpressionDef {
                         sql: sql.to_string(),
                         referenced_columns: refs.iter().map(|r| r.to_string()).collect(),
+                        arith: ExprArith::Float,
                     })
                 })
                 .collect(),
@@ -30764,6 +30840,7 @@ mod tests {
         .with_predicate(Some(IndexPredicateDef {
             sql: sql.to_string(),
             referenced_columns: refs.iter().map(|r| r.to_string()).collect(),
+            arith: ExprArith::Float,
         }))
     }
 
@@ -30778,6 +30855,7 @@ mod tests {
                 IndexPredicateDef {
                     sql: "a IS NOT NULL".to_string(),
                     referenced_columns: vec!["a".to_string()],
+                    arith: ExprArith::Float,
                 },
             )),
         ];
@@ -30862,6 +30940,7 @@ mod tests {
                 .with_predicate(Some(IndexPredicateDef {
                     sql: "a IS NOT NULL".to_string(),
                     referenced_columns: vec!["a".to_string()],
+                    arith: ExprArith::Float,
                 })),
         ];
         for def in cases {
@@ -31057,6 +31136,7 @@ mod tests {
         predicate.predicate = Some(IndexPredicateDef {
             sql: "a = 1".to_string(),
             referenced_columns: vec!["a".to_string()],
+            arith: ExprArith::Float,
         });
         for bad in [multi, uniq, collated, predicate] {
             assert!(matches!(
@@ -31176,6 +31256,7 @@ mod tests {
         predicate.predicate = Some(IndexPredicateDef {
             sql: "a = 1".to_string(),
             referenced_columns: vec!["a".to_string()],
+            arith: ExprArith::Float,
         });
         for bad in [multi, uniq, collated, predicate] {
             assert!(matches!(

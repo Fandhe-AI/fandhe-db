@@ -818,6 +818,7 @@ fn all_policy_with_check_change_keeps_cursor() {
         using_sql: None,
         check_sql: None,
         referenced_columns: Vec::new(),
+        arith: crate::sql::udf_call::ExprArith::Float,
     };
     f.storage
         .create_policy::<CatalogError, _>(TENANT, "t", &def, |_| {
@@ -947,6 +948,7 @@ fn select_policy_using_change_is_premise_changed() {
         using_sql: None,
         check_sql: None,
         referenced_columns: Vec::new(),
+        arith: crate::sql::udf_call::ExprArith::Float,
     };
     f.storage
         .create_policy::<CatalogError, _>(TENANT, "t", &def, |_| {
@@ -2999,6 +3001,7 @@ fn select_policy(
         using_sql: None,
         check_sql: None,
         referenced_columns: Vec::new(),
+        arith: crate::sql::udf_call::ExprArith::Float,
     };
     let using = using.to_string();
     f.storage
@@ -3224,4 +3227,25 @@ fn unbound_role_has_no_inherited_ownership() {
     assert!(!zero
         .owns_in_txn(&src, TENANT, &PrivilegeObject::Table("t".to_string()))
         .expect("owns"));
+}
+
+/// 開いたカーソルの前提には `USING` の計算の版も含める（式の文字列が同じでも見える行が変わりうる。Issue #4647）。
+#[test]
+fn visibility_encoding_distinguishes_the_arithmetic_version() {
+    use crate::sql::udf_call::ExprArith;
+    let def = |arith| PolicyDef {
+        id: 1,
+        name: "p".to_string(),
+        permissive: true,
+        command: PolicyCommand::All,
+        roles: vec![PolicyRole::Public],
+        using_sql: Some("(a / 2) = 1".to_string()),
+        check_sql: None,
+        referenced_columns: vec!["a".to_string()],
+        arith,
+    };
+    assert_ne!(
+        encode_select_visibility(&def(ExprArith::Float)),
+        encode_select_visibility(&def(ExprArith::Typed))
+    );
 }

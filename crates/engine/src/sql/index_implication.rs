@@ -560,6 +560,7 @@ pub(crate) fn implied_partial_index_names(
             &decl.predicate_sql,
             schema,
             None,
+            decl.arith,
         ) else {
             continue;
         };
