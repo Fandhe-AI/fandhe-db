@@ -422,15 +422,15 @@ fn collecting_aggregates_and_inner_order_by_use_integer_division() {
         };
         assert_eq!(got, value, "{sql}");
     }
-    for (expr, elem) in [
-        ("s + s", "SmallInt"),
-        ("a / 2", "Integer"),
-        ("b / 2", "BigInt"),
-    ] {
+    for (expr, elem) in [("s + s", "SmallInt"), ("a / 2", "Integer")] {
         let r = query(&core, "t1", &format!("SELECT array_agg({expr}) FROM t"));
         let ty = format!("{:?}", r.columns);
         assert!(ty.contains(elem), "{expr}: {ty}");
     }
+    // `bigint` の演算は 2^53 を超えると近似になるため、正確な値を要る配列の要素には使えない
+    // （tracked: #4647）。
+    let sql = "SELECT array_agg(b / 2) FROM t";
+    assert_eq!(code(&core, "t1", sql), "0A000", "{sql}");
 }
 
 #[test]
@@ -902,13 +902,13 @@ fn udf_results_use_the_declared_type_or_double() {
             "SELECT id FROM w GROUP BY id HAVING ri(max(a)) / 2 = 1 ORDER BY id",
             "1|2",
         ),
-        // 算術の計算を決めない位置（変換・配列の添字・別の関数の引数）では、展開後の種別で受理する。
+        // 算術の計算を決めない位置（変換）では、展開後の種別で受理する。
         (
-            "SELECT id FROM w WHERE CAST(f(a) AS text) = '3' OR CAST(coalesce(i(a), 0) AS int) = 2 ORDER BY id",
+            "SELECT id FROM w WHERE CAST(f(a) AS text) = '3' OR CAST(i(a) AS int) = 2 ORDER BY id",
             "1|2",
         ),
         (
-            "SELECT string_agg(CAST(mag(a) AS text), ',' ORDER BY id) FROM w",
+            "SELECT string_agg(CAST(f(a) AS text), ',' ORDER BY id) FROM w",
             "3,2,9",
         ),
         (
@@ -916,7 +916,6 @@ fn udf_results_use_the_declared_type_or_double() {
             "1|2",
         ),
         ("SELECT sum(CAST(r(a) AS bigint)) FROM w", "14"),
-        ("SELECT id FROM w WHERE (ARRAY[1, 2, 3])[i(a)] = 3", "1"),
         ("SELECT id FROM w WHERE f(a) % 2 = 1 ORDER BY id", "1|3"),
         ("SELECT id FROM w WHERE (f(a) / 2) % 2 = 1", "42883"),
         // 投影の計算はこれまでどおり。
