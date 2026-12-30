@@ -368,7 +368,7 @@ pub(crate) fn render_tokens(tokens: &[Token]) -> Option<String> {
 ///
 /// 戻すのは、隣の字句だけで名前と決まる語に限る。引用の位置はここでは分からず、句の語から推定すると、列 `"join"`
 /// などを句の語と取り違えて構文の `CASE`・`NULL` を列名にしてしまう。残した裸の語も、名前の位置では同じ名前として
-/// 読み直される。
+/// 読み直される。行値の比較の裸の真偽値が以前の版の列と読まれる形なら、[`STORED_BODY_ROW_LITERAL_MARKER`] を付ける。
 pub(crate) fn render_query_tokens(tokens: &[Token]) -> Option<String> {
     let word = |i: Option<usize>, w: &str| matches!(i.and_then(|i| tokens.get(i)), Some(Token::Ident(t)) if t.eq_ignore_ascii_case(w));
     let mut out = tokens.to_vec();
@@ -401,7 +401,11 @@ pub(crate) fn render_query_tokens(tokens: &[Token]) -> Option<String> {
             _ => {}
         }
     }
-    render_tokens(&out)
+    let mut sql = render_tokens(&out)?;
+    if stored_body_needs_row_literal_marker(&out) {
+        sql.insert_str(0, STORED_BODY_ROW_LITERAL_MARKER);
+    }
+    Some(sql)
 }
 
 /// 字句解析エラー。位置情報はデバッグ用途に限り、応答メッセージへは
@@ -620,6 +624,28 @@ pub(crate) const STORED_BODY_BOOL_LITERAL_MARKER: &str = "/*fandhe:bool-literal*
 /// [`STORED_BODY_BOOL_LITERAL_MARKER`] と併せて付く場合は、その後ろに置く。
 pub(crate) const STORED_BODY_CASE_NAME_MARKER: &str = "/*fandhe:case-name*/ ";
 
+/// 行値の比較の裸の `true`・`false` が真偽値リテラルである本文の印。印の無い本文は、リテラルと読むと必ず拒否される
+/// 位置の語を以前の版の列と読む（[`super::row_compare::restore_legacy_bool_columns`]）。ビューの本文と標準形の
+/// 関数本体が使う。ほかの印と併せて付く場合は、最後に置く。
+pub(crate) const STORED_BODY_ROW_LITERAL_MARKER: &str = "/*fandhe:row-literal*/ ";
+
+/// 保存本文が [`STORED_BODY_ROW_LITERAL_MARKER`] を持つか。
+fn has_row_literal_marker(input: &str) -> bool {
+    let rest = input
+        .strip_prefix(STORED_BODY_BOOL_LITERAL_MARKER)
+        .unwrap_or(input);
+    rest.strip_prefix(STORED_BODY_CASE_NAME_MARKER)
+        .unwrap_or(rest)
+        .starts_with(STORED_BODY_ROW_LITERAL_MARKER)
+}
+
+/// 保存する本文に [`STORED_BODY_ROW_LITERAL_MARKER`] が必要か。`tokens` は引用付きの語に印を残した字句。
+pub(crate) fn stored_body_needs_row_literal_marker(tokens: &[Token]) -> bool {
+    let mut legacy = tokens.to_vec();
+    super::row_compare::restore_legacy_bool_columns(&mut legacy);
+    legacy != tokens
+}
+
 /// 保存本文が [`STORED_BODY_CASE_NAME_MARKER`] を持つか。
 pub(crate) fn has_case_name_marker(input: &str) -> bool {
     input
@@ -673,6 +699,8 @@ fn tokenize_stored_view_body_pinned(input: &str) -> Result<(Vec<Token>, bool), L
                 }
             }
         }
+    }
+    if !has_row_literal_marker(input) {
         super::row_compare::restore_legacy_bool_columns(&mut tokens);
     }
     let pinned = !has_case_name_marker(input)
@@ -693,15 +721,9 @@ pub(crate) fn alias_name_token(name: String) -> Token {
 }
 
 /// 新版が保存する本文に [`STORED_BODY_BOOL_LITERAL_MARKER`] が必要か（述語葉位置に未引用の
-/// `true`／`false` が残るか、行値の比較の未引用の語が旧形式の列と読まれる位置にあるか）。
-/// `sql::allowlist` の `CREATE VIEW` 保存本文生成から呼ばれる。
+/// `true`／`false` が残るか）。`sql::allowlist` の `CREATE VIEW` 保存本文生成から呼ばれる。
 pub(crate) fn stored_body_needs_bool_literal_marker(tokens: &[Token]) -> bool {
-    if !bare_bool_leaf_positions(tokens).is_empty() {
-        return true;
-    }
-    let mut legacy = tokens.to_vec();
-    super::row_compare::restore_legacy_bool_columns(&mut legacy);
-    legacy != tokens
+    !bare_bool_leaf_positions(tokens).is_empty()
 }
 
 /// WHERE 以降で述語葉位置にある未引用 `true`／`false`（`Ident`）のトークン位置を返す。
@@ -862,7 +884,7 @@ pub(crate) fn tokenize_stored_expression(input: &str) -> Result<Vec<Token>, LexE
 pub(crate) fn requoted_standard_body(body: &str) -> Option<String> {
     // 関数の読み込みのたびに通るので、語を含まない本体は字句解析しない。
     let lower = body.to_ascii_lowercase();
-    if !lower.contains("true") && !lower.contains("false") {
+    if has_row_literal_marker(body) || (!lower.contains("true") && !lower.contains("false")) {
         return None;
     }
     let (mut tokens, quoted_at) = tokenize_marked_quoted_at(body).ok()?;

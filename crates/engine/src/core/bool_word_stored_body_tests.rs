@@ -236,3 +236,66 @@ fn new_views_keep_bare_words_as_literals() {
         );
     }
 }
+
+/// 標準形の関数本体の裸の語も、直書きの文と同じく真偽値のまま保存し、列と読んで行を消さない。
+#[test]
+fn new_standard_bodies_keep_bare_words_as_literals() {
+    let path = unique_db_path("sql4620-new-body-literal");
+    let _g = CleanupGuard(path.clone());
+    {
+        let core = open(&path);
+        for sql in [
+            "CREATE TABLE c (id BIGINT PRIMARY KEY, a INTEGER, \"true\" INTEGER, b BOOLEAN)",
+            "INSERT INTO c VALUES (1, 1, 2, true) USING OPERATION_ID 'o1'",
+            "CREATE FUNCTION f1() RETURNS BIGINT LANGUAGE sql BEGIN ATOMIC \
+             DELETE FROM c WHERE (a, true) = (1, 2); SELECT count(*) FROM c; END",
+            "CREATE FUNCTION f2() RETURNS BIGINT LANGUAGE sql BEGIN ATOMIC \
+             SELECT count(*) FROM c WHERE (a, true) = (1, 2); END",
+            "CREATE FUNCTION f3() RETURNS BIGINT LANGUAGE sql BEGIN ATOMIC \
+             SELECT count(*) FROM c WHERE (a, \"true\") = (1, 2); END",
+            "CREATE FUNCTION f4() RETURNS BIGINT LANGUAGE sql BEGIN ATOMIC \
+             SELECT count(*) FROM c WHERE (a, b) = (1, true); END",
+        ] {
+            assert_eq!(run(&core, sql), "ok", "{sql}");
+        }
+        assert_eq!(run(&core, "SELECT f1()"), "42883");
+    }
+    let core = open(&path);
+    for (sql, want) in [
+        ("SELECT f1()", "42883"),
+        ("SELECT f2()", "42883"),
+        ("SELECT f3()", "[[SignedInteger(1)]]"),
+        ("SELECT f4()", "[[SignedInteger(1)]]"),
+        ("SELECT id FROM c", "[[SignedInteger(1)]]"),
+    ] {
+        assert_eq!(run(&core, sql), want, "{sql}");
+    }
+}
+
+/// 以前の版が真偽値の述語の印を付けて保存したビューでも、行値の列は列のまま読む。
+#[test]
+fn legacy_marked_views_keep_reading_the_quoted_column() {
+    let path = unique_db_path("sql4620-legacy-marked-view");
+    let _g = CleanupGuard(path.clone());
+    {
+        let core = open(&path);
+        for sql in [
+            "CREATE TABLE c (id BIGINT PRIMARY KEY, a INTEGER, \"true\" INTEGER, b BOOLEAN)",
+            "INSERT INTO c VALUES (1, 1, 2, true) USING OPERATION_ID 'o1'",
+        ] {
+            assert_eq!(run(&core, sql), "ok", "{sql}");
+        }
+    }
+    {
+        let storage = Storage::open(&path).expect("open storage");
+        let marker = crate::sql::lexer::STORED_BODY_BOOL_LITERAL_MARKER;
+        for (view, head, tail) in [("v1", "id", ""), ("v2", "count(*) AS id", " GROUP BY a")] {
+            let body =
+                format!("{marker}SELECT {head} FROM c WHERE (false OR (a, true) = (1, 2)){tail}");
+            storage.create_view(view, "c", &body).expect("legacy view");
+        }
+    }
+    let core = open(&path);
+    assert_eq!(run(&core, "SELECT id FROM v1"), "[[SignedInteger(1)]]");
+    assert_eq!(run(&core, "SELECT id FROM v2"), "[[Integer(1)]]");
+}

@@ -21401,6 +21401,9 @@ pub(crate) fn render_stored_simple_view_body(
     let rendered_tokens =
         super::lexer::tokenize_rendered(&sql, super::session_word::Input::Statement)
             .map_err(|_| SqlSurfaceError::unsupported("view body is not supported"))?;
+    if super::lexer::stored_body_needs_row_literal_marker(&rendered_tokens) {
+        sql.insert_str(0, super::lexer::STORED_BODY_ROW_LITERAL_MARKER);
+    }
     if super::lexer::stored_body_needs_bool_literal_marker(&rendered_tokens) {
         sql.insert_str(0, super::lexer::STORED_BODY_BOOL_LITERAL_MARKER);
     }
@@ -31277,6 +31280,13 @@ impl Parser<'_> {
             }
         }
         let mut out = String::new();
+        // 裸の真偽値リテラルを、以前の版が引用なしで保存した列と読み違えないようにする。
+        if stmts
+            .iter()
+            .any(|s| super::lexer::stored_body_needs_row_literal_marker(s))
+        {
+            out.push_str(super::lexer::STORED_BODY_ROW_LITERAL_MARKER);
+        }
         for (i, stmt) in stmts.iter().enumerate() {
             if stmt
                 .iter()
