@@ -4,6 +4,8 @@
 //! モジュール名（元のファイル名）で絞る。共通ヘルパー（`src/test_util/`）は本ファイルで
 //! 1 回だけ取り込み、各モジュールからは `use crate::<名前>;` で参照する。
 
+#[path = "../../src/test_util/dump_replay.rs"]
+mod dump_replay;
 #[path = "../../src/test_util/legacy_table.rs"]
 mod legacy_table;
 

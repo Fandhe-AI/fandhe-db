@@ -304,6 +304,29 @@ fn dump_sql(s: &Storage, scope: &SchemaDdlScope) -> Result<Vec<String>, Err0> {
     Ok(v)
 }
 
+/// 型付きの計算の定義は、版を運ぶ書式がまだ無いので書き出しを失敗させる（版を落として書かない。Issue #4647）。
+#[test]
+fn typed_definitions_cannot_be_written() {
+    let mut seen = Vec::new();
+    let mut sink = |st: &DdlStatement<'_>| {
+        seen.push((st.section, st.kind, st.sql.to_string()));
+        Ok::<(), Infallible>(())
+    };
+    let mut out = Emitter {
+        sink: &mut sink,
+        count: 0,
+    };
+    let target = ArithTarget::Index { name: "ix".into() };
+    let post = DdlSection::PostData;
+    let typed = emit_arithmetic(&mut out, post, ExprArith::Typed, &target);
+    assert!(matches!(typed, Err(SchemaDdlError::Unsupported(_))));
+    assert_eq!(out.count, 0);
+    emit_arithmetic(&mut out, post, ExprArith::Float, &target).expect("float");
+    assert_eq!(out.count, 1);
+    let sql = "RESTORE ARITHMETIC FLOAT FOR INDEX \"ix\"".to_string();
+    assert_eq!(seen, [(post, DdlObjectKind::Arithmetic, sql)]);
+}
+
 /// カタログ表へ直接 1 行書く（SQL では SCHEMA 配下に作れない種別の行を再現する試験専用）。
 fn inject(storage: &Storage, table: &str, key: &str, value: &[u8]) {
     let w = storage.db().begin_write().expect("begin");

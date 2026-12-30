@@ -9,6 +9,11 @@
 
 ### Changed
 
+- 論理ダンプの形式を `v3` にし、`CHECK`・式索引・部分索引・行ポリシーの計算の仕方（計算の版）をダンプと復元で保つようにした（Issue #4647・RECOVER-16 ポインタ。[logical-dump.md](docs/design/logical-dump.md) §16）。`v2` のダンプはこれまでどおり復元でき、定義はすべてこれまでと同じ倍精度で計算する。
+  BREAKING CHANGE: `dump` が書くファイルの見出しは `v3` になる。以前の版の `dump-restore` は `v3` を終了コード 4 で拒否し、何も公開しない。以前の版で復元する予定のダンプは、以前の版で取る。
+  BREAKING CHANGE: 式を持つ定義の直前に、復元専用の指示 `RESTORE ARITHMETIC FLOAT FOR ...` が入る。SQL ではないので、ファイルを `psql` へ流すと構文エラーになる。これまで指示を含まなかった `--shared-only` のダンプも同じ。`psql` は既定ではエラーの後も続けて定義を作るので、流し込む場合は `-v ON_ERROR_STOP=1` を付ける。
+  BREAKING CHANGE: `dump-restore` は、表の枠に書かれた `CREATE TABLE ... AS` を拒否する（`dump` は出力しない）。
+  BREAKING CHANGE: engine の公開 enum `DdlObjectKind` に `Arithmetic` を追加した。`export_schema_ddl`・`export_logical_dump` の出力を自分で流し直すコードは、この指示と続く `CREATE` 文を、追加した `EngineCore::restore_definition` へ一緒に渡す。`ParsedCheck` は構造体リテラルで作れなくなった。wire-server の公開 enum `dump_file::StmtKind`・`dump_file::FileError` に項目を追加し、`dump_file::MAGIC` の値を変えた（網羅 `match` の下流は腕の追加が必要）。
 - 選択リストの相関 `ARRAY(SELECT ... FROM unnest(<外側の配列列>) WITH ORDINALITY ... ORDER BY <序数>)`（Django の制約の内省の形）を受理した（Issue #4533・SQL-62・SQL-67 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P10 の実装（#4533）」）。公開 API の変更はない。
   BREAKING CHANGE: この形の文は `0A000`・`42601`（外側が JOIN の形）でなく結果を返す。同じ形で名前・型・上限に誤りがある文は、`0A000`・`42601` でなく `42703`・`42P01`・`42883`・`42702`（`ORDER BY` が曖昧）・`42P10`（序数が範囲外）・`42501`（権限が無い）・`54000` になる。
 - 所有者や権限が記録されたマテリアライズドビューを含むテナントの論理ダンプが、書き出しは成功するのに復元（`dump-restore`）で `42704` になる誤りを直した（Issue #4656・RECOVER-16 ポインタ。[logical-dump.md](docs/design/logical-dump.md) §15.6）。ダンプの形式は変えていないため、修正前に書き出したダンプもそのまま復元できる。公開 API の変更はない。
