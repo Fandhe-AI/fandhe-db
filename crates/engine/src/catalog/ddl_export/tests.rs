@@ -305,6 +305,7 @@ fn dump_sql(s: &Storage, scope: &SchemaDdlScope) -> Result<Vec<String>, Err0> {
 }
 
 /// 型付きの計算の定義は、版を運ぶ書式がまだ無いので書き出しを失敗させる（版を落として書かない。Issue #4647）。
+// tracked: #4647
 #[test]
 fn typed_definitions_cannot_be_written() {
     let mut seen = Vec::new();

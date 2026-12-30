@@ -200,6 +200,7 @@ fn partial_dumps_carry_the_directives_of_their_own_scope() {
 }
 
 /// 指示の欠け・余り・取り違え・知らない版と、型付きの計算の印は、終了コード 4 で拒否して何も公開しない。
+// intentional: docs/design/logical-dump.md
 #[test]
 fn mismatched_and_unknown_versions_are_rejected_and_publish_nothing() {
     let f = Fx::new("dump-arith-bad");
