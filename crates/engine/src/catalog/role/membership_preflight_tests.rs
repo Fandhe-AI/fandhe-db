@@ -45,30 +45,32 @@ fn name(i: usize) -> String {
 
 /// メンバーシップを循環の無い無作為のものへ置き換えて確定する。
 fn reset(s: &Storage, ids: &[u64], rng: &mut Rng) {
-    let txn = s.begin_write_txn().expect("begin");
     let order = rng.pick(ROLES, ROLES);
-    for (i, a) in order.iter().enumerate() {
-        for b in order.iter().skip(i + 1) {
-            let (member, granted) = (ids[*a], ids[*b]);
-            for (m, g) in [(member, granted), (granted, member)] {
-                if get_membership(&*txn, TENANT, m, g).expect("get").is_some() {
-                    remove_membership_in_txn(&txn, TENANT, m, g).expect("remove");
+    s.run_catalog_write(None, |txn| {
+        for (i, a) in order.iter().enumerate() {
+            for b in order.iter().skip(i + 1) {
+                let (member, granted) = (ids[*a], ids[*b]);
+                for (m, g) in [(member, granted), (granted, member)] {
+                    if get_membership(txn, TENANT, m, g)?.is_some() {
+                        remove_membership_in_txn(txn, TENANT, m, g)?;
+                    }
                 }
+                if rng.one_in(2) {
+                    continue;
+                }
+                let opts = MembershipOptions {
+                    admin: rng.one_in(2),
+                    inherit: rng.one_in(2),
+                    set: rng.one_in(2),
+                    grantor_id: Some(ids[rng.below(ROLES)]),
+                    grantor_root: rng.one_in(6),
+                };
+                put_membership_in_txn(txn, TENANT, member, granted, opts)?;
             }
-            if rng.one_in(2) {
-                continue;
-            }
-            let opts = MembershipOptions {
-                admin: rng.one_in(2),
-                inherit: rng.one_in(2),
-                set: rng.one_in(2),
-                grantor_id: Some(ids[rng.below(ROLES)]),
-                grantor_root: rng.one_in(6),
-            };
-            put_membership_in_txn(&txn, TENANT, member, granted, opts).expect("put");
         }
-    }
-    crate::recovery::commit_boundary::commit(txn).expect("commit");
+        Ok::<_, CatalogError>(((), true))
+    })
+    .expect("reset");
 }
 
 #[test]

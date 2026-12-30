@@ -183,6 +183,15 @@ impl EngineCore {
                         session,
                         pre.read_txn(),
                         &super::txn_security_ddl::security_ddl_relation_keys(parsed),
+                        |name| {
+                            Ok(
+                                crate::catalog::relation_name_exists_in(pre.read_txn(), name)?
+                                    || crate::catalog::sequence::sequence_exists_in_txn(
+                                        pre.read_txn(),
+                                        name,
+                                    )?,
+                            )
+                        },
                     )?;
                 }
                 Ok(pre

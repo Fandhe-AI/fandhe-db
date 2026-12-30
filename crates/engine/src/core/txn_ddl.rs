@@ -2265,17 +2265,21 @@ impl EngineCore {
         keys: &[&str],
     ) -> Result<(), SqlSurfaceError> {
         let write_txn = txn.write_txn().ok_or_else(internal)?;
-        self.recheck_security_target_schemas(ctx, session, write_txn, keys)
+        self.recheck_security_target_schemas(ctx, session, write_txn, keys, |name| {
+            crate::catalog::relation_name_exists_in_txn(write_txn, name)
+        })
     }
 
     /// [`Self::recheck_security_target_schemas_in_txn`] の本体。占有の前の事前判定（`writer_precheck`。Issue #4675）も
     /// 同じ判定を確定済みスナップショットの上で行い、何も変えずに終わる `GRANT`／`REVOKE` に検査を省かせない。
+    /// `relation_name_exists` は、消えた SCHEMA の関係が残っていないことを確かめる照会（不変条件の検査だけに使う）。
     pub(super) fn recheck_security_target_schemas<R: crate::storage::read_source::ReadSource>(
         &self,
         ctx: &PolicyContext,
         session: &SessionState,
         src: &R,
         keys: &[&str],
+        relation_name_exists: impl Fn(&str) -> crate::catalog::Result<bool>,
     ) -> Result<(), SqlSurfaceError> {
         use crate::catalog::namespace::RelationKey;
         let owned: Vec<String> = keys
@@ -2306,8 +2310,7 @@ impl EngineCore {
                         );
                         // 関係名と ENUM 型名は別の名前空間のため、どちらかが残っていれば不変条件の違反（fail-closed）。
                         if same
-                            && (crate::catalog::relation_name_exists_in_txn(src, n)
-                                .map_err(|_| internal())?
+                            && (relation_name_exists(n).map_err(|_| internal())?
                                 || crate::catalog::enum_type_exists_in(src, n)
                                     .map_err(|_| internal())?)
                         {
