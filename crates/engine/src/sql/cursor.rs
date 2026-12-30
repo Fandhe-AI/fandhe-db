@@ -1543,9 +1543,7 @@ mod tests {
 
     /// 本番の入口と同じく、字句解析の直後に区切り語の省略を補ってから構文検証へ渡す。
     fn tokens_of(sql: &str) -> Vec<Token> {
-        crate::sql::lexer::demote_quoted_null(
-            tokenize_marked_motion(sql, &Default::default()).expect("tokenize"),
-        )
+        tokenize_marked_motion(sql, &Default::default()).expect("tokenize")
     }
 
     #[test]
@@ -1965,13 +1963,8 @@ mod tests {
 
     #[test]
     fn quoted_value_function_names_are_accepted_as_cursor_names() {
-        // 引用付きの値関数予約語は demote_quoted_null 後も QuotedNull で残るため、
-        // カーソル名位置でも受理する（識別子としての従来挙動の維持）。
-        let toks = |sql: &str| {
-            crate::sql::lexer::demote_quoted_null(
-                crate::sql::lexer::tokenize_marked(sql).expect("tokenize"),
-            )
-        };
+        // 引用付きの値関数予約語は、カーソル名位置では普通の識別子として受理する。
+        let toks = |sql: &str| crate::sql::lexer::tokenize_marked(sql).expect("tokenize");
         let stmt = validate_close_tokens(&toks("CLOSE \"current_date\"")).expect("close");
         assert_eq!(
             stmt,

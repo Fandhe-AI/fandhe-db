@@ -7967,8 +7967,9 @@ impl<'a> Parser<'a> {
     /// 期待位置でのみキーワードとして扱う。同名の一般識別子（テーブル名・列名）は
     /// `expect_ident` を通る位置に置かれる限り、本メソッドの対象外として素通しする。
     fn expect_contextual_keyword(&mut self, word: &str) -> Result<(), SqlSurfaceError> {
+        let quoted = self.is_quoted_at(self.pos);
         match self.advance() {
-            Some(Token::Ident(s)) if s.eq_ignore_ascii_case(word) => Ok(()),
+            Some(Token::Ident(s)) if !quoted && s.eq_ignore_ascii_case(word) => Ok(()),
             other => Err(SqlSurfaceError::unsupported(format!(
                 "expected keyword {word}, got {other:?}"
             ))),
@@ -7978,7 +7979,14 @@ impl<'a> Parser<'a> {
     /// 次のトークンが文脈的キーワード `word` に一致するかを消費せずに判定する
     /// （`parse_operation_id_clause` が `USING` 句の有無で分岐するために使う）。
     fn peek_contextual_keyword(&self, word: &str) -> bool {
-        matches!(self.peek(), Some(Token::Ident(s)) if s.eq_ignore_ascii_case(word))
+        self.word_matches_at(self.pos, word)
+    }
+
+    /// 位置 `pos` が引用なしの語 `word` か。引用付きの `"null"`・`"default"` 等は名前なので当たらない。文脈の語を
+    /// 読む処理（`expect_ident_matching`・`eat_word` なども）はすべてこの判定を通る。
+    fn word_matches_at(&self, pos: usize, word: &str) -> bool {
+        matches!(self.tokens.get(pos), Some(Token::Ident(s)) if s.eq_ignore_ascii_case(word))
+            && !self.is_quoted_at(pos)
     }
 
     fn expect_punct(&mut self, c: char) -> Result<(), SqlSurfaceError> {
@@ -8008,7 +8016,7 @@ impl<'a> Parser<'a> {
     /// これにより、それ以外の識別子位置（`FROM`・投影・`ORDER BY` 等）では
     /// `using`・`set` を従来どおり通常の識別子として扱える。
     fn peek_ident_matches(&self, word: &str) -> bool {
-        matches!(self.peek(), Some(Token::Ident(name)) if name.eq_ignore_ascii_case(word))
+        self.word_matches_at(self.pos, word)
     }
 
     /// [`Self::peek_ident_matches`] の 2 トークン先読み版。`CREATE TABLE` の表
@@ -8017,10 +8025,7 @@ impl<'a> Parser<'a> {
     /// 曖昧さなく判定するために使う——`offset` 個先のトークンが `KEY` である
     /// 場合にのみ表制約として扱う。
     fn peek_ident_matches_at(&self, offset: usize, word: &str) -> bool {
-        matches!(
-            self.tokens.get(self.pos.saturating_add(offset)),
-            Some(Token::Ident(name)) if name.eq_ignore_ascii_case(word)
-        )
+        self.word_matches_at(self.pos.saturating_add(offset), word)
     }
 
     /// `pos` の識別子が `CASE` 式（検索形・単純形）の開始かを、消費せずに判定する
@@ -8045,13 +8050,14 @@ impl<'a> Parser<'a> {
             matches!(self.tokens.get(i), Some(Token::Ident(n)) if n.eq_ignore_ascii_case(w)
                 && !self.is_quoted_at(i))
         };
+        // 引用付きの `"case"` は列の名前。`CASE "case" WHEN 1 ...` の被演算子にもなる。
+        if self.is_quoted_at(pos) {
+            return false;
+        }
         let first = pos.saturating_add(1);
         if matches!(self.tokens.get(first), Some(Token::Ident(n)) if n.eq_ignore_ascii_case("WHEN"))
         {
             return true;
-        }
-        if self.is_quoted_at(pos) {
-            return false;
         }
         // 直後が被演算子の開始（識別子・修飾列・数値・文字列・`(`）でなければ列名 `case` の参照
         // （`THEN case + 1 WHEN ...` の `case` を、外側の `WHEN` まで先読みして単純形と
@@ -12512,8 +12518,7 @@ impl<'a> Parser<'a> {
             if self.distinct_from_at(self.pos + 1).is_some() {
                 return Ok(None);
             }
-            if matches!(self.tokens.get(self.pos + 2), Some(Token::Ident(w)) if w.eq_ignore_ascii_case("NULL"))
-            {
+            if self.peek_ident_matches_at(2, "NULL") {
                 self.advance();
                 self.advance();
                 self.advance();
@@ -12522,9 +12527,7 @@ impl<'a> Parser<'a> {
                     negated: false,
                 }));
             }
-            if matches!(self.tokens.get(self.pos + 2), Some(Token::Ident(w)) if w.eq_ignore_ascii_case("NOT"))
-                && matches!(self.tokens.get(self.pos + 3), Some(Token::Ident(w)) if w.eq_ignore_ascii_case("NULL"))
-            {
+            if self.peek_ident_matches_at(2, "NOT") && self.peek_ident_matches_at(3, "NULL") {
                 self.advance();
                 self.advance();
                 self.advance();
@@ -15648,7 +15651,7 @@ impl<'a> Parser<'a> {
         // 表名の直後は 3 通り（SQL-50・Issue #1730）: `DEFAULT VALUES`・`(<列>, ...)` 付き・
         // 列リスト省略（`VALUES` が直接続く）。引用付き `"DEFAULT"` は `quoted_null` に位置が残り
         // キーワード扱いにならない（`INSERT INTO t "DEFAULT" VALUES` 等は `42601`）。
-        let default_values = self.peek_ident_matches("DEFAULT") && !self.is_quoted_at(self.pos);
+        let default_values = self.peek_ident_matches("DEFAULT");
         let mut columns: Vec<String> = Vec::new();
         let mut columns_omitted = false;
         if default_values {
@@ -19683,7 +19686,9 @@ fn validate_search_cycle_clause(
 ) -> Result<(Option<SearchClause>, Option<CycleClause>), SqlSurfaceError> {
     let bad = || SqlSurfaceError::unsupported("invalid SEARCH or CYCLE clause");
     let mut i = 0usize;
-    let word = |i: usize, w: &str| matches!(clause.get(i), Some(Token::Ident(n)) if n.eq_ignore_ascii_case(w));
+    let word = |i: usize, w: &str| {
+        !quoted(i) && matches!(clause.get(i), Some(Token::Ident(n)) if n.eq_ignore_ascii_case(w))
+    };
     let ident = |i: usize| matches!(clause.get(i), Some(Token::Ident(_)));
     // 列名のカンマ区切りリスト（1 個以上）を読み、次の位置を返す。
     let list = |mut i: usize| -> Option<usize> {
@@ -22281,7 +22286,7 @@ pub struct ValidatedCreateTableAs {
     /// 列名リスト（空なら問い合わせの出力列名を使う。重複・識別子検査は列定義導出が担う）。
     pub(crate) column_names: Vec<String>,
     /// 内側の問い合わせのトークン列（`WITH [NO] DATA`・`USING OPERATION_ID`・末尾 `;` を除く。
-    /// 引用の印の扱いは [`normalize_inner_query_tokens`]）。
+    /// 引用の印は字句段が付けたまま保つ）。
     pub(crate) query_tokens: Vec<Token>,
     /// `WITH DATA`（省略時の既定）なら真。
     pub(crate) with_data: bool,
@@ -22461,18 +22466,6 @@ pub(crate) fn has_top_level_limit(tokens: &[Token]) -> bool {
     false
 }
 
-/// CTAS の内側トークン列を、`INSERT ... SELECT` と同じ規則で単独の SELECT と同じ引用の印の扱いへ揃える
-/// （[`lexer::demote_quoted_null`]。FROM なし SELECT はすべての印を保つ）。
-pub(crate) fn normalize_inner_query_tokens(tokens: Vec<Token>) -> Vec<Token> {
-    let from_less = matches!(tokens.first(), Some(Token::Keyword(lexer::Keyword::Select)))
-        && is_from_less_select(&tokens);
-    if from_less {
-        tokens
-    } else {
-        lexer::demote_quoted_null(tokens)
-    }
-}
-
 /// [`ValidatedCreateTableAs`] の構文段の検証本体（`core.rs::parse_tokens_in` から呼ばれる。SQL-52・
 /// Issue #1678）。カタログを照会しない。
 pub(crate) fn validate_create_table_as_tokens(
@@ -22520,7 +22513,7 @@ pub(crate) fn validate_create_table_as_tokens(
             "expected a query after AS in CREATE TABLE AS",
         ));
     }
-    let query_tokens = normalize_inner_query_tokens(query_tokens.to_vec());
+    let query_tokens = query_tokens.to_vec();
     // 構造だけを検証する（実在確認は権限ゲート後の実行段）。文種と `USING PLAN` もここで確定する。
     let query = validate_sql_tokens_with_subquery_ctx(&query_tokens, &StructuralOnlyLookup, 0)?;
     require_row_query_statement(&query, "CREATE TABLE AS")?;
@@ -29850,8 +29843,9 @@ fn parse_set_statement_timeout(
         let ms = u32::try_from(ms).map_err(|_| invalid())?;
         Ok(StatementTimeoutSetting::Millis(ms))
     };
+    let quoted = p.is_quoted_at(p.pos);
     let value = match p.advance() {
-        Some(Token::Ident(w)) if w.eq_ignore_ascii_case("DEFAULT") => {
+        Some(Token::Ident(w)) if !quoted && w.eq_ignore_ascii_case("DEFAULT") => {
             StatementTimeoutSetting::Default
         }
         Some(Token::StringLiteral(w)) | Some(Token::Number(w)) => to_millis(w)?,
@@ -29940,8 +29934,11 @@ fn parse_set_hnsw_ef_search(tokens: &[Token]) -> Result<HnswEfSearchSetting, Sql
         }
         Ok(HnswEfSearchSetting::Value(n))
     };
+    let quoted = p.is_quoted_at(p.pos);
     let value = match p.advance() {
-        Some(Token::Ident(w)) if w.eq_ignore_ascii_case("DEFAULT") => HnswEfSearchSetting::Default,
+        Some(Token::Ident(w)) if !quoted && w.eq_ignore_ascii_case("DEFAULT") => {
+            HnswEfSearchSetting::Default
+        }
         Some(Token::StringLiteral(w)) | Some(Token::Number(w)) => to_value(w)?,
         Some(_) => return Err(invalid()),
         None => {
@@ -30074,8 +30071,9 @@ fn parse_set_hnsw_scan(
     } else {
         p.expect_punct('=')?;
     }
+    let quoted = p.is_quoted_at(p.pos);
     let setting = match p.advance() {
-        Some(Token::Ident(w)) if w.eq_ignore_ascii_case("DEFAULT") => match param {
+        Some(Token::Ident(w)) if !quoted && w.eq_ignore_ascii_case("DEFAULT") => match param {
             HnswScanParam::IterativeScan => {
                 HnswScanSetting::IterativeScan(HnswIterativeScanSetting::Default)
             }
@@ -30187,8 +30185,11 @@ fn parse_set_row_security(tokens: &[Token]) -> Result<RowSecuritySetting, SqlSur
     } else {
         p.expect_punct('=')?;
     }
+    let quoted = p.is_quoted_at(p.pos);
     let value = match p.advance() {
-        Some(Token::Ident(w)) if w.eq_ignore_ascii_case("DEFAULT") => RowSecuritySetting::Default,
+        Some(Token::Ident(w)) if !quoted && w.eq_ignore_ascii_case("DEFAULT") => {
+            RowSecuritySetting::Default
+        }
         Some(Token::Ident(w))
         | Some(Token::QuotedBoolWord(w))
         | Some(Token::StringLiteral(w))
@@ -30450,9 +30451,12 @@ fn parse_set_time_zone(tokens: &[Token]) -> Result<TimeZoneSetting, SqlSurfaceEr
             p.expect_punct('=')?;
         }
     }
+    let quoted = p.is_quoted_at(p.pos);
     let value = match p.advance() {
         Some(Token::StringLiteral(s)) => TimeZoneSetting::Value(s.clone()),
-        Some(Token::Ident(w)) if w.eq_ignore_ascii_case("DEFAULT") => TimeZoneSetting::Default,
+        Some(Token::Ident(w)) if !quoted && w.eq_ignore_ascii_case("DEFAULT") => {
+            TimeZoneSetting::Default
+        }
         Some(Token::Ident(w)) if time_zone_form && w.eq_ignore_ascii_case("LOCAL") => {
             TimeZoneSetting::Default
         }
@@ -37122,8 +37126,9 @@ impl Parser<'_> {
 
     /// COPY オプション走査用の文脈的キーワード照合。失敗時は入力トークンを含めない固定文言。
     fn expect_copy_keyword(&mut self, word: &str) -> Result<(), SqlSurfaceError> {
+        let quoted = self.is_quoted_at(self.pos);
         match self.advance() {
-            Some(Token::Ident(s)) if s.eq_ignore_ascii_case(word) => Ok(()),
+            Some(Token::Ident(s)) if !quoted && s.eq_ignore_ascii_case(word) => Ok(()),
             _ => Err(SqlSurfaceError::unsupported("invalid COPY option syntax")),
         }
     }
@@ -37206,6 +37211,9 @@ impl Parser<'_> {
         use copy_options::{RawCopyOption, RawCopyValue};
         let mut out: Vec<RawCopyOption> = Vec::new();
         while let Some(Token::Ident(w)) = self.peek() {
+            if self.is_quoted_at(self.pos) {
+                break;
+            }
             let word = w.to_ascii_uppercase();
             if out.len() >= copy_options::MAX_COPY_OPTIONS {
                 return Err(SqlSurfaceError::unsupported("too many COPY options"));
@@ -42591,7 +42599,6 @@ mod tests {
             "SELECT * FROM documents WHERE \"null\" = 'x' ORDER BY embedding <=> '[0.1,0.2]' LIMIT 20",
         ] {
             let tokens = crate::sql::lexer::tokenize_marked(sql).expect("tokenize");
-            let tokens = crate::sql::lexer::demote_quoted_null(tokens);
             validate_sql_tokens(&tokens, &lookup).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
         }
         // 許可リストの Parser は引用付き NULL を含む生トークン列でも識別子位置を受理する。

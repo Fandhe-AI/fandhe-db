@@ -409,9 +409,12 @@ impl<'a> Walker<'a> {
         let (mut i, root) = self.root(input);
         self.stack.push(root);
         let mut next = 0usize;
-        // 前置部（`EXPLAIN (...)`）に現れた語は式ではないが、名前でもないため値に倒す。
+        // 前置部（`EXPLAIN (...)`）の裸の語は値に倒す。引用付きの語はオプションの名前と値で、`"true"` は
+        // 文字列の `'true'` と同じ値になる。
         while let Some(&c) = self.candidates.get(next).filter(|c| **c < i) {
-            self.values.push(c);
+            if self.w.word(c).is_some() {
+                self.values.push(c);
+            }
             next = next.saturating_add(1);
         }
         let last = self.candidates.last().copied().unwrap_or(0);
@@ -549,6 +552,9 @@ impl<'a> Walker<'a> {
             return false;
         }
         let f = self.frame();
+        if self.expects_reserved_word(i, f) {
+            return false;
+        }
         // 関数呼び出しの名前。
         if self.w.punct(next, '(') || self.w.as_paren_at(next) {
             // 式の中の引用付きの `"localtime"(1)`・`"array"(...)` は、裸で書くと値の構文になるので引用の印を残す。
@@ -582,12 +588,60 @@ impl<'a> Walker<'a> {
                 self.w.word(i).and_then(SessionWord::from_word).is_none()
             }
             State::Expr | State::DdlExpr | State::Start => false,
-            // `CYCLE` 句の印の値（`TO <定数> DEFAULT <定数>`）は値。
-            State::With => !self.w.prev_any(i, &["TO", "DEFAULT"]),
+            // 名前は CTE の名前と、`SEARCH`・`CYCLE` 句の列の名前だけ。`CYCLE` 句の `TO <定数> DEFAULT <定数>` は、
+            // 定数も `DEFAULT` も名前ではない。
+            State::With => {
+                self.w
+                    .prev_any(i, &["WITH", "RECURSIVE", "CYCLE", "SET", "USING"])
+                    || i.checked_sub(1)
+                        .is_some_and(|p| self.w.punct(p, ',') || self.w.keyword(p, Keyword::By))
+            }
             State::Names | State::WindowDef => true,
             State::Relation { slot, .. } => matches!(slot, Slot::Name | Slot::Alias),
             State::Set { target } => target,
         }
+    }
+
+    /// 引用付きの語が、名前ではなく予約語だけを受ける位置にあるか。印を外すと、解析器が裸の `DEFAULT`・`NULL`・
+    /// `TRUE` と区別できず、別の文として実行する。隣の語だけで名前でないと決まる位置に限る。
+    fn expects_reserved_word(&self, i: usize, f: Frame) -> bool {
+        let Some(p) = i.checked_sub(1).filter(|_| self.w.word(i).is_none()) else {
+            return false;
+        };
+        // `INSERT INTO t "default" VALUES`。`INSERT` の別名は `AS` を省けない。
+        if let State::Relation {
+            slot: Slot::Alias,
+            column_list: true,
+        } = f.state
+        {
+            return !self.w.is(p, "AS");
+        }
+        if f.state != State::Names {
+            return false;
+        }
+        let before = |n: usize, word: &str| p.checked_sub(n).is_some_and(|j| self.w.is(j, word));
+        // `NOT NULL`、`ON DELETE SET NULL`・`ALTER COLUMN c SET DEFAULT`、`PASSWORD NULL`。
+        self.w.any(p, &["NOT", "PASSWORD"])
+            || (p > 0 && self.w.is(p, "SET"))
+            // `ALTER [COLUMN] c DROP DEFAULT`。`ALTER TABLE t DROP "default"` は列の名前。
+            || (self.w.is(p, "DROP")
+                && (before(2, "ALTER") || (before(2, "COLUMN") && before(3, "ALTER"))))
+            || (self.w.keyword(p, Keyword::By) && before(1, "GENERATED"))
+            // `GRANT r TO s WITH ADMIN TRUE`。
+            || (self.w.is(0, "GRANT")
+                && self.w.any(p, &["ADMIN", "INHERIT"])
+                && (before(1, "WITH")
+                    || p.checked_sub(1).is_some_and(|j| self.w.punct(j, ','))))
+            // `ALTER DEFAULT PRIVILEGES`。
+            || (p == 0 && self.w.is(p, "ALTER"))
+            // `COPY t FROM STDIN NULL 'x'`。括弧の中のオプションの名前は引用できる。
+            || (f.kind == Kind::Copy
+                && self.stack.len() == 1
+                && (self.w.is(i.saturating_add(1), "AS")
+                    || matches!(
+                        self.w.get(i.saturating_add(1)),
+                        Some(Token::StringLiteral(_))
+                    )))
     }
 
     fn advance(&mut self, i: usize) {
@@ -866,7 +920,13 @@ impl<'a> Walker<'a> {
             self.relation_word(i, slot, column_list, f.dml);
             return;
         }
-        if matches!(f.state, State::Set { .. }) && self.w.any(i, &["RETURNING", "WHEN"]) {
+        // `WHEN` が代入の並びを終えるのは `MERGE` の次の動作だけ。`CASE WHEN` の後の `,` には代入先が続く。
+        let next_action = f.dml == Dml::Merge
+            && self.w.is(i, "WHEN")
+            && (self.w.is(i.saturating_add(1), "MATCHED")
+                || (self.w.is(i.saturating_add(1), "NOT")
+                    && self.w.is(i.saturating_add(2), "MATCHED")));
+        if matches!(f.state, State::Set { .. }) && (self.w.is(i, "RETURNING") || next_action) {
             self.set_state(State::Expr);
             return;
         }
@@ -1242,6 +1302,15 @@ mod tests {
             ("UPDATE user AS user SET a = 1", "NN"),
             ("UPDATE t user SET a = 1, user = upper(user)", "NNV"),
             ("UPDATE t SET (a, user) = (user, 1)", "NV"),
+            (
+                "UPDATE t SET a = CASE WHEN b = user THEN 1 END, user = user",
+                "VNV",
+            ),
+            (
+                "MERGE INTO t USING u ON a = b WHEN MATCHED THEN UPDATE SET a = CASE WHEN b = 1 THEN 2 END, user = 1 \
+                 WHEN NOT MATCHED AND user = 'a' THEN INSERT (user) VALUES (user)",
+                "NVNV",
+            ),
             ("UPDATE t SET a = user FROM user WHERE user = 'a'", "VNV"),
             ("INSERT INTO user (id, user) VALUES (1, user)", "NNV"),
             ("INSERT INTO t AS user (user) SELECT user FROM user", "NNVN"),

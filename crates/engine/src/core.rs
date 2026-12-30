@@ -9897,44 +9897,6 @@ impl EngineCore {
         )
         .with_persistent_hit(hits.persistent_cell())
         .with_recorded_names(hits.names_cell());
-        // 引用付き `NULL`（`Token::QuotedNull`）を値位置で区別する必要があるのは
-        // INSERT／UPDATE／CREATE／ALTER（`WITH` 先頭の DML 含む）の許可リスト検証だけ
-        // （Issue #1524）。それ以外の文種は従来どおり `Ident` として扱う（識別子位置の
-        // `"null"` を受理し続けるため）。
-        // `EXPLAIN UPDATE ...` も実行時の UPDATE と同じ検証（`expect_literal`）へ渡すため、
-        // 対象が UPDATE のときは先頭が `EXPLAIN` でも保持する（EXPLAIN と実行でエラー契約を
-        // 食い違わせない）。
-        let literal_sensitive_head = matches!(
-            tokens.first(),
-            Some(crate::sql::lexer::Token::Ident(name))
-                if ["INSERT", "UPDATE", "CREATE", "ALTER", "WITH", "MERGE"]
-                    .iter()
-                    .any(|kw| name.eq_ignore_ascii_case(kw))
-        ) || matches!(
-            (tokens.first(), tokens.get(1)),
-            (
-                Some(crate::sql::lexer::Token::Ident(head)),
-                Some(crate::sql::lexer::Token::Ident(second)),
-            ) if head.eq_ignore_ascii_case("EXPLAIN")
-                && (second.eq_ignore_ascii_case("UPDATE") || second.eq_ignore_ascii_case("INSERT"))
-        );
-        // FROM なし SELECT の `WHERE "NULL"` は NULL リテラルではなく列参照として扱う
-        // 必要がある（Issue #2329）ため、引用情報をこの文種に限り保持する。
-        let from_less_select_head = matches!(
-            tokens.first(),
-            Some(crate::sql::lexer::Token::Keyword(
-                crate::sql::lexer::Keyword::Select
-            ))
-        ) && crate::sql::allowlist::is_from_less_select(&tokens);
-        // 汎用の `SET` は二重引用符の `"default"`・`"null"` を値として扱うため引用の印を残す（Issue #4529）。
-        let general_set_head = matches!(tokens.first(), Some(crate::sql::lexer::Token::Ident(w))
-            if w.eq_ignore_ascii_case("SET"))
-            && crate::sql::allowlist::set_general_head(&tokens).is_some();
-        let tokens = if literal_sensitive_head || from_less_select_head || general_set_head {
-            tokens
-        } else {
-            crate::sql::lexer::demote_quoted_null(tokens)
-        };
         let txn_control_head = crate::sql::transaction::is_transaction_control_head(&tokens);
         if txn_control_head {
             let ctrl = crate::sql::transaction::validate_transaction_control_tokens(&tokens)?;
@@ -10884,10 +10846,7 @@ impl EngineCore {
                 SqlSurfaceError::undefined_table(shape.table_name),
             ));
         }
-        // `INSERT` 先頭のため `QuotedNull` が残っている。単独の SELECT と同じ扱いに揃える
-        // （FROM なし SELECT は引用情報を保持する。CTAS と共有）。
-        let inner_tokens =
-            crate::sql::allowlist::normalize_inner_query_tokens(shape.query_tokens.clone());
+        let inner_tokens = shape.query_tokens.clone();
         // 内側 SELECT の `LIMIT` 省略（Issue #2615）。まず送られた形のまま検証し、受理されればそのまま使う
         // （集計・定数 SELECT など `LIMIT` 不要の形。行数上限は実行側の `rows.len() > cap` 判定が担う）。
         // 拒否され、かつ括弧深さ 0 に `LIMIT` が無いときだけ、末尾へ `LIMIT 行数上限+1` を付けて再検証する。
@@ -10989,9 +10948,7 @@ impl EngineCore {
                     )));
                 }
                 let mut tokens = vec![crate::sql::lexer::Token::Ident("EXPLAIN".to_string())];
-                tokens.extend(crate::sql::allowlist::normalize_inner_query_tokens(
-                    v.query_tokens.clone(),
-                ));
+                tokens.extend(v.query_tokens.iter().cloned());
                 // 暗黙 `LIMIT`（Issue #2615）を付けて受理された内側は、同じ形で再検証する。
                 if let Some(fetch) = v.implicit_limit {
                     tokens.push(crate::sql::lexer::Token::Keyword(
