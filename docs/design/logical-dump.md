@@ -329,7 +329,7 @@ COPY <表> (<列>, ...) FROM STDIN;
 | -------------- | ---- | ---- |
 | `role-bootstrap` | `RESTORE ROLE`／`RESTORE BOOTSTRAP MARKER` | 旧形式ハッシュ・初期権限・マーカー |
 | `role-membership` | `RESTORE MEMBERSHIP` | 付与されたロール・メンバー・付与者（なし可）・根拠の別・ADMIN／INHERIT／SET |
-| `owner` | `RESTORE OWNER` | 表・VIEW・SCHEMA・関数の所有者（SEQUENCE は所有者を持てない） |
+| `owner` | `RESTORE OWNER` | 表・VIEW・マテリアライズド VIEW・SCHEMA・関数の所有者（SEQUENCE は所有者を持てない） |
 | `privilege` | `RESTORE ACL` | ACL の 1 行、または関数 ACL の実体化印（`RESTORE ACL INIT FUNCTION`） |
 | `default-privilege` | `RESTORE DEFAULT ACL` | 既定権限の 1 行、または関数の実体化印 |
 

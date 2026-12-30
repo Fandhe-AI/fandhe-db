@@ -346,8 +346,6 @@ fn matviews_created_by_bound_roles_round_trip_with_owners_and_privileges() {
             "GRANT MAINTAIN ON mn TO mt",
             "GRANT SELECT ON mn TO PUBLIC",
             "ALTER MATERIALIZED VIEW m3 OWNER TO ow",
-            // 所有者は本文が読む relation の SELECT を要する。
-            "GRANT SELECT ON m TO ow",
         ] {
             exec_ok(&mut a, sql);
         }
