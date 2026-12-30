@@ -5023,6 +5023,14 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 記録先: [role-privilege-model.md](role-privilege-model.md)「Issue #4665 実装記録（matview の REFRESH）」。
 - 依存・`unsafe`・CI の変更なし。
 
+## Issue #4666: 評価のロールが決まらない matview を含むダンプの復元（RECOVER-16・TABLE-42・RLS-13 ポインタ）
+
+- 所有者の記録が無く、`TO <ロール>` のポリシーがある表を読むマテリアライズド VIEW があっても、`dump-restore` が全体を失敗させず、
+  それ（とそれを読むもの）だけを中身なしで戻す。名前と直し方を標準エラーに出し、終了コード 6 を返す。
+- 文脈を注入しない埋め込み利用で、SCHEMA 配下の `REFRESH ... WITH NO DATA` も DDL 権限の無い主体には `42501` にした。
+- 記録先: [logical-dump.md](logical-dump.md) §15.7、[role-privilege-model.md](role-privilege-model.md)「matview の REFRESH」。
+- 依存・`unsafe`・CI・ダンプの形式の変更なし。
+
 ## Issue #4647: 論理ダンプで計算の版を保つ（RECOVER-16・TABLE-16・INDEX-10・INDEX-11・RLS-13 ポインタ）
 
 - ダンプの見出しを `v3` にし、式を持つ定義 1 件ごとに `RESTORE ARITHMETIC FLOAT FOR ...` を対象の文の直前へ書く。

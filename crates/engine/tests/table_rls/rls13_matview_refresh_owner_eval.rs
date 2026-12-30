@@ -16,7 +16,7 @@
 
 use std::time::Duration;
 
-use engine::core::{EngineCore, MaterializationJobLimits};
+use engine::core::{EngineCore, MaterializationJobLimits, RestoredMatview};
 use engine::kernel::CpuScalarProvider;
 use engine::policy::PolicyContext;
 use engine::recovery::required_op_id::LedgerMode;
@@ -386,8 +386,11 @@ fn only_the_restore_entry_skips_the_owner_select_check() {
     ok(&core, "t1", &mut op, "ALTER TABLE docs OWNER TO plain");
     let refresh = "REFRESH MATERIALIZED VIEW m_direct";
     assert!(code(&core, "t1", &mut operator("t1"), refresh).starts_with("42501"));
-    core.restore_refresh_materialized_view(&ctx("t1"), refresh)
-        .expect("restore entry");
+    assert_eq!(
+        core.restore_refresh_materialized_view(&ctx("t1"), refresh)
+            .expect("restore entry"),
+        RestoredMatview::Populated
+    );
     // 行ポリシーは所有者として適用される（全行にはならない）。
     assert_eq!(content(&core, "t1", "m_direct"), "1,2");
     // 直後の通常の入口へ省略が残らない。
@@ -458,4 +461,62 @@ fn resumed_jobs_evaluate_as_the_owner_after_a_restart() {
     core.request_materialization_resume();
     drain_materialization_jobs(&core);
     assert_eq!(content(&core, "t2", "m"), "2");
+}
+
+/// 復元専用の入口は、評価するロールが決まらない matview（所有者の記録なし・`TO <ロール>` のポリシーあり）と、それを読む
+/// matview を、推測で評価せず中身なしのまま残して知らせる（Issue #4666）。中身がすでにあれば、中身なしとは報告せずに
+/// 失敗し、中身も変えない。ポリシーの無い表だけを読む matview は、所有者の記録が無くても従来どおり作り直す。
+// intentional: docs/design/logical-dump.md
+#[test]
+fn restore_leaves_matviews_without_a_known_role_unpopulated() {
+    let (core, _g) = new_core("rls13-restore-ownerless", &[]);
+    let mut op = operator("t1");
+    for sql in [
+        "CREATE ROLE r",
+        "CREATE TABLE docs (id BIGINT PRIMARY KEY)",
+        "CREATE TABLE plain (id BIGINT PRIMARY KEY)",
+        "INSERT INTO docs (id) VALUES (1), (2)",
+        "INSERT INTO plain (id) VALUES (7)",
+        "CREATE MATERIALIZED VIEW had AS SELECT id FROM docs",
+        "CREATE MATERIALIZED VIEW direct AS SELECT id FROM docs WITH NO DATA",
+        "CREATE MATERIALIZED VIEW nested AS SELECT id FROM direct WITH NO DATA",
+        "CREATE MATERIALIZED VIEW open AS SELECT id FROM plain WITH NO DATA",
+        "CREATE POLICY p ON docs TO r USING (id = 1)",
+        "ALTER TABLE docs ENABLE ROW LEVEL SECURITY",
+    ] {
+        ok(&core, "t1", &mut op, sql);
+    }
+    let restore = |mv: &str| {
+        core.restore_refresh_materialized_view(
+            &ctx("t1"),
+            &format!("REFRESH MATERIALIZED VIEW {mv}"),
+        )
+        .map_err(|e| e.wire_code())
+    };
+    assert_eq!(
+        restore("direct"),
+        Ok(RestoredMatview::EvaluationRoleUnknown)
+    );
+    assert_eq!(restore("nested"), Ok(RestoredMatview::SourceNotPopulated));
+    assert_eq!(restore("open"), Ok(RestoredMatview::Populated));
+    assert_eq!(restore("had"), Err("0A000"));
+    for (mv, want) in [
+        ("direct", "55000"),
+        ("nested", "55000"),
+        ("open", "7"),
+        ("had", "1,2"),
+    ] {
+        assert_eq!(content(&core, "t1", mv), want, "{mv}");
+    }
+    // 所有者を記録すれば（DDL 権限のあるロールで行う）、その所有者に見える行で作れる。
+    ok(
+        &core,
+        "t1",
+        &mut bound("t1", 1, true),
+        "ALTER MATERIALIZED VIEW direct OWNER TO r",
+    );
+    assert_eq!(restore("direct"), Ok(RestoredMatview::Populated));
+    assert_eq!(restore("nested"), Ok(RestoredMatview::Populated));
+    assert_eq!(content(&core, "t1", "direct"), "1");
+    assert_eq!(content(&core, "t1", "nested"), "1");
 }
