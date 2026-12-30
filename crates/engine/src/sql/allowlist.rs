@@ -24850,8 +24850,7 @@ pub(crate) fn looks_like_join(tokens: &[Token]) -> bool {
 /// `FROM` 直後（`idx`）から見て、`<ident> [[AS] <alias>] (JOIN...|,)` の並びかどうかを
 /// 判定する（[`looks_like_join`] 参照）。
 pub(super) fn from_clause_starts_join(tokens: &[Token], idx: usize) -> bool {
-    // 引用付きの値関数予約語名（`"current_date"` 等）は QuotedNull で残るため、
-    // 表名・別名位置では識別子として受理する（Issue #1586）。
+    // 引用付きの `"null"` 等は QuotedNull で残るため、表名・別名位置では識別子として受理する。
     if !matches!(
         tokens.get(idx),
         Some(Token::Ident(_) | Token::QuotedNull(_))

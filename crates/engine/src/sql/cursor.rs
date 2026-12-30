@@ -1965,8 +1965,7 @@ mod tests {
 
     #[test]
     fn quoted_value_function_names_are_accepted_as_cursor_names() {
-        // 引用付きの値関数予約語は demote_quoted_null 後も QuotedNull で残るため、
-        // カーソル名位置でも受理する（識別子としての従来挙動の維持）。
+        // 引用付きの日時の語は名前で、カーソル名位置でも受理する。
         let toks = |sql: &str| {
             crate::sql::lexer::demote_quoted_null(
                 crate::sql::lexer::tokenize_marked(sql).expect("tokenize"),
