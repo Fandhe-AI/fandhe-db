@@ -922,7 +922,7 @@ fn parameters_in_the_outer_where_match_the_literal_form() {
     );
     let sql = format!("SELECT a.s {from} WHERE a.n = $1");
     assert!(bound(&core, &sql, &[Some("ten")]).starts_with("22P02|"));
-    assert!(bound(&core, &sql, &[None]).starts_with("0A000|"));
+    assert_eq!(bound(&core, &sql, &[None]), "rows []");
     // 列を引けないときは、リテラルの文と同じ応答。
     for (column, literal) in [("a.nosuch", "a.nosuch"), ("id", "id")] {
         let sql = format!("SELECT a.s {from} JOIN b ON a.id = b.id WHERE {column} = $1");

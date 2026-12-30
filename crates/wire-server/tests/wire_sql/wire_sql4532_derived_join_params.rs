@@ -1,8 +1,9 @@
-//! 派生表と実表を JOIN する文の外側の WHERE の `$n` の wire 越し検証（Issue #4532。ポインタ: WIRE-12）。
+//! 派生表を含む文の `$n` の wire 越し検証（Issue #4532。ポインタ: WIRE-12）。
 //!
 //! 意味の確定オラクルは engine の `sql4532_array_upper_series`。本ファイルは拡張クエリが
 //! wire フレーミング越しに簡易クエリのリテラル形と同じ応答を返すことを固定する。
 
+use crate::common::execute_body;
 use crate::wire_lateral::{
     collect, connect, describe_msg, extended, parse_msg, send, setup, simple,
 };
@@ -30,4 +31,59 @@ fn extended_query_binds_a_param_in_the_outer_where_like_the_literal_form() {
     assert_eq!(ext.rows, literal.rows);
     assert_eq!(ext.tag, literal.tag);
     assert_eq!(ext.rows.len(), 2, "{ext:?}");
+}
+
+const BODY_SQL: &str = "SELECT t.dl FROM (SELECT x.lang AS dl FROM docs x JOIN docs y USING (id) \
+                        WHERE x.lang = $1) AS t ORDER BY dl";
+
+/// 宣言型つきの Parse（pgjdbc の `setString` は 1043 か未指定）と、NULL の Bind。
+fn parse_declared(sql: &str, oid: i32) -> Vec<u8> {
+    let mut body = vec![0u8];
+    body.extend_from_slice(sql.as_bytes());
+    body.push(0);
+    body.extend_from_slice(&1i16.to_be_bytes());
+    body.extend_from_slice(&oid.to_be_bytes());
+    body
+}
+
+fn bind_null() -> Vec<u8> {
+    let mut body = vec![0u8, 0u8];
+    body.extend_from_slice(&0i16.to_be_bytes());
+    body.extend_from_slice(&1i16.to_be_bytes());
+    body.extend_from_slice(&(-1i32).to_be_bytes());
+    body.extend_from_slice(&0i16.to_be_bytes());
+    body
+}
+
+#[test]
+fn extended_query_binds_a_param_in_a_join_body_like_the_literal_form() {
+    let (addr, _g) = setup("wire-sql4532-body-params");
+    let mut s = connect(addr, "alice");
+    let literal = simple(&mut s, &BODY_SQL.replace("$1", "'ja'"));
+    assert_eq!(literal.sqlstate, None, "{literal:?}");
+    assert_eq!(literal.rows.len(), 2, "{literal:?}");
+    // 未指定は列の型、宣言した型はその型を公告する（text と varchar）。
+    for (declared, described_oid) in [(0, 25), (25, 25), (1043, 1043)] {
+        send(&mut s, b'P', &parse_declared(BODY_SQL, declared));
+        send(&mut s, b'D', &describe_msg(b'S', ""));
+        send(&mut s, b'S', b"");
+        let described = collect(&mut s);
+        assert_eq!(described.sqlstate, None, "{described:?}");
+        assert_eq!(described.param_oids, Some(vec![described_oid]));
+        assert_eq!(described.columns, literal.columns);
+    }
+    let ext = extended(&mut s, BODY_SQL, &["ja"]);
+    assert_eq!(
+        (ext.sqlstate, ext.rows, ext.tag),
+        (None, literal.rows, literal.tag)
+    );
+
+    send(&mut s, b'P', &parse_msg("", BODY_SQL));
+    send(&mut s, b'B', &bind_null());
+    send(&mut s, b'E', &execute_body("", 0));
+    send(&mut s, b'S', b"");
+    let null = collect(&mut s);
+    assert_eq!(null.sqlstate, None, "{null:?}");
+    assert!(null.rows.is_empty(), "{null:?}");
+    assert_eq!(null.tag, "SELECT 0");
 }
