@@ -3232,6 +3232,7 @@ fn unbound_role_has_no_inherited_ownership() {
 /// 開いたカーソルの前提には `USING` の計算の版も含める（式の文字列が同じでも見える行が変わりうる。Issue #4647）。
 #[test]
 fn visibility_encoding_distinguishes_the_arithmetic_version() {
+    use crate::catalog::policy::{PolicyCommand, PolicyDef, PolicyRole};
     use crate::sql::udf_call::ExprArith;
     let def = |arith| PolicyDef {
         id: 1,

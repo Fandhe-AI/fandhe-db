@@ -184,6 +184,33 @@ fn partially_built_index_without_a_marker_is_not_used() {
     }
 }
 
+/// `t1` の最後の行のバイト列を置き換え、元の値を返す。`None` なら復号できない値にする。作り直しは行を昇順に
+/// 読むので、前の行のキーを書いた後で失敗する。
+fn set_last_row(path: &Path, bytes: Option<Vec<u8>>) -> Vec<u8> {
+    let db = redb::Database::create(path).expect("open raw");
+    let txn = db.begin_write().expect("begin");
+    let old = {
+        let name = crate::catalog::user_rows_table_name("ux");
+        let mut t = txn
+            .open_table(crate::catalog::user_rows_table_def(&name))
+            .expect("rows");
+        let mut target = None;
+        for e in t.range::<(&str, u64)>(("t1", 0)..).expect("range") {
+            let (k, v) = e.expect("entry");
+            if k.value().0 != "t1" {
+                break;
+            }
+            target = Some((k.value().1, v.value().to_vec()));
+        }
+        let (id, old) = target.expect("last row");
+        let next = bytes.unwrap_or_else(|| vec![0xff; 3]);
+        t.insert(("t1", id), next.as_slice()).expect("insert");
+        old
+    };
+    txn.commit().expect("commit");
+    old
+}
+
 /// 作り直しの途中で失敗した文は、索引を途中の状態で残さない。原因が無くなれば、次の書き込みが作り直す。
 #[test]
 fn failed_rebuild_leaves_the_previous_index_untouched() {
@@ -193,32 +220,21 @@ fn failed_rebuild_leaves_the_previous_index_untouched() {
     downgrade(&path, "t1", |_| true);
     let before = entries(&path, "t1");
 
-    // 後ろのほうの行を壊し、前半のキーを書いた後で失敗させる。
-    let set_row = |bytes: Option<Vec<u8>>| -> Vec<u8> {
-        let db = redb::Database::create(&path).expect("open raw");
-        let txn = db.begin_write().expect("begin");
-        let old = {
-            let name = crate::catalog::user_rows_table_name("ux");
-            let mut t = txn
-                .open_table(crate::catalog::user_rows_table_def(&name))
-                .expect("rows");
-            let mut target = None;
-            for e in t.range::<(&str, u64)>(("t1", 0)..).expect("range") {
-                let (k, v) = e.expect("entry");
-                if k.value().0 != "t1" {
-                    break;
-                }
-                target = Some((k.value().1, v.value().to_vec()));
-            }
-            let (id, old) = target.expect("last row");
-            let next = bytes.unwrap_or_else(|| vec![0xff; 3]);
-            t.insert(("t1", id), next.as_slice()).expect("insert");
-            old
-        };
-        txn.commit().expect("commit");
-        old
-    };
-    let good = set_row(None);
+    let good = set_last_row(&path, None);
+    {
+        // 対照: 索引が有効なら、壊れた行を読まない同じ文は成功する。下の失敗は作り直しの走査によるもの。
+        let control = unique_db_path("uniq-rebuild-failed-control");
+        let _g = CleanupGuard(control.clone());
+        seed(&control);
+        set_last_row(&control, None);
+        let core = EngineCore::open(&control).expect("open control");
+        exec(
+            &core,
+            "t1",
+            "INSERT INTO ux (id, a, k) VALUES (1001, 1001, 1001)",
+        )
+        .expect("control");
+    }
     {
         let core = EngineCore::open(&path).expect("reopen");
         for sql in [
@@ -243,7 +259,7 @@ fn failed_rebuild_leaves_the_previous_index_untouched() {
         "the failed rebuild is rolled back"
     );
 
-    set_row(Some(good));
+    set_last_row(&path, Some(good));
     let core = EngineCore::open(&path).expect("reopen");
     assert_duplicates_rejected(&core, "t1");
     exec(

@@ -828,6 +828,7 @@ mod tests {
 
     /// Issue #1917: 古いレジストリで循環検査を通っても、write txn 内の最新カタログで再検査され、
     /// 並行置換 f→g・g→f の合成による循環がカタログに残らない。
+    // intentional: docs/design/udf-catalog.md
     #[test]
     fn replace_rechecks_cycle_against_latest_catalog() {
         let path = crate::test_util::temp_db::unique_db_path("udf-ddl-cycle");

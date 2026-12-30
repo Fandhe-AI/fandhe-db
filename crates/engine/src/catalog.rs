@@ -27681,6 +27681,7 @@ mod tests {
 
     /// CHECK の書き換えに失敗する改名（述語テキストが長さ上限を超える）は `0A000` で拒否し、自表・子表・索引宣言・世代の
     /// いずれも変えない（fail-closed・単一 txn）。
+    // intentional: docs/design/alter-table-rename-column.md
     #[test]
     fn rename_column_rewrite_failure_is_atomic() {
         let path = unique_db_path("rename-column-atomic");
@@ -31120,6 +31121,7 @@ mod tests {
     }
 
     /// 保存前の多層防御: GIN は単一の素の列で、一意・照合・式・述語を持てない。
+    // intentional: docs/design/gin-jsonb-index.md
     #[test]
     fn gin_index_def_encode_rejects_unsupported_combinations() {
         let ok = gin_def("g", "doc", GinOpClass::JsonbOps);
@@ -31240,6 +31242,7 @@ mod tests {
     }
 
     /// 保存前の多層防御: 非既定 opclass の HNSW は単一の素の列で、一意・照合・式・述語を持てない。
+    // intentional: docs/design/index-ddl-declaration.md
     #[test]
     fn hnsw_opclass_encode_rejects_unsupported_combinations() {
         let ok = hnsw_opclass_def(VectorOpClass::L2);

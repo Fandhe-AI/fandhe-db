@@ -3556,6 +3556,7 @@ pub(crate) fn prepare_function_for_catalog_load(
 /// [`prepare_function_with_signature`] に、セッション内の重複判定の直後（容量・引数数・本体の検証より
 /// 前）で走る先行検査 `precheck` を足した版。永続 DDL（`sql::udf_ddl`）がカタログ側の重複・件数上限を
 /// 判定順どおりに差し込むために使う。`precheck` の失敗はそのまま返り、レジストリは変更しない。
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_function_with_signature_prechecked(
     registry: &UdfRegistry,
     name: &str,
@@ -3660,6 +3661,7 @@ fn prepare_function_with_signature_inner(
 /// [`bind_call`] のインライン展開と `recovery::content_hash::collect_referenced_udfs` は非巡回を
 /// 前提にする。既存定義の置換は件数を増やさないため、容量の検査は新規作成のときだけ行う（設定上限を
 /// 下げて再起動した DB でも既存関数の置換は通る）。戻り値は検証済みの定義（[`commit_function_definition`] が同名を上書きする）。
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_function_replacement(
     registry: &UdfRegistry,
     name: &str,

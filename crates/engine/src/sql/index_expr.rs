@@ -1572,6 +1572,7 @@ mod tests {
     }
 
     /// 式の最上位の `COLLATE` は束縛段でも `0A000`（構文段の最終ゲートの多層防御）。
+    // tracked: #3534
     #[test]
     fn top_level_collate_is_rejected_at_binding() {
         let expr = crate::sql::allowlist::parse_index_expression_text("lang COLLATE \"C\"")
