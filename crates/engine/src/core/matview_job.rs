@@ -33,6 +33,7 @@
 //! 文脈キーを持たない。ログは出さない（出力は実行器が固定の文言だけで行う）。
 
 use super::matview_exec::EvalLimits;
+use super::matview_subject::{matview_owner_in_txn, OwnerSelectCheck, SubjectError};
 use super::EngineCore;
 use crate::catalog::materialized::lineage::{read_lineage_in, MatviewLineage};
 use crate::catalog::materialized::materialization_marks::{
@@ -328,13 +329,32 @@ impl EngineCore {
             .min(self.materialization_job_limits.max_rows_per_context());
         self.check_matview_body_collations(&*write_txn, &plan.stmt)
             .map_err(|_| JobFailure::EvaluationFailed)?;
+        // 評価の主体は、この文脈のテナントに記録された所有者（Issue #4665。REFRESH の実行者のテナントのロールを
+        // 他テナントの文脈へ持ち込まない）。記録が無ければ上で固定したロール無しで評価する。所有者の `SELECT` の不足は
+        // 評価の失敗と同じ扱いで、旧実体・印を変えない。
+        let owner = matview_owner_in_txn(&*write_txn, ctx.tenant_id(), name)
+            .map_err(|e| read_failure(&e))?;
+        let subject = self
+            .matview_body_subject_in_txn(
+                &write_txn,
+                ctx.tenant_id(),
+                owner,
+                session.time_zone(),
+                &def,
+                &plan.stmt,
+                OwnerSelectCheck::Required { executor: None },
+            )
+            .map_err(|e| match e {
+                SubjectError::Catalog(e) => read_failure(&e),
+                SubjectError::Denied(_) => JobFailure::EvaluationFailed,
+            })?;
         // 評価中も 1 試行の期限を効かせる（実行者の取り消しは抑止したまま、ジョブ専用の期限だけが確認点で効く）。
         // 期限は checked_add で作る（Duration::MAX 等で Instant が溢れても panic せず、期限なし扱いで評価する）。
         let run_eval = || {
             self.eval_matview_body_for(
                 &*write_txn,
                 ctx,
-                &session,
+                &subject,
                 &plan,
                 &def.columns,
                 EvalLimits {

@@ -1119,10 +1119,16 @@ impl SessionState {
     /// 初期ロールの全権限で、現在のロールがセッションのロール本人のとき（`SET ROLE` 後は外れる。
     /// PostgreSQL のスーパーユーザー相当の位置づけで、fail-closed）。DDL の可否は含まない（`ddl_allowed` のみ）。
     pub fn owner_equivalent(&self) -> bool {
-        self.ddl_allowed
-            || (self.bootstrap_all_privileges
-                && self.current_role_id.is_some()
-                && self.current_role_id == self.session_role_id)
+        self.ddl_allowed || self.acts_with_all_object_privileges()
+    }
+
+    /// 初期ロールの全権限が今のセッションに効いているか（現在のロールがセッションのロール本人のとき。`SET ROLE` 後は
+    /// 外れる）。[`Self::owner_equivalent`] と違い運用者権限（`ddl_allowed`）を数えない。DDL 権限だけでは許さない
+    /// 判定（`REFRESH MATERIALIZED VIEW`。Issue #4665）が使う。
+    pub(crate) fn acts_with_all_object_privileges(&self) -> bool {
+        self.bootstrap_all_privileges
+            && self.current_role_id.is_some()
+            && self.current_role_id == self.session_role_id
     }
 
     /// 初期ロールの全権限を付与する。認証層が認証成功後（ロールの束縛〔`bind_role_ids`〕と併せて）に 1 回だけ

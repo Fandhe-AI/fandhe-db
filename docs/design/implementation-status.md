@@ -4997,3 +4997,13 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: `parallel_search.rs`・`hnsw.rs`・`hnsw/parallel_build.rs`・`replication.rs` の単体テスト
   （生成の失敗をスレッドローカルのスイッチで注入する。公開 API には出さない）。
 - 依存・`unsafe`・公開 API・SQL の挙動の変更なし。
+
+## Issue #4665: REFRESH の認可と所有者での評価（SQL-40・RLS-12・RLS-13・TABLE-42 ポインタ）
+
+- `REFRESH MATERIALIZED VIEW` は、所有者の記録がある matview では所有者・`MAINTAIN` の保持者・初期ロールだけが実行でき、
+  本文を実行者ではなく所有者で評価する。autocommit・明示 Tx・拡張クエリ・commit 後の実体化ジョブ・起動時の再開が
+  同じ 1 つの評価の入口（主体を必須の引数で受け取る）を通る。
+- 所有者は評価する文脈のテナントの記録から引く。記録の無いテナントの動作は変えない。
+- 論理ダンプの復元は専用の入口で所有者として評価し、所有者の `SELECT` の検査だけを省く。
+- 記録先: [role-privilege-model.md](role-privilege-model.md)「Issue #4665 実装記録（matview の REFRESH）」。
+- 依存・`unsafe`・CI の変更なし。

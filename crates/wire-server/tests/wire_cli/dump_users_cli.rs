@@ -271,11 +271,12 @@ const MATVIEW_PROBES: &[(&str, &str, Result<usize, &str>)] = &[
     ("mt", "SELECT id FROM md ORDER BY id", Ok(2)),
     ("ow", "SELECT id FROM m3 ORDER BY id", Ok(2)),
     ("ow", "SELECT id, v FROM s1.m2 ORDER BY id", Err("42501")),
-    // REFRESH は DDL 権限を要し、matview の所有者・`MAINTAIN` は見ない（`role-privilege-model.md` の既知の差）。
+    // REFRESH できるのは所有者・`MAINTAIN` の保持者・初期ロール。`m3` の所有者 `ow` は本文の `m` の SELECT を
+    // 持たないので、誰が実行しても 42501（評価は所有者の権限。Issue #4665。`role-privilege-model.md`）。
     ("rd", "REFRESH MATERIALIZED VIEW m", Err("42501")),
-    ("mt", "REFRESH MATERIALIZED VIEW mn", Err("42501")),
+    ("mt", "REFRESH MATERIALIZED VIEW mn", Ok(0)),
     ("ow", "REFRESH MATERIALIZED VIEW m3", Err("42501")),
-    ("alice", "REFRESH MATERIALIZED VIEW m3", Ok(0)),
+    ("alice", "REFRESH MATERIALIZED VIEW m3", Err("42501")),
     ("alice", "REFRESH MATERIALIZED VIEW mn", Ok(0)),
     ("alice", "SELECT id FROM mn ORDER BY id", Ok(2)),
     // 一意索引が戻っていること（`CONCURRENTLY` は一意索引を要する）。
@@ -390,6 +391,113 @@ fn matviews_created_by_bound_roles_round_trip_with_owners_and_privileges() {
     drop(g);
     let (g, addr) = spawn_server(&users, &restored);
     assert_eq!(before, probe_matviews(addr));
+    drop(g);
+}
+
+/// `TO <ロール>` の許可・制限ポリシーがある表を、直接・VIEW 経由・別の matview 経由で読む matview が
+/// `dump` → `dump-restore` で往復し、復元後の中身は所有者に見える行のまま（全行に広がらない。Issue #4665・
+/// RECOVER-16・RLS-13 ポインタ）。書き出しの前に所有者の `SELECT` を取り消していても復元できる（復元だけが
+/// 所有者の `SELECT` の検査を省く）一方、起動後の通常の REFRESH は `42501` になる。
+#[test]
+fn matviews_over_role_policies_round_trip_as_their_owner() {
+    let fx = common::TempFixtureDir::new("dump-users-policy-matview");
+    let users = fx.users_path_str();
+    let db = fx.db_path_str();
+    let dir = dir_of(&db);
+    write_store(&users, &[("alice", "tenant-a"), ("bob", "tenant-a")]);
+    // （matview, 所有者に見える行数）。`ow` は制限ポリシーで 2〜4、`alice` は 1・2 だけが見える。
+    let contents = [("md", 3), ("mv", 3), ("mm", 3), ("ma", 2)];
+    let observe = |addr: std::net::SocketAddr| -> Vec<Result<Vec<Vec<u8>>, String>> {
+        let mut out = Vec::new();
+        for (mv, rows) in contents {
+            let sql = format!("SELECT id FROM {mv} ORDER BY id");
+            let got = query(&mut connect_as(addr, "rd"), &sql);
+            assert_eq!(got.as_ref().map(Vec::len), Ok(rows), "{sql}");
+            out.push(got);
+        }
+        for (role, sql, want) in [
+            ("rd", "SELECT id FROM mn", Err("55000")),
+            ("rd", "SELECT id FROM t ORDER BY id", Err("42501")),
+            ("rd", "REFRESH MATERIALIZED VIEW ma", Err("42501")),
+            ("ow", "REFRESH MATERIALIZED VIEW md", Err("42501")),
+            ("alice", "REFRESH MATERIALIZED VIEW md", Err("42501")),
+            ("mt", "REFRESH MATERIALIZED VIEW CONCURRENTLY ma", Ok(0)),
+            ("rd", "SELECT id FROM ma ORDER BY id", Ok(2)),
+        ] {
+            let got = query(&mut connect_as(addr, role), sql);
+            let shape = got.as_ref().map(Vec::len).map_err(String::as_str);
+            assert_eq!(shape, want, "{role}: {sql}");
+            out.push(got);
+        }
+        out
+    };
+    {
+        let (g, addr) = spawn_server(&users, &db);
+        let mut a = connect_as(addr, "alice");
+        for sql in [
+            "CREATE ROLE rd NOLOGIN",
+            "CREATE ROLE mt NOLOGIN",
+            "CREATE ROLE ow NOLOGIN",
+            "GRANT rd TO bob",
+            "GRANT mt TO bob",
+            "GRANT ow TO bob",
+            "CREATE TABLE t (id BIGINT PRIMARY KEY, v TEXT)",
+            "INSERT INTO t (id, v) VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')",
+            "GRANT SELECT ON t TO ow",
+            "CREATE POLICY p_alice ON t TO alice USING (id <= 2)",
+            "CREATE POLICY p_ow ON t TO ow USING (true)",
+            "CREATE POLICY r_ow ON t AS RESTRICTIVE TO ow USING (id >= 2)",
+            "ALTER TABLE t ENABLE ROW LEVEL SECURITY",
+            "CREATE VIEW vt AS SELECT id FROM t",
+            "GRANT SELECT ON vt TO ow",
+            "CREATE MATERIALIZED VIEW md AS SELECT id FROM t",
+            "CREATE MATERIALIZED VIEW mv AS SELECT id FROM vt",
+            "CREATE MATERIALIZED VIEW mm AS SELECT id FROM md",
+            "CREATE MATERIALIZED VIEW ma AS SELECT id FROM t",
+            "CREATE MATERIALIZED VIEW mn AS SELECT id FROM t WITH NO DATA",
+            "CREATE UNIQUE INDEX ma_id ON ma (id)",
+            "GRANT MAINTAIN ON ma TO mt",
+            "ALTER MATERIALIZED VIEW md OWNER TO ow",
+            "ALTER MATERIALIZED VIEW mv OWNER TO ow",
+            "ALTER MATERIALIZED VIEW mm OWNER TO ow",
+        ] {
+            exec_ok(&mut a, sql);
+        }
+        for mv in ["md", "mv", "mm", "ma", "mn"] {
+            exec_ok(
+                &mut connect_as(addr, "alice"),
+                &format!("GRANT SELECT ON {mv} TO rd"),
+            );
+        }
+        // 所有者自身が、DDL 権限なしで中身を作り直す。
+        for mv in ["md", "mv", "mm"] {
+            exec_ok(
+                &mut connect_as(addr, "ow"),
+                &format!("REFRESH MATERIALIZED VIEW {mv}"),
+            );
+        }
+        exec_ok(&mut a, "REVOKE SELECT ON t FROM ow");
+        drop(a);
+        drop(g);
+    }
+
+    let out = s(&dir.join("a.sql")).to_string();
+    let o = run(&dump_args(&db, &out, &["--tenant", "tenant-a"]));
+    assert_eq!(code(&o), Some(0), "stderr: {}", stderr(&o));
+    let restored = s(&dir.join("restored.redb")).to_string();
+    let o = run(&["dump-restore", "--from", &out, "--db", &restored]);
+    assert_eq!(code(&o), Some(0), "stderr: {}", stderr(&o));
+    assert_no_temp_leftovers(&dir);
+    let again = s(&dir.join("again.sql")).to_string();
+    let o = run(&dump_args(&restored, &again, &["--tenant", "tenant-a"]));
+    assert_eq!(code(&o), Some(0), "stderr: {}", stderr(&o));
+    assert_redump_matches(&read_text(&again), &read_text(&out));
+
+    let (g, addr) = spawn_server(&users, &db);
+    let before = observe(addr);
+    drop(g);
+    let (g, addr) = spawn_server(&users, &restored);
+    assert_eq!(before, observe(addr));
     drop(g);
 }
 

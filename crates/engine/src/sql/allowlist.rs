@@ -22171,6 +22171,9 @@ pub struct ValidatedRefreshMaterializedView {
     pub(crate) concurrently: bool,
     /// `WITH DATA`（省略時の既定）なら真、`WITH NO DATA` なら偽。
     pub(crate) with_data: bool,
+    /// 論理ダンプの復元の文か（真なら所有者の `SELECT` の検査だけを省く）。構文からは決まらず、復元専用の入口
+    /// （`EngineCore::restore_refresh_materialized_view`）だけが真にする。
+    pub(crate) for_restore: bool,
 }
 
 impl ValidatedRefreshMaterializedView {
@@ -22218,6 +22221,7 @@ pub(crate) fn validate_refresh_materialized_view_tokens(
         name,
         concurrently,
         with_data,
+        for_restore: false,
     })
 }
 

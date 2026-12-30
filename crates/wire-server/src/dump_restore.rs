@@ -354,6 +354,17 @@ fn apply(
                     summary.statements = summary.statements.saturating_add(1);
                     continue;
                 }
+                // 具体化ビューの中身の作り直しは、所有者の `SELECT` の検査を省く復元専用の入口で行う（Issue #4665。
+                // 行ポリシーは所有者として適用される。通常の SQL の入口からはこの省略に到達できない）。
+                if kind == StmtKind::MaterializedViewRefresh {
+                    core.restore_refresh_materialized_view(&ctx, &sql)
+                        .map_err(|e| RestoreError::Apply {
+                            ordinal,
+                            code: e.wire_code(),
+                        })?;
+                    summary.statements = summary.statements.saturating_add(1);
+                    continue;
+                }
                 let session = if is_data {
                     &mut data_session
                 } else {
