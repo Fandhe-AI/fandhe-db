@@ -1575,7 +1575,7 @@ fn alter_owner_tag(kind: engine::sql::allowlist::AlterOwnerKind) -> &'static str
 // トップレベルで宣言する（結合テストの `tests/*.rs` と同じ相対深さ）。
 #[cfg(test)]
 #[path = "../../engine/src/test_util/temp_db.rs"]
-mod temp_db;
+pub(crate) mod temp_db;
 
 #[cfg(test)]
 mod tests {
