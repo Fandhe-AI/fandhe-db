@@ -4948,6 +4948,17 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 記録先: `wire-extended-query-param-binding.md`「Issue #4532 追記」・`system-catalog-tenant-boundary.md`
   「P9 の実装（#4532）」。
 
+## Issue #4657: 接続のスレッドを作れないときの待受の継続（WIRE-6 ポインタ）
+
+- `server.rs` の接続処理の生成を `std::thread::Builder` にし、失敗した接続だけを閉じて待受を続ける。
+  生成と待ちは非公開の `run_accept_loop` の引数で、単体テストが失敗を注入する。
+- SQL wire と HTTP の accept ループは、accept のエラーと生成失敗の後に
+  `limits::ACCEPT_FAILURE_BACKOFF` だけ待ち、記録は `accept_failure::FailureStreak` でまとめる。
+- テスト: `server.rs`・`accept_failure.rs` の単体テスト。
+- `std::thread::scope` の `spawn`（`replication.rs` の送信ループ、engine の並列検索・HNSW）は、生成の
+  失敗で panic する。失敗時の後始末が箇所ごとに要るため、本 Issue では変えていない。
+- 依存・`unsafe`・公開 API・応答・CI の変更なし。
+
 ## Issue #4647: 保存される定義に計算の版を持たせる（TABLE-16・INDEX-10・INDEX-11・RLS-13・SQL-9 ポインタ）
 
 - `CHECK`・索引・ポリシー・宣言的な関数の定義が計算の版（`udf_call::ExprArith`）を持ち、束縛関数へ必須の引数で渡す。
