@@ -120,7 +120,7 @@ impl CompiledIndexExpressions {
         for decl in decls {
             let expr = crate::sql::allowlist::parse_index_expression_text(&decl.sql)
                 .map_err(|_| drifted())?;
-            let bound = crate::sql::index_expr::bind_index_expression(&expr, schema)
+            let bound = crate::sql::index_expr::bind_index_expression(&expr, schema, decl.arith)
                 .map_err(|_| drifted())?;
             if bound.sql != decl.sql {
                 return Err(drifted());
@@ -244,8 +244,17 @@ impl CompiledIndexExpressions {
         )
     }
 
+    /// 式要素 `position` の計算の版（一意キー索引のシグネチャの要素の種別を選ぶため。Issue #4647）。
+    pub(crate) fn element_arith(
+        &self,
+        position: usize,
+    ) -> Result<crate::sql::udf_call::ExprArith, TenantWriteError> {
+        Ok(self.elements.get(position).ok_or_else(drifted)?.bound.arith)
+    }
+
     /// 式要素 `position` の識別を `out` へ足す（一意キー索引のマーカーのシグネチャ用）。正規化 SQL・
-    /// 結果型・参照列の名前と型の指紋を含めるため、式の変更・参照列の改名・型変更で必ず変わる。
+    /// 結果型・参照列の名前と型の指紋を含めるため、式の変更・参照列の改名・型変更で必ず変わる。計算の版は
+    /// 呼び出し元が要素の種別（[`Self::element_arith`]）で区別する。
     pub(crate) fn push_signature(
         &self,
         position: usize,
@@ -356,7 +365,7 @@ impl ExpressionKeyIndex {
         // 永続データは untrusted。再解析・再束縛し、保存形へ描き戻して一致することを確認する。
         let expr = crate::sql::allowlist::parse_index_expression_text(&decl.sql)
             .map_err(|_| ScalarIndexBuildError::Unbuildable)?;
-        let bound = crate::sql::index_expr::bind_index_expression(&expr, schema)
+        let bound = crate::sql::index_expr::bind_index_expression(&expr, schema, decl.arith)
             .map_err(|_| ScalarIndexBuildError::Unbuildable)?;
         if bound.sql != decl.sql {
             return Err(ScalarIndexBuildError::Unbuildable);
@@ -758,7 +767,9 @@ impl ExpressionIndexMatcher {
             let Ok(expr) = crate::sql::allowlist::parse_index_expression_text(&decl.sql) else {
                 continue;
             };
-            let Ok(bound) = crate::sql::index_expr::bind_index_expression(&expr, schema) else {
+            let Ok(bound) =
+                crate::sql::index_expr::bind_index_expression(&expr, schema, decl.arith)
+            else {
                 continue;
             };
             if bound.sql != decl.sql {
@@ -884,7 +895,12 @@ mod matcher_tests {
     /// 式テキストを束縛し、カタログに保存される正規化 SQL と束縛済み式木を得る。
     fn bind(text: &str) -> crate::sql::index_expr::BoundIndexExpression {
         let expr = crate::sql::allowlist::parse_index_expression_text(text).expect("parse");
-        crate::sql::index_expr::bind_index_expression(&expr, &schema()).expect("bind")
+        crate::sql::index_expr::bind_index_expression(
+            &expr,
+            &schema(),
+            crate::sql::udf_call::ExprArith::Float,
+        )
+        .expect("bind")
     }
 
     fn decl(name: &str, element: usize, text: &str) -> DeclaredExpressionKey {
@@ -892,6 +908,7 @@ mod matcher_tests {
             index_name: name.to_string(),
             element,
             sql: bind(text).sql,
+            arith: crate::sql::udf_call::ExprArith::Float,
         }
     }
 

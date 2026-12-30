@@ -135,7 +135,7 @@ impl CompiledPolicyChecks {
             };
             let preds = crate::sql::allowlist::parse_index_predicate_text(text)
                 .map_err(|_| corrupt_policy())?;
-            let layer = CompiledLayer::bind(&preds, schema, LayerSource::Policy)
+            let layer = CompiledLayer::bind(&preds, schema, LayerSource::Policy(def.arith))
                 .map_err(|_| corrupt_policy())?;
             if def.permissive {
                 permissive.push(layer);

@@ -19,7 +19,7 @@
 
 use crate::catalog::{ColumnType, DeclaredExpressionKey, DeclaredPartialIndex, TableSchema};
 use crate::sql::allowlist::{SqlSurfaceError, WherePredicate};
-use crate::sql::udf_call::Expr;
+use crate::sql::udf_call::{Expr, ExprArith};
 use crate::sql::where_tree::{BoundConjunction, BoundOrGroup};
 use crate::tenant::TenantWriteError;
 use std::cell::RefCell;
@@ -48,6 +48,8 @@ pub(crate) struct BoundIndexPredicate {
     column_mask: Vec<bool>,
     /// VECTOR 列（埋め込み）を参照するか。
     references_embedding: bool,
+    /// 束縛に使った計算の版（カタログへ保存する値と、一意キー索引の署名の材料）。
+    pub(crate) arith: ExprArith,
 }
 
 impl BoundIndexPredicate {
@@ -222,9 +224,13 @@ fn check_datetime_leaf(
 ///
 /// 保存するのは 6 の正規化テキストだけ。UDF レジストリは空（構文段が組み込み以外の関数を拒否済みで、
 /// セッション外で消える関数に依存しない）。
+///
+/// `arith` は索引の計算の版（Issue #4647。新しい索引は [`ExprArith::NEW_STORED_DEFINITION`]、保存済みの
+/// 索引は記録の版）で、結果の [`BoundIndexPredicate::arith`] にそのまま載る。
 pub(crate) fn bind_index_predicate(
     preds: &[WherePredicate],
     schema: &TableSchema,
+    arith: ExprArith,
 ) -> Result<BoundIndexPredicate, SqlSurfaceError> {
     crate::sql::index_expr::check_index_predicate_determinism(preds)?;
     let names = collect_column_names(preds)?;
@@ -241,7 +247,7 @@ pub(crate) fn bind_index_predicate(
 
     let mut budget = crate::sql::udf_call::MAX_EXPR_NODES;
     let (metadata_filters, expr_filters, rls_present, or_filters) =
-        crate::sql::parser::bind_stored_predicates(&folded, schema, &mut budget)?;
+        crate::sql::parser::bind_stored_predicates(&folded, schema, &mut budget, arith)?;
     if rls_present {
         return Err(SqlSurfaceError::unsupported(
             "visible() is not allowed in an index predicate",
@@ -253,7 +259,7 @@ pub(crate) fn bind_index_predicate(
     for p in &expanded {
         visit_leaves(p, &mut |leaf| match leaf {
             WherePredicate::Expression(e) => {
-                crate::sql::index_expr::check_bound_index_expression_determinism(e, schema)
+                crate::sql::index_expr::check_bound_index_expression_determinism(e, schema, arith)
                     // 式索引の文言（`index expression`）を述語の文言へ差し替える（SQLSTATE は同じ `42P17`）。
                     .map_err(|err| match err {
                         SqlSurfaceError::InvalidObjectDefinition { .. } => not_immutable(),
@@ -318,6 +324,7 @@ pub(crate) fn bind_index_predicate(
         group,
         column_mask,
         references_embedding,
+        arith,
     })
 }
 
@@ -326,10 +333,12 @@ pub(crate) fn bind_index_predicate(
 /// されるため列名の入れ替えでも連鎖置換が起きない）と、DML ゲート・派生キー構築の再束縛
 /// （`rename` が `None`）が共有する唯一の経路。保存テキストは untrusted として再解析し、
 /// [`bind_index_predicate`] が往復一致まで確認する。
+/// `arith` は保存済みの索引の計算の版で、書き直した後も同じ版を保つ。
 pub(crate) fn rebind_stored_index_predicate(
     stored_sql: &str,
     schema: &TableSchema,
     rename: Option<(&str, &str)>,
+    arith: ExprArith,
 ) -> Result<BoundIndexPredicate, SqlSurfaceError> {
     let parsed = crate::sql::allowlist::parse_index_predicate_text(stored_sql)?;
     let preds = match rename {
@@ -354,7 +363,7 @@ pub(crate) fn rebind_stored_index_predicate(
         }
         None => parsed,
     };
-    bind_index_predicate(&preds, schema)
+    bind_index_predicate(&preds, schema, arith)
 }
 
 /// 保存済みの述語・式要素の漂流（再解析・再束縛・往復一致の失敗）を fail-closed の `XX000` へ写像する。
@@ -383,8 +392,8 @@ pub(crate) fn compile_stored_predicate(
     schema: &TableSchema,
     decl: &DeclaredPartialIndex,
 ) -> Result<BoundIndexPredicate, TenantWriteError> {
-    let predicate =
-        rebind_stored_index_predicate(&decl.predicate_sql, schema, None).map_err(|_| drifted())?;
+    let predicate = rebind_stored_index_predicate(&decl.predicate_sql, schema, None, decl.arith)
+        .map_err(|_| drifted())?;
     if predicate.sql != decl.predicate_sql {
         return Err(drifted());
     }
@@ -484,7 +493,7 @@ mod tests {
 
     fn bind(text: &str) -> Result<BoundIndexPredicate, SqlSurfaceError> {
         let preds = crate::sql::allowlist::parse_index_predicate_text(text)?;
-        bind_index_predicate(&preds, &schema())
+        bind_index_predicate(&preds, &schema(), ExprArith::Float)
     }
 
     fn code(text: &str) -> String {
@@ -541,8 +550,9 @@ mod tests {
             "100 / (n + 5) > 1",
         ] {
             let first = bind(text).unwrap_or_else(|e| panic!("{text}: {e:?}"));
-            let again = rebind_stored_index_predicate(&first.sql, &schema(), None)
-                .unwrap_or_else(|e| panic!("{text} -> {}: {e:?}", first.sql));
+            let again =
+                rebind_stored_index_predicate(&first.sql, &schema(), None, ExprArith::Float)
+                    .unwrap_or_else(|e| panic!("{text} -> {}: {e:?}", first.sql));
             assert_eq!(first.sql, again.sql, "{text}");
             assert_eq!(first.referenced_columns, again.referenced_columns, "{text}");
         }
@@ -620,6 +630,7 @@ mod tests {
             unique: false,
             predicate_sql: bind("n <> 0").expect("bind").sql,
             elements: vec![PartialElementDecl::Expr(expr_sql)],
+            arith: ExprArith::Float,
         };
         let gate = CompiledPartialIndexes::compile(&schema(), &[decl])
             .expect("compile")
@@ -643,6 +654,7 @@ mod tests {
             elements: vec![PartialElementDecl::Expr(bind_index_expression_text(
                 "100 / n",
             ))],
+            arith: ExprArith::Float,
         };
         let gate = CompiledPartialIndexes::compile(&schema(), &[decl])
             .expect("compile")
@@ -658,7 +670,7 @@ mod tests {
 
     fn bind_index_expression_text(text: &str) -> String {
         let expr = crate::sql::allowlist::parse_index_expression_text(text).expect("parse");
-        crate::sql::index_expr::bind_index_expression(&expr, &schema())
+        crate::sql::index_expr::bind_index_expression(&expr, &schema(), ExprArith::Float)
             .expect("bind")
             .sql
     }
@@ -672,6 +684,7 @@ mod tests {
                 unique: false,
                 predicate_sql: sql.to_string(),
                 elements: vec![],
+                arith: ExprArith::Float,
             };
             let err = CompiledPartialIndexes::compile(&schema(), &[decl])
                 .err()
@@ -685,8 +698,13 @@ mod tests {
 
     #[test]
     fn rename_rewrites_identifiers_only_and_handles_swaps() {
-        let p =
-            rebind_stored_index_predicate("n > 3 AND code = 'n'", &schema(), None).expect("bind");
+        let p = rebind_stored_index_predicate(
+            "n > 3 AND code = 'n'",
+            &schema(),
+            None,
+            ExprArith::Float,
+        )
+        .expect("bind");
         let renamed_schema = TableSchema::new(
             "t",
             vec![
@@ -697,8 +715,13 @@ mod tests {
                 ColumnDef::new("at_tz", ColumnType::TimestampTz, true),
             ],
         );
-        let r = rebind_stored_index_predicate(&p.sql, &renamed_schema, Some(("n", "m")))
-            .expect("rename");
+        let r = rebind_stored_index_predicate(
+            &p.sql,
+            &renamed_schema,
+            Some(("n", "m")),
+            ExprArith::Float,
+        )
+        .expect("rename");
         assert_eq!(
             r.sql, "m > 3 AND code = 'n'",
             "string literal 'n' is untouched"

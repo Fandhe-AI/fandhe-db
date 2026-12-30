@@ -27,6 +27,7 @@ use crate::sql::mode::SessionState;
 use crate::sql::policy_expr::{
     bind_policy_expr, bind_stored_policy_expr, merge_referenced_columns, BoundPolicyExpr,
 };
+use crate::sql::udf_call::ExprArith;
 use crate::storage::Storage;
 
 /// `CREATE POLICY` の成功応答（結果を持たない。wire はコマンドタグ `CREATE POLICY` を返す）。
@@ -71,12 +72,15 @@ impl From<SqlSurfaceError> for PolicyDdlError {
     }
 }
 
-/// 式を束縛する（`None` は未指定）。
+/// 式をポリシーの計算の版 `arith` で束縛する（`None` は未指定）。
 fn bind_opt(
     preds: Option<&Vec<WherePredicate>>,
     schema: &TableSchema,
+    arith: ExprArith,
 ) -> Result<Option<BoundPolicyExpr>, SqlSurfaceError> {
-    preds.map(|p| bind_policy_expr(p, schema)).transpose()
+    preds
+        .map(|p| bind_policy_expr(p, schema, arith))
+        .transpose()
 }
 
 /// `TO` の未解決の指定を、同じ write txn のロールカタログで実在するロールの ID へ解決する。
@@ -167,6 +171,7 @@ pub(crate) fn execute_create_policy_in(
         using_sql: None,
         check_sql: None,
         referenced_columns: Vec::new(),
+        arith: ExprArith::NEW_STORED_DEFINITION,
     };
     storage
         .create_policy_in(
@@ -176,8 +181,8 @@ pub(crate) fn execute_create_policy_in(
             &def,
             |w| resolve_roles(w, tenant_id, session, &stmt.roles),
             |schema| {
-                let using = bind_opt(stmt.using.as_ref(), schema)?;
-                let check = bind_opt(stmt.check.as_ref(), schema)?;
+                let using = bind_opt(stmt.using.as_ref(), schema, def.arith)?;
+                let check = bind_opt(stmt.check.as_ref(), schema, def.arith)?;
                 let referenced_columns = merge_referenced_columns(
                     schema,
                     using.as_ref().map_or(&[][..], |b| &b.referenced_columns),
@@ -260,20 +265,22 @@ pub(crate) fn execute_alter_policy_in(
                                 "WITH CHECK cannot be applied to SELECT or DELETE",
                             )));
                         }
+                        // 計算の版はポリシー 1 件で 1 つ。書き換えた後も今の版を保つ（Issue #4647）。
+                        let arith = current.arith;
                         let new_using = match using {
-                            Some(p) => Some(bind_policy_expr(p, schema)?),
+                            Some(p) => Some(bind_policy_expr(p, schema, arith)?),
                             None => current
                                 .using_sql
                                 .as_deref()
-                                .map(|s| bind_stored_policy_expr(s, schema))
+                                .map(|s| bind_stored_policy_expr(s, schema, arith))
                                 .transpose()?,
                         };
                         let new_check = match check {
-                            Some(p) => Some(bind_policy_expr(p, schema)?),
+                            Some(p) => Some(bind_policy_expr(p, schema, arith)?),
                             None => current
                                 .check_sql
                                 .as_deref()
-                                .map(|s| bind_stored_policy_expr(s, schema))
+                                .map(|s| bind_stored_policy_expr(s, schema, arith))
                                 .transpose()?,
                         };
                         let referenced_columns = merge_referenced_columns(
@@ -452,6 +459,7 @@ mod tests {
                 using_sql: None,
                 check_sql: None,
                 referenced_columns: Vec::new(),
+                arith: ExprArith::Float,
             };
             s.create_policy::<CatalogError, _>("t1", "docs", &def, |_| {
                 Ok(PolicyExprs {

@@ -291,7 +291,11 @@ pub(crate) fn build_table_schema_with(
     // `CHECK` を参照する `CHECK` は許可しない）。カタログを参照しないため、
     // テーブル名の既存衝突（`42P07`）より先に判定しても存在オラクルにならない。
     if !validated.checks.is_empty() {
-        let checks = crate::sql::check_constraint::validate_and_build(&schema, &validated.checks)?;
+        let checks = crate::sql::check_constraint::validate_and_build(
+            &schema,
+            &validated.checks,
+            crate::sql::udf_call::ExprArith::NEW_STORED_DEFINITION,
+        )?;
         schema = schema.with_checks(checks);
     }
     // `FOREIGN KEY`（TABLE-17・TASK-205、Issue #907）。参照先の名前解決・主キー／

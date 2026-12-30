@@ -170,13 +170,18 @@ pub(crate) fn reject_if_policies_apply<R: ReadSource>(
     Ok(())
 }
 
-/// 保存済みの正規化テキストを untrusted として再解析・再束縛し、連言 1 本にする。
-fn bind_conjunction(sql: &str, schema: &TableSchema) -> Result<BoundConjunction, SqlSurfaceError> {
+/// 保存済みの正規化テキストを untrusted として、そのポリシーの計算の版 `arith` で再解析・再束縛し、連言
+/// 1 本にする（版が違うポリシーが同じ表に並んでも、式ごとに別に束縛してから合成する）。
+fn bind_conjunction(
+    sql: &str,
+    schema: &TableSchema,
+    arith: crate::sql::udf_call::ExprArith,
+) -> Result<BoundConjunction, SqlSurfaceError> {
     let preds =
         crate::sql::allowlist::parse_index_predicate_text(sql).map_err(|_| unresolvable())?;
     let mut budget = crate::sql::udf_call::MAX_EXPR_NODES;
     let (metadata, exprs, rls_present, or_filters) =
-        crate::sql::parser::bind_stored_predicates(&preds, schema, &mut budget)
+        crate::sql::parser::bind_stored_predicates(&preds, schema, &mut budget, arith)
             .map_err(|_| unresolvable())?;
     // 部分クエリ・`visible()` は DDL が拒否済み。出てきたら破損として拒否する（fail-closed）。
     if rls_present {
@@ -206,7 +211,7 @@ fn compose_layer(
             }
             continue;
         };
-        let conj = bind_conjunction(sql, schema)?;
+        let conj = bind_conjunction(sql, schema, def.arith)?;
         if def.permissive {
             permissive.push(conj);
         } else {

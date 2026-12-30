@@ -335,7 +335,12 @@ fn index11_large_in_lists_are_bounded() {
 #[test]
 fn index11_bound_index_predicate_exposes_its_conjunction() {
     let preds = crate::sql::allowlist::parse_index_predicate_text("n > 3").expect("parse");
-    let bound = crate::sql::index_predicate::bind_index_predicate(&preds, &schema()).expect("bind");
+    let bound = crate::sql::index_predicate::bind_index_predicate(
+        &preds,
+        &schema(),
+        crate::sql::udf_call::ExprArith::Float,
+    )
+    .expect("bind");
     let p = bound.conjunction().expect("single branch");
     let q = bind("n = 5");
     assert!(query_implies_partial_predicate(
@@ -349,12 +354,18 @@ fn index11_bound_index_predicate_exposes_its_conjunction() {
 
 fn decl(name: &str, predicate: &str) -> crate::catalog::DeclaredPartialIndex {
     let preds = crate::sql::allowlist::parse_index_predicate_text(predicate).expect("parse");
-    let bound = crate::sql::index_predicate::bind_index_predicate(&preds, &schema()).expect("bind");
+    let bound = crate::sql::index_predicate::bind_index_predicate(
+        &preds,
+        &schema(),
+        crate::sql::udf_call::ExprArith::Float,
+    )
+    .expect("bind");
     crate::catalog::DeclaredPartialIndex {
         index_name: name.to_string(),
         predicate_sql: bound.sql.clone(),
         elements: vec![crate::catalog::PartialElementDecl::Column("n".to_string())],
         unique: false,
+        arith: crate::sql::udf_call::ExprArith::Float,
     }
 }
 
@@ -395,6 +406,7 @@ fn index11_selection_skips_unbindable_or_drifted_declarations() {
         predicate_sql: "nope = 1".to_string(),
         elements: Vec::new(),
         unique: false,
+        arith: crate::sql::udf_call::ExprArith::Float,
     };
     let ok = decl("p_ok", "n > 3");
     assert_eq!(

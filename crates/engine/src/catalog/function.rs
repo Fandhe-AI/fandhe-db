@@ -22,6 +22,7 @@
 use crate::storage::change_log::CaptureWriteTxn as _;
 use redb::{ReadableDatabase, ReadableTable, TableDefinition};
 
+use crate::sql::udf_call::ExprArith;
 use crate::storage::read_source::ReadSource;
 
 use super::privilege::owner::OwnerGate;
@@ -362,6 +363,8 @@ pub(crate) struct FunctionDef {
     /// SQL 標準形の本体で定義された関数か（Issue #2219）。`body_source` は `LANGUAGE sql` の文字列本体と
     /// 同じ形で、呼び出し時の経路も同じ。目印は「定義時に名前を解決し、依存辺を持つ」ことを表す。
     pub(crate) standard_body: bool,
+    /// 本体の計算の版（Issue #4647）。宣言的な関数の本体の束縛が使う。記録が無い関数は [`ExprArith::Float`]。
+    pub(crate) arith: ExprArith,
 }
 
 fn corrupt() -> CatalogError {
@@ -513,12 +516,14 @@ fn push_opt_f64(out: &mut Vec<u8>, v: Option<f64>) {
 /// 定義 blob（v1）を符号化する。形状・上限を検証し、違反は `Invalid`。
 /// 配置: 版 / id(u64) / owner(予約) / language / volatility / flags / parallel / cost / rows /
 /// 引数 / 戻り型 / 本体。文字列は u32 長 + UTF-8、数値はリトルエンディアン。
+/// 計算の版が [`ExprArith::Typed`] の関数は書かずに拒否する（この形式に計算の版の記録は無い。Issue #4647）。
 pub(crate) fn encode_function_def(def: &FunctionDef) -> Result<Vec<u8>> {
     if def.id == 0 {
         return Err(CatalogError::Invalid(
             "function id must be >= 1".to_string(),
         ));
     }
+    super::require_float_arith(def.arith)?;
     validate_shape(def)?;
     let mut out = Vec::new();
     out.try_reserve_exact(64 + def.body_source.len())
@@ -746,6 +751,8 @@ fn decode_inner(function_key: &str, arg_signature_key: &str, bytes: &[u8]) -> Re
             rows,
         },
         standard_body: flags & FLAG_SQL_STANDARD_BODY != 0,
+        // 計算の版の記録が無い形式（未知のフラグは上で拒否済み）。
+        arith: ExprArith::Float,
     };
     validate_shape(&def)?;
     if arg_signature(&def.params)? != arg_signature_key {
@@ -1653,6 +1660,7 @@ mod tests {
             body_source: "SELECT 1".to_string(),
             attrs: FunctionAttributes::default(),
             standard_body: false,
+            arith: ExprArith::Float,
         }
     }
 
