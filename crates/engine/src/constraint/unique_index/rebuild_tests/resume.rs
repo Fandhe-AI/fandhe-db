@@ -568,6 +568,7 @@ fn privileges_and_policies_changed_during_the_rebuild_reject_the_statement() {
 }
 
 /// 準備済み文の対象が作り直しの間に消えたら、初回の Execute と同じ `0A000` で拒否する。
+// intentional: docs/design/unique-index-split-rebuild.md
 #[test]
 fn a_prepared_statement_is_not_retried_against_a_different_relation() {
     let (_g, path) = stuck("uniq-resume-prepared");
