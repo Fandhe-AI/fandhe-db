@@ -792,6 +792,7 @@ mod tests {
         let (ids, _, vectors) = fault_corpus();
         let query = [1.0f32, 0.5];
         // 漏れれば枠の総数（64）を超える回数だけ失敗させる。
+        let mut total_injected = 0;
         for _ in 0..100 {
             let input = SearchInput {
                 ids: &ids,
@@ -800,9 +801,15 @@ mod tests {
                 query: &query,
                 k: 3,
             };
-            let (hits, _) = spawn_fault::with_successes(0, || ParallelSearchProvider.search(input));
+            let (hits, injected) =
+                spawn_fault::with_successes(0, || ParallelSearchProvider.search(input));
             assert_eq!(hits.expect("search").len(), 3);
             assert_eq!(spawn_fault::budget_held(), 0);
+            total_injected += injected;
+        }
+        // 1 コアでは生成に進まない。それ以外では失敗の経路を通ったことを確かめる。
+        if std::thread::available_parallelism().is_ok_and(|n| n.get() >= 2) {
+            assert!(total_injected > 0, "the spawn failure path was never taken");
         }
     }
 

@@ -104,9 +104,9 @@ fn record_entry_promotion() {
 }
 
 /// 現在のスレッドの累積ロック統計・昇格回数を読む（リセットしない）。
-/// [`build_parallel_graph_observed`] のワーカーは `thread::scope` が起動する
-/// 新規 OS スレッドであり、呼び出し前の値は常にゼロ（本関数はワーカー終了
-/// 直前に一度だけ読む前提。他スレッドの値と混ざらない）。
+/// [`build_parallel_graph_observed`] のワーカー本体は先頭で
+/// [`reset_observation_tls`] を呼び、終了直前に本関数を一度だけ読むため、
+/// 呼び出し元のスレッドで実行した場合も他の区間の値と混ざらない。
 fn read_worker_lock_stats() -> (u64, u64) {
     LINK_LOCK_STATS.with(|cell| cell.get())
 }
@@ -144,16 +144,11 @@ fn read_worker_reverse_link_reconnects() -> u64 {
 /// [`LINK_LOCK_STATS`]／[`ENTRY_PROMOTION_COUNT`] を「現在この関数を呼んで
 /// いるスレッド」についてゼロへ戻す。[`build_parallel_graph_observed`] が
 /// 逐次プレフィックス挿入（呼び出し元スレッドで実行される。`observe=true`
-/// のため `insert_node_locked` 経由でこの TLS へ書き込む）を始める直前に
-/// 一度だけ呼ぶ。
+/// のため `insert_node_locked` 経由でこの TLS へ書き込む）を始める直前と、
+/// 各ワーカー本体の先頭で呼ぶ。
 ///
-/// ワーカースレッドは `thread::scope` が呼び出しのたびに新規生成する OS
-/// スレッドであり TLS は常に初期値ゼロから始まるため（[`read_worker_lock_stats`]
-/// のドキュメンテーションコメント参照）、現状ワーカー統計へ他スレッド・
-/// 他呼び出しの残留値が混入する経路は無い。本関数はその不変条件を
-/// 「呼び出し元スレッドが本モジュールの計装付き経路を過去に直接叩いていた
-/// 場合でも常に成立する」形で構造的に固定する防御的な処置であり、実際に
-/// 混入するバグを修正するものではない。
+/// スレッドを作れないときはワーカー本体を呼び出し元のスレッドで実行するため、
+/// 先頭で戻さないと逐次プレフィックス分の値がワーカー統計へ混ざる。
 fn reset_observation_tls() {
     LINK_LOCK_STATS.with(|cell| cell.set((0, 0)));
     LINK_LOCK_WAIT.with(|cell| cell.set(std::time::Duration::ZERO));
