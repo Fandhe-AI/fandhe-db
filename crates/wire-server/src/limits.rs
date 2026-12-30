@@ -75,6 +75,11 @@ pub const EMERGENCY_RESPONSE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// 応答が返らない方を、資源枯渇を許す方より安全側とする）。
 pub const MAX_REJECT_WORKERS: usize = 16;
 
+/// accept のエラー・接続ごとのスレッドの生成失敗の後に、待受のループが置く待ち（Issue #4657）。
+/// 失敗が続くときに CPU を使い切らないためのもので、成功の経路では待たない。
+/// replication・backup の accept ループの再試行の間隔と同じ値。
+pub(crate) const ACCEPT_FAILURE_BACKOFF: Duration = Duration::from_millis(50);
+
 /// 「使用中カウンタが `max` 未満なら 1 加算して受理する」CAS 取得ループの
 /// 共有実装。[`ConnectionLimiter`]・[`RejectWorkerLimiter`]・[`SessionLimiter`]
 /// の 3 者が同一のループを個別に複製していたのを集約する（挙動は完全に不変

@@ -12,10 +12,11 @@
 //! `CommandComplete` + `ReadyForQuery`（2 write）は複数 `write_all` に分かれるため、delayed ACK との
 //! 相互作用による遅延を避ける。
 
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::accept_failure::FailureStreak;
 use crate::auth::UserStore;
 use crate::bind_guard::{GuardedBindAddrs, TransportSecurity};
 use crate::limits::{self, ConnectionLimiter, RejectWorkerLimiter};
@@ -73,6 +74,9 @@ pub fn bind_loopback(bind_addr: &str) -> Result<TcpListener, String> {
 ///   [`limits::RejectWorkerLimiter`]（`MAX_REJECT_WORKERS`）で別枠に有界化し、上限到達後は応答を書かずに即クローズする
 /// - 受理した接続には読み取り・書き込み双方に `read_timeout` を一度だけ設定してからハンドシェイクへ渡す（認証前後を
 ///   問わず同一値。WIRE-5）。超過時は `handle_connection_bounded` が応答を書かずに `Err` を返し、スレッド終了で枠が解放される
+///
+/// accept のエラーと接続ごとのスレッドの生成失敗では待受を止めない（Issue #4657）。生成に失敗した接続は
+/// 応答を書かずに閉じて枠を解放し、失敗の後は [`limits::ACCEPT_FAILURE_BACKOFF`] だけ待つ。
 ///
 /// 各スレッドの join ハンドルは無視するが、panic の隔離を意図したものではない。`main.rs::run_server` が導入する
 /// `engine::recovery::fail_fast::install`（RECOVER-8）により、どの接続スレッドの panic もプロセス全体を fail-fast で
@@ -216,18 +220,68 @@ fn accept_loop_inner(
     read_timeout: Duration,
     session_limits: crate::limits::SessionLimits,
 ) {
+    run_accept_loop(
+        listener.incoming(),
+        store,
+        engine,
+        tls,
+        mode,
+        limiter,
+        read_timeout,
+        session_limits,
+        spawn_worker,
+        std::thread::sleep,
+    )
+}
+
+/// 接続ごとのスレッドの本体。
+type ThreadBody = Box<dyn FnOnce() + Send + 'static>;
+
+/// 本番の生成。`std::thread::spawn` はスレッドを作れないと panic し、accept ループごと
+/// 停止させる（`fail_fast` 導入下ではプロセスごと終了する）ため使わない。失敗時は
+/// `body` を破棄して `Err` を返すので、`body` が持つソケットと枠はその場で解放される。
+fn spawn_worker(body: ThreadBody) -> std::io::Result<()> {
+    std::thread::Builder::new().spawn(body).map(|_| ())
+}
+
+/// [`accept_loop_inner`] の本体。受け付け元・スレッドの生成・待ちを引数にして、
+/// 失敗を注入する単体テストができるようにする（公開 API ではない）。
+#[allow(clippy::too_many_arguments)]
+fn run_accept_loop(
+    incoming: impl Iterator<Item = std::io::Result<TcpStream>>,
+    store: Arc<UserStore>,
+    engine: Option<Arc<EngineCore>>,
+    tls: Option<Arc<crate::tls::server_handshake::TlsServerConfig>>,
+    mode: crate::tls_opt::TlsMode,
+    limiter: ConnectionLimiter,
+    read_timeout: Duration,
+    session_limits: crate::limits::SessionLimits,
+    mut spawn: impl FnMut(ThreadBody) -> std::io::Result<()>,
+    mut wait: impl FnMut(Duration),
+) {
     // 拒否応答ワーカースレッドの有界化専用リミッター（`limiter` とは別枠。
     // review 是正: 拒否経路の無制限 `thread::spawn` による DoS 対策）。
     let reject_limiter = RejectWorkerLimiter::new(limits::MAX_REJECT_WORKERS);
+    let mut accept_failures = FailureStreak::new("accept error");
+    let mut reject_spawn_failures = FailureStreak::new("failed to spawn reject worker thread");
+    let mut handler_spawn_failures =
+        FailureStreak::new("failed to spawn connection handler thread");
 
-    for conn in listener.incoming() {
+    for conn in incoming {
         let stream = match conn {
             Ok(s) => s,
             Err(e) => {
-                engine::log_stderr!("wire-server: accept error: {e}");
+                // ファイル記述子の不足などはすぐ再発するので、待ってから次の accept へ進む。
+                if let Some(line) = accept_failures.failed(&e) {
+                    engine::log_stderr!("{line}");
+                }
+                wait(limits::ACCEPT_FAILURE_BACKOFF);
                 continue;
             }
         };
+        if let Some(line) = accept_failures.succeeded() {
+            engine::log_stderr!("{line}");
+        }
 
         let Some(permit) = limiter.try_acquire() else {
             // 上限超過: ハンドシェイクへ進ませず、スレッドを生成せずに `53300` を
@@ -254,22 +308,27 @@ fn accept_loop_inner(
             let max = limiter.max();
             match reject_limiter.try_acquire() {
                 Some(reject_permit) => {
-                    // `std::thread::spawn` はスレッド生成失敗時に panic し、
-                    // accept ループ自体を停止させうる（review 指摘）ため、
-                    // panic しない `Builder::spawn` を使い、失敗時はログのみで
-                    // 継続する。生成に失敗した場合、`stream`・`reject_permit` は
-                    // クロージャごと `Err` の一部としてこの場でドロップされ、
-                    // 接続は応答なしにクローズされる。
-                    if let Err(e) = std::thread::Builder::new().spawn(move || {
+                    // 生成に失敗した場合、`stream`・`reject_permit` はクロージャごと
+                    // この場でドロップされ、接続は応答なしにクローズされる
+                    // （[`spawn_worker`]）。
+                    match spawn(Box::new(move || {
                         // 拒否応答の書き込み中だけ `reject_permit` を保持し、
                         // スレッド終了時（正常終了・panic いずれも）に Drop で
                         // 確実に枠を解放する。
                         let _reject_permit = reject_permit;
                         limits::reject_too_many_connections(stream, max);
-                    }) {
-                        engine::log_stderr!(
-                            "wire-server: failed to spawn reject worker thread: {e}"
-                        );
+                    })) {
+                        Ok(()) => {
+                            if let Some(line) = reject_spawn_failures.succeeded() {
+                                engine::log_stderr!("{line}");
+                            }
+                        }
+                        Err(e) => {
+                            if let Some(line) = reject_spawn_failures.failed(&e) {
+                                engine::log_stderr!("{line}");
+                            }
+                            wait(limits::ACCEPT_FAILURE_BACKOFF);
+                        }
                     }
                 }
                 None => {
@@ -303,7 +362,9 @@ fn accept_loop_inner(
         let store = Arc::clone(&store);
         let engine = engine.clone();
         let tls = tls.clone();
-        std::thread::spawn(move || {
+        // 生成に失敗した場合（OS のスレッド数の上限・メモリー不足は同時接続数の
+        // 上限より先に当たりうる）は、この接続の `stream`・`permit` だけが解放される。
+        match spawn(Box::new(move || {
             // 接続処理中は `permit` を保持し続け、スレッド終了時（正常終了・panic
             // いずれも）に Drop で確実に枠を解放する。
             let _permit = permit;
@@ -333,7 +394,19 @@ fn accept_loop_inner(
             if let Err(e) = result {
                 engine::log_stderr!("wire-server: connection error: {e}");
             }
-        });
+        })) {
+            Ok(()) => {
+                if let Some(line) = handler_spawn_failures.succeeded() {
+                    engine::log_stderr!("{line}");
+                }
+            }
+            Err(e) => {
+                if let Some(line) = handler_spawn_failures.failed(&e) {
+                    engine::log_stderr!("{line}");
+                }
+                wait(limits::ACCEPT_FAILURE_BACKOFF);
+            }
+        }
     }
 }
 
@@ -412,9 +485,9 @@ mod tests {
     }
 
     use super::*;
-    use std::io::Read;
-    use std::net::TcpStream;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
+    use std::sync::Mutex;
 
     /// フィクスチャ一時ディレクトリ名の一意性を pid・時刻だけに委ねないための
     /// プロセス内単調カウンタ（`tests/wire_auth.rs` と同一クラスの競合対策。
@@ -435,6 +508,150 @@ mod tests {
             err.contains("refusing to bind non-loopback address"),
             "unexpected error message: {err}"
         );
+    }
+
+    /// 生成と待ちを差し替えた待受。`fail_spawns` が 0 でない間はスレッドの生成を失敗させ
+    /// （本番と同じく本体を破棄する）、呼ばれた待ちは `waits` に記録する（実際には待たない）。
+    struct Harness {
+        addr: std::net::SocketAddr,
+        fail_spawns: Arc<AtomicIsize>,
+        waits: Arc<Mutex<Vec<Duration>>>,
+    }
+
+    impl Harness {
+        /// 同時接続数の上限は 1。`accept_errors` 件の accept エラーを最初に返す。
+        fn start(tls: bool, accept_errors: usize) -> Self {
+            let store = Arc::new(empty_store());
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+            let addr = listener.local_addr().expect("local addr");
+            let tls = tls.then(|| {
+                Arc::new(crate::tls_opt::tests::tls_client_test_helpers::config_with_ed25519_leaf())
+            });
+            let fail_spawns = Arc::new(AtomicIsize::new(0));
+            let waits = Arc::new(Mutex::new(Vec::new()));
+            let (fail, recorded) = (Arc::clone(&fail_spawns), Arc::clone(&waits));
+            let incoming = std::iter::repeat_with(|| Err(std::io::Error::other("injected")))
+                .take(accept_errors)
+                .chain(std::iter::from_fn(move || {
+                    Some(listener.accept().map(|(stream, _)| stream))
+                }));
+            std::thread::spawn(move || {
+                run_accept_loop(
+                    incoming,
+                    store,
+                    None,
+                    tls,
+                    crate::tls_opt::TlsMode::Allow,
+                    ConnectionLimiter::new(1),
+                    Duration::from_secs(30),
+                    crate::limits::SessionLimits::default(),
+                    move |body| {
+                        if fail.fetch_sub(1, Ordering::SeqCst) > 0 {
+                            return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+                        }
+                        spawn_worker(body)
+                    },
+                    move |d| recorded.lock().expect("waits").push(d),
+                );
+            });
+            Harness {
+                addr,
+                fail_spawns,
+                waits,
+            }
+        }
+
+        fn connect(&self) -> TcpStream {
+            let stream = TcpStream::connect(self.addr).expect("accept loop must stay alive");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .expect("set client read timeout");
+            stream
+        }
+
+        /// 何も送らずに接続し、サーバーが応答なしで閉じることを確かめる。
+        fn expect_closed(&self) {
+            let mut stream = self.connect();
+            let mut buf = [0u8; 1];
+            assert_eq!(stream.read(&mut buf).expect("read EOF"), 0);
+        }
+
+        /// 接続処理スレッドが動いている接続を返す（SSLRequest の応答で確かめる）。
+        fn served(&self, tls: bool) -> TcpStream {
+            let mut stream = self.connect();
+            stream
+                .write_all(&[0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f])
+                .expect("send SSLRequest");
+            let mut answer = [0u8; 1];
+            stream.read_exact(&mut answer).expect("read SSL answer");
+            assert_eq!(answer[0], if tls { b'S' } else { b'N' });
+            stream
+        }
+
+        fn waits(&self) -> Vec<Duration> {
+            self.waits.lock().expect("waits").clone()
+        }
+    }
+
+    fn empty_store() -> UserStore {
+        let path = crate::test_util::unique_temp_path("server-accept", ".users");
+        std::fs::write(&path, "").expect("write empty user store");
+        let store = UserStore::load_from_file(&path).expect("valid empty store");
+        let _ = std::fs::remove_file(&path);
+        store
+    }
+
+    /// 接続処理スレッドの生成失敗を繰り返しても、待受は続き、同時接続数の枠（1）が
+    /// 減らず、失敗 1 回ごとに待ちが 1 回だけ入る（Issue #4657）。
+    #[test]
+    fn handler_spawn_failures_keep_listening_without_leaking_permits() {
+        for tls in [false, true] {
+            let server = Harness::start(tls, 0);
+            server.fail_spawns.store(3, Ordering::SeqCst);
+            for _ in 0..3 {
+                server.expect_closed();
+            }
+            let _served = server.served(tls);
+            assert_eq!(server.waits(), vec![limits::ACCEPT_FAILURE_BACKOFF; 3]);
+        }
+    }
+
+    /// 拒否ワーカーの生成失敗を拒否用の枠の数より多く繰り返しても、枠は減らず、
+    /// その後の超過接続は `53300` を受け取る（Issue #4657）。
+    #[test]
+    fn reject_spawn_failures_do_not_leak_reject_permits() {
+        let failures = limits::MAX_REJECT_WORKERS + 2;
+        for tls in [false, true] {
+            let server = Harness::start(tls, 0);
+            let _held = server.served(tls);
+            server
+                .fail_spawns
+                .store(failures as isize, Ordering::SeqCst);
+            for _ in 0..failures {
+                server.expect_closed();
+            }
+            let mut rejected = server.connect();
+            let mut response = Vec::new();
+            rejected
+                .read_to_end(&mut response)
+                .expect("read rejection response");
+            assert_eq!(response.first(), Some(&b'E'));
+            let needle = limits::SQLSTATE_TOO_MANY_CONNECTIONS.as_bytes();
+            assert!(response.windows(needle.len()).any(|w| w == needle));
+            assert_eq!(
+                server.waits(),
+                vec![limits::ACCEPT_FAILURE_BACKOFF; failures]
+            );
+        }
+    }
+
+    /// accept 自体のエラー（ファイル記述子の不足など）が続く間も、待ちを挟んで再試行し、
+    /// 回復後の接続を受け付ける（Issue #4657）。
+    #[test]
+    fn accept_errors_back_off_and_recover() {
+        let server = Harness::start(false, 3);
+        let _served = server.served(false);
+        assert_eq!(server.waits(), vec![limits::ACCEPT_FAILURE_BACKOFF; 3]);
     }
 
     /// 同時接続数の上限を超える接続は、ハンドシェイクへ
