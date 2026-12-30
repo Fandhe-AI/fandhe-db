@@ -2903,22 +2903,22 @@ fn declarative_leaf_to_filter(
 enum PredicateContext {
     /// 文の条件（`WHERE`・`FILTER`・`ON CONFLICT DO UPDATE ... WHERE` など）。
     Statement,
-    /// 保存される定義の述語（索引・ポリシー）。
-    Stored,
-    /// `CHECK` 制約。列とリテラルの比較の書き換えも行わない。
-    Check,
+    /// 保存される定義の述語（索引・ポリシー）。値はその定義の計算の版。
+    Stored(crate::sql::udf_call::ExprArith),
+    /// `CHECK` 制約（値はその制約の計算の版）。列とリテラルの比較の書き換えも行わない。
+    Check(crate::sql::udf_call::ExprArith),
 }
 
 impl PredicateContext {
     fn rewrites_literal_compares(self) -> bool {
-        self != PredicateContext::Check
+        !matches!(self, PredicateContext::Check(_))
     }
 
     fn arith(self) -> crate::sql::udf_call::ExprArith {
         use crate::sql::udf_call::ExprArith;
         match self {
             PredicateContext::Statement => ExprArith::Typed,
-            PredicateContext::Stored | PredicateContext::Check => ExprArith::Float,
+            PredicateContext::Stored(arith) | PredicateContext::Check(arith) => arith,
         }
     }
 }
@@ -2957,15 +2957,16 @@ pub(crate) fn bind_where_predicates(
 }
 
 /// 保存される定義の述語（部分索引の述語・行セキュリティのポリシー）を束縛する。
-/// [`bind_where_predicates`] との違いは整数の除算も f64 で計算する点だけ
-/// （[`crate::sql::udf_call::ExprArith::Float`]。#4647）。UDF は受け付けない。
+/// [`bind_where_predicates`] との違いは、算術を定義の計算の版 `arith` で計算する点（Issue #4647）と、
+/// UDF を受け付けない点だけ。
 pub(crate) fn bind_stored_predicates(
     predicates: &[WherePredicate],
     schema: &TableSchema,
     node_budget: &mut usize,
+    arith: crate::sql::udf_call::ExprArith,
 ) -> Result<BoundWherePredicates, SqlSurfaceError> {
     bind_predicates_in(
-        PredicateContext::Stored,
+        PredicateContext::Stored(arith),
         predicates,
         schema,
         &crate::sql::udf_call::UdfRegistry::default(),
@@ -3011,11 +3012,12 @@ fn bind_predicates_in(
 /// を共有し、空の `UdfRegistry`（CHECK は UDF 呼び出しを持たない）で束縛する
 /// ラッパー（Issue #1183 で数値列の式参照は `WHERE` と共通化された）。
 /// `sql::check_constraint::CompiledChecks::compile`・`validate_and_build`・
-/// `recompute_referenced_columns` の 3 箇所から呼ばれる。
+/// `recompute_referenced_columns` の 3 箇所から呼ばれる。`arith` はその制約の計算の版（Issue #4647）。
 pub(crate) fn bind_check_predicates(
     where_predicates: &[WherePredicate],
     schema: &TableSchema,
     node_budget: &mut usize,
+    arith: crate::sql::udf_call::ExprArith,
 ) -> Result<BoundWherePredicates, SqlSurfaceError> {
     let _check_guard = crate::sql::udf_call::CheckBindingGuard::enter();
     let empty_udfs = crate::sql::udf_call::UdfRegistry::default();
@@ -3030,7 +3032,7 @@ pub(crate) fn bind_check_predicates(
         &[],
         &mut equality_ordinal,
         &mut rewrite_total,
-        PredicateContext::Check,
+        PredicateContext::Check(arith),
     )
 }
 
@@ -9851,7 +9853,7 @@ fn bind_aggregate_free_order_key(
             crate::sql::udf_call::ExprType::Scalar,
         )
     } else if arith == crate::sql::udf_call::ExprArith::Float {
-        crate::sql::udf_call::bind_order_expr(&k.expr, schema, udfs, node_budget)?
+        crate::sql::udf_call::bind_order_expr(&k.expr, schema, udfs, node_budget, arith)?
     } else {
         let (bound, ty, _) =
             crate::sql::udf_call::bind_aggregate_input_expr(&k.expr, schema, udfs, node_budget)?;

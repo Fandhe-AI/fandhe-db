@@ -2217,15 +2217,25 @@ impl NumericKind {
 
 /// 式の中の整数どうし・単精度どうしの算術の計算の仕方（Issue #4647・SQL-42 ポインタ）。
 /// [`bind_expr_with_arith`] と `sql::parser` の述語の束縛が受け取る。
+///
+/// 保存される定義（`CHECK`・索引・ポリシー・関数）では、定義 1 件ごとの「計算の版」でもある。カタログの
+/// 復号が定義と一緒に運び、束縛のたびに渡す。定義の版を [`Self::Typed`] にすると保存済みのキー・検査済みの
+/// 行・見える行の範囲と食い違いうるため、版は定義を作った時のものを使い続ける（設計記録:
+/// `docs/design/stored-definition-arithmetic.md`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ExprArith {
+pub enum ExprArith {
     /// PostgreSQL と同じ型付きの算術（整数の除算は整数。投影と同じ計算）。文の条件・集計の引数が使う。
     /// 投影との違いは [`ExprPlace`]。
     Typed,
-    /// 倍精度のまま。保存される定義（`CHECK`・索引・ポリシー）と、疑似列 `id` の集計を読む式が使う。
-    /// 保存される定義の計算を変えると、保存済みの
-    /// キー・検査済みの行・見える行の範囲と食い違うため、切り替え方を決めるまで変えない（#4647）。
+    /// 倍精度のまま。版の記録が無い保存される定義と、疑似列 `id` の集計を読む式が使う。
     Float,
+}
+
+impl ExprArith {
+    /// 新しく作る保存される定義に付ける計算の版。作成の入口（`CREATE TABLE`・`ADD CHECK`・`CREATE INDEX`・
+    /// `CREATE POLICY`・`CREATE FUNCTION`）だけが使い、保存済みの定義の再束縛・書き直しは定義の版を使う。
+    /// `Typed` の記録を読む側（各カタログの復号）が拒否する間は `Float` から変えない。
+    pub(crate) const NEW_STORED_DEFINITION: Self = Self::Float;
 }
 
 /// 束縛している式の位置（[`BindEnv::place`]。Issue #4647）。条件・集計の引数はこれまで倍精度で計算して
@@ -3188,6 +3198,10 @@ pub struct UdfDefinition {
     /// **Issue #1916 で追加した破壊的変更（BREAKING CHANGE）**: pub フィールド追加。
     pub return_type: Option<crate::sql::cast::CastType>,
     pub body: Expr,
+    /// 本体の算術の計算の版（Issue #4647）。呼び出しの展開（[`bind_call`]）が本体の束縛に使う。
+    ///
+    /// **Issue #4647 で追加した破壊的変更（BREAKING CHANGE）**: pub フィールド追加。
+    pub arith: ExprArith,
 }
 
 /// セッション単位の UDF レジストリ（`sql::mode::SessionState` が保持する）。
@@ -3469,14 +3483,22 @@ pub fn define_function_with_signature(
     return_type: Option<&crate::sql::cast::CastType>,
     body: &Expr,
 ) -> Result<(), SqlSurfaceError> {
-    let prepared =
-        prepare_function_with_signature(registry, name, params, param_types, return_type, body)?;
+    let prepared = prepare_function_with_signature(
+        registry,
+        name,
+        params,
+        param_types,
+        return_type,
+        body,
+        ExprArith::NEW_STORED_DEFINITION,
+    )?;
     commit_function_definition(registry, prepared);
     Ok(())
 }
 
 /// [`define_function_with_signature`] の検証部（レジストリは変更しない）。`CREATE FUNCTION` と
-/// `CREATE OR REPLACE FUNCTION`（[`prepare_function_replacement`]）が共有する。
+/// `CREATE OR REPLACE FUNCTION`（[`prepare_function_replacement`]）が共有する。`arith` は本体の計算の版
+/// （新しい定義は [`ExprArith::NEW_STORED_DEFINITION`]、保存済みの定義は記録の版）。
 pub(crate) fn prepare_function_with_signature(
     registry: &UdfRegistry,
     name: &str,
@@ -3484,6 +3506,7 @@ pub(crate) fn prepare_function_with_signature(
     param_types: &[Option<crate::sql::cast::CastType>],
     return_type: Option<&crate::sql::cast::CastType>,
     body: &Expr,
+    arith: ExprArith,
 ) -> Result<PreparedUdf, SqlSurfaceError> {
     prepare_function_with_signature_inner(
         registry,
@@ -3492,6 +3515,7 @@ pub(crate) fn prepare_function_with_signature(
         param_types,
         return_type,
         body,
+        arith,
         UdfCapacity::SessionLocal,
         None,
     )
@@ -3506,6 +3530,7 @@ pub(crate) fn prepare_function_for_catalog_load(
     param_types: &[Option<crate::sql::cast::CastType>],
     return_type: Option<&crate::sql::cast::CastType>,
     body: &Expr,
+    arith: ExprArith,
 ) -> Result<PreparedUdf, SqlSurfaceError> {
     prepare_function_with_signature_inner(
         registry,
@@ -3514,6 +3539,7 @@ pub(crate) fn prepare_function_for_catalog_load(
         param_types,
         return_type,
         body,
+        arith,
         UdfCapacity::Catalog,
         None,
     )
@@ -3522,6 +3548,7 @@ pub(crate) fn prepare_function_for_catalog_load(
 /// [`prepare_function_with_signature`] に、セッション内の重複判定の直後（容量・引数数・本体の検証より
 /// 前）で走る先行検査 `precheck` を足した版。永続 DDL（`sql::udf_ddl`）がカタログ側の重複・件数上限を
 /// 判定順どおりに差し込むために使う。`precheck` の失敗はそのまま返り、レジストリは変更しない。
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_function_with_signature_prechecked(
     registry: &UdfRegistry,
     name: &str,
@@ -3529,6 +3556,7 @@ pub(crate) fn prepare_function_with_signature_prechecked(
     param_types: &[Option<crate::sql::cast::CastType>],
     return_type: Option<&crate::sql::cast::CastType>,
     body: &Expr,
+    arith: ExprArith,
     precheck: &dyn Fn() -> Result<(), SqlSurfaceError>,
 ) -> Result<PreparedUdf, SqlSurfaceError> {
     prepare_function_with_signature_inner(
@@ -3538,6 +3566,7 @@ pub(crate) fn prepare_function_with_signature_prechecked(
         param_types,
         return_type,
         body,
+        arith,
         UdfCapacity::Catalog,
         Some(precheck),
     )
@@ -3552,6 +3581,7 @@ pub(crate) fn prepare_function_with_signature_ignoring_capacity(
     param_types: &[Option<crate::sql::cast::CastType>],
     return_type: Option<&crate::sql::cast::CastType>,
     body: &Expr,
+    arith: ExprArith,
 ) -> Result<PreparedUdf, SqlSurfaceError> {
     prepare_function_with_signature_inner(
         registry,
@@ -3560,6 +3590,7 @@ pub(crate) fn prepare_function_with_signature_ignoring_capacity(
         param_types,
         return_type,
         body,
+        arith,
         UdfCapacity::Unchecked,
         None,
     )
@@ -3573,6 +3604,7 @@ fn prepare_function_with_signature_inner(
     param_types: &[Option<crate::sql::cast::CastType>],
     return_type: Option<&crate::sql::cast::CastType>,
     body: &Expr,
+    arith: ExprArith,
     capacity: UdfCapacity,
     precheck: Option<&dyn Fn() -> Result<(), SqlSurfaceError>>,
 ) -> Result<PreparedUdf, SqlSurfaceError> {
@@ -3590,7 +3622,7 @@ fn prepare_function_with_signature_inner(
         }
     }
     let mut prepared =
-        prepare_function_definition_inner(registry, name, params, body, capacity, precheck)?;
+        prepare_function_definition_inner(registry, name, params, body, arith, capacity, precheck)?;
     prepared.param_types = param_types.to_vec();
     if let Some(ret) = return_type {
         if ret.expr_type().is_none() {
@@ -3621,6 +3653,7 @@ fn prepare_function_with_signature_inner(
 /// [`bind_call`] のインライン展開と `recovery::content_hash::collect_referenced_udfs` は非巡回を
 /// 前提にする。既存定義の置換は件数を増やさないため、容量の検査は新規作成のときだけ行う（設定上限を
 /// 下げて再起動した DB でも既存関数の置換は通る）。戻り値は検証済みの定義（[`commit_function_definition`] が同名を上書きする）。
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_function_replacement(
     registry: &UdfRegistry,
     name: &str,
@@ -3628,6 +3661,7 @@ pub(crate) fn prepare_function_replacement(
     param_types: &[Option<crate::sql::cast::CastType>],
     return_type: Option<&crate::sql::cast::CastType>,
     body: &Expr,
+    arith: ExprArith,
     precheck: &dyn Fn() -> Result<(), SqlSurfaceError>,
 ) -> Result<PreparedUdf, SqlSurfaceError> {
     catalog::validate_relation_key(name)
@@ -3651,6 +3685,7 @@ pub(crate) fn prepare_function_replacement(
             param_types,
             return_type,
             body,
+            arith,
             precheck,
         );
     };
@@ -3692,6 +3727,7 @@ pub(crate) fn prepare_function_replacement(
         param_types,
         return_type,
         body,
+        arith,
     )
 }
 
@@ -3923,8 +3959,8 @@ fn check_function_return_type(
         param_decl,
         registry,
         case_nesting: 0,
-        typed_arith: false,
-        place: ExprPlace::PROJECTION,
+        typed_arith: prepared.arith == ExprArith::Typed,
+        place: ExprPlace::condition(prepared.arith),
         clock: time_fn::current_clock(),
         collation_leaf: false,
         numeric_arith: false,
@@ -4066,6 +4102,8 @@ pub(crate) struct PreparedUdf {
     /// `RETURNS` の型（`prepare_*` は `None` で返し、[`define_function_with_signature`] だけが設定する）。
     pub(crate) return_type: Option<crate::sql::cast::CastType>,
     pub(crate) body: Expr,
+    /// 本体の算術の計算の版。
+    pub(crate) arith: ExprArith,
 }
 
 /// [`define_function`] の検証部（レジストリは変更しない。型なし専用。本番経路は
@@ -4077,12 +4115,14 @@ pub(crate) fn prepare_function_definition(
     name: &str,
     params: &[String],
     body: &Expr,
+    arith: ExprArith,
 ) -> Result<PreparedUdf, SqlSurfaceError> {
     prepare_function_definition_inner(
         registry,
         name,
         params,
         body,
+        arith,
         UdfCapacity::SessionLocal,
         None,
     )
@@ -4093,6 +4133,7 @@ fn prepare_function_definition_inner(
     name: &str,
     params: &[String],
     body: &Expr,
+    arith: ExprArith,
     capacity: UdfCapacity,
     precheck: Option<&dyn Fn() -> Result<(), SqlSurfaceError>>,
 ) -> Result<PreparedUdf, SqlSurfaceError> {
@@ -4169,6 +4210,7 @@ fn prepare_function_definition_inner(
         return_type: None,
         params: normalized_params,
         body: body.clone(),
+        arith,
     })
 }
 
@@ -4182,6 +4224,7 @@ pub(crate) fn commit_function_definition(registry: &mut UdfRegistry, prepared: P
             param_types: prepared.param_types,
             return_type: prepared.return_type,
             body: prepared.body,
+            arith: prepared.arith,
         },
     );
 }
@@ -5143,9 +5186,10 @@ pub(super) struct BindEnv<'a> {
     /// 型付きの算術（Issue #1539・SQL-42）。`true` のとき、`+ - * / %` の両オペランドが
     /// 整数／単精度と判定できれば [`BuiltinFn::TypedArith`] で束縛し、結果型を
     /// PostgreSQL に揃える。投影・`FROM` なし SELECT・式キー（[`bind_projection_expr`]・
-    /// [`bind_const_expr`]）と、文の条件・集計の引数（[`ExprArith::Typed`]。Issue #4647）が立てる。
-    /// 保存される定義（`CHECK`・索引・ポリシー。[`ExprArith::Float`]）と UDF 本体は
-    /// f64 意味論のまま（`false`）。
+    /// [`bind_const_expr`]）と、[`ExprArith::Typed`] で束縛する式（文の条件・集計の引数など。Issue #4647）が
+    /// 立てる。[`ExprArith::Float`] の式は f64 意味論のまま（`false`）: 保存される定義（`CHECK`・索引・
+    /// ポリシー・UDF 本体）は定義の版で決まり、文の中では、整数の算術を有効にしない形の集計
+    /// （`sql::allowlist` の `aggregate_arith` が `Float` の文）と、疑似列 `id` の集計を読む `HAVING` の式が使う。
     typed_arith: bool,
     /// 束縛している式の位置（Issue #4647）。[`bind_expr_any`] が部分式ごとに更新する。
     place: ExprPlace,
@@ -6324,14 +6368,16 @@ pub(crate) fn require_wired_collation(
     }
 }
 
-/// f64 意味論の式キーを束縛する（式索引と、倍精度で計算する集計の内側の `ORDER BY` が使う。TABLE-25）。
-/// [`bind_expr_with_arith`] の [`ExprArith::Float`] との違いは jsonb 結果（パス演算子・jsonb 列）を許す点だけ。
+/// 式キーを束縛する（式索引と、倍精度で計算する集計の内側の `ORDER BY` が使う。TABLE-25）。
+/// [`bind_expr_with_arith`] との違いは jsonb 結果（パス演算子・jsonb 列）を許す点だけ。式索引は定義の版を
+/// `arith` に渡し、文の条件に書いた同じ式と同じ木になるようにする（索引を使う判定が木の一致で決まるため）。
 /// 文の式キー（`ORDER BY` など）は投影と同じ [`bind_projection_expr_json_ok`] を使う。
 pub(crate) fn bind_order_expr(
     expr: &Expr,
     schema: &TableSchema,
     registry: &UdfRegistry,
     node_budget: &mut usize,
+    arith: ExprArith,
 ) -> Result<(BoundExpr, ExprType), SqlSurfaceError> {
     let mut env = BindEnv {
         schema: Some(schema),
@@ -6339,8 +6385,8 @@ pub(crate) fn bind_order_expr(
         param_decl: std::collections::HashMap::new(),
         registry,
         case_nesting: 0,
-        typed_arith: false,
-        place: ExprPlace::PROJECTION,
+        typed_arith: arith == ExprArith::Typed,
+        place: ExprPlace::condition(arith),
         clock: time_fn::current_clock(),
         collation_leaf: false,
         numeric_arith: false,
@@ -11890,9 +11936,9 @@ fn bind_call(
             // 後、呼び出し元の CASE/COALESCE/NULLIF と本体側のそれが合算される
             // ことを構造的に保証する。`enter_case_nesting` docs 参照）。
             case_nesting: env.case_nesting,
-            // UDF 本体は従来の f64 意味論のまま（Issue #1539。投影モードは本体へ伝播しない）。
-            typed_arith: false,
-            place: ExprPlace::PROJECTION,
+            // 呼び出し側の計算の仕方は本体へ伝播しない。本体は定義の版で計算する（Issue #1539・#4647）。
+            typed_arith: def.arith == ExprArith::Typed,
+            place: ExprPlace::condition(def.arith),
             // 呼び出し側の確定時刻を継承する（本体中の時刻関数は呼び出し文の時刻で束縛される）。
             clock: env.clock,
             collation_leaf: false,

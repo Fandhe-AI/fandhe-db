@@ -43,6 +43,7 @@ fn add_policy(storage: &Storage, tenant: &str, name: &str, permissive: bool, usi
         using_sql: None,
         check_sql: None,
         referenced_columns: Vec::new(),
+        arith: crate::sql::udf_call::ExprArith::Float,
     };
     storage
         .create_policy::<crate::catalog::CatalogError, _>(tenant, "t", &def, |_| {

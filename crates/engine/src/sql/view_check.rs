@@ -42,8 +42,8 @@ pub(crate) struct CompiledLayer {
 pub(crate) enum LayerSource {
     /// ビューの `WHERE`。ビュー越しの読み取りと同じ計算にし、読める行だけを書けるようにする。
     View,
-    /// 行セキュリティのポリシー。
-    Policy,
+    /// 行セキュリティのポリシー。値はそのポリシーの計算の版。
+    Policy(crate::sql::udf_call::ExprArith),
 }
 
 impl CompiledLayer {
@@ -68,8 +68,8 @@ impl CompiledLayer {
                 let udfs = crate::sql::udf_call::UdfRegistry::default();
                 crate::sql::parser::bind_where_predicates(preds, schema, &udfs, &mut budget, &[])?
             }
-            LayerSource::Policy => {
-                crate::sql::parser::bind_stored_predicates(preds, schema, &mut budget)?
+            LayerSource::Policy(arith) => {
+                crate::sql::parser::bind_stored_predicates(preds, schema, &mut budget, arith)?
             }
         };
         if rls_present {

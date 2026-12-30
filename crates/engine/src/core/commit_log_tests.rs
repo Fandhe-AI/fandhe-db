@@ -511,6 +511,7 @@ fn policy_ddl_is_recorded_as_ddl_and_never_unrecordable() {
         using_sql: None,
         check_sql: None,
         referenced_columns: Vec::new(),
+        arith: crate::sql::udf_call::ExprArith::Float,
     };
     let exprs = || PolicyExprs {
         using_sql: None,
