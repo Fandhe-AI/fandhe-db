@@ -3051,6 +3051,8 @@ SCHEMA 配下に作れない引用符つきの予約語の表名（`tracked: #35
 
 `quoted_reserved_word_table_names_resolve_to_the_earlier_path_table_after_ddl`（`sql80_txn_table_ddl.rs`）の注記は、この決定に合わせて `intentional: docs/design/explicit-transaction.md` へ付け替えた。
 
+追記（#4636）: 引用付きの日時の 5 語は `QuotedNull` でなく `Ident` になり、SCHEMA 配下に作れる。上の拒否の対象は `"null"` など `QuotedNull` のままの名前に限る。
+
 実測にない記述は書いていない。docker を使えなかった項目は無い。
 
 ### 新しく起票した受け皿

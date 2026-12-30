@@ -255,7 +255,7 @@ fn parse_grantees(p: &mut Parser<'_>) -> Result<Vec<Grantee>, SqlSurfaceError> {
     loop {
         // 旧来の `GROUP <名前>` は PostgreSQL と同じく読み飛ばす（次が名前のときだけ。名前 `group` と区別）。
         if p.peek_ident_matches("GROUP")
-            && matches!(p.tokens.get(p.pos.saturating_add(1)), Some(Token::Ident(_)))
+            && matches!(p.tok(p.pos.saturating_add(1)), Some(Token::Ident(_)))
         {
             p.advance();
         }
@@ -402,7 +402,7 @@ fn is_unsupported_object_kind(word: &str) -> bool {
 
 /// `TO`／`FROM`／`,` の手前に名前が続く位置か（種別語と同名の表の区別に使う）。
 fn name_follows(p: &Parser<'_>, offset: usize) -> bool {
-    match p.tokens.get(p.pos.saturating_add(offset)) {
+    match p.tok(p.pos.saturating_add(offset)) {
         Some(Token::Ident(w)) => !(w.eq_ignore_ascii_case("TO")),
         _ => false,
     }
@@ -412,7 +412,7 @@ fn name_follows(p: &Parser<'_>, offset: usize) -> bool {
 fn name_or_qualified_follows(p: &Parser<'_>, offset: usize) -> bool {
     name_follows(p, offset)
         || matches!(
-            p.tokens.get(p.pos.saturating_add(offset)),
+            p.tok(p.pos.saturating_add(offset)),
             Some(Token::QualifiedIdent { .. })
         )
 }
@@ -454,7 +454,7 @@ fn parse_object_form(
         let is_kind = is_unsupported_object_kind(&w)
             && (name_follows(p, 1)
                 || matches!(
-                    p.tokens.get(p.pos.saturating_add(1)),
+                    p.tok(p.pos.saturating_add(1)),
                     Some(Token::QualifiedIdent { .. })
                 ));
         if is_kind {
@@ -473,7 +473,7 @@ fn parse_object_form(
         && p.peek_ident_matches("TABLE")
         && (name_follows(p, 1)
             || matches!(
-                p.tokens.get(p.pos.saturating_add(1)),
+                p.tok(p.pos.saturating_add(1)),
                 Some(Token::QualifiedIdent { .. })
             ))
     {
@@ -701,8 +701,8 @@ pub(crate) fn validate_grant_revoke_tokens(
     let mut role_option_for: Option<RoleOption> = None;
     if !is_grant {
         let w0 = word_of(p.peek());
-        let opt_for = is_word(p.tokens.get(p.pos.saturating_add(1)), "OPTION")
-            && is_word(p.tokens.get(p.pos.saturating_add(2)), "FOR");
+        let opt_for = is_word(p.tok(p.pos.saturating_add(1)), "OPTION")
+            && is_word(p.tok(p.pos.saturating_add(2)), "FOR");
         if opt_for {
             if object_form && w0.as_deref() == Some("GRANT") {
                 grant_option_for = true;
