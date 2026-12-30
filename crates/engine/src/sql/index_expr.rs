@@ -1296,6 +1296,68 @@ pub(crate) fn bind_index_expression(
     })
 }
 
+/// 保存した式索引の要素を、いまの描画の綴りにして返す。以前の版は列 `"true"`・`"false"`・`"null"` を引用なしで
+/// 保存することがあり、そのままでは下流の往復一致の検査（保存テキストと描き直しの比較）が破損とみなして、
+/// 表への書き込みを拒否する。呼び出し元はカタログの索引定義の復号だけ。
+///
+/// 直すのは、差がこの 3 語の引用だけのとき。ほかの差は元のテキストのまま返し、下流の検査が破損として拒否する。
+pub(crate) fn current_expression_text(stored: String) -> String {
+    current_text(stored, |s| {
+        let expr = crate::sql::allowlist::parse_index_expression_text(s).ok()?;
+        Some(crate::sql::check_constraint::render_expr(&expr))
+    })
+}
+
+/// [`current_expression_text`] の、部分索引の述語用の版。
+pub(crate) fn current_predicate_text(stored: String) -> String {
+    current_text(stored, |s| {
+        let preds = crate::sql::allowlist::parse_index_predicate_text(s).ok()?;
+        Some(crate::sql::check_constraint::render_predicates(&preds))
+    })
+}
+
+/// 引用の有無で意味が変わる語（[`current_text`] の対象）。
+const LITERAL_WORDS: [&str; 3] = ["true", "false", "null"];
+
+fn current_text(stored: String, render: impl Fn(&str) -> Option<String>) -> String {
+    let lower = stored.to_ascii_lowercase();
+    if !LITERAL_WORDS.iter().any(|w| lower.contains(w)) {
+        return stored;
+    }
+    match render(&stored) {
+        Some(now) if now != stored && without_word_quotes(&now) == without_word_quotes(&stored) => {
+            now
+        }
+        _ => stored,
+    }
+}
+
+/// 文字列リテラルの外にある [`LITERAL_WORDS`] の二重引用符を外した写し（比較専用）。
+fn without_word_quotes(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len());
+    // `'` で区切ると、奇数番目がリテラルの中身になる（`''` は空の区間を挟んで元の側へ戻る）。
+    for (i, part) in sql.split('\'').enumerate() {
+        if i > 0 {
+            out.push('\'');
+        }
+        if i % 2 == 1 {
+            out.push_str(part);
+            continue;
+        }
+        // 同じく `"` で区切ると、奇数番目が引用付きの名前になる。
+        for (k, name) in part.split('"').enumerate() {
+            if k % 2 == 1 && !LITERAL_WORDS.iter().any(|w| name.eq_ignore_ascii_case(w)) {
+                out.push('"');
+                out.push_str(name);
+                out.push('"');
+            } else {
+                out.push_str(name);
+            }
+        }
+    }
+    out
+}
+
 /// 保存済みの式テキストを `schema` で再束縛する（INDEX-10、Issue #1651）。`RENAME COLUMN` の追随
 /// （`rename` が `Some((旧名, 新名))`。AST 上の識別子写像で、文字列置換は使わない。1 回の走査で全識別子へ
 /// 一括適用されるため列名の入れ替えでも連鎖置換が起きない）と、`ALTER COLUMN TYPE` の再束縛

@@ -1,0 +1,88 @@
+# 名前の位置の引用付き "null"・"true"・"false"（Issue #4620）。読み方が変わらないことの確認。
+# --- "null" ---
+Q CREATE TABLE "null" ("null" int PRIMARY KEY, v text)
+Q INSERT INTO "null" ("null", v) VALUES (1, 'a'), (2, 'b')
+Q SELECT "null", v FROM "null" ORDER BY "null"
+Q SELECT "null".v FROM "null" ORDER BY 1
+Q SELECT v AS "null" FROM "null" ORDER BY "null"
+Q SELECT v "null" FROM "null" ORDER BY 1
+Q SELECT "null".v FROM "null" AS "null" ORDER BY 1
+Q SELECT x.v FROM "null" x ORDER BY 1
+Q SELECT a.v FROM "null" a JOIN "null" b USING ("null") ORDER BY 1
+Q WITH "null" ("null") AS (SELECT 1) SELECT "null" FROM "null"
+Q WITH c ("null", u) AS (SELECT "null", v FROM "null") SELECT "null", u FROM c ORDER BY 1
+Q SELECT "null" FROM (SELECT v FROM "null") AS t ("null") ORDER BY 1
+Q SELECT "null" FROM (VALUES (1)) AS "null" ("null")
+Q UPDATE "null" SET v = 'c' WHERE "null" = 1
+Q CREATE INDEX null_i ON "null" ("null")
+Q CREATE TABLE null_t ("null" int REFERENCES "null" ("null"), UNIQUE ("null"))
+Q INSERT INTO null_t ("null") VALUES (1)
+Q CREATE VIEW null_v ("null", u) AS SELECT "null", v FROM "null"
+Q SELECT "null", u FROM null_v ORDER BY 1
+Q CREATE ROLE null_r
+Q GRANT SELECT ("null") ON "null" TO null_r
+Q REVOKE SELECT ("null") ON "null" FROM null_r
+Q DELETE FROM "null" WHERE "null" = 2 RETURNING "null"
+Q TRUNCATE null_t
+Q ALTER TABLE "null" ADD COLUMN extra int
+Q ALTER TABLE "null" RENAME COLUMN extra TO extra2
+Q SELECT count(*) FROM "null"
+Q CREATE TYPE null_e AS ENUM ('x')
+# --- "true" ---
+Q CREATE TABLE "true" ("true" int PRIMARY KEY, v text)
+Q INSERT INTO "true" ("true", v) VALUES (1, 'a'), (2, 'b')
+Q SELECT "true", v FROM "true" ORDER BY "true"
+Q SELECT "true".v FROM "true" ORDER BY 1
+Q SELECT v AS "true" FROM "true" ORDER BY "true"
+Q SELECT v "true" FROM "true" ORDER BY 1
+Q SELECT "true".v FROM "true" AS "true" ORDER BY 1
+Q SELECT x.v FROM "true" x ORDER BY 1
+Q SELECT a.v FROM "true" a JOIN "true" b USING ("true") ORDER BY 1
+Q WITH "true" ("true") AS (SELECT 1) SELECT "true" FROM "true"
+Q WITH c ("true", u) AS (SELECT "true", v FROM "true") SELECT "true", u FROM c ORDER BY 1
+Q SELECT "true" FROM (SELECT v FROM "true") AS t ("true") ORDER BY 1
+Q SELECT "true" FROM (VALUES (1)) AS "true" ("true")
+Q UPDATE "true" SET v = 'c' WHERE "true" = 1
+Q CREATE INDEX true_i ON "true" ("true")
+Q CREATE TABLE true_t ("true" int REFERENCES "true" ("true"), UNIQUE ("true"))
+Q INSERT INTO true_t ("true") VALUES (1)
+Q CREATE VIEW true_v ("true", u) AS SELECT "true", v FROM "true"
+Q SELECT "true", u FROM true_v ORDER BY 1
+Q CREATE ROLE true_r
+Q GRANT SELECT ("true") ON "true" TO true_r
+Q REVOKE SELECT ("true") ON "true" FROM true_r
+Q DELETE FROM "true" WHERE "true" = 2 RETURNING "true"
+Q TRUNCATE true_t
+Q ALTER TABLE "true" ADD COLUMN extra int
+Q ALTER TABLE "true" RENAME COLUMN extra TO extra2
+Q SELECT count(*) FROM "true"
+Q CREATE TYPE true_e AS ENUM ('x')
+# --- "false" ---
+Q CREATE TABLE "false" ("false" int PRIMARY KEY, v text)
+Q INSERT INTO "false" ("false", v) VALUES (1, 'a'), (2, 'b')
+Q SELECT "false", v FROM "false" ORDER BY "false"
+Q SELECT "false".v FROM "false" ORDER BY 1
+Q SELECT v AS "false" FROM "false" ORDER BY "false"
+Q SELECT v "false" FROM "false" ORDER BY 1
+Q SELECT "false".v FROM "false" AS "false" ORDER BY 1
+Q SELECT x.v FROM "false" x ORDER BY 1
+Q SELECT a.v FROM "false" a JOIN "false" b USING ("false") ORDER BY 1
+Q WITH "false" ("false") AS (SELECT 1) SELECT "false" FROM "false"
+Q WITH c ("false", u) AS (SELECT "false", v FROM "false") SELECT "false", u FROM c ORDER BY 1
+Q SELECT "false" FROM (SELECT v FROM "false") AS t ("false") ORDER BY 1
+Q SELECT "false" FROM (VALUES (1)) AS "false" ("false")
+Q UPDATE "false" SET v = 'c' WHERE "false" = 1
+Q CREATE INDEX false_i ON "false" ("false")
+Q CREATE TABLE false_t ("false" int REFERENCES "false" ("false"), UNIQUE ("false"))
+Q INSERT INTO false_t ("false") VALUES (1)
+Q CREATE VIEW false_v ("false", u) AS SELECT "false", v FROM "false"
+Q SELECT "false", u FROM false_v ORDER BY 1
+Q CREATE ROLE false_r
+Q GRANT SELECT ("false") ON "false" TO false_r
+Q REVOKE SELECT ("false") ON "false" FROM false_r
+Q DELETE FROM "false" WHERE "false" = 2 RETURNING "false"
+Q TRUNCATE false_t
+Q ALTER TABLE "false" ADD COLUMN extra int
+Q ALTER TABLE "false" RENAME COLUMN extra TO extra2
+Q SELECT count(*) FROM "false"
+Q CREATE TYPE false_e AS ENUM ('x')

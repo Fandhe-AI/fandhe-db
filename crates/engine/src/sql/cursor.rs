@@ -1543,9 +1543,7 @@ mod tests {
 
     /// 本番の入口と同じく、字句解析の直後に区切り語の省略を補ってから構文検証へ渡す。
     fn tokens_of(sql: &str) -> Vec<Token> {
-        crate::sql::lexer::demote_quoted_null(
-            tokenize_marked_motion(sql, &Default::default()).expect("tokenize"),
-        )
+        tokenize_marked_motion(sql, &Default::default()).expect("tokenize")
     }
 
     #[test]
@@ -1966,11 +1964,7 @@ mod tests {
     #[test]
     fn quoted_value_function_names_are_accepted_as_cursor_names() {
         // 引用付きの日時の語は名前で、カーソル名位置でも受理する。
-        let toks = |sql: &str| {
-            crate::sql::lexer::demote_quoted_null(
-                crate::sql::lexer::tokenize_marked(sql).expect("tokenize"),
-            )
-        };
+        let toks = |sql: &str| crate::sql::lexer::tokenize_marked(sql).expect("tokenize");
         let stmt = validate_close_tokens(&toks("CLOSE \"current_date\"")).expect("close");
         assert_eq!(
             stmt,
@@ -3753,9 +3747,12 @@ mod motion_parity {
     /// 字句解析の判定（本番と同じ副経路）。生成時のラベルとの突き合わせに使う。
     /// 引用付き識別子から作られたトークンを含むか（コメント・文字列リテラル中の `"` は含まない）。
     fn has_quoted_identifier(sql: &str) -> bool {
-        crate::sql::lexer::tokenize_with_params_quoted(sql)
-            .map(|(_, quoted)| quoted.iter().any(|q| *q))
-            .unwrap_or(false)
+        crate::sql::lexer::tokenize_with_params_quoted(
+            sql,
+            crate::sql::session_word::Input::Statement,
+        )
+        .map(|(_, quoted)| quoted.iter().any(|q| *q))
+        .unwrap_or(false)
     }
 
     fn outcome(sql: &str) -> String {
@@ -3795,7 +3792,11 @@ mod motion_parity {
         if !is_motion {
             return None;
         }
-        let (_, quoted) = crate::sql::lexer::tokenize_with_params_quoted(sql).ok()?;
+        let (_, quoted) = crate::sql::lexer::tokenize_with_params_quoted(
+            sql,
+            crate::sql::session_word::Input::Statement,
+        )
+        .ok()?;
         if quoted.len() != tokens.len() {
             return None;
         }

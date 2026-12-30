@@ -120,7 +120,11 @@ fn representable_routine(def: &FunctionDef) -> Option<RoutineDefinition> {
         ret,
         language: def.language,
         attrs: def.attrs.clone(),
-        body_source: def.body_source.clone(),
+        body_source: def
+            .standard_body
+            .then(|| super::lexer::requoted_standard_body(&def.body_source))
+            .flatten()
+            .unwrap_or_else(|| def.body_source.clone()),
     })
 }
 
@@ -267,7 +271,10 @@ fn load_defs_into(
         let Some((params, param_types, return_type)) = representable(&def) else {
             continue;
         };
-        let Ok(tokens) = crate::sql::lexer::tokenize_rendered(&def.body_source) else {
+        let Ok(tokens) = crate::sql::lexer::tokenize_rendered(
+            &def.body_source,
+            crate::sql::session_word::Input::Expression,
+        ) else {
             continue;
         };
         let Ok(body) = parse_stored_function_body(&tokens) else {
@@ -503,7 +510,11 @@ mod tests {
         let mut reg = UdfRegistry::default();
         // 同名のセッションローカル関数（カタログ由来ではない）が先に居る。
         let body = {
-            let toks = crate::sql::lexer::tokenize_rendered("x").expect("tok");
+            let toks = crate::sql::lexer::tokenize_rendered(
+                "x",
+                crate::sql::session_word::Input::Expression,
+            )
+            .expect("tok");
             parse_stored_function_body(&toks).expect("body")
         };
         let prepared =
@@ -524,7 +535,11 @@ mod tests {
         let (s, _g) = tmp_storage("udf-load-cap");
         let mut reg = UdfRegistry::default();
         let body = {
-            let toks = crate::sql::lexer::tokenize_rendered("x").expect("tok");
+            let toks = crate::sql::lexer::tokenize_rendered(
+                "x",
+                crate::sql::session_word::Input::Expression,
+            )
+            .expect("tok");
             parse_stored_function_body(&toks).expect("body")
         };
         for i in 0..MAX_SESSION_UDFS {
@@ -565,7 +580,11 @@ mod tests {
         assert_eq!(reg.catalog_entry_count(), MAX_FUNCTIONS);
         assert_eq!(reg.session_local_count(), 0);
         let body = {
-            let toks = crate::sql::lexer::tokenize_rendered("x").expect("tok");
+            let toks = crate::sql::lexer::tokenize_rendered(
+                "x",
+                crate::sql::session_word::Input::Expression,
+            )
+            .expect("tok");
             parse_stored_function_body(&toks).expect("body")
         };
         for i in 0..MAX_SESSION_UDFS {
@@ -597,7 +616,11 @@ mod tests {
         let (s, _g) = tmp_storage("udf-load-cap-perm");
         let mut reg = UdfRegistry::default();
         let body = {
-            let toks = crate::sql::lexer::tokenize_rendered("x").expect("tok");
+            let toks = crate::sql::lexer::tokenize_rendered(
+                "x",
+                crate::sql::session_word::Input::Expression,
+            )
+            .expect("tok");
             parse_stored_function_body(&toks).expect("body")
         };
         for i in 0..MAX_SESSION_UDFS {

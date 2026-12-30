@@ -940,6 +940,12 @@ fn decode_expression_index_tail<'a>(
                 referenced_columns.push(r.to_string());
             }
         }
+        let sql = crate::sql::index_expr::current_predicate_text(sql);
+        crate::sql::row_compare::drop_bare_bool_words(
+            &mut referenced_columns,
+            &[&sql],
+            crate::sql::allowlist::parse_index_predicate_text,
+        );
         Some(IndexPredicateDef {
             sql,
             referenced_columns,
@@ -996,7 +1002,7 @@ fn decode_expression_index_tail<'a>(
             }
         }
         out.push(Some(IndexExpressionDef {
-            sql,
+            sql: crate::sql::index_expr::current_expression_text(sql),
             referenced_columns,
             // 計算の版の記録が無い形式（`v4`〜`v7`）。
             arith: ExprArith::Float,
@@ -7460,7 +7466,7 @@ fn qualified_view_def_in_txn(
     let out = crate::sql::view_resolution::qualify_stored_body(&tokens, &lookup)
         .ok()
         .flatten()?;
-    let mut sql = crate::sql::lexer::render_tokens(&out)?;
+    let mut sql = crate::sql::lexer::render_query_tokens(&out)?;
     // 描画し直すと印（コメント）が落ちるため付け直す。
     if crate::sql::lexer::has_case_name_marker(&def.body_sql) {
         sql.insert_str(0, crate::sql::lexer::STORED_BODY_CASE_NAME_MARKER);
@@ -12009,6 +12015,11 @@ fn parse_check_section<'a>(
         if predicate_sql.is_empty() {
             return Err(format!("CHECK constraint {name:?} predicate is empty"));
         }
+        crate::sql::row_compare::drop_bare_bool_words(
+            &mut columns,
+            &[&predicate_sql],
+            crate::sql::allowlist::parse_check_predicate_text,
+        );
         checks.push(CheckConstraint {
             name: name.to_string(),
             columns,
