@@ -157,7 +157,8 @@ pub(crate) fn validate_when_tokens(tokens: &[Token]) -> Result<(), SqlSurfaceErr
                     ));
                 }
             }
-            Token::Ident(name) => {
+            // 日時の裸の語（値の位置の `current_date` 等）も、裸の語・呼び出しの形と同じ検査で拒否する。
+            Token::Ident(name) | Token::TimeValue(name) => {
                 let is_call = matches!(tokens.get(i + 1), Some(Token::Punct('(')));
                 if ["WITH", "VALUES", "TABLE"]
                     .iter()

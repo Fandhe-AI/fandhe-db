@@ -152,9 +152,6 @@ fn bare_words_keep_their_results() {
             out.push_str(&format!("{word}\t{template}\t{}\n", normalize(&got)));
         }
     }
-    if let Ok(path) = std::env::var("SQL4636_GOLDEN_OUT") {
-        std::fs::write(path, &out).expect("write golden");
-    }
     let diff: Vec<(&str, &str)> = out
         .lines()
         .zip(GOLDEN.lines())

@@ -80,3 +80,54 @@ fn a_quoted_name_and_the_bare_value_stay_apart() {
     }
     assert!(bad.is_empty(), "{bad:#?}");
 }
+
+/// トリガの `WHEN` は、値の位置の裸の日時の語を現在時刻の式として拒否する（精度つきの形も同じ）。
+#[test]
+fn trigger_when_rejects_bare_time_words() {
+    let (core, _g) = new_core("sql4636-trigger-when");
+    let mut s = session_for("alice");
+    let mut txn = core.new_session_transaction();
+    for sql in [
+        "CREATE SCHEMA s",
+        "CREATE TABLE s.t (id BIGINT PRIMARY KEY, d DATE)",
+        "CREATE FUNCTION trg() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$",
+    ] {
+        let r = tx_as(&core, "alice", &mut s, &mut txn, sql);
+        assert!(r.is_ok(), "{sql}: {r:?}");
+    }
+    // 対照: 語を含まない条件は作成できる（拒否が条件の語によることを示す）。
+    let ok = tx_as(
+        &core,
+        "alice",
+        &mut s,
+        &mut txn,
+        "CREATE TRIGGER ok BEFORE INSERT ON s.t FOR EACH ROW WHEN (NEW.d IS NULL) EXECUTE FUNCTION trg()",
+    );
+    assert!(ok.is_ok(), "{ok:?}");
+    const BARE: &str = "0A000|feature not supported: trigger WHEN conditions must reference columns as NEW.<column> or OLD.<column>";
+    const CALL: &str =
+        "0A000|feature not supported: trigger WHEN conditions may only call built-in functions";
+    let mut cases: Vec<(String, &str)> = TIME_NAMES
+        .iter()
+        .map(|w| (format!("NEW.d::text < {w}"), BARE))
+        .collect();
+    for w in [
+        "current_time",
+        "current_timestamp",
+        "localtime",
+        "localtimestamp",
+    ] {
+        cases.push((format!("{w}(3) IS NOT NULL"), CALL));
+    }
+    let mut bad = Vec::new();
+    for (i, (cond, want)) in cases.iter().enumerate() {
+        let sql = format!(
+            "CREATE TRIGGER g{i} BEFORE INSERT ON s.t FOR EACH ROW WHEN ({cond}) EXECUTE FUNCTION trg()"
+        );
+        let got = verdict(&tx_as(&core, "alice", &mut s, &mut txn, &sql));
+        if got != *want {
+            bad.push(format!("{cond} => {got}"));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
