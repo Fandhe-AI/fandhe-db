@@ -4040,12 +4040,26 @@ pub(crate) fn demote_query_marks(tokens: Vec<Token>) -> Vec<Token> {
     } else if is(tokens.first(), &["DELETE"]) {
         return demote_delete_marks(tokens);
     }
-    lexer::demote_quoted_null(tokens)
+    let heads = quoted_case_heads(&tokens);
+    demote_except(tokens, &heads)
+}
+
+/// [`lexer::demote_quoted_null`] を通し、`keep`（引用付きの `"case"` の位置）の印だけを残す。
+fn demote_except(tokens: Vec<Token>, keep: &[usize]) -> Vec<Token> {
+    let mut tokens = lexer::demote_quoted_null(tokens);
+    for &i in keep {
+        if let Some(slot) = tokens.get_mut(i) {
+            if let Token::Ident(w) = slot {
+                *slot = Token::QuotedNull(std::mem::take(w));
+            }
+        }
+    }
+    tokens
 }
 
 /// `DELETE` の字句の印を外す。式の先頭になりうる `"case"`（後ろが `,`・`)` でないもの）だけは残し、
 /// `DELETE FROM t WHERE "case" n WHEN 1 THEN ...` を `CASE` 式と読んで行を消さないようにする。
-fn demote_delete_marks(mut tokens: Vec<Token>) -> Vec<Token> {
+fn demote_delete_marks(tokens: Vec<Token>) -> Vec<Token> {
     let case_heads: Vec<usize> = tokens
         .iter()
         .enumerate()
@@ -4058,15 +4072,7 @@ fn demote_delete_marks(mut tokens: Vec<Token>) -> Vec<Token> {
         })
         .map(|(i, _)| i)
         .collect();
-    tokens = lexer::demote_quoted_null(tokens);
-    for i in case_heads {
-        if let Some(slot) = tokens.get_mut(i) {
-            if let Token::Ident(w) = slot {
-                *slot = Token::QuotedNull(std::mem::take(w));
-            }
-        }
-    }
-    tokens
+    demote_except(tokens, &case_heads)
 }
 
 /// 評価後射影形ビュー参照（[`Statement::BufferedView`]。Issue #1192・Issue #1360・
@@ -22576,8 +22582,43 @@ pub(crate) fn normalize_inner_query_tokens(tokens: Vec<Token>) -> Vec<Token> {
     if from_less {
         tokens
     } else {
-        lexer::demote_quoted_null(tokens)
+        let heads = quoted_case_heads(&tokens);
+        demote_except(tokens, &heads)
     }
+}
+
+/// `CASE` 式の頭の位置に書いた引用付きの `"case"`（`"case" n WHEN ...`）の位置。同じ深さで、`,` と句の語より前に
+/// `WHEN` があり、裸の `CASE` の中ではないもの。裸の語と区別できないと `CASE` 式として実行してしまう。
+fn quoted_case_heads(tokens: &[Token]) -> Vec<usize> {
+    let word = |i: usize, w: &str| matches!(tokens.get(i), Some(Token::Ident(t)) if t.eq_ignore_ascii_case(w));
+    let mut heads = Vec::new();
+    // 括弧の段ごとの、開いている裸の `CASE` の数と、頭かもしれない位置。
+    let mut stack: Vec<(usize, Vec<usize>)> = vec![(0, Vec::new())];
+    for (i, token) in tokens.iter().enumerate() {
+        match token {
+            Token::Punct('(' | '[') => stack.push((0, Vec::new())),
+            Token::Punct(')' | ']') if stack.len() > 1 => {
+                stack.pop();
+            }
+            _ => {}
+        }
+        let Some((open, pending)) = stack.last_mut() else {
+            continue;
+        };
+        match token {
+            Token::Punct(',') | Token::Keyword(_) => pending.clear(),
+            Token::QuotedNull(w) if *open == 0 && w.eq_ignore_ascii_case("CASE") => {
+                pending.push(i);
+            }
+            _ if word(i, "CASE") && !i.checked_sub(1).is_some_and(|p| word(p, "AS")) => {
+                *open = open.saturating_add(1);
+            }
+            _ if word(i, "END") => *open = open.saturating_sub(1),
+            _ if *open == 0 && word(i, "WHEN") => heads.append(pending),
+            _ => {}
+        }
+    }
+    heads
 }
 
 /// [`ValidatedCreateTableAs`] の構文段の検証本体（`core.rs::parse_tokens_in` から呼ばれる。SQL-52・
