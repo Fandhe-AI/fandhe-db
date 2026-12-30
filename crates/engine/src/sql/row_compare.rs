@@ -226,9 +226,10 @@ fn row_sides(tokens: &[Token]) -> std::collections::BTreeMap<usize, RowSide> {
 /// （裸の語は真偽値リテラル）。呼び出し元は、保存した CHECK・索引とポリシーの述語・ビュー・標準形の関数本体を
 /// 読み直す字句段（`sql::lexer`）。
 ///
-/// 戻すのは、裸の語をリテラルと読むと必ず拒否される形だけ。リテラルが受理されるのは `=`・`<>`・`IN` で裸の列と
-/// 向き合うときに限るので、いまの版が保存したリテラルの読み方は変わらない。
-pub(crate) fn restore_legacy_bool_columns(tokens: &mut [Token]) {
+/// 戻すのは、`=`・`<>`・`IN` で裸の列と向き合うもの（以前の版でも真偽値）を除く裸の語。いまの版が保存する
+/// リテラルは、ビューと関数の本体では印（`sql::lexer::STORED_BODY_ROW_LITERAL_MARKER`）で、描画した述語では括弧
+/// （[`literal_needs_parens`]）で区別する。`rendered` は後者の述語かどうかで、真なら括弧の中の語を戻さない。
+pub(crate) fn restore_legacy_bool_columns(tokens: &mut [Token], rendered: bool) {
     let is_bare = |t: &Token| matches!(t, Token::Ident(w) if is_bool_word(w));
     if !tokens.iter().any(is_bare) {
         return;
@@ -242,7 +243,10 @@ pub(crate) fn restore_legacy_bool_columns(tokens: &mut [Token]) {
         }
         item
     };
-    let bare_word = |r: &std::ops::Range<usize>| matches!(inner(r), [t] if is_bare(t));
+    let bare_word = |r: &std::ops::Range<usize>| match view.get(r.clone()) {
+        Some(item) if rendered => matches!(item, [t] if is_bare(t)),
+        _ => matches!(inner(r), [t] if is_bare(t)),
+    };
     let is_column = |r: &std::ops::Range<usize>| match inner(r) {
         [Token::Ident(w)] => !is_bool_word(w) && !w.eq_ignore_ascii_case("null"),
         [Token::QuotedNull(_) | Token::QuotedBoolWord(_) | Token::QualifiedIdent { .. }] => true,
@@ -304,6 +308,54 @@ pub(crate) fn restore_legacy_bool_columns(tokens: &mut [Token]) {
     }
 }
 
+/// 保存する述語で、成分 `item` の真偽値リテラルを括弧で囲むか。以前の版の描画は語を括弧で囲まないので、
+/// [`restore_legacy_bool_columns`] が列へ戻す位置（`facing` が裸の列でないか、大小比較）でも読み分けられる。
+pub(crate) fn literal_needs_parens(op: ArrayCmpOp, facing: &Expr) -> bool {
+    !matches!(op, ArrayCmpOp::Eq | ArrayCmpOp::Ne) || !matches!(facing, Expr::Ident(_))
+}
+
+/// `preds` の行値の比較に、`word` と同じ綴り（大文字と小文字は区別しない）の裸の真偽値リテラルがあるか。
+fn has_bool_literal(preds: &[WherePredicate], word: &str) -> bool {
+    preds.iter().any(|p| match p {
+        WherePredicate::RowCompare { lhs, rhs, .. } => lhs
+            .iter()
+            .chain(rhs)
+            .any(|e| bool_literal_word(e).is_some_and(|w| w.eq_ignore_ascii_case(word))),
+        WherePredicate::Or(branches) => branches.iter().any(|b| has_bool_literal(b, word)),
+        WherePredicate::Not(inner) => has_bool_literal(std::slice::from_ref(inner.as_ref()), word),
+        _ => false,
+    })
+}
+
+/// カタログに記録された参照列 `columns` から、以前の版が裸の `true`・`false` を同名の列と数えた分を外す。
+/// 外すのは、保存した述語 `texts` にその綴りの裸のリテラルがあり、列としてはどこからも参照していないと
+/// 確かめられた名前だけ。読めない述語があれば何も外さない（余分な依存は拒否側に働く）。
+/// 呼び出し元は、`CHECK`・部分索引・行ポリシーの記録を復号する `catalog`。
+pub(crate) fn drop_bare_bool_words(
+    columns: &mut Vec<String>,
+    texts: &[&str],
+    parse: impl Fn(&str) -> Result<Vec<WherePredicate>, SqlSurfaceError>,
+) {
+    if !columns.iter().any(|c| is_bool_word(c)) {
+        return;
+    }
+    let mut preds = Vec::new();
+    for text in texts {
+        match parse(text) {
+            Ok(p) => preds.extend(p),
+            Err(_) => return,
+        }
+    }
+    let Ok(referenced) = crate::sql::index_predicate::collect_column_names(&preds) else {
+        return;
+    };
+    columns.retain(|c| {
+        !is_bool_word(c)
+            || referenced.iter().any(|r| r.eq_ignore_ascii_case(c))
+            || !has_bool_literal(&preds, c)
+    });
+}
+
 /// 式として束縛する成分。[`bool_literal_expr`] は包みを外し、真偽値リテラルそのものにする。
 fn evaluable(e: &Expr) -> &Expr {
     match e {
@@ -315,15 +367,32 @@ fn evaluable(e: &Expr) -> &Expr {
     }
 }
 
-/// 比較葉 1 件を作る。`<col> = TRUE|FALSE`（どちらの向きでも）は通常の比較と同じく
-/// 宣言的な `BoolEquality` にする（BOOLEAN 列は式内で束縛できないため）。
+/// 比較葉 1 件を作る（真になる定数は空の連言）。`<col> = TRUE|FALSE`（どちらの向きでも）は通常の比較と同じく
+/// 宣言的な `BoolEquality` にする（BOOLEAN 列は式内で束縛できないため）。両辺とも裸の真偽値なら、その場で
+/// 比べて `WHERE TRUE`・`WHERE FALSE` と同じ定数にする（真偽値どうしの比較は式レーンに無い）。
 /// それ以外の BOOLEAN 成分・INTERVAL 成分は通常の比較と同じ束縛エラー（fail-closed）になる。
 fn leaf(
     op: BinOp,
     l: &Expr,
     r: &Expr,
     budget: &mut usize,
-) -> Result<WherePredicate, SqlSurfaceError> {
+) -> Result<Vec<WherePredicate>, SqlSurfaceError> {
+    if let (Some(a), Some(b)) = (bool_literal(l), bool_literal(r)) {
+        charge(budget, 1)?;
+        let holds = match op {
+            BinOp::Eq => a == b,
+            BinOp::Lt => !a && b,
+            BinOp::Le => !a || b,
+            BinOp::Gt => a && !b,
+            BinOp::Ge => a || !b,
+            _ => return Err(internal("unexpected row comparison operator")),
+        };
+        return Ok(if holds {
+            Vec::new()
+        } else {
+            vec![WherePredicate::Or(Vec::new())]
+        });
+    }
     if op == BinOp::Eq {
         let col_and_value = match (l, r) {
             (Expr::Ident(c), v) => bool_literal(v).map(|b| (c, b)),
@@ -332,10 +401,10 @@ fn leaf(
         };
         if let Some((column, value)) = col_and_value {
             charge(budget, 1)?;
-            return Ok(WherePredicate::BoolEquality {
+            return Ok(vec![WherePredicate::BoolEquality {
                 column: column.clone(),
                 value,
-            });
+            }]);
         }
     }
     // 列 × 文字列リテラルは、スカラの WHERE（`allowlist` の列比較葉）と同じ宣言的な型経路
@@ -344,7 +413,7 @@ fn leaf(
     // 反転して同じ葉へ写す（意味は同値）。
     if let Some(pred) = declarative_leaf(op, l, r) {
         charge(budget, 1)?;
-        return Ok(pred);
+        return Ok(vec![pred]);
     }
     let (l, r) = (evaluable(l), evaluable(r));
     charge(
@@ -353,11 +422,11 @@ fn leaf(
             .saturating_add(crate::sql::where_negation::expr_node_count(r))
             .saturating_add(1),
     )?;
-    Ok(WherePredicate::Expression(Expr::Binary {
+    Ok(vec![WherePredicate::Expression(Expr::Binary {
         op,
         lhs: Box::new(l.clone()),
         rhs: Box::new(r.clone()),
-    }))
+    })])
 }
 
 type Pair<'a> = (&'a Expr, &'a Expr);
@@ -366,10 +435,11 @@ fn eq_conjunction(
     pairs: &[Pair<'_>],
     budget: &mut usize,
 ) -> Result<Vec<WherePredicate>, SqlSurfaceError> {
-    pairs
-        .iter()
-        .map(|(l, r)| leaf(BinOp::Eq, l, r, budget))
-        .collect()
+    let mut out = Vec::with_capacity(pairs.len());
+    for (l, r) in pairs {
+        out.extend(leaf(BinOp::Eq, l, r, budget)?);
+    }
+    Ok(out)
 }
 
 /// 辞書式比較の展開。`pairs` は 1 個以上（空は `Internal`）。
@@ -381,7 +451,7 @@ fn lex(
 ) -> Result<Vec<WherePredicate>, SqlSurfaceError> {
     match pairs {
         [] => Err(internal("empty row comparison")),
-        [(l, r)] => Ok(vec![leaf(last, l, r, budget)?]),
+        [(l, r)] => leaf(last, l, r, budget),
         _ => {
             let (a, b) = pairs.split_at(pairs.len() / 2);
             let mut branches: Vec<Vec<WherePredicate>> = Vec::new();
@@ -552,7 +622,7 @@ mod tests {
         ] {
             let before = crate::sql::lexer::tokenize_marked(stored).expect("tokenize");
             let mut after = before.clone();
-            restore_legacy_bool_columns(&mut after);
+            restore_legacy_bool_columns(&mut after, false);
             let changed: Vec<usize> = (0..before.len())
                 .filter(|&i| before.get(i) != after.get(i))
                 .collect();
@@ -563,6 +633,42 @@ mod tests {
                     "{stored}"
                 );
             }
+            // 描画した述語では、括弧の中の語はいまの版のリテラル。
+            if stored.contains("(true)") {
+                let mut after = before.clone();
+                restore_legacy_bool_columns(&mut after, true);
+                assert_eq!(after, before, "{stored}");
+            }
+        }
+    }
+
+    /// 両辺とも裸の真偽値の組は、比べた結果の定数になる。
+    #[test]
+    fn literal_pairs_fold_to_constants() {
+        let row = |w: &str| vec![bool_literal_expr(w), bool_literal_expr(w)];
+        for (l, op, r, holds) in [
+            ("true", ArrayCmpOp::Eq, "TRUE", true),
+            ("true", ArrayCmpOp::Eq, "false", false),
+            ("true", ArrayCmpOp::Ne, "false", true),
+            ("false", ArrayCmpOp::Ne, "false", false),
+            ("false", ArrayCmpOp::Lt, "true", true),
+            ("true", ArrayCmpOp::Lt, "true", false),
+            ("true", ArrayCmpOp::Le, "true", true),
+            ("true", ArrayCmpOp::Le, "false", false),
+            ("true", ArrayCmpOp::Gt, "false", true),
+            ("false", ArrayCmpOp::Gt, "false", false),
+            ("false", ArrayCmpOp::Ge, "false", true),
+            ("false", ArrayCmpOp::Ge, "true", false),
+        ] {
+            let mut budget = 1000usize;
+            let out = lower_row_compare(&row(l), op, &row(r), &mut budget).expect("lower");
+            fn holds_all(preds: &[WherePredicate]) -> bool {
+                preds.iter().all(|p| match p {
+                    WherePredicate::Or(bs) => bs.iter().any(|b| holds_all(b)),
+                    other => panic!("not a constant: {other:?}"),
+                })
+            }
+            assert_eq!(holds_all(&out), holds, "{l} {op:?} {r}");
         }
     }
 }

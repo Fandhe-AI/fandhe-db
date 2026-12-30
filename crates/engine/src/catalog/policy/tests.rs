@@ -464,3 +464,35 @@ fn role_dependency_scan_is_tenant_scoped() {
     assert!(!policies_reference_role_in_txn(&rt, "t1", 8).expect("other id"));
     assert!(!policies_reference_role_in_txn(&rt, "t2", 7).expect("other tenant"));
 }
+
+/// 以前の版は、行値の比較の裸の `true`・`false` も参照列として記録した。復号のときに、参照していないと
+/// 確かめられた名前だけを外す（Issue #4620）。
+#[test]
+fn legacy_policy_records_drop_only_bare_boolean_words() {
+    let decoded = |using: &str, check: Option<&str>, columns: &[&str]| {
+        let mut d = full_def("pol", 7);
+        d.using_sql = Some(using.to_string());
+        d.check_sql = check.map(str::to_string);
+        d.referenced_columns = columns.iter().map(|c| c.to_string()).collect();
+        let bytes = encode_policy_def(&d).expect("encode");
+        decode_policy_def("pol", &bytes)
+            .expect("decode")
+            .referenced_columns
+    };
+    let all = ["a", "b", "true"];
+    for using in ["(b, a) = (true, 1)", "(b, a) = (TRUE, 1)"] {
+        assert_eq!(decoded(using, None, &all), ["a", "b"], "{using}");
+    }
+    for (using, check) in [
+        // 列として参照している（裸で保存した以前の形と、いまの形）。
+        ("(a, true) = (1, 2)", None),
+        ("(b, a) = (true, 1)", Some("\"true\" = 1")),
+        // 裸の語が無い・別の語・読めない本文では、記録をそのまま信じる。
+        ("a = 1", None),
+        ("(b, a) = (false, 1)", None),
+        ("(b, a) = (true, 1)", Some("(((")),
+    ] {
+        assert_eq!(decoded(using, check, &all), all, "{using} / {check:?}");
+    }
+    assert_eq!(decoded("(b, a) = (true, 1)", None, &["a", "x"]), ["a", "x"]);
+}

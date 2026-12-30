@@ -160,12 +160,22 @@ fn render_column_operand(name: &str) -> String {
 /// 成分は [`render_expr`]、`!=` は `<>` へ正規化される（構文段は両方を同じ演算子へ畳む）。
 pub(crate) fn render_row_compare(lhs: &[Expr], op: udf_call::ArrayCmpOp, rhs: &[Expr]) -> String {
     use udf_call::ArrayCmpOp;
-    // 真偽値リテラルは、利用者が書いた裸の語で保存する。
-    let item = |e: &Expr| match super::row_compare::bool_literal_word(e) {
+    // 真偽値リテラルは、利用者が書いた裸の語で保存する。以前の版の列と読まれる位置では括弧で囲む。
+    let item = |e: &Expr, facing: Option<&Expr>| match super::row_compare::bool_literal_word(e) {
+        Some(word) if facing.is_some_and(|f| super::row_compare::literal_needs_parens(op, f)) => {
+            format!("({word})")
+        }
         Some(word) => word.to_string(),
         None => render_expr(e),
     };
-    let side = |items: &[Expr]| items.iter().map(item).collect::<Vec<_>>().join(", ");
+    let side = |items: &[Expr], others: &[Expr]| {
+        items
+            .iter()
+            .enumerate()
+            .map(|(i, e)| item(e, others.get(i)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     let op_str = match op {
         ArrayCmpOp::Eq => "=",
         ArrayCmpOp::Ne => "<>",
@@ -174,7 +184,7 @@ pub(crate) fn render_row_compare(lhs: &[Expr], op: udf_call::ArrayCmpOp, rhs: &[
         ArrayCmpOp::Gt => ">",
         ArrayCmpOp::Ge => ">=",
     };
-    format!("({}) {op_str} ({})", side(lhs), side(rhs))
+    format!("({}) {op_str} ({})", side(lhs, rhs), side(rhs, lhs))
 }
 
 /// `WherePredicate::Expression` は常に `Expr::Binary { op: <比較演算子>, lhs, rhs }`

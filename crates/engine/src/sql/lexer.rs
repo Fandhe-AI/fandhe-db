@@ -642,7 +642,7 @@ fn has_row_literal_marker(input: &str) -> bool {
 /// 保存する本文に [`STORED_BODY_ROW_LITERAL_MARKER`] が必要か。`tokens` は引用付きの語に印を残した字句。
 pub(crate) fn stored_body_needs_row_literal_marker(tokens: &[Token]) -> bool {
     let mut legacy = tokens.to_vec();
-    super::row_compare::restore_legacy_bool_columns(&mut legacy);
+    super::row_compare::restore_legacy_bool_columns(&mut legacy, false);
     legacy != tokens
 }
 
@@ -701,7 +701,7 @@ fn tokenize_stored_view_body_pinned(input: &str) -> Result<(Vec<Token>, bool), L
         }
     }
     if !has_row_literal_marker(input) {
-        super::row_compare::restore_legacy_bool_columns(&mut tokens);
+        super::row_compare::restore_legacy_bool_columns(&mut tokens, false);
     }
     let pinned = !has_case_name_marker(input)
         && super::case_item_name::pin_legacy_case_item_names(&mut tokens);
@@ -874,7 +874,7 @@ pub(crate) fn tokenize_stored_expression(input: &str) -> Result<Vec<Token>, LexE
         Input::Expression,
         None,
     )?;
-    super::row_compare::restore_legacy_bool_columns(&mut tokens);
+    super::row_compare::restore_legacy_bool_columns(&mut tokens, true);
     Ok(tokens)
 }
 
@@ -896,7 +896,7 @@ pub(crate) fn requoted_standard_body(body: &str) -> Option<String> {
         }
     }
     let before = tokens.clone();
-    super::row_compare::restore_legacy_bool_columns(&mut tokens);
+    super::row_compare::restore_legacy_bool_columns(&mut tokens, false);
     (tokens != before).then(|| render_tokens(&tokens)).flatten()
 }
 
@@ -912,7 +912,7 @@ pub(crate) fn tokenize_stored_check(input: &str) -> Result<Vec<Token>, LexError>
         Input::Expression,
         None,
     )?;
-    super::row_compare::restore_legacy_bool_columns(&mut tokens);
+    super::row_compare::restore_legacy_bool_columns(&mut tokens, true);
     Ok(tokens)
 }
 

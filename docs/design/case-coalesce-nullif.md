@@ -175,7 +175,7 @@ PG17 との照合は `scripts/pg17_compare/case_default_name/`（差なし。下
 - `ALTER` の直後（`ALTER DEFAULT PRIVILEGES`）、`GRANT ... WITH {ADMIN|INHERIT|SET}` の直後
 - `COPY` の括弧の外のオプション（`"null" 'x'`）、`CYCLE` 句の `TO <定数>` の直後
 
-問い合わせ（`SELECT`。CTAS・`INSERT ... SELECT`・`MERGE` の `USING`・カーソルの中も含む）では、`"default"`・`"case"` の印を外す（`demote_query_marks`）。`unnest` の引数・LATERAL・JOIN の窓と式など、列を `Token::Ident` だけで探す走査が多く、印を残すと列 `"default"` を拒否するため。値を書き込む文と `SET`・定義文では残す。`DELETE` は `"case"` を式の先頭にできる位置だけ残し、`WHERE "case" n WHEN ...` で行を消さないようにする。`EXPLAIN` は、`EXPLAIN` を除いた残りに同じ規則をそのまま適用する（文の種類ごとに分けると、抜けた種類の文を `ANALYZE` が違う読み方で実行する）。
+問い合わせ（`SELECT`。CTAS・`INSERT ... SELECT`・`MERGE` の `USING`・カーソルの中も含む）では、`"default"`・`"case"` の印を外す（`demote_query_marks`）。`unnest` の引数・LATERAL・JOIN の窓と式など、列を `Token::Ident` だけで探す走査が多く、印を残すと列 `"default"` を拒否するため。値を書き込む文と `SET`・定義文では残す。例外は `CASE` 式の頭の位置の `"case"`（`"case" n WHEN ...`。`quoted_case_heads`）で、印を残して `42601` にする。`MERGE` の `USING` がこの形の値で行を選んで消すのを防ぐ。`DELETE` は `"case"` を式の先頭にできる位置のすべてで残し、`WHERE "case" n WHEN ...` で行を消さないようにする。`EXPLAIN` は、`EXPLAIN` を除いた残りに同じ規則をそのまま適用する（文の種類ごとに分けると、抜けた種類の文を `ANALYZE` が違う読み方で実行する）。
 
 - 却下: 走査を 1 つずつ印に対応させる形。走査が多く、見落としが受理の後退になる。
 
@@ -213,7 +213,7 @@ PG17 との照合は `scripts/pg17_compare/case_default_name/`（差なし。下
 | CTE・派生表・LATERAL・集合演算の枝・サブクエリ・ビュー・CTAS・`INSERT ... SELECT`・`UPDATE`・`DELETE`・`MERGE`・`ON CONFLICT`・`RETURNING`・カーソル・拡張クエリの準備済み文・SQL／PL/pgSQL 関数・`CHECK`・生成列・索引・行ポリシー | 受理する形は一致（`COPY (SELECT ...)` は結合試験で固定） |
 | `INSERT ... VALUES`・`DEFAULT`・`FROM` の無い `SELECT` | 列は見えないので拒否（`42703`。`DEFAULT` は PostgreSQL が `0A000`、`SELECT 1 WHERE "null" IS NULL` は本 DB が `42601`） |
 | `currval`・`nextval`・`setval`・アドバイザリロック・`generate_series` の引数 | 拒否。以前は `NULL` や真偽の定数として実行していた形がある。`FROM` の無い形は PostgreSQL も `42703` で拒否するが、本 DB は `nextval` が `42601`、アドバイザリロックが `0A000`、`generate_series` の表関数が `22000` |
-| 行値の比較の要素 | `"true"`／`"false"` は列。値の式に使えない `BOOLEAN` 列は `22000`。裸の語は、括弧で囲んでも真偽の定数（`(b, n) = ((true), 1)`）。以前の版が引用なしで保存した本文は、リテラルと読むと必ず拒否される位置の語だけを列に戻す。ビューと標準形の関数の本体でこの位置に裸の語を書くと、保存する本文にリテラルの印を付ける |
+| 行値の比較の要素 | `"true"`／`"false"` は列。値の式に使えない `BOOLEAN` 列は `22000`。裸の語は、同名の列があっても、括弧で囲んでも真偽の定数（`(b, n) = ((true), 1)`）。両辺とも裸の語の組（`(true, n) = (true, 1)`）は、比べた結果の定数にする。以前の版が引用なしで保存した本文は、裸の列と `=`・`<>`・`IN` で向き合う語（以前の版でも定数）を除いて列に戻す。いまの版が同じ位置に裸の語を保存するときは、ビューと標準形の関数の本体に印を付け、`CHECK`・索引・行ポリシーの述語では語を括弧で囲んで区別する。以前の版は、定数の語も同名の列への参照として `CHECK`・索引の記録に数えていた。読み込むときに、本文が列として参照していない分だけを記録から外す（改名・削除・型の変更が記録の食い違いで止まらないようにするため） |
 | `jsonb_path_*` の silent 引数 | 同名の列が無ければ `42703`。列があれば `0A000`（定数だけを受理する。普通の名前の列でも同じ） |
 | `CYCLE` 句の `TO`・`DEFAULT` の値 | 定数だけを書ける位置なので、引用付きの語は `42601` |
 
@@ -240,7 +240,7 @@ PG17 との照合は `scripts/pg17_compare/case_default_name/`（差なし。下
 
 - 列の既定値の句の `"default"`（`CREATE TABLE t (a int "default" 1)`・`ADD COLUMN`）。型名の後だと決めるには列定義の構造の解析が要り、字句段の隣の語だけでは型の名前と区別できない。書いた既定値がそのまま付く
 - `CREATE FUNCTION` の属性の `"null"`（`CALLED ON "null" INPUT`・`RETURNS NULL ON "null" INPUT`）
-- 問い合わせの `"case" n WHEN ...`（`COPY (SELECT ...)`・CTAS・`INSERT ... SELECT` の中も含む）。`CASE` 式として評価する
+- `COPY (SELECT "case" n WHEN ...) TO STDOUT` の `"case"`。`CASE` 式として評価した値を出力する（書き込みは無い。ほかの文では `42601`）
 - 引用の印を持たない語（`"set"`・`"using"`・`"values"`・`"on"`・`"only"`・`"as"`・`"with"`・`"not"` など）。`UPDATE t "set" n = 1`・`DELETE FROM t "using" p WHERE ...`・`INSERT INTO t (id) "values" (2)`・`TRUNCATE "only" t`・`UPDATE ... "using" OPERATION_ID 'x'` は書き込みが実行される。直すには、すべての語の引用の有無をトークンに持たせる必要がある
 
 裸の `null`・`true`・`false` を、同名の列がある表で列として読む形がある（`SELECT null FROM t` など）。列名の後方互換のための従来の扱いで、本変更では変えていない。

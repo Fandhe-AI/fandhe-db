@@ -940,8 +940,14 @@ fn decode_expression_index_tail<'a>(
                 referenced_columns.push(r.to_string());
             }
         }
+        let sql = crate::sql::index_expr::current_predicate_text(sql);
+        crate::sql::row_compare::drop_bare_bool_words(
+            &mut referenced_columns,
+            &[&sql],
+            crate::sql::allowlist::parse_index_predicate_text,
+        );
         Some(IndexPredicateDef {
-            sql: crate::sql::index_expr::current_predicate_text(sql),
+            sql,
             referenced_columns,
             // 計算の版の記録が無い形式（`v6`／`v7`）。
             arith: ExprArith::Float,
@@ -12009,6 +12015,11 @@ fn parse_check_section<'a>(
         if predicate_sql.is_empty() {
             return Err(format!("CHECK constraint {name:?} predicate is empty"));
         }
+        crate::sql::row_compare::drop_bare_bool_words(
+            &mut columns,
+            &[&predicate_sql],
+            crate::sql::allowlist::parse_check_predicate_text,
+        );
         checks.push(CheckConstraint {
             name: name.to_string(),
             columns,

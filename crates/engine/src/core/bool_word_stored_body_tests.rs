@@ -138,7 +138,9 @@ fn legacy_index_texts_do_not_block_writes() {
         {
             let storage = Storage::open(&path).expect("open storage");
             assert_eq!(
-                storage.unquote_index_texts_for_test(word).expect("legacy"),
+                storage
+                    .replace_index_texts_for_test(&n, word)
+                    .expect("legacy"),
                 3
             );
         }
@@ -255,6 +257,12 @@ fn new_standard_bodies_keep_bare_words_as_literals() {
              SELECT count(*) FROM c WHERE (a, \"true\") = (1, 2); END",
             "CREATE FUNCTION f4() RETURNS BIGINT LANGUAGE sql BEGIN ATOMIC \
              SELECT count(*) FROM c WHERE (a, b) = (1, true); END",
+            // 両辺ともリテラルの組。列と読むと、`"true"` が NULL の行を落とす。
+            "INSERT INTO c VALUES (2, 1, NULL, NULL) USING OPERATION_ID 'o2'",
+            "CREATE FUNCTION f5() RETURNS BIGINT LANGUAGE sql BEGIN ATOMIC \
+             SELECT count(*) FROM c WHERE (true, a) = (true, 1); END",
+            "CREATE FUNCTION f6() RETURNS BIGINT LANGUAGE sql AS \
+             'SELECT count(*) FROM c WHERE (true, a) = (true, 1)'",
         ] {
             assert_eq!(run(&core, sql), "ok", "{sql}");
         }
@@ -266,7 +274,10 @@ fn new_standard_bodies_keep_bare_words_as_literals() {
         ("SELECT f2()", "42883"),
         ("SELECT f3()", "[[SignedInteger(1)]]"),
         ("SELECT f4()", "[[SignedInteger(1)]]"),
-        ("SELECT id FROM c", "[[SignedInteger(1)]]"),
+        ("SELECT f5()", "[[SignedInteger(2)]]"),
+        ("SELECT f6()", "[[SignedInteger(2)]]"),
+        ("SELECT id FROM c WHERE a = 1 AND b", "[[SignedInteger(1)]]"),
+        ("SELECT count(*) FROM c", "[[Integer(2)]]"),
     ] {
         assert_eq!(run(&core, sql), want, "{sql}");
     }
@@ -298,4 +309,89 @@ fn legacy_marked_views_keep_reading_the_quoted_column() {
     let core = open(&path);
     assert_eq!(run(&core, "SELECT id FROM v1"), "[[SignedInteger(1)]]");
     assert_eq!(run(&core, "SELECT id FROM v2"), "[[Integer(1)]]");
+}
+
+/// 以前の版は、裸の `true`・`false` も参照列として記録した。その記録を持つ `CHECK`・索引があっても、列の改名・
+/// 削除・型の変更ができる。
+#[test]
+fn legacy_reference_records_do_not_block_column_changes() {
+    for (word, change, want) in [
+        ("true", "RENAME COLUMN a TO a2", "ok"),
+        ("false", "RENAME COLUMN b TO b2", "ok"),
+        ("true", "RENAME COLUMN \"true\" TO w", "ok"),
+        ("true", "DROP COLUMN \"true\"", "ok"),
+        ("false", "ALTER COLUMN \"false\" SET DATA TYPE BIGINT", "ok"),
+        // 参照している列は、これまでどおり変えられない。
+        ("true", "DROP COLUMN b", "2BP01"),
+        ("true", "ALTER COLUMN a SET DATA TYPE BIGINT", "0A000"),
+    ] {
+        let path = unique_db_path("sql4620-legacy-refs");
+        let _g = CleanupGuard(path.clone());
+        // 記録に `"true"` を入れるため、列を参照する形で作ってから本文だけを以前の版の形へ替える。
+        let made = format!("(b, a, \"{word}\") <> ({word}, 1, 5)");
+        // `CHECK` の参照列は表の列名の綴りで記録するので、大文字で書いた語も同じ扱いになる。
+        let stored = format!("(b, a) <> ({word}, 1)");
+        let stored_check = format!("(b, a) <> ({}, 1)", word.to_uppercase());
+        {
+            let core = open(&path);
+            for sql in [
+                format!(
+                    "CREATE TABLE c (id BIGINT PRIMARY KEY, a INTEGER, b BOOLEAN, \"{word}\" INTEGER, \
+                     k INTEGER, CONSTRAINT ck CHECK ({made}))"
+                ),
+                format!("CREATE UNIQUE INDEX ci ON c (k) WHERE {made}"),
+            ] {
+                assert_eq!(run(&core, &sql), "ok", "{sql}");
+            }
+        }
+        {
+            let storage = Storage::open(&path).expect("open storage");
+            storage
+                .overwrite_check_predicates_for_test("c", &[&stored_check])
+                .expect("legacy check");
+            assert_eq!(
+                storage
+                    .replace_index_texts_for_test(&made, &stored)
+                    .expect("legacy index"),
+                1
+            );
+        }
+        for reopened in [false, true] {
+            let core = open(&path);
+            if !reopened {
+                let sql = format!("ALTER TABLE c {change}");
+                assert_eq!(run(&core, &sql), want, "{word}: {sql}");
+            }
+            // 制約と一意性は残る。
+            let columns = if change.starts_with("DROP") && want == "ok" {
+                ""
+            } else {
+                ", 7"
+            };
+            let other = if word == "true" { "false" } else { "true" };
+            let base = if reopened { 10 } else { 0 };
+            let insert = |id: u32, a: u32, b: &str, k: u32| {
+                format!(
+                    "INSERT INTO c VALUES ({}, {a}, {b}{columns}, {k}) USING OPERATION_ID 'o{}'",
+                    base + id,
+                    base + id
+                )
+            };
+            assert_eq!(
+                run(&core, &insert(1, 1, word, 1)),
+                "23514",
+                "{word}: {change}"
+            );
+            assert_eq!(
+                run(&core, &insert(2, 1, other, base + 2)),
+                "ok",
+                "{word}: {change}"
+            );
+            assert_eq!(
+                run(&core, &insert(3, 2, word, base + 2)),
+                "23505",
+                "{word}: {change}"
+            );
+        }
+    }
 }

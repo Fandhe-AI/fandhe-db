@@ -57,6 +57,11 @@ DELETE FROM t WHERE b IS {w} RETURNING n => 42601
 UPDATE t SET b = false WHERE b IS {w} => 42601
 UPDATE t SET b = false WHERE b IS NOT {w} USING OPERATION_ID 'u1' => 42601
 MERGE INTO t USING (SELECT 1 AS k) s ON s.k = t.n WHEN MATCHED AND t.b IS NOT {w} THEN DELETE => 42601
+MERGE INTO t USING (SELECT n, {w} n WHEN 1 THEN 1 END AS z FROM t) s ON s.z = t.n WHEN MATCHED THEN DELETE => 42601
+CREATE TABLE copied AS SELECT {w} n WHEN 1 THEN 1 END AS z FROM t => 42601
+INSERT INTO t (n) SELECT {w} n WHEN 1 THEN 9 END FROM t => 42601
+SELECT n FROM t WHERE n IN (SELECT {w} n WHEN 1 THEN 1 END FROM t) => 42601
+SELECT {w} WHEN true THEN 1 END FROM t => 42601
 WITH c AS (DELETE FROM t WHERE b IS {w} RETURNING n) SELECT n FROM c => 42601
 DO $$ BEGIN DELETE FROM t WHERE b IS {w}; END $$ => 42601
 CREATE FUNCTION f() RETURNS SETOF int LANGUAGE sql AS $$ DELETE FROM t WHERE b IS {w} RETURNING n $$ => 42601
@@ -276,5 +281,58 @@ SELECT "array"(1) FROM c => 42883
 fn quoted_and_bare_words_are_told_apart_in_array_subqueries() {
     for word in ["null", "true", "false"] {
         run_script(&ARRAY_SUBQUERIES.replace("{b}", word), &[word]);
+    }
+}
+
+/// 行値の比較の裸の `true`・`false`（`{b}`）は、同名の列 `{w}` があっても真偽値。両辺ともリテラルの組、保存した
+/// `CHECK`・索引・ビュー・関数の本体、再送も同じ。`c` の 3 行目と `k` の `{w}` は NULL なので、列と読むと結果が変わる。
+const ROW_LITERALS: &str = r#"
+-- row literals
+CREATE TABLE c (id bigint PRIMARY KEY, a int, b boolean, {w} int) => ok
+INSERT INTO c VALUES (1, 1, false, 2), (2, 2, true, 1), (3, 1, NULL, NULL) => ok
+SELECT id FROM c WHERE ({b}, a) = ({b}, 1) ORDER BY id => rows 1 | 3
+SELECT id FROM c WHERE (a, {b}) = (1, ({b})) ORDER BY id => rows 1 | 3
+SELECT id FROM c WHERE ({b}, a) <> ({b}, 1) ORDER BY id => rows 2
+SELECT id FROM c WHERE NOT (({b}, a) = ({b}, 1)) ORDER BY id => rows 2
+SELECT id FROM c WHERE ({b}, a) IN (({b}, 1), ({b}, 9)) ORDER BY id => rows 1 | 3
+SELECT id FROM c WHERE ({b}, a) NOT IN (({b}, 1), ({b}, 9)) ORDER BY id => rows 2
+SELECT id FROM c WHERE (a, {b}) < (2, {b}) ORDER BY id => rows 1 | 3
+SELECT id FROM c WHERE (a, {b}) <= (1, {b}) ORDER BY id => rows 1 | 3
+SELECT id FROM c WHERE (a, {b}) > (1, {b}) ORDER BY id => rows 2
+SELECT id FROM c WHERE (a, {b}) < (1, {b}) => rows
+SELECT id FROM c WHERE (true, a) = (false, 1) => rows
+SELECT id FROM c WHERE (true, a) <> (false, 1) ORDER BY id => rows 1 | 2 | 3
+SELECT id FROM c WHERE (false, a) < (true, 1) ORDER BY id => rows 1 | 2 | 3
+SELECT id FROM c WHERE (true, a) <= (false, 9) => rows
+SELECT id FROM c WHERE ({b}, {b}) = ({b}, {b}) ORDER BY id => rows 1 | 2 | 3
+SELECT id FROM c WHERE ({b}, a) = ({b}, 1) OR a = 2 ORDER BY id => rows 1 | 2 | 3
+SELECT id FROM c WHERE ({b}, a) = (1, 1) => 42883
+SELECT id FROM c WHERE (a, {b}) = (1, 2) => 42883
+CREATE VIEW v AS SELECT id FROM c WHERE ({b}, a) = ({b}, 1) => ok
+CREATE FUNCTION f1() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(*) FROM c WHERE ({b}, a) = ({b}, 1); END => ok
+CREATE FUNCTION f2() RETURNS bigint LANGUAGE sql AS 'SELECT count(*) FROM c WHERE ({b}, a) = ({b}, 1)' => ok
+SELECT f1() => rows 2
+SELECT f2() => rows 2
+CREATE TABLE k (id bigint PRIMARY KEY, a int, {w} int, CONSTRAINT ck CHECK (({b}, a) <> ({b}, 1))) => ok
+CREATE UNIQUE INDEX ki ON k (a) WHERE (a, {b}) = (2, {b}) => ok
+INSERT INTO k VALUES (1, 1, NULL) => 23514
+INSERT INTO k VALUES (2, 2, NULL) => ok
+INSERT INTO k VALUES (3, 2, NULL) => 23505
+ALTER TABLE k RENAME COLUMN a TO a2 => ok
+ALTER TABLE k RENAME COLUMN {w} TO w2 => ok
+UPDATE c SET b = true WHERE ({b}, a) = ({b}, 1) USING OPERATION_ID 'r1' => ok
+@reopen
+UPDATE c SET b = true WHERE ({b}, a) = ({b}, 1) USING OPERATION_ID 'r1' => 23505
+SELECT id FROM v ORDER BY id => rows 1 | 3
+INSERT INTO k VALUES (4, 1, NULL) => 23514
+INSERT INTO k VALUES (5, 2, NULL) => 23505
+DELETE FROM c WHERE ({b}, a) = ({b}, 1) => ok
+SELECT id FROM c => rows 2
+"#;
+
+#[test]
+fn bare_boolean_words_in_row_comparisons_are_literals_beside_a_column() {
+    for word in ["true", "false"] {
+        run_script(&ROW_LITERALS.replace("{b}", word), &[word]);
     }
 }
