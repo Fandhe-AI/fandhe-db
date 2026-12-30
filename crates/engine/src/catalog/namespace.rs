@@ -26,6 +26,7 @@ use crate::storage::read_source::ReadSource;
 use super::oid_ledger::OidObjectKind;
 use super::privilege::owner::{remove_owner_in_txn, OwnerGate};
 use super::privilege::PrivilegeObject;
+use super::txn_target::CatalogStage;
 
 use super::{
     validate_identifier, CatalogError, Result, Storage, CATALOG_TABLE, ENUM_TYPES_TABLE,
@@ -701,8 +702,9 @@ pub(crate) fn create_schema_if_absent_in_txn(
 
 /// [`Storage::drop_schema_gated`] の write txn 内本体（begin・commit を含まない。Issue #3315）。
 /// 所有者検査は存在判定の直後・空判定より前に write txn 上で行う。`NotFoundSkipped` のときは何も書いていない。
+/// 占有の前の事前判定（Issue #4675）も同じ本体を通り、最初の書き込みの手前で止まる。
 pub(crate) fn drop_schema_gated_in_txn(
-    write_txn: &redb::WriteTransaction,
+    stage: &CatalogStage<'_>,
     tenant_id: &str,
     name: &str,
     if_exists: bool,
@@ -713,17 +715,18 @@ pub(crate) fn drop_schema_gated_in_txn(
     if is_builtin_schema_name(name) {
         return Err(CatalogError::BuiltinSchema(name.to_string()));
     }
-    let Some(id) = schema_id_in_txn(write_txn, tenant_id, name)? else {
+    let Some(id) = schema_id_in_txn(stage, tenant_id, name)? else {
         return if if_exists {
             Ok(DropSchemaResult::NotFoundSkipped)
         } else {
             Err(CatalogError::SchemaNotFound(name.to_string()))
         };
     };
-    gate.check(write_txn, tenant_id, &PrivilegeObject::Schema(id))?;
-    if schema_has_objects_in_txn(write_txn, tenant_id, id)? {
+    gate.check(stage, tenant_id, &PrivilegeObject::Schema(id))?;
+    if schema_has_objects_in_txn(stage, tenant_id, id)? {
         return Err(CatalogError::DependentObjectsStillExist(name.to_string()));
     }
+    let write_txn = stage.writer()?;
     {
         let mut table = write_txn.open_table_logged(SCHEMAS_TABLE)?;
         table.remove((tenant_id, name))?;
@@ -744,7 +747,7 @@ pub(crate) fn drop_schema_gated_in_txn(
 
 /// [`Storage::rename_schema_gated`] の write txn 内本体（begin・commit を含まない。Issue #3315）。
 pub(crate) fn rename_schema_gated_in_txn(
-    write_txn: &redb::WriteTransaction,
+    stage: &CatalogStage<'_>,
     tenant_id: &str,
     old: &str,
     new: &str,
@@ -756,16 +759,17 @@ pub(crate) fn rename_schema_gated_in_txn(
     if is_builtin_schema_name(old) {
         return Err(CatalogError::BuiltinSchema(old.to_string()));
     }
-    let Some(id) = schema_id_in_txn(write_txn, tenant_id, old)? else {
+    let Some(id) = schema_id_in_txn(stage, tenant_id, old)? else {
         return Err(CatalogError::SchemaNotFound(old.to_string()));
     };
-    gate.check(write_txn, tenant_id, &PrivilegeObject::Schema(id))?;
-    if is_builtin_schema_name(new) || schema_id_in_txn(write_txn, tenant_id, new)?.is_some() {
+    gate.check(stage, tenant_id, &PrivilegeObject::Schema(id))?;
+    if is_builtin_schema_name(new) || schema_id_in_txn(stage, tenant_id, new)?.is_some() {
         return Err(CatalogError::SchemaAlreadyExists(new.to_string()));
     }
     if is_reserved_schema_name(new) {
         return Err(CatalogError::ReservedSchemaName(new.to_string()));
     }
+    let write_txn = stage.writer()?;
     let mut table = write_txn.open_table_logged(SCHEMAS_TABLE)?;
     table.remove((tenant_id, old))?;
     table.insert((tenant_id, new), encode_schema_def(id).as_slice())?;
@@ -861,7 +865,13 @@ impl Storage {
         let write_txn = self
             .begin_write_txn()
             .map_err(super::convert_storage_error)?;
-        let result = drop_schema_gated_in_txn(&write_txn, tenant_id, name, if_exists, gate)?;
+        let result = drop_schema_gated_in_txn(
+            &CatalogStage::Write(&write_txn),
+            tenant_id,
+            name,
+            if_exists,
+            gate,
+        )?;
         if result == DropSchemaResult::Dropped {
             crate::recovery::commit_boundary::commit(write_txn)
                 .map_err(super::convert_storage_error)?;
@@ -907,7 +917,7 @@ impl Storage {
             .begin_write_txn()
             .map_err(super::convert_storage_error)?;
         let dropped_sequence_ids = match self.drop_schema_cascade_gated_in_txn(
-            &write_txn,
+            &CatalogStage::Write(&write_txn),
             tenant_id,
             name,
             if_exists,
@@ -954,7 +964,7 @@ impl Storage {
     /// （Tx は Failed・フレームは不変）。偽（自動コミット）は従来どおり中断せず、確認なしで記録する。
     pub(crate) fn drop_schema_cascade_gated_in_txn(
         &self,
-        write_txn: &redb::WriteTransaction,
+        stage: &CatalogStage<'_>,
         tenant_id: &str,
         name: &str,
         if_exists: bool,
@@ -970,18 +980,18 @@ impl Storage {
         if is_builtin_schema_name(name) {
             return Err(CatalogError::BuiltinSchema(name.to_string()));
         }
-        let Some(id) = schema_id_in_txn(write_txn, tenant_id, name)? else {
+        let Some(id) = schema_id_in_txn(stage, tenant_id, name)? else {
             return if if_exists {
                 Ok(DropSchemaCascade::NotFoundSkipped)
             } else {
                 Err(CatalogError::SchemaNotFound(name.to_string()))
             };
         };
-        gate.check(write_txn, tenant_id, &PrivilegeObject::Schema(id))?;
+        gate.check(stage, tenant_id, &PrivilegeObject::Schema(id))?;
         let objects = if interruptible {
-            enumerate_schema_objects_with(write_txn, id, Some("schema_objects_scan"))?
+            enumerate_schema_objects_with(stage, id, Some("schema_objects_scan"))?
         } else {
-            enumerate_schema_objects_in_txn(write_txn, id)?
+            enumerate_schema_objects_in_txn(stage, id)?
         };
         if gate != OwnerGate::Skip
             && (!objects.tables.is_empty()
@@ -999,6 +1009,9 @@ impl Storage {
         if matviews == MatviewCascade::Reject && !objects.matviews.is_empty() {
             return Ok(DropSchemaCascade::MatviewBlocked);
         }
+        // 連鎖先の列挙は write txn を前提にする。ここから先で拒否されるのは所有者・運用者だけなので、
+        // 占有の前の事前判定（Issue #4675）はここで止める。
+        let write_txn = stage.writer()?;
         // (1) 外部の依存（根集合に含まれない依存側）を求めて先に削除する。
         let roots: Vec<super::dependency::DropTarget> = objects
             .tables
@@ -1167,7 +1180,7 @@ impl Storage {
         let write_txn = self
             .begin_write_txn()
             .map_err(super::convert_storage_error)?;
-        rename_schema_gated_in_txn(&write_txn, tenant_id, old, new, gate)?;
+        rename_schema_gated_in_txn(&CatalogStage::Write(&write_txn), tenant_id, old, new, gate)?;
         crate::recovery::commit_boundary::commit(write_txn)
             .map_err(super::convert_storage_error)?;
         Ok(())

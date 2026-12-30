@@ -95,6 +95,29 @@ pub(crate) fn truncate_closure_in_txn(
     tables: &[String],
     behavior: super::DropBehavior,
 ) -> std::result::Result<TruncateClosure, TruncateClosureError> {
+    truncate_closure_with(tables, behavior, |parent| {
+        super::referencing_foreign_keys_interruptible_in_txn(write_txn, parent)
+    })
+}
+
+/// [`truncate_closure_in_txn`] の、占有を取る前の確定済みスナップショットから求める版（`tenant::precheck_truncate_tables`。
+/// Issue #4675）。
+pub(crate) fn truncate_closure_in_src<R: crate::storage::read_source::ReadSource>(
+    src: &R,
+    tables: &[String],
+    behavior: super::DropBehavior,
+) -> std::result::Result<TruncateClosure, TruncateClosureError> {
+    truncate_closure_with(tables, behavior, |parent| {
+        super::referencing_foreign_keys_interruptible_in_src(src, parent)
+    })
+}
+
+/// 閉包の本体。`referencing` は表名から、その表を参照する FK の宣言を引く。
+fn truncate_closure_with(
+    tables: &[String],
+    behavior: super::DropBehavior,
+    referencing: impl Fn(&str) -> Result<Vec<(super::TableSchema, super::ForeignKeyDef)>>,
+) -> std::result::Result<TruncateClosure, TruncateClosureError> {
     let mut all: Vec<String> = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
     for t in tables {
@@ -107,8 +130,7 @@ pub(crate) fn truncate_closure_in_txn(
     while let Some(parent) = all.get(cursor).cloned() {
         cursor += 1;
         crate::interrupt::check_reason_at("truncate_closure").map_err(CatalogError::Interrupted)?;
-        let referencing = super::referencing_foreign_keys_interruptible_in_txn(write_txn, &parent)?;
-        let mut children: Vec<String> = referencing
+        let mut children: Vec<String> = referencing(&parent)?
             .into_iter()
             .map(|(child, _)| child.name)
             .filter(|name| *name != parent)

@@ -1572,4 +1572,6 @@ pub(crate) mod graph;
 pub(crate) mod membership_apply;
 
 #[cfg(test)]
+mod membership_preflight_tests;
+#[cfg(test)]
 mod tests;
