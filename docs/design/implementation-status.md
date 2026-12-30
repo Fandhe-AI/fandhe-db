@@ -4939,6 +4939,14 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: `sql_t40_up/sql4622_grouped_window_params.rs`・`wire_sql/wire_sql4622_grouped_window_params.rs`。
 - 依存・`unsafe`・公開 API・CI の変更なし。
 
+## Issue #4533: 相関の `ARRAY(SELECT ... unnest ... WITH ORDINALITY)`（SQL-62・SQL-67・RLS-10 ポインタ）
+
+- 外側は素の `SELECT`／JOIN を本文にした評価後射影形（`BufferedOrigin::ArraySubquery`）。内側の表は通常の走査で
+  項目ごとに 1 回読み、外側の行ごとに配列を組む（`sql/array_subquery.rs`・`sql/allowlist/array_subquery.rs`）。
+- テスト: `sql_t40_up/sql4533_array_subquery.rs`・`wire_sql/wire_srf_call_forms.rs`。照合:
+  `scripts/pg17_compare/srf_call_forms/array_subquery.scn`。
+- 記録先: `system-catalog-tenant-boundary.md`「P10 の実装（#4533）」。依存・`unsafe`・公開 API の変更なし。
+
 ## Issue #4532: 派生表の本文の `$n` と `NULL` の束縛（SQL-67・WIRE-12 ポインタ）
 
 - JOIN を本文に持つ派生表 1 つだけの `FROM` で、本文の `WHERE` の `<実表の列> = $n` を受理した。受理済みの位置と
@@ -4967,6 +4975,14 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 導入前のコミットのバイナリで作った固定 DB と期待値で、計算が変わらないことを固定した。
 - 記録先: [stored-definition-arithmetic.md](stored-definition-arithmetic.md)。残り（論理ダンプ・新しい定義の切り替え・一覧）の受け皿は #4647。
 - 依存・`unsafe`・CI の変更なし。
+
+## Issue #4656: マテリアライズド VIEW の所有者・権限を含む論理ダンプの復元（RECOVER-16 ポインタ）
+
+- 復元指示の relation の解決が表と VIEW だけを見ていたため、マテリアライズド VIEW の所有者・権限の指示が
+  `42704` になっていた。`GRANT` と同じ種別の判定（`relation_kind`）へ寄せた。列の権限の指示は拒否のまま。
+- テスト: `wire_cli/dump_users_cli.rs`・`table_rls/logical_dump_schema.rs`。
+- 記録先: `logical-dump.md` 第 15.6 節。
+- 依存・`unsafe`・公開 API・ダンプの形式・CI の変更なし。
 
 ## Issue #4532: JOIN の `WHERE` の定数の項と `LIKE $n`（SQL-67・WIRE-12 ポインタ）
 

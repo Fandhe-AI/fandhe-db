@@ -466,6 +466,8 @@ const SETTING_FUNCTIONS: [&str; 2] = ["set_config", "current_setting"];
 /// - `DISTINCT ON (...)` のキーと、その SELECT の `ORDER BY`（集合演算子・`;`・括弧の閉じで終わる）
 /// - [`SETTING_FUNCTIONS`] の引数。`SELECT` から同じ深さの `FROM` までに限り、同名の表・別名に
 ///   続く列の並びへ印を広げない
+/// - `ARRAY(SELECT ...)` の中。相関の `ARRAY`（`sql::allowlist::array_subquery`）が、裸の語と
+///   引用付きの列名を区別する
 ///
 /// 括弧の入れ子は内側へ引き継ぐ。1 回の走査（O(n)）。
 fn quoted_keyword_positions(tokens: &[Token]) -> Vec<bool> {
@@ -511,6 +513,8 @@ fn quoted_keyword_positions(tokens: &[Token]) -> Vec<bool> {
         match t {
             Token::Punct('(') => {
                 let inherited = opens_keys
+                    || (is_word(prev, "ARRAY")
+                        && matches!(tokens.get(i + 1), Some(Token::Keyword(Keyword::Select))))
                     || current.inherited
                     || current.in_order
                     || (current.in_select && is_setting_call(prev));

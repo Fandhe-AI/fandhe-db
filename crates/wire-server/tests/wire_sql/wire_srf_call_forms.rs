@@ -334,3 +334,46 @@ fn derived_outer_aggregates_describe_like_they_execute() {
     assert_eq!(read_command_complete(&mut s), "SELECT 1");
     read_ready_for_query(&mut s);
 }
+
+/// 相関 `ARRAY(SELECT ...)` は、`Describe` と実行で列名・型 OID・行が一致する（配列の型 OID は PostgreSQL と同じ）。
+#[test]
+fn correlated_array_subquery_describes_like_it_executes() {
+    let path = temp_db::unique_db_path("wire-srf-array-subquery");
+    let _guard = temp_db::CleanupGuard(path.clone());
+    let storage = Storage::open(&path).expect("open storage");
+    let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
+    let ctx =
+        PolicyContext::with_visibilities("tenant-a", [Visibility::Public, Visibility::Private])
+            .expect("valid tenant");
+    let mut session = engine::sql::mode::SessionState::default();
+    session.allow_ddl();
+    for sql in [
+        "CREATE TABLE o (id int PRIMARY KEY, keys smallint[])",
+        "CREATE TABLE c (cid int PRIMARY KEY, id int, k smallint, e text)",
+        "INSERT INTO o VALUES (1, '{8,7}')",
+        "INSERT INTO c VALUES (1, 1, 7, 'seven'), (2, 1, 8, 'eight')",
+    ] {
+        core.execute_sql_in_session(&ctx, &mut session, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let users = write_user_store_file(&[("alice", "tenant-a", "pw")]);
+    let addr = spawn_server_with_engine(&users, Arc::new(core));
+    let mut s = authenticate_to_ready_for_query(addr, "alice", "pw");
+
+    let sql =
+        "SELECT p.id, array(SELECT v FROM unnest(p.keys) WITH ORDINALITY u(v, n) ORDER BY u.n), \
+               array(SELECT e FROM unnest(p.keys) WITH ORDINALITY u(v, n) JOIN c AS q ON u.v = q.k \
+               WHERE q.id = p.id ORDER BY u.n) AS names FROM o AS p";
+    let columns =
+        [("id", OID_INT4), ("array", 1005), ("names", 1009)].map(|(n, o)| (n.to_string(), o));
+    assert_eq!(describe(&mut s, sql), columns);
+    send_simple_query(&mut s, &format!("{sql};"));
+    assert_eq!(read_row_description_with_oids(&mut s), columns);
+    let row = ["1", "{8,7}", "{eight,seven}"].map(|c| Some(c.to_string()));
+    assert_eq!(read_data_row(&mut s), row);
+    assert_eq!(read_command_complete(&mut s), "SELECT 1");
+    read_ready_for_query(&mut s);
+    let out = extended(&mut s, sql, &[]);
+    let kinds: Vec<u8> = out.iter().map(|m| m.0).collect();
+    assert_eq!(kinds, b"12TDC", "{sql}");
+}

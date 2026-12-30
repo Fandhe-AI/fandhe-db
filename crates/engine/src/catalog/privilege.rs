@@ -34,7 +34,8 @@ mod schema;
 pub(crate) use owner_change::NewOwnerRef;
 mod sequence;
 pub(crate) use apply::{
-    AclChangeError, AclFunctionRef, AclItem, AclRequest, AclScope, AclWarning, GranteeSpec,
+    relation_kind, AclChangeError, AclFunctionRef, AclItem, AclRequest, AclScope, AclWarning,
+    GranteeSpec, RelKind,
 };
 pub(crate) use default_acl::{put_default_acl_init_in_txn, put_default_acl_row_in_txn};
 #[allow(unused_imports)] // 判定側（`sql::object_privilege`・テスト）が使う。

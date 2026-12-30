@@ -9,6 +9,9 @@
 
 ### Changed
 
+- 選択リストの相関 `ARRAY(SELECT ... FROM unnest(<外側の配列列>) WITH ORDINALITY ... ORDER BY <序数>)`（Django の制約の内省の形）を受理した（Issue #4533・SQL-62・SQL-67 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P10 の実装（#4533）」）。公開 API の変更はない。
+  BREAKING CHANGE: この形の文は `0A000`・`42601`（外側が JOIN の形）でなく結果を返す。同じ形で名前・型・上限に誤りがある文は、`0A000`・`42601` でなく `42703`・`42P01`・`42883`・`42702`（`ORDER BY` が曖昧）・`42P10`（序数が範囲外）・`42501`（権限が無い）・`54000` になる。
+- 所有者や権限が記録されたマテリアライズドビューを含むテナントの論理ダンプが、書き出しは成功するのに復元（`dump-restore`）で `42704` になる誤りを直した（Issue #4656・RECOVER-16 ポインタ。[logical-dump.md](docs/design/logical-dump.md) §15.6）。ダンプの形式は変えていないため、修正前に書き出したダンプもそのまま復元できる。公開 API の変更はない。
 - JOIN を含む `SELECT` の `WHERE` の最上位の `AND` の要素で、定数 `true` と `<列> = NULL` を受理した。JOIN を本文に持つ派生表の本文の位置では `TEXT`・`VARCHAR` の列の `<列> LIKE $n` も受理する（Issue #4532・SQL-67・WIRE-12 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P9 の実装（#4532）」）。`true`・`null` という名前の列があれば、これまでどおり列として読む。公開 API の変更はない。
   BREAKING CHANGE: これらの文は `42703`・`42601` から結果を返すようになる。
 - 引用付きの `"current_date"`・`"current_time"`・`"current_timestamp"`・`"localtime"`・`"localtimestamp"` を、常に名前として読む（Issue #4636・SQL-37 ポインタ。範囲と PG17 との差は [datetime-scalar-functions.md](docs/design/datetime-scalar-functions.md)「実装記録（#4636）」）。同じ名前の表・別名・列は、SCHEMA 配下の表の作成と PL/pgSQL の変数名を含めて、ほかの名前と同じく扱う。裸の 5 語の読み方（値の位置は値、`GROUP BY`・`DISTINCT`・JOIN・`UPDATE ... FROM`・`MERGE` などの列名だけが入る位置は同名の列）は変えない。

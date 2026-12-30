@@ -242,6 +242,7 @@ pub(super) fn try_build(
         body: Box::new(body),
         outer,
         column_aliases,
+        array_subqueries: None,
         origin: BufferedOrigin::JoinWindow,
     })))
 }
