@@ -232,6 +232,9 @@ mod view_stored_quoted_keyword_tests;
 // 裸の `user` 等を名前として保存した定義の互換性（SQL-39・Issue #4609）。
 #[cfg(test)]
 mod session_word_stored_body_tests;
+// 日時の語と同じ綴りの名前・裸の値を持つ保存済みの本文（SQL-37・Issue #4636）。
+#[cfg(test)]
+mod time_word_stored_body_tests;
 // 別名なしの `CASE` を持つ保存済みビュー本文の互換性（SQL-26・Issue #4608）。
 #[cfg(test)]
 mod view_stored_case_name_tests;

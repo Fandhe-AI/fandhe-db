@@ -224,6 +224,9 @@ pub enum Token {
     /// 値の位置に裸で書かれた `current_user` 等。引用付きの語と名前の位置の語は [`Token::Ident`] のまま。
     /// 分類は [`crate::sql::session_word`] が字句解析の出口で 1 回だけ行い、保存済み本文の読み直しでは作らない。
     SessionValue(SessionWord),
+    /// 値の位置に裸で書かれた `current_date` 等の日時の語（中身は書かれた綴り）。引用付きの語と名前の
+    /// 位置の語は [`Token::Ident`] のまま。分類は [`crate::sql::session_word`]（SQL-37 のポインタ）。
+    TimeValue(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -296,7 +299,13 @@ pub(crate) fn render_tokens(tokens: &[Token]) -> Option<String> {
                 out.push_str(s);
                 out.push('"');
             }
-            Token::Ident(s) | Token::Number(s) => out.push_str(s),
+            // 日時の語と同じ綴りの名前は、裸で書くと値として読み直されるため引用する。
+            Token::Ident(s) if is_value_function_keyword(s) => {
+                out.push('"');
+                out.push_str(s);
+                out.push('"');
+            }
+            Token::Ident(s) | Token::Number(s) | Token::TimeValue(s) => out.push_str(s),
             Token::QuotedBoolWord(s) | Token::QuotedCollationName(s) => {
                 out.push('"');
                 out.push_str(s);
@@ -381,12 +390,10 @@ pub(crate) fn render_query_tokens(tokens: &[Token]) -> Option<String> {
                     Some(Token::Keyword(Keyword::From))
                 ) && query_parens.last() == Some(&true)
                     && !word(i.checked_sub(2), "DISTINCT");
-                // 保存する本文は値関数を持てないので、日時の語は常に名前。
-                let is_name = is_value_function_keyword(w)
-                    || (["null", "array", "default", "case"]
-                        .iter()
-                        .any(|k| w.eq_ignore_ascii_case(k))
-                        && (after_from || word(prev, "AS") || word(prev, "JOIN")));
+                let is_name = ["null", "array", "default", "case"]
+                    .iter()
+                    .any(|k| w.eq_ignore_ascii_case(k))
+                    && (after_from || word(prev, "AS") || word(prev, "JOIN"));
                 if let Some(slot) = out.get_mut(i).filter(|_| is_name) {
                     *slot = Token::QuotedNull(w.clone());
                 }
@@ -432,7 +439,7 @@ fn like_word(case_insensitive: bool) -> &'static str {
 ///
 /// 葉の外では、値の位置（[`session_word::value_positions`]）の語だけを [`Token::QuotedNull`] にして裸の
 /// リテラルと区別する。名前の位置の語は `Ident` へ戻すので、名前を読む走査はこの印を意識しない。
-/// `"array"`・`"default"`・`"case"`・`"current_date"` 等の印も、同じ分類で名前の位置から外す（印を残すと、
+/// `"array"`・`"default"`・`"case"` の印も、同じ分類で名前の位置から外す（印を残すと、
 /// 名前を読む走査が表や CTE を見落とし、同名の別の表を読む）。
 ///
 /// [`session_word::value_positions`]: super::session_word::value_positions
@@ -456,7 +463,10 @@ fn demote_unneeded_quoted_bool_words(tokens: &mut [Token], quoted: &[usize], inp
             _ => false,
         })
         .collect();
-    let values = super::session_word::value_positions(tokens, &candidates, quoted, input);
+    // 裸の日時の語は、位置の判定ではほかの語と同じに読む。
+    let words = time_words_as_names(tokens);
+    let values = super::session_word::value_positions(&words, &candidates, quoted, input);
+    drop(words);
     // 走査中に `tokens` を書き換えるため、文の頭だけを先に写す。
     let tokens_head = &tokens.get(..5).unwrap_or(tokens).to_vec();
     let demoted = |i: usize, word: String| {
@@ -618,41 +628,6 @@ pub(crate) fn has_case_name_marker(input: &str) -> bool {
         .starts_with(STORED_BODY_CASE_NAME_MARKER)
 }
 
-/// 旧版が引用なしで保存した `"current_date"` 等の列参照を引用付きトークンへ戻す
-/// （SQL-37・Issue #1586）。新版の保存本文（ビュー・CHECK）は列名位置で必ず引用付きにし、
-/// 値関数そのものは保存しない（CHECK は値関数を禁止）ため、保存本文中の未引用の値関数
-/// 予約語は旧形式の列参照とみなしてよい。再解析で式項へ化けて保存済み定義が壊れるのを防ぐ。
-/// 名前の位置の語は [`Token::Ident`] のまま残す（`quoted` は引用付き識別子の位置）。
-fn requote_legacy_value_function_columns(tokens: &mut [Token], quoted: &[usize], input: Input) {
-    let candidates: Vec<usize> = (0..tokens.len())
-        .filter(|&i| matches!(tokens.get(i), Some(Token::Ident(w)) if is_value_function_keyword(w)))
-        .collect();
-    for i in super::session_word::value_positions(tokens, &candidates, quoted, input) {
-        if let Some(slot) = tokens.get_mut(i) {
-            if let Token::Ident(w) = slot {
-                *slot = Token::QuotedNull(std::mem::take(w));
-            }
-        }
-    }
-}
-
-/// 保存した CHECK 述語の読み直し。CHECK は値関数を保存しないため、裸の `current_date` 等は列参照。
-/// 呼び出し元は `sql::allowlist::parse_check_predicate_text`。
-pub(crate) fn tokenize_stored_check(input: &str) -> Result<Vec<Token>, LexError> {
-    let mut quoted_at: Vec<usize> = Vec::new();
-    let mut tokens = tokenize_impl(
-        input,
-        false,
-        true,
-        false,
-        BareSessionWords::Names,
-        Input::Expression,
-        Some(&mut quoted_at),
-    )?;
-    requote_legacy_value_function_columns(&mut tokens, &quoted_at, Input::Expression);
-    Ok(tokens)
-}
-
 /// 永続化ビュー本文を再解析用にトークン化する（Issue #1526・PR #2297 指摘）。
 /// 旧版は WHERE 述語葉位置の列参照 `"true"`／`"false"` を引用なしで保存した（単純形・
 /// 評価後射影形の双方）。マーカーなしの本文はこの旧形式として扱い、述語葉位置の未引用
@@ -679,17 +654,16 @@ pub(crate) fn repinned_stored_view_body(input: &str) -> Option<String> {
 }
 
 fn tokenize_stored_view_body_pinned(input: &str) -> Result<(Vec<Token>, bool), LexError> {
-    let mut quoted_at: Vec<usize> = Vec::new();
+    // ビューの本文に値の語は保存されないため、裸の日時の語は以前の版が保存した列参照。
     let mut tokens = tokenize_impl(
         input,
         false,
         true,
         true,
-        BareSessionWords::Names,
+        BareWords::Names,
         Input::Statement,
-        Some(&mut quoted_at),
+        None,
     )?;
-    requote_legacy_value_function_columns(&mut tokens, &quoted_at, Input::Statement);
     if !input.starts_with(STORED_BODY_BOOL_LITERAL_MARKER) {
         for i in bare_bool_leaf_positions(&tokens) {
             if let Some(slot) = tokens.get_mut(i) {
@@ -710,7 +684,6 @@ pub(crate) fn alias_name_token(name: String) -> Token {
     if ["null", "array", "default"]
         .iter()
         .any(|w| name.eq_ignore_ascii_case(w))
-        || is_value_function_keyword(&name)
     {
         Token::QuotedNull(name)
     } else {
@@ -818,7 +791,7 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, LexError> {
         false,
         false,
         false,
-        BareSessionWords::Classify,
+        BareWords::Statement,
         Input::Statement,
         None,
     )
@@ -826,21 +799,12 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, LexError> {
 
 /// 本実装自身が描画した SQL（[`render_tokens`]・ビュー本文の正規化描画）の再字句解析。
 /// [`tokenize`] と同一だが、SCHEMA 配下の内部キーの引用形（`"#<id>.<name>"`）を受理する
-/// （利用者入力には使わない。Issue #1717）。`kind` は本文が問い合わせか式か。
+/// （利用者入力には使わない。Issue #1717）。`kind` は本文が問い合わせか式かで、引用付きの語の位置の判定に使う。
 pub(crate) fn tokenize_rendered(input: &str, kind: Input) -> Result<Vec<Token>, LexError> {
-    tokenize_impl(
-        input,
-        false,
-        false,
-        true,
-        BareSessionWords::Names,
-        kind,
-        None,
-    )
+    tokenize_impl(input, false, false, true, BareWords::Expression, kind, None)
 }
 
-/// 括弧なし SQL 値関数の予約語か（大小無視。SQL-37・Issue #1586。引用付きの同名識別子を
-/// 裸のキーワードと区別するために字句段で印付けする）。
+/// 括弧なし SQL 値関数の予約語か（大小無視。SQL-37）。
 pub(crate) fn is_value_function_keyword(s: &str) -> bool {
     [
         "current_timestamp",
@@ -863,28 +827,42 @@ pub fn tokenize_marked(input: &str) -> Result<Vec<Token>, LexError> {
         false,
         true,
         false,
-        BareSessionWords::Classify,
+        BareWords::Statement,
         Input::Statement,
         None,
     )
 }
 
 /// カタログに保存した式・述語の読み直し。[`tokenize_marked`] と同じだが、裸の `current_user` 等は
-/// 以前の版が保存した列・引数の参照なので [`Token::Ident`] のまま返す。
+/// 以前の版が保存した列・引数の参照なので [`Token::Ident`] のまま返す。日時の語は値。
 pub(crate) fn tokenize_stored_expression(input: &str) -> Result<Vec<Token>, LexError> {
     tokenize_impl(
         input,
         false,
         true,
         false,
-        BareSessionWords::Names,
+        BareWords::Expression,
+        Input::Expression,
+        None,
+    )
+}
+
+/// 保存した CHECK 述語の読み直し。CHECK は値の語を保存しないため、裸の語はすべて列の名前。
+/// 呼び出し元は `sql::allowlist::parse_check_predicate_text`。
+pub(crate) fn tokenize_stored_check(input: &str) -> Result<Vec<Token>, LexError> {
+    tokenize_impl(
+        input,
+        false,
+        true,
+        false,
+        BareWords::Names,
         Input::Expression,
         None,
     )
 }
 
 /// 引用付き `NULL` の [`Token::QuotedNull`] を `Token::Ident` へ戻す（引用情報を捨てる。
-/// 引用付きの SQL 値関数予約語と、値の位置の `"true"`／`"false"`／`"null"` は `QuotedNull` のまま残す）。
+/// 値の位置の `"true"`／`"false"`／`"null"` は `QuotedNull` のまま残す）。
 /// 問い合わせ（SELECT）の検証へ渡す前に使う。列を `Token::Ident` だけで探す走査（`unnest` の引数・LATERAL・JOIN の
 /// 窓と式など）が `"default"`・`"case"` を列と認めるため。予約語と区別が要る文には使わない
 /// （`sql::allowlist::demote_query_marks`）。
@@ -892,15 +870,9 @@ pub fn demote_quoted_null(tokens: Vec<Token>) -> Vec<Token> {
     tokens
         .into_iter()
         .map(|t| match t {
-            // 引用付きの SQL 値関数予約語（`"current_date"` 等。SQL-37・Issue #1586）は
-            // 引用情報を保持する（`Parser::new` が式項で列参照として扱うために必要。
-            // 引用付き `NULL` だけを `Ident` へ戻す）。3 語の印は字句段が値の位置だけに付けているので、
-            // 位置を判定し直さずに残す（ここでは印の無い引用付きの語、列 `"join"` 等が見えない）。
-            Token::QuotedNull(s)
-                if !is_value_function_keyword(&s)
-                    && !s.eq_ignore_ascii_case("ARRAY")
-                    && !is_literal_word(&s) =>
-            {
+            // 3 語の印は字句段が値の位置だけに付けているので、位置を判定し直さずに残す
+            // （ここでは印の無い引用付きの語、列 `"join"` 等が見えない）。
+            Token::QuotedNull(s) if !s.eq_ignore_ascii_case("ARRAY") && !is_literal_word(&s) => {
                 Token::Ident(s)
             }
             other => other,
@@ -914,12 +886,27 @@ pub(crate) fn demote_to_plain(tokens: Vec<Token>) -> Vec<Token> {
     tokens
         .into_iter()
         .map(|t| match t {
-            Token::QuotedNull(s) if !is_value_function_keyword(&s) && !is_literal_word(&s) => {
-                Token::Ident(s)
-            }
+            Token::QuotedNull(s) if !is_literal_word(&s) => Token::Ident(s),
             other => other,
         })
         .collect()
+}
+
+/// [`Token::TimeValue`] を `Ident` として見せる写し。`$n` の位置の判定のように語の形だけを調べる解析専用で、
+/// 返した列を構文解析へ渡してはならない（値が名前に変わる）。添字は変わらない。
+pub(crate) fn time_words_as_names(tokens: &[Token]) -> std::borrow::Cow<'_, [Token]> {
+    if !tokens.iter().any(|t| matches!(t, Token::TimeValue(_))) {
+        return std::borrow::Cow::Borrowed(tokens);
+    }
+    std::borrow::Cow::Owned(
+        tokens
+            .iter()
+            .map(|t| match t {
+                Token::TimeValue(w) => Token::Ident(w.clone()),
+                other => other.clone(),
+            })
+            .collect(),
+    )
 }
 
 /// [`tokenize`] の `$n` プレースホルダ対応版（Issue #935・WIRE-12・TASK-217）。
@@ -932,7 +919,7 @@ pub fn tokenize_with_params(input: &str) -> Result<Vec<Token>, LexError> {
         true,
         true,
         false,
-        BareSessionWords::Classify,
+        BareWords::Statement,
         Input::Statement,
         None,
     )
@@ -945,7 +932,7 @@ pub fn tokenize_with_params(input: &str) -> Result<Vec<Token>, LexError> {
 /// （`"into"` と `into` が同じ `Ident("into")`）、句のキーワードと列名・別名を `Token` だけでは
 /// 区別できない。PL/pgSQL 層はこの配列で「引用付きは常に識別子」として扱う。`Token` の定義と
 /// 既存の字句解析の結果は変えない（既存の呼び出し元は影響を受けない）。
-/// 裸の `current_user` 等は印を付けない（保存済みの本体では変数・列の名前。新しい本体での拒否は呼び出し元）。
+/// 裸の `current_user` 等と日時の語は印を付けない（呼び出し元が断片の種類に合わせて扱う）。
 /// `kind` は断片の種類で、引用付きの `"null"` 等が値の位置にあるかの読み始めを決める。
 pub(crate) fn tokenize_with_params_quoted(
     input: &str,
@@ -957,7 +944,7 @@ pub(crate) fn tokenize_with_params_quoted(
         true,
         true,
         false,
-        BareSessionWords::Names,
+        BareWords::Names,
         kind,
         Some(&mut quoted_at),
     )?;
@@ -979,7 +966,7 @@ pub(crate) fn tokenize_marked_quoted_at(input: &str) -> Result<(Vec<Token>, Vec<
         false,
         true,
         false,
-        BareSessionWords::Classify,
+        BareWords::Statement,
         Input::Statement,
         Some(&mut quoted_at),
     )?;
@@ -997,19 +984,21 @@ pub(crate) fn tokenize_with_params_quoted_at(
         true,
         true,
         false,
-        BareSessionWords::Classify,
+        BareWords::Statement,
         Input::Statement,
         Some(&mut quoted_at),
     )?;
     Ok((tokens, quoted_at))
 }
 
-/// 裸の `current_user` 等の扱い。
+/// 裸のセッションの語・日時の語の扱い。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BareSessionWords {
-    /// 利用者の文。値の位置の語を [`Token::SessionValue`] にする。
-    Classify,
-    /// 保存済みの本文。列・変数の名前として [`Token::Ident`] のまま返す。
+enum BareWords {
+    /// 利用者の文。値の位置の語を [`Token::SessionValue`]・[`Token::TimeValue`] にする。
+    Statement,
+    /// 式（保存式・宣言的な関数の本体など）。日時の語だけを値にする。
+    Expression,
+    /// 列・変数の名前として [`Token::Ident`] のまま返す。
     Names,
 }
 
@@ -1032,7 +1021,7 @@ fn tokenize_impl(
     allow_params: bool,
     mark_quoted_null: bool,
     allow_internal_keys: bool,
-    session_words: BareSessionWords,
+    bare_words: BareWords,
     input_kind: Input,
     quoted_out: Option<&mut Vec<usize>>,
 ) -> Result<Vec<Token>, LexError> {
@@ -1271,18 +1260,16 @@ fn tokenize_impl(
                 || content.eq_ignore_ascii_case("null")
             {
                 tokens.push(Token::QuotedBoolWord(content.to_string()));
-            } else if (mark_quoted_null
+            } else if mark_quoted_null
                 && (content.eq_ignore_ascii_case("ARRAY")
                     || content.eq_ignore_ascii_case("DEFAULT")
                     // 引用付き `"case"` は SET 右辺で `CASE WHEN ...` の開始と区別して列参照にする（Issue #3351）。
                     || content.eq_ignore_ascii_case("CASE")
                     || (is_create_function_head(&tokens)
-                        && (is_clause_word(content) || is_standard_body_started(&tokens)))))
-                || is_value_function_keyword(content)
+                        && (is_clause_word(content) || is_standard_body_started(&tokens))))
             {
                 // 引用付きの `NULL`・`DEFAULT`（`VALUES` 要素の `DEFAULT` キーワードと区別する。
-                // SQL-50・Issue #1730）・`ARRAY`（配列コンストラクタと区別する。TABLE-35・Issue #1602）・
-                // SQL 値関数予約語（`"current_date"` 等。SQL-37・Issue #1586）は
+                // SQL-50・Issue #1730）・`ARRAY`（配列コンストラクタと区別する。TABLE-35・Issue #1602）は
                 // 裸のキーワードと区別するため専用トークンにする（`Parser::new` が `Ident` へ
                 // 戻しつつ位置を記録し、式項では列参照として扱う）。
                 tokens.push(Token::QuotedNull(content.to_string()));
@@ -1610,9 +1597,14 @@ fn tokenize_impl(
                 }
             }
             let is_collate = word.eq_ignore_ascii_case("collate");
-            if session_words == BareSessionWords::Classify
-                && SessionWord::from_word(&word).is_some()
-            {
+            let candidate = match bare_words {
+                BareWords::Statement => {
+                    SessionWord::from_word(&word).is_some() || is_value_function_keyword(&word)
+                }
+                BareWords::Expression => is_value_function_keyword(&word),
+                BareWords::Names => false,
+            };
+            if candidate {
                 session_at.push(tokens.len());
             }
             match keyword_from_str(&word) {
@@ -1632,7 +1624,11 @@ fn tokenize_impl(
         });
     }
 
-    crate::sql::session_word::mark_values(&mut tokens, &session_at, &quoted_at);
+    let bare_kind = match bare_words {
+        BareWords::Expression => Input::Expression,
+        BareWords::Statement | BareWords::Names => Input::Statement,
+    };
+    crate::sql::session_word::mark_values(&mut tokens, &session_at, &quoted_at, bare_kind);
     demote_unneeded_quoted_bool_words(&mut tokens, &quoted_at, input_kind);
     if let Some(out) = quoted_out {
         *out = quoted_at;
@@ -2398,7 +2394,7 @@ mod tests {
             (r#"ALTER TABLE {w} RENAME COLUMN {w} TO q"#, 0),
             (r#"GRANT SELECT ({w}) ON {w} TO {w}"#, 0),
             (r#"SAVEPOINT {w}"#, 0),
-            // 式の中の関数呼び出しは、裸の `localtime(1)`・`array(...)` と区別する。
+            // 式の中の関数呼び出しは、裸の `array(...)` と区別する。
             (r#"SELECT {w}(1) FROM {w}"#, 1),
             (r#"DELETE FROM t USING OPERATION_ID {w}"#, 1),
             // 予約語だけを受ける位置。印が無いと裸の `DEFAULT`・`NULL`・`TRUE` として実行する。
@@ -2464,9 +2460,13 @@ mod tests {
                 }
                 let sql = template.replace("{w}", &format!("\"{word}\""));
                 for (path, tokens_of) in paths.iter().enumerate() {
-                    // 印を付けない字句解析では、`"array"`・`"default"`・`"case"` は常に普通の名前。
-                    let unmarked = ["array", "default", "case"].contains(&word);
-                    let want = if path == 0 && unmarked { 0 } else { want };
+                    // 引用付きの日時の語は常に普通の名前。印を付けない字句解析では、`"array"`・`"default"`・`"case"` も。
+                    let unmarked = path == 0 && ["array", "default", "case"].contains(&word);
+                    let want = if unmarked || is_value_function_keyword(word) {
+                        0
+                    } else {
+                        want
+                    };
                     let marked = tokens_of(&sql)
                         .iter()
                         .filter(|t| matches!(t, Token::QuotedNull(_) | Token::QuotedBoolWord(_)))

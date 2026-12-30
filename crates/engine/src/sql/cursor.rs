@@ -1963,7 +1963,7 @@ mod tests {
 
     #[test]
     fn quoted_value_function_names_are_accepted_as_cursor_names() {
-        // 引用付きの値関数予約語は、カーソル名位置では普通の識別子として受理する。
+        // 引用付きの日時の語は名前で、カーソル名位置でも受理する。
         let toks = |sql: &str| crate::sql::lexer::tokenize_marked(sql).expect("tokenize");
         let stmt = validate_close_tokens(&toks("CLOSE \"current_date\"")).expect("close");
         assert_eq!(

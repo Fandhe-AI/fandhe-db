@@ -930,6 +930,7 @@ fn first_sql_refs(b: &Body) -> usize {
 }
 
 #[test]
+// intentional: docs/design/plpgsql-subset.md
 fn reserved_names_are_rejected_at_declaration() {
     // PL/pgSQL の予約語は 42601、SQL の予約語（`true`・`false`・`null` を含む）は 0A000。引用付きでも同じ。
     for name in [
@@ -966,14 +967,8 @@ fn reserved_names_are_rejected_at_declaration() {
             "0A000",
             "for {name}"
         );
-        let special = [
-            "true",
-            "false",
-            "default",
-            "array",
-            "current_date",
-            "current_timestamp",
-        ];
+        // 日時の語は、引用すれば変数名にできる（SQL-37 のポインタ）。
+        let special = ["true", "false", "default", "array"];
         let quoted = code_result(&format!("DECLARE \"{name}\" int; BEGIN NULL; END"));
         assert_eq!(quoted.is_err(), special.contains(&name), "quoted {name}");
     }

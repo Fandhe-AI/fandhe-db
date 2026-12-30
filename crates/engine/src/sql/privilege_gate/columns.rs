@@ -175,7 +175,10 @@ fn finish(set: BTreeSet<String>) -> ColumnDemand {
 /// トークンが列名として参照しうる文字列（識別子系のトークンだけ。キーワードは構造語で列名にならない）。
 fn ident_names(tok: &Token) -> Vec<&str> {
     match tok {
-        Token::Ident(s) | Token::QuotedNull(s) | Token::QuotedBoolWord(s) => vec![s.as_str()],
+        // 裸の日時の語は名前として読む位置があるため、列名の候補に数える（上位近似）。
+        Token::Ident(s) | Token::TimeValue(s) | Token::QuotedNull(s) | Token::QuotedBoolWord(s) => {
+            vec![s.as_str()]
+        }
         Token::QualifiedIdent { qualifier, name } => vec![qualifier.as_str(), name.as_str()],
         _ => Vec::new(),
     }

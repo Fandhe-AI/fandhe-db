@@ -47,9 +47,19 @@ fn render_predicates_with(predicates: &[WherePredicate], consts: bool) -> String
         .join(" AND ")
 }
 
+/// 述語の列名の描画。日時の語と同じ綴りの列は、値として読み直されないよう引用する。
+fn column_ref(column: &str) -> std::borrow::Cow<'_, str> {
+    if crate::sql::lexer::is_value_function_keyword(column) {
+        std::borrow::Cow::Owned(format!("\"{column}\""))
+    } else {
+        std::borrow::Cow::Borrowed(column)
+    }
+}
+
 fn render_predicate(predicate: &WherePredicate, consts: bool) -> String {
     match predicate {
         WherePredicate::Equality { column, value } => {
+            let column = column_ref(column);
             format!("{column} = '{}'", escape_literal(value))
         }
         WherePredicate::Prefix {
@@ -59,17 +69,19 @@ fn render_predicate(predicate: &WherePredicate, consts: bool) -> String {
         } => {
             let kw = if *case_insensitive { "ILIKE" } else { "LIKE" };
             let lhs_sql = match lhs.as_bare_column() {
-                Some(column) => column.to_string(),
+                Some(column) => column_ref(column).into_owned(),
                 None => render_expr(lhs),
             };
             format!("{lhs_sql} {kw} '{}'", escape_literal(pattern))
         }
         WherePredicate::PredicateCall { name } => format!("{name}()"),
         WherePredicate::BoolEquality { column, value } => {
+            let column = column_ref(column);
             format!("{column} = {}", if *value { "true" } else { "false" })
         }
         WherePredicate::BoolColumn { column } => render_column_operand(column),
         WherePredicate::Compare { column, op, value } => {
+            let column = column_ref(column);
             format!(
                 "{column} {} '{}'",
                 compare_op_str(*op),
@@ -86,9 +98,11 @@ fn render_predicate(predicate: &WherePredicate, consts: bool) -> String {
                 .map(|v| format!("'{}'", escape_literal(v)))
                 .collect::<Vec<_>>()
                 .join(", ");
+            let column = column_ref(column);
             format!("{column} IN ({items})")
         }
         WherePredicate::Between { column, low, high } => {
+            let column = column_ref(column);
             format!(
                 "{column} BETWEEN '{}' AND '{}'",
                 escape_literal(low),
@@ -96,6 +110,7 @@ fn render_predicate(predicate: &WherePredicate, consts: bool) -> String {
             )
         }
         WherePredicate::IsNull { column, negated } => {
+            let column = column_ref(column);
             if *negated {
                 format!("{column} IS NOT NULL")
             } else {

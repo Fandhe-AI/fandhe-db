@@ -126,13 +126,12 @@ pub(super) const SQL_RESERVED: &[&str] = &[
 ];
 
 /// 二重引用符付きでも専用トークン（`QuotedBoolWord`・`QuotedNull`）になり、変数参照として分類できない語
-/// （SQL 字句解析が引用付きの `true`・`false`・`null`・`array`・`default`・SQL 値関数予約語を区別して
-/// 印付けする）。引用付きの宣言でも拒否する（fail-closed）。
+/// （SQL 字句解析が引用付きの `true`・`false`・`null`・`array`・`default` を区別して印付けする）。
+/// 引用付きの宣言でも拒否する（fail-closed）。
 fn is_lexer_special_word(name: &str) -> bool {
     ["true", "false", "null", "array", "default"]
         .iter()
         .any(|w| name.eq_ignore_ascii_case(w))
-        || crate::sql::lexer::is_value_function_keyword(name)
 }
 
 /// 宣言できない名前なら `0A000`（エラー文言に名前は含めない）。引用なしでは [`SQL_RESERVED`] の全語、
@@ -333,26 +332,49 @@ impl Fragment {
     }
 }
 
+/// 裸の語を分類するときに断片を読む位置の種類。
+fn fragment_input(kind: Fragment) -> crate::sql::session_word::Input {
+    use crate::sql::session_word::Input;
+    match kind {
+        Fragment::Expr => Input::Expression,
+        Fragment::Sql | Fragment::Perform => Input::Statement,
+    }
+}
+
+/// 引用付き識別子の位置（昇順）。
+fn quoted_positions(q: &[bool]) -> Vec<usize> {
+    (0..q.len())
+        .filter(|i| q.get(*i).copied().unwrap_or(false))
+        .collect()
+}
+
+/// 引用なしの語のうち `is_word` に当たるものの位置（昇順）。
+fn bare_words(t: &[Token], q: &[bool], is_word: impl Fn(&str) -> bool) -> Vec<usize> {
+    t.iter()
+        .enumerate()
+        .filter(|(i, t)| {
+            matches!(t, Token::Ident(w) if is_word(w)) && !q.get(*i).copied().unwrap_or(false)
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
 /// 埋め込みの断片 `t` が、値の位置に裸の `current_user` 等を持つか。
 fn has_session_value(t: &[Token], q: &[bool], kind: Fragment) -> bool {
     use crate::sql::session_word::{value_positions, SessionWord};
-    let input = match kind {
-        Fragment::Expr => Input::Expression,
-        Fragment::Sql | Fragment::Perform => Input::Statement,
-    };
-    let quoted: Vec<usize> = (0..q.len())
-        .filter(|i| q.get(*i).copied().unwrap_or(false))
-        .collect();
-    let candidates: Vec<usize> = t
-        .iter()
-        .enumerate()
-        .filter(|(i, t)| {
-            matches!(t, Token::Ident(w) if SessionWord::from_word(w).is_some())
-                && !q.get(*i).copied().unwrap_or(false)
-        })
-        .map(|(i, _)| i)
-        .collect();
-    !value_positions(t, &candidates, &quoted, input).is_empty()
+    let candidates = bare_words(t, q, |w| SessionWord::from_word(w).is_some());
+    !value_positions(t, &candidates, &quoted_positions(q), fragment_input(kind)).is_empty()
+}
+
+/// 値の位置の裸の日時の語を [`Token::TimeValue`] にする。
+fn mark_time_values(t: &mut [Token], q: &[bool], kind: Fragment) {
+    let candidates = bare_words(t, q, crate::sql::lexer::is_value_function_keyword);
+    crate::sql::session_word::mark_values(
+        t,
+        &candidates,
+        &quoted_positions(q),
+        fragment_input(kind),
+    );
 }
 
 fn sql_tokens(text: &str, kind: Fragment) -> Result<QTokens, SqlSurfaceError> {
@@ -381,6 +403,7 @@ impl<'a> Parser<'a> {
         if self.opts.reject_session_values && has_session_value(&t, &q, kind) {
             return Err(crate::sql::allowlist::session_value_not_here());
         }
+        mark_time_values(&mut t, &q, kind);
         Ok((t, q))
     }
 

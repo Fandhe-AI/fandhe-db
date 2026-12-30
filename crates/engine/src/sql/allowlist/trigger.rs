@@ -163,6 +163,16 @@ pub(crate) fn validate_when_tokens(tokens: &[Token]) -> Result<(), SqlSurfaceErr
                     "trigger WHEN conditions must reference columns as NEW.<column> or OLD.<column>",
                 ));
             }
+            // 値の位置の裸の語は、型名の位置の判定に関係なく拒否する。文言は裸の語・呼び出しの形で分ける。
+            Token::TimeValue(_) => {
+                let detail = if matches!(tokens.get(i + 1), Some(Token::Punct('('))) {
+                    "trigger WHEN conditions may only call built-in functions"
+                } else {
+                    "trigger WHEN conditions must reference columns as NEW.<column> or OLD.<column>"
+                };
+                return Err(SqlSurfaceError::feature_not_supported(detail));
+            }
+            Token::SessionValue(_) => return Err(super::session_value_not_here()),
             Token::Ident(name) => {
                 let is_call = matches!(tokens.get(i + 1), Some(Token::Punct('(')));
                 if ["WITH", "VALUES", "TABLE"]

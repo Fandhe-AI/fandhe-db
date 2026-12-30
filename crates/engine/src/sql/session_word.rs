@@ -1,13 +1,14 @@
-//! 裸の `current_user`・`session_user`・`user`・`current_role`・`current_catalog` の位置の分類。
+//! 裸の `current_user` 等と日時の語（`current_date` 等）の位置の分類。
 //! 引用付きの `"true"`・`"false"`・`"null"` を列参照として読む位置の判定（`sql::lexer`）にも使う。
 //!
-//! 字句解析の出口で 1 回だけ走り、値の位置にある語を [`Token::SessionValue`] へ置き換える。引用付きの語と
-//! 名前の位置の語は [`Token::Ident`] のまま残るので、名前を読む処理はこの 5 語を意識しない。
+//! 字句解析の出口で 1 回だけ走り、値の位置にある語を [`Token::SessionValue`]・[`Token::TimeValue`] へ
+//! 置き換える。引用付きの語と名前の位置の語は [`Token::Ident`] のまま残るので、名前を読む処理は意識しない。
 //!
 //! 誤りの向きは非対称にする。名前とみなすのは値が来られない位置だけで、迷う位置は値に倒す。
-//! `SessionValue` を読まない構文は拒否になり、同名の列の値を黙って返すことが無い。
+//! 値のトークンを読まない構文は拒否になり、同名の列の値を黙って返すことが無い。
 
 use super::lexer::{Keyword, Token};
+use super::udf_call::ValueFunctionKind;
 
 /// セッションの識別情報を返す語。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -59,7 +60,7 @@ pub(crate) enum Input {
     SelectList,
 }
 
-/// `candidates`（裸の 5 語、または引用付きの `"true"` 等の位置。昇順）のうち、値の位置にあるものを返す。
+/// `candidates`（分類する裸の語、または引用付きの `"true"` 等の位置。昇順）のうち、値の位置にあるものを返す。
 /// `quoted` は二重引用符付き識別子の位置（昇順）で、句の語として読まない。
 pub(crate) fn value_positions(
     tokens: &[Token],
@@ -73,18 +74,24 @@ pub(crate) fn value_positions(
     Walker::new(Words { tokens, quoted }, candidates).run(input)
 }
 
-/// 値の位置の語を [`Token::SessionValue`] に置き換える。
-pub(crate) fn mark_values(tokens: &mut [Token], candidates: &[usize], quoted: &[usize]) {
-    for i in value_positions(tokens, candidates, quoted, Input::Statement) {
-        if let Some(slot) = tokens.get_mut(i) {
-            let word = match slot {
-                Token::Ident(w) => SessionWord::from_word(w),
-                _ => None,
-            };
-            if let Some(word) = word {
-                *slot = Token::SessionValue(word);
-            }
-        }
+/// 値の位置の語を [`Token::SessionValue`]・[`Token::TimeValue`] に置き換える。
+pub(crate) fn mark_values(
+    tokens: &mut [Token],
+    candidates: &[usize],
+    quoted: &[usize],
+    input: Input,
+) {
+    for i in value_positions(tokens, candidates, quoted, input) {
+        let Some(slot) = tokens.get_mut(i) else {
+            continue;
+        };
+        let Token::Ident(w) = slot else {
+            continue;
+        };
+        *slot = match SessionWord::from_word(w) {
+            Some(word) => Token::SessionValue(word),
+            None => Token::TimeValue(std::mem::take(w)),
+        };
     }
 }
 
@@ -542,11 +549,23 @@ impl<'a> Walker<'a> {
         }
     }
 
+    /// `i` の語が `(<数値>)` で精度を取る形か。
+    fn precision_at(&self, i: usize) -> bool {
+        let takes_precision = self.w.word(i).is_some_and(|w| {
+            ValueFunctionKind::from_keyword(&w.to_ascii_lowercase())
+                .is_some_and(ValueFunctionKind::accepts_precision)
+        });
+        takes_precision
+            && matches!(self.w.get(i.saturating_add(2)), Some(Token::Number(_)))
+            && self.w.punct(i.saturating_add(3), ')')
+    }
+
     /// 位置 `i` の候補の語が名前か。
     fn is_name(&self, i: usize) -> bool {
         let next = i.saturating_add(1);
         // `USING OPERATION_ID <値>`。引用付きの `"null"` を、指定なしを表す裸の `NULL` と区別する。
-        if self.w.prev_any(i, &["OPERATION_ID"])
+        if self.w.word(i).is_none()
+            && self.w.prev_any(i, &["OPERATION_ID"])
             && i.checked_sub(2).is_some_and(|p| self.w.is(p, "USING"))
         {
             return false;
@@ -555,19 +574,14 @@ impl<'a> Walker<'a> {
         if self.expects_reserved_word(i, f) {
             return false;
         }
-        // 関数呼び出しの名前。
-        if self.w.punct(next, '(') || self.w.as_paren_at(next) {
-            // 式の中の引用付きの `"localtime"(1)`・`"array"(...)` は、裸で書くと値の構文になるので引用の印を残す。
-            // 保存した本文の読み直しでは、同じ語が印の無い `Ident` で来る。
+        // 関数呼び出しの名前。精度を取る日時の語の `(<数値>)` は値。
+        if (self.w.punct(next, '(') && !self.precision_at(i)) || self.w.as_paren_at(next) {
+            // 式の中の引用付きの `"array"(...)` は、裸で書くと値の構文になるので引用の印を残す。
             let reads_as_value = matches!(
                 f.state,
                 State::Expr | State::DdlExpr | State::Set { target: false }
             ) && self.w.punct(next, '(')
-                && match self.w.get(i) {
-                    Some(Token::QuotedNull(_)) => true,
-                    Some(Token::Ident(w)) => SessionWord::from_word(w).is_none(),
-                    _ => false,
-                }
+                && matches!(self.w.get(i), Some(Token::QuotedNull(_)))
                 && !self.w.prev_any(i, &NAME_INTRODUCERS);
             return !reads_as_value;
         }
@@ -583,10 +597,8 @@ impl<'a> Walker<'a> {
             return true;
         }
         match f.state {
-            // 裸の `current_user` 等だけが式。ほかの語はここに裸では書けず、引用付きの列の名前になる。
-            State::Expr if f.conflict_target => {
-                self.w.word(i).and_then(SessionWord::from_word).is_none()
-            }
+            // 裸の `current_user`・`current_date` 等は式で、引用付きの語は列の名前になる。
+            State::Expr if f.conflict_target => self.w.word(i).is_none(),
             State::Expr | State::DdlExpr | State::Start => false,
             // 名前は CTE の名前と、`SEARCH`・`CYCLE` 句の列の名前だけ。`CYCLE` 句の `TO <定数> DEFAULT <定数>` は、
             // 定数も `DEFAULT` も名前ではない。
@@ -1189,6 +1201,38 @@ mod tests {
                 assert_eq!(got, want, "{text}");
             }
         }
+    }
+
+    /// 日時の語は、値・名前・精度つき・呼び出しの形で分類が決まる（SQL-37 のポインタ）。
+    #[test]
+    fn time_words_follow_the_position() {
+        let classify = |tokens: Vec<Token>| -> String {
+            tokens
+                .iter()
+                .filter_map(|t| match t {
+                    Token::TimeValue(_) => Some('V'),
+                    Token::Ident(w) if w.eq_ignore_ascii_case("localtime") => Some('N'),
+                    _ => None,
+                })
+                .collect()
+        };
+        for (sql, want) in [
+            ("SELECT localtime", "V"),
+            ("SELECT LOCALTIME(3)", "V"),
+            ("SELECT localtime(99)", "V"),
+            ("SELECT localtime()", "N"),
+            ("SELECT localtime(a) FROM t", "N"),
+            ("SELECT \"localtime\", localtime FROM t", "NV"),
+            ("SELECT x AS localtime FROM localtime", "NN"),
+            ("UPDATE localtime SET localtime = localtime", "NNV"),
+            ("localtime", "N"),
+        ] {
+            assert_eq!(classify(tokenize(sql).expect("tokenize")), want, "{sql}");
+        }
+        // 保存式は先頭の 1 語でも値。
+        let rendered =
+            crate::sql::lexer::tokenize_rendered("localtime", Input::Expression).expect("tokenize");
+        assert_eq!(classify(rendered), "V");
     }
 
     #[test]
