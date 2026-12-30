@@ -6,8 +6,8 @@
 use crate::backup_cli::ChildGuard;
 use crate::common;
 use crate::dump_cli::{
-    assert_no_temp_leftovers, assert_restore_rejected, code, dir_of, dump_args, header, read_text,
-    run, s, stderr, write_dump_with,
+    assert_no_temp_leftovers, assert_redump_matches, assert_restore_rejected, code, dir_of,
+    dump_args, header, read_text, run, s, stderr, write_dump_with,
 };
 
 use std::io::Write;
@@ -205,6 +205,193 @@ fn users_file_database_round_trips_with_roles_and_privileges() {
     let mut a = common::authenticate_to_ready_for_query(addr, "alice", "pw");
     exec_ok(&mut a, "CREATE TABLE after_restore (id BIGINT PRIMARY KEY)");
     drop(a);
+    drop(g);
+}
+
+/// 文を実行し、成功なら DataRow の本文の列、失敗なら SQLSTATE を返す（行の値まで比べる観測）。
+fn query(stream: &mut std::net::TcpStream, sql: &str) -> Result<Vec<Vec<u8>>, String> {
+    common::send_simple_query(stream, sql);
+    let mut rows = Vec::new();
+    let mut failed: Option<String> = None;
+    loop {
+        let (ty, body) = common::read_message(stream);
+        match ty {
+            b'D' => rows.push(body),
+            b'E' => {
+                let mut state = String::new();
+                for field in body.split(|b| *b == 0) {
+                    if let Some((b'C', rest)) = field.split_first() {
+                        state = String::from_utf8_lossy(rest).into_owned();
+                    }
+                }
+                failed = Some(state);
+            }
+            b'Z' => return failed.map_or(Ok(rows), Err),
+            _ => {}
+        }
+    }
+}
+
+/// `role` が `alice` なら `alice`、ほかのロールなら `bob` で接続して `SET ROLE` で現在ロールを切り替える。
+/// DDL 権限を持つ `alice` は `SET ROLE` の後も所有者相当のままで、users ファイル由来の利用者は本人の間
+/// 全権限を持つ。このため権限の可否は、DDL 権限の無い `bob` が SQL で作ったロールへ切り替えて観測する。
+fn connect_as(addr: std::net::SocketAddr, role: &str) -> std::net::TcpStream {
+    let user = if role == "alice" { "alice" } else { "bob" };
+    let mut c = common::authenticate_to_ready_for_query(addr, user, "pw");
+    if role != "alice" {
+        exec_ok(&mut c, &format!("SET ROLE {role}"));
+    }
+    c
+}
+
+/// matview の観測（ロール・文・期待。`Ok` は行数、`Err` は SQLSTATE）。元の DB と復元先の両方で、
+/// この順に流す。`REFRESH` は状態を変えるので、同じ順で流すことが比較の前提になる。
+/// `rd` は SELECT を受けた側、`mt` は `md`・`mn` の表の権限と再付与を受けた側、`ow` は `m3` の所有者。
+const MATVIEW_PROBES: &[(&str, &str, Result<usize, &str>)] = &[
+    // 実体化の状態と行（`WITH NO DATA` のままのものは 55000）。
+    ("alice", "SELECT id, v FROM m ORDER BY id", Ok(2)),
+    ("alice", "SELECT id, v FROM s1.m2 ORDER BY id", Ok(1)),
+    ("alice", "SELECT id FROM m3 ORDER BY id", Ok(2)),
+    ("alice", "SELECT id FROM mv ORDER BY id", Ok(2)),
+    ("alice", "SELECT id FROM mn ORDER BY id", Err("55000")),
+    // 依存（DROP は拒否されて何も変えない）。
+    ("alice", "DROP TABLE t", Err("2BP01")),
+    ("alice", "DROP TABLE s1.u", Err("2BP01")),
+    ("alice", "DROP MATERIALIZED VIEW m", Err("2BP01")),
+    ("alice", "DROP VIEW vt", Err("2BP01")),
+    // SELECT の可否（直接の GRANT・再付与・PUBLIC・所有者・既定権限）。
+    ("rd", "SELECT id, v FROM m ORDER BY id", Ok(2)),
+    ("rd", "SELECT id, v FROM s1.m2 ORDER BY id", Ok(1)),
+    ("rd", "SELECT id FROM mv ORDER BY id", Err("42501")),
+    ("rd", "SELECT id FROM m3 ORDER BY id", Err("42501")),
+    ("rd", "SELECT id FROM md ORDER BY id", Ok(2)),
+    ("rd", "SELECT id FROM mn ORDER BY id", Err("55000")),
+    ("mt", "SELECT id, v FROM s1.m2 ORDER BY id", Ok(1)),
+    ("mt", "SELECT id, v FROM m ORDER BY id", Err("42501")),
+    ("mt", "SELECT id FROM md ORDER BY id", Ok(2)),
+    ("ow", "SELECT id FROM m3 ORDER BY id", Ok(2)),
+    ("ow", "SELECT id, v FROM s1.m2 ORDER BY id", Err("42501")),
+    // REFRESH は DDL 権限を要し、matview の所有者・`MAINTAIN` は見ない（`role-privilege-model.md` の既知の差）。
+    ("rd", "REFRESH MATERIALIZED VIEW m", Err("42501")),
+    ("mt", "REFRESH MATERIALIZED VIEW mn", Err("42501")),
+    ("ow", "REFRESH MATERIALIZED VIEW m3", Err("42501")),
+    ("alice", "REFRESH MATERIALIZED VIEW m3", Ok(0)),
+    ("alice", "REFRESH MATERIALIZED VIEW mn", Ok(0)),
+    ("alice", "SELECT id FROM mn ORDER BY id", Ok(2)),
+    // 一意索引が戻っていること（`CONCURRENTLY` は一意索引を要する）。
+    ("alice", "REFRESH MATERIALIZED VIEW CONCURRENTLY m", Ok(0)),
+    (
+        "alice",
+        "REFRESH MATERIALIZED VIEW CONCURRENTLY m3",
+        Err("55000"),
+    ),
+];
+
+/// 観測を流し、期待どおりであることを確かめたうえで、行の値を含む結果を返す。
+fn probe_matviews(addr: std::net::SocketAddr) -> Vec<Result<Vec<Vec<u8>>, String>> {
+    MATVIEW_PROBES
+        .iter()
+        .map(|(role, sql, want)| {
+            let got = query(&mut connect_as(addr, role), sql);
+            let shape = got.as_ref().map(Vec::len).map_err(String::as_str);
+            assert_eq!(shape, *want, "{role}: {sql}");
+            got
+        })
+        .collect()
+}
+
+/// ロールを束縛した接続で作った matview（所有者・表の権限・再付与・PUBLIC・既定権限・SCHEMA 配下・索引・
+/// matview と VIEW を読む matview・`WITH NO DATA`）が `dump` → `dump-restore` で往復する（Issue #4656・
+/// RECOVER-16 ポインタ）。
+#[test]
+fn matviews_created_by_bound_roles_round_trip_with_owners_and_privileges() {
+    let fx = common::TempFixtureDir::new("dump-users-matview");
+    let users = fx.users_path_str();
+    let db = fx.db_path_str();
+    let dir = dir_of(&db);
+    write_store(&users, &[("alice", "tenant-a"), ("bob", "tenant-a")]);
+    {
+        let (g, addr) = spawn_server(&users, &db);
+        let mut a = connect_as(addr, "alice");
+        for sql in [
+            "CREATE ROLE rd NOLOGIN",
+            "CREATE ROLE mt NOLOGIN",
+            "CREATE ROLE ow NOLOGIN",
+            "GRANT rd TO bob",
+            "GRANT mt TO bob",
+            "GRANT ow TO bob",
+            "CREATE TABLE t (id BIGINT PRIMARY KEY, v TEXT)",
+            "INSERT INTO t (id, v) VALUES (1, 'one'), (2, 'two')",
+            "CREATE SCHEMA s1",
+            "CREATE TABLE s1.u (id BIGINT PRIMARY KEY, v TEXT)",
+            "INSERT INTO s1.u (id, v) VALUES (3, 'three')",
+            "CREATE MATERIALIZED VIEW m AS SELECT id, v FROM t",
+            "CREATE MATERIALIZED VIEW s1.m2 AS SELECT id, v FROM s1.u",
+            "CREATE MATERIALIZED VIEW m3 AS SELECT id FROM m",
+            "CREATE VIEW vt AS SELECT id FROM t",
+            "CREATE MATERIALIZED VIEW mv AS SELECT id FROM vt",
+            "CREATE MATERIALIZED VIEW mn AS SELECT id FROM t WITH NO DATA",
+            "CREATE UNIQUE INDEX m_id ON m (id)",
+            "CREATE INDEX m_v ON m (v)",
+            "CREATE INDEX m2_v ON s1.m2 (v)",
+            "ALTER DEFAULT PRIVILEGES FOR ROLE alice GRANT SELECT ON TABLES TO rd",
+            "CREATE MATERIALIZED VIEW md AS SELECT id FROM t",
+            "ALTER DEFAULT PRIVILEGES FOR ROLE alice REVOKE SELECT ON TABLES FROM rd",
+            "GRANT SELECT ON m TO rd",
+            "GRANT USAGE ON SCHEMA s1 TO rd",
+            "GRANT USAGE ON SCHEMA s1 TO mt",
+            "GRANT USAGE ON SCHEMA s1 TO ow",
+            "GRANT SELECT ON s1.m2 TO rd WITH GRANT OPTION",
+            "GRANT ALL ON md TO mt",
+            "GRANT MAINTAIN ON mn TO mt",
+            "GRANT SELECT ON mn TO PUBLIC",
+            "ALTER MATERIALIZED VIEW m3 OWNER TO ow",
+            // 所有者は本文が読む relation の SELECT を要する。
+            "GRANT SELECT ON m TO ow",
+        ] {
+            exec_ok(&mut a, sql);
+        }
+        drop(a);
+        // 付与者の連鎖（非所有者の再付与）。
+        exec_ok(&mut connect_as(addr, "rd"), "GRANT SELECT ON s1.m2 TO mt");
+        drop(g);
+    }
+
+    // 観測は `REFRESH` で状態を変えるため、書き出した後に流す。
+    let out = s(&dir.join("a.sql")).to_string();
+    let o = run(&dump_args(&db, &out, &["--tenant", "tenant-a"]));
+    assert_eq!(code(&o), Some(0), "stderr: {}", stderr(&o));
+    let text = read_text(&out);
+    for needle in [
+        "RESTORE OWNER TABLE \"m\" TO \"alice\"",
+        "RESTORE OWNER TABLE \"s1\".\"m2\" TO \"alice\"",
+        "RESTORE OWNER TABLE \"m3\" TO \"ow\"",
+        "RESTORE OWNER TABLE \"mn\" TO \"alice\"",
+        "RESTORE ACL TABLE \"m\" TO \"rd\" BY \"alice\" PRIVILEGES SELECT",
+        "RESTORE ACL TABLE \"s1\".\"m2\" TO \"mt\" BY \"rd\" PRIVILEGES SELECT",
+        "RESTORE ACL TABLE \"md\" TO \"rd\" BY \"alice\" PRIVILEGES SELECT",
+        "RESTORE ACL TABLE \"md\" TO \"mt\" BY \"alice\"",
+        "RESTORE ACL TABLE \"mn\" TO \"mt\" BY \"alice\" PRIVILEGES MAINTAIN",
+        "RESTORE ACL TABLE \"mn\" TO PUBLIC BY \"alice\" PRIVILEGES SELECT",
+    ] {
+        assert!(text.contains(needle), "dump lacks {needle:?}\n{text}");
+    }
+
+    let restored = s(&dir.join("restored.redb")).to_string();
+    let o = run(&["dump-restore", "--from", &out, "--db", &restored]);
+    assert_eq!(code(&o), Some(0), "stderr: {}", stderr(&o));
+    assert_no_temp_leftovers(&dir);
+    // 所有者・権限・定義・索引・再計算の文は、再ダンプの一致で確かめる（サーバーの起動前に取る）。
+    let again = s(&dir.join("again.sql")).to_string();
+    let o = run(&dump_args(&restored, &again, &["--tenant", "tenant-a"]));
+    assert_eq!(code(&o), Some(0), "stderr: {}", stderr(&o));
+    assert_redump_matches(&read_text(&again), &text);
+
+    let (g, addr) = spawn_server(&users, &db);
+    let before = probe_matviews(addr);
+    drop(g);
+    let (g, addr) = spawn_server(&users, &restored);
+    assert_eq!(before, probe_matviews(addr));
     drop(g);
 }
 

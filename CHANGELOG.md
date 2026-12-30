@@ -9,6 +9,7 @@
 
 ### Changed
 
+- 所有者や権限が記録されたマテリアライズドビューを含むテナントの論理ダンプが、書き出しは成功するのに復元（`dump-restore`）で `42704` になる誤りを直した（Issue #4656・RECOVER-16 ポインタ。[logical-dump.md](docs/design/logical-dump.md) §15.6）。ダンプの形式は変えていないため、修正前に書き出したダンプもそのまま復元できる。公開 API の変更はない。
 - JOIN を本文に持つ派生表 1 つだけの `FROM` で、本文の `WHERE` の `<実表の列> = $n` を受理した。派生表を含む文の受理位置の `$n` は `NULL` を束縛でき、該当なしになる（Issue #4532・SQL-67・WIRE-12 ポインタ。[wire-extended-query-param-binding.md](docs/design/wire-extended-query-param-binding.md)「Issue #4532 追記」）。公開 API の変更はない。
   BREAKING CHANGE: 本文の `$n` と受理位置への `NULL` の束縛は、`42601`・`0A000` から結果を返すようになる。本文の受理位置の `$n` を持つ文で、比較相手の列が無い・曖昧な場合は `42601` から `42703`・`42702` になる。
 - 集計とウィンドウ関数を併用する文の `WHERE` の `$n` で、`Describe(Statement)` が型の入力検査に落ちて失敗していたのを直した（Issue #4622・SQL-64 ポインタ。[wire-extended-query-param-binding.md](docs/design/wire-extended-query-param-binding.md)「Issue #4622 追記」）。公開 API の変更はない。

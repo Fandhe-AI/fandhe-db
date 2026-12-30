@@ -353,7 +353,7 @@ COPY <表> (<列>, ...) FROM STDIN;
 ### 14.5 残るリスクと残課題
 
 - 指示は初期権限（全権限）やメンバーシップを与えうるため、§12.5 の「信頼できる出典のダンプだけを復元する」に含まれる。影響は運用者が選んだ新規 DB に閉じる。復元側は ACL の列名の存在までは確かめない（書き出した出典のダンプが前提）
-- 全テナントのダンプ（§12.7）、マテリアライズド VIEW の ACL・所有者、既存（空でない）DB への権限の流し込みは対象外
+- 全テナントのダンプ（§12.7）、既存（空でない）DB への権限の流し込みは対象外。マテリアライズド VIEW の所有者・ACL は往復する（§15.6）
 
 ### 14.6 試験
 
@@ -397,3 +397,22 @@ COPY <表> (<列>, ...) FROM STDIN;
 
 - engine: `logical_dump_schema.rs`（`schema_scoped_sequences_round_trip_with_current_values`・`other_tenants_schema_scoped_sequences_do_not_affect_the_dump`・`materialized_views_round_trip_as_no_data_in_the_schema_dump`・`logical_dump_refreshes_only_materialized_views_with_the_tenants_own_entity`・`other_tenants_materialized_view_state_does_not_affect_the_dump`）、`logical_dump_roundtrip.rs`（fixture にマテリアライズド VIEW・SCHEMA 配下の SEQUENCE を追加。値・次の採番値・未実体化のままの `55000` が往復する）
 - wire-server: `dump_cli.rs` の `restore_accepts_matview_frames_and_rejects_loose_shapes`、`dump_roundtrip_cli.rs` の改ざん試験（枠の入れ替え・重複・種別語）
+
+### 15.6 所有者・権限の指示（Issue #4656）
+
+- ロールを束縛した接続で作ったマテリアライズド VIEW には所有者の行が残り、ダンプに `RESTORE OWNER TABLE` が出る。復元側の relation の解決は表と VIEW だけを見ていたため、書き出しは成功するのに復元が `42704` で全体失敗していた
+- 復元側の relation の解決は、`GRANT`・`ALTER ... OWNER TO` と同じ種別の判定（`catalog::privilege` の `relation_kind`。表・VIEW・マテリアライズド VIEW。索引・SEQUENCE・不在は `42704`）を使う。ダンプの形式は変えていないので、修正前に書き出したダンプもそのまま復元できる
+
+| relation を対象にする状態 | マテリアライズド VIEW での扱い |
+| ------------------------- | ------------------------------ |
+| 所有者（`RESTORE OWNER TABLE`） | 出力し、往復する |
+| 表の権限（`RESTORE ACL TABLE`。再付与・PUBLIC・既定権限由来を含む） | 出力し、往復する |
+| 列の権限（`RESTORE ACL COLUMN`） | 出力されない（`GRANT` が `0A000`）。指示が来ても `42704` で拒否する |
+| コメント | `COMMENT` 文が無い（全 relation 共通） |
+| 行セキュリティ・ポリシー・トリガ（指示ではなく SQL の枠） | 出力されない（作成が `42809`） |
+| 外部キーの参照先（SQL の枠） | 出力されない（作成が `42809`） |
+| 索引（SQL の枠） | 出力し、往復する（§15.1） |
+
+- `REFRESH` は DDL 権限を要し、所有者・`MAINTAIN` は見ない（[role-privilege-model.md](role-privilege-model.md) の既知の差）。復元の前後で変わらない
+- マテリアライズド VIEW を読む VIEW は作れない（`CREATE VIEW` が `42P01`。[create-view.md](create-view.md)「Issue #1668 追記」の対象外）ため、往復の対象にならない。マテリアライズド VIEW を読むマテリアライズド VIEW と、VIEW を読むマテリアライズド VIEW は往復する
+- 試験: `dump_users_cli.rs` の `matviews_created_by_bound_roles_round_trip_with_owners_and_privileges`、`logical_dump_schema.rs` の `restore_directives_accept_matviews_but_not_columns_or_foreign_names`

@@ -4939,3 +4939,11 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
   照合: `scripts/pg17_compare/array_upper_series/derived_body_params.scn`。
 - 記録先: `wire-extended-query-param-binding.md`「Issue #4532 追記」・`system-catalog-tenant-boundary.md`
   「P9 の実装（#4532）」。
+
+## Issue #4656: マテリアライズド VIEW の所有者・権限を含む論理ダンプの復元（RECOVER-16 ポインタ）
+
+- 復元指示の relation の解決が表と VIEW だけを見ていたため、マテリアライズド VIEW の所有者・権限の指示が
+  `42704` になっていた。`GRANT` と同じ種別の判定（`relation_kind`）へ寄せた。列の権限の指示は拒否のまま。
+- テスト: `wire_cli/dump_users_cli.rs`・`table_rls/logical_dump_schema.rs`。
+- 記録先: `logical-dump.md` 第 15.6 節。
+- 依存・`unsafe`・公開 API・ダンプの形式・CI の変更なし。
