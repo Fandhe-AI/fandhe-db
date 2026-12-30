@@ -2163,6 +2163,7 @@ mod tests {
                 items,
                 where_predicates,
                 group_by: None,
+                aggregate_arith: crate::sql::udf_call::ExprArith::Float,
             })),
             column_aliases: Vec::new(),
             origin: crate::sql::allowlist::BufferedOrigin::View,

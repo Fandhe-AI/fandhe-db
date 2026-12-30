@@ -1,0 +1,19 @@
+# 式引数の集計を読む式（Issue #4647）。普通の大きさの値で桁あふれせず、比較・条件式に使える
+Q CREATE TABLE q (id int PRIMARY KEY, g int, a int, b bigint, d double precision)
+Q INSERT INTO q VALUES (1, 1, 5000, 5000, 0.25), (2, 1, 5000, 5000, 1.5), (3, 1, 5000, 5000, 2), (4, 2, 3, 3, 1), (5, 2, 4, 4, 1)
+Q SELECT g FROM q GROUP BY g HAVING avg(a + 0) * avg(a + 0) > 10 ORDER BY g
+Q SELECT g FROM q GROUP BY g HAVING avg(a + 0) * avg(a + 0) * avg(a + 0) > 1000 ORDER BY g
+Q SELECT g FROM q GROUP BY g HAVING sum(b + 0) * sum(b + 0) * sum(b + 0) > 1000 ORDER BY g
+Q SELECT g FROM q GROUP BY g ORDER BY avg(a + 0) * avg(a + 0) * avg(a + 0)
+Q SELECT g FROM q GROUP BY g ORDER BY variance(a + 0) / avg(a + 0) DESC
+Q SELECT g FROM q GROUP BY g HAVING nullif(sum(b + 0), NULL) > 10 ORDER BY g
+Q SELECT g FROM q GROUP BY g HAVING coalesce(avg(a + 0), 0.5) = 3.5 ORDER BY g
+Q SELECT g FROM q GROUP BY g HAVING greatest(avg(a + 0), sum(b + 0)) > 100 ORDER BY g
+Q SELECT g, CASE WHEN sum(b + 0) < 1e300 THEN 1 ELSE 0 END FROM q GROUP BY g ORDER BY g
+Q SELECT g FROM q GROUP BY g HAVING sum(a / 2) = 3 ORDER BY g
+Q SELECT g FROM q GROUP BY g HAVING sum(a / 2) / 2 = 1 ORDER BY g
+Q SELECT g FROM q GROUP BY g HAVING avg(a / 2) = 1.5 ORDER BY g
+Q SELECT g FROM q GROUP BY g HAVING avg(a / 2) / 2 = 0.75 ORDER BY g
+Q SELECT g, sum(a / 3) / 4, max(a / 3) / 5 FROM q GROUP BY g ORDER BY g
+Q SELECT avg(a + 0), sum(a / 3), sum(a / 3) / 4 FROM q WHERE g = 1
+Q SELECT id FROM q WHERE b * b * b / b / b = b ORDER BY id

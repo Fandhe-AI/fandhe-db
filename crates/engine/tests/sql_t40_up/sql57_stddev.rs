@@ -339,7 +339,7 @@ fn integer_and_numeric_inputs_return_numeric() {
 
 /// 浮動小数列・数値スカラー式は double 結果。
 #[test]
-fn float_inputs_and_scalar_expressions_return_double() {
+fn float_inputs_return_double_and_expressions_follow_their_type() {
     let (core, path) = build_core("sql57-sd-float");
     let _g = CleanupGuard(path);
     // d = 1.5 * id: 母分散 11.8125・標本分散 13.5。r = 0.5 * id: 1.3125・1.5。
@@ -364,9 +364,14 @@ fn float_inputs_and_scalar_expressions_return_double() {
         "stddev_pop(r)",
     );
     assert_close(
-        &val(&core, "SELECT stddev_samp(k + 1) FROM t"),
-        (334.0f64 / 42.0).sqrt(),
-        "stddev_samp(k + 1)",
+        &val(&core, "SELECT stddev_samp(d + 1) FROM t"),
+        13.5f64.sqrt(),
+        "stddev_samp(d + 1)",
+    );
+    // 整数式は、整数列と同じ numeric（Issue #4647）。
+    assert_eq!(
+        val(&core, "SELECT stddev_samp(k + 1) FROM t"),
+        val(&core, "SELECT stddev_samp(k) FROM t")
     );
     // 極大値の累積が非有限になる形は 22003。
     assert_eq!(code_of(&core, "SELECT stddev_pop(d) FROM o"), "22003");
@@ -462,7 +467,8 @@ fn group_by_having_order_by_and_metadata() {
         ("SELECT stddev_pop(n) FROM t", true),
         ("SELECT stddev_pop(d) FROM t", false),
         ("SELECT stddev_pop(r) FROM t", false),
-        ("SELECT stddev_pop(k + 1) FROM t", false),
+        ("SELECT stddev_pop(k + 1) FROM t", true),
+        ("SELECT stddev_pop(d + 1) FROM t", false),
     ] {
         let r = run(&core, sql);
         match &r.columns[0] {

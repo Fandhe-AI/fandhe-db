@@ -1,0 +1,27 @@
+# 差として記録する形（受け皿 #3534。どれも #4647 の前から同じ）。PG17 は受理し本実装が拒否する形が中心。
+Q CREATE TABLE t (id int PRIMARY KEY, g int, tag text, a int, b bigint, s smallint, n int)
+Q INSERT INTO t VALUES (1, 1, 'x', 3, 3, 3, 0), (2, 1, 'y', 2, 2, 2, 0), (3, 2, 'x', -3, -3, -3, 0), (4, 2, 'y', 5, 5, 5, 0), (5, 2, 'z', 0, 0, 0, 0)
+Q CREATE TABLE src (id int PRIMARY KEY, v int)
+Q INSERT INTO src VALUES (1, 3), (2, 2), (4, 4)
+# 条件の評価順: 本実装は算術を先に評価して 22012 になる。
+Q SELECT id FROM t WHERE s / s = 1 AND s <> 0 ORDER BY id
+Q SELECT id FROM t WHERE 7 / a = 2 AND a <> 0 ORDER BY id
+# 書かれた順に評価するため、後ろの条件で除かれる行の範囲外も 22003 になる（PG17 は計画時に並べ替える。
+# 条件を先に書けばどちらも受理する）。これは #4647 で倍精度から整数の計算に変わった形。
+Q SELECT id FROM t WHERE a * 500000000 > 0 AND g = 1 ORDER BY id
+Q SELECT id FROM t WHERE g = 1 AND a * 500000000 > 0 ORDER BY id
+# 算術を受理しない位置。
+Q WITH c AS (SELECT id, a FROM t WHERE a / 2 = 1) SELECT id FROM c ORDER BY id
+Q WITH c AS (SELECT g, sum(a / 2) AS x FROM t GROUP BY g) SELECT g, x / 2 FROM c ORDER BY g
+Q SELECT x + 1 FROM (SELECT sum(a / 2) AS x FROM t) d
+Q UPDATE t SET n = 5 FROM src WHERE t.id = src.id AND t.a / 2 = 1
+Q MERGE INTO t USING src ON t.id = src.id WHEN MATCHED AND t.a / 2 = 1 THEN UPDATE SET n = 6
+Q DELETE FROM t USING src WHERE t.id = src.id AND t.a / 2 = 1
+Q CREATE VIEW va AS SELECT sum(a / 2) AS x FROM t
+P r1 SELECT g, sum(a / 2) FROM t WHERE a / 2 > $1 GROUP BY g ORDER BY g
+B p1 r1 0
+E p1
+S
+# 関数の結果は整数でも倍精度として計算する（投影と同じ）。
+Q SELECT id FROM t WHERE length('abc') / 2 = 1 ORDER BY id
+Q SELECT id FROM t WHERE mod(a, 2) / 2 = 0 ORDER BY id

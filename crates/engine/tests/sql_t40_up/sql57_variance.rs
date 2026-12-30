@@ -415,7 +415,7 @@ fn numeric_columns_return_numeric() {
 
 /// 浮動小数列と数値スカラー式は double 結果（Youngs-Cramer 更新）。
 #[test]
-fn float_inputs_and_scalar_expressions_return_double() {
+fn float_inputs_return_double_and_expressions_follow_their_type() {
     let (core, path) = build_core("sql57-var-float");
     let _g = CleanupGuard(path);
     // d = 1.5 * id（1..8）→ 母 11.8125・標本 13.5。r = 0.5 * id → 母 1.3125・標本 1.5。
@@ -441,15 +441,18 @@ fn float_inputs_and_scalar_expressions_return_double() {
     );
     assert_close(&val(&core, "SELECT var_samp(r) FROM t"), 1.5, "var_samp(r)");
     // 数値式: k + 1 の分散は k の分散（NULL 行は式が NULL なので無視される）。
+    // 整数式は、整数列と同じ numeric（Issue #4647）。
+    for f in ["var_pop", "var_samp"] {
+        assert_eq!(
+            val(&core, &format!("SELECT {f}(k + 1) FROM t")),
+            val(&core, &format!("SELECT {f}(k) FROM t")),
+            "{f}(k + 1)"
+        );
+    }
     assert_close(
-        &val(&core, "SELECT var_pop(k + 1) FROM t"),
-        334.0 / 49.0,
-        "var_pop(k + 1)",
-    );
-    assert_close(
-        &val(&core, "SELECT var_samp(k + 1) FROM t"),
-        334.0 / 42.0,
-        "var_samp(k + 1)",
+        &val(&core, "SELECT var_pop(d + 1) FROM t"),
+        11.8125,
+        "var_pop(d + 1)",
     );
     assert_eq!(
         val(&core, "SELECT var_samp(k + 1) FROM t WHERE id = 1"),
@@ -582,7 +585,8 @@ fn result_column_types_are_advertised() {
         ("SELECT var_pop(n) FROM t", true),
         ("SELECT var_pop(d) FROM t", false),
         ("SELECT var_pop(r) FROM t", false),
-        ("SELECT var_pop(k + 1) FROM t", false),
+        ("SELECT var_pop(k + 1) FROM t", true),
+        ("SELECT var_pop(d + 1) FROM t", false),
     ] {
         let r = run(&core, sql);
         match &r.columns[0] {

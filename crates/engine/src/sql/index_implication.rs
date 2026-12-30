@@ -6,9 +6,10 @@
 //! - プランナ（Issue #1656）が部分索引の選択前に呼ぶ。選択の入口は [`implied_partial_index_names`]
 //!   （`sql::exec` の候補解決と `core` の EXPLAIN が共有する唯一の選択関数）。行・カタログ・他テナントの
 //!   データは読まず、束縛済みの述語だけを入力とする。RLS（`visible()`）は判定に関与しない。
-//! - 判定は束縛済み表現（[`MetadataFilter`]・[`BoundExpr`]・[`BoundOrGroup`]）の上で行う。両辺とも
-//!   `sql::parser::bind_where_predicates` を通るため、評価器（`BoundOrGroup::matches`）との意味論の
-//!   ずれが生じない。呼び出し側は両辺を同じスキーマ世代で束縛し、プリペアド文は具体値で束縛した後に
+//! - 判定は束縛済み表現（[`MetadataFilter`]・[`BoundExpr`]・[`BoundOrGroup`]）の上で行う。Q は
+//!   `sql::parser::bind_where_predicates`、P は `sql::parser::bind_stored_predicates` で束縛する。違うのは
+//!   整数・単精度の算術の計算だけで（Q は整数、P は倍精度。Issue #4647）、計算が違う式は別のノードに
+//!   なるため、構造一致の判定で同じ式とはみなさない。呼び出し側は両辺を同じスキーマ世代で束縛し、プリペアド文は具体値で束縛した後に
 //!   毎回判定する（describe 用ダミー値で判定しない）。
 //!
 //! 判定規則（P の全項が Q から含意されるときだけ `true`）:

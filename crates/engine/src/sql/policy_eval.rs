@@ -25,7 +25,7 @@ use crate::sql::index_predicate::map_predicate_eval_error;
 use crate::sql::policy_applicability::{
     current_row_security, decide, retain_applicable, NotApplicable, PolicyActor, PolicyDecision,
 };
-use crate::sql::view_check::CompiledLayer;
+use crate::sql::view_check::{CompiledLayer, LayerSource};
 use crate::tenant::TenantWriteError;
 
 /// 評価する検査の種類。選ぶ `FOR` 句と、見る式（`WITH CHECK` か `USING` か）が決まる。
@@ -135,7 +135,8 @@ impl CompiledPolicyChecks {
             };
             let preds = crate::sql::allowlist::parse_index_predicate_text(text)
                 .map_err(|_| corrupt_policy())?;
-            let layer = CompiledLayer::bind(&preds, schema).map_err(|_| corrupt_policy())?;
+            let layer = CompiledLayer::bind(&preds, schema, LayerSource::Policy)
+                .map_err(|_| corrupt_policy())?;
             if def.permissive {
                 permissive.push(layer);
             } else {
