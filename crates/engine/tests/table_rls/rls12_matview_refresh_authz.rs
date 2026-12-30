@@ -177,7 +177,13 @@ fn denial_does_not_reveal_whether_the_target_exists() {
         ok(&core, "t1", &mut own, sql);
     }
     let mut other = operator("t2");
-    ok(&core, "t2", &mut other, "CREATE SCHEMA s2");
+    for sql in [
+        "CREATE SCHEMA s2",
+        "CREATE TABLE s2.src (id BIGINT PRIMARY KEY)",
+        "CREATE MATERIALIZED VIEW s2.mine AS SELECT id FROM s2.src",
+    ] {
+        ok(&core, "t2", &mut other, sql);
+    }
     let targets = [
         "m_direct",
         "nosuch",
@@ -238,6 +244,24 @@ fn denial_does_not_reveal_whether_the_target_exists() {
             &format!("REFRESH MATERIALIZED VIEW {target}"),
         );
         assert!(got.starts_with(want), "{target}: {got}");
+    }
+    // ほかのテナントの SCHEMA は、DDL 権限のある主体（所有者・初期ロール・未束縛の運用者）にも、中の matview の有無に
+    // よらず、どこにも無い SCHEMA と同じ応答になる（名前の部分だけが違う）。
+    for mut s in [
+        bound("t1", OWN, true),
+        initial_role("t1", OTH, true),
+        operator("t1"),
+    ] {
+        for tail in ["", " WITH NO DATA"] {
+            let mut answer = |schema: &str, rel: &str| {
+                let sql = format!("REFRESH MATERIALIZED VIEW {schema}.{rel}{tail}");
+                code(&core, "t1", &mut s, &sql).replace(schema, "<schema>")
+            };
+            let missing = answer("nosuch", "mine");
+            assert!(!missing.starts_with("ok"), "{missing}");
+            assert_eq!(answer("s2", "mine"), missing);
+            assert_eq!(answer("s2", "absent"), missing);
+        }
     }
 }
 
