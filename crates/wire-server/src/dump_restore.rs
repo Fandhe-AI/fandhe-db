@@ -19,7 +19,9 @@ use std::io::BufReader;
 use std::path::{Path, PathBuf};
 
 use engine::catalog::ddl_export::restore_directive::ArithmeticDirectives;
-use engine::core::{CopyPlan, EngineCore, RestoreDefinitionError, RestoredArithmetic};
+use engine::core::{
+    CopyPlan, EngineCore, RestoreDefinitionError, RestoredArithmetic, RestoredMatview,
+};
 use engine::sql::copy::CopyInSession;
 use engine::sql::mode::SessionState;
 use engine::sql::statement_splitter::{split_statements, SplitOutcome};
@@ -150,13 +152,33 @@ pub fn classify(result: &Result<RestoreSummary, RestoreError>) -> (u8, String) {
     }
 }
 
+/// 中身なしで戻したマテリアライズド VIEW の警告（標準エラーへ 1 行ずつ出す固定の英語。Issue #4666）。直すのに名前が
+/// 要るので、この警告だけはオブジェクト名を含む。名前は `StmtKind::accepts` が英数字と `_`（と引用符・`.`）に絞った
+/// `REFRESH` の対象をそのまま使う。
+fn unpopulated_warning(name: &str, why: RestoredMatview) -> String {
+    let fix = match why {
+        RestoredMatview::SourceNotPopulated => format!(
+            "it reads a materialized view that has no data; populate that one first, then run \
+             REFRESH MATERIALIZED VIEW {name}"
+        ),
+        _ => format!(
+            "it has no recorded owner and reads a table with policies for named roles; as a role \
+             with DDL privileges, run ALTER MATERIALIZED VIEW {name} OWNER TO <role>, then REFRESH \
+             MATERIALIZED VIEW {name}; <role> needs SELECT on the tables and views it reads"
+        ),
+    };
+    format!("WARNING: materialized view {name} was restored without data: {fix}")
+}
+
 /// ダンプファイル `from` を一時名の新規 DB へ流し込み、検査に通ったときだけ `dest` へ公開する。
-/// 一時名を消せなかった場合は `leftover` にそのパスを入れる（失敗の種別は変えない）。
+/// 一時名を消せなかった場合は `leftover` にそのパスを入れる（失敗の種別は変えない）。中身なしで戻した
+/// マテリアライズド VIEW があれば `unpopulated` に警告を 1 件ずつ入れる（公開したときだけ意味を持つ）。
 pub fn restore(
     from: &Path,
     dest: &Path,
     expect_tenant: Option<&str>,
     leftover: &mut Option<PathBuf>,
+    unpopulated: &mut Vec<String>,
 ) -> Result<RestoreSummary, RestoreError> {
     let parent = parent_of(dest).map_err(RestoreError::Tmp)?;
     if std::fs::symlink_metadata(dest).is_ok() {
@@ -198,7 +220,7 @@ pub fn restore(
             return Err(RestoreError::Tmp(e));
         }
     };
-    let result = apply_verify_publish(&mut reader, &header, &mut tmp, &work, dest);
+    let result = apply_verify_publish(&mut reader, &header, &mut tmp, &work, dest, unpopulated);
     if let Err(p) = tmp.remove() {
         // Linux では一時名が `/proc/self/fd/<n>/...` なので、運用者が探せる実パスに直して通知する。
         *leftover = Some(work.real_path_of(&p));
@@ -248,6 +270,7 @@ fn apply_verify_publish(
     tmp: &mut TempFile,
     work: &WorkDir,
     dest: &Path,
+    unpopulated: &mut Vec<String>,
 ) -> Result<RestoreSummary, RestoreError> {
     // 長さ 0 の一時ファイルを開くと engine が新規 DB として初期化する。開く前後でパスが保持 fd の
     // ままであることを確かめる（差し替えられた場合に別のファイルへ書かない）。
@@ -255,7 +278,7 @@ fn apply_verify_publish(
     tmp.check_path().map_err(RestoreError::Tmp)?;
     let summary = {
         let core = EngineCore::open(&tmp.path).map_err(|_| RestoreError::OpenFailed)?;
-        let summary = apply(&core, reader, header)?;
+        let summary = apply(&core, reader, header, unpopulated)?;
         // `core` をここで閉じる（排他ロックと redb のクローズ書き込みを終える）。
         drop(core);
         summary
@@ -304,6 +327,7 @@ fn apply(
     core: &EngineCore,
     reader: &mut FileReader<BufReader<File>>,
     header: &Header,
+    unpopulated: &mut Vec<String>,
 ) -> Result<RestoreSummary, RestoreError> {
     let tenant = match &header.scope {
         DumpScope::Shared => SHARED_RESTORE_TENANT,
@@ -374,11 +398,23 @@ fn apply(
                 // 具体化ビューの中身の作り直しは、所有者の `SELECT` の検査を省く復元専用の入口で行う（Issue #4665。
                 // 行ポリシーは所有者として適用される。通常の SQL の入口からはこの省略に到達できない）。
                 if kind == StmtKind::MaterializedViewRefresh {
-                    core.restore_refresh_materialized_view(&ctx, &sql)
-                        .map_err(|e| RestoreError::Apply {
-                            ordinal,
-                            code: e.wire_code(),
-                        })?;
+                    // 評価するロールが決まらないものは中身なしのまま残り、警告にして続ける（Issue #4666）。
+                    let restored =
+                        core.restore_refresh_materialized_view(&ctx, &sql)
+                            .map_err(|e| RestoreError::Apply {
+                                ordinal,
+                                code: e.wire_code(),
+                            })?;
+                    if restored != RestoredMatview::Populated {
+                        let name = sql
+                            .strip_prefix("REFRESH MATERIALIZED VIEW ")
+                            .unwrap_or_default();
+                        let warning = unpopulated_warning(name, restored);
+                        if !unpopulated.contains(&warning) {
+                            unpopulated.push(warning);
+                        }
+                        continue;
+                    }
                     summary.statements = summary.statements.saturating_add(1);
                     continue;
                 }
