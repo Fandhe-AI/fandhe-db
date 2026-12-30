@@ -65,6 +65,10 @@ const UDF_TYPED_PARAMS_FLAG: u32 = 0x8000_0000;
 /// 立てた定義は、引数の列の後・本体の前に戻り値型の正規綴りを連結する。立てない定義の直列化は
 /// 従来とビット同一。
 const UDF_RETURN_TYPE_FLAG: u32 = 0x4000_0000;
+
+/// 本体の計算の版が整数の算術（[`crate::sql::udf_call::ExprArith::Typed`]）の UDF 定義の件数フィールドに
+/// 立てる第 3 の識別ビット（Issue #4647）。立てない定義の直列化は従来とビット同一。
+const UDF_TYPED_ARITH_FLAG: u32 = 0x2000_0000;
 /// 述語形 DML の `WHERE` の述語数に立てる印（Issue #4647）。述語列の直後に数値リテラルの整数分類
 /// （[`number_literal_form`]）の並びが続くことを示す。述語数は構文段の上限が抑えるため衝突しない。
 const WHERE_LITERAL_FORMS_FLAG: u32 = 0x8000_0000;
@@ -2349,6 +2353,10 @@ fn push_dml_where_predicates(
             // RETURNS の有無・型だけが違う定義を同一内容と誤判定しない（RECOVER-10。Issue #1916）。
             if def.return_type.is_some() {
                 count_field |= UDF_RETURN_TYPE_FLAG;
+            }
+            // 本体の計算の版だけが違う定義を同一内容と誤判定しない（結果が変わりうる。Issue #4647）。
+            if def.arith == crate::sql::udf_call::ExprArith::Typed {
+                count_field |= UDF_TYPED_ARITH_FLAG;
             }
             b.push_raw(&count_field.to_le_bytes());
             // パラメータ名は小文字化してから連結する（`push_dml_expr` の `Ident`
@@ -6189,6 +6197,7 @@ mod tests {
                 param_types: vec![None],
                 return_type: None,
                 body: Expr::Ident("x".to_string()),
+                arith: crate::sql::udf_call::ExprArith::Float,
             },
         );
 
@@ -6201,6 +6210,7 @@ mod tests {
                 param_types: vec![None],
                 return_type: None,
                 body: Expr::Ident("X".to_string()),
+                arith: crate::sql::udf_call::ExprArith::Float,
             },
         );
 
@@ -6239,6 +6249,7 @@ mod tests {
                     param_types: vec![ty],
                     return_type: None,
                     body: Expr::Ident("x".to_string()),
+                    arith: crate::sql::udf_call::ExprArith::Float,
                 },
             );
             let predicate = where_predicate_id_gt_zero(Expr::Call {
@@ -6275,6 +6286,7 @@ mod tests {
                     param_types: vec![Some(CastType::Int4)],
                     return_type: ret,
                     body: Expr::Ident("x".to_string()),
+                    arith: crate::sql::udf_call::ExprArith::Float,
                 },
             );
             let predicate = where_predicate_id_gt_zero(Expr::Call {
@@ -6290,6 +6302,35 @@ mod tests {
         assert_ne!(none, int4);
         assert_ne!(int4, int8);
         assert_eq!(int4, hash_with(Some(CastType::Int4)));
+    }
+
+    /// 本体の計算の版だけが違う定義は別の内容として扱う（結果が変わりうる。Issue #4647）。
+    #[test]
+    fn for_delete_where_udf_definition_hash_distinguishes_arithmetic_version() {
+        use crate::sql::udf_call::{
+            insert_raw_definition_for_test, Expr, ExprArith, UdfDefinition, UdfRegistry,
+        };
+
+        let hash_with = |arith: ExprArith| {
+            let mut reg = UdfRegistry::default();
+            insert_raw_definition_for_test(
+                &mut reg,
+                "raw_fn",
+                UdfDefinition {
+                    params: vec!["x".to_string()],
+                    param_types: vec![None],
+                    return_type: None,
+                    body: Expr::Ident("x".to_string()),
+                    arith,
+                },
+            );
+            let predicate = where_predicate_id_gt_zero(Expr::Call {
+                name: "raw_fn".to_string(),
+                args: vec![Expr::Ident("id".to_string())],
+            });
+            for_delete_where("t", &[predicate], &reg).expect("hash")
+        };
+        assert_ne!(hash_with(ExprArith::Float), hash_with(ExprArith::Typed));
     }
 
     /// 同じ形（`outer` が `inner` を呼ぶ）でも `inner` の本体演算子が異なれば

@@ -16,7 +16,7 @@ use crate::catalog::{CheckConstraint, TableSchema};
 use crate::declarative_filter::MetadataFilter;
 use crate::sql::allowlist::{ParsedCheck, SqlSurfaceError, WherePredicate};
 use crate::sql::expr_program::StackValue;
-use crate::sql::udf_call::{self, Expr, ValueFunctionKind};
+use crate::sql::udf_call::{self, Expr, ExprArith, ValueFunctionKind};
 use crate::sql::where_tree::{BoundConjunction, BoundOrGroup, Truth};
 use crate::tenant::TenantWriteError;
 
@@ -993,7 +993,7 @@ fn referenced_column_names(
 /// （[`referenced_column_names`] と同じ規則）。`catalog::Storage` の
 /// `ALTER TABLE` 依存検査が、カタログに記録された `CheckConstraint::columns` と
 /// 併用する（記録が欠けていても依存列を取りこぼさないための多層防御）。
-/// 再計算自体の失敗は呼び出し元が「依存あり」として扱う（fail-closed）。
+/// 再計算自体の失敗は呼び出し元が「依存あり」として扱う（fail-closed）。束縛は制約の計算の版で行う。
 pub(crate) fn recompute_referenced_columns(
     schema: &TableSchema,
     check: &CheckConstraint,
@@ -1002,7 +1002,12 @@ pub(crate) fn recompute_referenced_columns(
     reject_forbidden_elements(&predicates)?;
     let mut node_budget = crate::sql::udf_call::MAX_EXPR_NODES;
     let (metadata_filters, expr_filters, _rls_predicate_present, or_filters) =
-        crate::sql::parser::bind_check_predicates(&predicates, schema, &mut node_budget)?;
+        crate::sql::parser::bind_check_predicates(
+            &predicates,
+            schema,
+            &mut node_budget,
+            check.arith,
+        )?;
     Ok(referenced_column_names(
         schema,
         &predicates,
@@ -1048,9 +1053,12 @@ fn resolve_unique_name(candidate: &str, used: &[String]) -> String {
 /// `schema` は列定義のみを持つ（`checks` が空の）[`TableSchema`] を渡すこと
 /// （呼び出し元は `CHECK` 検証**前**の列定義だけで束縛する。TABLE-16 は他の
 /// `CHECK` を参照する `CHECK` を許可しない）。
+///
+/// `arith` は作る制約の計算の版（Issue #4647。呼び出し元は [`ExprArith::NEW_STORED_DEFINITION`] を渡す）。
 pub(crate) fn validate_and_build(
     schema: &TableSchema,
     parsed: &[ParsedCheck],
+    arith: ExprArith,
 ) -> Result<Vec<CheckConstraint>, SqlSurfaceError> {
     if parsed.len() > crate::catalog::MAX_CHECK_CONSTRAINTS_PER_TABLE {
         return Err(SqlSurfaceError::payload_too_large(
@@ -1092,7 +1100,7 @@ pub(crate) fn validate_and_build(
                 resolved
             }
         };
-        built.push(build_check_constraint(schema, check, name)?);
+        built.push(build_check_constraint(schema, check, name, arith)?);
     }
     Ok(built)
 }
@@ -1110,17 +1118,27 @@ pub(crate) fn validate_and_build(
 /// `schema` は検証対象の CHECK 自身を含まない状態で渡すこと（TABLE-16 は他の
 /// `CHECK` を参照する `CHECK` を許可しない。[`validate_and_build`] のドキュメント
 /// 参照）。
+///
+/// `arith` は制約の計算の版で、結果の [`CheckConstraint`] にそのまま載る。新しい制約は
+/// [`ExprArith::NEW_STORED_DEFINITION`]、保存済みの制約の書き直し（[`rename_column_in_check`]）は
+/// 元の制約の版を渡す。
 pub(crate) fn build_check_constraint(
     schema: &TableSchema,
     check: &ParsedCheck,
     name: String,
+    arith: ExprArith,
 ) -> Result<CheckConstraint, SqlSurfaceError> {
     reject_forbidden_elements(&check.predicates)?;
     reject_vector_family_null_tests(schema, &check.predicates)?;
 
     let mut node_budget = crate::sql::udf_call::MAX_EXPR_NODES;
     let (metadata_filters, expr_filters, _rls_predicate_present, or_filters) =
-        crate::sql::parser::bind_check_predicates(&check.predicates, schema, &mut node_budget)?;
+        crate::sql::parser::bind_check_predicates(
+            &check.predicates,
+            schema,
+            &mut node_budget,
+            arith,
+        )?;
 
     let columns = referenced_column_names(
         schema,
@@ -1162,6 +1180,7 @@ pub(crate) fn build_check_constraint(
         name,
         columns,
         predicate_sql,
+        arith,
     })
 }
 
@@ -1180,7 +1199,7 @@ pub(crate) fn default_alter_table_check_name(table: &str, used: &[String]) -> St
 
 /// 列改名（`catalog::Storage::alter_table_rename_column`。TABLE-38 のポインタ、
 /// Issue #1620）で、永続化済み `CHECK` 1 件の列参照を `old` から `new` へ追随させた
-/// 制約を返す。制約名は変えない（PostgreSQL と同じ）。
+/// 制約を返す。制約名と計算の版は変えない（制約名は PostgreSQL と同じ）。
 ///
 /// `new_schema` は**改名済み**の列定義を持ち `checks` が空の [`TableSchema`] を渡すこと
 /// （再束縛を新しい列名で行うため）。手順は文字列置換を使わず、再パース → AST 上の
@@ -1203,7 +1222,7 @@ pub(crate) fn rename_column_in_check(
         column: None,
         predicates,
     };
-    let rebuilt = build_check_constraint(new_schema, &parsed, check.name.clone())?;
+    let rebuilt = build_check_constraint(new_schema, &parsed, check.name.clone(), check.arith)?;
     let mut expected: Vec<&str> = check
         .columns
         .iter()
@@ -1468,8 +1487,13 @@ impl CompiledChecks {
             reject_vector_family_null_tests(schema, &predicates).map_err(corrupt_check)?;
             let mut node_budget = crate::sql::udf_call::MAX_EXPR_NODES;
             let (metadata_filters, expr_filters, _rls_predicate_present, or_filters) =
-                crate::sql::parser::bind_check_predicates(&predicates, schema, &mut node_budget)
-                    .map_err(corrupt_check)?;
+                crate::sql::parser::bind_check_predicates(
+                    &predicates,
+                    schema,
+                    &mut node_budget,
+                    check.arith,
+                )
+                .map_err(corrupt_check)?;
 
             // 依存列の記録（`CheckConstraint::columns`）が再計算結果を覆っていること
             // を検査する。欠けていれば `ALTER TABLE` の依存検査が素通りし得た
@@ -1626,7 +1650,7 @@ mod tests {
     ) -> Result<CheckConstraint, SqlSurfaceError> {
         let v = parse_create_table(create_sql);
         let schema = schema_of(&v);
-        let check = validate_and_build(&schema, &v.checks)
+        let check = validate_and_build(&schema, &v.checks, ExprArith::Float)
             .expect("must validate")
             .remove(0);
         let mut columns = v.columns.clone();
@@ -1695,7 +1719,8 @@ mod tests {
     fn validate_and_build_generates_default_name_for_column_level_check() {
         let v = parse_create_table("CREATE TABLE docs (kind TEXT CHECK (kind = 'a'))");
         let schema = schema_of(&v);
-        let checks = validate_and_build(&schema, &v.checks).expect("must validate");
+        let checks =
+            validate_and_build(&schema, &v.checks, ExprArith::Float).expect("must validate");
         assert_eq!(checks.len(), 1);
         assert_eq!(checks[0].name, "docs_kind_check");
         assert_eq!(checks[0].columns, vec!["kind".to_string()]);
@@ -1710,7 +1735,8 @@ mod tests {
             "CREATE TABLE c (at TIMESTAMPTZ, CHECK (at > TIMESTAMPTZ '2026-01-01 00:00:00'))",
         );
         let schema = schema_of(&v);
-        let checks = validate_and_build(&schema, &v.checks).expect("must validate");
+        let checks =
+            validate_and_build(&schema, &v.checks, ExprArith::Float).expect("must validate");
         assert_eq!(checks.len(), 1);
         assert!(checks[0]
             .predicate_sql
@@ -1729,7 +1755,8 @@ mod tests {
             "CREATE TABLE docs (kind TEXT CHECK (DATE '2020-01-01' <= DATE '2024-01-01'))",
         );
         let schema = schema_of(&v);
-        let checks = validate_and_build(&schema, &v.checks).expect("must validate");
+        let checks =
+            validate_and_build(&schema, &v.checks, ExprArith::Float).expect("must validate");
         assert_eq!(
             checks[0].predicate_sql,
             "DATE '2020-01-01' <= DATE '2024-01-01'"
@@ -1740,14 +1767,16 @@ mod tests {
             checks[0].predicate_sql
         ));
         let schema2 = schema_of(&v2);
-        let checks2 = validate_and_build(&schema2, &v2.checks).expect("must re-validate");
+        let checks2 =
+            validate_and_build(&schema2, &v2.checks, ExprArith::Float).expect("must re-validate");
         assert_eq!(checks[0].predicate_sql, checks2[0].predicate_sql);
 
         let v3 = parse_create_table(
             "CREATE TABLE docs (kind TEXT CHECK (TIMESTAMP '2020-01-01 12:00:00.5' > TIMESTAMP '2019-01-01 00:00:00'))",
         );
         let schema3 = schema_of(&v3);
-        let checks3 = validate_and_build(&schema3, &v3.checks).expect("must validate");
+        let checks3 =
+            validate_and_build(&schema3, &v3.checks, ExprArith::Float).expect("must validate");
         assert_eq!(
             checks3[0].predicate_sql,
             "TIMESTAMP '2020-01-01 12:00:00.5' > TIMESTAMP '2019-01-01 00:00:00'"
@@ -1758,7 +1787,8 @@ mod tests {
     fn validate_and_build_generates_default_name_for_table_level_check() {
         let v = parse_create_table("CREATE TABLE docs (kind TEXT, CHECK (kind = 'a'))");
         let schema = schema_of(&v);
-        let checks = validate_and_build(&schema, &v.checks).expect("must validate");
+        let checks =
+            validate_and_build(&schema, &v.checks, ExprArith::Float).expect("must validate");
         assert_eq!(checks[0].name, "docs_check");
     }
 
@@ -1768,7 +1798,8 @@ mod tests {
             "CREATE TABLE docs (kind TEXT CONSTRAINT kind_ck CHECK (kind = 'a'))",
         );
         let schema = schema_of(&v);
-        let checks = validate_and_build(&schema, &v.checks).expect("must validate");
+        let checks =
+            validate_and_build(&schema, &v.checks, ExprArith::Float).expect("must validate");
         assert_eq!(checks[0].name, "kind_ck");
     }
 
@@ -1827,7 +1858,7 @@ mod tests {
         ] {
             let v = parse_create_table(&format!("CREATE TABLE docs ({ddl})"));
             let schema = schema_of(&v);
-            let checks = validate_and_build(&schema, &v.checks)
+            let checks = validate_and_build(&schema, &v.checks, ExprArith::Float)
                 .unwrap_or_else(|e| panic!("{ddl:?} must be accepted: {e:?}"));
             assert_eq!(checks[0].predicate_sql, expected_sql, "{ddl}");
             let cols: Vec<&str> = checks[0].columns.iter().map(String::as_str).collect();
@@ -1866,7 +1897,7 @@ mod tests {
             let tokens = crate::sql::lexer::tokenize(sql).expect("tokenize");
             let rejected = match crate::sql::allowlist::validate_create_table_tokens(&tokens) {
                 Err(e) => Some(e),
-                Ok(v) => validate_and_build(&schema_of(&v), &v.checks).err(),
+                Ok(v) => validate_and_build(&schema_of(&v), &v.checks, ExprArith::Float).err(),
             };
             let err = rejected.unwrap_or_else(|| panic!("{sql:?} must be rejected"));
             assert_eq!(err.wire_code(), code, "{sql}");
@@ -1965,7 +1996,8 @@ mod tests {
             "CREATE TABLE docs (a INTEGER, b INTEGER, CHECK (a IN (1, 2)), CHECK (b NOT BETWEEN 1 AND 3))",
         );
         let schema = schema_of(&v);
-        let checks = validate_and_build(&schema, &v.checks).expect("must validate");
+        let checks =
+            validate_and_build(&schema, &v.checks, ExprArith::Float).expect("must validate");
         assert_eq!(checks[0].columns, vec!["a".to_string()]);
         assert_eq!(checks[1].columns, vec!["b".to_string()]);
         let recomputed = recompute_referenced_columns(&schema, &checks[0]).expect("recompute");
@@ -1984,7 +2016,8 @@ mod tests {
             "CREATE TABLE docs (kind TEXT, status TEXT, CHECK (kind = 'a'), CHECK (status = 'b'))",
         );
         let schema = schema_of(&v);
-        let checks = validate_and_build(&schema, &v.checks).expect("must validate");
+        let checks =
+            validate_and_build(&schema, &v.checks, ExprArith::Float).expect("must validate");
         assert_eq!(checks.len(), 2);
         assert_eq!(checks[0].name, "docs_check");
         assert_eq!(checks[1].name, "docs_check_2");
@@ -1996,7 +2029,8 @@ mod tests {
             "CREATE TABLE docs (kind TEXT CONSTRAINT ck CHECK (kind = 'a'), status TEXT CONSTRAINT ck CHECK (status = 'b'))",
         );
         let schema = schema_of(&v);
-        let err = validate_and_build(&schema, &v.checks).expect_err("must reject");
+        let err =
+            validate_and_build(&schema, &v.checks, ExprArith::Float).expect_err("must reject");
         assert_eq!(err.wire_code(), "42601");
     }
 
@@ -2011,10 +2045,18 @@ mod tests {
         let explicit_first = parse_create_table(
             "CREATE TABLE docs (kind TEXT, CONSTRAINT docs_check CHECK (kind LIKE 'a%'), CHECK (kind = 'a'))",
         );
-        let a = validate_and_build(&schema_of(&auto_first), &auto_first.checks)
-            .expect("auto-first must validate");
-        let b = validate_and_build(&schema_of(&explicit_first), &explicit_first.checks)
-            .expect("explicit-first must validate");
+        let a = validate_and_build(
+            &schema_of(&auto_first),
+            &auto_first.checks,
+            ExprArith::Float,
+        )
+        .expect("auto-first must validate");
+        let b = validate_and_build(
+            &schema_of(&explicit_first),
+            &explicit_first.checks,
+            ExprArith::Float,
+        )
+        .expect("explicit-first must validate");
         let names = |checks: &[CheckConstraint]| {
             let mut pairs: Vec<(String, String)> = checks
                 .iter()
@@ -2047,7 +2089,7 @@ mod tests {
             "CREATE TABLE docs (kind TEXT, CHECK (kind = 'b'), CONSTRAINT docs_check CHECK (kind = 'a'), CONSTRAINT docs_check CHECK (kind = 'c'))",
         ] {
             let v = parse_create_table(sql);
-            let err = validate_and_build(&schema_of(&v), &v.checks).expect_err(sql);
+            let err = validate_and_build(&schema_of(&v), &v.checks, ExprArith::Float).expect_err(sql);
             assert_eq!(err.wire_code(), "42601", "{sql}");
             assert!(err.to_string().contains("duplicate CHECK constraint name"), "{sql}");
         }
@@ -2057,7 +2099,8 @@ mod tests {
     fn validate_and_build_rejects_visible_predicate() {
         let v = parse_create_table("CREATE TABLE docs (body TEXT, CHECK (visible()))");
         let schema = schema_of(&v);
-        let err = validate_and_build(&schema, &v.checks).expect_err("must reject");
+        let err =
+            validate_and_build(&schema, &v.checks, ExprArith::Float).expect_err("must reject");
         assert_eq!(err.wire_code(), "42601");
     }
 
@@ -2065,7 +2108,8 @@ mod tests {
     fn validate_and_build_rejects_unknown_column() {
         let v = parse_create_table("CREATE TABLE docs (body TEXT, CHECK (missing = 'a'))");
         let schema = schema_of(&v);
-        let err = validate_and_build(&schema, &v.checks).expect_err("must reject");
+        let err =
+            validate_and_build(&schema, &v.checks, ExprArith::Float).expect_err("must reject");
         // 未知列は既存の WHERE 束縛エラー（`22000`）のまま。
         assert_eq!(err.wire_code(), "42703");
     }
@@ -2076,7 +2120,8 @@ mod tests {
             "CREATE TABLE docs (embedding VECTOR(3), CHECK (vec_norm(embedding) < 100))",
         );
         let schema = schema_of(&v);
-        let checks = validate_and_build(&schema, &v.checks).expect("must validate");
+        let checks =
+            validate_and_build(&schema, &v.checks, ExprArith::Float).expect("must validate");
         // 式述語が参照する `VECTOR` 列も依存列として記録する。
         assert_eq!(checks[0].columns, vec!["embedding".to_string()]);
         assert_eq!(checks[0].predicate_sql, "vec_norm(embedding) < 100");
@@ -2091,7 +2136,8 @@ mod tests {
              CHECK (kind = 'a' AND (vec_sum(embedding) + id) * 2 < 100 AND vec_norm(embedding) > 0))",
         );
         let schema = schema_of(&v);
-        let checks = validate_and_build(&schema, &v.checks).expect("must validate");
+        let checks =
+            validate_and_build(&schema, &v.checks, ExprArith::Float).expect("must validate");
         assert_eq!(
             checks[0].columns,
             vec!["kind".to_string(), "embedding".to_string()]
@@ -2126,6 +2172,7 @@ mod tests {
                 name: "c".to_string(),
                 columns,
                 predicate_sql: predicate.to_string(),
+                arith: ExprArith::Float,
             }]);
             assert!(
                 matches!(
@@ -2150,7 +2197,8 @@ mod tests {
     #[test]
     fn compiled_checks_enforce_passes_and_violates_correctly() {
         let v = parse_create_table("CREATE TABLE docs (kind TEXT CHECK (kind = 'a'))");
-        let checks = validate_and_build(&schema_of(&v), &v.checks).expect("must validate");
+        let checks =
+            validate_and_build(&schema_of(&v), &v.checks, ExprArith::Float).expect("must validate");
         let schema = schema_of(&v).with_checks(checks);
         let compiled = CompiledChecks::compile(&schema)
             .expect("compile must succeed")
@@ -2177,7 +2225,8 @@ mod tests {
     fn compiled_checks_enforce_treats_null_column_as_unknown_not_violation() {
         // 三値論理: 参照列が NULL のときは違反にしない（設計 D1）。
         let v = parse_create_table("CREATE TABLE docs (kind TEXT CHECK (kind = 'a'))");
-        let checks = validate_and_build(&schema_of(&v), &v.checks).expect("must validate");
+        let checks =
+            validate_and_build(&schema_of(&v), &v.checks, ExprArith::Float).expect("must validate");
         let schema = schema_of(&v).with_checks(checks);
         let compiled = CompiledChecks::compile(&schema)
             .expect("compile must succeed")
@@ -2193,7 +2242,8 @@ mod tests {
         let v = parse_create_table(
             "CREATE TABLE docs (embedding VECTOR(3), CHECK (vec_norm(embedding) < 10))",
         );
-        let checks = validate_and_build(&schema_of(&v), &v.checks).expect("must validate");
+        let checks =
+            validate_and_build(&schema_of(&v), &v.checks, ExprArith::Float).expect("must validate");
         let schema = schema_of(&v).with_checks(checks);
         let compiled = CompiledChecks::compile(&schema)
             .expect("compile must succeed")
@@ -2218,7 +2268,8 @@ mod tests {
     #[test]
     fn compiled_checks_enforce_integer_column_compare() {
         let v = parse_create_table("CREATE TABLE docs (qty INTEGER CHECK (qty > 0))");
-        let checks = validate_and_build(&schema_of(&v), &v.checks).expect("must validate");
+        let checks =
+            validate_and_build(&schema_of(&v), &v.checks, ExprArith::Float).expect("must validate");
         assert_eq!(checks[0].columns, vec!["qty".to_string()]);
         let schema = schema_of(&v).with_checks(checks);
         let compiled = CompiledChecks::compile(&schema)
@@ -2248,7 +2299,8 @@ mod tests {
             "CREATE TABLE docs (qty INTEGER, lim BIGINT, CHECK ((qty * 2) >= (lim + 1)))",
         );
         let schema = schema_of(&v);
-        let checks = validate_and_build(&schema, &v.checks).expect("must validate");
+        let checks =
+            validate_and_build(&schema, &v.checks, ExprArith::Float).expect("must validate");
         assert_eq!(checks[0].predicate_sql, "(qty * 2) >= (lim + 1)");
         assert_eq!(
             checks[0].columns,
@@ -2259,7 +2311,8 @@ mod tests {
             "CREATE TABLE docs (qty INTEGER, lim BIGINT, CHECK ({}))",
             checks[0].predicate_sql
         ));
-        let checks2 = validate_and_build(&schema_of(&v2), &v2.checks).expect("must re-validate");
+        let checks2 = validate_and_build(&schema_of(&v2), &v2.checks, ExprArith::Float)
+            .expect("must re-validate");
         assert_eq!(checks[0].predicate_sql, checks2[0].predicate_sql);
     }
 
@@ -2271,7 +2324,8 @@ mod tests {
     #[test]
     fn compiled_checks_enforce_bigint_value_exceeding_exact_range_fails_closed() {
         let v = parse_create_table("CREATE TABLE docs (n BIGINT CHECK (n > 0))");
-        let checks = validate_and_build(&schema_of(&v), &v.checks).expect("must validate");
+        let checks =
+            validate_and_build(&schema_of(&v), &v.checks, ExprArith::Float).expect("must validate");
         let schema = schema_of(&v).with_checks(checks);
         let compiled = CompiledChecks::compile(&schema)
             .expect("compile must succeed")
@@ -2298,7 +2352,8 @@ mod tests {
     #[test]
     fn compiled_checks_enforce_division_by_zero_fails_closed() {
         let v = parse_create_table("CREATE TABLE docs (qty INTEGER CHECK (100 / qty > 1))");
-        let checks = validate_and_build(&schema_of(&v), &v.checks).expect("must validate");
+        let checks =
+            validate_and_build(&schema_of(&v), &v.checks, ExprArith::Float).expect("must validate");
         let schema = schema_of(&v).with_checks(checks);
         let compiled = CompiledChecks::compile(&schema)
             .expect("compile must succeed")
@@ -2330,6 +2385,7 @@ mod tests {
                     name: "c".to_string(),
                     columns: vec!["qty".to_string()],
                     predicate_sql: "qty > 0".to_string(),
+                    arith: ExprArith::Float,
                 }]);
             let compiled = CompiledChecks::compile(&schema)
                 .expect("compile must succeed")
@@ -2363,8 +2419,13 @@ mod tests {
         let predicates =
             crate::sql::allowlist::parse_check_predicate_text("flag = id").expect("parse");
         let mut node_budget = crate::sql::udf_call::MAX_EXPR_NODES;
-        let err = crate::sql::parser::bind_check_predicates(&predicates, &schema, &mut node_budget)
-            .expect_err("BOOLEAN column must still be rejected under the CHECK policy");
+        let err = crate::sql::parser::bind_check_predicates(
+            &predicates,
+            &schema,
+            &mut node_budget,
+            ExprArith::Float,
+        )
+        .expect_err("BOOLEAN column must still be rejected under the CHECK policy");
         assert_eq!(err.wire_code(), "22000");
     }
 
@@ -2386,7 +2447,8 @@ mod tests {
             "CREATE TABLE docs (kind TEXT, body TEXT, CHECK (kind = 'a' AND body LIKE 'ab%'))",
         );
         let schema = schema_of(&v);
-        let checks = validate_and_build(&schema, &v.checks).expect("must validate");
+        let checks =
+            validate_and_build(&schema, &v.checks, ExprArith::Float).expect("must validate");
         assert_eq!(checks[0].predicate_sql, "kind = 'a' AND body LIKE 'ab%'");
     }
 
@@ -2743,7 +2805,8 @@ mod tests {
     fn render_predicates_escapes_single_quote_in_literal() {
         let v = parse_create_table("CREATE TABLE docs (kind TEXT CHECK (kind = 'a''b'))");
         let schema = schema_of(&v);
-        let checks = validate_and_build(&schema, &v.checks).expect("must validate");
+        let checks =
+            validate_and_build(&schema, &v.checks, ExprArith::Float).expect("must validate");
         assert_eq!(checks[0].predicate_sql, "kind = 'a''b'");
         // 再パースでも同じ値へ戻ることを確認（往復一致検証が既に固定しているが
         // ここでも明示する）。
@@ -2823,7 +2886,8 @@ mod tests {
 
     fn compile_docs(ddl_body: &str) -> (TableSchema, CompiledChecks) {
         let v = parse_create_table(&format!("CREATE TABLE docs ({ddl_body})"));
-        let checks = validate_and_build(&schema_of(&v), &v.checks).expect("must validate");
+        let checks =
+            validate_and_build(&schema_of(&v), &v.checks, ExprArith::Float).expect("must validate");
         let schema = schema_of(&v).with_checks(checks);
         let compiled = CompiledChecks::compile(&schema)
             .expect("compile")
@@ -3177,7 +3241,7 @@ mod tests {
         ] {
             let v = parse_create_table(&format!("CREATE TABLE docs ({ddl})"));
             let schema = schema_of(&v);
-            let checks = validate_and_build(&schema, &v.checks)
+            let checks = validate_and_build(&schema, &v.checks, ExprArith::Float)
                 .unwrap_or_else(|e| panic!("{ddl} must validate: {e:?}"));
             let want: Vec<String> = cols.iter().map(|c| c.to_string()).collect();
             assert_eq!(checks[0].columns, want, "{ddl}");
@@ -3190,7 +3254,8 @@ mod tests {
                 ddl_cols = ddl.split(", CHECK").next().unwrap_or(""),
                 sql = checks[0].predicate_sql
             ));
-            let checks2 = validate_and_build(&schema_of(&v2), &v2.checks).expect("re-validate");
+            let checks2 = validate_and_build(&schema_of(&v2), &v2.checks, ExprArith::Float)
+                .expect("re-validate");
             assert_eq!(checks[0].predicate_sql, checks2[0].predicate_sql, "{ddl}");
         }
     }
@@ -3204,7 +3269,7 @@ mod tests {
         ] {
             let v = parse_create_table(sql);
             let schema = schema_of(&v);
-            let err = validate_and_build(&schema, &v.checks)
+            let err = validate_and_build(&schema, &v.checks, ExprArith::Float)
                 .expect_err(&format!("{sql:?} must be rejected"));
             assert_eq!(err.wire_code(), "42601", "{sql}");
         }

@@ -22,7 +22,9 @@ use crate::catalog::function::{FunctionDef, FunctionLanguage, ReturnShape, MAX_F
 use crate::sql::allowlist::{parse_stored_function_body, SqlSurfaceError};
 use crate::sql::cast::CastType;
 use crate::sql::udf_call::{commit_function_definition, prepare_function_for_catalog_load};
-use crate::sql::udf_call::{CatalogBinding, Expr, RoutineDefinition, RoutineReturn, UdfRegistry};
+use crate::sql::udf_call::{
+    CatalogBinding, Expr, ExprArith, RoutineDefinition, RoutineReturn, UdfRegistry,
+};
 use crate::sql::udf_ddl::udf_cast_from_function_type;
 use crate::storage::Storage;
 
@@ -133,6 +135,8 @@ struct Pending {
     param_types: Vec<Option<CastType>>,
     return_type: Option<CastType>,
     body: Expr,
+    /// 本体の計算の版（カタログの記録）。
+    arith: ExprArith,
 }
 
 /// テナント `tenant_id` の UDF カタログを `registry` へロードする（セッション開始時）。何度呼んでも
@@ -282,6 +286,7 @@ fn load_defs_into(
             param_types,
             return_type,
             body,
+            arith: def.arith,
         });
     }
 
@@ -301,6 +306,7 @@ fn load_defs_into(
                 &p.param_types,
                 p.return_type.as_ref(),
                 &p.body,
+                p.arith,
             ) {
                 Ok(prepared) => {
                     let key = prepared.key.clone();
@@ -390,6 +396,7 @@ mod tests {
             body_source: body.to_string(),
             attrs: FunctionAttributes::default(),
             standard_body: false,
+            arith: ExprArith::Float,
         }
     }
 
@@ -511,7 +518,8 @@ mod tests {
             parse_stored_function_body(&toks).expect("body")
         };
         let prepared =
-            prepare_function_definition(&reg, "f", &["x".to_string()], &body).expect("prep");
+            prepare_function_definition(&reg, "f", &["x".to_string()], &body, ExprArith::Float)
+                .expect("prep");
         commit_function_definition(&mut reg, prepared);
         load(&s, "t", &mut reg).expect("load");
         assert!(!reg.is_catalog_origin("f"));
@@ -536,8 +544,14 @@ mod tests {
         };
         for i in 0..MAX_SESSION_UDFS {
             let name = format!("loc{i}");
-            let prepared =
-                prepare_function_definition(&reg, &name, &["x".to_string()], &body).expect("prep");
+            let prepared = prepare_function_definition(
+                &reg,
+                &name,
+                &["x".to_string()],
+                &body,
+                ExprArith::Float,
+            )
+            .expect("prep");
             commit_function_definition(&mut reg, prepared);
         }
         s.create_function("t", &decl("f", &["x"], "x + 1"))
@@ -575,11 +589,24 @@ mod tests {
         };
         for i in 0..MAX_SESSION_UDFS {
             let name = format!("loc{i}");
-            let prepared =
-                prepare_function_definition(&reg, &name, &["x".to_string()], &body).expect("prep");
+            let prepared = prepare_function_definition(
+                &reg,
+                &name,
+                &["x".to_string()],
+                &body,
+                ExprArith::Float,
+            )
+            .expect("prep");
             commit_function_definition(&mut reg, prepared);
         }
-        assert!(prepare_function_definition(&reg, "extra", &["x".to_string()], &body).is_err());
+        assert!(prepare_function_definition(
+            &reg,
+            "extra",
+            &["x".to_string()],
+            &body,
+            ExprArith::Float
+        )
+        .is_err());
         assert_eq!(reg.catalog_entry_count(), MAX_FUNCTIONS);
     }
 
@@ -598,8 +625,14 @@ mod tests {
         };
         for i in 0..MAX_SESSION_UDFS {
             let name = format!("loc{i}");
-            let prepared =
-                prepare_function_definition(&reg, &name, &["x".to_string()], &body).expect("prep");
+            let prepared = prepare_function_definition(
+                &reg,
+                &name,
+                &["x".to_string()],
+                &body,
+                ExprArith::Float,
+            )
+            .expect("prep");
             commit_function_definition(&mut reg, prepared);
         }
         s.create_function("t", &decl("orphan", &["x"], "gone ( x )"))

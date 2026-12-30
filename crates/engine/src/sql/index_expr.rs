@@ -23,7 +23,7 @@ use crate::sql::allowlist::{
 };
 use crate::sql::lexer::{Keyword, Token};
 use crate::sql::udf_call::{
-    is_builtin_function_name, is_current_time_function_name, ArraySubscript, Expr,
+    is_builtin_function_name, is_current_time_function_name, ArraySubscript, Expr, ExprArith,
 };
 
 /// 部分クエリの拒否文言（PostgreSQL 17 の公開文言）。
@@ -672,6 +672,8 @@ pub(crate) struct BoundIndexExpression {
     pub(crate) referenced_columns: Vec<String>,
     /// VECTOR 列（埋め込み）を参照するか。
     pub(crate) references_embedding: bool,
+    /// 束縛に使った計算の版（カタログへ保存する値と、一意キー索引の署名の材料）。
+    pub(crate) arith: ExprArith,
 }
 
 /// ゾーン無し `TIMESTAMPTZ` リテラル（`session_local`）を、定義時のセッション TZ で UTC の確定値へ
@@ -796,23 +798,28 @@ pub(crate) fn assignment_cast_is_session_dependent(
 ) -> bool {
     use crate::catalog::ColumnType;
     use crate::sql::udf_call::ExprType;
+    // 日時・文字列の型だけを見る判定なので、整数の計算の仕方は結果に影響しない。
+    let arith = ExprArith::Float;
     // 配列列への代入は要素ごとの変換になる（`bind_array_assignment`）。変換元・先の要素型の組が
     // [`elem_assignment_is_session_dependent`] に該当すれば TZ・書式依存として扱う（fail-closed）。
     if let ColumnType::Array(at) = target {
         let dst = at.elem();
         if let Expr::ArrayConstructor(items) = expr {
             return items.iter().any(|i| {
-                static_type_of(i, schema)
+                static_type_of(i, schema, arith)
                     .and_then(expr_type_elem)
                     .is_some_and(|src| elem_assignment_is_session_dependent(src, dst))
             });
         }
-        return array_source_elem(expr, schema)
+        return array_source_elem(expr, schema, arith)
             .is_some_and(|src| elem_assignment_is_session_dependent(src, dst));
     }
     // スカラー列も配列要素と同じ判定を共有する（`TIMESTAMPTZ` → `TIME`・文字列、日時 → 文字列を含む）。
     // 文字列 → `TIMESTAMPTZ` は定数リテラルの取り込みと区別できないため、スカラーでは対象外とする。
-    match (column_type_elem(target), static_type_of(expr, schema)) {
+    match (
+        column_type_elem(target),
+        static_type_of(expr, schema, arith),
+    ) {
         (Some(dst), Some(src_ty)) => {
             src_ty != ExprType::Text
                 && expr_type_elem(src_ty)
@@ -876,10 +883,11 @@ fn column_type_elem(ty: &crate::catalog::ColumnType) -> Option<crate::catalog::A
 fn static_type_of(
     sub: &Expr,
     schema: &crate::catalog::TableSchema,
+    arith: ExprArith,
 ) -> Option<crate::sql::udf_call::ExprType> {
     let udfs = crate::sql::udf_call::UdfRegistry::default();
     let mut budget = crate::sql::udf_call::MAX_EXPR_NODES;
-    crate::sql::udf_call::bind_order_expr(sub, schema, &udfs, &mut budget)
+    crate::sql::udf_call::bind_order_expr(sub, schema, &udfs, &mut budget, arith)
         .ok()
         .map(|(_, ty)| ty)
 }
@@ -888,10 +896,11 @@ fn static_type_of(
 fn merge_branch_elems<'a>(
     branches: impl Iterator<Item = &'a Expr>,
     schema: &crate::catalog::TableSchema,
+    arith: ExprArith,
 ) -> Option<crate::catalog::ArrayElemType> {
     let mut found = None;
     for b in branches {
-        match array_source_elem(b, schema) {
+        match array_source_elem(b, schema, arith) {
             Some(crate::catalog::ArrayElemType::TimestampTz) => {
                 return Some(crate::catalog::ArrayElemType::TimestampTz);
             }
@@ -907,6 +916,7 @@ fn merge_branch_elems<'a>(
 fn array_source_elem(
     e: &Expr,
     schema: &crate::catalog::TableSchema,
+    arith: ExprArith,
 ) -> Option<crate::catalog::ArrayElemType> {
     use crate::catalog::{ArrayElemType, ColumnType};
     match e {
@@ -916,20 +926,23 @@ fn array_source_elem(
         }),
         Expr::Cast { ty, .. } => ty.array_elem_type(),
         // 分岐式は各枝の要素型を再帰評価し、`TIMESTAMPTZ` が 1 つでもあればそれを採る（fail-closed。Issue #3233）。
-        Expr::Coalesce(items) => merge_branch_elems(items.iter(), schema),
-        Expr::NullIf(a, b) => merge_branch_elems([a.as_ref(), b.as_ref()].into_iter(), schema),
+        Expr::Coalesce(items) => merge_branch_elems(items.iter(), schema, arith),
+        Expr::NullIf(a, b) => {
+            merge_branch_elems([a.as_ref(), b.as_ref()].into_iter(), schema, arith)
+        }
         // 単純 CASE の被演算子（`operand`）は値を返さないため判定対象外（分岐結果のみ）。
         Expr::Case {
             whens, else_result, ..
         } => merge_branch_elems(
             whens.iter().map(|(_, r)| r).chain(else_result.as_deref()),
             schema,
+            arith,
         ),
         // 要素の静的型から要素型を決める。`TIMESTAMPTZ` を含めばそれ、無ければ最初に判明した型。
         Expr::ArrayConstructor(items) => {
             let mut found = None;
             for i in items {
-                match static_type_of(i, schema).and_then(expr_type_elem) {
+                match static_type_of(i, schema, arith).and_then(expr_type_elem) {
                     Some(ArrayElemType::TimestampTz) => return Some(ArrayElemType::TimestampTz),
                     Some(t) if found.is_none() => found = Some(t),
                     _ => {}
@@ -944,7 +957,7 @@ fn array_source_elem(
             let udfs = crate::sql::udf_call::UdfRegistry::default();
             let mut budget = crate::sql::udf_call::MAX_EXPR_NODES;
             let (bound, _) =
-                crate::sql::udf_call::bind_order_expr(e, schema, &udfs, &mut budget).ok()?;
+                crate::sql::udf_call::bind_order_expr(e, schema, &udfs, &mut budget, arith).ok()?;
             match bound {
                 BoundExpr::ArraySlice { elem, .. } => Some(elem),
                 BoundExpr::ArrayFn(f)
@@ -1010,14 +1023,16 @@ fn cast_is_datetime(ty: &crate::sql::cast::CastType) -> bool {
 ///   時刻・間隔型と文字列系の相互変換（`DateStyle`／`IntervalStyle` 依存）
 ///
 /// 型を決められない部分式はこの判定に寄与しない（式全体は束縛に成功している）。
-/// `Expr` の全 variant を網羅する（`_ =>` 無し。fail-closed）。
+/// `Expr` の全 variant を網羅する（`_ =>` 無し。fail-closed）。`arith` は部分式の型を求める束縛に使う
+/// 計算の仕方で、式そのものの束縛と同じものを渡す。
 pub(crate) fn check_bound_index_expression_determinism(
     expr: &Expr,
     schema: &crate::catalog::TableSchema,
+    arith: ExprArith,
 ) -> Result<(), SqlSurfaceError> {
     use crate::sql::udf_call::{BinOp, ExprType};
-    let rec = |e: &Expr| check_bound_index_expression_determinism(e, schema);
-    let ty_of = |e: &Expr| static_type_of(e, schema);
+    let rec = |e: &Expr| check_bound_index_expression_determinism(e, schema, arith);
+    let ty_of = |e: &Expr| static_type_of(e, schema, arith);
     match expr {
         Expr::Number(_)
         | Expr::String(_)
@@ -1121,7 +1136,7 @@ pub(crate) fn check_bound_index_expression_determinism(
         Expr::Cast { expr: inner, ty } => {
             let src = ty_of(inner);
             // 配列は要素型で判定する（`TIMESTAMPTZ[]` ⇔ 文字列・naive 日時配列の変換も TZ 依存。Issue #3233）。
-            let src_elem = array_source_elem(inner, schema);
+            let src_elem = array_source_elem(inner, schema, arith);
             let dst_elem = match ty {
                 crate::sql::cast::CastType::Array(e) => Some(e.as_ref()),
                 _ => None,
@@ -1228,9 +1243,13 @@ fn check_index_result_type(ty: crate::sql::udf_call::ExprType) -> Result<(), Sql
 ///
 /// 保存するのは 6 の正規化テキストだけで、呼び出し元の生入力を連結しない。UDF レジストリは
 /// 空（構文段が組み込み以外の関数を拒否済みで、セッション外で消える関数に依存しない）。
+///
+/// `arith` は索引の計算の版（Issue #4647。新しい索引は [`ExprArith::NEW_STORED_DEFINITION`]、保存済みの
+/// 索引は記録の版）で、結果の [`BoundIndexExpression::arith`] にそのまま載る。
 pub(crate) fn bind_index_expression(
     expr: &Expr,
     schema: &crate::catalog::TableSchema,
+    arith: ExprArith,
 ) -> Result<BoundIndexExpression, SqlSurfaceError> {
     if expr_contains_collate(expr) {
         return Err(SqlSurfaceError::FeatureNotSupported {
@@ -1240,8 +1259,9 @@ pub(crate) fn bind_index_expression(
     let folded = fold_session_local_literals(expr)?;
     let udfs = crate::sql::udf_call::UdfRegistry::default();
     let mut budget = crate::sql::udf_call::MAX_EXPR_NODES;
-    let (bound, ty) = crate::sql::udf_call::bind_order_expr(&folded, schema, &udfs, &mut budget)?;
-    check_bound_index_expression_determinism(&folded, schema)?;
+    let (bound, ty) =
+        crate::sql::udf_call::bind_order_expr(&folded, schema, &udfs, &mut budget, arith)?;
+    check_bound_index_expression_determinism(&folded, schema, arith)?;
     check_index_result_type(ty)?;
     let sql = crate::sql::check_constraint::render_expr(&folded);
     let not_storable = || SqlSurfaceError::FeatureNotSupported {
@@ -1272,6 +1292,7 @@ pub(crate) fn bind_index_expression(
         sql,
         referenced_columns,
         references_embedding,
+        arith,
     })
 }
 
@@ -1342,10 +1363,12 @@ fn without_word_quotes(sql: &str) -> String {
 /// 一括適用されるため列名の入れ替えでも連鎖置換が起きない）と、`ALTER COLUMN TYPE` の再束縛
 /// （`rename` が `None`。新しい型で束縛・決定性・結果型ゲートを再判定する）が共有する唯一の経路。
 /// 保存テキストは untrusted として再解析し、[`bind_index_expression`] が往復一致まで確認する。
+/// `arith` は保存済みの索引の計算の版で、書き直した後も同じ版を保つ。
 pub(crate) fn rebind_stored_index_expression(
     stored_sql: &str,
     schema: &crate::catalog::TableSchema,
     rename: Option<(&str, &str)>,
+    arith: ExprArith,
 ) -> Result<BoundIndexExpression, SqlSurfaceError> {
     let parsed = crate::sql::allowlist::parse_index_expression_text(stored_sql)?;
     let expr = match rename {
@@ -1358,7 +1381,7 @@ pub(crate) fn rebind_stored_index_expression(
         }),
         None => parsed,
     };
-    bind_index_expression(&expr, schema)
+    bind_index_expression(&expr, schema, arith)
 }
 
 #[cfg(test)]
@@ -1456,7 +1479,7 @@ mod tests {
 
     fn bind_sql(sql: &str) -> Result<BoundIndexExpression, SqlSurfaceError> {
         let expr = crate::sql::allowlist::parse_index_expression_text(sql)?;
-        bind_index_expression(&expr, &bind_schema())
+        bind_index_expression(&expr, &bind_schema(), ExprArith::Float)
     }
 
     fn bind_code(sql: &str) -> &'static str {
@@ -1611,12 +1634,13 @@ mod tests {
     }
 
     /// 式の最上位の `COLLATE` は束縛段でも `0A000`（構文段の最終ゲートの多層防御）。
+    // tracked: #3534
     #[test]
     fn top_level_collate_is_rejected_at_binding() {
         let expr = crate::sql::allowlist::parse_index_expression_text("lang COLLATE \"C\"")
             .expect("parse");
         assert!(matches!(
-            bind_index_expression(&expr, &bind_schema()),
+            bind_index_expression(&expr, &bind_schema(), ExprArith::Float),
             Err(SqlSurfaceError::FeatureNotSupported { .. })
         ));
     }
