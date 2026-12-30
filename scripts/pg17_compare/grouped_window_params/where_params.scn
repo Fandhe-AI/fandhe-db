@@ -1,0 +1,64 @@
+# Issue #4622: 集計とウィンドウを併用する文の WHERE の $n。
+Q CREATE TYPE mood4622 AS ENUM ('happy', 'sad')
+Q CREATE TABLE p4622 (id integer primary key, e mood4622, u uuid, d date, ts timestamp, n numeric(10,2), j jsonb)
+Q INSERT INTO p4622 (id, e, u, d, ts, n, j) VALUES (1, 'happy', '550e8400-e29b-41d4-a716-446655440000', '2026-01-02', '2026-01-02 03:04:05', 1.50, '{"a": 1}'), (2, 'sad', '550e8400-e29b-41d4-a716-446655440001', '2026-02-02', '2026-02-02 00:00:00', 2.50, '{"a": 2}')
+P e1 SELECT e, row_number() OVER (ORDER BY count(*)) FROM p4622 WHERE e = $1 GROUP BY e
+D S e1
+B pe1 e1 happy
+E pe1
+S
+P u1 SELECT u, row_number() OVER (ORDER BY count(*)) FROM p4622 WHERE u = $1 GROUP BY u
+D S u1
+B pu1 u1 550e8400-e29b-41d4-a716-446655440000
+E pu1
+S
+P d1 SELECT d, row_number() OVER (ORDER BY count(*)) FROM p4622 WHERE d > $1 GROUP BY d
+D S d1
+B pd1 d1 2026-01-02
+E pd1
+S
+P t1 SELECT ts, row_number() OVER (ORDER BY count(*)) FROM p4622 WHERE ts > $1 GROUP BY ts
+D S t1
+B pt1 t1 2026-01-02T03:04:05
+E pt1
+S
+P n1 SELECT n, row_number() OVER (ORDER BY count(*)) FROM p4622 WHERE n > $1 GROUP BY n
+D S n1
+B pn1 n1 1.50
+E pn1
+S
+P j1 SELECT id, row_number() OVER (ORDER BY count(*)) FROM p4622 WHERE j = $1 GROUP BY id
+D S j1
+B pj1 j1 {"a":1}
+E pj1
+S
+P m1 SELECT e, row_number() OVER (ORDER BY count(*)) FROM p4622 WHERE e = $1 AND u = $2 GROUP BY e
+D S m1
+B pm1 m1 happy 550e8400-e29b-41d4-a716-446655440000
+E pm1
+S
+P r1 SELECT e, row_number() OVER (ORDER BY count(*)) FROM p4622 WHERE e = $1 OR e = $1 GROUP BY e
+D S r1
+B pr1 r1 sad
+E pr1
+S
+P h1 SELECT e, row_number() OVER (ORDER BY count(*)) FROM p4622 WHERE e = $1 GROUP BY e HAVING count(*) > $2
+D S h1
+B ph1 h1 happy 0
+E ph1
+S
+P h2 SELECT count(*), row_number() OVER (ORDER BY count(*)) FROM p4622 WHERE e = $1 HAVING count(*) FILTER (WHERE e = $2) > 0
+D S h2
+B ph2 h2 happy happy
+E ph2
+S
+P x1 SELECT e, row_number() OVER (ORDER BY count(*)) FROM p4622 WHERE e = $1 AND e = 'bogus' GROUP BY e
+D S x1
+B px1 x1 happy
+E px1
+S
+P c1 SELECT e, count(*) FROM p4622 WHERE e = $1 GROUP BY e
+D S c1
+B pc1 c1 happy
+E pc1
+S

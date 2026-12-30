@@ -19914,7 +19914,7 @@ fn tokens_contain_group_by(tokens: &[Token]) -> bool {
 }
 
 /// トークン列にウィンドウ項目の目印 `) OVER (` の並びがあるか（同上）。
-fn tokens_contain_window_over(tokens: &[Token]) -> bool {
+pub(crate) fn tokens_contain_window_over(tokens: &[Token]) -> bool {
     tokens.windows(3).any(|w| {
         matches!(w[0], Token::Punct(')'))
             && matches!(&w[1], Token::Ident(name) if name.eq_ignore_ascii_case("OVER"))
@@ -28351,7 +28351,12 @@ fn has_top_level_having_clause(tokens: &[Token]) -> bool {
             Token::Ident(name) if depth == 0 && name.eq_ignore_ascii_case("HAVING") && i > 0 => {
                 let prev_ends_expr = match tokens.get(i - 1) {
                     Some(Token::Ident(prev)) => !prev.eq_ignore_ascii_case("AS"),
-                    Some(Token::Number(_) | Token::StringLiteral(_) | Token::Punct(')')) => true,
+                    Some(
+                        Token::Number(_)
+                        | Token::StringLiteral(_)
+                        | Token::Param(_)
+                        | Token::Punct(')'),
+                    ) => true,
                     _ => false,
                 };
                 let next_starts_expr = match tokens.get(i + 1) {
@@ -34951,7 +34956,7 @@ fn distinct_on_explain_unsupported() -> SqlSurfaceError {
 }
 
 /// 文の最上位（括弧の外）に `GROUP BY` があるか。サブクエリ内の `GROUP BY` は数えない。
-fn has_top_level_group_by(tokens: &[Token]) -> bool {
+pub(crate) fn has_top_level_group_by(tokens: &[Token]) -> bool {
     let mut depth = 0usize;
     tokens.windows(2).any(|w| match w {
         [Token::Punct('('), _] => {

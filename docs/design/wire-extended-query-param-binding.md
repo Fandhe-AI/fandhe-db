@@ -574,3 +574,42 @@ SET 右辺・WHERE の `<列|公開名.列> = $n`（`AND` 区切りの連言）�
   併用できる。JOIN の選択リストの 2 関数は、派生表を持つ `FROM` では受理しない。
 - 拒否: ほかの位置の `$n` は `42601`。`NULL` の束縛は、JOIN の `WHERE` に `= NULL` の葉が無いため固定の `0A000`。
 - Describe 用の等価述語の序数フラグは LATERAL 文と同じく渡さない（派生表の本文の実リテラルへ誤適用しない）。
+
+## Issue #4622 追記: 集計とウィンドウを併用する文の `$n`（SQL-64・SQL-14・WIRE-12 のポインタ）
+
+`Describe(Statement)` は、`$n` のダミー値が型の入力検査に掛からないように「`$n` 由来の位置の印」を使う。
+内側の文を実行する由来（`BufferedOrigin`）では、本文が利用者の `WHERE` をそのまま持ち、等価述語の序数が
+外側の文と一致するものにだけ印を渡す。渡さない由来は本文の全リテラルを検証する。
+
+| 由来 | 利用者の `WHERE` の位置 | 印 | 理由 |
+| --- | --- | --- | --- |
+| `GroupedWindow` | 本文（集計文） | 渡す | 利用者の `FROM` 以降の複写。実表だけが対象で、前に足される述語が無い |
+| `SelectSrf` | 本文（走査・JOIN） | 渡す | Issue #4533 |
+| `JoinWindow` | 本文（JOIN） | 渡さない | 実表どうしの JOIN の `$n` は Parse で拒否する。派生表と実表の JOIN は文字列系と整数の列だけで印が要らない |
+| `MaterializedCte` | 本文は CTE・派生表 | 渡さない | `WITH`・派生表の `$n` は上の派生表と実表の JOIN を除き Parse で拒否する |
+| `View` | 外側の層（本文はビュー定義） | 渡さない | 渡すと定義の実リテラルへ誤って当たる |
+| `FunctionScan` | 外側の層（本文は関数呼び出し） | 渡さない | 本文に `WHERE` が無い |
+
+- `WHERE` の外の `$n`（`HAVING`・`LIMIT`・`ntile`・`FILTER`）は、固定の
+  `parameter placeholder $n is not supported at this position`（`42601`）で拒否する。
+- `GROUP BY` の無いウィンドウ併用文は、`WHERE` 領域が `HAVING` の中まで延びる。`HAVING` より後ろの `$n` は
+  Parse で同じ文言で拒否する（`sql::params::window_having_param`）。あわせて、`HAVING` の直前が `$n` でも
+  句と認識する。
+
+### PostgreSQL 17 との差
+
+照合は `scripts/pg17_compare/grouped_window_params/where_params.scn`（`postgres:17.11`）。行の値は、本実装が
+拒否する `HAVING` の 2 形を除いて一致した。
+
+- `HAVING` の `$n`: PostgreSQL は受理し、本実装は Parse で `42601`。
+- 不正な実リテラル: SQLSTATE は同じ `22P02`。PostgreSQL は Parse、本実装は Describe で返す。
+- ENUM の型 OID: 本実装は `text`（25）を公告する。素の集計文も同じ。
+
+### 残る同種の症状（本追記の対象外）
+
+- `LIMIT` などを持つビューの外側の `WHERE <ENUM 列> = $1` は、`Describe` が `22P02` になる
+  （外側の層の束縛が印を受け取らない）。
+- ウィンドウの無い集計文の `HAVING count(*) FILTER (WHERE <ENUM 列> = $2)` は、`GROUP BY` が無く `WHERE` が
+  あると Parse を通り、`Describe` が `22P02` になる。
+- DDL を積んだ明示 Tx では、この形の Execute は `0A000` になる。Describe は、確定済みの表なら成功し、
+  同じ Tx で作った表なら `42P01` になる（`$n` の有無に依らない）。

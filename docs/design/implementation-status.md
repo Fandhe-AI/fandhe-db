@@ -4922,3 +4922,11 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
   本体の最上位が `abs`・`GREATEST`・`LEAST` のときに別の引数の型を使う誤りだけを直した（`is_bound_from`）。
 - テスト: `crates/engine/tests/sql_t01_39/sql4647_integer_condition_arith.rs`・`tests/core_misc/expression_index_planner.rs`。
   照合: `scripts/pg17_compare/integer_arith_conditions/`。
+
+## Issue #4622: 集計とウィンドウを併用する文の `$n` の Describe（SQL-64・WIRE-12 ポインタ）
+
+- `BufferedOrigin::GroupedWindow` の本文へ `$n` の位置の印を渡し、`GROUP BY` の無いウィンドウ併用文の
+  `HAVING` 内の `$n` は Parse で拒否する。由来ごとの判断は
+  [wire-extended-query-param-binding.md](wire-extended-query-param-binding.md)「Issue #4622 追記」。
+- テスト: `sql_t40_up/sql4622_grouped_window_params.rs`・`wire_sql/wire_sql4622_grouped_window_params.rs`。
+- 依存・`unsafe`・公開 API・CI の変更なし。
