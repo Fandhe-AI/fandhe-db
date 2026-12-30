@@ -378,6 +378,18 @@ UPDATE g SET n = 50 WHERE id IN (SELECT BAD FROM g) => 42601
 UPDATE g SET n = BAD => 42601
 WITH c AS (SELECT BAD AS z FROM g) DELETE FROM g USING c WHERE c.z = g.id => 42601
 SELECT id, n FROM g ORDER BY id => rows 1,3 | 2,4
+CREATE TABLE p (id bigint PRIMARY KEY, n int, {w} int, "not" int, "all" int, "distinct" int, "then" int, "or" int) => ok
+INSERT INTO p VALUES (1, 3, 1, 1, 1, 1, 1, 1) => ok
+SELECT {w} n WHEN 3 THEN "not" END FROM p => 42601
+SELECT {w} n WHEN 3 THEN "all" END FROM p => 42601
+SELECT {w} n WHEN "distinct" THEN 1 END FROM p => 42601
+SELECT {w} "not" WHEN 1 THEN "then" END FROM p => 42601
+SELECT CASE n WHEN 9 THEN 1 ELSE {w} n WHEN 3 THEN NOT "or" END END FROM p => 42601
+SELECT {w} n WHEN 3 THEN 1 END case FROM p => 42601
+SELECT id FROM p WHERE id = {w} n WHEN 3 THEN 1 END OR case = 1 => 42601
+INSERT INTO p (id, n) SELECT id + 10, {w} n WHEN 3 THEN "all" END FROM p => 42601
+MERGE INTO p USING (SELECT {w} n WHEN 3 THEN "all" ELSE "not" END AS z FROM p) s ON s.z = p.id WHEN MATCHED THEN DELETE => 42601
+SELECT id FROM p => rows 1
 "#;
 
 #[test]

@@ -8175,106 +8175,7 @@ impl<'a> Parser<'a> {
     /// 走査長は [`CASE_START_SCAN_LIMIT`] で打ち切る（超えたら偽。後続の構文解析で `42601`
     /// に落ちる fail-closed）。`case + case + ...` のような入力で 2 乗時間にならないための上限。
     fn case_expr_starts_at(&self, pos: usize) -> bool {
-        let Some(Token::Ident(name)) = self.tok(pos) else {
-            return false;
-        };
-        if !name.eq_ignore_ascii_case("CASE") {
-            return false;
-        }
-        let word_at = |i: usize, w: &str| {
-            matches!(self.tok(i), Some(Token::Ident(n)) if n.eq_ignore_ascii_case(w)
-                && !self.is_quoted_at(i))
-        };
-        let first = pos.saturating_add(1);
-        // 引用付きの `"case"` は列の名前。問い合わせでも、`CASE` 式と紛れる位置の印は残っている（[`quoted_case_heads`]）。
-        if self.is_quoted_at(pos) {
-            return false;
-        }
-        if matches!(self.tok(first), Some(Token::Ident(n)) if n.eq_ignore_ascii_case("WHEN")) {
-            return true;
-        }
-        // 直後が被演算子の開始（識別子・修飾列・数値・文字列・`(`）でなければ列名 `case` の参照
-        // （`THEN case + 1 WHEN ...` の `case` を、外側の `WHEN` まで先読みして単純形と
-        // 取り違えない。検索形 CASE 内の列名 `case` の後方互換。`-x` 等の符号付き被演算子は
-        // 従来 `42601` で、列参照側へ倒す fail-closed）。中置の語（`AND`・`IS` 等）も同様。
-        let operand_start = match self.tok(first) {
-            Some(
-                Token::QualifiedIdent { .. }
-                | Token::Number(_)
-                | Token::StringLiteral(_)
-                | Token::Punct('('),
-            ) => true,
-            Some(Token::Ident(_)) => ![
-                "AND", "OR", "IS", "IN", "LIKE", "ILIKE", "BETWEEN", "THEN", "ELSE", "END", "AS",
-            ]
-            .iter()
-            .any(|w| word_at(first, w)),
-            _ => false,
-        };
-        if !operand_start {
-            return false;
-        }
-        // 括弧の深さと入れ子の `CASE ... END` の深さは別カウンタで数える（列名 `case`・`end` が
-        // 括弧内に現れても、入れ子の CASE と取り違えて括弧の対応を崩さないため）。
-        let mut parens: usize = 0;
-        let mut cases: usize = 0;
-        let mut i = first;
-        let end = first.saturating_add(CASE_START_SCAN_LIMIT);
-        while i < end {
-            let Some(tok) = self.tok(i) else {
-                return false;
-            };
-            let top = parens == 0 && cases == 0;
-            match tok {
-                Token::Punct('(' | '[') => parens = parens.saturating_add(1),
-                Token::Punct(')' | ']') => {
-                    if parens == 0 {
-                        return false;
-                    }
-                    parens -= 1;
-                }
-                Token::Punct(',' | ';') if top => return false,
-                Token::Keyword(_) if top => return false,
-                Token::Ident(_) => {
-                    if word_at(i, "CASE") {
-                        // 直後が WHEN か被演算子の開始なら入れ子の CASE、`)` `,` や演算子なら列名 `case`。
-                        let nested = word_at(i.saturating_add(1), "WHEN")
-                            || matches!(
-                                self.tok(i.saturating_add(1)),
-                                Some(
-                                    Token::Ident(_)
-                                        | Token::QualifiedIdent { .. }
-                                        | Token::Number(_)
-                                        | Token::StringLiteral(_)
-                                        | Token::Punct('(')
-                                )
-                            );
-                        if nested {
-                            cases = cases.saturating_add(1);
-                        }
-                    } else if word_at(i, "END") {
-                        if cases > 0 {
-                            cases -= 1;
-                        } else if parens == 0 {
-                            return false;
-                        }
-                    } else if top {
-                        if word_at(i, "WHEN") {
-                            return true;
-                        }
-                        if ["THEN", "ELSE", "AS", "AND", "OR"]
-                            .iter()
-                            .any(|w| word_at(i, w))
-                        {
-                            return false;
-                        }
-                    }
-                }
-                _ => {}
-            }
-            i = i.saturating_add(1);
-        }
-        false
+        case_expr_start(|i| self.tok(i), |i| self.is_quoted_at(i), pos).unwrap_or(false)
     }
 
     /// `offset` 個先のトークンが区切り文字 `c` かを消費せずに判定する
@@ -22599,119 +22500,150 @@ pub(crate) fn normalize_inner_query_tokens(tokens: Vec<Token>) -> Vec<Token> {
     }
 }
 
-/// 引用の印を残す `"case"` の位置。裸の語と区別できないと、`CASE` 式の頭（`"case" n WHEN ... END`）として実行して
-/// しまうもので、次のどちらか。印のある語を構文解析は常に列と読む。
-///
-/// - 同じ深さの 1 項目の中で、`END` が裸の `CASE` より多い（余った `END` の相手は引用付きの `"case"` しかない）
-/// - 直後が `WHEN`（`THEN "case" WHEN ...`）
-///
-/// 列 `"end"`・`"then"` などを `CASE` の語と数えないよう、項が来る位置の語は列と数える。
-fn quoted_case_heads(tokens: &[Token]) -> Vec<usize> {
-    /// 括弧の段ごとの、いま読んでいる 1 項目の状態。
-    #[derive(Default)]
-    struct Item {
-        marked: Vec<usize>,
-        cases: usize,
-        ends: usize,
-        /// `THEN` が出たか（それより前の `END` は表の別名など）。
-        seen_then: bool,
-        /// 直前が項で、次に来る語は演算子か句の語。
-        after_operand: bool,
+/// [`Parser::case_expr_starts_at`] の本体。引用の印を外してよいかの判定（[`quoted_case_heads`]）と共有する。
+/// 走査の上限に達したら `None`。`quoted` は、その位置の語が引用付きと分かっているか。
+fn case_expr_start<'t>(
+    tok: impl Fn(usize) -> Option<&'t Token>,
+    quoted: impl Fn(usize) -> bool,
+    pos: usize,
+) -> Option<bool> {
+    let Some(Token::Ident(name)) = tok(pos) else {
+        return Some(false);
+    };
+    if !name.eq_ignore_ascii_case("CASE") {
+        return Some(false);
     }
-    impl Item {
-        fn finish(&mut self, heads: &mut Vec<usize>) {
-            let item = std::mem::take(self);
-            if item.ends > item.cases {
-                heads.extend(item.marked);
-            }
-        }
+    let word_at = |i: usize, w: &str| {
+        matches!(tok(i), Some(Token::Ident(n)) if n.eq_ignore_ascii_case(w)
+                && !quoted(i))
+    };
+    let first = pos.saturating_add(1);
+    // 引用付きの `"case"` は列の名前。問い合わせでも、`CASE` 式と紛れる位置の印は残っている（[`quoted_case_heads`]）。
+    if quoted(pos) {
+        return Some(false);
     }
-    let is = |t: Option<&Token>, words: &[&str]| matches!(t, Some(Token::Ident(w)) if words.iter().any(|k| w.eq_ignore_ascii_case(k)));
-    let is_case = |t: &Token| matches!(t, Token::QuotedNull(w) if w.eq_ignore_ascii_case("CASE"));
-    let mut heads = Vec::new();
-    if !tokens.iter().any(is_case) {
-        return heads;
+    if matches!(tok(first), Some(Token::Ident(n)) if n.eq_ignore_ascii_case("WHEN")) {
+        return Some(true);
     }
-    let mut stack = vec![Item::default()];
-    for (i, token) in tokens.iter().enumerate() {
-        let prev = i.checked_sub(1).and_then(|p| tokens.get(p));
-        if matches!(token, Token::Punct(')' | ']')) && stack.len() > 1 {
-            if let Some(mut inner) = stack.pop() {
-                inner.finish(&mut heads);
-            }
-        }
-        let Some(item) = stack.last_mut() else {
-            continue;
-        };
-        match token {
-            Token::Punct('(' | '[') => stack.push(Item::default()),
-            Token::Punct(')' | ']') => item.after_operand = true,
-            Token::Punct(',') => item.finish(&mut heads),
-            Token::Keyword(Keyword::And) => item.after_operand = false,
-            // `IS [NOT] DISTINCT FROM` は項目の途中。
-            Token::Keyword(Keyword::From) if is(prev, &["DISTINCT"]) => item.after_operand = false,
-            Token::Keyword(_) => item.finish(&mut heads),
-            t if is_case(t) => {
-                if is(tokens.get(i.saturating_add(1)), &["WHEN"]) {
-                    heads.push(i);
-                } else {
-                    item.marked.push(i);
-                }
-                item.after_operand = true;
-            }
-            Token::Ident(_) if is(prev, &["AS"]) => item.after_operand = true,
-            t @ Token::Ident(_) if is(Some(t), &["CASE"]) => {
-                item.cases = item.cases.saturating_add(1);
-                item.after_operand = false;
-            }
-            t @ Token::Ident(_) if item.after_operand || is(prev, &["CASE"]) => {
-                if is(Some(t), &["END"]) {
-                    item.ends = item.ends.saturating_add(usize::from(item.seen_then));
-                    continue;
-                }
-                item.seen_then |= is(Some(t), &["THEN"]);
-                item.after_operand = !is(
-                    Some(t),
-                    &[
-                        "WHEN",
-                        "THEN",
-                        "ELSE",
-                        "OR",
-                        "NOT",
-                        "IN",
-                        "IS",
-                        "LIKE",
-                        "ILIKE",
-                        "BETWEEN",
-                        "ESCAPE",
-                        "DISTINCT",
-                        "ON",
-                        "HAVING",
-                        "USING",
-                        "RETURNING",
-                    ],
-                );
-            }
-            t @ Token::Ident(_) => {
-                item.after_operand = !is(Some(t), &["NOT", "DISTINCT", "ALL"]);
-            }
-            Token::StringLiteral(_)
+    // 直後が被演算子の開始（識別子・修飾列・数値・文字列・`(`）でなければ列名 `case` の参照
+    // （`THEN case + 1 WHEN ...` の `case` を、外側の `WHEN` まで先読みして単純形と
+    // 取り違えない。検索形 CASE 内の列名 `case` の後方互換。`-x` 等の符号付き被演算子は
+    // 従来 `42601` で、列参照側へ倒す fail-closed）。中置の語（`AND`・`IS` 等）も同様。
+    let operand_start = match tok(first) {
+        Some(
+            Token::QualifiedIdent { .. }
             | Token::Number(_)
-            | Token::Param(_)
-            | Token::QuotedBoolWord(_)
-            | Token::QuotedNull(_)
-            | Token::QuotedCollationName(_)
-            | Token::QualifiedIdent { .. }
-            | Token::SessionValue(_)
-            | Token::TimeValue(_) => item.after_operand = true,
-            // 演算子。
-            _ => item.after_operand = false,
+            | Token::StringLiteral(_)
+            | Token::Punct('('),
+        ) => true,
+        Some(Token::Ident(_)) => ![
+            "AND", "OR", "IS", "IN", "LIKE", "ILIKE", "BETWEEN", "THEN", "ELSE", "END", "AS",
+        ]
+        .iter()
+        .any(|w| word_at(first, w)),
+        _ => false,
+    };
+    if !operand_start {
+        return Some(false);
+    }
+    // 括弧の深さと入れ子の `CASE ... END` の深さは別カウンタで数える（列名 `case`・`end` が
+    // 括弧内に現れても、入れ子の CASE と取り違えて括弧の対応を崩さないため）。
+    let mut parens: usize = 0;
+    let mut cases: usize = 0;
+    let mut i = first;
+    let end = first.saturating_add(CASE_START_SCAN_LIMIT);
+    while i < end {
+        let Some(cur) = tok(i) else {
+            return Some(false);
+        };
+        let top = parens == 0 && cases == 0;
+        match cur {
+            Token::Punct('(' | '[') => parens = parens.saturating_add(1),
+            Token::Punct(')' | ']') => {
+                if parens == 0 {
+                    return Some(false);
+                }
+                parens -= 1;
+            }
+            Token::Punct(',' | ';') if top => return Some(false),
+            Token::Keyword(_) if top => return Some(false),
+            Token::Ident(_) => {
+                if word_at(i, "CASE") {
+                    // 直後が WHEN か被演算子の開始なら入れ子の CASE、`)` `,` や演算子なら列名 `case`。
+                    let nested = word_at(i.saturating_add(1), "WHEN")
+                        || matches!(
+                            tok(i.saturating_add(1)),
+                            Some(
+                                Token::Ident(_)
+                                    | Token::QualifiedIdent { .. }
+                                    | Token::Number(_)
+                                    | Token::StringLiteral(_)
+                                    | Token::Punct('(')
+                            )
+                        );
+                    if nested {
+                        cases = cases.saturating_add(1);
+                    }
+                } else if word_at(i, "END") {
+                    if cases > 0 {
+                        cases -= 1;
+                    } else if parens == 0 {
+                        return Some(false);
+                    }
+                } else if top {
+                    if word_at(i, "WHEN") {
+                        return Some(true);
+                    }
+                    if ["THEN", "ELSE", "AS", "AND", "OR"]
+                        .iter()
+                        .any(|w| word_at(i, w))
+                    {
+                        return Some(false);
+                    }
+                }
+            }
+            _ => {}
+        }
+        i = i.saturating_add(1);
+    }
+    None
+}
+
+/// 引用の印を残す `"case"` の位置。印を外すと構文解析が `CASE` 式の頭と読むもの（`"case" n WHEN ... END`・
+/// `THEN "case" WHEN ...`）で、判定は構文解析と同じ [`case_expr_start`]。印のある語は常に列と読まれる。
+///
+/// 前の `"case"` の判定は後ろの `"case"` の読み方で変わるので、後ろから決める。判定できない長さなら印を残す。
+fn quoted_case_heads(tokens: &[Token]) -> Vec<usize> {
+    let cases: Vec<usize> = (0..tokens.len())
+        .filter(|&i| {
+            matches!(tokens.get(i), Some(Token::QuotedNull(w)) if w.eq_ignore_ascii_case("CASE"))
+        })
+        .collect();
+    if cases.is_empty() {
+        return cases;
+    }
+    let mut view = lexer::demote_quoted_null(tokens.to_vec());
+    for t in &mut view {
+        // 構文解析の前に値へ置き換わる字句。被演算子として数える。
+        if matches!(
+            t,
+            Token::Param(_)
+                | Token::SessionValue(_)
+                | Token::TimeValue(_)
+                | Token::QuotedNull(_)
+                | Token::QuotedBoolWord(_)
+                | Token::QuotedCollationName(_)
+        ) {
+            *t = Token::StringLiteral(String::new());
         }
     }
-    for item in &mut stack {
-        item.finish(&mut heads);
+    let mut heads = std::collections::BTreeSet::new();
+    for &i in cases.iter().rev() {
+        if case_expr_start(|p| view.get(p), |p| heads.contains(&p), i).unwrap_or(true) {
+            heads.insert(i);
+        }
     }
-    heads
+    heads.into_iter().collect()
 }
 
 /// 印つきの字句を、[`lexer::tokenize`] が返す印だけの字句にする（[`lexer::demote_to_plain`]）。`CASE` 式の頭の位置の

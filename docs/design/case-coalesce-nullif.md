@@ -175,7 +175,7 @@ PG17 との照合は `scripts/pg17_compare/case_default_name/`（差なし。下
 - `ALTER` の直後（`ALTER DEFAULT PRIVILEGES`）、`GRANT ... WITH {ADMIN|INHERIT|SET}` の直後
 - `COPY` の括弧の外のオプション（`"null" 'x'`）、`CYCLE` 句の `TO <定数>` の直後
 
-問い合わせ（`SELECT`。CTAS・`INSERT ... SELECT`・`MERGE` の `USING`・カーソルの中も含む）では、`"default"`・`"case"` の印を外す（`demote_query_marks`）。`unnest` の引数・LATERAL・JOIN の窓と式など、列を `Token::Ident` だけで探す走査が多く、印を残すと列 `"default"` を拒否するため。値を書き込む文と `SET`・定義文では残す。例外は、裸の語と読むと `CASE` 式の頭になる位置の `"case"`（`quoted_case_heads`）で、印を残して列と読む。同じ深さの 1 項目の中で `END` が裸の `CASE` より多いとき（`"case" n WHEN ... END`。裸の `CASE` の内側も同じ）と、直後が `WHEN` のとき（`THEN "case" WHEN ...`・`CASE "case" WHEN ...`）が当たる。前者は PostgreSQL 17 と同じ `42601` になり、`MERGE` の `USING` や `INSERT ... SELECT` がこの形の値で行を消したり書いたりするのを防ぐ。`COPY (SELECT ...)` も同じ規則で読む（`plain_tokens`）。`DELETE` は `"case"` を式の先頭にできる位置のすべてで残し、`WHERE "case" n WHEN ...` で行を消さないようにする。`EXPLAIN` は、`EXPLAIN` を除いた残りに同じ規則をそのまま適用する（文の種類ごとに分けると、抜けた種類の文を `ANALYZE` が違う読み方で実行する）。
+問い合わせ（`SELECT`。CTAS・`INSERT ... SELECT`・`MERGE` の `USING`・カーソルの中も含む）では、`"default"`・`"case"` の印を外す（`demote_query_marks`）。`unnest` の引数・LATERAL・JOIN の窓と式など、列を `Token::Ident` だけで探す走査が多く、印を残すと列 `"default"` を拒否するため。値を書き込む文と `SET`・定義文では残す。例外は、裸の語と読むと `CASE` 式の頭になる位置の `"case"`（`quoted_case_heads`）で、印を残して列と読む。判定は、構文解析が `CASE` 式の始まりを決める関数（`case_expr_start`）をそのまま使う。`END` の数などで別に推定すると、列 `"not"`・`"all"` や裸の別名 `case` があるときに見落とす。`"case" n WHEN ... END`（裸の `CASE` の内側も同じ）は PostgreSQL 17 と同じ `42601` になり、`THEN "case" WHEN ...`・`CASE "case" WHEN ...` は列として読む。前者の拒否で、`MERGE` の `USING` や `INSERT ... SELECT` がこの形の値で行を消したり書いたりするのを防ぐ。`COPY (SELECT ...)` も同じ規則で読む（`plain_tokens`）。`DELETE` は `"case"` を式の先頭にできる位置のすべてで残し、`WHERE "case" n WHEN ...` で行を消さないようにする。`EXPLAIN` は、`EXPLAIN` を除いた残りに同じ規則をそのまま適用する（文の種類ごとに分けると、抜けた種類の文を `ANALYZE` が違う読み方で実行する）。
 
 - 却下: 走査を 1 つずつ印に対応させる形。走査が多く、見落としが受理の後退になる。
 
@@ -228,6 +228,7 @@ PG17 との照合は `scripts/pg17_compare/case_default_name/`（差なし。下
 - `setval`・`nextval` の引数に表の列を渡す形（`setval('s', 5, "true") FROM t`）: `0A000`（普通の名前の列でも同じ）
 - 行値の比較に `BOOLEAN` 列を値として置く形（`(b, n) = ("true", 1)`）: `22000`（普通の名前の列でも同じ）
 - 列 `"true"` と `"TRUE"` が両方ある表で、裸の `true` と列 `"TRUE"` の両方を使う `CHECK` があるときの `RENAME COLUMN "TRUE"`: `0A000`（以前の版は受理。大文字と小文字だけが違う列は記録の食い違いを確かめられない）
+- `CHECK` の中の `THEN "case" WHEN ...`（本変更の前から）: `42601`
 - 行値の比較で裸の `true` と文字列を比べる形（`(true, 'x') = ('t', 'x')`）: `42883`（以前の版は `42703`）
 - 述語の外の修飾付きの列（`t."null"`・`t."true"`）: `42601`
 - `JOIN` の直後の表の名前に使う `"only"`・`"lateral"`（`JOIN "only" x ON ...`。本変更の前から）: `42601`
