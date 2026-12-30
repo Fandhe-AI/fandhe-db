@@ -8,7 +8,7 @@
 //!   作り直しも writer の取得も起こせない
 //! - やり直し: [`run_with_retry`] は、権限の判定を含む入口から文をやり直す。作り直しの間の `REVOKE`・DDL は
 //!   新しい状態で判定される。取り消せない効果（[`mark_irreversible`]）の後は、やり直さずに `54000` を返す
-//! - 暗黙 Tx: 失敗すると writer を放して終わるので、その後に作り直す（[`run_in_implicit_txn`]）
+//! - 暗黙 Tx: 失敗すると writer を放して終わるので、その後に作り直す（[`run_first_in_section`]・[`run_in_transaction`]）
 //! - 明示 Tx: writer を持つ間は別の commit ができない。文の中で作り直しを試み、依頼を [`PendingRebuilds`] に
 //!   残す。次に同じテナントの Tx が writer を取る直前に、1 commit 分だけ進める（[`advance_registered`]）
 
@@ -16,12 +16,12 @@ use super::unique_index::{self, StepBudget, StepResult};
 use super::UniqueKeyPlan;
 use crate::catalog::CatalogError;
 use crate::sql::allowlist::SqlSurfaceError;
-use crate::sql::transaction::TransactionStatus;
+use crate::sql::transaction::{SessionTransaction, TransactionStatus};
 use crate::storage::change_log::CaptureWriteTxn as _;
 use crate::storage::{GatedWriteTxn, Storage, StorageError};
 use crate::tenant::TenantWriteError;
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::marker::PhantomData;
 use std::rc::Rc;
 use std::sync::Mutex;
@@ -201,11 +201,12 @@ impl PendingRebuilds {
 
     /// `tenant` の登録のうち、最後に書かれた表。
     fn latest(&self, tenant: &str) -> Option<Request> {
-        self.lock()
-            .iter()
-            .rev()
-            .find(|r| &*r.tenant == tenant)
-            .cloned()
+        self.find(|r| &*r.tenant == tenant)
+    }
+
+    /// 条件に合う登録のうち、最後のもの。
+    fn find(&self, matches: impl Fn(&Request) -> bool) -> Option<Request> {
+        self.lock().iter().rev().find(|r| matches(r)).cloned()
     }
 
     fn remove(&self, request: &Request) {
@@ -355,24 +356,20 @@ pub(crate) fn run_chunks_with_retry<T, E>(
     retry_loop(storage, scope, canceled, advance_after_success, run)
 }
 
-/// DDL を積んでいない暗黙 Tx（Sync 区間・複数文の簡易クエリ）の文を実行する。失敗した暗黙 Tx は writer を放して
+/// Sync 区間の暗黙 Tx の最初の文を、大きい作り直しを挟んでやり直しながら実行する。失敗した暗黙 Tx は writer を放して
 /// 終わるので、その後に作り直せる。
-/// - `retryable`: 文をやり直せるか（Tx の最初の文で、`run` が 2 回目以降に権限を判定し直して Tx を開き直す）。
-///   偽なら、作り直しを終えてから `54000` を返す
-pub(crate) fn run_in_implicit_txn<T>(
+/// - `run`: 2 回目以降は、権限を判定し直して Tx を開き直してから実行する（引数はやり直した回数）
+pub(crate) fn run_first_in_section<T>(
     storage: &Storage,
-    retryable: bool,
     run: impl FnMut(usize) -> Result<T, SqlSurfaceError>,
 ) -> Result<T, SqlSurfaceError> {
     let scope = RebuildScope::enter(ScopeKind::Deferring);
-    if !retryable {
-        mark_irreversible();
-    }
-    // 成功した文の Tx は writer を持ち続けるので、残った依頼は登録だけする。
-    let register = |storage: &Storage, request: &Request| {
-        storage.pending_rebuilds().register(request.clone());
-    };
     retry_loop(storage, scope, |e| e, register, run)
+}
+
+/// 文が成功した Tx は writer を持ち続けるので、残った依頼は登録だけする。
+fn register(storage: &Storage, request: &Request) {
+    storage.pending_rebuilds().register(request.clone());
 }
 
 fn retry_loop<T, E>(
@@ -431,12 +428,22 @@ pub(crate) fn finish_without_retry<T, E>(
     canceled: impl Fn(SqlSurfaceError) -> E,
     result: Result<T, E>,
 ) -> Result<T, E> {
+    finish_once(storage, scope, canceled, advance_after_success, result)
+}
+
+fn finish_once<T, E>(
+    storage: &Storage,
+    scope: Option<RebuildScope>,
+    canceled: impl Fn(SqlSurfaceError) -> E,
+    after_success: impl Fn(&Storage, &Request),
+    result: Result<T, E>,
+) -> Result<T, E> {
     let Some((request, _)) = scope.and_then(RebuildScope::finish) else {
         return result;
     };
     match result {
         Ok(value) => {
-            advance_after_success(storage, &request);
+            after_success(storage, &request);
             Ok(value)
         }
         Err(e) => match rebuild_table(storage, &request, Instant::now() + MAX_REBUILD_TIME) {
@@ -446,20 +453,31 @@ pub(crate) fn finish_without_retry<T, E>(
     }
 }
 
-/// 開いている Tx の中の文を実行し、文の中で見つかった大きい作り直しを登録する（文の成否によらない）。
-/// Tx が開いていない（`status` が `Idle`）文と、自動コミットの文が内側で開いた暗黙 Tx は、区間の持ち主に任せる。
-pub(crate) fn run_in_transaction<T>(
+/// 開いている Tx の中の文を実行する（全部の文と `COPY` の共通の入口）。Tx が開いていない文と、外側に区間の持ち主が
+/// いる文は、そのまま実行する。`run` は、失敗を Tx へ反映してから戻る。
+/// - DDL を積んでいない暗黙 Tx: 失敗すると writer を放して終わる。その後に作り直しを終え、`54000` を返す
+/// - 明示 Tx と DDL を積んだ暗黙 Tx（定義が外から見えない）: 文の中で作り直し、残りを登録する。暗黙 Tx は次の開始で
+///   進める機会が無いので、終わっていればここで 1 commit 分だけ進める
+pub(crate) fn run_in_transaction<'e, T>(
     storage: &Storage,
-    status: TransactionStatus,
-    run: impl FnOnce() -> T,
-) -> T {
-    if status != TransactionStatus::InTransaction || RebuildScope::is_deferring() {
-        return run();
+    txn: &mut SessionTransaction<'e>,
+    run: impl FnOnce(&mut SessionTransaction<'e>) -> Result<T, SqlSurfaceError>,
+) -> Result<T, SqlSurfaceError> {
+    if txn.status() != TransactionStatus::InTransaction || RebuildScope::is_deferring() {
+        return run(txn);
+    }
+    if txn.is_implicit_without_ddl() {
+        let scope = RebuildScope::enter(ScopeKind::Deferring);
+        let result = run(txn);
+        return finish_once(storage, Some(scope), |e| e, register, result);
     }
     let scope = RebuildScope::enter(ScopeKind::InTransaction);
-    let result = run();
+    let result = run(txn);
     if let Some((request, _)) = scope.finish() {
-        storage.pending_rebuilds().register(request);
+        register(storage, &request);
+        if txn.status() == TransactionStatus::Idle {
+            advance_one(storage, &request);
+        }
     }
     result
 }
@@ -468,12 +486,29 @@ pub(crate) fn run_in_transaction<T>(
 /// - 前提: 呼び出し元は writer を持たず、文の権限の判定を終えている
 /// - 失敗・待ちの上限・中断は無視する（その Tx とは関係の無い作業なので、Tx を失敗させない）
 pub(crate) fn advance_registered(storage: &Storage, tenant: &str) {
-    let pending = storage.pending_rebuilds();
-    let Some(request) = pending.latest(tenant) else {
-        return;
-    };
-    if let Ok(true) = step(storage, &request, Wait::AtMost(REGISTERED_WAIT)) {
-        pending.remove(&request);
+    if let Some(request) = storage.pending_rebuilds().latest(tenant) {
+        advance_one(storage, &request);
+    }
+}
+
+/// 確定に失敗した暗黙 Tx が書いた表（`(テナント, 表)`）の登録を、1 つだけ 1 commit 分進める。暗黙 Tx の開始は登録を
+/// 進めないので、作り直しを含む commit が上限を超えたときに、同じ再試行が同じところで止まるのを防ぐ。
+/// - 前提: writer は放してある。書いた表だけを見るので、権限の判定は済んでいる
+pub(crate) fn advance_written(storage: &Storage, written: &BTreeSet<(String, String)>) {
+    let request = storage.pending_rebuilds().find(|r| {
+        written
+            .iter()
+            .any(|(tenant, table)| **tenant == *r.tenant && **table == *r.table)
+    });
+    if let Some(request) = request {
+        advance_one(storage, &request);
+    }
+}
+
+/// 登録済みの作り直しを 1 commit 分だけ進め、終わっていれば登録を外す。
+fn advance_one(storage: &Storage, request: &Request) {
+    if let Ok(true) = step(storage, request, Wait::AtMost(REGISTERED_WAIT)) {
+        storage.pending_rebuilds().remove(request);
     }
 }
 

@@ -418,34 +418,107 @@ fn implicit_transactions_finish_the_rebuild() {
     let result = section_as_role(&core, ADMIN, duplicate);
     assert_eq!(result, Err("23505".to_string()));
 
-    const OTHER: &str = "INSERT INTO other (id) VALUES (1)";
-    for section in [true, false] {
-        let (_g, path) = stuck("uniq-resume-implicit");
-        run(&path, &["CREATE TABLE other (id INT PRIMARY KEY)"]);
-        let core = limited(&path);
-        let attempt = || {
-            let (ctx, mut session) = role_session(ADMIN);
-            let mut txn = core.new_session_transaction();
-            if section {
-                in_section(&core, &ctx, &mut session, &mut txn, OTHER)?;
-                in_section(&core, &ctx, &mut session, &mut txn, INSERT)?;
-            } else {
-                core.begin_implicit_transaction(&mut txn, &session)
-                    .expect("begin");
-                for sql in [OTHER, INSERT] {
-                    core.execute_sql_in_txn(&ctx, &mut session, &mut txn, sql)
-                        .map_err(|e| e.wire_code().to_string())?;
-                }
+    // 行ロックだけを残す文も、後の文のやり直しで失わせない。
+    const LOCK: &str = "SELECT id FROM other WHERE id = 1 FOR UPDATE";
+    const OTHER: &str = "INSERT INTO other (id) VALUES (2)";
+    type Attempt = fn(&EngineCore, &str, bool) -> Result<(), String>;
+    let entries: [(&str, Attempt); 2] = [("section", section_pair), ("message", message_pair)];
+    for (label, attempt) in entries {
+        for first in [OTHER, LOCK] {
+            for copy in [false, true] {
+                let case = format!("{label}, {first}, copy: {copy}");
+                let (_g, path) = stuck("uniq-resume-implicit");
+                run(&path, &OTHER_TABLE);
+                let core = limited(&path);
+                let (result, steps) = count_steps(&core, || attempt(&core, first, copy));
+                assert_eq!(result, Err("54000".to_string()), "{case}");
+                assert!(steps > 5, "{case}: {steps}");
+                // 前の文も取り消されているので、同じ行をもう一度入れられる。
+                let again = count_steps(&core, || attempt(&core, first, copy));
+                assert_eq!(again, (Ok(()), 0), "{case}");
             }
-            txn.commit_implicit(&mut session).expect("commit");
-            Ok(())
-        };
-        let (first, steps) = count_steps(&core, attempt);
-        assert_eq!(first, Err("54000".to_string()), "section: {section}");
-        assert!(steps > 5, "{steps}");
-        // 前の文も取り消されているので、同じ行をもう一度入れられる。
-        assert_eq!(count_steps(&core, attempt), (Ok(()), 0));
+        }
     }
+}
+
+const OTHER_TABLE: [&str; 2] = [
+    "CREATE TABLE other (id INT PRIMARY KEY)",
+    "INSERT INTO other (id) VALUES (1)",
+];
+
+/// `first` の後に、同じ Sync 区間で `ux` へ書く。
+fn section_pair(core: &EngineCore, first: &str, copy: bool) -> Result<(), String> {
+    let (ctx, mut session) = role_session(ADMIN);
+    let mut txn = core.new_session_transaction();
+    in_section(core, &ctx, &mut session, &mut txn, first)?;
+    if copy {
+        copy_in_txn(core, &ctx, &mut session, &mut txn)?;
+    } else {
+        in_section(core, &ctx, &mut session, &mut txn, INSERT)?;
+    }
+    txn.commit_implicit(&mut session)
+        .map_err(|e| e.wire_code().to_string())
+}
+
+/// `first` の後に、同じメッセージの暗黙 Tx で `ux` へ書く（複数文の簡易クエリ）。
+fn message_pair(core: &EngineCore, first: &str, copy: bool) -> Result<(), String> {
+    let (ctx, mut session) = role_session(ADMIN);
+    let mut txn = core.new_session_transaction();
+    core.begin_implicit_transaction(&mut txn, &session)
+        .expect("begin");
+    let mut step = |sql: &str| {
+        core.execute_sql_in_txn(&ctx, &mut session, &mut txn, sql)
+            .map(|_| ())
+            .map_err(|e| e.wire_code().to_string())
+    };
+    step(first)?;
+    if copy {
+        copy_in_txn(core, &ctx, &mut session, &mut txn)?;
+    } else {
+        step(INSERT)?;
+    }
+    txn.commit_implicit(&mut session)
+        .map_err(|e| e.wire_code().to_string())
+}
+
+/// 開いている Tx の中で、`COPY` で 1 行を `ux` へ入れる。
+fn copy_in_txn<'e>(
+    core: &'e EngineCore,
+    ctx: &PolicyContext,
+    session: &mut SessionState,
+    txn: &mut SessionTransaction<'e>,
+) -> Result<(), String> {
+    let crate::core::CopyPlan::From(mut state) = core
+        .begin_copy_in_txn(ctx, session, txn, "COPY ux (id, a2, k, v) FROM STDIN")
+        .expect("begin copy")
+    else {
+        panic!("copy in expected");
+    };
+    state.feed(b"900\t900\t900\tn\n").expect("feed");
+    core.commit_copy_in_txn(ctx, txn, state.finish().expect("finish"))
+        .map(|_| ())
+        .map_err(|e| e.wire_code().to_string())
+}
+
+/// DDL を積んだ暗黙 Tx は文の中で作り直しを試みる。収まらなくても、同じメッセージの再試行のたびに進んで必ず通る。
+#[test]
+fn retrying_an_implicit_transaction_with_ddl_always_makes_progress() {
+    let (_g, path) = stuck("uniq-resume-implicit-ddl");
+    let core = limited(&path);
+    with_roles(&core);
+    let attempt = || message_pair(&core, OTHER_TABLE[0], false);
+    let mut attempts = 0;
+    loop {
+        let (result, steps) = count_steps(&core, attempt);
+        attempts += 1;
+        assert!(steps <= 1, "{steps} commits in one message");
+        assert!(attempts < 100, "no progress");
+        match result {
+            Ok(()) => break,
+            Err(code) => assert_eq!(code, "54000"),
+        }
+    }
+    assert!(attempts > 3, "{attempts}");
 }
 
 /// 作り直しの間の `REVOKE` と行ポリシーの変更は、やり直した文を拒否する（簡易・拡張クエリ・Sync 区間）。
@@ -614,7 +687,7 @@ fn a_write_without_a_retry_entry_finishes_the_rebuild_before_failing() {
         .expect("valid tenant");
     let mut session = SessionState::default();
     session.allow_ddl();
-    let mut copy = || {
+    let copy = || {
         let crate::core::CopyPlan::From(mut state) = core
             .begin_copy(&ctx, &session, "COPY ux (id, a2, k, v) FROM STDIN")
             .expect("begin copy")

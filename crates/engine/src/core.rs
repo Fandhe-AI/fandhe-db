@@ -9667,10 +9667,9 @@ impl EngineCore {
                 }
                 self.execute_prepared_in_txn_unscrubbed(ctx, session, txn, prepared, parsed)
             })
-        } else if txn.is_implicit_without_ddl() {
-            let first = txn.unused_sync_section();
-            crate::constraint::rebuild::run_in_implicit_txn(&self.storage, first.is_some(), |n| {
-                if let (1.., Some(generation)) = (n, first) {
+        } else if let Some(generation) = txn.unused_sync_section() {
+            crate::constraint::rebuild::run_first_in_section(&self.storage, |retries| {
+                if retries > 0 {
                     // 権限の無い主体に writer を取らせない判定と、開き直した Tx の中での判定。
                     self.recheck_prepared_for_retry(session, txn, prepared, parsed)?;
                     txn.restart_sync_section(&self.storage, session, generation)?;
@@ -14201,10 +14200,6 @@ impl EngineCore {
             crate::constraint::rebuild::run_with_retry(&self.storage, |_| {
                 self.execute_sql_in_txn_unscrubbed(ctx, session, txn, sql)
             })
-        } else if txn.is_implicit_without_ddl() {
-            crate::constraint::rebuild::run_in_implicit_txn(&self.storage, false, |_| {
-                self.execute_sql_in_txn_unscrubbed(ctx, session, txn, sql)
-            })
         } else {
             self.execute_sql_in_txn_unscrubbed(ctx, session, txn, sql)
         };
@@ -14374,8 +14369,8 @@ impl EngineCore {
         );
         let result = scope.finish(crate::constraint::rebuild::run_in_transaction(
             &self.storage,
-            txn.status(),
-            || self.dispatch_parsed_in_txn(ctx, session, txn, parsed),
+            txn,
+            |txn| self.dispatch_parsed_in_txn(ctx, session, txn, parsed),
         ));
         if let Err(e) = &result {
             // 文の本体は失敗を Tx へ反映済み。安全網（`finish`）だけが拒否した場合もここで失敗にする。
@@ -24123,8 +24118,9 @@ impl EngineCore {
         triggers: Option<&crate::trigger::TriggerRuntime<'_>>,
     ) -> Result<crate::sql::exec::InsertOutcome, crate::sql::allowlist::SqlSurfaceError> {
         let names = self.txn_display_names(ctx.tenant_id(), txn);
-        let status = txn.status();
-        crate::constraint::rebuild::run_in_transaction(&self.storage, status, || {
+        // 作り直しにも COPY の期限を効かせる（内側の区間とは早い方が勝つ）。
+        let _deadline_scope = crate::interrupt::DeadlineScope::install(batch.deadline);
+        crate::constraint::rebuild::run_in_transaction(&self.storage, txn, |txn| {
             self.commit_copy_in_txn_unscrubbed(ctx, txn, batch, triggers)
         })
         .map_err(|e| self.scrub_error_with_names(ctx.tenant_id(), names.as_ref(), e))

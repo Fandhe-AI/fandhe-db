@@ -126,7 +126,7 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // Issue #4661: `constraint/rebuild.rs` の一意キー索引の分割した作り直しの commit。書き込むのは `user_uniq/{表}` だけで、
     // `CATALOG_TABLE`・`user_rows` には触れない。行もスキーマも変わらないので表の世代を進めない（進めると、並んで動く
     // 他テナントの明示 Tx を `40001` にする）。`commit_cleanup` で、キャッシュの世代も進めない。
-    ("constraint/rebuild.rs", 257),
+    ("constraint/rebuild.rs", 258),
     // Issue #4375: `catalog/oid_alloc.rs` の先取りの上限の commit。書き込むのは払い出し状態の表（`oid_ledger_scope`）
     // だけで、`CATALOG_TABLE`・`user_rows` には触れず、世代も進めない（バンプ対象の表が構造的に存在しない）。
     // `commit_cleanup` で、キャッシュの世代（`cache_generation`）も進めない。
@@ -248,7 +248,7 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // DDL の世代 bump は共有 txn への書き込みの直後に各 `*_in_shared_txn` が行い、本 commit は Tx の確定口である。
     // `commit_and_finish` を使うのは、`ALTER SEQUENCE ... RESTART` した SEQUENCE のメモリ上の現在値を
     // commit 直後に permit を保持したまま捨てるため（Issue #3554）。
-    ("sql/transaction.rs", 4252),
+    ("sql/transaction.rs", 4255),
     // TABLE-44・Issue #1684: 一時表ストア（セッション専用のインメモリ DB。永続 DB とは別インスタンス）の
     // 書き込みトランザクションの確定口（`TempRowStore::commit`）。確定するのは、一時コアの書き込み本体
     // （`tenant::*`・`catalog::*`。いずれも自分の DB の表世代を `bump_table_generation_in_txn` で進める）が
