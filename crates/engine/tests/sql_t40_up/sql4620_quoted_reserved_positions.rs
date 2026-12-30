@@ -245,3 +245,36 @@ fn quoted_words_are_not_read_as_keywords_in_definitions() {
 fn quoted_words_are_not_read_as_constants_in_trigger_conditions() {
     run_script(TRIGGER_CONDITIONS, WORDS);
 }
+
+/// 相関の `ARRAY(SELECT ...)`（`sql::allowlist::array_subquery`）の中の引用付きの列。`{b}` は同じ語の裸の形で、
+/// 同名の列があっても列の値を返さない（PostgreSQL 17 は定数を返す。本 DB は受けない形なので `0A000`）。
+/// 内側の表に無い列は、外側に同名の列があってもリテラルと読まず `42703`。
+const ARRAY_SUBQUERIES: &str = r#"
+-- array subqueries
+CREATE TABLE c (id int PRIMARY KEY, rel int, keys smallint[], {w} int) => ok
+INSERT INTO c VALUES (1, 1, '{2,1}', 7) => ok
+CREATE TABLE d (aid int PRIMARY KEY, rel int, num smallint, {w} int) => ok
+INSERT INTO d VALUES (1, 1, 1, 81), (2, 1, 2, 82) => ok
+CREATE TABLE e (aid int PRIMARY KEY, rel int, num smallint) => ok
+INSERT INTO e VALUES (1, 1, 1), (2, 1, 2) => ok
+SELECT array(SELECT {w} FROM unnest(c.keys) WITH ORDINALITY k(a, b) JOIN d AS i ON k.a = i.num WHERE i.rel = c.rel ORDER BY k.b) FROM c => rows Array(Integer([Some(82), Some(81)]))
+SELECT array(SELECT {b} FROM unnest(c.keys) WITH ORDINALITY k(a, b) JOIN d AS i ON k.a = i.num WHERE i.rel = c.rel ORDER BY k.b) FROM c => 0A000
+SELECT array(SELECT {w} FROM unnest(c.keys) WITH ORDINALITY k(a, b) JOIN e AS i ON k.a = i.num WHERE i.rel = c.rel ORDER BY k.b) FROM c => 42703
+SELECT array(SELECT {b} FROM unnest(c.keys) WITH ORDINALITY k(a, b) JOIN e AS i ON k.a = i.num WHERE i.rel = c.rel ORDER BY k.b) FROM c => 0A000
+SELECT array(SELECT {b} FROM unnest(c.keys) WITH ORDINALITY k({w}, b) ORDER BY k.b) FROM c => 0A000
+SELECT array(SELECT a FROM unnest(c.keys) WITH ORDINALITY k(a, {w}) ORDER BY {b}) FROM c => 0A000
+SELECT array(SELECT a FROM unnest(c.keys) WITH ORDINALITY {w}(a, b) ORDER BY b) FROM c => rows Array(SmallInt([Some(2), Some(1)]))
+SELECT array(SELECT a FROM unnest(c.keys) WITH ORDINALITY k(a, b) ORDER BY k.b) FROM c WHERE {w} = 7 => rows Array(SmallInt([Some(2), Some(1)]))
+SELECT "array"(SELECT a FROM unnest(c.keys) WITH ORDINALITY k(a, b) ORDER BY k.b) FROM c => 42601
+SELECT array(SELECT "array"(a) FROM unnest(c.keys) WITH ORDINALITY k(a, b) ORDER BY k.b) FROM c => 0A000
+SELECT "array"(1) FROM c => 42883
+"#;
+
+/// 引用付きの語は列、裸の語は列ではない。`"array"(...)` は配列の構文と読まない。
+// intentional: docs/design/case-coalesce-nullif.md
+#[test]
+fn quoted_and_bare_words_are_told_apart_in_array_subqueries() {
+    for word in ["null", "true", "false"] {
+        run_script(&ARRAY_SUBQUERIES.replace("{b}", word), &[word]);
+    }
+}
