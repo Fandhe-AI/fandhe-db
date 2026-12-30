@@ -342,7 +342,7 @@ PostgreSQL 17.11（`scripts/pg17_compare/srf_call_forms/`。派生表の形は `
 | 評価後射影形の本文を持つ派生表の外側の `array_agg` で、本文の配列列を引数か内側 `ORDER BY` にする（`VECTOR` 列も同じ 42703。PG17 本体に型は無い） | 受理 | 42703 |
 | 評価後射影形の本文を持つビュー・`WITH`、データ変更 CTE の外側の `array_agg`・bool 系の集計 | 受理 | 42601 |
 | 本文が結合の派生表を外側が読む文（外側の集計を含む）を、DDL を積んだ Tx で実行する | 受理 | 0A000 |
-| JOIN の窓の本文の選択リストの、下の 3 形でない式・`ORDER BY` が式の項目を指す形 | 受理 | 42601 |
+| JOIN の窓の本文の選択リストの、上の 3 形でない式・`ORDER BY` が式の項目を指す形 | 受理 | 42601 |
 | JOIN の窓の本文の式の、`text` でも `boolean` でもない列（`varchar`・`character(n)` の `nullif` を含む） | 受理するもの・型の誤りになるものがある | 0A000 |
 | JOIN の窓の本文の `current_database()` の列の型 | `name` | `text`（P4 と同じ） |
 | JOIN の窓の本文の式の値の合計が arena の上限を超える | 受理 | 54000 |
