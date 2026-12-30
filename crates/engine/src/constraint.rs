@@ -481,7 +481,8 @@ impl UniqueKeyPlan {
 
     /// 永続一意索引のマーカーに載せるシグネチャの式一意索引部分を `out` へ足す。索引名・要素の
     /// 種別（列名と型タグ、または式の正規化 SQL・結果型・参照列の名前と型の指紋）を含めるため、
-    /// 作成・削除・式の変更・参照列の改名や型変更のたびに変わり、古い正引きエントリは再構築で捨てられる。
+    /// 作成・削除・式の変更・参照列の型変更のたびに変わり、古い正引きエントリは再構築で捨てられる。参照列の改名でも
+    /// 変わるが、改名はマーカーを付け替えるので作り直さない（[`carry_unique_index_over_rename`]）。
     pub(crate) fn push_expression_signature(
         &self,
         schema: &TableSchema,
@@ -493,7 +494,7 @@ impl UniqueKeyPlan {
             Self::push_index_signature(&spec.index_name, &spec.elements, schema, compiled, out)?;
         }
         // 部分 UNIQUE 索引（Issue #1657）。索引名・述語の正規化 SQL と計算の版・要素の種別を含めるため、作成・
-        // 削除・述語や式の変更・参照列の改名や型変更でマーカーが不一致になり再構築される。
+        // 削除・述語や式の変更・参照列の型変更でマーカーが不一致になり再構築される（改名は上と同じ）。
         out.extend_from_slice(&(self.partial_specs.len() as u32).to_be_bytes());
         for spec in &self.partial_specs {
             Self::push_index_signature(

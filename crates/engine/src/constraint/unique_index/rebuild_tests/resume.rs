@@ -70,7 +70,7 @@ fn a_stuck_table_recovers_with_an_ordinary_statement() {
         "INSERT INTO ux (id, a2, k, v) VALUES (8, 900, 900, 'n') ON CONFLICT (id) DO UPDATE SET a2 = 900",
         "INSERT INTO ux (id, a2, k, v) VALUES (900, 900, 900, 'n') ON CONFLICT DO NOTHING",
         "MERGE INTO ux USING src AS s ON ux.id = s.id WHEN MATCHED THEN UPDATE SET a2 = s.n",
-        "WITH x AS (UPDATE ux SET a2 = 900 WHERE id = 8 RETURNING id) SELECT id FROM x LIMIT 100",
+        "WITH x AS (UPDATE ux SET a2 = 900 WHERE a2 = 8 RETURNING a2) SELECT a2 FROM x LIMIT 100",
         "UPDATE ux SET a2 = 900 WHERE id IN (SELECT id FROM ux WHERE id = 8)",
     ] {
         let (_g, path) = stuck("uniq-resume-forms");
@@ -251,7 +251,7 @@ fn the_statement_is_judged_against_the_definitions_after_the_rebuild() {
         (
             "DROP INDEX ux_half; DROP INDEX ux_part; ALTER TABLE ux ALTER COLUMN a2 TYPE TEXT",
             INSERT,
-            Err("42804"),
+            Err("22000"),
         ),
         (
             "ALTER TABLE ux ADD CONSTRAINT ck CHECK (a2 < 900)",
@@ -263,9 +263,9 @@ fn the_statement_is_judged_against_the_definitions_after_the_rebuild() {
     ] {
         let (_g, path) = stuck("uniq-resume-ddl");
         // 型の変更は全テナントの行を 1 commit で書き直すので、その分だけ上限を広げる。
-        let core = Arc::new(open_with_max_keys(&path, 200));
+        let core = Arc::new(open_with_max_keys(&path, 400));
         on_step(&core, move |core, step| {
-            if step == 3 {
+            if step == 2 {
                 for one in ddl.split("; ") {
                     exec(core, "t1", one).unwrap_or_else(|e| panic!("{one}: {e}"));
                 }

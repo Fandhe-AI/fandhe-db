@@ -5022,6 +5022,19 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
   宣言が同じキーを作ると確かめられなければ、以前と同じく索引を消す。
 - 索引の作り直しと消去のループに、中断（`57014`）と変更ログの上限の超過（`54000`）の確認点を足した。
 - テスト: `constraint/unique_index/rebuild_tests/rename.rs`・`sql/stored_arith_tests.rs`。
-- 残り（表の改名・一意キーの追加と削除・型の変更・復元の後などの作り直し）は #4661 で扱う。
+- 残り（表の改名・一意キーの追加と削除・型の変更・復元の後などの作り直し）は、次の節で扱う。
 - 記録先: `alter-table-rename-column.md`「Issue #4661 追記」。
 - 依存・`unsafe`・公開 API・保存形式・CI の変更なし。
+
+## Issue #4661: 一意キー索引の作り直しを小さい commit に分ける（TABLE-16 ポインタ。一部）
+
+- 残りが 1,024 行を超える作り直しは、検査点で文を終えて writer を放し、4,096 行ずつの commit で進める。途中の状態は
+  マーカーの位置に置き、取り消し・期限・クラッシュの後は続きから進む。すでに書き込めなくなった表も同じ仕組みで回復する。
+- 自動コミットの 1 文（簡易クエリ・準備済み文）は、権限の判定を含む入口からやり直す。取り消せない効果を起こした文・`COPY`・
+  HTTP・公開 API は、作り直しを進めてから `54000` を 1 回返す。
+- 明示 Tx は文の中で作り直しを試み、残りをテナントごとに登録する。次の Tx が writer を取る直前に 1 commit 分だけ進める。
+- テスト: `constraint/unique_index/rebuild_tests/resume.rs`・`constraint/rebuild.rs`・`constraint/unique_index/split.rs`・
+  `storage/change_log/oracle_tests.rs`。
+- 残り（明示 Tx の時間の上限を DML の途中で効かせる）は #4661、`key_index` と GIN は #4669 で扱う。
+- 記録先: [unique-index-split-rebuild.md](unique-index-split-rebuild.md)。
+- 依存・`unsafe`・公開 API・CI の変更なし。保存形式は、作りかけのマーカーの値だけが増える（以前の版は作り直す）。

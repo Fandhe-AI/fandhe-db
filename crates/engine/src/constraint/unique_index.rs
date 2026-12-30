@@ -143,7 +143,8 @@ fn schema_signature(
             out.extend_from_slice(&name_bytes[..usize::from(len)]);
         }
     }
-    // 一意の式索引（Issue #1651）。式の変更・参照列の改名や型変更でマーカーが不一致になり再構築される。
+    // 一意の式索引（Issue #1651）。式の変更・参照列の型変更でマーカーが不一致になり再構築される。改名でも署名は
+    // 変わるが、マーカーを付け替えるので作り直さない（[`reassign_markers_in_txn`]）。
     plan.push_expression_signature(schema, compiled, &mut out)?;
     Ok(out)
 }
