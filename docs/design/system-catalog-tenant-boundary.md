@@ -292,7 +292,7 @@ Django `introspection.py`（6cff020）、pgjdbc `PgDatabaseMetaData.java`（REL4
 - `<列> OR (<列> = '<文字列>' AND <列>)`（`boolean`・`text`・`boolean` の列）。SQL の 3 値論理で、結果は `boolean`、
   別名が無ければ `?column?`
 - `nullif(<列>, '<文字列>')`（`text` の列）。別名が無ければ `nullif`
-- `current_database()`。別名が無ければ `current_database`
+- `current_database()`（`pg_catalog.current_database()` も同じに受理する）。別名が無ければ `current_database`
 
 どれも行内で決まり実行時に失敗しないので、窓の計算の後に評価しても値は変わらない。失敗しうる演算・型変換は
 この理由でも受けない。読む列は本文の結果列にするので、権限・RLS・行ポリシー・行数の上限はほかの列と同じに掛かる。
@@ -325,7 +325,7 @@ Django `introspection.py`（6cff020）、pgjdbc `PgDatabaseMetaData.java`（REL4
 
 選択リストの別名は `AS` を要る。同じ列参照を 2 回選んだ出力名は `ORDER BY` で曖昧にしない。
 
-PostgreSQL 17.11（`scripts/pg17_compare/srf_call_forms/`。派生表の形は `derived.scn` が全件一致）との差は次のとおり。下表の形は拒否か、注記した列の型の違いで、行の値が食い違う形は無い。
+PostgreSQL 17.11（`scripts/pg17_compare/srf_call_forms/`。派生表の形は `derived.scn` が全件一致）との差は次のとおり。下表の形は、拒否か列の型の違いのほか、引用付きの語を引用の無い語と同じに読んで受理する形を含む。そのうち利用者の同名の関数がある場合は、エラーなしで PostgreSQL と違う値を返す（2026-12-30 に 17.11 で確認。受け皿 #4620）。
 
 | 形 | PostgreSQL | 本実装 |
 | -- | ---------- | ------ |
@@ -347,6 +347,10 @@ PostgreSQL 17.11（`scripts/pg17_compare/srf_call_forms/`。派生表の形は `
 | JOIN の窓の本文の式の、`text` でも `boolean` でもない列（`varchar`・`character(n)` の `nullif` を含む） | 受理するもの・型の誤りになるものがある | 0A000 |
 | JOIN の窓の本文の `current_database()` の列の型 | `name` | `text`（P4 と同じ） |
 | JOIN の窓の本文を、cursor・`EXPLAIN`・ビュー・matview・CTAS・`INSERT ... SELECT` に置く | 受理 | 42601 |
+| JOIN の窓の本文の `"nullif"(...)`・`"NULLIF"(...)`。`search_path` の先に利用者の `s1.nullif(text, text)` がある | 利用者の関数の値 | 組み込みの `nullif` の値（#4620） |
+| JOIN の窓の本文の `"nullif"(...)`・`"NULLIF"(...)`・`"CURRENT_DATABASE"()`。同名の関数が無い | 42883 | 受理（#4620） |
+| JOIN の窓の本文の `x "OR" (...)`・`... "AS" r` | 42601 | 受理（#4620） |
+| 単一表の `"nullif"(...)`、`WHERE` の `"OR"`、窓の `"OVER"`・`"PARTITION" BY`（従来からの読み方） | 42883・42601 | 受理（#4620） |
 | JOIN の窓の本文の式の値の合計が arena の上限を超える | 受理 | 54000 |
 | 式の中の関数・`*` との併用・`DISTINCT`・`GROUP BY`・定数配列の引数 | 受理 | 42883・42601・22000 |
 | `pg_catalog.unnest(<列>)`（選択リスト） | 受理 | 42883 |

@@ -438,11 +438,11 @@ fn privileges_and_row_policies_cover_columns_read_by_expressions() {
     let as_rb = || core.execute_sql_in_session(&ctx("alice"), &mut acl_session(), sql);
     grant("GRANT SELECT ON att TO rb");
     assert_eq!(as_rb().expect_err("no grant on typ").wire_code(), "42501");
-    // 列単位の付与は、式の中だけで読む列が欠けると通らず、網羅すると通る。
+    // 列単位の付与は、式の中だけで読む列が欠けると通らず、全列に付与すると通る。
     grant("GRANT SELECT (id, typtype) ON typ TO rb");
     assert_eq!(as_rb().expect_err("column grant").wire_code(), "42501");
     grant("GRANT SELECT (typnotnull) ON typ TO rb");
-    as_rb().expect("column grants cover every read column");
+    as_rb().expect("grants on every column of the table");
     grant("GRANT SELECT ON typ TO rb");
     for q in [
         "ALTER TABLE typ ENABLE ROW LEVEL SECURITY",
