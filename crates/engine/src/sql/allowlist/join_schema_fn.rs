@@ -243,6 +243,7 @@ pub(super) fn try_build(
         outer,
         column_aliases,
         array_subqueries: None,
+        window_exprs: Vec::new(),
         origin: BufferedOrigin::JoinWindow,
     })))
 }

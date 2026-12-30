@@ -62,9 +62,9 @@ impl std::error::Error for DirectiveError {}
 
 /// relation 名（`public` は `schema` が `None`、SCHEMA 配下は `Some`）。
 #[derive(Clone, PartialEq, Eq)]
-pub(super) struct Rel {
-    pub(super) schema: Option<String>,
-    pub(super) name: String,
+pub(crate) struct Rel {
+    pub(crate) schema: Option<String>,
+    pub(crate) name: String,
 }
 
 /// 権限・所有者の対象。
@@ -158,6 +158,62 @@ pub enum PrefixKind {
     Owner,
     Privilege,
     DefaultPrivilege,
+}
+
+/// 計算の版の指示が指す、式を持つ定義 1 件（Issue #4647）。`CHECK`・ポリシーは表の中の名前なので表も持つ。
+/// 索引は名前だけを持つ（指示は対象の `CREATE INDEX` の直前に置かれ、その 1 文とだけ照合する）。
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum ArithTarget {
+    Check { name: String, table: Rel },
+    Index { name: String },
+    Policy { name: String, table: Rel },
+}
+
+/// 1 つの文の直前に置ける計算の版の指示の最大件数（1 つの表が持てる `CHECK` の上限と同じ）。
+const MAX_ARITHMETIC_DIRECTIVES: usize = super::super::MAX_CHECK_CONSTRAINTS_PER_TABLE;
+/// 計算の版の指示 1 件の最大バイト数。識別子は 63 文字までなので、書き手の出力は必ず収まる。
+const MAX_ARITHMETIC_DIRECTIVE_BYTES: usize = 1024;
+
+/// 論理ダンプの `RESTORE ARITHMETIC FLOAT FOR ...` を、対象の `CREATE` 文まで溜める束（RECOVER-16・Issue #4647）。
+///
+/// wire-server の `dump-restore` が指示の枠ごとに [`Self::push`] し、直後の `CREATE` 文と一緒に
+/// `EngineCore::restore_definition` へ渡す。指示は SQL ではないので、SQL の入口へ流しても `42601` になる。
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct ArithmeticDirectives {
+    targets: Vec<ArithTarget>,
+}
+
+impl fmt::Debug for ArithmeticDirectives {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ArithmeticDirectives(<{} redacted>)", self.targets.len())
+    }
+}
+
+impl ArithmeticDirectives {
+    /// 指示文 1 件を解析して足す。文法に合わないもの・`FLOAT` 以外の版・同じ対象の重複・件数か長さの超過は拒否する。
+    pub fn push(&mut self, text: &str) -> Result<(), DirectiveError> {
+        if text.len() > MAX_ARITHMETIC_DIRECTIVE_BYTES
+            || self.targets.len() >= MAX_ARITHMETIC_DIRECTIVES
+        {
+            return Err(DirectiveError);
+        }
+        let target = parse_arithmetic(text)?;
+        if self.targets.contains(&target) {
+            return Err(DirectiveError);
+        }
+        self.targets.push(target);
+        Ok(())
+    }
+
+    /// 対象の文を待っている指示が無いか。
+    pub fn is_empty(&self) -> bool {
+        self.targets.is_empty()
+    }
+
+    /// 溜めた指示の対象（重複は無い）。
+    pub(crate) fn targets(&self) -> &[ArithTarget] {
+        &self.targets
+    }
 }
 
 // ---- 描画 ----------------------------------------------------------------------------------
@@ -353,6 +409,26 @@ pub(super) fn render_default_acl_init<E>(role: &str) -> Result<String, SchemaDdl
         "RESTORE DEFAULT ACL INIT ROLE {}",
         ident::<E>(role)?
     ))
+}
+
+/// 倍精度で計算する定義の指示（Issue #4647）。版の語は `FLOAT` だけで、型付きの計算（`TYPED`）の指示は無い。
+pub(super) fn render_float_arithmetic<E>(
+    target: &ArithTarget,
+) -> Result<String, SchemaDdlError<E>> {
+    let target = match target {
+        ArithTarget::Check { name, table } => format!(
+            "CHECK {} ON TABLE {}",
+            ident::<E>(name)?,
+            rel_text::<E>(table)?
+        ),
+        ArithTarget::Index { name } => format!("INDEX {}", ident::<E>(name)?),
+        ArithTarget::Policy { name, table } => format!(
+            "POLICY {} ON TABLE {}",
+            ident::<E>(name)?,
+            rel_text::<E>(table)?
+        ),
+    };
+    Ok(format!("RESTORE ARITHMETIC FLOAT FOR {target}"))
 }
 
 // ---- 解析 ----------------------------------------------------------------------------------
@@ -708,6 +784,38 @@ pub(super) fn parse(text: &str) -> Result<Directive, DirectiveError> {
     Ok(d)
 }
 
+/// 計算の版の指示 1 件を解析する（[`ArithmeticDirectives::push`]）。[`parse`] とは別の入口にして、ロール・権限の
+/// 指示を適用する `Storage::apply_restore_directive` では受け付けない。
+fn parse_arithmetic(text: &str) -> Result<ArithTarget, DirectiveError> {
+    let mut p = Parser {
+        toks: tokenize(text)?,
+        pos: 0,
+    };
+    for w in [DIRECTIVE_KEYWORD, "ARITHMETIC", "FLOAT", "FOR"] {
+        p.word(w)?;
+    }
+    let Some(Tok::Word(kind)) = p.next() else {
+        return Err(DirectiveError);
+    };
+    let name = p.ident()?;
+    let target = match kind.as_str() {
+        "INDEX" => ArithTarget::Index { name },
+        "CHECK" | "POLICY" => {
+            p.word("ON")?;
+            p.word("TABLE")?;
+            let table = p.rel()?;
+            if kind == "CHECK" {
+                ArithTarget::Check { name, table }
+            } else {
+                ArithTarget::Policy { name, table }
+            }
+        }
+        _ => return Err(DirectiveError),
+    };
+    p.end()?;
+    Ok(target)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -856,6 +964,79 @@ mod tests {
         ] {
             assert!(parse(bad).is_err(), "must reject: {bad:?}");
         }
+    }
+
+    fn arith_targets() -> Vec<ArithTarget> {
+        vec![
+            ArithTarget::Check {
+                name: "ck".into(),
+                table: rel(None, "t"),
+            },
+            ArithTarget::Check {
+                name: "ck".into(),
+                table: rel(Some("s"), "t"),
+            },
+            ArithTarget::Index { name: "ix".into() },
+            ArithTarget::Policy {
+                name: "p".into(),
+                table: rel(Some("s"), "t"),
+            },
+        ]
+    }
+
+    /// 計算の版の指示は描画と解析が往復し、ロール・権限の指示の入口では解析できない（Issue #4647）。
+    #[test]
+    fn arithmetic_directives_round_trip_only_through_their_own_parser() {
+        let mut all = ArithmeticDirectives::default();
+        for t in arith_targets() {
+            let text = render_float_arithmetic::<E>(&t).unwrap();
+            assert!(parse_arithmetic(&text) == Ok(t), "{text}");
+            assert!(parse(&text).is_err(), "{text}");
+            all.push(&text).unwrap();
+            assert!(all.push(&text).is_err(), "duplicate: {text}");
+        }
+        assert!(all.targets() == arith_targets());
+        assert!(!format!("{all:?}").contains("ck"));
+    }
+
+    #[test]
+    fn malformed_arithmetic_directives_are_rejected() {
+        for bad in [
+            "",
+            "RESTORE ARITHMETIC",
+            "RESTORE ARITHMETIC TYPED FOR INDEX \"i\"",
+            "RESTORE ARITHMETIC DOUBLE FOR INDEX \"i\"",
+            "RESTORE ARITHMETIC FOR INDEX \"i\"",
+            "RESTORE ARITHMETIC FLOAT INDEX \"i\"",
+            "RESTORE ARITHMETIC FLOAT FOR INDEX i",
+            "RESTORE ARITHMETIC FLOAT FOR INDEX \"i\" ON TABLE \"t\"",
+            "RESTORE ARITHMETIC FLOAT FOR INDEX \"i\", \"j\"",
+            "RESTORE ARITHMETIC FLOAT FOR CHECK \"c\"",
+            "RESTORE ARITHMETIC FLOAT FOR CHECK \"c\" ON \"t\"",
+            "RESTORE ARITHMETIC FLOAT FOR POLICY \"p\" ON TABLE \"s\".\"t\" extra",
+            "RESTORE ARITHMETIC FLOAT FOR FUNCTION \"f\"",
+            "restore arithmetic float for index \"i\"",
+            "RESTORE ARITHMETIC FLOAT FOR INDEX \"i\"; DROP TABLE t",
+            "RESTORE BOOTSTRAP MARKER",
+        ] {
+            assert!(
+                ArithmeticDirectives::default().push(bad).is_err(),
+                "must reject: {bad:?}"
+            );
+        }
+    }
+
+    /// 溜める件数と 1 件の長さに上限がある（ダンプファイルは untrusted。Issue #4647）。
+    #[test]
+    fn pending_arithmetic_directives_are_bounded() {
+        let mut all = ArithmeticDirectives::default();
+        let text = |i: usize| format!("RESTORE ARITHMETIC FLOAT FOR INDEX \"i{i}\"");
+        for i in 0..MAX_ARITHMETIC_DIRECTIVES {
+            all.push(&text(i)).unwrap();
+        }
+        assert!(all.push(&text(MAX_ARITHMETIC_DIRECTIVES)).is_err());
+        let long = text(0).replace("i0", &"x".repeat(MAX_ARITHMETIC_DIRECTIVE_BYTES));
+        assert!(ArithmeticDirectives::default().push(&long).is_err());
     }
 
     #[test]

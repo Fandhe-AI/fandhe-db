@@ -993,6 +993,7 @@ mod stride_sites {
                 "ALTER TABLE t RENAME COLUMN body TO body2",
                 &[
                     "acl_sweep_1",
+                    "catalog_scan_10",
                     "catalog_scan_16",
                     "catalog_scan_17",
                     "catalog_scan_19",
@@ -1011,6 +1012,8 @@ mod stride_sites {
                     "rename_column_acl",
                     "rename_column_children",
                     "rename_column_sequences",
+                    "rename_column_unique_index",
+                    "rename_column_unique_markers",
                     "sequence_owner_scan_1",
                 ],
             ),
@@ -1018,6 +1021,7 @@ mod stride_sites {
                 "ALTER TABLE t RENAME COLUMN n TO n2",
                 &[
                     "acl_sweep_1",
+                    "catalog_scan_10",
                     "catalog_scan_16",
                     "catalog_scan_17",
                     "catalog_scan_24",
@@ -1034,6 +1038,7 @@ mod stride_sites {
                     "rename_column_acl",
                     "rename_column_children",
                     "rename_column_sequences",
+                    "rename_column_unique_index",
                     "sequence_owner_scan_1",
                     "sequence_owner_scan_2",
                 ],

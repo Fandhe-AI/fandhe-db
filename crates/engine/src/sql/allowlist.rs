@@ -4020,6 +4020,9 @@ pub struct ValidatedBufferedView {
     /// 相関 `ARRAY(SELECT ...)` の評価指定（`array_subquery`）。`Some` のとき本文の結果へ配列列を
     /// 足してから外側を適用する。
     pub(crate) array_subqueries: Option<Box<crate::sql::array_subquery::ArraySubqueryPlan>>,
+    /// JOIN の順位付け窓関数の本文に併せる式の列（`join_window`）。本文の結果の後ろへ足してから
+    /// 外側を適用する。ほかの出所では空。
+    pub(crate) window_exprs: Vec<crate::sql::join_window_expr::WindowBodyColumn>,
     /// この文の出所（Issue #1860）。`MaterializedCte` のとき本文は呼び出し段の
     /// `ResultLimits` で実行する（SQL-62 (5)）。ビュー由来は本文を既定値で実行する
     /// （`docs/design/result-limits-cli.md` の「内側 LIMIT は連動しない」）。
@@ -6871,6 +6874,9 @@ pub struct ParsedCheck {
     pub column: Option<String>,
     /// 括弧内の述語列（`AND` 連結。`WHERE` と同一文法）。
     pub predicates: Vec<WherePredicate>,
+    /// 論理ダンプの復元だけが付ける計算の版（Issue #4647）。`EngineCore::restore_definition` が解析の後に入れる。
+    /// `None` は新しく作る定義で、実行段が `ExprArith::NEW_STORED_DEFINITION` を使う。
+    pub(crate) restored_arith: Option<crate::sql::udf_call::ExprArith>,
 }
 
 /// [`Parser::parse_create_table`] が列リスト全体の構文判定を終えた後に呼ぶ、
@@ -17479,6 +17485,7 @@ impl<'a> Parser<'a> {
                         name: constraint_name,
                         column: None,
                         predicates,
+                        restored_arith: None,
                     },
                 });
             }
@@ -17974,6 +17981,7 @@ impl<'a> Parser<'a> {
                     name,
                     column: None,
                     predicates,
+                    restored_arith: None,
                 });
             } else {
                 // 列定義を 1 つ確定させる前に、確定済みの列数だけで上限を判定する
@@ -18472,6 +18480,7 @@ impl<'a> Parser<'a> {
                 name: check_name,
                 column: Some(column.name.clone()),
                 predicates,
+                restored_arith: None,
             });
         }
 
@@ -20927,6 +20936,7 @@ pub(crate) fn buffered_layer_statement(
         })),
         column_aliases: Vec::new(),
         array_subqueries: None,
+        window_exprs: Vec::new(),
         origin: BufferedOrigin::View,
     }))
 }
@@ -20958,6 +20968,7 @@ pub(crate) fn buffered_alias_layer(
         })),
         column_aliases,
         array_subqueries: None,
+        window_exprs: Vec::new(),
         origin: BufferedOrigin::View,
     })
 }
@@ -22535,6 +22546,9 @@ pub struct ValidatedCreateIndex {
     /// 明示された `USING hnsw` の演算子クラスの系列（`vector_*_ops`／`halfvec_*_ops`。省略は `None`
     /// で、列型の既定の系列に従う。Issue #2016・TABLE-46 (3)）。実行段が catalog の列型照合へ渡す。
     pub(crate) hnsw_family: Option<crate::catalog::HnswOpClassFamily>,
+    /// 論理ダンプの復元だけが付ける計算の版（Issue #4647）。`EngineCore::restore_definition` が解析の後に入れる。
+    /// `None` は新しく作る定義で、実行段が `ExprArith::NEW_STORED_DEFINITION` を使う。
+    pub(crate) restored_arith: Option<crate::sql::udf_call::ExprArith>,
 }
 
 impl ValidatedCreateIndex {
@@ -22843,6 +22857,7 @@ pub fn validate_create_index_tokens(
         pending_user_function: Some(pending),
         hnsw_options,
         hnsw_family,
+        restored_arith: None,
     };
     for expr in expressions.iter().flatten() {
         if let Some(pending) =
@@ -22896,6 +22911,7 @@ pub fn validate_create_index_tokens(
         pending_user_function: None,
         hnsw_options,
         hnsw_family,
+        restored_arith: None,
     })
 }
 
@@ -31490,6 +31506,7 @@ fn buffered_scan_statement_with(
         outer,
         column_aliases: Vec::new(),
         array_subqueries: None,
+        window_exprs: Vec::new(),
         origin: BufferedOrigin::View,
     }))
 }
@@ -31593,6 +31610,7 @@ fn aggregate_statement_from_resolved(
             outer,
             column_aliases: Vec::new(),
             array_subqueries: None,
+            window_exprs: Vec::new(),
             origin: BufferedOrigin::View,
         }));
     }

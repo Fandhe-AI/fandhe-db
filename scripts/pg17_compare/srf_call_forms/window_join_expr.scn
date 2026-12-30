@@ -1,0 +1,52 @@
+# JOIN の窓の本文の選択リストに式を併せる形（pgjdbc の getColumns。Issue #4533）。
+# 利用者の表へ置き換える。3 値論理は x・y・z の 27 通りをすべて比べる。
+Q CREATE TABLE e (id int PRIMARY KEY, x boolean, y text, z boolean)
+Q INSERT INTO e VALUES (1, true, 'd', true), (2, true, 'd', false), (3, true, 'd', NULL), (4, true, 'b', true), (5, true, 'b', false), (6, true, 'b', NULL), (7, true, NULL, true), (8, true, NULL, false), (9, true, NULL, NULL), (10, false, 'd', true), (11, false, 'd', false), (12, false, 'd', NULL), (13, false, 'b', true), (14, false, 'b', false), (15, false, 'b', NULL), (16, false, NULL, true), (17, false, NULL, false), (18, false, NULL, NULL), (19, NULL, 'd', true), (20, NULL, 'd', false), (21, NULL, 'd', NULL), (22, NULL, 'b', true), (23, NULL, 'b', false), (24, NULL, 'b', NULL), (25, NULL, NULL, true), (26, NULL, NULL, false), (27, NULL, NULL, NULL)
+Q CREATE TABLE g (gid int PRIMARY KEY, id int)
+Q INSERT INTO g VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6), (7, 7), (8, 8), (9, 9), (10, 10), (11, 11), (12, 12), (13, 13), (14, 14), (15, 15), (16, 16), (17, 17), (18, 18), (19, 19), (20, 20), (21, 21), (22, 22), (23, 23), (24, 24), (25, 25), (26, 26), (27, 27)
+Q SELECT e.id, e.x OR (e.y = 'd' AND e.z) AS r, row_number() OVER (ORDER BY e.id) AS n FROM e JOIN g ON e.id = g.id ORDER BY e.id
+Q SELECT e.x OR (e.y = 'd' AND e.z), nullif(e.y, 'd'), row_number() OVER (ORDER BY e.id) FROM e JOIN g ON e.id = g.id ORDER BY e.id
+# getColumns の形（表はカタログの代わり。pg_get_expr は除く）。
+Q CREATE TABLE ns (id int PRIMARY KEY, nspname text)
+Q INSERT INTO ns VALUES (1, 'public')
+Q CREATE TABLE cls (id int PRIMARY KEY, nsid int, relname text)
+Q INSERT INTO cls VALUES (1, 1, 't1'), (2, 1, 't2')
+Q CREATE TABLE typ (id int PRIMARY KEY, typtype text, typnotnull boolean NOT NULL)
+Q INSERT INTO typ VALUES (1, 'b', false), (2, 'd', true), (3, 'd', false)
+Q CREATE TABLE att (id int PRIMARY KEY, relid int, attname text, attnum int, typid int, attnotnull boolean NOT NULL, attidentity text, attgenerated text)
+Q INSERT INTO att VALUES (1, 1, 'a', 1, 1, true, '', ''), (2, 1, 'b', 2, 2, false, 'a', NULL), (3, 1, 'c', 3, 3, false, NULL, 's'), (4, 2, 'd', 5, 1, false, ' ', '')
+Q SELECT current_database() AS current_database, n.nspname, c.relname, a.attname, a.attnotnull OR (t.typtype = 'd' AND t.typnotnull) AS attnotnull, row_number() OVER (PARTITION BY a.relid ORDER BY a.attnum) AS attnum, nullif(a.attidentity, '') as attidentity, nullif(a.attgenerated, '') as attgenerated, t.typtype FROM ns n JOIN cls c ON (c.nsid = n.id) JOIN att a ON (a.relid = c.id) JOIN typ t ON (a.typid = t.id) ORDER BY a.id
+Q SELECT * FROM (SELECT current_database() AS current_database, n.nspname, c.relname, a.attname, a.attnotnull OR (t.typtype = 'd' AND t.typnotnull) AS attnotnull, row_number() OVER (PARTITION BY a.relid ORDER BY a.attnum) AS attnum, nullif(a.attidentity, '') as attidentity, nullif(a.attgenerated, '') as attgenerated, t.typtype FROM ns n JOIN cls c ON (c.nsid = n.id) JOIN att a ON (a.relid = c.id) JOIN typ t ON (a.typid = t.id)) c WHERE true ORDER BY nspname,c.relname,attnum
+Q SELECT * FROM (SELECT current_database() AS current_database, n.nspname, c.relname, a.attname, a.attnotnull OR (t.typtype = 'd' AND t.typnotnull) AS attnotnull, row_number() OVER (PARTITION BY a.relid ORDER BY a.attnum) AS attnum, nullif(a.attidentity, '') as attidentity, nullif(a.attgenerated, '') as attgenerated, t.typtype FROM ns n JOIN cls c ON (c.nsid = n.id) JOIN att a ON (a.relid = c.id) JOIN typ t ON (a.typid = t.id) WHERE n.nspname LIKE 'pub%' AND c.relname LIKE 't%') c WHERE true AND attname LIKE '%' ORDER BY nspname,c.relname,attnum
+# 外部結合で NULL 埋めされた側の列。
+Q CREATE TABLE typ2 (id int PRIMARY KEY, typtype text, typnotnull boolean NOT NULL)
+Q INSERT INTO typ2 VALUES (2, 'd', true)
+Q CREATE TABLE att2 (id int PRIMARY KEY, typid int, attname text, attnotnull boolean NOT NULL)
+Q INSERT INTO att2 VALUES (2, 2, 'b', false)
+Q SELECT a.id, a.attnotnull OR (t.typtype = 'd' AND t.typnotnull) AS r, t.typnotnull OR (a.attidentity = '' AND a.attnotnull) AS s, nullif(t.typtype, 'd') AS u, row_number() OVER (ORDER BY a.id) AS n FROM att a LEFT JOIN typ2 t ON a.typid = t.id ORDER BY a.id
+Q SELECT t.id, a.attnotnull OR (t.typtype = 'd' AND a.attnotnull) AS r, nullif(a.attname, 'b'), row_number() OVER (ORDER BY t.id) AS n FROM typ t LEFT JOIN att2 a ON a.typid = t.id ORDER BY t.id
+# 式の項目と同じ名前の ORDER BY・素の列との重複・ほかの形。
+Q SELECT a.attnotnull OR (t.typtype = 'd' AND t.typnotnull) AS attnotnull, a.id, row_number() OVER (ORDER BY a.id) AS n FROM att a JOIN typ t ON a.typid = t.id ORDER BY attnotnull, a.id
+Q SELECT a.attnotnull, a.attnotnull OR (t.typtype = 'd' AND t.typnotnull) AS attnotnull, row_number() OVER (ORDER BY a.id) AS n FROM att a JOIN typ t ON a.typid = t.id ORDER BY attnotnull
+Q SELECT nullif(a.attidentity, 'a') AS attidentity, a.id, row_number() OVER (ORDER BY a.id) AS n FROM att a JOIN typ t ON a.typid = t.id ORDER BY attidentity, a.id
+Q SELECT a.id, row_number() OVER (ORDER BY a.id), current_database() FROM att a JOIN typ t ON a.typid = t.id ORDER BY a.id LIMIT 2 OFFSET 1
+Q SELECT current_database(), row_number() OVER () FROM att a JOIN typ t ON a.typid = t.id
+Q SELECT x.id, x.r, x.n FROM (SELECT a.id, a.attnotnull OR (t.typtype = 'd' AND t.typnotnull) AS r, row_number() OVER (ORDER BY a.id) AS n FROM att a JOIN typ t ON a.typid = t.id) x WHERE x.r = true ORDER BY x.r, x.id
+Q CREATE TABLE ch (id int PRIMARY KEY, c char(3), v varchar(5))
+Q INSERT INTO ch VALUES (1, '', ''), (2, ' ', ' '), (3, NULL, NULL), (4, 'd', 'd'), (5, 'd  ', 'd  ')
+Q SELECT ch.id, nullif(ch.c, ''), nullif(ch.v, ''), ch.id = 1 AS q, row_number() OVER (ORDER BY ch.id) FROM ch JOIN g ON ch.id = g.id ORDER BY ch.id
+Q SELECT ch.id, e.x OR (ch.c = 'd' AND e.z) AS c, e.x OR (ch.v = 'd' AND e.z) AS v, row_number() OVER (ORDER BY ch.id) FROM ch JOIN e ON ch.id = e.id ORDER BY ch.id
+# 派生表の外側の集計。
+Q SELECT count(*) FROM (SELECT a.id, a.attnotnull OR (t.typtype = 'd' AND t.typnotnull) AS r, row_number() OVER (ORDER BY a.id) AS n FROM att a JOIN typ t ON a.typid = t.id) s
+Q SELECT array_agg(s.r ORDER BY s.id) FROM (SELECT a.id, a.attnotnull OR (t.typtype = 'd' AND t.typnotnull) AS r, row_number() OVER (ORDER BY a.id) AS n FROM att a JOIN typ t ON a.typid = t.id) s
+# 原文の WHERE に併せて現れる条件（JOIN の WHERE の範囲。式の受理とは別）。
+Q SELECT a.id, nullif(a.attidentity, '') AS i, row_number() OVER (ORDER BY a.id) AS n FROM att a JOIN typ t ON a.typid = t.id WHERE t.typtype in ('b', 'd') AND a.attnum > 0 ORDER BY a.id
+Q SELECT a.id, row_number() OVER (ORDER BY a.id) AS n FROM att a JOIN typ t ON a.typid = t.id WHERE a.attnum > 0 AND NOT a.attnotnull ORDER BY a.id
+# 窓の無い形・単一表の形（受理を広げない）。
+Q SELECT e.x OR (e.y = 'd' AND e.z) AS r FROM e JOIN g ON e.id = g.id ORDER BY e.id LIMIT 3
+Q SELECT nullif(e.y, 'd') FROM e JOIN g ON e.id = g.id ORDER BY e.id LIMIT 3
+Q SELECT current_database() FROM e JOIN g ON e.id = g.id LIMIT 1
+Q SELECT x OR (y = 'd' AND z) AS r FROM e ORDER BY id LIMIT 3
+Q SELECT nullif(y, 'd') FROM e ORDER BY id LIMIT 3
+Q SELECT x OR (y = 'd' AND z) AS r, row_number() OVER (ORDER BY id) FROM e ORDER BY id LIMIT 3
+Q SELECT nullif(y, 'd'), row_number() OVER (ORDER BY id) FROM e ORDER BY id LIMIT 3

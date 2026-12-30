@@ -4,6 +4,8 @@
 //! モジュール名（元のファイル名）で絞る。共通ヘルパー（`src/test_util/`）は本ファイルで
 //! 1 回だけ取り込み、各モジュールからは `use crate::<名前>;` で参照する。
 
+#[path = "../../src/test_util/dump_replay.rs"]
+mod dump_replay;
 #[path = "../../src/test_util/legacy_table.rs"]
 mod legacy_table;
 
@@ -199,6 +201,7 @@ mod sql4343_acl_subject_extended_after_ddl;
 mod sql4363_select_sequence_order_limit;
 mod sql4533_array_subquery;
 mod sql4533_srf_call_forms;
+mod sql4533_window_expr;
 mod sql4587_ctas_sequence;
 mod sql4587_explain_copy_sequence;
 mod sql4587_insert_select_sequence;

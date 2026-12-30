@@ -211,7 +211,7 @@ INDEX-11 (4)・INDEX-9 ポインタ。`CREATE UNIQUE INDEX ... WHERE <述語>` �
 | E7 | 作成時は「既存行の述語・式要素の検証 → 述語 TRUE の行だけのテナントごとの重複走査」の順。重複は `23505`（固定文言） | 述語の評価エラーが重複より先に報告される（DML の検査順と一致）。キーは `row_keys` の 1 経路だけで計算する |
 | E8 | 前提ゲートは式一意索引と同じ `check_unique_index_gate`（素の列の型ゲート・制約名前空間の衝突） | INDEX-9 と同じ規則 |
 | E9 | `DeclaredPartialIndex` に `unique` を追加。`partials` には一意・非一意の両方を入れ続ける | DML ゲートと派生キーは一意性に関係なく必要 |
-| E10 | `DROP INDEX`・`DROP COLUMN`・`RENAME COLUMN` は制約を介さず `user_uniq` を失効させる分岐へ。`catalog::dependency` の `index_children` は述語付き一意索引を FK の参照先にしない | 対応する UNIQUE 制約が無いため（無いと `CorruptSchema`） |
+| E10 | `DROP INDEX`・`DROP COLUMN` は制約を介さず `user_uniq` を失効させる分岐へ。`RENAME COLUMN` は失効させずマーカーを付け替える（[alter-table-rename-column.md](alter-table-rename-column.md)「Issue #4661 追記」）。`catalog::dependency` の `index_children` は述語付き一意索引を FK の参照先にしない | 対応する UNIQUE 制約が無いため（無いと `CorruptSchema`） |
 
 ### `v7` の行構成（`\n` 区切り）
 

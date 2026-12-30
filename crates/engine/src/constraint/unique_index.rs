@@ -155,6 +155,14 @@ fn marker_matches(value: &[u8], signature: &[u8]) -> bool {
         && value.get(4..) == Some(signature)
 }
 
+/// 構築済みマーカーの値（[`marker_matches`] が一致とみなすバイト列）。
+fn marker_value(signature: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + signature.len());
+    out.extend_from_slice(&FORMAT_VERSION.to_be_bytes());
+    out.extend_from_slice(signature);
+    out
+}
+
 /// 正引きサブキー（`[0x01][ordinal: u16 BE][正準キーバイト列]`）を組み立てる。
 fn forward_subkey(ordinal: u16, canonical_key: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(3 + canonical_key.len());
@@ -240,11 +248,28 @@ fn encode_reverse<'a>(
 /// 索引テーブルの型エイリアス（可変ハンドル）。
 type IndexTable<'a> = CapturingTable<'a, (&'static str, &'static [u8]), &'static [u8]>;
 
+/// 変更ログの上限を超えたかを確かめる行の間隔（確認は capture frame のロックを取るため間引く）。
+const OVERFLOW_CHECK_INTERVAL: usize = 256;
+
+/// 作り直し・消去のループの確認点。
+/// - 前提: commit 前の write トランザクションの中（`Err` なら呼び出し元が破棄する）
+/// - エラー: 取り消し・文の期限は `57014`。変更ログの上限の超過は、この commit が必ず拒否されるため
+///   残りを処理せずに同じ `54000` で返す
+fn check_progress(index_table: &IndexTable<'_>, done: usize) -> Result<(), TenantWriteError> {
+    crate::tenant::check_interrupt()?;
+    if done.is_multiple_of(OVERFLOW_CHECK_INTERVAL) && index_table.capture_exhausted() {
+        return Err(TenantWriteError::Storage(
+            crate::storage::change_log::Unrecordable::FrameLimit.refuse(),
+        ));
+    }
+    Ok(())
+}
+
 /// テナント範囲 `(tenant_id, ..)` の索引エントリを最大 [`CLEAR_CHUNK_LIMIT`]
 /// 件だけ収集して削除し、まだ残っている可能性があれば `true` を返す
 /// （呼び出し元は `false` になるまでループする）。範囲走査中は
 /// `index_table` への書き込みができない（借用が競合する）ため、収集と
-/// 削除を分離する。
+/// 削除を分離する。中断は [`check_progress`]。
 fn clear_tenant_chunk(
     index_table: &mut IndexTable<'_>,
     tenant_id: &str,
@@ -271,7 +296,8 @@ fn clear_tenant_chunk(
         }
     }
     let more = victims.len() >= CLEAR_CHUNK_LIMIT;
-    for subkey in &victims {
+    for (done, subkey) in victims.iter().enumerate() {
+        check_progress(index_table, done)?;
         index_table
             .remove((tenant_id, subkey.as_slice()))
             .map_err(storage_error)?;
@@ -408,12 +434,13 @@ where
         let iter = row_table
             .range::<(&str, u64)>((start, end))
             .map_err(storage_error)?;
-        for entry in iter {
+        for (done, entry) in iter.enumerate() {
             let (k, v) = entry.map_err(storage_error)?;
             let (key_tenant, id) = split_row_key(k.value());
             if key_tenant != tenant_id {
                 break;
             }
+            check_progress(index_table, done)?;
             if written_ids.contains(&id) {
                 // 今回の書き込み対象は `check_and_update` 側で処理する。
                 continue;
@@ -461,13 +488,56 @@ where
         }
     }
 
-    let mut marker_value = Vec::with_capacity(4 + signature.len());
-    marker_value.extend_from_slice(&FORMAT_VERSION.to_be_bytes());
-    marker_value.extend_from_slice(&signature);
     index_table
-        .insert(marker_key, marker_value.as_slice())
+        .insert(marker_key, marker_value(&signature).as_slice())
         .map_err(storage_error)?;
     Ok(())
+}
+
+/// 列の改名で、全テナントの構築済みマーカーを署名 `old` から `new` へ付け替える（キーには触れない）。
+/// - 前提: `old` と `new` の宣言が、どの行からも同じ序数・同じキーを作る（呼び出し元の
+///   [`super::carry_unique_index_over_rename`] が確かめる）。索引テーブルは作成済み
+/// - `old` と完全に一致するマーカーだけを付け替える。一致しないものは消し、そのテナントは次の書き込みで
+///   作り直す（古いマーカーを残すと、後の改名で偶然一致し、不完全な索引を有効と誤認しうる）
+/// - DDL の中でだけ呼ぶ。中断は [`CatalogError::Interrupted`]
+pub(super) fn reassign_markers_in_txn(
+    write_txn: &redb::WriteTransaction,
+    index_table_name: &str,
+    old: &[u8],
+    new: &[u8],
+) -> Result<(), CatalogError> {
+    let mut index_table =
+        write_txn.open_table_logged(crate::catalog::user_uniq_table_def(index_table_name))?;
+    let new_marker = marker_value(new);
+    let mut after = String::new();
+    loop {
+        crate::interrupt::check_reason_at("rename_column_unique_markers")
+            .map_err(CatalogError::Interrupted)?;
+        let start = std::ops::Bound::Included((after.as_str(), [].as_slice()));
+        let tenant = match index_table
+            .range::<(&str, &[u8])>((start, std::ops::Bound::Unbounded))?
+            .next()
+        {
+            Some(entry) => entry?.0.value().0.to_string(),
+            None => return Ok(()),
+        };
+        let key = (tenant.as_str(), MARKER_SUBKEY.as_slice());
+        let matched = index_table
+            .get(key)?
+            .map(|guard| marker_matches(guard.value(), old));
+        match matched {
+            Some(true) => {
+                index_table.insert(key, new_marker.as_slice())?;
+            }
+            Some(false) => {
+                index_table.remove(key)?;
+            }
+            None => {}
+        }
+        // `tenant` より大きい最小の文字列から、次のテナントを引く。
+        after = tenant;
+        after.push('\0');
+    }
 }
 
 /// テナントの索引が「完全に構築済み」という不変条件を**読み取り専用**で検証する

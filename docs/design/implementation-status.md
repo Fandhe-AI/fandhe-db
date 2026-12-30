@@ -4947,6 +4947,14 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
   `scripts/pg17_compare/srf_call_forms/array_subquery.scn`。
 - 記録先: `system-catalog-tenant-boundary.md`「P10 の実装（#4533）」。依存・`unsafe`・公開 API の変更なし。
 
+## Issue #4533: JOIN の窓の本文の式（SQL-64・SQL-67・RLS-10 ポインタ）
+
+- 式が読む列は本文の結果列にし、式の列は本文の結果の後ろへ足してから外側を適用する（`sql/join_window_expr.rs`。
+  形の判定は `sql/allowlist/join_window.rs`）。
+- テスト: `sql_t40_up/sql4533_window_expr.rs`・`wire_sql/wire_srf_call_forms.rs`。照合:
+  `scripts/pg17_compare/srf_call_forms/window_join_expr.scn`。
+- 記録先: `system-catalog-tenant-boundary.md`「P10 の実装（#4533）」。依存・`unsafe`・公開 API の変更なし。
+
 ## Issue #4532: 派生表の本文の `$n` と `NULL` の束縛（SQL-67・WIRE-12 ポインタ）
 
 - JOIN を本文に持つ派生表 1 つだけの `FROM` で、本文の `WHERE` の `<実表の列> = $n` を受理した。受理済みの位置と
@@ -5015,3 +5023,25 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 文脈を注入しない埋め込み利用で、SCHEMA 配下の `REFRESH ... WITH NO DATA` も DDL 権限の無い主体には `42501` にした。
 - 記録先: [logical-dump.md](logical-dump.md) §15.7、[role-privilege-model.md](role-privilege-model.md)「matview の REFRESH」。
 - 依存・`unsafe`・CI・ダンプの形式の変更なし。
+
+## Issue #4647: 論理ダンプで計算の版を保つ（RECOVER-16・TABLE-16・INDEX-10・INDEX-11・RLS-13 ポインタ）
+
+- ダンプの見出しを `v3` にし、式を持つ定義 1 件ごとに `RESTORE ARITHMETIC FLOAT FOR ...` を対象の文の直前へ書く。
+  `v2` は読めるままで、定義はすべて倍精度で作る。
+- `dump-restore` は表・索引・ポリシーを復元専用の入口（`EngineCore::restore_definition`）だけで作り、文が作る定義と指示が
+  過不足なく一致しなければ実行の前に拒否する。版は解析済みの文に付け、通常の SQL からは渡せない。
+- 型付きの計算の印は書式だけを決め、印のあるダンプは拒否する。新しい定義の計算は変えていない。
+- テスト: `wire_cli/dump_arithmetic_cli.rs`・`core/restore_definition.rs`・`restore_directive.rs`・`dump_file.rs`。
+- 記録先: [logical-dump.md](logical-dump.md) 第 16 節・[stored-definition-arithmetic.md](stored-definition-arithmetic.md) §7。残り（新しい定義の
+  切り替え・関数の引数の種別・一覧）の受け皿は #4647。
+- 依存・`unsafe`・CI の変更なし。
+
+## Issue #4661: 一意キーの列の改名で索引を作り直さない（TABLE-16・TABLE-38・INDEX-9 ポインタ。一部）
+
+- `RENAME COLUMN` は `user_uniq` を消さず、改名前の署名と一致するマーカーだけを新しい署名へ付け替える。改名の前後の
+  宣言が同じキーを作ると確かめられなければ、以前と同じく索引を消す。
+- 索引の作り直しと消去のループに、中断（`57014`）と変更ログの上限の超過（`54000`）の確認点を足した。
+- テスト: `constraint/unique_index/rebuild_tests/rename.rs`・`sql/stored_arith_tests.rs`。
+- 残り（表の改名・一意キーの追加と削除・型の変更・復元の後などの作り直し）は #4661 で扱う。
+- 記録先: `alter-table-rename-column.md`「Issue #4661 追記」。
+- 依存・`unsafe`・公開 API・保存形式・CI の変更なし。

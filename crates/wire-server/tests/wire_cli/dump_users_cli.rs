@@ -685,6 +685,9 @@ fn ownerless_matviews_over_role_policies_are_restored_without_data() {
     let o = run(&dump_args(&db, &out, &["--tenant", "tenant-a"]));
     assert_eq!(code(&o), Some(0), "stderr: {}", stderr(&o));
 
+    // 見出しが `v2` のダンプは `dumps_written_before_the_owner_evaluation_are_restored` が受け持つ。
+    assert!(read_text(&out).starts_with("-- fandhe-db logical dump v3\n"));
+
     let restored = s(&dir.join("restored.redb")).to_string();
     let o = run(&["dump-restore", "--from", &out, "--db", &restored]);
     let err = stderr(&o);

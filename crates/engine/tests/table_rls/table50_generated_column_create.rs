@@ -500,15 +500,12 @@ fn persists_across_reopen_and_roundtrips_through_schema_dump() {
     let restore_path = unique_db_path("gen-persist-restore");
     let _g2 = CleanupGuard(restore_path.clone());
     let restored = open_core(&restore_path);
+    let mut replay =
+        crate::dump_replay::DumpReplay::new(&restored, ctx(TENANT), SessionState::default());
     for sql in &first {
-        if sql.starts_with("RESTORE ") {
-            restored
-                .apply_restore_directive(TENANT, sql)
-                .unwrap_or_else(|e| panic!("restore directive must apply: {e}"));
-        } else {
-            ok(&restored, TENANT, sql);
-        }
+        replay.apply(sql);
     }
+    replay.finish();
     assert_eq!(dump(&restored, TENANT), first);
     // 復元後の表も生成列として動作する（明示値は `428C9`、省略すれば計算される。Issue #3328）。
     assert_eq!(

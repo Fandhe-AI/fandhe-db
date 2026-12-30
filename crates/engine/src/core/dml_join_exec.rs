@@ -116,6 +116,7 @@ impl EngineCore {
                 )),
                 column_aliases: Vec::new(),
                 array_subqueries: None,
+                window_exprs: Vec::new(),
                 origin: crate::sql::allowlist::BufferedOrigin::View,
             };
             let outer =

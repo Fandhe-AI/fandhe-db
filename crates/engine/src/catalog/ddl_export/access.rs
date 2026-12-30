@@ -21,8 +21,11 @@ use super::super::trigger::{
 };
 use super::super::{CatalogError, ColumnType, CATALOG_TABLE, VIEWS_TABLE};
 use super::quote::{ident, literal, push_ident, KeyScope};
+use super::restore_directive::ArithTarget;
 use super::table::render_column_type;
-use super::{unsupported, Ctx, DdlObjectKind, DdlSection, Emitter, SchemaDdlError};
+use super::{
+    emit_arithmetic, unsupported, Ctx, DdlObjectKind, DdlSection, Emitter, SchemaDdlError,
+};
 
 /// 選択したテナントの表（共有の表 + そのテナントの SCHEMA 配下の表）のキー一覧。テナント固有の
 /// トリガ・ポリシー・行セキュリティは、共有の表に対しても各テナントが別々に持つ。
@@ -435,6 +438,13 @@ pub(super) fn export_row_security_and_policies<E>(
     for key in tenant_table_keys::<E>(ctx)? {
         for def in list_policies_in_source(ctx.rt, tenant, &key)? {
             let sql = render_policy(ctx, tenant, &key, &def)?;
+            if def.using_sql.is_some() || def.check_sql.is_some() {
+                let target = ArithTarget::Policy {
+                    name: def.name.clone(),
+                    table: ctx.namer.rel::<E>(&key)?,
+                };
+                emit_arithmetic(out, DdlSection::PostData, def.arith, &target)?;
+            }
             out.emit(DdlSection::PostData, DdlObjectKind::Policy, &sql)?;
         }
         let state = row_security_state_in_txn(ctx.rt, tenant, &key)?;

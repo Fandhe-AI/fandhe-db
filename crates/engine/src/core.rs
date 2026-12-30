@@ -78,6 +78,9 @@ mod matview_job;
 mod matview_resume;
 mod matview_startup_sweep;
 mod matview_subject;
+// 論理ダンプの復元で、式を持つ定義を元の計算の版のまま作る（RECOVER-16・Issue #4647）。
+mod restore_definition;
+pub use restore_definition::{RestoreDefinitionError, RestoredArithmetic};
 // 掃除要求を起点に旧世代の実体・印を消す掃除ジョブの 1 サイクル（TABLE-42・Issue #3949）。
 mod matview_cleanup;
 pub use matview_cleanup::MatviewCleanupCycle;
@@ -19091,6 +19094,17 @@ impl EngineCore {
         // `plan_outer` で束縛する）。
         let plan =
             crate::sql::view_buffered::plan_outer(&result.columns, validated, session.udfs())?;
+        // JOIN の窓の本文に併せる式の値は、外側の処理の前に足す。
+        let result = if validated.window_exprs.is_empty() {
+            result
+        } else {
+            crate::sql::join_window_expr::append(
+                result,
+                &validated.window_exprs,
+                session.current_database(),
+                crate::arena::MAX_ARENA_TOTAL_BYTES,
+            )?
+        };
         // 選択リストの集合返却関数は、外側の処理（並べ替え・切り出し）の前に展開する。
         let result = match &validated.outer {
             crate::sql::allowlist::BufferedOuter::Rows(r) => match &r.expand {

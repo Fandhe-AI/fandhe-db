@@ -272,6 +272,14 @@ pub(crate) fn plan_outer(
     view: &ValidatedBufferedView,
     udfs: &UdfRegistry,
 ) -> Result<OuterPlan, SqlSurfaceError> {
+    // JOIN の窓の本文に併せる式の列は、本文の結果の後ろに足した形で束縛する。
+    let extended;
+    let body_columns = if view.window_exprs.is_empty() {
+        body_columns
+    } else {
+        extended = crate::sql::join_window_expr::columns(body_columns, &view.window_exprs)?;
+        &extended
+    };
     if let BufferedOuter::Rows(rows) = &view.outer {
         check_internal_sort_keys(body_columns, view, rows, udfs)?;
     }
@@ -1785,6 +1793,7 @@ mod tests {
             })),
             column_aliases: Vec::new(),
             array_subqueries: None,
+            window_exprs: Vec::new(),
             origin: crate::sql::allowlist::BufferedOrigin::View,
         }
     }
@@ -2168,6 +2177,7 @@ mod tests {
             })),
             column_aliases: Vec::new(),
             array_subqueries: None,
+            window_exprs: Vec::new(),
             origin: crate::sql::allowlist::BufferedOrigin::View,
         }
     }
@@ -2288,6 +2298,7 @@ mod tests {
             })),
             column_aliases: Vec::new(),
             array_subqueries: None,
+            window_exprs: Vec::new(),
             origin: crate::sql::allowlist::BufferedOrigin::View,
         };
         let out = run(result(), &mk(vec![expr_key("a", true)])).unwrap();
