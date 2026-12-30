@@ -1597,6 +1597,11 @@ impl<'txn, K: Key + 'static, V: Value + 'static> CapturingTable<'txn, K, V> {
             .is_some_and(|c| c.frame.lock().is_unrecordable())
     }
 
+    /// このトランザクションの捕捉の上限（捕捉が無ければ `None`）。1 commit に収まる量を先に決める処理が使う。
+    pub(crate) fn capture_limits(&self) -> Option<CaptureLimits> {
+        self.capture.as_ref().map(|c| c.frame.limits)
+    }
+
     pub(crate) fn insert<'k, 'v>(
         &mut self,
         key: impl Borrow<K::SelfType<'k>>,

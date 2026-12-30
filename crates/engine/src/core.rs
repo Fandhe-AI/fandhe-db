@@ -9616,6 +9616,26 @@ impl EngineCore {
         )
     }
 
+    /// 大きい一意キー索引を作り直した後に準備済み文をやり直す前の、Bind と同じ再検査（Issue #4661）。実行入口は
+    /// 権限を判定しないため、作り直しの間の `REVOKE` をここで拒否する。名前の解決が変わった文は、束縛済みの
+    /// `parsed` を使えないので、やり直さずに同じ `54000` を返す（クライアントの再試行は新しい Bind を通る）。
+    fn recheck_prepared_for_retry(
+        &self,
+        session: &crate::sql::mode::SessionState,
+        txn: &crate::sql::transaction::SessionTransaction<'_>,
+        prepared: &PreparedSql,
+        parsed: &ParsedSql,
+    ) -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
+        if self
+            .refresh_prepared_for_txn_at(session, txn, prepared, None)?
+            .is_some()
+        {
+            return Err(crate::constraint::rebuild::incomplete());
+        }
+        Self::check_prepared_for_session(session, prepared)?;
+        self.require_prepared_read_privileges_acl(session, prepared, parsed, None)
+    }
+
     /// [`Self::execute_prepared_in_txn_expecting`] に、自動コミットの共有スナップショット `point` を渡す版（Issue #4302）。
     /// - 前提: `point` は Execute の再検査が読んだものと同じ（呼び出し元が 1 つ開いて両方へ渡す）
     /// - 動作: `Idle` の永続側の読み取り文（`USING PLAN` を除く）だけが、実際の読み取りに `point` を使う。
@@ -9640,7 +9660,17 @@ impl EngineCore {
         let _expect = returning_expect::ExpectScope::enter(parsed, expected_columns);
         Self::check_resolution_tenant(session, ctx)?;
         let names = self.txn_display_names(ctx.tenant_id(), txn);
-        self.execute_prepared_in_txn_unscrubbed(ctx, session, txn, prepared, parsed)
+        let result = if txn.status() == crate::sql::transaction::TransactionStatus::Idle {
+            crate::constraint::rebuild::run_with_retry(&self.storage, |retries| {
+                if retries > 0 {
+                    self.recheck_prepared_for_retry(session, txn, prepared, parsed)?;
+                }
+                self.execute_prepared_in_txn_unscrubbed(ctx, session, txn, prepared, parsed)
+            })
+        } else {
+            self.execute_prepared_in_txn_unscrubbed(ctx, session, txn, prepared, parsed)
+        };
+        result
             .map_err(|e| self.scrub_error_with_names(ctx.tenant_id(), names.as_ref(), e))
             .map(|o| self.scrub_outcome_with_names(ctx, names.as_ref(), o))
     }
@@ -13990,9 +14020,11 @@ impl EngineCore {
         sql: &str,
     ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
         Self::check_resolution_tenant(session, ctx)?;
-        self.execute_sql_in_session_unscrubbed(ctx, session, sql)
-            .map_err(|e| self.scrub_error(ctx, e))
-            .map(|o| self.scrub_outcome(ctx, o))
+        crate::constraint::rebuild::run_with_retry(&self.storage, |_| {
+            self.execute_sql_in_session_unscrubbed(ctx, session, sql)
+        })
+        .map_err(|e| self.scrub_error(ctx, e))
+        .map(|o| self.scrub_outcome(ctx, o))
     }
 
     /// [`Self::execute_sql_in_session`] のトランザクション対応版（SQL-31・
@@ -14153,7 +14185,14 @@ impl EngineCore {
     ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
         Self::check_resolution_tenant(session, ctx)?;
         let names = self.txn_display_names(ctx.tenant_id(), txn);
-        self.execute_sql_in_txn_unscrubbed(ctx, session, txn, sql)
+        let result = if txn.status() == crate::sql::transaction::TransactionStatus::Idle {
+            crate::constraint::rebuild::run_with_retry(&self.storage, |_| {
+                self.execute_sql_in_txn_unscrubbed(ctx, session, txn, sql)
+            })
+        } else {
+            self.execute_sql_in_txn_unscrubbed(ctx, session, txn, sql)
+        };
+        result
             .map_err(|e| self.scrub_error_with_names(ctx.tenant_id(), names.as_ref(), e))
             .map(|o| self.scrub_outcome_with_names(ctx, names.as_ref(), o))
     }
@@ -14317,7 +14356,11 @@ impl EngineCore {
         let scope = crate::storage::read_only_scope::StatementModeScope::enter(
             access_mode == crate::sql::transaction::TxnAccessMode::ReadOnly,
         );
-        let result = scope.finish(self.dispatch_parsed_in_txn(ctx, session, txn, parsed));
+        let result = scope.finish(crate::constraint::rebuild::run_in_transaction(
+            &self.storage,
+            txn.status(),
+            || self.dispatch_parsed_in_txn(ctx, session, txn, parsed),
+        ));
         if let Err(e) = &result {
             // 文の本体は失敗を Tx へ反映済み。安全網（`finish`）だけが拒否した場合もここで失敗にする。
             txn.fail_for(e);
@@ -24053,8 +24096,11 @@ impl EngineCore {
         triggers: Option<&crate::trigger::TriggerRuntime<'_>>,
     ) -> Result<crate::sql::exec::InsertOutcome, crate::sql::allowlist::SqlSurfaceError> {
         let names = self.txn_display_names(ctx.tenant_id(), txn);
-        self.commit_copy_in_txn_unscrubbed(ctx, txn, batch, triggers)
-            .map_err(|e| self.scrub_error_with_names(ctx.tenant_id(), names.as_ref(), e))
+        let status = txn.status();
+        crate::constraint::rebuild::run_in_transaction(&self.storage, status, || {
+            self.commit_copy_in_txn_unscrubbed(ctx, txn, batch, triggers)
+        })
+        .map_err(|e| self.scrub_error_with_names(ctx.tenant_id(), names.as_ref(), e))
     }
 
     /// [`Self::commit_copy_in_txn`] の本体。出口の内部キー表示変換（`scrub_error`）だけが公開入口と異なる。

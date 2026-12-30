@@ -20,6 +20,7 @@
 //! 違反時の `TenantWriteError::UniqueViolation` はキー値・列名・行 id・テナント名を含まない固定文言。
 
 pub(crate) mod integrity_audit;
+pub(crate) mod rebuild;
 mod unique_index;
 
 use crate::catalog::{
@@ -1382,6 +1383,7 @@ pub(crate) fn enforce_unique_keys_with_decls(
 
     let written_id_set: HashSet<RowId> = written_ids.iter().copied().collect();
     unique_index::ensure_tenant_index(
+        (write_txn, table_name),
         &row_table,
         &mut index_table,
         schema,
@@ -1864,6 +1866,7 @@ impl<'txn> AnyUniqueProbe<'txn> {
                 .open_table_logged(crate::catalog::user_uniq_table_def(&index_table_name))
                 .map_err(|e| TenantWriteError::Catalog(CatalogError::from(e)))?;
             unique_index::ensure_tenant_index(
+                (write_txn, table_name),
                 row_table,
                 &mut index_table,
                 schema,

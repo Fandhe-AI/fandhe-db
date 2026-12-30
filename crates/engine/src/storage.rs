@@ -869,6 +869,8 @@ pub struct Storage {
     sequence_allocator: std::sync::Arc<crate::catalog::sequence::SequenceAllocator>,
     /// OID の払い出し器（Issue #4375）。
     oid_allocator: std::sync::Arc<crate::catalog::oid_alloc::OidAllocator>,
+    /// 明示 Tx の中で見つかった、大きい一意キー索引の作り直しの登録（Issue #4661）。
+    pending_rebuilds: std::sync::Arc<crate::constraint::rebuild::PendingRebuilds>,
     /// セッション専用の一時表 DB か（[`Storage::open_with_backend`] だけが真）。永続 DB の SEQUENCE
     /// カタログを持たないため、`nextval`／`currval` を拒否する判定（TABLE-24・TABLE-44）に使う。
     temp_scoped: bool,
@@ -985,6 +987,7 @@ impl Storage {
             partitioned_jobs: Default::default(),
             sequence_allocator: Default::default(),
             oid_allocator: Default::default(),
+            pending_rebuilds: Default::default(),
             temp_scoped: false,
             function_generations: Default::default(),
             cache_neutral_generations: Default::default(),
@@ -1099,6 +1102,10 @@ impl Storage {
     }
 
     /// OID の払い出し器（Issue #4375）。
+    pub(crate) fn pending_rebuilds(&self) -> &crate::constraint::rebuild::PendingRebuilds {
+        &self.pending_rebuilds
+    }
+
     pub(crate) fn oid_allocator(&self) -> &std::sync::Arc<crate::catalog::oid_alloc::OidAllocator> {
         &self.oid_allocator
     }
@@ -1568,6 +1575,31 @@ impl Storage {
                     StorageError::WriteTxnHeldByCurrentSession
                 }
             })?;
+        let txn = self.begin_write_txn_raw()?;
+        self.wrap_gated(txn, permit)
+    }
+
+    /// 一意キー索引の分割した作り直しの 1 commit 分を開く（`constraint::rebuild` が呼ぶ。Issue #4661）。
+    /// `yielding` なら [`Self::begin_partitioned_chunk_txn`] と同じく通常の書き込みに譲る。待ちは `wait` と
+    /// 設定の上限・文の期限の短いほうまでで、超えたら `WriteLockTimeout`。
+    pub(crate) fn begin_rebuild_txn(
+        &self,
+        yielding: bool,
+        wait: std::time::Duration,
+    ) -> Result<GatedWriteTxn> {
+        self.refuse_in_read_only_statement()?;
+        let wait = crate::interrupt::effective_lock_wait(self.write_lock_wait.min(wait));
+        let permit = if yielding {
+            self.writer_gate.acquire_yielding(wait)
+        } else {
+            self.writer_gate.acquire(wait)
+        }
+        .map_err(|e| match e {
+            writer_gate::GateError::Timeout => StorageError::WriteLockTimeout,
+            writer_gate::GateError::HeldByCurrentThread => {
+                StorageError::WriteTxnHeldByCurrentSession
+            }
+        })?;
         let txn = self.begin_write_txn_raw()?;
         self.wrap_gated(txn, permit)
     }
@@ -4031,6 +4063,7 @@ mod tests {
                 partitioned_jobs: Default::default(),
                 sequence_allocator: Default::default(),
                 oid_allocator: Default::default(),
+                pending_rebuilds: Default::default(),
                 temp_scoped: false,
                 function_generations: Default::default(),
                 cache_neutral_generations: Default::default(),
@@ -4106,6 +4139,7 @@ mod tests {
                 partitioned_jobs: Default::default(),
                 sequence_allocator: Default::default(),
                 oid_allocator: Default::default(),
+                pending_rebuilds: Default::default(),
                 temp_scoped: false,
                 function_generations: Default::default(),
                 cache_neutral_generations: Default::default(),
@@ -4177,6 +4211,7 @@ mod tests {
                 partitioned_jobs: Default::default(),
                 sequence_allocator: Default::default(),
                 oid_allocator: Default::default(),
+                pending_rebuilds: Default::default(),
                 temp_scoped: false,
                 function_generations: Default::default(),
                 cache_neutral_generations: Default::default(),
@@ -4228,6 +4263,7 @@ mod tests {
                 partitioned_jobs: Default::default(),
                 sequence_allocator: Default::default(),
                 oid_allocator: Default::default(),
+                pending_rebuilds: Default::default(),
                 temp_scoped: false,
                 function_generations: Default::default(),
                 cache_neutral_generations: Default::default(),

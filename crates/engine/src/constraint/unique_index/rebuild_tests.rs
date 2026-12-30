@@ -17,6 +17,8 @@ use crate::test_util::temp_db::{unique_db_path, CleanupGuard};
 use std::path::Path;
 
 mod rename;
+#[cfg(feature = "test-sync-points")]
+mod resume;
 
 /// 1 テナント分の索引の中身（サブキーと値。昇順）。
 type Entries = Vec<(Vec<u8>, Vec<u8>)>;

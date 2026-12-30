@@ -583,7 +583,7 @@ pub(crate) fn check_interrupt_now() -> Result<(), TenantWriteError> {
 /// `TenantWriteError::from(StorageError)` は汎用の `Storage(e)` へ包むだけで
 /// ロック待ちタイムアウトの意味を保てないため、`*_unchecked` 各関数はこの専用関数を
 /// 経由する。
-fn convert_write_txn_err(e: StorageError) -> TenantWriteError {
+pub(crate) fn convert_write_txn_err(e: StorageError) -> TenantWriteError {
     match e {
         StorageError::WriteLockTimeout | StorageError::WriteTxnHeldByCurrentSession => {
             // 待機中に文の期限が来ていたなら `55P03` ではなく `57014`（Issue #1953。SQL-71 (3)）。
@@ -652,36 +652,16 @@ impl<'a> WriteTarget<'a> {
     ) -> Result<T, Er> {
         match self {
             WriteTarget::Autocommit(storage) => {
-                let write_txn = storage
-                    .begin_write_txn()
-                    .map_err(|e| Er::from(convert_write_txn_err(e)))?;
-                // ビュー経由の書き込み（TABLE-43・Issue #1671）なら、書き換え時点の定義と照合する。
-                // 不一致は書き込み前に `Err` で返り、`write_txn` は drop（abort）される。
-                verify_view_write_scope(&write_txn).map_err(Er::from)?;
-                let (value, effect) = f(&write_txn)?;
-                match effect {
-                    TxnEffect::Wrote => {
-                        // 共有の確定境界での即時期限確認（Issue #1953。SQL-71）。行ループの
-                        // 間引き確認や先行の確認の後に期限が切れても、commit 前なら `57014` で
-                        // 止め（`write_txn` は drop で abort し副作用ゼロ）、成功を返さない。
-                        check_interrupt_now().map_err(Er::from)?;
-                        let (value, _) = crate::recovery::commit_boundary::commit_and_finish(
-                            write_txn,
-                            value,
-                            |v| {
-                                post_commit(storage, v);
-                                crate::recovery::commit_boundary::PostCommitResult::Ok
-                            },
-                        )
-                        .map_err(|e| Er::from(TenantWriteError::from(e)))?;
-                        Ok(value)
-                    }
-                    // 何も書いていないため drop（abort）で閉じ、世代を進めない。
-                    TxnEffect::NoOp => {
-                        drop(write_txn);
-                        Ok(value)
-                    }
-                }
+                // 大きい一意キー索引の作り直しは、`write_txn` を破棄した後にここで進める（やり直しの入口が外側に
+                // あれば、そちらに任せる）。
+                let rebuild = crate::constraint::rebuild::RebuildScope::enter_if_absent();
+                let result = Self::autocommit_txn(storage, f, post_commit);
+                crate::constraint::rebuild::finish_without_retry(
+                    storage,
+                    rebuild,
+                    |e| Er::from(TenantWriteError::TriggerFailed(e)),
+                    result,
+                )
             }
             WriteTarget::InTxn(write_txn) => {
                 // 照合は書き込み前に失敗するため、共有 `write_txn` は汚れない（再試行しても安全）。
@@ -692,6 +672,41 @@ impl<'a> WriteTarget<'a> {
                 if matches!(effect, TxnEffect::Wrote) {
                     check_interrupt_now().map_err(Er::from)?;
                 }
+                Ok(value)
+            }
+        }
+    }
+
+    /// [`Self::with_txn_post_commit`] の `Autocommit` 側の本体。戻った時点で writer を放している。
+    fn autocommit_txn<T, Er: From<TenantWriteError>>(
+        storage: &Storage,
+        f: impl FnOnce(&redb::WriteTransaction) -> Result<(T, TxnEffect), Er>,
+        post_commit: impl FnOnce(&Storage, &T),
+    ) -> Result<T, Er> {
+        let write_txn = storage
+            .begin_write_txn()
+            .map_err(|e| Er::from(convert_write_txn_err(e)))?;
+        // ビュー経由の書き込み（TABLE-43・Issue #1671）なら、書き換え時点の定義と照合する。
+        // 不一致は書き込み前に `Err` で返り、`write_txn` は drop（abort）される。
+        verify_view_write_scope(&write_txn).map_err(Er::from)?;
+        let (value, effect) = f(&write_txn)?;
+        match effect {
+            TxnEffect::Wrote => {
+                // 共有の確定境界での即時期限確認（Issue #1953。SQL-71）。行ループの
+                // 間引き確認や先行の確認の後に期限が切れても、commit 前なら `57014` で
+                // 止め（`write_txn` は drop で abort し副作用ゼロ）、成功を返さない。
+                check_interrupt_now().map_err(Er::from)?;
+                let (value, _) =
+                    crate::recovery::commit_boundary::commit_and_finish(write_txn, value, |v| {
+                        post_commit(storage, v);
+                        crate::recovery::commit_boundary::PostCommitResult::Ok
+                    })
+                    .map_err(|e| Er::from(TenantWriteError::from(e)))?;
+                Ok(value)
+            }
+            // 何も書いていないため drop（abort）で閉じ、世代を進めない。
+            TxnEffect::NoOp => {
+                drop(write_txn);
                 Ok(value)
             }
         }

@@ -3374,6 +3374,10 @@ impl<'e> SessionTransaction<'e> {
                     crate::catalog::oid_ddl::PREFETCH_WANT,
                     !acquire.is_nowait(),
                 )?;
+                // 前の Tx が残した一意キー索引の作り直しを 1 commit 分だけ進める（Issue #4661）。
+                if !acquire.is_nowait() {
+                    crate::constraint::rebuild::advance_registered(active.storage, ctx.tenant_id());
+                }
                 let acquired = if acquire.is_nowait() {
                     active.storage.begin_explicit_write_txn_nowait()
                 } else {

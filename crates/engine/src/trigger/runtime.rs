@@ -104,6 +104,7 @@ impl<'h> TriggerRuntime<'h> {
     /// 深さは呼び出しの間だけ +1 され、戻り（エラー・panic を含む）で必ず戻る。
     pub(super) fn invoke(&self, call: &TriggerCall<'_>) -> Result<TriggerOutcome, SqlSurfaceError> {
         let _guard = depth::enter(self.limits.max_trigger_depth())?;
+        crate::constraint::rebuild::mark_irreversible();
         self.invoker.invoke(call)
     }
 }
