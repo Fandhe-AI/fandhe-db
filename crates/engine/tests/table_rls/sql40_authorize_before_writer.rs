@@ -553,6 +553,8 @@ fn unchanged_grants_recheck_schema_usage_in_a_transaction() {
 
 /// 複数のロールの `GRANT` で、先のロールへの変更が実行ロールの継承の範囲を変え、後のロールの付与者が変わる文は、事前判定が
 /// 拒否しない（継承が広がる形と狭まる形）。結果は、占有を先に取った Tx とも同じ。先の変更が影響しない拒否は、占有の前に返る。
+/// `b` だけの文の `0A000` は、別の付与者が作ったメンバーシップのオプションを変えられないための既存の拒否。
+// intentional: docs/design/role-privilege-model.md
 #[test]
 fn earlier_roles_that_change_the_grantor_are_left_to_the_real_check() {
     let ids = ["a", "p", "act", "b", "outside", "root"];
