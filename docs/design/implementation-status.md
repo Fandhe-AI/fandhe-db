@@ -4947,6 +4947,14 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
   `scripts/pg17_compare/srf_call_forms/array_subquery.scn`。
 - 記録先: `system-catalog-tenant-boundary.md`「P10 の実装（#4533）」。依存・`unsafe`・公開 API の変更なし。
 
+## Issue #4533: JOIN の窓の本文の式（SQL-64・SQL-67・RLS-10 ポインタ）
+
+- 式が読む列は本文の結果列にし、式の列は本文の結果の後ろへ足してから外側を適用する（`sql/join_window_expr.rs`。
+  形の判定は `sql/allowlist/join_window.rs`）。
+- テスト: `sql_t40_up/sql4533_window_expr.rs`・`wire_sql/wire_srf_call_forms.rs`。照合:
+  `scripts/pg17_compare/srf_call_forms/window_join_expr.scn`。
+- 記録先: `system-catalog-tenant-boundary.md`「P10 の実装（#4533）」。依存・`unsafe`・公開 API の変更なし。
+
 ## Issue #4532: 派生表の本文の `$n` と `NULL` の束縛（SQL-67・WIRE-12 ポインタ）
 
 - JOIN を本文に持つ派生表 1 つだけの `FROM` で、本文の `WHERE` の `<実表の列> = $n` を受理した。受理済みの位置と

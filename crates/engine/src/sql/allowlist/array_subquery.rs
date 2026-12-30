@@ -129,7 +129,7 @@ const PG_RESERVED_WORDS: &[&str] = &[
 
 /// 引用符なしで書かれた名前を列名にできるか。
 // tracked: #4651
-fn is_column_name(name: &str) -> bool {
+pub(super) fn is_column_name(name: &str) -> bool {
     !PG_RESERVED_WORDS.iter().any(|w| same(name, w))
 }
 
@@ -535,5 +535,6 @@ pub(super) fn try_build(
             outputs,
             order_sources,
         })),
+        window_exprs: Vec::new(),
     })))
 }

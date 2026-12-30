@@ -738,6 +738,7 @@ pub(super) fn try_build(
         outer,
         column_aliases: aliases,
         array_subqueries: None,
+        window_exprs: Vec::new(),
         origin: BufferedOrigin::GroupedWindow,
     })))
 }
