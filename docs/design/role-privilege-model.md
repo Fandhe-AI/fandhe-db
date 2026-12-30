@@ -679,8 +679,9 @@ DROP・ALTER・GRANT を実装した。
 
 - 受理しない `OWNER TO`: `ALTER SEQUENCE`・`ALTER FUNCTION`・`ALTER PROCEDURE`・`ALTER ROUTINE`・`IF EXISTS`・`ALTER TABLE` の
   複数アクション（`0A000` または構文エラー）。SEQUENCE と暗黙の SEQUENCE（SERIAL・IDENTITY）の所有者は未実装で、表の所有者の移譲に追随しない。
-- 所有者に基づく INDEX・TRIGGER・POLICY・TYPE の DDL 判定、`REFRESH MATERIALIZED VIEW` の所有者・MAINTAIN 判定、テナント SCHEMA 内の
-  relation の所有者による DROP・ALTER は `ServerDdl` のまま。行セキュリティの `user_policies_apply(is_owner)` は実際の所有者へ結線していない
+- 所有者に基づく INDEX・TRIGGER・POLICY・TYPE の DDL 判定、テナント SCHEMA 内の
+  relation の所有者による DROP・ALTER は `ServerDdl` のまま（`REFRESH MATERIALIZED VIEW` の所有者・`MAINTAIN` の判定は
+  Issue #4665 で結線した。末尾の「matview の REFRESH」節）。行セキュリティの `user_policies_apply(is_owner)` は実際の所有者へ結線していない
   （所有者にも RLS がかかる拒否側）。
 - メンバーシップ経由の所有者権限（#2232）と、読み取り・書き込み・COPY のゲート（#1967〜#1969）への所有者の組み込みは、それぞれの
   Issue が入った時点で `is_owner_in_txn`（権限の集約点）を広げる形で結線する。
@@ -1085,3 +1086,62 @@ GRANT a, dep TO op WITH ADMIN TRUE; GRANT cr2, plain TO op WITH SET TRUE;
 - 語によらない式の制限も残る（普通の列でも同じ。`reject.scn` に対照がある）。`WHERE` の `... = current_database()` と `length(...)::bigint` は `0A000`、`length(...)` の型は `float8`。
 - 更新前の版で、裸の語を列の参照として含む書き込みを `OPERATION_ID` つきで実行し、更新後に同じ文を再送すると、意味の変わった別の文として `22023` になる。
 - 以前の版で値の位置に裸の語を列・変数の名前として書いた関数は、書き出した DDL を復元すると `0A000` になる。以前の版で書き出した DDL に裸の語が残る場合も同じ。本文の語に引用符を付けて復元する。
+
+## Issue #4665 実装記録（matview の REFRESH）
+
+`REFRESH MATERIALIZED VIEW` を実行できる主体を所有者・`MAINTAIN` の保持者・初期ロールに限り、本文を実行者ではなく
+所有者で評価する（SQL-40・RLS-12・RLS-13・TABLE-42 ポインタ）。変更前は DDL 権限のあるロールなら誰でも実行でき、
+`TO <ロール>` のポリシーが実行者で判定されたため、実行者にだけ見える行が matview を読むほかのロールへ渡っていた。
+
+### 認可
+
+判定は `core/matview_subject.rs` の `authorize_refresh_in_txn` の 1 か所で、autocommit・明示 Tx・拡張クエリとも、書く
+write txn の中で行う。結果の型（`AuthorizedRefresh`）はそこでしか作れず、本体が必須の引数で受け取る。
+
+| 実行者 | 所有者の記録が無い matview | 記録がある matview |
+| ---- | ---- | ---- |
+| 未束縛・DDL 権限なし | `42501` | `42501` |
+| 未束縛・DDL 権限あり | 許可 | 許可 |
+| 束縛済みのロール | DDL 権限があれば許可（従来と同じ） | `MAINTAIN`（所有者・継承するメンバー・PUBLIC への付与を含む）か、初期ロールの全権限 |
+
+- 「所有者の記録」は実行者のテナントの行だけを見る。記録がある matview では DDL 権限だけでは足りない。
+- `--users` から作られた初期ロールは、カタログに全権限を持つので全員 REFRESH できる（PostgreSQL のスーパーユーザーの
+  位置づけ）。`SET ROLE` の間は外れる。
+- DDL 権限の無い主体には、対象の不在・種別違い・権限の不足・ほかのテナントの SCHEMA をすべて同じ `42501` で返す。
+
+### 評価の主体
+
+- 評価の唯一の入口 `eval_matview_body_for` が主体（`BodySubject`）を必須の引数で受け取り、評価の区間だけ所有者のロールを
+  束縛する（成功・失敗とも抜けるときに戻る）。ポリシーは基表の直接・VIEW 経由・別の matview の再計算のどれでも同じ区間で効く。
+- 所有者は、評価する文脈のテナントの記録から引く。commit 後の実体化ジョブと起動時の再開も、文脈ごとにそのテナントの
+  所有者で評価する。ほかのテナントの所有者を当てると制限ポリシーが外れうるため、流用しない。
+- 所有者が本文の relation の `SELECT` を持つこと（列単位の付与を含む）を同じ write txn で確かめ、無ければ `42501`。
+  運用者権限（`--ddl-allowed-users`）はカタログに無いので、所有者本人のセッションが実行したときだけ数える。ほかの実行者と
+  ジョブでは、所有者への `GRANT SELECT` が要る。`WITH NO DATA` は評価しないので検査しない。
+- 所有者のロールが実在しなければ評価せず、固定文言の `XX000`（ジョブは失敗）にする。
+- `row_security` は実行者の値を使う。off のときは、ポリシーの付いた表を読む本文が `42501` になる。
+
+### 複数のテナントで共有する matview
+
+- 所有者は、matview を作成したテナントの分だけ記録される。ほかのテナントでは「所有者の記録が無い matview」で、変更前と同じく
+  DDL 権限のあるロールが REFRESH でき、実行者のロールで評価する。漏えいを防ぐには、共有するテナントごとに
+  `ALTER MATERIALIZED VIEW <名前> OWNER TO <ロール>` を実行して所有者を記録する。
+- `REFRESH ... WITH NO DATA` は全テナントの中身を読めなくする。DDL 権限の無い所有者・`MAINTAIN` の保持者には、ほかの
+  テナントと共有する matview での実行を `42501` で拒否する。`WITH DATA` は自分のテナントの中身だけを入れ替えるので許す。
+
+### 論理ダンプの復元
+
+- 復元は、専用の入口（`EngineCore::restore_refresh_materialized_view`）で所有者として評価し、所有者の `SELECT` の検査だけを
+  省く。元の DB で最後の REFRESH の後に `SELECT` が取り消されていても、ダンプ全体を復元できるようにするため。行ポリシーは
+  省かない。
+- この入口は wire-server の `dump-restore` だけが呼ぶ。未束縛・DDL 権限ありの通常の接続（ロールの無いテナントの運用者）は
+  所有者で評価し、`SELECT` の検査も受ける。
+
+### PostgreSQL 17 との差
+
+| 形 | PostgreSQL 17 | fandhe-db |
+| ---- | ---- | ---- |
+| 権限の無いロールが不在の名前を REFRESH | `42P01` | `42501`（対象の有無を示さない） |
+| 共有する matview の `WITH NO DATA`（DDL 権限の無い所有者） | 該当する構成が無い | `42501` |
+| 共有する matview の明示 Tx 内の REFRESH | 該当する構成が無い | `42501`（従来の包含の認可） |
+| 所有者の `SELECT` の根拠が運用者権限だけの matview を、ほかのロールが REFRESH | 該当する権限が無い | `42501`（`GRANT SELECT` で直る） |

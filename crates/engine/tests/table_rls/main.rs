@@ -63,6 +63,7 @@ mod rls10_sql_function_paths;
 mod rls10_ts_headline_paths;
 mod rls11_read_your_writes;
 mod rls12_column_privilege_paths;
+mod rls12_matview_refresh_authz;
 mod rls12_privilege_existence_oracle;
 mod rls12_unchecked_parsed_execute;
 mod rls13_matview_refresh_owner_eval;

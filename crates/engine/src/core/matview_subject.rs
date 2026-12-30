@@ -6,6 +6,9 @@
 //! 渡るため。評価の唯一の入口 `matview_exec::eval_matview_body_for` は [`BodySubject`] を必須の引数で受け取り、中身の
 //! ロールは本モジュールでしか作れない。評価の経路を足すときに主体を決め忘れる形は書けない。
 //!
+//! あわせて `REFRESH` の実行者の認可（[`EngineCore::authorize_refresh_in_txn`]）を持つ。結果の [`AuthorizedRefresh`] は
+//! そこでしか作れず、本体（`refresh_materialized_view_body`）が必須の引数で受け取る。
+//!
 //! 不変条件（テナント境界・fail-closed）:
 //! - 所有者は評価する文脈のテナントの所有者行だけから引く。別テナントの所有者ロールを当てると、制限（`RESTRICTIVE`）
 //!   ポリシーが「効かないロール」として外れうるため、他テナントの文脈へ所有者を流用しない。
@@ -16,15 +19,16 @@
 //!   （[`OwnerSelectCheck::SkippedForRestore`]。行ポリシーは省かない）。
 
 use super::{EngineCore, ParsedSql};
-use crate::catalog::materialized::MaterializedViewDef;
+use crate::catalog::materialized::{load_refresh_def_in_txn, MaterializedViewDef};
 use crate::catalog::privilege::owner::owner_of_in_txn;
-use crate::catalog::privilege::PrivilegeObject;
+use crate::catalog::privilege::{relation_grants_in_txn, PrivilegeObject, PRIV_MAINTAIN};
 use crate::catalog::role::bootstrap::bootstrap_privileges_in_txn;
 use crate::catalog::role::roles_exist_by_ids_in_txn;
 use crate::catalog::CatalogError;
 use crate::datetime::SessionTimeZone;
 use crate::policy::PolicyContext;
-use crate::sql::allowlist::{SqlSurfaceError, Statement};
+use crate::sql::allowlist::{SqlSurfaceError, Statement, ValidatedRefreshMaterializedView};
+use crate::sql::ddl::map_refresh_matview_error;
 use crate::sql::mode::SessionState;
 use crate::sql::policy_applicability::{current_row_security, RowSecurityScope};
 use crate::sql::privilege_gate::read::{
@@ -36,6 +40,17 @@ use crate::storage::read_source::ReadSource;
 pub(super) struct BodySubject {
     role: SubjectRole,
     time_zone: SessionTimeZone,
+}
+
+#[cfg(test)]
+impl BodySubject {
+    /// 束縛の後始末のテスト用に、検査なしで所有者の主体を作る。
+    pub(super) fn owner_for_test(owner: u64) -> Self {
+        Self {
+            role: SubjectRole::Owner(owner),
+            time_zone: SessionState::default().time_zone().clone(),
+        }
+    }
 }
 
 enum SubjectRole {
@@ -95,6 +110,18 @@ impl From<CatalogError> for SubjectError {
     }
 }
 
+/// 認可を通った `REFRESH`（対象の定義と、実行者のテナントの所有者）。[`EngineCore::authorize_refresh_in_txn`] だけが作る。
+pub(super) struct AuthorizedRefresh {
+    def: MaterializedViewDef,
+    owner: Option<u64>,
+}
+
+impl AuthorizedRefresh {
+    pub(super) fn into_parts(self) -> (MaterializedViewDef, Option<u64>) {
+        (self.def, self.owner)
+    }
+}
+
 /// `tenant` に記録された matview `name` の所有者ロール ID（記録が無ければ `None`）。
 pub(super) fn matview_owner_in_txn<R: ReadSource>(
     src: &R,
@@ -105,6 +132,75 @@ pub(super) fn matview_owner_in_txn<R: ReadSource>(
 }
 
 impl EngineCore {
+    /// `REFRESH MATERIALIZED VIEW` の対象の定義を読み、実行者を認可する（SQL-40・RLS-12 のポインタ。Issue #4665）。
+    /// autocommit・明示 Tx とも、書く write txn の中で・前提検査（`CONCURRENTLY`）と版の更新より前に呼ぶ。
+    ///
+    /// | 実行者 | 所有者の記録なし（実行者のテナント） | 記録あり |
+    /// | ---- | ---- | ---- |
+    /// | 未束縛・DDL 権限なし | `42501` | `42501` |
+    /// | 未束縛・DDL 権限あり（運用者・復元） | 許可 | 許可 |
+    /// | 束縛済み | DDL 権限 | `MAINTAIN`（所有者・継承するメンバー・PUBLIC への付与を含む）か、初期ロールの全権限 |
+    ///
+    /// - 記録がある matview では、DDL 権限だけの束縛済みロールは許可しない（PostgreSQL 17 と同じ）。
+    /// - DDL 権限の無い主体へは、対象の不在・種別違いも権限の不足と同じ `42501` で返す（存在オラクルにしない）。DDL 権限の
+    ///   ある主体は従来どおり `42P01`・`42809`。
+    /// - `WITH NO DATA` は共有する全テナントの中身を読めなくするため、DDL 権限の無い主体には、対象のすべての文脈を実行者が
+    ///   包含するときだけ許す（PostgreSQL 17 より厳しい差）。`WITH DATA` は実行者の文脈だけを同期で入れ替えるので許す。
+    pub(super) fn authorize_refresh_in_txn(
+        &self,
+        write_txn: &redb::WriteTransaction,
+        refresher: &PolicyContext,
+        session: &SessionState,
+        stmt: &ValidatedRefreshMaterializedView,
+    ) -> Result<AuthorizedRefresh, SqlSurfaceError> {
+        let denied = || Err(SqlSurfaceError::InsufficientPrivilege);
+        let ddl = session.ddl_allowed();
+        let role = session.current_role_id();
+        // PUBLIC の予約 ID は主体になれない。
+        if role == Some(0) || (role.is_none() && !ddl) {
+            return denied();
+        }
+        let def = match load_refresh_def_in_txn(write_txn, stmt.name()) {
+            Ok(def) => def,
+            Err(CatalogError::ViewNotFound(_)) if !ddl => return denied(),
+            Err(CatalogError::ViewNotFound(name)) => {
+                // 表・ビュー・索引と名前空間を共有する。存在すれば種別違い（42809）。
+                return match self.storage.relation_name_exists(&name) {
+                    Ok(true) => Err(SqlSurfaceError::WrongObjectType { name }),
+                    Ok(false) => Err(SqlSurfaceError::UndefinedTable { name }),
+                    Err(e) => Err(map_refresh_matview_error(e)),
+                };
+            }
+            Err(e) => return Err(map_refresh_matview_error(e)),
+        };
+        let tenant = refresher.tenant_id();
+        let owner = matview_owner_in_txn(write_txn, tenant, &def.name)
+            .map_err(map_refresh_matview_error)?;
+        let allowed = match (role, owner) {
+            (None, _) | (_, None) => ddl,
+            (Some(role), Some(_)) => {
+                session.acts_with_all_object_privileges()
+                    || relation_grants_in_txn(
+                        write_txn,
+                        tenant,
+                        std::slice::from_ref(&def.name),
+                        role,
+                    )
+                    .map_err(map_refresh_matview_error)?
+                    .first()
+                    .and_then(Option::as_ref)
+                    .is_some_and(|g| g.table_bits & PRIV_MAINTAIN != 0)
+            }
+        };
+        if !allowed {
+            return denied();
+        }
+        if !stmt.with_data() && !ddl {
+            self.require_matview_targets_covered(refresher, &def.name)?;
+        }
+        Ok(AuthorizedRefresh { def, owner })
+    }
+
     /// 本文 `stmt`（`def` の保存本文から作った評価用の文）の評価の主体を、評価と同じ write txn で決める。
     ///
     /// `tenant` は評価する文脈のテナント、`owner` はそのテナントの所有者行（[`matview_owner_in_txn`]）。`time_zone` は

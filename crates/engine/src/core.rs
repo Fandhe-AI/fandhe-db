@@ -182,6 +182,9 @@ mod matview_job_tests;
 mod matview_resume_tests;
 #[cfg(test)]
 mod matview_startup_sweep_tests;
+// matview の本文を評価する主体（所有者）の欠落と束縛の後始末を検証する（TABLE-42・RLS-13・Issue #4665）。
+#[cfg(test)]
+mod matview_subject_tests;
 // matview の世代・版が他テナントの CREATE で変わらず、利用者へ出ないこと（Issue #3936）。
 #[cfg(test)]
 mod matview_lineage_tests;
@@ -2797,6 +2800,23 @@ fn row_lock_not_supported() -> crate::sql::allowlist::SqlSurfaceError {
 /// 暗黙 Tx を通らない経路（ネストした実行等）の `MERGE` が返す固定文言（SQL-79・Issue #3353。
 /// `UPDATE ... FROM` の `JOINED_DML_UNSUPPORTED_HERE` と同じ扱い）。入力断片・件数を含めない。
 const MERGE_NOT_SUPPORTED_HERE: &str = "MERGE is not supported for this statement";
+
+/// DDL 権限の無い主体の `REFRESH MATERIALIZED VIEW` で、名前解決の失敗（SCHEMA・relation の不在）を権限の拒否と同じ
+/// `42501` に揃える（Issue #4665。対象の有無を権限の無い主体へ示さない。`ALTER ... OWNER TO` の正規化と同じ契約）。
+/// 構文エラーなど状態に依存しない拒否は変えない。簡易クエリ・拡張クエリの Parse と再解決が呼ぶ。
+fn mask_refresh_name_error(
+    session: &crate::sql::mode::SessionState,
+    is_refresh: bool,
+    e: crate::sql::allowlist::SqlSurfaceError,
+) -> crate::sql::allowlist::SqlSurfaceError {
+    if is_refresh
+        && !session.ddl_allowed()
+        && matches!(e.wire_code(), "3F000" | "42P01" | "42704" | "42809")
+    {
+        return crate::sql::allowlist::SqlSurfaceError::InsufficientPrivilege;
+    }
+    e
+}
 
 fn statement_clock_scope(
     parsed: &ParsedSql,
@@ -7954,6 +7974,7 @@ impl EngineCore {
         // 読み取り先頭の文だけトークン列を書き換える（ACL 検査は SCHEMA 側、実行は public 側、という食い違いを
         // 作らない）。読み取り以外の文は書き換えず検出だけ行い、解決される参照があれば解析の後で `0A000`。
         let mut tokens = tokens;
+        let is_refresh = crate::sql::allowlist::is_refresh_materialized_view_statement(&tokens);
         let path_gate =
             self.resolve_search_path_for_statement(&mut tokens, session, tenant, path_src, probe)?;
         let gate_tokens = session.object_privileges_enforced().then(|| tokens.clone());
@@ -7963,6 +7984,7 @@ impl EngineCore {
         let parsed =
             self.parse_tokens_gated_grant_aware(tokens, session, resolver, read_snap, &hits);
         let parsed = path_gate.finish(parsed);
+        let parsed = parsed.map_err(|e| mask_refresh_name_error(session, is_refresh, e));
         let parsed = self.reclassify_dropped_index_in_parse(parsed, probe)?;
         if let Some(t) = gate_tokens {
             crate::sql::privilege_gate::read::require_read_privileges(
@@ -8477,6 +8499,31 @@ impl EngineCore {
     /// 再 Parse の入力（刻印）を持たない文は照合できないため `0A000`（fail-closed）。
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn refresh_prepared_src_view(
+        &self,
+        session: &crate::sql::mode::SessionState,
+        prepared: &PreparedSql,
+        path_src: Option<PathSnap<'_>>,
+        probe: Option<&dyn crate::sql::txn_overlay::NonTableProbe>,
+        current_view: Option<Option<crate::sql::transaction::TxnCatalogView>>,
+        insert_select_writer: Option<&redb::WriteTransaction>,
+        describe_gate: Option<&DescribeGate<'_>>,
+    ) -> Result<Option<PreparedSql>, crate::sql::allowlist::SqlSurfaceError> {
+        let is_refresh = matches!(prepared.dummy_parsed, ParsedSql::RefreshMaterializedView(_));
+        self.refresh_prepared_src_view_unmasked(
+            session,
+            prepared,
+            path_src,
+            probe,
+            current_view,
+            insert_select_writer,
+            describe_gate,
+        )
+        .map_err(|e| mask_refresh_name_error(session, is_refresh, e))
+    }
+
+    /// [`Self::refresh_prepared_src_view`] の本体（`REFRESH` の名前解決の失敗の正規化を持たない）。
+    #[allow(clippy::too_many_arguments)]
+    fn refresh_prepared_src_view_unmasked(
         &self,
         session: &crate::sql::mode::SessionState,
         prepared: &PreparedSql,
@@ -11280,6 +11327,13 @@ impl EngineCore {
         );
         gate_reached.set(gate.reached);
         gate.finish(result)
+            .map_err(|e| {
+                // 字句の先頭だけを見る（失敗した文だけの再字句解析。成功の経路には足さない）。
+                let is_refresh = crate::sql::lexer::tokenize_with_params(sql).is_ok_and(|t| {
+                    crate::sql::allowlist::is_refresh_materialized_view_statement(&t)
+                });
+                mask_refresh_name_error(session, is_refresh, e)
+            })
             .map(|mut prepared| {
                 prepared.resolution_tenant = tenant.map(Into::into);
                 prepared
@@ -13222,8 +13276,10 @@ impl EngineCore {
                 Ok(crate::sql::SqlOutcome::CreateMaterializedView(outcome))
             }
             // TABLE-42・Issue #1665: 権限ゲートを名前解決より先に置く（`CREATE` と同じ）。
+            // 所有者・`MAINTAIN` の保持者は DDL 権限が無くても実行できるので、ここで落とすのは未束縛・DDL 権限なしの主体だけ。
+            // 権威ある判定は write txn の中の `authorize_refresh_in_txn`（Issue #4665）。
             ParsedSql::RefreshMaterializedView(stmt) => {
-                crate::sql::privilege_gate::require_ddl(
+                crate::sql::privilege_gate::require_ddl_or_owner(
                     session,
                     crate::sql::privilege_gate::DdlStatementKind::RefreshMaterializedView,
                 )?;

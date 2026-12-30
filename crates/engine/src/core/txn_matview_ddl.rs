@@ -28,7 +28,7 @@ use super::{EngineCore, ParsedSql};
 use crate::policy::PolicyContext;
 use crate::sql::allowlist::SqlSurfaceError;
 use crate::sql::mode::SessionState;
-use crate::sql::privilege_gate::{require_ddl, DdlStatementKind};
+use crate::sql::privilege_gate::{require_ddl, require_ddl_or_owner, DdlStatementKind};
 use crate::sql::transaction::SessionTransaction;
 use crate::sql::SqlOutcome;
 
@@ -171,9 +171,13 @@ impl EngineCore {
                 Ok(SqlOutcome::CreateMaterializedView(body.outcome))
             }
             ParsedSql::RefreshMaterializedView(stmt) => {
-                require_ddl(session, DdlStatementKind::RefreshMaterializedView)?;
+                // 所有者・`MAINTAIN` の保持者は DDL 権限が無くても実行できる（Issue #4665）。ここでは未束縛・DDL 権限なしの
+                // 主体だけを落とし、権威ある判定は writer の取得後の `authorize_refresh_in_txn` が行う。
+                require_ddl_or_owner(session, DdlStatementKind::RefreshMaterializedView)?;
                 // 未対応の形は writer を取る前・カタログを読む前に `0A000`（本体の束縛・列照合が確定済みカタログを読むため）。
-                if is_schema_key(stmt.name()) {
+                // DDL 権限の無い主体へは、認可の後に返す（SCHEMA 配下の対象の有無を `0A000` と `42501` の差で示さない）。
+                let schema_scoped = is_schema_key(stmt.name());
+                if schema_scoped && session.ddl_allowed() {
                     return Err(schema_scoped_unsupported());
                 }
                 if txn.has_ddl() {
@@ -182,12 +186,21 @@ impl EngineCore {
                 // 包含の認可は writer の取得・名前の存在判定より前（CREATE と同じ。権限の無い主体へ対象の有無を返さない）。
                 let targets = self.authorize_txn_matview_targets(ctx, stmt.name())?;
                 txn.ensure_writer(ctx)?;
+                // 実行者の認可は DDL の印の前（拒否は何も書いていないので `ROLLBACK TO` で戻せる）。
+                let authorized = {
+                    let w = txn.write_txn().ok_or_else(internal)?;
+                    self.authorize_refresh_in_txn(w, ctx, session, stmt)?
+                };
+                if schema_scoped {
+                    return Err(schema_scoped_unsupported());
+                }
                 txn.mark_ddl_started();
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
                 // 他文脈の印を立てたときの `enqueue` は、COMMIT の成功後にだけ積む（ROLLBACK・`ROLLBACK TO`・commit
                 // 失敗では積まれない）。本体が失敗したときは保留せず、Tx の復帰不可・巻き戻しで印も消える。
-                let body =
-                    self.refresh_materialized_view_body(write_txn, ctx, session, stmt, targets)?;
+                let body = self.refresh_materialized_view_body(
+                    write_txn, ctx, session, stmt, targets, authorized,
+                )?;
                 if let Some(lineage) = body.enqueue {
                     txn.defer_matview_enqueue(self, stmt.name(), lineage);
                 }

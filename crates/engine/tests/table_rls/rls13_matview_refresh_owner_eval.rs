@@ -396,3 +396,58 @@ fn only_the_restore_entry_skips_the_owner_select_check() {
         assert_eq!(e.wire_code(), "42601", "{sql}");
     }
 }
+
+/// 実体化を待っている文脈を残して DB を開き直しても、再開したジョブはその文脈のテナントの所有者で評価する。
+#[test]
+fn resumed_jobs_evaluate_as_the_owner_after_a_restart() {
+    let path = unique_db_path("rls13-refresh-owner-resume");
+    let _g = CleanupGuard(path.clone());
+    let injected = ["t1", "t2"];
+    {
+        let core = open_core(&path, &injected);
+        ok(&core, "t1", &mut operator("t1"), "CREATE ROLE r1");
+        for r in ["a2", "b2"] {
+            ok(
+                &core,
+                "t2",
+                &mut operator("t2"),
+                &format!("CREATE ROLE {r}"),
+            );
+        }
+        let mut r1 = bound("t1", 1, true);
+        ok(
+            &core,
+            "t1",
+            &mut r1,
+            "CREATE TABLE docs (id BIGINT PRIMARY KEY)",
+        );
+        let mut a2 = bound("t2", 2, true);
+        for sql in [
+            "INSERT INTO docs (id) VALUES (1), (2), (3)",
+            "GRANT SELECT ON docs TO PUBLIC",
+            "CREATE POLICY p1 ON docs TO a2 USING (id = 1)",
+            "CREATE POLICY p2 ON docs TO b2 USING (id = 2)",
+            "ALTER TABLE docs ENABLE ROW LEVEL SECURITY",
+        ] {
+            ok(&core, "t2", &mut a2, sql);
+        }
+        ok(
+            &core,
+            "t1",
+            &mut r1,
+            "CREATE MATERIALIZED VIEW m AS SELECT id FROM docs",
+        );
+        ok(
+            &core,
+            "t2",
+            &mut a2,
+            "ALTER MATERIALIZED VIEW m OWNER TO b2",
+        );
+        assert_eq!(content(&core, "t2", "m"), "55000");
+    }
+    let core = open_core(&path, &injected);
+    assert_eq!(content(&core, "t2", "m"), "55000");
+    core.request_materialization_resume();
+    drain_materialization_jobs(&core);
+    assert_eq!(content(&core, "t2", "m"), "2");
+}
