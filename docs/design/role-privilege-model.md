@@ -449,7 +449,7 @@ Issue #2232 は SQL-39 (7) のうち、メンバーシップの付与・取り�
 | 名前解決 | 自テナントのカタログだけを引く。不在も他テナントにだけ在る場合も同じ `42704` |
 | 認可 | `session_role_id` を起点に、`SET` 真のメンバーシップの辺だけを辿って対象に到達できれば可。自分自身は常に可。到達不能は固定文言の `42501` |
 | 探索の上限 | 訪問済み集合で循環を除き、ロール数と辺の走査数に上限を置く。超過は拒否側（fail-closed） |
-| 影響範囲 | `SET ROLE` が変えるのは `current_role_id` だけ。`PolicyContext`・`session_role_id`・`ddl_allowed` は変えない（テナント境界・DDL 権限ゲートは広がらない） |
+| 影響範囲 | `SET ROLE` が変えるのは `current_role_id` だけ。`PolicyContext`・`session_role_id` は変えない（テナント境界は広がらない）。運用者権限と初期ロールの全権限は、別のロールへ切り替えている間は外れる（Issue #4676。「`SET ROLE` の間の運用者権限」節） |
 | 明示 Tx | `SET ROLE` は READ ONLY を含む明示 Tx 内でも実行でき、ROLLBACK で戻る。`ALTER ROLE` は DDL 権限ゲートの後に `0A000` |
 | `ALTER ROLE` の拒否 | DDL 権限ゲートが最初（`42501`）。`SUPERUSER`／`BYPASSRLS`／`REPLICATION` は `42501`。`VALID UNTIL`・`CONNECTION LIMIT`・ロール単位の `SET`・`ALL`・`IN DATABASE` は `0A000` |
 | `RENAME TO` | ロール表のキーだけを移し、ID・ACL・メンバーシップは保つ。セッション／現在のロール自身の改名は `0A000` |
@@ -471,7 +471,7 @@ SQL-40 ポインタ。判定点を `sql/privilege_gate.rs` の `check`（主体�
 
 ### 判断の記録
 
-- **DDL は `ddl_allowed` のビットだけで判定する**: 認証層の紐付け（#1971）が未実装で全セッションが未束縛のため、ロール・ACL を混ぜると全 DDL が拒否される。ロールの束縛は DDL 権限を広げない（回帰テストあり）。
+- **DDL は運用者権限のビットだけで判定する**（Issue #4676 で、`SET ROLE` の間は外れるようにした）: 認証層の紐付け（#1971）が未実装で全セッションが未束縛のため、ロール・ACL を混ぜると全 DDL が拒否される。ロールの束縛は DDL 権限を広げない（回帰テストあり）。
 - **ファサードを残す**: 並行する PR が `require_ddl_permission` を呼ぶため、名前とシグネチャを維持した。
 - **`Some(0)` の扱い**: `search_path` の GRANT 分岐を `bound_principal` に揃え、PUBLIC の予約 ID `0` は未束縛と同じく拒否側に統一した。
 - **`DropFunction` の判定位置の非対称は残す**: 判定順序を変えないため（自動コミットは実行本体側、Tx 内は腕側）。
@@ -501,7 +501,7 @@ SQL-40 (1)(2)(3)(6)・RLS-12 ポインタ。読み取り系の文が参照する
 - **未束縛のセッションは素通し**: #1971 が未実装で本番のセッションはすべて現在ロールが未束縛のため、ACL を判定すると
   すべての SELECT が拒否される。`None` は明示の腕で素通しにし、トークンの複製・走査もしない（挙動・コストとも従来と同一）。
   #1971 で束縛されたときに自動で有効になる。`Some(0)`（PUBLIC の予約 ID）は拒否。
-- **運用者権限は所有者相当**: `ddl_allowed` のセッションは全権限を持つ（所有者 #2236 まで。GRANT 側の `is_owner_equivalent` と同じ）。
+- **運用者権限は所有者相当**: 運用者権限が効いているセッション（`SET ROLE` の間を除く。Issue #4676）は全権限を持つ（所有者 #2236 まで。GRANT 側の `is_owner_equivalent` と同じ）。
 - **実効権限は INHERIT 閉包への付与と PUBLIC の和**: 同じスナップショットで `catalog::role::graph::effective_roles_in_txn`
   （INHERIT の辺だけ）の閉包を求め、到達するロールへの付与と所有者の暗黙権限を合算する（`catalog/privilege.rs` の
   `relation_grant_bits_in_txn`。#2860）。INHERIT 偽の辺と他テナントには波及しない。列単位の付与は、文が名指しする列に限って SELECT を満たす（Issue #2083 で暫定規則を置き換えた。§21）。
@@ -652,7 +652,7 @@ DROP・ALTER・GRANT を実装した。
 
 | # | 判断 | 理由 |
 | - | ---- | ---- |
-| O1 | 所有者の権限は加算のみ。`ddl_allowed` による所有者相当は全経路で維持する | J4・K1、および読み取り・書き込み・COPY のゲートの前提を壊さない |
+| O1 | 所有者の権限は加算のみ。運用者権限による所有者相当は全経路で維持する（`SET ROLE` の間を除く。Issue #4676） | J4・K1、および読み取り・書き込み・COPY のゲートの前提を壊さない |
 | O2 | 共有カタログの relation（表・ビュー・matview）は、所有者が行えるのを ACL 管理（GRANT／REVOKE）と `OWNER TO` に限る。構造を変える DROP・ALTER は `ServerDdl` のまま | D6。共有定義の変更は他テナントへ波及する |
 | O3 | テナント別定義（SCHEMA・関数）の DROP・ALTER は「運用者権限または所有者」 | D6 |
 | O4 | 判定順序: 運用者権限ならカタログ照会なしで許可。未束縛で運用者権限も無ければ照会より前に `42501`。束縛ロールは自テナントで解決し（不在・他テナントは従来どおり `3F000`／`42883`）、その後に所有者を検査 | D10。検査と書き込みを同じ txn にして TOCTOU を防ぐ |
@@ -923,8 +923,8 @@ D11 の「マーカー導入前の DB でロール 0 件のテナントは投入
 
 - `ALL_OBJECT_PRIVILEGES`（投入されたロール全員）: SQL-39 (5) の「テナントのオブジェクトへの全権限」。`SessionState` のフラグ
   （認証層が 1 回だけ立てる）として写し、オブジェクト権限の判定では所有者相当として ACL を飛ばす。**現在ロール＝セッションの
-  ロールのときだけ**効き、`SET ROLE` で別ロールへ切り替えると外れる。DDL・テナント境界・RLS には作用しない。ALTER OWNER の
-  運用者判定とロール形 `GRANT` の ADMIN 判定は `ddl_allowed` のまま（初期ロールは所有権やメンバーシップの root にならない）。
+  ロールのときだけ**効き、`SET ROLE` で別ロールへ切り替えると外れる（運用者権限も同じ。Issue #4676）。DDL・テナント境界・
+  RLS には作用しない。ALTER OWNER の運用者判定とロール形 `GRANT` の ADMIN 判定は運用者権限だけで決まる（初期ロールは所有権やメンバーシップの root にならない）。
 - `DDL`: 投入または採用されたロールのうち `--ddl-allowed-users` に列挙された行にだけ付く。実行時の DDL は
   「users ファイル経路の束縛セッション ∧ `--ddl-allowed-users` に列挙 ∧ 永続の DDL フラグ」の積。CLI へ後から足しても
   広がらず、外せば狭まる。マーカーなしのテナントは従来どおり。ログイン識別子経由の主体に DDL を付けない #1971 の判断は維持する。
@@ -971,7 +971,7 @@ SQL-39・RLS-12 のポインタ。親 #3534。
 
 ### 判定順と実装
 
-1. DDL 権限ゲート（`42501`）。
+1. DDL 権限ゲート（`42501`）。`SET ROLE` で別のロールへ切り替えている間は運用者権限が外れるので、必ずここで決まる（Issue #4676）。
 2. `Storage::drop_roles_in` が削除の前に全名を書いた順に調べる。不在は `42704`（`IF EXISTS` は skip）、次に現在ロール、セッションロールの順で `55006`。
 3. 全名を通過した後に、1 件ずつ依存検査（`2BP01`）と削除を行う。
 
@@ -1013,7 +1013,7 @@ GRANT a, dep TO op WITH ADMIN TRUE; GRANT cr2, plain TO op WITH SET TRUE;
 
 | 形 | PG17 | 本実装 |
 | -- | ---- | ------ |
-| `CREATEROLE` のないロールへ `SET ROLE` した後の `DROP ROLE` | `42501` | 権限ゲートはセッションの DDL 権限で判定するため、使用中のロールは `55006`、他は削除できる |
+| `CREATEROLE` を持つロール・スーパーユーザーへ `SET ROLE` した後の `DROP ROLE` | 権限に従って削除、使用中なら `55006` | 切り替えている間は運用者権限が外れるため `42501`（Issue #4676。権限の無いロールへ切り替えた後の `42501` は PG17 と一致） |
 | 対象ごとの ADMIN 検査（`notmine, op`） | `42501` | 検査を持たない |
 | `DROP ROLE a, a` | 成功 | `42704`（`IF EXISTS` なら成功） |
 | `DROP ROLE CURRENT_USER`／`SESSION_USER` | `22023` | `42601` |
@@ -1021,7 +1021,7 @@ GRANT a, dep TO op WITH ADMIN TRUE; GRANT cr2, plain TO op WITH SET TRUE;
 
 - `DROP ROLE a, a` の `42704` を残す理由: 1 件ずつ削除して 2 回目が不在になる従来の挙動で、本件の範囲（使用中ロールの保護）の外のため変えない。
 - 削除で消えるのは永続行だけで、認証時にセッションへ立てた権限は残る。該当する相手は、ロールの削除後もそのセッションが有効な間は次を保つ（本件より前からの挙動で、本件では変えない）。
-  - DDL 権限を持つセッション: DDL 権限と、オブジェクト権限（ACL）の検査の省略。
+  - DDL 権限を持ち、現在ロールがセッションロール本人のセッション: DDL 権限と、オブジェクト権限（ACL）の検査の省略。
   - 初期ロールの全権限を持ち、現在ロールがセッションロール本人のセッション: ACL の検査の省略。
 - 現在ロールが実在しない ID を指す場合を権限なしにする扱いは、#4354 の受入基準に含まれる。
 
@@ -1157,3 +1157,56 @@ write txn の中で行う。結果の型（`AuthorizedRefresh`）はそこでし
 | 共有する matview の `WITH NO DATA`（DDL 権限の無い所有者） | 該当する構成が無い | `42501`（文脈を注入しない埋め込み利用では、共有していなくても `42501`） |
 | 共有する matview の明示 Tx 内の REFRESH | 該当する構成が無い | `42501`（従来の包含の認可） |
 | 所有者の `SELECT` の根拠が運用者権限だけの matview を、ほかのロールが REFRESH | 該当する権限が無い | `42501`（`GRANT SELECT` で直る） |
+
+## Issue #4676 実装記録（`SET ROLE` の間の運用者権限）
+
+`--ddl-allowed-users` のユーザーが `SET ROLE` で別のロールへ切り替えている間は、運用者権限を外し、切り替え先のロールで判定する
+（SQL-39・SQL-40・SQL-23 のポインタ）。初期ロールの全権限（§20）と同じ規則にそろえた。
+
+### 判定の場所
+
+- 運用者権限が効いているかは `SessionState::operator_privilege_active` だけが返す。「認証時に付与された」かつ「現在のロールが
+  セッションのロール本人」のとき真で、状態を足さずに毎回導く。`RESET ROLE`・`ROLLBACK`・`ROLLBACK TO`・`DISCARD ALL` は現在の
+  ロールを戻すので、追加の処理なしで権限も戻る。
+- 付与の記録（非公開のフィールド）を読めるのは `sql/mode.rs` だけで、公開の読み取りは無い。読む行が増えると
+  `operator_grant_is_read_only_by_the_effective_check` が落ちる。
+- ロールに束縛されていない運用者（ロールの無いテナント）は `SET ROLE` を実行できず、変わらない。
+- どのロールへ切り替えられるかの判定は、従来どおりセッションのロールで行う（PostgreSQL 17 と同じ）。
+
+### 読む場所と、切り替えている間の動作
+
+「PG17」は、`postgres:17.11` でスーパーユーザーが権限の無いロールへ `SET ROLE` した後の実測。
+
+| 読む場所 | 決めていること | PG17 | 切り替えている間 |
+| ---- | ---- | ---- | ---- |
+| `privilege_gate.rs` の `Principal::from_session` | 全種類の DDL、表・列・ビュー・matview・シーケンスの読み書き、`TRUNCATE`、`COPY`、関数の実行、カーソルの再検査、明示 Tx の DDL の後の主体の分類 | `42501` | 切り替え先の ACL・所有で判定（DDL は `42501`） |
+| `schema_privilege.rs` | SCHEMA の USAGE・CREATE | `42501` | ACL・所有で判定 |
+| `grant_ddl.rs`（表・SCHEMA など） | 付与者を所有者相当とみなすか | `42501` | 付与の権利か所有が要る |
+| `grant_ddl.rs`・`role_ddl.rs`（ロール） | `ADMIN OPTION` の免除 | `42501` | 免除しない |
+| `default_privileges_ddl.rs` | `FOR ROLE` の切り替え可否の検査の免除 | `42501` | 免除しない |
+| `owner_ddl.rs` | `OWNER TO` を所有者でなくても実行できるか | `42501` | 所有者だけ（新しい所有者へ切り替えられることも要る） |
+| `matview_subject.rs` | 所有者の記録が無い matview の REFRESH、所有者の `SELECT` の検査の免除 | `42501` | 免除しない |
+| `txn_matview_ddl.rs`・`core.rs` の `mask_refresh_name_error` | REFRESH の対象の有無を応答に出すか | 対象による | 出さない（`42501`） |
+
+- 関数・`DO`・トリガの本体は、呼び出したときの主体の写しで判定するので、切り替え先に従う。`SECURITY DEFINER` は未対応の `0A000`。
+- 準備済み文は、実行のたびに今のロールで判定し直す。開いている通常のカーソルの `FETCH` は続き（PG17 と同じ）、Tx を越えて残る
+  カーソルは切り替えると見えない（`34000`。`sql-cursor-with-hold.md` D4）。
+- HTTP は要求ごとに認証時のロールでセッションを作り、`SET ROLE` を送る入口も無い。論理ダンプの復元は `SET ROLE` を使わない。
+
+### PostgreSQL 17 との差
+
+| 形 | PG17 | 本実装 |
+| ---- | ---- | ---- |
+| 切り替え先が、対象の所有者か `CREATE` 権限の保持者のときの、表・ビュー・索引などの DDL | 成功 | `42501`。そのロールで直接ログインしても同じ（共有カタログの DDL は運用者権限に限る。§14 の O2） |
+| 切り替え先が別の運用者（PG17 では別のスーパーユーザー） | スーパーユーザーとして動く | 外れる。運用者かどうかは接続の認証で決まり、ロールの属性ではないため、狭い側に倒す |
+| DDL を積んだ明示 Tx の中の `SET ROLE`・`RESET ROLE` | 成功 | 固定文言の `0A000`（#4354 で受理する予定） |
+
+ロールに作らせる形（`SET ROLE app; CREATE TABLE t ...`）は、`CREATE TABLE t ...; ALTER TABLE t OWNER TO app` か
+`CREATE SCHEMA s AUTHORIZATION app` に置き換える。
+
+### 検証
+
+- `table_rls/sql4676_set_role_operator_privilege.rs`: 55 種の文 × 簡易（autocommit・明示 Tx・暗黙 Tx）・拡張（autocommit・明示 Tx）の
+  応答が、切り替え先のロールに直接束縛したセッションと文言まで一致する。
+- `wire_proto/sql4676_set_role_operator_privilege.rs`: 実接続の `COPY`・複数文・準備済み文・`DISCARD ALL`。
+- `scripts/pg17_compare/set_role_operator/`: 同じ文の一覧と戻り方を PG17.11 と照合する。

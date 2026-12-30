@@ -2820,7 +2820,7 @@ fn mask_refresh_name_error(
     e: crate::sql::allowlist::SqlSurfaceError,
 ) -> crate::sql::allowlist::SqlSurfaceError {
     if is_refresh
-        && !session.ddl_allowed()
+        && !session.operator_privilege_active()
         && matches!(e.wire_code(), "3F000" | "42P01" | "42704" | "42809")
     {
         return crate::sql::allowlist::SqlSurfaceError::InsufficientPrivilege;

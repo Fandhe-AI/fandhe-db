@@ -9,6 +9,11 @@
 
 ### Changed
 
+- `--ddl-allowed-users` のユーザーが `SET ROLE` で別のロールに切り替えている間は、元の権限ではなく切り替え先のロールの権限で判定する（Issue #4676・SQL-39・SQL-40・SQL-23・RLS-12 ポインタ。[role-privilege-model.md](docs/design/role-privilege-model.md)「Issue #4676 実装記録」）。PostgreSQL 17 と同じ動作。`SET ROLE` を使わない接続と、ロールの無いテナントの動作は変わらない。
+  BREAKING CHANGE: 切り替えている間の DDL・`GRANT`・`REVOKE`・ロールとポリシーの操作・`REFRESH` と、切り替え先に権限の無い表などの読み書きは `42501` になる。`RESET ROLE` で元の権限に戻る。続け方は次のとおり。
+  DDL は `RESET ROLE` してから実行する（例: `RESET ROLE; ALTER TABLE docs ADD COLUMN note TEXT;`）。切り替え先のロールで読み書きするなら、先に `GRANT SELECT, INSERT ON docs TO app` のように必要な権限を付ける。別のロールの所有物として作るために `SET ROLE app; CREATE TABLE docs (...)` としていた場合は、`CREATE TABLE docs (...); ALTER TABLE docs OWNER TO app;` に置き換える（スキーマは `CREATE SCHEMA s AUTHORIZATION app`）。
+  BREAKING CHANGE: 切り替え先が別の `--ddl-allowed-users` のユーザーでも、DDL の権限は引き継がない。
+  BREAKING CHANGE: engine の公開メソッド `SessionState::ddl_allowed` を無くし、`operator_privilege_active` に置き換えた。`SET ROLE` で切り替えている間は `false` を返す。
 - 引用付きの `"user"`・`"current_user"`・`"session_user"`・`"current_role"`・`"current_catalog"` を列名や別名に使い、条件に裸の `true`・`false` を書いたマテリアライズドビューがあると、テナントの論理ダンプ全体が `stored body cannot be restored with the same meaning` で失敗する誤りを直した（Issue #4620・RECOVER-16 ポインタ。[logical-dump.md](docs/design/logical-dump.md) §15.8）。ダンプの形式と公開 API は変えていない。
 - 論理ダンプの形式を `v3` にし、`CHECK`・式索引・部分索引・行ポリシーの計算の仕方（計算の版）をダンプと復元で保つようにした（Issue #4647・RECOVER-16 ポインタ。[logical-dump.md](docs/design/logical-dump.md) §16）。`v2` のダンプはこれまでどおり復元でき、定義はすべてこれまでと同じ倍精度で計算する。
   BREAKING CHANGE: `dump` が書くファイルの見出しは `v3` になる。以前の版の `dump-restore` は `v3` を終了コード 4 で拒否し、何も公開しない。以前の版で復元する予定のダンプは、以前の版で取る。

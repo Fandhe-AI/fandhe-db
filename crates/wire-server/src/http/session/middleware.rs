@@ -342,9 +342,36 @@ mod tests {
             let headers = headers_from(raw.as_bytes());
             let principal = authenticate(&sessions, &headers, move || now).expect("authenticate");
             let state = principal.session_state();
-            assert_eq!(state.ddl_allowed(), ddl);
+            assert_eq!(state.operator_privilege_active(), ddl);
             assert_eq!(state.current_role_id(), None);
             assert!(!state.object_privileges_enforced());
+        }
+    }
+
+    /// ロールに束縛された HTTP のセッションは、要求ごとに認証時のロールで作り直す（現在のロール＝セッションのロール）。
+    /// HTTP には `SET ROLE` を送る入口が無く、切り替えが次の要求へ残ることも無い（Issue #4676）。
+    #[test]
+    fn session_state_starts_every_request_from_the_authenticated_role() {
+        let sessions = SessionStore::new();
+        let now = Instant::now();
+        for ddl in [false, true] {
+            let role = super::super::store::SessionRole {
+                role_id: 7,
+                role_name: "alice".to_string(),
+                all_object_privileges: false,
+            };
+            let token = sessions
+                .issue_with_grant(ctx("tenant-a"), ddl, Some(role), now)
+                .expect("issue_with_grant");
+            let raw = format!("Authorization: Bearer {}\r\n", token.encoded());
+            let headers = headers_from(raw.as_bytes());
+            let principal = authenticate(&sessions, &headers, move || now).expect("authenticate");
+            for _ in 0..2 {
+                let state = principal.session_state();
+                assert_eq!(state.current_role_id(), Some(7));
+                assert_eq!(state.session_role_id(), Some(7));
+                assert_eq!(state.operator_privilege_active(), ddl);
+            }
         }
     }
 

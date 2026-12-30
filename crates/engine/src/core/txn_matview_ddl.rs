@@ -178,7 +178,7 @@ impl EngineCore {
                 // 未対応の形は writer を取る前・カタログを読む前に `0A000`（本体の束縛・列照合が確定済みカタログを読むため）。
                 // DDL 権限の無い主体へは、認可の後に返す（SCHEMA 配下の対象の有無を `0A000` と `42501` の差で示さない）。
                 let schema_scoped = is_schema_key(stmt.name());
-                if schema_scoped && session.ddl_allowed() {
+                if schema_scoped && session.operator_privilege_active() {
                     return Err(schema_scoped_unsupported());
                 }
                 if txn.has_ddl() {

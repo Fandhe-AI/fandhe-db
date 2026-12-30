@@ -5053,3 +5053,12 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 残り（表の改名・一意キーの追加と削除・型の変更・復元の後などの作り直し）は #4661 で扱う。
 - 記録先: `alter-table-rename-column.md`「Issue #4661 追記」。
 - 依存・`unsafe`・公開 API・保存形式・CI の変更なし。
+
+## Issue #4676: `SET ROLE` の間は運用者権限を外す（SQL-39・SQL-40・SQL-23・RLS-12 ポインタ）
+
+- `--ddl-allowed-users` のユーザーが別のロールへ切り替えている間は、DDL・読み書き・`GRANT`・`REFRESH` などを切り替え先のロールで
+  判定する。`RESET ROLE` などで現在のロールが戻れば、追加の処理なしで元の権限に戻る。
+- 判定は `SessionState::operator_privilege_active` の 1 か所に集め、付与だけを見る公開の `ddl_allowed()` を無くした。
+- ロールに束縛されていない運用者・テナント境界・切り替えられるロールの判定・行ポリシーは変えていない。
+- 記録先: [role-privilege-model.md](role-privilege-model.md)「Issue #4676 実装記録（`SET ROLE` の間の運用者権限）」。
+- 依存・`unsafe`・CI・保存形式の変更なし。
