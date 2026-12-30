@@ -602,14 +602,19 @@ pub(super) fn render_create_materialized_view<E>(
     key: &str,
     def: &MaterializedViewDef,
 ) -> Result<String, SchemaDdlError<E>> {
-    // 復元はコメントを含む文を拒否するので、保存本文の内部の印は書かない。
-    let body = crate::sql::lexer::unmarked_matview_body(&def.body_sql).ok_or_else(|| {
-        unsupported(
-            "materialized view",
-            "stored body cannot be restored with the same meaning",
-        )
-    })?;
-    let body = ctx.namer.externalize::<E>("materialized view", body)?;
+    // 復元はコメントを含む文を拒否するので、保存本文の内部の印は書かない。印を外しても同じ意味かは、
+    // 実際に書く文面（語へ引用を付けた後）で確かめる。日時の語は、裸のままで同じ意味なら裸で書く。
+    let quotes: [fn(&str) -> String; 2] = [quote_session_names, quote_check_names];
+    let body = quotes
+        .into_iter()
+        .find_map(|quote| crate::sql::lexer::unmarked_matview_body(&def.body_sql, quote))
+        .ok_or_else(|| {
+            unsupported(
+                "materialized view",
+                "stored body cannot be restored with the same meaning",
+            )
+        })?;
+    let body = ctx.namer.externalize::<E>("materialized view", &body)?;
     let body = view_body_for_restore(body);
     let mut s = String::from("CREATE MATERIALIZED VIEW ");
     s.push_str(&ctx.namer.qualified_required::<E>(key)?);

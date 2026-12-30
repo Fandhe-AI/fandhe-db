@@ -420,6 +420,13 @@ COPY <表> (<列>, ...) FROM STDIN;
 - マテリアライズド VIEW を読む VIEW は作れない（`CREATE VIEW` が `42P01`。[create-view.md](create-view.md)「Issue #1668 追記」の対象外）ため、往復の対象にならない。マテリアライズド VIEW を読むマテリアライズド VIEW と、VIEW を読むマテリアライズド VIEW は往復する
 - 試験: `dump_users_cli.rs` の `matviews_created_by_bound_roles_round_trip_with_owners_and_privileges`、`logical_dump_schema.rs` の `restore_directives_accept_matviews_but_not_columns_or_foreign_names`
 
+### 15.7 本文の印と引用（Issue #4620）
+
+- 保存した本文の先頭には、真偽の定数を列と区別する内部の印（コメント）が付くことがある。復元側はコメントを含む文を拒否するので、マテリアライズド VIEW のダンプには印を書かない。印を外した文を作り直しても同じ意味になると確かめられなければ、ダンプ全体を `Unsupported` で失敗させる
+- この確認は、実際に書く文面で行う。保存した本文では列名の `user`・`current_user`・`session_user`・`current_role`・`current_catalog` に引用が付いておらず、そのまま `CREATE` すると列ではなくセッションの値になる。ダンプは語へ引用を付けて書くので、確認も引用を付けた後の文面で行う
+- 日時の語（`current_date` など）の列は、裸のままで同じ意味になる位置なら裸で書き、ならなければ引用して書く
+- 試験: `dump_cli.rs` の `dump_round_trip_restores_matviews_with_boolean_literals`・`dump_round_trip_restores_matviews_with_session_value_names`
+
 ## 16. 式を持つ定義の計算の版（Issue #4647）
 
 - 対応: Issue #4647。計算の版そのものは [stored-definition-arithmetic.md](stored-definition-arithmetic.md)。ポインタ: RECOVER-16・TABLE-16・INDEX-10・INDEX-11・RLS-13
