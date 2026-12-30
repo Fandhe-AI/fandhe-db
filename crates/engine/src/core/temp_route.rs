@@ -990,7 +990,6 @@ impl EngineCore {
             path_src,
             overlay_probe,
             &gate_reached,
-            acl_src,
         );
         // Issue #3197: 未修飾名の `search_path` 解決と、TABLE-27・Issue #1715 の参照ゲート（`public` が見えない
         // path の `42P01`）は、通常の経路では Parse の中で解決済みのトークンに対して行う。ここで元の SQL を
@@ -1024,47 +1023,7 @@ impl EngineCore {
     ///
     /// 通常の経路は [`Self::parse_sql_prepared_for_tenant_in_session`] へ渡し、`search_path` の解決（Issue #3197）を
     /// 通す。`read_snap` は明示 Tx の `BEGIN` 時点のスナップショット（再 Parse 時。Parse の入口は `None`）。
-    ///
-    /// 型推論はカタログの列型で固定の誤り（`42601`・`42883`・`42804` 等）を返すため、そのまま返すと
-    /// 権限の無い主体が列の型と有無を区別できる（SQL-40）。権限を判定するセッションで失敗した場合は、
-    /// 列型を引かずに Parse し直して権限を判定し、権限が無ければ `42501` を返す。権限があれば元の誤りを
-    /// そのまま返す。Parse し直し自体の誤りは列型に依らないため、それを返す（fail-closed）。`acl_src` は
-    /// 成功時の権限判定と同じ読み取り元を渡す。
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn parse_sql_prepared_in_session_inner(
-        &self,
-        session: &SessionState,
-        sql: &str,
-        declared: &[Option<crate::sql::params::DeclaredParamType>],
-        read_snap: Option<super::PathSnap<'_>>,
-        overlay_probe: Option<&dyn crate::sql::txn_overlay::NonTableProbe>,
-        gate_reached: &std::cell::Cell<bool>,
-        acl_src: crate::sql::privilege_gate::read::AclSource<'_>,
-    ) -> Result<super::PreparedSql, SqlSurfaceError> {
-        let parse = || {
-            self.parse_sql_prepared_in_session_typed(
-                session,
-                sql,
-                declared,
-                read_snap,
-                overlay_probe,
-                gate_reached,
-            )
-        };
-        let error = match parse() {
-            Err(error) if session.object_privileges_enforced() => error,
-            result => return result,
-        };
-        let blind = {
-            let _blind = super::CatalogBlindInference::enter();
-            parse()?
-        };
-        self.require_prepared_read_privileges_src(session, &blind, &blind.dummy_parsed, acl_src)?;
-        Err(error)
-    }
-
-    /// [`Self::parse_sql_prepared_in_session_inner`] の 1 回分の Parse。
-    fn parse_sql_prepared_in_session_typed(
         &self,
         session: &SessionState,
         sql: &str,

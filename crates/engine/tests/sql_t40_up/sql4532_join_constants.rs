@@ -1,4 +1,4 @@
-//! JOIN を含む `SELECT` の `WHERE` の定数の項（`true`・`<列> = NULL`）と、派生表の本文の `LIKE $n`
+//! JOIN を含む `SELECT` の `WHERE` の定数の項（`true`・`<列> = NULL`）
 //! （SQL-67・WIRE-12 のポインタ。親 #3562）。
 //!
 //! 検証する契約: `true` は条件を書かない文と同じ結果／`<列> = NULL` はどの結合でも 0 行／引用付きの
@@ -147,8 +147,7 @@ fn constant_conjuncts_in_enclosing_statements() {
     );
 }
 
-/// 引用付きの語はつねに列参照。裸の `true`・`false` は同名の列があっても定数の語、`= null` は
-/// `null` という列が無いときだけ定数。
+/// 引用付きの語はつねに列参照。裸の `true`・`false`・`<列> = null` は同名の列があっても定数の語。
 // tracked: #4532
 #[test]
 fn quoted_words_are_columns_and_bare_truth_words_are_constants() {
@@ -174,9 +173,157 @@ fn quoted_words_are_columns_and_bare_truth_words_are_constants() {
         let out = run(&core, &sql(&format!("false{tail}")));
         assert!(out.starts_with("42703|"), "{tail}: {out}");
     }
-    for word in ["\"null\"", "null"] {
-        let w = format!("q.s = {word} ORDER BY q.id");
-        assert_eq!(run(&core, &sql(&w)), both, "{w}");
+    let w = "q.s = \"null\" ORDER BY q.id";
+    assert_eq!(run(&core, &sql(w)), both, "{w}");
+    for w in [
+        "q.s = null",
+        "q.s = NULL ORDER BY q.id",
+        "true AND q.s = null",
+    ] {
+        assert_eq!(run(&core, &sql(w)), "rows []", "{w}");
+    }
+}
+
+/// 列 `"null"`・`"true"`・`"false"` がある表で、定数を含む条件はどの位置でも PostgreSQL と同じ行か、拒否になる。
+/// 書き込みの文（`MERGE`・`INSERT ... SELECT`・`UPDATE ... FROM`）も同じで、拒否した文は何も変えない。
+// tracked: #4532
+#[test]
+fn words_that_name_columns_never_read_differently_from_constants() {
+    let (core, _g) = world("sql4532-const-matrix");
+    for q in [
+        "CREATE TABLE ga (id BIGINT PRIMARY KEY, s TEXT, \"null\" TEXT, \"true\" BOOLEAN, \"false\" BOOLEAN)",
+        "CREATE TABLE gb (id BIGINT PRIMARY KEY)",
+        "INSERT INTO ga (id, s, \"null\", \"true\", \"false\") \
+         VALUES (1, 'x', 'x', false, true), (2, 'y', 'q', true, false)",
+        "INSERT INTO gb (id) VALUES (1), (2)",
+    ] {
+        auto(&core, "alice", q);
+    }
+    let all: &[i64] = &[1, 2];
+    let y: &[i64] = &[2];
+    let none: &[i64] = &[];
+    // （ON へ足す条件, WHERE, PostgreSQL の行）。
+    let mut cases: Vec<(String, String, &[i64])> = Vec::new();
+    let mut add = |on: &str, w: &str, rows| cases.push((on.to_string(), w.to_string(), rows));
+    for (w, rows) in [
+        ("true", all),
+        ("false", none),
+        ("a.s = null", none),
+        ("true AND null", none),
+        ("true AND false", none),
+        ("true AND true", all),
+        ("true AND a.s = null", none),
+        ("true AND null = a.s", none),
+        ("true AND a.s >= null", none),
+        ("true AND a.s < null", none),
+        ("true AND null < a.s", none),
+        ("true AND null = null", none),
+        ("true AND (a.s = 'y' OR a.s = null)", y),
+        ("true AND (a.s = 'y' OR null = a.s)", y),
+        ("true AND (a.s = 'y' OR null)", y),
+        ("true AND (a.s = 'y' OR true)", all),
+        ("true AND (a.s = 'y' OR false)", y),
+        ("true AND (a.s = 'y' OR NULL)", y),
+        ("TRUE AND (a.s = 'y' OR TRUE)", all),
+        ("true AND NOT null", none),
+        ("true AND NOT false", all),
+        ("a.s = null OR a.s = 'y'", y),
+        ("a.s = 'x' AND a.s = null", none),
+    ] {
+        add("", w, rows);
+    }
+    for (on, rows) in [
+        (" AND true", all),
+        (" AND null", none),
+        (" AND false", none),
+        (" AND a.s = null", none),
+        (" AND (a.s = 'y' OR true)", all),
+    ] {
+        add(on, "true", rows);
+        add(on, "a.s = null", none);
+    }
+    let join =
+        |on: &str, w: &str| format!("FROM ga AS a JOIN gb AS b ON a.id = b.id{on} WHERE {w}");
+    let ids = |rows: &[i64]| {
+        let cells: Vec<String> = rows
+            .iter()
+            .map(|i| format!("[SignedInteger({i})]"))
+            .collect();
+        format!("rows [{}]", cells.join(", "))
+    };
+    let rejected = |out: &str| out.starts_with("42703|") || out.starts_with("42601|");
+    let count = |t: &str| run(&core, &format!("SELECT id FROM {t} ORDER BY id"));
+    for (n, (on, w, rows)) in cases.iter().enumerate() {
+        let q = format!("SELECT a.id AS i {}", join(on, w));
+        let out = run(&core, &format!("{q} ORDER BY a.id"));
+        assert!(rejected(&out) || out == ids(rows), "{q}: {out}");
+        let rest: Vec<i64> = all.iter().copied().filter(|i| !rows.contains(i)).collect();
+        for (kind, table) in [("merge", "gm"), ("insert", "gi"), ("update", "gu")] {
+            let t = format!("{table}{n}");
+            auto(
+                &core,
+                "alice",
+                &format!("CREATE TABLE {t} (id BIGINT PRIMARY KEY, v INTEGER)"),
+            );
+            if kind != "insert" {
+                auto(
+                    &core,
+                    "alice",
+                    &format!("INSERT INTO {t} (id, v) VALUES (1, 0), (2, 0)"),
+                );
+            }
+            let before = count(&t);
+            let (sql, check, expected) = match kind {
+                "merge" => (
+                    format!(
+                        "MERGE INTO {t} USING ({q}) AS u ON {t}.id = u.i WHEN MATCHED THEN DELETE \
+                         USING OPERATION_ID 'm{n}'"
+                    ),
+                    format!("SELECT id FROM {t} ORDER BY id"),
+                    ids(&rest),
+                ),
+                "insert" => (
+                    format!("INSERT INTO {t} (id) {q} USING OPERATION_ID 'i{n}'"),
+                    format!("SELECT id FROM {t} ORDER BY id"),
+                    ids(rows),
+                ),
+                _ => (
+                    format!(
+                        "UPDATE {t} SET v = 1 FROM ({q}) AS u WHERE {t}.id = u.i USING OPERATION_ID 'u{n}'"
+                    ),
+                    format!("SELECT id FROM {t} WHERE v = 1 ORDER BY id"),
+                    ids(rows),
+                ),
+            };
+            let out = run(&core, &sql);
+            if rejected(&out) {
+                assert_eq!(count(&t), before, "{sql}");
+                if kind == "update" {
+                    assert_eq!(run(&core, &check), ids(none), "{sql}");
+                }
+            } else {
+                assert!(!out.contains('|'), "{sql}: {out}");
+                assert_eq!(run(&core, &check), expected, "{sql}");
+            }
+        }
+    }
+    // 選択リストなど、条件の外の位置で同じ語を列として読む文も拒否する。
+    for head in ["a.id, null", "a.id, true", "a.id, false"] {
+        let out = run(
+            &core,
+            &format!("SELECT {head} {}", join("", "true AND a.s = null")),
+        );
+        assert!(rejected(&out), "{head}: {out}");
+    }
+    // 定数を含む派生表の本文を、定数の無い JOIN の中で読む形。
+    for w in ["c.s = 'y' OR null", "c.s = 'y' OR true"] {
+        let sql = format!(
+            "SELECT q.i FROM (SELECT a.id AS i {}) AS q JOIN ga AS c ON c.id = q.i WHERE {w} ORDER BY q.i",
+            join("", "true")
+        );
+        let out = run(&core, &sql);
+        let rows = if w.ends_with("true") { all } else { y };
+        assert!(rejected(&out) || out == ids(rows), "{sql}: {out}");
     }
 }
 
@@ -252,75 +399,6 @@ fn other_constant_shapes_stay_rejected() {
     assert!(out.starts_with("42601|"), "{out}");
 }
 
-/// 本文の `LIKE $n` は定数を書いた文と同じ結果で、NULL は該当なし。
-#[test]
-fn like_parameters_match_the_literal_form() {
-    let (core, _g) = world("sql4532-like");
-    for join in JOINS {
-        let body = |w: &str| {
-            format!(
-                "SELECT t.cs, t.bs FROM (SELECT c.s AS cs, b.s AS bs FROM ka AS c {join} kb AS b \
-                 ON c.id = b.aid WHERE {w}) AS t ORDER BY cs, bs"
-            )
-        };
-        for pattern in ["p%", "%", "p\\%x", "oth_r", "none"] {
-            let expected = run(&core, &body(&format!("c.s LIKE '{pattern}'")));
-            assert!(expected.starts_with("rows"), "{pattern}: {expected}");
-            assert_eq!(
-                bound(&core, &body("c.s LIKE $1"), &[Some(pattern)]),
-                expected,
-                "{join} {pattern}"
-            );
-        }
-        assert_eq!(bound(&core, &body("c.s LIKE $1"), &[None]), "rows []");
-        let expected = run(&core, &body("c.v LIKE 'p%' AND b.s LIKE 'a'"));
-        assert_eq!(expected, "rows [[Text(\"public\"), Text(\"a\")]]", "{join}");
-        let sql = body("c.v LIKE $1 AND b.s LIKE $2");
-        assert_eq!(bound(&core, &sql, &[Some("p%"), Some("a")]), expected);
-        assert_eq!(bound(&core, &sql, &[None, Some("a")]), "rows []");
-        assert_eq!(bound(&core, &sql, &[Some("p%"), None]), "rows []");
-    }
-}
-
-/// `LIKE $n` は、本文の実表の `TEXT`・`VARCHAR` の列だけ。それ以外の位置と型は `42601`。
-// tracked: #4532
-#[test]
-fn like_parameters_outside_the_accepted_positions_stay_unsupported() {
-    let (core, _g) = world("sql4532-like-rej");
-    for q in [
-        "CREATE TABLE la (id BIGINT PRIMARY KEY, c CHAR(3))",
-        "CREATE TABLE lb (id BIGINT PRIMARY KEY, c CHAR(3))",
-    ] {
-        auto(&core, "alice", q);
-    }
-    let d = "(SELECT b.aid AS ba, b.s AS dbs FROM kb AS b JOIN ka AS c ON c.id = b.aid) AS d";
-    let body = |w: &str| {
-        format!("SELECT t.id FROM (SELECT x.id AS id FROM la AS x JOIN lb AS y USING (c) WHERE {w}) AS t")
-    };
-    for sql in [
-        format!("SELECT a.id FROM ka AS a JOIN {d} ON a.id = d.ba WHERE a.s LIKE $1"),
-        format!("SELECT a.id FROM ka AS a JOIN {d} ON a.id = d.ba WHERE dbs LIKE $1"),
-        format!(
-            "SELECT t.dbs FROM {} WHERE t.dbs LIKE $1",
-            d.replace("AS d", "AS t")
-        ),
-        // `USING` で統合した `char(n)` の列と、単独の `char(n)` の列。
-        body("c LIKE $1"),
-        body("x.c LIKE $1"),
-        "SELECT t.id FROM (SELECT c.id AS id FROM kb AS b JOIN ka AS c ON c.id = b.aid \
-         WHERE c.k LIKE $1) AS t"
-            .to_string(),
-        "SELECT t.id FROM (SELECT c.id AS id FROM kb AS b JOIN ka AS c ON c.id = b.aid \
-         WHERE c.id LIKE $1) AS t"
-            .to_string(),
-        "SELECT a.id FROM ka AS a JOIN kb AS b ON a.id = b.aid WHERE a.s LIKE $1".to_string(),
-        "SELECT id FROM ka WHERE s LIKE $1".to_string(),
-    ] {
-        let out = bound(&core, &sql, &[Some("x")]);
-        assert!(out.starts_with("42601|"), "{sql}: {out}");
-    }
-}
-
 /// 定数の項を併用しても、読み取り権限と RLS は変わらない。
 #[test]
 fn constant_conjuncts_keep_privileges_and_row_policies() {
@@ -365,28 +443,6 @@ fn constant_conjuncts_keep_privileges_and_row_policies() {
         "rows [[SignedInteger(1), SignedInteger(2)]]"
     );
     assert_eq!(as_reader(&joined("JOIN", "WHERE a.s = NULL")), "rows []");
-    // 本文の `LIKE` の値と NULL の束縛も同じ権限と行ポリシーの下で読む。
-    let like = "SELECT t.bs FROM (SELECT b.s AS bs FROM kb AS b JOIN ka AS a ON a.id = b.aid \
-                WHERE b.s LIKE $1) AS t ORDER BY bs";
-    let bound_as_reader = |value: Option<&str>| {
-        let mut reader = SessionState::default();
-        assert!(reader.bind_resolution_tenant("alice"));
-        reader.bind_role_ids(2, 2);
-        let prepared = core.parse_sql_prepared(like).expect("parse");
-        let value = value.map(|v| v.as_bytes().to_vec());
-        let out = core
-            .bind_prepared_in_session(&reader, &prepared, &[value])
-            .and_then(|p| core.execute_parsed_in_session(&ctx("alice"), &mut reader, &p));
-        verdict(&out)
-    };
-    assert_eq!(bound_as_reader(Some("%")), "rows [[Text(\"b\")]]");
-    assert_eq!(bound_as_reader(None), "rows []");
-    as_owner(&mut owner, "REVOKE SELECT ON ka FROM rb");
-    for value in [Some("%"), None] {
-        let out = bound_as_reader(value);
-        assert!(out.starts_with("42501|"), "{out}");
-    }
-    as_owner(&mut owner, "GRANT SELECT ON ka TO rb");
     // 列単位の権限だけでは定数の項が無くても JOIN は読めず、定数の項を足しても応答は変わらない。
     as_owner(&mut owner, "REVOKE SELECT ON ka FROM rb");
     as_owner(&mut owner, "GRANT SELECT (id, s) ON ka TO rb");

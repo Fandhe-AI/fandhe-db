@@ -4507,10 +4507,11 @@ pub struct ValidatedJoin {
     /// `WHERE` 句（省略可）の論理木。`Statement`／`ParsedSql` の列挙型サイズを
     /// 抑える（clippy `large_enum_variant` 対応）ため `Box` で保持する。
     pub(crate) where_clause: Option<Box<JoinWhereExpr>>,
-    /// `where_clause` の最上位の `AND` の裸の `true`・`false`・`<列> = null` を定数の語として読むか
-    /// （`sql::join::plan` の `resolve_constant_words`）。`SELECT` の JOIN の構文だけが立てる。結合 DML から
-    /// 組み立てる JOIN は `false`。
-    pub(crate) where_constants: bool,
+    /// `Some` は、`where_clause` の最上位の `AND` の裸の `true`・`false`・`<列> = null` を定数の語として読む
+    /// （`sql::join::plan` の `resolve_constant_words`）。値は文の全トークンに現れる引用なしのその 3 語の
+    /// つづりで、定数を読んだ文に同じ語を列として読む位置が残らないかの検査に使う。`SELECT` の JOIN の
+    /// 構文だけが `Some` にする。結合 DML から組み立てる JOIN は `None`。
+    pub(crate) where_constants: Option<Vec<String>>,
     /// 非集計形のスカラー `ORDER BY`（空なら指定なし）。集計形の `ORDER BY` は
     /// 同じ型のキーで保持し、対象が集計項目名かキー列かは束縛段で解決する。
     pub(crate) order_by: Vec<JoinOrderKey>,
@@ -25383,6 +25384,25 @@ impl<'a> Parser<'a> {
     /// `rel := <table_ident> [[AS] <alias_ident>]`。別名は予約文脈語
     /// （[`JOIN_RESERVED_ALIAS_WORDS`]）を大小無視で拒否する（`ON`・`WHERE` 等を
     /// 別名として誤って消費しない）。
+    /// 文の全トークンに現れる、引用なしの `true`・`false`・`null` のつづり（出現ごと）。
+    fn bare_constant_words(&self) -> Vec<String> {
+        self.tokens
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| match t {
+                Token::Ident(w)
+                    if !self.is_quoted_at(i)
+                        && ["true", "false", "null"]
+                            .iter()
+                            .any(|c| w.eq_ignore_ascii_case(c)) =>
+                {
+                    Some(w.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     fn parse_join_relation(&mut self) -> Result<TableRef, SqlSurfaceError> {
         let table = self.expect_ident()?;
         // 派生表の合成名（SQL-62・Issue #1867）だけはカタログ検証の対象外にする。字句解析器は `?` を
@@ -26515,27 +26535,24 @@ fn parse_numeric_in_branches(
     Ok(branches)
 }
 
-/// `<列> = $n`・`<列> LIKE $n` へ NULL を束縛した項（[`crate::sql::params::NULL_EQUALITY_MARKER`]）を、どの行にも
+/// `<列> = $n` へ NULL を束縛した葉（[`crate::sql::params::NULL_EQUALITY_MARKER`]）を、どの行にも
 /// 成立しない `<列> < <列>` として読む。等値と同じく strict なので外部結合の簡約は値を束縛した文と
 /// 変わらず、列の解決・権限・RLS も通常の葉と同じに掛かる。
 fn parse_join_null_bound_equality(
     p: &mut Parser<'_>,
 ) -> Result<Option<JoinWherePredicate>, SqlSurfaceError> {
-    let operator = match p.tokens.get(p.pos.saturating_add(1)) {
-        Some(Token::Punct('=')) => true,
-        Some(Token::Ident(w)) => w.eq_ignore_ascii_case("LIKE"),
-        _ => false,
-    };
-    let marked = operator
-        && matches!(
-            p.tokens.get(p.pos.saturating_add(2)),
-            Some(Token::Ident(w)) if w == crate::sql::params::NULL_EQUALITY_MARKER
-        );
+    let marked = matches!(
+        p.tokens.get(p.pos.saturating_add(1)),
+        Some(Token::Punct('='))
+    ) && matches!(
+        p.tokens.get(p.pos.saturating_add(2)),
+        Some(Token::Ident(w)) if w == crate::sql::params::NULL_EQUALITY_MARKER
+    );
     if !marked {
         return Ok(None);
     }
     let column = p.parse_join_colref()?;
-    p.advance(); // 演算子
+    p.advance(); // =
     p.advance(); // 印
     Ok(Some(JoinWherePredicate::ColumnCompare {
         lhs: column.clone(),
@@ -27720,7 +27737,7 @@ fn parse_join_syntax(
         projection,
         column_aliases,
         where_clause,
-        where_constants: true,
+        where_constants: Some(p.bare_constant_words()),
         order_by,
         aggregate,
         limit,

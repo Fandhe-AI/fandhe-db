@@ -1777,36 +1777,6 @@ impl PlanSearchBinding {
     }
 }
 
-thread_local! {
-    /// このスレッドの型推論がカタログの列型を引かないか（[`CatalogBlindInference`]）。
-    static CATALOG_BLIND_INFERENCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// 生きている間、このスレッドの `$n` の型推論がカタログの表・ビューの列型を引かない区間。権限の無い主体へ
-/// 型推論の誤りを返さないために、列型に依らない Parse で権限を判定する経路
-/// （`parse_sql_prepared_in_session_inner`）だけが使う。
-struct CatalogBlindInference {
-    previous: bool,
-}
-
-impl CatalogBlindInference {
-    fn enter() -> Self {
-        Self {
-            previous: CATALOG_BLIND_INFERENCE.with(|b| b.replace(true)),
-        }
-    }
-
-    fn is_active() -> bool {
-        CATALOG_BLIND_INFERENCE.with(std::cell::Cell::get)
-    }
-}
-
-impl Drop for CatalogBlindInference {
-    fn drop(&mut self) {
-        CATALOG_BLIND_INFERENCE.with(|b| b.set(self.previous));
-    }
-}
-
 /// `VectorCore` の製品実装。永続化・カタログ・アリーナ構築・検索 provider を束ねる。
 ///
 /// 実行バックエンド実装型へ直接依存せず `Box<dyn SearchProvider>` で保持する（CORE-13）。
@@ -8533,16 +8503,7 @@ impl EngineCore {
         path_src: Option<PathSnap<'_>>,
         probe: Option<&dyn crate::sql::txn_overlay::NonTableProbe>,
     ) -> Result<Option<PreparedSql>, crate::sql::allowlist::SqlSurfaceError> {
-        self.refresh_prepared_src_view(
-            session,
-            prepared,
-            path_src,
-            probe,
-            None,
-            None,
-            None,
-            crate::sql::privilege_gate::read::AclSource::Latest,
-        )
+        self.refresh_prepared_src_view(session, prepared, path_src, probe, None, None, None)
     }
 
     /// [`Self::refresh_prepared_src`] の Tx の版の照合つき版（Issue #3551）。`current_view` が `Some(v)` の入口
@@ -8560,7 +8521,6 @@ impl EngineCore {
         current_view: Option<Option<crate::sql::transaction::TxnCatalogView>>,
         insert_select_writer: Option<&redb::WriteTransaction>,
         describe_gate: Option<&DescribeGate<'_>>,
-        acl_src: crate::sql::privilege_gate::read::AclSource<'_>,
     ) -> Result<Option<PreparedSql>, crate::sql::allowlist::SqlSurfaceError> {
         let is_refresh = matches!(prepared.dummy_parsed, ParsedSql::RefreshMaterializedView(_));
         self.refresh_prepared_src_view_unmasked(
@@ -8571,7 +8531,6 @@ impl EngineCore {
             current_view,
             insert_select_writer,
             describe_gate,
-            acl_src,
         )
         .map_err(|e| mask_refresh_name_error(session, is_refresh, e))
     }
@@ -8587,7 +8546,6 @@ impl EngineCore {
         current_view: Option<Option<crate::sql::transaction::TxnCatalogView>>,
         insert_select_writer: Option<&redb::WriteTransaction>,
         describe_gate: Option<&DescribeGate<'_>>,
-        acl_src: crate::sql::privilege_gate::read::AclSource<'_>,
     ) -> Result<Option<PreparedSql>, crate::sql::allowlist::SqlSurfaceError> {
         let read_snap = path_src.and_then(PathSnap::as_read);
         let view_stale = current_view.is_some_and(|v| prepared.catalog_view != v);
@@ -8665,7 +8623,6 @@ impl EngineCore {
                 path_src,
                 probe,
                 &std::cell::Cell::new(false),
-                acl_src,
             )?
         };
         if !matches!(
@@ -8693,7 +8650,6 @@ impl EngineCore {
                 path_src,
                 probe,
                 Self::refresh_incompatible(),
-                acl_src,
             ) {
                 refresh_param_diag::ParamTypeChangeOutcome::Accept(re) => reparsed = *re,
                 refresh_param_diag::ParamTypeChangeOutcome::Reject(e) => return Err(e),
@@ -8892,8 +8848,6 @@ impl EngineCore {
             Some(txn.catalog_view()),
             Self::insert_select_writer(txn),
             Some(&|p: &ParsedSql| txn_ddl::check_post_ddl_describe(session, txn, p)),
-            Self::acl_source_in_txn(txn)
-                .unwrap_or(crate::sql::privilege_gate::read::AclSource::Latest),
         )
     }
 
@@ -11897,13 +11851,8 @@ impl EngineCore {
         } else {
             row_compare_relation_names(tokens)
         };
-        // 権限の判定のための Parse し直し（[`CatalogBlindInference`]）では、列型を一切引かない。
-        let blind = CatalogBlindInference::is_active();
         // 表スキーマの引き先。再 Parse は `BEGIN` 時点のスナップショット、通常の Parse は最新カタログ。
         let schema_of = |table: &str| -> Option<crate::catalog::TableSchema> {
-            if blind {
-                return None;
-            }
             match read_snap {
                 Some(rs) => crate::catalog::get_table_schema_in_txn_impl(rs, table, true).ok(),
                 // DDL 済みの Tx の重ね見の区間（拡張クエリの Parse・再 Parse。Issue #3551）は、同じ Tx で
@@ -11927,9 +11876,6 @@ impl EngineCore {
             if let Some(schema) = schema_of(table) {
                 return Some(crate::catalog::lookup_star_columns_of(&schema));
             }
-            if blind {
-                return None;
-            }
             let base_star = |snap: &crate::catalog::ViewWriteSnapshot<'_>| {
                 let view = crate::sql::view_dml::resolve_merge_target(snap, table).ok()?;
                 if view.view_columns.is_some() {
@@ -11948,10 +11894,6 @@ impl EngineCore {
             }
         };
         let column_type = |table: &str, column: &str| -> Option<PreparedParamType> {
-            // 列型を引かない区間では、疑似 `id` も型を持たせない（`id` だけ整数の誤りになるのを防ぐ）。
-            if blind {
-                return None;
-            }
             let id_type = || Some(PreparedParamType::Column(ColumnMeta::Id));
             let (schema, column) = match schema_of(table).ok_or(()) {
                 Ok(schema) if column == "id" && schema.has_pseudo_id() => return id_type(),
@@ -12155,40 +12097,7 @@ impl EngineCore {
                         }
                         // Issue #4532: 文字列系と整数の列だけを受理する。列を引けない場合は `Text` とし、
                         // エラーは束縛段に任せる。
-                        ParamPosition::DerivedJoinColumn {
-                            tables,
-                            column,
-                            like,
-                        } if *like => {
-                            // `LIKE` は本文の実表の列の位置だけで、候補に `TEXT`・`VARCHAR` でない列があれば
-                            // 拒否する。列を引けない名前は `=` と同じく束縛段に任せ（定数を書いた文と同じ
-                            // 応答）。パターンの型は `text` で、宣言型の可否は `=` と同じに判定する（整数・真偽値等の
-                            // 宣言は `42883`）。
-                            let hits: Vec<_> = tables
-                                .iter()
-                                .filter_map(|t| column_type(t, column))
-                                .collect();
-                            let text_only = hits.iter().all(|t| {
-                                matches!(
-                                    t,
-                                    PreparedParamType::Column(ColumnMeta::Scalar {
-                                        ty: crate::catalog::ColumnType::Text
-                                            | crate::catalog::ColumnType::Varchar(_),
-                                        ..
-                                    })
-                                )
-                            });
-                            if !text_only {
-                                return Err(SqlSurfaceError::unsupported(
-                                    "LIKE parameters in a derived table are supported only for text and varchar columns",
-                                ));
-                            }
-                            (
-                                (!hits.is_empty()).then_some(PreparedParamType::Text),
-                                Some(ParamContextKind::Operator),
-                            )
-                        }
-                        ParamPosition::DerivedJoinColumn { tables, column, .. } => {
+                        ParamPosition::DerivedJoinColumn { tables, column } => {
                             // 同じ列名を持つ実表が複数あるのは、`USING`／`NATURAL` の統合列（型は一致する
                             // 必要がある）か、曖昧な参照。型が全て同じならその型を採り、曖昧さの判定
                             // （`42702`）は束縛段に任せる。型が食い違えば `Text`。
@@ -16166,8 +16075,6 @@ impl EngineCore {
                 Some(txn.catalog_view()),
                 Self::insert_select_writer(txn),
                 Some(&|p: &ParsedSql| txn_ddl::check_post_ddl_describe(session, txn, p)),
-                Self::acl_source_in_txn(txn)
-                    .unwrap_or(crate::sql::privilege_gate::read::AclSource::Latest),
             )?;
             let prepared = refreshed.as_ref().unwrap_or(prepared);
             observe(prepared);

@@ -90,62 +90,27 @@ fn extended_query_binds_a_param_in_a_join_body_like_the_literal_form() {
     assert_eq!(null.tag, "SELECT 0");
 }
 
-fn bind_text(value: &str) -> Vec<u8> {
-    let mut body = vec![0u8, 0u8];
-    body.extend_from_slice(&0i16.to_be_bytes());
-    body.extend_from_slice(&1i16.to_be_bytes());
-    body.extend_from_slice(&(value.len() as i32).to_be_bytes());
-    body.extend_from_slice(value.as_bytes());
-    body.extend_from_slice(&0i16.to_be_bytes());
-    body
-}
-
-/// 定数の項（`true`・`= NULL`）と `LIKE $n` の wire 越しの応答。`LIKE` のパラメータ型は `text`。
+/// 定数の項（`true`・`= NULL`）の簡易クエリと拡張クエリの応答。
 #[test]
-fn extended_query_binds_like_with_constant_conjuncts_like_the_literal_form() {
-    let (addr, _g) = setup("wire-sql4532-like");
+fn extended_query_runs_constant_conjuncts_like_the_literal_form() {
+    let (addr, _g) = setup("wire-sql4532-const");
     let mut s = connect(addr, "alice");
     let sql = "SELECT t.dl FROM (SELECT x.lang AS dl FROM docs x JOIN docs y USING (id) \
-               WHERE true AND x.lang LIKE $1) AS t ORDER BY dl";
-    let literal = simple(&mut s, &sql.replace("$1", "'j%'"));
+               WHERE true AND x.lang = $1) AS t ORDER BY dl";
+    let literal = simple(&mut s, &sql.replace("$1", "'ja'"));
     assert_eq!(literal.sqlstate, None, "{literal:?}");
-    assert_eq!(literal.rows.len(), 2, "{literal:?}");
-    // 未指定は text、宣言した型はその型を公告する（pgjdbc の `setString` は 1043 か未指定）。
-    for (declared, described_oid) in [(0, 25), (25, 25), (1043, 1043)] {
-        send(&mut s, b'P', &parse_declared(sql, declared));
-        send(&mut s, b'D', &describe_msg(b'S', ""));
-        send(&mut s, b'S', b"");
-        let described = collect(&mut s);
-        assert_eq!(described.sqlstate, None, "{described:?}");
-        assert_eq!(described.param_oids, Some(vec![described_oid]));
-        send(&mut s, b'P', &parse_declared(sql, declared));
-        send(&mut s, b'B', &bind_text("j%"));
-        send(&mut s, b'E', &execute_body("", 0));
-        send(&mut s, b'S', b"");
-        let out = collect(&mut s);
-        assert_eq!(
-            (out.sqlstate, out.rows),
-            (None, literal.rows.clone()),
-            "{declared}"
-        );
-    }
-    let ext = extended(&mut s, sql, &["j%"]);
+    let ext = extended(&mut s, sql, &["ja"]);
     assert_eq!(
         (ext.sqlstate, ext.rows, ext.tag),
         (None, literal.rows, literal.tag)
     );
 
-    send(&mut s, b'P', &parse_msg("", sql));
-    send(&mut s, b'B', &bind_null());
-    send(&mut s, b'E', &execute_body("", 0));
-    send(&mut s, b'S', b"");
-    let null = collect(&mut s);
-    assert_eq!((null.sqlstate, null.tag.as_str()), (None, "SELECT 0"));
-
-    let null_equality = simple(
-        &mut s,
-        "SELECT d.id FROM docs d JOIN docs e USING (id) WHERE d.lang = NULL",
-    );
-    assert_eq!(null_equality.sqlstate, None, "{null_equality:?}");
-    assert_eq!(null_equality.tag, "SELECT 0");
+    let null_equality = "SELECT d.id FROM docs d JOIN docs e USING (id) WHERE d.lang = NULL";
+    for out in [
+        simple(&mut s, null_equality),
+        extended(&mut s, null_equality, &[]),
+    ] {
+        assert_eq!(out.sqlstate, None, "{out:?}");
+        assert_eq!(out.tag, "SELECT 0");
+    }
 }

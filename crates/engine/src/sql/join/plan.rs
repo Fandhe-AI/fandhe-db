@@ -695,22 +695,35 @@ pub(super) fn flatten_conjuncts<'e>(expr: &'e JoinWhereExpr, out: &mut Vec<&'e J
 }
 
 /// `SELECT` の JOIN の `WHERE` の最上位の `AND` の要素の定数の語を読む。引用付きの語はつねに列参照。
+/// `bare_words` は文の全体に現れる引用なしの `true`・`false`・`null`（[`ValidatedJoin::where_constants`]）。
 ///
 /// - 裸の `true` は、同名の列があっても定数（PostgreSQL と同じ。保存した定義や準備済み文の意味が、
 ///   列の追加で変わらない）。条件を足さないので外部結合の NULL 埋めの行も残る。
 /// - 裸の `false` もつねに定数の語だが、列を持たない不成立の条件を結合の計画が表せないため、同名の列の
 ///   有無によらず `42703` で拒否する。
-/// - `<列> = null` は、`null` という列が無いときだけ、どの行にも成立しない `<列> < <列>` にする。等値と
-///   同じく strict なので外部結合の簡約は値を比べる文と変わらず、左辺の列の解決・権限・RLS も通常の葉と
-///   同じに掛かる。
+/// - `<列> = null` も、同名の列があっても定数で、どの行にも成立しない `<列> < <列>` にする。等値と同じく
+///   strict なので外部結合の簡約は値を比べる文と変わらず、左辺の列の解決・権限・RLS も通常の葉と同じに
+///   掛かる。
+/// - 定数を 1 つでも読んだ場合、定数として読まなかった同じ 3 語が列に解決できる文は `42703` で拒否する。
+///   同じ文の中で同じ語が定数と列の両方になり、PostgreSQL と違う行を返す（書き込みでは行を消す）ことを
+///   防ぐ。位置は区別せず、文のどこに現れても数える（拒否側に倒す）。
 fn resolve_constant_words(
     expr: &JoinWhereExpr,
     scope: &JoinScope<'_>,
+    bare_words: &[String],
 ) -> Result<JoinWhereExpr, SqlSurfaceError> {
     let is_bare = |column: &ColumnRef, word: &str| {
         column.qualifier().is_none()
             && !column.is_quoted_bool_word()
             && column.name().eq_ignore_ascii_case(word)
+    };
+    let mut remaining: Vec<&str> = bare_words.iter().map(String::as_str).collect();
+    let mut consumed = false;
+    let mut consume = |word: &str| {
+        if let Some(i) = remaining.iter().position(|w| *w == word) {
+            remaining.swap_remove(i);
+        }
+        consumed = true;
     };
     let mut conjuncts: Vec<&JoinWhereExpr> = Vec::new();
     flatten_conjuncts(expr, &mut conjuncts);
@@ -718,7 +731,10 @@ fn resolve_constant_words(
     for c in conjuncts {
         match c {
             JoinWhereExpr::Leaf(JoinWherePredicate::BoolColumn { column })
-                if is_bare(column, "true") => {}
+                if is_bare(column, "true") =>
+            {
+                consume(column.name());
+            }
             JoinWhereExpr::Leaf(JoinWherePredicate::BoolColumn { column })
                 if is_bare(column, "false") =>
             {
@@ -730,9 +746,8 @@ fn resolve_constant_words(
                 lhs,
                 op: BinOp::Eq,
                 rhs,
-            }) if is_bare(rhs, "null")
-                && matches!(scope.resolve(rhs), Err(e) if e.wire_code() == "42703") =>
-            {
+            }) if is_bare(rhs, "null") => {
+                consume(rhs.name());
                 out.push(JoinWhereExpr::Leaf(JoinWherePredicate::ColumnCompare {
                     lhs: lhs.clone(),
                     op: BinOp::Lt,
@@ -740,6 +755,16 @@ fn resolve_constant_words(
                 }));
             }
             other => out.push(other.clone()),
+        }
+    }
+    if consumed {
+        for word in remaining {
+            let column = ColumnRef::unqualified(word.to_string());
+            if !matches!(scope.resolve(&column), Err(e) if e.wire_code() == "42703") {
+                return Err(SqlSurfaceError::UndefinedColumn {
+                    name: word.to_string(),
+                });
+            }
         }
     }
     Ok(JoinWhereExpr::And(out))
@@ -1282,8 +1307,8 @@ pub(super) fn build_plan<'a>(
     // WHERE: conjunct ごとに外部結合を簡約し、プッシュダウンか残余へ振り分ける。
     let mut pushdown: Vec<Vec<WherePredicate>> = relations.iter().map(|_| Vec::new()).collect();
     let mut residual: Vec<ResNode> = Vec::new();
-    let constants = match &validated.where_clause {
-        Some(w) if validated.where_constants => Some(resolve_constant_words(w, &b.scope)?),
+    let constants = match (&validated.where_clause, &validated.where_constants) {
+        (Some(w), Some(words)) => Some(resolve_constant_words(w, &b.scope, words)?),
         _ => None,
     };
     if let Some(where_clause) = constants.as_ref().or(validated.where_clause.as_deref()) {
