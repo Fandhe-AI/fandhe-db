@@ -960,6 +960,12 @@ username・空要素・重複要素・フラグの重複指定はいずれも fa
 `docs/design/sql-create-table.md`・`docs/design/drop-table.md`・
 `docs/design/create-view.md`・`docs/design/index-ddl-declaration.md` 参照）。
 
+**注意**: ここに列挙したユーザーは、`SET ROLE` で権限の少ないロールに切り替えても、DDL 権限と
+表・列・SCHEMA・シーケンス・ビューの権限の判定では元の権限のままです（PostgreSQL 17 は切り替え先の
+ロールで判定します。行ポリシーは切り替え先のロールで効き、テナント境界は変わりません）。
+`SET ROLE` で権限を絞る使い方をする接続ユーザーは `--ddl-allowed-users` に入れず、DDL を実行する
+ユーザーと分けてください。PostgreSQL 17 に合わせる変更は #4676 で追跡しています。
+
 オブジェクト所有者（Issue #2236）は、この運用者権限とは別に、表・ビュー・matview・SCHEMA・関数の作成者
 （現在ロールが束縛されたセッション）として記録されます。所有者は運用者権限なしで GRANT／REVOKE・
 `ALTER ... OWNER TO`・SCHEMA と関数の削除ができますが、運用者権限が縮むことはありません

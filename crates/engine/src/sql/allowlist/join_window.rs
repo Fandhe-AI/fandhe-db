@@ -1,15 +1,71 @@
 //! JOIN の選択リストの順位付け窓関数（`row_number`・`rank`・`dense_rank`。SQL-64 のポインタ）。
 //!
 //! 評価順は「WHERE → 窓 → ORDER BY → OFFSET／LIMIT」。本文は選択リストの列と窓が参照する列を射影する
-//! JOIN、外側は窓項目を持つ行形の評価後射影形ビューにする（実行器は増やさない）。受理するのは列参照と
-//! 引数なしの順位付け関数だけで、それ以外は `Ok(None)`（従来の応答を保つ）。
+//! JOIN、外側は窓項目を持つ行形の評価後射影形ビューにする（実行器は増やさない）。受理するのは列参照、
+//! 引数なしの順位付け関数、pgjdbc の `getColumns` が併せる 3 つの形の式（[`expr_item`]。値の評価は
+//! `sql::join_window_expr`）だけで、それ以外は `Ok(None)`（従来の応答を保つ）。
 //! テナント境界: 行は本文が参照者の `PolicyContext` で確定し、番号は可視行だけに付く。
 
+use super::array_subquery::is_column_name;
 use super::select_srf::{
     alias_tail, body_and_outer, outer_order_by, parse_order_key, split_select, BodyCheck,
     BuiltSelect, COL_PREFIX,
 };
 use super::*;
+use crate::sql::join_window_expr::{WindowBodyColumn, WindowBodyExpr};
+
+/// 式の列を外側で受ける内部名の接頭辞（制御文字入りで利用者の識別子と衝突しない）。
+const EXPR_PREFIX: &str = "\u{1}winx";
+
+/// 式が読む列。裸の予約語（`user` など）は列として読まない。
+// tracked: #4651
+fn is_operand(token: &Token) -> bool {
+    is_column(token) && !matches!(token, Token::Ident(n) if !is_column_name(n))
+}
+
+/// 式の項目なら本文へ読む列を足して式を返す。pgjdbc `getColumns` が窓と併せる次の形だけを、字面の
+/// とおりに受ける（どれも行内で決まり、実行時に失敗しない）。
+/// - `<列> OR (<列> = '<文字列>' AND <列>) [AS 別名]`
+/// - `nullif(<列>, '<文字列>') [AS 別名]`
+/// - `current_database() [AS 別名]`
+fn expr_item(item: &[Token], body: &mut Vec<Vec<Token>>) -> Option<WindowBodyColumn> {
+    // `push_column` の内部名は本文の末尾の位置なので、足す前の長さが列の位置になる。
+    let mut read = |column: &Token| {
+        let index = body.len();
+        push_column(body, std::slice::from_ref(column));
+        index
+    };
+    let (expr, default_name, tail) = match item {
+        [first, or, Token::Punct('('), text, Token::Punct('='), Token::StringLiteral(literal), Token::Keyword(Keyword::And), second, Token::Punct(')'), tail @ ..]
+            if is_word(Some(or), "OR") && [first, text, second].into_iter().all(is_operand) =>
+        {
+            let expr = WindowBodyExpr::OrEqAnd {
+                first: read(first),
+                text: read(text),
+                literal: literal.clone(),
+                second: read(second),
+            };
+            (expr, "?column?", tail)
+        }
+        [name, Token::Punct('('), text, Token::Punct(','), Token::StringLiteral(literal), Token::Punct(')'), tail @ ..]
+            if is_word(Some(name), "nullif") && is_operand(text) =>
+        {
+            let expr = WindowBodyExpr::NullIf {
+                text: read(text),
+                literal: literal.clone(),
+            };
+            (expr, "nullif", tail)
+        }
+        [name, Token::Punct('('), Token::Punct(')'), tail @ ..]
+            if is_word(Some(name), "current_database") =>
+        {
+            (WindowBodyExpr::CurrentDatabase, "current_database", tail)
+        }
+        _ => return None,
+    };
+    let name = alias_tail(tail)?.unwrap_or(default_name).to_string();
+    Some(WindowBodyColumn { expr, name })
+}
 
 fn is_column(token: &Token) -> bool {
     crate::sql::lateral_bind::is_column_ref(std::slice::from_ref(token))
@@ -149,10 +205,12 @@ pub(super) fn try_build(
     let mut body_columns: Vec<Vec<Token>> = Vec::new();
     let mut aliases: Vec<String> = Vec::new();
     let mut outer_items: Vec<Vec<Token>> = Vec::with_capacity(parts.items.len());
-    // 出力順の外側の内部名と公開名（窓の列は内部名を持たず、`ORDER BY` から参照できない）。
+    let mut exprs: Vec<WindowBodyColumn> = Vec::new();
+    let mut has_window = false;
+    // 出力順の外側の内部名と公開名（窓と式の列は内部名を空にして、`ORDER BY` から参照できなくする）。
     let mut outer_names: Vec<String> = Vec::with_capacity(parts.items.len());
     let mut public_names: Vec<String> = Vec::with_capacity(parts.items.len());
-    // `ORDER BY` の同一列の判定に使う本文の列参照（窓の項目は `None`）。
+    // `ORDER BY` の同一列の判定に使う本文の列参照（窓と式の項目は `None`）。
     let mut sources: Vec<Option<&Token>> = Vec::with_capacity(parts.items.len());
     for item in &parts.items {
         let column = item.split_first().and_then(|(c, rest)| {
@@ -176,17 +234,35 @@ pub(super) fn try_build(
                 });
             }
             None => {
-                let Some((outer, public)) = window_item(item, &mut body_columns) else {
+                if let Some((outer, public)) = window_item(item, &mut body_columns) {
+                    has_window = true;
+                    outer_items.push(outer);
+                    public_names.push(public);
+                } else if let Some(expr) = expr_item(item, &mut body_columns) {
+                    outer_items.push(vec![Token::Ident(format!("{EXPR_PREFIX}{}", exprs.len()))]);
+                    public_names.push(expr.name.clone());
+                    exprs.push(expr);
+                } else {
                     return Ok(None);
-                };
-                outer_items.push(outer);
+                }
                 outer_names.push(String::new());
-                public_names.push(public);
                 sources.push(None);
             }
         }
     }
-    // 窓の列を指す `ORDER BY`（別名・序数）は外側が並べ替えられないため対象外。
+    // 式は窓関数を持つ本文にだけ併せられる。`current_database()` は本文の列を足さないので、項目数の
+    // 上限はここでも照らす。
+    if !exprs.is_empty() {
+        if !has_window {
+            return Ok(None);
+        }
+        if parts.items.len() > MAX_JOIN_SELECT_ITEMS {
+            return Err(SqlSurfaceError::payload_too_large(
+                "too many JOIN SELECT items",
+            ));
+        }
+    }
+    // 窓と式の列を指す `ORDER BY`（別名・序数）は外側が並べ替えられないため対象外。
     let targets_window = parts.order_keys.iter().any(|(key, _)| {
         outer_names
             .iter()
@@ -234,12 +310,15 @@ pub(super) fn try_build(
     if needs_row_column && !project_one_column(&mut body, lookup)? {
         return Ok(None);
     }
+    // 式の列は本文の列の後ろへ足されるので、改名の並びも同じ順にする。
+    aliases.extend((0..exprs.len()).map(|i| format!("{EXPR_PREFIX}{i}")));
     let statement = Statement::BufferedView(ValidatedBufferedView {
         view_name,
         body: Box::new(body),
         outer,
         column_aliases: aliases,
         array_subqueries: None,
+        window_exprs: exprs,
         origin: BufferedOrigin::JoinWindow,
     });
     Ok(Some((statement, public_names)))

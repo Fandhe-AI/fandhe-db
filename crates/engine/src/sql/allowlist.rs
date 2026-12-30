@@ -4099,6 +4099,9 @@ pub struct ValidatedBufferedView {
     /// 相関 `ARRAY(SELECT ...)` の評価指定（`array_subquery`）。`Some` のとき本文の結果へ配列列を
     /// 足してから外側を適用する。
     pub(crate) array_subqueries: Option<Box<crate::sql::array_subquery::ArraySubqueryPlan>>,
+    /// JOIN の順位付け窓関数の本文に併せる式の列（`join_window`）。本文の結果の後ろへ足してから
+    /// 外側を適用する。ほかの出所では空。
+    pub(crate) window_exprs: Vec<crate::sql::join_window_expr::WindowBodyColumn>,
     /// この文の出所（Issue #1860）。`MaterializedCte` のとき本文は呼び出し段の
     /// `ResultLimits` で実行する（SQL-62 (5)）。ビュー由来は本文を既定値で実行する
     /// （`docs/design/result-limits-cli.md` の「内側 LIMIT は連動しない」）。
@@ -21085,6 +21088,7 @@ pub(crate) fn buffered_layer_statement(
         })),
         column_aliases: Vec::new(),
         array_subqueries: None,
+        window_exprs: Vec::new(),
         origin: BufferedOrigin::View,
     }))
 }
@@ -21116,6 +21120,7 @@ pub(crate) fn buffered_alias_layer(
         })),
         column_aliases,
         array_subqueries: None,
+        window_exprs: Vec::new(),
         origin: BufferedOrigin::View,
     })
 }
@@ -22333,6 +22338,9 @@ pub struct ValidatedRefreshMaterializedView {
     pub(crate) concurrently: bool,
     /// `WITH DATA`（省略時の既定）なら真、`WITH NO DATA` なら偽。
     pub(crate) with_data: bool,
+    /// 論理ダンプの復元の文か（真なら所有者の `SELECT` の検査だけを省く）。構文からは決まらず、復元専用の入口
+    /// （`EngineCore::restore_refresh_materialized_view`）だけが真にする。
+    pub(crate) for_restore: bool,
 }
 
 impl ValidatedRefreshMaterializedView {
@@ -22380,6 +22388,7 @@ pub(crate) fn validate_refresh_materialized_view_tokens(
         name,
         concurrently,
         with_data,
+        for_restore: false,
     })
 }
 
@@ -31852,6 +31861,7 @@ fn buffered_scan_statement_with(
         outer,
         column_aliases: Vec::new(),
         array_subqueries: None,
+        window_exprs: Vec::new(),
         origin: BufferedOrigin::View,
     }))
 }
@@ -31955,6 +31965,7 @@ fn aggregate_statement_from_resolved(
             outer,
             column_aliases: Vec::new(),
             array_subqueries: None,
+            window_exprs: Vec::new(),
             origin: BufferedOrigin::View,
         }));
     }

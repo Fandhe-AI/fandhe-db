@@ -492,17 +492,18 @@ fn renamed_table_explain_cancel_sweep() {
 
 #[test]
 fn renamed_table_insert_cancel_sweep() {
-    pin(&check(&INSERT), (2, 1));
+    // 改名の後の最初の書き込みは、一意キーの索引の作り直しで行ごとに確認する（自分の行を含む 4 行）。
+    pin(&check(&INSERT), (6, 1));
 }
 
 #[test]
 fn renamed_table_insert_select_cancel_sweep() {
-    pin(&check(&INSERT_SELECT), (7, 1));
+    pin(&check(&INSERT_SELECT), (11, 1));
 }
 
 #[test]
 fn renamed_table_update_cancel_sweep() {
-    pin(&check(&UPDATE), (6, 1));
+    pin(&check(&UPDATE), (9, 1));
 }
 
 #[test]
@@ -512,5 +513,5 @@ fn renamed_table_delete_cancel_sweep() {
 
 #[test]
 fn renamed_sequence_insert_cancel_sweep() {
-    pin(&check(&SEQ_INSERT), (3, 1));
+    pin(&check(&SEQ_INSERT), (4, 1));
 }

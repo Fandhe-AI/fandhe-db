@@ -1384,16 +1384,16 @@ pub(crate) fn begin_streamed_create_in_txn(
     Ok(())
 }
 
-/// `REFRESH MATERIALIZED VIEW` の第 1 段の前半（TABLE-42・Issue #1665）。呼び出し元の write txn 内で
-/// 定義だけを読んで返す（何も消さない）。`CONCURRENTLY` の適格判定は旧実体の有効性を読むため、
+/// `REFRESH MATERIALIZED VIEW` の第 1 段の前半（TABLE-42・Issue #1665）。渡された読み取り源（書き込みの占有を取る前の
+/// 確定済みスナップショットか、呼び出し元の write txn。Issue #4665）から定義だけを読んで返す（何も消さない）。`CONCURRENTLY` の適格判定は旧実体の有効性を読むため、
 /// 消去（[`clear_entities_for_refresh_in_txn`]）より前に行う必要がある（Issue #3864）。
 /// 定義が無ければ `ViewNotFound`（表・ビュー・索引の名前との区別は呼び出し元が行う）。
-pub(crate) fn load_refresh_def_in_txn(
-    write_txn: &redb::WriteTransaction,
+pub(crate) fn load_refresh_def_in_txn<R: ReadSource>(
+    src: &R,
     name: &str,
 ) -> Result<MaterializedViewDef> {
     validate_relation_key(name)?;
-    load_def_in_txn(write_txn, name)?.ok_or_else(|| CatalogError::ViewNotFound(name.to_string()))
+    load_def_and_lineage_in(src, name).map(|(def, _)| def)
 }
 
 /// 世代 0（移行前の v1 定義）専用の同期削除。全文脈の旧実体（メタ・行表）を消す。世代 0 は世代を進められず

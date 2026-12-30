@@ -9,9 +9,17 @@
 
 ### Changed
 
+- 主キー・`UNIQUE`・一意索引の列を `RENAME COLUMN` で改名した後、変更ログが有効な大きい表で、`INSERT` と一意キーを変える `UPDATE` が `54000` で失敗し続ける誤りを直した（Issue #4661・TABLE-16・TABLE-38 ポインタ。[alter-table-rename-column.md](docs/design/alter-table-rename-column.md)「Issue #4661 追記」）。改名は一意キーの索引を作り直さず、そのまま使う。索引の作り直しは、取り消しと `statement_timeout` で途中で止まるようになった。保存形式と公開 API の変更はない。以前の版で改名して書き込めなくなった表は、この変更では回復しない。
+- 順位付け窓関数を持つ JOIN の本文の選択リストに、pgjdbc の `getColumns` が併せる 3 形の式（`<列> OR (<列> = '<文字列>' AND <列>)`・`nullif(<列>, '<文字列>')`・`current_database()`）を受理した（Issue #4533・SQL-64・SQL-67 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P10 の実装（#4533）」）。公開 API の変更はない。
+  BREAKING CHANGE: この形の文は `42601` でなく結果を返す。同じ形で列・型・上限に誤りがある文は、`42601` でなく `42703`・`42P01`・`42702`・`42501`・`0A000`（`text`・`boolean` でない列）・`54000` になる。
 - 選択リストの相関 `ARRAY(SELECT ... FROM unnest(<外側の配列列>) WITH ORDINALITY ... ORDER BY <序数>)`（Django の制約の内省の形）を受理した（Issue #4533・SQL-62・SQL-67 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P10 の実装（#4533）」）。公開 API の変更はない。
   BREAKING CHANGE: この形の文は `0A000`・`42601`（外側が JOIN の形）でなく結果を返す。同じ形で名前・型・上限に誤りがある文は、`0A000`・`42601` でなく `42703`・`42P01`・`42883`・`42702`（`ORDER BY` が曖昧）・`42P10`（序数が範囲外）・`42501`（権限が無い）・`54000` になる。
 - 所有者や権限が記録されたマテリアライズドビューを含むテナントの論理ダンプが、書き出しは成功するのに復元（`dump-restore`）で `42704` になる誤りを直した（Issue #4656・RECOVER-16 ポインタ。[logical-dump.md](docs/design/logical-dump.md) §15.6）。ダンプの形式は変えていないため、修正前に書き出したダンプもそのまま復元できる。公開 API の変更はない。
+- `REFRESH MATERIALIZED VIEW` を実行できるロールを、所有者・`MAINTAIN` の保持者・初期ロールに限り、本文を実行者ではなく所有者で評価する（Issue #4665・SQL-40・RLS-12・RLS-13・TABLE-42 ポインタ。[role-privilege-model.md](docs/design/role-privilege-model.md)「Issue #4665 実装記録（matview の REFRESH）」）。これまでは DDL 権限のあるロールなら誰でも実行でき、`TO <ロール>` のポリシーで実行者にだけ見える行が、マテリアライズドビューを読むほかのロールへ見えていた。DDL 権限の無い所有者・`MAINTAIN` の保持者は、REFRESH できるようになった。公開 API に `EngineCore::restore_refresh_materialized_view` を追加した（論理ダンプの復元専用）。
+  BREAKING CHANGE: DDL 権限があっても、所有者・そのメンバー・`MAINTAIN` の保持者・初期ロールのどれでもないロールの REFRESH は `42501` になる。続けて REFRESH させるロールには `GRANT MAINTAIN ON <マテリアライズドビュー> TO <ロール>` を実行する。`--users` で作った初期ロールは全員 REFRESH できる。
+  BREAKING CHANGE: 所有者以外が REFRESH していたマテリアライズドビューは、次の REFRESH で中身が所有者に見える行に変わる。更新前の中身は所有者に見えない行を含みうるので、更新の後に一度 REFRESH する。
+  BREAKING CHANGE: 所有者が本文の表・ビューの `SELECT` を持たないと、誰が REFRESH しても `42501` になる。所有者へ `GRANT SELECT` を実行する。所有者の権限の根拠が `--ddl-allowed-users` だけの場合は、所有者本人の REFRESH だけが通る。
+  複数のテナントで共有するマテリアライズドビューの所有者は、作成したテナントの分だけ記録される。ほかのテナントではこれまでどおり DDL 権限で REFRESH でき、実行者で評価する。テナントごとに `ALTER MATERIALIZED VIEW <名前> OWNER TO <ロール>` を実行すると、そのテナントでも上の規則になる。DDL 権限の無い所有者・`MAINTAIN` の保持者は、共有するマテリアライズドビューの `WITH NO DATA` を実行できない（`42501`）。実体化の文脈を注入しない埋め込み利用では、共有していなくても同じ。
 - 引用付きの `"current_date"`・`"current_time"`・`"current_timestamp"`・`"localtime"`・`"localtimestamp"` を、常に名前として読む（Issue #4636・SQL-37 ポインタ。範囲と PG17 との差は [datetime-scalar-functions.md](docs/design/datetime-scalar-functions.md)「実装記録（#4636）」）。同じ名前の表・別名・列は、SCHEMA 配下の表の作成と PL/pgSQL の変数名を含めて、ほかの名前と同じく扱う。裸の 5 語の読み方（値の位置は値、`GROUP BY`・`DISTINCT`・JOIN・`UPDATE ... FROM`・`MERGE` などの列名だけが入る位置は同名の列）は変えない。
   BREAKING CHANGE: 引用付きの名前が今日の日時の値として読まれていた文の結果が変わる（集合演算の枝・`UPDATE ... FROM`・`MERGE` の代入などは、同名の列を読む）。
   BREAKING CHANGE: 関数の本体などの保存済みの定義に引用付きの 5 語を書いていた場合も、開き直すと名前として読む。同名の列が無ければ、今日の値を返さず `42703` などになる。今日の値が要る定義は、引用を外して作り直す。
