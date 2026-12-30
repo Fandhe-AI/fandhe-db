@@ -667,8 +667,24 @@ fn handle(stream: TcpStream, peer: std::net::IpAddr, srv: &Server, pre_auth: Slo
     engine::log_stderr!("wire-server: replication: replica '{role}' disconnected ({reason})");
 }
 
+/// scoped スレッドの生成。`Scope::spawn` は OS がスレッドを作れないと panic する（`fail_fast` 導入下では
+/// プロセスごと終了する）ため使わない。[`stream_loop`] の ack 読み取り・監視が使う。
+fn spawn_scoped<'scope>(
+    scope: &'scope std::thread::Scope<'scope, '_>,
+    f: impl FnOnce() + Send + 'scope,
+) -> std::io::Result<()> {
+    #[cfg(test)]
+    if tests::spawn_should_fail() {
+        return Err(std::io::ErrorKind::WouldBlock.into());
+    }
+    std::thread::Builder::new()
+        .spawn_scoped(scope, f)
+        .map(|_| ())
+}
+
 /// 送信ループ。終了理由（運用者向けの固定語）を返す。ack の読み取りと監視を同じ接続の別スレッドで動かし、
-/// 抜けるときは必ず `shutdown` でそれらを止めてから返す。
+/// 抜けるときは必ず `shutdown` でそれらを止めてから返す。どちらかのスレッドを作れなければ、レコードを
+/// 送らずに接続を閉じる（監視なしでは確認応答の期限と遅れの上限を判定できないため）。
 #[allow(clippy::too_many_arguments)]
 fn stream_loop(
     reader: ConnReader,
@@ -699,9 +715,20 @@ fn stream_loop(
     };
     std::thread::scope(|scope| {
         let shared = &shared;
-        scope.spawn(move || read_acks(reader, ack_closer, shared, pin, version, standby));
-        scope.spawn(move || watchdog(watch_closer, core, shared, cfg));
-        let reason = send_records(&mut writer, core, cfg, applied, shared);
+        let started = spawn_scoped(scope, move || {
+            read_acks(reader, ack_closer, shared, pin, version, standby)
+        })
+        .and_then(|()| spawn_scoped(scope, move || watchdog(watch_closer, core, shared, cfg)));
+        let reason = match started {
+            Ok(()) => send_records(&mut writer, core, cfg, applied, shared),
+            Err(e) => {
+                engine::log_stderr!(
+                    "wire-server: replication: failed to spawn connection thread: {e}"
+                );
+                "could not start a connection thread"
+            }
+        };
+        // 作れた側は、監視は `done`、ack の読み取りはソケットの `shutdown` で止まる。
         shared.done.store(true, Ordering::Release);
         writer.shutdown();
         reason
@@ -887,6 +914,87 @@ pub fn spawn_server(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// [`spawn_scoped`] が失敗するまでに成功させる回数（`None` は注入なし）。呼び出し元
+        /// スレッドの TLS なので、並行するほかの試験へは影響しない。
+        static SPAWN_SUCCESSES_LEFT: std::cell::Cell<Option<usize>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn spawn_should_fail() -> bool {
+        match SPAWN_SUCCESSES_LEFT.get() {
+            None => false,
+            Some(0) => true,
+            Some(n) => {
+                SPAWN_SUCCESSES_LEFT.set(Some(n - 1));
+                false
+            }
+        }
+    }
+
+    /// `successes` 本だけ生成できる状態で [`stream_loop`] を動かし、接続が閉じて戻ることを確かめる。
+    fn assert_stream_loop_closes_on_spawn_failure(successes: usize) {
+        use crate::simple_query::temp_db;
+        use engine::kernel::CpuScalarProvider;
+        use std::sync::mpsc;
+
+        let db = temp_db::unique_db_path("replication-spawn-failure");
+        let _guard = temp_db::CleanupGuard(db.clone());
+        let mut storage = engine::storage::Storage::open(&db).expect("open storage");
+        storage.enable_change_log().expect("enable change log");
+        let core = Arc::new(EngineCore::from_storage(
+            storage,
+            Box::new(CpuScalarProvider),
+        ));
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let mut client = TcpStream::connect(listener.local_addr().expect("addr")).expect("connect");
+        client
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .expect("read timeout");
+        let (server, _) = listener.accept().expect("accept");
+
+        // ack の読み取りが止まらなければ `thread::scope` を抜けられないので、別スレッドで呼んで
+        // 有界に待つ。クライアントは閉じずに保ち、サーバー側の後始末だけで戻ることを見る。
+        let (tx, rx) = mpsc::channel();
+        let sender = std::thread::spawn(move || {
+            let cfg = ReplicationSettings {
+                bind: "127.0.0.1:0".parse().expect("bind addr"),
+                tls: None,
+                roles: ReplicationRoles::default(),
+                allow: Default::default(),
+                max_connections: 1,
+                max_unacked_bytes: 1024,
+                ack_timeout: Duration::from_secs(60),
+                max_lag_records: 1024,
+                sync: None,
+            };
+            let pin = core.pin_change_log_for_replica(0).expect("pin");
+            let (reader, writer) = replication_conn::plain(server).expect("split");
+            SPAWN_SUCCESSES_LEFT.set(Some(successes));
+            let reason = stream_loop(reader, writer, &core, &cfg, 0, &pin, PROTOCOL_VERSION, None);
+            tx.send(reason).expect("send reason");
+        });
+        let reason = rx.recv_timeout(Duration::from_secs(30));
+        let mut rest = Vec::new();
+        let closed = client.read_to_end(&mut rest);
+
+        assert_eq!(reason, Ok("could not start a connection thread"));
+        // DB を閉じ終えてから一時ファイルを消す。
+        sender.join().expect("stream thread");
+        assert_eq!(closed.expect("connection closed"), 0, "no record is sent");
+    }
+
+    #[test]
+    fn ack_reader_spawn_failure_closes_only_this_connection() {
+        assert_stream_loop_closes_on_spawn_failure(0);
+    }
+
+    #[test]
+    fn watchdog_spawn_failure_stops_the_ack_reader() {
+        assert_stream_loop_closes_on_spawn_failure(1);
+    }
 
     #[test]
     fn hello_parsing_enforces_shape() {
