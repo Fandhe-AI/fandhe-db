@@ -132,6 +132,11 @@ impl ColumnRef {
         }
     }
 
+    /// 引用なし・修飾なしで `word`（大小無視）と書かれた名前か。JOIN の `WHERE` の定数の語の判定に使う。
+    pub(crate) fn is_bare_word(&self, word: &str) -> bool {
+        self.qualifier.is_none() && !self.quoted_bool_word && self.name.eq_ignore_ascii_case(word)
+    }
+
     /// 引用付き `"true"`／`"false"` として読んだ列参照か。
     pub fn is_quoted_bool_word(&self) -> bool {
         self.quoted_bool_word

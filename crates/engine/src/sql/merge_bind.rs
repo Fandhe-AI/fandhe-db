@@ -429,6 +429,26 @@ pub(crate) fn bind_merge(
         MergeSource::Table(rel) => rel.clone(),
         MergeSource::Subquery { alias, .. } => TableRef::new(alias.clone()),
     };
+    // 元の本文が定数の語を読む文は、`MERGE` の条件が同じ語を列として読む形を拒否する。
+    if let MergeSource::Subquery {
+        query,
+        query_tokens,
+        ..
+    } = &stmt.source
+    {
+        let columns = input
+            .target_schema
+            .columns
+            .iter()
+            .chain(&input.source_schema.columns)
+            .map(|c| c.name.as_str())
+            .chain(input.source_visible.iter().flatten().map(String::as_str));
+        crate::sql::allowlist::reject_word_columns_around_constant_query(
+            query,
+            query_tokens,
+            columns,
+        )?;
+    }
     let target_visible = input.target_view.and_then(|v| v.view_columns.clone());
     let full = build_scope_with_target_visible(
         &stmt.target,

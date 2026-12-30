@@ -607,6 +607,14 @@ pub(crate) fn bind(
         stmt.columns.clone()
     };
     crate::sql::parser::check_insert_column_list_duplicates(&columns)?;
+    // 元の問い合わせが定数の語を読む文は、`ON CONFLICT`・`RETURNING` が同じ語を列として読む形を拒否する。
+    if stmt.on_conflict.is_some() || stmt.returning.is_some() {
+        crate::sql::allowlist::reject_word_columns_around_constant_query(
+            &stmt.query,
+            &stmt.query_tokens,
+            schema.columns.iter().map(|c| c.name.as_str()),
+        )?;
+    }
 
     let has_pseudo_id = schema.has_pseudo_id();
     let mut slots = Vec::with_capacity(columns.len());

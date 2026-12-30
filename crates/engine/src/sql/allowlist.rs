@@ -4489,8 +4489,58 @@ pub(crate) struct JoinAggregate {
 pub(crate) struct JoinBareWords {
     /// この JOIN を解析したトークンに現れる引用なしの `true`・`false`・`null`（出現ごと）。
     pub(crate) words: Vec<String>,
-    /// 文のどこか（派生表の本文と外側を含む）に定数の形があるか。無ければ検査しない。
+    /// 文のどこか（派生表の本文と外側を含む）の JOIN が定数を読むか。読まなければ検査しない。
     pub(crate) statement_has_constant: bool,
+}
+
+/// `WHERE` の最上位の `AND` の要素に、定数として読む語（裸の `true`・`<列> = null`）があるか。読み方は
+/// `sql::join::plan` の `resolve_constant_words` と同じ。
+fn where_has_constant(expr: &JoinWhereExpr) -> bool {
+    match expr {
+        JoinWhereExpr::And(children) => children.iter().any(where_has_constant),
+        JoinWhereExpr::Leaf(JoinWherePredicate::BoolColumn { column }) => {
+            column.is_bare_word("true")
+        }
+        JoinWhereExpr::Leaf(JoinWherePredicate::ColumnCompare { op, rhs, .. }) => {
+            *op == BinOp::Eq && rhs.is_bare_word("null")
+        }
+        _ => false,
+    }
+}
+
+/// 定数を読む JOIN を元にする文（`MERGE`・`INSERT ... SELECT`）の、外側の条件が同じ語を列として読むのを防ぐ。
+/// `columns`（書き込み先と元の列名）に `true`・`false`・`null` があれば `42703` にする。外側の条件は定数の語を
+/// 読まないため、位置を区別せず列名だけで拒否する。
+pub(crate) fn reject_word_columns_around_constant_query<'c>(
+    query: &Statement,
+    query_tokens: &[Token],
+    mut columns: impl Iterator<Item = &'c str>,
+) -> Result<(), SqlSurfaceError> {
+    let reads_constant = match query {
+        Statement::Join(join) => join_tree_has_constant(join),
+        // JOIN を内側に持つほかの形（集合演算など）は、字句で広めに判定する（拒否側に倒す）。
+        _ => {
+            let has = |word: &str| {
+                query_tokens
+                    .iter()
+                    .any(|t| matches!(t, Token::Ident(w) if w.eq_ignore_ascii_case(word)))
+            };
+            has("join") && (has("true") || has("null"))
+        }
+    };
+    if !reads_constant {
+        return Ok(());
+    }
+    match columns.find(|c| {
+        ["true", "false", "null"]
+            .iter()
+            .any(|w| c.eq_ignore_ascii_case(w))
+    }) {
+        Some(name) => Err(SqlSurfaceError::UndefinedColumn {
+            name: name.to_string(),
+        }),
+        None => Ok(()),
+    }
 }
 
 /// `join` と、派生表・CTE の本文の JOIN のどれかに定数の形があるか。
@@ -25420,64 +25470,23 @@ impl<'a> Parser<'a> {
     /// `rel := <table_ident> [[AS] <alias_ident>]`。別名は予約文脈語
     /// （[`JOIN_RESERVED_ALIAS_WORDS`]）を大小無視で拒否する（`ON`・`WHERE` 等を
     /// 別名として誤って消費しない）。
-    /// この JOIN を解析したトークンに現れる引用なしの `true`・`false`・`null` と、定数の形
-    /// （[`Self::is_constant_candidate`]）の有無。
-    fn bare_constant_words(&self) -> JoinBareWords {
-        let mut in_on = false;
-        let mut out = JoinBareWords::default();
-        for (i, t) in self.tokens.iter().enumerate() {
-            match t {
-                Token::Keyword(Keyword::Where) => in_on = false,
-                Token::Ident(w) if w.eq_ignore_ascii_case("ON") => in_on = true,
+    /// このパーサーのトークンに現れる引用なしの `true`・`false`・`null`（出現ごと）。
+    fn bare_constant_words(&self) -> Vec<String> {
+        self.tokens
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| match t {
                 Token::Ident(w)
                     if !self.is_quoted_at(i)
                         && ["true", "false", "null"]
                             .iter()
                             .any(|c| w.eq_ignore_ascii_case(c)) =>
                 {
-                    out.statement_has_constant |= !in_on && self.is_constant_candidate(i, w);
-                    out.words.push(w.clone());
+                    Some(w.clone())
                 }
-                _ => {}
-            }
-        }
-        out
-    }
-
-    /// 位置 `i` の語が、定数の形（`WHERE`・`AND` の直後の `true`、または `<列> = null`。間の `(` は読み飛ばす）か。
-    /// 束縛段が定数として読む位置を含む広めの判定で、括弧の中なども当たる（拒否側に倒す）。
-    fn is_constant_candidate(&self, i: usize, word: &str) -> bool {
-        let starts_term = |mut at: usize| loop {
-            let Some(before) = at.checked_sub(1) else {
-                return false;
-            };
-            match self.tokens.get(before) {
-                Some(Token::Punct('(')) => at = before,
-                t => {
-                    return matches!(t, Some(Token::Keyword(Keyword::Where | Keyword::And)));
-                }
-            }
-        };
-        if word.eq_ignore_ascii_case("true") {
-            return starts_term(i);
-        }
-        if !word.eq_ignore_ascii_case("null") {
-            return false;
-        }
-        let (Some(operator), Some(column)) = (i.checked_sub(1), i.checked_sub(2)) else {
-            return false;
-        };
-        matches!(self.tokens.get(operator), Some(Token::Punct('=')))
-            && matches!(
-                self.tokens.get(column),
-                Some(
-                    Token::Ident(_)
-                        | Token::QualifiedIdent { .. }
-                        | Token::QuotedNull(_)
-                        | Token::QuotedBoolWord(_)
-                )
-            )
-            && starts_term(column)
+                _ => None,
+            })
+            .collect()
     }
 
     fn parse_join_relation(&mut self) -> Result<TableRef, SqlSurfaceError> {
@@ -27808,13 +27817,17 @@ fn parse_join_syntax(
     let offset = p.parse_optional_offset()?.unwrap_or(0);
     p.expect_end_of_statement()?;
 
+    let where_constants = Some(JoinBareWords {
+        words: p.bare_constant_words(),
+        statement_has_constant: where_clause.as_deref().is_some_and(where_has_constant),
+    });
     Ok(ValidatedJoin {
         relations,
         steps,
         projection,
         column_aliases,
         where_clause,
-        where_constants: Some(p.bare_constant_words()),
+        where_constants,
         order_by,
         aggregate,
         limit,

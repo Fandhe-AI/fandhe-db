@@ -708,11 +708,6 @@ fn resolve_constant_words(
     expr: &JoinWhereExpr,
     words: &mut Vec<&str>,
 ) -> Result<JoinWhereExpr, SqlSurfaceError> {
-    let is_bare = |column: &ColumnRef, word: &str| {
-        column.qualifier().is_none()
-            && !column.is_quoted_bool_word()
-            && column.name().eq_ignore_ascii_case(word)
-    };
     let mut consume = |word: &str| {
         if let Some(i) = words.iter().position(|w| *w == word) {
             words.swap_remove(i);
@@ -724,12 +719,12 @@ fn resolve_constant_words(
     for c in conjuncts {
         match c {
             JoinWhereExpr::Leaf(JoinWherePredicate::BoolColumn { column })
-                if is_bare(column, "true") =>
+                if column.is_bare_word("true") =>
             {
                 consume(column.name());
             }
             JoinWhereExpr::Leaf(JoinWherePredicate::BoolColumn { column })
-                if is_bare(column, "false") =>
+                if column.is_bare_word("false") =>
             {
                 return Err(SqlSurfaceError::UndefinedColumn {
                     name: column.name().to_string(),
@@ -739,7 +734,7 @@ fn resolve_constant_words(
                 lhs,
                 op: BinOp::Eq,
                 rhs,
-            }) if is_bare(rhs, "null") => {
+            }) if rhs.is_bare_word("null") => {
                 consume(rhs.name());
                 out.push(JoinWhereExpr::Leaf(JoinWherePredicate::ColumnCompare {
                     lhs: lhs.clone(),

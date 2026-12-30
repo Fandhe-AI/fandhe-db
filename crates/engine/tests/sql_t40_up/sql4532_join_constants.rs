@@ -475,3 +475,74 @@ fn constant_conjuncts_keep_privileges_and_row_policies() {
         );
     }
 }
+
+/// 定数を読む文の外側（`JOIN` の外）の条件が、同じ語を列として読む形は拒否し、何も書き換えない。
+// tracked: #4532
+#[test]
+fn enclosing_statements_never_read_the_words_as_columns() {
+    let (core, _g) = world("sql4532-const-enclosing");
+    for q in [
+        "CREATE TABLE ga (id BIGINT PRIMARY KEY, s TEXT)",
+        "INSERT INTO ga (id, s) VALUES (1, 'x'), (2, 'y')",
+        "CREATE TABLE gb (id BIGINT PRIMARY KEY)",
+        "INSERT INTO gb (id) VALUES (1), (2)",
+        "CREATE TABLE gq (id BIGINT PRIMARY KEY, s TEXT, \"true\" BOOLEAN)",
+        "INSERT INTO gq (id, s, \"true\") VALUES (1, 'x', false), (2, 'y', true)",
+    ] {
+        auto(&core, "alice", q);
+    }
+    let src = "SELECT a.id AS i FROM ga AS a JOIN gb AS b ON a.id = b.id WHERE true";
+    let both = "rows [[SignedInteger(1), Text(\"x\")], [SignedInteger(2), Text(\"y\")]]";
+    for (n, template) in [
+        "MERGE INTO {t} AS t USING ({src}) AS q ON t.id = q.i AND t.s = null WHEN MATCHED THEN DELETE",
+        "MERGE INTO {t} AS t USING ({src}) AS q ON t.id = q.i AND (t.s = 'y' OR true) WHEN MATCHED THEN DELETE",
+        "MERGE INTO {t} AS t USING ({src}) AS q ON t.id = q.i WHEN MATCHED AND (t.s = 'y' OR true) THEN DELETE",
+        "INSERT INTO {t} (id, s) SELECT a.id, a.s FROM ga AS a JOIN gb AS b ON a.id = b.id WHERE true \
+         ON CONFLICT (id) DO UPDATE SET s = 'z' WHERE {t}.s = null",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let t = format!("gt{n}");
+        auto(
+            &core,
+            "alice",
+            &format!("CREATE TABLE {t} (id BIGINT PRIMARY KEY, s TEXT, \"null\" TEXT, \"true\" BOOLEAN)"),
+        );
+        auto(
+            &core,
+            "alice",
+            &format!("INSERT INTO {t} (id, s, \"null\", \"true\") VALUES (1, 'x', 'x', false), (2, 'y', 'q', true)"),
+        );
+        let sql = format!(
+            "{} USING OPERATION_ID 'e{n}'",
+            template.replace("{t}", &t).replace("{src}", src)
+        );
+        let out = run(&core, &sql);
+        assert!(out.starts_with("42703|"), "{sql}: {out}");
+        assert_eq!(run(&core, &format!("SELECT id, s FROM {t} ORDER BY id")), both, "{sql}");
+    }
+    // 定数を最上位で読まない文は `main` と同じに読む（`OR` の下の `AND true` は定数の語にならない）。
+    auto(
+        &core,
+        "alice",
+        "CREATE TABLE go (id BIGINT PRIMARY KEY, \"on\" TEXT, \"true\" BOOLEAN)",
+    );
+    auto(
+        &core,
+        "alice",
+        "INSERT INTO go (id, \"on\", \"true\") VALUES (1, 'x', false), (2, 'y', true)",
+    );
+    let from = "SELECT q.id FROM go AS q JOIN ga AS a ON a.id = q.id WHERE";
+    let out = run(
+        &core,
+        &format!("{from} a.s = 'x' OR a.s = 'y' AND true ORDER BY q.id"),
+    );
+    assert_eq!(out, "rows [[SignedInteger(1)], [SignedInteger(2)]]");
+    // 列 `"on"` があっても、定数の判定は `ON` 句と取り違えない。
+    let out = run(
+        &core,
+        &format!("{from} \"on\" = 'x' AND true AND (a.s = 'y' OR true)"),
+    );
+    assert!(out.starts_with("42703|"), "{out}");
+}

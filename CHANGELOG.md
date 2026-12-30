@@ -11,7 +11,7 @@
 
 - JOIN を含む `SELECT` の `WHERE` の最上位の `AND` の要素で、定数 `true` と `<列> = NULL` を受理した（Issue #4532・SQL-67 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P9 の実装（#4532）」）。引用付きの `"true"`・`"false"`・`"null"` は列参照のまま。公開 API の変更はない。
   BREAKING CHANGE: この位置の裸の `true`・`<列> = null` は、列 `"true"`・`"null"` がある表でもその列を読まず定数になる。裸の `false` は列 `"false"` がある表でも `42703` になる。
-  BREAKING CHANGE: `WHERE`・`AND` の直後の裸の `true` か `<列> = null` を持つ文で、JOIN が同じ 3 語を列として読む位置が残る場合は `42703` になる。
+  BREAKING CHANGE: 定数を読む文に、同じ 3 語を列として読む位置が残る場合（`MERGE` などの外側の条件を含む）は `42703` になる。
   BREAKING CHANGE: これらの定数を含む文は `42703` から結果を返すようになる。
 - 論理ダンプの形式を `v3` にし、`CHECK`・式索引・部分索引・行ポリシーの計算の仕方（計算の版）をダンプと復元で保つようにした（Issue #4647・RECOVER-16 ポインタ。[logical-dump.md](docs/design/logical-dump.md) §16）。`v2` のダンプはこれまでどおり復元でき、定義はすべてこれまでと同じ倍精度で計算する。
   BREAKING CHANGE: `dump` が書くファイルの見出しは `v3` になる。以前の版の `dump-restore` は `v3` を終了コード 4 で拒否し、何も公開しない。以前の版で復元する予定のダンプは、以前の版で取る。

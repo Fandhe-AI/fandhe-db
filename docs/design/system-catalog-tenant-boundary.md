@@ -745,9 +745,10 @@ pgjdbc の `TypeInfoCache`（REL42.7.8、`TypeInfoCache.java` の L253-266・L41
 | 派生表と実表を JOIN する文の `$n` の比較相手の列が、文字列系でも整数でもない実表の列（`BOOLEAN` など。1 つの実表だけが持つ列） | 受理 | `42601` |
 | 派生表と実表を JOIN する文の `$n` の比較相手の列名が曖昧 | Parse で `42702` | Parse は成功し、Describe・Execute で `42702` |
 | JOIN の `WHERE` の定数 `false`・`NULL`、`<列> < NULL`、`true = true`、`NULL = <列>` | 受理 | `42703` |
-| 定数の形が無い JOIN の文の裸の `true`・`false`・`null`（`OR` の下・`ON`・`null = <列>`。同名の列がある表） | 定数 | 列 |
-| `"true"`・`"false"`・`"null"` という列がある表で、定数の形を持つ JOIN の文に同じ語がほかの位置にもある（真偽値の比較の `true` なども含む） | 受理 | `42703` |
+| 定数を読まない文の裸の `true`・`false`・`null`（`OR` の下・`ON`・`null = <列>`。同名の列がある表） | 定数 | 列 |
+| `"true"`・`"false"`・`"null"` という列がある表で、定数を読む文に同じ語がほかの位置にもある（真偽値の比較の `true` なども含む） | 受理 | `42703` |
 | JOIN の `WHERE` の `OR` の下の `true`・`<列> = NULL` | 受理 | `42703`（整数の等値を併せ持つと `42601`） |
+| `true`・`false`・`null` という列がある表を書き込み先か元にする、定数を読む JOIN からの `MERGE`・`INSERT ... SELECT ... ON CONFLICT`／`RETURNING` | 受理 | `42703` |
 | `ON`・結合 DML（`UPDATE ... FROM`・`DELETE ... USING`）・`MERGE` の条件の `true`・`<列> = NULL` | 受理 | `42703`・`42601` |
 | JOIN の `WHERE` の `timestamptz`・`time`・`interval`・`character(n)`・`jsonb`・配列の実表の列の `= NULL` | 該当なし | `42601` |
 | 派生表を含む文の、下の受理位置以外の `$n`（`LIKE $n`・`IN ($n)`・`$n::型`・修飾した派生表の列との比較・単一表を本文に持つ派生表・外側と本文の混在） | 受理 | `42601` |
@@ -778,10 +779,11 @@ pgjdbc の `TypeInfoCache`（REL42.7.8、`TypeInfoCache.java` の L253-266・L41
   - 裸の `true`・`false`・`<列> = null` は PostgreSQL と同じく、同名の列があっても定数の語として読む。保存した定義や
     準備済み文の意味が、列の追加で変わらない。列 `"true"`・`"null"` がある表の `WHERE true`・`<列> = null` は、
     以前はその列を読んでいた。
-  - 文のどこかに定数の形（`ON` の外の `WHERE`・`AND` の直後の `true`、`<列> = null`）がある場合、JOIN の束縛は、定数
-    として読まなかった裸の `true`・`false`・`null` が結合する表の列に解決できると、文全体を `42703` にする。定数を
-    持たない外側の JOIN も同じ。同じ文の中で語の読み方が分かれ、PostgreSQL と違う行を返す（`MERGE` では行を消す）
-    ことを防ぐ。定数の形の判定と語の数え方は字句の並びで行い、位置は区別しない（拒否側に倒す）。
+  - 文のどれかの JOIN（派生表の本文と外側を含む）が定数を読む場合、各 JOIN の束縛は、定数として読まなかった裸の
+    `true`・`false`・`null` が結合する表の列に解決できると、文全体を `42703` にする。同じ文の中で語の読み方が
+    分かれ、PostgreSQL と違う行を返すことを防ぐ。語は位置を区別せず字句で数える（拒否側に倒す）。
+  - 定数を読む JOIN を元にする `MERGE` と、`ON CONFLICT`・`RETURNING` を持つ `INSERT ... SELECT` は、書き込み先か元に
+    `true`・`false`・`null` という名前の列があれば `42703` にする。外側の条件は定数の語を読まないため。
   - `false`・裸の `NULL` は、列を持たない不成立の条件を結合の計画が表せないため受理しない（裸の `false` は同名の
     列があっても `42703`）。
   - `OR` の下、`ON`、結合 DML・`MERGE` の条件は変えない。
