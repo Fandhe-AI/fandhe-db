@@ -4869,6 +4869,7 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: `crates/engine/tests/sql_t40_up/sql4620_quoted_keyword_{columns,names}.rs`・`sql4620_quoted_relation_names.rs`・`sql4620_quoted_reserved_positions.rs`・`crates/engine/src/core/view_stored_quoted_keyword_tests.rs`・`crates/wire-server/tests/wire_sql/wire_quoted_keyword_columns.rs`。
 - PG17 照合: `scripts/pg17_compare/quoted_keyword_columns/`。
 - 残る拒否の受け皿は #4620（設計記録の「残る拒否」「残る誤読」）。
+- 列名が `user` などのマテリアライズドビューのダンプ: 印を外した本文の確認を、引用を付けた後の文面で行う（[logical-dump.md](logical-dump.md) §15.8。テスト: `dump_cli.rs` の `dump_round_trip_restores_matviews_with_session_value_names`）。
 
 ## Issue #4621: 単一表の整数の式キーを整数除算で計算する（SQL-25・SQL-26・SQL-42 のポインタ）
 

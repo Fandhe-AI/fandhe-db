@@ -594,6 +594,16 @@ pub(super) fn render_create_view<E>(
     Ok(s)
 }
 
+/// マテリアライズド VIEW の保存本文から、復元で作り直しても同じ意味になる本文を作る（表名は内部キーのまま）。
+/// 復元はコメントを含む文を拒否するので、内部の印は書かない。同じ意味かは、語へ引用を付けた後の文面で確かめる
+/// （Issue #4620）。日時の語は、裸のままで同じ意味なら裸で書く。どの文面でも確かめられなければ `None`。
+pub(super) fn matview_body_for_restore(stored: &str) -> Option<String> {
+    let quotes: [fn(&str) -> String; 2] = [quote_session_names, quote_check_names];
+    quotes
+        .into_iter()
+        .find_map(|quote| crate::sql::lexer::unmarked_matview_body(stored, quote))
+}
+
 /// マテリアライズド VIEW 1 件の `CREATE MATERIALIZED VIEW ... WITH NO DATA` 文を作る。実体は運ばず、
 /// 復元後の再計算（論理ダンプだけが出す `REFRESH`。`object::export_matview_refreshes`）で
 /// 作り直す（Issue #3097）。
@@ -602,14 +612,13 @@ pub(super) fn render_create_materialized_view<E>(
     key: &str,
     def: &MaterializedViewDef,
 ) -> Result<String, SchemaDdlError<E>> {
-    // 復元はコメントを含む文を拒否するので、保存本文の内部の印は書かない。
-    let body = crate::sql::lexer::unmarked_matview_body(&def.body_sql).ok_or_else(|| {
+    let body = matview_body_for_restore(&def.body_sql).ok_or_else(|| {
         unsupported(
             "materialized view",
             "stored body cannot be restored with the same meaning",
         )
     })?;
-    let body = ctx.namer.externalize::<E>("materialized view", body)?;
+    let body = ctx.namer.externalize::<E>("materialized view", &body)?;
     let body = view_body_for_restore(body);
     let mut s = String::from("CREATE MATERIALIZED VIEW ");
     s.push_str(&ctx.namer.qualified_required::<E>(key)?);
