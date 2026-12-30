@@ -86,15 +86,6 @@ fn table(core: &EngineCore, sql: &str) -> String {
     rows_text(&query(core, "t1", sql))
 }
 
-/// 成功なら結果、失敗ならエラーコード（複数の文の差をまとめて示す試験で使う）。
-fn outcome_text(core: &EngineCore, sql: &str) -> String {
-    match run(core, "t1", sql) {
-        Ok(SqlOutcome::Query(r)) => rows_text(&r),
-        Ok(other) => format!("{other:?}"),
-        Err(e) => e.wire_code().to_string(),
-    }
-}
-
 fn ids_as(core: &EngineCore, tenant: &str, sql: &str) -> Vec<u64> {
     query(core, tenant, sql).rows.iter().map(|r| r.id).collect()
 }
@@ -330,7 +321,8 @@ fn having_over_pseudo_id_aggregates_keeps_float_binding() {
     assert_eq!(table(&core, &sql("1")), "");
 }
 
-/// 集計の値と、公告する型（PostgreSQL 17 の実測）。Describe と実行の列も一致する。
+/// 集計の値と、公告する型。`smallint`・`integer` の式は PostgreSQL 17 の実測どおり、`bigint` と浮動小数の
+/// 式は倍精度のまま。Describe と実行の列も一致する。
 #[test]
 fn aggregate_arguments_have_postgres_types_and_values() {
     let (core, _g) = setup("sql4647-agg");
@@ -338,31 +330,30 @@ fn aggregate_arguments_have_postgres_types_and_values() {
     let bigint = |c: &ColumnType| *c == ColumnType::BigInt;
     let int = |c: &ColumnType| *c == ColumnType::Integer;
     let small = |c: &ColumnType| *c == ColumnType::SmallInt;
-    let real = |c: &ColumnType| *c == ColumnType::Real;
     let double = |c: &ColumnType| *c == ColumnType::Double;
     type TypeCheck<'a> = &'a dyn Fn(&ColumnType) -> bool;
     let cases: [(&str, &str, TypeCheck<'_>); 28] = [
         ("sum(a / 2)", "3", &bigint),
-        ("sum(b / 2)", "3", &numeric),
+        ("sum(b / 2)", "3", &double),
         ("sum(s + s)", "14", &bigint),
-        ("sum(f + f)", "14", &real),
+        ("sum(f + f)", "14", &double),
         ("sum(d / 2)", "3.5", &double),
         ("avg(a / 2)", "0.42857142857142857143", &numeric),
-        ("avg(b / 2)", "0.42857142857142857143", &numeric),
+        ("avg(b / 2)", "0.42857142857142855", &double),
         ("avg(f + f)", "2", &double),
         ("min(a / 2)", "-1", &int),
         ("max(a / 2)", "2", &int),
-        ("min(b / 2)", "-1", &bigint),
+        ("min(b / 2)", "-1", &double),
         ("max(s + s)", "10", &small),
-        ("max(f + f)", "10", &real),
+        ("max(f + f)", "10", &double),
         ("max(d / 2)", "2.5", &double),
         ("count(a / 2)", "7", &bigint),
         ("count(DISTINCT a / 2)", "4", &bigint),
         ("sum(DISTINCT a / 2)", "2", &bigint),
         ("avg(DISTINCT a / 2)", "0.50000000000000000000", &numeric),
-        ("sum(DISTINCT b / 2)", "2", &numeric),
+        ("sum(DISTINCT b / 2)", "2", &double),
         ("variance(a / 2)", "0.95238095238095238095", &numeric),
-        ("var_pop(b / 2)", "0.81632653061224489796", &numeric),
+        ("var_pop(b / 2)", "0.8163265306122449", &double),
         ("sum(1)", "8", &bigint),
         ("sum(abs(a))", "15", &bigint),
         ("sum(COALESCE(a, 7))", "14", &bigint),
@@ -494,9 +485,7 @@ fn expressions_over_numeric_aggregates_stay_accepted() {
     ] {
         assert_eq!(table(&core, sql), expected, "{sql}");
     }
-    // 投影だけで使う形は PostgreSQL と同じ numeric。
-    let r = query(&core, "t1", "SELECT sum(b * 2) / 4 FROM t");
-    assert_eq!(show(&r.rows[0].cells[0]), "3.5000000000000000");
+    assert_eq!(table(&core, "SELECT sum(b * 2) / 4 FROM t"), "3.5");
 }
 
 /// ゼロ除算は `22012`、型の範囲外は `22003`。応答に行の値を含めない。
@@ -694,10 +683,10 @@ fn replayed_operations_are_not_applied_twice() {
     assert_eq!(ids(&core, "n = 1"), vec![1, 2]);
 }
 
-/// UDF 呼び出しの結果の型は展開後の本体だけから決める。実引数の並びから決めると、本体の最上位が
-/// `abs`・`greatest`・`least` のとき、別の引数の型で除算して浮動小数の値を切り捨てる。
+/// 本体の最上位が `abs`・`greatest`・`least` の UDF の結果を、実引数の並びから整数とみなさない
+/// （別の引数の型で除算すると、浮動小数の値を切り捨てる）。
 #[test]
-fn udf_results_take_their_type_from_the_expanded_body() {
+fn udf_bodies_do_not_borrow_the_type_of_another_argument() {
     let (core, _g) = setup("sql4647-udf-kind");
     // `CREATE FUNCTION` の定義はセッションに閉じるため、1 つのセッションで続けて実行する。
     let mut s = SessionState::default();
@@ -809,82 +798,316 @@ fn udf_results_take_their_type_from_the_expanded_body() {
     );
 }
 
-/// 2^53 と 2^53 + 1 になる 2 つのグループ。倍精度では同じ値になる。
-fn setup_wide_sums(label: &str) -> (EngineCore, CleanupGuard) {
-    let (core, g) = setup(label);
-    for sql in [
-        "CREATE TABLE k (id int PRIMARY KEY, g int, b bigint, d double precision)",
-        "INSERT INTO k VALUES (1, 1, 9007199254740991, 1.5), (2, 1, 2, 1.5), \
-         (3, 2, 9007199254740991, 2.5), (4, 2, 1, 2.5)",
-    ] {
-        ok(&core, "t1", sql);
+/// 1 つのセッションで `setup` を実行し、`cases` の結果（失敗はエラーコード）を照合する。
+fn check_in_session(core: &EngineCore, setup: &[&str], cases: &[(&str, &str)]) {
+    let mut s = SessionState::default();
+    s.allow_ddl();
+    let mut exec = |sql: &str| {
+        core.execute_sql_in_session(&ctx_for("t1"), &mut s, sql)
+            .map_err(|e| e.wire_code().to_string())
+    };
+    for sql in setup {
+        exec(sql).unwrap_or_else(|e| panic!("{sql:?} should succeed: {e}"));
     }
-    (core, g)
-}
-
-/// numeric を返す集計の式は、並べ替えも比較も倍精度へ丸めずに行う。
-#[test]
-fn numeric_group_expressions_compare_without_rounding() {
-    let (core, _g) = setup_wide_sums("sql4647-wide-sums");
     let mut wrong = Vec::new();
-    let mut check = |sql: &str, got: String, expected: &str| {
-        if got != expected {
+    for (sql, expected) in cases {
+        let got = match exec(sql) {
+            Ok(SqlOutcome::Query(r)) => rows_text(&r),
+            Ok(_) => "ok".to_string(),
+            Err(code) => code,
+        };
+        if got != *expected {
             wrong.push(format!("{sql}: got {got}, want {expected}"));
         }
-    };
-    for key in ["2", "sum(b + 0) + 0", "sum(b + 0) * 1 - 5"] {
-        for (dir, expected) in [("", "2|1"), (" DESC", "1|2")] {
-            let sql =
-                format!("SELECT g, sum(b + 0) + 0 AS s FROM k GROUP BY g ORDER BY {key}{dir}");
-            let got = table(&core, &sql);
-            let groups: Vec<&str> = got.split('|').map(|r| &r[..1]).collect();
-            check(&sql, groups.join("|"), expected);
-        }
-    }
-    for (having, expected) in [
-        ("sum(b + 0) > 9007199254740992", "1"),
-        ("sum(b + 0) + 0 > 9007199254740992", "1"),
-        ("sum(b + 0) + 0 = 9007199254740993", "1"),
-        ("9007199254740993 = sum(b + 0) + 0", "1"),
-        ("sum(b + 0) = '9007199254740993'", "1"),
-        ("sum(b + 0) - 9007199254740992 > 0", "1"),
-        ("sum(b + 0) > max(b) + 1", "1"),
-        ("sum(b + 0) / 2 > 4503599627370496", "1"),
-        ("abs(sum(b + 0)) > 9007199254740992", "1"),
-        ("greatest(sum(b + 0), 0) > 9007199254740992", "1"),
-        ("nullif(sum(b + 0), 9007199254740992) > 0", "1"),
-        ("coalesce(sum(b + 0), 0) > 9007199254740992", "1"),
-        (
-            "CASE WHEN sum(b + 0) > 9007199254740992 THEN 1.5 ELSE max(d) END = 1.5",
-            "1",
-        ),
-        (
-            "least(sum(b + 0), 9007199254740993) > 9007199254740992",
-            "1",
-        ),
-        ("round(sum(b + 0), 0) > 9007199254740992", "1"),
-        // 倍精度と比べるときは PostgreSQL と同じく倍精度で比べる。
-        ("sum(b + 0) > max(d)", "1|2"),
-    ] {
-        let sql = format!("SELECT g FROM k GROUP BY g HAVING {having} ORDER BY g");
-        check(&sql, outcome_text(&core, &sql), expected);
-    }
-    for (item, expected) in [
-        (
-            "CASE WHEN sum(b + 0) > 9007199254740992 THEN 'y' ELSE 'n' END",
-            "y|n",
-        ),
-        (
-            "CASE WHEN sum(b + 0) > 9007199254740992 THEN max(d) ELSE 0 END",
-            "1.5|0",
-        ),
-        (
-            "nullif(sum(b + 0), 9007199254740992)",
-            "9007199254740993|NULL",
-        ),
-    ] {
-        let sql = format!("SELECT {item} FROM k GROUP BY g ORDER BY g");
-        check(&sql, outcome_text(&core, &sql), expected);
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// 条件・集計の引数での UDF の結果は `RETURNS` の宣言型、宣言が無ければ倍精度。引数・戻り値の値を
+/// 変えない型変換は展開後の式に残らないため、列の型から整数とみなさない（`a = 3` の `f(a) / 2` は 1.5）。
+#[test]
+fn udf_results_use_the_declared_type_or_double() {
+    let (core, _g) = setup("sql4647-udf-declared");
+    let setup = [
+        "CREATE TABLE w (id int PRIMARY KEY, a int, r real)",
+        "INSERT INTO w VALUES (1, 3, 3), (2, 2, 2), (3, 9, 9)",
+        "CREATE FUNCTION mag(x) AS abs(x)",
+        "CREATE FUNCTION f(x double precision) AS x",
+        "CREATE FUNCTION fr(x real) AS x",
+        "CREATE FUNCTION i(x int) AS x",
+        "CREATE FUNCTION r(x int) RETURNS double precision AS x",
+        "CREATE FUNCTION rr(x int) RETURNS real AS x",
+        "CREATE FUNCTION ri(x int) RETURNS int AS x",
+        "CREATE FUNCTION rb(x int) RETURNS bigint AS abs(x)",
+        "CREATE FUNCTION nested(x int) RETURNS double precision AS ri(x)",
+        "CREATE FUNCTION gap(x, y) AS abs(1 - x)",
+    ];
+    let mut cases = Vec::new();
+    // 倍精度・単精度として割る呼び出しと、整数として割る呼び出し。
+    for (call, integer) in [
+        ("mag(CAST(a AS double precision))", false),
+        ("mag(CAST(a AS real))", false),
+        ("mag(a)", false),
+        ("mag(r)", false),
+        ("f(a)", false),
+        ("f(r)", false),
+        ("fr(a)", false),
+        ("i(a)", false),
+        ("r(a)", false),
+        ("rr(a)", false),
+        ("nested(a)", false),
+        ("f(ri(a))", false),
+        ("f(f(a))", false),
+        ("i(i(a))", false),
+        ("coalesce(r(a), 0)", false),
+        ("abs(f(a))", false),
+        ("ri(a)", true),
+        ("rb(a)", true),
+        ("ri(ri(a))", true),
+        ("ri(i(a))", true),
+        ("greatest(ri(a), 0)", true),
+    ] {
+        let (rows, sum, big) = if integer {
+            ("1|2", "6", "3")
+        } else {
+            ("2", "7", "3")
+        };
+        let filtered = if integer { "2" } else { "1" };
+        cases.extend([
+            (
+                format!("SELECT id FROM w WHERE {call} / 2 = 1 ORDER BY id"),
+                rows,
+            ),
+            (format!("SELECT sum({call} / 2) FROM w"), sum),
+            (
+                format!("SELECT count(*) FILTER (WHERE {call} / 2 = 1) FROM w"),
+                filtered,
+            ),
+            (
+                format!("SELECT count(*) FROM w HAVING sum({call} / 2) = {sum}"),
+                big,
+            ),
+        ]);
+    }
+    for (sql, expected) in [
+        (
+            "SELECT id FROM w GROUP BY id HAVING f(max(a)) / 2 = 1.5",
+            "1",
+        ),
+        (
+            "SELECT id FROM w GROUP BY id HAVING r(max(a)) / 2 = 1.5",
+            "1",
+        ),
+        (
+            "SELECT id FROM w GROUP BY id HAVING ri(max(a)) / 2 = 1 ORDER BY id",
+            "1|2",
+        ),
+        // 算術の計算を決めない位置（変換・配列の添字・別の関数の引数）では、展開後の種別で受理する。
+        (
+            "SELECT id FROM w WHERE CAST(f(a) AS text) = '3' OR CAST(coalesce(i(a), 0) AS int) = 2 ORDER BY id",
+            "1|2",
+        ),
+        (
+            "SELECT string_agg(CAST(mag(a) AS text), ',' ORDER BY id) FROM w",
+            "3,2,9",
+        ),
+        (
+            "SELECT id FROM w WHERE CAST(f(a) AS int) / 2 = 1 ORDER BY id",
+            "1|2",
+        ),
+        ("SELECT sum(CAST(r(a) AS bigint)) FROM w", "14"),
+        ("SELECT id FROM w WHERE (ARRAY[1, 2, 3])[i(a)] = 3", "1"),
+        ("SELECT id FROM w WHERE f(a) % 2 = 1 ORDER BY id", "1|3"),
+        ("SELECT id FROM w WHERE (f(a) / 2) % 2 = 1", "42883"),
+        // 投影の計算はこれまでどおり。
+        (
+            "SELECT mag(CAST(a AS double precision)) / 2 FROM w ORDER BY id",
+            "1.5|1|4.5",
+        ),
+        ("SELECT mag(a) / 2 FROM w ORDER BY id", "1|1|4"),
+        (
+            "SELECT gap(CAST(r AS int), 1) / 2 FROM w ORDER BY id",
+            "1|0|4",
+        ),
+        (
+            "SELECT gap(CAST(r AS int), 1) % 2 FROM w ORDER BY id",
+            "0|1|0",
+        ),
+        // 整数でない行を整数の除算で選ばない。
+        ("DELETE FROM w WHERE f(a) / 2 = 1", "ok"),
+        ("SELECT id FROM w ORDER BY id", "1|3"),
+        ("UPDATE w SET r = 0 WHERE r(a) / 2 = 1.5", "ok"),
+        (
+            "DELETE FROM w WHERE mag(CAST(a AS double precision)) / 2 = 4",
+            "ok",
+        ),
+        ("SELECT id, r FROM w ORDER BY id", "1,0|3,9"),
+    ] {
+        cases.push((sql.to_string(), expected));
+    }
+    let cases: Vec<(&str, &str)> = cases.iter().map(|(q, e)| (q.as_str(), *e)).collect();
+    check_in_session(&core, &setup, &cases);
+}
+
+/// 式引数の集計を読む式は、普通の大きさの値で桁あふれにならず、比較・条件式・関数に使える。整数の
+/// 計算にするのは `sum`・`min`・`max` を読む式だけ。
+#[test]
+fn expressions_over_expression_aggregates_do_not_overflow_or_reject() {
+    let (core, _g) = setup("sql4647-agg-exprs");
+    let setup = [
+        "CREATE TABLE q (id int PRIMARY KEY, g int, a int, b bigint)",
+        "INSERT INTO q VALUES (1, 1, 5000, 5000), (2, 1, 5000, 5000), (3, 1, 5000, 5000), \
+         (4, 2, 3, 3), (5, 2, 4, 4)",
+    ];
+    let mut cases = Vec::new();
+    for (expr, value) in [
+        ("avg(a + 0) * avg(a + 0)", "25000000"),
+        ("avg(a + 0) * avg(a + 0) * avg(a + 0)", "125000000000"),
+        ("avg(a + 0) / avg(a + 0) / avg(a + 0)", "0.0002"),
+        ("sum(b + 0) * sum(b + 0) * sum(b + 0)", "3375000000000"),
+        ("variance(a + 0) * avg(a + 0)", "0"),
+        ("nullif(sum(b + 0), NULL)", "15000"),
+        ("nullif(avg(a + 0), NULL)", "5000"),
+        ("nullif(NULL, avg(a + 0))", "NULL"),
+        ("coalesce(sum(b + 0), 0)", "15000"),
+        ("coalesce(avg(a + 0), 0.5)", "5000"),
+        ("greatest(avg(a + 0), sum(b + 0))", "15000"),
+        ("least(avg(a + 0), 1.5)", "1.5"),
+        ("CASE WHEN sum(b + 0) < 1e300 THEN 1 ELSE 0 END", "1"),
+        (
+            "CASE WHEN avg(a + 0) > 10 THEN avg(a + 0) ELSE 0 END",
+            "5000",
+        ),
+        // 整数の式の `sum`・`min`・`max` は整数、`avg` は浮動小数と同じ除算。
+        ("sum(a / 3) / 4", "1249"),
+        ("max(a / 3) / 5", "333"),
+        ("avg(a / 3) / 5", "333.2"),
+        ("sum(a / 3) * 0.5", "2499"),
+    ] {
+        for sql in [
+            format!("SELECT {expr} FROM q WHERE g = 1"),
+            format!("SELECT {expr} FROM q WHERE g = 1 GROUP BY g HAVING count(*) = 3"),
+            format!("SELECT {expr} FROM q WHERE g = 1 GROUP BY g ORDER BY {expr}, 1"),
+        ] {
+            cases.push((sql, value));
+        }
+    }
+    for (cond, groups) in [
+        ("avg(a + 0) * avg(a + 0) > 10", "1|2"),
+        ("avg(a + 0) * avg(a + 0) * avg(a + 0) > 1000", "1"),
+        ("sum(b + 0) = 7", "2"),
+        ("sum(a / 2) = 3", "2"),
+        ("sum(a / 2) / 2 = 1", "2"),
+        ("avg(a / 2) = 1.5", "2"),
+    ] {
+        cases.push((
+            format!("SELECT g FROM q GROUP BY g HAVING {cond} ORDER BY g"),
+            groups,
+        ));
+    }
+    // 返す列と式で同じ集計を使っても、返す列の型は変わらない。
+    cases.push((
+        "SELECT avg(a + 0), avg(a + 0) * 2, sum(a / 3), sum(a / 3) / 4 FROM q WHERE g = 1"
+            .to_string(),
+        "5000.0000000000000000,10000,4998,1249",
+    ));
+    let cases: Vec<(&str, &str)> = cases.iter().map(|(q, e)| (q.as_str(), *e)).collect();
+    check_in_session(&core, &setup, &cases);
+}
+
+/// 結果の型をほかの枝・後の文が前提にする場所では、式引数の集計は倍精度のまま受理される。
+#[test]
+fn expression_aggregates_stay_double_where_other_columns_depend_on_them() {
+    let (core, _g) = setup("sql4647-agg-double");
+    let setup = [
+        "CREATE TABLE q (id int PRIMARY KEY, g int, a int, d double precision)",
+        "INSERT INTO q VALUES (1, 1, 3, 0.25), (2, 1, 5, 1.5)",
+        "CREATE TABLE sink (id int PRIMARY KEY, v double precision, n bigint)",
+        "INSERT INTO sink VALUES (1, 0, 0)",
+    ];
+    check_in_session(
+        &core,
+        &setup,
+        &[
+            (
+                "SELECT sum(a / 2) FROM q UNION ALL SELECT d FROM q WHERE id = 1",
+                "4|0.25",
+            ),
+            (
+                "SELECT d FROM q WHERE id = 1 UNION SELECT avg(a + 0) FROM q ORDER BY 1",
+                "0.25|4",
+            ),
+            (
+                "WITH RECURSIVE r(s) AS (SELECT avg(a + 0) FROM q UNION ALL \
+                 SELECT s + 0.5 FROM r WHERE s < 5) SELECT s FROM r ORDER BY s",
+                "4|4.5|5",
+            ),
+            (
+                "CREATE TABLE made AS SELECT g, avg(a + 0) AS v, sum(a + 0) AS s FROM q GROUP BY g",
+                "ok",
+            ),
+            ("INSERT INTO made VALUES (2, 1.5, 1.5)", "ok"),
+            (
+                "SELECT v / 8, s / 16, v * v FROM made ORDER BY g",
+                "0.5,0.5,16|0.1875,0.09375,2.25",
+            ),
+            ("UPDATE made SET v = v / 8 WHERE v > 1.75", "ok"),
+            (
+                "INSERT INTO sink SELECT g + 1, avg(a / 2), avg(a / 2) FROM q GROUP BY g",
+                "ok",
+            ),
+            (
+                "MERGE INTO sink USING (SELECT g, avg(a / 2) AS x FROM q GROUP BY g) s \
+                 ON sink.id = s.g WHEN MATCHED THEN UPDATE SET v = s.x",
+                "ok",
+            ),
+            // 整数の除算の結果は変わらない（3 / 2 と 5 / 2 の平均は 1.5）。
+            ("SELECT id, v, n FROM sink ORDER BY id", "1,1.5,0|2,1.5,2"),
+        ],
+    );
+}
+
+/// `bigint` の演算は 2^53 を超えても続けられ、その値を割っても商がずれない。範囲外だけが `22003`。
+#[test]
+fn bigint_arithmetic_beyond_the_exact_double_range() {
+    let (core, _g) = setup("sql4647-bigint");
+    let setup = [
+        "CREATE TABLE q (id int PRIMARY KEY, b bigint)",
+        "INSERT INTO q VALUES (1, 3000000000), (2, 2000000001), (3, 7)",
+    ];
+    let mut cases = vec![
+        (
+            "SELECT id FROM q WHERE b * b > 50 ORDER BY id".to_string(),
+            "1|2",
+        ),
+        (
+            "SELECT sum(b * b) FROM q WHERE id = 1".to_string(),
+            "9000000000000000000",
+        ),
+        ("SELECT id FROM q WHERE b * b * 2 > 0".to_string(), "22003"),
+        (
+            "SELECT id FROM q WHERE id = 3 AND b * b / 2 = 24".to_string(),
+            "3",
+        ),
+    ];
+    for expr in [
+        "b * b / b",
+        "b * b / b * b / b",
+        "abs(b * b) / b",
+        "coalesce(b * b, 0) / b",
+        "greatest(b * b, 1) / b",
+        "CASE WHEN id < 3 THEN b * b ELSE b END / b",
+        "(b * b - 1 + 1) / b",
+    ] {
+        cases.push((
+            format!("SELECT id FROM q WHERE id < 3 AND {expr} = b ORDER BY id"),
+            "1|2",
+        ));
+        cases.push((
+            format!("SELECT max({expr}) FROM q WHERE id = 2"),
+            "2000000001",
+        ));
+    }
+    let cases: Vec<(&str, &str)> = cases.iter().map(|(q, e)| (q.as_str(), *e)).collect();
+    check_in_session(&core, &setup, &cases);
 }

@@ -646,8 +646,6 @@ pub(crate) fn expr_value_to_key_ref<'v>(
         (ExprValue::Timestamp(t), OrderKind::SignedInt) => Ok(Some(ScalarKeyRef::SignedInt(*t))),
         (ExprValue::TimestampTz(t), OrderKind::SignedInt) => Ok(Some(ScalarKeyRef::SignedInt(*t))),
         (ExprValue::Time(t), OrderKind::SignedInt) => Ok(Some(ScalarKeyRef::SignedInt(*t))),
-        // numeric の式キーは、式引数の集計を読む集計文の `ORDER BY` だけが束縛する（Issue #4647）。
-        (ExprValue::Numeric(d), OrderKind::Numeric) => Ok(Some(ScalarKeyRef::Numeric(*d))),
         // uuid の式キーは `array_agg` の内側 ORDER BY／DISTINCT だけが束縛する
         // （`order_kind_for_array_agg_key_type`。他の ORDER BY 経路は束縛段で拒否済み）。
         (ExprValue::Uuid(u), OrderKind::Uuid) => Ok(Some(ScalarKeyRef::Uuid(*u))),

@@ -88,8 +88,8 @@ fn sql3211_column_refs_match_expression_path() {
         "SELECT SUM(i + 0), SUM(s + 0), SUM(b + 0) FROM t",
     )
     .expect("via");
-    // 式入力は、同じ型の列と値も型も同じ（Issue #4647）。
-    assert_eq!(via, direct);
+    // `smallint`・`integer` の式は、同じ型の列と値も型も同じ。`bigint` の式は倍精度（Issue #4647）。
+    assert_eq!(via, "[SignedInteger(30), SignedInteger(5), Float(300.0)]");
     let avg = run(&core, "alice", "SELECT AVG(i), MIN(i), MAX(i) FROM t").expect("avg");
     assert_eq!(
         avg,

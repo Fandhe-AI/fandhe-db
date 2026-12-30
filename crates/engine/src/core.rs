@@ -35,6 +35,7 @@
 //! （fail-closed。詳細は [`PrefilterCache`] 参照）。二重防御はキャッシュ経路・非キャッシュ
 //! 経路のいずれでも `PrefilterSnapshot::search_with`／`search_uncached` が同一に適用する。
 
+use crate::sql::parser::{ExprAggregateGuard, ExprAggregates};
 use crate::storage::change_log::CaptureWriteTxn as _;
 use std::collections::HashMap;
 use std::path::Path;
@@ -11027,6 +11028,7 @@ impl EngineCore {
         limits: &crate::result_limits::ResultLimits,
         writer: Option<&redb::WriteTransaction>,
     ) -> Result<Vec<crate::sql::exec::ColumnMeta>, crate::sql::allowlist::SqlSurfaceError> {
+        let _aggs = ExprAggregateGuard::enter(ExprAggregates::NoNumeric);
         let query = ParsedSql::Statement((*stmt.query).clone());
         // 内側の列の導出の間だけ開く（`ON CONFLICT`・`RETURNING` の束縛へは漏らさない）。
         let _schema_fn = schema_fn_scope::describe_schema_fn_scope(&query);
@@ -16570,6 +16572,7 @@ impl EngineCore {
         snap: Option<&redb::ReadTransaction>,
         writer: Option<&redb::WriteTransaction>,
     ) -> Result<Vec<crate::sql::exec::ColumnMeta>, crate::sql::allowlist::SqlSurfaceError> {
+        let _aggs = ExprAggregateGuard::enter(ExprAggregates::Double);
         let (anchor_columns, schemas, join_limits) = self.recursive_cte_plan_inputs(
             session,
             validated,
@@ -16600,6 +16603,7 @@ impl EngineCore {
         snap: Option<&redb::ReadTransaction>,
         writer: Option<&redb::WriteTransaction>,
     ) -> Result<RecursivePlanInputs, crate::sql::allowlist::SqlSurfaceError> {
+        let _aggs = ExprAggregateGuard::enter(ExprAggregates::Double);
         // 定数アンカーの `current_schema()` 系と接続情報の関数は、通常の定数 SELECT が張るスコープの外で
         // 実行されるため未対応（Execute の実行本体の前提）。Describe と Execute が同じ `0A000` になるよう
         // 共有経路で拒否する。
@@ -18810,6 +18814,7 @@ impl EngineCore {
             // `ctx`・同一の `read_txn`（単一スナップショット）で既存の走査経路を通る（RLS 暗黙適用）。
             // 外側の WHERE・ORDER BY・射影・集計・LIMIT は呼び出し元の `BufferedView` 腕が適用する。
             crate::sql::allowlist::Statement::RecursiveCte(validated) => {
+                let _aggs = ExprAggregateGuard::enter(ExprAggregates::Double);
                 // 静的に決まるエラー（アンカーの束縛・再帰項の束縛・列数・型・照合・未対応型）は、アンカーを
                 // 実行する前に Describe と同じ経路で検査する（データ依存の実行エラーに覆われない。
                 // Describe／Execute で同じエラー）。

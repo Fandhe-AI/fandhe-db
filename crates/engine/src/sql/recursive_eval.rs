@@ -23,6 +23,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::catalog::{ColumnType, RowIdentity, TableSchema};
 use crate::policy::PolicyContext;
+use crate::sql::parser::{ExprAggregateGuard, ExprAggregates};
 
 use super::allowlist::{
     CycleClause, CycleConst, SearchClause, SetOperator, SqlSurfaceError, Statement,
@@ -1394,6 +1395,7 @@ pub(crate) fn describe(
     udfs: &UdfRegistry,
     join_limits: &JoinLimits,
 ) -> Result<Vec<ColumnMeta>, SqlSurfaceError> {
+    let _aggs = ExprAggregateGuard::enter(ExprAggregates::Double);
     with_prepared(cte, anchor_columns, schemas, udfs, join_limits, |p| {
         Ok(p.columns.clone())
     })
@@ -1426,6 +1428,7 @@ pub(crate) fn explain(
 ) -> Result<RecursiveExplain, SqlSurfaceError> {
     use super::cte_explain::{work_table_filter_lines, work_table_scan_node, RecursiveStageSpec};
     use super::explain_tree::ExplainTreeError;
+    let _aggs = ExprAggregateGuard::enter(ExprAggregates::Double);
     with_prepared(cte, anchor_columns, schemas, udfs, join_limits, |p| {
         let stage = RecursiveStageSpec {
             union_all: cte.union_all,
@@ -1485,6 +1488,7 @@ pub(crate) fn execute(
     join_limits: &JoinLimits,
     limits: RecursiveLimits,
 ) -> Result<QueryResult, SqlSurfaceError> {
+    let _aggs = ExprAggregateGuard::enter(ExprAggregates::Double);
     let QueryResult {
         columns: anchor_columns,
         rows: anchor_rows,

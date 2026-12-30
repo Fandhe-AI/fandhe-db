@@ -2141,6 +2141,11 @@ pub enum BuiltinFn {
     /// と checked オーバーフロー（`22003`）をノード単位で行うため、f64 一括計算では
     /// なく専用の演算ノードにしている（`(7/2)*2` が PostgreSQL と同じく 6 になる）。
     TypedArith(BinOp, NumericKind),
+    /// 文の条件・集計の引数の `bigint` の `+ - * /`（Issue #4647）。[`BuiltinFn::TypedArith`] の `Int8` との
+    /// 違いは、2^53 を超える値を `22003` にせず f64 の近似で返す点だけ（倍精度で計算していたときに
+    /// 受理していた条件をエラーにしない）。`bigint` の範囲外は `22003`。`exact` は親が同じ演算のときだけ
+    /// 真で、2^53 を超える中間値を丸めずに `Numeric` の運び手で渡す（`b * b / b` の切り捨てを誤らない）。
+    ConditionInt8Arith { op: BinOp, exact: bool },
     /// 定数式の畳み込み（`sql::const_expr`）専用の整数算術（`+ - * /`。Issue #2881・SQL-45 ポインタ）。
     /// [`BuiltinFn::TypedArith`] と同じ意味論だが、被演算子を f64 でなく i128 で読み、2^53 を超える
     /// 整数（`Scalar` は 2^53 以内、超える値は scale 0 の `Numeric` の運び手）を丸めずに計算する。
@@ -2198,8 +2203,8 @@ pub enum NumericKind {
 
 impl NumericKind {
     /// 列型の数値種別。倍精度と数値以外は `None`（f64 意味論）。列参照・相関スカラーの種別の判定
-    /// （[`scalar_numeric_kind`]）と、集計の式引数の型の決定（`sql::parser`）が使う。
-    pub(crate) fn from_column_type(ty: &ColumnType) -> Option<Self> {
+    /// （[`scalar_numeric_kind`]）が使う。
+    fn from_column_type(ty: &ColumnType) -> Option<Self> {
         match ty {
             ColumnType::SmallInt => Some(NumericKind::Int2),
             ColumnType::Integer => Some(NumericKind::Int4),
@@ -2215,11 +2220,74 @@ impl NumericKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ExprArith {
     /// PostgreSQL と同じ型付きの算術（整数の除算は整数。投影と同じ計算）。文の条件・集計の引数が使う。
+    /// 投影との違いは [`ExprPlace`]。
     Typed,
     /// 倍精度のまま。保存される定義（`CHECK`・索引・ポリシー）と、疑似列 `id` の集計を読む式が使う。
     /// 保存される定義の計算を変えると、保存済みの
     /// キー・検査済みの行・見える行の範囲と食い違うため、切り替え方を決めるまで変えない（#4647）。
     Float,
+}
+
+/// 束縛している式の位置（[`BindEnv::place`]。Issue #4647）。条件・集計の引数はこれまで倍精度で計算して
+/// いたので、型付きの算術（[`BindEnv::typed_arith`]）を投影より狭め、整数と確実に決まる計算だけを
+/// 整数にする。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ExprPlace {
+    /// 文の条件・集計の引数の中か。`bigint` の演算は 2^53 を超えても `22003` にしない
+    /// （[`BuiltinFn::ConditionInt8Arith`]）。
+    condition: bool,
+    /// 値の種別が算術の計算を決める部分（算術の被演算子と、数値の集計の引数そのもの）か。UDF の結果を
+    /// 宣言型、宣言が無ければ倍精度とみなす（[`with_declared_result_kind`]）。`CAST` や関数の引数では
+    /// 展開後の種別をそのまま使う（倍精度とみなすと、受理していた変換を拒否するため）。
+    operand: bool,
+    /// `%` の内側か。中間値を正確に計算する従来の検査に合わせ、`bigint` の演算も 2^53 で止める。
+    remainder: bool,
+}
+
+impl ExprPlace {
+    /// 投影など、文の条件・集計の引数以外。
+    const PROJECTION: Self = Self {
+        condition: false,
+        operand: false,
+        remainder: false,
+    };
+    /// 文の条件。
+    const CONDITION: Self = Self {
+        condition: true,
+        ..Self::PROJECTION
+    };
+    /// 数値の集計の引数。
+    const AGGREGATE_ARGUMENT: Self = Self {
+        operand: true,
+        ..Self::CONDITION
+    };
+
+    /// この位置にある式 `expr` の、部分式の位置。
+    fn of_children(self, expr: &Expr) -> Self {
+        if !self.condition {
+            return self;
+        }
+        let (operand, remainder) = match expr {
+            Expr::Binary { op, .. } => (
+                matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div),
+                *op == BinOp::Rem,
+            ),
+            // 部分式の種別がそのまま式の種別になる形。
+            Expr::Case { .. } | Expr::Coalesce(_) | Expr::NullIf(..) => (self.operand, false),
+            Expr::Call { name, .. } => {
+                let keeps_kind = ["abs", "greatest", "least"]
+                    .iter()
+                    .any(|f| name.eq_ignore_ascii_case(f));
+                (self.operand && keeps_kind, false)
+            }
+            _ => (false, false),
+        };
+        Self {
+            operand,
+            remainder: self.remainder || remainder,
+            ..self
+        }
+    }
 }
 
 /// `name` が組み込み関数（[`BuiltinFn`]）の名前かどうかを判定する。`pub(crate)`:
@@ -2792,7 +2860,9 @@ pub(crate) fn builtin_signature(f: BuiltinFn) -> (&'static [ExprType], ExprType)
         BuiltinFn::DateTrunc(_) => (&[ExprType::Timestamp], ExprType::Timestamp),
         BuiltinFn::DateToTimestamp => (&[ExprType::Date], ExprType::Timestamp),
         BuiltinFn::BpcharToText => (&[ExprType::Text], ExprType::Text),
-        BuiltinFn::TypedArith(_, _) | BuiltinFn::ExactIntArith(_, _) => {
+        BuiltinFn::TypedArith(_, _)
+        | BuiltinFn::ConditionInt8Arith { .. }
+        | BuiltinFn::ExactIntArith(_, _) => {
             (&[ExprType::Scalar, ExprType::Scalar], ExprType::Scalar)
         }
         BuiltinFn::ExactIntCompare(_) => (&[ExprType::Scalar, ExprType::Scalar], ExprType::Bool),
@@ -2969,6 +3039,8 @@ pub(crate) fn is_foldable_builtin(f: BuiltinFn) -> bool {
         // Issue #1539・SQL-42: 型付き算術は `Binary` と同じく `Scalar` を返す純関数で、
         // 0 除算・オーバーフローは defer-on-error（畳み込み失敗時は実行時に評価）。
         BuiltinFn::TypedArith(_, _) => true,
+        // 正確な中間値は運び手（`Numeric`）になりうる。
+        BuiltinFn::ConditionInt8Arith { exact, .. } => !exact,
         // Issue #2881: 運び手（`Numeric`）を返しうるため `FoldedConst`（`Scalar`／`Bool` のみ）で表せない。
         BuiltinFn::ExactIntArith(_, _) | BuiltinFn::ExactIntCompare(_) => false,
         // NUMERIC を `FoldedConst`（`Scalar`／`Bool` のみ）で表せないため畳み込まない。
@@ -3844,10 +3916,10 @@ fn check_function_return_type(
         registry,
         case_nesting: 0,
         typed_arith: false,
+        place: ExprPlace::PROJECTION,
         clock: time_fn::current_clock(),
         collation_leaf: false,
         numeric_arith: false,
-        numeric_widen: false,
         exact_int: false,
     };
     let mut node_budget = MAX_EXPR_NODES;
@@ -5067,6 +5139,8 @@ pub(super) struct BindEnv<'a> {
     /// 保存される定義（`CHECK`・索引・ポリシー。[`ExprArith::Float`]）と UDF 本体は
     /// f64 意味論のまま（`false`）。
     typed_arith: bool,
+    /// 束縛している式の位置（Issue #4647）。[`bind_expr_any`] が部分式ごとに更新する。
+    place: ExprPlace,
     /// 読み取り文の入口が確定した時刻（SQL-37・Issue #1586。[`time_fn::current_clock`]）。
     /// `None` の文脈では時刻関数を `0A000` で拒否する。UDF 本体の展開（`inner_env`）は
     /// 呼び出し側の値を継承する。
@@ -5080,11 +5154,6 @@ pub(super) struct BindEnv<'a> {
     /// `CASE`／`COALESCE` の分岐に使え、結果は [`BuiltinFn::NumericArith`] で正確に計算する
     /// （f64 へ近似しない）。集計式項目の入口（[`bind_aggregate_projection_expr_top`]）だけが立てる。
     numeric_arith: bool,
-    /// 式引数の集計の numeric 結果を読むグループ行の式（`HAVING`・集計後の投影・`ORDER BY`。
-    /// Issue #4647）。[`BindEnv::numeric_arith`] に加えて、numeric の比較・`GREATEST`／`LEAST`・
-    /// `NULLIF` を丸めずに行う。浮動小数と混ざる所と、倍精度版しかない関数の引数でだけ、
-    /// numeric の側を倍精度へ変換する（[`widen_numeric`]）。
-    numeric_widen: bool,
     /// 定数式の畳み込みの整数モード（Issue #2881・SQL-45 ポインタ）。`true` のとき、2^53 を超える
     /// 整数（|v| <= 2^63）を scale 0 の `Numeric` の運び手で束縛し、整数どうしの `+ - * /` と比較を
     /// [`BuiltinFn::ExactIntArith`]／[`BuiltinFn::ExactIntCompare`] で丸めなく評価する。
@@ -5902,47 +5971,16 @@ pub(crate) fn bind_expr_with_arith(
         registry,
         case_nesting: 0,
         typed_arith: arith == ExprArith::Typed,
+        place: match arith {
+            ExprArith::Typed => ExprPlace::CONDITION,
+            ExprArith::Float => ExprPlace::PROJECTION,
+        },
         clock: time_fn::current_clock(),
         collation_leaf: false,
         numeric_arith: false,
-        numeric_widen: false,
         exact_int: false,
     };
     bind_expr_in(expr, &mut env, node_budget)
-}
-
-/// グループ行の式（`HAVING` の述語・集計文の `ORDER BY` の式。`sql::parser` が呼ぶ）の束縛。
-/// `exact_numeric` は式引数の集計の numeric 結果を読む式で立て、[`BindEnv::numeric_widen`] を有効に
-/// する（このとき最上位の numeric も受理する）。それ以外は [`bind_expr_with_arith`] と同じ。
-pub(crate) fn bind_group_row_expr(
-    expr: &Expr,
-    schema: &TableSchema,
-    registry: &UdfRegistry,
-    node_budget: &mut usize,
-    arith: ExprArith,
-    exact_numeric: bool,
-) -> Result<(BoundExpr, ExprType), SqlSurfaceError> {
-    if !exact_numeric {
-        return bind_expr_with_arith(expr, schema, registry, node_budget, arith);
-    }
-    let mut env = BindEnv {
-        schema: Some(schema),
-        params: std::collections::HashMap::new(),
-        param_decl: std::collections::HashMap::new(),
-        registry,
-        case_nesting: 0,
-        typed_arith: arith == ExprArith::Typed,
-        clock: time_fn::current_clock(),
-        collation_leaf: false,
-        numeric_arith: true,
-        numeric_widen: true,
-        exact_int: false,
-    };
-    let (bound, ty) = bind_expr_any(expr, &mut env, node_budget)?;
-    if ty != ExprType::Numeric {
-        reject_json_operand(ty)?;
-    }
-    Ok((bound, ty))
 }
 
 /// `array_agg(<式>)` の引数を `ARRAY[<式>]` の 1 要素と同じ型規則で束縛し、結果配列の要素型を返す
@@ -5961,10 +5999,10 @@ pub(crate) fn bind_array_agg_element(
         registry,
         case_nesting: 0,
         typed_arith: true,
+        place: ExprPlace::CONDITION,
         clock: time_fn::current_clock(),
         collation_leaf: false,
         numeric_arith: false,
-        numeric_widen: false,
         exact_int: false,
     };
     crate::sql::array_expr::bind_single_array_element(expr, &mut env, node_budget)
@@ -6072,15 +6110,20 @@ pub fn bind_ts_headline_projection(
 /// の場合は許可する（集計行の出力セルとして投影される位置。結果バイト予算は `sql::group_by` の
 /// 投影段が計上する）。jsonb／json の結果は従来どおり `0A000`。式の内側（演算の被演算子・
 /// 関数引数・`CASE` 等）の拒否は [`bind_expr_any`] 側の規則のまま維持される。
-/// `exact_numeric` は [`bind_group_row_expr`] と同じ。
 pub(crate) fn bind_aggregate_projection_expr_top(
     expr: &Expr,
     schema: &TableSchema,
     registry: &UdfRegistry,
     node_budget: &mut usize,
-    exact_numeric: bool,
 ) -> Result<(BoundExpr, ExprType, Option<ColumnType>), SqlSurfaceError> {
-    let r = bind_projection_expr_inner(expr, schema, registry, node_budget, true, exact_numeric)?;
+    let r = bind_projection_expr_inner(
+        expr,
+        schema,
+        registry,
+        node_budget,
+        true,
+        ExprPlace::PROJECTION,
+    )?;
     if !is_cast_only_type(r.1) {
         reject_json_operand(r.1)?;
     }
@@ -6096,17 +6139,42 @@ pub(crate) fn bind_projection_expr_json_ok(
     registry: &UdfRegistry,
     node_budget: &mut usize,
 ) -> Result<(BoundExpr, ExprType, Option<ColumnType>), SqlSurfaceError> {
-    bind_projection_expr_inner(expr, schema, registry, node_budget, false, false)
+    bind_projection_expr_inner(
+        expr,
+        schema,
+        registry,
+        node_budget,
+        false,
+        ExprPlace::PROJECTION,
+    )
 }
 
-/// [`bind_projection_expr_json_ok`] の本体。`numeric_arith` は集計式項目（Issue #1812）だけが立てる。
+/// 集計の引数と、集計の内側の `ORDER BY` の式を束縛する（Issue #4647。`sql::parser` が使う）。
+/// [`bind_projection_expr_json_ok`] との違いは [`ExprPlace::AGGREGATE_ARGUMENT`] で束縛する点だけ
+/// （[`crate::sql::parser::ExprAggregates::Double`] の区間では投影と同じ）。
+pub(crate) fn bind_aggregate_input_expr(
+    expr: &Expr,
+    schema: &TableSchema,
+    registry: &UdfRegistry,
+    node_budget: &mut usize,
+) -> Result<(BoundExpr, ExprType, Option<ColumnType>), SqlSurfaceError> {
+    use crate::sql::parser::{expr_aggregates, ExprAggregates};
+    let place = match expr_aggregates() {
+        ExprAggregates::Typed | ExprAggregates::NoNumeric => ExprPlace::AGGREGATE_ARGUMENT,
+        ExprAggregates::Double => ExprPlace::PROJECTION,
+    };
+    bind_projection_expr_inner(expr, schema, registry, node_budget, false, place)
+}
+
+/// [`bind_projection_expr_json_ok`] の本体。`numeric_arith` は集計式項目（Issue #1812）だけ、
+/// `place` は [`bind_aggregate_input_expr`] 以外は [`ExprPlace::PROJECTION`]。
 fn bind_projection_expr_inner(
     expr: &Expr,
     schema: &TableSchema,
     registry: &UdfRegistry,
     node_budget: &mut usize,
     numeric_arith: bool,
-    numeric_widen: bool,
+    place: ExprPlace,
 ) -> Result<(BoundExpr, ExprType, Option<ColumnType>), SqlSurfaceError> {
     let mut env = BindEnv {
         schema: Some(schema),
@@ -6115,10 +6183,10 @@ fn bind_projection_expr_inner(
         registry,
         case_nesting: 0,
         typed_arith: true,
+        place,
         clock: time_fn::current_clock(),
         collation_leaf: false,
         numeric_arith,
-        numeric_widen,
         exact_int: false,
     };
     let (bound, ty) = bind_expr_any(expr, &mut env, node_budget)?;
@@ -6177,7 +6245,14 @@ pub(crate) fn bind_bit_assignment_source(
     registry: &UdfRegistry,
     node_budget: &mut usize,
 ) -> Result<(BoundExpr, ExprType, Option<ColumnType>), SqlSurfaceError> {
-    let r = bind_projection_expr_inner(expr, schema, registry, node_budget, false, false)?;
+    let r = bind_projection_expr_inner(
+        expr,
+        schema,
+        registry,
+        node_budget,
+        false,
+        ExprPlace::PROJECTION,
+    )?;
     if r.1 != ExprType::Bit {
         reject_json_operand(r.1)?;
     }
@@ -6201,10 +6276,10 @@ pub(crate) fn bind_array_assignment_source(
         registry,
         case_nesting: 0,
         typed_arith: true,
+        place: ExprPlace::PROJECTION,
         clock: time_fn::current_clock(),
         collation_leaf: false,
         numeric_arith: false,
-        numeric_widen: false,
         exact_int: false,
     };
     let (bound, ty) = crate::sql::cast::bind_operand(expr, &mut env, node_budget)?;
@@ -6257,10 +6332,10 @@ pub(crate) fn bind_index_key_expr(
         registry,
         case_nesting: 0,
         typed_arith: false,
+        place: ExprPlace::PROJECTION,
         clock: time_fn::current_clock(),
         collation_leaf: false,
         numeric_arith: false,
-        numeric_widen: false,
         exact_int: false,
     };
     bind_expr_any(expr, &mut env, node_budget)
@@ -6417,10 +6492,10 @@ pub(crate) fn bind_const_projection_expr(
         registry,
         case_nesting: 0,
         typed_arith: true,
+        place: ExprPlace::PROJECTION,
         clock: time_fn::current_clock(),
         collation_leaf: false,
         numeric_arith: false,
-        numeric_widen: false,
         exact_int: false,
     };
     let (bound, ty) = bind_expr_any(expr, &mut env, node_budget)?;
@@ -6575,10 +6650,10 @@ fn bind_const_expr_inner(
         registry,
         case_nesting: 0,
         typed_arith: true,
+        place: ExprPlace::PROJECTION,
         clock: time_fn::current_clock(),
         collation_leaf: false,
         numeric_arith: numeric,
-        numeric_widen: false,
         exact_int,
     };
     let (bound, ty) = if numeric {
@@ -6614,10 +6689,10 @@ pub(crate) fn bind_const_expr_array_top_mode(
         registry,
         case_nesting: 0,
         typed_arith: true,
+        place: ExprPlace::PROJECTION,
         clock: time_fn::current_clock(),
         collation_leaf: false,
         numeric_arith: numeric,
-        numeric_widen: false,
         exact_int,
     };
     let (bound, ty) = bind_expr_any(expr, &mut env, node_budget)?;
@@ -6919,8 +6994,7 @@ fn bind_case(
         if let Some(e) = else_result {
             branches.push((e, &else_bound, else_ty));
         }
-        let coercion = branch_coercion(env, final_ty, &branches);
-        if coercion == BranchCoercion::Numeric {
+        if final_ty == ExprType::Numeric && env.numeric_arith {
             validate_numeric_branches(
                 &branches,
                 env.schema,
@@ -6928,6 +7002,7 @@ fn bind_case(
             )?;
         }
         // 統一後の結果型へ各分岐の値を実際に変換する（NUMERIC・real。評価値の型と結果型を一致させる）。
+        let coercion = branch_coercion(env, final_ty, &branches);
         let schema = env.schema;
         let bound_whens: Vec<(BoundExpr, BoundExpr)> = bound_whens
             .into_iter()
@@ -6944,7 +7019,7 @@ fn bind_case(
                 whens: bound_whens,
                 else_result: Box::new(else_bound),
             },
-            coercion.result_type(final_ty),
+            final_ty,
         ))
     })
 }
@@ -6984,14 +7059,14 @@ fn bind_coalesce(
             .zip(arg_tys.iter())
             .map(|((a, b), t)| (a, b, *t))
             .collect();
-        let coercion = branch_coercion(env, final_ty, &branches);
-        if coercion == BranchCoercion::Numeric {
+        if final_ty == ExprType::Numeric && env.numeric_arith {
             validate_numeric_branches(
                 &branches,
                 env.schema,
                 "COALESCE arguments must have the same type",
             )?;
         }
+        let coercion = branch_coercion(env, final_ty, &branches);
         let schema = env.schema;
         let bound_args: Vec<BoundExpr> = bound_args
             .into_iter()
@@ -6999,10 +7074,7 @@ fn bind_coalesce(
             .zip(arg_tys.iter())
             .map(|((b, a), t)| coerce_branch(coercion, a, b, *t, schema))
             .collect();
-        Ok((
-            BoundExpr::Coalesce(bound_args),
-            coercion.result_type(final_ty),
-        ))
+        Ok((BoundExpr::Coalesce(bound_args), final_ty))
     })
 }
 
@@ -7042,7 +7114,6 @@ fn bind_min_max(
             | ExprType::Timestamp
             | ExprType::Time
             | ExprType::TimestampTz => {}
-            ExprType::Numeric if env.numeric_widen => {}
             ExprType::Vector => {
                 return Err(SqlSurfaceError::undefined_function(
                     "GREATEST/LEAST does not support vector arguments",
@@ -7061,13 +7132,6 @@ fn bind_min_max(
             .map(|((a, b), t)| (a, b, *t))
             .collect();
         let coercion = branch_coercion(env, final_ty, &branches);
-        if coercion == BranchCoercion::Numeric {
-            validate_numeric_branches(
-                &branches,
-                env.schema,
-                "GREATEST/LEAST arguments must have the same type",
-            )?;
-        }
         let schema = env.schema;
         let bound_args: Vec<BoundExpr> = bound_args
             .into_iter()
@@ -7080,7 +7144,7 @@ fn bind_min_max(
                 op,
                 args: bound_args,
             },
-            coercion.result_type(final_ty),
+            final_ty,
         ))
     })
 }
@@ -7100,32 +7164,8 @@ fn bind_nullif(
     // 完全一致の型統一（`CASE` と共通）しか扱えないため、`DATE`⋈`TIMESTAMP` の昇格
     // （`DATE` 側を深夜 0 時の `TIMESTAMP` へ）は `bind_binary` の Eq 分岐と同じ規則をここで適用する。
     bind_with_case_nesting(env, |env| {
-        let (mut lhs_b, mut lhs_t) = bind_null_aware(lhs, env, node_budget)?;
-        let (mut rhs_b, mut rhs_t) = bind_null_aware(rhs, env, node_budget)?;
-        if let (true, Some(lt), Some(rt)) = (env.numeric_widen, lhs_t, rhs_t) {
-            if is_float_operand(lhs, &lhs_b, lt, env) || is_float_operand(rhs, &rhs_b, rt, env) {
-                let (b, t) = widen_numeric(lhs_b, lt);
-                (lhs_b, lhs_t) = (b, Some(t));
-                let (b, t) = widen_numeric(rhs_b, rt);
-                (rhs_b, rhs_t) = (b, Some(t));
-            } else if lt == ExprType::Numeric || rt == ExprType::Numeric {
-                // `CASE WHEN lhs = rhs THEN NULL ELSE lhs END` と同じ。numeric のまま丸めずに比べる。
-                *node_budget = node_budget
-                    .checked_sub(count_bound_nodes(&lhs_b).saturating_add(2))
-                    .ok_or_else(|| SqlSurfaceError::payload_too_large("expression is too large"))?;
-                let l = numeric_operand(lhs, lhs_b.clone(), lt, env)?;
-                let r = numeric_operand(rhs, rhs_b, rt, env)?;
-                let (equal, _) = numeric_comparison(BinOp::Eq, l, r);
-                let kept = coerce_branch(BranchCoercion::Numeric, lhs, lhs_b, Some(lt), env.schema);
-                return Ok((
-                    BoundExpr::Case {
-                        whens: vec![(equal, BoundExpr::Null)],
-                        else_result: Box::new(kept),
-                    },
-                    ExprType::Numeric,
-                ));
-            }
-        }
+        let (lhs_b, lhs_t) = bind_null_aware(lhs, env, node_budget)?;
+        let (rhs_b, rhs_t) = bind_null_aware(rhs, env, node_budget)?;
         for t in [lhs_t, rhs_t].into_iter().flatten() {
             if !matches!(
                 t,
@@ -7405,38 +7445,8 @@ fn bind_expr_in(
     node_budget: &mut usize,
 ) -> Result<(BoundExpr, ExprType), SqlSurfaceError> {
     let (bound, ty) = bind_expr_any(expr, env, node_budget)?;
-    let (bound, ty) = if env.numeric_widen {
-        widen_numeric(bound, ty)
-    } else {
-        (bound, ty)
-    };
     reject_json_operand(ty)?;
     Ok((bound, ty))
-}
-
-/// numeric の値を倍精度へ変換する。それ以外の型はそのまま返す（[`BindEnv::numeric_widen`] の束縛で、
-/// 浮動小数と混ざる演算・分岐と、倍精度版しかない関数の引数に使う）。
-fn widen_numeric(bound: BoundExpr, ty: ExprType) -> (BoundExpr, ExprType) {
-    use crate::sql::cast_value::{CastDst, CastFn, CastSrc};
-    if ty != ExprType::Numeric {
-        return (bound, ty);
-    }
-    let f = CastFn {
-        from: CastSrc::Numeric,
-        to: CastDst::Float8,
-    };
-    (crate::sql::cast::cast_node(f, bound), ExprType::Scalar)
-}
-
-/// numeric と組にしたとき、PostgreSQL が倍精度で計算する値（`real`・`double precision`）か。数値リテラルは
-/// 正確な numeric に、整数はそのまま numeric に直せるため含めない。
-fn is_float_operand(expr: &Expr, bound: &BoundExpr, ty: ExprType, env: &BindEnv<'_>) -> bool {
-    ty == ExprType::Scalar
-        && !matches!(expr, Expr::Number(_))
-        && !matches!(
-            projection_kind(expr, bound, env.schema),
-            ProjKind::Num(NumericKind::Int2 | NumericKind::Int4 | NumericKind::Int8)
-        )
 }
 
 /// CHECK 述語の束縛中か（`sql::cast::bind_cast` が、全テナントを走査する検証経路へ値の変換を
@@ -7482,7 +7492,7 @@ pub(super) fn cast_only_unsupported(ty: ExprType) -> SqlSurfaceError {
 /// jsonb 値（[`ExprType::Json`]）を消費できない位置（算術・関数引数・`CASE`／
 /// `COALESCE`／`NULLIF`・集計・代入）へ流れた場合の `0A000`（Issue #1596。比較・ORDER BY・
 /// 投影・パス演算子の左辺は Issue #1597 までに対応済みで、それ以外は fail-closed に拒否する）。
-fn reject_json_operand(ty: ExprType) -> Result<(), SqlSurfaceError> {
+pub(crate) fn reject_json_operand(ty: ExprType) -> Result<(), SqlSurfaceError> {
     // numeric 値（Issue #1591）は投影と CAST の被演算子だけが消費できる。
     if is_cast_only_type(ty) {
         return Err(cast_only_unsupported(ty));
@@ -7507,6 +7517,27 @@ fn reject_json_operand(ty: ExprType) -> Result<(), SqlSurfaceError> {
 /// [`bind_expr_in`] の本体。jsonb 型の結果を返しうる（投影・パス演算子の左辺は
 /// この関数を直接呼び、それ以外の消費側は [`bind_expr_in`] 経由で jsonb を拒否する）。
 pub(super) fn bind_expr_any(
+    expr: &Expr,
+    env: &mut BindEnv<'_>,
+    node_budget: &mut usize,
+) -> Result<(BoundExpr, ExprType), SqlSurfaceError> {
+    let place = env.place;
+    if !place.condition {
+        return bind_expr_any_scoped(expr, env, node_budget);
+    }
+    env.place = place.of_children(expr);
+    let result = bind_expr_any_scoped(expr, env, node_budget);
+    env.place = place;
+    match expr {
+        Expr::Call { name, .. } if place.operand => {
+            Ok(with_declared_result_kind(expr, name, result?, env))
+        }
+        _ => result,
+    }
+}
+
+/// [`bind_expr_any`] の本体（位置の更新を除く）。
+fn bind_expr_any_scoped(
     expr: &Expr,
     env: &mut BindEnv<'_>,
     node_budget: &mut usize,
@@ -7877,17 +7908,11 @@ fn bind_expr_any_inner(
                     (other, Expr::String(s)) if !matches!(other, Expr::String(_)) => {
                         let (l, lt) = bind_expr_any(other, env, node_budget)?;
                         let (r, rt) = bind_unknown_literal_against(s, &l, lt, env, node_budget)?;
-                        if rt == ExprType::Numeric {
-                            return Ok(numeric_comparison(*op, l, r));
-                        }
                         return bind_binary(*op, l, lt, r, rt);
                     }
                     (Expr::String(s), other) if !matches!(other, Expr::String(_)) => {
                         let (r, rt) = bind_expr_any(other, env, node_budget)?;
                         let (l, lt) = bind_unknown_literal_against(s, &r, rt, env, node_budget)?;
-                        if lt == ExprType::Numeric {
-                            return Ok(numeric_comparison(*op, l, r));
-                        }
                         return bind_binary(*op, l, lt, r, rt);
                     }
                     // Issue #1438・SQL-24: REAL／DOUBLE 列と数値リテラルの比較は float8 同士の
@@ -7963,8 +7988,6 @@ fn bind_expr_any_inner(
                 Some(slot)
             } else if defer_lhs || cmp_defer_lhs {
                 None
-            } else if is_comparison && env.numeric_widen {
-                Some(bind_expr_any_exact_literal(lhs, env, node_budget)?)
             } else if is_comparison || numeric_mode {
                 Some(bind_expr_any(lhs, env, node_budget)?)
             } else {
@@ -7988,8 +8011,6 @@ fn bind_expr_any_inner(
                 (BoundExpr::Number(0.5), ExprType::Scalar)
             } else if let Some(slot) = rem_literal_slot(rhs) {
                 slot
-            } else if is_comparison && env.numeric_widen {
-                bind_expr_any_exact_literal(rhs, env, node_budget)?
             } else if is_comparison || numeric_mode {
                 bind_expr_any(rhs, env, node_budget)?
             } else {
@@ -8005,30 +8026,6 @@ fn bind_expr_any_inner(
                     _ => bind_expr_any(lhs, env, node_budget)?,
                 },
             };
-            // numeric と浮動小数の組は PostgreSQL と同じく倍精度で計算し、それ以外の numeric の比較は
-            // 丸めずに行う（Issue #4647）。
-            let (l, lt, r, rt) = if env.numeric_widen
-                && (is_comparison || numeric_mode)
-                && (is_float_operand(lhs, &l, lt, env) || is_float_operand(rhs, &r, rt, env))
-            {
-                let (l, lt) = widen_numeric(l, lt);
-                let (r, rt) = widen_numeric(r, rt);
-                (l, lt, r, rt)
-            } else {
-                (l, lt, r, rt)
-            };
-            if env.numeric_widen
-                && is_comparison
-                && matches!(
-                    (lt, rt),
-                    (ExprType::Numeric, ExprType::Numeric | ExprType::Scalar)
-                        | (ExprType::Scalar, ExprType::Numeric)
-                )
-            {
-                let l = numeric_operand(lhs, l, lt, env)?;
-                let r = numeric_operand(rhs, r, rt, env)?;
-                return Ok(numeric_comparison(*op, l, r));
-            }
             if is_comparison
                 && (lt == ExprType::Numeric || rt == ExprType::Numeric)
                 && (rem_numeric_side(lhs, &l) || rem_numeric_side(rhs, &r))
@@ -8145,7 +8142,22 @@ fn bind_expr_any_inner(
             {
                 let lk = numeric_kind(lhs, &l, env);
                 let rk = numeric_kind(rhs, &r, env);
-                if let Some(kind) = combine_numeric_kind(lk, rk) {
+                let kind = combine_numeric_kind(lk, rk);
+                if env.place.condition && !env.place.remainder && kind == Some(NumericKind::Int8) {
+                    // 丸めた値を整数で割ると商が 1 ずれうるので、倍精度の除算のままにする。
+                    if *op != BinOp::Div || !(may_be_rounded(&l) || may_be_rounded(&r)) {
+                        return Ok((
+                            BoundExpr::Builtin {
+                                f: BuiltinFn::ConditionInt8Arith {
+                                    op: *op,
+                                    exact: false,
+                                },
+                                args: vec![keep_exact(l), keep_exact(r)],
+                            },
+                            ExprType::Scalar,
+                        ));
+                    }
+                } else if let Some(kind) = kind {
                     let exact = env.exact_int
                         && matches!(
                             kind,
@@ -9554,13 +9566,18 @@ fn proj_kind_in_mode(
             }
             return acc;
         }
-        (Expr::Call { name, .. }, _) if typed_value_cast_type(name).is_none() => {
-            let Some((args, bound_args)) = transparent_builtin_args(expr, bound) else {
-                // UDF の呼び出しは展開後の本体だけから決める。実引数は本体の引数と対応しない。
-                return bound_numeric_kind(bound, schema);
-            };
+        (
+            Expr::Call { name, args },
+            BoundExpr::MinMax {
+                args: bound_args, ..
+            },
+        ) if args.len() == bound_args.len() => {
+            let is_udf = !is_builtin_function_name(name);
             let mut acc = ProjKind::Null;
-            for (a, b) in args.iter().zip(bound_args) {
+            for (a, b) in args.iter().zip(bound_args.iter()) {
+                if is_udf && !is_bound_from(a, b, schema) {
+                    return ProjKind::Other;
+                }
                 acc = common_proj_kind(acc, recur(a, b));
             }
             return acc;
@@ -9588,6 +9605,20 @@ fn proj_kind_in_mode(
                 _ => ProjKind::Other,
             };
         }
+        (
+            Expr::Call { name, args },
+            BoundExpr::Builtin {
+                f: BuiltinFn::Abs,
+                args: bound_args,
+            },
+        ) => {
+            if let (Some(a), Some(b)) = (args.first(), bound_args.first()) {
+                if is_builtin_function_name(name) || is_bound_from(a, b, schema) {
+                    return recur(a, b);
+                }
+            }
+            return ProjKind::Other;
+        }
         _ => {}
     }
     match scalar_numeric_kind(expr, bound, schema, exact_int) {
@@ -9596,45 +9627,178 @@ fn proj_kind_in_mode(
     }
 }
 
-/// 引数の数値種別がそのまま結果の種別になる組み込み（`abs`・`GREATEST`・`LEAST`）の、構文木と束縛木の
-/// 引数の組。`expr` が別の名前の呼び出し（本体の最上位がこれらの組み込みである UDF）なら `None`。
-/// 組み込みの名前は UDF より先に解決されるため、名前だけで見分けられる。
-fn transparent_builtin_args<'e, 'b>(
-    expr: &'e Expr,
-    bound: &'b BoundExpr,
-) -> Option<(&'e [Expr], &'b [BoundExpr])> {
-    let Expr::Call { name, args } = expr else {
-        return None;
+/// 本体の最上位が `abs`・`GREATEST`・`LEAST` の UDF の呼び出しで、実引数 `arg` の構文から決めた種別を、
+/// 本体の引数 `bound` の種別として使ってよいか（Issue #4647）。`abs(y - x)` のように本体の引数が実引数
+/// そのものでないと、別の引数の種別を結果の種別と取り違える。構文だけから種別が決まる葉（リテラルと
+/// `CAST`）を照らし合わせる。ほかの葉の種別は `bound` から決まるので取り違えない。
+fn is_bound_from(arg: &Expr, bound: &BoundExpr, schema: Option<&TableSchema>) -> bool {
+    let all = |args: &[Expr], bounds: &[BoundExpr]| {
+        args.len() == bounds.len()
+            && args
+                .iter()
+                .zip(bounds)
+                .all(|(a, b)| is_bound_from(a, b, schema))
     };
-    let (builtin, bound_args) = match bound {
-        BoundExpr::MinMax { op, args } => match op {
-            MinMaxOp::Greatest => ("greatest", args),
-            MinMaxOp::Least => ("least", args),
+    let has_kind_of = |ty: &crate::sql::cast::CastType| match ty.numeric_kind() {
+        None => true,
+        Some(kind) => holds_kind(bound, kind == NumericKind::Float4, schema),
+    };
+    match (arg, bound) {
+        (Expr::Number(raw), _) => match literal_kind(raw, false) {
+            None => true,
+            Some(kind) => holds_kind(bound, kind == NumericKind::Float4, schema),
         },
-        BoundExpr::Builtin {
-            f: BuiltinFn::Abs,
-            args,
-        } => ("abs", args),
-        _ => return None,
-    };
-    (name.eq_ignore_ascii_case(builtin) && args.len() == bound_args.len())
-        .then_some((args.as_slice(), bound_args.as_slice()))
+        (Expr::Cast { ty, .. }, _) => has_kind_of(ty),
+        (Expr::Coalesce(args), BoundExpr::Coalesce(bounds)) => all(args, bounds),
+        (Expr::NullIf(l, r), BoundExpr::NullIf { lhs, rhs }) => {
+            is_bound_from(l, lhs, schema) && is_bound_from(r, rhs, schema)
+        }
+        (
+            Expr::Case {
+                whens, else_result, ..
+            },
+            BoundExpr::Case {
+                whens: bound_whens,
+                else_result: bound_else,
+            },
+        ) => {
+            whens.len() == bound_whens.len()
+                && whens
+                    .iter()
+                    .zip(bound_whens)
+                    .all(|((_, r), (_, b))| is_bound_from(r, b, schema))
+                && else_result
+                    .as_ref()
+                    .is_none_or(|e| is_bound_from(e, bound_else, schema))
+        }
+        (Expr::Call { args, .. }, BoundExpr::MinMax { args: bounds, .. })
+        | (
+            Expr::Call { args, .. },
+            BoundExpr::Builtin {
+                f: BuiltinFn::Abs,
+                args: bounds,
+            },
+        ) => all(args, bounds),
+        (Expr::Call { name, .. }, _) => {
+            typed_value_cast_type(name).is_none_or(|ty| has_kind_of(&ty))
+        }
+        _ => true,
+    }
 }
 
-/// 構文木を使わずに決める数値種別。数値リテラルは字面が残っていないため倍精度（`Other`）になる。
-fn bound_numeric_kind(bound: &BoundExpr, schema: Option<&TableSchema>) -> ProjKind {
-    let args = match bound {
-        BoundExpr::Null => return ProjKind::Null,
-        BoundExpr::MinMax { args, .. }
+/// 束縛済みの式 `bound` の値が整数（`real` なら整数か単精度）と分かるか（[`is_bound_from`] が使う）。
+/// UDF 本体の算術は種別を持たないので、被演算子から決める。
+fn holds_kind(bound: &BoundExpr, real: bool, schema: Option<&TableSchema>) -> bool {
+    let holds = |b: &BoundExpr| holds_kind(b, real, schema);
+    match bound {
+        BoundExpr::Null => true,
+        BoundExpr::Number(v) => real || v.fract() == 0.0,
+        BoundExpr::Binary {
+            op: BinOp::Add | BinOp::Sub | BinOp::Mul,
+            lhs,
+            rhs,
+        } => holds(lhs) && holds(rhs),
+        BoundExpr::Coalesce(args)
+        | BoundExpr::MinMax { args, .. }
         | BoundExpr::Builtin {
             f: BuiltinFn::Abs,
             args,
-        } => args,
-        _ => return bound_leaf_kind(bound, schema).map_or(ProjKind::Other, ProjKind::Num),
+        } => args.iter().all(holds),
+        BoundExpr::NullIf { lhs, .. } => holds(lhs),
+        BoundExpr::Case { whens, else_result } => {
+            whens.iter().all(|(_, r)| holds(r)) && holds(else_result)
+        }
+        // `Expr::Null` は、束縛済みの式だけから種別を決めるための仮の構文木。
+        _ => match scalar_numeric_kind(&Expr::Null, bound, schema, false) {
+            Some(NumericKind::Float4) => real,
+            Some(_) => true,
+            None => false,
+        },
+    }
+}
+
+/// `bigint` の演算の被演算子が同じ演算なら、丸めない中間値を返す形にする
+/// （[`BuiltinFn::ConditionInt8Arith`] の束縛だけが使う）。
+fn keep_exact(mut bound: BoundExpr) -> BoundExpr {
+    if let BoundExpr::Builtin {
+        f: BuiltinFn::ConditionInt8Arith { exact, .. },
+        ..
+    } = &mut bound
+    {
+        *exact = true;
+    }
+    bound
+}
+
+/// `bigint` の被演算子が、2^53 を超えて丸めた値になりうるか（[`BuiltinFn::ConditionInt8Arith`] の束縛が
+/// 除算の前に調べる）。[`keep_exact`] で正確に渡せる直接の入れ子は、その被演算子だけを調べる。
+fn may_be_rounded(bound: &BoundExpr) -> bool {
+    fn contains_rounded(b: &BoundExpr) -> bool {
+        match b {
+            BoundExpr::Number(v) => v.abs() > TYPED_INT_EXACT_MAX as f64,
+            BoundExpr::Builtin {
+                f: BuiltinFn::ConditionInt8Arith { .. },
+                ..
+            } => true,
+            // 種別を持たない算術（UDF の本体）。
+            BoundExpr::Binary { op, lhs, rhs } => {
+                *op == BinOp::Mul || contains_rounded(lhs) || contains_rounded(rhs)
+            }
+            BoundExpr::Coalesce(args)
+            | BoundExpr::MinMax { args, .. }
+            | BoundExpr::Builtin {
+                f: BuiltinFn::Abs | BuiltinFn::Cast(_),
+                args,
+            } => args.iter().any(contains_rounded),
+            BoundExpr::NullIf { lhs, .. } => contains_rounded(lhs),
+            BoundExpr::Case { whens, else_result } => {
+                whens.iter().any(|(_, r)| contains_rounded(r)) || contains_rounded(else_result)
+            }
+            _ => false,
+        }
+    }
+    match bound {
+        BoundExpr::Builtin {
+            f: BuiltinFn::ConditionInt8Arith { .. },
+            args,
+        } => args.iter().any(may_be_rounded),
+        other => contains_rounded(other),
+    }
+}
+
+/// [`ExprPlace::operand`] の位置で、UDF の結果の数値種別を宣言型にそろえる（[`bind_expr_any`] が使う。
+/// Issue #4647）。引数・戻り値の値を変えない型変換は束縛済みの式に残らないため、展開後の式の列の型は
+/// 結果の型と一致しない。`RETURNS` があれば宣言型、無ければ倍精度にする（整数とみなすと、倍精度の結果を
+/// 整数で割ってしまう）。種別が既に合っていれば何も足さない。
+fn with_declared_result_kind(
+    expr: &Expr,
+    name: &str,
+    (bound, ty): (BoundExpr, ExprType),
+    env: &BindEnv<'_>,
+) -> (BoundExpr, ExprType) {
+    use crate::sql::cast_value::{CastDst, CastFn, CastSrc};
+    if ty != ExprType::Scalar || is_builtin_function_name(name) {
+        return (bound, ty);
+    }
+    let Some(def) = env.registry.get(name) else {
+        return (bound, ty);
     };
-    args.iter().fold(ProjKind::Null, |acc, a| {
-        common_proj_kind(acc, bound_numeric_kind(a, schema))
-    })
+    let declared = def.return_type.as_ref().and_then(|t| t.numeric_kind());
+    let current = match proj_kind_in_mode(expr, &bound, env.schema, env.exact_int) {
+        ProjKind::Num(k) => Some(k),
+        ProjKind::Null | ProjKind::Other => None,
+    };
+    if current == declared {
+        return (bound, ty);
+    }
+    let (from, to) = match declared {
+        Some(NumericKind::Int2) => (CastSrc::Int8, CastDst::Int2),
+        Some(NumericKind::Int4) => (CastSrc::Int8, CastDst::Int4),
+        Some(NumericKind::Int8) => (CastSrc::Int8, CastDst::Int8),
+        Some(NumericKind::Float4) => (CastSrc::Float8, CastDst::Float4),
+        None => (CastSrc::Float8, CastDst::Float8),
+    };
+    (crate::sql::cast::cast_node(CastFn { from, to }, bound), ty)
 }
 
 /// [`numeric_kind`] の葉の判定（条件式・`abs` の透過を含まない）。
@@ -9657,11 +9821,6 @@ fn scalar_numeric_kind(
             return ty.numeric_kind();
         }
     }
-    bound_leaf_kind(bound, schema)
-}
-
-/// [`scalar_numeric_kind`] のうち、束縛済みの式だけから決まる部分。
-fn bound_leaf_kind(bound: &BoundExpr, schema: Option<&TableSchema>) -> Option<NumericKind> {
     match bound {
         BoundExpr::ColumnRef { index } => {
             let column = schema?.columns.get(*index)?;
@@ -9671,6 +9830,10 @@ fn bound_leaf_kind(bound: &BoundExpr, schema: Option<&TableSchema>) -> Option<Nu
             f: BuiltinFn::TypedArith(_, k) | BuiltinFn::ExactIntArith(_, k),
             ..
         } => Some(*k),
+        BoundExpr::Builtin {
+            f: BuiltinFn::ConditionInt8Arith { .. },
+            ..
+        } => Some(NumericKind::Int8),
         // 式の内側の相関スカラー（Issue #1848）は内側の結果列の型どおり（`count` は bigint、
         // `max(int4)` は int4、`real` は real）。倍精度・その他は `None`（f64 意味論）。
         BoundExpr::CorrelatedScalar(leaf) => NumericKind::from_column_type(leaf.column_type()),
@@ -9728,17 +9891,6 @@ fn bound_leaf_kind(bound: &BoundExpr, schema: Option<&TableSchema>) -> Option<Nu
     }
 }
 
-/// 丸めのない numeric の比較ノード。両辺は [`numeric_operand`] を通した値。
-fn numeric_comparison(op: BinOp, l: BoundExpr, r: BoundExpr) -> (BoundExpr, ExprType) {
-    (
-        BoundExpr::Builtin {
-            f: BuiltinFn::NumericCompare(op),
-            args: vec![l, r],
-        },
-        ExprType::Bool,
-    )
-}
-
 /// NUMERIC 算術（[`BuiltinFn::NumericArith`]）の被演算子を検査する。NUMERIC 値はそのまま、
 /// 数値リテラルは正確な `Decimal` へ、整数種別の式（`Scalar` で運ばれる 2^53 以内の整数）は
 /// そのまま通す。倍精度・単精度などの浮動小数との混在は近似を避けて `0A000` で拒否する
@@ -9749,7 +9901,9 @@ fn numeric_operand(
     ty: ExprType,
     env: &BindEnv<'_>,
 ) -> Result<BoundExpr, SqlSurfaceError> {
-    let unsupported = numeric_partner_unsupported;
+    let unsupported = || SqlSurfaceError::FeatureNotSupported {
+        detail: "NUMERIC arithmetic supports only NUMERIC and integer operands".to_string(),
+    };
     match ty {
         ExprType::Numeric => Ok(bound),
         ExprType::Scalar => {
@@ -9766,12 +9920,6 @@ fn numeric_operand(
             }
         }
         _ => Err(unsupported()),
-    }
-}
-
-fn numeric_partner_unsupported() -> SqlSurfaceError {
-    SqlSurfaceError::FeatureNotSupported {
-        detail: "NUMERIC arithmetic supports only NUMERIC and integer operands".to_string(),
     }
 }
 
@@ -9846,20 +9994,6 @@ enum BranchCoercion {
     Numeric,
     /// 結果が `real`。整数分岐を単精度へ丸める。
     Float4,
-    /// NUMERIC と浮動小数の混在（[`BindEnv::numeric_widen`] のときだけ）。結果型は倍精度で、NUMERIC の
-    /// 分岐を変換する。
-    Float8,
-}
-
-impl BranchCoercion {
-    /// 変換後の結果型（`Float8` だけが統一済みの型 `ty` を変える）。
-    fn result_type(self, ty: ExprType) -> ExprType {
-        if self == BranchCoercion::Float8 {
-            ExprType::Scalar
-        } else {
-            ty
-        }
-    }
 }
 
 /// 統一後の分岐に必要な値変換を決める。`exprs`／`bounds`／`tys` は分岐ごとに同順。
@@ -9869,12 +10003,6 @@ fn branch_coercion(
     branches: &[(&Expr, &BoundExpr, Option<ExprType>)],
 ) -> BranchCoercion {
     if final_ty == ExprType::Numeric && env.numeric_arith {
-        let mixes_float = branches
-            .iter()
-            .any(|(e, b, t)| t.is_some_and(|t| is_float_operand(e, b, t, env)));
-        if env.numeric_widen && mixes_float {
-            return BranchCoercion::Float8;
-        }
         return BranchCoercion::Numeric;
     }
     if final_ty == ExprType::Scalar && (env.typed_arith || env.numeric_arith) {
@@ -9899,12 +10027,6 @@ fn coerce_branch(
     schema: Option<&TableSchema>,
 ) -> BoundExpr {
     use crate::sql::cast_value::{CastDst, CastFn, CastSrc};
-    if coercion == BranchCoercion::Float8 {
-        return match ty {
-            Some(ty) => widen_numeric(bound, ty).0,
-            None => bound,
-        };
-    }
     if coercion == BranchCoercion::None || ty != Some(ExprType::Scalar) {
         return bound;
     }
@@ -10158,18 +10280,6 @@ fn bind_unknown_literal_against(
     }
     if let ExprType::Reg(k) = other_ty {
         return bind_reg_text_literal(k, s);
-    }
-    if other_ty == ExprType::Numeric && env.numeric_widen {
-        return normalize_float_literal_text(s)
-            .ok_or(crate::numeric::NumericError::Malformed(String::new()))
-            .and_then(|text| crate::numeric::parse_literal_exact(&text))
-            .map(|d| (BoundExpr::Numeric(d), ExprType::Numeric))
-            .map_err(|e| match e {
-                crate::numeric::NumericError::OutOfRange => numeric_partner_unsupported(),
-                _ => SqlSurfaceError::invalid_text_representation(
-                    "invalid input syntax for type numeric",
-                ),
-            });
     }
     if is_cast_only_type(other_ty) {
         return Err(cast_only_unsupported(other_ty));
@@ -10962,8 +11072,8 @@ fn rem_harden_operand(expr: Option<&Expr>, e: BoundExpr, env: &BindEnv<'_>) -> B
             f: BuiltinFn::Abs,
             mut args,
         } => {
-            if let (Some(Expr::Call { name, args: src }), 1) = (expr, args.len()) {
-                if src.len() == 1 && name.eq_ignore_ascii_case("abs") {
+            if let (Some(Expr::Call { args: src, .. }), 1) = (expr, args.len()) {
+                if src.len() == 1 {
                     let a = args.remove(0);
                     args.push(rem_harden_checked(src.first(), a, env));
                 }
@@ -10977,13 +11087,7 @@ fn rem_harden_operand(expr: Option<&Expr>, e: BoundExpr, env: &BindEnv<'_>) -> B
         // 引数個数が対応しない場合は硬化せず、そのまま返す）。
         BoundExpr::MinMax { op, args } => {
             let src = match expr {
-                Some(Expr::Call { name, args: a })
-                    if a.len() == args.len()
-                        && (name.eq_ignore_ascii_case("greatest")
-                            || name.eq_ignore_ascii_case("least")) =>
-                {
-                    Some(a)
-                }
+                Some(Expr::Call { args: a, .. }) if a.len() == args.len() => Some(a),
                 _ => None,
             };
             BoundExpr::MinMax {
@@ -11375,7 +11479,7 @@ fn bind_call(
     }
     check_builtin_arity(name, args.len())?;
     let lower_name = name.to_ascii_lowercase();
-    if env.numeric_widen || args.iter().any(|a| contains_numeric_rem(a, env.schema)) {
+    if args.iter().any(|a| contains_numeric_rem(a, env.schema)) {
         if let Some(r) = bind_numeric_fn(&lower_name, args, env, node_budget)? {
             return Ok(r);
         }
@@ -11706,11 +11810,11 @@ fn bind_call(
             case_nesting: env.case_nesting,
             // UDF 本体は従来の f64 意味論のまま（Issue #1539。投影モードは本体へ伝播しない）。
             typed_arith: false,
+            place: ExprPlace::PROJECTION,
             // 呼び出し側の確定時刻を継承する（本体中の時刻関数は呼び出し文の時刻で束縛される）。
             clock: env.clock,
             collation_leaf: false,
             numeric_arith: false,
-            numeric_widen: false,
             exact_int: false,
         };
         // RETURNS 付きは本体の結果を戻り値型へ変換して返す（定義時に型検査済み。Issue #1916）。
@@ -13593,26 +13697,14 @@ fn fold_min_max<'a>(
                 };
                 ExprValue::Scalar(if better { c } else { cur })
             }
-            Some(cur) => match (cur, cand) {
-                // numeric は `eval_binary` の比較を持たないため、丸めのない比較を直接使う。
-                (ExprValue::Numeric(cur), ExprValue::Numeric(cand)) => {
-                    let ord = crate::numeric::cmp_exact(&cand, &cur);
-                    let better = match op {
-                        MinMaxOp::Greatest => ord.is_gt(),
-                        MinMaxOp::Least => ord.is_lt(),
-                    };
-                    ExprValue::Numeric(if better { cand } else { cur })
+            Some(cur) => match eval_binary(cmp, cand.clone(), cur.clone())? {
+                ExprValue::Bool(true) => cand,
+                ExprValue::Bool(false) => cur,
+                _ => {
+                    return Err(SqlSurfaceError::Internal {
+                        detail: "GREATEST/LEAST comparison did not evaluate to boolean".to_string(),
+                    })
                 }
-                (cur, cand) => match eval_binary(cmp, cand.clone(), cur.clone())? {
-                    ExprValue::Bool(true) => cand,
-                    ExprValue::Bool(false) => cur,
-                    _ => {
-                        return Err(SqlSurfaceError::Internal {
-                            detail: "GREATEST/LEAST comparison did not evaluate to boolean"
-                                .to_string(),
-                        })
-                    }
-                },
             },
         });
     }
@@ -14190,6 +14282,16 @@ pub(crate) fn apply_builtin<'a>(
             let b = take_scalar_arg(args, 1)?;
             typed_arith(op, kind, a, b).map(ExprValue::Scalar)
         }
+        BuiltinFn::ConditionInt8Arith { op, exact } => {
+            let a = take_condition_int8_arg(args, 0)?;
+            let b = take_condition_int8_arg(args, 1)?;
+            let r = int_arith_checked(op, NumericKind::Int8, a, b)?;
+            if exact {
+                int8_carrier(r)
+            } else {
+                Ok(ExprValue::Scalar(r as f64))
+            }
+        }
         BuiltinFn::ExactIntArith(op, kind) => {
             let a = take_exact_int_arg(args, 0)?;
             let b = take_exact_int_arg(args, 1)?;
@@ -14348,6 +14450,26 @@ fn typed_arith(op: BinOp, kind: NumericKind, a: f64, b: f64) -> Result<f64, SqlS
     }
 }
 
+/// [`BuiltinFn::ConditionInt8Arith`] の被演算子を取り出す。`Numeric` は入れ子の同じ演算の正確な中間値、
+/// `Scalar` は f64 で運ばれた整数（2^53 を超えて近似になった値を含む）。整数でない・`bigint` の範囲を
+/// 大きく超える値は束縛段の不変条件違反として `Internal`。
+fn take_condition_int8_arg(
+    args: &mut [Option<ExprValue<'_>>],
+    idx: usize,
+) -> Result<i128, SqlSurfaceError> {
+    match args.get_mut(idx).and_then(Option::take) {
+        Some(ExprValue::Numeric(d)) if d.scale() == 0 => Ok(d.unscaled()),
+        Some(ExprValue::Scalar(v))
+            if v.is_finite() && v.fract() == 0.0 && v.abs() <= 18_446_744_073_709_551_616.0 =>
+        {
+            Ok(v as i128)
+        }
+        _ => Err(SqlSurfaceError::Internal {
+            detail: "bigint arithmetic received a non-integer operand".to_string(),
+        }),
+    }
+}
+
 /// 整数算術の共有コア（Issue #2881。[`typed_arith`] と [`exact_int_arith`] が共有し意味論を分岐させない）。
 /// 0 除算は `22012`、整数除算は 0 方向の切り捨て、結果が種別の範囲（int2／int4／int8）外なら `22003`。
 fn int_arith_checked(
@@ -14417,7 +14539,11 @@ fn exact_int_arith(
     if a == leaf_max || b == leaf_max {
         return Err(SqlSurfaceError::numeric_out_of_range("bigint out of range"));
     }
-    let r = int_arith_checked(op, kind, a, b)?;
+    int8_carrier(int_arith_checked(op, kind, a, b)?)
+}
+
+/// 整数を、2^53 以内なら `Scalar`、超えれば scale 0 の `Numeric`（運び手）にする。
+fn int8_carrier(r: i128) -> Result<ExprValue<'static>, SqlSurfaceError> {
     if r.unsigned_abs() <= TYPED_INT_EXACT_MAX as u128 {
         Ok(ExprValue::Scalar(r as f64))
     } else {
