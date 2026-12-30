@@ -18,6 +18,7 @@
 //!   n + (n/2)·log2 n で、既存の式ノード予算（`54000`）と群の深さ上限の内側に収まる。
 
 use crate::sql::allowlist::{SqlSurfaceError, WherePredicate};
+use crate::sql::lexer::Token;
 use crate::sql::udf_call::{ArrayCmpOp, BinOp, Expr};
 
 /// 述語木（`Or` 分岐・`Not` の内側を含む）に行値比較が残っているか。展開の要否判定に使う。
@@ -186,6 +187,121 @@ fn declarative_leaf(op: BinOp, l: &Expr, r: &Expr) -> Option<WherePredicate> {
         op: cmp,
         value: value.clone(),
     })
+}
+
+/// 括弧で書いた行値 `(e1, e2, ...)` の閉じ括弧と、成分ごとのトークン範囲。
+struct RowSide {
+    close: usize,
+    items: Vec<std::ops::Range<usize>>,
+}
+
+/// トークン列に現れる行値（成分 2 個以上の括弧）を、開き括弧の位置で引ける形で集める（1 回の走査）。
+fn row_sides(tokens: &[Token]) -> std::collections::BTreeMap<usize, RowSide> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut stack: Vec<(usize, usize, Vec<std::ops::Range<usize>>)> = Vec::new();
+    for (i, token) in tokens.iter().enumerate() {
+        match token {
+            Token::Punct('(' | '[') => stack.push((i, i.saturating_add(1), Vec::new())),
+            Token::Punct(',') => {
+                if let Some((_, start, items)) = stack.last_mut() {
+                    items.push(*start..i);
+                    *start = i.saturating_add(1);
+                }
+            }
+            Token::Punct(')' | ']') => {
+                if let Some((open, start, mut items)) = stack.pop() {
+                    if *token == Token::Punct(')') && !items.is_empty() {
+                        items.push(start..i);
+                        out.insert(open, RowSide { close: i, items });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// 以前の版が行値の比較に裸で保存した列 `"true"`・`"false"` を、引用付きの列へ戻す。利用者の文には使わない
+/// （裸の語は真偽値リテラル）。呼び出し元は、保存した CHECK・索引とポリシーの述語・ビュー・標準形の関数本体を
+/// 読み直す字句段（`sql::lexer`）。
+///
+/// 戻すのは、裸の語をリテラルと読むと必ず拒否される形だけ。リテラルが受理されるのは `=`・`<>`・`IN` で裸の列と
+/// 向き合うときに限るので、いまの版が保存したリテラルの読み方は変わらない。
+pub(crate) fn restore_legacy_bool_columns(tokens: &mut [Token]) {
+    let is_bare = |t: &Token| matches!(t, Token::Ident(w) if is_bool_word(w));
+    if !tokens.iter().any(is_bare) {
+        return;
+    }
+    let view: &[Token] = tokens;
+    // 成分を包む括弧を外した残り。
+    let inner = |r: &std::ops::Range<usize>| {
+        let mut item = view.get(r.clone()).unwrap_or(&[]);
+        while let [Token::Punct('('), rest @ .., Token::Punct(')')] = item {
+            item = rest;
+        }
+        item
+    };
+    let bare_word = |r: &std::ops::Range<usize>| matches!(inner(r), [t] if is_bare(t));
+    let is_column = |r: &std::ops::Range<usize>| match inner(r) {
+        [Token::Ident(w)] => !is_bool_word(w) && !w.eq_ignore_ascii_case("null"),
+        [Token::QuotedNull(_) | Token::QuotedBoolWord(_) | Token::QualifiedIdent { .. }] => true,
+        _ => false,
+    };
+    let word = |i: usize, k: &str| matches!(view.get(i), Some(Token::Ident(w)) if w.eq_ignore_ascii_case(k));
+    let sides = row_sides(view);
+    let mut columns: Vec<std::ops::Range<usize>> = Vec::new();
+    for lhs in sides.values() {
+        let at = lhs.close.saturating_add(1);
+        let next = at.saturating_add(1);
+        let mut rows: Vec<&RowSide> = Vec::new();
+        let mut ordering = false;
+        let in_at = if word(at, "NOT") { next } else { at };
+        if word(in_at, "IN") {
+            let mut open = in_at.saturating_add(2);
+            while let Some(row) = sides.get(&open) {
+                rows.push(row);
+                if view.get(row.close.saturating_add(1)) != Some(&Token::Punct(',')) {
+                    break;
+                }
+                open = row.close.saturating_add(2);
+            }
+        } else {
+            let not_equal = view.get(next) == Some(&Token::Punct('>'));
+            let open = match view.get(at) {
+                Some(Token::Punct('<')) if not_equal => next.saturating_add(1),
+                Some(Token::Punct('=')) => next,
+                Some(Token::Punct('<' | '>') | Token::Le | Token::Ge) => {
+                    ordering = true;
+                    next
+                }
+                _ => continue,
+            };
+            rows.extend(sides.get(&open));
+        }
+        if rows.is_empty() || rows.iter().any(|r| r.items.len() != lhs.items.len()) {
+            continue;
+        }
+        for (k, l) in lhs.items.iter().enumerate() {
+            let facing = || rows.iter().filter_map(|r| r.items.get(k));
+            if bare_word(l) && (ordering || !facing().any(is_column)) {
+                columns.push(l.clone());
+            }
+            columns.extend(
+                facing()
+                    .filter(|r| bare_word(r) && (ordering || !is_column(l)))
+                    .cloned(),
+            );
+        }
+    }
+    // 範囲は成分 1 個分で、語は（あれば括弧の内側に）1 つだけある。
+    for i in columns.into_iter().flatten() {
+        if let Some(slot) = tokens.get_mut(i) {
+            if let Token::Ident(w) = slot {
+                *slot = Token::QuotedNull(std::mem::take(w));
+            }
+        }
+    }
 }
 
 /// 式として束縛する成分。[`bool_literal_expr`] は包みを外し、真偽値リテラルそのものにする。
@@ -408,6 +524,45 @@ mod tests {
             let mut budget = 1000usize;
             lower_row_compare(&exprs(3), op, &exprs(3), &mut budget).unwrap();
             assert_eq!(budget, 1000, "live budget consumed for {op:?}");
+        }
+    }
+
+    /// 以前の版が裸で保存した列だけを戻し、列と向き合うリテラルは変えない。
+    #[test]
+    fn legacy_bool_columns_are_restored_only_where_a_literal_is_rejected() {
+        for (stored, want) in [
+            ("(a, true) = (1, 2)", vec![3]),
+            ("(1, 2) <> (a, FALSE)", vec![10]),
+            ("(a, (true)) = (1, 2)", vec![4]),
+            ("(a, true) = (a, true)", vec![3, 9]),
+            ("(a, true) = (1, NULL)", vec![3]),
+            ("(a, true) < (1, k)", vec![3]),
+            ("(a, true) >= (b, true)", vec![3, 9]),
+            ("(a, true) IN ((1, 2), (3, 4))", vec![3]),
+            ("(1, 2) NOT IN ((a, true))", vec![11]),
+            ("f((a, true) = (1, 2), true)", vec![5]),
+            ("(b, a) = (true, 1)", vec![]),
+            ("(true, a) <> ((b), 1)", vec![]),
+            ("(t.b, a) IN ((true, 1), (false, 2))", vec![]),
+            ("(\"true\", a) = (true, 1)", vec![]),
+            ("(true, a) IN ((b, 1), (2, 1))", vec![]),
+            ("(a, true) = (1, 2, 3)", vec![]),
+            ("f(a, true) = 1 AND b = true", vec![]),
+            ("a IN (1, true)", vec![]),
+        ] {
+            let before = crate::sql::lexer::tokenize_marked(stored).expect("tokenize");
+            let mut after = before.clone();
+            restore_legacy_bool_columns(&mut after);
+            let changed: Vec<usize> = (0..before.len())
+                .filter(|&i| before.get(i) != after.get(i))
+                .collect();
+            assert_eq!(changed, want, "{stored}");
+            for i in changed {
+                assert!(
+                    matches!(after.get(i), Some(Token::QuotedNull(_))),
+                    "{stored}"
+                );
+            }
         }
     }
 }

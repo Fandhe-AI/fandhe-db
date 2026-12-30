@@ -897,7 +897,7 @@ fn decode_expression_index_tail<'a>(
             }
         }
         Some(IndexPredicateDef {
-            sql,
+            sql: crate::sql::index_expr::current_predicate_text(sql),
             referenced_columns,
         })
     } else {
@@ -950,7 +950,7 @@ fn decode_expression_index_tail<'a>(
             }
         }
         out.push(Some(IndexExpressionDef {
-            sql,
+            sql: crate::sql::index_expr::current_expression_text(sql),
             referenced_columns,
         }));
     }

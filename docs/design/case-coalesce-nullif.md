@@ -213,7 +213,7 @@ PG17 との照合は `scripts/pg17_compare/case_default_name/`（差なし。下
 | CTE・派生表・LATERAL・集合演算の枝・サブクエリ・ビュー・CTAS・`INSERT ... SELECT`・`UPDATE`・`DELETE`・`MERGE`・`ON CONFLICT`・`RETURNING`・カーソル・拡張クエリの準備済み文・SQL／PL/pgSQL 関数・`CHECK`・生成列・索引・行ポリシー | 受理する形は一致（`COPY (SELECT ...)` は結合試験で固定） |
 | `INSERT ... VALUES`・`DEFAULT`・`FROM` の無い `SELECT` | 列は見えないので拒否（`42703`。`DEFAULT` は PostgreSQL が `0A000`、`SELECT 1 WHERE "null" IS NULL` は本 DB が `42601`） |
 | `currval`・`nextval`・`setval`・アドバイザリロック・`generate_series` の引数 | 拒否。以前は `NULL` や真偽の定数として実行していた形がある。`FROM` の無い形は PostgreSQL も `42703` で拒否するが、本 DB は `nextval` が `42601`、アドバイザリロックが `0A000`、`generate_series` の表関数が `22000` |
-| 行値の比較の要素 | `"true"`／`"false"` は列。値の式に使えない `BOOLEAN` 列は `22000`。裸の語は、括弧で囲んでも真偽の定数（`(b, n) = ((true), 1)`） |
+| 行値の比較の要素 | `"true"`／`"false"` は列。値の式に使えない `BOOLEAN` 列は `22000`。裸の語は、括弧で囲んでも真偽の定数（`(b, n) = ((true), 1)`）。以前の版が引用なしで保存した本文は、リテラルと読むと必ず拒否される位置の語だけを列に戻す |
 | `jsonb_path_*` の silent 引数 | 同名の列が無ければ `42703`。列があれば `0A000`（定数だけを受理する。普通の名前の列でも同じ） |
 | `CYCLE` 句の `TO`・`DEFAULT` の値 | 定数だけを書ける位置なので、引用付きの語は `42601` |
 

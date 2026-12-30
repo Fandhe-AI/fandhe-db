@@ -545,4 +545,33 @@ impl Storage {
         w.commit()?;
         Ok(())
     }
+
+    /// 以前の版が保存した索引の本文（列 `word` の引用が無い形）を再現する試験専用の書き込み。
+    /// `core::bool_word_stored_body_tests` が使う。書き換えた索引の数を返す。
+    pub(crate) fn unquote_index_texts_for_test(&self, word: &str) -> super::super::Result<usize> {
+        let quoted = format!("\"{word}\"");
+        let w = self.db().begin_write()?;
+        let mut changed = Vec::new();
+        {
+            #[allow(clippy::disallowed_methods)]
+            let mut t = w.open_table(super::super::INDEX_CATALOG_TABLE)?;
+            for entry in redb::ReadableTable::iter(&t)? {
+                let (key, value) = entry?;
+                let mut def = super::super::decode_index_def(key.value(), value.value())?;
+                let texts = def.expressions.iter_mut().flatten().map(|e| &mut e.sql);
+                for sql in texts.chain(def.predicate.iter_mut().map(|p| &mut p.sql)) {
+                    *sql = sql.replace(&quoted, word);
+                }
+                changed.push((
+                    key.value().to_string(),
+                    super::super::encode_index_def(&def)?,
+                ));
+            }
+            for (key, bytes) in &changed {
+                t.insert(key.as_str(), bytes.as_slice())?;
+            }
+        }
+        w.commit()?;
+        Ok(changed.len())
+    }
 }

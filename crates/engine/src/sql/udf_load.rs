@@ -118,7 +118,11 @@ fn representable_routine(def: &FunctionDef) -> Option<RoutineDefinition> {
         ret,
         language: def.language,
         attrs: def.attrs.clone(),
-        body_source: def.body_source.clone(),
+        body_source: def
+            .standard_body
+            .then(|| super::lexer::requoted_standard_body(&def.body_source))
+            .flatten()
+            .unwrap_or_else(|| def.body_source.clone()),
     })
 }
 

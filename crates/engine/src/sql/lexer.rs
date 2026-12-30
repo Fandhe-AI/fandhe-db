@@ -674,6 +674,7 @@ fn tokenize_stored_view_body_pinned(input: &str) -> Result<(Vec<Token>, bool), L
             }
         }
     }
+    super::row_compare::restore_legacy_bool_columns(&mut tokens);
     let pinned = !has_case_name_marker(input)
         && super::case_item_name::pin_legacy_case_item_names(&mut tokens);
     Ok((tokens, pinned))
@@ -836,7 +837,7 @@ pub fn tokenize_marked(input: &str) -> Result<Vec<Token>, LexError> {
 /// カタログに保存した式・述語の読み直し。[`tokenize_marked`] と同じだが、裸の `current_user` 等は
 /// 以前の版が保存した列・引数の参照なので [`Token::Ident`] のまま返す。日時の語は値。
 pub(crate) fn tokenize_stored_expression(input: &str) -> Result<Vec<Token>, LexError> {
-    tokenize_impl(
+    let mut tokens = tokenize_impl(
         input,
         false,
         true,
@@ -844,13 +845,37 @@ pub(crate) fn tokenize_stored_expression(input: &str) -> Result<Vec<Token>, LexE
         BareWords::Expression,
         Input::Expression,
         None,
-    )
+    )?;
+    super::row_compare::restore_legacy_bool_columns(&mut tokens);
+    Ok(tokens)
+}
+
+/// 保存した標準形の関数本体（`RETURN`・`BEGIN ATOMIC`）が以前の版の形のときだけ、列の引用を戻した本文を返す
+/// （[`super::row_compare::restore_legacy_bool_columns`]）。文字列で書いた本体は利用者の文なので渡さない。
+/// 呼び出し元は `sql::udf_load`。
+pub(crate) fn requoted_standard_body(body: &str) -> Option<String> {
+    // 関数の読み込みのたびに通るので、語を含まない本体は字句解析しない。
+    let lower = body.to_ascii_lowercase();
+    if !lower.contains("true") && !lower.contains("false") {
+        return None;
+    }
+    let (mut tokens, quoted_at) = tokenize_marked_quoted_at(body).ok()?;
+    for i in quoted_at {
+        if let Some(slot) = tokens.get_mut(i) {
+            if let Token::Ident(w) = slot {
+                *slot = Token::QuotedNull(std::mem::take(w));
+            }
+        }
+    }
+    let before = tokens.clone();
+    super::row_compare::restore_legacy_bool_columns(&mut tokens);
+    (tokens != before).then(|| render_tokens(&tokens)).flatten()
 }
 
 /// 保存した CHECK 述語の読み直し。CHECK は値の語を保存しないため、裸の語はすべて列の名前。
 /// 呼び出し元は `sql::allowlist::parse_check_predicate_text`。
 pub(crate) fn tokenize_stored_check(input: &str) -> Result<Vec<Token>, LexError> {
-    tokenize_impl(
+    let mut tokens = tokenize_impl(
         input,
         false,
         true,
@@ -858,7 +883,9 @@ pub(crate) fn tokenize_stored_check(input: &str) -> Result<Vec<Token>, LexError>
         BareWords::Names,
         Input::Expression,
         None,
-    )
+    )?;
+    super::row_compare::restore_legacy_bool_columns(&mut tokens);
+    Ok(tokens)
 }
 
 /// 引用付き `NULL` の [`Token::QuotedNull`] を `Token::Ident` へ戻す（引用情報を捨てる。
