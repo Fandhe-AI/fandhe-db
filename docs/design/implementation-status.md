@@ -5007,3 +5007,11 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 論理ダンプの復元は専用の入口で所有者として評価し、所有者の `SELECT` の検査だけを省く。
 - 記録先: [role-privilege-model.md](role-privilege-model.md)「Issue #4665 実装記録（matview の REFRESH）」。
 - 依存・`unsafe`・CI の変更なし。
+
+## Issue #4666: 評価のロールが決まらない matview を含むダンプの復元（RECOVER-16・TABLE-42・RLS-13 ポインタ）
+
+- 所有者の記録が無く、`TO <ロール>` のポリシーがある表を読むマテリアライズド VIEW があっても、`dump-restore` が全体を失敗させず、
+  それ（とそれを読むもの）だけを中身なしで戻す。名前と直し方を標準エラーに出し、終了コード 6 を返す。
+- 文脈を注入しない埋め込み利用で、SCHEMA 配下の `REFRESH ... WITH NO DATA` も DDL 権限の無い主体には `42501` にした。
+- 記録先: [logical-dump.md](logical-dump.md) §15.7、[role-privilege-model.md](role-privilege-model.md)「matview の REFRESH」。
+- 依存・`unsafe`・CI・ダンプの形式の変更なし。

@@ -17,6 +17,8 @@
   BREAKING CHANGE: 所有者以外が REFRESH していたマテリアライズドビューは、次の REFRESH で中身が所有者に見える行に変わる。更新前の中身は所有者に見えない行を含みうるので、更新の後に一度 REFRESH する。
   BREAKING CHANGE: 所有者が本文の表・ビューの `SELECT` を持たないと、誰が REFRESH しても `42501` になる。所有者へ `GRANT SELECT` を実行する。所有者の権限の根拠が `--ddl-allowed-users` だけの場合は、所有者本人の REFRESH だけが通る。
   複数のテナントで共有するマテリアライズドビューの所有者は、作成したテナントの分だけ記録される。ほかのテナントではこれまでどおり DDL 権限で REFRESH でき、実行者で評価する。テナントごとに `ALTER MATERIALIZED VIEW <名前> OWNER TO <ロール>` を実行すると、そのテナントでも上の規則になる。DDL 権限の無い所有者・`MAINTAIN` の保持者は、共有するマテリアライズドビューの `WITH NO DATA` を実行できない（`42501`）。実体化の文脈を注入しない埋め込み利用では、共有していなくても同じ。
+- 所有者の記録が無く、`TO <ロール>` のポリシーがある表を読むマテリアライズドビューを含む論理ダンプが、復元（`dump-restore`）で全体ごと `0A000` になっていたのを、そのビューとそれを読むビューだけを中身なし（読むと `55000`）で戻すようにした（Issue #4666・RECOVER-16 ポインタ。[logical-dump.md](docs/design/logical-dump.md) §15.7）。評価するロールを推測して中身を作ることはしない。名前と直し方（`ALTER MATERIALIZED VIEW ... OWNER TO` の後に `REFRESH`）を標準エラーに出し、終了コードは新しい値の 6 になる（公開は済んでいる）。ダンプの形式は変えていないので、修正前に書き出したダンプもそのまま復元できる。`EngineCore::restore_refresh_materialized_view` は、中身を作ったかどうかを表す `RestoredMatview` を返す。
+  文脈を注入しない埋め込み利用では、DDL 権限の無い所有者・`MAINTAIN` の保持者の `REFRESH ... WITH NO DATA` を、SCHEMA 配下でも `42501` で拒否する。
 - 引用付きの `"current_date"`・`"current_time"`・`"current_timestamp"`・`"localtime"`・`"localtimestamp"` を、常に名前として読む（Issue #4636・SQL-37 ポインタ。範囲と PG17 との差は [datetime-scalar-functions.md](docs/design/datetime-scalar-functions.md)「実装記録（#4636）」）。同じ名前の表・別名・列は、SCHEMA 配下の表の作成と PL/pgSQL の変数名を含めて、ほかの名前と同じく扱う。裸の 5 語の読み方（値の位置は値、`GROUP BY`・`DISTINCT`・JOIN・`UPDATE ... FROM`・`MERGE` などの列名だけが入る位置は同名の列）は変えない。
   BREAKING CHANGE: 引用付きの名前が今日の日時の値として読まれていた文の結果が変わる（集合演算の枝・`UPDATE ... FROM`・`MERGE` の代入などは、同名の列を読む）。
   BREAKING CHANGE: 関数の本体などの保存済みの定義に引用付きの 5 語を書いていた場合も、開き直すと名前として読む。同名の列が無ければ、今日の値を返さず `42703` などになる。今日の値が要る定義は、引用を外して作り直す。

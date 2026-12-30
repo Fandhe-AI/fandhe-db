@@ -81,6 +81,7 @@ mod matview_subject;
 // 掃除要求を起点に旧世代の実体・印を消す掃除ジョブの 1 サイクル（TABLE-42・Issue #3949）。
 mod matview_cleanup;
 pub use matview_cleanup::MatviewCleanupCycle;
+pub use matview_subject::RestoredMatview;
 // 準備済み文の再 Parse が `$n` の型の食い違いを見つけたときの SQLSTATE 診断（Issue #3824）。
 mod refresh_param_diag;
 mod row_lock_exec;

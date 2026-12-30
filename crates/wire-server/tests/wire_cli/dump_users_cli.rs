@@ -584,3 +584,151 @@ fn restore_rejects_tampered_role_and_privilege_directives() {
     assert_restore_rejected(&dir, &from, &[], 4, "directive in a shared dump");
     assert!(Path::new(&from).exists());
 }
+
+/// 復元した DB の中身を、行ポリシーの無い matview の読み取りで確かめる（未束縛の運用者。matview ごとの `1,2` の形か SQLSTATE）。
+fn matview_ids(db: &str, tenant: &str, mvs: &[&str]) -> Vec<String> {
+    let core = open_core(db);
+    mvs.iter()
+        .map(|mv| {
+            let sql = format!("SELECT id FROM {mv} ORDER BY id");
+            match operator_sql(&core, tenant, &sql) {
+                Ok(engine::sql::SqlOutcome::Query(r)) => r
+                    .rows
+                    .iter()
+                    .map(|row| match row.cells.first() {
+                        Some(engine::sql::exec::Cell::Integer(n)) => n.to_string(),
+                        Some(engine::sql::exec::Cell::SignedInteger(n)) => n.to_string(),
+                        other => panic!("unexpected cell {other:?}"),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(","),
+                Ok(o) => panic!("expected rows, got {o:?}"),
+                Err(e) => e.wire_code().to_string(),
+            }
+        })
+        .collect()
+}
+
+fn open_core(db: &str) -> engine::core::EngineCore {
+    engine::core::EngineCore::open(Path::new(db)).expect("open database")
+}
+
+/// ロールに束縛しない運用者（DDL 権限あり）として 1 文を実行する。この主体が作った matview には所有者の記録が無い。
+fn operator_sql(
+    core: &engine::core::EngineCore,
+    tenant: &str,
+    sql: &str,
+) -> Result<engine::sql::SqlOutcome, engine::sql::allowlist::SqlSurfaceError> {
+    sql_as(core, tenant, None, sql)
+}
+
+/// 認証済みセッションと同じ可視性の文脈・DDL 権限ありで 1 文を実行する（`role` があれば束縛する）。
+fn sql_as(
+    core: &engine::core::EngineCore,
+    tenant: &str,
+    role: Option<u64>,
+    sql: &str,
+) -> Result<engine::sql::SqlOutcome, engine::sql::allowlist::SqlSurfaceError> {
+    use engine::storage::Visibility;
+    let ctx = engine::policy::PolicyContext::with_visibilities(
+        tenant,
+        [Visibility::Public, Visibility::Private],
+    )
+    .expect("context");
+    let mut session = engine::sql::mode::SessionState::default();
+    assert!(session.bind_resolution_tenant(tenant));
+    session.allow_ddl();
+    if let Some(id) = role {
+        session.bind_role_ids(id, id);
+    }
+    core.execute_sql_in_session(&ctx, &mut session, sql)
+}
+
+/// 所有者の記録が無く、`TO <ロール>` のポリシーがある表を読む matview は、評価するロールが決まらない。復元全体は止めず、
+/// その matview とそれを読む matview だけを中身なし（`55000`）で戻し、名前と直し方を標準エラーに、件数を標準出力に出して、
+/// 終了コード 6 で終わる（Issue #4666・RECOVER-16 ポインタ）。ほかの matview は中身も戻る。
+#[test]
+fn ownerless_matviews_over_role_policies_are_restored_without_data() {
+    let fx = common::TempFixtureDir::new("dump-ownerless-matview");
+    let db = fx.db_path_str();
+    let dir = dir_of(&db);
+    let mvs = ["direct", "via_view", "nested", "owned", "open"];
+    {
+        let core = open_core(&db);
+        for sql in [
+            "CREATE ROLE ow NOLOGIN",
+            "CREATE TABLE t (id BIGINT PRIMARY KEY)",
+            "CREATE TABLE free (id BIGINT PRIMARY KEY)",
+            "INSERT INTO t (id) VALUES (1), (2), (3) USING OPERATION_ID 'op-1'",
+            "INSERT INTO free (id) VALUES (9) USING OPERATION_ID 'op-2'",
+            "CREATE VIEW v AS SELECT id FROM t",
+            "CREATE MATERIALIZED VIEW direct AS SELECT id FROM t",
+            "CREATE MATERIALIZED VIEW via_view AS SELECT id FROM v",
+            "CREATE MATERIALIZED VIEW nested AS SELECT id FROM direct",
+            "CREATE MATERIALIZED VIEW owned AS SELECT id FROM t",
+            "CREATE MATERIALIZED VIEW open AS SELECT id FROM free",
+            "CREATE UNIQUE INDEX direct_u ON direct (id)",
+            // ポリシーは matview の後で付ける（付けた後は、未束縛の運用者には作れない）。
+            "CREATE POLICY p ON t TO ow USING (id <= 2)",
+            "ALTER TABLE t ENABLE ROW LEVEL SECURITY",
+        ] {
+            operator_sql(&core, "tenant-a", sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        let owned = "ALTER MATERIALIZED VIEW owned OWNER TO ow";
+        sql_as(&core, "tenant-a", Some(1), owned).expect(owned);
+    }
+    assert_eq!(
+        matview_ids(&db, "tenant-a", &mvs),
+        ["1,2,3", "1,2,3", "1,2,3", "1,2,3", "9"]
+    );
+    let out = s(&dir.join("a.sql")).to_string();
+    let o = run(&dump_args(&db, &out, &["--tenant", "tenant-a"]));
+    assert_eq!(code(&o), Some(0), "stderr: {}", stderr(&o));
+
+    let restored = s(&dir.join("restored.redb")).to_string();
+    let o = run(&["dump-restore", "--from", &out, "--db", &restored]);
+    let err = stderr(&o);
+    assert_eq!(code(&o), Some(6), "stderr: {err}");
+    let warnings: Vec<&str> = err.lines().filter(|l| l.contains("WARNING")).collect();
+    assert_eq!(warnings.len(), 3, "{err}");
+    for (mv, fix) in [
+        ("direct", "OWNER TO <role>, then REFRESH"),
+        ("via_view", "OWNER TO <role>, then REFRESH"),
+        ("nested", "populate that one first"),
+    ] {
+        assert!(
+            warnings.iter().any(|l| l.contains(&format!(
+                "materialized view \"{mv}\" was restored without data"
+            )) && l.contains(fix)),
+            "{mv}: {err}"
+        );
+    }
+    let summary = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(summary.starts_with("dump-restore written: "), "{summary}");
+    assert!(
+        summary.trim_end().ends_with(" matviews_not_populated=3"),
+        "{summary}"
+    );
+    assert_no_temp_leftovers(&dir);
+    // 中身なしの matview は全行でも推測したロールの行でもなく `55000`。所有者の記録があるものは所有者に見える行。
+    assert_eq!(
+        matview_ids(&restored, "tenant-a", &mvs),
+        ["55000", "55000", "55000", "1,2", "9"]
+    );
+
+    // 警告の案内どおりに直せる（DDL 権限のあるロール `ow` で行う。ロール ID は作成順で 1）。
+    {
+        let core = open_core(&restored);
+        for sql in [
+            "ALTER MATERIALIZED VIEW \"direct\" OWNER TO ow",
+            "REFRESH MATERIALIZED VIEW \"direct\"",
+            "REFRESH MATERIALIZED VIEW \"nested\"",
+        ] {
+            sql_as(&core, "tenant-a", Some(1), sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+    }
+    assert_eq!(
+        matview_ids(&restored, "tenant-a", &["direct", "nested"]),
+        ["1,2", "1,2"]
+    );
+}
