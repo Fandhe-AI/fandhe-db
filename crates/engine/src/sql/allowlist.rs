@@ -8247,6 +8247,7 @@ impl<'a> Parser<'a> {
         match self.advance() {
             Some(Token::StringLiteral(s)) => Ok(s.clone()),
             Some(Token::SessionValue(_)) => Err(session_value_not_here()),
+            Some(Token::TimeValue(_)) => Err(time_value_not_here()),
             other => Err(SqlSurfaceError::unsupported(format!(
                 "expected string literal, got {other:?}"
             ))),
@@ -12650,6 +12651,7 @@ impl<'a> Parser<'a> {
                     values.push(s.clone());
                 }
                 Some(Token::SessionValue(_)) => return Err(session_value_not_here()),
+                Some(Token::TimeValue(_)) => return Err(time_value_not_here()),
                 other => {
                     return Err(SqlSurfaceError::unsupported(format!(
                         "IN list elements must be string literals, got {other:?}"
@@ -15534,6 +15536,7 @@ impl<'a> Parser<'a> {
                 ))),
             },
             Some(Token::SessionValue(_)) => Err(session_value_not_here()),
+            Some(Token::TimeValue(_)) => Err(time_value_not_here()),
             other => Err(SqlSurfaceError::unsupported(format!(
                 "expected literal value, got {other:?}"
             ))),
@@ -26871,6 +26874,7 @@ fn parse_join_eq_rhs(
             })
         }
         Some(Token::SessionValue(_)) => Err(session_value_not_here()),
+        Some(Token::TimeValue(_)) => Err(time_value_not_here()),
         other => Err(SqlSurfaceError::unsupported(format!(
             "unsupported JOIN WHERE literal, got {other:?}"
         ))),

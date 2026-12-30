@@ -14,7 +14,7 @@ const WORDS: [&str; 5] = [
 /// 期待値。1 行は `<語>\t<文>\t<結果>`。実行時刻で変わる数字は落としてある。
 const GOLDEN: &str = include_str!("sql4636_bare_time_words.golden");
 
-const WORLD: [&str; 5] = [
+const WORLD: [&str; 9] = [
     "CREATE TABLE c (id BIGINT PRIMARY KEY, x TEXT, \"current_date\" TEXT, \"current_time\" TEXT, \
      \"current_timestamp\" TEXT, \"localtime\" TEXT, \"localtimestamp\" TEXT)",
     "INSERT INTO c (id, x, \"current_date\", \"current_time\", \"current_timestamp\", \"localtime\", \
@@ -23,6 +23,16 @@ const WORLD: [&str; 5] = [
     "CREATE TABLE src (id BIGINT PRIMARY KEY, x TEXT)",
     "INSERT INTO src (id, x) VALUES (1, 's') USING OPERATION_ID 'w2'",
     "CREATE TABLE ev (id BIGINT PRIMARY KEY, d DATE, ts TIMESTAMPTZ, tm TIME, n TEXT)",
+    "CREATE TABLE s2 (id BIGINT PRIMARY KEY, \"current_date\" TEXT, \"current_time\" TEXT, \
+     \"current_timestamp\" TEXT, \"localtime\" TEXT, \"localtimestamp\" TEXT)",
+    "INSERT INTO s2 (id, \"current_date\", \"current_time\", \"current_timestamp\", \
+     \"localtime\", \"localtimestamp\") \
+     VALUES (7, 'zz', 'zz', 'zz', 'zz', 'zz') USING OPERATION_ID 'w3'",
+    "CREATE TABLE s3 (id BIGINT PRIMARY KEY, \"current_date\" TEXT, \"current_time\" TEXT, \
+     \"current_timestamp\" TEXT, \"localtime\" TEXT, \"localtimestamp\" TEXT)",
+    "INSERT INTO s3 (id, \"current_date\", \"current_time\", \"current_timestamp\", \
+     \"localtime\", \"localtimestamp\") \
+     VALUES (8, 'zz', 'zz', 'zz', 'zz', 'zz') USING OPERATION_ID 'w4'",
 ];
 
 /// `{w}` が対象の語。
@@ -93,6 +103,21 @@ const STATEMENTS: &[&str] = &[
     "CREATE INDEX be ON c ({w})",
     "SELECT x FROM c AS {w}",
     "SELECT x AS {w} FROM c WHERE id = 1",
+    // 値を受け付けない右辺の形（エラー文にトークンの内部表現を出さない）。
+    "SELECT id FROM c WHERE x IN ('a', {w})",
+    "SELECT a.id FROM c a JOIN src b ON a.id = b.id WHERE a.x < {w}",
+    "SELECT a.id FROM c a JOIN src b ON a.id = b.id AND a.x = {w}",
+    "SELECT a.id FROM c a JOIN src b ON a.id = b.id WHERE a.x IN ('a', {w})",
+    "UPDATE ev SET n = 'z' FROM src WHERE ev.id = src.id AND ev.n = {w} USING OPERATION_ID 'u5'",
+    "DELETE FROM ev USING src WHERE ev.id = src.id AND ev.d < {w} USING OPERATION_ID 'd2'",
+    "MERGE INTO ev USING src ON ev.id = src.id WHEN MATCHED AND ev.d < {w} THEN DELETE USING OPERATION_ID 'm2'",
+    // 以前の版が同名の列を読んでいた形。
+    "SELECT DISTINCT {w} FROM c",
+    "SELECT sum(id) OVER (PARTITION BY {w}) FROM c",
+    "DELETE FROM ev USING s2 WHERE ev.id = s2.id AND {w} = 'zz' USING OPERATION_ID 'd3'",
+    "MERGE INTO ev USING s2 ON ev.id = s2.id WHEN NOT MATCHED THEN INSERT (id, n) VALUES (s2.id, {w}) USING OPERATION_ID 'm3'",
+    "MERGE INTO ev USING s3 ON ev.id = s3.id WHEN NOT MATCHED THEN INSERT (id, d) VALUES (s3.id, {w}) USING OPERATION_ID 'm4'",
+    "SELECT id FROM ev WHERE id = 8 AND d IS NOT NULL",
     // Tx を失敗させうる文は最後に置く。
     "BEGIN",
     "DECLARE cur CURSOR FOR SELECT {w} FROM c WHERE id = 1",
