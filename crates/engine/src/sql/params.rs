@@ -2413,7 +2413,13 @@ fn window_having_clause(tokens: &[Token]) -> Option<usize> {
 fn awaits_operand(token: &Token) -> bool {
     match token {
         Token::Keyword(_) => true,
-        Token::Ident(name) => name.eq_ignore_ascii_case("AS"),
+        // 文脈語のうち、直後に被演算子が要るもの（字句解析では `Ident`）。
+        Token::Ident(name) => [
+            "AS", "OR", "NOT", "CASE", "WHEN", "THEN", "ELSE", "LIKE", "ILIKE", "BETWEEN", "TO",
+            "ESCAPE",
+        ]
+        .iter()
+        .any(|w| name.eq_ignore_ascii_case(w)),
         Token::Punct(c) => !matches!(c, ')' | ']'),
         Token::QuotedBoolWord(_)
         | Token::QuotedCollationName(_)
@@ -4555,6 +4561,11 @@ mod tests {
             "a = b COLLATE \"und-x-icu\"",
             "a = current_user",
             "a = t.b",
+            "a IS NOT NULL",
+            "NOT a",
+            "a = 1 OR b = 2",
+            "a NOT LIKE 'x' ESCAPE '!'",
+            "CASE WHEN a = 1 THEN 1 ELSE 2 END = 1",
         ] {
             let sql = format!(
                 "SELECT count(*), row_number() OVER () FROM t WHERE {before} HAVING (b = $1)"
@@ -4574,6 +4585,10 @@ mod tests {
             format!("{HEAD} WHERE \"having\" = $1"),
             format!("{HEAD} WHERE x = \"having\" AND a = $1"),
             format!("{HEAD} WHERE x = 1 AND \"having\" = $1"),
+            format!("{HEAD} WHERE x = 1 OR \"having\" IS NOT NULL AND a = $1"),
+            format!("{HEAD} WHERE NOT \"having\" IS NULL AND a = $1"),
+            format!("{HEAD} WHERE x LIKE \"having\" ESCAPE '!' AND a = $1"),
+            format!("{HEAD} WHERE CASE WHEN \"having\" IS NULL THEN 1 ELSE 2 END = 1 AND a = $1"),
         ] {
             assert_eq!(positions(&sql).ok(), Some(1), "{sql}");
         }
