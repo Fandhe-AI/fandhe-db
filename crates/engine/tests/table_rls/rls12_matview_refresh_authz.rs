@@ -349,6 +349,7 @@ fn shared_matviews_are_not_emptied_for_other_tenants() {
 }
 
 /// 未束縛のセッションが REFRESH できるのは DDL 権限を持つ運用者だけで、PL/pgSQL・`DO`・トリガの中からは誰も実行できない。
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn unbound_refresh_is_limited_to_operators_and_plain_statements() {
     let (core, _g) = new_core("rls12-refresh-unbound", &[]);
