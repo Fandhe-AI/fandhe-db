@@ -4881,14 +4881,25 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 ## Issue #4647（先行分）: 条件と集計の引数の整数の算術を PostgreSQL 17 に揃える（SQL-24・SQL-42・SQL-57・SQL-58 ポインタ）
 
 - 文の条件・集計の引数・集計の内側の `ORDER BY` を、投影と同じ型付きの算術で束縛する（`udf_call::ExprArith`・`parser::PredicateContext`）。
-  式引数の集計は、同じ数値種別の列と同じ累積器・結果型を使う。
+  `smallint`・`integer` の式を引数に取る集計は、同じ型の列と同じ累積器・結果型を使う。`bigint` の式は 2^53 を超える値を
+  正確に運べないので、倍精度の累積のままにする（`bind_aggregate_arg_expr`）。
 - 保存される定義（`CHECK`・式索引と部分索引・UDF 本体・ポリシー）の計算は変えない。計算の違う索引は条件に使わず全走査する。
   受け皿は #4647。疑似列 `id` を読む算術と 2^53 を超える中間値の差は #3534。
 - 再送の照合: 述語形の `UPDATE`・`DELETE` と `ON CONFLICT DO UPDATE` の `WHERE` で `a / 2` と `a / 2.0` を別の内容にする。
   区別が要る文だけバイト列が変わり、ハッシュの版は上げない。分割実行は、条件に算術などを含む文に印を足し、
   更新前に中断したジョブの再開を `22023` で止める（[partitioned-dml.md](partitioned-dml.md) 6 節）。
-- 式引数の集計の numeric 結果を読む式（集計後の投影・`HAVING`・`ORDER BY`）は、numeric のまま計算・比較・並べ替えする。
-  倍精度へ変換するのは、浮動小数と混ざる所と、倍精度版しかない関数の引数だけ。
-- UDF 呼び出しの数値種別は、展開後の本体だけから決める（`udf_call::bound_numeric_kind`）。
+- 受理していた文を拒否しないため、新しい型を使うのは次の範囲に限る。
+  - 集計を読む式（集計後の投影・`HAVING`・`ORDER BY`）は、numeric を返す集計（`avg`・分散系）を倍精度の別の項目として
+    読む。整数で読むのは `sum`・`min`・`max` で、式が `is_integer_form` の形（乗算・UDF・2^53 以上のリテラルを含まない）の
+    ときだけ。numeric のまま計算すると、桁あふれと、型を受けない演算での拒否が起きるため。
+  - 結果の型をほかの枝・後の文が前提にする場所は `parser::ExprAggregateGuard` で狭める。集合演算・再帰 CTE・
+    `CREATE TABLE AS` は値も型も以前のまま（受け皿 #4647）、`INSERT ... SELECT` と `MERGE` の元は numeric だけを倍精度にする。
+- 条件・集計の引数の `bigint` の演算は 2^53 を超えても続ける（`BuiltinFn::ConditionInt8Arith`）。入れ子の中間値は丸めずに
+  渡し、`abs(b * b) / b` のように丸めた値を割る形だけ、以前と同じ倍精度の除算にする。
+- UDF 呼び出しの結果は、条件・集計の引数の算術の被演算子と数値の集計の引数そのもの（`udf_call::ExprPlace`）では、
+  `RETURNS` の宣言型、無ければ倍精度とする（`with_declared_result_kind`）。`CAST`・配列・ほかの関数の引数と
+  `array_agg` などの要素は、受理していた変換を保つため展開後の種別のまま渡す。
+  引数・戻り値の値を変えない型変換は展開後の式に残らず、列の型から推測すると小数を切り捨てるため。投影は以前のままで、
+  本体の最上位が `abs`・`GREATEST`・`LEAST` のときに別の引数の型を使う誤りだけを直した（`is_bound_from`）。
 - テスト: `crates/engine/tests/sql_t01_39/sql4647_integer_condition_arith.rs`・`tests/core_misc/expression_index_planner.rs`。
   照合: `scripts/pg17_compare/integer_arith_conditions/`。
