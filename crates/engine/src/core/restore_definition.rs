@@ -71,14 +71,7 @@ impl EngineCore {
     ) -> Result<(), RestoreDefinitionError> {
         Self::check_resolution_tenant(session, ctx)?;
         self.restore_definition_unscrubbed(ctx, session, sql, |core, parsed| {
-            match arithmetic {
-                RestoredArithmetic::Unrecorded => {}
-                RestoredArithmetic::Declared(directives) => {
-                    core.require_exact_directives(ctx, parsed, directives)?;
-                }
-            }
-            // 記録の無い形式でも、受理する指示が `FLOAT` だけの形式でも、作る定義は倍精度で計算する。
-            stamp(parsed, ExprArith::Float)
+            core.assign_restored_arithmetic(ctx, parsed, arithmetic)
         })
         .map_err(|e| match e {
             RestoreDefinitionError::Sql(e) => RestoreDefinitionError::Sql(self.scrub_error(ctx, e)),
@@ -115,6 +108,23 @@ impl EngineCore {
         Ok(())
     }
 
+    /// 解析済みの文を版の出所と照合し、作る定義のすべてに版を付ける。
+    fn assign_restored_arithmetic(
+        &self,
+        ctx: &PolicyContext,
+        parsed: &mut ParsedSql,
+        arithmetic: RestoredArithmetic<'_>,
+    ) -> Result<(), RestoreDefinitionError> {
+        match arithmetic {
+            RestoredArithmetic::Unrecorded => {}
+            RestoredArithmetic::Declared(directives) => {
+                self.require_exact_directives(ctx, parsed, directives)?;
+            }
+        }
+        // 記録の無い形式でも、受理する指示が `FLOAT` だけの形式でも、作る定義は倍精度で計算する。
+        stamp(parsed, ExprArith::Float)
+    }
+
     /// 文が作る式つきの定義と指示の対象が 1 対 1 で一致することを確かめる。`directives` に重複は無い
     /// （[`ArithmeticDirectives::push`] が拒否する）。
     fn require_exact_directives(
@@ -136,7 +146,11 @@ impl EngineCore {
             });
         }
         let created = created_definitions(parsed)?;
-        if created.len() == declared.len() && created.iter().all(|d| declared.contains(d)) {
+        // 同じ名前を 2 回書いた文で件数だけがそろう場合も、余った指示を見逃さないよう両方向で確かめる。
+        if created.len() == declared.len()
+            && created.iter().all(|d| declared.contains(d))
+            && declared.iter().all(|d| created.contains(d))
+        {
             Ok(())
         } else {
             Err(RestoreDefinitionError::Rejected)
@@ -299,6 +313,54 @@ mod tests {
         }
     }
 
+    /// どちらの版の出所でも、作る定義のすべてに倍精度の版が付く（新しい定義の既定に任せない）。
+    #[test]
+    fn both_sources_stamp_every_definition_as_float() {
+        let (core, _g) = open("restore-def-source");
+        ok(&core, TENANT, "CREATE TABLE t (a INTEGER)");
+        for (sql, targets, count) in [
+            (
+                "CREATE TABLE u (a INTEGER, CONSTRAINT c1 CHECK (a > 0), CONSTRAINT c2 CHECK (a < 9))",
+                vec!["CHECK \"c1\" ON TABLE \"u\"", "CHECK \"c2\" ON TABLE \"u\""],
+                2,
+            ),
+            ("CREATE INDEX i ON t ((a / 2))", vec!["INDEX \"i\""], 1),
+            (
+                "CREATE POLICY p ON t USING (a > 0) WITH CHECK (a > 1)",
+                vec!["POLICY \"p\" ON TABLE \"t\""],
+                1,
+            ),
+        ] {
+            let declared = directives(&targets);
+            for source in [
+                RestoredArithmetic::Unrecorded,
+                RestoredArithmetic::Declared(&declared),
+            ] {
+                let mut stamps = Vec::new();
+                // 付いた版だけを見て、実行の前に止める（次の出所でも同じ文を使う）。
+                let r = core.restore_definition_unscrubbed(
+                    &ctx(TENANT),
+                    &mut ddl_session(),
+                    sql,
+                    |core, parsed| {
+                        core.assign_restored_arithmetic(&ctx(TENANT), parsed, source)?;
+                        stamps = match parsed {
+                            ParsedSql::CreateTable(t) => {
+                                t.checks.iter().map(|c| c.restored_arith).collect()
+                            }
+                            ParsedSql::CreateIndex(i) => vec![i.restored_arith],
+                            ParsedSql::CreatePolicy(p) => vec![p.restored_arith],
+                            _ => Vec::new(),
+                        };
+                        Err(RestoreDefinitionError::Rejected)
+                    },
+                );
+                assert!(r.is_err());
+                assert_eq!(stamps, vec![Some(ExprArith::Float); count], "{sql}");
+            }
+        }
+    }
+
     /// 指示が過不足なく一致したときだけ作り、違えば何も作らない（`public` と SCHEMA 配下）。
     #[test]
     fn directives_must_cover_the_definitions_exactly() {
@@ -365,6 +427,15 @@ mod tests {
             let bare = format!("CREATE POLICY \"q\" ON {table}");
             assert_eq!(restore(&core, &bare, &[]), Ok(()));
         }
+        // 同じ名前の `CHECK` が 2 つある文は、件数がそろっていても余った指示を拒否する。
+        assert_eq!(
+            restore(
+                &core,
+                "CREATE TABLE n (a INTEGER, CONSTRAINT c CHECK (a > 0), CONSTRAINT c CHECK (a > 1))",
+                &["CHECK \"c\" ON TABLE \"n\"", "CHECK \"x\" ON TABLE \"n\""],
+            ),
+            Err("rejected".into())
+        );
         assert_eq!(
             restore(&core, "CREATE TABLE n (a INTEGER, CHECK (a > 0))", &[]),
             Err("rejected".into()),
