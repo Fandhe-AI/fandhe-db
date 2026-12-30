@@ -191,6 +191,7 @@ fn default_as_a_column_in_joins_windows_srfs_and_derived_tables() {
 
 /// 引用の印を持つほかの語でも、受理する形は普通の名前と同じ結果になる。[`UNSUPPORTED`] の文は拒否する
 /// （#4620 の前から同じ。受け皿は #4620）。
+// tracked: #4620
 #[test]
 fn reserved_words_as_columns_in_joins_windows_srfs_and_derived_tables() {
     const WORDS: [&str; 10] = [
