@@ -18,7 +18,7 @@ use super::super::namespace::{schema_id_in_txn, schema_names_for_tenant_in_txn, 
 use super::super::privilege::default_acl::DefaultEntry;
 use super::super::privilege::{
     mark_acl_initialized_in_txn, put_default_acl_init_in_txn, put_default_acl_row_in_txn,
-    upsert_acl_in_txn, PrivilegeObject, PUBLIC_GRANTEE_ID,
+    relation_kind, upsert_acl_in_txn, AclChangeError, PrivilegeObject, RelKind, PUBLIC_GRANTEE_ID,
 };
 use super::super::role::bootstrap::{put_marker, put_privileges, BootstrapPrivileges};
 use super::super::role::{
@@ -119,8 +119,10 @@ impl Resolver<'_> {
         }
     }
 
-    /// relation のキー（表・ビューが現存するもの）。
-    fn rel_key(&self, rel: &Rel) -> Res<String> {
+    /// relation のキーと種別（表・VIEW・matview が現存するもの）。所有者・表の権限・列の権限の指示が使う。
+    /// 種別の判定は `GRANT`・`ALTER ... OWNER TO` と同じ [`relation_kind`] に任せる。索引・SEQUENCE の名前は
+    /// 不在と区別せず [`RestoreDirectiveError::NotFound`] にする。
+    fn rel_key(&self, rel: &Rel) -> Res<(String, RelKind)> {
         let key = match &rel.schema {
             None => RelationKey::Public(rel.name.clone()),
             Some(s) => RelationKey::InSchema {
@@ -131,12 +133,13 @@ impl Resolver<'_> {
         let key = key.encode();
         // 形（識別子の検証）を通してから存在を確かめる。
         RelationKey::parse(&key).map_err(|_| RestoreDirectiveError::Rejected)?;
-        let exists = super::super::table_exists_in_txn(self.txn, &key)?
-            || super::super::view_exists_in_txn(self.txn, &key)?;
-        if exists {
-            Ok(key)
-        } else {
-            Err(RestoreDirectiveError::NotFound)
+        match relation_kind(self.txn, self.tenant, &key) {
+            Ok(kind) => Ok((key, kind)),
+            Err(AclChangeError::Catalog(
+                CatalogError::TableNotFound(_) | CatalogError::WrongObjectKind(_),
+            )) => Err(RestoreDirectiveError::NotFound),
+            Err(AclChangeError::Catalog(e)) => Err(e.into()),
+            Err(_) => Err(RestoreDirectiveError::Storage),
         }
     }
 
@@ -168,10 +171,14 @@ impl Resolver<'_> {
 
     fn object(&self, obj: &Obj) -> Res<PrivilegeObject> {
         Ok(match obj {
-            Obj::Table(r) => PrivilegeObject::Table(self.rel_key(r)?),
-            Obj::Column(r, c) => PrivilegeObject::Column {
-                table: self.rel_key(r)?,
-                column: c.clone(),
+            Obj::Table(r) => PrivilegeObject::Table(self.rel_key(r)?.0),
+            // matview の列の権限は `GRANT` が受理せず書き出されないので、指示も受理しない。
+            Obj::Column(r, c) => match self.rel_key(r)? {
+                (_, RelKind::Matview) => return Err(RestoreDirectiveError::NotFound),
+                (table, RelKind::Table | RelKind::View) => PrivilegeObject::Column {
+                    table,
+                    column: c.clone(),
+                },
             },
             Obj::Schema(s) => PrivilegeObject::Schema(self.schema_id(s)?),
             Obj::Sequence(s) => PrivilegeObject::Sequence(self.sequence_id(s)?),

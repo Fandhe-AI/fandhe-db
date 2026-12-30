@@ -35,6 +35,7 @@ use crate::sql::udf_call::{
 use crate::sql::using_operation_id::OperationId;
 use crate::sql::where_negation::{expr_node_count, negate_conjunction};
 
+mod array_subquery;
 mod grouped_window;
 mod join_schema_fn;
 mod join_select_expr;
@@ -4084,6 +4085,9 @@ pub struct ValidatedBufferedView {
     /// 素通しの層だけで、`sql::view_buffered::plan_outer` が外側の束縛より前に改名する
     /// （Describe と Execute が同じ入口を通るため列名が一致する）。
     pub(crate) column_aliases: Vec<String>,
+    /// 相関 `ARRAY(SELECT ...)` の評価指定（`array_subquery`）。`Some` のとき本文の結果へ配列列を
+    /// 足してから外側を適用する。
+    pub(crate) array_subqueries: Option<Box<crate::sql::array_subquery::ArraySubqueryPlan>>,
     /// この文の出所（Issue #1860）。`MaterializedCte` のとき本文は呼び出し段の
     /// `ResultLimits` で実行する（SQL-62 (5)）。ビュー由来は本文を既定値で実行する
     /// （`docs/design/result-limits-cli.md` の「内側 LIMIT は連動しない」）。
@@ -4111,6 +4115,9 @@ pub(crate) enum BufferedOrigin {
     /// `join_schema_fn`）。本文は JOIN で、呼び出し段の `ResultLimits` で実行する。出力列名の復元は
     /// `sql::view_buffered::plan_outer`。
     JoinWindow,
+    /// 選択リストの相関 `ARRAY(SELECT ...)`（`array_subquery`）。本文は素の `SELECT`／JOIN で、呼び出し段の
+    /// `ResultLimits` で実行する（内側の走査も同じ）。
+    ArraySubquery,
 }
 
 /// 評価後射影形ビューへの外側クエリの形（Issue #1411）。どちらも本文の評価済みセルに
@@ -21068,6 +21075,7 @@ pub(crate) fn buffered_layer_statement(
             expand: None,
         })),
         column_aliases: Vec::new(),
+        array_subqueries: None,
         origin: BufferedOrigin::View,
     }))
 }
@@ -21098,6 +21106,7 @@ pub(crate) fn buffered_alias_layer(
             expand: None,
         })),
         column_aliases,
+        array_subqueries: None,
         origin: BufferedOrigin::View,
     })
 }
@@ -31710,6 +31719,7 @@ fn buffered_scan_statement_with(
         body,
         outer,
         column_aliases: Vec::new(),
+        array_subqueries: None,
         origin: BufferedOrigin::View,
     }))
 }
@@ -31812,6 +31822,7 @@ fn aggregate_statement_from_resolved(
             body,
             outer,
             column_aliases: Vec::new(),
+            array_subqueries: None,
             origin: BufferedOrigin::View,
         }));
     }
@@ -34697,6 +34708,10 @@ fn validate_sql_tokens_impl(
         if let Some(stmt) =
             super::derived_table::gate(tokens, lookup, limits, allow_distinct_on, true)?
         {
+            return Ok(stmt);
+        }
+        // 選択リストの相関 `ARRAY(SELECT ...)`（`array_subquery`）。
+        if let Some(stmt) = array_subquery::try_build(tokens, lookup, limits)? {
             return Ok(stmt);
         }
         // 選択リストの `unnest`・`generate_subscripts`（`select_srf`）。

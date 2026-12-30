@@ -1,0 +1,21 @@
+# 選択リストの相関 ARRAY(SELECT ... FROM unnest(...) WITH ORDINALITY ...)（Django の制約の内省の形。Issue #4533）。
+Q CREATE TABLE att (aid int PRIMARY KEY, rel int, num smallint, name text)
+Q CREATE TABLE con (id int PRIMARY KEY, cname text, rel int, keys smallint[], tags text[], m int[])
+Q CREATE TABLE cls (rel int PRIMARY KEY, relname text)
+Q INSERT INTO att VALUES (1, 1, 1, 'a'), (2, 1, 2, 'b'), (3, 1, 3, NULL), (4, 2, 1, 'z'), (5, 1, 4, 'd')
+Q INSERT INTO con VALUES (1, 'c1', 1, '{2,1}', '{x,y}', '{{2,1},{4,3}}'), (2, 'c2', 1, '{}', '{}', NULL), (3, 'c3', 1, NULL, NULL, '{}')
+Q INSERT INTO con VALUES (4, 'c4', 1, '{NULL,9,1,1}', '{NULL,q}', NULL), (5, 'c5', NULL, '{1}', NULL, NULL), (6, 'c6', 1, '{3}', '{}', NULL)
+Q INSERT INTO cls VALUES (1, 'book'), (2, 'other')
+Q SELECT c.id, array(SELECT name FROM unnest(c.keys) WITH ORDINALITY cols(colid, arridx) JOIN att AS ca ON cols.colid = ca.num WHERE ca.rel = c.rel ORDER BY cols.arridx) FROM con AS c ORDER BY c.id
+Q SELECT c.cname, array( SELECT name FROM unnest(c.keys) WITH ORDINALITY cols(colid, arridx) JOIN att AS ca ON cols.colid = ca.num WHERE ca.rel = c.rel ORDER BY cols.arridx ), cl.relname AS t FROM con AS c JOIN cls AS cl ON c.rel = cl.rel WHERE cl.relname = 'book' ORDER BY c.cname
+Q SELECT array(SELECT name FROM unnest(c.keys) WITH ORDINALITY cols(colid, arridx) JOIN att AS ca ON cols.colid = ca.num WHERE ca.rel = c.rel ORDER BY cols.arridx) FROM con AS c WHERE c.id = 99
+Q SELECT id, array(SELECT v FROM unnest(con.tags) WITH ORDINALITY u(v, o) ORDER BY u.o) AS tags, ARRAY(SELECT u.v FROM unnest(con.m) WITH ORDINALITY AS u(v, o) ORDER BY o ASC) FROM con ORDER BY id
+Q SELECT array(SELECT v FROM unnest(con.keys) WITH ORDINALITY u(v, o) ORDER BY o) FROM con WHERE id = 1
+Q SELECT array(SELECT rel FROM unnest(c.keys) WITH ORDINALITY k(colid, arridx) JOIN att ca ON k.colid = ca.num WHERE ca.rel = c.rel ORDER BY k.arridx) FROM con c WHERE c.id = 1
+Q SELECT c.id, array(SELECT name FROM unnest(c.keys) WITH ORDINALITY k(a, b) JOIN att ca ON k.a = ca.num WHERE ca.rel = c.id ORDER BY k.b) FROM con c ORDER BY c.id
+Q SELECT array(SELECT v FROM unnest(c.rel) WITH ORDINALITY u(v, o) ORDER BY u.o) FROM con c
+Q SELECT array(SELECT nosuch FROM unnest(c.keys) WITH ORDINALITY u(v, o) JOIN att ca ON u.v = ca.num WHERE ca.rel = c.rel ORDER BY u.o) FROM con c
+Q SELECT array(SELECT v FROM unnest(x.keys) WITH ORDINALITY u(v, o) ORDER BY u.o) FROM con c
+Q CREATE TABLE s (id int PRIMARY KEY, arr int[])
+Q INSERT INTO s VALUES (1, '{10,20,30}'), (2, '{}'), (3, NULL), (4, '{7,NULL,9}')
+Q SELECT id, array(SELECT u.v FROM unnest(s.arr) WITH ORDINALITY u(v, o) ORDER BY u.o) FROM s ORDER BY id

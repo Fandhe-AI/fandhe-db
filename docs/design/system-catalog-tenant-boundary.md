@@ -265,7 +265,7 @@ Django `introspection.py`（6cff020）、pgjdbc `PgDatabaseMetaData.java`（REL4
 | A2 | SQLAlchemy 索引 | 単一表の本文で関数を展開し、派生表として外側で `LEFT JOIN` する | 42601 | 受理 |
 | B | Django の索引の内省（`get_constraints`） | `FROM s, unnest(s.arr, s.tags) WITH ORDINALITY k(key, option, arridx)` | 42601 | 受理（派生表の本文に置く原文の包み方も受理） |
 | C | pgjdbc | `row_number() OVER (PARTITION BY ... ORDER BY ...)` を JOIN の上で使い、派生表を `SELECT * ... WHERE ... ORDER BY` で包む | 42601 | 受理。本文の選択リストに式を併せる形（`getColumns` の原文）は 42601（#4533） |
-| D | Django の制約の内省（相関の `ARRAY`） | `array(SELECT ... FROM unnest(s.arr) WITH ORDINALITY ... ORDER BY ...)` | 0A000 | 変わらない（#4533） |
+| D | Django の制約の内省（相関の `ARRAY`） | `array(SELECT ... FROM unnest(s.arr) WITH ORDINALITY ... ORDER BY ...)` | 0A000 | 受理（下の「相関の `ARRAY`」） |
 
 上表の受理は利用者の表へ置き換えた最小の形の結果で、原文の文全体は次の要素が残るため通らない
 （2026-12-28 に engine で確認。いずれもカタログ relation の提供は別）。
@@ -281,7 +281,7 @@ Django `introspection.py`（6cff020）、pgjdbc `PgDatabaseMetaData.java`（REL4
 本文の `WHERE true` は受理する。
 
 2026-12-29 に固定した版の原文を読み直して残りを確かめた。pgjdbc `getColumns` は 2 つの relation にまたがる条件・`nullif`・
-`current_database()`・`pg_get_expr` を窓の本文に併せ、Django の制約は相関の `array(SELECT ...)` を使う。どちらも受理しない（#4533）。
+`current_database()`・`pg_get_expr` を窓の本文に併せる（受理しない。#4533）。Django の制約の相関の `array(SELECT ...)` は下で受理した。
 
 受理する形は次のとおり。
 
@@ -328,7 +328,12 @@ PostgreSQL 17.11（`scripts/pg17_compare/srf_call_forms/`。派生表の形は `
 | JOIN の窓の本文の選択リストに式を併せる | 受理 | 42601 |
 | 式の中の関数・`*` との併用・`DISTINCT`・`GROUP BY`・定数配列の引数 | 受理 | 42883・42601・22000 |
 | `pg_catalog.unnest(<列>)`（選択リスト） | 受理 | 42883 |
-| `ARRAY(SELECT ...)` の中の外側参照の `unnest` | 受理 | 0A000 |
+| 上の形でない `ARRAY(SELECT ...)`（`LIMIT`・降順・`DISTINCT`・集計・内側の追加の条件・逆順の `ON`／`WHERE`・非修飾の外側参照） | 受理 | 0A000 |
+| 相関の `ARRAY` を持つ文の `LIMIT`・`OFFSET`・`$n`・配列を指す `ORDER BY`、派生表・CTE・集合演算・ビュー・`EXPLAIN`・cursor の中 | 受理 | 0A000・42601 |
+| 相関の `ARRAY` を持つ文を、DDL を積んだ Tx で実行する | 受理 | 0A000 |
+| 相関の `ARRAY` の、整数系でないキーでの結合・上の一覧に無い結果の要素型 | 受理 | 0A000 |
+| 相関の `ARRAY` の内側の、予約語と同じ綴りの列（修飾した参照と、`"true"`・`"false"`・`"null"` 以外の引用付き参照） | 受理 | 0A000 |
+| 相関の `ARRAY` の内側で、内側の表に無い非修飾の列（PostgreSQL は外側の列に解決する） | 受理 | 42703 |
 | 別々の relation の列を引数にする複数引数 | 受理 | 0A000 |
 | 既定の列名が重なる複数引数 | 受理 | 0A000 |
 | 選択リストの集合返却関数と `FROM` の `unnest` の併用 | 受理 | 42601 |
@@ -358,6 +363,36 @@ PostgreSQL 17.11（`scripts/pg17_compare/srf_call_forms/`。派生表の形は `
 派生表は未対応。
 本節で拒否する形の受け皿は #4533（open のまま残す）。
 他の集合返却関数・`ROWS FROM` は #3160、`_pg_expandarray`・`int2vector` は #3345・#3346。
+
+##### 相関の `ARRAY`（Django の制約の内省）
+
+Django `introspection.py`（6cff020）の `get_constraints` は、2 表の JOIN の選択リストで次を使う。
+
+```sql
+array(SELECT attname FROM unnest(c.conkey) WITH ORDINALITY cols(colid, arridx)
+      JOIN pg_attribute AS ca ON cols.colid = ca.attnum
+      WHERE ca.attrelid = c.conrelid ORDER BY cols.arridx)
+```
+
+受理する形は次に限る（`sql/allowlist/array_subquery.rs`）。それ以外は従来の応答のまま。
+
+- 外側: 最上位の `SELECT`。単一表か JOIN で、項目は列参照と `ARRAY`（8 件まで）だけ（`AS` 別名は可）。
+  `WHERE` と、本文の列を指す `ORDER BY` を併用できる
+- 内側: 上の形。`JOIN ... WHERE` は両方を書くか、両方を省く（省くときは要素そのものを並べる）。`ON` と `WHERE` の左右は
+  原文の順。`unnest` の引数と `WHERE` の右辺は修飾した外側の列。`ORDER BY` は序数の昇順だけ
+- 内側の列名の位置では、PostgreSQL 17 の予約語（型名・関数名にだけ使える語を含む）を列として読まず `0A000`
+  にする（修飾の有無とも）。引用付きの `"true"`・`"false"`・`"null"` は列名のまま受ける。ほかの予約語と同じ
+  綴りの列は、引用付きでも受けない（字句の段で引用の有無が残らないため）
+- 型: 結合するときの要素・相関列・内側の 2 列は整数系（外側は `id` も可）。結果の要素は `text`・`varchar`・
+  `smallint`・`integer`・`bigint`。`oid` の列は利用者の表に作れないので型に含めない（原文の `attrelid`・`conrelid` は
+  `oid` で、カタログを提供するときに要る）
+
+内側の表は参照者自身の権限・RLS で項目ごとに 1 回走査し、その行は結果行数の上限に従う（超過は 54000）。配列 1 件の
+要素数・可変長の本文と、文全体で作る配列の量は `array_agg` と同じ上限（超過は 54000）。同じ要素に複数の行が当たる
+順は、PostgreSQL では不定で、本実装は内側の走査の順にする。
+
+原文の文全体は、2 つ目の相関スカラー副問い合わせ（JOIN の選択リスト）、`c.confkey[1]`、`$n`、`pg_table_is_visible`、
+`c.contype != 'n'`（6cff020 の外側の `WHERE`）、カタログ relation と `oid` 型が残るので通らない（#4533）。
 
 #### P4 の実装（#4528）
 
