@@ -487,3 +487,164 @@ fn legitimate_statements_are_not_denied_by_the_first_check() {
     }
     assert_eq!(tx(&core, "t1", &mut s, &mut t, "ROLLBACK"), "ok");
 }
+
+/// 名前を解決した後に SCHEMA の `USAGE` を取り消されたら、何も変えない `GRANT`・`REVOKE` も、変える文と同じく `42501`。
+/// 占有は取らない。`USAGE` が残っていれば成功する。
+#[test]
+fn unchanged_grants_recheck_schema_usage_in_a_transaction() {
+    let (core, _g) = new_core("sql40-before-writer-usage");
+    world(&core);
+    let mut own = bound("t1", OWN, true);
+    for sql in [
+        "CREATE SEQUENCE s1.q",
+        "GRANT USAGE ON SCHEMA s1 TO plain",
+        "GRANT SELECT ON s1.t TO plain WITH GRANT OPTION",
+        "GRANT USAGE ON SEQUENCE s1.q TO plain WITH GRANT OPTION",
+    ] {
+        ok(&core, "t1", &mut own, sql);
+    }
+    let mut plain = bound("t1", PLAIN, false);
+    ok(&core, "t1", &mut plain, "GRANT SELECT ON s1.t TO third");
+    ok(
+        &core,
+        "t1",
+        &mut plain,
+        "GRANT USAGE ON SEQUENCE s1.q TO third",
+    );
+    let mut n = 0;
+    for sql in [
+        "GRANT SELECT ON s1.t TO third",
+        "GRANT USAGE ON SEQUENCE s1.q TO third",
+        "REVOKE SELECT ON s1.t FROM usg",
+        // 変える文。
+        "GRANT SELECT ON s1.t TO usg",
+    ] {
+        for revoked in [false, true] {
+            let mut s = bound("t1", PLAIN, false);
+            let parsed = core
+                .parse_sql_prepared_with_declared_in_session(&s, sql, &[])
+                .and_then(|p| core.bind_prepared_in_session(&s, &p, &[]))
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+            if revoked {
+                ok(
+                    &core,
+                    "t1",
+                    &mut own,
+                    "REVOKE USAGE ON SCHEMA s1 FROM plain",
+                );
+            }
+            let mut t = core.new_session_transaction();
+            assert_eq!(tx(&core, "t1", &mut s, &mut t, "BEGIN"), "ok");
+            assert_eq!(tx(&core, "t1", &mut s, &mut t, "SAVEPOINT a"), "ok");
+            let got = core
+                .execute_parsed_in_txn(&ctx("t1"), &mut s, &mut t, &parsed)
+                .map_or_else(|e| e.wire_code().to_string(), |_| "ok".to_string());
+            assert_eq!(got, if revoked { "42501" } else { "ok" }, "{revoked} {sql}");
+            if revoked {
+                assert_eq!(other_writes(&core, &mut n), "ok", "{sql}");
+            }
+            assert_eq!(tx(&core, "t1", &mut s, &mut t, "ROLLBACK"), "ok");
+            if revoked {
+                ok(&core, "t1", &mut own, "GRANT USAGE ON SCHEMA s1 TO plain");
+            }
+        }
+    }
+}
+
+/// 複数のロールの `GRANT` で、先のロールへの変更が実行ロールの継承の範囲を変え、後のロールの付与者が変わる文は、事前判定が
+/// 拒否しない（継承が広がる形と狭まる形）。結果は、占有を先に取った Tx とも同じ。先の変更が影響しない拒否は、占有の前に返る。
+/// `b` だけの文の `0A000` は、別の付与者が作ったメンバーシップのオプションを変えられないための既存の拒否。
+// intentional: docs/design/role-privilege-model.md
+#[test]
+fn earlier_roles_that_change_the_grantor_are_left_to_the_real_check() {
+    let ids = ["a", "p", "act", "b", "outside", "root"];
+    let id = |name: &str| ids.iter().position(|r| *r == name).expect("role") as u64 + 1;
+    // 準備の文（実行ロールつき）と、最後に `act` が流す文。
+    type Setup<'a> = &'a [(&'a str, &'a str)];
+    let widens: Setup<'_> = &[
+        ("root", "GRANT p TO act"),
+        ("root", "GRANT a TO p WITH ADMIN TRUE, INHERIT FALSE"),
+        ("root", "GRANT b TO a WITH ADMIN TRUE"),
+        ("act", "GRANT a TO act WITH INHERIT TRUE"),
+        ("act", "GRANT b TO act WITH INHERIT FALSE"),
+        ("act", "GRANT a TO act WITH INHERIT FALSE"),
+        ("root", "GRANT b TO p WITH ADMIN TRUE"),
+    ];
+    let narrows: Setup<'_> = &[
+        ("root", "GRANT p TO act"),
+        ("root", "GRANT a TO p WITH ADMIN TRUE, INHERIT FALSE"),
+        ("root", "GRANT b TO p WITH ADMIN TRUE"),
+        ("act", "GRANT b TO act WITH INHERIT TRUE"),
+        ("act", "GRANT a TO act WITH INHERIT TRUE"),
+        ("root", "GRANT b TO a WITH ADMIN TRUE"),
+    ];
+    for (setup, sql, alone) in [
+        (
+            widens,
+            "GRANT a, b TO act WITH INHERIT TRUE",
+            "GRANT b TO act WITH INHERIT TRUE",
+        ),
+        (
+            narrows,
+            "GRANT a, b TO act WITH INHERIT FALSE",
+            "GRANT b TO act WITH INHERIT FALSE",
+        ),
+    ] {
+        for form in ["autocommit", "tx", "tx holding the writer"] {
+            let (core, _g) = new_core("sql40-before-writer-grantor");
+            for r in ids {
+                ok(
+                    &core,
+                    "t1",
+                    &mut operator("t1"),
+                    &format!("CREATE ROLE {r}"),
+                );
+            }
+            let o = "CREATE TABLE o (id BIGINT PRIMARY KEY)";
+            ok(&core, "t2", &mut operator("t2"), o);
+            for (role, grant) in setup {
+                ok(
+                    &core,
+                    "t1",
+                    &mut bound("t1", id(role), *role == "root"),
+                    grant,
+                );
+            }
+            ok(
+                &core,
+                "t1",
+                &mut bound("t1", id("root"), true),
+                "GRANT INSERT ON o TO act",
+            );
+            let mut act = bound("t1", id("act"), false);
+
+            // `b` だけを変える文は今の付与者では拒否される。`a` の変更が実行ロールの継承に関わらない文も、後のロールの
+            // 拒否を占有の前に返す。
+            let mut n = 100;
+            for (denied, want) in [(alone, "0A000"), ("GRANT a, p TO outside", "42501")] {
+                let mut t = core.new_session_transaction();
+                assert_eq!(tx(&core, "t1", &mut act, &mut t, "BEGIN"), "ok");
+                assert_eq!(tx(&core, "t1", &mut act, &mut t, "SAVEPOINT a"), "ok");
+                let got = tx(&core, "t1", &mut act, &mut t, denied);
+                assert!(got.starts_with(want), "{denied}: {got}");
+                assert_eq!(other_writes(&core, &mut n), "ok", "{denied}");
+                assert_eq!(tx(&core, "t1", &mut act, &mut t, "ROLLBACK"), "ok");
+            }
+
+            let got = if form == "autocommit" {
+                code(&core, "t1", &mut act, sql)
+            } else {
+                let mut t = core.new_session_transaction();
+                assert_eq!(tx(&core, "t1", &mut act, &mut t, "BEGIN"), "ok");
+                if form != "tx" {
+                    let insert = "INSERT INTO o (id) VALUES (1)";
+                    assert_eq!(tx(&core, "t1", &mut act, &mut t, insert), "ok");
+                }
+                let got = tx(&core, "t1", &mut act, &mut t, sql);
+                tx(&core, "t1", &mut act, &mut t, "COMMIT");
+                got
+            };
+            assert_eq!(got, "ok", "{form}: {sql}");
+        }
+    }
+}

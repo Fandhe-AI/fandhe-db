@@ -5,7 +5,9 @@
 //! REFRESH でき、DDL 権限だけでは足りない。期待値は `postgres:17.11` の使い捨てコンテナでの照合結果。世界とヘルパは
 //! `rls13_matview_refresh_owner_eval` と共有する（中身が誰の行になるかは同ファイルが受け持つ）。
 
+use engine::policy::PolicyContext;
 use engine::sql::mode::SessionState;
+use engine::storage::Visibility;
 
 use crate::rls13_matview_refresh_owner_eval::{
     bound, code, content, ctx, initial_role, new_core, ok, operator, tx, world, MEM, MNT, NOI, OTH,
@@ -606,4 +608,38 @@ fn no_data_without_injected_contexts_requires_ddl() {
     }
     assert_eq!(content(&core, "t2", "m_direct"), "");
     ok(&core, "t1", &mut bound("t1", OWN, true), no_data);
+}
+
+/// 注入なしの構成の拒否は SCHEMA 配下の matview にも掛かる（Issue #4666）。可視性を `Public` に絞った文脈からの
+/// `WITH NO DATA` は、同じテナントの広い文脈の中身も読めなくするため、DDL 権限の無い所有者には許さない。
+// intentional: docs/design/role-privilege-model.md
+#[test]
+fn no_data_in_a_schema_without_injected_contexts_requires_ddl() {
+    let (core, _g) = new_core("rls12-refresh-uninjected-schema", &[]);
+    world(&core, "t1");
+    let mut own = bound("t1", OWN, true);
+    for sql in [
+        "CREATE SCHEMA s1",
+        "CREATE TABLE s1.src (id BIGINT PRIMARY KEY)",
+        "INSERT INTO s1.src (id) VALUES (1), (2)",
+        "CREATE MATERIALIZED VIEW s1.mine AS SELECT id FROM s1.src",
+    ] {
+        ok(&core, "t1", &mut own, sql);
+    }
+    let narrow = PolicyContext::with_visibilities("t1", [Visibility::Public]).expect("ctx");
+    let no_data = "REFRESH MATERIALIZED VIEW s1.mine WITH NO DATA";
+    for c in [&narrow, &ctx("t1")] {
+        let e = core
+            .execute_sql_in_session(c, &mut bound("t1", OWN, false), no_data)
+            .expect_err("denied");
+        assert_eq!(format!("{}: {e}", e.wire_code()), DENIED);
+    }
+    assert_eq!(content(&core, "t1", "s1.mine"), "1,2");
+    ok(
+        &core,
+        "t1",
+        &mut bound("t1", OWN, false),
+        "REFRESH MATERIALIZED VIEW s1.mine",
+    );
+    ok(&core, "t1", &mut own, no_data);
 }

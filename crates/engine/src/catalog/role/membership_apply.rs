@@ -367,7 +367,7 @@ impl Storage {
 ///
 /// 判定と書き込みがロールごとに交互に進むため、占有の前の事前判定（Issue #4675）では、行を書かずに残りのロールの
 /// 判定を続け、書く行があれば最後に [`CatalogStage::writer`] で止まる。先のロールの書き込みが後のロールの判定を
-/// 変えうる形（実行ロールが継承するロールへの付与、ADMIN を失う変更の依存の解決）では、そこで止めて占有の後の
+/// 変えうる形（実行ロールが継承するロールへの付与の後の判定、ADMIN を失う変更の依存の解決）では、そこで止めて占有の後の
 /// 判定に任せる（事前判定だけが拒否することを作らない）。
 fn apply_in_stage(
     w: &CatalogStage<'_>,
@@ -397,16 +397,11 @@ fn apply_in_stage(
     let mut changed = 0usize;
     let mut steps = 0usize;
     for role in &roles {
+        if w.is_preflight() && changed > 0 && grants_to_inherited(w, tenant, req, &members)? {
+            w.writer()?;
+        }
         // PostgreSQL と同じく、ADMIN の判定はロール単位で最初に行う。
-        let grantor = match authorize(w, tenant, req, role.id) {
-            Err(MembershipChangeError::PermissionDenied) if w.is_preflight() && changed > 0 => {
-                if req.is_grant && grants_to_inherited(w, tenant, req, &members)? {
-                    w.writer()?;
-                }
-                return Err(MembershipChangeError::PermissionDenied);
-            }
-            other => other?,
-        };
+        let grantor = authorize(w, tenant, req, role.id)?;
         // この文で `role` への ADMIN を失う主体。直接の変更をすべて反映した後にまとめて依存を評価する。
         let mut lost_admins: Vec<u64> = Vec::new();
         for member in &members {
@@ -450,14 +445,19 @@ fn apply_in_stage(
     Ok(changed)
 }
 
-/// 付与先に、実行ロールの継承閉包（自分自身を含む）のロールがあるか。付与が確定すると実行ロールの ADMIN が
-/// 増えうる形を、事前判定が拒否しないために使う。
+/// 付与先に、実行ロールの継承閉包（自分自身を含む）のロールがあるか。先のロールへの付与が確定すると閉包が増減し、
+/// 後のロールの ADMIN の有無と付与者（[`authorize`]）が変わりうる形を、事前判定が決めないために使う。
+/// 所有者相当は閉包を見ずに許可されるので当たらない。`REVOKE` は閉包を狭めるだけなので、事前判定の拒否は変わらない
+/// （付与者が変わっても、後のロールは「何もしない」になるだけで、書く行があれば最後に占有へ進む）。
 fn grants_to_inherited(
     w: &CatalogStage<'_>,
     tenant: &str,
     req: &MembershipRequest<'_>,
     members: &[Resolved],
 ) -> Result<bool> {
+    if !req.is_grant || req.owner_equivalent {
+        return Ok(false);
+    }
     let closure = effective_roles_in_txn(w, tenant, req.actor_id, Mode::Inherit)?;
     Ok(members
         .iter()

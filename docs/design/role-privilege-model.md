@@ -1132,8 +1132,9 @@ write txn の中で行う。結果の型（`AuthorizedRefresh`）はそこでし
   `ALTER MATERIALIZED VIEW <名前> OWNER TO <ロール>` を実行して所有者を記録する。
 - `REFRESH ... WITH NO DATA` は全テナントの中身を読めなくする。DDL 権限の無い所有者・`MAINTAIN` の保持者には、ほかの
   テナントと共有する matview での実行を `42501` で拒否する。`WITH DATA` は自分のテナントの中身だけを入れ替えるので許す。
-- 実体化の文脈を注入しない構成（Rust API の埋め込み利用）では、共有かどうかを判定できない。DDL 権限の無い所有者・`MAINTAIN` の
-  保持者の `WITH NO DATA` は `42501` で拒否する（自テナントしか到達できない SCHEMA 配下を除く）。通すには、
+- 実体化の文脈を注入しない構成（Rust API の埋め込み利用）では、ほかの文脈の有無を判定できない。DDL 権限の無い所有者・`MAINTAIN` の
+  保持者の `WITH NO DATA` は `42501` で拒否する。自テナントしか到達できない SCHEMA 配下も含める（可視性を `Public` に絞った
+  文脈から、同じテナントの広い文脈の中身を読めなくできるため。Issue #4666）。通すには、
   `EngineCore::with_materialization_contexts` で文脈を注入するか、DDL 権限のある主体で実行する。wire-server は必ず注入する。
 
 ### 論理ダンプの復元
@@ -1141,6 +1142,8 @@ write txn の中で行う。結果の型（`AuthorizedRefresh`）はそこでし
 - 復元は、専用の入口（`EngineCore::restore_refresh_materialized_view`）で所有者として評価し、所有者の `SELECT` の検査だけを
   省く。元の DB で最後の REFRESH の後に `SELECT` が取り消されていても、ダンプ全体を復元できるようにするため。行ポリシーは
   省かない。
+- 所有者の記録が無く、評価のロールが決まらない matview は、推測で評価せず中身なしで戻して知らせる（Issue #4666。
+  [logical-dump.md](logical-dump.md) §15.7）。
 - この入口は wire-server の `dump-restore` だけが呼ぶ。未束縛・DDL 権限ありの通常の接続（ロールの無いテナントの運用者）は
   所有者で評価し、`SELECT` の検査も受ける。
 

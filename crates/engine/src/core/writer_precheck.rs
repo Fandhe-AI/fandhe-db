@@ -181,14 +181,35 @@ impl EngineCore {
                 stmt,
             )?
             .map(SqlOutcome::DropFunction)),
-            ParsedSql::GrantRevoke(stmt) => Ok(self
-                .preflight()?
-                .run(|target| {
-                    crate::sql::grant_ddl::execute_grant_revoke_in(
-                        storage, target, tenant, session, stmt,
-                    )
-                })?
-                .map(|(outcome, _)| SqlOutcome::GrantRevoke(outcome))),
+            ParsedSql::GrantRevoke(stmt) => {
+                let pre = self.preflight()?;
+                if in_txn {
+                    // Tx 内の本体は、付与の判定の前に対象の SCHEMA の生存と `USAGE` を判定し直す。何も変えない文も同じ。
+                    crate::sql::grant_ddl::require_grant_principal(session)?;
+                    self.recheck_security_target_schemas(
+                        ctx,
+                        session,
+                        pre.read_txn(),
+                        &super::txn_security_ddl::security_ddl_relation_keys(parsed),
+                        |name| {
+                            Ok(
+                                crate::catalog::relation_name_exists_in(pre.read_txn(), name)?
+                                    || crate::catalog::sequence::sequence_exists_in_txn(
+                                        pre.read_txn(),
+                                        name,
+                                    )?,
+                            )
+                        },
+                    )?;
+                }
+                Ok(pre
+                    .run(|target| {
+                        crate::sql::grant_ddl::execute_grant_revoke_in(
+                            storage, target, tenant, session, stmt,
+                        )
+                    })?
+                    .map(|(outcome, _)| SqlOutcome::GrantRevoke(outcome)))
+            }
             ParsedSql::AlterDefaultPrivileges(stmt) => Ok(self
                 .preflight()?
                 .run(|target| {
