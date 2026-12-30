@@ -350,3 +350,76 @@ fn a_check_violation_is_reported_before_a_rebuild_starts() {
     let result = count_steps(&core, || exec(&core, "t1", &skipped));
     assert_eq!(result, (Err("23514".to_string()), 0), "complete index");
 }
+
+/// Sync 区間の Tx を開き直す前に、本体の中でしか決まらない拒否（`DEFAULT` が使う SEQUENCE の権限）も判定する。別の接続が
+/// 占有を持っていても、待たずに `42501` を返す。
+#[test]
+fn a_reopened_section_is_authorized_before_it_waits_for_the_writer() {
+    const INSERT: &str = "INSERT INTO sq_t (id) VALUES (900)";
+    let fixture = || {
+        let path = unique_db_path("uniq-retry-writer");
+        let guard = CleanupGuard(path.clone());
+        let rows: Vec<String> = (1..=ROWS).map(|i| format!("({i}, {i})")).collect();
+        run(
+            &path,
+            &[
+                "CREATE TABLE ux (id INT PRIMARY KEY)",
+                "CREATE TABLE other (id INT PRIMARY KEY)",
+                "CREATE SEQUENCE sq",
+                "CREATE TABLE sq_t (id INT PRIMARY KEY, n BIGINT DEFAULT nextval('sq'))",
+                &format!("INSERT INTO sq_t (id, n) VALUES {}", rows.join(", ")),
+            ],
+        );
+        with_roles(&EngineCore::open(&path).expect("open"));
+        delete_every_index_table(&path);
+        let core = open_limited(&path).with_write_lock_wait(std::time::Duration::from_millis(300));
+        for sql in [
+            "GRANT INSERT ON sq_t TO alice",
+            "GRANT USAGE ON SEQUENCE sq TO alice",
+        ] {
+            as_role(&core, ADMIN, sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        (guard, Arc::new(core))
+    };
+    let insert = |core: &EngineCore| {
+        let (ctx, mut session) = role_session(ALICE);
+        let mut txn = core.new_session_transaction();
+        in_section(core, &ctx, &mut session, &mut txn, INSERT)
+    };
+    let (_g, core) = fixture();
+    let (result, last) = count_steps(&core, || insert(&core));
+    assert_eq!(result, Ok(()));
+    assert!(last > 0, "the rebuild was not needed");
+
+    // 作り直しの最後の commit の後に、権限を外してから、別のテナントが占有を持ち続ける。
+    let (_g, core) = fixture();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = std::sync::Mutex::new(Some(released));
+    let weak = Arc::downgrade(&core);
+    on_step(&core, move |_, step| {
+        if step != last {
+            return;
+        }
+        let core = weak.upgrade().expect("core");
+        let released = released.lock().expect("lock").take().expect("once");
+        let (ready, is_ready) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            as_role(&core, ADMIN, "REVOKE USAGE ON SEQUENCE sq FROM alice").expect("revoke");
+            let ctx =
+                PolicyContext::with_visibilities("t2", [Visibility::Public]).expect("valid tenant");
+            let mut session = SessionState::default();
+            let mut txn = core.new_session_transaction();
+            for sql in ["BEGIN", "INSERT INTO other (id) VALUES (1)"] {
+                core.execute_sql_in_txn(&ctx, &mut session, &mut txn, sql)
+                    .expect("hold the writer");
+            }
+            ready.send(()).expect("ready");
+            // 送り手が落ちても終わる。
+            let _ = released.recv();
+        });
+        is_ready.recv().expect("the writer is held");
+    });
+    assert_eq!(insert(&core), Err("42501".to_string()));
+    core.storage_handle().set_sync_hook(None);
+    drop(release);
+}

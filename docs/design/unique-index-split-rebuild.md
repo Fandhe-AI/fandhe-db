@@ -56,6 +56,9 @@
    （クライアントの再試行は新しい Bind を通る）
 2. 参照先の同一性（表の作り直し、ビューの置き換え。`0A000`）、SCHEMA の生存と `USAGE`、表・列の権限
 
+Sync 区間では、Tx を開き直す前と後の両方で判定する。開き直す前には、区間の開始と同じ「占有の前の判定」
+（`precheck_section_writer`。[privilege-check-paths.md](privilege-check-paths.md)）も通す。
+
 比べる同一性は portal が Bind で記録した値。権限を強制しない接続など記録の無い入口では、作り直しを始める直前の値を使う。
 `READ ONLY`・`OPERATION_ID`・一時表・ポリシー・制約は実行の本体が判定するので、やり直しのたびに通る。
 

@@ -5738,13 +5738,23 @@ impl EngineCore {
             },
             _ => SectionWriterWait::Block,
         };
-        // Issue #4675: 拒否される文は、区間の Tx が占有を取る前に返す（判定は本体でもう一度行う）。
-        let read_only = self.storage.is_read_replica()
-            || txn.autocommit_access_mode(section_session)
-                == crate::sql::transaction::TxnAccessMode::ReadOnly;
-        self.precheck_section_start(section_session, parsed, read_only)
+        self.precheck_section_writer(section_session, txn, parsed)
             .map_err(|e| self.scrub_error_in_txn(section_session, txn, e))?;
         txn.begin_sync_section(&self.storage, section_session, wait)
+    }
+
+    /// Sync 区間の Tx が占有を取る前の判定（Issue #4675）。拒否される文はここで返す（判定は本体でもう一度行う）。
+    /// 区間の開始と、一意キー索引の作り直しの後の開き直し（Issue #4661）の両方が、占有の直前に呼ぶ。
+    fn precheck_section_writer(
+        &self,
+        session: &crate::sql::mode::SessionState,
+        txn: &crate::sql::transaction::SessionTransaction<'_>,
+        parsed: &ParsedSql,
+    ) -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
+        let read_only = self.storage.is_read_replica()
+            || txn.autocommit_access_mode(session)
+                == crate::sql::transaction::TxnAccessMode::ReadOnly;
+        self.precheck_section_start(session, parsed, read_only)
     }
 
     /// [`Self::begin_implicit_transaction`] の複数文版。writer を取得する前に `stmts` の行ロック句を
@@ -9741,6 +9751,7 @@ impl EngineCore {
                     // 権限の無い主体に writer を取らせない判定と、開き直した Tx の中での判定。
                     let expected = identity.or(captured.as_ref());
                     self.recheck_prepared_for_retry(session, txn, prepared, parsed, expected)?;
+                    self.precheck_section_writer(session, txn, parsed)?;
                     txn.restart_sync_section(&self.storage, session, generation)?;
                     self.recheck_prepared_for_retry(session, txn, prepared, parsed, expected)
                         .inspect_err(|e| txn.fail_for(e))?;
