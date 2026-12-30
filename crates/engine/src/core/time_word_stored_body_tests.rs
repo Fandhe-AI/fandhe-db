@@ -101,3 +101,160 @@ fn stored_definitions_keep_their_meaning_after_reopen() {
         }
     }
 }
+
+/// 書き込みの可否と件数で、`CHECK` の判定を固定する。
+fn check_verdicts(core: &EngineCore, word: &str, base: u32) -> Vec<String> {
+    let mut out = Vec::new();
+    for (i, v) in ["'ab'", "'x'", "NULL", "'bad'", "'zz'"].iter().enumerate() {
+        let id = base + i as u32;
+        let sql =
+            format!("INSERT INTO c (id, \"{word}\") VALUES ({id}, {v}) USING OPERATION_ID 'c{id}'");
+        out.push(run(core, true, &sql));
+    }
+    for (i, v) in ["true", "false"].iter().enumerate() {
+        let id = base + i as u32;
+        let sql =
+            format!("INSERT INTO b (id, \"{word}\") VALUES ({id}, {v}) USING OPERATION_ID 'b{id}'");
+        out.push(run(core, true, &sql));
+    }
+    out.into_iter()
+        .map(|v| v.split('|').next().unwrap_or_default().to_string())
+        .collect()
+}
+
+fn dump(core: &EngineCore) -> Vec<String> {
+    let mut statements = Vec::new();
+    core.export_schema_ddl(
+        &crate::catalog::ddl_export::SchemaDdlScope::shared_only(),
+        |s| {
+            statements.push(s.sql.to_string());
+            Ok::<(), std::convert::Infallible>(())
+        },
+    )
+    .expect("dump");
+    statements
+}
+
+fn restore(statements: &[String], core: &EngineCore) {
+    for sql in statements {
+        assert_eq!(run(core, true, sql), "ok", "{sql}");
+    }
+}
+
+/// 以前の版は、単純述語の列名の引用を落として `CHECK` 本文を保存した。その本文を持つ DB のダンプは、
+/// 復元でき、復元先の `CHECK` は元と同じ判定をする。
+#[test]
+fn legacy_unquoted_check_bodies_survive_dump_and_restore() {
+    for word in WORDS {
+        let path = unique_db_path(&format!("sql4636-legacy-check-{word}"));
+        let target = unique_db_path(&format!("sql4636-legacy-check-to-{word}"));
+        let _g = CleanupGuard(path.clone());
+        let _t = CleanupGuard(target.clone());
+        let quoted = format!("\"{word}\"");
+        {
+            let core = open(&path);
+            for sql in [
+                "CREATE TABLE c (id BIGINT PRIMARY KEY, {n} TEXT CHECK ({n} <> 'bad'), \
+                 CHECK ({n} LIKE 'a%' OR {n} IN ('x', 'y') OR {n} IS NULL))",
+                "CREATE TABLE b (id BIGINT PRIMARY KEY, {n} BOOLEAN CHECK ({n}))",
+            ] {
+                assert_eq!(run(&core, true, &sql.replace("{n}", &quoted)), "ok");
+            }
+        }
+        {
+            let storage = Storage::open(&path).expect("open storage");
+            let not_bad = format!("NOT {word} = 'bad'");
+            let forms = format!("({word} LIKE 'a%' OR {word} IN ('x', 'y') OR {word} IS NULL)");
+            storage
+                .overwrite_check_predicates_for_test("c", &[&not_bad, &forms])
+                .expect("legacy c");
+            storage
+                .overwrite_check_predicates_for_test("b", &[word])
+                .expect("legacy b");
+        }
+        let source = open(&path);
+        let statements = dump(&source);
+        let restored = open(&target);
+        restore(&statements, &restored);
+        let want = ["ok", "ok", "ok", "23514", "23514", "ok", "23514"];
+        assert_eq!(check_verdicts(&source, word, 1), want, "{word}: source");
+        assert_eq!(check_verdicts(&restored, word, 1), want, "{word}: restored");
+    }
+}
+
+/// 以前の版が引用なしで保存したビュー本文の列参照は、ダンプで引用して出し、復元先でも列を読む。
+/// ビューの上のビューも同じ。同名の列が無い relation のビューは、語を変えずに出す。
+#[test]
+fn legacy_unquoted_view_columns_survive_dump_and_restore() {
+    for word in WORDS {
+        let path = unique_db_path(&format!("sql4636-legacy-view-{word}"));
+        let target = unique_db_path(&format!("sql4636-legacy-view-to-{word}"));
+        let _g = CleanupGuard(path.clone());
+        let _t = CleanupGuard(target.clone());
+        {
+            let core = open(&path);
+            let n = format!("\"{word}\"");
+            for sql in [
+                format!("CREATE TABLE q (id BIGINT PRIMARY KEY, {n} TEXT)"),
+                format!("INSERT INTO q (id, {n}) VALUES (1, 'one') USING OPERATION_ID 'a'"),
+                format!("INSERT INTO q (id, {n}) VALUES (2, 'two') USING OPERATION_ID 'b'"),
+                "CREATE TABLE r (id BIGINT PRIMARY KEY, d DATE)".to_string(),
+            ] {
+                assert_eq!(run(&core, true, &sql), "ok", "{sql}");
+            }
+        }
+        {
+            let storage = Storage::open(&path).expect("open storage");
+            storage
+                .create_view(
+                    "v1",
+                    "q",
+                    &format!("SELECT id, {word} FROM q WHERE {word} = 'one'"),
+                )
+                .expect("legacy view");
+            storage
+                .create_view("v2", "v1", &format!("SELECT {word} FROM v1"))
+                .expect("legacy view on view");
+            // 同名の列が無い表のビュー。裸の語を引用しないことだけを確かめる（復元は対象外）。
+            storage
+                .create_view(
+                    "v3",
+                    "r",
+                    &format!("SELECT id FROM r ORDER BY {word} LIMIT 5"),
+                )
+                .expect("view without the column");
+        }
+        let source = open(&path);
+        let statements = dump(&source);
+        let v3 = statements
+            .iter()
+            .find(|s| s.contains("\"v3\""))
+            .expect("v3");
+        assert!(v3.contains(&format!("ORDER BY {word}")), "{v3}");
+        let restorable: Vec<String> = statements
+            .iter()
+            .filter(|s| !s.contains("\"v3\""))
+            .cloned()
+            .collect();
+        let restored = open(&target);
+        restore(&restorable, &restored);
+        for sql in [
+            format!("INSERT INTO q (id, \"{word}\") VALUES (1, 'one') USING OPERATION_ID 'a'"),
+            format!("INSERT INTO q (id, \"{word}\") VALUES (2, 'two') USING OPERATION_ID 'b'"),
+        ] {
+            assert_eq!(run(&restored, true, &sql), "ok", "{sql}");
+        }
+        for core in [&source, &restored] {
+            assert_eq!(
+                run(core, true, "SELECT * FROM v1"),
+                "[[SignedInteger(1), Text(\"one\")]]",
+                "{word}"
+            );
+            assert_eq!(
+                run(core, true, "SELECT * FROM v2"),
+                "[[Text(\"one\")]]",
+                "{word}"
+            );
+        }
+    }
+}

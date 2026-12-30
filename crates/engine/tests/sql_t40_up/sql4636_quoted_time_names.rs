@@ -136,3 +136,61 @@ fn trigger_when_rejects_bare_time_words() {
     }
     assert!(bad.is_empty(), "{bad:#?}");
 }
+
+/// 定数式（`VALUES`・`DEFAULT`）の引用付きの語は、普通の名前 `"zz"` と同じ結果になる。裸の語は値の扱いの
+/// まま。PL/pgSQL の同名の変数は `VALUES` に書ける。
+#[test]
+fn constant_expressions_read_a_quoted_name_as_a_name() {
+    const TEMPLATES: &[&str] = &[
+        "INSERT INTO d (id, v) VALUES (2, {w}) USING OPERATION_ID 'k2'",
+        "INSERT INTO d (id, v) VALUES (3, ({w})) USING OPERATION_ID 'k3'",
+        "INSERT INTO d (id, v) VALUES (4, upper({w})) USING OPERATION_ID 'k4'",
+        "CREATE TABLE e1 (id BIGINT PRIMARY KEY, x TEXT DEFAULT {w})",
+        "CREATE TABLE e2 (id BIGINT PRIMARY KEY, x TEXT DEFAULT ({w}))",
+    ];
+    let mut bad = Vec::new();
+    for name in TIME_NAMES {
+        let (core, _g) = new_core(&format!("sql4636-const-{name}"));
+        let mut s = session_for("alice");
+        let mut txn = core.new_session_transaction();
+        let r = tx_as(
+            &core,
+            "alice",
+            &mut s,
+            &mut txn,
+            "CREATE TABLE d (id BIGINT PRIMARY KEY, v TEXT)",
+        );
+        assert!(r.is_ok(), "{r:?}");
+        let mut run = |sql: String| verdict(&tx_as(&core, "alice", &mut s, &mut txn, &sql));
+        let quoted = format!("\"{name}\"");
+        for template in TEMPLATES {
+            let got = run(template.replace("{w}", &quoted));
+            if !got.starts_with("42703|") {
+                bad.push(format!("quoted {name}: {template} => {got}"));
+            }
+        }
+        // 裸の語は名前にならない。単独の要素は現在時刻の関数の経路、式の中は `42601`。
+        for template in &TEMPLATES[1..3] {
+            let got = run(template.replace("{w}", name));
+            if !got.starts_with("42601|") {
+                bad.push(format!("bare {name}: {template} => {got}"));
+            }
+        }
+        let create = format!(
+            "CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql AS 'DECLARE {quoted} int := 7; \
+             BEGIN INSERT INTO d (id, v) VALUES (9, ''a'') ON CONFLICT DO NOTHING; \
+             INSERT INTO d (id, v) VALUES ({quoted} + 3, ''b''); RETURN ({quoted}); END'"
+        );
+        for (sql, want) in [(create, ""), ("SELECT f()".to_string(), "SignedInteger(7)")] {
+            let got = run(sql.clone());
+            if got.contains('|') || !got.contains(want) {
+                bad.push(format!("{sql} => {got}"));
+            }
+        }
+        let got = run("SELECT v FROM d WHERE id = 10".to_string());
+        if !got.contains("Text(\"b\")") {
+            bad.push(format!("{name}: variable value not used => {got}"));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}

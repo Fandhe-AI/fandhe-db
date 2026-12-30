@@ -142,13 +142,10 @@ pub(crate) fn int_magnitude_beyond_fold_range(magnitude: u64) -> bool {
     u128::from(magnitude) >= MAX_EXACT_F64 as u128
 }
 
-/// 揮発性・セッション依存の SQL 値関数名（定数畳み込み対象外。`42601`）。
+/// 揮発性・セッション依存の SQL 値関数名（定数畳み込み対象外。`42601`）。日時の語は含めない。
+/// 値として書いた裸の語は字句解析が値のトークンにして `Expr::ValueFunction` になるので、`Expr::Ident` で
+/// 届くのは引用付きの名前だけ（SQL-37 ポインタ）。
 const VALUE_FUNCTION_NAMES: &[&str] = &[
-    "CURRENT_TIMESTAMP",
-    "CURRENT_DATE",
-    "CURRENT_TIME",
-    "LOCALTIMESTAMP",
-    "LOCALTIME",
     "CURRENT_USER",
     "SESSION_USER",
     "USER",

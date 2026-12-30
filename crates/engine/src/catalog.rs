@@ -12468,6 +12468,38 @@ fn encode_schema(schema: &TableSchema) -> Result<Vec<u8>> {
     encode_schema_impl(schema, true)
 }
 
+#[cfg(test)]
+impl Storage {
+    /// 以前の版が保存した `CHECK` 本文（現在の DDL 経路では作れない形）を再現する試験専用の書き込み。
+    /// `core::time_word_stored_body_tests` が使う。
+    pub(crate) fn overwrite_check_predicates_for_test(
+        &self,
+        table_name: &str,
+        predicates: &[&str],
+    ) -> Result<()> {
+        let schema = self.get_table_schema(table_name)?;
+        assert_eq!(schema.checks().len(), predicates.len(), "check count");
+        let checks = schema
+            .checks()
+            .iter()
+            .zip(predicates)
+            .map(|(c, p)| CheckConstraint {
+                predicate_sql: (*p).to_string(),
+                ..c.clone()
+            })
+            .collect();
+        let encoded = encode_schema(&schema.clone().with_checks(checks))?;
+        let w = self.db().begin_write()?;
+        {
+            #[allow(clippy::disallowed_methods)]
+            let mut t = w.open_table(CATALOG_TABLE)?;
+            t.insert(table_name, encoded.as_slice())?;
+        }
+        w.commit()?;
+        Ok(())
+    }
+}
+
 /// [`encode_schema`] の本体。`require_live = false` は複数アクション `ALTER TABLE` の
 /// 中間状態専用（[`validate_schema_impl`] 参照）。
 fn encode_schema_impl(schema: &TableSchema, require_live: bool) -> Result<Vec<u8>> {

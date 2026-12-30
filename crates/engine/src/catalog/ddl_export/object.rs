@@ -424,6 +424,44 @@ pub(super) fn in_scope_materialized_defs<E>(
     Ok(out)
 }
 
+/// 定義 `def` が読む relation（`relations`）の列名と、定義自身の列別名のうち、日時の語と同じ綴りのもの。
+/// `resolved` は依存順で先に処理した VIEW・マテリアライズド VIEW の結果。表でも定義でもない名前
+/// （CTE 名など）は列を持たないものとして読み飛ばす。
+fn view_time_columns<E>(
+    ctx: &Ctx<'_>,
+    def: &ViewLike,
+    relations: Option<&Vec<String>>,
+    resolved: &BTreeMap<String, BTreeSet<String>>,
+) -> Result<BTreeSet<String>, SchemaDdlError<E>> {
+    let aliases = match def {
+        ViewLike::View(v) => &v.column_aliases,
+        ViewLike::Materialized(m) => &m.column_aliases,
+    };
+    let mut out: BTreeSet<String> = aliases
+        .iter()
+        .filter(|a| crate::sql::lexer::is_value_function_keyword(a))
+        .cloned()
+        .collect();
+    for relation in relations.into_iter().flatten() {
+        if let Some(columns) = resolved.get(relation) {
+            out.extend(columns.iter().cloned());
+            continue;
+        }
+        match get_table_schema_in_txn_impl(ctx.rt, relation, true) {
+            Ok(schema) => out.extend(
+                schema
+                    .columns
+                    .iter()
+                    .filter(|c| crate::sql::lexer::is_value_function_keyword(&c.name))
+                    .map(|c| c.name.clone()),
+            ),
+            Err(CatalogError::TableNotFound(_)) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(out)
+}
+
 /// 範囲内の VIEW とマテリアライズド VIEW。読む relation を先に出す（トポロジカル順）。
 /// マテリアライズド VIEW は `WITH NO DATA`（実体は運ばない）で出す。
 /// `after_functions` が偽なら関数より前に出す分（マテリアライズド VIEW に依存しない VIEW）、
@@ -444,17 +482,21 @@ fn export_views<E>(
             deferred.insert(key.clone());
         }
     }
+    // 依存順に、各定義が（推移的に）読む relation の列名のうち日時の語と同じ綴りのものを集める。
+    let mut time_columns: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for (key, def) in ordered {
+        let columns = view_time_columns::<E>(ctx, &def, deps.get(&key), &time_columns)?;
+        time_columns.insert(key.clone(), columns.clone());
         if deferred.contains(&key) != after_functions {
             continue;
         }
         match def {
             ViewLike::View(v) => {
-                let sql = render_create_view(ctx, &key, &v)?;
+                let sql = render_create_view(ctx, &key, &v, &columns)?;
                 out.emit(DdlSection::PreData, DdlObjectKind::View, &sql)?;
             }
             ViewLike::Materialized(m) => {
-                let sql = render_create_materialized_view(ctx, &key, &m)?;
+                let sql = render_create_materialized_view(ctx, &key, &m, &columns)?;
                 out.emit(DdlSection::PreData, DdlObjectKind::MaterializedView, &sql)?;
             }
         }

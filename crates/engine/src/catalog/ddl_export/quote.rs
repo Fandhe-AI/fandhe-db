@@ -9,7 +9,7 @@
 
 use super::super::namespace::RelationKey;
 use super::{unsupported, SchemaDdlError};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// 識別子が本リポの字句解析器で「引用符の有無によらず 1 個の素の識別子」として読める名前かを確かめる。
 /// 字句解析器は二重引用符識別子を、引用符なしでも同じ 1 個の `Ident` になる語に限って受理する
@@ -54,6 +54,30 @@ pub(super) fn ident<E>(name: &str) -> Result<String, SchemaDdlError<E>> {
 /// なり、定義として拒否されるため。文字列リテラルと引用識別子の中は触らず、`c.user` の形は字句解析が
 /// 常に名前として読むので対象にしない。入力の前提は [`Namer::externalize`] と同じ。
 pub(super) fn quote_session_names(sql: &str) -> String {
+    quote_bare_words(sql, |w| {
+        crate::sql::session_word::SessionWord::from_word(w).is_some()
+    })
+}
+
+/// 保存した CHECK 述語の書き出し用。CHECK は値の語を保存できないので、裸の日時の語も以前の版が
+/// 引用を落として保存した列名であり、引用して出す（裸のままでは復元で値になる。SQL-37 ポインタ）。
+/// 裸の語が値になる本文（関数の本体・ポリシー・索引の述語）には使わない。
+pub(super) fn quote_check_names(sql: &str) -> String {
+    quote_bare_words(sql, |w| {
+        crate::sql::session_word::SessionWord::from_word(w).is_some()
+            || crate::sql::lexer::is_value_function_keyword(w)
+    })
+}
+
+/// VIEW・マテリアライズド VIEW の本文のうち、`columns`（本文が読む relation の列名にある日時の語）と
+/// 同じ裸の語を引用する。保存した本文の読み直し（`tokenize_stored_view_body`）は裸の語を列名として読むので、
+/// 引用しても意味は変わらない。該当する列が無い語は、出力を変えない。
+pub(super) fn quote_view_time_columns(sql: &str, columns: &BTreeSet<String>) -> String {
+    quote_bare_words(sql, |w| columns.contains(w))
+}
+
+/// `is_target` が真の裸の語を引用符で囲む。文字列リテラルと引用識別子の中と、`.` に隣り合う語は触らない。
+fn quote_bare_words(sql: &str, is_target: impl Fn(&str) -> bool) -> String {
     let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
     let mut out = String::with_capacity(sql.len());
     let mut quote: Option<char> = None;
@@ -62,9 +86,7 @@ pub(super) fn quote_session_names(sql: &str) -> String {
         if quote.is_none() && is_word(c) {
             let end = rest.find(|c| !is_word(c)).unwrap_or(rest.len());
             let (word, tail) = rest.split_at(end);
-            let is_name = crate::sql::session_word::SessionWord::from_word(word).is_some()
-                && !out.ends_with('.')
-                && !tail.starts_with('.');
+            let is_name = is_target(word) && !out.ends_with('.') && !tail.starts_with('.');
             if is_name {
                 out.push('"');
             }

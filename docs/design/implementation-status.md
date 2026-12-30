@@ -4884,6 +4884,7 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 設計と残る差は [datetime-scalar-functions.md](datetime-scalar-functions.md)「実装記録（#4636）」。
 - テスト: `sql_t40_up/sql4636_bare_time_words.rs`・`sql4636_quoted_time_names.rs`・`core/time_word_stored_body_tests.rs`・`wire_sql/wire_sql4636_quoted_time_names.rs`。
 - 依存・`unsafe`・CI の変更なし。公開 API は `Token::TimeValue` の追加。
+
 ## Issue #4551: カタログのオブジェクト数の上限をテナントと public ごとに設定する（SQL-46 のポインタ）
 
 - 起動フラグ `--max-catalog-objects-per-tenant`・`--max-public-catalog-objects`。判定は `crates/engine/src/catalog/object_count.rs`。
