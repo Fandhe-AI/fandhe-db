@@ -512,7 +512,7 @@ impl<'a> Parser<'a> {
                 "MERGE ... INSERT ... OVERRIDING is not supported",
             ));
         }
-        if self.peek_ident_matches("DEFAULT") && !self.quoted_null.contains(&self.pos) {
+        if self.peek_ident_matches("DEFAULT") && !self.is_quoted_at(self.pos) {
             self.advance();
             self.expect_ident_matching("VALUES")?;
             return Ok(MergeAction::Insert {

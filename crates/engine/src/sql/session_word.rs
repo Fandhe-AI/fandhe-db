@@ -1,4 +1,5 @@
 //! 裸の `current_user` 等と日時の語（`current_date` 等）の位置の分類。
+//! 引用付きの `"true"`・`"false"`・`"null"` を列参照として読む位置の判定（`sql::lexer`）にも使う。
 //!
 //! 字句解析の出口で 1 回だけ走り、値の位置にある語を [`Token::SessionValue`]・[`Token::TimeValue`] へ
 //! 置き換える。引用付きの語と名前の位置の語は [`Token::Ident`] のまま残るので、名前を読む処理は意識しない。
@@ -55,9 +56,11 @@ pub(crate) const NOT_HERE: &str =
 pub(crate) enum Input {
     Statement,
     Expression,
+    /// 先頭の `SELECT` を省いた問い合わせ（PL/pgSQL の `PERFORM` の後）。
+    SelectList,
 }
 
-/// `candidates`（分類する裸の語の位置。昇順）のうち、値の位置にあるものを返す。
+/// `candidates`（分類する裸の語、または引用付きの `"true"` 等の位置。昇順）のうち、値の位置にあるものを返す。
 /// `quoted` は二重引用符付き識別子の位置（昇順）で、句の語として読まない。
 pub(crate) fn value_positions(
     tokens: &[Token],
@@ -267,6 +270,11 @@ struct Frame {
     allow_dml: bool,
     /// `WINDOW` 句の中か。
     in_window: bool,
+    /// `ON CONFLICT (...)` の名前だけの並びか。裸の `current_user` 等は式、ほかの語は列の名前として読む。
+    conflict_target: bool,
+    /// 代入の並びで `CASE WHEN` を読んだ後か。裸の `current_date` 等は、この後ろの代入先でも値の印を付ける
+    /// （印は本文のハッシュに入るので、外すと以前の版で実行した文の再送が別の文になる）。
+    after_when: bool,
 }
 
 impl Frame {
@@ -278,6 +286,8 @@ impl Frame {
             has_select: false,
             allow_dml: false,
             in_window: false,
+            conflict_target: false,
+            after_when: false,
         }
     }
 
@@ -410,9 +420,12 @@ impl<'a> Walker<'a> {
         let (mut i, root) = self.root(input);
         self.stack.push(root);
         let mut next = 0usize;
-        // 前置部（`EXPLAIN (...)`）に現れた語は式ではないが、名前でもないため値に倒す。
+        // 前置部（`EXPLAIN (...)`）の裸の語は値に倒す。引用付きの語はオプションの名前と値で、`"true"` は
+        // 文字列の `'true'` と同じ値になる。
         while let Some(&c) = self.candidates.get(next).filter(|c| **c < i) {
-            self.values.push(c);
+            if self.w.word(c).is_some() {
+                self.values.push(c);
+            }
             next = next.saturating_add(1);
         }
         let last = self.candidates.last().copied().unwrap_or(0);
@@ -433,6 +446,15 @@ impl<'a> Walker<'a> {
     fn root(&mut self, input: Input) -> (usize, Frame) {
         if input == Input::Expression {
             return (0, Frame::expr());
+        }
+        if input == Input::SelectList {
+            return (
+                0,
+                Frame {
+                    has_select: true,
+                    ..Frame::expr()
+                },
+            );
         }
         let mut at = 0usize;
         if self.w.is(at, "EXPLAIN") {
@@ -542,14 +564,31 @@ impl<'a> Walker<'a> {
             && self.w.punct(i.saturating_add(3), ')')
     }
 
-    /// 位置 `i` の裸の語が名前か。
+    /// 位置 `i` の候補の語が名前か。
     fn is_name(&self, i: usize) -> bool {
         let next = i.saturating_add(1);
-        // 関数呼び出しの名前。精度を取る日時の語の `(<数値>)` は値。
-        if (self.w.punct(next, '(') && !self.precision_at(i)) || self.w.as_paren_at(next) {
-            return true;
+        // `USING OPERATION_ID <値>`。引用付きの `"null"` を、指定なしを表す裸の `NULL` と区別する。
+        if self.w.word(i).is_none()
+            && self.w.prev_any(i, &["OPERATION_ID"])
+            && i.checked_sub(2).is_some_and(|p| self.w.is(p, "USING"))
+        {
+            return false;
         }
         let f = self.frame();
+        if self.expects_reserved_word(i, f) {
+            return false;
+        }
+        // 関数呼び出しの名前。精度を取る日時の語の `(<数値>)` は値。
+        if (self.w.punct(next, '(') && !self.precision_at(i)) || self.w.as_paren_at(next) {
+            // 式の中の引用付きの `"array"(...)` は、裸で書くと値の構文になるので引用の印を残す。
+            let reads_as_value = matches!(
+                f.state,
+                State::Expr | State::DdlExpr | State::Set { target: false }
+            ) && self.w.punct(next, '(')
+                && matches!(self.w.get(i), Some(Token::QuotedNull(_)))
+                && !self.w.prev_any(i, &NAME_INTRODUCERS);
+            return !reads_as_value;
+        }
         if i == 0 {
             return f.state == State::Names;
         }
@@ -561,12 +600,70 @@ impl<'a> Walker<'a> {
         {
             return true;
         }
+        let bare_time_word = || {
+            self.w
+                .word(i)
+                .is_some_and(|w| SessionWord::from_word(w).is_none())
+        };
         match f.state {
+            State::Names | State::Set { target: true } if f.after_when && bare_time_word() => false,
+            // 裸の `current_user`・`current_date` 等は式で、引用付きの語は列の名前になる。
+            State::Expr if f.conflict_target => self.w.word(i).is_none(),
             State::Expr | State::DdlExpr | State::Start => false,
-            State::Names | State::With | State::WindowDef => true,
+            // 名前は CTE の名前と、`SEARCH`・`CYCLE` 句の列の名前だけ。`CYCLE` 句の `TO <定数> DEFAULT <定数>` は、
+            // 定数も `DEFAULT` も名前ではない。
+            State::With => {
+                self.w
+                    .prev_any(i, &["WITH", "RECURSIVE", "CYCLE", "SET", "USING"])
+                    || i.checked_sub(1)
+                        .is_some_and(|p| self.w.punct(p, ',') || self.w.keyword(p, Keyword::By))
+            }
+            State::Names | State::WindowDef => true,
             State::Relation { slot, .. } => matches!(slot, Slot::Name | Slot::Alias),
             State::Set { target } => target,
         }
+    }
+
+    /// 引用付きの語が、名前ではなく予約語だけを受ける位置にあるか。印を外すと、解析器が裸の `DEFAULT`・`NULL`・
+    /// `TRUE` と区別できず、別の文として実行する。隣の語だけで名前でないと決まる位置に限る。
+    fn expects_reserved_word(&self, i: usize, f: Frame) -> bool {
+        let Some(p) = i.checked_sub(1).filter(|_| self.w.word(i).is_none()) else {
+            return false;
+        };
+        // `INSERT INTO t "default" VALUES`。`INSERT` の別名は `AS` を省けない。
+        if let State::Relation {
+            slot: Slot::Alias,
+            column_list: true,
+        } = f.state
+        {
+            return !self.w.is(p, "AS");
+        }
+        if f.state != State::Names {
+            return false;
+        }
+        let before = |n: usize, word: &str| p.checked_sub(n).is_some_and(|j| self.w.is(j, word));
+        // `NOT NULL`、`ON DELETE SET NULL`・`ALTER COLUMN c SET DEFAULT`、`PASSWORD NULL`。
+        self.w.any(p, &["NOT", "PASSWORD"])
+            || (p > 0 && self.w.is(p, "SET"))
+            // `ALTER [COLUMN] c DROP DEFAULT`。`ALTER TABLE t DROP "default"` は列の名前。
+            || (self.w.is(p, "DROP")
+                && (before(2, "ALTER") || (before(2, "COLUMN") && before(3, "ALTER"))))
+            || (self.w.keyword(p, Keyword::By) && before(1, "GENERATED"))
+            // `GRANT r TO s WITH ADMIN TRUE`。
+            || (self.w.is(0, "GRANT")
+                && self.w.any(p, &["ADMIN", "INHERIT"])
+                && (before(1, "WITH")
+                    || p.checked_sub(1).is_some_and(|j| self.w.punct(j, ','))))
+            // `ALTER DEFAULT PRIVILEGES`。
+            || (p == 0 && self.w.is(p, "ALTER"))
+            // `COPY t FROM STDIN NULL 'x'`。括弧の中のオプションの名前は引用できる。
+            || (f.kind == Kind::Copy
+                && self.stack.len() == 1
+                && (self.w.is(i.saturating_add(1), "AS")
+                    || matches!(
+                        self.w.get(i.saturating_add(1)),
+                        Some(Token::StringLiteral(_))
+                    )))
     }
 
     fn advance(&mut self, i: usize) {
@@ -680,8 +777,15 @@ impl<'a> Walker<'a> {
                 ..
             } => listed(&self.w),
             State::Relation { .. } if self.w.prev_any(i, &["USING"]) => listed(&self.w),
-            State::Set { target: true } => listed(&self.w),
+            State::Set { target: true } => Frame {
+                after_when: f.after_when,
+                ..listed(&self.w)
+            },
             _ if f.dml == Dml::Merge && self.w.prev_any(i, &["INSERT"]) => listed(&self.w),
+            _ if f.dml == Dml::Insert && self.w.prev_any(i, &["CONFLICT"]) => Frame {
+                conflict_target: self.w.is_name_list(i),
+                ..Frame::expr()
+            },
             _ if self.w.prev_any(i, &["OVER"]) || (f.in_window && self.w.prev_any(i, &["AS"])) => {
                 Frame::new(State::WindowDef, Kind::Query)
             }
@@ -812,6 +916,9 @@ impl<'a> Walker<'a> {
     fn query_word(&mut self, i: usize, f: Frame) {
         if self.w.is(i, "SET") && self.w.prev_any(i, &["UPDATE"]) && i > 1 {
             self.set_state(State::Set { target: true });
+            if let Some(f) = self.stack.last_mut() {
+                f.after_when = false;
+            }
             return;
         }
         if self.w.is(i, "INTO") && self.w.prev_any(i, &["INSERT", "MERGE"]) {
@@ -841,9 +948,20 @@ impl<'a> Walker<'a> {
             self.relation_word(i, slot, column_list, f.dml);
             return;
         }
-        if matches!(f.state, State::Set { .. }) && self.w.any(i, &["RETURNING", "WHEN"]) {
+        // `WHEN` が代入の並びを終えるのは `MERGE` の次の動作だけ。`CASE WHEN` の後の `,` には代入先が続く。
+        let next_action = f.dml == Dml::Merge
+            && self.w.is(i, "WHEN")
+            && (self.w.is(i.saturating_add(1), "MATCHED")
+                || (self.w.is(i.saturating_add(1), "NOT")
+                    && self.w.is(i.saturating_add(2), "MATCHED")));
+        if matches!(f.state, State::Set { .. }) && (self.w.is(i, "RETURNING") || next_action) {
             self.set_state(State::Expr);
             return;
+        }
+        if matches!(f.state, State::Set { .. }) && self.w.is(i, "WHEN") {
+            if let Some(f) = self.stack.last_mut() {
+                f.after_when = true;
+            }
         }
         self.consume(f);
     }
@@ -1025,6 +1143,84 @@ mod tests {
                     .collect();
                 assert_eq!(got, *want, "{text}");
             }
+            // 引用付きの `"true"` 等も同じ位置で値になる（`"user"` を含む文は二重の引用になるので除く）。
+            if sql.contains("\"user\"") {
+                continue;
+            }
+            // `ON CONFLICT` の対象だけは、裸の語が式で、引用付きの語は列の名前になる。
+            let want = if sql.contains("ON CONFLICT (user") {
+                want.replacen('V', "N", 1)
+            } else {
+                want.to_string()
+            };
+            for word in ["true", "false", "null"] {
+                // `ON true` のように裸の同じ語も含む文は、引用付きの語だけを数えられないので除く。
+                if sql.contains(word) {
+                    continue;
+                }
+                let text = sql.replace("user", &format!("\"{word}\""));
+                // 修飾名の片側だけを引用する形は受理しない字句なので除く。
+                let Ok(tokens) = tokenize(&text) else {
+                    continue;
+                };
+                let got: String = tokens
+                    .iter()
+                    .filter_map(|t| match t {
+                        Token::QuotedNull(w) if w == word => Some('V'),
+                        // 述語葉の印は値の位置にだけ付く（付く位置は `leaf_marks_are_fixed` が固定する）。
+                        Token::QuotedBoolWord(w) if w == word => Some('V'),
+                        Token::Ident(w) if w == word => Some('N'),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(got, want, "{text}");
+            }
+        }
+    }
+
+    /// 引用付きの `"true"`・`"false"` の印の種類を位置ごとに固定する。`B` は述語葉の印
+    /// （[`Token::QuotedBoolWord`]）、`V` は値の印（[`Token::QuotedNull`]）、`N` は印なし。
+    #[test]
+    fn leaf_marks_are_fixed() {
+        for (sql, want) in [
+            ("SELECT 1 FROM t WHERE {w}", "B"),
+            ("SELECT 1 FROM t WHERE NOT ({w}) OR {w} ORDER BY {w}", "BBV"),
+            (
+                "SELECT {w} FROM {w} {w} WHERE a = 1 AND {w} GROUP BY {w}",
+                "VNNBV",
+            ),
+            ("SELECT 1 FROM t WHERE {w} = 'a' AND {w} IS NULL", "VV"),
+            ("SELECT 1 FROM t WHERE (a, {w}) = ({w}, 1)", "VV"),
+            ("SELECT 1 FROM t WHERE coalesce({w}, a) = 'a'", "V"),
+            (
+                "SELECT 1 AS {w} FROM (SELECT 1 FROM t WHERE {w}) {w}",
+                "NBN",
+            ),
+            ("SELECT 1 FROM t JOIN {w} ON {w} JOIN u USING ({w})", "NBN"),
+            ("SELECT 1 FROM t JOIN u ON {w} = 'a' WHERE ({w})", "BB"),
+            ("DELETE FROM {w} WHERE {w} RETURNING {w}", "NBV"),
+            ("UPDATE {w} SET {w} = {w} WHERE {w}", "NNVB"),
+            ("CREATE POLICY {w} ON {w} USING ({w})", "NNV"),
+            ("CREATE TABLE {w} ({w} boolean, CHECK ({w}))", "NNV"),
+            ("ALTER TABLE {w} ALTER COLUMN {w} TYPE int USING {w}", "NNB"),
+            ("ALTER TABLE {w} RENAME COLUMN {w} TO {w}", "NNN"),
+            ("SELECT current_schemas({w})", "B"),
+            ("INSERT INTO current_schemas ({w}) VALUES ({w})", "NV"),
+        ] {
+            for word in ["true", "false"] {
+                let text = sql.replace("{w}", &format!("\"{word}\""));
+                let got: String = tokenize(&text)
+                    .unwrap_or_else(|e| panic!("{text}: {e:?}"))
+                    .iter()
+                    .filter_map(|t| match t {
+                        Token::QuotedBoolWord(w) if w == word => Some('B'),
+                        Token::QuotedNull(w) if w == word => Some('V'),
+                        Token::Ident(w) if w == word => Some('N'),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(got, want, "{text}");
+            }
         }
     }
 
@@ -1050,12 +1246,27 @@ mod tests {
             ("SELECT \"localtime\", localtime FROM t", "NV"),
             ("SELECT x AS localtime FROM localtime", "NN"),
             ("UPDATE localtime SET localtime = localtime", "NNV"),
+            // `CASE WHEN` の後ろの代入先の印は、以前の版の本文のハッシュと同じにする。
+            (
+                "UPDATE t SET a = CASE WHEN b = 1 THEN 2 END, localtime = 1, (a, localtime) = (1, localtime)",
+                "VVV",
+            ),
+            (
+                "MERGE INTO t USING u ON a = b WHEN MATCHED THEN UPDATE SET a = CASE WHEN b = 1 THEN 2 END, \
+                 localtime = 1 WHEN MATCHED THEN UPDATE SET localtime = localtime",
+                "VNV",
+            ),
+            (
+                "UPDATE t SET a = CASE WHEN b = 1 THEN 2 END, \"localtime\" = 1",
+                "N",
+            ),
             ("localtime", "N"),
         ] {
             assert_eq!(classify(tokenize(sql).expect("tokenize")), want, "{sql}");
         }
         // 保存式は先頭の 1 語でも値。
-        let rendered = crate::sql::lexer::tokenize_rendered("localtime").expect("tokenize");
+        let rendered =
+            crate::sql::lexer::tokenize_rendered("localtime", Input::Expression).expect("tokenize");
         assert_eq!(classify(rendered), "V");
     }
 
@@ -1170,6 +1381,15 @@ mod tests {
             ("UPDATE user AS user SET a = 1", "NN"),
             ("UPDATE t user SET a = 1, user = upper(user)", "NNV"),
             ("UPDATE t SET (a, user) = (user, 1)", "NV"),
+            (
+                "UPDATE t SET a = CASE WHEN b = user THEN 1 END, user = user",
+                "VNV",
+            ),
+            (
+                "MERGE INTO t USING u ON a = b WHEN MATCHED THEN UPDATE SET a = CASE WHEN b = 1 THEN 2 END, user = 1 \
+                 WHEN NOT MATCHED AND user = 'a' THEN INSERT (user) VALUES (user)",
+                "NVNV",
+            ),
             ("UPDATE t SET a = user FROM user WHERE user = 'a'", "VNV"),
             ("INSERT INTO user (id, user) VALUES (1, user)", "NNV"),
             ("INSERT INTO t AS user (user) SELECT user FROM user", "NNVN"),
@@ -1292,8 +1512,9 @@ mod tests {
                 (" || user(1) || x::user", 0),
             ] {
                 for sql in [format!("{head}{tail}"), format!("({head}{tail})")] {
-                    let (tokens, _) = crate::sql::lexer::tokenize_with_params_quoted(&sql)
-                        .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+                    let (tokens, _) =
+                        crate::sql::lexer::tokenize_with_params_quoted(&sql, Input::Expression)
+                            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
                     let candidates: Vec<usize> = (0..tokens.len())
                         .filter(|i| matches!(tokens.get(*i), Some(Token::Ident(w)) if w == "user"))
                         .collect();

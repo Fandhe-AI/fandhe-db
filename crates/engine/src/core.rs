@@ -84,6 +84,7 @@ pub use restore_definition::{RestoreDefinitionError, RestoredArithmetic};
 // 掃除要求を起点に旧世代の実体・印を消す掃除ジョブの 1 サイクル（TABLE-42・Issue #3949）。
 mod matview_cleanup;
 pub use matview_cleanup::MatviewCleanupCycle;
+pub use matview_subject::RestoredMatview;
 // 準備済み文の再 Parse が `$n` の型の食い違いを見つけたときの SQLSTATE 診断（Issue #3824）。
 mod refresh_param_diag;
 mod row_lock_exec;
@@ -233,9 +234,15 @@ mod view_precheck_source_tests;
 // 保存済みビュー本文の `DISTINCT ON` の互換性（SQL-25・Issue #4586）。
 #[cfg(test)]
 mod view_stored_distinct_on_tests;
+// 保存済みビュー本文の引用付きの語の互換性（SQL-25・Issue #4620）。
+#[cfg(test)]
+mod view_stored_quoted_keyword_tests;
 // 裸の `user` 等を名前として保存した定義の互換性（SQL-39・Issue #4609）。
 #[cfg(test)]
 mod session_word_stored_body_tests;
+// 行値の比較に列 `"true"`・`"false"` を裸で保存した定義の互換性（SQL-9・Issue #4620）。
+#[cfg(test)]
+mod bool_word_stored_body_tests;
 // 日時の語と同じ綴りの名前・裸の値を持つ保存済みの本文（SQL-37・Issue #4636）。
 #[cfg(test)]
 mod time_word_stored_body_tests;
@@ -10063,44 +10070,7 @@ impl EngineCore {
         )
         .with_persistent_hit(hits.persistent_cell())
         .with_recorded_names(hits.names_cell());
-        // 引用付き `NULL`（`Token::QuotedNull`）を値位置で区別する必要があるのは
-        // INSERT／UPDATE／CREATE／ALTER（`WITH` 先頭の DML 含む）の許可リスト検証だけ
-        // （Issue #1524）。それ以外の文種は従来どおり `Ident` として扱う（識別子位置の
-        // `"null"` を受理し続けるため）。
-        // `EXPLAIN UPDATE ...` も実行時の UPDATE と同じ検証（`expect_literal`）へ渡すため、
-        // 対象が UPDATE のときは先頭が `EXPLAIN` でも保持する（EXPLAIN と実行でエラー契約を
-        // 食い違わせない）。
-        let literal_sensitive_head = matches!(
-            tokens.first(),
-            Some(crate::sql::lexer::Token::Ident(name))
-                if ["INSERT", "UPDATE", "CREATE", "ALTER", "WITH", "MERGE"]
-                    .iter()
-                    .any(|kw| name.eq_ignore_ascii_case(kw))
-        ) || matches!(
-            (tokens.first(), tokens.get(1)),
-            (
-                Some(crate::sql::lexer::Token::Ident(head)),
-                Some(crate::sql::lexer::Token::Ident(second)),
-            ) if head.eq_ignore_ascii_case("EXPLAIN")
-                && (second.eq_ignore_ascii_case("UPDATE") || second.eq_ignore_ascii_case("INSERT"))
-        );
-        // FROM なし SELECT の `WHERE "NULL"` は NULL リテラルではなく列参照として扱う
-        // 必要がある（Issue #2329）ため、引用情報をこの文種に限り保持する。
-        let from_less_select_head = matches!(
-            tokens.first(),
-            Some(crate::sql::lexer::Token::Keyword(
-                crate::sql::lexer::Keyword::Select
-            ))
-        ) && crate::sql::allowlist::is_from_less_select(&tokens);
-        // 汎用の `SET` は二重引用符の `"default"`・`"null"` を値として扱うため引用の印を残す（Issue #4529）。
-        let general_set_head = matches!(tokens.first(), Some(crate::sql::lexer::Token::Ident(w))
-            if w.eq_ignore_ascii_case("SET"))
-            && crate::sql::allowlist::set_general_head(&tokens).is_some();
-        let tokens = if literal_sensitive_head || from_less_select_head || general_set_head {
-            tokens
-        } else {
-            crate::sql::lexer::demote_quoted_null(tokens)
-        };
+        let tokens = crate::sql::allowlist::demote_query_marks(tokens);
         let txn_control_head = crate::sql::transaction::is_transaction_control_head(&tokens);
         if txn_control_head {
             let ctrl = crate::sql::transaction::validate_transaction_control_tokens(&tokens)?;
@@ -11050,8 +11020,7 @@ impl EngineCore {
                 SqlSurfaceError::undefined_table(shape.table_name),
             ));
         }
-        // `INSERT` 先頭のため `QuotedNull` が残っている。単独の SELECT と同じ扱いに揃える
-        // （FROM なし SELECT は引用情報を保持する。CTAS と共有）。
+        // `INSERT` 先頭のため印が残っている。単独の SELECT と同じ扱いに揃える（CTAS と共有）。
         let inner_tokens =
             crate::sql::allowlist::normalize_inner_query_tokens(shape.query_tokens.clone());
         // 内側 SELECT の `LIMIT` 省略（Issue #2615）。まず送られた形のまま検証し、受理されればそのまま使う
@@ -11650,17 +11619,11 @@ impl EngineCore {
             }) {
                 return Err(crate::sql::allowlist::SqlSurfaceError::UndefinedParameter { param });
             }
-            // 簡易クエリの `begin_copy`（印なしの `tokenize`）と同じ字句に揃えるため、引用付きの
-            // `NULL`／`ARRAY` 等（`QuotedNull`）もすべて `Ident` へ戻す
-            // （`demote_quoted_null` は引用付き `ARRAY` を残し、表名・列名 `"array"` が 42601 になる）。
-            let copy_tokens: Vec<crate::sql::lexer::Token> = tokens
-                .iter()
-                .cloned()
-                .map(|t| match t {
-                    crate::sql::lexer::Token::QuotedNull(s) => crate::sql::lexer::Token::Ident(s),
-                    other => other,
-                })
-                .collect();
+            // 簡易クエリの `begin_copy`（[`tokenize_resolved_with_pre`]）と同じ字句で検証する。名前の位置の引用付きの
+            // 語は `Ident`、値の位置の `"true"`・`"false"`・`"null"` と値関数名は列参照の印を保つ。
+            //
+            // [`tokenize_resolved_with_pre`]: crate::sql::relation_name::tokenize_resolved_with_pre
+            let copy_tokens = crate::sql::allowlist::plain_tokens(tokens.clone());
             // 明示 Tx の再 Parse（`read_snap` あり）では、読み取りの `COPY TO` の宛先を `BEGIN` 時点の
             // スナップショットで検証する（名前解決と同じ読み取り源。簡易クエリの `begin_copy` と同じ規則で、
             // `COPY FROM`〔書き込み〕は最新のカタログ。Issue #2403）。

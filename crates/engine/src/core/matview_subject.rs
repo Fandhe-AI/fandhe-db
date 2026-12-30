@@ -19,7 +19,9 @@
 //!   （[`OwnerSelectCheck::SkippedForRestore`]。行ポリシーは省かない）。
 
 use super::{EngineCore, ParsedSql};
-use crate::catalog::materialized::{load_refresh_def_in_txn, MaterializedViewDef};
+use crate::catalog::materialized::{
+    context_materialized_in, load_refresh_def_in_txn, MaterializedViewDef,
+};
 use crate::catalog::privilege::owner::owner_of_in_txn;
 use crate::catalog::privilege::{relation_grants_in_txn, PrivilegeObject, PRIV_MAINTAIN};
 use crate::catalog::role::bootstrap::bootstrap_privileges_in_txn;
@@ -30,7 +32,7 @@ use crate::policy::PolicyContext;
 use crate::sql::allowlist::{SqlSurfaceError, Statement, ValidatedRefreshMaterializedView};
 use crate::sql::ddl::map_refresh_matview_error;
 use crate::sql::mode::SessionState;
-use crate::sql::policy_applicability::{current_row_security, RowSecurityScope};
+use crate::sql::policy_applicability::{current_row_security, RowSecurityScope, MSG_ROLE_UNBOUND};
 use crate::sql::privilege_gate::read::{
     classify_statement, require_read_privileges_resolved, AclSource, ParsedScope,
 };
@@ -109,6 +111,19 @@ impl From<CatalogError> for SubjectError {
     fn from(e: CatalogError) -> Self {
         Self::Catalog(e)
     }
+}
+
+/// 論理ダンプの復元での再計算の結果（[`EngineCore::restore_refresh_materialized_view`]。Issue #4666）。
+/// `Populated` 以外は、その matview を中身なし（読むと `55000`）のまま残したことを表し、運用者の対処が要る。
+#[must_use]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoredMatview {
+    /// 中身を作り直した。
+    Populated,
+    /// 所有者の記録が無く、本文が読む表に `TO <ロール>` のポリシーがあるため、評価するロールが決まらない。
+    EvaluationRoleUnknown,
+    /// 本文が読む matview に中身が無い。
+    SourceNotPopulated,
 }
 
 /// 認可を通った `REFRESH`（対象の定義と、実行者のテナントの所有者）。[`EngineCore::authorize_refresh_in_txn`] だけが作る。
@@ -190,9 +205,9 @@ impl EngineCore {
     /// - DDL 権限の無い主体へは、対象の不在・種別違いも権限の不足と同じ `42501` で返す（存在オラクルにしない）。DDL 権限の
     ///   ある主体は従来どおり `42P01`・`42809`。
     /// - `WITH NO DATA` は共有する全テナントの中身を読めなくするため、DDL 権限の無い主体には、対象のすべての文脈を実行者が
-    ///   包含するときだけ許す（PostgreSQL 17 より厳しい差）。文脈の注入が無い構成（埋め込み利用）では、共有かどうかを
-    ///   判定できないので拒否する（自テナントしか到達できない SCHEMA 配下を除く。fail-closed）。`WITH DATA` は実行者の
-    ///   文脈だけを同期で入れ替えるので許す。
+    ///   包含するときだけ許す（PostgreSQL 17 より厳しい差）。文脈の注入が無い構成（埋め込み利用）では、ほかの文脈の有無を
+    ///   判定できないので拒否する（fail-closed。SCHEMA 配下も、同じテナントのより広い可視性の文脈がありうるので含める。
+    ///   Issue #4666）。`WITH DATA` は実行者の文脈だけを同期で入れ替えるので許す。
     fn decide_refresh_in<R: ReadSource>(
         &self,
         src: &R,
@@ -238,7 +253,7 @@ impl EngineCore {
             return denied();
         }
         if !stmt.with_data() && !ddl {
-            if self.materialization_contexts.is_none() && !def.name.starts_with('#') {
+            if self.materialization_contexts.is_none() {
                 return denied();
             }
             self.require_matview_targets_covered(refresher, &def.name)?;
@@ -329,11 +344,15 @@ impl EngineCore {
     /// 取り消されていてもよく、取り消し後の権限で検査するとダンプ全体が復元できなくなるため、通常の `REFRESH` と違い所有者の
     /// `SELECT` の検査だけを省く。行ポリシーは所有者として適用する。受け付けるのは `REFRESH MATERIALIZED VIEW` の 1 文だけで
     /// （ほかは `42601`）、セッションは内部で作る（呼び出し元の主体・設定を持ち込まない）。
+    ///
+    /// 評価するロールが決まらない matview は、推測したロールや全行で評価せず、中身なしのまま残して成功の値で知らせる
+    /// （Issue #4666。1 つの matview のために DB 全体を復元できなくしない）。それを読む matview も同じ。すでに中身が
+    /// ある matview では、中身なしと報告できないのでエラーのまま返す（書き出したダンプでは起きない）。
     pub fn restore_refresh_materialized_view(
         &self,
         ctx: &PolicyContext,
         sql: &str,
-    ) -> Result<(), SqlSurfaceError> {
+    ) -> Result<RestoredMatview, SqlSurfaceError> {
         self.restore_refresh_materialized_view_unscrubbed(ctx, sql)
             .map_err(|e| self.scrub_error(ctx, e))
     }
@@ -342,7 +361,7 @@ impl EngineCore {
         &self,
         ctx: &PolicyContext,
         sql: &str,
-    ) -> Result<(), SqlSurfaceError> {
+    ) -> Result<RestoredMatview, SqlSurfaceError> {
         let mut session = SessionState::default();
         session.allow_ddl();
         session.bind_resolution_tenant(ctx.tenant_id());
@@ -370,8 +389,30 @@ impl EngineCore {
             });
         };
         stmt.for_restore = true;
+        let name = stmt.name().to_string();
         let access_mode = crate::sql::transaction::session_access_mode(&session);
-        self.execute_parsed_in_session_inner(ctx, &mut session, &parsed, access_mode)
-            .map(|_| ())
+        let e = match self.execute_parsed_in_session_inner(ctx, &mut session, &parsed, access_mode)
+        {
+            Ok(_) => return Ok(RestoredMatview::Populated),
+            Err(e) => e,
+        };
+        let left = match &e {
+            SqlSurfaceError::FeatureNotSupported { detail } if detail == MSG_ROLE_UNBOUND => {
+                RestoredMatview::EvaluationRoleUnknown
+            }
+            SqlSurfaceError::MaterializedViewNotPopulated => RestoredMatview::SourceNotPopulated,
+            _ => return Err(e),
+        };
+        let read_txn = self
+            .storage
+            .db()
+            .begin_read()
+            .map_err(crate::storage::StorageError::from)
+            .map_err(crate::catalog::convert_storage_error)
+            .map_err(map_refresh_matview_error)?;
+        match context_materialized_in(&read_txn, &name, ctx) {
+            Ok(false) => Ok(left),
+            _ => Err(e),
+        }
     }
 }

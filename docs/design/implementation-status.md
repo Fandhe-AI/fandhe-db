@@ -4863,6 +4863,13 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: `crates/engine/src/core/returns_rows_tests.rs`・`crates/wire-server/tests/wire_proto/wire11_failed_txn_describe_statement.rs`。PG17 照合: `scripts/pg17_compare/{failed_txn,undefined_column_stage}/`。
 - 記録先: `sql-cursor-with-hold.md`「実装記録（#4583）」。
 
+## Issue #4620: 引用付きの列 "null"・"true"・"false" を列参照として読む
+
+- SQL-25・SQL-26 ポインタ。規則と照合結果は [case-coalesce-nullif.md](case-coalesce-nullif.md)「引用付きの列 "null"・"true"・"false"」。
+- テスト: `crates/engine/tests/sql_t40_up/sql4620_quoted_keyword_{columns,names}.rs`・`sql4620_quoted_relation_names.rs`・`sql4620_quoted_reserved_positions.rs`・`crates/engine/src/core/view_stored_quoted_keyword_tests.rs`・`crates/wire-server/tests/wire_sql/wire_quoted_keyword_columns.rs`。
+- PG17 照合: `scripts/pg17_compare/quoted_keyword_columns/`。
+- 残る拒否の受け皿は #4620（設計記録の「残る拒否」「残る誤読」）。
+
 ## Issue #4621: 単一表の整数の式キーを整数除算で計算する（SQL-25・SQL-26・SQL-42 のポインタ）
 
 - 走査の式キーと集計文の式 `ORDER BY` を、投影と同じ型付き算術で束縛する。式索引と集計の内側の `ORDER BY` は f64 のまま。
@@ -5015,6 +5022,14 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 論理ダンプの復元は専用の入口で所有者として評価し、所有者の `SELECT` の検査だけを省く。
 - 記録先: [role-privilege-model.md](role-privilege-model.md)「Issue #4665 実装記録（matview の REFRESH）」。
 - 依存・`unsafe`・CI の変更なし。
+
+## Issue #4666: 評価のロールが決まらない matview を含むダンプの復元（RECOVER-16・TABLE-42・RLS-13 ポインタ）
+
+- 所有者の記録が無く、`TO <ロール>` のポリシーがある表を読むマテリアライズド VIEW があっても、`dump-restore` が全体を失敗させず、
+  それ（とそれを読むもの）だけを中身なしで戻す。名前と直し方を標準エラーに出し、終了コード 6 を返す。
+- 文脈を注入しない埋め込み利用で、SCHEMA 配下の `REFRESH ... WITH NO DATA` も DDL 権限の無い主体には `42501` にした。
+- 記録先: [logical-dump.md](logical-dump.md) §15.7、[role-privilege-model.md](role-privilege-model.md)「matview の REFRESH」。
+- 依存・`unsafe`・CI・ダンプの形式の変更なし。
 
 ## Issue #4647: 論理ダンプで計算の版を保つ（RECOVER-16・TABLE-16・INDEX-10・INDEX-11・RLS-13 ポインタ）
 

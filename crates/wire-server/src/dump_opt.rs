@@ -26,6 +26,9 @@ pub const EXIT_PUBLISHED_UNVERIFIED: u8 = 3;
 pub const EXIT_INVALID_DUMP: u8 = 4;
 /// 終了コード（`dump-restore`）: 流し込んだ結果の DB が整合検査に通らなかった（何も公開しない）。
 pub const EXIT_NOT_CONSISTENT: u8 = 5;
+/// 終了コード（`dump-restore`）: 公開は済んだが、中身なしで戻したマテリアライズド VIEW がある（Issue #4666。
+/// 名前と直し方は標準エラーに出す）。
+pub const EXIT_MATVIEWS_NOT_POPULATED: u8 = 6;
 
 /// ダンプの対象範囲。`SchemaDdlScope` への写像は [`crate::dump_run`] が行う。
 #[derive(Debug, Clone, PartialEq, Eq)]

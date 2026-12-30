@@ -375,6 +375,15 @@ pub(crate) fn decode_policy_def(name: &str, bytes: &[u8]) -> Result<PolicyDef> {
     if r.offset != bytes.len() {
         return Err(corrupt());
     }
+    let texts: Vec<&str> = [&using_sql, &check_sql]
+        .into_iter()
+        .filter_map(|t| t.as_deref())
+        .collect();
+    crate::sql::row_compare::drop_bare_bool_words(
+        &mut referenced_columns,
+        &texts,
+        crate::sql::allowlist::parse_index_predicate_text,
+    );
     let def = PolicyDef {
         id,
         name: name.to_string(),

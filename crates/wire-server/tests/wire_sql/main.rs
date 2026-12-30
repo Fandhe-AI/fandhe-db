@@ -49,6 +49,7 @@ mod wire_policy_ddl;
 mod wire_policy_using;
 mod wire_policy_with_check;
 mod wire_privilege_oracle;
+mod wire_quoted_keyword_columns;
 mod wire_recreated_table_identity;
 mod wire_restore_generation;
 mod wire_result_rows_cap;
