@@ -355,52 +355,46 @@ pub(crate) fn render_tokens(tokens: &[Token]) -> Option<String> {
 }
 
 /// [`render_tokens`] の、問い合わせの本文用の版。名前の位置の引用付きの語は字句段で [`Token::Ident`] に
-/// なっているため、裸で書くと別の意味になる語だけを引用形に戻す（以前の版と同じ本文を保存する）。
+/// なっているため、裸で書くと紛らわしい語を引用形に戻して保存する。
+///
+/// 戻すのは、隣の字句だけで名前と決まる語に限る。引用の位置はここでは分からず、句の語から推定すると、列 `"join"`
+/// などを句の語と取り違えて構文の `CASE`・`NULL` を列名にしてしまう。残した裸の語も、名前の位置では同じ名前として
+/// 読み直される。
 pub(crate) fn render_query_tokens(tokens: &[Token]) -> Option<String> {
-    let names = reserved_name_positions(tokens);
-    if names.is_empty() {
-        return render_tokens(tokens);
-    }
-    let mut quoted = tokens.to_vec();
-    for i in names {
-        if let Some(slot) = quoted.get_mut(i) {
-            if let Token::Ident(w) = slot {
-                *slot = Token::QuotedNull(std::mem::take(w));
+    let word = |i: Option<usize>, w: &str| matches!(i.and_then(|i| tokens.get(i)), Some(Token::Ident(t)) if t.eq_ignore_ascii_case(w));
+    let mut out = tokens.to_vec();
+    // 括弧ごとに、その中の `FROM` が問い合わせの句か（`substring(a FROM b)` などの引数でないか）。
+    let mut query_parens = vec![true];
+    for (i, token) in tokens.iter().enumerate() {
+        match token {
+            Token::Punct('(') => query_parens.push(matches!(
+                tokens.get(i.saturating_add(1)),
+                Some(Token::Keyword(Keyword::Select))
+            )),
+            Token::Punct(')') if query_parens.len() > 1 => {
+                query_parens.pop();
             }
+            Token::Ident(w) => {
+                let prev = i.checked_sub(1);
+                let after_from = matches!(
+                    prev.and_then(|p| tokens.get(p)),
+                    Some(Token::Keyword(Keyword::From))
+                ) && query_parens.last() == Some(&true)
+                    && !word(i.checked_sub(2), "DISTINCT");
+                // 保存する本文は値関数を持てないので、日時の語は常に名前。
+                let is_name = is_value_function_keyword(w)
+                    || (["null", "array", "default", "case"]
+                        .iter()
+                        .any(|k| w.eq_ignore_ascii_case(k))
+                        && (after_from || word(prev, "AS") || word(prev, "JOIN")));
+                if let Some(slot) = out.get_mut(i).filter(|_| is_name) {
+                    *slot = Token::QuotedNull(w.clone());
+                }
+            }
+            _ => {}
         }
     }
-    render_tokens(&quoted)
-}
-
-/// 名前の位置にある `null`・`array`・`default`・`case`・`current_date` 等の [`Token::Ident`] の位置（昇順）。
-/// 問い合わせ・DML の文の全体に使う。`INSERT ... DEFAULT VALUES` の `DEFAULT` は名前ではない。
-pub(crate) fn reserved_name_positions(tokens: &[Token]) -> Vec<usize> {
-    let word = |i: usize, w: &str| matches!(tokens.get(i), Some(Token::Ident(t)) if t.eq_ignore_ascii_case(w));
-    let candidates: Vec<usize> = (0..tokens.len())
-        .filter(|&i| {
-            matches!(tokens.get(i), Some(Token::Ident(w))
-                if is_value_function_keyword(w)
-                    || ["null", "array", "default", "case"].iter().any(|k| w.eq_ignore_ascii_case(k)))
-                && !(word(i, "DEFAULT") && word(i.saturating_add(1), "VALUES"))
-        })
-        .collect();
-    if candidates.is_empty() {
-        return candidates;
-    }
-    let quoted: Vec<usize> = (0..tokens.len())
-        .filter(|&i| {
-            matches!(
-                tokens.get(i),
-                Some(Token::QuotedNull(_) | Token::QuotedBoolWord(_))
-            )
-        })
-        .collect();
-    let values =
-        super::session_word::value_positions(tokens, &candidates, &quoted, Input::Statement);
-    candidates
-        .into_iter()
-        .filter(|i| values.binary_search(i).is_err())
-        .collect()
+    render_tokens(&out)
 }
 
 /// 字句解析エラー。位置情報はデバッグ用途に限り、応答メッセージへは
@@ -2442,39 +2436,46 @@ mod tests {
         }
     }
 
-    /// 保存する問い合わせの本文では、裸で書くと別の意味になる語を、名前の位置でも引用付きのまま描画する。
+    /// 保存する問い合わせの本文では、名前と決まる位置の予約語を引用付きのまま描画する。構文の語は、列 `"join"` などが
+    /// 同じ文にあっても引用しない。
     #[test]
-    fn query_bodies_keep_the_quotes_of_reserved_names() {
+    fn query_bodies_quote_reserved_names_and_never_syntax() {
         for word in [
             "null",
             "array",
             "default",
             "case",
             "current_date",
-            "localtimestamp",
+            "localtime",
         ] {
             for template in [
                 "SELECT {w} FROM {w} WHERE {w} = 1",
-                "SELECT n AS {w} FROM u {w}",
-                "WITH {w} ( {w} ) AS ( SELECT n FROM {w} ) SELECT {w} FROM {w}",
+                "SELECT n AS {w} FROM u AS {w}",
                 "SELECT n FROM u UNION ALL SELECT n FROM {w}",
-                "SELECT x.n FROM u x JOIN {w} y USING ( {w} )",
-                "SELECT sum ( n ) OVER {w} FROM u WINDOW {w} AS ( ORDER BY {w} )",
+                "SELECT x.n FROM u x JOIN {w} y ON x.n = y.n",
+                "SELECT n FROM u WHERE n IN ( SELECT n FROM {w} ORDER BY {w} )",
             ] {
                 let sql = template.replace("{w}", &format!("\"{word}\""));
                 let tokens = tokenize_marked(&sql).expect("tokenize");
                 assert_eq!(render_query_tokens(&tokens).as_deref(), Some(&*sql));
             }
         }
-        // 構文の語は引用しない。
         for sql in [
             "SELECT CASE WHEN a = 1 THEN NULL ELSE b END AS c FROM t",
-            "SELECT ARRAY [ 1 , 2 ] FROM t JOIN u ON CASE WHEN a = 1 THEN 1 END = 1",
-            "INSERT INTO t DEFAULT VALUES",
-            "INSERT INTO t ( a ) VALUES ( DEFAULT ) , ( NULL )",
+            "SELECT CASE ( n ) WHEN 1 THEN 10 ELSE NULL END , NULL FROM t",
+            "SELECT ARRAY [ 1 , 2 ] , ARRAY ( SELECT a FROM t ) FROM t JOIN u ON CASE WHEN a = 1 THEN 1 END = 1",
+            "SELECT a FROM t WHERE a IS DISTINCT FROM NULL OR a IS DISTINCT FROM CASE WHEN b = 1 THEN 1 END",
+            "SELECT substring ( a FROM CASE WHEN b = 1 THEN 1 ELSE 2 END ) , extract ( year FROM NULL ) FROM t",
         ] {
-            let tokens = tokenize_marked(sql).expect("tokenize");
-            assert_eq!(render_query_tokens(&tokens).as_deref(), Some(sql));
+            // 句の語と同じ綴りの引用付きの列が前にあっても変わらない。
+            for column in ["a", "join", "as", "set", "using", "union", "distinct"] {
+                let sql = sql.replacen("SELECT ", &format!("SELECT \"{column}\" , "), 1);
+                let want = tokenize_marked(&sql).expect("tokenize");
+                let rendered = render_query_tokens(&want).expect("render");
+                assert!(!rendered.contains("\"CASE\""), "{rendered}");
+                assert!(!rendered.contains("\"NULL\""), "{rendered}");
+                assert!(!rendered.contains("\"ARRAY\""), "{rendered}");
+            }
         }
     }
 

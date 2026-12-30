@@ -551,12 +551,17 @@ impl<'a> Walker<'a> {
         let f = self.frame();
         // 関数呼び出しの名前。
         if self.w.punct(next, '(') || self.w.as_paren_at(next) {
-            // 式の中の `"localtime"(1)`・`"array"(...)` は、裸で書くと値の構文になるので引用の印を残す。
+            // 式の中の引用付きの `"localtime"(1)`・`"array"(...)` は、裸で書くと値の構文になるので引用の印を残す。
+            // 保存した本文の読み直しでは、同じ語が印の無い `Ident` で来る。
             let reads_as_value = matches!(
                 f.state,
                 State::Expr | State::DdlExpr | State::Set { target: false }
             ) && self.w.punct(next, '(')
-                && matches!(self.w.get(i), Some(Token::QuotedNull(_)))
+                && match self.w.get(i) {
+                    Some(Token::QuotedNull(_)) => true,
+                    Some(Token::Ident(w)) => SessionWord::from_word(w).is_none(),
+                    _ => false,
+                }
                 && !self.w.prev_any(i, &NAME_INTRODUCERS);
             return !reads_as_value;
         }
@@ -1049,11 +1054,12 @@ mod tests {
             if sql.contains("\"user\"") {
                 continue;
             }
-            // `ON CONFLICT` の対象だけは、裸の語が式で、引用付きの語が列の名前になる
-            // （`lexer` の `every_quoted_word_is_a_plain_name_at_name_positions` が固定する）。
-            if sql.contains("ON CONFLICT (user") {
-                continue;
-            }
+            // `ON CONFLICT` の対象だけは、裸の語が式で、引用付きの語は列の名前になる。
+            let want = if sql.contains("ON CONFLICT (user") {
+                want.replacen('V', "N", 1)
+            } else {
+                want.to_string()
+            };
             for word in ["true", "false", "null"] {
                 // `ON true` のように裸の同じ語も含む文は、引用付きの語だけを数えられないので除く。
                 if sql.contains(word) {
@@ -1074,7 +1080,7 @@ mod tests {
                         _ => None,
                     })
                     .collect();
-                assert_eq!(got, *want, "{text}");
+                assert_eq!(got, want, "{text}");
             }
         }
     }
