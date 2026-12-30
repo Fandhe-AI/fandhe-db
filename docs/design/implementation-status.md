@@ -4984,6 +4984,20 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 記録先: `logical-dump.md` 第 15.6 節。
 - 依存・`unsafe`・公開 API・ダンプの形式・CI の変更なし。
 
+## Issue #4660: scoped スレッドを作れないときの継続（CORE-3・SEARCH-4 ポインタ）
+
+- `Scope::spawn` を `std::thread::Builder::spawn_scoped` に置き換えた（`Scope::spawn` が内部で呼ぶのと
+  同じ呼び出しで、正常時の動きは変わらない）。
+- engine は `parallel_search::spawn_scoped` を共有する。最初の失敗で生成をやめ、残りを呼び出し元の
+  スレッドで処理する。並列検索の 4 経路は `scan_partitioned` に残りの全区間を渡し、HNSW の構築は同じ
+  ワーカー本体（共有カウンタからノードを引く）を、修復の最近傍探索は残りの全候補を実行する。
+  呼び出し元で実行した分の panic も、従来のワーカーの panic と同じエラーにする。
+- レプリケーションの `stream_loop` は、ack の読み取りか監視を作れなければレコードを送らず、
+  `done` とソケットの `shutdown` で作れた側を止めて接続を閉じる。
+- テスト: `parallel_search.rs`・`hnsw.rs`・`hnsw/parallel_build.rs`・`replication.rs` の単体テスト
+  （生成の失敗をスレッドローカルのスイッチで注入する。公開 API には出さない）。
+- 依存・`unsafe`・公開 API・SQL の挙動の変更なし。
+
 ## Issue #4665: REFRESH の認可と所有者での評価（SQL-40・RLS-12・RLS-13・TABLE-42 ポインタ）
 
 - `REFRESH MATERIALIZED VIEW` は、所有者の記録がある matview では所有者・`MAINTAIN` の保持者・初期ロールだけが実行でき、
