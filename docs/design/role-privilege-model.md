@@ -778,14 +778,14 @@ SQL-40・RLS-12・SQL-19・SQL-22 ポインタ。書き込み系の文の対象�
 - 移行期の契約は #1967 と同じ（未束縛は素通し、運用者権限は所有者相当、`Some(0)` は拒否。列単位の付与の扱いは #2083 で置き換えた。§21）。
 - 参照 relation はトークン走査で得た出現から対象を 1 回ずつ差し引いた残りに SELECT を課す（走査器は #1967 と共有）。
 - PG より厳しい箇所: 式の SET・`ON CONFLICT` 句・`id` 一致形の UPDATE／DELETE は列を読むとみなして SELECT を要求する。
-- 対象外: `SHOW`／`CANCEL PARTITIONED DML`（ジョブ表だけを触る）、一時表（セッションの所有物）、`COPY`（#1969）、`LOCK TABLE`、
+- 対象外: `SHOW`／`CANCEL PARTITIONED DML`（ジョブ表だけを触る）、一時表（セッションの所有物）、`COPY`（#1969）、`LOCK TABLE`（#4675 で実装）、
   トリガ起点の内部書き込み・FK の参照アクション（所有者実行の意味で呼び出し元の権限を検査しない）。
 
 ### 対象外（後続）
 
 列集合の判定（#2081）、HTTP 表層の bound 書き込み API（engine の `execute_bound_*` はセッションを取らず、主体を持つ入口の網羅は #1969）、
 継承メンバーシップ（#2860）、所有者（#2236）、SCHEMA の USAGE（#2234）、シーケンス・関数の権限（#2235）、認証とロールの紐付け（#1971）、
-主体を持たない engine の Rust API（`parse_sql` ＋ `execute_parsed_*`、`execute_truncate_sql`）、`LOCK TABLE` の権限、
+主体を持たない engine の Rust API（`parse_sql` ＋ `execute_parsed_*`、`execute_truncate_sql`）、`LOCK TABLE` の権限（#4675 で実装。[privilege-check-paths.md](privilege-check-paths.md)）、
 `SHOW`／`CANCEL PARTITIONED DML` のロール単位の所有、存在オラクルの網羅試験（#1972）。
 
 ## 18. Issue #1969 実装記録（COPY と HTTP 表層の bound 書き込み入口への権限検査の結線）

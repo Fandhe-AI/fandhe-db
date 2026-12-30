@@ -1,22 +1,27 @@
 //! `LOCK [TABLE]` の実行（SQL-38・Issue #1958）。
 //!
 //! 呼び出し元は `core.rs::execute_in_active_txn` の `ParsedSql::Lock` 腕だけ（トランザクション外は
-//! 入口が `25P01` で拒否する）。単一ライタ（TABLE-3）のため、対象表の存在確認の後に
-//! [`SessionTransaction::ensure_writer`] で writer を確保して終了まで保持する。行・台帳・世代には
+//! 入口が `25P01` で拒否する）。単一ライタ（TABLE-3）のため、対象の存在とモードごとの権限（SQL-40。
+//! `sql/privilege_gate/lock.rs`）を確かめてから [`SessionTransaction::ensure_writer`] で writer を確保し、終了まで
+//! 保持する。判定は writer の前（`writer_precheck`）と後の 2 回で、同じ関数を使う。行・台帳・世代には
 //! 触れず、`mark_written` も呼ばない（dirty にしない）。エラー時の `Failed` 遷移は呼び出し元が担う。
 //! 存在しない表と他テナントの表は同一の応答にする（RLS-12。名前の解決は parse 時に tenant-scoped な
 //! 解決器が済ませ、ここでは内部キー・名前を応答に含めない）。
 
 use super::EngineCore;
-use crate::sql::allowlist::{SqlSurfaceError, TableLookup};
+use crate::sql::allowlist::SqlSurfaceError;
 use crate::sql::lock_table::ValidatedLockTable;
+use crate::sql::mode::SessionState;
+use crate::sql::privilege_gate::lock::check_lock_target;
 use crate::sql::transaction::{SessionTransaction, TxnAccessMode};
+use crate::storage::read_source::ReadSource;
 
 impl EngineCore {
     /// 開いている Tx の上で `LOCK` を実行する。
     pub(crate) fn execute_lock_in_active_txn(
         &self,
         ctx: &crate::policy::PolicyContext,
+        session: &SessionState,
         txn: &mut SessionTransaction<'_>,
         stmt: &ValidatedLockTable,
     ) -> Result<crate::sql::SqlOutcome, SqlSurfaceError> {
@@ -25,30 +30,32 @@ impl EngineCore {
         if txn.access_mode() == Some(TxnAccessMode::ReadOnly) {
             return Err(SqlSurfaceError::ReadOnlySqlTransaction);
         }
-        // 存在確認は読み取りではないので読み取り集合へ記録しない（記録すると read を伴わない
-        // `LOCK` が先行 read 扱いになり、無関係な可視 commit で `40001` になる。#2405）。
-        let suspend = crate::sql::read_set::SuspendGuard::enter();
-        for name in &stmt.table_names {
-            if !TableLookup::table_exists(&self.storage, name)? {
-                // ビュー・索引など表でないものは `42809`、不在は `42P01`（INSERT／TRUNCATE と同じ分類）。
-                return Err(
-                    self.reclassify_write_to_view_error(SqlSurfaceError::undefined_table(
-                        name.clone(),
-                    )),
-                );
-            }
-        }
-        drop(suspend);
+        // 占有の無い Tx の拒否は、呼び出し元の `writer_precheck` が同じ [`Self::check_lock_targets`] で済ませている。
         txn.ensure_writer_with(ctx, stmt.nowait)?;
-        // writer 待機中に別セッションの DROP TABLE が確定しうるため、取得後に保持中の writer の
-        // カタログで全対象表を再検証する（fail-closed。不在は取得前と同じ `42P01`／`42809`）。
+        // writer 待機中に別セッションの DROP TABLE・REVOKE が確定しうるため、取得後に保持中の writer の
+        // カタログで全対象を判定する（fail-closed。応答は取得前と同じ）。
         let write_txn = txn.write_txn().ok_or_else(|| SqlSurfaceError::Internal {
             detail: "internal error".to_string(),
         })?;
+        self.check_lock_targets(write_txn, ctx.tenant_id(), session, stmt)?;
+        Ok(crate::sql::SqlOutcome::Lock)
+    }
+
+    /// 対象を書かれた順に、存在・種別 → 権限の順で判定する（占有の前後で共有する。Issue #4675）。最初の拒否で止まるので、
+    /// 権限の無い表の後ろに書いた名前の有無は応答に出ない。
+    pub(super) fn check_lock_targets<R: ReadSource>(
+        &self,
+        src: &R,
+        tenant: &str,
+        session: &SessionState,
+        stmt: &ValidatedLockTable,
+    ) -> Result<(), SqlSurfaceError> {
+        // 判定は読み取りではないので読み取り集合へ記録しない（記録すると read を伴わない
+        // `LOCK` が先行 read 扱いになり、無関係な可視 commit で `40001` になる。#2405）。
+        let _suspend = crate::sql::read_set::SuspendGuard::enter();
         for name in &stmt.table_names {
-            let exists = crate::catalog::table_exists_in_txn(write_txn, name)
-                .map_err(crate::catalog::table_lookup_error)?;
-            if !exists {
+            if !check_lock_target(src, tenant, session, stmt.mode, name)? {
+                // matview・索引は `42809`、不在（SEQUENCE を含む）は `42P01`（INSERT／TRUNCATE と同じ分類）。
                 return Err(
                     self.reclassify_write_to_view_error(SqlSurfaceError::undefined_table(
                         name.clone(),
@@ -56,9 +63,10 @@ impl EngineCore {
                 );
             }
         }
-        Ok(crate::sql::SqlOutcome::Lock)
+        Ok(())
     }
 }
+
 #[cfg(test)]
 mod tests {
     use crate::catalog::DropBehavior;

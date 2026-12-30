@@ -38,6 +38,8 @@ fn world(core: &EngineCore) {
         "GRANT grp TO act",
         "CREATE TABLE mine (id BIGINT PRIMARY KEY)",
         "ALTER TABLE mine OWNER TO act",
+        "CREATE VIEW lv AS SELECT id FROM mine",
+        "ALTER VIEW lv OWNER TO act",
     ] {
         core.execute_sql_in_session(&ctx("alice"), &mut bound(1, true), sql)
             .unwrap_or_else(|e| panic!("{sql}: {e}"));
@@ -155,6 +157,43 @@ fn changes_between_the_two_checks_are_seen_by_the_second_one() {
             let got = run_with_change("writer-precheck-toctou", in_txn, sql, changes);
             assert_eq!(&got, want, "in_txn={in_txn} {sql} / {changes:?}");
         }
+    }
+}
+
+/// `LOCK TABLE` も 2 つの判定の間の変化を後の判定で見る（ビューの所有者の権限・同名の別の種別への作り直しを含む）。
+#[test]
+fn lock_table_is_checked_again_after_the_writer() {
+    let cases: &[(&str, &[&str], &str)] = &[
+        ("LOCK TABLE t IN ROW EXCLUSIVE MODE", &[], "ok"),
+        (
+            "LOCK TABLE t IN ROW EXCLUSIVE MODE",
+            &["REVOKE INSERT ON t FROM act"],
+            "42501",
+        ),
+        (
+            "LOCK TABLE t IN ROW EXCLUSIVE MODE",
+            &["DROP TABLE t"],
+            "42P01",
+        ),
+        (
+            "LOCK TABLE t IN ROW EXCLUSIVE MODE",
+            &["DROP TABLE t", "CREATE TABLE t (id BIGINT PRIMARY KEY)"],
+            "42501",
+        ),
+        (
+            "LOCK TABLE t IN ROW EXCLUSIVE MODE",
+            &[
+                "DROP TABLE t",
+                "CREATE MATERIALIZED VIEW t AS SELECT id FROM par",
+            ],
+            "42809",
+        ),
+        ("LOCK TABLE lv", &[], "ok"),
+        ("LOCK TABLE lv", &["ALTER TABLE mine OWNER TO op"], "42501"),
+    ];
+    for (sql, changes, want) in cases {
+        let got = run_with_change("writer-precheck-lock", true, sql, changes);
+        assert_eq!(&got, want, "{sql} / {changes:?}");
     }
 }
 

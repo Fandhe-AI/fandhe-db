@@ -195,3 +195,56 @@ fn revoke_after_bind_is_denied_before_the_writer() {
     assert_eq!(execute(&mut eve), "42501");
     assert_eq!(simple(&mut bob, "COMMIT"), "ok");
 }
+
+/// `LOCK TABLE` の拒否も占有を取らない。1 メッセージに `BEGIN` と並べた形・拡張クエリ・占有の競合中も `42501`・`42P01` のまま。
+/// 権限を付ければ取れる。
+#[test]
+fn denied_lock_table_never_takes_the_writer_over_the_wire() {
+    let (addr, _g) = serve();
+    let mut alice = authenticate_to_ready_for_query(addr, "alice", "pw-alice");
+    let mut eve = authenticate_to_ready_for_query(addr, "eve", "pw-eve");
+    let mut bob = authenticate_to_ready_for_query(addr, "bob", "pw-bob");
+    let mut n = 0;
+    for (sql, want) in [
+        ("LOCK TABLE t", "42501"),
+        ("LOCK TABLE t IN ACCESS SHARE MODE NOWAIT", "42501"),
+        ("LOCK TABLE ins", "42501"),
+        ("LOCK TABLE nosuch", "42P01"),
+    ] {
+        for busy in [false, true] {
+            for form in ["simple", "extended", "one message"] {
+                if busy {
+                    assert_eq!(simple(&mut bob, "BEGIN"), "ok");
+                    assert_eq!(simple(&mut bob, &bob_insert(&mut n)), "ok");
+                }
+                let got = if form == "one message" {
+                    simple(&mut eve, &format!("BEGIN; SAVEPOINT a; {sql}"))
+                } else {
+                    assert_eq!(simple(&mut eve, "BEGIN"), "ok");
+                    assert_eq!(simple(&mut eve, "SAVEPOINT a"), "ok");
+                    if form == "simple" {
+                        simple(&mut eve, sql)
+                    } else {
+                        send_extended(&mut eve, sql);
+                        send_length_prefixed_message(&mut eve, b'S', &[]);
+                        outcome(&mut eve, false)
+                    }
+                };
+                assert_eq!(got, want, "busy={busy} {form} {sql}");
+                if busy {
+                    assert_eq!(simple(&mut bob, "COMMIT"), "ok");
+                }
+                assert_eq!(simple(&mut bob, &bob_insert(&mut n)), "ok", "{form} {sql}");
+                assert_eq!(simple(&mut eve, "ROLLBACK"), "ok");
+            }
+        }
+    }
+    let row_exclusive = "LOCK TABLE ins IN ROW EXCLUSIVE MODE";
+    assert_eq!(simple(&mut alice, "GRANT MAINTAIN ON t TO eve"), "ok");
+    for sql in ["LOCK TABLE t", row_exclusive] {
+        assert_eq!(simple(&mut eve, "BEGIN"), "ok");
+        assert_eq!(simple(&mut eve, sql), "ok", "{sql}");
+        assert_eq!(simple(&mut bob, &bob_insert(&mut n)), "55P03", "{sql}");
+        assert_eq!(simple(&mut eve, "COMMIT"), "ok");
+    }
+}

@@ -102,10 +102,10 @@ fn writer_use(parsed: &ParsedSql) -> WriterUse<'_> {
         | ParsedSql::AlterOwner(_)
         | ParsedSql::DropSchema(_)
         | ParsedSql::AlterSchema(_)
-        | ParsedSql::SequenceFunction(_) => WriterUse::Check(parsed),
-        // `LOCK` は権限を検査していない。残りは副文・`SELECT`・本体の中の `nextval` と、文単位の暗黙 Tx の開始。
-        ParsedSql::Lock(_)
-        | ParsedSql::InsertSelect(_)
+        | ParsedSql::SequenceFunction(_)
+        | ParsedSql::Lock(_) => WriterUse::Check(parsed),
+        // 副文・`SELECT`・本体の中の `nextval` と、文単位の暗黙 Tx の開始。
+        ParsedSql::InsertSelect(_)
         | ParsedSql::DataModifyingCte(_)
         | ParsedSql::Merge(_)
         | ParsedSql::Do(_)
@@ -164,6 +164,14 @@ impl EngineCore {
                     )?
                     .map(SqlOutcome::Query),
                 )
+            }
+            ParsedSql::Lock(stmt) => {
+                // Tx の外は本体が `25P01` で拒否する。
+                if in_txn {
+                    let pre = self.preflight()?;
+                    self.check_lock_targets(pre.read_txn(), tenant, session, stmt)?;
+                }
+                Ok(None)
             }
             ParsedSql::DropFunction(stmt) => Ok(crate::sql::udf_ddl::precheck_drop_function(
                 storage,

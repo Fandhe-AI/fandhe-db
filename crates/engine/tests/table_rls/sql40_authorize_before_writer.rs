@@ -23,7 +23,7 @@ const PLAIN: u64 = 2;
 const DENIED: &str = "42501: permission denied";
 
 /// 占有の待ちを短くした core（占有が空いていない経路は `55P03` で返る）。
-fn new_core(label: &str) -> (EngineCore, CleanupGuard) {
+pub(crate) fn new_core(label: &str) -> (EngineCore, CleanupGuard) {
     let path = unique_db_path(label);
     let guard = CleanupGuard(path.clone());
     let core = EngineCore::from_storage(
@@ -79,14 +79,14 @@ fn world(core: &EngineCore) {
 }
 
 /// 別テナントの書き込みを 1 件試す（占有を誰かが持っていれば `55P03`）。
-fn other_writes(core: &EngineCore, n: &mut u64) -> String {
+pub(crate) fn other_writes(core: &EngineCore, n: &mut u64) -> String {
     *n += 1;
     let sql = format!("INSERT INTO o (id) VALUES ({n})");
     code(core, "t2", &mut operator("t2"), &sql)
 }
 
 /// wire の拡張クエリと同じ順（Parse → Bind → Sync 区間の開始 → Execute）で 1 文を流す。
-fn extended(core: &EngineCore, s: &mut SessionState, sql: &str) -> String {
+pub(crate) fn extended(core: &EngineCore, s: &mut SessionState, sql: &str) -> String {
     let show = |e: SqlSurfaceError| format!("{}: {e}", e.wire_code());
     let mut t = core.new_session_transaction();
     let parsed = match core

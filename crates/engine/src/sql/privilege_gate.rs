@@ -344,6 +344,7 @@ pub(crate) fn is_owner_equivalent(session: &SessionState) -> bool {
 
 pub(crate) mod columns;
 pub(crate) mod copy;
+pub(crate) mod lock;
 pub(crate) mod read;
 pub(crate) mod write;
 

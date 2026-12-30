@@ -246,6 +246,7 @@ SQL-40・RLS-12・SQL-80 ポインタ。書き込みの占有（単一ライタ�
 | `INSERT ... VALUES`（ビューへの `INSERT` を含む） | `VALUES` と列の既定値の SEQUENCE の権限 |
 | `TRUNCATE` | 連鎖しない参照の拒否、`CASCADE` の連鎖先の権限 |
 | `REFRESH MATERIALIZED VIEW` | `precheck_refresh`（Issue #4665） |
+| `LOCK TABLE` | 不在・種別違い・モードごとの権限（下の「`LOCK TABLE` の権限」節） |
 
 `INSERT` の事前判定は、採番より先に別の理由で拒否されうる文（束縛の失敗・`BEFORE STATEMENT` トリガ・台帳にある
 `operation_id` など）では何も判定しない。応答の順番を変えないためで、その表へ書ける主体なので占有を取ること自体は正当である。
@@ -261,7 +262,6 @@ SQL-40・RLS-12・SQL-80 ポインタ。書き込みの占有（単一ライタ�
 
 | 形 | 残っていること |
 | ---- | ---- |
-| `LOCK TABLE` | 権限を検査していない。権限の無いロールが占有を取れる |
 | `INSERT ... SELECT`・データ変更 CTE・`COPY` の中の `nextval` | 書き込み先の権限を持つロールだけが届く。拒否が占有の後になる |
 | `MERGE`・`EXPLAIN ANALYZE` の DML | `writer_use` では残る側に分類している。`MERGE` は文単位の暗黙 Tx が先に占有を取り、束縛の拒否（`42601`）が競合中は `55P03` になる |
 | `ON CONFLICT` つきの `INSERT` の `VALUES` の `nextval` | 同上（未対応の `0A000` が占有の後になる） |
@@ -271,6 +271,37 @@ SQL-40・RLS-12・SQL-80 ポインタ。書き込みの占有（単一ライタ�
 
 テスト: `table_rls/sql40_authorize_before_writer.rs`（文 × 経路の行列）、`core/writer_precheck_tests.rs`（2 つの判定の間の変化）、
 wire の `wire_proto/sql40_authorize_before_writer.rs`（拡張クエリ・`Bind` の後の `REVOKE`）。
+
+### `LOCK TABLE` の権限（Issue #4675）
+
+SQL-38・SQL-40 ポインタ。判定は `sql/privilege_gate/lock.rs` の `check_lock_target` で、`core/lock_exec.rs` が占有の前後に
+呼ぶ。規則は `postgres:17.11` の実測に合わせる。
+
+| モード | どれか 1 つを表単位で持てばよい権限 |
+| ---- | ---- |
+| `ACCESS SHARE` | `SELECT`・`INSERT`・`UPDATE`・`DELETE`・`TRUNCATE`・`MAINTAIN` |
+| `ROW SHARE`・`ROW EXCLUSIVE` | `INSERT`・`UPDATE`・`DELETE`・`TRUNCATE`・`MAINTAIN` |
+| `SHARE UPDATE EXCLUSIVE`・`SHARE`・`SHARE ROW EXCLUSIVE`・`EXCLUSIVE`・`ACCESS EXCLUSIVE`（既定） | `UPDATE`・`DELETE`・`TRUNCATE`・`MAINTAIN` |
+
+- 所有者・所有者の権限を継承するロール・初期ロール・運用者は、どのモードも取れる。列だけの付与・`REFERENCES`・`TRIGGER` は
+  数えない。束縛の無い主体は、ほかの文と同じく判定しない。
+- 対象は書かれた順に 1 つずつ、存在 → 種別 → 権限の順で判定し、最初の拒否で止まる。matview・索引は権限に関係なく `42809`。
+- ビューも対象にできる（以前は `42809`）。ビュー自身を実行者の権限で、本文が読む表・ビューをそのビューの所有者の権限で、
+  同じモードの表に当てる。入れ子も同じで、JOIN・CTE・集合演算の対象を含む。実行者が全権限を持っていても、
+  所有者の不足は `42501`。本文の matview は判定しない。
+
+PostgreSQL 17 との差:
+
+| 形 | PostgreSQL 17 | エンジン |
+| ---- | ---- | ---- |
+| `READ ONLY` の Tx の `LOCK TABLE` | 弱いモードは成功。権限不足・不在は `42501`・`42P01` | すべて `25006`（先に返る） |
+| 一時表への `LOCK TABLE` | 所有者は成功 | `0A000` |
+| SEQUENCE への `LOCK TABLE` | `42809` | `42P01`（`TRUNCATE` などと同じ。権限には依らない） |
+| 所有者の記録が無いビュー（束縛の無い主体・ほかのテナントが作った共有のビュー） | この状態は無い | ビュー自身だけを判定する。ビューの `UPDATE` などが基底の表の権限を見ないのと同じ規則 |
+| ビューの所有者の権限の根拠が `--ddl-allowed-users` だけ | 相当する仕組みは無い | 所有者本人の `LOCK` だけが通る。ほかのロールは `42501` |
+
+テスト: `table_rls/sql40_lock_table_privileges.rs`。2 つの判定の間の変化は `core/writer_precheck_tests.rs`、wire は
+`wire_proto/sql40_authorize_before_writer.rs`。
 
 ## ゲート対象外・特例の経路
 
@@ -284,7 +315,7 @@ wire の `wire_proto/sql40_authorize_before_writer.rs`（拡張クエリ・`Bind
 | COPY の一時表 | ゲート対象外 | セッションの所有物。永続表の COPY は上の「COPY」節 |
 | `SHOW`／`CANCEL PARTITIONED DML` | 書き込みゲートの対象外 | ジョブ表だけを読み書きし利用者の行に触れない（ロール単位のジョブ所有はスコープ外） |
 | トリガ起点の内部書き込み・FK の参照アクション | 呼び出し元の権限を検査しない | 所有者実行の意味（PostgreSQL と同じ）。文の入口で対象表を判定済み |
-| `LOCK TABLE` | 本 Issue（#1968）の対象外 | スコープ外の候補 |
+| `LOCK TABLE` | 解析の段の書き込みゲートの対象外。実行時に `sql/privilege_gate/lock.rs` が判定する | 上の「`LOCK TABLE` の権限」節（Issue #4675） |
 | UDF の呼び出し | DDL 権限の無いセッションでも呼べる（ACL の EXECUTE は別軸で、束縛ロールにだけ課す。次の行）。本体は呼び出し元の権限・可視性で実行し `SECURITY DEFINER` は拒否 | 根拠テスト `crates/engine/tests/sql_t40_up/sql67_function_privileges.rs` |
 | `search_path` の参照ゲート | `sql/search_path.rs` の `is_ddl_head`（先頭が CREATE／DROP／ALTER／REFRESH）かつ権限なしのときは参照走査を飛ばし、存在判定より前に `42501` を返す契約を保つ。所有者の経路がある `ALTER ... OWNER TO` と `REFRESH MATERIALIZED VIEW` は、束縛ロールなら走査する。`REFRESH` は、DDL 権限の無い主体の名前解決の失敗を `42501` に揃える（`core.rs` の `mask_refresh_name_error`。Issue #4665） | 存在オラクル防止 |
 | NoSQL（HTTP `POST /v1/query`） | `create_table`／`alter_table`／`drop_table` の op だけがトークン列として SQL 表層と同じ実行器へ到達する（`http/query/ddl.rs`。第 2 の判定は無い）。それ以外の DDL 相当の op は `classify_op` の許可リストで `0A000` | `http/query/gate.rs`・`op.rs` |
