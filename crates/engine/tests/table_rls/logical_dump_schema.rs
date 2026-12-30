@@ -810,6 +810,7 @@ fn restore_directives_reject_unknown_names_and_malformed_text_with_fixed_message
 
 /// 所有者・表の権限の指示は matview にも適用できる。列の権限・索引名・SEQUENCE 名・不在の名前・
 /// 他テナントの SCHEMA 配下の matview への指示は、同じ `42704` と固定文言で拒否する（Issue #4656）。
+// intentional: docs/design/logical-dump.md
 #[test]
 fn restore_directives_accept_matviews_but_not_columns_or_foreign_names() {
     let p1 = unique_db_path("dump-priv-matview");
@@ -844,12 +845,12 @@ fn restore_directives_accept_matviews_but_not_columns_or_foreign_names() {
     };
     let absent = rejected("tenant-a", "RESTORE OWNER TABLE \"nosuch\" TO \"r1\"");
     for (tenant, text) in [
-        // intentional: 列の権限は `GRANT` が matview に受理しないため、指示も受理しない。
+        // 列の権限は `GRANT` が matview に受理しないため、指示も受理しない。
         (
             "tenant-a",
             "RESTORE ACL COLUMN \"m\" \"v\" TO PUBLIC BY \"r1\" PRIVILEGES SELECT",
         ),
-        // intentional: 所有者・表の権限を持てない種別と、不在の名前は区別しない。
+        // 所有者・表の権限を持てない種別と、不在の名前は区別しない。
         ("tenant-a", "RESTORE OWNER TABLE \"m_v\" TO \"r1\""),
         ("tenant-a", "RESTORE OWNER TABLE \"q\" TO \"r1\""),
         (
@@ -860,7 +861,7 @@ fn restore_directives_accept_matviews_but_not_columns_or_foreign_names() {
             "tenant-a",
             "RESTORE OWNER TABLE \"s1\".\"nosuch\" TO \"r1\"",
         ),
-        // intentional: テナント境界。他テナントの SCHEMA は不在と同じ応答にする。
+        // テナント境界。他テナントの SCHEMA は不在と同じ応答にする。
         ("tenant-b", "RESTORE OWNER TABLE \"s1\".\"m2\" TO \"r2\""),
         (
             "tenant-b",
@@ -870,12 +871,12 @@ fn restore_directives_accept_matviews_but_not_columns_or_foreign_names() {
             "tenant-b",
             "RESTORE ACL TABLE \"s1\".\"m2\" TO PUBLIC BY \"r2\" PRIVILEGES SELECT",
         ),
-        // intentional: テナント境界。他テナントのロールは指定できない。
+        // テナント境界。他テナントのロールは指定できない。
         ("tenant-b", "RESTORE OWNER TABLE \"m\" TO \"r1\""),
     ] {
         assert_eq!(rejected(tenant, text), absent, "{tenant}: {text}");
     }
-    // intentional: 列に所有者は無く、指示の文法が受け付けない。
+    // 列に所有者は無く、指示の文法が受け付けない。
     let err = src
         .apply_restore_directive("tenant-a", "RESTORE OWNER COLUMN \"m\" \"v\" TO \"r1\"")
         .expect_err("columns have no owner");
