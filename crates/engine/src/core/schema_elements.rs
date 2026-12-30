@@ -498,7 +498,11 @@ impl EngineCore {
             SchemaElementKind::View => {
                 let validated = crate::sql::allowlist::validate_create_view_tokens(&tokens)?;
                 let _owner = self.arm_created_relation_owner(ctx, session, validated.name());
-                crate::sql::ddl::create_view_element_in_txn(write_txn, &validated)?;
+                crate::sql::ddl::create_view_element_in_txn(
+                    write_txn,
+                    &validated,
+                    self.schema_limits.object_counts(),
+                )?;
                 Ok(None)
             }
             SchemaElementKind::Sequence => {
@@ -510,6 +514,7 @@ impl EngineCore {
                     &self.storage,
                     write_txn,
                     &validated,
+                    self.schema_limits.object_counts(),
                 )?;
                 Ok(None)
             }

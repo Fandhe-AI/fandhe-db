@@ -484,6 +484,7 @@ fn view_definition_changes_are_recorded_as_ddl() {
             None,
             true,
             crate::catalog::ViewCheckOption::None,
+            Default::default(),
         )
         .expect("replace view");
     core.storage.drop_view("vw").expect("drop view");

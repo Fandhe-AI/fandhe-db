@@ -1,6 +1,7 @@
 //! `wire-server` バイナリ（`main.rs`）が起動時に受け取る `--max-table-columns`・
-//! `--max-array-elements`・`--max-enum-labels` opt-in CLI 引数のパーサ
-//! （Issue #1548。ポインタ: `docs/spec/04-behavior/` SQL-46）。
+//! `--max-array-elements`・`--max-enum-labels`・`--max-catalog-objects-per-tenant`・
+//! `--max-public-catalog-objects` opt-in CLI 引数のパーサ
+//! （ポインタ: `docs/spec/04-behavior/` SQL-46）。
 //!
 //! `dml_limits_opt`（`--max-dml-affected-rows` 等）と同型の「プロセス起動時にのみ
 //! 明示指定する注入点」。範囲（各ハード上限以下への引き下げのみ）の判定は engine 側の
@@ -10,13 +11,15 @@
 //! 切り出しは行わない。
 //!
 //! 解決結果は `main.rs` が bind・ユーザーストア読込より前に [`resolve`] で確定し、
-//! `EngineCore::with_schema_limits` へ 1 回だけ注入する。設定値は定義が増える DDL の
-//! 実行段（`engine::sql::ddl`）にだけ効き、永続化済みスキーマの読み出しには効かない
+//! `EngineCore::with_schema_limits` へ 1 回だけ注入する。設定値は定義・オブジェクトが増える操作に
+//! だけ効き、永続化済みスキーマの読み出しには効かない
 //! （`docs/design/schema-limits-cli.md`）。範囲外・非数値・値欠落・重複指定は
 //! fail-closed で起動エラー（既定へ黙って読み替えない）。
 
 use engine::schema_limits::{
-    validate_max_array_elements, validate_max_enum_labels, validate_max_table_columns, SchemaLimits,
+    validate_max_array_elements, validate_max_catalog_objects_per_tenant, validate_max_enum_labels,
+    validate_max_public_catalog_objects, validate_max_table_columns, ObjectCountLimits,
+    SchemaLimits,
 };
 
 /// 1 テーブルの列数上限を設定する CLI フラグ名。
@@ -28,12 +31,20 @@ pub const MAX_ARRAY_ELEMENTS_FLAG: &str = "--max-array-elements";
 /// ENUM 型 1 個のラベル数上限を設定する CLI フラグ名。
 pub const MAX_ENUM_LABELS_FLAG: &str = "--max-enum-labels";
 
-/// 3 つの CLI フラグの生の値（未指定は `None`）。`main.rs` が引数解析で集める。
+/// テナントごとのカタログオブジェクト数の上限を設定する CLI フラグ名。
+pub const MAX_CATALOG_OBJECTS_PER_TENANT_FLAG: &str = "--max-catalog-objects-per-tenant";
+
+/// 共有の `public` のカタログオブジェクト数の上限を設定する CLI フラグ名。
+pub const MAX_PUBLIC_CATALOG_OBJECTS_FLAG: &str = "--max-public-catalog-objects";
+
+/// 各 CLI フラグの生の値（未指定は `None`）。`main.rs` が引数解析で集める。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SchemaLimitsRawFlags<'a> {
     pub max_table_columns: Option<&'a str>,
     pub max_array_elements: Option<&'a str>,
     pub max_enum_labels: Option<&'a str>,
+    pub max_catalog_objects_per_tenant: Option<&'a str>,
+    pub max_public_catalog_objects: Option<&'a str>,
 }
 
 /// ASCII 数字だけを受理する厳密な 10 進パース（`dml_limits_opt::parse_strict_decimal`
@@ -50,7 +61,7 @@ fn parse_flag(flag: &str, raw: &str) -> Result<usize, String> {
         .ok_or_else(|| format!("{flag} expects a non-negative integer, got {raw:?}"))
 }
 
-/// 3 フラグの未パース値から [`SchemaLimits`] を解決する純関数。未指定のフラグは
+/// 各フラグの未パース値から [`SchemaLimits`] を解決する純関数。未指定のフラグは
 /// 既定値（[`SchemaLimits::default`]＝ハード上限＝現行挙動）、範囲外・不正値は
 /// `Err`（fail-closed）。エラー文にはフラグ名・入力値・範囲だけを含める。
 pub fn resolve(raw: SchemaLimitsRawFlags<'_>) -> Result<SchemaLimits, String> {
@@ -73,11 +84,22 @@ pub fn resolve(raw: SchemaLimitsRawFlags<'_>) -> Result<SchemaLimits, String> {
         max_enum_labels =
             validate_max_enum_labels(v).map_err(|e| format!("{MAX_ENUM_LABELS_FLAG}: {e}"))?;
     }
-    Ok(SchemaLimits::new(
-        max_table_columns,
-        max_array_elements,
-        max_enum_labels,
-    ))
+    let mut per_tenant = base.object_counts().per_tenant();
+    let mut public = base.object_counts().public();
+    if let Some(r) = raw.max_catalog_objects_per_tenant {
+        let v = parse_flag(MAX_CATALOG_OBJECTS_PER_TENANT_FLAG, r)?;
+        per_tenant = validate_max_catalog_objects_per_tenant(v)
+            .map_err(|e| format!("{MAX_CATALOG_OBJECTS_PER_TENANT_FLAG}: {e}"))?;
+    }
+    if let Some(r) = raw.max_public_catalog_objects {
+        let v = parse_flag(MAX_PUBLIC_CATALOG_OBJECTS_FLAG, r)?;
+        public = validate_max_public_catalog_objects(v)
+            .map_err(|e| format!("{MAX_PUBLIC_CATALOG_OBJECTS_FLAG}: {e}"))?;
+    }
+    Ok(
+        SchemaLimits::new(max_table_columns, max_array_elements, max_enum_labels)
+            .with_object_counts(ObjectCountLimits::new(per_tenant, public)),
+    )
 }
 
 #[cfg(test)]
@@ -93,6 +115,7 @@ mod tests {
             max_table_columns: cols,
             max_array_elements: arr,
             max_enum_labels: labels,
+            ..Default::default()
         })
     }
 
@@ -140,6 +163,43 @@ mod tests {
         for bad in ["0", "257", "+5", ""] {
             let e = one(None, None, Some(bad)).expect_err(bad);
             assert!(e.contains(MAX_ENUM_LABELS_FLAG), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn object_count_flags_resolve_independently_and_reject_bad_values() {
+        let l = resolve(SchemaLimitsRawFlags {
+            max_catalog_objects_per_tenant: Some("1"),
+            ..Default::default()
+        })
+        .expect("per tenant");
+        assert_eq!(
+            (l.object_counts().per_tenant(), l.object_counts().public()),
+            (1, 10_000)
+        );
+        let l = resolve(SchemaLimitsRawFlags {
+            max_public_catalog_objects: Some("10000"),
+            max_catalog_objects_per_tenant: Some("7"),
+            ..Default::default()
+        })
+        .expect("both");
+        assert_eq!(
+            (l.object_counts().per_tenant(), l.object_counts().public()),
+            (7, 10_000)
+        );
+        for bad in ["0", "10001", "+5", " 5", ""] {
+            for raw in [
+                SchemaLimitsRawFlags {
+                    max_catalog_objects_per_tenant: Some(bad),
+                    ..Default::default()
+                },
+                SchemaLimitsRawFlags {
+                    max_public_catalog_objects: Some(bad),
+                    ..Default::default()
+                },
+            ] {
+                assert!(resolve(raw).is_err(), "{bad}");
+            }
         }
     }
 

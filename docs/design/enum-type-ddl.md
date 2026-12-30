@@ -35,6 +35,7 @@ ENUM 型のカタログ API は `PolicyContext` を取らない（public の型�
 | `TypeNotFound` | - | `42704` |
 | `DependentObjectsStillExist` | - | `2BP01` |
 | `Invalid` | `42601` | `42601` |
+| `ViewLimitExceeded`（型数の上限） | `54000` | - |
 | `WriteLockTimeout` | `55P03` | `55P03` |
 | その他 | `XX000`（固定文言） | `XX000`（固定文言） |
 
@@ -49,12 +50,14 @@ ENUM 型のカタログ API は `PolicyContext` を取らない（public の型�
 ## 既知の制限・対象外
 
 - 型名の重複は Issue #1405 で `42710`（`SqlSurfaceError::DuplicateType`）へ是正済み（当初は `42P07`）。
-- 型数上限（`MAX_ENUM_TYPES`）超過はカタログが `Invalid` を返すため `42601`（`54000` ではない）。
+- 型数の上限（全体の `MAX_ENUM_TYPES` と、テナント／`public` ごとの起動時設定。[schema-limits-cli.md](schema-limits-cli.md)）の超過は、件数を含まない固定文言の `54000`（Issue #4551）。
 - `ALTER TYPE ... ADD VALUE` の SQL 公開、NoSQL 表層での型 DDL は対象外
   （ENUM 列は `CREATE TABLE` の列定義、または `ALTER TABLE ... ADD COLUMN` で宣言する）。
 
 ## 破壊的変更
 
 `SqlOutcome` に `CreateType`／`DropType` variant を追加（網羅 match の追随が必要）。
+
+Issue #4551: 型数の上限の超過の SQLSTATE を `42601` から `54000` へ変更し、`CatalogError` は `Invalid`（件数を含む）から `ViewLimitExceeded` へ変わった。
 
 Issue #1405: 型名重複の SQLSTATE を `42P07` から `42710` へ変更し、`SqlSurfaceError` に `DuplicateType` variant を追加（網羅 match の追随が必要）。

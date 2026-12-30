@@ -141,7 +141,11 @@ impl EngineCore {
                 txn.mark_ddl_started();
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
                 let _owner_guard = self.arm_created_relation_owner(ctx, session, stmt.name());
-                let outcome = crate::sql::ddl::execute_create_view_in_txn(write_txn, stmt)?;
+                let outcome = crate::sql::ddl::execute_create_view_in_txn(
+                    write_txn,
+                    stmt,
+                    self.schema_limits.object_counts(),
+                )?;
                 // 消した名前の作成は作り直し（`recreated`）、SCHEMA 配下は `removed`（`classify_retake`）。
                 let retake = self.classify_retake(txn, stmt.name(), in_schema)?;
                 self.mark_schema_view_created(txn, stmt.name())?;
@@ -204,6 +208,7 @@ impl EngineCore {
                     &self.storage,
                     write_txn,
                     stmt,
+                    self.schema_limits.object_counts(),
                 )?;
                 // 消した名前の作成は作り直し（`recreated`）、SCHEMA 配下は `removed`（`classify_retake`）。
                 let retake = self.classify_retake(txn, stmt.name(), in_schema)?;
@@ -586,6 +591,7 @@ impl EngineCore {
             plan.old.as_ref(),
             plan.fingerprint.as_deref(),
             plan.appends_columns,
+            self.schema_limits.object_counts(),
         )?;
         // 置換は同じ名前のまま定義が入れ替わるため、後続の解析・ACL を write txn で行う作り直し（`recreated`）にする。
         txn.mark_ddl_done(false, Vec::new());
@@ -643,6 +649,7 @@ impl EngineCore {
             plan.old.as_ref(),
             plan.fingerprint.as_deref(),
             plan.appends_columns,
+            self.schema_limits.object_counts(),
         )?;
         // public の置換と消した名前の再作成は作り直し（`recreated`）。SCHEMA 配下はどちらも後続を閉じる（`removed`）。
         let in_schema = is_schema_key(stmt.name());

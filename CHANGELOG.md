@@ -9,6 +9,8 @@
 
 ### Changed
 
+- ENUM 型・ビュー・索引・SEQUENCE・matview の数の上限を、テナントの全 SCHEMA の合計と共有の `public` ごとに起動時の `--max-catalog-objects-per-tenant`・`--max-public-catalog-objects` で下げられるようにした（Issue #4551・SQL-46 ポインタ。[schema-limits-cli.md](docs/design/schema-limits-cli.md)）。未指定の挙動は変わらない。公開 API に `schema_limits::ObjectCountLimits` と `SchemaLimits::with_object_counts` を追加した。
+  BREAKING CHANGE: ENUM 型の数の上限の超過は `42601` でなく `54000` になり、`CatalogError` は `Invalid` でなく `ViewLimitExceeded` になる。`SchemaLimitsRawFlags` にフィールドを 2 つ追加した（構造体リテラルで組み立てる下流は追記が必要）。
 - 失敗した明示トランザクションの Describe(Statement) と空文の Bind を PostgreSQL 17 に揃えた（Issue #4583・WIRE-11・SQL-31 ポインタ。[sql-cursor-with-hold.md](docs/design/sql-cursor-with-hold.md)「実装記録（#4583）」）。公開 API に `PreparedSql::returns_rows` を追加した。
   BREAKING CHANGE: 失敗した Tx で受理していた、結果列を持つ文の Describe(Statement) と空文の Bind が `25P02` になる。`$n` を持つ文と Parse 時にセッション TimeZone を読んだ文は、Parse の時点で Describe できなかった主体には、結果列を持たなくても `25P02` になる。
 - 引用付きの `"null"`・`"true"`・`"false"` を、値を書く位置のどこでも列参照として読む（Issue #4620・SQL-25・SQL-26 ポインタ。残る拒否は [case-coalesce-nullif.md](docs/design/case-coalesce-nullif.md)「引用付きの列」）。以前は `coalesce`・`CASE`・CTE の本文などで `NULL`・真偽の定数になっていた。公開 API の形の変更はないが、`sql::lexer::tokenize` は値の位置の 3 語を `Token::QuotedNull` で返す（名前の位置は `Token::Ident` のまま）。`tokenize_marked`・`tokenize_with_params` も、引用付きのどの語も名前の位置では `Token::Ident` で返す（値の位置の `"array"`・`"case"`・`"current_date"` などは `Token::QuotedNull` のまま）。

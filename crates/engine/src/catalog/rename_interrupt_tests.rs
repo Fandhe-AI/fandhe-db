@@ -511,7 +511,7 @@ fn set_schema_setup(s: &Storage) {
         },
         identity: None,
     }];
-    s.create_table_with_implicit_sequences(&table, &serials)
+    s.create_table_with_implicit_sequences(&table, &serials, Default::default())
         .expect("table with serial");
     // 別表 `o`（自分の SERIAL 列だけを持つ）。SET SCHEMA の依存確認は他表の `DEFAULT nextval` を 1 表ずつ照合するため、
     // 他表が 1 つ以上あって初めて `sequence_move_scan_3` を通る。`t` の SEQUENCE は参照しないので移動は拒否されない。
@@ -524,7 +524,7 @@ fn set_schema_setup(s: &Storage) {
         params: serials[0].params,
         identity: None,
     }];
-    s.create_table_with_implicit_sequences(&other, &other_serials)
+    s.create_table_with_implicit_sequences(&other, &other_serials, Default::default())
         .expect("other table with serial");
     s.create_index(&IndexDef::new(
         set_schema_key(s, "a1", "i"),
