@@ -4011,22 +4011,20 @@ pub(crate) fn is_from_less_select(tokens: &[Token]) -> bool {
 /// 文の先頭で、`"default"`・`"case"` の印を外すかを決める（`core.rs::parse_tokens_in` が構文検証の前に 1 回呼ぶ）。
 ///
 /// 問い合わせでは外す（[`lexer::demote_quoted_null`]）。値を書き込む文と `SET` では、外すと裸の `DEFAULT`・`CASE`
-/// として実行するので残す。`EXPLAIN` は実行時と同じ拒否にするため対象の文で決める。FROM なし SELECT は引用付きの
-/// 列を定数と区別するため残す。
+/// として実行するので残す。FROM なし SELECT は引用付きの列を定数と区別するため残す。`EXPLAIN` は対象の文に同じ規則を
+/// そのまま適用する（文の種類ごとに分けると、抜けた種類の文を `ANALYZE` が違う読み方で実行する）。
 pub(crate) fn demote_query_marks(tokens: Vec<Token>) -> Vec<Token> {
     let is = |t: Option<&Token>, words: &[&str]| matches!(t, Some(Token::Ident(w)) if words.iter().any(|k| w.eq_ignore_ascii_case(k)));
     if matches!(tokens.first(), Some(Token::Keyword(Keyword::Select))) {
         return normalize_inner_query_tokens(tokens);
     }
-    if is(tokens.first(), &["EXPLAIN"]) {
-        // オプションの値に文の種類の語は書けないので、最初に現れた語が対象の文を決める。
-        let target = tokens
-            .iter()
-            .find(|t| matches!(t, Token::Keyword(Keyword::Select)) || is(Some(t), EXPLAIN_TARGETS));
-        if is(target, &["INSERT", "UPDATE", "MERGE"]) {
-            return tokens;
-        }
-    } else if is(
+    if is(tokens.first(), &["EXPLAIN"]) && !is(tokens.get(1), &["EXPLAIN"]) {
+        let mut rest = tokens;
+        let target = rest.split_off(1);
+        rest.extend(demote_query_marks(target));
+        return rest;
+    }
+    if is(
         tokens.first(),
         &[
             "INSERT", "UPDATE", "CREATE", "ALTER", "WITH", "MERGE", "SET",
@@ -4038,9 +4036,6 @@ pub(crate) fn demote_query_marks(tokens: Vec<Token>) -> Vec<Token> {
     }
     lexer::demote_quoted_null(tokens)
 }
-
-/// `EXPLAIN` の対象になる文の先頭の語（`SELECT` は予約語のトークンで別に見る）。
-const EXPLAIN_TARGETS: &[&str] = &["INSERT", "UPDATE", "DELETE", "MERGE", "WITH", "VALUES"];
 
 /// `DELETE` の字句の印を外す。式の先頭になりうる `"case"`（後ろが `,`・`)` でないもの）だけは残し、
 /// `DELETE FROM t WHERE "case" n WHEN 1 THEN ...` を `CASE` 式と読んで行を消さないようにする。

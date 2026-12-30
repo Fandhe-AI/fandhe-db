@@ -82,6 +82,63 @@ MERGE INTO t USING (SELECT 3 AS k) s ON s.k = t.n WHEN MATCHED THEN UPDATE SET n
 SELECT n, {w} FROM t => rows 6,7
 "#;
 
+/// `EXPLAIN` の対象の `DELETE`。`EXPLAIN` なしの同じ文と同じ拒否になり、`ANALYZE` でも行を消さない。
+const EXPLAINED_DELETES: &str = r#"
+-- explained deletes
+CREATE TABLE t (n int PRIMARY KEY, b boolean) => ok
+INSERT INTO t VALUES (1, true), (2, NULL), (3, false) => ok
+CREATE VIEW v AS SELECT n, b FROM t => ok
+CREATE TEMP TABLE m (n int PRIMARY KEY, b boolean) => ok
+INSERT INTO m VALUES (1, true), (3, false) => ok
+DELETE FROM t WHERE ({w} n WHEN 3 THEN 1 END) = 1 => 42601
+EXPLAIN DELETE FROM t WHERE ({w} n WHEN 3 THEN 1 END) = 1 => 42601
+EXPLAIN DELETE FROM t WHERE ({w} n WHEN 3 THEN 1 END) = 1 PARTITIONED => 42601
+EXPLAIN ANALYZE DELETE FROM t WHERE ({w} n WHEN 3 THEN 1 END) = 1 => 42601
+EXPLAIN ANALYZE DELETE FROM t WHERE {w} n WHEN 3 THEN 1 END = 1 => 42601
+EXPLAIN ANALYZE DELETE FROM t WHERE {w} WHEN n = 1 THEN 1 END = 1 => 42601
+EXPLAIN ANALYZE DELETE FROM t WHERE n = ({w} n WHEN 1 THEN 1 END) => 42601
+EXPLAIN ANALYZE DELETE FROM t WHERE n = 1 AND {w} WHEN n = 1 THEN true END => 42601
+EXPLAIN ANALYZE DELETE FROM t WHERE b IS {w} => 42601
+EXPLAIN ANALYZE DELETE FROM t WHERE b IS NOT {w} => 42601
+EXPLAIN ANALYZE DELETE FROM t WHERE n = 1 RETURNING {w} n WHEN 1 THEN 1 END => 42601
+EXPLAIN ANALYZE DELETE FROM t WHERE n = 1 RETURNING ({w} WHEN n = 1 THEN 1 END) AS a => 42601
+EXPLAIN ANALYZE DELETE FROM t USING m WHERE t.n = m.n AND ({w} m.n WHEN 1 THEN 1 END) = 1 => 42601
+EXPLAIN ANALYZE DELETE FROM v WHERE ({w} n WHEN 3 THEN 1 END) = 1 => 42601
+EXPLAIN ANALYZE DELETE FROM m WHERE ({w} n WHEN 3 THEN 1 END) = 1 => 42601
+EXPLAIN DELETE FROM v WHERE ({w} n WHEN 3 THEN 1 END) = 1 => 42601
+EXPLAIN DELETE FROM m WHERE ({w} n WHEN 3 THEN 1 END) = 1 => 42601
+EXPLAIN VERBOSE DELETE FROM t WHERE ({w} n WHEN 3 THEN 1 END) = 1 => 42601
+EXPLAIN ANALYSE DELETE FROM t WHERE ({w} n WHEN 3 THEN 1 END) = 1 => 42601
+EXPLAIN (ANALYZE) DELETE FROM t WHERE ({w} n WHEN 3 THEN 1 END) = 1 => 42601
+EXPLAIN (ANALYZE, TIMING OFF, SUMMARY OFF) DELETE FROM t WHERE ({w} n WHEN 3 THEN 1 END) = 1 => 42601
+EXPLAIN (ANALYZE true, COSTS false) DELETE FROM t WHERE ({w} n WHEN 3 THEN 1 END) = 1; => 42601
+EXPLAIN (FORMAT JSON) DELETE FROM t WHERE ({w} n WHEN 3 THEN 1 END) = 1 => 42601
+EXPLAIN ANALYZE UPDATE t SET b = true WHERE ({w} n WHEN 3 THEN 1 END) = 1 => 42601
+EXPLAIN ANALYZE MERGE INTO t USING (SELECT 3 AS k) s ON s.k = t.n WHEN MATCHED AND ({w} t.n WHEN 3 THEN 1 END) = 1 THEN DELETE => 42601
+EXPLAIN ANALYZE WITH c AS (DELETE FROM t WHERE ({w} n WHEN 3 THEN 1 END) = 1 RETURNING n) SELECT n FROM c => 42601
+SELECT n, b FROM t ORDER BY n => rows 1,true | 2,- | 3,false
+SELECT n FROM m ORDER BY n => rows 1 | 3
+-- explained deletes by a column
+CREATE TABLE t (n int PRIMARY KEY, {w} int) => ok
+INSERT INTO t VALUES (1, 1), (2, 2), (3, 3), (4, 4) => ok
+EXPLAIN (ANALYZE, TIMING OFF, SUMMARY OFF) DELETE FROM t WHERE {w} = 1 => ok
+EXPLAIN (ANALYZE, TIMING OFF, SUMMARY OFF) DELETE FROM t WHERE ({w}) = 2 RETURNING {w} => ok
+EXPLAIN DELETE FROM t WHERE {w} = 4 => ok
+EXPLAIN (ANALYZE, TIMING OFF, SUMMARY OFF) DELETE FROM t WHERE (CASE WHEN {w} = 3 THEN 1 END) = 1 => ok
+SELECT n, {w} FROM t => rows 4,4
+-- explained queries
+CREATE TABLE t (n int PRIMARY KEY, {w} int) => ok
+INSERT INTO t VALUES (1, 1), (2, 2) => ok
+EXPLAIN SELECT {w} FROM t WHERE {w} = 1 ORDER BY {w} LIMIT 5 => ok
+EXPLAIN ANALYZE SELECT {w} FROM t => ok
+EXPLAIN WITH c AS (SELECT {w} FROM t) SELECT {w} FROM c => ok
+EXPLAIN WITH {w} AS (SELECT n FROM t) SELECT n FROM {w} => ok
+EXPLAIN SELECT {w} FROM t UNION ALL SELECT {w} FROM t => ok
+EXPLAIN INSERT INTO t (n) SELECT {w} FROM t => ok
+EXPLAIN UPDATE t SET {w} = 3 WHERE {w} = 1 => ok
+SELECT n, {w} FROM t ORDER BY n => rows 1,1 | 2,2
+"#;
+
 /// トリガーの `WHEN`。引用付きの語は、裸の `NULL`・`TRUE` として保存せずに拒否する。
 const TRIGGER_CONDITIONS: &str = r#"
 -- trigger conditions
@@ -166,6 +223,13 @@ fn quoted_words_after_the_insert_target_are_not_default_values() {
 #[test]
 fn quoted_words_are_not_read_as_null_or_case() {
     run_script(TESTS, WORDS);
+}
+
+/// PostgreSQL 17 と同じ拒否。`EXPLAIN` の対象でも、引用付きの `"case"` を `CASE` 式と読んで行を消さない。
+// intentional: docs/design/case-coalesce-nullif.md
+#[test]
+fn quoted_words_are_not_read_as_case_in_explained_deletes() {
+    run_script(EXPLAINED_DELETES, WORDS);
 }
 
 /// PostgreSQL 17 と同じ拒否。引用付きの語は予約語にならない。
