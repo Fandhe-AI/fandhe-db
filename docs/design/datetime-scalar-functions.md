@@ -132,7 +132,7 @@ Issue #1186）。設計は [now-evaluated-value-ledger.md](now-evaluated-value-l
   分割実行 DML の SET・WHERE（トランザクション固定の関数のみ）。`INSERT … VALUES` の合成式
   （`now() + …`）は引き続き `42601`。
 - `LOCALTIME[(p)]` は `TIME`（UTC。Issue #2188）。`CURRENT_TIME` は timetz 未実装のため `0A000`。引用付き識別子（`"current_date"`）は
-  従来どおり列参照。
+  常に名前（「実装記録（#4636）」）。
 
 ### UDF 予約名
 
@@ -202,3 +202,36 @@ is_not_masked_out` で分岐内参照のみの回帰を固定する）。
 - **NULL**: 第 1 引数が裸の NULL のときは strict に NULL。結果型は `date_part` が Scalar、`date_trunc` が INTERVAL。
 - **CHECK**: セッション TZ に依存しないため CHECK 本体で使える。
 - **既知差分・対象外**: EXTRACT の戻り型は f64（PG は numeric）、未知 field の SQLSTATE は `22000`（PG は `22023`）、`age()`、`make_interval`、infinity の interval、DecodeUnits の略記、`date_trunc` の INTERVAL 版の定数畳み込み、INTERVAL 式の比較・ORDER BY・GROUP BY・集計（列参照のみ #1580 で解禁済み）。
+
+## 実装記録（#4636）: 引用付きの日時の語を名前として読む
+
+対象は `current_date`・`current_time`・`current_timestamp`・`localtime`・`localtimestamp`（SQL-37 ポインタ）。
+
+| 決定 | 内容 |
+| ---- | ---- |
+| D1 印の向き | 引用付きの語ではなく、値として読む裸の語を `Token::TimeValue` にする。引用付きの語と名前の位置の語は `Token::Ident`。印を知らない処理は拒否に倒れる |
+| D2 分類 | 値か名前かは `sql/session_word.rs` の 1 か所で決める（裸のセッション値の語と同じ走査）。精度を持てる語は `( 数値 )` が続いても値 |
+| D3 入口 | 文は先頭の 1 語を名前とする。保存式と `tokenize_rendered` は先頭も値。保存済みのビュー本文・`CHECK`・引数つきのビュー本文は値の位置の裸の語も名前（以前の版が引用なしで保存した列名） |
+| D3a パーサ | 許可リストのパーサは値と分類した語を名前（`Ident`）として読み、値を読む位置だけが分類を見る。列名だけが入る位置（`GROUP BY`・`DISTINCT`・窓のキー・JOIN・`UPDATE ... FROM`・`DELETE ... USING`・`MERGE`）は同名の列を読み、列権限も要求する |
+| D4 描画 | 名前は引用し、値は裸で描く |
+| D5 内容ハッシュ | 値の語と引用付きの語は従来とバイト単位で同じ。名前の位置の裸の語だけ変わる（RECOVER-10 ポインタ） |
+
+論理ダンプ（`catalog/ddl_export`）の書き分けは、保存本文を読み直すモード（D3）に合わせる。
+
+| 保存物 | 裸の語の読み方 | 書き出し |
+| ------ | -------------- | -------- |
+| `CHECK` 本文 | 列名（値の語は保存できない） | 5 語を引用して出す |
+| ビュー・matview の本文 | 列名 | 裸のままで `CREATE` が受理する本文は変えない。受理しない本文（以前の版が引用を落とした列名）は 5 語を引用する |
+| ポリシー・索引・生成列の式 | 値 | 変えない。同名の列は、引用を落とす形では保存できなかったか、引用して保存している |
+
+定数式（`VALUES`・`DEFAULT` など。`sql/const_expr.rs`）は、日時の語を綴りで値と判定しない。値の語は
+`Expr::ValueFunction` で届く。
+
+残る差（裸の語はいずれも #4636 より前と同じ扱い）:
+
+- 列名だけが入る位置（D3a）の裸の語は同名の列を読み、列が無ければ `42703` などになる。PostgreSQL 17 は値を返す（tracked: #3534）。
+- 集計と併用する窓のキーの裸の語は値。同じ語を引用付きと併記する形は `0A000`（AST では区別できないため）。
+- `SELECT DISTINCT` の先頭の項目が裸の語だけのビュー・matview は作れない（`42601`）。ダンプは、そうした保存本文の列名を引用して出す。
+- `current_time` は timetz が未実装のため `0A000`。
+- 引用付きの修飾部（`"x".col`）は字句解析が受理しない（本件の対象外）。
+- 引用付きの `"null"`・`"true"`（#4620）と、裸のセッション値の語の未対応の位置（#4609）は別の Issue。

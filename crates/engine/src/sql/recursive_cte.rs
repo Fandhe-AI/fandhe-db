@@ -253,6 +253,7 @@ fn ends_operand(prev: Option<&Token>) -> bool {
             Token::QualifiedIdent { .. }
             | Token::QuotedNull(_)
             | Token::SessionValue(_)
+            | Token::TimeValue(_)
             | Token::QuotedBoolWord(_)
             | Token::Param(_)
             | Token::Number(_)
@@ -305,6 +306,7 @@ fn is_operator_position(tokens: &[Token], i: usize, w: &str) -> bool {
                         | Token::QualifiedIdent { .. }
                         | Token::QuotedNull(_)
                         | Token::SessionValue(_)
+                        | Token::TimeValue(_)
                         | Token::QuotedBoolWord(_)
                         | Token::Param(_)
                         | Token::Number(_)

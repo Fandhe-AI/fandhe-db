@@ -166,6 +166,7 @@ fn token_bytes(t: &Token) -> usize {
         | Token::StringLiteral(s)
         | Token::Number(s)
         | Token::QuotedNull(s)
+        | Token::TimeValue(s)
         | Token::QualifiedStar { qualifier: s } => s.capacity(),
         Token::QualifiedIdent { qualifier, name } => {
             qualifier.capacity().saturating_add(name.capacity())

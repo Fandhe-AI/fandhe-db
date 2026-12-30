@@ -1538,7 +1538,11 @@ fn push_token(b: &mut HashInputBuilder, t: &crate::sql::lexer::Token) -> Result<
                 Keyword::Limit => 7,
             });
         }
-        Token::Ident(s) => push_token_str(b, 2, s)?,
+        // 日時の語と同じ綴りの名前は引用付きの語と同じタグにし、値（タグ 2）と衝突させない（RECOVER-10）。
+        Token::Ident(s) if crate::sql::lexer::is_value_function_keyword(s) => {
+            push_token_str(b, 29, s)?
+        }
+        Token::Ident(s) | Token::TimeValue(s) => push_token_str(b, 2, s)?,
         Token::QuotedBoolWord(s) => push_token_str(b, 3, s)?,
         Token::QuotedCollationName(s) => push_token_str(b, 4, s)?,
         Token::QuotedDollarUser => b.push_u8(5),
@@ -8755,5 +8759,44 @@ mod like_lhs_expr_tests {
         assert_ne!(base, hash(lower_of("name"), "a%", true));
         assert_ne!(base, hash(lower_of("other"), "a%", false));
         assert_ne!(base, hash(lower_of("name"), "b%", false));
+    }
+
+    // ---- Issue #4636: 日時の語を含む文のハッシュ（RECOVER-10） ----
+
+    /// 値の語と引用付きの名前を使う文。右の値は以前の版のハッシュ（再送の照合が変わらない）。
+    const TIME_WORD_STATEMENTS: [&str; 8] = [
+        "UPDATE t SET a = current_date FROM s WHERE t.id = s.id",
+        "UPDATE t SET \"current_date\" = s.a FROM s WHERE t.id = s.id",
+        "DELETE FROM t USING s WHERE t.id = s.id AND s.d < CURRENT_TIMESTAMP",
+        "DELETE FROM t USING s WHERE t.id = s.id AND \"CURRENT_DATE\" = \"localtime\"",
+        "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET a = localtime(3)",
+        "MERGE INTO \"current_date\" USING s ON s.id = 1 WHEN MATCHED THEN UPDATE SET \"localtimestamp\" = 1",
+        "WITH d AS (DELETE FROM t WHERE a = current_time RETURNING \"current_time\") SELECT * FROM d",
+        "UPDATE t SET a = 1 WHERE id IN (SELECT id FROM s WHERE d = LocalTimestamp AND \"current_timestamp\" = 1)",
+    ];
+
+    #[test]
+    fn time_word_statement_hashes_are_stable() {
+        let got: Vec<String> = TIME_WORD_STATEMENTS
+            .iter()
+            .map(|sql| {
+                let toks = crate::sql::lexer::tokenize_marked(sql).expect("tokenize");
+                let hash = for_update_from(&toks).expect("hash");
+                hash.as_bytes().iter().map(|b| format!("{b:02x}")).collect()
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                "b3bd407a3b06e84c0020e2d781dd2ed7154b35b50067262192b31169c5e59877",
+                "d58317f47903889f5357f5c10b48ae8b9d93eee25fdc6eb62ecca91f340d44cd",
+                "1ef7bc1461fd771f4915af9fe99a1a6b5b0d741f62d15aa3fbed4befc5c194a3",
+                "9b717f13f8a08096396914daa38cf32279e90cabc3b46a9d0dee405f085c31e2",
+                "2ff8ad76796c729900a372c6ed6d0e091fbbd81afe708252501517160cfb00ee",
+                "1a1bcf34088123dd7600e8c07b3f1a7214fa0ea797408a3ed7a6139c0ff5345c",
+                "b04f70eddbed7ba7c8f197fa5dd7095c543f35de8b2a49e43e478bfaf26baccc",
+                "411ebc4505952c1057c5fd29f21ef2311faeab569158db57e135db4e29778165",
+            ]
+        );
     }
 }

@@ -798,7 +798,7 @@ pub(crate) fn is_distinct_modifier(tokens: &[Token], pos: usize) -> bool {
                     _ => true,
                 }
             }
-            Some(Token::Ident(_) | Token::SessionValue(_)) => true,
+            Some(Token::Ident(_) | Token::SessionValue(_) | Token::TimeValue(_)) => true,
             Some(Token::Punct('*')) => true,
             _ => false,
         }
@@ -7646,6 +7646,9 @@ struct Parser<'a> {
     /// `Parser::new` が `Token::QuotedNull` 等を降格した複製を持つ間だけ、元のトークン列への 1 対 1 の
     /// 別名を `colref_sink` へ登録しておくガード（記録区間が無ければ何もしない）。
     _colref_alias: super::colref_sink::AliasGuard,
+    /// 裸の日時の語（[`Token::TimeValue`]）を `Ident` にした写し。無ければ `None`。
+    /// トークンは [`Self::tok`] でこちらを読み、`tokens` は分類を保つ（切り出して渡すため）。
+    name_view: Option<Vec<Token>>,
 }
 
 /// WHERE の式述語 1 葉の解析結果（[`Parser::parse_expression_predicate`]）。`<>` は式の AST に
@@ -7712,8 +7715,13 @@ impl<'a> Parser<'a> {
             std::borrow::Cow::Owned(copy) => super::colref_sink::register_alias(copy, original),
             std::borrow::Cow::Borrowed(_) => super::colref_sink::AliasGuard::none(),
         };
+        let name_view = tokens
+            .iter()
+            .any(|t| matches!(t, Token::TimeValue(_)))
+            .then(|| lexer::time_words_as_names(&tokens).into_owned());
         Self {
             _colref_alias,
+            name_view,
             tokens,
             quoted_null,
             pos: 0,
@@ -7764,14 +7772,14 @@ impl<'a> Parser<'a> {
     /// 現在位置のトークンがスコープ内変数の名前の `Ident` か（記録区間が無ければ常に偽）。
     /// リテラル専用位置でのみ受理を広げる分岐の条件に使う。
     fn peek_is_scope_var_at(&self, idx: usize) -> bool {
-        matches!(self.tokens.get(idx), Some(Token::Ident(n)) if super::colref_sink::is_scope_var(n))
+        matches!(self.tok(idx), Some(Token::Ident(n)) if super::colref_sink::is_scope_var(n))
     }
 
     /// 位置 `idx` が、修飾子がスコープ内変数の名前の `QualifiedIdent`（レコード変数の `rec.field`）か
     /// （記録区間が無ければ常に偽）。式として読む位置の振り分けにだけ使う。
     fn peek_is_scope_record_at(&self, idx: usize) -> bool {
         matches!(
-            self.tokens.get(idx),
+            self.tok(idx),
             Some(Token::QualifiedIdent { qualifier, .. }) if super::colref_sink::is_scope_var(qualifier)
         )
     }
@@ -7854,7 +7862,7 @@ impl<'a> Parser<'a> {
     fn at_paren_select(&self) -> bool {
         matches!(self.peek(), Some(Token::Punct('(')))
             && matches!(
-                self.tokens.get(self.pos.saturating_add(1)),
+                self.tok(self.pos.saturating_add(1)),
                 Some(Token::Keyword(Keyword::Select))
             )
     }
@@ -7965,16 +7973,30 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    /// 位置 `idx` のトークン。裸の日時の語は、値と読む位置（[`Self::is_time_value`]）を除いて
+    /// 普通の名前なので `Ident` として返す。
+    fn tok(&self, idx: usize) -> Option<&Token> {
+        match &self.name_view {
+            Some(view) => view.get(idx),
+            None => self.tokens.get(idx),
+        }
+    }
+
+    /// 位置 `idx` が値の位置の裸の日時の語か。
+    fn is_time_value(&self, idx: usize) -> bool {
+        matches!(self.tokens.get(idx), Some(Token::TimeValue(_)))
+    }
+
     fn peek(&self) -> Option<&Token> {
-        self.tokens.get(self.pos)
+        self.tok(self.pos)
     }
 
     fn advance(&mut self) -> Option<&Token> {
-        let tok = self.tokens.get(self.pos);
-        if tok.is_some() {
+        let pos = self.pos;
+        if pos < self.tokens.len() {
             self.pos += 1;
         }
-        tok
+        self.tok(pos)
     }
 
     fn expect_keyword(&mut self, kw: Keyword) -> Result<(), SqlSurfaceError> {
@@ -8044,7 +8066,7 @@ impl<'a> Parser<'a> {
     /// 場合にのみ表制約として扱う。
     fn peek_ident_matches_at(&self, offset: usize, word: &str) -> bool {
         matches!(
-            self.tokens.get(self.pos.saturating_add(offset)),
+            self.tok(self.pos.saturating_add(offset)),
             Some(Token::Ident(name)) if name.eq_ignore_ascii_case(word)
         )
     }
@@ -8061,19 +8083,18 @@ impl<'a> Parser<'a> {
     /// 走査長は [`CASE_START_SCAN_LIMIT`] で打ち切る（超えたら偽。後続の構文解析で `42601`
     /// に落ちる fail-closed）。`case + case + ...` のような入力で 2 乗時間にならないための上限。
     fn case_expr_starts_at(&self, pos: usize) -> bool {
-        let Some(Token::Ident(name)) = self.tokens.get(pos) else {
+        let Some(Token::Ident(name)) = self.tok(pos) else {
             return false;
         };
         if !name.eq_ignore_ascii_case("CASE") {
             return false;
         }
         let word_at = |i: usize, w: &str| {
-            matches!(self.tokens.get(i), Some(Token::Ident(n)) if n.eq_ignore_ascii_case(w)
+            matches!(self.tok(i), Some(Token::Ident(n)) if n.eq_ignore_ascii_case(w)
                 && !self.quoted_null.contains(&i))
         };
         let first = pos.saturating_add(1);
-        if matches!(self.tokens.get(first), Some(Token::Ident(n)) if n.eq_ignore_ascii_case("WHEN"))
-        {
+        if matches!(self.tok(first), Some(Token::Ident(n)) if n.eq_ignore_ascii_case("WHEN")) {
             return true;
         }
         if self.quoted_null.contains(&pos) {
@@ -8083,7 +8104,7 @@ impl<'a> Parser<'a> {
         // （`THEN case + 1 WHEN ...` の `case` を、外側の `WHEN` まで先読みして単純形と
         // 取り違えない。検索形 CASE 内の列名 `case` の後方互換。`-x` 等の符号付き被演算子は
         // 従来 `42601` で、列参照側へ倒す fail-closed）。中置の語（`AND`・`IS` 等）も同様。
-        let operand_start = match self.tokens.get(first) {
+        let operand_start = match self.tok(first) {
             Some(
                 Token::QualifiedIdent { .. }
                 | Token::Number(_)
@@ -8107,7 +8128,7 @@ impl<'a> Parser<'a> {
         let mut i = first;
         let end = first.saturating_add(CASE_START_SCAN_LIMIT);
         while i < end {
-            let Some(tok) = self.tokens.get(i) else {
+            let Some(tok) = self.tok(i) else {
                 return false;
             };
             let top = parens == 0 && cases == 0;
@@ -8126,7 +8147,7 @@ impl<'a> Parser<'a> {
                         // 直後が WHEN か被演算子の開始なら入れ子の CASE、`)` `,` や演算子なら列名 `case`。
                         let nested = word_at(i.saturating_add(1), "WHEN")
                             || matches!(
-                                self.tokens.get(i.saturating_add(1)),
+                                self.tok(i.saturating_add(1)),
                                 Some(
                                     Token::Ident(_)
                                         | Token::QualifiedIdent { .. }
@@ -8167,7 +8188,7 @@ impl<'a> Parser<'a> {
     /// （`JOIN ... USING (` の 2 トークン組の判定。Issue #1826）。
     fn peek_punct_at(&self, offset: usize, c: char) -> bool {
         matches!(
-            self.tokens.get(self.pos.saturating_add(offset)),
+            self.tok(self.pos.saturating_add(offset)),
             Some(Token::Punct(p)) if *p == c
         )
     }
@@ -8183,7 +8204,7 @@ impl<'a> Parser<'a> {
             return false;
         }
         let next_is_name_follower = matches!(
-            self.tokens.get(self.pos.saturating_add(1)),
+            self.tok(self.pos.saturating_add(1)),
             Some(Token::Punct(',' | '*'))
         ) || (self.peek_ident_matches_at(1, "USING")
             && self.peek_ident_matches_at(2, "OPERATION_ID"));
@@ -8193,10 +8214,7 @@ impl<'a> Parser<'a> {
         // 直後に表名候補（識別子）が無い場合（文末・`;`）も `word` 自体を表名とみなす。
         // `CompareOnlyWithoutLedger` では OPERATION_ID 句を省略でき、`TRUNCATE TABLE only`
         // が従来どおり受理される互換性を保つ。
-        let next_is_ident = matches!(
-            self.tokens.get(self.pos.saturating_add(1)),
-            Some(Token::Ident(_))
-        );
+        let next_is_ident = matches!(self.tok(self.pos.saturating_add(1)), Some(Token::Ident(_)));
         next_is_ident && !next_is_name_follower
     }
 
@@ -8258,8 +8276,8 @@ impl<'a> Parser<'a> {
     /// 区切りとして通らず `42601` で fail-closed になる。値の検証（1 文字）は
     /// [`crate::declarative_filter::apply_like_escape`] が `22025` で行う。
     fn consume_like_escape_clause(&mut self, pattern: String) -> Result<String, SqlSurfaceError> {
-        let is_clause = matches!(self.tokens.get(self.pos), Some(Token::Ident(w)) if w.eq_ignore_ascii_case("ESCAPE"))
-            && matches!(self.tokens.get(self.pos + 1), Some(Token::StringLiteral(_)))
+        let is_clause = matches!(self.tok(self.pos), Some(Token::Ident(w)) if w.eq_ignore_ascii_case("ESCAPE"))
+            && matches!(self.tok(self.pos + 1), Some(Token::StringLiteral(_)))
             && !literal_followed_by_typecast(&self.tokens, self.pos + 1);
         if !is_clause {
             return Ok(pattern);
@@ -8367,18 +8385,9 @@ impl<'a> Parser<'a> {
     /// 文字列リテラル始まり・`NULL` 等は式トリガーに含めない（従来どおり `42601`）。
     /// 関数始まりは頭を従来と同じ深さで読み、直後が算術演算子のときだけ中置式へ継続する
     /// ため、`MAX_EXPR_DEPTH` 境界の既存入力の挙動は変わらない。
-    /// `pos` のトークンが**引用されていない**括弧なし SQL 値関数の予約語か
-    /// （SQL-37・Issue #1586。`parse_primary_expr` の生成条件と同一）。
-    ///
-    /// 裸の `current_user` 等は字句段が [`Token::SessionValue`] にしている。
+    /// `pos` のトークンが値の位置の語（[`Token::SessionValue`]・[`Token::TimeValue`]）か。
     fn is_value_function_keyword_at(&self, pos: usize) -> bool {
-        match self.tokens.get(pos) {
-            Some(Token::SessionValue(_)) => true,
-            Some(Token::Ident(name)) => {
-                !self.quoted_null.contains(&pos) && ValueFunctionKind::from_keyword(name).is_some()
-            }
-            _ => false,
-        }
+        matches!(self.tokens.get(pos), Some(Token::SessionValue(_))) || self.is_time_value(pos)
     }
 
     fn parse_select_item(&mut self) -> Result<SelectItem, SqlSurfaceError> {
@@ -8400,15 +8409,15 @@ impl<'a> Parser<'a> {
                 let starts_case = self.case_expr_starts_at(self.pos);
                 // `CASE (x) WHEN ...`（単純形）は `starts_case` が先に真になるため呼び出しと
                 // 取り違えない。後ろに `WHEN` が無い `case(x)` は従来どおり関数呼び出し。
-                let starts_call = !starts_case
-                    && matches!(self.tokens.get(self.pos + 1), Some(Token::Punct('(')));
+                let starts_call =
+                    !starts_case && matches!(self.tok(self.pos + 1), Some(Token::Punct('(')));
                 // TABLE-28・Issue #1609: 識別子の直後の `COLLATE` も式項目の継続。
                 // TABLE-35・Issue #1602: 識別子の直後の `[`（添字・スライス）と、引用なしの
                 // `ARRAY[...]`／`ARRAY(...)`（配列コンストラクタ）も式項目の開始。
                 let starts_array = name.eq_ignore_ascii_case("ARRAY")
                     && !self.quoted_null.contains(&self.pos)
-                    && matches!(self.tokens.get(self.pos + 1), Some(Token::Punct('[' | '(')));
-                let next_is_op = self.tokens.get(self.pos + 1).is_some_and(|t| {
+                    && matches!(self.tok(self.pos + 1), Some(Token::Punct('[' | '(')));
+                let next_is_op = self.tok(self.pos + 1).is_some_and(|t| {
                     matches!(t, Token::Punct('+' | '-' | '*' | '/' | '%' | '['))
                         || matches!(t, Token::TypeCast)
                         || is_json_operator_token(t)
@@ -8453,7 +8462,7 @@ impl<'a> Parser<'a> {
                         head
                     }
                 } else if self.projection_distance_allowed
-                    && matches!(self.tokens.get(self.pos + 1), Some(Token::DistanceOp(_)))
+                    && matches!(self.tok(self.pos + 1), Some(Token::DistanceOp(_)))
                 {
                     return self.parse_projection_distance_item();
                 } else if next_is_op {
@@ -8487,7 +8496,7 @@ impl<'a> Parser<'a> {
             // text 連結か jsonb 連結かを振り分ける。構文木は従来どおり `JsonAccess { Concat }`）。
             Some(Token::StringLiteral(_))
                 if matches!(
-                    self.tokens.get(self.pos + 1),
+                    self.tok(self.pos + 1),
                     Some(Token::TypeCast | Token::BitDistanceOp(_) | Token::Concat)
                 ) =>
             {
@@ -8697,7 +8706,7 @@ impl<'a> Parser<'a> {
     /// 別名の識別子。Issue #1848）。項目全体がスカラーサブクエリの形と、式の内側への埋め込みを区別する。
     fn is_select_item_end_at(&self, at: usize) -> bool {
         matches!(
-            self.tokens.get(at),
+            self.tok(at),
             None | Some(Token::Punct(',' | ';') | Token::Keyword(Keyword::From) | Token::Ident(_))
         )
     }
@@ -8708,7 +8717,7 @@ impl<'a> Parser<'a> {
     fn peek_is_scalar_subquery_start(&self) -> bool {
         matches!(self.peek(), Some(Token::Punct('(')))
             && matches!(
-                self.tokens.get(self.pos + 1),
+                self.tok(self.pos + 1),
                 Some(Token::Keyword(Keyword::Select))
             )
     }
@@ -8755,7 +8764,7 @@ impl<'a> Parser<'a> {
         let Some(Token::Ident(_)) = self.peek() else {
             return false;
         };
-        if !matches!(self.tokens.get(self.pos + 1), Some(Token::Punct('('))) {
+        if !matches!(self.tok(self.pos + 1), Some(Token::Punct('('))) {
             return false;
         }
         let Some(mut close_idx) = self.find_matching_close_paren(self.pos + 1) else {
@@ -8763,9 +8772,9 @@ impl<'a> Parser<'a> {
         };
         // `FILTER (...)` を挟む形（Issue #1894）は括弧ごと読み飛ばして `OVER (` を探す。
         if matches!(
-            self.tokens.get(close_idx + 1),
+            self.tok(close_idx + 1),
             Some(Token::Ident(name)) if name.eq_ignore_ascii_case("FILTER")
-        ) && matches!(self.tokens.get(close_idx + 2), Some(Token::Punct('(')))
+        ) && matches!(self.tok(close_idx + 2), Some(Token::Punct('(')))
         {
             let Some(filter_close) = self.find_matching_close_paren(close_idx + 2) else {
                 return false;
@@ -8773,9 +8782,9 @@ impl<'a> Parser<'a> {
             close_idx = filter_close;
         }
         matches!(
-            self.tokens.get(close_idx + 1),
+            self.tok(close_idx + 1),
             Some(Token::Ident(name)) if name.eq_ignore_ascii_case("OVER")
-        ) && matches!(self.tokens.get(close_idx + 2), Some(Token::Punct('(')))
+        ) && matches!(self.tok(close_idx + 2), Some(Token::Punct('(')))
     }
 
     /// ウィンドウ項目 1 つ（SQL-30・TASK-214、Issue #930）:
@@ -8854,7 +8863,7 @@ impl<'a> Parser<'a> {
         self.expect_punct(')')?;
         let mut filter = Vec::new();
         if self.peek_ident_matches("FILTER")
-            && matches!(self.tokens.get(self.pos + 1), Some(Token::Punct('(')))
+            && matches!(self.tok(self.pos + 1), Some(Token::Punct('(')))
         {
             self.advance();
             self.advance();
@@ -9202,10 +9211,10 @@ impl<'a> Parser<'a> {
         // `array_agg` は数値リテラルも同じ読み（`array_agg(DISTINCT 1)`。SQL-57・Issue #1801）。
         // 符号 `-`／`+` の続く形（`DISTINCT -1`）も両関数で修飾子とする。
         let at_distinct = matches!(
-            self.tokens.get(self.pos),
+            self.tok(self.pos),
             Some(Token::Ident(n)) if n.eq_ignore_ascii_case("DISTINCT")
         );
-        let after_distinct = self.tokens.get(self.pos + 1);
+        let after_distinct = self.tok(self.pos + 1);
         // 式の先頭になり得るトークン（文字列・`(`・符号。`array_agg` は数値も）が続けば修飾子。
         // `DISTINCT` は予約語のため `DISTINCT - 1` を列 `distinct` からの減算とは読まない。
         let string_agg_modifier = at_distinct
@@ -9419,7 +9428,7 @@ impl<'a> Parser<'a> {
     /// 呼び出し元は [`Self::parse_aggregate_call_after_name`] のみ。
     fn parse_aggregate_filter_clause(&mut self) -> Result<Vec<WherePredicate>, SqlSurfaceError> {
         if !(self.peek_ident_matches("FILTER")
-            && matches!(self.tokens.get(self.pos + 1), Some(Token::Punct('('))))
+            && matches!(self.tok(self.pos + 1), Some(Token::Punct('('))))
         {
             return Ok(Vec::new());
         }
@@ -9656,12 +9665,12 @@ impl<'a> Parser<'a> {
             Some(Token::Punct('(')) => !self.peek_is_scalar_subquery_start(),
             Some(Token::StringLiteral(_)) => {
                 matches!(
-                    self.tokens.get(self.pos + 1),
+                    self.tok(self.pos + 1),
                     Some(Token::TypeCast | Token::Concat)
                 )
             }
             Some(Token::Ident(name)) => {
-                let next = self.tokens.get(self.pos + 1);
+                let next = self.tok(self.pos + 1);
                 self.case_expr_starts_at(self.pos)
                     || (name.eq_ignore_ascii_case("ARRAY")
                         && !self.quoted_null.contains(&self.pos)
@@ -9690,13 +9699,13 @@ impl<'a> Parser<'a> {
     fn cast_item_ends_at_item_boundary(&self) -> bool {
         let mut depth = 0usize;
         let mut i = self.pos + 1;
-        while let Some(t) = self.tokens.get(i) {
+        while let Some(t) = self.tok(i) {
             match t {
                 Token::Punct('(') => depth = depth.saturating_add(1),
                 Token::Punct(')') => {
                     depth = depth.saturating_sub(1);
                     if depth == 0 {
-                        return match self.tokens.get(i + 1) {
+                        return match self.tok(i + 1) {
                             None
                             | Some(Token::Punct(','))
                             | Some(Token::Keyword(Keyword::From)) => true,
@@ -9724,7 +9733,7 @@ impl<'a> Parser<'a> {
     fn parse_aggregate_select_item(&mut self) -> Result<AggregateSelectItem, SqlSurfaceError> {
         if let Some(Token::Ident(name)) = self.peek() {
             if is_aggregate_function_name(name)
-                && matches!(self.tokens.get(self.pos + 1), Some(Token::Punct('(')))
+                && matches!(self.tok(self.pos + 1), Some(Token::Punct('(')))
             {
                 if !self.allow_aggregate_expr_items {
                     return Ok(AggregateSelectItem::Aggregate(self.parse_aggregate_item()?));
@@ -9767,7 +9776,7 @@ impl<'a> Parser<'a> {
             // 集計呼び出しを含まない CAST は式モードの検査で従来どおり `42601`。
             if self.allow_aggregate_expr_items
                 && name.eq_ignore_ascii_case("cast")
-                && matches!(self.tokens.get(self.pos + 1), Some(Token::Punct('(')))
+                && matches!(self.tok(self.pos + 1), Some(Token::Punct('(')))
                 && self.cast_item_ends_at_item_boundary()
             {
                 return self.parse_aggregate_expr_item(None);
@@ -9775,7 +9784,7 @@ impl<'a> Parser<'a> {
             // 裸識別子の直後が算術演算子（`g + sum(n)` 等）は式モード。
             if self.allow_aggregate_expr_items
                 && matches!(
-                    self.tokens.get(self.pos + 1),
+                    self.tok(self.pos + 1),
                     Some(Token::Punct('+' | '-' | '*' | '/' | '%'))
                 )
             {
@@ -9809,8 +9818,7 @@ impl<'a> Parser<'a> {
     fn parse_one_group_key(&mut self) -> Result<RawGroupKey, SqlSurfaceError> {
         let is_plain_column = matches!(self.peek(), Some(Token::Ident(_)))
             && self
-                .tokens
-                .get(self.pos.saturating_add(1))
+                .tok(self.pos.saturating_add(1))
                 .is_none_or(is_group_key_boundary);
         if is_plain_column || !self.allow_aggregate_expr_items {
             self.sink_mark(self.pos, super::colref_sink::Role::GroupKey);
@@ -9853,7 +9861,7 @@ impl<'a> Parser<'a> {
     /// （Issue #1821・SQL-59）。`ROLLUP`・`CUBE`・`GROUPING`・`SETS` は予約語化せず（PR #189 の
     /// 方針）、この並びのときだけ構文として扱う。`GROUP BY rollup` は従来どおり列キー。
     fn peek_grouping_syntax(&self) -> Option<GroupingSyntax> {
-        let at = |o: usize| self.tokens.get(self.pos.saturating_add(o));
+        let at = |o: usize| self.tok(self.pos.saturating_add(o));
         match at(0)? {
             Token::Ident(w) if matches!(at(1), Some(Token::Punct('('))) => {
                 if w.eq_ignore_ascii_case("ROLLUP") {
@@ -10248,7 +10256,7 @@ impl<'a> Parser<'a> {
             return None;
         }
         let at_boundary = matches!(
-            self.tokens.get(self.pos.saturating_add(1)),
+            self.tok(self.pos.saturating_add(1)),
             None | Some(Token::Keyword(Keyword::And)) | Some(Token::Punct(';'))
         );
         if !at_boundary {
@@ -10662,18 +10670,18 @@ impl<'a> Parser<'a> {
         if matches!(self.peek(), Some(Token::Ident(w)) if w.eq_ignore_ascii_case("NOT")) {
             let mut not_count = 0usize;
             while matches!(
-                self.tokens.get(self.pos.saturating_add(not_count)),
+                self.tok(self.pos.saturating_add(not_count)),
                 Some(Token::Ident(w)) if w.eq_ignore_ascii_case("NOT")
             ) {
                 not_count += 1;
             }
             let open_idx = self.pos.saturating_add(not_count);
-            if matches!(self.tokens.get(open_idx), Some(Token::Punct('('))) {
+            if matches!(self.tok(open_idx), Some(Token::Punct('('))) {
                 let close_idx = self.find_matching_close_paren(open_idx).ok_or_else(|| {
                     SqlSurfaceError::unsupported("unmatched parenthesis in WHERE clause")
                 })?;
                 let is_value_group = matches!(
-                    self.tokens.get(close_idx + 1),
+                    self.tok(close_idx + 1),
                     Some(token) if is_where_group_operator_token(token)
                 ) || self.like_follows_group(close_idx)
                     || self.postfix_follows_group(open_idx, close_idx);
@@ -10702,7 +10710,7 @@ impl<'a> Parser<'a> {
                 SqlSurfaceError::unsupported("unmatched parenthesis in WHERE clause")
             })?;
             let is_value_group = matches!(
-                self.tokens.get(close_idx + 1),
+                self.tok(close_idx + 1),
                 Some(token) if is_where_group_operator_token(token)
             ) || self.like_follows_group(close_idx)
                 || self.postfix_follows_group(self.pos, close_idx);
@@ -10748,7 +10756,7 @@ impl<'a> Parser<'a> {
         let mut depth: u32 = 0;
         let mut idx = open_idx;
         loop {
-            match self.tokens.get(idx)? {
+            match self.tok(idx)? {
                 Token::Punct('(') => depth = depth.checked_add(1)?,
                 Token::Punct(')') => {
                     depth = depth.checked_sub(1)?;
@@ -10973,7 +10981,7 @@ impl<'a> Parser<'a> {
             return None;
         };
         if !is_where_predicate_boundary_token(
-            self.tokens.get(self.pos.saturating_add(1)),
+            self.tok(self.pos.saturating_add(1)),
             extra_close_paren,
             set_operators,
         ) {
@@ -11069,7 +11077,7 @@ impl<'a> Parser<'a> {
         // `<>`（字句上は `<` `>` の 2 トークン。`!=` も同じ）。TABLE-35・Issue #1603。
         let not_equal = matches!(self.peek(), Some(Token::Punct('<')))
             && matches!(
-                self.tokens.get(self.pos.saturating_add(1)),
+                self.tok(self.pos.saturating_add(1)),
                 Some(Token::Punct('>'))
             );
         let cmp = if not_equal {
@@ -11113,7 +11121,7 @@ impl<'a> Parser<'a> {
             return false;
         };
         matches!(
-            close.checked_add(1).and_then(|i| self.tokens.get(i)),
+            close.checked_add(1).and_then(|i| self.tok(i)),
             Some(Token::Punct('>' | '<' | '=') | Token::Ge | Token::Le)
         )
     }
@@ -11127,7 +11135,7 @@ impl<'a> Parser<'a> {
 
     /// [`Self::row_paren_close`] の位置指定版（`open_idx` の括弧が行値かを判定する）。
     fn row_paren_close_at(&self, open_idx: usize) -> Option<usize> {
-        if !matches!(self.tokens.get(open_idx), Some(Token::Punct('('))) {
+        if !matches!(self.tok(open_idx), Some(Token::Punct('('))) {
             return None;
         }
         let close = self.find_matching_close_paren(open_idx)?;
@@ -11136,7 +11144,7 @@ impl<'a> Parser<'a> {
         let mut bracket_depth: u32 = 0;
         let mut has_top_level_comma = false;
         for idx in open_idx..close {
-            match self.tokens.get(idx) {
+            match self.tok(idx) {
                 Some(Token::Punct('(')) => depth = depth.saturating_add(1),
                 Some(Token::Punct(')')) => depth = depth.saturating_sub(1),
                 Some(Token::Punct('[')) => bracket_depth = bracket_depth.saturating_add(1),
@@ -11189,7 +11197,7 @@ impl<'a> Parser<'a> {
                 ));
             }
             if matches!(
-                self.tokens.get(self.pos.saturating_add(1)),
+                self.tok(self.pos.saturating_add(1)),
                 Some(Token::Keyword(Keyword::Select))
             ) {
                 return Err(SqlSurfaceError::feature_not_supported(
@@ -11273,7 +11281,7 @@ impl<'a> Parser<'a> {
         let lhs = self.parse_row_side(None)?;
         let not_equal = matches!(self.peek(), Some(Token::Punct('<')))
             && matches!(
-                self.tokens.get(self.pos.saturating_add(1)),
+                self.tok(self.pos.saturating_add(1)),
                 Some(Token::Punct('>'))
             );
         let op = if not_equal {
@@ -11296,7 +11304,7 @@ impl<'a> Parser<'a> {
         }
         // 行とサブクエリの比較は PostgreSQL では受理されるが当面は未対応（tracked: #3254 の対象外）。
         if matches!(
-            self.tokens.get(self.pos.saturating_add(1)),
+            self.tok(self.pos.saturating_add(1)),
             Some(Token::Keyword(Keyword::Select))
         ) {
             return Err(SqlSurfaceError::feature_not_supported(
@@ -11321,7 +11329,7 @@ impl<'a> Parser<'a> {
     /// （消費しない）。`IN (SELECT ...)` は式左辺では未対応のため `None`（従来どおり `42601`）。
     /// `IS [NOT] DISTINCT FROM` は呼び出し元が先に処理する。先読みは `get()` のみ。
     fn expr_lhs_postfix_at(&self, idx: usize) -> Option<ExprPostfix> {
-        let word = |i: usize, k: &str| matches!(self.tokens.get(i), Some(Token::Ident(w)) if w.eq_ignore_ascii_case(k));
+        let word = |i: usize, k: &str| matches!(self.tok(i), Some(Token::Ident(w)) if w.eq_ignore_ascii_case(k));
         if word(idx, "IS") {
             let (negated, null_at) = if word(idx.checked_add(1)?, "NOT") {
                 (true, idx.checked_add(2)?)
@@ -11346,9 +11354,9 @@ impl<'a> Parser<'a> {
             return Some(ExprPostfix::Between { negated, kw_len });
         }
         if word(kw, "IN")
-            && matches!(self.tokens.get(kw.checked_add(1)?), Some(Token::Punct('(')))
+            && matches!(self.tok(kw.checked_add(1)?), Some(Token::Punct('(')))
             && !matches!(
-                self.tokens.get(kw.checked_add(2)?),
+                self.tok(kw.checked_add(2)?),
                 Some(Token::Keyword(Keyword::Select))
             )
         {
@@ -11497,7 +11505,7 @@ impl<'a> Parser<'a> {
     /// Issue #1782）。パターンが文字列リテラルでない形（`$n`・列・式・`::` 型キャスト付き）は
     /// `None` にして、呼び出し元の比較演算子検査が `42601` で fail-closed にする。
     fn like_at(&self, idx: usize) -> Option<(bool, bool, usize)> {
-        let word = |i: usize, k: &str| matches!(self.tokens.get(i), Some(Token::Ident(w)) if w.eq_ignore_ascii_case(k));
+        let word = |i: usize, k: &str| matches!(self.tok(i), Some(Token::Ident(w)) if w.eq_ignore_ascii_case(k));
         let (negated, kw) = if word(idx, "NOT") {
             (true, idx.checked_add(1)?)
         } else {
@@ -11513,7 +11521,7 @@ impl<'a> Parser<'a> {
         let lit = kw.checked_add(1)?;
         if self.peek_is_scope_var_at(lit) {
             // 記録区間でスコープ内変数がパターン位置に置かれた形（`parse_like_rest` が消費して記録）。
-        } else if !matches!(self.tokens.get(lit), Some(Token::StringLiteral(_)))
+        } else if !matches!(self.tok(lit), Some(Token::StringLiteral(_)))
             || literal_followed_by_typecast(&self.tokens, lit)
         {
             return None;
@@ -11531,7 +11539,7 @@ impl<'a> Parser<'a> {
     /// パターン（列・式・`::` 付き・数値）は `None` にして、呼び出し元の比較演算子検査が
     /// `42601` で fail-closed にする。`$n` は Bind で文字列リテラル（または `NULL`）へ置換済み。
     fn regex_op_at(&self, idx: usize) -> Option<(bool, bool)> {
-        let (negated, case_insensitive) = match self.tokens.get(idx)? {
+        let (negated, case_insensitive) = match self.tok(idx)? {
             Token::RegexMatch => (false, false),
             Token::RegexMatchCi => (false, true),
             Token::RegexNotMatch => (true, false),
@@ -11539,16 +11547,13 @@ impl<'a> Parser<'a> {
             _ => return None,
         };
         let pat = idx.checked_add(1)?;
-        let ok = match self.tokens.get(pat) {
+        let ok = match self.tok(pat) {
             Some(Token::StringLiteral(_)) => !literal_followed_by_typecast(&self.tokens, pat),
             Some(Token::Ident(w)) => {
                 super::colref_sink::is_scope_var(w)
                     || (w.eq_ignore_ascii_case("NULL")
                         && !self.quoted_null.contains(&pat)
-                        && !matches!(
-                            self.tokens.get(pat.saturating_add(1)),
-                            Some(Token::TypeCast)
-                        ))
+                        && !matches!(self.tok(pat.saturating_add(1)), Some(Token::TypeCast)))
             }
             _ => false,
         };
@@ -11600,7 +11605,7 @@ impl<'a> Parser<'a> {
     /// `::` 付きの形は `None` にして、呼び出し元の比較演算子検査が `42601` で fail-closed にする
     /// （[`Self::regex_op_at`] と同じ判定）。`$n` は Bind で文字列リテラルへ置換済み。
     fn similar_at(&self, idx: usize) -> Option<(bool, usize)> {
-        let word = |i: usize, k: &str| matches!(self.tokens.get(i), Some(Token::Ident(w)) if w.eq_ignore_ascii_case(k));
+        let word = |i: usize, k: &str| matches!(self.tok(i), Some(Token::Ident(w)) if w.eq_ignore_ascii_case(k));
         let (negated, kw) = if word(idx, "NOT") {
             (true, idx.checked_add(1)?)
         } else {
@@ -11610,15 +11615,12 @@ impl<'a> Parser<'a> {
             return None;
         }
         let pat = kw.checked_add(2)?;
-        let ok = match self.tokens.get(pat) {
+        let ok = match self.tok(pat) {
             Some(Token::StringLiteral(_)) => !literal_followed_by_typecast(&self.tokens, pat),
             Some(Token::Ident(w)) => {
                 w.eq_ignore_ascii_case("NULL")
                     && !self.quoted_null.contains(&pat)
-                    && !matches!(
-                        self.tokens.get(pat.saturating_add(1)),
-                        Some(Token::TypeCast)
-                    )
+                    && !matches!(self.tok(pat.saturating_add(1)), Some(Token::TypeCast))
             }
             _ => false,
         };
@@ -11655,9 +11657,9 @@ impl<'a> Parser<'a> {
             self.advance();
             None
         };
-        let is_escape_clause = matches!(self.tokens.get(self.pos), Some(Token::Ident(w)) if w.eq_ignore_ascii_case("ESCAPE"))
+        let is_escape_clause = matches!(self.tok(self.pos), Some(Token::Ident(w)) if w.eq_ignore_ascii_case("ESCAPE"))
             && matches!(
-                self.tokens.get(self.pos.saturating_add(1)),
+                self.tok(self.pos.saturating_add(1)),
                 Some(Token::StringLiteral(_))
             )
             && !literal_followed_by_typecast(&self.tokens, self.pos.saturating_add(1));
@@ -11703,7 +11705,7 @@ impl<'a> Parser<'a> {
     }
 
     fn like_keyword_at(&self, idx: usize) -> bool {
-        let word = |i: usize, k: &str| matches!(self.tokens.get(i), Some(Token::Ident(w)) if w.eq_ignore_ascii_case(k));
+        let word = |i: usize, k: &str| matches!(self.tok(i), Some(Token::Ident(w)) if w.eq_ignore_ascii_case(k));
         let similar_to =
             |i: usize| word(i, "SIMILAR") && i.checked_add(1).is_some_and(|n| word(n, "TO"));
         word(idx, "LIKE")
@@ -11755,7 +11757,7 @@ impl<'a> Parser<'a> {
     /// 返す（消費しない。SQL-54・Issue #1783）。`DISTINCT`・`NOT`・`IS` は文脈照合（`Keyword` には
     /// 無い語）で、`FROM` は [`Keyword::From`]。先読みは `get()` のみで範囲外は `None`。
     fn distinct_from_at(&self, idx: usize) -> Option<(bool, usize)> {
-        let word = |i: usize, k: &str| matches!(self.tokens.get(i), Some(Token::Ident(w)) if w.eq_ignore_ascii_case(k));
+        let word = |i: usize, k: &str| matches!(self.tok(i), Some(Token::Ident(w)) if w.eq_ignore_ascii_case(k));
         if !word(idx, "IS") {
             return None;
         }
@@ -11766,7 +11768,7 @@ impl<'a> Parser<'a> {
         };
         if word(d, "DISTINCT")
             && matches!(
-                self.tokens.get(d.checked_add(1)?),
+                self.tok(d.checked_add(1)?),
                 Some(Token::Keyword(Keyword::From))
             )
         {
@@ -11797,7 +11799,7 @@ impl<'a> Parser<'a> {
         }
         if matches!(self.peek(), Some(Token::Punct('(')))
             && matches!(
-                self.tokens.get(self.pos.saturating_add(1)),
+                self.tok(self.pos.saturating_add(1)),
                 Some(Token::Keyword(Keyword::Select))
             )
         {
@@ -11822,7 +11824,7 @@ impl<'a> Parser<'a> {
             return None;
         };
         if !matches!(
-            self.tokens.get(self.pos.saturating_add(1)),
+            self.tok(self.pos.saturating_add(1)),
             Some(Token::Punct('('))
         ) {
             return None;
@@ -11873,7 +11875,7 @@ impl<'a> Parser<'a> {
     /// Issue #3258）。量化子は [`Self::peek_quantifier`] と同じ文脈照合（`(` が続くときだけ）で、
     /// `any` という名前の列を壊さない。後置 `NOT` は演算子側の `negated`（量化子は反転しない）。
     fn like_quantified_at(&self, idx: usize) -> Option<(QuantifiedOp, Quantifier, usize)> {
-        let word = |i: usize, k: &str| matches!(self.tokens.get(i), Some(Token::Ident(w)) if w.eq_ignore_ascii_case(k));
+        let word = |i: usize, k: &str| matches!(self.tok(i), Some(Token::Ident(w)) if w.eq_ignore_ascii_case(k));
         let (negated, kw) = if word(idx, "NOT") {
             (true, idx.checked_add(1)?)
         } else {
@@ -11887,7 +11889,7 @@ impl<'a> Parser<'a> {
             return None;
         };
         let q = kw.checked_add(1)?;
-        let quantifier = match self.tokens.get(q) {
+        let quantifier = match self.tok(q) {
             Some(Token::Ident(w))
                 if w.eq_ignore_ascii_case("ANY") || w.eq_ignore_ascii_case("SOME") =>
             {
@@ -11896,7 +11898,7 @@ impl<'a> Parser<'a> {
             Some(Token::Ident(w)) if w.eq_ignore_ascii_case("ALL") => Quantifier::All,
             _ => return None,
         };
-        if !matches!(self.tokens.get(q.checked_add(1)?), Some(Token::Punct('('))) {
+        if !matches!(self.tok(q.checked_add(1)?), Some(Token::Punct('('))) {
             return None;
         }
         Some((
@@ -11976,18 +11978,18 @@ impl<'a> Parser<'a> {
             return Ok(None);
         };
         let negated = matches!(
-            self.tokens.get(self.pos + 1),
+            self.tok(self.pos + 1),
             Some(Token::Ident(w)) if w.eq_ignore_ascii_case("NOT")
         );
         let kw_idx = self.pos + if negated { 2 } else { 1 };
         let is_in = matches!(
-            self.tokens.get(kw_idx),
+            self.tok(kw_idx),
             Some(Token::Ident(w)) if w.eq_ignore_ascii_case("IN")
-        ) && matches!(self.tokens.get(kw_idx + 1), Some(Token::Punct('(')))
+        ) && matches!(self.tok(kw_idx + 1), Some(Token::Punct('(')))
             && (self.signed_number_at(kw_idx + 2)
                 || self.scope_var_list_head_is_numeric(kw_idx + 2));
         let is_between = matches!(
-            self.tokens.get(kw_idx),
+            self.tok(kw_idx),
             Some(Token::Ident(w)) if w.eq_ignore_ascii_case("BETWEEN")
         ) && (self.signed_number_at(kw_idx + 1)
             || self.scope_var_between_is_numeric(kw_idx + 1));
@@ -12082,20 +12084,20 @@ impl<'a> Parser<'a> {
     fn scope_var_between_is_numeric(&self, idx: usize) -> bool {
         self.peek_is_scope_var_at(idx)
             && matches!(
-                self.tokens.get(idx.saturating_add(1)),
+                self.tok(idx.saturating_add(1)),
                 Some(Token::Keyword(Keyword::And))
             )
             && !matches!(
-                self.tokens.get(idx.saturating_add(2)),
+                self.tok(idx.saturating_add(2)),
                 Some(Token::StringLiteral(_))
             )
     }
 
     /// `tokens[idx..]` の先頭が符号なし数値、または `-` + 数値のペアか（Issue #1430）。
     fn signed_number_at(&self, idx: usize) -> bool {
-        match self.tokens.get(idx) {
+        match self.tok(idx) {
             Some(Token::Number(_)) => true,
-            Some(Token::Punct('-')) => matches!(self.tokens.get(idx + 1), Some(Token::Number(_))),
+            Some(Token::Punct('-')) => matches!(self.tok(idx + 1), Some(Token::Number(_))),
             _ => false,
         }
     }
@@ -12140,13 +12142,13 @@ impl<'a> Parser<'a> {
     /// [`ScalarSubqueryOp`] と消費トークン数を返す（スカラーサブクエリ検出専用。
     /// `<>` は字句上 `<` `>` の 2 トークンで表現される。Issue #1191）。
     fn scalar_subquery_op_at(&self, idx: usize) -> Option<(ScalarSubqueryOp, usize)> {
-        match self.tokens.get(idx)? {
+        match self.tok(idx)? {
             Token::Punct('=') => Some((ScalarSubqueryOp::Eq, 1)),
             Token::Le => Some((ScalarSubqueryOp::Le, 1)),
             Token::Ge => Some((ScalarSubqueryOp::Ge, 1)),
             Token::Punct('>') => Some((ScalarSubqueryOp::Gt, 1)),
             Token::Punct('<') => {
-                if matches!(self.tokens.get(idx + 1), Some(Token::Punct('>'))) {
+                if matches!(self.tok(idx + 1), Some(Token::Punct('>'))) {
                     Some((ScalarSubqueryOp::Ne, 2))
                 } else {
                     Some((ScalarSubqueryOp::Lt, 1))
@@ -12186,7 +12188,7 @@ impl<'a> Parser<'a> {
     /// 現在位置の `<列> [NOT] IN (...)`（サブクエリを除く）の要素か、`<列> [NOT] BETWEEN` の境界の
     /// 先頭に裸の `current_user` 等があるか（消費しない）。下限が 1 トークンでない形の上限は見ない。
     fn in_or_between_has_session_value(&self) -> bool {
-        let at = |n: usize| self.tokens.get(self.pos.saturating_add(n));
+        let at = |n: usize| self.tok(self.pos.saturating_add(n));
         let word =
             |n: usize, w: &str| matches!(at(n), Some(Token::Ident(x)) if x.eq_ignore_ascii_case(w));
         let value = |n: usize| matches!(at(n), Some(Token::SessionValue(_)));
@@ -12239,9 +12241,9 @@ impl<'a> Parser<'a> {
             return Ok(None);
         }
         if name.eq_ignore_ascii_case("EXISTS")
-            && matches!(self.tokens.get(self.pos + 1), Some(Token::Punct('(')))
+            && matches!(self.tok(self.pos + 1), Some(Token::Punct('(')))
             && matches!(
-                self.tokens.get(self.pos + 2),
+                self.tok(self.pos + 2),
                 Some(Token::Keyword(Keyword::Select))
             )
         {
@@ -12266,10 +12268,10 @@ impl<'a> Parser<'a> {
                 depth,
             }));
         }
-        if matches!(self.tokens.get(self.pos + 1), Some(Token::Ident(w)) if w.eq_ignore_ascii_case("IN"))
-            && matches!(self.tokens.get(self.pos + 2), Some(Token::Punct('(')))
+        if matches!(self.tok(self.pos + 1), Some(Token::Ident(w)) if w.eq_ignore_ascii_case("IN"))
+            && matches!(self.tok(self.pos + 2), Some(Token::Punct('(')))
             && matches!(
-                self.tokens.get(self.pos + 3),
+                self.tok(self.pos + 3),
                 Some(Token::Keyword(Keyword::Select))
             )
         {
@@ -12299,7 +12301,7 @@ impl<'a> Parser<'a> {
             // `<col> <op> ANY|SOME|ALL (SELECT ...)`（Issue #1855・SQL-61 (3)）。サブクエリ
             // 文脈にあり CHECK 本体でないときだけ受理する。それ以外は本腕に入らず、従来の
             // 式フォールバック（`parse_quantified_rest`）が `0A000` で拒否する。
-            let quantifier = match self.tokens.get(open_idx) {
+            let quantifier = match self.tok(open_idx) {
                 Some(Token::Ident(w)) if w.eq_ignore_ascii_case("ANY") => Some(Quantifier::Any),
                 Some(Token::Ident(w)) if w.eq_ignore_ascii_case("SOME") => Some(Quantifier::Any),
                 Some(Token::Ident(w)) if w.eq_ignore_ascii_case("ALL") => Some(Quantifier::All),
@@ -12308,9 +12310,9 @@ impl<'a> Parser<'a> {
             if let Some(quantifier) = quantifier {
                 if self.subquery_ctx.is_some()
                     && !self.in_check_body
-                    && matches!(self.tokens.get(open_idx + 1), Some(Token::Punct('(')))
+                    && matches!(self.tok(open_idx + 1), Some(Token::Punct('(')))
                     && matches!(
-                        self.tokens.get(open_idx + 2),
+                        self.tok(open_idx + 2),
                         Some(Token::Keyword(Keyword::Select))
                     )
                 {
@@ -12339,9 +12341,9 @@ impl<'a> Parser<'a> {
                     }));
                 }
             }
-            if matches!(self.tokens.get(open_idx), Some(Token::Punct('(')))
+            if matches!(self.tok(open_idx), Some(Token::Punct('(')))
                 && matches!(
-                    self.tokens.get(open_idx + 1),
+                    self.tok(open_idx + 1),
                     Some(Token::Keyword(Keyword::Select))
                 )
             {
@@ -12357,7 +12359,7 @@ impl<'a> Parser<'a> {
                     let after = self
                         .find_matching_close_paren(open_idx)
                         .and_then(|c| c.checked_add(1));
-                    let next = after.and_then(|a| self.tokens.get(a));
+                    let next = after.and_then(|a| self.tok(a));
                     let ends =
                         is_where_predicate_boundary_token(next, extra_close_paren, set_operators)
                             || matches!(next, Some(Token::Ident(w))
@@ -12386,8 +12388,8 @@ impl<'a> Parser<'a> {
                 }));
             }
         }
-        if matches!(self.tokens.get(self.pos + 1), Some(Token::Punct('=')))
-            && matches!(self.tokens.get(self.pos + 2), Some(Token::StringLiteral(_)))
+        if matches!(self.tok(self.pos + 1), Some(Token::Punct('=')))
+            && matches!(self.tok(self.pos + 2), Some(Token::StringLiteral(_)))
             && !literal_followed_by_typecast(&self.tokens, self.pos + 2)
         {
             self.advance();
@@ -12398,9 +12400,9 @@ impl<'a> Parser<'a> {
                 value,
             }));
         }
-        if matches!(self.tokens.get(self.pos + 1), Some(Token::Punct('<')))
-            && matches!(self.tokens.get(self.pos + 2), Some(Token::Punct('>')))
-            && matches!(self.tokens.get(self.pos + 3), Some(Token::StringLiteral(_)))
+        if matches!(self.tok(self.pos + 1), Some(Token::Punct('<')))
+            && matches!(self.tok(self.pos + 2), Some(Token::Punct('>')))
+            && matches!(self.tok(self.pos + 3), Some(Token::StringLiteral(_)))
             && !literal_followed_by_typecast(&self.tokens, self.pos + 3)
         {
             // `<col> <> '<lit>'`／`<col> != '<lit>'`（字句段が `!=` を `<>` へ写す。
@@ -12420,11 +12422,11 @@ impl<'a> Parser<'a> {
         }
         // `ILIKE` は `LIKE` と同じ構文経路で受理し、`case_insensitive` だけが異なる
         // （SQL-54、Issue #1778。`ilike` という列名を壊さないため文脈照合）。
-        if matches!(self.tokens.get(self.pos + 1), Some(Token::Ident(w)) if w.eq_ignore_ascii_case("LIKE") || w.eq_ignore_ascii_case("ILIKE"))
-            && matches!(self.tokens.get(self.pos + 2), Some(Token::StringLiteral(_)))
+        if matches!(self.tok(self.pos + 1), Some(Token::Ident(w)) if w.eq_ignore_ascii_case("LIKE") || w.eq_ignore_ascii_case("ILIKE"))
+            && matches!(self.tok(self.pos + 2), Some(Token::StringLiteral(_)))
             && !literal_followed_by_typecast(&self.tokens, self.pos + 2)
         {
-            let case_insensitive = matches!(self.tokens.get(self.pos + 1), Some(Token::Ident(w)) if w.eq_ignore_ascii_case("ILIKE"));
+            let case_insensitive = matches!(self.tok(self.pos + 1), Some(Token::Ident(w)) if w.eq_ignore_ascii_case("ILIKE"));
             self.advance();
             self.advance();
             let pattern = self.expect_string_literal()?;
@@ -12439,12 +12441,12 @@ impl<'a> Parser<'a> {
         // `Prefix.pattern` は生パターンをそのまま保持するため、束縛段
         // （`declarative_filter::DeclarativeFilter::like`）が処理する中間一致・
         // 後方一致等の一般形〔#914〕にも `NOT` 越しに対応する）。
-        if matches!(self.tokens.get(self.pos + 1), Some(Token::Ident(w)) if w.eq_ignore_ascii_case("NOT"))
-            && matches!(self.tokens.get(self.pos + 2), Some(Token::Ident(w)) if w.eq_ignore_ascii_case("LIKE") || w.eq_ignore_ascii_case("ILIKE"))
-            && matches!(self.tokens.get(self.pos + 3), Some(Token::StringLiteral(_)))
+        if matches!(self.tok(self.pos + 1), Some(Token::Ident(w)) if w.eq_ignore_ascii_case("NOT"))
+            && matches!(self.tok(self.pos + 2), Some(Token::Ident(w)) if w.eq_ignore_ascii_case("LIKE") || w.eq_ignore_ascii_case("ILIKE"))
+            && matches!(self.tok(self.pos + 3), Some(Token::StringLiteral(_)))
             && !literal_followed_by_typecast(&self.tokens, self.pos + 3)
         {
-            let case_insensitive = matches!(self.tokens.get(self.pos + 2), Some(Token::Ident(w)) if w.eq_ignore_ascii_case("ILIKE"));
+            let case_insensitive = matches!(self.tok(self.pos + 2), Some(Token::Ident(w)) if w.eq_ignore_ascii_case("ILIKE"));
             self.advance();
             self.advance();
             self.advance();
@@ -12459,19 +12461,19 @@ impl<'a> Parser<'a> {
             ))));
         }
         if is_allowed_where_predicate_name(&name)
-            && matches!(self.tokens.get(self.pos + 1), Some(Token::Punct('(')))
-            && matches!(self.tokens.get(self.pos + 2), Some(Token::Punct(')')))
+            && matches!(self.tok(self.pos + 1), Some(Token::Punct('(')))
+            && matches!(self.tok(self.pos + 2), Some(Token::Punct(')')))
         {
             self.advance();
             self.advance();
             self.advance();
             return Ok(Some(WherePredicate::PredicateCall { name }));
         }
-        if matches!(self.tokens.get(self.pos + 1), Some(Token::Punct('=')))
-            && matches!(self.tokens.get(self.pos + 2), Some(Token::Ident(w)) if w.eq_ignore_ascii_case("true") || w.eq_ignore_ascii_case("false"))
+        if matches!(self.tok(self.pos + 1), Some(Token::Punct('=')))
+            && matches!(self.tok(self.pos + 2), Some(Token::Ident(w)) if w.eq_ignore_ascii_case("true") || w.eq_ignore_ascii_case("false"))
             // `flag = true::bool` の `true` は `::` の被演算子（式）であり、構造葉の
             // BoolEquality にはしない（Issue #1593。式述語へ回す）。
-            && !matches!(self.tokens.get(self.pos + 3), Some(Token::TypeCast))
+            && !matches!(self.tok(self.pos + 3), Some(Token::TypeCast))
         {
             // BOOLEAN 列の明示等価条件（`<col> = true|false`。Issue #883・
             // D-c）。大小無視は expect_literal の bool リテラルと同じ方針。
@@ -12492,12 +12494,8 @@ impl<'a> Parser<'a> {
                 value,
             }));
         }
-        if let Some(op) = self
-            .tokens
-            .get(self.pos + 1)
-            .and_then(where_compare_op_token)
-        {
-            if matches!(self.tokens.get(self.pos + 2), Some(Token::StringLiteral(_)))
+        if let Some(op) = self.tok(self.pos + 1).and_then(where_compare_op_token) {
+            if matches!(self.tok(self.pos + 2), Some(Token::StringLiteral(_)))
                 && !literal_followed_by_typecast(&self.tokens, self.pos + 2)
             {
                 // `<col> (< | > | <= | >=) '<literal>'`（TABLE-13・
@@ -12518,12 +12516,11 @@ impl<'a> Parser<'a> {
         // 以上、`NULL`／`NOT NULL` 以外の形（`IS TRUE` 等）は未対応として `42601` で拒否する
         // （式フォールバックへは回さない）。ただし `IS [NOT] DISTINCT FROM`（SQL-54・Issue #1783）
         // だけは位置を変えずに式述語（`parse_expression_predicate`）へ委ねる。
-        if matches!(self.tokens.get(self.pos + 1), Some(Token::Ident(w)) if w.eq_ignore_ascii_case("IS"))
-        {
+        if matches!(self.tok(self.pos + 1), Some(Token::Ident(w)) if w.eq_ignore_ascii_case("IS")) {
             if self.distinct_from_at(self.pos + 1).is_some() {
                 return Ok(None);
             }
-            if matches!(self.tokens.get(self.pos + 2), Some(Token::Ident(w)) if w.eq_ignore_ascii_case("NULL"))
+            if matches!(self.tok(self.pos + 2), Some(Token::Ident(w)) if w.eq_ignore_ascii_case("NULL"))
             {
                 self.advance();
                 self.advance();
@@ -12533,8 +12530,8 @@ impl<'a> Parser<'a> {
                     negated: false,
                 }));
             }
-            if matches!(self.tokens.get(self.pos + 2), Some(Token::Ident(w)) if w.eq_ignore_ascii_case("NOT"))
-                && matches!(self.tokens.get(self.pos + 3), Some(Token::Ident(w)) if w.eq_ignore_ascii_case("NULL"))
+            if matches!(self.tok(self.pos + 2), Some(Token::Ident(w)) if w.eq_ignore_ascii_case("NOT"))
+                && matches!(self.tok(self.pos + 3), Some(Token::Ident(w)) if w.eq_ignore_ascii_case("NULL"))
             {
                 self.advance();
                 self.advance();
@@ -12554,8 +12551,8 @@ impl<'a> Parser<'a> {
             return Ok(None);
         }
         // `<col> [NOT] IN ('<lit>'[, ...])`（SQL-24。TASK-208 ポインタ）。
-        if matches!(self.tokens.get(self.pos + 1), Some(Token::Ident(w)) if w.eq_ignore_ascii_case("IN"))
-            && matches!(self.tokens.get(self.pos + 2), Some(Token::Punct('(')))
+        if matches!(self.tok(self.pos + 1), Some(Token::Ident(w)) if w.eq_ignore_ascii_case("IN"))
+            && matches!(self.tok(self.pos + 2), Some(Token::Punct('(')))
         {
             self.advance();
             self.advance();
@@ -12566,9 +12563,9 @@ impl<'a> Parser<'a> {
                 values,
             }));
         }
-        if matches!(self.tokens.get(self.pos + 1), Some(Token::Ident(w)) if w.eq_ignore_ascii_case("NOT"))
-            && matches!(self.tokens.get(self.pos + 2), Some(Token::Ident(w)) if w.eq_ignore_ascii_case("IN"))
-            && matches!(self.tokens.get(self.pos + 3), Some(Token::Punct('(')))
+        if matches!(self.tok(self.pos + 1), Some(Token::Ident(w)) if w.eq_ignore_ascii_case("NOT"))
+            && matches!(self.tok(self.pos + 2), Some(Token::Ident(w)) if w.eq_ignore_ascii_case("IN"))
+            && matches!(self.tok(self.pos + 3), Some(Token::Punct('(')))
         {
             // `<col> NOT IN (SELECT ...)`。
             // `(` の直後が `SELECT` の場合はサブクエリ形として `Not(InSubquery)` を
@@ -12576,7 +12573,7 @@ impl<'a> Parser<'a> {
             // `require_subquery_depth` は `Not` で包む前に呼ぶため、サブクエリ
             // 不許可文脈は従来どおり `42601`）。
             if matches!(
-                self.tokens.get(self.pos + 4),
+                self.tok(self.pos + 4),
                 Some(Token::Keyword(Keyword::Select))
             ) {
                 let depth = self.require_subquery_depth()?;
@@ -12614,7 +12611,7 @@ impl<'a> Parser<'a> {
         }
         // `<col> [NOT] BETWEEN '<a>' AND '<b>'`（SQL-24。TASK-208 ポインタ）。
         // 内側の `AND` はここで消費し、外側の述語連結ループへは渡さない。
-        if matches!(self.tokens.get(self.pos + 1), Some(Token::Ident(w)) if w.eq_ignore_ascii_case("BETWEEN"))
+        if matches!(self.tok(self.pos + 1), Some(Token::Ident(w)) if w.eq_ignore_ascii_case("BETWEEN"))
         {
             self.advance();
             self.advance();
@@ -12625,8 +12622,8 @@ impl<'a> Parser<'a> {
                 high,
             }));
         }
-        if matches!(self.tokens.get(self.pos + 1), Some(Token::Ident(w)) if w.eq_ignore_ascii_case("NOT"))
-            && matches!(self.tokens.get(self.pos + 2), Some(Token::Ident(w)) if w.eq_ignore_ascii_case("BETWEEN"))
+        if matches!(self.tok(self.pos + 1), Some(Token::Ident(w)) if w.eq_ignore_ascii_case("NOT"))
+            && matches!(self.tok(self.pos + 2), Some(Token::Ident(w)) if w.eq_ignore_ascii_case("BETWEEN"))
         {
             self.advance();
             self.advance();
@@ -12641,7 +12638,7 @@ impl<'a> Parser<'a> {
             ))));
         }
         if is_where_predicate_boundary_token(
-            self.tokens.get(self.pos + 1),
+            self.tok(self.pos + 1),
             extra_close_paren,
             set_operators,
         ) {
@@ -12927,7 +12924,7 @@ impl<'a> Parser<'a> {
     /// を許す。`ARRAY[..][1]`・関数呼び出し・リテラルの直後の `[` はここで `false` になり、
     /// 呼び出し元の後続の構文解析が `42601` で拒否する（TABLE-35・Issue #1602）。
     fn is_subscriptable_primary(&self, start: usize, primary: &Expr) -> bool {
-        match self.tokens.get(start) {
+        match self.tok(start) {
             Some(Token::Punct('(')) => true,
             Some(Token::Ident(_)) => {
                 matches!(primary, Expr::Ident(_)) && self.pos == start.saturating_add(1)
@@ -13062,7 +13059,7 @@ impl<'a> Parser<'a> {
         };
         if self.peek_ident_matches_at(2, "TIME")
             && self.peek_ident_matches_at(3, "ZONE")
-            && matches!(self.tokens.get(self.pos + 4), Some(Token::StringLiteral(_)))
+            && matches!(self.tok(self.pos + 4), Some(Token::StringLiteral(_)))
         {
             Some((4, with_zone))
         } else {
@@ -13139,7 +13136,7 @@ impl<'a> Parser<'a> {
                 if name.eq_ignore_ascii_case("NULL")
                     && (self.allow_null_literal
                         || self.using_keyword_literals
-                        || matches!(self.tokens.get(self.pos + 1), Some(Token::TypeCast)))
+                        || matches!(self.tok(self.pos + 1), Some(Token::TypeCast)))
                     && !self.quoted_null.contains(&self.pos) =>
             {
                 self.advance();
@@ -13151,7 +13148,7 @@ impl<'a> Parser<'a> {
             Some(Token::Ident(name))
                 if name.eq_ignore_ascii_case("ARRAY")
                     && !self.quoted_null.contains(&self.pos)
-                    && matches!(self.tokens.get(self.pos + 1), Some(Token::Punct('[' | '('))) =>
+                    && matches!(self.tok(self.pos + 1), Some(Token::Punct('[' | '('))) =>
             {
                 self.parse_array_constructor(depth)
             }
@@ -13171,7 +13168,7 @@ impl<'a> Parser<'a> {
             // `$typed:<型>` + 数値。`$` で始まる識別子は字句解析器が生成しない）。
             Some(Token::Ident(name))
                 if name.starts_with(crate::sql::udf_call::TYPED_VALUE_PREFIX)
-                    && matches!(self.tokens.get(self.pos + 1), Some(Token::Number(_))) =>
+                    && matches!(self.tok(self.pos + 1), Some(Token::Number(_))) =>
             {
                 self.advance();
                 let Some(Token::Number(raw)) = self.advance().cloned() else {
@@ -13184,7 +13181,7 @@ impl<'a> Parser<'a> {
             // 符号付き（直前の `-` を数値へ畳む。`i32::MIN` のような負の境界値を範囲内に保つ）。
             Some(Token::Punct('-'))
                 if matches!(
-                    (self.tokens.get(self.pos + 1), self.tokens.get(self.pos + 2)),
+                    (self.tok(self.pos + 1), self.tok(self.pos + 2)),
                     (Some(Token::Ident(n)), Some(Token::Number(_)))
                         if n.starts_with(crate::sql::udf_call::TYPED_VALUE_PREFIX)
                 ) =>
@@ -13207,7 +13204,7 @@ impl<'a> Parser<'a> {
             Some(Token::Punct('+'))
                 if (self.const_expr_null_args || self.allow_plus_number)
                     && matches!(
-                        (self.tokens.get(self.pos + 1), self.tokens.get(self.pos + 2)),
+                        (self.tok(self.pos + 1), self.tok(self.pos + 2)),
                         (Some(Token::Ident(n)), Some(Token::Number(_)))
                             if n.starts_with(crate::sql::udf_call::TYPED_VALUE_PREFIX)
                     ) =>
@@ -13227,7 +13224,7 @@ impl<'a> Parser<'a> {
             Some(Token::Punct('+'))
                 if self.allow_plus_param
                     && matches!(
-                        self.tokens.get(self.pos + 1),
+                        self.tok(self.pos + 1),
                         Some(Token::Ident(n))
                             if n.strip_prefix('$').is_some_and(|d| {
                                 !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())
@@ -13240,9 +13237,7 @@ impl<'a> Parser<'a> {
             // Issue #1430・SQL-24: 負の数値リテラル（字句ペア `-` + Number を 1 ノードの
             // 数値へ畳む）。`-col`・`-(expr)`・`- -1` は一般の単項マイナスとして受理せず、
             // 下の既定分岐で従来どおり `42601` のままとする（fail-closed）。
-            Some(Token::Punct('-'))
-                if matches!(self.tokens.get(self.pos + 1), Some(Token::Number(_))) =>
-            {
+            Some(Token::Punct('-')) if matches!(self.tok(self.pos + 1), Some(Token::Number(_))) => {
                 self.advance();
                 let Some(Token::Number(n)) = self.advance().cloned() else {
                     return Err(SqlSurfaceError::unsupported(
@@ -13271,7 +13266,7 @@ impl<'a> Parser<'a> {
             // `+col`・`+(expr)` は従来どおり既定分岐で `42601`（fail-closed）。
             Some(Token::Punct('+'))
                 if (self.const_expr_null_args || self.allow_plus_number)
-                    && matches!(self.tokens.get(self.pos + 1), Some(Token::Number(_))) =>
+                    && matches!(self.tok(self.pos + 1), Some(Token::Number(_))) =>
             {
                 self.advance();
                 let Some(Token::Number(n)) = self.advance().cloned() else {
@@ -13333,7 +13328,7 @@ impl<'a> Parser<'a> {
             // は直後が文字列リテラルのときだけ型付きリテラルとして扱うため壊れない。
             Some(Token::Ident(name))
                 if (name.eq_ignore_ascii_case("TIMESTAMPTZ")
-                    && matches!(self.tokens.get(self.pos + 1), Some(Token::StringLiteral(_))))
+                    && matches!(self.tok(self.pos + 1), Some(Token::StringLiteral(_))))
                     || (name.eq_ignore_ascii_case("TIMESTAMP")
                         && self.timestamp_with_zone_literal_len().is_some()) =>
             {
@@ -13380,10 +13375,10 @@ impl<'a> Parser<'a> {
                     && !self.quoted_null.contains(&self.pos)
                     && matches!(
                         (
-                            self.tokens.get(self.pos + 1),
-                            self.tokens.get(self.pos + 2),
-                            self.tokens.get(self.pos + 3),
-                            self.tokens.get(self.pos + 4),
+                            self.tok(self.pos + 1),
+                            self.tok(self.pos + 2),
+                            self.tok(self.pos + 3),
+                            self.tok(self.pos + 4),
                         ),
                         (Some(Token::StringLiteral(_)), _, _, _)
                             | (
@@ -13394,12 +13389,12 @@ impl<'a> Parser<'a> {
                             )
                     ) =>
             {
-                if matches!(self.tokens.get(self.pos + 1), Some(Token::Punct('('))) {
+                if matches!(self.tok(self.pos + 1), Some(Token::Punct('('))) {
                     return Err(SqlSurfaceError::FeatureNotSupported {
                         detail: "INTERVAL precision is not supported yet".to_string(),
                     });
                 }
-                if let Some(Token::Ident(q)) = self.tokens.get(self.pos + 2) {
+                if let Some(Token::Ident(q)) = self.tok(self.pos + 2) {
                     if !self.quoted_null.contains(&(self.pos + 2))
                         && ["YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND"]
                             .iter()
@@ -13443,7 +13438,7 @@ impl<'a> Parser<'a> {
                 if (name.eq_ignore_ascii_case("DATE")
                     || name.eq_ignore_ascii_case("TIMESTAMP")
                     || name.eq_ignore_ascii_case("TIME"))
-                    && matches!(self.tokens.get(self.pos + 1), Some(Token::StringLiteral(_))) =>
+                    && matches!(self.tok(self.pos + 1), Some(Token::StringLiteral(_))) =>
             {
                 let is_date = name.eq_ignore_ascii_case("DATE");
                 let is_time = name.eq_ignore_ascii_case("TIME");
@@ -13537,22 +13532,16 @@ impl<'a> Parser<'a> {
                     ty,
                 })
             }
-            // SQL-37（Issue #1586）: 括弧なし SQL 値関数（`CURRENT_TIMESTAMP`・`CURRENT_DATE`・
-            // `LOCALTIMESTAMP` 等）。**引用されていない**識別子の予約語一致だけで生成する
-            // （`quoted_null` に位置が残る引用付き識別子は列参照のまま）。精度形 `KW(p)` は
-            // 括弧内が整数リテラル 1 個のときだけ（それ以外の `KW(...)` は従来どおり関数呼び出し
-            // として解析し、同名 UDF の呼び出し形を壊さない）。
-            Some(Token::Ident(name))
-                if !self.quoted_null.contains(&self.pos)
-                    && ValueFunctionKind::from_keyword(&name).is_some() =>
-            {
+            // SQL-37: 括弧なし SQL 値関数。引用付きの語は `Ident` なのでここへ来ない。精度形 `KW(p)` は
+            // 括弧内が整数リテラル 1 個のときだけ。
+            Some(Token::Ident(name)) if self.is_time_value(self.pos) => {
                 let Some(kind) = ValueFunctionKind::from_keyword(&name) else {
                     return Err(SqlSurfaceError::unsupported("unsupported expression term"));
                 };
                 let precision = match (
-                    self.tokens.get(self.pos + 1),
-                    self.tokens.get(self.pos + 2),
-                    self.tokens.get(self.pos + 3),
+                    self.tok(self.pos + 1),
+                    self.tok(self.pos + 2),
+                    self.tok(self.pos + 3),
                 ) {
                     (Some(Token::Punct('(')), Some(Token::Number(n)), Some(Token::Punct(')')))
                         if kind.accepts_precision() =>
@@ -13963,7 +13952,7 @@ impl<'a> Parser<'a> {
             Err(e) => {
                 // 修飾子 0 の直後が文字列リテラルのときだけ 22000 を伝播する（それ以外は従来の分岐）。
                 let after_zero = matches!(
-                    self.tokens.get(self.pos.saturating_add(4)),
+                    self.tok(self.pos.saturating_add(4)),
                     Some(Token::StringLiteral(_))
                 );
                 return if e.wire_code() == "22000" && after_zero {
@@ -13973,7 +13962,7 @@ impl<'a> Parser<'a> {
                 };
             }
         }
-        Ok(match self.tokens.get(pos) {
+        Ok(match self.tok(pos) {
             Some(Token::StringLiteral(s)) => Some((pos, s.clone())),
             _ => None,
         })
@@ -13984,7 +13973,7 @@ impl<'a> Parser<'a> {
     /// 読めない・直後が文字列でない場合は `None`（`numeric(1,2)` のような関数呼び出し形や、
     /// 同名の列参照を従来の分岐へ回す）。Issue #1590。
     fn peek_typed_string_literal(&self) -> Option<(usize, String)> {
-        let Some(Token::Ident(head)) = self.tokens.get(self.pos) else {
+        let Some(Token::Ident(head)) = self.tok(self.pos) else {
             return None;
         };
         if self.quoted_null.contains(&self.pos)
@@ -13994,7 +13983,7 @@ impl<'a> Parser<'a> {
         }
         let mut pos = self.pos;
         crate::sql::cast::parse_cast_type(&self.tokens, &mut pos).ok()?;
-        match self.tokens.get(pos) {
+        match self.tok(pos) {
             Some(Token::StringLiteral(s)) => Some((pos, s.clone())),
             _ => None,
         }
@@ -14071,11 +14060,11 @@ impl<'a> Parser<'a> {
     /// のキー位置に残した印から [`Self::new`] が記録する。
     fn starts_with_quoted_keyword(&self) -> bool {
         let mut i = self.pos;
-        while matches!(self.tokens.get(i), Some(Token::Punct('('))) {
+        while matches!(self.tok(i), Some(Token::Punct('('))) {
             i = i.saturating_add(1);
         }
         self.quoted_null.contains(&i)
-            && matches!(self.tokens.get(i), Some(Token::Ident(w))
+            && matches!(self.tok(i), Some(Token::Ident(w))
                 if ["true", "false", "null"].iter().any(|k| w.eq_ignore_ascii_case(k)))
     }
 
@@ -14221,13 +14210,10 @@ impl<'a> Parser<'a> {
         // 扱い、`extract` を予約名にはしない。
         if name.eq_ignore_ascii_case("extract")
             && matches!(
-                self.tokens.get(self.pos),
+                self.tok(self.pos),
                 Some(Token::Ident(_) | Token::StringLiteral(_))
             )
-            && matches!(
-                self.tokens.get(self.pos + 1),
-                Some(Token::Keyword(Keyword::From))
-            )
+            && matches!(self.tok(self.pos + 1), Some(Token::Keyword(Keyword::From)))
         {
             let field = match self.advance() {
                 Some(Token::Ident(f) | Token::StringLiteral(f)) => f.clone(),
@@ -14741,7 +14727,7 @@ impl<'a> Parser<'a> {
             Some(Token::Punct('-')) => (true, 1usize),
             _ => (false, 0usize),
         };
-        let Some(Token::Number(raw)) = self.tokens.get(self.pos.saturating_add(number_at)) else {
+        let Some(Token::Number(raw)) = self.tok(self.pos.saturating_add(number_at)) else {
             return None;
         };
         if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
@@ -14749,7 +14735,7 @@ impl<'a> Parser<'a> {
         }
         let magnitude: i32 = raw.parse().ok()?;
         let len = number_at.saturating_add(1);
-        let at_end = match self.tokens.get(self.pos.saturating_add(len)) {
+        let at_end = match self.tok(self.pos.saturating_add(len)) {
             None => true,
             Some(Token::Punct(',' | ';' | ')')) | Some(Token::Keyword(Keyword::Limit)) => true,
             Some(Token::Ident(w)) => ["ASC", "DESC", "OFFSET", "NULLS", "FETCH"]
@@ -14783,7 +14769,7 @@ impl<'a> Parser<'a> {
     /// 次のトークンが `+ - * / %` か。
     fn arithmetic_op_follows(&self) -> bool {
         matches!(
-            self.tokens.get(self.pos.saturating_add(1)),
+            self.tok(self.pos.saturating_add(1)),
             Some(Token::Punct('+' | '-' | '*' | '/' | '%'))
         )
     }
@@ -14799,13 +14785,13 @@ impl<'a> Parser<'a> {
             Some(Token::SessionValue(_)) => true,
             // `ORDER BY '2026-10-10'::date`／`1::int`（CAST 形と同じく式キー）。
             Some(Token::StringLiteral(_) | Token::Number(_))
-                if matches!(self.tokens.get(self.pos + 1), Some(Token::TypeCast)) =>
+                if matches!(self.tok(self.pos + 1), Some(Token::TypeCast)) =>
             {
                 true
             }
             // bit 列の距離式（TABLE-48・Issue #2970）: `ORDER BY '1010' <~> v`。
             Some(Token::StringLiteral(_))
-                if matches!(self.tokens.get(self.pos + 1), Some(Token::BitDistanceOp(_))) =>
+                if matches!(self.tok(self.pos + 1), Some(Token::BitDistanceOp(_))) =>
             {
                 true
             }
@@ -14814,7 +14800,7 @@ impl<'a> Parser<'a> {
                     return true;
                 }
                 // bit 列の距離式（TABLE-48・Issue #2970）: `ORDER BY v <~> '1010'`。
-                if matches!(self.tokens.get(self.pos + 1), Some(Token::BitDistanceOp(_))) {
+                if matches!(self.tok(self.pos + 1), Some(Token::BitDistanceOp(_))) {
                     return true;
                 }
                 // 引用なしの括弧なし SQL 値関数（SQL-37・Issue #1586）は式キー。
@@ -14824,7 +14810,7 @@ impl<'a> Parser<'a> {
                 // Issue #1597: `ORDER BY docb -> 'k'` のように識別子の直後に jsonb パス演算子が
                 // 続く形も式キー（列名キーでは `->` を解釈できない）。
                 if matches!(
-                    self.tokens.get(self.pos + 1),
+                    self.tok(self.pos + 1),
                     Some(Token::Arrow | Token::ArrowText | Token::HashArrow | Token::HashArrowText)
                 ) {
                     return true;
@@ -14835,10 +14821,10 @@ impl<'a> Parser<'a> {
                     return true;
                 }
                 // Issue #1593: `ORDER BY i4::text` も式キー。
-                if matches!(self.tokens.get(self.pos + 1), Some(Token::TypeCast)) {
+                if matches!(self.tok(self.pos + 1), Some(Token::TypeCast)) {
                     return true;
                 }
-                matches!(self.tokens.get(self.pos + 1), Some(Token::Punct('(')))
+                matches!(self.tok(self.pos + 1), Some(Token::Punct('(')))
                     && !is_allowed_order_by_function_name(name)
             }
             _ => false,
@@ -14848,11 +14834,8 @@ impl<'a> Parser<'a> {
     /// `offset` 個先が `<識別子> =>`（名前付き引数の開始）かどうかを消費せずに判定する
     /// （`HYBRID` の 4 引数形と名前付き調整引数の判別。SEARCH-13・Issue #2119）。
     fn peek_named_arg_at(&self, offset: usize) -> bool {
-        matches!(self.tokens.get(self.pos + offset), Some(Token::Ident(_)))
-            && matches!(
-                self.tokens.get(self.pos + offset + 1),
-                Some(Token::NamedArgArrow)
-            )
+        matches!(self.tok(self.pos + offset), Some(Token::Ident(_)))
+            && matches!(self.tok(self.pos + offset + 1), Some(Token::NamedArgArrow))
     }
 
     /// 名前付き引数の値（数値リテラル〔単項 `-` 可〕または文字列リテラル）を読む。識別子・式・
@@ -15019,11 +15002,7 @@ impl<'a> Parser<'a> {
     fn parse_hint_order(&mut self) -> Result<Option<EvaluationOrder>, SqlSurfaceError> {
         let is_hint_ident =
             matches!(self.peek(), Some(Token::Ident(s)) if s.eq_ignore_ascii_case("HINT"));
-        if !is_hint_ident
-            || !matches!(
-                self.tokens.get(self.pos + 1),
-                Some(Token::Keyword(Keyword::Order))
-            )
+        if !is_hint_ident || !matches!(self.tok(self.pos + 1), Some(Token::Keyword(Keyword::Order)))
         {
             return Ok(None);
         }
@@ -15078,7 +15057,7 @@ impl<'a> Parser<'a> {
             }
             // トップレベルの集計呼び出し（Issue #2330）。式中の集計は `agg_calls` が `None`
             // のため従来どおり `parse_call_expr` が `42601` で拒否する。
-            let agg_name = match (self.peek(), self.tokens.get(self.pos.saturating_add(1))) {
+            let agg_name = match (self.peek(), self.tok(self.pos.saturating_add(1))) {
                 (Some(Token::Ident(n)), Some(Token::Punct('(')))
                     if is_aggregate_function_name(n) =>
                 {
@@ -15263,7 +15242,7 @@ impl<'a> Parser<'a> {
                 None
             };
             if let Some(lit) = literal {
-                let at_boundary = match self.tokens.get(self.pos.saturating_add(1)) {
+                let at_boundary = match self.tok(self.pos.saturating_add(1)) {
                     None
                     | Some(Token::Punct(';' | ')'))
                     | Some(Token::Keyword(Keyword::Limit | Keyword::Order)) => true,
@@ -15366,7 +15345,7 @@ impl<'a> Parser<'a> {
             }
             // 符号付きの内部専用の型付き数値（`[+-] $typed:<型> <数値>`）も式として解析する。
             Some(Token::Punct('-' | '+')) => matches!(
-                self.tokens.get(self.pos + 1),
+                self.tok(self.pos + 1),
                 Some(Token::Ident(n)) if n.starts_with(crate::sql::udf_call::TYPED_VALUE_PREFIX)
             ),
             // 記録区間でスコープ内レコード変数の `rec.field` で始まる式（記録区間が無ければ偽）。
@@ -15414,8 +15393,8 @@ impl<'a> Parser<'a> {
         let (mut lo, mut hi) = (span.start, span.end);
         let mut negated = false;
         while hi > lo.saturating_add(1) {
-            let first = self.tokens.get(lo);
-            let last = hi.checked_sub(1).and_then(|i| self.tokens.get(i));
+            let first = self.tok(lo);
+            let last = hi.checked_sub(1).and_then(|i| self.tok(i));
             if !negated && matches!(first, Some(Token::Punct('-'))) {
                 negated = true;
                 lo += 1;
@@ -15430,8 +15409,7 @@ impl<'a> Parser<'a> {
             }
         }
         if hi == lo.saturating_add(1) {
-            if let Some(t @ (Token::Ident(_) | Token::QualifiedIdent { .. })) = self.tokens.get(lo)
-            {
+            if let Some(t @ (Token::Ident(_) | Token::QualifiedIdent { .. })) = self.tok(lo) {
                 super::colref_sink::mark_const_lone(t);
             }
         }
@@ -15451,9 +15429,7 @@ impl<'a> Parser<'a> {
         let is_expr_start = match self.peek() {
             Some(Token::Punct('(')) => true,
             // `-a` のように `-` の直後が数値でない形は式（単項マイナスの脱糖）。
-            Some(Token::Punct('-')) => {
-                !matches!(self.tokens.get(self.pos + 1), Some(Token::Number(_)))
-            }
+            Some(Token::Punct('-')) => !matches!(self.tok(self.pos + 1), Some(Token::Number(_))),
             Some(Token::Ident(s)) => {
                 let plain_keyword = !self.quoted_null.contains(&self.pos)
                     && (s.eq_ignore_ascii_case("true")
@@ -15637,7 +15613,7 @@ impl<'a> Parser<'a> {
             // （Issue #2613）。直後が `SELECT` のときだけ列リスト省略として扱い、`(` は消費しない。
             let paren_select = matches!(self.peek(), Some(Token::Punct('(')))
                 && matches!(
-                    self.tokens.get(self.pos.saturating_add(1)),
+                    self.tok(self.pos.saturating_add(1)),
                     Some(Token::Keyword(Keyword::Select))
                 );
             if !paren_select && matches!(self.peek(), Some(Token::Punct('('))) {
@@ -15673,7 +15649,7 @@ impl<'a> Parser<'a> {
             || self.peek_contextual_keyword("WITH")
             || (matches!(self.peek(), Some(Token::Punct('(')))
                 && matches!(
-                    self.tokens.get(self.pos.saturating_add(1)),
+                    self.tok(self.pos.saturating_add(1)),
                     Some(Token::Keyword(Keyword::Select))
                 ))
     }
@@ -15688,7 +15664,7 @@ impl<'a> Parser<'a> {
         if idx <= start {
             return false;
         }
-        let prev_ends_expr = match self.tokens.get(idx.saturating_sub(1)) {
+        let prev_ends_expr = match self.tok(idx.saturating_sub(1)) {
             Some(
                 Token::Number(_)
                 | Token::StringLiteral(_)
@@ -15696,6 +15672,7 @@ impl<'a> Parser<'a> {
                 | Token::QualifiedIdent { .. }
                 | Token::QuotedNull(_)
                 | Token::SessionValue(_)
+                | Token::TimeValue(_)
                 | Token::Punct(')' | ']'),
             ) => true,
             // `AS` 直後の別名として消費された語は、綴りが演算子語と同じでも式の終端として扱う
@@ -15704,7 +15681,7 @@ impl<'a> Parser<'a> {
             Some(Token::Ident(_))
                 if idx >= start.saturating_add(2)
                     && matches!(
-                        self.tokens.get(idx.saturating_sub(2)),
+                        self.tok(idx.saturating_sub(2)),
                         Some(Token::Ident(a)) if a.eq_ignore_ascii_case("AS")
                     ) =>
             {
@@ -15728,9 +15705,13 @@ impl<'a> Parser<'a> {
             _ => false,
         };
         let next_starts_projection = matches!(
-            self.tokens.get(idx.saturating_add(1)),
-            Some(Token::Ident(_) | Token::QualifiedIdent { .. } | Token::QualifiedStar { .. })
-                | Some(Token::Punct('*'))
+            self.tok(idx.saturating_add(1)),
+            Some(
+                Token::Ident(_)
+                    | Token::TimeValue(_)
+                    | Token::QualifiedIdent { .. }
+                    | Token::QualifiedStar { .. }
+            ) | Some(Token::Punct('*'))
         );
         prev_ends_expr && next_starts_projection
     }
@@ -15742,13 +15723,13 @@ impl<'a> Parser<'a> {
         let mut depth: usize = 0;
         let mut seen_order_by = false;
         for i in start..dir_idx {
-            match self.tokens.get(i) {
+            match self.tok(i) {
                 Some(Token::Punct('(')) => depth = depth.saturating_add(1),
                 Some(Token::Punct(')')) => depth = depth.saturating_sub(1),
                 Some(Token::Keyword(Keyword::Order))
                     if depth == 0
                         && matches!(
-                            self.tokens.get(i.saturating_add(1)),
+                            self.tok(i.saturating_add(1)),
                             Some(Token::Keyword(Keyword::By))
                         ) =>
                 {
@@ -15760,7 +15741,7 @@ impl<'a> Parser<'a> {
         if !seen_order_by || dir_idx <= start {
             return false;
         }
-        match self.tokens.get(dir_idx.saturating_sub(1)) {
+        match self.tok(dir_idx.saturating_sub(1)) {
             Some(
                 Token::Number(_)
                 | Token::StringLiteral(_)
@@ -15768,6 +15749,7 @@ impl<'a> Parser<'a> {
                 | Token::QualifiedIdent { .. }
                 | Token::QuotedNull(_)
                 | Token::SessionValue(_)
+                | Token::TimeValue(_)
                 | Token::Punct(')' | ']'),
             ) => true,
             Some(Token::Ident(p)) => ![
@@ -15808,7 +15790,7 @@ impl<'a> Parser<'a> {
         let mut pending_joins: usize = 0;
         let mut idx = start;
         let end = loop {
-            match self.tokens.get(idx) {
+            match self.tok(idx) {
                 None => break idx,
                 Some(Token::Punct('(')) => depth = depth.saturating_add(1),
                 Some(Token::Punct(')')) => depth = depth.saturating_sub(1),
@@ -15816,7 +15798,7 @@ impl<'a> Parser<'a> {
                 Some(Token::Ident(w)) if depth == 0 => {
                     let next_is = |word: &str| {
                         matches!(
-                            self.tokens.get(idx.saturating_add(1)),
+                            self.tok(idx.saturating_add(1)),
                             Some(Token::Ident(n)) if n.eq_ignore_ascii_case(word)
                         )
                     };
@@ -15824,10 +15806,7 @@ impl<'a> Parser<'a> {
                         pending_joins = pending_joins.saturating_add(1);
                     } else if w.eq_ignore_ascii_case("USING")
                         && pending_joins > 0
-                        && matches!(
-                            self.tokens.get(idx.saturating_add(1)),
-                            Some(Token::Punct('('))
-                        )
+                        && matches!(self.tok(idx.saturating_add(1)), Some(Token::Punct('(')))
                     {
                         // `JOIN ... USING (...)` は ON を伴わずに結合条件を閉じる。
                         pending_joins = pending_joins.saturating_sub(1);
@@ -15855,20 +15834,17 @@ impl<'a> Parser<'a> {
         // SELECT 検証器へ渡す（単独の括弧付き SELECT は検証器が受理しないため）。`(SELECT ..) UNION
         // (SELECT ..)` のように先頭の括弧が末尾で閉じない形は、そのまま検証器へ渡す。
         let mut query_span = (start, end);
-        if matches!(self.tokens.get(start), Some(Token::Punct('(')))
+        if matches!(self.tok(start), Some(Token::Punct('(')))
             && matches!(
-                self.tokens.get(start.saturating_add(1)),
+                self.tok(start.saturating_add(1)),
                 Some(Token::Keyword(Keyword::Select))
             )
-            && matches!(
-                self.tokens.get(end.saturating_sub(1)),
-                Some(Token::Punct(')'))
-            )
+            && matches!(self.tok(end.saturating_sub(1)), Some(Token::Punct(')')))
         {
             let mut d: usize = 0;
             let mut closes_at_end = false;
             for i in start..end {
-                match self.tokens.get(i) {
+                match self.tok(i) {
                     Some(Token::Punct('(')) => d = d.saturating_add(1),
                     Some(Token::Punct(')')) => {
                         d = d.saturating_sub(1);
@@ -16107,7 +16083,7 @@ impl<'a> Parser<'a> {
         let mut depth = 0usize;
         let mut end = start;
         let mut rewrites: Vec<(usize, Token)> = Vec::new();
-        while let Some(token) = self.tokens.get(end) {
+        while let Some(token) = self.tok(end) {
             match token {
                 Token::Punct('(') => depth = depth.saturating_add(1),
                 Token::Punct(')') => {
@@ -16126,7 +16102,7 @@ impl<'a> Parser<'a> {
                             && self.returning_is_clause_boundary(start, end))
                             || (w.eq_ignore_ascii_case("USING")
                                 && matches!(
-                                    self.tokens.get(end.saturating_add(1)),
+                                    self.tok(end.saturating_add(1)),
                                     Some(Token::Ident(n)) if n.eq_ignore_ascii_case("OPERATION_ID")
                                 ))) =>
                 {
@@ -16176,6 +16152,9 @@ impl<'a> Parser<'a> {
                 self._colref_alias = super::colref_sink::register_alias(tokens, src);
             }
             for (idx, replacement) in rewrites {
+                if let Some(slot) = self.name_view.as_mut().and_then(|v| v.get_mut(idx)) {
+                    *slot = replacement.clone();
+                }
                 if let Some(slot) = tokens.get_mut(idx) {
                     *slot = replacement;
                 }
@@ -16210,7 +16189,7 @@ impl<'a> Parser<'a> {
     /// `idx` 位置のトークンが `DO UPDATE SET` の 1 代入の終端か（文末・`,`・`;`・`WHERE`・
     /// `RETURNING`・`USING`）。加算形・`EXCLUDED.<列>` 単独形の「右辺がそこで終わる」判定に使う。
     fn at_upsert_value_end(&self, idx: usize) -> bool {
-        match self.tokens.get(idx) {
+        match self.tok(idx) {
             None | Some(Token::Punct(',' | ';')) | Some(Token::Keyword(Keyword::Where)) => true,
             Some(Token::Ident(s)) => {
                 !self.quoted_null.contains(&idx)
@@ -16264,7 +16243,7 @@ impl<'a> Parser<'a> {
                         || s.eq_ignore_ascii_case("false")))
                     && s == column
                     && matches!(
-                        self.tokens.get(self.pos.saturating_add(1)),
+                        self.tok(self.pos.saturating_add(1)),
                         Some(Token::Punct('+'))
                     )
             }
@@ -16356,7 +16335,7 @@ impl<'a> Parser<'a> {
         if self.peek_ident_matches("DEFAULT")
             && !self.quoted_null.contains(&self.pos)
             && matches!(
-                self.tokens.get(self.pos.saturating_add(1)),
+                self.tok(self.pos.saturating_add(1)),
                 Some(Token::Punct(',' | ')'))
             )
         {
@@ -16367,7 +16346,7 @@ impl<'a> Parser<'a> {
         if let Some(Token::SessionValue(word)) = self.peek() {
             let kind = (*word).into();
             if matches!(
-                self.tokens.get(self.pos.saturating_add(1)),
+                self.tok(self.pos.saturating_add(1)),
                 Some(Token::Punct(',' | ')'))
             ) {
                 self.advance();
@@ -16494,14 +16473,14 @@ impl<'a> Parser<'a> {
     /// なる。
     fn peek_single_row_delete_id(&self) -> bool {
         let is_id_eq_number = matches!(
-            self.tokens.get(self.pos),
+            self.tok(self.pos),
             Some(Token::Ident(name)) if name == "id"
-        ) && matches!(self.tokens.get(self.pos + 1), Some(Token::Punct('=')))
-            && matches!(self.tokens.get(self.pos + 2), Some(Token::Number(_)));
+        ) && matches!(self.tok(self.pos + 1), Some(Token::Punct('=')))
+            && matches!(self.tok(self.pos + 2), Some(Token::Number(_)));
         if !is_id_eq_number {
             return false;
         }
-        match self.tokens.get(self.pos + 3) {
+        match self.tok(self.pos + 3) {
             None => true,
             Some(Token::Punct(';')) => true,
             Some(Token::Ident(w)) => {
@@ -16605,17 +16584,15 @@ impl<'a> Parser<'a> {
     /// 旧来の狭い受理形をそのまま維持する（後方互換）。
     fn parse_update_where(&mut self) -> Result<UpdateWhereForm, SqlSurfaceError> {
         let start = self.pos;
-        let is_id_simple_prefix = matches!(self.tokens.get(self.pos), Some(Token::Ident(name)) if name == "id")
-            && matches!(self.tokens.get(self.pos + 1), Some(Token::Punct('=')))
-            && matches!(self.tokens.get(self.pos + 2), Some(Token::Number(_)));
-        let has_terminator = matches!(
-            self.tokens.get(self.pos + 3),
-            None | Some(Token::Punct(';'))
-        ) || matches!(
-            self.tokens.get(self.pos + 3),
-            Some(Token::Ident(w))
-                if w.eq_ignore_ascii_case("USING") || w.eq_ignore_ascii_case("RETURNING")
-        );
+        let is_id_simple_prefix = matches!(self.tok(self.pos), Some(Token::Ident(name)) if name == "id")
+            && matches!(self.tok(self.pos + 1), Some(Token::Punct('=')))
+            && matches!(self.tok(self.pos + 2), Some(Token::Number(_)));
+        let has_terminator = matches!(self.tok(self.pos + 3), None | Some(Token::Punct(';')))
+            || matches!(
+                self.tok(self.pos + 3),
+                Some(Token::Ident(w))
+                    if w.eq_ignore_ascii_case("USING") || w.eq_ignore_ascii_case("RETURNING")
+            );
 
         if is_id_simple_prefix && has_terminator {
             self.advance(); // "id"
@@ -16713,7 +16690,7 @@ impl<'a> Parser<'a> {
         let mut explicit_row = false;
         if self.peek_ident_matches("ROW")
             && !self.quoted_null.contains(&self.pos)
-            && matches!(self.tokens.get(self.pos + 1), Some(Token::Punct('(')))
+            && matches!(self.tok(self.pos + 1), Some(Token::Punct('(')))
         {
             self.advance();
             explicit_row = true;
@@ -16725,7 +16702,7 @@ impl<'a> Parser<'a> {
             // `values` / `with` は通常の識別子でもあるため、後続トークンが
             // サブクエリ構文（`VALUES (` / `WITH [RECURSIVE] name [(..)] AS`）の
             // ときだけサブクエリ扱いにし、それ以外は列参照経路へ流す。
-            let at = |n: usize| self.tokens.get(self.pos.saturating_add(n));
+            let at = |n: usize| self.tok(self.pos.saturating_add(n));
             let is_word = |t: Option<&Token>, w: &str| matches!(t, Some(Token::Ident(x)) if x.eq_ignore_ascii_case(w));
             let is_values_query =
                 is_word(at(1), "VALUES") && matches!(at(2), Some(Token::Punct('(')));
@@ -16830,14 +16807,14 @@ impl<'a> Parser<'a> {
         self.in_merge_returning
             && self.peek_ident_matches("merge_action")
             && matches!(
-                self.tokens.get(self.pos.saturating_add(1)),
+                self.tok(self.pos.saturating_add(1)),
                 Some(Token::Punct('('))
             )
             && matches!(
-                self.tokens.get(self.pos.saturating_add(2)),
+                self.tok(self.pos.saturating_add(2)),
                 Some(Token::Punct(')'))
             )
-            && Self::returning_item_boundary(self.tokens.get(self.pos.saturating_add(3)))
+            && Self::returning_item_boundary(self.tok(self.pos.saturating_add(3)))
     }
 
     pub(crate) fn parse_dml_from_returning_clause(
@@ -16943,7 +16920,7 @@ impl<'a> Parser<'a> {
         if self.is_value_function_keyword_at(self.pos) {
             return false;
         }
-        Self::returning_item_boundary(self.tokens.get(self.pos.saturating_add(1)))
+        Self::returning_item_boundary(self.tok(self.pos.saturating_add(1)))
     }
 
     /// 項目の直後のトークンが `RETURNING` 項目の境界（`,`・`;`・`AS`・句境界・終端）か。
@@ -16963,14 +16940,14 @@ impl<'a> Parser<'a> {
     fn peek_dml_returning_paren_qualified_column(&self) -> bool {
         matches!(self.peek(), Some(Token::Punct('(')))
             && matches!(
-                self.tokens.get(self.pos.saturating_add(1)),
+                self.tok(self.pos.saturating_add(1)),
                 Some(Token::QualifiedIdent { .. })
             )
             && matches!(
-                self.tokens.get(self.pos.saturating_add(2)),
+                self.tok(self.pos.saturating_add(2)),
                 Some(Token::Punct(')'))
             )
-            && Self::returning_item_boundary(self.tokens.get(self.pos.saturating_add(3)))
+            && Self::returning_item_boundary(self.tok(self.pos.saturating_add(3)))
     }
 
     /// FROM／USING つき DML の `RETURNING` の式項目 1 つ（Issue #3251・#3557）。式中の列参照は
@@ -16984,7 +16961,7 @@ impl<'a> Parser<'a> {
             self.peek(),
             Some(Token::QualifiedIdent { .. } | Token::Ident(_))
         ) && matches!(
-            self.tokens.get(self.pos.saturating_add(1)),
+            self.tok(self.pos.saturating_add(1)),
             Some(Token::DistanceOp(_))
         ) {
             return self.parse_dml_from_returning_distance_item();
@@ -17567,7 +17544,7 @@ impl<'a> Parser<'a> {
             // `SET DEFAULT <式>`（TABLE-39 (1)、Issue #1628）。`SET DATA TYPE` は `TYPE` と
             // 同義（TABLE-40、Issue #1635）で下の `TYPE` 処理へ合流する。それ以外は `42601`。
             let set_data_type = self.peek_contextual_keyword("SET")
-                && matches!(self.tokens.get(self.pos + 1), Some(Token::Ident(s)) if s.eq_ignore_ascii_case("DATA"));
+                && matches!(self.tok(self.pos + 1), Some(Token::Ident(s)) if s.eq_ignore_ascii_case("DATA"));
             if set_data_type {
                 self.advance();
                 self.advance();
@@ -17916,7 +17893,7 @@ impl<'a> Parser<'a> {
                 }
             } else if self.peek_ident_matches("UNIQUE")
                 && matches!(
-                    self.tokens.get(self.pos.saturating_add(1)),
+                    self.tok(self.pos.saturating_add(1)),
                     Some(Token::Punct('('))
                 )
             {
@@ -17932,7 +17909,7 @@ impl<'a> Parser<'a> {
             } else if self.peek_ident_matches("CONSTRAINT")
                 && self.peek_ident_matches_at(2, "UNIQUE")
                 && matches!(
-                    self.tokens.get(self.pos.saturating_add(3)),
+                    self.tok(self.pos.saturating_add(3)),
                     Some(Token::Punct('('))
                 )
             {
@@ -18194,7 +18171,7 @@ impl<'a> Parser<'a> {
     fn peek_check_clause_start(&self) -> bool {
         (self.peek_ident_matches("CHECK")
             && matches!(
-                self.tokens.get(self.pos.saturating_add(1)),
+                self.tok(self.pos.saturating_add(1)),
                 Some(Token::Punct('('))
             ))
             || self.peek_ident_matches("CONSTRAINT")
@@ -18619,7 +18596,7 @@ impl<'a> Parser<'a> {
             } else if self.peek_ident_matches("SET")
                 && self.peek_ident_matches_at(1, "NULL")
                 && !matches!(
-                    self.tokens.get(self.pos.saturating_add(2)),
+                    self.tok(self.pos.saturating_add(2)),
                     Some(Token::Punct('('))
                 )
             {
@@ -18629,7 +18606,7 @@ impl<'a> Parser<'a> {
             } else if self.peek_ident_matches("SET")
                 && self.peek_ident_matches_at(1, "DEFAULT")
                 && !matches!(
-                    self.tokens.get(self.pos.saturating_add(2)),
+                    self.tok(self.pos.saturating_add(2)),
                     Some(Token::Punct('('))
                 )
             {
@@ -19106,12 +19083,12 @@ impl<'a> Parser<'a> {
         if self.quoted_null.contains(&pos) {
             return Ok(None);
         }
-        let Some(Token::Ident(name)) = self.tokens.get(pos) else {
+        let Some(Token::Ident(name)) = self.tok(pos) else {
             return Ok(None);
         };
         let lower = name.to_ascii_lowercase();
         let empty_call = matches!(
-            (self.tokens.get(pos + 1), self.tokens.get(pos + 2)),
+            (self.tok(pos + 1), self.tok(pos + 2)),
             (Some(Token::Punct('(')), Some(Token::Punct(')')))
         );
         let mut consumed = 0usize;
@@ -19127,14 +19104,12 @@ impl<'a> Parser<'a> {
             }
         }
         if parsed.is_none() {
-            let Some(kind) = ValueFunctionKind::from_keyword(&lower) else {
+            let Some(kind) =
+                ValueFunctionKind::from_keyword(&lower).filter(|_| self.is_time_value(pos))
+            else {
                 return Ok(None);
             };
-            let precision = match (
-                self.tokens.get(pos + 1),
-                self.tokens.get(pos + 2),
-                self.tokens.get(pos + 3),
-            ) {
+            let precision = match (self.tok(pos + 1), self.tok(pos + 2), self.tok(pos + 3)) {
                 (Some(Token::Punct('(')), Some(Token::Number(n)), Some(Token::Punct(')')))
                     if kind.accepts_precision() =>
                 {
@@ -19191,7 +19166,7 @@ impl<'a> Parser<'a> {
         if self.quoted_null.contains(&pos) {
             return Ok(None);
         }
-        let Some(Token::Ident(word)) = self.tokens.get(pos) else {
+        let Some(Token::Ident(word)) = self.tok(pos) else {
             return Ok(None);
         };
         let func = if word.eq_ignore_ascii_case("nextval") {
@@ -19201,11 +19176,9 @@ impl<'a> Parser<'a> {
         } else {
             return Ok(None);
         };
-        let (Some(Token::Punct('(')), Some(arg), Some(Token::Punct(')'))) = (
-            self.tokens.get(pos + 1),
-            self.tokens.get(pos + 2),
-            self.tokens.get(pos + 3),
-        ) else {
+        let (Some(Token::Punct('(')), Some(arg), Some(Token::Punct(')'))) =
+            (self.tok(pos + 1), self.tok(pos + 2), self.tok(pos + 3))
+        else {
             return Ok(None);
         };
         if !self.time_default_tail_is_terminal(pos + 4) {
@@ -19220,7 +19193,7 @@ impl<'a> Parser<'a> {
     /// 比較演算子・`.` 付き等は続きとみなして `false`）。
     fn time_default_tail_is_terminal(&self, at: usize) -> bool {
         matches!(
-            self.tokens.get(at),
+            self.tok(at),
             None | Some(Token::Punct(',' | ')' | ';')) | Some(Token::Ident(_))
         )
     }
@@ -19572,9 +19545,9 @@ impl<'a> Parser<'a> {
                     match self.peek() {
                         None | Some(Token::Keyword(Keyword::Select)) => break,
                         Some(Token::Punct(',')) => {
-                            let after_name = self.tokens.get(self.pos.saturating_add(2));
+                            let after_name = self.tok(self.pos.saturating_add(2));
                             let is_def = matches!(
-                                self.tokens.get(self.pos.saturating_add(1)),
+                                self.tok(self.pos.saturating_add(1)),
                                 Some(Token::Ident(_))
                             ) && (matches!(after_name, Some(Token::Punct('(')))
                                 || matches!(after_name, Some(Token::Ident(a)) if a.eq_ignore_ascii_case("AS")));
@@ -20521,6 +20494,7 @@ pub(crate) fn session_value_not_here() -> SqlSurfaceError {
     SqlSurfaceError::feature_not_supported(super::session_word::NOT_HERE)
 }
 
+/// 名前だけを受ける位置の裸の日時の語。同名の列とは読まない。
 /// 保存する定義の文が、値の位置に裸の `current_user` 等を含めば拒否する（CTAS の問い合わせは除く）。
 /// 定義の本文は保存後に列・引数の名前として読み直すため、値としては保存できない。
 pub(crate) fn reject_session_value_in_definition(tokens: &[Token]) -> Result<(), SqlSurfaceError> {
@@ -21789,6 +21763,21 @@ fn split_view_check_option(tokens: &[Token]) -> (&[Token], crate::catalog::ViewC
 /// `CREATE MATERIALIZED VIEW` の前置部の解析結果（名前・`IF NOT EXISTS`・列別名・`AS` 以降）。
 type MatviewHead<'a> = (String, bool, Vec<String>, &'a [Token]);
 
+/// いずれかの `SELECT DISTINCT` の先頭の項目が、裸の日時の語だけ（別名は可）か。
+fn distinct_list_starts_with_time_word(tokens: &[Token]) -> bool {
+    (0..tokens.len()).any(|i| {
+        matches!(tokens.get(i), Some(Token::Keyword(Keyword::Select)))
+            && is_distinct_modifier(tokens, i.saturating_add(1))
+            && matches!(tokens.get(i.saturating_add(2)), Some(Token::TimeValue(_)))
+            && matches!(
+                tokens.get(i.saturating_add(3)),
+                None | Some(
+                    Token::Punct(',' | ')') | Token::Keyword(Keyword::From) | Token::Ident(_)
+                )
+            )
+    })
+}
+
 /// ビュー本文（`CREATE VIEW`・`CREATE MATERIALIZED VIEW` 共通。TABLE-18・TABLE-42）の構造検証と
 /// 永続化形の生成。戻り値は `(本文が読む relation の一覧〔先頭が主クエリの最初の FROM〕, 正規化
 /// 描画した本文 SQL, 評価後射影形か, `CASE` の名前を `ELSE` から決めたか)`。判定順序（構文 `42601` → 本文サイズ `54000`）を保つため、構造検証は
@@ -21820,6 +21809,12 @@ fn validate_view_body_for_storage(
     if (0..body_tokens.len()).any(|i| super::distinct::is_distinct_on_head(body_tokens, i)) {
         return Err(distinct_on_not_here(
             "SELECT DISTINCT ON is not supported in this context",
+        ));
+    }
+    // `DISTINCT` の先頭の裸の日時の語は、従来どおり作成の時点で拒否する。
+    if distinct_list_starts_with_time_word(body_tokens) {
+        return Err(SqlSurfaceError::unsupported(
+            crate::catalog::VIEW_BODY_SHAPE_MESSAGE,
         ));
     }
     let mut case_names_from_else = false;
@@ -23088,10 +23083,7 @@ type IndexColumnElement = (String, Option<Expr>, Option<crate::collation::Collat
 /// 従来どおり `0A000`。
 fn parse_index_column(p: &mut Parser<'_>) -> Result<IndexColumnElement, SqlSurfaceError> {
     let is_call = matches!(p.peek(), Some(Token::Ident(_)))
-        && matches!(
-            p.tokens.get(p.pos.saturating_add(1)),
-            Some(Token::Punct('('))
-        );
+        && matches!(p.tok(p.pos.saturating_add(1)), Some(Token::Punct('(')));
     // 引用されていない括弧なし SQL 値関数（`CURRENT_TIMESTAMP` 等）は列名ではなく式キー
     // として扱う（PostgreSQL は予約語のため列にならない。決定性検査で `42P17` に倒す）。
     let is_value_fn = p.is_value_function_keyword_at(p.pos);
@@ -23608,7 +23600,7 @@ pub(crate) fn is_drop_sequence_statement(tokens: &[Token]) -> bool {
 impl Parser<'_> {
     /// 位置 `idx` が `setval` の引数の終わり（`,`・`)`）か。
     fn ends_setval_arg(&self, idx: usize) -> bool {
-        matches!(self.tokens.get(idx), Some(Token::Punct(',' | ')')))
+        matches!(self.tok(idx), Some(Token::Punct(',' | ')')))
     }
 
     fn parse_setval_value(
@@ -23626,7 +23618,7 @@ impl Parser<'_> {
             Some(Token::Punct('-' | '+')) => self.pos.saturating_add(1),
             _ => self.pos,
         };
-        if matches!(self.tokens.get(digits_at), Some(Token::Number(_)))
+        if matches!(self.tok(digits_at), Some(Token::Number(_)))
             && self.ends_setval_arg(digits_at.saturating_add(1))
         {
             return Ok(SetvalArg::Value(self.expect_signed_i64()?));
@@ -23696,10 +23688,7 @@ impl Parser<'_> {
             };
         }
         for i in start..self.pos {
-            let called = matches!(
-                self.tokens.get(i.saturating_add(1)),
-                Some(Token::Punct('('))
-            );
+            let called = matches!(self.tok(i.saturating_add(1)), Some(Token::Punct('(')));
             if !called && (self.peek_is_scope_var_at(i) || self.peek_is_scope_record_at(i)) {
                 self.sink_mark(i, super::colref_sink::Role::SequenceExpr);
             }
@@ -23853,7 +23842,7 @@ impl Parser<'_> {
     fn alter_column_is_type_change(&self) -> bool {
         self.peek_contextual_keyword("TYPE")
             || (self.peek_contextual_keyword("SET")
-                && matches!(self.tokens.get(self.pos + 1), Some(Token::Ident(s)) if s.eq_ignore_ascii_case("DATA")))
+                && matches!(self.tok(self.pos + 1), Some(Token::Ident(s)) if s.eq_ignore_ascii_case("DATA")))
     }
 
     /// `ALTER COLUMN <col>` 直後が IDENTITY 列の操作（`ADD GENERATED`／`SET GENERATED`／
@@ -24886,8 +24875,7 @@ pub(crate) fn looks_like_join(tokens: &[Token]) -> bool {
 /// `FROM` 直後（`idx`）から見て、`<ident> [[AS] <alias>] (JOIN...|,)` の並びかどうかを
 /// 判定する（[`looks_like_join`] 参照）。
 pub(super) fn from_clause_starts_join(tokens: &[Token], idx: usize) -> bool {
-    // 引用付きの値関数予約語名（`"current_date"` 等）は QuotedNull で残るため、
-    // 表名・別名位置では識別子として受理する（Issue #1586）。
+    // 引用付きの `"null"` 等は QuotedNull で残るため、表名・別名位置では識別子として受理する。
     if !matches!(
         tokens.get(idx),
         Some(Token::Ident(_) | Token::QuotedNull(_))
@@ -25199,24 +25187,20 @@ impl<'a> Parser<'a> {
         )?))
     }
 
-    /// 列名 1 語だけのキーか（直後がキーの終端）。引用なしの SQL 値関数（`CURRENT_DATE` 等）は
-    /// 列名ではなく式として読む。
+    /// 列名 1 語だけのキーか（直後がキーの終端）。
     fn peek_is_bare_join_key(&self) -> bool {
-        if matches!(self.peek(), Some(Token::Ident(w))
-            if !self.quoted_null.contains(&self.pos)
-                && ValueFunctionKind::from_keyword(w).is_some())
-        {
+        if self.is_value_function_keyword_at(self.pos) {
             return false;
         }
         matches!(
             self.peek(),
             Some(Token::Ident(_) | Token::QuotedBoolWord(_) | Token::QualifiedIdent { .. })
-        ) && is_join_key_end(self.tokens.get(self.pos.saturating_add(1)))
+        ) && is_join_key_end(self.tok(self.pos.saturating_add(1)))
     }
 
     /// キー全体が `<集計名> ( * | <列参照> )` だけか。
     fn peek_is_single_aggregate_key(&self) -> bool {
-        let at = |i: usize| self.tokens.get(self.pos.saturating_add(i));
+        let at = |i: usize| self.tok(self.pos.saturating_add(i));
         matches!(at(0), Some(Token::Ident(name)) if is_aggregate_function_name(name))
             && matches!(at(1), Some(Token::Punct('(')))
             && matches!(
@@ -25537,7 +25521,7 @@ impl<'a> Parser<'a> {
         if !is_column {
             return false;
         }
-        match self.tokens.get(self.pos.saturating_add(1)) {
+        match self.tok(self.pos.saturating_add(1)) {
             None => true,
             // `)` は行値代入 `(a, b) = (u.x, u.y)` の要素の終端（Issue #3296）。
             Some(Token::Punct(',' | ';' | ')')) => true,
@@ -25858,7 +25842,7 @@ fn parse_join_select_list(p: &mut Parser<'_>) -> Result<JoinSelectList, SqlSurfa
         let is_aggregate_call = matches!(
             p.peek(),
             Some(Token::Ident(name)) if is_aggregate_function_name(name)
-        ) && matches!(p.tokens.get(p.pos + 1), Some(Token::Punct('(')));
+        ) && matches!(p.tok(p.pos + 1), Some(Token::Punct('(')));
         if is_aggregate_call {
             has_aggregate = true;
             items.push(parse_join_aggregate_item(p)?);
@@ -26215,7 +26199,7 @@ fn parse_join_where_atom(
 /// 直後が「被演算子の始まり」（`(`・列参照・真偽語・リテラル）のときだけ否定演算子とみなし、
 /// それ以外（演算子・`IS`・`AND`／`OR`・`)`・句境界の `USING`／`ORDER`／`LIMIT`・`RETURNING`・終端）は列名とする。
 fn join_not_is_column(p: &Parser<'_>) -> bool {
-    let operand_start = match p.tokens.get(p.pos.saturating_add(1)) {
+    let operand_start = match p.tok(p.pos.saturating_add(1)) {
         Some(Token::Punct('(')) => true,
         Some(
             Token::QualifiedIdent { .. }
@@ -26316,17 +26300,14 @@ fn parse_join_where_leaf_expr(
     }
     if cap.dml_leaves
         && matches!(
-            p.tokens.get(p.pos),
+            p.tok(p.pos),
             Some(Token::Ident(_) | Token::QualifiedIdent { .. })
         )
         && matches!(
-            p.tokens.get(p.pos.saturating_add(1)),
+            p.tok(p.pos.saturating_add(1)),
             Some(Token::Ident(w)) if w.eq_ignore_ascii_case("IN")
         )
-        && matches!(
-            p.tokens.get(p.pos.saturating_add(2)),
-            Some(Token::Punct('('))
-        )
+        && matches!(p.tok(p.pos.saturating_add(2)), Some(Token::Punct('(')))
         && p.signed_number_at(p.pos.saturating_add(3))
     {
         let column = p.parse_join_colref()?;
@@ -26364,8 +26345,8 @@ fn parse_join_where_leaf_expr(
 
 /// `pos` から整数リテラル（`-` は任意。小数・指数は含まない）が始まるか。
 fn integer_literal_at(p: &Parser<'_>, pos: usize) -> bool {
-    let digits = match p.tokens.get(pos) {
-        Some(Token::Punct('-')) => p.tokens.get(pos.saturating_add(1)),
+    let digits = match p.tok(pos) {
+        Some(Token::Punct('-')) => p.tok(pos.saturating_add(1)),
         other => other,
     };
     matches!(digits, Some(Token::Number(n)) if n.bytes().all(|b| b.is_ascii_digit()))
@@ -26373,7 +26354,7 @@ fn integer_literal_at(p: &Parser<'_>, pos: usize) -> bool {
 
 /// `pos + n` から `(current_schemas(` が始まるか（添字形の先頭）。
 fn starts_schema_fn_subscript(p: &Parser<'_>, n: usize) -> bool {
-    let at = |m: usize| p.tokens.get(p.pos.saturating_add(n).saturating_add(m));
+    let at = |m: usize| p.tok(p.pos.saturating_add(n).saturating_add(m));
     matches!(at(0), Some(Token::Punct('(')))
         && matches!(at(1), Some(Token::Ident(x)) if x.eq_ignore_ascii_case("current_schemas"))
         && matches!(at(2), Some(Token::Punct('(')))
@@ -26381,7 +26362,7 @@ fn starts_schema_fn_subscript(p: &Parser<'_>, n: usize) -> bool {
 
 /// `pos + n` が列参照か。裸の `true`・`false`・`null` はキーワードなので、同じ名前の列として読まない。
 fn is_join_column_at(p: &Parser<'_>, n: usize) -> bool {
-    match p.tokens.get(p.pos.saturating_add(n)) {
+    match p.tok(p.pos.saturating_add(n)) {
         Some(Token::Ident(w)) => !["true", "false", "null"]
             .iter()
             .any(|k| w.eq_ignore_ascii_case(k)),
@@ -26472,7 +26453,7 @@ fn parse_join_schema_fn_leaf(
     p: &mut Parser<'_>,
     allow_ne: bool,
 ) -> Result<Option<(JoinWherePredicate, bool)>, SqlSurfaceError> {
-    let at = |n: usize| p.tokens.get(p.pos.saturating_add(n));
+    let at = |n: usize| p.tok(p.pos.saturating_add(n));
     let word =
         |n: usize, w: &str| matches!(at(n), Some(Token::Ident(x)) if x.eq_ignore_ascii_case(w));
     let paren = |n: usize| matches!(at(n), Some(Token::Punct('(')));
@@ -26552,10 +26533,7 @@ fn parse_join_schema_fn_reversed(
     };
     let ne = allow_ne
         && matches!(p.peek(), Some(Token::Punct('<')))
-        && matches!(
-            p.tokens.get(p.pos.saturating_add(1)),
-            Some(Token::Punct('>'))
-        );
+        && matches!(p.tok(p.pos.saturating_add(1)), Some(Token::Punct('>')));
     let op = if ne {
         p.advance();
         BinOp::Eq
@@ -26607,7 +26585,7 @@ fn parse_join_where_leaf_ext(
     cap: &LeafCap,
     negated: bool,
 ) -> Result<JoinWhereExpr, SqlSurfaceError> {
-    let at = |p: &Parser<'_>, n: usize| p.tokens.get(p.pos.saturating_add(n)).cloned();
+    let at = |p: &Parser<'_>, n: usize| p.tok(p.pos.saturating_add(n)).cloned();
     let word_at = |p: &Parser<'_>, n: usize, w: &str| matches!(at(p, n), Some(Token::Ident(x)) if x.eq_ignore_ascii_case(w));
     let is_col = matches!(
         at(p, 0),
@@ -26687,14 +26665,14 @@ fn parse_join_where_leaf_ext(
 
 /// `pos + off` から `[NOT] TRUE|FALSE|UNKNOWN` が続くか。
 fn join_is_bool_test_at(p: &Parser<'_>, off: usize) -> bool {
-    let kw = |n: usize| match p.tokens.get(p.pos.saturating_add(n)) {
+    let kw = |n: usize| match p.tok(p.pos.saturating_add(n)) {
         Some(Token::Ident(w)) => ["TRUE", "FALSE", "UNKNOWN"]
             .iter()
             .any(|k| w.eq_ignore_ascii_case(k)),
         _ => false,
     };
     let is_not = matches!(
-        p.tokens.get(p.pos.saturating_add(off)),
+        p.tok(p.pos.saturating_add(off)),
         Some(Token::Ident(w)) if w.eq_ignore_ascii_case("NOT")
     );
     kw(if is_not { off.saturating_add(1) } else { off })
@@ -27922,7 +27900,7 @@ fn parse_set_branch(
     // `GROUP BY`／`USING PLAN`／`DISTINCT` は集合演算の文法上どの位置にも現れ得ず、拒否しなくても
     // 同じ理由で最終的に `42601` に落ちるが、早期に拒否した方が構造的に読みやすいため明示的に残す。
     let has_group_by = matches!(p.peek(), Some(Token::Ident(name)) if name.eq_ignore_ascii_case("GROUP"))
-        && matches!(p.tokens.get(p.pos + 1), Some(Token::Keyword(Keyword::By)));
+        && matches!(p.tok(p.pos + 1), Some(Token::Keyword(Keyword::By)));
     if has_group_by || p.peek_ident_matches("USING") || p.peek_ident_matches("DISTINCT") {
         return Err(SqlSurfaceError::unsupported(
             "GROUP BY/USING PLAN/DISTINCT are not allowed inside a set operation branch",
@@ -28144,7 +28122,8 @@ fn expr_ends_operand(t: &Token) -> bool {
         | Token::QualifiedIdent { .. }
         | Token::QuotedBoolWord(_)
         | Token::QuotedNull(_)
-        | Token::SessionValue(_) => true,
+        | Token::SessionValue(_)
+        | Token::TimeValue(_) => true,
         Token::Punct(c) => matches!(c, ')' | ']'),
         _ => false,
     }
@@ -28384,6 +28363,7 @@ fn has_top_level_having_clause(tokens: &[Token]) -> bool {
                     Some(Token::Ident(prev)) => !prev.eq_ignore_ascii_case("AS"),
                     Some(
                         Token::Number(_)
+                        | Token::TimeValue(_)
                         | Token::StringLiteral(_)
                         | Token::Param(_)
                         | Token::Punct(')'),
@@ -28398,6 +28378,7 @@ fn has_top_level_having_clause(tokens: &[Token]) -> bool {
                         Token::Number(_)
                         | Token::StringLiteral(_)
                         | Token::QuotedBoolWord(_)
+                        | Token::TimeValue(_)
                         | Token::Param(_)
                         | Token::Punct('(' | '-' | '+'),
                     ) => true,
@@ -29012,7 +28993,7 @@ fn parse_select_shape_body(
     // `HYBRID_RRF`）以外はスカラー関数呼び出しの式キー（`ORDER BY lower(lang)`）として
     // スカラー経路へ回す。未知の関数名は束縛段が拒否する。
     let is_vector_ranking = match p.peek() {
-        Some(Token::Ident(name)) => match p.tokens.get(p.pos + 1) {
+        Some(Token::Ident(name)) => match p.tok(p.pos + 1) {
             Some(Token::DistanceOp(_)) => true,
             Some(Token::Punct('(')) => is_allowed_order_by_function_name(name),
             _ => false,
@@ -30971,7 +30952,7 @@ impl Parser<'_> {
     /// 位置 `i` のトークンを返す。元が引用付き識別子だった `Ident` は [`Token::QuotedNull`] の印へ戻す
     /// （`Parser::new` が `Ident` へ潰した引用情報を、標準形の本体の検査・描画へ引き継ぐ。Issue #2219）。
     fn requoted_token_at(&self, i: usize) -> Option<Token> {
-        let tok = self.tokens.get(i)?;
+        let tok = self.tok(i)?;
         Some(match tok {
             Token::Ident(s) if self.quoted_null.binary_search(&i).is_ok() => {
                 Token::QuotedNull(s.clone())
@@ -36317,10 +36298,7 @@ pub(crate) fn parse_check_predicate_text(
 ) -> Result<Vec<WherePredicate>, SqlSurfaceError> {
     // 引用付き `"null"` の列参照を保存本文から復元できるよう、引用付き NULL を区別する字句解析を使う
     // （単純 CASE の被演算子・比較値は NULL リテラルを許すため。Issue #3279）。
-    let mut tokens = lexer::tokenize_stored_expression(sql)?;
-    // 旧版は時刻キーワード名の列参照を引用なしで保存した。CHECK は値関数を禁止しているため、
-    // 保存本文中の未引用の予約語は旧形式の列参照として復元する（書き込み不能化を防ぐ）。
-    lexer::requote_legacy_value_function_columns(&mut tokens);
+    let tokens = lexer::tokenize_stored_check(sql)?;
     let mut p = Parser::new(&tokens);
     let predicates = p.parse_where()?;
     p.expect_end_of_statement()?;
@@ -42559,6 +42537,7 @@ mod tests {
     /// 時刻値関数の `DEFAULT`（SQL-37・TABLE-16・Issue #1587）。単独形だけを時刻 DEFAULT として
     /// 受理し、複合式・入れ子・未対応の関数は従来どおり拒否する。
     #[test]
+    // intentional: docs/design/datetime-scalar-functions.md
     fn time_function_default_accepts_only_standalone_forms() {
         use crate::catalog::TimeDefault;
         let parse = |sql: &str| {
@@ -42622,7 +42601,7 @@ mod tests {
         ] {
             assert_eq!(parse(sql).unwrap_err().wire_code(), code, "{sql}");
         }
-        // 引用付き識別子は時刻 DEFAULT にしない（定数式経路が従来どおり拒否する）。
+        // 引用付き識別子は時刻 DEFAULT にしない（列名として扱い、定数式経路が拒否する）。
         let marked =
             crate::sql::lexer::tokenize_marked("DEFAULT \"current_timestamp\"").expect("tokenize");
         assert_eq!(
@@ -42630,7 +42609,7 @@ mod tests {
                 .parse_column_constraints()
                 .unwrap_err()
                 .wire_code(),
-            "42601"
+            "42703"
         );
     }
 
@@ -47470,12 +47449,11 @@ mod tests {
         let tokens = lexer::tokenize_marked("SELECT events.current_date FROM events").expect("lex");
         let normalized = super::super::qualified_column::normalize_single_table_qualifiers(&tokens)
             .expect("normalize");
+        // 修飾を外した後も名前のトークンで、値の語にならない。
         assert!(normalized
             .iter()
-            .any(|t| matches!(t, Token::QuotedNull(n) if n == "current_date")));
-        assert!(!normalized
-            .iter()
             .any(|t| matches!(t, Token::Ident(n) if n == "current_date")));
+        assert!(!normalized.iter().any(|t| matches!(t, Token::TimeValue(_))));
     }
 
     /// SQL-37・Issue #1586（PR #2382 指摘）: 引用付き値関数予約語名の表名・別名でも

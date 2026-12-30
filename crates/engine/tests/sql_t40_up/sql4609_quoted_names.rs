@@ -16,6 +16,15 @@ const NAMES: [&str; 5] = [
     "current_catalog",
 ];
 
+/// 日時の値を返す語（Issue #4636）。
+pub(crate) const TIME_NAMES: [&str; 5] = [
+    "current_date",
+    "current_time",
+    "current_timestamp",
+    "localtime",
+    "localtimestamp",
+];
+
 const PLAIN: &str = "plain_u";
 
 /// 名前の綴りは `?` にそろえ、名前の長さで変わる字句エラーの位置は落とす。
@@ -49,8 +58,8 @@ fn script(name: &str, label: &str, statements: &[&str]) -> Vec<String> {
         .collect()
 }
 
-/// 5 語の結果が対照と一致し、対照がすべて成功することを確かめる。`{n}` を含まない準備の文も成功を求める。
-fn assert_same_as_plain(label: &str, statements: &[&str]) {
+/// 各語の結果が対照と一致し、対照がすべて成功することを確かめる。`{n}` を含まない準備の文も成功を求める。
+pub(crate) fn assert_same_as_plain(label: &str, statements: &[&str]) {
     let control = script(PLAIN, &format!("sql4609-{label}-plain"), statements);
     let mut bad = Vec::new();
     for (sql, got) in statements.iter().zip(&control) {
@@ -58,7 +67,7 @@ fn assert_same_as_plain(label: &str, statements: &[&str]) {
             bad.push(format!("control: {sql} => {got}"));
         }
     }
-    for name in NAMES {
+    for name in NAMES.into_iter().chain(TIME_NAMES) {
         let got = script(name, &format!("sql4609-{label}-{name}"), statements);
         for ((sql, got), want) in statements.iter().zip(&got).zip(&control) {
             if got != want {
@@ -408,7 +417,7 @@ fn column_privileges_follow_the_quoted_name() {
         .map(|(id, sql)| role(id, sql))
         .collect()
     };
-    for name in std::iter::once(PLAIN).chain(NAMES) {
+    for name in std::iter::once(PLAIN).chain(NAMES).chain(TIME_NAMES) {
         assert_eq!(
             codes(name),
             ["42501", "ok", "ok", "42501", "ok", "ok", "42501"],
@@ -429,7 +438,7 @@ fn variables_with_the_name_of_a_column_are_ambiguous() {
         "SELECT t FROM c",
         "SELECT {n} FROM {n}",
     ];
-    for name in std::iter::once(PLAIN).chain(NAMES) {
+    for name in std::iter::once(PLAIN).chain(NAMES).chain(TIME_NAMES) {
         let got = script(name, &format!("sql4609-ambiguous-{name}"), &WORLD);
         assert!(!got.iter().take(2).any(|g| is_error(g)), "{name}: {got:?}");
         let codes: Vec<&str> = got.iter().skip(2).filter_map(|g| g.get(..5)).collect();
@@ -488,7 +497,7 @@ fn exported_ddl_restores_the_same_definitions() {
         .expect("export");
         out
     };
-    for name in std::iter::once(PLAIN).chain(NAMES) {
+    for name in std::iter::once(PLAIN).chain(NAMES).chain(TIME_NAMES) {
         let q = format!("\"{name}\"");
         let (core, _g) = new_core(&format!("sql4609-export-{name}"));
         let mut s = session_for("alice");
@@ -578,7 +587,7 @@ fn quoted_identity_words_infer_parameters_like_ordinary_names() {
     };
     let control = run_all(PLAIN);
     assert!(control.iter().all(|l| !l.contains("|")), "{control:#?}");
-    for name in NAMES {
+    for name in NAMES.into_iter().chain(TIME_NAMES) {
         assert_eq!(run_all(name), control, "{name}");
     }
 }
@@ -599,7 +608,7 @@ fn standard_function_bodies_read_the_quoted_names() {
     ];
     for route in ["autocommit", "transaction", "extended"] {
         let mut plain: Option<Vec<String>> = None;
-        for name in std::iter::once(PLAIN).chain(NAMES) {
+        for name in std::iter::once(PLAIN).chain(NAMES).chain(TIME_NAMES) {
             let q = format!("\"{name}\"");
             let (core, _g) = new_core(&format!("sql4609-standard-{route}-{name}"));
             let mut s = session_for("alice");

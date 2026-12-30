@@ -131,10 +131,7 @@ fn parse_roles(p: &mut Parser<'_>) -> Result<Vec<PolicyRoleSpec>, SqlSurfaceErro
         // （`USING (` / `WITH CHECK`）。引用付きの `"using"`・`"with"` は後続が `(`・`CHECK` にならないので
         // ロール名として名前解決へ渡る。
         let clause_start = (p.peek_ident_matches("USING")
-            && matches!(
-                p.tokens.get(p.pos.saturating_add(1)),
-                Some(Token::Punct('('))
-            ))
+            && matches!(p.tok(p.pos.saturating_add(1)), Some(Token::Punct('('))))
             || (p.peek_ident_matches("WITH") && p.peek_ident_matches_at(1, "CHECK"));
         if clause_start {
             return Err(SqlSurfaceError::unsupported(

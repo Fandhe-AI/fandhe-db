@@ -216,7 +216,7 @@ pub(crate) fn precheck_index_tokens(
                     },
                 ));
             }
-            Token::Ident(name)
+            Token::Ident(name) | Token::TimeValue(name)
                 if matches!(tokens.get(i.saturating_add(1)), Some(Token::Punct('('))) =>
             {
                 let open = i.saturating_add(1);
