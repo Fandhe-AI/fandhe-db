@@ -199,6 +199,7 @@ mod sql4343_acl_subject_extended_after_ddl;
 mod sql4363_select_sequence_order_limit;
 mod sql4533_array_subquery;
 mod sql4533_srf_call_forms;
+mod sql4533_window_expr;
 mod sql4587_ctas_sequence;
 mod sql4587_explain_copy_sequence;
 mod sql4587_insert_select_sequence;
