@@ -85,6 +85,53 @@ fn a_registered_rebuild_is_skipped_when_it_would_exhaust_the_time() {
     assert_eq!(advance(20_000), 0, "postponed");
 }
 
+/// 文の期限が短い無関係な Tx は、Tx の上限が長くても、登録された作り直しに期限を使われない。
+#[test]
+fn a_registered_rebuild_is_skipped_under_a_short_statement_deadline() {
+    let (_g, path) = stuck("uniq-limits-statement");
+    run(&path, &["CREATE TABLE other (id INT PRIMARY KEY)"]);
+    let core = limited(&path);
+    let failed = try_txn(&core, "t1", &["BEGIN", INSERT, "COMMIT"]);
+    assert_eq!(failed, Err("54000".to_string()));
+    let _delay = RowDelay::set(60);
+    let mut succeeded = 0;
+    for id in 0..20 {
+        let insert = format!("INSERT INTO other (id) VALUES ({id})");
+        let deadline =
+            crate::interrupt::StatementDeadline::after(Instant::now(), Duration::from_millis(30));
+        let _scope = crate::interrupt::DeadlineScope::install(deadline);
+        let (result, steps) = count_steps(&core, || {
+            try_txn(&core, "t1", &["BEGIN", &insert, "COMMIT"])
+        });
+        assert_eq!(steps, 0, "{result:?}");
+        succeeded += usize::from(result.is_ok());
+    }
+    // 遅い機械では 30 ms に収まらない回もあるので、全部の成功は求めない。
+    assert!(succeeded > 0);
+}
+
+/// 1 commit 分の作り直しが文の期限より長くても、自動コミットの文は再試行のたびに進み、有限回で通る。
+#[test]
+fn an_autocommit_statement_makes_progress_under_a_short_deadline() {
+    let (_g, path) = stuck("uniq-limits-autocommit");
+    let core = limited(&path);
+    // 1 commit 分は 4 行以上（64 ms 以上）で、時間で切らなければ必ず期限を超える。
+    let _delay = RowDelay::set(16);
+    let mut failures = 0;
+    loop {
+        let deadline =
+            crate::interrupt::StatementDeadline::after(Instant::now(), Duration::from_millis(50));
+        let _scope = crate::interrupt::DeadlineScope::install(deadline);
+        match exec(&core, "t1", INSERT) {
+            Ok(()) => break,
+            Err(code) => assert_eq!(code, "57014"),
+        }
+        failures += 1;
+        assert!(failures < 200, "no progress");
+    }
+    assert!(failures > 0);
+}
+
 /// 分割実行の DML は、作り直しの間も文の期限で止まり、進んだ分から再開できる。
 #[test]
 fn a_partitioned_update_stops_at_its_deadline_during_the_rebuild() {
