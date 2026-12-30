@@ -11471,11 +11471,11 @@ impl EngineCore {
             }) {
                 return Err(crate::sql::allowlist::SqlSurfaceError::UndefinedParameter { param });
             }
-            // 簡易クエリの `begin_copy`（[`tokenize`]）と同じ字句で検証する。名前の位置の引用付きの語は `Ident`、
-            // 値の位置の `"true"`・`"false"`・`"null"` と値関数名は列参照の印を保つ。
+            // 簡易クエリの `begin_copy`（[`tokenize_resolved_with_pre`]）と同じ字句で検証する。名前の位置の引用付きの
+            // 語は `Ident`、値の位置の `"true"`・`"false"`・`"null"` と値関数名は列参照の印を保つ。
             //
-            // [`tokenize`]: crate::sql::lexer::tokenize
-            let copy_tokens = crate::sql::lexer::demote_to_plain(tokens.clone());
+            // [`tokenize_resolved_with_pre`]: crate::sql::relation_name::tokenize_resolved_with_pre
+            let copy_tokens = crate::sql::allowlist::plain_tokens(tokens.clone());
             // 明示 Tx の再 Parse（`read_snap` あり）では、読み取りの `COPY TO` の宛先を `BEGIN` 時点の
             // スナップショットで検証する（名前解決と同じ読み取り源。簡易クエリの `begin_copy` と同じ規則で、
             // `COPY FROM`〔書き込み〕は最新のカタログ。Issue #2403）。

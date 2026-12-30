@@ -431,3 +431,36 @@ fn legacy_literal_pairs_keep_the_column_reference() {
         }
     }
 }
+
+/// `COPY (SELECT ...)` も、問い合わせと同じ規則で引用付きの `"case"` を `CASE` 式と読まない（簡易・拡張クエリ）。
+#[test]
+fn quoted_case_is_not_a_case_expression_in_copy() {
+    let path = unique_db_path("sql4620-copy-case");
+    let _g = CleanupGuard(path.clone());
+    let core = open(&path);
+    let sql = "CREATE TABLE c (id BIGINT PRIMARY KEY, \"case\" INTEGER)";
+    assert_eq!(run(&core, sql), "ok");
+    let ctx = PolicyContext::with_visibilities("tenant-a", [Visibility::Public]).expect("tenant");
+    let mut s = SessionState::default();
+    assert!(s.bind_resolution_tenant("tenant-a"));
+    for (item, want) in [
+        ("\"case\" id WHEN 1 THEN 2 END", "42601"),
+        (
+            "CASE id WHEN 9 THEN 0 ELSE \"case\" id WHEN 1 THEN 2 END END",
+            "42601",
+        ),
+        ("CASE id WHEN 1 THEN 2 END", "ok"),
+        ("CASE \"case\" WHEN 1 THEN \"case\" WHEN 2 THEN 3 END", "ok"),
+        ("\"case\"", "ok"),
+    ] {
+        let sql = format!("COPY (SELECT {item} FROM c) TO STDOUT");
+        let code = |e: crate::sql::allowlist::SqlSurfaceError| e.wire_code().to_string();
+        let simple = core
+            .begin_copy(&ctx, &s, &sql)
+            .map_or_else(code, |_| "ok".to_string());
+        let extended = core
+            .parse_sql_prepared(&sql)
+            .map_or_else(code, |_| "ok".to_string());
+        assert_eq!((simple.as_str(), extended.as_str()), (want, want), "{sql}");
+    }
+}

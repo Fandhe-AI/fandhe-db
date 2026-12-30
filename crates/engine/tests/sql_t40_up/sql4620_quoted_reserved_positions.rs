@@ -341,3 +341,93 @@ fn bare_boolean_words_in_row_comparisons_are_literals_beside_a_column() {
         run_script(&ROW_LITERALS.replace("{b}", word), &[word]);
     }
 }
+
+/// 裸の `CASE` の内側に書いた引用付きの `"case"`。PostgreSQL 17 は `42601` で、内側も `CASE` 式と読むと行を書いたり
+/// 消したりする。文ごとに、拒否の後に行が残ることも見る。
+const NESTED_CASE_HEADS: &str = r#"
+-- nested heads
+CREATE TABLE g (id bigint PRIMARY KEY, n int, {w} int) => ok
+INSERT INTO g VALUES (1, 3, 1), (2, 4, 2) => ok
+SELECT CASE n WHEN 3 THEN 1 ELSE {w} n WHEN 4 THEN 2 END END FROM g => 42601
+SELECT CASE WHEN n = 3 THEN 1 ELSE {w} n WHEN 4 THEN 2 END END FROM g => 42601
+SELECT CASE WHEN n = 3 THEN 1 ELSE {w} WHEN n = 4 THEN 2 END END FROM g => 42601
+SELECT CASE {w} n WHEN 3 THEN 1 END WHEN 1 THEN 9 END FROM g => 42601
+SELECT CASE {w} WHEN n = 3 THEN 1 END WHEN 1 THEN 9 END FROM g => 42601
+SELECT CASE WHEN n = 3 THEN {w} n WHEN 3 THEN 8 END END FROM g => 42601
+SELECT CASE WHEN n = 3 THEN {w} n WHEN 3 THEN 8 END ELSE 0 END FROM g => 42601
+SELECT CASE WHEN n = 3 THEN {w} WHEN n = 4 THEN 7 END END FROM g => 42601
+SELECT CASE WHEN {w} n WHEN 3 THEN 1 END = 1 THEN 8 END FROM g => 42601
+SELECT CASE n WHEN {w} n WHEN 3 THEN 3 END THEN 8 END FROM g => 42601
+SELECT CASE WHEN n = 3 THEN coalesce({w} n WHEN 3 THEN 8 END, 1) END FROM g => 42601
+SELECT {w} n = 3 AND id = 1 WHEN true THEN 1 END FROM g => 42601
+EXPLAIN SELECT BAD FROM g => 42601
+CREATE TABLE g2 AS SELECT id, BAD AS q FROM g => 42601
+CREATE VIEW gv AS SELECT id, BAD AS q FROM g => 42601
+INSERT INTO g (id, n) SELECT id + 10, BAD FROM g => 42601
+EXPLAIN ANALYZE INSERT INTO g (id, n) SELECT id + 10, BAD FROM g => 42601
+SELECT id, n FROM g ORDER BY id => rows 1,3 | 2,4
+MERGE INTO g USING (SELECT BAD AS z FROM g WHERE id = 2) s ON s.z = g.id WHEN MATCHED THEN DELETE => 42601
+SELECT id FROM g ORDER BY id => rows 1 | 2
+EXPLAIN ANALYZE MERGE INTO g USING (SELECT BAD AS z FROM g WHERE id = 2) s ON s.z = g.id WHEN MATCHED THEN DELETE => 42601
+EXPLAIN (ANALYZE) MERGE INTO g USING (SELECT BAD AS z FROM g WHERE id = 2) s ON s.z = g.id WHEN MATCHED THEN DELETE => 42601
+SELECT id FROM g ORDER BY id => rows 1 | 2
+MERGE INTO g USING (SELECT id AS z FROM g WHERE id = BAD) s ON s.z = g.id WHEN MATCHED THEN DELETE => 42601
+DELETE FROM g WHERE id IN (SELECT BAD FROM g) => 42601
+DELETE FROM g WHERE id = BAD => 42601
+UPDATE g SET n = 50 WHERE id IN (SELECT BAD FROM g) => 42601
+UPDATE g SET n = BAD => 42601
+WITH c AS (SELECT BAD AS z FROM g) DELETE FROM g USING c WHERE c.z = g.id => 42601
+SELECT id, n FROM g ORDER BY id => rows 1,3 | 2,4
+"#;
+
+#[test]
+fn quoted_case_inside_a_bare_case_is_not_a_case_expression() {
+    run_script(
+        &NESTED_CASE_HEADS.replace(
+            "BAD",
+            "CASE n WHEN 99 THEN 1 ELSE {w} n WHEN 4 THEN 2 END END",
+        ),
+        &["case"],
+    );
+}
+
+/// 列 `"case"` を `CASE` 式の中や隣で使う正しい文は、普通の名前の列と同じ結果になる。
+const CASE_COLUMNS: &str = r#"
+-- columns beside case expressions
+CREATE TABLE g (id bigint PRIMARY KEY, n int, {w} int, "end" int, "then" int, "when" int) => ok
+INSERT INTO g VALUES (1, 3, 1, 10, 30, 20), (2, 4, 2, 11, 31, 21) => ok
+SELECT CASE WHEN n = 3 THEN {w} WHEN n = 4 THEN 7 END FROM g ORDER BY id => rows 1 | 7
+SELECT CASE n WHEN 3 THEN {w} WHEN 4 THEN 7 END FROM g ORDER BY id => rows 1 | 7
+SELECT CASE {w} WHEN 1 THEN 10 WHEN 2 THEN {w} + 1 END FROM g ORDER BY id => rows 10 | 3
+SELECT CASE n WHEN 3 THEN {w} - 1 WHEN 4 THEN {w} * 2 END FROM g ORDER BY id => rows 0 | 4
+SELECT CASE n WHEN 3 THEN CASE id WHEN 1 THEN {w} END END FROM g ORDER BY id => rows 1 | -
+SELECT CASE n WHEN 3 THEN "end" ELSE {w} END FROM g ORDER BY id => rows 10 | 2
+SELECT CASE n WHEN 3 THEN {w} ELSE "end" END FROM g ORDER BY id => rows 1 | 11
+SELECT CASE n WHEN 3 THEN "then" ELSE {w} END FROM g ORDER BY id => rows 30 | 2
+SELECT CASE n WHEN 3 THEN "when" ELSE {w} END FROM g ORDER BY id => rows 20 | 2
+SELECT CASE WHEN {w} = "end" THEN 1 ELSE "end" END FROM g ORDER BY id => rows 10 | 11
+SELECT CASE n WHEN 3 THEN {w} END AS end FROM g ORDER BY id => rows 1 | -
+SELECT n AS case, {w} FROM g ORDER BY id => rows 3,1 | 4,2
+SELECT {w} FROM g "end" ORDER BY id => rows 1 | 2
+SELECT id FROM g WHERE {w} = 1 AND "end" = 10 => rows 1
+SELECT id FROM g WHERE CASE WHEN n = 3 THEN {w} ELSE 0 END = 1 ORDER BY {w} => rows 1
+CREATE VIEW v AS SELECT id, CASE {w} WHEN 1 THEN 10 ELSE 0 END AS p, CASE WHEN n = 3 THEN {w} WHEN n = 4 THEN 7 END AS q FROM g => ok
+CREATE FUNCTION f1() RETURNS bigint LANGUAGE sql AS 'SELECT count(*) FROM g WHERE CASE {w} WHEN 1 THEN 10 END = 10' => ok
+CREATE FUNCTION f2() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(*) FROM g WHERE CASE {w} WHEN 1 THEN 10 END = 10; END => ok
+SELECT f1() => rows 1
+SELECT f2() => rows 1
+CREATE TABLE c (id bigint PRIMARY KEY, {w} int, z int GENERATED ALWAYS AS (CASE {w} WHEN 1 THEN 10 ELSE 0 END) STORED, CHECK (CASE {w} WHEN 3 THEN 1 ELSE 0 END = 0)) => ok
+@reopen
+SELECT id, p, q FROM v ORDER BY id => rows 1,10,1 | 2,0,7
+INSERT INTO c (id, {w}) VALUES (1, 1), (2, 2) => ok
+INSERT INTO c (id, {w}) VALUES (3, 3) => 23514
+SELECT id, z FROM c ORDER BY id => rows 1,10 | 2,0
+UPDATE g SET n = CASE {w} WHEN 1 THEN 33 ELSE n END => ok
+MERGE INTO g USING (SELECT CASE {w} WHEN 2 THEN 2 END AS z FROM g) s ON s.z = g.id WHEN MATCHED THEN DELETE => ok
+SELECT id, n FROM g => rows 1,33
+"#;
+
+#[test]
+fn quoted_case_columns_work_beside_case_expressions() {
+    run_script(CASE_COLUMNS, &["case"]);
+}

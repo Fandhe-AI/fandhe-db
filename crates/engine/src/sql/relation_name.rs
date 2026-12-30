@@ -1283,7 +1283,8 @@ pub(crate) fn tokenize_resolved_with_pre(
     let tokens = if marked {
         crate::sql::lexer::tokenize_marked(sql)?
     } else {
-        crate::sql::lexer::tokenize(sql)?
+        // `CASE` 式の頭の位置の `"case"` だけは印を残し、裸の `CASE` と読まない。
+        crate::sql::allowlist::plain_tokens(crate::sql::lexer::tokenize_marked(sql)?)
     };
     // 標準 SQL の行数制限句（`FETCH FIRST n ROWS ONLY` 等）を正規形へ書き換える（Issue #1793）。
     let mut tokens = crate::sql::fetch_clause::normalize_statement_tokens(tokens)?;
