@@ -25,7 +25,7 @@ fn identifiers_are_always_double_quoted() {
 }
 
 #[test]
-// intentional: docs/design/logical-dump.md
+// intentional: docs/design/datetime-scalar-functions.md
 fn identifiers_the_lexer_cannot_read_back_are_refused() {
     // 二重引用符・空白・記号・予約語・引用すると意味が変わる語は、連結せず拒否する。
     for bad in [
