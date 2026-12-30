@@ -5293,6 +5293,8 @@ pub(crate) struct WindowSelectItem {
     /// 行はこの項目の累積器の入力からだけ除き、パーティション・peer・フレーム位置には残す。
     pub(crate) filter: Vec<WherePredicate>,
     pub(crate) alias: Option<String>,
+    /// [`ValidatedAggregate::aggregate_arith`] と同じ。
+    pub(crate) aggregate_arith: super::udf_call::ExprArith,
 }
 
 /// フレーム句のモード（SQL-64 (2)・Issue #1887）。
@@ -5835,6 +5837,36 @@ pub struct ValidatedAggregate {
     /// `GROUP BY` 句（TASK-167・SQL-14）。`None` なら TASK-166・SQL-13 の
     /// 単一行集計（既存の受理形）のまま。
     pub(crate) group_by: Option<GroupByClause>,
+    /// 集計の引数の計算と結果の型（Issue #4647）。検証は常に倍精度にし、結果列をそのまま返す文だけを
+    /// [`Statement::use_typed_aggregates`] が型付きにする。
+    pub(crate) aggregate_arith: super::udf_call::ExprArith,
+}
+
+impl Statement {
+    /// この文の結果列へそのまま出る集計を、PostgreSQL と同じ型（`bigint`・`numeric`・式の型）で計算する
+    /// （Issue #4647）。`core` が、結果をクライアントへ返す最上位の文にだけ呼ぶ。内側の問い合わせ
+    /// （派生表・CTE・部分クエリ・集合演算の枝・ほかの文の元）は、外側が列の型を前提にするため変えない。
+    pub(crate) fn use_typed_aggregates(&mut self) {
+        let typed = super::udf_call::ExprArith::Typed;
+        let windows = match self {
+            Statement::Aggregate(v) => {
+                v.aggregate_arith = typed;
+                return;
+            }
+            Statement::Scan(v) => &mut v.window_items,
+            Statement::BufferedView(v) => match &mut v.outer {
+                BufferedOuter::Aggregate(v) => {
+                    v.aggregate_arith = typed;
+                    return;
+                }
+                BufferedOuter::Rows(v) => &mut v.window_items,
+            },
+            _ => return,
+        };
+        for item in windows {
+            item.aggregate_arith = typed;
+        }
+    }
 }
 
 impl ValidatedAggregate {
@@ -8926,6 +8958,7 @@ impl<'a> Parser<'a> {
             frame,
             filter,
             alias,
+            aggregate_arith: super::udf_call::ExprArith::Float,
         })
     }
 
@@ -20030,7 +20063,7 @@ fn tokens_contain_group_by(tokens: &[Token]) -> bool {
 }
 
 /// トークン列にウィンドウ項目の目印 `) OVER (` の並びがあるか（同上）。
-fn tokens_contain_window_over(tokens: &[Token]) -> bool {
+pub(crate) fn tokens_contain_window_over(tokens: &[Token]) -> bool {
     tokens.windows(3).any(|w| {
         matches!(w[0], Token::Punct(')'))
             && matches!(&w[1], Token::Ident(name) if name.eq_ignore_ascii_case("OVER"))
@@ -26387,6 +26420,32 @@ fn parse_numeric_in_branches(
     Ok(branches)
 }
 
+/// `<列> = $n` へ NULL を束縛した葉（[`crate::sql::params::NULL_EQUALITY_MARKER`]）を、どの行にも
+/// 成立しない `<列> < <列>` として読む。等値と同じく strict なので外部結合の簡約は値を束縛した文と
+/// 変わらず、列の解決・権限・RLS も通常の葉と同じに掛かる。
+fn parse_join_null_bound_equality(
+    p: &mut Parser<'_>,
+) -> Result<Option<JoinWherePredicate>, SqlSurfaceError> {
+    let marked = matches!(
+        p.tokens.get(p.pos.saturating_add(1)),
+        Some(Token::Punct('='))
+    ) && matches!(
+        p.tokens.get(p.pos.saturating_add(2)),
+        Some(Token::Ident(w)) if w == crate::sql::params::NULL_EQUALITY_MARKER
+    );
+    if !marked {
+        return Ok(None);
+    }
+    let column = p.parse_join_colref()?;
+    p.advance(); // =
+    p.advance(); // 印
+    Ok(Some(JoinWherePredicate::ColumnCompare {
+        lhs: column.clone(),
+        op: BinOp::Lt,
+        rhs: column,
+    }))
+}
+
 /// 葉 1 個を論理木として読む。DML 専用の数値 `IN` は等価の `OR` へ脱糖する（新しい variant を
 /// 作らない）。脱糖で増える葉は、積む**前**に [`LeafCap::max`] で検査する（超過は `54000`）。
 /// 呼び出し元（[`parse_join_where_atom`]）が先頭の 1 葉分を加算するため、ここでは 2 個目以降だけ数える。
@@ -26398,6 +26457,11 @@ fn parse_join_where_leaf_expr(
 ) -> Result<JoinWhereExpr, SqlSurfaceError> {
     if cap.dml_ext {
         return parse_join_where_leaf_ext(p, leaves, cap, negated);
+    }
+    if cap.int_eq {
+        if let Some(never) = parse_join_null_bound_equality(p)? {
+            return Ok(JoinWhereExpr::Leaf(never));
+        }
     }
     if cap.schema_fn {
         if let Some((leaf, _)) = parse_join_schema_fn_leaf(p, false)? {
@@ -28485,7 +28549,12 @@ fn has_top_level_having_clause(tokens: &[Token]) -> bool {
             Token::Ident(name) if depth == 0 && name.eq_ignore_ascii_case("HAVING") && i > 0 => {
                 let prev_ends_expr = match tokens.get(i - 1) {
                     Some(Token::Ident(prev)) => !prev.eq_ignore_ascii_case("AS"),
-                    Some(Token::Number(_) | Token::StringLiteral(_) | Token::Punct(')')) => true,
+                    Some(
+                        Token::Number(_)
+                        | Token::StringLiteral(_)
+                        | Token::Param(_)
+                        | Token::Punct(')'),
+                    ) => true,
                     _ => false,
                 };
                 let next_starts_expr = match tokens.get(i + 1) {
@@ -31577,6 +31646,7 @@ fn build_aggregate_from_resolved(
             items,
             where_predicates,
             group_by,
+            aggregate_arith: super::udf_call::ExprArith::Float,
         }),
         super::view::Resolved::View {
             base_table,
@@ -31609,6 +31679,7 @@ fn build_aggregate_from_resolved(
                 items,
                 where_predicates: merged,
                 group_by,
+                aggregate_arith: super::udf_call::ExprArith::Float,
             })
         }
         // 評価後射影形ビューへの集計は [`aggregate_statement_from_resolved`] が
@@ -31865,6 +31936,7 @@ fn buffered_aggregate_outer(
             items,
             where_predicates,
             group_by,
+            aggregate_arith: super::udf_call::ExprArith::Float,
         })))
     }
 }
@@ -35141,7 +35213,7 @@ fn distinct_on_explain_unsupported() -> SqlSurfaceError {
 }
 
 /// 文の最上位（括弧の外）に `GROUP BY` があるか。サブクエリ内の `GROUP BY` は数えない。
-fn has_top_level_group_by(tokens: &[Token]) -> bool {
+pub(crate) fn has_top_level_group_by(tokens: &[Token]) -> bool {
     let mut depth = 0usize;
     tokens.windows(2).any(|w| match w {
         [Token::Punct('('), _] => {

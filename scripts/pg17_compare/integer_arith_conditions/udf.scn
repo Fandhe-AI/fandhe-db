@@ -1,0 +1,62 @@
+# 条件・集計の引数でのユーザー定義関数の結果の型（Issue #4647）。RETURNS の宣言型に従う
+Q CREATE TABLE w (id int PRIMARY KEY, a int, r real)
+Q INSERT INTO w VALUES (1, 3, 3), (2, 2, 2), (3, 9, 9)
+@pg
+Q CREATE FUNCTION fd(x double precision) RETURNS double precision LANGUAGE sql AS $f$ SELECT x $f$
+@fandhe
+Q CREATE FUNCTION fd(x double precision) RETURNS double precision AS x
+@pg
+Q CREATE FUNCTION rd(x int) RETURNS double precision LANGUAGE sql AS $f$ SELECT x $f$
+@fandhe
+Q CREATE FUNCTION rd(x int) RETURNS double precision AS x
+@pg
+Q CREATE FUNCTION rr(x int) RETURNS real LANGUAGE sql AS $f$ SELECT x $f$
+@fandhe
+Q CREATE FUNCTION rr(x int) RETURNS real AS x
+@pg
+Q CREATE FUNCTION ri(x int) RETURNS int LANGUAGE sql AS $f$ SELECT x $f$
+@fandhe
+Q CREATE FUNCTION ri(x int) RETURNS int AS x
+@pg
+Q CREATE FUNCTION rb(x int) RETURNS bigint LANGUAGE sql AS $f$ SELECT abs(x) $f$
+@fandhe
+Q CREATE FUNCTION rb(x int) RETURNS bigint AS abs(x)
+Q SELECT id FROM w WHERE fd(a) / 2 = 1 ORDER BY id
+Q SELECT sum(fd(a) / 2) FROM w
+Q SELECT id FROM w GROUP BY id HAVING sum(fd(a) / 2) = 1 ORDER BY id
+Q SELECT count(*) FILTER (WHERE fd(a) / 2 = 1) FROM w
+Q SELECT id FROM w WHERE fd(r) / 2 = 1 ORDER BY id
+Q SELECT sum(fd(r) / 2) FROM w
+Q SELECT id FROM w GROUP BY id HAVING sum(fd(r) / 2) = 1 ORDER BY id
+Q SELECT count(*) FILTER (WHERE fd(r) / 2 = 1) FROM w
+Q SELECT id FROM w WHERE rd(a) / 2 = 1 ORDER BY id
+Q SELECT sum(rd(a) / 2) FROM w
+Q SELECT id FROM w GROUP BY id HAVING sum(rd(a) / 2) = 1 ORDER BY id
+Q SELECT count(*) FILTER (WHERE rd(a) / 2 = 1) FROM w
+Q SELECT id FROM w WHERE rr(a) / 2 = 1 ORDER BY id
+Q SELECT sum(rr(a) / 2) FROM w
+Q SELECT id FROM w GROUP BY id HAVING sum(rr(a) / 2) = 1 ORDER BY id
+Q SELECT count(*) FILTER (WHERE rr(a) / 2 = 1) FROM w
+Q SELECT id FROM w WHERE ri(a) / 2 = 1 ORDER BY id
+Q SELECT sum(ri(a) / 2) FROM w
+Q SELECT id FROM w GROUP BY id HAVING sum(ri(a) / 2) = 1 ORDER BY id
+Q SELECT count(*) FILTER (WHERE ri(a) / 2 = 1) FROM w
+Q SELECT id FROM w WHERE rb(a) / 2 = 1 ORDER BY id
+Q SELECT id FROM w GROUP BY id HAVING sum(rb(a) / 2) = 1 ORDER BY id
+Q SELECT count(*) FILTER (WHERE rb(a) / 2 = 1) FROM w
+Q SELECT id FROM w WHERE fd(ri(a)) / 2 = 1 ORDER BY id
+Q SELECT sum(fd(ri(a)) / 2) FROM w
+Q SELECT id FROM w GROUP BY id HAVING sum(fd(ri(a)) / 2) = 1 ORDER BY id
+Q SELECT count(*) FILTER (WHERE fd(ri(a)) / 2 = 1) FROM w
+Q SELECT id FROM w WHERE abs(rd(a)) / 2 = 1 ORDER BY id
+Q SELECT sum(abs(rd(a)) / 2) FROM w
+Q SELECT id FROM w GROUP BY id HAVING sum(abs(rd(a)) / 2) = 1 ORDER BY id
+Q SELECT count(*) FILTER (WHERE abs(rd(a)) / 2 = 1) FROM w
+Q SELECT id FROM w WHERE coalesce(ri(a), 0) / 2 = 1 ORDER BY id
+Q SELECT sum(coalesce(ri(a), 0) / 2) FROM w
+Q SELECT id FROM w GROUP BY id HAVING sum(coalesce(ri(a), 0) / 2) = 1 ORDER BY id
+Q SELECT count(*) FILTER (WHERE coalesce(ri(a), 0) / 2 = 1) FROM w
+Q SELECT id FROM w WHERE CAST(fd(a) AS text) = '3' ORDER BY id
+Q SELECT id FROM w WHERE CAST(rd(a) AS int) / 2 = 1 ORDER BY id
+Q DELETE FROM w WHERE fd(a) / 2 = 1
+Q SELECT id FROM w ORDER BY id

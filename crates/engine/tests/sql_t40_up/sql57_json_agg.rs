@@ -384,14 +384,15 @@ fn resource_limits_and_tenant_isolation() {
     assert!(!all.contains("SECRET"));
 }
 
-/// 未対応の形は fail-closed（`wire_code` を固定）。
+/// 未対応の形は fail-closed（`wire_code` を固定）。PostgreSQL 17 が受理する形を含む。
+/// tracked: #3534
 #[test]
 fn unsupported_forms_are_rejected() {
     let (core, path) = build_core("sql57-js-reject");
     let _g = CleanupGuard(path);
     for (sql, code) in [
         ("SELECT json_agg(1)", "0A000"),
-        ("SELECT json_agg(k + 1) FROM t", "0A000"),
+        ("SELECT json_agg(k + 1.5) FROM t", "0A000"),
         ("SELECT jsonb_agg(k) OVER () FROM t", "42601"),
         ("SELECT json_agg(k, s) FROM t", "42883"),
         ("SELECT json_agg(*) FROM t", "42601"),

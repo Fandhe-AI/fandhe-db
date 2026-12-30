@@ -304,11 +304,9 @@ fn sum_of_case_skips_rows_where_case_evaluates_to_null() {
         .expect("SELECT SUM(CASE ...) should succeed");
     let result = expect_query(outcome);
     assert_eq!(result.rows.len(), 1);
-    match cell(&result.rows[0], 0) {
-        // id in {2,3} 満たす（NULL の id=1 はスキップされる）: 1 + 1 = 2。
-        Cell::Float(v) => assert!((v - 2.0).abs() < 1e-9),
-        other => panic!("expected Cell::Float, got {other:?}"),
-    }
+    // id in {2,3} が満たす（NULL の id=1 は飛ばす）: 1 + 1 = 2。整数の式の合計は PostgreSQL 17 と同じ
+    // bigint（Issue #4647）。
+    assert_eq!(cell(&result.rows[0], 0), &Cell::SignedInteger(2));
 }
 
 #[test]

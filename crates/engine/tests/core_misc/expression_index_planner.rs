@@ -26,7 +26,7 @@ use temp_db::{unique_db_path, CleanupGuard};
 
 // `sql::hnsw_cache::MIN_INDEXED_ROWS`（1,024）超。公開行の id は 1..=ROWS。
 const ROWS: u64 = 1_100;
-// テナント境界確認用 Private 行の id（式 `lower(tag) = 'ja'` に一致する値を持たせる）。
+// テナント境界確認用 Private 行の id（式 `lower(tag) = 'ja'`・`price * 2 = 3` に一致する値を持たせる）。
 const PRIVATE_ID: u64 = 1_111;
 const MICROS_PER_DAY: i64 = 86_400_000_000;
 
@@ -41,6 +41,7 @@ fn schema() -> TableSchema {
             ColumnDef::new("tag", ColumnType::Text, true),
             ColumnDef::new("qty", ColumnType::Integer, true),
             ColumnDef::new("ts", ColumnType::Timestamp, true),
+            ColumnDef::new("price", ColumnType::Double, true),
         ],
     )
 }
@@ -51,7 +52,7 @@ fn ctx(tenant: &str) -> PolicyContext {
 }
 
 /// `id` から決まる行の値。`tag` は大文字小文字が混在し 7 の倍数は NULL、`qty` は 11 の倍数が NULL、
-/// `ts` は 13 の倍数が NULL。
+/// `ts` は 13 の倍数が NULL、`price` は 17 の倍数が NULL。
 fn tag_of(id: u64) -> Option<&'static str> {
     if id.is_multiple_of(7) {
         return None;
@@ -66,6 +67,10 @@ fn qty_of(id: u64) -> Option<i32> {
 fn ts_of(id: u64) -> Option<i64> {
     (!id.is_multiple_of(13))
         .then(|| (id % 20) as i64 * MICROS_PER_DAY + (id as i64 % 86_400) * 1_000_000)
+}
+
+fn price_of(id: u64) -> Option<f64> {
+    (!id.is_multiple_of(17)).then_some((id % 9) as f64 * 0.5 - 1.0)
 }
 
 fn insert(storage: &Storage, id: u64, vis: Visibility) {
@@ -85,6 +90,7 @@ fn insert(storage: &Storage, id: u64, vis: Visibility) {
                 .unwrap_or(Value::Null),
             qty_of(id).map(Value::Integer).unwrap_or(Value::Null),
             ts_of(id).map(Value::Timestamp).unwrap_or(Value::Null),
+            price_of(id).map(Value::Double).unwrap_or(Value::Null),
         ],
         &OperationId::parse(&format!("seed-{id}")).expect("valid operation id"),
     )
@@ -123,6 +129,7 @@ fn seed(label: &str) -> (Storage, CleanupGuard) {
             Value::Text("JA".to_string()),
             Value::Integer(3),
             Value::Timestamp(4 * MICROS_PER_DAY),
+            Value::Double(1.5),
         ],
         &OperationId::parse("seed-private").expect("valid operation id"),
     )
@@ -214,7 +221,40 @@ fn day_of(id: u64) -> Option<i64> {
     ts_of(id).map(|t| t.div_euclid(MICROS_PER_DAY))
 }
 
-/// 述語と全走査オラクルの組（宣言した 3 式で索引対応になる形）。
+/// 整数の算術を含む述語と全走査オラクルの組。条件は整数、式索引のキーは倍精度で計算するため、索引を
+/// 使わずに全走査する（索引のキーの計算を揃えるまで。tracked: #4647）。
+fn integer_arithmetic_cases() -> Vec<(String, Vec<u64>)> {
+    let half = |id: u64| qty_of(id).map(|q| q / 2);
+    vec![
+        (
+            "qty + 1 > 5".to_string(),
+            oracle(|id| qty_plus_one(id).is_some_and(|v| v > 5.0)),
+        ),
+        (
+            "5 < qty + 1".to_string(),
+            oracle(|id| qty_plus_one(id).is_some_and(|v| v > 5.0)),
+        ),
+        (
+            "qty + 1 = 4".to_string(),
+            oracle(|id| qty_plus_one(id).is_some_and(|v| v == 4.0)),
+        ),
+        (
+            "qty + 1 >= 2 AND qty + 1 <= 4".to_string(),
+            oracle(|id| qty_plus_one(id).is_some_and(|v| (2.0..=4.0).contains(&v))),
+        ),
+        (
+            "lower(tag) = 'ja' AND qty + 1 > 5".to_string(),
+            oracle(|id| lower_tag_is(id, "ja") && qty_plus_one(id).is_some_and(|v| v > 5.0)),
+        ),
+        ("qty / 2 = 1".to_string(), oracle(|id| half(id) == Some(1))),
+        (
+            "qty / 2 >= 0 AND qty / 2 < 2".to_string(),
+            oracle(|id| half(id).is_some_and(|v| (0..2).contains(&v))),
+        ),
+    ]
+}
+
+/// 述語と全走査オラクルの組（宣言した式で索引対応になる形）。
 fn cases() -> Vec<(String, Vec<u64>)> {
     vec![
         (
@@ -234,22 +274,6 @@ fn cases() -> Vec<(String, Vec<u64>)> {
             oracle(|id| tag_of(id).is_some_and(|t| t.to_lowercase().as_str() <= "en")),
         ),
         (
-            "qty + 1 > 5".to_string(),
-            oracle(|id| qty_plus_one(id).is_some_and(|v| v > 5.0)),
-        ),
-        (
-            "5 < qty + 1".to_string(),
-            oracle(|id| qty_plus_one(id).is_some_and(|v| v > 5.0)),
-        ),
-        (
-            "qty + 1 = 4".to_string(),
-            oracle(|id| qty_plus_one(id).is_some_and(|v| v == 4.0)),
-        ),
-        (
-            "qty + 1 >= 2 AND qty + 1 <= 4".to_string(),
-            oracle(|id| qty_plus_one(id).is_some_and(|v| (2.0..=4.0).contains(&v))),
-        ),
-        (
             "date_trunc('day', ts) = TIMESTAMP '1970-01-05 00:00:00'".to_string(),
             oracle(|id| day_of(id) == Some(4)),
         ),
@@ -261,9 +285,22 @@ fn cases() -> Vec<(String, Vec<u64>)> {
             "lower(tag) = 'ja' AND kind = 'a'".to_string(),
             oracle(|id| lower_tag_is(id, "ja") && id.is_multiple_of(2)),
         ),
+        // 倍精度の列の算術は条件と索引のキーで計算が同じため、数値の式索引を使える。
         (
-            "lower(tag) = 'ja' AND qty + 1 > 5".to_string(),
-            oracle(|id| lower_tag_is(id, "ja") && qty_plus_one(id).is_some_and(|v| v > 5.0)),
+            "price * 2 = 3".to_string(),
+            oracle(|id| price_of(id).is_some_and(|p| p * 2.0 == 3.0)),
+        ),
+        (
+            "price * 2 > 2.5".to_string(),
+            oracle(|id| price_of(id).is_some_and(|p| p * 2.0 > 2.5)),
+        ),
+        (
+            "price * 2 >= -1 AND price * 2 <= 1".to_string(),
+            oracle(|id| price_of(id).is_some_and(|p| (-1.0..=1.0).contains(&(p * 2.0)))),
+        ),
+        (
+            "lower(tag) = 'ja' AND price * 2 > 2.5".to_string(),
+            oracle(|id| lower_tag_is(id, "ja") && price_of(id).is_some_and(|p| p * 2.0 > 2.5)),
         ),
     ]
 }
@@ -272,6 +309,7 @@ fn create_expression_indexes(core: &EngineCore) {
     ddl(core, "CREATE INDEX i_lower ON docs ((lower(tag)))");
     ddl(core, "CREATE INDEX i_qty ON docs ((qty + 1))");
     ddl(core, "CREATE INDEX i_day ON docs ((date_trunc('day', ts)))");
+    ddl(core, "CREATE INDEX i_price ON docs ((price * 2))");
 }
 
 fn without_private(v: Vec<u64>) -> Vec<u64> {
@@ -312,6 +350,7 @@ fn expression_predicates_use_index_and_match_oracle() {
     ddl(&core, "DROP INDEX i_lower");
     ddl(&core, "DROP INDEX i_qty");
     ddl(&core, "DROP INDEX i_day");
+    ddl(&core, "DROP INDEX i_price");
     for (clause, expected) in cases() {
         let _ = ids(&core, "tenant-a", &clause);
         let before = core.scalar_index_cache_stats().index_scans;
@@ -323,6 +362,46 @@ fn expression_predicates_use_index_and_match_oracle() {
             "dropped index must not be consumed: {clause}"
         );
     }
+}
+
+/// 整数の算術は、同じ綴りの式索引・部分索引があっても索引を使わない。索引のキー（3 / 2 = 1.5）で候補を
+/// 絞ると `qty / 2 = 1` の行を落とすため、宣言の前後で同じ行を返すことを確かめる（Issue #4647）。
+#[test]
+fn integer_arithmetic_predicates_ignore_float_expression_indexes() {
+    let (core, _guard) = open_core("expr-planner-int-arith");
+    let check = |stage: &str| {
+        for (clause, expected) in integer_arithmetic_cases() {
+            let _ = ids(&core, "tenant-a", &clause);
+            let before = core.scalar_index_cache_stats().index_scans;
+            let got = without_private(ids(&core, "tenant-a", &clause));
+            assert_eq!(got, expected, "{stage}: {clause}");
+            assert_eq!(
+                core.scalar_index_cache_stats().index_scans,
+                before,
+                "{stage}: must not consume an index: {clause}"
+            );
+            assert_eq!(
+                scalar_plan(&explain(&core, &clause)),
+                "scalar_plan: plain_scan",
+                "{stage}: {clause}"
+            );
+        }
+    };
+    check("no index");
+    create_expression_indexes(&core);
+    ddl(&core, "CREATE INDEX i_half ON docs ((qty / 2))");
+    check("expression index");
+    ddl(
+        &core,
+        "CREATE INDEX i_partial ON docs (qty) WHERE qty / 2 = 1",
+    );
+    check("partial index");
+
+    // 部分索引の述語（倍精度では qty = 2 だけ）を含んでいても、条件に合う qty = 3 を落とさない。
+    let clause = "qty / 2 = 1 AND qty >= 0";
+    let _ = ids(&core, "tenant-a", clause);
+    let got = without_private(ids(&core, "tenant-a", clause));
+    assert_eq!(got, oracle(|id| matches!(qty_of(id), Some(2 | 3))));
 }
 
 /// 一致しない形・残余述語が混ざる形・型違いのリテラルは全走査のまま（結果は同じ）。
@@ -462,10 +541,6 @@ fn explain_reports_expression_index_names() {
         "scalar_plan: index_equality index=i_lower"
     );
     assert_eq!(
-        scalar_plan(&explain(&core, "qty + 1 > 5")),
-        "scalar_plan: index_typed_range index=i_qty"
-    );
-    assert_eq!(
         scalar_plan(&explain(
             &core,
             "date_trunc('day', ts) = TIMESTAMP '1970-01-05 00:00:00'"
@@ -473,12 +548,27 @@ fn explain_reports_expression_index_names() {
         "scalar_plan: index_typed_range index=i_day"
     );
     assert_eq!(
-        scalar_plan(&explain(&core, "lower(tag) = 'ja' AND qty + 1 > 5")),
-        "scalar_plan: index_conjunction index=i_lower,i_qty"
+        scalar_plan(&explain(
+            &core,
+            "lower(tag) = 'ja' AND date_trunc('day', ts) >= TIMESTAMP '1970-01-05 00:00:00'"
+        )),
+        "scalar_plan: index_conjunction index=i_day,i_lower"
     );
     assert_eq!(
         scalar_plan(&explain(&core, "lower(tag) = 'ja' AND kind = 'a'")),
         "scalar_plan: index_conjunction index=i_kind,i_lower"
+    );
+    // 数値の式索引。
+    for clause in ["price * 2 = 3", "price * 2 > 2.5"] {
+        assert_eq!(
+            scalar_plan(&explain(&core, clause)),
+            "scalar_plan: index_typed_range index=i_price",
+            "{clause}"
+        );
+    }
+    assert_eq!(
+        scalar_plan(&explain(&core, "lower(tag) = 'ja' AND price * 2 > 2.5")),
+        "scalar_plan: index_conjunction index=i_lower,i_price"
     );
     // 不一致・残余述語入りは plain_scan（索引名なし）。
     assert_eq!(

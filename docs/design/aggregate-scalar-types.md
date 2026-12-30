@@ -213,7 +213,10 @@ TABLE-12 のキー/ヘッダ tenant 整合検査・`decode_row_dim_and_metadata_
 本 Issue は束縛段と型検査を広げて評価段へ結線した。
 
 - **受理行列**（束縛後の式の型 × 集計関数）:
-  - `Scalar`: 従来どおり `AggregateInput::ScalarExpr`（変更なし）。
+  - `Scalar`: `AggregateInput::ScalarExpr`。`smallint`・`integer` の式は、結果型と累積の仕方が同じ型の列と同じ
+    （`sum(a / 2)` は `bigint`、`avg(a / 2)` は `numeric`。Issue #4647）。これは最上位の文の結果の列だけで、
+    内側の問い合わせ・関数の本文・カーソル・ほかの文の元と、ほかの数値の式は倍精度（有効にする場所の一覧は
+    [implementation-status.md](implementation-status.md) の Issue #4647 節）。
   - `Text`: `COUNT`・`COUNT(DISTINCT)`・`MIN`/`MAX`（`Collation::DEFAULT` のバイト列順）。
     `SUM`/`AVG`・分散系は `42883`。
   - `Bool`: `COUNT`・`COUNT(DISTINCT)`。`MIN`/`MAX`・`SUM`/`AVG` は `42883`。

@@ -1442,7 +1442,7 @@ fn where_noneq_param_slots_and_bounds(
     (out, bounds, distinct)
 }
 
-/// 派生表と実表を JOIN する文の、外側の WHERE に置いた `$n` の受理位置（`$n` のトークン添字 → 比較相手）。
+/// 派生表を含む文の `$n` の受理位置（`$n` のトークン添字 → 比較相手）。形は [`derived_join_param_layout`]。
 #[derive(Debug, Clone)]
 pub(crate) struct DerivedJoinParamLayout {
     pub(crate) slots: HashMap<usize, DerivedJoinParamSlot>,
@@ -1590,12 +1590,16 @@ fn parse_derived_join_from(tokens: &[Token], start: usize) -> Option<DerivedJoin
     }
 }
 
-/// 文が「`SELECT` 先頭で、外側の FROM が派生表と実表の JOIN」のとき、外側の WHERE の最上位の `AND` の
-/// 要素 `<列> = $n` の `$n` の位置を返す。
+/// 派生表を含む文の `$n` の受理位置を返す。受理するのは次の 2 つの形だけ（混在は不可）。
 ///
-/// 呼び出し元は `validate_param_positions`（受理判定）と `infer_param_positions`（型の引き当て）で、
-/// 受理位置の単一情報源。LATERAL・集合演算・カンマ区切り・WHERE の深さ 0 の `OR` を持つ形は `None`
-/// （`$n` は従来の一律拒否に任せる）。
+/// 1. 外側の FROM が派生表と実表の JOIN で、`$n` が外側の WHERE の最上位の `AND` の要素
+///    `<列> = $n` にある形。
+/// 2. 外側の FROM が JOIN を本文に持つ派生表 1 つだけで、`$n` がその本文の WHERE の最上位の `AND` の
+///    要素 `<列> = $n` にある形（[`derived_body_param_slots`]）。
+///
+/// 呼び出し元は `validate_param_positions`（受理判定）・`infer_param_positions`（型の引き当て）・
+/// [`substitute_values_typed_split`]（NULL の置換）で、受理位置の単一情報源。LATERAL・集合演算・
+/// カンマ区切り・WHERE の深さ 0 の `OR` を持つ形は `None`（`$n` は従来の一律拒否に任せる）。
 pub(crate) fn derived_join_param_layout(tokens: &[Token]) -> Option<DerivedJoinParamLayout> {
     if !matches!(tokens.first(), Some(Token::Keyword(Keyword::Select)))
         || !tokens.iter().any(|t| matches!(t, Token::Param(_)))
@@ -1606,8 +1610,28 @@ pub(crate) fn derived_join_param_layout(tokens: &[Token]) -> Option<DerivedJoinP
     {
         return None;
     }
+    let from_at = top_level_from(tokens)?;
+    let from = parse_derived_join_from(tokens, from_at.saturating_add(1))?;
+    if from.derived_aliases.is_empty() {
+        return None;
+    }
+    if from.tables.is_empty() {
+        return Some(DerivedJoinParamLayout {
+            slots: derived_body_param_slots(tokens, from_at, &from)?,
+        });
+    }
+    if !matches!(tokens.get(from.end), Some(Token::Keyword(Keyword::Where))) {
+        return None;
+    }
+    let (conjuncts, _) = where_conjuncts(tokens, from.end.saturating_add(1))?;
+    Some(DerivedJoinParamLayout {
+        slots: equality_param_slots(tokens, &conjuncts, &from),
+    })
+}
+
+/// 深さ 0 の `FROM`（`IS DISTINCT FROM` を除く）の添字。
+fn top_level_from(tokens: &[Token]) -> Option<usize> {
     let mut depth: usize = 0;
-    let mut from_at = None;
     for (i, t) in tokens.iter().enumerate() {
         match t {
             Token::Punct('(') => depth = depth.saturating_add(1),
@@ -1615,22 +1639,19 @@ pub(crate) fn derived_join_param_layout(tokens: &[Token]) -> Option<DerivedJoinP
             Token::Keyword(Keyword::From)
                 if depth == 0 && !is_word(tokens, i.wrapping_sub(1), "DISTINCT") =>
             {
-                from_at = Some(i);
-                break;
+                return Some(i);
             }
             _ => {}
         }
     }
-    let from = parse_derived_join_from(tokens, from_at?.saturating_add(1))?;
-    if from.tables.is_empty()
-        || from.derived_aliases.is_empty()
-        || !matches!(tokens.get(from.end), Some(Token::Keyword(Keyword::Where)))
-    {
-        return None;
-    }
-    // WHERE を深さ 0 の `AND` で区切る。
+    None
+}
+
+/// `start`（`WHERE` の直後）からの WHERE を深さ 0 の `AND` で区切り、要素の範囲と WHERE の終端を返す。
+/// 深さ 0 の `OR` を持つ形と括弧の対応が取れない形は `None`。
+fn where_conjuncts(tokens: &[Token], start: usize) -> Option<(Vec<(usize, usize)>, usize)> {
     let mut conjuncts: Vec<(usize, usize)> = Vec::new();
-    let mut start = from.end.saturating_add(1);
+    let mut start = start;
     let mut depth: usize = 0;
     let mut i = start;
     while i < tokens.len() {
@@ -1651,8 +1672,17 @@ pub(crate) fn derived_join_param_layout(tokens: &[Token]) -> Option<DerivedJoinP
         i = i.saturating_add(1);
     }
     conjuncts.push((start, i));
+    Some((conjuncts, i))
+}
+
+/// `conjuncts` のうち `<列> = $n` の形の `$n` を、`from` の実表を型の引き当て先にして返す。
+fn equality_param_slots(
+    tokens: &[Token],
+    conjuncts: &[(usize, usize)],
+    from: &DerivedJoinFrom,
+) -> HashMap<usize, DerivedJoinParamSlot> {
     let mut slots = HashMap::new();
-    for (start, end) in conjuncts {
+    for &(start, end) in conjuncts {
         let Some([column, Token::Punct('='), Token::Param(_)]) = tokens.get(start..end) else {
             continue;
         };
@@ -1680,7 +1710,84 @@ pub(crate) fn derived_join_param_layout(tokens: &[Token]) -> Option<DerivedJoinP
         };
         slots.insert(end.saturating_sub(1), slot);
     }
-    Some(DerivedJoinParamLayout { slots })
+    slots
+}
+
+/// 選択リストが `*`・列参照・`<列参照> AS <別名>` だけか。関数・式・`DISTINCT`・`AS` の無い別名は偽。
+fn is_plain_select_list(items: &[Token]) -> bool {
+    let is_ref = |t: &Token| {
+        matches!(
+            t,
+            Token::Ident(_) | Token::QuotedNull(_) | Token::QualifiedIdent { .. }
+        )
+    };
+    items
+        .split(|t| matches!(t, Token::Punct(',')))
+        .all(|item| match item {
+            [Token::Punct('*')] => true,
+            [column] => is_ref(column),
+            [column, Token::Ident(word), alias] => {
+                is_ref(column) && word.eq_ignore_ascii_case("AS") && is_ref(alias)
+            }
+            _ => false,
+        })
+}
+
+/// 外側の FROM が派生表 1 つだけの文で、その本文（JOIN を本文に持つ派生表）の WHERE の `$n` の位置を返す。
+///
+/// 外側は `SELECT <列> FROM (<本文>) [AS] <別名> [WHERE|ORDER BY|LIMIT ...]`（別名の後に括弧を置かない）、
+/// 本文は `SELECT <列> FROM <実表の JOIN> WHERE <AND の並び>` だけ。本文の実表だけを型の引き当て先にする
+/// （外側と同じ別名があっても混ざらない）。`from` は呼び出し元が読んだ外側の FROM。
+fn derived_body_param_slots(
+    tokens: &[Token],
+    from_at: usize,
+    from: &DerivedJoinFrom,
+) -> Option<HashMap<usize, DerivedJoinParamSlot>> {
+    let open = from_at.checked_add(1)?;
+    if !matches!(tokens.get(open), Some(Token::Punct('('))) {
+        return None;
+    }
+    let close = matching_paren(tokens, open)?;
+    let mut alias_at = close.checked_add(1)?;
+    if is_word(tokens, alias_at, "AS") {
+        alias_at = alias_at.checked_add(1)?;
+    }
+    // 派生表の直後の別名で FROM が終わる（ほかの項目との結合・列の別名リストが無い）。
+    if from.end != alias_at.checked_add(1)?
+        || !is_plain_select_list(tokens.get(1..from_at)?)
+        || tokens
+            .get(from.end..)?
+            .iter()
+            .any(|t| matches!(t, Token::Punct('(') | Token::Keyword(Keyword::Select)))
+    {
+        return None;
+    }
+    let body = tokens.get(..close)?;
+    let select_at = open.checked_add(1)?;
+    let body_from_at = body
+        .iter()
+        .enumerate()
+        .skip(select_at)
+        .find(|(_, t)| matches!(t, Token::Keyword(Keyword::From)))?
+        .0;
+    if !is_plain_select_list(body.get(select_at.checked_add(1)?..body_from_at)?) {
+        return None;
+    }
+    let body_from = parse_derived_join_from(body, body_from_at.checked_add(1)?)?;
+    if body_from.tables.len() < 2
+        || !body_from.derived_aliases.is_empty()
+        || !matches!(
+            body.get(body_from.end),
+            Some(Token::Keyword(Keyword::Where))
+        )
+    {
+        return None;
+    }
+    let (conjuncts, end) = where_conjuncts(body, body_from.end.checked_add(1)?)?;
+    if end != close {
+        return None;
+    }
+    Some(equality_param_slots(body, &conjuncts, &body_from))
 }
 
 /// LATERAL 派生表の本文の WHERE に置いた `$n` の受理位置の解析結果（Issue #3324・SQL-62 (7)）。
@@ -2389,6 +2496,118 @@ pub(crate) fn expr_param_segments(tokens: &[Token]) -> Vec<ExprSegment> {
     ParamLayout::build(tokens).segments
 }
 
+/// 最上位（括弧の外）の `HAVING` 句の添字。[`window_having_param`] の拒否専用の判定で、
+/// 直前が被演算子を要求するトークンでない限り句とみなす（式終端の列挙漏れで fail-open にしない）。
+fn window_having_clause(tokens: &[Token]) -> Option<usize> {
+    let mut depth = 0usize;
+    tokens.iter().enumerate().find_map(|(i, token)| {
+        match token {
+            Token::Punct('(') => depth = depth.saturating_add(1),
+            Token::Punct(')') => depth = depth.saturating_sub(1),
+            Token::Ident(name) if depth == 0 && name.eq_ignore_ascii_case("HAVING") => {
+                let prev = i.checked_sub(1).and_then(|p| tokens.get(p))?;
+                if !awaits_operand(prev) && tokens.get(i + 1).is_some_and(starts_expr) {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        None
+    })
+}
+
+/// 直後に被演算子（名前）が要るトークンか。`_` を置かず、追加した variant の扱いを必ず決めさせる。
+fn awaits_operand(token: &Token) -> bool {
+    match token {
+        Token::Keyword(_) => true,
+        // 文脈語のうち、直後に被演算子が要るもの（字句解析では `Ident`）。
+        Token::Ident(name) => [
+            "AS", "OR", "NOT", "CASE", "WHEN", "THEN", "ELSE", "LIKE", "ILIKE", "BETWEEN", "TO",
+            "ESCAPE",
+        ]
+        .iter()
+        .any(|w| name.eq_ignore_ascii_case(w)),
+        Token::Punct(c) => !matches!(c, ')' | ']'),
+        Token::QuotedBoolWord(_)
+        | Token::QuotedCollationName(_)
+        | Token::QuotedDollarUser
+        | Token::QuotedNull(_)
+        | Token::StringLiteral(_)
+        | Token::Number(_)
+        | Token::QualifiedIdent { .. }
+        | Token::QualifiedStar { .. }
+        | Token::Param(_)
+        | Token::SessionValue(_) => false,
+        Token::NamedArgArrow
+        | Token::Arrow
+        | Token::ArrowText
+        | Token::HashArrow
+        | Token::HashArrowText
+        | Token::HashMinus
+        | Token::JsonContains
+        | Token::JsonPathExists
+        | Token::JsonPathMatch
+        | Token::JsonContainedBy
+        | Token::JsonExists
+        | Token::JsonExistsAny
+        | Token::JsonExistsAll
+        | Token::ArrayOverlap
+        | Token::RegexMatch
+        | Token::RegexMatchCi
+        | Token::RegexNotMatch
+        | Token::RegexNotMatchCi
+        | Token::TypeCast
+        | Token::Concat
+        | Token::DistanceOp(_)
+        | Token::BitDistanceOp(_)
+        | Token::Le
+        | Token::Ge => true,
+    }
+}
+
+/// `HAVING` の条件式の先頭になれるトークンか。
+fn starts_expr(token: &Token) -> bool {
+    match token {
+        Token::Ident(name) => !["GROUP", "OFFSET", "FETCH", "AS"]
+            .iter()
+            .any(|w| name.eq_ignore_ascii_case(w)),
+        Token::Number(_)
+        | Token::StringLiteral(_)
+        | Token::QuotedBoolWord(_)
+        | Token::QuotedNull(_)
+        | Token::QualifiedIdent { .. }
+        | Token::SessionValue(_)
+        | Token::Param(_)
+        | Token::Punct('(' | '-' | '+') => true,
+        _ => false,
+    }
+}
+
+/// ウィンドウ項目を持ち最上位の `GROUP BY` が無い `SELECT` で、`HAVING` より後ろにある `$n` の番号。
+/// ウィンドウ項目の判定は名前付きウィンドウ（`OVER w`）の展開後に行う。`$n` の走査は元の列に対して行う
+/// （展開は `WINDOW` 句の本体を移すため）。展開の失敗は「ウィンドウなし」にせず返す。
+fn window_having_param(tokens: &[Token]) -> Result<Option<u16>, SqlSurfaceError> {
+    use crate::sql::allowlist as al;
+    if !matches!(tokens.first(), Some(Token::Keyword(Keyword::Select)))
+        || al::has_top_level_group_by(tokens)
+    {
+        return Ok(None);
+    }
+    let Some(param) = window_having_clause(tokens)
+        .and_then(|having| tokens.get(having..))
+        .and_then(|tail| {
+            tail.iter().find_map(|t| match t {
+                Token::Param(n) => Some(*n),
+                _ => None,
+            })
+        })
+    else {
+        return Ok(None);
+    };
+    let expanded = crate::sql::window_clause::expand_named_windows(tokens)?;
+    Ok(al::tokens_contain_window_over(&expanded).then_some(param))
+}
+
 /// `tokens` 中の `Token::Param` がすべて許可位置に収まっていることを検証し、
 /// 文が要求するパラメータ数（最大の `$n` 番号。1 始まり。`$n` が 1 つも
 /// 無ければ 0）を返す。
@@ -2469,7 +2688,7 @@ pub fn validate_param_positions(tokens: &[Token]) -> Result<u16, SqlSurfaceError
         }
     }
 
-    // Issue #4532: 派生表と実表を JOIN する文は、全 `$n` が外側の WHERE の受理位置にあるときだけ通す。
+    // Issue #4532: 派生表を含む文は、全 `$n` が受理位置（`derived_join_param_layout`）にあるときだけ通す。
     // それ以外は下の一律拒否（`42601`）に任せる。
     if let Some(layout) = derived_join_param_layout(tokens) {
         let mut max_index: u16 = 0;
@@ -2582,6 +2801,14 @@ pub fn validate_param_positions(tokens: &[Token]) -> Result<u16, SqlSurfaceError
         return Err(SqlSurfaceError::unsupported(
             "parameter placeholders are not supported in EXPLAIN of INSERT statements",
         ));
+    }
+
+    // Issue #4622: `GROUP BY` の無いウィンドウ併用文は `WHERE` 領域が `HAVING` の中まで延び、
+    // `HAVING` 内の `$n` は Describe のダミー値で失敗する。`GROUP BY` がある文と同じく拒否する。
+    if let Some(n) = window_having_param(tokens)? {
+        return Err(SqlSurfaceError::unsupported(format!(
+            "parameter placeholder ${n} is not supported at this position"
+        )));
     }
 
     // パターン 4（WHERE 等価）の受理範囲は [`where_region`] が単一情報源として
@@ -4063,6 +4290,12 @@ pub(crate) fn substitute_values_typed_with(
     substitute_values_typed_split(tokens, values, values, kinds, typed)
 }
 
+/// JOIN の WHERE の `<列> = $n` へ NULL を束縛した位置の内部専用の印。字句解析器は `$` で始まる識別子を
+/// 利用者の入力から作らない（引用識別子も英数字と `_` だけ）ため偽装できない。`sql::allowlist` の
+/// JOIN の WHERE 構文が、この印との等値をどの行にも成立しない条件として読む。置換後の総バイト数の計上
+/// （[`decode_bind_values_nullable_typed`]）が NULL を数える `NULL` と同じ 4 バイトにする。
+pub(crate) const NULL_EQUALITY_MARKER: &str = "$nil";
+
 /// [`substitute_values_typed_with`] の値分離版（Issue #2797）。型付き置換の位置には
 /// `typed_values`（float4 を丸めた正規値を含む）を、それ以外の位置には `values` を使う。
 /// 型付き位置でない同番号の `$n`（単独 `$n` 等）へ丸め値が漏れて 22P02 になる後退を防ぐ。
@@ -4074,6 +4307,12 @@ pub(crate) fn substitute_values_typed_split(
     typed: &TypedPositions,
 ) -> Result<Vec<Token>, SqlSurfaceError> {
     let (_, between_bounds, _) = where_noneq_param_slots_and_bounds(tokens);
+    // Issue #4532: 派生表を含む文の受理位置は JOIN の WHERE で、裸の `NULL` を書けないため印を置く。
+    let null_marked = values
+        .iter()
+        .any(Option::is_none)
+        .then(|| derived_join_param_layout(tokens))
+        .flatten();
     substitute_with(tokens, |n, ti| {
         let idx = usize::from(n).checked_sub(1).ok_or_else(|| {
             SqlSurfaceError::unsupported("parameter placeholder $0 is not valid".to_string())
@@ -4082,7 +4321,11 @@ pub(crate) fn substitute_values_typed_split(
             SqlSurfaceError::invalid_input(format!("missing bind value for parameter ${n}"))
         })?;
         let Some(value) = value else {
-            return Ok(vec![Token::Ident("NULL".to_string())]);
+            let marked = null_marked
+                .as_ref()
+                .is_some_and(|l| l.slots.contains_key(&ti));
+            let word = if marked { NULL_EQUALITY_MARKER } else { "NULL" };
+            return Ok(vec![Token::Ident(word.to_string())]);
         };
         if let Some(ty) = typed.get(ti) {
             let typed_value = typed_values
@@ -4429,6 +4672,49 @@ mod tests {
     fn positions(sql: &str) -> Result<u16, SqlSurfaceError> {
         let tokens = tokenize_with_params(sql).expect("tokenize_with_params should succeed");
         validate_param_positions(&tokens)
+    }
+
+    /// `HAVING` の直前がどの式終端でも、後ろの `$n` は拒否する。
+    #[test]
+    fn window_having_param_is_rejected_after_any_expression_end() {
+        for before in [
+            "a = ARRAY[1]",
+            "a = \"true\"",
+            "a = \"null\"",
+            "a = b COLLATE \"und-x-icu\"",
+            "a = current_user",
+            "a = t.b",
+            "a IS NOT NULL",
+            "NOT a",
+            "a = 1 OR b = 2",
+            "a NOT LIKE 'x' ESCAPE '!'",
+            "CASE WHEN a = 1 THEN 1 ELSE 2 END = 1",
+        ] {
+            let sql = format!(
+                "SELECT count(*), row_number() OVER () FROM t WHERE {before} HAVING (b = $1)"
+            );
+            assert!(positions(&sql).is_err(), "{sql}");
+        }
+    }
+
+    /// 識別子としての `having` は句とみなさず、`WHERE` の `$n` を受理する。
+    #[test]
+    fn having_used_as_an_identifier_keeps_where_params() {
+        const HEAD: &str = "SELECT count(*), row_number() OVER () FROM t";
+        for sql in [
+            "SELECT \"having\", row_number() OVER () FROM t WHERE a = $1".to_string(),
+            "SELECT a AS \"having\", row_number() OVER () FROM t WHERE a = $1".to_string(),
+            "SELECT a \"having\", row_number() OVER () FROM t WHERE a = $1".to_string(),
+            format!("{HEAD} WHERE \"having\" = $1"),
+            format!("{HEAD} WHERE x = \"having\" AND a = $1"),
+            format!("{HEAD} WHERE x = 1 AND \"having\" = $1"),
+            format!("{HEAD} WHERE x = 1 OR \"having\" IS NOT NULL AND a = $1"),
+            format!("{HEAD} WHERE NOT \"having\" IS NULL AND a = $1"),
+            format!("{HEAD} WHERE x LIKE \"having\" ESCAPE '!' AND a = $1"),
+            format!("{HEAD} WHERE CASE WHEN \"having\" IS NULL THEN 1 ELSE 2 END = 1 AND a = $1"),
+        ] {
+            assert_eq!(positions(&sql).ok(), Some(1), "{sql}");
+        }
     }
 
     fn positions_of(sql: &str) -> Vec<Vec<ParamPosition>> {

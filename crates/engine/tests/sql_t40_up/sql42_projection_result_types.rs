@@ -355,11 +355,17 @@ fn describe_matches_execution_for_expression_projections() {
 }
 
 #[test]
-fn where_keeps_float_semantics_and_tenant_boundary_holds() {
+fn where_uses_integer_division_and_tenant_boundary_holds() {
     let (core, ctx, _g) = setup();
-    // WHERE の算術は従来の f64 意味論のまま（n/2 は 3.5 になるため 7/2 > 3 が真）。
-    let r = run(&core, &ctx, "SELECT n FROM t WHERE n/2 > 3 LIMIT 10");
-    assert_eq!(r.rows.len(), 1);
+    // PostgreSQL 17 で実測: `WHERE` の整数除算も投影と同じ整数除算（7/2 は 3。Issue #4647）。
+    for (cond, rows) in [("n/2 > 3", 0), ("n/2 = 3", 1), ("n/2.0 > 3", 1)] {
+        let r = run(
+            &core,
+            &ctx,
+            &format!("SELECT n FROM t WHERE {cond} LIMIT 10"),
+        );
+        assert_eq!(r.rows.len(), rows, "{cond}");
+    }
     let r = run(&core, &ctx, "SELECT n+1 FROM t LIMIT 10");
     assert_eq!(r.rows.len(), 3);
     assert!(cells0(&r)

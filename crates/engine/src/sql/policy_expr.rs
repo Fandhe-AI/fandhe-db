@@ -59,10 +59,9 @@ pub(crate) fn bind_policy_expr(
     }
     check_boolean_result(preds, schema)?;
 
-    let udfs = crate::sql::udf_call::UdfRegistry::default();
     let mut budget = crate::sql::udf_call::MAX_EXPR_NODES;
     let (_metadata, _exprs, rls_present, _or_filters) =
-        crate::sql::parser::bind_where_predicates(preds, schema, &udfs, &mut budget, &[])?;
+        crate::sql::parser::bind_stored_predicates(preds, schema, &mut budget)?;
     if rls_present {
         return Err(SqlSurfaceError::unsupported(
             "visible() is not allowed in a policy expression",
