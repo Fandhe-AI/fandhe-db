@@ -5739,10 +5739,11 @@ pub(crate) fn execute_drop_schema_in_txn(
                 validated.name(),
                 validated.if_exists,
                 gate,
-                // 共有 write txn の走査・掃除は文の期限・切断を確認する（Issue #3707）。
+                // 共有 write txn の走査・掃除は文の期限・切断を確認する（Issue #3707）。占有の前の事前判定は自動コミットも
+                // 通るので、確認点を通さない（自動コミットの DROP は中断しない）。
                 CascadeMode {
                     matviews,
-                    interruptible: true,
+                    interruptible: !stage.is_preflight(),
                 },
             )
             .map_err(|e| map_schema_error(e, "DROP SCHEMA failed"))?

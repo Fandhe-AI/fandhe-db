@@ -333,6 +333,45 @@ fn denied_nextval_in_a_routine_body_never_takes_the_writer_in_a_transaction() {
     assert_eq!(tx(&core, "t1", &mut s, &mut t, sql), DENIED);
 }
 
+/// 読み取り専用の Tx・セッションでは、事前判定より先に `25006` が返る（権限の無い文・無い名前・何も変えない文のどれも
+/// 応答は変わらない）。
+#[test]
+fn read_only_rejections_come_before_the_first_check() {
+    let (core, _g) = new_core("sql40-before-writer-read-only");
+    world(&core);
+    for sql in [
+        "ALTER TABLE t OWNER TO plain",
+        "ALTER TABLE nosuch OWNER TO plain",
+        "DROP SCHEMA IF EXISTS nosuch",
+        "DROP FUNCTION IF EXISTS nosuch",
+        "GRANT SELECT ON t TO third",
+        "SELECT nextval('sq')",
+        "SELECT nextval('nosuch')",
+        "INSERT INTO ins (id, n) VALUES (50, nextval('sq'))",
+        "TRUNCATE par CASCADE",
+        "DO 'BEGIN PERFORM nextval(''sq''); END'",
+        "DO 'BEGIN PERFORM nextval(''nosuch''); END'",
+    ] {
+        let mut s = bound("t1", PLAIN, false);
+        let mut t = core.new_session_transaction();
+        assert_eq!(tx(&core, "t1", &mut s, &mut t, "BEGIN READ ONLY"), "ok");
+        let got = tx(&core, "t1", &mut s, &mut t, sql);
+        assert!(got.starts_with("25006"), "tx: {sql}: {got}");
+
+        let mut s = bound("t1", PLAIN, false);
+        ok(
+            &core,
+            "t1",
+            &mut s,
+            "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY",
+        );
+        let got = code(&core, "t1", &mut s, sql);
+        assert!(got.starts_with("25006"), "autocommit: {sql}: {got}");
+        let got = extended(&core, &mut s, sql);
+        assert!(got.starts_with("25006"), "extended: {sql}: {got}");
+    }
+}
+
 /// 拒否された `nextval`・`setval` は値を進めず、事前判定も値を消費しない。
 #[test]
 fn denied_and_checked_sequence_calls_do_not_advance_the_value() {
@@ -364,7 +403,7 @@ fn denied_and_checked_sequence_calls_do_not_advance_the_value() {
 }
 
 /// 前の判定だけが厳しくて正当な主体を拒むことが無い: Tx の開始後に別のセッションが確定させた付与、同じ Tx の先の
-/// 作成、`SET ROLE` の後のどれでも通る。
+/// 付与・作成、`SET ROLE` の後のどれでも通る。
 #[test]
 fn legitimate_statements_are_not_denied_by_the_first_check() {
     let (core, _g) = new_core("sql40-before-writer-allowed");
@@ -422,6 +461,23 @@ fn legitimate_statements_are_not_denied_by_the_first_check() {
     ] {
         assert_eq!(tx(&core, "t1", &mut s, &mut t, sql), "ok", "{sql}");
     }
+
+    // 同じ Tx の先の付与（未確定）が無ければ通らない文。
+    for sql in [
+        "CREATE TABLE given (id BIGINT PRIMARY KEY)",
+        "ALTER TABLE given OWNER TO plain",
+        "GRANT third TO half WITH ADMIN TRUE, INHERIT FALSE, SET FALSE",
+    ] {
+        ok(&core, "t1", &mut own, sql);
+    }
+    let owner_change = "ALTER TABLE given OWNER TO third";
+    let mut s = bound("t1", PLAIN, false);
+    assert_eq!(code(&core, "t1", &mut s, owner_change), DENIED);
+    let mut t = core.new_session_transaction();
+    for sql in ["BEGIN", "GRANT third TO plain WITH SET TRUE", owner_change] {
+        assert_eq!(tx(&core, "t1", &mut s, &mut t, sql), "ok", "{sql}");
+    }
+    assert_eq!(tx(&core, "t1", &mut s, &mut t, "ROLLBACK"), "ok");
 
     // `SET ROLE` で所有者になった主体。
     ok(&core, "t1", &mut own, "GRANT own TO usg");
