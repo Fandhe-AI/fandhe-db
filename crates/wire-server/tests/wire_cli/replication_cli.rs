@@ -836,20 +836,42 @@ fn begin_at_current(p: &Primary) -> (Replica, u64) {
     (r, base)
 }
 
-/// ack を一度も返さずに接続を保つレプリカは、ハートビートが続いていても `ack_timeout` の後に切られ、
-/// 保持位置が外れて刈り込みが進む。
+/// 接続を保つレプリカの未確認の区間は刈り込まれずに残る。ack を返さないレプリカは、ハートビートが続いていても
+/// `ack_timeout` の後に切られ、保持位置が外れて刈り込みが進む。
 #[test]
 fn recover15_replica_that_never_acks_is_cut_and_retention_is_released() {
+    // 保持の確認は、切断が起きない長い `ack_timeout` の Primary で行う。
     let p = Primary::start(
-        "repl-silent",
+        "repl-silent-held",
+        &["--replication-ack-timeout-secs", "600"],
+        true,
+    );
+    let (mut r, base) = begin_at_current(&p);
+    let mut alice = p.setup_table();
+    alice.insert(1);
+    alice.insert(2);
+    let mut probe = Replica::connect(p.repl);
+    let (_, _, current) = probe.login(ROLE, ROLE_PW);
+    while r.next_record().expect("record").0 < current {}
+    // 最後の 1 件だけを未確認にする。`base` が拒否されれば、その後に刈り込みが走っている。
+    let acked = current - 1;
+    r.ack(acked);
+    wait_until(
+        "records up to the ack to be pruned",
+        Duration::from_secs(30),
+        || resync_required_from(&p, base),
+    );
+    assert!(!resync_required_from(&p, acked), "unacked records are kept");
+
+    // 切断と保持の解除は、短い `ack_timeout` の Primary で確かめる。
+    let p = Primary::start(
+        "repl-silent-cut",
         &["--replication-ack-timeout-secs", "1"],
         true,
     );
     let (mut r, base) = begin_at_current(&p);
     let mut alice = p.setup_table();
     alice.insert(1);
-    // 保持位置が残っている間は、その位置から再開できる。
-    assert!(!resync_required_from(&p, base));
     // 読み続けるだけで ack しない。切断（バックプレッシャのコード）まで待つ。
     assert_eq!(r.drain_until_closed(), Some(E_BACKPRESSURE));
     wait_until(
