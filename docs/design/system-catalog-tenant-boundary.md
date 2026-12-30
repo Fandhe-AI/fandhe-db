@@ -380,14 +380,15 @@ array(SELECT attname FROM unnest(c.conkey) WITH ORDINALITY cols(colid, arridx)
 - 内側: 上の形。`JOIN ... WHERE` は両方を書くか、両方を省く（省くときは要素そのものを並べる）。`ON` と `WHERE` の左右は
   原文の順。`unnest` の引数と `WHERE` の右辺は修飾した外側の列。`ORDER BY` は序数の昇順だけ
 - 型: 結合するときの要素・相関列・内側の 2 列は整数系（外側は `id` も可）。結果の要素は `text`・`varchar`・
-  `smallint`・`integer`・`bigint`
+  `smallint`・`integer`・`bigint`。`oid` の列は利用者の表に作れないので型に含めない（原文の `attrelid`・`conrelid` は
+  `oid` で、カタログを提供するときに要る）
 
 内側の表は参照者自身の権限・RLS で項目ごとに 1 回走査し、その行は結果行数の上限に従う（超過は 54000）。配列 1 件の
 要素数・可変長の本文と、文全体で作る配列の量は `array_agg` と同じ上限（超過は 54000）。同じ要素に複数の行が当たる
 順は、PostgreSQL では不定で、本実装は内側の走査の順にする。
 
 原文の文全体は、2 つ目の相関スカラー副問い合わせ（JOIN の選択リスト）、`c.confkey[1]`、`$n`、`pg_table_is_visible`、
-カタログ relation が残るので通らない（#4533）。
+`c.contype != 'n'`（6cff020 の外側の `WHERE`）、カタログ relation と `oid` 型が残るので通らない（#4533）。
 
 #### P4 の実装（#4528）
 

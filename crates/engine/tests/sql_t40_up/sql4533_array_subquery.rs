@@ -1,6 +1,7 @@
 //! 選択リストの相関 `ARRAY(SELECT ... FROM unnest(...) WITH ORDINALITY ...)`（Django の制約の内省の形）の
 //! 結合テスト（SQL-62・SQL-67・Issue #4533、親 #3562）。ポインタ: RLS-10。
-//! 期待値は PostgreSQL 17.11 の実機（`scripts/pg17_compare/srf_call_forms/array_subquery.scn`）と照合した固定値。
+//! 受理する形の期待値は PostgreSQL 17.11 の実機（`scripts/pg17_compare/srf_call_forms/array_subquery.scn`）と
+//! 照合した固定値。同じ要素に複数の行が当たる fixture（`d`・`d2`）は PostgreSQL でも順が不定で照合の対象外。
 
 use engine::core::EngineCore;
 use engine::kernel::CpuScalarProvider;
@@ -404,17 +405,55 @@ fn temp_tables_never_fall_back_to_the_hidden_table() {
     ] {
         step(q).unwrap_or_else(|e| panic!("{q}: {e}"));
     }
-    // 一時表 `att` は実表 `att`（num = 1 は 'a'）を隠す。
-    for sql in [form("tcon", "att"), form("con", "att"), form("tcon", "cls")] {
-        match step(&sql) {
-            Ok(SqlOutcome::Query(r)) => {
-                for row in r.rows {
-                    assert_ne!(row.cells, vec![texts(&[Some("a")])], "{sql}");
-                }
-            }
-            Ok(other) => panic!("{sql}: {other:?}"),
-            Err(e) => assert!(matches!(e.wire_code(), "0A000" | "42703"), "{sql}: {e}"),
-        }
+    for q in [
+        "CREATE TABLE att2 (aid int PRIMARY KEY, rel int, num int, name text)",
+        "INSERT INTO att2 VALUES (1, 1, 1, 'base')",
+    ] {
+        step(q).unwrap_or_else(|e| panic!("{q}: {e}"));
+    }
+    // 一時表が絡む形はすべて拒否する。`att` は同名の実表を隠すが、実表の行は返らない。
+    for (o, inner) in [("tcon", "att"), ("con", "att"), ("tcon", "att2")] {
+        let sql = format!("{} WHERE c.id = 1", form(o, inner));
+        let err = step(&sql).expect_err(&sql);
+        assert_eq!(err.wire_code(), "0A000", "{sql}: {err}");
+    }
+    // 一時表を読まない文は、一時表を持つセッションでも通る。
+    let sql = format!("{} WHERE c.id = 1", form("con", "att2"));
+    let SqlOutcome::Query(got) = step(&sql).expect("base tables") else {
+        panic!("expected rows");
+    };
+    assert_eq!(got.rows.len(), 1);
+    assert_eq!(got.rows[0].cells, vec![texts(&[Some("base")])]);
+}
+
+/// cursor・`EXPLAIN ANALYZE`・PL/pgSQL の中は受理しない（PostgreSQL は受理する）。
+// tracked: #4533
+#[test]
+fn other_entry_points_stay_rejected() {
+    let (core, _g) = open();
+    let q = django();
+    let mut txn = core.new_session_transaction();
+    let mut session = SessionState::default();
+    session.allow_ddl();
+    let mut step = |sql: &str| core.execute_sql_in_txn(&ctx("alice"), &mut session, &mut txn, sql);
+    step("BEGIN").expect("begin");
+    let err = step(&format!("DECLARE cur CURSOR FOR {q}")).expect_err("cursor");
+    assert_eq!(err.wire_code(), "0A000", "{err}");
+    assert!(!err.to_string().contains('\u{1}'), "{err}");
+    step("ROLLBACK").expect("rollback");
+    let one = format!("{INNER} INTO v FROM con AS c WHERE c.id = 1");
+    for sql in [
+        format!("EXPLAIN ANALYZE {q}"),
+        format!("DO $$ BEGIN PERFORM {INNER} FROM con AS c; END $$"),
+        format!("DO $$ DECLARE v text[]; BEGIN SELECT {one}; END $$"),
+    ] {
+        let mut session = SessionState::default();
+        session.allow_ddl();
+        let err = core
+            .execute_sql_in_session(&ctx("alice"), &mut session, &sql)
+            .expect_err(&sql);
+        assert_eq!(err.wire_code(), "0A000", "{sql}: {err}");
+        assert!(!err.to_string().contains('\u{1}'), "{sql}: {err}");
     }
 }
 
@@ -665,7 +704,7 @@ fn inner_table_can_live_in_a_tenant_schema() {
     );
 }
 
-// DDL を積んだ Tx と cursor は受理しない（PostgreSQL は受理する）。
+// DDL を積んだ Tx は受理しない（PostgreSQL は受理する）。
 // tracked: #4533
 #[test]
 fn explicit_transactions_read_their_own_writes() {
@@ -690,7 +729,4 @@ fn explicit_transactions_read_their_own_writes() {
     let err = step(&sql).expect_err("ddl transaction");
     assert_eq!(err.wire_code(), "0A000", "{err}");
     step("ROLLBACK").expect("rollback");
-    step("BEGIN").expect("begin");
-    let err = step(&format!("DECLARE cur CURSOR FOR {sql}")).expect_err("cursor");
-    assert!(matches!(err.wire_code(), "0A000" | "42601"), "{err}");
 }
