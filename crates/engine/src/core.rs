@@ -12387,16 +12387,6 @@ impl EngineCore {
             .iter()
             .map(|t| t.literal_kind())
             .collect();
-        // Issue #4532: JOIN の WHERE には `= NULL` の葉が無いため、NULL は固定文言で拒否する。
-        if decoded.iter().any(Option::is_none)
-            && crate::sql::params::derived_join_param_layout(&prepared.tokens).is_some()
-        {
-            return Err(
-                crate::sql::allowlist::SqlSurfaceError::feature_not_supported(
-                    "a NULL parameter is not supported in a JOIN with derived tables",
-                ),
-            );
-        }
         let substituted = crate::sql::params::substitute_values_typed_split(
             &prepared.tokens,
             &decoded,
@@ -17518,9 +17508,6 @@ impl EngineCore {
                     }
                 }
                 let body_parsed = ParsedSql::Statement((*validated.body).clone());
-                // ビュー定義・CTE などの本文は利用者の `$n` を含まない（または序数が外側の文とずれる）ため、
-                // 外側の `$n` 置換に位置対応するダミーフラグは渡さない（本文の実リテラルの検証を省略しない）。
-                // `SelectSrf` だけは本文が利用者の `FROM`〜`WHERE` をそのまま持つので、下で外側のフラグを渡す。
                 // Issue #3695: write txn から読む束縛では、窓関数の内側の集計文（`GroupedWindow`）も同じ write txn で
                 // 束縛する（同じ Tx で作った表・追加した列を見る）。matview の葉（`View`）は本文を導出しない。
                 let body_writer = match validated.origin {
@@ -17540,11 +17527,18 @@ impl EngineCore {
                     session,
                     &body_parsed,
                     skip_vector_literal_validation,
-                    // 選択リストの集合返却関数（Issue #4533）: 本文の `WHERE` は利用者の文そのもので、
-                    // 等価述語の序数が外側の文と一致する。渡さないと `$n` のダミー値が型の入力検査に落ちる。
+                    // 外側の `$n` のダミーフラグは、本文が利用者の `WHERE` をそのまま持ち、序数が外側の文と
+                    // 一致する由来にだけ渡す。ほかは本文の実リテラルの検証を省略しないため空にする。
                     match validated.origin {
-                        crate::sql::allowlist::BufferedOrigin::SelectSrf => dummy_equality_flags,
-                        _ => &[],
+                        crate::sql::allowlist::BufferedOrigin::SelectSrf
+                        | crate::sql::allowlist::BufferedOrigin::GroupedWindow => {
+                            dummy_equality_flags
+                        }
+                        // 本文がビュー定義・CTE・派生表・関数呼び出し、または印の要らない `$n` しか持たない JOIN。
+                        crate::sql::allowlist::BufferedOrigin::View
+                        | crate::sql::allowlist::BufferedOrigin::MaterializedCte
+                        | crate::sql::allowlist::BufferedOrigin::FunctionScan
+                        | crate::sql::allowlist::BufferedOrigin::JoinWindow => &[],
                     },
                     // 本文の `LIMIT` は外側の設定値と連動させず独立した既定値で検証する
                     // （result-limits-cli.md の「内側 LIMIT は連動しない」）。具体化 CTE

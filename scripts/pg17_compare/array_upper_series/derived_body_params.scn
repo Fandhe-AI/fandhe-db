@@ -1,0 +1,118 @@
+# Issue #4532: JOIN を本文に持つ派生表 1 つだけの FROM で、本文の WHERE の $n（pgjdbc の getIndexInfo の形）と NULL の束縛。
+Q CREATE TABLE ns4532 (id integer primary key, name text, k integer)
+Q CREATE TABLE ct4532 (id integer primary key, nsid integer, name text, kind text)
+Q INSERT INTO ns4532 (id, name, k) VALUES (1, 'public', 10), (2, 'other', -20)
+Q INSERT INTO ct4532 (id, nsid, name, kind) VALUES (1, 1, 'a', 'p'), (2, 1, 'b', 'u'), (3, 2, 'a', 'p')
+P b1 SELECT tmp.nm, tmp.cid FROM (SELECT c.name AS nm, c.id AS cid FROM ct4532 AS c JOIN ns4532 AS n ON c.nsid = n.id WHERE n.name = $1) AS tmp ORDER BY cid
+D S b1
+S
+B b1p0 b1 public
+E b1p0
+S
+B b1p1 b1 other
+E b1p1
+S
+B b1p2 b1 nothing
+E b1p2
+S
+B b1p3 b1 \N
+D P b1p3
+E b1p3
+S
+P b2 SELECT tmp.nm, tmp.cid FROM (SELECT c.name AS nm, c.id AS cid FROM ct4532 AS c JOIN ns4532 AS n ON c.nsid = n.id WHERE n.name = $2 AND c.name = $1) AS tmp ORDER BY cid
+D S b2
+S
+B b2p0 b2 b public
+E b2p0
+S
+B b2p1 b2 public b
+E b2p1
+S
+B b2p2 b2 \N public
+E b2p2
+S
+B b2p3 b2 b \N
+E b2p3
+S
+P b3 SELECT tmp.nm, tmp.cid FROM (SELECT c.name AS nm, c.id AS cid FROM ct4532 AS c JOIN ns4532 AS n ON c.nsid = n.id WHERE c.name = $1 AND n.name = $1) AS tmp ORDER BY cid
+D S b3
+S
+B b3p0 b3 a
+E b3p0
+S
+B b3p1 b3 \N
+E b3p1
+S
+P b4 SELECT tmp.nm, tmp.cid FROM (SELECT c.name AS nm, c.id AS cid FROM ct4532 AS c JOIN ns4532 AS n ON c.nsid = n.id WHERE n.k = $1 AND c.kind = 'p') AS tmp ORDER BY cid
+D S b4
+S
+B b4p0 b4 -20
+E b4p0
+S
+B b4p1 b4 10
+E b4p1
+S
+B b4p2 b4 ten
+E b4p2
+S
+B b4p3 b4 3000000000
+E b4p3
+S
+B b4p4 b4 \N
+E b4p4
+S
+P b5 SELECT tmp.nm, tmp.cid FROM (SELECT c.name AS nm, c.id AS cid FROM ct4532 AS c JOIN ns4532 AS n ON c.nsid = n.id WHERE c.id = $1) AS tmp ORDER BY cid
+D S b5
+S
+B b5p0 b5 2
+E b5p0
+S
+B b5p1 b5 99
+E b5p1
+S
+B b5p2 b5 \N
+E b5p2
+S
+P b6 SELECT * FROM (SELECT c.name AS nm, c.id AS cid FROM ct4532 AS c JOIN ns4532 AS n ON c.nsid = n.id WHERE n.name = $1) AS tmp ORDER BY cid LIMIT 1
+D S b6
+S
+B b6p0 b6 public
+E b6p0
+S
+# 外側の WHERE の位置への NULL の束縛と、ORDER BY・LIMIT を伴う pgjdbc の TypeInfoCache の形。
+P o1 SELECT a.id, d.nn FROM ns4532 AS a LEFT JOIN (SELECT c.nsid AS ni, n.name AS nn FROM ct4532 AS c JOIN ns4532 AS n ON c.nsid = n.id) AS d ON a.id = d.ni WHERE a.name = $1 ORDER BY d.ni, a.id DESC LIMIT 1
+D S o1
+S
+B o1p0 o1 public
+E o1p0
+S
+B o1p1 o1 \N
+E o1p1
+S
+P o2 SELECT a.id, d.nn FROM ns4532 AS a LEFT JOIN (SELECT c.nsid AS ni, n.name AS nn FROM ct4532 AS c JOIN ns4532 AS n ON c.nsid = n.id) AS d ON a.id = d.ni WHERE a.k = $1 ORDER BY a.id
+D S o2
+S
+B o2p0 o2 -20
+E o2p0
+S
+B o2p1 o2 \N
+E o2p1
+S
+P o3 SELECT a.id, d.nn FROM ns4532 AS a JOIN (SELECT c.nsid AS ni, n.name AS nn FROM ct4532 AS c JOIN ns4532 AS n ON c.nsid = n.id) AS d ON a.id = d.ni WHERE a.id = $1
+D S o3
+S
+B o3p0 o3 \N
+E o3p0
+S
+P o4 SELECT a.id, d.nn FROM ns4532 AS a RIGHT JOIN (SELECT c.nsid AS ni, n.name AS nn FROM ct4532 AS c JOIN ns4532 AS n ON c.nsid = n.id) AS d ON a.id = d.ni WHERE a.id = $1
+D S o4
+S
+B o4p0 o4 \N
+E o4p0
+S
+P o5 SELECT a.id, d.nn FROM ns4532 AS a FULL JOIN (SELECT c.nsid AS ni, n.name AS nn FROM ct4532 AS c JOIN ns4532 AS n ON c.nsid = n.id) AS d ON a.id = d.ni WHERE a.id = $1
+D S o5
+S
+B o5p0 o5 \N
+E o5p0
+S
