@@ -886,10 +886,20 @@ fn recover15_replica_reading_too_slowly_is_cut_at_the_deadline() {
 }
 
 /// 保持位置からの遅れ（レコード数）の上限を超えたレプリカは切られ、保持位置が外れる。再接続しても、
-/// 遅れた位置からは再同期が必要（`RESYNC_REQUIRED`）として拒否される。
+/// 遅れた位置からは再同期が必要（`RESYNC_REQUIRED`）として拒否される。上限以内の位置からは受け付けられる。
 #[test]
 fn recover15_replica_beyond_the_lag_limit_is_cut() {
-    let p = Primary::start("repl-lag", &["--replication-max-lag-records", "3"], true);
+    // `ack_timeout` を大きくして、後で接続する保持役が ack の期限で切られないようにする。
+    let p = Primary::start(
+        "repl-lag",
+        &[
+            "--replication-max-lag-records",
+            "3",
+            "--replication-ack-timeout-secs",
+            "600",
+        ],
+        true,
+    );
     let (mut r, base) = begin_at_current(&p);
     let mut alice = p.setup_table();
     for id in 1..=6 {
@@ -897,9 +907,14 @@ fn recover15_replica_beyond_the_lag_limit_is_cut() {
     }
     assert_eq!(r.drain_until_closed(), Some(E_RESYNC));
     assert!(resync_required_from(&p, base), "lagging start is refused");
-    // 遅れが上限以内の位置からは受け付けられる。
+    // 遅れが上限以内の位置からは受け付けられる。切断で保持位置が外れると次の周期で最新まで刈り込まれるため、
+    // ack しない保持役を現在の位置に接続してから commit を進め、確かめる区間を残す。
+    let (_keeper, kept) = begin_at_current(&p);
+    alice.insert(7);
     let mut probe = Replica::connect(p.repl);
     let (_, _, current) = probe.login(ROLE, ROLE_PW);
+    // 確かめる位置が保持役の保持範囲内で、保持役自身も遅れの上限で切られていないこと。
+    assert!((1..=3).contains(&current.saturating_sub(kept)));
     assert!(!resync_required_from(&p, current.saturating_sub(1)));
 }
 
