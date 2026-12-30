@@ -639,6 +639,43 @@ fn has_row_literal_marker(input: &str) -> bool {
         .starts_with(STORED_BODY_ROW_LITERAL_MARKER)
 }
 
+/// 保存本文の先頭の印を外した文面。印の順は保存する側（`sql::allowlist`）と同じ。
+fn strip_stored_body_markers(input: &str) -> &str {
+    [
+        STORED_BODY_BOOL_LITERAL_MARKER,
+        STORED_BODY_CASE_NAME_MARKER,
+        STORED_BODY_ROW_LITERAL_MARKER,
+    ]
+    .iter()
+    .fold(input, |rest, m| rest.strip_prefix(m).unwrap_or(rest))
+}
+
+/// 論理ダンプに書くマテリアライズド VIEW の本文。復元（`wire_server::dump_file`）はコメントを含む文を拒否するので、
+/// 印を外す。外した文を `CREATE` し直しても、保存される本文の字句が元と同じと確かめられなければ `None`
+/// （意味の違う定義を復元させない）。呼び出し元は `catalog::ddl_export`。
+pub(crate) fn unmarked_matview_body(stored: &str) -> Option<&str> {
+    let bare = strip_stored_body_markers(stored);
+    if bare.len() == stored.len() {
+        return Some(stored);
+    }
+    let statement = format!("CREATE MATERIALIZED VIEW mv AS {bare} WITH NO DATA");
+    // 本文の表名は内部キーのままなので、利用者の文と同じ読み方で内部キーだけを許す。
+    let tokens = tokenize_impl(
+        &statement,
+        false,
+        true,
+        true,
+        BareWords::Statement,
+        Input::Statement,
+        None,
+    )
+    .ok()?;
+    let again = super::allowlist::validate_create_materialized_view_tokens(&tokens).ok()?;
+    let same = tokenize_stored_view_body(again.body_sql()).ok()?
+        == tokenize_stored_view_body(stored).ok()?;
+    same.then_some(bare)
+}
+
 /// 保存する本文に [`STORED_BODY_ROW_LITERAL_MARKER`] が必要か。`tokens` は引用付きの語に印を残した字句。
 pub(crate) fn stored_body_needs_row_literal_marker(tokens: &[Token]) -> bool {
     let mut legacy = tokens.to_vec();
@@ -2311,6 +2348,47 @@ pub(crate) fn strip_one_trailing_semicolon(tokens: &[Token]) -> &[Token] {
 
 #[cfg(test)]
 mod tests {
+    /// ダンプに書く本文は、内部の印を外しても `CREATE` し直した本文と同じ意味のときだけ得られる。
+    #[test]
+    fn unmarked_matview_body_keeps_the_meaning_or_refuses() {
+        let bool_mark = STORED_BODY_BOOL_LITERAL_MARKER;
+        let row_mark = STORED_BODY_ROW_LITERAL_MARKER;
+        for bare in [
+            "SELECT id FROM t WHERE a = 1",
+            // 印の無い本文はそのまま。
+            "SELECT id FROM t WHERE (a, true) = (1, 2)",
+        ] {
+            assert_eq!(unmarked_matview_body(bare), Some(bare));
+        }
+        for (marks, bare) in [
+            (bool_mark.to_string(), "SELECT id FROM t WHERE FALSE"),
+            (
+                bool_mark.to_string(),
+                "SELECT id FROM \"#3.t\" WHERE (a = 1 OR FALSE)",
+            ),
+            (
+                row_mark.to_string(),
+                "SELECT id FROM t WHERE ((true), a) = ((true), 1)",
+            ),
+            (
+                format!("{bool_mark}{row_mark}"),
+                "SELECT id FROM t WHERE (((true), a) = ((true), 1) OR FALSE)",
+            ),
+        ] {
+            let stored = format!("{marks}{bare}");
+            assert_eq!(unmarked_matview_body(&stored), Some(bare), "{stored}");
+        }
+        for stored in [
+            // 行値の印が無いので `true` は列。作り直すと真偽値になる。
+            format!("{bool_mark}SELECT id FROM t WHERE ((a, true) < (1, 2) OR FALSE)"),
+            format!("{bool_mark}SELECT id FROM t WHERE (((true), a) = ((true), 1) OR FALSE)"),
+            // 作り直せない本文。
+            format!("{bool_mark}SELECT id FROM"),
+        ] {
+            assert_eq!(unmarked_matview_body(&stored), None, "{stored}");
+        }
+    }
+
     /// 引用付きの `"true"`・`"false"`・`"null"` は値の位置でだけ印を持ち、名前の位置では [`Token::Ident`] になる
     /// （名前を読む走査へ印を見せない。Issue #4620）。どの字句解析の経路でも同じ。
     #[test]
