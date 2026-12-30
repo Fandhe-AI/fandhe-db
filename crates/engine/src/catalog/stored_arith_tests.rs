@@ -133,6 +133,19 @@ fn encoders_refuse_typed_arithmetic_and_float_round_trips() {
         assert_eq!(decode_index_def("i", &bytes).expect("decode index"), def);
     }
 
+    // 版の混在の検査は `Typed` の拒否とは別に働く。`Typed` を保存できるようになっても混在は書けない。
+    for (e, p, want) in [
+        (Some(Float), Some(Typed), None),
+        (Some(Typed), Some(Float), None),
+        (Some(Typed), Some(Typed), Some(Some(Typed))),
+        (Some(Float), None, Some(Some(Float))),
+        (None, Some(Typed), Some(Some(Typed))),
+        (None, None, Some(None)),
+    ] {
+        let def = index_def(e.map(expression), p.map(predicate));
+        assert_eq!(uniform_index_arith(&def).ok(), want, "{e:?} {p:?}");
+    }
+
     let schema = check_schema(Float);
     let bytes = encode_schema(&schema).expect("encode schema");
     assert_eq!(

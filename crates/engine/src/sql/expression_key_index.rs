@@ -244,9 +244,17 @@ impl CompiledIndexExpressions {
         )
     }
 
+    /// 式要素 `position` の計算の版（一意キー索引のシグネチャの要素の種別を選ぶため。Issue #4647）。
+    pub(crate) fn element_arith(
+        &self,
+        position: usize,
+    ) -> Result<crate::sql::udf_call::ExprArith, TenantWriteError> {
+        Ok(self.elements.get(position).ok_or_else(drifted)?.bound.arith)
+    }
+
     /// 式要素 `position` の識別を `out` へ足す（一意キー索引のマーカーのシグネチャ用）。正規化 SQL・
-    /// 計算の版・結果型・参照列の名前と型の指紋を含めるため、式の変更・参照列の改名・型変更・計算の版の
-    /// 違いで必ず変わる（同じ式でも版が違えばキーが違う。Issue #4647）。
+    /// 結果型・参照列の名前と型の指紋を含めるため、式の変更・参照列の改名・型変更で必ず変わる。計算の版は
+    /// 呼び出し元が要素の種別（[`Self::element_arith`]）で区別する。
     pub(crate) fn push_signature(
         &self,
         position: usize,
@@ -255,7 +263,6 @@ impl CompiledIndexExpressions {
     ) -> Result<(), TenantWriteError> {
         let element = self.elements.get(position).ok_or_else(drifted)?;
         push_len_prefixed_u32(out, element.bound.sql.as_bytes());
-        out.push(element.bound.arith.signature_tag());
         out.push(expr_type_tag(element.bound.ty));
         for (column, referenced) in schema.columns.iter().zip(&element.mask) {
             if !*referenced {

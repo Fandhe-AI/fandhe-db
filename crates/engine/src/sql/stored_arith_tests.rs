@@ -198,11 +198,25 @@ fn user_row(schema: &TableSchema, a: i32) -> Vec<u8> {
 #[test]
 fn unique_index_signature_and_membership_depend_on_the_version() {
     let schema = schema("a");
+    let mut all = std::collections::HashSet::new();
     for (e, p) in [(true, false), (false, true), (true, true)] {
         let (_, float, float_keys) = unique_plan(&schema, &index_def(ExprArith::Float, e, p));
         let (_, typed, typed_keys) = unique_plan(&schema, &index_def(ExprArith::Typed, e, p));
+        // 違いは要素の種別（1 と 2）と、述語の長さの最上位ビットだけ。どちらも `Float` では現れない値なので、
+        // 別の式の `Float` のシグネチャとも一致しない。
         assert_eq!(float.len(), typed.len());
-        assert_ne!(float, typed, "expression={e} predicate={p}");
+        let diff: Vec<(u8, u8)> = float
+            .iter()
+            .zip(&typed)
+            .filter(|(f, t)| f != t)
+            .map(|(f, t)| (*f, *t))
+            .collect();
+        let want: Vec<(u8, u8)> = [e.then_some((1, 2)), p.then_some((0, 0x80))]
+            .into_iter()
+            .flatten()
+            .collect();
+        assert_eq!(diff, want, "expression={e} predicate={p}");
+        assert!(all.insert(float) && all.insert(typed));
         // 述語付きの索引では、版によって `a = 3` の行が索引に入るかが変わる。
         assert_eq!(float_keys, vec![true, !p]);
         assert_eq!(typed_keys, vec![true, true]);

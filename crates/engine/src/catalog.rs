@@ -777,6 +777,27 @@ pub(crate) fn require_float_arith(arith: ExprArith) -> Result<()> {
     }
 }
 
+/// 索引 1 本の式要素と述語に共通の計算の版（どちらも無ければ `None`）。混ざった定義は `Invalid`。
+/// 索引の符号化（[`encode_expression_index_def`]）が使う。読む側（[`DeclaredPartialIndex::from_def`]）は
+/// 述語の版を索引全体の版として式要素にも使うので、混ざったまま保存するとキーの計算が変わる（Issue #4647）。
+fn uniform_index_arith(def: &IndexDef) -> Result<Option<ExprArith>> {
+    let mut found = None;
+    for arith in def
+        .expressions
+        .iter()
+        .flatten()
+        .map(|e| e.arith)
+        .chain(def.predicate.iter().map(|p| p.arith))
+    {
+        if *found.get_or_insert(arith) != arith {
+            return Err(CatalogError::Invalid(
+                "index elements and predicate must use the same arithmetic".to_string(),
+            ));
+        }
+    }
+    Ok(found)
+}
+
 /// 式索引（`v4`）のエンコード（INDEX-10、Issue #1648）。行構成:
 /// `v4`／テーブル／`scalar`／列 CSV（式の位置は空トークン）／照合行（全要素 `-`）／式行
 /// （列の位置は `-`、式の位置は正規化 SQL の UTF-8 を小文字 16 進にしたもの）／参照列行
@@ -794,13 +815,7 @@ fn encode_expression_index_def(def: &IndexDef, columns_csv: &str) -> Result<Stri
     if def.expressions.len() != def.columns.len() || def.collations.len() != def.columns.len() {
         return Err(invalid("index expressions must match the column list"));
     }
-    for arith in def
-        .expressions
-        .iter()
-        .flatten()
-        .map(|e| e.arith)
-        .chain(def.predicate.iter().map(|p| p.arith))
-    {
+    if let Some(arith) = uniform_index_arith(def)? {
         require_float_arith(arith)?;
     }
     let mut expr_tokens: Vec<String> = Vec::with_capacity(def.columns.len());
@@ -1462,7 +1477,7 @@ pub(crate) struct DeclaredPartialIndex {
     pub(crate) index_name: String,
     /// 保存済みの述語の正規化 SQL テキスト（untrusted として再解析・再束縛する）。
     pub(crate) predicate_sql: String,
-    /// 述語と式要素の計算の版（索引 1 本で 1 つ。[`encode_index_def`] が揃っていることを保証する）。
+    /// 述語と式要素の計算の版（索引 1 本で 1 つ。[`uniform_index_arith`] が保存時に揃っていることを確かめる）。
     pub(crate) arith: ExprArith,
     /// 部分 UNIQUE 索引か（INDEX-11 (4)、Issue #1657）。真なら `constraint::UniqueKeyPlan` が述語 TRUE の
     /// 行だけを対象に一意性を強制する。DML ゲート・派生キーの構築には影響しない。

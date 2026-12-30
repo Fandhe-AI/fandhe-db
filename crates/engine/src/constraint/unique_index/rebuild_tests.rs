@@ -1,10 +1,12 @@
 //! 永続の一意キー索引（`user_uniq/{table}`）の再構築の単体テスト（TABLE-16、Issue #4647。設計記録:
 //! `docs/design/stored-definition-arithmetic.md`）。
 //!
-//! 索引の形式の版（[`FORMAT_VERSION`]）を上げると、既存のテナントは次の書き込みで索引を 1 回だけ作り直す。
-//! ここでは、作り直しの前・途中・失敗後のどの状態でも、不完全なキーや古いキーで検査しないこと（重複を
-//! `23505` で拒否する）と、作り直しがほかのテナントの索引に触れないことを固定する。古い状態は、DB を閉じて
-//! から索引のバイト列を直接書き換えて作る。
+//! 固定することは 2 つ。
+//! (1) 計算の版の導入前のバイナリが作った索引は、そのまま使い、作り直さない。大きい表の作り直しは commit の
+//!     上限や `statement_timeout` に当たり、更新しただけで書き込めなくなるため。
+//! (2) マーカーが合わない索引（形式の版か宣言が違う）は次の書き込みで作り直す。その前・途中・失敗後の
+//!     どの状態でも、不完全なキーや古いキーで検査せず（重複を `23505` で拒否する）、ほかのテナントの索引に
+//!     触れない。古い状態は、DB を閉じてから索引のバイト列を直接書き換えて作る。
 
 use super::*;
 use crate::core::EngineCore;
@@ -46,11 +48,16 @@ fn seed(path: &Path) {
     }
 }
 
+/// `ux` の索引の中身。
 fn entries(path: &Path, tenant: &str) -> Entries {
+    entries_of(path, "ux", tenant)
+}
+
+fn entries_of(path: &Path, table: &str, tenant: &str) -> Entries {
     let db = redb::Database::create(path).expect("open raw");
     let txn = db.begin_write().expect("begin");
     let out = {
-        let name = crate::catalog::user_uniq_table_name("ux");
+        let name = crate::catalog::user_uniq_table_name(table);
         let t = txn
             .open_table(crate::catalog::user_uniq_table_def(&name))
             .expect("index table");
@@ -95,14 +102,14 @@ fn marker(entries: &Entries) -> Option<&Vec<u8>> {
         .map(|(_, v)| v)
 }
 
-/// 版 4 のマーカーを持つ索引へ戻す。`keep` が偽を返すキーは落とす（古いキーが信用できない状態を作る）。
+/// 古い形式の版のマーカーを持つ索引へ戻す。`keep` が偽を返すキーは落とす（古いキーが信用できない状態を作る）。
 fn downgrade(path: &Path, tenant: &str, keep: impl Fn(&[u8]) -> bool) {
     let next = entries(path, tenant)
         .into_iter()
         .filter(|(k, _)| k.as_slice() == MARKER_SUBKEY.as_slice() || keep(k))
         .map(|(k, mut v)| {
             if k.as_slice() == MARKER_SUBKEY.as_slice() {
-                v.splice(0..4, 4u32.to_be_bytes());
+                v.splice(0..4, (FORMAT_VERSION - 1).to_be_bytes());
             }
             (k, v)
         })
@@ -122,7 +129,7 @@ fn assert_duplicates_rejected(core: &EngineCore, tenant: &str) {
     }
 }
 
-/// 版 4 のマーカーが付いたキーは、中身が欠けていても信用しない。作り直した後は、欠けの無い索引に戻る。
+/// 古い形式の版のマーカーが付いたキーは、中身が欠けていても信用しない。作り直した後は、欠けの無い索引に戻る。
 #[test]
 fn outdated_version_is_rebuilt_even_when_its_keys_are_missing() {
     let path = unique_db_path("uniq-rebuild-outdated");
@@ -342,5 +349,120 @@ fn rebuild_is_confined_to_the_writing_tenant_and_safe_under_concurrent_writers()
             .sum();
         assert_eq!(total, 20, "{tenant}");
         assert_duplicates_rejected(&core, tenant);
+    }
+}
+
+/// 作り直しの検出に使う目印を、テナントの索引へ直接入れる。どのサブキーの種別とも重ならず、検査にも使われ
+/// ないので残り続けるが、作り直しはテナントのキーを全部消すので消える。
+const SENTINEL: &[u8] = &[0xF0, 0x01];
+
+fn plant_sentinel(path: &Path, table: &str, tenant: &str) {
+    let db = redb::Database::create(path).expect("open raw");
+    let txn = db.begin_write().expect("begin");
+    {
+        let name = crate::catalog::user_uniq_table_name(table);
+        let mut t = txn
+            .open_table(crate::catalog::user_uniq_table_def(&name))
+            .expect("index table");
+        t.insert((tenant, SENTINEL), &[][..]).expect("insert");
+    }
+    txn.commit().expect("commit");
+}
+
+fn has_sentinel(entries: &Entries) -> bool {
+    entries.iter().any(|(k, _)| k.as_slice() == SENTINEL)
+}
+
+fn index_catalog_generation(path: &Path) -> u64 {
+    use redb::ReadableDatabase as _;
+    let db = redb::Database::create(path).expect("open raw");
+    let txn = db.begin_read().expect("begin read");
+    crate::catalog::index_catalog_generation_in_txn(&txn).expect("generation")
+}
+
+/// 計算の版の導入前のコミットのバイナリが作った固定 DB（`tests/fixtures/stored_float_arith/`）を開いて書いても、
+/// 主キー・`UNIQUE`・一意の式索引・部分一意索引の索引を作り直さない。マーカーは 1 バイトも変わらず、索引の
+/// 宣言の世代も進まない。
+#[test]
+fn index_built_before_the_arithmetic_version_is_kept() {
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/stored_float_arith/legacy.redb"
+    );
+    let path = unique_db_path("uniq-legacy-kept");
+    let _g = CleanupGuard(path.clone());
+    std::fs::copy(fixture, &path).expect("copy the fixture");
+    let writes = [
+        ("ck", "INSERT INTO ck (id, a, b) VALUES (900, 2, 8)"),
+        ("ix", "INSERT INTO ix (id, a, v) VALUES (900, 900, 'n')"),
+        ("ux", "INSERT INTO ux (id, a, v) VALUES (900, 900, 'n')"),
+        ("up", "INSERT INTO up (id, a, k) VALUES (900, 2, 900)"),
+        ("ue", "INSERT INTO ue (id, a, k) VALUES (900, 900, 900)"),
+        (
+            "plain_u",
+            "INSERT INTO plain_u (id, code) VALUES (900, 'n')",
+        ),
+        ("pol", "INSERT INTO pol (id, a) VALUES (900, 2)"),
+    ];
+    let tenants = ["tenant-a", "tenant-b"];
+    let mut before = Vec::new();
+    for (table, _) in writes {
+        for tenant in tenants {
+            plant_sentinel(&path, table, tenant);
+            let old = entries_of(&path, table, tenant);
+            assert!(marker(&old).is_some(), "{table} {tenant}");
+            before.push((table, tenant, old));
+        }
+    }
+    let generation = index_catalog_generation(&path);
+    {
+        let core = EngineCore::open(&path).expect("open");
+        for (_, sql) in writes {
+            for tenant in tenants {
+                exec(&core, tenant, sql).unwrap_or_else(|e| panic!("{tenant}: {sql}: {e}"));
+            }
+        }
+    }
+    for (table, tenant, old) in &before {
+        let new = entries_of(&path, table, tenant);
+        assert_eq!(marker(&new), marker(old), "{table} {tenant}");
+        assert!(
+            has_sentinel(&new),
+            "{table} {tenant}: the index was rebuilt"
+        );
+        assert!(
+            new.len() > old.len(),
+            "{table} {tenant}: the write is indexed"
+        );
+        assert!(old.iter().all(|e| new.contains(e)), "{table} {tenant}");
+    }
+    assert_eq!(index_catalog_generation(&path), generation);
+
+    // 対照: マーカーが合わなければ作り直し、目印は消える。
+    downgrade(&path, "tenant-a", |_| true);
+    assert!(has_sentinel(&entries(&path, "tenant-a")));
+    let core = EngineCore::open(&path).expect("reopen");
+    exec(
+        &core,
+        "tenant-a",
+        "INSERT INTO ux (id, a, v) VALUES (901, 902, 'n')",
+    )
+    .expect("insert");
+    drop(core);
+    assert!(!has_sentinel(&entries(&path, "tenant-a")));
+}
+
+/// 述語の長さの欄は、倍精度では長さそのもの、整数の算術では最上位ビット付き。印と区別できない長さは拒否する。
+#[test]
+fn predicate_length_field_keeps_the_version_flag_unambiguous() {
+    use crate::constraint::predicate_len_field as field;
+    use crate::sql::udf_call::ExprArith::{Float, Typed};
+    const MAX: usize = 0x7FFF_FFFF;
+    assert_eq!(field(11, Float).ok(), Some(11));
+    assert_eq!(field(11, Typed).ok(), Some(0x8000_000B));
+    assert_eq!(field(MAX, Float).ok(), Some(0x7FFF_FFFF));
+    for arith in [Float, Typed] {
+        assert!(field(MAX + 1, arith).is_err());
+        assert!(field(usize::MAX, arith).is_err());
     }
 }

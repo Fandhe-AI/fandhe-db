@@ -2236,14 +2236,6 @@ impl ExprArith {
     /// `CREATE POLICY`・`CREATE FUNCTION`）だけが使い、保存済みの定義の再束縛・書き直しは定義の版を使う。
     /// `Typed` の記録を読む側（各カタログの復号）が拒否する間は `Float` から変えない。
     pub(crate) const NEW_STORED_DEFINITION: Self = Self::Float;
-
-    /// 永続の一意キー索引の署名（[`crate::constraint`]）に入れる値。版が違う定義のキーを取り違えない。
-    pub(crate) fn signature_tag(self) -> u8 {
-        match self {
-            Self::Float => 0,
-            Self::Typed => 1,
-        }
-    }
 }
 
 /// 束縛している式の位置（[`BindEnv::place`]。Issue #4647）。条件・集計の引数はこれまで倍精度で計算して

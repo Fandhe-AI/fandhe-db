@@ -27,6 +27,7 @@ use crate::catalog::{
     ReferentialAction, TableSchema,
 };
 use crate::row_codec::ScalarRef;
+use crate::sql::udf_call::ExprArith;
 use crate::storage::change_log::{CaptureWriteTxn as _, CapturingTable};
 use crate::storage::rowid::{row_key, split_row_key, RowId};
 use crate::tenant::TenantWriteError;
@@ -474,10 +475,10 @@ impl UniqueKeyPlan {
                 out,
             )?;
             let predicate = spec.predicate.sql.as_bytes();
-            out.extend_from_slice(&(predicate.len() as u32).to_be_bytes());
+            out.extend_from_slice(
+                &predicate_len_field(predicate.len(), spec.predicate.arith)?.to_be_bytes(),
+            );
             out.extend_from_slice(predicate);
-            // 述語が同じでも計算の版が違えば対象の行が違う（Issue #4647）。
-            out.push(spec.predicate.arith.signature_tag());
         }
         Ok(())
     }
@@ -497,7 +498,7 @@ impl UniqueKeyPlan {
         for element in elements {
             match element {
                 ExprUniqueElem::Column(idx) => {
-                    out.push(0);
+                    out.push(SIGNATURE_ELEMENT_COLUMN);
                     let column = schema.columns.get(*idx);
                     out.push(column.map(|c| c.ty.unique_key_tag()).unwrap_or(0));
                     let col_name = column.map(|c| c.name.as_bytes()).unwrap_or(&[]);
@@ -505,15 +506,42 @@ impl UniqueKeyPlan {
                     out.extend_from_slice(col_name);
                 }
                 ExprUniqueElem::Expr(pos) => {
-                    out.push(1);
                     let compiled = compiled
                         .ok_or_else(|| internal("unique expression index is not compiled"))?;
+                    out.push(match compiled.element_arith(*pos)? {
+                        ExprArith::Float => SIGNATURE_ELEMENT_EXPR,
+                        ExprArith::Typed => SIGNATURE_ELEMENT_TYPED_EXPR,
+                    });
                     compiled.push_signature(*pos, schema, out)?;
                 }
             }
         }
         Ok(())
     }
+}
+
+/// シグネチャの要素の種別。[`ExprArith::Float`] の式は計算の版の導入前と同じ値にして、既存の索引の
+/// マーカーを有効なまま保つ。[`ExprArith::Typed`] の式は種別そのものを変え、同じ式の倍精度のキーと
+/// 取り違えない（Issue #4647）。
+const SIGNATURE_ELEMENT_COLUMN: u8 = 0;
+const SIGNATURE_ELEMENT_EXPR: u8 = 1;
+const SIGNATURE_ELEMENT_TYPED_EXPR: u8 = 2;
+
+/// 部分索引の述語の長さの欄で、計算の版が [`ExprArith::Typed`] であることを表す最上位ビット。
+const SIGNATURE_TYPED_PREDICATE_FLAG: u32 = 1 << 31;
+
+/// 部分索引の述語の長さの欄。[`ExprArith::Float`] は長さだけで、計算の版の導入前と同じ値になる。
+/// 長さ（保存時の上限は `catalog::MAX_INDEX_EXPRESSION_SQL_LEN`）が最上位ビットへ届く場合は、版の印と
+/// 区別できないため拒否する。
+fn predicate_len_field(len: usize, arith: ExprArith) -> Result<u32, TenantWriteError> {
+    let len = u32::try_from(len)
+        .ok()
+        .filter(|len| len & SIGNATURE_TYPED_PREDICATE_FLAG == 0)
+        .ok_or_else(|| internal("index predicate is too long"))?;
+    Ok(match arith {
+        ExprArith::Float => len,
+        ExprArith::Typed => len | SIGNATURE_TYPED_PREDICATE_FLAG,
+    })
 }
 
 /// COMMIT 時に検査すべき遅延 `FOREIGN KEY` の範囲（TABLE-17・TASK-205、
