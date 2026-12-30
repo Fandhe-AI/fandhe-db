@@ -4507,10 +4507,10 @@ pub struct ValidatedJoin {
     /// `WHERE` 句（省略可）の論理木。`Statement`／`ParsedSql` の列挙型サイズを
     /// 抑える（clippy `large_enum_variant` 対応）ため `Box` で保持する。
     pub(crate) where_clause: Option<Box<JoinWhereExpr>>,
-    /// `where_clause` の最上位の `AND` の裸の `true`・`<列> = null` を、同じ名前の列が無ければ定数として
-    /// 読むか。`SELECT` の JOIN の構文が、`WHERE` に引用付きの `"true"`・`"false"`・`"null"` の印が
-    /// 無いときだけ立てる。結合 DML から組み立てる JOIN は `false`。
-    pub(crate) where_bare_words: bool,
+    /// `where_clause` の最上位の `AND` の裸の `true`・`false`・`<列> = null` を定数の語として読むか
+    /// （`sql::join::plan` の `resolve_constant_words`）。`SELECT` の JOIN の構文だけが立てる。結合 DML から
+    /// 組み立てる JOIN は `false`。
+    pub(crate) where_constants: bool,
     /// 非集計形のスカラー `ORDER BY`（空なら指定なし）。集計形の `ORDER BY` は
     /// 同じ型のキーで保持し、対象が集計項目名かキー列かは束縛段で解決する。
     pub(crate) order_by: Vec<JoinOrderKey>,
@@ -25540,8 +25540,19 @@ impl<'a> Parser<'a> {
         ) {
             self.sink_mark(self.pos, role);
         }
+        // 値の位置の引用付き `"true"`／`"false"`／`"null"` は `Ident` へ戻して位置だけを覚えているため、
+        // 列参照に印を移して裸の定数の語と区別する。
+        let quoted = self.is_quoted_at(self.pos);
         match self.advance() {
             // 引用付き `"true"`／`"false"` は列名（従来経路。Issue #1526・PR #2297 指摘）。
+            Some(Token::Ident(name))
+                if quoted
+                    && ["true", "false", "null"]
+                        .iter()
+                        .any(|w| name.eq_ignore_ascii_case(w)) =>
+            {
+                Ok(ColumnRef::unqualified_quoted_bool_word(name.clone()))
+            }
             Some(Token::Ident(name)) => Ok(ColumnRef::unqualified(name.clone())),
             Some(Token::QuotedBoolWord(name)) => {
                 Ok(ColumnRef::unqualified_quoted_bool_word(name.clone()))
@@ -27623,18 +27634,9 @@ fn parse_join_syntax(
         steps.push(JoinStep { kind, condition });
     }
 
-    let mut where_bare_words = false;
     let where_clause = if matches!(p.peek(), Some(Token::Keyword(Keyword::Where))) {
         p.advance();
-        let start = p.pos;
-        let expr = parse_join_where(&mut p)?;
-        where_bare_words = !p
-            .tokens
-            .iter()
-            .take(p.pos)
-            .skip(start)
-            .any(|t| matches!(t, Token::QuotedBoolWord(_) | Token::QuotedNull(_)));
-        Some(Box::new(expr))
+        Some(Box::new(parse_join_where(&mut p)?))
     } else {
         None
     };
@@ -27718,7 +27720,7 @@ fn parse_join_syntax(
         projection,
         column_aliases,
         where_clause,
-        where_bare_words,
+        where_constants: true,
         order_by,
         aggregate,
         limit,

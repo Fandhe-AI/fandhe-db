@@ -6,6 +6,7 @@
 use engine::core::EngineCore;
 use engine::sql::mode::SessionState;
 use engine::sql::params::DeclaredParamType;
+use engine::sql::transaction::SessionTransaction;
 
 use crate::sql3748_common::{auto, base_world, ctx, session_for, verdict};
 
@@ -308,4 +309,87 @@ fn another_tenants_schema_responds_uniformly() {
         }
     }
     assert_eq!(seen.len(), 1, "{seen:?}");
+}
+
+/// 所有者（ロール 1）として `txn` で文を実行する。
+fn run_as_owner<'e>(
+    core: &'e EngineCore,
+    session: &mut SessionState,
+    txn: &mut SessionTransaction<'e>,
+    sql: &str,
+) {
+    session.bind_role_ids(1, 1);
+    let out = verdict(&core.execute_sql_in_txn(&ctx("alice"), session, txn, sql));
+    assert!(!out.contains('|'), "{sql}: {out}");
+}
+
+/// DDL の権限を持たないロール `role` のセッションで `txn` の Parse を行い、誤りのコードを返す。
+fn parse_as<'e>(
+    core: &'e EngineCore,
+    txn: &SessionTransaction<'e>,
+    role: u64,
+    sql: &str,
+) -> Option<&'static str> {
+    core.parse_sql_prepared_with_declared_in_txn(&role_session("alice", role), txn, sql, &[])
+        .err()
+        .map(|e| e.wire_code())
+}
+
+/// 明示 Tx の Parse は、その Tx の未 commit の `GRANT`・`REVOKE`・`CREATE ROLE` を反映した権限で判定する。
+#[test]
+fn parse_in_a_transaction_follows_its_own_grants() {
+    let (core, _g) = world("sql4532-parse-txn");
+    let sql = BODY.replace("{w}", "a.k LIKE $1");
+    let mut session = role_session("alice", 1);
+    session.allow_ddl();
+    let mut txn = core.new_session_transaction();
+    run_as_owner(&core, &mut session, &mut txn, "BEGIN");
+    assert_eq!(parse_as(&core, &txn, 2, &sql), Some("42501"));
+    run_as_owner(&core, &mut session, &mut txn, "GRANT SELECT ON ka TO rb");
+    run_as_owner(&core, &mut session, &mut txn, "GRANT SELECT ON kb TO rb");
+    assert_eq!(parse_as(&core, &txn, 2, &sql), Some("42601"));
+    run_as_owner(&core, &mut session, &mut txn, "REVOKE SELECT ON ka FROM rd");
+    assert_eq!(parse_as(&core, &txn, 4, &sql), Some("42501"));
+    // 同じ Tx で作ったロール（作成順で 5）。
+    run_as_owner(&core, &mut session, &mut txn, "CREATE ROLE re");
+    assert_eq!(parse_as(&core, &txn, 5, &sql), Some("42501"));
+    run_as_owner(&core, &mut session, &mut txn, "ROLLBACK");
+}
+
+/// 再 Parse の型の誤りの前の権限の判定も、その Tx の未 commit の `GRANT` を反映する（反映しないと
+/// `42501` になる）。
+#[test]
+fn reparse_in_a_transaction_follows_its_own_grants() {
+    let (core, _g) = world("sql4532-reparse-txn");
+    let mut owner = role_session("alice", 1);
+    owner.allow_ddl();
+    let mut txn = core.new_session_transaction();
+    for sql in [
+        "BEGIN",
+        "GRANT SELECT ON ka TO rb",
+        "GRANT SELECT ON kb TO rb",
+    ] {
+        run_as_owner(&core, &mut owner, &mut txn, sql);
+    }
+    let reader = role_session("alice", 2);
+    let prepared = core
+        .parse_sql_prepared_with_declared_in_txn(
+            &reader,
+            &txn,
+            &BODY.replace("{w}", "a.s LIKE $1"),
+            &[],
+        )
+        .expect("parse");
+    run_as_owner(
+        &core,
+        &mut owner,
+        &mut txn,
+        "ALTER TABLE ka ALTER COLUMN s TYPE INTEGER USING 0",
+    );
+    let out = core
+        .refresh_prepared_in_txn(&reader, &txn, &std::sync::Arc::new(prepared))
+        .err()
+        .map(|e| e.wire_code());
+    assert_eq!(out, Some("42601"));
+    run_as_owner(&core, &mut owner, &mut txn, "ROLLBACK");
 }

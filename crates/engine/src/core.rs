@@ -8533,7 +8533,16 @@ impl EngineCore {
         path_src: Option<PathSnap<'_>>,
         probe: Option<&dyn crate::sql::txn_overlay::NonTableProbe>,
     ) -> Result<Option<PreparedSql>, crate::sql::allowlist::SqlSurfaceError> {
-        self.refresh_prepared_src_view(session, prepared, path_src, probe, None, None, None)
+        self.refresh_prepared_src_view(
+            session,
+            prepared,
+            path_src,
+            probe,
+            None,
+            None,
+            None,
+            crate::sql::privilege_gate::read::AclSource::Latest,
+        )
     }
 
     /// [`Self::refresh_prepared_src`] の Tx の版の照合つき版（Issue #3551）。`current_view` が `Some(v)` の入口
@@ -8551,6 +8560,7 @@ impl EngineCore {
         current_view: Option<Option<crate::sql::transaction::TxnCatalogView>>,
         insert_select_writer: Option<&redb::WriteTransaction>,
         describe_gate: Option<&DescribeGate<'_>>,
+        acl_src: crate::sql::privilege_gate::read::AclSource<'_>,
     ) -> Result<Option<PreparedSql>, crate::sql::allowlist::SqlSurfaceError> {
         let is_refresh = matches!(prepared.dummy_parsed, ParsedSql::RefreshMaterializedView(_));
         self.refresh_prepared_src_view_unmasked(
@@ -8561,6 +8571,7 @@ impl EngineCore {
             current_view,
             insert_select_writer,
             describe_gate,
+            acl_src,
         )
         .map_err(|e| mask_refresh_name_error(session, is_refresh, e))
     }
@@ -8576,6 +8587,7 @@ impl EngineCore {
         current_view: Option<Option<crate::sql::transaction::TxnCatalogView>>,
         insert_select_writer: Option<&redb::WriteTransaction>,
         describe_gate: Option<&DescribeGate<'_>>,
+        acl_src: crate::sql::privilege_gate::read::AclSource<'_>,
     ) -> Result<Option<PreparedSql>, crate::sql::allowlist::SqlSurfaceError> {
         let read_snap = path_src.and_then(PathSnap::as_read);
         let view_stale = current_view.is_some_and(|v| prepared.catalog_view != v);
@@ -8653,7 +8665,7 @@ impl EngineCore {
                 path_src,
                 probe,
                 &std::cell::Cell::new(false),
-                crate::sql::privilege_gate::read::AclSource::Latest,
+                acl_src,
             )?
         };
         if !matches!(
@@ -8681,6 +8693,7 @@ impl EngineCore {
                 path_src,
                 probe,
                 Self::refresh_incompatible(),
+                acl_src,
             ) {
                 refresh_param_diag::ParamTypeChangeOutcome::Accept(re) => reparsed = *re,
                 refresh_param_diag::ParamTypeChangeOutcome::Reject(e) => return Err(e),
@@ -8879,6 +8892,8 @@ impl EngineCore {
             Some(txn.catalog_view()),
             Self::insert_select_writer(txn),
             Some(&|p: &ParsedSql| txn_ddl::check_post_ddl_describe(session, txn, p)),
+            Self::acl_source_in_txn(txn)
+                .unwrap_or(crate::sql::privilege_gate::read::AclSource::Latest),
         )
     }
 
@@ -16151,6 +16166,8 @@ impl EngineCore {
                 Some(txn.catalog_view()),
                 Self::insert_select_writer(txn),
                 Some(&|p: &ParsedSql| txn_ddl::check_post_ddl_describe(session, txn, p)),
+                Self::acl_source_in_txn(txn)
+                    .unwrap_or(crate::sql::privilege_gate::read::AclSource::Latest),
             )?;
             let prepared = refreshed.as_ref().unwrap_or(prepared);
             observe(prepared);

@@ -147,39 +147,75 @@ fn constant_conjuncts_in_enclosing_statements() {
     );
 }
 
-/// 同じ名前の列がある語は、引用の有無と大文字小文字によらず `main` と同じ列の読み方のまま。
+/// 引用付きの語はつねに列参照。裸の `true`・`false` は同名の列があっても定数の語、`= null` は
+/// `null` という列が無いときだけ定数。
 // tracked: #4532
 #[test]
-fn words_that_name_a_column_stay_columns() {
+fn quoted_words_are_columns_and_bare_truth_words_are_constants() {
     let (core, _g) = world("sql4532-const-quoted");
     for q in [
-        "CREATE TABLE kq (id BIGINT PRIMARY KEY, s TEXT, \"true\" BOOLEAN, \"null\" TEXT)",
-        "CREATE TABLE kz (id BIGINT PRIMARY KEY, s TEXT, \"TRUE\" BOOLEAN, \"Null\" TEXT)",
-        "INSERT INTO kq (id, s, \"true\", \"null\") VALUES (1, 'x', false, 'x'), (2, 'y', true, 'y')",
-        "INSERT INTO kz (id, s, \"TRUE\", \"Null\") VALUES (1, 'x', false, 'x'), (2, 'y', true, 'y')",
+        "CREATE TABLE kq (id BIGINT PRIMARY KEY, s TEXT, \"true\" BOOLEAN, \"false\" BOOLEAN, \"null\" TEXT)",
+        "INSERT INTO kq (id, s, \"true\", \"false\", \"null\") \
+         VALUES (1, 'x', false, true, 'x'), (2, 'y', true, false, 'y')",
     ] {
         auto(&core, "alice", q);
     }
-    let only_true = "rows [[SignedInteger(2)]]";
+    let sql = |w: &str| format!("SELECT q.id FROM kq AS q JOIN ka AS a ON a.id = q.id WHERE {w}");
     let both = "rows [[SignedInteger(1)], [SignedInteger(2)]]";
-    for (table, truth, null) in [("kq", "true", "null"), ("kz", "TRUE", "Null")] {
-        let sql = |w: &str| {
-            format!("SELECT q.id FROM {table} AS q JOIN ka AS a ON a.id = q.id WHERE {w}")
-        };
-        for tail in ["", " ORDER BY q.id", " LIMIT 5", " FOR UPDATE"] {
-            for word in [format!("\"{truth}\""), truth.to_string()] {
-                let w = format!("{word}{tail}");
-                assert_eq!(run(&core, &sql(&w)), only_true, "{table} {w}");
-            }
+    for tail in ["", " ORDER BY q.id", " LIMIT 5", " FOR UPDATE"] {
+        let w = format!("\"true\"{tail}");
+        assert_eq!(run(&core, &sql(&w)), "rows [[SignedInteger(2)]]", "{w}");
+        let w = format!("\"false\"{tail}");
+        assert_eq!(run(&core, &sql(&w)), "rows [[SignedInteger(1)]]", "{w}");
+        for word in ["true", "TRUE"] {
+            let w = format!("{word}{tail}");
+            assert_eq!(run(&core, &sql(&w)), both, "{w}");
         }
-        for word in [format!("\"{null}\""), null.to_string()] {
-            let w = format!("q.s = {word} ORDER BY q.id");
-            assert_eq!(run(&core, &sql(&w)), both, "{table} {w}");
+        let out = run(&core, &sql(&format!("false{tail}")));
+        assert!(out.starts_with("42703|"), "{tail}: {out}");
+    }
+    for word in ["\"null\"", "null"] {
+        let w = format!("q.s = {word} ORDER BY q.id");
+        assert_eq!(run(&core, &sql(&w)), both, "{w}");
+    }
+}
+
+/// 列の無い引用付きの語は定数にならず、簡易クエリと拡張クエリのどちらも `42703`。`MERGE` の
+/// `WHEN NOT MATCHED BY SOURCE THEN DELETE` は 1 行も消さない。
+#[test]
+fn quoted_words_without_a_column_are_never_constants() {
+    let (core, _g) = world("sql4532-const-nocolumn");
+    let shapes = [
+        joined("JOIN", "WHERE \"true\""),
+        joined("JOIN", "WHERE \"false\""),
+        joined("JOIN", "WHERE a.s = \"null\""),
+        joined("LEFT JOIN", "WHERE a.s = \"NULL\""),
+        joined("JOIN", "WHERE true AND \"true\""),
+        joined("JOIN", "WHERE true AND a.s = \"end\""),
+    ];
+    let mut shapes = shapes.to_vec();
+    for tail in ["", " FOR UPDATE", " FOR SHARE", " FETCH FIRST 2 ROWS ONLY"] {
+        for w in ["\"true\"", "\"false\"", "a.s = \"null\""] {
+            shapes.push(format!(
+                "SELECT a.id FROM ka AS a JOIN kb AS b ON a.id = b.aid WHERE {w}{tail}"
+            ));
         }
     }
-    // 列の無い表では、`WHERE` に引用の印が残る語は列名のまま `42703`。
-    let out = run(&core, &joined("JOIN", "WHERE \"true\""));
-    assert!(out.starts_with("42703|"), "{out}");
+    for w in ["\"true\"", "a.s = \"null\""] {
+        shapes.push(format!(
+            "MERGE INTO kb AS t USING (SELECT a.id AS x FROM ka AS a JOIN kb AS b ON a.id = b.aid \
+             WHERE {w}) AS u ON t.id = u.x WHEN NOT MATCHED BY SOURCE THEN DELETE \
+             USING OPERATION_ID 'op-quoted'"
+        ));
+    }
+    let count = "SELECT count(*) FROM kb";
+    let before = run(&core, count);
+    for sql in &shapes {
+        for out in [run(&core, sql), bound(&core, sql, &[])] {
+            assert!(out.starts_with("42703|"), "{sql}: {out}");
+        }
+        assert_eq!(run(&core, count), before, "{sql}");
+    }
 }
 
 /// 定数の項は最上位の `AND` の要素だけ。`OR` の下・定数 `false`・ON・結合 DML は従来どおり。

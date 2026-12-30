@@ -145,6 +145,7 @@ impl EngineCore {
         path_src: Option<PathSnap<'_>>,
         probe: Option<&dyn NonTableProbe>,
         fallback: SqlSurfaceError,
+        acl_src: crate::sql::privilege_gate::read::AclSource<'_>,
     ) -> ParamTypeChangeOutcome {
         use ParamTypeChangeOutcome::{Accept, Reject};
         if vanished_param_column(&prepared.param_types, new_types, new_unresolved) {
@@ -163,7 +164,7 @@ impl EngineCore {
             path_src,
             probe,
             &std::cell::Cell::new(false),
-            crate::sql::privilege_gate::read::AclSource::Latest,
+            acl_src,
         ) {
             Err(e) if is_passthrough_type_error(&e) => Reject(e),
             Ok(re)

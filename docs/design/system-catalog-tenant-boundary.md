@@ -745,7 +745,8 @@ pgjdbc の `TypeInfoCache`（REL42.7.8、`TypeInfoCache.java` の L253-266・L41
 | 派生表と実表を JOIN する文の `$n` の比較相手の列が、文字列系でも整数でもない実表の列（`BOOLEAN` など。1 つの実表だけが持つ列） | 受理 | `42601` |
 | 派生表と実表を JOIN する文の `$n` の比較相手の列名が曖昧 | Parse で `42702` | Parse は成功し、Describe・Execute で `42702` |
 | JOIN の `WHERE` の定数 `false`・`NULL`、`<列> < NULL`、`true = true`、`NULL = <列>` | 受理 | `42703` |
-| `true`・`null` という名前の列（大文字混じりを含む）がある JOIN の `WHERE` の裸の `true`・`<列> = null` | 定数 | 列（`main` と同じ。PostgreSQL と行が違う） |
+| `null` という名前の列がある JOIN の `WHERE` の `<列> = null` | 定数 | 列同士の比較 |
+| `OR` の下・`ON`・結合 DML の裸の `true`（同名の列がある表） | 定数 | 列 |
 | `"null"` という列が無い表の `<列> = "null"`（引用の印が字句段で落ちる位置） | `42703` | 該当なし |
 | JOIN の `WHERE` の `OR` の下の `true`・`<列> = NULL` | 受理 | `42703`（整数の等値を併せ持つと `42601`） |
 | `ON`・結合 DML（`UPDATE ... FROM`・`DELETE ... USING`）・`MERGE` の条件の `true`・`<列> = NULL` | 受理 | `42703`・`42601` |
@@ -771,15 +772,18 @@ pgjdbc の `TypeInfoCache`（REL42.7.8、`TypeInfoCache.java` の L253-266・L41
 | JOIN の選択リストで比較と `*`・`<別名>.*` を併用 | 受理 | `42601` |
 | JOIN の選択リストの `-<整数>::<型>`（`-5::integer` など、PostgreSQL が値を返す組） | 受理 | `42601` |
 
-- **JOIN の `WHERE` の定数の項**（束縛段の `resolve_bare_words`）: `SELECT` の JOIN の `WHERE`（派生表の本文を含む）の
-  最上位の `AND` の要素で、裸の `true` と `<列> = null` を、同じ名前の列が無いとき（`main` では `42703`）に定数として
-  読む。`true` は条件を足さない（外部結合の NULL 埋めの行も残る）。`= null` は束縛した `NULL` と同じ、どの行にも
-  成立しない条件で、左辺の列の解決・権限・RLS は通常どおり掛かる。JOIN を持つ `SELECT` を含む文
-  （`INSERT ... SELECT`・CTAS・`DECLARE`・再帰項・派生表の本文・`MERGE` の source の派生表）でも同じ。
-  - 列があれば列として読む形を保つ理由: 字句段は引用付きの `"true"`・`"null"` を裸の語と同じトークンに落とす位置が
-    あり、構文段では区別できない。列の有無で分ければ、`main` で成功していた文の行は変わらない。
-  - `OR` の下、`ON`、結合 DML・`MERGE` の条件は変えない。`false`・裸の `NULL` は、列を持たない不成立の条件を
-    結合の計画が表せないため受理しない。
+- **JOIN の `WHERE` の定数の項**（束縛段の `resolve_constant_words`）: `SELECT` の JOIN の `WHERE`（派生表の本文を含む）の
+  最上位の `AND` の要素で、裸の `true` と `<列> = null` を定数の語として読む。`true` は条件を足さない（外部結合の
+  NULL 埋めの行も残る）。`= null` は束縛した `NULL` と同じ、どの行にも成立しない条件で、左辺の列の解決・権限・RLS は
+  通常どおり掛かる。JOIN を持つ `SELECT` を含む文（`INSERT ... SELECT`・CTAS・`DECLARE`・再帰項・派生表の本文・
+  `MERGE` の source の派生表）でも同じ。
+  - 引用付きの `"true"`・`"false"`・`"null"` はつねに列参照（列が無ければ `42703`）。
+  - 裸の `true`・`false` は PostgreSQL と同じく、同名の列があっても定数の語として読む。保存した定義や準備済み文の
+    意味が、列の追加で変わらない。列 `"true"` がある表の JOIN の `WHERE true` は、以前はその列を読んでいた。
+  - `false`・裸の `NULL` は、列を持たない不成立の条件を結合の計画が表せないため受理しない（裸の `false` は同名の
+    列があっても `42703`）。
+  - `<列> = null` は、`null` という列があれば列同士の比較のまま。
+  - `OR` の下、`ON`、結合 DML・`MERGE` の条件は変えない。
 - **派生表を含む文の `$n`**: 受理位置は、派生表と実表を JOIN する文の外側の `WHERE` の `<実表の列> = $n` と、
   JOIN を本文に持つ派生表 1 つだけの `FROM` の本文の `WHERE` の `<実表の列> = $n`。本文の位置は `TEXT`・
   `VARCHAR` の列の `<実表の列> LIKE $n` を含む（詳細は

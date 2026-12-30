@@ -694,21 +694,23 @@ pub(super) fn flatten_conjuncts<'e>(expr: &'e JoinWhereExpr, out: &mut Vec<&'e J
     }
 }
 
-/// `SELECT` の JOIN の WHERE の最上位の `AND` で、裸の `true` と `<列> = null` を定数として読み直す
-/// （[`build_plan`] が列の解決の前に呼ぶ）。
+/// `SELECT` の JOIN の `WHERE` の最上位の `AND` の要素の定数の語を読む。引用付きの語はつねに列参照。
 ///
-/// 字句段は引用付きの語を裸の語と区別できない位置があるため、同じ名前の列があれば列の読み方を保ち、
-/// 無いとき（`42703` になる文）だけ定数にする。`true` は条件を除き、`= null` はどの行にも成立しない
-/// `<列> < <列>` にする。後者は等値と同じく strict なので外部結合の簡約は値を比べる文と変わらず、
-/// 左辺の列の解決・権限・RLS も通常の葉と同じに掛かる。
-fn resolve_bare_words(
+/// - 裸の `true` は、同名の列があっても定数（PostgreSQL と同じ。保存した定義や準備済み文の意味が、
+///   列の追加で変わらない）。条件を足さないので外部結合の NULL 埋めの行も残る。
+/// - 裸の `false` もつねに定数の語だが、列を持たない不成立の条件を結合の計画が表せないため、同名の列の
+///   有無によらず `42703` で拒否する。
+/// - `<列> = null` は、`null` という列が無いときだけ、どの行にも成立しない `<列> < <列>` にする。等値と
+///   同じく strict なので外部結合の簡約は値を比べる文と変わらず、左辺の列の解決・権限・RLS も通常の葉と
+///   同じに掛かる。
+fn resolve_constant_words(
     expr: &JoinWhereExpr,
     scope: &JoinScope<'_>,
 ) -> Result<JoinWhereExpr, SqlSurfaceError> {
-    let is_word = |column: &ColumnRef, word: &str| {
+    let is_bare = |column: &ColumnRef, word: &str| {
         column.qualifier().is_none()
+            && !column.is_quoted_bool_word()
             && column.name().eq_ignore_ascii_case(word)
-            && matches!(scope.resolve(column), Err(e) if e.wire_code() == "42703")
     };
     let mut conjuncts: Vec<&JoinWhereExpr> = Vec::new();
     flatten_conjuncts(expr, &mut conjuncts);
@@ -716,12 +718,21 @@ fn resolve_bare_words(
     for c in conjuncts {
         match c {
             JoinWhereExpr::Leaf(JoinWherePredicate::BoolColumn { column })
-                if is_word(column, "true") => {}
+                if is_bare(column, "true") => {}
+            JoinWhereExpr::Leaf(JoinWherePredicate::BoolColumn { column })
+                if is_bare(column, "false") =>
+            {
+                return Err(SqlSurfaceError::UndefinedColumn {
+                    name: column.name().to_string(),
+                });
+            }
             JoinWhereExpr::Leaf(JoinWherePredicate::ColumnCompare {
                 lhs,
                 op: BinOp::Eq,
                 rhs,
-            }) if is_word(rhs, "null") => {
+            }) if is_bare(rhs, "null")
+                && matches!(scope.resolve(rhs), Err(e) if e.wire_code() == "42703") =>
+            {
                 out.push(JoinWhereExpr::Leaf(JoinWherePredicate::ColumnCompare {
                     lhs: lhs.clone(),
                     op: BinOp::Lt,
@@ -1271,11 +1282,11 @@ pub(super) fn build_plan<'a>(
     // WHERE: conjunct ごとに外部結合を簡約し、プッシュダウンか残余へ振り分ける。
     let mut pushdown: Vec<Vec<WherePredicate>> = relations.iter().map(|_| Vec::new()).collect();
     let mut residual: Vec<ResNode> = Vec::new();
-    let bare_words = match &validated.where_clause {
-        Some(w) if validated.where_bare_words => Some(resolve_bare_words(w, &b.scope)?),
+    let constants = match &validated.where_clause {
+        Some(w) if validated.where_constants => Some(resolve_constant_words(w, &b.scope)?),
         _ => None,
     };
-    if let Some(where_clause) = bare_words.as_ref().or(validated.where_clause.as_deref()) {
+    if let Some(where_clause) = constants.as_ref().or(validated.where_clause.as_deref()) {
         let mut conjuncts: Vec<&JoinWhereExpr> = Vec::new();
         flatten_conjuncts(where_clause, &mut conjuncts);
         // 列参照エラー（未知列・曖昧列・未知修飾子）を、振り分けより前にすべて確定させる。

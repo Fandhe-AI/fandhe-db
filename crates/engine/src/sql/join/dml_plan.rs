@@ -565,7 +565,7 @@ fn build_folded_source(
         projection: JoinProjection::Columns(Vec::new()),
         column_aliases: Vec::new(),
         where_clause,
-        where_bare_words: false,
+        where_constants: false,
         order_by: Vec::new(),
         aggregate: None,
         limit: None,
