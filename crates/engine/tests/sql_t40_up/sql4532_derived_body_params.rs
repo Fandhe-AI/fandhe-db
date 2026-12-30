@@ -350,7 +350,7 @@ fn null_parameters_cover_every_accepted_column_type() {
 fn null_marker_is_not_writable_and_execution_checks_privileges() {
     let (core, _g) = world("sql4532-nullp-marker");
     let mut s = session_for("alice");
-    for literal in ["$null", "\"$null\""] {
+    for literal in ["$nil", "\"$nil\""] {
         let sql = single(&format!("n.name = {literal}"));
         let out = run_as(&core, "alice", &mut s, &sql);
         assert!(out.contains('|'), "{out}");
@@ -386,4 +386,45 @@ fn null_marker_is_not_writable_and_execution_checks_privileges() {
             }
         }
     }
+    // 対照: 権限がそろえば同じ経路で結果を返す（上の拒否がロールそのものの拒否でない）。
+    let out = run_as(&core, "alice", &mut owner, "GRANT SELECT ON ns TO rb");
+    assert!(!out.contains('|'), "{out}");
+    for sql in [body.as_str(), outer] {
+        for (value, empty) in [(Some(b"public".to_vec()), false), (None, true)] {
+            let prepared = core.parse_sql_prepared(sql).expect("parse");
+            let out = core
+                .bind_prepared_in_session(&reader, &prepared, &[value])
+                .and_then(|p| core.execute_parsed_in_session(&ctx("alice"), &mut reader, &p));
+            let out = verdict(&out);
+            assert!(out.starts_with("rows ["), "{sql}: {out}");
+            assert_eq!(out == "rows []", empty, "{sql}: {out}");
+        }
+    }
+}
+
+/// 型を引けない統合列は NULL でも該当なし。照合順序つきの列は `<` の比較が未対応のため、NULL の束縛だけ
+/// 固定の `0A000`（値の束縛は通る）。
+// tracked: #4532
+#[test]
+fn null_parameters_on_unresolved_column_types_stay_fail_closed() {
+    let (core, _g) = world("sql4532-nullp-other");
+    for q in [
+        "CREATE TABLE g (id BIGINT PRIMARY KEY, flag BOOLEAN, s TEXT COLLATE \"ja-x-icu\")",
+        "CREATE TABLE h (id BIGINT PRIMARY KEY, flag BOOLEAN)",
+        "INSERT INTO g (id, flag, s) VALUES (1, true, 'x')",
+        "INSERT INTO h (id, flag) VALUES (1, true)",
+    ] {
+        auto(&core, "alice", q);
+    }
+    let d = "(SELECT c.id AS did FROM ct AS c JOIN ns AS n ON c.nsid = n.id) AS d";
+    let sql =
+        format!("SELECT g.id FROM g JOIN h USING (flag) JOIN {d} ON g.id = d.did WHERE flag = $1");
+    assert_eq!(bound(&core, &sql, &[None]), "rows []", "{sql}");
+    let sql = format!("SELECT g.id FROM g JOIN {d} ON g.id = d.did WHERE g.s = $1");
+    assert_eq!(
+        bound(&core, &sql, &[Some("x")]),
+        "rows [[SignedInteger(1)]]"
+    );
+    let out = bound(&core, &sql, &[None]);
+    assert!(out.starts_with("0A000|"), "{out}");
 }

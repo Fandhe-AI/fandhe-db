@@ -16,6 +16,7 @@ B b1p2 b1 nothing
 E b1p2
 S
 B b1p3 b1 \N
+D P b1p3
 E b1p3
 S
 P b2 SELECT tmp.nm, tmp.cid FROM (SELECT c.name AS nm, c.id AS cid FROM ct4532 AS c JOIN ns4532 AS n ON c.nsid = n.id WHERE n.name = $2 AND c.name = $1) AS tmp ORDER BY cid

@@ -80,10 +80,12 @@ fn extended_query_binds_a_param_in_a_join_body_like_the_literal_form() {
 
     send(&mut s, b'P', &parse_msg("", BODY_SQL));
     send(&mut s, b'B', &bind_null());
+    send(&mut s, b'D', &describe_msg(b'P', ""));
     send(&mut s, b'E', &execute_body("", 0));
     send(&mut s, b'S', b"");
     let null = collect(&mut s);
     assert_eq!(null.sqlstate, None, "{null:?}");
+    assert_eq!(null.columns, literal.columns);
     assert!(null.rows.is_empty(), "{null:?}");
     assert_eq!(null.tag, "SELECT 0");
 }
