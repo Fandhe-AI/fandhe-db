@@ -103,6 +103,7 @@ mod sql80_txn_matview_ddl;
 mod sql80_txn_matview_dml_midstate;
 mod sql80_txn_matview_generation_reuse;
 mod sql80_txn_security_ddl;
+mod stored_float_arith_fixture;
 mod table15_hnsw_invalidation;
 mod table16_check_constraint;
 mod table16_primary_key;

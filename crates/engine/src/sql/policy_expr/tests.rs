@@ -18,7 +18,7 @@ fn schema() -> TableSchema {
 
 fn bind(sql: &str) -> Result<BoundPolicyExpr, SqlSurfaceError> {
     let preds = crate::sql::allowlist::parse_index_predicate_text(sql)?;
-    bind_policy_expr(&preds, &schema())
+    bind_policy_expr(&preds, &schema(), ExprArith::Float)
 }
 
 fn code(sql: &str) -> &'static str {
@@ -30,7 +30,7 @@ fn bound_expressions_are_normalized_and_list_referenced_columns() {
     let b = bind("owner = 'alice' AND n > 3").expect("bind");
     assert_eq!(b.referenced_columns, vec!["n", "owner"]);
     // 正規化テキストは再束縛しても同じ（往復一致）。
-    let again = bind_stored_policy_expr(&b.sql, &schema()).expect("rebind");
+    let again = bind_stored_policy_expr(&b.sql, &schema(), ExprArith::Float).expect("rebind");
     assert_eq!(again, b);
     let flag = bind("flag").expect("bind");
     assert_eq!(flag.referenced_columns, vec!["flag"]);
@@ -100,7 +100,7 @@ fn boolean_constants_round_trip() {
         let again = crate::sql::allowlist::parse_index_predicate_text(&b.sql).expect("reparse");
         assert_eq!(preds, again, "{sql}");
         assert_eq!(
-            bind_stored_policy_expr(&b.sql, &schema()).expect("rebind"),
+            bind_stored_policy_expr(&b.sql, &schema(), ExprArith::Float).expect("rebind"),
             b
         );
     }
@@ -123,7 +123,7 @@ fn row_compare_round_trips_and_lists_component_columns() {
     ] {
         let b = bind(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
         assert_eq!(
-            bind_stored_policy_expr(&b.sql, &schema()).expect("rebind"),
+            bind_stored_policy_expr(&b.sql, &schema(), ExprArith::Float).expect("rebind"),
             b,
             "{sql}"
         );

@@ -32,6 +32,7 @@ fn policy(
         using_sql: using.map(str::to_string),
         check_sql: check.map(str::to_string),
         referenced_columns: Vec::new(),
+        arith: crate::sql::udf_call::ExprArith::Float,
     }
 }
 
