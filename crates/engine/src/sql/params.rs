@@ -2390,19 +2390,28 @@ pub(crate) fn expr_param_segments(tokens: &[Token]) -> Vec<ExprSegment> {
 }
 
 /// ウィンドウ項目を持ち最上位の `GROUP BY` が無い `SELECT` で、`HAVING` より後ろにある `$n` の番号。
-fn window_having_param(tokens: &[Token]) -> Option<u16> {
+/// ウィンドウ項目の判定は名前付きウィンドウ（`OVER w`）の展開後に行う。`$n` の走査は元の列に対して行う
+/// （展開は `WINDOW` 句の本体を移すため）。展開の失敗は「ウィンドウなし」にせず返す。
+fn window_having_param(tokens: &[Token]) -> Result<Option<u16>, SqlSurfaceError> {
     use crate::sql::allowlist as al;
     if !matches!(tokens.first(), Some(Token::Keyword(Keyword::Select)))
-        || !al::tokens_contain_window_over(tokens)
         || al::has_top_level_group_by(tokens)
     {
-        return None;
+        return Ok(None);
     }
-    let having = al::top_level_having_position(tokens)?;
-    tokens.get(having..)?.iter().find_map(|t| match t {
-        Token::Param(n) => Some(*n),
-        _ => None,
-    })
+    let Some(param) = al::top_level_having_position(tokens)
+        .and_then(|having| tokens.get(having..))
+        .and_then(|tail| {
+            tail.iter().find_map(|t| match t {
+                Token::Param(n) => Some(*n),
+                _ => None,
+            })
+        })
+    else {
+        return Ok(None);
+    };
+    let expanded = crate::sql::window_clause::expand_named_windows(tokens)?;
+    Ok(al::tokens_contain_window_over(&expanded).then_some(param))
 }
 
 /// `tokens` 中の `Token::Param` がすべて許可位置に収まっていることを検証し、
@@ -2602,7 +2611,7 @@ pub fn validate_param_positions(tokens: &[Token]) -> Result<u16, SqlSurfaceError
 
     // Issue #4622: `GROUP BY` の無いウィンドウ併用文は `WHERE` 領域が `HAVING` の中まで延び、
     // `HAVING` 内の `$n` は Describe のダミー値で失敗する。`GROUP BY` がある文と同じく拒否する。
-    if let Some(n) = window_having_param(tokens) {
+    if let Some(n) = window_having_param(tokens)? {
         return Err(SqlSurfaceError::unsupported(format!(
             "parameter placeholder ${n} is not supported at this position"
         )));

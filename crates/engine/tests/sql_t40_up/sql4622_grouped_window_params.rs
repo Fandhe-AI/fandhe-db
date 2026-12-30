@@ -266,6 +266,14 @@ fn params_outside_where_stay_rejected_with_a_fixed_message() {
         format!("SELECT count(*), {WINDOW} FROM p WHERE e = $1 HAVING {filtered} > 0"),
         format!("SELECT count(*), {WINDOW} FROM p WHERE e = $1 HAVING (e = $2)"),
         format!("SELECT count(*), {WINDOW} FROM p HAVING (e = $1)"),
+        // 名前付きウィンドウ（`OVER w`）で書いた形も同じく拒否する。
+        format!(
+            "SELECT count(*), row_number() OVER w FROM p WHERE e = $1 HAVING {filtered} > 0 \
+             WINDOW w AS ()"
+        ),
+        "SELECT count(*), row_number() OVER w FROM p WHERE e = $1 HAVING (e = $2) \
+         WINDOW w AS (ORDER BY id)"
+            .to_string(),
         format!("SELECT e, {WINDOW} FROM p GROUP BY e LIMIT $1"),
         "SELECT e, ntile($1) OVER (ORDER BY e) FROM p GROUP BY e".to_string(),
         "SELECT e, count(*) FILTER (WHERE e = $1), row_number() OVER (ORDER BY e) \
