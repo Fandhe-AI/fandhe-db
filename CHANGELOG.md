@@ -9,6 +9,8 @@
 
 ### Changed
 
+- 選択リストの相関 `ARRAY(SELECT ... FROM unnest(<外側の配列列>) WITH ORDINALITY ... ORDER BY <序数>)`（Django の制約の内省の形）を受理した（Issue #4533・SQL-62・SQL-67 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P10 の実装（#4533）」）。公開 API の変更はない。
+  BREAKING CHANGE: この形の文は `0A000`・`42601`（外側が JOIN の形）でなく結果を返す。同じ形で名前・型・上限に誤りがある文は、`0A000`・`42601` でなく `42703`・`42P01`・`42883`・`42702`（`ORDER BY` が曖昧）・`42P10`（序数が範囲外）・`42501`（権限が無い）・`54000` になる。
 - 所有者や権限が記録されたマテリアライズドビューを含むテナントの論理ダンプが、書き出しは成功するのに復元（`dump-restore`）で `42704` になる誤りを直した（Issue #4656・RECOVER-16 ポインタ。[logical-dump.md](docs/design/logical-dump.md) §15.6）。ダンプの形式は変えていないため、修正前に書き出したダンプもそのまま復元できる。公開 API の変更はない。
 - `REFRESH MATERIALIZED VIEW` を実行できるロールを、所有者・`MAINTAIN` の保持者・初期ロールに限り、本文を実行者ではなく所有者で評価する（Issue #4665・SQL-40・RLS-12・RLS-13・TABLE-42 ポインタ。[role-privilege-model.md](docs/design/role-privilege-model.md)「Issue #4665 実装記録（matview の REFRESH）」）。これまでは DDL 権限のあるロールなら誰でも実行でき、`TO <ロール>` のポリシーで実行者にだけ見える行が、マテリアライズドビューを読むほかのロールへ見えていた。DDL 権限の無い所有者・`MAINTAIN` の保持者は、REFRESH できるようになった。公開 API に `EngineCore::restore_refresh_materialized_view` を追加した（論理ダンプの復元専用）。
   BREAKING CHANGE: DDL 権限があっても、所有者・そのメンバー・`MAINTAIN` の保持者・初期ロールのどれでもないロールの REFRESH は `42501` になる。続けて REFRESH させるロールには `GRANT MAINTAIN ON <マテリアライズドビュー> TO <ロール>` を実行する。`--users` で作った初期ロールは全員 REFRESH できる。

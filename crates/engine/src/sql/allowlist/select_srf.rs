@@ -418,6 +418,7 @@ pub(super) fn try_build(
         body: Box::new(body),
         outer,
         column_aliases: Vec::new(),
+        array_subqueries: None,
         origin: BufferedOrigin::SelectSrf,
     });
     Ok(Some((statement, public_names)))
