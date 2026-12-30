@@ -1,10 +1,18 @@
 //! `REFRESH MATERIALIZED VIEW` の本文を、実行者ではなく matview の所有者で評価することの結合テスト（RLS-13・TABLE-42・
 //! SQL-40 のポインタ。Issue #4665。設計記録: `docs/design/role-privilege-model.md` の「matview の REFRESH」節）。
 //!
-//! 期待値は `postgres:17.11` の使い捨てコンテナでの照合結果。世界（[`world`]）は、`TO <ロール>` の許可・制限ポリシーを
+//! 世界（[`world`]）は、`TO <ロール>` の許可・制限ポリシーを
 //! 持つ基表 `docs`（id 1〜4）を、`own` は 1・2、`oth` は 2〜4、`mnt` は 4 だけ見えるように作る。matview は基表を
 //! 直接・VIEW 経由・別の matview 経由で読む。実行者（所有者・`MAINTAIN` 保持者・初期ロール相当）を替えても、中身は
-//! 所有者に見える行と一致しなければならない。認可の可否は `rls12_matview_refresh_authz` が受け持つ。
+//! 所有者に見える行と一致しなければならない。
+//!
+//! 期待値は「matview の所有者に適用されるポリシーで見える行」で、PostgreSQL 17 と同じになるのは、基表の所有者が別のロールで、
+//! 本文が基表を直接（または基表を直接読む matview を）読む形だけ。`postgres:17.11` での実測では、[`world`] と同じく基表と
+//! VIEW の所有者も `own` のとき、`own` の matview は `1,2,3,4`（基表の所有者には行ポリシーが効かない。本実装は `1,2`）、
+//! VIEW を読む matview の所有者を `oth` にすると `1,2,3,4`（VIEW の下の表は VIEW の所有者で判定する。本実装は `2,3,4`）に
+//! なる。どちらも matview に限らない既存の差で、記録先は `docs/design/role-privilege-model.md` の「matview の REFRESH」節。
+//!
+//! 認可の可否は `rls12_matview_refresh_authz` が受け持つ。
 
 use std::time::Duration;
 

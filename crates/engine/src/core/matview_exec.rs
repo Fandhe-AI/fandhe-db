@@ -511,7 +511,7 @@ impl EngineCore {
     /// `REFRESH MATERIALIZED VIEW` の実行本体（未束縛・DDL 権限なしの主体は呼び出し元が拒否済み。
     /// TABLE-42 (1)(3)(4)・Issue #1665）。
     ///
-    /// 判定順: 書き込みゲート → 定義のロードと実行者の認可（[`Self::authorize_refresh_in_txn`]。無ければ `42P01`、
+    /// 判定順: 占有の前の認可（[`Self::precheck_refresh`]）→ 書き込みゲート → 定義のロードと実行者の認可（[`Self::authorize_refresh_in_txn`]。無ければ `42P01`、
     /// 表・ビュー・索引の名前なら `42809`、権限が無ければ `42501`）→ （`CONCURRENTLY` なら）実行者の文脈が未実体化 `0A000` → 実行者の文脈で一意性が有効な UNIQUE 索引なし `55000`
     /// → 旧実体の消去 → 列形状の再検証 → 照合順序 → 文脈ごとの評価と逐次書き込み
     /// → commit（1 回だけ）。評価の読み取り源と書き込みは同一 write txn で、読み手は MVCC
@@ -531,6 +531,8 @@ impl EngineCore {
         session: &SessionState,
         stmt: &ValidatedRefreshMaterializedView,
     ) -> Result<RefreshMaterializedViewOutcome, SqlSurfaceError> {
+        // 拒否される主体は書き込みの占有を取らない。権威ある判定は占有の後の `authorize_refresh_in_txn`（Issue #4665）。
+        self.precheck_refresh(None, refresher, session, stmt)?;
         let write_txn = self
             .storage
             .begin_write_txn()

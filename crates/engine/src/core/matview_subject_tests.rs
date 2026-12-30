@@ -61,3 +61,81 @@ fn owner_binding_is_restored_after_a_panic() {
     assert_eq!(current_policy_role(), Some(3));
     assert!(!current_row_security());
 }
+
+/// 占有の前の認可を通った後に `MAINTAIN` が取り消されたら、占有の後の認可が拒否し、中身は変わらない（autocommit・
+/// 明示 Tx）。取り消しは、2 つの判定の間の同期点で別スレッドから確定させる。
+#[cfg(feature = "test-sync-points")]
+#[test]
+fn privilege_revoked_between_the_two_checks_is_denied() {
+    use super::matview_job_tests::{ctx, new_core_with, run_ok};
+    use crate::sql::mode::SessionState;
+    use crate::test_sync::SyncPoint;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Weak};
+
+    for in_txn in [false, true] {
+        // 明示 Tx の包含の認可に先に拒否されないように、文脈は注入しない。
+        let (core, _g) = new_core_with("subject-toctou", None);
+        let core = Arc::new(core);
+        let bound = |id: u64, ddl: bool| {
+            let mut s = SessionState::default();
+            assert!(s.bind_resolution_tenant("alice"));
+            s.bind_role_ids(id, id);
+            if ddl {
+                s.allow_ddl();
+            }
+            s
+        };
+        for sql in ["CREATE ROLE own", "CREATE ROLE mnt"] {
+            run_ok(&core, "alice", sql);
+        }
+        for sql in [
+            "CREATE TABLE src (id BIGINT PRIMARY KEY)",
+            "CREATE MATERIALIZED VIEW m AS SELECT id FROM src",
+            "GRANT MAINTAIN ON m TO mnt",
+        ] {
+            core.execute_sql_in_session(&ctx("alice"), &mut bound(1, true), sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        let before = raw_state(&core, "m", "alice");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (weak, seen): (Weak<_>, _) = (Arc::downgrade(&core), Arc::clone(&calls));
+        core.storage.set_sync_hook(Some(Arc::new(move |p| {
+            if p != SyncPoint::RefreshMaterializedViewPrechecked {
+                return;
+            }
+            seen.fetch_add(1, Ordering::SeqCst);
+            let core = weak.upgrade().expect("core");
+            std::thread::spawn(move || {
+                let mut own = SessionState::default();
+                assert!(own.bind_resolution_tenant("alice"));
+                own.bind_role_ids(1, 1);
+                own.allow_ddl();
+                core.execute_sql_in_session(
+                    &ctx("alice"),
+                    &mut own,
+                    "REVOKE MAINTAIN ON m FROM mnt",
+                )
+                .map(|_| ())
+            })
+            .join()
+            .expect("join")
+            .expect("revoke");
+        })));
+        let sql = "REFRESH MATERIALIZED VIEW m";
+        let mut s = bound(2, false);
+        let err = if in_txn {
+            let mut t = core.new_session_transaction();
+            core.execute_sql_in_txn(&ctx("alice"), &mut s, &mut t, "BEGIN")
+                .expect("begin");
+            core.execute_sql_in_txn(&ctx("alice"), &mut s, &mut t, sql)
+                .expect_err("revoked")
+        } else {
+            core.execute_sql_in_session(&ctx("alice"), &mut s, sql)
+                .expect_err("revoked")
+        };
+        assert_eq!(err.wire_code(), "42501", "in_txn={in_txn}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "in_txn={in_txn}");
+        assert_eq!(before, raw_state(&core, "m", "alice"));
+    }
+}

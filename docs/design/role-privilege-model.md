@@ -1098,6 +1098,10 @@ GRANT a, dep TO op WITH ADMIN TRUE; GRANT cr2, plain TO op WITH SET TRUE;
 判定は `core/matview_subject.rs` の `authorize_refresh_in_txn` の 1 か所で、autocommit・明示 Tx・拡張クエリとも、書く
 write txn の中で行う。結果の型（`AuthorizedRefresh`）はそこでしか作れず、本体が必須の引数で受け取る。
 
+書き込みの占有を取る前にも、同じ判定を最新の確定済みスナップショットで行う（`precheck_refresh`。占有をすでに持つ明示 Tx では、
+その write txn を読む）。拒否される主体は占有を取らないので、ほかのテナントの書き込みを待たせず、ほかの書き込みの最中でも
+応答は `42501` のまま（`55P03` にならない）。2 つの判定の間に取り消された権限は、占有の後の判定が拒否する。
+
 | 実行者 | 所有者の記録が無い matview | 記録がある matview |
 | ---- | ---- | ---- |
 | 未束縛・DDL 権限なし | `42501` | `42501` |
@@ -1128,6 +1132,9 @@ write txn の中で行う。結果の型（`AuthorizedRefresh`）はそこでし
   `ALTER MATERIALIZED VIEW <名前> OWNER TO <ロール>` を実行して所有者を記録する。
 - `REFRESH ... WITH NO DATA` は全テナントの中身を読めなくする。DDL 権限の無い所有者・`MAINTAIN` の保持者には、ほかの
   テナントと共有する matview での実行を `42501` で拒否する。`WITH DATA` は自分のテナントの中身だけを入れ替えるので許す。
+- 実体化の文脈を注入しない構成（Rust API の埋め込み利用）では、共有かどうかを判定できない。DDL 権限の無い所有者・`MAINTAIN` の
+  保持者の `WITH NO DATA` は `42501` で拒否する（自テナントしか到達できない SCHEMA 配下を除く）。通すには、
+  `EngineCore::with_materialization_contexts` で文脈を注入するか、DDL 権限のある主体で実行する。wire-server は必ず注入する。
 
 ### 論理ダンプの復元
 
@@ -1142,6 +1149,8 @@ write txn の中で行う。結果の型（`AuthorizedRefresh`）はそこでし
 | 形 | PostgreSQL 17 | fandhe-db |
 | ---- | ---- | ---- |
 | 権限の無いロールが不在の名前を REFRESH | `42P01` | `42501`（対象の有無を示さない） |
-| 共有する matview の `WITH NO DATA`（DDL 権限の無い所有者） | 該当する構成が無い | `42501` |
+| 基表の所有者が matview の所有者でもある（`FORCE ROW LEVEL SECURITY` なし） | 基表の所有者には行ポリシーが効かず、全行が入る | 所有者にも行ポリシーを適用する（狭い側。REFRESH に限らない既存の差） |
+| 本文が VIEW を経由する | VIEW の下の表は、VIEW の所有者のポリシーで判定する | matview の所有者のポリシーで判定する（REFRESH に限らない既存の差。VIEW の所有者より狭くも広くもなりうる） |
+| 共有する matview の `WITH NO DATA`（DDL 権限の無い所有者） | 該当する構成が無い | `42501`（文脈を注入しない埋め込み利用では、共有していなくても `42501`） |
 | 共有する matview の明示 Tx 内の REFRESH | 該当する構成が無い | `42501`（従来の包含の認可） |
 | 所有者の `SELECT` の根拠が運用者権限だけの matview を、ほかのロールが REFRESH | 該当する権限が無い | `42501`（`GRANT SELECT` で直る） |

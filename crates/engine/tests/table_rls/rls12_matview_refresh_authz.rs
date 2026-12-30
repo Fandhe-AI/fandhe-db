@@ -50,12 +50,12 @@ fn only_owner_maintain_and_initial_roles_can_refresh() {
                 };
                 let label = format!("{who} ddl={ddl}: {sql}");
 
-                let (core, _g) = new_core("rls12-refresh-authz", &[]);
+                let (core, _g) = new_core("rls12-refresh-authz", &["t1"]);
                 world(&core, "t1");
                 assert_eq!(code(&core, "t1", &mut session(), sql), want, "{label}");
                 assert_eq!(content(&core, "t1", "m_direct"), after, "{label}");
 
-                let (core, _g) = new_core("rls12-refresh-authz-tx", &[]);
+                let (core, _g) = new_core("rls12-refresh-authz-tx", &["t1"]);
                 world(&core, "t1");
                 let mut s = session();
                 let mut t = core.new_session_transaction();
@@ -427,7 +427,7 @@ fn the_restore_entry_is_called_only_by_dump_restore() {
 /// セーブポイントから続けられる。
 #[test]
 fn owner_refresh_in_a_transaction_can_be_rolled_back() {
-    let (core, _g) = new_core("rls12-refresh-savepoint", &[]);
+    let (core, _g) = new_core("rls12-refresh-savepoint", &["t1"]);
     world(&core, "t1");
     let mut own = bound("t1", OWN, false);
     let mut t = core.new_session_transaction();
@@ -461,4 +461,149 @@ fn owner_refresh_in_a_transaction_can_be_rolled_back() {
         assert_eq!(tx(&core, "t1", &mut own, &mut t, sql), "ok", "{sql}");
     }
     assert_eq!(content(&core, "t1", "m_direct"), "1,2");
+}
+
+/// 拒否される REFRESH は書き込みの占有を取らない。明示 Tx・SAVEPOINT の中で拒否され、Tx を開いたままでも、別テナントの
+/// 書き込みは待たない（同じスレッドから試すので、占有が残っていれば待たずに `55P03` になる）。
+#[test]
+fn denied_refresh_does_not_hold_the_writer() {
+    let (core, _g) = new_core("rls12-refresh-writer", &[]);
+    world(&core, "t1");
+    let mut own = bound("t1", OWN, true);
+    for sql in [
+        "CREATE SCHEMA su",
+        "CREATE TABLE su.src (id BIGINT PRIMARY KEY)",
+        "CREATE MATERIALIZED VIEW su.mine AS SELECT id FROM su.src",
+        "GRANT USAGE ON SCHEMA su TO PUBLIC",
+    ] {
+        ok(&core, "t1", &mut own, sql);
+    }
+    let mut other = operator("t2");
+    ok(
+        &core,
+        "t2",
+        &mut other,
+        "CREATE TABLE o (id BIGINT PRIMARY KEY)",
+    );
+    let mut next = 0;
+    for (ddl, target) in [
+        (false, "m_direct"),
+        (false, "nosuch"),
+        (false, "su.nosuch"),
+        (false, "su.mine"),
+        (true, "m_direct"),
+    ] {
+        for tail in ["", " WITH NO DATA"] {
+            let sql = format!("REFRESH MATERIALIZED VIEW {target}{tail}");
+            let mut s = bound("t1", PLAIN, ddl);
+            let mut t = core.new_session_transaction();
+            let mut write = |when: &str| {
+                next += 1;
+                let insert = format!("INSERT INTO o (id) VALUES ({next})");
+                assert_eq!(
+                    code(&core, "t2", &mut operator("t2"), &insert),
+                    "ok",
+                    "{when} {sql}"
+                );
+            };
+            assert_eq!(tx(&core, "t1", &mut s, &mut t, "BEGIN"), "ok");
+            assert_eq!(tx(&core, "t1", &mut s, &mut t, "SAVEPOINT a"), "ok");
+            assert_eq!(tx(&core, "t1", &mut s, &mut t, &sql), DENIED, "{sql}");
+            write("after the denial of");
+            assert_eq!(tx(&core, "t1", &mut s, &mut t, "ROLLBACK TO a"), "ok");
+            write("after ROLLBACK TO of");
+            assert_eq!(tx(&core, "t1", &mut s, &mut t, "ROLLBACK"), "ok");
+        }
+    }
+}
+
+/// ほかの書き込みの最中でも、権限の無い主体への応答は `42501` のまま（`55P03` との差で書き込み中かどうかを示さない）。
+/// 権限のある主体は占有を待つ。
+#[test]
+fn denied_refresh_is_42501_while_another_write_is_open() {
+    let (core, _g) = new_core("rls12-refresh-busy", &["t1"]);
+    world(&core, "t1");
+    let mut other = operator("t2");
+    ok(
+        &core,
+        "t2",
+        &mut other,
+        "CREATE TABLE o (id BIGINT PRIMARY KEY)",
+    );
+    let mut writer = core.new_session_transaction();
+    for sql in ["BEGIN", "INSERT INTO o (id) VALUES (1)"] {
+        assert_eq!(tx(&core, "t2", &mut other, &mut writer, sql), "ok", "{sql}");
+    }
+    for ddl in [false, true] {
+        let mut s = bound("t1", PLAIN, ddl);
+        for sql in FORMS {
+            assert_eq!(code(&core, "t1", &mut s, sql), DENIED, "ddl={ddl}: {sql}");
+            let mut t = core.new_session_transaction();
+            assert_eq!(tx(&core, "t1", &mut s, &mut t, "BEGIN"), "ok");
+            assert_eq!(tx(&core, "t1", &mut s, &mut t, sql), DENIED, "tx {sql}");
+            assert_eq!(tx(&core, "t1", &mut s, &mut t, "ROLLBACK"), "ok");
+        }
+    }
+    let got = code(&core, "t1", &mut bound("t1", MNT, false), REFRESH);
+    assert!(got.starts_with("55P03"), "{got}");
+    assert_eq!(tx(&core, "t2", &mut other, &mut writer, "ROLLBACK"), "ok");
+    ok(&core, "t1", &mut bound("t1", MNT, false), REFRESH);
+}
+
+/// 同じ Tx の先の文と矛盾しない。`SET ROLE` は次の REFRESH から効き、書き込みの後（占有を持つ Tx）でも同じ判定になる。
+#[test]
+fn refresh_in_a_transaction_follows_set_role_and_earlier_writes() {
+    let (core, _g) = new_core("rls12-refresh-set-role", &[]);
+    world(&core, "t1");
+    ok(
+        &core,
+        "t1",
+        &mut bound("t1", OWN, true),
+        "GRANT INSERT ON docs TO PUBLIC",
+    );
+    ok(
+        &core,
+        "t1",
+        &mut bound("t1", OWN, true),
+        "CREATE POLICY p_ins ON docs FOR INSERT TO PUBLIC WITH CHECK (true)",
+    );
+    for write_first in [false, true] {
+        // `noi` は INHERIT FALSE のメンバーなので、`SET ROLE own` の間だけ REFRESH できる。
+        let mut s = bound("t1", NOI, false);
+        let mut t = core.new_session_transaction();
+        let mut run = |sql: &str| tx(&core, "t1", &mut s, &mut t, sql);
+        assert_eq!(run("BEGIN"), "ok");
+        if write_first {
+            assert_eq!(run("INSERT INTO docs (id, v) VALUES (0, 'z')"), "ok");
+        }
+        assert_eq!(run("SAVEPOINT a"), "ok");
+        assert_eq!(run(REFRESH), DENIED, "write_first={write_first}");
+        for sql in ["ROLLBACK TO a", "SET ROLE own", REFRESH, "COMMIT"] {
+            assert_eq!(run(sql), "ok", "write_first={write_first}: {sql}");
+        }
+        let want = if write_first { "0,1,2" } else { "1,2" };
+        assert_eq!(content(&core, "t1", "m_direct"), want);
+    }
+}
+
+/// 実体化の文脈を注入しない構成（埋め込み利用）では、共有かどうかを判定できないので、DDL 権限の無い所有者・`MAINTAIN` の
+/// 保持者の `WITH NO DATA` を拒否する。`WITH DATA` と DDL 権限のある所有者は通る。
+// intentional: docs/design/role-privilege-model.md
+#[test]
+fn no_data_without_injected_contexts_requires_ddl() {
+    let (core, _g) = new_core("rls12-refresh-uninjected", &[]);
+    world(&core, "t1");
+    let no_data = "REFRESH MATERIALIZED VIEW m_direct WITH NO DATA";
+    ok(&core, "t2", &mut operator("t2"), REFRESH);
+    for id in [OWN, MNT] {
+        let mut s = bound("t1", id, false);
+        assert_eq!(code(&core, "t1", &mut s, no_data), DENIED);
+        let mut t = core.new_session_transaction();
+        assert_eq!(tx(&core, "t1", &mut s, &mut t, "BEGIN"), "ok");
+        assert_eq!(tx(&core, "t1", &mut s, &mut t, no_data), DENIED);
+        assert_eq!(tx(&core, "t1", &mut s, &mut t, "ROLLBACK"), "ok");
+        ok(&core, "t1", &mut s, REFRESH);
+    }
+    assert_eq!(content(&core, "t2", "m_direct"), "");
+    ok(&core, "t1", &mut bound("t1", OWN, true), no_data);
 }

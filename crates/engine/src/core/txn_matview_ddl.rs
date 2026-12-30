@@ -172,7 +172,8 @@ impl EngineCore {
             }
             ParsedSql::RefreshMaterializedView(stmt) => {
                 // 所有者・`MAINTAIN` の保持者は DDL 権限が無くても実行できる（Issue #4665）。ここでは未束縛・DDL 権限なしの
-                // 主体だけを落とし、権威ある判定は writer の取得後の `authorize_refresh_in_txn` が行う。
+                // 主体だけを落とし、残りは writer の取得前の `precheck_refresh` と、取得後の権威ある判定
+                // `authorize_refresh_in_txn` が落とす。
                 require_ddl_or_owner(session, DdlStatementKind::RefreshMaterializedView)?;
                 // 未対応の形は writer を取る前・カタログを読む前に `0A000`（本体の束縛・列照合が確定済みカタログを読むため）。
                 // DDL 権限の無い主体へは、認可の後に返す（SCHEMA 配下の対象の有無を `0A000` と `42501` の差で示さない）。
@@ -185,15 +186,18 @@ impl EngineCore {
                 }
                 // 包含の認可は writer の取得・名前の存在判定より前（CREATE と同じ。権限の無い主体へ対象の有無を返さない）。
                 let targets = self.authorize_txn_matview_targets(ctx, stmt.name())?;
+                // 拒否される主体は、ここで（まだ持っていなければ）writer を取らずに抜ける。取ると、Tx の終わりまで
+                // 他テナントの書き込みを待たせる。
+                self.precheck_refresh(txn.write_txn(), ctx, session, stmt)?;
+                if schema_scoped {
+                    return Err(schema_scoped_unsupported());
+                }
                 txn.ensure_writer(ctx)?;
                 // 実行者の認可は DDL の印の前（拒否は何も書いていないので `ROLLBACK TO` で戻せる）。
                 let authorized = {
                     let w = txn.write_txn().ok_or_else(internal)?;
                     self.authorize_refresh_in_txn(w, ctx, session, stmt)?
                 };
-                if schema_scoped {
-                    return Err(schema_scoped_unsupported());
-                }
                 txn.mark_ddl_started();
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
                 // 他文脈の印を立てたときの `enqueue` は、COMMIT の成功後にだけ積む（ROLLBACK・`ROLLBACK TO`・commit

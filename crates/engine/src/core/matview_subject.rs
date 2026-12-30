@@ -35,6 +35,7 @@ use crate::sql::privilege_gate::read::{
     classify_statement, require_read_privileges_resolved, AclSource, ParsedScope,
 };
 use crate::storage::read_source::ReadSource;
+use redb::ReadableDatabase as _;
 
 /// 本文を評価する主体。中身は非公開で、[`Self::creator`] と [`EngineCore::matview_body_subject_in_txn`] だけが作る。
 pub(super) struct BodySubject {
@@ -132,8 +133,52 @@ pub(super) fn matview_owner_in_txn<R: ReadSource>(
 }
 
 impl EngineCore {
-    /// `REFRESH MATERIALIZED VIEW` の対象の定義を読み、実行者を認可する（SQL-40・RLS-12 のポインタ。Issue #4665）。
-    /// autocommit・明示 Tx とも、書く write txn の中で・前提検査（`CONCURRENTLY`）と版の更新より前に呼ぶ。
+    /// `REFRESH MATERIALIZED VIEW` の実行者の認可（SQL-40・RLS-12 のポインタ。Issue #4665）。autocommit・明示 Tx とも、
+    /// 書く write txn の中で・前提検査（`CONCURRENTLY`）と版の更新より前に呼ぶ。本体が要る [`AuthorizedRefresh`] を
+    /// 作るのはここだけで、[`Self::precheck_refresh`] を通った後に取り消された権限もここで拒否する。
+    pub(super) fn authorize_refresh_in_txn(
+        &self,
+        write_txn: &redb::WriteTransaction,
+        refresher: &PolicyContext,
+        session: &SessionState,
+        stmt: &ValidatedRefreshMaterializedView,
+    ) -> Result<AuthorizedRefresh, SqlSurfaceError> {
+        let (def, owner) = self.decide_refresh_in(write_txn, refresher, session, stmt)?;
+        Ok(AuthorizedRefresh { def, owner })
+    }
+
+    /// 書き込みの占有を取る前の認可（Issue #4665）。拒否される主体が占有を取って他テナントの書き込みを待たせたり、
+    /// 応答が書き込み中かどうかで `42501` と `55P03` に分かれたりしないように、autocommit・明示 Tx の両方が占有の前に
+    /// 呼ぶ。判定は [`Self::authorize_refresh_in_txn`] と同じ関数で、占有の後の判定より厳しくならない。
+    ///
+    /// `held` はすでに占有を持つ明示 Tx の write txn（同じ Tx の変更を見る）。無ければ、占有を取ったときに見えるのと同じ
+    /// 最新の確定済みスナップショットを読む（占有の無い Tx は何も書いていない）。結果は許可の根拠にならないので返さない。
+    pub(super) fn precheck_refresh(
+        &self,
+        held: Option<&redb::WriteTransaction>,
+        refresher: &PolicyContext,
+        session: &SessionState,
+        stmt: &ValidatedRefreshMaterializedView,
+    ) -> Result<(), SqlSurfaceError> {
+        if let Some(write_txn) = held {
+            self.decide_refresh_in(write_txn, refresher, session, stmt)?;
+        } else {
+            let read_txn = self
+                .storage
+                .db()
+                .begin_read()
+                .map_err(crate::storage::StorageError::from)
+                .map_err(crate::catalog::convert_storage_error)
+                .map_err(map_refresh_matview_error)?;
+            self.decide_refresh_in(&read_txn, refresher, session, stmt)?;
+        }
+        #[cfg(feature = "test-sync-points")]
+        self.storage
+            .sync_point(crate::test_sync::SyncPoint::RefreshMaterializedViewPrechecked);
+        Ok(())
+    }
+
+    /// 認可の判定の本体（占有の前後で共有する）。対象の定義と、実行者のテナントの所有者を返す。
     ///
     /// | 実行者 | 所有者の記録なし（実行者のテナント） | 記録あり |
     /// | ---- | ---- | ---- |
@@ -145,14 +190,16 @@ impl EngineCore {
     /// - DDL 権限の無い主体へは、対象の不在・種別違いも権限の不足と同じ `42501` で返す（存在オラクルにしない）。DDL 権限の
     ///   ある主体は従来どおり `42P01`・`42809`。
     /// - `WITH NO DATA` は共有する全テナントの中身を読めなくするため、DDL 権限の無い主体には、対象のすべての文脈を実行者が
-    ///   包含するときだけ許す（PostgreSQL 17 より厳しい差）。`WITH DATA` は実行者の文脈だけを同期で入れ替えるので許す。
-    pub(super) fn authorize_refresh_in_txn(
+    ///   包含するときだけ許す（PostgreSQL 17 より厳しい差）。文脈の注入が無い構成（埋め込み利用）では、共有かどうかを
+    ///   判定できないので拒否する（自テナントしか到達できない SCHEMA 配下を除く。fail-closed）。`WITH DATA` は実行者の
+    ///   文脈だけを同期で入れ替えるので許す。
+    fn decide_refresh_in<R: ReadSource>(
         &self,
-        write_txn: &redb::WriteTransaction,
+        src: &R,
         refresher: &PolicyContext,
         session: &SessionState,
         stmt: &ValidatedRefreshMaterializedView,
-    ) -> Result<AuthorizedRefresh, SqlSurfaceError> {
+    ) -> Result<(MaterializedViewDef, Option<u64>), SqlSurfaceError> {
         let denied = || Err(SqlSurfaceError::InsufficientPrivilege);
         let ddl = session.ddl_allowed();
         let role = session.current_role_id();
@@ -160,7 +207,7 @@ impl EngineCore {
         if role == Some(0) || (role.is_none() && !ddl) {
             return denied();
         }
-        let def = match load_refresh_def_in_txn(write_txn, stmt.name()) {
+        let def = match load_refresh_def_in_txn(src, stmt.name()) {
             Ok(def) => def,
             Err(CatalogError::ViewNotFound(_)) if !ddl => return denied(),
             Err(CatalogError::ViewNotFound(name)) => {
@@ -174,31 +221,29 @@ impl EngineCore {
             Err(e) => return Err(map_refresh_matview_error(e)),
         };
         let tenant = refresher.tenant_id();
-        let owner = matview_owner_in_txn(write_txn, tenant, &def.name)
-            .map_err(map_refresh_matview_error)?;
+        let owner =
+            matview_owner_in_txn(src, tenant, &def.name).map_err(map_refresh_matview_error)?;
         let allowed = match (role, owner) {
             (None, _) | (_, None) => ddl,
             (Some(role), Some(_)) => {
                 session.acts_with_all_object_privileges()
-                    || relation_grants_in_txn(
-                        write_txn,
-                        tenant,
-                        std::slice::from_ref(&def.name),
-                        role,
-                    )
-                    .map_err(map_refresh_matview_error)?
-                    .first()
-                    .and_then(Option::as_ref)
-                    .is_some_and(|g| g.table_bits & PRIV_MAINTAIN != 0)
+                    || relation_grants_in_txn(src, tenant, std::slice::from_ref(&def.name), role)
+                        .map_err(map_refresh_matview_error)?
+                        .first()
+                        .and_then(Option::as_ref)
+                        .is_some_and(|g| g.table_bits & PRIV_MAINTAIN != 0)
             }
         };
         if !allowed {
             return denied();
         }
         if !stmt.with_data() && !ddl {
+            if self.materialization_contexts.is_none() && !def.name.starts_with('#') {
+                return denied();
+            }
             self.require_matview_targets_covered(refresher, &def.name)?;
         }
-        Ok(AuthorizedRefresh { def, owner })
+        Ok((def, owner))
     }
 
     /// 本文 `stmt`（`def` の保存本文から作った評価用の文）の評価の主体を、評価と同じ write txn で決める。
