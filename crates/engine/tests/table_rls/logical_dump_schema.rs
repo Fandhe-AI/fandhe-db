@@ -808,6 +808,81 @@ fn restore_directives_reject_unknown_names_and_malformed_text_with_fixed_message
     assert!(!format!("{err} {err:?}").contains("hash-"));
 }
 
+/// 所有者・表の権限の指示は matview にも適用できる。列の権限・索引名・SEQUENCE 名・不在の名前・
+/// 他テナントの SCHEMA 配下の matview への指示は、同じ `42704` と固定文言で拒否する（Issue #4656）。
+// intentional: docs/design/logical-dump.md
+#[test]
+fn restore_directives_accept_matviews_but_not_columns_or_foreign_names() {
+    let p1 = unique_db_path("dump-priv-matview");
+    let _g1 = CleanupGuard(p1.clone());
+    let src = open_core(&p1);
+    for sql in [
+        "CREATE ROLE r1 NOLOGIN",
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, v TEXT)",
+        "CREATE SCHEMA s1",
+        "CREATE TABLE s1.u (id BIGINT PRIMARY KEY, v TEXT)",
+        "CREATE MATERIALIZED VIEW m AS SELECT id, v FROM t",
+        "CREATE MATERIALIZED VIEW s1.m2 AS SELECT id, v FROM s1.u",
+        "CREATE INDEX m_v ON m (v)",
+        "CREATE SEQUENCE q",
+    ] {
+        ok(&src, "tenant-a", sql);
+    }
+    ok(&src, "tenant-b", "CREATE ROLE r2 NOLOGIN");
+    for text in [
+        "RESTORE OWNER TABLE \"m\" TO \"r1\"",
+        "RESTORE OWNER TABLE \"s1\".\"m2\" TO \"r1\"",
+        "RESTORE ACL TABLE \"m\" TO PUBLIC BY \"r1\" PRIVILEGES SELECT",
+        "RESTORE ACL TABLE \"s1\".\"m2\" TO \"r1\" BY \"r1\" PRIVILEGES MAINTAIN",
+    ] {
+        src.apply_restore_directive("tenant-a", text)
+            .unwrap_or_else(|e| panic!("{text}: {e}"));
+    }
+    let rejected = |tenant: &str, text: &str| {
+        let err = src.apply_restore_directive(tenant, text).expect_err(text);
+        assert_eq!(err.wire_code(), "42704", "{text}");
+        format!("{err} {err:?}")
+    };
+    let absent = rejected("tenant-a", "RESTORE OWNER TABLE \"nosuch\" TO \"r1\"");
+    for (tenant, text) in [
+        // 列の権限は `GRANT` が matview に受理しないため、指示も受理しない。
+        (
+            "tenant-a",
+            "RESTORE ACL COLUMN \"m\" \"v\" TO PUBLIC BY \"r1\" PRIVILEGES SELECT",
+        ),
+        // 所有者・表の権限を持てない種別と、不在の名前は区別しない。
+        ("tenant-a", "RESTORE OWNER TABLE \"m_v\" TO \"r1\""),
+        ("tenant-a", "RESTORE OWNER TABLE \"q\" TO \"r1\""),
+        (
+            "tenant-a",
+            "RESTORE ACL TABLE \"q\" TO PUBLIC BY \"r1\" PRIVILEGES SELECT",
+        ),
+        (
+            "tenant-a",
+            "RESTORE OWNER TABLE \"s1\".\"nosuch\" TO \"r1\"",
+        ),
+        // テナント境界。他テナントの SCHEMA は不在と同じ応答にする。
+        ("tenant-b", "RESTORE OWNER TABLE \"s1\".\"m2\" TO \"r2\""),
+        (
+            "tenant-b",
+            "RESTORE OWNER TABLE \"s1\".\"nosuch\" TO \"r2\"",
+        ),
+        (
+            "tenant-b",
+            "RESTORE ACL TABLE \"s1\".\"m2\" TO PUBLIC BY \"r2\" PRIVILEGES SELECT",
+        ),
+        // テナント境界。他テナントのロールは指定できない。
+        ("tenant-b", "RESTORE OWNER TABLE \"m\" TO \"r1\""),
+    ] {
+        assert_eq!(rejected(tenant, text), absent, "{tenant}: {text}");
+    }
+    // 列に所有者は無く、指示の文法が受け付けない。
+    let err = src
+        .apply_restore_directive("tenant-a", "RESTORE OWNER COLUMN \"m\" \"v\" TO \"r1\"")
+        .expect_err("columns have no owner");
+    assert_eq!(err.wire_code(), "42601");
+}
+
 /// 論理ダンプ（スキーマ・データ・末尾の再計算）の DDL 文だけを集める。
 fn logical(core: &EngineCore, scope: &SchemaDdlScope) -> Vec<(DdlSection, String)> {
     use engine::catalog::ddl_export::{LogicalDumpItem, TableDataFormat};

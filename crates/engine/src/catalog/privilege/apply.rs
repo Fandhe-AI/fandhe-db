@@ -160,14 +160,15 @@ impl From<CatalogError> for AclChangeError {
 type Result<T> = std::result::Result<T, AclChangeError>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum RelKind {
+pub(crate) enum RelKind {
     Table,
     View,
     Matview,
 }
 
 /// relation の種別を引く。無ければ `TableNotFound`、索引・SEQUENCE は `WrongObjectKind`。
-pub(super) fn relation_kind(
+/// `GRANT`・`ALTER ... OWNER TO` と、論理ダンプの復元指示（`ddl_export::restore_apply`）が使う。
+pub(crate) fn relation_kind(
     write_txn: &redb::WriteTransaction,
     tenant: &str,
     key: &str,

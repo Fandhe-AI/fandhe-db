@@ -9,6 +9,7 @@
 
 ### Changed
 
+- 所有者や権限が記録されたマテリアライズドビューを含むテナントの論理ダンプが、書き出しは成功するのに復元（`dump-restore`）で `42704` になる誤りを直した（Issue #4656・RECOVER-16 ポインタ。[logical-dump.md](docs/design/logical-dump.md) §15.6）。ダンプの形式は変えていないため、修正前に書き出したダンプもそのまま復元できる。公開 API の変更はない。
 - 引用付きの `"current_date"`・`"current_time"`・`"current_timestamp"`・`"localtime"`・`"localtimestamp"` を、常に名前として読む（Issue #4636・SQL-37 ポインタ。範囲と PG17 との差は [datetime-scalar-functions.md](docs/design/datetime-scalar-functions.md)「実装記録（#4636）」）。同じ名前の表・別名・列は、SCHEMA 配下の表の作成と PL/pgSQL の変数名を含めて、ほかの名前と同じく扱う。裸の 5 語の読み方（値の位置は値、`GROUP BY`・`DISTINCT`・JOIN・`UPDATE ... FROM`・`MERGE` などの列名だけが入る位置は同名の列）は変えない。
   BREAKING CHANGE: 引用付きの名前が今日の日時の値として読まれていた文の結果が変わる（集合演算の枝・`UPDATE ... FROM`・`MERGE` の代入などは、同名の列を読む）。
   BREAKING CHANGE: 関数の本体などの保存済みの定義に引用付きの 5 語を書いていた場合も、開き直すと名前として読む。同名の列が無ければ、今日の値を返さず `42703` などになる。今日の値が要る定義は、引用を外して作り直す。
