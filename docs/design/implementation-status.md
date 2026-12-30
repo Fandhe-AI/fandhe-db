@@ -4975,3 +4975,11 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 導入前のコミットのバイナリで作った固定 DB と期待値で、計算が変わらないことを固定した。
 - 記録先: [stored-definition-arithmetic.md](stored-definition-arithmetic.md)。残り（論理ダンプ・新しい定義の切り替え・一覧）の受け皿は #4647。
 - 依存・`unsafe`・CI の変更なし。
+
+## Issue #4656: マテリアライズド VIEW の所有者・権限を含む論理ダンプの復元（RECOVER-16 ポインタ）
+
+- 復元指示の relation の解決が表と VIEW だけを見ていたため、マテリアライズド VIEW の所有者・権限の指示が
+  `42704` になっていた。`GRANT` と同じ種別の判定（`relation_kind`）へ寄せた。列の権限の指示は拒否のまま。
+- テスト: `wire_cli/dump_users_cli.rs`・`table_rls/logical_dump_schema.rs`。
+- 記録先: `logical-dump.md` 第 15.6 節。
+- 依存・`unsafe`・公開 API・ダンプの形式・CI の変更なし。
