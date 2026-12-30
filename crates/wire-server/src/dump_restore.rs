@@ -18,14 +18,16 @@ use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 
-use engine::core::{CopyPlan, EngineCore};
+use engine::catalog::ddl_export::restore_directive::ArithmeticDirectives;
+use engine::core::{CopyPlan, EngineCore, RestoreDefinitionError, RestoredArithmetic};
 use engine::sql::copy::CopyInSession;
 use engine::sql::mode::SessionState;
 use engine::sql::statement_splitter::{split_statements, SplitOutcome};
 use engine::storage::{IntegrityOptions, Storage};
 
 use crate::dump_file::{
-    is_copy_from_stdin, CopyLine, FileError, FileReader, Header, Phase, Record, StmtKind,
+    is_copy_from_stdin, CopyLine, DumpVersion, FileError, FileReader, Header, Phase, Record,
+    StmtKind,
 };
 use crate::dump_opt::{
     DumpFormat, DumpParts, DumpScope, EXIT_FAILURE, EXIT_INVALID_DUMP, EXIT_NOT_CONSISTENT,
@@ -325,9 +327,24 @@ fn apply(
     let mut summary = RestoreSummary::default();
     let mut ordinal: u64 = 0;
     let mut phase = Phase::Pre;
+    // 直後の `CREATE` 文を待っている計算の版の指示（Issue #4647）。
+    let mut arithmetic = ArithmeticDirectives::default();
     while let Some(record) = reader.next_record().map_err(RestoreError::Dump)? {
         ordinal = ordinal.saturating_add(1);
         let disallowed = RestoreError::Disallowed { ordinal };
+        // 指示は溜めるだけで、対象の文と一緒に照合してから実行する。指示の後ろには指示か対象の文しか置けない。
+        if let Record::Statement { kind, sql } = &record {
+            if *kind == StmtKind::Arithmetic {
+                arithmetic.push(sql).map_err(|_| disallowed)?;
+                summary.statements = summary.statements.saturating_add(1);
+                continue;
+            }
+        }
+        let is_target =
+            matches!(&record, Record::Statement { kind, .. } if creates_stored_expressions(*kind));
+        if !arithmetic.is_empty() && !is_target {
+            return Err(disallowed);
+        }
         match record {
             Record::Statement { kind, sql } => {
                 let is_data = kind == StmtKind::Insert;
@@ -371,6 +388,24 @@ fn apply(
                     &mut ddl_session
                 };
                 core.refresh_session_udfs(&ctx, session);
+                if creates_stored_expressions(kind) {
+                    // 式を持つ定義は、元の計算の版で作る復元専用の入口だけが作る（Issue #4647）。
+                    let directives = std::mem::take(&mut arithmetic);
+                    let source = match reader.version() {
+                        DumpVersion::V2 => RestoredArithmetic::Unrecorded,
+                        DumpVersion::V3 => RestoredArithmetic::Declared(&directives),
+                    };
+                    core.restore_definition(&ctx, session, &sql, source)
+                        .map_err(|e| match e {
+                            RestoreDefinitionError::Rejected => disallowed,
+                            RestoreDefinitionError::Sql(e) => RestoreError::Apply {
+                                ordinal,
+                                code: e.wire_code(),
+                            },
+                        })?;
+                    summary.statements = summary.statements.saturating_add(1);
+                    continue;
+                }
                 core.execute_sql_in_session(&ctx, session, &sql)
                     .map_err(|e| RestoreError::Apply {
                         ordinal,
@@ -393,7 +428,15 @@ fn apply(
             }
         }
     }
+    if !arithmetic.is_empty() {
+        return Err(RestoreError::Disallowed { ordinal });
+    }
     Ok(summary)
+}
+
+/// 式を持つ定義を作りうる種別（計算の版の指示の対象。Issue #4647）か。
+fn creates_stored_expressions(kind: StmtKind) -> bool {
+    matches!(kind, StmtKind::Table | StmtKind::Index | StmtKind::Policy)
 }
 
 /// 字句解析器の規則（文字列リテラル・ドル引用・コメント）で、本文が 1 文であることを確かめる。

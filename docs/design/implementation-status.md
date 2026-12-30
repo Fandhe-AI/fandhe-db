@@ -5016,6 +5016,18 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 記録先: [role-privilege-model.md](role-privilege-model.md)「Issue #4665 実装記録（matview の REFRESH）」。
 - 依存・`unsafe`・CI の変更なし。
 
+## Issue #4647: 論理ダンプで計算の版を保つ（RECOVER-16・TABLE-16・INDEX-10・INDEX-11・RLS-13 ポインタ）
+
+- ダンプの見出しを `v3` にし、式を持つ定義 1 件ごとに `RESTORE ARITHMETIC FLOAT FOR ...` を対象の文の直前へ書く。
+  `v2` は読めるままで、定義はすべて倍精度で作る。
+- `dump-restore` は表・索引・ポリシーを復元専用の入口（`EngineCore::restore_definition`）だけで作り、文が作る定義と指示が
+  過不足なく一致しなければ実行の前に拒否する。版は解析済みの文に付け、通常の SQL からは渡せない。
+- 型付きの計算の印は書式だけを決め、印のあるダンプは拒否する。新しい定義の計算は変えていない。
+- テスト: `wire_cli/dump_arithmetic_cli.rs`・`core/restore_definition.rs`・`restore_directive.rs`・`dump_file.rs`。
+- 記録先: [logical-dump.md](logical-dump.md) 第 16 節・[stored-definition-arithmetic.md](stored-definition-arithmetic.md) §7。残り（新しい定義の
+  切り替え・関数の引数の種別・一覧）の受け皿は #4647。
+- 依存・`unsafe`・CI の変更なし。
+
 ## Issue #4661: 一意キーの列の改名で索引を作り直さない（TABLE-16・TABLE-38・INDEX-9 ポインタ。一部）
 
 - `RENAME COLUMN` は `user_uniq` を消さず、改名前の署名と一致するマーカーだけを新しい署名へ付け替える。改名の前後の

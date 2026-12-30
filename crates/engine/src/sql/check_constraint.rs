@@ -1046,6 +1046,7 @@ fn resolve_unique_name(candidate: &str, used: &[String]) -> String {
 /// `CHECK` を参照する `CHECK` を許可しない）。
 ///
 /// `arith` は作る制約の計算の版（Issue #4647。呼び出し元は [`ExprArith::NEW_STORED_DEFINITION`] を渡す）。
+/// 論理ダンプの復元が制約に版を付けていれば（[`ParsedCheck`] の `restored_arith`）、そちらを使う。
 pub(crate) fn validate_and_build(
     schema: &TableSchema,
     parsed: &[ParsedCheck],
@@ -1091,6 +1092,7 @@ pub(crate) fn validate_and_build(
                 resolved
             }
         };
+        let arith = check.restored_arith.unwrap_or(arith);
         built.push(build_check_constraint(schema, check, name, arith)?);
     }
     Ok(built)
@@ -1212,6 +1214,7 @@ pub(crate) fn rename_column_in_check(
         name: Some(check.name.clone()),
         column: None,
         predicates,
+        restored_arith: None,
     };
     let rebuilt = build_check_constraint(new_schema, &parsed, check.name.clone(), check.arith)?;
     let mut expected: Vec<&str> = check
