@@ -12,7 +12,6 @@ Q SELECT unnest(ARRAY[1, 2]) FROM s
 Q SELECT DISTINCT unnest(arr) FROM s
 Q SELECT count(*), unnest(arr) FROM s GROUP BY arr
 Q SELECT id, pg_catalog.unnest(arr) FROM s ORDER BY id
-Q SELECT id, array(SELECT u.v FROM unnest(s.arr) WITH ORDINALITY u(v, o) ORDER BY u.o) FROM s ORDER BY id
 Q SELECT id, s.id, unnest(arr) FROM s ORDER BY id
 Q SELECT unnest(arr) AS v, unnest(arr) AS v FROM s ORDER BY v
 Q SELECT id, name n, unnest(arr) FROM s ORDER BY id
