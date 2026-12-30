@@ -34,6 +34,7 @@
 //! 実体を読む経路を塞ぐ。実体のない文脈は `Ok(None)` で、他テナントの有無・件数は観測できない。
 //! 破損（件数不一致・ヘッダのテナント不一致など）は行を 1 件も返さず `CorruptSchema`。
 
+use crate::schema_limits::ObjectCountLimits;
 use crate::storage::change_log::CaptureWriteTxn as _;
 use redb::{ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
 
@@ -80,7 +81,7 @@ pub(crate) const MATERIALIZED_VIEWS_TABLE: TableDefinition<&str, &[u8]> =
 type MatviewRowsDef<'a> = TableDefinition<'a, (&'static [u8], u64), &'static [u8]>;
 
 /// 登録可能な matview 数の上限（本リポの実装既定値。DoS 対策）。
-const MAX_MATERIALIZED_VIEWS: usize = MAX_LIST_TABLES;
+pub(super) const MAX_MATERIALIZED_VIEWS: usize = MAX_LIST_TABLES;
 
 /// 1 回の全置換で扱える文脈数の上限（本リポの実装既定値。DoS 対策）。
 pub(crate) const MAX_MATVIEW_CONTEXTS: usize = MAX_LIST_TABLES;
@@ -863,7 +864,11 @@ fn rows_table_exists_in(write_txn: &redb::WriteTransaction, def: MatviewRowsDef)
 /// （`TableNotFound`）→ 件数上限（`ViewLimitExceeded`）→ 世代の払い出し → v2 の符号化・保存。
 /// 払い出しは検査の後に置く（`IF NOT EXISTS` の skip・`42P07` で終わる文がカウンタ表を作らないため）。
 /// 形状検証は呼び出し元が write txn の前に済ませる。表単位の世代の bump も呼び出し元が行う。
-fn insert_def_in_txn(write_txn: &redb::WriteTransaction, def: &MaterializedViewDef) -> Result<()> {
+fn insert_def_in_txn(
+    write_txn: &redb::WriteTransaction,
+    def: &MaterializedViewDef,
+    limits: ObjectCountLimits,
+) -> Result<()> {
     if super::table_exists_in_txn(write_txn, &def.name)?
         || super::view_exists_in_txn(write_txn, &def.name)?
         || super::index_name_exists_in_txn(write_txn, &def.name)?
@@ -881,7 +886,9 @@ fn insert_def_in_txn(write_txn: &redb::WriteTransaction, def: &MaterializedViewD
         }
     }
     let mut table = write_txn.open_table_logged(MATERIALIZED_VIEWS_TABLE)?;
-    if table.len()? >= MAX_MATERIALIZED_VIEWS as u64 {
+    if table.len()? >= MAX_MATERIALIZED_VIEWS as u64
+        || super::object_count::relation_limit_reached(write_txn, &def.name, limits, &table)?
+    {
         return Err(CatalogError::ViewLimitExceeded(
             "too many materialized views".to_string(),
         ));
@@ -1135,6 +1142,7 @@ pub(crate) fn create_matview_index_in_txn(
     def: &IndexDef,
     encoded: &[u8],
     executor: Option<&ContextKey>,
+    limits: ObjectCountLimits,
 ) -> Result<()> {
     let mv = load_def_in_txn(write_txn, &def.table)?
         .ok_or_else(|| CatalogError::ViewNotFound(def.table.clone()))?;
@@ -1188,7 +1196,9 @@ pub(crate) fn create_matview_index_in_txn(
     }
     {
         let table = write_txn.open_table_logged(INDEX_CATALOG_TABLE)?;
-        if table.len()? >= MAX_INDEX_COUNT as u64 {
+        if table.len()? >= MAX_INDEX_COUNT as u64
+            || super::object_count::relation_limit_reached(write_txn, &def.name, limits, &table)?
+        {
             return Err(CatalogError::IndexLimitExceeded(
                 "too many indexes".to_string(),
             ));
@@ -1342,7 +1352,7 @@ pub(crate) fn create_materialized_view_in_txn(
     };
     validate_encode_def_v1_layout(&def)?;
     super::namespace::ensure_key_schema_alive_in_txn(write_txn, &def.name)?;
-    insert_def_in_txn(write_txn, &def)?;
+    insert_def_in_txn(write_txn, &def, ObjectCountLimits::default())?;
     if let Some(e) = entities {
         write_entities_in_txn(write_txn, &def.name, &def.columns, e, &keys)?;
     }
@@ -1360,11 +1370,12 @@ pub(crate) fn create_materialized_view_in_txn(
 pub(crate) fn begin_streamed_create_in_txn(
     write_txn: &redb::WriteTransaction,
     def: &MaterializedViewDef,
+    limits: ObjectCountLimits,
 ) -> Result<()> {
     validate_encode_def_v1_layout(def)?;
     // 解析と書き込みの間に SCHEMA が消えた場合の孤児を防ぐ（内部キーの作成先。Issue #3287）。
     super::namespace::ensure_key_schema_alive_in_txn(write_txn, &def.name)?;
-    insert_def_in_txn(write_txn, def)?;
+    insert_def_in_txn(write_txn, def, limits)?;
     if def.populated {
         let generation = current_generation_in(write_txn, &def.name)?;
         delete_all_meta_in_txn(write_txn, &def.name, generation)?;
@@ -1870,7 +1881,7 @@ impl Storage {
         let write_txn = self
             .begin_write_txn()
             .map_err(super::convert_storage_error)?;
-        insert_def_in_txn(&write_txn, &def)?;
+        insert_def_in_txn(&write_txn, &def, ObjectCountLimits::default())?;
         // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログ・実体を変える書き込みは DDL として記録する。
         crate::storage::commit_log::note_ddl(&write_txn, &def.name);
         bump_table_generation_in_txn(&write_txn, &def.name)?;

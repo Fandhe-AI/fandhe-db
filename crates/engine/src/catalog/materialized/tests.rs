@@ -961,6 +961,7 @@ fn unique_index_is_enforced_per_context() {
             None,
             None,
             Some(&ContextKey::from_context(&ctx(tenant))),
+            Default::default(),
         )
     };
     // 走査は実行者の文脈だけ（Issue #3865）。重複を持つ文脈 a の実行者は拒否される。
@@ -1005,13 +1006,13 @@ fn unique_index_scan_ignores_other_contexts_corruption_and_count() {
     crate::recovery::commit_boundary::commit(txn).expect("commit");
     let ux = scalar_index("ux", "mv", &["label"]).with_unique(true);
     let key_a = ContextKey::from_context(&ctx("a"));
-    s.create_index_bound(&ux, &[], None, None, Some(&key_a))
+    s.create_index_bound(&ux, &[], None, None, Some(&key_a), Default::default())
         .map_err(|_| ())
         .expect("other context's corrupt row must not affect the executor");
     // 実行者の文脈に実体が無い（他文脈だけ）場合も、状態を書かず成功する。
     s.drop_index("ux").expect("drop");
     let key_none = ContextKey::from_context(&ctx("nobody"));
-    s.create_index_bound(&ux, &[], None, None, Some(&key_none))
+    s.create_index_bound(&ux, &[], None, None, Some(&key_none), Default::default())
         .map_err(|_| ())
         .expect("executor without entity");
 }
@@ -1384,6 +1385,7 @@ fn recreate_keeps_the_attributed_legacy_layout_and_unique_scan_ignores_it() {
         None,
         None,
         Some(&key_a),
+        Default::default(),
     )
     .expect("legacy rows of the dropped generation are not scanned");
     // 実体の書き込み（置換）でも、帰属済みの旧レイアウトは掃除要求の持ち物として残る。
@@ -1578,6 +1580,7 @@ fn unique_index_creation_scans_the_legacy_layout_of_a_pre_generation_matview() {
             None,
             None,
             Some(&key_a),
+            Default::default(),
         )
         .expect_err("duplicate in the legacy layout");
     assert!(matches!(
@@ -1691,12 +1694,12 @@ fn create_unique_index_marks_validity_only_for_contexts_with_current_generation_
     // 実行者の文脈ごとに作成を試す（現行の世代のメタを持たない b では有効にならない）。
     let ux = scalar_index("ux", "mv", &["label"]).with_unique(true);
     let key_b = ContextKey::from_context(&b);
-    s.create_index_bound(&ux, &[], None, None, Some(&key_b))
+    s.create_index_bound(&ux, &[], None, None, Some(&key_b), Default::default())
         .map_err(|_| ())
         .expect("index as b");
     s.drop_index("ux").expect("drop");
     let key_a = ContextKey::from_context(&a);
-    s.create_index_bound(&ux, &[], None, None, Some(&key_a))
+    s.create_index_bound(&ux, &[], None, None, Some(&key_a), Default::default())
         .map_err(|_| ())
         .expect("index as a");
     let declared = s

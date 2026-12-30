@@ -89,6 +89,7 @@ pub(crate) mod trigger;
 pub(crate) mod relation_revision;
 pub(crate) mod visibility_revision;
 // OID 台帳の正引き・逆引き表（Issue #4374。設計記録: `docs/design/system-catalog-tenant-boundary.md` D4）。
+pub(crate) mod object_count;
 pub(crate) mod oid_alloc;
 pub(crate) mod oid_backfill;
 pub(crate) mod oid_ddl;
@@ -130,6 +131,10 @@ const ENUM_TYPES_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("enu
 /// （第 2 の SQL パーサー・実行器を作らない設計。spec-confidentiality に配慮し
 /// 本コメントには TABLE-18・SQL-23 のポインタのみを記す）。
 pub(crate) const VIEWS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("views");
+
+/// ENUM 型・ビュー・索引・SEQUENCE・matview の全体の総数上限（種別ごと）。単位ごとの上限
+/// （[`crate::schema_limits::ObjectCountLimits`]）の最大値でもある。
+pub(crate) const MAX_CATALOG_OBJECTS: usize = MAX_LIST_TABLES;
 
 /// 登録可能なビューの総数上限（[`MAX_LIST_TABLES`] と同じ既定値。本リポの
 /// 実装既定値であり DoS 対策）。
@@ -15148,7 +15153,7 @@ impl Storage {
         column: ColumnDef,
         params: &sequence::SequenceParams,
         identity: Option<IdentityKind>,
-        max_columns: usize,
+        schema_limits: &crate::schema_limits::SchemaLimits,
     ) -> std::result::Result<u64, AlterCheckError> {
         sequence::add_column_with_implicit_sequence_in_txn(
             self.sequence_allocator(),
@@ -15157,7 +15162,7 @@ impl Storage {
             column,
             params,
             identity,
-            max_columns,
+            schema_limits,
         )
     }
 
@@ -18015,9 +18020,19 @@ impl Storage {
     /// 呼ばれる。同名の型が既に存在する場合は上書きせず
     /// `Err(CatalogError::TypeAlreadyExists)`。
     pub fn create_enum_type(&self, name: &str, labels: Vec<String>) -> Result<Arc<EnumTypeDef>> {
+        self.create_enum_type_with_object_limits(name, labels, Default::default())
+    }
+
+    /// [`Self::create_enum_type`] に、単位ごとの数の上限を足した SQL 表層の入口。
+    pub(crate) fn create_enum_type_with_object_limits(
+        &self,
+        name: &str,
+        labels: Vec<String>,
+        limits: crate::schema_limits::ObjectCountLimits,
+    ) -> Result<Arc<EnumTypeDef>> {
         let encoded = Self::prepare_create_enum_type(name, &labels)?;
         let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
-        Self::create_enum_type_in_txn(&write_txn, name, &encoded)?;
+        Self::create_enum_type_in_txn(&write_txn, name, &encoded, limits)?;
         crate::recovery::commit_boundary::commit(write_txn).map_err(convert_storage_error)?;
         Ok(Arc::new(EnumTypeDef {
             name: name.to_string(),
@@ -18045,17 +18060,19 @@ impl Storage {
         write_txn: &redb::WriteTransaction,
         name: &str,
         encoded: &[u8],
+        limits: crate::schema_limits::ObjectCountLimits,
     ) -> Result<()> {
         namespace::ensure_key_schema_alive_in_txn(write_txn, name)?;
         let mut table = write_txn.open_table_logged(ENUM_TYPES_TABLE)?;
         if table.get(name)?.is_some() {
             return Err(CatalogError::TypeAlreadyExists(name.to_string()));
         }
-        let count = table.len()?;
-        if count >= MAX_ENUM_TYPES as u64 {
-            return Err(CatalogError::Invalid(format!(
-                "too many enum types registered: {count}"
-            )));
+        if table.len()? >= MAX_ENUM_TYPES as u64
+            || object_count::relation_limit_reached(write_txn, name, limits, &table)?
+        {
+            return Err(CatalogError::ViewLimitExceeded(
+                "too many enum types".to_string(),
+            ));
         }
         table.insert(name, encoded)?;
         drop(table);
@@ -18246,10 +18263,38 @@ impl Storage {
         column_aliases: &[String],
         check_option: ViewCheckOption,
     ) -> Result<()> {
+        self.create_view_with_object_limits(
+            name,
+            base_relation,
+            body_sql,
+            column_aliases,
+            check_option,
+            Default::default(),
+        )
+    }
+
+    /// [`Self::create_view_with_check_option`] に、単位ごとの数の上限を足した SQL 表層の入口。
+    pub(crate) fn create_view_with_object_limits(
+        &self,
+        name: &str,
+        base_relation: &str,
+        body_sql: &str,
+        column_aliases: &[String],
+        check_option: ViewCheckOption,
+        limits: crate::schema_limits::ObjectCountLimits,
+    ) -> Result<()> {
         let (encoded, shape) =
             Self::prepare_create_view(name, base_relation, body_sql, column_aliases, check_option)?;
         let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
-        Self::create_view_in_txn(&write_txn, name, base_relation, body_sql, &encoded, &shape)?;
+        Self::create_view_in_txn(
+            &write_txn,
+            name,
+            base_relation,
+            body_sql,
+            &encoded,
+            &shape,
+            limits,
+        )?;
         crate::recovery::commit_boundary::commit(write_txn).map_err(convert_storage_error)
     }
 
@@ -18304,6 +18349,7 @@ impl Storage {
         body_sql: &str,
         encoded: &[u8],
         shape: &ViewBodyShape,
+        limits: crate::schema_limits::ObjectCountLimits,
     ) -> Result<()> {
         namespace::ensure_key_schema_alive_in_txn(write_txn, name)?;
         {
@@ -18330,8 +18376,9 @@ impl Storage {
                 base_relation,
                 shape,
             )?;
-            let count = views_table.len()?;
-            if count >= MAX_VIEWS as u64 {
+            if views_table.len()? >= MAX_VIEWS as u64
+                || object_count::relation_limit_reached(write_txn, name, limits, &views_table)?
+            {
                 return Err(CatalogError::ViewLimitExceeded(
                     "too many views".to_string(),
                 ));
@@ -18494,7 +18541,7 @@ impl Storage {
                 "partial indexes can only be created through the SQL surface".to_string(),
             ));
         }
-        self.create_index_bound(def, &[], None, None, None)
+        self.create_index_bound(def, &[], None, None, None, Default::default())
             .map_err(|e| match e {
                 CreateIndexError::Catalog(c) => c,
                 CreateIndexError::Sql(_) => {
@@ -18525,10 +18572,19 @@ impl Storage {
         predicate: Option<&[WherePredicate]>,
         hnsw_family: Option<HnswOpClassFamily>,
         executor: Option<&materialized::ContextKey>,
+        limits: crate::schema_limits::ObjectCountLimits,
     ) -> std::result::Result<(), CreateIndexError> {
         Self::validate_create_index_input(def, exprs, predicate)?;
         let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
-        Self::create_index_bound_body(&write_txn, def, exprs, predicate, hnsw_family, executor)?;
+        Self::create_index_bound_body(
+            &write_txn,
+            def,
+            exprs,
+            predicate,
+            hnsw_family,
+            executor,
+            limits,
+        )?;
         // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログを変える書き込みは DDL として記録する。
         crate::storage::commit_log::note_ddl(&write_txn, &def.table);
         bump_table_generation_in_txn(&write_txn, &def.table)?;
@@ -18551,9 +18607,18 @@ impl Storage {
         predicate: Option<&[WherePredicate]>,
         hnsw_family: Option<HnswOpClassFamily>,
         executor: Option<&materialized::ContextKey>,
+        limits: crate::schema_limits::ObjectCountLimits,
     ) -> std::result::Result<(), CreateIndexError> {
         Self::validate_create_index_input(def, exprs, predicate)?;
-        Self::create_index_bound_body(write_txn, def, exprs, predicate, hnsw_family, executor)?;
+        Self::create_index_bound_body(
+            write_txn,
+            def,
+            exprs,
+            predicate,
+            hnsw_family,
+            executor,
+            limits,
+        )?;
         crate::storage::commit_log::note_ddl(write_txn, &def.table);
         bump_table_generation_in_txn(write_txn, &def.table)?;
         bump_index_catalog_generation_in_txn(write_txn)?;
@@ -18662,6 +18727,7 @@ impl Storage {
         predicate: Option<&[WherePredicate]>,
         hnsw_family: Option<HnswOpClassFamily>,
         executor: Option<&materialized::ContextKey>,
+        limits: crate::schema_limits::ObjectCountLimits,
     ) -> std::result::Result<(), CreateIndexError> {
         let has_exprs = exprs.iter().any(Option::is_some);
         namespace::ensure_key_schema_alive_in_txn(write_txn, &def.name)?;
@@ -18718,7 +18784,9 @@ impl Storage {
                     ));
                 }
                 let encoded = encode_index_def(def)?;
-                materialized::create_matview_index_in_txn(write_txn, def, &encoded, executor)?;
+                materialized::create_matview_index_in_txn(
+                    write_txn, def, &encoded, executor, limits,
+                )?;
                 // 世代の bump・commit 記録は呼び出し側（autocommit の `create_index_bound`・共有 txn の
                 // `create_index_in_shared_txn`）が通常経路と同じ順序で行う。
                 return Ok(());
@@ -18862,7 +18930,9 @@ impl Storage {
                 None
             };
             let mut index_table = write_txn.open_table_logged(INDEX_CATALOG_TABLE)?;
-            if index_table.len()? >= MAX_INDEX_COUNT as u64 {
+            if index_table.len()? >= MAX_INDEX_COUNT as u64
+                || object_count::relation_limit_reached(write_txn, &def.name, limits, &index_table)?
+            {
                 return Err(
                     CatalogError::IndexLimitExceeded("too many indexes".to_string()).into(),
                 );
@@ -19139,6 +19209,7 @@ impl Storage {
             // 「追加あり」として依存ビューの保守的ゲートを適用する。
             true,
             ViewCheckOption::None,
+            Default::default(),
         )
     }
 
@@ -19146,7 +19217,7 @@ impl Storage {
     /// 同一 write txn 内の指紋と一致するときだけ置換する [`Self::create_or_replace_view`] の本体。
     /// 不一致は `Err(ViewDefinitionChanged)`（互換性検査の前提になった参照先テーブル・ビューが
     /// 検査後に変わった。呼び出し元が検査からやり直す）。`None` は指紋照合を省く。
-    #[allow(clippy::too_many_arguments)] // CAS・指紋・列追加フラグ・CHECK OPTION を SQL 表層から受けるため 9 引数。
+    #[allow(clippy::too_many_arguments)] // CAS・指紋・列追加フラグ・CHECK OPTION・数の上限を SQL 表層から受ける。
     pub(crate) fn create_or_replace_view_checked(
         &self,
         name: &str,
@@ -19157,6 +19228,7 @@ impl Storage {
         expected_fingerprint: Option<&[u8]>,
         appends_columns: bool,
         check_option: ViewCheckOption,
+        limits: crate::schema_limits::ObjectCountLimits,
     ) -> Result<()> {
         let (shape, encoded) = Self::prepare_replace_view(
             name,
@@ -19176,6 +19248,7 @@ impl Storage {
             appends_columns,
             &shape,
             &encoded,
+            limits,
         )?;
         crate::recovery::commit_boundary::commit(write_txn).map_err(convert_storage_error)
     }
@@ -19223,7 +19296,7 @@ impl Storage {
     /// 指紋照合・新本文の検証・上書き・依存ビューの再検証を `write_txn` の上で行い、置換したか（旧定義があったか。
     /// `false` は新規作成）を返す。autocommit は begin と commit で包み、明示・暗黙 Tx は共有 write txn を渡す
     /// （Issue #3554。commit は Tx の COMMIT が 1 回だけ行う）。世代キャッシュは lookup も insert もしない。
-    #[allow(clippy::too_many_arguments)] // 前処理の結果（shape・encoded）と CAS の材料を受けるため 9 引数。
+    #[allow(clippy::too_many_arguments)] // 前処理の結果（shape・encoded）・CAS の材料・数の上限を受ける。
     pub(crate) fn create_or_replace_view_in_txn(
         write_txn: &redb::WriteTransaction,
         name: &str,
@@ -19234,6 +19307,7 @@ impl Storage {
         appends_columns: bool,
         shape: &ViewBodyShape,
         encoded: &[u8],
+        limits: crate::schema_limits::ObjectCountLimits,
     ) -> Result<bool> {
         namespace::ensure_key_schema_alive_in_txn(write_txn, name)?;
         let replaced;
@@ -19289,7 +19363,9 @@ impl Storage {
                     base_relation,
                     shape,
                 )?;
-                if views_table.len()? >= MAX_VIEWS as u64 {
+                if views_table.len()? >= MAX_VIEWS as u64
+                    || object_count::relation_limit_reached(write_txn, name, limits, &views_table)?
+                {
                     return Err(CatalogError::ViewLimitExceeded(
                         "too many views".to_string(),
                     ));
@@ -27858,6 +27934,36 @@ mod tests {
             .expect("lookup")
             .expect("stored");
         assert_eq!(def.column_aliases, vec!["x".to_string()]);
+    }
+
+    /// ENUM 型の全体上限の超過は、件数を含まない `ViewLimitExceeded`（`54000`）。
+    #[test]
+    fn create_enum_type_hard_limit_is_limit_exceeded_without_count() {
+        let path = unique_db_path("enum-type-hard-limit");
+        let _guard = CleanupGuard(path.clone());
+        let storage = Storage::open(&path).expect("open");
+        let labels = vec!["a".to_string()];
+        let encoded = encode_enum_type_def("seed", &labels).expect("encode");
+        let write_txn = storage.db().begin_write().expect("begin write");
+        {
+            let mut table = write_txn.open_table(ENUM_TYPES_TABLE).expect("open");
+            for i in 0..MAX_ENUM_TYPES - 1 {
+                table
+                    .insert(format!("t{i}").as_str(), encoded.as_slice())
+                    .expect("insert");
+            }
+        }
+        write_txn.commit().expect("commit");
+
+        storage
+            .create_enum_type("last", labels.clone())
+            .expect("the last slot is available");
+        match storage.create_enum_type("over", labels) {
+            Err(CatalogError::ViewLimitExceeded(detail)) => {
+                assert_eq!(detail, "too many enum types")
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
     }
 
     /// ビュー数がちょうど [`MAX_VIEWS`] 件（`create_view` が許可する上限）でも、

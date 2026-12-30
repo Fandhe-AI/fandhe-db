@@ -838,7 +838,7 @@ mod post_loop_deadline {
                 crate::sql::ddl::precheck_create_table_in_txn(&txn, &v, &limits)?
             };
             storage
-                .create_table_with_implicit_sequences(&schema, &serials)
+                .create_table_with_implicit_sequences(&schema, &serials, Default::default())
                 .map(|_| ())
                 .map_err(crate::sql::ddl::map_create_table_catalog_error)
         });

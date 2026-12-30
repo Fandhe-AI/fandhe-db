@@ -3089,7 +3089,12 @@ impl EngineCore {
                     txn.mark_ddl_started();
                 }
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
-                let outcome = crate::sql::ddl::execute_create_index_in_txn(write_txn, ctx, stmt)?;
+                let outcome = crate::sql::ddl::execute_create_index_in_txn(
+                    write_txn,
+                    ctx,
+                    stmt,
+                    self.schema_limits.object_counts(),
+                )?;
                 // 消したビュー・SEQUENCE の名前を索引名が取る形は、確定済みカタログに旧定義・旧 ACL が名前で残るため
                 // 取り直し（[`Self::classify_retake`]）にする。`DROP INDEX i` → `CREATE INDEX i` のように確定済みの
                 // ビュー・SEQUENCE が無い名前は印を足さない（後続の CTAS を閉じないため）。

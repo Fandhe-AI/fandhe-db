@@ -4878,6 +4878,13 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 対象・対象外の棚卸しと方式は [schema-tenant-namespace.md](schema-tenant-namespace.md)「追記（Issue #4550）」。
 - テスト: `crates/engine/src/catalog/table_count_tests.rs`・`catalog/ddl_export/tests.rs`。
 
+## Issue #4551: カタログのオブジェクト数の上限をテナントと public ごとに設定する（SQL-46 のポインタ）
+
+- 起動フラグ `--max-catalog-objects-per-tenant`・`--max-public-catalog-objects`。判定は `crates/engine/src/catalog/object_count.rs`。
+- ENUM 型の数の上限の超過は `42601` から `54000` へ変わった（破壊的変更）。
+- 記録先: `schema-tenant-namespace.md`「追記（Issue #4551）」・`schema-limits-cli.md`・`enum-type-ddl.md`。
+- 依存・`unsafe`・CI の変更なし。
+
 ## Issue #4622: 集計とウィンドウを併用する文の `$n` の Describe（SQL-64・WIRE-12 ポインタ）
 
 - `BufferedOrigin::GroupedWindow` の本文へ `$n` の位置の印を渡し、`GROUP BY` の無いウィンドウ併用文の
