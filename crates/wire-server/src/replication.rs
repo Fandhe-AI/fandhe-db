@@ -935,15 +935,12 @@ mod tests {
 
     /// `successes` 本だけ生成できる状態で [`stream_loop`] を動かし、接続が閉じて戻ることを確かめる。
     fn assert_stream_loop_closes_on_spawn_failure(successes: usize) {
+        use crate::simple_query::temp_db;
         use engine::kernel::CpuScalarProvider;
         use std::sync::mpsc;
 
-        let dir = std::env::temp_dir().join(format!(
-            "fandhe-repl-spawn-{}-{successes}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        let db = dir.join("db.redb");
+        let db = temp_db::unique_db_path("replication-spawn-failure");
+        let _guard = temp_db::CleanupGuard(db.clone());
         let mut storage = engine::storage::Storage::open(&db).expect("open storage");
         storage.enable_change_log().expect("enable change log");
         let core = Arc::new(EngineCore::from_storage(
@@ -961,7 +958,7 @@ mod tests {
         // ack の読み取りが止まらなければ `thread::scope` を抜けられないので、別スレッドで呼んで
         // 有界に待つ。クライアントは閉じずに保ち、サーバー側の後始末だけで戻ることを見る。
         let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
+        let sender = std::thread::spawn(move || {
             let cfg = ReplicationSettings {
                 bind: "127.0.0.1:0".parse().expect("bind addr"),
                 tls: None,
@@ -982,9 +979,10 @@ mod tests {
         let reason = rx.recv_timeout(Duration::from_secs(30));
         let mut rest = Vec::new();
         let closed = client.read_to_end(&mut rest);
-        std::fs::remove_dir_all(&dir).expect("remove temp dir");
 
         assert_eq!(reason, Ok("could not start a connection thread"));
+        // DB を閉じ終えてから一時ファイルを消す。
+        sender.join().expect("stream thread");
         assert_eq!(closed.expect("connection closed"), 0, "no record is sent");
     }
 
