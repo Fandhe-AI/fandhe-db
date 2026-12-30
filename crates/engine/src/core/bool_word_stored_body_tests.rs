@@ -313,6 +313,7 @@ fn legacy_marked_views_keep_reading_the_quoted_column() {
 
 /// 以前の版は、裸の `true`・`false` も参照列として記録した。その記録を持つ `CHECK`・索引があっても、列の改名・
 /// 削除・型の変更ができる。
+// intentional: docs/design/alter-table-drop-modify-column.md
 #[test]
 fn legacy_reference_records_do_not_block_column_changes() {
     for (word, change, want) in [
@@ -397,6 +398,7 @@ fn legacy_reference_records_do_not_block_column_changes() {
 }
 
 /// 以前の版が保存した、両辺とも裸の語の組は列として読む。参照の記録も残り、その列は消せない。
+// intentional: docs/design/alter-table-drop-modify-column.md
 #[test]
 fn legacy_literal_pairs_keep_the_column_reference() {
     for stored in ["(true, a) <> (true, 1)", "(a, true) > (1, true)"] {
