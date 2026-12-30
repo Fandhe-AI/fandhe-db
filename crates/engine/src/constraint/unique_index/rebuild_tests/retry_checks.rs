@@ -122,8 +122,8 @@ fn rows_of(core: &EngineCore, sql: &str) -> usize {
     }
 }
 
-/// 作り直しの途中の変更に対するやり直しの答えは、同じ変更の後の初回の Execute と同じ。
 // intentional: docs/design/unique-index-split-rebuild.md
+/// 作り直しの途中の変更に対するやり直しの答えは、同じ変更の後の初回の Execute と同じ。
 #[test]
 fn a_retry_gives_the_same_answer_as_a_first_execute_after_the_same_change() {
     const RECREATE_TABLE: [&str; 3] = [
@@ -206,8 +206,8 @@ fn a_retry_gives_the_same_answer_as_a_first_execute_after_the_same_change() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// 権限を強制しないセッションでも、作り直しの間に置き換わったビュー・表に対して、古い解析結果で書かない。
 // intentional: docs/design/unique-index-split-rebuild.md
+/// 権限を強制しないセッションでも、作り直しの間に置き換わったビュー・表に対して、古い解析結果で書かない。
 #[test]
 fn a_session_without_privileges_does_not_retry_a_stale_statement() {
     for change in [
