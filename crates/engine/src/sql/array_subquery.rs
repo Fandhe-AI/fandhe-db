@@ -85,7 +85,7 @@ fn is_integer_key(meta: Option<&ColumnMeta>) -> bool {
         Some(ColumnMeta::Id | ColumnMeta::AliasedId { .. }) => true,
         Some(meta) => matches!(
             meta_type(meta),
-            Some(ColumnType::SmallInt | ColumnType::Integer | ColumnType::BigInt | ColumnType::Oid)
+            Some(ColumnType::SmallInt | ColumnType::Integer | ColumnType::BigInt)
         ),
         None => false,
     }
@@ -157,7 +157,7 @@ impl ArraySubqueryPlan {
         }
         let mut columns = rename_body_columns(body, &self.input_names)?;
         for (k, element) in elements.iter().enumerate() {
-            let array = ArrayType::new(element.clone(), crate::catalog::MAX_ARRAY_ELEMENTS)
+            let array = ArrayType::new(*element, crate::catalog::MAX_ARRAY_ELEMENTS)
                 .map_err(|_| internal())?;
             columns.push(ColumnMeta::Scalar {
                 name: Self::value_name(k),
@@ -292,7 +292,6 @@ fn integer(cell: &Cell) -> Result<Option<i128>, SqlSurfaceError> {
         Cell::Null => Ok(None),
         Cell::Integer(v) => Ok(Some(i128::from(*v))),
         Cell::SignedInteger(v) => Ok(Some(i128::from(*v))),
-        Cell::Oid(v) => Ok(Some(i128::from(*v))),
         _ => Err(internal()),
     }
 }

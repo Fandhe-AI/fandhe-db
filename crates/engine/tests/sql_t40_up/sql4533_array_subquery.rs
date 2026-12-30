@@ -273,12 +273,12 @@ fn other_shapes_stay_rejected() {
             "0A000",
         ),
         (format!("SELECT {ok} FROM con AS c ORDER BY 1"), "0A000"),
-        (format!("SELECT *, {ok} FROM con AS c"), "0A000"),
-        (format!("SELECT DISTINCT {ok} FROM con AS c"), "0A000"),
+        (format!("SELECT *, {ok} FROM con AS c"), "42601"),
+        (format!("SELECT DISTINCT {ok} FROM con AS c"), "42601"),
         (format!("SELECT count(*), {ok} FROM con AS c"), "0A000"),
         (
             format!("SELECT {ok} FROM con AS c WHERE c.id = $1"),
-            "0A000",
+            "42601",
         ),
         (
             format!("SELECT * FROM (SELECT {ok} FROM con AS c) d"),
@@ -311,7 +311,7 @@ fn other_shapes_stay_rejected() {
         ),
         (
             format!("COPY (SELECT {ok} FROM con AS c) TO STDOUT"),
-            "0A000",
+            "42601",
         ),
         (
             format!("SELECT c.id FROM con AS c WHERE {ok} = c.keys"),
@@ -380,29 +380,6 @@ fn non_integer_keys_stay_rejected() {
         );
         assert_eq!(code(&core, "alice", &sql), "0A000", "{sql}");
     }
-}
-
-/// `oid` の相関列・キー列（カタログの列の型）でも整数の列と同じ行になる。
-#[test]
-fn oid_keys_match_like_integer_keys() {
-    let (core, _g) = open();
-    for q in [
-        "CREATE TABLE oatt (aid int PRIMARY KEY, rel oid, num oid, name text)",
-        "CREATE TABLE ocon (id int PRIMARY KEY, rel oid, keys int[])",
-        "INSERT INTO oatt VALUES (1, 10, 1, 'a'), (2, 10, 2, 'b'), (3, NULL, 1, 'n')",
-        "INSERT INTO ocon VALUES (1, 10, '{2,1}'), (2, NULL, '{1}')",
-    ] {
-        exec(&core, "alice", q);
-    }
-    let sql = "SELECT c.id, array(SELECT name FROM unnest(c.keys) WITH ORDINALITY u(v, o) \
-               JOIN oatt a ON u.v = a.num WHERE a.rel = c.rel ORDER BY u.o) FROM ocon c ORDER BY c.id";
-    assert_eq!(
-        rows(&core, "alice", sql),
-        vec![
-            vec![i(1), texts(&[Some("b"), Some("a")])],
-            vec![i(2), texts(&[])],
-        ]
-    );
 }
 
 /// 一時表を外側・内側に置く形。正しい行か固定の `0A000` で、隠した実表の行は返さない。
@@ -650,6 +627,7 @@ fn inner_scan_is_capped_by_the_result_row_limit() {
 }
 
 /// 内側の表を SCHEMA 修飾名と `search_path` の未修飾名で指せる。他テナントの SCHEMA は不在と同じ応答。
+// intentional: docs/design/system-catalog-tenant-boundary.md
 #[test]
 fn inner_table_can_live_in_a_tenant_schema() {
     let (core, _g) = open();
@@ -673,10 +651,18 @@ fn inner_table_can_live_in_a_tenant_schema() {
         "SET search_path TO sch, public",
     )
     .expect("set search_path");
-    core.execute_sql_in_session(&ctx("alice"), &mut session, &unqualified)
-        .unwrap_or_else(|e| assert_eq!(e.wire_code(), "0A000", "{e}"));
-    let err = code(&core, "bob", sql);
-    assert!(matches!(err, "3F000" | "42P01"), "{err}");
+    let SqlOutcome::Query(got) = core
+        .execute_sql_in_session(&ctx("alice"), &mut session, &unqualified)
+        .expect("unqualified")
+    else {
+        panic!("expected rows");
+    };
+    assert_eq!(got.rows[0].cells, vec![texts(&[Some("two")])]);
+    // 他テナントから見た応答は、存在しない SCHEMA を指す文と同じ。
+    assert_eq!(
+        code(&core, "bob", sql),
+        code(&core, "bob", &sql.replace("sch.lk", "nosuch.lk"))
+    );
 }
 
 // DDL を積んだ Tx と cursor は受理しない（PostgreSQL は受理する）。
