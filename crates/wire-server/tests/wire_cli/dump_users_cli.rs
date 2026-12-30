@@ -652,7 +652,7 @@ fn ownerless_matviews_over_role_policies_are_restored_without_data() {
     let fx = common::TempFixtureDir::new("dump-ownerless-matview");
     let db = fx.db_path_str();
     let dir = dir_of(&db);
-    let mvs = ["direct", "via_view", "nested", "owned", "open"];
+    let mvs = ["direct", "via_view", "nested", "in_schema", "owned", "open"];
     {
         let core = open_core(&db);
         for sql in [
@@ -665,12 +665,18 @@ fn ownerless_matviews_over_role_policies_are_restored_without_data() {
             "CREATE MATERIALIZED VIEW direct AS SELECT id FROM t",
             "CREATE MATERIALIZED VIEW via_view AS SELECT id FROM v",
             "CREATE MATERIALIZED VIEW nested AS SELECT id FROM direct",
+            "CREATE SCHEMA app",
+            "CREATE TABLE app.st (id BIGINT PRIMARY KEY)",
+            "INSERT INTO app.st (id) VALUES (1), (2), (3) USING OPERATION_ID 'op-3'",
+            "CREATE MATERIALIZED VIEW in_schema AS SELECT id FROM app.st",
             "CREATE MATERIALIZED VIEW owned AS SELECT id FROM t",
             "CREATE MATERIALIZED VIEW open AS SELECT id FROM free",
             "CREATE UNIQUE INDEX direct_u ON direct (id)",
             // ポリシーは matview の後で付ける（付けた後は、未束縛の運用者には作れない）。
             "CREATE POLICY p ON t TO ow USING (id <= 2)",
             "ALTER TABLE t ENABLE ROW LEVEL SECURITY",
+            "CREATE POLICY p ON app.st TO ow USING (id <= 2)",
+            "ALTER TABLE app.st ENABLE ROW LEVEL SECURITY",
         ] {
             operator_sql(&core, "tenant-a", sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
         }
@@ -679,7 +685,7 @@ fn ownerless_matviews_over_role_policies_are_restored_without_data() {
     }
     assert_eq!(
         matview_ids(&db, "tenant-a", &mvs),
-        ["1,2,3", "1,2,3", "1,2,3", "1,2,3", "9"]
+        ["1,2,3", "1,2,3", "1,2,3", "1,2,3", "1,2,3", "9"]
     );
     let out = s(&dir.join("a.sql")).to_string();
     let o = run(&dump_args(&db, &out, &["--tenant", "tenant-a"]));
@@ -693,10 +699,13 @@ fn ownerless_matviews_over_role_policies_are_restored_without_data() {
     let err = stderr(&o);
     assert_eq!(code(&o), Some(6), "stderr: {err}");
     let warnings: Vec<&str> = err.lines().filter(|l| l.contains("WARNING")).collect();
-    assert_eq!(warnings.len(), 3, "{err}");
+    assert_eq!(warnings.len(), 4, "{err}");
+    let owner_fix =
+        "<role> needs SELECT on the tables and views it reads, and USAGE on their schemas";
     for (mv, fix) in [
-        ("direct", "OWNER TO <role>, then REFRESH"),
-        ("via_view", "OWNER TO <role>, then REFRESH"),
+        ("direct", owner_fix),
+        ("via_view", owner_fix),
+        ("in_schema", owner_fix),
         ("nested", "populate that one first"),
     ] {
         assert!(
@@ -709,30 +718,63 @@ fn ownerless_matviews_over_role_policies_are_restored_without_data() {
     let summary = String::from_utf8_lossy(&o.stdout).into_owned();
     assert!(summary.starts_with("dump-restore written: "), "{summary}");
     assert!(
-        summary.trim_end().ends_with(" matviews_not_populated=3"),
+        summary.trim_end().ends_with(" matviews_not_populated=4"),
         "{summary}"
     );
     assert_no_temp_leftovers(&dir);
     // 中身なしの matview は全行でも推測したロールの行でもなく `55000`。所有者の記録があるものは所有者に見える行。
     assert_eq!(
         matview_ids(&restored, "tenant-a", &mvs),
-        ["55000", "55000", "55000", "1,2", "9"]
+        ["55000", "55000", "55000", "55000", "1,2", "9"]
     );
 
-    // 警告の案内どおりに直せる（DDL 権限のあるロール `ow` で行う。ロール ID は作成順で 1）。
+    // 直さずに取り直したダンプでは `WITH NO DATA` で作ったものと区別されず、復元は警告なしで成功する。
+    let again = s(&dir.join("again.sql")).to_string();
+    let o = run(&dump_args(&restored, &again, &["--tenant", "tenant-a"]));
+    assert_eq!(code(&o), Some(0), "stderr: {}", stderr(&o));
+    let second = s(&dir.join("second.redb")).to_string();
+    let o = run(&["dump-restore", "--from", &again, "--db", &second]);
+    assert_eq!(code(&o), Some(0), "stderr: {}", stderr(&o));
+    assert!(!stderr(&o).contains("WARNING"), "{}", stderr(&o));
+    assert_eq!(
+        matview_ids(&second, "tenant-a", &mvs),
+        ["55000", "55000", "55000", "55000", "1,2", "9"]
+    );
+
+    // 警告の案内どおりに直せる。`OWNER TO` は DDL 権限のある束縛済みロール（`ow`。ロール ID は作成順で 1）で行い、
+    // `REFRESH` は所有者本人ではない運用者で行う（所有者の `SELECT`・`USAGE` が検査される）。
     {
         let core = open_core(&restored);
-        for sql in [
-            "ALTER MATERIALIZED VIEW \"direct\" OWNER TO ow",
-            "REFRESH MATERIALIZED VIEW \"direct\"",
-            "REFRESH MATERIALIZED VIEW \"nested\"",
-        ] {
-            sql_as(&core, "tenant-a", Some(1), sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        for mv in ["direct", "via_view", "in_schema"] {
+            let sql = format!("ALTER MATERIALIZED VIEW \"{mv}\" OWNER TO ow");
+            sql_as(&core, "tenant-a", Some(1), &sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
         }
+        for (mv, grants) in [
+            ("direct", &["GRANT SELECT ON t TO ow"][..]),
+            ("via_view", &["GRANT SELECT ON v TO ow"][..]),
+            (
+                "in_schema",
+                &[
+                    "GRANT SELECT ON app.st TO ow",
+                    "GRANT USAGE ON SCHEMA app TO ow",
+                ][..],
+            ),
+        ] {
+            let refresh = format!("REFRESH MATERIALIZED VIEW \"{mv}\"");
+            for grant in grants {
+                let e = operator_sql(&core, "tenant-a", &refresh).expect_err(&refresh);
+                assert_eq!(e.wire_code(), "42501", "{refresh} before {grant}");
+                sql_as(&core, "tenant-a", Some(1), grant)
+                    .unwrap_or_else(|e| panic!("{grant}: {e}"));
+            }
+            operator_sql(&core, "tenant-a", &refresh).unwrap_or_else(|e| panic!("{refresh}: {e}"));
+        }
+        let nested = "REFRESH MATERIALIZED VIEW \"nested\"";
+        operator_sql(&core, "tenant-a", nested).expect(nested);
     }
     assert_eq!(
-        matview_ids(&restored, "tenant-a", &["direct", "nested"]),
-        ["1,2", "1,2"]
+        matview_ids(&restored, "tenant-a", &mvs),
+        ["1,2", "1,2", "1,2", "1,2", "1,2", "9"]
     );
 }
 
