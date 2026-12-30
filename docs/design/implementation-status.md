@@ -4909,7 +4909,8 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
   - 入口: `EngineCore::parse_sql`・`EngineCore::execute_sql`、簡易クエリ（トランザクションの外と中）、拡張クエリの Parse・Bind・Describe。
   - 有効にしない場所: 派生表・CTE・ビューの本文、スカラー・相関・`IN`・`EXISTS` の部分クエリ、`LATERAL`、集合演算の枝、
     `WITH RECURSIVE`、`CREATE TABLE AS`・マテリアライズドビュー、`INSERT ... SELECT`・`MERGE` の元、関数・トリガの本文、
-    カーソル、`COPY (...) TO`、`EXPLAIN`。`sum`・`min`・`max` の整数の計算と、集計の内側の `ORDER BY` も同じ範囲。
+    カーソル、`COPY (...) TO`、`EXPLAIN`、`GROUP BY` とウィンドウ関数を併用する文、データ変更 CTE の主クエリ、
+    行ロック（`FOR UPDATE` など）を付けた文。`sum`・`min`・`max` の整数の計算と、集計の内側の `ORDER BY` も同じ範囲。
   - `WHERE`・`HAVING`・`FILTER` の条件の計算（条件が読む集計の引数を除く）は、この印に依らず整数。`HAVING` の比較は、整数で読むかを辺ごとに決める。
 - 条件・集計の引数の `bigint` の演算は 2^53 を超えても続ける（`BuiltinFn::ConditionInt8Arith`）。入れ子の中間値は丸めずに
   渡し、`abs(b * b) / b` のように丸めた値を割る形だけ、以前と同じ倍精度の除算にする。
@@ -4922,3 +4923,12 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
   本体の最上位が `abs`・`GREATEST`・`LEAST` のときに別の引数の型を使う誤りだけを直した（`is_bound_from`）。
 - テスト: `crates/engine/tests/sql_t01_39/sql4647_integer_condition_arith.rs`・`tests/core_misc/expression_index_planner.rs`。
   照合: `scripts/pg17_compare/integer_arith_conditions/`。
+
+## Issue #4647: 保存される定義に計算の版を持たせる（TABLE-16・INDEX-10・INDEX-11・RLS-13・SQL-9 ポインタ）
+
+- `CHECK`・索引・ポリシー・宣言的な関数の定義が計算の版（`udf_call::ExprArith`）を持ち、束縛関数へ必須の引数で渡す。
+  記録の無い定義は倍精度で、計算はどの定義も変わらない。型付きの版の記録は、書く側も読む側も拒否する。
+- 一意キー索引の署名に版を入れ、形式の版を 5 にした。どのテナントの表も、次の書き込みで 1 回だけ作り直す。
+- 導入前のコミットのバイナリで作った固定 DB と期待値で、計算が変わらないことを固定した。
+- 記録先: [stored-definition-arithmetic.md](stored-definition-arithmetic.md)。残り（論理ダンプ・新しい定義の切り替え・一覧）の受け皿は #4647。
+- 依存・`unsafe`・CI の変更なし。
