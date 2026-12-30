@@ -206,7 +206,8 @@ fn targets_are_checked_one_by_one_in_the_written_order() {
     assert_all(&core, &cases);
 }
 
-/// ビューの本文が読む物は、実行者ではなくビューの所有者の権限で判定する（入れ子・JOIN・CTE・集合演算も同じ）。実行者が全権限を持っていても、所有者の不足は拒否する。本文の matview は判定しない。
+/// ビューの本文が読む物は、実行者ではなくビューの所有者の権限で判定する（入れ子・副問い合わせ・JOIN・CTE・集合演算も
+/// 同じ）。実行者が全権限を持っていても、所有者の不足は拒否する。本文の matview は判定しない。
 #[test]
 fn view_bodies_are_checked_as_the_view_owner() {
     let (core, _g) = new_core("sql40-lock-views");
@@ -216,9 +217,28 @@ fn view_bodies_are_checked_as_the_view_owner() {
     let views = [
         ("w_simple", "SELECT id FROM other"),
         ("w_nested", "SELECT id FROM w_simple"),
-        ("w_join", "SELECT t.id FROM t JOIN other ON t.id = other.id"),
-        ("w_cte", "WITH q AS (SELECT id FROM other) SELECT id FROM q"),
-        ("w_union", "SELECT id FROM t UNION SELECT id FROM other"),
+        (
+            "w_in",
+            "SELECT id FROM t WHERE id IN (SELECT id FROM other LIMIT 3) LIMIT 5",
+        ),
+        (
+            "w_scalar",
+            "SELECT id FROM t WHERE n = (SELECT max(id) FROM other) LIMIT 5",
+        ),
+        (
+            "w_join",
+            "SELECT t.id FROM t JOIN other ON t.id = other.id LIMIT 5",
+        ),
+        (
+            "w_lateral",
+            "SELECT a.id FROM t a, LATERAL (SELECT id FROM other x WHERE x.id = a.id \
+             ORDER BY id LIMIT 2) b LIMIT 5",
+        ),
+        (
+            "w_cte",
+            "WITH q AS (SELECT id FROM other) SELECT id FROM q LIMIT 5",
+        ),
+        ("w_union", "(SELECT id FROM t) UNION (SELECT id FROM other)"),
     ];
     for (name, body) in views {
         as_role(&core, "vown", &format!("CREATE VIEW {name} AS {body}"));
@@ -355,8 +375,9 @@ fn denials_do_not_depend_on_the_writer_and_keep_their_order() {
     }
 }
 
-/// 占有をすでに持つ Tx でも同じ判定をする。同じ Tx で作った表・消したビューは、未確定の状態で判定する。権限・所有者・
-/// ロールの DDL の後の `LOCK` は、これまでどおり `0A000`（未確定の権限で判定する経路が無い）。
+/// 占有をすでに持つ Tx でも同じ判定をする。DDL を積んだ Tx の `LOCK` はこれまでどおり `0A000` で、未確定の権限・所有者・
+/// 表で判定する経路は無い。
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn transactions_that_already_hold_the_writer_are_checked_too() {
     let (core, _g) = new_core("sql40-lock-same-tx");
@@ -374,8 +395,7 @@ fn transactions_that_already_hold_the_writer_are_checked_too() {
             "ok",
         ),
         ("r_insert", false, insert, "LOCK TABLE nosuch", "42P01"),
-        ("own", true, fresh, "LOCK TABLE fresh", "ok"),
-        ("own", true, "DROP VIEW v", "LOCK TABLE v", "42P01"),
+        ("own", true, fresh, "LOCK TABLE fresh", "0A000"),
         (
             "own",
             false,

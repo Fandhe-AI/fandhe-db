@@ -101,14 +101,25 @@ fn the_first_check_agrees_with_the_real_one_on_random_memberships() {
     for _ in 0..STATES {
         reset(&s, &ids, &mut rng);
         for _ in 0..REQUESTS {
-            let role_count = 1 + rng.below(3);
+            // 半分は、実行ロールが自分自身の `INHERIT` だけを変える形へ寄せる。先のロールの変更が自分の継承の範囲を
+            // 変え、後のロールの付与者が入れ替わる（完全に無作為な文では、CI の件数でほとんど現れない）。
+            let to_self = rng.one_in(2);
+            let actor = rng.below(ROLES);
+            let role_count = if to_self {
+                2 + rng.below(2)
+            } else {
+                1 + rng.below(3)
+            };
             let roles: Vec<String> = rng.pick(ROLES, role_count).into_iter().map(name).collect();
             let member_count = 1 + rng.below(2);
-            let members: Vec<MemberSpec> = rng
-                .pick(ROLES, member_count)
-                .into_iter()
-                .map(|i| MemberSpec::Name(name(i)))
-                .collect();
+            let members: Vec<MemberSpec> = if to_self {
+                vec![MemberSpec::Name(name(actor))]
+            } else {
+                rng.pick(ROLES, member_count)
+                    .into_iter()
+                    .map(|i| MemberSpec::Name(name(i)))
+                    .collect()
+            };
             let all = [
                 MembershipOpt::Admin,
                 MembershipOpt::Inherit,
@@ -116,15 +127,20 @@ fn the_first_check_agrees_with_the_real_one_on_random_memberships() {
             ];
             let mut with_options = Vec::new();
             for opt in all {
-                if rng.one_in(2) {
+                let named = if to_self {
+                    opt == MembershipOpt::Inherit
+                } else {
+                    rng.one_in(2)
+                };
+                if named {
                     with_options.push((opt, rng.one_in(2)));
                 }
             }
-            let is_grant = !rng.one_in(4);
+            let is_grant = to_self || !rng.one_in(4);
             let req = MembershipRequest {
                 is_grant,
-                actor_id: ids[rng.below(ROLES)],
-                owner_equivalent: rng.one_in(6),
+                actor_id: ids[actor],
+                owner_equivalent: !to_self && rng.one_in(6),
                 roles: &roles,
                 members: &members,
                 with_options: if is_grant { &with_options } else { &[] },
@@ -144,7 +160,10 @@ fn the_first_check_agrees_with_the_real_one_on_random_memberships() {
                     .iter()
                     .map(|id| list_memberships_limited(&open_read(&s), TENANT, *id, 100))
                     .collect();
-                format!("{req:?}\nmemberships by member: {rows:?}\nfirst={first:?}\nreal={real:?}")
+                let n = denied + unchanged + passed;
+                format!(
+                    "#{n} {req:?}\nmemberships by member: {rows:?}\nfirst={first:?}\nreal={real:?}"
+                )
             };
             match &first {
                 Err(e) => {
