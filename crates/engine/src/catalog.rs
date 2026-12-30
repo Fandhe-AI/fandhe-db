@@ -2517,11 +2517,11 @@ fn foreign_keys_relying_on_unique_columns_in_txn(
 /// `name` が [`INDEX_CATALOG_TABLE`] に索引名として登録済みかを write txn 内で
 /// 判定する（relation 名前空間の衝突・種別判定用）。索引カタログ自体が未作成
 /// （宣言 0 件）の場合は `false`。
-pub(crate) fn index_name_exists_in_txn(
-    write_txn: &redb::WriteTransaction,
+pub(crate) fn index_name_exists_in_txn<R: crate::storage::read_source::ReadSource>(
+    src: &R,
     name: &str,
 ) -> Result<bool> {
-    match write_txn.open_table_logged(INDEX_CATALOG_TABLE) {
+    match src.open_table(INDEX_CATALOG_TABLE) {
         Ok(t) => Ok(t.get(name)?.is_some()),
         Err(redb::TableError::TableDoesNotExist(_)) => Ok(false),
         Err(e) => Err(e.into()),
@@ -2530,21 +2530,24 @@ pub(crate) fn index_name_exists_in_txn(
 
 /// relation の名前空間（表・ビュー・索引・matview・SEQUENCE）で `name` が使用済みかを write txn 内で
 /// 判定する（`ALTER TABLE ... SET SCHEMA` の移動先衝突判定。Issue #3198）。
-pub(crate) fn relation_name_exists_in_txn(
-    write_txn: &redb::WriteTransaction,
+pub(crate) fn relation_name_exists_in_txn<R: crate::storage::read_source::ReadSource>(
+    src: &R,
     name: &str,
 ) -> Result<bool> {
-    Ok(table_exists_in_txn(write_txn, name)?
-        || view_exists_in_txn(write_txn, name)?
-        || index_name_exists_in_txn(write_txn, name)?
-        || materialized_view_exists_in_txn(write_txn, name)?
-        || sequence::sequence_exists_in_txn(write_txn, name)?)
+    Ok(table_exists_in_txn(src, name)?
+        || view_exists_in_txn(src, name)?
+        || index_name_exists_in_txn(src, name)?
+        || materialized_view_exists_in_txn(src, name)?
+        || sequence::sequence_exists_in_txn(src, name)?)
 }
 
 /// `name` が [`CATALOG_TABLE`] に表として登録済みかを write txn 内で判定する
 /// （relation 名前空間の衝突・存在確認用。表が未作成なら `false` で、表を作らない）。
-pub(crate) fn table_exists_in_txn(write_txn: &redb::WriteTransaction, name: &str) -> Result<bool> {
-    match write_txn.open_table_logged(CATALOG_TABLE) {
+pub(crate) fn table_exists_in_txn<R: crate::storage::read_source::ReadSource>(
+    src: &R,
+    name: &str,
+) -> Result<bool> {
+    match src.open_table(CATALOG_TABLE) {
         Ok(t) => Ok(t.get(name)?.is_some()),
         Err(redb::TableError::TableDoesNotExist(_)) => Ok(false),
         Err(e) => Err(e.into()),
@@ -2552,8 +2555,11 @@ pub(crate) fn table_exists_in_txn(write_txn: &redb::WriteTransaction, name: &str
 }
 
 /// `name` が [`VIEWS_TABLE`] にビューとして登録済みかを write txn 内で判定する。
-pub(crate) fn view_exists_in_txn(write_txn: &redb::WriteTransaction, name: &str) -> Result<bool> {
-    match write_txn.open_table_logged(VIEWS_TABLE) {
+pub(crate) fn view_exists_in_txn<R: crate::storage::read_source::ReadSource>(
+    src: &R,
+    name: &str,
+) -> Result<bool> {
+    match src.open_table(VIEWS_TABLE) {
         Ok(t) => Ok(t.get(name)?.is_some()),
         Err(redb::TableError::TableDoesNotExist(_)) => Ok(false),
         Err(e) => Err(e.into()),
@@ -2564,11 +2570,11 @@ pub(crate) fn view_exists_in_txn(write_txn: &redb::WriteTransaction, name: &str)
 /// write txn 内で判定する（TABLE-42 (2)、Issue #1663）。表・ビュー・索引と名前空間を共有する
 /// ため、`index_name_exists_in_txn` を呼ぶ DDL の衝突・種別判定には必ず併記する。
 /// 表が未作成なら `false` で、表を作らない。
-pub(crate) fn materialized_view_exists_in_txn(
-    write_txn: &redb::WriteTransaction,
+pub(crate) fn materialized_view_exists_in_txn<R: crate::storage::read_source::ReadSource>(
+    src: &R,
     name: &str,
 ) -> Result<bool> {
-    match write_txn.open_table_logged(materialized::MATERIALIZED_VIEWS_TABLE) {
+    match src.open_table(materialized::MATERIALIZED_VIEWS_TABLE) {
         Ok(t) => Ok(t.get(name)?.is_some()),
         Err(redb::TableError::TableDoesNotExist(_)) => Ok(false),
         Err(e) => Err(e.into()),

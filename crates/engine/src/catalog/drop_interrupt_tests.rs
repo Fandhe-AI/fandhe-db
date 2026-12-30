@@ -460,10 +460,10 @@ fn setup_drop(label: &str) -> (EngineCore, CleanupGuard) {
 fn drop_fixture_survives(core: &EngineCore) {
     let txn = core.storage_for_test().begin_write_txn().expect("begin");
     for table in ["t", "p", "ch", "o1", "o2", "o3"] {
-        assert!(table_exists_in_txn(&txn, table).expect("table"), "{table}");
+        assert!(table_exists_in_txn(&*txn, table).expect("table"), "{table}");
     }
-    assert!(view_exists_in_txn(&txn, "v").expect("view"));
-    assert!(materialized_view_exists_in_txn(&txn, "mv").expect("matview"));
+    assert!(view_exists_in_txn(&*txn, "v").expect("view"));
+    assert!(materialized_view_exists_in_txn(&*txn, "mv").expect("matview"));
     assert!(sequence::sequence_exists_in_txn(&*txn, "t_n_seq").expect("seq"));
     assert!(sequence::sequence_exists_in_txn(&*txn, "s").expect("seq"));
     let id = namespace::schema_id_in_txn(&*txn, "tenant-a", "sc")
