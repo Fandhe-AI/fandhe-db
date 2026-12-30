@@ -172,9 +172,10 @@ fn set_names_once(
 
 /// `PASSWORD` の後ろ（`'<文字列>'` または `NULL`）を読む。エラー文言にリテラルを含めない。
 fn parse_password_value(p: &mut Parser<'_>) -> Result<Option<RolePassword>, SqlSurfaceError> {
+    let quoted = p.is_quoted_at(p.pos);
     match p.advance() {
         Some(Token::StringLiteral(s)) => Ok(Some(RolePassword::new(s))),
-        Some(Token::Ident(w)) if w.eq_ignore_ascii_case("NULL") => Ok(None),
+        Some(Token::Ident(w)) if !quoted && w.eq_ignore_ascii_case("NULL") => Ok(None),
         _ => Err(SqlSurfaceError::unsupported(
             "expected a string literal or NULL after PASSWORD",
         )),
@@ -571,9 +572,11 @@ pub(crate) fn validate_set_role_tokens(
     } else {
         false
     };
+    let quoted = p.is_quoted_at(p.pos);
     let target = match p.advance() {
         Some(Token::Ident(n)) if n.eq_ignore_ascii_case("NONE") => SetRoleTarget::None,
-        Some(Token::Ident(n)) if with_assign && n.eq_ignore_ascii_case("DEFAULT") => {
+        // 引用付きの `"default"` はロールの名前。ロールを外す指定と読まない。
+        Some(Token::Ident(n)) if with_assign && !quoted && n.eq_ignore_ascii_case("DEFAULT") => {
             SetRoleTarget::None
         }
         Some(Token::Ident(n)) => {
@@ -581,7 +584,8 @@ pub(crate) fn validate_set_role_tokens(
             crate::catalog::validate_identifier(&name)
                 .map_err(|_| SqlSurfaceError::unsupported("invalid role name"))?;
             // `DEFAULT` は予約語（PostgreSQL でも `SET ROLE DEFAULT` は構文エラー。`TO`／`=` 形のみ受理）。
-            if is_reserved_syntax_word(&name) || name.eq_ignore_ascii_case("DEFAULT") {
+            let bare_default = !quoted && name.eq_ignore_ascii_case("DEFAULT");
+            if is_reserved_syntax_word(&name) || bare_default {
                 return Err(SqlSurfaceError::unsupported("invalid role name"));
             }
             SetRoleTarget::Role(name)

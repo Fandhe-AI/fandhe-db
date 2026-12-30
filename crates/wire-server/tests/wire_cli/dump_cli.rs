@@ -397,6 +397,72 @@ fn dump_round_trip_covers_every_object_kind() {
     assert_redump_matches(&read_text(&again), &text);
 }
 
+/// 保存本文に内部の印が付くマテリアライズド VIEW も復元でき、復元した本文と行が元と同じになる。印はダンプに出ない。
+#[test]
+fn dump_round_trip_restores_matviews_with_boolean_literals() {
+    let fx = common::TempFixtureDir::new("dump-matview-marks");
+    let db = fx.db_path_str();
+    let views = [
+        ("m1", "SELECT id FROM ba WHERE (true, a) = (true, 1)"),
+        ("m2", "SELECT id FROM ba WHERE (a, true) < (2, true)"),
+        ("m3", "SELECT id FROM ba WHERE false"),
+        ("m4", "SELECT id FROM ba WHERE a = 2 OR false"),
+        (
+            "m5",
+            "SELECT id FROM ba WHERE (true, a) = (true, 2) OR false",
+        ),
+        ("app.m6", "SELECT id FROM app.t WHERE (true, a) = (true, 1)"),
+        ("m7", "SELECT id FROM ba WHERE (b, a) = (true, 1)"),
+        ("m8", "SELECT id FROM ba WHERE \"b\" OR false"),
+    ];
+    let rows = |db: &str| {
+        let core = engine::core::EngineCore::open(db).expect("open db");
+        let mut a = Direct::new(&core, "tenant-a");
+        views.map(|(name, _)| a.rows(&format!("SELECT id FROM {name}")))
+    };
+    {
+        let core = engine::core::EngineCore::open(&db).expect("open db");
+        let mut a = Direct::new(&core, "tenant-a");
+        a.exec("CREATE TABLE ba (id BIGINT PRIMARY KEY, a INTEGER, b BOOLEAN)");
+        a.exec("INSERT INTO ba VALUES (1, 1, true), (2, 2, false), (3, 1, NULL)");
+        a.exec("CREATE SCHEMA app");
+        a.exec("CREATE TABLE app.t (id BIGINT PRIMARY KEY, a INTEGER)");
+        a.exec("INSERT INTO app.t VALUES (7, 1), (8, 2)");
+        for (name, body) in views {
+            a.exec(&format!("CREATE MATERIALIZED VIEW {name} AS {body}"));
+        }
+    }
+    let before = rows(&db);
+    assert_eq!(
+        before.each_ref().map(Vec::len),
+        [2, 2, 0, 1, 1, 1, 1, 1],
+        "{before:?}"
+    );
+    let dir = dir_of(&db);
+    let out = s(&dir.join("a.sql")).to_string();
+    let o = run(&dump_args(&db, &out, &["--tenant", "tenant-a"]));
+    assert_eq!(code(&o), Some(0), "stderr: {}", stderr(&o));
+    let text = read_text(&out);
+    assert!(!text.contains("/*"), "{text}");
+    let restored = s(&dir.join("restored.redb")).to_string();
+    let o = run(&["dump-restore", "--from", &out, "--db", &restored]);
+    assert_eq!(code(&o), Some(0), "stderr: {}", stderr(&o));
+    assert_eq!(rows(&restored), before);
+    // 本文を読み直して作り直しても同じ行になる（復元した本文に、真偽の定数を列と区別する印が付いている）。
+    {
+        let core = engine::core::EngineCore::open(&restored).expect("open db");
+        let mut a = Direct::new(&core, "tenant-a");
+        for (name, _) in views {
+            a.exec(&format!("REFRESH MATERIALIZED VIEW {name}"));
+        }
+    }
+    assert_eq!(rows(&restored), before);
+    let again = s(&dir.join("again.sql")).to_string();
+    let o = run(&dump_args(&restored, &again, &["--tenant", "tenant-a"]));
+    assert_eq!(code(&o), Some(0), "stderr: {}", stderr(&o));
+    assert_redump_matches(&read_text(&again), &text);
+}
+
 const RICH_SCHEMA: &[&str] = &[
     "CREATE TYPE mood AS ENUM ('sad', 'ok', 'it''s \"fine\"')",
     "CREATE SEQUENCE plain_seq START WITH 10 INCREMENT BY 5",

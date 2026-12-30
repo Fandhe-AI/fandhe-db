@@ -202,7 +202,7 @@ fn current_setting_with_quoted_words_stays_rejected_in_other_statements() {
             ),
             (
                 format!("WITH q AS (SELECT current_setting({w})) SELECT * FROM q"),
-                "42601",
+                "42703",
             ),
         ] {
             assert_eq!(c.code(&sql), code, "{sql}");

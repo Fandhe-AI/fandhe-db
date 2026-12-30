@@ -363,7 +363,7 @@ fn simple_negative_limit_offset_and_non_boolean_where_are_rejected() {
 }
 
 /// 引用付き `"true"`／`"false"` は OFFSET 直前でも真偽リテラルではなく列参照として
-/// 拒否される（Issue #2329。リテラル扱いせず fail-closed の `42601`）。
+/// 拒否される（Issue #2329。PostgreSQL 17 と同じ、存在しない列の `42703`）。
 #[test]
 fn simple_quoted_bool_word_before_offset_is_rejected_as_column() {
     let (mut s, _g) = connect();
@@ -373,7 +373,7 @@ fn simple_quoted_bool_word_before_offset_is_rejected_as_column() {
         "SELECT 1 WHERE \"false\" OFFSET 0",
     ] {
         send_simple_query(&mut s, sql);
-        expect_error_response_with_sqlstate(&mut s, "42601");
+        expect_error_response_with_sqlstate(&mut s, "42703");
         read_ready_for_query(&mut s);
     }
 }
