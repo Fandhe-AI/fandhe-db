@@ -171,7 +171,9 @@ pub(crate) fn execute_create_policy_in(
         using_sql: None,
         check_sql: None,
         referenced_columns: Vec::new(),
-        arith: ExprArith::NEW_STORED_DEFINITION,
+        arith: stmt
+            .restored_arith
+            .unwrap_or(ExprArith::NEW_STORED_DEFINITION),
     };
     storage
         .create_policy_in(

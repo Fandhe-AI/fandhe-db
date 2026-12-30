@@ -1,7 +1,8 @@
 //! 保存した定義を開き直しても、引用付きの日時の語は列を読み、関数本体の裸の語は値を読み続ける
 //! （SQL-37 のポインタ。Issue #4636）。
 
-use super::EngineCore;
+use super::{EngineCore, RestoredArithmetic};
+use crate::catalog::ddl_export::restore_directive::ArithmeticDirectives;
 use crate::kernel::CpuScalarProvider;
 use crate::policy::PolicyContext;
 use crate::sql::mode::SessionState;
@@ -135,10 +136,30 @@ fn dump(core: &EngineCore) -> Vec<String> {
     statements
 }
 
+/// 書き出した文を流す。`CHECK` を持つ表は、計算の版の指示ごと復元の入口へ渡す（Issue #4647）。
 fn restore(statements: &[String], core: &EngineCore) {
+    let ctx = PolicyContext::new("tenant-a").expect("ctx");
+    let mut directives = ArithmeticDirectives::default();
     for sql in statements {
-        assert_eq!(run(core, true, sql), "ok", "{sql}");
+        if sql.starts_with("RESTORE ") {
+            directives.push(sql).expect("directive");
+            continue;
+        }
+        if directives.is_empty() {
+            assert_eq!(run(core, true, sql), "ok", "{sql}");
+            continue;
+        }
+        let mut session = SessionState::default();
+        session.allow_ddl();
+        core.restore_definition(
+            &ctx,
+            &mut session,
+            sql,
+            RestoredArithmetic::Declared(&std::mem::take(&mut directives)),
+        )
+        .unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
+    assert!(directives.is_empty());
 }
 
 /// 以前の版は、単純述語の列名の引用を落として `CHECK` 本文を保存した。その本文を持つ DB のダンプは、

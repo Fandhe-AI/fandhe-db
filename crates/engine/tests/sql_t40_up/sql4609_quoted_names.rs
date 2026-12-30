@@ -519,10 +519,12 @@ fn exported_ddl_restores_the_same_definitions() {
         }
         let first = export(&core);
         let (restored, _g2) = new_core(&format!("sql4609-import-{name}"));
-        let mut s2 = session_for("alice");
+        let mut replay =
+            crate::dump_replay::DumpReplay::new(&restored, ctx("alice"), session_for("alice"));
         for sql in &first {
-            ok(&restored, &mut s2, sql);
+            replay.apply(sql);
         }
+        let mut s2 = replay.finish();
         assert_eq!(export(&restored), first, "{name}");
         for (core, s) in [(&core, &mut s), (&restored, &mut s2)] {
             let insert =

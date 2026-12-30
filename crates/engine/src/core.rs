@@ -78,6 +78,9 @@ mod matview_job;
 mod matview_resume;
 mod matview_startup_sweep;
 mod matview_subject;
+// 論理ダンプの復元で、式を持つ定義を元の計算の版のまま作る（RECOVER-16・Issue #4647）。
+mod restore_definition;
+pub use restore_definition::{RestoreDefinitionError, RestoredArithmetic};
 // 掃除要求を起点に旧世代の実体・印を消す掃除ジョブの 1 サイクル（TABLE-42・Issue #3949）。
 mod matview_cleanup;
 pub use matview_cleanup::MatviewCleanupCycle;

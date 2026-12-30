@@ -4776,10 +4776,11 @@ pub(crate) fn execute_create_index(
     // 式要素（INDEX-10、Issue #1648）の束縛エラーは `Sql` としてそのまま透過し、カタログ側の
     // 失敗だけを `map_create_index_error` で写像する。
     finish_create_index(
-        storage.create_index_bound(
+        storage.create_index_bound_with_arith(
             &def,
             validated.expression_keys(),
             validated.predicate(),
+            index_arith(validated),
             validated.hnsw_family(),
             Some(&ContextKey::from_context(ctx)),
             limits,
@@ -4804,12 +4805,20 @@ pub(crate) fn execute_create_index_in_txn(
             &def,
             validated.expression_keys(),
             validated.predicate(),
+            index_arith(validated),
             validated.hnsw_family(),
             Some(&ContextKey::from_context(ctx)),
             limits,
         ),
         validated,
     )
+}
+
+/// 作る索引の計算の版。論理ダンプの復元が付けた版があればそれ、無ければ新しい定義の版（Issue #4647）。
+fn index_arith(validated: &ValidatedCreateIndex) -> crate::sql::udf_call::ExprArith {
+    validated
+        .restored_arith
+        .unwrap_or(crate::sql::udf_call::ExprArith::NEW_STORED_DEFINITION)
 }
 
 /// [`execute_create_index`]／[`execute_create_index_in_txn`] が共有する、カタログ書き込みの結果の写像
@@ -6388,6 +6397,7 @@ mod tests {
             pending_user_function: None,
             hnsw_options: None,
             hnsw_family: None,
+            restored_arith: None,
         };
         execute_create_index(
             &storage,
