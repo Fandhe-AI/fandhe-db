@@ -25,6 +25,7 @@
 // とする（`docs/design/stderr-log-write-failure.md` 参照）。
 #![cfg_attr(not(test), deny(clippy::print_stderr))]
 
+mod accept_failure;
 pub mod auth;
 pub mod auth_method_opt;
 pub mod backup_opt;
