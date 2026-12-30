@@ -359,12 +359,9 @@ fn read_only_rejections_come_before_the_first_check() {
         assert!(got.starts_with("25006"), "tx: {sql}: {got}");
 
         let mut s = bound("t1", PLAIN, false);
-        ok(
-            &core,
-            "t1",
-            &mut s,
-            "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY",
-        );
+        let mut t = core.new_session_transaction();
+        let read_only = "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY";
+        assert_eq!(tx(&core, "t1", &mut s, &mut t, read_only), "ok");
         let got = code(&core, "t1", &mut s, sql);
         assert!(got.starts_with("25006"), "autocommit: {sql}: {got}");
         let got = extended(&core, &mut s, sql);
@@ -466,15 +463,16 @@ fn legitimate_statements_are_not_denied_by_the_first_check() {
     for sql in [
         "CREATE TABLE given (id BIGINT PRIMARY KEY)",
         "ALTER TABLE given OWNER TO plain",
-        "GRANT third TO half WITH ADMIN TRUE, INHERIT FALSE, SET FALSE",
+        "CREATE ROLE target",
+        "GRANT target TO half WITH ADMIN TRUE, INHERIT FALSE, SET FALSE",
     ] {
         ok(&core, "t1", &mut own, sql);
     }
-    let owner_change = "ALTER TABLE given OWNER TO third";
+    let owner_change = "ALTER TABLE given OWNER TO target";
     let mut s = bound("t1", PLAIN, false);
     assert_eq!(code(&core, "t1", &mut s, owner_change), DENIED);
     let mut t = core.new_session_transaction();
-    for sql in ["BEGIN", "GRANT third TO plain WITH SET TRUE", owner_change] {
+    for sql in ["BEGIN", "GRANT target TO plain WITH SET TRUE", owner_change] {
         assert_eq!(tx(&core, "t1", &mut s, &mut t, sql), "ok", "{sql}");
     }
     assert_eq!(tx(&core, "t1", &mut s, &mut t, "ROLLBACK"), "ok");
