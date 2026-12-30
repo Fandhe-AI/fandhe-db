@@ -2399,6 +2399,118 @@ pub(crate) fn expr_param_segments(tokens: &[Token]) -> Vec<ExprSegment> {
     ParamLayout::build(tokens).segments
 }
 
+/// 最上位（括弧の外）の `HAVING` 句の添字。[`window_having_param`] の拒否専用の判定で、
+/// 直前が被演算子を要求するトークンでない限り句とみなす（式終端の列挙漏れで fail-open にしない）。
+fn window_having_clause(tokens: &[Token]) -> Option<usize> {
+    let mut depth = 0usize;
+    tokens.iter().enumerate().find_map(|(i, token)| {
+        match token {
+            Token::Punct('(') => depth = depth.saturating_add(1),
+            Token::Punct(')') => depth = depth.saturating_sub(1),
+            Token::Ident(name) if depth == 0 && name.eq_ignore_ascii_case("HAVING") => {
+                let prev = i.checked_sub(1).and_then(|p| tokens.get(p))?;
+                if !awaits_operand(prev) && tokens.get(i + 1).is_some_and(starts_expr) {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        None
+    })
+}
+
+/// 直後に被演算子（名前）が要るトークンか。`_` を置かず、追加した variant の扱いを必ず決めさせる。
+fn awaits_operand(token: &Token) -> bool {
+    match token {
+        Token::Keyword(_) => true,
+        // 文脈語のうち、直後に被演算子が要るもの（字句解析では `Ident`）。
+        Token::Ident(name) => [
+            "AS", "OR", "NOT", "CASE", "WHEN", "THEN", "ELSE", "LIKE", "ILIKE", "BETWEEN", "TO",
+            "ESCAPE",
+        ]
+        .iter()
+        .any(|w| name.eq_ignore_ascii_case(w)),
+        Token::Punct(c) => !matches!(c, ')' | ']'),
+        Token::QuotedBoolWord(_)
+        | Token::QuotedCollationName(_)
+        | Token::QuotedDollarUser
+        | Token::QuotedNull(_)
+        | Token::StringLiteral(_)
+        | Token::Number(_)
+        | Token::QualifiedIdent { .. }
+        | Token::QualifiedStar { .. }
+        | Token::Param(_)
+        | Token::SessionValue(_) => false,
+        Token::NamedArgArrow
+        | Token::Arrow
+        | Token::ArrowText
+        | Token::HashArrow
+        | Token::HashArrowText
+        | Token::HashMinus
+        | Token::JsonContains
+        | Token::JsonPathExists
+        | Token::JsonPathMatch
+        | Token::JsonContainedBy
+        | Token::JsonExists
+        | Token::JsonExistsAny
+        | Token::JsonExistsAll
+        | Token::ArrayOverlap
+        | Token::RegexMatch
+        | Token::RegexMatchCi
+        | Token::RegexNotMatch
+        | Token::RegexNotMatchCi
+        | Token::TypeCast
+        | Token::Concat
+        | Token::DistanceOp(_)
+        | Token::BitDistanceOp(_)
+        | Token::Le
+        | Token::Ge => true,
+    }
+}
+
+/// `HAVING` の条件式の先頭になれるトークンか。
+fn starts_expr(token: &Token) -> bool {
+    match token {
+        Token::Ident(name) => !["GROUP", "OFFSET", "FETCH", "AS"]
+            .iter()
+            .any(|w| name.eq_ignore_ascii_case(w)),
+        Token::Number(_)
+        | Token::StringLiteral(_)
+        | Token::QuotedBoolWord(_)
+        | Token::QuotedNull(_)
+        | Token::QualifiedIdent { .. }
+        | Token::SessionValue(_)
+        | Token::Param(_)
+        | Token::Punct('(' | '-' | '+') => true,
+        _ => false,
+    }
+}
+
+/// ウィンドウ項目を持ち最上位の `GROUP BY` が無い `SELECT` で、`HAVING` より後ろにある `$n` の番号。
+/// ウィンドウ項目の判定は名前付きウィンドウ（`OVER w`）の展開後に行う。`$n` の走査は元の列に対して行う
+/// （展開は `WINDOW` 句の本体を移すため）。展開の失敗は「ウィンドウなし」にせず返す。
+fn window_having_param(tokens: &[Token]) -> Result<Option<u16>, SqlSurfaceError> {
+    use crate::sql::allowlist as al;
+    if !matches!(tokens.first(), Some(Token::Keyword(Keyword::Select)))
+        || al::has_top_level_group_by(tokens)
+    {
+        return Ok(None);
+    }
+    let Some(param) = window_having_clause(tokens)
+        .and_then(|having| tokens.get(having..))
+        .and_then(|tail| {
+            tail.iter().find_map(|t| match t {
+                Token::Param(n) => Some(*n),
+                _ => None,
+            })
+        })
+    else {
+        return Ok(None);
+    };
+    let expanded = crate::sql::window_clause::expand_named_windows(tokens)?;
+    Ok(al::tokens_contain_window_over(&expanded).then_some(param))
+}
+
 /// `tokens` 中の `Token::Param` がすべて許可位置に収まっていることを検証し、
 /// 文が要求するパラメータ数（最大の `$n` 番号。1 始まり。`$n` が 1 つも
 /// 無ければ 0）を返す。
@@ -2593,6 +2705,14 @@ pub fn validate_param_positions(tokens: &[Token]) -> Result<u16, SqlSurfaceError
         return Err(SqlSurfaceError::unsupported(
             "parameter placeholders are not supported in EXPLAIN of INSERT statements",
         ));
+    }
+
+    // Issue #4622: `GROUP BY` の無いウィンドウ併用文は `WHERE` 領域が `HAVING` の中まで延び、
+    // `HAVING` 内の `$n` は Describe のダミー値で失敗する。`GROUP BY` がある文と同じく拒否する。
+    if let Some(n) = window_having_param(tokens)? {
+        return Err(SqlSurfaceError::unsupported(format!(
+            "parameter placeholder ${n} is not supported at this position"
+        )));
     }
 
     // パターン 4（WHERE 等価）の受理範囲は [`where_region`] が単一情報源として
@@ -4448,6 +4568,49 @@ mod tests {
     fn positions(sql: &str) -> Result<u16, SqlSurfaceError> {
         let tokens = tokenize_with_params(sql).expect("tokenize_with_params should succeed");
         validate_param_positions(&tokens)
+    }
+
+    /// `HAVING` の直前がどの式終端でも、後ろの `$n` は拒否する。
+    #[test]
+    fn window_having_param_is_rejected_after_any_expression_end() {
+        for before in [
+            "a = ARRAY[1]",
+            "a = \"true\"",
+            "a = \"null\"",
+            "a = b COLLATE \"und-x-icu\"",
+            "a = current_user",
+            "a = t.b",
+            "a IS NOT NULL",
+            "NOT a",
+            "a = 1 OR b = 2",
+            "a NOT LIKE 'x' ESCAPE '!'",
+            "CASE WHEN a = 1 THEN 1 ELSE 2 END = 1",
+        ] {
+            let sql = format!(
+                "SELECT count(*), row_number() OVER () FROM t WHERE {before} HAVING (b = $1)"
+            );
+            assert!(positions(&sql).is_err(), "{sql}");
+        }
+    }
+
+    /// 識別子としての `having` は句とみなさず、`WHERE` の `$n` を受理する。
+    #[test]
+    fn having_used_as_an_identifier_keeps_where_params() {
+        const HEAD: &str = "SELECT count(*), row_number() OVER () FROM t";
+        for sql in [
+            "SELECT \"having\", row_number() OVER () FROM t WHERE a = $1".to_string(),
+            "SELECT a AS \"having\", row_number() OVER () FROM t WHERE a = $1".to_string(),
+            "SELECT a \"having\", row_number() OVER () FROM t WHERE a = $1".to_string(),
+            format!("{HEAD} WHERE \"having\" = $1"),
+            format!("{HEAD} WHERE x = \"having\" AND a = $1"),
+            format!("{HEAD} WHERE x = 1 AND \"having\" = $1"),
+            format!("{HEAD} WHERE x = 1 OR \"having\" IS NOT NULL AND a = $1"),
+            format!("{HEAD} WHERE NOT \"having\" IS NULL AND a = $1"),
+            format!("{HEAD} WHERE x LIKE \"having\" ESCAPE '!' AND a = $1"),
+            format!("{HEAD} WHERE CASE WHEN \"having\" IS NULL THEN 1 ELSE 2 END = 1 AND a = $1"),
+        ] {
+            assert_eq!(positions(&sql).ok(), Some(1), "{sql}");
+        }
     }
 
     fn positions_of(sql: &str) -> Vec<Vec<ParamPosition>> {

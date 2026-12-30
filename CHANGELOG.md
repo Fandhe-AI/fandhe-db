@@ -17,6 +17,8 @@
   BREAKING CHANGE: `VALUES`・列の `DEFAULT` などの定数式の引用付きの 5 語は、`42601` でなく普通の名前と同じ `42703` になる。PL/pgSQL で同名の変数を `VALUES` に書く形は受理する。
   BREAKING CHANGE: 次の裸の 5 語のエラーコードが変わる。単一表の `IN` の要素・`BETWEEN` の境界・`<=>` の右辺・`USING OPERATION_ID` は `42601` から `0A000`、`EXTRACT(current_date FROM d)` は `22000` から `42601`。
   論理ダンプは、同名の列を持つ表・ビューを書き出せるようになった（これまでは失敗した）。以前の版が引用を落として保存した `CHECK`・ビュー本文の列名は、引用して出す。
+- 集計とウィンドウ関数を併用する文の `WHERE` の `$n` で、`Describe(Statement)` が型の入力検査に落ちて失敗していたのを直した（Issue #4622・SQL-64 ポインタ。[wire-extended-query-param-binding.md](docs/design/wire-extended-query-param-binding.md)「Issue #4622 追記」）。公開 API の変更はない。
+  BREAKING CHANGE: `GROUP BY` の無いウィンドウ併用文の `HAVING` より後ろの `$n` は、Parse で `42601` になる（整数列・文字列列では従来成功していた）。
 - ENUM 型・ビュー・索引・SEQUENCE・matview の数の上限を、テナントの全 SCHEMA の合計と共有の `public` ごとに起動時の `--max-catalog-objects-per-tenant`・`--max-public-catalog-objects` で下げられるようにした（Issue #4551・SQL-46 ポインタ。[schema-limits-cli.md](docs/design/schema-limits-cli.md)）。未指定の挙動は変わらない。公開 API に `schema_limits::ObjectCountLimits` と `SchemaLimits::with_object_counts` を追加した。
   BREAKING CHANGE: ENUM 型の数の上限の超過は `42601` でなく `54000` になり、`CatalogError` は `Invalid` でなく `ViewLimitExceeded` になる。`SchemaLimitsRawFlags` にフィールドを 2 つ追加した（構造体リテラルで組み立てる下流は追記が必要）。
 - 文の条件（`WHERE`・`HAVING`・`FILTER`・`ON CONFLICT DO UPDATE ... WHERE` など）と、集計・ウィンドウ集計の引数・集計の内側の `ORDER BY` の整数どうしの算術を、投影と同じく整数で計算する（Issue #4647・SQL-24・SQL-42・SQL-57・SQL-58 ポインタ。残る差は [select-distinct-on.md](docs/design/select-distinct-on.md) §11）。

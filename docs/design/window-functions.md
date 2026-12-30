@@ -536,7 +536,8 @@ ORDER BY なし・複数キーの `RANGE UNBOUNDED PRECEDING` 等も評価され
   部分結果なしで `54000`。
 - **fail-closed（本 Issue では対象外）**: 窓の引数・`PARTITION BY`・`ORDER BY` の中の集計式
   （Issue #1899 で対応。下の追記節）、
-  `$n`（`0A000`）、`ROLLUP`／`CUBE`／`GROUPING SETS`・`SELECT DISTINCT`・式の中の窓・スカラー
+  `HAVING` などの `$n`（`WHERE` の `$n` は受理する。
+  [wire-extended-query-param-binding.md](wire-extended-query-param-binding.md)「Issue #4622 追記」）、`ROLLUP`／`CUBE`／`GROUPING SETS`・`SELECT DISTINCT`・式の中の窓・スカラー
   サブクエリ項目（`42601`）、`WITH TIES`（`0A000`）、ビュー・CTE・派生表・JOIN・サブクエリ内での併用
   （従来どおり）、窓の別名による ORDER BY（未定義列）。ICU 照合列を持つ表は外側が順序に依存するため
   ビュー経路と同じ `0A000`。窓キー数上限の設定化は Issue #1900。PostgreSQL 実機での照合は未実施

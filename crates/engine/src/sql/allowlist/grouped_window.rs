@@ -520,7 +520,7 @@ pub(super) fn try_build(
             });
         }
     }
-    // Describe 経路は本文が `$n` を含まない前提でダミーフラグを渡すため、不一致を避けて拒否する。
+    // 拡張クエリはダミー値へ置換してから解析するので `$n` はここへ来ない。置換前のトークンは拒否する。
     if tokens.iter().any(|t| matches!(t, Token::Param(_))) {
         return Err(SqlSurfaceError::feature_not_supported(
             "parameters are not supported in a grouped query with window functions",

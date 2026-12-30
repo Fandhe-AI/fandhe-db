@@ -104,6 +104,7 @@ mod wire_sql4532_derived_join_params;
 mod wire_sql4532_join_select_expr;
 mod wire_sql45_param_infer;
 mod wire_sql4609_session_identity;
+mod wire_sql4622_grouped_window_params;
 mod wire_sql4636_quoted_time_names;
 mod wire_sql49_upsert_add_param;
 mod wire_sql50_update_delete_param;
