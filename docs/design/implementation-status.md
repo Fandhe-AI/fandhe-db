@@ -4937,3 +4937,12 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
   [wire-extended-query-param-binding.md](wire-extended-query-param-binding.md)「Issue #4622 追記」。
 - テスト: `sql_t40_up/sql4622_grouped_window_params.rs`・`wire_sql/wire_sql4622_grouped_window_params.rs`。
 - 依存・`unsafe`・公開 API・CI の変更なし。
+
+## Issue #4532: 派生表の本文の `$n` と `NULL` の束縛（SQL-67・WIRE-12 ポインタ）
+
+- JOIN を本文に持つ派生表 1 つだけの `FROM` で、本文の `WHERE` の `<実表の列> = $n` を受理した。受理済みの位置と
+  合わせて `NULL` の束縛を該当なしにした（`sql::params::derived_join_param_layout`）。
+- テスト: `sql_t40_up/sql4532_derived_body_params.rs`・`wire_sql/wire_sql4532_derived_join_params.rs`。
+  照合: `scripts/pg17_compare/array_upper_series/derived_body_params.scn`。
+- 記録先: `wire-extended-query-param-binding.md`「Issue #4532 追記」・`system-catalog-tenant-boundary.md`
+  「P9 の実装（#4532）」。

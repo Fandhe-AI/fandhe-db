@@ -16,6 +16,8 @@
   BREAKING CHANGE: 集計と併用する窓の `PARTITION BY`・`ORDER BY` に、同じ語を裸と引用付きの両方で書く形は `0A000` になる。どちらか一方の書き方にする。
   BREAKING CHANGE: 名前の位置に裸の 5 語を書く文（別名・表名など）を以前の版で実行した `OPERATION_ID` の再送は、別の文として `22023` になる。公開 enum `Token` に `TimeValue` を追加した（網羅 `match` の下流は腕の追加が必要）。
   論理ダンプは、同名の列を持つ表・ビューを書き出せるようになった（これまでは失敗した）。以前の版が引用を落として保存した `CHECK` の列名と、裸のままでは作り直せないビュー本文の列名は、引用して出す。
+- JOIN を本文に持つ派生表 1 つだけの `FROM` で、本文の `WHERE` の `<実表の列> = $n` を受理した。派生表を含む文の受理位置の `$n` は `NULL` を束縛でき、該当なしになる（Issue #4532・SQL-67・WIRE-12 ポインタ。[wire-extended-query-param-binding.md](docs/design/wire-extended-query-param-binding.md)「Issue #4532 追記」）。公開 API の変更はない。
+  BREAKING CHANGE: 本文の `$n` と受理位置への `NULL` の束縛は、`42601`・`0A000` から結果を返すようになる。本文の受理位置の `$n` を持つ文で、比較相手の列が無い・曖昧な場合は `42601` から `42703`・`42702` になる。
 - 集計とウィンドウ関数を併用する文の `WHERE` の `$n` で、`Describe(Statement)` が型の入力検査に落ちて失敗していたのを直した（Issue #4622・SQL-64 ポインタ。[wire-extended-query-param-binding.md](docs/design/wire-extended-query-param-binding.md)「Issue #4622 追記」）。公開 API の変更はない。
   BREAKING CHANGE: `GROUP BY` の無いウィンドウ併用文の `HAVING` より後ろの `$n` は、Parse で `42601` になる（整数列・文字列列では従来成功していた）。
 - ENUM 型・ビュー・索引・SEQUENCE・matview の数の上限を、テナントの全 SCHEMA の合計と共有の `public` ごとに起動時の `--max-catalog-objects-per-tenant`・`--max-public-catalog-objects` で下げられるようにした（Issue #4551・SQL-46 ポインタ。[schema-limits-cli.md](docs/design/schema-limits-cli.md)）。未指定の挙動は変わらない。公開 API に `schema_limits::ObjectCountLimits` と `SchemaLimits::with_object_counts` を追加した。

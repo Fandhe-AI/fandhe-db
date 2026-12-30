@@ -12390,16 +12390,6 @@ impl EngineCore {
             .iter()
             .map(|t| t.literal_kind())
             .collect();
-        // Issue #4532: JOIN の WHERE には `= NULL` の葉が無いため、NULL は固定文言で拒否する。
-        if decoded.iter().any(Option::is_none)
-            && crate::sql::params::derived_join_param_layout(&prepared.tokens).is_some()
-        {
-            return Err(
-                crate::sql::allowlist::SqlSurfaceError::feature_not_supported(
-                    "a NULL parameter is not supported in a JOIN with derived tables",
-                ),
-            );
-        }
         let substituted = crate::sql::params::substitute_values_typed_split(
             &prepared.tokens,
             &decoded,

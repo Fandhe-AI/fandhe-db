@@ -922,7 +922,7 @@ fn parameters_in_the_outer_where_match_the_literal_form() {
     );
     let sql = format!("SELECT a.s {from} WHERE a.n = $1");
     assert!(bound(&core, &sql, &[Some("ten")]).starts_with("22P02|"));
-    assert!(bound(&core, &sql, &[None]).starts_with("0A000|"));
+    assert_eq!(bound(&core, &sql, &[None]), "rows []");
     // 列を引けないときは、リテラルの文と同じ応答。
     for (column, literal) in [("a.nosuch", "a.nosuch"), ("id", "id")] {
         let sql = format!("SELECT a.s {from} JOIN b ON a.id = b.id WHERE {column} = $1");
@@ -1741,6 +1741,31 @@ fn outer_where_over_a_set_returning_derived_table() {
     }
     let sql = format!("SELECT a.s, e.v {from} WHERE a.n = $1 AND a.s = current_schema()");
     assert_eq!(bound(&core, &sql, &[Some("10")]), "rows []");
+}
+
+/// 受理済みの外側の位置は、派生表の種類・列の形によらず NULL の束縛が該当なしになる。
+#[test]
+fn null_parameters_over_other_derived_table_kinds_match_no_rows() {
+    let (core, _g) = mixed_world("sql4532-mixed-null");
+    let srf = format!("FROM a JOIN {SRF_BODY} AS e ON a.id = e.eid");
+    let join = format!("FROM a JOIN {JOIN_BODY} AS d ON a.id = d.bid");
+    let series = format!(
+        "FROM ns JOIN (SELECT n.id AS nsid, r.r FROM ns AS n JOIN {SERIES} AS r USING (nspname)) \
+         AS d ON ns.id = d.nsid"
+    );
+    for sql in [
+        format!("SELECT a.s {srf} WHERE a.n = $1"),
+        format!("SELECT a.s {srf} WHERE a.s = $1"),
+        format!("SELECT a.s {join} WHERE a.n = $1 AND a.s = current_schema()"),
+        format!("SELECT a.s {join} WHERE bid = $1"),
+        format!("SELECT count(*) {join} WHERE a.n = $1 GROUP BY a.n"),
+        format!(
+            "SELECT a.s FROM a JOIN {JOIN_BODY} AS d ON a.id = d.bid JOIN b USING (n) WHERE n = $1"
+        ),
+        format!("SELECT ns.id {series} WHERE ns.nspname = $1"),
+    ] {
+        assert_eq!(bound(&core, &sql, &[None]), "rows []", "{sql}");
+    }
 }
 
 /// 2 種類の派生表の本文だけが読む表にも `SELECT` 権限が要る（Describe も同じ）。
