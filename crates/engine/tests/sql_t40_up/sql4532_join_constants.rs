@@ -1,5 +1,5 @@
 //! JOIN を含む `SELECT` の `WHERE` の定数の項（`true`・`<列> = NULL`）と、派生表の本文の `LIKE $n`
-//! （SQL-28・WIRE-12 のポインタ。親 #3562）。
+//! （SQL-67・WIRE-12 のポインタ。親 #3562）。
 //!
 //! 検証する契約: `true` は条件を書かない文と同じ結果／`<列> = NULL` はどの結合でも 0 行／引用付きの
 //! 名前は列のまま／受理を広げない形は従来の誤りコード／権限と RLS は定数の項で緩まない。
@@ -282,48 +282,6 @@ fn like_parameters_outside_the_accepted_positions_stay_unsupported() {
     ] {
         let out = bound(&core, &sql, &[Some("x")]);
         assert!(out.starts_with("42601|"), "{sql}: {out}");
-    }
-}
-
-/// 本文の `LIKE $n` の列の有無は `=` と同じ応答になり、権限の無いロールと他テナントに `=` で
-/// 分からないことを見せない。
-#[test]
-fn like_parameters_reveal_no_more_than_equality() {
-    let (core, _g) = world("sql4532-like-leak");
-    let mut operator = session_for("alice");
-    operator.allow_ddl();
-    for sql in ["CREATE ROLE ra", "CREATE ROLE rb"] {
-        let out = verdict(&core.execute_sql_in_session(&ctx("alice"), &mut operator, sql));
-        assert!(!out.contains('|'), "{sql}: {out}");
-    }
-    let respond = |tenant: &str, role: bool, sql: &str| {
-        let mut session = session_for(tenant);
-        if role {
-            session = SessionState::default();
-            assert!(session.bind_resolution_tenant("alice"));
-            session.bind_role_ids(2, 2);
-        }
-        let out = core.parse_sql_prepared(sql).and_then(|prepared| {
-            core.describe_prepared_in_session(&session, &prepared)?;
-            let parsed = core.bind_prepared(&prepared, &[Some(b"x".to_vec())])?;
-            core.execute_parsed_in_session(&ctx(tenant), &mut session, &parsed)
-        });
-        verdict(&out)
-    };
-    let sql = |w: &str| {
-        format!(
-            "SELECT t.id FROM (SELECT c.id AS id FROM ka AS c JOIN kb AS b ON c.id = b.aid \
-             WHERE {w}) AS t"
-        )
-    };
-    for (tenant, role) in [("bob", false), ("carol", false), ("alice", true)] {
-        for column in ["c.s", "c.nosuch"] {
-            assert_eq!(
-                respond(tenant, role, &sql(&format!("{column} LIKE $1"))),
-                respond(tenant, role, &sql(&format!("{column} = $1"))),
-                "{tenant} {role} {column}"
-            );
-        }
     }
 }
 

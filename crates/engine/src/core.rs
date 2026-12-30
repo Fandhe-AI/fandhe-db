@@ -1764,6 +1764,36 @@ impl PlanSearchBinding {
     }
 }
 
+thread_local! {
+    /// このスレッドの型推論がカタログの列型を引かないか（[`CatalogBlindInference`]）。
+    static CATALOG_BLIND_INFERENCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// 生きている間、このスレッドの `$n` の型推論がカタログの表・ビューの列型を引かない区間。権限の無い主体へ
+/// 型推論の誤りを返さないために、列型に依らない Parse で権限を判定する経路
+/// （`parse_sql_prepared_in_session_inner`）だけが使う。
+struct CatalogBlindInference {
+    previous: bool,
+}
+
+impl CatalogBlindInference {
+    fn enter() -> Self {
+        Self {
+            previous: CATALOG_BLIND_INFERENCE.with(|b| b.replace(true)),
+        }
+    }
+
+    fn is_active() -> bool {
+        CATALOG_BLIND_INFERENCE.with(std::cell::Cell::get)
+    }
+}
+
+impl Drop for CatalogBlindInference {
+    fn drop(&mut self) {
+        CATALOG_BLIND_INFERENCE.with(|b| b.set(self.previous));
+    }
+}
+
 /// `VectorCore` の製品実装。永続化・カタログ・アリーナ構築・検索 provider を束ねる。
 ///
 /// 実行バックエンド実装型へ直接依存せず `Box<dyn SearchProvider>` で保持する（CORE-13）。
@@ -8566,6 +8596,7 @@ impl EngineCore {
                 path_src,
                 probe,
                 &std::cell::Cell::new(false),
+                crate::sql::privilege_gate::read::AclSource::Latest,
             )?
         };
         if !matches!(
@@ -11831,8 +11862,13 @@ impl EngineCore {
         } else {
             row_compare_relation_names(tokens)
         };
+        // 権限の判定のための Parse し直し（[`CatalogBlindInference`]）では、列型を一切引かない。
+        let blind = CatalogBlindInference::is_active();
         // 表スキーマの引き先。再 Parse は `BEGIN` 時点のスナップショット、通常の Parse は最新カタログ。
         let schema_of = |table: &str| -> Option<crate::catalog::TableSchema> {
+            if blind {
+                return None;
+            }
             match read_snap {
                 Some(rs) => crate::catalog::get_table_schema_in_txn_impl(rs, table, true).ok(),
                 // DDL 済みの Tx の重ね見の区間（拡張クエリの Parse・再 Parse。Issue #3551）は、同じ Tx で
@@ -11855,6 +11891,9 @@ impl EngineCore {
         let merge_star_columns = |table: &str| -> Option<Vec<String>> {
             if let Some(schema) = schema_of(table) {
                 return Some(crate::catalog::lookup_star_columns_of(&schema));
+            }
+            if blind {
+                return None;
             }
             let base_star = |snap: &crate::catalog::ViewWriteSnapshot<'_>| {
                 let view = crate::sql::view_dml::resolve_merge_target(snap, table).ok()?;
@@ -11884,6 +11923,7 @@ impl EngineCore {
                 // 解決できなければ、`id` は従来どおり疑似列、他は未解決（`Text`）。
                 Err(_) => {
                     let resolved = match read_snap {
+                        _ if blind => None,
                         // 再 Parse（Issue #3197）は BEGIN 時点のスナップショットでビューを引く。
                         Some(rs) => {
                             let view = crate::catalog::ViewWriteSnapshot::over(rs);
@@ -12084,26 +12124,31 @@ impl EngineCore {
                         } if *like => {
                             // `LIKE` は本文の実表の列の位置だけで、候補に `TEXT`・`VARCHAR` でない列があれば
                             // 拒否する。列を引けない名前は `=` と同じく束縛段に任せ（定数を書いた文と同じ
-                            // 応答。権限の無いロールに列の有無を見せない）、パターンの型は `text`。
-                            let text_only = tables
+                            // 応答）。パターンの型は `text` で、宣言型の可否は `=` と同じに判定する（整数・真偽値等の
+                            // 宣言は `42883`）。
+                            let hits: Vec<_> = tables
                                 .iter()
                                 .filter_map(|t| column_type(t, column))
-                                .all(|t| {
-                                    matches!(
-                                        t,
-                                        PreparedParamType::Column(ColumnMeta::Scalar {
-                                            ty: crate::catalog::ColumnType::Text
-                                                | crate::catalog::ColumnType::Varchar(_),
-                                            ..
-                                        })
-                                    )
-                                });
+                                .collect();
+                            let text_only = hits.iter().all(|t| {
+                                matches!(
+                                    t,
+                                    PreparedParamType::Column(ColumnMeta::Scalar {
+                                        ty: crate::catalog::ColumnType::Text
+                                            | crate::catalog::ColumnType::Varchar(_),
+                                        ..
+                                    })
+                                )
+                            });
                             if !text_only {
                                 return Err(SqlSurfaceError::unsupported(
                                     "LIKE parameters in a derived table are supported only for text and varchar columns",
                                 ));
                             }
-                            (None, Some(ParamContextKind::Operator))
+                            (
+                                (!hits.is_empty()).then_some(PreparedParamType::Text),
+                                Some(ParamContextKind::Operator),
+                            )
                         }
                         ParamPosition::DerivedJoinColumn { tables, column, .. } => {
                             // 同じ列名を持つ実表が複数あるのは、`USING`／`NATURAL` の統合列（型は一致する

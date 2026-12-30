@@ -9,6 +9,8 @@
 
 ### Changed
 
+- 拡張クエリの Parse が、権限の無いロールへ列の型で違う誤り（`42601`・`42883`・`42804`）を返し、列の型や有無を区別できた誤りを直した。権限が無ければ `42501` を返す（SQL-40 ポインタ。[privilege-check-paths.md](docs/design/privilege-check-paths.md)）。
+  BREAKING CHANGE: 権限の無いロールの Parse の応答が、型の誤りから `42501` に変わる。
 - 選択リストの相関 `ARRAY(SELECT ... FROM unnest(<外側の配列列>) WITH ORDINALITY ... ORDER BY <序数>)`（Django の制約の内省の形）を受理した（Issue #4533・SQL-62・SQL-67 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P10 の実装（#4533）」）。公開 API の変更はない。
   BREAKING CHANGE: この形の文は `0A000`・`42601`（外側が JOIN の形）でなく結果を返す。同じ形で名前・型・上限に誤りがある文は、`0A000`・`42601` でなく `42703`・`42P01`・`42883`・`42702`（`ORDER BY` が曖昧）・`42P10`（序数が範囲外）・`42501`（権限が無い）・`54000` になる。
 - 所有者や権限が記録されたマテリアライズドビューを含むテナントの論理ダンプが、書き出しは成功するのに復元（`dump-restore`）で `42704` になる誤りを直した（Issue #4656・RECOVER-16 ポインタ。[logical-dump.md](docs/design/logical-dump.md) §15.6）。ダンプの形式は変えていないため、修正前に書き出したダンプもそのまま復元できる。公開 API の変更はない。

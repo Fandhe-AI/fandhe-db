@@ -163,6 +163,7 @@ impl EngineCore {
             path_src,
             probe,
             &std::cell::Cell::new(false),
+            crate::sql::privilege_gate::read::AclSource::Latest,
         ) {
             Err(e) if is_passthrough_type_error(&e) => Reject(e),
             Ok(re)
