@@ -203,3 +203,40 @@ fn only_quotes_of_literal_words_are_normalized_in_index_texts() {
         );
     }
 }
+
+/// 新しく作るビューの裸の語はリテラルのまま保存する（印の付いた本文は、旧形式の列とは読まない）。
+#[test]
+fn new_views_keep_bare_words_as_literals() {
+    let path = unique_db_path("sql4620-new-view-literal");
+    let _g = CleanupGuard(path.clone());
+    {
+        let core = open(&path);
+        for sql in [
+            "CREATE TABLE c (id BIGINT PRIMARY KEY, a INTEGER, \"true\" INTEGER, b BOOLEAN)",
+            "INSERT INTO c VALUES (1, 1, 2, true) USING OPERATION_ID 'o1'",
+            "CREATE VIEW v1 AS SELECT id FROM c WHERE (a, b) < (2, true)",
+            "CREATE VIEW v2 AS SELECT id FROM c WHERE (a, true) = (1, 2)",
+            "CREATE VIEW v3 AS SELECT id FROM c WHERE (a, \"true\") = (1, 2)",
+        ] {
+            assert_eq!(run(&core, sql), "ok", "{sql}");
+        }
+    }
+    let core = open(&path);
+    // 大小比較の `BOOLEAN` と、整数の定数との比較は、利用者の文と同じく拒否する。
+    for (view, body, want) in [
+        ("v1", "(a, b) < (2, true)", "22000"),
+        ("v2", "(a, true) = (1, 2)", "42883"),
+        ("v3", "(a, \"true\") = (1, 2)", "[[SignedInteger(1)]]"),
+    ] {
+        assert_eq!(
+            run(&core, &format!("SELECT id FROM {view}")),
+            want,
+            "{view}"
+        );
+        assert_eq!(
+            run(&core, &format!("SELECT id FROM c WHERE {body}")),
+            want,
+            "{body}"
+        );
+    }
+}

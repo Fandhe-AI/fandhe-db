@@ -673,8 +673,8 @@ fn tokenize_stored_view_body_pinned(input: &str) -> Result<(Vec<Token>, bool), L
                 }
             }
         }
+        super::row_compare::restore_legacy_bool_columns(&mut tokens);
     }
-    super::row_compare::restore_legacy_bool_columns(&mut tokens);
     let pinned = !has_case_name_marker(input)
         && super::case_item_name::pin_legacy_case_item_names(&mut tokens);
     Ok((tokens, pinned))
@@ -693,9 +693,15 @@ pub(crate) fn alias_name_token(name: String) -> Token {
 }
 
 /// 新版が保存する本文に [`STORED_BODY_BOOL_LITERAL_MARKER`] が必要か（述語葉位置に未引用の
-/// `true`／`false` が残るか）。`sql::allowlist` の `CREATE VIEW` 保存本文生成から呼ばれる。
+/// `true`／`false` が残るか、行値の比較の未引用の語が旧形式の列と読まれる位置にあるか）。
+/// `sql::allowlist` の `CREATE VIEW` 保存本文生成から呼ばれる。
 pub(crate) fn stored_body_needs_bool_literal_marker(tokens: &[Token]) -> bool {
-    !bare_bool_leaf_positions(tokens).is_empty()
+    if !bare_bool_leaf_positions(tokens).is_empty() {
+        return true;
+    }
+    let mut legacy = tokens.to_vec();
+    super::row_compare::restore_legacy_bool_columns(&mut legacy);
+    legacy != tokens
 }
 
 /// WHERE 以降で述語葉位置にある未引用 `true`／`false`（`Ident`）のトークン位置を返す。
