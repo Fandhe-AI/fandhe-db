@@ -2,6 +2,7 @@
 //! カタログ全体の往復は `tests/table_rls/logical_dump_schema.rs` が検査する。
 
 use super::quote::{bare_ident, ident, literal, Namer};
+use super::table::matview_body_for_restore;
 use super::*;
 use crate::test_util::temp_db::{unique_db_path, CleanupGuard};
 use std::convert::Infallible;
@@ -115,6 +116,30 @@ fn internal_keys_in_stored_bodies_become_qualified_names() {
     // 他テナントの内部 ID・壊れたキーは戻せない。
     for bad in ["SELECT a FROM \"#9.items\"", "SELECT a FROM \"#7.items"] {
         assert!(n.externalize::<Infallible>("view", bad).is_err(), "{bad}");
+    }
+}
+
+/// マテリアライズド VIEW の保存本文の裸の `user`・`current_date` 等は列名。内部の印を外して書くとき、作り直しで
+/// 値になる語だけを引用する（Issue #4620）。日時の語が裸で残る本文は、引用を落として保存した以前の版のもの。
+#[test]
+fn marked_matview_bodies_quote_names_that_would_become_values() {
+    let mark = crate::sql::lexer::STORED_BODY_BOOL_LITERAL_MARKER;
+    for (stored, written) in [
+        (
+            "SELECT user FROM \"#7.t\" WHERE (a = 1 OR FALSE)",
+            "SELECT \"user\" FROM \"#7.t\" WHERE (a = 1 OR FALSE)",
+        ),
+        (
+            "SELECT current_date FROM t WHERE (a = 1 OR FALSE)",
+            "SELECT \"current_date\" FROM t WHERE (a = 1 OR FALSE)",
+        ),
+        (
+            "SELECT user, current_date FROM t WHERE (localtime = 'user' OR FALSE)",
+            "SELECT \"user\", \"current_date\" FROM t WHERE (\"localtime\" = 'user' OR FALSE)",
+        ),
+    ] {
+        let body = matview_body_for_restore(&format!("{mark}{stored}"));
+        assert_eq!(body.as_deref(), Some(written), "{stored}");
     }
 }
 
