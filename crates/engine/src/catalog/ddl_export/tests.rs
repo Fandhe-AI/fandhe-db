@@ -25,24 +25,12 @@ fn identifiers_are_always_double_quoted() {
 }
 
 #[test]
+// intentional: docs/design/datetime-scalar-functions.md
 fn identifiers_the_lexer_cannot_read_back_are_refused() {
     // 二重引用符・空白・記号・予約語・引用すると意味が変わる語は、連結せず拒否する。
     for bad in [
-        "a\"b",
-        "a b",
-        "a-b",
-        "",
-        "a.b",
-        "a;b",
-        "select",
-        "ORDER",
-        "null",
-        "Default",
-        "true",
-        "current_date",
-        "a\0b",
-        "1abc",
-        "名前",
+        "a\"b", "a b", "a-b", "", "a.b", "a;b", "select", "ORDER", "null", "Default", "true",
+        "a\0b", "1abc", "名前",
     ] {
         assert_eq!(
             unsupported_kind(ident::<Infallible>(bad)),
@@ -50,6 +38,17 @@ fn identifiers_the_lexer_cannot_read_back_are_refused() {
             "{bad:?}"
         );
         assert!(bare_ident::<Infallible>(bad).is_err(), "{bad:?}");
+    }
+}
+
+/// 日時の語と同じ綴りの名前は、引用すれば名前として読み戻せる（SQL-37 のポインタ）。
+#[test]
+fn time_words_are_exported_as_names() {
+    for name in ["current_date", "localtime"] {
+        assert_eq!(
+            ident::<Infallible>(name).expect("ident"),
+            format!("\"{name}\"")
+        );
     }
 }
 
@@ -515,4 +514,35 @@ fn other_tenants_table_count_does_not_change_the_dump() {
     crate::catalog::table_count_tests::seed_other_tenant_tables(storage, &value);
     assert!(!before.1.is_empty(), "the dump carries the row");
     assert_eq!(dump(storage), before);
+}
+
+impl Storage {
+    /// 以前の版が保存した `CHECK` 本文（現在の DDL 経路では作れない形）を再現する試験専用の書き込み。
+    /// `core::time_word_stored_body_tests` が使う。
+    pub(crate) fn overwrite_check_predicates_for_test(
+        &self,
+        table_name: &str,
+        predicates: &[&str],
+    ) -> super::super::Result<()> {
+        let schema = self.get_table_schema(table_name)?;
+        assert_eq!(schema.checks().len(), predicates.len(), "check count");
+        let checks = schema
+            .checks()
+            .iter()
+            .zip(predicates)
+            .map(|(c, p)| super::super::CheckConstraint {
+                predicate_sql: (*p).to_string(),
+                ..c.clone()
+            })
+            .collect();
+        let encoded = super::super::encode_schema(&schema.clone().with_checks(checks))?;
+        let w = self.db().begin_write()?;
+        {
+            #[allow(clippy::disallowed_methods)]
+            let mut t = w.open_table(super::super::CATALOG_TABLE)?;
+            t.insert(table_name, encoded.as_slice())?;
+        }
+        w.commit()?;
+        Ok(())
+    }
 }
