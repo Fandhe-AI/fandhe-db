@@ -12,26 +12,20 @@ use super::restore_directive::Rel;
 use super::{unsupported, SchemaDdlError};
 use std::collections::BTreeMap;
 
-/// 識別子が本リポの字句解析器で「引用符の有無によらず 1 個の素の識別子」として読める名前かを確かめる。
-/// 字句解析器は二重引用符識別子を、引用符なしでも同じ 1 個の `Ident` になる語に限って受理する
-/// （予約語・記号入りの名前は引用しても受理されない）。受理されない名前や、引用すると別の意味を
-/// 持つ語（`NULL`・`DEFAULT`・`ARRAY`・`TRUE`・`FALSE`）は、再実行で別物になるか
-/// 失敗するため書き出せない（黙って別の名前にしない）。
+/// 引用付きで書いた識別子（`"name"`）を、復元側の字句解析が同じ名前 1 個として読むかを確かめる。
+/// 読めない名前（予約語・記号入り。引用しても受理されない）は、黙って別の名前にせず拒否する。
+/// `"null"`・`"true"` 等は、引用付きなら名前として読まれる（値の位置では印が付く。Issue #4620）。
 fn check_name<E>(name: &str) -> Result<(), SchemaDdlError<E>> {
-    let plain = matches!(
-        crate::sql::lexer::tokenize(name).as_deref(),
-        Ok([crate::sql::lexer::Token::Ident(n)]) if n == name
-    );
-    let special = ["null", "array", "default", "true", "false"]
-        .iter()
-        .any(|w| name.eq_ignore_ascii_case(w));
-    if !plain || special {
-        return Err(unsupported(
+    use crate::sql::lexer::Token;
+    match crate::sql::lexer::tokenize(&format!("\"{name}\"")).as_deref() {
+        Ok([Token::Ident(n) | Token::QuotedNull(n) | Token::QuotedBoolWord(n)]) if n == name => {
+            Ok(())
+        }
+        _ => Err(unsupported(
             "identifier",
             "name cannot be represented in SQL by this engine",
-        ));
+        )),
     }
-    Ok(())
 }
 
 /// `name` をダブルクォートで囲んだ識別子として `out` へ追記する。内部の `"` は `""` に二重化する
@@ -112,11 +106,27 @@ pub(super) fn push_collation(out: &mut String, c: crate::collation::Collation) {
     out.push('"');
 }
 
-/// 引用符なしの識別子（SCHEMA 修飾名の各部と `nextval('...')`・`setval('...')` の文字列内の名前。
-/// これらの位置は字句解析器・構文解析器が引用符付きを受理しない）。[`check_name`] を通った名前だけを返す。
-pub(super) fn bare_ident<E>(name: &str) -> Result<String, SchemaDdlError<E>> {
+/// SCHEMA 修飾名を引用符なしの `schema.name` で返す（引用符付きの修飾名は構文解析器が受理しない）。
+/// 復元側の字句解析が同じ 2 つの名前の 1 個の修飾名として読むときだけ返す。構文語と同じ名前は、改名でだけ作れ、
+/// 復元の `CREATE` が拒否するので、復元できないダンプを書かずに拒否する（Issue #4620）。
+pub(super) fn bare_qualified<E>(schema: &str, name: &str) -> Result<String, SchemaDdlError<E>> {
+    check_name(schema)?;
     check_name(name)?;
-    Ok(name.to_string())
+    if let Some(reason) = crate::sql::relation_name::syntax_word_dump_refusal(name) {
+        return Err(unsupported("schema-scoped name", reason));
+    }
+    let text = format!("{schema}.{name}");
+    match crate::sql::lexer::tokenize(&text).as_deref() {
+        Ok([crate::sql::lexer::Token::QualifiedIdent { qualifier, name: n }])
+            if qualifier == schema && n == name =>
+        {
+            Ok(text)
+        }
+        _ => Err(unsupported(
+            "identifier",
+            "name cannot be represented in SQL by this engine",
+        )),
+    }
 }
 
 /// `value` を文字列リテラル（`'...'`）として `out` へ追記する。内部の `'` は `''` に二重化する。
@@ -192,11 +202,7 @@ impl Namer {
         match self.scope(key)? {
             KeyScope::Shared => Ok(Some(ident(key)?)),
             // SCHEMA 修飾名は引用符なし（`schema.name`）でしか受理されない。
-            KeyScope::Tenant { schema, name } => Ok(Some(format!(
-                "{}.{}",
-                bare_ident::<E>(&schema)?,
-                bare_ident::<E>(&name)?
-            ))),
+            KeyScope::Tenant { schema, name } => Ok(Some(bare_qualified(&schema, &name)?)),
             KeyScope::Foreign => Ok(None),
         }
     }
@@ -233,12 +239,11 @@ impl Namer {
     /// 他テナントのキーは `Ok(None)`。
     pub(super) fn sequence_arg<E>(&self, key: &str) -> Result<Option<String>, SchemaDdlError<E>> {
         match self.scope(key)? {
-            KeyScope::Shared => Ok(Some(bare_ident(key)?)),
-            KeyScope::Tenant { schema, name } => Ok(Some(format!(
-                "{}.{}",
-                bare_ident::<E>(&schema)?,
-                bare_ident::<E>(&name)?
-            ))),
+            KeyScope::Shared => {
+                check_name(key)?;
+                Ok(Some(key.to_string()))
+            }
+            KeyScope::Tenant { schema, name } => Ok(Some(bare_qualified(&schema, &name)?)),
             KeyScope::Foreign => Ok(None),
         }
     }

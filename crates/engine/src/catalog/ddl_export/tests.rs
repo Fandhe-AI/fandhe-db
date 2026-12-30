@@ -1,7 +1,7 @@
 //! 書き出しのクォート・分類・内部キー変換の単体テスト（RECOVER-16 (1)。親: [`super`]）。
 //! カタログ全体の往復は `tests/table_rls/logical_dump_schema.rs` が検査する。
 
-use super::quote::{bare_ident, ident, literal, Namer};
+use super::quote::{bare_qualified, ident, literal, Namer};
 use super::table::matview_body_for_restore;
 use super::*;
 use crate::test_util::temp_db::{unique_db_path, CleanupGuard};
@@ -28,17 +28,50 @@ fn identifiers_are_always_double_quoted() {
 #[test]
 // intentional: docs/design/datetime-scalar-functions.md
 fn identifiers_the_lexer_cannot_read_back_are_refused() {
-    // 二重引用符・空白・記号・予約語・引用すると意味が変わる語は、連結せず拒否する。
+    // 二重引用符・空白・記号・予約語は、連結せず拒否する。
     for bad in [
-        "a\"b", "a b", "a-b", "", "a.b", "a;b", "select", "ORDER", "null", "Default", "true",
-        "a\0b", "1abc", "名前",
+        "a\"b", "a b", "a-b", "", "a.b", "a;b", "select", "ORDER", "a\0b", "1abc", "名前",
     ] {
         assert_eq!(
             unsupported_kind(ident::<Infallible>(bad)),
             "identifier",
             "{bad:?}"
         );
-        assert!(bare_ident::<Infallible>(bad).is_err(), "{bad:?}");
+        assert!(bare_qualified::<Infallible>(bad, "t").is_err(), "{bad:?}");
+        assert!(bare_qualified::<Infallible>("app", bad).is_err(), "{bad:?}");
+    }
+}
+
+/// 真偽の定数・`NULL` 等と同じ綴りの名前は、引用すれば名前として読み戻せる（Issue #4620）。SCHEMA の中では、
+/// `CREATE` が拒否する語だけを、その語を示して拒否する。
+#[test]
+fn literal_words_are_exported_as_names() {
+    for name in ["null", "Default", "true", "FALSE", "array"] {
+        assert_eq!(
+            ident::<Infallible>(name).expect("ident"),
+            format!("\"{name}\"")
+        );
+        assert_eq!(
+            bare_qualified::<Infallible>(name, "t").expect("schema"),
+            format!("{name}.t")
+        );
+    }
+    assert_eq!(
+        bare_qualified::<Infallible>("app", "true").expect("name"),
+        "app.true"
+    );
+    for (name, word) in [("null", "NULL"), ("Default", "DEFAULT"), ("copy", "COPY")] {
+        match bare_qualified::<Infallible>("app", name) {
+            Err(SchemaDdlError::Unsupported(u)) => {
+                assert_eq!(u.kind, "schema-scoped name");
+                assert!(
+                    u.reason.contains(&format!("SQL word {word},")),
+                    "{}",
+                    u.reason
+                );
+            }
+            other => panic!("expected Unsupported, got {other:?}"),
+        }
     }
 }
 

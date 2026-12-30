@@ -9,6 +9,8 @@
 
 ### Changed
 
+- 名前が `true`・`false`・`null`・`default`・`array`（大小を問わない）の表・列・ロールなどが 1 つでもあると、テナントの論理ダンプ全体が `name cannot be represented in SQL by this engine` で失敗する誤りを直した（Issue #4620・RECOVER-16 ポインタ。[logical-dump.md](docs/design/logical-dump.md) §5.1）。ダンプの形式と公開 API は変えていない。
+  BREAKING CHANGE: 復元の文が受理しない名前（SCHEMA の中で構文の語へ改名した表・SEQUENCE、SCHEMA `authorization`、マテリアライズドビュー `concurrently`）があると、`dump` が終了コード 1 で失敗し、原因の語を示す。以前は `dump` が成功し、できたファイルを `dump-restore` が拒否していた。名前の直し方は §5.1 にある。
 - 引用付きの `"user"`・`"current_user"`・`"session_user"`・`"current_role"`・`"current_catalog"` を列名や別名に使い、条件に裸の `true`・`false` を書いたマテリアライズドビューがあると、テナントの論理ダンプ全体が `stored body cannot be restored with the same meaning` で失敗する誤りを直した（Issue #4620・RECOVER-16 ポインタ。[logical-dump.md](docs/design/logical-dump.md) §15.7）。ダンプの形式と公開 API は変えていない。
 - 論理ダンプの形式を `v3` にし、`CHECK`・式索引・部分索引・行ポリシーの計算の仕方（計算の版）をダンプと復元で保つようにした（Issue #4647・RECOVER-16 ポインタ。[logical-dump.md](docs/design/logical-dump.md) §16）。`v2` のダンプはこれまでどおり復元でき、定義はすべてこれまでと同じ倍精度で計算する。
   BREAKING CHANGE: `dump` が書くファイルの見出しは `v3` になる。以前の版の `dump-restore` は `v3` を終了コード 4 で拒否し、何も公開しない。以前の版で復元する予定のダンプは、以前の版で取る。
