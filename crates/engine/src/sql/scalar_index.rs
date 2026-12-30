@@ -717,6 +717,7 @@ impl PartialIndexEntries {
             &decl.predicate_sql,
             schema,
             None,
+            decl.arith,
         )
         .map_err(|_| ScalarIndexBuildError::Unbuildable)?;
         if predicate.sql != decl.predicate_sql {
@@ -6399,12 +6400,17 @@ mod tests {
     ) -> crate::catalog::DeclaredExpressionKey {
         let expr =
             crate::sql::allowlist::parse_index_expression_text(expr_sql).expect("parse expression");
-        let bound =
-            crate::sql::index_expr::bind_index_expression(&expr, schema).expect("bind expression");
+        let bound = crate::sql::index_expr::bind_index_expression(
+            &expr,
+            schema,
+            crate::sql::udf_call::ExprArith::Float,
+        )
+        .expect("bind expression");
         crate::catalog::DeclaredExpressionKey {
             index_name: index_name.to_string(),
             element,
             sql: bound.sql,
+            arith: crate::sql::udf_call::ExprArith::Float,
         }
     }
 
@@ -6424,8 +6430,12 @@ mod tests {
     ) -> Vec<u32> {
         let expr =
             crate::sql::allowlist::parse_index_expression_text(expr_sql).expect("parse expression");
-        let bound =
-            crate::sql::index_expr::bind_index_expression(&expr, schema).expect("bind expression");
+        let bound = crate::sql::index_expr::bind_index_expression(
+            &expr,
+            schema,
+            crate::sql::udf_call::ExprArith::Float,
+        )
+        .expect("bind expression");
         let mut rows: Vec<(Option<OracleKey>, u32)> = Vec::new();
         let mut scratch = Vec::new();
         for slot in 0..snapshot.arena().len() {
@@ -6653,17 +6663,20 @@ mod tests {
             index_name: "i".to_string(),
             element: 0,
             sql: "lower(no_such_col)".to_string(),
+            arith: crate::sql::udf_call::ExprArith::Float,
         };
         let tampered_syntax = crate::catalog::DeclaredExpressionKey {
             index_name: "j".to_string(),
             element: 0,
             sql: "lower(kind) )".to_string(),
+            arith: crate::sql::udf_call::ExprArith::Float,
         };
         // 解析できて束縛もできるが、正規化形ではないテキスト（余分な括弧）。
         let non_canonical = crate::catalog::DeclaredExpressionKey {
             index_name: "k".to_string(),
             element: 0,
             sql: "((lower(kind)))".to_string(),
+            arith: crate::sql::udf_call::ExprArith::Float,
         };
         let index = ScalarIndex::build_targeted_with_expressions(
             &schema,
@@ -6762,8 +6775,12 @@ mod tests {
     ) -> crate::catalog::DeclaredPartialIndex {
         let preds =
             crate::sql::allowlist::parse_index_predicate_text(predicate).expect("parse predicate");
-        let bound =
-            crate::sql::index_predicate::bind_index_predicate(&preds, schema).expect("bind");
+        let bound = crate::sql::index_predicate::bind_index_predicate(
+            &preds,
+            schema,
+            crate::sql::udf_call::ExprArith::Float,
+        )
+        .expect("bind");
         crate::catalog::DeclaredPartialIndex {
             index_name: name.to_string(),
             unique: false,
@@ -6774,6 +6791,7 @@ mod tests {
                     crate::catalog::PartialElementDecl::Expr(expr_decl(schema, name, 0, e).sql)
                 })
                 .collect(),
+            arith: crate::sql::udf_call::ExprArith::Float,
         }
     }
 
@@ -6901,6 +6919,7 @@ mod tests {
             unique: false,
             predicate_sql: "no_such_col > 1".to_string(),
             elements: vec![],
+            arith: crate::sql::udf_call::ExprArith::Float,
         };
         let ok = partial_decl(&schema, "p_ok", "n > 1", &[]);
         let index = ScalarIndex::build_targeted_with_expressions(

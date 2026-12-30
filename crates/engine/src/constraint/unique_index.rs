@@ -28,6 +28,11 @@ use std::collections::{HashMap, HashSet};
 /// 旧版のマーカーを fail-closed に無効化するため（据え置くと、新しい序数の正引きがバックフィル
 /// されないまま「構築済み」と誤認され、強制漏れ＝fail-open になる）。無効化されたテナントは
 /// 次回の書き込みで 1 回だけ再構築される。
+///
+/// 例外は、既存の宣言のシグネチャを 1 バイトも変えずに、これまで現れなかった値だけを足す場合。計算の版が
+/// `ExprArith::Typed` の式・述語の印（Issue #4647。`super::UniqueKeyPlan::push_expression_signature`）が
+/// これに当たる。版を上げると全テナントの全索引が作り直しになり、作り直しが commit の上限や
+/// `statement_timeout` に当たる大きい表は、更新しただけで書き込めなくなる。
 const FORMAT_VERSION: u32 = 4;
 
 // [`check_and_update`] が行ストアを読み戻した回数（単体テスト専用の計測
@@ -941,6 +946,9 @@ where
 
     Ok(())
 }
+
+#[cfg(test)]
+mod rebuild_tests;
 
 #[cfg(test)]
 mod tests {

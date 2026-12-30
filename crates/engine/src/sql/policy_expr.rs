@@ -16,6 +16,7 @@
 use crate::catalog::{ColumnType, TableSchema};
 use crate::sql::allowlist::{SqlSurfaceError, WherePredicate};
 use crate::sql::index_predicate::collect_column_names;
+use crate::sql::udf_call::ExprArith;
 
 /// 正規化テキストの長さ上限（バイト。`catalog::policy::MAX_POLICY_EXPR_BYTES` と同値）。
 const MAX_POLICY_SQL_LEN: usize = crate::catalog::policy::MAX_POLICY_EXPR_BYTES;
@@ -46,9 +47,13 @@ pub(crate) struct BoundPolicyExpr {
 /// 5. 参照列の抽出
 ///
 /// UDF レジストリは空（構文段が組み込み以外の関数を拒否済みで、セッション外で消える関数に依存しない）。
+///
+/// `arith` はポリシーの計算の版（Issue #4647。新しいポリシーは [`ExprArith::NEW_STORED_DEFINITION`]、保存済みの
+/// ポリシーは記録の版）。
 pub(crate) fn bind_policy_expr(
     preds: &[WherePredicate],
     schema: &TableSchema,
+    arith: ExprArith,
 ) -> Result<BoundPolicyExpr, SqlSurfaceError> {
     let names = collect_column_names(preds)?;
     if names
@@ -61,7 +66,7 @@ pub(crate) fn bind_policy_expr(
 
     let mut budget = crate::sql::udf_call::MAX_EXPR_NODES;
     let (_metadata, _exprs, rls_present, _or_filters) =
-        crate::sql::parser::bind_stored_predicates(preds, schema, &mut budget)?;
+        crate::sql::parser::bind_stored_predicates(preds, schema, &mut budget, arith)?;
     if rls_present {
         return Err(SqlSurfaceError::unsupported(
             "visible() is not allowed in a policy expression",
@@ -99,9 +104,10 @@ pub(crate) fn bind_policy_expr(
 pub(crate) fn bind_stored_policy_expr(
     stored_sql: &str,
     schema: &TableSchema,
+    arith: ExprArith,
 ) -> Result<BoundPolicyExpr, SqlSurfaceError> {
     let preds = crate::sql::allowlist::parse_index_predicate_text(stored_sql)?;
-    bind_policy_expr(&preds, schema)
+    bind_policy_expr(&preds, schema, arith)
 }
 
 /// 2 つの式の参照列を合わせる（重複なし・スキーマ宣言順）。

@@ -21,6 +21,7 @@
 use crate::storage::change_log::CaptureWriteTxn as _;
 use redb::{ReadableDatabase, ReadableTable, TableDefinition};
 
+use crate::sql::udf_call::ExprArith;
 use crate::storage::read_source::ReadSource;
 use crate::storage::MAX_TENANT_ID_LEN;
 
@@ -161,6 +162,8 @@ pub(crate) struct PolicyDef {
     pub(crate) check_sql: Option<String>,
     /// 両式が参照するスキーマ列（重複なし）。`DROP COLUMN` 等の依存検査に使う。
     pub(crate) referenced_columns: Vec<String>,
+    /// 両式の計算の版（ポリシー 1 件で 1 つ。Issue #4647）。記録が無いポリシーは [`ExprArith::Float`]。
+    pub(crate) arith: ExprArith,
 }
 
 /// 束縛段（`sql::policy_expr`）が確定した式の保存値。`create_policy` の束縛クロージャが返す。
@@ -257,7 +260,11 @@ fn push_opt(out: &mut Vec<u8>, s: &Option<String>) -> Result<()> {
 
 /// 定義を blob へ符号化する（版 1。整数はリトルエンディアン、文字列は `u32` 長 + UTF-8）。
 /// 並び: `version / id / owner(予約) / permissive / command / roles(件数+要素。`PUBLIC` はタグ 0、ロールはタグ 1 + `u64` ID) / using / check / columns`。
+///
+/// 計算の版が [`ExprArith::Typed`] のポリシーは書かずに拒否する（版 1 に計算の版の欄は無く、落として書くと、
+/// 読み直したときに見える行の範囲が変わりうる。Issue #4647）。
 pub(crate) fn encode_policy_def(def: &PolicyDef) -> Result<Vec<u8>> {
+    super::require_float_arith(def.arith)?;
     validate_shape(def)?;
     let mut out = vec![POLICY_DEF_VERSION];
     out.extend_from_slice(&def.id.to_le_bytes());
@@ -377,6 +384,8 @@ pub(crate) fn decode_policy_def(name: &str, bytes: &[u8]) -> Result<PolicyDef> {
         using_sql,
         check_sql,
         referenced_columns,
+        // blob の版 1 は計算の版の記録を持たない（ほかの版は上で拒否済み）。
+        arith: ExprArith::Float,
     };
     validate_shape(&def).map_err(|_| corrupt())?;
     Ok(def)
@@ -859,9 +868,10 @@ impl Storage {
                     .insert((table_key, scope, name), blob.as_slice())
                     .map_err(CatalogError::from)?;
             }
-            // 読み取りの可視性（PERMISSIVE／RESTRICTIVE・USING・TO）が変わるときだけ版を進める（WITH CHECK のみは進めない）。
+            // 読み取りの可視性（PERMISSIVE／RESTRICTIVE・USING とその計算の版・TO）が変わるときだけ版を進める（WITH CHECK のみは進めない）。
             if next.permissive != current.permissive
                 || next.using_sql != current.using_sql
+                || next.arith != current.arith
                 || next.roles != current.roles
             {
                 stamp_policy_visibility_in_txn(write_txn, table_key, scope, current.command)?;

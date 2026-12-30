@@ -573,6 +573,7 @@ fn rust_api_rejects_predicate_declarations() {
     .with_predicate(Some(engine::catalog::IndexPredicateDef {
         sql: "lang = 'ja'".to_string(),
         referenced_columns: vec!["lang".to_string()],
+        arith: engine::sql::udf_call::ExprArith::Float,
     }));
     storage.create_index(&def).expect_err("must be rejected");
     assert!(storage.list_indexes().expect("list").is_empty());
