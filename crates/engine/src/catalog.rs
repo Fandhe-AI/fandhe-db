@@ -45,7 +45,9 @@ use crate::storage::{RowInput, Visibility};
 // DROP の依存オブジェクト列挙層（TABLE-37・Issue #1640）。呼び出し元の `Storage::drop_*`
 // （Issue #1639・#1641）が結線済み（`drop_tables` の CASCADE と `drop_view_with_behavior`）。
 mod dependency;
-pub(crate) use dependency::{truncate_closure_in_txn, TruncateClosureError};
+pub(crate) use dependency::{
+    truncate_closure_in_src, truncate_closure_in_txn, TruncateClosureError,
+};
 
 // matview のカタログと文脈単位の実体ストア（TABLE-42 (2)、Issue #1663）。SQL 表層からの
 // 配線は #1664〜#1667 で進めており、`REFRESH` など未結線の API（#1665・#1666）は当面
@@ -14110,6 +14112,23 @@ pub(crate) fn table_schema_any_identity_in_src(
     src: &impl crate::storage::read_source::ReadSource,
     table_name: &str,
 ) -> Result<TableSchema> {
+    table_schema_in_src(src, table_name, false)
+}
+
+/// [`require_table_schema_write_any_identity`] の、書き込みの有無を問わない入力源から読む版（権限の付与の判定。占有の
+/// 前後で共有する。Issue #4675）。生存列の無いスキーマは破損として拒否する。
+pub(crate) fn live_table_schema_in_src(
+    src: &impl crate::storage::read_source::ReadSource,
+    table_name: &str,
+) -> Result<TableSchema> {
+    table_schema_in_src(src, table_name, true)
+}
+
+fn table_schema_in_src(
+    src: &impl crate::storage::read_source::ReadSource,
+    table_name: &str,
+    require_live: bool,
+) -> Result<TableSchema> {
     let table = match src.open_table(CATALOG_TABLE) {
         Ok(t) => t,
         Err(redb::TableError::TableDoesNotExist(_)) => {
@@ -14123,7 +14142,7 @@ pub(crate) fn table_schema_any_identity_in_src(
     let bytes = guard.value().to_vec();
     drop(guard);
     let mut resolve = |name: &str| get_enum_type_in_read_txn(src, name);
-    decode_schema_with_resolver_impl(table_name, &bytes, &mut resolve, false)
+    decode_schema_with_resolver_impl(table_name, &bytes, &mut resolve, require_live)
 }
 
 /// 検証済みのスキーマを同じ write txn で [`CATALOG_TABLE`] へ書き戻す（`validate_schema` →
@@ -21874,6 +21893,41 @@ pub(crate) fn referencing_foreign_keys_with(
     parent_table: &str,
     interruptible: bool,
 ) -> Result<Vec<(TableSchema, ForeignKeyDef)>> {
+    let table = match write_txn.open_table_logged(CATALOG_TABLE) {
+        Ok(t) => t,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    scan_referencing_foreign_keys(&table, parent_table, interruptible, &mut |type_name| {
+        get_enum_type_in_write_txn(write_txn, type_name)
+    })
+}
+
+/// [`referencing_foreign_keys_interruptible_in_txn`] の、占有を取る前の確定済みスナップショットから引く版
+/// （`TRUNCATE` の事前判定。Issue #4675）。走査の本体は同じ。
+pub(crate) fn referencing_foreign_keys_interruptible_in_src<
+    R: crate::storage::read_source::ReadSource,
+>(
+    src: &R,
+    parent_table: &str,
+) -> Result<Vec<(TableSchema, ForeignKeyDef)>> {
+    let table = match src.open_table(CATALOG_TABLE) {
+        Ok(t) => t,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    scan_referencing_foreign_keys(&table, parent_table, true, &mut |type_name| {
+        get_enum_type_in_read_txn(src, type_name)
+    })
+}
+
+/// 開いた [`CATALOG_TABLE`] を走査して `parent_table` を参照する FK を集める（[`referencing_foreign_keys_with`] の本体）。
+fn scan_referencing_foreign_keys(
+    table: &impl ReadableTable<&'static str, &'static [u8]>,
+    parent_table: &str,
+    interruptible: bool,
+    resolve: &mut dyn FnMut(&str) -> Result<Arc<EnumTypeDef>>,
+) -> Result<Vec<(TableSchema, ForeignKeyDef)>> {
     // FK を持ちうる全版の接頭辞（[`FK_BEARING_FORMAT_VERSIONS`]）を候補にする。
     // 新しい FK 保持版（v12 等）を追加した際にここを見落とすと、`DROP TABLE` の
     // `2BP01` 判定・参照先側の書き込み検査（`constraint::enforce_referencing_rows_in_txn`）
@@ -21882,11 +21936,6 @@ pub(crate) fn referencing_foreign_keys_with(
         .iter()
         .map(|v| format!("{v}\n").into_bytes())
         .collect();
-    let table = match write_txn.open_table_logged(CATALOG_TABLE) {
-        Ok(t) => t,
-        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
-        Err(e) => return Err(e.into()),
-    };
     // 値を溜めず 1 件ずつ復号し、上限は実際に参照している子表の数で数える（FK は同じ所属の中だけで
     // 張れるため、他テナントの SCHEMA 配下の表はこの数に入らない）。
     let mut referencing = Vec::new();
@@ -21904,8 +21953,7 @@ pub(crate) fn referencing_foreign_keys_with(
             crate::interrupt::check_now_at("referencing_fks_decode")
                 .map_err(CatalogError::Interrupted)?;
         }
-        let mut resolve = |type_name: &str| get_enum_type_in_write_txn(write_txn, type_name);
-        let schema = decode_schema_with_resolver(key.value(), value.value(), &mut resolve)?;
+        let schema = decode_schema_with_resolver(key.value(), value.value(), &mut *resolve)?;
         let before = referencing.len();
         for fk in &schema.foreign_keys {
             if fk.parent_table == parent_table {

@@ -9,6 +9,7 @@
 
 ### Changed
 
+- 権限の無いロールの文が、拒否される前に書き込みの占有を取り、明示トランザクションを開いたままにすると別テナントの書き込みを止められる誤りを直した（Issue #4675・SQL-40・RLS-12・SQL-80 ポインタ。[privilege-check-paths.md](docs/design/privilege-check-paths.md)「占有の前の判定」）。`ALTER ... OWNER TO`・`DROP SCHEMA`・`ALTER SCHEMA ... RENAME`・`DROP FUNCTION`・`GRANT`・`REVOKE`・`ALTER DEFAULT PRIVILEGES`・`nextval`・`setval`・`INSERT ... VALUES` の中の SEQUENCE・`TRUNCATE ... CASCADE` は、ほかの書き込みの最中でも `55P03` でなく本来の `42501`・`42P01` などを返す。対象の無い `IF EXISTS` のように何も変えない文は、占有を待たずに成功する。`LOCK TABLE`・`INSERT ... SELECT` の中の `nextval`・複数文の簡易クエリなどは #4675 で続ける。公開 API の変更はない。
 - 主キー・`UNIQUE`・一意索引の列を `RENAME COLUMN` で改名した後、変更ログが有効な大きい表で、`INSERT` と一意キーを変える `UPDATE` が `54000` で失敗し続ける誤りを直した（Issue #4661・TABLE-16・TABLE-38 ポインタ。[alter-table-rename-column.md](docs/design/alter-table-rename-column.md)「Issue #4661 追記」）。改名は一意キーの索引を作り直さず、そのまま使う。索引の作り直しは、取り消しと `statement_timeout` で途中で止まるようになった。保存形式と公開 API の変更はない。以前の版で改名して書き込めなくなった表は、この変更では回復しない。
 - 順位付け窓関数を持つ JOIN の本文の選択リストに、pgjdbc の `getColumns` が併せる 3 形の式（`<列> OR (<列> = '<文字列>' AND <列>)`・`nullif(<列>, '<文字列>')`・`current_database()`）を受理した（Issue #4533・SQL-64・SQL-67 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P10 の実装（#4533）」）。公開 API の変更はない。
   BREAKING CHANGE: この形の文は `42601` でなく結果を返す。同じ形で列・型・上限に誤りがある文は、`42601` でなく `42703`・`42P01`・`42702`・`42501`・`0A000`（`text`・`boolean` でない列）・`54000` になる。

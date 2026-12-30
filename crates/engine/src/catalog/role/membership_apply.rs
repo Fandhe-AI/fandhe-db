@@ -17,6 +17,7 @@
 
 use std::collections::HashSet;
 
+use crate::catalog::txn_target::{CatalogStage, CatalogTarget};
 use crate::catalog::{CatalogError, Storage};
 
 use super::graph::{
@@ -101,7 +102,7 @@ type Result<T> = std::result::Result<T, MembershipChangeError>;
 
 /// ADMIN の判定。許可なら記録・照合に使う付与者（所有者相当は実行ロール自身）を返す。
 fn authorize(
-    w: &redb::WriteTransaction,
+    w: &CatalogStage<'_>,
     tenant: &str,
     req: &MembershipRequest<'_>,
     role_id: u64,
@@ -122,7 +123,7 @@ struct Resolved {
     def: RoleDef,
 }
 
-fn resolve_member(w: &redb::WriteTransaction, tenant: &str, spec: &MemberSpec) -> Result<Resolved> {
+fn resolve_member(w: &CatalogStage<'_>, tenant: &str, spec: &MemberSpec) -> Result<Resolved> {
     match spec {
         MemberSpec::Public => Err(MembershipChangeError::RoleNotFound("public".to_string())),
         MemberSpec::Id(id) => get_role_by_id_in_txn(w, tenant, *id)?
@@ -283,6 +284,7 @@ impl Storage {
         validate_tenant(tenant)?;
         self.run_catalog_write(target, |w| {
             let id = super::create_role_in_txn(w, tenant, def)?;
+            let stage = CatalogStage::Write(w);
             let me = [MemberSpec::Name(def.name.clone())];
             let me_role = [def.name.clone()];
             let base = MembershipRequest {
@@ -302,7 +304,7 @@ impl Storage {
                     members: &me,
                     ..base.clone()
                 };
-                apply_in_txn(w, tenant, &req)?;
+                apply_in_stage(&stage, tenant, &req)?;
             }
             // ROLE／ADMIN: 各ロールを新しいロールのメンバーにする（ADMIN は ADMIN 付き）。
             let admin_on = [(MembershipOpt::Admin, true)];
@@ -319,7 +321,7 @@ impl Storage {
                     with_options,
                     ..base.clone()
                 };
-                apply_in_txn(w, tenant, &req)?;
+                apply_in_stage(&stage, tenant, &req)?;
             }
             Ok((id, true))
         })
@@ -335,14 +337,14 @@ impl Storage {
         tenant: &str,
         req: &MembershipRequest<'_>,
     ) -> Result<MembershipOutcome> {
-        self.apply_membership_changes_in(None, tenant, req)
+        self.apply_membership_changes_in(CatalogTarget::Own, tenant, req)
     }
 
-    /// [`Self::apply_membership_changes`] の書き込み先を選べる版（`target` が `Some` なら明示 Tx の共有 write
-    /// txn の上で実行し commit しない。SQL-80・Issue #3316）。
+    /// [`Self::apply_membership_changes`] の実行先を選べる版（[`CatalogTarget`]。明示 Tx の共有 write txn では
+    /// commit しない。SQL-80・Issue #3316。占有の前の事前判定にも同じ本体を使う。Issue #4675）。
     pub(crate) fn apply_membership_changes_in(
         &self,
-        target: Option<&redb::WriteTransaction>,
+        target: CatalogTarget<'_>,
         tenant: &str,
         req: &MembershipRequest<'_>,
     ) -> Result<MembershipOutcome> {
@@ -350,8 +352,8 @@ impl Storage {
         if req.actor_id == 0 {
             return Err(MembershipChangeError::PermissionDenied);
         }
-        self.run_catalog_write(target, |w| {
-            let rows = apply_in_txn(w, tenant, req)?;
+        self.run_catalog_stage(target, |stage| {
+            let rows = apply_in_stage(stage, tenant, req)?;
             if rows == 0 {
                 return Ok((MembershipOutcome::default(), false));
             }
@@ -362,8 +364,13 @@ impl Storage {
 
 /// 呼び出し側が持つ write txn の中で要求を適用する（`CREATE ROLE ... IN ROLE` が作成と同じ txn で呼ぶ）。
 /// 変更した行数を返す。
-pub(crate) fn apply_in_txn(
-    w: &redb::WriteTransaction,
+///
+/// 判定と書き込みがロールごとに交互に進むため、占有の前の事前判定（Issue #4675）では、行を書かずに残りのロールの
+/// 判定を続け、書く行があれば最後に [`CatalogStage::writer`] で止まる。先のロールの書き込みが後のロールの判定を
+/// 変えうる形（実行ロールが継承するロールへの付与、ADMIN を失う変更の依存の解決）では、そこで止めて占有の後の
+/// 判定に任せる（事前判定だけが拒否することを作らない）。
+fn apply_in_stage(
+    w: &CatalogStage<'_>,
     tenant: &str,
     req: &MembershipRequest<'_>,
 ) -> Result<usize> {
@@ -391,7 +398,15 @@ pub(crate) fn apply_in_txn(
     let mut steps = 0usize;
     for role in &roles {
         // PostgreSQL と同じく、ADMIN の判定はロール単位で最初に行う。
-        let grantor = authorize(w, tenant, req, role.id)?;
+        let grantor = match authorize(w, tenant, req, role.id) {
+            Err(MembershipChangeError::PermissionDenied) if w.is_preflight() && changed > 0 => {
+                if req.is_grant && grants_to_inherited(w, tenant, req, &members)? {
+                    w.writer()?;
+                }
+                return Err(MembershipChangeError::PermissionDenied);
+            }
+            other => other?,
+        };
         // この文で `role` への ADMIN を失う主体。直接の変更をすべて反映した後にまとめて依存を評価する。
         let mut lost_admins: Vec<u64> = Vec::new();
         for member in &members {
@@ -419,7 +434,7 @@ pub(crate) fn apply_in_txn(
             // GRANT 側（ADMIN を真から偽へ更新）は常に RESTRICT 契約、REVOKE 側は文の CASCADE に従う。
             let cascade = !req.is_grant && req.cascade;
             resolve_dependents(
-                w,
+                w.writer()?,
                 tenant,
                 &lost_admins,
                 role.id,
@@ -429,11 +444,43 @@ pub(crate) fn apply_in_txn(
             )?;
         }
     }
+    if changed > 0 {
+        w.writer()?;
+    }
     Ok(changed)
 }
 
+/// 付与先に、実行ロールの継承閉包（自分自身を含む）のロールがあるか。付与が確定すると実行ロールの ADMIN が
+/// 増えうる形を、事前判定が拒否しないために使う。
+fn grants_to_inherited(
+    w: &CatalogStage<'_>,
+    tenant: &str,
+    req: &MembershipRequest<'_>,
+    members: &[Resolved],
+) -> Result<bool> {
+    let closure = effective_roles_in_txn(w, tenant, req.actor_id, Mode::Inherit)?;
+    Ok(members
+        .iter()
+        .any(|m| closure.iter().any(|(id, _)| *id == m.id)))
+}
+
+/// メンバーシップの行を書く（事前判定では何もしない。[`apply_in_stage`] が最後に止める）。
+fn put_row(
+    w: &CatalogStage<'_>,
+    tenant: &str,
+    member_id: u64,
+    role_id: u64,
+    opts: MembershipOptions,
+) -> Result<()> {
+    if w.is_preflight() {
+        return Ok(());
+    }
+    put_membership_in_txn(w.writer()?, tenant, member_id, role_id, opts)?;
+    Ok(())
+}
+
 fn grant_one(
-    w: &redb::WriteTransaction,
+    w: &CatalogStage<'_>,
     tenant: &str,
     req: &MembershipRequest<'_>,
     role: &Resolved,
@@ -451,7 +498,7 @@ fn grant_one(
                 grantor_id: Some(grantor),
                 grantor_root: req.owner_equivalent,
             };
-            put_membership_in_txn(w, tenant, member.id, role.id, opts)?;
+            put_row(w, tenant, member.id, role.id, opts)?;
             Ok((1, false))
         }
         Some(existing) => {
@@ -507,7 +554,7 @@ fn grant_one(
             } else if updated == existing {
                 return Ok((0, false));
             }
-            put_membership_in_txn(w, tenant, member.id, role.id, updated)?;
+            put_row(w, tenant, member.id, role.id, updated)?;
             // ADMIN が真から偽へ落ちる更新は `REVOKE ADMIN OPTION` と同じ依存検査（呼び出し側が文全体を
             // まとめて評価する。RESTRICT 契約で、依存があれば `2BP01` で txn 全体が巻き戻る）に回す。
             Ok((1, existing.admin && !updated.admin))
@@ -516,7 +563,7 @@ fn grant_one(
 }
 
 fn revoke_one(
-    w: &redb::WriteTransaction,
+    w: &CatalogStage<'_>,
     tenant: &str,
     req: &MembershipRequest<'_>,
     role: &Resolved,
@@ -534,7 +581,9 @@ fn revoke_one(
     let mut lost_admin = false;
     match req.option_for {
         None => {
-            remove_membership_in_txn(w, tenant, member.id, role.id)?;
+            if !w.is_preflight() {
+                remove_membership_in_txn(w.writer()?, tenant, member.id, role.id)?;
+            }
             changed += 1;
             lost_admin = existing.admin;
         }
@@ -549,7 +598,7 @@ fn revoke_one(
                 MembershipOpt::Set => updated.set = false,
             }
             if updated != existing {
-                put_membership_in_txn(w, tenant, member.id, role.id, updated)?;
+                put_row(w, tenant, member.id, role.id, updated)?;
                 changed += 1;
             }
         }

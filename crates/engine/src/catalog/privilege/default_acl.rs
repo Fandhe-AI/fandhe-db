@@ -27,6 +27,7 @@ use crate::storage::read_source::ReadSource;
 use super::super::namespace::RelationKey;
 use super::super::role::graph::can_set_role;
 use super::super::role::{get_role_by_id_in_txn, get_role_in_txn, validate_tenant};
+use super::super::txn_target::CatalogTarget;
 use super::super::{CatalogError, Result, Storage};
 use super::apply::{AclChangeError, GranteeSpec};
 use super::function::mark_acl_initialized_in_txn;
@@ -339,14 +340,14 @@ impl Storage {
         tenant: &str,
         req: &DefaultAclRequest<'_>,
     ) -> std::result::Result<usize, AclChangeError> {
-        self.apply_default_acl_changes_in(None, tenant, req)
+        self.apply_default_acl_changes_in(CatalogTarget::Own, tenant, req)
     }
 
-    /// [`Self::apply_default_acl_changes`] の書き込み先を選べる版（`target` が `Some` なら明示 Tx の共有 write
-    /// txn の上で実行し commit しない。SQL-80・Issue #3316）。
+    /// [`Self::apply_default_acl_changes`] の実行先を選べる版（[`CatalogTarget`]。明示 Tx の共有 write txn では
+    /// commit しない。SQL-80・Issue #3316。占有の前の事前判定にも同じ本体を使う。Issue #4675）。
     pub(crate) fn apply_default_acl_changes_in(
         &self,
-        target: Option<&redb::WriteTransaction>,
+        target: CatalogTarget<'_>,
         tenant: &str,
         req: &DefaultAclRequest<'_>,
     ) -> std::result::Result<usize, AclChangeError> {
@@ -354,8 +355,8 @@ impl Storage {
         if req.actor_id == 0 {
             return Err(AclChangeError::PermissionDenied);
         }
-        self.run_catalog_write(target, |write_txn| {
-            if get_role_by_id_in_txn(write_txn, tenant, req.actor_id)?.is_none() {
+        self.run_catalog_stage(target, |stage| {
+            if get_role_by_id_in_txn(stage, tenant, req.actor_id)?.is_none() {
                 return Err(AclChangeError::PermissionDenied);
             }
             // 付与先。
@@ -364,12 +365,12 @@ impl Storage {
                 let id = match g {
                     GranteeSpec::Public => PUBLIC_GRANTEE_ID,
                     GranteeSpec::Id(id) => {
-                        if get_role_by_id_in_txn(write_txn, tenant, *id)?.is_none() {
+                        if get_role_by_id_in_txn(stage, tenant, *id)?.is_none() {
                             return Err(AclChangeError::PermissionDenied);
                         }
                         *id
                     }
-                    GranteeSpec::Name(n) => get_role_in_txn(write_txn, tenant, n)?
+                    GranteeSpec::Name(n) => get_role_in_txn(stage, tenant, n)?
                         .map(|r| r.id)
                         .ok_or_else(|| AclChangeError::GranteeNotFound(n.clone()))?,
                 };
@@ -383,7 +384,7 @@ impl Storage {
                 role_ids.push(req.actor_id);
             }
             for n in req.for_roles {
-                let id = get_role_in_txn(write_txn, tenant, n)?
+                let id = get_role_in_txn(stage, tenant, n)?
                     .map(|r| r.id)
                     .ok_or_else(|| AclChangeError::GranteeNotFound(n.clone()))?;
                 if !role_ids.contains(&id) {
@@ -393,7 +394,7 @@ impl Storage {
             // 対象ロールへの SET 経路（PostgreSQL 16 以降の `check_can_set_role`）。運用者権限は免除する。
             if !req.operator {
                 for r in &role_ids {
-                    if !can_set_role(write_txn, tenant, req.actor_id, *r)? {
+                    if !can_set_role(stage, tenant, req.actor_id, *r)? {
                         return Err(AclChangeError::PermissionDenied);
                     }
                 }
@@ -404,7 +405,7 @@ impl Storage {
                 scopes.push(0);
             }
             for name in req.schemas {
-                let id = super::super::namespace::schema_id_in_txn(write_txn, tenant, name)?
+                let id = super::super::namespace::schema_id_in_txn(stage, tenant, name)?
                     .ok_or_else(|| AclChangeError::SchemaNotFound(name.clone()))?;
                 if !scopes.contains(&id) {
                     scopes.push(id);
@@ -422,7 +423,7 @@ impl Storage {
             let mut changed = 0usize;
             for role in &role_ids {
                 for scope in &scopes {
-                    let before = sorted(effective_state(write_txn, tenant, *role, *scope, kind)?);
+                    let before = sorted(effective_state(stage, tenant, *role, *scope, kind)?);
                     let mut work = before.clone();
                     for g in &grantee_ids {
                         // 所有者自身への付与は保存しない（所有者は暗黙に全権限を持つ）。
@@ -462,6 +463,7 @@ impl Storage {
                     if work == before {
                         continue;
                     }
+                    let write_txn = stage.writer()?;
                     let is_global_functions = kind == DefaultAclKind::Functions && *scope == 0;
                     if is_global_functions && work == builtin_default(kind) {
                         // 組み込みの既定へ戻った: 行と印を消す。
@@ -480,7 +482,7 @@ impl Storage {
                 return Ok((0, false));
             }
             if count_tenant_entries(
-                write_txn,
+                stage,
                 tenant,
                 MAX_DEFAULT_ACL_ENTRIES_PER_TENANT.saturating_add(1),
             )? > MAX_DEFAULT_ACL_ENTRIES_PER_TENANT

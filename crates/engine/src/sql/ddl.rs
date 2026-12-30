@@ -5702,13 +5702,13 @@ pub(crate) fn execute_create_schema_in_txn(
 
 /// `ALTER SCHEMA ... RENAME TO` を共有 write txn の中で実行する（Issue #3315）。所有者検査は write txn 上で行う。
 pub(crate) fn execute_alter_schema_in_txn(
-    write_txn: &redb::WriteTransaction,
+    stage: &crate::catalog::txn_target::CatalogStage<'_>,
     tenant_id: &str,
     validated: &ValidatedAlterSchema,
     gate: OwnerGate,
 ) -> Result<AlterSchemaOutcome, SqlSurfaceError> {
     crate::catalog::namespace::rename_schema_gated_in_txn(
-        write_txn,
+        stage,
         tenant_id,
         validated.name(),
         validated.new_name(),
@@ -5724,7 +5724,7 @@ pub(crate) fn execute_alter_schema_in_txn(
 /// （呼び出し側は、実行者が注入された全文脈を包含しない構成でだけ `Reject` を渡す。所有者・権限の検査が先）。
 pub(crate) fn execute_drop_schema_in_txn(
     storage: &Storage,
-    write_txn: &redb::WriteTransaction,
+    stage: &crate::catalog::txn_target::CatalogStage<'_>,
     tenant_id: &str,
     validated: &ValidatedDropSchema,
     gate: OwnerGate,
@@ -5734,7 +5734,7 @@ pub(crate) fn execute_drop_schema_in_txn(
     if validated.cascade {
         return match storage
             .drop_schema_cascade_gated_in_txn(
-                write_txn,
+                stage,
                 tenant_id,
                 validated.name(),
                 validated.if_exists,
@@ -5756,7 +5756,7 @@ pub(crate) fn execute_drop_schema_in_txn(
         };
     }
     let result = crate::catalog::namespace::drop_schema_gated_in_txn(
-        write_txn,
+        stage,
         tenant_id,
         validated.name(),
         validated.if_exists,

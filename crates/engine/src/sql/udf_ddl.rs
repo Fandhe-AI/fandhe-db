@@ -22,6 +22,7 @@ use crate::catalog::function::{
 };
 use crate::catalog::function_dependency::{FunctionDependency, FUNCTION_DEPENDEE_MISSING_MESSAGE};
 use crate::catalog::privilege::owner::OwnerGate;
+use crate::catalog::txn_target::{CatalogTarget, Preflight};
 use crate::catalog::CatalogError;
 use crate::sql::allowlist::{
     DropFunctionBehavior, FunctionAttributeClauses, FunctionLanguageClause, FunctionParallelClause,
@@ -595,16 +596,16 @@ pub(crate) fn execute_drop_function(
     session: &mut SessionState,
     stmt: &ValidatedDropFunction,
 ) -> Result<DropFunctionOutcome, SqlSurfaceError> {
-    execute_drop_function_in(storage, None, tenant_id, session, stmt)
+    execute_drop_function_in(storage, CatalogTarget::Own, tenant_id, session, stmt)
 }
 
-/// [`execute_drop_function`] の書き込み先を選べる版。`target` が `Some` なら明示 Tx の共有 write txn の上で
+/// [`execute_drop_function`] の書き込み先を選べる版（[`CatalogTarget`]）。明示 Tx では共有 write txn の上で
 /// 削除し、commit も関数の世代の bump もしない（呼び出し元が `mark_function_written` で commit 成功後に行う）。
 /// セッション内の定義の削除は `session.udfs_mut()` を直接変えるが、ROLLBACK／`ROLLBACK TO` が開始時点・
 /// savepoint 時点の `SessionState` の複製で戻す（SQL-80・Issue #3316）。
 pub(crate) fn execute_drop_function_in(
     storage: &Storage,
-    target: Option<&redb::WriteTransaction>,
+    target: CatalogTarget<'_>,
     tenant_id: &str,
     session: &mut SessionState,
     stmt: &ValidatedDropFunction,
@@ -635,26 +636,57 @@ pub(crate) fn execute_drop_function_in(
             ))
         };
     }
-    // 型の並びがある場合、セッション内の定義は引数の数と（型注釈のある引数の）型で照合する。
-    // WASM UDF は (vector, scalar) の固定 2 引数なので、同じ名前空間を共有する
-    // `UdfRegistry::remove` が両表を消す設計に合わせて判定にも含める。
-    let session_match = {
-        let udfs = session.udfs();
-        let arity_ok = |n: usize| stmt.arg_types.as_ref().is_none_or(|types| types.len() == n);
-        udfs.get(&stmt.name)
-            .is_some_and(|d| arity_ok(d.params.len()) && session_types_match(d, stmt))
-            || udfs.get_wasm(&stmt.name).is_some_and(|_| arity_ok(2))
-            || udfs.get_routine(&stmt.name).is_some_and(|r| {
-                arity_ok(r.params.len()) && routine_types_match(&r.param_types, stmt)
-            })
-    };
-    if session_match {
+    if session_function_matches(session, stmt) {
         removed |= session.udfs_mut().remove(&stmt.name);
     }
     if removed {
         Ok(DropFunctionOutcome { skipped: false })
     } else if stmt.if_exists {
         Ok(DropFunctionOutcome { skipped: true })
+    } else {
+        Err(SqlSurfaceError::undefined_function(
+            "function does not exist",
+        ))
+    }
+}
+
+/// `stmt` が指す定義がセッション内にあるか。型の並びがある場合は、引数の数と（型注釈のある引数の）型で照合する。
+/// WASM UDF は (vector, scalar) の固定 2 引数なので、同じ名前空間を共有する `UdfRegistry::remove` が両表を消す
+/// 設計に合わせて判定にも含める。
+fn session_function_matches(session: &SessionState, stmt: &ValidatedDropFunction) -> bool {
+    let udfs = session.udfs();
+    let arity_ok = |n: usize| stmt.arg_types.as_ref().is_none_or(|types| types.len() == n);
+    udfs.get(&stmt.name)
+        .is_some_and(|d| arity_ok(d.params.len()) && session_types_match(d, stmt))
+        || udfs.get_wasm(&stmt.name).is_some_and(|_| arity_ok(2))
+        || udfs
+            .get_routine(&stmt.name)
+            .is_some_and(|r| arity_ok(r.params.len()) && routine_types_match(&r.param_types, stmt))
+}
+
+/// 書き込みの占有を取る前の [`execute_drop_function_in`] の判定（Issue #4675）。カタログの判定は同じ本体を通り、
+/// セッションの状態は変えない。`Ok(Some)` は何も消さずに終わる成功、`Ok(None)` は本体へ進む。
+pub(crate) fn precheck_drop_function(
+    storage: &Storage,
+    preflight: &Preflight,
+    tenant_id: &str,
+    session: &SessionState,
+    stmt: &ValidatedDropFunction,
+) -> Result<Option<DropFunctionOutcome>, SqlSurfaceError> {
+    let decision = crate::sql::privilege_gate::require_ddl_or_owner(
+        session,
+        crate::sql::privilege_gate::DdlStatementKind::DropFunction,
+    )?;
+    let owner_only = decision != crate::sql::privilege_gate::GateDecision::Allowed;
+    let gate = decision.owner_gate();
+    let found =
+        preflight.run(|target| drop_from_catalog(storage, target, tenant_id, stmt, gate))?;
+    // `None` はカタログに消す定義がある。運用者はセッション内だけの定義も消せる。
+    if found.is_none() || (!owner_only && session_function_matches(session, stmt)) {
+        return Ok(None);
+    }
+    if stmt.if_exists {
+        Ok(Some(DropFunctionOutcome { skipped: true }))
     } else {
         Err(SqlSurfaceError::undefined_function(
             "function does not exist",
@@ -707,7 +739,7 @@ fn routine_types_match(declared: &[CastType], stmt: &ValidatedDropFunction) -> b
 /// カタログから削除し、削除したら `true`。型付きの場合も照合と削除は同一 write txn で行う。
 fn drop_from_catalog(
     storage: &Storage,
-    target: Option<&redb::WriteTransaction>,
+    target: CatalogTarget<'_>,
     tenant_id: &str,
     stmt: &ValidatedDropFunction,
     gate: OwnerGate,
@@ -716,7 +748,7 @@ fn drop_from_catalog(
     let removed = drop_from_catalog_inner(storage, target, tenant_id, stmt, gate, cascade)?;
     // 単独 commit（autocommit）の場合だけ、commit 成功後にここで世代を進める（他セッションの refresh が検知する。
     // SQL-66・#1921）。明示 Tx の共有 write txn は、呼び出し元が `mark_function_written` で commit 成功後に進める。
-    if removed && target.is_none() {
+    if removed && matches!(target, CatalogTarget::Own) {
         storage.bump_function_generation(tenant_id);
     }
     Ok(removed)
@@ -725,7 +757,7 @@ fn drop_from_catalog(
 /// [`drop_from_catalog`] の本体（世代の bump を含まない）。
 fn drop_from_catalog_inner(
     storage: &Storage,
-    target: Option<&redb::WriteTransaction>,
+    target: CatalogTarget<'_>,
     tenant_id: &str,
     stmt: &ValidatedDropFunction,
     gate: OwnerGate,
