@@ -21,6 +21,129 @@ use crate::sql::array_subquery::{ArrayLookup, ArrayOutput, ArraySubquery, ArrayS
 /// 1 文が持てる `ARRAY` の項目数（項目ごとに内側の走査が 1 回走るため抑える）。
 const MAX_ARRAY_ITEMS: usize = 8;
 
+/// PostgreSQL 17 が引用符なしでは列名にしない語（`RESERVED_KEYWORD` と `TYPE_FUNC_NAME_KEYWORD`）。
+/// 値の式か構文エラーになる語を、同名の列として読まないために使う。
+const PG_RESERVED_WORDS: &[&str] = &[
+    "all",
+    "analyse",
+    "analyze",
+    "and",
+    "any",
+    "array",
+    "as",
+    "asc",
+    "asymmetric",
+    "authorization",
+    "binary",
+    "both",
+    "case",
+    "cast",
+    "check",
+    "collate",
+    "collation",
+    "column",
+    "concurrently",
+    "constraint",
+    "create",
+    "cross",
+    "current_catalog",
+    "current_date",
+    "current_role",
+    "current_schema",
+    "current_time",
+    "current_timestamp",
+    "current_user",
+    "default",
+    "deferrable",
+    "desc",
+    "distinct",
+    "do",
+    "else",
+    "end",
+    "except",
+    "false",
+    "fetch",
+    "for",
+    "foreign",
+    "freeze",
+    "from",
+    "full",
+    "grant",
+    "group",
+    "having",
+    "ilike",
+    "in",
+    "initially",
+    "inner",
+    "intersect",
+    "into",
+    "is",
+    "isnull",
+    "join",
+    "lateral",
+    "leading",
+    "left",
+    "like",
+    "limit",
+    "localtime",
+    "localtimestamp",
+    "natural",
+    "not",
+    "notnull",
+    "null",
+    "offset",
+    "on",
+    "only",
+    "or",
+    "order",
+    "outer",
+    "overlaps",
+    "placing",
+    "primary",
+    "references",
+    "returning",
+    "right",
+    "select",
+    "session_user",
+    "similar",
+    "some",
+    "symmetric",
+    "system_user",
+    "table",
+    "tablesample",
+    "then",
+    "to",
+    "trailing",
+    "true",
+    "union",
+    "unique",
+    "user",
+    "using",
+    "variadic",
+    "verbose",
+    "when",
+    "where",
+    "window",
+    "with",
+];
+
+/// 引用符なしで書かれた名前を列名にできるか。
+// tracked: #4651
+fn is_column_name(name: &str) -> bool {
+    !PG_RESERVED_WORDS.iter().any(|w| same(name, w))
+}
+
+/// 非修飾の列名。引用付きの `"true"`・`"false"`・`"null"` は字句解析が [`Token::QuotedNull`] で
+/// 印を残すので列名のまま受け、同じ綴りの裸の語とほかの予約語は受けない。予約語のうちこの 3 語以外は
+/// 引用の有無を区別できないため、引用付きでも受けない。
+fn bare_column(token: &Token) -> Option<&str> {
+    match token {
+        Token::Ident(n) if is_column_name(n) => Some(n),
+        Token::QuotedNull(n) if ["true", "false", "null"].iter().any(|w| same(n, w)) => Some(n),
+        _ => None,
+    }
+}
+
 /// 修飾つきの列参照。
 #[derive(Clone, Copy)]
 struct Qualified<'a> {
@@ -31,7 +154,7 @@ struct Qualified<'a> {
 
 fn qualified(token: &Token) -> Option<Qualified<'_>> {
     match token {
-        Token::QualifiedIdent { qualifier, name } => Some(Qualified {
+        Token::QualifiedIdent { qualifier, name } if is_column_name(name) => Some(Qualified {
             token,
             qualifier,
             name,
@@ -86,7 +209,7 @@ impl<'a> Cursor<'a> {
 
     fn column(&mut self) -> Option<&'a Token> {
         self.next()
-            .filter(|t| matches!(t, Token::Ident(_) | Token::QualifiedIdent { .. }))
+            .filter(|t| matches!(t, Token::QualifiedIdent { .. }) || bare_column(t).is_some())
     }
 }
 
@@ -129,7 +252,9 @@ fn parse_inner(tokens: &[Token]) -> Option<Inner<'_>> {
 
     let inner_join = c.eat_word("INNER");
     let lookup = if c.eat_word("JOIN") {
-        let table = c.column()?;
+        let table = c
+            .next()
+            .filter(|t| matches!(t, Token::Ident(_) | Token::QualifiedIdent { .. }))?;
         let table_name = match table {
             Token::Ident(n) => n,
             Token::QualifiedIdent { name, .. } => name,
@@ -159,9 +284,12 @@ fn parse_inner(tokens: &[Token]) -> Option<Inner<'_>> {
             return None;
         }
         let selected = match selected {
-            Token::Ident(n) if !same(n, value) && !same(n, ordinal) => n,
-            Token::QualifiedIdent { qualifier, name } if same(qualifier, alias) => name,
-            _ => return None,
+            Token::QualifiedIdent { qualifier, name }
+                if same(qualifier, alias) && is_column_name(name) =>
+            {
+                name
+            }
+            token => bare_column(token).filter(|n| !same(n, value) && !same(n, ordinal))?,
         };
         Some(Lookup {
             table,
@@ -172,11 +300,10 @@ fn parse_inner(tokens: &[Token]) -> Option<Inner<'_>> {
         })
     } else {
         let selects_value = match selected {
-            Token::Ident(n) => same(n, value),
             Token::QualifiedIdent { qualifier, name } => {
-                same(qualifier, unnest) && same(name, value)
+                same(qualifier, unnest) && same(name, value) && is_column_name(name)
             }
-            _ => false,
+            token => bare_column(token).is_some_and(|n| same(n, value)),
         };
         if inner_join || !selects_value {
             return None;
@@ -187,10 +314,11 @@ fn parse_inner(tokens: &[Token]) -> Option<Inner<'_>> {
     c.eat(&Token::Keyword(Keyword::Order))?;
     c.eat(&Token::Keyword(Keyword::By))?;
     let ordered_by_ordinal = match c.next()? {
-        Token::QualifiedIdent { qualifier, name } => same(qualifier, unnest) && same(name, ordinal),
+        Token::QualifiedIdent { qualifier, name } => {
+            same(qualifier, unnest) && same(name, ordinal) && is_column_name(name)
+        }
         // 非修飾の名前は内側の表の列と曖昧になりうるため、結合の無い形だけで受ける。
-        Token::Ident(n) => lookup.is_none() && same(n, ordinal),
-        _ => false,
+        token => lookup.is_none() && bare_column(token).is_some_and(|n| same(n, ordinal)),
     };
     c.eat_word("ASC");
     (ordered_by_ordinal && c.at == tokens.len()).then_some(Inner { array, lookup })

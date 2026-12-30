@@ -332,6 +332,7 @@ PostgreSQL 17.11（`scripts/pg17_compare/srf_call_forms/`。派生表の形は `
 | 相関の `ARRAY` を持つ文の `LIMIT`・`OFFSET`・`$n`・配列を指す `ORDER BY`、派生表・CTE・集合演算・ビュー・`EXPLAIN`・cursor の中 | 受理 | 0A000・42601 |
 | 相関の `ARRAY` を持つ文を、DDL を積んだ Tx で実行する | 受理 | 0A000 |
 | 相関の `ARRAY` の、整数系でないキーでの結合・上の一覧に無い結果の要素型 | 受理 | 0A000 |
+| 相関の `ARRAY` の内側の、予約語と同じ綴りの列（修飾した参照と、`"true"`・`"false"`・`"null"` 以外の引用付き参照） | 受理 | 0A000 |
 | 相関の `ARRAY` の内側で、内側の表に無い非修飾の列（PostgreSQL は外側の列に解決する） | 受理 | 42703 |
 | 別々の relation の列を引数にする複数引数 | 受理 | 0A000 |
 | 既定の列名が重なる複数引数 | 受理 | 0A000 |
@@ -379,6 +380,9 @@ array(SELECT attname FROM unnest(c.conkey) WITH ORDINALITY cols(colid, arridx)
   `WHERE` と、本文の列を指す `ORDER BY` を併用できる
 - 内側: 上の形。`JOIN ... WHERE` は両方を書くか、両方を省く（省くときは要素そのものを並べる）。`ON` と `WHERE` の左右は
   原文の順。`unnest` の引数と `WHERE` の右辺は修飾した外側の列。`ORDER BY` は序数の昇順だけ
+- 内側の列名の位置では、PostgreSQL 17 の予約語（型名・関数名にだけ使える語を含む）を列として読まず `0A000`
+  にする（修飾の有無とも）。引用付きの `"true"`・`"false"`・`"null"` は列名のまま受ける。ほかの予約語と同じ
+  綴りの列は、引用付きでも受けない（字句の段で引用の有無が残らないため）
 - 型: 結合するときの要素・相関列・内側の 2 列は整数系（外側は `id` も可）。結果の要素は `text`・`varchar`・
   `smallint`・`integer`・`bigint`。`oid` の列は利用者の表に作れないので型に含めない（原文の `attrelid`・`conrelid` は
   `oid` で、カタログを提供するときに要る）

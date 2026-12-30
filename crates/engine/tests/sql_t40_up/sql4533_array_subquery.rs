@@ -227,6 +227,58 @@ fn name_resolution_prefers_the_inner_scope_and_outer_references_are_qualified() 
     );
 }
 
+/// PostgreSQL が列名として読まない語は、内側の列の位置では列として読まない（列の値を黙って返さない）。
+/// 引用付きの `"true"`・`"false"`・`"null"` は列名のまま受ける。
+// tracked: #4651
+#[test]
+fn bare_reserved_words_are_not_inner_column_names() {
+    let (core, _g) = open();
+    exec(
+        &core,
+        "alice",
+        "CREATE TABLE w (aid int PRIMARY KEY, rel int, num smallint, \"true\" int, \"false\" int, \
+         \"null\" int, current_schema int, system_user int)",
+    );
+    exec(
+        &core,
+        "alice",
+        "INSERT INTO w VALUES (1, 1, 1, 8, 9, 10, 11, 12)",
+    );
+    let u = "unnest(c.keys) WITH ORDINALITY k(a,b)";
+    let join = "JOIN w ca ON k.a = ca.num WHERE ca.rel = c.rel";
+    let sql = |q: String| format!("SELECT array({q}) FROM con AS c WHERE c.id = 1");
+    for word in ["true", "false", "null", "current_schema", "system_user"] {
+        for q in [
+            format!("SELECT {word} FROM {u} {join} ORDER BY k.b"),
+            format!("SELECT ca.{word} FROM {u} {join} ORDER BY k.b"),
+            format!("SELECT num FROM {u} JOIN w ca ON k.a = ca.{word} WHERE ca.rel = c.rel ORDER BY k.b"),
+            format!("SELECT num FROM {u} JOIN w ca ON k.a = ca.num WHERE ca.{word} = c.rel ORDER BY k.b"),
+            format!("SELECT {word} FROM unnest(c.keys) WITH ORDINALITY k({word},b) ORDER BY k.b"),
+            format!("SELECT a FROM unnest(c.keys) WITH ORDINALITY k(a,{word}) ORDER BY {word}"),
+        ] {
+            assert_eq!(code(&core, "alice", &sql(q.clone())), "0A000", "{q}");
+        }
+    }
+    for word in [
+        "current_user",
+        "session_user",
+        "user",
+        "current_date",
+        "localtime",
+    ] {
+        let q = format!("SELECT {word} FROM {u} {join} ORDER BY k.b");
+        assert_eq!(code(&core, "alice", &sql(q.clone())), "0A000", "{q}");
+    }
+    for (word, value) in [("true", 8), ("false", 9), ("null", 10)] {
+        let q = sql(format!("SELECT \"{word}\" FROM {u} {join} ORDER BY k.b"));
+        assert_eq!(
+            rows(&core, "alice", &q),
+            vec![vec![Cell::Array(ArrayValue::Integer(vec![Some(value)]))]],
+            "{q}"
+        );
+    }
+}
+
 /// PostgreSQL は受理するが、本 DB は内側の形を原文の形に限る。
 // tracked: #4533
 #[test]
