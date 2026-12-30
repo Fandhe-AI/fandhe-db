@@ -25,6 +25,13 @@ use std::time::{Duration, Instant};
 use wire_server::auth::{argon2id, UserStore};
 use wire_server::limits::ConnectionLimiter;
 
+/// in-process サーバーの読み書きの期限。製品の既定と同じ値にする。
+///
+/// 片方の接続を無通信で待たせる試験があり、短くすると、負荷でその待ちが延びたときに
+/// サーバーが期限どおり応答なしで閉じて `UnexpectedEof` になる。期限そのものを確かめる
+/// 試験は、自分で短い値を渡す。
+const SERVER_READ_TIMEOUT: Duration = wire_server::limits::READ_TIMEOUT;
+
 /// `UserStore::load_from_file` は Argon2id パラメータが
 /// `argon2id::RECOMMENDED_PARAMS` と完全一致するレコードのみを受理するため、
 /// フィクスチャも本番既定値をそのまま使う（`tests/wire_auth.rs` と同方針）。
@@ -358,7 +365,7 @@ pub fn spawn_server_with_engine(
             store,
             engine,
             limiter,
-            Duration::from_secs(5),
+            SERVER_READ_TIMEOUT,
         );
     });
 
@@ -389,7 +396,7 @@ pub fn spawn_server_with_engine_ddl_users(
             store,
             engine,
             limiter,
-            Duration::from_secs(5),
+            SERVER_READ_TIMEOUT,
         );
     });
 
