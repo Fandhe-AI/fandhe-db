@@ -108,21 +108,31 @@ fn charge(budget: &mut usize, n: usize) -> Result<(), SqlSurfaceError> {
 }
 
 /// 行値の成分に書いた裸の `true`／`false` の形。`Expr::Ident` にすると引用付きの列 `"true"` と区別できない。
-/// 綴り（`TRUE` など）は、保存する式と content hash のために保つ。
+/// 利用者が書ける式と重ならないよう、構文では作れない `WHEN` の無い `CASE` で包む（`'true'::boolean` を
+/// 裸の語と取り違えない）。綴り（`TRUE` など）は、保存する式と content hash のために保つ。
 pub(crate) fn bool_literal_expr(word: &str) -> Expr {
-    Expr::Cast {
-        expr: Box::new(Expr::String(word.to_string())),
-        ty: crate::sql::cast::CastType::Bool,
+    Expr::Case {
+        operand: None,
+        whens: Vec::new(),
+        else_result: Some(Box::new(Expr::Cast {
+            expr: Box::new(Expr::String(word.to_string())),
+            ty: crate::sql::cast::CastType::Bool,
+        })),
     }
 }
 
 /// [`bool_literal_expr`] の綴り。
 pub(crate) fn bool_literal_word(e: &Expr) -> Option<&str> {
-    match e {
-        Expr::Cast {
-            expr,
-            ty: crate::sql::cast::CastType::Bool,
-        } => match expr.as_ref() {
+    let Expr::Case {
+        operand: None,
+        whens,
+        else_result: Some(value),
+    } = e
+    else {
+        return None;
+    };
+    match value.as_ref() {
+        Expr::Cast { expr, .. } if whens.is_empty() => match expr.as_ref() {
             Expr::String(w) if is_bool_word(w) => Some(w),
             _ => None,
         },
@@ -178,6 +188,17 @@ fn declarative_leaf(op: BinOp, l: &Expr, r: &Expr) -> Option<WherePredicate> {
     })
 }
 
+/// 式として束縛する成分。[`bool_literal_expr`] は包みを外し、真偽値リテラルそのものにする。
+fn evaluable(e: &Expr) -> &Expr {
+    match e {
+        Expr::Case {
+            else_result: Some(value),
+            ..
+        } if bool_literal_word(e).is_some() => value,
+        _ => e,
+    }
+}
+
 /// 比較葉 1 件を作る。`<col> = TRUE|FALSE`（どちらの向きでも）は通常の比較と同じく
 /// 宣言的な `BoolEquality` にする（BOOLEAN 列は式内で束縛できないため）。
 /// それ以外の BOOLEAN 成分・INTERVAL 成分は通常の比較と同じ束縛エラー（fail-closed）になる。
@@ -209,6 +230,7 @@ fn leaf(
         charge(budget, 1)?;
         return Ok(pred);
     }
+    let (l, r) = (evaluable(l), evaluable(r));
     charge(
         budget,
         crate::sql::where_negation::expr_node_count(l)

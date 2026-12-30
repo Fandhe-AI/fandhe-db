@@ -779,7 +779,7 @@ pub(crate) fn triggers_referencing_column_in_txn<R: ReadSource>(
         }
         // WHEN 条件が NEW／OLD 経由で参照する列も依存として扱う（Issue #3190）。
         if let Some(w) = def.when_sql.as_deref() {
-            match crate::sql::lexer::tokenize_rendered(w) {
+            match crate::sql::lexer::tokenize_rendered(w, crate::sql::session_word::Input::Expression) {
                 Ok(ts) => {
                     if ts.iter().any(|t| {
                         matches!(t, crate::sql::lexer::Token::QualifiedIdent { name, .. } if name == column)
@@ -910,8 +910,11 @@ impl Storage {
                 // 事前検査（`core::trigger_when`）と保存の間に並行する DROP／RENAME COLUMN が commit しても、
                 // 存在しない列を参照するトリガを保存しない。字句解析できない保存値は fail-closed で拒否する。
                 if let Some(w) = stored.when_sql.as_deref() {
-                    let tokens = crate::sql::lexer::tokenize_rendered(w)
-                        .map_err(|_| invalid("trigger WHEN condition is not supported"))?;
+                    let tokens = crate::sql::lexer::tokenize_rendered(
+                        w,
+                        crate::sql::session_word::Input::Expression,
+                    )
+                    .map_err(|_| invalid("trigger WHEN condition is not supported"))?;
                     for t in &tokens {
                         if let crate::sql::lexer::Token::QualifiedIdent { name, .. } = t {
                             if !schema.columns.iter().any(|c| &c.name == name) {

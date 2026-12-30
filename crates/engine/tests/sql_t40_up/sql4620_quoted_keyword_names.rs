@@ -773,7 +773,7 @@ fn run_case(name: &str, lines: &[&str], word: &str, extended: bool) -> Vec<Strin
     failures
 }
 
-fn run_script(script: &str, words: &[&str]) {
+pub(crate) fn run_script(script: &str, words: &[&str]) {
     run_cases(script, words, |_| true);
 }
 

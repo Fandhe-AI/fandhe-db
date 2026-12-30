@@ -17163,7 +17163,8 @@ impl<'a> Parser<'a> {
         if self.peek_contextual_keyword("USING") {
             self.advance();
             self.expect_contextual_keyword("OPERATION_ID")?;
-            if self.peek_contextual_keyword("NULL") {
+            // 引用付きの `"null"` は指定なしの `NULL` ではない。黙って冪等性を失わせず `42601` にする。
+            if self.peek_contextual_keyword("NULL") && !self.is_quoted_at(self.pos) {
                 self.advance();
                 return Ok(None);
             }
@@ -21323,8 +21324,9 @@ pub(crate) fn render_stored_simple_view_body(
     let mut sql = render_view_body(body);
     // 恒偽が残る本文には、複雑形と同じくマーカーを付け、旧版の列参照保存形式として
     // 再解析されるのを防ぐ（Issue #1526）。
-    let rendered_tokens = super::lexer::tokenize_rendered(&sql)
-        .map_err(|_| SqlSurfaceError::unsupported("view body is not supported"))?;
+    let rendered_tokens =
+        super::lexer::tokenize_rendered(&sql, super::session_word::Input::Statement)
+            .map_err(|_| SqlSurfaceError::unsupported("view body is not supported"))?;
     if super::lexer::stored_body_needs_bool_literal_marker(&rendered_tokens) {
         sql.insert_str(0, super::lexer::STORED_BODY_BOOL_LITERAL_MARKER);
     }
@@ -21890,7 +21892,7 @@ fn validate_view_body_for_storage(
             // （AST からの再描画による丸め・形状取りこぼしを避ける）。
             let stripped = strip_trailing_semicolons(body_tokens).to_vec();
             case_names_from_else = super::case_item_name::has_renamed_case_item(&stripped);
-            let mut sql = super::lexer::render_tokens(&stripped)
+            let mut sql = super::lexer::render_query_tokens(&stripped)
                 .ok_or_else(|| SqlSurfaceError::unsupported("view body is not supported"))?;
             // `ELSE` から `CASE` の名前を決める本文には印を付ける（印の無い以前の本文は旧名で読む）。
             // 本文は利用者の書いたまま保ち、暗黙の出力名と明示の別名の区別を失わない。
@@ -36391,10 +36393,9 @@ pub(crate) fn parse_check_predicate_text(
 ) -> Result<Vec<WherePredicate>, SqlSurfaceError> {
     // 引用付き `"null"` の列参照を保存本文から復元できるよう、引用付き NULL を区別する字句解析を使う
     // （単純 CASE の被演算子・比較値は NULL リテラルを許すため。Issue #3279）。
-    let mut tokens = lexer::tokenize_stored_expression(sql)?;
     // 旧版は時刻キーワード名の列参照を引用なしで保存した。CHECK は値関数を禁止しているため、
     // 保存本文中の未引用の予約語は旧形式の列参照として復元する（書き込み不能化を防ぐ）。
-    lexer::requote_legacy_value_function_columns(&mut tokens);
+    let tokens = lexer::tokenize_stored_check(sql)?;
     let mut p = Parser::new(&tokens);
     let predicates = p.parse_where()?;
     p.expect_end_of_statement()?;
@@ -37885,10 +37886,18 @@ mod tests {
         ];
         for body_sql in cases {
             let create = format!("CREATE FUNCTION g(x, y) AS {body_sql}");
-            let tokens = crate::sql::lexer::tokenize_rendered(&create).expect("lex create");
+            let tokens = crate::sql::lexer::tokenize_rendered(
+                &create,
+                crate::sql::session_word::Input::Statement,
+            )
+            .expect("lex create");
             let parsed = parse_create_function(&tokens).expect("create parse");
             let (expr, body_source) = (parsed.body, parsed.body_source);
-            let again = crate::sql::lexer::tokenize_rendered(&body_source).expect("re-lex");
+            let again = crate::sql::lexer::tokenize_rendered(
+                &body_source,
+                crate::sql::session_word::Input::Expression,
+            )
+            .expect("re-lex");
             let reparsed = parse_stored_function_body(&again).expect("reparse");
             assert_eq!(
                 CreateFunctionBody::Expression(reparsed),
@@ -37896,7 +37905,11 @@ mod tests {
                 "{body_sql} -> {body_source}"
             );
         }
-        let extra = crate::sql::lexer::tokenize_rendered("x + 1 y").expect("lex");
+        let extra = crate::sql::lexer::tokenize_rendered(
+            "x + 1 y",
+            crate::sql::session_word::Input::Expression,
+        )
+        .expect("lex");
         assert!(parse_stored_function_body(&extra).is_err());
     }
 

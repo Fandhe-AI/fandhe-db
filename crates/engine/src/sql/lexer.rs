@@ -354,6 +354,55 @@ pub(crate) fn render_tokens(tokens: &[Token]) -> Option<String> {
     Some(out)
 }
 
+/// [`render_tokens`] の、問い合わせの本文用の版。名前の位置の引用付きの語は字句段で [`Token::Ident`] に
+/// なっているため、裸で書くと別の意味になる語だけを引用形に戻す（以前の版と同じ本文を保存する）。
+pub(crate) fn render_query_tokens(tokens: &[Token]) -> Option<String> {
+    let names = reserved_name_positions(tokens);
+    if names.is_empty() {
+        return render_tokens(tokens);
+    }
+    let mut quoted = tokens.to_vec();
+    for i in names {
+        if let Some(slot) = quoted.get_mut(i) {
+            if let Token::Ident(w) = slot {
+                *slot = Token::QuotedNull(std::mem::take(w));
+            }
+        }
+    }
+    render_tokens(&quoted)
+}
+
+/// 名前の位置にある `null`・`array`・`default`・`case`・`current_date` 等の [`Token::Ident`] の位置（昇順）。
+/// 問い合わせ・DML の文の全体に使う。`INSERT ... DEFAULT VALUES` の `DEFAULT` は名前ではない。
+pub(crate) fn reserved_name_positions(tokens: &[Token]) -> Vec<usize> {
+    let word = |i: usize, w: &str| matches!(tokens.get(i), Some(Token::Ident(t)) if t.eq_ignore_ascii_case(w));
+    let candidates: Vec<usize> = (0..tokens.len())
+        .filter(|&i| {
+            matches!(tokens.get(i), Some(Token::Ident(w))
+                if is_value_function_keyword(w)
+                    || ["null", "array", "default", "case"].iter().any(|k| w.eq_ignore_ascii_case(k)))
+                && !(word(i, "DEFAULT") && word(i.saturating_add(1), "VALUES"))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return candidates;
+    }
+    let quoted: Vec<usize> = (0..tokens.len())
+        .filter(|&i| {
+            matches!(
+                tokens.get(i),
+                Some(Token::QuotedNull(_) | Token::QuotedBoolWord(_))
+            )
+        })
+        .collect();
+    let values =
+        super::session_word::value_positions(tokens, &candidates, &quoted, Input::Statement);
+    candidates
+        .into_iter()
+        .filter(|i| values.binary_search(i).is_err())
+        .collect()
+}
+
 /// 字句解析エラー。位置情報はデバッグ用途に限り、応答メッセージへは
 /// `allowlist` 側が長さを切り詰めて含める（security.md「情報漏えい」対応）。
 #[derive(Debug, Clone)]
@@ -389,6 +438,8 @@ fn like_word(case_insensitive: bool) -> &'static str {
 ///
 /// 葉の外では、値の位置（[`session_word::value_positions`]）の語だけを [`Token::QuotedNull`] にして裸の
 /// リテラルと区別する。名前の位置の語は `Ident` へ戻すので、名前を読む走査はこの印を意識しない。
+/// `"array"`・`"default"`・`"case"`・`"current_date"` 等の印も、同じ分類で名前の位置から外す（印を残すと、
+/// 名前を読む走査が表や CTE を見落とし、同名の別の表を読む）。
 ///
 /// [`session_word::value_positions`]: super::session_word::value_positions
 fn demote_unneeded_quoted_bool_words(tokens: &mut [Token], quoted: &[usize], input: Input) {
@@ -399,10 +450,17 @@ fn demote_unneeded_quoted_bool_words(tokens: &mut [Token], quoted: &[usize], inp
     let mut seen_using = false;
     // `JOIN` 出現済みかも走査中に保持する（毎回の先頭からの再走査を避け O(n) を保つ）。
     let mut seen_join = false;
+    // 関数定義は、標準形の本体の描画（[`render_tokens`]）が引用符を保つために印を使う。本体は描画した
+    // 本文として解析し直すので、名前の位置の印はそのときに外れる。
+    let keeps_marks = is_create_function_head(tokens);
     let candidates: Vec<usize> = quoted
         .iter()
         .copied()
-        .filter(|&i| matches!(tokens.get(i), Some(Token::QuotedBoolWord(_))))
+        .filter(|&i| match tokens.get(i) {
+            Some(Token::QuotedBoolWord(_)) => true,
+            Some(Token::QuotedNull(_)) => !keeps_marks,
+            _ => false,
+        })
         .collect();
     let values = super::session_word::value_positions(tokens, &candidates, quoted, input);
     // 走査中に `tokens` を書き換えるため、文の頭だけを先に写す。
@@ -414,6 +472,14 @@ fn demote_unneeded_quoted_bool_words(tokens: &mut [Token], quoted: &[usize], inp
             Token::Ident(word)
         }
     };
+    for &i in &candidates {
+        if let Some(slot @ Token::QuotedNull(_)) = tokens.get_mut(i) {
+            if let Token::QuotedNull(word) = &mut *slot {
+                let word = std::mem::take(word);
+                *slot = demoted(i, word);
+            }
+        }
+    }
     for i in 0..tokens.len() {
         if matches!(tokens.get(i), Some(Token::Ident(j)) if j.eq_ignore_ascii_case("JOIN")) {
             seen_join = true;
@@ -560,16 +626,35 @@ pub(crate) fn has_case_name_marker(input: &str) -> bool {
 /// （SQL-37・Issue #1586）。新版の保存本文（ビュー・CHECK）は列名位置で必ず引用付きにし、
 /// 値関数そのものは保存しない（CHECK は値関数を禁止）ため、保存本文中の未引用の値関数
 /// 予約語は旧形式の列参照とみなしてよい。再解析で式項へ化けて保存済み定義が壊れるのを防ぐ。
-/// 呼び出し元は [`tokenize_stored_view_body`] と CHECK 述語の再パース
-/// （`sql::allowlist::parse_check_predicate_text`）。
-pub(crate) fn requote_legacy_value_function_columns(tokens: &mut [Token]) {
-    for slot in tokens.iter_mut() {
-        if let Token::Ident(w) = slot {
-            if is_value_function_keyword(w) {
+/// 名前の位置の語は [`Token::Ident`] のまま残す（`quoted` は引用付き識別子の位置）。
+fn requote_legacy_value_function_columns(tokens: &mut [Token], quoted: &[usize], input: Input) {
+    let candidates: Vec<usize> = (0..tokens.len())
+        .filter(|&i| matches!(tokens.get(i), Some(Token::Ident(w)) if is_value_function_keyword(w)))
+        .collect();
+    for i in super::session_word::value_positions(tokens, &candidates, quoted, input) {
+        if let Some(slot) = tokens.get_mut(i) {
+            if let Token::Ident(w) = slot {
                 *slot = Token::QuotedNull(std::mem::take(w));
             }
         }
     }
+}
+
+/// 保存した CHECK 述語の読み直し。CHECK は値関数を保存しないため、裸の `current_date` 等は列参照。
+/// 呼び出し元は `sql::allowlist::parse_check_predicate_text`。
+pub(crate) fn tokenize_stored_check(input: &str) -> Result<Vec<Token>, LexError> {
+    let mut quoted_at: Vec<usize> = Vec::new();
+    let mut tokens = tokenize_impl(
+        input,
+        false,
+        true,
+        false,
+        BareSessionWords::Names,
+        Input::Expression,
+        Some(&mut quoted_at),
+    )?;
+    requote_legacy_value_function_columns(&mut tokens, &quoted_at, Input::Expression);
+    Ok(tokens)
 }
 
 /// 永続化ビュー本文を再解析用にトークン化する（Issue #1526・PR #2297 指摘）。
@@ -590,7 +675,7 @@ pub(crate) fn repinned_stored_view_body(input: &str) -> Option<String> {
     if !pinned {
         return None;
     }
-    let mut sql = render_tokens(&tokens)?;
+    let mut sql = render_query_tokens(&tokens)?;
     if input.starts_with(STORED_BODY_BOOL_LITERAL_MARKER) {
         sql.insert_str(0, STORED_BODY_BOOL_LITERAL_MARKER);
     }
@@ -598,6 +683,7 @@ pub(crate) fn repinned_stored_view_body(input: &str) -> Option<String> {
 }
 
 fn tokenize_stored_view_body_pinned(input: &str) -> Result<(Vec<Token>, bool), LexError> {
+    let mut quoted_at: Vec<usize> = Vec::new();
     let mut tokens = tokenize_impl(
         input,
         false,
@@ -605,9 +691,9 @@ fn tokenize_stored_view_body_pinned(input: &str) -> Result<(Vec<Token>, bool), L
         true,
         BareSessionWords::Names,
         Input::Statement,
-        None,
+        Some(&mut quoted_at),
     )?;
-    requote_legacy_value_function_columns(&mut tokens);
+    requote_legacy_value_function_columns(&mut tokens, &quoted_at, Input::Statement);
     if !input.starts_with(STORED_BODY_BOOL_LITERAL_MARKER) {
         for i in bare_bool_leaf_positions(&tokens) {
             if let Some(slot) = tokens.get_mut(i) {
@@ -744,15 +830,15 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, LexError> {
 
 /// 本実装自身が描画した SQL（[`render_tokens`]・ビュー本文の正規化描画）の再字句解析。
 /// [`tokenize`] と同一だが、SCHEMA 配下の内部キーの引用形（`"#<id>.<name>"`）を受理する
-/// （利用者入力には使わない。Issue #1717）。
-pub(crate) fn tokenize_rendered(input: &str) -> Result<Vec<Token>, LexError> {
+/// （利用者入力には使わない。Issue #1717）。`kind` は本文が問い合わせか式か。
+pub(crate) fn tokenize_rendered(input: &str, kind: Input) -> Result<Vec<Token>, LexError> {
     tokenize_impl(
         input,
         false,
         false,
         true,
         BareSessionWords::Names,
-        Input::Statement,
+        kind,
         None,
     )
 }
@@ -2259,6 +2345,139 @@ mod tests {
         }
     }
 
+    /// 引用付きのどの語も、名前の位置では普通の [`Token::Ident`] になり、値の位置では印を持つ。名前を読む走査が
+    /// 表や CTE を見落として、同名の別の表を読まないための契約。どの字句解析の経路でも同じ（Issue #4620）。
+    #[test]
+    fn every_quoted_word_is_a_plain_name_at_name_positions() {
+        // `(文, 値の位置の数)`。`{w}` のうち値の位置の語だけが印を持つ。
+        let cases = [
+            (r#"SELECT n FROM {w}"#, 0),
+            (r#"SELECT n FROM u AS {w} WHERE n = 1"#, 0),
+            (r#"SELECT n FROM u {w} WHERE {w} = 1"#, 1),
+            (r#"SELECT n FROM u, {w}, d x"#, 0),
+            (r#"SELECT x.n AS {w} FROM u x JOIN {w} y ON x.n = y.n"#, 0),
+            (r#"SELECT 1 FROM u WHERE n IN (SELECT {w} FROM {w})"#, 1),
+            (r#"WITH {w} AS (SELECT n FROM {w}) SELECT n FROM {w}"#, 0),
+            (
+                r#"WITH RECURSIVE {w}(n) AS (SELECT n FROM {w}) SELECT n FROM {w}"#,
+                0,
+            ),
+            (
+                r#"WITH RECURSIVE {w}({w}) AS (SELECT 1 UNION ALL SELECT {w} + 1 FROM {w}) SELECT 1"#,
+                1,
+            ),
+            (
+                r#"WITH q AS (DELETE FROM {w} USING u WHERE {w} = 1 RETURNING n) SELECT n FROM q"#,
+                1,
+            ),
+            (
+                r#"SELECT sum(n) OVER {w} FROM u WINDOW {w} AS (ORDER BY {w})"#,
+                1,
+            ),
+            (
+                r#"SELECT {w} FROM (SELECT 1) x ({w}) UNION SELECT n FROM {w}"#,
+                1,
+            ),
+            (r#"INSERT INTO {w} (n, {w}) VALUES (1, {w})"#, 1),
+            (
+                r#"INSERT INTO {w} (n) VALUES (1) ON CONFLICT ({w}) DO UPDATE SET {w} = {w}"#,
+                1,
+            ),
+            (r#"UPDATE {w} SET {w} = {w} + 1 FROM u, {w} x"#, 1),
+            (r#"DELETE FROM {w} USING {w} AS x WHERE {w} = 1"#, 1),
+            (
+                r#"MERGE INTO {w} USING {w} y ON {w} = 1 WHEN MATCHED THEN UPDATE SET {w} = {w} WHEN NOT MATCHED THEN INSERT ({w}) VALUES ({w})"#,
+                3,
+            ),
+            (
+                r#"CREATE TABLE {w} ({w} int, CHECK ({w} > 0), UNIQUE ({w}))"#,
+                1,
+            ),
+            (r#"CREATE TABLE {w} AS SELECT {w} FROM {w}"#, 1),
+            (r#"CREATE VIEW {w} ({w}) AS SELECT {w} FROM {w}"#, 1),
+            (r#"DECLARE {w} CURSOR FOR SELECT {w} FROM {w}"#, 1),
+            (r#"ALTER TABLE {w} RENAME COLUMN {w} TO q"#, 0),
+            (r#"GRANT SELECT ({w}) ON {w} TO {w}"#, 0),
+            (r#"SAVEPOINT {w}"#, 0),
+            // 式の中の関数呼び出しは、裸の `localtime(1)`・`array(...)` と区別する。
+            (r#"SELECT {w}(1) FROM {w}"#, 1),
+            (r#"DELETE FROM t USING OPERATION_ID {w}"#, 1),
+        ];
+        let paths: [fn(&str) -> Vec<Token>; 3] = [
+            |sql| tokenize(sql).expect("tokenize"),
+            |sql| tokenize_marked(sql).expect("tokenize"),
+            |sql| tokenize_with_params(sql).expect("tokenize"),
+        ];
+        for word in [
+            "null",
+            "true",
+            "false",
+            "array",
+            "default",
+            "case",
+            "current_date",
+            "current_time",
+            "current_timestamp",
+            "localtime",
+            "localtimestamp",
+        ] {
+            for (template, want) in cases {
+                // 引用付きの `"true"(1)` は裸でも値の構文にならないので、印が無くてよい。
+                let is_literal = is_literal_word(word);
+                if template.contains("{w}(1)") && is_literal {
+                    continue;
+                }
+                let sql = template.replace("{w}", &format!("\"{word}\""));
+                for (path, tokens_of) in paths.iter().enumerate() {
+                    // 印を付けない字句解析では、`"array"`・`"default"`・`"case"` は常に普通の名前。
+                    let unmarked = ["array", "default", "case"].contains(&word);
+                    let want = if path == 0 && unmarked { 0 } else { want };
+                    let marked = tokens_of(&sql)
+                        .iter()
+                        .filter(|t| matches!(t, Token::QuotedNull(_) | Token::QuotedBoolWord(_)))
+                        .count();
+                    assert_eq!(marked, want, "path {path}: {sql}");
+                }
+            }
+        }
+    }
+
+    /// 保存する問い合わせの本文では、裸で書くと別の意味になる語を、名前の位置でも引用付きのまま描画する。
+    #[test]
+    fn query_bodies_keep_the_quotes_of_reserved_names() {
+        for word in [
+            "null",
+            "array",
+            "default",
+            "case",
+            "current_date",
+            "localtimestamp",
+        ] {
+            for template in [
+                "SELECT {w} FROM {w} WHERE {w} = 1",
+                "SELECT n AS {w} FROM u {w}",
+                "WITH {w} ( {w} ) AS ( SELECT n FROM {w} ) SELECT {w} FROM {w}",
+                "SELECT n FROM u UNION ALL SELECT n FROM {w}",
+                "SELECT x.n FROM u x JOIN {w} y USING ( {w} )",
+                "SELECT sum ( n ) OVER {w} FROM u WINDOW {w} AS ( ORDER BY {w} )",
+            ] {
+                let sql = template.replace("{w}", &format!("\"{word}\""));
+                let tokens = tokenize_marked(&sql).expect("tokenize");
+                assert_eq!(render_query_tokens(&tokens).as_deref(), Some(&*sql));
+            }
+        }
+        // 構文の語は引用しない。
+        for sql in [
+            "SELECT CASE WHEN a = 1 THEN NULL ELSE b END AS c FROM t",
+            "SELECT ARRAY [ 1 , 2 ] FROM t JOIN u ON CASE WHEN a = 1 THEN 1 END = 1",
+            "INSERT INTO t DEFAULT VALUES",
+            "INSERT INTO t ( a ) VALUES ( DEFAULT ) , ( NULL )",
+        ] {
+            let tokens = tokenize_marked(sql).expect("tokenize");
+            assert_eq!(render_query_tokens(&tokens).as_deref(), Some(sql));
+        }
+    }
+
     /// 印つきの字句を後から読み直しても、値の位置の引用付きの語が [`tokenize`] と同じ印を持つ。引用付きの句の語
     /// （列 `"join"` 等）が印を持たないことで、後ろの語の位置を取り違えない（Issue #4620）。
     #[test]
@@ -2568,7 +2787,10 @@ mod tests {
         // 描画 → 再読込で同じトークン列に戻る。
         let rendered = render_tokens(&stored).expect("render");
         assert!(rendered.contains("\"#12.t\""), "{rendered}");
-        assert_eq!(tokenize_rendered(&rendered).expect("rendered"), stored);
+        assert_eq!(
+            tokenize_rendered(&rendered, Input::Statement).expect("rendered"),
+            stored
+        );
         assert!(tokenize(&rendered).is_err());
     }
 

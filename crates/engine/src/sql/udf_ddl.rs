@@ -304,7 +304,10 @@ pub(crate) fn execute_create_or_replace_function_persistent(
             if lower == target_key || d.language != FunctionLanguage::Declarative {
                 continue;
             }
-            let Ok(tokens) = crate::sql::lexer::tokenize_rendered(&d.body_source) else {
+            let Ok(tokens) = crate::sql::lexer::tokenize_rendered(
+                &d.body_source,
+                crate::sql::session_word::Input::Expression,
+            ) else {
                 continue;
             };
             let Ok(body) = crate::sql::allowlist::parse_stored_function_body(&tokens) else {
@@ -818,7 +821,9 @@ mod tests {
     use crate::sql::udf_call::{prepare_function_definition, prepare_function_with_signature};
 
     fn parse_body(src: &str) -> crate::sql::udf_call::Expr {
-        let tokens = crate::sql::lexer::tokenize_rendered(src).expect("tokens");
+        let tokens =
+            crate::sql::lexer::tokenize_rendered(src, crate::sql::session_word::Input::Expression)
+                .expect("tokens");
         crate::sql::allowlist::parse_stored_function_body(&tokens).expect("body")
     }
 

@@ -31,8 +31,9 @@ const INVALID_STORED_WHEN: &str = "trigger WHEN condition is not supported";
 /// 条件テキストを構造検査して合成本体を作る。`return_old` が真なら `RETURN OLD`（DELETE 用）。
 /// 検査は保存値の再検査を兼ねる（`;`・括弧の不整合・サブクエリ・非組み込み関数があれば `0A000`）。
 fn compose_when_body(when_sql: &str, return_old: bool) -> Result<String, SqlSurfaceError> {
-    let tokens = crate::sql::lexer::tokenize_rendered(when_sql)
-        .map_err(|_| SqlSurfaceError::feature_not_supported(INVALID_STORED_WHEN))?;
+    let tokens =
+        crate::sql::lexer::tokenize_rendered(when_sql, crate::sql::session_word::Input::Expression)
+            .map_err(|_| SqlSurfaceError::feature_not_supported(INVALID_STORED_WHEN))?;
     crate::sql::allowlist::validate_when_tokens(&tokens)
         .map_err(|_| SqlSurfaceError::feature_not_supported(INVALID_STORED_WHEN))?;
     let row = if return_old { "OLD" } else { "NEW" };
@@ -43,7 +44,7 @@ fn compose_when_body(when_sql: &str, return_old: bool) -> Result<String, SqlSurf
 
 /// 条件テキスト内の `NEW`／`OLD` の参照の有無（大小無視）。
 fn references(when_sql: &str, which: &str) -> bool {
-    crate::sql::lexer::tokenize_rendered(when_sql).is_ok_and(|ts| {
+    crate::sql::lexer::tokenize_rendered(when_sql, crate::sql::session_word::Input::Expression).is_ok_and(|ts| {
         ts.iter().any(|t| {
             matches!(t, Token::QualifiedIdent { qualifier, .. } if qualifier.eq_ignore_ascii_case(which))
         })
@@ -95,7 +96,10 @@ impl EngineCore {
         super::function_define::reject_reg_casts(&source)?;
         // 列の存在。表が無い・読めない場合は後続の `create_trigger` が固定の応答を返すため何もしない。
         if let Ok(schema) = self.storage.get_table_schema(&stmt.table) {
-            if let Ok(tokens) = crate::sql::lexer::tokenize_rendered(when_sql) {
+            if let Ok(tokens) = crate::sql::lexer::tokenize_rendered(
+                when_sql,
+                crate::sql::session_word::Input::Expression,
+            ) {
                 for t in &tokens {
                     if let Token::QualifiedIdent { qualifier, name } = t {
                         // 発火時の NEW／OLD は利用者列だけが束縛される（`trigger_vars_from_call`）。

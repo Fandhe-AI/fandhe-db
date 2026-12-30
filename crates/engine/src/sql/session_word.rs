@@ -263,6 +263,8 @@ struct Frame {
     allow_dml: bool,
     /// `WINDOW` 句の中か。
     in_window: bool,
+    /// `ON CONFLICT (...)` の名前だけの並びか。裸の `current_user` 等は式、ほかの語は列の名前として読む。
+    conflict_target: bool,
 }
 
 impl Frame {
@@ -274,6 +276,7 @@ impl Frame {
             has_select: false,
             allow_dml: false,
             in_window: false,
+            conflict_target: false,
         }
     }
 
@@ -539,11 +542,24 @@ impl<'a> Walker<'a> {
     /// 位置 `i` の候補の語が名前か。
     fn is_name(&self, i: usize) -> bool {
         let next = i.saturating_add(1);
-        // 関数呼び出しの名前。
-        if self.w.punct(next, '(') || self.w.as_paren_at(next) {
-            return true;
+        // `USING OPERATION_ID <値>`。引用付きの `"null"` を、指定なしを表す裸の `NULL` と区別する。
+        if self.w.prev_any(i, &["OPERATION_ID"])
+            && i.checked_sub(2).is_some_and(|p| self.w.is(p, "USING"))
+        {
+            return false;
         }
         let f = self.frame();
+        // 関数呼び出しの名前。
+        if self.w.punct(next, '(') || self.w.as_paren_at(next) {
+            // 式の中の `"localtime"(1)`・`"array"(...)` は、裸で書くと値の構文になるので引用の印を残す。
+            let reads_as_value = matches!(
+                f.state,
+                State::Expr | State::DdlExpr | State::Set { target: false }
+            ) && self.w.punct(next, '(')
+                && matches!(self.w.get(i), Some(Token::QuotedNull(_)))
+                && !self.w.prev_any(i, &NAME_INTRODUCERS);
+            return !reads_as_value;
+        }
         if i == 0 {
             return f.state == State::Names;
         }
@@ -556,6 +572,10 @@ impl<'a> Walker<'a> {
             return true;
         }
         match f.state {
+            // 裸の `current_user` 等だけが式。ほかの語はここに裸では書けず、引用付きの列の名前になる。
+            State::Expr if f.conflict_target => {
+                self.w.word(i).and_then(SessionWord::from_word).is_none()
+            }
             State::Expr | State::DdlExpr | State::Start => false,
             // `CYCLE` 句の印の値（`TO <定数> DEFAULT <定数>`）は値。
             State::With => !self.w.prev_any(i, &["TO", "DEFAULT"]),
@@ -678,6 +698,10 @@ impl<'a> Walker<'a> {
             State::Relation { .. } if self.w.prev_any(i, &["USING"]) => listed(&self.w),
             State::Set { target: true } => listed(&self.w),
             _ if f.dml == Dml::Merge && self.w.prev_any(i, &["INSERT"]) => listed(&self.w),
+            _ if f.dml == Dml::Insert && self.w.prev_any(i, &["CONFLICT"]) => Frame {
+                conflict_target: self.w.is_name_list(i),
+                ..Frame::expr()
+            },
             _ if self.w.prev_any(i, &["OVER"]) || (f.in_window && self.w.prev_any(i, &["AS"])) => {
                 Frame::new(State::WindowDef, Kind::Query)
             }
@@ -1023,6 +1047,11 @@ mod tests {
             }
             // 引用付きの `"true"` 等も同じ位置で値になる（`"user"` を含む文は二重の引用になるので除く）。
             if sql.contains("\"user\"") {
+                continue;
+            }
+            // `ON CONFLICT` の対象だけは、裸の語が式で、引用付きの語が列の名前になる
+            // （`lexer` の `every_quoted_word_is_a_plain_name_at_name_positions` が固定する）。
+            if sql.contains("ON CONFLICT (user") {
                 continue;
             }
             for word in ["true", "false", "null"] {

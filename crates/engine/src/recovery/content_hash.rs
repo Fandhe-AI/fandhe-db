@@ -1431,9 +1431,7 @@ pub(crate) fn for_insert_select(
 ) -> Result<ContentHash, StorageError> {
     let mut b = HashInputBuilder::new(OpTag::InsertSelect);
     b.push_u64(statement_tokens.len() as u64);
-    for t in statement_tokens {
-        push_token(&mut b, t)?;
-    }
+    push_statement_tokens(&mut b, statement_tokens, |_| true)?;
     Ok(b.finish())
 }
 
@@ -1447,9 +1445,7 @@ pub(crate) fn for_create_table_as(
 ) -> Result<ContentHash, StorageError> {
     let mut b = HashInputBuilder::new(OpTag::CreateTableAs);
     b.push_u64(statement_tokens.len() as u64);
-    for t in statement_tokens {
-        push_token(&mut b, t)?;
-    }
+    push_statement_tokens(&mut b, statement_tokens, |_| true)?;
     Ok(b.finish())
 }
 
@@ -1466,12 +1462,19 @@ pub(crate) fn for_update_from(
     token_statement_hash(OpTag::UpdateFrom, statement_tokens)
 }
 
-/// `DELETE ... USING` の台帳照合ハッシュ（Issue #1757）。規則は [`for_update_from`] と同じで、
-/// ドメインタグだけが異なる。
+/// `DELETE ... USING` の台帳照合ハッシュ（Issue #1757）。規則は [`for_update_from`] と同じだが、以前の版は
+/// `tokenize` の字句（引用付きの `"null"`・`"default"`・`"case"` が印の無い `Ident`）から計算していたので、
+/// 名前の位置の引用を戻すのは `"array"` と日時の語だけにする（変更禁止）。
 pub(crate) fn for_delete_using(
     statement_tokens: &[crate::sql::lexer::Token],
 ) -> Result<ContentHash, StorageError> {
-    token_statement_hash(OpTag::DeleteUsing, statement_tokens)
+    use crate::sql::lexer::is_value_function_keyword;
+    let mut b = HashInputBuilder::new(OpTag::DeleteUsing);
+    b.push_u64(statement_tokens.len() as u64);
+    push_statement_tokens(&mut b, statement_tokens, |w| {
+        w.eq_ignore_ascii_case("array") || is_value_function_keyword(w)
+    })?;
+    Ok(b.finish())
 }
 
 /// データ変更 CTE を含む `WITH` 文の台帳照合ハッシュ（Issue #1876。ポインタ: SQL-63 (5)・
@@ -1507,10 +1510,29 @@ fn token_statement_hash(
 ) -> Result<ContentHash, StorageError> {
     let mut b = HashInputBuilder::new(tag);
     b.push_u64(statement_tokens.len() as u64);
-    for t in statement_tokens {
-        push_token(&mut b, t)?;
-    }
+    push_statement_tokens(&mut b, statement_tokens, |_| true)?;
     Ok(b.finish())
+}
+
+/// 文の全体のトークン列を直列化する。引用付きの `"current_date"`・`"null"` 等は、字句段が名前の位置では
+/// `Ident` にするため、以前の版と同じ引用付きの形に戻す（更新をまたぐ再送を同じ文と判定するため。変更禁止）。
+/// 戻すのは `marked` が真を返す語だけで、文の種類ごとに以前の版が引用を区別していた語を渡す。
+fn push_statement_tokens(
+    b: &mut HashInputBuilder,
+    tokens: &[crate::sql::lexer::Token],
+    marked: fn(&str) -> bool,
+) -> Result<(), StorageError> {
+    use crate::sql::lexer::{reserved_name_positions, Token};
+    let names = reserved_name_positions(tokens);
+    for (i, t) in tokens.iter().enumerate() {
+        match t {
+            Token::Ident(s) if marked(s) && names.binary_search(&i).is_ok() => {
+                push_token(b, &Token::QuotedNull(s.clone()))?
+            }
+            other => push_token(b, other)?,
+        }
+    }
+    Ok(())
 }
 
 /// トークン 1 個を「variant タグ 1 バイト＋長さプレフィクス付き payload」で直列化する。
@@ -8365,11 +8387,11 @@ mod tests {
         else {
             panic!("{sql}: expected the predicate form");
         };
-        del_hash(&delete.where_predicates)
-            .as_bytes()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect()
+        hex(&del_hash(&delete.where_predicates))
+    }
+
+    fn hex(hash: &ContentHash) -> String {
+        hash.as_bytes().iter().map(|b| format!("{b:02x}")).collect()
     }
 
     /// 裸の `true`・`false` を成分に持つ行値の DML は、以前の版と同じハッシュになる（更新をまたぐ同じ
@@ -8401,12 +8423,91 @@ mod tests {
                 "(false, n) <> (b, 3)",
                 "9a38f5e3e9f89a71baee3578cbd0c1c5e2875d69f4ff03ae0825ac3527251983",
             ),
+            // 文字列からの変換は、裸の語とは別の文。
+            (
+                "(b, n) = ('true'::boolean, 1)",
+                "abece48b8bff0d4a2b105b3ea45521bc7c80e22ebde3067e49970a33e9e760b2",
+            ),
+            (
+                "(b, n) = (CAST('true' AS boolean), 1)",
+                "abece48b8bff0d4a2b105b3ea45521bc7c80e22ebde3067e49970a33e9e760b2",
+            ),
             (
                 "(b, n) IN ((true, 1), (false, 2))",
                 "85143cb220b5015339b08b3c6aea0c64907165e6035c56111f85275f9666d36b",
             ),
         ] {
             assert_eq!(delete_hash_hex(cond), want, "{cond}");
+        }
+    }
+
+    /// 引用付きの予約語を名前に持つ文のハッシュは、以前の版と同じ（字句段が名前の位置の印を外しても、更新をまたぐ
+    /// 再送を `22023` にしない。Issue #4620）。定数は変更前の実装から採取した値のまま更新しない。
+    #[test]
+    fn statements_with_quoted_names_keep_the_golden_hashes() {
+        type Hash = fn(&[crate::sql::lexer::Token]) -> Result<ContentHash, StorageError>;
+        let cases: [(Hash, &str, &str); 10] = [
+            (
+                for_update_from,
+                r#"UPDATE "current_date" SET "default" = u.k FROM u WHERE u.n = 1"#,
+                "b067a227bbf99524773038418448f309443e931020b30d105638020a9eaa39e7",
+            ),
+            (
+                for_merge,
+                r#"MERGE INTO "array" USING "null" y ON y.n = 1 WHEN MATCHED THEN UPDATE SET "case" = "localtime""#,
+                "e03ef5b29da6fc8991e908649871da45941878a0d99e67392127804d3defea1d",
+            ),
+            (
+                for_data_modifying_cte,
+                r#"WITH "default" AS (DELETE FROM "localtimestamp" RETURNING "current_time") SELECT n FROM "default""#,
+                "c2a93769ecfa854315abafbf82b6bcc38c1b59a4b76cf385cfbb53fa066b9529",
+            ),
+            (
+                for_insert_select,
+                r#"INSERT INTO "current_timestamp" ("array") SELECT n AS "case" FROM "current_date""#,
+                "0c5e869869f1caa11e82a26fb0d7b76a4db805973129abac4c0e93fa444fcab5",
+            ),
+            (
+                for_create_table_as,
+                r#"CREATE TABLE "case" AS SELECT CASE WHEN n > 1 THEN NULL END AS q, ARRAY[1] AS r FROM u"#,
+                "00ab23831c35f7d3310b136a0baac32764674da2559fb29c00a1de04759ca981",
+            ),
+            (
+                for_insert_select,
+                "INSERT INTO t SELECT current_date, NULL FROM u WHERE d < CURRENT_TIMESTAMP",
+                "a266177725ce14f712f4f6eb7e14ac147732b1a11339fa128f2d6fddb8c21c1a",
+            ),
+            (
+                for_data_modifying_cte,
+                "WITH q AS (INSERT INTO t DEFAULT VALUES RETURNING n) SELECT n FROM q",
+                "7a315f7de7a2fffdb56fa268fbc7613eb3b5019489b8a4a90e560163b624786f",
+            ),
+            (
+                for_delete_using,
+                r#"DELETE FROM u USING "null" AS x WHERE u.n = x.n"#,
+                "59f800db98a8b271d1f9c53217370b11306bb813c1a50e492c3c8d400b776ac0",
+            ),
+            (
+                for_delete_using,
+                r#"DELETE FROM u USING "localtime" AS x WHERE u.n = x.n"#,
+                "39863844d251d3251dd65125e179fd3a65470b75a33403bedb87874e79fba31d",
+            ),
+            (
+                for_merge,
+                "MERGE INTO t USING u ON t.n = u.n WHEN NOT MATCHED THEN INSERT (a, b) VALUES (DEFAULT, NULL)",
+                "8f2c3d94ba06a99cec77d5a83bd23e51dd53cc706daeafbf602e4100b37e8581",
+            ),
+        ];
+        for (hash, sql, want) in cases {
+            // `DELETE` だけは、印を区別しない側の字句解析で受ける。
+            let tokens = if sql.starts_with("DELETE") {
+                crate::sql::lexer::tokenize(sql)
+            } else {
+                crate::sql::lexer::tokenize_marked(sql)
+            }
+            .expect("tokenize");
+            let got = hash(&tokens).expect("hash");
+            assert_eq!(hex(&got), want, "{sql}");
         }
     }
 
