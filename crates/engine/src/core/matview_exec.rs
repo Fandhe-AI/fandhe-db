@@ -428,7 +428,7 @@ impl EngineCore {
         // txn を破棄して原子性を保つ。
         let mut own_rows: Option<u64> = None;
         let mut enqueue: Option<MatviewLineage> = None;
-        match begin_streamed_create_in_txn(write_txn, &def) {
+        match begin_streamed_create_in_txn(write_txn, &def, self.schema_limits.object_counts()) {
             Ok(()) => {}
             Err(CatalogError::TableAlreadyExists(_)) if stmt.if_not_exists() => return Ok(skipped),
             Err(e) => return Err(map_create_matview_error(e)),

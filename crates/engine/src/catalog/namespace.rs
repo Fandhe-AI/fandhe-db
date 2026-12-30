@@ -132,7 +132,7 @@ fn corrupt() -> CatalogError {
 }
 
 /// 定義 blob を符号化する（固定長・版バイト先頭）。
-fn encode_schema_def(id: u64) -> [u8; SCHEMA_DEF_LEN] {
+pub(super) fn encode_schema_def(id: u64) -> [u8; SCHEMA_DEF_LEN] {
     let mut out = [0u8; SCHEMA_DEF_LEN];
     out[0] = SCHEMA_DEF_VERSION;
     out[1..9].copy_from_slice(&id.to_le_bytes());

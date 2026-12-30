@@ -1833,9 +1833,10 @@ pub struct EngineCore {
     /// 差し替えは [`Self::with_dml_limits`] のみ。`crate::sql::parser::DmlLimits`
     /// モジュールドキュメント参照。
     dml_limits: crate::sql::parser::DmlLimits,
-    /// スキーマ定義系 3 上限（列数・配列要素数・ENUM ラベル数。Issue #1548）。
+    /// スキーマ定義系の上限（列数・配列要素数・ENUM ラベル数・オブジェクト数。#1548・#4551）。
     /// 差し替えは [`Self::with_schema_limits`] のみ（起動時 1 回）。定義が増える DDL の
-    /// 実行段（`sql::ddl`）にだけ効き、永続化済みデータの読み出しには効かない。
+    /// 実行段（`sql::ddl`）に効き、オブジェクト数の上限はカタログの write txn と matview の
+    /// 作成経路で判定する。永続化済みデータの読み出しには効かない。
     schema_limits: crate::schema_limits::SchemaLimits,
     /// 1 文あたりの総走査行数上限（Issue #1549。起動時 CLI `--max-scanned-rows`）。
     /// 差し替えは [`Self::with_scan_limits`] のみ（起動時 1 回）。原子経路の述語形
@@ -4866,16 +4867,17 @@ impl EngineCore {
         self
     }
 
-    /// スキーマ定義系 3 上限（[`crate::schema_limits::SchemaLimits`]）を差し替えた
-    /// ビルダーを返す（Issue #1548）。`wire-server` の起動時 CLI フラグ
-    /// （`--max-table-columns`・`--max-array-elements`・`--max-enum-labels`）から
-    /// のみ呼ぶ。未呼び出しならハード上限と同値の既定（現行挙動）。
+    /// スキーマ定義系の上限（[`crate::schema_limits::SchemaLimits`]）を差し替えた
+    /// ビルダーを返す（Issue #1548・#4551）。`wire-server` の起動時 CLI フラグ
+    /// （`--max-table-columns`・`--max-array-elements`・`--max-enum-labels`・
+    /// `--max-catalog-objects-per-tenant`・`--max-public-catalog-objects`）の反映に使う。
+    /// 未呼び出しならハード上限と同値の既定（現行挙動）。
     pub fn with_schema_limits(mut self, limits: crate::schema_limits::SchemaLimits) -> Self {
         self.schema_limits = limits;
         self
     }
 
-    /// 現在のスキーマ定義系 3 上限（Issue #1548）。
+    /// 現在のスキーマ定義系の上限（Issue #1548・#4551）。
     pub fn schema_limits(&self) -> crate::schema_limits::SchemaLimits {
         self.schema_limits
     }
@@ -13180,7 +13182,11 @@ impl EngineCore {
                 let outcome = if stmt.or_replace() {
                     self.create_or_replace_view_in_session(session, stmt)?
                 } else {
-                    crate::sql::ddl::execute_create_view(&self.storage, stmt)?
+                    crate::sql::ddl::execute_create_view(
+                        &self.storage,
+                        stmt,
+                        self.schema_limits.object_counts(),
+                    )?
                 };
                 Ok(crate::sql::SqlOutcome::CreateView(outcome))
             }
@@ -13259,7 +13265,12 @@ impl EngineCore {
                         pending,
                     ));
                 }
-                let outcome = crate::sql::ddl::execute_create_index(&self.storage, ctx, stmt)?;
+                let outcome = crate::sql::ddl::execute_create_index(
+                    &self.storage,
+                    ctx,
+                    stmt,
+                    self.schema_limits.object_counts(),
+                )?;
                 Ok(crate::sql::SqlOutcome::CreateIndex(outcome))
             }
             ParsedSql::DropIndex(stmt) => {
@@ -13304,7 +13315,11 @@ impl EngineCore {
                 // 作成者の `SEQUENCES` の既定権限（`ALTER DEFAULT PRIVILEGES`、Issue #2237）を作成と同じ write txn で
                 // 初期 ACL へ適用するため、作成の直前に作成者を予約する（SEQUENCE は所有者行を持たない）。
                 let _owner_guard = self.arm_created_relation_owner(ctx, session, stmt.name());
-                let outcome = crate::sql::ddl::execute_create_sequence(&self.storage, stmt)?;
+                let outcome = crate::sql::ddl::execute_create_sequence(
+                    &self.storage,
+                    stmt,
+                    self.schema_limits.object_counts(),
+                )?;
                 Ok(crate::sql::SqlOutcome::CreateSequence(outcome))
             }
             ParsedSql::DropSequence(stmt) => {
@@ -16179,6 +16194,7 @@ impl EngineCore {
                 plan.old.as_ref(),
                 plan.fingerprint.as_deref(),
                 plan.appends_columns,
+                self.schema_limits.object_counts(),
             ) {
                 Ok(outcome) => return Ok(outcome),
                 Err(CatalogError::ViewDefinitionChanged(_)) => continue,

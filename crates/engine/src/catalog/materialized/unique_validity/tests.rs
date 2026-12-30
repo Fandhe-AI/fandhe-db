@@ -87,7 +87,7 @@ fn prepare(s: &Storage) {
 
 /// 実行者 `tenant` の文脈で索引を作る（SQL 表層の `CREATE INDEX` と同じく実行者の文脈キーを渡す。#3865）。
 fn create_index_as(s: &Storage, def: &IndexDef, tenant: &str) {
-    s.create_index_bound(def, &[], None, None, Some(&key(tenant)))
+    s.create_index_bound(def, &[], None, None, Some(&key(tenant)), Default::default())
         .map_err(|_| ())
         .expect("create index as executor");
 }
@@ -667,9 +667,16 @@ fn create_unique_index_over_the_scan_cap_fails_closed_and_keeps_other_contexts_v
 
     // 上限ちょうどは走査できる。
     let uz = unique_index("uz", "mv", &["label"]);
-    s.create_index_bound(&uz, &[], None, None, Some(&key("alice")))
-        .map_err(|_| ())
-        .expect("exactly at the cap");
+    s.create_index_bound(
+        &uz,
+        &[],
+        None,
+        None,
+        Some(&key("alice")),
+        Default::default(),
+    )
+    .map_err(|_| ())
+    .expect("exactly at the cap");
     assert_eq!(read(&s, "uz", "alice"), UniqueValidity::Valid);
     s.drop_index("uz").expect("drop");
 
@@ -711,7 +718,14 @@ fn create_unique_index_over_the_scan_cap_fails_closed_and_keeps_other_contexts_v
             .collect()
     };
     let names_before = names(&s);
-    match s.create_index_bound(&uz, &[], None, None, Some(&key("alice"))) {
+    match s.create_index_bound(
+        &uz,
+        &[],
+        None,
+        None,
+        Some(&key("alice")),
+        Default::default(),
+    ) {
         Err(CreateIndexError::Catalog(CatalogError::CorruptSchema(m))) => {
             assert_eq!(m, "materialized view entity row count out of range");
         }
