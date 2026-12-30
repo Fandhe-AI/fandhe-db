@@ -291,7 +291,7 @@ pub fn load_server_config_arc_with_options(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -466,7 +466,7 @@ mod tests {
     /// unit テストから import できないため、`tls_opt` の unit テストに必要な
     /// 最小限（Ed25519 自己署名の `TlsServerConfig` 1 つ）だけを重複して
     /// 持つ（`server_handshake::tests` の構成要素と同型）。
-    mod tls_client_test_helpers {
+    pub(crate) mod tls_client_test_helpers {
         use crate::tls::ed25519::SigningKey;
         use crate::tls::server_handshake::TlsServerConfig;
         use crate::tls::x509::ServerCertificateChain;
