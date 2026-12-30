@@ -22,6 +22,7 @@
 //! 評価中は書き込みゲートを保持するため、文脈ごとの行数上限（`--max-result-rows`）と文脈数上限
 //! （`MAX_MATVIEW_CONTEXTS`）で有界にする。
 
+use super::matview_subject::{AuthorizedRefresh, BodySubject, OwnerSelectCheck, SubjectError};
 use super::EngineCore;
 use crate::catalog::materialized::lineage::MatviewLineage;
 use crate::catalog::materialized::materialization_marks::{
@@ -29,8 +30,8 @@ use crate::catalog::materialized::materialization_marks::{
 };
 use crate::catalog::materialized::{
     begin_streamed_create_in_txn, finish_streamed_create_in_txn, finish_streamed_refresh_in_txn,
-    load_refresh_def_in_txn, replace_context_entity_in_txn, write_context_entity_in_txn,
-    ContextKey, MaterializedViewDef, MAX_MATVIEW_CONTEXTS,
+    replace_context_entity_in_txn, write_context_entity_in_txn, ContextKey, MaterializedViewDef,
+    MAX_MATVIEW_CONTEXTS,
 };
 use crate::catalog::CatalogError;
 use crate::policy::PolicyContext;
@@ -474,7 +475,7 @@ impl EngineCore {
                 let rows = self.eval_matview_body_for(
                     write_txn,
                     ctx,
-                    session,
+                    &BodySubject::creator(session),
                     &plan,
                     &columns,
                     EvalLimits {
@@ -507,11 +508,11 @@ impl EngineCore {
         })
     }
 
-    /// `REFRESH MATERIALIZED VIEW` の実行本体（DDL 権限ゲートは呼び出し元が通過済み。
+    /// `REFRESH MATERIALIZED VIEW` の実行本体（未束縛・DDL 権限なしの主体は呼び出し元が拒否済み。
     /// TABLE-42 (1)(3)(4)・Issue #1665）。
     ///
-    /// 判定順: 書き込みゲート → 定義のロード（無ければ `42P01`、表・ビュー・索引の名前なら
-    /// `42809`）→ （`CONCURRENTLY` なら）実行者の文脈が未実体化 `0A000` → 実行者の文脈で一意性が有効な UNIQUE 索引なし `55000`
+    /// 判定順: 占有の前の認可（[`Self::precheck_refresh`]）→ 書き込みゲート → 定義のロードと実行者の認可（[`Self::authorize_refresh_in_txn`]。無ければ `42P01`、
+    /// 表・ビュー・索引の名前なら `42809`、権限が無ければ `42501`）→ （`CONCURRENTLY` なら）実行者の文脈が未実体化 `0A000` → 実行者の文脈で一意性が有効な UNIQUE 索引なし `55000`
     /// → 旧実体の消去 → 列形状の再検証 → 照合順序 → 文脈ごとの評価と逐次書き込み
     /// → commit（1 回だけ）。評価の読み取り源と書き込みは同一 write txn で、読み手は MVCC
     /// スナップショットで旧実体を読み続けブロックされない。
@@ -530,17 +531,21 @@ impl EngineCore {
         session: &SessionState,
         stmt: &ValidatedRefreshMaterializedView,
     ) -> Result<RefreshMaterializedViewOutcome, SqlSurfaceError> {
+        // 拒否される主体は書き込みの占有を取らない。権威ある判定は占有の後の `authorize_refresh_in_txn`（Issue #4665）。
+        self.precheck_refresh(None, refresher, session, stmt)?;
         let write_txn = self
             .storage
             .begin_write_txn()
             .map_err(crate::catalog::convert_storage_error)
             .map_err(map_refresh_matview_error)?;
+        let authorized = self.authorize_refresh_in_txn(&write_txn, refresher, session, stmt)?;
         let RefreshBody { outcome, enqueue } = self.refresh_materialized_view_body(
             &write_txn,
             refresher,
             session,
             stmt,
             MatviewTargets::autocommit(),
+            authorized,
         )?;
         // 表単位の世代の bump は本体が同じ txn 内で `bump_table_generation_in_txn` により済ませている（commit は唯一のこの 1 回）。
         #[cfg(feature = "test-sync-points")]
@@ -564,6 +569,7 @@ impl EngineCore {
     /// （autocommit）か Tx を復帰不可にする（Tx）。`enqueue` は他文脈へ印を立てたときだけ `Some`
     /// （Tx は COMMIT の成功後にだけ積む）。Tx 内（`targets` が認可済み）では、実行者の文脈の評価・行ループ・
     /// 最後のカタログ変更後に期限・切断の確認を足す。呼び出し元は write txn の起点と確定済みカタログが一致する状態で呼ぶ。
+    /// `authorized` は同じ write txn での認可の結果（定義と所有者）で、認可を経ずに本体を呼ぶ形は書けない（Issue #4665）。
     pub(super) fn refresh_materialized_view_body(
         &self,
         write_txn: &redb::WriteTransaction,
@@ -571,20 +577,10 @@ impl EngineCore {
         session: &SessionState,
         stmt: &ValidatedRefreshMaterializedView,
         targets: MatviewTargets,
+        authorized: AuthorizedRefresh,
     ) -> Result<RefreshBody, SqlSurfaceError> {
         let in_txn = targets.is_in_txn();
-        let def = match load_refresh_def_in_txn(write_txn, stmt.name()) {
-            Ok(def) => def,
-            Err(CatalogError::ViewNotFound(name)) => {
-                // 表・ビュー・索引と名前空間を共有する。存在すれば種別違い（42809）。
-                return match self.storage.relation_name_exists(&name) {
-                    Ok(true) => Err(SqlSurfaceError::WrongObjectType { name }),
-                    Ok(false) => Err(SqlSurfaceError::UndefinedTable { name }),
-                    Err(e) => Err(map_refresh_matview_error(e)),
-                };
-            }
-            Err(e) => return Err(map_refresh_matview_error(e)),
-        };
+        let (def, owner) = authorized.into_parts();
 
         // CONCURRENTLY の前提検査（TABLE-42 (4)・Issue #1666・#3864）。適格は「実行者の文脈で一意性が
         // 有効な UNIQUE 索引があること」で、読むのは実行者の文脈の状態だけ（他文脈は読まない）。無効・印なしは
@@ -647,6 +643,28 @@ impl EngineCore {
         let plan = self.matview_eval_plan(&def.body_sql)?;
         let cap = plan.cap;
         self.check_matview_body_collations(write_txn, &plan.stmt)?;
+        // 評価の主体は実行者ではなく、実行者のテナントに記録された所有者（Issue #4665）。同期で評価するのは実行者の
+        // 文脈だけなので、所有者も 1 人に決まる（他文脈はジョブがそれぞれのテナントの所有者で評価する）。
+        let subject = self
+            .matview_body_subject_in_txn(
+                write_txn,
+                refresher.tenant_id(),
+                owner,
+                session.time_zone(),
+                &def,
+                &plan.stmt,
+                if stmt.for_restore {
+                    OwnerSelectCheck::SkippedForRestore
+                } else {
+                    OwnerSelectCheck::Required {
+                        executor: Some(session),
+                    }
+                },
+            )
+            .map_err(|e| match e {
+                SubjectError::Catalog(e) => map_refresh_matview_error(e),
+                SubjectError::Denied(e) => e,
+            })?;
 
         let contexts = match targets {
             MatviewTargets::Autocommit(_) => {
@@ -676,7 +694,7 @@ impl EngineCore {
             let rows = self.eval_matview_body_for(
                 write_txn,
                 ctx,
-                session,
+                &subject,
                 &plan,
                 &def.columns,
                 EvalLimits {
@@ -757,8 +775,9 @@ impl EngineCore {
         Ok(())
     }
 
-    /// 本文を文脈 `ctx` の `PolicyContext` で評価し、実体の行値へ変換する。行数が `cap` を超えたら
-    /// `54000`（文脈ごとに数え、合計では数えない）。
+    /// 本文を文脈 `ctx` の `PolicyContext` で、主体 `subject` として評価し、実体の行値へ変換する。行数が `cap` を超えたら
+    /// `54000`（文脈ごとに数え、合計では数えない）。`subject` は `TO <ロール>` のポリシーが見るロールを決める
+    /// （`ctx` のテナントの所有者。`matview_subject`。Issue #4665）。束縛は本関数を抜けるときに戻る。
     ///
     /// `limits.interruptible` が真のとき、行値への変換ループで行ごとに期限・切断を確認する（Issue #3555）。
     /// 呼び出し元は `create_materialized_view_body`（Tx 内の CREATE のみ真）と
@@ -768,16 +787,17 @@ impl EngineCore {
         &self,
         read_txn: &impl crate::storage::read_source::ReadSource,
         ctx: &PolicyContext,
-        creator_session: &SessionState,
+        subject: &BodySubject,
         plan: &EvalPlan,
         columns: &[crate::catalog::ColumnDef],
         limits: EvalLimits,
     ) -> Result<Vec<Vec<Value>>, SqlSurfaceError> {
         let EvalLimits { cap, interruptible } = limits;
         // 評価用セッションは UDF・検索モードを引き継がず（本文は UDF に依存できない）、
-        // 作成者の TimeZone だけを写す。
+        // 主体の TimeZone だけを写す。
+        let _subject = subject.enter();
         let mut eval_session = SessionState::default();
-        eval_session.set_time_zone(creator_session.time_zone().clone());
+        eval_session.set_time_zone(subject.time_zone().clone());
         let outcome = self.execute_read_statement_with_limits(
             ctx,
             &mut eval_session,

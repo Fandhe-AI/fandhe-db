@@ -598,7 +598,7 @@ Issue #3703 の手順へ次の順で接続する。
 | `row_security = off` | 実行者の文脈だけに効く。RLS 有効の表を自分で実体化する実行者は `42501` で、定義・印・他テナントの実体は残らない。他テナントの実体は off でも on でも同じで、各自のポリシーで絞られた行になる | `row_security_off_of_the_executor_*`・`other_tenants_rls_*` | 不要の見立て（オーナー判断: #3632） |
 | 文の期限 | 実行者の評価だけが `57014` で、定義・印は残らず、REFRESH は旧実体のまま。期限切れのスレッドでジョブを流しても他テナントの実体は期限なしと一致する | `statement_deadline_of_the_executor_*` | 不要の見立て（オーナー判断: #3632） |
 | `TimeZone`（TZ 無しの時刻リテラルの束縛） | 実行者の文脈だけが実行者の TimeZone で評価され、他文脈は UTC のまま評価される。同じ本文でも実行者と他テナントで束縛が食い違う（CREATE・REFRESH とも） | `time_zone_of_the_executor_*` | PG17 照合で差あり（下の #4313 の記録）。TimeZone の意味論はオーナー判断待ち（#4313 の選択肢。受け皿は未起票） |
-| 実行者の thread-local を持つスレッドでジョブが走る場合 | 公開 API から作れず未観測。本番は無スコープの専用スレッドで回す。コードの読み取りのみ | なし | #4413 で評価区間に既定値（row_security on・ロール未束縛・UTC）のスコープを張った。テストは `job_binds_literals_by_utc_regardless_of_the_callers_thread_local`・`caller_row_security_and_role_scope_do_not_reach_the_job`。印の TimeZone で束縛するかは未決（#4313 の選択肢） |
+| 実行者の thread-local を持つスレッドでジョブが走る場合 | 公開 API から作れず未観測。本番は無スコープの専用スレッドで回す。コードの読み取りのみ | なし | #4413 で評価区間に既定値（row_security on・ロール未束縛・UTC）のスコープを張った。Issue #4665 で、ロールだけは文脈のテナントに記録された matview の所有者（記録が無ければ未束縛のまま）にした。テストは `job_binds_literals_by_utc_regardless_of_the_callers_thread_local`・`caller_row_security_and_role_scope_do_not_reach_the_job`・`jobs_evaluate_as_the_owner_recorded_for_their_own_tenant`。印の TimeZone で束縛するかは未決（#4313 の選択肢） |
 
 - 受け皿: TimeZone・thread-local の 2 行は #4313。`row_security = off`・文の期限の 2 行は修正不要と決めた（#3632）。修正と実行境界の設計は本 Issue の対象外
 
