@@ -683,8 +683,10 @@ pgjdbc の `TypeInfoCache`（REL42.7.8、`TypeInfoCache.java` の L253-266・L41
 | JOIN の `WHERE` の `OR` の下の整数の比較 | 受理 | `42601` |
 | 派生表と実表を JOIN する文の `$n` の比較相手の列が、文字列系でも整数でもない実表の列（`BOOLEAN` など。1 つの実表だけが持つ列） | 受理 | `42601` |
 | 派生表と実表を JOIN する文の `$n` の比較相手の列名が曖昧 | Parse で `42702` | Parse は成功し、Describe・Execute で `42702` |
-| JOIN の `WHERE` の定数 `false`・`NULL`、括弧の中の `true`・`<列> = NULL`、`<列> < NULL`、`true = true` | 受理 | `42703` |
-| 最上位に `OR` がある JOIN の `WHERE`（後ろの句の `OR` を含む）の `true`・`<列> = NULL` | 受理 | `42601`・`42703` |
+| JOIN の `WHERE` の定数 `false`・`NULL`、`<列> < NULL`、`true = true`、`NULL = <列>` | 受理 | `42703` |
+| `true`・`null` という名前の列（大文字混じりを含む）がある JOIN の `WHERE` の裸の `true`・`<列> = null` | 定数 | 列（`main` と同じ。PostgreSQL と行が違う） |
+| `"null"` という列が無い表の `<列> = "null"`（引用の印が字句段で落ちる位置） | `42703` | 該当なし |
+| JOIN の `WHERE` の `OR` の下の `true`・`<列> = NULL` | 受理 | `42703`（整数の等値を併せ持つと `42601`） |
 | `ON`・結合 DML（`UPDATE ... FROM`・`DELETE ... USING`）・`MERGE` の条件の `true`・`<列> = NULL` | 受理 | `42703`・`42601` |
 | JOIN の `WHERE` の `timestamptz`・`time`・`interval`・`character(n)`・`jsonb`・配列の実表の列の `= NULL` | 該当なし | `42601` |
 | 派生表を含む文の、下の受理位置以外の `$n`（`IN ($n)`・`$n::型`・修飾した派生表の列との比較・単一表を本文に持つ派生表・外側と本文の混在） | 受理 | `42601` |
@@ -692,7 +694,7 @@ pgjdbc の `TypeInfoCache`（REL42.7.8、`TypeInfoCache.java` の L253-266・L41
 | `LIKE $n` へエスケープ文字で終わるパターンを束縛（定数を書いた文も同じ） | 比べる行が無ければ該当なし | `22025` |
 | 派生表を JOIN する文の外側の `WHERE` の、派生表の未修飾の列への `$n` のパラメータ型（`integer`・`character(n)`・`jsonb` の列） | 列の型 | `text` |
 | 同じ位置の `timestamptz` の列・配列の列の `$n` の Describe | 受理 | `22007`・`22P02`（配列の列は値の束縛の実行も `42703`） |
-| 同じ位置の `timestamptz`・`character(n)`・`jsonb`・配列の列への `NULL` の束縛（`main` は `0A000`） | 該当なし | `42601` |
+| 同じ位置の `timestamptz`・`character(n)`・`jsonb`・配列の列への `NULL` の束縛 | 該当なし | `42601` |
 | 同じ `$1` を整数の列と文字列の列の両方と比べる文（本文・外側とも） | Parse で `42883` | 受理（型は `text`） |
 | 受理位置の `$n` を持つ文で、比較相手が文字列系でも整数でもない列 | 受理 | `42601` |
 | `integer` の列の `$n` へ範囲外の整数を束縛（単一表の `$n` も同じ） | `22003` | 該当なし |
@@ -708,23 +710,23 @@ pgjdbc の `TypeInfoCache`（REL42.7.8、`TypeInfoCache.java` の L253-266・L41
 | JOIN の選択リストで比較と `*`・`<別名>.*` を併用 | 受理 | `42601` |
 | JOIN の選択リストの `-<整数>::<型>`（`-5::integer` など、PostgreSQL が値を返す組） | 受理 | `42601` |
 
-- **JOIN の `WHERE` の定数の項**: `SELECT` の JOIN の `WHERE`（派生表の本文を含む）は、最上位の `AND` の要素の
-  裸の `true` と `<列> = NULL` を受理する。`true` は条件を足さない（外部結合の NULL 埋めの行も残る）。`= NULL` は
-  束縛した `NULL` と同じ、どの行にも成立しない条件で、列の解決・権限・RLS は通常どおり掛かる。JOIN を持つ
-  `SELECT` を含む文（`INSERT ... SELECT`・CTAS・`DECLARE`・再帰項・派生表の本文・`MERGE` の source の派生表）でも同じ。引用付きの
-  `"true"`・`"null"` は列名のまま。最上位に `OR` がある `WHERE`、括弧の中、`ON`、結合 DML・`MERGE` は変えない。
-  `false`・裸の `NULL` は、列を持たない不成立の条件を結合の計画が表せないため受理しない。
+- **JOIN の `WHERE` の定数の項**（束縛段の `resolve_bare_words`）: `SELECT` の JOIN の `WHERE`（派生表の本文を含む）の
+  最上位の `AND` の要素で、裸の `true` と `<列> = null` を、同じ名前の列が無いとき（`main` では `42703`）に定数として
+  読む。`true` は条件を足さない（外部結合の NULL 埋めの行も残る）。`= null` は束縛した `NULL` と同じ、どの行にも
+  成立しない条件で、左辺の列の解決・権限・RLS は通常どおり掛かる。JOIN を持つ `SELECT` を含む文
+  （`INSERT ... SELECT`・CTAS・`DECLARE`・再帰項・派生表の本文・`MERGE` の source の派生表）でも同じ。
+  - 列があれば列として読む形を保つ理由: 字句段は引用付きの `"true"`・`"null"` を裸の語と同じトークンに落とす位置が
+    あり、構文段では区別できない。列の有無で分ければ、`main` で成功していた文の行は変わらない。
+  - `OR` の下、`ON`、結合 DML・`MERGE` の条件は変えない。`false`・裸の `NULL` は、列を持たない不成立の条件を
+    結合の計画が表せないため受理しない。
 - **派生表を含む文の `$n`**: 受理位置は、派生表と実表を JOIN する文の外側の `WHERE` の `<実表の列> = $n` と、
   JOIN を本文に持つ派生表 1 つだけの `FROM` の本文の `WHERE` の `<実表の列> = $n`。本文の位置は `TEXT`・
   `VARCHAR` の列の `<実表の列> LIKE $n` を含む（詳細は
   [wire-extended-query-param-binding.md](wire-extended-query-param-binding.md)「Issue #4532 追記」）。
   `NULL` の束縛は該当なし。
   - 版の確認（2026-12-30）: pgjdbc REL42.7.14 の `TypeInfoCache` は外側の位置、`getIndexInfo` は本文の位置に
-    `?` を置く。`getColumns` は本文と外側に `LIKE ?` を置く。SQLAlchemy 2.0.36・2.1.10 の派生表を含む照会は、
-    asyncpg・psycopg では `$n` に型変換（`::VARCHAR` など）が付き、`IN` を使う（psycopg2 は `$n` を送らない）。
-    定数を書いた形が通らないか、`$n` 自体を受理しないため、これらの位置は広げない。受理した位置も、
-    原文そのものは残る形のためまだ通らない（`getIndexInfo` は本文の `WHERE true`・式の項目、`getPrimaryKeys` は
-    本文の式・外側の括弧、どちらもカタログの表）。
+    `?` を置く（psycopg2 は `$n` を送らない）。受理した位置も、原文そのものは残る形のためまだ通らない
+    （`getIndexInfo` は本文の式の項目、`getPrimaryKeys` は本文の式・外側の括弧、どちらもカタログの表）。
   - 残りの位置の版の確認（2026-12-30）: SQLAlchemy 2.0.36 の派生表を持つ照会（制約 2 本・索引 1 本）を
     `compile()` で描画すると、`IN` は整数（OID）の列だけに使う（asyncpg は要素に `::OID` が付き、psycopg は
     付かない）。比較の型変換は `::INTEGER`・`::CHAR`（asyncpg）・`::VARCHAR`（psycopg）など。JOIN の `WHERE` は

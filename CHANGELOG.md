@@ -9,8 +9,8 @@
 
 ### Changed
 
-- JOIN を含む `SELECT` の `WHERE` の最上位の `AND` の要素で、定数 `true` と `<列> = NULL` を受理した。JOIN を本文に持つ派生表の本文の位置では `TEXT`・`VARCHAR` の列の `<列> LIKE $n` も受理する（Issue #4532・SQL-28・WIRE-12 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P9 の実装（#4532）」）。公開 API の変更はない。
-  BREAKING CHANGE: これらの文は `42703`・`42601` から結果を返すようになる。裸の `true`・`null` という名前の列を引用して作った表では、JOIN の `WHERE` の裸の `true`・`<列> = null` はその列でなく定数として読む（PostgreSQL と同じ。成功していた文の行が変わる）。列を指すときは `"true"` のように引用する。
+- JOIN を含む `SELECT` の `WHERE` の最上位の `AND` の要素で、定数 `true` と `<列> = NULL` を受理した。JOIN を本文に持つ派生表の本文の位置では `TEXT`・`VARCHAR` の列の `<列> LIKE $n` も受理する（Issue #4532・SQL-67・WIRE-12 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P9 の実装（#4532）」）。`true`・`null` という名前の列があれば、これまでどおり列として読む。公開 API の変更はない。
+  BREAKING CHANGE: これらの文は `42703`・`42601` から結果を返すようになる。
 - 引用付きの `"current_date"`・`"current_time"`・`"current_timestamp"`・`"localtime"`・`"localtimestamp"` を、常に名前として読む（Issue #4636・SQL-37 ポインタ。範囲と PG17 との差は [datetime-scalar-functions.md](docs/design/datetime-scalar-functions.md)「実装記録（#4636）」）。同じ名前の表・別名・列は、SCHEMA 配下の表の作成と PL/pgSQL の変数名を含めて、ほかの名前と同じく扱う。裸の 5 語の読み方（値の位置は値、`GROUP BY`・`DISTINCT`・JOIN・`UPDATE ... FROM`・`MERGE` などの列名だけが入る位置は同名の列）は変えない。
   BREAKING CHANGE: 引用付きの名前が今日の日時の値として読まれていた文の結果が変わる（集合演算の枝・`UPDATE ... FROM`・`MERGE` の代入などは、同名の列を読む）。
   BREAKING CHANGE: 関数の本体などの保存済みの定義に引用付きの 5 語を書いていた場合も、開き直すと名前として読む。同名の列が無ければ、今日の値を返さず `42703` などになる。今日の値が要る定義は、引用を外して作り直す。

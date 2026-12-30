@@ -281,6 +281,87 @@ fn like_parameters_outside_the_accepted_positions_stay_unsupported() {
     }
 }
 
+/// 本文の `LIKE $n` の列の有無は `=` と同じく定数を書いた文の応答になり、権限の無いロールと他テナントに
+/// `=` で分からないことを見せない。
+#[test]
+fn like_parameters_reveal_no_more_than_equality() {
+    let (core, _g) = world("sql4532-like-leak");
+    let mut operator = session_for("alice");
+    operator.allow_ddl();
+    for sql in ["CREATE ROLE ra", "CREATE ROLE rb"] {
+        let out = verdict(&core.execute_sql_in_session(&ctx("alice"), &mut operator, sql));
+        assert!(!out.contains('|'), "{sql}: {out}");
+    }
+    let respond = |tenant: &str, role: bool, sql: &str| {
+        let mut session = session_for(tenant);
+        if role {
+            session = SessionState::default();
+            assert!(session.bind_resolution_tenant("alice"));
+            session.bind_role_ids(2, 2);
+        }
+        let out = core.parse_sql_prepared(sql).and_then(|prepared| {
+            core.describe_prepared_in_session(&session, &prepared)?;
+            let parsed = core.bind_prepared(&prepared, &[Some(b"x".to_vec())])?;
+            core.execute_parsed_in_session(&ctx(tenant), &mut session, &parsed)
+        });
+        verdict(&out)
+    };
+    let sql = |w: &str| {
+        format!("SELECT t.id FROM (SELECT c.id AS id FROM ka AS c JOIN kb AS b ON c.id = b.aid WHERE {w}) AS t")
+    };
+    for (tenant, role) in [("bob", false), ("carol", false), ("alice", true)] {
+        for column in ["c.s", "c.nosuch"] {
+            assert_eq!(
+                respond(tenant, role, &sql(&format!("{column} LIKE $1"))),
+                respond(tenant, role, &sql(&format!("{column} = $1"))),
+                "{tenant} {role} {column}"
+            );
+        }
+    }
+}
+
+/// 本文の `LIKE $n` の列の有無は `=` と同じ応答になり、権限の無いロールと他テナントに `=` で
+/// 分からないことを見せない。
+#[test]
+fn like_parameters_reveal_no_more_than_equality() {
+    let (core, _g) = world("sql4532-like-leak");
+    let mut operator = session_for("alice");
+    operator.allow_ddl();
+    for sql in ["CREATE ROLE ra", "CREATE ROLE rb"] {
+        let out = verdict(&core.execute_sql_in_session(&ctx("alice"), &mut operator, sql));
+        assert!(!out.contains('|'), "{sql}: {out}");
+    }
+    let respond = |tenant: &str, role: bool, sql: &str| {
+        let mut session = session_for(tenant);
+        if role {
+            session = SessionState::default();
+            assert!(session.bind_resolution_tenant("alice"));
+            session.bind_role_ids(2, 2);
+        }
+        let out = core.parse_sql_prepared(sql).and_then(|prepared| {
+            core.describe_prepared_in_session(&session, &prepared)?;
+            let parsed = core.bind_prepared(&prepared, &[Some(b"x".to_vec())])?;
+            core.execute_parsed_in_session(&ctx(tenant), &mut session, &parsed)
+        });
+        verdict(&out)
+    };
+    let sql = |w: &str| {
+        format!(
+            "SELECT t.id FROM (SELECT c.id AS id FROM ka AS c JOIN kb AS b ON c.id = b.aid \
+             WHERE {w}) AS t"
+        )
+    };
+    for (tenant, role) in [("bob", false), ("carol", false), ("alice", true)] {
+        for column in ["c.s", "c.nosuch"] {
+            assert_eq!(
+                respond(tenant, role, &sql(&format!("{column} LIKE $1"))),
+                respond(tenant, role, &sql(&format!("{column} = $1"))),
+                "{tenant} {role} {column}"
+            );
+        }
+    }
+}
+
 /// 定数の項を併用しても、読み取り権限と RLS は変わらない。
 #[test]
 fn constant_conjuncts_keep_privileges_and_row_policies() {
@@ -347,6 +428,26 @@ fn constant_conjuncts_keep_privileges_and_row_policies() {
         assert!(out.starts_with("42501|"), "{out}");
     }
     as_owner(&mut owner, "GRANT SELECT ON ka TO rb");
+    // 列単位の権限だけのロールも、定数の項の語を列として数えない。
+    as_owner(&mut owner, "REVOKE SELECT ON ka FROM rb");
+    as_owner(&mut owner, "GRANT SELECT (id, s) ON ka TO rb");
+    assert_eq!(
+        as_reader(&joined("JOIN", "WHERE true")),
+        "rows [[SignedInteger(1), SignedInteger(2)]]"
+    );
+    assert_eq!(as_reader(&joined("JOIN", "WHERE a.s = NULL")), "rows []");
+    let out = as_reader(&joined("JOIN", "WHERE a.k = NULL"));
+    assert!(out.starts_with("42501|"), "{out}");
+    // 列単位の権限だけのロールも、定数の項の語を列として数えない。
+    as_owner(&mut owner, "REVOKE SELECT ON ka FROM rb");
+    as_owner(&mut owner, "GRANT SELECT (id, s) ON ka TO rb");
+    assert_eq!(
+        as_reader(&joined("JOIN", "WHERE true")),
+        "rows [[SignedInteger(1), SignedInteger(2)]]"
+    );
+    assert_eq!(as_reader(&joined("JOIN", "WHERE a.s = NULL")), "rows []");
+    let out = as_reader(&joined("JOIN", "WHERE a.k = NULL"));
+    assert!(out.starts_with("42501|"), "{out}");
     // 他テナントは定数の項の有無で応答が変わらない。
     for tenant in ["bob", "carol"] {
         let on = |sql: &str| {

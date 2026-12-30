@@ -132,21 +132,29 @@ Q FETCH ALL FROM cur2
 # JOIN を本文に持つ派生表を source にする結合 DML。
 Q CREATE TABLE ke4532 (id integer primary key, s text)
 Q INSERT INTO ke4532 (id, s) VALUES (1, 'x'), (2, 'x'), (3, 'x')
-Q UPDATE ke4532 SET s = 'u' FROM (SELECT a.id AS sid FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid WHERE true) AS s WHERE ke4532.id = s.sid
+Q UPDATE ke4532 SET s = 'u' FROM (SELECT a.id AS sid FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid WHERE true AND b.id = 3) AS s WHERE ke4532.id = s.sid
 Q SELECT id, s FROM ke4532 ORDER BY id
-Q MERGE INTO ke4532 AS t USING (SELECT a.id AS sid FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid WHERE true) AS s ON t.id = s.sid WHEN MATCHED THEN UPDATE SET s = 'm'
+Q MERGE INTO ke4532 AS t USING (SELECT a.id AS sid FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid WHERE true AND b.id = 3) AS s ON t.id = s.sid WHEN MATCHED THEN UPDATE SET s = 'm'
 Q SELECT id, s FROM ke4532 ORDER BY id
-Q DELETE FROM ke4532 USING (SELECT a.id AS sid FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid WHERE true) AS s WHERE ke4532.id = s.sid AND ke4532.id = 999
+Q DELETE FROM ke4532 USING (SELECT a.id AS sid FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid WHERE true AND b.id = 3) AS s WHERE ke4532.id = s.sid AND ke4532.id = 999
 Q UPDATE ke4532 SET s = 'u' FROM (SELECT a.id AS sid FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid WHERE a.s = NULL) AS s WHERE ke4532.id = s.sid
 Q SELECT id, s FROM ke4532 ORDER BY id
 Q MERGE INTO ke4532 AS t USING (SELECT a.id AS sid FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid WHERE a.s = NULL) AS s ON t.id = s.sid WHEN MATCHED THEN UPDATE SET s = 'm'
 Q SELECT id, s FROM ke4532 ORDER BY id
 Q DELETE FROM ke4532 USING (SELECT a.id AS sid FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid WHERE a.s = NULL) AS s WHERE ke4532.id = s.sid AND ke4532.id = 999
 # "null" という名前の列の裸の null。
-Q SELECT q.id FROM kq4532 AS q JOIN ka4532 AS a ON a.id = q.id WHERE q.id = null
 Q CREATE TABLE kn4532 (id integer primary key, s text, "null" text)
 Q INSERT INTO kn4532 (id, s, "null") VALUES (1, 'x', 'x')
 Q SELECT q.id FROM kn4532 AS q JOIN ka4532 AS a ON a.id = q.id WHERE q.s = null ORDER BY 1
+# 引用付きの語・大文字混じりの語の列（列の読み方は変えない）。
+Q CREATE TABLE kz4532 (id integer primary key, s text, "TRUE" boolean, "Null" text)
+Q INSERT INTO kz4532 (id, s, "TRUE", "Null") VALUES (1, 'public', false, 'public'), (2, 'other', true, 'other')
+Q SELECT q.id FROM kz4532 AS q JOIN ka4532 AS a ON a.id = q.id WHERE "TRUE"
+Q SELECT q.id FROM kz4532 AS q JOIN ka4532 AS a ON a.id = q.id WHERE "TRUE" ORDER BY q.id
+Q SELECT q.id FROM kz4532 AS q JOIN ka4532 AS a ON a.id = q.id WHERE "TRUE" LIMIT 5
+Q SELECT q.id FROM kz4532 AS q JOIN ka4532 AS a ON a.id = q.id WHERE "TRUE" FOR UPDATE
+Q SELECT q.id FROM kz4532 AS q JOIN ka4532 AS a ON a.id = q.id WHERE q.s = "Null" ORDER BY q.id
+Q SELECT q.id FROM kz4532 AS q JOIN ka4532 AS a ON a.id = q.id WHERE q.s = "null" ORDER BY q.id
 # = NULL の型ごと。
 Q CREATE TYPE ke4532_t AS ENUM ('a')
 Q CREATE TABLE kv0_4532 (id integer primary key, x real)
@@ -233,7 +241,7 @@ B s2p1 s2 \N
 E s2p1
 S
 # LIKE $n（pgjdbc getColumns の本文の LIKE ? の位置を縮めた形）。
-P s3 SELECT t.cs, t.bs FROM (SELECT c.s AS cs, b.s AS bs FROM ka4532 AS c JOIN kb4532 AS b ON c.id = b.aid WHERE c.s LIKE $1) AS t ORDER BY cs, bs
+P s3 SELECT t.cid, t.bid FROM (SELECT c.id AS cid, b.id AS bid FROM ka4532 AS c JOIN kb4532 AS b ON c.id = b.aid WHERE c.s LIKE $1) AS t ORDER BY cid, bid
 D S s3
 S
 B s3p0 s3 p%
@@ -254,7 +262,7 @@ S
 B s3p5 s3 \N
 E s3p5
 S
-P s4 SELECT t.cs, t.bs FROM (SELECT c.s AS cs, b.s AS bs FROM ka4532 AS c LEFT JOIN kb4532 AS b ON c.id = b.aid WHERE c.s LIKE $1) AS t ORDER BY cs, bs
+P s4 SELECT t.cid, t.bid FROM (SELECT c.id AS cid, b.id AS bid FROM ka4532 AS c LEFT JOIN kb4532 AS b ON c.id = b.aid WHERE c.s LIKE $1) AS t ORDER BY cid, bid
 D S s4
 S
 B s4p0 s4 p%
@@ -275,7 +283,7 @@ S
 B s4p5 s4 \N
 E s4p5
 S
-P s5 SELECT t.cs, t.bs FROM (SELECT c.s AS cs, b.s AS bs FROM ka4532 AS c RIGHT JOIN kb4532 AS b ON c.id = b.aid WHERE c.s LIKE $1) AS t ORDER BY cs, bs
+P s5 SELECT t.cid, t.bid FROM (SELECT c.id AS cid, b.id AS bid FROM ka4532 AS c RIGHT JOIN kb4532 AS b ON c.id = b.aid WHERE c.s LIKE $1) AS t ORDER BY cid, bid
 D S s5
 S
 B s5p0 s5 p%
@@ -296,7 +304,7 @@ S
 B s5p5 s5 \N
 E s5p5
 S
-P s6 SELECT t.cs, t.bs FROM (SELECT c.s AS cs, b.s AS bs FROM ka4532 AS c FULL JOIN kb4532 AS b ON c.id = b.aid WHERE c.s LIKE $1) AS t ORDER BY cs, bs
+P s6 SELECT t.cid, t.bid FROM (SELECT c.id AS cid, b.id AS bid FROM ka4532 AS c FULL JOIN kb4532 AS b ON c.id = b.aid WHERE c.s LIKE $1) AS t ORDER BY cid, bid
 D S s6
 S
 B s6p0 s6 p%
@@ -317,7 +325,7 @@ S
 B s6p5 s6 \N
 E s6p5
 S
-P s7 SELECT * FROM (SELECT b.aid AS ba, b.s AS bs FROM kb4532 AS b JOIN ka4532 AS c ON c.id = b.aid WHERE c.v LIKE $1) AS d ORDER BY ba, bs
+P s7 SELECT * FROM (SELECT b.aid AS ba, b.id AS bid FROM kb4532 AS b JOIN ka4532 AS c ON c.id = b.aid WHERE c.v LIKE $1) AS d ORDER BY ba, bid
 D S s7
 S
 B s7p0 s7 p%
@@ -329,7 +337,7 @@ S
 B s7p2 s7 \N
 E s7p2
 S
-P s8 SELECT * FROM (SELECT b.aid AS ba, b.s AS bs FROM kb4532 AS b JOIN ka4532 AS c ON c.id = b.aid WHERE c.s LIKE $1 AND b.s LIKE $2) AS d ORDER BY ba, bs
+P s8 SELECT * FROM (SELECT b.aid AS ba, b.id AS bid FROM kb4532 AS b JOIN ka4532 AS c ON c.id = b.aid WHERE c.s LIKE $1 AND b.s LIKE $2) AS d ORDER BY ba, bid
 D S s8
 S
 B s8p0 s8 p% a
@@ -344,7 +352,7 @@ S
 B s8p3 s8 \N a
 E s8p3
 S
-P s9 SELECT * FROM (SELECT b.aid AS ba, b.s AS bs FROM kb4532 AS b JOIN ka4532 AS c ON c.id = b.aid WHERE c.s LIKE $1 AND c.s = $1) AS d ORDER BY ba, bs
+P s9 SELECT * FROM (SELECT b.aid AS ba, b.id AS bid FROM kb4532 AS b JOIN ka4532 AS c ON c.id = b.aid WHERE c.s LIKE $1 AND c.s = $1) AS d ORDER BY ba, bid
 D S s9
 S
 B s9p0 s9 public

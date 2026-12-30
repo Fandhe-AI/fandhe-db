@@ -90,6 +90,16 @@ fn extended_query_binds_a_param_in_a_join_body_like_the_literal_form() {
     assert_eq!(null.tag, "SELECT 0");
 }
 
+fn bind_text(value: &str) -> Vec<u8> {
+    let mut body = vec![0u8, 0u8];
+    body.extend_from_slice(&0i16.to_be_bytes());
+    body.extend_from_slice(&1i16.to_be_bytes());
+    body.extend_from_slice(&(value.len() as i32).to_be_bytes());
+    body.extend_from_slice(value.as_bytes());
+    body.extend_from_slice(&0i16.to_be_bytes());
+    body
+}
+
 /// 定数の項（`true`・`= NULL`）と `LIKE $n` の wire 越しの応答。`LIKE` のパラメータ型は `text`。
 #[test]
 fn extended_query_binds_like_with_constant_conjuncts_like_the_literal_form() {
@@ -100,12 +110,25 @@ fn extended_query_binds_like_with_constant_conjuncts_like_the_literal_form() {
     let literal = simple(&mut s, &sql.replace("$1", "'j%'"));
     assert_eq!(literal.sqlstate, None, "{literal:?}");
     assert_eq!(literal.rows.len(), 2, "{literal:?}");
-    send(&mut s, b'P', &parse_msg("", sql));
-    send(&mut s, b'D', &describe_msg(b'S', ""));
-    send(&mut s, b'S', b"");
-    let described = collect(&mut s);
-    assert_eq!(described.sqlstate, None, "{described:?}");
-    assert_eq!(described.param_oids, Some(vec![25]));
+    // 未指定は text、宣言した型はその型を公告する（pgjdbc の `setString` は 1043 か未指定）。
+    for (declared, described_oid) in [(0, 25), (25, 25), (1043, 1043)] {
+        send(&mut s, b'P', &parse_declared(sql, declared));
+        send(&mut s, b'D', &describe_msg(b'S', ""));
+        send(&mut s, b'S', b"");
+        let described = collect(&mut s);
+        assert_eq!(described.sqlstate, None, "{described:?}");
+        assert_eq!(described.param_oids, Some(vec![described_oid]));
+        send(&mut s, b'P', &parse_declared(sql, declared));
+        send(&mut s, b'B', &bind_text("j%"));
+        send(&mut s, b'E', &execute_body("", 0));
+        send(&mut s, b'S', b"");
+        let out = collect(&mut s);
+        assert_eq!(
+            (out.sqlstate, out.rows),
+            (None, literal.rows.clone()),
+            "{declared}"
+        );
+    }
     let ext = extended(&mut s, sql, &["j%"]);
     assert_eq!(
         (ext.sqlstate, ext.rows, ext.tag),

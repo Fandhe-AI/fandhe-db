@@ -12077,14 +12077,13 @@ impl EngineCore {
                             column,
                             like,
                         } if *like => {
-                            // `LIKE` は、比較相手の候補がすべて実表の `TEXT`・`VARCHAR` の列と確かめられる
-                            // 場合だけ受理する（列を引けない位置・ほかの型は拒否する）。パターンの型は `text`。
-                            let mut hits = tables
+                            // `LIKE` は本文の実表の列の位置だけで、候補に `TEXT`・`VARCHAR` でない列があれば
+                            // 拒否する。列を引けない名前は `=` と同じく束縛段に任せ（定数を書いた文と同じ
+                            // 応答。権限の無いロールに列の有無を見せない）、パターンの型は `text`。
+                            let text_only = tables
                                 .iter()
                                 .filter_map(|t| column_type(t, column))
-                                .peekable();
-                            let text_only = hits.peek().is_some()
-                                && hits.all(|t| {
+                                .all(|t| {
                                     matches!(
                                         t,
                                         PreparedParamType::Column(ColumnMeta::Scalar {

@@ -1251,6 +1251,7 @@ mod tests {
             projection,
             column_aliases: Vec::new(),
             where_clause: where_clause.map(Box::new),
+            where_bare_words: false,
             order_by: Vec::new(),
             aggregate: None,
             limit: Some(limit),
@@ -1864,6 +1865,7 @@ mod tests {
         insert_row(&storage, "r", &ctx, 0, "y");
 
         let validated = ValidatedJoin {
+            where_bare_words: false,
             where_clause: Some(Box::new(JoinWhereExpr::Leaf(
                 JoinWherePredicate::Equality {
                     column: ColumnRef::qualified("r", "tag"),
@@ -1925,6 +1927,7 @@ mod tests {
             projection: JoinProjection::Columns(vec![ColumnRef::qualified("l", "tag")]),
             column_aliases: Vec::new(),
             where_clause: None,
+            where_bare_words: false,
             order_by: Vec::new(),
             aggregate: None,
             limit: Some(10),

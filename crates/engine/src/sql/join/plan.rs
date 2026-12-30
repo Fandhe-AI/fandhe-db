@@ -694,6 +694,46 @@ pub(super) fn flatten_conjuncts<'e>(expr: &'e JoinWhereExpr, out: &mut Vec<&'e J
     }
 }
 
+/// `SELECT` の JOIN の WHERE の最上位の `AND` で、裸の `true` と `<列> = null` を定数として読み直す
+/// （[`build_plan`] が列の解決の前に呼ぶ）。
+///
+/// 字句段は引用付きの語を裸の語と区別できない位置があるため、同じ名前の列があれば列の読み方を保ち、
+/// 無いとき（`42703` になる文）だけ定数にする。`true` は条件を除き、`= null` はどの行にも成立しない
+/// `<列> < <列>` にする。後者は等値と同じく strict なので外部結合の簡約は値を比べる文と変わらず、
+/// 左辺の列の解決・権限・RLS も通常の葉と同じに掛かる。
+fn resolve_bare_words(
+    expr: &JoinWhereExpr,
+    scope: &JoinScope<'_>,
+) -> Result<JoinWhereExpr, SqlSurfaceError> {
+    let is_word = |column: &ColumnRef, word: &str| {
+        column.qualifier().is_none()
+            && column.name().eq_ignore_ascii_case(word)
+            && matches!(scope.resolve(column), Err(e) if e.wire_code() == "42703")
+    };
+    let mut conjuncts: Vec<&JoinWhereExpr> = Vec::new();
+    flatten_conjuncts(expr, &mut conjuncts);
+    let mut out = Vec::with_capacity(conjuncts.len());
+    for c in conjuncts {
+        match c {
+            JoinWhereExpr::Leaf(JoinWherePredicate::BoolColumn { column })
+                if is_word(column, "true") => {}
+            JoinWhereExpr::Leaf(JoinWherePredicate::ColumnCompare {
+                lhs,
+                op: BinOp::Eq,
+                rhs,
+            }) if is_word(rhs, "null") => {
+                out.push(JoinWhereExpr::Leaf(JoinWherePredicate::ColumnCompare {
+                    lhs: lhs.clone(),
+                    op: BinOp::Lt,
+                    rhs: lhs.clone(),
+                }));
+            }
+            other => out.push(other.clone()),
+        }
+    }
+    Ok(JoinWhereExpr::And(out))
+}
+
 pub(super) fn leaf_to_where(
     pred: &JoinWherePredicate,
     name: String,
@@ -1231,7 +1271,11 @@ pub(super) fn build_plan<'a>(
     // WHERE: conjunct ごとに外部結合を簡約し、プッシュダウンか残余へ振り分ける。
     let mut pushdown: Vec<Vec<WherePredicate>> = relations.iter().map(|_| Vec::new()).collect();
     let mut residual: Vec<ResNode> = Vec::new();
-    if let Some(where_clause) = &validated.where_clause {
+    let bare_words = match &validated.where_clause {
+        Some(w) if validated.where_bare_words => Some(resolve_bare_words(w, &b.scope)?),
+        _ => None,
+    };
+    if let Some(where_clause) = bare_words.as_ref().or(validated.where_clause.as_deref()) {
         let mut conjuncts: Vec<&JoinWhereExpr> = Vec::new();
         flatten_conjuncts(where_clause, &mut conjuncts);
         // 列参照エラー（未知列・曖昧列・未知修飾子）を、振り分けより前にすべて確定させる。
