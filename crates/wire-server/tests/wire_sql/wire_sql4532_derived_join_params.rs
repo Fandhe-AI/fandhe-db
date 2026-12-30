@@ -89,3 +89,40 @@ fn extended_query_binds_a_param_in_a_join_body_like_the_literal_form() {
     assert!(null.rows.is_empty(), "{null:?}");
     assert_eq!(null.tag, "SELECT 0");
 }
+
+/// 定数の項（`true`・`= NULL`）と `LIKE $n` の wire 越しの応答。`LIKE` のパラメータ型は `text`。
+#[test]
+fn extended_query_binds_like_with_constant_conjuncts_like_the_literal_form() {
+    let (addr, _g) = setup("wire-sql4532-like");
+    let mut s = connect(addr, "alice");
+    let sql = "SELECT t.dl FROM (SELECT x.lang AS dl FROM docs x JOIN docs y USING (id) \
+               WHERE true AND x.lang LIKE $1) AS t ORDER BY dl";
+    let literal = simple(&mut s, &sql.replace("$1", "'j%'"));
+    assert_eq!(literal.sqlstate, None, "{literal:?}");
+    assert_eq!(literal.rows.len(), 2, "{literal:?}");
+    send(&mut s, b'P', &parse_msg("", sql));
+    send(&mut s, b'D', &describe_msg(b'S', ""));
+    send(&mut s, b'S', b"");
+    let described = collect(&mut s);
+    assert_eq!(described.sqlstate, None, "{described:?}");
+    assert_eq!(described.param_oids, Some(vec![25]));
+    let ext = extended(&mut s, sql, &["j%"]);
+    assert_eq!(
+        (ext.sqlstate, ext.rows, ext.tag),
+        (None, literal.rows, literal.tag)
+    );
+
+    send(&mut s, b'P', &parse_msg("", sql));
+    send(&mut s, b'B', &bind_null());
+    send(&mut s, b'E', &execute_body("", 0));
+    send(&mut s, b'S', b"");
+    let null = collect(&mut s);
+    assert_eq!((null.sqlstate, null.tag.as_str()), (None, "SELECT 0"));
+
+    let null_equality = simple(
+        &mut s,
+        "SELECT d.id FROM docs d JOIN docs e USING (id) WHERE d.lang = NULL",
+    );
+    assert_eq!(null_equality.sqlstate, None, "{null_equality:?}");
+    assert_eq!(null_equality.tag, "SELECT 0");
+}

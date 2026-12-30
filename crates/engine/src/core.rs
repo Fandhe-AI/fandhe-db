@@ -12072,7 +12072,36 @@ impl EngineCore {
                         }
                         // Issue #4532: 文字列系と整数の列だけを受理する。列を引けない場合は `Text` とし、
                         // エラーは束縛段に任せる。
-                        ParamPosition::DerivedJoinColumn { tables, column } => {
+                        ParamPosition::DerivedJoinColumn {
+                            tables,
+                            column,
+                            like,
+                        } if *like => {
+                            // `LIKE` は、比較相手の候補がすべて実表の `TEXT`・`VARCHAR` の列と確かめられる
+                            // 場合だけ受理する（列を引けない位置・ほかの型は拒否する）。パターンの型は `text`。
+                            let mut hits = tables
+                                .iter()
+                                .filter_map(|t| column_type(t, column))
+                                .peekable();
+                            let text_only = hits.peek().is_some()
+                                && hits.all(|t| {
+                                    matches!(
+                                        t,
+                                        PreparedParamType::Column(ColumnMeta::Scalar {
+                                            ty: crate::catalog::ColumnType::Text
+                                                | crate::catalog::ColumnType::Varchar(_),
+                                            ..
+                                        })
+                                    )
+                                });
+                            if !text_only {
+                                return Err(SqlSurfaceError::unsupported(
+                                    "LIKE parameters in a derived table are supported only for text and varchar columns",
+                                ));
+                            }
+                            (None, Some(ParamContextKind::Operator))
+                        }
+                        ParamPosition::DerivedJoinColumn { tables, column, .. } => {
                             // 同じ列名を持つ実表が複数あるのは、`USING`／`NATURAL` の統合列（型は一致する
                             // 必要がある）か、曖昧な参照。型が全て同じならその型を採り、曖昧さの判定
                             // （`42702`）は束縛段に任せる。型が食い違えば `Text`。

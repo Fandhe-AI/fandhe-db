@@ -4957,3 +4957,12 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - `std::thread::scope` の `spawn`（`replication.rs` の送信ループ、engine の並列検索・HNSW）は、生成の
   失敗で panic する。失敗時の後始末が箇所ごとに要るため、本 Issue では変えていない。
 - 依存・`unsafe`・公開 API・応答・CI の変更なし。
+
+## Issue #4532: JOIN の `WHERE` の定数の項と `LIKE $n`（SQL-28・WIRE-12 ポインタ）
+
+- `SELECT` の JOIN の `WHERE` の最上位の `AND` の要素で、裸の `true` と `<列> = NULL` を受理する
+  （`sql/allowlist.rs` の `parse_join_where_constant`）。`true` は木から除き、`= NULL` は束縛した NULL と同じ葉にする。
+- 派生表の本文の受理位置は `<実表の列> LIKE $n` を加える（`TEXT`・`VARCHAR` の列だけ）。
+- テスト: `sql_t40_up/sql4532_join_constants.rs`・`wire_sql/wire_sql4532_derived_join_params.rs`。PG17 照合:
+  `scripts/pg17_compare/array_upper_series/join_constants.scn`。
+- 記録先: `system-catalog-tenant-boundary.md`「P9 の実装（#4532）」。

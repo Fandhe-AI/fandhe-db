@@ -1,0 +1,463 @@
+# Issue #4532: JOIN を含む SELECT の WHERE の定数 true・<列> = NULL（pgjdbc の `WHERE true AND ...` の形）と、派生表を含む文の LIKE $n。
+Q CREATE TABLE ka4532 (id integer primary key, k integer, s text, v varchar(8), f boolean)
+Q CREATE TABLE kb4532 (id integer primary key, aid integer, s text)
+Q INSERT INTO ka4532 (id, k, s, v, f) VALUES (1, 10, 'public', 'pub', true), (2, -20, 'other', 'oth', false), (3, 30, 'p%x', 'p_', null)
+Q INSERT INTO kb4532 (id, aid, s) VALUES (1, 1, 'a'), (2, 1, 'b'), (3, 2, 'a'), (4, 9, 'z')
+# 定数 true は該当の条件を書かないのと同じ（外部結合の NULL 埋めの行も残る）。
+Q SELECT a.id, b.id FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid WHERE true ORDER BY a.id, b.id
+Q SELECT a.id, b.id FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid WHERE TRUE AND a.id = 1 ORDER BY a.id, b.id
+Q SELECT a.id, b.id FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid WHERE a.s = 'other' AND true ORDER BY a.id, b.id
+Q SELECT a.id, b.id FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid WHERE true AND b.s = 'a' ORDER BY a.id, b.id
+Q SELECT a.id, b.id FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid WHERE true AND true ORDER BY a.id, b.id
+Q SELECT a.id, b.id FROM ka4532 AS a LEFT JOIN kb4532 AS b ON a.id = b.aid WHERE true ORDER BY a.id, b.id
+Q SELECT a.id, b.id FROM ka4532 AS a LEFT JOIN kb4532 AS b ON a.id = b.aid WHERE TRUE AND a.id = 1 ORDER BY a.id, b.id
+Q SELECT a.id, b.id FROM ka4532 AS a LEFT JOIN kb4532 AS b ON a.id = b.aid WHERE a.s = 'other' AND true ORDER BY a.id, b.id
+Q SELECT a.id, b.id FROM ka4532 AS a LEFT JOIN kb4532 AS b ON a.id = b.aid WHERE true AND b.s = 'a' ORDER BY a.id, b.id
+Q SELECT a.id, b.id FROM ka4532 AS a LEFT JOIN kb4532 AS b ON a.id = b.aid WHERE true AND true ORDER BY a.id, b.id
+Q SELECT a.id, b.id FROM ka4532 AS a RIGHT JOIN kb4532 AS b ON a.id = b.aid WHERE true ORDER BY a.id, b.id
+Q SELECT a.id, b.id FROM ka4532 AS a RIGHT JOIN kb4532 AS b ON a.id = b.aid WHERE TRUE AND a.id = 1 ORDER BY a.id, b.id
+Q SELECT a.id, b.id FROM ka4532 AS a RIGHT JOIN kb4532 AS b ON a.id = b.aid WHERE a.s = 'other' AND true ORDER BY a.id, b.id
+Q SELECT a.id, b.id FROM ka4532 AS a RIGHT JOIN kb4532 AS b ON a.id = b.aid WHERE true AND b.s = 'a' ORDER BY a.id, b.id
+Q SELECT a.id, b.id FROM ka4532 AS a RIGHT JOIN kb4532 AS b ON a.id = b.aid WHERE true AND true ORDER BY a.id, b.id
+Q SELECT a.id, b.id FROM ka4532 AS a FULL JOIN kb4532 AS b ON a.id = b.aid WHERE true ORDER BY a.id, b.id
+Q SELECT a.id, b.id FROM ka4532 AS a FULL JOIN kb4532 AS b ON a.id = b.aid WHERE TRUE AND a.id = 1 ORDER BY a.id, b.id
+Q SELECT a.id, b.id FROM ka4532 AS a FULL JOIN kb4532 AS b ON a.id = b.aid WHERE a.s = 'other' AND true ORDER BY a.id, b.id
+Q SELECT a.id, b.id FROM ka4532 AS a FULL JOIN kb4532 AS b ON a.id = b.aid WHERE true AND b.s = 'a' ORDER BY a.id, b.id
+Q SELECT a.id, b.id FROM ka4532 AS a FULL JOIN kb4532 AS b ON a.id = b.aid WHERE true AND true ORDER BY a.id, b.id
+# <列> = NULL は 3 値論理で 0 行（どの結合でも NULL 埋めの行を含めて残らない）。
+Q SELECT a.id, b.id FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid WHERE a.s = NULL ORDER BY a.id, b.id
+Q SELECT a.id, b.id FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid WHERE b.s = null ORDER BY a.id, b.id
+Q SELECT a.id, b.id FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid WHERE a.id = NULL ORDER BY a.id, b.id
+Q SELECT a.id, b.id FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid WHERE true AND b.aid = NULL ORDER BY a.id, b.id
+Q SELECT a.id, b.id FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid WHERE a.k = 10 AND b.s = NULL ORDER BY a.id, b.id
+Q SELECT a.id, b.id FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid WHERE a.f = NULL AND true ORDER BY a.id, b.id
+Q SELECT a.id, b.id FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid WHERE a.v = NULL ORDER BY a.id, b.id
+Q SELECT a.id, b.id FROM ka4532 AS a LEFT JOIN kb4532 AS b ON a.id = b.aid WHERE a.s = NULL ORDER BY a.id, b.id
+Q SELECT a.id, b.id FROM ka4532 AS a LEFT JOIN kb4532 AS b ON a.id = b.aid WHERE b.s = null ORDER BY a.id, b.id
+Q SELECT a.id, b.id FROM ka4532 AS a LEFT JOIN kb4532 AS b ON a.id = b.aid WHERE a.id = NULL ORDER BY a.id, b.id
+Q SELECT a.id, b.id FROM ka4532 AS a LEFT JOIN kb4532 AS b ON a.id = b.aid WHERE true AND b.aid = NULL ORDER BY a.id, b.id
+Q SELECT a.id, b.id FROM ka4532 AS a LEFT JOIN kb4532 AS b ON a.id = b.aid WHERE a.k = 10 AND b.s = NULL ORDER BY a.id, b.id
+Q SELECT a.id, b.id FROM ka4532 AS a LEFT JOIN kb4532 AS b ON a.id = b.aid WHERE a.f = NULL AND true ORDER BY a.id, b.id
+Q SELECT a.id, b.id FROM ka4532 AS a LEFT JOIN kb4532 AS b ON a.id = b.aid WHERE a.v = NULL ORDER BY a.id, b.id
+Q SELECT a.id, b.id FROM ka4532 AS a RIGHT JOIN kb4532 AS b ON a.id = b.aid WHERE a.s = NULL ORDER BY a.id, b.id
+Q SELECT a.id, b.id FROM ka4532 AS a RIGHT JOIN kb4532 AS b ON a.id = b.aid WHERE b.s = null ORDER BY a.id, b.id
+Q SELECT a.id, b.id FROM ka4532 AS a RIGHT JOIN kb4532 AS b ON a.id = b.aid WHERE a.id = NULL ORDER BY a.id, b.id
+Q SELECT a.id, b.id FROM ka4532 AS a RIGHT JOIN kb4532 AS b ON a.id = b.aid WHERE true AND b.aid = NULL ORDER BY a.id, b.id
+Q SELECT a.id, b.id FROM ka4532 AS a RIGHT JOIN kb4532 AS b ON a.id = b.aid WHERE a.k = 10 AND b.s = NULL ORDER BY a.id, b.id
+Q SELECT a.id, b.id FROM ka4532 AS a RIGHT JOIN kb4532 AS b ON a.id = b.aid WHERE a.f = NULL AND true ORDER BY a.id, b.id
+Q SELECT a.id, b.id FROM ka4532 AS a RIGHT JOIN kb4532 AS b ON a.id = b.aid WHERE a.v = NULL ORDER BY a.id, b.id
+Q SELECT a.id, b.id FROM ka4532 AS a FULL JOIN kb4532 AS b ON a.id = b.aid WHERE a.s = NULL ORDER BY a.id, b.id
+Q SELECT a.id, b.id FROM ka4532 AS a FULL JOIN kb4532 AS b ON a.id = b.aid WHERE b.s = null ORDER BY a.id, b.id
+Q SELECT a.id, b.id FROM ka4532 AS a FULL JOIN kb4532 AS b ON a.id = b.aid WHERE a.id = NULL ORDER BY a.id, b.id
+Q SELECT a.id, b.id FROM ka4532 AS a FULL JOIN kb4532 AS b ON a.id = b.aid WHERE true AND b.aid = NULL ORDER BY a.id, b.id
+Q SELECT a.id, b.id FROM ka4532 AS a FULL JOIN kb4532 AS b ON a.id = b.aid WHERE a.k = 10 AND b.s = NULL ORDER BY a.id, b.id
+Q SELECT a.id, b.id FROM ka4532 AS a FULL JOIN kb4532 AS b ON a.id = b.aid WHERE a.f = NULL AND true ORDER BY a.id, b.id
+Q SELECT a.id, b.id FROM ka4532 AS a FULL JOIN kb4532 AS b ON a.id = b.aid WHERE a.v = NULL ORDER BY a.id, b.id
+Q SELECT count(*), sum(a.k) FROM ka4532 AS a LEFT JOIN kb4532 AS b ON a.id = b.aid WHERE a.s = NULL
+Q SELECT a.s, count(*) FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid WHERE a.s = NULL GROUP BY a.s
+Q SELECT count(*) FROM ka4532 AS a FULL JOIN kb4532 AS b ON a.id = b.aid WHERE true
+Q SELECT DISTINCT a.s FROM ka4532 AS a LEFT JOIN kb4532 AS b ON a.id = b.aid WHERE true ORDER BY a.s LIMIT 2
+# pgjdbc の getPrimaryKeys・getColumns の形を縮めた形（派生表の本文と外側）。
+Q SELECT a.id, d.bs FROM ka4532 AS a LEFT JOIN (SELECT b.aid AS ba, b.s AS bs FROM kb4532 AS b JOIN ka4532 AS c ON c.id = b.aid WHERE true) AS d ON a.id = d.ba WHERE true AND a.s = 'public' ORDER BY a.id, d.bs
+Q SELECT * FROM (SELECT b.aid AS ba, b.s AS bs FROM kb4532 AS b JOIN ka4532 AS c ON c.id = b.aid WHERE true AND c.s = 'public') AS d WHERE true ORDER BY ba, bs
+Q SELECT * FROM (SELECT b.aid AS ba, b.s AS bs FROM kb4532 AS b JOIN ka4532 AS c ON c.id = b.aid WHERE c.s = NULL) AS d ORDER BY ba, bs
+Q WITH w AS (SELECT a.id AS wid FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid WHERE true) SELECT wid FROM w ORDER BY wid
+Q SELECT id FROM ka4532 WHERE id IN (SELECT b.aid FROM kb4532 AS b JOIN ka4532 AS c ON c.id = b.aid WHERE true AND b.s = 'a') ORDER BY id
+Q CREATE VIEW kv4532 AS SELECT a.id AS aid, b.id AS bid FROM ka4532 AS a LEFT JOIN kb4532 AS b ON a.id = b.aid WHERE true
+Q SELECT * FROM kv4532 ORDER BY aid, bid
+Q CREATE VIEW kw4532 AS SELECT a.id AS aid, b.id AS bid FROM ka4532 AS a LEFT JOIN kb4532 AS b ON a.id = b.aid WHERE a.s = NULL
+Q SELECT * FROM kw4532 ORDER BY aid, bid
+Q SELECT DISTINCT a.s FROM ka4532 AS a LEFT JOIN kb4532 AS b ON a.id = b.aid ORDER BY a.s LIMIT 2
+Q WITH w AS (SELECT a.id AS wid FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid) SELECT wid FROM w ORDER BY wid
+Q SELECT id FROM ka4532 WHERE id IN (SELECT b.aid FROM kb4532 AS b JOIN ka4532 AS c ON c.id = b.aid WHERE b.s = 'a') ORDER BY id
+Q CREATE VIEW kx4532 AS SELECT a.id AS aid, b.id AS bid FROM ka4532 AS a LEFT JOIN kb4532 AS b ON a.id = b.aid
+# JOIN の上の後処理（窓・集合演算・DISTINCT ON・系列・派生表の入力）。
+Q SELECT a.id, row_number() OVER (ORDER BY a.id, b.id) FROM ka4532 AS a LEFT JOIN kb4532 AS b ON a.id = b.aid WHERE true AND a.k > 0 ORDER BY 1, 2
+Q SELECT DISTINCT ON (a.id) a.id, b.id FROM ka4532 AS a LEFT JOIN kb4532 AS b ON a.id = b.aid WHERE true AND a.k > 0 ORDER BY a.id, b.id
+Q SELECT a.id FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid WHERE true AND a.k > 0 UNION SELECT id FROM kb4532 ORDER BY 1
+Q SELECT a.id, generate_series(1, 2) FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid WHERE true AND a.k > 0 ORDER BY 1, 2
+Q SELECT a.id, d.bs FROM ka4532 AS a JOIN (SELECT kb4532.aid AS ba, kb4532.s AS bs FROM kb4532) AS d ON a.id = d.ba WHERE true AND a.k > 0 ORDER BY a.id, d.bs
+Q SELECT a.id, row_number() OVER (ORDER BY a.id, b.id) FROM ka4532 AS a LEFT JOIN kb4532 AS b ON a.id = b.aid WHERE a.s = NULL ORDER BY 1, 2
+Q SELECT DISTINCT ON (a.id) a.id, b.id FROM ka4532 AS a LEFT JOIN kb4532 AS b ON a.id = b.aid WHERE a.s = NULL ORDER BY a.id, b.id
+Q SELECT a.id FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid WHERE a.s = NULL UNION SELECT id FROM kb4532 ORDER BY 1
+Q SELECT a.id, generate_series(1, 2) FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid WHERE a.s = NULL ORDER BY 1, 2
+Q SELECT a.id, d.bs FROM ka4532 AS a JOIN (SELECT kb4532.aid AS ba, kb4532.s AS bs FROM kb4532) AS d ON a.id = d.ba WHERE a.s = NULL ORDER BY a.id, d.bs
+Q SELECT a.id, row_number() OVER (ORDER BY a.id, b.id) FROM ka4532 AS a LEFT JOIN kb4532 AS b ON a.id = b.aid WHERE true ORDER BY 1, 2
+Q SELECT DISTINCT ON (a.id) a.id, b.id FROM ka4532 AS a LEFT JOIN kb4532 AS b ON a.id = b.aid WHERE true ORDER BY a.id, b.id
+Q SELECT a.id FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid WHERE true UNION SELECT id FROM kb4532 ORDER BY 1
+Q SELECT a.id, generate_series(1, 2) FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid WHERE true ORDER BY 1, 2
+Q SELECT a.id, d.bs FROM ka4532 AS a JOIN (SELECT kb4532.aid AS ba, kb4532.s AS bs FROM kb4532) AS d ON a.id = d.ba WHERE true ORDER BY a.id, d.bs
+Q SELECT a.id FROM ka4532 AS a, kb4532 AS b WHERE true AND a.id = b.aid ORDER BY a.id
+Q SELECT a.id, d.bs FROM ka4532 AS a LEFT JOIN (SELECT kb4532.aid AS ba, kb4532.s AS bs FROM kb4532) AS d ON a.id = d.ba WHERE d.bs = NULL
+# 定数の LIKE の形。
+Q SELECT a.id FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid WHERE a.s LIKE 'abc\' ORDER BY 1
+Q SELECT a.id FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid AND a.id > 100 WHERE a.s LIKE 'abc\' ORDER BY 1
+# JOIN の WHERE を持つ文脈。定数なしの対照と並べる。
+Q CREATE TABLE kc4532_0 (id integer primary key, aid integer)
+Q INSERT INTO kc4532_0 (id, aid) SELECT b.id, a.id FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid
+Q SELECT id, aid FROM kc4532_0 ORDER BY id
+Q CREATE TABLE kd4532_0 AS SELECT b.id AS bid, a.id AS aid FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid
+Q SELECT bid, aid FROM kd4532_0 ORDER BY bid
+Q EXPLAIN SELECT a.id FROM ka4532 AS a LEFT JOIN kb4532 AS b ON a.id = b.aid
+Q WITH RECURSIVE r(n) AS (SELECT 1 UNION SELECT b.id FROM r JOIN kb4532 AS b ON b.aid = r.n) SELECT n FROM r ORDER BY n
+Q SELECT t.x FROM (SELECT a.id AS x FROM ka4532 AS a LEFT JOIN kb4532 AS b ON a.id = b.aid) AS t ORDER BY x
+Q SELECT count(*) FROM ka4532 AS a LEFT JOIN kb4532 AS b ON a.id = b.aid
+Q SELECT a.id FROM ka4532 AS a WHERE EXISTS (SELECT 1 FROM kb4532 AS b JOIN ka4532 AS c ON c.id = b.aid) ORDER BY 1
+Q DECLARE cur0 CURSOR WITH HOLD FOR SELECT a.id, b.id FROM ka4532 AS a LEFT JOIN kb4532 AS b ON a.id = b.aid ORDER BY 1, 2
+Q FETCH ALL FROM cur0
+Q CREATE TABLE kc4532_1 (id integer primary key, aid integer)
+Q INSERT INTO kc4532_1 (id, aid) SELECT b.id, a.id FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid WHERE true
+Q SELECT id, aid FROM kc4532_1 ORDER BY id
+Q CREATE TABLE kd4532_1 AS SELECT b.id AS bid, a.id AS aid FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid WHERE true
+Q SELECT bid, aid FROM kd4532_1 ORDER BY bid
+Q EXPLAIN SELECT a.id FROM ka4532 AS a LEFT JOIN kb4532 AS b ON a.id = b.aid WHERE true
+Q WITH RECURSIVE r(n) AS (SELECT 1 UNION SELECT b.id FROM r JOIN kb4532 AS b ON b.aid = r.n WHERE true) SELECT n FROM r ORDER BY n
+Q SELECT t.x FROM (SELECT a.id AS x FROM ka4532 AS a LEFT JOIN kb4532 AS b ON a.id = b.aid WHERE true) AS t ORDER BY x
+Q SELECT count(*) FROM ka4532 AS a LEFT JOIN kb4532 AS b ON a.id = b.aid WHERE true
+Q SELECT a.id FROM ka4532 AS a WHERE EXISTS (SELECT 1 FROM kb4532 AS b JOIN ka4532 AS c ON c.id = b.aid WHERE true) ORDER BY 1
+Q DECLARE cur1 CURSOR WITH HOLD FOR SELECT a.id, b.id FROM ka4532 AS a LEFT JOIN kb4532 AS b ON a.id = b.aid WHERE true ORDER BY 1, 2
+Q FETCH ALL FROM cur1
+Q CREATE TABLE kc4532_2 (id integer primary key, aid integer)
+Q INSERT INTO kc4532_2 (id, aid) SELECT b.id, a.id FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid WHERE a.s = NULL
+Q SELECT id, aid FROM kc4532_2 ORDER BY id
+Q CREATE TABLE kd4532_2 AS SELECT b.id AS bid, a.id AS aid FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid WHERE a.s = NULL
+Q SELECT bid, aid FROM kd4532_2 ORDER BY bid
+Q EXPLAIN SELECT a.id FROM ka4532 AS a LEFT JOIN kb4532 AS b ON a.id = b.aid WHERE a.s = NULL
+Q WITH RECURSIVE r(n) AS (SELECT 1 UNION SELECT b.id FROM r JOIN kb4532 AS b ON b.aid = r.n WHERE b.s = NULL) SELECT n FROM r ORDER BY n
+Q SELECT t.x FROM (SELECT a.id AS x FROM ka4532 AS a LEFT JOIN kb4532 AS b ON a.id = b.aid WHERE a.s = NULL) AS t ORDER BY x
+Q SELECT count(*) FROM ka4532 AS a LEFT JOIN kb4532 AS b ON a.id = b.aid WHERE a.s = NULL
+Q SELECT a.id FROM ka4532 AS a WHERE EXISTS (SELECT 1 FROM kb4532 AS b JOIN ka4532 AS c ON c.id = b.aid WHERE c.s = NULL) ORDER BY 1
+Q DECLARE cur2 CURSOR WITH HOLD FOR SELECT a.id, b.id FROM ka4532 AS a LEFT JOIN kb4532 AS b ON a.id = b.aid WHERE a.s = NULL ORDER BY 1, 2
+Q FETCH ALL FROM cur2
+# JOIN を本文に持つ派生表を source にする結合 DML。
+Q CREATE TABLE ke4532 (id integer primary key, s text)
+Q INSERT INTO ke4532 (id, s) VALUES (1, 'x'), (2, 'x'), (3, 'x')
+Q UPDATE ke4532 SET s = 'u' FROM (SELECT a.id AS sid FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid WHERE true) AS s WHERE ke4532.id = s.sid
+Q SELECT id, s FROM ke4532 ORDER BY id
+Q MERGE INTO ke4532 AS t USING (SELECT a.id AS sid FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid WHERE true) AS s ON t.id = s.sid WHEN MATCHED THEN UPDATE SET s = 'm'
+Q SELECT id, s FROM ke4532 ORDER BY id
+Q DELETE FROM ke4532 USING (SELECT a.id AS sid FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid WHERE true) AS s WHERE ke4532.id = s.sid AND ke4532.id = 999
+Q UPDATE ke4532 SET s = 'u' FROM (SELECT a.id AS sid FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid WHERE a.s = NULL) AS s WHERE ke4532.id = s.sid
+Q SELECT id, s FROM ke4532 ORDER BY id
+Q MERGE INTO ke4532 AS t USING (SELECT a.id AS sid FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid WHERE a.s = NULL) AS s ON t.id = s.sid WHEN MATCHED THEN UPDATE SET s = 'm'
+Q SELECT id, s FROM ke4532 ORDER BY id
+Q DELETE FROM ke4532 USING (SELECT a.id AS sid FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid WHERE a.s = NULL) AS s WHERE ke4532.id = s.sid AND ke4532.id = 999
+# "null" という名前の列の裸の null。
+Q SELECT q.id FROM kq4532 AS q JOIN ka4532 AS a ON a.id = q.id WHERE q.id = null
+Q CREATE TABLE kn4532 (id integer primary key, s text, "null" text)
+Q INSERT INTO kn4532 (id, s, "null") VALUES (1, 'x', 'x')
+Q SELECT q.id FROM kn4532 AS q JOIN ka4532 AS a ON a.id = q.id WHERE q.s = null ORDER BY 1
+# = NULL の型ごと。
+Q CREATE TYPE ke4532_t AS ENUM ('a')
+Q CREATE TABLE kv0_4532 (id integer primary key, x real)
+Q INSERT INTO kv0_4532 (id, x) VALUES (1, NULL)
+Q SELECT a.id FROM ka4532 AS a JOIN kv0_4532 AS t ON a.id = t.id WHERE t.x = NULL
+Q CREATE TABLE kv1_4532 (id integer primary key, x numeric(10,2))
+Q INSERT INTO kv1_4532 (id, x) VALUES (1, NULL)
+Q SELECT a.id FROM ka4532 AS a JOIN kv1_4532 AS t ON a.id = t.id WHERE t.x = NULL
+Q CREATE TABLE kv2_4532 (id integer primary key, x date)
+Q INSERT INTO kv2_4532 (id, x) VALUES (1, NULL)
+Q SELECT a.id FROM ka4532 AS a JOIN kv2_4532 AS t ON a.id = t.id WHERE t.x = NULL
+Q CREATE TABLE kv3_4532 (id integer primary key, x uuid)
+Q INSERT INTO kv3_4532 (id, x) VALUES (1, NULL)
+Q SELECT a.id FROM ka4532 AS a JOIN kv3_4532 AS t ON a.id = t.id WHERE t.x = NULL
+Q CREATE TABLE kv4_4532 (id integer primary key, x bytea)
+Q INSERT INTO kv4_4532 (id, x) VALUES (1, NULL)
+Q SELECT a.id FROM ka4532 AS a JOIN kv4_4532 AS t ON a.id = t.id WHERE t.x = NULL
+Q CREATE TABLE kv5_4532 (id integer primary key, x text COLLATE "ja-x-icu")
+Q INSERT INTO kv5_4532 (id, x) VALUES (1, NULL)
+Q SELECT a.id FROM ka4532 AS a JOIN kv5_4532 AS t ON a.id = t.id WHERE t.x = NULL
+Q CREATE TABLE kv6_4532 (id integer primary key, x ke4532_t)
+Q INSERT INTO kv6_4532 (id, x) VALUES (1, NULL)
+Q SELECT a.id FROM ka4532 AS a JOIN kv6_4532 AS t ON a.id = t.id WHERE t.x = NULL
+Q CREATE TABLE kv7_4532 (id integer primary key, x time)
+Q INSERT INTO kv7_4532 (id, x) VALUES (1, NULL)
+Q SELECT a.id FROM ka4532 AS a JOIN kv7_4532 AS t ON a.id = t.id WHERE t.x = NULL
+Q CREATE TABLE kv8_4532 (id integer primary key, x interval)
+Q INSERT INTO kv8_4532 (id, x) VALUES (1, NULL)
+Q SELECT a.id FROM ka4532 AS a JOIN kv8_4532 AS t ON a.id = t.id WHERE t.x = NULL
+Q CREATE TABLE kv9_4532 (id integer primary key, x boolean)
+Q INSERT INTO kv9_4532 (id, x) VALUES (1, NULL)
+Q SELECT a.id FROM ka4532 AS a JOIN kv9_4532 AS t ON a.id = t.id WHERE t.x = NULL
+Q CREATE TABLE kv10_4532 (id integer primary key, x double precision)
+Q INSERT INTO kv10_4532 (id, x) VALUES (1, NULL)
+Q SELECT a.id FROM ka4532 AS a JOIN kv10_4532 AS t ON a.id = t.id WHERE t.x = NULL
+# 派生表の列への = NULL と、定数の対照。
+Q SELECT a.id, d.bs FROM ka4532 AS a LEFT JOIN (SELECT b.aid AS ba, b.s AS bs FROM kb4532 AS b JOIN ka4532 AS c ON c.id = b.aid) AS d ON a.id = d.ba WHERE d.bs = 'a' ORDER BY 1, 2
+Q SELECT a.id, d.bs FROM ka4532 AS a LEFT JOIN (SELECT b.aid AS ba, b.s AS bs FROM kb4532 AS b JOIN ka4532 AS c ON c.id = b.aid) AS d ON a.id = d.ba WHERE d.bs = NULL ORDER BY 1, 2
+Q SELECT a.id, d.bs FROM ka4532 AS a LEFT JOIN (SELECT b.aid AS ba, b.s AS bs FROM kb4532 AS b JOIN ka4532 AS c ON c.id = b.aid) AS d ON a.id = d.ba WHERE bs = NULL ORDER BY 1, 2
+# 受理を広げていない形（定数 false・NULL、OR・括弧の下、ON と DML）。
+Q SELECT a.id, b.id FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid WHERE false ORDER BY a.id, b.id
+Q SELECT a.id, b.id FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid WHERE NULL ORDER BY a.id, b.id
+Q SELECT a.id, b.id FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid WHERE true OR a.id = 1 ORDER BY a.id, b.id
+Q SELECT a.id, b.id FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid WHERE a.id = 1 OR b.s = NULL ORDER BY a.id, b.id
+Q SELECT a.id, b.id FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid WHERE (true) ORDER BY a.id, b.id
+Q SELECT a.id, b.id FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid WHERE (a.s = NULL) ORDER BY a.id, b.id
+Q SELECT a.id, b.id FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid WHERE a.id = 1 AND (b.s = NULL) ORDER BY a.id, b.id
+Q SELECT a.id, b.id FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid WHERE a.id < NULL ORDER BY a.id, b.id
+Q SELECT a.id, b.id FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid WHERE true = true ORDER BY a.id, b.id
+Q SELECT a.id, b.id FROM ka4532 AS a JOIN kb4532 AS b ON true WHERE a.id = 1 ORDER BY b.id
+Q SELECT a.id, b.id FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid AND a.s = NULL ORDER BY b.id
+Q UPDATE kb4532 SET s = 'u' FROM ka4532 AS a WHERE a.id = kb4532.aid AND a.id = 999 AND true
+Q UPDATE kb4532 SET s = 'u' FROM ka4532 AS a WHERE a.id = kb4532.aid AND a.id = 999 AND a.s = NULL
+Q DELETE FROM kb4532 USING ka4532 AS a WHERE a.id = kb4532.aid AND a.id = 999 AND true
+Q DELETE FROM kb4532 USING ka4532 AS a WHERE a.id = kb4532.aid AND a.id = 999 AND a.s = NULL
+Q MERGE INTO kb4532 AS t USING ka4532 AS a ON a.id = t.aid AND a.id = 999 AND true WHEN MATCHED THEN UPDATE SET s = 'm'
+Q SELECT * FROM kb4532 ORDER BY id
+# 引用付きの "true"・"null" は列名、裸の語は定数。
+Q CREATE TABLE kq4532 (id integer primary key, "true" boolean, "null" text)
+Q INSERT INTO kq4532 (id, "true", "null") VALUES (1, false, 'x'), (2, true, 'y')
+Q SELECT q.id FROM kq4532 AS q JOIN ka4532 AS a ON a.id = q.id WHERE true ORDER BY q.id
+Q SELECT q.id FROM kq4532 AS q JOIN ka4532 AS a ON a.id = q.id WHERE "true" ORDER BY q.id
+Q SELECT q.id FROM kq4532 AS q JOIN ka4532 AS a ON a.id = q.id WHERE q."true" ORDER BY q.id
+Q SELECT q.id FROM kq4532 AS q JOIN ka4532 AS a ON a.id = q.id WHERE "null" = NULL ORDER BY q.id
+Q SELECT q.id FROM kq4532 AS q JOIN ka4532 AS a ON a.id = q.id WHERE q."null" = null ORDER BY q.id
+Q SELECT q.id FROM kq4532 AS q JOIN ka4532 AS a ON a.id = q.id WHERE q."null" = 'x' AND true ORDER BY q.id
+# 束縛した NULL と書いた NULL は同じ応答。
+P s1 SELECT a.id, d.bs FROM ka4532 AS a LEFT JOIN (SELECT b.aid AS ba, b.s AS bs FROM kb4532 AS b JOIN ka4532 AS c ON c.id = b.aid) AS d ON a.id = d.ba WHERE true AND a.s = $1 ORDER BY a.id, d.bs
+D S s1
+S
+B s1p0 s1 public
+E s1p0
+S
+B s1p1 s1 \N
+E s1p1
+S
+P s2 SELECT * FROM (SELECT b.aid AS ba, b.s AS bs FROM kb4532 AS b JOIN ka4532 AS c ON c.id = b.aid WHERE true AND c.s = $1) AS d ORDER BY ba, bs
+D S s2
+S
+B s2p0 s2 public
+E s2p0
+S
+B s2p1 s2 \N
+E s2p1
+S
+# LIKE $n（pgjdbc getColumns の本文の LIKE ? の位置を縮めた形）。
+P s3 SELECT t.cs, t.bs FROM (SELECT c.s AS cs, b.s AS bs FROM ka4532 AS c JOIN kb4532 AS b ON c.id = b.aid WHERE c.s LIKE $1) AS t ORDER BY cs, bs
+D S s3
+S
+B s3p0 s3 p%
+E s3p0
+S
+B s3p1 s3 %
+E s3p1
+S
+B s3p2 s3 p\%x
+E s3p2
+S
+B s3p3 s3 oth_r
+E s3p3
+S
+B s3p4 s3 none
+E s3p4
+S
+B s3p5 s3 \N
+E s3p5
+S
+P s4 SELECT t.cs, t.bs FROM (SELECT c.s AS cs, b.s AS bs FROM ka4532 AS c LEFT JOIN kb4532 AS b ON c.id = b.aid WHERE c.s LIKE $1) AS t ORDER BY cs, bs
+D S s4
+S
+B s4p0 s4 p%
+E s4p0
+S
+B s4p1 s4 %
+E s4p1
+S
+B s4p2 s4 p\%x
+E s4p2
+S
+B s4p3 s4 oth_r
+E s4p3
+S
+B s4p4 s4 none
+E s4p4
+S
+B s4p5 s4 \N
+E s4p5
+S
+P s5 SELECT t.cs, t.bs FROM (SELECT c.s AS cs, b.s AS bs FROM ka4532 AS c RIGHT JOIN kb4532 AS b ON c.id = b.aid WHERE c.s LIKE $1) AS t ORDER BY cs, bs
+D S s5
+S
+B s5p0 s5 p%
+E s5p0
+S
+B s5p1 s5 %
+E s5p1
+S
+B s5p2 s5 p\%x
+E s5p2
+S
+B s5p3 s5 oth_r
+E s5p3
+S
+B s5p4 s5 none
+E s5p4
+S
+B s5p5 s5 \N
+E s5p5
+S
+P s6 SELECT t.cs, t.bs FROM (SELECT c.s AS cs, b.s AS bs FROM ka4532 AS c FULL JOIN kb4532 AS b ON c.id = b.aid WHERE c.s LIKE $1) AS t ORDER BY cs, bs
+D S s6
+S
+B s6p0 s6 p%
+E s6p0
+S
+B s6p1 s6 %
+E s6p1
+S
+B s6p2 s6 p\%x
+E s6p2
+S
+B s6p3 s6 oth_r
+E s6p3
+S
+B s6p4 s6 none
+E s6p4
+S
+B s6p5 s6 \N
+E s6p5
+S
+P s7 SELECT * FROM (SELECT b.aid AS ba, b.s AS bs FROM kb4532 AS b JOIN ka4532 AS c ON c.id = b.aid WHERE c.v LIKE $1) AS d ORDER BY ba, bs
+D S s7
+S
+B s7p0 s7 p%
+E s7p0
+S
+B s7p1 s7 p\_
+E s7p1
+S
+B s7p2 s7 \N
+E s7p2
+S
+P s8 SELECT * FROM (SELECT b.aid AS ba, b.s AS bs FROM kb4532 AS b JOIN ka4532 AS c ON c.id = b.aid WHERE c.s LIKE $1 AND b.s LIKE $2) AS d ORDER BY ba, bs
+D S s8
+S
+B s8p0 s8 p% a
+E s8p0
+S
+B s8p1 s8 % %
+E s8p1
+S
+B s8p2 s8 p% \N
+E s8p2
+S
+B s8p3 s8 \N a
+E s8p3
+S
+P s9 SELECT * FROM (SELECT b.aid AS ba, b.s AS bs FROM kb4532 AS b JOIN ka4532 AS c ON c.id = b.aid WHERE c.s LIKE $1 AND c.s = $1) AS d ORDER BY ba, bs
+D S s9
+S
+B s9p0 s9 public
+E s9p0
+S
+B s9p1 s9 p%
+E s9p1
+S
+B s9p2 s9 \N
+E s9p2
+S
+P s10 SELECT * FROM (SELECT b.aid AS ba FROM kb4532 AS b JOIN ka4532 AS c ON c.id = b.aid WHERE c.s LIKE $1) AS d ORDER BY ba
+D S s10
+S
+B s10p0 s10 abc\
+E s10p0
+S
+# LIKE $n の受理を広げていない形。
+P s11 SELECT * FROM (SELECT b.aid AS ba FROM kb4532 AS b JOIN ka4532 AS c ON c.id = b.aid WHERE c.k LIKE $1) AS d
+S
+P s12 SELECT * FROM (SELECT b.aid AS ba FROM kb4532 AS b JOIN ka4532 AS c ON c.id = b.aid WHERE c.s NOT LIKE $1) AS d
+S
+P s13 SELECT * FROM (SELECT b.aid AS ba FROM kb4532 AS b JOIN ka4532 AS c ON c.id = b.aid WHERE c.s ILIKE $1) AS d
+S
+P s14 SELECT * FROM (SELECT b.aid AS ba FROM kb4532 AS b JOIN ka4532 AS c ON c.id = b.aid WHERE c.s LIKE $1 ESCAPE '!') AS d
+S
+P s15 SELECT * FROM (SELECT b.aid AS ba FROM kb4532 AS b JOIN ka4532 AS c ON c.id = b.aid WHERE c.s IN ($1, $2)) AS d
+S
+P s16 SELECT * FROM (SELECT b.aid AS ba FROM kb4532 AS b JOIN ka4532 AS c ON c.id = b.aid WHERE c.s = $1::VARCHAR) AS d
+S
+P s17 SELECT * FROM (SELECT b.aid AS ba FROM kb4532 AS b JOIN ka4532 AS c ON c.id = b.aid WHERE c.id IN ($1, $2)) AS d
+S
+P s18 SELECT a.id FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid WHERE a.s LIKE $1
+S
+P s19 SELECT id FROM ka4532 WHERE s LIKE $1
+S
+P s20 SELECT a.id FROM ka4532 AS a JOIN (SELECT b.aid AS ba FROM kb4532 AS b JOIN ka4532 AS c ON c.id = b.aid) AS d ON a.id = d.ba WHERE a.s LIKE $1
+S
+P s21 SELECT a.id FROM ka4532 AS a JOIN (SELECT b.aid AS ba, b.s AS dbs FROM kb4532 AS b JOIN ka4532 AS c ON c.id = b.aid) AS d ON a.id = d.ba WHERE dbs LIKE $1
+S
+# 定数の形（main で通る形の確認）。
+Q SELECT a.id, b.id FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid WHERE a.s IN ('public') ORDER BY a.id, b.id
+Q SELECT a.id, b.id FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid WHERE a.id IN (1, 2) ORDER BY a.id, b.id
+Q SELECT a.id, b.id FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid WHERE a.s = 'public'::VARCHAR ORDER BY a.id, b.id
+Q SELECT a.id, b.id FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid WHERE a.s = 'public'::text ORDER BY a.id, b.id
+Q SELECT a.id, b.id FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid WHERE a.s LIKE 'p%' ORDER BY a.id, b.id
+Q SELECT a.id, b.id FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid WHERE a.k LIKE '1%' ORDER BY a.id, b.id
+# 派生表の非修飾の列への NULL の束縛（型ごと）。
+Q CREATE TABLE kt4532 (id integer primary key, ts timestamptz, c char(3), j jsonb, arr text[], n integer)
+Q INSERT INTO kt4532 (id, ts, c, j, arr, n) VALUES (1, '2026-01-01 00:00:00+00', 'ab', '{"a": 1}', ARRAY['x'], 5)
+P s22 SELECT a.id FROM ka4532 AS a JOIN (SELECT t.id AS did, t.ts AS dts, t.c AS dc, t.j AS dj, t.arr AS darr, t.n AS dn FROM kt4532 AS t JOIN kt4532 AS u ON t.id = u.id) AS d ON a.id = d.did WHERE dts = $1
+D S s22
+S
+B s22p0 s22 2026-01-01T00:00:00Z
+E s22p0
+S
+B s22p1 s22 \N
+E s22p1
+S
+P s23 SELECT a.id FROM ka4532 AS a JOIN (SELECT t.id AS did, t.ts AS dts, t.c AS dc, t.j AS dj, t.arr AS darr, t.n AS dn FROM kt4532 AS t JOIN kt4532 AS u ON t.id = u.id) AS d ON a.id = d.did WHERE dc = $1
+D S s23
+S
+B s23p0 s23 ab
+E s23p0
+S
+B s23p1 s23 \N
+E s23p1
+S
+P s24 SELECT a.id FROM ka4532 AS a JOIN (SELECT t.id AS did, t.ts AS dts, t.c AS dc, t.j AS dj, t.arr AS darr, t.n AS dn FROM kt4532 AS t JOIN kt4532 AS u ON t.id = u.id) AS d ON a.id = d.did WHERE dj = $1
+D S s24
+S
+B s24p0 s24 {}
+E s24p0
+S
+B s24p1 s24 \N
+E s24p1
+S
+P s25 SELECT a.id FROM ka4532 AS a JOIN (SELECT t.id AS did, t.ts AS dts, t.c AS dc, t.j AS dj, t.arr AS darr, t.n AS dn FROM kt4532 AS t JOIN kt4532 AS u ON t.id = u.id) AS d ON a.id = d.did WHERE darr = $1
+D S s25
+S
+B s25p0 s25 {x}
+E s25p0
+S
+B s25p1 s25 \N
+E s25p1
+S
+P s26 SELECT a.id FROM ka4532 AS a JOIN (SELECT t.id AS did, t.ts AS dts, t.c AS dc, t.j AS dj, t.arr AS darr, t.n AS dn FROM kt4532 AS t JOIN kt4532 AS u ON t.id = u.id) AS d ON a.id = d.did WHERE dn = $1
+D S s26
+S
+B s26p0 s26 5
+E s26p0
+S
+B s26p1 s26 \N
+E s26p1
+S
+Q SELECT a.id FROM ka4532 AS a JOIN kt4532 AS t ON a.id = t.id WHERE t.ts = NULL
+Q SELECT a.id FROM ka4532 AS a JOIN kt4532 AS t ON a.id = t.id WHERE t.c = NULL
+Q SELECT a.id FROM ka4532 AS a JOIN kt4532 AS t ON a.id = t.id WHERE t.j = NULL
+Q SELECT a.id FROM ka4532 AS a JOIN kt4532 AS t ON a.id = t.id WHERE t.arr = NULL
+Q SELECT a.id FROM ka4532 AS a JOIN kt4532 AS t ON a.id = t.id WHERE t.n = NULL
+# 同じ $1 を整数の列と文字列の列の両方に使う。
+P s27 SELECT * FROM (SELECT b.aid AS ba FROM kb4532 AS b JOIN ka4532 AS c ON c.id = b.aid WHERE c.k = $1 AND c.s = $1) AS d
+D S s27
+S
+B s27p0 s27 10
+E s27p0
+S
+B s27p1 s27 \N
+E s27p1
+S
+P s28 SELECT a.id FROM ka4532 AS a JOIN (SELECT b.aid AS ba FROM kb4532 AS b JOIN ka4532 AS c ON c.id = b.aid) AS d ON a.id = d.ba WHERE a.k = $1 AND a.s = $1
+D S s28
+S
+B s28p0 s28 10
+E s28p0
+S

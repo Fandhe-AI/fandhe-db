@@ -25989,6 +25989,7 @@ fn parse_join_on_conditions(
         dml_ext: false,
         schema_fn: select_join,
         int_eq: false,
+        constants: false,
     };
     let mut leaves = 0usize;
     parse_join_where_or(p, 0, &mut leaves, &cap, false)
@@ -26027,7 +26028,10 @@ fn parse_join_using_list(p: &mut Parser<'_>) -> Result<Vec<String>, SqlSurfaceEr
 /// 葉の総数（[`MAX_JOIN_WHERE_CONJUNCTS`]）・括弧の深さ（[`MAX_WHERE_GROUP_DEPTH`]）・
 /// `IN` の要素数（[`MAX_IN_LIST_ITEMS`]）は積む／再帰する**前**に検査する
 /// （超過は `54000`）。
-fn parse_join_where(p: &mut Parser<'_>) -> Result<JoinWhereExpr, SqlSurfaceError> {
+///
+/// 定数の項（`true`・`<列> = NULL`。[`parse_join_where_constant`]）は最上位の `AND` の要素だけで受理する。
+/// `true` は条件を足さないので木から除き、残る条件が無ければ `None`（`WHERE` を書かない文と同じ）。
+fn parse_join_where(p: &mut Parser<'_>) -> Result<Option<JoinWhereExpr>, SqlSurfaceError> {
     let mut leaves = 0usize;
     let cap = LeafCap {
         max: MAX_JOIN_WHERE_CONJUNCTS,
@@ -26036,10 +26040,92 @@ fn parse_join_where(p: &mut Parser<'_>) -> Result<JoinWhereExpr, SqlSurfaceError
         dml_ext: false,
         schema_fn: true,
         int_eq: true,
+        constants: !has_or_before_clause_end(p),
     };
     let expr = parse_join_where_or(p, 0, &mut leaves, &cap, false)?;
     check_integer_equality_position(&expr)?;
-    Ok(expr)
+    Ok(strip_true_conjuncts(expr))
+}
+
+/// 現在位置から、対応する括弧の外へ出るか文末までの深さ 0 に `OR` があるか。後ろの句の `OR` も数える
+/// （定数の項を受理しない側へ倒すだけなので、句の終わりを語で判定しない。列名の `group` などで
+/// 打ち切ると、`OR` の下の `true` を落として行が変わる）。
+fn has_or_before_clause_end(p: &Parser<'_>) -> bool {
+    let mut depth: usize = 0;
+    for t in p.tokens.iter().skip(p.pos) {
+        match t {
+            Token::Punct('(') => depth = depth.saturating_add(1),
+            Token::Punct(')') => match depth.checked_sub(1) {
+                Some(d) => depth = d,
+                None => break,
+            },
+            Token::Punct(';') => break,
+            Token::Ident(w) if depth == 0 && w.eq_ignore_ascii_case("OR") => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// `true` の項（[`parse_join_where_constant`] が空の `And` で表す）を最上位の `AND` から除く。
+fn strip_true_conjuncts(expr: JoinWhereExpr) -> Option<JoinWhereExpr> {
+    match expr {
+        JoinWhereExpr::And(mut children) => {
+            children.retain(|c| !matches!(c, JoinWhereExpr::And(ch) if ch.is_empty()));
+            if children.len() > 1 {
+                Some(JoinWhereExpr::And(children))
+            } else {
+                children.pop()
+            }
+        }
+        other => Some(other),
+    }
+}
+
+/// 裸の `true`・`<列> = NULL` の 1 項を読む。該当しない形は何も消費せず `None`（従来の葉の経路へ）。
+/// 裸の語だけを定数とし、引用付きの `"true"`・`"null"` は列名のまま。直後が項の区切りでない形
+/// （`true = true`・`NULL::text` など）は読まない。
+///
+/// `true` は空の `And`、`<列> = NULL` はどの行にも成立しない葉（[`never_true_leaf`]）にする。
+fn parse_join_where_constant(p: &mut Parser<'_>) -> Result<Option<JoinWhereExpr>, SqlSurfaceError> {
+    let bare = |n: usize, word: &str| matches!(p.tok(p.pos.saturating_add(n)), Some(Token::Ident(w)) if w.eq_ignore_ascii_case(word));
+    if bare(0, "true") && join_conjunct_ends_at(p, 1) {
+        p.advance();
+        return Ok(Some(JoinWhereExpr::And(Vec::new())));
+    }
+    if is_join_column_at(p, 0)
+        && matches!(p.tok(p.pos.saturating_add(1)), Some(Token::Punct('=')))
+        && bare(2, "null")
+        && join_conjunct_ends_at(p, 3)
+    {
+        return Ok(Some(JoinWhereExpr::Leaf(never_true_leaf(p)?)));
+    }
+    Ok(None)
+}
+
+/// `pos + n` が WHERE の最上位の項の区切り（`AND`・`OR`・後続の句・閉じ括弧・文末）か。
+fn join_conjunct_ends_at(p: &Parser<'_>, n: usize) -> bool {
+    match p.tok(p.pos.saturating_add(n)) {
+        None
+        | Some(Token::Keyword(Keyword::And | Keyword::Order | Keyword::Limit))
+        | Some(Token::Punct(';' | ')')) => true,
+        Some(Token::Ident(w)) => [
+            "OR",
+            "GROUP",
+            "HAVING",
+            "WINDOW",
+            "OFFSET",
+            "FETCH",
+            "FOR",
+            "USING",
+            "UNION",
+            "INTERSECT",
+            "EXCEPT",
+        ]
+        .iter()
+        .any(|k| w.eq_ignore_ascii_case(k)),
+        _ => false,
+    }
 }
 
 /// `SELECT` の JOIN の WHERE の整数等値は、最上位の `AND` の要素だけで受理する。`OR` の内側は `42601`。
@@ -26072,6 +26158,7 @@ fn parse_join_where_dml(p: &mut Parser<'_>) -> Result<JoinWhereExpr, SqlSurfaceE
         dml_ext: false,
         schema_fn: true,
         int_eq: false,
+        constants: false,
     };
     parse_join_where_or(p, 0, &mut leaves, &cap, false)
 }
@@ -26088,6 +26175,7 @@ fn parse_join_where_dml_from(p: &mut Parser<'_>) -> Result<JoinWhereExpr, SqlSur
         dml_ext: true,
         schema_fn: true,
         int_eq: false,
+        constants: false,
     };
     parse_join_where_or(p, 0, &mut leaves, &cap, false)
 }
@@ -26106,6 +26194,9 @@ struct LeafCap {
     schema_fn: bool,
     /// `<列> = <整数リテラル>`（`SELECT` の JOIN の WHERE 専用）を受理するか。
     int_eq: bool,
+    /// 最上位の定数の項（`true`・`<列> = NULL`）を受理するか（`SELECT` の JOIN の WHERE で、
+    /// 最上位に `OR` が無いときだけ）。
+    constants: bool,
 }
 
 /// `negated` は直上に奇数個の `NOT` があること。真のとき `OR` は `AND` に、`AND` は `OR` に読み替える
@@ -26190,7 +26281,15 @@ fn parse_join_where_atom(
     if *leaves >= cap.max {
         return Err(SqlSurfaceError::payload_too_large(cap.msg));
     }
-    let expr = parse_join_where_leaf_expr(p, leaves, cap, negated)?;
+    let constant = if cap.constants && depth == 0 {
+        parse_join_where_constant(p)?
+    } else {
+        None
+    };
+    let expr = match constant {
+        Some(expr) => expr,
+        None => parse_join_where_leaf_expr(p, leaves, cap, negated)?,
+    };
     *leaves += 1;
     Ok(expr)
 }
@@ -26250,30 +26349,39 @@ fn parse_numeric_in_branches(
     Ok(branches)
 }
 
-/// `<列> = $n` へ NULL を束縛した葉（[`crate::sql::params::NULL_EQUALITY_MARKER`]）を、どの行にも
-/// 成立しない `<列> < <列>` として読む。等値と同じく strict なので外部結合の簡約は値を束縛した文と
-/// 変わらず、列の解決・権限・RLS も通常の葉と同じに掛かる。
-fn parse_join_null_bound_equality(
+/// `<列> = $n`・`<列> LIKE $n` へ NULL を束縛した項（[`crate::sql::params::NULL_EQUALITY_MARKER`]）を
+/// [`never_true_leaf`] として読む。
+fn parse_join_null_bound_predicate(
     p: &mut Parser<'_>,
 ) -> Result<Option<JoinWherePredicate>, SqlSurfaceError> {
-    let marked = matches!(
-        p.tokens.get(p.pos.saturating_add(1)),
-        Some(Token::Punct('='))
-    ) && matches!(
-        p.tokens.get(p.pos.saturating_add(2)),
-        Some(Token::Ident(w)) if w == crate::sql::params::NULL_EQUALITY_MARKER
-    );
+    let operator = match p.tokens.get(p.pos.saturating_add(1)) {
+        Some(Token::Punct('=')) => true,
+        Some(Token::Ident(w)) => w.eq_ignore_ascii_case("LIKE"),
+        _ => false,
+    };
+    let marked = operator
+        && matches!(
+            p.tokens.get(p.pos.saturating_add(2)),
+            Some(Token::Ident(w)) if w == crate::sql::params::NULL_EQUALITY_MARKER
+        );
     if !marked {
         return Ok(None);
     }
+    never_true_leaf(p).map(Some)
+}
+
+/// 現在位置の `<列> <演算子> <NULL>`（3 語）を消費し、どの行にも成立しない `<列> < <列>` にする。
+/// 等値と同じく strict なので外部結合の簡約は値を比べる文と変わらず、列の解決・権限・RLS も通常の
+/// 葉と同じに掛かる。列同士の比較ができない型の列は、束縛段が拒否する。
+fn never_true_leaf(p: &mut Parser<'_>) -> Result<JoinWherePredicate, SqlSurfaceError> {
     let column = p.parse_join_colref()?;
-    p.advance(); // =
-    p.advance(); // 印
-    Ok(Some(JoinWherePredicate::ColumnCompare {
+    p.advance(); // 演算子
+    p.advance(); // NULL
+    Ok(JoinWherePredicate::ColumnCompare {
         lhs: column.clone(),
         op: BinOp::Lt,
         rhs: column,
-    }))
+    })
 }
 
 /// 葉 1 個を論理木として読む。DML 専用の数値 `IN` は等価の `OR` へ脱糖する（新しい variant を
@@ -26289,7 +26397,7 @@ fn parse_join_where_leaf_expr(
         return parse_join_where_leaf_ext(p, leaves, cap, negated);
     }
     if cap.int_eq {
-        if let Some(never) = parse_join_null_bound_equality(p)? {
+        if let Some(never) = parse_join_null_bound_predicate(p)? {
             return Ok(JoinWhereExpr::Leaf(never));
         }
     }
@@ -27361,7 +27469,7 @@ fn parse_join_syntax(
 
     let where_clause = if matches!(p.peek(), Some(Token::Keyword(Keyword::Where))) {
         p.advance();
-        Some(Box::new(parse_join_where(&mut p)?))
+        parse_join_where(&mut p)?.map(Box::new)
     } else {
         None
     };

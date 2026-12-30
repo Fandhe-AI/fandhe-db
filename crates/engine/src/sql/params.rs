@@ -1460,6 +1460,8 @@ pub(crate) struct DerivedJoinParamLayout {
 pub(crate) struct DerivedJoinParamSlot {
     pub(crate) tables: Vec<String>,
     pub(crate) column: String,
+    /// `<列> LIKE $n` の位置か（`false` は `<列> = $n`）。
+    pub(crate) like: bool,
 }
 
 /// FROM の深さ 0 の並び（JOIN の語でつないだ表と派生表）の読み取り結果。
@@ -1602,7 +1604,7 @@ fn parse_derived_join_from(tokens: &[Token], start: usize) -> Option<DerivedJoin
 /// 1. 外側の FROM が派生表と実表の JOIN で、`$n` が外側の WHERE の最上位の `AND` の要素
 ///    `<列> = $n` にある形。
 /// 2. 外側の FROM が JOIN を本文に持つ派生表 1 つだけで、`$n` がその本文の WHERE の最上位の `AND` の
-///    要素 `<列> = $n` にある形（[`derived_body_param_slots`]）。
+///    要素 `<列> = $n`・`<列> LIKE $n` にある形（[`derived_body_param_slots`]）。
 ///
 /// 呼び出し元は `validate_param_positions`（受理判定）・`infer_param_positions`（型の引き当て）・
 /// [`substitute_values_typed_split`]（NULL の置換）で、受理位置の単一情報源。LATERAL・集合演算・
@@ -1634,6 +1636,11 @@ pub(crate) fn derived_join_param_layout(tokens: &[Token]) -> Option<DerivedJoinP
     let (conjuncts, _) = where_conjuncts(tokens, from.end.saturating_add(1))?;
     Some(DerivedJoinParamLayout {
         slots: equality_param_slots(tokens, &conjuncts, &from),
+    })
+    // `LIKE $n` の原文（pgjdbc の `getColumns`）は本文の位置だけに置くため、この位置では受理しない。
+    .map(|mut layout| {
+        layout.slots.retain(|_, slot| !slot.like);
+        layout
     })
 }
 
@@ -1683,7 +1690,7 @@ fn where_conjuncts(tokens: &[Token], start: usize) -> Option<(Vec<(usize, usize)
     Some((conjuncts, i))
 }
 
-/// `conjuncts` のうち `<列> = $n` の形の `$n` を、`from` の実表を型の引き当て先にして返す。
+/// `conjuncts` のうち `<列> = $n`・`<列> LIKE $n` の形の `$n` を、`from` の実表を型の引き当て先にして返す。
 fn equality_param_slots(
     tokens: &[Token],
     conjuncts: &[(usize, usize)],
@@ -1691,13 +1698,19 @@ fn equality_param_slots(
 ) -> HashMap<usize, DerivedJoinParamSlot> {
     let mut slots = HashMap::new();
     for &(start, end) in conjuncts {
-        let Some([column, Token::Punct('='), Token::Param(_)]) = tokens.get(start..end) else {
+        let Some([column, operator, Token::Param(_)]) = tokens.get(start..end) else {
             continue;
+        };
+        let like = match operator {
+            Token::Punct('=') => false,
+            Token::Ident(w) if w.eq_ignore_ascii_case("LIKE") => true,
+            _ => continue,
         };
         let slot = match column {
             Token::Ident(name) | Token::QuotedNull(name) => DerivedJoinParamSlot {
                 tables: from.tables.iter().map(|(_, t)| t.clone()).collect(),
                 column: name.clone(),
+                like,
             },
             Token::QualifiedIdent { qualifier, name } => {
                 // 派生表の列は受理位置に含めない。
@@ -1712,6 +1725,7 @@ fn equality_param_slots(
                         .map(|(_, t)| t.clone())
                         .collect(),
                     column: name.clone(),
+                    like,
                 }
             }
             _ => continue,
@@ -2999,7 +3013,11 @@ pub(crate) enum ParamPosition {
     /// 派生表と実表を JOIN する文の外側の WHERE の `<列> = $n`。型は候補の実表のうち列を持つものの型が
     /// すべて同じとき引く（`USING`／`NATURAL` の統合列を含む。型が食い違う・列を引けない場合と、複数の
     /// 表が持つ非対応の型は `Text`）。
-    DerivedJoinColumn { tables: Vec<String>, column: String },
+    DerivedJoinColumn {
+        tables: Vec<String>,
+        column: String,
+        like: bool,
+    },
     /// `SELECT` の `WHERE` で `$n op $m`（両辺とも `$n`）の出現。型を決められない
     /// （Issue #2430。同じ番号の別の出現で決まればそれを使い、無ければ宣言型、
     /// それも無ければ `42P18`）。
@@ -3578,6 +3596,7 @@ pub(crate) fn infer_param_positions(tokens: &[Token], param_count: u16) -> Vec<V
             slot.push(ParamPosition::DerivedJoinColumn {
                 tables: s.tables.clone(),
                 column: s.column.clone(),
+                like: s.like,
             });
             continue;
         }
@@ -4309,9 +4328,9 @@ pub(crate) fn substitute_values_typed_with(
     substitute_values_typed_split(tokens, values, values, kinds, typed)
 }
 
-/// JOIN の WHERE の `<列> = $n` へ NULL を束縛した位置の内部専用の印。字句解析器は `$` で始まる識別子を
+/// JOIN の WHERE の `<列> = $n`・`<列> LIKE $n` へ NULL を束縛した位置の内部専用の印。字句解析器は `$` で始まる識別子を
 /// 利用者の入力から作らない（引用識別子も英数字と `_` だけ）ため偽装できない。`sql::allowlist` の
-/// JOIN の WHERE 構文が、この印との等値をどの行にも成立しない条件として読む。置換後の総バイト数の計上
+/// JOIN の WHERE 構文が、この印を比べる項をどの行にも成立しない条件として読む。置換後の総バイト数の計上
 /// （[`decode_bind_values_nullable_typed`]）が NULL を数える `NULL` と同じ 4 バイトにする。
 pub(crate) const NULL_EQUALITY_MARKER: &str = "$nil";
 
