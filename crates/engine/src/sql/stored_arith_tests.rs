@@ -354,7 +354,9 @@ fn policy_check_is_evaluated_with_each_policy_version() {
 fn function_body_is_evaluated_with_its_version_regardless_of_the_caller() {
     let schema = schema("a");
     let parse = |text: &str| {
-        let tokens = crate::sql::lexer::tokenize_rendered(text).expect("tokenize");
+        let tokens =
+            crate::sql::lexer::tokenize_rendered(text, crate::sql::session_word::Input::Expression)
+                .expect("tokenize");
         crate::sql::allowlist::parse_stored_function_body(&tokens).expect("parse")
     };
     let mut registry = UdfRegistry::default();

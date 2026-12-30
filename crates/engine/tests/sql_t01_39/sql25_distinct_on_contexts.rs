@@ -3234,16 +3234,15 @@ fn quoted_keyword_columns_as_keys_work_in_nested_contexts() {
     assert_eq!(rows.len(), 3, "{grouped}");
 }
 
-/// CTE の本文の中の `coalesce("null", ...)` は `NULL` リテラルとして読み、1 行に潰れる
-/// （PostgreSQL は列参照で 3 行。変更前からの挙動）。
-// tracked: #3534
-// intentional: docs/design/select-distinct-on.md
+/// CTE の本文の中の `coalesce("null", ...)` も列参照として読み、3 行のまま（SQL-26・Issue #4620）。
 #[test]
-fn quoted_null_in_cte_body_keys_is_still_read_as_null() {
+fn quoted_null_in_cte_body_keys_is_read_as_the_column() {
     let (core, _g) = build_keyword_columns("sql25-don-ctx-jquoted-cte");
     let ctx = ctx_for("tenant-a", false);
     let sql = r#"WITH c AS (SELECT DISTINCT ON (coalesce("null", 'z')) n FROM qk) SELECT n FROM c"#;
-    assert_eq!(ns(&core, &ctx, sql), vec![1], "{sql}");
+    let mut got = ns(&core, &ctx, sql);
+    got.sort_unstable();
+    assert_eq!(got, vec![1, 2, 3], "{sql}");
 }
 
 /// JOIN の `ORDER BY` 末尾のキーの判定は、後続の `OFFSET`・`FETCH`・`LIMIT`・向きの語に

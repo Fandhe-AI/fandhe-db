@@ -79,7 +79,7 @@ fn render_predicate(predicate: &WherePredicate, consts: bool) -> String {
             let column = column_ref(column);
             format!("{column} = {}", if *value { "true" } else { "false" })
         }
-        WherePredicate::BoolColumn { column } => column_ref(column).into_owned(),
+        WherePredicate::BoolColumn { column } => render_column_operand(column),
         WherePredicate::Compare { column, op, value } => {
             let column = column_ref(column);
             format!(
@@ -143,11 +143,39 @@ fn render_predicate(predicate: &WherePredicate, consts: bool) -> String {
     }
 }
 
+/// 単独で値になる位置の列名。裸で出すと再解析でリテラルや値関数に化ける名前は、二重引用符付きで出す。
+fn render_column_operand(name: &str) -> String {
+    if ValueFunctionKind::from_keyword(name).is_some()
+        || ["null", "true", "false"]
+            .iter()
+            .any(|w| name.eq_ignore_ascii_case(w))
+    {
+        format!("\"{name}\"")
+    } else {
+        name.to_string()
+    }
+}
+
 /// 行値比較 `(l1, ...) <op> (r1, ...)` の正規化描画（CHECK・VIEW 本文・部分索引が共有）。
 /// 成分は [`render_expr`]、`!=` は `<>` へ正規化される（構文段は両方を同じ演算子へ畳む）。
 pub(crate) fn render_row_compare(lhs: &[Expr], op: udf_call::ArrayCmpOp, rhs: &[Expr]) -> String {
     use udf_call::ArrayCmpOp;
-    let side = |items: &[Expr]| items.iter().map(render_expr).collect::<Vec<_>>().join(", ");
+    // 真偽値リテラルは、利用者が書いた裸の語で保存する。以前の版の列と読まれる位置では括弧で囲む。
+    let item = |e: &Expr, facing: Option<&Expr>| match super::row_compare::bool_literal_word(e) {
+        Some(word) if facing.is_some_and(|f| super::row_compare::literal_needs_parens(op, f)) => {
+            format!("({word})")
+        }
+        Some(word) => word.to_string(),
+        None => render_expr(e),
+    };
+    let side = |items: &[Expr], others: &[Expr]| {
+        items
+            .iter()
+            .enumerate()
+            .map(|(i, e)| item(e, others.get(i)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     let op_str = match op {
         ArrayCmpOp::Eq => "=",
         ArrayCmpOp::Ne => "<>",
@@ -156,7 +184,7 @@ pub(crate) fn render_row_compare(lhs: &[Expr], op: udf_call::ArrayCmpOp, rhs: &[
         ArrayCmpOp::Gt => ">",
         ArrayCmpOp::Ge => ">=",
     };
-    format!("({}) {op_str} ({})", side(lhs), side(rhs))
+    format!("({}) {op_str} ({})", side(lhs, rhs), side(rhs, lhs))
 }
 
 /// `WherePredicate::Expression` は常に `Expr::Binary { op: <比較演算子>, lhs, rhs }`
@@ -206,16 +234,7 @@ pub(crate) fn render_expr(expr: &Expr) -> String {
         // 時刻の SQL 値関数予約語（`current_date` 等）と同名の列は、再解析で
         // `Expr::ValueFunction` に化けないよう二重引用符付きで出す（SQL-37・Issue #1586）。
         // 予約語以外は従来どおり引用なし（既存の保存形式との互換維持）。
-        Expr::Ident(name) => {
-            // 列名 `null` も裸で出すと再解析で `Expr::Null` に化ける（単純 CASE の被演算子・
-            // 比較値は NULL リテラルを許す文脈。Issue #3279）ため引用して出す。
-            if ValueFunctionKind::from_keyword(name).is_some() || name.eq_ignore_ascii_case("null")
-            {
-                format!("\"{name}\"")
-            } else {
-                name.clone()
-            }
-        }
+        Expr::Ident(name) => render_column_operand(name),
         // 時刻の値関数は CHECK 本体で `42601` として拒否される（SQL-37・TABLE-16。
         // `udf_call::first_non_builtin_call`）ため通常は到達しないが、網羅のため往復できる形で出す。
         Expr::ValueFunction { kind, precision } => match precision {
