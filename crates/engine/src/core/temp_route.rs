@@ -435,7 +435,10 @@ impl EngineCore {
         core.batch_limits = template.batch_limits;
         core.transaction_limits = template.transaction_limits;
         core.dml_limits = template.dml_limits;
-        core.schema_limits = template.schema_limits;
+        // 単位ごとの数の上限は引き継がない。一時 DB はセッション専用で、共有の `public` ではない。
+        core.schema_limits = template
+            .schema_limits
+            .with_object_counts(Default::default());
         core.scan_limits = template.scan_limits;
         core.group_by_limits = template.group_by_limits;
         core.temp_table_limits = template.temp_table_limits;
@@ -2394,7 +2397,12 @@ impl EngineCore {
                     let n = if expands_to_constraint { 2 } else { 1 };
                     Some(session.temp_tables().oid_allocator().reserve(n)?)
                 };
-                let outcome = crate::sql::ddl::execute_create_index(&core.storage, ctx, stmt)?;
+                let outcome = crate::sql::ddl::execute_create_index(
+                    &core.storage,
+                    ctx,
+                    stmt,
+                    core.schema_limits.object_counts(),
+                )?;
                 // 確定後に容量上限を検査し、超過なら今回作った索引を戻して `54000`（DDL も上限を
                 // 迂回させない）。既存索引への no-op 成功では何も戻さない。
                 if !existed {

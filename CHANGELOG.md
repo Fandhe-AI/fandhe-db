@@ -9,6 +9,8 @@
 
 ### Changed
 
+- ENUM 型・ビュー・索引・SEQUENCE・matview の数の上限を、テナントの全 SCHEMA の合計と共有の `public` ごとに起動時の `--max-catalog-objects-per-tenant`・`--max-public-catalog-objects` で下げられるようにした（Issue #4551・SQL-46 ポインタ。[schema-limits-cli.md](docs/design/schema-limits-cli.md)）。未指定の挙動は変わらない。公開 API に `schema_limits::ObjectCountLimits` と `SchemaLimits::with_object_counts` を追加した。
+  BREAKING CHANGE: ENUM 型の数の上限の超過は `42601` でなく `54000` になり、`CatalogError` は `Invalid` でなく `ViewLimitExceeded` になる。`SchemaLimitsRawFlags` にフィールドを 2 つ追加した（構造体リテラルで組み立てる下流は追記が必要）。
 - 文の条件（`WHERE`・`HAVING`・`FILTER`・`ON CONFLICT DO UPDATE ... WHERE` など）と、集計・ウィンドウ集計の引数・集計の内側の `ORDER BY` の整数どうしの算術を、投影と同じく整数で計算する（Issue #4647・SQL-24・SQL-42・SQL-57・SQL-58 ポインタ。残る差は [select-distinct-on.md](docs/design/select-distinct-on.md) §11）。
   BREAKING CHANGE: **条件に整数の除算を使う `SELECT`・`UPDATE`・`DELETE` の対象の行が、エラーにならずに変わる。** `DELETE FROM t WHERE a / 2 = 1` は `a = 2` だけでなく `a = 3` の行も消す。小数で割りたい箇所は `a / 2.0` と書くこと。ビュー・マテリアライズドビュー・関数の中の文の条件も同じ（マテリアライズドビューの中身は次の `REFRESH` で変わる）。`REAL` どうしの演算は単精度で計算する。
   BREAKING CHANGE: `SMALLINT`・`INTEGER` の式を引数に取る集計を結果の列にすると、値と型が変わる。`sum(a / 2)` は `double precision` から `bigint`、`avg`・分散系は `numeric`、`min`・`max` は式の型になる。集計を読む式（`HAVING`・`ORDER BY`・`sum(a / 2) / 2` のような投影）は、`sum`・`min`・`max` を整数で、`avg`・分散系を倍精度で計算する。`BIGINT`・`REAL` の式の集計は値だけが変わり、型は `double precision` のまま。集合演算の枝・`WITH RECURSIVE`・`CREATE TABLE AS` の中の式引数の集計は、値も型も変わらない（受け皿 #4647）。

@@ -1,4 +1,5 @@
-//! `--max-table-columns`／`--max-array-elements`／`--max-enum-labels` opt-in
+//! `--max-table-columns`／`--max-array-elements`／`--max-enum-labels`／
+//! `--max-catalog-objects-per-tenant`／`--max-public-catalog-objects` opt-in
 //! （Issue #1548。ポインタ: SQL-46）をバイナリ子プロセスとして起動し、CLI 引数の
 //! 受理・拒否（fail-closed）を外形的に検証する結合テスト。`wire_dml_limits_cli.rs`
 //! と同じ流儀（実バイナリを `CARGO_BIN_EXE_wire-server` で起動し、stderr の
@@ -103,7 +104,7 @@ fn wait_for_listening(child: &mut Child) -> bool {
 /// R1: 範囲内の値はいずれのフラグも起動を妨げない。
 #[test]
 fn in_range_values_start_listening() {
-    let cases: [&[&str]; 4] = [
+    let cases: [&[&str]; 6] = [
         &["--max-table-columns", "1"],
         &["--max-table-columns", "256"],
         &["--max-array-elements", "1024", "--max-enum-labels", "256"],
@@ -114,6 +115,18 @@ fn in_range_values_start_listening() {
             "1",
             "--max-enum-labels",
             "1",
+        ],
+        &[
+            "--max-catalog-objects-per-tenant",
+            "1",
+            "--max-public-catalog-objects",
+            "1",
+        ],
+        &[
+            "--max-catalog-objects-per-tenant",
+            "10000",
+            "--max-public-catalog-objects",
+            "10000",
         ],
     ];
     for (idx, extra_args) in cases.iter().enumerate() {
@@ -159,6 +172,8 @@ fn invalid_missing_duplicate_or_out_of_range_values_are_rejected() {
         ("--max-table-columns", "257"),
         ("--max-array-elements", "1025"),
         ("--max-enum-labels", "257"),
+        ("--max-catalog-objects-per-tenant", "10001"),
+        ("--max-public-catalog-objects", "10001"),
     ];
     let mut cases: Vec<(&str, Vec<&str>, Option<&str>)> = Vec::new();
     for (flag, over) in flags {

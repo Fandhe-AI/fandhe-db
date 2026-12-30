@@ -4878,6 +4878,13 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 対象・対象外の棚卸しと方式は [schema-tenant-namespace.md](schema-tenant-namespace.md)「追記（Issue #4550）」。
 - テスト: `crates/engine/src/catalog/table_count_tests.rs`・`catalog/ddl_export/tests.rs`。
 
+## Issue #4551: カタログのオブジェクト数の上限をテナントと public ごとに設定する（SQL-46 のポインタ）
+
+- 起動フラグ `--max-catalog-objects-per-tenant`・`--max-public-catalog-objects`。判定は `crates/engine/src/catalog/object_count.rs`。
+- ENUM 型の数の上限の超過は `42601` から `54000` へ変わった（破壊的変更）。
+- 記録先: `schema-tenant-namespace.md`「追記（Issue #4551）」・`schema-limits-cli.md`・`enum-type-ddl.md`。
+- 依存・`unsafe`・CI の変更なし。
+
 ## Issue #4647（先行分）: 条件と集計の引数の整数の算術を PostgreSQL 17 に揃える（SQL-24・SQL-42・SQL-57・SQL-58 ポインタ）
 
 - 文の条件・集計の引数・集計の内側の `ORDER BY` を、投影と同じ型付きの算術で束縛する（`udf_call::ExprArith`・`parser::PredicateContext`）。
@@ -4897,9 +4904,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 条件・集計の引数の `bigint` の演算は 2^53 を超えても続ける（`BuiltinFn::ConditionInt8Arith`）。入れ子の中間値は丸めずに
   渡し、`abs(b * b) / b` のように丸めた値を割る形だけ、以前と同じ倍精度の除算にする。
 - UDF 呼び出しの結果は、条件・集計の引数の算術の被演算子と数値の集計の引数そのもの（`udf_call::ExprPlace`）では、
-  `RETURNS` の宣言型、無ければ倍精度とする（`with_declared_result_kind`）。`CAST`・配列・ほかの関数の引数と
-  `array_agg` などの要素は、受理していた変換を保つため展開後の種別のまま渡す。
-  引数・戻り値の値を変えない型変換は展開後の式に残らず、列の型から推測すると小数を切り捨てるため。投影は以前のままで、
+  `RETURNS` の宣言型、無ければ倍精度とする（`with_declared_result_kind`）。引数・戻り値の値を変えない型変換は展開後の
+  式に残らず、列の型から推測すると小数を切り捨てるため。`CAST`・配列・ほかの関数の引数と `array_agg` などの要素は、
+  受理していた変換を保つため展開後の種別のまま渡す。投影は以前のままで、
   本体の最上位が `abs`・`GREATEST`・`LEAST` のときに別の引数の型を使う誤りだけを直した（`is_bound_from`）。
 - テスト: `crates/engine/tests/sql_t01_39/sql4647_integer_condition_arith.rs`・`tests/core_misc/expression_index_planner.rs`。
   照合: `scripts/pg17_compare/integer_arith_conditions/`。

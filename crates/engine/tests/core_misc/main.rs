@@ -83,6 +83,7 @@ mod mode_estimation;
 mod nesting_limits;
 mod numeric_column;
 mod numeric_column_predicates;
+mod object_count_limits;
 mod oid_floor_replay;
 mod oid_ledger_tables;
 mod parallel_search;
