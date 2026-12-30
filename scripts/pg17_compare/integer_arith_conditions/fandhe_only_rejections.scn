@@ -21,3 +21,7 @@ S
 # 関数の結果は整数でも倍精度として計算する（投影と同じ）。
 Q SELECT id FROM t WHERE length('abc') / 2 = 1 ORDER BY id
 Q SELECT id FROM t WHERE mod(a, 2) / 2 = 0 ORDER BY id
+# 書かれた順に評価するため、後ろの条件で除かれる行の範囲外も 22003 になる（PG17 は計画時に並べ替える。
+# 条件を先に書けばどちらも受理する）。これは #4647 で倍精度から整数の計算に変わった形。
+Q SELECT id FROM t WHERE a * 500000000 < 0 AND id = 3
+Q SELECT id FROM t WHERE id = 3 AND a * 500000000 < 0
