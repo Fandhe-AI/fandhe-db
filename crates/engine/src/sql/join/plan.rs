@@ -695,7 +695,7 @@ pub(super) fn flatten_conjuncts<'e>(expr: &'e JoinWhereExpr, out: &mut Vec<&'e J
 }
 
 /// `SELECT` の JOIN の `WHERE` の最上位の `AND` の要素の定数の語を読む。引用付きの語はつねに列参照。
-/// `bare_words` は文の全体に現れる引用なしの `true`・`false`・`null`（[`ValidatedJoin::where_constants`]）。
+/// 読んだ語は `words`（この JOIN のトークンの引用なしの `true`・`false`・`null`）から 1 つずつ取り除く。
 ///
 /// - 裸の `true` は、同名の列があっても定数（PostgreSQL と同じ。保存した定義や準備済み文の意味が、
 ///   列の追加で変わらない）。条件を足さないので外部結合の NULL 埋めの行も残る。
@@ -704,26 +704,19 @@ pub(super) fn flatten_conjuncts<'e>(expr: &'e JoinWhereExpr, out: &mut Vec<&'e J
 /// - `<列> = null` も、同名の列があっても定数で、どの行にも成立しない `<列> < <列>` にする。等値と同じく
 ///   strict なので外部結合の簡約は値を比べる文と変わらず、左辺の列の解決・権限・RLS も通常の葉と同じに
 ///   掛かる。
-/// - 定数を 1 つでも読んだ場合、定数として読まなかった同じ 3 語が列に解決できる文は `42703` で拒否する。
-///   同じ文の中で同じ語が定数と列の両方になり、PostgreSQL と違う行を返す（書き込みでは行を消す）ことを
-///   防ぐ。位置は区別せず、文のどこに現れても数える（拒否側に倒す）。
 fn resolve_constant_words(
     expr: &JoinWhereExpr,
-    scope: &JoinScope<'_>,
-    bare_words: &[String],
+    words: &mut Vec<&str>,
 ) -> Result<JoinWhereExpr, SqlSurfaceError> {
     let is_bare = |column: &ColumnRef, word: &str| {
         column.qualifier().is_none()
             && !column.is_quoted_bool_word()
             && column.name().eq_ignore_ascii_case(word)
     };
-    let mut remaining: Vec<&str> = bare_words.iter().map(String::as_str).collect();
-    let mut consumed = false;
     let mut consume = |word: &str| {
-        if let Some(i) = remaining.iter().position(|w| *w == word) {
-            remaining.swap_remove(i);
+        if let Some(i) = words.iter().position(|w| *w == word) {
+            words.swap_remove(i);
         }
-        consumed = true;
     };
     let mut conjuncts: Vec<&JoinWhereExpr> = Vec::new();
     flatten_conjuncts(expr, &mut conjuncts);
@@ -757,17 +750,26 @@ fn resolve_constant_words(
             other => out.push(other.clone()),
         }
     }
-    if consumed {
-        for word in remaining {
-            let column = ColumnRef::unqualified(word.to_string());
-            if !matches!(scope.resolve(&column), Err(e) if e.wire_code() == "42703") {
-                return Err(SqlSurfaceError::UndefinedColumn {
-                    name: word.to_string(),
-                });
-            }
+    Ok(JoinWhereExpr::And(out))
+}
+
+/// 定数の形を持つ文で、この JOIN が定数として読まなかった裸の `true`・`false`・`null` が、結合する表の列に
+/// 解決できれば `42703` にする。同じ文の中で同じ語が定数と列の両方になり、PostgreSQL と違う行を返す
+/// （書き込みでは行を消す）ことを防ぐ。定数を持たない外側の JOIN も同じに拒否する。位置は区別せず、文の
+/// どこに現れても数える（拒否側に倒す）。
+fn reject_words_read_two_ways(
+    words: &[&str],
+    scope: &JoinScope<'_>,
+) -> Result<(), SqlSurfaceError> {
+    for word in words {
+        let column = ColumnRef::unqualified(word.to_string());
+        if !matches!(scope.resolve(&column), Err(e) if e.wire_code() == "42703") {
+            return Err(SqlSurfaceError::UndefinedColumn {
+                name: word.to_string(),
+            });
         }
     }
-    Ok(JoinWhereExpr::And(out))
+    Ok(())
 }
 
 pub(super) fn leaf_to_where(
@@ -1307,9 +1309,19 @@ pub(super) fn build_plan<'a>(
     // WHERE: conjunct ごとに外部結合を簡約し、プッシュダウンか残余へ振り分ける。
     let mut pushdown: Vec<Vec<WherePredicate>> = relations.iter().map(|_| Vec::new()).collect();
     let mut residual: Vec<ResNode> = Vec::new();
-    let constants = match (&validated.where_clause, &validated.where_constants) {
-        (Some(w), Some(words)) => Some(resolve_constant_words(w, &b.scope, words)?),
-        _ => None,
+    let constants = match &validated.where_constants {
+        Some(bare) => {
+            let mut words: Vec<&str> = bare.words.iter().map(String::as_str).collect();
+            let resolved = match &validated.where_clause {
+                Some(w) => Some(resolve_constant_words(w, &mut words)?),
+                None => None,
+            };
+            if bare.statement_has_constant {
+                reject_words_read_two_ways(&words, &b.scope)?;
+            }
+            resolved
+        }
+        None => None,
     };
     if let Some(where_clause) = constants.as_ref().or(validated.where_clause.as_deref()) {
         let mut conjuncts: Vec<&JoinWhereExpr> = Vec::new();

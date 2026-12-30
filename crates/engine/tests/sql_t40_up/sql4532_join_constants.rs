@@ -227,7 +227,7 @@ fn words_that_name_columns_never_read_differently_from_constants() {
         ("TRUE AND (a.s = 'y' OR TRUE)", all),
         ("true AND NOT null", none),
         ("true AND NOT false", all),
-        ("a.s = null OR a.s = 'y'", y),
+        ("true AND (a.s = null OR a.s = 'y')", y),
         ("a.s = 'x' AND a.s = null", none),
     ] {
         add("", w, rows);
@@ -251,7 +251,12 @@ fn words_that_name_columns_never_read_differently_from_constants() {
             .collect();
         format!("rows [{}]", cells.join(", "))
     };
-    let rejected = |out: &str| out.starts_with("42703|") || out.starts_with("42601|");
+    // `ON` の裸の語が真偽列でない列に解決される文は、束縛段の型の拒否（`22000`）が先に返る。
+    let rejected = |out: &str| {
+        ["42703|", "42601|", "22000|"]
+            .iter()
+            .any(|code| out.starts_with(code))
+    };
     let count = |t: &str| run(&core, &format!("SELECT id FROM {t} ORDER BY id"));
     for (n, (on, w, rows)) in cases.iter().enumerate() {
         let q = format!("SELECT a.id AS i {}", join(on, w));
@@ -325,6 +330,13 @@ fn words_that_name_columns_never_read_differently_from_constants() {
         let rows = if w.ends_with("true") { all } else { y };
         assert!(rejected(&out) || out == ids(rows), "{sql}: {out}");
     }
+    // 逆向き: 定数が外側にあり、本文が同じ語を列として読む形。
+    let sql = format!(
+        "SELECT q.i FROM (SELECT a.id AS i {}) AS q JOIN ga AS c ON c.id = q.i WHERE true ORDER BY q.i",
+        join("", "a.s >= null")
+    );
+    let out = run(&core, &sql);
+    assert!(rejected(&out) || out == ids(none), "{sql}: {out}");
 }
 
 /// 列の無い引用付きの語は定数にならず、簡易クエリと拡張クエリのどちらも `42703`。`MERGE` の

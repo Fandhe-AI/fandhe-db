@@ -4999,12 +4999,12 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 記録先: `logical-dump.md` 第 15.6 節。
 - 依存・`unsafe`・公開 API・ダンプの形式・CI の変更なし。
 
-## Issue #4532: JOIN の `WHERE` の定数の項と `LIKE $n`（SQL-67・WIRE-12 ポインタ）
+## Issue #4532: JOIN の `WHERE` の定数の項（SQL-67 ポインタ）
 
 - `SELECT` の JOIN の `WHERE` の最上位の `AND` の要素で、裸の `true` と `<列> = NULL` を受理する
-  （`sql/join/plan.rs` の `resolve_constant_words`。裸の `true` は同名の列があっても定数、引用付きの語は列参照）。`true` は条件を除き、`= NULL` は束縛した
-  NULL と同じ葉にする。
-- 派生表の本文の受理位置は `<実表の列> LIKE $n` を加える（`TEXT`・`VARCHAR` の列だけ）。
+  （`sql/join/plan.rs` の `resolve_constant_words`。裸の語は同名の列があっても定数、引用付きの語は列参照）。`true` は
+  条件を除き、`= NULL` は束縛した NULL と同じ葉にする。
+- 定数の形を持つ文で、JOIN が同じ 3 語を列として読む位置が残る場合は `42703` にする。
 - テスト: `sql_t40_up/sql4532_join_constants.rs`・`wire_sql/wire_sql4532_derived_join_params.rs`。PG17 照合:
   `scripts/pg17_compare/array_upper_series/join_constants.scn`。
 - 記録先: `system-catalog-tenant-boundary.md`「P9 の実装（#4532）」。

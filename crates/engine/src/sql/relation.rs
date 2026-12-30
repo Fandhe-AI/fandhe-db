@@ -101,7 +101,7 @@ impl TableRef {
 pub struct ColumnRef {
     qualifier: Option<String>,
     name: String,
-    /// 字句段が引用付き `"true"`／`"false"` として残した非修飾名か（等価比較には含めない）。
+    /// 引用付き `"true"`／`"false"`／`"null"` と書かれた非修飾名か（裸の定数の語と区別する印。等価比較には含めない）。
     quoted_bool_word: bool,
 }
 
