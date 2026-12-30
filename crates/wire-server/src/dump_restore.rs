@@ -164,8 +164,7 @@ fn unpopulated_warning(name: &str, why: RestoredMatview) -> String {
         _ => format!(
             "it has no recorded owner and reads a table with policies for named roles; as a role \
              with DDL privileges, run ALTER MATERIALIZED VIEW {name} OWNER TO <role>, then REFRESH \
-             MATERIALIZED VIEW {name}; <role> needs SELECT on the tables and views it reads, and \
-             USAGE on their schemas"
+             MATERIALIZED VIEW {name}; <role> needs SELECT on the tables and views it reads"
         ),
     };
     format!("WARNING: materialized view {name} was restored without data: {fix}")

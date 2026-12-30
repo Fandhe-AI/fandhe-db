@@ -428,8 +428,8 @@ COPY <表> (<列>, ...) FROM STDIN;
 - 知らせ方: 標準エラーに 1 件 1 行の `WARNING`（名前と、下の「直し方」の要約）、標準出力の要約に件数、終了コード 6。名前は、復元側が英数字と `_` に絞った `REFRESH` の対象だけを出す
 - 直し方:
   1. DDL 権限のあるロールで `ALTER MATERIALIZED VIEW <名前> OWNER TO <ロール>` を実行する。所有者は、そのロールに見える行を中身にしてよいものを選ぶ
-  2. 所有者にしたロールに、本文が読む表・VIEW の `SELECT` を付与する。テナントの SCHEMA 配下のものを読むなら、その SCHEMA の `USAGE` も要る。足りないと、`OWNER TO` は成功しても `REFRESH` が `42501` になる
-  3. `REFRESH MATERIALIZED VIEW <名前>` を実行する。所有者を記録した後は DDL 権限だけでは足りず、所有者・`MAINTAIN` の保持者・初期ロールのどれかで実行する（[role-privilege-model.md](role-privilege-model.md)「matview の REFRESH」）
+  2. 所有者にしたロールに、本文が読む表・VIEW の `SELECT` を付与する。足りないと、`OWNER TO` は成功しても `REFRESH` が `42501` になる
+  3. `REFRESH MATERIALIZED VIEW <名前>` を実行する。所有者を記録した後は DDL 権限だけでは足りず、所有者・`MAINTAIN` の保持者・初期ロールのどれかで実行する（[role-privilege-model.md](role-privilege-model.md)「matview の REFRESH」）。SCHEMA 配下のマテリアライズド VIEW を DDL 権限の無い所有者本人が実行するなら、名前を解決するためにその SCHEMA の `USAGE` も要る。ほかの実行者のときは、所有者の `USAGE` は検査しない（保存済みの本文の参照。同文書の K11 と同じ）
   4. それを読むマテリアライズド VIEW を、読まれる側から順に `REFRESH` する
 - 直さずに取り直したダンプでは、中身なしのものは `WITH NO DATA` で作ったものと区別されない。次の復元は終了コード 0 になり、警告は出ない（中身なしのまま戻る）
 - 終了コードを 0 にしない理由: 自動化が警告を見落とすと、読み取りが `55000` になって初めて気づく。公開は済んでいるが運用者の確認が要る場合に 0 以外を返すのは、終了コード 3 と同じ流儀である。3 とは直し方が違うので値を分けた。3 と重なったときは 3 を返し、警告は出す

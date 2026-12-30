@@ -629,6 +629,26 @@ fn sql_as(
     role: Option<u64>,
     sql: &str,
 ) -> Result<engine::sql::SqlOutcome, engine::sql::allowlist::SqlSurfaceError> {
+    run_sql(core, tenant, role, true, sql)
+}
+
+/// ロール `role` に束縛した、DDL 権限の無いセッションで 1 文を実行する。
+fn sql_without_ddl(
+    core: &engine::core::EngineCore,
+    tenant: &str,
+    role: u64,
+    sql: &str,
+) -> Result<engine::sql::SqlOutcome, engine::sql::allowlist::SqlSurfaceError> {
+    run_sql(core, tenant, Some(role), false, sql)
+}
+
+fn run_sql(
+    core: &engine::core::EngineCore,
+    tenant: &str,
+    role: Option<u64>,
+    ddl: bool,
+    sql: &str,
+) -> Result<engine::sql::SqlOutcome, engine::sql::allowlist::SqlSurfaceError> {
     use engine::storage::Visibility;
     let ctx = engine::policy::PolicyContext::with_visibilities(
         tenant,
@@ -637,7 +657,9 @@ fn sql_as(
     .expect("context");
     let mut session = engine::sql::mode::SessionState::default();
     assert!(session.bind_resolution_tenant(tenant));
-    session.allow_ddl();
+    if ddl {
+        session.allow_ddl();
+    }
     if let Some(id) = role {
         session.bind_role_ids(id, id);
     }
@@ -652,7 +674,14 @@ fn ownerless_matviews_over_role_policies_are_restored_without_data() {
     let fx = common::TempFixtureDir::new("dump-ownerless-matview");
     let db = fx.db_path_str();
     let dir = dir_of(&db);
-    let mvs = ["direct", "via_view", "nested", "in_schema", "owned", "open"];
+    let mvs = [
+        "direct",
+        "via_view",
+        "nested",
+        "app.in_schema",
+        "owned",
+        "open",
+    ];
     {
         let core = open_core(&db);
         for sql in [
@@ -668,7 +697,7 @@ fn ownerless_matviews_over_role_policies_are_restored_without_data() {
             "CREATE SCHEMA app",
             "CREATE TABLE app.st (id BIGINT PRIMARY KEY)",
             "INSERT INTO app.st (id) VALUES (1), (2), (3) USING OPERATION_ID 'op-3'",
-            "CREATE MATERIALIZED VIEW in_schema AS SELECT id FROM app.st",
+            "CREATE MATERIALIZED VIEW app.in_schema AS SELECT id FROM app.st",
             "CREATE MATERIALIZED VIEW owned AS SELECT id FROM t",
             "CREATE MATERIALIZED VIEW open AS SELECT id FROM free",
             "CREATE UNIQUE INDEX direct_u ON direct (id)",
@@ -700,18 +729,17 @@ fn ownerless_matviews_over_role_policies_are_restored_without_data() {
     assert_eq!(code(&o), Some(6), "stderr: {err}");
     let warnings: Vec<&str> = err.lines().filter(|l| l.contains("WARNING")).collect();
     assert_eq!(warnings.len(), 4, "{err}");
-    let owner_fix =
-        "<role> needs SELECT on the tables and views it reads, and USAGE on their schemas";
+    let owner_fix = "<role> needs SELECT on the tables and views it reads";
     for (mv, fix) in [
-        ("direct", owner_fix),
-        ("via_view", owner_fix),
-        ("in_schema", owner_fix),
-        ("nested", "populate that one first"),
+        ("\"direct\"", owner_fix),
+        ("\"via_view\"", owner_fix),
+        ("app.in_schema", owner_fix),
+        ("\"nested\"", "populate that one first"),
     ] {
         assert!(
-            warnings.iter().any(|l| l.contains(&format!(
-                "materialized view \"{mv}\" was restored without data"
-            )) && l.contains(fix)),
+            warnings.iter().any(|l| l
+                .contains(&format!("materialized view {mv} was restored without data"))
+                && l.contains(fix)),
             "{mv}: {err}"
         );
     }
@@ -742,33 +770,32 @@ fn ownerless_matviews_over_role_policies_are_restored_without_data() {
     );
 
     // 警告の案内どおりに直せる。`OWNER TO` は DDL 権限のある束縛済みロール（`ow`。ロール ID は作成順で 1）で行い、
-    // `REFRESH` は所有者本人ではない運用者で行う（所有者の `SELECT`・`USAGE` が検査される）。
+    // `REFRESH` は所有者本人ではない運用者で行う（所有者の `SELECT` が検査される）。
     {
         let core = open_core(&restored);
-        for mv in ["direct", "via_view", "in_schema"] {
-            let sql = format!("ALTER MATERIALIZED VIEW \"{mv}\" OWNER TO ow");
+        for mv in ["direct", "via_view", "app.in_schema"] {
+            let sql = format!("ALTER MATERIALIZED VIEW {mv} OWNER TO ow");
             sql_as(&core, "tenant-a", Some(1), &sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
         }
-        for (mv, grants) in [
-            ("direct", &["GRANT SELECT ON t TO ow"][..]),
-            ("via_view", &["GRANT SELECT ON v TO ow"][..]),
-            (
-                "in_schema",
-                &[
-                    "GRANT SELECT ON app.st TO ow",
-                    "GRANT USAGE ON SCHEMA app TO ow",
-                ][..],
-            ),
+        for (mv, source) in [
+            ("direct", "t"),
+            ("via_view", "v"),
+            ("app.in_schema", "app.st"),
         ] {
-            let refresh = format!("REFRESH MATERIALIZED VIEW \"{mv}\"");
-            for grant in grants {
-                let e = operator_sql(&core, "tenant-a", &refresh).expect_err(&refresh);
-                assert_eq!(e.wire_code(), "42501", "{refresh} before {grant}");
-                sql_as(&core, "tenant-a", Some(1), grant)
-                    .unwrap_or_else(|e| panic!("{grant}: {e}"));
-            }
+            let refresh = format!("REFRESH MATERIALIZED VIEW {mv}");
+            let e = operator_sql(&core, "tenant-a", &refresh).expect_err(&refresh);
+            assert_eq!(e.wire_code(), "42501", "{refresh}");
+            let grant = format!("GRANT SELECT ON {source} TO ow");
+            sql_as(&core, "tenant-a", Some(1), &grant).unwrap_or_else(|e| panic!("{grant}: {e}"));
             operator_sql(&core, "tenant-a", &refresh).unwrap_or_else(|e| panic!("{refresh}: {e}"));
         }
+        // DDL 権限の無い所有者本人が SCHEMA 配下の matview を指すときだけ、その SCHEMA の `USAGE` が要る。
+        let own = "REFRESH MATERIALIZED VIEW app.in_schema";
+        let e = sql_without_ddl(&core, "tenant-a", 1, own).expect_err(own);
+        assert_eq!(e.wire_code(), "42501", "{own}");
+        let usage = "GRANT USAGE ON SCHEMA app TO ow";
+        sql_as(&core, "tenant-a", Some(1), usage).expect(usage);
+        sql_without_ddl(&core, "tenant-a", 1, own).expect(own);
         let nested = "REFRESH MATERIALIZED VIEW \"nested\"";
         operator_sql(&core, "tenant-a", nested).expect(nested);
     }
