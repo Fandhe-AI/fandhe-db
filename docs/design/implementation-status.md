@@ -4899,14 +4899,26 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
   - 集計を読む式（集計後の投影・`HAVING`・`ORDER BY`）は、numeric を返す集計（`avg`・分散系）を倍精度の別の項目として
     読む。整数で読むのは `sum`・`min`・`max` で、式が `is_integer_form` の形（乗算・UDF・2^53 以上のリテラルを含まない）の
     ときだけ。numeric のまま計算すると、桁あふれと、型を受けない演算での拒否が起きるため。
-  - 結果の型をほかの枝・後の文が前提にする場所は `parser::ExprAggregateGuard` で狭める。集合演算・再帰 CTE・
-    `CREATE TABLE AS` は値も型も以前のまま（受け皿 #4647）、`INSERT ... SELECT` と `MERGE` の元は numeric だけを倍精度にする。
+  - 式引数の集計は、値も型も以前のまま（倍精度）を既定とし、結果の列をクライアントへ返す最上位の文だけが新しい型を
+    明示的に有効にする（`Statement::use_typed_aggregates` が検証済みの文へ印を付ける。`ExprArith` を引数で渡し、
+    スレッドローカルは使わない）。Describe と実行は同じ印を読むので、型が食い違わない。
+- 式引数の集計の新しい型を有効にする場所は次がすべてで、ほかは以前のまま（受け皿 #4647）。
+  - 文の種類: 最上位の集計文（`Statement::Aggregate`）、最上位の走査のウィンドウ集計（`Statement::Scan`）、派生表・CTE・ビューを
+    読む最上位の文の外側の集計とウィンドウ集計（`Statement::BufferedView` の `outer`）。一時表へ振り分けた文（`SessionRouted`）の
+    中の同じ 3 種も含む。
+  - 入口: `EngineCore::parse_sql`・`EngineCore::execute_sql`、簡易クエリ（トランザクションの外と中）、拡張クエリの Parse・Bind・Describe。
+  - 有効にしない場所: 派生表・CTE・ビューの本文、スカラー・相関・`IN`・`EXISTS` の部分クエリ、`LATERAL`、集合演算の枝、
+    `WITH RECURSIVE`、`CREATE TABLE AS`・マテリアライズドビュー、`INSERT ... SELECT`・`MERGE` の元、関数・トリガの本文、
+    カーソル、`COPY (...) TO`、`EXPLAIN`。`sum`・`min`・`max` の整数の計算と、集計の内側の `ORDER BY` も同じ範囲。
+  - `WHERE`・`HAVING`・`FILTER` の条件の計算（条件が読む集計の引数を除く）は、この印に依らず整数。`HAVING` の比較は、整数で読むかを辺ごとに決める。
 - 条件・集計の引数の `bigint` の演算は 2^53 を超えても続ける（`BuiltinFn::ConditionInt8Arith`）。入れ子の中間値は丸めずに
   渡し、`abs(b * b) / b` のように丸めた値を割る形だけ、以前と同じ倍精度の除算にする。
 - UDF 呼び出しの結果は、条件・集計の引数の算術の被演算子と数値の集計の引数そのもの（`udf_call::ExprPlace`）では、
   `RETURNS` の宣言型、無ければ倍精度とする（`with_declared_result_kind`）。引数・戻り値の値を変えない型変換は展開後の
   式に残らず、列の型から推測すると小数を切り捨てるため。`CAST`・配列・ほかの関数の引数と `array_agg` などの要素は、
-  受理していた変換を保つため展開後の種別のまま渡す。投影は以前のままで、
+  受理していた変換を保つため展開後の種別のまま渡す。`RETURNS` の無い UDF の実引数、整数と宣言されていない UDF の結果を
+  含む `%`・`mod`、同じ結果を `%`・`round`・`CAST` などで使う `HAVING` の式は、呼び出しや式ごと以前の束縛にして、拒否していた
+  文を新しく受理しない。投影は以前のままで、
   本体の最上位が `abs`・`GREATEST`・`LEAST` のときに別の引数の型を使う誤りだけを直した（`is_bound_from`）。
 - テスト: `crates/engine/tests/sql_t01_39/sql4647_integer_condition_arith.rs`・`tests/core_misc/expression_index_planner.rs`。
   照合: `scripts/pg17_compare/integer_arith_conditions/`。

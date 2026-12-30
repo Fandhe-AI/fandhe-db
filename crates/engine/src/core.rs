@@ -35,7 +35,6 @@
 //! （fail-closed。詳細は [`PrefilterCache`] 参照）。二重防御はキャッシュ経路・非キャッシュ
 //! 経路のいずれでも `PrefilterSnapshot::search_with`／`search_uncached` が同一に適用する。
 
-use crate::sql::parser::{ExprAggregateGuard, ExprAggregates};
 use crate::storage::change_log::CaptureWriteTxn as _;
 use std::collections::HashMap;
 use std::path::Path;
@@ -3855,6 +3854,22 @@ fn attach_public_qualified(
     }
 }
 
+impl ParsedSql {
+    /// 結果をそのままクライアントへ返す最上位の `SELECT` の集計を、PostgreSQL と同じ型で計算する
+    /// （Issue #4647）。文の解析の入口のうち、利用者が送った文を解析するもの（[`EngineCore::parse_sql`]・
+    /// 簡易クエリ・拡張クエリの Parse／Bind／Describe）だけが呼ぶ（[`EngineCore::execute_sql`] は文へ直接印を
+    /// 付ける）。関数・トリガの本文、カーソル、`COPY`、`EXPLAIN`、書き込みの元は呼ばないか対象にならず、
+    /// 以前と同じ倍精度のまま。
+    /// Describe と実行は同じ印を読む。
+    fn use_typed_aggregates(&mut self) {
+        match self {
+            ParsedSql::Statement(s) => s.use_typed_aggregates(),
+            ParsedSql::SessionRouted(r) => r.inner_mut().use_typed_aggregates(),
+            _ => {}
+        }
+    }
+}
+
 /// 結合 DML の `RETURNING` の距離項目のうち右辺が `$n` のものへ印を付ける（Parse のダミー文だけ）。
 fn mark_returning_placeholders(parsed: &mut ParsedSql, tokens: &[crate::sql::lexer::Token]) {
     let returning = match parsed {
@@ -6295,12 +6310,15 @@ impl EngineCore {
         let resolver = self.schema_resolver(ctx);
         let resolved_tokens =
             crate::sql::relation_name::tokenize_resolved_with(sql, false, Some(&resolver))?;
-        match crate::sql::allowlist::validate_session_sql_tokens(
+        let mut stmt = crate::sql::allowlist::validate_session_sql_tokens(
             &resolved_tokens,
             &self.storage,
             0,
             self.nesting_limits,
-        )? {
+        )?;
+        // 結果をそのまま返す最上位の文（`ParsedSql::use_typed_aggregates` と同じ扱い。Issue #4647）。
+        stmt.use_typed_aggregates();
+        match stmt {
             crate::sql::allowlist::Statement::SetSearchMode { .. } => {
                 Err(crate::sql::allowlist::SqlSurfaceError::unsupported(
                     "SET search_mode requires a session-aware entry point",
@@ -6934,7 +6952,9 @@ impl EngineCore {
         sql: &str,
     ) -> Result<ParsedSql, crate::sql::allowlist::SqlSurfaceError> {
         let tokens = crate::sql::cursor::tokenize_marked_motion(sql, &self.result_limits)?;
-        self.parse_tokens(tokens)
+        let mut parsed = self.parse_tokens(tokens)?;
+        parsed.use_typed_aggregates();
+        Ok(parsed)
     }
 
     /// TABLE-18・SQL-23・TASK-205（Issue #909）: `INSERT`／`TRUNCATE`／
@@ -11030,7 +11050,6 @@ impl EngineCore {
         limits: &crate::result_limits::ResultLimits,
         writer: Option<&redb::WriteTransaction>,
     ) -> Result<Vec<crate::sql::exec::ColumnMeta>, crate::sql::allowlist::SqlSurfaceError> {
-        let _aggs = ExprAggregateGuard::enter(ExprAggregates::NoNumeric);
         let query = ParsedSql::Statement((*stmt.query).clone());
         // 内側の列の導出の間だけ開く（`ON CONFLICT`・`RETURNING` の束縛へは漏らさない）。
         let _schema_fn = schema_fn_scope::describe_schema_fn_scope(&query);
@@ -11660,6 +11679,7 @@ impl EngineCore {
             // 実行は `dummy_parsed` を複製するため、ここで保持して実行時の衝突検査を通す。
             attach_public_qualified(&mut parsed, &public_qualified, create_public);
             mark_returning_placeholders(&mut parsed, &tokens);
+            parsed.use_typed_aggregates();
             parsed
         };
         // Issue #2437・WIRE-24 (1)(5): 宣言型と文脈の型の変換可否は、構造検証 parse の成功後に
@@ -12389,6 +12409,7 @@ impl EngineCore {
         // 簡易クエリ経路（`execute_sql_in_txn`）と検証の参照時点を揃える。
         let substituted = Self::normalize_row_count_clauses(substituted)?;
         let mut parsed = self.parse_tokens_r(substituted, None, read_snap)?;
+        parsed.use_typed_aggregates();
         attach_public_qualified(
             &mut parsed,
             &prepared.public_qualified,
@@ -13699,7 +13720,7 @@ impl EngineCore {
         }
         // 定数式の畳み込み（INSERT VALUES・DEFAULT）は parse 中に行われるため、セッション
         // TimeZone を parse 区間へも張る（ゾーン無し `TIMESTAMPTZ` リテラル・`AT LOCAL`。Issue #1576）。
-        let parsed = {
+        let mut parsed = {
             let _session_tz_scope = session_time_zone_scope(session);
             let resolver = self.schema_resolver_for(ctx, session);
             // Tx 外の解析（重ね見なし）なので点照会の窓口は要らない。
@@ -13713,6 +13734,7 @@ impl EngineCore {
                 None,
             )?
         };
+        parsed.use_typed_aggregates();
         // 一時カタログに対する細かいゲートは上の parse で通過済みのため、粗いゲートを持たない
         // 内部版を呼ぶ（TABLE-44・Issue #1681）。
         let access_mode = crate::sql::transaction::session_access_mode(session);
@@ -14050,7 +14072,10 @@ impl EngineCore {
                 }
             })();
             match parsed {
-                Ok(parsed) => parsed,
+                Ok(mut parsed) => {
+                    parsed.use_typed_aggregates();
+                    parsed
+                }
                 Err(e) => {
                     // 点照会の読み取り失敗（`XX000`）は復帰不可に倒す（走査を `enter` で行っていた時と同じ。Issue #3633）。
                     txn.fail_for(&e);
@@ -15926,6 +15951,7 @@ impl EngineCore {
         let _session_tz_scope = session_time_zone_scope(session);
         let tokens = Self::normalize_row_count_clauses(dummy_tokens)?;
         let mut parsed = self.parse_tokens_r(tokens, None, Some(snap))?;
+        parsed.use_typed_aggregates();
         attach_public_qualified(
             &mut parsed,
             &prepared.public_qualified,
@@ -16588,7 +16614,6 @@ impl EngineCore {
         snap: Option<&redb::ReadTransaction>,
         writer: Option<&redb::WriteTransaction>,
     ) -> Result<Vec<crate::sql::exec::ColumnMeta>, crate::sql::allowlist::SqlSurfaceError> {
-        let _aggs = ExprAggregateGuard::enter(ExprAggregates::Double);
         let (anchor_columns, schemas, join_limits) = self.recursive_cte_plan_inputs(
             session,
             validated,
@@ -16619,7 +16644,6 @@ impl EngineCore {
         snap: Option<&redb::ReadTransaction>,
         writer: Option<&redb::WriteTransaction>,
     ) -> Result<RecursivePlanInputs, crate::sql::allowlist::SqlSurfaceError> {
-        let _aggs = ExprAggregateGuard::enter(ExprAggregates::Double);
         // 定数アンカーの `current_schema()` 系と接続情報の関数は、通常の定数 SELECT が張るスコープの外で
         // 実行されるため未対応（Execute の実行本体の前提）。Describe と Execute が同じ `0A000` になるよう
         // 共有経路で拒否する。
@@ -18830,7 +18854,6 @@ impl EngineCore {
             // `ctx`・同一の `read_txn`（単一スナップショット）で既存の走査経路を通る（RLS 暗黙適用）。
             // 外側の WHERE・ORDER BY・射影・集計・LIMIT は呼び出し元の `BufferedView` 腕が適用する。
             crate::sql::allowlist::Statement::RecursiveCte(validated) => {
-                let _aggs = ExprAggregateGuard::enter(ExprAggregates::Double);
                 // 静的に決まるエラー（アンカーの束縛・再帰項の束縛・列数・型・照合・未対応型）は、アンカーを
                 // 実行する前に Describe と同じ経路で検査する（データ依存の実行エラーに覆われない。
                 // Describe／Execute で同じエラー）。

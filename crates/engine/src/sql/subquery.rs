@@ -4326,6 +4326,7 @@ fn prepare_correlated_scalar_aggregate(
     let grouped = ValidatedAggregate {
         table_name: plain.table_name.clone(),
         items,
+        aggregate_arith: plain.aggregate_arith,
         where_predicates: plain.where_predicates.clone(),
         group_by: Some(GroupByClause {
             qualified_order_names: Vec::new(),

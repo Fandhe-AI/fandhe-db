@@ -30,7 +30,6 @@ use crate::sql::cell_sort::{sort_rows, OrderClass, OrderKeyPlan};
 use crate::sql::exec::{Cell, ColumnMeta, QueryResult, ResultRow};
 use crate::sql::join::values::{cmp_class, CmpClass};
 use crate::sql::order_value::NullPlacement;
-use crate::sql::parser::{ExprAggregateGuard, ExprAggregates};
 use crate::sql::udf_call::UdfRegistry;
 
 /// 重複除去を伴う演算（`UNION`／`INTERSECT`／`EXCEPT`）の行キー集合の基数上限
@@ -1033,7 +1032,6 @@ pub(crate) fn prepare(
     result_limits: &crate::result_limits::ResultLimits,
     leaves: Option<&mut Vec<BoundSetLeaf>>,
 ) -> Result<(Option<usize>, usize, Vec<OrderKeyPlan>), SqlSurfaceError> {
-    let _aggs = ExprAggregateGuard::enter(ExprAggregates::Double);
     // 全体 `LIMIT` の範囲検証（`1..=設定値`）を全枝の走査・合成より前に行う（[`describe_columns`] と同じ検証を共有し、Execute／Describe の受理・拒否を一致させる）。
     let validated_limit = match limit {
         Some(n) => Some(crate::sql::parser::validate_search_limit_with(
@@ -1379,7 +1377,6 @@ pub(crate) fn execute_with_budget_and_result_limits(
     group_limits: crate::group_by_limits::GroupByLimits,
     result_limits: &crate::result_limits::ResultLimits,
 ) -> Result<QueryResult, SqlSurfaceError> {
-    let _aggs = ExprAggregateGuard::enter(ExprAggregates::Double);
     let (validated_limit, validated_offset, order_plan) = prepare(
         schemas,
         tree,
@@ -1450,7 +1447,6 @@ pub(crate) fn describe_columns(
     order_by: &[SetOrderKey],
     result_limits: &crate::result_limits::ResultLimits,
 ) -> Result<Vec<ColumnMeta>, SqlSurfaceError> {
-    let _aggs = ExprAggregateGuard::enter(ExprAggregates::Double);
     if let Some(n) = limit {
         crate::sql::parser::validate_search_limit_with(n, result_limits)?;
     }

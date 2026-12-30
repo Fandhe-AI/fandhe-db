@@ -5225,6 +5225,8 @@ pub(crate) struct WindowSelectItem {
     /// 行はこの項目の累積器の入力からだけ除き、パーティション・peer・フレーム位置には残す。
     pub(crate) filter: Vec<WherePredicate>,
     pub(crate) alias: Option<String>,
+    /// [`ValidatedAggregate::aggregate_arith`] と同じ。
+    pub(crate) aggregate_arith: super::udf_call::ExprArith,
 }
 
 /// フレーム句のモード（SQL-64 (2)・Issue #1887）。
@@ -5767,6 +5769,36 @@ pub struct ValidatedAggregate {
     /// `GROUP BY` 句（TASK-167・SQL-14）。`None` なら TASK-166・SQL-13 の
     /// 単一行集計（既存の受理形）のまま。
     pub(crate) group_by: Option<GroupByClause>,
+    /// 集計の引数の計算と結果の型（Issue #4647）。検証は常に倍精度にし、結果列をそのまま返す文だけを
+    /// [`Statement::use_typed_aggregates`] が型付きにする。
+    pub(crate) aggregate_arith: super::udf_call::ExprArith,
+}
+
+impl Statement {
+    /// この文の結果列へそのまま出る集計を、PostgreSQL と同じ型（`bigint`・`numeric`・式の型）で計算する
+    /// （Issue #4647）。`core` が、結果をクライアントへ返す最上位の文にだけ呼ぶ。内側の問い合わせ
+    /// （派生表・CTE・部分クエリ・集合演算の枝・ほかの文の元）は、外側が列の型を前提にするため変えない。
+    pub(crate) fn use_typed_aggregates(&mut self) {
+        let typed = super::udf_call::ExprArith::Typed;
+        let windows = match self {
+            Statement::Aggregate(v) => {
+                v.aggregate_arith = typed;
+                return;
+            }
+            Statement::Scan(v) => &mut v.window_items,
+            Statement::BufferedView(v) => match &mut v.outer {
+                BufferedOuter::Aggregate(v) => {
+                    v.aggregate_arith = typed;
+                    return;
+                }
+                BufferedOuter::Rows(v) => &mut v.window_items,
+            },
+            _ => return,
+        };
+        for item in windows {
+            item.aggregate_arith = typed;
+        }
+    }
 }
 
 impl ValidatedAggregate {
@@ -8854,6 +8886,7 @@ impl<'a> Parser<'a> {
             frame,
             filter,
             alias,
+            aggregate_arith: super::udf_call::ExprArith::Float,
         })
     }
 
@@ -31353,6 +31386,7 @@ fn build_aggregate_from_resolved(
             items,
             where_predicates,
             group_by,
+            aggregate_arith: super::udf_call::ExprArith::Float,
         }),
         super::view::Resolved::View {
             base_table,
@@ -31385,6 +31419,7 @@ fn build_aggregate_from_resolved(
                 items,
                 where_predicates: merged,
                 group_by,
+                aggregate_arith: super::udf_call::ExprArith::Float,
             })
         }
         // 評価後射影形ビューへの集計は [`aggregate_statement_from_resolved`] が
@@ -31641,6 +31676,7 @@ fn buffered_aggregate_outer(
             items,
             where_predicates,
             group_by,
+            aggregate_arith: super::udf_call::ExprArith::Float,
         })))
     }
 }

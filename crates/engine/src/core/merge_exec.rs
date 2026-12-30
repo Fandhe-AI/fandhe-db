@@ -29,7 +29,6 @@ use crate::sql::join::merge_plan::{plan_merge, Choice, MergeEval, MergeSourceInp
 use crate::sql::merge_bind::{bind_merge, BoundMerge, BoundMergeAction, MergeBindInput};
 use crate::sql::mode::SessionState;
 use crate::sql::parser::BoundInsert;
-use crate::sql::parser::{ExprAggregateGuard, ExprAggregates};
 use crate::sql::transaction::SessionTransaction;
 use crate::sql::udf_call::UdfRegistry;
 use crate::sql::view::{resolve_from, Resolved};
@@ -430,7 +429,6 @@ impl EngineCore {
         alias: &str,
         column_aliases: Option<&[String]>,
     ) -> Result<TableSchema, SqlSurfaceError> {
-        let _aggs = ExprAggregateGuard::enter(ExprAggregates::NoNumeric);
         let parsed = super::ParsedSql::Statement(query.clone());
         let metas = match src {
             MergeSubquerySrc::Snap(read_txn) => self.describe_parsed_in_session_snap(
@@ -1402,7 +1400,6 @@ impl EngineCore {
         joined: &crate::sql::join::dml::JoinedDmlPlan,
         limits: &crate::sql::join::JoinLimits,
     ) -> Result<QueryResult, SqlSurfaceError> {
-        let _aggs = ExprAggregateGuard::enter(ExprAggregates::NoNumeric);
         let cap = self.write_input_cap()?;
         let outcome = if matches!(query, Statement::ConstSelect(_)) {
             // `FROM` なしの定数式はテーブルを読まないため、読み取り経路ではなく定数式の実行本体へ渡す。

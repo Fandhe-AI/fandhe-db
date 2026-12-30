@@ -879,7 +879,7 @@ fn static_type_of(
 ) -> Option<crate::sql::udf_call::ExprType> {
     let udfs = crate::sql::udf_call::UdfRegistry::default();
     let mut budget = crate::sql::udf_call::MAX_EXPR_NODES;
-    crate::sql::udf_call::bind_index_key_expr(sub, schema, &udfs, &mut budget)
+    crate::sql::udf_call::bind_order_expr(sub, schema, &udfs, &mut budget)
         .ok()
         .map(|(_, ty)| ty)
 }
@@ -944,7 +944,7 @@ fn array_source_elem(
             let udfs = crate::sql::udf_call::UdfRegistry::default();
             let mut budget = crate::sql::udf_call::MAX_EXPR_NODES;
             let (bound, _) =
-                crate::sql::udf_call::bind_index_key_expr(e, schema, &udfs, &mut budget).ok()?;
+                crate::sql::udf_call::bind_order_expr(e, schema, &udfs, &mut budget).ok()?;
             match bound {
                 BoundExpr::ArraySlice { elem, .. } => Some(elem),
                 BoundExpr::ArrayFn(f)
@@ -1240,8 +1240,7 @@ pub(crate) fn bind_index_expression(
     let folded = fold_session_local_literals(expr)?;
     let udfs = crate::sql::udf_call::UdfRegistry::default();
     let mut budget = crate::sql::udf_call::MAX_EXPR_NODES;
-    let (bound, ty) =
-        crate::sql::udf_call::bind_index_key_expr(&folded, schema, &udfs, &mut budget)?;
+    let (bound, ty) = crate::sql::udf_call::bind_order_expr(&folded, schema, &udfs, &mut budget)?;
     check_bound_index_expression_determinism(&folded, schema)?;
     check_index_result_type(ty)?;
     let sql = crate::sql::check_constraint::render_expr(&folded);

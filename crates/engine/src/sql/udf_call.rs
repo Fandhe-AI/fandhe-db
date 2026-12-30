@@ -2262,6 +2262,14 @@ impl ExprPlace {
         ..Self::CONDITION
     };
 
+    /// 計算の仕方が `arith` の条件の位置。
+    fn condition(arith: ExprArith) -> Self {
+        match arith {
+            ExprArith::Typed => Self::CONDITION,
+            ExprArith::Float => Self::PROJECTION,
+        }
+    }
+
     /// この位置にある式 `expr` の、部分式の位置。
     fn of_children(self, expr: &Expr) -> Self {
         if !self.condition {
@@ -5971,10 +5979,7 @@ pub(crate) fn bind_expr_with_arith(
         registry,
         case_nesting: 0,
         typed_arith: arith == ExprArith::Typed,
-        place: match arith {
-            ExprArith::Typed => ExprPlace::CONDITION,
-            ExprArith::Float => ExprPlace::PROJECTION,
-        },
+        place: ExprPlace::condition(arith),
         clock: time_fn::current_clock(),
         collation_leaf: false,
         numeric_arith: false,
@@ -5991,6 +5996,7 @@ pub(crate) fn bind_array_agg_element(
     schema: &TableSchema,
     registry: &UdfRegistry,
     node_budget: &mut usize,
+    arith: ExprArith,
 ) -> Result<(BoundExpr, crate::catalog::ArrayElemType), SqlSurfaceError> {
     let mut env = BindEnv {
         schema: Some(schema),
@@ -5998,8 +6004,8 @@ pub(crate) fn bind_array_agg_element(
         param_decl: std::collections::HashMap::new(),
         registry,
         case_nesting: 0,
-        typed_arith: true,
-        place: ExprPlace::CONDITION,
+        typed_arith: arith == ExprArith::Typed,
+        place: ExprPlace::condition(arith),
         clock: time_fn::current_clock(),
         collation_leaf: false,
         numeric_arith: false,
@@ -6150,20 +6156,22 @@ pub(crate) fn bind_projection_expr_json_ok(
 }
 
 /// 集計の引数と、集計の内側の `ORDER BY` の式を束縛する（Issue #4647。`sql::parser` が使う）。
-/// [`bind_projection_expr_json_ok`] との違いは [`ExprPlace::AGGREGATE_ARGUMENT`] で束縛する点だけ
-/// （[`crate::sql::parser::ExprAggregates::Double`] の区間では投影と同じ）。
+/// [`bind_projection_expr_json_ok`] との違いは [`ExprPlace::AGGREGATE_ARGUMENT`] で束縛する点だけ。
+/// 倍精度で計算する集計（[`ExprArith::Float`]）には使わない。
 pub(crate) fn bind_aggregate_input_expr(
     expr: &Expr,
     schema: &TableSchema,
     registry: &UdfRegistry,
     node_budget: &mut usize,
 ) -> Result<(BoundExpr, ExprType, Option<ColumnType>), SqlSurfaceError> {
-    use crate::sql::parser::{expr_aggregates, ExprAggregates};
-    let place = match expr_aggregates() {
-        ExprAggregates::Typed | ExprAggregates::NoNumeric => ExprPlace::AGGREGATE_ARGUMENT,
-        ExprAggregates::Double => ExprPlace::PROJECTION,
-    };
-    bind_projection_expr_inner(expr, schema, registry, node_budget, false, place)
+    bind_projection_expr_inner(
+        expr,
+        schema,
+        registry,
+        node_budget,
+        false,
+        ExprPlace::AGGREGATE_ARGUMENT,
+    )
 }
 
 /// [`bind_projection_expr_json_ok`] の本体。`numeric_arith` は集計式項目（Issue #1812）だけ、
@@ -6316,10 +6324,10 @@ pub(crate) fn require_wired_collation(
     }
 }
 
-/// 式索引のキーの式を束縛する（`sql::index_expr` が使う。TABLE-25）。保存される定義なので整数の除算も
-/// f64 のまま（[`ExprArith::Float`]）で、jsonb 結果（パス演算子・jsonb 列）を許す。
+/// f64 意味論の式キーを束縛する（式索引と、倍精度で計算する集計の内側の `ORDER BY` が使う。TABLE-25）。
+/// [`bind_expr_with_arith`] の [`ExprArith::Float`] との違いは jsonb 結果（パス演算子・jsonb 列）を許す点だけ。
 /// 文の式キー（`ORDER BY` など）は投影と同じ [`bind_projection_expr_json_ok`] を使う。
-pub(crate) fn bind_index_key_expr(
+pub(crate) fn bind_order_expr(
     expr: &Expr,
     schema: &TableSchema,
     registry: &UdfRegistry,
@@ -7525,6 +7533,14 @@ pub(super) fn bind_expr_any(
     if !place.condition {
         return bind_expr_any_scoped(expr, env, node_budget);
     }
+    let remainder = match expr {
+        Expr::Binary { op, .. } => *op == BinOp::Rem,
+        Expr::Call { name, .. } => name.eq_ignore_ascii_case("mod"),
+        _ => false,
+    };
+    if remainder && calls_non_integer_udf(expr, env.registry) {
+        return with_float_arith(env, |env| bind_expr_any_scoped(expr, env, node_budget));
+    }
     env.place = place.of_children(expr);
     let result = bind_expr_any_scoped(expr, env, node_budget);
     env.place = place;
@@ -7534,6 +7550,66 @@ pub(super) fn bind_expr_any(
         }
         _ => result,
     }
+}
+
+/// `f` を、以前の計算（倍精度の算術）の束縛で実行する（Issue #4647）。整数の種別が要る文を新しく受理しない
+/// ために、条件・集計の引数の一部だけを戻す。
+fn with_float_arith<T>(env: &mut BindEnv<'_>, f: impl FnOnce(&mut BindEnv<'_>) -> T) -> T {
+    let saved = (env.typed_arith, env.place);
+    (env.typed_arith, env.place) = (false, ExprPlace::PROJECTION);
+    let result = f(env);
+    (env.typed_arith, env.place) = saved;
+    result
+}
+
+/// 結果が整数と宣言されていない UDF の呼び出しを含むか（Issue #4647）。結果の種別は展開後の本体から
+/// 整数に見えることがあるため、整数だけを受理する演算（`%` など）の束縛が調べる。
+pub(crate) fn calls_non_integer_udf(expr: &Expr, registry: &UdfRegistry) -> bool {
+    let mut stack = vec![expr];
+    while let Some(e) = stack.pop() {
+        if let Expr::Call { name, .. } = e {
+            let kind = registry
+                .get(name)
+                .filter(|_| !is_builtin_function_name(name))
+                .map(|def| def.return_type.as_ref().and_then(|t| t.numeric_kind()));
+            if matches!(kind, Some(None | Some(NumericKind::Float4))) {
+                return true;
+            }
+        }
+        crate::sql::allowlist::push_expr_children(e, &mut stack);
+    }
+    false
+}
+
+/// `+ - * /`・比較・条件式と、`abs`・`GREATEST`・`LEAST`・UDF の呼び出しだけの式か（Issue #4647。
+/// `HAVING` の束縛が、整数の種別で受理が変わる演算や関数を含まないことを確かめる）。
+pub(crate) fn is_plain_arithmetic(expr: &Expr) -> bool {
+    let mut stack = vec![expr];
+    while let Some(e) = stack.pop() {
+        let plain = match e {
+            Expr::Binary { op, .. } => *op != BinOp::Rem,
+            Expr::Call { name, .. } => {
+                !is_builtin_function_name(name)
+                    || ["abs", "greatest", "least"]
+                        .iter()
+                        .any(|f| name.eq_ignore_ascii_case(f))
+            }
+            Expr::Ident(_)
+            | Expr::Number(_)
+            | Expr::String(_)
+            | Expr::Null
+            | Expr::Case { .. }
+            | Expr::Coalesce(_)
+            | Expr::NullIf(..)
+            | Expr::IsDistinctFrom { .. } => true,
+            _ => false,
+        };
+        if !plain {
+            return false;
+        }
+        crate::sql::allowlist::push_expr_children(e, &mut stack);
+    }
+    true
 }
 
 /// [`bind_expr_any`] の本体（位置の更新を除く）。
@@ -11770,14 +11846,20 @@ fn bind_call(
         // `param_types.len() == params.len()` は `define_function_with_types` が確立する不変条件。
         let mut bound_args = Vec::with_capacity(args.len());
         let mut clock_flags = Vec::with_capacity(args.len());
+        // 結果の型の宣言が無い UDF は、条件・集計の引数でも呼び出しごと以前の計算のままにする（Issue #4647）。
+        // 実引数だけを整数で計算すると、型が決まらず拒否していた呼び出しを新しく受理してしまう。
+        let float_args = env.place.condition && def.return_type.is_none();
         for (i, a) in args.iter().enumerate() {
             let before = CLOCK_TIMESTAMP_BINDS.with(std::cell::Cell::get);
-            match def.param_types.get(i).and_then(Option::as_ref) {
-                Some(declared) => {
-                    bound_args.push(bind_typed_udf_arg(name, a, declared, env, node_budget)?)
-                }
-                None => bound_args.push(bind_expr_in(a, env, node_budget)?),
-            }
+            let mut bind = |env: &mut BindEnv<'_>| match def.param_types.get(i) {
+                Some(Some(declared)) => bind_typed_udf_arg(name, a, declared, env, node_budget),
+                _ => bind_expr_in(a, env, node_budget),
+            };
+            bound_args.push(if float_args {
+                with_float_arith(env, bind)?
+            } else {
+                bind(env)?
+            });
             clock_flags.push(CLOCK_TIMESTAMP_BINDS.with(std::cell::Cell::get) != before);
         }
         let inner_clock_params: std::collections::HashSet<String> = def

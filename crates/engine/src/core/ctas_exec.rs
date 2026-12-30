@@ -28,7 +28,6 @@ use crate::sql::allowlist::{SqlSurfaceError, Statement, ValidatedCreateTableAs};
 use crate::sql::ddl::{map_create_table_catalog_error, CreateTableAsOutcome};
 use crate::sql::exec::QueryResult;
 use crate::sql::mode::SessionState;
-use crate::sql::parser::{ExprAggregateGuard, ExprAggregates};
 use crate::sql::transaction::SessionTransaction;
 use crate::sql::SqlOutcome;
 use crate::storage::Storage;
@@ -81,7 +80,6 @@ impl EngineCore {
         column_names: &[String],
         writer: Option<&redb::WriteTransaction>,
     ) -> Result<Vec<ColumnDef>, SqlSurfaceError> {
-        let _aggs = ExprAggregateGuard::enter(ExprAggregates::Double);
         // `writer` が `Some`（DDL を積んだ Tx）なら、列の導出は確定済みカタログではなく共有 write txn を読む
         // （結線済みの形だけを受け付け、ほかは `0A000`。世代キャッシュには触れない）。
         let query = ParsedSql::Statement(statement.clone());
@@ -541,7 +539,6 @@ impl EngineCore {
         stmt: &ValidatedCreateTableAs,
         query: Statement,
     ) -> Result<u64, SqlSurfaceError> {
-        let _aggs = ExprAggregateGuard::enter(ExprAggregates::Double);
         let (_, limits) = self.ctas_input_row_limit()?;
         // 時刻は文の先頭で 1 度だけ確定し、内側の問い合わせの `now()` で共有する（`INSERT ... SELECT` と同じ）。
         let (clock, _clock_scope) = ctas_statement_clock()?;

@@ -385,6 +385,7 @@ fn aggregate_arguments_have_postgres_types_and_values() {
     );
 }
 
+// tracked: #4647
 #[test]
 fn collecting_aggregates_and_inner_order_by_use_integer_division() {
     let (core, _g) = setup("sql4647-collect");
@@ -427,8 +428,7 @@ fn collecting_aggregates_and_inner_order_by_use_integer_division() {
         let ty = format!("{:?}", r.columns);
         assert!(ty.contains(elem), "{expr}: {ty}");
     }
-    // `bigint` の演算は 2^53 を超えると近似になるため、正確な値を要る配列の要素には使えない
-    // （tracked: #4647）。
+    // `bigint` の演算は 2^53 を超えると近似になるため、正確な値を要る配列の要素には使えない。
     let sql = "SELECT array_agg(b / 2) FROM t";
     assert_eq!(code(&core, "t1", sql), "0A000", "{sql}");
 }
@@ -1014,7 +1014,7 @@ fn expressions_over_expression_aggregates_do_not_overflow_or_reject() {
     check_in_session(&core, &setup, &cases);
 }
 
-/// 結果の型をほかの枝・後の文が前提にする場所では、式引数の集計は倍精度のまま受理される。
+/// 結果の列へそのまま出ない集計（集合演算の枝・再帰 CTE・ほかの文の元）は、以前と同じ値と型のまま受理される。
 #[test]
 fn expression_aggregates_stay_double_where_other_columns_depend_on_them() {
     let (core, _g) = setup("sql4647-agg-double");
@@ -1060,8 +1060,8 @@ fn expression_aggregates_stay_double_where_other_columns_depend_on_them() {
                  ON sink.id = s.g WHEN MATCHED THEN UPDATE SET v = s.x",
                 "ok",
             ),
-            // 整数の除算の結果は変わらない（3 / 2 と 5 / 2 の平均は 1.5）。
-            ("SELECT id, v, n FROM sink ORDER BY id", "1,1.5,0|2,1.5,2"),
+            // `a / 2` も以前と同じ倍精度の除算（1.5 と 2.5 の平均は 2）。
+            ("SELECT id, v, n FROM sink ORDER BY id", "1,2,0|2,2,2"),
         ],
     );
 }
@@ -1109,4 +1109,149 @@ fn bigint_arithmetic_beyond_the_exact_double_range() {
     }
     let cases: Vec<(&str, &str)> = cases.iter().map(|(q, e)| (q.as_str(), *e)).collect();
     check_in_session(&core, &setup, &cases);
+}
+
+/// 派生表・CTE・部分クエリの中の集計は、外側の式が列の型を前提にするので以前と同じ値と型のまま使える。
+/// 最上位の文の結果の列だけが PostgreSQL と同じ型になる。
+#[test]
+fn aggregates_inside_nested_queries_stay_usable_in_outer_expressions() {
+    let (core, _g) = setup("sql4647-nested");
+    let setup = [
+        "CREATE TABLE q (id int PRIMARY KEY, g int, a int, d double precision)",
+        "INSERT INTO q VALUES (1, 1, 3, 1.5), (2, 1, 2, 2), (3, 2, -3, 1), (4, 2, 8, 5), (5, 3, 7, 7)",
+        "CREATE TABLE oa (id int PRIMARY KEY, k int, v int)",
+        "CREATE TABLE ob (id int PRIMARY KEY, aid int, v int)",
+        "INSERT INTO oa VALUES (1, 1, 2), (2, 2, 1)",
+        "INSERT INTO ob VALUES (1, 1, 2), (2, 1, 3), (3, 2, 1)",
+        "CREATE FUNCTION mean() RETURNS double precision LANGUAGE sql \
+         AS $f$ SELECT avg(a + 0) FROM q $f$",
+    ];
+    let mut cases: Vec<(String, &str)> = Vec::new();
+    for (agg, half, above) in [
+        ("avg(a + 0)", "1|2|3", "1"),
+        ("variance(a + 0)", "2", "2"),
+        ("sum(a + 0)", "1|2|3", "1"),
+    ] {
+        let body = format!("SELECT g, {agg} AS m, max(d) AS x FROM q GROUP BY g");
+        for (cond, groups) in [("m / 2 > 1", half), ("m > x", above)] {
+            cases.push((
+                format!("SELECT g FROM ({body}) s WHERE {cond} ORDER BY g"),
+                groups,
+            ));
+            cases.push((
+                format!("WITH c AS ({body}) SELECT g FROM c WHERE {cond} ORDER BY g"),
+                groups,
+            ));
+        }
+    }
+    let correlated = "(SELECT avg(b.v + 0) FROM ob b WHERE b.aid = a.k)";
+    for (sql, expected) in [
+        (
+            "WITH c AS (SELECT id, d, avg(a + 0) OVER () AS m FROM q) \
+             SELECT id FROM c WHERE m > d ORDER BY id"
+                .to_string(),
+            "1|2|3",
+        ),
+        (
+            format!("SELECT id, v + {correlated} FROM oa a ORDER BY id"),
+            "1,4.5|2,2",
+        ),
+        (
+            format!("SELECT id FROM oa a WHERE v + 1 > {correlated} ORDER BY id"),
+            "1|2",
+        ),
+        ("SELECT mean()".to_string(), "3.4"),
+    ] {
+        cases.push((sql, expected));
+    }
+    let cases: Vec<(&str, &str)> = cases.iter().map(|(q, e)| (q.as_str(), *e)).collect();
+    check_in_session(&core, &setup, &cases);
+}
+
+/// `HAVING` の比較は辺ごとに計算を決めるので、投影に書いた同じ式と同じ値で判定する。
+#[test]
+fn having_sides_are_evaluated_like_the_same_projection() {
+    let (core, _g) = setup("sql4647-having-sides");
+    let setup = [
+        "CREATE TABLE h (id int PRIMARY KEY, a int)",
+        "INSERT INTO h VALUES (1, 1), (2, 2)",
+    ];
+    check_in_session(
+        &core,
+        &setup,
+        &[
+            ("SELECT sum(a + 0) / 2 FROM h", "1"),
+            (
+                "SELECT sum(a + 0) / 2 FROM h HAVING sum(a + 0) / 2 > 1 * 1",
+                "",
+            ),
+            (
+                "SELECT sum(a + 0) / 2 FROM h HAVING 1 * 1 < sum(a + 0) / 2",
+                "",
+            ),
+            (
+                "SELECT sum(a + 0) / 2 FROM h HAVING sum(a + 0) / 2 = 1 * 1",
+                "1",
+            ),
+            (
+                "SELECT count(*) FROM h HAVING sum(a + 0) / 2 < avg(a + 0)",
+                "2",
+            ),
+        ],
+    );
+}
+
+/// `CREATE TABLE AS` の集計の内側の `ORDER BY` は、値と同じく以前の計算のまま並べる。
+#[test]
+fn inner_order_by_keeps_its_order_in_create_table_as() {
+    let (core, _g) = setup("sql4647-ctas-order");
+    let setup = [
+        "CREATE TABLE y (id int PRIMARY KEY, a int, n text)",
+        "INSERT INTO y VALUES (1, 2, 'two'), (2, 3, 'three'), (3, 1, 'one'), (4, 0, 'zero')",
+        "CREATE TABLE made AS SELECT string_agg(n, ',' ORDER BY a / 2, a DESC) AS s FROM y",
+    ];
+    check_in_session(
+        &core,
+        &setup,
+        &[
+            ("SELECT s FROM made", "zero,one,two,three"),
+            (
+                "SELECT string_agg(n, ',' ORDER BY a / 2, a DESC) FROM y",
+                "one,zero,three,two",
+            ),
+        ],
+    );
+}
+
+/// 整数と宣言されていない UDF の結果を、整数だけを受ける演算や関数へ新しく渡せるようにしない。
+// tracked: #4647
+#[test]
+fn undeclared_or_floating_udf_results_are_not_newly_accepted() {
+    let (core, _g) = setup("sql4647-udf-rejections");
+    let setup = [
+        "CREATE TABLE w (id int PRIMARY KEY, a int)",
+        "INSERT INTO w VALUES (1, 1), (2, 2)",
+        "CREATE FUNCTION r(x int) RETURNS double precision AS x",
+        "CREATE FUNCTION c(x) AS CAST(x AS double precision)",
+        "CREATE FUNCTION f(x double precision) AS x",
+    ];
+    check_in_session(
+        &core,
+        &setup,
+        &[
+            ("SELECT max(a) FROM w HAVING r(max(a)) % 2 = 0", "42883"),
+            ("SELECT max(a) FROM w HAVING mod(r(max(a)), 2) = 0", "42883"),
+            (
+                "SELECT max(a) FROM w HAVING round(r(max(a)), 0) = 2",
+                "42883",
+            ),
+            // 除算は PostgreSQL も受理する。
+            ("SELECT max(a) FROM w HAVING r(max(a)) / 2 = 1", "2"),
+            ("SELECT id FROM w WHERE r(a + 0) % 2 = 1", "0A000"),
+            ("SELECT id FROM w WHERE mod(r(a + 0), 2) = 1", "0A000"),
+            ("SELECT array_agg(r(a) % 2) FROM w", "0A000"),
+            ("SELECT id FROM w WHERE c(a / 2) / 2 = 1", "0A000"),
+            ("SELECT id FROM w WHERE f(a + 0) / 2 = 1", "0A000"),
+        ],
+    );
 }

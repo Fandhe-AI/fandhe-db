@@ -33,7 +33,6 @@ use crate::sql::allowlist::{OnConflictClause, Projection, SqlSurfaceError, State
 use crate::sql::exec::{InsertOutcome, QueryResult, ReturningOutcome};
 use crate::sql::insert_select::{resolve_target_columns, rows_to_bound_inserts, ConversionPlan};
 use crate::sql::mode::SessionState;
-use crate::sql::parser::{ExprAggregateGuard, ExprAggregates};
 use crate::sql::transaction::SessionTransaction;
 use crate::sql::SqlOutcome;
 use crate::tenant::WriteTarget;
@@ -494,7 +493,6 @@ impl EngineCore {
         session: &mut SessionState,
         req: InsertSelectRequest<'_>,
     ) -> Result<SqlOutcome, SqlSurfaceError> {
-        let _aggs = ExprAggregateGuard::enter(ExprAggregates::NoNumeric);
         // 内側の採番は [`Self::execute_numbering_insert_select`] だけが扱う（この経路に届けば拒否する）。
         if select_calls_sequence(session, &req.select) {
             return Err(crate::sql::sequence_scan::unsupported());

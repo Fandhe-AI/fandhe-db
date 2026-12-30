@@ -8169,7 +8169,14 @@ impl BoundAggregateItem {
 
         let udfs = crate::sql::udf_call::UdfRegistry::default();
         let mut node_budget = crate::sql::udf_call::MAX_EXPR_NODES;
-        let input = resolve_aggregate_input(func, &arg, schema, &udfs, &mut node_budget)?;
+        let input = resolve_aggregate_input(
+            func,
+            &arg,
+            schema,
+            &udfs,
+            &mut node_budget,
+            crate::sql::udf_call::ExprArith::Float,
+        )?;
         // `sum`／`avg(<VECTOR>)` は SQL 表層のみ（SQL-72。NoSQL・JOIN はこの入口を使う）。従来どおり
         // `42883` で拒否する（Issue #2038・#2039）。
         if matches!(
@@ -8783,6 +8790,7 @@ fn resolve_aggregate_input(
     schema: &TableSchema,
     udfs: &crate::sql::udf_call::UdfRegistry,
     node_budget: &mut usize,
+    arith: crate::sql::udf_call::ExprArith,
 ) -> Result<AggregateInput, SqlSurfaceError> {
     use crate::sql::allowlist::{AggregateArg, AggregateFunc};
     use crate::sql::udf_call::ExprType;
@@ -9024,7 +9032,8 @@ fn resolve_aggregate_input(
             Err(SqlSurfaceError::undefined_column(name))
         }
         AggregateArg::Expr(expr) => {
-            let (bound, ty, kind) = bind_aggregate_arg_expr(expr, schema, udfs, node_budget)?;
+            let (bound, ty, kind) =
+                bind_aggregate_arg_expr(expr, schema, udfs, node_budget, arith)?;
             match ty {
                 ExprType::Scalar => Ok(scalar_expr_input(bound, kind)),
                 // Issue #919・SQL-26: 文字列スカラー関数の式は投影・`WHERE` から
@@ -9136,54 +9145,16 @@ fn resolve_aggregate_input(
     }
 }
 
-/// 整数の式引数の集計（`sum(a / 2)` など）の計算と結果の型（Issue #4647）。ほかの文・枝が結果の型を
-/// 前提にする場所は、受理していた文を拒否しないよう [`ExprAggregateGuard`] で狭める。
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum ExprAggregates {
-    /// 列の集計と同じ（`bigint`・`numeric`・列の型）。既定。
-    Typed,
-    /// numeric を返す集計だけ倍精度にする。整数の列に numeric を入れられない `INSERT ... SELECT`・
-    /// `MERGE` の元が使う。
-    NoNumeric,
-    /// 引数の計算も結果も倍精度にする。枝の列の型を突き合わせる集合演算・再帰 CTE と、列の型が
-    /// 後の文に残る `CREATE TABLE ... AS` が使う（ビューは式引数の集計を受け付けない）。
-    Double,
-}
-
-thread_local! {
-    static EXPR_AGGREGATES: std::cell::Cell<ExprAggregates> =
-        const { std::cell::Cell::new(ExprAggregates::Typed) };
-}
-
-/// 束縛・実行・Describe の間だけ [`ExprAggregates`] を狭める RAII ガード（drop で直前へ戻す）。
-/// 入れ子の内側が広げることはない。
-pub(crate) struct ExprAggregateGuard(ExprAggregates);
-
-impl ExprAggregateGuard {
-    pub(crate) fn enter(mode: ExprAggregates) -> Self {
-        Self(EXPR_AGGREGATES.with(|c| c.replace(c.get().max(mode))))
-    }
-}
-
-impl Drop for ExprAggregateGuard {
-    fn drop(&mut self) {
-        EXPR_AGGREGATES.with(|c| c.set(self.0));
-    }
-}
-
-/// 現在の [`ExprAggregates`]（集計の引数の束縛 `udf_call::bind_aggregate_input_expr` も読む）。
-pub(crate) fn expr_aggregates() -> ExprAggregates {
-    EXPR_AGGREGATES.with(std::cell::Cell::get)
-}
-
 /// 集計関数の式引数を束縛し、整数として累積するならその種別を返す（[`resolve_aggregate_input`]・
 /// [`resolve_count_distinct_input`] が共有する。Issue #4647）。`smallint`・`integer` の式だけを整数とし、
-/// `bigint` の式（2^53 を超える値を正確に運べない）と浮動小数の式は倍精度で累積する。
+/// `bigint` の式（2^53 を超える値を正確に運べない）と浮動小数の式は倍精度で累積する。`arith` が
+/// [`ExprArith::Float`](crate::sql::udf_call::ExprArith::Float) なら、計算も累積も倍精度にする。
 fn bind_aggregate_arg_expr(
     expr: &Expr,
     schema: &TableSchema,
     udfs: &crate::sql::udf_call::UdfRegistry,
     node_budget: &mut usize,
+    arith: crate::sql::udf_call::ExprArith,
 ) -> Result<
     (
         crate::sql::udf_call::BoundExpr,
@@ -9193,7 +9164,7 @@ fn bind_aggregate_arg_expr(
     SqlSurfaceError,
 > {
     use crate::sql::udf_call::{self, ExprArith, NumericKind};
-    if expr_aggregates() == ExprAggregates::Double {
+    if arith == ExprArith::Float {
         let (bound, ty) =
             udf_call::bind_expr_with_arith(expr, schema, udfs, node_budget, ExprArith::Float)?;
         return Ok((bound, ty, None));
@@ -9243,25 +9214,27 @@ fn resolve_aggregate_item_input(
     node_budget: &mut usize,
     group_by_columns: &[String],
     key_exprs_norm: &[Expr],
+    arith: crate::sql::udf_call::ExprArith,
 ) -> Result<AggregateInput, SqlSurfaceError> {
     if item.func == crate::sql::allowlist::AggregateFunc::StringAgg {
-        return resolve_string_agg_input(item, schema, udfs, node_budget);
+        return resolve_string_agg_input(item, schema, udfs, node_budget, arith);
     }
     if item.func.uses_array_agg_state() {
-        return resolve_array_agg_input(item, schema, udfs, node_budget);
+        return resolve_array_agg_input(item, schema, udfs, node_budget, arith);
     }
     if item.func.is_bool_agg() {
-        return resolve_bool_agg_input(item.func, &item.arg, schema, udfs, node_budget);
+        return resolve_bool_agg_input(item.func, &item.arg, schema, udfs, node_budget, arith);
     }
     if item.func.is_grouping() {
         return resolve_grouping_input(item, group_by_columns, key_exprs_norm, schema);
     }
     if item.distinct && item.func == crate::sql::allowlist::AggregateFunc::Count {
-        resolve_count_distinct_input(&item.arg, schema, udfs, node_budget)
+        resolve_count_distinct_input(&item.arg, schema, udfs, node_budget, arith)
     } else if item.distinct {
         // Issue #3263: `SUM`／`AVG(DISTINCT)` は非 DISTINCT と同じ型検査で束縛し、DISTINCT キーを
         // 定義できない VECTOR 系入力だけを `22000` で拒否する（`COUNT(DISTINCT <VECTOR>)` と同契約）。
-        let input = resolve_aggregate_input(item.func, &item.arg, schema, udfs, node_budget)?;
+        let input =
+            resolve_aggregate_input(item.func, &item.arg, schema, udfs, node_budget, arith)?;
         if matches!(
             input,
             AggregateInput::VectorColumn { .. } | AggregateInput::VectorExpr { .. }
@@ -9272,7 +9245,7 @@ fn resolve_aggregate_item_input(
         }
         Ok(input)
     } else {
-        resolve_aggregate_input(item.func, &item.arg, schema, udfs, node_budget)
+        resolve_aggregate_input(item.func, &item.arg, schema, udfs, node_budget, arith)
     }
 }
 
@@ -9333,6 +9306,7 @@ fn resolve_bool_agg_input(
     schema: &TableSchema,
     udfs: &crate::sql::udf_call::UdfRegistry,
     node_budget: &mut usize,
+    arith: crate::sql::udf_call::ExprArith,
 ) -> Result<AggregateInput, SqlSurfaceError> {
     use crate::sql::allowlist::AggregateArg;
     use crate::sql::udf_call::ExprType;
@@ -9365,7 +9339,8 @@ fn resolve_bool_agg_input(
             Err(SqlSurfaceError::undefined_column(name))
         }
         AggregateArg::Expr(expr) => {
-            let (bound, ty) = crate::sql::udf_call::bind_expr(expr, schema, udfs, node_budget)?;
+            let (bound, ty) =
+                crate::sql::udf_call::bind_expr_with_arith(expr, schema, udfs, node_budget, arith)?;
             match ty {
                 ExprType::Bool => {
                     let program = crate::sql::expr_program::ExprProgram::compile(&bound);
@@ -9390,6 +9365,7 @@ fn bind_string_agg_text_arg(
     schema: &TableSchema,
     udfs: &crate::sql::udf_call::UdfRegistry,
     node_budget: &mut usize,
+    arith: crate::sql::udf_call::ExprArith,
 ) -> Result<BoundTextArg, SqlSurfaceError> {
     use crate::sql::udf_call::{BoundExpr, BuiltinFn, ExprType};
 
@@ -9444,7 +9420,8 @@ fn bind_string_agg_text_arg(
             return Err(SqlSurfaceError::undefined_column(name));
         }
     } else {
-        let (bound, ty) = crate::sql::udf_call::bind_expr(expr, schema, udfs, node_budget)?;
+        let (bound, ty) =
+            crate::sql::udf_call::bind_expr_with_arith(expr, schema, udfs, node_budget, arith)?;
         match ty {
             ExprType::Text => (bound, crate::collation::Collation::DEFAULT),
             ExprType::Bytea => return Err(bytea_unsupported()),
@@ -9493,6 +9470,7 @@ fn resolve_string_agg_input(
     schema: &TableSchema,
     udfs: &crate::sql::udf_call::UdfRegistry,
     node_budget: &mut usize,
+    arith: crate::sql::udf_call::ExprArith,
 ) -> Result<AggregateInput, SqlSurfaceError> {
     use crate::sql::allowlist::AggregateArg;
 
@@ -9512,8 +9490,8 @@ fn resolve_string_agg_input(
             ))
         }
     };
-    let value = bind_string_agg_text_arg(value_expr, schema, udfs, node_budget)?;
-    let delimiter = bind_string_agg_text_arg(delimiter_expr, schema, udfs, node_budget)?;
+    let value = bind_string_agg_text_arg(value_expr, schema, udfs, node_budget, arith)?;
+    let delimiter = bind_string_agg_text_arg(delimiter_expr, schema, udfs, node_budget, arith)?;
 
     let mut keys: Vec<StringAggOrderKey> =
         Vec::with_capacity(item.order_by.len().saturating_add(2));
@@ -9536,7 +9514,14 @@ fn resolve_string_agg_input(
             // 値・区切りに現れない式は、重複排除後の行へ一意に対応しないため拒否する。
             return Err(SqlSurfaceError::AggregateOrderByNotInArguments);
         } else {
-            bind_aggregate_free_order_key(k, schema, udfs, node_budget, order_kind_for_expr_type)?
+            bind_aggregate_free_order_key(
+                k,
+                schema,
+                udfs,
+                node_budget,
+                order_kind_for_expr_type,
+                arith,
+            )?
         };
         keys.push(key);
     }
@@ -9583,6 +9568,7 @@ fn bind_array_agg_value(
     udfs: &crate::sql::udf_call::UdfRegistry,
     node_budget: &mut usize,
     fname: &str,
+    arith: crate::sql::udf_call::ExprArith,
 ) -> Result<(ArrayAggValue, crate::catalog::ArrayElemType), SqlSurfaceError> {
     use crate::catalog::ArrayElemType;
 
@@ -9645,7 +9631,7 @@ fn bind_array_agg_value(
         return Ok((ArrayAggValue::Column { index }, elem));
     }
     let (bound, elem) =
-        crate::sql::udf_call::bind_array_agg_element(expr, schema, udfs, node_budget)?;
+        crate::sql::udf_call::bind_array_agg_element(expr, schema, udfs, node_budget, arith)?;
     let program = crate::sql::expr_program::ExprProgram::compile(&bound);
     Ok((
         ArrayAggValue::Expr {
@@ -9670,6 +9656,7 @@ fn resolve_array_agg_input(
     schema: &TableSchema,
     udfs: &crate::sql::udf_call::UdfRegistry,
     node_budget: &mut usize,
+    arith: crate::sql::udf_call::ExprArith,
 ) -> Result<AggregateInput, SqlSurfaceError> {
     use crate::catalog::ArrayElemType;
     use crate::sql::allowlist::{AggregateArg, AggregateOrderKey};
@@ -9699,6 +9686,7 @@ fn resolve_array_agg_input(
         udfs,
         node_budget,
         item.func.default_alias(),
+        arith,
     )?;
     // TIMESTAMPTZ の JSON 化は未対応。確定時の XX000 ではなく束縛時に 0A000 で拒否する（Issue #3233）。
     if !matches!(output, ArrayAggOutput::Array) && elem == ArrayElemType::TimestampTz {
@@ -9773,6 +9761,7 @@ fn resolve_array_agg_input(
             udfs,
             node_budget,
             order_kind_for_array_agg_key_type,
+            arith,
         )?);
     }
     if item.distinct && !item.order_by.iter().any(|k| k.expr == *value_expr) {
@@ -9787,6 +9776,7 @@ fn resolve_array_agg_input(
             udfs,
             node_budget,
             order_kind_for_array_agg_key_type,
+            arith,
         )?);
     }
     Ok(AggregateInput::ArrayAgg(Box::new(ArrayAggInput {
@@ -9807,6 +9797,7 @@ fn bind_aggregate_free_order_key(
     udfs: &crate::sql::udf_call::UdfRegistry,
     node_budget: &mut usize,
     kind_of: fn(crate::sql::udf_call::ExprType) -> Result<OrderKind, SqlSurfaceError>,
+    arith: crate::sql::udf_call::ExprArith,
 ) -> Result<StringAggOrderKey, SqlSurfaceError> {
     let explicit_nulls = k
         .nulls
@@ -9859,6 +9850,8 @@ fn bind_aggregate_free_order_key(
             crate::sql::udf_call::BoundExpr::Null,
             crate::sql::udf_call::ExprType::Scalar,
         )
+    } else if arith == crate::sql::udf_call::ExprArith::Float {
+        crate::sql::udf_call::bind_order_expr(&k.expr, schema, udfs, node_budget)?
     } else {
         let (bound, ty, _) =
             crate::sql::udf_call::bind_aggregate_input_expr(&k.expr, schema, udfs, node_budget)?;
@@ -9905,6 +9898,7 @@ fn resolve_count_distinct_input(
     schema: &TableSchema,
     udfs: &crate::sql::udf_call::UdfRegistry,
     node_budget: &mut usize,
+    arith: crate::sql::udf_call::ExprArith,
 ) -> Result<AggregateInput, SqlSurfaceError> {
     use crate::sql::allowlist::AggregateArg;
     use crate::sql::udf_call::ExprType;
@@ -9986,7 +9980,8 @@ fn resolve_count_distinct_input(
             Err(SqlSurfaceError::undefined_column(name))
         }
         AggregateArg::Expr(expr) => {
-            let (bound, ty, kind) = bind_aggregate_arg_expr(expr, schema, udfs, node_budget)?;
+            let (bound, ty, kind) =
+                bind_aggregate_arg_expr(expr, schema, udfs, node_budget, arith)?;
             match ty {
                 ExprType::Scalar => Ok(scalar_expr_input(bound, kind)),
                 // Issue #919・SQL-26: `resolve_aggregate_input` と同じ契約
@@ -10119,17 +10114,15 @@ pub(crate) fn bind_aggregate_with_dummy_flags(
                 // （`resolve_count_distinct_input` は `id`/`VECTOR`/`ARRAY`/
                 // `JSON` の扱いが非 DISTINCT の `resolve_aggregate_input` と
                 // 異なる。`item.distinct` は構文層で `COUNT` 限定に絞り込み済み）。
-                let mut input = resolve_aggregate_item_input(
+                let input = resolve_aggregate_item_input(
                     item,
                     schema,
                     udfs,
                     &mut node_budget,
                     group_by_columns,
                     &key_exprs_norm,
+                    stmt.aggregate_arith,
                 )?;
-                let widened = expr_aggregates() != ExprAggregates::Typed
-                    && !has_integer_result(item.func)
-                    && widen_to_double(item.func, &mut input);
                 let name = item
                     .alias
                     .clone()
@@ -10144,7 +10137,7 @@ pub(crate) fn bind_aggregate_with_dummy_flags(
                     filter,
                 });
                 item_asts.push(item);
-                item_widened.push(widened);
+                item_widened.push(false);
                 projection.push(ProjectionColumn::Aggregate { item_index, name });
             }
             // `allowlist::parse_aggregate_shape` が `GROUP BY` 句自体の有無・
@@ -10226,6 +10219,7 @@ pub(crate) fn bind_aggregate_with_dummy_flags(
                         &mut node_budget,
                         group_by_columns,
                         &key_exprs_norm,
+                        stmt.aggregate_arith,
                     )?;
                     let widened = as_double && widen_to_double(agg.func, &mut input);
                     let filter =
@@ -10304,6 +10298,7 @@ pub(crate) fn bind_aggregate_with_dummy_flags(
                 &mut node_budget,
                 group_by_columns,
                 &key_exprs_norm,
+                stmt.aggregate_arith,
             )?;
             let widened = as_double && widen_to_double(agg.func, &mut input);
             let filter = bind_aggregate_filter(&agg.filter, schema, udfs, &mut node_budget)?;
@@ -12441,7 +12436,14 @@ fn bind_window_item(
                     });
                 }
             };
-            let resolved = resolve_aggregate_input(agg_func, arg, schema, udfs, node_budget)?;
+            let resolved = resolve_aggregate_input(
+                agg_func,
+                arg,
+                schema,
+                udfs,
+                node_budget,
+                item.aggregate_arith,
+            )?;
             // 照合付きの MIN/MAX（ICU。Issue #2190）はウィンドウ累積器が照合を運ばないため拒否する。
             if matches!(resolved, AggregateInput::CollatedTextColumn { .. }) {
                 return Err(SqlSurfaceError::FeatureNotSupported {
@@ -13609,26 +13611,30 @@ fn bind_group_by_clause(
     let mut having_exprs = Vec::with_capacity(clause.having_exprs.len());
     for pred in &clause.having_exprs {
         let loose_only = std::cell::Cell::new(false);
-        let integer_form = is_integer_form(&pred.lhs) && is_integer_form(&pred.rhs);
-        let resolve = |name: &str| {
-            let target = resolve_in_expr(name, integer_form)?;
-            loose_only.set(loose_only.get() || is_loose_only(target));
-            Ok(target)
+        // 整数で読むかは辺ごとに決める（投影に書いた同じ式と値をそろえる）。
+        let bind_side = |side: &Expr| {
+            let integer_form = is_integer_form(side);
+            rewrite_group_row_idents(
+                &substitute_group_key_exprs(side, &key_exprs_norm),
+                &|name| {
+                    let target = resolve_in_expr(name, integer_form)?;
+                    loose_only.set(loose_only.get() || is_loose_only(target));
+                    Ok(target)
+                },
+            )
         };
         let expr = Expr::Binary {
             op: pred.op,
-            lhs: Box::new(rewrite_group_row_idents(
-                &substitute_group_key_exprs(&pred.lhs, &key_exprs_norm),
-                &resolve,
-            )?),
-            rhs: Box::new(rewrite_group_row_idents(
-                &substitute_group_key_exprs(&pred.rhs, &key_exprs_norm),
-                &resolve,
-            )?),
+            lhs: Box::new(bind_side(&pred.lhs)?),
+            rhs: Box::new(bind_side(&pred.rhs)?),
         };
-        // 整数の除算は整数のまま評価する（Issue #4647）。疑似列 `id` の集計を読む式だけは、
-        // 投影の `id` と同じく f64 の束縛で受理を保つ。
-        let (view, arith) = if loose_only.get() {
+        // 整数の除算は整数のまま評価する（Issue #4647）。疑似列 `id` の集計を読む式は投影の `id` と同じく
+        // f64 の束縛で受理を保ち、整数と宣言されていない UDF の結果を `%`・`mod`・`CAST` などで使う式は、
+        // 集計の列の型で整数に見えるようになった結果を新しく受理しないよう、以前の束縛のままにする。
+        let keeps_float = loose_only.get()
+            || (crate::sql::udf_call::calls_non_integer_udf(&expr, udfs)
+                && !crate::sql::udf_call::is_plain_arithmetic(&expr));
+        let (view, arith) = if keeps_float {
             (&view_schema, crate::sql::udf_call::ExprArith::Float)
         } else {
             (&having_view_schema, crate::sql::udf_call::ExprArith::Typed)
@@ -14208,21 +14214,15 @@ struct GroupClauseExprs {
 
 impl GroupClauseExprs {
     fn new(clause: &crate::sql::allowlist::GroupByClause) -> Self {
-        let names = |exprs: &[&Expr]| {
+        let names = |e: &Expr| {
             let mut names = std::collections::HashSet::new();
-            for e in exprs {
-                collect_expr_idents(e, &mut names);
-            }
-            (names, exprs.iter().all(|e| is_integer_form(e)))
+            collect_expr_idents(e, &mut names);
+            (names, is_integer_form(e))
         };
-        let having = clause.having_exprs.iter().map(|p| names(&[&p.lhs, &p.rhs]));
-        let order = clause
-            .order_by
-            .iter()
-            .filter_map(|o| o.expr.as_ref())
-            .map(|e| names(&[e]));
+        let having = clause.having_exprs.iter().flat_map(|p| [&p.lhs, &p.rhs]);
+        let order = clause.order_by.iter().filter_map(|o| o.expr.as_ref());
         GroupClauseExprs {
-            exprs: having.chain(order).collect(),
+            exprs: having.chain(order).map(names).collect(),
             bare: clause
                 .having
                 .iter()
@@ -16637,6 +16637,7 @@ mod tests {
         // 同一クレート内であるこのテストからは構造体リテラルで直接組み立てられる
         // （`allowlist.rs` のカプセル化はクレート外からの構築のみを禁じる）。
         let agg = ValidatedAggregate {
+            aggregate_arith: crate::sql::udf_call::ExprArith::Float,
             table_name: "documents".to_string(),
             items: vec![AggregateSelectItem::Aggregate(AggregateItem {
                 func: AggregateFunc::Sum,
