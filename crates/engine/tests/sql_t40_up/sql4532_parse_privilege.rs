@@ -353,6 +353,9 @@ fn parse_in_a_transaction_follows_its_own_grants() {
     // 同じ Tx で作ったロール（作成順で 5）。
     run_as_owner(&core, &mut session, &mut txn, "CREATE ROLE re");
     assert_eq!(parse_as(&core, &txn, 5, &sql), Some("42501"));
+    run_as_owner(&core, &mut session, &mut txn, "GRANT SELECT ON ka TO re");
+    run_as_owner(&core, &mut session, &mut txn, "GRANT SELECT ON kb TO re");
+    assert_eq!(parse_as(&core, &txn, 5, &sql), Some("42601"));
     run_as_owner(&core, &mut session, &mut txn, "ROLLBACK");
 }
 
