@@ -9,6 +9,8 @@
 
 ### Changed
 
+- 順位付け窓関数を持つ JOIN の本文の選択リストに、pgjdbc の `getColumns` が併せる 3 形の式（`<列> OR (<列> = '<文字列>' AND <列>)`・`nullif(<列>, '<文字列>')`・`current_database()`）を受理した（Issue #4533・SQL-64・SQL-67 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P10 の実装（#4533）」）。公開 API の変更はない。
+  BREAKING CHANGE: この形の文は `42601` でなく結果を返す。同じ形で列・型・上限に誤りがある文は、`42601` でなく `42703`・`42P01`・`42702`・`42501`・`0A000`（`text`・`boolean` でない列）・`54000` になる。
 - 選択リストの相関 `ARRAY(SELECT ... FROM unnest(<外側の配列列>) WITH ORDINALITY ... ORDER BY <序数>)`（Django の制約の内省の形）を受理した（Issue #4533・SQL-62・SQL-67 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P10 の実装（#4533）」）。公開 API の変更はない。
   BREAKING CHANGE: この形の文は `0A000`・`42601`（外側が JOIN の形）でなく結果を返す。同じ形で名前・型・上限に誤りがある文は、`0A000`・`42601` でなく `42703`・`42P01`・`42883`・`42702`（`ORDER BY` が曖昧）・`42P10`（序数が範囲外）・`42501`（権限が無い）・`54000` になる。
 - 所有者や権限が記録されたマテリアライズドビューを含むテナントの論理ダンプが、書き出しは成功するのに復元（`dump-restore`）で `42704` になる誤りを直した（Issue #4656・RECOVER-16 ポインタ。[logical-dump.md](docs/design/logical-dump.md) §15.6）。ダンプの形式は変えていないため、修正前に書き出したダンプもそのまま復元できる。公開 API の変更はない。
