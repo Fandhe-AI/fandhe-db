@@ -15,7 +15,7 @@
   BREAKING CHANGE: これらを式に書いた `SELECT`・`UPDATE`・`MERGE`・SQL／PL/pgSQL 関数・`CHECK` などは列の値を使い、同名の列が無ければ `42703` になる。引用符を保って保存された既存のビューなどの結果も変わりうる。定数のつもりで引用符を付けていた場合は外すこと。`BOOLEAN` 列の `"true"`／`"false"` を値の式に置く形は `22000` になる。
   BREAKING CHANGE: 行ポリシーの `USING ("true")`・`USING (NOT "false")` などを列の値で判定する。以前は定数の真として保存し、全行を見せていた。保存済みのポリシーは定数のまま残るので、この形で作ったものは作り直すこと。
   BREAKING CHANGE: `"current_date"`・`"current_time"`・`"current_timestamp"`・`"localtime"`・`"localtimestamp"` という引用付きの列も、スカラーサブクエリ・`IN`／`EXISTS` のサブクエリ・CTAS・ビュー・マテリアライズドビュー・CTE の本文・`DISTINCT`・名前付きウィンドウを持つ文などで、当日の日付などの定数ではなく列の値を返す。
-  BREAKING CHANGE: 行値の比較 `(b, n) = ("true", 1)`、`INSERT ... VALUES` の `"true"`、`nextval`・`setval`・アドバイザリロック・`generate_series`・設定関数・`jsonb_path_*` の silent の引数、`CYCLE` 句の `TO`・`DEFAULT` の値の引用付きの 3 語を、定数として実行しない（列として読むか拒否する）。
+  BREAKING CHANGE: 行値の比較 `(b, n) = ("true", 1)`、`INSERT ... VALUES` の `"true"`、`nextval`・`setval`・アドバイザリロック・`generate_series`・設定関数・`jsonb_path_*` の silent の引数、`CYCLE` 句の `TO`・`DEFAULT` の値の引用付きの 3 語を、定数として実行しない（列として読むか拒否する）。`CREATE TABLE ... AS ... USING OPERATION_ID "null"` も `NULL` と読まず `42601` にする。
   BREAKING CHANGE: `CREATE SCHEMA s CREATE TABLE "array" ...` など、引用付きの予約語を名前にした SCHEMA の要素を、`public` ではなくその SCHEMA に作る。`"null"`・`"default"` は `42601` になる。
   BREAKING CHANGE: `"array"`・`"null"`・`"default"`・`"current_date"` などを名前にした CTE と `public.` 修飾の同名を併記した問い合わせは、他の名前と同じく `0A000` になる。
   BREAKING CHANGE: 引用付きのこれらの語を含む文を、更新前と同じ `OPERATION_ID` で再送すると、別の文として `22023` になりうる。裸の `true`・`false` を行値の比較に書いた文は変わらない。
