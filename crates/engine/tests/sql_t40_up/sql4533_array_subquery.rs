@@ -308,6 +308,10 @@ fn other_shapes_stay_rejected() {
         format!("SELECT count(name) FROM {u} {join} ORDER BY u.o"),
         format!("SELECT u.v FROM {u} {join} ORDER BY u.o"),
         format!("SELECT v FROM {u} {join} ORDER BY u.o"),
+        // 引用付きの語を含んでも、対象外の形の応答は変わらない。
+        format!("SELECT \"true\" FROM {u} ORDER BY u.o"),
+        format!("SELECT \"null\" FROM {u} ORDER BY u.o"),
+        format!("SELECT v FROM {u} WHERE \"true\" ORDER BY u.o"),
         // 内側の名前が外側の修飾を隠す形。
         format!("SELECT name FROM {u} JOIN att c ON u.v = c.num WHERE c.rel = c.rel ORDER BY u.o"),
         "SELECT v FROM unnest(c.keys) WITH ORDINALITY c(v, o) ORDER BY c.o".to_string(),
@@ -506,6 +510,34 @@ fn other_entry_points_stay_rejected() {
             .expect_err(&sql);
         assert_eq!(err.wire_code(), "0A000", "{sql}: {err}");
         assert!(!err.to_string().contains('\u{1}'), "{sql}: {err}");
+    }
+    // 引用付きの語に置き換えても、どの入口の応答も変わらない。
+    for word in ["\"true\"", "\"null\""] {
+        let inner = INNER.replacen("SELECT name", &format!("SELECT {word}"), 1);
+        assert_ne!(inner, INNER);
+        for sql in [
+            format!("EXPLAIN ANALYZE SELECT {inner} FROM con AS c"),
+            format!("DO $$ BEGIN PERFORM {inner} FROM con AS c; END $$"),
+        ] {
+            let mut session = SessionState::default();
+            session.allow_ddl();
+            let err = core
+                .execute_sql_in_session(&ctx("alice"), &mut session, &sql)
+                .expect_err(&sql);
+            assert_eq!(err.wire_code(), "0A000", "{sql}: {err}");
+        }
+        let mut txn = core.new_session_transaction();
+        let mut session = SessionState::default();
+        session.allow_ddl();
+        let mut step =
+            |sql: &str| core.execute_sql_in_txn(&ctx("alice"), &mut session, &mut txn, sql);
+        step("BEGIN").expect("begin");
+        let err = step(&format!(
+            "DECLARE cur CURSOR FOR SELECT {inner} FROM con AS c"
+        ))
+        .expect_err("cursor");
+        assert_eq!(err.wire_code(), "0A000", "{word}: {err}");
+        step("ROLLBACK").expect("rollback");
     }
 }
 
