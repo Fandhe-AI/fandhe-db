@@ -9,7 +9,7 @@
 
 ### Changed
 
-- 名前が `true`・`false`・`null`・`default`・`array`（大小を問わない）の表・列・ロールなどが 1 つでもあると、テナントの論理ダンプ全体が `name cannot be represented in SQL by this engine` で失敗する誤りを直した（Issue #4620・RECOVER-16 ポインタ。[logical-dump.md](docs/design/logical-dump.md) §5.1）。ダンプの形式と公開 API は変えていない。
+- 名前が `true`・`false`・`null`・`default`・`array`（大小を問わない）の表・列・ロールなどが 1 つでもあると、テナントの論理ダンプ全体が `name cannot be represented in SQL by this engine` で失敗する誤りを直した（Issue #4620・RECOVER-16 ポインタ。[logical-dump.md](docs/design/logical-dump.md) §5.1）。ダンプの形式と公開 API は変えていない。あわせて、以前の版が引用なしで保存した列 `"true"`・`"false"`（行値の比較の中など）を引用して書き、復元先のポリシーやビューの条件が真偽の定数に変わらないようにした（同じ意味で書けない本文は、種別を示して拒否する）。
   BREAKING CHANGE: 復元の文が受理しない名前（SCHEMA の中で構文の語へ改名した表・SEQUENCE、SCHEMA `authorization`、マテリアライズドビュー `concurrently`）があると、`dump` が終了コード 1 で失敗し、原因の語を示す。以前は `dump` が成功し、できたファイルを `dump-restore` が拒否していた。名前の直し方は §5.1 にある。
 - 引用付きの `"user"`・`"current_user"`・`"session_user"`・`"current_role"`・`"current_catalog"` を列名や別名に使い、条件に裸の `true`・`false` を書いたマテリアライズドビューがあると、テナントの論理ダンプ全体が `stored body cannot be restored with the same meaning` で失敗する誤りを直した（Issue #4620・RECOVER-16 ポインタ。[logical-dump.md](docs/design/logical-dump.md) §15.7）。ダンプの形式と公開 API は変えていない。
 - 論理ダンプの形式を `v3` にし、`CHECK`・式索引・部分索引・行ポリシーの計算の仕方（計算の版）をダンプと復元で保つようにした（Issue #4647・RECOVER-16 ポインタ。[logical-dump.md](docs/design/logical-dump.md) §16）。`v2` のダンプはこれまでどおり復元でき、定義はすべてこれまでと同じ倍精度で計算する。

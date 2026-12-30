@@ -464,3 +464,66 @@ fn quoted_case_is_not_a_case_expression_in_copy() {
         assert_eq!((simple.as_str(), extended.as_str()), (want, want), "{sql}");
     }
 }
+
+/// 以前の版が引用なしで保存した列は、論理ダンプでは引用して書く。裸のまま書くと、復元先でポリシーの条件が真偽の
+/// 定数になり、所有者でない利用者に見える行が増える（RECOVER-16 ポインタ）。
+#[test]
+fn legacy_columns_are_quoted_in_logical_dumps() {
+    use crate::catalog::ddl_export::SchemaDdlScope;
+    let path = unique_db_path("sql4620-legacy-dump");
+    let _g = CleanupGuard(path.clone());
+    let table = "CREATE TABLE \"c\" (\"id\" BIGINT NOT NULL";
+    let same = "(\"true\", a) = (\"true\", 1)";
+    {
+        let core = open(&path);
+        for sql in [
+            "CREATE TABLE c (id BIGINT PRIMARY KEY, a INTEGER, \"true\" INTEGER, \
+             CHECK ((a, \"true\") <> (1, 1)))"
+                .to_string(),
+            format!("CREATE POLICY p ON c USING ({same}) WITH CHECK ({same})"),
+            format!("CREATE INDEX i ON c (a) WHERE {same}"),
+            format!("CREATE VIEW v AS SELECT id FROM c WHERE {same}"),
+            format!("CREATE MATERIALIZED VIEW m AS SELECT id FROM c WHERE {same}"),
+        ] {
+            assert_eq!(run(&core, &sql), "ok", "{sql}");
+        }
+    }
+    let dump = |core: &EngineCore| {
+        let mut out = Vec::new();
+        let scope = SchemaDdlScope::shared_and_tenant("tenant-a");
+        core.export_schema_ddl(&scope, |st| {
+            out.push(st.sql.to_string());
+            Ok::<(), std::convert::Infallible>(())
+        })
+        .expect("dump");
+        out
+    };
+    let core = open(&path);
+    let current = dump(&core);
+    let storage = core.storage_for_test();
+    let (from, to) = ("\"true\"", "true");
+    storage
+        .overwrite_check_predicates_for_test("c", &["(a, true) <> (1, 1)"])
+        .expect("legacy check");
+    for changed in [
+        storage.replace_index_texts_for_test(from, to),
+        storage.replace_definition_texts_for_test(from, to),
+    ] {
+        assert!(changed.expect("legacy") > 0);
+    }
+    let without_space =
+        |v: &[String]| -> Vec<String> { v.iter().map(|s| s.replace(' ', "")).collect() };
+    let legacy = dump(&core);
+    assert_eq!(without_space(&legacy), without_space(&current));
+    // 5 種類の定義すべてに、引用付きの列が現れる。
+    for head in [
+        table,
+        "CREATE POLICY",
+        "CREATE INDEX",
+        "CREATE VIEW",
+        "CREATE MATERIALIZED VIEW",
+    ] {
+        let sql = legacy.iter().find(|s| s.starts_with(head)).expect(head);
+        assert!(sql.contains("\"true\""), "{sql}");
+    }
+}

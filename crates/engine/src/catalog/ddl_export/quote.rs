@@ -10,6 +10,7 @@
 use super::super::namespace::RelationKey;
 use super::restore_directive::Rel;
 use super::{unsupported, SchemaDdlError};
+use crate::sql::lexer::{legacy_bool_column_words, StoredText};
 use std::collections::BTreeMap;
 
 /// 引用付きで書いた識別子（`"name"`）を、復元側の字句解析が同じ名前 1 個として読むかを確かめる。
@@ -54,6 +55,39 @@ pub(super) fn quote_session_names(sql: &str) -> String {
     })
 }
 
+/// 以前の版が引用なしで保存した列 `"true"`・`"false"` を引用して返す。裸のまま書くと、復元先では真偽の定数に
+/// なり、ビューやポリシーの条件が黙って変わる（Issue #4620）。いまの版が保存した本文は変わらない。
+/// 引用した後も列と読む裸の語が残る本文は、同じ意味で復元できないので `Unsupported`。
+pub(super) fn quote_legacy_bool_columns<E>(
+    kind: &'static str,
+    sql: &str,
+    text: StoredText,
+) -> Result<String, SchemaDdlError<E>> {
+    let refused = || {
+        unsupported(
+            kind,
+            "stored definition cannot be restored with the same meaning",
+        )
+    };
+    let columns = legacy_bool_column_words(sql, text).map_err(|_| refused())?;
+    if columns.is_empty() {
+        return Ok(sql.to_string());
+    }
+    let mut seen = 0usize;
+    let quoted = quote_bare_words(sql, |w| {
+        if !crate::sql::row_compare::is_bool_word(w) {
+            return false;
+        }
+        let at = seen;
+        seen = seen.saturating_add(1);
+        columns.binary_search(&at).is_ok()
+    });
+    match legacy_bool_column_words(&quoted, text).as_deref() {
+        Ok([]) => Ok(quoted),
+        _ => Err(refused()),
+    }
+}
+
 /// 保存した CHECK 述語の書き出し用。CHECK は値の語を保存できないので、裸の日時の語も以前の版が
 /// 引用を落として保存した列名であり、引用して出す（裸のままでは復元で値になる。SQL-37 ポインタ）。
 /// 裸の語が値になる本文（関数の本体・ポリシー・索引の述語）には使わない。
@@ -65,7 +99,7 @@ pub(super) fn quote_check_names(sql: &str) -> String {
 }
 
 /// `is_target` が真の裸の語を引用符で囲む。文字列リテラルと引用識別子の中と、`.` に隣り合う語は触らない。
-fn quote_bare_words(sql: &str, is_target: impl Fn(&str) -> bool) -> String {
+fn quote_bare_words(sql: &str, mut is_target: impl FnMut(&str) -> bool) -> String {
     let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
     let mut out = String::with_capacity(sql.len());
     let mut quote: Option<char> = None;
@@ -74,7 +108,7 @@ fn quote_bare_words(sql: &str, is_target: impl Fn(&str) -> bool) -> String {
         if quote.is_none() && is_word(c) {
             let end = rest.find(|c| !is_word(c)).unwrap_or(rest.len());
             let (word, tail) = rest.split_at(end);
-            let is_name = is_target(word) && !out.ends_with('.') && !tail.starts_with('.');
+            let is_name = !out.ends_with('.') && !tail.starts_with('.') && is_target(word);
             if is_name {
                 out.push('"');
             }

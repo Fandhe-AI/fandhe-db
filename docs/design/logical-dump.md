@@ -87,8 +87,11 @@ DDL へ戻す手段が無い種別・属性があれば `Unsupported` でダン�
 | 実体のあるマテリアライズド VIEW `concurrently` | `CREATE` は受理するが、`REFRESH` はオプションと読む | 消して別の名前で作り直す |
 
 - 理由に載せるのは固定の一覧にある SQL の語だけで、利用者が書いた文字列は載せない（§2 の契約のまま）
+- 以前の版（PR #4649 より前）は、保存する本文の行値の比較などで列 `"true"`・`"false"` の引用を落とした。いまの版は開いた DB のその語を列と読むが、裸のまま書き出すと復元先では真偽の定数になり、ポリシーでは所有者でない利用者に見える行が増える。そこで、いまの版が列と読む裸の語だけを引用して書く（`quote_legacy_bool_columns`。判定は読み直しと同じ関数）。対象はビュー・マテリアライズド VIEW・ポリシー・CHECK・生成列。索引の本文は読み込むときにいまの綴りへ直り、トリガーの `WHEN` は裸の列を受理しないので、書き出しでは直さない
+  - 引用しても同じ意味に戻せない本文は `stored definition cannot be restored with the same meaning` で拒否する（種別を示す。実測では該当する本文は無かった）。その種別の定義を、列を引用付きで書いて作り直してからダンプする
+  - 以前の版で `WHERE (true, a) = (true, 1)` と書いたビューは、裸の `true` が列と読まれ、作った版でも `42703` で読めなかった。いまの版でも、ダンプして復元した後も同じ。定数のつもりなら、いまの版でビューを作り直す
 - ダンプの形式は `v3` のまま変えない。`v2` までしか読まない版は `v3` を拒否する。`v3` を読み、かつ引用付きの `"true"` を定数と読むのは、#4678 から #4649 までの main のビルドだけで、公開した版（crates.io の 0.2.0）にはダンプの機能が無い。**その区間のビルドで復元しない**: `USING ("true")` のようなポリシーが真の定数になり、所有者でない利用者に全行が見える状態で復元が成功する
-- 試験: `wire_cli/dump_word_names.rs`、`ddl_export/tests.rs` の `literal_words_are_exported_as_names`
+- 試験: `wire_cli/dump_word_names.rs`、`ddl_export/tests.rs` の `literal_words_are_exported_as_names`・`legacy_bool_columns_are_quoted_and_literals_are_kept`、`core/bool_word_stored_body_tests.rs` の `legacy_columns_are_quoted_in_logical_dumps`
 
 ## 6. SEQUENCE の扱い
 
