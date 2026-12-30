@@ -84,6 +84,7 @@ fn world(word: &str, label: &str) -> (EngineCore, crate::temp_db::CleanupGuard) 
 }
 
 #[test]
+// tracked: #3534
 fn a_bare_word_in_a_name_only_position_reads_the_column() {
     let mut bad = Vec::new();
     for word in WORDS {

@@ -125,13 +125,23 @@ const STATEMENTS: &[&str] = &[
     "COMMIT",
 ];
 
-/// 時刻で変わる数字を落とす（先頭の SQLSTATE は残す）。
+/// 時刻で変わる数字の並びを `N` に置き換える（先頭の SQLSTATE は残す）。
 fn normalize(got: &str) -> String {
     let (code, rest) = match got.get(5..6) {
         Some("|") => got.split_at(6),
         _ => ("", got),
     };
-    let rest: String = rest.chars().filter(|c| !c.is_ascii_digit()).collect();
+    let mut masked = String::with_capacity(rest.len());
+    let mut in_number = false;
+    for c in rest.chars() {
+        if !c.is_ascii_digit() {
+            masked.push(c);
+        } else if !in_number {
+            masked.push('N');
+        }
+        in_number = c.is_ascii_digit();
+    }
+    let rest = masked;
     format!("{code}{}", rest.replace('\n', " "))
 }
 

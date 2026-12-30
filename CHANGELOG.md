@@ -9,14 +9,13 @@
 
 ### Changed
 
-- 引用付きの `"current_date"`・`"current_time"`・`"current_timestamp"`・`"localtime"`・`"localtimestamp"` を、常に名前として読む（Issue #4636・SQL-37 ポインタ。範囲と PG17 との差は [datetime-scalar-functions.md](docs/design/datetime-scalar-functions.md)「実装記録（#4636）」）。同じ名前の表・別名・列は、SCHEMA 配下の表の作成と PL/pgSQL の変数名を含めて、ほかの名前と同じく扱う。
+- 引用付きの `"current_date"`・`"current_time"`・`"current_timestamp"`・`"localtime"`・`"localtimestamp"` を、常に名前として読む（Issue #4636・SQL-37 ポインタ。範囲と PG17 との差は [datetime-scalar-functions.md](docs/design/datetime-scalar-functions.md)「実装記録（#4636）」）。同じ名前の表・別名・列は、SCHEMA 配下の表の作成と PL/pgSQL の変数名を含めて、ほかの名前と同じく扱う。裸の 5 語の読み方（値の位置は値、`GROUP BY`・`DISTINCT`・JOIN・`UPDATE ... FROM`・`MERGE` などの列名だけが入る位置は同名の列）は変えない。
   BREAKING CHANGE: 引用付きの名前が今日の日時の値として読まれていた文の結果が変わる（集合演算の枝・`UPDATE ... FROM`・`MERGE` の代入などは、同名の列を読む）。
-  BREAKING CHANGE: 裸の 5 語も、同名の列を読んでいた位置では値になるか拒否される。`GROUP BY current_date` は値でまとめる。`UPDATE ... FROM`・`MERGE` の `SET n = current_date` は値を代入し、型が違えば `42804`。`MERGE` の `WHEN NOT MATCHED THEN INSERT ... VALUES (..., current_date)` は、元の表の同名の列ではなく今日の値を書く（書く値がエラーなしに変わりうる。型が違えば `42804`）。`SELECT DISTINCT current_date`、JOIN の選択リストと条件（`UPDATE ... FROM`・`DELETE ... USING` の `WHERE` を含む）、ウィンドウの `PARTITION BY`・`ORDER BY` は `0A000`。
-  BREAKING CHANGE: 名前の位置に裸の 5 語を書く文（別名・表名など）を以前の版で実行した `OPERATION_ID` の再送は、別の文として `22023` になる。公開 enum `Token` に `TimeValue` を追加した（網羅 `match` の下流は腕の追加が必要）。
-  BREAKING CHANGE: 関数の本体などの保存済みの定義に引用付きの 5 語を書いていた場合も、開き直すと名前として読む。同名の列が無ければ、今日の値を返さず `42703` などになる。
+  BREAKING CHANGE: 関数の本体などの保存済みの定義に引用付きの 5 語を書いていた場合も、開き直すと名前として読む。同名の列が無ければ、今日の値を返さず `42703` などになる。今日の値が要る定義は、引用を外して作り直す。
   BREAKING CHANGE: `VALUES`・列の `DEFAULT` などの定数式の引用付きの 5 語は、`42601` でなく普通の名前と同じ `42703` になる。PL/pgSQL で同名の変数を `VALUES` に書く形は受理する。
-  BREAKING CHANGE: 次の裸の 5 語のエラーコードが変わる。単一表の `IN` の要素・`BETWEEN` の境界・`<=>` の右辺・`USING OPERATION_ID` は `42601` から `0A000`、`EXTRACT(current_date FROM d)` は `22000` から `42601`。
-  論理ダンプは、同名の列を持つ表・ビューを書き出せるようになった（これまでは失敗した）。以前の版が引用を落として保存した `CHECK`・ビュー本文の列名は、引用して出す。
+  BREAKING CHANGE: 集計と併用する窓の `PARTITION BY`・`ORDER BY` に、同じ語を裸と引用付きの両方で書く形は `0A000` になる。どちらか一方の書き方にする。
+  BREAKING CHANGE: 名前の位置に裸の 5 語を書く文（別名・表名など）を以前の版で実行した `OPERATION_ID` の再送は、別の文として `22023` になる。公開 enum `Token` に `TimeValue` を追加した（網羅 `match` の下流は腕の追加が必要）。
+  論理ダンプは、同名の列を持つ表・ビューを書き出せるようになった（これまでは失敗した）。以前の版が引用を落として保存した `CHECK` の列名は、引用して出す。
 - 集計とウィンドウ関数を併用する文の `WHERE` の `$n` で、`Describe(Statement)` が型の入力検査に落ちて失敗していたのを直した（Issue #4622・SQL-64 ポインタ。[wire-extended-query-param-binding.md](docs/design/wire-extended-query-param-binding.md)「Issue #4622 追記」）。公開 API の変更はない。
   BREAKING CHANGE: `GROUP BY` の無いウィンドウ併用文の `HAVING` より後ろの `$n` は、Parse で `42601` になる（整数列・文字列列では従来成功していた）。
 - ENUM 型・ビュー・索引・SEQUENCE・matview の数の上限を、テナントの全 SCHEMA の合計と共有の `public` ごとに起動時の `--max-catalog-objects-per-tenant`・`--max-public-catalog-objects` で下げられるようにした（Issue #4551・SQL-46 ポインタ。[schema-limits-cli.md](docs/design/schema-limits-cli.md)）。未指定の挙動は変わらない。公開 API に `schema_limits::ObjectCountLimits` と `SchemaLimits::with_object_counts` を追加した。
