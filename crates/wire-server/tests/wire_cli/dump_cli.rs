@@ -448,6 +448,15 @@ fn dump_round_trip_restores_matviews_with_boolean_literals() {
     let o = run(&["dump-restore", "--from", &out, "--db", &restored]);
     assert_eq!(code(&o), Some(0), "stderr: {}", stderr(&o));
     assert_eq!(rows(&restored), before);
+    // 本文を読み直して作り直しても同じ行になる（復元した本文に、真偽の定数を列と区別する印が付いている）。
+    {
+        let core = engine::core::EngineCore::open(&restored).expect("open db");
+        let mut a = Direct::new(&core, "tenant-a");
+        for (name, _) in views {
+            a.exec(&format!("REFRESH MATERIALIZED VIEW {name}"));
+        }
+    }
+    assert_eq!(rows(&restored), before);
     let again = s(&dir.join("again.sql")).to_string();
     let o = run(&dump_args(&restored, &again, &["--tenant", "tenant-a"]));
     assert_eq!(code(&o), Some(0), "stderr: {}", stderr(&o));
