@@ -438,6 +438,13 @@ COPY <表> (<列>, ...) FROM STDIN;
 - ダンプの形式には依らない（この Issue では変えていない）。見出しが `v2`（修正前に書き出したもの）でも `v3` でも、所有者の記録があるものは中身ごと、無いものは上の扱いで復元できる
 - 試験: `dump_users_cli.rs` の `ownerless_matviews_over_role_policies_are_restored_without_data`・`dumps_written_before_the_owner_evaluation_are_restored`、engine の `restore_leaves_matviews_without_a_known_role_unpopulated`
 
+### 15.8 本文の印と引用（Issue #4620）
+
+- 保存した本文の先頭には、真偽の定数を列と区別する内部の印（コメント）が付くことがある。復元側はコメントを含む文を拒否するので、マテリアライズド VIEW のダンプには印を書かない。印を外した文を作り直しても同じ意味になると確かめられなければ、ダンプ全体を `Unsupported` で失敗させる
+- この確認は、語へ引用を付けた後の文面で行う。保存した本文では列名の `user`・`current_user`・`session_user`・`current_role`・`current_catalog` に引用が付いておらず、そのまま `CREATE` すると列ではなくセッションの値になる。ダンプは語へ引用を付けて書くので、引用を付ける前の文面で確かめると必ず食い違う
+- 以前の版は、日時の語（`current_date` など）の列名も引用を付けずに保存した。裸のままで同じ意味になる位置なら裸で書き、ならなければ引用して書く。裸で書いたダンプを復元した DB は引用を付けて保存するので、取り直したダンプとは引用符だけ文面が違うことがある（行は同じ）
+- 試験: `dump_cli.rs` の `dump_round_trip_restores_matviews_with_boolean_literals`・`dump_round_trip_restores_matviews_with_session_value_names`、`ddl_export/tests.rs` の `marked_matview_bodies_quote_names_that_would_become_values`
+
 ## 16. 式を持つ定義の計算の版（Issue #4647）
 
 - 対応: Issue #4647。計算の版そのものは [stored-definition-arithmetic.md](stored-definition-arithmetic.md)。ポインタ: RECOVER-16・TABLE-16・INDEX-10・INDEX-11・RLS-13

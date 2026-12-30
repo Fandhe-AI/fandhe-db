@@ -463,6 +463,119 @@ fn dump_round_trip_restores_matviews_with_boolean_literals() {
     assert_redump_matches(&read_text(&again), &text);
 }
 
+/// 引用付きの `"user"` など、裸で書くとセッションの値になる名前の列を持つマテリアライズドビューも、条件に
+/// 裸の `true`・`false` があってもダンプでき、復元先で同じ列を読む（Issue #4620）。
+#[test]
+fn dump_round_trip_restores_matviews_with_session_value_names() {
+    const NAMES: [&str; 5] = [
+        "user",
+        "current_user",
+        "session_user",
+        "current_role",
+        "current_catalog",
+    ];
+    // `{c}` は列名。値は行ごとに違い、セッションの値（ロール名など）とは一致しない。
+    const BODIES: [&str; 12] = [
+        "SELECT {c}, id FROM sv WHERE a = 1 OR false",
+        "SELECT {c}, id FROM sv WHERE a = 1 AND true",
+        "SELECT {c}, id FROM sv WHERE false",
+        "SELECT {c}, id FROM sv WHERE true",
+        "SELECT {c}, id FROM sv WHERE NOT false",
+        "SELECT {c}, id FROM sv WHERE (true, a) = (true, 1)",
+        "SELECT {c}, id FROM sv WHERE (a, true) < (2, true) OR false",
+        "SELECT id FROM sv WHERE {c} = 'v1' OR false",
+        "SELECT {c} FROM sv WHERE a = 1 OR {c} IN ('v2') OR false",
+        "SELECT {c} FROM sv WHERE {c} IS NOT NULL AND (a = 1 OR false)",
+        "SELECT {c}, count(*) AS n FROM sv WHERE a = 1 OR false GROUP BY {c}",
+        // 日時の語の列（別の引用の規則）との組み合わせ。
+        "SELECT {c}, \"current_date\" FROM sv WHERE \"current_date\" = 'd1' OR false",
+    ];
+    let fx = common::TempFixtureDir::new("dump-matview-session-names");
+    let db = fx.db_path_str();
+    let mut views: Vec<(String, String)> = NAMES
+        .iter()
+        .enumerate()
+        .flat_map(|(n, name)| {
+            let quoted = format!("\"{name}\"");
+            BODIES
+                .iter()
+                .enumerate()
+                .map(move |(b, body)| (format!("m{n}_{b}"), body.replace("{c}", &quoted)))
+        })
+        .collect();
+    // 列の別名の一覧と、SCHEMA の中の表（内部の名前を戻してから書く）との組み合わせ。
+    for (name, body) in [
+        (
+            "aliased (\"user\", b)",
+            "SELECT \"current_user\", id FROM sv WHERE a = 1 OR false",
+        ),
+        (
+            "app.scoped",
+            "SELECT \"user\", id FROM app.t WHERE (true, a) = (true, 1) OR false",
+        ),
+    ] {
+        views.push((name.to_string(), body.to_string()));
+    }
+    // 別名の一覧を除いた名前。
+    let relation = |name: &str| name.split(' ').next().unwrap_or(name).to_string();
+    let rows = |db: &str| {
+        let core = engine::core::EngineCore::open(db).expect("open db");
+        let mut a = Direct::new(&core, "tenant-a");
+        views
+            .iter()
+            .map(|(name, _)| a.rows(&format!("SELECT * FROM {}", relation(name))))
+            .collect::<Vec<_>>()
+    };
+    {
+        let core = engine::core::EngineCore::open(&db).expect("open db");
+        let mut a = Direct::new(&core, "tenant-a");
+        let columns = NAMES.map(|n| format!("\"{n}\" TEXT")).join(", ");
+        a.exec(&format!(
+            "CREATE TABLE sv (id BIGINT PRIMARY KEY, a INTEGER, \"current_date\" TEXT, {columns})"
+        ));
+        for (id, n) in [(1, 1), (2, 2), (3, 1)] {
+            let values = NAMES.map(|_| format!("'v{id}'")).join(", ");
+            a.exec(&format!(
+                "INSERT INTO sv VALUES ({id}, {n}, 'd{id}', {values})"
+            ));
+        }
+        a.exec("CREATE SCHEMA app");
+        a.exec("CREATE TABLE app.t (id BIGINT PRIMARY KEY, a INTEGER, \"user\" TEXT)");
+        a.exec("INSERT INTO app.t VALUES (7, 1, 'v7'), (8, 2, 'v8')");
+        for (name, body) in &views {
+            a.exec(&format!("CREATE MATERIALIZED VIEW {name} AS {body}"));
+        }
+    }
+    let before = rows(&db);
+    let counts: Vec<usize> = before.iter().map(Vec::len).collect();
+    let mut expected = [2, 2, 0, 3, 3, 2, 2, 1, 3, 2, 2, 1].repeat(NAMES.len());
+    expected.extend([2, 1]);
+    assert_eq!(counts, expected, "{before:?}");
+    let dir = dir_of(&db);
+    let out = s(&dir.join("a.sql")).to_string();
+    let o = run(&dump_args(&db, &out, &["--tenant", "tenant-a"]));
+    assert_eq!(code(&o), Some(0), "stderr: {}", stderr(&o));
+    let text = read_text(&out);
+    assert!(!text.contains("/*"), "{text}");
+    let restored = s(&dir.join("restored.redb")).to_string();
+    let o = run(&["dump-restore", "--from", &out, "--db", &restored]);
+    assert_eq!(code(&o), Some(0), "stderr: {}", stderr(&o));
+    assert_eq!(rows(&restored), before);
+    // 復元先に保存された本文を読み直しても、値ではなく列を読む。
+    {
+        let core = engine::core::EngineCore::open(&restored).expect("open db");
+        let mut a = Direct::new(&core, "tenant-a");
+        for (name, _) in &views {
+            a.exec(&format!("REFRESH MATERIALIZED VIEW {}", relation(name)));
+        }
+    }
+    assert_eq!(rows(&restored), before);
+    let again = s(&dir.join("again.sql")).to_string();
+    let o = run(&dump_args(&restored, &again, &["--tenant", "tenant-a"]));
+    assert_eq!(code(&o), Some(0), "stderr: {}", stderr(&o));
+    assert_redump_matches(&read_text(&again), &text);
+}
+
 const RICH_SCHEMA: &[&str] = &[
     "CREATE TYPE mood AS ENUM ('sad', 'ok', 'it''s \"fine\"')",
     "CREATE SEQUENCE plain_seq START WITH 10 INCREMENT BY 5",

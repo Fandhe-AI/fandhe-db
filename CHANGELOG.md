@@ -9,6 +9,7 @@
 
 ### Changed
 
+- 引用付きの `"user"`・`"current_user"`・`"session_user"`・`"current_role"`・`"current_catalog"` を列名や別名に使い、条件に裸の `true`・`false` を書いたマテリアライズドビューがあると、テナントの論理ダンプ全体が `stored body cannot be restored with the same meaning` で失敗する誤りを直した（Issue #4620・RECOVER-16 ポインタ。[logical-dump.md](docs/design/logical-dump.md) §15.8）。ダンプの形式と公開 API は変えていない。
 - 論理ダンプの形式を `v3` にし、`CHECK`・式索引・部分索引・行ポリシーの計算の仕方（計算の版）をダンプと復元で保つようにした（Issue #4647・RECOVER-16 ポインタ。[logical-dump.md](docs/design/logical-dump.md) §16）。`v2` のダンプはこれまでどおり復元でき、定義はすべてこれまでと同じ倍精度で計算する。
   BREAKING CHANGE: `dump` が書くファイルの見出しは `v3` になる。以前の版の `dump-restore` は `v3` を終了コード 4 で拒否し、何も公開しない。以前の版で復元する予定のダンプは、以前の版で取る。
   BREAKING CHANGE: 式を持つ定義の直前に、復元専用の指示 `RESTORE ARITHMETIC FLOAT FOR ...` が入る。SQL ではないので、ファイルを `psql` へ流すと構文エラーになる。これまで指示を含まなかった `--shared-only` のダンプも同じ。`psql` は既定ではエラーの後も続けて定義を作るので、流し込む場合は `-v ON_ERROR_STOP=1` を付ける。
