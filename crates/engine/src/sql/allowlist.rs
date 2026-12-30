@@ -26266,6 +26266,32 @@ fn parse_numeric_in_branches(
     Ok(branches)
 }
 
+/// `<列> = $n` へ NULL を束縛した葉（[`crate::sql::params::NULL_EQUALITY_MARKER`]）を、どの行にも
+/// 成立しない `<列> < <列>` として読む。等値と同じく strict なので外部結合の簡約は値を束縛した文と
+/// 変わらず、列の解決・権限・RLS も通常の葉と同じに掛かる。
+fn parse_join_null_bound_equality(
+    p: &mut Parser<'_>,
+) -> Result<Option<JoinWherePredicate>, SqlSurfaceError> {
+    let marked = matches!(
+        p.tokens.get(p.pos.saturating_add(1)),
+        Some(Token::Punct('='))
+    ) && matches!(
+        p.tokens.get(p.pos.saturating_add(2)),
+        Some(Token::Ident(w)) if w == crate::sql::params::NULL_EQUALITY_MARKER
+    );
+    if !marked {
+        return Ok(None);
+    }
+    let column = p.parse_join_colref()?;
+    p.advance(); // =
+    p.advance(); // 印
+    Ok(Some(JoinWherePredicate::ColumnCompare {
+        lhs: column.clone(),
+        op: BinOp::Lt,
+        rhs: column,
+    }))
+}
+
 /// 葉 1 個を論理木として読む。DML 専用の数値 `IN` は等価の `OR` へ脱糖する（新しい variant を
 /// 作らない）。脱糖で増える葉は、積む**前**に [`LeafCap::max`] で検査する（超過は `54000`）。
 /// 呼び出し元（[`parse_join_where_atom`]）が先頭の 1 葉分を加算するため、ここでは 2 個目以降だけ数える。
@@ -26277,6 +26303,11 @@ fn parse_join_where_leaf_expr(
 ) -> Result<JoinWhereExpr, SqlSurfaceError> {
     if cap.dml_ext {
         return parse_join_where_leaf_ext(p, leaves, cap, negated);
+    }
+    if cap.int_eq {
+        if let Some(never) = parse_join_null_bound_equality(p)? {
+            return Ok(JoinWhereExpr::Leaf(never));
+        }
     }
     if cap.schema_fn {
         if let Some((leaf, _)) = parse_join_schema_fn_leaf(p, false)? {
