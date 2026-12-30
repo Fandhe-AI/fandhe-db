@@ -1539,6 +1539,40 @@ impl<'e> SessionTransaction<'e> {
         Ok(started)
     }
 
+    /// DDL を積んでいない暗黙 `Active` なら true。索引の作り直しを Tx の外へ出せるかの判定に使う（DDL を積んだ Tx の
+    /// 定義は外から見えない）。
+    pub(crate) fn is_implicit_without_ddl(&self) -> bool {
+        self.is_implicit_active() && !self.has_ddl()
+    }
+
+    /// まだ 1 文も実行していない Sync 区間の暗黙 Tx なら、その世代。[`Self::restart_sync_section`] へ渡す。
+    pub(crate) fn unused_sync_section(&self) -> Option<u64> {
+        match &self.state {
+            TxnState::Active(a)
+                if a.origin == TxnOrigin::Implicit
+                    && a.scope == ImplicitScope::SyncSection
+                    && a.statements == 0 =>
+            {
+                Some(self.generation)
+            }
+            _ => None,
+        }
+    }
+
+    /// 最初の文が失敗して終わった Sync 区間の Tx を、同じ世代で開き直す（一意キー索引の作り直しの後のやり直し）。
+    /// - 前提: `generation` は同じ文の実行の直前に [`Self::unused_sync_section`] が返した値。間に別の Tx は無く、
+    ///   portal が結び付いた世代を変えずに済む
+    pub(crate) fn restart_sync_section(
+        &mut self,
+        storage: &'e crate::storage::Storage,
+        session: &SessionState,
+        generation: u64,
+    ) -> Result<(), SqlSurfaceError> {
+        self.begin_sync_section(storage, session, SectionWriterWait::Block)?;
+        self.generation = generation;
+        Ok(())
+    }
+
     /// 暗黙 `Active` が書き込み（表・採番・UDF カタログ）を持つなら true。行ロックだけの区間は false。
     /// commit 前に読む（commit 後は状態が `Idle` へ戻る）。暗黙 `Active` 以外は false。
     pub fn implicit_has_writes(&self) -> bool {

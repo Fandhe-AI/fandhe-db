@@ -8,6 +8,7 @@
 //!   作り直しも writer の取得も起こせない
 //! - やり直し: [`run_with_retry`] は、権限の判定を含む入口から文をやり直す。作り直しの間の `REVOKE`・DDL は
 //!   新しい状態で判定される。取り消せない効果（[`mark_irreversible`]）の後は、やり直さずに `54000` を返す
+//! - 暗黙 Tx: 失敗すると writer を放して終わるので、その後に作り直す（[`run_in_implicit_txn`]）
 //! - 明示 Tx: writer を持つ間は別の commit ができない。文の中で作り直しを試み、依頼を [`PendingRebuilds`] に
 //!   残す。次に同じテナントの Tx が writer を取る直前に、1 commit 分だけ進める（[`advance_registered`]）
 
@@ -64,7 +65,7 @@ struct Request {
 enum ScopeKind {
     /// 持ち主が writer を放してから作り直す。検査点は `54000` を返す。
     Deferring,
-    /// 明示 Tx の文。依頼を残すだけで、検査点は文の中で作り直す。
+    /// 明示 Tx と、DDL を積んだ暗黙 Tx の文。依頼を残すだけで、検査点は文の中で作り直す。
     InTransaction,
 }
 
@@ -338,7 +339,7 @@ pub(crate) fn run_with_retry<T>(
     mut run: impl FnMut(usize) -> Result<T, SqlSurfaceError>,
 ) -> Result<T, SqlSurfaceError> {
     match RebuildScope::enter_if_absent() {
-        Some(scope) => retry_loop(storage, scope, |e| e, run),
+        Some(scope) => retry_loop(storage, scope, |e| e, advance_after_success, run),
         None => run(0),
     }
 }
@@ -351,13 +352,34 @@ pub(crate) fn run_chunks_with_retry<T, E>(
     run: impl FnMut(usize) -> Result<T, E>,
 ) -> Result<T, E> {
     let scope = RebuildScope::enter(ScopeKind::Deferring);
-    retry_loop(storage, scope, canceled, run)
+    retry_loop(storage, scope, canceled, advance_after_success, run)
+}
+
+/// DDL を積んでいない暗黙 Tx（Sync 区間・複数文の簡易クエリ）の文を実行する。失敗した暗黙 Tx は writer を放して
+/// 終わるので、その後に作り直せる。
+/// - `retryable`: 文をやり直せるか（Tx の最初の文で、`run` が 2 回目以降に権限を判定し直して Tx を開き直す）。
+///   偽なら、作り直しを終えてから `54000` を返す
+pub(crate) fn run_in_implicit_txn<T>(
+    storage: &Storage,
+    retryable: bool,
+    run: impl FnMut(usize) -> Result<T, SqlSurfaceError>,
+) -> Result<T, SqlSurfaceError> {
+    let scope = RebuildScope::enter(ScopeKind::Deferring);
+    if !retryable {
+        mark_irreversible();
+    }
+    // 成功した文の Tx は writer を持ち続けるので、残った依頼は登録だけする。
+    let register = |storage: &Storage, request: &Request| {
+        storage.pending_rebuilds().register(request.clone());
+    };
+    retry_loop(storage, scope, |e| e, register, run)
 }
 
 fn retry_loop<T, E>(
     storage: &Storage,
     mut scope: RebuildScope,
     canceled: impl Fn(SqlSurfaceError) -> E,
+    after_success: impl Fn(&Storage, &Request),
     mut run: impl FnMut(usize) -> Result<T, E>,
 ) -> Result<T, E> {
     let mut until = None;
@@ -369,7 +391,7 @@ fn retry_loop<T, E>(
         };
         let error = match result {
             Ok(value) => {
-                advance_after_success(storage, &request);
+                after_success(storage, &request);
                 return Ok(value);
             }
             Err(e) => e,

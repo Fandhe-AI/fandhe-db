@@ -8,6 +8,7 @@
 use super::rename::*;
 use super::*;
 use crate::catalog::role::{RoleAttributes, RoleDef};
+use crate::sql::transaction::{SessionTransaction, TransactionStatus};
 use crate::test_sync::SyncPoint;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -361,11 +362,97 @@ fn prepared_as_role(core: &EngineCore, role: u64, sql: &str) -> Result<(), Strin
         .map_err(|e| e.wire_code().to_string())
 }
 
-/// 作り直しの間の `REVOKE` と行ポリシーの変更は、やり直した文を拒否する（簡易・拡張クエリの両方）。
+/// Sync 区間の暗黙 Tx の最初の文として Bind・Execute し、確定する（ドライバの自動コミットの書き込み）。
+fn section_as_role(core: &EngineCore, role: u64, sql: &str) -> Result<(), String> {
+    let (ctx, mut session) = role_session(role);
+    let mut txn = core.new_session_transaction();
+    in_section(core, &ctx, &mut session, &mut txn, sql)?;
+    txn.commit_implicit(&mut session).expect("commit");
+    Ok(())
+}
+
+/// 区間が無ければ開き、その中で 1 文を実行する。区間の世代は、作り直しを挟んでも変わらない。
+fn in_section<'e>(
+    core: &'e EngineCore,
+    ctx: &PolicyContext,
+    session: &mut SessionState,
+    txn: &mut SessionTransaction<'e>,
+    sql: &str,
+) -> Result<(), String> {
+    let prepared = core
+        .parse_sql_prepared_with_declared_in_session(session, sql, &[])
+        .expect("parse");
+    let parsed = core
+        .bind_prepared_in_txn(session, txn, &prepared, &[])
+        .expect("bind");
+    if !txn.is_implicit_active() {
+        assert!(core
+            .begin_sync_section_transaction(txn, session, &parsed)
+            .expect("begin"));
+    }
+    let generation = txn.active_generation();
+    let result = core.execute_prepared_in_txn(ctx, session, txn, &prepared, &parsed);
+    match result {
+        Ok(_) => {
+            assert!(txn.is_sync_section_active());
+            assert_eq!(txn.active_generation(), generation);
+            Ok(())
+        }
+        Err(e) => {
+            assert_eq!(txn.status(), TransactionStatus::Idle, "writer released");
+            Err(e.wire_code().to_string())
+        }
+    }
+}
+
+/// ドライバの自動コミットの書き込み（Sync 区間の最初の文）は、失敗を見せずに回復する。区間の途中の文と複数文の
+/// 簡易クエリは、前の文を失わせないためやり直さず、作り直しを終えて `54000` を 1 回返す。
+#[test]
+fn implicit_transactions_finish_the_rebuild() {
+    let (_g, path) = stuck("uniq-resume-section");
+    let core = limited(&path);
+    let (result, steps) = count_steps(&core, || section_as_role(&core, ADMIN, INSERT));
+    assert_eq!(result, Ok(()));
+    assert!(steps > 5, "{steps}");
+    let duplicate = "INSERT INTO ux (id, a2, k, v) VALUES (901, 900, 901, 'm')";
+    let result = section_as_role(&core, ADMIN, duplicate);
+    assert_eq!(result, Err("23505".to_string()));
+
+    const OTHER: &str = "INSERT INTO other (id) VALUES (1)";
+    for section in [true, false] {
+        let (_g, path) = stuck("uniq-resume-implicit");
+        run(&path, &["CREATE TABLE other (id INT PRIMARY KEY)"]);
+        let core = limited(&path);
+        let attempt = || {
+            let (ctx, mut session) = role_session(ADMIN);
+            let mut txn = core.new_session_transaction();
+            if section {
+                in_section(&core, &ctx, &mut session, &mut txn, OTHER)?;
+                in_section(&core, &ctx, &mut session, &mut txn, INSERT)?;
+            } else {
+                core.begin_implicit_transaction(&mut txn, &session)
+                    .expect("begin");
+                for sql in [OTHER, INSERT] {
+                    core.execute_sql_in_txn(&ctx, &mut session, &mut txn, sql)
+                        .map_err(|e| e.wire_code().to_string())?;
+                }
+            }
+            txn.commit_implicit(&mut session).expect("commit");
+            Ok(())
+        };
+        let (first, steps) = count_steps(&core, attempt);
+        assert_eq!(first, Err("54000".to_string()), "section: {section}");
+        assert!(steps > 5, "{steps}");
+        // 前の文も取り消されているので、同じ行をもう一度入れられる。
+        assert_eq!(count_steps(&core, attempt), (Ok(()), 0));
+    }
+}
+
+/// 作り直しの間の `REVOKE` と行ポリシーの変更は、やり直した文を拒否する（簡易・拡張クエリ・Sync 区間）。
 #[test]
 fn privileges_and_policies_changed_during_the_rebuild_reject_the_statement() {
-    let entries: [fn(&EngineCore, u64, &str) -> Result<(), String>; 2] =
-        [as_role, prepared_as_role];
+    type Execute = fn(&EngineCore, u64, &str) -> Result<(), String>;
+    let entries: [Execute; 3] = [as_role, prepared_as_role, section_as_role];
     for execute in entries {
         for change in [
             None,
@@ -540,7 +627,7 @@ fn a_write_without_a_retry_entry_finishes_the_rebuild_before_failing() {
             .map_err(|e| e.wire_code().to_string())
     };
     assert_eq!(copy(), Err("54000".to_string()));
-    assert_eq!(count_steps(&core, &mut copy), (Ok(()), 0));
+    assert_eq!(count_steps(&core, copy), (Ok(()), 0));
 }
 
 /// 分割実行の DML は、ジョブを失敗させずに残りのチャンクだけを続ける。
