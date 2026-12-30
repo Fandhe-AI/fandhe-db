@@ -272,6 +272,9 @@ struct Frame {
     in_window: bool,
     /// `ON CONFLICT (...)` の名前だけの並びか。裸の `current_user` 等は式、ほかの語は列の名前として読む。
     conflict_target: bool,
+    /// 代入の並びで `CASE WHEN` を読んだ後か。裸の `current_date` 等は、この後ろの代入先でも値の印を付ける
+    /// （印は本文のハッシュに入るので、外すと以前の版で実行した文の再送が別の文になる）。
+    after_when: bool,
 }
 
 impl Frame {
@@ -284,6 +287,7 @@ impl Frame {
             allow_dml: false,
             in_window: false,
             conflict_target: false,
+            after_when: false,
         }
     }
 
@@ -596,7 +600,13 @@ impl<'a> Walker<'a> {
         {
             return true;
         }
+        let bare_time_word = || {
+            self.w
+                .word(i)
+                .is_some_and(|w| SessionWord::from_word(w).is_none())
+        };
         match f.state {
+            State::Names | State::Set { target: true } if f.after_when && bare_time_word() => false,
             // 裸の `current_user`・`current_date` 等は式で、引用付きの語は列の名前になる。
             State::Expr if f.conflict_target => self.w.word(i).is_none(),
             State::Expr | State::DdlExpr | State::Start => false,
@@ -767,7 +777,10 @@ impl<'a> Walker<'a> {
                 ..
             } => listed(&self.w),
             State::Relation { .. } if self.w.prev_any(i, &["USING"]) => listed(&self.w),
-            State::Set { target: true } => listed(&self.w),
+            State::Set { target: true } => Frame {
+                after_when: f.after_when,
+                ..listed(&self.w)
+            },
             _ if f.dml == Dml::Merge && self.w.prev_any(i, &["INSERT"]) => listed(&self.w),
             _ if f.dml == Dml::Insert && self.w.prev_any(i, &["CONFLICT"]) => Frame {
                 conflict_target: self.w.is_name_list(i),
@@ -903,6 +916,9 @@ impl<'a> Walker<'a> {
     fn query_word(&mut self, i: usize, f: Frame) {
         if self.w.is(i, "SET") && self.w.prev_any(i, &["UPDATE"]) && i > 1 {
             self.set_state(State::Set { target: true });
+            if let Some(f) = self.stack.last_mut() {
+                f.after_when = false;
+            }
             return;
         }
         if self.w.is(i, "INTO") && self.w.prev_any(i, &["INSERT", "MERGE"]) {
@@ -941,6 +957,11 @@ impl<'a> Walker<'a> {
         if matches!(f.state, State::Set { .. }) && (self.w.is(i, "RETURNING") || next_action) {
             self.set_state(State::Expr);
             return;
+        }
+        if matches!(f.state, State::Set { .. }) && self.w.is(i, "WHEN") {
+            if let Some(f) = self.stack.last_mut() {
+                f.after_when = true;
+            }
         }
         self.consume(f);
     }
@@ -1225,6 +1246,20 @@ mod tests {
             ("SELECT \"localtime\", localtime FROM t", "NV"),
             ("SELECT x AS localtime FROM localtime", "NN"),
             ("UPDATE localtime SET localtime = localtime", "NNV"),
+            // `CASE WHEN` の後ろの代入先の印は、以前の版の本文のハッシュと同じにする。
+            (
+                "UPDATE t SET a = CASE WHEN b = 1 THEN 2 END, localtime = 1, (a, localtime) = (1, localtime)",
+                "VVV",
+            ),
+            (
+                "MERGE INTO t USING u ON a = b WHEN MATCHED THEN UPDATE SET a = CASE WHEN b = 1 THEN 2 END, \
+                 localtime = 1 WHEN MATCHED THEN UPDATE SET localtime = localtime",
+                "VNV",
+            ),
+            (
+                "UPDATE t SET a = CASE WHEN b = 1 THEN 2 END, \"localtime\" = 1",
+                "N",
+            ),
             ("localtime", "N"),
         ] {
             assert_eq!(classify(tokenize(sql).expect("tokenize")), want, "{sql}");
