@@ -855,7 +855,8 @@ pub(crate) fn is_value_function_keyword(s: &str) -> bool {
 
 /// [`tokenize`] と同一だが、二重引用符付き `NULL`・`DEFAULT`・`CASE`・`ARRAY` を [`Token::QuotedNull`] として返す版
 /// （Issue #1524）。文の構文検証（`core.rs::parse_tokens_in`）が使う。名前の位置の語は字句段が `Ident` へ戻して
-/// いるので、受け取った側は印を外さずに読む（外すと裸の `DEFAULT`・`CASE` と区別できない）。
+/// いる。印を外してよいのは [`demote_quoted_null`] を通す問い合わせだけ（ほかの文で外すと裸の `DEFAULT`・`CASE` と
+/// 区別できない）。
 pub fn tokenize_marked(input: &str) -> Result<Vec<Token>, LexError> {
     tokenize_impl(
         input,
@@ -880,6 +881,31 @@ pub(crate) fn tokenize_stored_expression(input: &str) -> Result<Vec<Token>, LexE
         Input::Expression,
         None,
     )
+}
+
+/// 引用付き `NULL` の [`Token::QuotedNull`] を `Token::Ident` へ戻す（引用情報を捨てる。
+/// 引用付きの SQL 値関数予約語と、値の位置の `"true"`／`"false"`／`"null"` は `QuotedNull` のまま残す）。
+/// 問い合わせ（SELECT）の検証へ渡す前に使う。列を `Token::Ident` だけで探す走査（`unnest` の引数・LATERAL・JOIN の
+/// 窓と式など）が `"default"`・`"case"` を列と認めるため。予約語と区別が要る文には使わない
+/// （`sql::allowlist::demote_query_marks`）。
+pub fn demote_quoted_null(tokens: Vec<Token>) -> Vec<Token> {
+    tokens
+        .into_iter()
+        .map(|t| match t {
+            // 引用付きの SQL 値関数予約語（`"current_date"` 等。SQL-37・Issue #1586）は
+            // 引用情報を保持する（`Parser::new` が式項で列参照として扱うために必要。
+            // 引用付き `NULL` だけを `Ident` へ戻す）。3 語の印は字句段が値の位置だけに付けているので、
+            // 位置を判定し直さずに残す（ここでは印の無い引用付きの語、列 `"join"` 等が見えない）。
+            Token::QuotedNull(s)
+                if !is_value_function_keyword(&s)
+                    && !s.eq_ignore_ascii_case("ARRAY")
+                    && !is_literal_word(&s) =>
+            {
+                Token::Ident(s)
+            }
+            other => other,
+        })
+        .collect()
 }
 
 /// 印つきの字句（[`tokenize_marked`]・[`tokenize_with_params`]）を、[`tokenize`] が返す印だけの字句にする。

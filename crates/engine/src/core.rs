@@ -9897,6 +9897,7 @@ impl EngineCore {
         )
         .with_persistent_hit(hits.persistent_cell())
         .with_recorded_names(hits.names_cell());
+        let tokens = crate::sql::allowlist::demote_query_marks(tokens);
         let txn_control_head = crate::sql::transaction::is_transaction_control_head(&tokens);
         if txn_control_head {
             let ctrl = crate::sql::transaction::validate_transaction_control_tokens(&tokens)?;
@@ -10846,7 +10847,9 @@ impl EngineCore {
                 SqlSurfaceError::undefined_table(shape.table_name),
             ));
         }
-        let inner_tokens = shape.query_tokens.clone();
+        // `INSERT` 先頭のため印が残っている。単独の SELECT と同じ扱いに揃える（CTAS と共有）。
+        let inner_tokens =
+            crate::sql::allowlist::normalize_inner_query_tokens(shape.query_tokens.clone());
         // 内側 SELECT の `LIMIT` 省略（Issue #2615）。まず送られた形のまま検証し、受理されればそのまま使う
         // （集計・定数 SELECT など `LIMIT` 不要の形。行数上限は実行側の `rows.len() > cap` 判定が担う）。
         // 拒否され、かつ括弧深さ 0 に `LIMIT` が無いときだけ、末尾へ `LIMIT 行数上限+1` を付けて再検証する。
@@ -10948,7 +10951,9 @@ impl EngineCore {
                     )));
                 }
                 let mut tokens = vec![crate::sql::lexer::Token::Ident("EXPLAIN".to_string())];
-                tokens.extend(v.query_tokens.iter().cloned());
+                tokens.extend(crate::sql::allowlist::normalize_inner_query_tokens(
+                    v.query_tokens.clone(),
+                ));
                 // 暗黙 `LIMIT`（Issue #2615）を付けて受理された内側は、同じ形で再検証する。
                 if let Some(fetch) = v.implicit_limit {
                     tokens.push(crate::sql::lexer::Token::Keyword(

@@ -51,6 +51,11 @@ fn script(name: &str, label: &str, statements: &[&str]) -> Vec<String> {
 
 /// 5 語の結果が対照と一致し、対照がすべて成功することを確かめる。`{n}` を含まない準備の文も成功を求める。
 fn assert_same_as_plain(label: &str, statements: &[&str]) {
+    assert_words_same_as_plain(label, &NAMES, statements);
+}
+
+/// [`assert_same_as_plain`] の語を指定する版。
+fn assert_words_same_as_plain(label: &str, names: &[&str], statements: &[&str]) {
     let control = script(PLAIN, &format!("sql4609-{label}-plain"), statements);
     let mut bad = Vec::new();
     for (sql, got) in statements.iter().zip(&control) {
@@ -58,7 +63,7 @@ fn assert_same_as_plain(label: &str, statements: &[&str]) {
             bad.push(format!("control: {sql} => {got}"));
         }
     }
-    for name in NAMES {
+    for &name in names {
         let got = script(name, &format!("sql4609-{label}-{name}"), statements);
         for ((sql, got), want) in statements.iter().zip(&got).zip(&control) {
             if got != want {
@@ -127,53 +132,124 @@ fn columns_in_set_operation_branches() {
     );
 }
 
+/// JOIN・ウィンドウ・集合返却関数・派生表・LATERAL の各句。列を探す走査がどれも引用付きの語を列と認めることを見る。
+const SHAPES: &[&str] = &[
+    "CREATE TABLE d (k BIGINT PRIMARY KEY, x TEXT)",
+    "INSERT INTO d (k, x) VALUES (1, 'x'), (2, 'z') USING OPERATION_ID 'o2'",
+    // JOIN
+    "SELECT a.{raw} FROM c a JOIN c b ON a.{raw} = b.{raw}",
+    "SELECT {n} FROM c a JOIN d ON a.id = d.k WHERE {n} = 'x'",
+    "SELECT a.id FROM c a JOIN c b ON a.id = b.id WHERE a.{raw} = 'x'",
+    "SELECT a.id FROM c a JOIN c b USING ({n})",
+    "SELECT {n}, count(*) FROM c a JOIN d ON a.id = d.k GROUP BY {n}",
+    "SELECT {raw}.id FROM c AS {n} JOIN d ON {raw}.id = d.k",
+    // ウィンドウ
+    "SELECT row_number() OVER (ORDER BY {n}), {n} FROM c",
+    "SELECT count(*) OVER (PARTITION BY {n}), id FROM c",
+    "SELECT id, row_number() OVER {n} FROM c WINDOW {n} AS (ORDER BY id) LIMIT 10",
+    "SELECT id, sum(id) OVER ({n} ORDER BY id) FROM c WINDOW {n} AS (PARTITION BY id) LIMIT 10",
+    "SELECT id, rank() OVER w FROM c WINDOW w AS (ORDER BY {n}) LIMIT 10",
+    "SELECT a.id, row_number() OVER (ORDER BY a.{raw}) FROM c a JOIN d ON a.id = d.k",
+    "SELECT a.id, row_number() OVER (ORDER BY {n}) FROM c a JOIN d ON a.id = d.k",
+    "SELECT a.id, row_number() OVER (ORDER BY d.k) AS {n} FROM c a JOIN d ON a.id = d.k",
+    "SELECT a.id, row_number() OVER {n} AS z FROM c a JOIN d ON a.id = d.k WINDOW {n} AS (ORDER BY a.id)",
+    // 選択リストの集合返却関数
+    "CREATE TABLE ar (id BIGINT PRIMARY KEY, {n} TEXT, arr BIGINT[])",
+    "INSERT INTO ar (id, {n}, arr) VALUES (1, 'x', ARRAY[7, 8]), (2, 'y', ARRAY[9]) USING OPERATION_ID 'o3'",
+    "SELECT {n}, unnest(arr) FROM ar ORDER BY id",
+    "SELECT id, unnest(arr) AS {n} FROM ar ORDER BY id",
+    "SELECT {n}, unnest(arr) AS g FROM ar WHERE {n} = 'x' ORDER BY {n}",
+    "SELECT q.{raw} FROM (SELECT {n}, unnest(arr) AS g FROM ar) q",
+    "CREATE VIEW {n} AS SELECT id, {n} FROM c",
+    "SELECT {n} FROM {n}",
+    // 派生表・LATERAL・CTE
+    "SELECT {n} FROM (SELECT {n} FROM c) AS d",
+    "SELECT {raw}.id FROM (SELECT id FROM c) AS {n}",
+    "SELECT q.{raw} FROM (SELECT a.{raw} FROM c a JOIN d ON a.id = d.k) q",
+    "SELECT q.{raw} FROM (SELECT a.id AS {n} FROM c a JOIN d ON a.id = d.k) q",
+    "SELECT c.id, l.x FROM c JOIN LATERAL (SELECT x FROM d y WHERE y.x = c.{raw} ORDER BY y.x LIMIT 1) l ON true ORDER BY c.id",
+    "SELECT d.k, l.{raw} FROM d LEFT JOIN LATERAL (SELECT {n} FROM c y WHERE y.{raw} = d.x ORDER BY y.{raw} LIMIT 1) l ON true ORDER BY d.k",
+    "WITH w AS (SELECT {n} FROM c) SELECT {n} FROM w",
+    "WITH {n} AS (SELECT id FROM c) SELECT id FROM {n}",
+    "WITH w ({n}) AS (SELECT id FROM c) SELECT {n} FROM w",
+    "WITH w AS MATERIALIZED (SELECT max({n}) AS {n} FROM c) SELECT {n} FROM w",
+];
+
 #[test]
 fn columns_in_joins_windows_srfs_and_derived_tables() {
-    assert_same_as_plain(
-        "shapes",
-        &with_table(&[
-            "CREATE TABLE d (k BIGINT PRIMARY KEY, x TEXT)",
-            "INSERT INTO d (k, x) VALUES (1, 'x'), (2, 'z') USING OPERATION_ID 'o2'",
-            // JOIN
-            "SELECT a.{raw} FROM c a JOIN c b ON a.{raw} = b.{raw}",
-            "SELECT {n} FROM c a JOIN d ON a.id = d.k WHERE {n} = 'x'",
-            "SELECT a.id FROM c a JOIN c b ON a.id = b.id WHERE a.{raw} = 'x'",
-            "SELECT a.id FROM c a JOIN c b USING ({n})",
-            "SELECT {n}, count(*) FROM c a JOIN d ON a.id = d.k GROUP BY {n}",
-            "SELECT {raw}.id FROM c AS {n} JOIN d ON {raw}.id = d.k",
-            // ウィンドウ
-            "SELECT row_number() OVER (ORDER BY {n}), {n} FROM c",
-            "SELECT count(*) OVER (PARTITION BY {n}), id FROM c",
-            "SELECT id, row_number() OVER {n} FROM c WINDOW {n} AS (ORDER BY id) LIMIT 10",
-            "SELECT id, sum(id) OVER ({n} ORDER BY id) FROM c WINDOW {n} AS (PARTITION BY id) LIMIT 10",
-            "SELECT id, rank() OVER w FROM c WINDOW w AS (ORDER BY {n}) LIMIT 10",
-            "SELECT a.id, row_number() OVER (ORDER BY a.{raw}) FROM c a JOIN d ON a.id = d.k",
-            "SELECT a.id, row_number() OVER (ORDER BY {n}) FROM c a JOIN d ON a.id = d.k",
-            "SELECT a.id, row_number() OVER (ORDER BY d.k) AS {n} FROM c a JOIN d ON a.id = d.k",
-            "SELECT a.id, row_number() OVER {n} AS z FROM c a JOIN d ON a.id = d.k WINDOW {n} AS (ORDER BY a.id)",
-            // 選択リストの集合返却関数
-            "CREATE TABLE ar (id BIGINT PRIMARY KEY, {n} TEXT, arr BIGINT[])",
-            "INSERT INTO ar (id, {n}, arr) VALUES (1, 'x', ARRAY[7, 8]), (2, 'y', ARRAY[9]) USING OPERATION_ID 'o3'",
-            "SELECT {n}, unnest(arr) FROM ar ORDER BY id",
-            "SELECT id, unnest(arr) AS {n} FROM ar ORDER BY id",
-            "SELECT {n}, unnest(arr) AS g FROM ar WHERE {n} = 'x' ORDER BY {n}",
-            "SELECT q.{raw} FROM (SELECT {n}, unnest(arr) AS g FROM ar) q",
-            "CREATE VIEW {n} AS SELECT id, {n} FROM c",
-            "SELECT {n} FROM {n}",
-            // 派生表・LATERAL・CTE
-            "SELECT {n} FROM (SELECT {n} FROM c) AS d",
-            "SELECT {raw}.id FROM (SELECT id FROM c) AS {n}",
-            "SELECT q.{raw} FROM (SELECT a.{raw} FROM c a JOIN d ON a.id = d.k) q",
-            "SELECT q.{raw} FROM (SELECT a.id AS {n} FROM c a JOIN d ON a.id = d.k) q",
-            "SELECT c.id, l.x FROM c JOIN LATERAL (SELECT x FROM d y WHERE y.x = c.{raw} ORDER BY y.x LIMIT 1) l ON true ORDER BY c.id",
-            "SELECT d.k, l.{raw} FROM d LEFT JOIN LATERAL (SELECT {n} FROM c y WHERE y.{raw} = d.x ORDER BY y.{raw} LIMIT 1) l ON true ORDER BY d.k",
-            "WITH w AS (SELECT {n} FROM c) SELECT {n} FROM w",
-            "WITH {n} AS (SELECT id FROM c) SELECT id FROM {n}",
-            "WITH w ({n}) AS (SELECT id FROM c) SELECT {n} FROM w",
-            "WITH w AS MATERIALIZED (SELECT max({n}) AS {n} FROM c) SELECT {n} FROM w",
-        ]),
-    );
+    assert_same_as_plain("shapes", &with_table(SHAPES));
 }
+
+/// `"default"` は [`SHAPES`]・[`ARRAYS`] のすべての文で普通の名前と同じ結果になる（Issue #4620。列を `Ident` の
+/// 字句だけで探す走査に引用の印が残ると、`unnest("default")` などを拒否する）。
+#[test]
+fn default_as_a_column_in_joins_windows_srfs_and_derived_tables() {
+    assert_words_same_as_plain("shapes-default", &["default"], &with_table(SHAPES));
+    assert_words_same_as_plain("arrays-default", &["default"], ARRAYS);
+    assert_words_same_as_plain("frames-default", &["default"], FRAMES);
+}
+
+/// 引用の印を持つほかの語でも、受理する形は普通の名前と同じ結果になる。[`UNSUPPORTED`] の文は拒否する
+/// （#4620 の前から同じ。受け皿は #4620）。
+#[test]
+fn reserved_words_as_columns_in_joins_windows_srfs_and_derived_tables() {
+    const WORDS: [&str; 10] = [
+        "case",
+        "null",
+        "true",
+        "false",
+        "array",
+        "current_date",
+        "current_time",
+        "current_timestamp",
+        "localtime",
+        "localtimestamp",
+    ];
+    let shapes: Vec<&str> = with_table(SHAPES)
+        .into_iter()
+        .filter(|sql| !UNSUPPORTED.iter().any(|head| sql.starts_with(head)))
+        .collect();
+    assert_eq!(shapes.len() + UNSUPPORTED.len(), TABLE.len() + SHAPES.len());
+    assert_words_same_as_plain("shapes-reserved", &WORDS, &shapes);
+    assert_words_same_as_plain("frames-reserved", &WORDS, FRAMES);
+}
+
+/// [`SHAPES`] のうち、`"default"` 以外の引用付きの予約語では拒否する語がある文の先頭。
+const UNSUPPORTED: &[&str] = &[
+    "SELECT a.id, row_number() OVER (ORDER BY {n}) FROM c a",
+    "SELECT {n}, unnest(arr) FROM ar",
+    "SELECT {n}, unnest(arr) AS g FROM ar WHERE",
+    "SELECT q.{raw} FROM (SELECT {n}, unnest(arr)",
+    "SELECT q.{raw} FROM (SELECT a.{raw}",
+    "SELECT q.{raw} FROM (SELECT a.id AS {n}",
+    "SELECT c.id, l.x FROM c JOIN LATERAL",
+    "SELECT d.k, l.{raw} FROM d LEFT JOIN LATERAL",
+];
+
+/// 配列の列 `{n}` を `unnest`・`array_upper` の引数と、JOIN の式・窓の隣に置く形。
+const ARRAYS: &[&str] = &[
+    "CREATE TABLE ar (id BIGINT PRIMARY KEY, {n} BIGINT[])",
+    "INSERT INTO ar (id, {n}) VALUES (1, ARRAY[7, 8]), (2, ARRAY[9]) USING OPERATION_ID 'a1'",
+    "CREATE TABLE u (k BIGINT PRIMARY KEY)",
+    "INSERT INTO u (k) VALUES (1) USING OPERATION_ID 'a2'",
+    "SELECT ar.id, x.v FROM ar, unnest({n}) AS x(v)",
+    "SELECT ar.id, x.v FROM ar LEFT JOIN LATERAL unnest({n}) AS x(v) ON true",
+    "SELECT ar.id, g.i FROM ar, LATERAL generate_series(1, array_upper({n}, 1)) AS g(i)",
+    "SELECT id, unnest({n}) FROM ar",
+    "SELECT {n}, unnest({n}) AS v FROM ar",
+    "SELECT {n}, rank() OVER (ORDER BY ar.id) FROM ar JOIN u ON ar.id = u.k",
+    "SELECT {n}, ar.id = 1 FROM ar JOIN u ON ar.id = u.k",
+    "SELECT {n}, current_schema() FROM ar JOIN u ON ar.id = u.k",
+    "SELECT x.v FROM (SELECT unnest({n}) AS v FROM ar) x",
+];
+
+/// `{n}` の直後にフレーム句が続く窓。
+const FRAMES: &[&str] = &[
+    "CREATE TABLE gw (id BIGINT PRIMARY KEY, {n} BIGINT)",
+    "INSERT INTO gw (id, {n}) VALUES (1, 5), (2, 6), (3, 6) USING OPERATION_ID 'f1'",
+    "SELECT id, sum(id) OVER (ORDER BY {n} ROWS 1 PRECEDING) FROM gw",
+    "SELECT id, sum(id) OVER (PARTITION BY {n} ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM gw",
+];
 
 /// 書き込みの各句（列・表・別名）。
 #[test]

@@ -603,7 +603,7 @@ pub(crate) fn validate_merge_tokens_with_limits(
                 .ok_or_else(|| SqlSurfaceError::Internal {
                     detail: "internal error".to_string(),
                 })?;
-            let query_tokens = slice.to_vec_registered();
+            let query_tokens = normalize_inner_query_tokens(slice.to_vec_registered());
             let query =
                 validate_sql_tokens_with_subquery_ctx_limits(&query_tokens, lookup, 0, limits)?;
             require_row_query_statement(&query, "MERGE")?;

@@ -66,18 +66,39 @@ CREATE TABLE c (n int, CHECK (n IS NOT {w})) => 42601
 CREATE INDEX i ON t (n) WHERE b IS NOT {w} => 42601
 SELECT n FROM t WHERE b IS {w} => 42601
 SELECT count(*) FILTER (WHERE b IS {w}) FROM t => 42601
-SELECT {w} n WHEN 1 THEN 1 END FROM t => 42601
-SELECT {w} WHEN true THEN 1 END FROM t => 42601
+DELETE FROM t WHERE {w} n WHEN 1 THEN 1 END = 1 => 42601
+DELETE FROM t WHERE {w} WHEN n = 1 THEN true END => 42601
+UPDATE t SET b = {w} WHEN n = 1 THEN false END => 42601
+UPDATE t SET b = {w} n WHEN 1 THEN false END => 42601
 WITH RECURSIVE r (a) AS (SELECT 1 UNION ALL SELECT a + 1 FROM r WHERE a < 3) CYCLE a SET cy TO true {w} false USING pa SELECT a FROM r => 42601
 SELECT n, b FROM t ORDER BY n => rows 1,true | 2,-
 -- assignments after case
 CREATE TABLE t (n int PRIMARY KEY, {w} int) => ok
 INSERT INTO t VALUES (1, 1) => ok
-UPDATE t SET n = CASE WHEN n = 1 THEN 2 END, {w} = CASE {w} WHEN 1 THEN 4 END => ok
+UPDATE t SET n = CASE WHEN n = 1 THEN 2 END, {w} = CASE n WHEN 1 THEN 4 END => ok
 SELECT n, {w} FROM t => rows 2,4
 INSERT INTO t VALUES (2, 1) ON CONFLICT (n) DO UPDATE SET n = CASE WHEN t.n = 2 THEN 3 END, {w} = 5 => ok
 MERGE INTO t USING (SELECT 3 AS k) s ON s.k = t.n WHEN MATCHED THEN UPDATE SET n = CASE WHEN n = 3 THEN 6 END, {w} = 7 WHEN NOT MATCHED THEN INSERT (n, {w}) VALUES (9, 9) => ok
 SELECT n, {w} FROM t => rows 6,7
+"#;
+
+/// トリガーの `WHEN`。引用付きの語は、裸の `NULL`・`TRUE` として保存せずに拒否する。
+const TRIGGER_CONDITIONS: &str = r#"
+-- trigger conditions
+CREATE SCHEMA s => ok
+CREATE TABLE s.t (n int PRIMARY KEY, b boolean, {w} int) => ok
+CREATE TABLE lg (n int) => ok
+CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO lg (n) VALUES (NEW.n); RETURN NEW; END $$ => ok
+CREATE TRIGGER g AFTER INSERT ON s.t FOR EACH ROW WHEN ({w}) EXECUTE FUNCTION f() => 0A000
+CREATE TRIGGER g AFTER INSERT ON s.t FOR EACH ROW WHEN (NEW.b IS {w}) EXECUTE FUNCTION f() => 0A000
+CREATE TRIGGER g AFTER INSERT ON s.t FOR EACH ROW WHEN (NEW.b IS NOT {w}) EXECUTE FUNCTION f() => 0A000
+CREATE TRIGGER g AFTER INSERT ON s.t FOR EACH ROW WHEN (NEW.b OR {w}) EXECUTE FUNCTION f() => 0A000
+CREATE TRIGGER g AFTER INSERT ON s.t FOR EACH ROW WHEN ({w} NEW.n WHEN 1 THEN true END) EXECUTE FUNCTION f() => 0A000
+INSERT INTO s.t (n, {w}) VALUES (1, 1) => ok
+SELECT n FROM lg => rows
+CREATE TRIGGER g AFTER INSERT ON s.t FOR EACH ROW WHEN (NEW.n = 3 AND NEW.b IS NULL) EXECUTE FUNCTION f() => ok
+INSERT INTO s.t (n, {w}) VALUES (2, 1), (3, 2) => ok
+SELECT n FROM lg => rows 3
 "#;
 
 /// 定義文の列制約・参照動作・既定値と、ロール・権限・設定。
@@ -152,4 +173,11 @@ fn quoted_words_are_not_read_as_null_or_case() {
 #[test]
 fn quoted_words_are_not_read_as_keywords_in_definitions() {
     run_script(DEFINITIONS, WORDS);
+}
+
+/// PostgreSQL 17 と同じ拒否（コードは普通の名前と同じ `0A000`）。引用付きの語は予約語にならない。
+// intentional: docs/design/case-coalesce-nullif.md
+#[test]
+fn quoted_words_are_not_read_as_constants_in_trigger_conditions() {
+    run_script(TRIGGER_CONDITIONS, WORDS);
 }

@@ -157,6 +157,12 @@ pub(crate) fn validate_when_tokens(tokens: &[Token]) -> Result<(), SqlSurfaceErr
                     ));
                 }
             }
+            // 引用付きの `"null"`・`"true"`・`"case"` などは名前で、予約語としては読まない。
+            Token::QuotedNull(_) | Token::QuotedBoolWord(_) => {
+                return Err(SqlSurfaceError::feature_not_supported(
+                    "trigger WHEN conditions must reference columns as NEW.<column> or OLD.<column>",
+                ));
+            }
             Token::Ident(name) => {
                 let is_call = matches!(tokens.get(i + 1), Some(Token::Punct('(')));
                 if ["WITH", "VALUES", "TABLE"]
@@ -207,9 +213,11 @@ fn parse_when_clause(p: &mut Parser<'_>) -> Result<String, SqlSurfaceError> {
     let mut inner: Vec<Token> = Vec::new();
     let mut depth: usize = 1;
     loop {
+        // `Parser` は引用の印を位置の表へ移している。印を戻さないと `IS NOT "null"`・`("true")` が裸の語と同じになる。
         let tok = p
-            .advance()
+            .requoted_token_at(p.pos)
             .ok_or_else(|| SqlSurfaceError::unsupported("unterminated trigger WHEN condition"))?;
+        p.advance();
         match tok {
             Token::Punct('(') => depth += 1,
             Token::Punct(')') => {
@@ -225,7 +233,7 @@ fn parse_when_clause(p: &mut Parser<'_>) -> Result<String, SqlSurfaceError> {
                 "trigger WHEN condition is too long",
             ));
         }
-        inner.push(tok.clone());
+        inner.push(tok);
     }
     validate_when_tokens(&inner)?;
     let text = crate::sql::lexer::render_tokens(&inner)

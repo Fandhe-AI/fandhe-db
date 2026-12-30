@@ -4008,6 +4008,66 @@ pub(crate) fn is_from_less_select(tokens: &[Token]) -> bool {
     true
 }
 
+/// 文の先頭で、`"default"`・`"case"` の印を外すかを決める（`core.rs::parse_tokens_in` が構文検証の前に 1 回呼ぶ）。
+///
+/// 問い合わせでは外す（[`lexer::demote_quoted_null`]）。値を書き込む文と `SET` では、外すと裸の `DEFAULT`・`CASE`
+/// として実行するので残す。`EXPLAIN` は実行時と同じ拒否にするため対象の文で決める。FROM なし SELECT は引用付きの
+/// 列を定数と区別するため残す。
+pub(crate) fn demote_query_marks(tokens: Vec<Token>) -> Vec<Token> {
+    let is = |t: Option<&Token>, words: &[&str]| matches!(t, Some(Token::Ident(w)) if words.iter().any(|k| w.eq_ignore_ascii_case(k)));
+    if matches!(tokens.first(), Some(Token::Keyword(Keyword::Select))) {
+        return normalize_inner_query_tokens(tokens);
+    }
+    if is(tokens.first(), &["EXPLAIN"]) {
+        // オプションの値に文の種類の語は書けないので、最初に現れた語が対象の文を決める。
+        let target = tokens
+            .iter()
+            .find(|t| matches!(t, Token::Keyword(Keyword::Select)) || is(Some(t), EXPLAIN_TARGETS));
+        if is(target, &["INSERT", "UPDATE", "MERGE"]) {
+            return tokens;
+        }
+    } else if is(
+        tokens.first(),
+        &[
+            "INSERT", "UPDATE", "CREATE", "ALTER", "WITH", "MERGE", "SET",
+        ],
+    ) {
+        return tokens;
+    } else if is(tokens.first(), &["DELETE"]) {
+        return demote_delete_marks(tokens);
+    }
+    lexer::demote_quoted_null(tokens)
+}
+
+/// `EXPLAIN` の対象になる文の先頭の語（`SELECT` は予約語のトークンで別に見る）。
+const EXPLAIN_TARGETS: &[&str] = &["INSERT", "UPDATE", "DELETE", "MERGE", "WITH", "VALUES"];
+
+/// `DELETE` の字句の印を外す。式の先頭になりうる `"case"`（後ろが `,`・`)` でないもの）だけは残し、
+/// `DELETE FROM t WHERE "case" n WHEN 1 THEN ...` を `CASE` 式と読んで行を消さないようにする。
+fn demote_delete_marks(mut tokens: Vec<Token>) -> Vec<Token> {
+    let case_heads: Vec<usize> = tokens
+        .iter()
+        .enumerate()
+        .filter(|(i, t)| {
+            matches!(t, Token::QuotedNull(w) if w.eq_ignore_ascii_case("CASE"))
+                && !matches!(
+                    tokens.get(i.saturating_add(1)),
+                    None | Some(Token::Punct(',' | ')'))
+                )
+        })
+        .map(|(i, _)| i)
+        .collect();
+    tokens = lexer::demote_quoted_null(tokens);
+    for i in case_heads {
+        if let Some(slot) = tokens.get_mut(i) {
+            if let Token::Ident(w) = slot {
+                *slot = Token::QuotedNull(std::mem::take(w));
+            }
+        }
+    }
+    tokens
+}
+
 /// 評価後射影形ビュー参照（[`Statement::BufferedView`]。Issue #1192・Issue #1360・
 /// Issue #1411）。フィールドは `pub(crate)`（クレート外からの直読み・直書き不可）。
 #[derive(Debug, Clone, PartialEq)]
@@ -8050,11 +8110,13 @@ impl<'a> Parser<'a> {
             matches!(self.tokens.get(i), Some(Token::Ident(n)) if n.eq_ignore_ascii_case(w)
                 && !self.is_quoted_at(i))
         };
-        // 引用付きの `"case"` は列の名前。`CASE "case" WHEN 1 ...` の被演算子にもなる。
-        if self.is_quoted_at(pos) {
-            return false;
-        }
         let first = pos.saturating_add(1);
+        // 引用付きの `"case"` は列の名前。ただし `CASE "case" WHEN ...` は、印を持たない問い合わせ
+        // （[`demote_query_marks`]）と同じく入れ子の `CASE` と読んで拒否する（作成は通り呼ぶと失敗する関数を作らない）。
+        if self.is_quoted_at(pos) {
+            return pos.checked_sub(1).is_some_and(|p| word_at(p, "CASE"))
+                && word_at(first, "WHEN");
+        }
         if matches!(self.tokens.get(first), Some(Token::Ident(n)) if n.eq_ignore_ascii_case("WHEN"))
         {
             return true;
@@ -22286,7 +22348,7 @@ pub struct ValidatedCreateTableAs {
     /// 列名リスト（空なら問い合わせの出力列名を使う。重複・識別子検査は列定義導出が担う）。
     pub(crate) column_names: Vec<String>,
     /// 内側の問い合わせのトークン列（`WITH [NO] DATA`・`USING OPERATION_ID`・末尾 `;` を除く。
-    /// 引用の印は字句段が付けたまま保つ）。
+    /// 引用の印の扱いは [`normalize_inner_query_tokens`]）。
     pub(crate) query_tokens: Vec<Token>,
     /// `WITH DATA`（省略時の既定）なら真。
     pub(crate) with_data: bool,
@@ -22466,6 +22528,18 @@ pub(crate) fn has_top_level_limit(tokens: &[Token]) -> bool {
     false
 }
 
+/// CTAS の内側トークン列を、`INSERT ... SELECT` と同じ規則で単独の SELECT と同じ引用の印の扱いへ揃える
+/// （[`lexer::demote_quoted_null`]。FROM なし SELECT はすべての印を保つ）。
+pub(crate) fn normalize_inner_query_tokens(tokens: Vec<Token>) -> Vec<Token> {
+    let from_less = matches!(tokens.first(), Some(Token::Keyword(lexer::Keyword::Select)))
+        && is_from_less_select(&tokens);
+    if from_less {
+        tokens
+    } else {
+        lexer::demote_quoted_null(tokens)
+    }
+}
+
 /// [`ValidatedCreateTableAs`] の構文段の検証本体（`core.rs::parse_tokens_in` から呼ばれる。SQL-52・
 /// Issue #1678）。カタログを照会しない。
 pub(crate) fn validate_create_table_as_tokens(
@@ -22513,7 +22587,7 @@ pub(crate) fn validate_create_table_as_tokens(
             "expected a query after AS in CREATE TABLE AS",
         ));
     }
-    let query_tokens = query_tokens.to_vec();
+    let query_tokens = normalize_inner_query_tokens(query_tokens.to_vec());
     // 構造だけを検証する（実在確認は権限ゲート後の実行段）。文種と `USING PLAN` もここで確定する。
     let query = validate_sql_tokens_with_subquery_ctx(&query_tokens, &StructuralOnlyLookup, 0)?;
     require_row_query_statement(&query, "CREATE TABLE AS")?;

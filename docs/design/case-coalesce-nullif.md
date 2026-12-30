@@ -175,12 +175,18 @@ PG17 との照合は `scripts/pg17_compare/case_default_name/`（差なし。下
 - `ALTER` の直後（`ALTER DEFAULT PRIVILEGES`）、`GRANT ... WITH {ADMIN|INHERIT|SET}` の直後
 - `COPY` の括弧の外のオプション（`"null" 'x'`）、`CYCLE` 句の `TO <定数>` の直後
 
+問い合わせ（`SELECT`。CTAS・`INSERT ... SELECT`・`MERGE` の `USING`・カーソルの中も含む）では、`"default"`・`"case"` の印を外す（`demote_query_marks`）。`unnest` の引数・LATERAL・JOIN の窓と式など、列を `Token::Ident` だけで探す走査が多く、印を残すと列 `"default"` を拒否するため。値を書き込む文と `SET`・定義文では残す。`DELETE` は `"case"` を式の先頭にできる位置だけ残し、`WHERE "case" n WHEN ...` で行を消さないようにする。
+
+- 却下: 走査を 1 つずつ印に対応させる形。走査が多く、見落としが受理の後退になる。
+
+トリガーの `WHEN` は、条件を保存する前に印を戻して検査し、引用付きの語を普通の名前と同じ `0A000` で拒否する。
+
 `EXPLAIN`・`COPY` の括弧の中のオプションと `SET` の真偽の設定では、`"true"` は文字列の `'true'` と同じ値として受理する（PostgreSQL 17 と同じ）。`SET role TO "none"` が解除になるのも PostgreSQL 17 と同じ（`none` は値の綴りで決まり、予約語ではない）。
 
 - 却下: 名前の位置にも印を残す形。名前を読む箇所が約 60 ファイルにあり、1 か所の見落としが「別の SCHEMA に作る」「権限があるのに拒否する」「再帰 CTE の自己参照を見落として同名の表を読む」誤りになる。
 - 却下: 識別子のトークンに引用の有無を持たせる形。公開型の形が変わり、全利用箇所の書き換えになる。
 
-分類するのは、引用の位置をすべて知っている字句段だけにする。部分列を別の解析器へ渡すとき（`Parser::requoted_range`）は、残っている印をそのまま使う。文の種類で印を捨てる処理は置かない（`SELECT` だけ `"case"`・`"default"` の印を捨てていたため、`SELECT "case" n WHEN 1 THEN ...` を `CASE` 式として読んでいた）。ここで分類し直すと、印の無い引用付きの語（列 `"join"` など）を句の語と取り違え、後ろの `"null"` が定数になる。保存する式の描画（`render_expr`・述語の真偽の列）は 3 語の列名を引用し、真偽のリテラルは裸で書く。裸で保存された語の読み方は変わらない。
+分類するのは、引用の位置をすべて知っている字句段だけにする。部分列を別の解析器へ渡すとき（`Parser::requoted_range`）は、残っている印をそのまま使う。ここで分類し直すと、印の無い引用付きの語（列 `"join"` など）を句の語と取り違え、後ろの `"null"` が定数になる。保存する式の描画（`render_expr`・述語の真偽の列）は 3 語の列名を引用し、真偽のリテラルは裸で書く。裸で保存された語の読み方は変わらない。
 
 名前の位置の印を外すことに伴う扱い:
 
@@ -217,6 +223,8 @@ PG17 との照合は `scripts/pg17_compare/case_default_name/`（差なし。下
 
 - 採番関数と引用付きの 3 語を同じ項目に書く形（`nextval('s') + length("true")`）: `0A000`
 - `"null" ~ "null"`（パターンが列）: `42601`
+- `unnest`・`array_upper` の引数、LATERAL の中、JOIN と併用した窓や式の隣に置く引用付きの 3 語・`"case"`・`"array"`・日時の 5 語（`SELECT id, unnest("null") FROM ar` など。本変更の前から。`"default"` は受理する）: `42601`・`42883`・`0A000`
+- `CASE "case" WHEN 1 ...`（本変更の前から）: `42601`
 - `setval`・`nextval` の引数に表の列を渡す形（`setval('s', 5, "true") FROM t`）: `0A000`（普通の名前の列でも同じ）
 - 行値の比較に `BOOLEAN` 列を値として置く形（`(b, n) = ("true", 1)`）: `22000`（普通の名前の列でも同じ）
 - 述語の外の修飾付きの列（`t."null"`・`t."true"`）: `42601`
@@ -232,7 +240,8 @@ PG17 との照合は `scripts/pg17_compare/case_default_name/`（差なし。下
 
 - 列の既定値の句の `"default"`（`CREATE TABLE t (a int "default" 1)`・`ADD COLUMN`）。型名の後だと決めるには列定義の構造の解析が要り、字句段の隣の語だけでは型の名前と区別できない。書いた既定値がそのまま付く
 - `CREATE FUNCTION` の属性の `"null"`（`CALLED ON "null" INPUT`・`RETURNS NULL ON "null" INPUT`）
-- `COPY (SELECT "case" n WHEN ...)`。`COPY` の問い合わせの字句は `"case"`・`"default"`・`"array"` の印を持たない（読み取りだけ）
+- 問い合わせの `"case" n WHEN ...`（`COPY (SELECT ...)`・CTAS・`INSERT ... SELECT` の中も含む）。`CASE` 式として評価する
+- 集計と併用した窓の並べ替えの鍵 `rank() OVER (ORDER BY "current_date")`（日時の 5 語）。鍵が定数になり、全行が同じ順位になる
 - 引用の印を持たない語（`"set"`・`"using"`・`"values"`・`"on"`・`"only"`・`"as"`・`"with"`・`"not"` など）。`UPDATE t "set" n = 1`・`DELETE FROM t "using" p WHERE ...`・`INSERT INTO t (id) "values" (2)`・`TRUNCATE "only" t`・`UPDATE ... "using" OPERATION_ID 'x'` は書き込みが実行される。直すには、すべての語の引用の有無をトークンに持たせる必要がある
 
 裸の `null`・`true`・`false` を、同名の列がある表で列として読む形がある（`SELECT null FROM t` など）。列名の後方互換のための従来の扱いで、本変更では変えていない。
