@@ -25,9 +25,10 @@ use redb::ReadableTable;
 
 use crate::storage::read_source::ReadSource;
 
+use super::super::txn_target::CatalogTarget;
 use super::super::{
-    bump_table_generation_in_txn, index_name_exists_in_txn, materialized_view_exists_in_txn,
-    require_table_schema_write_any_identity, CatalogError, Storage, CATALOG_TABLE, VIEWS_TABLE,
+    bump_table_generation_in_txn, index_exists_in_source, live_table_schema_in_src, materialized,
+    CatalogError, Storage, CATALOG_TABLE, VIEWS_TABLE,
 };
 use super::function::{
     acl_initialized_in_txn, implicit_default_entry, mark_acl_initialized_in_txn,
@@ -168,13 +169,9 @@ pub(crate) enum RelKind {
 
 /// relation の種別を引く。無ければ `TableNotFound`、索引・SEQUENCE は `WrongObjectKind`。
 /// `GRANT`・`ALTER ... OWNER TO` と、論理ダンプの復元指示（`ddl_export::restore_apply`）が使う。
-pub(crate) fn relation_kind(
-    write_txn: &redb::WriteTransaction,
-    tenant: &str,
-    key: &str,
-) -> Result<RelKind> {
-    crate::catalog::namespace::ensure_tenant_key_schema_alive_in_txn(write_txn, tenant, key)?;
-    let in_views = match ReadSource::open_table(write_txn, VIEWS_TABLE) {
+pub(crate) fn relation_kind<R: ReadSource>(src: &R, tenant: &str, key: &str) -> Result<RelKind> {
+    crate::catalog::namespace::ensure_tenant_key_schema_alive_in_txn(src, tenant, key)?;
+    let in_views = match src.open_table(VIEWS_TABLE) {
         Ok(t) => t.get(key).map_err(CatalogError::from)?.is_some(),
         Err(redb::TableError::TableDoesNotExist(_)) => false,
         Err(e) => return Err(CatalogError::from(e).into()),
@@ -182,15 +179,20 @@ pub(crate) fn relation_kind(
     if in_views {
         return Ok(RelKind::View);
     }
-    if materialized_view_exists_in_txn(write_txn, key)? {
+    let is_matview = match src.open_table(materialized::MATERIALIZED_VIEWS_TABLE) {
+        Ok(t) => t.get(key).map_err(CatalogError::from)?.is_some(),
+        Err(redb::TableError::TableDoesNotExist(_)) => false,
+        Err(e) => return Err(CatalogError::from(e).into()),
+    };
+    if is_matview {
         return Ok(RelKind::Matview);
     }
-    if index_name_exists_in_txn(write_txn, key)?
-        || crate::catalog::sequence::sequence_exists_in_txn(write_txn, key)?
+    if index_exists_in_source(src, key)?
+        || crate::catalog::sequence::sequence_exists_in_txn(src, key)?
     {
         return Err(CatalogError::WrongObjectKind(key.to_string()).into());
     }
-    let exists = match ReadSource::open_table(write_txn, CATALOG_TABLE) {
+    let exists = match src.open_table(CATALOG_TABLE) {
         Ok(t) => t.get(key).map_err(CatalogError::from)?.is_some(),
         Err(redb::TableError::TableDoesNotExist(_)) => false,
         Err(e) => return Err(CatalogError::from(e).into()),
@@ -204,13 +206,13 @@ pub(crate) fn relation_kind(
 
 /// SEQUENCE のキーを内部 ID へ解決する（Issue #2235）。テナント内の解決を先に行い（他テナントの SCHEMA・
 /// 不在は `TableNotFound`）、表・ビュー・索引を指すときは `WrongObjectKind`。
-fn resolve_sequence_id(write_txn: &redb::WriteTransaction, tenant: &str, key: &str) -> Result<u64> {
-    crate::catalog::namespace::ensure_tenant_key_schema_alive_in_txn(write_txn, tenant, key)?;
-    if let Some(def) = crate::catalog::sequence::sequence_definition_in_txn(write_txn, key)? {
+fn resolve_sequence_id<R: ReadSource>(src: &R, tenant: &str, key: &str) -> Result<u64> {
+    crate::catalog::namespace::ensure_tenant_key_schema_alive_in_txn(src, tenant, key)?;
+    if let Some(def) = crate::catalog::sequence::sequence_definition_in_txn(src, key)? {
         return Ok(def.id);
     }
     // SEQUENCE ではない: 他の種別なら `WrongObjectKind`、何も無ければ `TableNotFound`。
-    relation_kind(write_txn, tenant, key)?;
+    relation_kind(src, tenant, key)?;
     Err(CatalogError::WrongObjectKind(key.to_string()).into())
 }
 
@@ -358,9 +360,9 @@ struct AclStates {
 
 impl AclStates {
     /// `object` の作業状態の位置を返す（無ければ txn から読み込む）。
-    fn idx(
+    fn idx<R: ReadSource>(
         &mut self,
-        write_txn: &redb::WriteTransaction,
+        src: &R,
         tenant: &str,
         object: &PrivilegeObject,
     ) -> Result<usize> {
@@ -373,15 +375,15 @@ impl AclStates {
         }
         let mut implicit = false;
         let before = match object {
-            PrivilegeObject::Function(id) if !acl_initialized_in_txn(write_txn, tenant, *id)? => {
+            PrivilegeObject::Function(id) if !acl_initialized_in_txn(src, tenant, *id)? => {
                 // 印が無いのに行がある状態は不整合（fail-closed）。
-                if !list_acl_for_object_in_txn(write_txn, tenant, object)?.is_empty() {
+                if !list_acl_for_object_in_txn(src, tenant, object)?.is_empty() {
                     return Err(corrupt().into());
                 }
                 implicit = true;
                 vec![implicit_default_entry(self.seed_grantor)]
             }
-            _ => list_acl_for_object_in_txn(write_txn, tenant, object)?,
+            _ => list_acl_for_object_in_txn(src, tenant, object)?,
         };
         self.index.insert(key, self.order.len());
         self.order.push(AclState {
@@ -408,8 +410,8 @@ fn go_of(entries: &[AclEntry], x: u64) -> u16 {
 }
 
 /// 表の列名（表でない・スキーマが無ければ空）。
-fn table_column_names(write_txn: &redb::WriteTransaction, table: &str) -> Result<Vec<String>> {
-    match require_table_schema_write_any_identity(write_txn, table) {
+fn table_column_names<R: ReadSource>(src: &R, table: &str) -> Result<Vec<String>> {
+    match live_table_schema_in_src(src, table) {
         Ok(s) => Ok(s.columns.iter().map(|c| c.name.clone()).collect()),
         Err(CatalogError::TableNotFound(_)) => Ok(Vec::new()),
         Err(e) => Err(e.into()),
@@ -421,8 +423,8 @@ fn table_column_names(write_txn: &redb::WriteTransaction, table: &str) -> Result
 /// 範囲が表なら表の行と全列の行を、列ならその列の行を見る。付与者 `x` が対象の所有者なら暗黙の GRANT OPTION で
 /// 全て賄えるため依存に数えない。列の付与は列自身の GRANT OPTION に加えて
 /// 表単位の GRANT OPTION（更新後の表の行）でも賄える。
-fn resolve_dependents(
-    write_txn: &redb::WriteTransaction,
+fn resolve_dependents<R: ReadSource>(
+    src: &R,
     tenant: &str,
     states: &mut AclStates,
     start: Vec<(u64, PrivilegeObject)>,
@@ -439,7 +441,7 @@ fn resolve_dependents(
         match &scope {
             PrivilegeObject::Table(t) => {
                 objs.push(scope.clone());
-                for c in table_column_names(write_txn, t)? {
+                for c in table_column_names(src, t)? {
                     objs.push(PrivilegeObject::Column {
                         table: t.clone(),
                         column: c,
@@ -455,13 +457,13 @@ fn resolve_dependents(
             // 所有者は対象への全権限と GRANT OPTION を暗黙に持つ（ACL 行に載らない）ため、所有者が付けた
             // 付与は依存として扱わない（所有者の自己付与の REVOKE が、無用な `2BP01`〔RESTRICT〕や他の
             // 被付与者の付与の取り消し〔CASCADE〕を起こさない。Issue #2236）。列は親の表の所有者を見る。
-            if super::owner::is_owner_in_txn(write_txn, tenant, &obj, x)? {
+            if super::owner::is_owner_in_txn(src, tenant, &obj, x)? {
                 continue;
             }
-            let i = states.idx(write_txn, tenant, &obj)?;
+            let i = states.idx(src, tenant, &obj)?;
             let mut covered = go_of(states.work_of(i), x);
             if let PrivilegeObject::Column { table, .. } = &obj {
-                let ti = states.idx(write_txn, tenant, &PrivilegeObject::Table(table.clone()))?;
+                let ti = states.idx(src, tenant, &PrivilegeObject::Table(table.clone()))?;
                 covered |= go_of(states.work_of(ti), x);
             }
             let Some(state) = states.order.get_mut(i) else {
@@ -537,14 +539,14 @@ fn diff_into(
 }
 
 /// 表単位の付与権限の判定で、表の列の行に何らかの権限があるか（PG は列の権限も「何らかの権限」に数える）。
-fn has_any_column_privilege(
-    write_txn: &redb::WriteTransaction,
+fn has_any_column_privilege<R: ReadSource>(
+    src: &R,
     tenant: &str,
     table: &str,
     closure: &[u64],
 ) -> Result<bool> {
     // ビュー・matview には列の ACL を作れない（`0A000` で拒否済み）ため、スキーマが無ければ「無い」。
-    let schema = match require_table_schema_write_any_identity(write_txn, table) {
+    let schema = match live_table_schema_in_src(src, table) {
         Ok(s) => s,
         Err(CatalogError::TableNotFound(_)) => return Ok(false),
         Err(e) => return Err(e.into()),
@@ -554,7 +556,7 @@ fn has_any_column_privilege(
             table: table.to_string(),
             column: c.name.clone(),
         };
-        let entries = list_acl_for_object_in_txn(write_txn, tenant, &obj)?;
+        let entries = list_acl_for_object_in_txn(src, tenant, &obj)?;
         if closure_any(&entries, closure) != 0 {
             return Ok(true);
         }
@@ -573,15 +575,15 @@ impl Storage {
         tenant: &str,
         req: &AclRequest<'_>,
     ) -> Result<AclApplyOutcome> {
-        self.apply_acl_changes_in(None, tenant, req)
+        self.apply_acl_changes_in(CatalogTarget::Own, tenant, req)
     }
 
-    /// [`Self::apply_acl_changes`] の書き込み先を選べる版（`target` が `Some` なら明示 Tx の共有 write txn の
-    /// 上で実行し commit しない。権限・所有者・依存の判定は常にその write txn の内容に対して行う。
-    /// SQL-80・Issue #3316）。
+    /// [`Self::apply_acl_changes`] の実行先を選べる版（[`CatalogTarget`]。明示 Tx の共有 write txn では commit しない。
+    /// 権限・所有者・依存の判定は常にその write txn の内容に対して行う。SQL-80・Issue #3316）。書き込みは 1〜4 の
+    /// 計画の後だけなので、占有の前の事前判定にも同じ本体を使う（Issue #4675）。
     pub(crate) fn apply_acl_changes_in(
         &self,
-        target: Option<&redb::WriteTransaction>,
+        target: CatalogTarget<'_>,
         tenant: &str,
         req: &AclRequest<'_>,
     ) -> Result<AclApplyOutcome> {
@@ -589,16 +591,16 @@ impl Storage {
         if req.grantor_id == 0 {
             return Err(AclChangeError::PermissionDenied);
         }
-        self.run_catalog_write(target, |write_txn| {
+        self.run_catalog_stage(target, |stage| {
             // 束縛ロールの現存（DROP 済みの古い束縛で付与しない）。
-            if get_role_by_id_in_txn(write_txn, tenant, req.grantor_id)?.is_none() {
+            if get_role_by_id_in_txn(stage, tenant, req.grantor_id)?.is_none() {
                 return Err(AclChangeError::PermissionDenied);
             }
             // 付与者の継承閉包（所有者相当は付与権限の判定を迂回するため本人だけ）。
             let closure: Vec<u64> = if req.owner_equivalent {
                 vec![req.grantor_id]
             } else {
-                effective_roles_in_txn(write_txn, tenant, req.grantor_id, Mode::Inherit)?
+                effective_roles_in_txn(stage, tenant, req.grantor_id, Mode::Inherit)?
                     .into_iter()
                     .map(|(r, _)| r)
                     .collect()
@@ -609,7 +611,7 @@ impl Storage {
             let mut schema_ids: Vec<u64> = Vec::new();
             if matches!(req.scope, AclScope::Schemas | AclScope::AllTablesInSchemas) {
                 for name in req.schemas {
-                    let id = crate::catalog::namespace::schema_id_in_txn(write_txn, tenant, name)?
+                    let id = crate::catalog::namespace::schema_id_in_txn(stage, tenant, name)?
                         .ok_or_else(|| AclChangeError::SchemaNotFound(name.clone()))?;
                     if !schema_ids.contains(&id) {
                         schema_ids.push(id);
@@ -621,14 +623,14 @@ impl Storage {
             match req.scope {
                 AclScope::Tables => {
                     for t in req.tables {
-                        let k = relation_kind(write_txn, tenant, t)?;
+                        let k = relation_kind(stage, tenant, t)?;
                         kinds.push((t.clone(), k));
                     }
                 }
                 AclScope::Schemas => {}
                 AclScope::Sequences => {
                     for key in req.sequences {
-                        let id = resolve_sequence_id(write_txn, tenant, key)?;
+                        let id = resolve_sequence_id(stage, tenant, key)?;
                         if !sequence_ids.contains(&id) {
                             sequence_ids.push(id);
                         }
@@ -637,7 +639,7 @@ impl Storage {
                 AclScope::Functions => {
                     for f in req.functions {
                         let id = crate::catalog::function::resolve_function_id_in_txn(
-                            write_txn,
+                            stage,
                             tenant,
                             &f.name,
                             f.arg_types.as_deref(),
@@ -653,12 +655,12 @@ impl Storage {
                     // 表には効かない（PostgreSQL と同じ）。総数は走査上限で有界。
                     for id in &schema_ids {
                         for key in
-                            crate::catalog::namespace::schema_relation_keys_in_txn(write_txn, *id)?
+                            crate::catalog::namespace::schema_relation_keys_in_txn(stage, *id)?
                         {
                             if kinds.len() >= MAX_TARGET_VISITS {
                                 return Err(AclChangeError::LimitExceeded);
                             }
-                            let k = relation_kind(write_txn, tenant, &key)?;
+                            let k = relation_kind(stage, tenant, &key)?;
                             kinds.push((key, k));
                         }
                     }
@@ -670,12 +672,12 @@ impl Storage {
                 let id = match g {
                     GranteeSpec::Public => PUBLIC_GRANTEE_ID,
                     GranteeSpec::Id(id) => {
-                        if get_role_by_id_in_txn(write_txn, tenant, *id)?.is_none() {
+                        if get_role_by_id_in_txn(stage, tenant, *id)?.is_none() {
                             return Err(AclChangeError::PermissionDenied);
                         }
                         *id
                     }
-                    GranteeSpec::Name(n) => get_role_in_txn(write_txn, tenant, n)?
+                    GranteeSpec::Name(n) => get_role_in_txn(stage, tenant, n)?
                         .map(|r| r.id)
                         .ok_or_else(|| AclChangeError::GranteeNotFound(n.clone()))?,
                 };
@@ -723,7 +725,7 @@ impl Storage {
             for (table, kind) in &kinds {
                 let has_columns = req.items.iter().any(|i| !i.columns.is_empty());
                 let schema = if *kind == RelKind::Table && (has_columns || !req.is_grant) {
-                    Some(require_table_schema_write_any_identity(write_txn, table)?)
+                    Some(live_table_schema_in_src(stage, table)?)
                 } else {
                     None
                 };
@@ -797,7 +799,7 @@ impl Storage {
                 if t.bits == 0 && want_p == 0 {
                     continue;
                 }
-                let si = states.idx(write_txn, tenant, &t.object)?;
+                let si = states.idx(stage, tenant, &t.object)?;
                 let entries: Vec<AclEntry> = states.work_of(si).to_vec();
                 // 所有者相当: 運用者権限（呼び出し元の `owner_equivalent`）に加え、付与者が対象の所有者のとき
                 // （Issue #2236。加算のみで運用者権限を縮めない）。列は親の表の所有者を見る。
@@ -809,7 +811,7 @@ impl Storage {
                 } else if matches!(t.object, PrivilegeObject::Sequence(_)) {
                     None
                 } else {
-                    super::owner::owner_of_in_txn(write_txn, tenant, &t.object)?
+                    super::owner::owner_of_in_txn(stage, tenant, &t.object)?
                         .filter(|o| closure.contains(o))
                 };
                 let owner_equivalent = owner_gid.is_some();
@@ -817,7 +819,7 @@ impl Storage {
                 let table_entries: Option<Vec<AclEntry>> = match &t.object {
                     PrivilegeObject::Column { table, .. } if !owner_equivalent => {
                         Some(list_acl_for_object_in_txn(
-                            write_txn,
+                            stage,
                             tenant,
                             &PrivilegeObject::Table(table.clone()),
                         )?)
@@ -863,8 +865,7 @@ impl Storage {
                         let mut has_any = any != 0;
                         if !has_any {
                             if let PrivilegeObject::Table(table) = &t.object {
-                                has_any =
-                                    has_any_column_privilege(write_txn, tenant, table, &closure)?;
+                                has_any = has_any_column_privilege(stage, tenant, table, &closure)?;
                             }
                         }
                         if !has_any {
@@ -901,7 +902,7 @@ impl Storage {
                         let mut path_entries: Vec<AclEntry> = entries.clone();
                         if let PrivilegeObject::Column { table, .. } = &t.object {
                             path_entries.extend(list_acl_for_object_in_txn(
-                                write_txn,
+                                stage,
                                 tenant,
                                 &PrivilegeObject::Table(table.clone()),
                             )?);
@@ -966,7 +967,7 @@ impl Storage {
             }
             // 失った GRANT OPTION に依存する付与を、表・列をまたいで解決する（全対象の直接更新の後）。
             if !req.is_grant {
-                resolve_dependents(write_txn, tenant, &mut states, affected, req.cascade)?;
+                resolve_dependents(stage, tenant, &mut states, affected, req.cascade)?;
             }
             let mut changes: Vec<Change> = Vec::new();
             let mut init_marks: Vec<u64> = Vec::new();
@@ -999,6 +1000,7 @@ impl Storage {
                     false,
                 ));
             }
+            let write_txn = stage.writer()?;
             for c in &changes {
                 upsert_acl_in_txn(
                     write_txn,

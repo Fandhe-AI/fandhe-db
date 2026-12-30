@@ -21,6 +21,7 @@ use crate::catalog::privilege::{
 use crate::catalog::role::membership_apply::{
     MemberSpec, MembershipChangeError, MembershipOpt, MembershipRequest,
 };
+use crate::catalog::txn_target::CatalogTarget;
 use crate::catalog::CatalogError;
 use crate::sql::allowlist::{
     GrantScope, GrantTarget, Grantee, RoleOption, SqlSurfaceError, ValidatedGrantRevoke,
@@ -73,15 +74,16 @@ pub(crate) fn execute_grant_revoke(
     session: &SessionState,
     stmt: &ValidatedGrantRevoke,
 ) -> Result<GrantRevokeOutcome, SqlSurfaceError> {
-    execute_grant_revoke_in(storage, None, tenant_id, session, stmt).map(|(outcome, _)| outcome)
+    execute_grant_revoke_in(storage, CatalogTarget::Own, tenant_id, session, stmt)
+        .map(|(outcome, _)| outcome)
 }
 
-/// [`execute_grant_revoke`] の書き込み先を選べる版（`target` が `Some` なら明示 Tx の共有 write txn の上で
+/// [`execute_grant_revoke`] の書き込み先を選べる版（[`CatalogTarget`]。明示 Tx では共有 write txn の上で
 /// 実行し commit しない。付与者の権限・所有者・依存の判定は write txn の内容に対して行われる。
 /// SQL-80・Issue #3316）。
 pub(crate) fn execute_grant_revoke_in(
     storage: &Storage,
-    target: Option<&redb::WriteTransaction>,
+    target: CatalogTarget<'_>,
     tenant_id: &str,
     session: &SessionState,
     stmt: &ValidatedGrantRevoke,

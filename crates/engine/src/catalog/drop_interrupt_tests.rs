@@ -147,12 +147,12 @@ fn column_d_survives(core: &EngineCore) {
     assert!(schema.columns.iter().any(|c| c.name == "d"));
     assert!(schema.columns.iter().any(|c| c.name == "n"));
     let read = core.storage_for_test().begin_write_txn().expect("begin");
-    assert!(sequence::sequence_exists_in_txn(&read, "t_n_seq").expect("seq"));
+    assert!(sequence::sequence_exists_in_txn(&*read, "t_n_seq").expect("seq"));
 }
 
 fn sequence_s_survives(core: &EngineCore) {
     let read = core.storage_for_test().begin_write_txn().expect("begin");
-    assert!(sequence::sequence_exists_in_txn(&read, "s").expect("seq"));
+    assert!(sequence::sequence_exists_in_txn(&*read, "s").expect("seq"));
 }
 
 // 期待は fixture で到達する名前付き確認点の全集合（確認点を消す・名前を変えると集合が変わって落ちる）。
@@ -464,8 +464,8 @@ fn drop_fixture_survives(core: &EngineCore) {
     }
     assert!(view_exists_in_txn(&txn, "v").expect("view"));
     assert!(materialized_view_exists_in_txn(&txn, "mv").expect("matview"));
-    assert!(sequence::sequence_exists_in_txn(&txn, "t_n_seq").expect("seq"));
-    assert!(sequence::sequence_exists_in_txn(&txn, "s").expect("seq"));
+    assert!(sequence::sequence_exists_in_txn(&*txn, "t_n_seq").expect("seq"));
+    assert!(sequence::sequence_exists_in_txn(&*txn, "s").expect("seq"));
     let id = namespace::schema_id_in_txn(&*txn, "tenant-a", "sc")
         .expect("schema")
         .expect("schema sc survives");
@@ -543,7 +543,7 @@ fn drop_schema_entry(
 ) -> impl Fn(&Storage, &redb::WriteTransaction) -> Result<()> {
     move |storage, txn| {
         let r = storage.drop_schema_cascade_gated_in_txn(
-            txn,
+            &txn_target::CatalogStage::Write(txn),
             "tenant-a",
             "sc",
             false,

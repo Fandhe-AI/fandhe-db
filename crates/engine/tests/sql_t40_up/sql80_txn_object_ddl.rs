@@ -438,7 +438,9 @@ fn schema_create_rename_drop_commit_and_rollback() {
     begin(&core, &mut session, &mut txn);
     tx_ok(&core, &mut session, &mut txn, "CREATE SCHEMA app");
     // writer を保持している間、別セッションの DDL は `55P03`。
-    assert_eq!(auto_code(&core, "alice", "DROP SCHEMA app"), "55P03");
+    assert_eq!(auto_code(&core, "alice", "CREATE SCHEMA other"), "55P03");
+    // 未確定の SCHEMA は別セッションから見えず、占有を待たずに不在で返る（`postgres:17.11` の実測と同じ。Issue #4675）。
+    assert_eq!(auto_code(&core, "alice", "DROP SCHEMA app"), "3F000");
     rollback(&core, &mut session, &mut txn);
     assert_eq!(auto_code(&core, "alice", "DROP SCHEMA app"), "3F000");
 

@@ -52,6 +52,7 @@ mod sql4035_txn_schema_added_joined;
 mod sql4036_txn_schema_added_writes;
 mod sql4037_txn_schema_fn;
 mod sql4040_txn_schema_usage_extended;
+mod sql40_authorize_before_writer;
 mod sql4196_txn_recreate_entries;
 mod sql4235_txn_matview_cascade_entries;
 mod sql4242_set_constraints;

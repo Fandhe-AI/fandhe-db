@@ -1878,60 +1878,36 @@ fn assign_pseudo_id(
     Ok(id)
 }
 
-/// 台帳照合の後に、SEQUENCE の印（[`VolatileColumn::Sequence`]・[`VolatileColumn::DefaultSequence`]）を
-/// 持つ行の仮値 `Null` を、書き込み txn 内で払い出した値（または `currval`）へ差し替えた行の複製を
-/// 返す（TABLE-24・Issue #1690。印が 1 つも無ければ `None` で何も複製しない）。
-///
-/// 評価順は行は文の順、行の中は `schema.columns` の列順（`VALUES (nextval('s'), currval('s'))` の
-/// `currval` が直前の `nextval` の値を返すため）。名前は書き込み txn 内で解決する（束縛から書き込みまで
-/// の間に挟まった `DROP SEQUENCE` の古い ID へ書かない）。未知の名前はテナントによらず同一の
-/// `42P01`。アロケータとセッション状態は `sql::sequence_scope` のスコープから受け取り、
-/// スコープが無い経路は `Autocommit` の `Storage` のアロケータだけを使う（セッション状態は無く、
-/// `currval` は `0A000`）。明示トランザクションでスコープが無ければ `0A000`（fail-closed）。
-/// 払い出した値は `RETURNING` の投影用にスコープへ記録する。
-fn assign_sequence_values(
-    target: &WriteTarget<'_>,
-    write_txn: &redb::WriteTransaction,
+/// 1 列分の採番の計画（列の位置・関数・SEQUENCE の内部 ID・パラメータ・初回値）。
+type PlannedSeq = (
+    usize,
+    crate::sql::allowlist::SequenceFunc,
+    u64,
+    crate::catalog::sequence::SequenceParams,
+    i64,
+);
+
+/// [`assign_sequence_values`] の第 1 段（SEQUENCE 名の解決と権限検査）。`row_marks` の行ごとに列順の計画を返し、
+/// 値は進めない。占有を取る前の事前判定（[`precheck_insert_sequences`]。Issue #4675）と共有する。
+fn plan_sequence_values<R: crate::storage::read_source::ReadSource>(
+    src: &R,
     tenant_id: &str,
     schema: &crate::catalog::TableSchema,
     row_marks: &[&[VolatileColumn]],
-    row_values: &[&[crate::row_codec::Value]],
-) -> Result<Option<Vec<Vec<crate::row_codec::Value>>>, TenantWriteError> {
-    use crate::catalog::sequence::{sequence_definition_with_owner_in_txn, AllocError};
+    acl_role: Option<u64>,
+) -> Result<Vec<Vec<PlannedSeq>>, TenantWriteError> {
+    use crate::catalog::sequence::sequence_definition_with_owner_in_txn;
     use crate::sql::allowlist::SequenceFunc;
-    use crate::sql::sequence_scope;
 
-    if !row_marks.iter().any(|m| has_sequence_marks(m)) {
-        return Ok(None);
-    }
     let sql_err = |e: SqlSurfaceError| TenantWriteError::SequenceEvaluationFailed(e);
-    let (allocator, session, acl_role) = sequence_runtime(target)?;
-
-    let mut out: Vec<Vec<crate::row_codec::Value>> = Vec::new();
-    out.try_reserve_exact(row_values.len()).map_err(|_| {
-        TenantWriteError::Storage(StorageError::Codec(
-            "failed to reserve sequence rows".to_string(),
-        ))
-    })?;
-    // 第 1 段: 全行・全列の SEQUENCE 名の解決と権限検査を、採番を始める前に完了する。後続列の権限不足
-    // や不在で文が拒否されても、先の列の採番（メモリ上の値・`currval`/`lastval`）が残らないようにする
-    // （拒否は副作用の前に必ず起きる）。
-    type PlannedSeq = (
-        usize,
-        SequenceFunc,
-        u64,
-        crate::catalog::sequence::SequenceParams,
-        i64,
-    );
     let mut plans: Vec<Vec<PlannedSeq>> = Vec::new();
-    plans.try_reserve_exact(row_values.len()).map_err(|_| {
+    plans.try_reserve_exact(row_marks.len()).map_err(|_| {
         TenantWriteError::Storage(StorageError::Codec(
             "failed to reserve sequence plans".to_string(),
         ))
     })?;
-    for (row_idx, _) in row_values.iter().enumerate() {
+    for marks in row_marks {
         let mut plan: Vec<PlannedSeq> = Vec::new();
-        let marks = row_marks.get(row_idx).copied().unwrap_or(&[]);
         let mut ordered: Vec<&VolatileColumn> = marks
             .iter()
             .filter(|m| {
@@ -1964,7 +1940,7 @@ fn assign_sequence_values(
                     }
                 },
             };
-            let (seq_def, seq_owner) = sequence_definition_with_owner_in_txn(write_txn, seq_name)?
+            let (seq_def, seq_owner) = sequence_definition_with_owner_in_txn(src, seq_name)?
                 .ok_or_else(|| {
                     TenantWriteError::Catalog(CatalogError::TableNotFound(seq_name.to_string()))
                 })?;
@@ -1992,7 +1968,7 @@ fn assign_sequence_values(
                     };
                     crate::sql::object_privilege::check_any_of(Some(role), needed, &|r| {
                         crate::catalog::privilege::sequence_privileges_in_txn(
-                            write_txn,
+                            src,
                             tenant_id,
                             seq_id,
                             &[r],
@@ -2008,6 +1984,117 @@ fn assign_sequence_values(
         }
         plans.push(plan);
     }
+    Ok(plans)
+}
+
+/// INSERT が使う SEQUENCE の、占有を取る前の判定（SQL-40・RLS-12 のポインタ。Issue #4675）。
+///
+/// - 前提: 呼び出し元は `core::writer_precheck`。`acl_role` は ACL で判定する主体（判定の要らない主体では呼ばない）、
+///   `rows` は束縛済みの行、`src` は最新の確定済みスナップショット
+/// - 判定は書き込み本体と同じ [`plan_sequence_values`]。値は進めない
+/// - 書き込み本体で採番より先に返る拒否（トリガの本体・生成列・次元・台帳の照合・NOT NULL）が起こりうる文は、
+///   応答の順番を変えないよう判定せず `Ok(())` を返し、占有の後の本体に任せる。`Ok(())` は許可を意味しない
+pub(crate) fn precheck_insert_sequences<R: crate::storage::read_source::ReadSource>(
+    src: &R,
+    tenant_id: &str,
+    schema: &crate::catalog::TableSchema,
+    rows: &[crate::sql::parser::BoundInsert],
+    acl_role: u64,
+) -> Result<(), TenantWriteError> {
+    if !rows
+        .iter()
+        .any(|r| has_sequence_marks(&r.volatile_default_columns))
+    {
+        return Ok(());
+    }
+    let table = schema.name.as_str();
+    let mut before_row = false;
+    for t in crate::catalog::trigger::list_triggers_in_source(src, tenant_id, table)? {
+        use crate::catalog::trigger::{TriggerEvents, TriggerLevel, TriggerTiming};
+        if t.timing == TriggerTiming::Before && t.events.contains(TriggerEvents::INSERT) {
+            match t.level {
+                // 採番より先に本体が動く。
+                TriggerLevel::Statement => return Ok(()),
+                TriggerLevel::Row => before_row = true,
+            }
+        }
+    }
+    if crate::sql::policy_eval::reject_row_security_off_in_txn(src, tenant_id, table).is_err()
+        || crate::sql::generated_column::CompiledGeneratedColumns::for_write(schema, table).is_err()
+    {
+        return Ok(());
+    }
+    let vector_idx = schema
+        .columns
+        .iter()
+        .position(|c| matches!(c.ty, crate::catalog::ColumnType::Vector(_)));
+    for row in rows {
+        // `BEFORE ROW` がある表の NOT NULL は採番の後に検査される。
+        if !before_row && reject_missing_not_null(schema, &row.volatile_default_columns).is_err() {
+            return Ok(());
+        }
+        let embedding: &[f32] = match vector_idx {
+            Some(idx) => match vector_embedding_slice(schema, idx, &row.values) {
+                Ok(v) => v,
+                Err(_) => return Ok(()),
+            },
+            None => &[],
+        };
+        if schema.validate_row_embedding_dim(embedding.len()).is_err() {
+            return Ok(());
+        }
+        if let Some(op_id) = &row.operation_id {
+            if ledger::contains_in_src(src, tenant_id, table, op_id)? {
+                return Ok(());
+            }
+        }
+    }
+    let row_marks: Vec<&[VolatileColumn]> = rows
+        .iter()
+        .map(|r| r.volatile_default_columns.as_slice())
+        .collect();
+    plan_sequence_values(src, tenant_id, schema, &row_marks, Some(acl_role)).map(|_| ())
+}
+
+/// 台帳照合の後に、SEQUENCE の印（[`VolatileColumn::Sequence`]・[`VolatileColumn::DefaultSequence`]）を
+/// 持つ行の仮値 `Null` を、書き込み txn 内で払い出した値（または `currval`）へ差し替えた行の複製を
+/// 返す（TABLE-24・Issue #1690。印が 1 つも無ければ `None` で何も複製しない）。
+///
+/// 評価順は行は文の順、行の中は `schema.columns` の列順（`VALUES (nextval('s'), currval('s'))` の
+/// `currval` が直前の `nextval` の値を返すため）。名前は書き込み txn 内で解決する（束縛から書き込みまで
+/// の間に挟まった `DROP SEQUENCE` の古い ID へ書かない）。未知の名前はテナントによらず同一の
+/// `42P01`。アロケータとセッション状態は `sql::sequence_scope` のスコープから受け取り、
+/// スコープが無い経路は `Autocommit` の `Storage` のアロケータだけを使う（セッション状態は無く、
+/// `currval` は `0A000`）。明示トランザクションでスコープが無ければ `0A000`（fail-closed）。
+/// 払い出した値は `RETURNING` の投影用にスコープへ記録する。
+fn assign_sequence_values(
+    target: &WriteTarget<'_>,
+    write_txn: &redb::WriteTransaction,
+    tenant_id: &str,
+    schema: &crate::catalog::TableSchema,
+    row_marks: &[&[VolatileColumn]],
+    row_values: &[&[crate::row_codec::Value]],
+) -> Result<Option<Vec<Vec<crate::row_codec::Value>>>, TenantWriteError> {
+    use crate::catalog::sequence::AllocError;
+    use crate::sql::allowlist::SequenceFunc;
+    use crate::sql::sequence_scope;
+
+    if !row_marks.iter().any(|m| has_sequence_marks(m)) {
+        return Ok(None);
+    }
+    let sql_err = |e: SqlSurfaceError| TenantWriteError::SequenceEvaluationFailed(e);
+    let (allocator, session, acl_role) = sequence_runtime(target)?;
+
+    let mut out: Vec<Vec<crate::row_codec::Value>> = Vec::new();
+    out.try_reserve_exact(row_values.len()).map_err(|_| {
+        TenantWriteError::Storage(StorageError::Codec(
+            "failed to reserve sequence rows".to_string(),
+        ))
+    })?;
+    // 第 1 段: 全行・全列の SEQUENCE 名の解決と権限検査を、採番を始める前に完了する。後続列の権限不足
+    // や不在で文が拒否されても、先の列の採番（メモリ上の値・`currval`/`lastval`）が残らないようにする
+    // （拒否は副作用の前に必ず起きる）。
+    let plans = plan_sequence_values(write_txn, tenant_id, schema, row_marks, acl_role)?;
 
     // 第 2 段: 検査済みの計画に沿って採番し、行の値へ差し替える。
     for (row_idx, orig) in row_values.iter().enumerate() {
@@ -8372,6 +8459,49 @@ fn apply_predicate_update_in_txn<E>(
     Ok(applied)
 }
 
+/// [`crate::catalog::truncate_closure_in_txn`] の失敗の写像。
+fn map_truncate_closure_error(e: crate::catalog::TruncateClosureError) -> TenantWriteError {
+    match e {
+        crate::catalog::TruncateClosureError::Referenced {
+            table,
+            referencing_table,
+        } => TenantWriteError::TruncateReferencedByForeignKey {
+            table,
+            referencing_table,
+        },
+        // 閉包の走査の確認点での中断（`57014`）は、写像の既定（`XX000`）へ落とさず `TriggerFailed` の
+        // 透過経路で運ぶ（Issue #3738。部分適用は残らない）。ほかの `CatalogError` の写像は変えない。
+        crate::catalog::TruncateClosureError::Catalog(CatalogError::Interrupted(reason)) => {
+            TenantWriteError::TriggerFailed(SqlSurfaceError::QueryCanceled { reason })
+        }
+        crate::catalog::TruncateClosureError::Catalog(c) => TenantWriteError::from(c),
+    }
+}
+
+/// 連鎖後の最終集合 `tables` への TRUNCATE 権限を確かめる。
+fn check_truncate_privileges<R: crate::storage::read_source::ReadSource>(
+    src: &R,
+    recheck: &crate::sql::privilege_gate::write::RelationPrivilegeRecheck,
+    tables: &[String],
+) -> Result<(), TenantWriteError> {
+    recheck.check_in_txn(src, tables).map_err(|()| {
+        TenantWriteError::SequenceEvaluationFailed(SqlSurfaceError::RelationPermissionDenied)
+    })
+}
+
+/// `TRUNCATE` の、占有を取る前の判定（SQL-40・RLS-12 のポインタ。Issue #4675）。対象集合の確定と連鎖先の権限を
+/// [`truncate_tables_unchecked`] のパス 0 と同じ関数・同じ順で確かめる。`Ok(())` は許可を意味しない。
+pub(crate) fn precheck_truncate_tables<R: crate::storage::read_source::ReadSource>(
+    src: &R,
+    tables: &[String],
+    behavior: crate::catalog::DropBehavior,
+    recheck: &crate::sql::privilege_gate::write::RelationPrivilegeRecheck,
+) -> Result<(), TenantWriteError> {
+    let closure = crate::catalog::truncate_closure_in_src(src, tables, behavior)
+        .map_err(map_truncate_closure_error)?;
+    check_truncate_privileges(src, recheck, &closure.tables)
+}
+
 /// 複数表 `TRUNCATE`（SQL-22・SQL-48）の本体。`sql::exec::execute_truncate_in` から呼ばれ、
 /// 返り値は CASCADE で連鎖して加わった表名（通知用。RESTRICT では常に空）。
 ///
@@ -8425,32 +8555,10 @@ pub(crate) fn truncate_tables_unchecked(
                 // パス 0: 対象集合の確定。RESTRICT の判定・CASCADE の連鎖はカタログの FK 宣言だけで
                 // 行い（行ストアは読まない）、行を消す前に済ませる（拒否時は何も書かれない）。
                 let closure = crate::catalog::truncate_closure_in_txn(write_txn, tables, behavior)
-                    .map_err(|e| match e {
-                        crate::catalog::TruncateClosureError::Referenced {
-                            table,
-                            referencing_table,
-                        } => TenantWriteError::TruncateReferencedByForeignKey {
-                            table,
-                            referencing_table,
-                        },
-                        // 閉包の走査の確認点での中断（`57014`）は、写像の既定（`XX000`）へ落とさず `TriggerFailed` の
-                        // 透過経路で運ぶ（Issue #3738。部分適用は残らない）。ほかの `CatalogError` の写像は変えない。
-                        crate::catalog::TruncateClosureError::Catalog(
-                            CatalogError::Interrupted(reason),
-                        ) => TenantWriteError::TriggerFailed(SqlSurfaceError::QueryCanceled {
-                            reason,
-                        }),
-                        crate::catalog::TruncateClosureError::Catalog(c) => {
-                            TenantWriteError::from(c)
-                        }
-                    })?;
+                    .map_err(map_truncate_closure_error)?;
                 let all_tables: &[String] = &closure.tables;
                 if let Some(recheck) = privilege_recheck {
-                    recheck.check_in_txn(write_txn, all_tables).map_err(|()| {
-                        TenantWriteError::SequenceEvaluationFailed(
-                            SqlSurfaceError::RelationPermissionDenied,
-                        )
-                    })?;
+                    check_truncate_privileges(write_txn, recheck, all_tables)?;
                 }
 
                 // RESTART IDENTITY の対象（連鎖後の最終集合が所有する SEQUENCE）を行を消す前に確定する。

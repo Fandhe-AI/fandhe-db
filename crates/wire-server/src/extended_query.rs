@@ -3150,6 +3150,25 @@ fn execute_portal<'e, S: WireStream>(
                 ));
             }
             if EngineCore::sync_section_starts_with(session, &parsed) {
+                // 区間の Tx の開始は書き込みの占有を取る。拒否される portal が占有を取らないよう、下のゲートと同じ
+                // 判定を先に行う（Issue #4675。Bind の後の `REVOKE` など。下のゲートは Tx の開始後にもう一度判定する）。
+                if session.object_privileges_enforced() {
+                    let gate = engine
+                        .open_autocommit_read_point(session, txn)
+                        .and_then(|point| {
+                            let portal = state.portals.get(portal_name).ok_or(
+                                engine::sql::allowlist::SqlSurfaceError::InsufficientPrivilege,
+                            )?;
+                            recheck_portal_read_gate(engine, session, txn, portal, &point)
+                        });
+                    if let Err(e) = gate {
+                        if let Some(portal) = state.portals.get_mut(portal_name) {
+                            set_state(portal, PortalState::Failed, &mut *txn);
+                        }
+                        txn.fail();
+                        return Err(HandlerError::Sql(e));
+                    }
+                }
                 // Tx の巻き戻し先は開始の直前の状態にする（開始前に自動コミットされた DDL は残す）。
                 let tx_start = session.clone();
                 match engine.begin_sync_section_transaction(txn, &tx_start, &parsed) {
