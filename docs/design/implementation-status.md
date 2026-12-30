@@ -4939,6 +4939,14 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: `sql_t40_up/sql4622_grouped_window_params.rs`・`wire_sql/wire_sql4622_grouped_window_params.rs`。
 - 依存・`unsafe`・公開 API・CI の変更なし。
 
+## Issue #4533: 相関の `ARRAY(SELECT ... unnest ... WITH ORDINALITY)`（SQL-62・SQL-67・RLS-10 ポインタ）
+
+- 外側は素の `SELECT`／JOIN を本文にした評価後射影形（`BufferedOrigin::ArraySubquery`）。内側の表は通常の走査で
+  項目ごとに 1 回読み、外側の行ごとに配列を組む（`sql/array_subquery.rs`・`sql/allowlist/array_subquery.rs`）。
+- テスト: `sql_t40_up/sql4533_array_subquery.rs`・`wire_sql/wire_srf_call_forms.rs`。照合:
+  `scripts/pg17_compare/srf_call_forms/array_subquery.scn`。
+- 記録先: `system-catalog-tenant-boundary.md`「P10 の実装（#4533）」。依存・`unsafe`・公開 API の変更なし。
+
 ## Issue #4532: 派生表の本文の `$n` と `NULL` の束縛（SQL-67・WIRE-12 ポインタ）
 
 - JOIN を本文に持つ派生表 1 つだけの `FROM` で、本文の `WHERE` の `<実表の列> = $n` を受理した。受理済みの位置と

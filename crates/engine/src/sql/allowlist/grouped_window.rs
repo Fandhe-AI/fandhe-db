@@ -737,6 +737,7 @@ pub(super) fn try_build(
         body: Box::new(Statement::Aggregate(agg)),
         outer,
         column_aliases: aliases,
+        array_subqueries: None,
         origin: BufferedOrigin::GroupedWindow,
     })))
 }

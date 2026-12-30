@@ -406,7 +406,7 @@ struct ItemsPlan {
 }
 
 /// 本文の結果列の名前だけを `name` へ替えたメタデータ。
-fn meta_named(meta: &ColumnMeta, name: &str) -> ColumnMeta {
+pub(crate) fn meta_named(meta: &ColumnMeta, name: &str) -> ColumnMeta {
     match meta {
         ColumnMeta::Id | ColumnMeta::AliasedId { .. } => super::exec::aliased_id_column_meta(name),
         ColumnMeta::Scalar { ty, .. } => ColumnMeta::Scalar {
@@ -759,7 +759,7 @@ fn check_equality_operand_types(
 }
 
 /// 結果列の型（型を持たない列は `None`）。
-fn meta_type(meta: &ColumnMeta) -> Option<&ColumnType> {
+pub(crate) fn meta_type(meta: &ColumnMeta) -> Option<&ColumnType> {
     match meta {
         ColumnMeta::Id | ColumnMeta::AliasedId { .. } => Some(&crate::sql::exec::ALIASED_ID_TYPE),
         ColumnMeta::Scalar { ty, .. } => Some(ty),
@@ -1784,6 +1784,7 @@ mod tests {
                 expand: None,
             })),
             column_aliases: Vec::new(),
+            array_subqueries: None,
             origin: crate::sql::allowlist::BufferedOrigin::View,
         }
     }
@@ -2166,6 +2167,7 @@ mod tests {
                 aggregate_arith: crate::sql::udf_call::ExprArith::Float,
             })),
             column_aliases: Vec::new(),
+            array_subqueries: None,
             origin: crate::sql::allowlist::BufferedOrigin::View,
         }
     }
@@ -2285,6 +2287,7 @@ mod tests {
                 expand: None,
             })),
             column_aliases: Vec::new(),
+            array_subqueries: None,
             origin: crate::sql::allowlist::BufferedOrigin::View,
         };
         let out = run(result(), &mk(vec![expr_key("a", true)])).unwrap();
