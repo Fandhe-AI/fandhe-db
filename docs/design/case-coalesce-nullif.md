@@ -188,13 +188,13 @@ PG17 との照合は `scripts/pg17_compare/case_default_name/`（差なし。下
 
 ### PostgreSQL 17 との照合
 
-入力は `scripts/pg17_compare/quoted_keyword_columns/`（`relations.scn` は、同名の実表と CTE が両方ある状態を引用付きの 15 語と普通の名前で比べる）。両方が受理する形の値に違いは無い（一部の表の行の違いは、手前の書き込みを本 DB だけが拒否したことによる。列名の違いは上の「`ELSE` に置く形」だけ）。同じ台本の 3 語を普通の名前に置き換えた結果とも比べ、引用付きの語だけに起きる拒否は下の「残る拒否」に限られることを確かめた。
+入力は `scripts/pg17_compare/quoted_keyword_columns/`（`relations.scn` は、同名の実表と CTE が両方ある状態を引用付きの 15 語と普通の名前で比べる。15 語の結果が普通の名前と違うのは、`"only"`・`"lateral"` を `JOIN` の直後に置く形だけ。SQL の `PREPARE` 文はどの名前でも `42601`）。両方が受理する形の値に違いは無い（一部の表の行の違いは、手前の書き込みを本 DB だけが拒否したことによる。列名の違いは上の「`ELSE` に置く形」だけ）。同じ台本の 3 語を普通の名前に置き換えた結果とも比べ、引用付きの語だけに起きる拒否は下の「残る拒否」に限られることを確かめた。
 
 | 位置 | 結果 |
 | -- | -- |
 | 選択リスト（列・`coalesce`・`nullif`・`greatest`・`concat`・検索形と単純形の `CASE`・`CAST`・`::`・`\|\|`・集計・ウィンドウ・配列・スカラーサブクエリ） | 受理する形は一致 |
 | `WHERE`・`HAVING`・`GROUP BY`・`ORDER BY`・`DISTINCT ON`・JOIN の `ON`／`WHERE` | 受理する形は一致 |
-| CTE・派生表・LATERAL・集合演算の枝・サブクエリ・ビュー・CTAS・`INSERT ... SELECT`・`UPDATE`・`DELETE`・`MERGE`・`ON CONFLICT`・`RETURNING`・カーソル・`PREPARE`・SQL／PL/pgSQL 関数・`CHECK`・生成列・索引・行ポリシー | 受理する形は一致（`COPY (SELECT ...)` は結合試験で固定） |
+| CTE・派生表・LATERAL・集合演算の枝・サブクエリ・ビュー・CTAS・`INSERT ... SELECT`・`UPDATE`・`DELETE`・`MERGE`・`ON CONFLICT`・`RETURNING`・カーソル・拡張クエリの準備済み文・SQL／PL/pgSQL 関数・`CHECK`・生成列・索引・行ポリシー | 受理する形は一致（`COPY (SELECT ...)` は結合試験で固定） |
 | `INSERT ... VALUES`・`DEFAULT`・`FROM` の無い `SELECT` | 列は見えないので拒否（`42703`。`DEFAULT` は PostgreSQL が `0A000`、`SELECT 1 WHERE "null" IS NULL` は本 DB が `42601`） |
 | `currval`・`nextval`・`setval`・アドバイザリロック・`generate_series` の引数 | 拒否。以前は `NULL` や真偽の定数として実行していた形がある。`FROM` の無い形は PostgreSQL も `42703` で拒否するが、本 DB は `nextval` が `42601`、アドバイザリロックが `0A000`、`generate_series` の表関数が `22000` |
 | 行値の比較の要素 | `"true"`／`"false"` は列。値の式に使えない `BOOLEAN` 列は `22000`。裸の語は、括弧で囲んでも真偽の定数（`(b, n) = ((true), 1)`） |
