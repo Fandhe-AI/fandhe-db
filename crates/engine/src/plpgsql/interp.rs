@@ -30,6 +30,7 @@ use crate::plpgsql_limits::PlpgsqlLimits;
 use crate::sql::allowlist::SqlSurfaceError;
 use crate::sql::cast::CastType;
 use crate::sql::exec::Cell;
+use crate::sql::name_match::{find_name, NameMatch};
 
 /// 集合返却の累積バイト数の上限（`sql::returning::MAX_RETURNING_RESULT_BYTES` と同値の arena 上限）。
 const MAX_SET_RESULT_BYTES: usize = crate::arena::MAX_ARENA_TOTAL_BYTES;
@@ -287,6 +288,16 @@ impl VarLookup for VarEnv {
                 _ => Err(internal("PL/pgSQL variable is not a record")),
             },
         }
+    }
+}
+
+/// 代入先の列 `name`（引用符なしは小文字、引用付きは書かれた綴り）の位置。綴りどおりの列が無いときは、
+/// 小文字の列が大小を無視してもただ 1 つの候補の場合だけ使う（`"Val"` だけの表の `"VAL"`・`val` は `None`。
+/// 引用付きの別の綴りの列へ黙って書かない）。
+fn field_position(fields: &[(String, PlScalar)], name: &str) -> Option<usize> {
+    match find_name(fields.iter().enumerate(), |(_, (n, _))| n.as_str(), name) {
+        NameMatch::Found((i, (n, _))) if n == name || *n == name.to_ascii_lowercase() => Some(i),
+        NameMatch::Found(_) | NameMatch::Missing | NameMatch::Ambiguous => None,
     }
 }
 
@@ -969,11 +980,11 @@ impl<'a> Interp<'a> {
                     .fields
                     .as_mut()
                     .ok_or(SqlSurfaceError::RecordNotAssigned)?;
-                let f = fields.iter_mut().find(|(n, _)| n == name).ok_or_else(|| {
-                    SqlSurfaceError::UndefinedColumn {
+                let f = field_position(fields, name)
+                    .and_then(|i| fields.get_mut(i))
+                    .ok_or_else(|| SqlSurfaceError::UndefinedColumn {
                         name: "record field".to_string(),
-                    }
-                })?;
+                    })?;
                 f.1 = assign_cast(v, &f.1.ty)?;
                 Ok(())
             }

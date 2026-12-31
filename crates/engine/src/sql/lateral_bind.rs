@@ -20,6 +20,7 @@
 use crate::sql::allowlist::{probe_from_table_ref, SqlSurfaceError};
 use crate::sql::correlation::{lateral_ref_placeholder, parse_lateral_ref_placeholder};
 use crate::sql::lexer::{Keyword, Token};
+use crate::sql::name_match::{find_name, NameMatch};
 use crate::sql::qualified_column::{is_non_column_position, is_syntax_word};
 use crate::sql::relation::TableRef;
 
@@ -111,8 +112,27 @@ fn is_literal_word(n: &str) -> bool {
         .any(|w| n.eq_ignore_ascii_case(w))
 }
 
-fn find_col<'a>(cols: &'a [String], name: &str) -> Option<&'a String> {
-    cols.iter().find(|c| c.eq_ignore_ascii_case(name))
+/// 内側の列集合に `name` の列があるか（大小を無視する）。名前が内側のものかどうかだけを決め、どの列かは本文の
+/// 束縛が決める。
+fn has_col(cols: &[String], name: &str) -> bool {
+    cols.iter().any(|c| c.eq_ignore_ascii_case(name))
+}
+
+/// 左側 relation の列集合から、`name` が束縛する列名を引く（`Ok(None)` は無い）。綴りどおりの列が無く、大小だけ
+/// 違う列が複数あるときは `42703`。依存先の列挙では列を選ばないので、書かれた綴りのまま返す。
+fn find_left_col(
+    cols: &[String],
+    name: &str,
+    mode: LateralBindMode,
+) -> Result<Option<String>, SqlSurfaceError> {
+    match find_name(cols, |c| c.as_str(), name) {
+        NameMatch::Found(col) => Ok(Some(col.clone())),
+        NameMatch::Missing => Ok(None),
+        NameMatch::Ambiguous if mode == LateralBindMode::DependenciesOnly => {
+            Ok(Some(name.to_string()))
+        }
+        NameMatch::Ambiguous => Err(SqlSurfaceError::undefined_column(name)),
+    }
 }
 
 /// 左側 relation の列集合の遅延キャッシュ。`None` は「列集合を返せない」。
@@ -349,9 +369,7 @@ where
                     if reject_left_ref
                         && !name.eq_ignore_ascii_case("id")
                         && !is_non_column_position(body, i)
-                        && inner_cols
-                            .as_deref()
-                            .is_some_and(|ic| find_col(ic, name).is_none())
+                        && inner_cols.as_deref().is_some_and(|ic| !has_col(ic, name))
                     {
                         return Err(SqlSurfaceError::undefined_column(name.clone()));
                     }
@@ -376,7 +394,7 @@ where
                     return Err(SqlSurfaceError::LateralReferenceInvalidJoinType);
                 }
                 let col = match lc.get(ridx)? {
-                    Some(cols) => match find_col(cols, name).cloned() {
+                    Some(cols) => match find_left_col(cols, name, mode)? {
                         Some(col) => col,
                         None => return Err(SqlSurfaceError::undefined_column(name.clone())),
                     },
@@ -419,7 +437,7 @@ where
                 let Some(ic) = inner_cols.as_deref() else {
                     continue;
                 };
-                if find_col(ic, n).is_some() {
+                if has_col(ic, n) {
                     continue;
                 }
                 let mut hit: Option<(usize, String)> = None;
@@ -427,11 +445,15 @@ where
                 for ridx in 0..left.len() {
                     let cols = lc.get(ridx)?;
                     all_known &= cols.is_some();
-                    if let Some(col) = cols.and_then(|cols| find_col(cols, n)) {
+                    let col = match cols {
+                        Some(cols) => find_left_col(cols, n, mode)?,
+                        None => None,
+                    };
+                    if let Some(col) = col {
                         if hit.is_some() {
                             return Err(SqlSurfaceError::AmbiguousColumn { name: n.clone() });
                         }
-                        hit = Some((ridx, col.clone()));
+                        hit = Some((ridx, col));
                     }
                 }
                 // RIGHT／FULL: どちらの側にも解決できない非修飾名は、後続の左側参照（`42P10`）より
@@ -618,7 +640,7 @@ where
                 return Err(SqlSurfaceError::LateralReferenceInvalidJoinType);
             }
             let col = match lc.get(ridx)? {
-                Some(cols) => match find_col(cols, name).cloned() {
+                Some(cols) => match find_left_col(cols, name, mode)? {
                     Some(col) => col,
                     None => return Err(SqlSurfaceError::undefined_column(name.clone())),
                 },
@@ -640,13 +662,17 @@ where
                 if cols.is_none() && first_unknown.is_none() {
                     first_unknown = Some(ridx);
                 }
-                if let Some(col) = cols.and_then(|cols| find_col(cols, n)) {
+                let col = match cols {
+                    Some(cols) => find_left_col(cols, n, mode)?,
+                    None => None,
+                };
+                if let Some(column) = col {
                     if hit.is_some() {
                         return Err(SqlSurfaceError::AmbiguousColumn { name: n.clone() });
                     }
                     hit = Some(LateralOuterRef {
                         rel_index: ridx,
-                        column: col.clone(),
+                        column,
                     });
                 }
             }
@@ -828,7 +854,7 @@ fn check_dropped_conjunct(
                 if !inner_ref.matches_qualifier(qualifier) {
                     return Err(SqlSurfaceError::undefined_table(qualifier.clone()));
                 }
-                if inner_cols.is_some_and(|ic| find_col(ic, name).is_none()) {
+                if inner_cols.is_some_and(|ic| !has_col(ic, name)) {
                     return Err(SqlSurfaceError::undefined_column(name.clone()));
                 }
             }
@@ -840,7 +866,7 @@ fn check_dropped_conjunct(
                 {
                     continue;
                 }
-                if inner_cols.is_some_and(|ic| find_col(ic, n).is_none()) {
+                if inner_cols.is_some_and(|ic| !has_col(ic, n)) {
                     return Err(SqlSurfaceError::undefined_column(n.clone()));
                 }
             }

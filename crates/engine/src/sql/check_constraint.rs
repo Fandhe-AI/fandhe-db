@@ -16,6 +16,7 @@ use crate::catalog::{CheckConstraint, TableSchema};
 use crate::declarative_filter::MetadataFilter;
 use crate::sql::allowlist::{ParsedCheck, SqlSurfaceError, WherePredicate};
 use crate::sql::expr_program::StackValue;
+use crate::sql::name_match::{find_name, NameMatch};
 use crate::sql::udf_call::{self, Expr, ExprArith, ValueFunctionKind};
 use crate::sql::where_tree::{BoundConjunction, BoundOrGroup, Truth};
 use crate::tenant::TenantWriteError;
@@ -810,14 +811,15 @@ fn reject_forbidden_expr(expr: &Expr) -> Result<(), SqlSurfaceError> {
 /// 3. 未束縛の式述語（[`WherePredicate::Expression`]）に現れる識別子
 ///    （関数引数・算術式を再帰的に走査）のうち、スキーマの生存列名と一致するもの
 ///    （式内で参照できる列が将来拡張されても、束縛側の表現に依存せず依存列を
-///    取りこぼさないための保険。ASCII 大文字小文字を無視して照合する）
+///    取りこぼさないための保険。1・2 で綴りどおりの列が入っていない識別子だけを
+///    [`find_name`] で照合し、大小だけ違う列が複数あって決まらなければ `42703`）
 fn referenced_column_names(
     schema: &TableSchema,
     predicates: &[WherePredicate],
     filters: &[MetadataFilter],
     expr_filters: &[udf_call::BoundExpr],
     or_filters: &[BoundOrGroup],
-) -> Vec<String> {
+) -> Result<Vec<String>, SqlSurfaceError> {
     let mut out: Vec<String> = Vec::new();
     let mut push = |name: &str| {
         if !out.iter().any(|n| n == name) {
@@ -948,7 +950,8 @@ fn referenced_column_names(
     fn collect_predicate_idents<'a>(predicate: &'a WherePredicate, acc: &mut Vec<&'a str>) {
         match predicate {
             WherePredicate::Expression(expr) => collect_idents(expr, acc),
-            // 展開後の整数比較は式フィルタになり他の情報源に入らないため、成分の列をここで集める。
+            // 行値の比較の展開は束縛の段の内側で行われ、ここで受ける述語は展開前のまま。成分の列は
+            // 束縛済みの情報源にも入るが、ほかの式と同じく保険として集める。
             WherePredicate::RowCompare { lhs, rhs, .. } => {
                 for e in lhs.iter().chain(rhs) {
                     collect_idents(e, acc);
@@ -988,15 +991,23 @@ fn referenced_column_names(
         collect_predicate_idents(predicate, &mut idents);
     }
     for ident in idents {
-        if let Some(column) = schema
-            .columns
-            .iter()
-            .find(|c| c.name.eq_ignore_ascii_case(ident))
-        {
-            push(&column.name);
+        // 綴りどおりの列が情報源 1・2 で入っていれば、識別子の指す列は記録済み。
+        if out.iter().any(|n| n == ident) {
+            continue;
+        }
+        match find_name(&schema.columns, |c| c.name.as_str(), ident) {
+            NameMatch::Found(column) => {
+                if !out.contains(&column.name) {
+                    out.push(column.name.clone());
+                }
+            }
+            NameMatch::Missing => {}
+            // 綴りどおりの列が無い `true`・`false` は真偽の定数で、列を指さない。
+            NameMatch::Ambiguous if crate::sql::row_compare::is_bool_word(ident) => {}
+            NameMatch::Ambiguous => return Err(SqlSurfaceError::undefined_column(ident)),
         }
     }
-    out
+    Ok(out)
 }
 
 /// 永続化済み `CHECK` の述語テキストを再パース・再束縛し、依存列を再計算する
@@ -1018,13 +1029,13 @@ pub(crate) fn recompute_referenced_columns(
             &mut node_budget,
             check.arith,
         )?;
-    Ok(referenced_column_names(
+    referenced_column_names(
         schema,
         &predicates,
         &metadata_filters,
         &expr_filters,
         &or_filters,
-    ))
+    )
 }
 
 /// `table` と列 `column`（`Some` のとき列制約・`None` のとき表制約）から
@@ -1158,7 +1169,7 @@ pub(crate) fn build_check_constraint(
         &metadata_filters,
         &expr_filters,
         &or_filters,
-    );
+    )?;
     if columns.len() > crate::catalog::MAX_CHECK_REFERENCED_COLUMNS {
         return Err(SqlSurfaceError::payload_too_large(
             "CHECK constraint references too many columns",
@@ -1517,7 +1528,8 @@ impl CompiledChecks {
                 &metadata_filters,
                 &expr_filters,
                 &or_filters,
-            );
+            )
+            .map_err(corrupt_check)?;
             if let Some(missing) = recomputed.iter().find(|c| !check.columns.contains(c)) {
                 return Err(corrupt_check(SqlSurfaceError::unsupported(format!(
                     "CHECK constraint {:?} does not record dependent column {missing:?}",
@@ -1637,9 +1649,36 @@ mod tests {
         );
         let parsed = crate::sql::allowlist::parse_check_predicate_text("(a, b + 1) < (3, 5)")
             .expect("parse");
-        let cols = referenced_column_names(&schema, &parsed, &[], &[], &[]);
+        let cols = referenced_column_names(&schema, &parsed, &[], &[], &[]).expect("dependencies");
         assert!(cols.iter().any(|c| c == "a") && cols.iter().any(|c| c == "b"));
         assert!(!cols.iter().any(|c| c == "c"));
+    }
+
+    /// 束縛済みの情報源に入らない識別子は、綴りどおりの列だけを依存列に数え、大小だけ違う列が複数あって
+    /// 決まらなければ拒否する。真偽の定数は列を指さない。
+    #[test]
+    fn unbound_identifiers_do_not_pick_a_case_variant_by_order() {
+        let schema = |names: &[&str]| {
+            let col = |n: &&str| ColumnDef::new(*n, ColumnType::Integer, true);
+            TableSchema::new("t", names.iter().map(col).collect())
+        };
+        let deps = |names: &[&str], text: &str| {
+            let parsed = crate::sql::allowlist::parse_check_predicate_text(text).expect("parse");
+            referenced_column_names(&schema(names), &parsed, &[], &[], &[])
+                .map_err(|e| e.wire_code().to_string())
+        };
+        let cols = |names: &[&str]| Ok(names.iter().map(|n| n.to_string()).collect::<Vec<_>>());
+        assert_eq!(
+            deps(&["Val", "val", "n"], "val + n > 0"),
+            cols(&["val", "n"])
+        );
+        assert_eq!(deps(&["Val", "n"], "val + n > 0"), cols(&["Val", "n"]));
+        assert_eq!(
+            deps(&["Val", "VAL", "n"], "val + n > 0"),
+            Err("42703".into())
+        );
+        let words = ["True", "TRUE", "b"];
+        assert_eq!(deps(&words, "(b, true) = (b, true)"), cols(&["b"]));
     }
 
     /// `CREATE TABLE` 文字列から `ValidatedCreateTable`（`checks` を含む）を得る

@@ -117,6 +117,7 @@ pub(crate) enum TriggerVar {
 pub(crate) enum DeclType {
     Named(SqlColumnTypeName),
     /// `x%TYPE`（`path` は `.` 区切りの 1〜3 要素。変数・`表.列`・`スキーマ.表.列`。解決は呼び出し時）。
+    /// 各要素は引用符なしなら小文字、引用付きなら書かれた綴り。
     PercentType {
         path: Vec<String>,
     },
@@ -340,6 +341,8 @@ pub(crate) type ScopeRef = Arc<ScopeView>;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AssignTarget {
     Var(VarId),
+    /// レコードの列。名前は引用符なしなら小文字、引用付きなら書かれた綴り（照合は
+    /// `interp::field_position`）。
     Field(VarId, String),
 }
 

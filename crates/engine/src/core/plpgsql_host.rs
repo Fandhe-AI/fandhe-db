@@ -50,6 +50,7 @@ use crate::sql::cast::CastType;
 use crate::sql::exec::{Cell, ColumnMeta, QueryResult};
 use crate::sql::lexer::{self, Keyword, Token};
 use crate::sql::mode::SessionState;
+use crate::sql::name_match::{find_name, NameMatch};
 use crate::sql::routine_fold::RoutineBodyScope;
 use crate::sql::transaction::{SessionTransaction, TransactionStatus, TxnReadSource};
 use crate::sql::udf_call::{RoutineDefinition, RoutineReturn};
@@ -1007,6 +1008,22 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
     }
 
     fn typed_relation_schema(&self, parts: &[String]) -> Result<TableSchema, SqlSurfaceError> {
+        match self.exact_relation_schema(parts) {
+            // 引用付きの名前は綴りどおりの表を先に探し、無いときだけ小文字の表を使う。
+            Err(SqlSurfaceError::UndefinedTable { .. })
+                if parts
+                    .iter()
+                    .any(|p| p.bytes().any(|b| b.is_ascii_uppercase())) =>
+            {
+                let folded: Vec<String> = parts.iter().map(|p| p.to_ascii_lowercase()).collect();
+                self.exact_relation_schema(&folded)
+            }
+            other => other,
+        }
+    }
+
+    /// `parts`（`表` または `スキーマ.表`）の綴りどおりの関係のスキーマ。
+    fn exact_relation_schema(&self, parts: &[String]) -> Result<TableSchema, SqlSurfaceError> {
         // 表が無い場合も他テナントの SCHEMA の表の場合も、区別のない同じ応答にする。
         let not_found = || SqlSurfaceError::undefined_table("relation");
         let rel = match parts {
@@ -1409,16 +1426,18 @@ impl PlHost for CorePlHost<'_, '_> {
                     return Err(unsupported("unsupported %TYPE reference in PL/pgSQL"));
                 }
                 let schema = self.typed_relation_schema(rel)?;
+                let found = find_name(&schema.columns, |c| c.name.as_str(), col);
+                let exact = matches!(found, NameMatch::Found(c) if c.name == *col);
                 // 可視の `id` 疑似列は `schema.columns` に無いが `SELECT id` では BigInt として読める。
-                if schema.has_pseudo_id() && col.eq_ignore_ascii_case("id") {
+                if !exact && schema.has_pseudo_id() && col.eq_ignore_ascii_case("id") {
                     return Ok(ResolvedType::Scalar(ColumnType::BigInt));
                 }
-                schema
-                    .columns
-                    .iter()
-                    .find(|c| c.name.eq_ignore_ascii_case(col))
-                    .map(|c| ResolvedType::Scalar(c.ty.clone()))
-                    .ok_or_else(|| SqlSurfaceError::undefined_column("column"))
+                match found {
+                    NameMatch::Found(c) => Ok(ResolvedType::Scalar(c.ty.clone())),
+                    NameMatch::Missing | NameMatch::Ambiguous => {
+                        Err(SqlSurfaceError::undefined_column("column"))
+                    }
+                }
             }
             DeclType::PercentRowType { path } => {
                 let schema = self.typed_relation_schema(path)?;

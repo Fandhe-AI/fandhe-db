@@ -390,7 +390,7 @@ impl EngineCore {
         super::buffered_body_tables(locking.statement(), &mut tables);
         // 外側の FROM に現れない表（サブクエリ内側など）はトークン列の識別子候補で補う。
         for t in locking.read_tables() {
-            if !tables.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+            if !tables.contains(t) {
                 tables.push(t.clone());
             }
         }

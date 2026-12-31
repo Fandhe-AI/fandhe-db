@@ -500,14 +500,19 @@ impl<'a> Parser<'a> {
         self.take_dotted_q().map(|(q, n, _)| (q, n))
     }
 
-    /// [`Self::take_dotted`] と同じで、最後の名前が引用付きだったかも返す。
+    /// [`Self::take_dotted`] と同じで、最後の名前が引用付きだったかも返す。修飾された引用付きの名前は、
+    /// レコードの列を綴りどおりに引くため小文字にせずに返す（[`Self::resolve_target`]）。
     #[allow(clippy::type_complexity)]
     fn take_dotted_q(&mut self) -> Result<(Option<String>, String, bool), SqlSurfaceError> {
         let first = self.take_name_q()?;
         if self.is_punct(0, '.') {
             self.pos = self.pos.saturating_add(1);
-            let second = self.take_name_q()?;
-            Ok((Some(first.0), second.0, second.1))
+            let spelled = match self.kind(0) {
+                Some(TokKind::Quoted(q)) => Some(q.clone()),
+                _ => None,
+            };
+            let (folded, quoted) = self.take_name_q()?;
+            Ok((Some(first.0), spelled.unwrap_or(folded), quoted))
         } else {
             Ok((None, first.0, first.1))
         }
@@ -749,7 +754,8 @@ impl<'a> Parser<'a> {
             .lookup_qualified(&|id| self.is_record_like(id), qualifier, name)
     }
 
-    /// 代入・`INTO` の対象を解決する。`CONSTANT`・`FOUND` への代入は拒否する。
+    /// 代入・`INTO` の対象を解決する。`CONSTANT`・`FOUND` への代入は拒否する。`name` は、引用符なしなら
+    /// 小文字、修飾された引用付きなら書かれた綴りで受け、レコードの列名としてそのまま残す。
     fn resolve_target(
         &self,
         qualifier: Option<&str>,
@@ -762,7 +768,7 @@ impl<'a> Parser<'a> {
                 .ok_or_else(|| syn_err("assignment target is not a declared variable"))?,
             Some(q) => match self.lookup_qualified(q, name) {
                 Some(VarRef::Var(id)) => AssignTarget::Var(id),
-                Some(VarRef::Field(id, f)) => AssignTarget::Field(id, f),
+                Some(VarRef::Field(id, _)) => AssignTarget::Field(id, name.to_string()),
                 None => return Err(syn_err("assignment target is not a declared variable")),
             },
         };
@@ -1259,12 +1265,13 @@ impl<'a> Parser<'a> {
             && matches!(tail_word(1).as_deref(), Some("type") | Some("rowtype"))
         {
             let rowtype = tail_word(1).as_deref() == Some("rowtype");
+            // 引用符なしは小文字、引用付きは書かれた綴り（`resolve_type` が綴りどおりの表・列を先に探す）。
             let mut path = Vec::new();
             let mut expect_name = true;
             for t in toks.iter().take(n - 2) {
                 match (&t.kind, expect_name) {
                     (TokKind::Word(w), true) => path.push(w.to_ascii_lowercase()),
-                    (TokKind::Quoted(q), true) => path.push(q.to_ascii_lowercase()),
+                    (TokKind::Quoted(q), true) => path.push(q.clone()),
                     (TokKind::Punct('.'), false) => {}
                     _ => return Err(syn_err("invalid %TYPE/%ROWTYPE reference")),
                 }
