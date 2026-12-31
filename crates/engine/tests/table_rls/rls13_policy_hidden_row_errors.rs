@@ -304,7 +304,8 @@ fn fill(sql: &str, op: &str) -> String {
         .replace("{op}", op)
 }
 
-/// 失敗しうる式 `F` と、行 5・6 を隠す条件の組み合わせ。どちらが先に評価される並びも含める。
+/// 失敗しうる式 `F` と、行 5・6 を隠す条件の組み合わせ。どちらが先に評価される並びも含める。1 つのポリシーの中では
+/// `列 = 定数` の条件が式より先に評価されるので、式が失敗した後の確かめ直しを通す組では、隠す側も式で書く。
 const POLICY_SETS: &[(&str, &[&str])] = &[
     (
         "利用者の式だけ",
@@ -361,7 +362,7 @@ const POLICY_SETS: &[(&str, &[&str])] = &[
     ),
     (
         "1 つのポリシーの OR の分岐の中",
-        &["CREATE POLICY p ON docs USING ((a + 200000000 > 0 AND team = 7) OR owner = 'nobody')"],
+        &["CREATE POLICY p ON docs USING ((a + 200000000 > 0 AND team + 0 = 7) OR owner = 'nobody')"],
     ),
     (
         "結果の長さの上限（1 つのポリシーの中）",
@@ -387,7 +388,7 @@ const POLICY_SETS: &[(&str, &[&str])] = &[
     ),
     (
         "ゼロ除算",
-        &["CREATE POLICY p ON docs USING (100 / (a - 2000000000) < 1000 AND team = 7)"],
+        &["CREATE POLICY p ON docs USING (100 / (a - 2000000000) < 1000 AND team + 0 = 7)"],
     ),
 ];
 
@@ -526,7 +527,7 @@ fn hidden_rows_never_raise_errors_through_the_primary_key() {
     for sql in [
         "CREATE TABLE keyed (id INT PRIMARY KEY, owner TEXT, a INT)",
         "INSERT INTO keyed VALUES (1, 'me', 1), (5, 'other', 2000000000)",
-        "CREATE POLICY p ON keyed USING (a + 200000000 > 0 AND owner = 'me')",
+        "CREATE POLICY p ON keyed USING (a + 200000000 > 0 AND upper(owner) = 'ME')",
         "ALTER TABLE keyed ENABLE ROW LEVEL SECURITY",
         "ALTER TABLE keyed FORCE ROW LEVEL SECURITY",
     ] {
