@@ -7,6 +7,10 @@
 
 ## 0.2.0
 
+### Security
+
+- `SELECT` 権限の無いロールが、部分クエリ・カーソル・`UPDATE`／`DELETE` の条件・関数の本体などを通して、同じテナントの表の行を読める誤りを直した（PR #4695・SQL-40・RLS-12 ポインタ）。読めたのは同じテナントの表だけで、テナントの境界と行ポリシーは効いていた。**crates.io で公開した 0.2.0 のクレートには含まれない。** 影響するのは 2026-11-02（PR #2864）から PR #4695 までの main のビルドで、ロールごとに `SELECT` を分けて運用している場合は更新する。データや権限の設定の移行は要らない。範囲と確かめ方は [privilege-check-paths.md](docs/design/privilege-check-paths.md)「直した問題（PR #4695）」にある。
+
 ### Changed
 
 - 権限検査の対象の表を、実行する構文木から集めるようにした（SQL-40・RLS-12 ポインタ。[privilege-check-paths.md](docs/design/privilege-check-paths.md)「実行する構文木から集める対象」）。部分クエリ・カーソルの問い合わせ・書き込み文の中の問い合わせが読む表の `SELECT` を、実行の段でも確かめる。未修飾の表の名前は `search_path` の順に解決する（PostgreSQL 17 と同じ）。

@@ -169,11 +169,68 @@ SQL 表層のディスパッチは `EngineCore::execute_parsed_statement`（自�
 表の名前の `search_path` による解決と、上の字句の走査は、同じ位置判定（`relation_positions`）を使う。未修飾の名前は
 `search_path` の順に解決する（PostgreSQL 17.11 と同じ）。
 
-根拠テスト: `crates/engine/tests/table_rls/sql40_read_target_collection.rs`（文 × 経路）・
+**比較演算子 `IS [NOT] DISTINCT FROM` の見分け方**: 字句解析は引用の有無を残さないので、`FROM` 句より前の選択リストで `IS` の左が
+次のどれかのときは、比較とも、別名の後の `FROM` とも読める。このときは表参照の `FROM` として扱い、検査と解決の対象を増やす側に倒す。
+
+- `SELECT` の直後の `ALL`・`DISTINCT`、`DISTINCT ON (...)`、`SIMILAR` の直後の `TO`、`COLLATE`・`ILIKE`・`LIKE`・`NOT`・`OR`
+
+`FROM` 句が確定した後（`WHERE` など）と括弧の中の式は、比較としか読まない。
+
+- 試験で並べた形（文の種類 28 × 簡易・拡張の 2 経路 × 選択リスト・`CASE`・`FILTER`・`JOIN`・`WHERE`）では、受け付ける文の応答は
+  普通の名前の列と同じで、選択リストの中の比較はどれも受け付けない（`comparisons_do_not_name_relations`）
+- 語は、PostgreSQL 17.11 のキーワード 491 語を 30 通りの前置きに入れ、直後に列と `AS` の無い別名が続いて `FROM` へ至る文を
+  書けるものを数え上げて選んだ。`WHEN`・`THEN`・`IN`・`ON` などの予約語にはそういう文が無いので、入れない。語ごとの理由は
+  `sql/relation_name.rs` の単体テストの表にある
+- `ESCAPE`・`OVER`・`ZONE` と `OPERATOR(...)` も同じ形の文を書けるが、引用なしの列名や括弧で囲んだ式との比較と区別できないので、
+  入れない。いまは `AS` の無い別名を受け付けない（`42601`）ため、どれも実行まで届かない。この前提は試験で固定した。
+  `AS` の無い別名を受け付けるときは、先にこの判定を見直す
+
+**負荷**: 収集は範囲ごとに解析し直すので、手間は「字句の数 × 問い合わせの入れ子」に比例する。文の字句は 20,000 個
+（`lexer::MAX_TOKEN_COUNT`）、数える入れ子は 32 段が上限なので、全体も有界になる。内側の本体を 1 回の解析で済ませる変更は、
+外側の解析が内側の字句を必要とする形（派生表・`WITH`・相関する列）で表を集め損ねるおそれがあるため、行わない。
+
+字句の数が上限に近い 56 KB の文で測った（試験用のプロファイル・15 回の中央値・ミリ秒。どれも拒否される文）。
+
+| 部分クエリの入れ子 | 権限の無い表: PR #4695 の前 | 同: 後 | 権限のある表: 前 | 同: 後 |
+| ------------------ | --------------------------- | ------ | ---------------- | ------ |
+| 1 段 | 6.4 | 6.3 | 6.8 | 7.1 |
+| 4 段 | 6.5 | 9.2 | 14.5 | 19.1 |
+| 32 段 | 6.1 | 35.6 | 14.6 | 43.7 |
+| `DELETE` の条件の中で 32 段 | 4.9 | 33.9 | 11.6 | 45.0 |
+
+長い文字列定数を含む文（字句の数は同じで、1 MiB の `lexer::MAX_INPUT_LEN` に近いもの）は測っていない。
+
+**PostgreSQL 17.11 との差**
+
+| 形 | 本実装 | PostgreSQL | 理由 |
+| -- | ------ | ---------- | ---- |
+| 列単位の付与だけのロールで、部分クエリや文の別名が、許可の無い列と同じ名前 | `42501` | 受け付ける | 読む列を字句の名前から求める上位近似のため（別名を変えれば通る） |
+| 列単位の付与だけのロールで、部分クエリの中と外で違う表を読む | `42501` | 受け付ける | 2 つ以上の表を読む文は、どの列がどの表のものかを字句から決めず、全列を要求するため |
+
+どちらも拒否する側の差で、読める範囲は広がらない。
+
+根拠テスト: `crates/engine/tests/table_rls/sql40_read_target_collection.rs`（文 × 経路・上の差の表・`AS` の無い別名）・
 `crates/engine/tests/table_rls/sql40_read_target_resolution.rs`（`search_path` の順と、読んだ表）・
 `crates/engine/src/core/deferred_privilege_tests.rs`（入口のゲートを通らない実行）・
 `crates/wire-server/tests/wire_sql/wire_read_target_collection.rs`・
 `crates/wire-server/tests/http_nosql/rls12_nosql_read_targets.rs`。
+
+#### 直した問題（PR #4695）
+
+PR #4695 より前は、上の表の「後で解析する本体」を集めず、部分クエリなどの中の表は字句の走査だけで見つけていた。走査の
+位置判定に誤りがあり、文の書き方によっては読む表を見落とした。
+
+| 項目 | 内容 |
+| ---- | ---- |
+| 起きたこと | `SELECT` 権限の無いロールが、部分クエリ・カーソル・`UPDATE`／`DELETE` の条件・関数や `DO` の本体などを通して、表の行を読めた。未修飾の名前が `search_path` の順に解決されず、別の SCHEMA の同じ名前の表を読むこともあった |
+| 範囲 | 同じテナントの表だけ。テナントの境界と行ポリシー（RLS）は、実行の段で別に適用していて、効いていた |
+| 影響する版 | crates.io で公開した 0.2.0 のクレートには含まれない（ロールの権限の検査と `search_path` の解決が入る前の版）。影響するのは、2026-11-02（#2864）から PR #4695 までの main のビルド。名前の解決の誤りは 2026-10-21（#2588）から |
+| 直した版 | PR #4695 を含む main。次に公開する版に入る |
+| 確かめ方 | `statements_check_tables_with_quoted_names`・`row_policies_apply_to_the_tables_inside_subqueries`（`sql40_read_target_collection.rs`）、`sql40_read_target_resolution.rs`、`relation_positions_of_select_lists_and_operators`（`sql/relation_name.rs`） |
+
+0.2.0 に含まれないことは、crates.io の 2 つのクレート（コミット `dc888f6ea` から作成）の中身で確かめた。リポジトリに版のタグは無い。
+
+影響する main のビルドで、ロールごとに `SELECT` を分けて運用していた場合は、直した版へ更新する。データや権限の設定の移行は要らない。
 
 ### COPY（INSERT／SELECT 権限。#1969）
 
@@ -530,3 +587,4 @@ PostgreSQL 17 との差:
 
 従来方式の表の疑似列 `id` とビューは列単位の付与を持てないので、参照は表単位でしか満たせない。拒否は固定文言の `42501`
 （列名・列数・表名を含まない）。判断の記録は [column-level-privilege.md](column-level-privilege.md) §8。
+名指しした列の上位近似は別名も列と数える（PostgreSQL との差は「実行する構文木から集める対象」の表）。
