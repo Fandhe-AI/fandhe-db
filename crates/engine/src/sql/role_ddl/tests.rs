@@ -551,10 +551,39 @@ fn set_role_does_not_widen_ddl_permission() {
     put_member(&s, "t1", a, b, true);
     let mut session = bound(a);
     set_role(&s, "t1", &mut session, "SET ROLE b").expect("set");
-    // DDL ゲートは session の ddl_allowed のみで決まり、SET ROLE では変わらない。
-    assert!(!session.ddl_allowed());
+    // 運用者権限の無いセッションは、`CREATEROLE` のロールへ切り替えても DDL を許されない。
+    assert!(!session.operator_privilege_active());
     assert_eq!(session.session_role_id(), Some(a));
 }
+
+/// 切り替えている間の `DROP ROLE` は、現在のロールとセッションのロールの両方を守る（`55006`）。SQL の入口では、運用者権限が
+/// 外れて先に `42501` になる（Issue #4676）ため、ここは権限ゲートの後ろの備えとして実行本体を直接確かめる。
+#[test]
+fn drop_role_protects_both_roles_of_a_switched_session() {
+    let (_g, s) = open("drop-role-switched");
+    for n in ["a", "b"] {
+        create(&s, "t1", &format!("CREATE ROLE {n}")).expect("create");
+    }
+    let mut session = bound(role(&s, "t1", "a").id);
+    session.set_current_role_id(role(&s, "t1", "b").id);
+    for (sql, detail) in [
+        ("DROP ROLE b", "current user cannot be dropped"),
+        ("DROP ROLE a", "session user cannot be dropped"),
+        ("DROP ROLE a, b", "session user cannot be dropped"),
+        ("DROP ROLE b, a", "current user cannot be dropped"),
+    ] {
+        let stmt = validate_drop_role_tokens(&tokenize(sql).expect("tokenize")).expect("validate");
+        match execute_drop_role(&s, "t1", &session, &stmt) {
+            Err(SqlSurfaceError::RoleInUse { detail: got }) => assert_eq!(got, detail, "{sql}"),
+            other => panic!("{sql}: {:?}", other.map(|_| ())),
+        }
+    }
+    session.reset_current_role();
+    let stmt =
+        validate_drop_role_tokens(&tokenize("DROP ROLE b").expect("tokenize")).expect("validate");
+    execute_drop_role(&s, "t1", &session, &stmt).expect("the role is no longer in use");
+}
+
 /// `ALTER ROLE ... PASSWORD`（`PASSWORD NULL` を含む）は旧形式ハッシュを空にする（Issue #2238。
 /// 残すと旧パスワードが cleartext 認証で通り続ける）。パスワード以外の変更では保つ。
 #[test]

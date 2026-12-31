@@ -1,0 +1,528 @@
+# 運用者（PG はスーパーユーザー、本実装は --ddl-allowed-users）が権限の無いロールへ SET ROLE した後の、文 × 経路の照合
+# （Issue #4676）。文の一覧は crates/engine/tests/table_rls/sql4676_set_role_operator_privilege.rs と同じで、本実装が
+# 構文を受理しない ALTER FUNCTION ... OWNER TO（42601）だけを 56 番として足す。
+Q CREATE ROLE low_4676
+Q CREATE ROLE other_4676
+@fandhe
+Q GRANT low_4676 TO alice
+Q CREATE TABLE secret (id INTEGER PRIMARY KEY, name TEXT)
+Q INSERT INTO secret (id, name) VALUES (1, 'x')
+Q CREATE VIEW v AS SELECT id FROM secret
+Q CREATE MATERIALIZED VIEW mv AS SELECT id FROM secret
+Q CREATE SEQUENCE sq
+Q CREATE SCHEMA s
+Q CREATE TABLE s.t (id INTEGER PRIMARY KEY)
+Q CREATE TYPE ty AS ENUM ('a')
+Q CREATE INDEX ix ON secret (name)
+Q CREATE FUNCTION f(a INTEGER) RETURNS INTEGER LANGUAGE sql AS 'SELECT a'
+Q CREATE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'
+Q CREATE TRIGGER tr BEFORE INSERT ON s.t FOR EACH ROW EXECUTE FUNCTION tf()
+Q CREATE POLICY p ON secret USING (true)
+Q SET ROLE low_4676
+# 1. 簡易・拡張・明示 Tx
+Q SELECT id FROM secret
+P "" SELECT id FROM secret
+B "" ""
+E ""
+S
+Q BEGIN
+Q SELECT id FROM secret
+Q ROLLBACK
+# 2. 簡易・拡張・明示 Tx
+Q SELECT count(*) FROM secret
+P "" SELECT count(*) FROM secret
+B "" ""
+E ""
+S
+Q BEGIN
+Q SELECT count(*) FROM secret
+Q ROLLBACK
+# 3. 簡易・拡張・明示 Tx
+Q SELECT id FROM secret WHERE id = 1 FOR UPDATE
+P "" SELECT id FROM secret WHERE id = 1 FOR UPDATE
+B "" ""
+E ""
+S
+Q BEGIN
+Q SELECT id FROM secret WHERE id = 1 FOR UPDATE
+Q ROLLBACK
+# 4. 簡易・拡張・明示 Tx
+Q INSERT INTO secret (id, name) VALUES (9, 'z')
+P "" INSERT INTO secret (id, name) VALUES (9, 'z')
+B "" ""
+E ""
+S
+Q BEGIN
+Q INSERT INTO secret (id, name) VALUES (9, 'z')
+Q ROLLBACK
+# 5. 簡易・拡張・明示 Tx
+Q UPDATE secret SET name = 'y' WHERE id = 1
+P "" UPDATE secret SET name = 'y' WHERE id = 1
+B "" ""
+E ""
+S
+Q BEGIN
+Q UPDATE secret SET name = 'y' WHERE id = 1
+Q ROLLBACK
+# 6. 簡易・拡張・明示 Tx
+Q DELETE FROM secret WHERE id = 1
+P "" DELETE FROM secret WHERE id = 1
+B "" ""
+E ""
+S
+Q BEGIN
+Q DELETE FROM secret WHERE id = 1
+Q ROLLBACK
+# 7. 簡易・拡張・明示 Tx
+Q TRUNCATE secret
+P "" TRUNCATE secret
+B "" ""
+E ""
+S
+Q BEGIN
+Q TRUNCATE secret
+Q ROLLBACK
+# 8. 簡易・拡張・明示 Tx
+Q SELECT id FROM v
+P "" SELECT id FROM v
+B "" ""
+E ""
+S
+Q BEGIN
+Q SELECT id FROM v
+Q ROLLBACK
+# 9. 簡易・拡張・明示 Tx
+Q SELECT id FROM mv
+P "" SELECT id FROM mv
+B "" ""
+E ""
+S
+Q BEGIN
+Q SELECT id FROM mv
+Q ROLLBACK
+# 10. 簡易・拡張・明示 Tx
+Q REFRESH MATERIALIZED VIEW mv
+P "" REFRESH MATERIALIZED VIEW mv
+B "" ""
+E ""
+S
+Q BEGIN
+Q REFRESH MATERIALIZED VIEW mv
+Q ROLLBACK
+# 11. 簡易・拡張・明示 Tx
+Q SELECT nextval('sq')
+P "" SELECT nextval('sq')
+B "" ""
+E ""
+S
+Q BEGIN
+Q SELECT nextval('sq')
+Q ROLLBACK
+# 12. 簡易・拡張・明示 Tx
+Q SELECT id FROM s.t
+P "" SELECT id FROM s.t
+B "" ""
+E ""
+S
+Q BEGIN
+Q SELECT id FROM s.t
+Q ROLLBACK
+# 13. 簡易・拡張・明示 Tx
+Q INSERT INTO s.t (id) VALUES (1)
+P "" INSERT INTO s.t (id) VALUES (1)
+B "" ""
+E ""
+S
+Q BEGIN
+Q INSERT INTO s.t (id) VALUES (1)
+Q ROLLBACK
+# 14. 簡易・拡張・明示 Tx
+Q CREATE TABLE n1 (id INTEGER PRIMARY KEY)
+P "" CREATE TABLE n1 (id INTEGER PRIMARY KEY)
+B "" ""
+E ""
+S
+Q BEGIN
+Q CREATE TABLE n1 (id INTEGER PRIMARY KEY)
+Q ROLLBACK
+# 15. 簡易・拡張・明示 Tx
+Q CREATE TABLE s.n2 (id INTEGER PRIMARY KEY)
+P "" CREATE TABLE s.n2 (id INTEGER PRIMARY KEY)
+B "" ""
+E ""
+S
+Q BEGIN
+Q CREATE TABLE s.n2 (id INTEGER PRIMARY KEY)
+Q ROLLBACK
+# 16. 簡易・拡張・明示 Tx
+Q CREATE TABLE n3 AS SELECT id FROM secret
+P "" CREATE TABLE n3 AS SELECT id FROM secret
+B "" ""
+E ""
+S
+Q BEGIN
+Q CREATE TABLE n3 AS SELECT id FROM secret
+Q ROLLBACK
+# 17. 簡易・拡張・明示 Tx
+Q ALTER TABLE secret ADD COLUMN c INTEGER
+P "" ALTER TABLE secret ADD COLUMN c INTEGER
+B "" ""
+E ""
+S
+Q BEGIN
+Q ALTER TABLE secret ADD COLUMN c INTEGER
+Q ROLLBACK
+# 18. 簡易・拡張・明示 Tx
+Q ALTER TABLE secret RENAME TO secret2
+P "" ALTER TABLE secret RENAME TO secret2
+B "" ""
+E ""
+S
+Q BEGIN
+Q ALTER TABLE secret RENAME TO secret2
+Q ROLLBACK
+# 19. 簡易・拡張・明示 Tx
+Q ALTER TABLE secret ENABLE ROW LEVEL SECURITY
+P "" ALTER TABLE secret ENABLE ROW LEVEL SECURITY
+B "" ""
+E ""
+S
+Q BEGIN
+Q ALTER TABLE secret ENABLE ROW LEVEL SECURITY
+Q ROLLBACK
+# 20. 簡易・拡張・明示 Tx
+Q DROP TABLE secret
+P "" DROP TABLE secret
+B "" ""
+E ""
+S
+Q BEGIN
+Q DROP TABLE secret
+Q ROLLBACK
+# 21. 簡易・拡張・明示 Tx
+Q CREATE VIEW v2 AS SELECT id FROM secret
+P "" CREATE VIEW v2 AS SELECT id FROM secret
+B "" ""
+E ""
+S
+Q BEGIN
+Q CREATE VIEW v2 AS SELECT id FROM secret
+Q ROLLBACK
+# 22. 簡易・拡張・明示 Tx
+Q DROP VIEW v
+P "" DROP VIEW v
+B "" ""
+E ""
+S
+Q BEGIN
+Q DROP VIEW v
+Q ROLLBACK
+# 23. 簡易・拡張・明示 Tx
+Q CREATE MATERIALIZED VIEW mv2 AS SELECT id FROM secret
+P "" CREATE MATERIALIZED VIEW mv2 AS SELECT id FROM secret
+B "" ""
+E ""
+S
+Q BEGIN
+Q CREATE MATERIALIZED VIEW mv2 AS SELECT id FROM secret
+Q ROLLBACK
+# 24. 簡易・拡張・明示 Tx
+Q DROP MATERIALIZED VIEW mv
+P "" DROP MATERIALIZED VIEW mv
+B "" ""
+E ""
+S
+Q BEGIN
+Q DROP MATERIALIZED VIEW mv
+Q ROLLBACK
+# 25. 簡易・拡張・明示 Tx
+Q CREATE INDEX ix2 ON secret (name)
+P "" CREATE INDEX ix2 ON secret (name)
+B "" ""
+E ""
+S
+Q BEGIN
+Q CREATE INDEX ix2 ON secret (name)
+Q ROLLBACK
+# 26. 簡易・拡張・明示 Tx
+Q DROP INDEX ix
+P "" DROP INDEX ix
+B "" ""
+E ""
+S
+Q BEGIN
+Q DROP INDEX ix
+Q ROLLBACK
+# 27. 簡易・拡張・明示 Tx
+Q CREATE TYPE ty2 AS ENUM ('a')
+P "" CREATE TYPE ty2 AS ENUM ('a')
+B "" ""
+E ""
+S
+Q BEGIN
+Q CREATE TYPE ty2 AS ENUM ('a')
+Q ROLLBACK
+# 28. 簡易・拡張・明示 Tx
+Q DROP TYPE ty
+P "" DROP TYPE ty
+B "" ""
+E ""
+S
+Q BEGIN
+Q DROP TYPE ty
+Q ROLLBACK
+# 29. 簡易・拡張・明示 Tx
+Q CREATE SEQUENCE sq2
+P "" CREATE SEQUENCE sq2
+B "" ""
+E ""
+S
+Q BEGIN
+Q CREATE SEQUENCE sq2
+Q ROLLBACK
+# 30. 簡易・拡張・明示 Tx
+Q ALTER SEQUENCE sq RESTART
+P "" ALTER SEQUENCE sq RESTART
+B "" ""
+E ""
+S
+Q BEGIN
+Q ALTER SEQUENCE sq RESTART
+Q ROLLBACK
+# 31. 簡易・拡張・明示 Tx
+Q DROP SEQUENCE sq
+P "" DROP SEQUENCE sq
+B "" ""
+E ""
+S
+Q BEGIN
+Q DROP SEQUENCE sq
+Q ROLLBACK
+# 32. 簡易・拡張・明示 Tx
+Q CREATE SCHEMA s2
+P "" CREATE SCHEMA s2
+B "" ""
+E ""
+S
+Q BEGIN
+Q CREATE SCHEMA s2
+Q ROLLBACK
+# 33. 簡易・拡張・明示 Tx
+Q ALTER SCHEMA s RENAME TO s3
+P "" ALTER SCHEMA s RENAME TO s3
+B "" ""
+E ""
+S
+Q BEGIN
+Q ALTER SCHEMA s RENAME TO s3
+Q ROLLBACK
+# 34. 簡易・拡張・明示 Tx
+Q DROP SCHEMA s CASCADE
+P "" DROP SCHEMA s CASCADE
+B "" ""
+E ""
+S
+Q BEGIN
+Q DROP SCHEMA s CASCADE
+Q ROLLBACK
+# 35. 簡易・拡張・明示 Tx
+Q CREATE FUNCTION f2(a INTEGER) RETURNS INTEGER LANGUAGE sql AS 'SELECT a'
+P "" CREATE FUNCTION f2(a INTEGER) RETURNS INTEGER LANGUAGE sql AS 'SELECT a'
+B "" ""
+E ""
+S
+Q BEGIN
+Q CREATE FUNCTION f2(a INTEGER) RETURNS INTEGER LANGUAGE sql AS 'SELECT a'
+Q ROLLBACK
+# 36. 簡易・拡張・明示 Tx
+Q DROP FUNCTION f(INTEGER)
+P "" DROP FUNCTION f(INTEGER)
+B "" ""
+E ""
+S
+Q BEGIN
+Q DROP FUNCTION f(INTEGER)
+Q ROLLBACK
+# 37. 簡易・拡張・明示 Tx
+Q CREATE TRIGGER tr2 BEFORE INSERT ON s.t FOR EACH ROW EXECUTE FUNCTION tf()
+P "" CREATE TRIGGER tr2 BEFORE INSERT ON s.t FOR EACH ROW EXECUTE FUNCTION tf()
+B "" ""
+E ""
+S
+Q BEGIN
+Q CREATE TRIGGER tr2 BEFORE INSERT ON s.t FOR EACH ROW EXECUTE FUNCTION tf()
+Q ROLLBACK
+# 38. 簡易・拡張・明示 Tx
+Q DROP TRIGGER tr ON s.t
+P "" DROP TRIGGER tr ON s.t
+B "" ""
+E ""
+S
+Q BEGIN
+Q DROP TRIGGER tr ON s.t
+Q ROLLBACK
+# 39. 簡易・拡張・明示 Tx
+Q CREATE POLICY p2 ON secret USING (true)
+P "" CREATE POLICY p2 ON secret USING (true)
+B "" ""
+E ""
+S
+Q BEGIN
+Q CREATE POLICY p2 ON secret USING (true)
+Q ROLLBACK
+# 40. 簡易・拡張・明示 Tx
+Q ALTER POLICY p ON secret USING (false)
+P "" ALTER POLICY p ON secret USING (false)
+B "" ""
+E ""
+S
+Q BEGIN
+Q ALTER POLICY p ON secret USING (false)
+Q ROLLBACK
+# 41. 簡易・拡張・明示 Tx
+Q DROP POLICY p ON secret
+P "" DROP POLICY p ON secret
+B "" ""
+E ""
+S
+Q BEGIN
+Q DROP POLICY p ON secret
+Q ROLLBACK
+# 42. 簡易・拡張・明示 Tx
+Q CREATE ROLE nr_4676
+P "" CREATE ROLE nr_4676
+B "" ""
+E ""
+S
+Q BEGIN
+Q CREATE ROLE nr_4676
+Q ROLLBACK
+# 43. 簡易・拡張・明示 Tx
+Q ALTER ROLE other_4676 LOGIN
+P "" ALTER ROLE other_4676 LOGIN
+B "" ""
+E ""
+S
+Q BEGIN
+Q ALTER ROLE other_4676 LOGIN
+Q ROLLBACK
+# 44. 簡易・拡張・明示 Tx
+Q DROP ROLE other_4676
+P "" DROP ROLE other_4676
+B "" ""
+E ""
+S
+Q BEGIN
+Q DROP ROLE other_4676
+Q ROLLBACK
+# 45. 簡易・拡張・明示 Tx
+Q GRANT other_4676 TO low_4676
+P "" GRANT other_4676 TO low_4676
+B "" ""
+E ""
+S
+Q BEGIN
+Q GRANT other_4676 TO low_4676
+Q ROLLBACK
+# 46. 簡易・拡張・明示 Tx
+Q REVOKE other_4676 FROM low_4676
+P "" REVOKE other_4676 FROM low_4676
+B "" ""
+E ""
+S
+Q BEGIN
+Q REVOKE other_4676 FROM low_4676
+Q ROLLBACK
+# 47. 簡易・拡張・明示 Tx
+Q GRANT SELECT ON secret TO low_4676
+P "" GRANT SELECT ON secret TO low_4676
+B "" ""
+E ""
+S
+Q BEGIN
+Q GRANT SELECT ON secret TO low_4676
+Q ROLLBACK
+# 48. 簡易・拡張・明示 Tx
+Q REVOKE SELECT ON secret FROM low_4676
+P "" REVOKE SELECT ON secret FROM low_4676
+B "" ""
+E ""
+S
+Q BEGIN
+Q REVOKE SELECT ON secret FROM low_4676
+Q ROLLBACK
+# 49. 簡易・拡張・明示 Tx
+Q GRANT USAGE ON SCHEMA s TO low_4676
+P "" GRANT USAGE ON SCHEMA s TO low_4676
+B "" ""
+E ""
+S
+Q BEGIN
+Q GRANT USAGE ON SCHEMA s TO low_4676
+Q ROLLBACK
+# 50. 簡易・拡張・明示 Tx
+Q GRANT USAGE ON SEQUENCE sq TO low_4676
+P "" GRANT USAGE ON SEQUENCE sq TO low_4676
+B "" ""
+E ""
+S
+Q BEGIN
+Q GRANT USAGE ON SEQUENCE sq TO low_4676
+Q ROLLBACK
+# 51. 簡易・拡張・明示 Tx
+Q ALTER DEFAULT PRIVILEGES FOR ROLE other_4676 GRANT SELECT ON TABLES TO low_4676
+P "" ALTER DEFAULT PRIVILEGES FOR ROLE other_4676 GRANT SELECT ON TABLES TO low_4676
+B "" ""
+E ""
+S
+Q BEGIN
+Q ALTER DEFAULT PRIVILEGES FOR ROLE other_4676 GRANT SELECT ON TABLES TO low_4676
+Q ROLLBACK
+# 52. 簡易・拡張・明示 Tx
+Q ALTER TABLE secret OWNER TO low_4676
+P "" ALTER TABLE secret OWNER TO low_4676
+B "" ""
+E ""
+S
+Q BEGIN
+Q ALTER TABLE secret OWNER TO low_4676
+Q ROLLBACK
+# 53. 簡易・拡張・明示 Tx
+Q ALTER VIEW v OWNER TO low_4676
+P "" ALTER VIEW v OWNER TO low_4676
+B "" ""
+E ""
+S
+Q BEGIN
+Q ALTER VIEW v OWNER TO low_4676
+Q ROLLBACK
+# 54. 簡易・拡張・明示 Tx
+Q ALTER MATERIALIZED VIEW mv OWNER TO low_4676
+P "" ALTER MATERIALIZED VIEW mv OWNER TO low_4676
+B "" ""
+E ""
+S
+Q BEGIN
+Q ALTER MATERIALIZED VIEW mv OWNER TO low_4676
+Q ROLLBACK
+# 55. 簡易・拡張・明示 Tx
+Q ALTER SCHEMA s OWNER TO low_4676
+P "" ALTER SCHEMA s OWNER TO low_4676
+B "" ""
+E ""
+S
+Q BEGIN
+Q ALTER SCHEMA s OWNER TO low_4676
+Q ROLLBACK
+# 56. 簡易・拡張・明示 Tx
+Q ALTER FUNCTION f(INTEGER) OWNER TO low_4676
+P "" ALTER FUNCTION f(INTEGER) OWNER TO low_4676
+B "" ""
+E ""
+S
+Q BEGIN
+Q ALTER FUNCTION f(INTEGER) OWNER TO low_4676
+Q ROLLBACK
+Q COPY secret TO STDOUT
+Q RESET ROLE
+Q SELECT id, name FROM secret

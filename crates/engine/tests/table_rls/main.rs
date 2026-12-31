@@ -105,6 +105,8 @@ mod sql40_schema_grant;
 mod sql40_sequence_function_grant;
 mod sql4340_txn_matview_after_table_ddl;
 mod sql4609_identity_tenant_boundary;
+mod sql4676_set_role_operator_privilege;
+mod sql4676_set_role_writer_precheck;
 mod sql80_txn_matview_ddl;
 mod sql80_txn_matview_dml_midstate;
 mod sql80_txn_matview_generation_reuse;

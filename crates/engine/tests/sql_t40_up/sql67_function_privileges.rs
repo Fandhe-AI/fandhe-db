@@ -166,7 +166,7 @@ fn session_without_ddl_permission_can_call_catalog_functions() {
         "CREATE FUNCTION tf() RETURNS TABLE(x int) LANGUAGE sql AS $$ SELECT 2 $$",
     );
     let mut s = caller_session(&core, "alice");
-    assert!(!s.ddl_allowed());
+    assert!(!s.operator_privilege_active());
     assert_eq!(scalar(&core, &a, &mut s, "SELECT f()"), 41);
     assert_eq!(rows(&core, &a, &mut s, "SELECT * FROM sf()").len(), 1);
     assert_eq!(rows(&core, &a, &mut s, "SELECT x FROM tf()").len(), 1);

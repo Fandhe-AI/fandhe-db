@@ -595,82 +595,100 @@ fn schema_scoped_table_matches_the_committed_world_or_is_closed() {
     }
 }
 
-/// 単一セッションの経路。DDL を流せる主体が `SET ROLE rb`（`BEGIN` の前）の後に、同じ Tx で DDL と後続文を流す
-/// （明示 Tx・拡張クエリ・暗黙 Tx）。基準は、DDL を autocommit で確定させた世界の同じ主体の応答。この主体は ACL を引かない
-/// ため（基準が成功を返すことを固定する）、旧付与が効く形は作れず、積む世界との一致（または `0A000`）だけを見る。
+/// 単一セッションの経路。運用者が `SET ROLE rb` で ACL の対象になり、同じセッションで DDL と後続文を流す。運用者権限は
+/// `SET ROLE` の間は外れる（Issue #4676）ので、旧付与が作り直した列に効きうるのは、DDL を積んでから切り替える形か、
+/// 切り替えた後に一度戻って DDL を積む形だけ。どちらも、旧付与で成功しないことを固定する。
 // tracked: #4354
 #[test]
-fn single_session_after_set_role_matches_the_committed_world_or_is_closed() {
-    #[derive(Clone, Copy, Debug)]
-    enum Entry {
-        Simple,
-        Ext,
-        Implicit,
-    }
-    fn set_role_session(core: &EngineCore) -> SessionState {
+fn single_session_with_set_role_never_applies_the_old_grant() {
+    /// 1 セッションの明示 Tx。最後の 1 本より前は必ず通り、最後の 1 本の応答を返す。
+    fn run(core: &EngineCore, extended: bool, steps: &[String]) -> String {
         let mut s = owner_for("alice");
-        core.execute_sql_in_session(&ctx("alice"), &mut s, "SET ROLE rb")
-            .unwrap_or_else(|e| panic!("SET ROLE: {e:?}"));
-        s
-    }
-    fn run(core: &EngineCore, entry: Entry, ddl: &[&str], sql: &str) -> String {
-        let mut s = set_role_session(core);
         let mut t = core.new_session_transaction();
-        let mut all: Vec<String> = ddl.iter().map(|d| fill(d, "t")).collect();
-        all.push(sql.to_string());
-        let out = match entry {
-            Entry::Implicit => {
-                let refs: Vec<&str> = all.iter().map(String::as_str).collect();
-                core.begin_implicit_transaction_for(&mut t, &s, &refs)
-                    .expect("begin implicit");
-                let mut last = String::new();
-                for q in &all {
-                    let r = tx(core, "alice", &mut s, &mut t, q);
-                    last = tag(&r);
-                    if r.is_err() {
-                        break;
-                    }
-                }
-                t.abort_implicit();
-                return last;
-            }
-            Entry::Simple | Entry::Ext => {
-                tx(core, "alice", &mut s, &mut t, "BEGIN").expect("begin");
-                let (last, head) = all.split_last().expect("non-empty");
-                for q in head {
-                    if let Err(e) = tx(core, "alice", &mut s, &mut t, q) {
-                        let _ = tx(core, "alice", &mut s, &mut t, "ROLLBACK");
-                        return format!("ddl failed: {}: {e}", e.wire_code());
-                    }
-                }
-                match entry {
-                    Entry::Ext => ext_tag(core, "alice", &mut s, &mut t, None, last, false),
-                    _ => tag(&tx(core, "alice", &mut s, &mut t, last)),
-                }
-            }
+        let (last, head) = steps.split_last().expect("non-empty");
+        for q in head {
+            step(core, "alice", &mut s, &mut t, q);
+        }
+        let out = if extended {
+            ext_tag(core, "alice", &mut s, &mut t, None, last, false)
+        } else {
+            tag(&tx(core, "alice", &mut s, &mut t, last))
         };
         let _ = tx(core, "alice", &mut s, &mut t, "ROLLBACK");
         out
     }
+    let own = |q: &str| q.to_string();
     for (name, ddl) in SCENARIOS {
         let w = World::new(&format!("setrole-{name}"), ddl, false);
-        for entry in [Entry::Simple, Entry::Ext, Entry::Implicit] {
-            for sql in [
-                "SELECT a FROM t",
-                "SELECT v FROM t",
-                "SELECT * FROM t",
-                "UPDATE t SET a = 1 WHERE id = 1",
-                "INSERT INTO t (id, a) VALUES (9, 3)",
-            ] {
-                let oracle = run(&w.oracle, entry, &[], sql);
-                if *name == "drop_add" && sql == "SELECT a FROM t" {
-                    // DDL を流せる主体は `SET ROLE` の後も ACL を引かない（所有者相当）。ACL を引く主体と DDL を積む主体は
-                    // 常に別セッションで、単一セッションの経路で旧付与が効く形は作れない。この前提が変わったら失敗する。
-                    assert_eq!(oracle, "ok SELECT 1 [7]", "{entry:?}");
-                }
-                let stacked = run(&w.stacked, entry, ddl, sql);
-                assert_matches_or_closed(&format!("{name} {entry:?} {sql}"), &oracle, &stacked);
+        let ddl: Vec<String> = ddl.iter().map(|d| fill(d, "t")).collect();
+        for extended in [false, true] {
+            // 切り替えた後は DDL を積めない。
+            let mut steps = vec![own("SET ROLE rb"), own("BEGIN"), ddl[0].clone()];
+            assert_eq!(
+                run(&w.stacked, extended, &steps),
+                "42501: permission denied",
+                "{name} ext={extended}"
+            );
+            // DDL を積んだ後は切り替えられない。
+            steps = vec![own("BEGIN")];
+            steps.extend(ddl.iter().cloned());
+            steps.push(own("SET ROLE rb"));
+            let got = run(&w.stacked, extended, &steps);
+            assert!(got.starts_with("0A000: "), "{name} ext={extended}: {got}");
+        }
+        for sql in [
+            "SELECT a FROM t",
+            "SELECT v FROM t",
+            "SELECT * FROM t",
+            "UPDATE t SET a = 1 WHERE id = 1",
+            "INSERT INTO t (id, a) VALUES (9, 3)",
+        ] {
+            // 切り替えた後に戻って DDL を積み、切り替えた時点の SAVEPOINT へ戻る。DDL も取り消されているので、応答は
+            // DDL の無い世界の `rb` と同じ（または固定文言で閉じる）。
+            for (extended, route) in [(false, Route::Simple), (true, Route::ExtAfter)] {
+                let mut steps = vec![
+                    own("BEGIN"),
+                    own("SET ROLE rb"),
+                    own("SAVEPOINT a"),
+                    own("RESET ROLE"),
+                ];
+                steps.extend(ddl.iter().cloned());
+                steps.extend([own("ROLLBACK TO a"), own(sql)]);
+                let got = run(&w.stacked, extended, &steps);
+                let mut rb = subject_for("alice");
+                let mut t = w.stacked.new_session_transaction();
+                step(&w.stacked, "alice", &mut rb, &mut t, "BEGIN");
+                let want = match route {
+                    Route::Simple => tag(&tx(&w.stacked, "alice", &mut rb, &mut t, sql)),
+                    _ => ext_tag(&w.stacked, "alice", &mut rb, &mut t, None, sql, false),
+                };
+                let _ = tx(&w.stacked, "alice", &mut rb, &mut t, "ROLLBACK");
+                assert_matches_or_closed(&format!("{name} {route:?} undone {sql}"), &want, &got);
             }
+            // 暗黙 Tx で DDL・切り替え・後続文を並べた形。基準は DDL を確定させた世界の `rb`。
+            let mut all = ddl.clone();
+            all.extend([own("SET ROLE rb"), own(sql)]);
+            let refs: Vec<&str> = all.iter().map(String::as_str).collect();
+            let mut s = owner_for("alice");
+            let mut t = w.stacked.new_session_transaction();
+            w.stacked
+                .begin_implicit_transaction_for(&mut t, &s, &refs)
+                .expect("begin implicit");
+            let mut got = String::new();
+            for q in &refs {
+                let r = tx(&w.stacked, "alice", &mut s, &mut t, q);
+                got = tag(&r);
+                if r.is_err() {
+                    break;
+                }
+            }
+            t.abort_implicit();
+            let mut rb = subject_for("alice");
+            let mut t = w.oracle.new_session_transaction();
+            step(&w.oracle, "alice", &mut rb, &mut t, "BEGIN");
+            let want = tag(&tx(&w.oracle, "alice", &mut rb, &mut t, sql));
+            let _ = tx(&w.oracle, "alice", &mut rb, &mut t, "ROLLBACK");
+            assert_matches_or_closed(&format!("{name} implicit {sql}"), &want, &got);
         }
     }
 }
