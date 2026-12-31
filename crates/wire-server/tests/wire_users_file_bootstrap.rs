@@ -387,3 +387,84 @@ fn http_session_issue_authenticates_against_the_catalog() {
     assert!(!rejected.contains(TENANT));
     assert!(post("pw-changed").starts_with("HTTP/1.1 200"));
 }
+
+/// 初期ロールが所有するビューの本文は、`SET ROLE` で所有者へ切り替えて `LOCK TABLE` しても、初期ロールの権限で判定する
+/// （`REFRESH` と同じ。SQL-39・SQL-40 のポインタ。Issue #4675）。切り替えた主体が直接触れる表には全権限が付かず、
+/// 初期ロールでない所有者へ切り替えても許可は増えない。
+#[test]
+fn views_owned_by_a_bootstrap_role_are_locked_like_they_are_refreshed() {
+    let f = Fixture::new("lock-owner");
+    let rows: [(&str, &[u8]); 3] = [("ops", b"pw-ops"), ("dev", b"pw-dev"), ("mem", b"pw-mem")];
+    let b = f.boot(&rows, &["ops"]);
+    let mut ops = ready(login(b.addr, "ops", b"pw-ops"));
+    for sql in [
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, n BIGINT)",
+        "CREATE VIEW bv AS SELECT id, n FROM t",
+        "CREATE MATERIALIZED VIEW bm AS SELECT id, n FROM t",
+        "CREATE VIEW pv AS SELECT id, n FROM t",
+        "CREATE ROLE plain",
+        "GRANT dev TO mem",
+        "GRANT plain TO mem",
+        "GRANT plain TO ops",
+        "GRANT plain TO dev",
+        "ALTER VIEW bv OWNER TO dev",
+        "ALTER MATERIALIZED VIEW bm OWNER TO dev",
+        "ALTER VIEW pv OWNER TO plain",
+    ] {
+        assert_eq!(simple_query(&mut ops, sql), None, "{sql}");
+    }
+    let mut mem = ready(login(b.addr, "mem", b"pw-mem"));
+    let mut dev = ready(login(b.addr, "dev", b"pw-dev"));
+    let (lock_bv, lock_t, lock_pv) = ("LOCK TABLE bv", "LOCK TABLE t", "LOCK TABLE pv");
+    let refresh = "REFRESH MATERIALIZED VIEW bm";
+    let update = "UPDATE bv SET n = 1 WHERE id = 1";
+    let mut run = |who: &str, role: Option<&str>, cases: &[(&str, &str)]| {
+        let stream = match who {
+            "mem" => &mut mem,
+            "dev" => &mut dev,
+            _ => &mut ops,
+        };
+        let mut bad = Vec::new();
+        for (sql, want) in cases {
+            assert_eq!(simple_query(stream, "BEGIN"), None);
+            if let Some(role) = role {
+                let sql = format!("SET ROLE {role}");
+                assert_eq!(simple_query(stream, &sql), None, "{who} {sql}");
+            }
+            let got = simple_query(stream, sql).unwrap_or_else(|| "ok".to_string());
+            if got != *want {
+                bad.push(format!("{who} as {role:?}: {sql}: got {got}, want {want}"));
+            }
+            assert_eq!(simple_query(stream, "ROLLBACK"), None);
+        }
+        bad
+    };
+    let mut bad = run(
+        "mem",
+        Some("dev"),
+        &[
+            (lock_bv, "ok"),
+            ("SELECT id FROM bv", "ok"),
+            (update, "ok"),
+            (refresh, "ok"),
+            (lock_t, "42501"),
+            ("SELECT id FROM t", "42501"),
+        ],
+    );
+    bad.extend(run(
+        "dev",
+        None,
+        &[
+            (lock_bv, "ok"),
+            ("SELECT id FROM bv", "ok"),
+            (update, "ok"),
+            (refresh, "ok"),
+            (lock_t, "ok"),
+            (lock_pv, "42501"),
+        ],
+    ));
+    for who in ["mem", "dev", "ops"] {
+        bad.extend(run(who, Some("plain"), &[(lock_pv, "42501")]));
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}

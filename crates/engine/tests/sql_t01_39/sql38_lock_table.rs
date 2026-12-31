@@ -194,15 +194,20 @@ fn outside_transaction_is_25p01_and_failed_state_is_25p02() {
 }
 
 #[test]
-fn missing_view_and_malformed_names_are_rejected() {
+fn missing_matview_and_malformed_names_are_rejected() {
     let (core, _g) = new_core("sql38-lock-names");
     ddl(&core, "alice", "CREATE TABLE t (id BIGINT PRIMARY KEY)");
-    ddl(&core, "alice", "CREATE VIEW v AS SELECT id FROM t");
+    ddl(
+        &core,
+        "alice",
+        "CREATE MATERIALIZED VIEW mv AS SELECT id FROM t",
+    );
     let cases = [
         ("LOCK TABLE nosuch", "42P01"),
         ("LOCK TABLE t, nosuch", "42P01"),
         ("LOCK TABLE nosuch, t", "42P01"),
-        ("LOCK TABLE v", "42809"),
+        ("LOCK TABLE mv", "42809"),
+        ("LOCK TABLE t, mv", "42809"),
         ("LOCK TABLE IN SHARE MODE", "42601"),
         ("LOCK TABLE t IN BOGUS MODE", "42601"),
         ("LOCK TABLE t IN SHARE", "42601"),

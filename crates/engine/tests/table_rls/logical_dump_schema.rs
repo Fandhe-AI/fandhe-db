@@ -220,6 +220,40 @@ fn assert_round_trip(label: &str, tenant: &str, setup: &[&str]) -> Vec<(DdlSecti
     first
 }
 
+/// 集計の `FILTER` の入れ子の内側の表は、ビューの依存先に記録しない。以前の版のダンプには、内側の表がもう無いビューと、
+/// 名前順で後ろのビューを内側で読むビューがあり、どちらもそのまま復元できる。
+#[test]
+fn views_with_nested_filters_restore_from_an_older_dump() {
+    let nested = |inner: &str| {
+        format!(
+            "SELECT count(*) FILTER (WHERE id = (SELECT count(*) FILTER (WHERE id IN \
+             (SELECT id FROM {inner})) FROM other)) AS c FROM t"
+        )
+    };
+    let older: Vec<(DdlSection, String)> = [
+        "CREATE TABLE other (id BIGINT PRIMARY KEY)".to_string(),
+        "CREATE TABLE t (id BIGINT PRIMARY KEY)".to_string(),
+        format!("CREATE VIEW a_gone AS {}", nested("gone")),
+        format!("CREATE VIEW b_later AS {}", nested("z_ids")),
+        "CREATE VIEW z_ids AS SELECT id FROM t".to_string(),
+    ]
+    .map(|sql| (DdlSection::PreData, sql))
+    .into();
+    let p1 = unique_db_path("dump-nested-filter-src");
+    let _g1 = CleanupGuard(p1.clone());
+    let p2 = unique_db_path("dump-nested-filter-dst");
+    let _g2 = CleanupGuard(p2.clone());
+    let src = open_core(&p1);
+    replay(&src, "alice", &older);
+    let scope = SchemaDdlScope::shared_and_tenant("alice");
+    let first = dump(&src, &scope).expect("dump");
+    let views = first.iter().filter(|(_, s)| s.contains("VIEW")).count();
+    assert!(views >= 3, "{first:?}");
+    let dst = open_core(&p2);
+    replay(&dst, "alice", &first);
+    assert_eq!(first, dump(&dst, &scope).expect("dump again"));
+}
+
 #[test]
 fn every_column_type_and_default_form_round_trips() {
     let dump = assert_round_trip(

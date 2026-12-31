@@ -1,18 +1,18 @@
 //! `LOCK [TABLE] ...` の構文検証（SQL-38・Issue #1958）。
 //!
-//! 責務境界: トークン列の構造だけを検証して [`ValidatedLockTable`] を作る。カタログ照会（表の存在確認）と
+//! 責務境界: トークン列の構造だけを検証して [`ValidatedLockTable`] を作る。カタログ照会（存在と権限の判定）と
 //! 実行（writer 取得）は `core.rs` が担う（`DECLARE` と同じ設計。トランザクション外の判定〔`25P01`〕を
 //! 名前の解決より先にするため、ここではカタログを引かない）。
 //!
 //! 単一ライタ（TABLE-3）のため 8 種のロックモードと表・行の粒度は区別せず、いずれも「トランザクションの
-//! writer を取得して終了まで保持する」ことに写す（`docs/design/explicit-transaction.md`）。モードは
-//! Describe・デバッグ・将来の拡張のために保持する。受信 SQL 由来のトークン列を扱うため、添字アクセス・
+//! writer を取得して終了まで保持する」ことに写す（`docs/design/explicit-transaction.md`）。モードで変わるのは
+//! 必要な権限だけ（`sql/privilege_gate/lock.rs`。Issue #4675）。受信 SQL 由来のトークン列を扱うため、添字アクセス・
 //! `unwrap` は使わない。
 
 use crate::sql::allowlist::SqlSurfaceError;
 use crate::sql::lexer::Token;
 
-/// `LOCK TABLE` のロックモード 8 種（SQL-38。実行では区別しない）。
+/// `LOCK TABLE` のロックモード 8 種（SQL-38。必要な権限だけが変わり、取る占有は同じ）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LockMode {
     /// `ACCESS SHARE`
@@ -40,7 +40,7 @@ pub enum LockMode {
 pub struct ValidatedLockTable {
     /// 対象の表名（文中の順・重複除去済み。解決器が内部キーへ置き換え済みの名前を含む）。
     pub table_names: Vec<String>,
-    /// ロックモード（実行では区別しない）。
+    /// ロックモード（必要な権限を決める）。
     pub mode: LockMode,
     /// `NOWAIT` 指定（他セッションが writer を保持していれば待たずに `55P03`）。
     pub nowait: bool,
