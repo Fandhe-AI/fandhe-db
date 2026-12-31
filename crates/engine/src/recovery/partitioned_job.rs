@@ -30,6 +30,7 @@ use crate::policy::PolicyContext;
 use crate::recovery::content_hash::ContentHash;
 use crate::recovery::ledger::LedgerRecordError;
 use crate::recovery::required_op_id::OperationId;
+use crate::sql::row_policy::PolicyAriths;
 use crate::storage::rowid::{row_key, RowId};
 use crate::storage::StorageError;
 
@@ -379,6 +380,8 @@ pub(crate) enum ResendDecision {
         fixed_time: Option<i64>,
         /// 記録上、トリガの別表書き込みが commit 済みか（件数 0 でも副作用の有無を復元する）。
         trigger_effects: bool,
+        /// 中断までのチャンクに適用されたポリシーの計算の版の組（Issue #4647）。
+        policy_ariths: PolicyAriths,
     },
     /// 取り消し済み（ハッシュ一致）。`committed` は取り消し時点の commit 済み件数。
     Cancelled { committed: u64 },
@@ -406,9 +409,9 @@ pub(crate) fn classify_resend(
     let Some(record) = record else {
         return ResendDecision::Fresh;
     };
-    if !hash.matches(record.hash()) {
+    let Some(policy_ariths) = hash.recorded_policy_ariths(record.hash()) else {
         return ResendDecision::ContentMismatch;
-    }
+    };
     match record {
         JobRecord::Running {
             fixed_time: None, ..
@@ -424,6 +427,7 @@ pub(crate) fn classify_resend(
             processed: *processed,
             fixed_time: *fixed_time,
             trigger_effects: *trigger_effects,
+            policy_ariths,
         },
         JobRecord::Cancelled { committed, .. } => ResendDecision::Cancelled {
             committed: *committed,
@@ -682,6 +686,40 @@ fn record_chunk_progress_impl(
             Ok(ChunkCommitOutcome::Updated)
         }
         Some(_) => Err(PartitionedJobError::StateConflict),
+    }
+}
+
+/// `Running` の記録のハッシュを `from` から `to` へ差し替える（同じ文の、ポリシーの計算の版の組だけが違うハッシュ。
+/// Issue #4647）。分割実行が、組の変わったチャンクと、文のハッシュで台帳へ書く完了の直前に使う。記録が無い・`from` と
+/// 一致しないときは拒否する。
+pub(crate) fn rehash_running_in_txn(
+    txn: &redb::WriteTransaction,
+    key: &JobKey<'_>,
+    from: &ContentHash,
+    to: &ContentHash,
+) -> Result<(), PartitionedJobError> {
+    if from == to {
+        return Ok(());
+    }
+    match lookup_in_write_txn(txn, key)? {
+        Some(JobRecord::Running {
+            hash,
+            cursor,
+            processed,
+            fixed_time,
+            trigger_effects,
+        }) if from.matches(&hash) => write_record(
+            txn,
+            key,
+            &JobRecord::Running {
+                hash: *to.as_bytes(),
+                cursor,
+                processed,
+                fixed_time,
+                trigger_effects,
+            },
+        ),
+        _ => Err(PartitionedJobError::StateConflict),
     }
 }
 
@@ -1358,7 +1396,8 @@ mod tests {
                 trigger_effects: false,
                 cursor: rid(5),
                 processed: 2,
-                fixed_time: Some(123)
+                fixed_time: Some(123),
+                policy_ariths: PolicyAriths::Float,
             }
         );
         assert_eq!(
@@ -1372,7 +1411,8 @@ mod tests {
                 trigger_effects: false,
                 cursor: rid(5),
                 processed: 2,
-                fixed_time: None
+                fixed_time: None,
+                policy_ariths: PolicyAriths::Float,
             }
         );
     }
@@ -2243,6 +2283,7 @@ mod tests {
                 cursor: rid(5),
                 processed: 2,
                 fixed_time: None,
+                policy_ariths: PolicyAriths::Float,
             }
         );
         assert_eq!(

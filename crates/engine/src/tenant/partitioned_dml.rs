@@ -28,6 +28,7 @@ use crate::recovery::partitioned_job::{
 };
 use crate::sql::parser::PartitionedDmlLimits;
 use crate::sql::privilege_gate::write::RelationPrivilegeRecheck;
+use crate::sql::row_policy::PolicyAriths;
 use crate::storage::rowid::{split_row_key, RowId};
 
 /// 分割実行の正常終了。
@@ -226,6 +227,8 @@ struct JobState {
     has_record: bool,
     /// 最初のチャンクか（再送判定を行うのは最初のチャンクだけ）。
     first_chunk: bool,
+    /// この実行のチャンクに適用されたポリシーの計算の版の組（Issue #4647）。まだ 1 回も解決していなければ `None`。
+    policy_ariths: Option<PolicyAriths>,
 }
 
 fn w<E>(e: impl Into<TenantWriteError>) -> PartitionedStopCause<E> {
@@ -373,6 +376,7 @@ fn run_partitioned<E>(
         side_effects_committed: false,
         has_record: false,
         first_chunk: true,
+        policy_ariths: None,
     };
     let result = chunk_loop(
         storage,
@@ -463,7 +467,7 @@ fn chunk_loop<E>(
             ..
         }) = partitioned_job::lookup_in_read_txn(&read_txn, &key).map_err(map_job_err)?
         {
-            if hash.matches(&stored) {
+            if hash.recorded_policy_ariths(&stored).is_some() {
                 state.processed = processed;
                 // 件数が 0 でも、記録にトリガの別表書き込みの印があれば副作用は commit 済み。
                 // 印のない 0 件の記録（実行時間の上限による停止点）は副作用ゼロのまま（Issue #3283）。
@@ -569,6 +573,8 @@ fn chunk_loop<E>(
             crate::trigger::plan::reject_statement_triggers(plan).map_err(w)?;
         }
 
+        // これまでのチャンクのポリシーの計算の版の組。記録のハッシュに畳み込んである（Issue #4647）。
+        let mut previous_ariths = state.policy_ariths.unwrap_or(PolicyAriths::None);
         // ジョブ記録の照合。最初のチャンクは再送判定、以降はメモリ上の状態との一致確認。
         let record = partitioned_job::lookup_in_write_txn(&write_txn, &key).map_err(map_job_err)?;
         if state.first_chunk {
@@ -595,7 +601,9 @@ fn chunk_loop<E>(
                     processed,
                     fixed_time: recorded_time,
                     trigger_effects,
+                    policy_ariths,
                 } => {
+                    previous_ariths = policy_ariths;
                     // 呼び出し元が束縛に使った固定時刻は、ジョブ開始時に永続化した値と一致する
                     // こと（事前読み込みから本 txn までの間の記録の変化を検出する。設計 D6）。
                     if recorded_time != fixed_time {
@@ -629,7 +637,7 @@ fn chunk_loop<E>(
                     }),
                     true,
                 ) => {
-                    hash.matches(stored)
+                    hash.with_policy_ariths(previous_ariths).matches(stored)
                         && Some(*cursor) == state.cursor
                         && *processed == state.processed
                         && *stored_time == fixed_time
@@ -673,6 +681,20 @@ fn chunk_loop<E>(
             },
         )
         .map_err(w)?;
+        // 1 つの文（再送で再開したものを含む）の中で、ポリシーの計算を混ぜない（Issue #4647）。途中で作り直されて版が
+        // 変わったら、このチャンクを捨てて止める。
+        let next_ariths = policy.as_ref().map_or(PolicyAriths::None, |p| p.ariths());
+        let Some(ariths) = previous_ariths.followed_by(next_ariths) else {
+            if state.policy_ariths.is_none() {
+                // 再送の最初のチャンク: 続きは実行できない。内容の異なる再送と同じく、この要求は何も書いていない。
+                state.processed = 0;
+                state.side_effects_committed = false;
+            }
+            return Err(w(TenantWriteError::OperationIdContentMismatch));
+        };
+        state.policy_ariths = Some(ariths);
+        let recorded_hash = hash.with_policy_ariths(previous_ariths);
+        let job_hash = hash.with_policy_ariths(ariths);
         let scan = scan_chunk(
             &write_txn,
             table,
@@ -853,6 +875,12 @@ fn chunk_loop<E>(
                 run_time_limit_reached(limits.max_run_time, limits.chunk_interval, started, clock())
             });
 
+        // 台帳と完了の記録は文のハッシュ、実行中の記録は組を畳み込んだハッシュで書く。
+        if state.has_record {
+            let to = if exhausted { hash } else { &job_hash };
+            partitioned_job::rehash_running_in_txn(&write_txn, &key, &recorded_hash, to)
+                .map_err(map_job_err)?;
+        }
         let completed_total = if exhausted {
             Some(
                 partitioned_job::complete_with_fixed_time_in_txn(
@@ -881,7 +909,7 @@ fn chunk_loop<E>(
             match record_progress(
                 &write_txn,
                 &key,
-                hash,
+                &job_hash,
                 rows_changed,
                 cursor,
                 limits.interrupted_record_limit.get(),

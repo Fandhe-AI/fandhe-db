@@ -746,3 +746,188 @@ fn jobs_interrupted_before_integer_conditions_are_not_resumed() {
     );
     assert!(remaining(&core).is_empty());
 }
+
+/// `docs` のポリシーを、式の無い許可ポリシー 1 件と、`kinds` の版（`F` は倍精度、`T` は型付きの計算）ごとの制限ポリシーに
+/// 作り直す。新しい定義の既定に依存しないよう、論理ダンプの復元の入口で版を指定する。
+fn replace_policies(core: &EngineCore, tenant: &str, kinds: &str) {
+    use crate::catalog::ddl_export::restore_directive::ArithmeticDirectives;
+    use crate::core::RestoredArithmetic;
+    let mut session = SessionState::default();
+    session.allow_ddl();
+    let mut run = |sql: &str| {
+        core.execute_sql_in_session(&ctx(tenant), &mut session, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    };
+    run("ALTER TABLE docs ENABLE ROW LEVEL SECURITY");
+    for name in ["base", "p_F", "p_T"] {
+        run(&format!("DROP POLICY IF EXISTS \"{name}\" ON docs"));
+    }
+    run("CREATE POLICY base ON docs");
+    for kind in kinds.chars() {
+        let target = format!("POLICY \"p_{kind}\" ON TABLE \"docs\"");
+        let mut directives = ArithmeticDirectives::default();
+        match kind {
+            'F' => directives.push(&format!("RESTORE ARITHMETIC FLOAT FOR {target}")),
+            _ => directives.push_typed(&format!("-- @typed {target}")),
+        }
+        .expect("directive");
+        core.restore_definition(
+            &ctx(tenant),
+            &mut session,
+            &format!("CREATE POLICY \"p_{kind}\" ON docs AS RESTRICTIVE USING (n / 2 >= 0)"),
+            RestoredArithmetic::Declared(&directives),
+        )
+        .unwrap_or_else(|e| panic!("{kind}: {e}"));
+    }
+}
+
+/// 分割実行の途中でポリシーが作り直され、式の計算の版が変わったら止める。版の違うポリシーが並ぶこと自体・同じ版での
+/// 作り直し・式を持つポリシーの追加と削除は止めない（Issue #4647）。
+#[test]
+fn policy_arithmetic_never_changes_within_one_job() {
+    for (before, steps, stops_after) in [
+        ("F", &["F", "F"][..], None),
+        ("T", &["T", "T"], None),
+        ("FT", &["FT", "FT"], None),
+        ("", &["T", "T"], None),
+        ("", &["", "F"], None),
+        ("T", &["", "T"], None),
+        ("F", &["T", "T"], Some(1)),
+        ("T", &["F", "F"], Some(1)),
+        ("F", &["FT", "FT"], Some(1)),
+        ("FT", &["T", "T"], Some(1)),
+        ("", &["F", "T"], Some(2)),
+        // 式を評価しないチャンクを挟んでも、前の版を忘れない。
+        ("F", &["", "T"], Some(2)),
+    ] {
+        let what = format!("{before:?} -> {steps:?}");
+        let (core, _g) = new_core("partitioned-policy-arith", limits(4, 4));
+        let rows: Vec<(u64, &str)> = (1..=6).map(|i| (i, "x")).collect();
+        seed(&core, "t1", &rows);
+        replace_policies(&core, "t1", before);
+        let mut hook = |chunk: usize| {
+            if let Some(kinds) = steps.get(chunk.saturating_sub(1)) {
+                replace_policies(&core, "t1", kinds);
+            }
+        };
+        let got = drive_delete(&core, "t1", JOB, &mut hook);
+        let left = rows_direct(core.storage_for_test(), "t1").len();
+        match stops_after {
+            None => {
+                let total = u64::try_from(rows.len()).expect("count");
+                match got {
+                    Ok(PartitionedDmlOutcome::Completed { total_rows }) => {
+                        assert_eq!(total_rows, total, "{what}");
+                    }
+                    Err(e) => panic!("{what}: {:?}", e.cause),
+                }
+                assert_eq!(left, 0, "{what}");
+                // 台帳と完了の記録は文のハッシュなので、後からポリシーを変えても再送は重複になる。
+                replace_policies(&core, "t1", "F");
+                let again = drive_delete(&core, "t1", JOB, &mut |_| {});
+                assert!(
+                    matches!(
+                        again.map_err(|e| e.cause),
+                        Err(PartitionedStopCause::Write(
+                            TenantWriteError::DuplicateOperationId
+                        ))
+                    ),
+                    "{what}"
+                );
+            }
+            Some(chunks) => {
+                let failure = got.map(|_| ()).expect_err(&what);
+                assert!(
+                    matches!(
+                        failure.cause,
+                        PartitionedStopCause::Write(TenantWriteError::OperationIdContentMismatch)
+                    ),
+                    "{what}: {:?}",
+                    failure.cause
+                );
+                let done = chunks * CHUNK;
+                assert_eq!(failure.committed_total, done as u64, "{what}");
+                assert_eq!(left, rows.len() - done, "{what}");
+            }
+        }
+    }
+}
+
+/// 中断した分割実行の再送も同じ文の続きなので、中断の後に計算の版が変わっていたら、何も書かずに `22023` で拒否する。
+/// 式を評価していなかったジョブは、どちらの版でも続けられる（Issue #4647）。
+#[test]
+fn resumed_job_keeps_the_policy_arithmetic_it_started_with() {
+    for (before, after, resumes) in [
+        ("F", "F", true),
+        ("T", "T", true),
+        ("FT", "FT", true),
+        ("", "T", true),
+        ("", "F", true),
+        ("T", "", true),
+        ("F", "T", false),
+        ("T", "F", false),
+        ("FT", "T", false),
+    ] {
+        let what = format!("{before:?} -> {after:?}");
+        let (core, _g) = new_core("partitioned-policy-resume", limits(4, 4));
+        let rows: Vec<(u64, &str)> = (1..=6).map(|i| (i, "x")).collect();
+        seed(&core, "t1", &rows);
+        replace_policies(&core, "t1", before);
+        // 1 チャンク目を commit した後で中断する。
+        let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drive_delete(&core, "t1", JOB, &mut |_| panic!("interrupted"))
+        }));
+        assert!(stopped.is_err(), "{what}");
+        assert_eq!(cursor_of(core.storage_for_test(), "t1", JOB), 2, "{what}");
+        replace_policies(&core, "t1", after);
+        let got = drive_delete(&core, "t1", JOB, &mut |_| {});
+        let left = rows_direct(core.storage_for_test(), "t1").len();
+        if resumes {
+            assert!(
+                matches!(
+                    got.map_err(|e| e.cause),
+                    Ok(PartitionedDmlOutcome::Completed { total_rows: 6 })
+                ),
+                "{what}"
+            );
+            assert_eq!(left, 0, "{what}");
+            continue;
+        }
+        let failure = got.map(|_| ()).expect_err(&what);
+        assert!(
+            matches!(
+                failure.cause,
+                PartitionedStopCause::Write(TenantWriteError::OperationIdContentMismatch)
+            ),
+            "{what}: {:?}",
+            failure.cause
+        );
+        // 再送を促す部分完了（`VD001`）にしない。
+        assert_eq!(failure.committed_total, 0, "{what}");
+        assert!(!failure.side_effects_committed, "{what}");
+        assert_eq!(left, 4, "{what}");
+        // 元の版へ戻せば続けられる。
+        replace_policies(&core, "t1", before);
+        drive_delete(&core, "t1", JOB, &mut |_| {})
+            .unwrap_or_else(|e| panic!("{what}: {:?}", e.cause));
+    }
+}
+
+/// 組を記録していなかった版の記録（文のハッシュのまま）は倍精度のジョブとして読み、型付きの計算では再開しない。
+#[test]
+fn jobs_recorded_without_a_policy_mark_are_read_as_float() {
+    use crate::sql::row_policy::PolicyAriths::{Float, Mixed, None as NoExpr, Typed};
+    let hash = content_hash_for(b"statement");
+    let other = content_hash_for(b"another statement");
+    assert_eq!(hash.with_policy_ariths(Float), hash);
+    let mut seen = Vec::new();
+    for ariths in [Float, NoExpr, Typed, Mixed] {
+        let stored = hash.with_policy_ariths(ariths);
+        assert_eq!(hash.recorded_policy_ariths(stored.as_bytes()), Some(ariths));
+        assert_eq!(other.recorded_policy_ariths(stored.as_bytes()), None);
+        assert!(!seen.contains(&stored));
+        seen.push(stored);
+    }
+    assert_eq!(Float.followed_by(Typed), None);
+    assert_eq!(Float.followed_by(NoExpr), Some(Float));
+}

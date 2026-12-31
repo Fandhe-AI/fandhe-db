@@ -67,12 +67,58 @@ impl PolicyCmd {
     }
 }
 
+/// 文に適用されるポリシーの式の、計算の版の組（Issue #4647）。複数のチャンクに分けて commit する分割 DML が、途中で
+/// ポリシーを作り直されて 1 つの文の中で計算が変わるのを見つけるために使う。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PolicyAriths {
+    /// 式を持つポリシーが適用されない。
+    None,
+    /// 倍精度だけ。
+    Float,
+    /// 型付きの計算だけ。
+    Typed,
+    /// 両方（版の違うポリシーが同じ表に並ぶ、正当な状態）。
+    Mixed,
+}
+
+impl PolicyAriths {
+    /// `defs` のうち `commands` の層で評価される定義の組。`WITH CHECK` だけを持つ定義も数える（版は 1 件で 1 つ）。
+    fn of(defs: &[PolicyDef], commands: &[PolicyCommand]) -> Self {
+        use crate::sql::udf_call::ExprArith;
+        let has = |arith| {
+            defs.iter().any(|d| {
+                d.arith == arith
+                    && (d.using_sql.is_some() || d.check_sql.is_some())
+                    && (d.command == PolicyCommand::All || commands.contains(&d.command))
+            })
+        };
+        match (has(ExprArith::Float), has(ExprArith::Typed)) {
+            (false, false) => Self::None,
+            (true, false) => Self::Float,
+            (false, true) => Self::Typed,
+            (true, true) => Self::Mixed,
+        }
+    }
+
+    /// 前のチャンクまでの組 `self` に、次のチャンクの組 `next` を続けた結果。式を評価しなかったチャンクはどの組とも
+    /// 混ざらない。計算が変わる組み合わせは `None`（呼び出し元は拒否する）。
+    pub(crate) fn followed_by(self, next: Self) -> Option<Self> {
+        match (self, next) {
+            (a, Self::None) => Some(a),
+            (Self::None, b) => Some(b),
+            (a, b) if a == b => Some(a),
+            _ => None,
+        }
+    }
+}
+
 /// 束縛済みの利用者ポリシー（1 文・1 表・1 テナント分）。各層は 1 本の連言へ畳み済みで、全層を満たした
 /// 行だけが通る。層が 1 つでも「適用される PERMISSIVE なし」なら全行拒否。
 #[derive(Debug)]
 pub(crate) struct BoundRowPolicy {
     deny_all: bool,
     layers: Vec<BoundConjunction>,
+    ariths: PolicyAriths,
 }
 
 /// ポリシー段が行のデコードへ求める列・embedding。
@@ -122,6 +168,11 @@ impl BoundRowPolicy {
             }
         }
         Ok(true)
+    }
+
+    /// 適用されるポリシーの計算の版の組。
+    pub(crate) fn ariths(&self) -> PolicyAriths {
+        self.ariths
     }
 
     /// 全行を拒否するポリシーか（テスト・計画判定用）。
@@ -265,7 +316,11 @@ pub(crate) fn resolve_row_policy<R: ReadSource>(
     if deny_all {
         layers.clear();
     }
-    Ok(Some(BoundRowPolicy { deny_all, layers }))
+    Ok(Some(BoundRowPolicy {
+        deny_all,
+        layers,
+        ariths: PolicyAriths::of(&defs, &cmd.layers()),
+    }))
 }
 
 #[cfg(test)]

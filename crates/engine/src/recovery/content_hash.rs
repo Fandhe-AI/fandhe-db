@@ -21,6 +21,7 @@
 
 use crate::crypto::sha256::Sha256;
 use crate::row_codec::Value;
+use crate::sql::row_policy::PolicyAriths;
 #[cfg(test)]
 use crate::storage::{encode_row, RowInput};
 use crate::storage::{StorageError, Visibility};
@@ -43,6 +44,36 @@ impl ContentHash {
         &self.0 == stored
     }
 
+    /// 分割実行の実行中の記録に書くハッシュ。適用されるポリシーの計算の版の組を文のハッシュへ畳み込み、記録の形式を
+    /// 変えずに、再送が別の計算で続きを実行するのを見つける（Issue #4647）。`Float` は文のハッシュのままで、組を
+    /// 記録していなかった頃の記録もこれとして読む（その頃のポリシーは倍精度でだけ計算していた）。
+    pub(crate) fn with_policy_ariths(&self, ariths: PolicyAriths) -> Self {
+        let mark: u8 = match ariths {
+            PolicyAriths::Float => return *self,
+            PolicyAriths::None => 0,
+            PolicyAriths::Typed => 1,
+            PolicyAriths::Mixed => 2,
+        };
+        let mut b = Vec::with_capacity(POLICY_ARITHS_TAG.len() + self.0.len() + 1);
+        b.extend_from_slice(POLICY_ARITHS_TAG);
+        b.extend_from_slice(&self.0);
+        b.push(mark);
+        ContentHash(crate::crypto::sha256::digest(&b))
+    }
+
+    /// 分割実行の記録のハッシュ `stored` が同じ文のものなら、記録した計算の版の組を返す
+    /// （[`Self::with_policy_ariths`] の逆引き）。違う文なら `None`。
+    pub(crate) fn recorded_policy_ariths(&self, stored: &[u8; 32]) -> Option<PolicyAriths> {
+        [
+            PolicyAriths::Float,
+            PolicyAriths::None,
+            PolicyAriths::Typed,
+            PolicyAriths::Mixed,
+        ]
+        .into_iter()
+        .find(|a| self.with_policy_ariths(*a).matches(stored))
+    }
+
     /// `ledger.rs` の単体テスト専用: 任意バイト列から直接構成する（`RowInput`/
     /// `TableSchema` を用意せずに「内容の違いで異なるハッシュになる」ことだけを
     /// 検証したいケース向け）。本番経路（`for_insert` 等）は使わない。
@@ -56,6 +87,9 @@ impl ContentHash {
 /// （バージョン番号を含み、将来レイアウトを変更する場合は新タグへ切り替える）。
 // プロジェクト名変更（vector-db → fandhe-db）後も値を固定する。永続化済みデータの整合性検証に使う識別子でありブランド名ではないため、変更すると既存 redb の recovery が不整合判定される。
 const DOMAIN_TAG: &[u8] = b"vector-db/op_ledger/content_hash/v1";
+
+/// [`ContentHash::with_policy_ariths`] のドメイン分離タグ。
+const POLICY_ARITHS_TAG: &[u8] = b"fandhe-db/partitioned_job/policy_ariths/v1";
 
 /// 型注釈つき UDF 定義の件数フィールドに立てる識別ビット（SQL-66 (1)・Issue #1915）。
 /// 型なし定義の件数は `MAX_UDF_PARAMS` 以下で最上位ビットは立たない。

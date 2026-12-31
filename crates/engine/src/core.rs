@@ -26880,7 +26880,7 @@ impl EngineCore {
                         hash: stored,
                         fixed_time,
                         ..
-                    })) if hash.matches(&stored) => fixed_time,
+                    })) if hash.recorded_policy_ariths(&stored).is_some() => fixed_time,
                     Ok(_) => None,
                     Err(_) => {
                         return Err(crate::sql::allowlist::SqlSurfaceError::Internal {
