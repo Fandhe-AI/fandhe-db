@@ -10,7 +10,7 @@
 ### Changed
 
 - JOIN を含む `SELECT` の `WHERE` の最上位の `AND` の要素で、定数 `true` と `<列> = NULL` を受理した（Issue #4532・SQL-67 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P9 の実装（#4532）」）。引用付きの `"true"`・`"false"`・`"null"` は列参照のまま。公開 API の変更はない。
-  BREAKING CHANGE: この位置の裸の `true`・`false`・`<列> = null` は、参照する表に `true`・`false`・`null` という名前の列があるか、文に引用付き・`AS` の直後の 3 語があるか、ビューを参照する文では `42703` になる（これまで列を読んでいた形を含む）。
+  BREAKING CHANGE: この位置の裸の `true`・`false`・`<列> = null` は、参照する表・ビューの公開する列に `true`・`false`・`null` という名前の列があるか、文に引用付き・`AS` の直後・列の別名の並びの 3 語があるか、参照するビューの列を確かめられない文では `42703` になる（これまで列を読んでいた形を含む）。
   BREAKING CHANGE: これらの定数を含む文は `42703` から結果を返すようになる。
 - `--ddl-allowed-users` のユーザーが `SET ROLE` で別のロールに切り替えている間は、元の権限ではなく切り替え先のロールの権限で判定する（Issue #4676・SQL-39・SQL-40・SQL-23・RLS-12 ポインタ。[role-privilege-model.md](docs/design/role-privilege-model.md)「Issue #4676 実装記録」）。PostgreSQL 17 と同じ動作。`SET ROLE` を使わない接続と、ロールの無いテナントの動作は変わらない。
   BREAKING CHANGE: 切り替えている間の DDL・`GRANT`・`REVOKE`・ロールとポリシーの操作・`REFRESH` と、切り替え先に権限の無い表などの読み書きは `42501` になる。`RESET ROLE` で元の権限に戻る。続け方は次のとおり。

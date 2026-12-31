@@ -257,8 +257,9 @@ fn statements_around_a_constant_join_never_read_the_words_as_columns() {
         "CREATE FUNCTION fw() RETURNS bigint LANGUAGE sql AS $$ SELECT count(*) FROM ha a \
          JOIN hb b ON a.id = b.id WHERE true $$",
     );
-    let out = run(&core, "SELECT fw()");
-    assert!(!out.starts_with("rows "), "{out}");
+    for out in [run(&core, "SELECT fw()"), bound(&core, "SELECT fw()", &[])] {
+        assert!(!out.starts_with("rows "), "{out}");
+    }
     for sql in &sqls {
         for out in [run(&core, sql), bound(&core, sql, &[])] {
             assert!(
@@ -760,4 +761,55 @@ fn enclosing_statements_never_read_the_words_as_columns() {
         &format!("{from} \"on\" = 'x' AND true AND (a.s = 'y' OR true)"),
     );
     assert!(out.starts_with("42703|"), "{out}");
+}
+
+fn zz_one(core: &EngineCore, setup: &[&str], sql: &str, extended: bool) -> String {
+    let mut session = session_for("alice");
+    session.allow_ddl();
+    let mut txn = core.new_session_transaction();
+    for q in ["BEGIN"].iter().chain(setup) {
+        let out = verdict(&core.execute_sql_in_txn(&ctx("alice"), &mut session, &mut txn, q));
+        if out.contains('|') {
+            return format!("setup {q}: {out}");
+        }
+    }
+    if !extended {
+        return verdict(&core.execute_sql_in_txn(&ctx("alice"), &mut session, &mut txn, sql));
+    }
+    let out = core.parse_sql_prepared(sql).and_then(|p| {
+        let p = std::sync::Arc::new(p);
+        let p = core.refresh_prepared_in_txn(&session, &txn, &p)?;
+        core.describe_prepared_in_txn(&session, &txn, &p)?;
+        let parsed = core.bind_prepared(&p, &[])?;
+        core.execute_prepared_in_txn(&ctx("alice"), &mut session, &mut txn, &p, &parsed)
+    });
+    verdict(&out)
+}
+
+/// 同じトランザクションの未確定の DDL で足した 3 語の列も、実行と同じ読み取り源で数える。
+#[test]
+fn uncommitted_word_columns_reject_constants() {
+    let (core, _g) = world("sql4532-const-uncommitted");
+    let statements = [
+        "WITH RECURSIVE r AS (SELECT id FROM ka WHERE s = null UNION SELECT b.id FROM kb AS b \
+         JOIN r ON b.id = r.id WHERE true) SELECT id FROM r",
+        "SELECT a.id FROM kb AS a, LATERAL (SELECT c.id FROM ka AS c WHERE c.s = a.s AND c.id = 9 \
+         OR c.s = null) AS q WHERE true",
+        "SELECT a.id FROM ka AS a JOIN kb AS b ON a.id = b.aid WHERE a.s = null",
+        "CREATE TABLE kt AS SELECT a.id FROM ka AS a JOIN kb AS b ON a.id = b.aid WHERE true",
+    ];
+    for sql in statements {
+        let mut session = session_for("alice");
+        session.allow_ddl();
+        let mut txn = core.new_session_transaction();
+        let mut step = |sql: &str| {
+            verdict(&core.execute_sql_in_txn(&ctx("alice"), &mut session, &mut txn, sql))
+        };
+        for setup in ["BEGIN", "ALTER TABLE ka ADD COLUMN \"null\" TEXT"] {
+            let out = step(setup);
+            assert!(!out.contains('|'), "{setup}: {out}");
+        }
+        let out = step(sql);
+        assert!(out.starts_with("42703|"), "{sql}: {out}");
+    }
 }
