@@ -18,6 +18,7 @@
 //! 葉・他の分岐は評価を続ける）。
 
 use crate::declarative_filter::{self, FilterOp, MetadataFilter};
+use crate::error_format::{ClassifiedError, ErrorClass};
 use crate::row_codec::ScalarRef;
 use crate::sql::allowlist::SqlSurfaceError;
 use crate::sql::expr_program::{ExprProgram, StackValue};
@@ -140,6 +141,22 @@ impl BoundOrGroup {
             }
         }
         Ok(false)
+    }
+
+    /// [`BoundConjunction::is_false_ignoring_row_errors`] の OR 群版（全分岐が偽に決まるか）。
+    pub(crate) fn is_false_ignoring_row_errors(
+        &self,
+        scanned: &[Option<ScalarRef<'_>>],
+        id: u64,
+        embedding: &[f32],
+        scratch: &mut Vec<StackValue>,
+    ) -> Result<bool, SqlSurfaceError> {
+        for branch in &self.branches {
+            if !branch.is_false_ignoring_row_errors(scanned, id, embedding, scratch)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// 本 OR 群を三値論理で評価する（`CHECK` 用。TABLE-16 ポインタ）。分岐は宣言順に評価し、
@@ -405,6 +422,37 @@ impl BoundConjunction {
         Ok(true)
     }
 
+    /// 評価エラーになる葉を「不明」とみなしても、この連言が偽に決まるか（どれか 1 つの条件が偽か）。行ポリシーの評価が
+    /// エラーになったとき、`sql::row_policy` が、その行がほかの条件で隠れるかを確かめるために使う（Issue #4647）。
+    /// 評価の順に依らない。「不明」にするのは [`is_row_value_error`] のエラーだけで、内部エラーなどは返す。
+    ///
+    /// 葉はそれぞれ多くて 1 回だけ評価し、値は次の葉の前に捨てる。1 回の評価の大きさと段数の上限（`54000`）は通常の
+    /// 評価と同じなので、行の値しだいで通常の評価より大きいメモリを使うことは無い。
+    pub(crate) fn is_false_ignoring_row_errors(
+        &self,
+        scanned: &[Option<ScalarRef<'_>>],
+        id: u64,
+        embedding: &[f32],
+        scratch: &mut Vec<StackValue>,
+    ) -> Result<bool, SqlSurfaceError> {
+        if !declarative_filter::matches_all(&self.metadata_filters, scanned) {
+            return Ok(true);
+        }
+        for (expr, program) in self.expr_filters.iter().zip(&self.expr_programs) {
+            match eval_expr_predicate(expr, program, id, embedding, scanned, scratch) {
+                Ok(Some(_)) => return Ok(true),
+                Err(e) if !is_row_value_error(&e) => return Err(e),
+                Ok(None) | Err(_) => {}
+            }
+        }
+        for group in &self.or_groups {
+            if group.is_false_ignoring_row_errors(scanned, id, embedding, scratch)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// 1 分岐（`AND` の連言）を三値論理で評価する（`CHECK` 用。TABLE-16・SQL-24 ポインタ）。
     ///
     /// 評価順は `metadata_filters` → `expr_filters` → `or_groups`（[`Self::matches`] と同じ）。
@@ -514,6 +562,21 @@ impl BoundConjunction {
             metadata_ok: declarative_filter::matches_all(&self.metadata_filters, scanned),
         }
     }
+}
+
+/// 葉（1 行に対する 1 つの式述語）の評価で出たエラー `e` を、行の値が原因とみなすか。行ポリシーの評価
+/// （`sql::row_policy`）が、隠れた行の値をエラーの有無から分からなくするために使う（Issue #4647）。
+///
+/// 渡してよいのは [`BoundConjunction::matches`] などの葉の評価から返ったエラーだけ。束縛は済んでいるので、評価で出る
+/// エラーは、範囲外・ゼロ除算のほか、結果の長さや評価の段数の上限（`54000`）、値をパターンや型名として読めない場合
+/// （`0A000` など）も、その行の値で決まる。コードを列挙すると漏れるので、行の値に依らない内部エラーと取り消しだけを
+/// 除く。文やトランザクション全体の上限（時間・行数・メモリの合計）は葉の外で判定するので、ここには来ない。葉の中で
+/// 判定するものを足すときは、ここで除くこと。
+pub(crate) fn is_row_value_error(e: &SqlSurfaceError) -> bool {
+    !matches!(
+        e.error_class(),
+        ErrorClass::InternalError | ErrorClass::QueryCanceled
+    )
 }
 
 /// [`BoundConjunction::expr_filters`] の 1 要素を評価する（[`BoundConjunction::

@@ -1,8 +1,8 @@
 //! 保存される定義の計算の版が、束縛・評価・書き直し・署名の各経路へ届くことの単体テスト（Issue #4647。設計記録:
 //! `docs/design/stored-definition-arithmetic.md`）。
 //!
-//! [`ExprArith::Typed`] の定義はまだ保存できない（`catalog::stored_arith_tests` が固定する）ため、ここでは
-//! 定義の構造体を直接組み立てる。`a / 2 = 1` は、倍精度なら `a = 2` だけ、整数の算術なら `a = 2` と `a = 3` で
+//! 新しい定義の既定に依らず両方の版を同じ形で確かめるため、ここでは定義の構造体を直接組み立てる（記録の往復は
+//! `catalog::stored_arith_tests`）。`a / 2 = 1` は、倍精度なら `a = 2` だけ、整数の算術なら `a = 2` と `a = 3` で
 //! 真になる。どこかの経路が版を落とすと `a = 3` の結果が変わる。
 
 use super::check_constraint::{rename_column_in_check, validate_and_build, CompiledChecks};

@@ -7,7 +7,7 @@
 //! 版を付ける手段を持たない。
 //!
 //! 不変条件（fail-closed）:
-//! - 文が作る式つきの定義の集合と、指示の対象の集合が過不足なく一致したときだけ実行する。違えば実行より前に
+//! - 文が作る式つきの定義の集合と、指示・印の対象の集合が過不足なく一致したときだけ実行する。違えば実行より前に
 //!   [`RestoreDefinitionError::Rejected`] を返し、何も書かない。
 //! - 失敗の文言は固定で、どの名前が余った・欠けたか、指した SCHEMA がほかのテナントにあるかを示さない。
 
@@ -27,14 +27,49 @@ use crate::sql::udf_call::ExprArith;
 pub enum RestoredArithmetic<'a> {
     /// 版を運ばない形式のダンプ（ヘッダ `v2`）。その頃の定義はすべて倍精度で計算していた。
     Unrecorded,
-    /// 版を運ぶ形式のダンプ（ヘッダ `v3`）。式を持つ定義 1 件につき 1 つの指示が要る。
+    /// 版を運ぶ形式のダンプ（ヘッダ `v3`）。式を持つ定義 1 件につき、指示か印がちょうど 1 つ要る。
     Declared(&'a ArithmeticDirectives),
 }
 
-/// [`EngineCore::restore_definition`] の失敗。
+/// 式を持つ定義を作らないはずの枠が受理する文の形（[`EngineCore::restore_statement`]）。同じ綴りで始まる文が式つきの
+/// 定義も作れる枠だけを挙げる（残りの枠は、文の種類が先頭の語で決まる）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoredStatement {
+    /// `CREATE SCHEMA <名前>` だけ。スキーマ要素・`IF NOT EXISTS`・`AUTHORIZATION` は不可。
+    CreateSchema,
+    /// `ALTER TABLE` による外部キーの追加 1 件。
+    AddForeignKey,
+    /// `ALTER TABLE ... ENABLE|FORCE ROW LEVEL SECURITY`。
+    EnableRowSecurity,
+}
+
+impl RestoredStatement {
+    fn matches(self, parsed: &ParsedSql) -> bool {
+        use crate::catalog::row_security::RowSecurityAction;
+        use crate::sql::allowlist::ValidatedAlterTable;
+        match (self, parsed) {
+            (Self::CreateSchema, ParsedSql::CreateSchema(s)) => {
+                s.elements.is_empty() && !s.if_not_exists && s.authorization.is_none()
+            }
+            (Self::AddForeignKey, ParsedSql::AlterTable(ValidatedAlterTable::AddForeignKey(_))) => {
+                true
+            }
+            (
+                Self::EnableRowSecurity,
+                ParsedSql::AlterTable(ValidatedAlterTable::RowSecurity(r)),
+            ) => matches!(
+                r.action,
+                RowSecurityAction::Enable | RowSecurityAction::Force
+            ),
+            _ => false,
+        }
+    }
+}
+
+/// [`EngineCore::restore_definition`]・[`EngineCore::restore_statement`] の失敗。
 #[derive(Debug)]
 pub enum RestoreDefinitionError {
-    /// 指示と文が一致しない、または `CREATE TABLE`・`CREATE INDEX`・`CREATE POLICY` の 1 文でない。何も書いていない。
+    /// 指示・印と文が一致しない、または枠が受理する形の 1 文でない。何も書いていない。
     Rejected,
     /// 文の解析か実行に失敗した。
     Sql(SqlSurfaceError),
@@ -70,16 +105,50 @@ impl EngineCore {
         arithmetic: RestoredArithmetic<'_>,
     ) -> Result<(), RestoreDefinitionError> {
         Self::check_resolution_tenant(session, ctx)?;
-        self.restore_definition_unscrubbed(ctx, session, sql, |core, parsed| {
+        self.restore_scrubbed(ctx, session, sql, |core, parsed| {
             core.assign_restored_arithmetic(ctx, parsed, arithmetic)
-        })
-        .map_err(|e| match e {
-            RestoreDefinitionError::Sql(e) => RestoreDefinitionError::Sql(self.scrub_error(ctx, e)),
-            e => e,
         })
     }
 
-    /// 解析 → `prepare`（照合と版の付与）→ 実行。`prepare` が失敗したら実行しない。
+    /// 論理ダンプの、式を持つ定義を作らないはずの枠の 1 文を実行する。呼び出し元は [`Self::restore_definition`] と同じ。
+    ///
+    /// 受理は、実行するのと同じ解析済みの文の形で決める。文の綴りだけを見ると、コメントを挟んだ `ADD CONSTRAINT ... CHECK` や
+    /// 要素つきの `CREATE SCHEMA` が、計算の版の照合を通らずに式つきの定義を作れてしまう。
+    pub fn restore_statement(
+        &self,
+        ctx: &PolicyContext,
+        session: &mut SessionState,
+        sql: &str,
+        expected: RestoredStatement,
+    ) -> Result<(), RestoreDefinitionError> {
+        Self::check_resolution_tenant(session, ctx)?;
+        self.restore_scrubbed(ctx, session, sql, |_, parsed| {
+            if expected.matches(parsed) {
+                Ok(())
+            } else {
+                Err(RestoreDefinitionError::Rejected)
+            }
+        })
+    }
+
+    /// [`Self::restore_definition_unscrubbed`] の失敗から、他テナントの情報を含みうる部分を落とす。
+    fn restore_scrubbed(
+        &self,
+        ctx: &PolicyContext,
+        session: &mut SessionState,
+        sql: &str,
+        prepare: impl FnOnce(&Self, &mut ParsedSql) -> Result<(), RestoreDefinitionError>,
+    ) -> Result<(), RestoreDefinitionError> {
+        self.restore_definition_unscrubbed(ctx, session, sql, prepare)
+            .map_err(|e| match e {
+                RestoreDefinitionError::Sql(e) => {
+                    RestoreDefinitionError::Sql(self.scrub_error(ctx, e))
+                }
+                e => e,
+            })
+    }
+
+    /// 解析 → `prepare`（文の形の照合と版の付与）→ 実行。`prepare` が失敗したら実行しない。
     fn restore_definition_unscrubbed(
         &self,
         ctx: &PolicyContext,
@@ -115,46 +184,54 @@ impl EngineCore {
         parsed: &mut ParsedSql,
         arithmetic: RestoredArithmetic<'_>,
     ) -> Result<(), RestoreDefinitionError> {
-        match arithmetic {
-            RestoredArithmetic::Unrecorded => {}
-            RestoredArithmetic::Declared(directives) => {
-                self.require_exact_directives(ctx, parsed, directives)?;
+        let ariths = match arithmetic {
+            // 版の記録が無い形式の頃の定義は、すべて倍精度で計算していた。
+            RestoredArithmetic::Unrecorded => {
+                vec![ExprArith::Float; created_definitions(parsed, false)?.len()]
             }
-        }
-        // 記録の無い形式でも、受理する指示が `FLOAT` だけの形式でも、作る定義は倍精度で計算する。
-        stamp(parsed, ExprArith::Float)
+            RestoredArithmetic::Declared(directives) => {
+                self.declared_ariths(ctx, parsed, directives)?
+            }
+        };
+        stamp(parsed, &ariths)
     }
 
-    /// 文が作る式つきの定義と指示の対象が 1 対 1 で一致することを確かめる。`directives` に重複は無い
-    /// （[`ArithmeticDirectives::push`] が拒否する）。
-    fn require_exact_directives(
+    /// 文が作る式つきの定義と、指示・印の対象が 1 対 1 で一致することを確かめ、文に現れる順の版を返す。`directives` に
+    /// 重複は無い（[`ArithmeticDirectives::push`] が拒否する）。
+    fn declared_ariths(
         &self,
         ctx: &PolicyContext,
         parsed: &ParsedSql,
         directives: &ArithmeticDirectives,
-    ) -> Result<(), RestoreDefinitionError> {
+    ) -> Result<Vec<ExprArith>, RestoreDefinitionError> {
         let mut declared = Vec::with_capacity(directives.targets().len());
-        for target in directives.targets() {
-            declared.push(match target {
+        for (target, arith) in directives.targets() {
+            let definition = match target {
                 ArithTarget::Check { name, table } => {
-                    Definition::Check(name, self.restored_relation_key(ctx, table)?)
+                    Definition::Check(Some(name), self.restored_relation_key(ctx, table)?)
                 }
                 ArithTarget::Index { name } => Definition::Index(name),
                 ArithTarget::Policy { name, table } => {
                     Definition::Policy(name, self.restored_relation_key(ctx, table)?)
                 }
-            });
+            };
+            declared.push((definition, *arith));
         }
-        let created = created_definitions(parsed)?;
+        let created = created_definitions(parsed, true)?;
         // 同じ名前を 2 回書いた文で件数だけがそろう場合も、余った指示を見逃さないよう両方向で確かめる。
-        if created.len() == declared.len()
-            && created.iter().all(|d| declared.contains(d))
-            && declared.iter().all(|d| created.contains(d))
-        {
-            Ok(())
-        } else {
-            Err(RestoreDefinitionError::Rejected)
+        if created.len() != declared.len() || !declared.iter().all(|(d, _)| created.contains(d)) {
+            return Err(RestoreDefinitionError::Rejected);
         }
+        created
+            .iter()
+            .map(|c| {
+                declared
+                    .iter()
+                    .find(|(d, _)| d == c)
+                    .map(|(_, arith)| *arith)
+                    .ok_or(RestoreDefinitionError::Rejected)
+            })
+            .collect()
     }
 
     /// 指示の relation 名を、解析済みの文と同じ内部キーへ直す。SCHEMA は復元先のテナントの中だけで引く。
@@ -177,24 +254,27 @@ impl EngineCore {
     }
 }
 
-/// 文が作る式つきの定義 1 件（表は内部キー）。
+/// 文が作る式つきの定義 1 件（表は内部キー）。`CHECK` の名前は、書かれていなければ `None`。
 #[derive(PartialEq, Eq)]
 enum Definition<'a> {
-    Check(&'a str, String),
+    Check(Option<&'a str>, String),
     Index(&'a str),
     Policy(&'a str, String),
 }
 
-/// 文が作る式つきの定義の一覧。書き出し（`catalog::ddl_export`）は `CHECK` に必ず名前を付けるので、名前の無い `CHECK` は
-/// 指示と照合できず拒否する。
-fn created_definitions(parsed: &ParsedSql) -> Result<Vec<Definition<'_>>, RestoreDefinitionError> {
+/// 文が作る式つきの定義の一覧（文に現れる順）。`named` なら名前の無い `CHECK` を拒否する（書き出し
+/// `catalog::ddl_export` は必ず名前を付けるので、指示・印と照合できない）。
+fn created_definitions(
+    parsed: &ParsedSql,
+    named: bool,
+) -> Result<Vec<Definition<'_>>, RestoreDefinitionError> {
     match parsed {
         ParsedSql::CreateTable(t) => t
             .checks
             .iter()
-            .map(|c| match &c.name {
-                Some(name) => Ok(Definition::Check(name, t.table_name.clone())),
-                None => Err(RestoreDefinitionError::Rejected),
+            .map(|c| match c.name.as_deref() {
+                None if named => Err(RestoreDefinitionError::Rejected),
+                name => Ok(Definition::Check(name, t.table_name.clone())),
             })
             .collect(),
         ParsedSql::CreateIndex(i) => Ok(
@@ -213,16 +293,18 @@ fn created_definitions(parsed: &ParsedSql) -> Result<Vec<Definition<'_>>, Restor
     }
 }
 
-/// 解析済みの文が作る定義のすべてに計算の版を付ける。3 種の `CREATE` 文以外は拒否する。
-fn stamp(parsed: &mut ParsedSql, arith: ExprArith) -> Result<(), RestoreDefinitionError> {
+/// 解析済みの文が作る定義に、[`created_definitions`] の順の版 `ariths` を付ける。3 種の `CREATE` 文以外と、件数の合わない
+/// 並びは拒否する。式を持たない索引・ポリシーは空の並びで、版を付けない（計算が無い）。
+fn stamp(parsed: &mut ParsedSql, ariths: &[ExprArith]) -> Result<(), RestoreDefinitionError> {
+    let single = ariths.first().copied();
     match parsed {
-        ParsedSql::CreateTable(t) => {
-            for check in &mut t.checks {
-                check.restored_arith = Some(arith);
+        ParsedSql::CreateTable(t) if t.checks.len() == ariths.len() => {
+            for (check, arith) in t.checks.iter_mut().zip(ariths) {
+                check.restored_arith = Some(*arith);
             }
         }
-        ParsedSql::CreateIndex(i) => i.restored_arith = Some(arith),
-        ParsedSql::CreatePolicy(p) => p.restored_arith = Some(arith),
+        ParsedSql::CreateIndex(i) if ariths.len() <= 1 => i.restored_arith = single,
+        ParsedSql::CreatePolicy(p) if ariths.len() <= 1 => p.restored_arith = single,
         _ => return Err(RestoreDefinitionError::Rejected),
     }
     Ok(())
@@ -256,11 +338,15 @@ mod tests {
             .unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
 
+    /// `typed ` で始まる要素は型付きの計算の印、それ以外は倍精度の指示にする。
     fn directives(texts: &[&str]) -> ArithmeticDirectives {
         let mut d = ArithmeticDirectives::default();
         for t in texts {
-            d.push(&format!("RESTORE ARITHMETIC FLOAT FOR {t}"))
-                .unwrap_or_else(|_| panic!("{t}"));
+            let pushed = match t.strip_prefix("typed ") {
+                Some(target) => d.push_typed(&format!("-- @typed {target}")),
+                None => d.push(&format!("RESTORE ARITHMETIC FLOAT FOR {t}")),
+            };
+            pushed.unwrap_or_else(|_| panic!("{t}"));
         }
         d
     }
@@ -279,86 +365,104 @@ mod tests {
         })
     }
 
-    /// 復元が付けた版が、定義の種類ごとに保存の入口まで届く。今は新しい定義の既定も同じ `Float` なので、往復の試験では
-    /// 付け忘れに気付けない。保存できない `Typed` を付けて、保存の入口（`catalog::require_float_arith`）が拒否することで
-    /// 確かめる。
+    /// カタログに保存された定義の版を、書き出しの指示と印で返す。
+    fn stored_ariths(core: &EngineCore) -> Vec<String> {
+        let mut seen = Vec::new();
+        let scope = crate::catalog::ddl_export::SchemaDdlScope::shared_and_tenant(TENANT);
+        core.storage
+            .export_schema_ddl(&scope, |st| {
+                if st.sql.starts_with("RESTORE ARITHMETIC ") || st.sql.starts_with("-- @typed ") {
+                    seen.push(st.sql.to_string());
+                }
+                Ok::<(), std::convert::Infallible>(())
+            })
+            .expect("export");
+        seen.sort();
+        seen
+    }
+
+    /// 指示と印の版が、定義の種類ごと・`CHECK` 1 件ごとに、カタログへそのまま保存される（新しい定義の既定に任せない）。
     #[test]
-    fn the_stamped_version_reaches_the_catalog_for_every_kind() {
+    fn the_declared_version_is_stored_for_every_definition() {
         let (core, _g) = open("restore-def-stamp");
         ok(
             &core,
             TENANT,
             "CREATE TABLE t (id BIGINT PRIMARY KEY, a INTEGER)",
         );
-        for sql in [
-            "CREATE TABLE u (a INTEGER, CONSTRAINT ck CHECK (a / 2 = 1))",
-            "CREATE INDEX ie ON t ((a / 2))",
-            "CREATE INDEX ip ON t (a) WHERE a / 2 = 1",
-            "CREATE POLICY pu ON t FOR SELECT USING (a / 2 = 1)",
-            "CREATE POLICY pc ON t FOR INSERT WITH CHECK (a / 2 = 1)",
-        ] {
-            let run = |arith| {
-                core.restore_definition_unscrubbed(
-                    &ctx(TENANT),
-                    &mut ddl_session(),
-                    sql,
-                    |_, parsed| stamp(parsed, arith),
-                )
-            };
-            assert!(
-                matches!(run(ExprArith::Typed), Err(RestoreDefinitionError::Sql(_))),
-                "{sql}"
-            );
-            run(ExprArith::Float).unwrap_or_else(|e| panic!("{sql}: {e}"));
-        }
-    }
-
-    /// どちらの版の出所でも、作る定義のすべてに倍精度の版が付く（新しい定義の既定に任せない）。
-    #[test]
-    fn both_sources_stamp_every_definition_as_float() {
-        let (core, _g) = open("restore-def-source");
-        ok(&core, TENANT, "CREATE TABLE t (a INTEGER)");
-        for (sql, targets, count) in [
-            (
-                "CREATE TABLE u (a INTEGER, CONSTRAINT c1 CHECK (a > 0), CONSTRAINT c2 CHECK (a < 9))",
-                vec!["CHECK \"c1\" ON TABLE \"u\"", "CHECK \"c2\" ON TABLE \"u\""],
-                2,
-            ),
-            ("CREATE INDEX i ON t ((a / 2))", vec!["INDEX \"i\""], 1),
-            (
-                "CREATE POLICY p ON t USING (a > 0) WITH CHECK (a > 1)",
-                vec!["POLICY \"p\" ON TABLE \"t\""],
-                1,
-            ),
-        ] {
-            let declared = directives(&targets);
-            for source in [
-                RestoredArithmetic::Unrecorded,
-                RestoredArithmetic::Declared(&declared),
+        let mut want = Vec::new();
+        for (float, mark) in [("f", ""), ("y", "typed ")] {
+            for (sql, target) in [
+                (
+                    format!("CREATE INDEX {float}e ON t ((a / 2))"),
+                    format!("INDEX \"{float}e\""),
+                ),
+                (
+                    format!("CREATE UNIQUE INDEX {float}p ON t (a) WHERE a / 2 = 1"),
+                    format!("INDEX \"{float}p\""),
+                ),
+                (
+                    format!("CREATE POLICY {float}u ON t FOR SELECT USING (a / 2 = 1)"),
+                    format!("POLICY \"{float}u\" ON TABLE \"t\""),
+                ),
+                (
+                    format!("CREATE POLICY {float}c ON t FOR INSERT WITH CHECK (a / 2 = 1)"),
+                    format!("POLICY \"{float}c\" ON TABLE \"t\""),
+                ),
             ] {
-                let mut stamps = Vec::new();
-                // 付いた版だけを見て、実行の前に止める（次の出所でも同じ文を使う）。
-                let r = core.restore_definition_unscrubbed(
-                    &ctx(TENANT),
-                    &mut ddl_session(),
-                    sql,
-                    |core, parsed| {
-                        core.assign_restored_arithmetic(&ctx(TENANT), parsed, source)?;
-                        stamps = match parsed {
-                            ParsedSql::CreateTable(t) => {
-                                t.checks.iter().map(|c| c.restored_arith).collect()
-                            }
-                            ParsedSql::CreateIndex(i) => vec![i.restored_arith],
-                            ParsedSql::CreatePolicy(p) => vec![p.restored_arith],
-                            _ => Vec::new(),
-                        };
-                        Err(RestoreDefinitionError::Rejected)
-                    },
+                assert_eq!(
+                    restore(&core, &sql, &[&format!("{mark}{target}")]),
+                    Ok(()),
+                    "{sql}"
                 );
-                assert!(r.is_err());
-                assert_eq!(stamps, vec![Some(ExprArith::Float); count], "{sql}");
+                want.push(match mark {
+                    "" => format!("RESTORE ARITHMETIC FLOAT FOR {target}"),
+                    _ => format!("-- @typed {target}"),
+                });
             }
         }
+        // 1 つの表の中で版が違う `CHECK` も、名前で対応づける（指示・印の並びは文の並びと違ってよい）。
+        let sql = "CREATE TABLE u (a INTEGER, CONSTRAINT c1 CHECK (a / 2 = 1), \
+                   CONSTRAINT c2 CHECK (a / 2 = 1), CONSTRAINT c3 CHECK (a > 0))";
+        let c = |n: &str| format!("CHECK \"{n}\" ON TABLE \"u\"");
+        let targets = [
+            c("c2"),
+            format!("typed {}", c("c3")),
+            format!("typed {}", c("c1")),
+        ];
+        let targets: Vec<&str> = targets.iter().map(String::as_str).collect();
+        assert_eq!(restore(&core, sql, &targets), Ok(()));
+        want.push(format!("RESTORE ARITHMETIC FLOAT FOR {}", c("c2")));
+        want.push(format!("-- @typed {}", c("c1")));
+        want.push(format!("-- @typed {}", c("c3")));
+        want.sort();
+        assert_eq!(stored_ariths(&core), want);
+    }
+
+    /// 版を運ばない形式からの復元は、定義のすべてを倍精度で保存する（新しい定義の既定に任せない）。
+    #[test]
+    fn unrecorded_definitions_are_stored_as_float() {
+        let (core, _g) = open("restore-def-source");
+        ok(&core, TENANT, "CREATE TABLE t (a INTEGER)");
+        for sql in [
+            "CREATE TABLE u (a INTEGER, CONSTRAINT c1 CHECK (a > 0), CHECK (a < 9))",
+            "CREATE INDEX i ON t ((a / 2))",
+            "CREATE POLICY p ON t USING (a > 0) WITH CHECK (a > 1)",
+        ] {
+            core.restore_definition(
+                &ctx(TENANT),
+                &mut ddl_session(),
+                sql,
+                RestoredArithmetic::Unrecorded,
+            )
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        let stored = stored_ariths(&core);
+        assert_eq!(stored.len(), 4);
+        assert!(
+            stored.iter().all(|s| s.starts_with("RESTORE ARITHMETIC ")),
+            "{stored:?}"
+        );
     }
 
     /// 指示が過不足なく一致したときだけ作り、違えば何も作らない（`public` と SCHEMA 配下）。
@@ -470,5 +574,81 @@ mod tests {
         }
         ok(&core, TENANT, "CREATE TABLE c (a INTEGER)");
         ok(&core, TENANT, "INSERT INTO t (id, a) VALUES (1, -1)");
+    }
+
+    /// 式を持つ定義を作らないはずの枠は、綴りが似た別の文（スキーマ要素・コメントで隠した `CHECK` の追加）を実行しない。
+    #[test]
+    fn plain_frames_accept_only_their_own_statement() {
+        use RestoredStatement::{AddForeignKey, CreateSchema, EnableRowSecurity};
+        let (core, _g) = open("restore-def-plain");
+        ok(&core, TENANT, "CREATE TABLE p (id BIGINT PRIMARY KEY)");
+        ok(
+            &core,
+            TENANT,
+            "CREATE TABLE t (id BIGINT PRIMARY KEY, a INTEGER, r BIGINT)",
+        );
+        let run = |sql: &str, expected| {
+            core.restore_statement(&ctx(TENANT), &mut ddl_session(), sql, expected)
+        };
+        for (expected, sql) in [
+            (
+                CreateSchema,
+                "CREATE SCHEMA s CREATE TABLE x (a INTEGER, CHECK (a / 2 = 1))",
+            ),
+            (CreateSchema, "CREATE SCHEMA s CREATE SEQUENCE q"),
+            (CreateSchema, "CREATE SCHEMA IF NOT EXISTS s"),
+            (CreateSchema, "CREATE TABLE x (a INTEGER)"),
+            (
+                AddForeignKey,
+                "ALTER TABLE t ADD CONSTRAINT --c FOREIGN KEY\n c CHECK (a / 2 = 1)",
+            ),
+            (
+                AddForeignKey,
+                "ALTER TABLE t ADD CONSTRAINT /*c FOREIGN KEY */ c CHECK (a / 2 = 1)",
+            ),
+            (
+                AddForeignKey,
+                "ALTER TABLE t ADD CONSTRAINT f FOREIGN KEY (r) REFERENCES p (id), \
+                 ADD CONSTRAINT c CHECK (a / 2 = 1)",
+            ),
+            (
+                AddForeignKey,
+                "ALTER TABLE t ADD CONSTRAINT f FOREIGN KEY (r) REFERENCES p (id), \
+                 ADD CONSTRAINT g FOREIGN KEY (r) REFERENCES p (id)",
+            ),
+            (
+                EnableRowSecurity,
+                "ALTER TABLE t/**/ADD/**/CHECK(a/2=1)-- ENABLE ROW LEVEL SECURITY",
+            ),
+            (
+                EnableRowSecurity,
+                "ALTER TABLE t DISABLE ROW LEVEL SECURITY",
+            ),
+            (
+                EnableRowSecurity,
+                "ALTER TABLE t NO FORCE ROW LEVEL SECURITY",
+            ),
+        ] {
+            // 複数の操作を並べた `ALTER TABLE` は構文段が先に拒否する（`42601`）。それ以外は文の形で拒否する。
+            let r = run(sql, expected);
+            let multiple = sql.contains("), ADD");
+            assert!(
+                matches!(r, Err(RestoreDefinitionError::Rejected)) || (multiple && r.is_err()),
+                "{sql}"
+            );
+        }
+        // 上のどれも実行していない（`CHECK` に反する行が入り、SCHEMA も無い）。
+        ok(&core, TENANT, "INSERT INTO t (id, a) VALUES (1, 9)");
+        for (expected, sql) in [
+            (CreateSchema, "CREATE SCHEMA s"),
+            (
+                AddForeignKey,
+                "ALTER TABLE t ADD CONSTRAINT f FOREIGN KEY (r) REFERENCES p (id) ON DELETE CASCADE",
+            ),
+            (EnableRowSecurity, "ALTER TABLE t ENABLE ROW LEVEL SECURITY"),
+            (EnableRowSecurity, "ALTER TABLE t FORCE ROW LEVEL SECURITY"),
+        ] {
+            run(sql, expected).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
     }
 }

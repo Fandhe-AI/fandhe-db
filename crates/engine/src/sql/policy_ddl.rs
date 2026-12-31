@@ -267,8 +267,13 @@ pub(crate) fn execute_alter_policy_in(
                                 "WITH CHECK cannot be applied to SELECT or DELETE",
                             )));
                         }
-                        // 計算の版はポリシー 1 件で 1 つ。書き換えた後も今の版を保つ（Issue #4647）。
-                        let arith = current.arith;
+                        // 計算の版はポリシー 1 件で 1 つ。式を指定したら、指定しなかった式も合わせて新しい版へ切り替え、
+                        // `USING` と `WITH CHECK` を別の計算にしない。`TO` だけの変更は今の版を保つ（Issue #4647）。
+                        let arith = if using.is_some() || check.is_some() {
+                            ExprArith::NEW_STORED_DEFINITION
+                        } else {
+                            current.arith
+                        };
                         let new_using = match using {
                             Some(p) => Some(bind_policy_expr(p, schema, arith)?),
                             None => current
@@ -298,6 +303,7 @@ pub(crate) fn execute_alter_policy_in(
                             using_sql: new_using.map(|b| b.sql),
                             check_sql: new_check.map(|b| b.sql),
                             referenced_columns,
+                            arith,
                             ..current.clone()
                         })
                     },

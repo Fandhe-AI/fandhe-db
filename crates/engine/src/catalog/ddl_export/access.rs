@@ -446,7 +446,7 @@ pub(super) fn export_row_security_and_policies<E>(
                     name: def.name.clone(),
                     table: ctx.namer.rel::<E>(&key)?,
                 };
-                emit_arithmetic(out, DdlSection::PostData, def.arith, &target)?;
+                emit_arithmetic(out, DdlSection::PostData, &[(def.arith, target)])?;
             }
             out.emit(DdlSection::PostData, DdlObjectKind::Policy, &sql)?;
         }

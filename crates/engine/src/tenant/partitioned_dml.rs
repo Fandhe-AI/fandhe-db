@@ -28,6 +28,7 @@ use crate::recovery::partitioned_job::{
 };
 use crate::sql::parser::PartitionedDmlLimits;
 use crate::sql::privilege_gate::write::RelationPrivilegeRecheck;
+use crate::sql::row_policy::{PolicyAriths, PolicyCmd};
 use crate::storage::rowid::{split_row_key, RowId};
 
 /// 分割実行の正常終了。
@@ -199,6 +200,23 @@ enum Kind<'a> {
     },
 }
 
+/// 分割 DML が適用するポリシーの選び方（既存行を読む文として常に `SELECT` のポリシーも加える）。
+pub(crate) const DELETE_POLICY_CMD: PolicyCmd = PolicyCmd::Delete {
+    reads_existing: true,
+};
+pub(crate) const UPDATE_POLICY_CMD: PolicyCmd = PolicyCmd::Update {
+    reads_existing: true,
+};
+
+impl Kind<'_> {
+    fn policy_cmd(&self) -> PolicyCmd {
+        match self {
+            Kind::Delete => DELETE_POLICY_CMD,
+            Kind::Update { .. } => UPDATE_POLICY_CMD,
+        }
+    }
+}
+
 /// チャンク間隔の待機を小分けにする刻み。取り消し要求の反映遅れの上限になる（Issue #2071）。
 const CHUNK_INTERVAL_POLL_SLICE: Duration = Duration::from_millis(10);
 
@@ -236,6 +254,9 @@ struct JobState {
     has_record: bool,
     /// 最初のチャンクか（再送判定を行うのは最初のチャンクだけ）。
     first_chunk: bool,
+    /// この実行で終えたチャンクに適用したポリシーの計算の版の組（Issue #4647）。まだ 1 つも終えていなければ `None`。
+    /// 捨てたチャンク（索引の作り直しを待ってやり直すものを含む）の組は残さない。
+    policy_ariths: Option<PolicyAriths>,
 }
 
 fn w<E>(e: impl Into<TenantWriteError>) -> PartitionedStopCause<E> {
@@ -383,6 +404,7 @@ fn run_partitioned<E>(
         side_effects_committed: false,
         has_record: false,
         first_chunk: true,
+        policy_ariths: None,
     };
     // 大きい一意キー索引の作り直しが見つかったチャンクは破棄し、作り直した後に、ジョブの再開と同じ照合から
     // 続ける（権限もチャンクごとに判定し直す）。
@@ -482,7 +504,8 @@ fn chunk_loop<E>(
             ..
         }) = partitioned_job::lookup_in_read_txn(&read_txn, &key).map_err(map_job_err)?
         {
-            if hash.matches(&stored) {
+            let current = PolicyAriths::current(&read_txn, ctx, table, kind.policy_cmd());
+            if hash.recorded_policy_ariths(&stored, current).is_some() {
                 state.processed = processed;
                 // 件数が 0 でも、記録にトリガの別表書き込みの印があれば副作用は commit 済み。
                 // 印のない 0 件の記録（実行時間の上限による停止点）は副作用ゼロのまま（Issue #3283）。
@@ -588,14 +611,18 @@ fn chunk_loop<E>(
             crate::trigger::plan::reject_statement_triggers(plan).map_err(w)?;
         }
 
+        // これまでのチャンクのポリシーの計算の版の組。記録のハッシュに畳み込んである（Issue #4647）。
+        let mut previous_ariths = state.policy_ariths.unwrap_or(PolicyAriths::None);
         // ジョブ記録の照合。最初のチャンクは再送判定、以降はメモリ上の状態との一致確認。
         let record = partitioned_job::lookup_in_write_txn(&write_txn, &key).map_err(map_job_err)?;
         if state.first_chunk {
+            let txn: &redb::WriteTransaction = &write_txn;
             match partitioned_job::classify_resend(
                 record.as_ref(),
                 hash,
                 false,
                 fixed_time.is_some(),
+                PolicyAriths::current(txn, ctx, table, kind.policy_cmd()),
             ) {
                 ResendDecision::Fresh => {
                     // 新規ジョブの開始時に中断記録数の上限を判定する（commit 前なので副作用
@@ -614,7 +641,9 @@ fn chunk_loop<E>(
                     processed,
                     fixed_time: recorded_time,
                     trigger_effects,
+                    policy_ariths,
                 } => {
+                    previous_ariths = policy_ariths;
                     // 呼び出し元が束縛に使った固定時刻は、ジョブ開始時に永続化した値と一致する
                     // こと（事前読み込みから本 txn までの間の記録の変化を検出する。設計 D6）。
                     if recorded_time != fixed_time {
@@ -648,7 +677,7 @@ fn chunk_loop<E>(
                     }),
                     true,
                 ) => {
-                    hash.matches(stored)
+                    hash.with_policy_ariths(previous_ariths).matches(stored)
                         && Some(*cursor) == state.cursor
                         && *processed == state.processed
                         && *stored_time == fixed_time
@@ -677,21 +706,21 @@ fn chunk_loop<E>(
 
         // RLS-13（Issue #2276）: 利用者ポリシーをチャンクの write txn・同じスキーマから解決する
         // （チャンクごとに最新の状態を読む。ポリシーは行を狭めるだけで、対象は常に所有・可視の内側）。
-        let policy = resolve_dml_row_policy(
-            &write_txn,
-            ctx,
-            &schema,
-            table,
-            match kind {
-                Kind::Delete => crate::sql::row_policy::PolicyCmd::Delete {
-                    reads_existing: true,
-                },
-                Kind::Update { .. } => crate::sql::row_policy::PolicyCmd::Update {
-                    reads_existing: true,
-                },
-            },
-        )
-        .map_err(w)?;
+        let policy = resolve_dml_row_policy(&write_txn, ctx, &schema, table, kind.policy_cmd())
+            .map_err(w)?;
+        // 1 つの文（再送で再開したものを含む）の中で、ポリシーの計算を混ぜない（Issue #4647）。途中で作り直されて版が
+        // 変わったら、このチャンクを捨てて止める。
+        let next_ariths = policy.as_ref().map_or(PolicyAriths::None, |p| p.ariths());
+        let Some(ariths) = previous_ariths.followed_by(next_ariths) else {
+            if state.policy_ariths.is_none() {
+                // 再送の最初のチャンク: 続きは実行できない。内容の異なる再送と同じく、この要求は何も書いていない。
+                state.processed = 0;
+                state.side_effects_committed = false;
+            }
+            return Err(w(TenantWriteError::OperationIdContentMismatch));
+        };
+        let recorded_hash = hash.with_policy_ariths(previous_ariths);
+        let job_hash = hash.with_policy_ariths(ariths);
         let scan = scan_chunk(
             &write_txn,
             table,
@@ -872,6 +901,12 @@ fn chunk_loop<E>(
                 run_time_limit_reached(limits.max_run_time, limits.chunk_interval, started, clock())
             });
 
+        // 台帳と完了の記録は文のハッシュ、実行中の記録は組を畳み込んだハッシュで書く。
+        if state.has_record {
+            let to = if exhausted { hash } else { &job_hash };
+            partitioned_job::rehash_running_in_txn(&write_txn, &key, &recorded_hash, to)
+                .map_err(map_job_err)?;
+        }
         let completed_total = if exhausted {
             Some(
                 partitioned_job::complete_with_fixed_time_in_txn(
@@ -900,7 +935,7 @@ fn chunk_loop<E>(
             match record_progress(
                 &write_txn,
                 &key,
-                hash,
+                &job_hash,
                 rows_changed,
                 cursor,
                 limits.interrupted_record_limit.get(),
@@ -917,6 +952,7 @@ fn chunk_loop<E>(
                     }
                     // 記録がなく変更も 0 件: 何も書かずカーソルだけメモリ上で進める。
                     drop(write_txn);
+                    state.policy_ariths = Some(ariths);
                     state.cursor = Some(cursor);
                     chunk_index = chunk_index.saturating_add(1);
                     if let Some(f) = hooks.after_chunk.as_mut() {
@@ -964,6 +1000,7 @@ fn chunk_loop<E>(
             .map_err(|e| w(TenantWriteError::from(e)))?;
 
         // commit 後にだけメモリ上の状態を更新する。
+        state.policy_ariths = Some(ariths);
         state.processed = state.processed.saturating_add(rows_changed);
         if trigger_wrote {
             state.side_effects_committed = true;
