@@ -5093,7 +5093,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 文の種類ごとの扱いは網羅 `match` で決める。文を足すと、決めるまでコンパイルできない。
 - 占有の後の判定は残す。前の判定は許可の根拠にしない。
 - 何も変えずに成功する文も、占有を取らずに返す。
-- 残り（`LOCK TABLE`、`INSERT ... SELECT` などの中の `nextval`、文単位の暗黙 Tx、複数文の簡易クエリ）は #4675 で扱う。
+- `LOCK TABLE` に、モードごとの権限の検査を足した（占有の前後の両方で判定する）。ビューへの `LOCK` を受理し、本文が読む物は
+  ビューの所有者の権限で判定する。規則は PG 17.11 の実測に合わせた。
+- 残り（`INSERT ... SELECT` などの中の `nextval`、文単位の暗黙 Tx、複数文の簡易クエリ）は #4675 で扱う。
 - 記録先: [privilege-check-paths.md](privilege-check-paths.md)「占有の前の判定」、[explicit-transaction.md](explicit-transaction.md)
   「5. 上限」。
 - 依存・`unsafe`・公開 API・保存形式・CI の変更なし。

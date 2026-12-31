@@ -16,7 +16,7 @@
 //! - 判別できない式（SET 右辺の式・ON CONFLICT 句）は SELECT を要求する側（厳しい側）に倒す。
 //! - ビューへの DML はビュー自身の権限だけを判定する（基底表はビュー所有者の権限で書く扱い）。
 //! - `SHOW`／`CANCEL PARTITIONED DML`（ジョブ表だけを触り利用者の行に触れない）、一時表だけを対象にする文
-//!   （セッションの所有物）、`LOCK` は対象外。`COPY` は `copy.rs`。
+//!   （セッションの所有物）は対象外。`COPY` は `copy.rs`、`LOCK` は `lock.rs`（実行時に占有の前後で判定する）。
 //! - エラーは固定文言の `42501`。表名・ロール ID・テナントを含めない。
 
 use crate::catalog::privilege::{
@@ -385,7 +385,7 @@ pub(crate) fn classify_write(parsed: &ParsedSql) -> WriteRequirement {
                 na()
             }
         }
-        // 読み取り・カーソル・行ロック（read ゲートが担う）。COPY は `copy.rs`（#1969。begin_copy* が直接呼ぶ）、LOCK TABLE は対象外。
+        // 読み取り・カーソル・行ロック（read ゲートが担う）。COPY は `copy.rs`（#1969。begin_copy* が直接呼ぶ）、LOCK TABLE は `lock.rs`。
         ParsedSql::Statement(_)
         | ParsedSql::LockingSelect(_)
         // Issue #2054: `EXPLAIN ANALYZE <SELECT>` は読み取りのみ（SELECT 権限は read ゲート）。

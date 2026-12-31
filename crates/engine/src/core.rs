@@ -15219,7 +15219,7 @@ impl EngineCore {
             // SQL-63・Issue #1876: 全副文・台帳記録・主クエリを共有 write txn で実行する。書いた全表へ
             // `mark_written` する（漏れると遅延 FK の COMMIT 時検査が取りこぼす。P0）。
             ParsedSql::Do(stmt) => self.execute_do_in_txn(ctx, session, txn, stmt),
-            ParsedSql::Lock(stmt) => self.execute_lock_in_active_txn(ctx, txn, stmt),
+            ParsedSql::Lock(stmt) => self.execute_lock_in_active_txn(ctx, session, txn, stmt),
             ParsedSql::DataModifyingCte(stmt) => {
                 // 最初の書き込み文で writer を取得する（Issue #2400。待機超過は `55P03`。呼び出し元が `Failed` へ遷移）。
                 txn.ensure_writer(ctx)?;

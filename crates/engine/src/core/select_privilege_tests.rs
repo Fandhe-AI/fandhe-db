@@ -1299,11 +1299,13 @@ fn held_cursor_identity_follows_lateral_views_to_inner_and_left_tables() {
     array_table_da(&f);
     f.admin_run("CREATE VIEW v_corr AS SELECT d.id AS did, t.n AS tn FROM ca d, LATERAL (SELECT n FROM cb x WHERE x.n = d.n ORDER BY n LIMIT 2) t LIMIT 100");
     f.admin_run("CREATE VIEW v_unnest AS SELECT d.id AS did, u.x AS ux FROM da d, LATERAL unnest(d.arr) AS u(x) LIMIT 100");
+    f.admin_run("CREATE VIEW v_series AS SELECT d.id AS did, u.x AS ux FROM da d, LATERAL generate_series(1, array_upper(d.arr, 1)) AS u(x) LIMIT 100");
     f.admin_run("CREATE MATERIALIZED VIEW m_corr AS SELECT * FROM v_corr");
     f.admin_run("CREATE VIEW v_over AS SELECT did FROM v_corr");
     for (root, tables) in [
         ("v_corr", vec!["ca", "cb"]),
         ("v_unnest", vec!["da"]),
+        ("v_series", vec!["da"]),
         ("m_corr", vec!["ca", "cb"]),
     ] {
         let ids = held_closure(&f, root).unwrap_or_else(|e| panic!("{root}: {e:?}"));
@@ -1321,6 +1323,7 @@ fn held_cursor_identity_follows_lateral_views_to_inner_and_left_tables() {
         ("v_corr", "ca"),
         ("m_corr", "cb"),
         ("v_unnest", "da"),
+        ("v_series", "da"),
     ] {
         let before = held_closure(&f, root).expect("before");
         alter(table, &format!("zz_{root}"));
