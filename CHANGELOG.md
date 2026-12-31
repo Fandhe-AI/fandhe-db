@@ -10,8 +10,7 @@
 ### Changed
 
 - JOIN を含む `SELECT` の `WHERE` の最上位の `AND` の要素で、定数 `true` と `<列> = NULL` を受理した（Issue #4532・SQL-67 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P9 の実装（#4532）」）。引用付きの `"true"`・`"false"`・`"null"` は列参照のまま。公開 API の変更はない。
-  BREAKING CHANGE: この位置の裸の `true`・`<列> = null` は、列 `"true"`・`"null"` がある表でもその列を読まず定数になる。裸の `false` は列 `"false"` がある表でも `42703` になる。
-  BREAKING CHANGE: 定数を読む文に、同じ 3 語を列として読む位置が残る場合（`MERGE` などの外側の条件を含む）は `42703` になる。
+  BREAKING CHANGE: この位置の裸の `true`・`false`・`<列> = null` は、参照する表に `true`・`false`・`null` という名前の列があるか、文に引用付き・`AS` の直後の 3 語があるか、ビューを参照する文では `42703` になる（これまで列を読んでいた形を含む）。
   BREAKING CHANGE: これらの定数を含む文は `42703` から結果を返すようになる。
 - 引用付きの `"user"`・`"current_user"`・`"session_user"`・`"current_role"`・`"current_catalog"` を列名や別名に使い、条件に裸の `true`・`false` を書いたマテリアライズドビューがあると、テナントの論理ダンプ全体が `stored body cannot be restored with the same meaning` で失敗する誤りを直した（Issue #4620・RECOVER-16 ポインタ。[logical-dump.md](docs/design/logical-dump.md) §15.8）。ダンプの形式と公開 API は変えていない。
 - 論理ダンプの形式を `v3` にし、`CHECK`・式索引・部分索引・行ポリシーの計算の仕方（計算の版）をダンプと復元で保つようにした（Issue #4647・RECOVER-16 ポインタ。[logical-dump.md](docs/design/logical-dump.md) §16）。`v2` のダンプはこれまでどおり復元でき、定義はすべてこれまでと同じ倍精度で計算する。

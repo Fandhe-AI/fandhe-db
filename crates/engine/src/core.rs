@@ -9948,7 +9948,34 @@ impl EngineCore {
     }
 
     /// [`Self::parse_tokens_in`] の本体（行ロック句を取り除いた後のトークン列を検証する）。
-    #[allow(clippy::too_many_arguments)] // 名前解決後の表名の書き出し先（行ロック句つき SELECT 用）を足したため
+    #[allow(clippy::too_many_arguments)]
+    // 名前解決後の表名の書き出し先（行ロック句つき SELECT 用）を足したため
+    /// JOIN の定数の語を読むかを決める区間（`sql::constant_words`）。解析の参照記録を汚さない照会で、
+    /// 最新のカタログと `BEGIN` 時点（`read_snap`）のどちらかに 3 語の列があれば読まない。
+    pub(crate) fn constant_words_scope(
+        &self,
+        tokens: &[crate::sql::lexer::Token],
+        temp: &crate::sql::temp_catalog::SessionTempCatalog,
+        read_snap: Option<&redb::ReadTransaction>,
+    ) -> crate::sql::constant_words::Scope {
+        crate::sql::constant_words::enter(tokens, |name| {
+            let hits = crate::sql::temp_catalog::RelationHits::default();
+            let lookup = crate::sql::temp_catalog::SessionRelationLookup::new(
+                &self.storage,
+                temp,
+                hits.temp_cell(),
+            );
+            let in_snapshot = read_snap
+                .and_then(|snap| crate::catalog::get_table_schema_in_txn(snap, name).ok())
+                .is_some_and(|schema| {
+                    crate::sql::constant_words::any_word(
+                        schema.columns.iter().map(|c| c.name.as_str()),
+                    )
+                });
+            in_snapshot || crate::sql::constant_words::relation_has_word_column(name, &lookup)
+        })
+    }
+
     fn parse_tokens_in_impl(
         &self,
         tokens: Vec<crate::sql::lexer::Token>,
@@ -9971,6 +9998,8 @@ impl EngineCore {
             crate::sql::relation_name::rewrite_relation_names_full(&mut tokens, resolver)?;
         let public_names = rewrite.names;
         let create_public = rewrite.create_public;
+        // JOIN の定数の語を読むかは、文全体の字句で決める（名前解決後。SQL-67 ポインタ）。
+        let _constant_words = self.constant_words_scope(&tokens, temp, read_snap);
         if let Some(out) = read_tables_out {
             *out = crate::sql::search_path::resolved_relation_names(&tokens);
         }

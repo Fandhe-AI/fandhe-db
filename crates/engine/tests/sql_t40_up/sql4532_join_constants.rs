@@ -147,10 +147,10 @@ fn constant_conjuncts_in_enclosing_statements() {
     );
 }
 
-/// 引用付きの語はつねに列参照。裸の `true`・`false`・`<列> = null` は同名の列があっても定数の語。
+/// 参照する表に 3 語の名前の列がある文は、定数の形を読まずに `42703`。引用付きの語はつねに列参照。
 // tracked: #4532
 #[test]
-fn quoted_words_are_columns_and_bare_truth_words_are_constants() {
+fn word_columns_reject_constants_and_quoted_words_stay_columns() {
     let (core, _g) = world("sql4532-const-quoted");
     for q in [
         "CREATE TABLE kq (id BIGINT PRIMARY KEY, s TEXT, \"true\" BOOLEAN, \"false\" BOOLEAN, \"null\" TEXT)",
@@ -166,12 +166,10 @@ fn quoted_words_are_columns_and_bare_truth_words_are_constants() {
         assert_eq!(run(&core, &sql(&w)), "rows [[SignedInteger(2)]]", "{w}");
         let w = format!("\"false\"{tail}");
         assert_eq!(run(&core, &sql(&w)), "rows [[SignedInteger(1)]]", "{w}");
-        for word in ["true", "TRUE"] {
-            let w = format!("{word}{tail}");
-            assert_eq!(run(&core, &sql(&w)), both, "{w}");
+        for w in ["true", "TRUE", "false"] {
+            let out = run(&core, &sql(&format!("{w}{tail}")));
+            assert!(out.starts_with("42703|"), "{w}{tail}: {out}");
         }
-        let out = run(&core, &sql(&format!("false{tail}")));
-        assert!(out.starts_with("42703|"), "{tail}: {out}");
     }
     let w = "q.s = \"null\" ORDER BY q.id";
     assert_eq!(run(&core, &sql(w)), both, "{w}");
@@ -180,8 +178,184 @@ fn quoted_words_are_columns_and_bare_truth_words_are_constants() {
         "q.s = NULL ORDER BY q.id",
         "true AND q.s = null",
     ] {
-        assert_eq!(run(&core, &sql(w)), "rows []", "{w}");
+        let out = run(&core, &sql(w));
+        assert!(out.starts_with("42703|"), "{w}: {out}");
     }
+}
+
+/// `ha` は列 `"null"` を、`hc` は列 `"true"`・`"false"` を持つ。
+fn word_world(label: &str) -> (EngineCore, crate::temp_db::CleanupGuard) {
+    let (core, g) = base_world(label, false);
+    for q in [
+        "CREATE TABLE ha (id INTEGER PRIMARY KEY, s TEXT, \"null\" TEXT)",
+        "CREATE TABLE hb (id INTEGER PRIMARY KEY, s TEXT)",
+        "CREATE TABLE hc (id INTEGER PRIMARY KEY, s TEXT, \"true\" BOOLEAN, \"false\" BOOLEAN)",
+        "INSERT INTO ha (id, s, \"null\") VALUES (1, 'x', 'x'), (2, 'y', 'q')",
+        "INSERT INTO ha (id) VALUES (3)",
+        "INSERT INTO hb (id, s) VALUES (1, 'x'), (2, 'y'), (3, 'z')",
+        "INSERT INTO hc (id, s, \"true\", \"false\") VALUES (1, 'x', false, true), (2, 'y', true, false)",
+    ] {
+        auto(&core, "alice", q);
+    }
+    (core, g)
+}
+
+/// 定数を読む JOIN の外側・内側の、JOIN でない部分が 3 語を列として読む文は、どの形でも行を返さない。
+// tracked: #4532
+#[test]
+fn statements_around_a_constant_join_never_read_the_words_as_columns() {
+    let (core, _g) = word_world("sql4532-const-around");
+    let join = |t: &str, w: &str| {
+        format!("SELECT a.id, a.s FROM {t} a JOIN hb b ON a.id = b.id WHERE {w}")
+    };
+    let q = format!("(SELECT a.id, a.s, \"null\" FROM ha a JOIN hb b ON a.id = b.id WHERE true) q");
+    let mut sqls = vec![
+        format!("SELECT id FROM {q} WHERE s = null"),
+        format!("SELECT id, null FROM {q}"),
+        "WITH RECURSIVE r AS (SELECT id FROM ha WHERE s = null UNION SELECT b.id FROM hb b \
+         JOIN r ON b.id = r.id WHERE true) SELECT id FROM r"
+            .to_string(),
+        "SELECT a.id FROM hb a, LATERAL (SELECT c.id FROM ha c WHERE c.s = a.s AND c.id = 9 \
+         OR c.s = null) q WHERE true"
+            .to_string(),
+        "SELECT a.id FROM hb a, LATERAL (SELECT c.id FROM hc c WHERE c.s = a.s OR true) q WHERE true"
+            .to_string(),
+        format!("SELECT count(*) FROM {q} WHERE s = null"),
+        format!("SELECT count(*) FILTER (WHERE s = null) FROM {q}"),
+        format!("SELECT id, count(*) OVER (ORDER BY null) FROM {q}"),
+        format!("SELECT id FROM {q} WHERE s <> null"),
+        format!("SELECT id FROM {q} WHERE NOT (s = null)"),
+        format!("SELECT id FROM {q} WHERE id = 9 OR s = null"),
+        format!("SELECT a.id AS null FROM ha a JOIN hb b ON a.id = b.id WHERE true"),
+        "SELECT id FROM (SELECT a.id AS i FROM hb a JOIN hb b ON a.id = b.id WHERE true) AS q (null)"
+            .to_string(),
+        format!("CREATE TABLE hx AS SELECT id FROM {q} WHERE s = null"),
+        "SELECT id FROM ha WHERE s = null AND id IN (SELECT a.id FROM hb a JOIN hb b \
+         ON a.id = b.id WHERE true)"
+            .to_string(),
+    ];
+    for t in ["ha", "hc"] {
+        for w in ["true", "a.s = null"] {
+            let inner = join(t, w);
+            sqls.push(inner.clone());
+            sqls.push(format!("SELECT q.id FROM ({inner}) q WHERE q.id = 1"));
+            sqls.push(format!("WITH c AS ({inner}) SELECT id FROM c"));
+        }
+    }
+    sqls.push(
+        "SELECT a.id FROM hc a JOIN hb b ON a.id = b.id WHERE \"true\" AND a.s = null".to_string(),
+    );
+    // 先頭の 5 件は、定数を読むと PostgreSQL と違う行が返る形。
+    for sql in sqls.iter().take(5) {
+        for out in [run(&core, sql), bound(&core, sql, &[])] {
+            assert!(out.starts_with("42703|"), "{sql}: {out}");
+        }
+    }
+    auto(
+        &core,
+        "alice",
+        "CREATE FUNCTION fw() RETURNS bigint LANGUAGE sql AS $$ SELECT count(*) FROM ha a \
+         JOIN hb b ON a.id = b.id WHERE true $$",
+    );
+    let out = run(&core, "SELECT fw()");
+    assert!(!out.starts_with("rows "), "{out}");
+    for sql in &sqls {
+        for out in [run(&core, sql), bound(&core, sql, &[])] {
+            assert!(
+                ["42703|", "42601|", "0A000|"]
+                    .iter()
+                    .any(|c| out.starts_with(c)),
+                "{sql}: {out}"
+            );
+        }
+    }
+}
+
+/// 3 語の列が無い表では、CTE・再帰項・ビューを含む文でも定数の項を読む。
+#[test]
+fn statements_without_word_columns_keep_reading_constants() {
+    let (core, _g) = world("sql4532-const-keep");
+    auto(
+        &core,
+        "alice",
+        "CREATE VIEW kv AS SELECT id FROM ka WHERE s = 'other'",
+    );
+    for (sql, expected) in [
+        (
+            "WITH RECURSIVE r AS (SELECT id FROM ka WHERE id = 1 UNION SELECT b.id FROM kb AS b \
+             JOIN r ON b.aid = r.id WHERE true) SELECT id FROM r ORDER BY id",
+            "rows [[SignedInteger(1)], [SignedInteger(2)], [SignedInteger(3)]]",
+        ),
+        (
+            "SELECT q.id FROM (SELECT id FROM kv) AS q JOIN kb AS b ON q.id = b.id WHERE true",
+            "rows [[SignedInteger(2)]]",
+        ),
+        (
+            "SELECT q.i FROM (SELECT a.id AS i FROM ka AS a JOIN kb AS b ON a.id = b.aid \
+             WHERE a.s = NULL) AS q",
+            "rows []",
+        ),
+    ] {
+        assert_eq!(run(&core, sql), expected, "{sql}");
+    }
+}
+
+/// ビューの公開する列、列の別名の並びに 3 語がある文は、定数を読まない。
+#[test]
+fn view_columns_and_column_lists_naming_the_words_reject_constants() {
+    let (core, _g) = word_world("sql4532-const-viewcols");
+    auto(&core, "alice", "CREATE VIEW hv AS SELECT id, s FROM ha");
+    auto(
+        &core,
+        "alice",
+        "CREATE VIEW hw (id, \"null\") AS SELECT id, s FROM hb",
+    );
+    let join = "JOIN hb AS b ON q.id = b.id WHERE true";
+    for from in [
+        "(SELECT id FROM hw) AS q",
+        "(SELECT id, s FROM hb) AS q(id, \"null\")",
+        "(SELECT id, s FROM hb) q(\"true\", s)",
+    ] {
+        let sql = format!("SELECT b.id FROM {from} {join}");
+        let out = run(&core, &sql);
+        assert!(!out.starts_with("rows "), "{sql}: {out}");
+    }
+}
+
+/// 定数を読むかは、引用付きの語・`AS` の別名でも決まり、参照する表に列が無くても拒否する。
+#[test]
+fn quoted_or_aliased_words_in_the_statement_reject_constants() {
+    let (core, _g) = world("sql4532-const-lexical");
+    for head in [
+        "a.id AS null",
+        "a.id AS \"true\"",
+        "a.id AS \"null\"",
+        "a.id, \"false\"",
+    ] {
+        let sql = format!("SELECT {head} FROM ka AS a JOIN kb AS b ON a.id = b.aid WHERE true");
+        let out = run(&core, &sql);
+        assert!(!out.starts_with("rows "), "{sql}: {out}");
+    }
+}
+
+/// 準備した後に 3 語の列が足された文は、実行の時点で拒否する。
+#[test]
+fn a_word_column_added_after_parse_rejects_the_constant_at_execution() {
+    let (core, _g) = world("sql4532-const-prepared");
+    let sql = joined("JOIN", "WHERE a.s = NULL");
+    let mut session = session_for("alice");
+    let prepared = core.parse_sql_prepared(&sql).expect("parse");
+    let execute = |session: &mut SessionState| {
+        verdict(
+            &core
+                .bind_prepared(&prepared, &[])
+                .and_then(|parsed| core.execute_parsed_in_session(&ctx("alice"), session, &parsed)),
+        )
+    };
+    assert_eq!(execute(&mut session), "rows []");
+    auto(&core, "alice", "ALTER TABLE ka ADD COLUMN \"null\" TEXT");
+    let out = execute(&mut session);
+    assert!(out.starts_with("42703|"), "{out}");
 }
 
 /// 列 `"null"`・`"true"`・`"false"` がある表で、定数を含む条件はどの位置でも PostgreSQL と同じ行か、拒否になる。
@@ -417,7 +591,7 @@ fn constant_conjuncts_keep_privileges_and_row_policies() {
     let (core, _g) = world("sql4532-const-acl");
     let mut operator = session_for("alice");
     operator.allow_ddl();
-    for sql in ["CREATE ROLE ra", "CREATE ROLE rb"] {
+    for sql in ["CREATE ROLE ra", "CREATE ROLE rb", "CREATE ROLE rc"] {
         let out = verdict(&core.execute_sql_in_session(&ctx("alice"), &mut operator, sql));
         assert!(!out.contains('|'), "{sql}: {out}");
     }
@@ -455,6 +629,20 @@ fn constant_conjuncts_keep_privileges_and_row_policies() {
         "rows [[SignedInteger(1), SignedInteger(2)]]"
     );
     assert_eq!(as_reader(&joined("JOIN", "WHERE a.s = NULL")), "rows []");
+    // 3 語の列の有無は、権限の無いロールの応答に現れない（判定は権限の検査の後）。
+    let probe = |sql: &str| {
+        let mut reader = SessionState::default();
+        assert!(reader.bind_resolution_tenant("alice"));
+        reader.bind_role_ids(3, 3);
+        verdict(&core.execute_sql_in_session(&ctx("alice"), &mut reader, sql))
+    };
+    let without: Vec<String> = shapes.iter().map(|sql| probe(sql)).collect();
+    as_owner(&mut owner, "ALTER TABLE ka ADD COLUMN \"null\" TEXT");
+    for (sql, expected) in shapes.iter().zip(&without) {
+        assert!(expected.starts_with("42501|"), "{sql}: {expected}");
+        assert_eq!(&probe(sql), expected, "{sql}");
+    }
+    as_owner(&mut owner, "ALTER TABLE ka DROP COLUMN \"null\"");
     // 列単位の権限だけでは定数の項が無くても JOIN は読めず、定数の項を足しても応答は変わらない。
     as_owner(&mut owner, "REVOKE SELECT ON ka FROM rb");
     as_owner(&mut owner, "GRANT SELECT (id, s) ON ka TO rb");

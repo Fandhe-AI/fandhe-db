@@ -176,6 +176,8 @@ impl EngineCore {
         &self,
         stmt: &ValidatedCreateTableAs,
     ) -> Result<Statement, SqlSurfaceError> {
+        let _constant_words =
+            self.constant_words_scope(&stmt.query_tokens, &Default::default(), None);
         let query = crate::sql::allowlist::validate_sql_tokens_with_subquery_ctx_limits(
             &stmt.query_tokens,
             &self.storage,
