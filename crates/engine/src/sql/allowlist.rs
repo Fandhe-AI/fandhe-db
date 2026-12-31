@@ -21158,7 +21158,7 @@ fn check_body_aggregate(
         .try_for_each(|p| check_body_pred(p, lookup, policy, out))?;
     // `FILTER` 内の副問い合わせの表も依存先に含める（Issue #3645）。列挙できない形は作成を拒否せず、
     // 集められた分だけを足す（実行は常に `42601` で失敗するため、依存を欠いても結果は変わらない）。
-    aggregate_relations(v, SubqueryShape::AsCreated, out);
+    aggregate_items_relations(&v.items, v.group_by.as_ref(), out);
     Ok(())
 }
 
@@ -22075,7 +22075,14 @@ fn stored_body_relations(
         ViewBodyCheck::Structural,
         allow_lateral,
     )? {
-        ViewBodyKind::Simple(body) => vec![body.table_name],
+        ViewBodyKind::Simple(body) => {
+            let mut relations = vec![body.table_name];
+            let shape = SubqueryShape::AsCreated;
+            if !predicates_relations(&body.where_predicates, shape, &mut relations) {
+                return Ok(StoredBodyRelations::UnlistedFilterSubquery);
+            }
+            relations
+        }
         ViewBodyKind::Buffered {
             stmt,
             mut relations,

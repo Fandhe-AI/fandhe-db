@@ -346,6 +346,15 @@ fn views_in_a_schema_need_usage_and_the_same_table_privileges() {
             "w_union",
             "(SELECT id FROM s1.t) UNION (SELECT id FROM s1.other)",
         ),
+        (
+            "w_filter",
+            "SELECT count(*) FILTER (WHERE id IN (SELECT id FROM s1.other)) AS c FROM s1.t",
+        ),
+        (
+            "w_series",
+            "SELECT a.id FROM s1.arrs a, s1.other b, \
+             LATERAL generate_series(1, array_upper(a.arr, 1)) AS s(r) LIMIT 5",
+        ),
     ];
     for (name, body) in views {
         as_role(&core, "vown", &format!("CREATE VIEW s1.{name} AS {body}"));
