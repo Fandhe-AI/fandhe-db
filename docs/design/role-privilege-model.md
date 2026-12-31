@@ -1214,5 +1214,6 @@ write txn の中で行う。結果の型（`AuthorizedRefresh`）はそこでし
   応答が、切り替え先のロールに直接束縛したセッションと文言まで一致する。
 - `table_rls/sql4676_set_role_writer_precheck.rs`: 同じ文と、本体の中で初めて決まる文を、占有が空いている・別テナントが持つ・
   自分の Tx が持つ（前の判定を通らない）の 3 通りで流し、応答が一致する。Tx の中の `SET ROLE`・`RESET ROLE`・`ROLLBACK TO` を含む。
-- `wire_proto/sql4676_set_role_operator_privilege.rs`: 実接続の `COPY`・複数文・準備済み文・中断した portal・`DISCARD ALL`。
-- `scripts/pg17_compare/set_role_operator/`: 同じ文の一覧と戻り方を PG17.11 と照合する。
+- `wire_proto/sql4676_set_role_operator_privilege.rs`: 実接続の `COPY`・複数文・準備済み文・中断した portal・`DISCARD ALL` と、1 つの
+  Sync 区間に並べた切り替えと書き込み。
+- `scripts/pg17_compare/set_role_operator/`: 同じ文の一覧・戻り方・列や一部の操作の権限だけを持つ切り替え先を PG17.11 と照合する。

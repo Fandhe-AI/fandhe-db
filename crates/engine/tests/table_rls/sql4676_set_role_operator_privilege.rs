@@ -191,6 +191,24 @@ pub(crate) fn ext<'a>(
     tag(r)
 }
 
+/// 拡張クエリの 1 文を、wire と同じく Sync 区間の暗黙 Tx を始めてから Execute する（占有を取る前の判定の 3 つ目の入口）。
+/// 区間の Tx は取り消す。
+pub(crate) fn ext_section(core: &EngineCore, t: &str, s: &mut SessionState, sql: &str) -> String {
+    let mut txn = core.new_session_transaction();
+    let r = (|| {
+        let parsed = core
+            .parse_sql_prepared_with_declared_in_session(s, sql, &[])
+            .and_then(|p| core.bind_prepared_in_session(s, &p, &[]))?;
+        if EngineCore::sync_section_starts_with(s, &parsed) {
+            let start = s.clone();
+            core.begin_sync_section_transaction(&mut txn, &start, &parsed)?;
+        }
+        core.execute_parsed_in_txn(&ctx(t), s, &mut txn, &parsed)
+    })();
+    txn.abort_implicit();
+    tag(r)
+}
+
 /// `route` で 1 文を流す。明示 Tx・暗黙 Tx は流した後に必ず取り消す。
 fn run_on(core: &EngineCore, t: &str, s: &mut SessionState, route: Route, sql: &str) -> String {
     let mut txn = core.new_session_transaction();
@@ -391,6 +409,57 @@ fn switching_to_an_owner_gives_exactly_the_owner_privileges() {
             );
         }
     }
+}
+
+/// 切り替え先が列や一部の操作の権限だけを持つときも、応答は直接束縛したセッションと一致する（表全体・運用者の権限が
+/// 残らない）。
+#[test]
+fn switching_to_a_partially_granted_role_gives_exactly_its_grants() {
+    let (core, _g) = fixture("sql4676-partial");
+    let mut op = bound("t1", OP, true);
+    for sql in [
+        "GRANT SELECT (id), INSERT (id), UPDATE (name) ON secret TO adm",
+        "GRANT SELECT ON v TO adm",
+        "GRANT USAGE ON SCHEMA s TO adm",
+        "GRANT INSERT ON s.t TO adm",
+    ] {
+        ok(&core, "t1", &mut op, sql);
+    }
+    for (sql, allowed) in [
+        ("SELECT id FROM secret", true),
+        ("SELECT name FROM secret", false),
+        ("SELECT * FROM secret", false),
+        ("SELECT id FROM secret WHERE name = 'x'", false),
+        ("INSERT INTO secret (id) VALUES (9)", true),
+        ("INSERT INTO secret (id, name) VALUES (9, 'z')", false),
+        ("UPDATE secret SET name = 'y' WHERE id = 1", true),
+        ("UPDATE secret SET id = 5 WHERE id = 1", false),
+        ("DELETE FROM secret WHERE id = 1", false),
+        // 付与の権利が無い権限の `GRANT`・`REVOKE` は、何も変えずに成功する（下で確かめる。`GRANT` は PG17 の実測と同じ）。
+        ("GRANT SELECT (id) ON secret TO low", true),
+        ("REVOKE SELECT (id) ON secret FROM adm", true),
+        ("SELECT id FROM v", true),
+        ("SELECT id FROM mv", false),
+        ("INSERT INTO s.t (id) VALUES (1)", true),
+        ("SELECT id FROM s.t", false),
+    ] {
+        for route in [Route::Tx, Route::Implicit, Route::ExtTx] {
+            let want = run_on(&core, "t1", &mut direct("t1", ADM), route, sql);
+            let got = run_on(&core, "t1", &mut switched(&core, "t1", "adm"), route, sql);
+            assert_eq!(got, want, "{route:?} {sql}");
+            assert_eq!(got == "ok", allowed, "{route:?} {sql}: {got}");
+            assert!(
+                allowed || got.starts_with("42501"),
+                "{route:?} {sql}: {got}"
+            );
+        }
+    }
+    let mut s = switched(&core, "t1", "adm");
+    ok(&core, "t1", &mut s, "GRANT SELECT (id) ON secret TO low");
+    ok(&core, "t1", &mut s, "REVOKE SELECT (id) ON secret FROM adm");
+    const READ: &str = "SELECT id FROM secret";
+    assert!(code(&core, "t1", &mut direct("t1", LOW), READ).starts_with("42501"));
+    ok(&core, "t1", &mut direct("t1", ADM), READ);
 }
 
 /// 切り替え先が別の運用者（`--ddl-allowed-users` に載るロール）でも、運用者権限は移らない。PostgreSQL は切り替え先の

@@ -12,7 +12,9 @@ use engine::core::EngineCore;
 use engine::sql::mode::SessionState;
 
 use crate::rls13_matview_refresh_owner_eval::{bound, code, new_core, ok, operator, tx};
-use crate::sql4676_set_role_operator_privilege::{direct, ext, world, DENIED_STATEMENTS, LOW, OP};
+use crate::sql4676_set_role_operator_privilege::{
+    direct, ext, ext_section, world, DENIED_STATEMENTS, LOW, OP,
+};
 use crate::temp_db::CleanupGuard;
 
 /// 対象の表の権限はあり、本体の中で初めて決まる権限（既定値の SEQUENCE・連鎖先の表）だけが `low` に無い文。
@@ -202,7 +204,7 @@ fn both_checks_answer_like_the_operator_after_switching_back_in_a_transaction() 
     assert!(waited > statements().count(), "waited {waited}");
 }
 
-/// 自動コミットでも、別テナントが占有を持つ間の拒否は `55P03` ではなく `42501`。`RESET ROLE` の後は占有を待つ。
+/// 自動コミットと Sync 区間の開始でも、別テナントが占有を持つ間の拒否は `55P03` ではなく `42501`。`RESET ROLE` の後は占有を待つ。
 #[test]
 fn autocommit_is_decided_before_the_writer() {
     let (core, _g) = fixture("sql4676-writer-auto");
@@ -226,6 +228,10 @@ fn autocommit_is_decided_before_the_writer() {
                 ext(&core, "t1", &mut s, &mut t, sql),
                 ext(&core, "t1", &mut low, &mut t, sql),
             ),
+            (
+                ext_section(&core, "t1", &mut s, sql),
+                ext_section(&core, "t1", &mut low, sql),
+            ),
         ] {
             if got != want || !got.starts_with("42501") {
                 bad.push(format!("{sql}: {got}, want {want}"));
@@ -238,7 +244,11 @@ fn autocommit_is_decided_before_the_writer() {
         ok(&core, "t1", &mut s, sql);
     }
     for sql in ["GRANT SELECT ON secret TO low", "TRUNCATE par CASCADE"] {
-        let got = code(&core, "t1", &mut s, sql);
-        assert!(got.starts_with("55P03"), "{sql}: {got}");
+        for got in [
+            code(&core, "t1", &mut s, sql),
+            ext_section(&core, "t1", &mut s, sql),
+        ] {
+            assert!(got.starts_with("55P03"), "{sql}: {got}");
+        }
     }
 }

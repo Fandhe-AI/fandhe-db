@@ -11,6 +11,7 @@ use crate::temp_db;
 
 use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
+use std::time::Duration;
 
 use engine::core::EngineCore;
 use engine::kernel::CpuScalarProvider;
@@ -34,10 +35,10 @@ fn serve() -> Server {
     let path = temp_db::unique_db_path("sql4676-set-role");
     let guard = temp_db::CleanupGuard(path.clone());
     let storage = Storage::open(&path).expect("open storage");
-    let core = Arc::new(EngineCore::from_storage(
-        storage,
-        Box::new(CpuScalarProvider),
-    ));
+    let core = Arc::new(
+        EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
+            .with_write_lock_wait(Duration::from_millis(200)),
+    );
     let ctx = PolicyContext::with_visibilities(TENANT, [Visibility::Public, Visibility::Private])
         .expect("valid tenant");
     let mut op = SessionState::default();
@@ -51,10 +52,22 @@ fn serve() -> Server {
         "GRANT low TO alice",
         "CREATE TABLE secret (id BIGINT PRIMARY KEY)",
         "INSERT INTO secret (id) VALUES (1), (2)",
+        // `low` は表へ書けるが、既定値の SEQUENCE と `CASCADE` の連鎖先の権限は無い。
+        "CREATE SEQUENCE sq",
+        "CREATE TABLE dflt (id BIGINT PRIMARY KEY, n BIGINT DEFAULT nextval('sq'))",
+        "GRANT INSERT ON dflt TO low",
+        "CREATE TABLE par (id BIGINT PRIMARY KEY)",
+        "CREATE TABLE chi (id BIGINT PRIMARY KEY, p BIGINT REFERENCES par (id))",
+        "GRANT TRUNCATE ON par TO low",
+        "CREATE TABLE o (id BIGINT PRIMARY KEY)",
     ] {
         core.execute_sql_in_session(&ctx, &mut op, sql).expect(sql);
     }
-    let users = write_user_store_file(&[("alice", TENANT, "pw-alice"), ("low", TENANT, "pw-low")]);
+    let users = write_user_store_file(&[
+        ("alice", TENANT, "pw-alice"),
+        ("low", TENANT, "pw-low"),
+        ("bob", "tenant-b", "pw-bob"),
+    ]);
     let addr = spawn_server_with_engine_ddl_users(&users, core, &["alice"]);
     Server {
         addr,
@@ -227,6 +240,70 @@ fn suspended_portal_is_rechecked_after_the_switch() {
     }
     // `ROLLBACK` で元のロールに戻っている。
     assert_eq!(execute(&mut s, "r"), ["D:1", "D:2", "C:SELECT 2", "Z:I"]);
+}
+
+/// 1 つの Sync 区間に並べた切り替えと書き込み。区間の Tx が占有を取る前の判定は、直前の Execute で変わったロールを見る。別
+/// テナントが占有を持つ間も、切り替えた後の書き込みは `42501`（`55P03` ではない）で、戻した後の書き込みは占有を待つ。
+#[test]
+fn sync_section_start_follows_the_switch_in_the_same_section() {
+    let srv = serve();
+    let mut s = login(&srv, "alice");
+    let mut bob = login(&srv, "bob");
+    let send = |s: &mut TcpStream, sql: &str| {
+        send_length_prefixed_message(s, b'P', &parse_body("", sql, 0));
+        send_length_prefixed_message(s, b'B', &bind_body("", ""));
+        send_length_prefixed_message(s, b'E', &execute_body("", 0));
+    };
+    for (i, busy) in [false, true].into_iter().enumerate() {
+        if busy {
+            assert_eq!(simple(&mut bob, "BEGIN"), ["C:BEGIN", "Z:T"]);
+            let hold = "INSERT INTO o (id) VALUES (1) USING OPERATION_ID 'bob'";
+            assert_eq!(simple(&mut bob, hold), ["C:INSERT 0 1", "Z:T"]);
+        }
+        for (j, write) in ["INSERT INTO dflt (id) VALUES", "TRUNCATE par CASCADE"]
+            .into_iter()
+            .enumerate()
+        {
+            let values = if j == 0 {
+                format!(" ({})", i + 1)
+            } else {
+                String::new()
+            };
+            let sql = format!("{write}{values} USING OPERATION_ID 'k{i}{j}'");
+            // 運用者として準備した文も、区間の中で切り替えた後は今のロールで判定する。
+            let name = format!("w{i}{j}");
+            prepare(&mut s, &name, &sql);
+            send(&mut s, "SET ROLE low");
+            send(&mut s, &sql);
+            assert_eq!(sync(&mut s), ["C:SET", "E:42501", "Z:I"], "{busy} {sql}");
+            send(&mut s, "SET ROLE low");
+            assert_eq!(
+                execute(&mut s, &name),
+                ["C:SET", "E:42501", "Z:I"],
+                "{busy} {sql}"
+            );
+
+            // 失敗した区間の切り替えは取り消されるので、別の区間で切り替えてから、書き込みと同じ区間で戻す。
+            assert_eq!(simple(&mut s, "SET ROLE low"), ["C:SET", "Z:I"]);
+            send(&mut s, "RESET ROLE");
+            send(&mut s, &sql);
+            let got = sync(&mut s);
+            if busy {
+                assert_eq!(got, ["C:RESET", "E:55P03", "Z:I"], "{sql}");
+                // 区間が失敗したので `RESET ROLE` も取り消され、切り替えたままになる。
+                assert_eq!(simple(&mut s, READ), DENIED);
+                assert_eq!(simple(&mut s, "RESET ROLE"), ["C:RESET", "Z:I"]);
+            } else {
+                let tag = if j == 0 {
+                    "C:INSERT 0 1"
+                } else {
+                    "C:TRUNCATE TABLE"
+                };
+                assert_eq!(got, ["C:RESET", tag, "Z:I"], "{sql}");
+            }
+        }
+    }
+    assert_eq!(simple(&mut bob, "ROLLBACK"), ["C:ROLLBACK", "Z:I"]);
 }
 
 /// 接続を使い回す側（プール）が流す `DISCARD ALL` で元のロールと運用者の権限に戻る。ほかの接続・新しい接続には、
