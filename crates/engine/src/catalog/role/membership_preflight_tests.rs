@@ -43,34 +43,53 @@ fn name(i: usize) -> String {
     format!("r{i}")
 }
 
-/// メンバーシップを循環の無い無作為のものへ置き換えて確定する。
-fn reset(s: &Storage, ids: &[u64], rng: &mut Rng) {
+/// メンバーシップ（メンバー・付与されたロールの番号・ADMIN の有無）。
+type Edges = Vec<(usize, usize, bool)>;
+
+/// メンバーシップを循環の無い無作為のものへ置き換えて確定し、置いたものを返す。付与者は、できるだけそのロールの ADMIN を
+/// 持つロールから選ぶ（文の実行で実際に作られる行に近づけ、後の文の付与者と一致する行を増やす）。
+fn reset(s: &Storage, ids: &[u64], rng: &mut Rng) -> Edges {
     let order = rng.pick(ROLES, ROLES);
-    s.run_catalog_write(None, |txn| {
-        for (i, a) in order.iter().enumerate() {
-            for b in order.iter().skip(i + 1) {
-                let (member, granted) = (ids[*a], ids[*b]);
-                for (m, g) in [(member, granted), (granted, member)] {
-                    if get_membership(txn, TENANT, m, g)?.is_some() {
-                        remove_membership_in_txn(txn, TENANT, m, g)?;
-                    }
-                }
-                if rng.one_in(2) {
-                    continue;
-                }
-                let opts = MembershipOptions {
-                    admin: rng.one_in(2),
-                    inherit: rng.one_in(2),
-                    set: rng.one_in(2),
-                    grantor_id: Some(ids[rng.below(ROLES)]),
-                    grantor_root: rng.one_in(6),
-                };
-                put_membership_in_txn(txn, TENANT, member, granted, opts)?;
+    let mut rows: Edges = Vec::new();
+    for (i, a) in order.iter().enumerate() {
+        for b in order.iter().skip(i + 1) {
+            if rng.one_in(2) {
+                rows.push((*a, *b, rng.one_in(2)));
             }
+        }
+    }
+    s.run_catalog_write(None, |txn| {
+        for m in ids {
+            for g in ids.iter().filter(|g| *g != m) {
+                if get_membership(txn, TENANT, *m, *g)?.is_some() {
+                    remove_membership_in_txn(txn, TENANT, *m, *g)?;
+                }
+            }
+        }
+        for (member, granted, admin) in &rows {
+            let admins: Vec<usize> = rows
+                .iter()
+                .filter(|(m, g, admin)| *admin && g == granted && m != member)
+                .map(|(m, _, _)| *m)
+                .collect();
+            let grantor = if admins.is_empty() || rng.one_in(4) {
+                rng.below(ROLES)
+            } else {
+                admins[rng.below(admins.len())]
+            };
+            let opts = MembershipOptions {
+                admin: *admin,
+                inherit: rng.one_in(2),
+                set: rng.one_in(2),
+                grantor_id: Some(ids[grantor]),
+                grantor_root: rng.one_in(6),
+            };
+            put_membership_in_txn(txn, TENANT, ids[*member], ids[*granted], opts)?;
         }
         Ok::<_, CatalogError>(((), true))
     })
     .expect("reset");
+    rows
 }
 
 #[test]
@@ -99,18 +118,36 @@ fn the_first_check_agrees_with_the_real_one_on_random_memberships() {
     // 前の判定の結果ごとの件数（拒否・変更なし・占有へ進む）。
     let (mut denied, mut unchanged, mut passed) = (0usize, 0usize, 0usize);
     for _ in 0..STATES {
-        reset(&s, &ids, &mut rng);
+        let edges = reset(&s, &ids, &mut rng);
         for _ in 0..REQUESTS {
-            // 半分は、実行ロールが自分自身の `INHERIT` だけを変える形へ寄せる。先のロールの変更が自分の継承の範囲を
-            // 変え、後のロールの付与者が入れ替わる（完全に無作為な文では、CI の件数でほとんど現れない）。
-            let to_self = rng.one_in(2);
-            let actor = rng.below(ROLES);
-            let role_count = if to_self {
-                2 + rng.below(2)
-            } else {
-                1 + rng.below(3)
-            };
-            let roles: Vec<String> = rng.pick(ROLES, role_count).into_iter().map(name).collect();
+            // 半分は、ADMIN を持つロールから始めて、実行ロール自身の `INHERIT` だけを変える形へ寄せる。先のロールの
+            // 変更が自分の継承の範囲を変え、後のロールの付与者が入れ替わる（完全に無作為な文は大半が最初の判定で
+            // 拒否され、CI の件数ではこの形がほとんど現れない）。
+            let admins: Vec<(usize, usize)> = edges
+                .iter()
+                .filter(|(_, _, admin)| *admin)
+                .map(|(m, g, _)| (*m, *g))
+                .collect();
+            let mut actor = rng.below(ROLES);
+            let mut chosen: Vec<usize> = Vec::new();
+            if !admins.is_empty() && rng.one_in(2) {
+                let (member, first) = admins[rng.below(admins.len())];
+                actor = member;
+                let rest: Vec<usize> = edges
+                    .iter()
+                    .filter(|(m, g, _)| *m == actor && *g != first)
+                    .map(|(_, g, _)| *g)
+                    .collect();
+                chosen.push(first);
+                let more = rng.below(rest.len() + 1);
+                chosen.extend(rng.pick(rest.len(), more).into_iter().map(|i| rest[i]));
+            }
+            let to_self = !chosen.is_empty();
+            if !to_self {
+                let count = 1 + rng.below(3);
+                chosen = rng.pick(ROLES, count);
+            }
+            let roles: Vec<String> = chosen.into_iter().map(name).collect();
             let member_count = 1 + rng.below(2);
             let members: Vec<MemberSpec> = if to_self {
                 vec![MemberSpec::Name(name(actor))]
@@ -155,12 +192,12 @@ fn the_first_check_agrees_with_the_real_one_on_random_memberships() {
             let txn = s.begin_write_txn().expect("begin");
             let real = s.apply_membership_changes_in(CatalogTarget::Shared(&txn), TENANT, &req);
             drop(txn);
+            let n = denied + unchanged + passed;
             let what = || {
                 let rows: Vec<_> = ids
                     .iter()
                     .map(|id| list_memberships_limited(&open_read(&s), TENANT, *id, 100))
                     .collect();
-                let n = denied + unchanged + passed;
                 format!(
                     "#{n} {req:?}\nmemberships by member: {rows:?}\nfirst={first:?}\nreal={real:?}"
                 )
@@ -180,7 +217,7 @@ fn the_first_check_agrees_with_the_real_one_on_random_memberships() {
                     passed += 1;
                     // 1 つのロールへの `GRANT` の拒否は、ADMIN を外す変更の依存を除き、占有の前に決まる。
                     let decided = is_grant
-                        && role_count == 1
+                        && roles.len() == 1
                         && !with_options.contains(&(MembershipOpt::Admin, false));
                     assert!(
                         !decided || real.is_ok(),
