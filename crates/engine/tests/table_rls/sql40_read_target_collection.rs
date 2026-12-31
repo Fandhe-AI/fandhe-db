@@ -648,6 +648,137 @@ fn column_grants_apply_to_the_tables_inside_subqueries_and_cursors() {
     assert!(ran >= 20, "only {ran} statements ran");
 }
 
+/// PostgreSQL との差（安全側）: 列単位の付与だけのロールでは、許可の無い列と同じ名前の別名も、その列の要求に数える。2 つ以上の表を
+/// 読む文は、読む列によらず全列を要求する。PostgreSQL は、どちらの文も受け付ける。
+// intentional: docs/design/privilege-check-paths.md
+#[test]
+fn column_grants_are_judged_more_strictly_than_postgresql() {
+    let w = World::new("sql40-target-alias");
+    w.owner("GRANT SELECT (n) ON closed TO cols");
+    let check = |sql: String, want: &str| {
+        assert!(w.run(OWNER, &sql).starts_with("ok"), "{sql}");
+        let got = w.run(COLS, &sql);
+        assert!(got.starts_with(want), "{sql}: {got}");
+    };
+    for (alias, want) in [("m", "ok"), ("n", "ok"), ("s", "42501"), ("\"s\"", "42501")] {
+        let body = format!("SELECT n AS {alias} FROM closed");
+        check(body.clone(), want);
+        check(format!("SELECT n FROM closed WHERE n IN ({body})"), want);
+        check(
+            format!("SELECT v FROM mine WHERE v NOT IN ({body})"),
+            "42501",
+        );
+    }
+}
+
+/// `IS DISTINCT FROM` の左が構文語と同じ綴りの引用付きの列でも、普通の名前の列と同じ応答になる（右側と同じ名前の、読めない表が
+/// あっても通る）。
+///
+/// 選択リストの中の比較は、下の形ではどれも受け付けない。受け付けるように変えると、`sql::relation_name` の `may_open_operand` が
+/// 選ぶ語の列だけ、右側を表の名前と読む（検査が増える側）ので、そのとき PostgreSQL との差を見直す。
+// intentional: docs/design/privilege-check-paths.md
+#[test]
+fn comparisons_do_not_name_relations() {
+    let w = World::new("sql40-target-distinct-from");
+    w.owner("CREATE TABLE other (id BIGINT PRIMARY KEY)");
+    // 応答の一覧（文, 選択リストの比較か, 応答）。文の中の列と表の名前は、語によらない形にそろえる。
+    let results = |word: &str| -> Vec<(String, bool, String)> {
+        let t = format!("c_{word}");
+        for sql in [
+            format!("CREATE TABLE {t} (id BIGINT PRIMARY KEY, \"{word}\" BIGINT, other BIGINT)"),
+            format!("INSERT INTO {t} (id, \"{word}\", other) VALUES (1, 1, 1), (2, 1, 2)"),
+            format!("GRANT SELECT, UPDATE, DELETE ON {t} TO reader"),
+        ] {
+            w.owner(&sql);
+        }
+        let mut out = Vec::new();
+        for right in ["other".to_string(), format!("{t}.other")] {
+            let cmp = format!("\"{word}\" IS DISTINCT FROM {right}");
+            let case = format!("CASE WHEN {cmp} THEN 1 ELSE 0 END");
+            let join = format!("{t} JOIN mine ON {t}.id = mine.v");
+            for (in_list, inner) in [
+                (false, format!("SELECT id FROM {t} WHERE {cmp}")),
+                (
+                    false,
+                    format!("SELECT count(*) FILTER (WHERE {cmp}) AS d FROM {t}"),
+                ),
+                (false, format!("SELECT {t}.id FROM {join} WHERE {cmp}")),
+                (false, format!("SELECT 1 AS d WHERE {cmp}")),
+                (true, format!("SELECT {cmp} AS d FROM {t}")),
+                (true, format!("SELECT {case} AS d FROM {t}")),
+                (true, format!("SELECT {case} AS d FROM {join}")),
+                (true, format!("SELECT max({case}) AS d FROM {t}")),
+                (true, format!("SELECT sum({case}) OVER () AS d FROM {t}")),
+            ] {
+                let mut all = statements(&inner);
+                all.push((
+                    "create table as",
+                    vec![format!("CREATE TABLE made AS {inner}")],
+                ));
+                all.push(("create view", vec![format!("CREATE VIEW made AS {inner}")]));
+                for (name, sqls) in all {
+                    for route in [Route::Simple, Route::Extended] {
+                        for role in [OWNER, READER] {
+                            let got = w.run_tx(role, route, &sqls);
+                            let label = inner.replace(&t, "t").replace(word, "col");
+                            out.push((format!("{name} {route:?} {role}: {label}"), in_list, got));
+                        }
+                    }
+                }
+            }
+        }
+        out
+    };
+    let plain = results("plain");
+    let ok = |r: &str| r.starts_with("ok");
+    assert!(plain.iter().filter(|(_, _, r)| ok(r)).count() >= 100);
+    for (label, in_list, got) in &plain {
+        assert!(!(*in_list && ok(got)), "{label}: {got}");
+    }
+    for word in ["all", "collate", "ilike", "or", "to"] {
+        for ((label, _, want), (_, _, got)) in plain.iter().zip(results(word)) {
+            assert_eq!(ok(want), ok(&got), "{word}: {label}: {want} / {got}");
+            assert!(!ok(want) || *want == got, "{word}: {label}: {want} / {got}");
+        }
+    }
+}
+
+/// `AS` の無い別名は、どの文でも構文の段で `42601` になる。
+///
+/// 受け付けるように変えるときは、表参照の位置の判定（`sql::relation_name` の `may_open_operand` の説明）を先に見直す。引用なしで
+/// 列名にできる語（`ESCAPE`・`OVER`・`ZONE`）や `OPERATOR(...)` の直後に列と別名 `"distinct"` が続く形を、比較演算子と
+/// 区別する方法がいまは無い。
+// intentional: docs/design/privilege-check-paths.md
+#[test]
+fn select_list_aliases_without_as_are_rejected() {
+    let w = World::new("sql40-target-bare-alias");
+    w.owner("CREATE TABLE words (id BIGINT PRIMARY KEY, \"is\" BIGINT, zone BIGINT)");
+    w.owner("INSERT INTO words (id, \"is\", zone) VALUES (1, 1, 1)");
+    for head in [
+        "SELECT",
+        "SELECT DISTINCT",
+        "SELECT ALL",
+        "SELECT DISTINCT ON (id)",
+        "SELECT id +",
+        "SELECT zone,",
+    ] {
+        for alias in ["alias", "\"alias\"", "\"distinct\""] {
+            let inner = format!("{head} \"is\" {alias} FROM words");
+            for (name, sqls) in statements(&inner) {
+                for route in [Route::Simple, Route::Extended] {
+                    let got = w.run_tx(OWNER, route, &sqls);
+                    assert_eq!(got, "42601", "{name} {route:?}: {sqls:?}");
+                }
+            }
+        }
+    }
+    // 対照: `AS` を付けると受け付ける。
+    for alias in ["alias", "\"alias\"", "\"distinct\""] {
+        let ok = format!("SELECT DISTINCT \"is\" AS {alias} FROM words");
+        assert!(w.run(OWNER, &ok).starts_with("ok"), "{ok}");
+    }
+}
+
 /// ビューの本文の表は利用者に要求しない。その扱いは本文の中だけで、同じ文・同じセッションのほかの問い合わせへ
 /// 広がらない（エラー・早い終わり・入れ子のビュー・関数の呼び出し・途中までの FETCH のあとも同じ）。
 // intentional: docs/design/privilege-check-paths.md

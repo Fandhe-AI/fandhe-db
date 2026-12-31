@@ -50,6 +50,12 @@ struct Level {
     /// `SELECT` の射影リスト内（`SELECT` 後〜この段の `FROM` 前）。射影の識別子（列 `"update"` と
     /// その別名 `AS x` 等）は構文語に見えても表参照を導かない。
     in_proj: bool,
+    /// `SELECT` の後で真になり、表参照と確定した `FROM` か、`WHERE`・`ORDER`・`LIMIT` で偽に戻る。真の間だけ
+    /// [`DistinctFrom::Ambiguous`] を表参照として扱う（偽の間の `WHERE "all" IS DISTINCT FROM x` は、比較としか読めない）。
+    /// `FROM` の無い `SELECT ... HAVING` では真のまま残る。検査が増える側で、その文には参照できる列も無い。
+    from_pending: bool,
+    /// この段は `DISTINCT ON (...)` の括弧の中。
+    distinct_on: bool,
 }
 
 fn ident_is(tok: Option<&Token>, word: &str) -> bool {
@@ -114,11 +120,41 @@ fn delete_using_opener(tokens: &[Token], i: usize) -> bool {
     pos == i && ident_is(tokens.get(i), "USING") && !ident_is(tokens.get(i + 1), "OPERATION_ID")
 }
 
+/// `FROM` の直前の `DISTINCT` の読み方（[`distinct_from`]）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DistinctFrom {
+    /// 比較演算子 `IS [NOT] DISTINCT FROM` ではない（`FROM` は演算子の一部ではない）。
+    NotOperator,
+    /// 比較演算子。
+    Operator,
+    /// `IS` の左が、構文語とも引用付きの列名とも読める（字句解析は引用の有無を残さない）。選択リストの中では表参照の
+    /// `FROM` として扱う（読み落とすより、検査と解決の対象を増やす側）。
+    Ambiguous,
+}
+
+/// 選択リストで `IS [NOT] DISTINCT` の左にある語 `word` が、左のオペランドの終わりとは限らないか。`before` はその左の字句。
+///
+/// 選んだ語は、PostgreSQL が引用なしでは列名に使えず、かつ直後に「列と、`AS` の無い別名」が続いて `FROM` へ至る文が書ける語の
+/// 全部（`AND`・`SELECT` も当てはまるが、[`Keyword`] なので `distinct_from` が先に除く）。引用なしで列名にできる語
+/// （`ESCAPE`・`OVER`・`ZONE`）は、ただの列との比較と区別できないので入れない。語ごとの理由は単体テストの表にある。
+fn may_open_operand(word: &str, before: Option<&Token>) -> bool {
+    let is = |k: &str| word.eq_ignore_ascii_case(k);
+    if is("ALL") || is("DISTINCT") {
+        return matches!(before, Some(Token::Keyword(Keyword::Select)));
+    }
+    if is("TO") {
+        return ident_is(before, "SIMILAR");
+    }
+    ["COLLATE", "ILIKE", "LIKE", "NOT", "OR"]
+        .into_iter()
+        .any(is)
+}
+
 /// `tokens[at]` が比較演算子 `IS [NOT] DISTINCT FROM` の `DISTINCT` かを判定する。直前の `IS`（`IS NOT`）と、その左の
-/// オペランドの終わりで決める。
-fn is_distinct_operator(tokens: &[Token], at: usize) -> bool {
+/// オペランドの終わりで決める。`on_list_end` は最後に閉じた `DISTINCT ON (...)` の `)` の位置。
+fn distinct_from(tokens: &[Token], at: usize, on_list_end: Option<usize>) -> DistinctFrom {
     if !ident_is(tokens.get(at), "DISTINCT") {
-        return false;
+        return DistinctFrom::NotOperator;
     }
     let back = |n: usize| at.checked_sub(n);
     let is_at = match back(1) {
@@ -126,12 +162,61 @@ fn is_distinct_operator(tokens: &[Token], at: usize) -> bool {
         p => p,
     };
     let Some(is_at) = is_at.filter(|p| ident_is(tokens.get(*p), "IS")) else {
-        return false;
+        return DistinctFrom::NotOperator;
     };
-    match is_at.checked_sub(1).and_then(|p| tokens.get(p)) {
-        None | Some(Token::Keyword(_)) => false,
-        Some(Token::Punct(c)) => matches!(c, ')' | ']'),
-        Some(_) => true,
+    let left = is_at.checked_sub(1);
+    match left.and_then(|p| tokens.get(p)) {
+        None | Some(Token::Keyword(_)) => DistinctFrom::NotOperator,
+        Some(Token::Punct(')')) if left == on_list_end => DistinctFrom::Ambiguous,
+        Some(Token::Punct(')' | ']')) => DistinctFrom::Operator,
+        Some(Token::Punct(_)) => DistinctFrom::NotOperator,
+        Some(Token::Ident(w))
+            if may_open_operand(w, is_at.checked_sub(2).and_then(|p| tokens.get(p))) =>
+        {
+            DistinctFrom::Ambiguous
+        }
+        // 名前と値は、左のオペランドの終わり。
+        Some(
+            Token::Ident(_)
+            | Token::QualifiedIdent { .. }
+            | Token::QualifiedStar { .. }
+            | Token::QuotedBoolWord(_)
+            | Token::QuotedNull(_)
+            | Token::QuotedCollationName(_)
+            | Token::QuotedDollarUser
+            | Token::StringLiteral(_)
+            | Token::Number(_)
+            | Token::Param(_)
+            | Token::SessionValue(_)
+            | Token::TimeValue(_),
+        ) => DistinctFrom::Operator,
+        // 演算子の後にはオペランドが続くので、`IS` は列の名前（`a <= "is" "distinct" FROM t`）。
+        Some(
+            Token::NamedArgArrow
+            | Token::Arrow
+            | Token::ArrowText
+            | Token::HashArrow
+            | Token::HashArrowText
+            | Token::HashMinus
+            | Token::JsonContains
+            | Token::JsonPathExists
+            | Token::JsonPathMatch
+            | Token::JsonContainedBy
+            | Token::JsonExists
+            | Token::JsonExistsAny
+            | Token::JsonExistsAll
+            | Token::ArrayOverlap
+            | Token::RegexMatch
+            | Token::RegexMatchCi
+            | Token::RegexNotMatch
+            | Token::RegexNotMatchCi
+            | Token::TypeCast
+            | Token::Concat
+            | Token::DistanceOp(_)
+            | Token::BitDistanceOp(_)
+            | Token::Le
+            | Token::Ge,
+        ) => DistinctFrom::NotOperator,
     }
 }
 
@@ -192,6 +277,7 @@ pub(crate) fn relation_positions(tokens: &[Token]) -> RelationWalk {
     let mut grant_phase: u8 = 0;
 
     let mut levels: Vec<Level> = vec![Level::default()];
+    let mut on_list_end: Option<usize> = None;
     let mut out = RelationWalk {
         positions: Vec::new(),
         residual_column_qualifier: false,
@@ -204,13 +290,19 @@ pub(crate) fn relation_positions(tokens: &[Token]) -> RelationWalk {
         let Some(level) = levels.last().copied() else {
             break;
         };
+        // `at` の `DISTINCT` に続く `FROM` が、比較演算子の一部か。
+        let operator_at = |at: Option<usize>| {
+            at.is_some_and(|d| match distinct_from(tokens, d, on_list_end) {
+                DistinctFrom::NotOperator => false,
+                DistinctFrom::Operator => true,
+                DistinctFrom::Ambiguous => !level.from_pending,
+            })
+        };
         // 表参照の `FROM`（`IS DISTINCT FROM`・`EXTRACT(.. FROM x)` を除く）の直後から、
         // 以降のカンマは表参照リストの区切りになる。
         let from_rel = matches!(prev, Some(Token::Keyword(Keyword::From)))
             && level.from_ok
-            && !i
-                .checked_sub(2)
-                .is_some_and(|d| is_distinct_operator(tokens, d));
+            && !operator_at(i.checked_sub(2));
         let mut next = level;
         if from_rel {
             next.list = true;
@@ -223,28 +315,37 @@ pub(crate) fn relation_positions(tokens: &[Token]) -> RelationWalk {
                     *l = next;
                 }
                 if levels.len() < MAX_LEVELS {
-                    levels.push(Level::default());
+                    levels.push(Level {
+                        distinct_on: ident_is(prev, "ON") && ident_is(prev2, "DISTINCT"),
+                        ..Level::default()
+                    });
                 }
                 continue;
             }
             Token::Punct(')') => {
                 if levels.len() > 1 {
                     levels.pop();
+                    if level.distinct_on {
+                        on_list_end = Some(i);
+                    }
                 }
                 continue;
             }
             Token::Keyword(Keyword::Select) => {
                 next.from_ok = true;
                 next.in_proj = true;
+                next.from_pending = true;
             }
-            Token::Keyword(Keyword::From)
-                if !i
-                    .checked_sub(1)
-                    .is_some_and(|d| is_distinct_operator(tokens, d)) =>
-            {
+            Token::Keyword(Keyword::From) if !operator_at(i.checked_sub(1)) => {
                 next.in_proj = false;
+                next.from_pending = i.checked_sub(1).is_some_and(|d| {
+                    distinct_from(tokens, d, on_list_end) == DistinctFrom::Ambiguous
+                });
             }
-            Token::Keyword(Keyword::Where | Keyword::Order | Keyword::Limit) => next.list = false,
+            Token::Keyword(Keyword::Where | Keyword::Order | Keyword::Limit) => {
+                next.list = false;
+                next.from_pending = false;
+            }
             Token::Ident(w) => {
                 if w.eq_ignore_ascii_case("UPDATE") || w.eq_ignore_ascii_case("DELETE") {
                     next.from_ok = true;
@@ -1404,6 +1505,146 @@ mod tests {
             for op in ["IS DISTINCT FROM", "IS NOT DISTINCT FROM"] {
                 let sql = format!("SELECT a FROM t WHERE {operand} {op} b");
                 assert_eq!(names(&sql), ["t"], "{sql}");
+            }
+        }
+    }
+
+    /// 文 `sql` の表参照の位置にある、修飾の無い名前。
+    fn relation_names(sql: &str) -> Vec<String> {
+        let tokens = tokenize(sql).expect("lex");
+        relation_positions(&tokens)
+            .positions
+            .iter()
+            .filter_map(|p| match tokens.get(p.index) {
+                Some(Token::Ident(n)) => Some(n.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// `IS [NOT] DISTINCT` の左の語と、その読み方を決めた理由。
+    ///
+    /// 選ぶ基準は「その語の直後に、列と `AS` の無い別名が続いて `FROM` へ至る文が書けるか」。PostgreSQL 17.11 の
+    /// `pg_get_keywords()` の 491 語を 30 通りの前置きに入れ、`42601` にならない語を数え上げて決めた。
+    /// 書けるのは 13 語で、次の 10 語（後ろの記号は語ではないが、同じ形を書ける）と、[`USABLE_AS_COLUMN`] の `escape`・`over`・`zone`。
+    const OPENS_OPERAND_EXAMPLES: &[(&str, &str, &str)] = &[
+        ("ALL", "SELECT ALL", "選択リストの前の語"),
+        (
+            "ALL",
+            "SELECT 1 FROM t UNION SELECT ALL",
+            "選択リストの前の語",
+        ),
+        ("AND", "SELECT c AND", "二項演算子（`Keyword`）"),
+        ("COLLATE", "SELECT c COLLATE", "照合順序の名前が続く"),
+        ("DISTINCT", "SELECT DISTINCT", "選択リストの前の語"),
+        ("DISTINCT", "SELECT DISTINCT ON (c)", "選択リストの前の括弧"),
+        ("ILIKE", "SELECT c ILIKE", "二項演算子"),
+        ("LIKE", "SELECT c NOT LIKE", "二項演算子"),
+        ("NOT", "SELECT NOT", "前置の演算子"),
+        ("OR", "SELECT c OR", "二項演算子"),
+        ("SELECT", "SELECT", "選択リストの先頭（`Keyword`）"),
+        ("TO", "SELECT c SIMILAR TO", "二項演算子の 2 語目"),
+        ("=", "SELECT c =", "記号の演算子"),
+        ("<=", "SELECT c <=", "記号の演算子"),
+        (">=", "SELECT c >=", "記号の演算子"),
+        ("||", "SELECT c ||", "記号の演算子"),
+        ("::", "SELECT c ::", "型の名前が続く"),
+        ("->", "SELECT c ->", "記号の演算子"),
+        ("->>", "SELECT c ->>", "記号の演算子"),
+        ("#>", "SELECT c #>", "記号の演算子"),
+        ("#-", "SELECT c #-", "記号の演算子"),
+        ("@>", "SELECT c @>", "記号の演算子"),
+        ("<@", "SELECT c <@", "記号の演算子"),
+        ("&&", "SELECT c &&", "記号の演算子"),
+        ("~", "SELECT c ~", "記号の演算子"),
+        ("!~*", "SELECT c !~*", "記号の演算子"),
+        ("<=>", "SELECT c <=>", "記号の演算子"),
+    ];
+
+    /// 予約語だが、直後に「列と `AS` の無い別名」が続いて `FROM` へ至る文が無い語。`IS DISTINCT FROM` の左に来たら引用付きの列の
+    /// 名前としか読めないので、比較として扱う。
+    const NEVER_OPENS_OPERAND: &[(&str, &str)] = &[
+        ("any", "括弧が続く"),
+        ("as", "別名の後に別名は書けない"),
+        ("case", "`FROM` の前に `END` が要る"),
+        ("else", "`FROM` の前に `END` が要る"),
+        ("end", "式の終わり"),
+        ("having", "`FROM` より後の句"),
+        ("in", "括弧が続く"),
+        ("is", "`NULL`・`TRUE` などの決まった語が続く"),
+        ("on", "`FROM` より後の句か、括弧が続く"),
+        ("returning", "後に `FROM` が無い"),
+        ("some", "括弧が続く"),
+        ("then", "`FROM` の前に `END` が要る"),
+        ("user", "式の終わり"),
+        ("using", "`FROM` より後の句"),
+        ("when", "`FROM` の前に `END` が要る"),
+    ];
+
+    /// PostgreSQL が引用なしで列名にできる語。ただの列との比較と区別できないので、比較として扱う。
+    const USABLE_AS_COLUMN: &[&str] = &["between", "escape", "exists", "over", "zone"];
+
+    /// 列と `AS` の無い別名が続く形では、後の `FROM` が表参照の位置になる。
+    #[test]
+    fn from_after_a_bare_alias_named_distinct_is_a_relation_position() {
+        for (word, prefix, why) in OPENS_OPERAND_EXAMPLES {
+            assert!(prefix.contains(word), "{word}: {why}");
+            for not in ["", "NOT "] {
+                let tail = format!("\"is\" {not}\"distinct\" FROM u");
+                let sql = format!("{prefix} {tail}");
+                let names = relation_names(&sql);
+                assert_eq!(names.last().map(String::as_str), Some("u"), "{sql}: {why}");
+                // 前の項目の比較を表参照と読んだ後でも、`FROM` が確定するまでは同じ規則を使う。
+                if let Some(item) = prefix.strip_prefix("SELECT c ") {
+                    let sql = format!("SELECT \"or\" IS DISTINCT FROM b, c {item} {tail}");
+                    let names = relation_names(&sql);
+                    assert_eq!(names.first().map(String::as_str), Some("b"), "{sql}");
+                    assert_eq!(names.last().map(String::as_str), Some("u"), "{sql}");
+                }
+            }
+        }
+    }
+
+    /// 比較の右側を表参照の位置と読むのは、`FROM` が確定する前の選択リストで、左の引用付きの列が構文語とも読めるときだけ。
+    #[test]
+    fn only_listed_words_are_ambiguous_on_the_left_of_is_distinct_from() {
+        for (word, why) in NEVER_OPENS_OPERAND {
+            let sql = format!("SELECT \"{word}\" IS DISTINCT FROM b FROM t");
+            assert_eq!(relation_names(&sql), ["t"], "{sql}: {why}");
+        }
+        for word in USABLE_AS_COLUMN {
+            let sql = format!("SELECT {word} IS DISTINCT FROM b FROM t");
+            assert_eq!(relation_names(&sql), ["t"], "{sql}");
+        }
+        for word in crate::test_util::sql_words::quotable_words() {
+            let anywhere = ["collate", "ilike", "like", "not", "or"].contains(&word);
+            let first = anywhere || ["all", "distinct"].contains(&word);
+            for op in ["IS DISTINCT FROM", "IS NOT DISTINCT FROM"] {
+                let cmp = format!("\"{word}\" {op} b");
+                for (ambiguous, sql) in [
+                    (first, format!("SELECT {cmp} FROM t")),
+                    (anywhere, format!("SELECT a, {cmp} FROM t")),
+                    (
+                        anywhere,
+                        format!("SELECT CASE WHEN {cmp} THEN 1 END AS a FROM t"),
+                    ),
+                ] {
+                    let want: &[&str] = if ambiguous { &["b", "t"] } else { &["t"] };
+                    assert_eq!(relation_names(&sql), want, "{sql}");
+                }
+                for sql in [format!("SELECT 1 WHERE {cmp}"), format!("SELECT ({cmp})")] {
+                    assert!(relation_names(&sql).is_empty(), "{sql}");
+                }
+                for sql in [
+                    format!("SELECT a FROM t WHERE {cmp}"),
+                    format!("SELECT a FROM t WHERE ({cmp})"),
+                    format!("SELECT ({cmp}) FROM t"),
+                    format!("SELECT a FROM t JOIN t AS \"distinct\" ON (a) {op} b"),
+                ] {
+                    let names = relation_names(&sql);
+                    assert!(names.iter().all(|n| n == "t"), "{sql}: {names:?}");
+                    assert!(!names.is_empty(), "{sql}");
+                }
             }
         }
     }
