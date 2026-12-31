@@ -222,7 +222,7 @@ fn denied_then(name: &str, extended: bool) -> String {
 }
 
 /// 自分で DDL を積む形・運用者相当の主体（運用者・運用者権限つきの束縛ロール・初期ロールの全権限＋運用者権限。
-/// `SET ROLE` を `BEGIN` の前に流しても所有者相当のまま）。簡易クエリは全段を受理し、基準（表を確定させた世界）と一致する。
+/// `SET ROLE` の後は運用者相当でなくなるので、次の試験が受け持つ）。簡易クエリは全段を受理し、基準（表を確定させた世界）と一致する。
 /// 拡張クエリも全段を受理し、簡易クエリ・基準と一致する（Issue #3744。ACL の照会が要らない主体は DDL 済みの Tx の
 /// 拡張クエリを拒否しない）。
 #[test]
@@ -232,41 +232,28 @@ fn self_stacked_owner_equivalent_principals_follow_the_simple_oracle() {
     let mut maker = principal(Who::RoleDdl);
     auto(&base_core, "alice", &mut maker, CREATE_T);
     for who in [Who::Operator, Who::RoleDdl, Who::BootstrapDdl] {
-        for set_role in [false, true] {
-            if set_role && who == Who::Operator {
-                continue; // 未束縛は `SET ROLE` を受けない（`42501`）。
-            }
-            for (name, sql) in FOLLOWERS {
-                let simple = self_cell(&core, who, set_role, false, sql);
-                assert_eq!(
-                    simple,
-                    all_ok(name, true),
-                    "{who:?} set_role={set_role} simple {name}"
-                );
-                assert_eq!(
-                    base_cell(&base_core, who, false, sql),
-                    all_ok(name, false),
-                    "{who:?} base simple {name}"
-                );
-                let extended = self_cell(&core, who, set_role, true, sql);
-                assert_eq!(
-                    extended,
-                    all_ok(name, true),
-                    "{who:?} set_role={set_role} extended {name}"
-                );
-                // 基準は拡張クエリでも全段受理（Tx に DDL が無い束縛ロールは通る）。
-                assert_eq!(
-                    base_cell(&base_core, who, true, sql),
-                    all_ok(name, false),
-                    "{who:?} base extended {name}"
-                );
-            }
+        for (name, sql) in FOLLOWERS {
+            let simple = self_cell(&core, who, false, false, sql);
+            assert_eq!(simple, all_ok(name, true), "{who:?} simple {name}");
+            assert_eq!(
+                base_cell(&base_core, who, false, sql),
+                all_ok(name, false),
+                "{who:?} base simple {name}"
+            );
+            let extended = self_cell(&core, who, false, true, sql);
+            assert_eq!(extended, all_ok(name, true), "{who:?} extended {name}");
+            // 基準は拡張クエリでも全段受理（Tx に DDL が無い束縛ロールは通る）。
+            assert_eq!(
+                base_cell(&base_core, who, true, sql),
+                all_ok(name, false),
+                "{who:?} base extended {name}"
+            );
         }
     }
 }
 
-/// 自分で DDL を積む形・DDL 権限の無い主体（初期ロールの全権限・ACL の対象。`SET ROLE` の後を含む）は、作成の段で
-/// `42501`（Tx は `Failed`）になり、DDL 済みの Tx に到達しない。後続の段は簡易クエリで `25P02`、拡張クエリでは
+/// 自分で DDL を積む形・DDL 権限の無い主体（初期ロールの全権限・ACL の対象と、運用者権限を持つ主体が `SET ROLE` で
+/// 切り替えた後。Issue #4676）は、作成の段で `42501`（Tx は `Failed`）になり、DDL 済みの Tx に到達しない。後続の段は簡易クエリで `25P02`、拡張クエリでは
 /// 存在しない表の `42P01`（表は作られていない）。表に触れて成功する経路は無い。
 #[test]
 fn self_stacked_principals_without_ddl_permission_stop_at_the_create_stage() {
@@ -274,6 +261,8 @@ fn self_stacked_principals_without_ddl_permission_stop_at_the_create_stage() {
     for (who, set_role) in [
         (Who::Bootstrap, false),
         (Who::Bootstrap, true),
+        (Who::RoleDdl, true),
+        (Who::BootstrapDdl, true),
         (Who::Acl, false),
     ] {
         for extended in [false, true] {

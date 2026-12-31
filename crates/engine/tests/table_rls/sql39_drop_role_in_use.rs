@@ -15,7 +15,6 @@ use crate::temp_db;
 use temp_db::{unique_db_path, CleanupGuard};
 
 const CURRENT: &str = "55006 current user cannot be dropped";
-const SESSION: &str = "55006 session user cannot be dropped";
 
 /// 新しい DB のロール ID は作成順に 1 から振られる（`setup` の作成順と対応）。
 const ME: u64 = 1;
@@ -203,9 +202,10 @@ fn names_are_checked_in_written_order_before_dependencies() {
     assert_rejected(&core, &|| bound(ME), "DROP ROLE me", CURRENT);
 }
 
-// intentional: docs/design/role-privilege-model.md
+/// 別のロールへ切り替えている間は、切り替え先のロールで権限を判定する（Issue #4676。`postgres:17.11` で、`CREATEROLE` の無い
+/// ロールへ切り替えた後の実測と同じ）。使用中・使用中でない・不在の区別なく `42501` で、何も削除しない。
 #[test]
-fn both_current_and_session_roles_are_protected_after_set_role() {
+fn drop_role_is_denied_while_the_role_is_switched() {
     let (_g, core) = open_core("sql39-drop-set-role");
     setup(&core, "alice", 1);
     ok(&core, "alice", &mut bound(ME), "GRANT a TO me");
@@ -214,10 +214,15 @@ fn both_current_and_session_roles_are_protected_after_set_role() {
         ok(&core, "alice", &mut s, "SET ROLE a");
         s
     };
-    assert_rejected(&core, &switched, "DROP ROLE a", CURRENT);
-    assert_rejected(&core, &switched, "DROP ROLE me", SESSION);
-    assert_rejected(&core, &switched, "DROP ROLE me, a", SESSION);
-    assert_rejected(&core, &switched, "DROP ROLE a, me", CURRENT);
+    for sql in [
+        "DROP ROLE a",
+        "DROP ROLE me",
+        "DROP ROLE me, a",
+        "DROP ROLE nosuch",
+        "DROP ROLE IF EXISTS nosuch",
+    ] {
+        assert_rejected(&core, &switched, sql, "42501 permission denied");
+    }
 
     // `RESET ROLE` の後は、直前まで使っていたロールを削除できる。
     let mut s = switched();
