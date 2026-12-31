@@ -463,6 +463,7 @@ fn a_word_column_added_after_parse_rejects_the_constant_at_execution() {
 }
 
 /// 列の別名の並びとマテリアライズドビューの公開する列に 3 語がある文は、定数を読まず何も消さない。
+// tracked: #4532
 #[test]
 fn materialized_names_reject_constants() {
     let (core, _g) = world("sql4532-const-names");

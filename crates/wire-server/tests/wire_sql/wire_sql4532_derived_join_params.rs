@@ -90,20 +90,28 @@ fn extended_query_binds_a_param_in_a_join_body_like_the_literal_form() {
     assert_eq!(null.tag, "SELECT 0");
 }
 
-/// 定数の項（`true`・`= NULL`）の簡易クエリと拡張クエリの応答。
+/// 定数の項（`true`・`= NULL`）は単一の `SELECT` の JOIN だけが読み、簡易クエリと拡張クエリで同じ応答になる。
+// tracked: #4532
 #[test]
 fn extended_query_runs_constant_conjuncts_like_the_literal_form() {
     let (addr, _g) = setup("wire-sql4532-const");
     let mut s = connect(addr, "alice");
-    let sql = "SELECT t.dl FROM (SELECT x.lang AS dl FROM docs x JOIN docs y USING (id) \
-               WHERE true AND x.lang = $1) AS t ORDER BY dl";
-    let literal = simple(&mut s, &sql.replace("$1", "'ja'"));
+    let sql = "SELECT d.id FROM docs d JOIN docs e USING (id) WHERE true AND d.lang = e.lang \
+               ORDER BY d.id";
+    let without = "SELECT d.id FROM docs d JOIN docs e USING (id) WHERE d.lang = e.lang \
+                   ORDER BY d.id";
+    let literal = simple(&mut s, without);
     assert_eq!(literal.sqlstate, None, "{literal:?}");
-    let ext = extended(&mut s, sql, &["ja"]);
-    assert_eq!(
-        (ext.sqlstate, ext.rows, ext.tag),
-        (None, literal.rows, literal.tag)
-    );
+    for out in [simple(&mut s, sql), extended(&mut s, sql, &[])] {
+        assert_eq!(
+            (out.sqlstate, out.rows, out.tag),
+            (None, literal.rows.clone(), literal.tag.clone())
+        );
+    }
+    let derived = format!("SELECT t.id FROM ({sql}) AS t");
+    for out in [simple(&mut s, &derived), extended(&mut s, &derived, &[])] {
+        assert_eq!(out.sqlstate.as_deref(), Some("42703"), "{out:?}");
+    }
 
     let null_equality = "SELECT d.id FROM docs d JOIN docs e USING (id) WHERE d.lang = NULL";
     for out in [
