@@ -1,4 +1,4 @@
-//! 共通ゲートの単体テスト（SQL-40・SQL-23 ポインタ）。DDL は `ddl_allowed` だけで決まり、
+//! 共通ゲートの単体テスト（SQL-40・SQL-23 ポインタ）。DDL は今効いている運用者権限だけで決まり、
 //! ロールの束縛が権限を広げないことと、ファサードの同値性を確認する。
 
 use super::*;
@@ -111,13 +111,55 @@ fn bound_principal_contract() {
 }
 
 #[test]
-fn owner_equivalent_follows_ddl_allowed_only() {
+fn owner_equivalent_follows_the_active_operator_privilege() {
     assert!(!is_owner_equivalent(&SessionState::default()));
     assert!(!is_owner_equivalent(&bound_only()));
     assert!(is_owner_equivalent(&allowed()));
     let mut s = bound_only();
     s.allow_ddl();
     assert!(is_owner_equivalent(&s));
+    s.set_current_role_id(9);
+    assert!(!is_owner_equivalent(&s));
+}
+
+/// 運用者権限は `SET ROLE` の間だけ外れ、切り替え先のロールに直接束縛した主体と同じ判定になる（Issue #4676）。
+#[test]
+fn operator_privilege_is_suspended_while_the_role_is_switched() {
+    for initial in [false, true] {
+        let mut s = bound_only();
+        s.allow_ddl();
+        if initial {
+            s.grant_bootstrap_all_privileges();
+        }
+        let before = Principal::from_session(&s);
+        s.set_current_role_id(9);
+        let mut direct = SessionState::default();
+        direct.bind_role_ids(9, 9);
+        assert_eq!(
+            Principal::from_session(&s),
+            Principal::from_session(&direct)
+        );
+        assert!(is_denied(require_server_ddl(&s)));
+        for &k in DdlStatementKind::ALL {
+            assert_eq!(
+                require_ddl_or_owner(&s, k).ok(),
+                require_ddl_or_owner(&direct, k).ok(),
+                "{k:?}"
+            );
+            assert!(is_denied(require_ddl(&s, k)), "{k:?}");
+        }
+        // 自分自身への `SET ROLE` は切り替えではない。戻せば元の主体と一致する。
+        s.set_current_role_id(1);
+        assert_eq!(Principal::from_session(&s), before);
+        s.set_current_role_id(9);
+        s.reset_current_role();
+        assert_eq!(Principal::from_session(&s), before);
+        assert!(require_server_ddl(&s).is_ok());
+    }
+    // 未束縛の運用者には切り替えるロールが無く、付与のとおり。
+    let mut unbound = allowed();
+    unbound.reset_current_role();
+    assert!(require_server_ddl(&unbound).is_ok());
 }
 
 #[test]

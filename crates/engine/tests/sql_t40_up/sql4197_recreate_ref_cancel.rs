@@ -109,7 +109,7 @@ fn recreated_table_delete_cancel_sweep() {
 
 #[test]
 fn recreated_table_truncate_cancel_sweep() {
-    // 一意キーの索引の消去で、消すキーごとに確認する（3 行の正引きと逆引き、マーカーの 7 件）。
+    // 一意キーの索引の消去で、消すキーごとに確認する（2 行 ×（主キーと `UNIQUE (w)` の正引き 2 + 逆引き 1）+ マーカー 1 の 7 件）。
     pin(&check(&table("truncate", "TRUNCATE t", true)), (15, 2));
 }
 

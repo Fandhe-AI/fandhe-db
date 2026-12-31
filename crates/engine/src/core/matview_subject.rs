@@ -216,7 +216,7 @@ impl EngineCore {
         stmt: &ValidatedRefreshMaterializedView,
     ) -> Result<(MaterializedViewDef, Option<u64>), SqlSurfaceError> {
         let denied = || Err(SqlSurfaceError::InsufficientPrivilege);
-        let ddl = session.ddl_allowed();
+        let ddl = session.operator_privilege_active();
         let role = session.current_role_id();
         // PUBLIC の予約 ID は主体になれない。
         if role == Some(0) || (role.is_none() && !ddl) {

@@ -31,11 +31,13 @@ Phase 6 の共通ゲートへ移行する前に結線漏れと README の再陳�
 
 ロールと権限のカタログ（#1961）と `GRANT`／`REVOKE` の SQL 文（#1965）は実装済みだが、現在ロールを束縛する認証層（#1971）と
 権限検査ゲートは DDL（#1966）・読み取り系の文（#1967）・書き込み系の文（#1968）・COPY と HTTP の bound 書き込み入口（#1969）まで実装済み。wire の全セッションは現在ロールが未束縛で、
-`GRANT`／`REVOKE` は対象・ロールの有無を問わず `42501` になる（後述）。所有者の概念は #2236 で追加済み（`object_owners`。`ddl_allowed` の所有者相当に加算）。
+`GRANT`／`REVOKE` は対象・ロールの有無を問わず `42501` になる（後述）。所有者の概念は #2236 で追加済み（`object_owners`。運用者権限の所有者相当に加算）。
 DDL 権限は全テナント共有のカタログを変更する操作の運用者権限であり、軸 1 とは独立に評価される。
 
-Issue #2238 以降、オブジェクト権限の「所有者相当」は運用者権限（`ddl_allowed`）に加えて、ブートストラップで作られた初期ロールの全権限
-（`SessionState::owner_equivalent`。現在ロール＝セッションのロールのときだけ）で成立する。判定点は増やさず、DDL の可否は従来どおり `ddl_allowed` だけで決まる。
+Issue #2238 以降、オブジェクト権限の「所有者相当」は運用者権限に加えて、ブートストラップで作られた初期ロールの全権限
+（`SessionState::owner_equivalent`。現在ロール＝セッションのロールのときだけ）で成立する。判定点は増やさず、DDL の可否は従来どおり運用者権限だけで決まる。
+運用者権限も、`SET ROLE` で別のロールへ切り替えている間は外れる（`SessionState::operator_privilege_active`。Issue #4676。
+[role-privilege-model.md](role-privilege-model.md)「`SET ROLE` の間の運用者権限」）。
 HTTP の `SessionPrincipal::session_state()` も同名ロールがあれば現在ロールを束縛する（ADR §19）。
 
 ## 権限ビットの注入点（本番コード）
@@ -390,10 +392,10 @@ wire の `wire_proto/sql40_authorize_before_writer.rs`（拡張クエリ・`Bind
 | `git grep -n 'privilege_gate::write::' -- crates/engine/src` | `core.rs`（`parse_tokens_gated`・分割実行・TRUNCATE）、`core/temp_route.rs`（拡張クエリ・TRUNCATE）、`sql/exec.rs`・`tenant.rs`（再判定の受け渡し）。#1968 の記録時点 |
 | `git grep -n 'privilege_gate::copy::' -- crates/engine/src` | `core.rs`（`begin_copy_unscrubbed`・`begin_copy_active_inner`）と `core/temp_route.rs`（拡張クエリ）。#1969 の記録時点 |
 | `git grep -n 'SessionState::default()' -- crates/wire-server/src/http` | `http/query/` の本番コードには無い（`session/middleware.rs` の `session_state()` のみ。残りは `#[cfg(test)]`）。#1969 の記録時点 |
-| `git grep -n 'ddl_allowed()' -- crates/engine/src` | `sql/privilege_gate.rs`（`Principal::from_session`）と `sql/mode.rs`（定義・`owner_equivalent`）、`sql/grant_ddl.rs`・`sql/role_ddl.rs`（メンバーシップの root 判定。#2238 後も DDL 権限のまま）、テストのみ |
-| `git grep -n 'owner_equivalent()' -- crates/engine/src` | `sql/privilege_gate.rs`（`Principal::from_session`・`is_owner_equivalent`）と `sql/schema_privilege.rs`。初期ロールの全権限（#2238）はここだけに作用し、DDL の判定（`ddl_allowed`）には混ぜない |
+| `git grep -n 'operator_privilege_active()' -- crates/engine/src` | `sql/privilege_gate.rs`（`Principal::from_session`）、`sql/mode.rs`（定義・`owner_equivalent`）、`sql/grant_ddl.rs`・`sql/role_ddl.rs`（メンバーシップの root 判定）、`sql/default_privileges_ddl.rs`、`core/matview_subject.rs`・`core/txn_matview_ddl.rs`・`core.rs`（REFRESH）、テストのみ。#4676 の記録時点。付与だけを見る読み取り（旧 `ddl_allowed()`）は無い |
+| `git grep -n 'owner_equivalent()' -- crates/engine/src` | `sql/privilege_gate.rs`（`Principal::from_session`・`is_owner_equivalent`）と `sql/schema_privilege.rs`。初期ロールの全権限（#2238）はここだけに作用し、DDL の判定（`operator_privilege_active`）には混ぜない |
 | `git grep -n 'allow_ddl()' -- crates/wire-server/src` | 本番注入点は `handshake.rs` と `http/query/ddl.rs`。`extended_query.rs` は `#[cfg(test)]` |
-| `git grep -n -e 'pub fn execute_parsed_in_' -e 'pub fn execute_prepared_in_' -- crates/engine/src` | `core.rs` の 5 入口（`execute_parsed_in_session`・`execute_parsed_in_txn`・`execute_parsed_in_txn_expecting`・`execute_prepared_in_txn`・`execute_prepared_in_txn_expecting`）。wire-server からの呼び出しは `extended_query.rs`（`execute_prepared_in_txn_expecting`・`execute_parsed_in_txn_expecting`）と `http/query/ddl.rs`（`execute_parsed_in_session`）だけ。#4273 の記録時点 |
+| `git grep -n -e 'pub fn execute_parsed_in_' -e 'pub fn execute_prepared_in_' -- crates/engine/src` | `core.rs` の 7 入口（`execute_parsed_in_session`・`execute_parsed_in_txn`・`execute_parsed_in_txn_expecting`・`execute_prepared_in_txn`・`execute_prepared_in_txn_expecting`・`execute_prepared_in_txn_expecting_at`・`execute_prepared_in_txn_with_identity_at`）。wire-server からの呼び出しは `extended_query.rs`（`execute_prepared_in_txn_with_identity_at`・`execute_parsed_in_txn_expecting`）と `http/query/ddl.rs`（`execute_parsed_in_session`）だけ。#4661 の記録時点 |
 | `git grep -n '42501' -- crates/engine/src crates/wire-server/src` | 権限ゲート以外の発生源は上表のとおり |
 
 ## セキュリティ観点（OWASP Top 10）

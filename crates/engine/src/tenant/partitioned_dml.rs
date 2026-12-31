@@ -227,7 +227,8 @@ struct JobState {
     has_record: bool,
     /// 最初のチャンクか（再送判定を行うのは最初のチャンクだけ）。
     first_chunk: bool,
-    /// この実行のチャンクに適用されたポリシーの計算の版の組（Issue #4647）。まだ 1 回も解決していなければ `None`。
+    /// この実行で終えたチャンクに適用したポリシーの計算の版の組（Issue #4647）。まだ 1 つも終えていなければ `None`。
+    /// 捨てたチャンク（索引の作り直しを待ってやり直すものを含む）の組は残さない。
     policy_ariths: Option<PolicyAriths>,
 }
 
@@ -367,7 +368,7 @@ fn run_partitioned<E>(
     fixed_time: Option<i64>,
     kind: Kind<'_>,
     triggers: Option<&crate::trigger::TriggerRuntime>,
-    predicate: impl FnMut(&DmlCandidate<'_>) -> Result<bool, E>,
+    mut predicate: impl FnMut(&DmlCandidate<'_>) -> Result<bool, E>,
     hooks: &mut Hooks<'_>,
 ) -> Result<PartitionedDmlOutcome, PartitionedDmlFailure<E>> {
     let mut state = JobState {
@@ -378,22 +379,31 @@ fn run_partitioned<E>(
         first_chunk: true,
         policy_ariths: None,
     };
-    let result = chunk_loop(
+    // 大きい一意キー索引の作り直しが見つかったチャンクは破棄し、作り直した後に、ジョブの再開と同じ照合から
+    // 続ける（権限もチャンクごとに判定し直す）。
+    let result = crate::constraint::rebuild::run_chunks_with_retry(
         storage,
-        table,
-        ctx,
-        ledger_write,
-        hash,
-        expected_schema,
-        needs_embedding,
-        limits,
-        max_affected_total,
-        fixed_time,
-        kind,
-        triggers,
-        predicate,
-        hooks,
-        &mut state,
+        |_| PartitionedStopCause::DeadlineExceeded,
+        |_| {
+            state.first_chunk = true;
+            chunk_loop(
+                storage,
+                table,
+                ctx,
+                ledger_write,
+                hash,
+                expected_schema,
+                needs_embedding,
+                limits,
+                max_affected_total,
+                fixed_time,
+                kind,
+                triggers,
+                &mut predicate,
+                hooks,
+                &mut state,
+            )
+        },
     );
     result.map_err(|cause| PartitionedDmlFailure {
         cause,
@@ -692,7 +702,6 @@ fn chunk_loop<E>(
             }
             return Err(w(TenantWriteError::OperationIdContentMismatch));
         };
-        state.policy_ariths = Some(ariths);
         let recorded_hash = hash.with_policy_ariths(previous_ariths);
         let job_hash = hash.with_policy_ariths(ariths);
         let scan = scan_chunk(
@@ -926,6 +935,7 @@ fn chunk_loop<E>(
                     }
                     // 記録がなく変更も 0 件: 何も書かずカーソルだけメモリ上で進める。
                     drop(write_txn);
+                    state.policy_ariths = Some(ariths);
                     state.cursor = Some(cursor);
                     chunk_index = chunk_index.saturating_add(1);
                     if let Some(f) = hooks.after_chunk.as_mut() {
@@ -973,6 +983,7 @@ fn chunk_loop<E>(
             .map_err(|e| w(TenantWriteError::from(e)))?;
 
         // commit 後にだけメモリ上の状態を更新する。
+        state.policy_ariths = Some(ariths);
         state.processed = state.processed.saturating_add(rows_changed);
         if trigger_wrote {
             state.side_effects_committed = true;

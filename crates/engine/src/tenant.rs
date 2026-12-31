@@ -583,7 +583,7 @@ pub(crate) fn check_interrupt_now() -> Result<(), TenantWriteError> {
 /// `TenantWriteError::from(StorageError)` は汎用の `Storage(e)` へ包むだけで
 /// ロック待ちタイムアウトの意味を保てないため、`*_unchecked` 各関数はこの専用関数を
 /// 経由する。
-fn convert_write_txn_err(e: StorageError) -> TenantWriteError {
+pub(crate) fn convert_write_txn_err(e: StorageError) -> TenantWriteError {
     match e {
         StorageError::WriteLockTimeout | StorageError::WriteTxnHeldByCurrentSession => {
             // 待機中に文の期限が来ていたなら `55P03` ではなく `57014`（Issue #1953。SQL-71 (3)）。
@@ -652,36 +652,16 @@ impl<'a> WriteTarget<'a> {
     ) -> Result<T, Er> {
         match self {
             WriteTarget::Autocommit(storage) => {
-                let write_txn = storage
-                    .begin_write_txn()
-                    .map_err(|e| Er::from(convert_write_txn_err(e)))?;
-                // ビュー経由の書き込み（TABLE-43・Issue #1671）なら、書き換え時点の定義と照合する。
-                // 不一致は書き込み前に `Err` で返り、`write_txn` は drop（abort）される。
-                verify_view_write_scope(&write_txn).map_err(Er::from)?;
-                let (value, effect) = f(&write_txn)?;
-                match effect {
-                    TxnEffect::Wrote => {
-                        // 共有の確定境界での即時期限確認（Issue #1953。SQL-71）。行ループの
-                        // 間引き確認や先行の確認の後に期限が切れても、commit 前なら `57014` で
-                        // 止め（`write_txn` は drop で abort し副作用ゼロ）、成功を返さない。
-                        check_interrupt_now().map_err(Er::from)?;
-                        let (value, _) = crate::recovery::commit_boundary::commit_and_finish(
-                            write_txn,
-                            value,
-                            |v| {
-                                post_commit(storage, v);
-                                crate::recovery::commit_boundary::PostCommitResult::Ok
-                            },
-                        )
-                        .map_err(|e| Er::from(TenantWriteError::from(e)))?;
-                        Ok(value)
-                    }
-                    // 何も書いていないため drop（abort）で閉じ、世代を進めない。
-                    TxnEffect::NoOp => {
-                        drop(write_txn);
-                        Ok(value)
-                    }
-                }
+                // 大きい一意キー索引の作り直しは、`write_txn` を破棄した後にここで進める（やり直しの入口が外側に
+                // あれば、そちらに任せる）。
+                let rebuild = crate::constraint::rebuild::RebuildScope::enter_if_absent();
+                let result = Self::autocommit_txn(storage, f, post_commit);
+                crate::constraint::rebuild::finish_without_retry(
+                    storage,
+                    rebuild,
+                    |e| Er::from(TenantWriteError::TriggerFailed(e)),
+                    result,
+                )
             }
             WriteTarget::InTxn(write_txn) => {
                 // 照合は書き込み前に失敗するため、共有 `write_txn` は汚れない（再試行しても安全）。
@@ -692,6 +672,41 @@ impl<'a> WriteTarget<'a> {
                 if matches!(effect, TxnEffect::Wrote) {
                     check_interrupt_now().map_err(Er::from)?;
                 }
+                Ok(value)
+            }
+        }
+    }
+
+    /// [`Self::with_txn_post_commit`] の `Autocommit` 側の本体。戻った時点で writer を放している。
+    fn autocommit_txn<T, Er: From<TenantWriteError>>(
+        storage: &Storage,
+        f: impl FnOnce(&redb::WriteTransaction) -> Result<(T, TxnEffect), Er>,
+        post_commit: impl FnOnce(&Storage, &T),
+    ) -> Result<T, Er> {
+        let write_txn = storage
+            .begin_write_txn()
+            .map_err(|e| Er::from(convert_write_txn_err(e)))?;
+        // ビュー経由の書き込み（TABLE-43・Issue #1671）なら、書き換え時点の定義と照合する。
+        // 不一致は書き込み前に `Err` で返り、`write_txn` は drop（abort）される。
+        verify_view_write_scope(&write_txn).map_err(Er::from)?;
+        let (value, effect) = f(&write_txn)?;
+        match effect {
+            TxnEffect::Wrote => {
+                // 共有の確定境界での即時期限確認（Issue #1953。SQL-71）。行ループの
+                // 間引き確認や先行の確認の後に期限が切れても、commit 前なら `57014` で
+                // 止め（`write_txn` は drop で abort し副作用ゼロ）、成功を返さない。
+                check_interrupt_now().map_err(Er::from)?;
+                let (value, _) =
+                    crate::recovery::commit_boundary::commit_and_finish(write_txn, value, |v| {
+                        post_commit(storage, v);
+                        crate::recovery::commit_boundary::PostCommitResult::Ok
+                    })
+                    .map_err(|e| Er::from(TenantWriteError::from(e)))?;
+                Ok(value)
+            }
+            // 何も書いていないため drop（abort）で閉じ、世代を進めない。
+            TxnEffect::NoOp => {
+                drop(write_txn);
                 Ok(value)
             }
         }
@@ -4086,6 +4101,72 @@ fn upsert_typed_rows_impl(
                 &schema,
                 crate::sql::policy_eval::PolicyCheckKind::ConflictSelectUsing,
             )?;
+            // 対象省略の衝突判定は一意索引を要るので、`CHECK` を先に判定する（PostgreSQL と同順。Issue #4661）。
+            let proposed_checks = match target {
+                UpsertTarget::AnyUnique => {
+                    crate::sql::check_constraint::CompiledChecks::compile(&schema)?
+                }
+                UpsertTarget::RowId | UpsertTarget::Unique(_) => None,
+            };
+            // 提案行 1 行の、行 id・生成列の計算後の値（生成列が無ければ `None`）と、INSERT 側ポリシー・`CHECK` の検査
+            // （RLS-13・Issue #2277。衝突判定より前）。生成列は通常列が確定した直後に計算し、以降はすべて
+            // 計算後の提案行を見る（Issue #3328）。
+            let propose = |row_idx: usize,
+                           id: u64,
+                           orig_values: &[crate::row_codec::Value]|
+             -> Result<
+                (u64, Option<Vec<crate::row_codec::Value>>),
+                TenantWriteError,
+            > {
+                // 新規挿入分岐が使う行 id（採番方式の表は払い出し済みの rowid）。
+                let insert_id: u64 = match &new_row_ids {
+                    Some(ids) => ids.get(row_idx).map(|r| r.legacy_id()).ok_or_else(|| {
+                        TenantWriteError::Catalog(CatalogError::Invalid(
+                            "row id allocation count mismatch".to_string(),
+                        ))
+                    })?,
+                    None => id,
+                };
+                let computed_values: Option<Vec<crate::row_codec::Value>> = match &generated {
+                    Some(g) => {
+                        let mut v = orig_values.to_vec();
+                        let proposed_embedding: &[f32] = match vector_idx {
+                            Some(idx) => vector_embedding_slice(&schema, idx, orig_values)?,
+                            None => &[],
+                        };
+                        g.compute_values(insert_id, proposed_embedding, &mut v, None)?;
+                        Some(v)
+                    }
+                    None => None,
+                };
+                if policy_proposed.is_some() || proposed_checks.is_some() {
+                    let values = computed_values.as_deref().unwrap_or(orig_values);
+                    let proposed_embedding: &[f32] = match vector_idx {
+                        Some(idx) => vector_embedding_slice(&schema, idx, values)?,
+                        None => &[],
+                    };
+                    let proposed_metadata =
+                        crate::row_codec::encode_scalar_columns(&schema, values)
+                            .map_err(|e| CatalogError::Invalid(e.to_string()))?;
+                    if let Some(policy) = policy_proposed.as_ref() {
+                        policy.enforce(
+                            &schema,
+                            insert_id,
+                            proposed_embedding,
+                            &proposed_metadata,
+                        )?;
+                    }
+                    if let Some(checks) = proposed_checks.as_ref() {
+                        checks.enforce(
+                            &schema,
+                            insert_id,
+                            proposed_embedding,
+                            &proposed_metadata,
+                        )?;
+                    }
+                }
+                Ok((insert_id, computed_values))
+            };
             // 対象省略（SQL-49、Issue #1736）の衝突判定器。行の書き込み前に永続索引を最新にする。
             // 索引テーブルのハンドルは `enforce_row_constraints_in_txn` の前に drop する。
             let mut any_unique_probe: Option<crate::constraint::AnyUniqueProbe<'_>> =
@@ -4096,6 +4177,16 @@ fn upsert_typed_rows_impl(
                         &schema,
                         ctx.tenant_id(),
                         &row_table,
+                        || {
+                            if policy_proposed.is_none() && proposed_checks.is_none() {
+                                return Ok(());
+                            }
+                            for (row_idx, (id, orig_values)) in rows.iter().enumerate() {
+                                check_interrupt()?;
+                                propose(row_idx, *id, orig_values)?;
+                            }
+                            Ok(())
+                        },
                     )?)
                 } else {
                     None
@@ -4147,42 +4238,9 @@ fn upsert_typed_rows_impl(
             let mut pre_images = crate::constraint::UpdatedKeyPreImages::new();
             for (row_idx, (id, orig_values)) in rows.iter().enumerate() {
                 check_interrupt()?;
-                // 新規挿入分岐が使う行 id（採番方式の表は払い出し済みの rowid）。
-                let insert_id: u64 = match &new_row_ids {
-                    Some(ids) => ids.get(row_idx).map(|r| r.legacy_id()).ok_or_else(|| {
-                        TenantWriteError::Catalog(CatalogError::Invalid(
-                            "row id allocation count mismatch".to_string(),
-                        ))
-                    })?,
-                    None => *id,
-                };
-                // 生成列は提案行の通常列が確定した直後（INSERT 側ポリシー検査・衝突判定・`EXCLUDED` 参照の
-                // いずれより前）に計算する。以降はすべて計算後の提案行を見る（Issue #3328）。
-                let computed_values: Option<Vec<crate::row_codec::Value>> = match &generated {
-                    Some(g) => {
-                        let mut v = orig_values.to_vec();
-                        let proposed_embedding: &[f32] = match vector_idx {
-                            Some(idx) => vector_embedding_slice(&schema, idx, orig_values)?,
-                            None => &[],
-                        };
-                        g.compute_values(insert_id, proposed_embedding, &mut v, None)?;
-                        Some(v)
-                    }
-                    None => None,
-                };
+                let (insert_id, computed_values) = propose(row_idx, *id, orig_values)?;
                 let values: &[crate::row_codec::Value] =
                     computed_values.as_deref().unwrap_or(orig_values);
-                // 提案行への INSERT 側ポリシー検査（RLS-13・Issue #2277）。衝突判定より前。
-                if let Some(checks) = policy_proposed.as_ref() {
-                    let proposed_embedding: &[f32] = match vector_idx {
-                        Some(idx) => vector_embedding_slice(&schema, idx, values)?,
-                        None => &[],
-                    };
-                    let proposed_metadata =
-                        crate::row_codec::encode_scalar_columns(&schema, values)
-                            .map_err(|e| CatalogError::Invalid(e.to_string()))?;
-                    checks.enforce(&schema, insert_id, proposed_embedding, &proposed_metadata)?;
-                }
                 // 衝突判定の対象行 id を対象ごとに決定する（Issue #1074）。`(id)`
                 // 対象は常に VALUES 自身の `id` で判定する（既存挙動、無変更）。
                 // UNIQUE 対象は上記の事前走査で一致した既存行の `id` を使う（対象

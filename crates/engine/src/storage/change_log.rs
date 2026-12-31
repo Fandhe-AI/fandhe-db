@@ -156,7 +156,8 @@ impl Unrecordable {
         }
     }
 
-    /// 原因を stderr へ（同じ秒に 1 回まで）出して、クライアントへ返すエラーを作る。
+    /// 原因を stderr へ（同じ秒に 1 回まで）出して、クライアントへ返すエラーを作る。大きさの上限なら、文の中の
+    /// 一意キー索引の作り直しを文の外へ回す（Issue #4661）。
     pub(crate) fn refuse(self) -> StorageError {
         // 抑止は原因ごと（ある原因の連続拒否で、別の原因の最初の 1 行が隠れない）。
         const CAUSES: usize = 8;
@@ -168,6 +169,9 @@ impl Unrecordable {
         let slot = LAST_LOG_SECS.get(self as usize);
         if slot.is_none_or(|l| l.swap(now, Ordering::Relaxed) != now) {
             crate::log_stderr!("engine: change log: commit refused: {}", self.text());
+        }
+        if matches!(self, Self::FrameLimit | Self::AfterImage | Self::Record) {
+            crate::constraint::rebuild::note_commit_refused();
         }
         StorageError::CommitFootprintUnrecordable
     }
@@ -1595,6 +1599,11 @@ impl<'txn, K: Key + 'static, V: Value + 'static> CapturingTable<'txn, K, V> {
         self.capture
             .as_ref()
             .is_some_and(|c| c.frame.lock().is_unrecordable())
+    }
+
+    /// このトランザクションの捕捉の上限（捕捉が無ければ `None`）。1 commit に収まる量を先に決める処理が使う。
+    pub(crate) fn capture_limits(&self) -> Option<CaptureLimits> {
+        self.capture.as_ref().map(|c| c.frame.limits)
     }
 
     pub(crate) fn insert<'k, 'v>(

@@ -16,7 +16,17 @@ use crate::storage::Visibility;
 use crate::test_util::temp_db::{unique_db_path, CleanupGuard};
 use std::path::Path;
 
+#[cfg(feature = "test-sync-points")]
+mod default_limits;
+#[cfg(feature = "test-sync-points")]
+mod exceptions;
+#[cfg(feature = "test-sync-points")]
+mod limits;
 mod rename;
+#[cfg(feature = "test-sync-points")]
+mod resume;
+#[cfg(feature = "test-sync-points")]
+mod retry_checks;
 
 /// 1 テナント分の索引の中身（サブキーと値。昇順）。
 type Entries = Vec<(Vec<u8>, Vec<u8>)>;

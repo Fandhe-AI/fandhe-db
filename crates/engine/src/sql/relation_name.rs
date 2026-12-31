@@ -1079,85 +1079,113 @@ fn skip_group(tokens: &[Token], open: usize) -> Option<usize> {
     None
 }
 
+/// 文脈依存の構文語の一覧と、その語が名前のときに論理ダンプが返す理由を作る。理由に載る名前は、この固定の
+/// 一覧の語だけで、利用者が書いた文字列は載らない。
+macro_rules! syntax_words {
+    ($($w:literal),* $(,)?) => {
+        const SYNTAX_WORDS: &[(&str, &str)] = &[$((
+            $w,
+            concat!(
+                "the name is the SQL word ",
+                $w,
+                ", which CREATE rejects inside a schema; rename the object and dump again"
+            ),
+        )),*];
+    };
+}
+
+syntax_words![
+    "IF",
+    "NOT",
+    "EXISTS",
+    "ONLY",
+    "TABLE",
+    "TEMP",
+    "TEMPORARY",
+    "GLOBAL",
+    "LOCAL",
+    "UNLOGGED",
+    "VIEW",
+    "INDEX",
+    "UNIQUE",
+    "CONCURRENTLY",
+    "RECURSIVE",
+    "LATERAL",
+    "NATURAL",
+    "INNER",
+    "LEFT",
+    "RIGHT",
+    "FULL",
+    "CROSS",
+    "OUTER",
+    "JOIN",
+    "ON",
+    "USING",
+    "SET",
+    "VALUES",
+    "DEFAULT",
+    "AS",
+    "CASCADE",
+    "RESTRICT",
+    "RESTART",
+    "CONTINUE",
+    "IDENTITY",
+    "INTO",
+    "REFERENCES",
+    "WITH",
+    "MATERIALIZED",
+    "DISTINCT",
+    "OR",
+    "REPLACE",
+    "IN",
+    "IS",
+    "NULL",
+    "LIKE",
+    "ILIKE",
+    "BETWEEN",
+    "FOR",
+    "SHARE",
+    "MODE",
+    "NOWAIT",
+    "DELETE",
+    "UPDATE",
+    "INSERT",
+    "TRUNCATE",
+    "DROP",
+    "ALTER",
+    "CREATE",
+    "COPY",
+    "COMMENT",
+    "LOCK",
+    "GROUP",
+    "HAVING",
+    "UNION",
+    "INTERSECT",
+    "EXCEPT",
+    "WINDOW",
+    "OFFSET",
+    "FETCH",
+    "RETURNING",
+    "CONFLICT",
+];
+
+/// SCHEMA の中の名前 `name` が構文語と一致するとき、論理ダンプが返す固定の理由。改名でだけ作れるこの名前は、
+/// 復元の `CREATE` が拒否する（[`collides_with_syntax_word`]）。呼び出し元は `catalog::ddl_export`。
+pub(crate) fn syntax_word_dump_refusal(name: &str) -> Option<&'static str> {
+    SYNTAX_WORDS
+        .iter()
+        .find(|(w, _)| name.eq_ignore_ascii_case(w))
+        .map(|(_, reason)| *reason)
+}
+
 /// 解決後の名前を裸の `Token::Ident` に置き換えると、後段の構文解析が構文語として
 /// 再解釈しうるか（`DROP TABLE public.if EXISTS x` の `if` 等）。予約語トークンになる語、
 /// または文脈依存の構文語に一致する名前は置き換えず拒否する（fail-closed）。
 pub(crate) fn collides_with_syntax_word(name: &str) -> bool {
-    const SYNTAX_WORDS: &[&str] = &[
-        "IF",
-        "NOT",
-        "EXISTS",
-        "ONLY",
-        "TABLE",
-        "TEMP",
-        "TEMPORARY",
-        "GLOBAL",
-        "LOCAL",
-        "UNLOGGED",
-        "VIEW",
-        "INDEX",
-        "UNIQUE",
-        "CONCURRENTLY",
-        "RECURSIVE",
-        "LATERAL",
-        "NATURAL",
-        "INNER",
-        "LEFT",
-        "RIGHT",
-        "FULL",
-        "CROSS",
-        "OUTER",
-        "JOIN",
-        "ON",
-        "USING",
-        "SET",
-        "VALUES",
-        "DEFAULT",
-        "AS",
-        "CASCADE",
-        "RESTRICT",
-        "RESTART",
-        "CONTINUE",
-        "IDENTITY",
-        "INTO",
-        "REFERENCES",
-        "WITH",
-        "MATERIALIZED",
-        "DISTINCT",
-        "OR",
-        "REPLACE",
-        "IN",
-        "IS",
-        "NULL",
-        "LIKE",
-        "ILIKE",
-        "BETWEEN",
-        "FOR",
-        "SHARE",
-        "MODE",
-        "NOWAIT",
-        "DELETE",
-        "UPDATE",
-        "INSERT",
-        "TRUNCATE",
-        "DROP",
-        "ALTER",
-        "CREATE",
-        "COPY",
-        "COMMENT",
-        "LOCK",
-        "GROUP",
-        "HAVING",
-        "UNION",
-        "INTERSECT",
-        "EXCEPT",
-        "WINDOW",
-        "OFFSET",
-        "FETCH",
-        "RETURNING",
-        "CONFLICT",
-    ];
-    if SYNTAX_WORDS.iter().any(|w| name.eq_ignore_ascii_case(w)) {
+    if SYNTAX_WORDS
+        .iter()
+        .any(|(w, _)| name.eq_ignore_ascii_case(w))
+    {
         return true;
     }
     !matches!(

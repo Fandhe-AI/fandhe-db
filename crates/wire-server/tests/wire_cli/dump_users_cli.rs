@@ -21,7 +21,7 @@ use wire_server::dump_opt::{DumpParts, DumpScope};
 
 /// `hash-password` で `pw` の PHC を作り、与えた (利用者, テナント) の行から users ファイルを書く。
 /// 書いた PHC を返す（出力に漏れないことの確認に使う）。
-fn write_store(path: &str, rows: &[(&str, &str)]) -> String {
+pub(crate) fn write_store(path: &str, rows: &[(&str, &str)]) -> String {
     let mut child = Command::new(env!("CARGO_BIN_EXE_wire-server"))
         .arg("hash-password")
         .stdin(Stdio::piped())
@@ -46,7 +46,7 @@ fn write_store(path: &str, rows: &[(&str, &str)]) -> String {
     phc
 }
 
-fn spawn_server(users: &str, db: &str) -> (ChildGuard, std::net::SocketAddr) {
+pub(crate) fn spawn_server(users: &str, db: &str) -> (ChildGuard, std::net::SocketAddr) {
     let mut g = ChildGuard(
         Command::new(env!("CARGO_BIN_EXE_wire-server"))
             .args(["--users", users, "--db", db, "--bind", "127.0.0.1:0"])
@@ -84,7 +84,7 @@ fn try_exec(stream: &mut std::net::TcpStream, sql: &str) -> Result<usize, String
     }
 }
 
-fn exec_ok(stream: &mut std::net::TcpStream, sql: &str) {
+pub(crate) fn exec_ok(stream: &mut std::net::TcpStream, sql: &str) {
     if let Err(state) = try_exec(stream, sql) {
         panic!("{sql} failed with sqlstate {state}");
     }
@@ -209,7 +209,7 @@ fn users_file_database_round_trips_with_roles_and_privileges() {
 }
 
 /// 文を実行し、成功なら DataRow の本文の列、失敗なら SQLSTATE を返す（行の値まで比べる観測）。
-fn query(stream: &mut std::net::TcpStream, sql: &str) -> Result<Vec<Vec<u8>>, String> {
+pub(crate) fn query(stream: &mut std::net::TcpStream, sql: &str) -> Result<Vec<Vec<u8>>, String> {
     common::send_simple_query(stream, sql);
     let mut rows = Vec::new();
     let mut failed: Option<String> = None;
@@ -233,9 +233,8 @@ fn query(stream: &mut std::net::TcpStream, sql: &str) -> Result<Vec<Vec<u8>>, St
 }
 
 /// `role` が `alice` なら `alice`、ほかのロールなら `bob` で接続して `SET ROLE` で現在ロールを切り替える。
-/// DDL 権限を持つ `alice` は `SET ROLE` の後も所有者相当のままで、users ファイル由来の利用者は本人の間
-/// 全権限を持つ。このため権限の可否は、DDL 権限の無い `bob` が SQL で作ったロールへ切り替えて観測する。
-fn connect_as(addr: std::net::SocketAddr, role: &str) -> std::net::TcpStream {
+/// users ファイル由来の利用者は本人の間だけ全権限を持つ。権限の可否は、`bob` が SQL で作ったロールへ切り替えて観測する。
+pub(crate) fn connect_as(addr: std::net::SocketAddr, role: &str) -> std::net::TcpStream {
     let user = if role == "alice" { "alice" } else { "bob" };
     let mut c = common::authenticate_to_ready_for_query(addr, user, "pw");
     if role != "alice" {

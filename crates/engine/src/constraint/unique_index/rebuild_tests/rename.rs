@@ -10,11 +10,11 @@ use crate::storage::change_log::CaptureLimits;
 use crate::storage::Storage;
 
 /// 名前が前方一致する組（`t1` と `t10`）を含める。付け替えのテナントの列挙が隣を飛ばさないことの確認。
-const TENANTS: [&str; 3] = ["t1", "t10", "t2"];
+pub(super) const TENANTS: [&str; 3] = ["t1", "t10", "t2"];
 
 /// 主キー・複合 `UNIQUE`・式・列と式の混在・部分・式つきの部分索引を持つ表 `ux`。整数の除算の索引は以前の版で作った
 /// もの（倍精度）、`ux_typed` は新しく作ったもの（型付きの計算）。
-fn seed_all_kinds(path: &Path) {
+pub(super) fn seed_all_kinds(path: &Path) {
     let core = EngineCore::open(path).expect("create");
     for sql in [
         "CREATE TABLE ux (id INT PRIMARY KEY, a INT, k INT, v TEXT, UNIQUE (k, v))",
@@ -36,7 +36,7 @@ fn seed_all_kinds(path: &Path) {
     }
 }
 
-fn run(path: &Path, statements: &[&str]) {
+pub(super) fn run(path: &Path, statements: &[&str]) {
     let core = EngineCore::open(path).expect("open");
     for sql in statements {
         exec(&core, "t1", sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
@@ -44,10 +44,10 @@ fn run(path: &Path, statements: &[&str]) {
 }
 
 /// 列の位置の順（`id`, `a`, `k`, `v`）の今の名前。
-type Names<'a> = [&'a str; 4];
+pub(super) type Names<'a> = [&'a str; 4];
 
 /// 既存の行と重なる書き込みが、どの種類の一意キーでも `23505` になり、重ならない書き込みは通ること。
-fn assert_enforced(core: &EngineCore, tenant: &str, names: Names<'_>, fresh: i32) {
+pub(super) fn assert_enforced(core: &EngineCore, tenant: &str, names: Names<'_>, fresh: i32) {
     let [id, a, k, v] = names;
     let columns = format!("{id}, {a}, {k}, {v}");
     for (what, values) in [
@@ -79,7 +79,7 @@ fn assert_enforced(core: &EngineCore, tenant: &str, names: Names<'_>, fresh: i32
     exec(core, tenant, &ok).unwrap_or_else(|e| panic!("{tenant}: {ok}: {e}"));
 }
 
-fn delete_index_table(path: &Path) {
+pub(super) fn delete_index_table(path: &Path) {
     let db = redb::Database::create(path).expect("open raw");
     let txn = db.begin_write().expect("begin");
     let name = crate::catalog::user_uniq_table_name("ux");
@@ -91,7 +91,7 @@ fn delete_index_table(path: &Path) {
 
 /// 今の索引が、同じ DB から索引を消して作り直したものと、マーカーを含めて一致すること。両方へ同じ行を書いて
 /// 比べる（作り直しは書き込みの中で起きる）。`path` 側が作り直されていないことは目印で確かめる。
-fn assert_matches_rebuilt(path: &Path, names: Names<'_>, fresh: i32) {
+pub(super) fn assert_matches_rebuilt(path: &Path, names: Names<'_>, fresh: i32) {
     let reference = unique_db_path("uniq-rename-reference");
     let _g = CleanupGuard(reference.clone());
     std::fs::copy(path, &reference).expect("copy");
@@ -100,7 +100,11 @@ fn assert_matches_rebuilt(path: &Path, names: Names<'_>, fresh: i32) {
         plant_sentinel(path, "ux", tenant);
     }
     for db in [path, reference.as_path()] {
-        let core = EngineCore::open(db).expect("open");
+        let mut storage = Storage::open(db).expect("open");
+        if storage.change_log_required() {
+            storage.enable_change_log().expect("enable");
+        }
+        let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
         for tenant in TENANTS {
             assert_enforced(&core, tenant, names, fresh);
         }
@@ -232,7 +236,7 @@ fn marker_of_a_dropped_constraint_is_not_revived() {
 }
 
 /// 1 つの Tx で文を順に流し、文ごとに期待する符号（`None` は成功）と照合する。
-fn in_txn(core: &EngineCore, tenant: &str, steps: &[(&str, Option<&str>)]) {
+pub(super) fn in_txn(core: &EngineCore, tenant: &str, steps: &[(&str, Option<&str>)]) {
     let ctx = PolicyContext::with_visibilities(tenant, [Visibility::Public, Visibility::Private])
         .expect("valid tenant");
     let mut session = SessionState::default();
@@ -367,11 +371,16 @@ fn interrupted_rename_changes_nothing() {
 }
 
 /// 変更ログの上限を小さくして開く。索引の作り直し（1 行で 6 キー）は収まらず、1 行の書き込みは収まる。
-fn open_limited(path: &Path) -> EngineCore {
+pub(super) fn open_limited(path: &Path) -> EngineCore {
+    open_with_max_keys(path, 100)
+}
+
+/// 1 commit に積めるキーの数の上限を `max_keys` にして開く。
+pub(super) fn open_with_max_keys(path: &Path, max_keys: usize) -> EngineCore {
     let mut storage = Storage::open(path).expect("open");
     storage
         .enable_change_log_with(CaptureLimits {
-            max_keys: 100,
+            max_keys,
             ..CaptureLimits::default()
         })
         .expect("enable");
@@ -453,7 +462,8 @@ fn writes_after_a_rename_fit_the_change_log_limit() {
     }
 }
 
-/// 作り直しが変更ログの上限に当たると、commit を待たずにその文が `54000` になり、索引も行も変えない。
+/// 明示 Tx の中の作り直しが変更ログの上限に当たると、commit を待たずにその文が `54000` になる。作り終えて
+/// いない索引で行を受け入れることは無く、自動コミットの文は作り直しを終えてから判定する。
 #[test]
 fn rebuild_over_the_change_log_limit_stops_in_the_statement() {
     let path = unique_db_path("uniq-rebuild-limit");
@@ -467,7 +477,6 @@ fn rebuild_over_the_change_log_limit_stops_in_the_statement() {
         exec(&core, "t1", &sql).expect("rows");
     }
     downgrade(&path, "t1", |_| true);
-    let before = entries(&path, "t1");
     {
         let core = open_limited(&path);
         in_txn(
@@ -485,11 +494,16 @@ fn rebuild_over_the_change_log_limit_stops_in_the_statement() {
         );
         assert_eq!(
             exec(&core, "t1", "INSERT INTO ux (id, a) VALUES (7, 1)"),
-            Err("54000".to_string()),
+            Err("23505".to_string()),
             "an unbuilt index is never used to accept a row"
         );
     }
-    assert_eq!(marker(&entries(&path, "t1")), marker(&before));
+    let rebuilt = entries(&path, "t1");
+    assert_eq!(
+        rebuilt.len(),
+        999 * 2 + 1,
+        "two keys per row and the marker"
+    );
 }
 
 /// 作り直しは行ごと・消すキーごとに取り消しと期限を確かめる。中断した文は索引を途中の状態で残さず、

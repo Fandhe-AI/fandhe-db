@@ -15,7 +15,7 @@
 //! 対象の有無を問わず常に `42501` を返し、DDL 権限をテーブル存在のオラクルにしない。
 //!
 //! [`crate::policy::PolicyContext`] は認証主体を持たないため、DDL 権限は接続単位の
-//! [`crate::sql::mode::SessionState::ddl_allowed`] として持ち、wire-server の handshake が
+//! [`crate::sql::mode::SessionState`] が持ち（`operator_privilege_active`）、wire-server の handshake が
 //! 認証成功後に 1 回だけ付与する。テナント境界とは別軸の権限で（テーブル・カタログは
 //! 全テナント共有）、RLS の判定を変更しない。
 

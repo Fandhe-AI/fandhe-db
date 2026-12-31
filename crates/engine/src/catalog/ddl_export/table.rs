@@ -16,9 +16,10 @@ use super::super::{
 };
 use super::quote::{
     ensure_no_internal_key, literal, push_collation, push_ident, quote_check_names,
-    quote_session_names, Namer,
+    quote_legacy_bool_columns, quote_session_names, Namer,
 };
 use super::{unsupported, Ctx, SchemaDdlError};
+use crate::sql::lexer::StoredText;
 use std::collections::BTreeMap;
 
 /// 暗黙 SEQUENCE の索引（SEQUENCE の relation キー → 定義と所有者）。
@@ -314,7 +315,12 @@ fn render_column<E>(
     // （DEFAULT は出さない。復元時に構文段・束縛段が同じ正規描画へ戻す往復を保つ）。
     if let Some(generated) = &col.generated {
         s.push_str(" GENERATED ALWAYS AS (");
-        s.push_str(&quote_session_names(&generated.expression));
+        let expression = quote_legacy_bool_columns(
+            "generated column",
+            &generated.expression,
+            StoredText::Expression,
+        )?;
+        s.push_str(&quote_session_names(&expression));
         s.push_str(") STORED");
     }
     Ok(s)
@@ -402,7 +408,9 @@ fn render_check<E>(ck: &CheckConstraint) -> Result<String, SchemaDdlError<E>> {
     let mut s = String::from("CONSTRAINT ");
     push_ident(&mut s, &ck.name)?;
     s.push_str(" CHECK (");
-    s.push_str(&quote_check_names(&ck.predicate_sql));
+    let predicate =
+        quote_legacy_bool_columns("check constraint", &ck.predicate_sql, StoredText::Check)?;
+    s.push_str(&quote_check_names(&predicate));
     s.push(')');
     Ok(s)
 }
@@ -574,9 +582,12 @@ pub(super) fn render_create_view<E>(
 ) -> Result<String, SchemaDdlError<E>> {
     // 名前の無い `CASE` を持つ以前の本文は、復元先で列名が変わらないよう名前を補って出す。
     let repinned = crate::sql::lexer::repinned_stored_view_body(&def.body_sql);
-    let body = ctx
-        .namer
-        .externalize::<E>("view", repinned.as_deref().unwrap_or(&def.body_sql))?;
+    let stored = quote_legacy_bool_columns(
+        "view",
+        repinned.as_deref().unwrap_or(&def.body_sql),
+        StoredText::ViewBody,
+    )?;
+    let body = ctx.namer.externalize::<E>("view", &stored)?;
     let body = view_body_for_restore(body);
     let mut s = String::from("CREATE VIEW ");
     s.push_str(&ctx.namer.qualified_required::<E>(view_key)?);
@@ -612,7 +623,9 @@ pub(super) fn render_create_materialized_view<E>(
     key: &str,
     def: &MaterializedViewDef,
 ) -> Result<String, SchemaDdlError<E>> {
-    let body = matview_body_for_restore(&def.body_sql).ok_or_else(|| {
+    let stored =
+        quote_legacy_bool_columns("materialized view", &def.body_sql, StoredText::ViewBody)?;
+    let body = matview_body_for_restore(&stored).ok_or_else(|| {
         unsupported(
             "materialized view",
             "stored body cannot be restored with the same meaning",

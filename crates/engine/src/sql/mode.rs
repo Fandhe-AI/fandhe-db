@@ -180,6 +180,9 @@ pub struct SessionState {
     /// 認証成功後に 1 回だけ行う契約——SQL 文経由で自身の権限を昇格する経路は
     /// 構造的に存在しない（[`Self::allow_ddl`] 以外に本フィールドを変更する
     /// 公開手段を持たない）。`sql::privilege_gate` が唯一の判定点（`require_ddl_permission` はそのファサード）。
+    ///
+    /// 付与の記録であって、今効いているかではない。判定は必ず [`Self::operator_privilege_active`] を通す
+    /// （`SET ROLE` の間は外れる。Issue #4676）。直接読んでよいのは、写しを作る所とその関数だけ。
     ddl_allowed: bool,
     /// ブートストラップで作られた初期ロールの「テナントのオブジェクトへの全権限」（SQL-39 (5)、Issue #2238）。
     /// 既定 `false`。認証層（wire-server）が、永続化された初期権限を見て認証成功後に 1 回だけ立てる契約で、
@@ -970,13 +973,14 @@ impl SessionState {
 
     /// 認可済みの `SET ROLE` の結果を現在のロールにする（`sql::role_ddl::execute_set_role` だけが、
     /// セッションのロールから `SET` 真のメンバーシップの経路で到達できると確認した後に呼ぶ。
-    /// `session_role_id`・`ddl_allowed`・テナントの可視範囲は変えない。Issue #1963）。
+    /// `session_role_id`・テナントの可視範囲は変えない。Issue #1963）。運用者権限と初期ロールの全権限は、付与の
+    /// 記録を残したまま、別のロールの間は効かなくなる（Issue #4676）。
     pub(crate) fn set_current_role_id(&mut self, id: u64) {
         self.current_role_id = Some(id);
     }
 
     /// `RESET ROLE`／`SET ROLE NONE` の実体。現在のロールをセッションのロールへ戻す（未束縛なら何も
-    /// 変えない。権限は何も与えない。Issue #1963）。
+    /// 変えない。Issue #1963）。認証時に付与された権限が再び効くだけで、新しい権限は与えない。
     pub(crate) fn reset_current_role(&mut self) {
         self.current_role_id = self.session_role_id;
     }
@@ -1109,21 +1113,27 @@ impl SessionState {
         &mut self.udfs
     }
 
-    /// このセッションが DDL 実行権限（SQL-23、TASK-203、Issue #902）を持つか。
-    /// [`crate::sql::privilege_gate`] が唯一の判定点として参照する。
-    pub fn ddl_allowed(&self) -> bool {
-        self.ddl_allowed
+    /// 運用者権限（`--ddl-allowed-users`。SQL-23・SQL-39・SQL-40 のポインタ）が、今の現在のロールで効いているか。
+    ///
+    /// 認証時に付与され（[`Self::allow_ddl`]）、かつ現在のロールがセッションのロール本人のときだけ真。`SET ROLE` で
+    /// 別のロールへ切り替えている間は外れ、`RESET ROLE` や `ROLLBACK` で現在のロールが戻れば追加の処理なしで戻る
+    /// （Issue #4676。PostgreSQL 17 が、スーパーユーザーでも切り替え先のロールで判定するのと同じ）。ロールに束縛されて
+    /// いないセッションは `SET ROLE` を実行できず、両方の ID が `None` なので付与のとおり。
+    ///
+    /// 運用者権限を読む唯一の入口。付与だけを見る値（切り替えを無視する値）は公開しない。
+    pub fn operator_privilege_active(&self) -> bool {
+        self.ddl_allowed && self.current_role_id == self.session_role_id
     }
 
-    /// オブジェクト権限の判定で「所有者相当」として ACL を飛ばす主体か。運用者権限（`ddl_allowed`）、または
-    /// 初期ロールの全権限で、現在のロールがセッションのロール本人のとき（`SET ROLE` 後は外れる。
-    /// PostgreSQL のスーパーユーザー相当の位置づけで、fail-closed）。DDL の可否は含まない（`ddl_allowed` のみ）。
+    /// オブジェクト権限の判定で「所有者相当」として ACL を飛ばす主体か。運用者権限か初期ロールの全権限が、今の
+    /// 現在のロールで効いているとき（どちらも `SET ROLE` の間は外れる。PostgreSQL のスーパーユーザー相当の位置づけで、
+    /// fail-closed）。DDL の可否は含まない（[`Self::operator_privilege_active`] のみ）。
     pub fn owner_equivalent(&self) -> bool {
-        self.ddl_allowed || self.acts_with_all_object_privileges()
+        self.operator_privilege_active() || self.acts_with_all_object_privileges()
     }
 
     /// 初期ロールの全権限が今のセッションに効いているか（現在のロールがセッションのロール本人のとき。`SET ROLE` 後は
-    /// 外れる）。[`Self::owner_equivalent`] と違い運用者権限（`ddl_allowed`）を数えない。DDL 権限だけでは許さない
+    /// 外れる）。[`Self::owner_equivalent`] と違い運用者権限（[`Self::operator_privilege_active`]）を数えない。DDL 権限だけでは許さない
     /// 判定（`REFRESH MATERIALIZED VIEW`。Issue #4665）が使う。
     pub(crate) fn acts_with_all_object_privileges(&self) -> bool {
         self.bootstrap_all_privileges
@@ -1166,8 +1176,8 @@ impl SessionState {
 
     /// このセッションへ DDL 実行権限を付与する。wire-server の handshake が
     /// 認証成功直後（`UserStore::is_ddl_allowed` が真の場合）に 1 回だけ呼ぶ
-    /// 契約とし、SQL 文経由で呼ばれる経路は持たない（`Self::ddl_allowed`
-    /// ドキュメント参照）。
+    /// 契約とし、SQL 文経由で呼ばれる経路は持たない。効くのは現在のロールがセッションの
+    /// ロール本人の間だけ（[`Self::operator_privilege_active`]）。
     pub fn allow_ddl(&mut self) {
         self.ddl_allowed = true;
     }
@@ -1220,6 +1230,44 @@ impl SessionState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 運用者権限の付与の記録（`ddl_allowed`）を、`SET ROLE` を考えずに読む所が増えたら落とす（Issue #4676）。
+    ///
+    /// フィールドは非公開なので、読めるのは本モジュールだけ。ここに並ぶ行のほかで読む必要が出たら、判定なら
+    /// `operator_privilege_active` を使い、写しなら期待値に足す。
+    #[test]
+    fn operator_grant_is_read_only_by_the_effective_check() {
+        let source = include_str!("mode.rs");
+        let production = source
+            .split_once("\n#[cfg(test)]\nmod tests {")
+            .expect("tests module")
+            .0;
+        let uses: Vec<&str> = production
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.starts_with("//") && l.contains("ddl_allowed"))
+            .collect();
+        assert_eq!(
+            uses,
+            [
+                // 定義。
+                "ddl_allowed: bool,",
+                // `trigger_subject_snapshot`: 発火元の写し（現在のロールとセッションのロールも一緒に写す）。
+                "ddl_allowed,",
+                "ddl_allowed: *ddl_allowed,",
+                // `restore_settings_from`・`reset_all_settings`: 触らない。
+                "ddl_allowed: _,",
+                "ddl_allowed: _,",
+                // `discard_all_reset`: 認証時の付与を残す。
+                "ddl_allowed,",
+                "ddl_allowed: *ddl_allowed,",
+                // 唯一の判定。
+                "self.ddl_allowed && self.current_role_id == self.session_role_id",
+                // `allow_ddl`: 認証層の付与。
+                "self.ddl_allowed = true;",
+            ]
+        );
+    }
 
     #[test]
     fn time_zone_defaults_to_utc_and_resets_to_startup_value() {
@@ -1482,9 +1530,12 @@ mod tests {
         s.apply_transaction_defaults(Some(crate::sql::transaction::TxnAccessMode::ReadOnly), None);
         let epoch = s.search_path_epoch();
         let next = s.discard_all_reset().unwrap();
-        assert!(s.ddl_allowed(), "元のセッションは変わらない");
+        assert!(
+            !s.operator_privilege_active(),
+            "元のセッションは切り替えたまま"
+        );
         assert_eq!(s.current_role_id(), Some(9));
-        assert!(next.ddl_allowed());
+        assert!(next.operator_privilege_active());
         assert_eq!(next.resolution_tenant(), Some("alice"));
         assert_eq!(next.session_user(), Some("alice"));
         assert_eq!(next.session_role_id(), Some(7));
@@ -1537,7 +1588,7 @@ mod tests {
         assert_eq!(s.current_role_id(), Some(7));
         assert_eq!(s.default_access_mode(), None);
         assert!(s.has_temp_tables());
-        assert!(s.ddl_allowed());
+        assert!(s.operator_privilege_active());
         assert_eq!(s.statement_timeout_reset_ms, 900);
     }
 

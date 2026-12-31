@@ -201,7 +201,7 @@ pub(crate) fn execute_create_role_in(
     let actor_id = crate::sql::grant_ddl::require_grant_principal(session)?;
     let m = NewRoleMemberships {
         actor_id,
-        owner_equivalent: session.ddl_allowed(),
+        owner_equivalent: session.operator_privilege_active(),
         in_roles: &stmt.in_roles,
         member_roles: &stmt.member_roles,
         admin_roles: &stmt.admin_roles,
