@@ -337,7 +337,11 @@ fn deadline_in_trigger_body_and_copy_commit_leaves_no_partial_state() {
                         Ok(2),
                         "{entry:?} n={n}"
                     );
-                    let start = start_after_interrupt_at(n);
+                    // COPY の確定は、トリガより前の入口に確認点が 1 つ多い。
+                    let start = start_after_interrupt_at(match entry {
+                        Entry::Copy => n.saturating_sub(1),
+                        _ => n,
+                    });
                     assert_eq!(
                         tx_audit_ns(&core, &mut session, &mut txn),
                         vec![start, start + 1, start + 2, start + 3],

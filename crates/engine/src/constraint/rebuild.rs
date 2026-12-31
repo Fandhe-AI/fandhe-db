@@ -25,7 +25,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::marker::PhantomData;
 use std::rc::Rc;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// 1 つの文がやり直す回数の上限（1 回ごとに 1 表の作り直しが終わっている）。
@@ -159,7 +159,7 @@ struct Finished {
 enum AfterFailure {
     /// 取り消し・切断か、作り直しと関係の無い失敗（`23505`・行ポリシー違反など）。何も進めない。
     Nothing,
-    /// 文の期限（`statement_timeout`）で終わった。1 commit 分だけ進める。
+    /// 文の期限（`statement_timeout`）か、文の途中の Tx の時間の上限で終わった。1 commit 分だけ進める。
     AdvanceOnce,
     /// 作り直しのために終わった。
     Rebuild,
@@ -170,7 +170,9 @@ impl Finished {
     /// 超えさせたかは区別できないので、作り直しのための失敗として扱う（作り直しが済めば次は区別が付く）。
     fn after_failure(&self, error: &impl Interrupted) -> AfterFailure {
         match error.interrupted() {
-            Some(InterruptReason::StatementTimeout) => AfterFailure::AdvanceOnce,
+            Some(InterruptReason::StatementTimeout | InterruptReason::TransactionTimeout) => {
+                AfterFailure::AdvanceOnce
+            }
             Some(InterruptReason::UserCancel | InterruptReason::ClientGone) => {
                 AfterFailure::Nothing
             }
@@ -198,6 +200,7 @@ impl Interrupted for TenantWriteError {
     fn interrupted(&self) -> Option<InterruptReason> {
         match self {
             Self::TriggerFailed(e) => e.interrupted(),
+            Self::Catalog(CatalogError::Interrupted(reason)) => Some(*reason),
             _ => None,
         }
     }
@@ -290,9 +293,11 @@ pub(crate) struct PendingRebuilds {
 #[derive(Debug, Default)]
 struct PendingState {
     queue: VecDeque<Pending>,
-    /// ほかの Tx の開始では登録を試さないテナントと、その期限（[`RETRY_DELAY`]）。登録ごとに休ませると、登録の数だけの
-    /// Tx が続けて期限に当たる。
+    /// ほかの Tx の開始では登録を試さないテナントと、その期限。登録ごとに休ませると、登録の数だけの Tx が続けて期限に
+    /// 当たる。
     resting: HashMap<Box<str>, Instant>,
+    /// どのテナントの登録も試さない期限。テナントの数が増えても、占有に使う時間の割合を [`REST_FACTOR`] で抑える。
+    all_resting: Option<Instant>,
     /// 試した回数の通し番号。
     attempts: u64,
 }
@@ -343,29 +348,38 @@ impl PendingRebuilds {
         queue.push_back(Pending { request, tried });
     }
 
-    /// `tenant` の登録を 1 つ引き受ける。登録が無いか、テナントが休みの間は `None`。
-    /// - 引き受けると先に休みへ入れる（同時に始まる Tx が、それぞれ別の登録を試さない）。[`Self::settle`] で結果を返す
+    /// `tenant` の登録を 1 つ引き受ける。登録が無いか、テナントか全体が休みの間は `None`。
+    /// - 引き受けると先に全体も休みへ入れる（試すのは同時に 1 つだけ）。[`Self::settle`] で結果を返す
     fn claim(&self, tenant: &str, now: Instant) -> Option<Request> {
         let mut state = self.lock();
-        if state.resting.get(tenant).is_some_and(|until| now < *until) {
+        let own = state.resting.get(tenant);
+        if own.into_iter().chain(&state.all_resting).any(|u| now < *u) {
             return None;
         }
         let request = state.pick(|r| &*r.tenant == tenant)?;
         state.resting.retain(|_, until| now < *until);
-        if let Some(until) = now.checked_add(RETRY_DELAY) {
+        state.all_resting = now.checked_add(RETRY_DELAY);
+        if let Some(until) = state.all_resting {
             state.resting.insert(tenant.into(), until);
         }
         Some(request)
     }
 
-    /// [`Self::claim`] の結果。`rest` なら今から改めて休ませ、そうでなければ次の Tx がすぐ続けられる。
-    fn settle(&self, tenant: &str, rest: bool) {
+    /// [`Self::claim`] の結果。今からテナントを `rest`、全体を `held`（占有した時間）の [`REST_FACTOR`] 倍だけ休ませる。
+    fn settle(&self, tenant: &str, rest: Duration, held: Duration) {
+        let now = Instant::now();
         let mut state = self.lock();
-        let until = Instant::now().checked_add(RETRY_DELAY).filter(|_| rest);
-        match until {
-            Some(until) => state.resting.insert(tenant.into(), until),
-            None => state.resting.remove(tenant),
-        };
+        if let Some(until) = now.checked_add(rest) {
+            state.resting.insert(tenant.into(), until);
+        }
+        state.all_resting = now.checked_add(held.saturating_mul(REST_FACTOR));
+    }
+
+    /// 試行を載せた Tx が無事に終わらなかったので、テナントを今から [`RETRY_DELAY`] の間休ませる。
+    fn rest_after_failure(&self, tenant: &str) {
+        if let Some(until) = Instant::now().checked_add(RETRY_DELAY) {
+            self.lock().resting.insert(tenant.into(), until);
+        }
     }
 
     fn remove(&self, request: &Request) {
@@ -375,7 +389,21 @@ impl PendingRebuilds {
     /// 休みを今終わらせる。
     #[cfg(test)]
     pub(crate) fn end_rests_for_test(&self) {
-        self.lock().resting.clear();
+        let mut state = self.lock();
+        state.resting.clear();
+        state.all_resting = None;
+    }
+
+    /// 全体の休みだけを今終わらせる。
+    #[cfg(test)]
+    pub(crate) fn end_shared_rest_for_test(&self) {
+        self.lock().all_resting = None;
+    }
+
+    /// `tenant` の休みの期限。
+    #[cfg(test)]
+    pub(crate) fn rest_until_for_test(&self, tenant: &str) -> Option<Instant> {
+        self.lock().resting.get(tenant).copied()
     }
 
     #[cfg(test)]
@@ -387,6 +415,16 @@ impl PendingRebuilds {
             .map(|p| p.request.table.to_string())
             .collect()
     }
+}
+
+/// 今の文が、作り直しの残る表へ書いたか。真なら、時間の上限で終わった後に区間の持ち主が 1 回進める。
+pub(crate) fn has_request() -> bool {
+    SCOPE
+        .try_with(|s| {
+            s.try_borrow()
+                .is_ok_and(|s| s.as_ref().is_some_and(|st| st.request.is_some()))
+        })
+        .unwrap_or(false)
 }
 
 /// 今の区間に、文の外で作り直す依頼があるか。やり直しの入口が、作り直しの前の状態を記録するために使う。
@@ -406,8 +444,42 @@ const TIME_SHARE: u32 = 4;
 /// 使い切りうるので譲る。
 const MIN_REMAINING: Duration = Duration::from_millis(50);
 
-/// 登録された作り直しが失敗した・時間を使いすぎた後、そのテナントの登録を、ほかの Tx の開始で次に試すまでの間隔。
+/// 登録された作り直しが失敗した・時間を使いすぎた後と、試行を載せた Tx が無事に終わらなかった後に、そのテナントの
+/// 登録を、ほかの Tx の開始で次に試すまでの間隔。
 const RETRY_DELAY: Duration = Duration::from_secs(5);
+
+/// うまくいった試行の後に休ませる時間の、使った時間に対する倍率。登録された作り直しが占有に使う割合は 11 分の 1 以下になる。
+const REST_FACTOR: u32 = 10;
+
+/// 登録された作り直しを 1 回進めた Tx が持つ印。[`Self::finish`] せずに終わると（上限・期限・ほかの失敗）、その
+/// テナントの登録を [`RETRY_DELAY`] の間休ませる。作り直しの残る表へ書いた文の失敗では休ませない（その表への
+/// 再試行のたびに進める必要がある）。
+pub(crate) struct CarriedRebuild {
+    /// 参照で持つと、`Drop` のために `SessionTransaction` の借用が使い終わった後まで延びる。
+    pending: Arc<PendingRebuilds>,
+    tenant: Option<Box<str>>,
+    advanced: bool,
+}
+
+impl CarriedRebuild {
+    /// 進めたか。真なら、その Tx の終わりに重ねて進めない（1 つの明示 Tx につき 1 commit 分）。
+    pub(crate) fn advanced(&self) -> bool {
+        self.advanced
+    }
+
+    /// Tx が無事に終わった。試行の後の休み（使った時間の [`REST_FACTOR`] 倍）だけを残す。
+    pub(crate) fn finish(mut self) {
+        self.tenant = None;
+    }
+}
+
+impl Drop for CarriedRebuild {
+    fn drop(&mut self) {
+        if let Some(tenant) = self.tenant.take().filter(|_| !has_request()) {
+            self.pending.rest_after_failure(&tenant);
+        }
+    }
+}
 
 /// `until`（Tx の上限の時刻）と文の期限のうち、早いほうまでの残り時間。どちらも無ければ `None`。
 fn remaining(until: Option<Instant>) -> Option<Duration> {
@@ -454,11 +526,25 @@ fn step(
     wait: Wait,
     until: Option<Instant>,
 ) -> Result<bool, TenantWriteError> {
+    // Tx の外の commit なので、呼び出し元の Tx の時間の上限では止めない（`until` で量だけを縮める）。
+    crate::interrupt::txn_deadline::exempt(|| {
+        step_outside(storage, request, wait, until, &mut None)
+    })
+}
+
+fn step_outside(
+    storage: &Storage,
+    request: &Request,
+    wait: Wait,
+    until: Option<Instant>,
+    acquired: &mut Option<Instant>,
+) -> Result<bool, TenantWriteError> {
     let wait = match wait {
         Wait::AtMost(limit) => Wait::AtMost(share(limit, until)),
         Wait::Yielding => wait,
     };
     let write_txn = begin(storage, wait).map_err(crate::tenant::convert_write_txn_err)?;
+    *acquired = Some(Instant::now());
     let result = step_in_txn(&write_txn, request, until)?;
     let StepResult::Advanced { complete } = result else {
         return Ok(true);
@@ -524,7 +610,10 @@ enum Rebuilt {
 ///
 /// 期限を過ぎていれば残り時間は 0 なので、writer を待たず 1 行だけ読む。取り消しも、この 1 commit の間は見ない。
 fn advance_ended(storage: &Storage, request: &Request) {
-    crate::interrupt::suppressed(|| advance_one(storage, request, None));
+    let wait = Wait::AtMost(REGISTERED_WAIT);
+    if let Ok(true) = crate::interrupt::suppressed(|| step(storage, request, wait, None)) {
+        storage.pending_rebuilds().remove(request);
+    }
 }
 
 /// 依頼された表の索引を、完成するか `until` を過ぎるまで作り直す。writer を持たないスレッドから呼ぶ。
@@ -613,8 +702,7 @@ pub(crate) fn run_first_in_section<T>(
     retry_loop(storage, scope, deadline, |e| e, register, run)
 }
 
-/// 文が成功した Tx は writer を持ち続けるので、残った依頼は登録だけする。小さい作り直しも、確定が失敗すれば
-/// 取り消されるので登録する。
+/// 依頼を登録する。暗黙 Tx の成功した文にも使う（writer を持ち続け、確定が失敗すれば作り直しも取り消されるため）。
 fn register(storage: &Storage, found: &Found) {
     storage.pending_rebuilds().register(found.request.clone());
 }
@@ -743,6 +831,8 @@ pub(crate) fn run_in_transaction<'e, T>(
     let result = run(txn);
     if let Some(finished) = scope.finish() {
         register(storage, &finished.found);
+        // 失敗した文では、印は Tx と一緒にもう外れている。
+        txn.finish_carried_rebuild();
         let unfinished = result
             .as_ref()
             .is_err_and(|e| finished.after_failure(e) != AfterFailure::Nothing);
@@ -760,27 +850,49 @@ pub(crate) fn run_in_transaction<'e, T>(
 }
 
 /// Tx が writer を取る直前に、同じテナントの登録済みの作り直しを 1 commit 分だけ進める。
-/// - 前提: 呼び出し元は writer を持たず、文の権限の判定を終えている
+/// - 前提: 呼び出し元は writer を持たない。ほとんどの文は権限の判定の後に来るが、占有の後で拒否される文では、
+///   権限の無い主体でも来る。触るのは自分のテナントの登録だけで、行は見せない
 /// - 失敗・待ちの上限・中断は無視する（その Tx とは関係の無い作業なので、Tx を失敗させない）
 /// - `until`: その Tx の時間の上限の時刻。これと文の期限までの残り時間の一部しか使わず、Tx の文と commit の分を
 ///   残す。残りが [`MIN_REMAINING`] より短ければ何もしない
-/// - 失敗したか、残り時間の半分を超えて使ったら、テナントの全部の登録を [`RETRY_DELAY`] の間休ませる（続く Tx まで
-///   期限に当てない）。表へ書いた自動コミットの文による作り直しは、休みに関わらず進む
-/// - 戻り値: 進めたか。真なら、その Tx が失敗しても重ねて進めない（1 つの Tx につき 1 commit 分）
-pub(crate) fn advance_registered(storage: &Storage, tenant: &str, until: Option<Instant>) -> bool {
+/// - 試した後は、使った時間の [`REST_FACTOR`] 倍（失敗したか残り時間の半分を超えて使ったら [`RETRY_DELAY`]）だけ、
+///   テナントの全部の登録を休ませる。表へ書いた自動コミットの文による作り直しは、休みに関わらず進む
+/// - 戻り値: 試したときの印。呼び出し元の Tx が持ち、無事に終わったら [`CarriedRebuild::finish`] を呼ぶ
+#[must_use = "the transaction must carry the mark until it ends"]
+pub(crate) fn advance_registered(
+    storage: &Storage,
+    tenant: &str,
+    until: Option<Instant>,
+) -> Option<CarriedRebuild> {
     let left = remaining(until);
     if left.is_some_and(|left| left < MIN_REMAINING) {
-        return false;
+        return None;
     }
     let started = Instant::now();
     let pending = storage.pending_rebuilds();
-    let Some(request) = pending.claim(tenant, started) else {
-        return false;
+    let request = pending.claim(tenant, started)?;
+    let mut acquired = None;
+    let advanced = crate::interrupt::txn_deadline::exempt(|| {
+        let wait = Wait::AtMost(REGISTERED_WAIT);
+        step_outside(storage, &request, wait, until, &mut acquired)
+    });
+    if let Ok(true) = advanced {
+        pending.remove(&request);
+    }
+    let used = started.elapsed();
+    let overused = left.is_some_and(|left| used > left / 2);
+    let rest = if advanced.is_err() || overused {
+        RETRY_DELAY
+    } else {
+        used.saturating_mul(REST_FACTOR).min(RETRY_DELAY)
     };
-    let advanced = advance_one(storage, &request, until);
-    let overused = left.is_some_and(|left| started.elapsed() > left / 2);
-    pending.settle(tenant, !advanced || overused);
-    advanced
+    let held = acquired.map_or(Duration::ZERO, |at| at.elapsed());
+    pending.settle(tenant, rest, held);
+    Some(CarriedRebuild {
+        pending: Arc::clone(pending),
+        tenant: Some(tenant.into()),
+        advanced: advanced.is_ok(),
+    })
 }
 
 /// 終わった Tx の作り直しの残る表（`(テナント, 表)`）の登録を、1 つだけ 1 commit 分進める。捨てた作り直しを、同じ
@@ -788,7 +900,11 @@ pub(crate) fn advance_registered(storage: &Storage, tenant: &str, until: Option<
 /// - 前提: writer は放してある。渡すのは、時間の上限か 1 commit の上限で終わった Tx が書いた表と、期限か作り直しの
 ///   ために失敗した文の表だけ（取り消し・切断・ほかの失敗では渡さない）。どちらも権限の判定は済んでいる
 /// - 索引が既に完成している登録は、writer を待たずに外す
-pub(crate) fn advance_written(storage: &Storage, written: &BTreeSet<(String, String)>) {
+/// - 戻り値: 進めようとしたか（待ちの上限などで進まなかった場合を含む）
+pub(crate) fn advance_written(storage: &Storage, written: &BTreeSet<(String, String)>) -> bool {
+    if written.is_empty() {
+        return false;
+    }
     let pending = storage.pending_rebuilds();
     let next = || {
         pending.lock().pick(|r| {
@@ -799,10 +915,12 @@ pub(crate) fn advance_written(storage: &Storage, written: &BTreeSet<(String, Str
     };
     while let Some(request) = next() {
         if !is_committed_complete(storage, &request) {
-            return advance_ended(storage, &request);
+            advance_ended(storage, &request);
+            return true;
         }
         pending.remove(&request);
     }
+    false
 }
 
 /// 確定済みの索引が完成しているか。読めない・宣言を束縛できないときは偽（[`step`] が writer の下で判定し直す）。
@@ -819,15 +937,6 @@ fn is_committed_complete(storage: &Storage, request: &Request) -> bool {
         super::PkIndexProbe::for_read(&txn, table, &schema)?.marker_valid(&index, &request.tenant)
     };
     read().unwrap_or(false)
-}
-
-/// 登録済みの作り直しを 1 commit 分だけ進め、終わっていれば登録を外す。進められなければ偽。
-fn advance_one(storage: &Storage, request: &Request, until: Option<Instant>) -> bool {
-    let advanced = step(storage, request, Wait::AtMost(REGISTERED_WAIT), until);
-    if let Ok(true) = advanced {
-        storage.pending_rebuilds().remove(request);
-    }
-    advanced.is_ok()
 }
 
 #[cfg(test)]
@@ -856,6 +965,7 @@ mod tests {
             pending.claim("own", Instant::now()),
             Some(request("own", &format!("t{MAX_PENDING_PER_TENANT}")))
         );
+        pending.end_rests_for_test();
         assert_eq!(pending.claim("missing", Instant::now()), None);
     }
 
@@ -867,6 +977,7 @@ mod tests {
             assert!(pending
                 .claim(&format!("tenant{i}"), Instant::now())
                 .is_some());
+            pending.end_rests_for_test();
         }
         assert_eq!(pending.lock().queue.len(), MAX_PENDING_TOTAL);
     }
@@ -880,16 +991,42 @@ mod tests {
         let now = Instant::now();
         assert_eq!(pending.claim("a", now), Some(request("a", "new")));
         assert_eq!(pending.claim("a", now), None, "claimed by another Tx");
-        pending.settle("a", true);
+        pending.settle("a", RETRY_DELAY, Duration::ZERO);
         pending.register(request("a", "new"));
         pending.register(request("a", "third"));
         assert_eq!(pending.claim("a", now), None, "resting");
-        assert_eq!(pending.claim("b", now), Some(request("b", "t")));
+        assert_eq!(pending.claim("b", Instant::now()), Some(request("b", "t")));
+        pending.settle("b", RETRY_DELAY, Duration::ZERO);
 
         let later = Instant::now() + RETRY_DELAY;
         assert_eq!(pending.claim("a", later), Some(request("a", "third")));
-        pending.settle("a", false);
-        assert_eq!(pending.claim("a", now), Some(request("a", "old")));
+        pending.settle("a", Duration::ZERO, Duration::ZERO);
+        assert_eq!(
+            pending.claim("a", Instant::now()),
+            Some(request("a", "old"))
+        );
+    }
+
+    /// 占有した時間の [`REST_FACTOR`] 倍の間は、別のテナントの登録も試さない（テナントの数で割合が増えない）。
+    #[test]
+    fn the_share_of_the_writer_is_bounded_across_tenants() {
+        let pending = PendingRebuilds::default();
+        pending.register(request("a", "t"));
+        pending.register(request("b", "t"));
+        let held = Duration::from_secs(1);
+        let now = Instant::now();
+        assert!(pending.claim("a", now).is_some());
+        assert_eq!(pending.claim("b", now), None, "one attempt at a time");
+        pending.settle("a", Duration::ZERO, held);
+        assert_eq!(pending.claim("b", now + held * (REST_FACTOR - 1)), None);
+        pending.rest_after_failure("a");
+        assert_eq!(
+            pending.claim("b", now),
+            None,
+            "it does not cut the shared rest"
+        );
+        let later = Instant::now() + held * REST_FACTOR;
+        assert_eq!(pending.claim("b", later), Some(request("b", "t")));
     }
 
     /// 失敗し続けて登録し直される表があっても、ほかの登録に順番が回る。
@@ -903,7 +1040,7 @@ mod tests {
         for _ in 0..6 {
             let claimed = pending.claim("a", Instant::now()).expect("an entry");
             turns.push(claimed.table.to_string());
-            pending.settle("a", true);
+            pending.settle("a", RETRY_DELAY, Duration::ZERO);
             pending.end_rests_for_test();
             pending.register(request("a", "hot"));
         }

@@ -337,7 +337,7 @@ scripts/pg17_compare.sh scripts/pg17_compare/extended_sync
 | ---- | ---- |
 | `SessionTransaction::check_statement_limits` | 文数・持続時間の超過を `54000` にする |
 | `remaining_duration` | `handshake::read_next_frame_header` が受信待ちを切り詰め、`framing::FrameDeadlineGuard` がフレーム受信の期限に使う |
-| `duration_deadline` | Tx 内の DDL の走査を打ち切る |
+| `with_duration_limit` | 書き込みの占有を持つ Tx の文を、確認点で打ち切る |
 | `commit_implicit` 内の持続時間の検査 | commit 時の超過を拒む |
 
 - `transaction-limits-cli.md` の D7 は、暗黙 Tx（WIRE-16）にも同じ CLI 値（`--max-transaction-*`）が効くと既に決めている。

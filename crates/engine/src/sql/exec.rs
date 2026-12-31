@@ -826,8 +826,7 @@ fn exact_full_scan(
         });
     }
     let vectors = arena.vectors();
-    let deadline = crate::interrupt::current_deadline();
-    deadline.check()?;
+    crate::interrupt::check_now()?;
     // 期限超過は選出器へ流す反復子の中で検知し、走査を止めてから呼び出し元へ返す（途中までの
     // 結果は返さない）。
     let mut failure: Option<SqlSurfaceError> = None;
@@ -837,7 +836,7 @@ fn exact_full_scan(
         .map_while(|&slot| {
             visited = visited.saturating_add(1);
             if visited.is_multiple_of(FULL_SCAN_DEADLINE_STRIDE) {
-                if let Err(e) = deadline.check() {
+                if let Err(e) = crate::interrupt::check_now() {
                     failure = Some(e);
                     return None;
                 }
@@ -895,7 +894,7 @@ fn exact_full_scan(
     if let Some(e) = failure {
         return Err(e);
     }
-    deadline.check()?;
+    crate::interrupt::check_now()?;
     Ok(out)
 }
 
@@ -3449,7 +3448,7 @@ pub(crate) fn execute_statement_with_cache_observed(
         // 再検索（2 周目）は同じ検索の再実行なので、キャッシュ状態を重ねて数えない。
         let _suppress_refetch = refetched.then(crate::sql::hnsw_observe::suppress_cache_notes);
         let mut postfilter_done = false;
-        crate::interrupt::current_deadline().check()?;
+        crate::interrupt::check_now()?;
         let distance_started = stage_start(&stats);
         let hits: Vec<(u64, f64)> = match iter_cfg {
             // DISTANCE 先行（SCALAR 事後フィルタ）で WHERE があるときだけ、事後フィルタ後の件数が
@@ -3467,7 +3466,7 @@ pub(crate) fn execute_statement_with_cache_observed(
                 let mut rounds: u64 = 0;
                 let mut rows_examined: u64 = 0;
                 let (filtered, cap_hit) = loop {
-                    crate::interrupt::current_deadline().check()?;
+                    crate::interrupt::check_now()?;
                     // 2 ラウンド目以降は同じ検索の再実行なので、キャッシュ状態を重ねて数えない。
                     let _suppress =
                         (rounds > 0).then(crate::sql::hnsw_observe::suppress_cache_notes);
@@ -3538,7 +3537,7 @@ pub(crate) fn execute_statement_with_cache_observed(
             );
         }
         // DISTANCE 段の直後の確認点（Issue #1953。上の直前確認と対）。
-        crate::interrupt::current_deadline().check()?;
+        crate::interrupt::check_now()?;
 
         // Issue #2142・D6: 縮退したとき off と同一の列へ戻すため、事後 SCALAR フィルタの**前**に
         // 「off が返したはずの先頭 `k_eff` 件」のスロット集合を控える。事後フィルタは順序を保つ
@@ -3675,7 +3674,7 @@ pub(crate) fn execute_statement_with_cache_observed(
         let hits: Vec<(u64, f64)> =
             match (rerank_active, &bound.ranking, rerank_off_prefix.as_ref()) {
                 (Some(access), ranking, off_prefix) if !refetched => {
-                    crate::interrupt::current_deadline().check()?;
+                    crate::interrupt::check_now()?;
                     let snapshot_metadata = if defer_projection || mask_trusted_defer {
                         cache_hit_snapshot.as_ref().map(|s| s.metadata())
                     } else {
@@ -3702,7 +3701,7 @@ pub(crate) fn execute_statement_with_cache_observed(
                     let result =
                         crate::sql::rerank_stage::run_stage(access, &src, hits, k_eff, off_prefix);
                     // 57014（期限・キャンセル）は縮退より優先する（ADR D5）。
-                    crate::interrupt::current_deadline().check()?;
+                    crate::interrupt::check_now()?;
                     match result {
                         crate::sql::rerank_stage::StageResult::Rows(rows) => rows,
                         crate::sql::rerank_stage::StageResult::RefetchOff => {
@@ -5736,6 +5735,10 @@ pub(crate) fn map_write_error(
         TenantWriteError::ReturningProjectionFailed(_) => SqlSurfaceError::Internal {
             detail: "RETURNING projection failed".to_string(),
         },
+        // 制約の検査・索引の作成の走査が、取り消し・期限・Tx の時間の上限で止まった。
+        TenantWriteError::Catalog(CatalogError::Interrupted(reason)) => {
+            SqlSurfaceError::QueryCanceled { reason }
+        }
         TenantWriteError::Catalog(CatalogError::TableNotFound(name)) => {
             SqlSurfaceError::UndefinedTable { name }
         }

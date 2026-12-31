@@ -1,7 +1,7 @@
 //! 明示・暗黙トランザクション内の VIEW・SEQUENCE・SCHEMA・ENUM 型の DDL の実行本体（SQL-80。設計記録:
 //! `docs/design/explicit-transaction.md`「明示トランザクション内の DDL の方式」）。
 //!
-//! `core/txn_ddl.rs` の `execute_table_ddl_in_txn_inner` が、表・索引以外の DDL をここへ委ねる。本体は
+//! `core/txn_ddl.rs` の `execute_table_ddl_in_txn` が、表・索引以外の DDL をここへ委ねる。本体は
 //! autocommit と同じ `sql::ddl` の `*_in_txn`（共有 write txn を受け取る）で、第 2 の DDL 実行器は作らない。
 //! commit は Tx の COMMIT が 1 回だけ行い、メモリ上の状態は `SessionTransaction::mark_ddl_done` が積んだ
 //! commit 後フックだけが変える。
@@ -76,7 +76,7 @@ fn is_schema_key(name: &str) -> bool {
 
 impl EngineCore {
     /// 表・索引以外の DDL（本モジュールの冒頭の種別）を、Tx の共有 write txn へ積む。
-    /// `execute_table_ddl_in_txn_inner` から呼ばれる。判定順・失敗時の Tx の遷移はモジュールドキュメントのとおり。
+    /// `execute_table_ddl_in_txn` から呼ばれる。判定順・失敗時の Tx の遷移はモジュールドキュメントのとおり。
     pub(super) fn execute_object_ddl_in_txn_inner<'e>(
         &'e self,
         ctx: &PolicyContext,

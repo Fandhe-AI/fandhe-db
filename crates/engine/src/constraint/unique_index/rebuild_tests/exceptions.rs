@@ -96,6 +96,10 @@ fn an_exception_handler_never_hides_a_write_lost_to_the_rebuild() {
                     assert_eq!(code, "54000", "{case}");
                     failures += 1;
                     assert!(failures < 60, "{case}: no progress");
+                    // 試行の後の休みを待つ代わりに終わらせ、再試行のたびに進むことを数える。
+                    core.storage_handle()
+                        .pending_rebuilds()
+                        .end_rests_for_test();
                 }
                 assert!(failures > 0, "{case}: the rebuild was not needed");
                 assert!(entry == "explicit" || failures == 1, "{case}: {failures}");

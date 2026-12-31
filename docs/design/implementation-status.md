@@ -5090,7 +5090,7 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
   1 回返す。
   準備済み文のやり直しは、portal の初回の Execute と同じ検査（`check_prepared_before_execute_at`）を通す。
 - 明示 Tx は文の中で作り直しを試み、残りをテナントごとに登録する。次の Tx が writer を取る直前に 1 commit 分だけ、残り時間の
-  4 分の 1 までで進める。残りが 50 ms 以下なら譲り、使いすぎたらテナントの全部の登録を 5 秒休ませる。
+  4 分の 1 までで進める。残りが 50 ms 以下なら譲り、試すたびに使った時間の 10 倍（使いすぎたら 5 秒）休む。
   文の中の小さい作り直しも、上限で取り消されたら文の外で進める。
   時間の上限か期限で終わった文・Tx は、writer を放した後に 1 commit 分を進める（短い上限の下で再試行が終わらない形を作らない）。
   `ROLLBACK TO` で復帰して `COMMIT` が成功した明示 Tx も同じ。
@@ -5125,6 +5125,18 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - ロールに束縛されていない運用者・テナント境界・切り替えられるロールの判定・行ポリシーは変えていない。
 - 記録先: [role-privilege-model.md](role-privilege-model.md)「Issue #4676 実装記録（`SET ROLE` の間の運用者権限）」。
 - 依存・`unsafe`・CI・保存形式の変更なし。
+
+## Issue #4661: Tx の時間の上限を文の実行中にも効かせる（SQL-31・SQL-46 ポインタ。一部）
+
+- 書き込みの占有を持つ Tx の文の実行中、`COMMIT` の中の遅延 `FOREIGN KEY` の検査、占有を待つ間に、`max_duration` を効かせる。
+  過ぎた文は `54000` で Tx を復帰できない失敗にし、占有を放す。`EXCEPTION` 節では捕まえられない。
+- 上限の時刻は文の期限と別に持ち（`interrupt/txn_deadline.rs`）、占有の取得の 1 か所で効き始める。占有を持たない Tx の文には
+  効かない。DDL だけの以前の結線（Issue #3314）は、この仕組みへ置き換えた。
+- テスト: `core/txn_duration_tests.rs`・`interrupt/txn_deadline.rs`・`tests/sql4661_txn_duration.rs`・
+  `constraint/unique_index/rebuild_tests/expiry.rs`（上限で終わった文と `COMMIT` の後の作り直し）。
+- 残り: LLM の応答を待つ間は #4661 の次の PR で扱う。確認点の無い処理の一覧は記録先に書いた。
+- 記録先: [explicit-transaction.md](explicit-transaction.md)「占有を持ち続けられる時間」。
+- 依存・`unsafe`・保存形式・CI の変更なし。公開 enum `InterruptReason` に `TransactionTimeout` を足した。
 
 ## 権限検査の対象の表を、実行する構文木から集める（SQL-40・RLS-12 ポインタ）
 

@@ -14,6 +14,7 @@
 //!   足して実現し、poll スタックとは別の thread-local スロットに持つ（`deadline.rs` の `//!` 参照）。
 //!   書き込みロック待ちは期限内に計上する（[`effective_lock_wait`]・[`lock_wait_error`]）。分割実行
 //!   DML は [`suppressed`] を維持しつつ期限だけ注入時計で明示評価する（`tenant/partitioned_dml.rs`）。
+//! - 書き込みの占有を持つ Tx の時間の上限も同じ確認点で見る（`txn_deadline.rs`。`54000`）。
 //!
 //! 安全性: 中断は commit 前の `Err` としてしか起きない（確認点を commit 処理・台帳・成功境界より後ろに
 //! 置かない）。このため autocommit は副作用ゼロ、明示トランザクションは `Failed`（`25P02`）という
@@ -21,6 +22,7 @@
 
 mod deadline;
 mod statement_timeout;
+pub(crate) mod txn_deadline;
 
 #[cfg(test)]
 pub(crate) use deadline::install_fire_at_nth_check;
@@ -50,6 +52,8 @@ pub enum InterruptReason {
     UserCancel,
     /// 文のデッドライン超過（#1951 の [`DeadlineScope`] が [`check`] で検出する）。
     StatementTimeout,
+    /// 書き込みの占有を持つ Tx が、時間の上限を文の途中で過ぎた。文の開始時の上限超過と同じ `54000` になる。
+    TransactionTimeout,
 }
 
 /// 中断判定を [`check`] 何回に 1 回行うか。判定本体（ソケット probe 等）は高価なため、
@@ -178,6 +182,21 @@ pub(crate) fn check_reason_at(site: &'static str) -> Result<(), InterruptReason>
     #[cfg(not(test))]
     let _ = site;
     r
+}
+
+/// 走査の 1 行ごとの確認。`interruptible` が偽の経路（DML・`COMMIT` の `FOREIGN KEY` の検査）は、文の期限・切断では
+/// 止めず、書き込みの占有を持つ Tx の時間の上限だけを見る。
+pub(crate) fn check_scan_at(
+    interruptible: bool,
+    site: &'static str,
+) -> Result<(), InterruptReason> {
+    if interruptible {
+        return check_reason_at(site);
+    }
+    if SUPPRESSED.with(Cell::get) == 0 && txn_deadline::is_expired(false) {
+        return Err(InterruptReason::TransactionTimeout);
+    }
+    Ok(())
 }
 
 type PollFn = Box<dyn FnMut() -> Option<InterruptReason>>;
@@ -322,9 +341,7 @@ fn check_reason_inner(force: bool, site: Option<&'static str>) -> Result<(), Int
         };
     }
     // デッドラインは poll スタックと独立に評価する（無効時は時計を読まない）。
-    if let Some(reason) = deadline::poll(force, site) {
-        return Err(reason);
-    }
+    check_deadlines(force, || deadline::poll(force, site).is_some())?;
     let fired = STACK.with(|s| {
         // 再入（`poll` 内からの `check`）は借用失敗として無視する。
         let Ok(mut s) = s.try_borrow_mut() else {
@@ -347,6 +364,29 @@ fn check_reason_inner(force: bool, site: Option<&'static str>) -> Result<(), Int
         Some(reason) => Err(reason),
         None => Ok(()),
     }
+}
+
+/// Tx の上限と文の期限の判定。両方を過ぎていれば Tx の上限を返す。[`check`]・[`check_now`]・[`check_now_reason`] と
+/// その派生が使う。中断を抑える区間と、写した期限を自分で見る経路（`COPY` の受信・分割 DML・作り直しの持ち主など）は通らない。
+///
+/// 2 つの期限は時計を別々に読み、間引きの位置も違う。先に見た Tx の上限がその後に過ぎうるので、文の期限を
+/// 過ぎていたら見直す。
+#[inline]
+fn check_deadlines(
+    force: bool,
+    statement_expired: impl FnOnce() -> bool,
+) -> Result<(), InterruptReason> {
+    if txn_deadline::is_expired(force) {
+        return Err(InterruptReason::TransactionTimeout);
+    }
+    if !statement_expired() {
+        return Ok(());
+    }
+    Err(if txn_deadline::is_expired(true) {
+        InterruptReason::TransactionTimeout
+    } else {
+        InterruptReason::StatementTimeout
+    })
 }
 
 /// 行ループ局所の間引き間隔（Issue #3208）。[`CHECK_STRIDE`] と同じ値にして、中断が効くまでの
@@ -449,15 +489,13 @@ fn check_now_reason_site(site: Option<&'static str>) -> Result<(), InterruptReas
             Ok(())
         };
     }
-    if deadline::probe_counts_immediate() {
-        return match deadline::poll(true, site) {
-            Some(reason) => Err(reason),
-            None => Ok(()),
-        };
-    }
-    current_deadline()
-        .check()
-        .map_err(|_| InterruptReason::StatementTimeout)
+    check_deadlines(true, || {
+        if deadline::probe_counts_immediate() {
+            deadline::poll(true, site).is_some()
+        } else {
+            current_deadline().check().is_err()
+        }
+    })
 }
 
 /// 中断しない区間で `f` を実行する。分割実行 DML（PARTITIONED）のように、チャンク commit 後に

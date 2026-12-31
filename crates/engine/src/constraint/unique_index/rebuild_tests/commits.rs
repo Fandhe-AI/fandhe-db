@@ -284,7 +284,8 @@ fn a_record_of_the_other_arithmetic_is_neither_continued_nor_taken_as_finished()
         assert_eq!(pending(&core), ["ux"], "{what}");
         let storage = core.storage_handle();
         let advance = || crate::constraint::rebuild::advance_written(storage, &written);
-        let ((), steps) = count_steps(&core, advance);
+        let (advanced, steps) = count_steps(&core, advance);
+        assert!(advanced, "{what}");
         assert_eq!(steps, 1, "{what}: rebuilt, not dropped as finished");
         assert!(pending(&core).is_empty(), "{what}");
 

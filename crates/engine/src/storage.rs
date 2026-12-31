@@ -1102,7 +1102,9 @@ impl Storage {
     }
 
     /// Tx が残した一意キー索引の作り直しの登録（Issue #4661）。`constraint::rebuild` だけが使う。
-    pub(crate) fn pending_rebuilds(&self) -> &crate::constraint::rebuild::PendingRebuilds {
+    pub(crate) fn pending_rebuilds(
+        &self,
+    ) -> &std::sync::Arc<crate::constraint::rebuild::PendingRebuilds> {
         &self.pending_rebuilds
     }
 

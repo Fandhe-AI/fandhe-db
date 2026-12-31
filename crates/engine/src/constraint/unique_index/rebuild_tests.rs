@@ -23,6 +23,8 @@ mod default_limits;
 #[cfg(feature = "test-sync-points")]
 mod exceptions;
 #[cfg(feature = "test-sync-points")]
+mod expiry;
+#[cfg(feature = "test-sync-points")]
 mod failures;
 #[cfg(feature = "test-sync-points")]
 mod limits;

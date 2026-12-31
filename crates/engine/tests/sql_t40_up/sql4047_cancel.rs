@@ -13,13 +13,13 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use engine::interrupt::{
-    install_fire_after_checks_counting_immediate, DeadlineScope, InterruptReason, InterruptScope,
-    StatementDeadline,
+    checks_seen, install_fire_after_checks_counting_immediate, probe_fired_site, DeadlineScope,
+    InterruptReason, InterruptScope, StatementDeadline,
 };
 use engine::sql::transaction::TransactionStatus;
 
 use crate::sql3737_common::copy_in;
-use crate::sql3737_txn_update_delete_triggers::tx_ok;
+use crate::sql3737_txn_update_delete_triggers::{ctx, tx_ok};
 use crate::sql4047_common::*;
 
 /// 中断した位置の観測。
@@ -29,6 +29,8 @@ struct Sweep {
     calibration: (u32, u32),
     /// 中断なしで流したときの結果。
     applied: String,
+    /// 中断した確認点の名前（通過の順。名前の無い確認点は `(unnamed)`）。
+    sites: Vec<&'static str>,
     /// 各位置で得た結果の文言（`57014` だけが並ぶ）。
     outcomes: Vec<String>,
     /// 終端（COMMIT）の後の確定済みの状態（alice の別セッション・他テナント）。
@@ -129,10 +131,13 @@ fn sweep(label: &str, ddl_in_tx: bool, others: bool, copy: &str, sample: bool) -
         (0..checks).collect()
     };
     let mut outcomes = Vec::new();
+    let mut sites = Vec::new();
     for n in positions {
         let r = {
             let _g = install_fire_after_checks_counting_immediate(n);
-            copy_in(&core, "alice", &mut s, &mut t, copy)
+            let r = copy_in(&core, "alice", &mut s, &mut t, copy);
+            sites.push(probe_fired_site().expect("fired"));
+            r
         };
         recover_at(
             &core,
@@ -186,8 +191,58 @@ fn sweep(label: &str, ddl_in_tx: bool, others: bool, copy: &str, sample: bool) -
     Sweep {
         calibration: (checks, polls.get()),
         applied,
+        sites,
         outcomes,
         after,
+    }
+}
+
+/// DDL を積んだ Tx の重ね見が、`COPY` の開始時と確定時に 1 回ずつ通る確認点。
+const OVERLAY_SITE: &str = "non_table_keys_views";
+
+/// 1 回の `COPY` が通る確認点の記録。時計は読まず、位置は通過の回数だけで決まる。
+#[derive(Debug, PartialEq, Eq)]
+struct Trail {
+    /// 開始（`begin_copy_in_txn`）が通った確認点の数。
+    start: u32,
+    /// 開始の間に取り消しを確かめた位置（1 始まり）。
+    polls_at_start: Vec<u32>,
+    /// 取り込み・確定の間に取り消しを確かめた位置（1 始まり。開始の分を除いて数える）。
+    polls_at_commit: Vec<u32>,
+}
+
+/// `COPY` を中断なしで 1 回流し、開始と確定に分けて確認点を記録する。
+fn trail(label: &str, ddl_in_tx: bool, copy: &str) -> Trail {
+    let (core, _g, mut s) = world(label, !ddl_in_tx, true);
+    let mut t = core.new_session_transaction();
+    tx_ok(&core, "alice", &mut s, &mut t, "BEGIN");
+    if ddl_in_tx {
+        tx_ok(&core, "alice", &mut s, &mut t, "DROP TABLE dx");
+    }
+    tx_ok(&core, "alice", &mut s, &mut t, "SAVEPOINT sp");
+    let policy = ctx("alice");
+    let (stmt, data) = copy.split_once('\n').expect("data");
+    let polls = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let seen = polls.clone();
+    let _count = install_fire_after_checks_counting_immediate(u32::MAX);
+    let _poll = InterruptScope::install(Box::new(move || {
+        seen.borrow_mut().push(checks_seen());
+        None
+    }));
+    let plan = core.begin_copy_in_txn(&policy, &s, &mut t, stmt);
+    let Ok(engine::core::CopyPlan::From(mut cs)) = plan else {
+        panic!("expected COPY FROM");
+    };
+    let start = checks_seen();
+    let polls_at_start = polls.take();
+    cs.feed(data.as_bytes()).expect("feed");
+    let batch = cs.finish().expect("finish");
+    core.commit_copy_in_txn_in_session(&policy, &mut s, &mut t, batch)
+        .expect("commit");
+    Trail {
+        start,
+        polls_at_start,
+        polls_at_commit: polls.take().iter().map(|at| at - start).collect(),
     }
 }
 
@@ -202,10 +257,15 @@ fn copy_from_cancel_sweep_matches_oracle_small() {
     let set = |v: &[String]| -> std::collections::BTreeSet<String> { v.iter().cloned().collect() };
     assert_eq!(set(&a.outcomes), set(&b.outcomes));
     assert_eq!(a.after, b.after);
-    // 較正の絶対値: 確認点は commit の内側（入れ子の期限の区間）の総数で、DDL 済みの Tx は重ね見の 2 点が加わる。poll はどちらも 1。
+    // 較正の絶対値: 確認点は確定の入口の 1 点と、その内側（入れ子の期限の区間）の総数。
     // 取り込み中（feed・finish）の確認点は期限の写しを読むだけで、回数のプローブでは数えられない（単独バイナリが担う）。
-    assert_eq!(a.calibration, (17, 1));
-    assert_eq!(b.calibration, (15, 1));
+    assert_eq!(a.calibration, (18, 2));
+    assert_eq!(b.calibration, (16, 1));
+    // DDL 済みの Tx が多く通るのは、開始時と確定時の重ね見だけ。残りは名前も順番も同じ。
+    let mut expected = vec![OVERLAY_SITE, b.sites[0], OVERLAY_SITE];
+    expected.extend(&b.sites[1..]);
+    assert_eq!(a.sites, expected);
+    assert!(!b.sites.contains(&OVERLAY_SITE), "{:?}", b.sites);
     assert!(
         a.outcomes.iter().all(|o| o.starts_with("57014")),
         "{:?}",
@@ -241,7 +301,28 @@ fn copy_from_cancel_sweep_large_sampled() {
     assert_eq!(a.applied, "COPY 2100");
     assert_eq!(a.applied, b.applied);
     assert_eq!(a.after, b.after);
-    assert_eq!(a.calibration.1, b.calibration.1);
+    // 取り消しの確認が多いのは、開始時の重ね見の 1 回だけ。確定は入口で必ず確かめ、その後の回数は同じ。
+    let ta = trail("sql4047-cancel-trail-a", true, &big);
+    let tb = trail("sql4047-cancel-trail-b", false, &big);
+    assert_eq!((ta.start, &ta.polls_at_start[..]), (1, &[1][..]));
+    assert_eq!((tb.start, &tb.polls_at_start[..]), (0, &[][..]));
+    assert_eq!((ta.polls_at_commit[0], tb.polls_at_commit[0]), (1, 1));
+    assert_eq!(ta.polls_at_commit.len(), tb.polls_at_commit.len());
+    assert_eq!(a.calibration.1 as usize, 1 + ta.polls_at_commit.len());
+    assert_eq!(b.calibration.1 as usize, tb.polls_at_commit.len());
+    // 間引きの境目に掛からない行数であること。1 行は重ね見の差（1 点）より多くの確認点を通る。
+    for rows in [2099, 2101] {
+        let near = trail(
+            &format!("sql4047-cancel-trail-{rows}"),
+            false,
+            &copy_rows(rows),
+        );
+        assert_eq!(
+            near.polls_at_commit.len(),
+            tb.polls_at_commit.len(),
+            "{rows}"
+        );
+    }
     // 確認点は取り込んだ行ごとの書き込みループの内側（commit の途中）にも並ぶ。行数（2,100）を超える数の位置があるので、
     // 間引いた位置（先頭・中央・末尾）は commit が行を一部書いた後にも着地する。DDL 済みの Tx の重ね見は 2 点だけ多い。
     assert!(a.calibration.0 > 2100, "{:?}", a.calibration);

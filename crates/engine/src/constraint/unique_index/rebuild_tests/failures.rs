@@ -8,7 +8,7 @@ use super::limits::with_admin;
 use super::rename::*;
 use super::resume::*;
 use super::*;
-use crate::interrupt::{InterruptReason, InterruptScope};
+use crate::interrupt::{schedule_clock_jump, InterruptReason, InterruptScope};
 use crate::sql::transaction::TransactionLimits;
 use std::cell::Cell;
 use std::rc::Rc;
@@ -335,7 +335,7 @@ fn a_transaction_ended_for_an_unrelated_reason_never_advances() {
 }
 
 /// 複数文の暗黙 Tx と明示 Tx が、`INSERT` の後の DDL の走査中に時間の上限を過ぎても、`INSERT` と一緒に取り消された
-/// 作り直しを 1 commit 分だけ進める。走査の確認点で上限まで待つので、位置は機械の速さに依らない。
+/// 作り直しを 1 commit 分だけ進める。走査の最初の確認点で時計を進めるので、位置は機械の速さに依らない。
 #[test]
 fn a_transaction_that_expires_during_a_ddl_scan_advances() {
     for ddl in [
@@ -343,7 +343,7 @@ fn a_transaction_that_expires_during_a_ddl_scan_advances() {
         "CREATE UNIQUE INDEX added ON ux (id, a2)",
     ] {
         for begin in [false, true] {
-            let (_g, core) = fixture("uniq-failures-ddl", OPEN[0].1, End::Expire);
+            let (_g, core) = fixture("uniq-failures-ddl", OPEN[0].1, End::Rollback);
             let (ctx, mut session) = role_session(ADMIN);
             let mut txn = core.new_session_transaction();
             if begin {
@@ -355,18 +355,12 @@ fn a_transaction_that_expires_during_a_ddl_scan_advances() {
             }
             core.execute_sql_in_txn(&ctx, &mut session, &mut txn, INSERT)
                 .expect("insert");
-            let reached = Rc::new(Cell::new(false));
             let (code, steps) = count_steps(&core, || {
-                let reached = Rc::clone(&reached);
-                let _scope = InterruptScope::install(Box::new(move || {
-                    reached.set(true);
-                    std::thread::sleep(LIMIT + Duration::from_millis(50));
-                    Some(InterruptReason::StatementTimeout)
-                }));
+                // 文の開始時の判定は実時間で見るので、止めるのは走査の確認点だけになる。
+                let _jump = schedule_clock_jump(0, Duration::from_secs(3600));
                 let result = core.execute_sql_in_txn(&ctx, &mut session, &mut txn, ddl);
                 result.expect_err(ddl).wire_code().to_string()
             });
-            assert!(reached.get(), "{ddl}, {begin}: the scan was not reached");
             assert_eq!((code.as_str(), steps), ("54000", 1), "{ddl}, {begin}");
             if begin {
                 let (result, steps) = count_steps(&core, || txn.rollback(&mut session));

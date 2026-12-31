@@ -3190,10 +3190,8 @@ fn verify_required_parent_keys(
                 }
             };
             for id in ids {
-                if interruptible {
-                    crate::interrupt::check_reason_at("constraint_scan_2")
-                        .map_err(|r| TenantWriteError::Catalog(CatalogError::Interrupted(r)))?;
-                }
+                crate::interrupt::check_scan_at(interruptible, "constraint_scan_2")
+                    .map_err(|r| TenantWriteError::Catalog(CatalogError::Interrupted(r)))?;
                 if row_table
                     .get(parent_row_key_by_id_value(parent_schema, tenant_id, id)?)
                     .map_err(CatalogError::from)?
@@ -3211,10 +3209,8 @@ fn verify_required_parent_keys(
             let recoder = FkKeyRecoder::new(child_schema, parent_schema, fk)?;
             let mut pending: BTreeSet<Vec<u8>> = BTreeSet::new();
             for key in child_pending {
-                if interruptible {
-                    crate::interrupt::check_reason_at("constraint_scan_3")
-                        .map_err(|r| TenantWriteError::Catalog(CatalogError::Interrupted(r)))?;
-                }
+                crate::interrupt::check_scan_at(interruptible, "constraint_scan_3")
+                    .map_err(|r| TenantWriteError::Catalog(CatalogError::Interrupted(r)))?;
                 match recoder.child_to_parent(key)? {
                     Some(recoded) => {
                         pending.insert(recoded);
@@ -3302,12 +3298,10 @@ fn verify_required_parent_keys_by_scan(
         .range::<(&str, u64)>((range_start, range_end))
         .map_err(CatalogError::from)?
     {
-        // Issue #3552: `ADD FOREIGN KEY` の親側の全行走査だけは文の期限・切断検出を確認する
-        // （`interruptible`。commit 前の `Err`）。DML・COMMIT 時の検査は従来どおり中断しない。
-        if interruptible {
-            crate::interrupt::check_reason_at("constraint_scan_4")
-                .map_err(|r| TenantWriteError::Catalog(CatalogError::Interrupted(r)))?;
-        }
+        // 文の期限・切断を確認するのは `ADD FOREIGN KEY` だけ（`interruptible`）。DML・COMMIT 時の検査は
+        // Tx の時間の上限だけを見る。
+        crate::interrupt::check_scan_at(interruptible, "constraint_scan_4")
+            .map_err(|r| TenantWriteError::Catalog(CatalogError::Interrupted(r)))?;
         let (k, v) = entry.map_err(CatalogError::from)?;
         let (key_tenant, _id) = k.value();
         if key_tenant != tenant_id {
@@ -3883,12 +3877,10 @@ fn enforce_referencing_rows_by_scan_scoped(
             .range::<(&str, u64)>((range_start, range_end))
             .map_err(CatalogError::from)?
         {
-            // Issue #3552: `ADD FOREIGN KEY` の全行検証だけは文の期限・切断検出を確認する（`interruptible`。
-            // commit 前の `Err` で副作用ゼロ）。COMMIT 時の遅延 FK 検査・親側の削除検査は挙動を変えない。
-            if interruptible {
-                crate::interrupt::check_reason_at("constraint_scan_5")
-                    .map_err(|r| TenantWriteError::Catalog(CatalogError::Interrupted(r)))?;
-            }
+            // 文の期限・切断を確認するのは `ADD FOREIGN KEY` の全行検証だけ（`interruptible`）。COMMIT 時の検査と
+            // 親側の削除検査は Tx の時間の上限だけを見る。どちらも commit 前の `Err` で副作用は無い。
+            crate::interrupt::check_scan_at(interruptible, "constraint_scan_5")
+                .map_err(|r| TenantWriteError::Catalog(CatalogError::Interrupted(r)))?;
             let (k, v) = entry.map_err(CatalogError::from)?;
             let (key_tenant, _id) = k.value();
             if key_tenant != tenant_id {

@@ -44,13 +44,14 @@ fn recreated_table_index_select_cancel_sweep() {
 
 #[test]
 fn recreated_table_knn_cancel_sweep() {
+    // 検索の前後の 2 点は、間引かずに確かめる（poll も数える）。
     pin(
         &check(&table(
             "knn",
             "SELECT id FROM t ORDER BY embedding <#> '[1.0, 0.0]' LIMIT 3",
             false,
         )),
-        (2, 1),
+        (4, 3),
     );
 }
 

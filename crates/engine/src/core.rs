@@ -160,6 +160,9 @@ mod oid_ledger_three_tenant_tests;
 // 明示トランザクションの読み取り集合（SQL-38・Issue #2404）。
 #[cfg(test)]
 mod read_set_tests;
+/// 書き込みの占有を持つ Tx の時間の上限が、文の実行中にも効くことの単体テスト（Issue #4661）。
+#[cfg(test)]
+mod txn_duration_tests;
 // 「結果列を持つ文か」の静的な分類と Describe の一致（WIRE-11・Issue #4583）。
 #[cfg(test)]
 mod returns_rows_tests;
@@ -14461,7 +14464,11 @@ impl EngineCore {
         let result = scope.finish(crate::constraint::rebuild::run_in_transaction(
             &self.storage,
             txn,
-            |txn| self.dispatch_parsed_in_txn(ctx, session, txn, parsed),
+            |txn| {
+                txn.with_duration_limit(|txn| {
+                    self.dispatch_parsed_in_txn(ctx, session, txn, parsed)
+                })
+            },
         ));
         if let Err(e) = &result {
             // 文の本体は失敗を Tx へ反映済み。安全網（`finish`）だけが拒否した場合もここで失敗にする。
@@ -15057,7 +15064,8 @@ impl EngineCore {
             | ParsedSql::CreateRole(_)
             | ParsedSql::DropRole(_)
             | ParsedSql::AlterRole(_) => {
-                self.execute_security_ddl_in_txn(ctx, session, txn, parsed)
+                let result = self.execute_security_ddl_in_txn(ctx, session, txn, parsed);
+                txn.report_ddl_wait(result)
             }
             // SQL-39（Issue #1963）: `SET ROLE`／`RESET ROLE` はセッション変数だけを変えるため明示 Tx 内でも
             // 実行できる（`session_at_begin` の復元により ROLLBACK・abort で元に戻る）。ロールカタログは
@@ -15341,7 +15349,10 @@ impl EngineCore {
             | ParsedSql::DropSchema(_)
             | ParsedSql::AlterSchema(_)
             | ParsedSql::CreateType(_)
-            | ParsedSql::DropType(_) => self.execute_table_ddl_in_txn(ctx, session, txn, parsed),
+            | ParsedSql::DropType(_) => {
+                let result = self.execute_table_ddl_in_txn(ctx, session, txn, parsed);
+                txn.report_ddl_wait(result)
+            }
             _ => Err(SqlSurfaceError::transaction_feature_not_supported(
                 "this statement is not supported inside an explicit transaction",
             )),
@@ -23512,7 +23523,9 @@ impl EngineCore {
                     let mut txn = self.new_session_transaction();
                     txn.enter_autocommit_block_with(access_mode);
                     txn.begin_implicit(&self.storage, session)?;
-                    let plan = self.begin_copy_active(ctx, session, &mut txn, sql, pin)?;
+                    let plan = txn.with_duration_limit(|txn| {
+                        self.begin_copy_active(ctx, session, txn, sql, pin)
+                    })?;
                     txn.commit_implicit(&mut session.clone())?;
                     return Ok(plan);
                 }
@@ -23790,7 +23803,9 @@ impl EngineCore {
                     txn.statement_access_mode(session)
                         == crate::sql::transaction::TxnAccessMode::ReadOnly,
                 );
-                let result = scope.finish(self.begin_copy_active(ctx, session, txn, sql, pin));
+                let result = scope.finish(txn.with_duration_limit(|txn| {
+                    self.begin_copy_active(ctx, session, txn, sql, pin)
+                }));
                 if let Err(e) = &result {
                     txn.fail_for(e);
                 }
@@ -24322,7 +24337,9 @@ impl EngineCore {
         // 作り直しにも COPY の期限を効かせる（内側の区間とは早い方が勝つ）。
         let _deadline_scope = crate::interrupt::DeadlineScope::install(batch.deadline);
         crate::constraint::rebuild::run_in_transaction(&self.storage, txn, |txn| {
-            self.commit_copy_in_txn_unscrubbed(ctx, txn, batch, triggers)
+            txn.with_duration_limit(|txn| {
+                self.commit_copy_in_txn_unscrubbed(ctx, txn, batch, triggers)
+            })
         })
         .map_err(|e| self.scrub_error_with_names(ctx.tenant_id(), names.as_ref(), e))
     }
@@ -24355,7 +24372,9 @@ impl EngineCore {
                     crate::tenant::trigger_writes::TriggerWrittenTablesScope::enter();
                 // writer は COPY の確定処理（CopyDone 後）で初めて取得する（Issue #2400。データ受信中は
                 // 持たない）。取得失敗（`55P03`。期限が先なら `57014`）も下の `Err` 腕で `fail()` を通す。
-                let result = match batch.deadline.check().and_then(|()| txn.ensure_writer(ctx)) {
+                let result = match crate::interrupt::check_now()
+                    .and_then(|()| txn.ensure_writer(ctx))
+                {
                     Err(e) => Err(e),
                     Ok(()) => {
                         match crate::sql::txn_overlay::TxnCatalogOverlayScope::enter_for_copy_commit(

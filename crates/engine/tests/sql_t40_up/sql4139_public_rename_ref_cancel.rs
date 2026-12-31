@@ -482,7 +482,8 @@ fn renamed_table_index_select_cancel_sweep() {
 
 #[test]
 fn renamed_table_knn_cancel_sweep() {
-    pin(&check(&KNN), (5, 1));
+    // 検索の前後の 2 点は、間引かずに確かめる（poll も数える）。
+    pin(&check(&KNN), (7, 3));
 }
 
 #[test]
