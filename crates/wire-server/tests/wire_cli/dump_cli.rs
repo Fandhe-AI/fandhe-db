@@ -193,6 +193,13 @@ impl<'a> Direct<'a> {
         }
     }
 
+    /// 保存済みの関数を読み込む。サーバーは接続の開始時に読むが、engine を直接開いたセッションは自分では読まない。
+    pub(crate) fn load_functions(&mut self) {
+        self.core
+            .load_session_udfs(&self.ctx, &mut self.session)
+            .expect("load functions");
+    }
+
     pub(crate) fn exec(&mut self, sql: &str) {
         if let Err(e) = self
             .core

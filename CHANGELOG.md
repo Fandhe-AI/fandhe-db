@@ -9,6 +9,9 @@
 
 ### Changed
 
+- 名前が `true`・`false`・`null`・`default`・`array`（大小を問わない）の表・列・ロールなどが 1 つでもあると、テナントの論理ダンプ全体が `name cannot be represented in SQL by this engine` で失敗する誤りを直した（Issue #4620・RECOVER-16 ポインタ。[logical-dump.md](docs/design/logical-dump.md) §5.1）。ダンプの形式と公開 API は変えていない。あわせて、以前の版が引用なしで保存した列 `"true"`・`"false"`（行値の比較の中など）を引用して書き、復元先のポリシーやビューの条件が真偽の定数に変わらないようにした（同じ意味で書けない本文は、種別を示して拒否する）。
+  BREAKING CHANGE: 復元の文が受理しない名前（SCHEMA の中で構文の語へ改名した表・SEQUENCE、SCHEMA `authorization`、マテリアライズドビュー `concurrently`）があると、`dump` が終了コード 1 で失敗し、原因の語を示す。以前は `dump` が成功し、できたファイルを `dump-restore` が拒否していた。`dump --data-only` も同じ名前で失敗する。名前の直し方は §5.1 にある。
+  `"true"`・`"false"` という列を使うポリシーのダンプは、PR #4678 から #4649 までの間の main のビルドで復元しない（真偽の定数と読み、所有者でない利用者に見える行が増える。公開した版は該当しない）。以前の版で作った `WHERE (true, a) = (true, 1)` の形のビューは、復元した後も `42703` で読めないので、いまの版で作り直す。
 - `--ddl-allowed-users` のユーザーが `SET ROLE` で別のロールに切り替えている間は、元の権限ではなく切り替え先のロールの権限で判定する（Issue #4676・SQL-39・SQL-40・SQL-23・RLS-12 ポインタ。[role-privilege-model.md](docs/design/role-privilege-model.md)「Issue #4676 実装記録」）。PostgreSQL 17 と同じ動作。`SET ROLE` を使わない接続と、ロールの無いテナントの動作は変わらない。
   BREAKING CHANGE: 切り替えている間の DDL・`GRANT`・`REVOKE`・ロールとポリシーの操作・`REFRESH` と、切り替え先に権限の無い表などの読み書きは `42501` になる。`RESET ROLE` で元の権限に戻る。続け方は次のとおり。
   DDL は `RESET ROLE` してから実行する（例: `RESET ROLE; ALTER TABLE docs ADD COLUMN note TEXT;`）。切り替え先のロールで読み書きするなら、先に `GRANT SELECT, INSERT ON docs TO app` のように必要な権限を付ける。別のロールの所有物として作るために `SET ROLE app; CREATE TABLE docs (...)` としていた場合は、`CREATE TABLE docs (...); ALTER TABLE docs OWNER TO app;` に置き換える（スキーマは `CREATE SCHEMA s AUTHORIZATION app`）。

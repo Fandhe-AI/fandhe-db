@@ -19,7 +19,7 @@ Storage::export_schema_ddl<E>(
 
 - `DdlStatement { section, kind, sql }`: `sql` は 1 文（`;` なし）。`section` は `PreData`／`PostData`、`kind` は作る・設定するオブジェクトの種別
 - 出力は `PreData` をすべて、続けて `PostData` をすべて渡す。呼び出し側（#2161・#2162）は `PreData` → データ → `PostData` の順に組み合わせる
-- `SchemaDdlError`: `Unsupported`（書き出せないものがあった）・`Catalog`（読み取り失敗）・`Sink`（シンクの失敗）。`Unsupported` の文言は固定文字列で、オブジェクト名・テナント名・内部 ID を含めない
+- `SchemaDdlError`: `Unsupported`（書き出せないものがあった）・`Catalog`（読み取り失敗）・`Sink`（シンクの失敗）。`Unsupported` の文言は固定文字列で、オブジェクト名・テナント名・内部 ID を含めない（名前が原因のときは、固定の一覧にある SQL の語だけを示す。§5.1）
 - 失敗時にそれまで渡した文は有効だが、呼び出し側は失敗として扱い出力を破棄する（ダンプ全体を失敗させる契約）
 
 ## 2. 区分（PreData／PostData）
@@ -63,15 +63,35 @@ DDL へ戻す手段が無い種別・属性があれば `Unsupported` でダン�
 | 名前が既定の暗黙 SEQUENCE（`<表>_<列>_seq`）と異なる所有 SEQUENCE、既定でない SERIAL の定義 | 再実行で付く名前・定義が変わる |
 | `SECURITY DEFINER` の関数・標準形の本体（`RETURN`・`BEGIN ATOMIC`）の関数・宣言的関数 | SQL で再現できない |
 | `WHEN` 付きトリガ | 構文を受理しない |
-| 字句解析器が読み戻せない識別子（予約語・記号入り・`NULL`／`DEFAULT` など） | 引用しても受理されないか別の意味になる |
+| 字句解析器が読み戻せない識別子（引用しても受理しない予約語・記号入り） | 復元で同じ名前にならない |
+| 復元の文が名前として受理しない SQL の語（§5.1） | 復元できないダンプになる |
 
 ## 5. クォートと注入対策
 
-- 識別子は常にダブルクォートで囲み、内部の `"` を二重化する。ただし本リポの字句解析器は「引用符なしでも 1 個の素の識別子になる語」の引用形しか受理しないため、書き出す前にその条件（`check_name`）を検査し、満たさない名前は連結せず `Unsupported` にする。SCHEMA 修飾名（`schema.name`）と `nextval('...')`・`setval('...')` の文字列内の名前は引用符付きを受理しないため素の名前で書く（同じ検査を通した名前だけ）
+- 識別子は常にダブルクォートで囲み、内部の `"` を二重化する。書き出す前に、引用付きの形を字句解析器が同じ名前 1 個として読むかを検査し（`check_name`）、読めない名前は連結せず `Unsupported` にする。SCHEMA 修飾名（`schema.name`）と `nextval('...')`・`setval('...')` の文字列内の名前は引用符付きを受理しないため素の名前で書く（同じ検査を通した名前だけ。修飾名は `schema.name` の形で読めることも確かめる）
 - 文字列リテラルは `'` を二重化する（字句解析器はバックスラッシュをエスケープとして扱わない）。NUL を含む値は拒否する
 - 数値の既定値は数字・符号・小数点・指数の文字だけで構成されることを確かめてから連結する
 - 保存済みの正規化 SQL（VIEW 本文・CHECK・式索引・部分索引・ポリシー式）は、書き出し時に文字列リテラルの外にある内部 relation キー（`"#<id>.<name>"`）だけを `schema.name` へ戻す。選択したテナントの SCHEMA に解決できないキーを含む本文は `Unsupported`
 - 関数本体はドル引用で囲み、タグは本体に現れない値を選ぶ
+
+### 5.1 SQL の語と同じ名前（Issue #4620）
+
+- `true`・`false`・`null`・`default`・`array`（大小の違う綴りを含む）の名前は、ほかの名前と同じく引用付きで書く。復元側は引用付きの語を名前として読む。以前は、この名前の表・列・ロールなどが 1 つでもあると、テナントのダンプ全体が失敗した
+- 次の名前は、復元の文が引用付きでも受理しない。以前はダンプが成功し、復元で失敗した。いまはダンプの時点で、語を示して拒否する（`--data-only` も同じ）。直してからダンプし直す
+
+| 名前 | 作れる理由 | 直し方 |
+| ---- | ---------- | ------ |
+| SCHEMA の中の表・SEQUENCE の、構文の語（`copy`・`index`・`values`・`null`・`default` など。`sql::relation_name` の `SYNTAX_WORDS`） | `CREATE` は拒否するが、`ALTER ... RENAME TO "copy"` は受理する | `SET search_path TO <SCHEMA>` のあと `ALTER TABLE "copy" RENAME TO <新しい名前>`（SEQUENCE は `ALTER SEQUENCE`）。修飾名（`app.copy`）では指せない |
+| SCHEMA の中の表 `only` | 同上 | 上の文も `ONLY` 句と読まれて使えない。`SET search_path TO <SCHEMA>` のあと別の表へ行を写し、SCHEMA ごと消す |
+| SCHEMA `authorization` | `CREATE SCHEMA` は `AUTHORIZATION` 句と読むが、改名は受理する | `ALTER SCHEMA "authorization" RENAME TO <新しい名前>` |
+| 実体のあるマテリアライズド VIEW `concurrently` | `CREATE` は受理するが、`REFRESH` はオプションと読む | 消して別の名前で作り直す |
+
+- 理由に載せるのは固定の一覧にある SQL の語だけで、利用者が書いた文字列は載せない（§2 の契約のまま）
+- 以前の版（PR #4649 より前）は、保存する本文の行値の比較などで列 `"true"`・`"false"` の引用を落とした。いまの版は開いた DB のその語を列と読むが、裸のまま書き出すと復元先では真偽の定数になり、ポリシーでは所有者でない利用者に見える行が増える。そこで、いまの版が列と読む裸の語だけを引用して書く（`quote_legacy_bool_columns`。判定は読み直しと同じ関数）。対象はビュー・マテリアライズド VIEW・ポリシー・CHECK・生成列。索引の本文は読み込むときにいまの綴りへ直り、トリガーの `WHEN` は裸の列を受理しないので、書き出しでは直さない
+  - 引用しても同じ意味に戻せない本文は `stored definition cannot be restored with the same meaning` で拒否する（種別を示す。実測では該当する本文は無かった）。その種別の定義を、列を引用付きで書いて作り直してからダンプする
+  - 以前の版で `WHERE (true, a) = (true, 1)` と書いたビューは、裸の `true` が列と読まれ、作った版でも `42703` で読めなかった。いまの版でも、ダンプして復元した後も同じ。定数のつもりなら、いまの版でビューを作り直す
+- ダンプの形式は `v3` のまま変えない。`v2` までしか読まない版は `v3` を拒否する。`v3` を読み、かつ引用付きの `"true"` を定数と読むのは、#4678 から #4649 までの main のビルドだけで、公開した版（crates.io の 0.2.0）にはダンプの機能が無い。**その区間のビルドで復元しない**: `USING ("true")` のようなポリシーが真の定数になり、所有者でない利用者に全行が見える状態で復元が成功する
+- 試験: `wire_cli/dump_word_names.rs`、`ddl_export/tests.rs` の `literal_words_are_exported_as_names`・`legacy_bool_columns_are_quoted_and_literals_are_kept`、`core/bool_word_stored_body_tests.rs` の `legacy_columns_are_quoted_in_logical_dumps`
 
 ## 6. SEQUENCE の扱い
 

@@ -722,6 +722,81 @@ pub(crate) fn repinned_stored_view_body(input: &str) -> Option<String> {
     Some(sql)
 }
 
+/// 以前の版がビューの本文に引用なしで保存した列 `"true"`・`"false"` を、引用付きの列へ戻す。
+fn restore_legacy_view_columns(input: &str, tokens: &mut [Token]) {
+    if !input.starts_with(STORED_BODY_BOOL_LITERAL_MARKER) {
+        for i in bare_bool_leaf_positions(tokens) {
+            if let Some(slot) = tokens.get_mut(i) {
+                if let Token::Ident(w) = slot {
+                    let word = std::mem::take(w);
+                    *slot = Token::QuotedBoolWord(word);
+                }
+            }
+        }
+    }
+    if !has_row_literal_marker(input) {
+        super::row_compare::restore_legacy_bool_columns(tokens, false);
+    }
+}
+
+/// カタログに保存した SQL の種類。読み直しの字句解析が種類ごとに違う（[`legacy_bool_column_words`]）。
+#[derive(Clone, Copy)]
+pub(crate) enum StoredText {
+    /// ビュー・マテリアライズドビューの本文（[`tokenize_stored_view_body`]）。
+    ViewBody,
+    /// ポリシーの述語・生成列の式（[`tokenize_stored_expression`]）。
+    Expression,
+    /// `CHECK` の述語（[`tokenize_stored_check`]）。
+    Check,
+}
+
+/// 保存した SQL に裸で現れる `true`・`false`（修飾名の一部を除く）のうち、読み直しでは真偽値ではなく、以前の版が
+/// 引用なしで保存した列と読むものを、出現順の番号で返す。読み直しと同じ関数を掛ける前後の差で決める。
+/// 論理ダンプ（`catalog::ddl_export`）が、裸のまま書いて復元先で真偽値に変えないために使う（Issue #4620）。
+pub(crate) fn legacy_bool_column_words(
+    stored: &str,
+    kind: StoredText,
+) -> Result<Vec<usize>, LexError> {
+    let (bare_words, input) = match kind {
+        StoredText::ViewBody => (BareWords::Names, Input::Statement),
+        StoredText::Expression => (BareWords::Expression, Input::Expression),
+        StoredText::Check => (BareWords::Names, Input::Expression),
+    };
+    // 内部キーを受理するのは、読み直しと同じくビューの本文だけ。
+    let internal_keys = matches!(kind, StoredText::ViewBody);
+    let mut quoted_at = Vec::new();
+    let plain = tokenize_impl(
+        stored,
+        false,
+        true,
+        internal_keys,
+        bare_words,
+        input,
+        Some(&mut quoted_at),
+    )?;
+    let mut read = plain.clone();
+    match kind {
+        StoredText::ViewBody => restore_legacy_view_columns(stored, &mut read),
+        StoredText::Expression | StoredText::Check => {
+            super::row_compare::restore_legacy_bool_columns(&mut read, true)
+        }
+    }
+    // 名前の位置の引用付きの語は、裸の語と同じ `Ident` になっている。数えると番号がずれるので位置で除く。
+    let is_bare = |i: usize, t: &Token| {
+        matches!(t, Token::Ident(w) if super::row_compare::is_bool_word(w))
+            && quoted_at.binary_search(&i).is_err()
+    };
+    Ok(plain
+        .iter()
+        .zip(&read)
+        .enumerate()
+        .filter(|(i, (p, _))| is_bare(*i, p))
+        .map(|(_, pair)| pair)
+        .enumerate()
+        .filter_map(|(n, (p, r))| (p != r).then_some(n))
+        .collect())
+}
+
 fn tokenize_stored_view_body_pinned(input: &str) -> Result<(Vec<Token>, bool), LexError> {
     // ビューの本文に値の語は保存されないため、裸の日時の語は以前の版が保存した列参照。
     let mut tokens = tokenize_impl(
@@ -733,19 +808,7 @@ fn tokenize_stored_view_body_pinned(input: &str) -> Result<(Vec<Token>, bool), L
         Input::Statement,
         None,
     )?;
-    if !input.starts_with(STORED_BODY_BOOL_LITERAL_MARKER) {
-        for i in bare_bool_leaf_positions(&tokens) {
-            if let Some(slot) = tokens.get_mut(i) {
-                if let Token::Ident(w) = slot {
-                    let word = std::mem::take(w);
-                    *slot = Token::QuotedBoolWord(word);
-                }
-            }
-        }
-    }
-    if !has_row_literal_marker(input) {
-        super::row_compare::restore_legacy_bool_columns(&mut tokens, false);
-    }
+    restore_legacy_view_columns(input, &mut tokens);
     let pinned = !has_case_name_marker(input)
         && super::case_item_name::pin_legacy_case_item_names(&mut tokens);
     Ok((tokens, pinned))
