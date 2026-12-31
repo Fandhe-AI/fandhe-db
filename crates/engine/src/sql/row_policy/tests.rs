@@ -148,6 +148,7 @@ fn row_value_errors_hide_the_row_only_when_another_condition_is_false() {
 }
 
 /// 行の値が原因のエラーは型に依らず対象にし、内部エラーと取り消しだけを除く。
+// intentional: docs/design/row-security-policy-composition.md
 #[test]
 fn only_internal_errors_and_cancellation_are_not_row_value_errors() {
     use crate::json::jsonpath::JsonPathEvalError;
