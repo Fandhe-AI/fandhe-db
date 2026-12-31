@@ -348,6 +348,70 @@ pub(crate) fn execute_autocommit(
     }
 }
 
+/// 書き込みの占有を取る前の判定（Issue #4675）。解決・権限・範囲・セッション状態の上限を [`execute_in_txn`] と同じ
+/// 関数・同じ順で確かめ、値は進めない。`Ok(Some)` は書き込まずに終わる結果（`setval` の引数が `NULL`）、
+/// `Ok(None)` は占有を取って本体へ進む。`lastval()` は占有を取らないので対象外。
+pub(crate) fn precheck_in_src<R: crate::storage::read_source::ReadSource>(
+    src: &R,
+    session: &SessionState,
+    tenant_id: &str,
+    f: &ValidatedSequenceFunction,
+) -> Result<Option<QueryResult>, SqlSurfaceError> {
+    let poisoned = std::cell::Cell::new(false);
+    match &f.kind {
+        SequenceFnKind::Setval {
+            name,
+            value,
+            is_called,
+        } => {
+            let Some((value, is_called)) = setval_args(session, value, is_called, || {
+                crate::catalog::sequence::resolve_sequence_in_src(src, name).map(|_| ())
+            })?
+            else {
+                return Ok(Some(result_cell(f, Cell::Null)));
+            };
+            let args = SetvalArgs {
+                name,
+                value,
+                is_called,
+                acl_role: crate::sql::schema_privilege::acl_checked_principal(session),
+            };
+            crate::catalog::sequence::authorize_setval_in(
+                src,
+                tenant_id,
+                &args,
+                admit_fn(session, tenant_id, is_called, &poisoned),
+            )
+            .map_err(|e| map_setval_error(e, poisoned.get()))?;
+            Ok(None)
+        }
+        SequenceFnKind::Nextval { name } => {
+            precheck_nextval_in_src(src, session, tenant_id, name)?;
+            Ok(None)
+        }
+        SequenceFnKind::Lastval => Ok(None),
+    }
+}
+
+/// `nextval` の占有の前の判定（単独の文と、式位置の [`nextval_value`] が共有する。Issue #4675）。値は進めない。
+pub(crate) fn precheck_nextval_in_src<R: crate::storage::read_source::ReadSource>(
+    src: &R,
+    session: &SessionState,
+    tenant_id: &str,
+    name: &str,
+) -> Result<(), SqlSurfaceError> {
+    let poisoned = std::cell::Cell::new(false);
+    crate::catalog::sequence::authorize_nextval_in(
+        src,
+        tenant_id,
+        name,
+        crate::sql::schema_privilege::acl_checked_principal(session),
+        admit_fn(session, tenant_id, true, &poisoned),
+    )
+    .map(|_| ())
+    .map_err(|e| map_nextval_error(e, poisoned.get()))
+}
+
 /// 明示／暗黙トランザクション内での実行。`write_txn` はセッションの共有書き込み txn で、
 /// `setval` はこれへ状態行を書き（commit は呼び出し元の COMMIT）、メモリ上の現在値を即時に
 /// 反映する（同じ Tx で RESTART 済みの ID は共有メモリでなく Tx カーソルを更新する。Issue #3702）。

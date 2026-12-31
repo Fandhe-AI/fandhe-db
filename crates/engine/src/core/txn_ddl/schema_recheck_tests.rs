@@ -497,6 +497,13 @@ fn alter_table_wrapper_rechecks_usage_of_the_enum_type_schema() {
         };
         let mut txn = core.new_session_transaction();
         exec(&core, &mut o, &mut txn, "BEGIN");
+        // 反映済みの `GRANT` だけでは占有を取らない（Issue #4675）ため、`REVOKE` を挟んで write txn を開く。
+        exec(
+            &core,
+            &mut o,
+            &mut txn,
+            "REVOKE USAGE ON SCHEMA s FROM alice",
+        );
         exec(&core, &mut o, &mut txn, "GRANT USAGE ON SCHEMA s TO alice");
         assert_eq!(run(&txn), Err("42501"), "{sql}");
         exec(&core, &mut o, &mut txn, "GRANT USAGE ON SCHEMA s2 TO alice");

@@ -493,12 +493,9 @@ const CYCLE_OFFSET: usize = 50;
 /// `name` が [`SEQUENCES_TABLE`] に登録済みかを write txn 内で判定する（relation 名前空間の
 /// 衝突・種別判定用。表が未作成なら `false` で、表を作らない）。表・ビュー・索引・matview の
 /// DDL は `index_name_exists_in_txn` を呼ぶ箇所に必ず本関数を併記する。
-pub(crate) fn sequence_exists_in_txn(
-    write_txn: &redb::WriteTransaction,
-    name: &str,
-) -> Result<bool> {
+pub(crate) fn sequence_exists_in_txn<R: ReadSource>(src: &R, name: &str) -> Result<bool> {
     // 読み取り専用オープン（write txn の `open_table` は欠落表を作ってしまうため）。
-    match ReadSource::open_table(write_txn, SEQUENCES_TABLE) {
+    match src.open_table(SEQUENCES_TABLE) {
         Ok(t) => Ok(t.get(sequence_key(name))?.is_some()),
         Err(redb::TableError::TableDoesNotExist(_)) => Ok(false),
         Err(e) => Err(e.into()),
@@ -906,12 +903,12 @@ fn write_state_in_txn(
 /// 定義を write txn 内で名前から引く（[`SequenceDef`]。無ければ `None`）。書き込み txn 内で
 /// 解決することで、束縛から書き込みまでの間に挟まった `DROP SEQUENCE` の古い ID へ書かない
 /// （TOCTOU 回避。`sql::parser::VolatileColumn::Sequence` の採番が呼ぶ）。
-pub(crate) fn sequence_definition_in_txn(
-    write_txn: &redb::WriteTransaction,
+pub(crate) fn sequence_definition_in_txn<R: ReadSource>(
+    src: &R,
     name: &str,
 ) -> Result<Option<SequenceDef>> {
     validate_relation_key(name)?;
-    match ReadSource::open_table(write_txn, SEQUENCES_TABLE) {
+    match src.open_table(SEQUENCES_TABLE) {
         Ok(t) => match t.get(sequence_key(name))? {
             Some(g) => Ok(Some(decode_sequence_def(g.value())?)),
             None => Ok(None),
@@ -923,12 +920,12 @@ pub(crate) fn sequence_definition_in_txn(
 
 /// 定義と所有者を write txn 内で名前から引く（Issue #2235。DEFAULT 採番が「書き込み先の表の列が所有する
 /// SEQUENCE か」を判定するために使う。無ければ `None`）。
-pub(crate) fn sequence_definition_with_owner_in_txn(
-    write_txn: &redb::WriteTransaction,
+pub(crate) fn sequence_definition_with_owner_in_txn<R: ReadSource>(
+    src: &R,
     name: &str,
 ) -> Result<Option<(SequenceDef, Option<SequenceOwner>)>> {
     validate_relation_key(name)?;
-    match ReadSource::open_table(write_txn, SEQUENCES_TABLE) {
+    match src.open_table(SEQUENCES_TABLE) {
         Ok(t) => match t.get(sequence_key(name))? {
             Some(g) => Ok(Some(decode_sequence_def_with_owner(g.value())?)),
             None => Ok(None),
@@ -1221,6 +1218,31 @@ pub(crate) struct SetvalArgs<'a> {
     pub(crate) acl_role: Option<u64>,
 }
 
+/// [`setval_in_txn`] の書き込みより前の判定（解決 → 権限 → 範囲 → `admit`）。占有を取る前の事前判定
+/// （`sql::sequence_fn::precheck_in_src`。Issue #4675）と共有し、値は変えない。
+pub(crate) fn authorize_setval_in<R: ReadSource>(
+    src: &R,
+    tenant_id: &str,
+    args: &SetvalArgs<'_>,
+    admit: impl FnOnce(u64) -> bool,
+) -> std::result::Result<SequenceDef, SetvalError> {
+    let def = resolve_sequence_in_src(src, args.name)?;
+    // 権限検査は解決の後・値域検査の前（不在の SEQUENCE は権限に関わらず先に `42P01`。D10・S4）。
+    if let Some(role) = args.acl_role {
+        let privs = super::privilege::sequence_privileges_in_txn(src, tenant_id, def.id, &[role])?;
+        if privs & super::privilege::PRIV_UPDATE == 0 {
+            return Err(SetvalError::PermissionDenied);
+        }
+    }
+    if args.value < def.params.min_value || args.value > def.params.max_value {
+        return Err(SetvalError::OutOfRange);
+    }
+    if !admit(def.id) {
+        return Err(SetvalError::SessionFull);
+    }
+    Ok(def)
+}
+
 /// `setval(name, value, is_called)` の本体（TABLE-24・Issue #1691）。同一 `write_txn` 内で名前の
 /// 解決（他種別 `WrongObjectKind`・不在 `TableNotFound`。存在情報はテナント非依存）→ 範囲検査
 /// （`min_value <= value <= max_value`）→ `admit`（セッション状態の受け入れ可否。偽なら
@@ -1235,23 +1257,7 @@ pub(crate) fn setval_in_txn(
     admit: impl FnOnce(u64) -> bool,
     apply_now: bool,
 ) -> std::result::Result<u64, SetvalError> {
-    validate_relation_key(args.name)?;
-    let bytes = load_sequence_bytes_in_txn(write_txn, args.name)?;
-    let def = decode_sequence_def(&bytes)?;
-    // 権限検査は解決の後・値域検査の前（不在の SEQUENCE は権限に関わらず先に `42P01`。D10・S4）。
-    if let Some(role) = args.acl_role {
-        let privs =
-            super::privilege::sequence_privileges_in_txn(write_txn, tenant_id, def.id, &[role])?;
-        if privs & super::privilege::PRIV_UPDATE == 0 {
-            return Err(SetvalError::PermissionDenied);
-        }
-    }
-    if args.value < def.params.min_value || args.value > def.params.max_value {
-        return Err(SetvalError::OutOfRange);
-    }
-    if !admit(def.id) {
-        return Err(SetvalError::SessionFull);
-    }
+    let def = authorize_setval_in(write_txn, tenant_id, args, admit)?;
     allocator.set_value_in_txn(
         write_txn,
         tenant_id,
@@ -1260,6 +1266,28 @@ pub(crate) fn setval_in_txn(
         apply_now,
     )?;
     Ok(def.id)
+}
+
+/// [`nextval_in_txn`] の採番より前の判定（解決 → 権限 → `admit`）。占有を取る前の事前判定（Issue #4675）と共有し、
+/// 値は進めない。
+pub(crate) fn authorize_nextval_in<R: ReadSource>(
+    src: &R,
+    tenant_id: &str,
+    name: &str,
+    acl_role: Option<u64>,
+    admit: impl FnOnce(u64) -> bool,
+) -> std::result::Result<SequenceDef, SetvalError> {
+    let def = resolve_sequence_in_src(src, name)?;
+    if let Some(role) = acl_role {
+        let privs = super::privilege::sequence_privileges_in_txn(src, tenant_id, def.id, &[role])?;
+        if privs & (super::privilege::PRIV_USAGE | super::privilege::PRIV_UPDATE) == 0 {
+            return Err(SetvalError::PermissionDenied);
+        }
+    }
+    if !admit(def.id) {
+        return Err(SetvalError::SessionFull);
+    }
+    Ok(def)
 }
 
 /// `nextval('<名>')` の本体。同一 `write_txn` 内で名前の解決（他種別 `WrongObjectKind`・不在
@@ -1275,19 +1303,7 @@ pub(crate) fn nextval_in_txn(
     acl_role: Option<u64>,
     admit: impl FnOnce(u64) -> bool,
 ) -> std::result::Result<(u64, i64), SetvalError> {
-    validate_relation_key(name)?;
-    let bytes = load_sequence_bytes_in_txn(write_txn, name)?;
-    let def = decode_sequence_def(&bytes)?;
-    if let Some(role) = acl_role {
-        let privs =
-            super::privilege::sequence_privileges_in_txn(write_txn, tenant_id, def.id, &[role])?;
-        if privs & (super::privilege::PRIV_USAGE | super::privilege::PRIV_UPDATE) == 0 {
-            return Err(SetvalError::PermissionDenied);
-        }
-    }
-    if !admit(def.id) {
-        return Err(SetvalError::SessionFull);
-    }
+    let def = authorize_nextval_in(write_txn, tenant_id, name, acl_role, admit)?;
     let value = allocator.next_value_in_txn(
         write_txn,
         tenant_id,
