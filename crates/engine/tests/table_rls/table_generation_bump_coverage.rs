@@ -126,7 +126,7 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // Issue #4661: `constraint/rebuild.rs` の一意キー索引の分割した作り直しの commit。書き込むのは `user_uniq/{表}` だけで、
     // `CATALOG_TABLE`・`user_rows` には触れない。行もスキーマも変わらないので表の世代を進めない（進めると、並んで動く
     // 他テナントの明示 Tx を `40001` にする）。`commit_cleanup` で、キャッシュの世代も進めない。
-    ("constraint/rebuild.rs", 364),
+    ("constraint/rebuild.rs", 404),
     // Issue #4375: `catalog/oid_alloc.rs` の先取りの上限の commit。書き込むのは払い出し状態の表（`oid_ledger_scope`）
     // だけで、`CATALOG_TABLE`・`user_rows` には触れず、世代も進めない（バンプ対象の表が構造的に存在しない）。
     // `commit_cleanup` で、キャッシュの世代（`cache_generation`）も進めない。
