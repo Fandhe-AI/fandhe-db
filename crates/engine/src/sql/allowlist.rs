@@ -4111,7 +4111,9 @@ pub struct ValidatedBufferedView {
 /// [`ValidatedBufferedView`] の出所（Issue #1860）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BufferedOrigin {
-    /// 評価後射影形ビューの参照（Issue #1192 以降）。
+    /// 評価後射影形ビューの参照（Issue #1192 以降）。本文がカタログに保存された定義のときだけに使う。実行の段は、
+    /// この本文の表の `SELECT` を実行者に要求しない（`privilege_gate::deferred::ReadRights`）。利用者が文に書いた本文には
+    /// 使わない。
     View,
     /// `MATERIALIZED` 指定 CTE の具体化経路（SQL-62・Issue #1860）。
     MaterializedCte,
@@ -32198,12 +32200,16 @@ fn build_aggregate_from_resolved(
 /// [`Statement::BufferedView`] を組み立てる。`parse_select_shape` の `Scan` 腕（ビュー参照）と
 /// `WITH` 腕の具体化経路（Issue #1860）が共有する唯一の実装。WHERE は宣言的な葉と NOT／OR・
 /// 式述語のみ、式項目・投影位置のスカラーサブクエリは `42601`、`WITH TIES` は `0A000`。
+///
+/// `origin` に既定は無い。本文を誰の権限で読むかがこれで決まるため、呼び出し元が必ず選ぶ
+/// （[`BufferedOrigin::View`] だけが保存された定義の権限になる）。
 fn buffered_scan_statement(
     view_name: String,
     body: Box<Statement>,
     shape: ParsedScanShape,
+    origin: BufferedOrigin,
 ) -> Result<Statement, SqlSurfaceError> {
-    buffered_scan_statement_with(view_name, body, shape, false, false)
+    buffered_scan_statement_with(view_name, body, shape, origin, false, false)
 }
 
 /// [`buffered_scan_statement`] の本体。`allow_items` が真のときだけ、組み込み関数だけの式項目を外側に許す
@@ -32212,6 +32218,7 @@ fn buffered_scan_statement_with(
     view_name: String,
     body: Box<Statement>,
     shape: ParsedScanShape,
+    origin: BufferedOrigin,
     allow_items: bool,
     allow_schema_fns: bool,
 ) -> Result<Statement, SqlSurfaceError> {
@@ -32223,7 +32230,7 @@ fn buffered_scan_statement_with(
         column_aliases: Vec::new(),
         array_subqueries: None,
         window_exprs: Vec::new(),
-        origin: BufferedOrigin::View,
+        origin,
     }))
 }
 
@@ -32303,6 +32310,30 @@ fn buffered_scan_outer_with(
     })))
 }
 
+/// [`buffered_scan_statement`] の集計形: 評価後射影形の本文 `body` の上へ、集計の外側を重ねる。
+fn buffered_aggregate_statement(
+    view_name: String,
+    body: Box<Statement>,
+    shape: ParsedAggregateShape,
+    origin: BufferedOrigin,
+) -> Result<Statement, SqlSurfaceError> {
+    let outer = buffered_aggregate_outer(
+        view_name.clone(),
+        shape.items,
+        shape.where_predicates,
+        shape.group_by,
+    )?;
+    Ok(Statement::BufferedView(ValidatedBufferedView {
+        view_name,
+        body,
+        outer,
+        column_aliases: Vec::new(),
+        array_subqueries: None,
+        window_exprs: Vec::new(),
+        origin,
+    }))
+}
+
 /// 集計・`SELECT DISTINCT` の FROM の解決結果から [`Statement`] を組み立てる
 /// （[`build_aggregate_from_resolved`] の入口。Issue #1411）。評価後射影形ビュー
 /// （[`super::view::Resolved::Buffered`]）への集計は、本文を実行した評価済みセルに
@@ -32319,16 +32350,14 @@ fn aggregate_statement_from_resolved(
     group_by: Option<GroupByClause>,
 ) -> Result<Statement, SqlSurfaceError> {
     if let super::view::Resolved::Buffered { view_name, body } = resolved {
-        let outer = buffered_aggregate_outer(view_name.clone(), items, where_predicates, group_by)?;
-        return Ok(Statement::BufferedView(ValidatedBufferedView {
-            view_name,
-            body,
-            outer,
-            column_aliases: Vec::new(),
-            array_subqueries: None,
-            window_exprs: Vec::new(),
-            origin: BufferedOrigin::View,
-        }));
+        // `Resolved::Buffered` はカタログのビューを解決した結果だけが作る（`sql::view`）。
+        let shape = ParsedAggregateShape {
+            table_name,
+            items,
+            where_predicates,
+            group_by,
+        };
+        return buffered_aggregate_statement(view_name, body, shape, BufferedOrigin::View);
     }
     Ok(Statement::Aggregate(build_aggregate_from_resolved(
         table_name,
@@ -32832,20 +32861,15 @@ fn forced_cte_statement(
                     )
                 })?;
             }
-            buffered_scan_statement(view_name, body, shape)?
+            buffered_scan_statement(view_name, body, shape, BufferedOrigin::MaterializedCte)?
         }
-        MainShape::Aggregate(shape) => aggregate_statement_from_resolved(
-            shape.table_name,
-            super::view::Resolved::Buffered { view_name, body },
-            shape.items,
-            shape.where_predicates,
-            shape.group_by,
-        )?,
+        MainShape::Aggregate(shape) => {
+            buffered_aggregate_statement(view_name, body, shape, BufferedOrigin::MaterializedCte)?
+        }
     };
     match stmt {
         Statement::BufferedView(mut v) => {
             v.column_aliases = def.column_aliases.clone();
-            v.origin = BufferedOrigin::MaterializedCte;
             Ok(Statement::BufferedView(v))
         }
         _ => Err(SqlSurfaceError::Internal {
@@ -33023,15 +33047,13 @@ fn materialized_cte_statement(
     let body = Box::new(Statement::Scan(body));
     let view_name = def.name.clone();
     let stmt = match main {
-        MainShape::Scan(shape) => buffered_scan_statement(view_name, body, shape).ok()?,
-        MainShape::Aggregate(shape) => aggregate_statement_from_resolved(
-            shape.table_name,
-            super::view::Resolved::Buffered { view_name, body },
-            shape.items,
-            shape.where_predicates,
-            shape.group_by,
-        )
-        .ok()?,
+        MainShape::Scan(shape) => {
+            buffered_scan_statement(view_name, body, shape, BufferedOrigin::MaterializedCte).ok()?
+        }
+        MainShape::Aggregate(shape) => {
+            buffered_aggregate_statement(view_name, body, shape, BufferedOrigin::MaterializedCte)
+                .ok()?
+        }
     };
     match stmt {
         Statement::BufferedView(mut v) => {
@@ -33122,7 +33144,6 @@ fn materialized_cte_statement(
                 return None;
             }
             v.column_aliases = def.column_aliases.clone();
-            v.origin = BufferedOrigin::MaterializedCte;
             Some(Statement::BufferedView(v))
         }
         _ => None,
@@ -35045,22 +35066,17 @@ fn recursive_cte_statement(
         cycle: def.cycle.clone(),
     }));
     let view_name = def.name.clone();
+    // 本文は呼び出し段の `--max-result-rows` で実行する（具体化 CTE と同じ。SQL-34・SQL-62）。
     let stmt = match main {
-        MainShape::Scan(shape) => buffered_scan_statement(view_name, body, shape)?,
-        MainShape::Aggregate(shape) => aggregate_statement_from_resolved(
-            shape.table_name,
-            super::view::Resolved::Buffered { view_name, body },
-            shape.items,
-            shape.where_predicates,
-            shape.group_by,
-        )?,
+        MainShape::Scan(shape) => {
+            buffered_scan_statement(view_name, body, shape, BufferedOrigin::MaterializedCte)?
+        }
+        MainShape::Aggregate(shape) => {
+            buffered_aggregate_statement(view_name, body, shape, BufferedOrigin::MaterializedCte)?
+        }
     };
     match stmt {
-        Statement::BufferedView(mut v) => {
-            // 本文は呼び出し段の `--max-result-rows` で実行する（具体化 CTE と同じ。SQL-34・SQL-62）。
-            v.origin = BufferedOrigin::MaterializedCte;
-            Ok(WithOutcome::Read(Statement::BufferedView(v)))
-        }
+        Statement::BufferedView(v) => Ok(WithOutcome::Read(Statement::BufferedView(v))),
         _ => Err(SqlSurfaceError::Internal {
             detail: "recursive CTE outer query was not a buffered view".to_string(),
         }),
@@ -35118,20 +35134,20 @@ fn function_scan_statement(
     }));
     let view_name = main_table_name;
     let stmt = match main {
-        MainShape::Scan(shape) => {
-            buffered_scan_statement_with(view_name, body, shape, true, allow_schema_fns)?
-        }
-        MainShape::Aggregate(shape) => aggregate_statement_from_resolved(
-            shape.table_name,
-            super::view::Resolved::Buffered { view_name, body },
-            shape.items,
-            shape.where_predicates,
-            shape.group_by,
+        MainShape::Scan(shape) => buffered_scan_statement_with(
+            view_name,
+            body,
+            shape,
+            BufferedOrigin::FunctionScan,
+            true,
+            allow_schema_fns,
         )?,
+        MainShape::Aggregate(shape) => {
+            buffered_aggregate_statement(view_name, body, shape, BufferedOrigin::FunctionScan)?
+        }
     };
     match stmt {
         Statement::BufferedView(mut v) => {
-            v.origin = BufferedOrigin::FunctionScan;
             v.column_aliases = column_aliases;
             Ok(Statement::BufferedView(v))
         }
@@ -35916,7 +35932,7 @@ fn scan_statement_from_resolved(
     // 宣言的な葉と NOT／OR・式述語のみ。式項目・投影位置のスカラーサブクエリは
     // `42601`。
     if let super::view::Resolved::Buffered { view_name, body } = resolved {
-        return buffered_scan_statement(view_name, body, shape);
+        return buffered_scan_statement(view_name, body, shape, BufferedOrigin::View);
     }
     // Issue #1848: 式の内側のスカラーサブクエリは実テーブル直接の参照だけが対象。ビュー・CTE 越しは
     // 外側の述語・列名の書き換え（公開名 → 物理名）と相関列の対応を保証できないため `0A000`。
