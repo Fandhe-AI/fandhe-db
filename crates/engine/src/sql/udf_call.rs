@@ -2232,10 +2232,13 @@ pub enum ExprArith {
 }
 
 impl ExprArith {
-    /// 新しく作る保存される定義に付ける計算の版。作成の入口（`CREATE TABLE`・`ADD CHECK`・`CREATE INDEX`・
-    /// `CREATE POLICY`・`CREATE FUNCTION`）だけが使い、保存済みの定義の再束縛・書き直しは定義の版を使う。
-    /// `Typed` の記録を読む側（各カタログの復号）が拒否する間は `Float` から変えない。
+    /// 新しく作る `CHECK`・索引・行ポリシーに付ける計算の版。作成の入口（`CREATE TABLE`・`ADD CHECK`・
+    /// `CREATE INDEX`・`CREATE POLICY` と、式を指定した `ALTER POLICY`）だけが使い、保存済みの定義の再束縛・書き直しは
+    /// 定義の版を使う。
     pub(crate) const NEW_STORED_DEFINITION: Self = Self::Float;
+    /// 新しく作る関数の本体に付ける計算の版。引数の整数の種別を宣言の型から決める処理と、`Typed` の記録の読み書きが
+    /// できるまで `Float` のまま（Issue #4647）。
+    pub(crate) const NEW_FUNCTION_BODY: Self = Self::Float;
 }
 
 /// 束縛している式の位置（[`BindEnv::place`]。Issue #4647）。条件・集計の引数はこれまで倍精度で計算して
@@ -3490,7 +3493,7 @@ pub fn define_function_with_signature(
         param_types,
         return_type,
         body,
-        ExprArith::NEW_STORED_DEFINITION,
+        ExprArith::NEW_FUNCTION_BODY,
     )?;
     commit_function_definition(registry, prepared);
     Ok(())
@@ -3498,7 +3501,7 @@ pub fn define_function_with_signature(
 
 /// [`define_function_with_signature`] の検証部（レジストリは変更しない）。`CREATE FUNCTION` と
 /// `CREATE OR REPLACE FUNCTION`（[`prepare_function_replacement`]）が共有する。`arith` は本体の計算の版
-/// （新しい定義は [`ExprArith::NEW_STORED_DEFINITION`]、保存済みの定義は記録の版）。
+/// （新しい定義は [`ExprArith::NEW_FUNCTION_BODY`]、保存済みの定義は記録の版）。
 pub(crate) fn prepare_function_with_signature(
     registry: &UdfRegistry,
     name: &str,

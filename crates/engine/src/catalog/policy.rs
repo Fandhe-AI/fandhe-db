@@ -44,6 +44,8 @@ const POLICY_ID_COUNTER_KEY: &str = "next_id";
 
 /// 定義 blob の版。
 pub(crate) const POLICY_DEF_VERSION: u8 = 1;
+/// 計算の版が [`ExprArith::Typed`] のポリシーの blob の版（Issue #4647）。並びは版 1 と同じ。
+pub(crate) const POLICY_DEF_TYPED_VERSION: u8 = 2;
 
 /// 1 表・1 テナントあたりのポリシー件数の上限（実装既定値）。
 pub(crate) const MAX_POLICIES_PER_TABLE: usize = 64;
@@ -258,15 +260,17 @@ fn push_opt(out: &mut Vec<u8>, s: &Option<String>) -> Result<()> {
     }
 }
 
-/// 定義を blob へ符号化する（版 1。整数はリトルエンディアン、文字列は `u32` 長 + UTF-8）。
+/// 定義を blob へ符号化する（計算の版が [`ExprArith::Float`] なら版 1、[`ExprArith::Typed`] なら版 2。整数はリトルエンディアン、文字列は `u32` 長 + UTF-8）。
 /// 並び: `version / id / owner(予約) / permissive / command / roles(件数+要素。`PUBLIC` はタグ 0、ロールはタグ 1 + `u64` ID) / using / check / columns`。
 ///
-/// 計算の版が [`ExprArith::Typed`] のポリシーは書かずに拒否する（版 1 に計算の版の欄は無く、落として書くと、
-/// 読み直したときに見える行の範囲が変わりうる。Issue #4647）。
+/// 2 つの版の違いは先頭の 1 バイトだけ。版 1 のバイト列は変えず、版 2 を知らないバイナリは復号に失敗してそのテナントの
+/// 読み書きを拒否する（読み飛ばすと、見える行の範囲が変わりうる。Issue #4647）。
 pub(crate) fn encode_policy_def(def: &PolicyDef) -> Result<Vec<u8>> {
-    super::require_float_arith(def.arith)?;
     validate_shape(def)?;
-    let mut out = vec![POLICY_DEF_VERSION];
+    let mut out = vec![match def.arith {
+        ExprArith::Float => POLICY_DEF_VERSION,
+        ExprArith::Typed => POLICY_DEF_TYPED_VERSION,
+    }];
     out.extend_from_slice(&def.id.to_le_bytes());
     out.push(OWNER_TAG_NONE);
     out.push(u8::from(def.permissive));
@@ -347,9 +351,11 @@ impl<'a> Reader<'a> {
 /// 文言の `CorruptSchema`（格納バイト列の断片を含めない）。
 pub(crate) fn decode_policy_def(name: &str, bytes: &[u8]) -> Result<PolicyDef> {
     let mut r = Reader { bytes, offset: 0 };
-    if r.u8()? != POLICY_DEF_VERSION {
-        return Err(corrupt());
-    }
+    let arith = match r.u8()? {
+        POLICY_DEF_VERSION => ExprArith::Float,
+        POLICY_DEF_TYPED_VERSION => ExprArith::Typed,
+        _ => return Err(corrupt()),
+    };
     let id = r.u64()?;
     if r.u8()? != OWNER_TAG_NONE {
         return Err(corrupt());
@@ -393,8 +399,7 @@ pub(crate) fn decode_policy_def(name: &str, bytes: &[u8]) -> Result<PolicyDef> {
         using_sql,
         check_sql,
         referenced_columns,
-        // blob の版 1 は計算の版の記録を持たない（ほかの版は上で拒否済み）。
-        arith: ExprArith::Float,
+        arith,
     };
     validate_shape(&def).map_err(|_| corrupt())?;
     Ok(def)
