@@ -7,7 +7,7 @@ use crate::catalog::get_table_schema_in_txn;
 use crate::kernel::CpuScalarProvider;
 use crate::policy::PolicyContext;
 use crate::sql::allowlist::{
-    validate_session_sql_tokens, ExplainTarget, SqlSurfaceError, Statement,
+    validate_session_sql_tokens, BufferedOrigin, ExplainTarget, SqlSurfaceError, Statement,
 };
 use crate::sql::lexer::tokenize;
 use crate::sql::mode::SessionState;
@@ -59,6 +59,11 @@ fn fixture(label: &str) -> (EngineCore, CleanupGuard) {
         "GRANT SELECT, UPDATE ON a TO reader",
         "GRANT SELECT ON v TO reader",
         "GRANT SELECT ON w TO reader",
+        "CREATE VIEW v_over AS SELECT n FROM v WHERE n = 1",
+        "CREATE VIEW v_named (k) AS SELECT n FROM a LIMIT 5",
+        "CREATE VIEW v_count AS SELECT m, count(*) AS c FROM a GROUP BY m",
+        "CREATE MATERIALIZED VIEW mv AS SELECT n FROM b",
+        "CREATE TABLE g (n BIGINT, t TEXT[], s TEXT)",
     ] {
         run(&mut own, sql);
     }
@@ -127,6 +132,99 @@ fn every_execution_route_checks_the_bodies_it_parses() {
         "SELECT n FROM a WHERE n IN (SELECT n FROM a)",
     ] {
         assert_eq!(read(1, sql), "ok", "{sql}");
+    }
+}
+
+/// 利用者が文に書いた本文を、結果の行へ展開してから外側を適用する文と、その本文の出どころ。
+///
+/// 組み立ての経路ごとに 1 つ以上置く（外側が行の形と集計の形で経路が違うものは両方）。どれも `View`（保存された定義の権限）に
+/// してはいけない。経路を足したら、ここにも足す。
+#[rustfmt::skip]
+const WRITTEN_BODIES: &[(&str, BufferedOrigin)] = &[
+    ("WITH c AS (SELECT n FROM a LIMIT 5) SELECT n FROM c", BufferedOrigin::MaterializedCte),
+    ("WITH c AS (SELECT n FROM a LIMIT 5) SELECT count(*) FROM c", BufferedOrigin::MaterializedCte),
+    ("WITH c AS (SELECT n, count(*) AS k FROM a GROUP BY n) SELECT n FROM c", BufferedOrigin::MaterializedCte),
+    ("WITH c AS MATERIALIZED (SELECT n FROM a) SELECT n FROM c", BufferedOrigin::MaterializedCte),
+    ("WITH c AS MATERIALIZED (SELECT n FROM a) SELECT count(*) FROM c", BufferedOrigin::MaterializedCte),
+    ("WITH RECURSIVE r(n) AS (SELECT n FROM a UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT n FROM r", BufferedOrigin::MaterializedCte),
+    ("WITH RECURSIVE r(n) AS (SELECT n FROM a UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT count(*) FROM r", BufferedOrigin::MaterializedCte),
+    ("SELECT n FROM generate_series(1, 3) AS f(n)", BufferedOrigin::FunctionScan),
+    ("SELECT count(*) FROM generate_series(1, 3) AS f(n)", BufferedOrigin::FunctionScan),
+    ("SELECT n, count(*), rank() OVER (ORDER BY n) FROM a GROUP BY n", BufferedOrigin::GroupedWindow),
+    ("SELECT n, unnest(t) FROM g", BufferedOrigin::SelectSrf),
+    ("SELECT a.n, row_number() OVER (ORDER BY a.n) FROM a JOIN g ON a.n = g.n", BufferedOrigin::JoinWindow),
+    ("SELECT a.n, current_schema() FROM a JOIN g ON a.n = g.n", BufferedOrigin::JoinWindow),
+    ("SELECT a.n, g.s = 'k' AS k FROM a JOIN g ON a.n = g.n", BufferedOrigin::JoinWindow),
+    ("SELECT n, ARRAY(SELECT u.v FROM unnest(g.t) WITH ORDINALITY AS u(v, o) ORDER BY u.o) AS k FROM g", BufferedOrigin::ArraySubquery),
+];
+
+/// 文の外側から順に、結果の行へ展開した本文の出どころ。
+fn origins(stmt: &Statement) -> Vec<BufferedOrigin> {
+    let mut out = Vec::new();
+    let mut at = stmt;
+    while let Statement::BufferedView(v) = at {
+        out.push(v.origin);
+        at = &v.body;
+    }
+    out
+}
+
+/// 本文の出どころは、カタログのビューとマテリアライズドビューだけが `View` になる。
+#[test]
+fn only_catalog_views_are_read_with_the_rights_of_the_definition() {
+    let (core, _g) = fixture("deferred-origins");
+    let of = |sql: &str| origins(&parse(&core, sql));
+    for (sql, want) in WRITTEN_BODIES {
+        assert_eq!(of(sql), [*want], "{sql}");
+    }
+    for name in ["v", "v_over", "v_named", "v_count", "mv"] {
+        for sql in [
+            format!("SELECT * FROM {name} LIMIT 5"),
+            format!("SELECT count(*) FROM {name}"),
+        ] {
+            let got = of(&sql);
+            assert!(!got.is_empty(), "{sql}");
+            assert!(
+                got.iter().all(|o| *o == BufferedOrigin::View),
+                "{sql}: {got:?}"
+            );
+        }
+    }
+}
+
+/// 利用者が文に書いた本文の中の部分クエリも、入口のゲートを通さない実行で `42501` になる。
+///
+/// いまの構文は、CTE などの本文に部分クエリを書けない（`42601`）。解析した文の本文だけを、部分クエリを含む文に差し替えて、
+/// 実行の段が出どころで判定を分けることを確かめる。
+#[test]
+fn subqueries_in_written_bodies_are_checked_at_execution() {
+    let (core, _g) = fixture("deferred-written-bodies");
+    let snap = core.storage.db().begin_read().expect("read");
+    let read = |role: u64, sql: &str, origin: Option<BufferedOrigin>, table: &str| {
+        let Statement::BufferedView(mut v) = parse(&core, sql) else {
+            panic!("buffered body expected: {sql}");
+        };
+        let body = format!("SELECT n FROM a WHERE n IN (SELECT n FROM {table})");
+        v.body = Box::new(parse(&core, &body));
+        v.origin = origin.unwrap_or(v.origin);
+        code(core.execute_read_statement(
+            &ctx(),
+            &mut session(role, role == 2),
+            Statement::BufferedView(v),
+            &snap,
+        ))
+    };
+    for (sql, origin) in WRITTEN_BODIES {
+        assert_eq!(read(1, sql, None, "b"), DENIED, "{sql}");
+        assert_ne!(read(1, sql, None, "a"), DENIED, "{sql}");
+        if *origin == BufferedOrigin::MaterializedCte {
+            assert_eq!(read(2, sql, None, "b"), "ok", "{sql}");
+            assert_eq!(read(1, sql, None, "a"), "ok", "{sql}");
+            assert_eq!(read(1, sql, None, "w"), "ok", "{sql}");
+            // 対照: 保存された定義の本文なら、本文の表の `SELECT` を実行者に要求しない。
+            let stored = read(1, sql, Some(BufferedOrigin::View), "b");
+            assert_eq!(stored, "ok", "{sql}");
+        }
     }
 }
 
