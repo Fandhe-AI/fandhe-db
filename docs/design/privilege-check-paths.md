@@ -328,6 +328,7 @@ PostgreSQL 17 との差:
 | 占有を待つ間に対象の SCHEMA が `RENAME` された `LOCK TABLE` | `3F000` | 成功（解決済みの同じ表を指す） |
 | 占有を待つ間に、`search_path` で解決した表の SCHEMA の `USAGE` が取り消された `LOCK TABLE` | `42P01` | `42501` |
 | 所有者自身の権限を `REVOKE` した表 | 所有者の `LOCK` も `42501` | 成功（[role-privilege-model.md](role-privilege-model.md) の P11。所有者は暗黙に全権限を持つ） |
+| 本文が読む表を集め切れないビュー（`SELECT` が `42601` か `42P01` で失敗するものだけ） | 所有者が全部の表の権限を持てば成功 | 所有者が全部の権限を持っていても `42501` |
 | 複数文の簡易クエリの `LOCK TABLE`（`BEGIN` なし） | 受理する | `25P01` |
 | 拡張クエリで、`INSERT` などと同じ `Sync` の区間に入れた `LOCK TABLE`（`BEGIN` なし） | `25P01` | 受理する（区間の暗黙 Tx の中で実行する） |
 | ビューの所有者の権限の根拠が `--ddl-allowed-users` だけ | 相当する仕組みは無い | 所有者本人の `LOCK` だけが通る。ほかのロールは `42501` |

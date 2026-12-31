@@ -21158,7 +21158,7 @@ fn check_body_aggregate(
         .try_for_each(|p| check_body_pred(p, lookup, policy, out))?;
     // `FILTER` 内の副問い合わせの表も依存先に含める（Issue #3645）。列挙できない形は作成を拒否せず、
     // 集められた分だけを足す（実行は常に `42601` で失敗するため、依存を欠いても結果は変わらない）。
-    aggregate_items_relations(&v.items, v.group_by.as_ref(), out);
+    aggregate_filter_relations(v, out);
     Ok(())
 }
 
@@ -22143,14 +22143,23 @@ enum SubqueryShape {
 }
 
 /// 検証済みの本文 `stmt` が直接読む relation を全部 `out` へ加える。全部を集めたときだけ `true`。
-/// `false` は集め切れない形で、呼び出し側は拒否する（途中まで集めた名前だけで判断しない）。文の変種と、述語を持つ
-/// 構造体のフィールドは省略せずに書き、増えたときに扱いを決めないとコンパイルが通らないようにする。
+/// `false` は集め切れない形で、呼び出し側は拒否する（途中まで集めた名前だけで判断しない）。ここからたどる型は、変種も
+/// フィールドも省略せずに書き、増えたときに扱いを決めないとコンパイルが通らないようにする。依存先の記録には使わない
+/// （記録は [`aggregate_filter_relations`]）。
 fn statement_relations(stmt: &Statement, shape: SubqueryShape, out: &mut Vec<String>) -> bool {
     match stmt {
         Statement::Scan(v) => scan_relations(v, shape, out),
         Statement::Aggregate(v) => aggregate_relations(v, shape, out),
         Statement::Join(v) => join_relations(v, shape, out),
-        Statement::SetOperation(v) => set_tree_relations(&v.tree, shape, out),
+        Statement::SetOperation(v) => {
+            let ValidatedSetOperation {
+                tree,
+                limit: _,
+                offset: _,
+                order_by: _,
+            } = v;
+            set_tree_relations(tree, shape, out)
+        }
         // `BufferedView`・`MaterializedView` はカタログを引かない解析では現れない。残りは本文に書けない。
         Statement::BufferedView(_)
         | Statement::MaterializedView(_)
@@ -22232,13 +22241,29 @@ fn aggregate_items_relations(
 ) -> bool {
     let mut listed = true;
     let mut visit = |agg: &AggregateItem| {
-        listed &= predicates_relations(&agg.filter, SubqueryShape::AsExecuted, out);
+        let AggregateItem {
+            func: _,
+            arg: _,
+            alias: _,
+            distinct: _,
+            extra_args: _,
+            order_by: _,
+            filter,
+        } = agg;
+        listed &= predicates_relations(filter, SubqueryShape::AsExecuted, out);
     };
     for item in items {
         match item {
             AggregateSelectItem::Aggregate(agg) => visit(agg),
-            AggregateSelectItem::Expr { aggregates, .. } => aggregates.iter().for_each(&mut visit),
-            AggregateSelectItem::GroupKey { .. } => {}
+            AggregateSelectItem::Expr {
+                expr: _,
+                aggregates,
+                alias: _,
+            } => aggregates.iter().for_each(&mut visit),
+            AggregateSelectItem::GroupKey {
+                column: _,
+                alias: _,
+            } => {}
         }
     }
     if let Some(g) = group_by {
@@ -22275,10 +22300,24 @@ fn set_tree_relations(tree: &SetTree, shape: SubqueryShape, out: &mut Vec<String
 
 /// JOIN の入力（表・派生表・LATERAL）が読む relation。`ON`・`WHERE`・選択リスト・集計は副問い合わせを持てない型。
 fn join_relations(v: &ValidatedJoin, shape: SubqueryShape, out: &mut Vec<String>) -> bool {
+    let ValidatedJoin {
+        // `collect_join_tables` が読む。
+        relations: _,
+        steps: _,
+        projection: _,
+        column_aliases: _,
+        where_clause: _,
+        order_by: _,
+        aggregate: _,
+        limit: _,
+        offset: _,
+        cte_inputs,
+        distinct_on: _,
+    } = v;
     for t in super::join::collect_join_tables(v) {
         push_relation(out, &t);
     }
-    let Some(inputs) = v.cte_inputs.as_deref() else {
+    let Some(inputs) = cte_inputs.as_deref() else {
         return true;
     };
     let JoinCteInputs {
@@ -22288,17 +22327,42 @@ fn join_relations(v: &ValidatedJoin, shape: SubqueryShape, out: &mut Vec<String>
     } = inputs;
     let mut listed = true;
     for slot in slots {
-        listed &= match &slot.source {
+        let CteSlot {
+            name: _,
+            column_aliases: _,
+            shared: _,
+            source,
+        } = slot;
+        listed &= match source {
             CteSlotSource::Scan(scan) => scan_relations(scan, shape, out),
             // `from` が指す入力は、同じ一覧の別の要素として数える。
             CteSlotSource::Derived { from: _, layer } => {
-                predicates_relations(&layer.where_predicates, shape, out)
+                let BufferedRows {
+                    projection: _,
+                    where_predicates,
+                    order_by: _,
+                    order_keys: _,
+                    window_items: _,
+                    limit: _,
+                    limit_explicit: _,
+                    limit_implicit: _,
+                    offset: _,
+                    distinct_on: _,
+                    expand: _,
+                } = &**layer;
+                predicates_relations(where_predicates, shape, out)
             }
             CteSlotSource::Series(_) | CteSlotSource::Join(_) | CteSlotSource::Expanded(_) => false,
         };
     }
     for l in lateral.iter().flatten() {
-        listed &= predicates_relations(&l.correlated, shape, out);
+        let JoinLateral {
+            outer_refs: _,
+            sites: _,
+            correlated,
+            unnest: _,
+        } = l;
+        listed &= predicates_relations(correlated, shape, out);
     }
     listed
 }
@@ -22306,24 +22370,47 @@ fn join_relations(v: &ValidatedJoin, shape: SubqueryShape, out: &mut Vec<String>
 /// `WITH` の各定義の述語が読む relation。FROM の名前は [`collect_cte_definition_relations`] が集める（主クエリから
 /// 参照されない定義は、畳み込んだ後の文に残らないので別に見る）。`WITH` で始まらない本文は何もしない。
 fn cte_definitions_listed(body: &[Token], out: &mut Vec<String>) -> Result<bool, SqlSurfaceError> {
-    use super::cte::CteBody;
+    use super::cte::{CteAggregateBody, CteBody, CteDef};
     if !starts_with_with(body) {
         return Ok(true);
     }
     let shape = SubqueryShape::AsCreated;
     let mut listed = true;
     for def in Parser::new(body).parse_with_clause()? {
-        listed &= match &def.body {
-            CteBody::Select(b) => predicates_relations(&b.where_predicates, shape, out),
+        let CteDef {
+            name: _,
+            column_aliases: _,
+            body,
+            materialization: _,
+            tail: _,
+        } = &def;
+        listed &= match body {
+            CteBody::Select(b) => {
+                let ParsedViewBody {
+                    table_name: _,
+                    projection: _,
+                    where_predicates,
+                } = b;
+                predicates_relations(where_predicates, shape, out)
+            }
             CteBody::Aggregate(b) => {
-                let where_listed = predicates_relations(&b.where_predicates, shape, out);
-                where_listed & aggregate_items_relations(&b.items, b.group_by.as_ref(), out)
+                let CteAggregateBody {
+                    table_name: _,
+                    items,
+                    where_predicates,
+                    group_by,
+                } = &**b;
+                let where_listed = predicates_relations(where_predicates, shape, out);
+                where_listed & aggregate_items_relations(items, group_by.as_ref(), out)
             }
             // ビューの本文に書けない定義。
             CteBody::DataModifying(_)
             | CteBody::Series(_)
             | CteBody::Join(_)
-            | CteBody::Expanded { .. } => false,
+            | CteBody::Expanded {
+                statement: _,
+                output_names: _,
+            } => false,
         };
     }
     Ok(listed)
@@ -22348,51 +22435,79 @@ fn predicates_relations<'a>(
 
 fn predicate_relations(pred: &WherePredicate, shape: SubqueryShape, out: &mut Vec<String>) -> bool {
     use crate::sql::subquery::InnerScanIntent;
-    match pred {
-        WherePredicate::Not(inner) => predicate_relations(inner, shape, out),
-        WherePredicate::Or(branches) => predicates_relations(branches.iter().flatten(), shape, out),
-        // 述語ごとの内側の用途は、実行側（`sql::subquery` の `resolve_*`）と同じ対応にする。
+    // 述語ごとの内側の用途は、実行側（`sql::subquery` の `resolve_*`）と同じ対応にする。
+    let (inner_tokens, depth, intent) = match pred {
+        WherePredicate::Not(inner) => return predicate_relations(inner, shape, out),
+        WherePredicate::Or(branches) => {
+            return predicates_relations(branches.iter().flatten(), shape, out)
+        }
         WherePredicate::InSubquery {
+            column: _,
             inner_tokens,
             depth,
-            ..
         }
         | WherePredicate::QuantifiedSubqueryCompare {
+            column: _,
+            op: _,
+            quantifier: _,
             inner_tokens,
             depth,
-            ..
-        } => subquery_relations(inner_tokens, *depth, InnerScanIntent::Values, shape, out),
+        } => (inner_tokens, depth, InnerScanIntent::Values),
         WherePredicate::Exists {
             inner_tokens,
             depth,
-        } => subquery_relations(
-            inner_tokens,
-            *depth,
-            InnerScanIntent::ExistenceOnly,
-            shape,
-            out,
-        ),
+        } => (inner_tokens, depth, InnerScanIntent::ExistenceOnly),
         WherePredicate::ScalarSubqueryCompare {
+            column: _,
+            op: _,
             inner_tokens,
             depth,
-            ..
-        } => subquery_relations(inner_tokens, *depth, InnerScanIntent::Scalar, shape, out),
+        } => (inner_tokens, depth, InnerScanIntent::Scalar),
         // 実行時にだけ作られ、読む表をここでは確かめられない。
-        WherePredicate::CorrelatedExists(_) => false,
+        WherePredicate::CorrelatedExists(_) => return false,
         // 式は副問い合わせを持てない型。
-        WherePredicate::Equality { .. }
-        | WherePredicate::Prefix { .. }
-        | WherePredicate::PredicateCall { .. }
+        WherePredicate::Equality {
+            column: _,
+            value: _,
+        }
+        | WherePredicate::Prefix {
+            lhs: _,
+            pattern: _,
+            case_insensitive: _,
+        }
+        | WherePredicate::PredicateCall { name: _ }
         | WherePredicate::Expression(_)
-        | WherePredicate::BoolEquality { .. }
-        | WherePredicate::BoolColumn { .. }
-        | WherePredicate::Compare { .. }
-        | WherePredicate::InList { .. }
-        | WherePredicate::Between { .. }
-        | WherePredicate::IsNull { .. }
-        | WherePredicate::IdCompare { .. }
-        | WherePredicate::RowCompare { .. } => true,
-    }
+        | WherePredicate::BoolEquality {
+            column: _,
+            value: _,
+        }
+        | WherePredicate::BoolColumn { column: _ }
+        | WherePredicate::Compare {
+            column: _,
+            op: _,
+            value: _,
+        }
+        | WherePredicate::InList {
+            column: _,
+            values: _,
+        }
+        | WherePredicate::Between {
+            column: _,
+            low: _,
+            high: _,
+        }
+        | WherePredicate::IsNull {
+            column: _,
+            negated: _,
+        }
+        | WherePredicate::IdCompare { op: _, value: _ }
+        | WherePredicate::RowCompare {
+            lhs: _,
+            op: _,
+            rhs: _,
+        } => return true,
+    };
+    subquery_relations(inner_tokens, *depth, intent, shape, out)
 }
 
 /// 副問い合わせ 1 件が読む relation。検証に落ちる形・`WITH` を持つ形・実行側が受理しない形（`FILTER` の内側）は
@@ -22416,6 +22531,84 @@ fn subquery_relations(
         }
     };
     accepted && !starts_with_with(inner_tokens) && statement_relations(&inner, shape, out)
+}
+
+/// 依存先として記録する、集計項目の `FILTER (WHERE ...)` の副問い合わせの表を `out` へ集める（[`check_body_aggregate`]
+/// が呼ぶ）。副問い合わせの集計が持つ `FILTER` の内側はたどらない。記録を増やすと、以前の版の論理ダンプを復元できない
+/// ことがあるので、全部をたどる [`statement_relations`] とは分けておく。
+fn aggregate_filter_relations(v: &ValidatedAggregate, out: &mut Vec<String>) -> bool {
+    let preds = v.items.iter().flat_map(|item| match item {
+        AggregateSelectItem::Aggregate(agg) => agg.filter.iter(),
+        _ => [].iter(),
+    });
+    visit_all_filter_preds(preds, out)
+}
+
+/// 全述語を短絡せず訪問し、全て列挙できたときだけ `true`（列挙できない葉があっても後続の表を取りこぼさない）。
+fn visit_all_filter_preds<'a>(
+    preds: impl Iterator<Item = &'a WherePredicate>,
+    out: &mut Vec<String>,
+) -> bool {
+    let mut complete = true;
+    for p in preds {
+        complete &= filter_pred_relations(p, out);
+    }
+    complete
+}
+
+fn filter_pred_relations(pred: &WherePredicate, out: &mut Vec<String>) -> bool {
+    use crate::sql::subquery::InnerScanIntent;
+    match pred {
+        WherePredicate::Not(inner) => filter_pred_relations(inner, out),
+        WherePredicate::Or(branches) => visit_all_filter_preds(branches.iter().flatten(), out),
+        // 述語の用途ごとの内側の用途は、実行側（`sql::subquery` の `resolve_*`）と同じ対応にする。
+        WherePredicate::InSubquery {
+            inner_tokens,
+            depth,
+            ..
+        }
+        | WherePredicate::QuantifiedSubqueryCompare {
+            inner_tokens,
+            depth,
+            ..
+        } => inner_subquery_relations(inner_tokens, *depth, InnerScanIntent::Values, out),
+        WherePredicate::Exists {
+            inner_tokens,
+            depth,
+        } => inner_subquery_relations(inner_tokens, *depth, InnerScanIntent::ExistenceOnly, out),
+        WherePredicate::ScalarSubqueryCompare {
+            inner_tokens,
+            depth,
+            ..
+        } => inner_subquery_relations(inner_tokens, *depth, InnerScanIntent::Scalar, out),
+        _ => true,
+    }
+}
+
+/// `FILTER` 内の副問い合わせ 1 件の内側が読む relation を `out` へ集める。実行時と同じ検証にかけたうえで、
+/// 実行側と共有する純粋な判定（`sql::subquery::inner_statement_shape_accepted`）が用途 `intent` で受理した形だけを
+/// 列挙する。受理しない形・検証に落ちる形は実行時も失敗するため `false`（列挙できない）。
+fn inner_subquery_relations(
+    inner_tokens: &[Token],
+    depth: usize,
+    intent: crate::sql::subquery::InnerScanIntent,
+    out: &mut Vec<String>,
+) -> bool {
+    let Ok(inner) =
+        validate_sql_tokens_with_subquery_ctx(inner_tokens, &StructuralOnlyLookup, depth)
+    else {
+        return false;
+    };
+    if !crate::sql::subquery::inner_statement_shape_accepted(&inner, intent) {
+        return false;
+    }
+    let (table, preds) = match &inner {
+        Statement::Scan(v) => (&v.table_name, &v.where_predicates),
+        Statement::Aggregate(v) => (&v.table_name, &v.where_predicates),
+        _ => return false,
+    };
+    push_relation(out, table);
+    visit_all_filter_preds(preds.iter(), out)
 }
 
 /// [`ValidatedCreateMaterializedView`] の構造検証本体（`core.rs::parse_tokens` から呼ばれる。
