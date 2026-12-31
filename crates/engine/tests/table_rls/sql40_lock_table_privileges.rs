@@ -7,6 +7,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use engine::core::{BootstrapUser, EngineCore, UsersFileRoleBinding};
+use engine::sql::mode::SessionState;
 use engine::sql::transaction::SessionTransaction;
 
 use crate::rls13_matview_refresh_owner_eval::{bound, code, ok, operator, tx};
@@ -427,9 +428,11 @@ fn switching_to_a_bootstrap_owner_keeps_the_owner_check_of_its_views() {
     let mut op = operator("t1");
     for sql in [
         "CREATE ROLE member",
+        "CREATE ROLE listed",
         "CREATE TABLE t (id BIGINT PRIMARY KEY, n BIGINT)",
         "CREATE VIEW fv AS SELECT id, n FROM t",
         "CREATE MATERIALIZED VIEW fm AS SELECT id FROM t",
+        "CREATE VIEW lv AS SELECT id FROM t",
     ] {
         ok(&core, "t1", &mut op, sql);
     }
@@ -441,25 +444,36 @@ fn switching_to_a_bootstrap_owner_keeps_the_owner_check_of_its_views() {
     let mut owner = bound("t1", first, true);
     for sql in [
         "GRANT first TO member",
+        "GRANT listed TO member",
+        "ALTER VIEW lv OWNER TO listed",
         "ALTER VIEW fv OWNER TO first",
         "ALTER MATERIALIZED VIEW fm OWNER TO first",
     ] {
         ok(&core, "t1", &mut owner, sql);
     }
+    let locked = |s: &mut SessionState, sql: &str, want: &str| {
+        let mut t = core.new_session_transaction();
+        assert_eq!(tx(&core, "t1", s, &mut t, "BEGIN"), "ok");
+        let got = tx(&core, "t1", s, &mut t, sql);
+        assert!(got.starts_with(want), "{sql}: got {got}, want {want}");
+        assert_eq!(tx(&core, "t1", s, &mut t, "ROLLBACK"), "ok");
+    };
     let mut s = bound("t1", member, false);
     ok(&core, "t1", &mut s, "SET ROLE first");
-    for (sql, want) in [
-        ("LOCK TABLE fv", "ok"),
-        ("REFRESH MATERIALIZED VIEW fm", "ok"),
-        ("LOCK TABLE t", "42501"),
-        ("SELECT id FROM t", "42501"),
-    ] {
-        let mut t = core.new_session_transaction();
-        assert_eq!(tx(&core, "t1", &mut s, &mut t, "BEGIN"), "ok");
-        let got = tx(&core, "t1", &mut s, &mut t, sql);
-        assert!(got.starts_with(want), "{sql}: got {got}, want {want}");
-        assert_eq!(tx(&core, "t1", &mut s, &mut t, "ROLLBACK"), "ok");
-    }
+    locked(&mut s, "LOCK TABLE fv", "ok");
+    locked(&mut s, "REFRESH MATERIALIZED VIEW fm", "ok");
+    locked(&mut s, "LOCK TABLE t", "42501");
+    locked(&mut s, "SELECT id FROM t", "42501");
+
+    // 所有者の根拠が運用者権限だけなら、所有者へ切り替えても許可は増えない（本人のセッションだけが取れる）。
+    ok(&core, "t1", &mut s, "RESET ROLE");
+    ok(&core, "t1", &mut s, "SET ROLE listed");
+    locked(&mut s, "LOCK TABLE lv", "42501");
+    locked(
+        &mut bound("t1", id_of("listed"), true),
+        "LOCK TABLE lv",
+        "ok",
+    );
 }
 
 /// ロールに束縛しない主体・運用者は、今までどおり権限を判定しない。

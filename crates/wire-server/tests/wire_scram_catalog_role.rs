@@ -670,3 +670,47 @@ fn bootstrapped_users_file_user_authenticates_against_the_catalog_verifier() {
     assert!(elapsed >= wire_server::auth::AUTH_FAILURE_DELAY);
     let _ready = expect_ready(f.login("ops", b"pw-changed"));
 }
+
+/// カタログで作った普通のロールが、初期ロールへ `SET ROLE` してから初期ロールの所有するビューを `LOCK` すると、本文は
+/// 初期ロールの権限で判定する（`REFRESH` と同じ。Issue #4675）。直接書いた表には初期ロールの権限を付けない。
+#[test]
+fn a_catalog_role_switched_to_a_bootstrap_role_locks_its_views() {
+    let f = Fixture::start_bootstrapped("boot-lock", &["ops"]);
+    let mut ops = expect_ready(f.login("ops", b"pw-ops"));
+    for sql in [
+        "CREATE ROLE plain",
+        "CREATE ROLE app LOGIN PASSWORD 'pw-app'",
+        "GRANT ops TO app",
+        "CREATE TABLE t (id BIGINT PRIMARY KEY)",
+        "CREATE VIEW v AS SELECT id FROM t",
+        "CREATE MATERIALIZED VIEW m AS SELECT id FROM t",
+        "GRANT plain TO ops",
+        "ALTER TABLE t OWNER TO plain",
+    ] {
+        assert_eq!(simple_query(&mut ops, sql), None, "{sql}");
+    }
+    assert_eq!(simple_query(&mut ops, "REVOKE plain FROM ops"), None);
+    let mut app = expect_ready(f.login(&f.ident(TENANT, "app"), b"pw-app"));
+    assert_eq!(simple_query(&mut app, "SET ROLE ops"), None);
+    let mut got = Vec::new();
+    for sql in [
+        "LOCK TABLE v",
+        "REFRESH MATERIALIZED VIEW m",
+        "LOCK TABLE t",
+        "SELECT id FROM t",
+    ] {
+        assert_eq!(simple_query(&mut app, "BEGIN"), None);
+        got.push((sql, simple_query(&mut app, sql)));
+        assert_eq!(simple_query(&mut app, "ROLLBACK"), None);
+    }
+    let denied = || Some("42501".to_string());
+    assert_eq!(
+        got,
+        [
+            ("LOCK TABLE v", None),
+            ("REFRESH MATERIALIZED VIEW m", None),
+            ("LOCK TABLE t", denied()),
+            ("SELECT id FROM t", denied()),
+        ]
+    );
+}

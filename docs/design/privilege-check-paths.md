@@ -323,13 +323,14 @@ PostgreSQL 17 との差:
 | matview を読むビュー | 本文の matview は判定しない | そのビューを作れない（`42P01`。以前から） |
 | 所有者の記録が無いビュー（束縛の無い主体・ほかのテナントが作った共有のビュー） | この状態は無い | ビュー自身だけを判定する。ビューの `UPDATE` などが基底の表の権限を見ないのと同じ規則 |
 | 権限の無い表の後ろに、無い SCHEMA の名前を書いた `LOCK TABLE` | 先頭の表の `42501` | `3F000`（SCHEMA の解決が権限の判定より先） |
+| 占有を待つ間に対象の SCHEMA が `DROP` された `LOCK TABLE` | `3F000` | `42P01` |
 | 所有者自身の権限を `REVOKE` した表 | 所有者の `LOCK` も `42501` | 成功（[role-privilege-model.md](role-privilege-model.md) の P11。所有者は暗黙に全権限を持つ） |
 | 複数文の簡易クエリの `LOCK TABLE`（`BEGIN` なし） | 受理する | `25P01` |
 | 拡張クエリで、`INSERT` などと同じ `Sync` の区間に入れた `LOCK TABLE`（`BEGIN` なし） | `25P01` | 受理する（区間の暗黙 Tx の中で実行する） |
 | ビューの所有者の権限の根拠が `--ddl-allowed-users` だけ | 相当する仕組みは無い | 所有者本人の `LOCK` だけが通る。ほかのロールは `42501` |
 
 テスト: `table_rls/sql40_lock_table_privileges.rs`。2 つの判定の間の変化は `core/writer_precheck_tests.rs`、wire は
-`wire_proto/sql40_authorize_before_writer.rs`・`wire_users_file_bootstrap.rs`（初期ロールが所有するビュー）。
+`wire_proto/sql40_authorize_before_writer.rs`・`wire_users_file_bootstrap.rs`・`wire_scram_catalog_role.rs`（初期ロールが所有するビュー）。
 
 ## ゲート対象外・特例の経路
 
