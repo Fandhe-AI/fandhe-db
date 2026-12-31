@@ -205,6 +205,7 @@ fn lock_table_is_checked_again_after_the_writer() {
         ("LOCK TABLE lv, sc.t", usage, "42501"),
         ("LOCK TABLE lv", usage, "ok"),
         ("LOCK TABLE sc.t", &["DROP SCHEMA sc CASCADE"], "42P01"),
+        ("LOCK TABLE sc.t", &["ALTER SCHEMA sc RENAME TO sd"], "ok"),
     ];
     for (sql, changes, want) in cases {
         let got = run_with_change("writer-precheck-lock", true, sql, changes);

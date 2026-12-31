@@ -20,8 +20,11 @@ use crate::catalog::privilege::{
     PRIV_TRUNCATE, PRIV_UPDATE,
 };
 use crate::catalog::role::bootstrap::bootstrap_privileges_in_txn;
-use crate::catalog::{table_lookup_error, view_body_relations, ViewDef, ViewWriteSnapshot};
-use crate::sql::allowlist::{SqlSurfaceError, TableLookup};
+use crate::catalog::{table_lookup_error, ViewDef, ViewWriteSnapshot};
+use crate::sql::allowlist::{
+    stored_view_body_relations, SqlSurfaceError, StoredBodyRelations, TableLookup,
+};
+use crate::sql::lexer::tokenize_stored_view_body;
 use crate::sql::lock_table::LockMode;
 use crate::sql::mode::SessionState;
 use crate::storage::read_source::ReadSource;
@@ -112,10 +115,7 @@ fn check_view_body<R: ReadSource>(
         let Some(owner) = view_owner_principal(src, tenant, session, &name)? else {
             continue;
         };
-        let mut relations: BTreeSet<String> = view_body_relations(&view.body_sql)
-            .map_err(table_lookup_error)?
-            .into_iter()
-            .collect();
+        let mut relations = body_relations(&view.body_sql)?;
         relations.insert(view.base_relation);
         for relation in relations {
             if catalog.table_exists(&relation)? {
@@ -132,6 +132,16 @@ fn check_view_body<R: ReadSource>(
         }
     }
     Ok(())
+}
+
+/// 保存済みの本文が直接読む表・ビューを、構文解析の結果から集める。読めない本文と、集め切れない本文は拒否する。
+fn body_relations(body_sql: &str) -> Result<BTreeSet<String>, SqlSurfaceError> {
+    let denied = || SqlSurfaceError::RelationPermissionDenied;
+    let tokens = tokenize_stored_view_body(body_sql).map_err(|_| denied())?;
+    match stored_view_body_relations(&tokens).map_err(|_| denied())? {
+        StoredBodyRelations::Listed(names) => Ok(names.into_iter().collect()),
+        StoredBodyRelations::UnlistedFilterSubquery => Err(denied()),
+    }
 }
 
 /// ビュー `view` の所有者を、本文を判定する主体として返す（記録が無ければ `None`）。所有者の運用者権限はカタログに無く、

@@ -373,6 +373,139 @@ fn views_in_a_schema_need_usage_and_the_same_table_privileges() {
     expect("ACCESS SHARE", "42501", "executor has no USAGE");
 }
 
+/// 明示 Tx の中で、拡張クエリ（Parse → Bind → Execute）として `role` の 1 文を流した SQLSTATE（成功は `ok`）。
+fn lock_extended(core: &EngineCore, role: &str, sql: &str) -> String {
+    let mut s = bound("t1", id(role), false);
+    let mut t = core.new_session_transaction();
+    assert_eq!(tx(core, "t1", &mut s, &mut t, "BEGIN"), "ok");
+    let ctx = engine::policy::PolicyContext::new("t1").expect("ctx");
+    let got = core
+        .parse_sql_prepared_with_declared_in_session(&s, sql, &[])
+        .and_then(|p| core.bind_prepared_in_session(&s, &p, &[]))
+        .and_then(|p| core.execute_parsed_in_txn(&ctx, &mut s, &mut t, &p));
+    assert_eq!(tx(core, "t1", &mut s, &mut t, "ROLLBACK"), "ok");
+    got.map_or_else(|e| e.wire_code().to_string(), |_| "ok".to_string())
+}
+
+/// ビューの本文の表を、構文解析の結果から集める（簡易クエリ・拡張クエリ・そのビューを読むビュー）。
+#[test]
+fn every_relation_in_a_view_body_is_checked() {
+    let (core, _g) = new_core("sql40-lock-body-relations");
+    world(&core);
+    let names = ["hidden", "\"lateral\""];
+    for name in names {
+        let table = format!("CREATE TABLE {name} (id BIGINT PRIMARY KEY, n BIGINT)");
+        as_role(&core, "own", &table);
+    }
+    as_role(&core, "own", "GRANT ALL ON t, other TO vown");
+    let lateral = "LATERAL (SELECT id FROM other x WHERE x.id = a.id ORDER BY id LIMIT 2) l";
+    let join = "SELECT x.id FROM other x JOIN hidden y ON x.id = y.id";
+    let filter = "count(*) FILTER (WHERE id IN";
+    // (本文, 全部の表の権限があるときの応答)
+    let bodies = [
+        // 構文の語と同じ名前の表。
+        (
+            format!("SELECT a.id FROM \"lateral\" a, {lateral} LIMIT 5"),
+            "ok",
+        ),
+        (
+            "SELECT a.id FROM t a, LATERAL (SELECT id FROM \"lateral\" x WHERE x.id = a.id \
+             ORDER BY id LIMIT 2) l LIMIT 5"
+                .to_string(),
+            "ok",
+        ),
+        (
+            format!("SELECT a.id FROM t a JOIN \"lateral\" b ON a.id = b.id, {lateral} LIMIT 5"),
+            "ok",
+        ),
+        (
+            format!("SELECT a.id FROM t a, hidden b, {lateral} LIMIT 5"),
+            "ok",
+        ),
+        // 集計の `FILTER` の副問い合わせ。
+        (
+            format!("SELECT {filter} (SELECT id FROM hidden)) FROM t"),
+            "ok",
+        ),
+        (
+            format!("SELECT n, {filter} (SELECT id FROM hidden)) AS c FROM t GROUP BY n"),
+            "ok",
+        ),
+        (format!("SELECT {filter} ({join})) FROM t"), "42501"),
+        (
+            format!("SELECT {filter} (SELECT d.id FROM (SELECT id FROM hidden) d)) FROM t"),
+            "42501",
+        ),
+        (
+            format!("SELECT {filter} (SELECT id FROM hidden GROUP BY id)) FROM t"),
+            "42501",
+        ),
+        (
+            format!("SELECT {filter} (SELECT DISTINCT id FROM hidden)) FROM t"),
+            "42501",
+        ),
+        // 副問い合わせの集計の `FILTER`（`FILTER` の内側と `WHERE` の内側）。
+        (
+            format!(
+                "SELECT count(*) FILTER (WHERE id = (SELECT {filter} (SELECT id FROM hidden)) \
+                 FROM other)) FROM t"
+            ),
+            "ok",
+        ),
+        (
+            format!(
+                "SELECT id FROM t WHERE n = (SELECT count(*) FROM other WHERE id = \
+                 (SELECT {filter} (SELECT id FROM hidden)) FROM other)) LIMIT 5"
+            ),
+            "ok",
+        ),
+        (
+            format!(
+                "SELECT id FROM t WHERE n = (SELECT count(*) FROM other WHERE id = \
+                 (SELECT {filter} ({join})) FROM other)) LIMIT 5"
+            ),
+            "42501",
+        ),
+        // 主クエリが読まない CTE。
+        (
+            "WITH q AS (SELECT id FROM hidden) SELECT id FROM t LIMIT 5".to_string(),
+            "ok",
+        ),
+    ];
+    for (i, (body, _)) in bodies.iter().enumerate() {
+        for sql in [
+            format!("CREATE VIEW b{i} AS {body}"),
+            format!("CREATE VIEW nb{i} AS SELECT * FROM b{i}"),
+            format!("GRANT ALL ON b{i}, nb{i} TO nobody"),
+        ] {
+            as_role(&core, "vown", &sql);
+        }
+    }
+    let check = |granted: bool| {
+        let mut bad = Vec::new();
+        for (i, (body, with_all)) in bodies.iter().enumerate() {
+            let want = if granted { *with_all } else { "42501" };
+            for view in [format!("b{i}"), format!("nb{i}")] {
+                let sql = format!("LOCK TABLE {view}");
+                for (path, got) in [
+                    ("simple", lock_as(&core, "nobody", &sql)),
+                    ("extended", lock_extended(&core, "nobody", &sql)),
+                ] {
+                    if got != want {
+                        bad.push(format!("[{path}] {view}: got {got}, want {want}: {body}"));
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "granted={granted}\n{}", bad.join("\n"));
+    };
+    check(false);
+    for name in names {
+        as_role(&core, "own", &format!("GRANT ALL ON {name} TO vown"));
+    }
+    check(true);
+}
+
 /// 所有者の記録が無いビュー（束縛の無い運用者が作った・ほかのテナントが作った）は、ビュー自身だけを判定する。ビューの
 /// `UPDATE` が基底の表の権限を見ないのと同じ規則（PG には、この状態が無い）。
 #[test]
