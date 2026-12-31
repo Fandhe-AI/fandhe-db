@@ -48,11 +48,16 @@
 - 版の違うポリシーが同じ表に並んでも、式ごとに束縛してから合成するので混ざらない。
 - ポリシーの式の評価が失敗したら（`22012`・`22003`）、PostgreSQL 17 と同じく文が失敗する。評価するのはテナント境界の内側の
   行だけなので、別テナントの `Private` の行は原因にならない。SQL と wire は行を必ず `Private` で書く。Rust API だけが書ける
-  `Public` の行は全テナントに見える共有行（[fixed-tenant-boundary.md](fixed-tenant-boundary.md)）なので、`WHERE` の式と同じく評価する。文言には行の値を含めない。PostgreSQL 17 との差が 1 つある。
-  PostgreSQL 17 は主キーの索引や条件で先に絞るので、`UPDATE ... WHERE id = 1`・`SELECT count(*) ... WHERE id = 1` は、評価に
+  `Public` の行は全テナントに見える共有行（[fixed-tenant-boundary.md](fixed-tenant-boundary.md)）なので、`WHERE` の式と同じく評価する。文言には行の値を含めない。
+- 同じテナントの中でも、ほかの条件で隠れると決まる行は、評価の順に依らずエラーの原因にしない
+  （[row-security-policy-composition.md](row-security-policy-composition.md) の「評価エラーと隠れた行」節）。
+- どの行を評価するかと、その順には、PostgreSQL 17 との差がある。(1) PostgreSQL 17 は主キーの索引や条件で先に絞るので、`UPDATE ... WHERE id = 1`・`SELECT count(*) ... WHERE id = 1` は、評価に
   失敗する行がほかにあっても成功する。本 DB は主キーの等値の点取得のほかは、絞る前にポリシーを評価するので失敗する。
   倍精度の計算でも `22012` で同じ差があった（実測: `scripts/pg17_compare/integer_arith_conditions/fandhe_only_policy_errors.scn`）。
   範囲外が加わったので、可視の 1 行が範囲外になるポリシーでは、その表への多くの文が失敗する。受け皿は #4647。
+  (2) `PERMISSIVE` が複数あるとき、先に真になったものの後を評価しないのは同じだが、順が違う（本 DB は名前順、PostgreSQL
+  17.11 は名前の逆順だった）。見える行に対して、失敗する式と真になる式が並ぶと、片方だけがエラーになりうる。(3) 隠れた行の
+  扱いは本 DB のほうが広く、PostgreSQL 17 がエラーにする形でも行を隠すだけのことがある。
 - 索引の作成と `CHECK` の追加は、以前から全テナントの既存行を評価する（[expression-index.md](expression-index.md) D3・
   [sql-check-constraint.md](sql-check-constraint.md)）。整数の計算では範囲外（`22003`）もこの検査で失敗する。応答は固定の
   文言で、行の値もテナントも含めない。

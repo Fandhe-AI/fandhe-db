@@ -71,15 +71,64 @@ fn layers_add_select_only_when_the_statement_reads_existing_rows() {
             reads_existing: true
         }
         .layers(),
-        vec![PolicyCommand::Update, PolicyCommand::Select]
+        vec![PolicyCommand::Select, PolicyCommand::Update]
     );
     assert_eq!(
         PolicyCmd::Delete {
             reads_existing: true
         }
         .layers(),
-        vec![PolicyCommand::Delete, PolicyCommand::Select]
+        vec![PolicyCommand::Select, PolicyCommand::Delete]
     );
+}
+
+/// 式の評価がデータのエラーになった行の結果。ほかの条件が偽なら隠し（並び順に依らない）、偽に決まらなければエラーを返す。
+/// エラーを真とはみなさない。
+#[test]
+fn data_errors_hide_the_row_only_when_another_condition_is_false() {
+    const FAILS: &str = "1 / (n - 5) > 0";
+    let run = |policies: &[(bool, &str)]| {
+        let (storage, _g) = open("row-policy-unit-data-error");
+        for (i, (permissive, using)) in policies.iter().enumerate() {
+            add_policy(&storage, "alice", &format!("p{i}"), *permissive, using);
+        }
+        storage
+            .alter_table_row_security("alice", "t", RowSecurityAction::Enable)
+            .expect("enable");
+        let txn = storage.db().begin_read().expect("begin_read");
+        let policy = resolve_row_policy(&txn, &ctx("alice"), &schema(), "t", PolicyCmd::Select)
+            .expect("resolve")
+            .expect("applies");
+        policy
+            .passes(
+                &[Some(ScalarRef::Text("ja")), Some(ScalarRef::Integer(5))],
+                1,
+                &[],
+                0,
+                &mut Vec::new(),
+            )
+            .map_err(|e| e.wire_code())
+    };
+    let (hides, holds) = ("lang = 'en'", "lang = 'ja'");
+    for policies in [
+        &[(true, FAILS), (false, hides)][..],
+        &[(true, hides), (false, FAILS)],
+        &[(true, holds), (false, FAILS), (false, "n + 0 = 6")],
+        &[(true, "1 / (n - 5) > 0 AND (n = 6 OR lang = 'en')")],
+        &[(true, "1 / (n - 5) > 0 AND lang = 'en'"), (true, hides)],
+    ] {
+        assert_eq!(run(policies), Ok(false), "{policies:?}");
+    }
+    for policies in [
+        &[(true, FAILS)][..],
+        &[(true, FAILS), (false, holds)],
+        &[(true, FAILS), (false, FAILS)],
+        &[(true, FAILS), (true, hides)],
+        &[(true, "(1 / (n - 5) > 0 AND n = 6) OR lang = 'ja'")],
+    ] {
+        assert_eq!(run(policies), Err("22012"), "{policies:?}");
+    }
+    assert_eq!(run(&[(true, holds), (true, FAILS)]), Ok(true));
 }
 
 #[test]

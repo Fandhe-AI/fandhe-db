@@ -72,6 +72,7 @@ mod rls13_matview_refresh_owner_eval;
 mod rls13_policy_constraint_scope;
 mod rls13_policy_ddl;
 mod rls13_policy_expr_scope;
+mod rls13_policy_hidden_row_errors;
 mod rls13_policy_named_roles;
 mod rls13_policy_read_path_coverage;
 mod rls13_policy_roles_row_security;

@@ -142,6 +142,22 @@ impl BoundOrGroup {
         Ok(false)
     }
 
+    /// [`BoundConjunction::is_false_ignoring_data_errors`] の OR 群版（全分岐が偽に決まるか）。
+    pub(crate) fn is_false_ignoring_data_errors(
+        &self,
+        scanned: &[Option<ScalarRef<'_>>],
+        id: u64,
+        embedding: &[f32],
+        scratch: &mut Vec<StackValue>,
+    ) -> Result<bool, SqlSurfaceError> {
+        for branch in &self.branches {
+            if !branch.is_false_ignoring_data_errors(scanned, id, embedding, scratch)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// 本 OR 群を三値論理で評価する（`CHECK` 用。TABLE-16 ポインタ）。分岐は宣言順に評価し、
     /// TRUE が出た時点で打ち切る。それ以外は UNKNOWN が 1 つでもあれば UNKNOWN、
     /// 無ければ FALSE（分岐 0 個は FALSE）。評価エラーは透過する。
@@ -403,6 +419,34 @@ impl BoundConjunction {
             }
         }
         Ok(true)
+    }
+
+    /// 評価エラーになる葉を「不明」とみなしても、この連言が偽に決まるか（どれか 1 つの条件が偽か）。行ポリシーの評価が
+    /// エラーになったとき、`sql::row_policy` が、その行がほかの条件で隠れるかを確かめるために使う（Issue #4647）。
+    /// 評価の順に依らない。「不明」にするのは行の値に依るエラー（SQLSTATE のクラス 22）だけで、内部エラーなどは返す。
+    pub(crate) fn is_false_ignoring_data_errors(
+        &self,
+        scanned: &[Option<ScalarRef<'_>>],
+        id: u64,
+        embedding: &[f32],
+        scratch: &mut Vec<StackValue>,
+    ) -> Result<bool, SqlSurfaceError> {
+        if !declarative_filter::matches_all(&self.metadata_filters, scanned) {
+            return Ok(true);
+        }
+        for (expr, program) in self.expr_filters.iter().zip(&self.expr_programs) {
+            match eval_expr_predicate(expr, program, id, embedding, scanned, scratch) {
+                Ok(Some(_)) => return Ok(true),
+                Err(e) if !e.is_data_error() => return Err(e),
+                Ok(None) | Err(_) => {}
+            }
+        }
+        for group in &self.or_groups {
+            if group.is_false_ignoring_data_errors(scanned, id, embedding, scratch)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// 1 分岐（`AND` の連言）を三値論理で評価する（`CHECK` 用。TABLE-16・SQL-24 ポインタ）。

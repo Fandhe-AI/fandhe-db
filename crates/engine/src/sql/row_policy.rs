@@ -45,24 +45,25 @@ pub(crate) enum PolicyCmd {
 }
 
 impl PolicyCmd {
-    /// 評価の層ごとのコマンド（`FOR ALL` は各層へ常に加わる）。
+    /// 評価の層ごとのコマンド（`FOR ALL` は各層へ常に加わる）。評価する順に並べ、`SELECT` の層を先にする（読めない行で
+    /// UPDATE・DELETE のポリシーの式を評価しない）。
     fn layers(self) -> Vec<PolicyCommand> {
         match self {
             Self::Select => vec![PolicyCommand::Select],
             Self::Update { reads_existing } => {
-                let mut v = vec![PolicyCommand::Update];
-                if reads_existing {
-                    v.push(PolicyCommand::Select);
-                }
-                v
+                Self::with_select_first(PolicyCommand::Update, reads_existing)
             }
             Self::Delete { reads_existing } => {
-                let mut v = vec![PolicyCommand::Delete];
-                if reads_existing {
-                    v.push(PolicyCommand::Select);
-                }
-                v
+                Self::with_select_first(PolicyCommand::Delete, reads_existing)
             }
+        }
+    }
+
+    fn with_select_first(command: PolicyCommand, reads_existing: bool) -> Vec<PolicyCommand> {
+        if reads_existing {
+            vec![PolicyCommand::Select, command]
+        } else {
+            vec![command]
         }
     }
 }
@@ -151,6 +152,11 @@ impl BoundRowPolicy {
 
     /// 行がポリシーを通るか。`scanned` は [`Self::mark_needs`] を反映したマスクでデコードした値。
     /// 式の NULL は偽（`where_tree` の既存評価器の契約）。
+    ///
+    /// 式の評価がデータのエラー（`22003`・`22012` など）になっても、ほかの条件が偽なら、行は通らない（`Ok(false)`）。
+    /// 隠れる行の値が、評価の順しだいで応答に現れるのを防ぐ（Issue #4647。設計記録:
+    /// `docs/design/row-security-policy-composition.md` の「評価エラーと隠れた行」節）。どの条件も偽でなければエラーを返す。
+    /// 確かめ直すのはエラーになった行だけで、エラーを真とみなすことは無い（通る行は増えない）。
     pub(crate) fn passes(
         &self,
         scanned: &[Option<ScalarRef<'_>>],
@@ -163,8 +169,18 @@ impl BoundRowPolicy {
             return Ok(false);
         }
         for layer in &self.layers {
-            if !layer.matches(scanned, id, embedding, dim, scratch)? {
-                return Ok(false);
+            match layer.matches(scanned, id, embedding, dim, scratch) {
+                Ok(true) => {}
+                Ok(false) => return Ok(false),
+                Err(e) if e.is_data_error() => {
+                    for layer in &self.layers {
+                        if layer.is_false_ignoring_data_errors(scanned, id, embedding, scratch)? {
+                            return Ok(false);
+                        }
+                    }
+                    return Err(e);
+                }
+                Err(e) => return Err(e),
             }
         }
         Ok(true)
@@ -242,6 +258,8 @@ fn bind_conjunction(
 }
 
 /// 1 層（1 コマンド分）を合成する。`None` は全行拒否（適用される PERMISSIVE が無い）。
+///
+/// 評価の順は PostgreSQL 17 と同じく、RESTRICTIVE（名前順。`defs` の並び）を先、PERMISSIVE の OR を後にする。
 fn compose_layer(
     defs: &[PolicyDef],
     command: PolicyCommand,
@@ -272,10 +290,11 @@ fn compose_layer(
     if permissive.is_empty() {
         return Ok(None);
     }
-    let mut groups = vec![BoundOrGroup::new(permissive)];
-    for r in restrictive {
-        groups.push(BoundOrGroup::new(vec![r]));
-    }
+    let mut groups: Vec<BoundOrGroup> = restrictive
+        .into_iter()
+        .map(|r| BoundOrGroup::new(vec![r]))
+        .collect();
+    groups.push(BoundOrGroup::new(permissive));
     Ok(Some(BoundConjunction::new(Vec::new(), Vec::new(), groups)))
 }
 

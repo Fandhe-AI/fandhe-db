@@ -1710,6 +1710,11 @@ impl SqlSurfaceError {
         ClassifiedError::wire_code(self)
     }
 
+    /// 行や式の値が原因のエラー（SQLSTATE のクラス 22。範囲外・ゼロ除算など）か。
+    pub(crate) fn is_data_error(&self) -> bool {
+        self.wire_code().starts_with("22")
+    }
+
     /// クライアント（wire 層 `ErrorResponse`）へそのまま返してよい文言を返す。
     /// `Internal`（`wire_code() == "XX000"`）は redb I/O エラー等の内部ストレージ
     /// 詳細を保持しているため固定の一般化メッセージへ丸め、それ以外の variant は
