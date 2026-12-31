@@ -10,7 +10,7 @@
 //! 呼べないこと（関数の版がほかの定義へ波及しない）と、トリガーの `WHEN` が既に整数の算術であること。
 
 use crate::temp_db::{unique_db_path, CleanupGuard};
-use engine::core::EngineCore;
+use engine::core::{EngineCore, RestoredArithmetic};
 use engine::policy::PolicyContext;
 use engine::sql::mode::SessionState;
 use engine::sql::SqlOutcome;
@@ -63,14 +63,33 @@ fn definitions_without_a_version_record_keep_the_recorded_results() {
     );
 }
 
-/// 同じ文を現在のバイナリで最初から流しても、同じ結果になる（新しい定義もまだ倍精度で計算する）。
+/// 式を持つ定義を、版の記録が無い論理ダンプの復元と同じ入口で作り直しても、同じ結果になる（新しく作る定義の計算が
+/// 変わっても、以前のダンプの定義は以前の計算のまま戻る）。
 #[test]
-fn new_definitions_give_the_same_results_as_the_recorded_ones() {
+fn definitions_restored_without_a_version_give_the_recorded_results() {
     let path = unique_db_path("stored-float-arith-new");
     let _guard = CleanupGuard(path.clone());
     let core = EngineCore::open(&path).expect("create");
     for (tenant, sql) in statements::SETUP {
-        assert_eq!(run(&core, tenant, sql), "ok", "{tenant}: {sql}");
+        let has_expression = [
+            "CREATE TABLE",
+            "CREATE INDEX",
+            "CREATE UNIQUE",
+            "CREATE POLICY",
+        ]
+        .iter()
+        .any(|p| sql.starts_with(p));
+        if !has_expression {
+            assert_eq!(run(&core, tenant, sql), "ok", "{tenant}: {sql}");
+            continue;
+        }
+        let ctx =
+            PolicyContext::with_visibilities(tenant, [Visibility::Public, Visibility::Private])
+                .expect("valid tenant");
+        let mut session = SessionState::default();
+        session.allow_ddl();
+        core.restore_definition(&ctx, &mut session, sql, RestoredArithmetic::Unrecorded)
+            .unwrap_or_else(|e| panic!("{tenant}: {sql}: {e}"));
     }
     for ((tenant, sql), want) in statements::PROBES.iter().zip(expected::EXPECTED) {
         assert_eq!(run(&core, tenant, sql), *want, "{tenant}: {sql}");

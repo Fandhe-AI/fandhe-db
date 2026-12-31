@@ -15,21 +15,22 @@
 | --- | --- |
 | 版を定義と一緒に運び、束縛に必須の引数で渡す | 実装済み |
 | 一意キー索引の署名で版を区別する（形式の版は 4 のまま） | 実装済み |
-| `Typed` の記録を書く・読む | 未実装。書く側も読む側も拒否する |
-| 論理ダンプで版を保つ | 倍精度の定義は実装済み。`Typed` は書式だけを決めた（§7） |
-| 新しい定義を `Typed` にし、索引を条件の絞り込みに使う | 未実装 |
+| `Typed` の記録を書く・読む | `CHECK`・索引・ポリシーは実装済み。関数は書く側も読む側も拒否する |
+| 論理ダンプで版を保つ | 実装済み（§7） |
+| 新しい `CHECK`・索引・ポリシーを `Typed` にし、索引を条件の絞り込みに使う | 実装済み |
 | 関数の本体で、引数の整数の種別を宣言の型から決める | 未実装 |
-| 版の一覧 | 未実装 |
+| 版の一覧と、作り直しの手順 | 未実装 |
 
-未実装の段階の受け皿は #4647。今は、どの定義も `Float` で計算し、結果はこれまでと変わらない。
+未実装の段階の受け皿は #4647。新しく作る `CHECK`・索引・ポリシーは PostgreSQL 17 と同じ整数の計算になる。以前に作った
+定義と、関数の本体は `Float` のまま変わらない。
 
 ## 2. 対象
 
 | 定義 | 保存の形式 | 復号が作る構造体 | 束縛 |
 | --- | --- | --- | --- |
-| `CHECK` | 表カタログの `check:` 行 | `CheckConstraint` | `parser::bind_check_predicates` |
-| 式索引・部分索引（一意を含む） | 索引カタログの `v4`〜`v7` | `IndexExpressionDef`・`IndexPredicateDef`（走査用は `DeclaredExpressionKey`・`DeclaredPartialIndex`） | `index_expr::bind_index_expression`・`index_predicate::bind_index_predicate` |
-| 行ポリシー | blob 版 1 | `PolicyDef`（1 件で 1 つ。`USING` と `WITH CHECK` は同じ版） | `parser::bind_stored_predicates` |
+| `CHECK` | 表カタログの `check:` 行（§4） | `CheckConstraint` | `parser::bind_check_predicates` |
+| 式索引・部分索引（一意を含む） | 索引カタログの `v4`〜`v7`・`v11` | `IndexExpressionDef`・`IndexPredicateDef`（走査用は `DeclaredExpressionKey`・`DeclaredPartialIndex`） | `index_expr::bind_index_expression`・`index_predicate::bind_index_predicate` |
+| 行ポリシー | blob 版 1・2 | `PolicyDef`（1 件で 1 つ。`USING` と `WITH CHECK` は同じ版） | `parser::bind_stored_predicates` |
 | 宣言的な関数の本体 | blob 版 1・2 | `FunctionDef`・`UdfDefinition` | `udf_call::bind_call` |
 
 版を持たないもの:
@@ -42,9 +43,17 @@
 ## 3. 引き回し
 
 - 版は束縛関数の必須の引数で、既定値は無い。渡し忘れはコンパイルエラーになる。
-- 新しい定義を作る入口だけが `ExprArith::NEW_STORED_DEFINITION`（今は `Float`）を渡す。保存済みの定義を
-  読む・書き直す経路は、その定義の版を渡す。
+- 新しい定義を作る入口だけが `ExprArith::NEW_STORED_DEFINITION`（`Typed`）を渡す。関数だけは
+  `ExprArith::NEW_FUNCTION_BODY`（`Float`）を渡す。保存済みの定義を読む・書き直す経路は、その定義の版を渡す。
 - 版の違うポリシーが同じ表に並んでも、式ごとに束縛してから合成するので混ざらない。
+- ポリシーの式の評価が失敗したら（`22012`・`22003`）、PostgreSQL 17 と同じく文が失敗する。評価するのはテナント境界の内側の
+  行だけなので、別テナントの `Private` の行は原因にならない。SQL と wire は行を必ず `Private` で書く。Rust API だけが書ける
+  `Public` の行は全テナントに見える共有行（[fixed-tenant-boundary.md](fixed-tenant-boundary.md)）なので、`WHERE` の式と同じく評価する。文言には行の値を含めない。多くの経路は `WHERE` で絞る前に
+  ポリシーを評価するので、PostgreSQL 17 が主キーなどの索引で先に絞って成功する文（`UPDATE ... WHERE id = 1`）も、
+  ほかの行の評価が失敗すれば失敗することがある（倍精度の頃の `22012` と同じ）。
+- 索引の作成と `CHECK` の追加は、以前から全テナントの既存行を評価する（[expression-index.md](expression-index.md) D3・
+  [sql-check-constraint.md](sql-check-constraint.md)）。整数の計算では範囲外（`22003`）もこの検査で失敗する。応答は固定の
+  文言で、行の値もテナントも含めない。
 - 関数の中の関数は、本体ごとに自分の版で計算する。実引数は呼ぶ側、本体は呼ばれる側の版による。
 - 関数の本体の束縛は表の列の型を知らないので、列を渡した引数の種別が決まらない。`Typed` の本体で `x / 2` を整数で計算するには、
   引数の宣言の型から種別を決める処理が要る。
@@ -56,39 +65,59 @@
 
 | 経路 | 版 |
 | --- | --- |
-| `CREATE`・`ADD CHECK`・`CREATE OR REPLACE FUNCTION` | `NEW_STORED_DEFINITION` |
+| `CREATE`・`ADD CHECK` | `NEW_STORED_DEFINITION` |
+| `CREATE [OR REPLACE] FUNCTION` | `NEW_FUNCTION_BODY` |
+| `ALTER POLICY` で `USING` か `WITH CHECK` を指定 | `NEW_STORED_DEFINITION`。指定しなかった式も束縛し直し、両方を同じ版にする |
 | 論理ダンプの復元（`EngineCore::restore_definition`） | ダンプが運ぶ版（`v2` は `Float`） |
 | 列・表の改名、`SET SCHEMA`、`ALTER COLUMN TYPE` | 保つ |
-| `ALTER POLICY`（改名・`TO`・式の変更） | 保つ。`Typed` の定義を作れるようになった後は、式を指定したら `USING` と `WITH CHECK` の両方を新しい版にする |
+| `ALTER POLICY`（改名・`TO` だけ） | 保つ |
 | 物理バックアップ・増分・PITR・レプリカ | 保つ（バイト列の複製） |
 
 `CREATE INDEX`・`ADD CHECK` は保存の前に既存の全行を検査する。以前の定義を失わずに作り直すには、`DROP` と作成を
-1 つの明示トランザクションに入れる。
+1 つの明示トランザクションに入れる。既存の行が新しい計算の一意性・`CHECK` に反するとき（`23505`・`23514`）と、式の
+評価が失敗するとき（`22012`・`22003`）は作成が失敗し、`ROLLBACK` すると以前の定義が以前の計算のまま残る。
+
+### 複数のチャンクに分けて commit する DML
+
+分割 DML（[partitioned-dml.md](partitioned-dml.md)）は、チャンクごとに最新の定義を読む。途中でポリシーが作り直されると、
+1 つの文の中で計算が変わりうるので、次のようにする。
+
+- 適用されるポリシーのうち式を持つものの版の組（なし・`Float`・`Typed`・両方）をチャンクごとに求め、前のチャンクまでと違えば、
+  そのチャンクを捨てて `22023` で止める。commit 済みのチャンクがあれば `VD001`（原因 `22023`）。
+- 「なし」はどの組とも混ざらない。途中でポリシーを足す・外すこと、同じ版で作り直すこと、版の違うポリシーが
+  並んだままであることは、これまでどおり許す。
+- 同じ `operation_id` の再送は同じ文の続きとして扱う。中断の後に組が変わっていれば、何も書かずに `22023` で拒否する。
+  組は、実行中の記録の文のハッシュに畳み込む（`ContentHash::with_policy_ariths`）。記録の形式は変えない。
+- 組を記録していなかった版の記録は `Float` として読む。逆に、この版が書いた実行中の記録は、以前のバイナリには
+  内容の違う再送に見え、`22023` で再開を拒否する（完了・取り消し済みの記録と台帳は変わらない）。
+- `CHECK` の版の変化は、文を束縛したときの表の定義との一致検査が、ほかの表の定義の変更と同じく拒否する。
 
 ## 4. 記録の形式
 
-`Typed` の記録は次の形にする。古いバイナリがどれも読み飛ばさず、エラーで止まる形を選んだ。
+`Typed` の記録は次の形。古いバイナリがどれも読み飛ばさず、エラーで止まる形を選んだ。`Float` の記録は 1 バイトも変えない。
 
 | 定義 | `Typed` の記録 | 記録を知らないバイナリ |
 | --- | --- | --- |
-| `CHECK` | `check:` 行の 4 つ目の欄。表カタログの版は上げない | 欄の数で拒否し、その表を使えない |
-| 索引 | 版 `v11`。2 行目は表名のまま、版の行は後ろに置く | 未知の版として拒否し、その表への書き込みが失敗する |
-| ポリシー | blob 版 2 | 復号に失敗し、そのテナントの読み書きを拒否する |
-| 関数 | フラグ `0b1000` | 未知のフラグとして拒否し、そのテナントの関数カタログの読み込み（接続時）が失敗する |
+| `CHECK` | `check:` 行の 4 つ目の欄 `typed`。表カタログの版は上げない | 欄の数で拒否し、その表を使えない |
+| 索引 | 版 `v11`。行の並びは `v11`・表名・元の版（`v4`〜`v7`）・元の版の 3 行目以降 | 未知の版として拒否し、その表への書き込みが失敗する |
+| ポリシー | blob 版 2（並びは版 1 と同じ） | 復号に失敗し、そのテナントの読み書きを拒否する |
+| 関数（未実装） | フラグ `0b1000` | 未知のフラグとして拒否し、そのテナントの関数カタログの読み込み（接続時）が失敗する |
 
 - 表カタログの新しい版（`v18`）は作らない。外部キーの検査は、知らない版の子表を読み飛ばすため、親の行の削除が検査を
   素通りする。欄を足す形なら復号のエラーで止まる。
 - 索引 1 本の式要素と述語は同じ版にそろえる。混ざった定義は書く側が拒否する（`catalog::uniform_index_arith`）。
 - 索引の 2 行目を表名以外にしない。書き込みの検査は 2 行目が別の表の記録を読み飛ばすため、別の値を置くと一意性の
   検査が黙って外れる。
-- `Typed` を作れるようになった後は、計算が変わらない式の定義にも必ず記録する。倍精度の列の `CHECK (a / 2 = 1)` は、
+- 計算が変わらない式の定義にも必ず記録する。倍精度の列の `CHECK (a / 2 = 1)` は、
   列を整数に変えると記録の有無で計算が変わるため。
 
 このバイナリ自身の扱い:
 
-- 読む側は `Typed` の記録を**拒否する**（`CorruptSchema`。クライアントには固定の `internal error`）。黙って `Float` で
-  計算すると、別の計算で作ったキーや見える行の範囲と食い違う。文言には定義の式を含めない。
-- 書く側は `Typed` の定義を渡されたら拒否する（`catalog::require_float_arith`）。版を落として書くことは無い。
+- 知らない版・知らない欄の値・行の過不足は拒否する（`CorruptSchema`。クライアントには固定の `internal error`）。黙って
+  `Float` で計算すると、別の計算で作ったキーや見える行の範囲と食い違う。文言には定義の式を含めない。
+- 関数は、読む側も書く側も `Typed` を拒否する（`catalog::require_float_arith`）。版を落として書くことは無い。
+- `Typed` の定義を 1 つでも作ったデータベースは、以前のバイナリでは上の表のとおりに使えなくなる。戻すには、戻す前に
+  新しいバイナリでその定義を `DROP` する（以前のバイナリでは `DROP` もできない）か、更新前のバックアップを使う。
 
 ## 5. 一意キー索引
 
@@ -115,20 +144,24 @@
   「Issue #4661 追記」）。
 - 読み取りは、マーカーが一致しない索引を使わず、行を走査する。
 
-`Typed` の定義を作れるようにするときの課題:
+`Typed` の一意索引を作ったときの扱い:
 
-- 定義を `Typed` で作り直すと、その表の索引の作り直しが起きる。上の上限に当たると、次の書き込みでも同じ失敗を
-  繰り返す。定義を作る文の中で作り直しを終え、終えられないなら定義の作成ごと失敗させて、作成の後の書き込みへ
-  残さないことが要る。ほかのテナントの索引も同じ署名に変わるので、全テナント分を対象にする。
-- 作り直しが上限に当たると書き込めないままになる問題そのもの（今の索引でも起きる）の受け皿は #4661。
+- 作り直しが起きる範囲は、`Float` の一意索引を作ったときと同じ（一意索引を足すと署名が変わり、その表へ次に書く
+  テナントごとに作り直す）。版のために増える作り直しは無い。
+- 大きい表の作り直しが上限に当たる問題は、版に依らず今の索引でも起きる。受け皿は #4661。版のための独自の仕組みは
+  作らない。
 - 記録を知らないバイナリは、索引の記録（`v11`）の復号で止まる。署名の違いだけに頼ると、作り直して別の計算の
   キーで検査してしまう。
 
 ## 6. 索引を使う判定
 
-索引を使うかは、束縛した式の木が条件の木と一致するかで決まる。版を比べる判定は足さない。定義をその版で束縛し直すので、
-`Typed` の索引は文の条件と一致し、`Float` の索引は計算が同じ式（`lower(x)` など）だけが一致する。キーは文の条件と同じ
-位置（`ExprPlace::condition`）で束縛する。
+索引を使うかは、束縛した式の木が条件の木と一致するかで決まる。版の番号を比べる判定は足さない。
+
+- 定義をその版で束縛し直し、文の条件（常に型付きの計算）と比べる。`Typed` の索引は文の条件と一致する。`Float` の索引は、
+  整数の除算のように計算が違えば木も違うので使わず、行を走査する。
+- 計算が同じ式（`lower(x)` など）の `Float` の索引は、これまでどおり使う。キーの値が同じなので、結果は走査と変わらない。
+- 部分索引の述語も同じ比べ方をする。キーか述語のどちらかが一致しなければ使わない。
+- キーは文の条件と同じ位置（`ExprPlace::condition`）で束縛する。
 
 ## 7. 論理ダンプ
 
@@ -136,8 +169,7 @@
 [logical-dump.md](logical-dump.md) §16。
 
 - `Float` の定義には、復元専用の指示 `RESTORE ARITHMETIC FLOAT FOR ...` を添える。指示は SQL からは使えない。
-- `Typed` の定義には指示を付けず、コメントの印を付ける。印の書き手と読み手は、`Typed` の定義を作れるようにするときに
-  実装する。それまでは印のあるダンプを拒否する。
+- `Typed` の定義には指示を付けず、コメントの印 `-- @typed ...` を付ける。
 - 復元は `EngineCore::restore_definition` が、解析済みの文（`ParsedCheck`・`ValidatedCreateIndex`・
   `ValidatedCreatePolicy`）の `restored_arith` に版を付ける。`NEW_STORED_DEFINITION` を変えても、復元した定義の版は
   変わらない。
@@ -148,7 +180,13 @@
 - `crates/engine/tests/table_rls/stored_float_arith_fixture.rs`: 導入前のコミット `a9a37a74d` のバイナリが作った固定 DB
   （`tests/fixtures/stored_float_arith/`）を複製して開き、同じバイナリが記録した結果と照合する。作り方は
   `crates/engine/examples/stored_arith_fixture.rs` の冒頭。
-- `crates/engine/src/catalog/stored_arith_tests.rs`: 未知の版・欄の重複・欠落・余剰の拒否と、SQL から見た拒否。
+- `crates/engine/src/catalog/stored_arith_tests.rs`: 記録のバイト列の固定値、往復、未知の版・欄の重複・欠落・余剰の拒否と、
+  SQL から見た拒否。
 - `crates/engine/src/sql/stored_arith_tests.rs`: 束縛・改名・署名の各経路へ版が届くこと。
+- `crates/engine/tests/table_rls/typed_stored_definitions.rs`: 索引の有無と版で結果が変わらないこと、作り直しの失敗で
+  以前の定義が残ること、`ALTER POLICY`、改名と開き直し、ポリシーの評価エラーの範囲と文言。
+- `crates/engine/tests/core_misc/expression_index_planner.rs`: 条件と同じ計算の索引だけを使うこと。
+- `crates/engine/src/tenant/partitioned_dml/scenario_tests.rs`: 分割 DML の途中・再送での版の変化。
+- `scripts/pg17_compare/integer_arith_conditions/stored_definitions.scn`・`stored_policies.scn`: PostgreSQL 17.11 との照合。
 - `crates/engine/src/constraint/unique_index/rebuild_tests.rs`: 導入前の索引を作り直さないこと。作り直しの失敗・中断・
   複数テナント。

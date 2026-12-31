@@ -2235,7 +2235,7 @@ impl ExprArith {
     /// 新しく作る `CHECK`・索引・行ポリシーに付ける計算の版。作成の入口（`CREATE TABLE`・`ADD CHECK`・
     /// `CREATE INDEX`・`CREATE POLICY` と、式を指定した `ALTER POLICY`）だけが使い、保存済みの定義の再束縛・書き直しは
     /// 定義の版を使う。
-    pub(crate) const NEW_STORED_DEFINITION: Self = Self::Float;
+    pub(crate) const NEW_STORED_DEFINITION: Self = Self::Typed;
     /// 新しく作る関数の本体に付ける計算の版。引数の整数の種別を宣言の型から決める処理と、`Typed` の記録の読み書きが
     /// できるまで `Float` のまま（Issue #4647）。
     pub(crate) const NEW_FUNCTION_BODY: Self = Self::Float;

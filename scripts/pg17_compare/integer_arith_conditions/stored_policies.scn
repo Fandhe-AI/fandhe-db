@@ -1,0 +1,70 @@
+# 行ポリシーの式の整数の算術（Issue #4647）。PG 側は RLS を効かせるため非 superuser のロール（SET ROLE r）で流す。
+Q CREATE TABLE t (id int PRIMARY KEY, a int, b bigint, s smallint)
+Q INSERT INTO t VALUES (1, 2, 2, 2), (2, 3, 3, 3), (3, 4, 4, 4), (4, -3, -3, -3), (5, NULL, NULL, NULL), (6, 1, 1, 1)
+Q ALTER TABLE t ENABLE ROW LEVEL SECURITY
+Q CREATE POLICY p ON t USING (a / 2 = 1) WITH CHECK (a / 2 < 2)
+@pg
+Q CREATE ROLE r NOLOGIN
+@pg
+Q GRANT SELECT, INSERT, UPDATE, DELETE ON t TO r
+@pg
+Q SET ROLE r
+Q SELECT id FROM t ORDER BY id
+Q SELECT count(*) FROM t
+Q INSERT INTO t VALUES (10, 3, 3, 3)
+Q INSERT INTO t VALUES (11, 4, 4, 4)
+Q UPDATE t SET b = 9
+Q UPDATE t SET a = 5 WHERE id = 1
+Q DELETE FROM t WHERE id = 10
+Q SELECT id, b FROM t ORDER BY id
+P s1 SELECT id FROM t WHERE b = $1 ORDER BY id
+B "" s1 9
+E ""
+S
+# 式を片方だけ変えると、もう片方も同じ計算になる
+@pg
+Q RESET ROLE
+Q ALTER POLICY p ON t WITH CHECK (a / 2 = 1)
+@pg
+Q SET ROLE r
+Q INSERT INTO t VALUES (12, 3, 3, 3)
+Q INSERT INTO t VALUES (13, 1, 1, 1)
+Q SELECT id FROM t ORDER BY id
+# 型・剰余・負の数・許可と制限の組み合わせ
+@pg
+Q RESET ROLE
+Q DROP POLICY p ON t
+Q CREATE POLICY p1 ON t FOR SELECT USING (b / 2 = -1)
+Q CREATE POLICY p2 ON t FOR SELECT USING (s % 2 = 1)
+Q CREATE POLICY p3 ON t AS RESTRICTIVE FOR SELECT USING ((a + 1) / 2 <> 1)
+@pg
+Q SET ROLE r
+Q SELECT id FROM t ORDER BY id
+Q UPDATE t SET a = 0
+Q DELETE FROM t
+# 評価のエラーは PG17 と同じ。PG17 は RowDescription をエラーの前に送ることがあるので、列を記録しない `Q!` を使う
+@pg
+Q RESET ROLE
+Q DROP POLICY p1 ON t
+Q DROP POLICY p2 ON t
+Q DROP POLICY p3 ON t
+Q CREATE POLICY z ON t USING (1 / (a - 4) = 0 OR id > 0)
+@pg
+Q SET ROLE r
+Q! SELECT id FROM t ORDER BY id
+@pg
+Q RESET ROLE
+Q ALTER POLICY z ON t USING (a + 2147483645 > 0)
+@pg
+Q SET ROLE r
+Q! SELECT id FROM t ORDER BY id
+Q UPDATE t SET b = 1
+Q DELETE FROM t
+@pg
+Q RESET ROLE
+Q ALTER POLICY z ON t USING (true) WITH CHECK (100 / a > 0)
+@pg
+Q SET ROLE r
+Q INSERT INTO t VALUES (20, 0, 0, 0)
+Q INSERT INTO t VALUES (21, 7, 0, 0)
+Q SELECT id FROM t WHERE id >= 20 ORDER BY id

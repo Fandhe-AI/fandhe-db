@@ -9,6 +9,12 @@
 
 ### Changed
 
+- 新しく作る `CHECK`・式索引・部分索引・行ポリシーの、整数どうしの算術を PostgreSQL 17 と同じく整数で計算する（Issue #4647・TABLE-16・INDEX-10・INDEX-11・RLS-13 ポインタ。[stored-definition-arithmetic.md](docs/design/stored-definition-arithmetic.md)）。以前の版で作った定義は、作り直すまで以前の計算のまま変わらない。関数の本体はまだ変えていない。
+  BREAKING CHANGE: 新しく作る定義では `3 / 2` が 1.5 でなく 1 になる。検査に通る行・一意キーが重複とみなす行・ポリシーが見せる行と書かせる行が変わり、`smallint`・`integer`・`bigint` の範囲を超える中間値は `22003` になる。`ALTER POLICY` で `USING` か `WITH CHECK` を指定すると、指定しなかった式も合わせて新しい計算になる。
+  BREAKING CHANGE: 新しい計算の定義を 1 つでも作ったデータベースは、以前の版のバイナリでは使えない。`CHECK` のある表は読み書き、索引のある表は書き込み、ポリシーのある表はそのテナントの読み書きが `XX000` で失敗する。以前の版に戻す可能性があるなら、更新の前にバックアップを取る。
+  BREAKING CHANGE: `dump` は新しい計算の定義の直前に `-- @typed ...` のコメント行を書く。`v3` を読める以前の版の `dump-restore` も、この行のあるファイルを終了コード 4 で拒否する。`DdlObjectKind` に `TypedMark` を足した。
+  BREAKING CHANGE: 分割 DML（`PARTITIONED`）の途中か中断中に行ポリシーが作り直され、計算の仕方が変わったら、続きを実行せずに `22023`（commit 済みのチャンクがあれば `VD001`）で止める。この版で実行中・中断中の分割 DML は、以前の版のバイナリでは再開できない（`22023`）。
+- `dump-restore` は、`schema`・`foreign-key`・`row-security` の枠を、それぞれ要素の無い `CREATE SCHEMA`・外部キーの追加 1 つ・行セキュリティの有効化だけに絞った（Issue #4647・RECOVER-16 ポインタ。[logical-dump.md](docs/design/logical-dump.md) §16.4）。コメントに隠した `CHECK` の追加などを含む、手で書き換えたファイルを終了コード 4 で拒否する。`dump` が書いたファイルの復元は変わらない。
 - 権限の無いロールの文が、拒否される前に書き込みの占有を取り、明示トランザクションを開いたままにすると別テナントの書き込みを止められる誤りを直した（Issue #4675・SQL-40・RLS-12・SQL-80 ポインタ。[privilege-check-paths.md](docs/design/privilege-check-paths.md)「占有の前の判定」）。`ALTER ... OWNER TO`・`DROP SCHEMA`・`ALTER SCHEMA ... RENAME`・`DROP FUNCTION`・`GRANT`・`REVOKE`・`ALTER DEFAULT PRIVILEGES`・`nextval`・`setval`・`INSERT ... VALUES` の中の SEQUENCE・`TRUNCATE ... CASCADE` は、ほかの書き込みの最中でも `55P03` でなく本来の `42501`・`42P01` などを返す。対象の無い `IF EXISTS` のように何も変えない文は、占有を待たずに成功する。`LOCK TABLE`・`INSERT ... SELECT` の中の `nextval`・複数文の簡易クエリなどは #4675 で続ける。公開 API の変更はない。
 - 引用付きの `"user"`・`"current_user"`・`"session_user"`・`"current_role"`・`"current_catalog"` を列名や別名に使い、条件に裸の `true`・`false` を書いたマテリアライズドビューがあると、テナントの論理ダンプ全体が `stored body cannot be restored with the same meaning` で失敗する誤りを直した（Issue #4620・RECOVER-16 ポインタ。[logical-dump.md](docs/design/logical-dump.md) §15.8）。ダンプの形式と公開 API は変えていない。
 - 論理ダンプの形式を `v3` にし、`CHECK`・式索引・部分索引・行ポリシーの計算の仕方（計算の版）をダンプと復元で保つようにした（Issue #4647・RECOVER-16 ポインタ。[logical-dump.md](docs/design/logical-dump.md) §16）。`v2` のダンプはこれまでどおり復元でき、定義はすべてこれまでと同じ倍精度で計算する。

@@ -221,8 +221,8 @@ fn day_of(id: u64) -> Option<i64> {
     ts_of(id).map(|t| t.div_euclid(MICROS_PER_DAY))
 }
 
-/// 整数の算術を含む述語と全走査オラクルの組。条件は整数、式索引のキーは倍精度で計算するため、索引を
-/// 使わずに全走査する（索引のキーの計算を揃えるまで。tracked: #4647）。
+/// 整数の算術を含む述語と全走査オラクルの組。条件は整数で計算するので、キーも整数で計算する索引（新しく作るもの）だけを
+/// 使い、キーを倍精度で計算する索引（以前の版で作ったもの）は使わずに全走査する（Issue #4647）。
 fn integer_arithmetic_cases() -> Vec<(String, Vec<u64>)> {
     let half = |id: u64| qty_of(id).map(|q| q / 2);
     vec![
@@ -364,10 +364,23 @@ fn expression_predicates_use_index_and_match_oracle() {
     }
 }
 
-/// 整数の算術は、同じ綴りの式索引・部分索引があっても索引を使わない。索引のキー（3 / 2 = 1.5）で候補を
-/// 絞ると `qty / 2 = 1` の行を落とすため、宣言の前後で同じ行を返すことを確かめる（Issue #4647）。
+/// 以前の版で作った索引と同じく、キーと述語を倍精度で計算する索引を作る。
+fn float_index(core: &EngineCore, sql: &str) {
+    let mut session = SessionState::default();
+    session.allow_ddl();
+    core.restore_definition(
+        &ctx("tenant-a"),
+        &mut session,
+        sql,
+        engine::core::RestoredArithmetic::Unrecorded,
+    )
+    .unwrap_or_else(|e| panic!("{sql}: {e}"));
+}
+
+/// 整数の算術は、索引のキーと条件の計算が同じときだけ索引を使う。倍精度のキー（3 / 2 = 1.5）で候補を絞ると
+/// `qty / 2 = 1` の行を落とすため、同じ綴りでも以前の版で作った索引は使わない。どの段階でも同じ行を返す（Issue #4647）。
 #[test]
-fn integer_arithmetic_predicates_ignore_float_expression_indexes() {
+fn integer_arithmetic_predicates_use_only_indexes_of_the_same_arithmetic() {
     let (core, _guard) = open_core("expr-planner-int-arith");
     let check = |stage: &str| {
         for (clause, expected) in integer_arithmetic_cases() {
@@ -388,20 +401,44 @@ fn integer_arithmetic_predicates_ignore_float_expression_indexes() {
         }
     };
     check("no index");
-    create_expression_indexes(&core);
-    ddl(&core, "CREATE INDEX i_half ON docs ((qty / 2))");
-    check("expression index");
-    ddl(
+    let indexes = [
+        "CREATE INDEX i_lower ON docs ((lower(tag)))",
+        "CREATE INDEX i_qty ON docs ((qty + 1))",
+        "CREATE INDEX i_half ON docs ((qty / 2))",
+    ];
+    for sql in indexes {
+        float_index(&core, sql);
+    }
+    check("float expression index");
+    float_index(
         &core,
         "CREATE INDEX i_partial ON docs (qty) WHERE qty / 2 = 1",
     );
-    check("partial index");
+    check("float partial index");
 
     // 部分索引の述語（倍精度では qty = 2 だけ）を含んでいても、条件に合う qty = 3 を落とさない。
     let clause = "qty / 2 = 1 AND qty >= 0";
     let _ = ids(&core, "tenant-a", clause);
     let got = without_private(ids(&core, "tenant-a", clause));
     assert_eq!(got, oracle(|id| matches!(qty_of(id), Some(2 | 3))));
+
+    // 作り直すと条件と同じ計算になり、使われる。
+    for name in ["i_lower", "i_qty", "i_half", "i_partial"] {
+        ddl(&core, &format!("DROP INDEX {name}"));
+    }
+    for sql in indexes {
+        ddl(&core, sql);
+    }
+    for (clause, expected) in integer_arithmetic_cases() {
+        let _ = ids(&core, "tenant-a", &clause);
+        let before = core.scalar_index_cache_stats().index_scans;
+        let got = without_private(ids(&core, "tenant-a", &clause));
+        assert_eq!(got, expected, "typed expression index: {clause}");
+        assert!(
+            core.scalar_index_cache_stats().index_scans > before,
+            "expression index not consumed (vacuous match): {clause}"
+        );
+    }
 }
 
 /// 一致しない形・残余述語が混ざる形・型違いのリテラルは全走査のまま（結果は同じ）。

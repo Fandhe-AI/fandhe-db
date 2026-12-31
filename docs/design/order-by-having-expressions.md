@@ -184,7 +184,9 @@
 - `GROUP BY` なしの `HAVING` から SELECT リストの別名を参照する形（`SELECT count(*) AS n FROM t HAVING n > 1`）は、
   `GROUP BY` ありと同じ解決器を共有して受理する（PostgreSQL は `42703`）。`SELECT * ... HAVING` は `42601`
   （PostgreSQL は `42803`）。
-- 式形の `HAVING` と `ORDER BY` の式は投影と同じ型付き算術（整数の除算は整数。`HAVING` は Issue #4647）。
+- 式形の `HAVING` と `ORDER BY` の式は投影と同じ型付き算術（整数の除算は整数。`HAVING` は Issue #4647）。新しく作る
+  `CHECK`・索引・行ポリシーの式も同じで、以前の版で作った定義は作り直すまで浮動小数のまま
+  （[stored-definition-arithmetic.md](stored-definition-arithmetic.md)）。
   疑似列 `id` の `sum`／`min`／`max` を読む式だけは浮動小数のまま（受け皿 #3534）。`smallint`・`integer` の式を引数に取る
   `sum`・`min`・`max` は整数として読む（`sum(a / 2) / 2`）。式に乗算・UDF・2^53 以上のリテラルを含むときと、`avg`・分散系・
   `bigint` や浮動小数の式の集計は、倍精度で読む（受け皿 #4647）。`HAVING` の比較は辺ごとに決める。

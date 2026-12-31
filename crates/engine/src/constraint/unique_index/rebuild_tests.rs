@@ -33,7 +33,22 @@ fn exec(core: &EngineCore, tenant: &str, sql: &str) -> Result<(), String> {
         .map_err(|e| e.wire_code().to_string())
 }
 
-/// 主キー・一意の式索引・部分一意索引を持つ表を作り、2 テナントに同じ値の行を入れて閉じる。
+/// 以前の版で作った索引と同じく、キーと述語を倍精度で計算する索引を作る（版を運ばないダンプの復元と同じ入口）。
+fn exec_float(core: &EngineCore, tenant: &str, sql: &str) {
+    let ctx = PolicyContext::with_visibilities(tenant, [Visibility::Public, Visibility::Private])
+        .expect("valid tenant");
+    let mut session = SessionState::default();
+    session.allow_ddl();
+    core.restore_definition(
+        &ctx,
+        &mut session,
+        sql,
+        crate::core::RestoredArithmetic::Unrecorded,
+    )
+    .unwrap_or_else(|e| panic!("{sql}: {e}"));
+}
+
+/// 主キー・一意の式索引・部分一意索引（どちらも倍精度）を持つ表を作り、2 テナントに同じ値の行を入れて閉じる。
 fn seed(path: &Path) {
     let core = EngineCore::open(path).expect("create");
     for sql in [
@@ -41,7 +56,7 @@ fn seed(path: &Path) {
         "CREATE UNIQUE INDEX ux_half ON ux ((a / 2))",
         "CREATE UNIQUE INDEX ux_part ON ux (k) WHERE a / 2 > 1",
     ] {
-        exec(&core, "t1", sql).expect(sql);
+        exec_float(&core, "t1", sql);
     }
     for tenant in ["t1", "t2"] {
         let values: Vec<String> = (1..=ROWS).map(|i| format!("({i}, {i}, {i})")).collect();

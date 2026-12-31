@@ -179,6 +179,7 @@ mod table_generation_bump_coverage;
 mod tenant_breach;
 mod tenant_isolation;
 mod tenant_write_error_exhaustive;
+mod typed_stored_definitions;
 mod unique_constraint;
 mod unique_index;
 mod visible_cache_oracle;
