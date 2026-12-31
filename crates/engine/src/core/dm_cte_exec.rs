@@ -423,6 +423,7 @@ impl EngineCore {
                             (**read).clone(),
                             write_txn,
                             limits,
+                            self.statement_rights(),
                         )
                     })?,
                 )

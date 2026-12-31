@@ -114,6 +114,27 @@ fn delete_using_opener(tokens: &[Token], i: usize) -> bool {
     pos == i && ident_is(tokens.get(i), "USING") && !ident_is(tokens.get(i + 1), "OPERATION_ID")
 }
 
+/// `tokens[at]` が比較演算子 `IS [NOT] DISTINCT FROM` の `DISTINCT` かを判定する。直前の `IS`（`IS NOT`）と、その左の
+/// オペランドの終わりで決める。
+fn is_distinct_operator(tokens: &[Token], at: usize) -> bool {
+    if !ident_is(tokens.get(at), "DISTINCT") {
+        return false;
+    }
+    let back = |n: usize| at.checked_sub(n);
+    let is_at = match back(1) {
+        Some(p) if ident_is(tokens.get(p), "NOT") => back(2),
+        p => p,
+    };
+    let Some(is_at) = is_at.filter(|p| ident_is(tokens.get(*p), "IS")) else {
+        return false;
+    };
+    match is_at.checked_sub(1).and_then(|p| tokens.get(p)) {
+        None | Some(Token::Keyword(_)) => false,
+        Some(Token::Punct(c)) => matches!(c, ')' | ']'),
+        Some(_) => true,
+    }
+}
+
 /// [`relation_positions`] の結果。
 pub(crate) struct RelationWalk {
     /// テーブル参照位置にある `Token::Ident`／`Token::QualifiedIdent`（出現順）。
@@ -187,7 +208,9 @@ pub(crate) fn relation_positions(tokens: &[Token]) -> RelationWalk {
         // 以降のカンマは表参照リストの区切りになる。
         let from_rel = matches!(prev, Some(Token::Keyword(Keyword::From)))
             && level.from_ok
-            && !ident_is(prev2, "DISTINCT");
+            && !i
+                .checked_sub(2)
+                .is_some_and(|d| is_distinct_operator(tokens, d));
         let mut next = level;
         if from_rel {
             next.list = true;
@@ -214,7 +237,13 @@ pub(crate) fn relation_positions(tokens: &[Token]) -> RelationWalk {
                 next.from_ok = true;
                 next.in_proj = true;
             }
-            Token::Keyword(Keyword::From) if !ident_is(prev, "DISTINCT") => next.in_proj = false,
+            Token::Keyword(Keyword::From)
+                if !i
+                    .checked_sub(1)
+                    .is_some_and(|d| is_distinct_operator(tokens, d)) =>
+            {
+                next.in_proj = false;
+            }
             Token::Keyword(Keyword::Where | Keyword::Order | Keyword::Limit) => next.list = false,
             Token::Ident(w) => {
                 if w.eq_ignore_ascii_case("UPDATE") || w.eq_ignore_ascii_case("DELETE") {
@@ -1338,6 +1367,45 @@ mod tests {
             tokenize(plain).expect("lex"),
             "{qualified}"
         );
+    }
+
+    /// 表参照の位置を固定する（選択リストの名前・比較演算子のある文）。
+    #[test]
+    fn relation_positions_of_select_lists_and_operators() {
+        let names = |sql: &str| -> Vec<String> {
+            let tokens = tokenize(sql).expect("lex");
+            relation_positions(&tokens)
+                .positions
+                .iter()
+                .filter_map(|p| match tokens.get(p.index) {
+                    Some(Token::Ident(n)) => Some(n.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        for word in crate::test_util::sql_words::quotable_words() {
+            for sql in [
+                format!("SELECT a AS \"{word}\" FROM t"),
+                format!("SELECT a AS {word} FROM t"),
+                format!("SELECT \"{word}\" FROM t"),
+                format!("SELECT \"is\" \"{word}\" FROM t"),
+                format!("SELECT b, \"is\" \"{word}\" FROM t"),
+                format!("SELECT a IS NOT DISTINCT FROM b AS \"{word}\" FROM t"),
+            ] {
+                assert_eq!(names(&sql), ["t"], "{sql}");
+                let tokens = tokenize(&sql).expect("lex");
+                assert!(
+                    crate::sql::search_path::may_reference_relations(&tokens),
+                    "{sql}"
+                );
+            }
+        }
+        for operand in ["a", "(a)", "1", "'x'"] {
+            for op in ["IS DISTINCT FROM", "IS NOT DISTINCT FROM"] {
+                let sql = format!("SELECT a FROM t WHERE {operand} {op} b");
+                assert_eq!(names(&sql), ["t"], "{sql}");
+            }
+        }
     }
 
     /// SQL-53 (b)・Issue #1754: `DELETE ... USING` の表参照リストと `UPDATE ... FROM` の各表が

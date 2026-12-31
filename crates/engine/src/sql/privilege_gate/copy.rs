@@ -70,22 +70,26 @@ pub(crate) fn require_copy_privileges(
         )
         .map(|_| ());
     }
-    let mut names: Vec<String> = Vec::new();
-    match stmt {
-        CopyStatement::From(v) => names.push(v.table_name.clone()),
+    // 構文検証（`validate_copy_tokens`）がカタログで実在を確認した対象表と、問い合わせ形の中の部分クエリが直接参照する表。
+    // ACL の照会で見つからなければ、検証後に DROP された参照先として拒否する（fail-closed。SELECT・DML ゲートと同じ規則）。
+    let (names, verified) = match stmt {
+        CopyStatement::From(v) => (vec![v.table_name.clone()], vec![v.table_name.clone()]),
         CopyStatement::To(v) => {
-            names.extend(crate::sql::search_path::resolved_relation_ref_names(
+            let verified = super::read::with_deferred(
+                storage,
+                session,
                 resolved_tokens,
-            ));
-            names.push(v.inner.table_name().to_string());
+                super::read::ParsedScope {
+                    acl_src,
+                    parsed_relations: &[v.inner.table_name().to_string()],
+                },
+            )?;
+            (
+                super::read::gate_relation_names(resolved_tokens, &verified),
+                verified,
+            )
         }
-    }
-    // 構文検証（`validate_copy_tokens`）がカタログで実在を確認した対象表。ACL の照会で見つからなければ、
-    // 検証後に DROP された参照先として拒否する（fail-closed。SELECT・DML ゲートと同じ規則）。
-    let verified = vec![match stmt {
-        CopyStatement::From(v) => v.table_name.clone(),
-        CopyStatement::To(v) => v.inner.table_name().to_string(),
-    }];
+    };
     let mut wants: Vec<Want> = Vec::new();
     match stmt {
         CopyStatement::From(v) => wants.extend(Want::split(

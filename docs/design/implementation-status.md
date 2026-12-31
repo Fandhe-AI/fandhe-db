@@ -5108,3 +5108,11 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - ロールに束縛されていない運用者・テナント境界・切り替えられるロールの判定・行ポリシーは変えていない。
 - 記録先: [role-privilege-model.md](role-privilege-model.md)「Issue #4676 実装記録（`SET ROLE` の間の運用者権限）」。
 - 依存・`unsafe`・CI・保存形式の変更なし。
+
+## 権限検査の対象の表を、実行する構文木から集める（SQL-40・RLS-12 ポインタ）
+
+- 部分クエリ・カーソルの問い合わせ・書き込み文の中の問い合わせが読む表を、実行と同じ構文解析で集めて検査する（`sql/privilege_gate/deferred.rs`）
+- 部分クエリの本体を解析する口を `DeferredBodies` の 1 つにし、実行の段でも `SELECT` を確かめる。誰の権限で読むかは `ReadRights` を引数で渡す
+- 未修飾の表の名前を `search_path` の順に解決する（PostgreSQL 17.11 と照合）
+- 設計・入口と実行の段の分担・根拠テストは [privilege-check-paths.md](privilege-check-paths.md)「実行する構文木から集める対象」
+- 依存・`unsafe`・公開 API の変更なし

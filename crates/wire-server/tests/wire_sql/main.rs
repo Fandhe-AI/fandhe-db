@@ -9,6 +9,8 @@ mod http_common;
 use http_common::temp_db;
 #[path = "../../../engine/src/test_util/legacy_table.rs"]
 mod legacy_table;
+#[path = "../../../engine/src/test_util/sql_words.rs"]
+mod sql_words;
 
 mod wire2030_hnsw_ef_search_setting;
 mod wire2033_hnsw_iterative_scan_setting;
@@ -50,6 +52,7 @@ mod wire_policy_using;
 mod wire_policy_with_check;
 mod wire_privilege_oracle;
 mod wire_quoted_keyword_columns;
+mod wire_read_target_collection;
 mod wire_recreated_table_identity;
 mod wire_restore_generation;
 mod wire_result_rows_cap;

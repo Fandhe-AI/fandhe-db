@@ -228,6 +228,7 @@ impl EngineCore {
         use crate::sql::allowlist::Statement;
         use crate::sql::subquery as sq;
         let limits = self.result_limits;
+        let bodies = self.body_lookup(read_txn, ctx, session, self.statement_rights())?;
         let mut budget = self.nesting_limits.max_subquery_executions();
         let mut in_value_budget = sq::MAX_SUBQUERY_IN_VALUES;
         let correlated = crate::sql::correlated_exists::CorrelatedCtx::enabled(
@@ -243,7 +244,7 @@ impl EngineCore {
                     &[&schema],
                     read_txn,
                     ctx,
-                    &self.storage,
+                    &bodies,
                     session.udfs(),
                     self.group_by_limits,
                     self.nesting_limits,
@@ -259,7 +260,7 @@ impl EngineCore {
                         &[&schema],
                         read_txn,
                         ctx,
-                        &self.storage,
+                        &bodies,
                         session.udfs(),
                         self.group_by_limits,
                         self.nesting_limits,
@@ -290,7 +291,7 @@ impl EngineCore {
                     &[&schema],
                     read_txn,
                     ctx,
-                    &self.storage,
+                    &bodies,
                     session.udfs(),
                     self.group_by_limits,
                     self.nesting_limits,
@@ -333,7 +334,7 @@ impl EngineCore {
                     &[&schema],
                     read_txn,
                     ctx,
-                    &self.storage,
+                    &bodies,
                     session.udfs(),
                     self.group_by_limits,
                     self.nesting_limits,
@@ -351,7 +352,7 @@ impl EngineCore {
                     &[&schema],
                     read_txn,
                     ctx,
-                    &self.storage,
+                    &bodies,
                     session.udfs(),
                     self.group_by_limits,
                     self.nesting_limits,

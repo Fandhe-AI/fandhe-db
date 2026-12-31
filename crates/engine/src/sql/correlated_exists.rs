@@ -758,7 +758,7 @@ mod tests {
             &[&schema],
             &read_txn,
             ctx,
-            storage,
+            &crate::sql::privilege_gate::deferred::DeferredBodies::unchecked_for_tests(storage),
             &udfs,
             crate::group_by_limits::GroupByLimits::default(),
             crate::nesting_limits::NestingLimits::default(),

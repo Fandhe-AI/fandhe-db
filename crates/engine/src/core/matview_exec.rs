@@ -804,6 +804,9 @@ impl EngineCore {
             plan.stmt.clone(),
             read_txn,
             plan.limits,
+            // 評価用セッションはロールを束縛しない。本文の表の `SELECT` は、呼び出し元が評価の前に所有者のロールで
+            // 判定済み（`matview_subject`）。
+            crate::sql::privilege_gate::deferred::ReadRights::StoredDefinition,
         )?;
         let crate::sql::SqlOutcome::Query(result) = outcome else {
             return Err(SqlSurfaceError::Internal {
