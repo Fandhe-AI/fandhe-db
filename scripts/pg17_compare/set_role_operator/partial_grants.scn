@@ -1,0 +1,30 @@
+# 切り替え先が列や一部の操作の権限だけを持つときの照合と、途中まで読んだ portal の続き（Issue #4676）。
+Q CREATE ROLE part_4676
+@fandhe
+Q GRANT part_4676 TO alice
+Q CREATE TABLE secret (id INTEGER PRIMARY KEY, name TEXT)
+Q INSERT INTO secret (id, name) VALUES (1, 'x'), (2, 'y')
+Q GRANT SELECT (id), INSERT (id), UPDATE (name) ON secret TO part_4676
+Q SET ROLE part_4676
+Q SELECT id FROM secret ORDER BY id
+Q SELECT name FROM secret
+Q SELECT * FROM secret
+Q SELECT id FROM secret WHERE name = 'x'
+Q INSERT INTO secret (id) VALUES (9)
+Q INSERT INTO secret (id, name) VALUES (10, 'z')
+Q UPDATE secret SET name = 'y' WHERE id = 1
+Q UPDATE secret SET id = 5 WHERE id = 1
+Q DELETE FROM secret WHERE id = 1
+Q GRANT SELECT (id) ON secret TO part_4676
+Q RESET ROLE
+Q SELECT id, name FROM secret ORDER BY id
+# 途中まで読んだ portal の続き
+Q BEGIN
+P r SELECT id, name FROM secret ORDER BY id
+B p r
+E p 1
+S
+Q SET ROLE part_4676
+E p 0
+S
+Q ROLLBACK

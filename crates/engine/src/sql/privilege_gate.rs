@@ -6,13 +6,14 @@
 //! 呼び出し元: `core.rs` の DDL 腕（[`require_ddl`]）、`sql::ddl::require_ddl_permission`、`sql::search_path`、
 //! `sql::grant_ddl`（[`bound_principal`]・[`is_owner_equivalent`]）。
 //!
-//! - DDL の可否は `SessionState::ddl_allowed`（`--ddl-allowed-users` 由来）だけで決め、現在ロール・ACL・所有者は混ぜない。
+//! - DDL の可否は `SessionState::operator_privilege_active`（`--ddl-allowed-users` 由来。`SET ROLE` の間は外れる。Issue
+//!   #4676）だけで決め、ACL・所有者は混ぜない。
 //! - `&Storage`・テナント ID を取らない。カタログ照会より前に判定でき、権限の無い主体に対象の有無を示さない（存在オラクルの防止）。
 //! - 拒否は固定文言の [`SqlSurfaceError::InsufficientPrivilege`]（`42501`）。ロール ID・文種名は含めない。
 //! - 主体は認証層が 1 回だけ設定した値の写しで、SQL 文から書き換える経路は持たない。RLS の `PolicyContext` には触れない。
 //! - オブジェクト権限（[`RequiredPrivilege::Object`]）は現在ロールが束縛されたセッションにだけ適用する。
 //!   未束縛（`None`）は判定しない（`check_required` の明示の腕）。`Some(0)`（PUBLIC の予約 ID）は拒否する。
-//!   運用者権限（`ddl_allowed`）は所有者相当として全権限を持つ。
+//!   運用者権限は所有者相当として全権限を持つ。
 //! - 列単位の付与（ADR `docs/design/column-level-privilege.md`）: 表単位のビットで満たせれば列は見ない。満たせない
 //!   `SELECT`／`INSERT`／`UPDATE`／`REFERENCES` だけが、要求した列すべてへの付与で満たせる
 //!   （[`PrivilegeTarget::RelationColumns`] の `column_cover_bits`）。`DELETE` などは常に表単位。判別できない形は
@@ -25,8 +26,8 @@ use crate::sql::mode::SessionState;
 /// 検査主体。[`SessionState`] から導出する写しで、コンストラクタは [`Principal::from_session`] のみ。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Principal {
-    /// `--ddl-allowed-users` 由来の運用者権限（認証層が `allow_ddl` で 1 回だけ立てる）。
-    ddl_allowed: bool,
+    /// 今の現在のロールで効いている運用者権限（`--ddl-allowed-users` 由来。`SET ROLE` の間は偽）。
+    operator: bool,
     /// オブジェクト権限で ACL を飛ばす所有者相当（運用者権限、または初期ロールの全権限。DDL 可否とは別。Issue #2238）。
     owner_equivalent: bool,
     /// 現在ロール ID（未束縛は `None`。`0` は PUBLIC の予約値で未束縛と同一視する）。
@@ -48,7 +49,7 @@ impl Principal {
     /// セッションの認証済み状態から主体を導出する。
     pub(crate) fn from_session(session: &SessionState) -> Self {
         Self {
-            ddl_allowed: session.ddl_allowed(),
+            operator: session.operator_privilege_active(),
             owner_equivalent: session.owner_equivalent(),
             current_role_id: session.current_role_id(),
         }
@@ -273,14 +274,14 @@ fn check_required(
             }
         },
         RequiredPrivilege::ServerDdl => {
-            if principal.ddl_allowed {
+            if principal.operator {
                 Ok(GateDecision::Allowed)
             } else {
                 Err(SqlSurfaceError::InsufficientPrivilege)
             }
         }
         RequiredPrivilege::ServerDdlOrOwner => {
-            if principal.ddl_allowed {
+            if principal.operator {
                 return Ok(GateDecision::Allowed);
             }
             // 未束縛はカタログを引く前に拒否する（存在オラクルの防止）。
@@ -335,8 +336,8 @@ pub(crate) fn bound_principal(session: &SessionState) -> Result<u64, SqlSurfaceE
     }
 }
 
-/// 運用者権限、または初期ロールの全権限（現在ロール＝セッションのロールのとき）による「所有者相当」の判定
-/// （Issue #2238。DDL の可否とは別軸）。実際のオブジェクト所有者（#2236）は、これとは別に所有者行で判定して
+/// 運用者権限、または初期ロールの全権限による「所有者相当」の判定（どちらも現在ロール＝セッションのロールのとき
+/// だけ。Issue #2238・#4676。DDL の可否とは別軸）。実際のオブジェクト所有者（#2236）は、これとは別に所有者行で判定して
 /// 加算する（縮めない。ADR O1）。
 pub(crate) fn is_owner_equivalent(session: &SessionState) -> bool {
     session.owner_equivalent()

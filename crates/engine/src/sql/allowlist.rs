@@ -1368,7 +1368,7 @@ pub enum SqlSurfaceError {
     DistinctOnOrderByMismatch,
     /// DDL 文（`CREATE TABLE`・`DROP TABLE` 等。SQL-23、TASK-202・TASK-203、
     /// Issue #899・#902）を、DDL 実行権限（[`crate::sql::mode::SessionState::
-    /// ddl_allowed`]）を持たないセッションが実行しようとした（ERR-2 拡張:
+    /// operator_privilege_active`]）を持たないセッションが実行しようとした（ERR-2 拡張:
     /// `42501`。[`crate::error_format::ErrorClass::ForbiddenTenantMismatch`] を
     /// 再利用する——テナント帰属不一致とは原因が異なるが `wire_code` は同じ
     /// `42501` であり、`ErrorClass` は分類名ではなく `wire_code` の一意対応を

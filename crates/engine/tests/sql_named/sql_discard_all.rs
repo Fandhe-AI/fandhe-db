@@ -190,7 +190,7 @@ fn authentication_bound_values_are_kept() {
     let mut a = Conn::admin(&core, "alice", 1);
     a.session.set_session_user("alice");
     a.discard();
-    assert!(a.session.ddl_allowed());
+    assert!(a.session.operator_privilege_active());
     assert!(a.session.owner_equivalent());
     assert_eq!(a.session.resolution_tenant(), Some("alice"));
     assert_eq!(a.session.current_role_id(), Some(1));
@@ -198,7 +198,7 @@ fn authentication_bound_values_are_kept() {
     // DDL 権限を持たない接続が、DISCARD で権限を得ることはない。
     let mut r = Conn::role(&core, "alice", 2);
     r.discard();
-    assert!(!r.session.ddl_allowed());
+    assert!(!r.session.operator_privilege_active());
     assert!(!r.session.owner_equivalent());
     assert_eq!(r.code("CREATE TABLE zz (n INTEGER)"), "42501");
 }
