@@ -329,10 +329,9 @@ fn dump_sql(s: &Storage, scope: &SchemaDdlScope) -> Result<Vec<String>, Err0> {
     Ok(v)
 }
 
-/// 型付きの計算の定義は、版を運ぶ書式がまだ無いので書き出しを失敗させる（版を落として書かない。Issue #4647）。
-// tracked: #4647
+/// 1 つの文の定義は、倍精度の指示、型付きの計算の印の順に、それぞれ元の並びで出る（Issue #4647）。
 #[test]
-fn typed_definitions_cannot_be_written() {
+fn directives_precede_typed_marks() {
     let mut seen = Vec::new();
     let mut sink = |st: &DdlStatement<'_>| {
         seen.push((st.section, st.kind, st.sql.to_string()));
@@ -342,15 +341,25 @@ fn typed_definitions_cannot_be_written() {
         sink: &mut sink,
         count: 0,
     };
-    let target = ArithTarget::Index { name: "ix".into() };
+    let index = |name: &str| ArithTarget::Index { name: name.into() };
     let post = DdlSection::PostData;
-    let typed = emit_arithmetic(&mut out, post, ExprArith::Typed, &target);
-    assert!(matches!(typed, Err(SchemaDdlError::Unsupported(_))));
-    assert_eq!(out.count, 0);
-    emit_arithmetic(&mut out, post, ExprArith::Float, &target).expect("float");
-    assert_eq!(out.count, 1);
-    let sql = "RESTORE ARITHMETIC FLOAT FOR INDEX \"ix\"".to_string();
-    assert_eq!(seen, [(post, DdlObjectKind::Arithmetic, sql)]);
+    let definitions = [
+        (ExprArith::Typed, index("a")),
+        (ExprArith::Float, index("b")),
+        (ExprArith::Typed, index("c")),
+        (ExprArith::Float, index("d")),
+    ];
+    emit_arithmetic(&mut out, post, &definitions).expect("emit");
+    assert_eq!(out.count, 4);
+    let float = |n: &str| {
+        let sql = format!("RESTORE ARITHMETIC FLOAT FOR INDEX \"{n}\"");
+        (post, DdlObjectKind::Arithmetic, sql)
+    };
+    let typed = |n: &str| {
+        let sql = format!("-- @typed INDEX \"{n}\"");
+        (post, DdlObjectKind::TypedMark, sql)
+    };
+    assert_eq!(seen, [float("b"), float("d"), typed("a"), typed("c")]);
 }
 
 /// カタログ表へ直接 1 行書く（SQL では SCHEMA 配下に作れない種別の行を再現する試験専用）。

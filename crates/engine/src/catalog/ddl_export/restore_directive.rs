@@ -21,6 +21,7 @@ use super::super::privilege::{
 };
 use super::quote::{ident, literal};
 use super::{unsupported, SchemaDdlError};
+use crate::sql::udf_call::ExprArith;
 
 /// 指示文の先頭の語（書き出す種別ごとの接頭辞は [`prefix_is_allowed`] が持つ）。
 pub const DIRECTIVE_KEYWORD: &str = "RESTORE";
@@ -160,7 +161,7 @@ pub enum PrefixKind {
     DefaultPrivilege,
 }
 
-/// 計算の版の指示が指す、式を持つ定義 1 件（Issue #4647）。`CHECK`・ポリシーは表の中の名前なので表も持つ。
+/// 計算の版の指示・印が指す、式を持つ定義 1 件（Issue #4647）。`CHECK`・ポリシーは表の中の名前なので表も持つ。
 /// 索引は名前だけを持つ（指示は対象の `CREATE INDEX` の直前に置かれ、その 1 文とだけ照合する）。
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum ArithTarget {
@@ -169,18 +170,24 @@ pub(crate) enum ArithTarget {
     Policy { name: String, table: Rel },
 }
 
-/// 1 つの文の直前に置ける計算の版の指示の最大件数（1 つの表が持てる `CHECK` の上限と同じ）。
+/// 1 つの文の直前に置ける計算の版の指示と印の最大件数（1 つの表が持てる `CHECK` の上限と同じ）。
 const MAX_ARITHMETIC_DIRECTIVES: usize = super::super::MAX_CHECK_CONSTRAINTS_PER_TABLE;
-/// 計算の版の指示 1 件の最大バイト数。識別子は 63 文字までなので、書き手の出力は必ず収まる。
+/// 計算の版の指示・印 1 件の最大バイト数。識別子は 63 文字までなので、書き手の出力は必ず収まる。
 const MAX_ARITHMETIC_DIRECTIVE_BYTES: usize = 1024;
 
-/// 論理ダンプの `RESTORE ARITHMETIC FLOAT FOR ...` を、対象の `CREATE` 文まで溜める束（RECOVER-16・Issue #4647）。
+/// 型付きの計算（[`ExprArith::Typed`]）で作る定義の印の行の先頭（Issue #4647）。SQL の行コメントなので、`psql` へ流しても
+/// 定義の意味は変わらない。続く書式は指示の `RESTORE ARITHMETIC FLOAT FOR` の後ろと同じ。
+pub const TYPED_MARK_PREFIX: &str = "-- @typed ";
+
+/// 論理ダンプの `RESTORE ARITHMETIC FLOAT FOR ...` と [`TYPED_MARK_PREFIX`] の行を、対象の `CREATE` 文まで溜める束
+/// （RECOVER-16・Issue #4647）。
 ///
-/// wire-server の `dump-restore` が指示の枠ごとに [`Self::push`] し、直後の `CREATE` 文と一緒に
-/// `EngineCore::restore_definition` へ渡す。指示は SQL ではないので、SQL の入口へ流しても `42601` になる。
+/// wire-server の `dump-restore` が指示の枠ごとに [`Self::push`]、印の行ごとに [`Self::push_typed`] し、直後の
+/// `CREATE` 文と一緒に `EngineCore::restore_definition` へ渡す。指示は SQL ではないので、SQL の入口へ流しても
+/// `42601` になる。
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct ArithmeticDirectives {
-    targets: Vec<ArithTarget>,
+    targets: Vec<(ArithTarget, ExprArith)>,
 }
 
 impl fmt::Debug for ArithmeticDirectives {
@@ -192,26 +199,45 @@ impl fmt::Debug for ArithmeticDirectives {
 impl ArithmeticDirectives {
     /// 指示文 1 件を解析して足す。文法に合わないもの・`FLOAT` 以外の版・同じ対象の重複・件数か長さの超過は拒否する。
     pub fn push(&mut self, text: &str) -> Result<(), DirectiveError> {
+        // 書き手は印を指示の後ろへ並べる。
+        if self.targets.iter().any(|(_, a)| *a == ExprArith::Typed) {
+            return Err(DirectiveError);
+        }
+        self.push_parsed(text, parse_arithmetic, ExprArith::Float)
+    }
+
+    /// 印の 1 行（[`TYPED_MARK_PREFIX`] で始まり、改行を含まない）を解析して足す。拒否の条件は [`Self::push`] と同じ。
+    pub fn push_typed(&mut self, line: &str) -> Result<(), DirectiveError> {
+        self.push_parsed(line, parse_typed_mark, ExprArith::Typed)
+    }
+
+    fn push_parsed(
+        &mut self,
+        text: &str,
+        parse: fn(&str) -> Result<ArithTarget, DirectiveError>,
+        arith: ExprArith,
+    ) -> Result<(), DirectiveError> {
         if text.len() > MAX_ARITHMETIC_DIRECTIVE_BYTES
             || self.targets.len() >= MAX_ARITHMETIC_DIRECTIVES
         {
             return Err(DirectiveError);
         }
-        let target = parse_arithmetic(text)?;
-        if self.targets.contains(&target) {
+        let target = parse(text)?;
+        // 版が違っても、同じ定義を 2 回指すものは拒否する。
+        if self.targets.iter().any(|(t, _)| *t == target) {
             return Err(DirectiveError);
         }
-        self.targets.push(target);
+        self.targets.push((target, arith));
         Ok(())
     }
 
-    /// 対象の文を待っている指示が無いか。
+    /// 対象の文を待っている指示・印が無いか。
     pub fn is_empty(&self) -> bool {
         self.targets.is_empty()
     }
 
-    /// 溜めた指示の対象（重複は無い）。
-    pub(crate) fn targets(&self) -> &[ArithTarget] {
+    /// 溜めた指示・印の対象と、その計算の版（対象の重複は無い）。
+    pub(crate) fn targets(&self) -> &[(ArithTarget, ExprArith)] {
         &self.targets
     }
 }
@@ -411,8 +437,10 @@ pub(super) fn render_default_acl_init<E>(role: &str) -> Result<String, SchemaDdl
     ))
 }
 
-/// 倍精度で計算する定義の指示（Issue #4647）。版の語は `FLOAT` だけで、型付きの計算（`TYPED`）の指示は無い。
-pub(super) fn render_float_arithmetic<E>(
+/// 計算の版を運ぶ 1 件（Issue #4647）。倍精度の定義は復元専用の指示、型付きの計算の定義は印の行。指示の版の語は
+/// `FLOAT` だけで、型付きの計算（`TYPED`）の指示は無い。
+pub(super) fn render_arithmetic<E>(
+    arith: ExprArith,
     target: &ArithTarget,
 ) -> Result<String, SchemaDdlError<E>> {
     let target = match target {
@@ -428,7 +456,10 @@ pub(super) fn render_float_arithmetic<E>(
             rel_text::<E>(table)?
         ),
     };
-    Ok(format!("RESTORE ARITHMETIC FLOAT FOR {target}"))
+    Ok(match arith {
+        ExprArith::Float => format!("RESTORE ARITHMETIC FLOAT FOR {target}"),
+        ExprArith::Typed => format!("{TYPED_MARK_PREFIX}{target}"),
+    })
 }
 
 // ---- 解析 ----------------------------------------------------------------------------------
@@ -794,6 +825,23 @@ fn parse_arithmetic(text: &str) -> Result<ArithTarget, DirectiveError> {
     for w in [DIRECTIVE_KEYWORD, "ARITHMETIC", "FLOAT", "FOR"] {
         p.word(w)?;
     }
+    parse_arith_target(p)
+}
+
+/// 印の 1 行を解析する（[`ArithmeticDirectives::push_typed`]）。改行を含むものは 1 行ではないので拒否する。
+fn parse_typed_mark(line: &str) -> Result<ArithTarget, DirectiveError> {
+    let body = line
+        .strip_prefix(TYPED_MARK_PREFIX)
+        .filter(|b| !b.contains(['\n', '\r']))
+        .ok_or(DirectiveError)?;
+    parse_arith_target(Parser {
+        toks: tokenize(body)?,
+        pos: 0,
+    })
+}
+
+/// 指示の `FOR` の後ろ・印の先頭の後ろに共通の、対象の書式。
+fn parse_arith_target(mut p: Parser) -> Result<ArithTarget, DirectiveError> {
     let Some(Tok::Word(kind)) = p.next() else {
         return Err(DirectiveError);
     };
@@ -989,14 +1037,53 @@ mod tests {
     fn arithmetic_directives_round_trip_only_through_their_own_parser() {
         let mut all = ArithmeticDirectives::default();
         for t in arith_targets() {
-            let text = render_float_arithmetic::<E>(&t).unwrap();
+            let text = render_arithmetic::<E>(ExprArith::Float, &t).unwrap();
             assert!(parse_arithmetic(&text) == Ok(t), "{text}");
             assert!(parse(&text).is_err(), "{text}");
             all.push(&text).unwrap();
             assert!(all.push(&text).is_err(), "duplicate: {text}");
         }
-        assert!(all.targets() == arith_targets());
+        let float = arith_targets().into_iter().map(|t| (t, ExprArith::Float));
+        assert!(all.targets() == float.collect::<Vec<_>>());
         assert!(!format!("{all:?}").contains("ck"));
+    }
+
+    /// 型付きの計算の印も往復し、指示の入口では解析できない。同じ対象を指す指示と印、印の後ろの指示は拒否する。
+    #[test]
+    fn typed_marks_round_trip_and_follow_the_directives() {
+        let mut all = ArithmeticDirectives::default();
+        for t in arith_targets() {
+            let line = render_arithmetic::<E>(ExprArith::Typed, &t).unwrap();
+            let float = render_arithmetic::<E>(ExprArith::Float, &t).unwrap();
+            assert!(parse_typed_mark(&line) == Ok(t), "{line}");
+            assert!(parse(&line).is_err() && parse_arithmetic(&line).is_err());
+            assert!(parse_typed_mark(&float).is_err());
+            let mut both = ArithmeticDirectives::default();
+            both.push(&float).unwrap();
+            assert!(both.push_typed(&line).is_err(), "same target: {line}");
+            all.push_typed(&line).unwrap();
+            assert!(all.push_typed(&line).is_err(), "duplicate: {line}");
+        }
+        assert!(all
+            .push("RESTORE ARITHMETIC FLOAT FOR INDEX \"other\"")
+            .is_err());
+        for bad in [
+            "",
+            "-- @typed ",
+            "-- @typed",
+            "--@typed INDEX \"i\"",
+            "-- @typed INDEX i",
+            "-- @typed FLOAT FOR INDEX \"i\"",
+            "-- @typed CHECK \"c\"",
+            "-- @typed INDEX \"i\" \"j\"",
+            "-- @typed INDEX\n\"i\"",
+            "-- @typed FUNCTION \"f\"",
+        ] {
+            assert!(
+                ArithmeticDirectives::default().push_typed(bad).is_err(),
+                "must reject: {bad:?}"
+            );
+        }
     }
 
     #[test]

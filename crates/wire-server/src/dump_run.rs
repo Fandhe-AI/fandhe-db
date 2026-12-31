@@ -112,7 +112,10 @@ fn emit<W: std::io::Write>(
     item: &LogicalDumpItem<'_>,
 ) -> Result<(), FileError> {
     match item {
-        LogicalDumpItem::Schema(st) => w.statement(StmtKind::from_ddl(st.kind), st.sql),
+        LogicalDumpItem::Schema(st) => match StmtKind::from_ddl(st.kind) {
+            Some(kind) => w.statement(kind, st.sql),
+            None => w.typed_mark(st.sql),
+        },
         LogicalDumpItem::Data(d) => match d.part {
             TableDataPart::CopyHeader => w.copy_header(d.text),
             TableDataPart::CopyRow => w.copy_row(d.text),

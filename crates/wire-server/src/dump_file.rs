@@ -16,6 +16,7 @@
 
 use std::io::{BufRead, Read, Write};
 
+use engine::catalog::ddl_export::restore_directive::TYPED_MARK_PREFIX;
 use engine::catalog::ddl_export::DdlObjectKind;
 
 use crate::dump_opt::{DumpFormat, DumpParts, DumpScope};
@@ -39,9 +40,6 @@ pub const MAX_STATEMENT_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_COPY_LINE: usize = 64 * 1024 * 1024;
 /// 枠の見出し行の最大バイト数。
 const MAX_MARKER_LINE: usize = 128;
-/// 型付きの計算の定義の印（この版の書き手は出さず、読み手は拒否する。書式は
-/// `docs/design/logical-dump.md` §16。Issue #4647）。
-const TYPED_MARK_PREFIX: &str = "-- @typed ";
 /// 型付きの計算の印の行の最大バイト数。定義と表の名前を載せるので見出しより長い。
 const MAX_TYPED_MARK_LINE: usize = 1024;
 
@@ -67,8 +65,6 @@ pub enum FileError {
     Truncated,
     /// UTF-8 でない・NUL を含むなど、文として扱えない本文。
     BadText,
-    /// 型付きの計算の定義を含む（この版では復元できない。Issue #4647）。
-    TypedDefinition,
     /// 読み書きの I/O 失敗。
     Io(std::io::ErrorKind),
 }
@@ -88,9 +84,6 @@ impl FileError {
             FileError::TooLarge => "dump file contains an item larger than the supported limit",
             FileError::Truncated => "dump file is truncated",
             FileError::BadText => "dump file contains text that is not valid",
-            FileError::TypedDefinition => {
-                "dump file contains a definition that this version cannot restore"
-            }
             FileError::Io(_) => "failed to read or write the dump file",
         }
     }
@@ -147,9 +140,11 @@ pub enum StmtKind {
 }
 
 impl StmtKind {
-    /// `DdlObjectKind` から対応する種別へ。網羅 `match` で、型が増えたらコンパイルエラーになる。
-    pub fn from_ddl(kind: DdlObjectKind) -> Self {
-        match kind {
+    /// `DdlObjectKind` から対応する種別へ。枠を持たない印の行（[`FileWriter::typed_mark`]）は `None`。網羅 `match` で、
+    /// 型が増えたらコンパイルエラーになる。
+    pub fn from_ddl(kind: DdlObjectKind) -> Option<Self> {
+        Some(match kind {
+            DdlObjectKind::TypedMark => return None,
             DdlObjectKind::Schema => StmtKind::Schema,
             DdlObjectKind::Role => StmtKind::Role,
             DdlObjectKind::RoleMembership => StmtKind::RoleMembership,
@@ -171,7 +166,7 @@ impl StmtKind {
             DdlObjectKind::Owner => StmtKind::Owner,
             DdlObjectKind::DefaultPrivilege => StmtKind::DefaultPrivilege,
             DdlObjectKind::RoleBootstrap => StmtKind::RoleBootstrap,
-        }
+        })
     }
 
     /// 見出しに載せる語。
@@ -607,6 +602,18 @@ impl<W: Write> FileWriter<W> {
         Ok(())
     }
 
+    /// 型付きの計算の定義の印を 1 行で書く（Issue #4647）。書式に合わない行は書かない。
+    pub fn typed_mark(&mut self, line: &str) -> Result<(), FileError> {
+        if line.len() > MAX_TYPED_MARK_LINE {
+            return Err(FileError::TooLarge);
+        }
+        if !line.starts_with(TYPED_MARK_PREFIX) || line.contains(['\n', '\r', '\0']) {
+            return Err(FileError::BadText);
+        }
+        writeln!(self.out, "{line}")?;
+        Ok(())
+    }
+
     /// `COPY` の見出し文の枠を書く。続けて [`Self::copy_row`]・[`Self::copy_end`] を呼ぶ。
     pub fn copy_header(&mut self, sql: &str) -> Result<(), FileError> {
         check_text(sql)?;
@@ -666,6 +673,12 @@ pub enum Record {
         kind: StmtKind,
         /// 本文（`;` なし）。
         sql: String,
+    },
+    /// 型付きの計算の定義の印の行（先頭の [`TYPED_MARK_PREFIX`] を含む。Issue #4647）。中身の書式は
+    /// `ArithmeticDirectives::push_typed` が確かめる。
+    TypedMark {
+        /// 行の全体（改行なし）。
+        line: String,
     },
     /// `COPY` の見出し文。続けて [`FileReader::next_copy_line`] で行を読み切ること。
     CopyHeader {
@@ -802,9 +815,12 @@ impl<R: BufRead> FileReader<R> {
             Err(FileError::TooLarge) => return Err(FileError::BadFrame),
             Err(e) => return Err(e),
         }
-        // 型付きの計算の印は、黙って読み飛ばすと定義が別の計算で復元されるので、必ず拒否する（Issue #4647）。
+        // 前の形式には印が無い。前の版のバイナリと同じく、未知の見出しとして下で拒否する。
         if self.version == DumpVersion::V3 && self.line.starts_with(TYPED_MARK_PREFIX.as_bytes()) {
-            return Err(FileError::TypedDefinition);
+            let line = std::str::from_utf8(&self.line).map_err(|_| FileError::BadFrame)?;
+            return Ok(Some(Record::TypedMark {
+                line: line.to_string(),
+            }));
         }
         if self.line.len() > MAX_MARKER_LINE {
             return Err(FileError::BadFrame);
@@ -1131,9 +1147,9 @@ mod tests {
         }
     }
 
-    /// 計算の版の指示の枠は版 3 でだけ読み、型付きの計算の印はどの版でも拒否する（Issue #4647）。
+    /// 計算の版の指示の枠と型付きの計算の印は、版 3 でだけ読む（Issue #4647）。
     #[test]
-    fn arithmetic_frames_need_version_three_and_typed_marks_are_rejected() {
+    fn arithmetic_frames_and_typed_marks_need_version_three() {
         let mut w = FileWriter::begin(Vec::new(), &header()).expect("begin");
         w.statement(
             StmtKind::Arithmetic,
@@ -1147,16 +1163,29 @@ mod tests {
 
         let long = "x".repeat(MAX_MARKER_LINE);
         for mark in ["CHECK \"c\" ON TABLE \"t\"", "", long.as_str()] {
-            let line = format!("-- @typed {mark}\n-- @stmt");
-            let typed = v3.replacen("-- @stmt", &line, 1);
-            assert_eq!(
-                read_all(typed.as_bytes()),
-                Err(FileError::TypedDefinition),
-                "{mark}"
-            );
-            let old = typed.replacen(MAGIC, MAGIC_V2, 1);
+            let mut w = FileWriter::begin(Vec::new(), &header()).expect("begin");
+            let line = format!("-- @typed {mark}");
+            w.typed_mark(&line).expect("write");
+            let typed = w.finish().expect("finish");
+            let (mut r, _) = FileReader::open(&typed[..]).expect("open");
+            assert_eq!(r.next_record(), Ok(Some(Record::TypedMark { line })));
+            assert_eq!(r.next_record(), Ok(None));
+            let old = String::from_utf8(typed).expect("utf-8");
+            let old = old.replacen(MAGIC, MAGIC_V2, 1);
             assert_eq!(read_all(old.as_bytes()), Err(FileError::BadFrame), "{mark}");
         }
+        let mut w = FileWriter::begin(Vec::new(), &header()).expect("begin");
+        let too_long = format!("-- @typed {}", "x".repeat(MAX_TYPED_MARK_LINE));
+        for bad in [
+            "-- @typed a\nb",
+            "CHECK \"c\"",
+            "-- @stmt table 1",
+            &too_long,
+        ] {
+            assert!(w.typed_mark(bad).is_err(), "{bad:?}");
+        }
+        let oversized = v3.replacen("-- @stmt", &format!("{too_long}\n-- @stmt"), 1);
+        assert_eq!(read_all(oversized.as_bytes()), Err(FileError::BadFrame));
         let spaced = v3.replacen("-- @stmt", &format!("-- @stmt{}", " ".repeat(128)), 1);
         assert_eq!(read_all(spaced.as_bytes()), Err(FileError::BadFrame));
     }

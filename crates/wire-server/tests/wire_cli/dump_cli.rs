@@ -1055,6 +1055,15 @@ fn restore_rejects_loose_setval_and_alter_table() {
             "ALTER TABLE t NO FORCE ROW LEVEL SECURITY",
         ),
         (StmtKind::ForeignKey, "ALTER TABLE t DROP COLUMN b"),
+        // 枠の綴りの検査は通るが、式つきの定義を作る文（計算の版の照合を通らない。Issue #4647）。
+        (
+            StmtKind::ForeignKey,
+            "ALTER TABLE t ADD CONSTRAINT --c FOREIGN KEY\n c CHECK (id / 2 = 1)",
+        ),
+        (
+            StmtKind::RowSecurity,
+            "ALTER TABLE t/**/ADD/**/CHECK(id/2=1)-- ENABLE ROW LEVEL SECURITY",
+        ),
     ] {
         write_dump_with(&from, h(), |w| {
             w.statement(StmtKind::Table, T_SQL).expect("s");
@@ -1062,6 +1071,14 @@ fn restore_rejects_loose_setval_and_alter_table() {
         });
         assert_restore_rejected(&dir, &from, &[], 4, sql);
     }
+    write_dump_with(&from, h(), |w| {
+        w.statement(
+            StmtKind::Schema,
+            "CREATE SCHEMA s CREATE TABLE x (a INTEGER, CHECK (a / 2 = 1))",
+        )
+        .expect("s");
+    });
+    assert_restore_rejected(&dir, &from, &[], 4, "schema with elements");
 }
 
 /// マテリアライズド VIEW の枠（Issue #3097）。`CREATE ... WITH NO DATA` と `REFRESH "<名前>"` の厳密な形、

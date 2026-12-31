@@ -4,8 +4,9 @@
 //! 一貫した読み取りスナップショット上でカタログを走査し、オブジェクトを依存順の DDL 文として
 //! 1 文ずつシンクへ渡す（[`Storage::export_schema_ddl`]）。書き出す文は、復元専用の指示（`RESTORE ...`）を除き
 //! SQL 表層（`EngineCore::execute_sql_in_session`）がそのまま受理する形に限る。データ行の書き出しは範囲外。
-//! 式を持つ定義（`CHECK`・式索引・部分索引・ポリシー）は、計算の版の指示（[`DdlObjectKind::Arithmetic`]）に続けて出す。
-//! 版を保って戻すには、指示と文を一緒に `EngineCore::restore_definition` へ渡す（Issue #4647）。
+//! 式を持つ定義（`CHECK`・式索引・部分索引・ポリシー）は、計算の版の指示（[`DdlObjectKind::Arithmetic`]）か印
+//! （[`DdlObjectKind::TypedMark`]）に続けて出す。版を保って戻すには、それらと文を一緒に
+//! `EngineCore::restore_definition` へ渡す（Issue #4647）。
 //!
 //! - `PreData`（[`DdlSection`]）: スキーマ・ロール・ENUM・SEQUENCE・表・VIEW・マテリアライズド VIEW
 //!   （`WITH NO DATA`）・関数
@@ -41,7 +42,7 @@ use super::namespace::schema_names_for_tenant_in_txn;
 use super::{CatalogError, Storage};
 use crate::sql::udf_call::ExprArith;
 use quote::Namer;
-use restore_directive::{render_float_arithmetic, ArithTarget};
+use restore_directive::{render_arithmetic, ArithTarget};
 
 pub use data::{TableDataFormat, TableDataItem, TableDataPart, TableDataSummary};
 pub use restore_apply::RestoreDirectiveError;
@@ -118,6 +119,9 @@ pub enum DdlObjectKind {
     /// 続く `CREATE TABLE`・`CREATE INDEX`・`CREATE POLICY` が作る、倍精度で計算する定義の指示
     /// （`RESTORE ARITHMETIC FLOAT FOR ...`。SQL ではない。定義 1 件に 1 つで、対象の文の直前に出る。Issue #4647）。
     Arithmetic,
+    /// 続く `CREATE` 文が作る、型付きの計算の定義の印（`-- @typed ...` の 1 行。SQL の行コメント。定義 1 件に 1 つで、
+    /// [`Self::Arithmetic`] の後ろ、対象の文の直前に出る。Issue #4647）。
+    TypedMark,
     /// `CREATE TABLE`。
     Table,
     /// 外部キー制約（`ALTER TABLE ... ADD CONSTRAINT ... FOREIGN KEY`）。
@@ -335,24 +339,22 @@ fn classify_redb_table(name: &str) -> Option<RedbTableClass> {
     None
 }
 
-/// 式を持つ定義の計算の版の指示を、対象の文の直前に出す（Issue #4647）。型付きの計算の定義は、版を運ぶ書式がまだ
-/// 無いので全体を失敗させる（fail-closed。版を落として書かない）。
+/// 1 つの文が作る式を持つ定義の計算の版を、対象の文の直前に出す（Issue #4647）。倍精度の定義の指示を先に、型付きの計算の
+/// 定義の印を後に並べる。
 fn emit_arithmetic<E>(
     out: &mut Emitter<'_, E>,
     section: DdlSection,
-    arith: ExprArith,
-    target: &ArithTarget,
+    definitions: &[(ExprArith, ArithTarget)],
 ) -> Result<(), SchemaDdlError<E>> {
-    match arith {
-        ExprArith::Float => {
-            let sql = render_float_arithmetic(target)?;
-            out.emit(section, DdlObjectKind::Arithmetic, &sql)
+    for (arith, kind) in [
+        (ExprArith::Float, DdlObjectKind::Arithmetic),
+        (ExprArith::Typed, DdlObjectKind::TypedMark),
+    ] {
+        for (_, target) in definitions.iter().filter(|(a, _)| *a == arith) {
+            out.emit(section, kind, &render_arithmetic(arith, target)?)?;
         }
-        ExprArith::Typed => Err(unsupported(
-            "stored definition",
-            "typed arithmetic cannot be written to a dump",
-        )),
     }
+    Ok(())
 }
 
 /// シンクへ文を渡す出口（件数を数える）。
