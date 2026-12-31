@@ -253,7 +253,7 @@ fn the_statement_is_judged_against_the_definitions_after_the_rebuild() {
         ("DROP TABLE ux", INSERT, Err("42P01")),
         ("ALTER TABLE ux RENAME COLUMN v TO w", INSERT, Err("42703")),
         (
-            "DROP INDEX ux_half; DROP INDEX ux_part; ALTER TABLE ux ALTER COLUMN a2 TYPE TEXT",
+            "DROP INDEX ux_half; DROP INDEX ux_part; DROP INDEX ux_typed; ALTER TABLE ux ALTER COLUMN a2 TYPE TEXT",
             INSERT,
             Err("22000"),
         ),
@@ -722,6 +722,70 @@ fn a_partitioned_update_continues_after_the_rebuild() {
     assert_eq!(exec(&core, "t1", taken), Err("23505".to_string()));
     let old = "INSERT INTO ux (id, a2, k, v) VALUES (902, 7, 902, 'o')";
     exec(&core, "t1", old).expect("the old key is free");
+}
+
+/// 作り直しの間に行ポリシーが作り直され、計算の版が変わった場合（Issue #4647）。まだ 1 つもチャンクを終えていない文は、
+/// 新しいポリシーで最初から実行する。前の実行が終えたチャンクのあるジョブの再送は、計算を混ぜずに何も書かず `22023` に
+/// する。捨てたチャンクで見た版を、終えたチャンクの版と取り違えないことの確認。
+#[test]
+fn a_policy_recreated_during_the_rebuild_never_mixes_arithmetic() {
+    const POLICY: &str = "CREATE POLICY p ON ux USING (a2 / 2 <> 4)";
+    const SQL: &str =
+        "UPDATE ux SET k = k + 5000 WHERE id > 0 USING OPERATION_ID 'p1' PARTITIONED CHUNK 3";
+    let changed = |core: &EngineCore| {
+        let ctx = PolicyContext::with_visibilities("t1", [Visibility::Public, Visibility::Private])
+            .expect("valid tenant");
+        let mut session = SessionState::default();
+        session.allow_ddl();
+        let sql = "SELECT id FROM ux WHERE k > 5000 ORDER BY id LIMIT 100";
+        match core.execute_sql_in_session(&ctx, &mut session, sql) {
+            Ok(crate::sql::SqlOutcome::Query(q)) => q.rows.len(),
+            other => panic!("{other:?}"),
+        }
+    };
+    for resend in [false, true] {
+        let (_g, path) = stuck("uniq-resume-policy");
+        let core = limited(&path);
+        exec_float(&core, "t1", POLICY);
+        run_on(&core, &["ALTER TABLE ux ENABLE ROW LEVEL SECURITY"]);
+        run_on(&core, &["ALTER TABLE ux FORCE ROW LEVEL SECURITY"]);
+        if resend {
+            // 3 チャンク目（`id` = 7）で一意違反にし、2 チャンク分（6 行）を commit した記録を残す。
+            let taken = "INSERT INTO ux (id, a2, k, v) VALUES (950, 950, 5007, 'm')";
+            exec(&core, "t1", taken).expect("conflicting row");
+            assert_eq!(exec(&core, "t1", SQL), Err("VD001".to_string()));
+            assert_eq!(changed(&core), 7, "two chunks and the conflicting row");
+            exec(&core, "t1", "DELETE FROM ux WHERE id = 950").expect("remove");
+        }
+        drop(core);
+        if resend {
+            // 1 回目の実行が作り直した索引を消し、再送でも作り直しが要る状態にする。
+            delete_index_table(&path);
+        }
+
+        let core = limited(&path);
+        on_step(&core, |core, step| {
+            if step == 2 {
+                run_on(core, &["DROP POLICY p ON ux", POLICY]);
+            }
+        });
+        let result = exec(&core, "t1", SQL);
+        core.storage_handle().set_sync_hook(None);
+        if resend {
+            assert_eq!(result, Err("22023".to_string()));
+            assert_eq!(changed(&core), 6, "nothing more is written");
+        } else {
+            assert_eq!(result, Ok(()));
+            // 整数の計算では `a2` = 8・9 が見えない。倍精度なら 8 だけ。
+            assert_eq!(changed(&core), 38);
+        }
+    }
+}
+
+fn run_on(core: &EngineCore, statements: &[&str]) {
+    for sql in statements {
+        exec(core, "t1", sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
 }
 
 /// 明示 Tx の中では作り直せない大きさでも、`BEGIN` からの再試行のたびに 1 commit 分だけ進み、必ず通る。

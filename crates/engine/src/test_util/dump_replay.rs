@@ -2,11 +2,11 @@
 //! （RECOVER-16 のポインタ。Issue #3096・#4647）。
 //!
 //! 結合テスト（`tests/table_rls/main.rs`・`tests/sql_t40_up/main.rs`）が `#[path = ".../dump_replay.rs"] mod dump_replay;`
-//! で取り込む。wire-server の `dump-restore`（版 3 の形式）と同じ振り分けをする: 計算の版の指示は次の文まで溜め、
-//! 表・索引・ポリシーは `EngineCore::restore_definition` で指示と過不足なく照合し、ほかの `RESTORE` は
+//! で取り込む。wire-server の `dump-restore`（版 3 の形式）と同じ振り分けをする: 計算の版の指示・印は次の文まで溜め、
+//! 表・索引・ポリシーは `EngineCore::restore_definition` で指示・印と過不足なく照合し、ほかの `RESTORE` は
 //! `apply_restore_directive`、残りは通常の SQL の入口へ渡す。失敗はその場で panic する。
 
-use engine::catalog::ddl_export::restore_directive::ArithmeticDirectives;
+use engine::catalog::ddl_export::restore_directive::{ArithmeticDirectives, TYPED_MARK_PREFIX};
 use engine::core::{EngineCore, RestoredArithmetic};
 use engine::policy::PolicyContext;
 use engine::sql::mode::SessionState;
@@ -32,6 +32,12 @@ impl<'a> DumpReplay<'a> {
 
     /// 1 文を流す。
     pub fn apply(&mut self, sql: &str) {
+        if sql.starts_with(TYPED_MARK_PREFIX) {
+            self.pending
+                .push_typed(sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+            return;
+        }
         if sql.starts_with("RESTORE ARITHMETIC ") {
             self.pending
                 .push(sql)

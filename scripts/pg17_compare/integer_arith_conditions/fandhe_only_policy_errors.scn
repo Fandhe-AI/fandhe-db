@@ -1,0 +1,25 @@
+# 差として記録する形（受け皿 #4647）。ポリシーの式の評価が、文の対象でない行で失敗する場合。PG17 は主キーの索引や条件で
+# 先に絞るので成功し、本実装は主キーの等値の点取得のほかは、絞る前にポリシーを評価して `22003`・`22012` にする。
+# ゼロ除算の差は、整数の計算へ切り替える前から同じ。
+Q CREATE TABLE t (id int PRIMARY KEY, a int, k text)
+Q INSERT INTO t VALUES (1, 3, 'x'), (2, 2147483647, 'y')
+Q CREATE POLICY p ON t USING (a + 1 > 0)
+Q ALTER TABLE t ENABLE ROW LEVEL SECURITY
+@pg
+Q CREATE ROLE r NOLOGIN
+@pg
+Q GRANT SELECT, INSERT, UPDATE, DELETE ON t TO r
+@pg
+Q SET ROLE r
+Q! SELECT id FROM t WHERE id = 1
+Q! SELECT count(*) FROM t WHERE id = 1
+Q! SELECT id FROM t WHERE k = 'x'
+Q! UPDATE t SET k = 'z' WHERE id = 1
+@pg
+Q RESET ROLE
+Q ALTER POLICY p ON t USING (1 / (a - 2147483647) < 5)
+@pg
+Q SET ROLE r
+Q! SELECT count(*) FROM t WHERE id = 1
+Q! UPDATE t SET k = 'z' WHERE id = 1
+Q! DELETE FROM t WHERE id = 1

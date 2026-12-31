@@ -340,13 +340,15 @@ fn export_tables<E>(
             .map(|d| super::super::namespace::relation_name_part(&d.name).to_string())
             .collect();
         let sql = render_create_table(ctx, &key, &schema, seqs, &uniq_names)?;
+        let mut checks = Vec::with_capacity(schema.checks().len());
         for check in schema.checks() {
             let target = ArithTarget::Check {
                 name: check.name.clone(),
                 table: ctx.namer.rel::<E>(&key)?,
             };
-            emit_arithmetic(out, DdlSection::PreData, check.arith, &target)?;
+            checks.push((check.arith, target));
         }
+        emit_arithmetic(out, DdlSection::PreData, &checks)?;
         out.emit(DdlSection::PreData, DdlObjectKind::Table, &sql)?;
     }
     Ok(())
@@ -548,7 +550,7 @@ fn export_indexes<E>(ctx: &Ctx<'_>, out: &mut Emitter<'_, E>) -> Result<(), Sche
             let target = ArithTarget::Index {
                 name: super::super::namespace::relation_name_part(&def.name).to_string(),
             };
-            emit_arithmetic(out, DdlSection::PostData, arith, &target)?;
+            emit_arithmetic(out, DdlSection::PostData, &[(arith, target)])?;
         }
         out.emit(DdlSection::PostData, DdlObjectKind::Index, &sql)?;
     }

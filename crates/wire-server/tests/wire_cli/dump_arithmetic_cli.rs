@@ -1,4 +1,4 @@
-//! 式を持つ定義の計算の版が `dump` → `dump-restore` で保たれること、指示の欠け・余り・取り違えと知らない版を
+//! 式を持つ定義の計算の版が `dump` → `dump-restore` で保たれること、指示・印の欠け・余り・取り違えと知らない版を
 //! 拒否して何も公開しないこと、指示が通常の接続から使えないことの外形検証（RECOVER-16 のポインタ。Issue #4647。
 //! 書式は `docs/design/logical-dump.md` 第 16 節）。
 
@@ -10,7 +10,7 @@ use crate::dump_cli::{
 use std::path::PathBuf;
 use wire_server::dump_file::{MAGIC, MAGIC_V2};
 
-/// 式を持つ定義の全種類（`public` と SCHEMA 配下。1 つの表に複数の `CHECK`、一意・部分索引、両方の句を持つポリシー）。
+/// 以前の版で作った（倍精度で計算する）、式を持つ定義の全種類（`public` と SCHEMA 配下。1 つの表に複数の `CHECK`、一意・部分索引、両方の句を持つポリシー）。
 const SCHEMA: &[&str] = &[
     "CREATE SCHEMA app",
     "CREATE TABLE t (id BIGINT PRIMARY KEY, a INTEGER, b INTEGER, \
@@ -35,12 +35,38 @@ struct Fx {
 
 impl Fx {
     fn new(label: &str) -> Self {
+        Self::with_typed(label, &[])
+    }
+
+    /// 倍精度の定義に加えて、通常の SQL で `typed` を流した DB（新しい定義は型付きの計算になる）。
+    fn with_typed(label: &str, typed: &[&str]) -> Self {
         let fx = common::TempFixtureDir::new(label);
         let db = fx.db_path_str();
         {
             let core = engine::core::EngineCore::open(&db).expect("open db");
             let mut a = Direct::new(&core, "tenant-a");
             for sql in SCHEMA {
+                let defines = [
+                    "CREATE TABLE",
+                    "CREATE INDEX",
+                    "CREATE UNIQUE",
+                    "CREATE POLICY",
+                ]
+                .iter()
+                .any(|p| sql.starts_with(p));
+                if defines {
+                    // 版の記録が無いダンプの復元と同じ入口。新しく作る定義の既定の計算に依らず倍精度になる。
+                    let ctx = engine::policy::PolicyContext::new("tenant-a").expect("ctx");
+                    let mut session = engine::sql::mode::SessionState::default();
+                    session.allow_ddl();
+                    let source = engine::core::RestoredArithmetic::Unrecorded;
+                    core.restore_definition(&ctx, &mut session, sql, source)
+                        .unwrap_or_else(|e| panic!("{sql}: {e}"));
+                } else {
+                    a.exec(sql);
+                }
+            }
+            for sql in typed {
                 a.exec(sql);
             }
             // 別テナントが同じ共有の表に持つポリシーと、同名の SCHEMA・表。tenant-a のダンプには現れない。
@@ -199,7 +225,147 @@ fn partial_dumps_carry_the_directives_of_their_own_scope() {
     assert_redump_matches(&f.dump(&restored, "h2.sql", &args), &shared);
 }
 
-/// 指示の欠け・余り・取り違え・知らない版と、型付きの計算の印は、終了コード 4 で拒否して何も公開しない。
+/// 型付きの計算の印の行を、出現順に返す。
+fn marks(text: &str) -> Vec<&str> {
+    text.lines()
+        .filter(|l| l.starts_with("-- @typed "))
+        .collect()
+}
+
+/// 倍精度の定義と同じ DB に足す、型付きの計算の定義（同じ表の `CHECK`・一意の式索引・部分索引・ポリシー）。
+const TYPED: &[&str] = &[
+    "ALTER TABLE t ADD CONSTRAINT ck_new CHECK (a / 2 <> 7)",
+    "CREATE TABLE n (id BIGINT PRIMARY KEY, a INTEGER, CHECK (a / 2 <> 1))",
+    "CREATE UNIQUE INDEX un ON n ((a / 2))",
+    "CREATE INDEX ix_new ON app.t (id) WHERE a / 2 = 1",
+    "CREATE POLICY p_new ON app.t FOR SELECT USING (a / 2 >= 0)",
+    "INSERT INTO n (id, a) VALUES (1, 4)",
+];
+
+const EXPECTED_MARKS: &[&str] = &[
+    "-- @typed CHECK \"ck_new\" ON TABLE \"t\"",
+    "-- @typed CHECK \"n_check\" ON TABLE \"n\"",
+    "-- @typed INDEX \"un\"",
+    "-- @typed INDEX \"ix_new\"",
+    "-- @typed POLICY \"p_new\" ON TABLE \"app\".\"t\"",
+];
+
+/// 新しい定義は印を伴って書き出され、倍精度の定義と同じ表に並んでも、それぞれの計算のまま戻る。
+#[test]
+fn typed_and_float_definitions_round_trip_side_by_side() {
+    let f = Fx::with_typed("dump-arith-typed", TYPED);
+    let args = ["--tenant", "tenant-a"];
+    let text = f.dump(&f.db, "a.sql", &args);
+    let sorted = |v: Vec<&str>| {
+        let mut v: Vec<String> = v.into_iter().map(String::from).collect();
+        v.sort_unstable();
+        v
+    };
+    assert_eq!(sorted(directives(&text)), sorted(EXPECTED.to_vec()));
+    assert_eq!(sorted(marks(&text)), sorted(EXPECTED_MARKS.to_vec()));
+    // 印は対象の枠の見出しの直前に並ぶ（同じ表の指示の後ろ）。
+    for mark in EXPECTED_MARKS {
+        let (_, rest) = text.split_once(&format!("{mark}\n")).expect("mark");
+        let kind = match mark.split(' ').nth(2) {
+            Some("CHECK") => "-- @stmt table ",
+            Some("INDEX") => "-- @stmt index ",
+            _ => "-- @stmt policy ",
+        };
+        assert!(rest.starts_with(kind), "{mark}");
+    }
+    let restored = f.restore(&text, "restored");
+    assert_redump_matches(&f.dump(&restored, "again.sql", &args), &text);
+    assert_float_behaviour(&restored);
+    let core = engine::core::EngineCore::open(&restored).expect("open db");
+    let ctx = engine::policy::PolicyContext::new("tenant-a").expect("ctx");
+    let mut session = engine::sql::mode::SessionState::default();
+    for (sql, want) in [
+        // 整数の計算: 3 / 2 = 1、5 / 2 = 4 / 2 = 2、15 / 2 = 7。
+        ("INSERT INTO n (id, a) VALUES (2, 3)", "23514"),
+        ("INSERT INTO n (id, a) VALUES (3, 5)", "23505"),
+        ("INSERT INTO t (id, a, b) VALUES (9, 15, 9)", "23514"),
+    ] {
+        let got = core.execute_sql_in_session(&ctx, &mut session, sql);
+        assert_eq!(got.err().map(|e| e.wire_code()), Some(want), "{sql}");
+    }
+    drop(core);
+
+    // 型付きの定義だけの DB のダンプは、SQL ではない行を含まない。
+    let fx = common::TempFixtureDir::new("dump-arith-typed-only");
+    let db = fx.db_path_str();
+    {
+        let core = engine::core::EngineCore::open(&db).expect("open db");
+        let mut a = Direct::new(&core, "tenant-a");
+        a.exec("CREATE TABLE n (id BIGINT PRIMARY KEY, a INTEGER, CHECK (a / 2 <> 1))");
+        a.exec("CREATE INDEX i ON n ((a / 2))");
+    }
+    let out = s(&dir_of(&db).join("only.sql")).to_string();
+    let o = run(&dump_args(&db, &out, &["--shared-only"]));
+    assert_eq!(code(&o), Some(0), "{}", String::from_utf8_lossy(&o.stderr));
+    let only = read_text(&out);
+    assert_eq!(marks(&only).len(), 2);
+    assert!(!only.contains("RESTORE "), "{only}");
+}
+
+/// 印の欠け・重複・取り違え・指示との二重・置き場所の誤りは拒否する。見出しを前の版に替えた印も拒否する。
+#[test]
+fn mismatched_typed_marks_are_rejected_and_publish_nothing() {
+    let f = Fx::with_typed("dump-arith-typed-bad", TYPED);
+    let good = f.dump(&f.db, "a.sql", &["--tenant", "tenant-a"]);
+    let from = f.path("bad.sql");
+    let reject = |text: &str, needle: &str, why: &str| {
+        assert_ne!(text, good, "{why}: the edit must change the dump");
+        std::fs::write(&from, text).expect("write");
+        let err = assert_restore_rejected(&f.dir, &from, &[], 4, why);
+        assert!(err.contains(needle), "{why}: {err}");
+        for name in ["ck_new", "n_check", "p_new", "tenant-a"] {
+            assert!(!err.contains(name), "{why}: the message shows {name}");
+        }
+    };
+    let disallowed = "is not an allowed statement";
+    let malformed = "dump file is malformed";
+    for mark in EXPECTED_MARKS {
+        let line = format!("{mark}\n");
+        let target = mark.strip_prefix("-- @typed ").expect("mark");
+        let float = frame(&format!("RESTORE ARITHMETIC FLOAT FOR {target}"));
+        let put = |to: &str| good.replacen(&line, to, 1);
+        reject(&put(""), disallowed, "missing mark");
+        reject(
+            &put(&format!("{line}{line}")),
+            disallowed,
+            "duplicated mark",
+        );
+        reject(&put(&format!("{float}{line}")), disallowed, "both");
+        reject(
+            &put(&format!("{line}{float}")),
+            disallowed,
+            "both, reversed",
+        );
+        reject(&put("-- @typed INDEX \"zz\"\n"), disallowed, "wrong target");
+        reject(&put(&line.to_lowercase()), disallowed, "lower case");
+        reject(
+            &put(&line.replacen("-- @typed", "--@typed", 1)),
+            malformed,
+            "no space",
+        );
+        reject(
+            &put(&line.replacen("@typed", "@float", 1)),
+            malformed,
+            "unknown mark",
+        );
+    }
+    let check = format!("{}\n", EXPECTED_MARKS[0]);
+    for at in ["-- @stmt schema", "-- @copy", "-- end\n"] {
+        let text = good.replacen(at, &format!("{check}{at}"), 1);
+        reject(&text, disallowed, at);
+    }
+    let v2 = as_v2(&good);
+    assert!(directives(&v2).is_empty() && !marks(&v2).is_empty());
+    reject(&v2, malformed, "marks under a v2 header");
+    assert_no_temp_leftovers(&f.dir);
+}
+
+/// 指示の欠け・余り・取り違え・知らない版は、終了コード 4 で拒否して何も公開しない。
 // intentional: docs/design/logical-dump.md
 #[test]
 fn mismatched_and_unknown_versions_are_rejected_and_publish_nothing() {
@@ -217,7 +383,7 @@ fn mismatched_and_unknown_versions_are_rejected_and_publish_nothing() {
     };
     let disallowed = "is not an allowed statement";
     let malformed = "dump file is malformed";
-    // 1 件ずつ落とす・2 回書く・版の語を替える・印に置き換える。
+    // 1 件ずつ落とす・2 回書く・版の語を替える。
     for d in EXPECTED {
         let fr = frame(d);
         assert_eq!(good.matches(&fr).count(), 1, "{d}");
@@ -231,10 +397,6 @@ fn mismatched_and_unknown_versions_are_rejected_and_publish_nothing() {
             let other = frame(&d.replacen("FLOAT", word, 1));
             reject(&good.replacen(&fr, &other, 1), disallowed, word);
         }
-        let (_, target) = d.split_once(" FOR ").expect("target");
-        let mark = format!("-- @typed {target}\n");
-        let typed = "a definition that this version cannot restore";
-        reject(&good.replacen(&fr, &mark, 1), typed, "typed mark");
     }
     let check = frame(EXPECTED[0]);
     let index = frame(EXPECTED[4]);

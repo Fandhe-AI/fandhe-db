@@ -5056,6 +5056,21 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
   切り替え・関数の引数の種別・一覧）の受け皿は #4647。
 - 依存・`unsafe`・CI の変更なし。
 
+## Issue #4647: 新しい `CHECK`・索引・行ポリシーを整数の計算にする（TABLE-16・INDEX-10・INDEX-11・RLS-13・RECOVER-16 ポインタ）
+
+- 新しく作る定義と、式を指定した `ALTER POLICY` の版を `ExprArith::Typed` にした。関数の本体は倍精度のまま。以前の定義は
+  作り直すまで変わらない。
+- 版の記録: `CHECK` の行の 4 つ目の欄、索引の `v11`、ポリシーの blob 版 2。倍精度の記録のバイト列は変えていない。
+- ダンプ: 型付きの定義の直前に `-- @typed ...` を書き、復元は定義 1 件ずつ指示か印と照合する。`schema`・`foreign-key`・
+  `row-security` の枠は、解析済みの文の形で受理を決める。
+- 分割 DML は、途中・中断中に行ポリシーの版の組が変わったら続きを実行しない。
+- 索引を使う判定は、定義をその版で束縛した木と文の条件の比較のまま変えていない。
+- 照合: `scripts/pg17_compare/integer_arith_conditions/stored_definitions.scn`・`stored_policies.scn`。
+- 記録先: [stored-definition-arithmetic.md](stored-definition-arithmetic.md)・[logical-dump.md](logical-dump.md) §16・
+  [partitioned-dml.md](partitioned-dml.md)。残り（関数の引数の種別・版の一覧・作り直しの手順）の受け皿は #4647、大きい表の
+  索引の作り直しは #4661。
+- 依存・`unsafe`・CI の変更なし。
+
 ## Issue #4661: 一意キーの列の改名で索引を作り直さない（TABLE-16・TABLE-38・INDEX-9 ポインタ。一部）
 
 - `RENAME COLUMN` は `user_uniq` を消さず、改名前の署名と一致するマーカーだけを新しい署名へ付け替える。改名の前後の

@@ -237,7 +237,7 @@ pub(crate) fn execute_create_function_persistent(
         param_types,
         return_type,
         body,
-        ExprArith::NEW_STORED_DEFINITION,
+        ExprArith::NEW_FUNCTION_BODY,
         &|| precheck_catalog_capacity(storage, tenant_id, name, max_functions, false),
     )?;
     reject_session_local_dependency(session, &prepared.body)?;
@@ -291,7 +291,7 @@ pub(crate) fn execute_create_or_replace_function_persistent(
         param_types,
         return_type,
         body,
-        ExprArith::NEW_STORED_DEFINITION,
+        ExprArith::NEW_FUNCTION_BODY,
         &|| precheck_catalog_capacity(storage, tenant_id, name, max_functions, true),
     )?;
     reject_session_local_dependency(session, &prepared.body)?;
@@ -483,7 +483,7 @@ pub(crate) fn execute_create_routine_persistent(
         body_source: spec.body_source.to_string(),
         attrs: spec.attrs.clone(),
         standard_body: spec.standard_body,
-        arith: ExprArith::NEW_STORED_DEFINITION,
+        arith: ExprArith::NEW_FUNCTION_BODY,
     };
     if or_replace {
         // 関数間の循環は、標準形の依存辺について write txn 内で検査される（`replace_function_with_deps`）。
