@@ -208,7 +208,7 @@ fn statements_around_a_constant_join_never_read_the_words_as_columns() {
     let join = |t: &str, w: &str| {
         format!("SELECT a.id, a.s FROM {t} a JOIN hb b ON a.id = b.id WHERE {w}")
     };
-    let q = format!("(SELECT a.id, a.s, \"null\" FROM ha a JOIN hb b ON a.id = b.id WHERE true) q");
+    let q = "(SELECT a.id, a.s, \"null\" FROM ha a JOIN hb b ON a.id = b.id WHERE true) q";
     let mut sqls = vec![
         format!("SELECT id FROM {q} WHERE s = null"),
         format!("SELECT id, null FROM {q}"),
@@ -226,7 +226,7 @@ fn statements_around_a_constant_join_never_read_the_words_as_columns() {
         format!("SELECT id FROM {q} WHERE s <> null"),
         format!("SELECT id FROM {q} WHERE NOT (s = null)"),
         format!("SELECT id FROM {q} WHERE id = 9 OR s = null"),
-        format!("SELECT a.id AS null FROM ha a JOIN hb b ON a.id = b.id WHERE true"),
+        "SELECT a.id AS null FROM ha a JOIN hb b ON a.id = b.id WHERE true".to_string(),
         "SELECT id FROM (SELECT a.id AS i FROM hb a JOIN hb b ON a.id = b.id WHERE true) AS q (null)"
             .to_string(),
         format!("CREATE TABLE hx AS SELECT id FROM {q} WHERE s = null"),
@@ -761,29 +761,6 @@ fn enclosing_statements_never_read_the_words_as_columns() {
         &format!("{from} \"on\" = 'x' AND true AND (a.s = 'y' OR true)"),
     );
     assert!(out.starts_with("42703|"), "{out}");
-}
-
-fn zz_one(core: &EngineCore, setup: &[&str], sql: &str, extended: bool) -> String {
-    let mut session = session_for("alice");
-    session.allow_ddl();
-    let mut txn = core.new_session_transaction();
-    for q in ["BEGIN"].iter().chain(setup) {
-        let out = verdict(&core.execute_sql_in_txn(&ctx("alice"), &mut session, &mut txn, q));
-        if out.contains('|') {
-            return format!("setup {q}: {out}");
-        }
-    }
-    if !extended {
-        return verdict(&core.execute_sql_in_txn(&ctx("alice"), &mut session, &mut txn, sql));
-    }
-    let out = core.parse_sql_prepared(sql).and_then(|p| {
-        let p = std::sync::Arc::new(p);
-        let p = core.refresh_prepared_in_txn(&session, &txn, &p)?;
-        core.describe_prepared_in_txn(&session, &txn, &p)?;
-        let parsed = core.bind_prepared(&p, &[])?;
-        core.execute_prepared_in_txn(&ctx("alice"), &mut session, &mut txn, &p, &parsed)
-    });
-    verdict(&out)
 }
 
 /// 同じトランザクションの未確定の DDL で足した 3 語の列も、実行と同じ読み取り源で数える。
