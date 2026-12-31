@@ -47,6 +47,7 @@ use crate::sql::ddl::{
 };
 use crate::sql::lexer::{Keyword, Token};
 use crate::sql::mode::SessionState;
+use crate::storage::writer_use::WriterUse;
 
 /// 共有の本体（`create_materialized_view_body`・`refresh_materialized_view_body`）へ渡す、実体化対象の
 /// 文脈の出所。autocommit と Tx で第 2 の実装を作らずに、Tx だけ認可済みの文脈を要求するための型。
@@ -319,7 +320,7 @@ impl EngineCore {
         // 他の writer が commit できないため、write txn 開始時点のスナップショットと一致する。
         let write_txn = self
             .storage
-            .begin_write_txn()
+            .begin_write_txn_for(WriterUse::Statement)
             .map_err(crate::catalog::convert_storage_error)
             .map_err(map_create_matview_error)?;
         let prepared =
@@ -535,7 +536,7 @@ impl EngineCore {
         self.precheck_refresh(None, refresher, session, stmt)?;
         let write_txn = self
             .storage
-            .begin_write_txn()
+            .begin_write_txn_for(WriterUse::Statement)
             .map_err(crate::catalog::convert_storage_error)
             .map_err(map_refresh_matview_error)?;
         let authorized = self.authorize_refresh_in_txn(&write_txn, refresher, session, stmt)?;

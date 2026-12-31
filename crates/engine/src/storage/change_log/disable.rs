@@ -22,6 +22,7 @@
 use super::{
     CHANGE_LOG_TABLE, META_KEY_ARCHIVED_LSN, META_KEY_BASE_GENERATION, META_KEY_DB_ID, META_TABLE,
 };
+use crate::storage::writer_use::{InternalUse, WriterUse};
 use crate::storage::{Storage, StorageError};
 use redb::ReadableTable as _;
 
@@ -123,7 +124,7 @@ impl Storage {
     }
 
     fn disable_in_txn(&self, opts: &DisableOptions) -> Result<()> {
-        let txn = self.begin_write_txn()?;
+        let txn = self.begin_write_txn_for(WriterUse::Internal(InternalUse::FileAdmin))?;
         let (watermark, last) = {
             // 許可（clippy::disallowed_methods）: メタ表と本体表は記録範囲の例外（D3）で、捕捉の対象外。
             #[allow(clippy::disallowed_methods)]

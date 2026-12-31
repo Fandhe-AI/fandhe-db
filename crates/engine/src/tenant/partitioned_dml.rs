@@ -30,6 +30,7 @@ use crate::sql::parser::PartitionedDmlLimits;
 use crate::sql::privilege_gate::write::RelationPrivilegeRecheck;
 use crate::sql::row_policy::{PolicyAriths, PolicyCmd};
 use crate::storage::rowid::{split_row_key, RowId};
+use crate::storage::writer_use::WriterUse;
 
 /// 分割実行の正常終了。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -314,7 +315,9 @@ fn finalize_cancel(storage: &Storage, key: &JobKey<'_>) -> Result<(), TenantWrit
     if !has_running {
         return Ok(());
     }
-    let txn = storage.begin_write_txn().map_err(convert_write_txn_err)?;
+    let txn = storage
+        .begin_write_txn_for(WriterUse::Statement)
+        .map_err(convert_write_txn_err)?;
     partitioned_job::cancel_in_txn(&txn, key)
         .map_err(|e| TenantWriteError::LedgerCorrupted(e.into_storage_error()))?;
     crate::recovery::commit_boundary::commit(txn).map_err(TenantWriteError::from)
@@ -541,7 +544,7 @@ fn chunk_loop<E>(
         // 照合・走査・適用より前に、この txn から ACL を読んで判定する（拒否は commit 前なので副作用なし）。
         if let Some(recheck) = &hooks.privilege {
             recheck
-                .check_in_txn(&*write_txn, &[table.to_string()])
+                .check_named_in_txn(&*write_txn, &[table.to_string()])
                 .map_err(|()| PartitionedStopCause::InsufficientPrivilege)?;
         }
         // 保持時間は permit を得てから数える（待機時間を保持時間に含めない）。

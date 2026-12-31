@@ -11,6 +11,7 @@
 //!
 //! エラー文言は固定で、名前・パスワードハッシュ・テナントを含めない。
 
+use crate::storage::writer_use::{InternalUse, WriterUse};
 use std::fmt;
 
 use super::super::function::list_functions_in_source;
@@ -321,7 +322,7 @@ impl Storage {
         validate_tenant(tenant).map_err(|_| RestoreDirectiveError::Rejected)?;
         let directive = parse(text).map_err(|_| RestoreDirectiveError::Malformed)?;
         let txn = self
-            .begin_write_txn()
+            .begin_write_txn_for(WriterUse::Internal(InternalUse::FileAdmin))
             .map_err(|e| RestoreDirectiveError::from(super::super::convert_storage_error(e)))?;
         apply_in_txn(&txn, tenant, &directive)?;
         crate::recovery::commit_boundary::commit(txn)

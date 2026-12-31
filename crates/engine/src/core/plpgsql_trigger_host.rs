@@ -33,6 +33,7 @@ use crate::sql::allowlist::{
     DeleteStatement, SqlSurfaceError, Statement, ValidatedInsert, ValidatedUpdateForm,
 };
 use crate::sql::lexer::Token;
+use crate::sql::privilege_gate::writer_recheck::WriterRecheckScope;
 use crate::sql::SqlOutcome as CoreOutcome;
 use crate::trigger::call::{trigger_vars_from_call, TriggerCall, TriggerHost, TriggerOutcome};
 use crate::trigger::write_handle::TriggerWriteHandle;
@@ -670,6 +671,7 @@ impl CorePlHost<'_, '_> {
     pub(super) fn run_tokens_trigger(
         &mut self,
         tokens: Vec<Token>,
+        recheck: &WriterRecheckScope,
     ) -> Result<CoreOutcome, SqlSurfaceError> {
         let HostTxn::Trigger(backend) = &self.txn else {
             return Err(SqlSurfaceError::Internal {
@@ -709,6 +711,7 @@ impl CorePlHost<'_, '_> {
                         Some(crate::sql::privilege_gate::read::AclSource::Writer(
                             handle.write_txn(),
                         )),
+                        recheck,
                     )
                 });
             let parsed = parsed?;

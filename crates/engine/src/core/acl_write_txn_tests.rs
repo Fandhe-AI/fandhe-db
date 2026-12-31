@@ -144,14 +144,14 @@ pub(super) fn gate_in(
         &core.storage,
         tenant,
         who,
-        &tokens,
-        Some(&resolver),
+        &mut crate::sql::privilege_gate::read::GateTokens::new(tokens, Some(&resolver)),
         req,
         ParsedScope {
             acl_src: src,
             parsed_relations: parsed,
         },
     )
+    .map(drop)
 }
 
 pub(super) fn code(r: Result<(), SqlSurfaceError>) -> &'static str {

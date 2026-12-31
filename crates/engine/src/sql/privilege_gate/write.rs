@@ -28,16 +28,23 @@ use crate::sql::allowlist::{
     SqlSurfaceError, ValidatedInsert, ValidatedUpdateForm,
 };
 use crate::sql::cte::DmlStatement;
+use crate::sql::cursor::CursorStatement;
 use crate::sql::explain_analyze::ExplainAnalyzeDmlTarget;
 use crate::sql::explain_dml::ExplainDml;
 use crate::sql::lexer::Token;
 use crate::sql::mode::SessionState;
-use crate::sql::relation_name::SchemaResolver;
 use crate::storage::read_source::ReadSource;
 use crate::storage::Storage;
+use std::sync::Arc;
 
 use super::columns::{ColumnSpec, Want};
-use super::read::{evaluate_in_txn, gate_relation_names, require_relations_bits, ParsedScope};
+use super::read::{
+    evaluate_in_txn, gate_relation_names, read_wants, require_relations_bits, GateTokens,
+    ParsedScope, ReadRequirement,
+};
+use super::writer_recheck::{
+    AfterWriter, Evaluated, NotNeeded, PreparedDemand, RecordedRequirement,
+};
 use super::{check, Principal, PrivilegeTarget};
 
 /// 文の書き込み側の要求。`targets` は書き込み先 relation（キー）と必要ビット。文が参照する他の relation
@@ -470,28 +477,33 @@ fn check_unlooked(principal: &Principal, req: &WriteRequirement) -> Result<(), S
 }
 
 /// 文の書き込み先と参照先に必要な権限があるかを判定する（権限不足は `42501`）。`tokens` は構文解析へ
-/// 渡した字句列（名前解決前。`resolver` で修飾を解決してから走査する）。呼び出し元は構文解析の成功後に
-/// 呼ぶ。現在ロール未束縛・運用者権限のセッションは何もしない。
+/// 渡した字句列（名前解決前）。呼び出し元は構文解析の成功後に
+/// 呼ぶ。現在ロール未束縛・運用者権限のセッションは何もしない。判定した要求を返す（占有の後に判定し直すため。
+/// 判定しない主体・文と、自前で判定し直す文は `None`）。
 pub(crate) fn require_write_privileges(
     storage: &Storage,
     tenant: &str,
     session: &SessionState,
-    tokens: &[Token],
-    resolver: Option<SchemaResolver<'_>>,
+    tokens: &mut GateTokens<'_>,
     parsed: &ParsedSql,
     scope: ParsedScope<'_>,
-) -> Result<(), SqlSurfaceError> {
+) -> Result<Option<RecordedRequirement>, SqlSurfaceError> {
     let req = classify_write(parsed);
     if req.is_not_applicable() {
-        return Ok(());
+        return Ok(None);
     }
     let principal = Principal::from_session(session);
     if !principal.needs_acl_lookup() {
-        return check_unlooked(&principal, &req);
+        return check_unlooked(&principal, &req).map(|()| None);
     }
-    let mut resolved = tokens.to_vec();
-    crate::sql::relation_name::rewrite_relation_names_full(&mut resolved, resolver)?;
-    require_with_scope(storage, tenant, session, &req, &resolved, scope)
+    let resolved = tokens.resolved()?;
+    let parsed_relations = super::read::with_deferred(storage, session, &resolved, scope)?;
+    let demand = Demand::assemble(&req, &resolved, &parsed_relations);
+    demand.require(storage, tenant, &principal, &resolved, scope.acl_src)?;
+    if rechecked_by_itself(parsed) {
+        return Ok(None);
+    }
+    Ok(demand.record(principal, tenant, resolved))
 }
 
 /// [`require_write_privileges`] の、名前解決済みのトークン列を受け取る版（拡張クエリの Parse・Bind・
@@ -512,43 +524,255 @@ pub(crate) fn require_write_privileges_resolved(
     if !principal.needs_acl_lookup() {
         return check_unlooked(&principal, &req);
     }
-    require_with_scope(storage, tenant, session, &req, resolved_tokens, scope)
-}
-
-/// 候補（収集器の候補 ∪ 解析が直接解決した名前）から必要ビットを組み立てて ACL を照会する共通部。
-/// 書き込み先は解析が実在を確認した名前として扱い、照会の時点で見つからなければ拒否する（fail-closed。
-/// BEGIN 後の DROP でスナップショットの行を権限なしで書かせない）。
-fn require_with_scope(
-    storage: &Storage,
-    tenant: &str,
-    session: &SessionState,
-    req: &WriteRequirement,
-    resolved_tokens: &[Token],
-    scope: ParsedScope<'_>,
-) -> Result<(), SqlSurfaceError> {
-    let mut parsed_relations =
-        super::read::with_deferred(storage, session, resolved_tokens, scope)?;
-    let candidates = gate_relation_names(resolved_tokens, &parsed_relations);
-    for (t, _) in &req.targets {
-        if !parsed_relations.contains(t) {
-            parsed_relations.push(t.clone());
-        }
-    }
-    let mut wants = build_wants(req, &candidates);
-    // 書き込み先が読み取り側にも現れる文（自己参照の `INSERT ... SELECT`・`UPDATE ... FROM`・
-    // `DELETE ... USING`・サブクエリ）は、収集器の候補の数え引きに頼らず SELECT を必ず要求する。
-    for name in self_read_targets(req, resolved_tokens) {
-        wants.extend(Want::all(&name, PRIV_SELECT));
-    }
-    require_relations_bits(
+    let parsed_relations = super::read::with_deferred(storage, session, resolved_tokens, scope)?;
+    Demand::assemble(&req, resolved_tokens, &parsed_relations).require(
         storage,
         tenant,
-        &Principal::from_session(session),
-        &wants,
+        &principal,
         resolved_tokens,
         scope.acl_src,
-        &parsed_relations,
     )
+}
+
+/// 簡易クエリの文の、占有の後の判定。`read`・`write` は、解析時のゲートが実際に評価した要求で、`tokens` はその字句列。
+pub(crate) fn after_writer(
+    read: Option<RecordedRequirement>,
+    write: Option<RecordedRequirement>,
+    tenant: &str,
+    session: &SessionState,
+    tokens: &mut GateTokens<'_>,
+    parsed: &ParsedSql,
+) -> Result<AfterWriter, SqlSurfaceError> {
+    if let Some(requirement) = read.or(write) {
+        return Ok(AfterWriter::Check(requirement));
+    }
+    let reason = not_needed(session, parsed);
+    let schemas = if matches!(reason, NotNeeded::NoRelation) {
+        RecordedRequirement::schemas_only(
+            Principal::from_session(session),
+            tenant,
+            tokens.resolved()?,
+        )
+    } else {
+        None
+    };
+    Ok(AfterWriter::check_or(schemas, reason))
+}
+
+/// 準備済みの文の、占有の後の判定（Bind で判定したものと同じ要求）。ここでは判定も組み立てもしない。
+pub(crate) fn prepared_after_writer(
+    tenant: &str,
+    session: &SessionState,
+    resolved_tokens: &Arc<Vec<Token>>,
+    parsed: &ParsedSql,
+    parsed_relations: &Arc<Vec<String>>,
+) -> AfterWriter {
+    let demand = match super::read::classify(parsed) {
+        ReadRequirement::NotApplicable => {
+            let write = classify_write(parsed);
+            if write.is_not_applicable() || rechecked_by_itself(parsed) {
+                let reason = not_needed(session, parsed);
+                let schemas = matches!(reason, NotNeeded::NoRelation)
+                    .then(|| Principal::from_session(session))
+                    .and_then(|p| {
+                        RecordedRequirement::schemas_only(p, tenant, Arc::clone(resolved_tokens))
+                    });
+                return AfterWriter::check_or(schemas, reason);
+            }
+            PreparedDemand::Write(write)
+        }
+        read => PreparedDemand::Read(read),
+    };
+    AfterWriter::check_or(
+        RecordedRequirement::prepared(
+            Principal::from_session(session),
+            tenant,
+            demand,
+            Arc::clone(resolved_tokens),
+            Arc::clone(parsed_relations),
+        ),
+        NotNeeded::NoAclSubject,
+    )
+}
+
+impl PreparedDemand {
+    /// ゲートと同じ関数で要求を組み立てる。
+    pub(super) fn assemble(
+        &self,
+        tokens: Arc<Vec<Token>>,
+        parsed_relations: &[String],
+    ) -> Evaluated {
+        let demand = match self {
+            Self::Read(read) => Demand {
+                wants: read_wants(*read, &gate_relation_names(&tokens, parsed_relations)),
+                parsed_relations: parsed_relations.to_vec(),
+            },
+            Self::Write(write) => Demand::assemble(write, &tokens, parsed_relations),
+        };
+        Evaluated {
+            wants: demand.wants,
+            tokens,
+            parsed_relations: demand.parsed_relations,
+        }
+    }
+}
+
+/// ゲートが要求を返さなかった文の理由。ワイルドカード腕を置かず、文を足すとここを決めるまでコンパイルできない。
+fn not_needed(session: &SessionState, parsed: &ParsedSql) -> NotNeeded {
+    if !Principal::from_session(session).needs_acl_lookup() {
+        return NotNeeded::NoAclSubject;
+    }
+    if rechecked_by_itself(parsed) {
+        return NotNeeded::JudgedPerChunk;
+    }
+    match parsed {
+        ParsedSql::SessionRouted(r) if !r.is_persistent() => NotNeeded::TempOnly,
+        ParsedSql::SessionRouted(r) => not_needed(session, r.inner()),
+        ParsedSql::CreateTempTable(_) => NotNeeded::TempOnly,
+        ParsedSql::Partitioned(_) => NotNeeded::JobRecord,
+        ParsedSql::Do(_) => NotNeeded::JudgedPerStatement,
+        // `DECLARE` は読み取りのゲートが要求を返す。表を読まない `DECLARE` は、ほかの文と同じ理由にする。
+        ParsedSql::Cursor(CursorStatement::Declare { .. }) => NotNeeded::NoRelation,
+        ParsedSql::Cursor(_) => NotNeeded::OpenCursor,
+        ParsedSql::Statement(_)
+        | ParsedSql::LockingSelect(_)
+        | ParsedSql::Insert(_)
+        | ParsedSql::InsertSelect(_)
+        | ParsedSql::DataModifyingCte(_)
+        | ParsedSql::ViewInsert(_)
+        | ParsedSql::ViewDelete(_)
+        | ParsedSql::ViewUpdate(_)
+        | ParsedSql::Truncate(_)
+        | ParsedSql::Delete(_)
+        | ParsedSql::Update(_)
+        | ParsedSql::UpdateFrom(_)
+        | ParsedSql::DeleteUsing(_)
+        | ParsedSql::Merge(_)
+        | ParsedSql::ExplainInsert(_)
+        | ParsedSql::ExplainDml(_)
+        | ParsedSql::ExplainAnalyze(_)
+        | ParsedSql::ExplainAnalyzeDml(_)
+        | ParsedSql::ExplainJson(_)
+        | ParsedSql::ExplainVerbose(_)
+        | ParsedSql::Transaction(_)
+        | ParsedSql::SetTransaction(_)
+        | ParsedSql::SetConstraints(_)
+        | ParsedSql::SetRole(_)
+        | ParsedSql::DiscardAll
+        | ParsedSql::SequenceFunction(_) => NotNeeded::NoRelation,
+        ParsedSql::Copy(_)
+        | ParsedSql::Lock(_)
+        | ParsedSql::DropTable(_)
+        | ParsedSql::CreateTable(_)
+        | ParsedSql::AlterTable(_)
+        | ParsedSql::CreateView(_)
+        | ParsedSql::DropView(_)
+        | ParsedSql::DropMaterializedView(_)
+        | ParsedSql::CreateMaterializedView(_)
+        | ParsedSql::CreateTableAs(_)
+        | ParsedSql::RefreshMaterializedView(_)
+        | ParsedSql::CreateIndex(_)
+        | ParsedSql::DropIndex(_)
+        | ParsedSql::CreateType(_)
+        | ParsedSql::DropType(_)
+        | ParsedSql::CreateSequence(_)
+        | ParsedSql::DropSequence(_)
+        | ParsedSql::AlterSequence(_)
+        | ParsedSql::DropFunction(_)
+        | ParsedSql::CreateTrigger(_)
+        | ParsedSql::DropTrigger(_)
+        | ParsedSql::CreatePolicy(_)
+        | ParsedSql::AlterPolicy(_)
+        | ParsedSql::DropPolicy(_)
+        | ParsedSql::GrantRevoke(_)
+        | ParsedSql::AlterDefaultPrivileges(_)
+        | ParsedSql::CreateRole(_)
+        | ParsedSql::DropRole(_)
+        | ParsedSql::AlterRole(_)
+        | ParsedSql::CreateSchema(_)
+        | ParsedSql::DropSchema(_)
+        | ParsedSql::AlterSchema(_)
+        | ParsedSql::AlterOwner(_) => NotNeeded::JudgedInBody,
+    }
+}
+
+/// 占有のたびに自前で判定し直す文か。分割実行は、途中で拒否しても確定したチャンクの報告を保つため、チャンクの中で判定する
+/// （[`RelationPrivilegeRecheck`]）。
+fn rechecked_by_itself(parsed: &ParsedSql) -> bool {
+    match parsed {
+        ParsedSql::SessionRouted(routed) => rechecked_by_itself(routed.inner()),
+        ParsedSql::Update(ValidatedUpdateForm::Predicate(v)) => v.partitioned().is_some(),
+        ParsedSql::Delete(DeleteStatement::Predicate(v)) => v.partitioned().is_some(),
+        _ => false,
+    }
+}
+
+/// 1 文の要求。候補（収集器の候補 ∪ 解析が直接解決した名前）から必要ビットを組み立てる。
+struct Demand {
+    wants: Vec<Want>,
+    parsed_relations: Vec<String>,
+}
+
+impl Demand {
+    /// 書き込み先は解析が実在を確認した名前として扱い、照会の時点で見つからなければ拒否する（fail-closed。
+    /// BEGIN 後の DROP でスナップショットの行を権限なしで書かせない）。
+    fn assemble(
+        req: &WriteRequirement,
+        resolved_tokens: &[Token],
+        parsed_relations: &[String],
+    ) -> Self {
+        let candidates = gate_relation_names(resolved_tokens, parsed_relations);
+        let mut parsed_relations = parsed_relations.to_vec();
+        for (t, _) in &req.targets {
+            if !parsed_relations.contains(t) {
+                parsed_relations.push(t.clone());
+            }
+        }
+        let mut wants = build_wants(req, &candidates);
+        // 書き込み先が読み取り側にも現れる文（自己参照の `INSERT ... SELECT`・`UPDATE ... FROM`・
+        // `DELETE ... USING`・サブクエリ）は、収集器の候補の数え引きに頼らず SELECT を必ず要求する。
+        for name in self_read_targets(req, resolved_tokens) {
+            wants.extend(Want::all(&name, PRIV_SELECT));
+        }
+        Self {
+            wants,
+            parsed_relations,
+        }
+    }
+
+    fn require(
+        &self,
+        storage: &Storage,
+        tenant: &str,
+        principal: &Principal,
+        resolved_tokens: &[Token],
+        acl_src: super::read::AclSource<'_>,
+    ) -> Result<(), SqlSurfaceError> {
+        require_relations_bits(
+            storage,
+            tenant,
+            principal,
+            &self.wants,
+            resolved_tokens,
+            acl_src,
+            &self.parsed_relations,
+        )
+    }
+
+    fn record(
+        self,
+        principal: Principal,
+        tenant: &str,
+        resolved_tokens: Arc<Vec<Token>>,
+    ) -> Option<RecordedRequirement> {
+        RecordedRequirement::new(
+            principal,
+            tenant,
+            self.wants,
+            resolved_tokens,
+            self.parsed_relations,
+        )
+    }
 }
 
 /// 書き込み先 relation のうち、トークン列に「書き込み先の宣言として必要な回数」を超えて名前が現れるもの。
@@ -579,14 +803,14 @@ fn self_read_targets(req: &WriteRequirement, tokens: &[Token]) -> Vec<String> {
 
 /// 表名を直接受け取る入口（HTTP 表層の bound 書き込み API。Issue #1969）用。`table` は解決済みの relation
 /// キーで、`required_bits` は SQL 表層の同等の文と同じ関数（[`partitioned_update_bits`] 等）が決めた値。
-/// 現在ロール未束縛・運用者権限のセッションは何もしない。権限不足は固定文言の `42501`。
+/// 現在ロール未束縛・運用者権限のセッションは何もしない。権限不足は固定文言の `42501`。戻り値は、占有の後に判定し直す要求。
 pub(crate) fn require_table_write(
     storage: &Storage,
     tenant: &str,
     session: &SessionState,
     table: &str,
     required_bits: u16,
-) -> Result<(), SqlSurfaceError> {
+) -> Result<Option<RecordedRequirement>, SqlSurfaceError> {
     let principal = Principal::from_session(session);
     if !principal.needs_acl_lookup() {
         return check(
@@ -596,20 +820,25 @@ pub(crate) fn require_table_write(
                 granted_bits: 0,
             },
         )
-        .map(|_| ());
+        .map(|_| None);
     }
     // 呼び出し元が名前解決（`42P01`）を済ませた表なので、照会で見つからなければ解決後に DROP された
     // ものとして拒否する（fail-closed。DML の書き込み先と同じ規則）。
     // 束縛前後を問わず列は特定できないので、列で満たせるビットは全列への要求にする（厳しい側）。
+    let demand = Demand {
+        wants: Want::all(table, required_bits),
+        parsed_relations: vec![table.to_string()],
+    };
     require_relations_bits(
         storage,
         tenant,
         &principal,
-        &Want::all(table, required_bits),
+        &demand.wants,
         &[],
         super::read::AclSource::Latest,
-        &[table.to_string()],
-    )
+        &demand.parsed_relations,
+    )?;
+    Ok(demand.record(principal, tenant, Arc::default()))
 }
 
 /// 書き込み txn の内側で権限を再判定するための値（分割実行 DML のチャンクごとの再検査と、TRUNCATE の
@@ -651,6 +880,50 @@ impl RelationPrivilegeRecheck {
     pub(crate) fn with_columns(mut self, cols: ColumnSpec) -> Self {
         self.cols = cols;
         self
+    }
+
+    /// 占有を取った直後に判定し直す形にした、`table` への同じ要求（COPY の確定）。必要ビットが無ければ `None`。
+    pub(crate) fn recorded(&self, table: &str) -> Option<RecordedRequirement> {
+        RecordedRequirement::new(
+            self.principal,
+            &self.tenant,
+            Want::split(table, self.required_bits, self.cols.clone()),
+            Arc::default(),
+            vec![table.to_string()],
+        )
+    }
+
+    /// 文が名前を書いた `tables` について、SCHEMA の `USAGE` と必要ビットの両方があり、文が通した関数の `EXECUTE` も
+    /// 残っているか（分割実行のチャンクと COPY の commit 時。入口と同じ判定）。`TRUNCATE` の連鎖先のように名前を書いていない表は [`Self::check_in_txn`] を使う。
+    pub(crate) fn check_named_in_txn<R: ReadSource>(
+        &self,
+        src: &R,
+        tables: &[String],
+    ) -> Result<(), ()> {
+        use crate::catalog::namespace::RelationKey;
+        for table in tables {
+            let RelationKey::InSchema { schema_id, .. } =
+                RelationKey::parse(table).map_err(|_| ())?
+            else {
+                continue;
+            };
+            crate::sql::schema_privilege::check_schema_privilege_of_role(
+                self.principal.current_role_id(),
+                crate::catalog::privilege::PRIV_USAGE,
+                &|role| {
+                    crate::catalog::privilege::schema_privileges_in_txn(
+                        src,
+                        &self.tenant,
+                        schema_id,
+                        &[role],
+                    )
+                    .map_err(crate::catalog::table_lookup_error)
+                },
+            )
+            .map_err(|_| ())?;
+        }
+        self.check_in_txn(src, tables)?;
+        super::writer_recheck::refresh_functions_in_txn(src).map_err(|_| ())
     }
 
     /// `tables` のすべてに必要ビットがあるか。`Err(())` は権限不足、または照会失敗（fail-closed）。

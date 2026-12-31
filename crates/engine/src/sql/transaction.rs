@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 use crate::sql::allowlist::SqlSurfaceError;
 use crate::sql::lexer::{Keyword, Token};
 use crate::sql::mode::SessionState;
+use crate::storage::writer_use::WriterUse;
 
 /// `BEGIN`/`COMMIT`/`ROLLBACK`（別名 `START TRANSACTION`/`END`/`ABORT`。Issue #1930）の
 /// 種別（構造検証のみ。実行は [`SessionTransaction`] が担う）。契約は SQL-69・SQL-31 の
@@ -1868,9 +1869,9 @@ impl<'e> SessionTransaction<'e> {
                             }
                         }
                         let acquired = if acquire.is_nowait() {
-                            storage.begin_explicit_write_txn_nowait()
+                            storage.begin_explicit_write_txn_nowait_for(WriterUse::Statement)
                         } else {
-                            storage.begin_explicit_write_txn()
+                            storage.begin_explicit_write_txn_for(WriterUse::Statement)
                         };
                         let w = match acquired {
                             Ok(w) => w,
@@ -3512,9 +3513,13 @@ impl<'e> SessionTransaction<'e> {
                     );
                 }
                 let acquired = if acquire.is_nowait() {
-                    active.storage.begin_explicit_write_txn_nowait()
+                    active
+                        .storage
+                        .begin_explicit_write_txn_nowait_for(WriterUse::Statement)
                 } else {
-                    active.storage.begin_explicit_write_txn()
+                    active
+                        .storage
+                        .begin_explicit_write_txn_for(WriterUse::Statement)
                 };
                 let w = match acquired {
                     Ok(w) => w,
@@ -4439,6 +4444,10 @@ fn map_write_lock_err(e: crate::storage::StorageError) -> SqlSurfaceError {
     if is_write_lock_unavailable(&e) {
         // 待機中に文の期限が来ていたら `55P03` ではなく `57014`（#1953）。
         return crate::interrupt::lock_wait_error();
+    }
+    // 占有の後の権限の再判定（Issue #4675）の拒否は、`ROLLBACK TO` で戻れる元のエラーのまま返す。
+    if let Some(refusal) = crate::sql::privilege_gate::writer_recheck::take_refusal(&e) {
+        return refusal;
     }
     SqlSurfaceError::Internal {
         detail: "internal error".to_string(),

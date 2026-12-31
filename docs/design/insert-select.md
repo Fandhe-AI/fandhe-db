@@ -91,6 +91,8 @@ RLS-7・RLS-10・RECOVER-10・RECOVER-11）。
 - autocommit: 内側 SELECT は確定済みスナップショットで評価し、挿入は `WriteTarget::Autocommit`
   （既存の INSERT と同じ。DEFERRED の FK 検査を含む）で行う。全行を実体化してから書くため、自己参照
   （`INSERT INTO t SELECT ... FROM t`）でも挿入行を同じ文が読まない。
+  読む側の行ポリシーは、占有を取った直後に、評価したときと同じかを照合し、変わっていれば `40001` で拒否する
+  （Issue #4675。`privilege-check-paths.md` の「占有の後の再判定」節）。
 - 明示トランザクション: 共有 write txn を読み取り源にも書き込み先にも使う（自トランザクションの未 commit
   変更が見え、ROLLBACK で破棄される）。
 - 採らなかった案: autocommit で自前の write txn を開き `WriteTarget::InTxn` を渡す方式。`InTxn` は

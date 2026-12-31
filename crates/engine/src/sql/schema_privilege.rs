@@ -38,7 +38,17 @@ pub(crate) fn check_schema_privilege(
     needed: u16,
     lookup: &dyn Fn(u64) -> Result<u16, SqlSurfaceError>,
 ) -> Result<(), SqlSurfaceError> {
-    let Some(role) = acl_checked_principal(session) else {
+    check_schema_privilege_of_role(acl_checked_principal(session), needed, lookup)
+}
+
+/// [`check_schema_privilege`] の、判定する主体（[`acl_checked_principal`]）を先に求めた呼び出し元用。占有の後の
+/// 再判定（`privilege_gate`。Issue #4675）が、解析時の主体のまま判定するために使う。
+pub(crate) fn check_schema_privilege_of_role(
+    role: Option<u64>,
+    needed: u16,
+    lookup: &dyn Fn(u64) -> Result<u16, SqlSurfaceError>,
+) -> Result<(), SqlSurfaceError> {
+    let Some(role) = role else {
         return Ok(());
     };
     if lookup(role)? & needed == needed {

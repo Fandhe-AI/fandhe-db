@@ -22,6 +22,7 @@
 use crate::storage::change_log::CaptureWriteTxn as _;
 use std::fmt;
 use std::path::Path;
+use writer_use::{InternalUse, WriterUse};
 
 use redb::{ReadableDatabase, ReadableTable, TableDefinition};
 
@@ -52,6 +53,7 @@ pub(crate) mod table_image;
 pub(crate) mod table_listing;
 mod work_dir;
 pub(crate) mod writer_gate;
+pub(crate) mod writer_use;
 
 pub use stale_temp::{
     is_dump_restore_db_temp_name, is_dump_restore_work_dir_name, is_dump_temp_name,
@@ -1149,11 +1151,40 @@ impl Storage {
     /// [`Self::writer_gate`] を待機上限つきで取得し、返す [`GatedWriteTxn`] が
     /// commit/abort されるまで保持する（`redb` のライタが生きている間はゲートも
     /// 占有する。[`writer_gate`] モジュールドキュメント参照）。
-    pub(crate) fn begin_write_txn(&self) -> Result<GatedWriteTxn> {
+    ///
+    /// `writer_use` は、占有の直後に文の権限を判定し直すかを決める（[`writer_use`] モジュール参照）。
+    pub(crate) fn begin_write_txn_for(&self, writer_use: WriterUse) -> Result<GatedWriteTxn> {
         self.refuse_in_read_only_statement()?;
+        self.sync_before_writer(writer_use);
         let permit = self.acquire_writer_permit()?;
+        self.recheck_statement_privileges(writer_use)?;
         let txn = self.begin_write_txn_raw()?;
         self.wrap_gated(txn, permit)
+    }
+
+    /// 試験の下準備用の [`Self::begin_write_txn_for`]（本番のコードは目的を必ず渡す）。
+    #[cfg(test)]
+    pub(crate) fn begin_write_txn(&self) -> Result<GatedWriteTxn> {
+        self.begin_write_txn_for(WriterUse::Statement)
+    }
+
+    /// 文が占有を待ち始めることを試験へ知らせる（[`SyncPoint::WriterWaiting`](crate::test_sync)）。既定のビルドでは何もしない。
+    #[inline]
+    fn sync_before_writer(&self, _writer_use: WriterUse) {
+        #[cfg(feature = "test-sync-points")]
+        if !self.temp_scoped && matches!(_writer_use, WriterUse::Statement) {
+            self.sync_point(crate::test_sync::SyncPoint::WriterWaiting);
+        }
+    }
+
+    /// 占有を取った直後に、実行中の文の権限を最新の確定状態で判定し直す（SQL-40。Issue #4675。対象の範囲とエラーの
+    /// 扱いは [`crate::sql::privilege_gate::writer_recheck`]）。拒否なら占有はその場で返る。一時表専用の DB と、
+    /// 文の権限で動かない処理は対象外。
+    fn recheck_statement_privileges(&self, writer_use: WriterUse) -> Result<()> {
+        if self.temp_scoped || matches!(writer_use, WriterUse::Internal(_)) {
+            return Ok(());
+        }
+        crate::sql::privilege_gate::writer_recheck::check_acquired(&self.db)
     }
 
     /// 読み取り専用の文の実行中なら、ゲートを待つ前に書き込みを拒否する（SQL-38 の安全網。Issue #4627。
@@ -1319,7 +1350,7 @@ impl Storage {
         // 「有効にしていない起動」の拒否（`wrap_gated`）はこの保守 commit に課さない。
         let guard = std::mem::replace(&mut self.change_log_on_disk, false);
         let result: Result<change_log::ChangeLogState> = (|| {
-            let txn = self.begin_write_txn()?;
+            let txn = self.begin_write_txn_for(WriterUse::Internal(InternalUse::FileAdmin))?;
             let (state, wrote) = change_log::load_or_init_identity(&txn, limits, current)?;
             if wrote {
                 crate::recovery::commit_boundary::commit_maintenance(txn)?;
@@ -1369,7 +1400,7 @@ impl Storage {
         limit: change_log::backlog::UnarchivedLimit,
     ) -> Result<()> {
         if limit.max_bytes.is_some() {
-            let txn = self.begin_write_txn()?;
+            let txn = self.begin_write_txn_for(WriterUse::Internal(InternalUse::FileAdmin))?;
             change_log::backlog::recount_into(&txn)?;
             crate::recovery::commit_boundary::commit_maintenance(txn)?;
         }
@@ -1637,15 +1668,28 @@ impl Storage {
     /// 明示トランザクション（SQL-31・TASK-221）用の入口。ゲートの保持方針は
     /// autocommit（[`Self::begin_write_txn`]）と同一で、返す [`GatedWriteTxn`] を
     /// 呼び出し元が `COMMIT`/`ROLLBACK` まで保持する。
+    pub(crate) fn begin_explicit_write_txn_for(
+        &self,
+        writer_use: WriterUse,
+    ) -> Result<GatedWriteTxn> {
+        self.begin_write_txn_for(writer_use)
+    }
+
+    /// 試験の下準備用の [`Self::begin_explicit_write_txn_for`]。
+    #[cfg(test)]
     pub(crate) fn begin_explicit_write_txn(&self) -> Result<GatedWriteTxn> {
-        self.begin_write_txn()
+        self.begin_explicit_write_txn_for(WriterUse::Statement)
     }
 
     /// `LOCK TABLE ... NOWAIT`（SQL-38・Issue #1958）用の入口。ゲートを待たずに 1 回だけ取得を試み、
     /// 他者が保持していれば即座に `WriteLockTimeout`（`55P03`）を返す。取得後の扱いは
     /// [`Self::begin_explicit_write_txn`] と同一。
-    pub(crate) fn begin_explicit_write_txn_nowait(&self) -> Result<GatedWriteTxn> {
+    pub(crate) fn begin_explicit_write_txn_nowait_for(
+        &self,
+        writer_use: WriterUse,
+    ) -> Result<GatedWriteTxn> {
         self.refuse_in_read_only_statement()?;
+        self.sync_before_writer(writer_use);
         let permit = self
             .writer_gate
             .acquire(std::time::Duration::ZERO)
@@ -1655,11 +1699,18 @@ impl Storage {
                     StorageError::WriteTxnHeldByCurrentSession
                 }
             })?;
+        self.recheck_statement_privileges(writer_use)?;
         let txn = self.begin_write_txn_raw()?;
         self.wrap_gated(txn, permit)
     }
 
-    /// [`Storage::begin_write_txn`] の呼び出し回数（テスト専用）。全書き込み経路が
+    /// 試験の下準備用の [`Self::begin_explicit_write_txn_nowait_for`]。
+    #[cfg(test)]
+    pub(crate) fn begin_explicit_write_txn_nowait(&self) -> Result<GatedWriteTxn> {
+        self.begin_explicit_write_txn_nowait_for(WriterUse::Statement)
+    }
+
+    /// [`Storage::begin_write_txn_for`] の呼び出し回数（テスト専用）。全書き込み経路が
     /// choke point を経由していることの非 vacuous な証跡として使う。
     #[cfg(test)]
     pub(crate) fn write_txn_creations(&self) -> u64 {
@@ -1686,7 +1737,7 @@ impl Storage {
     /// [`Storage::begin_batch_write`] が返す [`crate::txn::BatchWriteTxn`] を使うこと。
     pub fn put(&self, id: u64, row: &RowInput<'_>) -> Result<()> {
         let encoded = encode_row(row)?;
-        let write_txn = self.begin_write_txn()?;
+        let write_txn = self.begin_write_txn_for(WriterUse::Statement)?;
         {
             let mut table = write_txn
                 .open_table_logged(ROWS_TABLE)
@@ -1714,7 +1765,7 @@ impl Storage {
         if rows.is_empty() {
             return Ok(());
         }
-        let write_txn = self.begin_write_txn()?;
+        let write_txn = self.begin_write_txn_for(WriterUse::Statement)?;
         {
             let mut table = write_txn
                 .open_table_logged(ROWS_TABLE)

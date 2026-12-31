@@ -36,6 +36,7 @@ use crate::catalog::{
 };
 use crate::row_codec::{scan_scalar_columns, ScalarRef};
 use crate::storage::read_source::ReadSource;
+use crate::storage::writer_use::{InternalUse, WriterUse};
 
 use super::{
     choose_implicit_sequence_name_in_txn, corrupt_may_own_id_sequence, create_sequence_in_txn,
@@ -391,7 +392,7 @@ impl Storage {
             ));
         }
         let write_txn = self
-            .begin_write_txn()
+            .begin_write_txn_for(WriterUse::Internal(InternalUse::OpenMigration))
             .map_err(crate::catalog::convert_storage_error)?;
         let outcome = assign_migrated_id_identity_in_txn(&write_txn, table)?;
         if matches!(outcome, MigratedIdIdentityOutcome::AlreadyAssigned { .. }) {

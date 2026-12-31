@@ -692,3 +692,164 @@ fn earlier_roles_that_change_the_grantor_are_left_to_the_real_check() {
         }
     }
 }
+
+/// 文を実行に載せる経路。
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Route {
+    Auto,
+    Txn,
+    /// 複数文の簡易クエリの暗黙 Tx。
+    Implicit,
+    /// Tx の外の拡張クエリ。Sync の区間の暗黙 Tx に載る文は載せる。
+    Prepared,
+    PreparedTxn,
+}
+
+fn route(core: &EngineCore, s: &mut SessionState, route: Route, sql: &str) -> String {
+    let c = ctx("t1");
+    let mut t = core.new_session_transaction();
+    let answer = (|| {
+        if matches!(route, Route::Txn | Route::PreparedTxn) {
+            core.execute_sql_in_txn(&c, s, &mut t, "BEGIN")?;
+        }
+        match route {
+            Route::Auto | Route::Txn => core.execute_sql_in_txn(&c, s, &mut t, sql)?,
+            Route::Implicit => {
+                core.begin_implicit_transaction_for(&mut t, s, &[sql, "SELECT 1"])?;
+                core.execute_sql_in_txn(&c, s, &mut t, sql)?;
+                let last = core.execute_sql_in_txn(&c, s, &mut t, "SELECT 1")?;
+                t.commit_implicit(s)?;
+                last
+            }
+            Route::Prepared | Route::PreparedTxn => {
+                let p = core.parse_sql_prepared_with_declared_in_txn(s, &t, sql, &[])?;
+                let p = core.refresh_prepared_in_txn(s, &t, &std::sync::Arc::new(p))?;
+                let parsed = core.bind_refreshed_in_txn(s, &t, &p, &[])?;
+                let in_section =
+                    route == Route::Prepared && EngineCore::sync_section_starts_with(s, &parsed);
+                if in_section {
+                    core.begin_sync_section_transaction(&mut t, &s.clone(), &parsed)?;
+                }
+                let done = core.execute_prepared_in_txn(&c, s, &mut t, &p, &parsed)?;
+                if in_section {
+                    t.commit_implicit(s)?;
+                }
+                done
+            }
+        };
+        if matches!(route, Route::Txn | Route::PreparedTxn) {
+            core.execute_sql_in_txn(&c, s, &mut t, "COMMIT")?;
+        }
+        Ok::<_, SqlSurfaceError>(())
+    })();
+    match answer {
+        Ok(()) => "ok".to_string(),
+        Err(e) => format!("{}: {e}", e.wire_code()),
+    }
+}
+
+/// どの種類の文をどの経路で流しても、占有の後の判定を決めないまま占有を取る形（`XX000` の固定文言の拒否）に当たらない。
+#[test]
+fn every_statement_kind_decides_its_recheck_on_every_route() {
+    let statements = [
+        "INSERT INTO t (id, n) VALUES (10, 1)",
+        "INSERT INTO t (id, n) VALUES (11, nextval('sq')) RETURNING n",
+        "INSERT INTO t (id, n) VALUES (10, 2) ON CONFLICT (id) DO UPDATE SET n = 2",
+        "INSERT INTO ins (id, n) SELECT id, n FROM t LIMIT 10",
+        "INSERT INTO vw (id, n) VALUES (12, 3)",
+        "INSERT INTO dflt (id) VALUES (1)",
+        "UPDATE t SET n = 5 WHERE id = 10",
+        "UPDATE t SET n = 5 WHERE n > 1",
+        "UPDATE t SET n = ins.n FROM ins WHERE t.id = ins.id",
+        "UPDATE vw SET n = 6 WHERE id = 12",
+        "DELETE FROM vw WHERE id = 12",
+        "DELETE FROM t USING ins WHERE t.id = ins.id AND t.id = 11",
+        "DELETE FROM t WHERE id = 99",
+        "MERGE INTO ins USING t ON ins.id = t.id WHEN MATCHED THEN UPDATE SET n = t.n",
+        "WITH x AS (INSERT INTO ins (id, n) VALUES (20, 1) RETURNING id) SELECT id FROM t",
+        "DELETE FROM ins WHERE id > 0 USING OPERATION_ID 'part' PARTITIONED CHUNK 1",
+        "SELECT id FROM t WHERE id = 1 FOR UPDATE",
+        "SELECT nextval('sq')",
+        "SELECT nextval('sq'), id FROM t",
+        "SELECT setval('sq', 9)",
+        "CREATE FUNCTION rf() RETURNS BIGINT LANGUAGE plpgsql AS \
+         $$ BEGIN UPDATE t SET n = 3 WHERE id = 1; RETURN nextval('sq'); END $$",
+        "SELECT rf()",
+        "SELECT id FROM t LIMIT 1",
+        "EXPLAIN ANALYZE UPDATE t SET n = 7 WHERE id = 1",
+        "EXPLAIN ANALYZE SELECT nextval('sq'), id FROM t",
+        "EXPLAIN ANALYZE INSERT INTO t (id, n) VALUES (13, 1)",
+        "DO $$ BEGIN UPDATE t SET n = 8 WHERE id = 1; PERFORM nextval('sq'); END $$",
+        "DECLARE c CURSOR FOR SELECT id FROM t",
+        "DECLARE h CURSOR WITH HOLD FOR SELECT id FROM t",
+        "LOCK TABLE t",
+        "SET CONSTRAINTS ALL IMMEDIATE",
+        "SET ROLE own",
+        "CREATE TEMP TABLE tmp (id BIGINT PRIMARY KEY)",
+        "TRUNCATE chi",
+        "CREATE TABLE made (id BIGINT PRIMARY KEY, n BIGINT)",
+        "CREATE TABLE copied AS SELECT id, n FROM t",
+        "ALTER TABLE made ADD COLUMN x BIGINT",
+        "ALTER TABLE made RENAME COLUMN x TO y",
+        "CREATE INDEX made_n ON made (n)",
+        "DROP INDEX made_n",
+        "CREATE TYPE mood AS ENUM ('a', 'b')",
+        "DROP TYPE mood",
+        "CREATE VIEW made_v AS SELECT id FROM made",
+        "DROP VIEW made_v",
+        "CREATE MATERIALIZED VIEW made_m AS SELECT id FROM made",
+        "REFRESH MATERIALIZED VIEW made_m",
+        "DROP MATERIALIZED VIEW made_m",
+        "CREATE SEQUENCE made_s",
+        "ALTER SEQUENCE made_s INCREMENT BY 2",
+        "DROP SEQUENCE made_s",
+        "CREATE FUNCTION made_f(a BIGINT) RETURNS BIGINT LANGUAGE sql AS 'SELECT a'",
+        "DROP FUNCTION made_f",
+        "CREATE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN UPDATE t SET n = 1 WHERE id = 1; RETURN NEW; END $$",
+        "CREATE TRIGGER tr BEFORE INSERT ON s1.t FOR EACH ROW EXECUTE FUNCTION tf()",
+        "INSERT INTO s1.t (id) VALUES (1)",
+        "DROP TRIGGER tr ON s1.t",
+        "CREATE POLICY p ON made FOR SELECT USING (n > 0)",
+        "ALTER POLICY p ON made USING (n > 1)",
+        "DROP POLICY p ON made",
+        "GRANT SELECT ON made TO plain",
+        "REVOKE SELECT ON made FROM plain",
+        "ALTER DEFAULT PRIVILEGES FOR ROLE own GRANT SELECT ON TABLES TO plain",
+        "CREATE ROLE made_r",
+        "ALTER ROLE made_r CONNECTION LIMIT 3",
+        "DROP ROLE made_r",
+        "CREATE SCHEMA made_c",
+        "ALTER SCHEMA made_c RENAME TO made_d",
+        "DROP SCHEMA made_d",
+        "ALTER TABLE made OWNER TO own",
+        "DROP TABLE made",
+        "DISCARD ALL",
+    ];
+    let mut bad = Vec::new();
+    for r in [
+        Route::Auto,
+        Route::Txn,
+        Route::Implicit,
+        Route::Prepared,
+        Route::PreparedTxn,
+    ] {
+        let (core, _g) = new_core("sql40-recheck-decided");
+        let core = core.with_ledger_mode(LedgerMode::Optional);
+        world(&core);
+        let mut s = bound("t1", OWN, true);
+        let mut refused = Vec::new();
+        for sql in statements {
+            let got = route(&core, &mut s, r, sql);
+            if got != "ok" {
+                refused.push(format!("{sql}: {got}"));
+            }
+            if got.starts_with("XX000") || got.contains("were not decided") {
+                bad.push(format!("{r:?} {sql}: {got}"));
+            }
+        }
+        // 経路ごとに使えない文（Tx の中の `DISCARD ALL` など）だけが、本来のエラーになる。
+        assert!(refused.len() <= 6, "{r:?}:\n{}", refused.join("\n"));
+    }
+    assert!(bad.is_empty(), "{} wrong:\n{}", bad.len(), bad.join("\n"));
+}

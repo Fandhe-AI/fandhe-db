@@ -51,6 +51,7 @@ use crate::sql::exec::{Cell, ColumnMeta, QueryResult};
 use crate::sql::lexer::{self, Keyword, Token};
 use crate::sql::mode::SessionState;
 use crate::sql::name_match::{find_name, NameMatch};
+use crate::sql::privilege_gate::writer_recheck::WriterRecheckScope;
 use crate::sql::routine_fold::RoutineBodyScope;
 use crate::sql::transaction::{SessionTransaction, TransactionStatus, TxnReadSource};
 use crate::sql::udf_call::{RoutineDefinition, RoutineReturn};
@@ -447,9 +448,21 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
     /// 許可リスト解析 → 文種・書き込みのゲート → 既存の実行本体、の順で 1 文を実行する。トリガ発火文脈
     /// （[`HostTxn::Trigger`]）は `core::plpgsql_trigger_host` の文種ゲート付きの経路へ回す（Issue #3184）。
     fn run_tokens(&mut self, tokens: Vec<Token>) -> Result<CoreOutcome, SqlSurfaceError> {
-        if matches!(self.txn, HostTxn::Trigger(_)) {
-            return self.run_tokens_trigger(tokens);
-        }
+        WriterRecheckScope::run(|recheck| {
+            if matches!(self.txn, HostTxn::Trigger(_)) {
+                self.run_tokens_trigger(tokens, recheck)
+            } else {
+                self.run_tokens_in_session(tokens, recheck)
+            }
+        })
+    }
+
+    /// [`Self::run_tokens`] の、セッションの Tx で実行する側。
+    fn run_tokens_in_session(
+        &mut self,
+        tokens: Vec<Token>,
+        recheck: &WriterRecheckScope,
+    ) -> Result<CoreOutcome, SqlSurfaceError> {
         let HostTxn::Session(txn) = &mut self.txn else {
             return Err(internal("PL/pgSQL host backend changed during a statement"));
         };
@@ -478,6 +491,7 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
                 // それ以外は従来どおり確定済みカタログ（意図的な拒否）。
                 super::txn_ddl::renamed_acl_writer(txn)
                     .map(crate::sql::privilege_gate::read::AclSource::Writer),
+                recheck,
             )?
         };
         if let ParsedSql::SetConstraints(v) = &parsed {
