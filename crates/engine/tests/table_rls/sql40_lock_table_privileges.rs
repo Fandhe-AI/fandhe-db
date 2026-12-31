@@ -367,6 +367,56 @@ fn unbound_sessions_and_operators_are_not_restricted() {
     }
 }
 
+/// `SET ROLE` の間の運用者は、切り替え先のロールの権限で判定する（Issue #4676）。`RESET ROLE`・`ROLLBACK TO` で戻る。運用者が
+/// 所有するビューの本文は、所有者本人の間だけ運用者の権限で通る。占有の前後の一致は `sql4676_set_role_writer_precheck.rs`。
+#[test]
+fn switched_operators_are_checked_as_the_target_role() {
+    let (core, _g) = new_core("sql40-lock-set-role");
+    world(&core);
+    let op = || bound("t1", id("nobody"), true);
+    for sql in [
+        "GRANT r_select, r_update, colsel TO nobody WITH INHERIT FALSE",
+        "CREATE VIEW op_view AS SELECT id FROM t",
+        "GRANT ALL ON op_view TO r_update",
+    ] {
+        ok(&core, "t1", &mut op(), sql);
+    }
+    let cases = [
+        ("r_select", "LOCK TABLE t", "42501"),
+        ("r_select", "LOCK TABLE t IN ACCESS SHARE MODE", "ok"),
+        ("r_select", "LOCK TABLE v IN ROW SHARE MODE", "42501"),
+        ("r_update", "LOCK TABLE t, v", "ok"),
+        ("r_update", "LOCK TABLE other", "42501"),
+        ("r_update", "LOCK TABLE op_view", "42501"),
+        ("colsel", "LOCK TABLE t IN ACCESS SHARE MODE", "42501"),
+    ];
+    for (role, sql, want) in cases {
+        assert_eq!(lock_as(&core, role, sql), want, "direct {role} {sql}");
+        let set = format!("SET ROLE {role}");
+        for inside in [false, true] {
+            let mut s = op();
+            let mut t = core.new_session_transaction();
+            let mut step = |sql: &str| tx(&core, "t1", &mut s, &mut t, sql);
+            if !inside {
+                assert_eq!(step(&set), "ok", "{set}");
+            }
+            assert_eq!(step("BEGIN"), "ok");
+            assert_eq!(step("SAVEPOINT a"), "ok");
+            if inside {
+                assert_eq!(step(&set), "ok", "{set}");
+            }
+            let got = step(sql);
+            assert!(got.starts_with(want), "inside={inside} {role} {sql}: {got}");
+            assert_eq!(step("ROLLBACK TO a"), "ok");
+            if !inside {
+                assert_eq!(step("RESET ROLE"), "ok");
+            }
+            assert_eq!(step(sql), "ok", "inside={inside} back from {role}: {sql}");
+            assert_eq!(step("ROLLBACK"), "ok");
+        }
+    }
+}
+
 /// 別テナントが占有している間も、拒否の応答（文言まで）は空いているときと同じで `55P03` にならない。失敗した Tx の中の
 /// `25P02`・Tx の外の `25P01` は権限より先。
 #[test]

@@ -298,7 +298,8 @@ SQL-38・SQL-40 ポインタ。判定は `sql/privilege_gate/lock.rs` の `check
 | `ROW SHARE`・`ROW EXCLUSIVE` | `INSERT`・`UPDATE`・`DELETE`・`TRUNCATE`・`MAINTAIN` |
 | `SHARE UPDATE EXCLUSIVE`・`SHARE`・`SHARE ROW EXCLUSIVE`・`EXCLUSIVE`・`ACCESS EXCLUSIVE`（既定） | `UPDATE`・`DELETE`・`TRUNCATE`・`MAINTAIN` |
 
-- 所有者・所有者の権限を継承するロール・初期ロール・運用者は、どのモードも取れる。列だけの付与・`REFERENCES`・`TRIGGER` は
+- 所有者・所有者の権限を継承するロール・初期ロール・運用者は、どのモードも取れる（初期ロールと運用者は、`SET ROLE` の間は
+  切り替え先のロールで判定する。Issue #4676）。列だけの付与・`REFERENCES`・`TRIGGER` は
   数えない。束縛の無い主体は、ほかの文と同じく判定しない。
 - 対象は書かれた順に 1 つずつ、存在 → 種別 → 権限の順で判定し、最初の拒否で止まる。matview・索引は権限に関係なく `42809`。
 - ビューも対象にできる（以前は `42809`）。ビュー自身を実行者の権限で、本文が読む表・ビューをそのビューの所有者の権限で、

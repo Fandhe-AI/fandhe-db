@@ -26,6 +26,14 @@ const DENIED_IN_BODY: &[&str] = &[
     "SELECT setval('sq', 5)",
 ];
 
+/// 明示 Tx の中だけで受理される文（Issue #4675。モードごとの権限の表は `sql40_lock_table_privileges.rs`）。
+const DENIED_LOCKS: &[&str] = &[
+    "LOCK TABLE secret",
+    "LOCK TABLE secret IN ACCESS SHARE MODE",
+    "LOCK TABLE v",
+    "LOCK TABLE own_w, secret",
+];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Writer {
     Free,
@@ -124,7 +132,7 @@ fn assert_none(bad: &[String]) {
 fn both_checks_deny_a_switched_operator_with_the_same_answer() {
     let (core, _g) = fixture("sql4676-writer-denied");
     let mut bad = Vec::new();
-    for sql in statements() {
+    for sql in statements().chain(DENIED_LOCKS.iter().copied()) {
         for extended in [false, true] {
             // SCHEMA の中の表では、簡易と拡張で `42501` の文言が違う。基準はプロトコルごとに取る。
             let mut low = direct("t1", LOW);
@@ -164,7 +172,7 @@ fn both_checks_answer_like_the_operator_after_switching_back_in_a_transaction() 
     let (core, _g) = fixture("sql4676-writer-back");
     let mut bad = Vec::new();
     let mut waited = 0;
-    for sql in statements() {
+    for sql in statements().chain(DENIED_LOCKS.iter().copied()) {
         for writer in [Writer::Free, Writer::OtherTenant, Writer::Own] {
             for extended in [false, true] {
                 let mut op = bound("t1", OP, true);
