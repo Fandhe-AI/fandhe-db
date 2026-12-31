@@ -21,6 +21,7 @@ mod dump_cli;
 mod dump_restore_generation_cli;
 mod dump_roundtrip_cli;
 mod dump_users_cli;
+mod dump_word_names;
 mod incremental_backup_cli;
 mod incremental_backup_socket_cli;
 mod oid_floor_cli;

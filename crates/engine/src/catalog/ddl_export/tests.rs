@@ -1,7 +1,7 @@
 //! 書き出しのクォート・分類・内部キー変換の単体テスト（RECOVER-16 (1)。親: [`super`]）。
 //! カタログ全体の往復は `tests/table_rls/logical_dump_schema.rs` が検査する。
 
-use super::quote::{bare_ident, ident, literal, Namer};
+use super::quote::{bare_qualified, ident, literal, quote_legacy_bool_columns, Namer};
 use super::table::matview_body_for_restore;
 use super::*;
 use crate::test_util::temp_db::{unique_db_path, CleanupGuard};
@@ -28,17 +28,51 @@ fn identifiers_are_always_double_quoted() {
 #[test]
 // intentional: docs/design/datetime-scalar-functions.md
 fn identifiers_the_lexer_cannot_read_back_are_refused() {
-    // 二重引用符・空白・記号・予約語・引用すると意味が変わる語は、連結せず拒否する。
+    // 二重引用符・空白・記号・予約語は、連結せず拒否する。
     for bad in [
-        "a\"b", "a b", "a-b", "", "a.b", "a;b", "select", "ORDER", "null", "Default", "true",
-        "a\0b", "1abc", "名前",
+        "a\"b", "a b", "a-b", "", "a.b", "a;b", "select", "ORDER", "a\0b", "1abc", "名前",
     ] {
         assert_eq!(
             unsupported_kind(ident::<Infallible>(bad)),
             "identifier",
             "{bad:?}"
         );
-        assert!(bare_ident::<Infallible>(bad).is_err(), "{bad:?}");
+        assert!(bare_qualified::<Infallible>(bad, "t").is_err(), "{bad:?}");
+        assert!(bare_qualified::<Infallible>("app", bad).is_err(), "{bad:?}");
+    }
+}
+
+/// 真偽の定数・`NULL` 等と同じ綴りの名前は、引用すれば名前として読み戻せる（Issue #4620）。SCHEMA の中では、
+/// `CREATE` が拒否する語だけを、その語を示して拒否する。復元できないダンプを書かないための拒否で、fail-closed の弁。
+#[test]
+// intentional: docs/design/logical-dump.md
+fn literal_words_are_exported_as_names() {
+    for name in ["null", "Default", "true", "FALSE", "array"] {
+        assert_eq!(
+            ident::<Infallible>(name).expect("ident"),
+            format!("\"{name}\"")
+        );
+        assert_eq!(
+            bare_qualified::<Infallible>(name, "t").expect("schema"),
+            format!("{name}.t")
+        );
+    }
+    assert_eq!(
+        bare_qualified::<Infallible>("app", "true").expect("name"),
+        "app.true"
+    );
+    for (name, word) in [("null", "NULL"), ("Default", "DEFAULT"), ("copy", "COPY")] {
+        match bare_qualified::<Infallible>("app", name) {
+            Err(SchemaDdlError::Unsupported(u)) => {
+                assert_eq!(u.kind, "schema-scoped name");
+                assert!(
+                    u.reason.contains(&format!("SQL word {word},")),
+                    "{}",
+                    u.reason
+                );
+            }
+            other => panic!("expected Unsupported, got {other:?}"),
+        }
     }
 }
 
@@ -116,6 +150,78 @@ fn internal_keys_in_stored_bodies_become_qualified_names() {
     // 他テナントの内部 ID・壊れたキーは戻せない。
     for bad in ["SELECT a FROM \"#9.items\"", "SELECT a FROM \"#7.items"] {
         assert!(n.externalize::<Infallible>("view", bad).is_err(), "{bad}");
+    }
+}
+
+/// 以前の版は列 `"true"`・`"false"` を引用なしで保存した。裸のまま書くと復元先で真偽の定数になり、ポリシーや
+/// ビューの条件が黙って変わるので、今の版が列と読む語だけを引用して書く（Issue #4620）。
+#[test]
+fn legacy_bool_columns_are_quoted_and_literals_are_kept() {
+    use crate::sql::lexer::StoredText::{Check, Expression, ViewBody};
+    let bool_mark = crate::sql::lexer::STORED_BODY_BOOL_LITERAL_MARKER;
+    let row_mark = crate::sql::lexer::STORED_BODY_ROW_LITERAL_MARKER;
+    let quoted = |sql: &str, kind| {
+        quote_legacy_bool_columns::<Infallible>("policy", sql, kind).expect("quote")
+    };
+    for kind in [Expression, Check] {
+        for (stored, written) in [
+            ("(true, a) = (true, 1)", "(\"true\", a) = (\"true\", 1)"),
+            ("(true, a) < (6, 9)", "(\"true\", a) < (6, 9)"),
+            (
+                "(a, FALSE) IN ((1, 5), (2, 6))",
+                "(a, \"FALSE\") IN ((1, 5), (2, 6))",
+            ),
+            // 文字列・引用済みの列は数えず、同じ文の中の定数は裸のまま残す。
+            (
+                "s = 'true' AND \"true\" = 1 AND (b, a) = (true, 1) AND (true, a) = (5, 1)",
+                "s = 'true' AND \"true\" = 1 AND (b, a) = (true, 1) AND (\"true\", a) = (5, 1)",
+            ),
+        ] {
+            assert_eq!(quoted(stored, kind), written, "{stored}");
+        }
+        // いまの版の綴り（引用付きの列と、括弧で囲んだ定数）は変えない。
+        for same in [
+            "((true), a) = ((true), 1)",
+            "(\"true\", a) = (\"true\", 1)",
+            "(b, a) = (true, 1)",
+            "a = 1 OR FALSE",
+        ] {
+            assert_eq!(quoted(same, kind), same);
+        }
+    }
+    let view = "SELECT id FROM \"#7.true\" WHERE";
+    for (stored, written) in [
+        (format!("{view} true"), format!("{view} \"true\"")),
+        (
+            format!("{view} (true, a) = (true, 1)"),
+            format!("{view} (\"true\", a) = (\"true\", 1)"),
+        ),
+        // 名前の位置の引用付きの語（別名・表名・修飾名）は、裸の語の番号に入れない。
+        (
+            format!(
+                "{bool_mark}SELECT b AS \"true\", s AS \"false\" FROM \"true\" WHERE false OR (true, a) < (5, 1)"
+            ),
+            format!(
+                "{bool_mark}SELECT b AS \"true\", s AS \"false\" FROM \"true\" WHERE false OR (\"true\", a) < (5, 1)"
+            ),
+        ),
+        (
+            format!("{view} t.true = 1 AND (t.true, a) = (1, 1) AND (true, a) = (5, 1)"),
+            format!("{view} t.true = 1 AND (t.true, a) = (1, 1) AND (\"true\", a) = (5, 1)"),
+        ),
+        (
+            format!("{bool_mark}{view} (true, a) < (5, 1) OR false"),
+            format!("{bool_mark}{view} (\"true\", a) < (5, 1) OR false"),
+        ),
+    ] {
+        assert_eq!(quoted(&stored, ViewBody), written, "{stored}");
+    }
+    for same in [
+        format!("{bool_mark}{view} true"),
+        format!("{row_mark}{view} (true, a) = (true, 1)"),
+        format!("{view} \"true\""),
+    ] {
+        assert_eq!(quoted(&same, ViewBody), same);
     }
 }
 
@@ -625,5 +731,78 @@ impl Storage {
         }
         w.commit()?;
         Ok(changed.len())
+    }
+
+    /// 以前の版が保存したビュー・マテリアライズドビュー・ポリシーの本文（列 `word` の引用が無い形）を再現する
+    /// 試験専用の書き込み。`core::bool_word_stored_body_tests` が使う。書き換えた定義の数を返す。
+    pub(crate) fn replace_definition_texts_for_test(
+        &self,
+        from: &str,
+        to: &str,
+    ) -> super::super::Result<usize> {
+        use super::super::{materialized, policy};
+        let w = self.db().begin_write()?;
+        let mut changed = 0usize;
+        {
+            #[allow(clippy::disallowed_methods)]
+            let mut t = w.open_table(super::super::VIEWS_TABLE)?;
+            let mut out = Vec::new();
+            for entry in redb::ReadableTable::iter(&t)? {
+                let (key, value) = entry?;
+                let mut def = super::super::decode_view_def(value.value())?;
+                def.body_sql = def.body_sql.replace(from, to);
+                out.push((
+                    key.value().to_string(),
+                    super::super::encode_view_def(&def)?,
+                ));
+            }
+            for (key, bytes) in &out {
+                t.insert(key.as_str(), bytes.as_slice())?;
+            }
+            changed += out.len();
+        }
+        {
+            #[allow(clippy::disallowed_methods)]
+            let mut t = w.open_table(materialized::MATERIALIZED_VIEWS_TABLE)?;
+            let mut out = Vec::new();
+            for entry in redb::ReadableTable::iter(&t)? {
+                let (key, value) = entry?;
+                let name = key.value().to_string();
+                let lineage = materialized::lineage::lineage_of_bytes(value.value())?;
+                let mut def = materialized::decode_materialized_view_def(&name, value.value())?;
+                def.body_sql = def.body_sql.replace(from, to);
+                let bytes = materialized::encode_materialized_view_def(&def, lineage)?;
+                out.push((name, bytes));
+            }
+            for (key, bytes) in &out {
+                t.insert(key.as_str(), bytes.as_slice())?;
+            }
+            changed += out.len();
+        }
+        {
+            #[allow(clippy::disallowed_methods)]
+            let mut t = w.open_table(policy::POLICIES_TABLE)?;
+            let mut out = Vec::new();
+            for entry in redb::ReadableTable::iter(&t)? {
+                let (key, value) = entry?;
+                let (table, scope, name) = key.value();
+                let mut def = policy::decode_policy_def(name, value.value())?;
+                for sql in [&mut def.using_sql, &mut def.check_sql]
+                    .into_iter()
+                    .flatten()
+                {
+                    *sql = sql.replace(from, to);
+                }
+                let key = (table.to_string(), scope.to_string(), name.to_string());
+                out.push((key, policy::encode_policy_def(&def)?));
+            }
+            for ((table, scope, name), bytes) in &out {
+                let key = (table.as_str(), scope.as_str(), name.as_str());
+                t.insert(key, bytes.as_slice())?;
+            }
+            changed += out.len();
+        }
+        w.commit()?;
+        Ok(changed)
     }
 }

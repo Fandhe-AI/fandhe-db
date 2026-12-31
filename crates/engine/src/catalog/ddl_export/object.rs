@@ -181,6 +181,14 @@ pub(super) fn export_matview_refreshes<E>(
                         "populated materialized view depends on an unpopulated materialized view",
                     ));
                 }
+                // `REFRESH` は引用付きでもオプションの語として読む（Issue #4620）。
+                if key.eq_ignore_ascii_case("concurrently") {
+                    return Err(unsupported(
+                        "materialized view",
+                        "the name is the SQL word CONCURRENTLY, which REFRESH reads as an option; \
+                         recreate it under another name and dump again",
+                    ));
+                }
                 let sql = format!(
                     "REFRESH MATERIALIZED VIEW {}",
                     ctx.namer.qualified_required::<E>(key)?
@@ -222,6 +230,14 @@ fn export_schemas<E>(ctx: &Ctx<'_>, out: &mut Emitter<'_, E>) -> Result<(), Sche
     let mut names: Vec<&String> = ctx.namer.schemas.values().collect();
     names.sort();
     for name in names {
+        // 改名でだけ作れる名前。`CREATE SCHEMA` は引用付きでも `AUTHORIZATION` 句として読む（Issue #4620）。
+        if name.eq_ignore_ascii_case("authorization") {
+            return Err(unsupported(
+                "schema",
+                "the name is the SQL word AUTHORIZATION, which CREATE SCHEMA rejects; \
+                 rename the schema and dump again",
+            ));
+        }
         let mut s = String::from("CREATE SCHEMA ");
         push_ident(&mut s, name)?;
         out.emit(DdlSection::PreData, DdlObjectKind::Schema, &s)?;

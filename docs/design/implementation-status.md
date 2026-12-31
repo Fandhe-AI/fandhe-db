@@ -4870,6 +4870,7 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - PG17 照合: `scripts/pg17_compare/quoted_keyword_columns/`。
 - 残る拒否の受け皿は #4620（設計記録の「残る拒否」「残る誤読」）。
 - 列名が `user` などのマテリアライズドビューのダンプ: 印を外した本文の確認を、引用を付けた後の文面で行う（[logical-dump.md](logical-dump.md) §15.8。テスト: `dump_cli.rs` の `dump_round_trip_restores_matviews_with_session_value_names`）。
+- 名前が `true`・`false`・`null`・`default`・`array` の表・列などを含むダンプと、復元の文が受理しない名前の拒否（[logical-dump.md](logical-dump.md) §5.1。テスト: `wire_cli/dump_word_names.rs`）。
 
 ## Issue #4621: 単一表の整数の式キーを整数除算で計算する（SQL-25・SQL-26・SQL-42 のポインタ）
 

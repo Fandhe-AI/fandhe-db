@@ -20,12 +20,13 @@ use super::super::trigger::{
     list_triggers_in_source, TriggerDef, TriggerEvents, TriggerLevel, TriggerTiming,
 };
 use super::super::{CatalogError, ColumnType, CATALOG_TABLE, VIEWS_TABLE};
-use super::quote::{ident, literal, push_ident, KeyScope};
+use super::quote::{ident, literal, push_ident, quote_legacy_bool_columns, KeyScope};
 use super::restore_directive::ArithTarget;
 use super::table::render_column_type;
 use super::{
     emit_arithmetic, unsupported, Ctx, DdlObjectKind, DdlSection, Emitter, SchemaDdlError,
 };
+use crate::sql::lexer::StoredText;
 
 /// 選択したテナントの表（共有の表 + そのテナントの SCHEMA 配下の表）のキー一覧。テナント固有の
 /// トリガ・ポリシー・行セキュリティは、共有の表に対しても各テナントが別々に持つ。
@@ -416,12 +417,14 @@ fn render_policy<E>(
     }
     if let Some(u) = &def.using_sql {
         s.push_str(" USING (");
-        s.push_str(&ctx.namer.externalize::<E>("policy", u)?);
+        let u = quote_legacy_bool_columns("policy", u, StoredText::Expression)?;
+        s.push_str(&ctx.namer.externalize::<E>("policy", &u)?);
         s.push(')');
     }
     if let Some(c) = &def.check_sql {
         s.push_str(" WITH CHECK (");
-        s.push_str(&ctx.namer.externalize::<E>("policy", c)?);
+        let c = quote_legacy_bool_columns("policy", c, StoredText::Expression)?;
+        s.push_str(&ctx.namer.externalize::<E>("policy", &c)?);
         s.push(')');
     }
     Ok(s)
