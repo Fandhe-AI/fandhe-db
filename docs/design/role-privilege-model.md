@@ -1172,6 +1172,8 @@ write txn の中で行う。結果の型（`AuthorizedRefresh`）はそこでし
   `operator_grant_is_read_only_by_the_effective_check` が落ちる。
 - ロールに束縛されていない運用者（ロールの無いテナント）は `SET ROLE` を実行できず、変わらない。
 - どのロールへ切り替えられるかの判定は、従来どおりセッションのロールで行う（PostgreSQL 17 と同じ）。
+- 書き込みの占有を取る前の判定（`core/writer_precheck.rs`。Issue #4675）も、文の本体と同じ `Principal::from_session`・
+  `acl_checked_principal` を通るので、占有の前後で結果が変わらない。Tx の中で切り替えた・戻した後も、その時点のロールで判定する。
 
 ### 読む場所と、切り替えている間の動作
 
@@ -1188,7 +1190,8 @@ write txn の中で行う。結果の型（`AuthorizedRefresh`）はそこでし
 | `matview_subject.rs` | 所有者の記録が無い matview の REFRESH、所有者の `SELECT` の検査の免除 | `42501` | 免除しない |
 | `txn_matview_ddl.rs`・`core.rs` の `mask_refresh_name_error` | REFRESH の対象の有無を応答に出すか | 対象による | 出さない（`42501`） |
 
-- 関数・`DO`・トリガの本体は、呼び出したときの主体の写しで判定するので、切り替え先に従う。`SECURITY DEFINER` は未対応の `0A000`。
+- 関数・`DO`・トリガの本体は、呼び出したときの主体の写しで判定するので、切り替え先に従う。`SECURITY DEFINER` は
+  所有者の権限へ昇格する経路を作らないため受理しない（`0A000`）。
 - 準備済み文は、実行のたびに今のロールで判定し直す。開いている通常のカーソルの `FETCH` は続き（PG17 と同じ）、Tx を越えて残る
   カーソルは切り替えると見えない（`34000`。`sql-cursor-with-hold.md` D4）。
 - HTTP は要求ごとに認証時のロールでセッションを作り、`SET ROLE` を送る入口も無い。論理ダンプの復元は `SET ROLE` を使わない。
@@ -1199,6 +1202,7 @@ write txn の中で行う。結果の型（`AuthorizedRefresh`）はそこでし
 | ---- | ---- | ---- |
 | 切り替え先が、対象の所有者か `CREATE` 権限の保持者のときの、表・ビュー・索引などの DDL | 成功 | `42501`。そのロールで直接ログインしても同じ（共有カタログの DDL は運用者権限に限る。§14 の O2） |
 | 切り替え先が別の運用者（PG17 では別のスーパーユーザー） | スーパーユーザーとして動く | 外れる。運用者かどうかは接続の認証で決まり、ロールの属性ではないため、狭い側に倒す |
+| 拡張クエリで途中まで読んだ portal の続き | 続きを返す | `42501`。`REVOKE` の反映と同じく、続きを返す前に毎回判定し直す |
 | DDL を積んだ明示 Tx の中の `SET ROLE`・`RESET ROLE` | 成功 | 固定文言の `0A000`（#4354 で受理する予定） |
 
 ロールに作らせる形（`SET ROLE app; CREATE TABLE t ...`）は、`CREATE TABLE t ...; ALTER TABLE t OWNER TO app` か
@@ -1208,5 +1212,7 @@ write txn の中で行う。結果の型（`AuthorizedRefresh`）はそこでし
 
 - `table_rls/sql4676_set_role_operator_privilege.rs`: 55 種の文 × 簡易（autocommit・明示 Tx・暗黙 Tx）・拡張（autocommit・明示 Tx）の
   応答が、切り替え先のロールに直接束縛したセッションと文言まで一致する。
-- `wire_proto/sql4676_set_role_operator_privilege.rs`: 実接続の `COPY`・複数文・準備済み文・`DISCARD ALL`。
+- `table_rls/sql4676_set_role_writer_precheck.rs`: 同じ文と、本体の中で初めて決まる文を、占有が空いている・別テナントが持つ・
+  自分の Tx が持つ（前の判定を通らない）の 3 通りで流し、応答が一致する。Tx の中の `SET ROLE`・`RESET ROLE`・`ROLLBACK TO` を含む。
+- `wire_proto/sql4676_set_role_operator_privilege.rs`: 実接続の `COPY`・複数文・準備済み文・中断した portal・`DISCARD ALL`。
 - `scripts/pg17_compare/set_role_operator/`: 同じ文の一覧と戻り方を PG17.11 と照合する。

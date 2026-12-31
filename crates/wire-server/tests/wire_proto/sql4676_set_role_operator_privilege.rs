@@ -203,6 +203,32 @@ fn prepared_statements_follow_the_switch() {
     }
 }
 
+/// 運用者として途中まで読んだ portal の続きも、切り替えた後は今のロールで判定して `42501` にする。PostgreSQL は開始時の判定の
+/// まま続きを返すが、本 DB は `REVOKE` と同じく再送の前に毎回判定し直す（狭い側）。
+// intentional: docs/design/role-privilege-model.md
+// 根拠の節: 「`SET ROLE` の間の運用者権限」
+#[test]
+fn suspended_portal_is_rechecked_after_the_switch() {
+    let srv = serve();
+    let mut s = login(&srv, "alice");
+    prepare(&mut s, "r", READ);
+    for (switch, want) in [
+        ("SELECT 1", &["D:2", "C:SELECT 1", "Z:T"][..]),
+        ("SET ROLE low", &["E:42501", "Z:E"]),
+    ] {
+        assert_eq!(simple(&mut s, "BEGIN"), ["C:BEGIN", "Z:T"]);
+        send_length_prefixed_message(&mut s, b'B', &bind_body("p", "r"));
+        send_length_prefixed_message(&mut s, b'E', &execute_body("p", 1));
+        assert_eq!(sync(&mut s), ["D:1", "suspended", "Z:T"]);
+        simple(&mut s, switch);
+        send_length_prefixed_message(&mut s, b'E', &execute_body("p", 0));
+        assert_eq!(sync(&mut s), want, "{switch}");
+        assert_eq!(simple(&mut s, "ROLLBACK"), ["C:ROLLBACK", "Z:I"]);
+    }
+    // `ROLLBACK` で元のロールに戻っている。
+    assert_eq!(execute(&mut s, "r"), ["D:1", "D:2", "C:SELECT 2", "Z:I"]);
+}
+
 /// 接続を使い回す側（プール）が流す `DISCARD ALL` で元のロールと運用者の権限に戻る。ほかの接続・新しい接続には、
 /// 切り替えが伝わらない。
 #[test]

@@ -9,7 +9,8 @@
 //!   ユーザーの権限が残る経路があれば、ここで食い違う。
 //!
 //! 経路は、autocommit・明示 Tx・暗黙 Tx の簡易クエリと、autocommit・明示 Tx の拡張クエリ（[`ROUTES`]）。`COPY` と実接続は
-//! wire-server の `wire_proto/sql4676_set_role_operator_privilege.rs` が受け持つ。
+//! wire-server の `wire_proto/sql4676_set_role_operator_privilege.rs` が、書き込みの占有の前後の判定の一致は
+//! `sql4676_set_role_writer_precheck.rs` が受け持つ。
 
 use std::sync::Arc;
 
@@ -25,13 +26,13 @@ use crate::rls13_matview_refresh_owner_eval::{
 use crate::temp_db::CleanupGuard;
 
 /// ロール ID は新しい DB での作成順（1 始まり）で決まる。
-const OP: u64 = 1;
-const LOW: u64 = 2;
+pub(crate) const OP: u64 = 1;
+pub(crate) const LOW: u64 = 2;
 const OW: u64 = 3;
 const ADM: u64 = 5;
 
 /// `low` には何の権限も無い対象への、全種類の文。`postgres:17.11` ではどれも `42501`。
-const DENIED_STATEMENTS: &[&str] = &[
+pub(crate) const DENIED_STATEMENTS: &[&str] = &[
     // 表・列・ビュー・matview・シーケンス・SCHEMA 配下の読み書き。
     "SELECT id FROM secret",
     "SELECT count(*) FROM secret",
@@ -110,7 +111,7 @@ const ROUTES: [Route; 5] = [
 ];
 
 /// テナント `t` に、運用者 `op` が所有する対象一式と、`ow` が所有する対象を作る。
-fn world(core: &EngineCore, t: &str) {
+pub(crate) fn world(core: &EngineCore, t: &str) {
     let mut unbound = operator(t);
     for r in ["op", "low", "ow", "other", "adm"] {
         ok(core, t, &mut unbound, &format!("CREATE ROLE {r}"));
@@ -161,7 +162,7 @@ fn switched(core: &EngineCore, t: &str, role: &str) -> SessionState {
 }
 
 /// ロール `id` に直接束縛した、DDL 権限の無いセッション（比べる基準）。
-fn direct(t: &str, id: u64) -> SessionState {
+pub(crate) fn direct(t: &str, id: u64) -> SessionState {
     bound(t, id, false)
 }
 
@@ -173,7 +174,7 @@ fn tag(r: Result<SqlOutcome, SqlSurfaceError>) -> String {
 }
 
 /// 拡張クエリの 1 文（Parse → 再照合 → Bind → Describe → Execute。wire と同じ順）。
-fn ext<'a>(
+pub(crate) fn ext<'a>(
     core: &'a EngineCore,
     t: &str,
     s: &mut SessionState,
@@ -459,6 +460,8 @@ fn prepared_statements_are_judged_by_the_role_at_execution() {
 }
 
 /// 関数・`DO`・トリガの本体は、呼び出したときの今のロールで判定する（`SECURITY DEFINER` は未対応の `0A000`）。
+// intentional: docs/design/role-privilege-model.md
+// 根拠の節: 「`SET ROLE` の間の運用者権限」
 #[test]
 fn routine_bodies_run_with_the_switched_role() {
     let (core, _g) = fixture("sql4676-body");
