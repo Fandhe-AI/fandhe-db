@@ -126,7 +126,7 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // Issue #4661: `constraint/rebuild.rs` の一意キー索引の分割した作り直しの commit。書き込むのは `user_uniq/{表}` だけで、
     // `CATALOG_TABLE`・`user_rows` には触れない。行もスキーマも変わらないので表の世代を進めない（進めると、並んで動く
     // 他テナントの明示 Tx を `40001` にする）。`commit_cleanup` で、キャッシュの世代も進めない。
-    ("constraint/rebuild.rs", 404),
+    ("constraint/rebuild.rs", 467),
     // Issue #4375: `catalog/oid_alloc.rs` の先取りの上限の commit。書き込むのは払い出し状態の表（`oid_ledger_scope`）
     // だけで、`CATALOG_TABLE`・`user_rows` には触れず、世代も進めない（バンプ対象の表が構造的に存在しない）。
     // `commit_cleanup` で、キャッシュの世代（`cache_generation`）も進めない。
@@ -248,7 +248,7 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // DDL の世代 bump は共有 txn への書き込みの直後に各 `*_in_shared_txn` が行い、本 commit は Tx の確定口である。
     // `commit_and_finish` を使うのは、`ALTER SEQUENCE ... RESTART` した SEQUENCE のメモリ上の現在値を
     // commit 直後に permit を保持したまま捨てるため（Issue #3554）。
-    ("sql/transaction.rs", 4281),
+    ("sql/transaction.rs", 4369),
     // TABLE-44・Issue #1684: 一時表ストア（セッション専用のインメモリ DB。永続 DB とは別インスタンス）の
     // 書き込みトランザクションの確定口（`TempRowStore::commit`）。確定するのは、一時コアの書き込み本体
     // （`tenant::*`・`catalog::*`。いずれも自分の DB の表世代を `bump_table_generation_in_txn` で進める）が
@@ -261,7 +261,7 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // 戻さない）。`USING PLAN` の世代照合が見る対象は行・カタログの変更だけなのでバンプ不要。
     // 実行器側（`tenant/partitioned_dml.rs::finalize_cancel`）と `CANCEL PARTITIONED DML`
     // 文（`sql/partitioned.rs::execute_cancel`）の 2 箇所。
-    ("tenant/partitioned_dml.rs", 289),
+    ("tenant/partitioned_dml.rs", 299),
     ("sql/partitioned.rs", 347),
     // `tenant::WriteTarget::with_txn`（SQL-31・TASK-221。`insert_row_unchecked`・
     // `insert_rows_unchecked`・`insert_typed_row_unchecked`・
@@ -275,7 +275,7 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // 全書き込み経路（INSERT・UPSERT・UPDATE・DELETE）は `with_txn` に集約され、`f` のクロージャ内で
     // `bump_table_generation_in_txn` を呼んでから `TxnEffect::Wrote` を返す。`with_txn` は commit 成功後
     // フックを持つ `with_txn_post_commit`（本体の `autocommit_txn` が `commit_and_finish` を呼ぶ）の薄いラッパーである。
-    ("tenant.rs", 700),
+    ("tenant.rs", 703),
     // 以下は専用のカタログ表だけを書く保守 commit で、行ストア（`user_rows/{table}`）も表の世代も変えないため
     // `bump_table_generation_in_txn` を伴わない（`catalog/sequence.rs`・`catalog/namespace.rs` のエントリは
     // 末尾にまとめてある）。

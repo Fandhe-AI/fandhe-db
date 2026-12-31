@@ -537,6 +537,8 @@ thread_local! {
     /// 作り直しの 1 行にかかる時間（時間の上限の試験用）。
     static ROW_DELAY: std::cell::Cell<std::time::Duration> =
         const { std::cell::Cell::new(std::time::Duration::ZERO) };
+    /// 作り直しがあと何行を読んだら、中断を確認させるか（中断の位置を固定する試験用）。
+    static ROWS_BEFORE_POLL: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
 /// 行 1 つのキーを索引へ足し、書いた `(件数, バイト数)` を返す。
@@ -558,7 +560,16 @@ where
     R: ReadableTable<(&'static str, u64), &'static [u8]>,
 {
     #[cfg(test)]
-    std::thread::sleep(ROW_DELAY.with(std::cell::Cell::get));
+    {
+        std::thread::sleep(ROW_DELAY.with(std::cell::Cell::get));
+        if let Some(rows) = ROWS_BEFORE_POLL.with(std::cell::Cell::get) {
+            ROWS_BEFORE_POLL.with(|c| c.set(rows.checked_sub(1)));
+            if rows == 0 {
+                // 理由は区間に残り、次の確認点が返す。
+                let _ = crate::interrupt::check_now();
+            }
+        }
+    }
     let mut forward_subs: Vec<Vec<u8>> = Vec::new();
     let mut bytes = 0usize;
     for (ordinal, key) in plan

@@ -130,13 +130,76 @@ impl RebuildScope {
         })
     }
 
-    /// 区間を閉じて、依頼と、文をやり直せるかを返す。
-    fn finish(self) -> Option<(Found, bool)> {
+    /// 区間を閉じて、置かれていた依頼を返す。
+    fn finish(self) -> Option<Finished> {
         SCOPE.with(|s| {
-            s.borrow_mut()
-                .as_mut()
-                .and_then(|st| st.request.take().map(|r| (r, !st.irreversible)))
+            let mut s = s.borrow_mut();
+            let st = s.as_mut()?;
+            Some(Finished {
+                found: st.request.take()?,
+                retryable: !st.irreversible,
+                must_end: st.must_end,
+            })
         })
+    }
+}
+
+/// 依頼を残して終わった区間。
+#[derive(Debug)]
+struct Finished {
+    found: Found,
+    /// 文をやり直せるか。
+    retryable: bool,
+    /// 作り直しのために文を終えると決めたか（[`must_end_statement`]）。
+    must_end: bool,
+}
+
+/// 失敗した文の後に、作り直しをどこまで進めるか。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AfterFailure {
+    /// 取り消し・切断か、作り直しと関係の無い失敗（`23505`・行ポリシー違反など）。何も進めない。
+    Nothing,
+    /// 文の期限（`statement_timeout`）で終わった。1 commit 分だけ進める。
+    AdvanceOnce,
+    /// 作り直しのために終わった。
+    Rebuild,
+}
+
+impl Finished {
+    /// `must_end` は、書き込み自体が 1 commit の上限を超えた文でも、小さい作り直しが混ざっていれば真になる。どちらが
+    /// 超えさせたかは区別できないので、作り直しのための失敗として扱う（作り直しが済めば次は区別が付く）。
+    fn after_failure(&self, error: &impl Interrupted) -> AfterFailure {
+        match error.interrupted() {
+            Some(InterruptReason::StatementTimeout) => AfterFailure::AdvanceOnce,
+            Some(InterruptReason::UserCancel | InterruptReason::ClientGone) => {
+                AfterFailure::Nothing
+            }
+            None if self.must_end && self.found.large => AfterFailure::Rebuild,
+            None => AfterFailure::Nothing,
+        }
+    }
+}
+
+/// 文のエラーが中断なら、その理由を返す。区間の持ち主が、作り直しを進めてよい終わり方かを見分けるために使う。
+pub(crate) trait Interrupted {
+    fn interrupted(&self) -> Option<InterruptReason>;
+}
+
+impl Interrupted for SqlSurfaceError {
+    fn interrupted(&self) -> Option<InterruptReason> {
+        match self {
+            Self::QueryCanceled { reason } => Some(*reason),
+            _ => None,
+        }
+    }
+}
+
+impl Interrupted for TenantWriteError {
+    fn interrupted(&self) -> Option<InterruptReason> {
+        match self {
+            Self::TriggerFailed(e) => e.interrupted(),
+            _ => None,
+        }
     }
 }
 
@@ -455,6 +518,15 @@ enum Rebuilt {
     Canceled(SqlSurfaceError),
 }
 
+/// 時間切れで終わった文・Tx の後に、作り直しを 1 commit 分（少なくとも 1 行か 1 件のキー）進める。期限を見ないので、
+/// 短い期限でも、writer が空いている再試行のたびに進む。ほかの書き手が writer を持ち続け、待ちの上限を過ぎた回は進まない。
+/// 失敗しても呼び出し元の結果は変えない。writer を持たないスレッドから呼ぶ。
+///
+/// 期限を過ぎていれば残り時間は 0 なので、writer を待たず 1 行だけ読む。取り消しも、この 1 commit の間は見ない。
+fn advance_ended(storage: &Storage, request: &Request) {
+    crate::interrupt::suppressed(|| advance_one(storage, request, None));
+}
+
 /// 依頼された表の索引を、完成するか `until` を過ぎるまで作り直す。writer を持たないスレッドから呼ぶ。
 /// `deadline` は、[`crate::interrupt::suppressed`] の中で動く持ち主が自分で見る文の期限。
 fn rebuild_table(
@@ -463,20 +535,26 @@ fn rebuild_table(
     until: Instant,
     deadline: StatementDeadline,
 ) -> Rebuilt {
+    let mut advanced = false;
+    let canceled = |e: SqlSurfaceError, advanced: bool| {
+        if !advanced && e.interrupted() == Some(InterruptReason::StatementTimeout) {
+            advance_ended(storage, request);
+        }
+        Rebuilt::Canceled(e)
+    };
     loop {
         if deadline.is_expired_at(crate::interrupt::clock_now()) {
-            return Rebuilt::Canceled(SqlSurfaceError::QueryCanceled {
-                reason: InterruptReason::StatementTimeout,
-            });
+            let reason = InterruptReason::StatementTimeout;
+            return canceled(SqlSurfaceError::QueryCanceled { reason }, advanced);
         }
         if let Err(e) = crate::interrupt::check_now() {
-            return Rebuilt::Canceled(e);
+            return canceled(e, advanced);
         }
         match step(storage, request, Wait::Yielding, None) {
             Ok(true) => return Rebuilt::Complete,
-            Ok(false) if Instant::now() < until => {}
+            Ok(false) if Instant::now() < until => advanced = true,
             Err(TenantWriteError::TriggerFailed(e @ SqlSurfaceError::QueryCanceled { .. })) => {
-                return Rebuilt::Canceled(e)
+                return canceled(e, advanced)
             }
             Ok(false) | Err(_) => return Rebuilt::Unfinished,
         }
@@ -505,7 +583,7 @@ pub(crate) fn run_with_retry<T>(
 
 /// 分割実行の DML（`tenant::partitioned_dml`）用の [`run_with_retry`]。外側の持ち主がいても自分で受け取り、文の
 /// 全体ではなく、残りのチャンクだけをやり直す。`canceled` は取り消し・期限を呼び出し元のエラーへ写す。
-pub(crate) fn run_chunks_with_retry<T, E>(
+pub(crate) fn run_chunks_with_retry<T, E: Interrupted>(
     storage: &Storage,
     canceled: impl Fn(SqlSurfaceError) -> E,
     run: impl FnMut(usize) -> Result<T, E>,
@@ -541,7 +619,7 @@ fn register(storage: &Storage, found: &Found) {
     storage.pending_rebuilds().register(found.request.clone());
 }
 
-fn retry_loop<T, E>(
+fn retry_loop<T, E: Interrupted>(
     storage: &Storage,
     mut scope: RebuildScope,
     deadline: StatementDeadline,
@@ -553,20 +631,26 @@ fn retry_loop<T, E>(
     let mut rebuilt: Vec<Request> = Vec::new();
     loop {
         let result = run(rebuilt.len());
-        let Some((found, retryable)) = scope.finish() else {
+        let Some(finished) = scope.finish() else {
             return result;
         };
         let error = match result {
             Ok(value) => {
-                after_success(storage, &found);
+                after_success(storage, &finished.found);
                 return Ok(value);
             }
             Err(e) => e,
         };
-        if !found.large {
-            return Err(error);
+        let after = finished.after_failure(&error);
+        let request = finished.found.request;
+        match after {
+            AfterFailure::Nothing => return Err(error),
+            AfterFailure::AdvanceOnce => {
+                advance_ended(storage, &request);
+                return Err(error);
+            }
+            AfterFailure::Rebuild => {}
         }
-        let request = found.request;
         let until = *until.get_or_insert_with(|| Instant::now() + MAX_REBUILD_TIME);
         match rebuild_table(storage, &request, until, deadline) {
             Rebuilt::Complete => {}
@@ -574,7 +658,7 @@ fn retry_loop<T, E>(
             Rebuilt::Canceled(e) => return Err(canceled(e)),
         }
         // 同じ表がもう一度無効になるのは、作り直しと並んで DDL が続くときだけ。追いかけ続けない。
-        if !retryable || rebuilt.len() >= MAX_RETRIES || rebuilt.contains(&request) {
+        if !finished.retryable || rebuilt.len() >= MAX_RETRIES || rebuilt.contains(&request) {
             return Err(error);
         }
         rebuilt.push(request);
@@ -596,7 +680,7 @@ pub(crate) fn run_without_retry<T>(
 /// [`RebuildScope::enter_if_absent`] で張った区間を閉じ、依頼があれば作り直しを進めてから結果を返す（文は
 /// やり直さない）。`COPY`・HTTP・公開 API など、やり直しの入口を持たない書き込みが使う。
 /// - 前提: 書き込みの write txn は破棄または commit 済み
-pub(crate) fn finish_without_retry<T, E>(
+pub(crate) fn finish_without_retry<T, E: Interrupted>(
     storage: &Storage,
     scope: Option<RebuildScope>,
     canceled: impl Fn(SqlSurfaceError) -> E,
@@ -605,33 +689,36 @@ pub(crate) fn finish_without_retry<T, E>(
     finish_once(storage, scope, canceled, nothing_after_success, result)
 }
 
-fn finish_once<T, E>(
+fn finish_once<T, E: Interrupted>(
     storage: &Storage,
     scope: Option<RebuildScope>,
     canceled: impl Fn(SqlSurfaceError) -> E,
     after_success: impl Fn(&Storage, &Found),
     result: Result<T, E>,
 ) -> Result<T, E> {
-    let Some((found, _)) = scope.and_then(RebuildScope::finish) else {
+    let Some(finished) = scope.and_then(RebuildScope::finish) else {
         return result;
     };
-    let until = Instant::now() + MAX_REBUILD_TIME;
-    match result {
+    let error = match result {
         Ok(value) => {
-            after_success(storage, &found);
-            Ok(value)
+            after_success(storage, &finished.found);
+            return Ok(value);
         }
-        Err(e) if !found.large => Err(e),
-        Err(e) => match rebuild_table(
-            storage,
-            &found.request,
-            until,
-            StatementDeadline::disabled(),
-        ) {
-            Rebuilt::Canceled(c) => Err(canceled(c)),
-            Rebuilt::Complete | Rebuilt::Unfinished => Err(e),
-        },
+        Err(e) => e,
+    };
+    let request = &finished.found.request;
+    match finished.after_failure(&error) {
+        AfterFailure::Nothing => {}
+        AfterFailure::AdvanceOnce => advance_ended(storage, request),
+        AfterFailure::Rebuild => {
+            let until = Instant::now() + MAX_REBUILD_TIME;
+            let deadline = StatementDeadline::disabled();
+            if let Rebuilt::Canceled(e) = rebuild_table(storage, request, until, deadline) {
+                return Err(canceled(e));
+            }
+        }
     }
+    Err(error)
 }
 
 /// 開いている Tx の中の文を実行する（全部の文と `COPY` の共通の入口）。Tx が開いていない文と、外側に区間の持ち主が
@@ -654,10 +741,19 @@ pub(crate) fn run_in_transaction<'e, T>(
     }
     let scope = RebuildScope::enter(ScopeKind::InTransaction);
     let result = run(txn);
-    if let Some((found, _)) = scope.finish() {
-        register(storage, &found);
-        if found.large && txn.status() == TransactionStatus::Idle {
-            advance_one(storage, &found.request, None);
+    if let Some(finished) = scope.finish() {
+        register(storage, &finished.found);
+        let unfinished = result
+            .as_ref()
+            .is_err_and(|e| finished.after_failure(e) != AfterFailure::Nothing);
+        if unfinished {
+            // writer を `ROLLBACK TO` のために持ち続けるなら、Tx が終わるときに進める。
+            let request = finished.found.request;
+            let Request { tenant, table } = request.clone();
+            if !txn.note_unfinished_rebuild(tenant.into(), table.into()) && !txn.advanced_rebuild()
+            {
+                advance_ended(storage, &request);
+            }
         }
     }
     result
@@ -670,33 +766,59 @@ pub(crate) fn run_in_transaction<'e, T>(
 ///   残す。残りが [`MIN_REMAINING`] より短ければ何もしない
 /// - 失敗したか、残り時間の半分を超えて使ったら、テナントの全部の登録を [`RETRY_DELAY`] の間休ませる（続く Tx まで
 ///   期限に当てない）。表へ書いた自動コミットの文による作り直しは、休みに関わらず進む
-pub(crate) fn advance_registered(storage: &Storage, tenant: &str, until: Option<Instant>) {
+/// - 戻り値: 進めたか。真なら、その Tx が失敗しても重ねて進めない（1 つの Tx につき 1 commit 分）
+pub(crate) fn advance_registered(storage: &Storage, tenant: &str, until: Option<Instant>) -> bool {
     let left = remaining(until);
     if left.is_some_and(|left| left < MIN_REMAINING) {
-        return;
+        return false;
     }
     let started = Instant::now();
     let pending = storage.pending_rebuilds();
     let Some(request) = pending.claim(tenant, started) else {
-        return;
+        return false;
     };
     let advanced = advance_one(storage, &request, until);
     let overused = left.is_some_and(|left| started.elapsed() > left / 2);
     pending.settle(tenant, !advanced || overused);
+    advanced
 }
 
-/// 確定に失敗した・時間の上限で終わった暗黙 Tx が書いた表（`(テナント, 表)`）の登録を、1 つだけ 1 commit 分進める。
-/// 暗黙 Tx の開始は登録を進めないので、取り消した作り直しを同じ再試行が繰り返すのを防ぐ。
-/// - 前提: writer は放してある。書いた表だけを見るので、権限の判定は済んでいる
+/// 終わった Tx の作り直しの残る表（`(テナント, 表)`）の登録を、1 つだけ 1 commit 分進める。捨てた作り直しを、同じ
+/// 再試行が繰り返すのを防ぐ。
+/// - 前提: writer は放してある。渡すのは、時間の上限か 1 commit の上限で終わった Tx が書いた表と、期限か作り直しの
+///   ために失敗した文の表だけ（取り消し・切断・ほかの失敗では渡さない）。どちらも権限の判定は済んでいる
+/// - 索引が既に完成している登録は、writer を待たずに外す
 pub(crate) fn advance_written(storage: &Storage, written: &BTreeSet<(String, String)>) {
-    let request = storage.pending_rebuilds().lock().pick(|r| {
-        written
-            .iter()
-            .any(|(tenant, table)| **tenant == *r.tenant && **table == *r.table)
-    });
-    if let Some(request) = request {
-        advance_one(storage, &request, None);
+    let pending = storage.pending_rebuilds();
+    let next = || {
+        pending.lock().pick(|r| {
+            written
+                .iter()
+                .any(|(tenant, table)| **tenant == *r.tenant && **table == *r.table)
+        })
+    };
+    while let Some(request) = next() {
+        if !is_committed_complete(storage, &request) {
+            return advance_ended(storage, &request);
+        }
+        pending.remove(&request);
     }
+}
+
+/// 確定済みの索引が完成しているか。読めない・宣言を束縛できないときは偽（[`step`] が writer の下で判定し直す）。
+fn is_committed_complete(storage: &Storage, request: &Request) -> bool {
+    use redb::ReadableDatabase;
+    let table = &*request.table;
+    let read = || -> Result<bool, TenantWriteError> {
+        let txn = storage.db().begin_read().map_err(StorageError::from)?;
+        let schema = crate::catalog::live_table_schema_in_src(&txn, table)?;
+        let name = crate::catalog::user_uniq_table_name(table);
+        let index = txn
+            .open_table(crate::catalog::user_uniq_table_def(&name))
+            .map_err(CatalogError::from)?;
+        super::PkIndexProbe::for_read(&txn, table, &schema)?.marker_valid(&index, &request.tenant)
+    };
+    read().unwrap_or(false)
 }
 
 /// 登録済みの作り直しを 1 commit 分だけ進め、終わっていれば登録を外す。進められなければ偽。
@@ -808,7 +930,10 @@ mod tests {
             set();
             mark_irreversible();
         }
-        assert_eq!(outer.finish(), None, "the inner request is not inherited");
+        assert!(
+            outer.finish().is_none(),
+            "the inner request is not inherited"
+        );
         assert!(SCOPE.with(|s| s.borrow().is_none()));
 
         let outer = RebuildScope::enter(ScopeKind::Deferring);
@@ -818,7 +943,8 @@ mod tests {
             inner
         });
         set();
-        assert_eq!(outer.finish(), Some((found.clone(), false)));
+        let finished = outer.finish().expect("a request");
+        assert_eq!((finished.found, finished.retryable), (found.clone(), false));
         assert!(!must_end_statement());
 
         let outer = RebuildScope::enter(ScopeKind::InTransaction);

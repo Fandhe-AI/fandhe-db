@@ -5077,9 +5077,11 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 明示 Tx は文の中で作り直しを試み、残りをテナントごとに登録する。次の Tx が writer を取る直前に 1 commit 分だけ、残り時間の
   4 分の 1 までで進める。残りが 50 ms 以下なら譲り、使いすぎたらテナントの全部の登録を 5 秒休ませる。
   文の中の小さい作り直しも、上限で取り消されたら文の外で進める。
+  時間の上限か期限で終わった文・Tx は、writer を放した後に 1 commit 分を進める（短い上限の下で再試行が終わらない形を作らない）。
+  `ROLLBACK TO` で復帰して `COMMIT` が成功した明示 Tx も同じ。
 - ルーチンの `EXCEPTION` 節は、作り直しのための中断を捕まえない。対象省略の `ON CONFLICT` は、提案行の `WITH CHECK` と
   `CHECK` を衝突判定より先に判定する（飛ばす行の `CHECK` 違反は `23514`。動作の変更）。
-- テスト: `constraint/unique_index/rebuild_tests/{resume,retry_checks,limits,default_limits,exceptions}.rs`・`constraint/rebuild.rs`・`constraint/unique_index/split.rs`・
+- テスト: `constraint/unique_index/rebuild_tests/{resume,retry_checks,limits,default_limits,exceptions,failures,commits}.rs`・`constraint/rebuild.rs`・`constraint/unique_index/split.rs`・
   `storage/change_log/oracle_tests.rs`。
 - 残り（明示 Tx の時間の上限を DML の途中で効かせる）は #4661、`key_index` と GIN は #4669 で扱う。
 - 記録先: [unique-index-split-rebuild.md](unique-index-split-rebuild.md)。

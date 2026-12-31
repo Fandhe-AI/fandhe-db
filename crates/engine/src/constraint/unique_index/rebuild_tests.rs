@@ -17,9 +17,13 @@ use crate::test_util::temp_db::{unique_db_path, CleanupGuard};
 use std::path::Path;
 
 #[cfg(feature = "test-sync-points")]
+mod commits;
+#[cfg(feature = "test-sync-points")]
 mod default_limits;
 #[cfg(feature = "test-sync-points")]
 mod exceptions;
+#[cfg(feature = "test-sync-points")]
+mod failures;
 #[cfg(feature = "test-sync-points")]
 mod limits;
 mod rename;
