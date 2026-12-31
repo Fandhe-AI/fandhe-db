@@ -23,7 +23,7 @@ use std::collections::HashSet;
 
 use super::allowlist::{
     CompareOp, Projection, ScalarSubqueryItem, ScalarSubqueryOp, SelectItem, SqlSurfaceError,
-    Statement, TableLookup, ValidatedAggregate, ValidatedScan, WherePredicate,
+    Statement, ValidatedAggregate, ValidatedScan, WherePredicate,
 };
 use super::correlated_exists::{self, CorrelatedCtx};
 use super::correlation;
@@ -33,6 +33,7 @@ use super::lexer::Token;
 use super::udf_call::{BinOp, Expr, UdfRegistry};
 use crate::catalog::{ColumnType, TableSchema};
 use crate::policy::PolicyContext;
+use crate::sql::privilege_gate::deferred::DeferredBodies;
 
 /// 1 文（トップレベル実行 1 回）あたりに実行できる内側サブクエリの総数
 /// （実装既定値。Issue #927・TASK-213。ネスト深さ上限
@@ -89,7 +90,7 @@ pub(crate) fn resolve_where_predicates(
     outer_scopes: &[&TableSchema],
     read_txn: &impl crate::storage::read_source::ReadSource,
     ctx: &PolicyContext,
-    lookup: &impl TableLookup,
+    lookup: &DeferredBodies<'_>,
     udfs: &UdfRegistry,
     group_limits: crate::group_by_limits::GroupByLimits,
     nesting_limits: crate::nesting_limits::NestingLimits,
@@ -500,7 +501,7 @@ fn execute_inner_query(
     outer_scopes: &[&TableSchema],
     read_txn: &impl crate::storage::read_source::ReadSource,
     ctx: &PolicyContext,
-    lookup: &impl TableLookup,
+    lookup: &DeferredBodies<'_>,
     udfs: &UdfRegistry,
     group_limits: crate::group_by_limits::GroupByLimits,
     nesting_limits: crate::nesting_limits::NestingLimits,
@@ -541,7 +542,7 @@ fn execute_inner_query_with_meta(
     outer_scopes: &[&TableSchema],
     read_txn: &impl crate::storage::read_source::ReadSource,
     ctx: &PolicyContext,
-    lookup: &impl TableLookup,
+    lookup: &DeferredBodies<'_>,
     udfs: &UdfRegistry,
     group_limits: crate::group_by_limits::GroupByLimits,
     nesting_limits: crate::nesting_limits::NestingLimits,
@@ -558,12 +559,7 @@ fn execute_inner_query_with_meta(
         ))
     })?;
 
-    let stmt = super::allowlist::validate_sql_tokens_with_subquery_ctx_limits(
-        inner_tokens,
-        lookup,
-        depth,
-        nesting_limits,
-    )?;
+    let stmt = lookup.parse(inner_tokens, depth, nesting_limits)?;
     let result = match (stmt, intent) {
         (Statement::Scan(validated), _) => execute_inner_scan_statement(
             validated,
@@ -800,7 +796,7 @@ fn execute_inner_scan_statement(
     outer_scopes: &[&TableSchema],
     read_txn: &impl crate::storage::read_source::ReadSource,
     ctx: &PolicyContext,
-    lookup: &impl TableLookup,
+    lookup: &DeferredBodies<'_>,
     udfs: &UdfRegistry,
     group_limits: crate::group_by_limits::GroupByLimits,
     nesting_limits: crate::nesting_limits::NestingLimits,
@@ -948,7 +944,7 @@ fn execute_inner_aggregate_statement(
     outer_scopes: &[&TableSchema],
     read_txn: &impl crate::storage::read_source::ReadSource,
     ctx: &PolicyContext,
-    lookup: &impl TableLookup,
+    lookup: &DeferredBodies<'_>,
     udfs: &UdfRegistry,
     group_limits: crate::group_by_limits::GroupByLimits,
     nesting_limits: crate::nesting_limits::NestingLimits,
@@ -1036,7 +1032,7 @@ fn static_validate_subquery_predicates(
     preds: &[WherePredicate],
     chain: &[&TableSchema],
     read_txn: &impl crate::storage::read_source::ReadSource,
-    lookup: &impl TableLookup,
+    lookup: &DeferredBodies<'_>,
     udfs: &UdfRegistry,
     nesting_limits: crate::nesting_limits::NestingLimits,
     result_limits: crate::result_limits::ResultLimits,
@@ -1247,7 +1243,7 @@ fn static_validate_inner_query(
     intent: InnerScanIntent,
     outer_scopes: &[&TableSchema],
     read_txn: &impl crate::storage::read_source::ReadSource,
-    lookup: &impl TableLookup,
+    lookup: &DeferredBodies<'_>,
     udfs: &UdfRegistry,
     nesting_limits: crate::nesting_limits::NestingLimits,
     result_limits: crate::result_limits::ResultLimits,
@@ -1277,17 +1273,12 @@ fn static_validate_inner_query_impl(
     intent: InnerScanIntent,
     outer_scopes: &[&TableSchema],
     read_txn: &impl crate::storage::read_source::ReadSource,
-    lookup: &impl TableLookup,
+    lookup: &DeferredBodies<'_>,
     udfs: &UdfRegistry,
     nesting_limits: crate::nesting_limits::NestingLimits,
     result_limits: crate::result_limits::ResultLimits,
 ) -> Result<(Vec<ColumnMeta>, Option<explain_sink::ExplainInner>), SqlSurfaceError> {
-    let stmt = super::allowlist::validate_sql_tokens_with_subquery_ctx_limits(
-        inner_tokens,
-        lookup,
-        depth,
-        nesting_limits,
-    )?;
+    let stmt = lookup.parse(inner_tokens, depth, nesting_limits)?;
     match (stmt, intent) {
         (Statement::Scan(mut validated), _) => {
             let inner_schema =
@@ -1422,7 +1413,7 @@ pub(crate) fn resolve_aggregate_item_filters(
     outer_scopes: &[&TableSchema],
     read_txn: &impl crate::storage::read_source::ReadSource,
     ctx: &PolicyContext,
-    lookup: &impl TableLookup,
+    lookup: &DeferredBodies<'_>,
     udfs: &UdfRegistry,
     group_limits: crate::group_by_limits::GroupByLimits,
     nesting_limits: crate::nesting_limits::NestingLimits,
@@ -1643,7 +1634,7 @@ fn resolve_in_subquery(
     outer_scopes: &[&TableSchema],
     read_txn: &impl crate::storage::read_source::ReadSource,
     ctx: &PolicyContext,
-    lookup: &impl TableLookup,
+    lookup: &DeferredBodies<'_>,
     udfs: &UdfRegistry,
     group_limits: crate::group_by_limits::GroupByLimits,
     nesting_limits: crate::nesting_limits::NestingLimits,
@@ -2022,7 +2013,7 @@ pub(crate) fn resolve_scalar_projection_items(
     outer_scopes: &[&TableSchema],
     read_txn: &impl crate::storage::read_source::ReadSource,
     ctx: &PolicyContext,
-    lookup: &impl TableLookup,
+    lookup: &DeferredBodies<'_>,
     udfs: &UdfRegistry,
     group_limits: crate::group_by_limits::GroupByLimits,
     nesting_limits: crate::nesting_limits::NestingLimits,
@@ -2256,7 +2247,7 @@ pub(crate) fn resolve_embedded_scalar_subqueries(
     outer_scopes: &[&TableSchema],
     read_txn: &impl crate::storage::read_source::ReadSource,
     ctx: &PolicyContext,
-    lookup: &impl TableLookup,
+    lookup: &DeferredBodies<'_>,
     udfs: &UdfRegistry,
     group_limits: crate::group_by_limits::GroupByLimits,
     nesting_limits: crate::nesting_limits::NestingLimits,
@@ -2658,7 +2649,7 @@ fn resolve_scalar_compare(
     outer_scopes: &[&TableSchema],
     read_txn: &impl crate::storage::read_source::ReadSource,
     ctx: &PolicyContext,
-    lookup: &impl TableLookup,
+    lookup: &DeferredBodies<'_>,
     udfs: &UdfRegistry,
     group_limits: crate::group_by_limits::GroupByLimits,
     nesting_limits: crate::nesting_limits::NestingLimits,
@@ -2904,7 +2895,7 @@ fn resolve_quantified_compare(
     outer_scopes: &[&TableSchema],
     read_txn: &impl crate::storage::read_source::ReadSource,
     ctx: &PolicyContext,
-    lookup: &impl TableLookup,
+    lookup: &DeferredBodies<'_>,
     udfs: &UdfRegistry,
     group_limits: crate::group_by_limits::GroupByLimits,
     nesting_limits: crate::nesting_limits::NestingLimits,
@@ -3282,7 +3273,7 @@ fn resolve_exists_subquery(
     outer_scopes: &[&TableSchema],
     read_txn: &impl crate::storage::read_source::ReadSource,
     ctx: &PolicyContext,
-    lookup: &impl TableLookup,
+    lookup: &DeferredBodies<'_>,
     udfs: &UdfRegistry,
     group_limits: crate::group_by_limits::GroupByLimits,
     nesting_limits: crate::nesting_limits::NestingLimits,
@@ -3339,17 +3330,10 @@ fn classify_correlated_scan(
     depth: usize,
     outer_scopes: &[&TableSchema],
     read_txn: &impl crate::storage::read_source::ReadSource,
-    lookup: &impl TableLookup,
+    lookup: &DeferredBodies<'_>,
     nesting_limits: crate::nesting_limits::NestingLimits,
 ) -> Result<Option<(ValidatedScan, TableSchema, correlation::Correlation)>, SqlSurfaceError> {
-    let Statement::Scan(validated) =
-        super::allowlist::validate_sql_tokens_with_subquery_ctx_limits(
-            inner_tokens,
-            lookup,
-            depth,
-            nesting_limits,
-        )?
-    else {
+    let Statement::Scan(validated) = lookup.parse(inner_tokens, depth, nesting_limits)? else {
         return Ok(None);
     };
     if !validated.window_items.is_empty() {
@@ -3378,7 +3362,7 @@ fn try_resolve_correlated_exists(
     outer_scopes: &[&TableSchema],
     read_txn: &impl crate::storage::read_source::ReadSource,
     ctx: &PolicyContext,
-    lookup: &impl TableLookup,
+    lookup: &DeferredBodies<'_>,
     udfs: &UdfRegistry,
     group_limits: crate::group_by_limits::GroupByLimits,
     nesting_limits: crate::nesting_limits::NestingLimits,
@@ -3734,7 +3718,7 @@ fn materialize_correlated(
     outer_scopes: &[&TableSchema],
     read_txn: &impl crate::storage::read_source::ReadSource,
     ctx: &PolicyContext,
-    lookup: &impl TableLookup,
+    lookup: &DeferredBodies<'_>,
     udfs: &UdfRegistry,
     group_limits: crate::group_by_limits::GroupByLimits,
     nesting_limits: crate::nesting_limits::NestingLimits,
@@ -3807,7 +3791,7 @@ fn resolve_correlated_exists(
     outer_scopes: &[&TableSchema],
     read_txn: &impl crate::storage::read_source::ReadSource,
     ctx: &PolicyContext,
-    lookup: &impl TableLookup,
+    lookup: &DeferredBodies<'_>,
     udfs: &UdfRegistry,
     group_limits: crate::group_by_limits::GroupByLimits,
     nesting_limits: crate::nesting_limits::NestingLimits,
@@ -3985,7 +3969,7 @@ fn resolve_in_predicate(
     outer_scopes: &[&TableSchema],
     read_txn: &impl crate::storage::read_source::ReadSource,
     ctx: &PolicyContext,
-    lookup: &impl TableLookup,
+    lookup: &DeferredBodies<'_>,
     udfs: &UdfRegistry,
     group_limits: crate::group_by_limits::GroupByLimits,
     nesting_limits: crate::nesting_limits::NestingLimits,
@@ -4057,7 +4041,7 @@ fn static_validate_correlated_in(
     depth: usize,
     outer_scopes: &[&TableSchema],
     read_txn: &impl crate::storage::read_source::ReadSource,
-    lookup: &impl TableLookup,
+    lookup: &DeferredBodies<'_>,
     udfs: &UdfRegistry,
     nesting_limits: crate::nesting_limits::NestingLimits,
     result_limits: crate::result_limits::ResultLimits,
@@ -4121,7 +4105,7 @@ fn static_validate_exists(
     depth: usize,
     outer_scopes: &[&TableSchema],
     read_txn: &impl crate::storage::read_source::ReadSource,
-    lookup: &impl TableLookup,
+    lookup: &DeferredBodies<'_>,
     udfs: &UdfRegistry,
     nesting_limits: crate::nesting_limits::NestingLimits,
     result_limits: crate::result_limits::ResultLimits,
@@ -4213,17 +4197,10 @@ fn classify_correlated_aggregate(
     depth: usize,
     outer_scopes: &[&TableSchema],
     read_txn: &impl crate::storage::read_source::ReadSource,
-    lookup: &impl TableLookup,
+    lookup: &DeferredBodies<'_>,
     nesting_limits: crate::nesting_limits::NestingLimits,
 ) -> Result<Option<(ValidatedAggregate, TableSchema, correlation::Correlation)>, SqlSurfaceError> {
-    let Statement::Aggregate(validated) =
-        super::allowlist::validate_sql_tokens_with_subquery_ctx_limits(
-            inner_tokens,
-            lookup,
-            depth,
-            nesting_limits,
-        )?
-    else {
+    let Statement::Aggregate(validated) = lookup.parse(inner_tokens, depth, nesting_limits)? else {
         return Ok(None);
     };
     let inner_schema = inner_table_schema(read_txn, &validated.table_name)?;
@@ -4424,7 +4401,7 @@ fn resolve_correlated_scalar_aggregate(
     outer_scopes: &[&TableSchema],
     read_txn: &impl crate::storage::read_source::ReadSource,
     ctx: &PolicyContext,
-    lookup: &impl TableLookup,
+    lookup: &DeferredBodies<'_>,
     udfs: &UdfRegistry,
     group_limits: crate::group_by_limits::GroupByLimits,
     nesting_limits: crate::nesting_limits::NestingLimits,
@@ -4744,7 +4721,7 @@ fn resolve_correlated_scalar_rows(
     outer_scopes: &[&TableSchema],
     read_txn: &impl crate::storage::read_source::ReadSource,
     ctx: &PolicyContext,
-    lookup: &impl TableLookup,
+    lookup: &DeferredBodies<'_>,
     udfs: &UdfRegistry,
     group_limits: crate::group_by_limits::GroupByLimits,
     nesting_limits: crate::nesting_limits::NestingLimits,
@@ -4991,7 +4968,7 @@ fn try_resolve_correlated_scalar_compare(
     outer_scopes: &[&TableSchema],
     read_txn: &impl crate::storage::read_source::ReadSource,
     ctx: &PolicyContext,
-    lookup: &impl TableLookup,
+    lookup: &DeferredBodies<'_>,
     udfs: &UdfRegistry,
     group_limits: crate::group_by_limits::GroupByLimits,
     nesting_limits: crate::nesting_limits::NestingLimits,
@@ -5132,7 +5109,7 @@ fn static_validate_correlated_scalar(
     depth: usize,
     outer_scopes: &[&TableSchema],
     read_txn: &impl crate::storage::read_source::ReadSource,
-    lookup: &impl TableLookup,
+    lookup: &DeferredBodies<'_>,
     udfs: &UdfRegistry,
     nesting_limits: crate::nesting_limits::NestingLimits,
     result_limits: crate::result_limits::ResultLimits,
@@ -5440,7 +5417,7 @@ pub(crate) fn explain_subquery_predicates(
     preds: &[WherePredicate],
     outer: &TableSchema,
     read_txn: &impl crate::storage::read_source::ReadSource,
-    lookup: &impl TableLookup,
+    lookup: &DeferredBodies<'_>,
     udfs: &UdfRegistry,
     nesting_limits: crate::nesting_limits::NestingLimits,
     result_limits: crate::result_limits::ResultLimits,
@@ -5789,7 +5766,7 @@ mod tests {
             &[],
             &read_txn,
             &ctx,
-            &storage,
+            &DeferredBodies::unchecked_for_tests(&storage),
             &udfs,
             crate::group_by_limits::GroupByLimits::default(),
             crate::nesting_limits::NestingLimits::default(),
@@ -5846,7 +5823,7 @@ mod tests {
             &[],
             &read_txn,
             &ctx,
-            &storage,
+            &DeferredBodies::unchecked_for_tests(&storage),
             &udfs,
             crate::group_by_limits::GroupByLimits::default(),
             crate::nesting_limits::NestingLimits::default(),

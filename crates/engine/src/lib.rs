@@ -135,6 +135,7 @@ pub mod window_limits;
 #[cfg(test)]
 mod test_util {
     pub mod corrupt_allocator_state;
+    pub mod sql_words;
     pub mod temp_db;
     mod temp_db_tests;
 }

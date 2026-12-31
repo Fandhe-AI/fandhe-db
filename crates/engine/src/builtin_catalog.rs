@@ -510,6 +510,14 @@ mod tests {
     #[test]
     fn quoted_keyword_table_is_sorted_and_complete() {
         assert_eq!(PG_QUOTED_KEYWORDS.len(), 164);
+        // 試験で名前の位置に置く語の一覧は、この一覧の全部を含む。
+        let words = crate::test_util::sql_words::SQL_WORDS;
+        assert!(PG_QUOTED_KEYWORDS.iter().all(|w| words.contains(w)));
+        for w in words {
+            let quotable = crate::sql::lexer::tokenize(&format!("\"{w}\"")).is_ok();
+            let listed = crate::test_util::sql_words::quotable_words().any(|q| q == *w);
+            assert_eq!(quotable, listed, "{w}");
+        }
         assert!(PG_QUOTED_KEYWORDS.windows(2).all(|w| w.first() < w.last()));
         for w in ["from", "user", "values"] {
             assert!(is_pg_quoted_keyword(w), "{w}");

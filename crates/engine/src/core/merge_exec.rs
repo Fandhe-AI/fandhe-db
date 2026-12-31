@@ -1416,6 +1416,7 @@ impl EngineCore {
                 query.clone(),
                 write_txn,
                 cap.eval_limits,
+                self.statement_rights(),
             )?
         };
         let SqlOutcome::Query(QueryResult { columns, rows }) = outcome else {

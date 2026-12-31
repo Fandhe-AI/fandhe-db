@@ -403,6 +403,9 @@ mod txn_security_ddl_tests;
 mod acl_write_txn_rewind_tests;
 #[cfg(test)]
 mod acl_write_txn_tests;
+// 実行の段の権限の検査が、入口のゲートと独立に働くことの単体テスト（SQL-40 のポインタ）。
+#[cfg(test)]
+mod deferred_privilege_tests;
 
 // ポリシー・行セキュリティの適用点が write txn の定義に従うことの単体テスト（SQL-80・RLS-13・Issue #3751）。
 #[cfg(test)]
@@ -1840,6 +1843,8 @@ pub struct EngineCore {
     /// （Issue #2210・SQL-36 ポインタ。既定 `false`）。クエリ・セッション変数・HTTP から
     /// 到達できる経路を持たない（差し替えは [`Self::with_require_where_for_dml`] のみ）。
     require_where_for_dml: bool,
+    /// セッションが所有する一時 DB だけを持つコアか（[`Self::for_temp_session`] だけが真にする）。
+    session_owned_storage: bool,
     /// 一括投入（複数ファイルのバッチ投入）に対する 4 種の処理量上限（TASK-122・
     /// 対象ビヘイビア: INDEX-4）。差し替えは [`Self::with_batch_limits`] のみ。
     /// `crate::batch_limits` モジュールドキュメント参照。
@@ -4534,6 +4539,7 @@ impl EngineCore {
             advisory_locks: crate::advisory_lock::AdvisoryLockManager::default(),
             trigger_runtime: crate::trigger::TriggerRuntime::production(),
             require_where_for_dml: false,
+            session_owned_storage: false,
             batch_limits: crate::batch_limits::BatchLimits::default(),
             transaction_limits: crate::sql::transaction::TransactionLimits::default(),
             default_statement_timeout: std::time::Duration::ZERO,
@@ -10087,6 +10093,17 @@ impl EngineCore {
         let create_public = rewrite.create_public;
         if let Some(out) = read_tables_out {
             *out = crate::sql::search_path::resolved_relation_names(&tokens);
+            // 部分クエリの中の表も、実行の段と同じ解析で集める。
+            for name in crate::sql::privilege_gate::deferred::deferred_relation_names(
+                &self.storage,
+                temp,
+                &tokens,
+                read_snap.into(),
+            )? {
+                if !out.contains(&name) {
+                    out.push(name);
+                }
+            }
         }
         let storage_lookup = crate::sql::temp_catalog::SessionRelationLookup::new(
             &self.storage,
@@ -11799,6 +11816,7 @@ impl EngineCore {
             &dummy_overrides.iter().cloned().collect(),
         );
         let parse_hits = crate::sql::temp_catalog::RelationHits::default();
+        let deferred;
         let client = crate::sql::constant_words::ClientStatement::of(&tokens);
         let dummy_parsed = {
             let positions: Vec<usize> = tokens
@@ -11808,8 +11826,18 @@ impl EngineCore {
                 .map(|(i, _)| i)
                 .collect();
             let _guard = crate::sql::const_expr::defer_param_value_errors(positions);
-            crate::datetime::reset_session_time_zone_read();
             let dummy_tokens = Self::normalize_row_count_clauses(dummy_tokens)?;
+            // 部分クエリの中の表は、ダミーの値を埋めた字句列から解析で集めて、最上位の解析の記録と一緒に保存する
+            // （`$n` を含む字句列は単独では解析できない。一時表を参照する文はこの経路に来ない）。
+            deferred = crate::sql::privilege_gate::deferred::deferred_relation_names(
+                &self.storage,
+                &crate::sql::temp_catalog::SessionTempCatalog::default(),
+                &dummy_tokens,
+                path.and_then(|p| p.path_src)
+                    .and_then(PathSnap::as_read)
+                    .into(),
+            );
+            crate::datetime::reset_session_time_zone_read();
             let parsed = self.parse_tokens_recorded(
                 dummy_tokens,
                 None,
@@ -11838,6 +11866,12 @@ impl EngineCore {
                 .flatten();
             if let Some(d) = decl {
                 crate::sql::param_coerce::check_declared(d, check)?;
+            }
+        }
+        let mut parsed_relations = parse_hits.recorded_names();
+        for name in deferred? {
+            if !parsed_relations.contains(&name) {
+                parsed_relations.push(name);
             }
         }
         let session_tz_dependent = crate::datetime::take_session_time_zone_read();
@@ -11884,7 +11918,7 @@ impl EngineCore {
             public_qualified,
             qualified_positions,
             create_public,
-            parsed_relations: parse_hits.recorded_names(),
+            parsed_relations,
             route: temp_route::PreparedRoute::Plain,
             path_stamp: path_stamp.take(),
             catalog_view: None,
@@ -15741,6 +15775,13 @@ impl EngineCore {
     > {
         // やり直すのは内側の読み取りだけ（記録と登録は包まない）。
         if !hold {
+            // 実カタログでの検証が解決した表を、行を作る読み取り源の権限で確かめてから読む。
+            crate::sql::privilege_gate::deferred::require_cursor_select_in_txn(
+                src,
+                ctx.tenant_id(),
+                session,
+                parsed,
+            )?;
             let outcome =
                 self.run_with_schema_fn_for_cursor(ctx, session, schema_writer, inner, |s| {
                     self.execute_cursor_inner_query(ctx, s, inner, remaining_bytes, src)
@@ -18688,7 +18729,71 @@ impl EngineCore {
         stmt: crate::sql::allowlist::Statement,
         read_txn: &R,
     ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
-        self.execute_read_statement_with_limits(ctx, session, stmt, read_txn, self.result_limits)
+        self.execute_read_statement_with_limits(
+            ctx,
+            session,
+            stmt,
+            read_txn,
+            self.result_limits,
+            self.statement_rights(),
+        )
+    }
+
+    /// このコアで文を直接実行するときの読み取り権限（`sql::privilege_gate::deferred`）。一時表のコアは永続の表を持たず、
+    /// 一時表には ACL が無いので判定しない。それ以外は文の実行者で判定する。
+    pub(super) fn statement_rights(&self) -> crate::sql::privilege_gate::deferred::ReadRights {
+        use crate::sql::privilege_gate::deferred::ReadRights;
+        if self.session_owned_storage {
+            ReadRights::SessionOwned
+        } else {
+            ReadRights::Caller
+        }
+    }
+
+    /// `EXPLAIN` の [`Self::body_lookup`]。`EXPLAIN` の入口は `PolicyContext` を持たないので、テナントはセッションに束縛済みの
+    /// 値を使う。ロールを束縛したのにテナントが決まらないセッションは拒否する。
+    fn body_lookup_for_explain<'a, R: crate::storage::read_source::ReadSource>(
+        &'a self,
+        src: &'a R,
+        session: &'a crate::sql::mode::SessionState,
+    ) -> Result<
+        crate::sql::privilege_gate::deferred::DeferredBodies<'a>,
+        crate::sql::allowlist::SqlSurfaceError,
+    > {
+        let tenant = match session.resolution_tenant() {
+            Some(tenant) => tenant,
+            None if session.object_privileges_enforced() => {
+                return Err(crate::sql::allowlist::SqlSurfaceError::InsufficientPrivilege)
+            }
+            None => "",
+        };
+        crate::sql::privilege_gate::deferred::DeferredBodies::new(
+            &self.storage,
+            src,
+            tenant,
+            session,
+            self.statement_rights(),
+        )
+    }
+
+    /// `src` を読む文の、部分クエリの本体を解析する口（権限の検査つき）。
+    pub(super) fn body_lookup<'a, R: crate::storage::read_source::ReadSource>(
+        &'a self,
+        src: &'a R,
+        ctx: &'a PolicyContext,
+        session: &crate::sql::mode::SessionState,
+        rights: crate::sql::privilege_gate::deferred::ReadRights,
+    ) -> Result<
+        crate::sql::privilege_gate::deferred::DeferredBodies<'a>,
+        crate::sql::allowlist::SqlSurfaceError,
+    > {
+        crate::sql::privilege_gate::deferred::DeferredBodies::new(
+            &self.storage,
+            src,
+            ctx.tenant_id(),
+            session,
+            rights,
+        )
     }
 
     /// 検証済み集計 SELECT（[`ValidatedAggregate`](crate::sql::allowlist::ValidatedAggregate)）の
@@ -18697,6 +18802,7 @@ impl EngineCore {
     /// `COPY (<集計 SELECT>) TO STDOUT`（[`Self::run_copy_to_scan`]。Issue #3253・SQL-34・
     /// WIRE-22 のポインタ）が共有し、後者が第 2 の集計実行器を持たず、通常の SELECT と
     /// 同じ `PolicyContext`・同じ read source・同じ上限規則を通るようにする。
+    #[allow(clippy::too_many_arguments)]
     fn run_validated_aggregate<R: crate::storage::read_source::ReadSource>(
         &self,
         read_txn: &R,
@@ -18705,7 +18811,9 @@ impl EngineCore {
         schema: &crate::catalog::TableSchema,
         mut validated: crate::sql::allowlist::ValidatedAggregate,
         limits: crate::result_limits::ResultLimits,
+        rights: crate::sql::privilege_gate::deferred::ReadRights,
     ) -> Result<crate::sql::exec::QueryResult, crate::sql::allowlist::SqlSurfaceError> {
+        let bodies = self.body_lookup(read_txn, ctx, session, rights)?;
         // Issue #927・SQL-29 (a)・RLS-10 (b)・TASK-213: 束縛
         // （`bind_aggregate`）の前に WHERE 中のサブクエリ
         // （`IN (SELECT ...)`／`EXISTS (SELECT ...)`）を、外側と同じ
@@ -18724,7 +18832,7 @@ impl EngineCore {
             &[schema],
             read_txn,
             ctx,
-            &self.storage,
+            &bodies,
             session.udfs(),
             self.group_by_limits,
             self.nesting_limits,
@@ -18744,7 +18852,7 @@ impl EngineCore {
             &[schema],
             read_txn,
             ctx,
-            &self.storage,
+            &bodies,
             session.udfs(),
             self.group_by_limits,
             self.nesting_limits,
@@ -18775,6 +18883,7 @@ impl EngineCore {
         stmt: crate::sql::allowlist::Statement,
         read_txn: &R,
         limits: crate::result_limits::ResultLimits,
+        rights: crate::sql::privilege_gate::deferred::ReadRights,
     ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
         // TABLE-15・Issue #1363: スナップショット確定後・スキーマ解決前の同期点
         // （feature 限定。既定ビルドでは消える）。
@@ -18801,6 +18910,7 @@ impl EngineCore {
                         crate::sql::allowlist::Statement::Scan(scan),
                         read_txn,
                         limits,
+                        rights,
                     );
                 }
                 // HALFVEC 列の表への距離演算子形 kNN は全走査ソートの scan 経路へ写す
@@ -18843,6 +18953,7 @@ impl EngineCore {
                         crate::sql::allowlist::Statement::Scan(scan),
                         read_txn,
                         limits,
+                        rights,
                     );
                 }
                 let bound = crate::sql::parser::bind_in_session_with_limits(
@@ -18863,12 +18974,14 @@ impl EngineCore {
             }
             crate::sql::allowlist::Statement::Aggregate(validated) => {
                 let schema = table_schema_in(read_txn, &validated.table_name)?;
-                let result = self
-                    .run_validated_aggregate(read_txn, ctx, session, &schema, validated, limits)?;
+                let result = self.run_validated_aggregate(
+                    read_txn, ctx, session, &schema, validated, limits, rights,
+                )?;
                 Ok(crate::sql::SqlOutcome::Query(result))
             }
             crate::sql::allowlist::Statement::Scan(mut validated) => {
                 let schema = table_schema_in(read_txn, &validated.table_name)?;
+                let bodies = self.body_lookup(read_txn, ctx, session, rights)?;
                 // `Statement::Aggregate` と同じ理由・同じ経路でサブクエリを解決する。
                 let mut subquery_budget = self.nesting_limits.max_subquery_executions();
                 let mut subquery_in_value_budget = crate::sql::subquery::MAX_SUBQUERY_IN_VALUES;
@@ -18883,7 +18996,7 @@ impl EngineCore {
                     &[&schema],
                     read_txn,
                     ctx,
-                    &self.storage,
+                    &bodies,
                     session.udfs(),
                     self.group_by_limits,
                     self.nesting_limits,
@@ -18902,7 +19015,7 @@ impl EngineCore {
                         &[&schema],
                         read_txn,
                         ctx,
-                        &self.storage,
+                        &bodies,
                         session.udfs(),
                         self.group_by_limits,
                         self.nesting_limits,
@@ -18938,7 +19051,7 @@ impl EngineCore {
                     &[&schema],
                     read_txn,
                     ctx,
-                    &self.storage,
+                    &bodies,
                     session.udfs(),
                     self.group_by_limits,
                     self.nesting_limits,
@@ -19045,6 +19158,18 @@ impl EngineCore {
                         crate::result_limits::ResultLimits::default()
                     }
                 };
+                // ビューの本文だけが定義の権限になる。利用者が書いた本文（CTE・窓・関数など）は外側の権限を引き継ぐ。
+                let body_rights = match validated.origin {
+                    crate::sql::allowlist::BufferedOrigin::View => {
+                        crate::sql::privilege_gate::deferred::ReadRights::StoredDefinition
+                    }
+                    crate::sql::allowlist::BufferedOrigin::MaterializedCte
+                    | crate::sql::allowlist::BufferedOrigin::GroupedWindow
+                    | crate::sql::allowlist::BufferedOrigin::FunctionScan
+                    | crate::sql::allowlist::BufferedOrigin::SelectSrf
+                    | crate::sql::allowlist::BufferedOrigin::JoinWindow
+                    | crate::sql::allowlist::BufferedOrigin::ArraySubquery => rights,
+                };
                 if validated.origin == crate::sql::allowlist::BufferedOrigin::MaterializedCte {
                     self.count_materialized_cte_eval();
                 }
@@ -19054,6 +19179,7 @@ impl EngineCore {
                     body,
                     read_txn,
                     body_limits,
+                    body_rights,
                 )? {
                     crate::sql::SqlOutcome::Query(result) => {
                         let Some(plan) = &validated.array_subqueries else {
@@ -19068,6 +19194,7 @@ impl EngineCore {
                             body_limits,
                             plan,
                             result,
+                            body_rights,
                         )?;
                         let mut outcome =
                             self.finish_buffered_view(&*session, &validated, result, &limits)?;
@@ -19120,6 +19247,7 @@ impl EngineCore {
                         other.clone(),
                         read_txn,
                         anchor_limits,
+                        rights,
                     )? {
                         crate::sql::SqlOutcome::Query(result) => result,
                         _ => {
@@ -19252,6 +19380,7 @@ impl EngineCore {
 
     /// 相関 `ARRAY(SELECT ...)`: 内側の表を参照者自身の `ctx`・本文と同じ `read_txn` で項目ごとに
     /// 1 回走査し（RLS 暗黙適用）、本文の結果行へ配列列を足す。評価は [`crate::sql::array_subquery`]。
+    #[allow(clippy::too_many_arguments)]
     fn append_array_subqueries<R: crate::storage::read_source::ReadSource>(
         &self,
         ctx: &PolicyContext,
@@ -19260,6 +19389,7 @@ impl EngineCore {
         limits: crate::result_limits::ResultLimits,
         plan: &crate::sql::array_subquery::ArraySubqueryPlan,
         mut body: crate::sql::exec::QueryResult,
+        rights: crate::sql::privilege_gate::deferred::ReadRights,
     ) -> Result<crate::sql::exec::QueryResult, crate::sql::allowlist::SqlSurfaceError> {
         use crate::sql::allowlist::SqlSurfaceError;
         let internal = || SqlSurfaceError::Internal {
@@ -19277,6 +19407,7 @@ impl EngineCore {
                     (*lookup.body).clone(),
                     read_txn,
                     limits,
+                    rights,
                 )? {
                     crate::sql::SqlOutcome::Query(result) => Some(result),
                     _ => return Err(internal()),
@@ -20500,6 +20631,7 @@ impl EngineCore {
                     schema,
                     (**agg).clone(),
                     self.result_limits,
+                    self.statement_rights(),
                 )?;
                 Self::reject_unsupported_copy_result_columns(&result.columns)?;
                 if result.rows.len() > self.result_limits.max_result_rows() {
@@ -21572,11 +21704,12 @@ impl EngineCore {
         if !has_subqueries {
             return Ok((std::borrow::Cow::Borrowed(validated), Vec::new()));
         }
+        let bodies = self.body_lookup_for_explain(read_txn, session)?;
         let items = crate::sql::subquery::explain_subquery_predicates(
             validated.where_predicates(),
             schema,
             read_txn,
-            &self.storage,
+            &bodies,
             session.udfs(),
             self.nesting_limits,
             self.explain_limits(),
@@ -21621,11 +21754,12 @@ impl EngineCore {
         if !has_subqueries {
             return Ok((std::borrow::Cow::Borrowed(validated), Vec::new()));
         }
+        let bodies = self.body_lookup_for_explain(read_txn, session)?;
         let items = crate::sql::subquery::explain_subquery_predicates(
             validated.where_predicates(),
             schema,
             read_txn,
-            &self.storage,
+            &bodies,
             session.udfs(),
             self.nesting_limits,
             self.explain_limits(),

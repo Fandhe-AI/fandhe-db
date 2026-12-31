@@ -18,6 +18,7 @@
   公開 API に、engine の `restore_directive::TYPED_MARK_PREFIX`・`EngineCore::restore_statement`・`RestoredStatement` と、wire-server の `dump_file::FileWriter::typed_mark` を追加した。
   BREAKING CHANGE: 分割 DML（`PARTITIONED`）の途中か中断中に行ポリシーが作り直され、計算の仕方が変わったら、続きを実行せずに `22023`（commit 済みのチャンクがあれば `VD001`）で止める。以前の計算と新しい計算のポリシーが並ぶ表では、途中のポリシーの追加・削除・作り直しでも止まる。この版で実行中・中断中の分割 DML は、以前の版のバイナリでは再開できない（`22023`）。
 - `dump-restore` は、`schema`・`foreign-key`・`row-security` の枠を、それぞれ要素の無い `CREATE SCHEMA`・外部キーの追加 1 つ・行セキュリティの有効化だけに絞った（Issue #4647・RECOVER-16 ポインタ。[logical-dump.md](docs/design/logical-dump.md) §16.4）。コメントに隠した `CHECK` の追加などを含む、手で書き換えたファイルを終了コード 4 で拒否する。`dump` が書いたファイルの復元は変わらない。
+- 権限検査の対象の表を、実行する構文木から集めるようにした（SQL-40・RLS-12 ポインタ。[privilege-check-paths.md](docs/design/privilege-check-paths.md)「実行する構文木から集める対象」）。部分クエリ・カーソルの問い合わせ・書き込み文の中の問い合わせが読む表の `SELECT` を、実行の段でも確かめる。未修飾の表の名前は `search_path` の順に解決する（PostgreSQL 17 と同じ）。
 - JOIN を持つ単一の `SELECT` の `WHERE` の最上位の `AND` の要素で、定数 `true` と `<列> = NULL` を受理した（Issue #4532・SQL-67 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P9 の実装（#4532）」）。引用付きの `"true"`・`"false"`・`"null"` は列参照のまま。公開 API の変更はない。
   BREAKING CHANGE: この位置の裸の `true`・`false`・`<列> = null` は定数の形として扱い、列を読まない。参照する表に `true`・`false`・`null` という名前の列がある文や、派生表・CTE・書き込みの文などの内側の JOIN では `42703` になる（これまで列を読んでいた形を含む）。
   BREAKING CHANGE: 単一の `SELECT` の JOIN のこれらの定数は `42703` から結果を返すようになる。

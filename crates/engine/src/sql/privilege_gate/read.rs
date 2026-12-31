@@ -226,7 +226,8 @@ pub(crate) fn require_read_privileges(
     }
     let mut resolved = tokens.to_vec();
     crate::sql::relation_name::rewrite_relation_names_full(&mut resolved, resolver)?;
-    let names = gate_relation_names(&resolved, snapshot.parsed_relations);
+    let parsed_relations = with_deferred(storage, session, &resolved, snapshot)?;
+    let names = gate_relation_names(&resolved, &parsed_relations);
     require_relations_bits(
         storage,
         tenant,
@@ -234,7 +235,7 @@ pub(crate) fn require_read_privileges(
         &read_wants(requirement, &names),
         &resolved,
         snapshot.acl_src,
-        snapshot.parsed_relations,
+        &parsed_relations,
     )
 }
 
@@ -262,7 +263,8 @@ pub(crate) fn require_read_privileges_resolved(
         )
         .map(|_| ());
     }
-    let names = gate_relation_names(resolved_tokens, scope.parsed_relations);
+    let parsed_relations = with_deferred(storage, session, resolved_tokens, scope)?;
+    let names = gate_relation_names(resolved_tokens, &parsed_relations);
     require_relations_bits(
         storage,
         tenant,
@@ -270,7 +272,7 @@ pub(crate) fn require_read_privileges_resolved(
         &read_wants(requirement, &names),
         resolved_tokens,
         scope.acl_src,
-        scope.parsed_relations,
+        &parsed_relations,
     )
 }
 
@@ -599,6 +601,29 @@ pub(crate) struct ParsedScope<'a> {
     pub(crate) acl_src: AclSource<'a>,
     /// 構文解析がカタログで実在を確認した relation 名（ビュー展開前のビュー自身を含む）。
     pub(crate) parsed_relations: &'a [String],
+}
+
+/// 最上位の解析が解決した名前（`scope`）に、実行の段で解析される問い合わせが直接参照する表の名前を足す
+/// （[`super::deferred`]。どちらも解析が実在を確認した名前）。
+pub(super) fn with_deferred(
+    storage: &Storage,
+    session: &SessionState,
+    resolved_tokens: &[Token],
+    scope: ParsedScope<'_>,
+) -> Result<Vec<String>, SqlSurfaceError> {
+    let mut names = scope.parsed_relations.to_vec();
+    let deferred = super::deferred::deferred_relation_names(
+        storage,
+        session.temp_tables(),
+        resolved_tokens,
+        scope.acl_src,
+    )?;
+    for name in deferred {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    Ok(names)
 }
 
 /// 権限検査の対象にする relation 名の合成（トークン収集器の候補 ∪ 解析が外側の文で直接解決した名前）。

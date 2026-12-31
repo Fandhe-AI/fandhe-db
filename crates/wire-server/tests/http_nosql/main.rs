@@ -9,6 +9,8 @@ mod http_common;
 use http_common::temp_db;
 #[path = "../../../engine/src/test_util/legacy_table.rs"]
 mod legacy_table;
+#[path = "../../../engine/src/test_util/sql_words.rs"]
+mod sql_words;
 
 mod err4_http_projection;
 mod http11_limits;
@@ -71,6 +73,7 @@ mod nosql_result_limits;
 mod rls10_nosql_highlight_paths;
 mod rls10_nosql_returning_paths;
 mod rls12_nosql_column_privilege;
+mod rls12_nosql_read_targets;
 mod rls13_nosql_policy;
 mod rls13_nosql_policy_nonleak;
 mod table23_nosql_pk_row_address;

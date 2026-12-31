@@ -491,7 +491,7 @@ pub(crate) fn require_write_privileges(
     }
     let mut resolved = tokens.to_vec();
     crate::sql::relation_name::rewrite_relation_names_full(&mut resolved, resolver)?;
-    require_with_scope(storage, tenant, &principal, &req, &resolved, scope)
+    require_with_scope(storage, tenant, session, &req, &resolved, scope)
 }
 
 /// [`require_write_privileges`] の、名前解決済みのトークン列を受け取る版（拡張クエリの Parse・Bind・
@@ -512,7 +512,7 @@ pub(crate) fn require_write_privileges_resolved(
     if !principal.needs_acl_lookup() {
         return check_unlooked(&principal, &req);
     }
-    require_with_scope(storage, tenant, &principal, &req, resolved_tokens, scope)
+    require_with_scope(storage, tenant, session, &req, resolved_tokens, scope)
 }
 
 /// 候補（収集器の候補 ∪ 解析が直接解決した名前）から必要ビットを組み立てて ACL を照会する共通部。
@@ -521,13 +521,14 @@ pub(crate) fn require_write_privileges_resolved(
 fn require_with_scope(
     storage: &Storage,
     tenant: &str,
-    principal: &Principal,
+    session: &SessionState,
     req: &WriteRequirement,
     resolved_tokens: &[Token],
     scope: ParsedScope<'_>,
 ) -> Result<(), SqlSurfaceError> {
-    let candidates = gate_relation_names(resolved_tokens, scope.parsed_relations);
-    let mut parsed_relations = scope.parsed_relations.to_vec();
+    let mut parsed_relations =
+        super::read::with_deferred(storage, session, resolved_tokens, scope)?;
+    let candidates = gate_relation_names(resolved_tokens, &parsed_relations);
     for (t, _) in &req.targets {
         if !parsed_relations.contains(t) {
             parsed_relations.push(t.clone());
@@ -542,7 +543,7 @@ fn require_with_scope(
     require_relations_bits(
         storage,
         tenant,
-        principal,
+        &Principal::from_session(session),
         &wants,
         resolved_tokens,
         scope.acl_src,

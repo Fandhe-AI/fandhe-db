@@ -15,6 +15,8 @@ mod matview_jobs;
 #[path = "../../src/test_util/seed_rows.rs"]
 mod seed_rows;
 
+#[path = "../../src/test_util/sql_words.rs"]
+mod sql_words;
 #[path = "../../src/test_util/temp_db.rs"]
 mod temp_db;
 
@@ -102,6 +104,8 @@ mod sql40_explain_json_acl;
 mod sql40_grant_revoke;
 mod sql40_lock_table_privileges;
 mod sql40_object_owner;
+mod sql40_read_target_collection;
+mod sql40_read_target_resolution;
 mod sql40_schema_grant;
 mod sql40_sequence_function_grant;
 mod sql4340_txn_matview_after_table_ddl;
