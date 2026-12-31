@@ -632,7 +632,7 @@ impl<'a> WriteTarget<'a> {
     /// `f` が [`TxnEffect::NoOp`] を返した場合（空バッチ等、何も書き込まなかった
     /// 場合）、`Autocommit` は commit せず abort して閉じる。commit すると
     /// グローバル世代が進み、世代で失効するキャッシュを無駄に捨ててしまうため。
-    fn with_txn<T, Er: From<TenantWriteError>>(
+    fn with_txn<T, Er: From<TenantWriteError> + crate::constraint::rebuild::Interrupted>(
         &self,
         f: impl FnOnce(&redb::WriteTransaction) -> Result<(T, TxnEffect), Er>,
     ) -> Result<T, Er> {
@@ -645,7 +645,10 @@ impl<'a> WriteTarget<'a> {
     /// `post_commit(storage, &value)` を呼ぶ（permit を手放した後だと別のライタが古い現在値で払い出し、
     /// commit 前だと commit 失敗でメモリが永続値より後ろへ下がるため、いずれも重複採番になる）。
     /// `NoOp`・`InTxn`・失敗時は呼ばない（`InTxn` の commit／abort は `COMMIT`／`ROLLBACK` が担う）。
-    fn with_txn_post_commit<T, Er: From<TenantWriteError>>(
+    fn with_txn_post_commit<
+        T,
+        Er: From<TenantWriteError> + crate::constraint::rebuild::Interrupted,
+    >(
         &self,
         f: impl FnOnce(&redb::WriteTransaction) -> Result<(T, TxnEffect), Er>,
         post_commit: impl FnOnce(&Storage, &T),
@@ -6936,6 +6939,16 @@ pub(crate) enum PredicateDmlOutcome {
 pub(crate) enum PredicateDmlError<E> {
     Write(TenantWriteError),
     Predicate(E),
+}
+
+impl<E> crate::constraint::rebuild::Interrupted for PredicateDmlError<E> {
+    /// 述語の評価は索引の検査より前なので、述語のエラーが作り直しの途中で起きることは無い。
+    fn interrupted(&self) -> Option<crate::interrupt::InterruptReason> {
+        match self {
+            Self::Write(e) => e.interrupted(),
+            Self::Predicate(_) => None,
+        }
+    }
 }
 
 /// [`WriteTarget::with_txn`] がロック待ち・commit 失敗を述語形 DML のエラー型へ

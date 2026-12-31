@@ -21,6 +21,8 @@ mod default_limits;
 #[cfg(feature = "test-sync-points")]
 mod exceptions;
 #[cfg(feature = "test-sync-points")]
+mod failures;
+#[cfg(feature = "test-sync-points")]
 mod limits;
 mod rename;
 #[cfg(feature = "test-sync-points")]

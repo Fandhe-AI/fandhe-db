@@ -88,6 +88,16 @@ pub(crate) enum PartitionedStopCause<E> {
     RunTimeLimitReached,
 }
 
+impl<E> crate::constraint::rebuild::Interrupted for PartitionedStopCause<E> {
+    fn interrupted(&self) -> Option<crate::interrupt::InterruptReason> {
+        match self {
+            Self::DeadlineExceeded => Some(crate::interrupt::InterruptReason::StatementTimeout),
+            Self::Write(e) => e.interrupted(),
+            _ => None,
+        }
+    }
+}
+
 /// 述語形 `DELETE` の分割実行入口（`core.rs` の分割実行 form から呼ばれる）。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn delete_rows_where_partitioned_unchecked<E>(

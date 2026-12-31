@@ -205,7 +205,7 @@ fn an_autocommit_statement_makes_progress_under_a_short_deadline() {
     // 1 commit 分は 4 行以上（64 ms 以上）で、時間で切らなければ必ず期限を超える。
     let _delay = RowDelay::set(16);
     let mut failures = 0;
-    loop {
+    let succeeded = loop {
         let core = limited(&path);
         let (result, steps) = {
             let deadline = crate::interrupt::StatementDeadline::after(
@@ -216,16 +216,19 @@ fn an_autocommit_statement_makes_progress_under_a_short_deadline() {
             count_steps(&core, || exec(&core, "t1", INSERT))
         };
         drop(core);
-        let Err(code) = result else { break };
+        let Err(code) = result else { break true };
         assert_eq!(code, "57014");
         failures += 1;
         assert!(steps > 0, "attempt {failures} made no progress");
         assert!(failures <= ROWS, "too many attempts");
         if is_complete(&path, "t1") {
-            break;
+            break false;
         }
-    }
+    };
     assert!(failures > 0);
+    if !succeeded {
+        assert_eq!(exec(&limited(&path), "t1", INSERT), Ok(()));
+    }
 }
 
 /// 分割実行の DML は、作り直しの間も文の期限で止まり、進んだ分から再開できる。
@@ -306,20 +309,24 @@ fn a_small_rebuild_discarded_by_the_duration_limit_makes_progress() {
         };
         // 1 回の失敗ごとに少なくとも 1 行か 1 件のキーが進むので、遅い機械でも行の数で終わる。
         let mut attempts = 0;
-        loop {
+        let succeeded = loop {
             let (result, steps) = count_steps(&core, || attempt(&core));
-            let Err(code) = result else { break };
+            let Err(code) = result else { break true };
             assert_eq!(code, "54000", "{label}");
             attempts += 1;
             if pending().is_empty() {
-                break;
+                break false;
             }
             assert!(steps > 0, "{label}: attempt {attempts} made no progress");
             assert!(attempts <= ROWS, "{label}: too many attempts");
-        }
+        };
         assert!(attempts > 0, "{label}: the limit was never hit");
         drop(core);
         assert!(is_complete(&path, "t1"), "{label}");
+        if !succeeded {
+            let core = EngineCore::open(&path).expect("open");
+            assert_eq!(attempt(&core), Ok(()), "{label}");
+        }
     }
 }
 
@@ -418,11 +425,14 @@ fn an_explicit_transaction_ended_by_a_limit_always_advances() {
     for (label, steps) in forms {
         let (_g, path) = stuck("uniq-limits-late");
         run(&path, &OTHER_TABLE);
-        let core = short(if label.starts_with("change log") {
-            open_limited(&path)
-        } else {
-            EngineCore::open(&path).expect("open")
-        });
+        let open = || {
+            if label.starts_with("change log") {
+                open_limited(&path)
+            } else {
+                EngineCore::open(&path).expect("open")
+            }
+        };
+        let core = short(open());
         let pending = || {
             core.storage_handle()
                 .pending_rebuilds()
@@ -439,6 +449,7 @@ fn an_explicit_transaction_ended_by_a_limit_always_advances() {
         }
         drop(core);
         assert!(is_complete(&path, "t1"), "{label}");
+        assert_eq!(exec(&open(), "t1", INSERT), Ok(()), "{label}");
     }
 }
 

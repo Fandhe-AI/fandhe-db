@@ -1677,7 +1677,7 @@ impl<'e> SessionTransaction<'e> {
                 // 移すのは commit の成功後だけ（失敗時は `cursors` ごと破棄。`WITHOUT HOLD` も同じ）。
                 if committed.is_ok() {
                     cursors.move_held_into(&mut self.held_cursors);
-                } else {
+                } else if is_commit_refused(&committed) {
                     // 作り直しを含む commit が上限を超えたら、次の再試行のために writer の外で進める（Issue #4661）。
                     crate::constraint::rebuild::advance_written(storage, &written_by_tenant);
                 }
@@ -1714,7 +1714,7 @@ impl<'e> SessionTransaction<'e> {
         true
     }
 
-    /// 上限で終わる暗黙の `Active` の [`Self::abort_if_implicit`]。writer を放した後、書いた表に登録済みの一意キー索引の
+    /// 時間の上限で終わる暗黙の `Active` の [`Self::abort_if_implicit`]。writer を放した後、書いた表に登録済みの一意キー索引の
     /// 作り直しがあれば 1 回だけ進める（取り消した作り直しを再試行が繰り返さないため。Issue #4661）。
     fn abort_implicit_over_limit(&mut self) -> bool {
         if !self.is_implicit_active() {
@@ -1733,8 +1733,8 @@ impl<'e> SessionTransaction<'e> {
         true
     }
 
-    /// 時間の上限で終わる明示 Tx の writer を放し、書いた表に登録済みの一意キー索引の作り直しを 1 回だけ進める
-    /// （Issue #4661）。`BEGIN` 時点のセッション状態を返す。次の Tx の開始で進める経路は残り時間と休みに頼るので、
+    /// 明示 Tx の writer を放し、時間切れ・作り直しのために失敗した文が残した作り直しを 1 回だけ進める（Issue #4661）。
+    /// `over_limit`（時間の上限）なら、書いた表に登録済みのものも対象にする。`BEGIN` 時点のセッション状態を返す。次の Tx の開始で進める経路は残り時間と休みに頼るので、
     /// 上限の後半に書く Tx だけの表では、ここで進めないと再試行が終わらない。
     fn release_and_advance_rebuild(&self, active: ActiveTxn<'e>, over_limit: bool) -> SessionState {
         let ActiveTxn {
@@ -2026,7 +2026,9 @@ impl<'e> SessionTransaction<'e> {
                 if committed.is_ok() {
                     cursors.move_held_into(&mut self.held_cursors);
                 } else {
-                    unfinished_rebuilds.extend(written_by_tenant);
+                    if is_commit_refused(&committed) {
+                        unfinished_rebuilds.extend(written_by_tenant);
+                    }
                     self.advance_unless_done(storage, &unfinished_rebuilds);
                 }
                 committed
@@ -2380,13 +2382,10 @@ impl<'e> SessionTransaction<'e> {
         else {
             return Err(internal_error());
         };
-        if active.started_at.elapsed() > self.limits.max_duration
-            || active.statements >= self.limits.max_statements
-        {
-            self.state = TxnState::Failed {
-                session_at_begin: Box::new(active.session_at_begin),
-                expired: false,
-            };
+        let over_time = active.started_at.elapsed() > self.limits.max_duration;
+        if over_time || active.statements >= self.limits.max_statements {
+            self.state = TxnState::FailedRecoverable(active);
+            self.expire_explicit(false, over_time);
             return Err(SqlSurfaceError::payload_too_large(LIMIT_EXCEEDED_MESSAGE));
         }
         active.statements = active.statements.saturating_add(1);
@@ -2695,12 +2694,17 @@ impl<'e> SessionTransaction<'e> {
             TxnState::Active(active) => active,
             _ => return Ok(()),
         };
-        if active.started_at.elapsed() > self.limits.max_duration
-            || active.statements >= self.limits.max_statements
-        {
-            // 上限超過は復帰させない（DoS 対策。writer を即時に解放する。Issue #1947）。
-            if !self.abort_implicit_over_limit() {
-                self.expire_explicit(false);
+        let over_time = active.started_at.elapsed() > self.limits.max_duration;
+        if over_time || active.statements >= self.limits.max_statements {
+            // 上限超過は復帰させない（DoS 対策。writer を即時に解放する。Issue #1947）。文数の上限は作り直しと関係が
+            // 無いので、書いた表の作り直しを進めるのは時間の上限のときだけ（Issue #4661）。
+            let ended = if over_time {
+                self.abort_implicit_over_limit()
+            } else {
+                self.abort_if_implicit()
+            };
+            if !ended {
+                self.expire_explicit(false, over_time);
             }
             return Err(SqlSurfaceError::payload_too_large(LIMIT_EXCEEDED_MESSAGE));
         }
@@ -4090,16 +4094,17 @@ impl<'e> SessionTransaction<'e> {
             self.implicit_expired = true;
             return true;
         }
-        self.expire_explicit(true);
+        self.expire_explicit(true, true);
         true
     }
 
     /// 上限を過ぎた明示 Tx を、`ROLLBACK TO` で戻れない `Failed` にして writer を放す。`expired` は、次の文へ
-    /// まだ `54000` を返していないか。
-    fn expire_explicit(&mut self, expired: bool) {
+    /// まだ `54000` を返していないか。`over_time` は、時間の上限か（偽は文数の上限）。
+    fn expire_explicit(&mut self, expired: bool, over_time: bool) {
         match std::mem::replace(&mut self.state, TxnState::Idle) {
             TxnState::Active(active) | TxnState::FailedRecoverable(active) => {
-                let session_at_begin = Box::new(self.release_and_advance_rebuild(*active, true));
+                let session_at_begin =
+                    Box::new(self.release_and_advance_rebuild(*active, over_time));
                 self.state = TxnState::Failed {
                     session_at_begin,
                     expired,
@@ -4272,6 +4277,13 @@ fn enforce_deferred_in_dirty_tables(
             .map_err(|e| crate::sql::exec::map_write_error(e, op))?;
     }
     Ok(())
+}
+
+/// 確定が、1 commit に記録できる量の上限（`54000`）で拒否されたか。一意キー索引の作り直しを含む commit が拒否される
+/// 失敗はこれだけで、`23503`・内部エラーは含まない。どの書き込みが超えさせたかは区別できないので、上限はすべて真にする
+/// （進むのは、作り直しが登録されている表だけ）。
+fn is_commit_refused(committed: &Result<(), SqlSurfaceError>) -> bool {
+    matches!(committed, Err(SqlSurfaceError::PayloadTooLarge { .. }))
 }
 
 /// `Active` から取り出した共有書き込みトランザクションを確定する共通本体
