@@ -22,6 +22,7 @@
 //! 関係を対象にする文は、名前解決が write txn と重ね見に結線済みのため受理する。
 
 use super::{EngineCore, ParsedSql};
+use crate::catalog::txn_target::CatalogTarget;
 use crate::policy::PolicyContext;
 use crate::sql::allowlist::{GrantTarget, SqlSurfaceError, Statement};
 use crate::sql::mode::SessionState;
@@ -199,7 +200,7 @@ impl EngineCore {
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
                 let outcome = crate::sql::udf_ddl::execute_drop_function_in(
                     &self.storage,
-                    Some(write_txn),
+                    CatalogTarget::Shared(write_txn),
                     tenant,
                     session,
                     stmt,
@@ -294,7 +295,7 @@ impl EngineCore {
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
                 let (outcome, changed) = crate::sql::grant_ddl::execute_grant_revoke_in(
                     &self.storage,
-                    Some(write_txn),
+                    CatalogTarget::Shared(write_txn),
                     tenant,
                     session,
                     stmt,
@@ -313,7 +314,7 @@ impl EngineCore {
                 let (outcome, changed) =
                     crate::sql::default_privileges_ddl::execute_alter_default_privileges_in(
                         &self.storage,
-                        Some(write_txn),
+                        CatalogTarget::Shared(write_txn),
                         tenant,
                         session,
                         stmt,
@@ -344,7 +345,7 @@ impl EngineCore {
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
                 let (outcome, changed) = crate::sql::owner_ddl::execute_alter_owner_in(
                     &self.storage,
-                    Some(write_txn),
+                    CatalogTarget::Shared(write_txn),
                     tenant,
                     session,
                     stmt,

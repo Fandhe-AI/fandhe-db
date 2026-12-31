@@ -87,22 +87,22 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // [`ENUM_TYPES_TABLE`]（`catalog.rs`）のみを書き、`CATALOG_TABLE`／`user_rows/{table_name}` の
     // いずれにも触れない。新規型は定義時点で参照列を 1 つも持ち得ない（型が存在しない列は宣言できない）ため、
     // 影響を受けるテーブルが構造的に存在せずバンプ対象がない。
-    ("catalog.rs", 18140),
+    ("catalog.rs", 18159),
     // `Storage::drop_enum_type`（同上）: 削除前に依存列（当該型を参照する `ColumnType::Enum` 列）が
     // 1 つも無いことを `dependent_tables_in_txn` で検証済みのため、こちらも `CATALOG_TABLE`／
     // `user_rows/{table_name}` のいずれにも触れない（`alter_enum_type_add_value` の commit 呼び出しは
     // 依存テーブルの世代を明示的に進行させるため ALLOWLIST 対象外のまま）。
-    ("catalog.rs", 18296),
+    ("catalog.rs", 18315),
     // `Storage::create_view`（TABLE-18・SQL-23・TASK-205、Issue #909）: ビューは `[VIEWS_TABLE]` のみを書き、
     // `CATALOG_TABLE`／`user_rows/{table_name}` のいずれにも触れない（行を持たない非マテリアライズド定義の
     // ため対象テーブルが存在せずバンプ対象がない）。
-    ("catalog.rs", 18402),
+    ("catalog.rs", 18421),
     // `Storage::drop_view`（同上）: 削除前に依存するビューが 1 つも無いことを `views_depending_on_in_txn` で
     // 検証済みのうえで `[VIEWS_TABLE]` のみを書く。同じ理由でバンプ対象がない。
-    ("catalog.rs", 18532),
+    ("catalog.rs", 18551),
     // `Storage::create_or_replace_view_checked`（TABLE-41 (2)、Issue #1660。`create_or_replace_view` の本体）: `create_view` と同じく
     // `[VIEWS_TABLE]` のみを書く（上書き）。ビューは行ストア・世代を持たないためバンプ対象がない。
-    ("catalog.rs", 19392),
+    ("catalog.rs", 19411),
     // Issue #3858: `catalog/materialized/unique_validity/tests.rs` のテスト fixture の commit 入口。
     // 書き込むのは matview の UNIQUE 有効性の永続状態表だけで、`CATALOG_TABLE`・`user_rows` には
     // 触れず、世代も進めない（バンプ対象の表が構造的に存在しない）ため対象外。
@@ -223,14 +223,14 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // 共有 write txn と共有する入口の補助 `finish_alter_with_notes` が、最終の即時確認より前に行う（呼び出し側の
     // 直近に `bump_table_generation_in_txn` の字面が無いため許可する）。共有本体は世代更新も最終確認も DDL 印の記録も
     // 持たない。最終確認の後に世代の書き込みを残さないため。
-    ("catalog.rs", 15743),
-    ("catalog.rs", 17837),
-    ("catalog.rs", 14607),
+    ("catalog.rs", 15762),
+    ("catalog.rs", 17856),
+    ("catalog.rs", 14626),
     // `Storage::alter_table_rename`／`Storage::alter_table_set_schema`（Issue #3198）: 世代 bump は同一 write txn で
     // 先に呼ばれる共有実装 `rename_table_key_in_txn`（旧名・新名・FK 参照元表の世代を進める）が行い、
     // 本呼び出しはその結果を単一 commit で確定させるだけ。
-    ("catalog.rs", 16028),
-    ("catalog.rs", 16075),
+    ("catalog.rs", 16047),
+    ("catalog.rs", 16094),
     // `sql::transaction::SessionTransaction::commit`（SQL-31・TASK-221）:
     // ここで commit する共有 `write_txn` に対象テーブルの `user_rows/{table}`
     // 変更が含まれる場合、その変更を書いた文自身（`tenant::insert_typed_row_
@@ -314,7 +314,7 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // 呼ばれた autocommit のときだけで、本体がロール・メンバーシップ・既定権限・関数カタログの専用表だけを書く
     // （上の各項目と同じ理由で世代 bump は不要）。世代を進める本体（ポリシー・行セキュリティ・トリガ・ACL・所有者）は
     // 各本体が共有 txn 上で `bump_table_generation_in_txn` を呼び終えてから戻る。
-    ("catalog/txn_target.rs", 35),
+    ("catalog/txn_target.rs", 214),
     // Issue #2238（users ファイルのブートストラップ `Storage::bootstrap_users_file`）: ロール・マーカー・
     // 初期権限の専用表だけを書き、表の行・スキーマ・世代に影響しない（同じ理由で対象外）。
     ("catalog/role/bootstrap.rs", 591),
@@ -362,19 +362,19 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // のいずれにも触れない（行を持たない定義メタデータのため、世代照合の対象テーブルが
     // 存在せずバンプ対象がない）。
     // `replace_function` も同じ表だけを書く。所有者の保存は作成と同じ txn で行う。
-    ("catalog/function.rs", 1347),
-    ("catalog/function.rs", 1388),
-    ("catalog/function.rs", 1479),
+    ("catalog/function.rs", 1348),
+    ("catalog/function.rs", 1389),
+    ("catalog/function.rs", 1480),
     // `sql/udf_load.rs` の 1 件は `#[cfg(test)]` 内で壊れた定義 blob を直接書くテスト補助
     // （関数カタログ表だけを書き、世代の対象外）。
     ("sql/udf_load.rs", 416),
     // 同上（#2798 で追加した未知バージョン blob を直接書く単体テスト補助。関数カタログ表だけを書く）。
     ("sql/udf_load.rs", 700),
     // Issue #1920: 上の `#[cfg(test)]` 内のテスト補助（多重定義・SCHEMA 接頭辞削除の状態を直接作る）。
-    ("catalog/function.rs", 2203),
-    ("catalog/function.rs", 2415),
+    ("catalog/function.rs", 2210),
+    ("catalog/function.rs", 2422),
     // Issue #2882: `_in_txn` 書き込みの abort／commit を確かめる単体テスト（関数カタログ表だけを書く）。
-    ("catalog/function.rs", 1682),
+    ("catalog/function.rs", 1689),
     // Issue #1689（ALTER SEQUENCE）: `alter_sequence`／`rename_sequence` も同じ表だけを書く
     // （定義 blob の上書き・キーの付け替え・状態行の削除）ため同じ理由で対象外。
     // Issue #1733（INSERT ... SELECT）: `core/insert_select_exec.rs` の 2 件は `#[cfg(test)]` 内の
@@ -398,27 +398,27 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // `drop_schema_cascade_gated_in_txn`（`DROP SCHEMA ... CASCADE` の write txn 内本体。Issue #3554）: 先頭の
     // 1 件は autocommit の CASCADE の commit。表・matview の世代 bump は本体（`drop_tables_collecting_sequences`・
     // matview の掃除。同じ txn 内）が済ませており、この関数には bump の呼び出しが無い。
-    ("catalog/namespace.rs", 928),
-    ("catalog/namespace.rs", 831),
-    ("catalog/namespace.rs", 866),
-    ("catalog/namespace.rs", 1171),
-    ("catalog/namespace.rs", 1475),
-    ("catalog/namespace.rs", 1591),
-    ("catalog/sequence.rs", 2459),
-    ("catalog/sequence.rs", 2489),
-    ("catalog/sequence.rs", 2537),
-    ("catalog/sequence.rs", 2572),
-    ("catalog/sequence.rs", 2593),
-    ("catalog/sequence.rs", 2613),
-    ("catalog/sequence.rs", 2643),
-    ("catalog/sequence.rs", 2781),
-    ("catalog/sequence.rs", 3338),
-    ("catalog/sequence.rs", 3428),
-    ("catalog/sequence.rs", 3468),
-    ("catalog/sequence.rs", 3521),
-    ("catalog/sequence.rs", 3789),
-    ("catalog/sequence.rs", 3835),
-    ("catalog/sequence.rs", 4102),
+    ("catalog/namespace.rs", 938),
+    ("catalog/namespace.rs", 835),
+    ("catalog/namespace.rs", 876),
+    ("catalog/namespace.rs", 1184),
+    ("catalog/namespace.rs", 1488),
+    ("catalog/namespace.rs", 1604),
+    ("catalog/sequence.rs", 2475),
+    ("catalog/sequence.rs", 2505),
+    ("catalog/sequence.rs", 2553),
+    ("catalog/sequence.rs", 2588),
+    ("catalog/sequence.rs", 2609),
+    ("catalog/sequence.rs", 2629),
+    ("catalog/sequence.rs", 2659),
+    ("catalog/sequence.rs", 2797),
+    ("catalog/sequence.rs", 3354),
+    ("catalog/sequence.rs", 3444),
+    ("catalog/sequence.rs", 3484),
+    ("catalog/sequence.rs", 3537),
+    ("catalog/sequence.rs", 3805),
+    ("catalog/sequence.rs", 3851),
+    ("catalog/sequence.rs", 4118),
 ];
 
 /// `recovery/commit_boundary.rs` の `pub(crate) fn`/`pub fn` シグネチャを

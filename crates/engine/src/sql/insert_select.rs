@@ -607,6 +607,7 @@ pub(crate) fn bind(
         stmt.columns.clone()
     };
     crate::sql::parser::check_insert_column_list_duplicates(&columns)?;
+
     let has_pseudo_id = schema.has_pseudo_id();
     let mut slots = Vec::with_capacity(columns.len());
     let mut provided = vec![false; schema.columns.len()];

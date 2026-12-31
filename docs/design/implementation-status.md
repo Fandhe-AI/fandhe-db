@@ -5063,3 +5063,15 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 残り（表の改名・一意キーの追加と削除・型の変更・復元の後などの作り直し）は #4661 で扱う。
 - 記録先: `alter-table-rename-column.md`「Issue #4661 追記」。
 - 依存・`unsafe`・公開 API・保存形式・CI の変更なし。
+
+## Issue #4675: 拒否される文が書き込みの占有を取らない（SQL-40・RLS-12・SQL-80 ポインタ。一部）
+
+- 所有者・付与権限・SEQUENCE の権限・`TRUNCATE ... CASCADE` の連鎖先のように、本体の中でしか決まらない拒否を、書き込みの占有を
+  取る前にも同じ関数で判定する。自動コミット・明示 Tx・拡張クエリの Sync 区間が同じ入口（`core/writer_precheck.rs`）を通る。
+- 文の種類ごとの扱いは網羅 `match` で決める。文を足すと、決めるまでコンパイルできない。
+- 占有の後の判定は残す。前の判定は許可の根拠にしない。
+- 何も変えずに成功する文も、占有を取らずに返す。
+- 残り（`LOCK TABLE`、`INSERT ... SELECT` などの中の `nextval`、文単位の暗黙 Tx、複数文の簡易クエリ）は #4675 で扱う。
+- 記録先: [privilege-check-paths.md](privilege-check-paths.md)「占有の前の判定」、[explicit-transaction.md](explicit-transaction.md)
+  「5. 上限」。
+- 依存・`unsafe`・公開 API・保存形式・CI の変更なし。

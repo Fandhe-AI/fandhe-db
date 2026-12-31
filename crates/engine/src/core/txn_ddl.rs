@@ -2119,11 +2119,12 @@ impl EngineCore {
     /// （`req.require_create` のときだけ）CREATE。ACL は自テナントの行だけを引く。権限を持たない束縛ロールは `42501`。
     /// 所有者ゲートは持たない（autocommit の表・型・索引 DDL も DDL 権限だけを要求し、所有者要件を足すと権限を
     /// 縮める・広げるため）。失敗は DDL の印を立てる前に返るため、`ROLLBACK TO` で戻れる。
-    pub(super) fn recheck_schema_target_in_write_txn(
+    /// 占有の前の事前判定（`writer_precheck`。Issue #4675）は、確定済みスナップショットを `src` に渡す。
+    pub(super) fn recheck_schema_target_in_write_txn<R: crate::storage::read_source::ReadSource>(
         &self,
         ctx: &PolicyContext,
         session: &SessionState,
-        write_txn: &redb::WriteTransaction,
+        src: &R,
         relation_key: &str,
         req: SchemaTargetRecheck,
     ) -> Result<(), SqlSurfaceError> {
@@ -2131,11 +2132,11 @@ impl EngineCore {
         let Ok(RelationKey::InSchema { schema_id, .. }) = RelationKey::parse(relation_key) else {
             return Err(internal());
         };
-        crate::catalog::namespace::ensure_key_schema_alive_in_txn(write_txn, relation_key)
+        crate::catalog::namespace::ensure_key_schema_alive_in_txn(src, relation_key)
             .map_err(req.missing)?;
         let lookup = |role: u64| {
             crate::catalog::privilege::schema_privileges_in_txn(
-                write_txn,
+                src,
                 ctx.tenant_id(),
                 schema_id,
                 &[role],
@@ -2263,6 +2264,23 @@ impl EngineCore {
         txn: &SessionTransaction<'_>,
         keys: &[&str],
     ) -> Result<(), SqlSurfaceError> {
+        let write_txn = txn.write_txn().ok_or_else(internal)?;
+        self.recheck_security_target_schemas(ctx, session, write_txn, keys, |name| {
+            crate::catalog::relation_name_exists_in_txn(write_txn, name)
+        })
+    }
+
+    /// [`Self::recheck_security_target_schemas_in_txn`] の本体。占有の前の事前判定（`writer_precheck`。Issue #4675）も
+    /// 同じ判定を確定済みスナップショットの上で行い、何も変えずに終わる `GRANT`／`REVOKE` に検査を省かせない。
+    /// `relation_name_exists` は、消えた SCHEMA の関係が残っていないことを確かめる照会（不変条件の検査だけに使う）。
+    pub(super) fn recheck_security_target_schemas<R: crate::storage::read_source::ReadSource>(
+        &self,
+        ctx: &PolicyContext,
+        session: &SessionState,
+        src: &R,
+        keys: &[&str],
+        relation_name_exists: impl Fn(&str) -> crate::catalog::Result<bool>,
+    ) -> Result<(), SqlSurfaceError> {
         use crate::catalog::namespace::RelationKey;
         let owned: Vec<String> = keys
             .iter()
@@ -2272,12 +2290,11 @@ impl EngineCore {
         if owned.is_empty() {
             return Ok(());
         }
-        let write_txn = txn.write_txn().ok_or_else(internal)?;
         for (schema_id, key) in drop_target_schema_keys(&owned) {
             match self.recheck_schema_target_in_write_txn(
                 ctx,
                 session,
-                write_txn,
+                src,
                 key,
                 SchemaTargetRecheck {
                     require_create: false,
@@ -2293,9 +2310,8 @@ impl EngineCore {
                         );
                         // 関係名と ENUM 型名は別の名前空間のため、どちらかが残っていれば不変条件の違反（fail-closed）。
                         if same
-                            && (crate::catalog::relation_name_exists_in_txn(write_txn, n)
-                                .map_err(|_| internal())?
-                                || crate::catalog::enum_type_exists_in(write_txn, n)
+                            && (relation_name_exists(n).map_err(|_| internal())?
+                                || crate::catalog::enum_type_exists_in(src, n)
                                     .map_err(|_| internal())?)
                         {
                             return Err(internal());

@@ -957,13 +957,24 @@ pub(crate) fn contains_in_read_txn(
     table: &str,
     op_id: &OperationId,
 ) -> Result<bool, StorageError> {
-    let ledger_table = match read_txn.open_table(OP_LEDGER_TABLE) {
+    contains_in_src(read_txn, tenant_id, table, op_id)
+}
+
+/// [`contains_in_read_txn`] の本体（読み取り源を選べる版。占有の前の事前判定が使う。Issue #4675）。
+pub(crate) fn contains_in_src<R: crate::storage::read_source::ReadSource>(
+    src: &R,
+    tenant_id: &str,
+    table: &str,
+    op_id: &OperationId,
+) -> Result<bool, StorageError> {
+    let ledger_table = match src.open_table(OP_LEDGER_TABLE) {
         Ok(t) => t,
         Err(redb::TableError::TableDoesNotExist(_)) => return Ok(false),
         Err(e) => return Err(StorageError::from(e)),
     };
     let key = (tenant_id, table, op_id.as_str());
-    match ledger_table.get(key)? {
+    let entry = ledger_table.get(key)?;
+    match entry {
         Some(guard) => {
             // v1・v2 のいずれも「記録済み」と判定する（[`decode_entry`] が未知
             // フォーマットのみ拒否する。中身のハッシュ値は照会用途では不要）。

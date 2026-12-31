@@ -118,6 +118,9 @@ mod dm_cte_exec;
 // 書き込み・実体化の入力 SELECT の行数上限（SQL-34・Issue #2212）。
 mod write_input_cap;
 
+// 書き込みの占有を取る前の判定（SQL-40・RLS-12。Issue #4675）。
+mod writer_precheck;
+
 // UPDATE ... FROM／DELETE ... USING の束縛と実行腕（SQL-53 (b)・Issue #1754。実行は #1755 以降）。
 mod dml_from_exec;
 mod merge_exec;
@@ -189,6 +192,9 @@ mod matview_startup_sweep_tests;
 // matview の本文を評価する主体（所有者）の欠落と束縛の後始末を検証する（TABLE-42・RLS-13・Issue #4665）。
 #[cfg(test)]
 mod matview_subject_tests;
+// 占有の前の判定と後の判定の間の変化を検証する（SQL-40・RLS-12・Issue #4675）。
+#[cfg(all(test, feature = "test-sync-points"))]
+mod writer_precheck_tests;
 // matview の世代・版が他テナントの CREATE で変わらず、利用者へ出ないこと（Issue #3936）。
 #[cfg(test)]
 mod matview_lineage_tests;
@@ -5732,6 +5738,12 @@ impl EngineCore {
             },
             _ => SectionWriterWait::Block,
         };
+        // Issue #4675: 拒否される文は、区間の Tx が占有を取る前に返す（判定は本体でもう一度行う）。
+        let read_only = self.storage.is_read_replica()
+            || txn.autocommit_access_mode(section_session)
+                == crate::sql::transaction::TxnAccessMode::ReadOnly;
+        self.precheck_section_start(section_session, parsed, read_only)
+            .map_err(|e| self.scrub_error_in_txn(section_session, txn, e))?;
         txn.begin_sync_section(&self.storage, section_session, wait)
     }
 
@@ -12756,6 +12768,10 @@ impl EngineCore {
         let _default_clock_scope = insert_default_clock_scope(parsed, None)?;
         // TABLE-24・Issue #1690: INSERT の `nextval`／`currval`（VALUES・列 DEFAULT）の採番文脈。
         let _sequence_scope = insert_sequence_scope(&self.storage, session, parsed);
+        // Issue #4675: 拒否される文・何も変えない文は、書き込みの占有を取る前に返す（判定は本体でもう一度行う）。
+        if let Some(outcome) = self.precheck_before_writer(ctx, session, parsed, false)? {
+            return Ok(outcome);
+        }
         match parsed {
             ParsedSql::Insert(stmt) => {
                 // Issue #933: Parse 時点のスキーマキャッシュ（`InsertSchemaLookup`）
@@ -14577,6 +14593,14 @@ impl EngineCore {
         )?;
         // TABLE-24・Issue #1690: INSERT の `nextval`／`currval`（VALUES・列 DEFAULT）の採番文脈。
         let _sequence_scope = insert_sequence_scope(&self.storage, session, parsed);
+
+        // Issue #4675: 拒否される文・何も変えない文は、書き込みの占有を取る前に返す（判定は本体でもう一度行う）。
+        // 占有をすでに持つ Tx は、同じ Tx の未確定の変更を見る本体の判定だけを使う。
+        if txn.write_txn().is_none() {
+            if let Some(outcome) = self.precheck_before_writer(ctx, session, parsed, true)? {
+                return Ok(outcome);
+            }
+        }
 
         // 注意（Issue #1182・#1272）: 明示トランザクション内の `RETURNING` は `INSERT`
         // （単一行・複数行）・`DELETE`・`UPDATE`（単一行・述語形）・UPSERT に対応する
