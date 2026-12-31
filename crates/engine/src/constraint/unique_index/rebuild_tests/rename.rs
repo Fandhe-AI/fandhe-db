@@ -507,7 +507,8 @@ fn rebuild_over_the_change_log_limit_stops_in_the_statement() {
 }
 
 /// 作り直しは行ごと・消すキーごとに取り消しと期限を確かめる。中断した文は索引を途中の状態で残さず、
-/// 中断が無くなれば次の書き込みが作り直す。
+/// 中断が無くなれば次の書き込みが作り直す。自動コミットの文は期限で終わった後に 1 区切り進めるので、文の中の作り直し
+/// だけを見るために、占有を持ち続ける明示 Tx（SAVEPOINT あり）で中断し、Tx ごと捨てる。
 #[test]
 fn rebuild_is_interruptible_and_leaves_nothing_behind() {
     const INSERT: &str = "INSERT INTO ux (id, a, k, v) VALUES (1000, 1000, 1000, 'n')";
@@ -523,24 +524,43 @@ fn rebuild_is_interruptible_and_leaves_nothing_behind() {
     downgrade(&outdated, "t1", |_| true);
     let before = entries(&outdated, "t1");
 
-    let (_g3, counted) = copy_of(&outdated);
-    let total = count_checks(&counted, INSERT);
-    let extra = total - count_checks(&valid, INSERT);
+    // `after` 回目の確認点で中断する。戻り値は結果と、通った確認点の数。
+    let interrupted = |path: &Path, after: u32| {
+        let core = EngineCore::open(path).expect("open");
+        let ctx = PolicyContext::with_visibilities("t1", [Visibility::Public, Visibility::Private])
+            .expect("valid tenant");
+        let mut session = SessionState::default();
+        let mut txn = core.new_session_transaction();
+        for sql in ["BEGIN", "SAVEPOINT p"] {
+            core.execute_sql_in_txn(&ctx, &mut session, &mut txn, sql)
+                .expect(sql);
+        }
+        let _probe = crate::interrupt::install_fire_after_checks_counting_immediate(after);
+        let result = core
+            .execute_sql_in_txn(&ctx, &mut session, &mut txn, INSERT)
+            .map(|_| ())
+            .map_err(|e| e.wire_code().to_string());
+        (result, crate::interrupt::checks_seen())
+    };
+    let count = |path: &Path| {
+        let (result, checks) = interrupted(path, u32::MAX);
+        assert_eq!(result, Ok(()));
+        checks
+    };
+    let total = count(&outdated);
+    let extra = total - count(&valid);
     let expected = before.len() as u32 + ROWS as u32;
     assert!(
         extra >= expected,
         "{extra} checks for {expected} entries and rows"
     );
-    {
-        let core = EngineCore::open(&outdated).expect("open");
-        // 消去の途中と、作り直しの途中を含む間隔で中断する。
-        for n in (0..total).step_by(37).chain([total - 1]) {
-            let _probe = crate::interrupt::install_fire_after_checks_counting_immediate(n);
-            let result = exec(&core, "t1", INSERT);
-            assert_eq!(result, Err("57014".to_string()), "check {n}");
-        }
+    // 消去の途中と、作り直しの途中を含む間隔で中断する。
+    for n in (0..total).step_by(37).chain([total - 1]) {
+        let (result, _) = interrupted(&outdated, n);
+        assert_eq!(result, Err("57014".to_string()), "check {n}");
     }
     assert_eq!(entries(&outdated, "t1"), before);
     run(&outdated, &[INSERT]);
+    run(&valid, &[INSERT]);
     assert_eq!(entries(&outdated, "t1"), entries(&valid, "t1"));
 }
