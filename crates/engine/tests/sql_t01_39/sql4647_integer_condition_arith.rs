@@ -537,8 +537,8 @@ fn arithmetic_errors_have_fixed_messages() {
     assert_eq!(ids(&core, "id > 0").len(), A.len() + 1);
 }
 
-/// 他テナントの行だけがゼロ除算・範囲外になっても、読み取りと DML の結果も成否も変わらない。例外は索引の作成で、
-/// 以前から全テナントの既存行を検査する。
+/// 他テナントの行だけがゼロ除算・範囲外になっても、読み取りと DML の結果も成否も変わらない（索引の作成は対象外。
+/// [`index_creation_evaluates_rows_of_every_tenant`]）。
 #[test]
 fn rows_of_other_tenants_never_raise_arithmetic_errors() {
     let (core, _g) = setup("sql4647-tenant");
@@ -555,26 +555,6 @@ fn rows_of_other_tenants_never_raise_arithmetic_errors() {
     let before = snapshot();
     insert_foreign(&core, 40, 0);
     insert_foreign(&core, 41, 1000);
-    // 索引の作成は全テナントの既存行を評価する（`docs/design/expression-index.md` D3）。以前の計算でもゼロ除算は同じ。
-    // 応答は固定の文言で、行の値もテナントも含まない。
-    let division = "CREATE INDEX iz ON t ((100 / a))";
-    assert_eq!(
-        create_unrecorded(&core, division),
-        Err("22012".to_string()),
-        "the previous arithmetic"
-    );
-    for (sql, expected) in [
-        (division, "22012"),
-        ("CREATE INDEX ix ON t ((a + 2147483600))", "22003"),
-    ] {
-        let e = run(&core, "t1", sql).expect_err(sql);
-        assert_eq!(e.wire_code(), expected, "{sql}");
-        let msg = e.client_message();
-        assert!(
-            !msg.contains("1000") && !msg.contains("214748") && !msg.contains("t2"),
-            "{sql}: {msg}"
-        );
-    }
     // 以前の計算の索引（範囲外にならない）があっても、読み取りは自テナントの行だけで決まる。
     create_unrecorded(&core, "CREATE INDEX ix ON t ((a + 2147483600))").expect("float index");
     assert_eq!(snapshot(), before);
@@ -587,6 +567,37 @@ fn rows_of_other_tenants_never_raise_arithmetic_errors() {
     // 対照: 行を持つテナントでは同じ条件がエラーになる。
     let sql = "SELECT id FROM t WHERE a + 2147483600 > 0";
     assert_eq!(code(&core, "t2", sql), "22003", "{sql}");
+}
+
+/// 索引の作成は、別テナントの行の値が原因で失敗しうる（全テナントの既存行を評価するため。以前からの設計。
+/// `docs/design/expression-index.md` D3）。計算の版には依らない。応答は固定の文言で、行の値もテナントも含まない。
+#[test]
+fn index_creation_evaluates_rows_of_every_tenant() {
+    let (core, _g) = setup("sql4647-tenant-index");
+    ok(&core, "t1", "DELETE FROM t WHERE a = 0");
+    let division = "CREATE INDEX iz ON t ((100 / a))";
+    let addition = "CREATE INDEX ix ON t ((a + 2147483600))";
+    // 対照: 別テナントの行が入るまでは、同じ文が成功する。
+    for (sql, name) in [(division, "iz"), (addition, "ix")] {
+        ok(&core, "t1", sql);
+        ok(&core, "t1", &format!("DROP INDEX {name}"));
+    }
+    insert_foreign(&core, 40, 0);
+    insert_foreign(&core, 41, 1000);
+    assert_eq!(
+        create_unrecorded(&core, division),
+        Err("22012".to_string()),
+        "the previous arithmetic"
+    );
+    for (sql, expected) in [(division, "22012"), (addition, "22003")] {
+        let e = run(&core, "t1", sql).expect_err(sql);
+        assert_eq!(e.wire_code(), expected, "{sql}");
+        let msg = e.client_message();
+        assert!(
+            !msg.contains("1000") && !msg.contains("214748") && !msg.contains("t2"),
+            "{sql}: {msg}"
+        );
+    }
 }
 
 /// 他テナント `t2` の行（値は桁あふれ・ゼロ除算の種）を置く。
