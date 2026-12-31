@@ -1562,6 +1562,26 @@ impl EngineCore {
         result.map_err(|e| self.scrub_error_in_txn(session, txn, e))
     }
 
+    /// 拡張クエリの Execute の直前に行う検査の全部（同一性 → SCHEMA の生存・USAGE → 表・列の権限）を、`point` の
+    /// 1 つの時点で行う。portal の初回の実行と、一意キー索引の作り直しの後のやり直し（Issue #4661）が共有する。
+    /// - `expected`: Bind のときの同一性。権限を強制しないセッションでは同一性だけを照合する
+    /// - エラー: 同一性の不一致は `0A000`、続けて `42P01`・`42501`
+    pub fn check_prepared_before_execute_at(
+        &self,
+        session: &SessionState,
+        txn: &crate::sql::transaction::SessionTransaction<'_>,
+        prepared: &super::PreparedSql,
+        parsed: &ParsedSql,
+        expected: &PreparedRelationIdentity,
+        point: &super::AutocommitReadPoint,
+    ) -> Result<(), SqlSurfaceError> {
+        let current = self.relation_identity_at(session, txn, prepared, point)?;
+        if !current.matches_for_execute(expected) {
+            return Err(relations_changed_error());
+        }
+        self.recheck_prepared_read_privileges_in_txn_at(session, txn, prepared, parsed, point)
+    }
+
     /// Describe(S) が、解決結果を使い回す分岐（束縛ロールではカーソル文）で呼ぶ権限の再検査。読み取り元と
     /// 判定順は Bind と同じ（`check_prepared_acl_by_point`）で、時点ごとに生存 → USAGE → 表の権限を判定する。
     /// 拒否は Bind と同じ `42501`・`42P01` で、出口も Bind と同じ Tx 対応の scrub を通す。未束縛のセッションは何もしない。
@@ -1649,10 +1669,22 @@ impl EngineCore {
         prepared: &super::PreparedSql,
         point: &super::AutocommitReadPoint,
     ) -> Result<PreparedRelationIdentity, SqlSurfaceError> {
+        if !session.object_privileges_enforced() {
+            return Ok(PreparedRelationIdentity::default());
+        }
+        self.relation_identity_at(session, txn, prepared, point)
+    }
+
+    /// 権限を強制しないセッションでも引く版（[`Self::check_prepared_before_execute_at`] の照合用）。
+    pub(super) fn relation_identity_at(
+        &self,
+        session: &SessionState,
+        txn: &crate::sql::transaction::SessionTransaction<'_>,
+        prepared: &super::PreparedSql,
+        point: &super::AutocommitReadPoint,
+    ) -> Result<PreparedRelationIdentity, SqlSurfaceError> {
         let result = (|| {
-            if !session.object_privileges_enforced()
-                || matches!(prepared.route, PreparedRoute::Temp(_))
-            {
+            if matches!(prepared.route, PreparedRoute::Temp(_)) {
                 return Ok(PreparedRelationIdentity::default());
             }
             let names = prepared_relation_names(prepared)?;

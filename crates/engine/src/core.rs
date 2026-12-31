@@ -5738,13 +5738,23 @@ impl EngineCore {
             },
             _ => SectionWriterWait::Block,
         };
-        // Issue #4675: 拒否される文は、区間の Tx が占有を取る前に返す（判定は本体でもう一度行う）。
-        let read_only = self.storage.is_read_replica()
-            || txn.autocommit_access_mode(section_session)
-                == crate::sql::transaction::TxnAccessMode::ReadOnly;
-        self.precheck_section_start(section_session, parsed, read_only)
+        self.precheck_section_writer(section_session, txn, parsed)
             .map_err(|e| self.scrub_error_in_txn(section_session, txn, e))?;
         txn.begin_sync_section(&self.storage, section_session, wait)
+    }
+
+    /// Sync 区間の Tx が占有を取る前の判定（Issue #4675）。拒否される文はここで返す（判定は本体でもう一度行う）。
+    /// 区間の開始と、一意キー索引の作り直しの後の開き直し（Issue #4661）の両方が、占有の直前に呼ぶ。
+    fn precheck_section_writer(
+        &self,
+        session: &crate::sql::mode::SessionState,
+        txn: &crate::sql::transaction::SessionTransaction<'_>,
+        parsed: &ParsedSql,
+    ) -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
+        let read_only = self.storage.is_read_replica()
+            || txn.autocommit_access_mode(session)
+                == crate::sql::transaction::TxnAccessMode::ReadOnly;
+        self.precheck_section_start(session, parsed, read_only)
     }
 
     /// [`Self::begin_implicit_transaction`] の複数文版。writer を取得する前に `stmts` の行ロック句を
@@ -9638,6 +9648,29 @@ impl EngineCore {
         )
     }
 
+    /// 大きい一意キー索引を作り直した後に準備済み文をやり直す前の再検査（Issue #4661）。1 つの時点で、Bind と同じ
+    /// 名前の解決と、portal の初回の Execute と同じ検査（[`Self::check_prepared_before_execute_at`]）を行う。
+    /// - 名前の解決が変わった文は、束縛済みの `parsed` を使えないので、やり直さずに同じ `54000` を返す
+    ///   （クライアントの再試行は新しい Bind を通る）
+    /// - `expected` が無い（作り直しの前に同一性を引けなかった）ときも、やり直さない
+    fn recheck_prepared_for_retry(
+        &self,
+        session: &crate::sql::mode::SessionState,
+        txn: &crate::sql::transaction::SessionTransaction<'_>,
+        prepared: &PreparedSql,
+        parsed: &ParsedSql,
+        expected: Option<&PreparedRelationIdentity>,
+    ) -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
+        let point = self.open_autocommit_read_point(session, txn)?;
+        let resolved =
+            self.refresh_prepared_for_txn_at(session, txn, prepared, point.snapshot_for(txn))?;
+        let Some(expected) = expected.filter(|_| resolved.is_none()) else {
+            return Err(crate::constraint::rebuild::incomplete());
+        };
+        Self::check_prepared_for_session(session, prepared)?;
+        self.check_prepared_before_execute_at(session, txn, prepared, parsed, expected, &point)
+    }
+
     /// [`Self::execute_prepared_in_txn_expecting`] に、自動コミットの共有スナップショット `point` を渡す版（Issue #4302）。
     /// - 前提: `point` は Execute の再検査が読んだものと同じ（呼び出し元が 1 つ開いて両方へ渡す）
     /// - 動作: `Idle` の永続側の読み取り文（`USING PLAN` を除く）だけが、実際の読み取りに `point` を使う。
@@ -9653,6 +9686,34 @@ impl EngineCore {
         expected_columns: Option<&[crate::sql::exec::ColumnMeta]>,
         point: AutocommitReadPoint,
     ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
+        self.execute_prepared_in_txn_with_identity_at(
+            ctx,
+            session,
+            txn,
+            prepared,
+            parsed,
+            expected_columns,
+            None,
+            point,
+        )
+    }
+
+    /// [`Self::execute_prepared_in_txn_expecting_at`] に、portal が Bind で記録した参照先の同一性 `identity` を渡す版。
+    /// 一意キー索引の作り直しの後のやり直しが照合する（Issue #4661）。
+    /// - `identity` が無いか、権限を強制しないセッションなら、作り直しの直前の同一性を使う
+    /// - 前提: 呼び出し元は直前に [`Self::check_prepared_before_execute_at`] を通している
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_prepared_in_txn_with_identity_at<'e>(
+        &'e self,
+        ctx: &PolicyContext,
+        session: &mut crate::sql::mode::SessionState,
+        txn: &mut crate::sql::transaction::SessionTransaction<'e>,
+        prepared: &PreparedSql,
+        parsed: &ParsedSql,
+        expected_columns: Option<&[crate::sql::exec::ColumnMeta]>,
+        identity: Option<&PreparedRelationIdentity>,
+        point: AutocommitReadPoint,
+    ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
         let point = if txn.status() == crate::sql::transaction::TransactionStatus::Idle {
             point
         } else {
@@ -9662,7 +9723,46 @@ impl EngineCore {
         let _expect = returning_expect::ExpectScope::enter(parsed, expected_columns);
         Self::check_resolution_tenant(session, ctx)?;
         let names = self.txn_display_names(ctx.tenant_id(), txn);
-        self.execute_prepared_in_txn_unscrubbed(ctx, session, txn, prepared, parsed)
+        let identity = identity.filter(|_| session.object_privileges_enforced());
+        // 記録が無ければ、作り直しを始める前（writer を放した直後）に引く。
+        let mut captured = None;
+        let capture = |session: &_, txn: &_, captured: &mut Option<_>| {
+            if identity.or(captured.as_ref()).is_none()
+                && crate::constraint::rebuild::is_requested()
+            {
+                let latest = AutocommitReadPoint::empty();
+                *captured = self
+                    .relation_identity_at(session, txn, prepared, &latest)
+                    .ok();
+            }
+        };
+        let result = if txn.status() == crate::sql::transaction::TransactionStatus::Idle {
+            crate::constraint::rebuild::run_with_retry(&self.storage, |retries| {
+                if retries > 0 {
+                    let expected = identity.or(captured.as_ref());
+                    self.recheck_prepared_for_retry(session, txn, prepared, parsed, expected)?;
+                }
+                self.execute_prepared_in_txn_unscrubbed(ctx, session, txn, prepared, parsed)
+                    .inspect_err(|_| capture(session, txn, &mut captured))
+            })
+        } else if let Some(generation) = txn.unused_sync_section() {
+            crate::constraint::rebuild::run_first_in_section(&self.storage, |retries| {
+                if retries > 0 {
+                    // 権限の無い主体に writer を取らせない判定と、開き直した Tx の中での判定。
+                    let expected = identity.or(captured.as_ref());
+                    self.recheck_prepared_for_retry(session, txn, prepared, parsed, expected)?;
+                    self.precheck_section_writer(session, txn, parsed)?;
+                    txn.restart_sync_section(&self.storage, session, generation)?;
+                    self.recheck_prepared_for_retry(session, txn, prepared, parsed, expected)
+                        .inspect_err(|e| txn.fail_for(e))?;
+                }
+                self.execute_prepared_in_txn_unscrubbed(ctx, session, txn, prepared, parsed)
+                    .inspect_err(|_| capture(session, txn, &mut captured))
+            })
+        } else {
+            self.execute_prepared_in_txn_unscrubbed(ctx, session, txn, prepared, parsed)
+        };
+        result
             .map_err(|e| self.scrub_error_with_names(ctx.tenant_id(), names.as_ref(), e))
             .map(|o| self.scrub_outcome_with_names(ctx, names.as_ref(), o))
     }
@@ -13972,9 +14072,11 @@ impl EngineCore {
         sql: &str,
     ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
         Self::check_resolution_tenant(session, ctx)?;
-        self.execute_sql_in_session_unscrubbed(ctx, session, sql)
-            .map_err(|e| self.scrub_error(ctx, e))
-            .map(|o| self.scrub_outcome(ctx, o))
+        crate::constraint::rebuild::run_with_retry(&self.storage, |_| {
+            self.execute_sql_in_session_unscrubbed(ctx, session, sql)
+        })
+        .map_err(|e| self.scrub_error(ctx, e))
+        .map(|o| self.scrub_outcome(ctx, o))
     }
 
     /// [`Self::execute_sql_in_session`] のトランザクション対応版（SQL-31・
@@ -14135,7 +14237,14 @@ impl EngineCore {
     ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
         Self::check_resolution_tenant(session, ctx)?;
         let names = self.txn_display_names(ctx.tenant_id(), txn);
-        self.execute_sql_in_txn_unscrubbed(ctx, session, txn, sql)
+        let result = if txn.status() == crate::sql::transaction::TransactionStatus::Idle {
+            crate::constraint::rebuild::run_with_retry(&self.storage, |_| {
+                self.execute_sql_in_txn_unscrubbed(ctx, session, txn, sql)
+            })
+        } else {
+            self.execute_sql_in_txn_unscrubbed(ctx, session, txn, sql)
+        };
+        result
             .map_err(|e| self.scrub_error_with_names(ctx.tenant_id(), names.as_ref(), e))
             .map(|o| self.scrub_outcome_with_names(ctx, names.as_ref(), o))
     }
@@ -14299,7 +14408,11 @@ impl EngineCore {
         let scope = crate::storage::read_only_scope::StatementModeScope::enter(
             access_mode == crate::sql::transaction::TxnAccessMode::ReadOnly,
         );
-        let result = scope.finish(self.dispatch_parsed_in_txn(ctx, session, txn, parsed));
+        let result = scope.finish(crate::constraint::rebuild::run_in_transaction(
+            &self.storage,
+            txn,
+            |txn| self.dispatch_parsed_in_txn(ctx, session, txn, parsed),
+        ));
         if let Err(e) = &result {
             // 文の本体は失敗を Tx へ反映済み。安全網（`finish`）だけが拒否した場合もここで失敗にする。
             txn.fail_for(e);
@@ -24054,8 +24167,12 @@ impl EngineCore {
         triggers: Option<&crate::trigger::TriggerRuntime<'_>>,
     ) -> Result<crate::sql::exec::InsertOutcome, crate::sql::allowlist::SqlSurfaceError> {
         let names = self.txn_display_names(ctx.tenant_id(), txn);
-        self.commit_copy_in_txn_unscrubbed(ctx, txn, batch, triggers)
-            .map_err(|e| self.scrub_error_with_names(ctx.tenant_id(), names.as_ref(), e))
+        // 作り直しにも COPY の期限を効かせる（内側の区間とは早い方が勝つ）。
+        let _deadline_scope = crate::interrupt::DeadlineScope::install(batch.deadline);
+        crate::constraint::rebuild::run_in_transaction(&self.storage, txn, |txn| {
+            self.commit_copy_in_txn_unscrubbed(ctx, txn, batch, triggers)
+        })
+        .map_err(|e| self.scrub_error_with_names(ctx.tenant_id(), names.as_ref(), e))
     }
 
     /// [`Self::commit_copy_in_txn`] の本体。出口の内部キー表示変換（`scrub_error`）だけが公開入口と異なる。

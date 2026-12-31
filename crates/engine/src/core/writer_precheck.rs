@@ -270,7 +270,7 @@ impl EngineCore {
     }
 
     /// Sync 区間の暗黙 Tx は最初の書き込みの Execute の前に占有を取るので、その前に同じ判定をする（拡張クエリ。
-    /// `begin_sync_section_transaction` が呼ぶ）。`read_only` の文は本体が `25006` で拒否するので判定しない。
+    /// `precheck_section_writer` が呼ぶ）。`read_only` の文は本体が `25006` で拒否するので判定しない。
     /// 文脈のスコープは `execute_parsed_statement_body` と同じ値を張り、束縛の結果を揃える。
     pub(super) fn precheck_section_start(
         &self,

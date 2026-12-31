@@ -219,6 +219,19 @@ impl EngineCore {
         parsed: &super::ParsedSql,
         access_mode: crate::sql::transaction::TxnAccessMode,
     ) -> Result<crate::sql::SqlOutcome, SqlSurfaceError> {
+        crate::constraint::rebuild::run_without_retry(&self.storage, || {
+            self.execute_dml_in_implicit_txn(ctx, session, parsed, access_mode)
+        })
+    }
+
+    /// [`Self::execute_subquery_dml_autocommit`] の本体。戻った時点で暗黙 Tx は閉じている。
+    fn execute_dml_in_implicit_txn(
+        &self,
+        ctx: &PolicyContext,
+        session: &mut SessionState,
+        parsed: &super::ParsedSql,
+        access_mode: crate::sql::transaction::TxnAccessMode,
+    ) -> Result<crate::sql::SqlOutcome, SqlSurfaceError> {
         let mut txn = self.new_session_transaction();
         txn.enter_autocommit_block_with(access_mode);
         txn.begin_implicit(&self.storage, session)?;

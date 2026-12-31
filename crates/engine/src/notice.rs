@@ -199,6 +199,8 @@ thread_local! {
 
 /// 通知 1 件を現スレッドの区間へ溜める。区間が無ければ何もしない。上限超過分は捨てる。
 pub(crate) fn push_notice(n: Notice) {
+    // 文をやり直すと同じ通知が二重に届く。
+    crate::constraint::rebuild::mark_irreversible();
     SINK.with(|s| {
         let mut guard = s.borrow_mut();
         let Some(sink) = guard.as_mut() else {

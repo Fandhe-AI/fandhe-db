@@ -4,7 +4,7 @@
 //! 1 文あたりのコストを書き込み行数・キー数に比例させる（テナントの保有行数には比例しない）。
 //!
 //! - 索引テーブルの物理レイアウト: キーは `(tenant_id, subkey)`。第 1 要素は常にサーバー側導出テナント（RLS-9・TABLE-12）。`subkey` は先頭 1 バイトで分ける。
-//!   - `0x00`（[`MARKER_SUBKEY`]）: 構築済みマーカー。値は `[format_version: u32 BE][signature]`。`signature`（[`schema_signature`]）が宣言済み一意キー構成（列・型・式・部分索引の述語）と食い違えば次回の検査で再構築する。
+//!   - `0x00`（[`MARKER_SUBKEY`]）: 構築済みマーカー。値は `[format_version: u32 BE][signature]`。`signature`（[`schema_signature`]）が宣言済み一意キー構成（列・型・式・部分索引の述語）と食い違えば次回の検査で再構築する。分割した作り直しの途中は、別の版番号の値を置く（[`split`]）。
 //!   - `0x01`（[`forward_subkey`]）: `[0x01][ordinal: u16 BE][正準キー]`。値はそのキーを持つ行の rowid（u64 BE）。`ordinal` は [`super::key_specs`] の宣言順（主キー → UNIQUE 制約 → 式一意索引 → 部分 UNIQUE 索引）。
 //!   - `0x02`（[`reverse_subkey`]）: `[0x02][id: u64 BE]`。値はその行が所有する正引きサブキー列（[`encode_reverse`]）。古い正引きの後片付けに使う。
 //! - 正しさの不変条件（遅延検証）: マーカーが立つテナントでは、生存行の NULL でない各キー K に正引き `(tenant, K) → id` が必ず存在する。削除済み・キー変更済みの行を指す stale な正引きは許す。[`check_and_update`] は指された行を読み戻してキーを再計算し、一致すれば違反、不一致・不在なら stale として上書きする（読み戻しは 1 件あたり高々 1 行）。[`forget_rows_in_txn`] の後片付けは肥大化を防ぐ衛生措置で、判定の正しさには関与しない。
@@ -20,6 +20,9 @@ use crate::storage::rowid::{row_key, split_row_key, RowId};
 use crate::tenant::TenantWriteError;
 use redb::{ReadableTable, TableHandle};
 use std::collections::{HashMap, HashSet};
+
+mod split;
+pub(super) use split::{advance, StepBudget, StepResult, STEP_TIME};
 
 /// 索引エントリの永続フォーマットバージョン。列宣言のシグネチャと合わせて
 /// マーカーに書き込み、いずれかが変わった場合に自動再構築させる。
@@ -140,7 +143,8 @@ fn schema_signature(
             out.extend_from_slice(&name_bytes[..usize::from(len)]);
         }
     }
-    // 一意の式索引（Issue #1651）。式の変更・参照列の改名や型変更でマーカーが不一致になり再構築される。
+    // 一意の式索引（Issue #1651）。式の変更・参照列の型変更でマーカーが不一致になり再構築される。改名でも署名は
+    // 変わるが、マーカーを付け替えるので作り直さない（[`reassign_markers_in_txn`]）。
     plan.push_expression_signature(schema, compiled, &mut out)?;
     Ok(out)
 }
@@ -265,16 +269,27 @@ fn check_progress(index_table: &IndexTable<'_>, done: usize) -> Result<(), Tenan
     Ok(())
 }
 
-/// テナント範囲 `(tenant_id, ..)` の索引エントリを最大 [`CLEAR_CHUNK_LIMIT`]
-/// 件だけ収集して削除し、まだ残っている可能性があれば `true` を返す
-/// （呼び出し元は `false` になるまでループする）。範囲走査中は
-/// `index_table` への書き込みができない（借用が競合する）ため、収集と
-/// 削除を分離する。中断は [`check_progress`]。
+/// [`clear_tenant_chunk`] の結果。
+struct Cleared {
+    /// 消したキーの数とバイト数。
+    keys: usize,
+    bytes: usize,
+    /// まだ残っている可能性があるか。
+    more: bool,
+}
+
+/// テナント範囲 `(tenant_id, ..)` の索引エントリを、小さい順に最大 `max_keys` 件・約 `max_bytes` バイト消す。
+/// - 呼び出し元は `more` が偽になるまで繰り返す。サブキーの順でマーカーが最初に消える
+/// - 範囲走査中は `index_table` へ書けないため、収集と削除を分ける。中断は [`check_progress`]
 fn clear_tenant_chunk(
     index_table: &mut IndexTable<'_>,
     tenant_id: &str,
-) -> Result<bool, TenantWriteError> {
+    max_keys: usize,
+    max_bytes: usize,
+) -> Result<Cleared, TenantWriteError> {
     let mut victims: Vec<Vec<u8>> = Vec::new();
+    let mut bytes = 0usize;
+    let mut more = false;
     {
         let start = std::ops::Bound::Included((tenant_id, [].as_slice()));
         let end = std::ops::Bound::Excluded((tenant_id, [0xffu8].as_slice()));
@@ -289,20 +304,34 @@ fn clear_tenant_chunk(
                 // （`enumerate_dml_candidates` と同じ判断）。
                 break;
             }
+            bytes = bytes.saturating_add(subkey.len());
             victims.push(subkey.to_vec());
-            if victims.len() >= CLEAR_CHUNK_LIMIT {
+            if victims.len() >= max_keys || bytes >= max_bytes {
+                more = true;
                 break;
             }
         }
     }
-    let more = victims.len() >= CLEAR_CHUNK_LIMIT;
     for (done, subkey) in victims.iter().enumerate() {
         check_progress(index_table, done)?;
         index_table
             .remove((tenant_id, subkey.as_slice()))
             .map_err(storage_error)?;
     }
-    Ok(more)
+    Ok(Cleared {
+        keys: victims.len(),
+        bytes,
+        more,
+    })
+}
+
+/// テナントの索引エントリを、1 つの write トランザクションの中で全部消す。
+fn clear_tenant_entries(
+    index_table: &mut IndexTable<'_>,
+    tenant_id: &str,
+) -> Result<(), TenantWriteError> {
+    while clear_tenant_chunk(index_table, tenant_id, CLEAR_CHUNK_LIMIT, usize::MAX)?.more {}
+    Ok(())
 }
 
 /// テナント `tenant_id` の索引エントリ（マーカー含む）をすべて削除する。
@@ -328,8 +357,7 @@ pub(super) fn clear_tenant_in_txn(
     let mut index_table = write_txn
         .open_table_logged(crate::catalog::user_uniq_table_def(&index_table_name))
         .map_err(table_error)?;
-    while clear_tenant_chunk(&mut index_table, tenant_id)? {}
-    Ok(())
+    clear_tenant_entries(&mut index_table, tenant_id)
 }
 
 /// 削除された行 `ids`（同一テナント）が所有していた正引きエントリを後片付け
@@ -390,15 +418,14 @@ pub(super) fn forget_rows_in_txn(
     Ok(())
 }
 
-/// テナントの索引が完全に構築済みであることを確認し、未構築（マーカー不在・
-/// 列宣言シグネチャ不一致）なら自テナントの既存行だけを対象に再構築する。
-/// `written_ids`（今回の書き込みで書いた・上書きした id）は対象から除外
-/// する——それらは [`check_and_update`] が別途処理するため、ここで扱うと
-/// 二重処理になる。
-///
-/// バックフィル中に既存行どうしの一意キー重複を検出した場合は、内部矛盾
-/// として fail-closed に拒否する（既存行は一意性が保証済みのため通常は到達しない）。
+/// テナントの索引が完全に構築済みであることを確認し、そうでなければ自テナントの既存行から作り終える。
+/// - `written_ids`（今回書いた行）は除く。[`check_and_update`] が続けて処理する
+/// - 作りかけ（[`split`]）なら続きから、無効なら残りのキーを消して先頭から作る
+/// - 残りが大きければ、`(write_txn, 表名)` で区間の持ち主へ渡して `54000` を返す（[`super::rebuild`]）
+/// - エラー: 既存行どうしの重複は内部矛盾として拒否する（既存行は一意性が保証済み）
+#[allow(clippy::too_many_arguments)]
 pub(super) fn ensure_tenant_index<R>(
+    (write_txn, table_name): (&redb::WriteTransaction, &str),
     row_table: &R,
     index_table: &mut IndexTable<'_>,
     schema: &TableSchema,
@@ -411,87 +438,186 @@ where
     R: ReadableTable<(&'static str, u64), &'static [u8]>,
 {
     let signature = schema_signature(schema, plan, compiled)?;
-    let marker_key = (tenant_id, MARKER_SUBKEY.as_slice());
-    let up_to_date = match index_table.get(marker_key).map_err(storage_error)? {
-        Some(guard) => marker_matches(guard.value(), &signature),
-        None => false,
-    };
-    if up_to_date {
-        return Ok(());
-    }
-
-    // マーカー不在・不一致: 自テナントの索引エントリを丸ごと無効化してから
-    // 既存行（`written_ids` を除く）を再構築する。
-    while clear_tenant_chunk(index_table, tenant_id)? {}
-
-    // 行ストアを走査しながら索引テーブルへ逐次書き込む。全行のキーを蓄積すると
-    // 保持量が行数・キー長に比例して増え OOM の要因になるため、保持するのは 1 行分
-    // （`values`・`forward_subs`）に限る。重複判定は、直前に `clear_tenant_chunk` で
-    // 空にした索引テーブルへの点照会で行う（挿入済みの正引きキーだけがヒットする）。
-    let start = std::ops::Bound::Included(row_key(tenant_id, RowId::from_index_raw(0)));
-    let end = std::ops::Bound::Included(row_key(tenant_id, RowId::from_index_raw(u64::MAX)));
-    {
-        let iter = row_table
-            .range::<(&str, u64)>((start, end))
-            .map_err(storage_error)?;
-        for (done, entry) in iter.enumerate() {
-            let (k, v) = entry.map_err(storage_error)?;
-            let (key_tenant, id) = split_row_key(k.value());
-            if key_tenant != tenant_id {
-                break;
-            }
-            check_progress(index_table, done)?;
-            if written_ids.contains(&id) {
-                // 今回の書き込み対象は `check_and_update` 側で処理する。
-                continue;
-            }
-            let keys = plan.row_keys(schema, compiled, id.legacy_id(), v.value())?;
-            let mut forward_subs: Vec<Vec<u8>> = Vec::new();
-            for (ordinal, key) in keys.into_iter().enumerate() {
-                let Some(canonical) = key else {
-                    continue;
-                };
-                let ordinal_u16 = u16::try_from(ordinal)
-                    .map_err(|_| internal("unique key ordinal exceeds u16 range"))?;
-                let sub = forward_subkey(ordinal_u16, &canonical);
-                let owner = match index_table
-                    .get((tenant_id, sub.as_slice()))
-                    .map_err(storage_error)?
-                {
-                    Some(guard) => Some(decode_row_id(guard.value())?),
-                    None => None,
-                };
-                if let Some(owner) = owner {
-                    if owner != id {
-                        return Err(internal(
-                            "internal: duplicate unique key found while backfilling persistent index",
-                        ));
-                    }
-                }
-                index_table
-                    .insert(
-                        (tenant_id, sub.as_slice()),
-                        id.to_index_raw().to_be_bytes().as_slice(),
-                    )
-                    .map_err(storage_error)?;
-                forward_subs.push(sub);
-            }
-            if !forward_subs.is_empty() {
-                let rev_value = encode_reverse(forward_subs.iter())?;
-                index_table
-                    .insert(
-                        (tenant_id, reverse_subkey(id).as_slice()),
-                        rev_value.as_slice(),
-                    )
-                    .map_err(storage_error)?;
+    let state = split::index_state(index_table, tenant_id, &signature)?;
+    if state != split::IndexState::Complete {
+        let limit = split::inline_limit(index_table, plan);
+        let remaining =
+            split::remaining(row_table, index_table, tenant_id, state, written_ids, limit)?;
+        if remaining != split::Remaining::Nothing {
+            let large = remaining == split::Remaining::Split;
+            if super::rebuild::request(write_txn, tenant_id, table_name, large) {
+                return Err(super::rebuild::deferred());
             }
         }
     }
+    let from = match state {
+        split::IndexState::Complete => return Ok(()),
+        split::IndexState::Partial(next) => next,
+        split::IndexState::Invalid => {
+            clear_tenant_entries(index_table, tenant_id)?;
+            RowId::from_index_raw(0)
+        }
+    };
 
+    // 書いたキーのバイト数。目安を超えたら、残りの行数が少なくても大きい作り直しとして文の外へ回す。
+    let mut bytes = 0usize;
+    // 行を走査しながら逐次書き込み、保持するのは 1 行分に限る（全行分を溜めると行数に比例して増える）。
+    for (done, entry) in rows_from(row_table, tenant_id, from)?.enumerate() {
+        let (k, v) = entry.map_err(storage_error)?;
+        let (key_tenant, id) = split_row_key(k.value());
+        if key_tenant != tenant_id {
+            break;
+        }
+        check_progress(index_table, done)?;
+        if !written_ids.contains(&id) {
+            let was_within = !split::exceeds_inline(index_table, bytes);
+            let (_, written) = index_row(
+                row_table,
+                index_table,
+                schema,
+                plan,
+                compiled,
+                tenant_id,
+                id,
+                v.value(),
+            )?;
+            bytes = bytes.saturating_add(written);
+            if was_within
+                && split::exceeds_inline(index_table, bytes)
+                && super::rebuild::request(write_txn, tenant_id, table_name, true)
+            {
+                return Err(super::rebuild::deferred());
+            }
+        }
+    }
+    put_marker(index_table, tenant_id, &marker_value(&signature))
+}
+
+/// テナントの索引が完成しているか。偽なら、続く [`ensure_tenant_index`] が作り直しを始めうる。
+pub(super) fn is_tenant_index_complete(
+    index_table: &IndexTable<'_>,
+    schema: &TableSchema,
+    plan: &UniqueKeyPlan,
+    compiled: Option<&CompiledIndexExpressions>,
+    tenant_id: &str,
+) -> Result<bool, TenantWriteError> {
+    let signature = schema_signature(schema, plan, compiled)?;
+    Ok(split::index_state(index_table, tenant_id, &signature)? == split::IndexState::Complete)
+}
+
+/// テナントの行を、`from` から rowid の昇順に走査する。
+fn rows_from<'t, R>(
+    row_table: &'t R,
+    tenant_id: &'t str,
+    from: RowId,
+) -> Result<redb::Range<'t, (&'static str, u64), &'static [u8]>, TenantWriteError>
+where
+    R: ReadableTable<(&'static str, u64), &'static [u8]>,
+{
+    let start = std::ops::Bound::Included(row_key(tenant_id, from));
+    let end = std::ops::Bound::Included(row_key(tenant_id, RowId::from_index_raw(u64::MAX)));
+    row_table
+        .range::<(&str, u64)>((start, end))
+        .map_err(storage_error)
+}
+
+fn put_marker(
+    index_table: &mut IndexTable<'_>,
+    tenant_id: &str,
+    value: &[u8],
+) -> Result<(), TenantWriteError> {
     index_table
-        .insert(marker_key, marker_value(&signature).as_slice())
+        .insert((tenant_id, MARKER_SUBKEY.as_slice()), value)
         .map_err(storage_error)?;
     Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// 作り直しの 1 行にかかる時間（時間の上限の試験用）。
+    static ROW_DELAY: std::cell::Cell<std::time::Duration> =
+        const { std::cell::Cell::new(std::time::Duration::ZERO) };
+}
+
+/// 行 1 つのキーを索引へ足し、書いた `(件数, バイト数)` を返す。
+///
+/// 別の行が同じキーを指していれば、その行を読み戻して確かめる。今もそのキーを持つなら重複（内部矛盾）で、
+/// 持たない・行が無いなら古い項目なので上書きする（作りかけの索引には、消えた行の項目が残りうる）。
+#[allow(clippy::too_many_arguments)]
+fn index_row<R>(
+    row_table: &R,
+    index_table: &mut IndexTable<'_>,
+    schema: &TableSchema,
+    plan: &UniqueKeyPlan,
+    compiled: Option<&CompiledIndexExpressions>,
+    tenant_id: &str,
+    id: RowId,
+    row: &[u8],
+) -> Result<(usize, usize), TenantWriteError>
+where
+    R: ReadableTable<(&'static str, u64), &'static [u8]>,
+{
+    #[cfg(test)]
+    std::thread::sleep(ROW_DELAY.with(std::cell::Cell::get));
+    let mut forward_subs: Vec<Vec<u8>> = Vec::new();
+    let mut bytes = 0usize;
+    for (ordinal, key) in plan
+        .row_keys(schema, compiled, id.legacy_id(), row)?
+        .into_iter()
+        .enumerate()
+    {
+        let Some(canonical) = key else {
+            continue;
+        };
+        let ordinal_u16 =
+            u16::try_from(ordinal).map_err(|_| internal("unique key ordinal exceeds u16 range"))?;
+        let sub = forward_subkey(ordinal_u16, &canonical);
+        let owner = match index_table
+            .get((tenant_id, sub.as_slice()))
+            .map_err(storage_error)?
+        {
+            Some(guard) => Some(decode_row_id(guard.value())?),
+            None => None,
+        };
+        if let Some(owner) = owner.filter(|o| *o != id) {
+            let current = match row_table
+                .get(row_key(tenant_id, owner))
+                .map_err(storage_error)?
+            {
+                Some(guard) => plan
+                    .row_keys(schema, compiled, owner.legacy_id(), guard.value())?
+                    .into_iter()
+                    .nth(ordinal)
+                    .flatten(),
+                None => None,
+            };
+            if current.as_deref() == Some(canonical.as_slice()) {
+                return Err(internal(
+                    "internal: duplicate unique key found while backfilling persistent index",
+                ));
+            }
+        }
+        index_table
+            .insert(
+                (tenant_id, sub.as_slice()),
+                id.to_index_raw().to_be_bytes().as_slice(),
+            )
+            .map_err(storage_error)?;
+        bytes = bytes.saturating_add(sub.len()).saturating_add(8);
+        forward_subs.push(sub);
+    }
+    if forward_subs.is_empty() {
+        return Ok((0, 0));
+    }
+    let rev_value = encode_reverse(forward_subs.iter())?;
+    let rev_sub = reverse_subkey(id);
+    index_table
+        .insert((tenant_id, rev_sub.as_slice()), rev_value.as_slice())
+        .map_err(storage_error)?;
+    bytes = bytes
+        .saturating_add(rev_sub.len())
+        .saturating_add(rev_value.len());
+    Ok((forward_subs.len().saturating_add(1), bytes))
 }
 
 /// 列の改名で、全テナントの構築済みマーカーを署名 `old` から `new` へ付け替える（キーには触れない）。

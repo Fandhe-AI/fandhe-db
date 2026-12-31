@@ -93,6 +93,12 @@ const TABLE: &[(&str, usize, Class, &str)] = &[
         "一意性・参照整合性・CHECK・生成列の照合（Issue #3328）の検査。テナント内の全行で判定する（ポリシーで隠れた行も含む。親 #2272 の規則）",
     ),
     (
+        "constraint/rebuild.rs",
+        1,
+        Class::NonRead,
+        "一意キー索引の作り直し（Issue #4661）。索引はテナント内の全行と一致させる（constraint.rs と同じ規則）。利用者へ行を返さない",
+    ),
+    (
         "constraint/referential_triggers.rs",
         3,
         Class::NonRead,

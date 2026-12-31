@@ -1539,6 +1539,40 @@ impl<'e> SessionTransaction<'e> {
         Ok(started)
     }
 
+    /// DDL を積んでいない暗黙 `Active` なら true。索引の作り直しを Tx の外へ出せるかの判定に使う（DDL を積んだ Tx の
+    /// 定義は外から見えない）。
+    pub(crate) fn is_implicit_without_ddl(&self) -> bool {
+        self.is_implicit_active() && !self.has_ddl()
+    }
+
+    /// まだ 1 文も実行していない Sync 区間の暗黙 Tx なら、その世代。[`Self::restart_sync_section`] へ渡す。
+    pub(crate) fn unused_sync_section(&self) -> Option<u64> {
+        match &self.state {
+            TxnState::Active(a)
+                if a.origin == TxnOrigin::Implicit
+                    && a.scope == ImplicitScope::SyncSection
+                    && a.statements == 0 =>
+            {
+                Some(self.generation)
+            }
+            _ => None,
+        }
+    }
+
+    /// 最初の文が失敗して終わった Sync 区間の Tx を、同じ世代で開き直す（一意キー索引の作り直しの後のやり直し）。
+    /// - 前提: `generation` は同じ文の実行の直前に [`Self::unused_sync_section`] が返した値。間に別の Tx は無く、
+    ///   portal が結び付いた世代を変えずに済む
+    pub(crate) fn restart_sync_section(
+        &mut self,
+        storage: &'e crate::storage::Storage,
+        session: &SessionState,
+        generation: u64,
+    ) -> Result<(), SqlSurfaceError> {
+        self.begin_sync_section(storage, session, SectionWriterWait::Block)?;
+        self.generation = generation;
+        Ok(())
+    }
+
     /// 暗黙 `Active` が書き込み（表・採番・UDF カタログ）を持つなら true。行ロックだけの区間は false。
     /// commit 前に読む（commit 後は状態が `Idle` へ戻る）。暗黙 `Active` 以外は false。
     pub fn implicit_has_writes(&self) -> bool {
@@ -1616,6 +1650,7 @@ impl<'e> SessionTransaction<'e> {
                 } = *active;
                 if started_at.elapsed() > self.limits.max_duration {
                     drop(writer);
+                    crate::constraint::rebuild::advance_written(storage, &written_by_tenant);
                     *session = session_at_begin;
                     return Err(SqlSurfaceError::payload_too_large(LIMIT_EXCEEDED_MESSAGE));
                 }
@@ -1636,6 +1671,9 @@ impl<'e> SessionTransaction<'e> {
                 // 移すのは commit の成功後だけ（失敗時は `cursors` ごと破棄。`WITHOUT HOLD` も同じ）。
                 if committed.is_ok() {
                     cursors.move_held_into(&mut self.held_cursors);
+                } else {
+                    // 作り直しを含む commit が上限を超えたら、次の再試行のために writer の外で進める（Issue #4661）。
+                    crate::constraint::rebuild::advance_written(storage, &written_by_tenant);
                 }
                 committed
             }
@@ -1667,6 +1705,25 @@ impl<'e> SessionTransaction<'e> {
         }
         // `writer` は drop（abort）され、内包する permit はその後に解放される。
         self.state = TxnState::Idle;
+        true
+    }
+
+    /// 上限で終わる暗黙の `Active` の [`Self::abort_if_implicit`]。writer を放した後、書いた表に登録済みの一意キー索引の
+    /// 作り直しがあれば 1 回だけ進める（取り消した作り直しを再試行が繰り返さないため。Issue #4661）。
+    fn abort_implicit_over_limit(&mut self) -> bool {
+        if !self.is_implicit_active() {
+            return false;
+        }
+        if let TxnState::Active(active) = std::mem::replace(&mut self.state, TxnState::Idle) {
+            let ActiveTxn {
+                writer,
+                written_by_tenant,
+                storage,
+                ..
+            } = *active;
+            drop(writer);
+            crate::constraint::rebuild::advance_written(storage, &written_by_tenant);
+        }
         true
     }
 
@@ -2577,7 +2634,9 @@ impl<'e> SessionTransaction<'e> {
             || active.statements >= self.limits.max_statements
         {
             // 上限超過は復帰させない（DoS 対策。writer を即時に解放する。Issue #1947）。
-            self.fail_unrecoverable();
+            if !self.abort_implicit_over_limit() {
+                self.fail_unrecoverable();
+            }
             return Err(SqlSurfaceError::payload_too_large(LIMIT_EXCEEDED_MESSAGE));
         }
         if let Some(id) = operation_id {
@@ -3374,6 +3433,14 @@ impl<'e> SessionTransaction<'e> {
                     crate::catalog::oid_ddl::PREFETCH_WANT,
                     !acquire.is_nowait(),
                 )?;
+                // 前の Tx が残した一意キー索引の作り直しを 1 commit 分だけ進める（Issue #4661）。
+                if !acquire.is_nowait() {
+                    crate::constraint::rebuild::advance_registered(
+                        active.storage,
+                        ctx.tenant_id(),
+                        active.started_at.checked_add(self.limits.max_duration),
+                    );
+                }
                 let acquired = if acquire.is_nowait() {
                     active.storage.begin_explicit_write_txn_nowait()
                 } else {
@@ -3954,7 +4021,7 @@ impl<'e> SessionTransaction<'e> {
         }
         // 暗黙 Tx は `Failed` にせず abort して `Idle` へ戻す。Sync 区間の Tx はメッセージをまたぐため、
         // 破棄したことを印に残し、wire 層が次の要求で `54000` として報告する。
-        if self.abort_if_implicit() {
+        if self.abort_implicit_over_limit() {
             self.implicit_expired = true;
             return true;
         }

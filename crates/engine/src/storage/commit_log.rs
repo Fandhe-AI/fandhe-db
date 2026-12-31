@@ -706,6 +706,11 @@ fn frame_for(write_txn: &redb::WriteTransaction) -> Option<Arc<Frame>> {
     frames_lock().get(&addr_of(write_txn)).cloned()
 }
 
+/// commit 記録の対象の write トランザクションか（一時表用の `Storage` は対象外）。
+pub(crate) fn is_recorded(write_txn: &redb::WriteTransaction) -> bool {
+    frame_for(write_txn).is_some()
+}
+
 /// 行を 1 件書き換える（挿入・更新の前後・削除）ことを足跡へ積む。frame が無い write
 /// トランザクション（一時表・テスト fixture）では何もしない。
 pub(crate) fn note_row(
