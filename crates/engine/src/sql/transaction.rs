@@ -777,6 +777,9 @@ struct ActiveTxn<'e> {
     /// [`Self::mark_written`] を必ず呼ぶ契約とする（呼び出し元は `core.rs` の
     /// INSERT／TRUNCATE の 2 箇所のみ）。
     written_by_tenant: std::collections::BTreeSet<(String, String)>,
+    /// 一意キー索引の作り直しが終わらずに失敗した文の `(tenant_id, table)`（Issue #4661）。writer を放すときに
+    /// 作り直しを進める（[`SessionTransaction::release_and_advance_rebuild`]）。
+    unfinished_rebuilds: std::collections::BTreeSet<(String, String)>,
     has_writes: bool,
     /// `SET CONSTRAINTS` の指定（Issue #4242。この Tx の権威。writer があれば frame へ写しを置く）。
     /// Tx と一緒に捨てられるため、COMMIT・ROLLBACK 後は宣言どおりに戻る。
@@ -1192,6 +1195,8 @@ pub struct SessionTransaction<'e> {
     oid_prefetch_class: Option<crate::catalog::oid_ddl::OidPrefetchClass>,
     /// 暗黙 Tx が [`Self::release_if_expired`] で破棄されたことの印（[`Self::take_implicit_expired`]）。
     implicit_expired: bool,
+    /// 今の Tx の開始で、登録済みの一意キー索引の作り直しを進めた（[`Self::advanced_rebuild`]）。
+    advanced_rebuild: bool,
     /// 実行中の簡易クエリ 1 通・Sync 区間の記録（無ければ `None`）。`SessionState` ではなくここに置くのは、
     /// 巻き戻しが使うセッションの写しに、終わった通の記録を残さないため。
     autocommit_block: Option<AutocommitBlock>,
@@ -1232,6 +1237,7 @@ impl<'e> SessionTransaction<'e> {
             deallocate_all_requested: false,
             oid_prefetch_class: None,
             implicit_expired: false,
+            advanced_rebuild: false,
             autocommit_block: None,
         }
     }
@@ -1727,6 +1733,57 @@ impl<'e> SessionTransaction<'e> {
         true
     }
 
+    /// 時間の上限で終わる明示 Tx の writer を放し、書いた表に登録済みの一意キー索引の作り直しを 1 回だけ進める
+    /// （Issue #4661）。`BEGIN` 時点のセッション状態を返す。次の Tx の開始で進める経路は残り時間と休みに頼るので、
+    /// 上限の後半に書く Tx だけの表では、ここで進めないと再試行が終わらない。
+    fn release_and_advance_rebuild(&self, active: ActiveTxn<'e>, over_limit: bool) -> SessionState {
+        let ActiveTxn {
+            writer,
+            savepoint_base,
+            written_by_tenant,
+            mut unfinished_rebuilds,
+            storage,
+            session_at_begin,
+            ..
+        } = active;
+        drop(savepoint_base);
+        drop(writer);
+        if over_limit {
+            unfinished_rebuilds.extend(written_by_tenant);
+        }
+        self.advance_unless_done(storage, &unfinished_rebuilds);
+        session_at_begin
+    }
+
+    /// 書いた表の登録済みの作り直しを 1 回だけ進める。この Tx の開始で進めていれば何もしない。
+    fn advance_unless_done(
+        &self,
+        storage: &crate::storage::Storage,
+        written: &std::collections::BTreeSet<(String, String)>,
+    ) {
+        if !self.advanced_rebuild {
+            crate::constraint::rebuild::advance_written(storage, written);
+        }
+    }
+
+    /// この Tx の開始で、登録済みの一意キー索引の作り直しを進めたか。
+    pub(crate) fn advanced_rebuild(&self) -> bool {
+        self.advanced_rebuild
+    }
+
+    /// 作り直しが終わらずに失敗した文の表を記録する。writer を持つ明示 Tx が無ければ何もせず偽を返す。
+    pub(crate) fn note_unfinished_rebuild(&mut self, tenant: String, table: String) -> bool {
+        match &mut self.state {
+            TxnState::Active(active) | TxnState::FailedRecoverable(active)
+                if active.origin == TxnOrigin::Explicit && active.writer.is_some() =>
+            {
+                active.unfinished_rebuilds.insert((tenant, table));
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn begin_with_origin(
         &mut self,
         storage: &'e crate::storage::Storage,
@@ -1746,6 +1803,7 @@ impl<'e> SessionTransaction<'e> {
         };
         match &self.state {
             TxnState::Idle => {
+                self.advanced_rebuild = false;
                 // 壁時計の読み取り失敗（範囲外）は writer を開く前に fail-closed で返す
                 // （状態は `Idle` のまま）。
                 let txn_start_micros = crate::sql::time_fn::now_micros()?;
@@ -1856,6 +1914,7 @@ impl<'e> SessionTransaction<'e> {
                     seen_operation_ids: SeenOperationIds::default(),
                     written_tables: HashSet::new(),
                     written_by_tenant: std::collections::BTreeSet::new(),
+                    unfinished_rebuilds: std::collections::BTreeSet::new(),
                     has_writes: false,
                     constraint_modes: crate::constraint::ConstraintModes::default(),
                     function_scopes: std::collections::BTreeSet::new(),
@@ -1927,6 +1986,7 @@ impl<'e> SessionTransaction<'e> {
                     ddl,
                     session_at_begin,
                     written_by_tenant,
+                    mut unfinished_rebuilds,
                     written_tables,
                     storage,
                     savepoint_base,
@@ -1939,6 +1999,8 @@ impl<'e> SessionTransaction<'e> {
                 if started_at.elapsed() > self.limits.max_duration {
                     // `writer` を drop（abort）し、内包する permit を解放する。
                     drop(writer);
+                    unfinished_rebuilds.extend(written_by_tenant);
+                    self.advance_unless_done(storage, &unfinished_rebuilds);
                     self.state = TxnState::Failed {
                         session_at_begin: Box::new(session_at_begin),
                         expired: false,
@@ -1963,6 +2025,9 @@ impl<'e> SessionTransaction<'e> {
                 // 移すのは commit の成功後だけ（失敗時は `cursors` ごと破棄。`WITHOUT HOLD` も同じ）。
                 if committed.is_ok() {
                     cursors.move_held_into(&mut self.held_cursors);
+                } else {
+                    unfinished_rebuilds.extend(written_by_tenant);
+                    self.advance_unless_done(storage, &unfinished_rebuilds);
                 }
                 committed
             }
@@ -2020,7 +2085,7 @@ impl<'e> SessionTransaction<'e> {
                 // `writer` は先に drop（abort）してから `permit` を解放する
                 // （構造体のフィールド宣言順どおりの drop 順序。writer_gate
                 // モジュールドキュメント参照）。
-                *session = active.session_at_begin;
+                *session = self.release_and_advance_rebuild(*active, false);
                 self.state = TxnState::Idle;
                 Ok(())
             }
@@ -2033,7 +2098,7 @@ impl<'e> SessionTransaction<'e> {
             }
             TxnState::FailedRecoverable(active) => {
                 // 保持していた writer は drop（abort）され、permit が解放される（Issue #1947）。
-                *session = active.session_at_begin;
+                *session = self.release_and_advance_rebuild(*active, false);
                 self.state = TxnState::Idle;
                 Ok(())
             }
@@ -2635,7 +2700,7 @@ impl<'e> SessionTransaction<'e> {
         {
             // 上限超過は復帰させない（DoS 対策。writer を即時に解放する。Issue #1947）。
             if !self.abort_implicit_over_limit() {
-                self.fail_unrecoverable();
+                self.expire_explicit(false);
             }
             return Err(SqlSurfaceError::payload_too_large(LIMIT_EXCEEDED_MESSAGE));
         }
@@ -3435,7 +3500,7 @@ impl<'e> SessionTransaction<'e> {
                 )?;
                 // 前の Tx が残した一意キー索引の作り直しを 1 commit 分だけ進める（Issue #4661）。
                 if !acquire.is_nowait() {
-                    crate::constraint::rebuild::advance_registered(
+                    self.advanced_rebuild |= crate::constraint::rebuild::advance_registered(
                         active.storage,
                         ctx.tenant_id(),
                         active.started_at.checked_add(self.limits.max_duration),
@@ -4025,15 +4090,23 @@ impl<'e> SessionTransaction<'e> {
             self.implicit_expired = true;
             return true;
         }
-        if let TxnState::Active(active) | TxnState::FailedRecoverable(active) =
-            std::mem::replace(&mut self.state, TxnState::Idle)
-        {
-            self.state = TxnState::Failed {
-                session_at_begin: Box::new(active.session_at_begin),
-                expired: true,
-            };
-        }
+        self.expire_explicit(true);
         true
+    }
+
+    /// 上限を過ぎた明示 Tx を、`ROLLBACK TO` で戻れない `Failed` にして writer を放す。`expired` は、次の文へ
+    /// まだ `54000` を返していないか。
+    fn expire_explicit(&mut self, expired: bool) {
+        match std::mem::replace(&mut self.state, TxnState::Idle) {
+            TxnState::Active(active) | TxnState::FailedRecoverable(active) => {
+                let session_at_begin = Box::new(self.release_and_advance_rebuild(*active, true));
+                self.state = TxnState::Failed {
+                    session_at_begin,
+                    expired,
+                };
+            }
+            other => self.state = other,
+        }
     }
 
     /// `Failed` 中に `ROLLBACK` 以外の文を受け取ったときに返すエラー。

@@ -31,8 +31,12 @@ impl Drop for RowDelay {
 }
 
 fn short(core: EngineCore) -> Arc<EngineCore> {
+    with_limit(core, LIMIT)
+}
+
+fn with_limit(core: EngineCore, max_duration: Duration) -> Arc<EngineCore> {
     Arc::new(core.with_transaction_limits(TransactionLimits {
-        max_duration: LIMIT,
+        max_duration,
         ..TransactionLimits::default()
     }))
 }
@@ -42,11 +46,12 @@ fn short(core: EngineCore) -> Arc<EngineCore> {
 fn a_registered_rebuild_leaves_time_for_an_unrelated_transaction() {
     let (_g, path) = stuck("uniq-limits-unrelated");
     run(&path, &["CREATE TABLE other (id INT PRIMARY KEY)"]);
-    // 1 commit 分は 7 行（112 ms）で、時間で切らなければ必ず上限を超える。
-    let core = short(open_with_max_keys(&path, 200));
+    // 1 commit 分は 7 行（1,120 ms）で、時間で切らなければ必ず上限を超える。切れば 2 行（320 ms）で終わり、残りは
+    // 機械の遅さに対して十分に長い。
+    let core = with_limit(open_with_max_keys(&path, 200), LIMIT * 10);
     let failed = try_txn(&core, "t1", &["BEGIN", INSERT, "COMMIT"]);
     assert_eq!(failed, Err("54000".to_string()));
-    let _delay = RowDelay::set(16);
+    let _delay = RowDelay::set(160);
     let started = Instant::now();
     for id in 0.. {
         let insert = format!("INSERT INTO other (id) VALUES ({id})");
@@ -71,7 +76,7 @@ fn a_registered_rebuild_is_skipped_when_it_would_exhaust_the_time() {
     let core = limited(&path);
     let failed = try_txn(&core, "t1", &["BEGIN", INSERT, "COMMIT"]);
     assert_eq!(failed, Err("54000".to_string()));
-    let _delay = RowDelay::set(60);
+    let _delay = RowDelay::set(600);
     let advance = |left: u64| {
         let until = Instant::now().checked_add(Duration::from_millis(left));
         let storage = core.storage_handle();
@@ -81,7 +86,11 @@ fn a_registered_rebuild_is_skipped_when_it_would_exhaust_the_time() {
         .1
     };
     assert_eq!(advance(20), 0, "too little time is left");
-    assert_eq!(advance(100), 1, "one row takes more than half of the time");
+    assert_eq!(
+        advance(1_000),
+        1,
+        "one row takes more than half of the time"
+    );
     assert_eq!(advance(20_000), 0, "postponed");
 }
 
@@ -130,8 +139,8 @@ fn one_overrun_rests_every_registered_rebuild_of_the_tenant() {
         })
         .1
     };
-    let delay = RowDelay::set(60);
-    assert_eq!(advance("t1", 100), 1, "one row takes more than half");
+    let delay = RowDelay::set(600);
+    assert_eq!(advance("t1", 1_000), 1, "one row takes more than half");
     drop(delay);
     for _ in 0..5 {
         assert_eq!(advance("t1", 60_000), 0, "resting");
@@ -162,9 +171,8 @@ fn a_registered_rebuild_is_skipped_under_a_short_statement_deadline() {
     let core = limited(&path);
     let failed = try_txn(&core, "t1", &["BEGIN", INSERT, "COMMIT"]);
     assert_eq!(failed, Err("54000".to_string()));
-    let _delay = RowDelay::set(60);
-    let mut succeeded = 0;
-    for id in 0..20 {
+    let delay = RowDelay::set(60);
+    for id in 0..5 {
         let insert = format!("INSERT INTO other (id) VALUES ({id})");
         let deadline =
             crate::interrupt::StatementDeadline::after(Instant::now(), Duration::from_millis(30));
@@ -173,30 +181,49 @@ fn a_registered_rebuild_is_skipped_under_a_short_statement_deadline() {
             try_txn(&core, "t1", &["BEGIN", &insert, "COMMIT"])
         });
         assert_eq!(steps, 0, "{result:?}");
-        succeeded += usize::from(result.is_ok());
     }
-    // 遅い機械では 30 ms に収まらない回もあるので、全部の成功は求めない。
-    assert!(succeeded > 0);
+    drop(delay);
+    // 1 度でも試していれば（1 行で期限を過ぎて捨てる）休みに入り、すぐには進まない。
+    let (result, steps) = count_steps(&core, || {
+        try_txn(
+            &core,
+            "t1",
+            &["BEGIN", "INSERT INTO other (id) VALUES (90)", "COMMIT"],
+        )
+    });
+    assert_eq!(
+        (result, steps),
+        (Ok(()), 1),
+        "it was tried under the short deadline"
+    );
 }
 
 /// 1 commit 分の作り直しが文の期限より長くても、自動コミットの文は再試行のたびに進み、有限回で通る。
 #[test]
 fn an_autocommit_statement_makes_progress_under_a_short_deadline() {
     let (_g, path) = stuck("uniq-limits-autocommit");
-    let core = limited(&path);
     // 1 commit 分は 4 行以上（64 ms 以上）で、時間で切らなければ必ず期限を超える。
     let _delay = RowDelay::set(16);
     let mut failures = 0;
     loop {
-        let deadline =
-            crate::interrupt::StatementDeadline::after(Instant::now(), Duration::from_millis(50));
-        let _scope = crate::interrupt::DeadlineScope::install(deadline);
-        match exec(&core, "t1", INSERT) {
-            Ok(()) => break,
-            Err(code) => assert_eq!(code, "57014"),
-        }
+        let core = limited(&path);
+        let (result, steps) = {
+            let deadline = crate::interrupt::StatementDeadline::after(
+                Instant::now(),
+                Duration::from_millis(50),
+            );
+            let _scope = crate::interrupt::DeadlineScope::install(deadline);
+            count_steps(&core, || exec(&core, "t1", INSERT))
+        };
+        drop(core);
+        let Err(code) = result else { break };
+        assert_eq!(code, "57014");
         failures += 1;
-        assert!(failures < 200, "no progress");
+        assert!(steps > 0, "attempt {failures} made no progress");
+        assert!(failures <= ROWS, "too many attempts");
+        if is_complete(&path, "t1") {
+            break;
+        }
     }
     assert!(failures > 0);
 }
@@ -247,7 +274,7 @@ fn waiting_for_the_writer_is_bounded_by_the_remaining_time() {
 
 type Attempt = fn(&EngineCore) -> Result<(), String>;
 
-/// 文の中で作り終える大きさの作り直しも、上限で取り消されたら登録され、再試行のたびに進んで必ず通る。
+/// 文の中で作り終える大きさの作り直しも、上限で取り消されたら登録され、再試行のたびに進んで必ず完成する。
 #[test]
 fn a_small_rebuild_discarded_by_the_duration_limit_makes_progress() {
     const OTHER: &str = "INSERT INTO other (id) VALUES (2)";
@@ -272,13 +299,144 @@ fn a_small_rebuild_discarded_by_the_duration_limit_makes_progress() {
         let core = short(EngineCore::open(&path).expect("open"));
         // 40 行で 400 ms。文の中で作り終えようとする限り、必ず上限を超える。
         let _delay = RowDelay::set(10);
+        let pending = || {
+            core.storage_handle()
+                .pending_rebuilds()
+                .tables_for_test("t1")
+        };
+        // 1 回の失敗ごとに少なくとも 1 行か 1 件のキーが進むので、遅い機械でも行の数で終わる。
         let mut attempts = 0;
-        while let Err(code) = attempt(&core) {
+        loop {
+            let (result, steps) = count_steps(&core, || attempt(&core));
+            let Err(code) = result else { break };
             assert_eq!(code, "54000", "{label}");
             attempts += 1;
-            assert!(attempts < 60, "{label}: no progress");
+            if pending().is_empty() {
+                break;
+            }
+            assert!(steps > 0, "{label}: attempt {attempts} made no progress");
+            assert!(attempts <= ROWS, "{label}: too many attempts");
         }
         assert!(attempts > 0, "{label}: the limit was never hit");
+        drop(core);
+        assert!(is_complete(&path, "t1"), "{label}");
+    }
+}
+
+/// 1 行を読むだけで期限を過ぎる遅さでも、自動コミットの文は期限で終わるたびに必ず 1 区切り進む。文の外の大きい
+/// 作り直しと、文の中の小さい作り直しの両方。
+#[test]
+fn an_autocommit_statement_ended_by_its_deadline_always_advances() {
+    for (label, open) in [
+        ("large", open_limited as fn(&Path) -> EngineCore),
+        ("small", |p| EngineCore::open(p).expect("open")),
+    ] {
+        let (_g, path) = stuck("uniq-limits-deadline");
+        let core = Arc::new(open(&path));
+        {
+            // 1 行（60 ms）が期限（50 ms）より長いので、期限の中では 1 行も終わらない。
+            let _delay = RowDelay::set(60);
+            for attempt in 0..3 {
+                let deadline = crate::interrupt::StatementDeadline::after(
+                    Instant::now(),
+                    Duration::from_millis(50),
+                );
+                let _scope = crate::interrupt::DeadlineScope::install(deadline);
+                let (result, steps) = count_steps(&core, || exec(&core, "t1", INSERT));
+                assert_eq!(result, Err("57014".to_string()), "{label}");
+                assert!(steps > 0, "{label}: attempt {attempt} made no progress");
+            }
+        }
+        assert_eq!(exec(&core, "t1", INSERT), Ok(()), "{label}");
+    }
+}
+
+/// 上限の半分より長い間（[`late_attempt`]）。
+const PAUSE: &str = "";
+/// wire 層が要求のたびに行う期限の確認。
+const RELEASE: &str = "<release>";
+
+/// 上限の半分を過ぎてから書き、上限で必ず失敗する明示 Tx を 1 回試し、作り直しの commit の数を返す。
+fn late_attempt(core: &Arc<EngineCore>, steps: &[&str]) -> usize {
+    let ctx = PolicyContext::with_visibilities("t1", [Visibility::Public, Visibility::Private])
+        .expect("valid tenant");
+    let mut session = SessionState::default();
+    let mut txn = core.new_session_transaction();
+    let (failed, count) = count_steps(core, || {
+        let mut failed = None;
+        for sql in steps {
+            match *sql {
+                PAUSE => std::thread::sleep(LIMIT.mul_f32(0.6)),
+                RELEASE => {
+                    txn.release_if_expired();
+                }
+                sql => {
+                    if let Err(e) = core.execute_sql_in_txn(&ctx, &mut session, &mut txn, sql) {
+                        failed = Some(e.wire_code().to_string());
+                        break;
+                    }
+                }
+            }
+        }
+        core.execute_sql_in_txn(&ctx, &mut session, &mut txn, "ROLLBACK")
+            .expect("rollback");
+        failed
+    });
+    assert_eq!(failed.as_deref(), Some("54000"), "{steps:?}");
+    count
+}
+
+/// 上限の後半に書き始めて上限で失敗する明示 Tx も、失敗のたびに作り直しを必ず進める。休みと残り時間に頼らない。
+#[test]
+fn an_explicit_transaction_ended_by_a_limit_always_advances() {
+    let forms: [(&str, &[&str]); 5] = [
+        ("commit", &["BEGIN", PAUSE, INSERT, PAUSE, "COMMIT"]),
+        (
+            "next statement",
+            &[
+                "BEGIN",
+                PAUSE,
+                INSERT,
+                PAUSE,
+                "SELECT id FROM other",
+                "COMMIT",
+            ],
+        ),
+        (
+            "next request",
+            &["BEGIN", PAUSE, INSERT, PAUSE, RELEASE, "COMMIT"],
+        ),
+        (
+            "change log limit",
+            &["BEGIN", PAUSE, INSERT, PAUSE, "COMMIT"],
+        ),
+        (
+            "change log limit, savepoint",
+            &["BEGIN", "SAVEPOINT p", PAUSE, INSERT, PAUSE, "COMMIT"],
+        ),
+    ];
+    for (label, steps) in forms {
+        let (_g, path) = stuck("uniq-limits-late");
+        run(&path, &OTHER_TABLE);
+        let core = short(if label.starts_with("change log") {
+            open_limited(&path)
+        } else {
+            EngineCore::open(&path).expect("open")
+        });
+        let pending = || {
+            core.storage_handle()
+                .pending_rebuilds()
+                .tables_for_test("t1")
+        };
+        // 1 回で少なくとも 1 行か 1 件のキーが進むので、行の数で必ず終わる。
+        for attempt in 0.. {
+            let count = late_attempt(&core, steps);
+            if pending().is_empty() {
+                break;
+            }
+            assert!(count > 0, "{label}: attempt {attempt} made no progress");
+            assert!(attempt <= ROWS, "{label}: too many attempts");
+        }
         drop(core);
         assert!(is_complete(&path, "t1"), "{label}");
     }
@@ -378,13 +536,19 @@ fn a_rebuild_with_few_wide_keys_makes_progress() {
 
     let (_g, path) = fixture("uniq-limits-wide-txn");
     let core = open_with_max_bytes(&path, MAX_BYTES);
-    let mut attempts = 0;
-    while let Err(code) = try_txn(&core, "t1", &["BEGIN", &insert, "COMMIT"]) {
+    let (mut attempts, mut total) = (0, 0);
+    loop {
+        let (result, steps) = count_steps(&core, || {
+            try_txn(&core, "t1", &["BEGIN", &insert, "COMMIT"])
+        });
+        total += steps;
+        let Err(code) = result else { break };
         assert_eq!(code, "54000");
         attempts += 1;
+        assert_eq!(steps, 1, "attempt {attempts}");
         assert!(attempts < 40, "no progress");
     }
-    assert!(attempts > 1, "{attempts}");
+    assert!(attempts > 0 && total > 1, "{attempts} {total}");
 
     // Sync 区間の最初の文はやり直し、2 文目は作り直しを終えて 1 回だけ失敗する。
     for (statements, failures) in [

@@ -455,6 +455,31 @@ enum Rebuilt {
     Canceled(SqlSurfaceError),
 }
 
+fn is_statement_timeout(e: &SqlSurfaceError) -> bool {
+    matches!(
+        e,
+        SqlSurfaceError::QueryCanceled {
+            reason: InterruptReason::StatementTimeout
+        }
+    )
+}
+
+/// 時間切れで終わった文・Tx の後に、作り直しを必ず 1 commit 分進める（writer が空いていれば、少なくとも 1 行か 1 件の
+/// キー）。期限を見ないので、再試行はどれだけ短い期限でも有限回で終わる。writer を持たないスレッドから呼ぶ。
+///
+/// 期限を過ぎていれば残り時間は 0 なので、writer を待たず 1 行だけ読む。取り消しも、この 1 commit の間は見ない。
+fn advance_ended(storage: &Storage, request: &Request) {
+    crate::interrupt::suppressed(|| advance_one(storage, request, None));
+}
+
+/// 文の中の小さい作り直しが期限で取り消されていれば、[`advance_ended`] で進める。`deadline` は持ち主が自分で見る期限。
+fn advance_if_expired(storage: &Storage, request: &Request, deadline: StatementDeadline) {
+    let now = crate::interrupt::clock_now();
+    if deadline.is_expired_at(now) || crate::interrupt::current_deadline().is_expired_at(now) {
+        advance_ended(storage, request);
+    }
+}
+
 /// 依頼された表の索引を、完成するか `until` を過ぎるまで作り直す。writer を持たないスレッドから呼ぶ。
 /// `deadline` は、[`crate::interrupt::suppressed`] の中で動く持ち主が自分で見る文の期限。
 fn rebuild_table(
@@ -463,20 +488,26 @@ fn rebuild_table(
     until: Instant,
     deadline: StatementDeadline,
 ) -> Rebuilt {
+    let mut advanced = false;
+    let canceled = |e: SqlSurfaceError, advanced: bool| {
+        if !advanced && is_statement_timeout(&e) {
+            advance_ended(storage, request);
+        }
+        Rebuilt::Canceled(e)
+    };
     loop {
         if deadline.is_expired_at(crate::interrupt::clock_now()) {
-            return Rebuilt::Canceled(SqlSurfaceError::QueryCanceled {
-                reason: InterruptReason::StatementTimeout,
-            });
+            let reason = InterruptReason::StatementTimeout;
+            return canceled(SqlSurfaceError::QueryCanceled { reason }, advanced);
         }
         if let Err(e) = crate::interrupt::check_now() {
-            return Rebuilt::Canceled(e);
+            return canceled(e, advanced);
         }
         match step(storage, request, Wait::Yielding, None) {
             Ok(true) => return Rebuilt::Complete,
-            Ok(false) if Instant::now() < until => {}
+            Ok(false) if Instant::now() < until => advanced = true,
             Err(TenantWriteError::TriggerFailed(e @ SqlSurfaceError::QueryCanceled { .. })) => {
-                return Rebuilt::Canceled(e)
+                return canceled(e, advanced)
             }
             Ok(false) | Err(_) => return Rebuilt::Unfinished,
         }
@@ -564,6 +595,7 @@ fn retry_loop<T, E>(
             Err(e) => e,
         };
         if !found.large {
+            advance_if_expired(storage, &found.request, deadline);
             return Err(error);
         }
         let request = found.request;
@@ -621,7 +653,10 @@ fn finish_once<T, E>(
             after_success(storage, &found);
             Ok(value)
         }
-        Err(e) if !found.large => Err(e),
+        Err(e) if !found.large => {
+            advance_if_expired(storage, &found.request, StatementDeadline::disabled());
+            Err(e)
+        }
         Err(e) => match rebuild_table(
             storage,
             &found.request,
@@ -656,8 +691,14 @@ pub(crate) fn run_in_transaction<'e, T>(
     let result = run(txn);
     if let Some((found, _)) = scope.finish() {
         register(storage, &found);
-        if found.large && txn.status() == TransactionStatus::Idle {
-            advance_one(storage, &found.request, None);
+        let expired = result.as_ref().is_err_and(is_statement_timeout);
+        if expired || (found.large && result.is_err()) {
+            // writer を `ROLLBACK TO` のために持ち続けるなら、Tx が終わるときに進める。
+            let Request { tenant, table } = found.request.clone();
+            if !txn.note_unfinished_rebuild(tenant.into(), table.into()) && !txn.advanced_rebuild()
+            {
+                advance_ended(storage, &found.request);
+            }
         }
     }
     result
@@ -670,19 +711,21 @@ pub(crate) fn run_in_transaction<'e, T>(
 ///   残す。残りが [`MIN_REMAINING`] より短ければ何もしない
 /// - 失敗したか、残り時間の半分を超えて使ったら、テナントの全部の登録を [`RETRY_DELAY`] の間休ませる（続く Tx まで
 ///   期限に当てない）。表へ書いた自動コミットの文による作り直しは、休みに関わらず進む
-pub(crate) fn advance_registered(storage: &Storage, tenant: &str, until: Option<Instant>) {
+/// - 戻り値: 進めたか。真なら、その Tx が失敗しても重ねて進めない（1 つの Tx につき 1 commit 分）
+pub(crate) fn advance_registered(storage: &Storage, tenant: &str, until: Option<Instant>) -> bool {
     let left = remaining(until);
     if left.is_some_and(|left| left < MIN_REMAINING) {
-        return;
+        return false;
     }
     let started = Instant::now();
     let pending = storage.pending_rebuilds();
     let Some(request) = pending.claim(tenant, started) else {
-        return;
+        return false;
     };
     let advanced = advance_one(storage, &request, until);
     let overused = left.is_some_and(|left| started.elapsed() > left / 2);
     pending.settle(tenant, !advanced || overused);
+    advanced
 }
 
 /// 確定に失敗した・時間の上限で終わった暗黙 Tx が書いた表（`(テナント, 表)`）の登録を、1 つだけ 1 commit 分進める。
@@ -695,7 +738,7 @@ pub(crate) fn advance_written(storage: &Storage, written: &BTreeSet<(String, Str
             .any(|(tenant, table)| **tenant == *r.tenant && **table == *r.table)
     });
     if let Some(request) = request {
-        advance_one(storage, &request, None);
+        advance_ended(storage, &request);
     }
 }
 
