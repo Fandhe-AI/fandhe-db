@@ -6,7 +6,7 @@
 //! 以前の版で作ったものが以前の計算のまま、新しく作るものが整数の計算であることを固定する。
 
 use engine::catalog::{ColumnDef, ColumnType, TableSchema};
-use engine::core::{EngineCore, RestoredArithmetic};
+use engine::core::{EngineCore, RestoreDefinitionError, RestoredArithmetic};
 use engine::kernel::CpuScalarProvider;
 use engine::policy::PolicyContext;
 use engine::sql::allowlist::SqlSurfaceError;
@@ -51,7 +51,10 @@ fn create_unrecorded(core: &EngineCore, sql: &str) -> Result<(), String> {
     s.allow_ddl();
     core.restore_definition(&ctx_for("t1"), &mut s, sql, RestoredArithmetic::Unrecorded)
         .map(|_| ())
-        .map_err(|e| e.to_string())
+        .map_err(|e| match e {
+            RestoreDefinitionError::Sql(e) => e.wire_code().to_string(),
+            RestoreDefinitionError::Rejected => "rejected".to_string(),
+        })
 }
 
 fn code(core: &EngineCore, tenant: &str, sql: &str) -> String {
@@ -534,7 +537,8 @@ fn arithmetic_errors_have_fixed_messages() {
     assert_eq!(ids(&core, "id > 0").len(), A.len() + 1);
 }
 
-/// 他テナントの行だけがゼロ除算・範囲外になっても、結果も成否も変わらない。
+/// 他テナントの行だけがゼロ除算・範囲外になっても、読み取りと DML の結果も成否も変わらない。例外は索引の作成で、
+/// 以前から全テナントの既存行を検査する。
 #[test]
 fn rows_of_other_tenants_never_raise_arithmetic_errors() {
     let (core, _g) = setup("sql4647-tenant");
@@ -551,10 +555,16 @@ fn rows_of_other_tenants_never_raise_arithmetic_errors() {
     let before = snapshot();
     insert_foreign(&core, 40, 0);
     insert_foreign(&core, 41, 1000);
-    // 索引の作成は全テナントの既存行を評価する（`docs/design/expression-index.md` D3。ゼロ除算はどちらの計算でも
-    // 以前から同じ）。応答は固定の文言で、行の値もテナントも含まない。
+    // 索引の作成は全テナントの既存行を評価する（`docs/design/expression-index.md` D3）。以前の計算でもゼロ除算は同じ。
+    // 応答は固定の文言で、行の値もテナントも含まない。
+    let division = "CREATE INDEX iz ON t ((100 / a))";
+    assert_eq!(
+        create_unrecorded(&core, division),
+        Err("22012".to_string()),
+        "the previous arithmetic"
+    );
     for (sql, expected) in [
-        ("CREATE INDEX iz ON t ((100 / a))", "22012"),
+        (division, "22012"),
         ("CREATE INDEX ix ON t ((a + 2147483600))", "22003"),
     ] {
         let e = run(&core, "t1", sql).expect_err(sql);

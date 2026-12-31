@@ -10,8 +10,8 @@
 ### Changed
 
 - 新しく作る `CHECK`・式索引・部分索引・行ポリシーの、整数どうしの算術を PostgreSQL 17 と同じく整数で計算する（Issue #4647・TABLE-16・INDEX-10・INDEX-11・RLS-13 ポインタ。[stored-definition-arithmetic.md](docs/design/stored-definition-arithmetic.md)）。以前の版で作った定義は、作り直すまで以前の計算のまま変わらない。関数の本体はまだ変えていない。
-  BREAKING CHANGE: 新しく作る定義では `3 / 2` が 1.5 でなく 1 になる。検査に通る行・一意キーが重複とみなす行・ポリシーが見せる行と書かせる行が変わり、`smallint`・`integer`・`bigint` の範囲を超える中間値は `22003` になる。`ALTER POLICY` で `USING` か `WITH CHECK` を指定すると、指定しなかった式も合わせて新しい計算になる。
-  BREAKING CHANGE: 新しい計算の定義を 1 つでも作ったデータベースは、以前の版のバイナリでは使えない。`CHECK` のある表は読み書き、索引のある表は書き込み、ポリシーのある表はそのテナントの読み書きが `XX000` で失敗する。以前の版に戻す可能性があるなら、更新の前にバックアップを取る。
+  BREAKING CHANGE: 新しく作る定義では `3 / 2` が 1.5 でなく 1 になる。検査に通る行・一意キーが重複とみなす行・ポリシーが見せる行と書かせる行が変わり、`smallint`・`integer`・`bigint` の範囲を超える中間値は `22003` になる。ポリシーの式が範囲外になる可視の行が 1 行でもあると、主キーの等値で 1 行を読む `SELECT` などを除き、その表への多くの文が `22003` で失敗する（ゼロ除算の `22012` は以前から同じ）。`ALTER POLICY` で `USING` か `WITH CHECK` を指定すると、指定しなかった式も合わせて新しい計算になる。
+  BREAKING CHANGE: 新しい計算の定義を 1 つでも作ったデータベースは、以前の版のバイナリでは使えない。`CHECK` のある表は読み書き、索引のある表は書き込みと `DROP INDEX`、ポリシーのある表はそのテナントの読み書きが `XX000` で失敗する。以前の版に戻す可能性があるなら、更新の前にバックアップを取る。
   BREAKING CHANGE: `dump` は新しい計算の定義の直前に `-- @typed ...` のコメント行を書く。`v3` を読める以前の版の `dump-restore` も、この行のあるファイルを終了コード 4 で拒否する。`DdlObjectKind` に `TypedMark` を足した。
   BREAKING CHANGE: 分割 DML（`PARTITIONED`）の途中か中断中に行ポリシーが作り直され、計算の仕方が変わったら、続きを実行せずに `22023`（commit 済みのチャンクがあれば `VD001`）で止める。この版で実行中・中断中の分割 DML は、以前の版のバイナリでは再開できない（`22023`）。
 - `dump-restore` は、`schema`・`foreign-key`・`row-security` の枠を、それぞれ要素の無い `CREATE SCHEMA`・外部キーの追加 1 つ・行セキュリティの有効化だけに絞った（Issue #4647・RECOVER-16 ポインタ。[logical-dump.md](docs/design/logical-dump.md) §16.4）。コメントに隠した `CHECK` の追加などを含む、手で書き換えたファイルを終了コード 4 で拒否する。`dump` が書いたファイルの復元は変わらない。

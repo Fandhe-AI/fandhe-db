@@ -488,9 +488,18 @@ fn shared_public_rows_are_evaluated_like_visible_rows() {
         vec![1, i64::from(i32::MAX)]
     );
     assert_eq!(read("SELECT id FROM docs WHERE a + 1 > 0"), "22003");
-    ok(&core, T1, "CREATE POLICY p ON docs USING (a + 1 > 0)");
     ok(&core, T1, "ALTER TABLE docs ENABLE ROW LEVEL SECURITY");
     ok(&core, T1, "ALTER TABLE docs FORCE ROW LEVEL SECURITY");
+    // 以前の計算のポリシーでも、共有行のゼロ除算は同じく文を失敗させる。
+    create_float(
+        &core,
+        T1,
+        "POLICY \"p\" ON TABLE \"docs\"",
+        "CREATE POLICY p ON docs USING (1 / (a - 2147483647) < 5)",
+    );
+    assert_eq!(read("SELECT id FROM docs"), "22012");
+    ok(&core, T1, "DROP POLICY p ON docs");
+    ok(&core, T1, "CREATE POLICY p ON docs USING (a + 1 > 0)");
     assert_eq!(read("SELECT id FROM docs"), "22003");
     ok(&core, T1, "ALTER POLICY p ON docs USING (id < 8 AND a > 0)");
     assert_eq!(ids(&core, T1, "SELECT a FROM docs"), vec![1]);

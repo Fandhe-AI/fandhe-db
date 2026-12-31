@@ -48,9 +48,11 @@
 - 版の違うポリシーが同じ表に並んでも、式ごとに束縛してから合成するので混ざらない。
 - ポリシーの式の評価が失敗したら（`22012`・`22003`）、PostgreSQL 17 と同じく文が失敗する。評価するのはテナント境界の内側の
   行だけなので、別テナントの `Private` の行は原因にならない。SQL と wire は行を必ず `Private` で書く。Rust API だけが書ける
-  `Public` の行は全テナントに見える共有行（[fixed-tenant-boundary.md](fixed-tenant-boundary.md)）なので、`WHERE` の式と同じく評価する。文言には行の値を含めない。多くの経路は `WHERE` で絞る前に
-  ポリシーを評価するので、PostgreSQL 17 が主キーなどの索引で先に絞って成功する文（`UPDATE ... WHERE id = 1`）も、
-  ほかの行の評価が失敗すれば失敗することがある（倍精度の頃の `22012` と同じ）。
+  `Public` の行は全テナントに見える共有行（[fixed-tenant-boundary.md](fixed-tenant-boundary.md)）なので、`WHERE` の式と同じく評価する。文言には行の値を含めない。PostgreSQL 17 との差が 1 つある。
+  PostgreSQL 17 は主キーの索引や条件で先に絞るので、`UPDATE ... WHERE id = 1`・`SELECT count(*) ... WHERE id = 1` は、評価に
+  失敗する行がほかにあっても成功する。本 DB は主キーの等値の点取得のほかは、絞る前にポリシーを評価するので失敗する。
+  倍精度の計算でも `22012` で同じ差があった（実測: `scripts/pg17_compare/integer_arith_conditions/fandhe_only_policy_errors.scn`）。
+  範囲外が加わったので、可視の 1 行が範囲外になるポリシーでは、その表への多くの文が失敗する。受け皿は #4647。
 - 索引の作成と `CHECK` の追加は、以前から全テナントの既存行を評価する（[expression-index.md](expression-index.md) D3・
   [sql-check-constraint.md](sql-check-constraint.md)）。整数の計算では範囲外（`22003`）もこの検査で失敗する。応答は固定の
   文言で、行の値もテナントも含めない。
@@ -129,18 +131,14 @@
   使い、更新しただけで作り直しが起きることは無い（導入前のバイナリの固定 DB で試験）。
 - `Typed` だけに印を付ける。式要素は種別を 1 から 2 に、部分索引の述語は長さの最上位ビットを立てる。どちらも
   `Float` の署名には現れない値なので、版の違う索引を取り違えない。
-- 形式の版を上げない理由: 上げると、式を持たない主キー・`UNIQUE` を含む全索引が作り直しになる。作り直しは書いた文の
-  トランザクションの中で行うので、commit の上限や `statement_timeout` に当たる大きい表では毎回取り消され、
-  その表へ書き込めなくなる。
+- 形式の版を上げない理由: 上げると、式を持たない主キー・`UNIQUE` を含む全索引が作り直しになる。使える索引を
+  捨てて、更新の直後の書き込みを表の大きさに比例して待たせるだけで、得るものが無い。
 
-署名か形式の版が合わない索引（定義の変更の後など）の扱いは、以前と同じ:
+署名か形式の版が合わない索引（定義の変更の後など）は、版に依らず次のように扱う:
 
-- 書き込みのトランザクションの中で、そのテナントのキーを全部消してから行を読んで作り直す。マーカーは最後に書く。
-  失敗・中断すればトランザクションごと消え、マーカーの無いキーは使わない。
-- 作り直しのループが保持するのは 1 行分のキーと消すキーの塊（最大 4,096 件）。ただし変更ログが有効なときは、書いた
-  キーの全部が変更ログの記録に入るので、使うメモリと commit の大きさは行数に比例する。
-- 行ごと・消すキーごとに、取り消しと `statement_timeout` を確かめる（`57014`）。変更ログの 1 commit の上限を超えたと
-  分かった時点で、残りの行を処理せずに `54000` で止める（Issue #4661）。どちらも索引は元のまま残る。
+- 次に書くトランザクションが作り直す。1 回の commit に収まらない大きさは、小さい commit に分けて進める
+  （[unique-index-split-rebuild.md](unique-index-split-rebuild.md)）。完成のマーカーは最後に書き、作りかけのキーは
+  一意性の判定にも検索にも使わない。
 - 書き込みは 1 本ずつで、範囲は自テナントに閉じる。
 - 列の改名は署名を変えるが、キーを変えないので作り直さない（[alter-table-rename-column.md](alter-table-rename-column.md)
   「Issue #4661 追記」）。
@@ -191,5 +189,6 @@
 - `crates/engine/tests/core_misc/expression_index_planner.rs`: 条件と同じ計算の索引だけを使うこと。
 - `crates/engine/src/tenant/partitioned_dml/scenario_tests.rs`: 分割 DML の途中・再送での版の変化。
 - `scripts/pg17_compare/integer_arith_conditions/stored_definitions.scn`・`stored_policies.scn`: PostgreSQL 17.11 との照合。
+  `fandhe_only_policy_errors.scn` は差の記録。
 - `crates/engine/src/constraint/unique_index/rebuild_tests.rs`: 導入前の索引を作り直さないこと。作り直しの失敗・中断・
   複数テナント。
