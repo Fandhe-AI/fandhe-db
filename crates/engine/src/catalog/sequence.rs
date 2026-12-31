@@ -21,6 +21,7 @@
 
 use crate::schema_limits::{ObjectCountLimits, SchemaLimits};
 use crate::storage::change_log::CaptureWriteTxn as _;
+use crate::storage::writer_use::WriterUse;
 use redb::{ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
 use std::ops::ControlFlow;
 
@@ -2469,7 +2470,7 @@ impl Storage {
         owner: Option<SequenceOwner>,
     ) -> Result<()> {
         let write_txn = self
-            .begin_write_txn()
+            .begin_write_txn_for(WriterUse::Statement)
             .map_err(super::convert_storage_error)?;
         set_sequence_owner_in_txn(&write_txn, name, owner)?;
         crate::recovery::commit_boundary::commit(write_txn).map_err(super::convert_storage_error)
@@ -2493,7 +2494,7 @@ impl Storage {
         validate_relation_key(name)?;
         params.validate()?;
         let write_txn = self
-            .begin_write_txn()
+            .begin_write_txn_for(WriterUse::Statement)
             .map_err(super::convert_storage_error)?;
         create_sequence_with_default_acl_in_txn(
             self.sequence_allocator(),
@@ -2521,7 +2522,7 @@ impl Storage {
         limits: ObjectCountLimits,
     ) -> Result<Vec<String>> {
         let write_txn = self
-            .begin_write_txn()
+            .begin_write_txn_for(WriterUse::Statement)
             .map_err(super::convert_storage_error)?;
         let created = create_table_with_implicit_sequences_in_txn(
             self.sequence_allocator(),
@@ -2544,7 +2545,7 @@ impl Storage {
     pub(crate) fn drop_sequence(&self, name: &str) -> Result<()> {
         validate_relation_key(name)?;
         let write_txn = self
-            .begin_write_txn()
+            .begin_write_txn_for(WriterUse::Statement)
             .map_err(super::convert_storage_error)?;
         let id = drop_sequence_checked_in_txn(&write_txn, name)?;
         // commit 成功後にだけメモリ上の現在値を捨てる（内部 ID は再利用しないため、失敗時に
@@ -2571,7 +2572,7 @@ impl Storage {
     ) -> std::result::Result<(), AlterSequenceError> {
         validate_relation_key(name)?;
         let write_txn = self
-            .begin_write_txn()
+            .begin_write_txn_for(WriterUse::Statement)
             .map_err(super::convert_storage_error)?;
         let id = alter_sequence_in_txn(
             self.sequence_allocator(),
@@ -2603,7 +2604,7 @@ impl Storage {
         validate_relation_key(old)?;
         validate_relation_key(new)?;
         let write_txn = self
-            .begin_write_txn()
+            .begin_write_txn_for(WriterUse::Statement)
             .map_err(super::convert_storage_error)?;
         rename_sequence_in_txn(&write_txn, old, new)?;
         crate::recovery::commit_boundary::commit(write_txn).map_err(super::convert_storage_error)
@@ -2621,7 +2622,7 @@ impl Storage {
     ) -> std::result::Result<u64, SetvalError> {
         validate_relation_key(args.name)?;
         let write_txn = self
-            .begin_write_txn()
+            .begin_write_txn_for(WriterUse::Statement)
             .map_err(super::convert_storage_error)?;
         let allocator = self.sequence_allocator();
         let id = setval_in_txn(allocator, &write_txn, tenant_id, args, admit, false)?;
@@ -2646,7 +2647,7 @@ impl Storage {
     ) -> std::result::Result<(u64, i64), SetvalError> {
         validate_relation_key(name)?;
         let write_txn = self
-            .begin_write_txn()
+            .begin_write_txn_for(WriterUse::Statement)
             .map_err(super::convert_storage_error)?;
         let out = nextval_in_txn(
             self.sequence_allocator(),

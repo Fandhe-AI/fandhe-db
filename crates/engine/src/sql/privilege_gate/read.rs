@@ -30,7 +30,10 @@ use crate::sql::mode::SessionState;
 use crate::sql::relation_name::SchemaResolver;
 use crate::storage::Storage;
 
+use std::sync::Arc;
+
 use super::columns::{self, ColumnSpec, Want};
+use super::writer_recheck::RecordedRequirement;
 use super::{check, Principal, PrivilegeTarget};
 
 /// 1 文が参照できる relation 名の上限（重複除去後。ACL の照会より前に検査する）。
@@ -52,6 +55,11 @@ pub(crate) enum ReadRequirement {
 }
 
 impl ReadRequirement {
+    /// 行ロック句の無い読み取りか。
+    pub(crate) fn is_plain_read(self) -> bool {
+        matches!(self, Self::Select | Self::SelectPrecise)
+    }
+
     fn bits(self) -> Option<u16> {
         match self {
             Self::NotApplicable => None,
@@ -196,21 +204,49 @@ pub(crate) fn classify_statement(s: &Statement) -> ReadRequirement {
     }
 }
 
+/// ゲートが走査する、1 文の字句列。名前の解決は最初に要るときに 1 回だけ行い、判定と、占有の後の判定の要求が共有する。
+pub(crate) struct GateTokens<'r> {
+    /// 構文解析へ渡した字句列（名前解決前）。解決すると空になる。
+    raw: Vec<Token>,
+    resolver: Option<SchemaResolver<'r>>,
+    resolved: Option<Arc<Vec<Token>>>,
+}
+
+impl<'r> GateTokens<'r> {
+    pub(crate) fn new(raw: Vec<Token>, resolver: Option<SchemaResolver<'r>>) -> Self {
+        Self {
+            raw,
+            resolver,
+            resolved: None,
+        }
+    }
+
+    /// 修飾を内部キーへ解決した字句列。
+    pub(super) fn resolved(&mut self) -> Result<Arc<Vec<Token>>, SqlSurfaceError> {
+        if let Some(resolved) = &self.resolved {
+            return Ok(Arc::clone(resolved));
+        }
+        crate::sql::relation_name::rewrite_relation_names_full(&mut self.raw, self.resolver)?;
+        let resolved = Arc::new(std::mem::take(&mut self.raw));
+        self.resolved = Some(Arc::clone(&resolved));
+        Ok(resolved)
+    }
+}
+
 /// 文が参照する relation に `requirement` の権限があるかを判定する（権限不足は `42501`）。
 ///
-/// `tokens` は構文解析へ渡した字句列（名前解決前。`resolver` で修飾を解決してから走査する）。呼び出し元は
-/// 構文解析の成功後に呼ぶ。現在ロール未束縛・運用者権限のセッションは何もしない。
+/// `tokens` は構文解析へ渡した字句列（名前解決前）。呼び出し元は構文解析の成功後に呼ぶ。現在ロール未束縛・運用者権限のセッションは何もしない。
+/// 判定した要求を返す（占有の後に判定し直すため。判定しない主体・文は `None`）。
 pub(crate) fn require_read_privileges(
     storage: &Storage,
     tenant: &str,
     session: &SessionState,
-    tokens: &[Token],
-    resolver: Option<SchemaResolver<'_>>,
+    tokens: &mut GateTokens<'_>,
     requirement: ReadRequirement,
     snapshot: ParsedScope<'_>,
-) -> Result<(), SqlSurfaceError> {
+) -> Result<Option<RecordedRequirement>, SqlSurfaceError> {
     let Some(required_bits) = requirement.bits() else {
-        return Ok(());
+        return Ok(None);
     };
     let principal = Principal::from_session(session);
     if !principal.needs_acl_lookup() {
@@ -222,21 +258,28 @@ pub(crate) fn require_read_privileges(
                 granted_bits: 0,
             },
         )
-        .map(|_| ());
+        .map(|_| None);
     }
-    let mut resolved = tokens.to_vec();
-    crate::sql::relation_name::rewrite_relation_names_full(&mut resolved, resolver)?;
+    let resolved = tokens.resolved()?;
     let parsed_relations = with_deferred(storage, session, &resolved, snapshot)?;
     let names = gate_relation_names(&resolved, &parsed_relations);
+    let wants = read_wants(requirement, &names);
     require_relations_bits(
         storage,
         tenant,
         &principal,
-        &read_wants(requirement, &names),
+        &wants,
         &resolved,
         snapshot.acl_src,
         &parsed_relations,
-    )
+    )?;
+    Ok(RecordedRequirement::new(
+        principal,
+        tenant,
+        wants,
+        resolved,
+        parsed_relations,
+    ))
 }
 
 /// [`require_read_privileges`] の、名前解決済みのトークン列を受け取る版（拡張クエリの Parse・Bind・
@@ -503,7 +546,7 @@ fn checked_recorded_names(wants: &[Want]) -> Result<Vec<String>, SqlSurfaceError
 }
 
 /// 読み取りの要求を relation ごとの [`Want`] へ展開する。
-fn read_wants(requirement: ReadRequirement, names: &[String]) -> Vec<Want> {
+pub(super) fn read_wants(requirement: ReadRequirement, names: &[String]) -> Vec<Want> {
     let mut out = Vec::new();
     for n in names {
         match requirement {

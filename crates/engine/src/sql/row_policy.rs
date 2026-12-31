@@ -26,6 +26,7 @@ use crate::row_codec::ScalarRef;
 use crate::sql::allowlist::SqlSurfaceError;
 use crate::sql::expr_program::StackValue;
 use crate::sql::policy_applicability::{retain_applicable, NotApplicable, MSG_ROLE_UNBOUND};
+use crate::sql::privilege_gate::writer_recheck::note_policy_read;
 use crate::sql::where_tree::{is_row_value_error, BoundConjunction, BoundOrGroup};
 use crate::storage::read_source::ReadSource;
 
@@ -238,6 +239,16 @@ pub(crate) fn policies_apply<R: ReadSource>(
     ctx: &PolicyContext,
     table_key: &str,
 ) -> Result<bool, SqlSurfaceError> {
+    note_policy_read(src, ctx.tenant_id(), table_key)?;
+    applies(src, ctx, table_key)
+}
+
+/// [`policies_apply`] の判定だけ。行を読むためでない呼び出し（計算の版の照合）は、占有の後に照合する控えを作らない。
+fn applies<R: ReadSource>(
+    src: &R,
+    ctx: &PolicyContext,
+    table_key: &str,
+) -> Result<bool, SqlSurfaceError> {
     use crate::sql::policy_applicability::PolicyDecision;
     let state =
         row_security_state_in_txn(src, ctx.tenant_id(), table_key).map_err(|_| unresolvable())?;
@@ -330,7 +341,7 @@ fn applicable_defs<R: ReadSource>(
     table_key: &str,
     cmd: PolicyCmd,
 ) -> Result<Option<Vec<PolicyDef>>, SqlSurfaceError> {
-    if !policies_apply(src, ctx, table_key)? {
+    if !applies(src, ctx, table_key)? {
         return Ok(None);
     }
     let defs =
@@ -356,6 +367,7 @@ pub(crate) fn resolve_row_policy<R: ReadSource>(
     table_key: &str,
     cmd: PolicyCmd,
 ) -> Result<Option<BoundRowPolicy>, SqlSurfaceError> {
+    note_policy_read(src, ctx.tenant_id(), table_key)?;
     let Some(defs) = applicable_defs(src, ctx, table_key, cmd)? else {
         return Ok(None);
     };

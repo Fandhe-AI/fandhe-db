@@ -31,6 +31,7 @@ use crate::sql::exec::{ColumnMeta, DeleteOutcome, InsertOutcome, UpdateOutcome};
 use crate::sql::lexer::{Keyword, Token};
 use crate::sql::mode::SessionState;
 use crate::sql::SqlOutcome;
+use crate::storage::writer_use::WriterUse;
 use crate::trigger::call::TriggerOp;
 use crate::trigger::write_handle::TriggerWriteHandle;
 
@@ -135,7 +136,7 @@ impl EngineCore {
     ) -> Result<bool, SqlSurfaceError> {
         let write_txn = self
             .storage
-            .begin_write_txn()
+            .begin_write_txn_for(WriterUse::Statement)
             .map_err(crate::catalog::convert_storage_error)
             .map_err(instead_of_catalog_error)?;
         let hit = self.view_has_instead_of(ctx, view_key, event, Some(&write_txn))?;
@@ -201,7 +202,7 @@ impl EngineCore {
                 // matview の作成と同じ順序）。
                 let write_txn = self
                     .storage
-                    .begin_write_txn()
+                    .begin_write_txn_for(WriterUse::Statement)
                     .map_err(crate::catalog::convert_storage_error)
                     .map_err(instead_of_catalog_error)?;
                 // Parse 後・書き込みゲート取得前の REVOKE を書き込みの直前に検出する（他の DML 経路と同じ。

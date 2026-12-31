@@ -20,6 +20,7 @@ use crate::catalog::{table_lookup_error, validate_identifier};
 use crate::policy::PolicyContext;
 use crate::sql::allowlist::SqlSurfaceError;
 use crate::sql::mode::SessionState;
+use crate::sql::privilege_gate::writer_recheck::WriterRecheckScope;
 use crate::sql::udf_call::ExprArith;
 
 /// 復元する定義の計算の版の出所。
@@ -158,6 +159,7 @@ impl EngineCore {
     ) -> Result<(), RestoreDefinitionError> {
         let tokens = crate::sql::cursor::tokenize_marked_motion(sql, &self.result_limits)
             .map_err(SqlSurfaceError::from)?;
+        let recheck = WriterRecheckScope::enter();
         let mut parsed = {
             let _session_tz_scope = session_time_zone_scope(session);
             let resolver = self.schema_resolver_for(ctx, session);
@@ -169,11 +171,12 @@ impl EngineCore {
                 None,
                 None,
                 None,
+                &recheck,
             )?
         };
         prepare(self, &mut parsed)?;
         let access_mode = crate::sql::transaction::session_access_mode(session);
-        self.execute_parsed_in_session_inner(ctx, session, &parsed, access_mode)?;
+        recheck.finish(self.execute_parsed_in_session_inner(ctx, session, &parsed, access_mode))?;
         Ok(())
     }
 

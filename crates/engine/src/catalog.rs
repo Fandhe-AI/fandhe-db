@@ -20,6 +20,7 @@
 //! SQL 表層の FROM テーブル存在確認を橋渡しする。
 
 use crate::storage::change_log::CaptureWriteTxn as _;
+use crate::storage::writer_use::WriterUse;
 use std::fmt;
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -14412,7 +14413,9 @@ impl Storage {
     /// スキーマの挙動・カタログバイト列は従来と同一。
     pub fn create_table(&self, schema: &TableSchema) -> Result<()> {
         let (schema, pre_encoded) = Self::prepare_create_table(schema)?;
-        let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
+        let write_txn = self
+            .begin_write_txn_for(WriterUse::Statement)
+            .map_err(convert_storage_error)?;
         Self::create_table_in_txn(&write_txn, &schema, pre_encoded)?;
         // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログを変える書き込みは DDL として記録する。
         crate::storage::commit_log::note_ddl(&write_txn, &schema.name);
@@ -14647,7 +14650,9 @@ impl Storage {
         if_exists: bool,
         behavior: DropBehavior,
     ) -> Result<DropTablesReport> {
-        let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
+        let write_txn = self
+            .begin_write_txn_for(WriterUse::Statement)
+            .map_err(convert_storage_error)?;
         let DropTablesOutcome {
             report,
             sequence_ids: dropped_sequence_ids,
@@ -14991,7 +14996,9 @@ impl Storage {
         max_columns: usize,
     ) -> Result<()> {
         let max_columns = Self::prevalidate_add_column(table_name, &column, max_columns)?;
-        let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
+        let write_txn = self
+            .begin_write_txn_for(WriterUse::Statement)
+            .map_err(convert_storage_error)?;
         Self::alter_table_add_column_in_txn(&write_txn, table_name, column, max_columns, false)?;
         // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログを変える書き込みは DDL として記録する。
         bump_table_generation_in_txn(&write_txn, table_name)?;
@@ -15049,7 +15056,9 @@ impl Storage {
             &redb::WriteTransaction,
         ) -> std::result::Result<(T, bool, Vec<u64>), AlterCheckError>,
     ) -> std::result::Result<T, AlterCheckError> {
-        let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
+        let write_txn = self
+            .begin_write_txn_for(WriterUse::Statement)
+            .map_err(convert_storage_error)?;
         // 第 3 要素は DROP COLUMN が道連れに削除した所有 SEQUENCE の内部 ID。commit 成功後に
         // メモリ上の現在値を捨てる（`MAX_CURSORS` 枯渇防止。commit 失敗時は何も変えない）。
         let (out, changed, dropped_sequence_ids) = f(&write_txn)?;
@@ -15467,7 +15476,9 @@ impl Storage {
         behavior: DropBehavior,
     ) -> Result<Vec<String>> {
         Self::validate_alter_column_target_except_id(table_name, column_name)?;
-        let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
+        let write_txn = self
+            .begin_write_txn_for(WriterUse::Statement)
+            .map_err(convert_storage_error)?;
         let (dropped_sequence_ids, cascaded) = Self::alter_table_drop_column_with_behavior_in_txn(
             &write_txn,
             table_name,
@@ -15799,7 +15810,9 @@ impl Storage {
         new_name: &str,
     ) -> std::result::Result<(), AlterCheckError> {
         Self::prevalidate_rename_column(table_name, old_name, new_name)?;
-        let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
+        let write_txn = self
+            .begin_write_txn_for(WriterUse::Statement)
+            .map_err(convert_storage_error)?;
         // 本体の最後の書き込みの後に、対象表の世代更新 → 最終確認 → DDL 印の一括適用を入口で 1 回だけ行う。
         let notes =
             Self::alter_table_rename_column_in_txn(&write_txn, table_name, old_name, new_name)?;
@@ -16085,7 +16098,9 @@ impl Storage {
     ) -> std::result::Result<(), AlterCheckError> {
         validate_relation_key(table_name)?;
         validate_relation_key(new_table_name)?;
-        let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
+        let write_txn = self
+            .begin_write_txn_for(WriterUse::Statement)
+            .map_err(convert_storage_error)?;
         let ddl_notes = rename_table_key_in_txn(&write_txn, table_name, new_table_name)?;
         // 本体の最後の書き込みの後に、最終確認 → DDL 印の一括適用（この入口で 1 回だけ）。
         confirm_ddl_records_then_note(&write_txn, &ddl_notes)?;
@@ -16134,7 +16149,9 @@ impl Storage {
         // キー形式の検査は writer を取る前に済ませる（本体も同じ検査を通す多層防御）。
         validate_relation_key(old_key)?;
         validate_relation_key(new_key)?;
-        let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
+        let write_txn = self
+            .begin_write_txn_for(WriterUse::Statement)
+            .map_err(convert_storage_error)?;
         Self::alter_table_set_schema_in_txn(&write_txn, tenant_id, old_key, new_key)?;
         crate::recovery::commit_boundary::commit(write_txn).map_err(convert_storage_error)?;
         Ok(())
@@ -16388,7 +16405,9 @@ impl Storage {
         if let Some(n) = name {
             validate_identifier(n)?;
         }
-        let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
+        let write_txn = self
+            .begin_write_txn_for(WriterUse::Statement)
+            .map_err(convert_storage_error)?;
         let confirmed_name = Self::alter_table_add_named_unique_constraint_in_txn(
             &write_txn, table_name, name, columns,
         )?;
@@ -16550,7 +16569,9 @@ impl Storage {
         if let Some(n) = name {
             validate_identifier(n)?;
         }
-        let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
+        let write_txn = self
+            .begin_write_txn_for(WriterUse::Statement)
+            .map_err(convert_storage_error)?;
         let confirmed_name =
             Self::alter_table_add_named_primary_key_in_txn(&write_txn, table_name, name, columns)?;
         // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログを変える書き込みは DDL として記録する。
@@ -16663,7 +16684,9 @@ impl Storage {
     /// 変えないため索引の失効は不要）。
     pub fn alter_table_set_not_null(&self, table_name: &str, column_name: &str) -> Result<()> {
         Self::validate_alter_column_target(table_name, column_name)?;
-        let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
+        let write_txn = self
+            .begin_write_txn_for(WriterUse::Statement)
+            .map_err(convert_storage_error)?;
         if Self::alter_table_set_not_null_in_txn(&write_txn, table_name, column_name)?
             == AlterApply::Unchanged
         {
@@ -16772,7 +16795,9 @@ impl Storage {
     /// 変えないため索引の失効は不要）。
     pub fn alter_table_drop_not_null(&self, table_name: &str, column_name: &str) -> Result<()> {
         Self::validate_alter_column_target(table_name, column_name)?;
-        let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
+        let write_txn = self
+            .begin_write_txn_for(WriterUse::Statement)
+            .map_err(convert_storage_error)?;
         if Self::alter_table_drop_not_null_in_txn(&write_txn, table_name, column_name)?
             == AlterApply::Unchanged
         {
@@ -16865,7 +16890,9 @@ impl Storage {
         if_exists: bool,
     ) -> std::result::Result<AlterApply, AlterCheckError> {
         Self::validate_alter_column_target(table_name, column_name)?;
-        let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
+        let write_txn = self
+            .begin_write_txn_for(WriterUse::Statement)
+            .map_err(convert_storage_error)?;
         let apply = Self::alter_table_drop_expression_in_txn(
             &write_txn,
             table_name,
@@ -16951,7 +16978,9 @@ impl Storage {
         default_expr: Option<ColumnDefault>,
     ) -> Result<()> {
         Self::validate_alter_column_target(table_name, column_name)?;
-        let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
+        let write_txn = self
+            .begin_write_txn_for(WriterUse::Statement)
+            .map_err(convert_storage_error)?;
         if Self::alter_table_set_default_expr_in_txn(
             &write_txn,
             table_name,
@@ -17091,7 +17120,9 @@ impl Storage {
         if let Some(n) = &parsed.name {
             validate_identifier(n)?;
         }
-        let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
+        let write_txn = self
+            .begin_write_txn_for(WriterUse::Statement)
+            .map_err(convert_storage_error)?;
         let confirmed_name =
             Self::alter_table_add_check_constraint_in_txn(&write_txn, table_name, parsed)?;
         // 世代の更新（redb への書き込み）を先に行い、最終確認と DDL の記録を最後にまとめる。
@@ -17264,7 +17295,9 @@ impl Storage {
         if let Some(n) = name {
             validate_identifier(n)?;
         }
-        let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
+        let write_txn = self
+            .begin_write_txn_for(WriterUse::Statement)
+            .map_err(convert_storage_error)?;
         let confirmed_name =
             Self::alter_table_add_foreign_key_in_txn(&write_txn, table_name, name, foreign_key)?;
         // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログを変える書き込みは DDL として記録する。
@@ -17439,7 +17472,9 @@ impl Storage {
     pub fn alter_table_drop_constraint(&self, table_name: &str, name: &str) -> Result<()> {
         validate_relation_key(table_name)?;
         validate_identifier(name)?;
-        let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
+        let write_txn = self
+            .begin_write_txn_for(WriterUse::Statement)
+            .map_err(convert_storage_error)?;
         Self::alter_table_drop_constraint_in_txn(&write_txn, table_name, name)?;
         // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログを変える書き込みは DDL として記録する。
         bump_table_generation_in_txn(&write_txn, table_name)?;
@@ -17893,7 +17928,9 @@ impl Storage {
             -> Result<(ColumnType, Option<crate::collation::Collation>, AlterPlan)>,
     ) -> std::result::Result<(), AlterCheckError> {
         Self::validate_alter_column_target_except_id(table_name, column_name)?;
-        let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
+        let write_txn = self
+            .begin_write_txn_for(WriterUse::Statement)
+            .map_err(convert_storage_error)?;
         // 本体の最後の書き込みの後に、対象表の世代更新 → 最終確認 → DDL 印の一括適用を入口で 1 回だけ行う。
         let notes =
             Self::alter_column_type_in_txn(&write_txn, table_name, column_name, using, decide)?;
@@ -18199,7 +18236,9 @@ impl Storage {
         limits: crate::schema_limits::ObjectCountLimits,
     ) -> Result<Arc<EnumTypeDef>> {
         let encoded = Self::prepare_create_enum_type(name, &labels)?;
-        let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
+        let write_txn = self
+            .begin_write_txn_for(WriterUse::Statement)
+            .map_err(convert_storage_error)?;
         Self::create_enum_type_in_txn(&write_txn, name, &encoded, limits)?;
         crate::recovery::commit_boundary::commit(write_txn).map_err(convert_storage_error)?;
         Ok(Arc::new(EnumTypeDef {
@@ -18315,7 +18354,9 @@ impl Storage {
     pub fn alter_enum_type_add_value(&self, name: &str, label: String) -> Result<Arc<EnumTypeDef>> {
         validate_relation_key(name)?;
         validate_enum_label(&label)?;
-        let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
+        let write_txn = self
+            .begin_write_txn_for(WriterUse::Statement)
+            .map_err(convert_storage_error)?;
         let updated = {
             let mut table = write_txn.open_table_logged(ENUM_TYPES_TABLE)?;
             let existing = table
@@ -18355,7 +18396,9 @@ impl Storage {
     /// `2BP01` へ写像する。Issue #890 D5・Issue #1194）。
     pub fn drop_enum_type(&self, name: &str) -> Result<()> {
         validate_relation_key(name)?;
-        let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
+        let write_txn = self
+            .begin_write_txn_for(WriterUse::Statement)
+            .map_err(convert_storage_error)?;
         Self::drop_enum_type_in_txn(&write_txn, name)?;
         crate::recovery::commit_boundary::commit(write_txn).map_err(convert_storage_error)
     }
@@ -18453,7 +18496,9 @@ impl Storage {
     ) -> Result<()> {
         let (encoded, shape) =
             Self::prepare_create_view(name, base_relation, body_sql, column_aliases, check_option)?;
-        let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
+        let write_txn = self
+            .begin_write_txn_for(WriterUse::Statement)
+            .map_err(convert_storage_error)?;
         Self::create_view_in_txn(
             &write_txn,
             name,
@@ -18591,7 +18636,9 @@ impl Storage {
         behavior: DropBehavior,
     ) -> Result<Vec<CascadedObject>> {
         validate_relation_key(name)?;
-        let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
+        let write_txn = self
+            .begin_write_txn_for(WriterUse::Statement)
+            .map_err(convert_storage_error)?;
         let cascaded = Self::drop_view_with_behavior_in_txn(&write_txn, name, behavior, false)?;
         crate::recovery::commit_boundary::commit(write_txn).map_err(convert_storage_error)?;
         Ok(cascaded)
@@ -18768,7 +18815,9 @@ impl Storage {
         limits: crate::schema_limits::ObjectCountLimits,
     ) -> std::result::Result<(), CreateIndexError> {
         Self::validate_create_index_input(def, exprs, predicate)?;
-        let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
+        let write_txn = self
+            .begin_write_txn_for(WriterUse::Statement)
+            .map_err(convert_storage_error)?;
         Self::create_index_bound_body(
             &write_txn,
             def,
@@ -19189,7 +19238,9 @@ impl Storage {
     /// 対象テーブルの世代を進める（[`Storage::create_index`] と同じ理由）。
     pub fn drop_index(&self, name: &str) -> Result<()> {
         validate_relation_key(name)?;
-        let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
+        let write_txn = self
+            .begin_write_txn_for(WriterUse::Statement)
+            .map_err(convert_storage_error)?;
         let def = Self::drop_index_body(&write_txn, name)?;
         // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログを変える書き込みは DDL として記録する。
         crate::storage::commit_log::note_ddl(&write_txn, &def.table);
@@ -19440,7 +19491,9 @@ impl Storage {
             column_aliases,
             check_option,
         )?;
-        let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
+        let write_txn = self
+            .begin_write_txn_for(WriterUse::Statement)
+            .map_err(convert_storage_error)?;
         Self::create_or_replace_view_in_txn(
             &write_txn,
             name,

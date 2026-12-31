@@ -351,7 +351,7 @@ fn commit_and_finish_parts<T>(
     let prepared: std::cell::RefCell<
         Option<(u64, Option<crate::storage::commit_log::CommitRecord>)>,
     > = std::cell::RefCell::new(None);
-    commit_and_finish_with(
+    let finished = commit_and_finish_with(
         write_txn,
         value,
         |v| {
@@ -383,7 +383,12 @@ fn commit_and_finish_parts<T>(
             Ok(())
         },
         storage::commit_prepared_write_txn,
-    )
+    )?;
+    // 占有の後の権限の再判定（Issue #4675）が、確定した後の後始末の拒否で文を失敗にしないよう伝える。
+    if wait_target == SyncWaitTarget::UserCommit {
+        crate::sql::privilege_gate::writer_recheck::note_committed();
+    }
+    Ok(finished)
 }
 
 /// [`commit_and_finish`] の実装本体。`prepare_fn`・`commit_fn` の差し替えはテスト専用

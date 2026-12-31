@@ -41,16 +41,16 @@ const COMMIT_BOUNDARY_MODULE_FILE: &str = "recovery/commit_boundary.rs";
 const ALLOWLIST: &[(&str, u32)] = &[
     // `Storage::put`／`Storage::put_batch`（上の doc 参照）。別ファイルの redb `Database` へ書き出す
     // `export_snapshot` の commit は commit_boundary を通らず、本一覧の対象外。
-    ("storage.rs", 1704),
-    ("storage.rs", 1738),
+    ("storage.rs", 1755),
+    ("storage.rs", 1789),
     // Issue #3067: `Storage::enable_change_log` が DB 識別子の永続化に使う保守 commit
     // （`commit_boundary::commit_maintenance`）。書き込むのは `change_log_meta` 表だけで、`CATALOG_TABLE`・
     // `user_rows` には触れず、世代も進めない（バンプ対象の表が構造的に存在しない）。
-    ("storage.rs", 1327),
+    ("storage.rs", 1358),
     // Issue #3091: `Storage::apply_unarchived_limit` が未アーカイブ量の数え値の数え直しを書く保守 commit。
     // 書き込むのは変更ログのメタ表（数え値）だけで、`CATALOG_TABLE`・`user_rows` には触れず、
     // 世代も進めない（バンプ対象の表が構造的に存在しない）。
-    ("storage.rs", 1376),
+    ("storage.rs", 1407),
     // Issue #3067: `storage/change_log.rs` のテスト内の commit 入口（`commit_result`・`commit_maint`）。
     // 変更ログの `change_log` 表・メタ表と任意の試験用 redb 表だけを書くテスト fixture で、
     // `user_rows/{table_name}` を経由しないため対象外。
@@ -60,18 +60,18 @@ const ALLOWLIST: &[(&str, u32)] = &[
     ("storage/change_log/archive.rs", 1303),
     // Issue #3093: `Storage::disable_change_log` の保守 commit。削除するのは `change_log`・`change_log_meta`
     // 表だけで、`CATALOG_TABLE`・`user_rows` には触れず、世代も進めない（バンプ対象の表が構造的に存在しない）。
-    ("storage/change_log/disable.rs", 163),
+    ("storage/change_log/disable.rs", 164),
     // Issue #3132: `Storage::promote_replica` の保守 commit（レプリカ昇格）。書き込むのは timeline 分岐に伴う
     // `change_log_meta`・`change_log` 表だけで、`CATALOG_TABLE`・`user_rows` には触れず、世代も進めない
     // （バンプ対象の表が構造的に存在しない。表データを変えず capture 対象外）。
-    ("storage/change_log/promote.rs", 130),
+    ("storage/change_log/promote.rs", 131),
     // Issue #2448（復元の世代番号。RECOVER-17）: `Storage::advance_restore_generation` の保守 commit。
     // 書き込むのは `restore_generation` 専用表だけで、`CATALOG_TABLE`・`user_rows` には触れず、
     // 世代も進めない（バンプ対象の表が構造的に存在しない）。
-    ("storage/restore_generation.rs", 171),
+    ("storage/restore_generation.rs", 172),
     // Issue #4382（OID の払い出しの下限）: `Storage::set_oid_floor` の保守 commit。書き込むのは
     // `oid_floor_state` 専用表だけで、`CATALOG_TABLE`・`user_rows` には触れず、世代も進めない。
-    ("storage/oid_floor_admin.rs", 69),
+    ("storage/oid_floor_admin.rs", 70),
     // Issue #2174（レプリカの適用ループ。RECOVER-15）: `Storage::apply_replicated_records` の保守 commit。
     // 適用するのはプライマリが commit したレコード本体（表の物理的な差分）で、`CATALOG_TABLE` 内の
     // テーブル世代もプライマリ側のバンプ結果が同じレコードに含まれて複製される。レプリカ側で
@@ -81,28 +81,28 @@ const ALLOWLIST: &[(&str, u32)] = &[
     ("storage/change_log.rs", 1993),
     ("storage/change_log.rs", 2001),
     ("recovery/panic_hook.rs", 376),
-    ("txn.rs", 203),
-    ("txn.rs", 340),
+    ("txn.rs", 204),
+    ("txn.rs", 341),
     // `Storage::create_enum_type`（TABLE-14・TASK-198、Issue #890）: 新規 ENUM 型の登録は
     // [`ENUM_TYPES_TABLE`]（`catalog.rs`）のみを書き、`CATALOG_TABLE`／`user_rows/{table_name}` の
     // いずれにも触れない。新規型は定義時点で参照列を 1 つも持ち得ない（型が存在しない列は宣言できない）ため、
     // 影響を受けるテーブルが構造的に存在せずバンプ対象がない。
-    ("catalog.rs", 18204),
+    ("catalog.rs", 18243),
     // `Storage::drop_enum_type`（同上）: 削除前に依存列（当該型を参照する `ColumnType::Enum` 列）が
     // 1 つも無いことを `dependent_tables_in_txn` で検証済みのため、こちらも `CATALOG_TABLE`／
     // `user_rows/{table_name}` のいずれにも触れない（`alter_enum_type_add_value` の commit 呼び出しは
     // 依存テーブルの世代を明示的に進行させるため ALLOWLIST 対象外のまま）。
-    ("catalog.rs", 18360),
+    ("catalog.rs", 18403),
     // `Storage::create_view`（TABLE-18・SQL-23・TASK-205、Issue #909）: ビューは `[VIEWS_TABLE]` のみを書き、
     // `CATALOG_TABLE`／`user_rows/{table_name}` のいずれにも触れない（行を持たない非マテリアライズド定義の
     // ため対象テーブルが存在せずバンプ対象がない）。
-    ("catalog.rs", 18466),
+    ("catalog.rs", 18511),
     // `Storage::drop_view`（同上）: 削除前に依存するビューが 1 つも無いことを `views_depending_on_in_txn` で
     // 検証済みのうえで `[VIEWS_TABLE]` のみを書く。同じ理由でバンプ対象がない。
-    ("catalog.rs", 18596),
+    ("catalog.rs", 18643),
     // `Storage::create_or_replace_view_checked`（TABLE-41 (2)、Issue #1660。`create_or_replace_view` の本体）: `create_view` と同じく
     // `[VIEWS_TABLE]` のみを書く（上書き）。ビューは行ストア・世代を持たないためバンプ対象がない。
-    ("catalog.rs", 19456),
+    ("catalog.rs", 19509),
     // Issue #3858: `catalog/materialized/unique_validity/tests.rs` のテスト fixture の commit 入口。
     // 書き込むのは matview の UNIQUE 有効性の永続状態表だけで、`CATALOG_TABLE`・`user_rows` には
     // 触れず、世代も進めない（バンプ対象の表が構造的に存在しない）ため対象外。
@@ -130,18 +130,18 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // Issue #4375: `catalog/oid_alloc.rs` の先取りの上限の commit。書き込むのは払い出し状態の表（`oid_ledger_scope`）
     // だけで、`CATALOG_TABLE`・`user_rows` には触れず、世代も進めない（バンプ対象の表が構造的に存在しない）。
     // `commit_cleanup` で、キャッシュの世代（`cache_generation`）も進めない。
-    ("catalog/oid_alloc.rs", 365),
+    ("catalog/oid_alloc.rs", 366),
     // Issue #4460: `catalog/oid_floor.rs` の `publish_floor` の commit。書き込むのは下限の運搬の表
     // （`oid_floor_carried`）だけで、`CATALOG_TABLE`・`user_rows` には触れず、世代も進めない
     // （バンプ対象の表が構造的に存在しない）。`commit_cleanup` で、キャッシュの世代も進めない。
-    ("catalog/oid_floor.rs", 216),
+    ("catalog/oid_floor.rs", 217),
     // Issue #4380: `catalog/oid_backfill/tests.rs`・`core/oid_ledger_backfill_tests.rs` の試験の commit 入口と
     // `catalog/oid_backfill.rs` の後付けの commit。書き込むのは OID 台帳と払い出し状態の表だけで、
     // `CATALOG_TABLE`・`user_rows` には触れず、世代も進めない（バンプ対象の表が構造的に存在しない）ため対象外。
     ("catalog/oid_backfill/tests.rs", 33),
     ("core/oid_ledger_backfill_tests.rs", 84),
     ("core/oid_ledger_backfill_tests.rs", 473),
-    ("catalog/oid_backfill.rs", 560),
+    ("catalog/oid_backfill.rs", 561),
     // Issue #4383: `core/oid_ledger_three_tenant_tests.rs` の試験の commit 入口（他スコープへ復号できない行を
     // 植える）。書き込むのは OID 台帳の表だけで、`CATALOG_TABLE`・`user_rows` には触れず、世代も進めない
     // （バンプ対象の表が構造的に存在しない）ため対象外。
@@ -227,14 +227,14 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // 共有 write txn と共有する入口の補助 `finish_alter_with_notes` が、最終の即時確認より前に行う（呼び出し側の
     // 直近に `bump_table_generation_in_txn` の字面が無いため許可する）。共有本体は世代更新も最終確認も DDL 印の記録も
     // 持たない。最終確認の後に世代の書き込みを残さないため。
-    ("catalog.rs", 15807),
-    ("catalog.rs", 17901),
-    ("catalog.rs", 14671),
+    ("catalog.rs", 15820),
+    ("catalog.rs", 17938),
+    ("catalog.rs", 14676),
     // `Storage::alter_table_rename`／`Storage::alter_table_set_schema`（Issue #3198）: 世代 bump は同一 write txn で
     // 先に呼ばれる共有実装 `rename_table_key_in_txn`（旧名・新名・FK 参照元表の世代を進める）が行い、
     // 本呼び出しはその結果を単一 commit で確定させるだけ。
-    ("catalog.rs", 16092),
-    ("catalog.rs", 16139),
+    ("catalog.rs", 16107),
+    ("catalog.rs", 16156),
     // `sql::transaction::SessionTransaction::commit`（SQL-31・TASK-221）:
     // ここで commit する共有 `write_txn` に対象テーブルの `user_rows/{table}`
     // 変更が含まれる場合、その変更を書いた文自身（`tenant::insert_typed_row_
@@ -248,21 +248,21 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // DDL の世代 bump は共有 txn への書き込みの直後に各 `*_in_shared_txn` が行い、本 commit は Tx の確定口である。
     // `commit_and_finish` を使うのは、`ALTER SEQUENCE ... RESTART` した SEQUENCE のメモリ上の現在値を
     // commit 直後に permit を保持したまま捨てるため（Issue #3554）。
-    ("sql/transaction.rs", 4504),
+    ("sql/transaction.rs", 4509),
     // TABLE-44・Issue #1684: 一時表ストア（セッション専用のインメモリ DB。永続 DB とは別インスタンス）の
     // 書き込みトランザクションの確定口（`TempRowStore::commit`）。確定するのは、一時コアの書き込み本体
     // （`tenant::*`・`catalog::*`。いずれも自分の DB の表世代を `bump_table_generation_in_txn` で進める）が
     // 開いているトランザクションに積んだ変更だけで、本箇所自体は新たな `user_rows/{table}` 書き込みを
     // 行わない。一時 DB の世代は一時コア専用のキャッシュ（永続コアと共有しない）だけが読む。
-    ("sql/temp_rows.rs", 221),
+    ("sql/temp_rows.rs", 222),
     // Issue #1129（分割実行 DML の取り消し）: 取り消し済み記録への縮小（`partitioned_job::
     // cancel_in_txn`）はジョブ表（`PARTITIONED_JOB_TABLE`・索引表）だけを書き、
     // `CATALOG_TABLE`／`user_rows/{table}` のいずれにも触れない（commit 済みチャンクの行は
     // 戻さない）。`USING PLAN` の世代照合が見る対象は行・カタログの変更だけなのでバンプ不要。
     // 実行器側（`tenant/partitioned_dml.rs::finalize_cancel`）と `CANCEL PARTITIONED DML`
     // 文（`sql/partitioned.rs::execute_cancel`）の 2 箇所。
-    ("tenant/partitioned_dml.rs", 320),
-    ("sql/partitioned.rs", 347),
+    ("tenant/partitioned_dml.rs", 323),
+    ("sql/partitioned.rs", 350),
     // `tenant::WriteTarget::with_txn`（SQL-31・TASK-221。`insert_row_unchecked`・
     // `insert_rows_unchecked`・`insert_typed_row_unchecked`・
     // `truncate_tables_unchecked` が autocommit／明示トランザクションの本体を
@@ -275,7 +275,7 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // 全書き込み経路（INSERT・UPSERT・UPDATE・DELETE）は `with_txn` に集約され、`f` のクロージャ内で
     // `bump_table_generation_in_txn` を呼んでから `TxnEffect::Wrote` を返す。`with_txn` は commit 成功後
     // フックを持つ `with_txn_post_commit`（本体の `autocommit_txn` が `commit_and_finish` を呼ぶ）の薄いラッパーである。
-    ("tenant.rs", 703),
+    ("tenant.rs", 704),
     // 以下は専用のカタログ表だけを書く保守 commit で、行ストア（`user_rows/{table}`）も表の世代も変えないため
     // `bump_table_generation_in_txn` を伴わない（`catalog/sequence.rs`・`catalog/namespace.rs` のエントリは
     // 末尾にまとめてある）。
@@ -290,7 +290,7 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // - ロール（Issue #1961〜#1963）: `Storage::create_role`／`drop_roles`／`alter_role`／`rename_role` は
     //   ロール定義の専用 redb 表（`roles` ほか）だけを書く。ACL・メンバーシップも ID 参照のみで、検査ゲートも
     //   世代ではなくカタログを直接読むため、どの表の行・スキーマ・`table_generation` にも影響しない。
-    ("catalog/role.rs", 1563),
+    ("catalog/role.rs", 1564),
     // Issue #3573（`sql/cursor_recheck/tests.rs`）: 持ち越したカーソルの再検査の単体テスト。ロール行・ACL・ビュー・
     // ポリシー等のカタログ表への種まきと確定だけを行う `#[cfg(test)]` 内の補助で、行・スキーマ定義を書かず
     // `table_generation` に影響しないため世代 bump は不要（同じ理由で対象外）。
@@ -318,10 +318,10 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // 呼ばれた autocommit のときだけで、本体がロール・メンバーシップ・既定権限・関数カタログの専用表だけを書く
     // （上の各項目と同じ理由で世代 bump は不要）。世代を進める本体（ポリシー・行セキュリティ・トリガ・ACL・所有者）は
     // 各本体が共有 txn 上で `bump_table_generation_in_txn` を呼び終えてから戻る。
-    ("catalog/txn_target.rs", 214),
+    ("catalog/txn_target.rs", 215),
     // Issue #2238（users ファイルのブートストラップ `Storage::bootstrap_users_file`）: ロール・マーカー・
     // 初期権限の専用表だけを書き、表の行・スキーマ・世代に影響しない（同じ理由で対象外）。
-    ("catalog/role/bootstrap.rs", 591),
+    ("catalog/role/bootstrap.rs", 592),
     ("catalog/role/bootstrap/tests.rs", 42),
     // Issue #3581: `catalog/relation_revision/tests.rs` の 3 箇所（141・257・271）は `#[cfg(test)]` 内で、relation の
     // 「定義の版」の表（`relation_revision`・`relation_revision_counter`）または matview の drop を直接操作して
@@ -338,7 +338,7 @@ const ALLOWLIST: &[(&str, u32)] = &[
     ("catalog/visibility_revision/tests.rs", 94),
     // Issue #3096: 論理ダンプの復元指示（`Storage::apply_restore_directive`）。ロール・権限・既定権限・
     // 初期権限・マーカーの専用表だけを書き、表の行・スキーマ・世代に影響しない（同じ理由で対象外）。
-    ("catalog/ddl_export/restore_apply.rs", 327),
+    ("catalog/ddl_export/restore_apply.rs", 328),
     // Issue #2232: メンバーシップの付与・取り消し（`apply_membership_changes`）とロール作成＋付与
     // （`create_role_with_memberships`）。メンバーシップ表だけを書き、表の計画・世代に影響しない（同じ理由）。
     // Issue #1961 のロール・ACL カタログの単体テスト補助（`write` ヘルパー。専用表だけを書き表世代の対象外）。
@@ -366,19 +366,19 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // のいずれにも触れない（行を持たない定義メタデータのため、世代照合の対象テーブルが
     // 存在せずバンプ対象がない）。
     // `replace_function` も同じ表だけを書く。所有者の保存は作成と同じ txn で行う。
-    ("catalog/function.rs", 1348),
-    ("catalog/function.rs", 1389),
-    ("catalog/function.rs", 1480),
+    ("catalog/function.rs", 1349),
+    ("catalog/function.rs", 1390),
+    ("catalog/function.rs", 1481),
     // `sql/udf_load.rs` の 1 件は `#[cfg(test)]` 内で壊れた定義 blob を直接書くテスト補助
     // （関数カタログ表だけを書き、世代の対象外）。
     ("sql/udf_load.rs", 416),
     // 同上（#2798 で追加した未知バージョン blob を直接書く単体テスト補助。関数カタログ表だけを書く）。
     ("sql/udf_load.rs", 700),
     // Issue #1920: 上の `#[cfg(test)]` 内のテスト補助（多重定義・SCHEMA 接頭辞削除の状態を直接作る）。
-    ("catalog/function.rs", 2210),
-    ("catalog/function.rs", 2422),
+    ("catalog/function.rs", 2211),
+    ("catalog/function.rs", 2423),
     // Issue #2882: `_in_txn` 書き込みの abort／commit を確かめる単体テスト（関数カタログ表だけを書く）。
-    ("catalog/function.rs", 1689),
+    ("catalog/function.rs", 1690),
     // Issue #1689（ALTER SEQUENCE）: `alter_sequence`／`rename_sequence` も同じ表だけを書く
     // （定義 blob の上書き・キーの付け替え・状態行の削除）ため同じ理由で対象外。
     // Issue #1733（INSERT ... SELECT）: `core/insert_select_exec.rs` の 2 件は `#[cfg(test)]` 内の
@@ -390,39 +390,39 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // 表を作る経路の世代 bump は実行本体（`create_table_as_body`）が同じ write txn 内で commit の前に済ませている。
     // `Nothing`（`IF NOT EXISTS` の no-op）は commit せず破棄する。`operation_id` の台帳だけを記録する commit は
     // 表の中身・定義を変えないため世代 bump は不要。
-    ("core/ctas_exec.rs", 221),
+    ("core/ctas_exec.rs", 222),
     // 同ファイルの 2 件目は `#[cfg(test)]` 内で、本体を呼んだ共有 write txn を commit して可視性を確かめるだけの呼び出し。
     // 世代 bump は本体が同じ txn 内で済ませており、ここで追加の bump は不要。
-    ("core/ctas_exec.rs", 808),
+    ("core/ctas_exec.rs", 809),
     // Issue #3193（ビューへの INSTEAD OF ROW トリガ）: `core/view_instead_of.rs` の autocommit 腕の commit。
     // ビューは行ストア・世代を持たないため bump しない。トリガ本体が書いた表（1 つ以上書いたときだけ commit
     // する）の世代は、本体の書き込み経路（`TriggerWriteHandle` 経由の既存の INSERT／UPDATE／DELETE）が同じ
     // txn 内で bump 済み。
-    ("core/view_instead_of.rs", 218),
+    ("core/view_instead_of.rs", 219),
     // `drop_schema_cascade_gated_in_txn`（`DROP SCHEMA ... CASCADE` の write txn 内本体。Issue #3554）: 先頭の
     // 1 件は autocommit の CASCADE の commit。表・matview の世代 bump は本体（`drop_tables_collecting_sequences`・
     // matview の掃除。同じ txn 内）が済ませており、この関数には bump の呼び出しが無い。
-    ("catalog/namespace.rs", 938),
-    ("catalog/namespace.rs", 835),
-    ("catalog/namespace.rs", 876),
-    ("catalog/namespace.rs", 1184),
-    ("catalog/namespace.rs", 1488),
-    ("catalog/namespace.rs", 1604),
-    ("catalog/sequence.rs", 2475),
-    ("catalog/sequence.rs", 2505),
-    ("catalog/sequence.rs", 2553),
-    ("catalog/sequence.rs", 2588),
-    ("catalog/sequence.rs", 2609),
-    ("catalog/sequence.rs", 2629),
-    ("catalog/sequence.rs", 2659),
-    ("catalog/sequence.rs", 2797),
-    ("catalog/sequence.rs", 3354),
-    ("catalog/sequence.rs", 3444),
-    ("catalog/sequence.rs", 3484),
-    ("catalog/sequence.rs", 3537),
-    ("catalog/sequence.rs", 3805),
-    ("catalog/sequence.rs", 3851),
-    ("catalog/sequence.rs", 4118),
+    ("catalog/namespace.rs", 939),
+    ("catalog/namespace.rs", 836),
+    ("catalog/namespace.rs", 877),
+    ("catalog/namespace.rs", 1185),
+    ("catalog/namespace.rs", 1489),
+    ("catalog/namespace.rs", 1605),
+    ("catalog/sequence.rs", 2476),
+    ("catalog/sequence.rs", 2506),
+    ("catalog/sequence.rs", 2554),
+    ("catalog/sequence.rs", 2589),
+    ("catalog/sequence.rs", 2610),
+    ("catalog/sequence.rs", 2630),
+    ("catalog/sequence.rs", 2660),
+    ("catalog/sequence.rs", 2798),
+    ("catalog/sequence.rs", 3355),
+    ("catalog/sequence.rs", 3445),
+    ("catalog/sequence.rs", 3485),
+    ("catalog/sequence.rs", 3538),
+    ("catalog/sequence.rs", 3806),
+    ("catalog/sequence.rs", 3852),
+    ("catalog/sequence.rs", 4119),
 ];
 
 /// `recovery/commit_boundary.rs` の `pub(crate) fn`/`pub fn` シグネチャを

@@ -29,6 +29,7 @@ use crate::sql::ddl::CreateSchemaOutcome;
 use crate::sql::lexer::Token;
 use crate::sql::mode::SessionState;
 use crate::sql::privilege_gate::DdlStatementKind;
+use crate::storage::writer_use::WriterUse;
 
 /// 名前解決を済ませた要素 1 件（write txn を開く前の準備結果）。
 #[cfg_attr(test, derive(Debug, PartialEq))]
@@ -92,7 +93,7 @@ impl EngineCore {
         let map_catalog = |e| crate::sql::ddl::map_schema_error(e, "CREATE SCHEMA failed");
         let write_txn = self
             .storage
-            .begin_write_txn()
+            .begin_write_txn_for(WriterUse::Statement)
             .map_err(crate::catalog::convert_storage_error)
             .map_err(map_catalog)?;
         let bumped_tables = self.create_schema_with_elements_in_txn(

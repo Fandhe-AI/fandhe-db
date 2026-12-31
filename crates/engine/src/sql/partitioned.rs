@@ -26,6 +26,7 @@ use crate::sql::allowlist::{SqlSurfaceError, ValidatedPredicateDelete, Validated
 use crate::sql::exec::{Cell, ColumnMeta, QueryResult, ResultRow};
 use crate::sql::parser::PartitionedDmlLimits;
 use crate::sql::using_operation_id::OperationId;
+use crate::storage::writer_use::WriterUse;
 use crate::storage::Storage;
 use crate::tenant::partitioned_dml::{PartitionedDmlFailure, PartitionedStopCause};
 
@@ -324,15 +325,17 @@ pub(crate) fn execute_cancel(
             Some(JobRecord::Running { .. }) => {}
         }
 
-        let txn = storage.begin_write_txn().map_err(|e| match e {
-            crate::storage::StorageError::WriteLockTimeout
-            | crate::storage::StorageError::WriteTxnHeldByCurrentSession => {
-                crate::interrupt::lock_wait_error()
-            }
-            _ => SqlSurfaceError::Internal {
-                detail: "cancel failed".to_string(),
-            },
-        })?;
+        let txn = storage
+            .begin_write_txn_for(WriterUse::Statement)
+            .map_err(|e| match e {
+                crate::storage::StorageError::WriteLockTimeout
+                | crate::storage::StorageError::WriteTxnHeldByCurrentSession => {
+                    crate::interrupt::lock_wait_error()
+                }
+                _ => SqlSurfaceError::Internal {
+                    detail: "cancel failed".to_string(),
+                },
+            })?;
         if registry.is_registered(&key) {
             // 直前に再開された。実行器へ要求を渡す（writer を手放してから）。
             drop(txn);

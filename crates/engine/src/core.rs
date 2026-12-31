@@ -49,6 +49,7 @@ use crate::policy::{PolicyContext, PolicyError};
 use crate::recovery::required_op_id::{LedgerMode, OperationId};
 use crate::rls::{ImplicitRlsHook, PrefilterSnapshot, RlsError};
 use crate::search_engine;
+use crate::sql::privilege_gate::writer_recheck::{AfterWriter, NotNeeded, WriterRecheckScope};
 use crate::sql::session_settings::SettingKey;
 use crate::storage::rowid::hit_id_for_response;
 use crate::storage::{Row, Storage, StorageError};
@@ -154,6 +155,8 @@ mod oid_ledger_rename_tests;
 mod oid_ledger_shared_public_tests;
 #[cfg(test)]
 mod oid_ledger_tenant_object_tests;
+#[cfg(test)]
+mod writer_recheck_tests;
 // OID 台帳の越境を 3 テナントで固定する（Issue #4383・ADR D4 の R1・R2・R4・R5）。
 #[cfg(test)]
 mod oid_ledger_three_tenant_tests;
@@ -3639,7 +3642,8 @@ pub struct PreparedSql {
     /// Parse 時に SCHEMA 修飾を解決したテナント（[`EngineCore::parse_sql_prepared_for_tenant`]。
     /// Bind のエラー文言で内部キーをそのテナントの SCHEMA 名へ戻すために使う。TABLE-27・Issue #1717）。
     resolution_tenant: Option<Box<str>>,
-    tokens: Vec<crate::sql::lexer::Token>,
+    /// 実行のたびに、占有の後の判定の要求へ共有する（複製しない）。
+    tokens: Arc<Vec<crate::sql::lexer::Token>>,
     param_count: u16,
     dummy_parsed: ParsedSql,
     /// 一時表（TABLE-44・Issue #1684）の経路。セッションを持たない Parse は常に `Plain`。
@@ -3703,7 +3707,7 @@ pub struct PreparedSql {
     /// 展開中に引かれた基底表は含まない。解決済みトークンと同じ内部キー表記）。Bind・Execute の読み取り権限の再検査は、この名前が ACL 照会
     /// の時点で見つからない場合だけ「Parse 後に消えた参照先」として拒否する（通常 SQL と同じ規則。
     /// 別名などの誤収集は対象外。Issue #1967）。
-    parsed_relations: Vec<String>,
+    parsed_relations: Arc<Vec<String>>,
     /// セッション対応の Parse（[`EngineCore::parse_sql_prepared_with_declared_in_session`]）が刻む
     /// `search_path` の解決情報（Issue #3197）。セッションを持たない Parse は `None`。Bind・Describe が
     /// Parse 後の `SET search_path`・カタログ変更を検出して再解決・再 Parse する根拠になる。
@@ -5680,7 +5684,10 @@ impl EngineCore {
         txn: &mut crate::sql::transaction::SessionTransaction<'e>,
         session: &crate::sql::mode::SessionState,
     ) -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
-        txn.begin_implicit(&self.storage, session)
+        WriterRecheckScope::run_decided(
+            AfterWriter::NotNeeded(NotNeeded::JudgedPerStatement),
+            || txn.begin_implicit(&self.storage, session),
+        )
     }
 
     /// Sync 区間の暗黙 Tx で最初の書き込み Execute が区間 Tx を開始してよい文か（Issue #4321）。
@@ -5752,7 +5759,10 @@ impl EngineCore {
         };
         self.precheck_section_writer(section_session, txn, parsed)
             .map_err(|e| self.scrub_error_in_txn(section_session, txn, e))?;
-        txn.begin_sync_section(&self.storage, section_session, wait)
+        WriterRecheckScope::run_decided(
+            AfterWriter::NotNeeded(NotNeeded::JudgedPerStatement),
+            || txn.begin_sync_section(&self.storage, section_session, wait),
+        )
     }
 
     /// Sync 区間の Tx が占有を取る前の判定（Issue #4675）。拒否される文はここで返す（判定は本体でもう一度行う）。
@@ -5806,7 +5816,10 @@ impl EngineCore {
                 ),
             );
         }
-        txn.begin_implicit_with(&self.storage, session, nowait)
+        WriterRecheckScope::run_decided(
+            AfterWriter::NotNeeded(NotNeeded::JudgedPerStatement),
+            || txn.begin_implicit_with(&self.storage, session, nowait),
+        )
     }
 
     /// 辞書的情報源抽出（TASK-109・PLAN-5）の設定
@@ -7717,11 +7730,48 @@ impl EngineCore {
         crate::catalog::privilege::owner::arm_pending_owner(ctx.tenant_id(), relation_key, role)
     }
 
+    /// HTTP（NoSQL）表層の bound 書き込みの入口の先頭で呼ぶ。読み取りレプリカ・既定 READ ONLY なら `25006` にし
+    /// （RECOVER-15・SQL-38 のポインタ）、占有の後の判定を決めていない文の区間を張る（Issue #4675）。
+    /// - 前提: 占有の前に [`Self::require_table_write_privilege`] か [`Self::require_partitioned_write_privilege`] で決める。
+    ///   決めずに占有を取ると `XX000` で拒否される。書き込みの結果は、戻り値の `finish` に通して返す
+    fn begin_bound_write(
+        &self,
+        session: &crate::sql::mode::SessionState,
+    ) -> Result<WriterRecheckScope, crate::sql::allowlist::SqlSurfaceError> {
+        self.reject_if_read_only(session)?;
+        Ok(WriterRecheckScope::enter())
+    }
+
     /// HTTP（NoSQL）表層の bound 書き込み API で、対象表に `required_bits` の権限があるかを判定する
     /// （SQL-40・Issue #1969。名前解決〔`42P01`〕と束縛の後、書き込みより前）。ビットは SQL 表層の同等の
     /// 文と同じ関数が決める。現在ロール未束縛・運用者権限のセッションは何もしない。
+    /// 占有の後に同じ要求を判定し直すよう、入口の区間 `recheck` に置く（Issue #4675）。
     fn require_table_write_privilege(
         &self,
+        recheck: &WriterRecheckScope,
+        ctx: &PolicyContext,
+        session: &crate::sql::mode::SessionState,
+        table: &str,
+        required_bits: u16,
+    ) -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
+        let requirement = crate::sql::privilege_gate::write::require_table_write(
+            &self.storage,
+            ctx.tenant_id(),
+            session,
+            table,
+            required_bits,
+        )?;
+        self.decide_after_writer(
+            recheck,
+            AfterWriter::check_or(requirement, NotNeeded::NoAclSubject),
+        );
+        Ok(())
+    }
+
+    /// 分割実行の入口の判定。占有の後はチャンクごとに `RelationPrivilegeRecheck` が判定し直す。
+    fn require_partitioned_write_privilege(
+        &self,
+        recheck: &WriterRecheckScope,
         ctx: &PolicyContext,
         session: &crate::sql::mode::SessionState,
         table: &str,
@@ -7733,7 +7783,9 @@ impl EngineCore {
             session,
             table,
             required_bits,
-        )
+        )?;
+        recheck.decide(AfterWriter::NotNeeded(NotNeeded::JudgedPerChunk));
+        Ok(())
     }
 
     /// 永続オブジェクトを作る DDL の作成先を `search_path` から判定する（TABLE-27・Issue #1715）。
@@ -7990,6 +8042,30 @@ impl EngineCore {
         }
     }
 
+    /// 占有の後の判定を、実行中の文の区間に置く（Issue #4675）。
+    fn decide_after_writer(&self, scope: &WriterRecheckScope, decision: AfterWriter) {
+        #[cfg(feature = "test-sync-points")]
+        let recorded = matches!(decision, AfterWriter::Check(_));
+        scope.decide(decision);
+        #[cfg(feature = "test-sync-points")]
+        if recorded {
+            self.storage
+                .sync_point(crate::test_sync::SyncPoint::WriteRequirementRecorded);
+        }
+    }
+
+    /// [`WriterRecheckScope::run_decided`] の、置いたことを試験へ知らせる版。
+    fn run_after_writer<T>(
+        &self,
+        decision: AfterWriter,
+        run: impl FnOnce() -> Result<T, crate::sql::allowlist::SqlSurfaceError>,
+    ) -> Result<T, crate::sql::allowlist::SqlSurfaceError> {
+        WriterRecheckScope::run(|scope| {
+            self.decide_after_writer(scope, decision);
+            run()
+        })
+    }
+
     /// セッション一時カタログ対応の構文検証（TABLE-44・Issue #1681。一時表への振り分けは Issue #1684）。
     ///
     /// 一時カタログが空なら [`Self::parse_tokens`] と同一。空でなければ、トランザクション制御文と
@@ -8003,6 +8079,7 @@ impl EngineCore {
     /// 読み取り系の文の参照先へ SELECT 権限検査（[`crate::sql::privilege_gate::read`]）を行う。判定順は
     /// 構文 `42601` → 名前解決 `42P01`／`3F000` → 権限 `42501`。`tenant` は呼び出し元の ctx のテナント。
     /// 未束縛のセッションはトークンの複製も走査もしない（従来と同一）。
+    /// `recheck` は、ゲートが評価した要求を置く区間（Issue #4675）。文の種類によらず必ず置く。
     #[allow(clippy::too_many_arguments)]
     fn parse_tokens_gated(
         &self,
@@ -8013,6 +8090,7 @@ impl EngineCore {
         path_src: Option<PathSnap<'_>>,
         probe: Option<&dyn crate::sql::txn_overlay::NonTableProbe>,
         acl_writer: Option<crate::sql::privilege_gate::read::AclSource<'_>>,
+        recheck: &WriterRecheckScope,
     ) -> Result<ParsedSql, crate::sql::allowlist::SqlSurfaceError> {
         // 以降の検証・ビュー展開は確定済み側の読み取り源だけを使い、共有 write txn は未修飾名の解決（型・SCHEMA の
         // 存在判定）にだけ使う（Issue #3547）。
@@ -8037,13 +8115,13 @@ impl EngineCore {
         let parsed = path_gate.finish(parsed);
         let parsed = parsed.map_err(|e| mask_refresh_name_error(session, is_refresh, e));
         let parsed = self.reclassify_dropped_index_in_parse(parsed, probe)?;
-        if let Some(t) = gate_tokens {
-            crate::sql::privilege_gate::read::require_read_privileges(
+        let decision = if let Some(t) = gate_tokens {
+            let mut gate_tokens = crate::sql::privilege_gate::read::GateTokens::new(t, resolver);
+            let read = crate::sql::privilege_gate::read::require_read_privileges(
                 &self.storage,
                 tenant,
                 session,
-                &t,
-                resolver,
+                &mut gate_tokens,
                 crate::sql::privilege_gate::read::classify(&parsed),
                 crate::sql::privilege_gate::read::ParsedScope {
                     acl_src: Self::gate_acl_source(&parsed, read_snap, acl_writer),
@@ -8051,19 +8129,30 @@ impl EngineCore {
                 },
             )?;
             // SQL-40・Issue #1968: 書き込み系の文の対象表・参照先も同じ入口で判定する（台帳・制約・RLS より前）。
-            crate::sql::privilege_gate::write::require_write_privileges(
+            let write = crate::sql::privilege_gate::write::require_write_privileges(
                 &self.storage,
                 tenant,
                 session,
-                &t,
-                resolver,
+                &mut gate_tokens,
                 &parsed,
                 crate::sql::privilege_gate::read::ParsedScope {
                     acl_src: Self::gate_acl_source(&parsed, read_snap, acl_writer),
                     parsed_relations: &hits.recorded_names(),
                 },
             )?;
-        }
+            crate::sql::privilege_gate::write::after_writer(
+                read,
+                write,
+                tenant,
+                session,
+                &mut gate_tokens,
+                &parsed,
+            )?
+        } else {
+            AfterWriter::NotNeeded(NotNeeded::NoAclSubject)
+        };
+        recheck.note_kind(&parsed);
+        self.decide_after_writer(recheck, decision);
         Ok(parsed)
     }
 
@@ -9538,9 +9627,11 @@ impl EngineCore {
         parsed: &ParsedSql,
     ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
         Self::check_resolution_tenant(session, ctx)?;
-        self.execute_parsed_in_session_unscrubbed(ctx, session, parsed)
-            .map_err(|e| self.scrub_error(ctx, e))
-            .map(|o| self.scrub_outcome(ctx, o))
+        WriterRecheckScope::run_decided(AfterWriter::NotNeeded(NotNeeded::JudgedByCaller), || {
+            self.execute_parsed_in_session_unscrubbed(ctx, session, parsed)
+        })
+        .map_err(|e| self.scrub_error(ctx, e))
+        .map(|o| self.scrub_outcome(ctx, o))
     }
 
     /// [`Self::execute_parsed_in_txn_inner`] の公開入口。`Failed` 中は従来どおり `25P02` を優先し、
@@ -9617,14 +9708,40 @@ impl EngineCore {
                 return Err(e);
             }
         };
-        self.execute_parsed_in_txn_inner(ctx, session, txn, parsed)
+        WriterRecheckScope::run(|recheck| {
+            let decision = crate::sql::privilege_gate::write::prepared_after_writer(
+                ctx.tenant_id(),
+                session,
+                &prepared.tokens,
+                parsed,
+                &prepared.parsed_relations,
+            );
+            // すでに占有を持つ Tx の書き込みと行ロック句つきの `SELECT` は、占有の取得を通らないので、portal のゲートと
+            // 同じ関数でここで判定する。ほかの読み取りは、占有を持たない Tx と同じく portal のゲートだけが判定する。
+            let plain_read = crate::sql::privilege_gate::read::classify(parsed).is_plain_read();
+            if matches!(decision, AfterWriter::Check(_))
+                && !plain_read
+                && txn.status() == crate::sql::transaction::TransactionStatus::InTransaction
+                && txn.write_txn().is_some()
+            {
+                if let Err(e) = self.recheck_prepared_read_privileges_unscrubbed(
+                    session, txn, prepared, parsed, None,
+                ) {
+                    txn.fail_for(&e);
+                    return Err(e);
+                }
+            }
+            recheck.note_kind(parsed);
+            self.decide_after_writer(recheck, decision);
+            self.execute_parsed_in_txn_inner(ctx, session, txn, parsed)
+        })
     }
 
     /// [`Self::execute_prepared_in_txn_unscrubbed`] の公開入口。出口でだけ SCHEMA 配下の relation の内部キーを
     /// 利用者向けの `<schema>.<name>` へ戻す（[`Self::execute_parsed_in_txn`] と同じ）。
-    /// - 権限: 現状の実装は表・列の ACL を再検査しない（観測の記録であり契約ではない。将来変わりうる）。
-    ///   主体付きの parse・bind（`bind_prepared_in_session` 等）を経た `parsed` を渡すこと
-    ///   （`docs/design/privilege-check-paths.md` 「実行入口の責務」）。
+    /// - 権限: 書き込み・行ロック句つきの `SELECT` と、新しく占有を取る読み取りは `session` のロールで判定し直す
+    ///   （Issue #4675）。ほかの読み取りは再検査しないので、主体付きの parse・bind（`bind_prepared_in_session` 等）を
+    ///   経た `parsed` を渡すこと（`docs/design/privilege-check-paths.md` 「実行入口の責務」）。
     pub fn execute_prepared_in_txn<'e>(
         &'e self,
         ctx: &PolicyContext,
@@ -9639,9 +9756,9 @@ impl EngineCore {
     /// [`Self::execute_prepared_in_txn`] に、Bind 時に確定した結果列 `expected_columns` を渡す版（Issue #3564）。
     /// `RETURNING` つきの `INSERT`・`INSERT ... SELECT`・`DELETE`・`UPDATE` は、実行時の表定義から導く列が
     /// `expected_columns` と食い違えば、行・台帳に触れる前に固定文言の `0A000` で拒否する（Bind 後の表の作り直し）。
-    /// - 権限: 現状の実装は表・列の ACL を再検査しない（観測の記録であり契約ではない。将来変わりうる）。
-    ///   主体付きの parse・bind（`bind_prepared_in_session` 等）を経た `parsed` を渡すこと
-    ///   （`docs/design/privilege-check-paths.md` 「実行入口の責務」）。
+    /// - 権限: 書き込み・行ロック句つきの `SELECT` と、新しく占有を取る読み取りは `session` のロールで判定し直す
+    ///   （Issue #4675）。ほかの読み取りは再検査しないので、主体付きの parse・bind（`bind_prepared_in_session` 等）を
+    ///   経た `parsed` を渡すこと（`docs/design/privilege-check-paths.md` 「実行入口の責務」）。
     pub fn execute_prepared_in_txn_expecting<'e>(
         &'e self,
         ctx: &PolicyContext,
@@ -9812,9 +9929,11 @@ impl EngineCore {
         let _expect = returning_expect::ExpectScope::enter(parsed, expected_columns);
         Self::check_resolution_tenant(session, ctx)?;
         let names = self.txn_display_names(ctx.tenant_id(), txn);
-        self.execute_parsed_in_txn_unscrubbed(ctx, session, txn, parsed)
-            .map_err(|e| self.scrub_error_with_names(ctx.tenant_id(), names.as_ref(), e))
-            .map(|o| self.scrub_outcome_with_names(ctx, names.as_ref(), o))
+        WriterRecheckScope::run_decided(AfterWriter::NotNeeded(NotNeeded::JudgedByCaller), || {
+            self.execute_parsed_in_txn_unscrubbed(ctx, session, txn, parsed)
+        })
+        .map_err(|e| self.scrub_error_with_names(ctx.tenant_id(), names.as_ref(), e))
+        .map(|o| self.scrub_outcome_with_names(ctx, names.as_ref(), o))
     }
 
     /// [`Self::parse_sql`] の字句解析済みトークン列版（Issue #935・WIRE-12。
@@ -11695,7 +11814,7 @@ impl EngineCore {
             .map_err(|e| self.reclassify_matview_write_error(e))?;
             return Ok(PreparedSql {
                 resolution_tenant: None,
-                tokens,
+                tokens: Arc::new(tokens),
                 param_count: 0,
                 dummy_parsed: ParsedSql::Copy(crate::sql::allowlist::ValidatedCopy::new(
                     stmt,
@@ -11712,7 +11831,7 @@ impl EngineCore {
                 public_qualified,
                 qualified_positions,
                 create_public,
-                parsed_relations: Vec::new(),
+                parsed_relations: Arc::default(),
                 route: temp_route::PreparedRoute::Plain,
                 path_stamp: path_stamp.take().map(|mut st| {
                     // `COPY` は結果列を持たない（Describe は `NoData`）。
@@ -11908,7 +12027,7 @@ impl EngineCore {
         }
         Ok(PreparedSql {
             resolution_tenant: None,
-            tokens,
+            tokens: Arc::new(tokens),
             param_count,
             dummy_parsed,
             literal_skip,
@@ -11924,7 +12043,7 @@ impl EngineCore {
             public_qualified,
             qualified_positions,
             create_public,
-            parsed_relations,
+            parsed_relations: Arc::new(parsed_relations),
             route: temp_route::PreparedRoute::Plain,
             path_stamp: path_stamp.take(),
             catalog_view: None,
@@ -13893,6 +14012,7 @@ impl EngineCore {
         ctx: &PolicyContext,
         session: &mut crate::sql::mode::SessionState,
         sql: &str,
+        recheck: &WriterRecheckScope,
     ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
         let tokens = crate::sql::cursor::tokenize_marked_motion(sql, &self.result_limits)?;
         // SQL-38 (4)・Issue #1958: `LOCK` はトランザクション外なら、構造検証の後・SCHEMA 解決と
@@ -13916,6 +14036,7 @@ impl EngineCore {
                 None,
                 None,
                 None,
+                recheck,
             )?
         };
         client.allow(&mut parsed);
@@ -14049,7 +14170,7 @@ impl EngineCore {
         })?;
         let mut denied = denied;
         denied.extend(extra.into_iter().flatten());
-        Ok(Some(FunctionAclScope::enter(denied)))
+        Ok(Some(FunctionAclScope::enter(denied, ctx.tenant_id(), role)))
     }
 
     /// 他セッションの `CREATE`／`DROP FUNCTION` を反映する（SQL-66・Issue #1921）。Tx を持たない
@@ -14121,7 +14242,9 @@ impl EngineCore {
     ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
         Self::check_resolution_tenant(session, ctx)?;
         crate::constraint::rebuild::run_with_retry(&self.storage, |_| {
-            self.execute_sql_in_session_unscrubbed(ctx, session, sql)
+            WriterRecheckScope::run(|recheck| {
+                self.execute_sql_in_session_unscrubbed(ctx, session, sql, recheck)
+            })
         })
         .map_err(|e| self.scrub_error(ctx, e))
         .map(|o| self.scrub_outcome(ctx, o))
@@ -14139,6 +14262,7 @@ impl EngineCore {
         session: &mut crate::sql::mode::SessionState,
         txn: &mut crate::sql::transaction::SessionTransaction<'e>,
         sql: &str,
+        recheck: &WriterRecheckScope,
     ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
         // `Failed` 中は `ROLLBACK`・`ROLLBACK TO`（Issue #1947）以外を parse より前に `25P02` で拒否する
         // （parse を先に行うと、不正な SQL に対して
@@ -14247,6 +14371,7 @@ impl EngineCore {
                             path_src,
                             crate::sql::txn_overlay::probe_of(txn),
                             txn_ddl::acl_source_for_txn(txn),
+                            recheck,
                         )
                     });
                 let parsed = parsed.map(|mut parsed| {
@@ -14292,10 +14417,14 @@ impl EngineCore {
         let names = self.txn_display_names(ctx.tenant_id(), txn);
         let result = if txn.status() == crate::sql::transaction::TransactionStatus::Idle {
             crate::constraint::rebuild::run_with_retry(&self.storage, |_| {
-                self.execute_sql_in_txn_unscrubbed(ctx, session, txn, sql)
+                WriterRecheckScope::run(|recheck| {
+                    self.execute_sql_in_txn_unscrubbed(ctx, session, txn, sql, recheck)
+                })
             })
         } else {
-            self.execute_sql_in_txn_unscrubbed(ctx, session, txn, sql)
+            WriterRecheckScope::run(|recheck| {
+                self.execute_sql_in_txn_unscrubbed(ctx, session, txn, sql, recheck)
+            })
         };
         result
             .map_err(|e| self.scrub_error_with_names(ctx.tenant_id(), names.as_ref(), e))
@@ -23059,19 +23188,19 @@ impl EngineCore {
             crate::sql::allowlist::SqlSurfaceError,
         >,
     {
-        // RECOVER-15・SQL-38: 読み取りレプリカ・既定 READ ONLY では NoSQL の書き込みも副作用の前に `25006` で拒否する。
-        self.reject_if_read_only(session)?;
-        self.execute_bound_insert_with_target(
+        let recheck = self.begin_bound_write(session)?;
+        let result = self.execute_bound_insert_with_target(
             crate::tenant::WriteTarget::Autocommit(&self.storage),
             ctx,
-            Some(session),
+            Some((&recheck, session)),
             table,
             row_count,
             operation_id,
             // NoSQL 表層はトリガの発火に未対応（通過証なし。INSERT トリガのある表は `0A000`。Issue #3282）。
             None,
             bind,
-        )
+        );
+        recheck.finish(result)
     }
 
     /// [`Self::execute_bound_insert_in_session`] の `RETURNING` 付き版（NOSQL-22・Issue #2091。
@@ -23104,15 +23233,15 @@ impl EngineCore {
             crate::sql::allowlist::SqlSurfaceError,
         >,
     {
-        // RECOVER-15・SQL-38: 読み取りレプリカ・既定 READ ONLY では NoSQL の書き込みも副作用の前に `25006` で拒否する。
-        self.reject_if_read_only(session)?;
+        let recheck = self.begin_bound_write(session)?;
         // 束縛クロージャで得た投影を、書き込みクロージャへ受け渡す（両者は同時に生存するため RefCell）。
         let projected: std::cell::RefCell<Option<Vec<crate::sql::parser::ProjectedColumn>>> =
             std::cell::RefCell::new(None);
-        self.execute_bound_insert_core(
+        let result = self.execute_bound_insert_core(
             crate::tenant::WriteTarget::Autocommit(&self.storage),
             ctx,
             Some((
+                &recheck,
                 session,
                 crate::catalog::privilege::PRIV_INSERT | crate::catalog::privilege::PRIV_SELECT,
             )),
@@ -23142,7 +23271,8 @@ impl EngineCore {
                     None,
                 )
             },
-        )
+        );
+        recheck.finish(result)
     }
 
     /// [`Self::execute_bound_insert_in_session`] の本体（書き込み先を `target` で
@@ -23156,7 +23286,7 @@ impl EngineCore {
         ctx: &PolicyContext,
         // `Some` は HTTP 表層の入口（INSERT 権限を判定する。SQL-40・Issue #1969）。`None` は COPY の commit
         // 経路で、権限は `begin_copy*` の判定と commit 直前の再判定が担う。
-        privilege_session: Option<&crate::sql::mode::SessionState>,
+        privilege_session: Option<(&WriterRecheckScope, &crate::sql::mode::SessionState)>,
         table: &str,
         row_count: usize,
         operation_id: Option<&crate::recovery::required_op_id::OperationId>,
@@ -23177,12 +23307,13 @@ impl EngineCore {
         // 書き込み区間へ張る。SQL 表層の `session_time_zone_scope` と同じ）。セッションの無い COPY の
         // commit 経路は主体を持たないため通過証を渡さず、INSERT トリガのある表は従来どおり `0A000`。
         let _trigger_subject =
-            privilege_session.map(crate::trigger::subject::TriggerSubjectScope::enter);
+            privilege_session.map(|(_, s)| crate::trigger::subject::TriggerSubjectScope::enter(s));
         let fire_triggers = privilege_session.is_some();
         self.execute_bound_insert_core(
             target,
             ctx,
-            privilege_session.map(|s| (s, crate::catalog::privilege::PRIV_INSERT)),
+            privilege_session
+                .map(|(recheck, s)| (recheck, s, crate::catalog::privilege::PRIV_INSERT)),
             table,
             row_count,
             operation_id,
@@ -23208,13 +23339,13 @@ impl EngineCore {
     /// `write` で差し替えられる。件数だけを返す従来の入口（[`Self::execute_bound_insert_in_session`]・
     /// COPY）と `RETURNING` 付きの入口（[`Self::execute_bound_insert_returning_in_session`]）が
     /// 判定順・時刻スコープ・上限をそのまま共有し、第 2 の検証経路を作らない。`privilege` の `Some` は
-    /// 判定する権限ビット（SQL-40）、`None` は COPY の commit 経路（権限は別所で判定済み）。
+    /// 入口の区間と判定する権限ビット（SQL-40）、`None` は COPY の commit 経路（権限は別所で判定済み）。
     #[allow(clippy::too_many_arguments)]
     fn execute_bound_insert_core<F, W, T>(
         &self,
         target: crate::tenant::WriteTarget<'_>,
         ctx: &PolicyContext,
-        privilege: Option<(&crate::sql::mode::SessionState, u16)>,
+        privilege: Option<(&WriterRecheckScope, &crate::sql::mode::SessionState, u16)>,
         table: &str,
         row_count: usize,
         operation_id: Option<&crate::recovery::required_op_id::OperationId>,
@@ -23308,8 +23439,8 @@ impl EngineCore {
                 "bound insert plan does not match the requested table, row count, or operation_id",
             ));
         }
-        if let Some((session, bits)) = privilege {
-            self.require_table_write_privilege(ctx, session, table, bits)?;
+        if let Some((recheck, session, bits)) = privilege {
+            self.require_table_write_privilege(recheck, ctx, session, table, bits)?;
         }
         drop(read_txn);
 
@@ -23365,8 +23496,7 @@ impl EngineCore {
             crate::sql::allowlist::SqlSurfaceError,
         >,
     {
-        // RECOVER-15・SQL-38: 読み取りレプリカ・既定 READ ONLY では NoSQL の書き込みも副作用の前に `25006` で拒否する。
-        self.reject_if_read_only(session)?;
+        let recheck = self.begin_bound_write(session)?;
         // 生成列（TABLE-50・Issue #3329）: NoSQL・COPY の公開入口も SQL 表層と同じ計算点へ結線する。
         let _generated_scope = crate::sql::generated_column::GeneratedComputeScope::enter(table);
         use crate::sql::allowlist::SqlSurfaceError;
@@ -23423,11 +23553,11 @@ impl EngineCore {
                 }
             }
         }
-        self.require_table_write_privilege(ctx, session, table, bits)?;
+        self.require_table_write_privilege(&recheck, ctx, session, table, bits)?;
         drop(read_txn);
 
         self.validate_upsert_batch_limits(&bound.rows)?;
-        crate::sql::exec::execute_upsert_in(
+        let result = crate::sql::exec::execute_upsert_in(
             crate::tenant::WriteTarget::Autocommit(&self.storage),
             ctx,
             &bound,
@@ -23435,7 +23565,8 @@ impl EngineCore {
             &schema,
             // NoSQL 表層のトリガ発火は別 Issue（#3396）の対象。通過証が無いのでトリガがあれば `0A000`。
             None,
-        )
+        );
+        recheck.finish(result)
     }
 
     /// `COPY` 文（Issue #939・WIRE-17・TASK-220）を構造検証し、`FROM STDIN` 形は
@@ -23507,7 +23638,7 @@ impl EngineCore {
         .map_err(|e| self.reclassify_matview_write_error(e))?;
         // SQL-40・Issue #1969: 構文 `42601`・名前解決 `42P01`／`3F000` の後、CopyInResponse や走査より前に
         // 権限を判定する。一時表の経路は上の `begin_copy_temp` で return 済み（セッションの所有物なので対象外）。
-        crate::sql::privilege_gate::copy::require_copy_privileges(
+        let requirement = crate::sql::privilege_gate::copy::require_copy_privileges(
             &self.storage,
             ctx.tenant_id(),
             session,
@@ -23520,14 +23651,17 @@ impl EngineCore {
         if let crate::sql::allowlist::CopyStatement::To(v) = &stmt {
             if let crate::sql::allowlist::CopyToSource::Scan(scan) = &v.inner {
                 if crate::sql::sequence_scan::scan_calls_sequence(scan, session.udfs()) {
-                    let mut txn = self.new_session_transaction();
-                    txn.enter_autocommit_block_with(access_mode);
-                    txn.begin_implicit(&self.storage, session)?;
-                    let plan = txn.with_duration_limit(|txn| {
-                        self.begin_copy_active(ctx, session, txn, sql, pin)
-                    })?;
-                    txn.commit_implicit(&mut session.clone())?;
-                    return Ok(plan);
+                    let after = AfterWriter::check_or(requirement, NotNeeded::NoAclSubject);
+                    return self.run_after_writer(after, || {
+                        let mut txn = self.new_session_transaction();
+                        txn.enter_autocommit_block_with(access_mode);
+                        txn.begin_implicit(&self.storage, session)?;
+                        let plan = txn.with_duration_limit(|txn| {
+                            self.begin_copy_active(ctx, session, txn, sql, pin)
+                        })?;
+                        txn.commit_implicit(&mut session.clone())?;
+                        Ok(plan)
+                    });
                 }
             }
         }
@@ -24081,7 +24215,7 @@ impl EngineCore {
         } else {
             None
         };
-        crate::sql::privilege_gate::copy::require_copy_privileges(
+        let requirement = crate::sql::privilege_gate::copy::require_copy_privileges(
             &self.storage,
             ctx.tenant_id(),
             session,
@@ -24112,7 +24246,10 @@ impl EngineCore {
             // 採番つきの走査は素の `SELECT` と同じ経路で実行する（やり直しを伴う走査経路は使わない）。
             if let crate::sql::allowlist::CopyToSource::Scan(scan) = &v.inner {
                 if crate::sql::sequence_scan::scan_calls_sequence(scan, session.udfs()) {
-                    let result = self.copy_to_sequence_scan(ctx, session, txn, scan, v.format)?;
+                    let after = AfterWriter::check_or(requirement, NotNeeded::NoAclSubject);
+                    let result = self.run_after_writer(after, || {
+                        self.copy_to_sequence_scan(ctx, session, txn, scan, v.format)
+                    })?;
                     return Ok(CopyStep::Plan(CopyPlan::To(
                         v.format,
                         result,
@@ -24372,9 +24509,9 @@ impl EngineCore {
                     crate::tenant::trigger_writes::TriggerWrittenTablesScope::enter();
                 // writer は COPY の確定処理（CopyDone 後）で初めて取得する（Issue #2400。データ受信中は
                 // 持たない）。取得失敗（`55P03`。期限が先なら `57014`）も下の `Err` 腕で `fail()` を通す。
-                let result = match crate::interrupt::check_now()
-                    .and_then(|()| txn.ensure_writer(ctx))
-                {
+                let acquired = crate::interrupt::check_now()
+                    .and_then(|()| self.acquire_copy_writer(ctx, txn, &batch));
+                let result = match acquired {
                     Err(e) => Err(e),
                     Ok(()) => {
                         match crate::sql::txn_overlay::TxnCatalogOverlayScope::enter_for_copy_commit(
@@ -24413,6 +24550,46 @@ impl EngineCore {
                 }
             }
         }
+    }
+
+    /// `COPY FROM` の確定の要求を最新の確定状態で判定し、占有の後に判定し直す要求として返す（ACL を見ない主体は
+    /// `None`）。データの受信中に確定した `REVOKE` を、占有を取る前に拒否する。
+    /// - 前提: 呼び出し元の Tx は占有を持っていない（持っていれば、未確定の変更を見る判定が別に要る）
+    fn copy_commit_requirement(
+        &self,
+        recheck: Option<&crate::sql::privilege_gate::write::RelationPrivilegeRecheck>,
+        table: &str,
+    ) -> Result<AfterWriter, crate::sql::allowlist::SqlSurfaceError> {
+        let Some(recheck) = recheck else {
+            return Ok(AfterWriter::NotNeeded(NotNeeded::NoAclSubject));
+        };
+        let denied = || crate::sql::allowlist::SqlSurfaceError::RelationPermissionDenied;
+        let requirement = recheck.recorded(table).ok_or_else(denied)?;
+        // 権限の読み取りを、Tx の読み取り集合に入れない（占有の後の判定と同じ）。
+        let _not_a_statement_read = crate::sql::read_set::SuspendGuard::enter();
+        let src = self.begin_read_txn().map_err(|_| denied())?;
+        requirement.check(&src)?;
+        Ok(AfterWriter::Check(requirement))
+    }
+
+    /// 明示 Tx の `COPY FROM` の確定が占有を取る。取った直後の判定が拒否すれば、占有は残らない。占有をすでに持つ Tx の
+    /// 判定は [`Self::commit_copy_in_with_target`] が、同じ Tx の未確定の変更も見て行う。
+    fn acquire_copy_writer(
+        &self,
+        ctx: &PolicyContext,
+        txn: &mut crate::sql::transaction::SessionTransaction<'_>,
+        batch: &crate::sql::copy::CopyInBatch,
+    ) -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
+        if txn.write_txn().is_some() {
+            // 占有は取らない（すでに持つ）。
+            return txn.ensure_writer(ctx);
+        }
+        let decision =
+            self.copy_commit_requirement(batch.privilege_recheck.as_ref(), &batch.table)?;
+        WriterRecheckScope::run(|scope| {
+            self.decide_after_writer(scope, decision);
+            txn.ensure_writer(ctx)
+        })
     }
 
     /// セッションなしの COPY 確定入口が採番文脈を持たないときだけ、`begin_copy` 時の ACL 主体付きの
@@ -24463,27 +24640,31 @@ impl EngineCore {
         // COPY の束縛は wire メッセージをまたいで完了済みのため、台帳 v3 の評価時刻を
         // 書き込み区間へ明示的に渡す（Issue #2188。None は v2 の権威値）。
         let _ledger_clock_scope = crate::sql::time_fn::LedgerClockScope::enter(evaluated_at);
-        // SQL-40・Issue #1969: begin から commit までの間（wire I/O 待ち）の REVOKE を、書き込みの直前に
-        // 検出する。束縛済みかつ運用者権限なしの主体だけ `Some`。照会失敗も拒否側に倒す（fail-closed）。
-        // 判定と書き込みは別 txn（Autocommit）のため、この間の REVOKE の窓は残る（設計文書に記録）。
-        if let Some(recheck) = &privilege_recheck {
-            let tables = [table.clone()];
-            let allowed = match &target {
-                crate::tenant::WriteTarget::InTxn(w) => recheck.check_in_txn(*w, &tables),
-                crate::tenant::WriteTarget::Autocommit(_) => match self.begin_read_txn() {
-                    Ok(r) => recheck.check_in_txn(&r, &tables),
-                    Err(_) => Err(()),
-                },
-            };
-            allowed
-                .map_err(|()| crate::sql::allowlist::SqlSurfaceError::RelationPermissionDenied)?;
+        // SQL-40・Issue #1969: begin から commit までの間（wire I/O 待ち）の REVOKE を検出する。束縛済みかつ運用者権限
+        // なしの主体だけ `Some`。照会失敗も拒否側に倒す（fail-closed）。自動コミットは、占有を取った直後にも判定し直す。
+        let recheck_scope = WriterRecheckScope::enter();
+        match &target {
+            crate::tenant::WriteTarget::InTxn(w) => {
+                if let Some(recheck) = &privilege_recheck {
+                    recheck
+                        .check_named_in_txn(*w, std::slice::from_ref(&table))
+                        .map_err(|()| {
+                            crate::sql::allowlist::SqlSurfaceError::RelationPermissionDenied
+                        })?;
+                }
+                recheck_scope.decide(AfterWriter::NotNeeded(NotNeeded::WriterHeld));
+            }
+            crate::tenant::WriteTarget::Autocommit(_) => {
+                let decision = self.copy_commit_requirement(privilege_recheck.as_ref(), &table)?;
+                self.decide_after_writer(&recheck_scope, decision);
+            }
         }
         // Issue #3281・SQL-37: トリガ発火時の `now()` 等を、COPY 開始時に確定した単一の文時刻
         // （明示 Tx はトランザクション開始時刻）で全発火に共有させる。トリガ無しの経路は従来どおり。
         let _trigger_clock_scope = triggers
             .is_some()
             .then(|| crate::sql::time_fn::ClockScope::enter(clock));
-        self.execute_bound_insert_with_target(
+        let result = self.execute_bound_insert_with_target(
             target,
             ctx,
             None,
@@ -24499,7 +24680,8 @@ impl EngineCore {
                 }
                 Ok(bounds)
             },
-        )
+        );
+        recheck_scope.finish(result)
     }
 
     /// NoSQL 表層 `update` op（束縛済み計画経由。TASK-186・NOSQL-12。対象ビヘイビア
@@ -24543,8 +24725,7 @@ impl EngineCore {
             crate::sql::allowlist::SqlSurfaceError,
         >,
     {
-        // RECOVER-15・SQL-38: 読み取りレプリカ・既定 READ ONLY では NoSQL の書き込みも副作用の前に `25006` で拒否する。
-        self.reject_if_read_only(session)?;
+        let recheck = self.begin_bound_write(session)?;
         // 生成列（TABLE-50・Issue #3329）: NoSQL・COPY の公開入口も SQL 表層と同じ計算点へ結線する。
         let _generated_scope = crate::sql::generated_column::GeneratedComputeScope::enter(table);
         // Issue #3282: 発火元の主体の写しを書き込み区間へ張る（SQL 表層と同じ実行器・同じ発火計画）。
@@ -24579,6 +24760,7 @@ impl EngineCore {
         }
         // SQL-40・Issue #1969: `UPDATE ... WHERE id = ...` と同じく UPDATE と SELECT を要求する。
         self.require_table_write_privilege(
+            &recheck,
             ctx,
             session,
             table,
@@ -24588,14 +24770,15 @@ impl EngineCore {
 
         // 判定 4: 実書き込み（独自の write トランザクション）。UPDATE トリガは通過証を渡して発火させる
         // （Issue #3282）。
-        crate::sql::exec::execute_update_with_schema_in(
+        let result = crate::sql::exec::execute_update_with_schema_in(
             crate::tenant::WriteTarget::Autocommit(&self.storage),
             ctx,
             &bound,
             self.ledger_mode,
             Some(&schema),
             Some(&self.trigger_runtime.bind(self)),
-        )
+        );
+        recheck.finish(result)
     }
 
     /// NoSQL 表層 `delete` op（束縛済み計画経由。TASK-186・NOSQL-12。Issue #876・
@@ -24618,8 +24801,7 @@ impl EngineCore {
         session: &crate::sql::mode::SessionState,
         bound: &crate::sql::parser::BoundDelete,
     ) -> Result<crate::sql::exec::DeleteOutcome, crate::sql::allowlist::SqlSurfaceError> {
-        // RECOVER-15・SQL-38: 読み取りレプリカ・既定 READ ONLY では NoSQL の書き込みも副作用の前に `25006` で拒否する。
-        self.reject_if_read_only(session)?;
+        let recheck = self.begin_bound_write(session)?;
         // Issue #3282: 発火元の主体の写しを書き込み区間へ張る。
         let _trigger_subject = crate::trigger::subject::TriggerSubjectScope::enter(session);
         // SQL-40・Issue #1969: 判定順は「名前解決 `42P01` → 権限 `42501`」。束縛済みの主体のときだけ
@@ -24628,18 +24810,20 @@ impl EngineCore {
             drop(self.read_txn_with_schema(&bound.table)?);
         }
         self.require_table_write_privilege(
+            &recheck,
             ctx,
             session,
             &bound.table,
             crate::catalog::privilege::PRIV_DELETE | crate::catalog::privilege::PRIV_SELECT,
         )?;
-        crate::sql::exec::execute_delete_in(
+        let result = crate::sql::exec::execute_delete_in(
             crate::tenant::WriteTarget::Autocommit(&self.storage),
             ctx,
             bound,
             self.ledger_mode,
             Some(&self.trigger_runtime.bind(self)),
-        )
+        );
+        recheck.finish(result)
     }
 
     /// [`Self::execute_bound_delete_in_session`] の束縛時スキーマ検査付き版（Issue #2199）。
@@ -24660,8 +24844,7 @@ impl EngineCore {
             &crate::catalog::TableSchema,
         ) -> Result<(), crate::sql::allowlist::SqlSurfaceError>,
     {
-        // RECOVER-15・SQL-38: 読み取りレプリカ・既定 READ ONLY では NoSQL の書き込みも副作用の前に `25006` で拒否する。
-        self.reject_if_read_only(session)?;
+        let recheck = self.begin_bound_write(session)?;
         // Issue #3282: 発火元の主体の写しを書き込み区間へ張る。
         let _trigger_subject = crate::trigger::subject::TriggerSubjectScope::enter(session);
         let ledger_write = self
@@ -24672,6 +24855,7 @@ impl EngineCore {
         check(&schema)?;
         // SQL-40・Issue #1969: 単一行 DELETE は DELETE と SELECT を要求する（`DELETE ... WHERE id =` と同じ）。
         self.require_table_write_privilege(
+            &recheck,
             ctx,
             session,
             &bound.table,
@@ -24680,7 +24864,7 @@ impl EngineCore {
         drop(read_txn);
         // 束縛時スキーマとの照合は `RETURNING` の `capture` と独立に渡す（`capture` ありは DELETE トリガ
         // 未結線扱いのため、照合だけの用途で `capture` を流用しない。Issue #3282）。
-        match crate::tenant::delete_row_ledgered_with_triggers_expecting(
+        let result = match crate::tenant::delete_row_ledgered_with_triggers_expecting(
             crate::tenant::WriteTarget::Autocommit(&self.storage),
             &bound.table,
             ctx,
@@ -24696,7 +24880,8 @@ impl EngineCore {
                 Ok(crate::sql::exec::DeleteOutcome { rows_affected: 0 })
             }
             Err(e) => Err(crate::sql::exec::map_write_error(e, "delete")),
-        }
+        };
+        recheck.finish(result)
     }
 
     /// NoSQL 表層 `update` op の `filter`（述語形。TASK-186・NOSQL-12、Issue #1062・
@@ -24738,8 +24923,7 @@ impl EngineCore {
             crate::sql::allowlist::SqlSurfaceError,
         >,
     {
-        // RECOVER-15・SQL-38: 読み取りレプリカ・既定 READ ONLY では NoSQL の書き込みも副作用の前に `25006` で拒否する。
-        self.reject_if_read_only(session)?;
+        let recheck = self.begin_bound_write(session)?;
         // 生成列（TABLE-50・Issue #3329）: NoSQL・COPY の公開入口も SQL 表層と同じ計算点へ結線する。
         let _generated_scope = crate::sql::generated_column::GeneratedComputeScope::enter(table);
         // Issue #3282: 発火元の主体の写しを書き込み区間へ張る。
@@ -24775,6 +24959,7 @@ impl EngineCore {
         };
         // SQL-40・Issue #1969: SQL 表層の述語形 UPDATE と同じ関数が必要ビットを決める。
         self.require_table_write_privilege(
+            &recheck,
             ctx,
             session,
             table,
@@ -24782,13 +24967,14 @@ impl EngineCore {
         )?;
         let udfs = crate::sql::udf_call::UdfRegistry::default();
         // 判定 6: 実書き込み（`Self::run_predicate_update` 内部の独自 write トランザクション）。
-        self.run_predicate_update(
+        let result = self.run_predicate_update(
             crate::tenant::WriteTarget::Autocommit(&self.storage),
             ctx,
             &udfs,
             &validated,
             &schema,
-        )
+        );
+        recheck.finish(result)
     }
 
     /// NoSQL 表層 `delete` op の `filter`（述語形。TASK-186・NOSQL-12、
@@ -24814,8 +25000,7 @@ impl EngineCore {
             crate::sql::allowlist::SqlSurfaceError,
         >,
     {
-        // RECOVER-15・SQL-38: 読み取りレプリカ・既定 READ ONLY では NoSQL の書き込みも副作用の前に `25006` で拒否する。
-        self.reject_if_read_only(session)?;
+        let recheck = self.begin_bound_write(session)?;
         // Issue #3282: 発火元の主体の写しを書き込み区間へ張る。
         let _trigger_subject = crate::trigger::subject::TriggerSubjectScope::enter(session);
         self.ledger_mode
@@ -24837,19 +25022,21 @@ impl EngineCore {
         };
         // SQL-40・Issue #1969: SQL 表層の述語形 DELETE と同じ関数が必要ビットを決める。
         self.require_table_write_privilege(
+            &recheck,
             ctx,
             session,
             table,
             crate::sql::privilege_gate::write::partitioned_delete_bits(&validated),
         )?;
         let udfs = crate::sql::udf_call::UdfRegistry::default();
-        self.run_predicate_delete(
+        let result = self.run_predicate_delete(
             crate::tenant::WriteTarget::Autocommit(&self.storage),
             ctx,
             &udfs,
             &validated,
             &schema,
-        )
+        );
+        recheck.finish(result)
     }
 
     /// [`Self::execute_bound_update_in_session`] の `RETURNING` 付き版（NOSQL-22・Issue #2091。
@@ -24878,8 +25065,7 @@ impl EngineCore {
             crate::sql::allowlist::SqlSurfaceError,
         >,
     {
-        // RECOVER-15・SQL-38: 読み取りレプリカ・既定 READ ONLY では NoSQL の書き込みも副作用の前に `25006` で拒否する。
-        self.reject_if_read_only(session)?;
+        let recheck = self.begin_bound_write(session)?;
         // 生成列（TABLE-50・Issue #3329）: NoSQL・COPY の公開入口も SQL 表層と同じ計算点へ結線する。
         let _generated_scope = crate::sql::generated_column::GeneratedComputeScope::enter(table);
         self.ledger_mode
@@ -24896,6 +25082,7 @@ impl EngineCore {
         }
         let projected = Self::bind_returning_required(returning, &schema)?;
         self.require_table_write_privilege(
+            &recheck,
             ctx,
             session,
             table,
@@ -24903,7 +25090,7 @@ impl EngineCore {
         )?;
         drop(read_txn);
 
-        crate::sql::exec::execute_update_returning_in(
+        let result = crate::sql::exec::execute_update_returning_in(
             crate::tenant::WriteTarget::Autocommit(&self.storage),
             ctx,
             &bound,
@@ -24911,7 +25098,8 @@ impl EngineCore {
             &projected,
             &schema,
             None,
-        )
+        );
+        recheck.finish(result)
     }
 
     /// [`Self::execute_bound_delete_checked_in_session`] の `RETURNING` 付き版（NOSQL-22・
@@ -24934,8 +25122,7 @@ impl EngineCore {
             &crate::catalog::TableSchema,
         ) -> Result<(), crate::sql::allowlist::SqlSurfaceError>,
     {
-        // RECOVER-15・SQL-38: 読み取りレプリカ・既定 READ ONLY では NoSQL の書き込みも副作用の前に `25006` で拒否する。
-        self.reject_if_read_only(session)?;
+        let recheck = self.begin_bound_write(session)?;
         self.ledger_mode
             .resolve(bound.operation_id.as_ref())
             .map_err(|_| crate::sql::allowlist::SqlSurfaceError::MissingOperationId)?;
@@ -24943,13 +25130,14 @@ impl EngineCore {
         check(&schema)?;
         let projected = Self::bind_returning_required(returning, &schema)?;
         self.require_table_write_privilege(
+            &recheck,
             ctx,
             session,
             &bound.table,
             crate::catalog::privilege::PRIV_DELETE | crate::catalog::privilege::PRIV_SELECT,
         )?;
         drop(read_txn);
-        crate::sql::exec::execute_delete_returning_in(
+        let result = crate::sql::exec::execute_delete_returning_in(
             crate::tenant::WriteTarget::Autocommit(&self.storage),
             ctx,
             bound,
@@ -24957,7 +25145,8 @@ impl EngineCore {
             &projected,
             &schema,
             None,
-        )
+        );
+        recheck.finish(result)
     }
 
     /// [`Self::execute_bound_predicate_update_in_session`] の `RETURNING` 付き版（NOSQL-22・
@@ -24988,8 +25177,7 @@ impl EngineCore {
             crate::sql::allowlist::SqlSurfaceError,
         >,
     {
-        // RECOVER-15・SQL-38: 読み取りレプリカ・既定 READ ONLY では NoSQL の書き込みも副作用の前に `25006` で拒否する。
-        self.reject_if_read_only(session)?;
+        let recheck = self.begin_bound_write(session)?;
         // 生成列（TABLE-50・Issue #3329）: NoSQL・COPY の公開入口も SQL 表層と同じ計算点へ結線する。
         let _generated_scope = crate::sql::generated_column::GeneratedComputeScope::enter(table);
         self.ledger_mode
@@ -25016,20 +25204,22 @@ impl EngineCore {
             partitioned: None,
         };
         self.require_table_write_privilege(
+            &recheck,
             ctx,
             session,
             table,
             crate::sql::privilege_gate::write::partitioned_update_bits(&validated),
         )?;
         let udfs = crate::sql::udf_call::UdfRegistry::default();
-        self.run_predicate_update_returning(
+        let result = self.run_predicate_update_returning(
             crate::tenant::WriteTarget::Autocommit(&self.storage),
             ctx,
             &udfs,
             &validated,
             &schema,
             &projected,
-        )
+        );
+        recheck.finish(result)
     }
 
     /// [`Self::execute_bound_predicate_delete_in_session`] の `RETURNING` 付き版（NOSQL-22・
@@ -25052,8 +25242,7 @@ impl EngineCore {
             crate::sql::allowlist::SqlSurfaceError,
         >,
     {
-        // RECOVER-15・SQL-38: 読み取りレプリカ・既定 READ ONLY では NoSQL の書き込みも副作用の前に `25006` で拒否する。
-        self.reject_if_read_only(session)?;
+        let recheck = self.begin_bound_write(session)?;
         self.ledger_mode
             .resolve(operation_id)
             .map_err(|_| crate::sql::allowlist::SqlSurfaceError::MissingOperationId)?;
@@ -25073,20 +25262,22 @@ impl EngineCore {
             partitioned: None,
         };
         self.require_table_write_privilege(
+            &recheck,
             ctx,
             session,
             table,
             crate::sql::privilege_gate::write::partitioned_delete_bits(&validated),
         )?;
         let udfs = crate::sql::udf_call::UdfRegistry::default();
-        self.run_predicate_delete_returning(
+        let result = self.run_predicate_delete_returning(
             crate::tenant::WriteTarget::Autocommit(&self.storage),
             ctx,
             &udfs,
             &validated,
             &schema,
             &projected,
-        )
+        );
+        recheck.finish(result)
     }
 
     /// `RETURNING` の投影を束縛する。HTTP の `RETURNING` 付き入口は必ず `Some` を渡すため、
@@ -25137,8 +25328,7 @@ impl EngineCore {
             crate::sql::allowlist::SqlSurfaceError,
         >,
     {
-        // RECOVER-15・SQL-38: 読み取りレプリカ・既定 READ ONLY では NoSQL の書き込みも副作用の前に `25006` で拒否する。
-        self.reject_if_read_only(session)?;
+        let recheck = self.begin_bound_write(session)?;
         // 生成列（TABLE-50・Issue #3329）: NoSQL・COPY の公開入口も SQL 表層と同じ計算点へ結線する。
         let _generated_scope = crate::sql::generated_column::GeneratedComputeScope::enter(table);
         // 分割実行は構成に関わらず operation_id 必須（Issue #1704・RECOVER-1）。
@@ -25169,14 +25359,24 @@ impl EngineCore {
         };
         // SQL-40・Issue #1969: 入口の判定と、各チャンクの write txn 内の再判定が同じビットを使う。
         let bits = crate::sql::privilege_gate::write::partitioned_update_bits(&validated);
-        self.require_table_write_privilege(ctx, session, table, bits)?;
-        let recheck = crate::sql::privilege_gate::write::RelationPrivilegeRecheck::for_session(
-            session,
-            ctx.tenant_id(),
-            bits,
-        );
+        self.require_partitioned_write_privilege(&recheck, ctx, session, table, bits)?;
+        let chunk_recheck =
+            crate::sql::privilege_gate::write::RelationPrivilegeRecheck::for_session(
+                session,
+                ctx.tenant_id(),
+                bits,
+            );
         let udfs = crate::sql::udf_call::UdfRegistry::default();
-        self.run_partitioned_update(ctx, &udfs, &validated, &schema, &limits, recheck, None)
+        let result = self.run_partitioned_update(
+            ctx,
+            &udfs,
+            &validated,
+            &schema,
+            &limits,
+            chunk_recheck,
+            None,
+        );
+        recheck.finish(result)
     }
 
     /// NoSQL 表層 `delete` op の分割実行修飾（Issue #1130）。
@@ -25199,8 +25399,7 @@ impl EngineCore {
             crate::sql::allowlist::SqlSurfaceError,
         >,
     {
-        // RECOVER-15・SQL-38: 読み取りレプリカ・既定 READ ONLY では NoSQL の書き込みも副作用の前に `25006` で拒否する。
-        self.reject_if_read_only(session)?;
+        let recheck = self.begin_bound_write(session)?;
         // 分割実行は構成に関わらず operation_id 必須（Issue #1704・RECOVER-1）。
         crate::recovery::required_op_id::require_partitioned(operation_id)
             .map_err(|_| crate::sql::allowlist::SqlSurfaceError::MissingOperationId)?;
@@ -25223,14 +25422,24 @@ impl EngineCore {
         };
         // SQL-40・Issue #1969: 入口の判定と、各チャンクの write txn 内の再判定が同じビットを使う。
         let bits = crate::sql::privilege_gate::write::partitioned_delete_bits(&validated);
-        self.require_table_write_privilege(ctx, session, table, bits)?;
-        let recheck = crate::sql::privilege_gate::write::RelationPrivilegeRecheck::for_session(
-            session,
-            ctx.tenant_id(),
-            bits,
-        );
+        self.require_partitioned_write_privilege(&recheck, ctx, session, table, bits)?;
+        let chunk_recheck =
+            crate::sql::privilege_gate::write::RelationPrivilegeRecheck::for_session(
+                session,
+                ctx.tenant_id(),
+                bits,
+            );
         let udfs = crate::sql::udf_call::UdfRegistry::default();
-        self.run_partitioned_delete(ctx, &udfs, &validated, &schema, &limits, recheck, None)
+        let result = self.run_partitioned_delete(
+            ctx,
+            &udfs,
+            &validated,
+            &schema,
+            &limits,
+            chunk_recheck,
+            None,
+        );
+        recheck.finish(result)
     }
 
     /// NoSQL 表層 `show_partitioned_dml` op（Issue #1130・RLS-9・RECOVER-11）。

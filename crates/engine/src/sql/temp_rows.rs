@@ -31,6 +31,7 @@ use crate::catalog::TableSchema;
 use crate::core::EngineCore;
 use crate::policy::PolicyContext;
 use crate::sql::allowlist::SqlSurfaceError;
+use crate::storage::writer_use::{InternalUse, WriterUse};
 use crate::storage::{GatedWriteTxn, Storage, MAX_TENANT_ID_LEN};
 
 /// 1 セッションの一時表の総バイト数の既定上限（64 MiB。`storage` の走査上限と同値で、
@@ -204,7 +205,7 @@ impl TempRowStore {
     /// `55P03` を返す（単一ライタによるデッドロックを作らない）。
     pub(crate) fn begin_write(&self) -> Result<GatedWriteTxn, SqlSurfaceError> {
         self.storage()?
-            .begin_write_txn()
+            .begin_write_txn_for(WriterUse::Internal(InternalUse::TempStore))
             .map_err(|_| SqlSurfaceError::LockNotAvailable)
     }
 

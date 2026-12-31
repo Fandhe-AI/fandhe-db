@@ -20,6 +20,7 @@
 //! - 世代表: 書き換えた表の世代を同じ txn で進める（カタログ変更と世代 bump を組にする規約）。
 
 use crate::storage::change_log::CaptureWriteTxn as _;
+use crate::storage::writer_use::{InternalUse, WriterUse};
 use redb::{ReadableDatabase, ReadableTable};
 
 use super::{
@@ -84,7 +85,7 @@ fn migrate_marks_with(
     let candidates = candidates_with(storage, RowIdentity::LegacyId)?;
     let mut migrated = 0usize;
     for name in candidates {
-        let txn = storage.begin_write_txn()?;
+        let txn = storage.begin_write_txn_for(WriterUse::Internal(InternalUse::OpenMigration))?;
         let schema = {
             let read = &*txn;
             let bytes = {
@@ -152,7 +153,7 @@ fn assign_missing_identities(
     let missing = identity_candidates(storage)?;
     let mut assigned = 0usize;
     for name in missing {
-        let txn = storage.begin_write_txn()?;
+        let txn = storage.begin_write_txn_for(WriterUse::Internal(InternalUse::OpenMigration))?;
         match super::sequence::assign_migrated_id_identity_in_txn(&txn, &name) {
             Ok(super::sequence::MigratedIdIdentityOutcome::AlreadyAssigned { .. }) => continue,
             Ok(super::sequence::MigratedIdIdentityOutcome::Assigned { .. }) => {}

@@ -34,6 +34,7 @@ use super::{
 };
 use crate::catalog::CatalogError;
 use crate::storage::change_log::CaptureWriteTxn as _;
+use crate::storage::writer_use::{InternalUse, WriterUse};
 use crate::storage::{Result, Storage, StorageError};
 
 /// 故障注入の位置（テスト専用の `hook` が参照する。本番は常に中断しない）。
@@ -70,7 +71,7 @@ pub(crate) fn migrate_matview_generations_with(
     let candidates = candidates(storage)?;
     let mut migrated = 0usize;
     for name in candidates {
-        let txn = storage.begin_write_txn()?;
+        let txn = storage.begin_write_txn_for(WriterUse::Internal(InternalUse::OpenMigration))?;
         // 同一 txn の先頭で読み直して再確認する（再実行・並行プロセスでの冪等性）。
         let bytes = {
             let table = txn

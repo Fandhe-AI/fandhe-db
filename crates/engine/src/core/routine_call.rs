@@ -279,7 +279,8 @@ impl SequenceInvoker for RoutineCallHost<'_, '_> {
         }
         // 占有を取る前に、同じ解決と権限の判定をする（Issue #4675。値は進めない。採番の直前にもう一度判定する）。
         // READ ONLY の Tx は、判定より先に下の `ensure_writer` が `25006` で拒否する。
-        if self.txn.write_txn().is_none()
+        let acquires = self.txn.write_txn().is_none();
+        if acquires
             && self.txn.access_mode() != Some(crate::sql::transaction::TxnAccessMode::ReadOnly)
         {
             let pre = storage
@@ -293,6 +294,10 @@ impl SequenceInvoker for RoutineCallHost<'_, '_> {
             )?;
         }
         self.txn.ensure_writer(self.ctx)?;
+        // 実行のときに決まる名前は、文の要求に SCHEMA が載らない。占有の後の状態で解決し直し、`USAGE` も見る。
+        if acquires && self.resolve_sequence_key(name)? != key {
+            return Err(SqlSurfaceError::SerializationFailure);
+        }
         let write_txn = self
             .txn
             .write_txn()

@@ -19,6 +19,7 @@
 //! （破損を「空」と取り違えて許可側へ倒さない）。
 
 use crate::storage::change_log::CaptureWriteTxn as _;
+use crate::storage::writer_use::{InternalUse, WriterUse};
 use redb::{ReadableDatabase, ReadableTable, TableDefinition};
 
 use crate::storage::read_source::ReadSource;
@@ -1556,7 +1557,7 @@ impl Storage {
     /// ログイン名対応表の後追い登録（[`sync_login_names_in_txn`]。単一 write txn・1 回の commit）。
     pub(crate) fn sync_login_names(&self) -> Result<usize> {
         let write_txn = self
-            .begin_write_txn()
+            .begin_write_txn_for(WriterUse::Internal(InternalUse::RoleSync))
             .map_err(super::convert_storage_error)?;
         let n = sync_login_names_in_txn(&write_txn)?;
         if n > 0 {

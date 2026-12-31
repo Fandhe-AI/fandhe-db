@@ -22,6 +22,7 @@ use crate::catalog::oid_alloc::{ensure_oid_headroom, OidAllocError, OID_TXN_RESE
 use crate::catalog::oid_ddl::{self, OidWriteError};
 use crate::catalog::oid_ledger::OidObjectKind;
 use crate::storage::read_source::ReadSource;
+use crate::storage::writer_use::{InternalUse, WriterUse};
 use crate::storage::{Result, Storage, StorageError};
 
 use super::function::FUNCTIONS_TABLE;
@@ -511,7 +512,7 @@ fn run_batch(
     if hook(BackfillStage::AfterHeadroom, batch_no) {
         return Err(interrupted());
     }
-    let txn = storage.begin_write_txn()?;
+    let txn = storage.begin_write_txn_for(WriterUse::Internal(InternalUse::OpenMigration))?;
     // SCHEMA の生存は batch 分をまとめて 1 回の走査で確かめる（自テナントの範囲だけを読む）。
     let schema_ids: Vec<u64> = batch
         .iter()

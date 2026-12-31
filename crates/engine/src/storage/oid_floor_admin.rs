@@ -11,6 +11,7 @@ use crate::catalog::oid_floor::{
     read_carried_in_txn, read_state_in_read, read_state_in_txn, write_state_in_txn, FloorState,
     OidFloorError, OidFloorStatus,
 };
+use crate::storage::writer_use::{InternalUse, WriterUse};
 
 impl Storage {
     /// 印・下限・与えられる下限の最小値を返す。保存された状態が壊れていれば `Err`（fail-closed）。
@@ -50,7 +51,7 @@ impl Storage {
     }
 
     fn set_floor_in_txn(&self, floor: u32) -> Result<OidFloorStatus, OidFloorError> {
-        let txn = self.begin_write_txn()?;
+        let txn = self.begin_write_txn_for(WriterUse::Internal(InternalUse::FileAdmin))?;
         let cur = read_state_in_txn(&txn)?;
         let minimum = cur
             .floor

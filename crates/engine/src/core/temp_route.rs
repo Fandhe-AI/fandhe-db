@@ -515,8 +515,10 @@ impl EngineCore {
                     &self.storage,
                     tenant,
                     session,
-                    &tokens,
-                    resolver,
+                    &mut crate::sql::privilege_gate::read::GateTokens::new(
+                        tokens.clone(),
+                        resolver,
+                    ),
                     crate::sql::privilege_gate::read::classify(&classified),
                     crate::sql::privilege_gate::read::ParsedScope {
                         acl_src: crate::sql::privilege_gate::read::AclSource::Latest,
@@ -928,7 +930,8 @@ impl EngineCore {
                 vc.statement(),
                 &prepared.tokens,
                 scope.acl_src,
-            );
+            )
+            .map(drop);
         }
         // 繰り延べで Parse を通したビュー対象の `TRUNCATE` は、必ず Execute 前の `42809`（`reject_truncate_view_targets`）で
         // 止まり書き込みに届かない。ここで `PRIV_TRUNCATE` を課すと ACL の有無で `42501` と `42809` に分かれるため課さない。
@@ -1600,8 +1603,9 @@ impl EngineCore {
             .map_err(|e| self.scrub_error_in_txn(session, txn, e))
     }
 
-    /// 上の 2 つの入口が共有する判定の本体（scrub しない）。
-    fn recheck_prepared_read_privileges_unscrubbed(
+    /// 上の 2 つの入口と、占有を持つ Tx の準備済み文の実行（`execute_prepared_in_txn_unscrubbed`）が共有する判定の
+    /// 本体（scrub しない）。
+    pub(super) fn recheck_prepared_read_privileges_unscrubbed(
         &self,
         session: &SessionState,
         txn: &crate::sql::transaction::SessionTransaction<'_>,
@@ -2008,7 +2012,7 @@ impl EngineCore {
     fn prepared_schema_refs(prepared: &super::PreparedSql) -> Vec<(u64, String)> {
         let mut seen: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
         let mut refs: Vec<(u64, String)> = Vec::new();
-        for t in &prepared.tokens {
+        for t in prepared.tokens.iter() {
             let crate::sql::lexer::Token::Ident(name) = t else {
                 continue;
             };
@@ -2807,7 +2811,7 @@ fn prepared_relation_names(prepared: &super::PreparedSql) -> Result<Vec<String>,
         }
     }
     // 収集器の取りこぼしに依存しないよう、解析が直接解決した名前も取る。
-    for n in &prepared.parsed_relations {
+    for n in prepared.parsed_relations.iter() {
         if !names.contains(n) {
             names.push(n.clone());
         }

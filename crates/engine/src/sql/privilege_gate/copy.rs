@@ -26,6 +26,7 @@ use crate::storage::Storage;
 
 use super::columns::{ColumnSpec, Want};
 use super::read::require_relations_bits;
+use super::writer_recheck::RecordedRequirement;
 use super::{check, Principal, PrivilegeTarget};
 
 /// COPY 文が要求する権限ビット（From は INSERT、To は SELECT）。
@@ -50,6 +51,7 @@ pub(crate) fn copy_from_columns(columns: &[String]) -> ColumnSpec {
 
 /// COPY 文の対象 relation に必要な権限があるかを判定する（不足は `42501`）。`resolved_tokens` は
 /// 名前解決済みの字句列。呼び出し元は構文検証（`42601`）と名前解決（`42P01`／`3F000`）の後に呼ぶ。
+/// 判定した要求を返す（占有の後に判定し直すため。判定しない主体は `None`）。
 pub(crate) fn require_copy_privileges(
     storage: &Storage,
     tenant: &str,
@@ -57,7 +59,7 @@ pub(crate) fn require_copy_privileges(
     stmt: &CopyStatement,
     resolved_tokens: &[Token],
     acl_src: super::read::AclSource<'_>,
-) -> Result<(), SqlSurfaceError> {
+) -> Result<Option<RecordedRequirement>, SqlSurfaceError> {
     let required_bits = copy_required_bits(stmt);
     let principal = Principal::from_session(session);
     if !principal.needs_acl_lookup() {
@@ -68,7 +70,7 @@ pub(crate) fn require_copy_privileges(
                 granted_bits: 0,
             },
         )
-        .map(|_| ());
+        .map(|_| None);
     }
     // 構文検証（`validate_copy_tokens`）がカタログで実在を確認した対象表と、問い合わせ形の中の部分クエリが直接参照する表。
     // ACL の照会で見つからなければ、検証後に DROP された参照先として拒否する（fail-closed。SELECT・DML ゲートと同じ規則）。
@@ -126,5 +128,12 @@ pub(crate) fn require_copy_privileges(
         resolved_tokens,
         acl_src,
         &verified,
-    )
+    )?;
+    Ok(RecordedRequirement::new(
+        principal,
+        tenant,
+        wants,
+        std::sync::Arc::new(resolved_tokens.to_vec()),
+        verified,
+    ))
 }

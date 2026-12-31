@@ -5112,8 +5112,15 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 何も変えずに成功する文も、占有を取らずに返す。
 - `LOCK TABLE` に、モードごとの権限の検査を足した（占有の前後の両方で判定する）。ビューへの `LOCK` を受理し、本文が読む物は
   ビューの所有者の権限で判定する。規則は PG 17.11 の実測に合わせた。
-- 残り（`INSERT ... SELECT` などの中の `nextval`、文単位の暗黙 Tx、複数文の簡易クエリ）は #4675 で扱う。
-- 記録先: [privilege-check-paths.md](privilege-check-paths.md)「占有の前の判定」、[explicit-transaction.md](explicit-transaction.md)
+- 占有を取る全部の文の表・列・SCHEMA の権限を、占有を取った直後に判定し直す（`sql/privilege_gate/writer_recheck.rs`。HTTP の書き込み・
+  `COPY`・占有を取る読み取りを含む）。占有を待つ間に確定した `REVOKE` は `42501` になる。関数の `EXECUTE` と、占有の前に見た
+  行ポリシーも同じ時点で確かめる（行ポリシーが変わっていれば `40001`）。権限の情報ごとの扱いは記録先の表にある。
+- 判定し直すかを決めないまま占有を取った文は、占有を返して `XX000` で拒否する。
+- 占有の入口は、文の書き込みか文の権限で動かない処理かを、必須の引数（`storage/writer_use.rs`）で受け取る。入口と理由の一覧は記録先の
+  表にあり、`writer_inventory_tests.rs` がソースと突き合わせる。
+- `INSERT ... SELECT` などの中の `nextval` は直さない（理由は記録先）。
+- 残り（文単位の暗黙 Tx、複数文の簡易クエリ）は #4675 で扱う。
+- 記録先: [privilege-check-paths.md](privilege-check-paths.md)「占有の前の判定」「占有の後の再判定」、[explicit-transaction.md](explicit-transaction.md)
   「5. 上限」。
 - 依存・`unsafe`・公開 API・保存形式・CI の変更なし。
 

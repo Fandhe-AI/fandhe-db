@@ -30,6 +30,7 @@ use crate::sql::exec::QueryResult;
 use crate::sql::mode::SessionState;
 use crate::sql::transaction::SessionTransaction;
 use crate::sql::SqlOutcome;
+use crate::storage::writer_use::WriterUse;
 use crate::storage::Storage;
 use crate::tenant::WriteTarget;
 
@@ -203,7 +204,7 @@ impl EngineCore {
     /// 包みが書き込みゲートを取る（失敗は CTAS のカタログ系エラー写像へ）。
     fn begin_ctas_write_txn(&self) -> Result<crate::storage::GatedWriteTxn, SqlSurfaceError> {
         self.storage
-            .begin_write_txn()
+            .begin_write_txn_for(WriterUse::Statement)
             .map_err(crate::catalog::convert_storage_error)
             .map_err(map_create_table_catalog_error)
     }

@@ -18,6 +18,7 @@
 use redb::{ReadableDatabase, ReadableTable as _, TableDefinition, TableHandle as _};
 
 use super::{Result, Storage, StorageError};
+use crate::storage::writer_use::{InternalUse, WriterUse};
 
 /// 復元の世代番号を持つ redb 表の名前。
 pub(crate) const RESTORE_GENERATION_TABLE_NAME: &str = "restore_generation";
@@ -143,7 +144,7 @@ impl Storage {
     }
 
     fn advance_in_txn(&self, floor: u64, source: u64, mark_oid_suspended: bool) -> Result<u64> {
-        let txn = self.begin_write_txn()?;
+        let txn = self.begin_write_txn_for(WriterUse::Internal(InternalUse::FileAdmin))?;
         // `open_table` は未存在の表を作成してしまうため、作成前に存在を確かめる。0 を許すのは表が
         // 無かった場合（新規作成した DB）だけで、既存の表からキーが欠けた状態は拒否する（fail-closed）。
         let table_existed = txn
