@@ -117,7 +117,10 @@ fn row_value_errors_hide_the_row_only_when_another_condition_is_false() {
         &[(true, hides), (false, FAILS)],
         &[(true, holds), (false, FAILS), (false, "n + 0 = 6")],
         &[(true, "1 / (n - 5) > 0 AND (n = 6 OR lang = 'en')")],
-        &[(true, "1 / (n - 5) > 0 AND lang = 'en'"), (true, hides)],
+        &[
+            (true, "1 / (n - 5) > 0 AND upper(lang) = 'EN'"),
+            (true, hides),
+        ],
         &[(true, TOO_LONG), (false, hides)],
         &[(true, hides), (false, TOO_LONG)],
         &[(
