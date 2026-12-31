@@ -45,6 +45,11 @@ pub(crate) fn current() -> Option<SessionState> {
     SUBJECT.with(|s| s.borrow().clone())
 }
 
+/// SQL の文（またはセッションを持つ書き込みの入口）の実行区間の中か。
+pub(crate) fn is_active() -> bool {
+    SUBJECT.with(|s| s.borrow().is_some())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

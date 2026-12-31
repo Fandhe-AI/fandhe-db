@@ -26,6 +26,7 @@ use redb::{ReadableTable as _, TableDefinition};
 
 use crate::sql::allowlist::SqlSurfaceError;
 use crate::storage::change_log::CaptureWriteTxn as _;
+use crate::storage::writer_use::{InternalUse, WriterUse};
 use crate::storage::{Storage, StorageError};
 
 use super::oid_floor::{self, FloorState};
@@ -310,9 +311,9 @@ pub(crate) fn ensure_oid_headroom_with(
         return Ok(());
     }
     let begun = if wait {
-        storage.begin_write_txn()
+        storage.begin_write_txn_for(WriterUse::Internal(InternalUse::OidHeadroom))
     } else {
-        storage.begin_explicit_write_txn_nowait()
+        storage.begin_explicit_write_txn_nowait_for(WriterUse::Internal(InternalUse::OidHeadroom))
     };
     let mut txn = begun.map_err(|e| match e {
         StorageError::WriteLockTimeout => OidAllocError::LockNotAvailable,

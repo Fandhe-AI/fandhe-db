@@ -25,6 +25,7 @@ use redb::ReadableDatabase as _;
 use super::fork;
 use super::incremental::IncrementalError;
 use super::replica_base::check_in_read;
+use crate::storage::writer_use::{InternalUse, WriterUse};
 use crate::storage::{Storage, StorageError};
 
 /// 昇格の結果。
@@ -104,7 +105,7 @@ impl Storage {
 
     fn promote_in_txn(&self, floor: u64) -> Result<PromoteReport, PromoteError> {
         // 書き込みゲートを持った状態で検査する（検査と分岐の間に別の書き込みが入らない）。
-        let txn = self.begin_write_txn()?;
+        let txn = self.begin_write_txn_for(WriterUse::Internal(InternalUse::FileAdmin))?;
         let point = {
             let read = self
                 .db

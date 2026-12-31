@@ -20,6 +20,7 @@
 //! fail-closed: 未知の版・予約ビット・切断は固定文言の `CorruptSchema`。検証子・tenant_id はエラー・Debug に出さない。
 
 use crate::storage::change_log::CaptureWriteTxn as _;
+use crate::storage::writer_use::{InternalUse, WriterUse};
 use std::collections::BTreeMap;
 
 use redb::{ReadableTable, TableDefinition};
@@ -579,7 +580,7 @@ impl Storage {
         users: &[BootstrapUser],
     ) -> std::result::Result<BootstrapReport, BootstrapError> {
         let write_txn = self
-            .begin_write_txn()
+            .begin_write_txn_for(WriterUse::Internal(InternalUse::RoleSync))
             .map_err(super::super::convert_storage_error)?;
         let report = bootstrap_in_txn(&write_txn, users)?;
         let wrote = report.tenants_bootstrapped

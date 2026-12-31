@@ -36,6 +36,7 @@
 
 use crate::schema_limits::ObjectCountLimits;
 use crate::storage::change_log::CaptureWriteTxn as _;
+use crate::storage::writer_use::WriterUse;
 use redb::{ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
 
 use super::{
@@ -1879,7 +1880,7 @@ impl Storage {
         def.populated = false;
         validate_encode_def_v1_layout(&def)?;
         let write_txn = self
-            .begin_write_txn()
+            .begin_write_txn_for(WriterUse::Statement)
             .map_err(super::convert_storage_error)?;
         insert_def_in_txn(&write_txn, &def, ObjectCountLimits::default())?;
         // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログ・実体を変える書き込みは DDL として記録する。
@@ -1938,7 +1939,7 @@ impl Storage {
         validate_relation_key(name)?;
         let keys = check_entities(entities, max_rows_per_context)?;
         let write_txn = self
-            .begin_write_txn()
+            .begin_write_txn_for(WriterUse::Statement)
             .map_err(super::convert_storage_error)?;
         let def = load_def_in_txn(&write_txn, name)?
             .ok_or_else(|| CatalogError::ViewNotFound(name.to_string()))?;
@@ -2012,7 +2013,7 @@ impl Storage {
             validate_relation_key(name)?;
         }
         let write_txn = self
-            .begin_write_txn()
+            .begin_write_txn_for(WriterUse::Statement)
             .map_err(super::convert_storage_error)?;
         let report = drop_materialized_views_in_txn(&write_txn, names, if_exists, behavior, false)?;
         if report.dropped == 0 {

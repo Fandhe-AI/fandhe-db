@@ -349,6 +349,9 @@ pub(crate) mod deferred;
 pub(crate) mod lock;
 pub(crate) mod read;
 pub(crate) mod write;
+#[cfg(test)]
+mod writer_inventory_tests;
+pub(crate) mod writer_recheck;
 
 #[cfg(test)]
 mod tests;

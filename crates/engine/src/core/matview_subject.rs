@@ -36,6 +36,7 @@ use crate::sql::policy_applicability::{current_row_security, RowSecurityScope, M
 use crate::sql::privilege_gate::read::{
     classify_statement, require_read_privileges_resolved, AclSource, ParsedScope,
 };
+use crate::sql::privilege_gate::writer_recheck::WriterRecheckScope;
 use crate::storage::read_source::ReadSource;
 use redb::ReadableDatabase as _;
 
@@ -371,6 +372,7 @@ impl EngineCore {
                 "only REFRESH MATERIALIZED VIEW is accepted here",
             ));
         }
+        let recheck = WriterRecheckScope::enter();
         let mut parsed = {
             let resolver = self.schema_resolver_for(ctx, &session);
             self.parse_tokens_gated(
@@ -381,6 +383,7 @@ impl EngineCore {
                 None,
                 None,
                 None,
+                &recheck,
             )?
         };
         let ParsedSql::RefreshMaterializedView(stmt) = &mut parsed else {
@@ -391,8 +394,8 @@ impl EngineCore {
         stmt.for_restore = true;
         let name = stmt.name().to_string();
         let access_mode = crate::sql::transaction::session_access_mode(&session);
-        let e = match self.execute_parsed_in_session_inner(ctx, &mut session, &parsed, access_mode)
-        {
+        let result = self.execute_parsed_in_session_inner(ctx, &mut session, &parsed, access_mode);
+        let e = match recheck.finish(result) {
             Ok(_) => return Ok(RestoredMatview::Populated),
             Err(e) => e,
         };

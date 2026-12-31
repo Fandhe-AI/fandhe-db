@@ -20,6 +20,7 @@
 //! `CorruptSchema` とし、decode で黙って補正・既定化しない。
 
 use crate::storage::change_log::CaptureWriteTxn as _;
+use crate::storage::writer_use::WriterUse;
 use redb::{ReadableDatabase, ReadableTable, TableDefinition};
 
 use crate::sql::udf_call::ExprArith;
@@ -1342,7 +1343,7 @@ impl Storage {
     ) -> Result<ReplaceOutcome> {
         validate_scope(scope)?;
         let write_txn = self
-            .begin_write_txn()
+            .begin_write_txn_for(WriterUse::Statement)
             .map_err(super::convert_storage_error)?;
         let outcome = replace_function_in_txn(&write_txn, scope, def, max_functions, check, deps)?;
         crate::recovery::commit_boundary::commit(write_txn)
@@ -1383,7 +1384,7 @@ impl Storage {
     ) -> Result<u64> {
         validate_scope(scope)?;
         let write_txn = self
-            .begin_write_txn()
+            .begin_write_txn_for(WriterUse::Statement)
             .map_err(super::convert_storage_error)?;
         let id = create_function_in_txn(&write_txn, scope, def, max_functions, deps)?;
         crate::recovery::commit_boundary::commit(write_txn)

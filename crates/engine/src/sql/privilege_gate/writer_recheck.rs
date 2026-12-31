@@ -1,0 +1,535 @@
+//! 書き込みの占有を取った直後の権限の再判定（SQL-40・RLS-12 のポインタ。Issue #4675。設計記録:
+//! `docs/design/privilege-check-paths.md` の「占有の後の再判定」節）。
+//!
+//! 役割: 文の権限は解析時に判定する。占有を待つ間に `REVOKE` などが確定しても気付けるよう、ゲートが評価した要求を
+//! 文の区間（[`WriterRecheckScope`]）に置き、`Storage` が占有を取った直後に [`check_acquired`] が同じ関数で判定し直す。
+//! 関数の `EXECUTE`（`sql/object_privilege.rs`）と、占有の前に見た行ポリシー（`sql/policy_reads.rs`）も同じ時点で確かめる。
+//!
+//! 契約:
+//! - 判定の時点は、占有を取った後の確定状態。占有をすでに持つ Tx の文は判定し直さず、主体が `Bind` のときと違いうる
+//!   準備済みの文だけを、実行の入口（`execute_prepared_in_txn_unscrubbed`）が判定する。
+//! - 入れ子の文（関数の本体など）が占有を取るときは、外側の文の要求も一緒に判定する。
+//! - 区間は必ず [`AfterWriter`] を決める。決めないまま占有を取った文と、区間を張らずに束縛済みのロールで占有を取った
+//!   処理は拒否する。読み取りの文も要求を置き、占有を取らなければ何も読まない。
+//! - 一時表専用の DB と、文の権限で動かない処理（`WriterUse::Internal`）には効かない。
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::marker::PhantomData;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use redb::ReadableDatabase;
+
+use super::columns::{ColumnSpec, Want};
+use super::read::{recheck_recorded_in_txn, ReadRequirement};
+use super::write::WriteRequirement;
+use super::Principal;
+use crate::catalog::namespace::{
+    ensure_tenant_key_schema_alive_in_txn, relation_name_part, RelationKey,
+};
+use crate::catalog::privilege::{
+    denied_function_keys_in_txn, schema_privileges_in_txn, PRIV_USAGE,
+};
+use crate::catalog::CatalogError;
+use crate::core::ParsedSql;
+use crate::sql::allowlist::SqlSurfaceError;
+use crate::sql::lexer::Token;
+use crate::sql::object_privilege::FunctionAclScope;
+use crate::sql::policy_reads::PolicyReads;
+use crate::sql::schema_privilege::check_schema_privilege_of_role;
+use crate::storage::read_source::ReadSource;
+use crate::storage::writer_use::enum_with_all;
+use crate::storage::StorageError;
+
+enum_with_all! {
+    /// 占有の後に、文の区間として判定し直さない理由。
+    NotNeeded {
+        /// 主体がロールに束縛されていないか、運用者権限を持つ（ACL を見ない）。
+        NoAclSubject,
+        /// 文が、権限の要る表・列と、名前を書いた SCHEMA を持たない（`SELECT nextval('s')`・`SET` など）。`SEQUENCE` の
+        /// 権限は採番の本体が判定する。
+        NoRelation,
+        /// 所有者・付与権限・モードごとの権限など、本体が占有の後に自分で判定する（DDL・`GRANT`・`LOCK TABLE` など）。
+        JudgedInBody,
+        /// 分割実行。チャンクごとに、その書き込みトランザクションの中で判定する。
+        JudgedPerChunk,
+        /// 分割実行のジョブの記録だけに触れる（`CANCEL PARTITIONED DML`）。
+        JobRecord,
+        /// 中の文を 1 つずつ判定する（`DO`・Sync 区間と複数文の暗黙 Tx の開始）。
+        JudgedPerStatement,
+        /// 開いているカーソルの操作。権限は `DECLARE` が判定する。
+        OpenCursor,
+        /// 占有をすでに持つ Tx の中で判定済み（`COPY` の確定）。
+        WriterHeld,
+        /// 解析済みの文を受け取る公開の入口。権限は、渡す側の解析・束縛の入口が判定する。
+        JudgedByCaller,
+        /// 一時表だけに触れる。
+        TempOnly,
+    }
+}
+
+/// 占有を取った直後の判定についての、1 文の決定。
+#[derive(Debug)]
+#[must_use]
+pub(crate) enum AfterWriter {
+    Check(RecordedRequirement),
+    /// 理由は動作を変えない。書いた人が確かめたことを、読み手と一覧の試験へ伝える。
+    #[allow(dead_code)]
+    NotNeeded(NotNeeded),
+}
+
+impl AfterWriter {
+    /// 要求があれば判定し、無ければ `reason` を理由にする。
+    pub(crate) fn check_or(requirement: Option<RecordedRequirement>, reason: NotNeeded) -> Self {
+        requirement.map_or(Self::NotNeeded(reason), Self::Check)
+    }
+}
+
+/// 解析時の権限ゲートが評価した要求。
+#[derive(Debug)]
+pub(crate) struct RecordedRequirement {
+    principal: Principal,
+    tenant: String,
+    source: Source,
+}
+
+/// 要求の持ち方。準備済みの文は、占有を取るときまで組み立てない（占有を取らない読み取りに負荷を足さない）。
+#[derive(Debug)]
+enum Source {
+    Evaluated(Evaluated),
+    Prepared {
+        demand: PreparedDemand,
+        tokens: Arc<Vec<Token>>,
+        parsed_relations: Arc<Vec<String>>,
+    },
+}
+
+#[derive(Debug)]
+pub(super) struct Evaluated {
+    pub(super) wants: Vec<Want>,
+    /// 名前解決済みのトークン列（列の指定の解決と、名前を書いた SCHEMA の収集に使う）。
+    pub(super) tokens: Arc<Vec<Token>>,
+    /// 解析が実在を確かめた relation の内部キー。
+    pub(super) parsed_relations: Vec<String>,
+}
+
+/// 準備済みの文の要求の分類（`read::classify`・`write::classify_write` の結果）。
+#[derive(Debug)]
+pub(crate) enum PreparedDemand {
+    Read(ReadRequirement),
+    Write(WriteRequirement),
+}
+
+impl RecordedRequirement {
+    /// ACL を見ない主体と、要求を持たない文は `None`。トークン列を全部持つのは、列をそこから集める要求があるときだけで、
+    /// ほかは SCHEMA 配下の名前だけを持つ。SCHEMA の収集は、占有を取るときまで行わない。
+    pub(crate) fn new(
+        principal: Principal,
+        tenant: &str,
+        wants: Vec<Want>,
+        tokens: Arc<Vec<Token>>,
+        parsed_relations: Vec<String>,
+    ) -> Option<Self> {
+        if !principal.needs_acl_lookup() {
+            return None;
+        }
+        let scans = |w: &Want| matches!(w.cols, ColumnSpec::Scan | ColumnSpec::ScanExcludingWrites);
+        let tokens = if wants.iter().any(scans) {
+            tokens
+        } else {
+            let in_schema = |t: &&Token| matches!(t, Token::Ident(name) if name.starts_with('#'));
+            Arc::new(tokens.iter().filter(in_schema).cloned().collect())
+        };
+        if wants.is_empty() && tokens.is_empty() {
+            return None;
+        }
+        Some(Self {
+            principal,
+            tenant: tenant.to_string(),
+            source: Source::Evaluated(Evaluated {
+                wants,
+                tokens,
+                parsed_relations,
+            }),
+        })
+    }
+
+    /// 表・列の権限の要らない文の、名前を書いた SCHEMA の `USAGE` だけの要求（`SELECT nextval('s.q')` など）。
+    pub(crate) fn schemas_only(
+        principal: Principal,
+        tenant: &str,
+        resolved_tokens: Arc<Vec<Token>>,
+    ) -> Option<Self> {
+        Self::new(principal, tenant, Vec::new(), resolved_tokens, Vec::new())
+    }
+
+    /// 準備済みの文の要求。Bind で判定したものと同じで、組み立ては占有を取った後に行う。
+    pub(crate) fn prepared(
+        principal: Principal,
+        tenant: &str,
+        demand: PreparedDemand,
+        tokens: Arc<Vec<Token>>,
+        parsed_relations: Arc<Vec<String>>,
+    ) -> Option<Self> {
+        principal.needs_acl_lookup().then(|| Self {
+            principal,
+            tenant: tenant.to_string(),
+            source: Source::Prepared {
+                demand,
+                tokens,
+                parsed_relations,
+            },
+        })
+    }
+
+    /// 最新の確定状態 `src` で判定し直す。
+    pub(crate) fn check(&self, src: &redb::ReadTransaction) -> Result<(), SqlSurfaceError> {
+        match &self.source {
+            Source::Evaluated(e) => self.check_evaluated(src, e),
+            Source::Prepared {
+                demand,
+                tokens,
+                parsed_relations,
+            } => self.check_evaluated(src, &demand.assemble(Arc::clone(tokens), parsed_relations)),
+        }
+    }
+
+    /// 組み立てた要求（準備済みの文も組み立てる。試験用）。
+    #[cfg(test)]
+    pub(crate) fn wants(&self) -> Vec<Want> {
+        match &self.source {
+            Source::Evaluated(e) => e.wants.clone(),
+            Source::Prepared {
+                demand,
+                tokens,
+                parsed_relations,
+            } => demand.assemble(Arc::clone(tokens), parsed_relations).wants,
+        }
+    }
+
+    /// 解析時と同じ順（SCHEMA の `USAGE` → 表・列）で判定し直す。待つ間に SCHEMA ごと消えた関係は、`USAGE` の不足では
+    /// なく、関係の判定が返す `42P01` にする。
+    fn check_evaluated(
+        &self,
+        src: &redb::ReadTransaction,
+        e: &Evaluated,
+    ) -> Result<(), SqlSurfaceError> {
+        let mut gone = None;
+        for (schema_id, key) in e.schemas() {
+            let verdict = check_schema_privilege_of_role(
+                self.principal.current_role_id(),
+                PRIV_USAGE,
+                &|role| {
+                    schema_privileges_in_txn(src, &self.tenant, schema_id, &[role])
+                        .map_err(crate::catalog::table_lookup_error)
+                },
+            );
+            match verdict {
+                Err(SqlSurfaceError::InsufficientPrivilege) if self.schema_is_gone(src, key)? => {
+                    gone = Some(key);
+                }
+                other => other?,
+            }
+        }
+        recheck_recorded_in_txn(
+            &self.principal,
+            src,
+            &self.tenant,
+            &e.wants,
+            &e.tokens,
+            &e.parsed_relations,
+        )
+        .map_err(|error| e.with_relation_key(error))?;
+        // `SEQUENCE` など、関係の判定が見ない名前だけが SCHEMA を指していた。
+        gone.map_or(Ok(()), |key| Err(SqlSurfaceError::undefined_table(key)))
+    }
+
+    /// `key` の SCHEMA が、もう無いか。
+    fn schema_is_gone(
+        &self,
+        src: &redb::ReadTransaction,
+        key: &str,
+    ) -> Result<bool, SqlSurfaceError> {
+        match ensure_tenant_key_schema_alive_in_txn(src, &self.tenant, key) {
+            Ok(()) => Ok(false),
+            Err(CatalogError::TableNotFound(_)) => Ok(true),
+            Err(e) => Err(crate::catalog::table_lookup_error(e)),
+        }
+    }
+}
+
+impl Evaluated {
+    /// 文が名前を書いた SCHEMA の ID と、その下の名前の内部キーを、SCHEMA ごとに 1 組返す。関係のほかに、解決済みの
+    /// トークン列からも集める（`SEQUENCE`・型は関係の要求に現れない。解決器が `USAGE` を確かめた名前は、内部キーの
+    /// `Ident` になっている）。
+    fn schemas(&self) -> BTreeMap<u64, &str> {
+        let names = self.tokens.iter().filter_map(|t| match t {
+            Token::Ident(name) => Some(name),
+            _ => None,
+        });
+        let mut schemas = BTreeMap::new();
+        for name in (self.wants.iter().map(|w| &w.relation))
+            .chain(&self.parsed_relations)
+            .chain(names)
+            .filter(|name| name.starts_with('#'))
+        {
+            if let Ok(RelationKey::InSchema { schema_id, .. }) = RelationKey::parse(name) {
+                schemas.entry(schema_id).or_insert(name.as_str());
+            }
+        }
+        schemas
+    }
+
+    /// 消えた関係の `42P01` の名前を、名前部から内部キーへ戻す。文の入口の出口が `<schema>.<name>` に直すので、本体の
+    /// 判定が返す文言と同じになる。どの関係か 1 つに決まらなければ、名前部のままにする。
+    fn with_relation_key(&self, e: SqlSurfaceError) -> SqlSurfaceError {
+        let SqlSurfaceError::UndefinedTable { name } = &e else {
+            return e;
+        };
+        let mut same = self
+            .parsed_relations
+            .iter()
+            .filter(|key| relation_name_part(key) == name.as_str());
+        match (same.next(), same.next()) {
+            (Some(key), None) => SqlSurfaceError::undefined_table(key.as_str()),
+            _ => e,
+        }
+    }
+}
+
+/// 再判定が占有を拒否した印。`Backend` の `io::Error` の中身として運び、公開の `StorageError` に variant を足さない。
+/// SQL 表層へは [`take_refusal`] か [`WriterRecheckScope::finish`] が本来のエラーに戻して返す。
+#[derive(Debug)]
+struct WriterRefused;
+
+impl std::fmt::Display for WriterRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "write transaction refused by the privilege recheck")
+    }
+}
+
+impl std::error::Error for WriterRefused {}
+
+/// 区間の決定。`Undecided` のまま占有を取った文は拒否する。
+#[derive(Default, Clone)]
+enum Decision {
+    #[default]
+    Undecided,
+    NotNeeded,
+    Check(Rc<RecordedRequirement>),
+}
+
+#[derive(Default)]
+struct Frame {
+    decision: Decision,
+    /// 区間の中で再判定が返した拒否。
+    refused: Option<SqlSurfaceError>,
+    /// 区間の中で利用者の書き込みが確定したか。
+    committed: bool,
+    /// 行を書かない文か。読んだ行がどこにも残らないので、行ポリシーを控えない。
+    only_reads: bool,
+    /// 占有の前に読んだ表の行ポリシー。
+    policies: PolicyReads,
+}
+
+thread_local! {
+    /// 実行中の文の区間（内側が末尾）。
+    static FRAMES: RefCell<Vec<Frame>> = const { RefCell::new(Vec::new()) };
+}
+
+/// 1 文の区間。drop で外側の区間へ戻す。
+#[must_use]
+pub(crate) struct WriterRecheckScope {
+    depth: usize,
+    /// スレッドを跨いで drop させない。
+    _not_send: PhantomData<*const ()>,
+}
+
+impl WriterRecheckScope {
+    pub(crate) fn enter() -> Self {
+        let depth = FRAMES.with_borrow_mut(|f| {
+            f.push(Frame::default());
+            f.len()
+        });
+        Self {
+            depth,
+            _not_send: PhantomData,
+        }
+    }
+
+    /// `run` を 1 つの区間で実行し、[`Self::finish`] を通した結果を返す。
+    /// - 前提: 文をやり直す呼び出し元は、やり直しごとに呼ぶ（前の回の拒否・確定の印を持ち越さない）
+    pub(crate) fn run<T>(
+        run: impl FnOnce(&Self) -> Result<T, SqlSurfaceError>,
+    ) -> Result<T, SqlSurfaceError> {
+        let scope = Self::enter();
+        let result = run(&scope);
+        scope.finish(result)
+    }
+
+    /// 決定が先に分かっている [`Self::run`]。
+    pub(crate) fn run_decided<T>(
+        decision: AfterWriter,
+        run: impl FnOnce() -> Result<T, SqlSurfaceError>,
+    ) -> Result<T, SqlSurfaceError> {
+        Self::run(|scope| {
+            scope.decide(decision);
+            run()
+        })
+    }
+
+    /// 占有を取った直後の判定を、この区間に置く。
+    pub(crate) fn decide(&self, decision: AfterWriter) {
+        let decision = match decision {
+            AfterWriter::Check(r) => Decision::Check(Rc::new(r)),
+            AfterWriter::NotNeeded(_) => Decision::NotNeeded,
+        };
+        self.with_frame(|f| f.decision = decision);
+    }
+
+    /// `parsed` が行を書かない読み取りなら、行ポリシーを控えない区間にする。
+    pub(crate) fn note_kind(&self, parsed: &ParsedSql) {
+        let only_reads = super::read::classify(parsed).is_plain_read();
+        self.with_frame(|f| f.only_reads = only_reads);
+    }
+
+    /// 文の結果を確定する。再判定の拒否は本来のエラーに戻す。何も確定していないのに成功を返す文も拒否にし、
+    /// 確定した後の後始末だけが拒否された文は成功のままにする。
+    pub(crate) fn finish<T>(
+        self,
+        result: Result<T, SqlSurfaceError>,
+    ) -> Result<T, SqlSurfaceError> {
+        let refused = self
+            .with_frame(|f| f.refused.take().filter(|_| result.is_err() || !f.committed))
+            .flatten();
+        match refused {
+            Some(e) => Err(e),
+            None => result,
+        }
+    }
+
+    fn with_frame<R>(&self, f: impl FnOnce(&mut Frame) -> R) -> Option<R> {
+        FRAMES.with_borrow_mut(|frames| frames.get_mut(self.depth.saturating_sub(1)).map(f))
+    }
+}
+
+impl Drop for WriterRecheckScope {
+    fn drop(&mut self) {
+        FRAMES.with_borrow_mut(|f| f.truncate(self.depth.saturating_sub(1)));
+    }
+}
+
+/// 占有を取った直後（redb の書き込みトランザクションを開く前）に、実行中の文の要求を判定し直す。`Storage` の、文の
+/// 書き込みの入口が、目的が文のときに呼ぶ。保守・裏の処理・分割実行のチャンクの入口は呼ばない（チャンクは自前で判定し直す）。
+/// - 前提: 呼び出し元が占有を持っている（`db` の確定状態は、返すまで変わらない）
+/// - エラー: 拒否・読み取りの失敗とも占有を返す（fail-closed）
+pub(crate) fn check_acquired(db: &redb::Database) -> Result<(), StorageError> {
+    let Some(requirements) = decided_requirements() else {
+        return Err(refuse(SqlSurfaceError::Internal {
+            detail: "write privileges were not decided for the statement".to_string(),
+        }));
+    };
+    let policies: Vec<PolicyReads> = FRAMES.with_borrow(|frames| {
+        let noted = frames.iter().filter(|f| !f.policies.is_empty());
+        noted.map(|f| f.policies.clone()).collect()
+    });
+    if requirements.is_empty() && !FunctionAclScope::is_active() && policies.is_empty() {
+        return Ok(());
+    }
+    // 列の一覧を読むことが、Tx の読み取り集合に入って `40001` を増やさないようにする。
+    let _not_a_statement_read = crate::sql::read_set::SuspendGuard::enter();
+    let src = db.begin_read()?;
+    for r in requirements {
+        r.check(&src).map_err(refuse)?;
+    }
+    refresh_functions_in_txn(&src).map_err(refuse)?;
+    policies
+        .iter()
+        .try_for_each(|noted| noted.recheck_in_txn(&src))
+        .map_err(refuse)
+}
+
+/// 実行中の文が、確定済みのスナップショット `src` から表 `table` の行ポリシーを見たことを控える。占有を取った後の
+/// 書き込みトランザクションから読む文と、行を書かない文では何もしない。
+pub(crate) fn note_policy_read<R: ReadSource>(
+    src: &R,
+    tenant: &str,
+    table: &str,
+) -> Result<(), SqlSurfaceError> {
+    let wanted = src.snapshot().is_some()
+        && FRAMES.with_borrow(|f| {
+            f.last()
+                .is_some_and(|f| !f.only_reads && !f.policies.contains(tenant, table))
+        });
+    if wanted {
+        let stamp = PolicyReads::stamp(src, tenant, table)?;
+        FRAMES.with_borrow_mut(|f| {
+            if let Some(frame) = f.last_mut() {
+                frame.policies.insert(tenant, table, stamp);
+            }
+        });
+    }
+    Ok(())
+}
+
+/// 実行中の文の関数 `EXECUTE` の拒否の集合を `src` で引き直し、すでに通した関数も判定し直す。分割実行のチャンクも呼ぶ。
+pub(super) fn refresh_functions_in_txn<R: ReadSource>(src: &R) -> Result<(), SqlSurfaceError> {
+    FunctionAclScope::refresh(|tenant, role| {
+        denied_function_keys_in_txn(src, tenant, role).map_err(|_| SqlSurfaceError::Internal {
+            detail: "could not evaluate function privileges".to_string(),
+        })
+    })
+}
+
+/// 実行中の区間の要求（外側から）。決めていない区間があるか、区間が無いのに束縛済みのロールの文の中なら `None`。
+/// デバッグビルドでは、区間の無い入口を試験で見つけるため、ロールに束縛しない文の中でも `None` にする。
+fn decided_requirements() -> Option<Vec<Rc<RecordedRequirement>>> {
+    let in_statement = crate::sql::policy_applicability::current_policy_role().is_some()
+        || (cfg!(debug_assertions) && crate::trigger::subject::is_active());
+    FRAMES.with_borrow(|frames| {
+        if frames.is_empty() && in_statement {
+            return None;
+        }
+        let mut out = Vec::new();
+        for f in frames {
+            match &f.decision {
+                Decision::Undecided => return None,
+                Decision::NotNeeded => {}
+                Decision::Check(r) => out.push(Rc::clone(r)),
+            }
+        }
+        Some(out)
+    })
+}
+
+/// 拒否を一番内側の区間へ残し、占有を返すための印を作る。
+fn refuse(e: SqlSurfaceError) -> StorageError {
+    FRAMES.with_borrow_mut(|f| {
+        if let Some(frame) = f.last_mut() {
+            frame.refused = Some(e);
+        }
+    });
+    let marker = std::io::Error::new(std::io::ErrorKind::PermissionDenied, WriterRefused);
+    StorageError::Backend(redb::Error::Io(marker))
+}
+
+/// `error` が再判定の拒否なら、本来のエラーを取り出す。明示 Tx の占有の取得（`sql/transaction.rs`）が、Tx を失敗に
+/// する前の写像で使う。
+pub(crate) fn take_refusal(error: &StorageError) -> Option<SqlSurfaceError> {
+    let StorageError::Backend(redb::Error::Io(io)) = error else {
+        return None;
+    };
+    if !io
+        .get_ref()
+        .is_some_and(|inner| inner.is::<WriterRefused>())
+    {
+        return None;
+    }
+    FRAMES.with_borrow_mut(|f| f.last_mut().and_then(|frame| frame.refused.take()))
+}
+
+/// 利用者の書き込みの確定を、実行中の文の区間へ伝える。`recovery::commit_boundary` が確定の後に呼ぶ。
+pub(crate) fn note_committed() {
+    FRAMES.with_borrow_mut(|f| f.iter_mut().for_each(|x| x.committed = true));
+}

@@ -17,6 +17,7 @@
 
 use redb::{ReadableDatabase as _, ReadableTable as _, TableDefinition, TableHandle as _};
 
+use crate::storage::writer_use::{InternalUse, WriterUse};
 use crate::storage::StorageError;
 
 use super::oid_alloc::{decode_row, OID_LEDGER_SCOPE_NAME, OID_LEDGER_SCOPE_TABLE};
@@ -203,7 +204,7 @@ pub(crate) fn publish_floor(storage: &crate::storage::Storage) -> Result<(), Sto
             return Ok(());
         }
     }
-    let txn = storage.begin_write_txn()?;
+    let txn = storage.begin_write_txn_for(WriterUse::Internal(InternalUse::FileAdmin))?;
     let local = read_state_in_txn(&txn)?.floor;
     if local <= read_carried_in_txn(&txn)? {
         txn.abort()?;

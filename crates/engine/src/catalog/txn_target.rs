@@ -17,6 +17,7 @@
 
 use super::{convert_storage_error, CatalogError};
 use crate::storage::read_source::{ReadSource, WriteTxnReadTable};
+use crate::storage::writer_use::WriterUse;
 use crate::storage::Storage;
 use redb::{Key, ReadableTable, ReadableTableMetadata, TableDefinition, TableError, Value};
 use std::borrow::Borrow;
@@ -207,7 +208,7 @@ impl Storage {
             return body(write_txn).map(|(v, _)| v);
         }
         let write_txn = self
-            .begin_write_txn()
+            .begin_write_txn_for(WriterUse::Statement)
             .map_err(|e| E::from(convert_storage_error(e)))?;
         let (value, changed) = body(&write_txn)?;
         if changed {

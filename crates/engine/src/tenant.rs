@@ -17,6 +17,7 @@
 //! 設計記録: テーブル単位の物理分離は実装せず、行単位の可視性フィルタを主軸とする（TABLE-9）。
 
 use crate::storage::change_log::{CaptureWriteTxn as _, CapturingTable};
+use crate::storage::writer_use::WriterUse;
 use redb::{ReadableDatabase, ReadableTable};
 
 use crate::storage::rowid::{row_key, RowId};
@@ -687,7 +688,7 @@ impl<'a> WriteTarget<'a> {
         post_commit: impl FnOnce(&Storage, &T),
     ) -> Result<T, Er> {
         let write_txn = storage
-            .begin_write_txn()
+            .begin_write_txn_for(WriterUse::Statement)
             .map_err(|e| Er::from(convert_write_txn_err(e)))?;
         // ビュー経由の書き込み（TABLE-43・Issue #1671）なら、書き換え時点の定義と照合する。
         // 不一致は書き込み前に `Err` で返り、`write_txn` は drop（abort）される。

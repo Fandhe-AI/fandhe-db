@@ -10,6 +10,7 @@
 //! 行わない（`storage.rs` と同方針）。
 
 use crate::storage::change_log::CaptureWriteTxn as _;
+use crate::storage::writer_use::WriterUse;
 use redb::{ReadableDatabase, ReadableTable};
 
 use crate::recovery::commit_boundary::commit_write_txn_guarded;
@@ -77,7 +78,7 @@ impl Storage {
     /// 無期限にブロックする。SQL surface など untrusted 入力から到達する経路で呼ぶ場合は、無制限ブロック（DoS）を
     /// 防ぐ上位側のタイムアウト・キャンセル制御を検討すること（[`Storage::begin_batch_write`] も同じ排他ロック契約）。
     pub fn begin_write(&self) -> crate::storage::Result<WriteTxn> {
-        let txn = self.begin_write_txn()?;
+        let txn = self.begin_write_txn_for(WriterUse::Statement)?;
         Ok(WriteTxn {
             txn,
             has_writes: false,
@@ -93,7 +94,7 @@ impl Storage {
     /// 互いに同時オープンできない）。戻り値の [`BatchWriteTxn`] が保証する不変条件は
     /// [`BatchWriteTxn`] のドキュメントコメント参照。
     pub fn begin_batch_write(&self) -> crate::storage::Result<BatchWriteTxn> {
-        let txn = self.begin_write_txn()?;
+        let txn = self.begin_write_txn_for(WriterUse::Statement)?;
         Ok(BatchWriteTxn {
             txn,
             pending_row_count: 0,

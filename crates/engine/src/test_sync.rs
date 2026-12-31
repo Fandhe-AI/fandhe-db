@@ -21,6 +21,11 @@ pub enum SyncPoint {
     /// 占有の前の判定（`core/writer_precheck.rs`）を通り、文の本体へ入る直前（Issue #4675。この間に変わった権限・
     /// 対象を、占有の後の判定が拾うことの検証用）。
     WriterPrechecked,
+    /// 解析時の判定を通った書き込みの文の要求を、占有の後の再判定のために置いた直後。
+    WriteRequirementRecorded,
+    /// 文が書き込みの占有を待ち始める直前。ここで確定した変更を、占有の後の再判定が反映することの
+    /// 検証用（Issue #4675）。
+    WriterWaiting,
     /// autocommit の `CREATE MATERIALIZED VIEW`（`WITH DATA`・`WITH NO DATA` の両方）の write txn で、定義・実行者の
     /// 文脈の実体・他文脈の印を書き終え、commit する直前（Issue #4413。未確定の定義が読み手に見えないことの検証用）。
     CreateMaterializedViewBeforeCommit,

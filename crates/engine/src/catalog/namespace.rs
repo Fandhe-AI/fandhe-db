@@ -19,6 +19,7 @@
 //! とし、decode で黙って補正しない。
 
 use crate::storage::change_log::CaptureWriteTxn as _;
+use crate::storage::writer_use::WriterUse;
 use redb::{ReadableDatabase, ReadableTable, TableDefinition};
 
 use crate::storage::read_source::ReadSource;
@@ -820,7 +821,7 @@ impl Storage {
         // writer を取る前に静的検査を行う（拒否が writer 競合 `55P03` に化けない）。
         precheck_create_schema(tenant_id, name)?;
         let write_txn = self
-            .begin_write_txn()
+            .begin_write_txn_for(WriterUse::Statement)
             .map_err(super::convert_storage_error)?;
         let result = create_schema_if_absent_in_txn(
             &write_txn,
@@ -863,7 +864,7 @@ impl Storage {
     ) -> Result<DropSchemaResult> {
         precheck_schema_name_change(tenant_id, name, None)?;
         let write_txn = self
-            .begin_write_txn()
+            .begin_write_txn_for(WriterUse::Statement)
             .map_err(super::convert_storage_error)?;
         let result = drop_schema_gated_in_txn(
             &CatalogStage::Write(&write_txn),
@@ -914,7 +915,7 @@ impl Storage {
             return Err(CatalogError::BuiltinSchema(name.to_string()));
         }
         let write_txn = self
-            .begin_write_txn()
+            .begin_write_txn_for(WriterUse::Statement)
             .map_err(super::convert_storage_error)?;
         let dropped_sequence_ids = match self.drop_schema_cascade_gated_in_txn(
             &CatalogStage::Write(&write_txn),
@@ -1178,7 +1179,7 @@ impl Storage {
     ) -> Result<()> {
         precheck_schema_name_change(tenant_id, old, Some(new))?;
         let write_txn = self
-            .begin_write_txn()
+            .begin_write_txn_for(WriterUse::Statement)
             .map_err(super::convert_storage_error)?;
         rename_schema_gated_in_txn(&CatalogStage::Write(&write_txn), tenant_id, old, new, gate)?;
         crate::recovery::commit_boundary::commit(write_txn)

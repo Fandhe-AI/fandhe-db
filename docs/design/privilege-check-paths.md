@@ -244,17 +244,18 @@ PR #4695 より前は、上の表の「後で解析する本体」を集めず�
 | 簡易クエリ（`begin_copy`） | 構文検証・名前解決の後、CopyInResponse・走査より前 | `core.rs` の `begin_copy_unscrubbed` |
 | 明示 Tx（`begin_copy_in_txn`） | 同上。読み取り専用 Tx の `25006`・文数登録・走査より前（権限 `42501` が先） | `core.rs` の `begin_copy_active_inner` |
 | 拡張クエリ Parse・Bind・Describe | Parse と Describe で拒否する（列の型情報を返さない）。Execute は上の `begin_copy*` | `core/temp_route.rs` の `require_prepared_read_privileges` |
-| CopyDone 後の commit | 書き込みの直前に INSERT を再判定する（begin から commit までの REVOKE を検出）。明示 Tx では write txn から ACL を読む | `core.rs` の `commit_copy_in_with_target`（`CopyInBatch.privilege_recheck`） |
+| CopyDone 後の commit | 占有の前に、最新の確定状態で SCHEMA の `USAGE` と `INSERT` を判定し（データの受信中の `REVOKE` を検出）、占有を取った直後にもう一度判定する。占有をすでに持つ明示 Tx では write txn から ACL を読む | `core.rs` の `copy_commit_requirement`・`acquire_copy_writer`・`commit_copy_in_with_target`（`CopyInBatch.privilege_recheck`） |
 | 一時表の COPY | 対象外（セッションの所有物）。`begin_copy_temp` が先に分岐する | `core/temp_route.rs` |
 
-Autocommit の commit 時の再判定は別 txn で ACL を読むため、判定と書き込みの間の REVOKE の窓が残る
-（単発 DML と同じ。分割実行のようなチャンク単位の write txn 内判定ではない）。
+占有を待つ間の `REVOKE` は、単発の DML と同じ仕組み（下の「占有の後の再判定」）で見る。判定と書き込みの間に窓は残らない。
+`COPY FROM` の確定は 1 文につき 1 回で、途中で分けて commit しない。論理ダンプの復元（`restore_copy`）だけは 1 つの `COPY` を
+複数のバッチに分けるが、バッチごとに `begin_copy` から始めるので、どのバッチも開始・占有の前後の判定をすべて通る。
 
 ### HTTP（NoSQL）表層の bound 書き込み入口（#1969）
 
 HTTP の各 op ハンドラは `SessionPrincipal::session_state()`（`http/session/middleware.rs`）で `SessionState` を作り、
 engine の bound API へ渡す。`SessionState::default()` を `http/query/` の本番コードで直接組み立てない。
-HTTP の現在ロールの束縛は #2238 がこの関数へ足す拡張点で、現状は未束縛（本番の挙動は不変）。
+認証済みユーザーに対応するカタログのロールがあれば、この関数がロールを束縛する（Issue #2238）。無ければ未束縛のまま。
 
 | op・入口 | 必要ビット（SQL 表層の同等の文と同じ関数が決める） | 検査点 |
 | -------- | -------------------------------------------------- | ------ |
@@ -268,6 +269,10 @@ HTTP の現在ロールの束縛は #2238 がこの関数へ足す拡張点で�
 | `create_table` 等の DDL op | DDL 権限（`ddl_allowed`） | `execute_parsed_in_session` |
 | `show_partitioned_dml`・`cancel_partitioned_dml` | 対象外 | ジョブ表だけに触れる（ロール単位のジョブ所有はスコープ外） |
 
+テスト: 要る権限の組は `http_nosql/sql40_http_write_privileges.rs`。
+
+分割実行以外の入口は、占有を取った直後にも同じ要求を判定し直す（下の「占有の後の再判定」節。Issue #4675）。
+
 ### 主体（`SessionState`）を持たない Rust API
 
 次の engine の公開 API は主体を取らないため権限を検査しない。`crates/wire-server/src` からは呼ばれない
@@ -279,7 +284,7 @@ SQL 表層・HTTP 表層の主体付き入口だけがゲートを通る。
 | `insert_row`・`update_row`・`delete_row` | 行単位の生 API |
 | `execute_insert_sql`・`execute_update_sql`・`execute_delete_sql`・`execute_truncate_sql` | セッションなしの SQL 入口 |
 | `parse_sql` + `execute_parsed_*`（セッションなし） | 同上 |
-| 主体なしの parse・bind（`parse_sql`／`parse_sql_prepared` + `bind_prepared`）の結果を、束縛済みの `SessionState` とともに `execute_parsed_in_session`／`execute_parsed_in_txn(_expecting)`／`execute_prepared_in_txn(_expecting)` へ渡す形 | 現状は表・列の ACL を検査しない（観測記録で契約ではない。将来変わりうる。効くのは次節の実行段の検査だけ。Issue #4273） |
+| 主体なしの parse・bind（`parse_sql`／`parse_sql_prepared` + `bind_prepared`）の結果を、束縛済みの `SessionState` とともに `execute_parsed_in_session`／`execute_parsed_in_txn(_expecting)`／`execute_prepared_in_txn(_expecting)` へ渡す形 | 現状は表・列の ACL を検査しない（観測記録で契約ではない。将来変わりうる。効くのは次節の実行段の検査だけ。Issue #4273）。`execute_prepared_in_txn(_expecting)` だけは、文が占有を取る・持つときに判定する（Issue #4675） |
 | `commit_copy_in`・`commit_copy_in_txn` | バッチが `privilege_recheck` を運ぶため、COPY を `begin_copy*` で開始した主体の権限は commit で再判定される |
 
 ### 実行入口（`execute_parsed_in_*`）の責務（Issue #4273）
@@ -287,6 +292,8 @@ SQL 表層・HTTP 表層の主体付き入口だけがゲートを通る。
 束縛済みロールの `SessionState` を渡しても、`parse_sql_prepared` → `bind_prepared` → `execute_parsed_in_session`／
 `execute_parsed_in_txn(_expecting)`／`execute_prepared_in_txn(_expecting)` の流れでは、単発の SELECT・INSERT・UPDATE・DELETE の
 表・列の ACL は検査されない（同じ文を `execute_sql_in_session` へ渡すと `42501`）。現状の実装ではこの入口は ACL を再検査しない（観測の記録であり契約ではない。将来の SQL-40 との整合で変わりうるため、再検査しないことを当てにしない。利用者は検査つきの入口を使う）。
+例外は `execute_prepared_in_txn(_expecting)` で、文が占有を取る・持つときは、渡した主体のロールで判定し直す
+（「占有の後の再判定」。Issue #4675）。占有を取らない読み取りは判定しない。
 検査は主体を受ける parse・bind の入口（`parse_sql_prepared_with_declared_in_session`・`bind_prepared_in_session`・
 `bind_prepared_in_txn`・`bind_refreshed_in_txn`）が担う。
 
@@ -394,19 +401,249 @@ SQL-40・RLS-12・SQL-80 ポインタ。書き込みの占有（単一ライタ�
 
 | 形 | 残っていること |
 | ---- | ---- |
-| `INSERT ... SELECT`・データ変更 CTE・`COPY` の中の `nextval` | 書き込み先の権限を持つロールだけが届く。拒否が占有の後になる |
+| `INSERT ... SELECT`・データ変更 CTE・`COPY` の中の `nextval` | 拒否が占有の後になる。直さない（理由はこの表の下） |
 | `MERGE`・`EXPLAIN ANALYZE` の DML | `writer_use` では残る側に分類している。`MERGE` は文単位の暗黙 Tx が先に占有を取り、束縛の拒否（`42601`）が競合中は `55P03` になる |
 | `ON CONFLICT` つきの `INSERT` の `VALUES` の `nextval` | 同上（未対応の `0A000` が占有の後になる） |
 | 自動コミットの `DO`・ルーチンの呼び出し（`FROM` 句に書いた存在しない関数の `42883` を含む）・`FROM` つきの `nextval`・`currval` | 文単位の暗黙 Tx が先に占有を取り、文の終わりに手放す。ほかの書き込みの最中は `55P03` |
 | 複数文の簡易クエリ | 同上（メッセージの終わりに手放す） |
 | 複数のロールの `GRANT`・`REVOKE` のうち、先のロールの変更が後のロールの判定を変えうる形 | 後のロールの拒否（`42501`・`0A000`・`2BP01`）が占有の後になる。先のロールの ADMIN を持つロールだけが届く |
-| `INSERT`・`UPDATE`・`DELETE` の表・列の権限 | 簡易クエリの自動コミットと明示 Tx では、解析時にだけ判定し、占有の後に判定し直さない。解析の後、占有を待つ間に確定した `REVOKE` を見落として成功する（Issue #4675 より前からの形）。拡張クエリの自動コミットは、区間の Tx が占有を取った後に Execute のゲートが判定し直し、`42501` になる。`TRUNCATE`・分割実行・`COPY` は表の権限だけを判定し直す（SCHEMA の `USAGE` は次の行） |
-| `INSERT`・`UPDATE`・`DELETE`・`TRUNCATE` の対象の SCHEMA の `USAGE` | 解析時にだけ判定する。占有を待つ間に確定した `REVOKE USAGE` を見落として成功する（`postgres:17.11` は `42501`。以前からの形）。`LOCK TABLE` は判定し直す |
-| 占有の後の拒否と SAVEPOINT | SAVEPOINT のある明示 Tx では、占有の後に拒否された文の占有が Tx の終わりまで残る（全部の文に共通の以前からの形）。前の判定を通った後に権限を失ったロールだけが届く |
+| 占有の後の拒否と SAVEPOINT | SAVEPOINT のある明示 Tx では、本体の中の判定で占有の後に拒否された文の占有が Tx の終わりまで残る。届くのは、前の判定を通った後に権限を失ったロールと、書き込み先の権限を持ち、部分クエリの中に無い表・未対応の形を書いたロールだけ。下の「占有の後の再判定」で拒否された文は、redb の write txn を開く前に占有を返すので残らない |
+| 明示 Tx の、占有の前に確定する内部の書き込み（`acquire_writer`） | OID の払い出しの先取りと、登録済みの一意キー索引の作り直し 1 歩は、文の占有より前に別の commit で確定する。続く判定で文が拒否されても戻らない。利用者の行には触れない |
 | トリガの本体の中の拒否 | 本体は占有の後にしか動かない。書き込み先の権限を持つロールだけが届く |
+| 行ポリシーの違反と SAVEPOINT | SAVEPOINT のある明示 Tx では、行ポリシーの違反（`42501`）で拒否された文の占有が Tx の終わりまで残る。ポリシーが文の前に確定していても同じ。書き込み先の権限を持つロールだけが届く |
+
+`INSERT ... SELECT` などの中の `nextval` を直さない理由: 届くのは書き込み先の権限を持つロールだけで、占有を取ること自体は
+正当である。元の行が 0 行なら PG も拒否しないので、前に判定すると今より厳しくなる。残る差は、ほかの書き込みの最中の応答が
+`42501` でなく `55P03` になることだけである。
 
 テスト: `table_rls/sql40_authorize_before_writer.rs`（文 × 経路の行列）、`core/writer_precheck_tests.rs`（2 つの判定の間の変化）、
 wire の `wire_proto/sql40_authorize_before_writer.rs`（拡張クエリ・`Bind` の後の `REVOKE`）。
+
+### 占有の後の再判定（Issue #4675）
+
+SQL-40・RLS-12 ポインタ。表・列・SCHEMA の権限と関数の `EXECUTE` は、占有の前に判定する。占有を待つ間に確定した `REVOKE` を
+反映するため、解析時の要求（主体・relation・権限・列・SCHEMA）を文の実行の間だけ保持し、占有を取った直後に同じ関数で判定し直す。
+どの文が占有を取るかは、文の種類で決めない。読み取りの文も要求を置き、占有を取らなければ何も読まない。
+
+- 実装は `sql/privilege_gate/writer_recheck.rs`。文の書き込みが占有を取る `Storage` の入口（`begin_write_txn_for`・
+  `begin_explicit_write_txn_nowait_for`。一覧は下の「占有を取る入口の一覧」）が、permit を取った後・redb の write txn を開く前に呼ぶ。文の種類ごとの呼び出しは無い。
+- 要求は、読み取り・書き込み・`COPY` のゲートが実際に評価したものを、そのまま文の区間（`WriterRecheckScope`）に置く。
+  判定し直さない文は、理由を `NotNeeded` の値で置く。
+- SCHEMA の `USAGE` は、表・ビューのほかに、解決済みのトークン列に現れる名前（`SEQUENCE`・関数・型）の SCHEMA も見る。表を持たない
+  文（採番だけの文）には、SCHEMA だけの要求を置く。引数が定数でない `nextval`・`setval` は受理しない。`Bind` で決まる名前と
+  関数の本体の中の名前は、文の要求に載らないので、採番の本体が占有を取った直後にもう一度解決し、そこで `USAGE` を見る。
+  占有の前と違う `SEQUENCE` に解決されたら `40001` で拒否する。
+- 関数の `EXECUTE` は、拒否する関数の集合を文の始めに 1 回引いて使う（`FunctionAclScope`）。占有を取った直後に集合を引き直し、すでに
+  通した関数が拒否に変わっていれば `42501` にする。分割実行のチャンクと `COPY` の確定でも同じことをする。HTTP の書き込み入口は
+  集合を張らない。HTTP のセッションは利用者の関数を読み込まないので、関数の呼び出しに届かない。
+- 何も置かないまま占有を取った文と、区間を張らずに束縛済みのロールで占有を取った処理は、占有を返して `XX000`
+  （固定文言。表・ロール・テナントの名前を含まない）で拒否する。デバッグビルドでは、束縛の無い主体の文でも同じ検査をして、
+  区間の無い入口を試験で見つける。HTTP の書き込み入口は現在のロールを張らないので、リリースビルドでは区間が無いことに気付けない。
+  先頭の `begin_bound_write` が「未決定」の区間を張り、決めずに占有を取れば同じ `XX000` にする。張り忘れは一覧の試験が見つける。
+- 準備済みの文は、要求の組み立てを占有を取るときまで遅らせ、トークン列を共有する（占有を取らない `SELECT` に負荷を足さない）。
+- 要求の表は、入口のゲートと同じ 3 つの和（上の「実行する構文木から集める対象」）から作る。部分クエリ・書き込み文の中の
+  問い合わせだけが読む表も含む。
+- 判定の時点は、占有を取った後の確定状態。新しく占有を取る時点で、同じ Tx の未確定の変更は無い。占有をすでに持つ Tx の文は、
+  解析の後に他者の変更が確定しないので判定し直さない。準備済みの書き込みと行ロック句つきの `SELECT` だけは、主体が `Bind` の
+  ときと違いうるので、実行の入口が、portal の Execute のゲートと同じ関数で、同じ Tx の未確定の変更も見て判定する。ほかの
+  読み取りは、占有を持つ Tx でも持たない Tx でも、portal のゲートが判定する（実行の入口は判定しない）。
+- 拒否したときは占有をすぐに返す。何も書かず、SEQUENCE の値も進まない。応答は解析時の拒否と同じコード・文言になる。
+- 準備済みの文は、Execute の時点の現在のロールで判定する（`Bind` の後の `SET ROLE` を反映する）。
+- 再判定の読み取りは Tx の読み取り集合に入れない（`40001` を増やさない）。占有を取った後の確定状態を読み、redb の write txn を
+  開くまで占有を手放さないので、読んだ権限が文の実行の前に古くなることは無い。利用者の文の読み取りは集合に入る。
+- 応答のコード・文言・判定の順は、同じ変更が文の前に確定していたときと同じ（違う形は下の表）。待つ間に何が変わったかは伝えない。
+- 行ポリシーは、占有の中で行を読む文では占有の後に読むので、待つ間の `CREATE POLICY`・`ENABLE ROW LEVEL SECURITY` などが
+  反映される。占有の前の確定状態から行を選んで書く文（自動コミットの `INSERT ... SELECT`）では、読んだ表ごとに、行レベル
+  セキュリティの状態・ポリシーの版・現在のロールに効くポリシーを控え（`sql/policy_reads.rs`）、占有を取った直後に照合する。
+  変わっていれば `40001` で拒否する（占有を持ったまま読み直さない。文を再実行すれば、新しいポリシーで読む）。
+  - 見るのは読み取りに効くポリシー（`FOR SELECT`・`FOR ALL`）だけで、`FOR INSERT`・`FOR UPDATE`・`FOR DELETE` の増減では拒否しない。
+    ポリシーの版は表ごとに 1 つなので、ほかのロール向けの `FOR SELECT`・`FOR ALL` の変更でも `40001` になる（厳しい側。再実行で通る）。
+  - 控える場所は、行を読むためにポリシーを引く入口（`row_policy` の `policies_apply`・`resolve_row_policy`）で、控えは文の区間に置く。
+    文の形では選ばないので、占有の前に読んで書く文を足しても同じ照合を受ける。行を書かない読み取りと、write txn から読む文は控えない。
+    分割実行は、チャンクの write txn の中でポリシーを引き直すので、控えを持たない（占有の前に引くのは計算の版だけ）。
+
+| 対象 | 扱い |
+| ---- | ---- |
+| `INSERT`（`RETURNING`・`ON CONFLICT`・`INSERT ... SELECT` の読み側を含む）・`UPDATE`・`DELETE`（`FROM`／`USING`・副問い合わせを含む）・`MERGE`・データ変更 CTE・`TRUNCATE`・これらの `EXPLAIN ANALYZE` | 判定し直す |
+| 行ロック句つきの `SELECT`（`FOR UPDATE`・`FOR SHARE` など。`NOWAIT`・`SKIP LOCKED` を含む） | 判定し直す（全列の `SELECT` と、どれかの列の `UPDATE`） |
+| そのほかの読み取り（`EXPLAIN ANALYZE`・`COPY ... TO` を含む） | 占有を取るときだけ判定し直す（読み取りのゲートの要求）。`SEQUENCE` の権限は、採番の本体が占有の後に判定する |
+| 開いているカーソルの `FETCH` | 対象外（権限は `DECLARE` が判定する） |
+| PL/pgSQL の本体の文 | 判定し直す。自動コミットの `DO` は本体の解析の前に占有を取るので、間に変更が入らない |
+| 拡張クエリの自動コミット（`Sync` の区間の暗黙 Tx） | 区間が占有を取った後に、Execute のゲートが最新の確定状態で SCHEMA の `USAGE`・表・列の権限を判定する。区間に載らない文は判定し直す |
+| `COPY FROM` の確定 | 判定し直す（列リストの列への `INSERT`。省略は全列）。占有をすでに持つ明示 Tx では、write txn の中で自前の再判定（`RelationPrivilegeRecheck`）を行う |
+| 分割実行 | 自前の再判定（`RelationPrivilegeRecheck`）。チャンクごとに、write txn の中で表・列の権限と SCHEMA の `USAGE` を見る |
+| HTTP の bound 書き込み入口（`execute_bound_*_in_session`） | 判定し直す。`begin_bound_write` が返す区間に、書き込みの結果を通す（要求は表の全列）。`upsert` を含む。表名は修飾の無い識別子だけなので、SCHEMA の `USAGE` は関わらない |
+| 主体なしの Rust API・主体なしで解析した `ParsedSql` | 対象外（上の「主体（`SessionState`）を持たない Rust API」と同じ） |
+| トリガの本体の文 | 占有を持つ Tx の中で動く。本体の文は、解析時のゲートが発火元のロールで、占有の後の状態を見て判定する |
+| 参照アクション | 対象外（所有者の実行。呼び出し元の権限を見ない） |
+| 保守・裏のジョブ・索引の作り直し・OID の先取り | 対象外（文の権限で動かない） |
+
+`postgres:17.11` との比較（実測。文がロックを待つ間に、別のセッションが右の変更を確定させた場合）:
+
+| 待っているもの | 待つ間の変更 | PG 17.11 | 本実装 |
+| ---- | ---- | ---- | ---- |
+| 表のロック | 表・列・読み側の表・ビューの権限の `REVOKE`、SCHEMA の `USAGE` の `REVOKE`、同名の表の作り直し（書き込みと行ロック句つきの `SELECT` の全部） | `42501` | `42501` |
+| 表のロック | 占有を取る読み取りの、表の `SELECT`・`SEQUENCE` の権限の `REVOKE`（自動コミットと、明示 Tx の `READ COMMITTED`・`REPEATABLE READ`・`SERIALIZABLE`） | `42501` | `42501` |
+| 表のロック | 変更なし、または同じ権限を保つ変更 | 成功 | 成功 |
+| 表のロック | `COPY FROM` の `INSERT` の `REVOKE`・列リストの列の一部だけを残す `REVOKE`・SCHEMA の `USAGE` の `REVOKE`・作り直し／`DROP` | `42501`／`42P01` | 同じ（列リストの列の権限が残れば成功するのも同じ） |
+| 行のロック・一意キー | `UPDATE`・`DELETE`・`INSERT`・`FOR UPDATE`・`FOR SHARE` の権限の `REVOKE` | 成功 | `42501`（行の待ちと表の待ちを分けない。厳しい側） |
+| 表のロック | 対象の表の `DROP`・SCHEMA ごとの `DROP` | `42P01`（`TRUNCATE` は、SCHEMA ごとなら `3F000`） | `42P01`。`TRUNCATE` だけは `42501`（占有の前の判定が、消えた表を権限の無い表と同じに扱う） |
+| 表のロック | SCHEMA の `USAGE` の `REVOKE` と、その中の表の `DROP` の両方 | `42501` | 明示 Tx と `FOR UPDATE` は `42501`。自動コミットの `INSERT`・`UPDATE`・`DELETE` は `42P01`（本体が占有の前に表を読み直す）。`USAGE` を失ったロールに、直前まで使えた表が消えたことが分かる |
+| 表のロック | `SKIP LOCKED` の権限の `REVOKE` | 待った後に `42501` | 占有を取れなければ待たずに 0 行。取れれば `42501` |
+| 表のロック | 文が呼ぶ関数（入れ子の本体の中を含む）の `EXECUTE` の `REVOKE` | `42501` | `42501`。`CHECK`・列の既定値・生成列・`VALUES`・`SET` の中の利用者の関数は受理しない。トリガの本体からは呼べない（セッションの関数を本体へ持ち込まない。`42883`） |
+| 表のロック | トリガ関数そのものの `EXECUTE` の `REVOKE` | 成功（発火では見ない） | 同じ |
+| 表のロック | 採番する `SEQUENCE` の SCHEMA の `USAGE` の `REVOKE` | `42501` | `42501` |
+| `SEQUENCE` 自身のロック（採番だけの文） | 同上 | 成功（名前の解決の後に待つ） | `42501`（占有を取る前に名前を解決した文は、すべて判定し直す） |
+| 表のロック | 採番する `SEQUENCE` の SCHEMA ごとの `DROP` | `42P01` | `42P01`。複数文を 1 つの要求で送る形は `3F000`（占有を取った後に SCHEMA の名前から解決する） |
+| 表のロック | 列の既定値が採番する `SEQUENCE` の SCHEMA の `USAGE` の `REVOKE` | 成功（既定値の中の名前は見ない） | 同じ |
+| 書き込み先の表のロック（`INSERT ... SELECT`） | 読む表の `ENABLE ROW LEVEL SECURITY`・ポリシーの変更 | 新しいポリシーで読む | 明示 Tx は新しいポリシーで読む。自動コミットは `40001`（意図した差。占有を持ったまま読み直さず、呼び出し元の再実行に任せる） |
+| 書き込み先の表のロック（`INSERT ... SELECT`） | 読む表の、書き込みだけに効くポリシー（`FOR INSERT`・`FOR UPDATE`・`FOR DELETE`）の作成 | 成功 | 同じ |
+| 表のロック（`DO`） | 本体の中ですでに終わった関数の呼び出しの `EXECUTE` の `REVOKE` | 成功（その関数はもう呼ばない） | `42501`（文の中で通した関数を、すべて判定し直す。厳しい側） |
+
+追加の時間（競合なし・自動コミット・release ビルド・束縛ロール。同じプロセスで判定の有無を 1 文ごとに交互に実行し、各 1,500 文の
+中央値を 4 回比べた）: 1 行の `INSERT` は 4〜5 µs（`public`）・6〜8 µs（SCHEMA の中の表）、`FOR UPDATE` は約 5 µs。同期の
+書き込みを待たない tmpfs では `INSERT` の 5〜7 %・`FOR UPDATE` の約 18 %、ext4 のディスクでは `INSERT` の約 1 %（-1.0〜+2.1 %）。
+束縛の無い主体は差が無い（±0.3 %）。HTTP の 1 行の `insert`（要求の送信から応答まで）は、tmpfs で 2.4〜5.3 µs（1.0〜2.3 %）、
+ext4 のディスクでは揺れの範囲。占有を取らない `SELECT` は、1 つのバイナリの中で追加の処理の有無を切り替えると、
+準備済みの短い文で 0.15〜0.36 µs（1.3〜3.1 %）、長い文では揺れの範囲（-1.2〜+1.8 %）。再判定の無いバイナリと比べると（6 回の中央値）、
+準備済みの短い文は付与ロールで 0.38 µs（5.5 %）・所有者で 0.32 µs（4.6 %）・束縛の無い主体で 0.14 µs（2.0 %）、短い簡易クエリは
+-1.8〜+0.7 %。切り替えで外れるのは追加の処理の一部なので、2 つの値は一致しない。
+`SELECT` の追加は 1 文あたり 1 µs 未満で、占有を取るときの再判定に必要な処理（文の区間・主体・要求の用意）なので受け入れる。
+減らす候補は、1 文の中で繰り返す文の分類（`read::classify`）と、区間へのテナント名の複製である。
+
+判定の順: 再判定は直列化の衝突（`40001`）の判定より先に動く。明示 Tx の `MERGE`・`UPDATE ... FROM`・`DELETE ... USING` と、占有を取る
+読み取りも、待つ間の `REVOKE` には `42501` を返す。
+
+#### 権限の情報ごとの扱い
+
+文が占有の前に読み、占有の後でも使う権限の情報と、待つ間の変更の扱い。新しい種類の権限・属性を足したら、この表に行を足す。
+
+| 情報 | 占有の後の扱い |
+| ---- | ---- |
+| 表・ビュー・列の権限 | 引き直す（控えた要求を同じ関数で判定する） |
+| ロールの所属（`INHERIT` の閉包） | 引き直す（表・列の判定が、同じ読み取りの上で閉包を求める） |
+| `SET ROLE` で切り替えたロールへの所属 | 引き直さない。`SET ROLE` のときだけ見る。切り替えた後に所属を取り消しても、切り替え先のロールの権限で動き続ける（PG も同じ） |
+| SCHEMA の `USAGE` | 引き直す（文が名前を書いた表・ビュー・`SEQUENCE`・関数・型の SCHEMA。表を持たない文も SCHEMA だけの要求を置く） |
+| SCHEMA の `CREATE` | 引き直さない。作成系の DDL を通るのは運用者だけで、運用者は SCHEMA の権限を照会しない。明示 Tx は write txn の上で判定し直す |
+| `SEQUENCE` の権限 | 引き直す（採番の本体が write txn の中で判定する） |
+| 関数の `EXECUTE` | 引き直す（拒否する関数の集合を取り直し、すでに通した関数も判定し直す）。トリガの本体と HTTP の書き込みは、利用者の関数を呼べない |
+| 型 | 型そのものの権限は無い。SCHEMA の `USAGE` だけを見る |
+| 所有者 | 引き直す（所有者の判定は `*_gated_in` が write txn の中で行う） |
+| 行ポリシーと対象ロール・行レベルセキュリティの有効・無効 | 占有の後に初めて読むか、占有の前に読んだときの控えと照合する（自動コミットの `INSERT ... SELECT` の読む側。変わっていれば `40001`） |
+| 既定の権限 | 占有の後に初めて読む（作成の write txn の中で適用する） |
+| `INHERIT` の属性 | 引き直す（所属の閉包に反映する） |
+| `GRANT <ロール>` の `ADMIN OPTION` | 引き直す（所属の変更の write txn の中で判定する） |
+| `CREATEROLE`・`CREATEDB` の属性 | 記録するだけで、権限の判定に使わない |
+| `LOGIN`・`VALID UNTIL`・接続数の上限 | 引き直さない。認証のときだけ使う（PG も、つながっているセッションには効かせない） |
+| ユーザー一覧のファイルにあるユーザー・テナント | 引き直さない。起動時に読み、認証のときだけ使う。動いているサーバーで消す操作は無い |
+| `BYPASSRLS` | 未実装（常に無し） |
+| 運用者権限・初期ロールの全権限 | 引き直さない。認証のときにセッションへ束縛し、SQL では変えられない |
+| 現在のロールの削除 | 権限の照会が、消えたロールの付与・所属を返さない（`PUBLIC` の付与だけが残る） |
+| 新しく作る物の所有者（`AUTHORIZATION`・現在のロール） | 引き直さない。待つ間に消えたロールの ID が残りうるが、ID は再利用しないので、ほかのロールの権限にはならない |
+
+テスト: `core/writer_recheck_tests.rs`（区間・SAVEPOINT・SEQUENCE・SCHEMA）、`core/writer_precheck_tests.rs`（文・`COPY`・HTTP の
+入口 × 待つ間の変更、同じ Tx の付与）、`core/writer_precheck_tests/objects.rs`（関数・`SEQUENCE` の SCHEMA・行ポリシー × 経路）、`table_rls/sql40_authorize_before_writer.rs`（文 × 経路の行列で、
+未決定の拒否に当たらないこと）、wire の `wire_proto/sql40_authorize_before_writer.rs`（待っている文への `REVOKE`）。
+
+#### 占有を取る入口の一覧
+
+`Storage` の占有の入口は、目的（`storage/writer_use.rs` の `WriterUse`）を必須の引数で受け取る。渡し忘れはコンパイルエラーになる。
+下の 3 つの表は、`sql/privilege_gate/writer_inventory_tests.rs` がソースと突き合わせる。関数ごとの件数も比べる（2 件以上は
+`×件数` を書く）。入口・理由を足したら、占有の後に何で判定されるかを確かめてから表を直す。
+
+占有の後に判定し直さない理由（上の段は文の決定 `NotNeeded`、下の段は文の権限で動かない処理 `InternalUse`）:
+
+| 理由 | 意味 |
+| ---- | ---- |
+| `NoAclSubject` | 主体がロールに束縛されていないか、運用者権限を持つ |
+| `NoRelation` | 文が権限の要る表・列と、名前を書いた SCHEMA を持たない。`SEQUENCE` の権限は採番の本体が占有の後に判定する |
+| `JudgedInBody` | 所有者・付与権限・モードごとの権限などを、本体が占有の後に自分で判定する |
+| `JudgedPerChunk` | 分割実行の `UPDATE`・`DELETE`。チャンクごとに、その write txn の中で判定する |
+| `JobRecord` | 分割実行のジョブの記録だけに触れる（`CANCEL PARTITIONED DML`）。利用者の行に触れないので、入口でも権限を見ない |
+| `JudgedPerStatement` | 中の文を 1 つずつ判定する（`DO`、Sync 区間と複数文の暗黙 Tx の開始） |
+| `OpenCursor` | 開いているカーソルの操作。権限は `DECLARE` が判定する |
+| `WriterHeld` | 占有をすでに持つ Tx の中で判定済み（`COPY` の確定） |
+| `JudgedByCaller` | 解析済みの文を受け取る公開の入口。権限は、渡す側の解析・束縛の入口が判定する |
+| `TempOnly` | 一時表だけに触れる |
+| `OidHeadroom` | OID の払い出しの先取り。文の書き込みは、この後に自分の占有で判定される |
+| `OpenMigration` | DB を開くときの、保存形式の移行と欠けた付帯情報の補充 |
+| `FileAdmin` | 変更ログ・復元・昇格・OID の下限についての、DB ファイルを操作する運用者の処理 |
+| `RoleSync` | 起動時の、users ファイルとロールの対応の反映 |
+| `TempStore` | 一時表専用の DB |
+
+占有を取る関数。`Statement` は、文の区間が決めたとおりに判定し直す（文の中でなければ何も判定しない）。`begin_` で始まる値は
+専用の入口で、文の権限では判定しない（保守・裏のジョブ・レプリカの適用・分割実行のチャンク・索引の作り直し）。`permit` は
+占有そのものを取る呼び出し、`redb` は redb の書き込みを直に始める呼び出しで、どちらも上の入口の中だけに置く（`storage/change_log/`
+の 2 つは、まだ公開していない写しの DB に書く）:
+
+| 占有を取るファイル | 値 | 関数 |
+| ---- | ---- | ---- |
+| `catalog.rs` | `Statement` | `create_table`・`drop_tables`・`alter_table_add_column_with_limit`・`alter_table_in_single_txn`・`alter_table_drop_column_with_behavior`・`alter_table_rename_column`・`alter_table_rename`・`alter_table_set_schema`・`alter_table_add_named_unique_constraint`・`alter_table_add_named_primary_key`・`alter_table_set_not_null`・`alter_table_drop_not_null`・`alter_table_drop_expression`・`alter_table_set_default_expr`・`alter_table_add_check_constraint`・`alter_table_add_foreign_key`・`alter_table_drop_constraint`・`alter_column_type_with`・`create_enum_type_with_object_limits`・`alter_enum_type_add_value`・`drop_enum_type`・`create_view_with_object_limits`・`drop_view_with_behavior`・`create_index_bound_with_arith`・`drop_index`・`create_or_replace_view_checked` |
+| `storage.rs` | `permit` | `begin_write_txn_for`・`begin_maintenance_txn` ×2・`begin_background_job_txn`・`begin_replica_apply_txn`・`begin_partitioned_chunk_txn`・`begin_rebuild_txn` ×2・`acquire_writer_permit`・`begin_explicit_write_txn_nowait_for` |
+| `storage.rs` | `redb` | `begin_write_txn_for`・`begin_maintenance_txn`・`begin_background_job_txn`・`begin_replica_apply_txn`・`begin_partitioned_chunk_txn`・`begin_rebuild_txn`・`begin_write_txn_raw`・`begin_explicit_write_txn_nowait_for` |
+| `storage.rs` | `Statement` | `sync_before_writer`・`put`・`put_batch` |
+| `storage.rs` | `FileAdmin` | `enable_change_log_inner`・`apply_unarchived_limit` |
+| `tenant.rs` | `Statement` | `autocommit_txn` |
+| `txn.rs` | `Statement` | `begin_write`・`begin_batch_write` |
+| `catalog/function.rs` | `Statement` | `replace_function_with_limit`・`create_function_with_deps` |
+| `catalog/legacy_id_migration.rs` | `OpenMigration` | `migrate_marks_with`・`assign_missing_identities` |
+| `catalog/materialized.rs` | `Statement` | `create_materialized_view`・`replace_materialized_view_entities`・`drop_materialized_views` |
+| `catalog/namespace.rs` | `Statement` | `create_schema_with_limit`・`drop_schema_gated`・`drop_schema_cascade_gated`・`rename_schema_gated` |
+| `catalog/oid_alloc.rs` | `OidHeadroom` | `ensure_oid_headroom_with` ×2 |
+| `catalog/oid_backfill.rs` | `OpenMigration` | `run_batch` |
+| `catalog/oid_floor.rs` | `FileAdmin` | `publish_floor` |
+| `catalog/role.rs` | `RoleSync` | `sync_login_names` |
+| `catalog/sequence.rs` | `Statement` | `set_sequence_owner`・`create_sequence_with_object_limits`・`create_table_with_implicit_sequences`・`drop_sequence`・`alter_sequence`・`rename_sequence`・`set_sequence_value`・`next_sequence_value` |
+| `catalog/txn_target.rs` | `Statement` | `run_catalog_write` |
+| `catalog/ddl_export/restore_apply.rs` | `FileAdmin` | `apply_restore_directive` |
+| `catalog/materialized/migration.rs` | `OpenMigration` | `migrate_matview_generations_with` |
+| `catalog/role/bootstrap.rs` | `RoleSync` | `bootstrap_users_file` |
+| `catalog/sequence/migrated_identity.rs` | `OpenMigration` | `assign_migrated_id_identity` |
+| `constraint/rebuild.rs` | `begin_rebuild_txn` | `begin` ×3 |
+| `core/ctas_exec.rs` | `Statement` | `begin_ctas_write_txn` |
+| `core/matview_cleanup.rs` | `begin_partitioned_chunk_txn` | `matview_cleanup_cycle_inner` |
+| `core/matview_exec.rs` | `Statement` | `execute_create_materialized_view`・`execute_refresh_materialized_view` |
+| `core/matview_executor.rs` | `begin_background_job_txn` | `mark_failed_in_new_txn` |
+| `core/matview_job.rs` | `begin_background_job_txn` | `run_materialization_job_inner` |
+| `core/matview_resume.rs` | `begin_background_job_txn` | `resume_scan_page_inner` |
+| `core/matview_startup_sweep.rs` | `begin_background_job_txn` | `startup_sweep_step_inner` |
+| `core/schema_elements.rs` | `Statement` | `execute_create_schema_with_elements` |
+| `core/view_instead_of.rs` | `Statement` | `autocommit_view_has_instead_of`・`execute_view_instead_of` |
+| `sql/partitioned.rs` | `Statement` | `execute_cancel` |
+| `sql/temp_rows.rs` | `TempStore` | `begin_write` |
+| `sql/transaction.rs` | `Statement` | `begin_with_origin` ×2・`acquire_writer` ×2 |
+| `storage/oid_floor_admin.rs` | `FileAdmin` | `set_floor_in_txn` |
+| `storage/restore_generation.rs` | `FileAdmin` | `advance_in_txn` |
+| `storage/change_log/archive.rs` | `begin_maintenance_txn` | `maintenance_commit` |
+| `storage/change_log/disable.rs` | `FileAdmin` | `disable_in_txn` |
+| `storage/change_log/incremental.rs` | `redb` | `replay_segments` ×2 |
+| `storage/change_log/oracle.rs` | `redb` | `verify_log_replay_from` |
+| `storage/change_log/promote.rs` | `FileAdmin` | `promote_in_txn` |
+| `storage/change_log/replica_apply.rs` | `begin_replica_apply_txn` | `apply_replicated_records` |
+| `tenant/partitioned_dml.rs` | `Statement` | `finalize_cancel` |
+| `tenant/partitioned_dml.rs` | `begin_partitioned_chunk_txn` | `chunk_loop` |
+
+文の区間に決定を置く関数。`Check` は区間を張る関数で、ゲートが評価した要求を置く:
+
+| 決定を置くファイル | 値 | 関数 |
+| ---- | ---- | ---- |
+| `core.rs` | `JudgedPerStatement` | `begin_implicit_transaction`・`begin_sync_section_transaction`・`begin_implicit_transaction_for` |
+| `core.rs` | `Check` | `begin_bound_write`・`run_after_writer`・`execute_prepared_in_txn_unscrubbed`・`execute_sql_in_session`・`execute_sql_in_txn` ×2・`acquire_copy_writer`・`commit_copy_in_with_target` |
+| `core.rs` | `NoAclSubject` | `require_table_write_privilege`・`parse_tokens_gated`・`begin_copy_autocommit`・`begin_copy_active_inner`・`copy_commit_requirement` |
+| `core.rs` | `JudgedPerChunk` | `require_partitioned_write_privilege` |
+| `core.rs` | `JudgedByCaller` | `execute_parsed_in_session`・`execute_parsed_in_txn_expecting` |
+| `core.rs` | `WriterHeld` | `commit_copy_in_with_target` |
+| `core/matview_subject.rs` | `Check` | `restore_refresh_materialized_view_unscrubbed` |
+| `core/plpgsql_host.rs` | `Check` | `run_tokens` |
+| `core/restore_definition.rs` | `Check` | `restore_definition_unscrubbed` |
+| `sql/privilege_gate/write.rs` | `NoRelation` | `after_writer`・`prepared_after_writer`・`not_needed` ×2 |
+| `sql/privilege_gate/write.rs` | `NoAclSubject` | `prepared_after_writer`・`not_needed` |
+| `sql/privilege_gate/write.rs` | `JudgedPerChunk` | `not_needed` |
+| `sql/privilege_gate/write.rs` | `TempOnly` | `not_needed` ×2 |
+| `sql/privilege_gate/write.rs` | `JobRecord` | `not_needed` |
+| `sql/privilege_gate/write.rs` | `JudgedPerStatement` | `not_needed` |
+| `sql/privilege_gate/write.rs` | `OpenCursor` | `not_needed` |
+| `sql/privilege_gate/write.rs` | `JudgedInBody` | `not_needed` |
 
 ### `LOCK TABLE` の権限（Issue #4675）
 
@@ -533,6 +770,8 @@ PostgreSQL 17 との差:
   書き込み先と必要ビットを返すか、対象外の理由をコメントへ記録する。CASCADE のように文の外へ及ぶ書き込みは write txn 内で再判定する
 - [ ] 本体の中でしか決まらない拒否を持つ文は、`core/writer_precheck.rs` の `writer_use` で `Check` にし、占有の前に本体と同じ
   関数で判定する。「占有の前の判定」の表と、文 × 経路の行列のテストへ足す
+- [ ] 文の実行の入口を新設するときは `WriterRecheckScope` の区間を張り、ゲートが返した要求か、判定し直さない理由を置く。書き込みの
+  占有を取る処理を足すときは `WriterUse` を選ぶ。どちらも「占有を取る入口の一覧」の表へ足す
 - [ ] HTTP の op は `principal.session_state()` で `SessionState` を作り、engine の bound API へ渡す（`SessionState::default()` を
   本番コードで直接組み立てない）。bound 書き込み API は SQL 表層と同じビット関数から必要ビットを決める
 - [ ] `ParsedSql` を受ける公開の実行入口を新設するときは、表・列の ACL を再検査しないことと、検査を担う入口を doc コメントに書く（検査を経た文の型〔#4699〕を受ける入口は対象外。その入口は主体を照合する）
