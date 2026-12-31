@@ -23,7 +23,7 @@ const PLAIN: u64 = 2;
 const DENIED: &str = "42501: permission denied";
 
 /// 占有の待ちを短くした core（占有が空いていない経路は `55P03` で返る）。
-fn new_core(label: &str) -> (EngineCore, CleanupGuard) {
+pub(crate) fn new_core(label: &str) -> (EngineCore, CleanupGuard) {
     let path = unique_db_path(label);
     let guard = CleanupGuard(path.clone());
     let core = EngineCore::from_storage(
@@ -79,14 +79,14 @@ fn world(core: &EngineCore) {
 }
 
 /// 別テナントの書き込みを 1 件試す（占有を誰かが持っていれば `55P03`）。
-fn other_writes(core: &EngineCore, n: &mut u64) -> String {
+pub(crate) fn other_writes(core: &EngineCore, n: &mut u64) -> String {
     *n += 1;
     let sql = format!("INSERT INTO o (id) VALUES ({n})");
     code(core, "t2", &mut operator("t2"), &sql)
 }
 
 /// wire の拡張クエリと同じ順（Parse → Bind → Sync 区間の開始 → Execute）で 1 文を流す。
-fn extended(core: &EngineCore, s: &mut SessionState, sql: &str) -> String {
+pub(crate) fn extended(core: &EngineCore, s: &mut SessionState, sql: &str) -> String {
     let show = |e: SqlSurfaceError| format!("{}: {e}", e.wire_code());
     let mut t = core.new_session_transaction();
     let parsed = match core
@@ -109,12 +109,19 @@ fn extended(core: &EngineCore, s: &mut SessionState, sql: &str) -> String {
 }
 
 /// 1 文を全経路で流し、期待と違う経路を `bad` へ積む。`want` は応答の前方一致（SQLSTATE、または文言まで）。
-fn probe(core: &EngineCore, n: &mut u64, sql: &str, want: &str, bad: &mut Vec<String>) {
+/// `auto` が偽なら、Tx の外の経路（`LOCK TABLE` は `25P01`）を省く。
+fn probe(core: &EngineCore, n: &mut u64, sql: &str, want: &str, auto: bool, bad: &mut Vec<String>) {
     let session = || bound("t1", PLAIN, false);
-    // 占有が空いているときの autocommit の応答（文言まで）を、残りの経路の期待値にする。
-    let free = code(core, "t1", &mut session(), sql);
+    // 占有が空いているときの応答（文言まで）を、残りの経路の期待値にする。
+    let free = if auto {
+        code(core, "t1", &mut session(), sql)
+    } else {
+        let (mut s, mut t) = (session(), core.new_session_transaction());
+        assert_eq!(tx(core, "t1", &mut s, &mut t, "BEGIN"), "ok");
+        tx(core, "t1", &mut s, &mut t, sql)
+    };
     if !free.starts_with(want) {
-        bad.push(format!("[auto] {sql}: got `{free}`, want `{want}`"));
+        bad.push(format!("[free] {sql}: got `{free}`, want `{want}`"));
         return;
     }
     let want = free.as_str();
@@ -123,7 +130,9 @@ fn probe(core: &EngineCore, n: &mut u64, sql: &str, want: &str, bad: &mut Vec<St
             bad.push(format!("[{form}] {sql}: got `{got}`, want `{want}`"));
         }
     };
-    check("extended", extended(core, &mut session(), sql), want);
+    if auto {
+        check("extended", extended(core, &mut session(), sql), want);
+    }
     for savepoint in [false, true] {
         let mut s = session();
         let mut t = core.new_session_transaction();
@@ -148,8 +157,10 @@ fn probe(core: &EngineCore, n: &mut u64, sql: &str, want: &str, bad: &mut Vec<St
     *n += 1;
     let hold = format!("INSERT INTO o (id) VALUES ({n})");
     assert_eq!(tx(core, "t2", &mut hs, &mut ht, &hold), "ok");
-    check("busy auto", code(core, "t1", &mut session(), sql), want);
-    check("busy extended", extended(core, &mut session(), sql), want);
+    if auto {
+        check("busy auto", code(core, "t1", &mut session(), sql), want);
+        check("busy extended", extended(core, &mut session(), sql), want);
+    }
     let mut s = session();
     let mut t = core.new_session_transaction();
     assert_eq!(tx(core, "t1", &mut s, &mut t, "BEGIN"), "ok");
@@ -159,11 +170,15 @@ fn probe(core: &EngineCore, n: &mut u64, sql: &str, want: &str, bad: &mut Vec<St
 }
 
 fn probe_all(label: &str, cases: &[(&str, &str)]) {
+    probe_routes(label, true, cases);
+}
+
+fn probe_routes(label: &str, auto: bool, cases: &[(&str, &str)]) {
     let (core, _g) = new_core(label);
     world(&core);
     let (mut n, mut bad) = (0, Vec::new());
     for (sql, want) in cases {
-        probe(&core, &mut n, sql, want, &mut bad);
+        probe(&core, &mut n, sql, want, auto, &mut bad);
     }
     assert!(
         bad.is_empty(),
@@ -282,6 +297,35 @@ fn denied_sequence_and_cascade_never_take_the_writer() {
             ("INSERT INTO dflt (id) VALUES (50)", DENIED),
             ("INSERT INTO dflt (id, n) VALUES (50, DEFAULT)", DENIED),
             ("TRUNCATE par CASCADE", "42501"),
+        ],
+    );
+}
+
+/// `LOCK TABLE` の権限不足・不在・種別違い（Tx の中だけ。規則の表は `sql40_lock_table_privileges.rs`）。
+#[test]
+fn denied_lock_table_never_takes_the_writer() {
+    probe_routes(
+        "sql40-before-writer-lock",
+        false,
+        &[
+            ("LOCK TABLE t", DENIED),
+            ("LOCK TABLE t IN ACCESS SHARE MODE", DENIED),
+            ("LOCK TABLE t NOWAIT", DENIED),
+            ("LOCK TABLE ONLY t IN SHARE MODE", DENIED),
+            ("LOCK TABLE vw", DENIED),
+            ("LOCK TABLE vins", DENIED),
+            ("LOCK TABLE dflt", DENIED),
+            ("LOCK TABLE ins, t", DENIED),
+            ("LOCK TABLE nosuch", "42P01"),
+            ("LOCK TABLE ins, nosuch", "42P01"),
+            // `public` の表の名前はテナントの間で共有なので、ほかの文と同じく `42501`。
+            ("LOCK TABLE o", DENIED),
+            ("LOCK TABLE s1.t", "42501"),
+            ("LOCK TABLE other2.t", "3F000"),
+            ("LOCK TABLE nosuch.t", "3F000"),
+            ("LOCK TABLE mv", "42809"),
+            ("LOCK TABLE t_n", "42809"),
+            ("LOCK TABLE sq", "42P01"),
         ],
     );
 }

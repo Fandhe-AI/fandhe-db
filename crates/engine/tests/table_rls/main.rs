@@ -100,6 +100,7 @@ mod sql40_default_privileges;
 mod sql40_default_privileges_txn_sequence;
 mod sql40_explain_json_acl;
 mod sql40_grant_revoke;
+mod sql40_lock_table_privileges;
 mod sql40_object_owner;
 mod sql40_schema_grant;
 mod sql40_sequence_function_grant;

@@ -7013,7 +7013,9 @@ impl EngineCore {
         sql: &str,
     ) -> Result<ParsedSql, crate::sql::allowlist::SqlSurfaceError> {
         let tokens = crate::sql::cursor::tokenize_marked_motion(sql, &self.result_limits)?;
+        let client = crate::sql::constant_words::ClientStatement::of(&tokens);
         let mut parsed = self.parse_tokens(tokens)?;
+        client.allow(&mut parsed);
         parsed.use_typed_aggregates();
         Ok(parsed)
     }
@@ -11797,6 +11799,7 @@ impl EngineCore {
             &dummy_overrides.iter().cloned().collect(),
         );
         let parse_hits = crate::sql::temp_catalog::RelationHits::default();
+        let client = crate::sql::constant_words::ClientStatement::of(&tokens);
         let dummy_parsed = {
             let positions: Vec<usize> = tokens
                 .iter()
@@ -11820,6 +11823,7 @@ impl EngineCore {
             // 実行は `dummy_parsed` を複製するため、ここで保持して実行時の衝突検査を通す。
             attach_public_qualified(&mut parsed, &public_qualified, create_public);
             mark_returning_placeholders(&mut parsed, &tokens);
+            client.allow(&mut parsed);
             parsed.use_typed_aggregates();
             parsed
         };
@@ -12539,7 +12543,9 @@ impl EngineCore {
         // 再 parse の検証・ビュー展開を `BEGIN` 時点のスナップショットのカタログで行い、
         // 簡易クエリ経路（`execute_sql_in_txn`）と検証の参照時点を揃える。
         let substituted = Self::normalize_row_count_clauses(substituted)?;
+        let client = crate::sql::constant_words::ClientStatement::of(&substituted);
         let mut parsed = self.parse_tokens_r(substituted, None, read_snap)?;
+        client.allow(&mut parsed);
         parsed.use_typed_aggregates();
         attach_public_qualified(
             &mut parsed,
@@ -13857,6 +13863,7 @@ impl EngineCore {
         }
         // 定数式の畳み込み（INSERT VALUES・DEFAULT）は parse 中に行われるため、セッション
         // TimeZone を parse 区間へも張る（ゾーン無し `TIMESTAMPTZ` リテラル・`AT LOCAL`。Issue #1576）。
+        let client = crate::sql::constant_words::ClientStatement::of(&tokens);
         let mut parsed = {
             let _session_tz_scope = session_time_zone_scope(session);
             let resolver = self.schema_resolver_for(ctx, session);
@@ -13871,6 +13878,7 @@ impl EngineCore {
                 None,
             )?
         };
+        client.allow(&mut parsed);
         parsed.use_typed_aggregates();
         // 一時カタログに対する細かいゲートは上の parse で通過済みのため、粗いゲートを持たない
         // 内部版を呼ぶ（TABLE-44・Issue #1681）。
@@ -14186,6 +14194,7 @@ impl EngineCore {
                     } else {
                         None
                     };
+                let client = crate::sql::constant_words::ClientStatement::of(&tokens);
                 // Issue #3769: 解析の区間だけビュー・matview の定義を write txn から読む。定義を返した文は、
                 // write txn を読み取り源に結線済みの形だけ通し、それ以外は従来と同じ固定文言の `0A000` で閉じる。
                 let (parsed, expanded) =
@@ -14200,6 +14209,10 @@ impl EngineCore {
                             txn_ddl::acl_source_for_txn(txn),
                         )
                     });
+                let parsed = parsed.map(|mut parsed| {
+                    client.allow(&mut parsed);
+                    parsed
+                });
                 if expanded {
                     let parsed = parsed?;
                     txn_ddl::check_view_read_shape(session, &parsed, &|name| {
@@ -15206,7 +15219,7 @@ impl EngineCore {
             // SQL-63・Issue #1876: 全副文・台帳記録・主クエリを共有 write txn で実行する。書いた全表へ
             // `mark_written` する（漏れると遅延 FK の COMMIT 時検査が取りこぼす。P0）。
             ParsedSql::Do(stmt) => self.execute_do_in_txn(ctx, session, txn, stmt),
-            ParsedSql::Lock(stmt) => self.execute_lock_in_active_txn(ctx, txn, stmt),
+            ParsedSql::Lock(stmt) => self.execute_lock_in_active_txn(ctx, session, txn, stmt),
             ParsedSql::DataModifyingCte(stmt) => {
                 // 最初の書き込み文で writer を取得する（Issue #2400。待機超過は `55P03`。呼び出し元が `Failed` へ遷移）。
                 txn.ensure_writer(ctx)?;
@@ -16108,7 +16121,9 @@ impl EngineCore {
         let _guard = crate::sql::const_expr::defer_param_value_errors(positions);
         let _session_tz_scope = session_time_zone_scope(session);
         let tokens = Self::normalize_row_count_clauses(dummy_tokens)?;
+        let client = crate::sql::constant_words::ClientStatement::of(&tokens);
         let mut parsed = self.parse_tokens_r(tokens, None, Some(snap))?;
+        client.allow(&mut parsed);
         parsed.use_typed_aggregates();
         attach_public_qualified(
             &mut parsed,

@@ -89,3 +89,37 @@ fn extended_query_binds_a_param_in_a_join_body_like_the_literal_form() {
     assert!(null.rows.is_empty(), "{null:?}");
     assert_eq!(null.tag, "SELECT 0");
 }
+
+/// 定数の項（`true`・`= NULL`）は単一の `SELECT` の JOIN だけが読み、簡易クエリと拡張クエリで同じ応答になる。
+// tracked: #4532
+#[test]
+fn extended_query_runs_constant_conjuncts_like_the_literal_form() {
+    let (addr, _g) = setup("wire-sql4532-const");
+    let mut s = connect(addr, "alice");
+    let sql = "SELECT d.id FROM docs d JOIN docs e USING (id) WHERE true AND d.lang = e.lang \
+               ORDER BY d.id";
+    let without = "SELECT d.id FROM docs d JOIN docs e USING (id) WHERE d.lang = e.lang \
+                   ORDER BY d.id";
+    let literal = simple(&mut s, without);
+    assert_eq!(literal.sqlstate, None, "{literal:?}");
+    for out in [simple(&mut s, sql), extended(&mut s, sql, &[])] {
+        assert_eq!(
+            (out.sqlstate, out.rows, out.tag),
+            (None, literal.rows.clone(), literal.tag.clone())
+        );
+    }
+    let derived = "SELECT t.id FROM (SELECT d.id AS id FROM docs d JOIN docs e USING (id) \
+                   WHERE true) AS t";
+    for out in [simple(&mut s, derived), extended(&mut s, derived, &[])] {
+        assert_eq!(out.sqlstate.as_deref(), Some("42703"), "{out:?}");
+    }
+
+    let null_equality = "SELECT d.id FROM docs d JOIN docs e USING (id) WHERE d.lang = NULL";
+    for out in [
+        simple(&mut s, null_equality),
+        extended(&mut s, null_equality, &[]),
+    ] {
+        assert_eq!(out.sqlstate, None, "{out:?}");
+        assert_eq!(out.tag, "SELECT 0");
+    }
+}

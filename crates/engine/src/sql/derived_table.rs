@@ -848,10 +848,6 @@ fn resolve_level(
                     // 公開列名・relation の解決と既存の検証を通すための足場で、行は外側タプルごとに
                     // `sql::join::lateral` が配列セルから作る）。
                     let (column_tokens, offset, series) = if f.series {
-                        // 保存する本文には置けない（ビューの依存列挙は固定の拒否）。
-                        if mode == LateralBindMode::DependenciesOnly {
-                            return Err(lateral_series_unsupported());
-                        }
                         let (column, offset, series) = lateral_series_args(&r.body)?;
                         (column, offset, Some(series))
                     } else {

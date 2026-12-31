@@ -5001,6 +5001,17 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 記録先: `logical-dump.md` 第 15.6 節。
 - 依存・`unsafe`・公開 API・ダンプの形式・CI の変更なし。
 
+## Issue #4532: JOIN の `WHERE` の定数の項（SQL-67 ポインタ）
+
+- JOIN を持つ単一の `SELECT` の `WHERE` の最上位の `AND` の要素で、裸の `true` と `<列> = NULL` を受理する
+  （`sql/join/plan.rs` の `resolve_constant_words`。引用付きの語は列参照）。`true` は条件を除き、`= NULL` は束縛した
+  NULL と同じ葉にする。
+- クライアントの文を受ける入口だけが読む印を付ける（`sql/constant_words.rs`。他の文・保存した本体の内側は `42703`）。
+  3 語の名前の列・表の別名の有無は束縛段が行を読むのと同じ定義で判定する。
+- テスト: `sql_t40_up/sql4532_join_constants.rs`・`wire_sql/wire_sql4532_derived_join_params.rs`。PG17 照合:
+  `scripts/pg17_compare/array_upper_series/join_constants.scn`。
+- 記録先: `system-catalog-tenant-boundary.md`「P9 の実装（#4532）」。
+
 ## Issue #4660: scoped スレッドを作れないときの継続（CORE-3・SEARCH-4 ポインタ）
 
 - `Scope::spawn` を `std::thread::Builder::spawn_scoped` に置き換えた（`Scope::spawn` が内部で呼ぶのと
@@ -5097,7 +5108,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 文の種類ごとの扱いは網羅 `match` で決める。文を足すと、決めるまでコンパイルできない。
 - 占有の後の判定は残す。前の判定は許可の根拠にしない。
 - 何も変えずに成功する文も、占有を取らずに返す。
-- 残り（`LOCK TABLE`、`INSERT ... SELECT` などの中の `nextval`、文単位の暗黙 Tx、複数文の簡易クエリ）は #4675 で扱う。
+- `LOCK TABLE` に、モードごとの権限の検査を足した（占有の前後の両方で判定する）。ビューへの `LOCK` を受理し、本文が読む物は
+  ビューの所有者の権限で判定する。規則は PG 17.11 の実測に合わせた。
+- 残り（`INSERT ... SELECT` などの中の `nextval`、文単位の暗黙 Tx、複数文の簡易クエリ）は #4675 で扱う。
 - 記録先: [privilege-check-paths.md](privilege-check-paths.md)「占有の前の判定」、[explicit-transaction.md](explicit-transaction.md)
   「5. 上限」。
 - 依存・`unsafe`・公開 API・保存形式・CI の変更なし。
