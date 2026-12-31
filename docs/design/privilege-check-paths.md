@@ -174,7 +174,7 @@ SQL 表層のディスパッチは `EngineCore::execute_parsed_statement`（自�
 
 - `SELECT` の直後の `ALL`・`DISTINCT`、`DISTINCT ON (...)`、`SIMILAR` の直後の `TO`、`COLLATE`・`ILIKE`・`LIKE`・`NOT`・`OR`
 
-`FROM` 句が確定した後（`WHERE` など）と括弧の中の式は、比較としか読まない。
+`FROM` 句が確定した後、`WHERE`・`ORDER BY`・`LIMIT` の後、括弧の中の式は、比較としか読まない。
 
 - 試験で並べた形（文の種類 28 × 簡易・拡張の 2 経路 × 選択リスト・`CASE`・`FILTER`・`JOIN`・`WHERE`）では、受け付ける文の応答は
   普通の名前の列と同じで、選択リストの中の比較はどれも受け付けない（`comparisons_do_not_name_relations`）
@@ -226,11 +226,12 @@ PR #4695 より前は、上の表の「後で解析する本体」を集めず�
 | 範囲 | 同じテナントの表だけ。テナントの境界と行ポリシー（RLS）は、実行の段で別に適用していて、効いていた |
 | 影響する版 | crates.io で公開した 0.2.0 のクレートには含まれない（ロールの権限の検査と `search_path` の解決が入る前の版）。影響するのは、2026-11-02（#2864）から PR #4695 までの main のビルド。名前の解決の誤りは 2026-10-21（#2588）から |
 | 直した版 | PR #4695 を含む main。次に公開する版に入る |
-| 確かめ方 | `statements_check_tables_with_quoted_names`・`row_policies_apply_to_the_tables_inside_subqueries`（`sql40_read_target_collection.rs`）、`sql40_read_target_resolution.rs`、`relation_positions_of_select_lists_and_operators`（`sql/relation_name.rs`） |
+| 確かめ方 | `statements_check_tables_with_quoted_names`・`row_policies_apply_to_the_tables_inside_subqueries`（`sql40_read_target_collection.rs`）、`sql40_read_target_resolution.rs` |
 
 0.2.0 に含まれないことは、crates.io の 2 つのクレート（コミット `dc888f6ea` から作成）の中身で確かめた。リポジトリに版のタグは無い。
 
-影響する main のビルドで、ロールごとに `SELECT` を分けて運用していた場合は、直した版へ更新する。データや権限の設定の移行は要らない。
+2026-11-02（名前の解決の誤りは 2026-10-21）から PR #4695 までの main を自分でビルドし、ロールごとに `SELECT` を分けて運用している
+場合は、直した版へ更新する。データや権限の設定の移行は要らない。
 
 ### COPY（INSERT／SELECT 権限。#1969）
 

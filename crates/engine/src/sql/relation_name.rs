@@ -50,8 +50,9 @@ struct Level {
     /// `SELECT` の射影リスト内（`SELECT` 後〜この段の `FROM` 前）。射影の識別子（列 `"update"` と
     /// その別名 `AS x` 等）は構文語に見えても表参照を導かない。
     in_proj: bool,
-    /// `SELECT` の後、表参照と確定した `FROM` も、`FROM` より後の句（`WHERE` など）もまだ無い。この間だけ [`DistinctFrom::Ambiguous`] を表参照として扱う
-    /// （確定した後の `WHERE "all" IS DISTINCT FROM x` は、比較としか読めない）。
+    /// `SELECT` の後で真になり、表参照と確定した `FROM` か、`WHERE`・`ORDER`・`LIMIT` で偽に戻る。真の間だけ
+    /// [`DistinctFrom::Ambiguous`] を表参照として扱う（偽の間の `WHERE "all" IS DISTINCT FROM x` は、比較としか読めない）。
+    /// `FROM` の無い `SELECT ... HAVING` では真のまま残る。検査が増える側で、その文には参照できる列も無い。
     from_pending: bool,
     /// この段は `DISTINCT ON (...)` の括弧の中。
     distinct_on: bool,
