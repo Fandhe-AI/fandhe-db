@@ -960,6 +960,12 @@ username・空要素・重複要素・フラグの重複指定はいずれも fa
 `docs/design/sql-create-table.md`・`docs/design/drop-table.md`・
 `docs/design/create-view.md`・`docs/design/index-ddl-declaration.md` 参照）。
 
+**ここには、サーバー全体を任せられる人だけを列挙してください。** 表は全テナントで共有するため、制約と索引の
+作成・型の変更などの DDL は、別のテナントの行を含む既存の全行を検査します。応答に行の値やテナント名は
+含みませんが、成功するか失敗するかは別のテナントのデータによって変わります。特定のテナントの担当者に DDL を
+任せる用途には向きません（設計の理由は `docs/design/alter-table-check-constraint.md` の D6 と
+「セキュリティ考慮事項」）。
+
 ここに列挙したユーザーが `SET ROLE` で別のロールに切り替えている間は、DDL 権限も表・列・SCHEMA・
 シーケンス・ビューの権限も切り替え先のロールで判定します（PostgreSQL 17 と同じ。Issue #4676）。
 `RESET ROLE`・`SET ROLE NONE` で元の権限に戻ります。DDL は `RESET ROLE` してから実行してください。
