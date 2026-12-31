@@ -142,7 +142,7 @@ Q SELECT id, s FROM ke4532 ORDER BY id
 Q MERGE INTO ke4532 AS t USING (SELECT a.id AS sid FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid WHERE a.s = NULL) AS s ON t.id = s.sid WHEN MATCHED THEN UPDATE SET s = 'm'
 Q SELECT id, s FROM ke4532 ORDER BY id
 Q DELETE FROM ke4532 USING (SELECT a.id AS sid FROM ka4532 AS a JOIN kb4532 AS b ON a.id = b.aid WHERE a.s = NULL) AS s WHERE ke4532.id = s.sid AND ke4532.id = 999
-# "null" という名前の列の裸の null。
+# "null" という名前の列がある表の裸の null（定数を読まず 42703）。
 Q CREATE TABLE kn4532 (id integer primary key, s text, "null" text)
 Q INSERT INTO kn4532 (id, s, "null") VALUES (1, 'x', 'x')
 Q SELECT q.id FROM kn4532 AS q JOIN ka4532 AS a ON a.id = q.id WHERE q.s = null ORDER BY 1
@@ -212,7 +212,7 @@ Q DELETE FROM kb4532 USING ka4532 AS a WHERE a.id = kb4532.aid AND a.id = 999 AN
 Q DELETE FROM kb4532 USING ka4532 AS a WHERE a.id = kb4532.aid AND a.id = 999 AND a.s = NULL
 Q MERGE INTO kb4532 AS t USING ka4532 AS a ON a.id = t.aid AND a.id = 999 AND true WHEN MATCHED THEN UPDATE SET s = 'm'
 Q SELECT * FROM kb4532 ORDER BY id
-# 引用付きの "true"・"null" は列名、裸の語は定数。
+# 3 語の列がある表: 引用付きの "true"・"null" は列名、定数の形は 42703。
 Q CREATE TABLE kq4532 (id integer primary key, "true" boolean, "null" text)
 Q INSERT INTO kq4532 (id, "true", "null") VALUES (1, false, 'x'), (2, true, 'y')
 Q SELECT q.id FROM kq4532 AS q JOIN ka4532 AS a ON a.id = q.id WHERE true ORDER BY q.id
@@ -316,7 +316,7 @@ S
 B s28p0 s28 10
 E s28p0
 S
-# 3 語の列がある表で、定数を含む条件を位置ごとに並べる（拒否か PG と同じ行）。
+# 3 語の列がある表で、定数を含む条件を位置ごとに並べる（定数の形は 42703）。
 Q CREATE TABLE kg4532 (id integer primary key, s text, "null" text, "true" boolean, "false" boolean)
 Q INSERT INTO kg4532 (id, s, "null", "true", "false") VALUES (1, 'x', 'x', false, true), (2, 'y', 'q', true, false)
 Q SELECT a.id FROM kg4532 AS a JOIN ka4532 AS b ON a.id = b.id WHERE true AND a.s = null ORDER BY a.id

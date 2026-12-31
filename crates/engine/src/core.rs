@@ -9959,9 +9959,6 @@ impl EngineCore {
         }
     }
 
-    /// [`Self::parse_tokens_in`] の本体（行ロック句を取り除いた後のトークン列を検証する）。
-    #[allow(clippy::too_many_arguments)]
-    // 名前解決後の表名の書き出し先（行ロック句つき SELECT 用）を足したため
     /// JOIN の定数の語を読むかを決める区間（`sql::constant_words`）。解析の参照記録を汚さない照会で、
     /// 最新のカタログと `BEGIN` 時点（`read_snap`）のどちらかに 3 語の列があれば読まない。
     pub(crate) fn constant_words_scope(
@@ -9988,6 +9985,9 @@ impl EngineCore {
         })
     }
 
+    /// [`Self::parse_tokens_in`] の本体（行ロック句を取り除いた後のトークン列を検証する）。
+    #[allow(clippy::too_many_arguments)]
+    // 名前解決後の表名の書き出し先（行ロック句つき SELECT 用）を足したため
     fn parse_tokens_in_impl(
         &self,
         tokens: Vec<crate::sql::lexer::Token>,
@@ -15517,17 +15517,33 @@ impl EngineCore {
         };
         #[cfg(test)]
         declare_stage_hook::fire(declare_stage_hook::DeclareStage::ReadSourceOpened);
+        // JOIN の定数の語を読むかは、検証と同じ読み取り源の列で決める（`sql::constant_words`）。
+        macro_rules! constant_words {
+            ($base:expr) => {
+                crate::sql::constant_words::enter(query, |name| {
+                    crate::sql::constant_words::relation_has_word_column(name, $base)
+                })
+            };
+        }
         let inner = match source_of(txn, outside_txn)? {
-            TxnReadSource::BeginSnapshot(snap) => crate::sql::cursor::validate_declare_inner(
-                query,
-                wrap!(&crate::catalog::ViewWriteSnapshot::over(snap)),
-                self.nesting_limits,
-            )?,
-            TxnReadSource::Writer(w) => crate::sql::cursor::validate_declare_inner(
-                query,
-                wrap!(&crate::catalog::ViewWriteSnapshot::over(w)),
-                self.nesting_limits,
-            )?,
+            TxnReadSource::BeginSnapshot(snap) => {
+                let base = crate::catalog::ViewWriteSnapshot::over(snap);
+                let _constant_words = constant_words!(&base);
+                crate::sql::cursor::validate_declare_inner(
+                    query,
+                    wrap!(&base),
+                    self.nesting_limits,
+                )?
+            }
+            TxnReadSource::Writer(w) => {
+                let base = crate::catalog::ViewWriteSnapshot::over(w);
+                let _constant_words = constant_words!(&base);
+                crate::sql::cursor::validate_declare_inner(
+                    query,
+                    wrap!(&base),
+                    self.nesting_limits,
+                )?
+            }
             TxnReadSource::Committed => {
                 let read_txn =
                     committed_read
@@ -15535,9 +15551,11 @@ impl EngineCore {
                         .ok_or_else(|| SqlSurfaceError::Internal {
                             detail: "internal error".to_string(),
                         })?;
+                let base = crate::catalog::ViewWriteSnapshot::over(read_txn);
+                let _constant_words = constant_words!(&base);
                 crate::sql::cursor::validate_declare_inner(
                     query,
-                    wrap!(&crate::catalog::ViewWriteSnapshot::over(read_txn)),
+                    wrap!(&base),
                     self.nesting_limits,
                 )?
             }

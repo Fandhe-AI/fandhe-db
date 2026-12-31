@@ -300,6 +300,33 @@ fn statements_without_word_columns_keep_reading_constants() {
     }
 }
 
+/// カーソル・`INSERT ... SELECT`・同じトランザクションで足した列。
+#[test]
+fn statements_validated_at_execution_follow_the_same_rule() {
+    let (core, _g) = world("sql4532-const-exec");
+    let mut session = session_for("alice");
+    session.allow_ddl();
+    let mut txn = core.new_session_transaction();
+    let mut step =
+        |sql: &str| verdict(&core.execute_sql_in_txn(&ctx("alice"), &mut session, &mut txn, sql));
+    let select = "SELECT a.id FROM ka AS a JOIN kb AS b ON a.id = b.aid WHERE a.s = NULL";
+    for sql in [
+        "CREATE TABLE kt (id BIGINT PRIMARY KEY)".to_string(),
+        format!("INSERT INTO kt (id) {select}"),
+        "BEGIN".to_string(),
+        format!("DECLARE c1 CURSOR FOR {select}"),
+    ] {
+        let out = step(&sql);
+        assert!(!out.contains('|'), "{sql}: {out}");
+    }
+    let fetched = step("FETCH ALL FROM c1");
+    assert!(fetched.ends_with("rows: [] })"), "{fetched}");
+    let out = step("ALTER TABLE ka ADD COLUMN \"null\" TEXT");
+    assert!(!out.contains('|'), "{out}");
+    let out = step(&format!("DECLARE c2 CURSOR FOR {select}"));
+    assert!(out.starts_with("42703|"), "{out}");
+}
+
 /// ビューの公開する列、列の別名の並びに 3 語がある文は、定数を読まない。
 #[test]
 fn view_columns_and_column_lists_naming_the_words_reject_constants() {

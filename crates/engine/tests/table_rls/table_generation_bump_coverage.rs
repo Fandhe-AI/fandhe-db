@@ -386,10 +386,10 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // 表を作る経路の世代 bump は実行本体（`create_table_as_body`）が同じ write txn 内で commit の前に済ませている。
     // `Nothing`（`IF NOT EXISTS` の no-op）は commit せず破棄する。`operation_id` の台帳だけを記録する commit は
     // 表の中身・定義を変えないため世代 bump は不要。
-    ("core/ctas_exec.rs", 221),
+    ("core/ctas_exec.rs", 223),
     // 同ファイルの 2 件目は `#[cfg(test)]` 内で、本体を呼んだ共有 write txn を commit して可視性を確かめるだけの呼び出し。
     // 世代 bump は本体が同じ txn 内で済ませており、ここで追加の bump は不要。
-    ("core/ctas_exec.rs", 801),
+    ("core/ctas_exec.rs", 803),
     // Issue #3193（ビューへの INSTEAD OF ROW トリガ）: `core/view_instead_of.rs` の autocommit 腕の commit。
     // ビューは行ストア・世代を持たないため bump しない。トリガ本体が書いた表（1 つ以上書いたときだけ commit
     // する）の世代は、本体の書き込み経路（`TriggerWriteHandle` 経由の既存の INSERT／UPDATE／DELETE）が同じ
