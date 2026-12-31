@@ -14,6 +14,7 @@ use engine::policy::PolicyContext;
 use engine::recovery::required_op_id::OperationId;
 use engine::row_codec::Value;
 use engine::sql::allowlist::SqlSurfaceError;
+use engine::sql::exec::Cell;
 use engine::sql::mode::SessionState;
 use engine::sql::transaction::{SessionTransaction, TransactionLimits};
 use engine::sql::SqlOutcome;
@@ -24,6 +25,8 @@ const T2: &str = "tenant-b";
 /// 隠れた行がポリシーの式・利用者の式を失敗させる値と、失敗させない対照の値。
 const POISON: i32 = 2_000_000_000;
 const HARMLESS: i32 = 7;
+const LARGE_ROWS: u64 = 1_500;
+const LARGE_HIDDEN: u64 = 500;
 
 fn ctx(tenant: &str) -> PolicyContext {
     PolicyContext::with_visibilities(tenant, [Visibility::Public, Visibility::Private])
@@ -58,9 +61,38 @@ fn shown(r: Result<SqlOutcome, SqlSurfaceError>) -> String {
     }
 }
 
-/// 表 `docs` に可視の行 1〜4・ポリシーが隠す行 5〜6（`a` が `hidden`）を、表 `other` に 1〜6 を持つデータベース。
-/// 別テナントの行の `a` も `hidden` にする。`hnsw` なら索引を使うベクトル検索のエンジンで開く。
-fn world(label: &str, hidden: i32, policies: &[&str], hnsw: bool) -> (EngineCore, CleanupGuard) {
+/// `docs` の 1 行。`x` は埋め込みの 2 つ目の成分（1 つ目は 1.0）。
+struct Doc<'a> {
+    tenant: &'a str,
+    id: u64,
+    owner: &'a str,
+    team: i32,
+    a: i32,
+    x: f32,
+}
+
+fn insert(storage: &Storage, d: &Doc<'_>) {
+    engine::tenant::insert_typed_row(
+        storage,
+        "docs",
+        &ctx(d.tenant),
+        d.id,
+        Visibility::Private,
+        &[
+            Value::Vector(vec![1.0, d.x]),
+            Value::Text(d.owner.to_string()),
+            Value::Integer(d.team),
+            Value::Integer(d.a),
+            Value::Text(format!("k{}", d.id % 2)),
+            Value::Json(r#"{"t":1}"#.to_string()),
+        ],
+        &OperationId::parse(&format!("seed-{}-{}", d.tenant, d.id)).expect("op id"),
+    )
+    .expect("seed row");
+}
+
+/// 空の表 `docs` を持つストレージ。
+fn docs_storage(label: &str) -> (Storage, CleanupGuard) {
     let path = unique_db_path(label);
     let guard = CleanupGuard(path.clone());
     let storage = Storage::open(&path).expect("open storage");
@@ -77,36 +109,46 @@ fn world(label: &str, hidden: i32, policies: &[&str], hnsw: bool) -> (EngineCore
             ],
         ))
         .expect("create docs");
-    let insert = |tenant: &str, id: u64, owner: &str, team: i32, a: i32| {
-        engine::tenant::insert_typed_row(
-            &storage,
-            "docs",
-            &ctx(tenant),
-            id,
-            Visibility::Private,
-            &[
-                Value::Vector(vec![1.0, id as f32 * 0.1]),
-                Value::Text(owner.to_string()),
-                Value::Integer(team),
-                Value::Integer(a),
-                Value::Text(format!("k{}", id % 2)),
-                Value::Json(r#"{"t":1}"#.to_string()),
-            ],
-            &OperationId::parse(&format!("seed-{tenant}-{id}")).expect("op id"),
-        )
-        .expect("seed row");
+    (storage, guard)
+}
+
+/// 宣言した二次索引・式索引・部分索引と、ベクトル検索の HNSW を使うエンジン。
+fn hnsw_engine(storage: Storage) -> EngineCore {
+    let kind = engine::search_engine::hnsw_kind(engine::hnsw::HnswParams::default())
+        .expect("valid hnsw params");
+    EngineCore::from_storage_with_engine(storage, kind)
+}
+
+fn enable_policies(core: &EngineCore, policies: &[&str]) {
+    for p in policies {
+        ok(core, T1, p);
+    }
+    ok(core, T1, "ALTER TABLE docs ENABLE ROW LEVEL SECURITY");
+    ok(core, T1, "ALTER TABLE docs FORCE ROW LEVEL SECURITY");
+}
+
+/// 表 `docs` に可視の行 1〜4・ポリシーが隠す行 5〜6（`a` が `hidden`）を、表 `other` に 1〜6 を持つデータベース。
+/// 別テナントの行の `a` も `hidden` にする。`hnsw` なら [`hnsw_engine`] で開く（二次索引を使う。行数が下限に
+/// 届かないので、ベクトル検索は HNSW を通らない。それは [`large_world`] で確かめる）。
+fn world(label: &str, hidden: i32, policies: &[&str], hnsw: bool) -> (EngineCore, CleanupGuard) {
+    let (storage, guard) = docs_storage(label);
+    let doc = |tenant, id, owner, team, a| Doc {
+        tenant,
+        id,
+        owner,
+        team,
+        a,
+        x: id as f32 * 0.1,
     };
     for id in 1..=4 {
-        insert(T1, id, "me", 7, id as i32);
+        insert(&storage, &doc(T1, id, "me", 7, id as i32));
     }
     for id in 5..=6 {
-        insert(T1, id, "other", 8, hidden);
-        insert(T2, id + 10, "me", 7, hidden);
+        insert(&storage, &doc(T1, id, "other", 8, hidden));
+        insert(&storage, &doc(T2, id + 10, "me", 7, hidden));
     }
     let core = if hnsw {
-        let kind = engine::search_engine::hnsw_kind(engine::hnsw::HnswParams::default())
-            .expect("valid hnsw params");
-        EngineCore::from_storage_with_engine(storage, kind)
+        hnsw_engine(storage)
     } else {
         EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
     };
@@ -122,17 +164,42 @@ fn world(label: &str, hidden: i32, policies: &[&str], hnsw: bool) -> (EngineCore
     ] {
         ok(&core, T1, sql);
     }
-    for p in policies {
-        ok(&core, T1, p);
-    }
-    ok(&core, T1, "ALTER TABLE docs ENABLE ROW LEVEL SECURITY");
-    ok(&core, T1, "ALTER TABLE docs FORCE ROW LEVEL SECURITY");
+    enable_policies(&core, policies);
     (core, guard)
+}
+
+/// HNSW の索引を作る行数（1,024 行以上）の `docs`。問い合わせに近い側の 1〜[`LARGE_HIDDEN`] をポリシーが隠し、その `a` を
+/// `hidden` にする。構築が並列になると run ごとにグラフの形が変わるので、並列にならない行数にする。
+fn large_world(label: &str, hidden: i32) -> (EngineCore, CleanupGuard) {
+    assert_eq!(
+        engine::parallel_search::expected_thread_count(LARGE_ROWS as usize),
+        1
+    );
+    let (storage, guard) = docs_storage(label);
+    for id in 1..=LARGE_ROWS {
+        let (owner, team, a) = if id <= LARGE_HIDDEN {
+            ("other", 8, hidden)
+        } else {
+            ("me", 7, 1)
+        };
+        insert(
+            &storage,
+            &Doc {
+                tenant: T1,
+                id,
+                owner,
+                team,
+                a,
+                x: id as f32 * 0.0013,
+            },
+        );
+    }
+    (hnsw_engine(storage), guard)
 }
 
 /// 読み取りの経路。`{c}` は利用者の条件、`{x}` は利用者の式（どちらも隠れた行では失敗する）に置き換える。
 const READS: &[&str] = &[
-    // 全走査・点取得・二次索引・複合索引・式索引・部分索引・GIN。
+    // 走査と GIN（ほかの索引を使う文は INDEX_READS）。
     "SELECT id, a FROM docs WHERE {c}",
     "SELECT id, {x} FROM docs ORDER BY id",
     "SELECT id FROM docs ORDER BY {x}, id",
@@ -174,6 +241,35 @@ const READS: &[&str] = &[
     "SELECT id FROM docs ORDER BY HYBRID(embedding, '[1.0,0.5]', k, 'k1') LIMIT 3",
     "SELECT id FROM docs WHERE {c} ORDER BY HYBRID(embedding, '[1.0,0.5]', k, 'k1') LIMIT 3",
     "SELECT id, ts_headline(k, 'k1') FROM docs WHERE {c} ORDER BY id",
+];
+
+/// 索引を使う読み取りの経路と、`EXPLAIN` の `scalar_plan:`（[`hnsw_engine`] で開いたとき）。`GIN` のほかは、距離順の
+/// 検索だけが宣言した索引を使う。
+const INDEX_READS: &[(&str, &str)] = &[
+    (
+        "SELECT id FROM docs WHERE id > 3 ORDER BY embedding <=> '[1.0,0.5]' LIMIT 3",
+        "index_id_range",
+    ),
+    (
+        "SELECT id, {x} FROM docs WHERE k = 'k1' ORDER BY embedding <=> '[1.0,0.5]' LIMIT 3",
+        "index_equality index=docs_k",
+    ),
+    (
+        "SELECT id FROM docs WHERE k = 'k1' AND team > 6 ORDER BY embedding <=> '[1.0,0.5]' LIMIT 3",
+        "index_conjunction index=docs_kt",
+    ),
+    (
+        "SELECT id FROM docs WHERE team % 5 >= 2 ORDER BY embedding <=> '[1.0,0.5]' LIMIT 3",
+        "index_typed_range index=docs_e",
+    ),
+    (
+        "SELECT id FROM docs WHERE k = 'k1' AND team > 0 AND {c} ORDER BY embedding <=> '[1.0,0.5]' LIMIT 3",
+        "index_partial index=docs_p",
+    ),
+    (
+        "SELECT id FROM docs WHERE tags @> '{\"t\": 1}' AND {c}",
+        "index_gin index=docs_g",
+    ),
 ];
 
 /// 書き込みの経路（既存行の選択）。`{op}` は操作 ID。
@@ -322,7 +418,7 @@ fn hidden_rows_never_raise_errors_on_any_path() {
             let (control, _g2) = world(&format!("hre-c-{n}-{hnsw}"), HARMLESS, policies, hnsw);
             // SELECT の層だけが失敗する組は、読み取りでは隠れる行が無く、比べる相手にならない。
             if !label.starts_with("SELECT の層") {
-                for sql in READS {
+                for sql in READS.iter().chain(INDEX_READS.iter().map(|(sql, _)| sql)) {
                     let sql = fill(sql, "");
                     // 2 回目はキャッシュを使う経路に入りうる。
                     for round in 0..2 {
@@ -370,4 +466,102 @@ fn hidden_rows_never_raise_errors_on_any_path() {
         failures.join("\n")
     );
     assert!(nonempty > 1000, "most reads must return rows: {nonempty}");
+}
+
+fn explain(core: &EngineCore, sql: &str) -> Vec<String> {
+    match run(core, T1, &format!("EXPLAIN {sql}")) {
+        Ok(SqlOutcome::Explain(r)) => r
+            .rows
+            .iter()
+            .map(|row| match row.cells.first() {
+                Some(Cell::Text(line)) => line.clone(),
+                other => panic!("expected a text cell, got {other:?}"),
+            })
+            .collect(),
+        other => panic!("{sql}: {other:?}"),
+    }
+}
+
+/// [`INDEX_READS`] が、ポリシーのある表でも宣言した索引を実際に使うこと（結果は
+/// [`hidden_rows_never_raise_errors_on_any_path`] が確かめる）。
+#[test]
+fn hidden_row_reads_go_through_the_declared_indexes() {
+    let (core, _g) = world("hre-plans", POISON, POLICY_SETS[1].1, true);
+    for (sql, plan) in INDEX_READS {
+        let sql = fill(sql, "");
+        let lines = explain(&core, &sql);
+        assert!(
+            lines.contains(&format!("scalar_plan: {plan}")),
+            "{sql}: {lines:?}"
+        );
+    }
+}
+
+/// 宣言した主キーの点取得でも、隠れた行は存在しない行と同じ応答になること。
+#[test]
+fn hidden_rows_never_raise_errors_through_the_primary_key() {
+    let (core, _g) = world("hre-pk", POISON, &[], false);
+    for sql in [
+        "CREATE TABLE keyed (id INT PRIMARY KEY, owner TEXT, a INT)",
+        "INSERT INTO keyed VALUES (1, 'me', 1), (5, 'other', 2000000000)",
+        "CREATE POLICY p ON keyed USING (a + 200000000 > 0 AND owner = 'me')",
+        "ALTER TABLE keyed ENABLE ROW LEVEL SECURITY",
+        "ALTER TABLE keyed FORCE ROW LEVEL SECURITY",
+    ] {
+        ok(&core, T1, sql);
+    }
+    let point = |id: u64| format!("SELECT id, a FROM keyed WHERE id = {id}");
+    let lines = explain(&core, &point(5));
+    assert!(
+        lines.contains(&"scalar_plan: index_primary_key".to_string()),
+        "{lines:?}"
+    );
+    let missing = shown(run(&core, T1, &point(6)));
+    assert_eq!(missing, "rows []");
+    assert_eq!(shown(run(&core, T1, &point(5))), missing);
+    assert!(shown(run(&core, T1, &point(1))).starts_with("rows [["));
+}
+
+/// HNSW の索引を実際に通る検索でも、隠れた行（問い合わせに近い側にある）の値が結果・応答に影響しないこと。
+#[test]
+fn hidden_rows_never_raise_errors_through_the_hnsw_index() {
+    let (poison, _g1) = large_world("hre-hnsw-p", POISON);
+    let (control, _g2) = large_world("hre-hnsw-c", HARMLESS);
+    let mut failures = Vec::new();
+    for (label, policies) in POLICY_SETS {
+        // SELECT の層だけが失敗する組は、読み取りでは隠れる行が無い。
+        if label.starts_with("SELECT の層") {
+            continue;
+        }
+        for core in [&poison, &control] {
+            enable_policies(core, policies);
+        }
+        let before = [&poison, &control].map(|c| c.hnsw_index_cache_stats().subset_searches);
+        for sql in [
+            "SELECT id FROM docs ORDER BY embedding <=> '[1.0,0.0]' LIMIT 5",
+            "SELECT id, {x} FROM docs WHERE {c} ORDER BY embedding <=> '[1.0,0.0]' LIMIT 5",
+            "SELECT id FROM docs WHERE {c} ORDER BY embedding <=> '[1.0,0.0]' LIMIT 5 HINT ORDER(DISTANCE, SCALAR, RLS)",
+            "SELECT id FROM docs WHERE {c} ORDER BY HYBRID(embedding, '[1.0,0.0]', k, 'k1') LIMIT 5",
+        ] {
+            let sql = fill(sql, "");
+            // 1 回目で索引を作り、2 回目は作った索引を使う。
+            for round in 0..2 {
+                let got = shown(run(&poison, T1, &sql));
+                let want = shown(run(&control, T1, &sql));
+                let what = format!("{label}: {sql} ({round})");
+                assert!(got.matches('[').count() > 5, "{what}: {got}");
+                compare(&mut failures, &what, got, want);
+            }
+        }
+        for (core, before) in [&poison, &control].into_iter().zip(before) {
+            let stats = core.hnsw_index_cache_stats();
+            assert!(stats.subset_searches > before, "{label}: {stats:?}");
+        }
+        for core in [&poison, &control] {
+            for name in ["p", "r", "r1", "r2", "s", "u", "d"] {
+                ok(core, T1, &format!("DROP POLICY IF EXISTS {name} ON docs"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
