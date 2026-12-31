@@ -263,6 +263,50 @@ fn view_bodies_are_checked_as_the_view_owner() {
     expect("ACCESS EXCLUSIVE", "ok", "owner has UPDATE");
     as_role(&core, "own", "REVOKE ALL ON other FROM vown");
     expect("ACCESS SHARE", "42501", "owner has nothing");
+
+    // `FROM` に関数を置く本文・`CROSS JOIN`: 表の名前だけを判定し、関数の名前は対象にしない。
+    as_role(
+        &core,
+        "own",
+        "CREATE TABLE arrs (id INT PRIMARY KEY, arr INT[])",
+    );
+    let functions = [
+        (
+            "f_series",
+            "SELECT a.id FROM arrs a, LATERAL generate_series(1, array_upper(a.arr, 1)) AS s(r) \
+             LIMIT 5",
+        ),
+        (
+            "f_unnest",
+            "SELECT a.id, u.v FROM arrs a, LATERAL unnest(a.arr) AS u(v) LIMIT 5",
+        ),
+        (
+            "f_lateral_unnest",
+            "SELECT a.id, b.n FROM arrs a, LATERAL (SELECT n FROM t y WHERE y.id = a.id \
+             ORDER BY n LIMIT 2) b, LATERAL unnest(a.arr) AS u(v) LIMIT 5",
+        ),
+        ("f_cross", "SELECT t.id FROM t CROSS JOIN arrs LIMIT 5"),
+        ("f_comma", "SELECT t.id FROM t, arrs LIMIT 5"),
+    ];
+    let mut got = Vec::new();
+    for owner in ["own", "vown"] {
+        as_role(&core, "own", "GRANT SELECT ON arrs TO vown");
+        for (name, body) in functions {
+            let view = format!("{owner}_{name}");
+            as_role(&core, owner, &format!("CREATE VIEW {view} AS {body}"));
+            as_role(&core, owner, &format!("GRANT ALL ON {view} TO nobody"));
+        }
+        as_role(&core, "own", "REVOKE ALL ON arrs FROM vown");
+        let want = if owner == "own" { "ok" } else { "42501" };
+        for (name, _) in functions {
+            let sql = format!("LOCK TABLE {owner}_{name}");
+            let answer = lock_as(&core, "nobody", &sql);
+            if answer != want {
+                got.push(format!("{sql}: got {answer}, want {want}"));
+            }
+        }
+    }
+    assert!(got.is_empty(), "{got:#?}");
 }
 
 /// 所有者の記録が無いビュー（束縛の無い運用者が作った・ほかのテナントが作った）は、ビュー自身だけを判定する。ビューの
