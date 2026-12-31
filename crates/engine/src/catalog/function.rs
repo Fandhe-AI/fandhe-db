@@ -27,6 +27,7 @@ use crate::storage::read_source::ReadSource;
 
 use super::privilege::owner::OwnerGate;
 use super::privilege::PrivilegeObject;
+use super::txn_target::{CatalogStage, CatalogTarget};
 use crate::storage::MAX_TENANT_ID_LEN;
 
 use super::{
@@ -980,12 +981,12 @@ fn remove_function_in_txn(
 /// `scope` の関数 `function_key` を参照する標準形の関数があれば `DependentObjectsStillExist`（`2BP01`）。
 /// `CASCADE` でも同じ（連鎖削除は未対応。依存元を黙って消さず fail-closed。Issue #2219 の既知の差）。
 /// 文言は削除対象の関数キーだけで、依存元の関数名を含めない。
-fn reject_dependent_functions(
-    write_txn: &redb::WriteTransaction,
+fn reject_dependent_functions<R: ReadSource>(
+    src: &R,
     scope: &str,
     function_key: &str,
 ) -> Result<()> {
-    if super::function_dependency::function_has_dependents_in_txn(write_txn, scope, function_key)? {
+    if super::function_dependency::function_has_dependents_in_txn(src, scope, function_key)? {
         return Err(CatalogError::DependentObjectsStillExist(
             function_key.to_string(),
         ));
@@ -1028,19 +1029,19 @@ fn verify_dependencies_in_txn(
 /// SQL-66 (3)・Issue #1917）。`DROP FUNCTION` の削除と同じ write txn で判定する。
 /// 文言は固定の関数キーのみで、トリガ名・対象表・他テナントの情報を含めない。
 fn resolve_dependent_triggers(
-    write_txn: &redb::WriteTransaction,
+    stage: &CatalogStage<'_>,
     scope: &str,
     function_key: &str,
     cascade: bool,
 ) -> Result<()> {
     if cascade {
         return super::trigger::remove_triggers_referencing_function_in_txn(
-            write_txn,
+            stage.writer()?,
             scope,
             function_key,
         );
     }
-    if super::trigger::triggers_referencing_function_in_txn(write_txn, scope, function_key)? {
+    if super::trigger::triggers_referencing_function_in_txn(stage, scope, function_key)? {
         return Err(CatalogError::DependentObjectsStillExist(
             function_key.to_string(),
         ));
@@ -1509,7 +1510,7 @@ impl Storage {
         matcher: impl Fn(&FunctionDef) -> Result<bool>,
     ) -> Result<bool> {
         let removed = self.drop_function_matching_gated_in(
-            None,
+            CatalogTarget::Own,
             scope,
             function_key,
             cascade,
@@ -1523,12 +1524,12 @@ impl Storage {
         Ok(removed)
     }
 
-    /// [`Self::drop_function_matching_gated`] の書き込み先を選べる版。`target` が `Some` なら明示 Tx の共有
-    /// write txn の上で実行し commit しない。関数の世代は進めない（呼び出し元が commit 成功後にだけ進める。
-    /// SQL-80・Issue #3316。`SessionTransaction::mark_function_written`）。
+    /// [`Self::drop_function_matching_gated`] の実行先を選べる版（[`CatalogTarget`]）。明示 Tx の共有
+    /// write txn では commit しない。占有の前の事前判定にも同じ本体を使う（Issue #4675）。関数の世代は
+    /// 進めない（呼び出し元が commit 成功後にだけ進める。SQL-80・Issue #3316。`SessionTransaction::mark_function_written`）。
     pub(crate) fn drop_function_matching_gated_in(
         &self,
-        target: Option<&redb::WriteTransaction>,
+        target: CatalogTarget<'_>,
         scope: &str,
         function_key: &str,
         cascade: bool,
@@ -1537,19 +1538,19 @@ impl Storage {
     ) -> Result<bool> {
         validate_scope(scope)?;
         let key = normalize_key(function_key)?;
-        self.run_catalog_write(target, |write_txn| {
-            let found = list_in_txn(write_txn, scope, Some(&key))?;
+        self.run_catalog_stage(target, |stage| {
+            let found = list_in_txn(stage, scope, Some(&key))?;
             let [def] = found.as_slice() else {
                 return Ok((false, false));
             };
             if !matcher(def)? {
                 return Ok((false, false));
             }
-            gate.check(write_txn, scope, &PrivilegeObject::Function(def.id))?;
+            gate.check(stage, scope, &PrivilegeObject::Function(def.id))?;
             let sig = arg_signature(&def.params)?;
-            resolve_dependent_triggers(write_txn, scope, &key, cascade)?;
-            reject_dependent_functions(write_txn, scope, &key)?;
-            if !remove_function_in_txn(write_txn, scope, &key, &sig)? {
+            resolve_dependent_triggers(stage, scope, &key, cascade)?;
+            reject_dependent_functions(stage, scope, &key)?;
+            if !remove_function_in_txn(stage.writer()?, scope, &key, &sig)? {
                 return Ok((false, false));
             }
             Ok((true, true))
@@ -1578,7 +1579,13 @@ impl Storage {
         cascade: bool,
         gate: OwnerGate,
     ) -> Result<Option<String>> {
-        let sig = self.drop_function_by_name_gated_in(None, scope, function_key, cascade, gate)?;
+        let sig = self.drop_function_by_name_gated_in(
+            CatalogTarget::Own,
+            scope,
+            function_key,
+            cascade,
+            gate,
+        )?;
         if sig.is_some() {
             // commit 成功後にだけ世代を進める（他セッションの refresh が検知する。SQL-66・#1921）。
             self.bump_function_generation(scope);
@@ -1590,7 +1597,7 @@ impl Storage {
     /// [`Self::drop_function_matching_gated_in`] と同じ）。
     pub(crate) fn drop_function_by_name_gated_in(
         &self,
-        target: Option<&redb::WriteTransaction>,
+        target: CatalogTarget<'_>,
         scope: &str,
         function_key: &str,
         cascade: bool,
@@ -1598,12 +1605,12 @@ impl Storage {
     ) -> Result<Option<String>> {
         validate_scope(scope)?;
         let key = normalize_key(function_key)?;
-        self.run_catalog_write(target, |write_txn| {
-            let found = list_in_txn(write_txn, scope, Some(&key))?;
+        self.run_catalog_stage(target, |stage| {
+            let found = list_in_txn(stage, scope, Some(&key))?;
             let sig = match found.as_slice() {
                 [] => return Ok((None, false)),
                 [one] => {
-                    gate.check(write_txn, scope, &PrivilegeObject::Function(one.id))?;
+                    gate.check(stage, scope, &PrivilegeObject::Function(one.id))?;
                     arg_signature(&one.params)?
                 }
                 _ => {
@@ -1612,9 +1619,9 @@ impl Storage {
                     ));
                 }
             };
-            resolve_dependent_triggers(write_txn, scope, &key, cascade)?;
-            reject_dependent_functions(write_txn, scope, &key)?;
-            if !remove_function_in_txn(write_txn, scope, &key, &sig)? {
+            resolve_dependent_triggers(stage, scope, &key, cascade)?;
+            reject_dependent_functions(stage, scope, &key)?;
+            if !remove_function_in_txn(stage.writer()?, scope, &key, &sig)? {
                 return Ok((None, false));
             }
             Ok((Some(sig), true))

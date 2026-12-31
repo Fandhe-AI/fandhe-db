@@ -25,6 +25,7 @@ use crate::sql::allowlist::AlterOwnerKind;
 use super::super::role::{
     get_role_by_id_in_txn, get_role_in_txn, role_can_set_in_txn, validate_tenant,
 };
+use super::super::txn_target::CatalogTarget;
 use super::super::{CatalogError, Storage};
 use super::apply::{relation_kind, AclChangeError, RelKind};
 use super::owner::{is_owner_in_txn, owner_of_in_txn, set_owner_in_txn};
@@ -151,16 +152,24 @@ impl Storage {
         operator: bool,
         new_owner: NewOwnerRef<'_>,
     ) -> Result<(), AclChangeError> {
-        self.alter_object_owner_in(None, tenant, kind, name, actor, operator, new_owner)
-            .map(|_| ())
+        self.alter_object_owner_in(
+            CatalogTarget::Own,
+            tenant,
+            kind,
+            name,
+            actor,
+            operator,
+            new_owner,
+        )
+        .map(|_| ())
     }
 
-    /// [`Self::alter_object_owner`] の書き込み先を選べる版（`target` が `Some` なら明示 Tx の共有 write txn の
-    /// 上で実行し commit しない）。戻り値は所有者を実際に変えたか（SQL-80・Issue #3316）。
+    /// [`Self::alter_object_owner`] の実行先を選べる版（[`CatalogTarget`]。明示 Tx の共有 write txn では commit しない。
+    /// 占有の前の事前判定にも同じ本体を使う。Issue #4675）。戻り値は所有者を実際に変えたか（SQL-80・Issue #3316）。
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn alter_object_owner_in(
         &self,
-        target: Option<&redb::WriteTransaction>,
+        target: CatalogTarget<'_>,
         tenant: &str,
         kind: AlterOwnerKind,
         name: &str,
@@ -172,20 +181,20 @@ impl Storage {
         if actor == 0 {
             return Err(AclChangeError::PermissionDenied);
         }
-        self.run_catalog_write(target, |write_txn| {
+        self.run_catalog_stage(target, |stage| {
             // 束縛ロールの現存（DROP 済みの古い束縛で変更しない）。
-            if get_role_by_id_in_txn(write_txn, tenant, actor)?.is_none() {
+            if get_role_by_id_in_txn(stage, tenant, actor)?.is_none() {
                 return Err(AclChangeError::PermissionDenied);
             }
             // 1. 対象（自テナント内で解決する。SCHEMA の不在・他テナントは同じ `SchemaNotFound`）。
             let (object, schema_of_relation, bump_key) = match kind {
                 AlterOwnerKind::Schema => {
-                    let id = crate::catalog::namespace::schema_id_in_txn(write_txn, tenant, name)?
+                    let id = crate::catalog::namespace::schema_id_in_txn(stage, tenant, name)?
                         .ok_or_else(|| AclChangeError::SchemaNotFound(name.to_string()))?;
                     (PrivilegeObject::Schema(id), None, None)
                 }
                 AlterOwnerKind::Table | AlterOwnerKind::View | AlterOwnerKind::MaterializedView => {
-                    let actual = relation_kind(write_txn, tenant, name)?;
+                    let actual = relation_kind(stage, tenant, name)?;
                     let matches = match kind {
                         AlterOwnerKind::Table => true,
                         AlterOwnerKind::View => actual == RelKind::View,
@@ -210,11 +219,11 @@ impl Storage {
             };
             // 2. 新しい所有者（自テナントのカタログだけから解決。不在・他テナントは同じ `GranteeNotFound`）。
             let new_owner_id = match new_owner {
-                NewOwnerRef::Name(n) => get_role_in_txn(write_txn, tenant, n)?
+                NewOwnerRef::Name(n) => get_role_in_txn(stage, tenant, n)?
                     .map(|r| r.id)
                     .ok_or_else(|| AclChangeError::GranteeNotFound(n.to_string()))?,
                 NewOwnerRef::Id(id) => {
-                    if get_role_by_id_in_txn(write_txn, tenant, id)?.is_none() {
+                    if get_role_by_id_in_txn(stage, tenant, id)?.is_none() {
                         return Err(AclChangeError::PermissionDenied);
                     }
                     id
@@ -222,25 +231,25 @@ impl Storage {
             };
             // 3. 実行者の判定。
             if !operator {
-                if !is_owner_in_txn(write_txn, tenant, &object, actor)? {
+                if !is_owner_in_txn(stage, tenant, &object, actor)? {
                     return Err(AclChangeError::PermissionDenied);
                 }
-                if !role_can_set_in_txn(write_txn, tenant, actor, new_owner_id)? {
+                if !role_can_set_in_txn(stage, tenant, actor, new_owner_id)? {
                     return Err(AclChangeError::PermissionDenied);
                 }
                 if let Some(schema_id) = schema_of_relation {
-                    let bits =
-                        schema_privileges_in_txn(write_txn, tenant, schema_id, &[new_owner_id])?;
+                    let bits = schema_privileges_in_txn(stage, tenant, schema_id, &[new_owner_id])?;
                     if bits & PRIV_CREATE == 0 {
                         return Err(AclChangeError::PermissionDenied);
                     }
                 }
             }
             // 4. 書き込み。
-            let old_owner = owner_of_in_txn(write_txn, tenant, &object)?;
+            let old_owner = owner_of_in_txn(stage, tenant, &object)?;
             if old_owner == Some(new_owner_id) {
                 return Ok((false, false));
             }
+            let write_txn = stage.writer()?;
             set_owner_in_txn(write_txn, tenant, &object, new_owner_id)?;
             if let Some(old) = old_owner {
                 for o in acl_objects_of(write_txn, tenant, &object)? {

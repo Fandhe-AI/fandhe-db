@@ -14,6 +14,7 @@
 //! ロール ID・所有者の情報を含めない。
 
 use crate::catalog::privilege::NewOwnerRef;
+use crate::catalog::txn_target::CatalogTarget;
 use crate::sql::allowlist::{AlterOwnerKind, RoleSpec, SqlSurfaceError, ValidatedAlterOwner};
 use crate::sql::mode::SessionState;
 use crate::storage::Storage;
@@ -38,14 +39,14 @@ pub(crate) fn execute_alter_owner(
     session: &SessionState,
     stmt: &ValidatedAlterOwner,
 ) -> Result<AlterOwnerOutcome, SqlSurfaceError> {
-    execute_alter_owner_in(storage, None, tenant_id, session, stmt).map(|(o, _)| o)
+    execute_alter_owner_in(storage, CatalogTarget::Own, tenant_id, session, stmt).map(|(o, _)| o)
 }
 
 /// [`execute_alter_owner`] の書き込み先を選べる版。第 2 要素は所有者を実際に変えたか（変わらない指定は
 /// `false`。明示 Tx の呼び出し元が印を巻き戻すのに使う。SQL-80・Issue #3316）。
 pub(crate) fn execute_alter_owner_in(
     storage: &Storage,
-    target: Option<&redb::WriteTransaction>,
+    target: CatalogTarget<'_>,
     tenant_id: &str,
     session: &SessionState,
     stmt: &ValidatedAlterOwner,

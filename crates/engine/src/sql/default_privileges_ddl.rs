@@ -15,6 +15,7 @@
 
 use crate::catalog::privilege::default_acl::{DefaultAclKind, DefaultAclRequest};
 use crate::catalog::privilege::GranteeSpec;
+use crate::catalog::txn_target::CatalogTarget;
 use crate::sql::allowlist::{
     DefaultAclTarget, Grantee, SqlSurfaceError, ValidatedAlterDefaultPrivileges,
 };
@@ -41,7 +42,7 @@ pub(crate) fn execute_alter_default_privileges(
     session: &SessionState,
     stmt: &ValidatedAlterDefaultPrivileges,
 ) -> Result<AlterDefaultPrivilegesOutcome, SqlSurfaceError> {
-    execute_alter_default_privileges_in(storage, None, tenant_id, session, stmt)
+    execute_alter_default_privileges_in(storage, CatalogTarget::Own, tenant_id, session, stmt)
         .map(|(outcome, _)| outcome)
 }
 
@@ -49,7 +50,7 @@ pub(crate) fn execute_alter_default_privileges(
 /// [`crate::sql::grant_ddl::execute_grant_revoke_in`] と同じ。SQL-80・Issue #3316）。
 pub(crate) fn execute_alter_default_privileges_in(
     storage: &Storage,
-    target: Option<&redb::WriteTransaction>,
+    target: CatalogTarget<'_>,
     tenant_id: &str,
     session: &SessionState,
     stmt: &ValidatedAlterDefaultPrivileges,

@@ -277,6 +277,21 @@ impl SequenceInvoker for RoutineCallHost<'_, '_> {
                 "a non-volatile function cannot modify data",
             ));
         }
+        // 占有を取る前に、同じ解決と権限の判定をする（Issue #4675。値は進めない。採番の直前にもう一度判定する）。
+        // READ ONLY の Tx は、判定より先に下の `ensure_writer` が `25006` で拒否する。
+        if self.txn.write_txn().is_none()
+            && self.txn.access_mode() != Some(crate::sql::transaction::TxnAccessMode::ReadOnly)
+        {
+            let pre = storage
+                .begin_preflight()
+                .map_err(crate::catalog::table_lookup_error)?;
+            crate::sql::sequence_fn::precheck_nextval_in_src(
+                pre.read_txn(),
+                self.session,
+                tenant,
+                &key,
+            )?;
+        }
         self.txn.ensure_writer(self.ctx)?;
         let write_txn = self
             .txn

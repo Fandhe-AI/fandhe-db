@@ -18,6 +18,9 @@ pub enum SyncPoint {
     /// `REFRESH MATERIALIZED VIEW` の書き込みの占有を取る前の認可を通り、占有を取る直前（Issue #4665。この間に
     /// 取り消された権限を、占有の後の認可が拒否することの検証用）。
     RefreshMaterializedViewPrechecked,
+    /// 占有の前の判定（`core/writer_precheck.rs`）を通り、文の本体へ入る直前（Issue #4675。この間に変わった権限・
+    /// 対象を、占有の後の判定が拾うことの検証用）。
+    WriterPrechecked,
     /// autocommit の `CREATE MATERIALIZED VIEW`（`WITH DATA`・`WITH NO DATA` の両方）の write txn で、定義・実行者の
     /// 文脈の実体・他文脈の印を書き終え、commit する直前（Issue #4413。未確定の定義が読み手に見えないことの検証用）。
     CreateMaterializedViewBeforeCommit,

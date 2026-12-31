@@ -568,6 +568,24 @@ FailedRecoverable(Box<ActiveTxn<'e>>), Failed { session_at_begin: SessionState, 
   [write-lock-wait-cli.md](write-lock-wait-cli.md)）。
   超過時は `55P03`。
 
+#### 占有を持ち続けられる時間（Issue #4675 で確認）
+
+権限のあるロールが、書き込みの占有を持ち続けられる時間の上限は次のとおり。
+
+| 状態 | 上限 |
+| ---- | ---- |
+| 文と文の間（無通信を含む） | `max_duration`（既定 20 秒・CLI で 60 秒まで）。wire 層が受信待ちとフレームの受信を残り時間で区切り、占有を手放す |
+| 文の開始時・`COMMIT` | `max_duration`・`max_statements` を検査する |
+| DDL の実行中 | `max_duration` の残りで打ち切る |
+| DML・`SELECT`・`DO`・PL/pgSQL の実行中 | **`max_duration` は効かない**。止めるのは `statement_timeout`（既定は無効）・クライアントの切断・各実行器の作業量の上限（PL/pgSQL は 1 回の起動で 10 万文・100 万反復、`SELECT` は走査行数など） |
+| wire を通さない埋め込み利用で、次の文を送らない間 | 効かない（期限は次の文か `COMMIT` で検査する） |
+
+- 無操作だけを対象にした上限は無い。接続の読み取りタイムアウト（30 秒）が別にかかる。
+- 複数文の暗黙 Tx と Sync 区間の暗黙 Tx も同じ上限を使う。
+- 実測: `max_duration` を 100 ms にした Tx で、占有を取った後に 4 万 5 千回まわる `DO` は 2.2 秒で成功し、次の文が `54000` に
+  なった。無限の `LOOP` は反復の上限で `54000` になる。
+- 占有した後の重い文が長く占有を持つことは、この版では変えていない（運用では `statement_timeout` を設定する）。
+
 ### 6. トランザクション内の読み取り（未 commit 変更の反映。Issue #1179）
 
 読み取りの入力源を `storage::read_source::ReadSource`（確定済みスナップショットの

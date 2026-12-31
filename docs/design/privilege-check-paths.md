@@ -219,6 +219,74 @@ TRUNCATE・分割実行の再判定は TOCTOU と閉包のための多重防御�
 未決（本 Issue では確定しない）: 未検査の `ParsedSql` を拒否するか、検査済みを型で保証する API（不透明な検査済み型）を新設するか。
 公開 API の破壊的変更を伴いうるため別途判断する。
 
+### 占有の前の判定（Issue #4675）
+
+SQL-40・RLS-12・SQL-80 ポインタ。書き込みの占有（単一ライタ）はファイル全体で 1 つなので、拒否される文が占有を取ってから
+拒否されると、明示 Tx を開いたままにするだけで別テナントの書き込みを止められる。応答も、書き込み中かどうかで `42501` と
+`55P03` に分かれる。そのため、所有者・付与権限のように本体の中でしか決まらない拒否を、占有の前にも同じ関数で判定する。
+
+- 入口は `core/writer_precheck.rs` の `precheck_before_writer`。自動コミット（`execute_parsed_statement_body`）と明示 Tx
+  （`execute_in_active_txn_inner`）が、文の本体へ入る直前に呼ぶ。拡張クエリの DML は Sync 区間の暗黙 Tx が Execute の前に
+  占有を取るので、`begin_sync_section_transaction` も呼ぶ。
+- 文の種類ごとの扱いは `writer_use` の網羅 `match` で決める。`ParsedSql` に文を足すと、ここを決めるまでコンパイルできない。
+- 判定は、占有を取ったときに見えるのと同じ最新の確定済みスナップショットを読む。カタログを書く本体は `Storage::run_catalog_stage`
+  に載せ、最初の書き込みの直前で `CatalogStage::writer` を呼ぶ。事前判定ではそこで止まる。拒否のコード・文言・検査の順番は
+  本体と同じになる。
+- 判定を通ったことは許可の根拠にしない。本体は占有の後に同じ判定をもう一度行い、間に変わった権限・所有者・対象を拾う。
+- 読み取り専用の Tx・セッション・レプリカの拒否（`25006`）は、事前判定より先に返る。
+- 占有をすでに持つ Tx では呼ばない。同じ Tx の未確定の付与・作成を見る本体の判定だけを使う。
+- 何も変えずに成功する文（対象の無い `IF EXISTS`・既に反映済みの `GRANT`／`REVOKE` など）も、占有を取らずに返す。権限と
+  存在の判定は省かない。Tx 内の本体が付与の前に行う SCHEMA の生存と `USAGE` の再判定
+  （`recheck_security_target_schemas`）も、事前判定で同じ関数を通す。
+
+| 文 | 占有の前に決まること |
+| ---- | ---- |
+| `ALTER ... OWNER TO` | 対象の不在・種別違い、新しい所有者の不在、所有者・`SET` の経路・SCHEMA の `CREATE` |
+| `DROP SCHEMA`・`ALTER SCHEMA ... RENAME` | 不在・所有者・中身の有無・改名先の衝突。`CASCADE` は配下の物の所有者まで（連鎖先の列挙は占有の後） |
+| `DROP FUNCTION` | 不在・所有者・依存（`CASCADE` のトリガの削除は占有の後） |
+| `GRANT`・`REVOKE`・`ALTER DEFAULT PRIVILEGES` | 対象・付与先の不在、付与権限・ADMIN・`SET` の経路、依存する付与 |
+| `nextval`・`setval`（単独・PL/pgSQL の本体） | 不在・種別違い・権限・範囲。値は進めない |
+| `INSERT ... VALUES`（ビューへの `INSERT` を含む） | `VALUES` と列の既定値の SEQUENCE の権限 |
+| `TRUNCATE` | 連鎖しない参照の拒否、`CASCADE` の連鎖先の権限 |
+| `REFRESH MATERIALIZED VIEW` | `precheck_refresh`（Issue #4665） |
+
+`TRUNCATE ... CASCADE` は連鎖先を占有の前と後の 2 回列挙する。1 回目の結果を使い回すと、その間に確定した FK の追加や
+`REVOKE` を見落とすため、2 回目は省かない（1,500 表で中央値は 18.8 ms から 22.5 ms）。
+
+`INSERT` の事前判定は、採番より先に別の理由で拒否されうる文（束縛の失敗・`BEFORE STATEMENT` トリガ・台帳にある
+`operation_id` など）では何も判定しない。応答の順番を変えないためで、その表へ書ける主体なので占有を取ること自体は正当である。
+
+ロールのメンバーシップの `GRANT`・`REVOKE` は、判定と書き込みがロールごとに交互に進む。事前判定では行を書かずに残りの
+ロールの判定を続ける。先の書き込みが後の判定を変えうる形は、そこで止めて占有の後の判定に任せる。
+
+- 実行ロールが継承するロール（自分自身を含む）への `GRANT`: 継承の範囲が増減し、後のロールの ADMIN の有無と付与者が
+  変わりうる。`INHERIT` を足す・外す変更の両方が当たる。
+- ADMIN を失う変更の依存の解決。
+
+最初の書き込みの後も判定を続ける本体は、これだけである。表・列・SEQUENCE・SCHEMA・関数の `GRANT`・`REVOKE`、
+`ALTER DEFAULT PRIVILEGES`、`OWNER TO`、`DROP FUNCTION`、`DROP SCHEMA ... CASCADE` は最初の書き込みの直前で止まるので、
+事前判定は、先の対象の変更に左右される判定をしない。`TRUNCATE ... CASCADE` と `INSERT` は権限を読むだけで、対象の間の影響は無い。
+
+既知の差: 別のセッションが `GRANT`・`CREATE ROLE` などを確定させる前に実行した文は、確定を待たずに拒否される（変更前は占有を
+待ち、確定した付与を見て成功しえた）。`REFRESH`（Issue #4665）と同じ。
+
+残っている形（受け皿は #4675）:
+
+| 形 | 残っていること |
+| ---- | ---- |
+| `LOCK TABLE` | 権限を検査していない。権限の無いロールが占有を取れる |
+| `INSERT ... SELECT`・データ変更 CTE・`COPY` の中の `nextval` | 書き込み先の権限を持つロールだけが届く。拒否が占有の後になる |
+| `MERGE`・`EXPLAIN ANALYZE` の DML | `writer_use` では残る側に分類している。`MERGE` は文単位の暗黙 Tx が先に占有を取り、束縛の拒否（`42601`）が競合中は `55P03` になる |
+| `ON CONFLICT` つきの `INSERT` の `VALUES` の `nextval` | 同上（未対応の `0A000` が占有の後になる） |
+| 自動コミットの `DO`・ルーチンの呼び出し（`FROM` 句に書いた存在しない関数の `42883` を含む）・`FROM` つきの `nextval`・`currval` | 文単位の暗黙 Tx が先に占有を取り、文の終わりに手放す。ほかの書き込みの最中は `55P03` |
+| 複数文の簡易クエリ | 同上（メッセージの終わりに手放す） |
+| 複数のロールの `GRANT`・`REVOKE` のうち、先のロールの変更が後のロールの判定を変えうる形 | 後のロールの拒否（`42501`・`0A000`・`2BP01`）が占有の後になる。先のロールの ADMIN を持つロールだけが届く |
+| `INSERT`・`UPDATE`・`DELETE` の表・列の権限 | 解析時にだけ判定し、占有の後に判定し直さない。解析の後、占有を待つ間に確定した `REVOKE` を見落として成功する（自動コミット・明示 Tx とも。Issue #4675 より前からの形）。`TRUNCATE`・分割実行・`COPY` は判定し直す |
+| トリガの本体の中の拒否 | 本体は占有の後にしか動かない。書き込み先の権限を持つロールだけが届く |
+
+テスト: `table_rls/sql40_authorize_before_writer.rs`（文 × 経路の行列）、`core/writer_precheck_tests.rs`（2 つの判定の間の変化）、
+wire の `wire_proto/sql40_authorize_before_writer.rs`（拡張クエリ・`Bind` の後の `REVOKE`）。
+
 ## ゲート対象外・特例の経路
 
 | 経路 | 扱い | 根拠・理由 |
@@ -293,6 +361,8 @@ TRUNCATE・分割実行の再判定は TOCTOU と閉包のための多重防御�
   読み取りなら SELECT を要求する側へ、そうでなければ対象外の理由をコメントへ記録する
 - [ ] 書き込み系の文種（`ParsedSql` の新しい variant）は `privilege_gate::write::classify_write` の網羅 `match` に分類を足し、
   書き込み先と必要ビットを返すか、対象外の理由をコメントへ記録する。CASCADE のように文の外へ及ぶ書き込みは write txn 内で再判定する
+- [ ] 本体の中でしか決まらない拒否を持つ文は、`core/writer_precheck.rs` の `writer_use` で `Check` にし、占有の前に本体と同じ
+  関数で判定する。「占有の前の判定」の表と、文 × 経路の行列のテストへ足す
 - [ ] HTTP の op は `principal.session_state()` で `SessionState` を作り、engine の bound API へ渡す（`SessionState::default()` を
   本番コードで直接組み立てない）。bound 書き込み API は SQL 表層と同じビット関数から必要ビットを決める
 - [ ] `ParsedSql` を受ける公開の実行入口を新設するときは、表・列の ACL を再検査しないことと、検査を担う入口を doc コメントに書く
