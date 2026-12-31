@@ -4484,28 +4484,6 @@ pub(crate) struct JoinAggregate {
     pub(crate) having: Vec<JoinHavingPredicate>,
 }
 
-/// `WHERE` の最上位の `AND` の要素に、定数として読む語（裸の `true`・`<列> = null`）があるか。読み方は
-/// `sql::join::plan` の `resolve_constant_words` と同じ。
-fn where_has_constant(expr: &JoinWhereExpr) -> bool {
-    match expr {
-        JoinWhereExpr::And(children) => children.iter().any(where_has_constant),
-        JoinWhereExpr::Leaf(JoinWherePredicate::BoolColumn { column }) => {
-            column.is_bare_word("true")
-        }
-        JoinWhereExpr::Leaf(JoinWherePredicate::ColumnCompare { op, rhs, .. }) => {
-            *op == BinOp::Eq && rhs.is_bare_word("null")
-        }
-        _ => false,
-    }
-}
-
-/// 定数の形を持つ JOIN だけ、この文が定数を読めるかを決めて印を付ける（`sql::constant_words`）。
-fn decide_constant_words(join: &mut ValidatedJoin) {
-    if join.where_clause.as_deref().is_some_and(where_has_constant) {
-        join.where_constants = Some(super::constant_words::allowed());
-    }
-}
-
 /// 許可形状の構造判定を通過した JOIN 文（Issue #925・#926・#1190・SQL-28・
 /// RLS-10、TASK-212）。束縛（列解決・型検証・WHERE プッシュダウン／外部結合簡約）・
 /// 実行（ハッシュ結合・RLS 独立適用・行数上限・NULL 補完・並べ替え・集計）は
@@ -4530,8 +4508,9 @@ pub struct ValidatedJoin {
     /// 抑える（clippy `large_enum_variant` 対応）ため `Box` で保持する。
     pub(crate) where_clause: Option<Box<JoinWhereExpr>>,
     /// `Some` は、`where_clause` の最上位の `AND` の裸の `true`・`false`・`<列> = null` を定数の形として扱う
-    /// （`sql::join::plan` の `resolve_constant_words`）。`Some(false)` の文は読まずに `42703` にする
-    /// （`sql::constant_words`）。結合 DML から組み立てる JOIN は `None`。
+    /// （`sql::join::plan` の `resolve_constant_words`）。構文段は `Some(false)`（読まずに `42703`）で作り、
+    /// クライアントの文を受ける入口だけが `Some(true)` にする（`sql::constant_words`）。結合 DML から
+    /// 組み立てる JOIN は `None`。
     pub(crate) where_constants: Option<bool>,
     /// 非集計形のスカラー `ORDER BY`（空なら指定なし）。集計形の `ORDER BY` は
     /// 同じ型のキーで保持し、対象が集計項目名かキー列かは束縛段で解決する。
@@ -27534,8 +27513,7 @@ fn parse_join_statement(
     lookup: &impl TableLookup,
     allow_distinct_on: bool,
 ) -> Result<ValidatedJoin, SqlSurfaceError> {
-    let mut validated = parse_join_syntax(tokens, allow_distinct_on)?;
-    decide_constant_words(&mut validated);
+    let validated = parse_join_syntax(tokens, allow_distinct_on)?;
     check_join_relations_are_tables(&validated, lookup)?;
     Ok(validated)
 }
@@ -32847,7 +32825,6 @@ pub(super) fn validate_with_join_main(
     allow_distinct_on: bool,
 ) -> Result<Statement, SqlSurfaceError> {
     let mut join = parse_join_syntax(main_tokens, allow_distinct_on)?;
-    decide_constant_words(&mut join);
     validate_cte_definitions(ctes, lookup, limits)?;
     let rel_cte: Vec<Option<usize>> = join
         .relations

@@ -76,14 +76,11 @@ fn constant_true_is_the_same_as_no_condition() {
             );
         }
     }
-    // 派生表の本文と外側（pgjdbc の `WHERE true AND <列> = ?` の形）。
+    // 派生表の本文は単一の `SELECT` の外なので読まない。
     let sql = "SELECT t.bs FROM (SELECT b.s AS bs, c.id AS cid FROM kb AS b JOIN ka AS c \
                ON c.id = b.aid WHERE true AND c.s = $1) AS t ORDER BY bs";
-    assert_eq!(
-        bound(&core, sql, &[Some("public")]),
-        run(&core, &sql.replace("true AND c.s = $1", "c.s = 'public'"))
-    );
-    assert_eq!(bound(&core, sql, &[None]), "rows []");
+    let out = bound(&core, sql, &[Some("public")]);
+    assert!(out.starts_with("42703|"), "{out}");
 }
 
 #[test]
@@ -115,6 +112,8 @@ fn equality_with_a_null_constant_matches_no_rows() {
 }
 
 /// `JOIN` を持つ `SELECT` を含む文でも定数の項は同じ意味になる（`MERGE` の条件そのものは変えない）。
+/// `MERGE` の入力の中の JOIN は定数を読まず、何も書き換えない。
+// tracked: #4532
 #[test]
 fn constant_conjuncts_in_enclosing_statements() {
     let (core, _g) = world("sql4532-const-ctx");
@@ -128,23 +127,20 @@ fn constant_conjuncts_in_enclosing_statements() {
         "alice",
         "INSERT INTO kt (id, s) VALUES (1, 'x'), (2, 'x')",
     );
-    let source = |w: &str| {
-        format!(
-            "MERGE INTO kt AS t USING (SELECT a.id AS sid FROM ka AS a JOIN kb AS b ON a.id = b.aid \
-             WHERE {w}) AS s ON t.id = s.sid WHEN MATCHED THEN UPDATE SET s = 'm'"
-        )
-    };
     let select = "SELECT id, s FROM kt ORDER BY id";
     let before = run(&core, select);
-    let out = run(&core, &source("a.s = NULL"));
-    assert!(!out.contains('|'), "{out}");
-    assert_eq!(run(&core, select), before);
-    let out = run(&core, &source("true AND b.id = 3"));
-    assert!(!out.contains('|'), "{out}");
-    assert_eq!(
-        run(&core, select),
-        "rows [[SignedInteger(1), Text(\"x\")], [SignedInteger(2), Text(\"m\")]]"
-    );
+    for w in ["a.s = NULL", "true AND b.id = 3"] {
+        let out = run(
+            &core,
+            &format!(
+                "MERGE INTO kt AS t USING (SELECT a.id AS sid FROM ka AS a JOIN kb AS b \
+                 ON a.id = b.aid WHERE {w}) AS s ON t.id = s.sid WHEN MATCHED THEN \
+                 UPDATE SET s = 'm'"
+            ),
+        );
+        assert!(out.starts_with("42703|"), "{w}: {out}");
+        assert_eq!(run(&core, select), before);
+    }
 }
 
 /// 参照する表に 3 語の名前の列がある文は、定数の形を読まずに `42703`。引用付きの語はつねに列参照。
@@ -272,38 +268,115 @@ fn statements_around_a_constant_join_never_read_the_words_as_columns() {
     }
 }
 
-/// 3 語の列が無い表では、CTE・再帰項・ビューを含む文でも定数の項を読む。
+/// 定数を読むのはクライアントが送った単一の `SELECT` の JOIN だけ。他の文・保存した本体の内側は、
+/// 3 語の列が無くても `42703` で、何も作らない・書かない。
+// tracked: #4532
 #[test]
-fn statements_without_word_columns_keep_reading_constants() {
-    let (core, _g) = world("sql4532-const-keep");
-    auto(
-        &core,
-        "alice",
-        "CREATE VIEW kv AS SELECT id FROM ka WHERE s = 'other'",
-    );
+fn only_a_single_select_join_reads_constants() {
+    let (core, _g) = world("sql4532-const-single");
+    for q in [
+        "CREATE TABLE kt (id BIGINT PRIMARY KEY)",
+        "INSERT INTO kt (id) VALUES (1), (2)",
+    ] {
+        auto(&core, "alice", q);
+    }
+    let join = "SELECT a.id FROM ka AS a JOIN kb AS b ON a.id = b.aid WHERE a.s = NULL";
+    let plain = "SELECT a.id FROM ka AS a JOIN kb AS b ON a.id = b.aid WHERE true AND b.id = 3";
     for (sql, expected) in [
+        (join, "rows []"),
+        (plain, "rows [[SignedInteger(2)]]"),
         (
-            "WITH RECURSIVE r AS (SELECT id FROM ka WHERE id = 1 UNION SELECT b.id FROM kb AS b \
-             JOIN r ON b.aid = r.id WHERE true) SELECT id FROM r ORDER BY id",
-            "rows [[SignedInteger(1)], [SignedInteger(2)], [SignedInteger(3)]]",
-        ),
-        (
-            "SELECT q.id FROM (SELECT id FROM kv) AS q JOIN kb AS b ON q.id = b.id WHERE true",
-            "rows [[SignedInteger(2)]]",
-        ),
-        (
-            "SELECT q.i FROM (SELECT a.id AS i FROM ka AS a JOIN kb AS b ON a.id = b.aid \
-             WHERE a.s = NULL) AS q",
-            "rows []",
+            "SELECT count(*) FROM ka AS a JOIN kb AS b ON a.id = b.aid WHERE true",
+            "rows [[Integer(3)]]",
         ),
     ] {
-        assert_eq!(run(&core, sql), expected, "{sql}");
+        for out in [run(&core, sql), bound(&core, sql, &[])] {
+            assert_eq!(out, expected, "{sql}");
+        }
+    }
+    let count = "SELECT id FROM kt ORDER BY id";
+    let before = run(&core, count);
+    for sql in [
+        format!("SELECT q.id FROM ({join}) AS q"),
+        format!("WITH c AS ({join}) SELECT id FROM c"),
+        "WITH RECURSIVE r AS (SELECT id FROM kt WHERE id = 1 UNION SELECT b.id FROM kb AS b \
+         JOIN r ON b.aid = r.id WHERE true) SELECT id FROM r"
+            .to_string(),
+        "SELECT a.id FROM ka AS a JOIN kb AS b ON a.id = b.aid WHERE true AND a.id IN \
+         (SELECT id FROM kt)"
+            .to_string(),
+        format!("{join} UNION SELECT id FROM kt"),
+        format!("EXPLAIN {join}"),
+        format!("INSERT INTO kt (id) {plain} USING OPERATION_ID 'single-i'"),
+        format!("CREATE TABLE kn AS {plain}"),
+        format!("CREATE VIEW kn AS {plain}"),
+        format!("CREATE MATERIALIZED VIEW kn AS {plain}"),
+    ] {
+        for out in [run(&core, &sql), bound(&core, &sql, &[])] {
+            assert!(
+                ["42703|", "42601|", "0A000|"]
+                    .iter()
+                    .any(|c| out.starts_with(c)),
+                "{sql}: {out}"
+            );
+        }
+        assert_eq!(run(&core, count), before, "{sql}");
+        let out = run(&core, "SELECT id FROM kn");
+        assert!(out.starts_with("42P01|"), "{sql}: {out}");
     }
 }
 
-/// カーソル・`INSERT ... SELECT`・同じトランザクションで足した列。
+/// 関数の本体と `DO` の中の JOIN は定数を読まず、何も書かない。
+// tracked: #4532
 #[test]
-fn statements_validated_at_execution_follow_the_same_rule() {
+fn stored_bodies_never_read_constants() {
+    let (core, _g) = world("sql4532-const-bodies");
+    let mut owner = session_for("alice");
+    owner.allow_ddl();
+    let mut as_owner =
+        |sql: &str| verdict(&core.execute_sql_in_session(&ctx("alice"), &mut owner, sql));
+    auto(&core, "alice", "CREATE TABLE kt (id BIGINT PRIMARY KEY)");
+    let join = "SELECT count(*) FROM ka AS a JOIN kb AS b ON a.id = b.aid WHERE true";
+    let insert = "INSERT INTO kt (id) SELECT a.id FROM ka AS a JOIN kb AS b ON a.id = b.aid \
+                  WHERE true AND b.id = 3";
+    for (define, call) in [
+        (
+            format!("CREATE FUNCTION f1() RETURNS bigint LANGUAGE sql AS $$ {join} $$"),
+            "SELECT f1()".to_string(),
+        ),
+        (
+            "CREATE FUNCTION f2() RETURNS bigint LANGUAGE plpgsql AS $$ DECLARE n bigint; \
+             BEGIN SELECT count(*) INTO n FROM ka AS a JOIN kb AS b ON a.id = b.aid \
+             WHERE true; RETURN n; END $$"
+                .to_string(),
+            "SELECT f2()".to_string(),
+        ),
+        (
+            format!("CREATE FUNCTION f3() RETURNS bigint BEGIN ATOMIC {join}; END"),
+            "SELECT f3()".to_string(),
+        ),
+        (
+            String::new(),
+            format!("DO $$ DECLARE r record; BEGIN FOR r IN {join} LOOP END LOOP; END $$"),
+        ),
+        (String::new(), format!("DO $$ BEGIN {insert}; END $$")),
+    ] {
+        if !define.is_empty() {
+            as_owner(&define);
+        }
+        let out = as_owner(&call);
+        assert!(
+            !out.starts_with("rows ") && out.contains('|'),
+            "{define} {call}: {out}"
+        );
+    }
+    assert_eq!(run(&core, "SELECT id FROM kt"), "rows []");
+}
+
+/// カーソル・`INSERT ... SELECT` は読まず、明示トランザクションの単一の `SELECT` は読む。同じ
+/// トランザクションで 3 語の列を足した後は読まない。
+#[test]
+fn explicit_transactions_follow_the_same_rule() {
     let (core, _g) = world("sql4532-const-exec");
     let mut session = session_for("alice");
     session.allow_ddl();
@@ -312,19 +385,19 @@ fn statements_validated_at_execution_follow_the_same_rule() {
         |sql: &str| verdict(&core.execute_sql_in_txn(&ctx("alice"), &mut session, &mut txn, sql));
     let select = "SELECT a.id FROM ka AS a JOIN kb AS b ON a.id = b.aid WHERE a.s = NULL";
     for sql in [
-        "CREATE TABLE kt (id BIGINT PRIMARY KEY)".to_string(),
-        format!("INSERT INTO kt (id) {select}"),
-        "BEGIN".to_string(),
         format!("DECLARE c1 CURSOR FOR {select}"),
+        format!("INSERT INTO kb (id) {select}"),
     ] {
+        assert_eq!(step("BEGIN").split('|').count(), 1);
         let out = step(&sql);
-        assert!(!out.contains('|'), "{sql}: {out}");
+        assert!(out.starts_with("42703|"), "{sql}: {out}");
+        step("ROLLBACK");
     }
-    let fetched = step("FETCH ALL FROM c1");
-    assert!(fetched.ends_with("rows: [] })"), "{fetched}");
+    step("BEGIN");
+    assert_eq!(step(select), "rows []");
     let out = step("ALTER TABLE ka ADD COLUMN \"null\" TEXT");
     assert!(!out.contains('|'), "{out}");
-    let out = step(&format!("DECLARE c2 CURSOR FOR {select}"));
+    let out = step(select);
     assert!(out.starts_with("42703|"), "{out}");
 }
 
@@ -366,24 +439,104 @@ fn quoted_or_aliased_words_in_the_statement_reject_constants() {
     }
 }
 
-/// 準備した後に 3 語の列が足された文は、実行の時点で拒否する。
+/// 解析の後、行を読む前に 3 語の列が足された文は、実行の時点の定義で拒否する。
 #[test]
 fn a_word_column_added_after_parse_rejects_the_constant_at_execution() {
     let (core, _g) = world("sql4532-const-prepared");
     let sql = joined("JOIN", "WHERE a.s = NULL");
     let mut session = session_for("alice");
     let prepared = core.parse_sql_prepared(&sql).expect("parse");
+    let simple = core.parse_sql(&sql).expect("parse");
     let execute = |session: &mut SessionState| {
-        verdict(
-            &core
-                .bind_prepared(&prepared, &[])
-                .and_then(|parsed| core.execute_parsed_in_session(&ctx("alice"), session, &parsed)),
-        )
+        [
+            verdict(&core.bind_prepared(&prepared, &[]).and_then(|parsed| {
+                core.execute_parsed_in_session(&ctx("alice"), session, &parsed)
+            })),
+            verdict(&core.execute_parsed_in_session(&ctx("alice"), session, &simple)),
+        ]
     };
-    assert_eq!(execute(&mut session), "rows []");
+    assert_eq!(execute(&mut session), ["rows []", "rows []"]);
     auto(&core, "alice", "ALTER TABLE ka ADD COLUMN \"null\" TEXT");
-    let out = execute(&mut session);
-    assert!(out.starts_with("42703|"), "{out}");
+    for out in execute(&mut session) {
+        assert!(out.starts_with("42703|"), "{out}");
+    }
+}
+
+/// 列の別名の並びとマテリアライズドビューの公開する列に 3 語がある文は、定数を読まず何も消さない。
+#[test]
+fn materialized_names_reject_constants() {
+    let (core, _g) = world("sql4532-const-names");
+    let mut owner = session_for("alice");
+    owner.allow_ddl();
+    for sql in [
+        "CREATE MATERIALIZED VIEW km (id, \"null\") AS SELECT id, s FROM ka",
+        "CREATE TABLE kt (id BIGINT PRIMARY KEY)",
+        "INSERT INTO kt (id) VALUES (1), (2) USING OPERATION_ID 'names-i'",
+    ] {
+        let out = verdict(&core.execute_sql_in_session(&ctx("alice"), &mut owner, sql));
+        assert!(!out.contains('|'), "{sql}: {out}");
+    }
+    let count = "SELECT id FROM kt ORDER BY id";
+    let before = run(&core, count);
+    let with = "WITH r (id, s, \"null\") AS MATERIALIZED (SELECT id, s, s FROM ka) \
+                SELECT r.id FROM r JOIN kb AS b ON r.id = b.id WHERE true";
+    let matview = "SELECT q.id FROM km AS q JOIN kb AS b ON q.id = b.id WHERE true";
+    for sql in [
+        with.to_string(),
+        matview.to_string(),
+        "SELECT q.id FROM (SELECT id FROM km) AS q JOIN kb AS b ON q.id = b.id WHERE true"
+            .to_string(),
+        format!(
+            "MERGE INTO kt AS t USING ({matview}) AS u ON t.id = u.id WHEN MATCHED THEN DELETE"
+        ),
+    ] {
+        for out in [run(&core, &sql), bound(&core, &sql, &[])] {
+            assert!(
+                ["42703|", "42601|", "0A000|"]
+                    .iter()
+                    .any(|c| out.starts_with(c)),
+                "{sql}: {out}"
+            );
+        }
+        assert_eq!(run(&core, count), before, "{sql}");
+    }
+}
+
+/// JOIN の外側の表（`MERGE` の書き込み先・再帰項の起点・外側の副問い合わせの表）に 3 語の列がある文は、
+/// 定数を読まず何も書き換えない。
+// tracked: #4532
+#[test]
+fn outer_tables_with_word_columns_are_never_read_as_constants() {
+    let (core, _g) = world("sql4532-const-outer");
+    for q in [
+        "CREATE TABLE ko (id BIGINT PRIMARY KEY, s TEXT)",
+        "INSERT INTO ko (id, s) VALUES (1, 'x'), (2, 'y')",
+        "ALTER TABLE ko ADD COLUMN \"null\" TEXT",
+    ] {
+        auto(&core, "alice", q);
+    }
+    let src = "SELECT a.id AS i FROM ka AS a JOIN kb AS b ON a.id = b.aid WHERE true";
+    let select = "SELECT id, s FROM ko ORDER BY id";
+    let before = run(&core, select);
+    for sql in [
+        format!(
+            "MERGE INTO ko AS t USING ({src}) AS q ON t.id = q.i AND t.s = null \
+             WHEN MATCHED THEN DELETE USING OPERATION_ID 'outer-m'"
+        ),
+        "WITH RECURSIVE r AS (SELECT id FROM ko WHERE s = null UNION SELECT b.id FROM kb AS b \
+         JOIN r ON b.id = r.id WHERE true) SELECT id FROM r"
+            .to_string(),
+        format!("SELECT id FROM ko WHERE s = null AND id IN ({src})"),
+    ] {
+        // 副問い合わせの JOIN は構文の拒否（`42601`）が先に返る。
+        for out in [run(&core, &sql), bound(&core, &sql, &[])] {
+            assert!(
+                ["42703|", "42601|"].iter().any(|c| out.starts_with(c)),
+                "{sql}: {out}"
+            );
+        }
+        assert_eq!(run(&core, select), before, "{sql}");
+    }
 }
 
 /// 列 `"null"`・`"true"`・`"false"` がある表で、定数を含む条件はどの位置でも PostgreSQL と同じ行か、拒否になる。

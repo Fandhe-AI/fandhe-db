@@ -5003,10 +5003,11 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 
 ## Issue #4532: JOIN の `WHERE` の定数の項（SQL-67 ポインタ）
 
-- `SELECT` の JOIN の `WHERE` の最上位の `AND` の要素で、裸の `true` と `<列> = NULL` を受理する
+- JOIN を持つ単一の `SELECT` の `WHERE` の最上位の `AND` の要素で、裸の `true` と `<列> = NULL` を受理する
   （`sql/join/plan.rs` の `resolve_constant_words`。引用付きの語は列参照）。`true` は条件を除き、`= NULL` は束縛した
   NULL と同じ葉にする。
-- 定数を読むかは文ごとに 1 回決める（`sql/constant_words.rs`）。3 語の名前の列がありうる文は `42703`。
+- クライアントの文を受ける入口だけが読む印を付ける（`sql/constant_words.rs`。他の文・保存した本体の内側は `42703`）。
+  3 語の名前の列・表の別名の有無は束縛段が行を読むのと同じ定義で判定する。
 - テスト: `sql_t40_up/sql4532_join_constants.rs`・`wire_sql/wire_sql4532_derived_join_params.rs`。PG17 照合:
   `scripts/pg17_compare/array_upper_series/join_constants.scn`。
 - 記録先: `system-catalog-tenant-boundary.md`「P9 の実装（#4532）」。

@@ -695,7 +695,8 @@ pub(super) fn flatten_conjuncts<'e>(expr: &'e JoinWhereExpr, out: &mut Vec<&'e J
 }
 
 /// `SELECT` の JOIN の `WHERE` の最上位の `AND` の要素の定数の語を読む。引用付きの語はつねに列参照。
-/// `allowed` が偽の文（3 語の列がありうる。`sql::constant_words`）は、定数の形を `42703` にする。
+/// `allowed` が偽の文（`sql::constant_words` の対象外、または計画の relation に 3 語の列・別名がある）は、
+/// 定数の形を `42703` にする。
 ///
 /// - `true` は条件を足さないので、外部結合の NULL 埋めの行も残る。
 /// - `false` は、列を持たない不成立の条件を結合の計画が表せないため、つねに `42703`。
@@ -1282,8 +1283,17 @@ pub(super) fn build_plan<'a>(
     // WHERE: conjunct ごとに外部結合を簡約し、プッシュダウンか残余へ振り分ける。
     let mut pushdown: Vec<Vec<WherePredicate>> = relations.iter().map(|_| Vec::new()).collect();
     let mut residual: Vec<ResNode> = Vec::new();
+    // 3 語の名前の列・表の別名が 1 つでもあれば定数を読まない。ここで引く定義は行を読むのと同じ源のもの
+    // なので、解析の後に列が足された場合も読み方は実行時の定義に揃う。
+    let names_word = b.schemas.iter().any(|s| {
+        s.columns
+            .iter()
+            .any(|c| crate::sql::constant_words::is_word(&c.name))
+    }) || relations
+        .iter()
+        .any(|r| r.alias().is_some_and(crate::sql::constant_words::is_word));
     let constants = match (validated.where_constants, &validated.where_clause) {
-        (Some(allowed), Some(w)) => Some(resolve_constant_words(w, allowed)?),
+        (Some(allowed), Some(w)) => Some(resolve_constant_words(w, allowed && !names_word)?),
         _ => None,
     };
     if let Some(where_clause) = constants.as_ref().or(validated.where_clause.as_deref()) {

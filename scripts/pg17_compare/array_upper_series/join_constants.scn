@@ -1,4 +1,5 @@
 # Issue #4532: JOIN を含む SELECT の WHERE の定数 true・<列> = NULL（pgjdbc の `WHERE true AND ...` の形）。
+# 定数を読むのは単一の SELECT の JOIN だけ。派生表・CTE・書き込みの文・カーソル・EXPLAIN の中の定数の形は 42703。
 Q CREATE TABLE ka4532 (id integer primary key, k integer, s text, v varchar(8), f boolean)
 Q CREATE TABLE kb4532 (id integer primary key, aid integer, s text)
 Q INSERT INTO ka4532 (id, k, s, v, f) VALUES (1, 10, 'public', 'pub', true), (2, -20, 'other', 'oth', false), (3, 30, 'p%x', 'p_', null)

@@ -7013,7 +7013,9 @@ impl EngineCore {
         sql: &str,
     ) -> Result<ParsedSql, crate::sql::allowlist::SqlSurfaceError> {
         let tokens = crate::sql::cursor::tokenize_marked_motion(sql, &self.result_limits)?;
+        let client = crate::sql::constant_words::ClientStatement::of(&tokens);
         let mut parsed = self.parse_tokens(tokens)?;
+        client.allow(&mut parsed);
         parsed.use_typed_aggregates();
         Ok(parsed)
     }
@@ -10059,35 +10061,8 @@ impl EngineCore {
         }
     }
 
-    /// JOIN の定数の語を読むかを決める区間（`sql::constant_words`）。解析の参照記録を汚さない照会で、
-    /// 最新のカタログと `BEGIN` 時点（`read_snap`）のどちらかに 3 語の列があれば読まない。
-    pub(crate) fn constant_words_scope(
-        &self,
-        tokens: &[crate::sql::lexer::Token],
-        temp: &crate::sql::temp_catalog::SessionTempCatalog,
-        read_snap: Option<&redb::ReadTransaction>,
-    ) -> crate::sql::constant_words::Scope {
-        crate::sql::constant_words::enter(tokens, |name| {
-            let hits = crate::sql::temp_catalog::RelationHits::default();
-            let lookup = crate::sql::temp_catalog::SessionRelationLookup::new(
-                &self.storage,
-                temp,
-                hits.temp_cell(),
-            );
-            let in_snapshot = read_snap
-                .and_then(|snap| crate::catalog::get_table_schema_in_txn(snap, name).ok())
-                .is_some_and(|schema| {
-                    crate::sql::constant_words::any_word(
-                        schema.columns.iter().map(|c| c.name.as_str()),
-                    )
-                });
-            in_snapshot || crate::sql::constant_words::relation_has_word_column(name, &lookup)
-        })
-    }
-
     /// [`Self::parse_tokens_in`] の本体（行ロック句を取り除いた後のトークン列を検証する）。
-    #[allow(clippy::too_many_arguments)]
-    // 名前解決後の表名の書き出し先（行ロック句つき SELECT 用）を足したため
+    #[allow(clippy::too_many_arguments)] // 名前解決後の表名の書き出し先（行ロック句つき SELECT 用）を足したため
     fn parse_tokens_in_impl(
         &self,
         tokens: Vec<crate::sql::lexer::Token>,
@@ -10110,8 +10085,6 @@ impl EngineCore {
             crate::sql::relation_name::rewrite_relation_names_full(&mut tokens, resolver)?;
         let public_names = rewrite.names;
         let create_public = rewrite.create_public;
-        // JOIN の定数の語を読むかは、文全体の字句で決める（名前解決後。SQL-67 ポインタ）。
-        let _constant_words = self.constant_words_scope(&tokens, temp, read_snap);
         if let Some(out) = read_tables_out {
             *out = crate::sql::search_path::resolved_relation_names(&tokens);
         }
@@ -11826,6 +11799,7 @@ impl EngineCore {
             &dummy_overrides.iter().cloned().collect(),
         );
         let parse_hits = crate::sql::temp_catalog::RelationHits::default();
+        let client = crate::sql::constant_words::ClientStatement::of(&tokens);
         let dummy_parsed = {
             let positions: Vec<usize> = tokens
                 .iter()
@@ -11849,6 +11823,7 @@ impl EngineCore {
             // 実行は `dummy_parsed` を複製するため、ここで保持して実行時の衝突検査を通す。
             attach_public_qualified(&mut parsed, &public_qualified, create_public);
             mark_returning_placeholders(&mut parsed, &tokens);
+            client.allow(&mut parsed);
             parsed.use_typed_aggregates();
             parsed
         };
@@ -12568,7 +12543,9 @@ impl EngineCore {
         // 再 parse の検証・ビュー展開を `BEGIN` 時点のスナップショットのカタログで行い、
         // 簡易クエリ経路（`execute_sql_in_txn`）と検証の参照時点を揃える。
         let substituted = Self::normalize_row_count_clauses(substituted)?;
+        let client = crate::sql::constant_words::ClientStatement::of(&substituted);
         let mut parsed = self.parse_tokens_r(substituted, None, read_snap)?;
+        client.allow(&mut parsed);
         parsed.use_typed_aggregates();
         attach_public_qualified(
             &mut parsed,
@@ -13886,6 +13863,7 @@ impl EngineCore {
         }
         // 定数式の畳み込み（INSERT VALUES・DEFAULT）は parse 中に行われるため、セッション
         // TimeZone を parse 区間へも張る（ゾーン無し `TIMESTAMPTZ` リテラル・`AT LOCAL`。Issue #1576）。
+        let client = crate::sql::constant_words::ClientStatement::of(&tokens);
         let mut parsed = {
             let _session_tz_scope = session_time_zone_scope(session);
             let resolver = self.schema_resolver_for(ctx, session);
@@ -13900,6 +13878,7 @@ impl EngineCore {
                 None,
             )?
         };
+        client.allow(&mut parsed);
         parsed.use_typed_aggregates();
         // 一時カタログに対する細かいゲートは上の parse で通過済みのため、粗いゲートを持たない
         // 内部版を呼ぶ（TABLE-44・Issue #1681）。
@@ -14215,6 +14194,7 @@ impl EngineCore {
                     } else {
                         None
                     };
+                let client = crate::sql::constant_words::ClientStatement::of(&tokens);
                 // Issue #3769: 解析の区間だけビュー・matview の定義を write txn から読む。定義を返した文は、
                 // write txn を読み取り源に結線済みの形だけ通し、それ以外は従来と同じ固定文言の `0A000` で閉じる。
                 let (parsed, expanded) =
@@ -14229,6 +14209,10 @@ impl EngineCore {
                             txn_ddl::acl_source_for_txn(txn),
                         )
                     });
+                let parsed = parsed.map(|mut parsed| {
+                    client.allow(&mut parsed);
+                    parsed
+                });
                 if expanded {
                     let parsed = parsed?;
                     txn_ddl::check_view_read_shape(session, &parsed, &|name| {
@@ -15630,33 +15614,17 @@ impl EngineCore {
         };
         #[cfg(test)]
         declare_stage_hook::fire(declare_stage_hook::DeclareStage::ReadSourceOpened);
-        // JOIN の定数の語を読むかは、検証と同じ読み取り源の列で決める（`sql::constant_words`）。
-        macro_rules! constant_words {
-            ($base:expr) => {
-                crate::sql::constant_words::enter(query, |name| {
-                    crate::sql::constant_words::relation_has_word_column(name, $base)
-                })
-            };
-        }
         let inner = match source_of(txn, outside_txn)? {
-            TxnReadSource::BeginSnapshot(snap) => {
-                let base = crate::catalog::ViewWriteSnapshot::over(snap);
-                let _constant_words = constant_words!(&base);
-                crate::sql::cursor::validate_declare_inner(
-                    query,
-                    wrap!(&base),
-                    self.nesting_limits,
-                )?
-            }
-            TxnReadSource::Writer(w) => {
-                let base = crate::catalog::ViewWriteSnapshot::over(w);
-                let _constant_words = constant_words!(&base);
-                crate::sql::cursor::validate_declare_inner(
-                    query,
-                    wrap!(&base),
-                    self.nesting_limits,
-                )?
-            }
+            TxnReadSource::BeginSnapshot(snap) => crate::sql::cursor::validate_declare_inner(
+                query,
+                wrap!(&crate::catalog::ViewWriteSnapshot::over(snap)),
+                self.nesting_limits,
+            )?,
+            TxnReadSource::Writer(w) => crate::sql::cursor::validate_declare_inner(
+                query,
+                wrap!(&crate::catalog::ViewWriteSnapshot::over(w)),
+                self.nesting_limits,
+            )?,
             TxnReadSource::Committed => {
                 let read_txn =
                     committed_read
@@ -15664,11 +15632,9 @@ impl EngineCore {
                         .ok_or_else(|| SqlSurfaceError::Internal {
                             detail: "internal error".to_string(),
                         })?;
-                let base = crate::catalog::ViewWriteSnapshot::over(read_txn);
-                let _constant_words = constant_words!(&base);
                 crate::sql::cursor::validate_declare_inner(
                     query,
-                    wrap!(&base),
+                    wrap!(&crate::catalog::ViewWriteSnapshot::over(read_txn)),
                     self.nesting_limits,
                 )?
             }
@@ -16155,7 +16121,9 @@ impl EngineCore {
         let _guard = crate::sql::const_expr::defer_param_value_errors(positions);
         let _session_tz_scope = session_time_zone_scope(session);
         let tokens = Self::normalize_row_count_clauses(dummy_tokens)?;
+        let client = crate::sql::constant_words::ClientStatement::of(&tokens);
         let mut parsed = self.parse_tokens_r(tokens, None, Some(snap))?;
+        client.allow(&mut parsed);
         parsed.use_typed_aggregates();
         attach_public_qualified(
             &mut parsed,
