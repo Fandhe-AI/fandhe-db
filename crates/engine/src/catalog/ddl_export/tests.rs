@@ -43,8 +43,9 @@ fn identifiers_the_lexer_cannot_read_back_are_refused() {
 }
 
 /// 真偽の定数・`NULL` 等と同じ綴りの名前は、引用すれば名前として読み戻せる（Issue #4620）。SCHEMA の中では、
-/// `CREATE` が拒否する語だけを、その語を示して拒否する。
+/// `CREATE` が拒否する語だけを、その語を示して拒否する。復元できないダンプを書かないための拒否で、fail-closed の弁。
 #[test]
+// intentional: docs/design/logical-dump.md
 fn literal_words_are_exported_as_names() {
     for name in ["null", "Default", "true", "FALSE", "array"] {
         assert_eq!(
