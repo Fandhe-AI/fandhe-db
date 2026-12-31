@@ -220,6 +220,30 @@ fn renaming_unique_key_columns_is_replayed() {
     assert!(n >= 7, "records: {n}");
 }
 
+/// 大きい一意キー索引の分割した作り直しの commit（表の世代を進めない）も、1 件ずつ記録から再現できる。
+#[test]
+fn a_split_unique_index_rebuild_is_replayed() {
+    let mut steps = vec!["CREATE TABLE uq (id BIGINT PRIMARY KEY, a INTEGER)".to_string()];
+    for batch in 0..5 {
+        let rows: Vec<String> = (batch * 1000 + 1..=(batch + 1) * 1000)
+            .map(|i| format!("({i}, {i})"))
+            .collect();
+        steps.push(format!("INSERT INTO uq (id, a) VALUES {}", rows.join(", ")));
+    }
+    for sql in [
+        "ALTER TABLE uq ADD CONSTRAINT uq_a UNIQUE (a)",
+        "INSERT INTO uq (id, a) VALUES (6000, 6000)",
+        "DELETE FROM uq WHERE id = 1",
+        "INSERT INTO uq (id, a) VALUES (6001, 1)",
+    ] {
+        steps.push(sql.to_string());
+    }
+    let steps: Vec<&str> = steps.iter().map(String::as_str).collect();
+    let n = scenario("oracle-split-rebuild", "tenant-a", &steps);
+    // 文ごとの 10 件に、作り直しの 2 件（4,096 行と残り）が加わる。
+    assert_eq!(n, 12);
+}
+
 #[test]
 fn views_and_materialized_views() {
     scenario(

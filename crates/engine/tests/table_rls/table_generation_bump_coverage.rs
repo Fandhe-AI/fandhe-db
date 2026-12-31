@@ -41,16 +41,16 @@ const COMMIT_BOUNDARY_MODULE_FILE: &str = "recovery/commit_boundary.rs";
 const ALLOWLIST: &[(&str, u32)] = &[
     // `Storage::put`／`Storage::put_batch`（上の doc 参照）。別ファイルの redb `Database` へ書き出す
     // `export_snapshot` の commit は commit_boundary を通らず、本一覧の対象外。
-    ("storage.rs", 1669),
-    ("storage.rs", 1703),
+    ("storage.rs", 1702),
+    ("storage.rs", 1736),
     // Issue #3067: `Storage::enable_change_log` が DB 識別子の永続化に使う保守 commit
     // （`commit_boundary::commit_maintenance`）。書き込むのは `change_log_meta` 表だけで、`CATALOG_TABLE`・
     // `user_rows` には触れず、世代も進めない（バンプ対象の表が構造的に存在しない）。
-    ("storage.rs", 1317),
+    ("storage.rs", 1325),
     // Issue #3091: `Storage::apply_unarchived_limit` が未アーカイブ量の数え値の数え直しを書く保守 commit。
     // 書き込むのは変更ログのメタ表（数え値）だけで、`CATALOG_TABLE`・`user_rows` には触れず、
     // 世代も進めない（バンプ対象の表が構造的に存在しない）。
-    ("storage.rs", 1366),
+    ("storage.rs", 1374),
     // Issue #3067: `storage/change_log.rs` のテスト内の commit 入口（`commit_result`・`commit_maint`）。
     // 変更ログの `change_log` 表・メタ表と任意の試験用 redb 表だけを書くテスト fixture で、
     // `user_rows/{table_name}` を経由しないため対象外。
@@ -78,8 +78,8 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // 独自にバンプするとプライマリとの世代が食い違うため、ここでは呼ばない（`user_rows/{table}` の変更は
     // 必ず同じレコードの世代更新を伴う。伴わない場合の検出はプライマリ側の本テストが担う）。
     ("storage/change_log/replica_apply.rs", 213),
-    ("storage/change_log.rs", 1984),
-    ("storage/change_log.rs", 1992),
+    ("storage/change_log.rs", 1993),
+    ("storage/change_log.rs", 2001),
     ("recovery/panic_hook.rs", 376),
     ("txn.rs", 203),
     ("txn.rs", 340),
@@ -123,6 +123,10 @@ const ALLOWLIST: &[(&str, u32)] = &[
     ("catalog/oid_ddl/tests.rs", 183),
     ("catalog/oid_ddl/tests.rs", 231),
     ("catalog/oid_ddl/tests.rs", 247),
+    // Issue #4661: `constraint/rebuild.rs` の一意キー索引の分割した作り直しの commit。書き込むのは `user_uniq/{表}` だけで、
+    // `CATALOG_TABLE`・`user_rows` には触れない。行もスキーマも変わらないので表の世代を進めない（進めると、並んで動く
+    // 他テナントの明示 Tx を `40001` にする）。`commit_cleanup` で、キャッシュの世代も進めない。
+    ("constraint/rebuild.rs", 404),
     // Issue #4375: `catalog/oid_alloc.rs` の先取りの上限の commit。書き込むのは払い出し状態の表（`oid_ledger_scope`）
     // だけで、`CATALOG_TABLE`・`user_rows` には触れず、世代も進めない（バンプ対象の表が構造的に存在しない）。
     // `commit_cleanup` で、キャッシュの世代（`cache_generation`）も進めない。
@@ -244,7 +248,7 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // DDL の世代 bump は共有 txn への書き込みの直後に各 `*_in_shared_txn` が行い、本 commit は Tx の確定口である。
     // `commit_and_finish` を使うのは、`ALTER SEQUENCE ... RESTART` した SEQUENCE のメモリ上の現在値を
     // commit 直後に permit を保持したまま捨てるため（Issue #3554）。
-    ("sql/transaction.rs", 4214),
+    ("sql/transaction.rs", 4281),
     // TABLE-44・Issue #1684: 一時表ストア（セッション専用のインメモリ DB。永続 DB とは別インスタンス）の
     // 書き込みトランザクションの確定口（`TempRowStore::commit`）。確定するのは、一時コアの書き込み本体
     // （`tenant::*`・`catalog::*`。いずれも自分の DB の表世代を `bump_table_generation_in_txn` で進める）が
@@ -270,8 +274,8 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // 確認済み（各関数のドキュメントコメント参照）。
     // 全書き込み経路（INSERT・UPSERT・UPDATE・DELETE）は `with_txn` に集約され、`f` のクロージャ内で
     // `bump_table_generation_in_txn` を呼んでから `TxnEffect::Wrote` を返す。`with_txn` は commit 成功後
-    // フックを持つ `with_txn_post_commit`（`commit_and_finish` を呼ぶ）の薄いラッパーである。
-    ("tenant.rs", 668),
+    // フックを持つ `with_txn_post_commit`（本体の `autocommit_txn` が `commit_and_finish` を呼ぶ）の薄いラッパーである。
+    ("tenant.rs", 700),
     // 以下は専用のカタログ表だけを書く保守 commit で、行ストア（`user_rows/{table}`）も表の世代も変えないため
     // `bump_table_generation_in_txn` を伴わない（`catalog/sequence.rs`・`catalog/namespace.rs` のエントリは
     // 末尾にまとめてある）。

@@ -96,6 +96,10 @@ pub(super) fn upsert_rows_with_triggers(
     let update_after = update_plan.filter(|p| !p.after.is_empty());
 
     // 利用者定義ポリシー（RLS-13・Issue #2277）。1 文につき 1 回コンパイルする。
+    let proposed_checks = match target {
+        UpsertTarget::AnyUnique => crate::sql::check_constraint::CompiledChecks::compile(schema)?,
+        UpsertTarget::RowId | UpsertTarget::Unique(_) => None,
+    };
     let policy_proposed = crate::sql::policy_eval::compile_in_txn(
         write_txn,
         ctx.tenant_id(),
@@ -216,6 +220,10 @@ pub(super) fn upsert_rows_with_triggers(
         if let Some(checks) = policy_proposed.as_ref() {
             checks.enforce(schema, insert_id, &embedding, &metadata)?;
         }
+        // 対象省略の衝突判定は一意索引を要るので、`CHECK` も先に判定する（PostgreSQL と同順。Issue #4661）。
+        if let Some(checks) = proposed_checks.as_ref() {
+            checks.enforce(schema, insert_id, &embedding, &metadata)?;
+        }
         let proposed = RowInput {
             tenant_id: ctx.tenant_id(),
             visibility: insert_visibility,
@@ -237,6 +245,8 @@ pub(super) fn upsert_rows_with_triggers(
                     schema,
                     ctx.tenant_id(),
                     &row_table,
+                    // この行の `WITH CHECK` と `CHECK` は上で終えている（後の行は PostgreSQL と同じく 1 行ずつ判定する）。
+                    || Ok(()),
                 )?;
                 let state = if probe.conflicts_or_reserve(
                     &row_table,

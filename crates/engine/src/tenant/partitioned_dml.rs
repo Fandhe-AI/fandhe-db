@@ -364,7 +364,7 @@ fn run_partitioned<E>(
     fixed_time: Option<i64>,
     kind: Kind<'_>,
     triggers: Option<&crate::trigger::TriggerRuntime>,
-    predicate: impl FnMut(&DmlCandidate<'_>) -> Result<bool, E>,
+    mut predicate: impl FnMut(&DmlCandidate<'_>) -> Result<bool, E>,
     hooks: &mut Hooks<'_>,
 ) -> Result<PartitionedDmlOutcome, PartitionedDmlFailure<E>> {
     let mut state = JobState {
@@ -374,22 +374,31 @@ fn run_partitioned<E>(
         has_record: false,
         first_chunk: true,
     };
-    let result = chunk_loop(
+    // 大きい一意キー索引の作り直しが見つかったチャンクは破棄し、作り直した後に、ジョブの再開と同じ照合から
+    // 続ける（権限もチャンクごとに判定し直す）。
+    let result = crate::constraint::rebuild::run_chunks_with_retry(
         storage,
-        table,
-        ctx,
-        ledger_write,
-        hash,
-        expected_schema,
-        needs_embedding,
-        limits,
-        max_affected_total,
-        fixed_time,
-        kind,
-        triggers,
-        predicate,
-        hooks,
-        &mut state,
+        |_| PartitionedStopCause::DeadlineExceeded,
+        |_| {
+            state.first_chunk = true;
+            chunk_loop(
+                storage,
+                table,
+                ctx,
+                ledger_write,
+                hash,
+                expected_schema,
+                needs_embedding,
+                limits,
+                max_affected_total,
+                fixed_time,
+                kind,
+                triggers,
+                &mut predicate,
+                hooks,
+                &mut state,
+            )
+        },
     );
     result.map_err(|cause| PartitionedDmlFailure {
         cause,
