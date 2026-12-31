@@ -218,6 +218,7 @@ pub mod keyset;
 pub mod lexer;
 pub mod lock_table;
 pub mod mode;
+pub(crate) mod name_match;
 pub(crate) mod numeric_fn;
 pub(crate) mod object_privilege;
 pub(crate) mod order_value;

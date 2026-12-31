@@ -241,12 +241,11 @@ impl<'a> TriggerWriteHandle<'a> {
     /// カタログを読めない場合は `Err`（fail-closed）。
     fn cascaded_delete_tables(&self, table: &str) -> Result<Vec<String>, SqlSurfaceError> {
         use crate::catalog::ReferentialAction as Ra;
-        // 状態の訪問済み: (表名の小文字, None=削除 / Some(列名)=その列が更新)。
-        let mut seen: Vec<(String, Option<String>)> = vec![(table.to_ascii_lowercase(), None)];
+        // 状態の訪問済み: (表名, None=削除 / Some(列名)=その列が更新)。
+        let mut seen: Vec<(String, Option<String>)> = vec![(table.to_string(), None)];
         // 探索待ち: (表名, None=削除 / Some(更新された列名の一覧))。
         let mut stack: Vec<(String, Option<Vec<String>>)> = vec![(table.to_string(), None)];
         let mut out: Vec<String> = Vec::new();
-        let start = table.to_ascii_lowercase();
         while let Some((parent, change)) = stack.pop() {
             let referencing =
                 crate::catalog::referencing_foreign_keys_in_txn(self.write_txn, &parent).map_err(
@@ -282,8 +281,9 @@ impl<'a> TriggerWriteHandle<'a> {
                     // SET NULL・SET DEFAULT は、どちらの経路でも子の FK 列の更新になる。
                     _ => Some(fk.columns().to_vec()),
                 };
-                let key = child.name.to_ascii_lowercase();
-                if key != start && !out.iter().any(|t| t.eq_ignore_ascii_case(&child.name)) {
+                // 表名は綴りどおりに区別する（大小だけ違う子表を 1 つに数えると、遅延 FK の検査から漏れる）。
+                let key = child.name.clone();
+                if key != table && !out.contains(&key) {
                     out.push(child.name.clone());
                 }
                 match child_change {

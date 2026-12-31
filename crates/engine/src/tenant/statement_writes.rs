@@ -62,8 +62,9 @@ impl Drop for StatementWritesScope {
     }
 }
 
+/// 表名は綴りどおりに区別する（行の物理キーと同じ。大小だけ違う表の行を取り違えない）。
 fn key(table: &str, id: u64) -> (String, u64) {
-    (table.to_ascii_lowercase(), id)
+    (table.to_string(), id)
 }
 
 /// 行の書き込み（挿入・更新・削除）を記録する。スコープが無いときは何もしない。
@@ -94,7 +95,7 @@ mod tests {
         assert!(!is_prior("t", 1));
         record("t", 1);
         let scope = StatementWritesScope::enter();
-        record("T", 1);
+        record("t", 1);
         assert!(
             !is_prior("t", 1),
             "same substatement must not exclude its own rows"
@@ -103,6 +104,7 @@ mod tests {
         assert!(is_prior("t", 1));
         assert!(!is_prior("t", 2));
         assert!(!is_prior("u", 1));
+        assert!(!is_prior("T", 1), "a case-variant name is another table");
         drop(scope);
         assert!(!is_prior("t", 1), "scope drop must clear the set");
     }

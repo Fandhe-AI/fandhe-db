@@ -747,6 +747,16 @@ pub(crate) fn remove_triggers_referencing_function_in_txn(
     Ok(())
 }
 
+/// 保存済みの `WHEN` 条件のトークンが `NEW`／`OLD` 経由で読む列の名前。発火時の読み取りは引用符なしの名前を
+/// 小文字で引くので、定義時の検査・列の依存の検査も同じ名前で行う（書かれた綴りで見ると、`val` を読む
+/// `NEW.Val` があっても `val` を落とせてしまう）。
+pub(crate) fn when_column_read(token: &crate::sql::lexer::Token) -> Option<String> {
+    match token {
+        crate::sql::lexer::Token::QualifiedIdent { name, .. } => Some(name.to_ascii_lowercase()),
+        _ => None,
+    }
+}
+
 /// 表 `table_key` のいずれかのテナントのトリガが `UPDATE OF` で列 `column` を参照しているか
 /// または `WHEN` 条件の `NEW`／`OLD` 参照で列 `column` を使っているか
 /// （`RENAME COLUMN`・`DROP COLUMN`・`ALTER COLUMN TYPE` の暫定ガード用。表が無ければ `false`）。
@@ -779,11 +789,15 @@ pub(crate) fn triggers_referencing_column_in_txn<R: ReadSource>(
         }
         // WHEN 条件が NEW／OLD 経由で参照する列も依存として扱う（Issue #3190）。
         if let Some(w) = def.when_sql.as_deref() {
-            match crate::sql::lexer::tokenize_rendered(w, crate::sql::session_word::Input::Expression) {
+            match crate::sql::lexer::tokenize_rendered(
+                w,
+                crate::sql::session_word::Input::Expression,
+            ) {
                 Ok(ts) => {
-                    if ts.iter().any(|t| {
-                        matches!(t, crate::sql::lexer::Token::QualifiedIdent { name, .. } if name == column)
-                    }) {
+                    if ts
+                        .iter()
+                        .any(|t| when_column_read(t).is_some_and(|n| n == column))
+                    {
                         return Ok(true);
                     }
                 }
@@ -916,9 +930,9 @@ impl Storage {
                     )
                     .map_err(|_| invalid("trigger WHEN condition is not supported"))?;
                     for t in &tokens {
-                        if let crate::sql::lexer::Token::QualifiedIdent { name, .. } = t {
-                            if !schema.columns.iter().any(|c| &c.name == name) {
-                                return Err(CatalogError::ColumnNotFound(name.clone()));
+                        if let Some(name) = when_column_read(t) {
+                            if !schema.columns.iter().any(|c| c.name == name) {
+                                return Err(CatalogError::ColumnNotFound(name));
                             }
                         }
                     }

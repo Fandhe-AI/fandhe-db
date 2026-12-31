@@ -359,6 +359,9 @@ mod plpgsql_trigger_invoker_tests;
 // トリガ本体の `DELETE`・表を読む `SELECT` の結合テスト（Issue #3187・SQL-68）。
 #[cfg(test)]
 mod plpgsql_trigger_delete_select_tests;
+// 大小だけ違う名前の列・表を取り違えないことの結合テスト（Issue #4697）。
+#[cfg(test)]
+mod case_only_names_tests;
 // トリガ関数の内部 API の結合テスト（Issue #2228・SQL-68）。
 #[cfg(test)]
 mod plpgsql_trigger_tests;

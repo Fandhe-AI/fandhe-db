@@ -101,10 +101,12 @@ impl EngineCore {
                 crate::sql::session_word::Input::Expression,
             ) {
                 for t in &tokens {
-                    if let Token::QualifiedIdent { qualifier, name } = t {
+                    if let (Token::QualifiedIdent { qualifier, .. }, Some(read)) =
+                        (t, crate::catalog::trigger::when_column_read(t))
+                    {
                         // 発火時の NEW／OLD は利用者列だけが束縛される（`trigger_vars_from_call`）。
                         // 疑似列 `id` は束縛されないため、定義時に拒否する。
-                        let Some(column) = schema.columns.iter().find(|c| &c.name == name) else {
+                        let Some(column) = schema.columns.iter().find(|c| c.name == read) else {
                             return Err(SqlSurfaceError::undefined_column(
                                 "column in trigger WHEN condition",
                             ));
