@@ -23,6 +23,18 @@ fn build_fixture_db(db: &str) {
     for sql in dump_fixture::SETUP {
         a.exec(sql);
     }
+    // fixture の定義はすべて新しく作るので整数の計算になる。計算の版の指示（`arithmetic` の枠）も往復させるため、
+    // 以前の版で作ったもの（版の記録が無い定義）を 1 つ足す。
+    let ctx = engine::policy::PolicyContext::new("tenant-a").expect("ctx");
+    let mut session = engine::sql::mode::SessionState::default();
+    session.allow_ddl();
+    core.restore_definition(
+        &ctx,
+        &mut session,
+        "CREATE TABLE legacy_half (id BIGINT PRIMARY KEY, a INTEGER, CHECK (a / 2 > 1))",
+        engine::core::RestoredArithmetic::Unrecorded,
+    )
+    .expect("legacy definition");
 }
 
 /// 全表・VIEW の値を読み出す（`Cell` の `Debug` 表記。往復後の比較用）。
@@ -68,6 +80,7 @@ fn round_trip_through_cli(label: &str, format: &str) {
             "dump lacks kind {kind}"
         );
     }
+    assert!(text.contains("\n-- @typed "), "dump lacks a typed mark");
 
     let restored = s(&dir.join("restored.redb")).to_string();
     let o = run(&["dump-restore", "--from", &out, "--db", &restored]);
@@ -105,9 +118,9 @@ fn full_fixture_round_trips_through_cli_insert() {
 struct Frame {
     start: usize,
     end: usize,
-    /// 直前に並ぶ計算の版の指示（`arithmetic`）の先頭。無ければ `start`（Issue #4647）。
+    /// 直前に並ぶ計算の版の指示（`arithmetic`）・印（`typed`）の先頭。無ければ `start`（Issue #4647）。
     unit_start: usize,
-    /// `@stmt` の種別語、COPY の枠は `copy`。
+    /// `@stmt` の種別語、COPY の枠は `copy`、本文の無い `@typed` の行は `typed`。
     kind: String,
 }
 
@@ -124,6 +137,16 @@ fn parse_frames(text: &str) -> (usize, Vec<Frame>, usize) {
         let line = &text[pos..nl];
         if line == "-- end" {
             return (header_end, frames, pos);
+        }
+        if line.starts_with("-- @typed ") {
+            frames.push(Frame {
+                start: pos,
+                end: nl + 1,
+                unit_start,
+                kind: "typed".to_string(),
+            });
+            pos = nl + 1;
+            continue;
         }
         let mut it = line.split(' ');
         assert_eq!(it.next(), Some("--"));
@@ -282,6 +305,11 @@ fn damaged_full_fixture_dumps_are_rejected_and_publish_nothing() {
         let name = |what: &str| format!("{what}@{}:{}", f.kind, f.start);
         // 見出しの `@`、本文の終端の `;`。
         flips.push((name("at"), f.start + 3, b'#', Reject::Malformed));
+        if f.kind == "typed" {
+            // 本文も長さも無い。代わりに、対象の名前を閉じる引用符を壊す。
+            flips.push((name("quote"), marker_end - 1, b'#', Reject::NotAllowed));
+            continue;
+        }
         flips.push((
             name("semicolon"),
             semicolon_pos(&text, f, marker_end),
@@ -340,7 +368,7 @@ fn damaged_full_fixture_dumps_are_rejected_and_publish_nothing() {
             .unwrap_or_else(|| panic!("fixture lacks {k}"))
             .clone()
     };
-    // 計算の版の指示は対象の文の直前にだけ置けるので、入れ替え・重複では対象の文と一緒に動かす。
+    // 計算の版の指示・印は対象の文の直前にだけ置けるので、入れ替え・重複では対象の文と一緒に動かす。
     let slice = |f: &Frame| text[f.unit_start..f.end].to_string();
     let first_table = kind_first("table");
     let moves: Vec<(&str, Frame)> = vec![
@@ -403,8 +431,8 @@ fn damaged_full_fixture_dumps_are_rejected_and_publish_nothing() {
         }
         let mut s2 = String::new();
         s2.push_str(&text[..f.end]);
-        let why = if f.kind == "arithmetic" {
-            // 同じ定義への指示は 1 つだけ（実行の前に拒否する）。
+        let why = if f.kind == "arithmetic" || f.kind == "typed" {
+            // 同じ定義への指示・印は 1 つだけ（実行の前に拒否する）。
             s2.push_str(&text[f.start..f.end]);
             Reject::NotAllowed
         } else {

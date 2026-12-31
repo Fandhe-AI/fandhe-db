@@ -152,8 +152,12 @@ CHECK が違反になるのは述語が FALSE のときだけで、UNKNOWN（NUL
   オーナー判断（2026-10-02・Issue #1336・TABLE-16）で数値あふれと同じ `22003` へ
   是正した（拒否の判定境界は不変）。`INTEGER`／`REAL` は `f64` で常に
   正確に表現できる。
-- **既知の PostgreSQL との相違**（記録のみ）: 算術は `f64` で行うため `/` は
-  整数の切り捨て除算にならない。`REAL` と小数リテラルの比較は `f32` を
+- **整数の算術**（Issue #4647）: 新しく作る制約は、文の条件・投影と同じ型付きの算術で
+  検査する（整数どうしの `/` は 0 の方向へ切り捨て、`smallint`・`integer`・`bigint` の
+  範囲を超えると `22003`。PostgreSQL 17 と同じ）。以前の版で作った制約は、作り直すまで
+  `f64` で計算する（`3 / 2` は 1.5）。制約ごとの計算の版は
+  [stored-definition-arithmetic.md](stored-definition-arithmetic.md)
+- **既知の PostgreSQL との相違**（記録のみ）: `REAL` と小数リテラルの比較は `f32` を
   `f64` へ昇格した値で行う。単項マイナスがないため `CHECK (qty > -1)` は
   `42601` になり、`CHECK (qty > 0 - 1)` なら受理される。
 - **エラーコード**: CHECK 用の新しい variant は追加していない（`SqlSurfaceError` を

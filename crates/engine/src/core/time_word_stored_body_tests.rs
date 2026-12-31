@@ -2,7 +2,7 @@
 //! （SQL-37 のポインタ。Issue #4636）。
 
 use super::{EngineCore, RestoredArithmetic};
-use crate::catalog::ddl_export::restore_directive::ArithmeticDirectives;
+use crate::catalog::ddl_export::restore_directive::{ArithmeticDirectives, TYPED_MARK_PREFIX};
 use crate::kernel::CpuScalarProvider;
 use crate::policy::PolicyContext;
 use crate::sql::mode::SessionState;
@@ -136,13 +136,17 @@ fn dump(core: &EngineCore) -> Vec<String> {
     statements
 }
 
-/// 書き出した文を流す。`CHECK` を持つ表は、計算の版の指示ごと復元の入口へ渡す（Issue #4647）。
+/// 書き出した文を流す。`CHECK` を持つ表は、計算の版の指示・印ごと復元の入口へ渡す（Issue #4647）。
 fn restore(statements: &[String], core: &EngineCore) {
     let ctx = PolicyContext::new("tenant-a").expect("ctx");
     let mut directives = ArithmeticDirectives::default();
     for sql in statements {
         if sql.starts_with("RESTORE ") {
             directives.push(sql).expect("directive");
+            continue;
+        }
+        if sql.starts_with(TYPED_MARK_PREFIX) {
+            directives.push_typed(sql).expect("mark");
             continue;
         }
         if directives.is_empty() {

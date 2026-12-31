@@ -2,11 +2,11 @@
 //! （Issue #4647。ポインタ: SQL-24・SQL-42・SQL-57・SQL-58・RLS-7・RLS-13）。
 //!
 //! 期待値は Rust の整数演算（除算は 0 方向の切り捨て）で本実装と独立に作るか、PostgreSQL 17 の実測
-//! （`scripts/pg17_compare/integer_arith_conditions/`）を写す。保存される定義（`CHECK`・索引・ポリシー）の
-//! 計算が変わっていないことも固定する。
+//! （`scripts/pg17_compare/integer_arith_conditions/`）を写す。保存される定義（`CHECK`・索引）は、
+//! 以前の版で作ったものが以前の計算のまま、新しく作るものが整数の計算であることを固定する。
 
 use engine::catalog::{ColumnDef, ColumnType, TableSchema};
-use engine::core::EngineCore;
+use engine::core::{EngineCore, RestoreDefinitionError, RestoredArithmetic};
 use engine::kernel::CpuScalarProvider;
 use engine::policy::PolicyContext;
 use engine::sql::allowlist::SqlSurfaceError;
@@ -43,6 +43,18 @@ fn run(core: &EngineCore, tenant: &str, sql: &str) -> Result<SqlOutcome, SqlSurf
 
 fn ok(core: &EngineCore, tenant: &str, sql: &str) {
     run(core, tenant, sql).unwrap_or_else(|e| panic!("{sql:?} should succeed: {e:?}"));
+}
+
+/// 計算の版の記録が無い（以前の版で作ったのと同じ）定義を作る。版を運ばないダンプの復元と同じ入口。
+fn create_unrecorded(core: &EngineCore, sql: &str) -> Result<(), String> {
+    let mut s = SessionState::default();
+    s.allow_ddl();
+    core.restore_definition(&ctx_for("t1"), &mut s, sql, RestoredArithmetic::Unrecorded)
+        .map(|_| ())
+        .map_err(|e| match e {
+            RestoreDefinitionError::Sql(e) => e.wire_code().to_string(),
+            RestoreDefinitionError::Rejected => "rejected".to_string(),
+        })
 }
 
 fn code(core: &EngineCore, tenant: &str, sql: &str) -> String {
@@ -525,7 +537,8 @@ fn arithmetic_errors_have_fixed_messages() {
     assert_eq!(ids(&core, "id > 0").len(), A.len() + 1);
 }
 
-/// 他テナントの行だけがゼロ除算・範囲外になっても、結果も成否も変わらない。
+/// 他テナントの行だけがゼロ除算・範囲外になっても、読み取りと DML の結果も成否も変わらない（索引の作成は対象外。
+/// [`index_creation_evaluates_rows_of_every_tenant`]）。
 #[test]
 fn rows_of_other_tenants_never_raise_arithmetic_errors() {
     let (core, _g) = setup("sql4647-tenant");
@@ -542,7 +555,8 @@ fn rows_of_other_tenants_never_raise_arithmetic_errors() {
     let before = snapshot();
     insert_foreign(&core, 40, 0);
     insert_foreign(&core, 41, 1000);
-    ok(&core, "t1", "CREATE INDEX ix ON t ((a + 2147483600))");
+    // 以前の計算の索引（範囲外にならない）があっても、読み取りは自テナントの行だけで決まる。
+    create_unrecorded(&core, "CREATE INDEX ix ON t ((a + 2147483600))").expect("float index");
     assert_eq!(snapshot(), before);
     ok(&core, "t1", "UPDATE t SET n = 1 WHERE a + 2147483600 > 0");
     ok(
@@ -555,6 +569,37 @@ fn rows_of_other_tenants_never_raise_arithmetic_errors() {
     assert_eq!(code(&core, "t2", sql), "22003", "{sql}");
 }
 
+/// 索引の作成は、別テナントの行の値が原因で失敗しうる（全テナントの既存行を評価するため。以前からの設計。
+/// `docs/design/expression-index.md` D3）。計算の版には依らない。応答は固定の文言で、行の値もテナントも含まない。
+#[test]
+fn index_creation_evaluates_rows_of_every_tenant() {
+    let (core, _g) = setup("sql4647-tenant-index");
+    ok(&core, "t1", "DELETE FROM t WHERE a = 0");
+    let division = "CREATE INDEX iz ON t ((100 / a))";
+    let addition = "CREATE INDEX ix ON t ((a + 2147483600))";
+    // 対照: 別テナントの行が入るまでは、同じ文が成功する。
+    for (sql, name) in [(division, "iz"), (addition, "ix")] {
+        ok(&core, "t1", sql);
+        ok(&core, "t1", &format!("DROP INDEX {name}"));
+    }
+    insert_foreign(&core, 40, 0);
+    insert_foreign(&core, 41, 1000);
+    assert_eq!(
+        create_unrecorded(&core, division),
+        Err("22012".to_string()),
+        "the previous arithmetic"
+    );
+    for (sql, expected) in [(division, "22012"), (addition, "22003")] {
+        let e = run(&core, "t1", sql).expect_err(sql);
+        assert_eq!(e.wire_code(), expected, "{sql}");
+        let msg = e.client_message();
+        assert!(
+            !msg.contains("1000") && !msg.contains("214748") && !msg.contains("t2"),
+            "{sql}: {msg}"
+        );
+    }
+}
+
 /// 他テナント `t2` の行（値は桁あふれ・ゼロ除算の種）を置く。
 fn insert_foreign(core: &EngineCore, id: u64, a: i64) {
     ok(
@@ -564,21 +609,22 @@ fn insert_foreign(core: &EngineCore, id: u64, a: i64) {
     );
 }
 
-/// ポリシーが隠す行を条件が評価してエラーにならず、ポリシー自身の計算は変わらない。
+/// ポリシーが隠す行を条件が評価してエラーにならず、ポリシー自身は作ったときの計算で判定する。
 #[test]
 fn policies_run_before_conditions_and_keep_their_own_arithmetic() {
     let (core, _g) = setup("sql4647-policy");
     insert(&core, "t1", 20, Some(1000));
     ok(&core, "t1", "ALTER TABLE t ENABLE ROW LEVEL SECURITY");
     ok(&core, "t1", "ALTER TABLE t FORCE ROW LEVEL SECURITY");
-    // 浮動小数の計算では `a = 2` だけ、整数除算なら `a = 3` も通る。
-    ok(
-        &core,
-        "t1",
-        "CREATE POLICY p ON t FOR ALL USING (a / 2 = 1)",
-    );
+    // 以前の版で作ったポリシーは浮動小数の計算のままで `a = 2` だけ、新しく作るポリシーは整数除算で `a = 3` も通す。
+    let policy = "CREATE POLICY p ON t FOR ALL USING (a / 2 = 1)";
+    create_unrecorded(&core, policy).expect("float policy");
     assert_eq!(ids(&core, "id > 0"), vec![2]);
     assert_eq!(ids(&core, "a / 2 = 1"), vec![2]);
+    ok(&core, "t1", "DROP POLICY p ON t");
+    ok(&core, "t1", policy);
+    assert_eq!(ids(&core, "id > 0"), vec![1, 2]);
+    assert_eq!(ids(&core, "a / 2 = 1"), vec![1, 2]);
     ok(&core, "t1", "DROP POLICY p ON t");
     ok(
         &core,
@@ -613,20 +659,28 @@ fn policies_run_before_conditions_and_keep_their_own_arithmetic() {
     assert_eq!(ids(&core, "id > 0").len(), A.len());
 }
 
-/// `CHECK`・一意の式索引・部分索引・UDF の本体は、これまでの計算のまま。
-/// tracked: #4647
+/// 以前の版で作った `CHECK`・一意の式索引・部分索引（計算の版の記録が無い定義）は、作り直すまで以前の計算のまま。
 #[test]
 fn stored_definitions_keep_their_arithmetic() {
     let (core, _g) = setup("sql4647-stored");
-    for sql in [
-        "CREATE TABLE c (id int PRIMARY KEY, a int, CHECK (a / 2 = 1))",
-        "INSERT INTO c VALUES (1, 2)",
+    let recorded_as_float = |sql: &str| create_unrecorded(&core, sql).expect(sql);
+    recorded_as_float("CREATE TABLE c (id int PRIMARY KEY, a int, CHECK (a / 2 = 1))");
+    ok(&core, "t1", "INSERT INTO c VALUES (1, 2)");
+    ok(
+        &core,
+        "t1",
         "CREATE TABLE u (id int PRIMARY KEY, a int, k int)",
-        "CREATE UNIQUE INDEX ui ON u ((a / 2))",
+    );
+    recorded_as_float("CREATE UNIQUE INDEX ui ON u ((a / 2))");
+    ok(
+        &core,
+        "t1",
+        "CREATE TABLE p (id int PRIMARY KEY, a int, k int)",
+    );
+    recorded_as_float("CREATE UNIQUE INDEX pi ON p (k) WHERE a / 2 = 1");
+    for sql in [
         "INSERT INTO u VALUES (1, 2, 7)",
         "INSERT INTO u VALUES (2, 3, 7)",
-        "CREATE TABLE p (id int PRIMARY KEY, a int, k int)",
-        "CREATE UNIQUE INDEX pi ON p (k) WHERE a / 2 = 1",
         "INSERT INTO p VALUES (1, 2, 7)",
         "INSERT INTO p VALUES (2, 3, 7)",
     ] {
@@ -649,6 +703,42 @@ fn stored_definitions_keep_their_arithmetic() {
         "INSERT INTO p VALUES (1, 9, 9) ON CONFLICT (id) DO NOTHING",
     );
     assert_eq!(table(&core, "SELECT a FROM p WHERE id = 1"), "2");
+}
+
+/// 新しく作る `CHECK`・一意の式索引・部分索引は、文の条件と同じ整数の計算（PostgreSQL 17 と同じ）で判定する。
+#[test]
+fn new_stored_definitions_use_integer_arithmetic() {
+    let (core, _g) = setup("sql4647-stored-new");
+    for sql in [
+        "CREATE TABLE c (id int PRIMARY KEY, a int, CHECK (a / 2 = 1))",
+        "INSERT INTO c VALUES (1, 2)",
+        "INSERT INTO c VALUES (2, 3)",
+        "CREATE TABLE u (id int PRIMARY KEY, a int, k int)",
+        "CREATE UNIQUE INDEX ui ON u ((a / 2))",
+        "INSERT INTO u VALUES (1, 2, 7)",
+        "INSERT INTO u VALUES (3, 4, 7)",
+        "CREATE TABLE p (id int PRIMARY KEY, a int, k int)",
+        "CREATE UNIQUE INDEX pi ON p (k) WHERE a / 2 = 1",
+        "INSERT INTO p VALUES (1, 2, 7)",
+        "INSERT INTO p VALUES (3, 4, 7)",
+    ] {
+        ok(&core, "t1", sql);
+    }
+    for (sql, expected) in [
+        ("INSERT INTO c VALUES (3, 4)", "23514"),
+        ("UPDATE c SET a = 5 WHERE id = 1", "23514"),
+        ("INSERT INTO u VALUES (2, 3, 7)", "23505"),
+        ("INSERT INTO p VALUES (2, 3, 7)", "23505"),
+    ] {
+        assert_eq!(code(&core, "t1", sql), expected, "{sql}");
+    }
+    for sql in [
+        "SELECT id FROM u WHERE a / 2 = 1 ORDER BY id",
+        "SELECT id FROM p WHERE a / 2 = 1 AND k = 7 ORDER BY id",
+    ] {
+        assert_eq!(table(&core, sql), "1", "{sql}");
+    }
+    assert_eq!(table(&core, "SELECT id FROM c ORDER BY id"), "1|2");
 }
 
 /// 自動更新可能なビューの検査は、読み取りと同じ計算で行の可否を決める。

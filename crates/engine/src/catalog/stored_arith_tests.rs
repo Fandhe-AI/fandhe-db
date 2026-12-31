@@ -1,10 +1,11 @@
 //! 保存される定義（`CHECK`・索引・行ポリシー・関数）の計算の版の記録の単体テスト（Issue #4647。設計記録:
 //! `docs/design/stored-definition-arithmetic.md`）。
 //!
-//! 現在の形式は計算の版の欄を持たず、記録が無い定義は倍精度（[`ExprArith::Float`]）で計算する。整数の算術
-//! （[`ExprArith::Typed`]）の記録は、書くことも読むこともまだできない。ここでは次を固定する:
-//! (1) 書く側が `Typed` を落として書かずに拒否する、(2) 読む側が、知らない版と欄の過不足・重複を拒否する、
-//! (3) その拒否が SQL の水準でも検査の読み飛ばしにならず、クライアントへ定義の名前や内容を出さない。
+//! 記録が無い定義は倍精度（[`ExprArith::Float`]）で計算し、`CHECK`・索引・行ポリシーは整数の算術
+//! （[`ExprArith::Typed`]）の印も書ける（関数はまだ書けない）。ここでは次を固定する:
+//! (1) `Typed` は往復し、`Float` のバイト列は印が無かった頃と同じ、(2) 版の混ざった索引と `Typed` の関数は書かずに
+//! 拒否する、(3) 読む側が、知らない版と欄の過不足・重複を拒否する、(4) その拒否が SQL の水準でも検査の読み飛ばしに
+//! ならず、クライアントへ定義の名前や内容を出さない。
 
 use super::function::{
     decode_function_def, encode_function_def, FunctionAttributes, FunctionDef, FunctionLanguage,
@@ -106,58 +107,42 @@ fn assert_rejected<T: std::fmt::Debug>(got: Result<T>, what: &str) {
     }
 }
 
-/// 書く側は `Typed` を黙って落とさず `Invalid` で拒否する。`Float` は書けて、読むと `Float` に戻る。
+/// どちらの版の定義も往復する。版の混ざった索引と `Typed` の関数は、印を落として書かずに拒否する。
 #[test]
-fn encoders_refuse_typed_arithmetic_and_float_round_trips() {
+fn both_arithmetics_round_trip_and_mixed_indexes_are_refused() {
     use ExprArith::{Float, Typed};
     let invalid = |r: Result<Vec<u8>>, what: &str| {
         assert!(matches!(r, Err(CatalogError::Invalid(_))), "{what}: {r:?}");
     };
-    invalid(encode_schema(&check_schema(Typed)), "check");
-    invalid(encode_policy_def(&policy_def(Typed)), "policy");
     invalid(encode_function_def(&function_def(Typed)), "function");
     for unique in [false, true] {
-        for (e, p) in [
-            (Some(Typed), None),
-            (None, Some(Typed)),
-            (Some(Typed), Some(Typed)),
-            // 1 つの索引の中で版が混ざった定義も書かない。
-            (Some(Float), Some(Typed)),
-            (Some(Typed), Some(Float)),
-        ] {
+        for (e, p) in [(Some(Float), Some(Typed)), (Some(Typed), Some(Float))] {
             let def = index_def(e.map(expression), p.map(predicate)).with_unique(unique);
             invalid(encode_index_def(&def), &format!("index {e:?} {p:?}"));
         }
-        let def = index_def(Some(expression(Float)), Some(predicate(Float))).with_unique(unique);
-        let bytes = encode_index_def(&def).expect("encode index");
-        assert_eq!(decode_index_def("i", &bytes).expect("decode index"), def);
     }
-
-    // 版の混在の検査は `Typed` の拒否とは別に働く。`Typed` を保存できるようになっても混在は書けない。
-    for (e, p, want) in [
-        (Some(Float), Some(Typed), None),
-        (Some(Typed), Some(Float), None),
-        (Some(Typed), Some(Typed), Some(Some(Typed))),
-        (Some(Float), None, Some(Some(Float))),
-        (None, Some(Typed), Some(Some(Typed))),
-        (None, None, Some(None)),
-    ] {
-        let def = index_def(e.map(expression), p.map(predicate));
-        assert_eq!(uniform_index_arith(&def).ok(), want, "{e:?} {p:?}");
+    for arith in [Float, Typed] {
+        for unique in [false, true] {
+            for (e, p) in [(true, false), (false, true), (true, true)] {
+                let def = index_def(e.then(|| expression(arith)), p.then(|| predicate(arith)))
+                    .with_unique(unique);
+                let bytes = encode_index_def(&def).expect("encode index");
+                assert_eq!(decode_index_def("i", &bytes).expect("decode index"), def);
+            }
+        }
+        let schema = check_schema(arith);
+        let bytes = encode_schema(&schema).expect("encode schema");
+        assert_eq!(
+            decode_schema("docs", &bytes).expect("decode schema"),
+            schema
+        );
+        let policy = policy_def(arith);
+        let bytes = encode_policy_def(&policy).expect("encode policy");
+        assert_eq!(
+            decode_policy_def("secret_name", &bytes).expect("decode policy"),
+            policy
+        );
     }
-
-    let schema = check_schema(Float);
-    let bytes = encode_schema(&schema).expect("encode schema");
-    assert_eq!(
-        decode_schema("docs", &bytes).expect("decode schema"),
-        schema
-    );
-    let policy = policy_def(Float);
-    let bytes = encode_policy_def(&policy).expect("encode policy");
-    assert_eq!(
-        decode_policy_def("secret_name", &bytes).expect("decode policy"),
-        policy
-    );
     let function = function_def(Float);
     let bytes = encode_function_def(&function).expect("encode function");
     assert_eq!(
@@ -166,7 +151,47 @@ fn encoders_refuse_typed_arithmetic_and_float_round_trips() {
     );
 }
 
-/// `CHECK` の行は欄がちょうど 3 個。4 個目（計算の版）・重複・欠落はどれも拒否する。
+/// 永続化するバイト列の固定値。`Float` は印の無かった頃の形のまま、`Typed` は印の分だけが違う。
+#[test]
+fn persisted_bytes_of_both_arithmetics_are_golden() {
+    use ExprArith::{Float, Typed};
+    let hex = "7365637265745f636f6c202f2032203d2031";
+    let check_line = |arith| {
+        let text = String::from_utf8(encode_schema(&check_schema(arith)).expect("encode"));
+        let text = text.expect("utf-8");
+        let line = text.lines().find(|l| l.starts_with("check:"));
+        line.expect("check line").to_string()
+    };
+    let float = format!("check:secret_name:secret_col:{hex}");
+    assert_eq!(check_line(Float), float);
+    assert_eq!(check_line(Typed), format!("{float}:typed"));
+
+    for (e, p, unique, version) in [
+        (true, false, false, "v4"),
+        (true, false, true, "v5"),
+        (false, true, false, "v6"),
+        (true, true, true, "v7"),
+    ] {
+        let text = |arith| {
+            let def = index_def(e.then(|| expression(arith)), p.then(|| predicate(arith)))
+                .with_unique(unique);
+            String::from_utf8(encode_index_def(&def).expect("encode")).expect("utf-8")
+        };
+        let float = text(Float);
+        let rest = float
+            .strip_prefix(&format!("{version}\ndocs\nscalar\n"))
+            .unwrap_or_else(|| panic!("{version}: {float:?}"));
+        assert_eq!(text(Typed), format!("v11\ndocs\n{version}\nscalar\n{rest}"));
+    }
+
+    let float = encode_policy_def(&policy_def(Float)).expect("encode");
+    let typed = encode_policy_def(&policy_def(Typed)).expect("encode");
+    assert_eq!(float.split_first().map(|(v, _)| *v), Some(1));
+    assert_eq!(typed.split_first().map(|(v, _)| *v), Some(2));
+    assert_eq!(float.get(1..), typed.get(1..));
+}
+
+/// `CHECK` の行の 4 個目の欄は `typed` との完全一致だけを読む。知らない値・余分な欄・重複・欠落はどれも拒否する。
 #[test]
 fn check_records_with_unknown_missing_or_extra_fields_are_rejected() {
     let bytes = encode_schema(&check_schema(ExprArith::Float)).expect("encode");
@@ -182,7 +207,12 @@ fn check_records_with_unknown_missing_or_extra_fields_are_rejected() {
         .expect("predicate field")
         .to_string();
     for (what, bad) in [
-        ("arithmetic field", format!("{line}:1")),
+        ("numeric field value", format!("{line}:1")),
+        ("upper case field value", format!("{line}:Typed")),
+        ("float field value", format!("{line}:float")),
+        ("padded field value", format!("{line}:typed ")),
+        ("repeated field", format!("{line}:typed:typed")),
+        ("empty field after the mark", format!("{line}:typed:")),
         ("unknown field value", format!("{line}:9")),
         ("empty extra field", format!("{line}:")),
         ("two extra fields", format!("{line}:1:1")),
@@ -226,7 +256,7 @@ fn index_records_with_unknown_version_or_wrong_rows_are_rejected() {
             .with_unique(unique);
         let good = String::from_utf8(encode_index_def(&def).expect("encode")).expect("utf-8");
         let lines: Vec<&str> = good.split('\n').collect();
-        for version in ["v11", "v0", "v44", "4", ""] {
+        for version in ["v11", "v12", "v0", "v44", "4", ""] {
             let mut l = lines.clone();
             if let Some(first) = l.first_mut() {
                 *first = version;
@@ -254,6 +284,46 @@ fn index_records_with_unknown_version_or_wrong_rows_are_rejected() {
     }
 }
 
+/// 型付きの計算の索引の記録（`v11`）は、式か述語を持つ版だけを包む。包む版の欠落・別の版・入れ子・行の過不足は拒否する。
+#[test]
+fn typed_index_records_with_a_wrong_base_version_or_rows_are_rejected() {
+    use ExprArith::Typed;
+    let def = index_def(Some(expression(Typed)), Some(predicate(Typed))).with_unique(true);
+    let good = String::from_utf8(encode_index_def(&def).expect("encode")).expect("utf-8");
+    let lines: Vec<&str> = good.split('\n').collect();
+    assert_eq!(lines.get(..3), Some(&["v11", "docs", "v7"][..]));
+    for base in [
+        "v1", "v2", "v3", "v4", "v5", "v6", "v8", "v9", "v10", "v11", "v7 ", "7", "",
+    ] {
+        let mut l = lines.clone();
+        if let Some(b) = l.get_mut(2) {
+            *b = base;
+        }
+        assert_rejected(decode_index_def("i", l.join("\n").as_bytes()), base);
+    }
+    for i in 0..lines.len() {
+        let mut missing = lines.clone();
+        missing.remove(i);
+        assert_rejected(
+            decode_index_def("i", missing.join("\n").as_bytes()),
+            &format!("missing row {i}"),
+        );
+        let mut doubled = lines.clone();
+        doubled.insert(i, lines.get(i).copied().unwrap_or_default());
+        assert_rejected(
+            decode_index_def("i", doubled.join("\n").as_bytes()),
+            &format!("duplicated row {i}"),
+        );
+    }
+    // 計算の無い索引（列だけ）に印は付かない。
+    let plain = index_def(None, None);
+    let text = String::from_utf8(encode_index_def(&plain).expect("encode")).expect("utf-8");
+    let (version, rest) = text.split_once('\n').expect("rows");
+    let (table, rest) = rest.split_once('\n').expect("rows");
+    let wrapped = format!("v11\n{table}\n{version}\n{rest}");
+    assert_rejected(decode_index_def("i", wrapped.as_bytes()), "plain index");
+}
+
 /// ポリシーと関数の blob は、知らない版・知らないフラグ・余分なバイト・途中までのバイト列を拒否する。
 #[test]
 fn policy_and_function_blobs_with_unknown_marks_or_wrong_length_are_rejected() {
@@ -261,7 +331,7 @@ fn policy_and_function_blobs_with_unknown_marks_or_wrong_length_are_rejected() {
     let function = encode_function_def(&function_def(ExprArith::Float)).expect("encode");
     let decode_p = |b: &[u8]| decode_policy_def("secret_name", b);
     let decode_f = |b: &[u8]| decode_function_def("secret_name", "", b);
-    for version in [0u8, 2, 3, 0xff] {
+    for version in [0u8, 3, 4, 0xff] {
         for (is_policy, blob) in [(true, &policy), (false, &function)] {
             let mut bad = blob.clone();
             if let Some(b) = bad.first_mut() {
@@ -272,8 +342,7 @@ fn policy_and_function_blobs_with_unknown_marks_or_wrong_length_are_rejected() {
                 // 計算の版の 1 バイトを足した形も、版 1 の後ろに足した形も読まない。
                 bad.insert(1, 1);
                 assert_rejected(decode_p(&bad), "policy version with a mark");
-            } else if version != 2 {
-                // 関数の blob の版 2 は既存の形式。
+            } else {
                 assert_rejected(decode_f(&bad), "function version");
             }
         }
@@ -351,7 +420,7 @@ fn assert_sql_rejected(core: &EngineCore, tenant: &str, sql: &str) {
     );
 }
 
-/// 計算の版を持つ `CHECK` の記録がある表は、書き込みも読み取りも拒否する。親の表の `DELETE` は、読めない子表の
+/// 知らない計算の版を持つ `CHECK` の記録がある表は、書き込みも読み取りも拒否する。親の表の `DELETE` は、読めない子表の
 /// 参照を読み飛ばして通さない。
 #[test]
 fn check_record_with_a_version_field_blocks_the_table_and_its_parent() {
@@ -397,7 +466,7 @@ fn check_record_with_a_version_field_blocks_the_table_and_its_parent() {
     }
 }
 
-/// 計算の版を持つ索引の記録（`v11`）がある表への書き込みは、一意性の検査を飛ばさずに拒否する。
+/// 読めない索引の記録（包む版の無い `v11`）がある表への書き込みは、一意性の検査を飛ばさずに拒否する。
 #[test]
 fn index_record_with_an_unknown_version_blocks_writes() {
     let (core, _g) = reopen_with(
@@ -434,7 +503,7 @@ fn index_record_with_an_unknown_version_blocks_writes() {
     }
 }
 
-/// 計算の版を持つポリシーの記録（版 2）がある表は、そのテナントの読み書きを拒否し、別のテナントには影響しない。
+/// 知らない版のポリシーの記録がある表は、そのテナントの読み書きを拒否し、別のテナントには影響しない。
 #[test]
 fn policy_record_with_an_unknown_version_blocks_only_its_tenant() {
     let (core, _g) = reopen_with(
@@ -462,7 +531,7 @@ fn policy_record_with_an_unknown_version_blocks_only_its_tenant() {
                 .map(|v| v.value().to_vec())
                 .expect("policy entry");
             if let Some(b) = blob.first_mut() {
-                *b = 2;
+                *b = 3;
             }
             t.insert(key, blob.as_slice()).expect("insert");
         },

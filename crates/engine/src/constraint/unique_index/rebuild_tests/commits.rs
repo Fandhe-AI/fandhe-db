@@ -232,3 +232,74 @@ fn a_failure_to_advance_does_not_fail_the_commit() {
     assert_eq!(pending(&core), ["ux"], "still unfinished");
     assert_eq!(exec(&core, "t1", OTHER), Err("23505".to_string()));
 }
+
+/// 索引の定義が、同じ名前・同じ SQL のまま、もう一方の計算（倍精度・整数。Issue #4647）で作り直された後に、前の計算の
+/// 作りかけ・完成の記録が残っていても、続きから進めず、完成とみなして登録を外さない。今の計算で最初から作り直す。
+#[test]
+fn a_record_of_the_other_arithmetic_is_neither_continued_nor_taken_as_finished() {
+    // `a2` = 3 の行は、倍精度（1.5）なら述語を満たし、整数（1）なら満たさない。
+    const DEFINITION: &str = "CREATE UNIQUE INDEX ux_part ON ux (k) WHERE a2 / 2 > 1";
+    const SAME_K_AS_ROW_3: &str = "INSERT INTO ux (id, a2, k, v) VALUES (903, 903, 3, 'm')";
+    const SAME_K_AS_ROW_7: &str = "INSERT INTO ux (id, a2, k, v) VALUES (907, 907, 7, 'm')";
+    const TOUCH: &str = "UPDATE ux SET k = 40 WHERE id = 40";
+    let written = [("t1".to_string(), "ux".to_string())].into();
+    // 変更ログを有効にした DB は、有効にせずに開くと書けない。上限は既定のまま、いつも有効にして開く。
+    let open = |path: &Path| {
+        let max_keys = crate::storage::change_log::CaptureLimits::default().max_keys;
+        Arc::new(open_with_max_keys(path, max_keys))
+    };
+    let define = |path: &Path, typed: bool| {
+        let core = open(path);
+        exec(&core, "t1", "DROP INDEX ux_part").expect("drop");
+        if typed {
+            exec(&core, "t1", DEFINITION).expect(DEFINITION);
+        } else {
+            exec_float(&core, "t1", DEFINITION);
+        }
+    };
+    for (typed, finished) in [(true, false), (true, true), (false, false), (false, true)] {
+        let what = format!("typed: {typed}, finished: {finished}");
+        let (_g, path) = stuck("uniq-commits-arith");
+        define(&path, !typed);
+        if finished {
+            // 行を足さずに索引だけを完成させる。
+            exec(&open(&path), "t1", TOUCH).expect(TOUCH);
+        } else {
+            let core = limited(&path);
+            for _ in 0..5 {
+                let (result, ..) =
+                    interrupted_after(&core, 2, TIMEOUT, || exec(&core, "t1", INSERT));
+                assert_eq!(result, Err("57014".to_string()), "{what}");
+            }
+        }
+        let old = entries(&path, "t1");
+        assert!(marker(&old).is_some() && old.len() > 1, "{what}");
+        assert_eq!(is_complete(&path, "t1"), finished, "{what}");
+        define(&path, typed);
+        replace_entries(&path, "t1", &old);
+
+        let core = open(&path);
+        let rolled_back = ["BEGIN", INSERT, "ROLLBACK"];
+        try_txn(&core, "t1", &rolled_back).expect("registers the rebuild");
+        assert_eq!(pending(&core), ["ux"], "{what}");
+        let storage = core.storage_handle();
+        let advance = || crate::constraint::rebuild::advance_written(storage, &written);
+        let ((), steps) = count_steps(&core, advance);
+        assert_eq!(steps, 1, "{what}: rebuilt, not dropped as finished");
+        assert!(pending(&core).is_empty(), "{what}");
+
+        drop(core);
+        let rebuilt = entries(&path, "t1");
+        assert_ne!(marker(&rebuilt), marker(&old), "{what}");
+        // 索引を消して一度に作ったものと、バイト列で一致する。
+        delete_index_table(&path);
+        exec(&open(&path), "t1", TOUCH).expect(TOUCH);
+        assert_eq!(rebuilt, entries(&path, "t1"), "{what}");
+
+        let core = open(&path);
+        let duplicate = Err("23505".to_string());
+        assert_eq!(exec(&core, "t1", SAME_K_AS_ROW_7), duplicate, "{what}");
+        let expected = if typed { Ok(()) } else { duplicate };
+        assert_eq!(exec(&core, "t1", SAME_K_AS_ROW_3), expected, "{what}");
+    }
+}

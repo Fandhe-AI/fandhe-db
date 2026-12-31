@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 use engine::catalog::ddl_export::restore_directive::ArithmeticDirectives;
 use engine::core::{
     CopyPlan, EngineCore, RestoreDefinitionError, RestoredArithmetic, RestoredMatview,
+    RestoredStatement,
 };
 use engine::sql::copy::CopyInSession;
 use engine::sql::mode::SessionState;
@@ -351,18 +352,24 @@ fn apply(
     let mut summary = RestoreSummary::default();
     let mut ordinal: u64 = 0;
     let mut phase = Phase::Pre;
-    // 直後の `CREATE` 文を待っている計算の版の指示（Issue #4647）。
+    // 直後の `CREATE` 文を待っている計算の版の指示・印（Issue #4647）。
     let mut arithmetic = ArithmeticDirectives::default();
     while let Some(record) = reader.next_record().map_err(RestoreError::Dump)? {
         ordinal = ordinal.saturating_add(1);
         let disallowed = RestoreError::Disallowed { ordinal };
-        // 指示は溜めるだけで、対象の文と一緒に照合してから実行する。指示の後ろには指示か対象の文しか置けない。
-        if let Record::Statement { kind, sql } = &record {
-            if *kind == StmtKind::Arithmetic {
-                arithmetic.push(sql).map_err(|_| disallowed)?;
-                summary.statements = summary.statements.saturating_add(1);
-                continue;
-            }
+        // 指示と印は溜めるだけで、対象の文と一緒に照合してから実行する。後ろには指示・印か対象の文しか置けない。
+        let pushed = match &record {
+            Record::Statement {
+                kind: StmtKind::Arithmetic,
+                sql,
+            } => Some(arithmetic.push(sql)),
+            Record::TypedMark { line } => Some(arithmetic.push_typed(line)),
+            _ => None,
+        };
+        if let Some(pushed) = pushed {
+            pushed.map_err(|_| disallowed)?;
+            summary.statements = summary.statements.saturating_add(1);
+            continue;
         }
         let is_target =
             matches!(&record, Record::Statement { kind, .. } if creates_stored_expressions(*kind));
@@ -370,6 +377,7 @@ fn apply(
             return Err(disallowed);
         }
         match record {
+            Record::TypedMark { .. } => return Err(disallowed),
             Record::Statement { kind, sql } => {
                 let is_data = kind == StmtKind::Insert;
                 // ロール・権限の復元指示は SQL ではなく、テナント固有の状態なので `scope: shared` のダンプには
@@ -432,13 +440,13 @@ fn apply(
                         DumpVersion::V3 => RestoredArithmetic::Declared(&directives),
                     };
                     core.restore_definition(&ctx, session, &sql, source)
-                        .map_err(|e| match e {
-                            RestoreDefinitionError::Rejected => disallowed,
-                            RestoreDefinitionError::Sql(e) => RestoreError::Apply {
-                                ordinal,
-                                code: e.wire_code(),
-                            },
-                        })?;
+                        .map_err(|e| restore_error(e, ordinal))?;
+                    summary.statements = summary.statements.saturating_add(1);
+                    continue;
+                }
+                if let Some(expected) = expected_statement(kind) {
+                    core.restore_statement(&ctx, session, &sql, expected)
+                        .map_err(|e| restore_error(e, ordinal))?;
                     summary.statements = summary.statements.saturating_add(1);
                     continue;
                 }
@@ -473,6 +481,27 @@ fn apply(
 /// 式を持つ定義を作りうる種別（計算の版の指示の対象。Issue #4647）か。
 fn creates_stored_expressions(kind: StmtKind) -> bool {
     matches!(kind, StmtKind::Table | StmtKind::Index | StmtKind::Policy)
+}
+
+/// 同じ綴りで始まる文が式つきの定義も作れる種別について、受理する文の形（Issue #4647）。
+fn expected_statement(kind: StmtKind) -> Option<RestoredStatement> {
+    match kind {
+        StmtKind::Schema => Some(RestoredStatement::CreateSchema),
+        StmtKind::ForeignKey => Some(RestoredStatement::AddForeignKey),
+        StmtKind::RowSecurity => Some(RestoredStatement::EnableRowSecurity),
+        _ => None,
+    }
+}
+
+/// 復元専用の入口の失敗を、枠の拒否（`Rejected`。何も書いていない）と文の失敗に分ける。
+fn restore_error(e: RestoreDefinitionError, ordinal: u64) -> RestoreError {
+    match e {
+        RestoreDefinitionError::Rejected => RestoreError::Disallowed { ordinal },
+        RestoreDefinitionError::Sql(e) => RestoreError::Apply {
+            ordinal,
+            code: e.wire_code(),
+        },
+    }
 }
 
 /// 字句解析器の規則（文字列リテラル・ドル引用・コメント）で、本文が 1 文であることを確かめる。

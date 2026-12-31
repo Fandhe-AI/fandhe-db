@@ -1,17 +1,100 @@
-# 保存される定義の式の整数の算術。CHECK・索引・UDF 本体・ポリシーは PG17 との差が残る（受け皿 #4647）
-Q CREATE TABLE c (id int PRIMARY KEY, a int, CHECK (a / 2 = 1))
+# CHECK・式索引・部分索引の式の整数の算術（Issue #4647）。文の条件と同じく PG17 と一致する。
+Q CREATE TABLE c (id int PRIMARY KEY, a int, CONSTRAINT c_half CHECK (a / 2 = 1))
 Q INSERT INTO c VALUES (1, 2)
 Q INSERT INTO c VALUES (2, 3)
-Q SELECT id FROM c ORDER BY id
+Q INSERT INTO c VALUES (3, 4)
+Q INSERT INTO c VALUES (4, NULL)
+Q UPDATE c SET a = 3 WHERE id = 1
+Q UPDATE c SET a = 5 WHERE id = 1
+Q SELECT id, a FROM c ORDER BY id
+# 型・符号・剰余・入れ子
+Q CREATE TABLE ck (id int PRIMARY KEY, s smallint, a int, b bigint, d double precision)
+Q ALTER TABLE ck ADD CONSTRAINT c_s CHECK (s / 2 <> 1)
+Q ALTER TABLE ck ADD CONSTRAINT c_b CHECK (b / 2 <> 1)
+Q ALTER TABLE ck ADD CONSTRAINT c_neg CHECK (a / 2 <> -1)
+Q ALTER TABLE ck ADD CONSTRAINT c_mod CHECK (a % 4 <> -3)
+Q ALTER TABLE ck ADD CONSTRAINT c_nest CHECK ((a / 2) * 2 + a % 2 = a)
+Q ALTER TABLE ck ADD CONSTRAINT c_d CHECK (d / 2 <> 1.5)
+Q ALTER TABLE ck ADD CONSTRAINT c_n CHECK (a / 2.0 <> 4.5)
+Q INSERT INTO ck (id, s) VALUES (1, 3)
+Q INSERT INTO ck (id, b) VALUES (2, 3)
+Q INSERT INTO ck (id, a) VALUES (3, -3)
+Q INSERT INTO ck (id, a) VALUES (4, -7)
+Q INSERT INTO ck (id, a) VALUES (5, 7)
+Q INSERT INTO ck (id, d) VALUES (6, 3)
+Q INSERT INTO ck (id, a) VALUES (7, 9)
+Q INSERT INTO ck (id, a) VALUES (8, -9)
+Q SELECT id FROM ck ORDER BY id
+# 評価のエラー
+Q CREATE TABLE ce (id int PRIMARY KEY, a int, b int, CHECK (a / b > 0), CHECK (a + 1 > 0))
+Q INSERT INTO ce VALUES (1, 4, 2)
+Q INSERT INTO ce VALUES (2, 4, 0)
+Q INSERT INTO ce VALUES (3, 2147483647, 1)
+Q SELECT id FROM ce ORDER BY id
+# 既存の行が反するときは作れない
+Q CREATE TABLE ex (id int PRIMARY KEY, a int)
+Q INSERT INTO ex VALUES (1, 2), (2, 3)
+Q ALTER TABLE ex ADD CONSTRAINT ex_c CHECK (a / 2 <> 1)
+Q CREATE UNIQUE INDEX ex_u ON ex ((a / 2))
+Q CREATE INDEX ex_z ON ex ((1 / (a - 3)))
+Q CREATE UNIQUE INDEX ex_ok ON ex ((a % 2))
+Q SELECT id FROM ex WHERE a % 2 = 1 ORDER BY id
+# 一意の式索引
 Q CREATE TABLE u (id int PRIMARY KEY, a int, k int)
 Q CREATE UNIQUE INDEX ui ON u ((a / 2))
 Q INSERT INTO u VALUES (1, 2, 7)
 Q INSERT INTO u VALUES (2, 3, 7)
+Q INSERT INTO u VALUES (3, 4, 7), (4, -1, 7), (5, NULL, 7), (6, NULL, 7)
+Q INSERT INTO u VALUES (7, 1, 7)
+Q INSERT INTO u VALUES (8, 3, 7) ON CONFLICT DO NOTHING
 Q SELECT id FROM u WHERE a / 2 = 1 ORDER BY id
+Q SELECT id FROM u WHERE a / 2 = 0 ORDER BY id
+Q SELECT id FROM u WHERE a / 2 >= 1 ORDER BY id
+Q SELECT id FROM u ORDER BY a / 2, id
+# 一意の部分索引
 Q CREATE TABLE pu (id int PRIMARY KEY, a int, k int)
 Q CREATE UNIQUE INDEX pui ON pu (k) WHERE a / 2 = 1
 Q INSERT INTO pu VALUES (1, 2, 7)
 Q INSERT INTO pu VALUES (2, 3, 7)
+Q INSERT INTO pu VALUES (3, 4, 7), (4, 3, 8)
+Q UPDATE pu SET a = 3 WHERE id = 3
 Q SELECT id FROM pu WHERE a / 2 = 1 AND k = 7 ORDER BY id
+Q SELECT id FROM pu WHERE a / 2 = 1 ORDER BY id
+# 一意でない式索引・部分索引の経路と、索引の無い表の走査
+Q CREATE TABLE q (id int PRIMARY KEY, a int, b bigint)
+Q INSERT INTO q SELECT g, g - 20, g FROM generate_series(1, 40) AS s(g)
+Q CREATE INDEX q_e ON q ((a / 2))
+Q CREATE INDEX q_p ON q (b) WHERE a / 2 = 3
+Q SELECT id FROM q WHERE a / 2 = 0 ORDER BY id
+Q SELECT id FROM q WHERE a / 2 = -3 ORDER BY id
+Q SELECT id FROM q WHERE a / 2 = 3 AND b > 0 ORDER BY id
+Q SELECT id FROM q WHERE a / 2 BETWEEN 2 AND 3 ORDER BY id
+# 簡易クエリと拡張クエリで同じ結果になる
+P s1 INSERT INTO c VALUES ($1, $2)
+B "" s1 10 3
+E ""
+S
+B "" s1 11 4
+E ""
+S
+P s2 SELECT id FROM q WHERE a / 2 = 3 AND id > $1 ORDER BY id
+B "" s2 26
+E ""
+S
+P "" CREATE TABLE xq (id int PRIMARY KEY, a int, CHECK (a / 2 = 1))
+B "" ""
+E ""
+S
+Q INSERT INTO xq VALUES (1, 3)
+Q INSERT INTO xq VALUES (2, 4)
+# LANGUAGE sql の関数の本体（文として実行する）
 Q CREATE FUNCTION half(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x / 2'
 Q SELECT half(3)
+# 作り直しが失敗したら、前の定義が残る
+Q INSERT INTO c VALUES (20, 2)
+Q BEGIN
+Q ALTER TABLE c DROP CONSTRAINT c_half
+Q ALTER TABLE c ADD CONSTRAINT c_half CHECK (a / 2 = 2)
+Q ROLLBACK
+Q INSERT INTO c VALUES (21, 4)
+Q INSERT INTO c VALUES (22, 3)

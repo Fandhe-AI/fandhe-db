@@ -26,7 +26,7 @@ use crate::row_codec::ScalarRef;
 use crate::sql::allowlist::SqlSurfaceError;
 use crate::sql::expr_program::StackValue;
 use crate::sql::policy_applicability::{retain_applicable, NotApplicable, MSG_ROLE_UNBOUND};
-use crate::sql::where_tree::{BoundConjunction, BoundOrGroup};
+use crate::sql::where_tree::{is_row_value_error, BoundConjunction, BoundOrGroup};
 use crate::storage::read_source::ReadSource;
 
 /// 適用できない経路を拒否するときの固定文言（表名・ポリシー名・式を含めない）。
@@ -45,24 +45,95 @@ pub(crate) enum PolicyCmd {
 }
 
 impl PolicyCmd {
-    /// 評価の層ごとのコマンド（`FOR ALL` は各層へ常に加わる）。
+    /// 評価の層ごとのコマンド（`FOR ALL` は各層へ常に加わる）。評価する順に並べ、`SELECT` の層を先にする（読めない行で
+    /// UPDATE・DELETE のポリシーの式を評価しない）。
     fn layers(self) -> Vec<PolicyCommand> {
         match self {
             Self::Select => vec![PolicyCommand::Select],
             Self::Update { reads_existing } => {
-                let mut v = vec![PolicyCommand::Update];
-                if reads_existing {
-                    v.push(PolicyCommand::Select);
-                }
-                v
+                Self::with_select_first(PolicyCommand::Update, reads_existing)
             }
             Self::Delete { reads_existing } => {
-                let mut v = vec![PolicyCommand::Delete];
-                if reads_existing {
-                    v.push(PolicyCommand::Select);
-                }
-                v
+                Self::with_select_first(PolicyCommand::Delete, reads_existing)
             }
+        }
+    }
+
+    fn with_select_first(command: PolicyCommand, reads_existing: bool) -> Vec<PolicyCommand> {
+        if reads_existing {
+            vec![PolicyCommand::Select, command]
+        } else {
+            vec![command]
+        }
+    }
+}
+
+/// 文に適用されるポリシーの式の、計算の版の組（Issue #4647）。複数のチャンクに分けて commit する分割 DML が、途中で
+/// ポリシーを作り直されて 1 つの文の中で計算が変わるのを見つけるために使う。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PolicyAriths {
+    /// 式を持つポリシーが適用されない。
+    None,
+    /// 倍精度だけ。
+    Float,
+    /// 型付きの計算だけ。
+    Typed,
+    /// 両方（版の違うポリシーが同じ表に並ぶ、正当な状態）。どのポリシーがどの版かの一覧（内部 ID と版。ID の昇順）の
+    /// ダイジェストを持つ。両方が残ったまま 1 件だけ版が変わったことも見つけるため。
+    Mixed([u8; 32]),
+}
+
+impl PolicyAriths {
+    /// `defs` のうち `commands` の層で評価される定義の組。`WITH CHECK` だけを持つ定義も数える（版は 1 件で 1 つ）。
+    fn of(defs: &[PolicyDef], commands: &[PolicyCommand]) -> Self {
+        use crate::sql::udf_call::ExprArith;
+        let mut applied: Vec<(u64, bool)> = defs
+            .iter()
+            .filter(|d| {
+                (d.using_sql.is_some() || d.check_sql.is_some())
+                    && (d.command == PolicyCommand::All || commands.contains(&d.command))
+            })
+            .map(|d| (d.id, d.arith == ExprArith::Typed))
+            .collect();
+        let has = |typed| applied.iter().any(|(_, t)| *t == typed);
+        match (has(false), has(true)) {
+            (false, false) => Self::None,
+            (true, false) => Self::Float,
+            (false, true) => Self::Typed,
+            (true, true) => {
+                applied.sort_unstable();
+                let mut b = Vec::with_capacity(applied.len().saturating_mul(9));
+                for (id, typed) in applied {
+                    b.extend_from_slice(&id.to_le_bytes());
+                    b.push(u8::from(typed));
+                }
+                Self::Mixed(crate::crypto::sha256::digest(&b))
+            }
+        }
+    }
+
+    /// `src` の現在の定義から組を求める（式は束縛しない）。分割 DML の再送が、実行中の記録と照合するために使う。
+    /// 解決できない状態は `None`（組なし）とし、拒否はポリシーを適用する段（[`resolve_row_policy`]）に任せる。
+    pub(crate) fn current<R: ReadSource>(
+        src: &R,
+        ctx: &PolicyContext,
+        table_key: &str,
+        cmd: PolicyCmd,
+    ) -> Self {
+        applicable_defs(src, ctx, table_key, cmd)
+            .ok()
+            .flatten()
+            .map_or(Self::None, |defs| Self::of(&defs, &cmd.layers()))
+    }
+
+    /// 前のチャンクまでの組 `self` に、次のチャンクの組 `next` を続けた結果。式を評価しなかったチャンクはどの組とも
+    /// 混ざらない。計算が変わる組み合わせは `None`（呼び出し元は拒否する）。
+    pub(crate) fn followed_by(self, next: Self) -> Option<Self> {
+        match (self, next) {
+            (a, Self::None) => Some(a),
+            (Self::None, b) => Some(b),
+            (a, b) if a == b => Some(a),
+            _ => None,
         }
     }
 }
@@ -73,6 +144,7 @@ impl PolicyCmd {
 pub(crate) struct BoundRowPolicy {
     deny_all: bool,
     layers: Vec<BoundConjunction>,
+    ariths: PolicyAriths,
 }
 
 /// ポリシー段が行のデコードへ求める列・embedding。
@@ -105,6 +177,11 @@ impl BoundRowPolicy {
 
     /// 行がポリシーを通るか。`scanned` は [`Self::mark_needs`] を反映したマスクでデコードした値。
     /// 式の NULL は偽（`where_tree` の既存評価器の契約）。
+    ///
+    /// 式の評価が行の値を原因とするエラー（`22003`・`22012`・`54000` など。[`is_row_value_error`]）になっても、ほかの条件が偽なら、行は通らない（`Ok(false)`）。
+    /// 隠れる行の値が、評価の順しだいで応答に現れるのを防ぐ（Issue #4647。設計記録:
+    /// `docs/design/row-security-policy-composition.md` の「評価エラーと隠れた行」節）。どの条件も偽でなければエラーを返す。
+    /// 確かめ直すのはエラーになった行だけで、エラーを真とみなすことは無い（通る行は増えない）。
     pub(crate) fn passes(
         &self,
         scanned: &[Option<ScalarRef<'_>>],
@@ -117,11 +194,26 @@ impl BoundRowPolicy {
             return Ok(false);
         }
         for layer in &self.layers {
-            if !layer.matches(scanned, id, embedding, dim, scratch)? {
-                return Ok(false);
+            match layer.matches(scanned, id, embedding, dim, scratch) {
+                Ok(true) => {}
+                Ok(false) => return Ok(false),
+                Err(e) if is_row_value_error(&e) => {
+                    for layer in &self.layers {
+                        if layer.is_false_ignoring_row_errors(scanned, id, embedding, scratch)? {
+                            return Ok(false);
+                        }
+                    }
+                    return Err(e);
+                }
+                Err(e) => return Err(e),
             }
         }
         Ok(true)
+    }
+
+    /// 適用されるポリシーの計算の版の組。
+    pub(crate) fn ariths(&self) -> PolicyAriths {
+        self.ariths
     }
 
     /// 全行を拒否するポリシーか（テスト・計画判定用）。
@@ -191,6 +283,8 @@ fn bind_conjunction(
 }
 
 /// 1 層（1 コマンド分）を合成する。`None` は全行拒否（適用される PERMISSIVE が無い）。
+///
+/// 評価の順は PostgreSQL 17 と同じく、RESTRICTIVE（名前順。`defs` の並び）を先、PERMISSIVE の OR を後にする。
 fn compose_layer(
     defs: &[PolicyDef],
     command: PolicyCommand,
@@ -221,11 +315,33 @@ fn compose_layer(
     if permissive.is_empty() {
         return Ok(None);
     }
-    let mut groups = vec![BoundOrGroup::new(permissive)];
-    for r in restrictive {
-        groups.push(BoundOrGroup::new(vec![r]));
-    }
+    let mut groups: Vec<BoundOrGroup> = restrictive
+        .into_iter()
+        .map(|r| BoundOrGroup::new(vec![r]))
+        .collect();
+    groups.push(BoundOrGroup::new(permissive));
     Ok(Some(BoundConjunction::new(Vec::new(), Vec::new(), groups)))
+}
+
+/// 表 `table_key` に適用するポリシーの定義（名前順）。利用者ポリシーを適用しない表なら `None`。
+fn applicable_defs<R: ReadSource>(
+    src: &R,
+    ctx: &PolicyContext,
+    table_key: &str,
+    cmd: PolicyCmd,
+) -> Result<Option<Vec<PolicyDef>>, SqlSurfaceError> {
+    if !policies_apply(src, ctx, table_key)? {
+        return Ok(None);
+    }
+    let defs =
+        list_policies_in_source(src, ctx.tenant_id(), table_key).map_err(|_| unresolvable())?;
+    // `TO <ロール>` が現在ロールに効かない定義を除く（#4371）。未束縛で該当すれば文を拒否する。
+    retain_applicable(src, ctx.tenant_id(), defs, &cmd.layers())
+        .map(Some)
+        .map_err(|e| match e {
+            NotApplicable::RoleUnbound => SqlSurfaceError::feature_not_supported(MSG_ROLE_UNBOUND),
+            NotApplicable::Unresolvable => unresolvable(),
+        })
 }
 
 /// `src` から `ctx` のテナントの表 `table_key` のポリシーを解決する。適用されなければ `None`。
@@ -240,17 +356,9 @@ pub(crate) fn resolve_row_policy<R: ReadSource>(
     table_key: &str,
     cmd: PolicyCmd,
 ) -> Result<Option<BoundRowPolicy>, SqlSurfaceError> {
-    if !policies_apply(src, ctx, table_key)? {
+    let Some(defs) = applicable_defs(src, ctx, table_key, cmd)? else {
         return Ok(None);
-    }
-    let defs =
-        list_policies_in_source(src, ctx.tenant_id(), table_key).map_err(|_| unresolvable())?;
-    // `TO <ロール>` が現在ロールに効かない定義を除く（#4371）。未束縛で該当すれば文を拒否する。
-    let defs =
-        retain_applicable(src, ctx.tenant_id(), defs, &cmd.layers()).map_err(|e| match e {
-            NotApplicable::RoleUnbound => SqlSurfaceError::feature_not_supported(MSG_ROLE_UNBOUND),
-            NotApplicable::Unresolvable => unresolvable(),
-        })?;
+    };
     let mut layers = Vec::new();
     let mut deny_all = false;
     for command in cmd.layers() {
@@ -265,7 +373,11 @@ pub(crate) fn resolve_row_policy<R: ReadSource>(
     if deny_all {
         layers.clear();
     }
-    Ok(Some(BoundRowPolicy { deny_all, layers }))
+    Ok(Some(BoundRowPolicy {
+        deny_all,
+        layers,
+        ariths: PolicyAriths::of(&defs, &cmd.layers()),
+    }))
 }
 
 #[cfg(test)]

@@ -12,7 +12,8 @@ use crate::storage::Storage;
 /// 名前が前方一致する組（`t1` と `t10`）を含める。付け替えのテナントの列挙が隣を飛ばさないことの確認。
 pub(super) const TENANTS: [&str; 3] = ["t1", "t10", "t2"];
 
-/// 主キー・複合 `UNIQUE`・式・列と式の混在・部分・式つきの部分索引を持つ表 `ux`。
+/// 主キー・複合 `UNIQUE`・式・列と式の混在・部分・式つきの部分索引を持つ表 `ux`。整数の除算の索引は以前の版で作った
+/// もの（倍精度）、`ux_typed` は新しく作ったもの（型付きの計算）。
 pub(super) fn seed_all_kinds(path: &Path) {
     let core = EngineCore::open(path).expect("create");
     for sql in [
@@ -22,8 +23,10 @@ pub(super) fn seed_all_kinds(path: &Path) {
         "CREATE UNIQUE INDEX ux_part ON ux (k) WHERE a / 2 > 1",
         "CREATE UNIQUE INDEX ux_pexpr ON ux ((lower(v))) WHERE k > 3",
     ] {
-        exec(&core, "t1", sql).expect(sql);
+        exec_float(&core, "t1", sql);
     }
+    let typed = "CREATE UNIQUE INDEX ux_typed ON ux ((a * 2 + k)) WHERE a / 2 <> 0";
+    exec(&core, "t1", typed).expect(typed);
     for tenant in TENANTS {
         let values: Vec<String> = (1..=ROWS)
             .map(|i| format!("({i}, {i}, {i}, 'V{i}')"))
@@ -56,6 +59,11 @@ pub(super) fn assert_enforced(core: &EngineCore, tenant: &str, names: Names<'_>,
         (
             "partial expression",
             format!("{fresh}, -{fresh}, {fresh}, 'v7'"),
+        ),
+        // `id` = 7 の行と `a * 2 + k` だけが同じ。
+        (
+            "typed expression",
+            format!("{fresh}, {fresh}, {}, 'n'", 21 - 2 * fresh),
         ),
     ] {
         let sql = format!("INSERT INTO ux ({columns}) VALUES ({values})");

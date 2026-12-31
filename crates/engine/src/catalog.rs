@@ -551,6 +551,11 @@ const INDEX_DEF_HNSW_OPCLASS_VERSION: &str = "v9";
 /// この版に入れる（`WITH` 付き cosine の正準形）。`WITH` 省略の宣言は従来の `v1`／`v9` のまま
 /// （バイト列不変）。旧バイナリは `v10` を未知の版として拒否する（前方互換はない）。
 const INDEX_DEF_HNSW_OPTIONS_VERSION: &str = "v10";
+/// 計算の版が [`ExprArith::Typed`] の式索引・部分索引の永続形の版（Issue #4647）。行構成は
+/// `v11／テーブル／元の版（`v4`〜`v7`）／元の版の 3 行目以降`。`v4`〜`v7` のバイト列は変えない。旧バイナリは `v11` を
+/// 未知の版として拒否する（前方互換はない）。2 行目がテーブル名なのは、書き込みの検査が 2 行目で別の表の記録を
+/// 読み飛ばすため。
+const INDEX_DEF_TYPED_VERSION: &str = "v11";
 
 impl IndexDef {
     /// 照合指定なしの索引宣言を作る（`collations` はすべて `None`・式要素なし）。
@@ -769,7 +774,7 @@ fn encode_index_def(def: &IndexDef) -> Result<Vec<u8>> {
 }
 
 /// 計算の版の欄を持たない形式へ、[`ExprArith::Float`] 以外の定義を書こうとしていないかを確かめる
-/// （`CHECK`・式索引・部分索引・ポリシー・関数の符号化が共有する。Issue #4647）。
+/// （関数の符号化が使う。Issue #4647）。
 pub(crate) fn require_float_arith(arith: ExprArith) -> Result<()> {
     match arith {
         ExprArith::Float => Ok(()),
@@ -807,8 +812,8 @@ fn uniform_index_arith(def: &IndexDef) -> Result<Option<ExprArith>> {
 /// 区切り文字と衝突しない 16 進で格納する。一意の式索引（Issue #1651）は版を `v5` にして末尾へ
 /// 固定行 `unique` を足す。述語付き（部分索引）は非一意が `v6`、一意が `v7`（述語行の前に `unique` 行。
 /// Issue #1657）。`hnsw`・照合付きの式要素は保存しない（構文段が拒否済みの組み合わせの
-/// 多層防御）。計算の版が [`ExprArith::Typed`] の式・述語も保存しない（`v4`〜`v7` に版の欄は無く、
-/// 版を落として書くと、読み直したときにキーと合わない計算になる。Issue #4647）。
+/// 多層防御）。計算の版が [`ExprArith::Typed`] の索引は、同じ内容を [`INDEX_DEF_TYPED_VERSION`] で包む
+/// （`v4`〜`v7` に版の欄は無く、版を落として書くと、読み直したときにキーと合わない計算になる。Issue #4647）。
 fn encode_expression_index_def(def: &IndexDef, columns_csv: &str) -> Result<String> {
     let invalid = |msg: &str| CatalogError::Invalid(msg.to_string());
     if !matches!(def.kind, IndexKind::Scalar) {
@@ -817,9 +822,10 @@ fn encode_expression_index_def(def: &IndexDef, columns_csv: &str) -> Result<Stri
     if def.expressions.len() != def.columns.len() || def.collations.len() != def.columns.len() {
         return Err(invalid("index expressions must match the column list"));
     }
-    if let Some(arith) = uniform_index_arith(def)? {
-        require_float_arith(arith)?;
-    }
+    let head = |base: &str| match uniform_index_arith(def)? {
+        Some(ExprArith::Typed) => Ok(format!("{INDEX_DEF_TYPED_VERSION}\n{}\n{base}", def.table)),
+        Some(ExprArith::Float) | None => Ok::<_, CatalogError>(format!("{base}\n{}", def.table)),
+    };
     let mut expr_tokens: Vec<String> = Vec::with_capacity(def.columns.len());
     let mut ref_segments: Vec<String> = Vec::with_capacity(def.columns.len());
     for ((col, expr), collation) in def
@@ -877,8 +883,8 @@ fn encode_expression_index_def(def: &IndexDef, columns_csv: &str) -> Result<Stri
             (INDEX_DEF_PARTIAL_VERSION, "")
         };
         return Ok(format!(
-            "{version}\n{}\nscalar\n{}\n{}\n{}\n{}{unique_row}\n{}\n{}",
-            def.table,
+            "{}\nscalar\n{}\n{}\n{}\n{}{unique_row}\n{}\n{}",
+            head(version)?,
             columns_csv,
             collation_tokens,
             expr_tokens.join(","),
@@ -893,8 +899,8 @@ fn encode_expression_index_def(def: &IndexDef, columns_csv: &str) -> Result<Stri
         (INDEX_DEF_EXPRESSION_VERSION, "")
     };
     Ok(format!(
-        "{version}\n{}\nscalar\n{}\n{}\n{}\n{}{unique_tail}",
-        def.table,
+        "{}\nscalar\n{}\n{}\n{}\n{}{unique_tail}",
+        head(version)?,
         columns_csv,
         collation_tokens,
         expr_tokens.join(","),
@@ -905,12 +911,14 @@ fn encode_expression_index_def(def: &IndexDef, columns_csv: &str) -> Result<Stri
 /// 式索引（`v4`）の 5 行目以降を復元する（[`decode_index_def`] の分岐）。破損（列と式の排他関係の
 /// 破れ・照合の混入・hex／UTF-8 の不正・長さ超過・参照列の識別子不正・式要素ゼロの非正準形）は
 /// すべて [`CatalogError::CorruptSchema`] で fail-closed に拒否する。構文の再解析はここでは
-/// 行わない（ホットパスの負荷を避ける。再解析と束縛は作成時と式キー構築時に行う）。
+/// 行わない（ホットパスの負荷を避ける。再解析と束縛は作成時と式キー構築時に行う）。`arith` は見出しの版が
+/// 示す計算の版。
 fn decode_expression_index_tail<'a>(
     name: &str,
     columns: &[String],
     unique: bool,
     partial: bool,
+    arith: ExprArith,
     mut lines: impl Iterator<Item = &'a str>,
 ) -> Result<(Vec<Option<IndexExpressionDef>>, Option<IndexPredicateDef>)> {
     let corrupt =
@@ -951,8 +959,7 @@ fn decode_expression_index_tail<'a>(
         Some(IndexPredicateDef {
             sql,
             referenced_columns,
-            // 計算の版の記録が無い形式（`v6`／`v7`）。
-            arith: ExprArith::Float,
+            arith,
         })
     } else {
         None
@@ -1006,8 +1013,7 @@ fn decode_expression_index_tail<'a>(
         out.push(Some(IndexExpressionDef {
             sql: crate::sql::index_expr::current_expression_text(sql),
             referenced_columns,
-            // 計算の版の記録が無い形式（`v4`〜`v7`）。
-            arith: ExprArith::Float,
+            arith,
         }));
     }
     // 式要素が 1 つも無い `v4`／`v5` は非正準形（`v1` で書くべき）。`v6`（部分索引）は列だけでもよい。
@@ -1042,11 +1048,41 @@ fn decode_index_def(name: &str, bytes: &[u8]) -> Result<IndexDef> {
         && version != INDEX_DEF_GIN_VERSION
         && version != INDEX_DEF_HNSW_OPCLASS_VERSION
         && version != INDEX_DEF_HNSW_OPTIONS_VERSION
+        && version != INDEX_DEF_TYPED_VERSION
     {
         return Err(CatalogError::CorruptSchema(format!(
             "unknown index catalog format version for index {name}"
         )));
     }
+    let table = lines
+        .next()
+        .ok_or_else(|| CatalogError::CorruptSchema(format!("missing table for index {name}")))?
+        .to_string();
+    validate_relation_key(&table).map_err(|_| {
+        CatalogError::CorruptSchema(format!("invalid table identifier for index {name}"))
+    })?;
+    // `v11` は、式か述語を持つ版だけを包む。それ以外の版・入れ子は破損（計算の版を持たない索引に印は付かない）。
+    let (version, arith) = if version == INDEX_DEF_TYPED_VERSION {
+        let base = lines
+            .next()
+            .filter(|v| {
+                [
+                    INDEX_DEF_EXPRESSION_VERSION,
+                    INDEX_DEF_EXPRESSION_UNIQUE_VERSION,
+                    INDEX_DEF_PARTIAL_VERSION,
+                    INDEX_DEF_PARTIAL_UNIQUE_VERSION,
+                ]
+                .contains(v)
+            })
+            .ok_or_else(|| {
+                CatalogError::CorruptSchema(format!(
+                    "invalid expression index record for index {name}"
+                ))
+            })?;
+        (base, ExprArith::Typed)
+    } else {
+        (version, ExprArith::Float)
+    };
     let is_v8 = version == INDEX_DEF_GIN_VERSION;
     let is_v9 = version == INDEX_DEF_HNSW_OPCLASS_VERSION;
     let is_v10 = version == INDEX_DEF_HNSW_OPTIONS_VERSION;
@@ -1057,13 +1093,6 @@ fn decode_index_def(name: &str, bytes: &[u8]) -> Result<IndexDef> {
     let is_v6 = version == INDEX_DEF_PARTIAL_VERSION;
     let is_v7 = version == INDEX_DEF_PARTIAL_UNIQUE_VERSION;
     let is_v4 = version == INDEX_DEF_EXPRESSION_VERSION || is_v5 || is_v6 || is_v7;
-    let table = lines
-        .next()
-        .ok_or_else(|| CatalogError::CorruptSchema(format!("missing table for index {name}")))?
-        .to_string();
-    validate_relation_key(&table).map_err(|_| {
-        CatalogError::CorruptSchema(format!("invalid table identifier for index {name}"))
-    })?;
     let kind_tag = lines
         .next()
         .ok_or_else(|| CatalogError::CorruptSchema(format!("missing kind for index {name}")))?;
@@ -1201,7 +1230,7 @@ fn decode_index_def(name: &str, bytes: &[u8]) -> Result<IndexDef> {
         )));
     }
     let (expressions, predicate) = if is_v4 {
-        decode_expression_index_tail(name, &columns, is_v5 || is_v7, is_v6 || is_v7, lines)?
+        decode_expression_index_tail(name, &columns, is_v5 || is_v7, is_v6 || is_v7, arith, lines)?
     } else {
         (vec![None; columns.len()], None)
     };
@@ -11908,6 +11937,9 @@ fn parse_generated_section<'a>(
     Ok(out)
 }
 
+/// `check:` 行の 4 つ目の欄の値。計算の版が [`ExprArith::Typed`] であることを示す（Issue #4647）。
+const CHECK_TYPED_FIELD: &str = "typed";
+
 /// `CHECK` 制約セクション（`checks:<N>` 行 + N 行の
 /// `check:<name>:<col1,col2,...>:<hex(predicate_sql)>`）を `out` へ追記する
 /// （[`encode_schema`] の v7 分岐が呼ぶ。TABLE-16・TASK-204、Issue #906）。
@@ -11916,12 +11948,11 @@ fn parse_generated_section<'a>(
 /// 名前・列名は `validate_identifier`（[`validate_schema`] 経由で検証済み）に
 /// より `:`／`,`／改行を含み得ない。
 ///
-/// 計算の版が [`ExprArith::Typed`] の制約は書かずに拒否する（この形式に版の欄は無く、版を落として書くと、
-/// 読み直したときに別の計算になる。Issue #4647）。
+/// 計算の版が [`ExprArith::Typed`] の制約だけ、行の 4 つ目の欄に [`CHECK_TYPED_FIELD`] を書く。[`ExprArith::Float`] の行の
+/// バイト列は変えない（Issue #4647）。
 fn encode_check_section(out: &mut String, checks: &[CheckConstraint]) -> Result<()> {
     out.push_str(&format!("checks:{}\n", checks.len()));
     for check in checks {
-        require_float_arith(check.arith)?;
         validate_identifier(&check.name)?;
         for column_name in &check.columns {
             validate_identifier(column_name)?;
@@ -11933,6 +11964,10 @@ fn encode_check_section(out: &mut String, checks: &[CheckConstraint]) -> Result<
         out.push(':');
         for byte in check.predicate_sql.as_bytes() {
             out.push_str(&hex_encode_byte(*byte));
+        }
+        if check.arith == ExprArith::Typed {
+            out.push(':');
+            out.push_str(CHECK_TYPED_FIELD);
         }
         out.push('\n');
     }
@@ -11981,12 +12016,23 @@ fn parse_check_section<'a>(
             .strip_prefix("check:")
             .ok_or_else(|| "malformed check constraint record".to_string())?;
         let mut fields = body.split(':');
-        // 欄はちょうど 3 個。4 個目以降（計算の版など、このバイナリが知らない欄）を無視して読むと、別の計算で
-        // 検査してしまうため拒否する（Issue #4647）。文言に行の内容を含めない。
-        let (Some(name), Some(columns_field), Some(hex_predicate), None) =
-            (fields.next(), fields.next(), fields.next(), fields.next())
-        else {
+        // 4 個目の欄は計算の版で、無ければ `Float`。知らない値や 5 個目以降の欄を無視して読むと、別の計算で検査して
+        // しまうため拒否する（Issue #4647）。文言に行の内容を含めない。
+        let (Some(name), Some(columns_field), Some(hex_predicate), arith_field, None) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
             return Err("check constraint record has an unexpected number of fields".to_string());
+        };
+        let arith = match arith_field {
+            None => ExprArith::Float,
+            Some(CHECK_TYPED_FIELD) => ExprArith::Typed,
+            Some(_) => {
+                return Err("check constraint record has an unknown arithmetic field".to_string())
+            }
         };
         validate_identifier(name).map_err(|_| "malformed check constraint record".to_string())?;
         let mut columns: Vec<String> = Vec::new();
@@ -12026,8 +12072,7 @@ fn parse_check_section<'a>(
             name: name.to_string(),
             columns,
             predicate_sql,
-            // 計算の版の記録が無い形式。
-            arith: ExprArith::Float,
+            arith,
         });
     }
     Ok(checks)
