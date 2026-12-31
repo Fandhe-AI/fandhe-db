@@ -694,6 +694,58 @@ pub(super) fn flatten_conjuncts<'e>(expr: &'e JoinWhereExpr, out: &mut Vec<&'e J
     }
 }
 
+/// `SELECT` の JOIN の `WHERE` の最上位の `AND` の要素の定数の語を読む。引用付きの語はつねに列参照。
+/// `allowed` が偽の文（`sql::constant_words` の対象外、または計画の relation に 3 語の列・別名がある）は、
+/// 定数の形を `42703` にする。
+///
+/// - `true` は条件を足さないので、外部結合の NULL 埋めの行も残る。
+/// - `false` は、列を持たない不成立の条件を結合の計画が表せないため、つねに `42703`。
+/// - `<列> = null` はどの行にも成立しない `<列> < <列>` にする。等値と同じく strict なので外部結合の簡約は
+///   値を比べる文と変わらず、左辺の列の解決・権限・RLS も通常の葉と同じに掛かる。
+fn resolve_constant_words(
+    expr: &JoinWhereExpr,
+    allowed: bool,
+) -> Result<JoinWhereExpr, SqlSurfaceError> {
+    let undefined = |column: &ColumnRef| SqlSurfaceError::UndefinedColumn {
+        name: column.name().to_string(),
+    };
+    let mut conjuncts: Vec<&JoinWhereExpr> = Vec::new();
+    flatten_conjuncts(expr, &mut conjuncts);
+    let mut out = Vec::with_capacity(conjuncts.len());
+    for c in conjuncts {
+        match c {
+            JoinWhereExpr::Leaf(JoinWherePredicate::BoolColumn { column })
+                if column.is_bare_word("true") =>
+            {
+                if !allowed {
+                    return Err(undefined(column));
+                }
+            }
+            JoinWhereExpr::Leaf(JoinWherePredicate::BoolColumn { column })
+                if column.is_bare_word("false") =>
+            {
+                return Err(undefined(column));
+            }
+            JoinWhereExpr::Leaf(JoinWherePredicate::ColumnCompare {
+                lhs,
+                op: BinOp::Eq,
+                rhs,
+            }) if rhs.is_bare_word("null") => {
+                if !allowed {
+                    return Err(undefined(rhs));
+                }
+                out.push(JoinWhereExpr::Leaf(JoinWherePredicate::ColumnCompare {
+                    lhs: lhs.clone(),
+                    op: BinOp::Lt,
+                    rhs: lhs.clone(),
+                }));
+            }
+            other => out.push(other.clone()),
+        }
+    }
+    Ok(JoinWhereExpr::And(out))
+}
+
 pub(super) fn leaf_to_where(
     pred: &JoinWherePredicate,
     name: String,
@@ -1231,7 +1283,35 @@ pub(super) fn build_plan<'a>(
     // WHERE: conjunct ごとに外部結合を簡約し、プッシュダウンか残余へ振り分ける。
     let mut pushdown: Vec<Vec<WherePredicate>> = relations.iter().map(|_| Vec::new()).collect();
     let mut residual: Vec<ResNode> = Vec::new();
-    if let Some(where_clause) = &validated.where_clause {
+    // 3 語の名前の列・別名が 1 つでもあれば定数を読まない。ここで引く定義は行を読むのと同じ源のもの
+    // なので、解析の後に列が足された場合も読み方は実行時の定義に揃う。
+    let names_word = b.schemas.iter().any(|s| {
+        s.columns
+            .iter()
+            .any(|c| crate::sql::constant_words::is_word(&c.name))
+    }) || relations
+        .iter()
+        .any(|r| r.alias().is_some_and(crate::sql::constant_words::is_word))
+        || validated
+            .column_aliases
+            .iter()
+            .flatten()
+            .chain(
+                validated
+                    .aggregate
+                    .iter()
+                    .flat_map(|a| &a.items)
+                    .filter_map(|item| match item {
+                        JoinSelectItem::Key { alias, .. }
+                        | JoinSelectItem::Aggregate { alias, .. } => alias.as_ref(),
+                    }),
+            )
+            .any(|a| crate::sql::constant_words::is_word(a));
+    let constants = match (validated.where_constants, &validated.where_clause) {
+        (Some(allowed), Some(w)) => Some(resolve_constant_words(w, allowed && !names_word)?),
+        _ => None,
+    };
+    if let Some(where_clause) = constants.as_ref().or(validated.where_clause.as_deref()) {
         let mut conjuncts: Vec<&JoinWhereExpr> = Vec::new();
         flatten_conjuncts(where_clause, &mut conjuncts);
         // 列参照エラー（未知列・曖昧列・未知修飾子）を、振り分けより前にすべて確定させる。

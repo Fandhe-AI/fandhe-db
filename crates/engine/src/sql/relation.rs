@@ -101,7 +101,7 @@ impl TableRef {
 pub struct ColumnRef {
     qualifier: Option<String>,
     name: String,
-    /// 字句段が引用付き `"true"`／`"false"` として残した非修飾名か（等価比較には含めない）。
+    /// 引用付き `"true"`／`"false"`／`"null"` と書かれた非修飾名か（裸の定数の語と区別する印。等価比較には含めない）。
     quoted_bool_word: bool,
 }
 
@@ -130,6 +130,11 @@ impl ColumnRef {
             name: name.into(),
             quoted_bool_word: true,
         }
+    }
+
+    /// 引用なし・修飾なしで `word`（大小無視）と書かれた名前か。JOIN の `WHERE` の定数の語の判定に使う。
+    pub(crate) fn is_bare_word(&self, word: &str) -> bool {
+        self.qualifier.is_none() && !self.quoted_bool_word && self.name.eq_ignore_ascii_case(word)
     }
 
     /// 引用付き `"true"`／`"false"` として読んだ列参照か。

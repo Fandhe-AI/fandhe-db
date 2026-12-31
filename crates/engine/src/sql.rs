@@ -87,6 +87,7 @@ pub(crate) mod colref_sink;
 mod colref_sink_tests;
 pub(crate) mod const_expr;
 pub mod const_select;
+pub(crate) mod constant_words;
 pub mod copy;
 pub mod copy_options;
 pub(crate) mod correlated_exists;

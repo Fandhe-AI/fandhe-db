@@ -9,6 +9,9 @@
 
 ### Changed
 
+- JOIN を持つ単一の `SELECT` の `WHERE` の最上位の `AND` の要素で、定数 `true` と `<列> = NULL` を受理した（Issue #4532・SQL-67 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P9 の実装（#4532）」）。引用付きの `"true"`・`"false"`・`"null"` は列参照のまま。公開 API の変更はない。
+  BREAKING CHANGE: この位置の裸の `true`・`false`・`<列> = null` は定数の形として扱い、列を読まない。参照する表に `true`・`false`・`null` という名前の列がある文や、派生表・CTE・書き込みの文などの内側の JOIN では `42703` になる（これまで列を読んでいた形を含む）。
+  BREAKING CHANGE: 単一の `SELECT` の JOIN のこれらの定数は `42703` から結果を返すようになる。
 - 名前が `true`・`false`・`null`・`default`・`array`（大小を問わない）の表・列・ロールなどが 1 つでもあると、テナントの論理ダンプ全体が `name cannot be represented in SQL by this engine` で失敗する誤りを直した（Issue #4620・RECOVER-16 ポインタ。[logical-dump.md](docs/design/logical-dump.md) §5.1）。ダンプの形式と公開 API は変えていない。あわせて、以前の版が引用なしで保存した列 `"true"`・`"false"`（行値の比較の中など）を引用して書き、復元先のポリシーやビューの条件が真偽の定数に変わらないようにした（同じ意味で書けない本文は、種別を示して拒否する）。
   BREAKING CHANGE: 復元の文が受理しない名前（SCHEMA の中で構文の語へ改名した表・SEQUENCE、SCHEMA `authorization`、マテリアライズドビュー `concurrently`）があると、`dump` が終了コード 1 で失敗し、原因の語を示す。以前は `dump` が成功し、できたファイルを `dump-restore` が拒否していた。`dump --data-only` も同じ名前で失敗する。名前の直し方は §5.1 にある。
   `"true"`・`"false"` という列を使うポリシーのダンプは、PR #4678 から #4649 までの間の main のビルドで復元しない（真偽の定数と読み、所有者でない利用者に見える行が増える。公開した版は該当しない）。以前の版で作った `WHERE (true, a) = (true, 1)` の形のビューは、復元した後も `42703` で読めないので、いまの版で作り直す。
