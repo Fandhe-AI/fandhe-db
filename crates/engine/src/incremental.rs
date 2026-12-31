@@ -299,6 +299,8 @@ fn embed_and_write_phase(
 
     let embedding_start = Instant::now();
     let texts: Vec<&str> = chunks.iter().map(|c| c.text.as_str()).collect();
+    // 文をやり直すと、外部の埋め込みの呼び出しが二重になる。
+    crate::constraint::rebuild::mark_irreversible();
     let vectors = embedder.embed_batch(&texts)?;
     if vectors.len() != chunks.len() {
         return Err(IncrementalError::Embed(EmbedError::InvalidResponse));

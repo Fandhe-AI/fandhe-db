@@ -24,6 +24,9 @@ pub enum SyncPoint {
     /// autocommit の `CREATE MATERIALIZED VIEW`（`WITH DATA`・`WITH NO DATA` の両方）の write txn で、定義・実行者の
     /// 文脈の実体・他文脈の印を書き終え、commit する直前（Issue #4413。未確定の定義が読み手に見えないことの検証用）。
     CreateMaterializedViewBeforeCommit,
+    /// 一意キー索引の分割した作り直しが 1 commit を終え、writer を放した直後（Issue #4661。commit の間に入る
+    /// ほかの書き込み・DDL・取り消しの検証用）。
+    UniqueIndexRebuildStepCommitted,
     /// 読み取り文の実行開始時点（読み取りスナップショット確定後・スキーマ解決前）。
     ReadStatementSnapshotAcquired,
 }

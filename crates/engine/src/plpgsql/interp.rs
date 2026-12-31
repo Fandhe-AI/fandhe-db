@@ -1083,9 +1083,11 @@ impl<'a> Interp<'a> {
     }
 
     /// 捕捉してよいエラーか。`Internal`（`XX000`）・`SerializationFailure`（`40001`）・実行上限の超過・
-    /// 失敗状態の Tx は捕捉しない（復帰不可・上限の迂回・fail-open の防止。Issue #2227）。
+    /// 失敗状態の Tx は捕捉しない（復帰不可・上限の迂回・fail-open の防止。Issue #2227）。一意キー索引の作り直しの
+    /// ために文を終えるときも、どの条件名でも捕捉しない（書き込みが黙って落ちるのを防ぐ。Issue #4661）。
     fn catchable(&self, e: &SqlSurfaceError) -> bool {
         !crate::sql::transaction::SessionTransaction::is_unrecoverable_error(e)
+            && !crate::constraint::rebuild::must_end_statement()
             && !counters().exhausted
             && self.host.can_catch()
     }
