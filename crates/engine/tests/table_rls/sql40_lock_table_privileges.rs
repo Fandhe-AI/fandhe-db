@@ -207,7 +207,7 @@ fn targets_are_checked_one_by_one_in_the_written_order() {
 }
 
 /// ビューの本文が読む物は、実行者ではなくビューの所有者の権限で判定する（入れ子・副問い合わせ・JOIN・CTE・集合演算も
-/// 同じ）。実行者が全権限を持っていても、所有者の不足は拒否する。本文の matview は判定しない。
+/// 同じ）。実行者が全権限を持っていても、所有者の不足は拒否する。
 #[test]
 fn view_bodies_are_checked_as_the_view_owner() {
     let (core, _g) = new_core("sql40-lock-views");
@@ -244,8 +244,6 @@ fn view_bodies_are_checked_as_the_view_owner() {
         as_role(&core, "vown", &format!("CREATE VIEW {name} AS {body}"));
         as_role(&core, "vown", &format!("GRANT ALL ON {name} TO nobody"));
     }
-    as_role(&core, "own", "CREATE VIEW w_mv AS SELECT id FROM mv");
-    as_role(&core, "own", "GRANT UPDATE ON w_mv TO nobody");
     let expect = |mode: &str, want: &str, when: &str| {
         for (name, _) in views {
             let sql = format!("LOCK TABLE {name} IN {mode} MODE");
@@ -265,7 +263,6 @@ fn view_bodies_are_checked_as_the_view_owner() {
     expect("ACCESS EXCLUSIVE", "ok", "owner has UPDATE");
     as_role(&core, "own", "REVOKE ALL ON other FROM vown");
     expect("ACCESS SHARE", "42501", "owner has nothing");
-    assert_all(&core, &[("nobody", "LOCK TABLE w_mv", "ok")]);
 }
 
 /// 所有者の記録が無いビュー（束縛の無い運用者が作った・ほかのテナントが作った）は、ビュー自身だけを判定する。ビューの
@@ -342,7 +339,7 @@ fn denials_do_not_depend_on_the_writer_and_keep_their_order() {
         "LOCK TABLE nosuch, t",
         "LOCK TABLE mv",
     ] {
-        let mut in_tx = || {
+        let in_tx = || {
             let mut s = bound("t1", id("nobody"), false);
             let mut t = core.new_session_transaction();
             assert_eq!(tx(&core, "t1", &mut s, &mut t, "BEGIN"), "ok");

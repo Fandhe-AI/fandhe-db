@@ -5,7 +5,7 @@
 //! 判定は `postgres:17.11` の実測に合わせる:
 //! - モードごとに決まる権限の**どれか 1 つ**を表単位で持てばよい（[`lock_mode_bits`]）。列単位の付与は数えない。
 //! - ビューは、ビュー自身を実行者の権限で、本文が読む表・ビューをそのビューの所有者の権限で判定する（入れ子も同じ。
-//!   実行者が全権限を持っていても、ビューの所有者の不足は拒否する）。本文が読む matview は判定しない。
+//!   実行者が全権限を持っていても、ビューの所有者の不足は拒否する）。本文に matview は書けない。
 //! - 所有者の記録が無いビュー（ロールに束縛しない主体・ほかのテナントが作った共有のビュー）は、ビュー自身だけを判定し、
 //!   本文は判定しない（ビューの `SELECT`・`INSERT`・`UPDATE`・`DELETE` と同じ規則）。
 //! - 現在ロールが未束縛の主体は、ほかの文と同じくオブジェクト権限を判定しない。
@@ -125,7 +125,7 @@ fn check_view_body<R: ReadSource>(
                 if seen.insert(relation.clone()) {
                     pending.push((relation, inner));
                 }
-            } else if !matview_exists(src, &relation)? {
+            } else {
                 // 本文が読む物を確かめられない（fail-closed）。
                 return Err(SqlSurfaceError::RelationPermissionDenied);
             }
@@ -160,16 +160,4 @@ fn view_owner_principal<R: ReadSource>(
         as_owner.grant_bootstrap_all_privileges();
     }
     Ok(Some(Principal::from_session(&as_owner)))
-}
-
-fn matview_exists<R: ReadSource>(src: &R, name: &str) -> Result<bool, SqlSurfaceError> {
-    use redb::ReadableTable as _;
-    match src.open_table(crate::catalog::materialized::MATERIALIZED_VIEWS_TABLE) {
-        Ok(t) => Ok(t
-            .get(name)
-            .map_err(|e| table_lookup_error(e.into()))?
-            .is_some()),
-        Err(redb::TableError::TableDoesNotExist(_)) => Ok(false),
-        Err(e) => Err(table_lookup_error(e.into())),
-    }
 }
