@@ -1283,7 +1283,7 @@ pub(super) fn build_plan<'a>(
     // WHERE: conjunct ごとに外部結合を簡約し、プッシュダウンか残余へ振り分ける。
     let mut pushdown: Vec<Vec<WherePredicate>> = relations.iter().map(|_| Vec::new()).collect();
     let mut residual: Vec<ResNode> = Vec::new();
-    // 3 語の名前の列・表の別名が 1 つでもあれば定数を読まない。ここで引く定義は行を読むのと同じ源のもの
+    // 3 語の名前の列・別名が 1 つでもあれば定数を読まない。ここで引く定義は行を読むのと同じ源のもの
     // なので、解析の後に列が足された場合も読み方は実行時の定義に揃う。
     let names_word = b.schemas.iter().any(|s| {
         s.columns
@@ -1291,7 +1291,22 @@ pub(super) fn build_plan<'a>(
             .any(|c| crate::sql::constant_words::is_word(&c.name))
     }) || relations
         .iter()
-        .any(|r| r.alias().is_some_and(crate::sql::constant_words::is_word));
+        .any(|r| r.alias().is_some_and(crate::sql::constant_words::is_word))
+        || validated
+            .column_aliases
+            .iter()
+            .flatten()
+            .chain(
+                validated
+                    .aggregate
+                    .iter()
+                    .flat_map(|a| &a.items)
+                    .filter_map(|item| match item {
+                        JoinSelectItem::Key { alias, .. }
+                        | JoinSelectItem::Aggregate { alias, .. } => alias.as_ref(),
+                    }),
+            )
+            .any(|a| crate::sql::constant_words::is_word(a));
     let constants = match (validated.where_constants, &validated.where_clause) {
         (Some(allowed), Some(w)) => Some(resolve_constant_words(w, allowed && !names_word)?),
         _ => None,

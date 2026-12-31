@@ -294,34 +294,35 @@ fn only_a_single_select_join_reads_constants() {
             assert_eq!(out, expected, "{sql}");
         }
     }
+    // 定数を外した対照は成功し、定数を書くと `42703` で何も作らない・書かない。
+    auto(&core, "alice", "CREATE TABLE kc (id BIGINT PRIMARY KEY)");
     let count = "SELECT id FROM kt ORDER BY id";
     let before = run(&core, count);
-    for sql in [
-        format!("SELECT q.id FROM ({join}) AS q"),
-        format!("WITH c AS ({join}) SELECT id FROM c"),
+    let from = "FROM ka AS a JOIN kb AS b ON a.id = b.aid {w}";
+    let body = format!("SELECT a.id AS i {from}");
+    for template in [
+        format!("SELECT q.i FROM ({body}) AS q"),
         "WITH RECURSIVE r AS (SELECT id FROM kt WHERE id = 1 UNION SELECT b.id FROM kb AS b \
-         JOIN r ON b.aid = r.id WHERE true) SELECT id FROM r"
+         JOIN r ON b.aid = r.id {w}) SELECT id FROM r"
             .to_string(),
-        "SELECT a.id FROM ka AS a JOIN kb AS b ON a.id = b.aid WHERE true AND a.id IN \
-         (SELECT id FROM kt)"
-            .to_string(),
-        format!("{join} UNION SELECT id FROM kt"),
-        format!("EXPLAIN {join}"),
-        format!("INSERT INTO kt (id) {plain} USING OPERATION_ID 'single-i'"),
-        format!("CREATE TABLE kn AS {plain}"),
-        format!("CREATE VIEW kn AS {plain}"),
-        format!("CREATE MATERIALIZED VIEW kn AS {plain}"),
+        format!("EXPLAIN {body}"),
+        // 次の 4 形は単一の `SELECT` だが、JOIN を本文にした射影へ組み直す形・行ロックの形なので読まない。
+        format!("SELECT a.id, current_schema() {from}"),
+        format!("SELECT a.id, a.id = 1 AS x {from}"),
+        format!("SELECT a.id, row_number() OVER (ORDER BY b.id) AS n {from}"),
+        format!("{body} FOR UPDATE"),
+        format!("INSERT INTO {{t}} (id) SELECT b.id {from} USING OPERATION_ID 'single-{{t}}'"),
+        format!("CREATE TABLE {{t}}_new AS SELECT b.id {from}"),
     ] {
+        let control = template.replace("{w}", "").replace("{t}", "kc");
+        let out = run(&core, &control);
+        assert!(!out.contains('|'), "{control}: {out}");
+        let sql = template.replace("{w}", "WHERE true").replace("{t}", "kt");
         for out in [run(&core, &sql), bound(&core, &sql, &[])] {
-            assert!(
-                ["42703|", "42601|", "0A000|"]
-                    .iter()
-                    .any(|c| out.starts_with(c)),
-                "{sql}: {out}"
-            );
+            assert!(out.starts_with("42703|"), "{sql}: {out}");
         }
         assert_eq!(run(&core, count), before, "{sql}");
-        let out = run(&core, "SELECT id FROM kn");
+        let out = run(&core, "SELECT id FROM kt_new");
         assert!(out.starts_with("42P01|"), "{sql}: {out}");
     }
 }
@@ -365,10 +366,7 @@ fn stored_bodies_never_read_constants() {
             as_owner(&define);
         }
         let out = as_owner(&call);
-        assert!(
-            !out.starts_with("rows ") && out.contains('|'),
-            "{define} {call}: {out}"
-        );
+        assert!(out.starts_with("42703|"), "{define} {call}: {out}");
     }
     assert_eq!(run(&core, "SELECT id FROM kt"), "rows []");
 }
@@ -395,6 +393,31 @@ fn explicit_transactions_follow_the_same_rule() {
     }
     step("BEGIN");
     assert_eq!(step(select), "rows []");
+    // 拡張クエリも同じで、同じ Tx で書いた後も読む。
+    let extended = |session: &mut SessionState, txn: &mut _| {
+        verdict(
+            &core
+                .parse_sql_prepared_with_declared_in_txn(session, txn, select, &[])
+                .and_then(|p| {
+                    core.describe_prepared_in_txn(session, txn, &p)?;
+                    let parsed = core.bind_prepared_in_txn(session, txn, &p, &[])?;
+                    core.execute_parsed_in_txn(&ctx("alice"), session, txn, &parsed)
+                }),
+        )
+    };
+    step("ROLLBACK");
+    let mut other = session_for("alice");
+    let mut writing = core.new_session_transaction();
+    for sql in [
+        "BEGIN",
+        "INSERT INTO kb (id, aid) VALUES (50, 9) USING OPERATION_ID 'txn-w'",
+    ] {
+        let out = verdict(&core.execute_sql_in_txn(&ctx("alice"), &mut other, &mut writing, sql));
+        assert!(!out.contains('|'), "{sql}: {out}");
+        assert_eq!(extended(&mut other, &mut writing), "rows []", "{sql}");
+    }
+    drop(writing);
+    step("BEGIN");
     let out = step("ALTER TABLE ka ADD COLUMN \"null\" TEXT");
     assert!(!out.contains('|'), "{out}");
     let out = step(select);
