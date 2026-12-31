@@ -108,8 +108,9 @@ fn extended_query_runs_constant_conjuncts_like_the_literal_form() {
             (None, literal.rows.clone(), literal.tag.clone())
         );
     }
-    let derived = format!("SELECT t.id FROM ({sql}) AS t");
-    for out in [simple(&mut s, &derived), extended(&mut s, &derived, &[])] {
+    let derived = "SELECT t.id FROM (SELECT d.id AS id FROM docs d JOIN docs e USING (id) \
+                   WHERE true) AS t";
+    for out in [simple(&mut s, derived), extended(&mut s, derived, &[])] {
         assert_eq!(out.sqlstate.as_deref(), Some("42703"), "{out:?}");
     }
 
