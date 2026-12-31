@@ -8,7 +8,7 @@ use super::rename::*;
 use super::resume::*;
 use super::*;
 use crate::interrupt::schedule_clock_jump;
-use crate::sql::transaction::SessionTransaction;
+use crate::sql::transaction::{SessionTransaction, TransactionStatus};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -169,4 +169,50 @@ fn a_commit_that_expires_during_its_checks_advances_once() {
             "{form:?}: {failed:?}"
         );
     }
+}
+
+/// 登録の残る `ux` へ書く PL/pgSQL の本体を、自動コミットの内部の入口で実行する。`after` は [`expire_at`] と同じ。
+/// 失敗しても暗黙 Tx は残らない。戻り値は `(エラーのコード, 作り直しの commit の数)`。
+fn fail_in_body(template: &Path, body: &str, after: u64) -> (String, usize) {
+    let path = unique_db_path("uniq-expiry-body");
+    let _guard = CleanupGuard(path.clone());
+    std::fs::copy(template, &path).expect("copy");
+    let core = Arc::new(EngineCore::open(&path).expect("open"));
+    let (ctx, mut session) = role_session(ADMIN);
+    let mut txn = core.new_session_transaction();
+    for sql in ["BEGIN", INSERT, "ROLLBACK"] {
+        core.execute_sql_in_txn(&ctx, &mut session, &mut txn, sql)
+            .expect(sql);
+    }
+    let (result, steps) = count_steps(&core, || {
+        let _jump = schedule_clock_jump(after, JUMP);
+        core.run_plpgsql_autocommit_for_test(&ctx, &mut session, &mut txn, body)
+    });
+    let code = result.expect_err("the body fails").wire_code().to_string();
+    assert_eq!(
+        txn.status(),
+        TransactionStatus::Idle,
+        "{code}, read {after}"
+    );
+    (code, steps)
+}
+
+/// PL/pgSQL の本体を自動コミットで実行する入口も、書いた後に上限を過ぎれば 1 commit 分進める。ほかの失敗では
+/// 進めない。本体は最後の文で必ず失敗するので、確定の側が進めた分は混ざらない。
+#[test]
+fn a_routine_body_that_expires_advances_once() {
+    let (_g, path) = template("uniq-expiry-routine");
+    let body = format!("BEGIN {INSERT}; {OTHER}; {OTHER}; RETURN 1; END");
+    let mut steps = Vec::new();
+    for after in 0.. {
+        let (code, advanced) = fail_in_body(&path, &body, after);
+        if code == "23505" {
+            assert_eq!(advanced, 0);
+            break;
+        }
+        assert_eq!(code, "54000", "read {after}");
+        steps.push(advanced);
+    }
+    assert!(steps.is_sorted(), "{steps:?}");
+    assert_eq!(steps.last(), Some(&1), "{steps:?}");
 }

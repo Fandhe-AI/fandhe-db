@@ -1554,7 +1554,8 @@ impl EngineCore {
                 Ok(out)
             }
             Err(e) => {
-                txn.abort_implicit();
+                // 暗黙 Tx はどの失敗でも `Idle` へ戻る。時間の上限なら、書いた表の作り直しも 1 回進む。
+                txn.fail_for(&e);
                 Err(self.scrub_error(ctx, e))
             }
         }
