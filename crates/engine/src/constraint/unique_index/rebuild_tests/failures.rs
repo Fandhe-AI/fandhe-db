@@ -18,7 +18,8 @@ use std::time::Duration;
 /// 主キー・`a2` は新しく、`(k, v)` だけが既存の行と重なる。
 const DUPLICATE: &str = "INSERT INTO ux (id, a2, k, v) VALUES (900, 900, 1, 'V1')";
 const OTHER: &str = "INSERT INTO other (id) VALUES (2)";
-const OPEN: [(&str, fn(&Path) -> EngineCore); 2] = [
+type Open = fn(&Path) -> EngineCore;
+const OPEN: [(&str, Open); 2] = [
     ("small", |p| EngineCore::open(p).expect("open")),
     ("large", open_limited),
 ];
@@ -108,11 +109,7 @@ fn section_as_admin(core: &EngineCore, sql: &str) -> Result<(), String> {
 /// `End::Expire` の試験の上限。`BEGIN` から文の終わりまでが、遅い機械でも収まる長さ。
 const LIMIT: Duration = Duration::from_secs(2);
 
-fn fixture(
-    label: &str,
-    open: fn(&Path) -> EngineCore,
-    end: End,
-) -> (CleanupGuard, Arc<EngineCore>) {
+fn fixture(label: &str, open: Open, end: End) -> (CleanupGuard, Arc<EngineCore>) {
     let (guard, path) = stuck(label);
     run(&path, &OTHER_TABLE);
     with_admin(&path);
