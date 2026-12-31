@@ -542,6 +542,7 @@ impl EngineCore {
                             query.clone(),
                             &read_txn,
                             limits,
+                            self.statement_rights(),
                         )
                     })?
                 }
@@ -553,6 +554,7 @@ impl EngineCore {
                             query.clone(),
                             *write_txn,
                             limits,
+                            self.statement_rights(),
                         )
                     })?
                 }

@@ -126,6 +126,55 @@ SQL 表層のディスパッチは `EngineCore::execute_parsed_statement`（自�
 | HTTP の bound 読み取り API | 入口で、束縛・計画・読み取りより前 | `EngineCore::require_table_select_privilege` |
 | ビュー・matview | それ自身の SELECT だけ（基底表は検査しない） | 収集の対象はトークン上の名前のみ |
 
+### 実行する構文木から集める対象
+
+読み取りの検査の対象は、次の 3 つの和にする。1 つでも `SELECT` が足りなければ `42501` を返す。
+
+| 出どころ | 集めるもの |
+| -------- | ---------- |
+| 文の構文解析 | 解決した表・ビューの名前（ビューの本文の中は含めない） |
+| 後で解析する本体 | 部分クエリ・カーソルの問い合わせ・書き込み文の中の問い合わせを、実行と同じ構文解析に通して解決した名前（`sql/privilege_gate/deferred.rs` の `deferred_relation_names`） |
+| 字句の走査 | `FROM`・`JOIN` などの後の名前（`sql/relation_name.rs`） |
+
+部分クエリの本体は字句列のまま運ばれ、実行の段で `sql/subquery.rs` が解析する。解析の口は `DeferredBodies::parse` だけで、
+表の有無を引く `TableLookup` を実装しない。検査を通らずに本体を解析する呼び出しは、コンパイルエラーになる。
+
+**入口と実行の段の分担**
+
+| 段 | 保証すること |
+| -- | ------------ |
+| 入口のゲート | 表と列の両方。対象が 1 つの表なら名指しした列、2 つ以上なら全列を要求する（下の「列単位の判定」） |
+| 実行の段（`DeferredBodies`） | 本体が直接読む表の `SELECT`。列は本体の字句列から上位近似で求め、入口より厳しくしない。入口とは独立に確かめる。列の要求を決める場所ではない |
+
+実行の段の判定は、文と同じ読み取り源の ACL を使う。判定済みの本体を覚え、同じ本体を外側の行ごとに判定し直さない。
+
+収集の範囲は、括弧で囲まれた問い合わせと、`SELECT`・`WITH` 以外で始まる文の最上位の問い合わせで、名前解決済みの字句列から
+取り出して解析する。`WITH` の名前は、その位置から見えるものだけを除く。数える入れ子は 32 段まで（構文解析が受け付ける深さより大きい）。
+`COPY` の問い合わせ・拡張クエリの `SELECT`・マテリアライズドビューの本文は、部分クエリを含む形を受け付けない（`42601`）。
+
+**誰の権限で読むか**は `ReadRights` を引数で渡す。スレッドや大域の状態には置かないので、エラーや早期の戻りの後に残らない。
+
+| 値 | 使う所 |
+| -- | ------ |
+| `Caller` | 利用者の文。関数・トリガー・`DO` の本体も、呼び出した人の権限で判定する（`SECURITY DEFINER` は拒否） |
+| `StoredDefinition` | ビューの本文（ビュー自身の `SELECT` は判定済み）と、マテリアライズドビューの更新（所有者の `SELECT` は判定済み） |
+| `SessionOwned` | 一時表だけを持つコアでの実行 |
+
+束縛ロールがあるのにテナントが決まらない場合は `42501` で拒否する。ロールの束縛が無いセッションは、従来どおり ACL を照会しない
+（「主体（`SessionState`）を持たない Rust API」の節）。
+
+入口で本体を解析できないとき（構文・名前・型の誤り）は、そこでは拒否せず、実行の段が本来のエラーを返す。
+収集のための解析は、文そのものの解析が残す印（DDL 済みの Tx でビューを展開した印・タイムゾーンを読んだ印）を変えない。
+
+表の名前の `search_path` による解決と、上の字句の走査は、同じ位置判定（`relation_positions`）を使う。未修飾の名前は
+`search_path` の順に解決する（PostgreSQL 17.11 と同じ）。
+
+根拠テスト: `crates/engine/tests/table_rls/sql40_read_target_collection.rs`（文 × 経路）・
+`crates/engine/tests/table_rls/sql40_read_target_resolution.rs`（`search_path` の順と、読んだ表）・
+`crates/engine/src/core/deferred_privilege_tests.rs`（入口のゲートを通らない実行）・
+`crates/wire-server/tests/wire_sql/wire_read_target_collection.rs`・
+`crates/wire-server/tests/http_nosql/rls12_nosql_read_targets.rs`。
+
 ### COPY（INSERT／SELECT 権限。#1969）
 
 現在ロールが束縛済みのセッションにだけ適用する。判定は `privilege_gate::check`、COPY の要求の組み立ては
@@ -408,6 +457,8 @@ PostgreSQL 17 との差:
 - [ ] 権限ビットを SQL 文から変える経路を作らない。テナント境界（`PolicyContext`）を緩めない
 - [ ] 読み取り系の文種（`ParsedSql`・`Statement` の新しい variant）は `privilege_gate::read::classify` の網羅 `match` に分類を足し、
   読み取りなら SELECT を要求する側へ、そうでなければ対象外の理由をコメントへ記録する
+- [ ] 字句列のまま運んで後で解析する本体を足すときは、`DeferredBodies::parse` で解析し、`deferred_relation_names` の収集の範囲と
+  「実行する構文木から集める対象」の試験へ足す
 - [ ] 書き込み系の文種（`ParsedSql` の新しい variant）は `privilege_gate::write::classify_write` の網羅 `match` に分類を足し、
   書き込み先と必要ビットを返すか、対象外の理由をコメントへ記録する。CASCADE のように文の外へ及ぶ書き込みは write txn 内で再判定する
 - [ ] 本体の中でしか決まらない拒否を持つ文は、`core/writer_precheck.rs` の `writer_use` で `Check` にし、占有の前に本体と同じ

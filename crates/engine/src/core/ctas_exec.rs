@@ -556,7 +556,14 @@ impl EngineCore {
         } else {
             // `current_schema` 系でやり直すのは内側の読み取りだけ（台帳・行の投入は包まない）。
             self.run_with_schema_fn(ctx, session, Some(write_txn), &query, |s| {
-                self.execute_read_statement_with_limits(ctx, s, query.clone(), write_txn, limits)
+                self.execute_read_statement_with_limits(
+                    ctx,
+                    s,
+                    query.clone(),
+                    write_txn,
+                    limits,
+                    self.statement_rights(),
+                )
             })?
         };
         self.write_ctas_rows(ctx, write_txn, stmt, outcome, clock)

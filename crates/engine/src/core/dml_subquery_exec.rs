@@ -72,7 +72,7 @@ impl EngineCore {
             &[schema],
             *write_txn,
             ctx,
-            &self.storage,
+            &self.body_lookup(*write_txn, ctx, session, self.statement_rights())?,
             session.udfs(),
             self.group_by_limits,
             self.nesting_limits,

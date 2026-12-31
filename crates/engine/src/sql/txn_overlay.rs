@@ -661,6 +661,28 @@ pub(crate) fn with_view_reads<T>(storage: &Storage, f: impl FnOnce() -> T) -> (T
     (out, expanded)
 }
 
+/// [`with_view_reads`] の、名前を集めるだけの解析（権限の検査の対象の収集）用。`f` がビューの定義を引いても、文そのものが
+/// ビューを展開した印を残さない（印は、文の形を受け付けるかの判定に使うため。その判定は文そのものの解析が行う）。
+pub(crate) fn with_unmarked_view_reads<T>(storage: &Storage, f: impl FnOnce() -> T) -> T {
+    let expanded = || {
+        OVERLAY.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .is_some_and(|o| o.storage_addr == addr_of(storage) && o.view_expanded)
+        })
+    };
+    let before = expanded();
+    let (out, _) = with_view_reads(storage, f);
+    if !before && expanded() {
+        OVERLAY.with(|cell| {
+            if let Some(o) = cell.borrow_mut().as_mut() {
+                o.view_expanded = false;
+            }
+        });
+    }
+    out
+}
+
 /// 文の解析を伴わない列の導出（Describe）の区間だけビュー読み取りを開く RAII ガード。形の判定は解析の入口が済ませている。
 pub(crate) struct ViewReadsOpen {
     opened: bool,
