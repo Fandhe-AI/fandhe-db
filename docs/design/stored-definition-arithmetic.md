@@ -49,7 +49,7 @@
 - ポリシーの式の評価が失敗したら（`22012`・`22003`）、PostgreSQL 17 と同じく文が失敗する。評価するのはテナント境界の内側の
   行だけなので、別テナントの `Private` の行は原因にならない。SQL と wire は行を必ず `Private` で書く。Rust API だけが書ける
   `Public` の行は全テナントに見える共有行（[fixed-tenant-boundary.md](fixed-tenant-boundary.md)）なので、`WHERE` の式と同じく評価する。文言には行の値を含めない。
-- 同じテナントの中でも、ほかの条件で隠れると決まる行は、評価の順に依らずエラーの原因にしない
+- 同じテナントの中でも、ほかの条件（`AND`・`OR`・`NOT` で分けた単位）で隠れると決まる行は、条件の順に依らずエラーの原因にしない
   （[row-security-policy-composition.md](row-security-policy-composition.md) の「評価エラーと隠れた行」節）。
 - どの行を評価するかと、その順には、PostgreSQL 17 との差がある。(1) PostgreSQL 17 は主キーの索引や条件で先に絞るので、`UPDATE ... WHERE id = 1`・`SELECT count(*) ... WHERE id = 1` は、評価に
   失敗する行がほかにあっても成功する。本 DB は主キーの等値の点取得のほかは、絞る前にポリシーを評価するので失敗する。

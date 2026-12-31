@@ -82,11 +82,13 @@ fn layers_add_select_only_when_the_statement_reads_existing_rows() {
     );
 }
 
-/// 式の評価がデータのエラーになった行の結果。ほかの条件が偽なら隠し（並び順に依らない）、偽に決まらなければエラーを返す。
+/// 式の評価が行の値を原因とするエラーになった行の結果。ほかの条件が偽なら隠し（並び順に依らない）、偽に決まらなければエラーを返す。
 /// エラーを真とはみなさない。
 #[test]
-fn data_errors_hide_the_row_only_when_another_condition_is_false() {
+fn row_value_errors_hide_the_row_only_when_another_condition_is_false() {
     const FAILS: &str = "1 / (n - 5) > 0";
+    // 結果が長さの上限を超える（`54000`）。
+    const TOO_LONG: &str = "length(lpad(lang, n * 1000000, 'y')) > 0";
     let run = |policies: &[(bool, &str)]| {
         let (storage, _g) = open("row-policy-unit-data-error");
         for (i, (permissive, using)) in policies.iter().enumerate() {
@@ -116,6 +118,17 @@ fn data_errors_hide_the_row_only_when_another_condition_is_false() {
         &[(true, holds), (false, FAILS), (false, "n + 0 = 6")],
         &[(true, "1 / (n - 5) > 0 AND (n = 6 OR lang = 'en')")],
         &[(true, "1 / (n - 5) > 0 AND lang = 'en'"), (true, hides)],
+        &[(true, TOO_LONG), (false, hides)],
+        &[(true, hides), (false, TOO_LONG)],
+        &[(
+            true,
+            "length(lpad(lang, n * 1000000, 'y')) > 0 AND upper(lang) = 'EN'",
+        )],
+        &[
+            (true, FAILS),
+            (false, TOO_LONG),
+            (false, "upper(lang) = 'EN'"),
+        ],
     ] {
         assert_eq!(run(policies), Ok(false), "{policies:?}");
     }
@@ -128,7 +141,40 @@ fn data_errors_hide_the_row_only_when_another_condition_is_false() {
     ] {
         assert_eq!(run(policies), Err("22012"), "{policies:?}");
     }
+    for policies in [&[(true, TOO_LONG)][..], &[(true, holds), (false, TOO_LONG)]] {
+        assert_eq!(run(policies), Err("54000"), "{policies:?}");
+    }
     assert_eq!(run(&[(true, holds), (true, FAILS)]), Ok(true));
+}
+
+/// 行の値が原因のエラーは型に依らず対象にし、内部エラーと取り消しだけを除く。
+#[test]
+fn only_internal_errors_and_cancellation_are_not_row_value_errors() {
+    use crate::json::jsonpath::JsonPathEvalError;
+    use crate::regex_match::RegexError;
+    use crate::sql::allowlist::SqlSurfaceError as E;
+    for e in [
+        E::numeric_out_of_range("x"),
+        E::payload_too_large("x"),
+        E::unsupported("x"),
+        E::Regex(RegexError::Unsupported),
+        E::Regex(RegexError::InputTooLong),
+        E::JsonPathEval(JsonPathEvalError::StepLimitExceeded),
+        E::JsonPathEval(JsonPathEvalError::UndefinedVariable),
+    ] {
+        assert!(is_row_value_error(&e), "{e:?}");
+    }
+    for e in [
+        E::Internal {
+            detail: "x".to_string(),
+        },
+        E::JsonPathEval(JsonPathEvalError::Internal),
+        E::QueryCanceled {
+            reason: crate::interrupt::InterruptReason::ClientGone,
+        },
+    ] {
+        assert!(!is_row_value_error(&e), "{e:?}");
+    }
 }
 
 #[test]

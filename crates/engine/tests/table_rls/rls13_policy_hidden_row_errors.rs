@@ -364,6 +364,28 @@ const POLICY_SETS: &[(&str, &[&str])] = &[
         &["CREATE POLICY p ON docs USING ((a + 200000000 > 0 AND team = 7) OR owner = 'nobody')"],
     ),
     (
+        "結果の長さの上限（1 つのポリシーの中）",
+        &["CREATE POLICY p ON docs USING (length(lpad(k, a, 'y')) >= 0 AND upper(owner) = 'ME')"],
+    ),
+    (
+        "結果の長さの上限（入れ子）",
+        &["CREATE POLICY p ON docs USING (length(concat(lpad(k, a, 'y'), 'z')) > 0 AND upper(owner) = 'ME')"],
+    ),
+    (
+        "結果の長さの上限（PERMISSIVE が失敗し RESTRICTIVE が隠す）",
+        &[
+            "CREATE POLICY p ON docs USING (length(lpad(k, a, 'y')) >= 0)",
+            "CREATE POLICY r ON docs AS RESTRICTIVE USING (upper(owner) = 'ME')",
+        ],
+    ),
+    (
+        "結果の長さの上限（RESTRICTIVE が失敗し PERMISSIVE が隠す）",
+        &[
+            "CREATE POLICY p ON docs USING (upper(owner) = 'ME')",
+            "CREATE POLICY r ON docs AS RESTRICTIVE USING (length(lpad(k, a, 'y')) >= 0)",
+        ],
+    ),
+    (
         "ゼロ除算",
         &["CREATE POLICY p ON docs USING (100 / (a - 2000000000) < 1000 AND team = 7)"],
     ),

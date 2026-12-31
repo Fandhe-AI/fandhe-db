@@ -26,7 +26,7 @@ use crate::row_codec::ScalarRef;
 use crate::sql::allowlist::SqlSurfaceError;
 use crate::sql::expr_program::StackValue;
 use crate::sql::policy_applicability::{retain_applicable, NotApplicable, MSG_ROLE_UNBOUND};
-use crate::sql::where_tree::{BoundConjunction, BoundOrGroup};
+use crate::sql::where_tree::{is_row_value_error, BoundConjunction, BoundOrGroup};
 use crate::storage::read_source::ReadSource;
 
 /// 適用できない経路を拒否するときの固定文言（表名・ポリシー名・式を含めない）。
@@ -178,7 +178,7 @@ impl BoundRowPolicy {
     /// 行がポリシーを通るか。`scanned` は [`Self::mark_needs`] を反映したマスクでデコードした値。
     /// 式の NULL は偽（`where_tree` の既存評価器の契約）。
     ///
-    /// 式の評価がデータのエラー（`22003`・`22012` など）になっても、ほかの条件が偽なら、行は通らない（`Ok(false)`）。
+    /// 式の評価が行の値を原因とするエラー（`22003`・`22012`・`54000` など。[`is_row_value_error`]）になっても、ほかの条件が偽なら、行は通らない（`Ok(false)`）。
     /// 隠れる行の値が、評価の順しだいで応答に現れるのを防ぐ（Issue #4647。設計記録:
     /// `docs/design/row-security-policy-composition.md` の「評価エラーと隠れた行」節）。どの条件も偽でなければエラーを返す。
     /// 確かめ直すのはエラーになった行だけで、エラーを真とみなすことは無い（通る行は増えない）。
@@ -197,9 +197,9 @@ impl BoundRowPolicy {
             match layer.matches(scanned, id, embedding, dim, scratch) {
                 Ok(true) => {}
                 Ok(false) => return Ok(false),
-                Err(e) if e.is_data_error() => {
+                Err(e) if is_row_value_error(&e) => {
                     for layer in &self.layers {
-                        if layer.is_false_ignoring_data_errors(scanned, id, embedding, scratch)? {
+                        if layer.is_false_ignoring_row_errors(scanned, id, embedding, scratch)? {
                             return Ok(false);
                         }
                     }
