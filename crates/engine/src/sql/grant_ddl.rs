@@ -116,7 +116,7 @@ pub(crate) fn execute_grant_revoke_in(
             let req = MembershipRequest {
                 is_grant: stmt.is_grant,
                 actor_id: grantor_id,
-                owner_equivalent: session.ddl_allowed(),
+                owner_equivalent: session.operator_privilege_active(),
                 roles: &r.roles,
                 members: &members,
                 with_options: &with_options,

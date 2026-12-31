@@ -1781,7 +1781,7 @@ pub(super) fn check_extended_execute_after_ddl(
 
 /// 拡張クエリが DDL 済みの Tx で ACL の照会を要する主体か（Issue #3744。判定を 1 か所に寄せる）。
 /// [`Principal::needs_acl_lookup`]（束縛済みで所有者相当でない）と同じ軸で、現在のセッションから毎回導く
-/// （`SET ROLE` の後の主体を反映する。初期ロールの全権限は `SET ROLE` の後に所有者相当から外れる）。
+/// （`SET ROLE` の後の主体を反映する。運用者権限と初期ロールの全権限は `SET ROLE` の間、所有者相当から外れる）。
 pub(super) fn extended_after_ddl_needs_acl(session: &SessionState) -> bool {
     Principal::from_session(session).needs_acl_lookup()
 }
@@ -3254,18 +3254,19 @@ mod needs_acl_tests {
 
     #[test]
     fn owner_equivalent_bound_principals_are_not_gated() {
-        // 運用者権限つき・初期ロールの全権限・両方。運用者権限は SET ROLE の後も外れない。
+        // 運用者権限つき・初期ロールの全権限・両方。
         assert!(!extended_after_ddl_needs_acl(&bound(true, false, 7, 7)));
-        assert!(!extended_after_ddl_needs_acl(&bound(true, false, 8, 7)));
         assert!(!extended_after_ddl_needs_acl(&bound(false, true, 7, 7)));
         assert!(!extended_after_ddl_needs_acl(&bound(true, true, 7, 7)));
     }
 
     #[test]
-    fn acl_subjects_and_set_role_after_bootstrap_are_gated() {
+    fn acl_subjects_and_switched_principals_are_gated() {
         assert!(extended_after_ddl_needs_acl(&bound(false, false, 7, 7)));
-        // 初期ロールの全権限は SET ROLE の後に所有者相当から外れる。
+        // 運用者権限（Issue #4676）も初期ロールの全権限も、SET ROLE の間は所有者相当から外れる。
+        assert!(extended_after_ddl_needs_acl(&bound(true, false, 8, 7)));
         assert!(extended_after_ddl_needs_acl(&bound(false, true, 8, 7)));
+        assert!(extended_after_ddl_needs_acl(&bound(true, true, 8, 7)));
         // Some(0)（PUBLIC の予約値）は拒否側に倒れる。
         assert!(extended_after_ddl_needs_acl(&bound(false, false, 0, 0)));
     }

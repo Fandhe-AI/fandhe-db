@@ -233,8 +233,7 @@ pub(crate) fn query(stream: &mut std::net::TcpStream, sql: &str) -> Result<Vec<V
 }
 
 /// `role` が `alice` なら `alice`、ほかのロールなら `bob` で接続して `SET ROLE` で現在ロールを切り替える。
-/// DDL 権限を持つ `alice` は `SET ROLE` の後も所有者相当のままで、users ファイル由来の利用者は本人の間
-/// 全権限を持つ。このため権限の可否は、DDL 権限の無い `bob` が SQL で作ったロールへ切り替えて観測する。
+/// users ファイル由来の利用者は本人の間だけ全権限を持つ。権限の可否は、`bob` が SQL で作ったロールへ切り替えて観測する。
 pub(crate) fn connect_as(addr: std::net::SocketAddr, role: &str) -> std::net::TcpStream {
     let user = if role == "alice" { "alice" } else { "bob" };
     let mut c = common::authenticate_to_ready_for_query(addr, user, "pw");
