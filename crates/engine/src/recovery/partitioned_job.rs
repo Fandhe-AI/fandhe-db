@@ -396,12 +396,14 @@ pub(crate) enum ResendDecision {
 /// 再送の判定（純粋関数）。登録簿に載っていれば最優先で `AlreadyRunning`。
 ///
 /// `needs_fixed_time` は文が時刻値関数を含むか（設計 D6）。固定時刻を持たない記録（v1）への
-/// 時刻つき再開は、時刻を再現できないため `ContentMismatch`（`22023`。fail-closed）。
+/// 時刻つき再開は、時刻を再現できないため `ContentMismatch`（`22023`。fail-closed）。`current` は現在の定義から求めた
+/// ポリシーの計算の版の組（[`ContentHash::recorded_policy_ariths`]）。
 pub(crate) fn classify_resend(
     record: Option<&JobRecord>,
     hash: &ContentHash,
     registry_hit: bool,
     needs_fixed_time: bool,
+    current: PolicyAriths,
 ) -> ResendDecision {
     if registry_hit {
         return ResendDecision::AlreadyRunning;
@@ -409,7 +411,7 @@ pub(crate) fn classify_resend(
     let Some(record) = record else {
         return ResendDecision::Fresh;
     };
-    let Some(policy_ariths) = hash.recorded_policy_ariths(record.hash()) else {
+    let Some(policy_ariths) = hash.recorded_policy_ariths(record.hash(), current) else {
         return ResendDecision::ContentMismatch;
     };
     match record {
@@ -1391,7 +1393,7 @@ mod tests {
             fixed_time: None,
         };
         assert_eq!(
-            classify_resend(Some(&timed), &h, false, true),
+            classify_resend(Some(&timed), &h, false, true, PolicyAriths::None),
             ResendDecision::Resume {
                 trigger_effects: false,
                 cursor: rid(5),
@@ -1401,12 +1403,12 @@ mod tests {
             }
         );
         assert_eq!(
-            classify_resend(Some(&untimed), &h, false, true),
+            classify_resend(Some(&untimed), &h, false, true, PolicyAriths::None),
             ResendDecision::ContentMismatch
         );
         // 時刻を使わない文は固定時刻なしの記録から従来どおり再開する。
         assert_eq!(
-            classify_resend(Some(&untimed), &h, false, false),
+            classify_resend(Some(&untimed), &h, false, false, PolicyAriths::None),
             ResendDecision::Resume {
                 trigger_effects: false,
                 cursor: rid(5),
@@ -1794,7 +1796,7 @@ mod tests {
             }
         ));
         assert!(matches!(
-            classify_resend(Some(&rec), &hash("h"), false, false),
+            classify_resend(Some(&rec), &hash("h"), false, false, PolicyAriths::None),
             ResendDecision::Resume {
                 trigger_effects: false,
                 ..
@@ -2269,15 +2271,15 @@ mod tests {
             total: 2,
         };
         assert_eq!(
-            classify_resend(None, &h, false, false,),
+            classify_resend(None, &h, false, false, PolicyAriths::None),
             ResendDecision::Fresh
         );
         assert_eq!(
-            classify_resend(Some(&running), &h, true, false,),
+            classify_resend(Some(&running), &h, true, false, PolicyAriths::None),
             ResendDecision::AlreadyRunning
         );
         assert_eq!(
-            classify_resend(Some(&running), &h, false, false,),
+            classify_resend(Some(&running), &h, false, false, PolicyAriths::None),
             ResendDecision::Resume {
                 trigger_effects: false,
                 cursor: rid(5),
@@ -2287,23 +2289,23 @@ mod tests {
             }
         );
         assert_eq!(
-            classify_resend(Some(&running), &other, false, false,),
+            classify_resend(Some(&running), &other, false, false, PolicyAriths::None),
             ResendDecision::ContentMismatch
         );
         assert_eq!(
-            classify_resend(Some(&cancelled), &h, false, false,),
+            classify_resend(Some(&cancelled), &h, false, false, PolicyAriths::None),
             ResendDecision::Cancelled { committed: 2 }
         );
         assert_eq!(
-            classify_resend(Some(&cancelled), &other, false, false,),
+            classify_resend(Some(&cancelled), &other, false, false, PolicyAriths::None),
             ResendDecision::ContentMismatch
         );
         assert_eq!(
-            classify_resend(Some(&completed), &h, false, false,),
+            classify_resend(Some(&completed), &h, false, false, PolicyAriths::None),
             ResendDecision::Duplicate
         );
         assert_eq!(
-            classify_resend(Some(&completed), &other, false, false,),
+            classify_resend(Some(&completed), &other, false, false, PolicyAriths::None),
             ResendDecision::ContentMismatch
         );
     }

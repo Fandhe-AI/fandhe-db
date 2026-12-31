@@ -28,7 +28,7 @@ use crate::recovery::partitioned_job::{
 };
 use crate::sql::parser::PartitionedDmlLimits;
 use crate::sql::privilege_gate::write::RelationPrivilegeRecheck;
-use crate::sql::row_policy::PolicyAriths;
+use crate::sql::row_policy::{PolicyAriths, PolicyCmd};
 use crate::storage::rowid::{split_row_key, RowId};
 
 /// 分割実行の正常終了。
@@ -188,6 +188,23 @@ enum Kind<'a> {
         assignments: &'a [(usize, crate::row_codec::Value)],
         set_exprs: &'a [(usize, crate::sql::set_expr::BoundSetExpr)],
     },
+}
+
+/// 分割 DML が適用するポリシーの選び方（既存行を読む文として常に `SELECT` のポリシーも加える）。
+pub(crate) const DELETE_POLICY_CMD: PolicyCmd = PolicyCmd::Delete {
+    reads_existing: true,
+};
+pub(crate) const UPDATE_POLICY_CMD: PolicyCmd = PolicyCmd::Update {
+    reads_existing: true,
+};
+
+impl Kind<'_> {
+    fn policy_cmd(&self) -> PolicyCmd {
+        match self {
+            Kind::Delete => DELETE_POLICY_CMD,
+            Kind::Update { .. } => UPDATE_POLICY_CMD,
+        }
+    }
 }
 
 /// チャンク間隔の待機を小分けにする刻み。取り消し要求の反映遅れの上限になる（Issue #2071）。
@@ -477,7 +494,8 @@ fn chunk_loop<E>(
             ..
         }) = partitioned_job::lookup_in_read_txn(&read_txn, &key).map_err(map_job_err)?
         {
-            if hash.recorded_policy_ariths(&stored).is_some() {
+            let current = PolicyAriths::current(&read_txn, ctx, table, kind.policy_cmd());
+            if hash.recorded_policy_ariths(&stored, current).is_some() {
                 state.processed = processed;
                 // 件数が 0 でも、記録にトリガの別表書き込みの印があれば副作用は commit 済み。
                 // 印のない 0 件の記録（実行時間の上限による停止点）は副作用ゼロのまま（Issue #3283）。
@@ -588,11 +606,13 @@ fn chunk_loop<E>(
         // ジョブ記録の照合。最初のチャンクは再送判定、以降はメモリ上の状態との一致確認。
         let record = partitioned_job::lookup_in_write_txn(&write_txn, &key).map_err(map_job_err)?;
         if state.first_chunk {
+            let txn: &redb::WriteTransaction = &write_txn;
             match partitioned_job::classify_resend(
                 record.as_ref(),
                 hash,
                 false,
                 fixed_time.is_some(),
+                PolicyAriths::current(txn, ctx, table, kind.policy_cmd()),
             ) {
                 ResendDecision::Fresh => {
                     // 新規ジョブの開始時に中断記録数の上限を判定する（commit 前なので副作用
@@ -676,21 +696,8 @@ fn chunk_loop<E>(
 
         // RLS-13（Issue #2276）: 利用者ポリシーをチャンクの write txn・同じスキーマから解決する
         // （チャンクごとに最新の状態を読む。ポリシーは行を狭めるだけで、対象は常に所有・可視の内側）。
-        let policy = resolve_dml_row_policy(
-            &write_txn,
-            ctx,
-            &schema,
-            table,
-            match kind {
-                Kind::Delete => crate::sql::row_policy::PolicyCmd::Delete {
-                    reads_existing: true,
-                },
-                Kind::Update { .. } => crate::sql::row_policy::PolicyCmd::Update {
-                    reads_existing: true,
-                },
-            },
-        )
-        .map_err(w)?;
+        let policy = resolve_dml_row_policy(&write_txn, ctx, &schema, table, kind.policy_cmd())
+            .map_err(w)?;
         // 1 つの文（再送で再開したものを含む）の中で、ポリシーの計算を混ぜない（Issue #4647）。途中で作り直されて版が
         // 変わったら、このチャンクを捨てて止める。
         let next_ariths = policy.as_ref().map_or(PolicyAriths::None, |p| p.ariths());

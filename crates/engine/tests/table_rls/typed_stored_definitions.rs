@@ -504,3 +504,52 @@ fn shared_public_rows_are_evaluated_like_visible_rows() {
     ok(&core, T1, "ALTER POLICY p ON docs USING (id < 8 AND a > 0)");
     assert_eq!(ids(&core, T1, "SELECT a FROM docs"), vec![1]);
 }
+
+/// 以前の計算と新しい計算のポリシーが並ぶ表でも、時刻関数を含む分割 DML の再送は、ジョブを始めたときの時刻で続きを
+/// 実行する。中断の間に 1 件だけ計算が変わったら、両方の計算が残っていても `22023` で拒否する（再送の判定の全体は
+/// `tenant::partitioned_dml` の単体試験）。
+#[test]
+fn partitioned_dml_resumes_only_while_each_policy_keeps_its_arithmetic() {
+    for replaced in [false, true] {
+        let (core, _guard) = new_core(&format!("typed-def-partitioned-{replaced}"));
+        ok(
+            &core,
+            T1,
+            "CREATE TABLE r (id INT PRIMARY KEY, a INT, u TEXT UNIQUE, at TIMESTAMP)",
+        );
+        ok(
+            &core,
+            T1,
+            "INSERT INTO r VALUES (1, 1, 'a', '2000-01-01 00:00:00'), (2, 2, 'b', '2000-01-01 00:00:00')",
+        );
+        ok(&core, T1, "ALTER TABLE r ENABLE ROW LEVEL SECURITY");
+        for name in ["f1", "f2"] {
+            create_float(
+                &core,
+                T1,
+                &format!("POLICY \"{name}\" ON TABLE \"r\""),
+                &format!("CREATE POLICY {name} ON r USING (a / 2 >= 0)"),
+            );
+        }
+        ok(&core, T1, "CREATE POLICY t1 ON r USING (a / 2 >= 0)");
+        // 2 チャンク目の一意性違反で中断させる。
+        let sql = "UPDATE r SET at = now(), u = 'dup' WHERE a > 0 \
+                   USING OPERATION_ID 'job' PARTITIONED CHUNK 1";
+        assert_eq!(run(&core, T1, sql), "VD001");
+        ok(&core, T1, "UPDATE r SET u = 'fixed' WHERE id = 1");
+        if replaced {
+            ok(&core, T1, "ALTER POLICY f2 ON r USING (a / 2 >= 0)");
+        }
+        let resent = run(&core, T1, sql);
+        let times = "SELECT DISTINCT at FROM r";
+        let distinct = match core.execute_sql_in_session(&ctx(T1), &mut session(), times) {
+            Ok(SqlOutcome::Query(q)) => q.rows.len(),
+            other => panic!("{times}: {other:?}"),
+        };
+        if replaced {
+            assert_eq!((resent.as_str(), distinct), ("22023", 2));
+        } else {
+            assert_eq!((resent.as_str(), distinct), ("ok", 1));
+        }
+    }
+}

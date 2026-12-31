@@ -26848,6 +26848,7 @@ impl EngineCore {
             ctx,
             stmt.table_name(),
             stmt.operation_id(),
+            crate::tenant::partitioned_dml::DELETE_POLICY_CMD,
             || crate::sql::parser::bind_predicate_delete(stmt, schema, udfs),
             || {
                 crate::recovery::content_hash::for_delete_where_partitioned(
@@ -26906,6 +26907,7 @@ impl EngineCore {
             ctx,
             stmt.table_name(),
             stmt.operation_id(),
+            crate::tenant::partitioned_dml::UPDATE_POLICY_CMD,
             || {
                 // 通常の UPDATE と同じく、BEFORE ROW が NEW を補正し得る表では NOT NULL 検査を
                 // 発火後へ延期する（束縛時の 23502 を先に返さない。Issue #3283）。
@@ -26963,6 +26965,7 @@ impl EngineCore {
         ctx: &PolicyContext,
         table: &str,
         op_id: Option<&crate::recovery::required_op_id::OperationId>,
+        policy_cmd: crate::sql::row_policy::PolicyCmd,
         bind: impl Fn() -> Result<T, crate::sql::allowlist::SqlSurfaceError>,
         hash_fn: impl FnOnce() -> Result<
             crate::recovery::content_hash::ContentHash,
@@ -26992,12 +26995,15 @@ impl EngineCore {
                         detail: "internal error".to_string(),
                     }
                 })?;
+                let ariths = crate::sql::row_policy::PolicyAriths::current(
+                    &read_txn, ctx, table, policy_cmd,
+                );
                 match crate::recovery::partitioned_job::lookup_in_read_txn(&read_txn, &key) {
                     Ok(Some(crate::recovery::partitioned_job::JobRecord::Running {
                         hash: stored,
                         fixed_time,
                         ..
-                    })) if hash.recorded_policy_ariths(&stored).is_some() => fixed_time,
+                    })) if hash.recorded_policy_ariths(&stored, ariths).is_some() => fixed_time,
                     Ok(_) => None,
                     Err(_) => {
                         return Err(crate::sql::allowlist::SqlSurfaceError::Internal {

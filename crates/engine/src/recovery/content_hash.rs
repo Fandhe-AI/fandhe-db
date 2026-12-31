@@ -48,27 +48,33 @@ impl ContentHash {
     /// 変えずに、再送が別の計算で続きを実行するのを見つける（Issue #4647）。`Float` は文のハッシュのままで、組を
     /// 記録していなかった頃の記録もこれとして読む（その頃のポリシーは倍精度でだけ計算していた）。
     pub(crate) fn with_policy_ariths(&self, ariths: PolicyAriths) -> Self {
-        let mark: u8 = match ariths {
+        let (mark, policies): (u8, &[u8]) = match &ariths {
             PolicyAriths::Float => return *self,
-            PolicyAriths::None => 0,
-            PolicyAriths::Typed => 1,
-            PolicyAriths::Mixed => 2,
+            PolicyAriths::None => (0, &[]),
+            PolicyAriths::Typed => (1, &[]),
+            PolicyAriths::Mixed(policies) => (2, policies),
         };
-        let mut b = Vec::with_capacity(POLICY_ARITHS_TAG.len() + self.0.len() + 1);
+        let mut b = Vec::with_capacity(POLICY_ARITHS_TAG.len() + self.0.len() + 1 + policies.len());
         b.extend_from_slice(POLICY_ARITHS_TAG);
         b.extend_from_slice(&self.0);
         b.push(mark);
+        b.extend_from_slice(policies);
         ContentHash(crate::crypto::sha256::digest(&b))
     }
 
     /// 分割実行の記録のハッシュ `stored` が同じ文のものなら、記録した計算の版の組を返す
-    /// （[`Self::with_policy_ariths`] の逆引き）。違う文なら `None`。
-    pub(crate) fn recorded_policy_ariths(&self, stored: &[u8; 32]) -> Option<PolicyAriths> {
+    /// （[`Self::with_policy_ariths`] の逆引き）。違う文なら `None`。`Mixed` は一覧をハッシュから戻せないので、現在の組
+    /// `current` と同じときだけ見つかる。違えば続きを実行できないので、違う文と同じく `None`（呼び出し元は拒否する）。
+    pub(crate) fn recorded_policy_ariths(
+        &self,
+        stored: &[u8; 32],
+        current: PolicyAriths,
+    ) -> Option<PolicyAriths> {
         [
             PolicyAriths::Float,
             PolicyAriths::None,
             PolicyAriths::Typed,
-            PolicyAriths::Mixed,
+            current,
         ]
         .into_iter()
         .find(|a| self.with_policy_ariths(*a).matches(stored))

@@ -261,7 +261,7 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // 戻さない）。`USING PLAN` の世代照合が見る対象は行・カタログの変更だけなのでバンプ不要。
     // 実行器側（`tenant/partitioned_dml.rs::finalize_cancel`）と `CANCEL PARTITIONED DML`
     // 文（`sql/partitioned.rs::execute_cancel`）の 2 箇所。
-    ("tenant/partitioned_dml.rs", 293),
+    ("tenant/partitioned_dml.rs", 310),
     ("sql/partitioned.rs", 347),
     // `tenant::WriteTarget::with_txn`（SQL-31・TASK-221。`insert_row_unchecked`・
     // `insert_rows_unchecked`・`insert_typed_row_unchecked`・

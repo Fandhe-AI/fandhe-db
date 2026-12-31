@@ -78,27 +78,52 @@ pub(crate) enum PolicyAriths {
     Float,
     /// 型付きの計算だけ。
     Typed,
-    /// 両方（版の違うポリシーが同じ表に並ぶ、正当な状態）。
-    Mixed,
+    /// 両方（版の違うポリシーが同じ表に並ぶ、正当な状態）。どのポリシーがどの版かの一覧（内部 ID と版。ID の昇順）の
+    /// ダイジェストを持つ。両方が残ったまま 1 件だけ版が変わったことも見つけるため。
+    Mixed([u8; 32]),
 }
 
 impl PolicyAriths {
     /// `defs` のうち `commands` の層で評価される定義の組。`WITH CHECK` だけを持つ定義も数える（版は 1 件で 1 つ）。
     fn of(defs: &[PolicyDef], commands: &[PolicyCommand]) -> Self {
         use crate::sql::udf_call::ExprArith;
-        let has = |arith| {
-            defs.iter().any(|d| {
-                d.arith == arith
-                    && (d.using_sql.is_some() || d.check_sql.is_some())
+        let mut applied: Vec<(u64, bool)> = defs
+            .iter()
+            .filter(|d| {
+                (d.using_sql.is_some() || d.check_sql.is_some())
                     && (d.command == PolicyCommand::All || commands.contains(&d.command))
             })
-        };
-        match (has(ExprArith::Float), has(ExprArith::Typed)) {
+            .map(|d| (d.id, d.arith == ExprArith::Typed))
+            .collect();
+        let has = |typed| applied.iter().any(|(_, t)| *t == typed);
+        match (has(false), has(true)) {
             (false, false) => Self::None,
             (true, false) => Self::Float,
             (false, true) => Self::Typed,
-            (true, true) => Self::Mixed,
+            (true, true) => {
+                applied.sort_unstable();
+                let mut b = Vec::with_capacity(applied.len().saturating_mul(9));
+                for (id, typed) in applied {
+                    b.extend_from_slice(&id.to_le_bytes());
+                    b.push(u8::from(typed));
+                }
+                Self::Mixed(crate::crypto::sha256::digest(&b))
+            }
         }
+    }
+
+    /// `src` の現在の定義から組を求める（式は束縛しない）。分割 DML の再送が、実行中の記録と照合するために使う。
+    /// 解決できない状態は `None`（組なし）とし、拒否はポリシーを適用する段（[`resolve_row_policy`]）に任せる。
+    pub(crate) fn current<R: ReadSource>(
+        src: &R,
+        ctx: &PolicyContext,
+        table_key: &str,
+        cmd: PolicyCmd,
+    ) -> Self {
+        applicable_defs(src, ctx, table_key, cmd)
+            .ok()
+            .flatten()
+            .map_or(Self::None, |defs| Self::of(&defs, &cmd.layers()))
     }
 
     /// 前のチャンクまでの組 `self` に、次のチャンクの組 `next` を続けた結果。式を評価しなかったチャンクはどの組とも
@@ -298,6 +323,27 @@ fn compose_layer(
     Ok(Some(BoundConjunction::new(Vec::new(), Vec::new(), groups)))
 }
 
+/// 表 `table_key` に適用するポリシーの定義（名前順）。利用者ポリシーを適用しない表なら `None`。
+fn applicable_defs<R: ReadSource>(
+    src: &R,
+    ctx: &PolicyContext,
+    table_key: &str,
+    cmd: PolicyCmd,
+) -> Result<Option<Vec<PolicyDef>>, SqlSurfaceError> {
+    if !policies_apply(src, ctx, table_key)? {
+        return Ok(None);
+    }
+    let defs =
+        list_policies_in_source(src, ctx.tenant_id(), table_key).map_err(|_| unresolvable())?;
+    // `TO <ロール>` が現在ロールに効かない定義を除く（#4371）。未束縛で該当すれば文を拒否する。
+    retain_applicable(src, ctx.tenant_id(), defs, &cmd.layers())
+        .map(Some)
+        .map_err(|e| match e {
+            NotApplicable::RoleUnbound => SqlSurfaceError::feature_not_supported(MSG_ROLE_UNBOUND),
+            NotApplicable::Unresolvable => unresolvable(),
+        })
+}
+
 /// `src` から `ctx` のテナントの表 `table_key` のポリシーを解決する。適用されなければ `None`。
 ///
 /// 行を読むのと同じスナップショット（読み取り txn・書き込み txn・明示トランザクションの窓口）から
@@ -310,17 +356,9 @@ pub(crate) fn resolve_row_policy<R: ReadSource>(
     table_key: &str,
     cmd: PolicyCmd,
 ) -> Result<Option<BoundRowPolicy>, SqlSurfaceError> {
-    if !policies_apply(src, ctx, table_key)? {
+    let Some(defs) = applicable_defs(src, ctx, table_key, cmd)? else {
         return Ok(None);
-    }
-    let defs =
-        list_policies_in_source(src, ctx.tenant_id(), table_key).map_err(|_| unresolvable())?;
-    // `TO <ロール>` が現在ロールに効かない定義を除く（#4371）。未束縛で該当すれば文を拒否する。
-    let defs =
-        retain_applicable(src, ctx.tenant_id(), defs, &cmd.layers()).map_err(|e| match e {
-            NotApplicable::RoleUnbound => SqlSurfaceError::feature_not_supported(MSG_ROLE_UNBOUND),
-            NotApplicable::Unresolvable => unresolvable(),
-        })?;
+    };
     let mut layers = Vec::new();
     let mut deny_all = false;
     for command in cmd.layers() {
