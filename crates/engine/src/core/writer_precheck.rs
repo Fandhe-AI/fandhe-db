@@ -169,7 +169,7 @@ impl EngineCore {
                 // Tx の外は本体が `25P01` で拒否する。
                 if in_txn {
                     let pre = self.preflight()?;
-                    self.check_lock_targets(pre.read_txn(), tenant, session, stmt)?;
+                    self.check_lock_targets(pre.read_txn(), ctx, session, stmt)?;
                 }
                 Ok(None)
             }

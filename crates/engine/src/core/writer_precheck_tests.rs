@@ -40,6 +40,11 @@ fn world(core: &EngineCore) {
         "ALTER TABLE mine OWNER TO act",
         "CREATE VIEW lv AS SELECT id FROM mine",
         "ALTER VIEW lv OWNER TO act",
+        "CREATE SCHEMA sc",
+        "CREATE TABLE sc.t (id BIGINT PRIMARY KEY)",
+        "CREATE VIEW sc.v AS SELECT id FROM sc.t",
+        "GRANT USAGE ON SCHEMA sc TO act",
+        "GRANT ALL ON sc.t, sc.v TO act",
     ] {
         core.execute_sql_in_session(&ctx("alice"), &mut bound(1, true), sql)
             .unwrap_or_else(|e| panic!("{sql}: {e}"));
@@ -160,9 +165,11 @@ fn changes_between_the_two_checks_are_seen_by_the_second_one() {
     }
 }
 
-/// `LOCK TABLE` も 2 つの判定の間の変化を後の判定で見る（ビューの所有者の権限・同名の別の種別への作り直しを含む）。
+/// `LOCK TABLE` も 2 つの判定の間の変化を後の判定で見る（ビューの所有者の権限・同名の別の種別への作り直し・SCHEMA の
+/// `USAGE` を含む）。
 #[test]
 fn lock_table_is_checked_again_after_the_writer() {
+    let usage: &[&str] = &["REVOKE USAGE ON SCHEMA sc FROM act"];
     let cases: &[(&str, &[&str], &str)] = &[
         ("LOCK TABLE t IN ROW EXCLUSIVE MODE", &[], "ok"),
         (
@@ -190,6 +197,14 @@ fn lock_table_is_checked_again_after_the_writer() {
         ),
         ("LOCK TABLE lv", &[], "ok"),
         ("LOCK TABLE lv", &["ALTER TABLE mine OWNER TO op"], "42501"),
+        ("LOCK TABLE sc.t", &[], "ok"),
+        ("LOCK TABLE sc.v", &[], "ok"),
+        ("LOCK TABLE sc.t", usage, "42501"),
+        ("LOCK TABLE sc.t IN ACCESS SHARE MODE", usage, "42501"),
+        ("LOCK TABLE sc.v", usage, "42501"),
+        ("LOCK TABLE lv, sc.t", usage, "42501"),
+        ("LOCK TABLE lv", usage, "ok"),
+        ("LOCK TABLE sc.t", &["DROP SCHEMA sc CASCADE"], "42P01"),
     ];
     for (sql, changes, want) in cases {
         let got = run_with_change("writer-precheck-lock", true, sql, changes);

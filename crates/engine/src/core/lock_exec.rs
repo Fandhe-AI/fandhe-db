@@ -37,16 +37,17 @@ impl EngineCore {
         let write_txn = txn.write_txn().ok_or_else(|| SqlSurfaceError::Internal {
             detail: "internal error".to_string(),
         })?;
-        self.check_lock_targets(write_txn, ctx.tenant_id(), session, stmt)?;
+        self.check_lock_targets(write_txn, ctx, session, stmt)?;
         Ok(crate::sql::SqlOutcome::Lock)
     }
 
-    /// 対象を書かれた順に、存在・種別 → 権限の順で判定する（占有の前後で共有する。Issue #4675）。最初の拒否で止まるので、
-    /// 権限の無い表の後ろに書いた名前の有無は応答に出ない。
+    /// 対象を書かれた順に、SCHEMA の `USAGE` → 存在・種別 → 権限の順で判定する（占有の前後で共有する。Issue #4675）。
+    /// 最初の拒否で止まるので、権限の無い表の後ろに書いた表の有無は応答に出ない（SCHEMA の名前は解析時に全部を
+    /// 解決するので、後ろに書いた無い SCHEMA は先に `3F000` になる）。
     pub(super) fn check_lock_targets<R: ReadSource>(
         &self,
         src: &R,
-        tenant: &str,
+        ctx: &crate::policy::PolicyContext,
         session: &SessionState,
         stmt: &ValidatedLockTable,
     ) -> Result<(), SqlSurfaceError> {
@@ -54,7 +55,10 @@ impl EngineCore {
         // `LOCK` が先行 read 扱いになり、無関係な可視 commit で `40001` になる。#2405）。
         let _suspend = crate::sql::read_set::SuspendGuard::enter();
         for name in &stmt.table_names {
-            if !check_lock_target(src, tenant, session, stmt.mode, name)? {
+            self.recheck_security_target_schemas(ctx, session, src, &[name.as_str()], |n| {
+                crate::catalog::relation_name_exists_in(src, n)
+            })?;
+            if !check_lock_target(src, ctx.tenant_id(), session, stmt.mode, name)? {
                 // matview・索引は `42809`、不在（SEQUENCE を含む）は `42P01`（INSERT／TRUNCATE と同じ分類）。
                 return Err(
                     self.reclassify_write_to_view_error(SqlSurfaceError::undefined_table(
