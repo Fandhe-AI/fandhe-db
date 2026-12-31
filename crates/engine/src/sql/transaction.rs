@@ -778,7 +778,8 @@ struct ActiveTxn<'e> {
     /// INSERT／TRUNCATE の 2 箇所のみ）。
     written_by_tenant: std::collections::BTreeSet<(String, String)>,
     /// 一意キー索引の作り直しが終わらずに失敗した文の `(tenant_id, table)`（Issue #4661）。writer を放すときに
-    /// 作り直しを進める（[`SessionTransaction::release_and_advance_rebuild`]）。
+    /// 作り直しを進める（[`SessionTransaction::release_and_advance_rebuild`]・[`SessionTransaction::commit`]）。
+    /// `ROLLBACK TO` では消さない（取り消した作り直しは残っている）。
     unfinished_rebuilds: std::collections::BTreeSet<(String, String)>,
     has_writes: bool,
     /// `SET CONSTRAINTS` の指定（Issue #4242。この Tx の権威。writer があれば frame へ写しを置く）。
@@ -1734,8 +1735,8 @@ impl<'e> SessionTransaction<'e> {
     }
 
     /// 明示 Tx の writer を放し、時間切れ・作り直しのために失敗した文が残した作り直しを 1 回だけ進める（Issue #4661）。
-    /// `over_limit`（時間の上限）なら、書いた表に登録済みのものも対象にする。`BEGIN` 時点のセッション状態を返す。次の Tx の開始で進める経路は残り時間と休みに頼るので、
-    /// 上限の後半に書く Tx だけの表では、ここで進めないと再試行が終わらない。
+    /// `over_limit`（時間の上限）なら、書いた表に登録済みのものも対象にする。`BEGIN` 時点のセッション状態を返す。
+    /// 次の Tx の開始で進める経路は残り時間と休みに頼るので、上限の後半に書く Tx だけの表では、ここで進めないと再試行が終わらない。
     fn release_and_advance_rebuild(&self, active: ActiveTxn<'e>, over_limit: bool) -> SessionState {
         let ActiveTxn {
             writer,
@@ -2025,12 +2026,12 @@ impl<'e> SessionTransaction<'e> {
                 // 移すのは commit の成功後だけ（失敗時は `cursors` ごと破棄。`WITHOUT HOLD` も同じ）。
                 if committed.is_ok() {
                     cursors.move_held_into(&mut self.held_cursors);
-                } else {
-                    if is_commit_refused(&committed) {
-                        unfinished_rebuilds.extend(written_by_tenant);
-                    }
-                    self.advance_unless_done(storage, &unfinished_rebuilds);
+                } else if is_commit_refused(&committed) {
+                    unfinished_rebuilds.extend(written_by_tenant);
                 }
+                // writer は放してある。成功していても、`ROLLBACK TO` で復帰した文の作り直しは残る。
+                // 結果は変えない。応答の遅れの上限は `docs/design/unique-index-split-rebuild.md` 2 節。
+                self.advance_unless_done(storage, &unfinished_rebuilds);
                 committed
             }
             TxnState::Failed {
@@ -4179,10 +4180,12 @@ impl<'e> SessionTransaction<'e> {
         }
     }
 
-    /// 文の途中（DDL の走査ループ等）で Tx の持続時間上限を過ぎたとき、復帰不可の `Failed` へ遷移させ
-    /// 文の開始時点の上限超過と同じ `54000` を返す（Issue #3314。writer を即時に解放する）。
+    /// 文の途中（DDL の走査ループ等）で Tx の持続時間上限を過ぎたとき、文の開始時点の上限超過と同じ後始末
+    /// （writer の解放・取り消した作り直しの 1 回分）をして `54000` を返す。明示 Tx は復帰不可の `Failed`、暗黙 Tx は `Idle`。
     pub(crate) fn fail_duration_exceeded(&mut self) -> SqlSurfaceError {
-        self.fail_unrecoverable();
+        if !self.abort_implicit_over_limit() {
+            self.expire_explicit(false, true);
+        }
         SqlSurfaceError::payload_too_large(LIMIT_EXCEEDED_MESSAGE)
     }
 }

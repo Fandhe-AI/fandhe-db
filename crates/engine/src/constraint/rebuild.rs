@@ -518,8 +518,9 @@ enum Rebuilt {
     Canceled(SqlSurfaceError),
 }
 
-/// 時間切れで終わった文・Tx の後に、作り直しを必ず 1 commit 分進める（writer が空いていれば、少なくとも 1 行か 1 件の
-/// キー）。期限を見ないので、再試行はどれだけ短い期限でも有限回で終わる。writer を持たないスレッドから呼ぶ。
+/// 時間切れで終わった文・Tx の後に、作り直しを 1 commit 分（少なくとも 1 行か 1 件のキー）進める。期限を見ないので、
+/// 短い期限でも、writer が空いている再試行のたびに進む。ほかの書き手が writer を持ち続け、待ちの上限を過ぎた回は進まない。
+/// 失敗しても呼び出し元の結果は変えない。writer を持たないスレッドから呼ぶ。
 ///
 /// 期限を過ぎていれば残り時間は 0 なので、writer を待たず 1 行だけ読む。取り消しも、この 1 commit の間は見ない。
 fn advance_ended(storage: &Storage, request: &Request) {
@@ -782,18 +783,42 @@ pub(crate) fn advance_registered(storage: &Storage, tenant: &str, until: Option<
     advanced
 }
 
-/// 時間の上限か、1 commit の上限で終わった Tx が書いた表（`(テナント, 表)`）の登録を、1 つだけ 1 commit 分進める。
-/// 上限で捨てた作り直しを、同じ再試行が繰り返すのを防ぐ。取り消し・切断・ほかの失敗で終わった Tx からは呼ばない。
-/// - 前提: writer は放してある。書いた表だけを見るので、権限の判定は済んでいる
+/// 終わった Tx の作り直しの残る表（`(テナント, 表)`）の登録を、1 つだけ 1 commit 分進める。捨てた作り直しを、同じ
+/// 再試行が繰り返すのを防ぐ。
+/// - 前提: writer は放してある。渡すのは、時間の上限か 1 commit の上限で終わった Tx が書いた表と、期限か作り直しの
+///   ために失敗した文の表だけ（取り消し・切断・ほかの失敗では渡さない）。どちらも権限の判定は済んでいる
+/// - 索引が既に完成している登録は、writer を待たずに外す
 pub(crate) fn advance_written(storage: &Storage, written: &BTreeSet<(String, String)>) {
-    let request = storage.pending_rebuilds().lock().pick(|r| {
-        written
-            .iter()
-            .any(|(tenant, table)| **tenant == *r.tenant && **table == *r.table)
-    });
-    if let Some(request) = request {
-        advance_ended(storage, &request);
+    let pending = storage.pending_rebuilds();
+    let next = || {
+        pending.lock().pick(|r| {
+            written
+                .iter()
+                .any(|(tenant, table)| **tenant == *r.tenant && **table == *r.table)
+        })
+    };
+    while let Some(request) = next() {
+        if !is_committed_complete(storage, &request) {
+            return advance_ended(storage, &request);
+        }
+        pending.remove(&request);
     }
+}
+
+/// 確定済みの索引が完成しているか。読めない・宣言を束縛できないときは偽（[`step`] が writer の下で判定し直す）。
+fn is_committed_complete(storage: &Storage, request: &Request) -> bool {
+    use redb::ReadableDatabase;
+    let table = &*request.table;
+    let read = || -> Result<bool, TenantWriteError> {
+        let txn = storage.db().begin_read().map_err(StorageError::from)?;
+        let schema = crate::catalog::live_table_schema_in_src(&txn, table)?;
+        let name = crate::catalog::user_uniq_table_name(table);
+        let index = txn
+            .open_table(crate::catalog::user_uniq_table_def(&name))
+            .map_err(CatalogError::from)?;
+        super::PkIndexProbe::for_read(&txn, table, &schema)?.marker_valid(&index, &request.tenant)
+    };
+    read().unwrap_or(false)
 }
 
 /// 登録済みの作り直しを 1 commit 分だけ進め、終わっていれば登録を外す。進められなければ偽。

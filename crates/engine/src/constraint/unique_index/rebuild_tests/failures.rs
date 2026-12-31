@@ -17,16 +17,16 @@ use std::time::Duration;
 
 /// 主キー・`a2` は新しく、`(k, v)` だけが既存の行と重なる。
 const DUPLICATE: &str = "INSERT INTO ux (id, a2, k, v) VALUES (900, 900, 1, 'V1')";
-const OTHER: &str = "INSERT INTO other (id) VALUES (2)";
-type Open = fn(&Path) -> EngineCore;
-const OPEN: [(&str, Open); 2] = [
+pub(super) const OTHER: &str = "INSERT INTO other (id) VALUES (2)";
+pub(super) type Open = fn(&Path) -> EngineCore;
+pub(super) const OPEN: [(&str, Open); 2] = [
     ("small", |p| EngineCore::open(p).expect("open")),
     ("large", open_limited),
 ];
 
 /// 1 つの Tx の終わり方。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum End {
+pub(super) enum End {
     Rollback,
     /// 時間の上限を過ぎてから、wire 層の確認を通る。
     Expire,
@@ -107,9 +107,9 @@ fn section_as_admin(core: &EngineCore, sql: &str) -> Result<(), String> {
 }
 
 /// `End::Expire` の試験の上限。`BEGIN` から文の終わりまでが、遅い機械でも収まる長さ。
-const LIMIT: Duration = Duration::from_secs(2);
+pub(super) const LIMIT: Duration = Duration::from_secs(2);
 
-fn fixture(label: &str, open: Open, end: End) -> (CleanupGuard, Arc<EngineCore>) {
+pub(super) fn fixture(label: &str, open: Open, end: End) -> (CleanupGuard, Arc<EngineCore>) {
     let (guard, path) = stuck(label);
     run(&path, &OTHER_TABLE);
     with_admin(&path);
@@ -127,7 +127,7 @@ fn fixture(label: &str, open: Open, end: End) -> (CleanupGuard, Arc<EngineCore>)
 
 /// 作り直しが `rows` 行を読んだところで `reason` の中断を起こす。戻り値は
 /// `(結果, 中断までの commit の数, 中断より後の commit の数)`。
-fn interrupted_after<T>(
+pub(super) fn interrupted_after<T>(
     core: &Arc<EngineCore>,
     rows: usize,
     reason: InterruptReason,
@@ -331,5 +331,47 @@ fn a_transaction_ended_for_an_unrelated_reason_never_advances() {
         let (result, steps) =
             count_steps(&core, || attempt(&core, begin, &statements, End::Rollback));
         assert_eq!((result, steps), (Err("54000".to_string()), 0), "{begin}");
+    }
+}
+
+/// 複数文の暗黙 Tx と明示 Tx が、`INSERT` の後の DDL の走査中に時間の上限を過ぎても、`INSERT` と一緒に取り消された
+/// 作り直しを 1 commit 分だけ進める。走査の確認点で上限まで待つので、位置は機械の速さに依らない。
+#[test]
+fn a_transaction_that_expires_during_a_ddl_scan_advances() {
+    for ddl in [
+        "ALTER TABLE ux ADD CONSTRAINT added UNIQUE (id, a2)",
+        "CREATE UNIQUE INDEX added ON ux (id, a2)",
+    ] {
+        for begin in [false, true] {
+            let (_g, core) = fixture("uniq-failures-ddl", OPEN[0].1, End::Expire);
+            let (ctx, mut session) = role_session(ADMIN);
+            let mut txn = core.new_session_transaction();
+            if begin {
+                core.execute_sql_in_txn(&ctx, &mut session, &mut txn, "BEGIN")
+                    .expect("begin");
+            } else {
+                core.begin_implicit_transaction(&mut txn, &session)
+                    .expect("begin");
+            }
+            core.execute_sql_in_txn(&ctx, &mut session, &mut txn, INSERT)
+                .expect("insert");
+            let reached = Rc::new(Cell::new(false));
+            let (code, steps) = count_steps(&core, || {
+                let reached = Rc::clone(&reached);
+                let _scope = InterruptScope::install(Box::new(move || {
+                    reached.set(true);
+                    std::thread::sleep(LIMIT + Duration::from_millis(50));
+                    Some(InterruptReason::StatementTimeout)
+                }));
+                let result = core.execute_sql_in_txn(&ctx, &mut session, &mut txn, ddl);
+                result.expect_err(ddl).wire_code().to_string()
+            });
+            assert!(reached.get(), "{ddl}, {begin}: the scan was not reached");
+            assert_eq!((code.as_str(), steps), ("54000", 1), "{ddl}, {begin}");
+            if begin {
+                let (result, steps) = count_steps(&core, || txn.rollback(&mut session));
+                assert_eq!((result.is_ok(), steps), (true, 0), "{ddl}");
+            }
+        }
     }
 }
