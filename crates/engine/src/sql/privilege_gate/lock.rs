@@ -135,8 +135,8 @@ fn check_view_body<R: ReadSource>(
 }
 
 /// ビュー `view` の所有者を、本文を判定する主体として返す（記録が無ければ `None`）。所有者の運用者権限はカタログに無く、
-/// 本人のセッションでだけ分かるため、実行者が所有者本人のときはセッションの主体をそのまま使う（matview の `REFRESH` と
-/// 同じ扱い）。
+/// 本人のセッションでだけ分かるため、実行者が所有者本人でその権限が効いているときは、セッションの主体をそのまま使う。
+/// `SET ROLE` で所有者へ切り替えている間は、カタログの初期ロールの権限を引く（matview の `REFRESH` と同じ扱い）。
 fn view_owner_principal<R: ReadSource>(
     src: &R,
     tenant: &str,
@@ -148,7 +148,7 @@ fn view_owner_principal<R: ReadSource>(
     else {
         return Ok(None);
     };
-    if session.current_role_id() == Some(owner) {
+    if session.current_role_id() == Some(owner) && session.owner_equivalent() {
         return Ok(Some(Principal::from_session(session)));
     }
     let mut as_owner = SessionState::default();

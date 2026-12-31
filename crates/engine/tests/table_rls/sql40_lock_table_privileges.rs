@@ -6,7 +6,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use engine::core::EngineCore;
+use engine::core::{BootstrapUser, EngineCore, UsersFileRoleBinding};
 use engine::sql::transaction::SessionTransaction;
 
 use crate::rls13_matview_refresh_owner_eval::{bound, code, ok, operator, tx};
@@ -309,6 +309,69 @@ fn view_bodies_are_checked_as_the_view_owner() {
     assert!(got.is_empty(), "{got:#?}");
 }
 
+/// SCHEMA の中のビューも `public` と同じ規則で判定する。加えて実行者には SCHEMA の `USAGE` が要る（ビューの所有者には
+/// 要らない）。`BEGIN` の後に取り消された `USAGE` も、占有を取る前に拒否する。
+#[test]
+fn views_in_a_schema_need_usage_and_the_same_table_privileges() {
+    let (core, _g) = new_core("sql40-lock-schema-views");
+    world(&core);
+    let own = |sql: &str| as_role(&core, "own", sql);
+    own("CREATE TABLE s1.other (id BIGINT PRIMARY KEY)");
+    own("CREATE TABLE s1.arrs (id INT PRIMARY KEY, arr INT[])");
+    own("GRANT USAGE ON SCHEMA s1 TO nobody");
+    own("GRANT ALL ON s1.t, s1.arrs TO vown");
+    own("GRANT SELECT ON s1.other TO vown");
+    let views = [
+        ("w_simple", "SELECT id FROM s1.other"),
+        ("w_nested", "SELECT id FROM s1.w_simple"),
+        (
+            "w_in",
+            "SELECT id FROM s1.t WHERE id IN (SELECT id FROM s1.other LIMIT 3) LIMIT 5",
+        ),
+        (
+            "w_join",
+            "SELECT a.id FROM s1.t a JOIN s1.other b ON a.id = b.id LIMIT 5",
+        ),
+        (
+            "w_lateral",
+            "SELECT a.id FROM s1.t a, LATERAL (SELECT id FROM s1.other x WHERE x.id = a.id \
+             ORDER BY id LIMIT 2) b LIMIT 5",
+        ),
+        (
+            "w_cte",
+            "WITH q AS (SELECT id FROM s1.other) SELECT id FROM q LIMIT 5",
+        ),
+        (
+            "w_union",
+            "(SELECT id FROM s1.t) UNION (SELECT id FROM s1.other)",
+        ),
+    ];
+    for (name, body) in views {
+        as_role(&core, "vown", &format!("CREATE VIEW s1.{name} AS {body}"));
+        as_role(&core, "vown", &format!("GRANT ALL ON s1.{name} TO nobody"));
+    }
+    let expect = |mode: &str, want: &str, when: &str| {
+        for (name, _) in views {
+            let sql = format!("LOCK TABLE s1.{name} IN {mode} MODE");
+            assert_eq!(lock_as(&core, "nobody", &sql), want, "{when}: {sql}");
+        }
+    };
+    expect("ACCESS SHARE", "ok", "owner has SELECT");
+    expect("ACCESS EXCLUSIVE", "42501", "owner has SELECT");
+    own("GRANT UPDATE ON s1.other TO vown");
+    expect("ACCESS EXCLUSIVE", "ok", "owner has UPDATE");
+
+    let mut s = bound("t1", id("nobody"), false);
+    let mut t = core.new_session_transaction();
+    assert_eq!(tx(&core, "t1", &mut s, &mut t, "BEGIN"), "ok");
+    own("REVOKE USAGE ON SCHEMA s1 FROM nobody");
+    let got = tx(&core, "t1", &mut s, &mut t, "LOCK TABLE s1.w_simple");
+    assert!(got.starts_with("42501"), "{got}");
+    assert_eq!(other_writes(&core, &mut 9_000), "ok");
+    drop(t);
+    expect("ACCESS SHARE", "42501", "executor has no USAGE");
+}
+
 /// 所有者の記録が無いビュー（束縛の無い運用者が作った・ほかのテナントが作った）は、ビュー自身だけを判定する。ビューの
 /// `UPDATE` が基底の表の権限を見ないのと同じ規則（PG には、この状態が無い）。
 #[test]
@@ -344,6 +407,58 @@ fn views_without_an_owner_are_checked_by_themselves() {
         let update = format!("UPDATE {v} SET n = 1");
         let got = code(&core, "t1", &mut bound("t1", id("nobody"), false), &update);
         assert_eq!(got, "ok", "{update}");
+    }
+}
+
+/// 初期ロールが所有するビューの本文は、所有者へ `SET ROLE` した普通のロールの `LOCK` でも、カタログの初期ロールの権限で
+/// 判定する（`REFRESH` と同じ）。表を直接書いた `LOCK` には初期ロールの権限を付けない。
+#[test]
+fn switching_to_a_bootstrap_owner_keeps_the_owner_check_of_its_views() {
+    let (core, _g) = new_core("sql40-lock-bootstrap-owner");
+    core.bootstrap_users_file(&[BootstrapUser {
+        line: 1,
+        username: "first".to_string(),
+        tenant_id: "t1".to_string(),
+        phc: "$argon2id$dummy".to_string(),
+        scram_verifier: None,
+        ddl_listed: false,
+    }])
+    .expect("bootstrap");
+    let mut op = operator("t1");
+    for sql in [
+        "CREATE ROLE member",
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, n BIGINT)",
+        "CREATE VIEW fv AS SELECT id, n FROM t",
+        "CREATE MATERIALIZED VIEW fm AS SELECT id FROM t",
+    ] {
+        ok(&core, "t1", &mut op, sql);
+    }
+    let id_of = |name: &str| match core.resolve_users_file_role("t1", name) {
+        Ok(UsersFileRoleBinding::Role(c)) => c.role_id,
+        other => panic!("{name}: {other:?}"),
+    };
+    let (first, member) = (id_of("first"), id_of("member"));
+    let mut owner = bound("t1", first, true);
+    for sql in [
+        "GRANT first TO member",
+        "ALTER VIEW fv OWNER TO first",
+        "ALTER MATERIALIZED VIEW fm OWNER TO first",
+    ] {
+        ok(&core, "t1", &mut owner, sql);
+    }
+    let mut s = bound("t1", member, false);
+    ok(&core, "t1", &mut s, "SET ROLE first");
+    for (sql, want) in [
+        ("LOCK TABLE fv", "ok"),
+        ("REFRESH MATERIALIZED VIEW fm", "ok"),
+        ("LOCK TABLE t", "42501"),
+        ("SELECT id FROM t", "42501"),
+    ] {
+        let mut t = core.new_session_transaction();
+        assert_eq!(tx(&core, "t1", &mut s, &mut t, "BEGIN"), "ok");
+        let got = tx(&core, "t1", &mut s, &mut t, sql);
+        assert!(got.starts_with(want), "{sql}: got {got}, want {want}");
+        assert_eq!(tx(&core, "t1", &mut s, &mut t, "ROLLBACK"), "ok");
     }
 }
 
