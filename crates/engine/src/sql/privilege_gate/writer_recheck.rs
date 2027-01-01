@@ -293,10 +293,14 @@ impl RecordedRequirement {
         })
     }
 
-    /// 最新の確定状態 `src` で判定し直す。
-    pub(crate) fn check(&self, src: &redb::ReadTransaction) -> Result<(), SqlSurfaceError> {
+    /// 最新の確定状態 `src` で判定し直す。`executed` は、文の区間に控えた、一緒に判定するビューの定義。
+    pub(crate) fn check(
+        &self,
+        src: &redb::ReadTransaction,
+        executed: &[ExpandedView],
+    ) -> Result<(), SqlSurfaceError> {
         match &self.source {
-            Source::Evaluated(e) => self.check_evaluated(src, e),
+            Source::Evaluated(e) => self.check_evaluated(src, e, executed),
             Source::Prepared {
                 demand,
                 tokens,
@@ -305,6 +309,7 @@ impl RecordedRequirement {
             } => self.check_evaluated(
                 src,
                 &demand.assemble(Arc::clone(tokens), parsed_relations, expanded),
+                executed,
             ),
         }
     }
@@ -346,6 +351,7 @@ impl RecordedRequirement {
         &self,
         src: &redb::ReadTransaction,
         e: &Evaluated,
+        executed: &[ExpandedView],
     ) -> Result<(), SqlSurfaceError> {
         let mut gone = None;
         // 所有者相当の主体は、解析時と同じく `USAGE` を判定しない。
@@ -370,6 +376,7 @@ impl RecordedRequirement {
                 other => other?,
             }
         }
+        let expanded = [e.expanded.as_slice(), executed].concat();
         recheck_expanded_in_txn(
             &self.principal,
             src,
@@ -377,7 +384,7 @@ impl RecordedRequirement {
             &e.wants,
             &e.tokens,
             &e.parsed_relations,
-            &e.expanded,
+            &expanded,
         )
         .map_err(|error| e.with_relation_key(error))?;
         // `SEQUENCE` など、関係の判定が見ない名前だけが SCHEMA を指していた。
@@ -471,6 +478,8 @@ struct Frame {
     only_reads: bool,
     /// 占有の前に読んだ表の行ポリシー。
     policies: PolicyReads,
+    /// 要求の定義と一緒に判定するビューの定義（[`note_executed_views`]）。
+    executed: Vec<ExpandedView>,
     /// 占有の後に実在を確かめる現在ロール。
     role: StatementRole,
 }
@@ -498,6 +507,7 @@ impl WriterRecheckScope {
                 committed: false,
                 only_reads: false,
                 policies: PolicyReads::default(),
+                executed: Vec::new(),
                 role,
             });
             f.len()
@@ -604,8 +614,8 @@ pub(crate) fn check_acquired(db: &redb::Database) -> Result<(), StorageError> {
     for role in switched {
         role.check(&src).map_err(refuse)?;
     }
-    for r in requirements {
-        r.check(&src).map_err(refuse)?;
+    for (r, executed) in requirements {
+        r.check(&src, &executed).map_err(refuse)?;
     }
     refresh_functions_in_txn(&src).map_err(refuse)?;
     policies
@@ -664,6 +674,31 @@ pub(crate) fn note_policy_read<R: ReadSource>(
     Ok(())
 }
 
+/// 占有を取った直後の判定に含めるビューの定義 `views` を、文の区間に控える。要求の定義と一緒に、所有者の権限で判定する
+/// （ビューの本文。[`super::view_body`]）。
+/// - 前提: 一番内側の区間が、`views` を展開した文のもの。区間が無ければ何もしない
+/// - `src` が書き込みトランザクションなら、占有はもう取ってあるので控えない
+pub(crate) fn note_executed_views<R: ReadSource>(src: &R, views: Vec<ExpandedView>) {
+    if src.snapshot().is_none() {
+        return;
+    }
+    FRAMES.with_borrow_mut(|f| {
+        if let Some(frame) = f.last_mut() {
+            for view in views {
+                if !frame.executed.contains(&view) {
+                    frame.executed.push(view);
+                }
+            }
+        }
+    });
+}
+
+/// 内側の区間が控えた定義（単体テスト用）。
+#[cfg(test)]
+pub(crate) fn executed_views_for_tests() -> Vec<ExpandedView> {
+    FRAMES.with_borrow(|f| f.last().map_or_else(Vec::new, |f| f.executed.clone()))
+}
+
 /// 実行中の文の関数 `EXECUTE` の拒否の集合を `src` で引き直し、すでに通した関数も判定し直す。分割実行のチャンクも呼ぶ。
 pub(super) fn refresh_functions_in_txn<R: ReadSource>(src: &R) -> Result<(), SqlSurfaceError> {
     FunctionAclScope::refresh(|tenant, role| {
@@ -673,9 +708,10 @@ pub(super) fn refresh_functions_in_txn<R: ReadSource>(src: &R) -> Result<(), Sql
     })
 }
 
-/// 実行中の区間の要求（外側から）。決めていない区間があるか、区間が無いのに束縛済みのロールの文の中なら `None`。
+/// 実行中の区間の要求と、その区間が控えたビューの定義（外側から）。決めていない区間があるか、区間が無いのに
+/// 束縛済みのロールの文の中なら `None`。
 /// デバッグビルドでは、区間の無い入口を試験で見つけるため、ロールに束縛しない文の中でも `None` にする。
-fn decided_requirements() -> Option<Vec<Rc<RecordedRequirement>>> {
+fn decided_requirements() -> Option<Vec<(Rc<RecordedRequirement>, Vec<ExpandedView>)>> {
     let in_statement = crate::sql::policy_applicability::current_policy_role().is_some()
         || (cfg!(debug_assertions) && crate::trigger::subject::is_active());
     FRAMES.with_borrow(|frames| {
@@ -687,7 +723,7 @@ fn decided_requirements() -> Option<Vec<Rc<RecordedRequirement>>> {
             match &f.decision {
                 Decision::Undecided => return None,
                 Decision::NotNeeded => {}
-                Decision::Check(r) => out.push(Rc::clone(r)),
+                Decision::Check(r) => out.push((Rc::clone(r), f.executed.clone())),
             }
         }
         Some(out)

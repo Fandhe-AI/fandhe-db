@@ -264,7 +264,8 @@ impl EngineCore {
     }
 
     /// 簡易クエリの `COPY` の検証。失敗した場合は、拡張クエリの `COPY` の Parse と同じ判定を通してから誤りを返す。
-    /// `copy_tokens` は名前解決済みの字句列、`acl_src` は成功した場合の権限の判定と同じ読み取り元。
+    /// `copy_tokens` は名前解決済みの字句列、`acl_src` は成功した場合の権限の判定と同じ読み取り元。検証が展開したビューの定義も返す
+    /// （権限の要求に含める）。
     pub(super) fn validate_copy_gated(
         &self,
         session: &SessionState,
@@ -272,7 +273,7 @@ impl EngineCore {
         copy_tokens: &[Token],
         lookup: &impl crate::sql::allowlist::TableLookup,
         acl_src: AclSource<'_>,
-    ) -> Result<crate::sql::allowlist::CopyStatement, SqlSurfaceError> {
+    ) -> Result<(crate::sql::allowlist::CopyStatement, Vec<ExpandedView>), SqlSurfaceError> {
         let no_temp = crate::sql::temp_catalog::SessionTempCatalog::default();
         let hits = crate::sql::temp_catalog::RelationHits::default();
         let lookup = crate::sql::temp_catalog::SessionRelationLookup::new(
@@ -281,23 +282,25 @@ impl EngineCore {
             hits.temp_cell(),
         )
         .with_recorded_names(&hits);
-        crate::sql::allowlist::validate_copy_tokens(copy_tokens, &lookup, self.ledger_mode)
-            .map_err(|e| self.reclassify_matview_write_error(e))
-            .map_err(|e| {
-                if !needs_failed_parse_check(session) {
-                    return e;
-                }
-                let failed = FailedParse {
-                    tokens: copy_tokens.to_vec(),
-                    recorded: hits.recorded_names(),
-                    expanded: hits.expanded_views(),
-                    inferred: Vec::new(),
-                    text_only: !hits.consulted(),
-                    path_error: None,
-                    usage_resolved: true,
-                };
-                self.mask_failed_statement(session, Some(tenant), failed, acl_src.into(), e)
-            })
+        let stmt =
+            crate::sql::allowlist::validate_copy_tokens(copy_tokens, &lookup, self.ledger_mode)
+                .map_err(|e| self.reclassify_matview_write_error(e))
+                .map_err(|e| {
+                    if !needs_failed_parse_check(session) {
+                        return e;
+                    }
+                    let failed = FailedParse {
+                        tokens: copy_tokens.to_vec(),
+                        recorded: hits.recorded_names(),
+                        expanded: hits.expanded_views(),
+                        inferred: Vec::new(),
+                        text_only: !hits.consulted(),
+                        path_error: None,
+                        usage_resolved: true,
+                    };
+                    self.mask_failed_statement(session, Some(tenant), failed, acl_src.into(), e)
+                })?;
+        Ok((stmt, hits.expanded_views()))
     }
 
     /// 準備済み文の再解決・束縛の失敗に同じ判定を掛ける。参照先が消えた誤り（`42P01`）も、SCHEMA の USAGE と残っている

@@ -1021,6 +1021,8 @@ impl EngineCore {
                 vc.statement(),
                 &prepared.tokens,
                 scope.acl_src,
+                // 占有の後に判定する要求は、Execute の入口が作る。
+                &[],
             )
             .map(drop);
         }

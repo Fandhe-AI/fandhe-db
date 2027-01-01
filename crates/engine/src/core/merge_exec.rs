@@ -29,6 +29,8 @@ use crate::sql::join::merge_plan::{plan_merge, Choice, MergeEval, MergeSourceInp
 use crate::sql::merge_bind::{bind_merge, BoundMerge, BoundMergeAction, MergeBindInput};
 use crate::sql::mode::SessionState;
 use crate::sql::parser::BoundInsert;
+use crate::sql::privilege_gate::writer_recheck::note_executed_views;
+use crate::sql::temp_catalog::{RelationHits, SessionRelationLookup, SessionTempCatalog};
 use crate::sql::transaction::SessionTransaction;
 use crate::sql::udf_call::UdfRegistry;
 use crate::sql::view::{resolve_from, Resolved};
@@ -124,11 +126,12 @@ fn merge_source_input(stmt: &ValidatedMerge, schemas: &MergeBindSchemas) -> Merg
 
 /// 元が `MergeSource::Table` のときの解決（autocommit と DDL 済みの Tx が共有）。戻り値は
 /// （元スキーマ, 公開列, ビュー元なら（基表名, ビュー述語）, matview 元なら読み取り入力）。列別名つき・評価後射影形は
-/// 固定文言の `0A000`。matview の元（Issue #4372）は定義の列から合成したスキーマ。
+/// 固定文言の `0A000`。matview の元（Issue #4372）は定義の列から合成したスキーマ。`hits` に、展開したビューの定義を残す。
 #[allow(clippy::type_complexity)]
 fn resolve_merge_table_source<R: crate::storage::read_source::ReadSource>(
     snap: &crate::catalog::ViewWriteSnapshot<'_, R>,
     name: &str,
+    hits: &RelationHits,
 ) -> Result<
     (
         TableSchema,
@@ -142,7 +145,10 @@ fn resolve_merge_table_source<R: crate::storage::read_source::ReadSource>(
         snap.table_schema(n)
             .map_err(crate::catalog::table_lookup_error)
     };
-    match resolve_from(snap, name)? {
+    let no_temp = SessionTempCatalog::default();
+    let lookup =
+        SessionRelationLookup::new(snap, &no_temp, hits.temp_cell()).with_recorded_names(hits);
+    match resolve_from(&lookup, name)? {
         Resolved::Table => Ok((schema_of(name)?, None, None, None)),
         Resolved::View {
             base_table,
@@ -322,8 +328,11 @@ impl EngineCore {
         let mut source_matview = None;
         let (source_schema, source_visible) = match &stmt.source {
             MergeSource::Table(rel) => {
+                let hits = RelationHits::default();
                 let (schema, visible, view, matview) =
-                    resolve_merge_table_source(&snap, rel.table())?;
+                    resolve_merge_table_source(&snap, rel.table(), &hits)?;
+                // 占有の後の判定に含める（SQL-40・Issue #4693）。
+                note_executed_views(read_txn, hits.expanded_views());
                 source_view = view;
                 source_matview = matview;
                 (schema, visible)
@@ -517,7 +526,7 @@ impl EngineCore {
         let source_schema = match &stmt.source {
             MergeSource::Table(rel) => {
                 let (schema, visible, view, matview) =
-                    resolve_merge_table_source(&snap, rel.table())?;
+                    resolve_merge_table_source(&snap, rel.table(), &RelationHits::default())?;
                 // Issue #4372: matview の元は DDL 済みの Tx では未結線（受け皿は #3533）。固定文言の `0A000`。
                 if matview.is_some() {
                     return Err(unsupported());

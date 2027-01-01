@@ -24090,7 +24090,7 @@ impl EngineCore {
             // Tx 外（重ね見なし）なので点照会の窓口は要らない。
             |t| self.resolve_copy_tokens_path(ctx.tenant_id(), session, t, None, None, pin),
         )?;
-        let stmt = self.validate_copy_gated(
+        let (stmt, _) = self.validate_copy_gated(
             session,
             ctx.tenant_id(),
             &copy_tokens,
@@ -24106,6 +24106,8 @@ impl EngineCore {
             &stmt,
             &copy_tokens,
             crate::sql::privilege_gate::read::AclSource::Latest,
+            // 占有を取る形（採番つき）の要求は、下の暗黙 Tx の入口が作る。
+            &[],
         )?;
         // 採番つきの `COPY TO` は文単位の暗黙 Tx で実行する（解析・権限・走査・採番を同じ Tx の時点にそろえる。
         // 失敗時は Tx を破棄し、払い出し済みの値は戻らない）。
@@ -24638,7 +24640,7 @@ impl EngineCore {
         // 読み取りの `COPY TO` は実行の読み取り源と同じ時点のカタログで検証する（Issue #2403。
         // 同時 DDL で検証と実行が食い違わない）。`COPY FROM`（書き込み）は従来どおり最新のカタログ。
         let tenant = ctx.tenant_id();
-        let stmt = if crate::sql::allowlist::is_copy_to_statement(&copy_tokens) {
+        let (stmt, expanded) = if crate::sql::allowlist::is_copy_to_statement(&copy_tokens) {
             match txn.read_source()? {
                 crate::sql::transaction::TxnReadSource::BeginSnapshot(snap) => self
                     .validate_copy_gated(
@@ -24694,6 +24696,7 @@ impl EngineCore {
             &stmt,
             &copy_tokens,
             acl_src,
+            &expanded,
         )?;
         // 権限の事前判定はここで止める（副作用なし。呼び出し元は固定文言の拒否を返す）。
         if stop == CopyStop::AfterPrivilegeCheck {
@@ -25037,7 +25040,7 @@ impl EngineCore {
         // 権限の読み取りを、Tx の読み取り集合に入れない（占有の後の判定と同じ）。
         let _not_a_statement_read = crate::sql::read_set::SuspendGuard::enter();
         let src = self.begin_read_txn().map_err(|_| denied())?;
-        requirement.check(&src)?;
+        requirement.check(&src, &[])?;
         Ok(AfterWriter::Check(requirement))
     }
 

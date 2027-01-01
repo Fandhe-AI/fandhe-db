@@ -17,6 +17,7 @@ use super::read::{
     evaluate_expanded_in_txn, evaluate_in_txn, recorded_relation_names, settled_without_acl,
     AclSource,
 };
+use super::writer_recheck::note_executed_views;
 use super::Principal;
 use crate::catalog::privilege::PRIV_SELECT;
 use crate::catalog::ViewWriteSnapshot;
@@ -45,6 +46,9 @@ pub(crate) enum ReadRights {
     SessionOwned,
 }
 
+/// 展開したビューを、占有の後の判定へ渡す処理（読み取り源の型を消す）。
+type Note<'a> = Box<dyn Fn(Vec<ExpandedView>) + 'a>;
+
 /// 実行と同じ読み取り源で権限を判定する処理（読み取り源の型を消す）。引数は表の名前・その本体の字句列・展開したビュー。
 type Evaluate<'a> =
     Box<dyn Fn(&[String], &[Token], &[ExpandedView]) -> Result<(), SqlSurfaceError> + 'a>;
@@ -55,8 +59,18 @@ pub(crate) struct DeferredBodies<'a> {
     catalog: &'a Storage,
     /// 判定の要らない主体・権限では `None`（作るときに一度だけ決まる）。
     evaluate: Option<Evaluate<'a>>,
-    /// 判定済みの（表の名前, 本体）。同じ本体を分類・検証・実行で解析し直しても、ACL は 1 回しか引かない。
-    passed: RefCell<Vec<(Vec<String>, Vec<Token>)>>,
+    /// 占有の後にビューの本文を判定する主体の文だけが持つ（保存された定義の本文を読む文を含む）。
+    note: Option<Note<'a>>,
+    /// 判定済みの本体。同じ本体を分類・検証・実行で解析し直しても、ACL は 1 回しか引かない。
+    passed: RefCell<Vec<PassedBody>>,
+}
+
+/// [`DeferredBodies`] が判定した本体。`expanded` が違えば、字句列が同じでも判定し直す。
+#[derive(PartialEq)]
+struct PassedBody {
+    names: Vec<String>,
+    tokens: Vec<Token>,
+    expanded: Vec<ExpandedView>,
 }
 
 /// [`DeferredBodies`] が覚える判定済みの本体の数の上限（超えた分は毎回判定する）。
@@ -87,9 +101,13 @@ impl<'a> DeferredBodies<'a> {
                 }
             }
         };
+        let judged = rights != ReadRights::SessionOwned && session.current_role_id().is_some();
+        let note: Option<Note<'a>> =
+            judged.then(|| Box::new(move |views| note_executed_views(src, views)) as Note<'a>);
         Ok(Self {
             catalog,
             evaluate,
+            note,
             passed: RefCell::new(Vec::new()),
         })
     }
@@ -100,6 +118,7 @@ impl<'a> DeferredBodies<'a> {
         Self {
             catalog,
             evaluate: None,
+            note: None,
             passed: RefCell::new(Vec::new()),
         }
     }
@@ -111,31 +130,36 @@ impl<'a> DeferredBodies<'a> {
         depth: usize,
         limits: NestingLimits,
     ) -> Result<Statement, SqlSurfaceError> {
-        let Some(evaluate) = &self.evaluate else {
+        if self.evaluate.is_none() && self.note.is_none() {
             return validate_sql_tokens_with_subquery_ctx_limits(
                 tokens,
                 self.catalog,
                 depth,
                 limits,
             );
-        };
+        }
         let hits = RelationHits::default();
         let no_temp = SessionTempCatalog::default();
         let lookup = SessionRelationLookup::new(self.catalog, &no_temp, hits.temp_cell())
             .with_recorded_names(&hits);
         let stmt = validate_sql_tokens_with_subquery_ctx_limits(tokens, &lookup, depth, limits)?;
-        let names = hits.recorded_names();
-        let known = self
-            .passed
-            .borrow()
-            .iter()
-            .any(|(n, t)| *n == names && t.as_slice() == tokens);
-        if !known {
-            evaluate(&names, tokens, &hits.expanded_views())?;
-            let mut passed = self.passed.borrow_mut();
-            if passed.len() < MAX_REMEMBERED_BODIES {
-                passed.push((names, tokens.to_vec()));
-            }
+        let body = PassedBody {
+            names: hits.recorded_names(),
+            tokens: tokens.to_vec(),
+            expanded: hits.expanded_views(),
+        };
+        if self.passed.borrow().contains(&body) {
+            return Ok(stmt);
+        }
+        if let Some(evaluate) = &self.evaluate {
+            evaluate(&body.names, tokens, &body.expanded)?;
+        }
+        if let Some(note) = self.note.as_ref().filter(|_| !body.expanded.is_empty()) {
+            note(body.expanded.clone());
+        }
+        let mut passed = self.passed.borrow_mut();
+        if passed.len() < MAX_REMEMBERED_BODIES {
+            passed.push(body);
         }
         Ok(stmt)
     }

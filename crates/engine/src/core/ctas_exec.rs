@@ -158,18 +158,22 @@ impl EngineCore {
                 self.ctas_existing_target_in_txn(&write_txn, ctx, stmt, true)?;
             return Self::finish_ctas_txn(write_txn, outcome, effect);
         }
-        let query = self.validate_ctas_query_for_write(stmt)?;
+        // 誤りのある文は、ゲートを待たずに拒否する。
+        self.validate_ctas_query_for_write(stmt)?;
 
         // 書き込みゲートを取る。以降の読み取りは、このゲートを保持している間は他の writer が commit できない
         // ため、write txn 開始時点のスナップショットと一致する。
         let write_txn = self.begin_ctas_write_txn()?;
+        // 本体（`require_query_view_bodies` を含む）へは、ゲートを取った後に検証した問い合わせを渡す（SQL-40・Issue #4693）。
+        let query = self.validate_ctas_query_for_write(stmt)?;
         let (outcome, effect) =
             self.create_table_as_body(&write_txn, ctx, session, stmt, query, false)?;
         Self::finish_ctas_txn(write_txn, outcome, effect)
     }
 
-    /// 内側の問い合わせの実カタログでの検証と、台帳必須モードの `23502` 判定（書き込みゲートの取得前に行う）。
-    /// autocommit の包みと Tx 内の入口（`core/txn_ctas.rs`）が共有する（第 2 の実装を作らない）。
+    /// 内側の問い合わせの実カタログでの検証と、台帳必須モードの `23502` 判定。autocommit の包みは、書き込みゲートの
+    /// 取得の前（誤りを待たずに返す）と後（結果を本体へ渡す）に呼ぶ。Tx 内の入口（`core/txn_ctas.rs`）と共有する
+    /// （第 2 の実装を作らない）。
     ///
     /// 構文段は構造だけを検証したため、実カタログでの検証（`42P01` 等）はここで行う。台帳必須モードでは
     /// `operation_id` 無しの行投入を書き込みの前に拒否する（`WITH NO DATA` は行を書かないため対象外。

@@ -289,3 +289,159 @@ fn a_view_write_is_checked_for_the_writer_it_writes_with() {
     }
     assert_none(wrong);
 }
+
+/// `sv` と、`sv` を読む `nv` は、`oth` がロール `grp` を通して読める表 `a1` の行を返す。
+const REPLACEABLE: [&str; 23] = [
+    "CREATE TABLE d (id BIGINT PRIMARY KEY, n BIGINT)",
+    "INSERT INTO d (id, n) VALUES (1, 1), (2, 2)",
+    "CREATE TABLE d3 (id BIGINT PRIMARY KEY, n BIGINT)",
+    "INSERT INTO d3 (id, n) VALUES (1, 100), (2, 200)",
+    "CREATE TABLE e (id BIGINT PRIMARY KEY, n BIGINT)",
+    "CREATE TABLE a1 (id BIGINT PRIMARY KEY, n BIGINT)",
+    "INSERT INTO a1 (id, n) VALUES (1, 100)",
+    "CREATE TABLE a2 (id BIGINT PRIMARY KEY, n BIGINT)",
+    "INSERT INTO a2 (id, n) VALUES (2, 200)",
+    "CREATE TABLE a3 (id BIGINT PRIMARY KEY, n BIGINT)",
+    "CREATE VIEW sv AS SELECT id, n FROM a1",
+    "CREATE VIEW nv AS SELECT id, n FROM sv",
+    "GRANT ALL ON a1 TO grp",
+    "GRANT grp TO oth",
+    "GRANT ALL ON a2, sv TO oth",
+    "ALTER VIEW sv OWNER TO oth",
+    "ALTER VIEW nv OWNER TO oth",
+    "GRANT SELECT, INSERT, UPDATE, DELETE ON d, d3, e, sv, nv TO act",
+    "CREATE MATERIALIZED VIEW ms AS SELECT id, n FROM sv",
+    "CREATE MATERIALIZED VIEW mn AS SELECT id, n FROM nv",
+    "ALTER MATERIALIZED VIEW ms OWNER TO op",
+    "ALTER MATERIALIZED VIEW mn OWNER TO op",
+    "GRANT UPDATE ON SEQUENCE sq TO act",
+];
+
+/// `sv` の本文と、所有者 `oth` の権限の変更。1 つ目は、替えた後の本文だけを所有者が読める。2 つ目は読めない。
+const REPLACED: [&[&str]; 2] = [
+    &[
+        "CREATE OR REPLACE VIEW sv AS SELECT id, n FROM a2",
+        "REVOKE grp FROM oth",
+    ],
+    &["CREATE OR REPLACE VIEW sv AS SELECT id, n FROM a3"],
+];
+
+/// ビュー `@` を読み、占有を取る文。
+const READS: [&str; 17] = [
+    "CREATE TABLE made AS SELECT id, n FROM @",
+    "CREATE TABLE made AS WITH x AS (SELECT id, n FROM @) SELECT id, n FROM x",
+    "CREATE MATERIALIZED VIEW made AS SELECT id, n FROM @",
+    "REFRESH MATERIALIZED VIEW m@",
+    "INSERT INTO e (id, n) SELECT id, n FROM @",
+    "UPDATE d SET n = @.n FROM @ WHERE d.id = @.id",
+    "UPDATE d SET n = 50 WHERE id IN (SELECT id FROM @)",
+    "DELETE FROM d WHERE id IN (SELECT id FROM @)",
+    "MERGE INTO d USING @ ON d.id = @.id WHEN MATCHED THEN UPDATE SET n = @.n",
+    "SELECT nextval('sq'), n FROM d3 WHERE id IN (SELECT id FROM @)",
+    "SELECT nextval('sq'), n FROM @",
+    COPY_TO,
+    "SELECT id, n FROM @ FOR UPDATE",
+    "WITH x AS (INSERT INTO e (id, n) VALUES (9, 9) RETURNING id) SELECT n FROM @",
+    "EXPLAIN ANALYZE INSERT INTO e (id, n) SELECT id, n FROM @",
+    "DO $$ BEGIN INSERT INTO e (id, n) SELECT id, n FROM @; END $$",
+    "DO $$ BEGIN PERFORM nextval('sq') FROM d3 WHERE id IN (SELECT id FROM @); END $$",
+];
+
+/// `sql` を流して確定し、応答と、書き込み先の行を返す。拒否は `<SQLSTATE>: <文言>`。
+fn effect(executor: Executor, race: &Race<'_>, changes: &[&str], sql: &str) -> String {
+    let (core, _g, mut s, calls) = race.start_as(executor.session(), changes);
+    let mut t = core.new_session_transaction();
+    let (answer, reached) = race.detail_in(&core, &mut s, &mut t, &calls, sql);
+    assert!(changes.is_empty() || reached, "{sql}: no sync point");
+    if !answer.starts_with("ok") {
+        return answer;
+    }
+    if matches!(race.path, Path::Txn | Path::ExtendedTxn) {
+        core.execute_sql_in_txn(&ctx("alice"), &mut s, &mut t, "COMMIT")
+            .unwrap_or_else(|e| panic!("commit {sql}: {e}"));
+    }
+    let rows = ["d", "e", "made", "ms", "mn"].map(|table| {
+        let sql = format!("SELECT id, n FROM {table} ORDER BY id");
+        core.execute_sql_in_session(&ctx("alice"), &mut bound(1, true), &sql)
+            .map_or_else(|e| e.wire_code().to_string(), |o| format!("{o:?}"))
+    });
+    format!("{} {rows:?}", without_times(&answer))
+}
+
+/// `EXPLAIN ANALYZE` の応答から、流すたびに変わる時間の値を除く。
+fn without_times(answer: &str) -> String {
+    let mut parts = answer.split("time_ms: ");
+    let head = parts.next().unwrap_or_default().to_string();
+    parts.fold(head, |out, part| {
+        let rest = part.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.');
+        out + "time_ms: " + rest
+    })
+}
+
+/// DDL の権限を持つ運用者だけが流せる文か。
+fn needs_operator(template: &str) -> bool {
+    template.starts_with("CREATE") || template.starts_with("REFRESH")
+}
+
+/// 占有を取る文の結果は、最新の定義での結果か `42501` のどちらかで、所有者が読めない本文の行は出ない。変更は、明示 Tx の
+/// `BEGIN` の後か、文が占有を待つ間に、別のセッションが確定させる。
+#[test]
+fn statements_return_no_rows_of_a_view_body_the_owner_cannot_read() {
+    let mut wrong = Vec::new();
+    let denied = format!("42501: {}", denied_text());
+    for executor in [Executor::Operator, Executor::Granted] {
+        for path in [
+            Path::Autocommit,
+            Path::Extended,
+            Path::Txn,
+            Path::ExtendedTxn,
+        ] {
+            let in_txn = matches!(path, Path::Txn | Path::ExtendedTxn);
+            for template in READS {
+                if template == COPY_TO && !matches!(path, Path::Autocommit | Path::Txn)
+                    || needs_operator(template) && executor != Executor::Operator
+                {
+                    continue;
+                }
+                for (view, changes) in ["sv", "nv"]
+                    .into_iter()
+                    .flat_map(|view| REPLACED.map(|changes| (view, changes)))
+                {
+                    let sql = on(template, view);
+                    let run = |setup: &[&str], first: &[&str], changes: &[&str]| {
+                        let race = Race {
+                            setup,
+                            first,
+                            ..race(path, SyncPoint::WriterWaiting)
+                        };
+                        effect(executor, &race, changes, &sql)
+                    };
+                    // 変更が先に確定していた DB での結果。
+                    let latest = run(&[&REPLACEABLE, changes].concat(), &[], &[]);
+                    let mut results = vec![("waiting", run(&REPLACEABLE, &[], changes))];
+                    if in_txn {
+                        let first: Vec<String> =
+                            changes.iter().map(|c| format!("op: {c}")).collect();
+                        let first: Vec<&str> = first.iter().map(String::as_str).collect();
+                        results.push(("after begin", run(&REPLACEABLE, &first, &[])));
+                    }
+                    for (at, got) in results {
+                        if got != latest && got != denied {
+                            wrong.push(format!("{executor:?} {path:?} {at} {sql}: {got}"));
+                        }
+                    }
+                    // 所有者が替えた後の本文を読めるときだけ、先に確定した変更の後の文が通る。
+                    let want = if changes == REPLACED[0] {
+                        "ok"
+                    } else {
+                        "42501"
+                    };
+                    if !latest.starts_with(want) {
+                        wrong.push(format!("{executor:?} {path:?} {sql} (latest): {latest}"));
+                    }
+                }
+            }
+        }
+    }
+    assert_none(wrong);
+}

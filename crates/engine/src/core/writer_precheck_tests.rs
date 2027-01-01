@@ -213,13 +213,31 @@ impl Race<'_> {
         sql: &str,
     ) -> (String, bool) {
         let mut t = core.new_session_transaction();
+        self.detail_in(core, &mut s, &mut t, calls, sql)
+    }
+
+    /// [`Self::detail_on`] の、Tx を呼び出し元が持つ版。
+    fn detail_in<'e>(
+        &self,
+        core: &'e EngineCore,
+        s: &mut SessionState,
+        t: &mut crate::sql::transaction::SessionTransaction<'e>,
+        calls: &AtomicUsize,
+        sql: &str,
+    ) -> (String, bool) {
         if matches!(self.path, Path::Txn | Path::ExtendedTxn) {
             // 先に流す文の同期点では反応しない。
             calls.store(1, Ordering::SeqCst);
-            core.execute_sql_in_txn(&ctx("alice"), &mut s, &mut t, "BEGIN")
+            core.execute_sql_in_txn(&ctx("alice"), s, t, "BEGIN")
                 .expect("begin");
             for sql in self.first {
-                core.execute_sql_in_txn(&ctx("alice"), &mut s, &mut t, sql)
+                // `op: ` で始まる文は、運用者が別のセッションで確定させる。
+                if let Some(sql) = sql.strip_prefix("op: ") {
+                    core.execute_sql_in_session(&ctx("alice"), &mut bound(1, true), sql)
+                        .unwrap_or_else(|e| panic!("{sql}: {e}"));
+                    continue;
+                }
+                core.execute_sql_in_txn(&ctx("alice"), s, t, sql)
                     .unwrap_or_else(|e| panic!("{sql}: {e}"));
             }
             calls.store(0, Ordering::SeqCst);
@@ -227,36 +245,34 @@ impl Race<'_> {
         let result = match self.path {
             // `COPY ... TO` は専用の入口が実行まで行う。
             Path::Autocommit | Path::Txn if sql.starts_with("COPY") => core
-                .begin_copy_in_txn(&ctx("alice"), &s, &mut t, sql)
-                .map(|_| String::new()),
+                .begin_copy_in_txn(&ctx("alice"), s, t, sql)
+                .map(|p| format!("{p:?}")),
             Path::Autocommit => core
-                .execute_sql_in_session(&ctx("alice"), &mut s, sql)
+                .execute_sql_in_session(&ctx("alice"), s, sql)
                 .map(|o| format!("{o:?}")),
             Path::Txn => core
-                .execute_sql_in_txn(&ctx("alice"), &mut s, &mut t, sql)
+                .execute_sql_in_txn(&ctx("alice"), s, t, sql)
                 .map(|o| format!("{o:?}")),
             Path::Implicit => core
-                .begin_implicit_transaction_for(&mut t, &s, &[sql, "SELECT 1"])
-                .and_then(|()| core.execute_sql_in_txn(&ctx("alice"), &mut s, &mut t, sql))
+                .begin_implicit_transaction_for(t, s, &[sql, "SELECT 1"])
+                .and_then(|()| core.execute_sql_in_txn(&ctx("alice"), s, t, sql))
                 .map(|o| format!("{o:?}")),
             Path::Extended | Path::ExtendedTxn => {
-                let prepared = core
-                    .parse_sql_prepared_with_declared_in_session(&s, sql, &[])
-                    .unwrap_or_else(|e| panic!("parse {sql}: {e}"));
+                let prepared = match core.parse_sql_prepared_with_declared_in_session(s, sql, &[]) {
+                    Ok(prepared) => prepared,
+                    Err(e) => {
+                        let reached = calls.load(Ordering::SeqCst) >= 1;
+                        return (format!("{}: {e}", e.wire_code()), reached);
+                    }
+                };
                 // `$n` には、どれも `sc.q`（SEQUENCE の名前）を渡す。
                 let count = (1..=9)
                     .take_while(|n| sql.contains(&format!("${n}")))
                     .count();
                 let values = vec![Some(b"sc.q".to_vec()); count];
-                core.bind_prepared_in_session(&s, &prepared, &values)
+                core.bind_prepared_in_session(s, &prepared, &values)
                     .and_then(|parsed| {
-                        core.execute_prepared_in_txn(
-                            &ctx("alice"),
-                            &mut s,
-                            &mut t,
-                            &prepared,
-                            &parsed,
-                        )
+                        core.execute_prepared_in_txn(&ctx("alice"), s, t, &prepared, &parsed)
                     })
                     .map(|o| format!("{o:?}"))
             }
