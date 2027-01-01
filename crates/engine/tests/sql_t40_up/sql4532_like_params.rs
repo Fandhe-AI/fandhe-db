@@ -601,7 +601,7 @@ fn columns_named_like_clause_words_keep_their_parameter_positions() {
     }
 }
 
-/// `USING`・`NATURAL` で統合した列の型が左右で違う文は、`$n` を束縛しても行を返さない（PostgreSQL 17.11 は `42883`）。
+/// `USING`・`NATURAL` で型の違う列を統合する派生表の本文は、定数を書いた文も `$n` を束縛した文も `0A000`（行を返さない）。
 // tracked: #4532
 #[test]
 fn merged_join_columns_of_different_types_never_return_rows() {
@@ -627,13 +627,11 @@ fn merged_join_columns_of_different_types_never_return_rows() {
             let sql = format!(
                 "SELECT d.id FROM (SELECT a.id AS id FROM {join} WHERE {predicate}) AS d ORDER BY id"
             );
+            let literal_form = literal(&core, &sql.replace("$1", "'3'"));
+            assert!(literal_form.starts_with("0A000|"), "{sql}: {literal_form}");
             for value in [Some("3"), None] {
                 let out = bound(&core, &sql, &[value]);
-                let code = out.split('|').next().unwrap_or_default();
-                assert!(
-                    ["0A000", "42601", "42883"].contains(&code),
-                    "{sql} {value:?}: {out}"
-                );
+                assert!(out.starts_with("0A000|"), "{sql} {value:?}: {out}");
             }
         }
     }
