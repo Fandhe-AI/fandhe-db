@@ -247,6 +247,37 @@ fn incremental_apply_and_point_in_time_recovery_reproduce_the_carried_markers() 
     assert_eq!(dump_file(&applied), expected);
     let restored = out.path().join("restored");
     std::fs::copy(&backup, &restored).expect("copy");
+    assert_ne!(
+        dump_file(&restored),
+        expected,
+        "the rename changes the markers"
+    );
     restore_to_point(&restored, &[segment], None, PitrTarget::Lsn(lsn)).expect("restore");
     assert_eq!(dump_file(&restored), expected);
+}
+
+/// 付け替えはテナントごとに 1 キーを書く。1 commit の上限を超える改名は全体が拒否され、元の名前のまま使える。
+#[test]
+fn a_rename_with_more_markers_than_one_commit_holds_is_refused_as_a_whole() {
+    let path = unique_db_path("gin-rename-tenants");
+    let _g = CleanupGuard(path.clone());
+    {
+        let core = open(&path, None);
+        seed(&core, 1);
+        for i in 0..MAX_KEYS {
+            let sql = "INSERT INTO g (id, a, b, note) VALUES (1, '{}', '{}', 0)";
+            exec(&core, &format!("more{i}"), sql);
+        }
+    }
+    let before = dump_file(&path);
+    let core = open(&path, Some(MAX_KEYS));
+    // 索引の無い列の改名は、同じ上限でも通る。
+    exec(&core, "t1", "ALTER TABLE g RENAME COLUMN note TO memo");
+    let (ctx, mut session) = context("t1");
+    let refused = core
+        .execute_sql_in_session(&ctx, &mut session, "ALTER TABLE g RENAME COLUMN a TO a2")
+        .expect_err("too many markers");
+    assert_eq!(refused.wire_code(), "54000");
+    assert_eq!(dump(&core), before);
+    exec(&core, "t1", "UPDATE g SET a = '{\"k\": 2}' WHERE id = 1");
 }
