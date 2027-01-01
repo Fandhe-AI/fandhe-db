@@ -78,8 +78,8 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // 独自にバンプするとプライマリとの世代が食い違うため、ここでは呼ばない（`user_rows/{table}` の変更は
     // 必ず同じレコードの世代更新を伴う。伴わない場合の検出はプライマリ側の本テストが担う）。
     ("storage/change_log/replica_apply.rs", 213),
-    ("storage/change_log.rs", 2074),
-    ("storage/change_log.rs", 2082),
+    ("storage/change_log.rs", 2080),
+    ("storage/change_log.rs", 2088),
     ("recovery/panic_hook.rs", 376),
     ("txn.rs", 204),
     ("txn.rs", 341),
