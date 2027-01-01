@@ -916,7 +916,7 @@ fn backfill_keys(
     let mut step = || {
         let done = scanned;
         scanned += 1;
-        crate::index_build::check_between_chunks(done, "key_index_build")
+        crate::index_build::check_between_chunks(done, "key_index_count")
             .map_err(|r| TenantWriteError::Catalog(CatalogError::Interrupted(r)))
     };
     // 残っているエントリを消す分（順引きと逆引き）。

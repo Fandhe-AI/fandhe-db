@@ -302,7 +302,7 @@ pub(crate) fn check_between_chunks(
     done: usize,
     site: &'static str,
 ) -> Result<(), crate::interrupt::InterruptReason> {
-    if done > 0 && done % CHUNK == 0 {
+    if done > 0 && done.is_multiple_of(CHUNK) {
         crate::interrupt::check_now_reason_at(site)
     } else {
         Ok(())
@@ -427,11 +427,12 @@ mod tests {
         }
     }
 
+    /// Tx の終わりに覚える。作り終えた後の時間切れが続いても、かかった時間の 4 倍で止まる。
     #[test]
     fn a_timeout_after_the_build_is_recorded_when_the_transaction_ends() {
         let memory = Arc::new(Remembered::default());
         let index = id("a", "i");
-        for (commit, expected) in [(true, None), (false, Some(MS(7)))] {
+        let end = |commit: bool| {
             let builds = TxnBuilds::default();
             builds.attach(Arc::clone(&memory));
             {
@@ -449,8 +450,11 @@ mod tests {
                 builds.committed();
             }
             drop(builds);
-            assert_eq!(memory.get(&index).cost, expected, "{commit}");
-        }
+            memory.get(&index).cost
+        };
+        assert_eq!(end(true), None);
+        let costs: Vec<_> = (0..4).map(|_| end(false)).collect();
+        assert_eq!(costs, [7, 14, 28, 28].map(|ms| Some(MS(ms))));
     }
 
     /// 別のスレッドで破棄した Tx は、時間切れの回数を比べない。

@@ -495,6 +495,7 @@ fn check_build() -> Result<(), TenantWriteError> {
 
 /// 作り直しが消す・書くキーと値が `room` に収まれば、そのキーの数を返す。何も書かない。消して書き直すキーは
 /// 1 回だけ数える。
+#[allow(clippy::too_many_arguments)]
 fn rebuild_keys<R>(
     row_table: &R,
     index_table: &IndexTable<'_>,
@@ -514,7 +515,7 @@ where
     let mut step = || {
         let done = scanned;
         scanned += 1;
-        crate::index_build::check_between_chunks(done, "gin_index_build")
+        crate::index_build::check_between_chunks(done, "gin_index_count")
             .map_err(|r| TenantWriteError::Catalog(crate::catalog::CatalogError::Interrupted(r)))
     };
     let start = (tenant_id, [].as_slice());

@@ -1170,6 +1170,10 @@ fn counting_and_clearing_observe_the_deadline_between_chunks() {
     // 参照元の索引を作ってから登録だけを外し、残りエントリがある状態にする。
     {
         let core = open(&path, None);
+        time_out_between_chunks(&core, delete, "key_index_count");
+    }
+    {
+        let core = open(&path, None);
         exec(&core, delete).expect("builds the index");
         exec(&core, "INSERT INTO p (id, code) VALUES (9000, 9000)").expect("restore");
         let name = super::index_name_for_columns(&["pcode".to_string()]);
@@ -1184,17 +1188,21 @@ fn counting_and_clearing_observe_the_deadline_between_chunks() {
         txn.commit().expect("commit");
     }
     let core = open(&path, None);
-    // かたまりの境目は即時の確認なので、それも数える注入を使う。
+    time_out_between_chunks(&core, delete, "key_index_clear");
+}
+
+/// かたまりの境目は即時の確認なので、それも数える注入で `site` に当てる。
+fn time_out_between_chunks(core: &EngineCore, sql: &str, site: &str) {
     for n in 0..20_000 {
         let _ = crate::interrupt::take_site_log();
         let guard = crate::interrupt::install_fire_after_checks_counting_immediate(n);
-        let result = exec(&core, delete);
+        let result = exec(core, sql);
         drop(guard);
-        assert_eq!(result, Err("57014".to_string()), "{n}");
+        assert_eq!(result, Err("57014".to_string()), "{sql}: {n}");
         let log = crate::interrupt::take_site_log();
-        if log.iter().any(|r| r.3 && r.0 == "key_index_clear") {
+        if log.iter().any(|r| r.3 && r.0 == site) {
             return;
         }
     }
-    panic!("no check while clearing");
+    panic!("{sql}: no check at {site}");
 }
