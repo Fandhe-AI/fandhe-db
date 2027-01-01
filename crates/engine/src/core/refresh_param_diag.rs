@@ -162,7 +162,7 @@ impl EngineCore {
             &decl,
             path_src,
             probe,
-            &std::cell::Cell::new(false),
+            &super::failed_parse_gate::ParseTrace::default(),
         ) {
             Err(e) if is_passthrough_type_error(&e) => Reject(e),
             Ok(re)

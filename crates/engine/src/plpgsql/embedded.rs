@@ -209,6 +209,12 @@ pub(crate) trait EmbeddedSqlChecker {
         depth: usize,
         is_root: bool,
     ) -> Result<UnitSummary, SqlSurfaceError>;
+
+    /// 文 `tokens`（`$n` は識別子に置いた形）の分類がカタログを引き、かつ実行する主体に参照先の権限が今は無いか。真なら
+    /// 分類の結果を見せず、分類を実行の時点へ延ばす。主体を持たない検証（定義時など）は常に偽。
+    fn refuses(&self, _tokens: &[Token]) -> Result<bool, SqlSurfaceError> {
+        Ok(false)
+    }
 }
 
 /// カタログを引かない既定の構造解析（`parse_unit` への委譲）。core の実装とテストが共有する。
@@ -239,7 +245,12 @@ const MAX_PER_SITE_CHECKS: usize = 64;
 
 /// 下位の解析器が「定義時に拒否すべき」とするエラー（それ以外は late binding として先送りする）。
 fn is_syntax_class(e: &SqlSurfaceError) -> bool {
-    matches!(e.wire_code(), "42601" | "0A000" | "54000" | "54001")
+    !is_interrupt(e) && matches!(e.wire_code(), "42601" | "0A000" | "54000" | "54001")
+}
+
+/// 文の中断（取り消し・期限・Tx の時間の上限）か。文の誤りではないので、分類に使わずそのまま返す。
+fn is_interrupt(e: &SqlSurfaceError) -> bool {
+    matches!(e, SqlSurfaceError::QueryCanceled { .. })
 }
 
 fn sanitize(e: &SqlSurfaceError) -> SqlSurfaceError {
@@ -258,26 +269,36 @@ fn verdict(detail: &'static str) -> Fail {
 }
 
 /// 分類に必要な変数ごとの情報（本体の変数表の写し。分類中に変数表を書き換えるため分けて持つ）。
+#[derive(Debug, PartialEq)]
 struct VarInfo {
     record_like: bool,
     dummy: Token,
 }
 
-struct Cx<'a> {
-    checker: &'a dyn EmbeddedSqlChecker,
+/// 本体の変数の情報。分類を実行の時点へ延ばした文が、分類し直すために持つ。
+#[derive(Debug, PartialEq)]
+pub(crate) struct VarTable {
     vars: Vec<VarInfo>,
     nparams: usize,
 }
 
+struct Cx<'a> {
+    checker: &'a dyn EmbeddedSqlChecker,
+    table: std::sync::Arc<VarTable>,
+}
+
 impl Cx<'_> {
     fn record_like(&self, id: VarId) -> bool {
-        self.vars.get(id.0 as usize).is_some_and(|v| v.record_like)
+        self.table
+            .vars
+            .get(id.0 as usize)
+            .is_some_and(|v| v.record_like)
     }
 
     /// 検証用の置換トークン（呼び出し時に #2226 が置く型付きの値トークンと同じ種類）。
     fn dummy(&self, var: &VarRef) -> Token {
         match var {
-            VarRef::Var(id) => self.vars.get(id.0 as usize).map_or_else(
+            VarRef::Var(id) => self.table.vars.get(id.0 as usize).map_or_else(
                 || Token::StringLiteral("0".to_string()),
                 |v| v.dummy.clone(),
             ),
@@ -387,7 +408,7 @@ fn run_units_inner(
     let mut truncated = false;
     let summary = match cx.checker.check_unit(root, 0, true) {
         Ok(s) => Some(s),
-        Err(e) if is_syntax_class(&e) => return Err(e),
+        Err(e) if is_syntax_class(&e) || is_interrupt(&e) => return Err(e),
         Err(_) => {
             truncated = true;
             None
@@ -412,7 +433,7 @@ fn run_units_inner(
         };
         match cx.checker.check_unit(slice, depth, false) {
             Ok(_) => {}
-            Err(e) if is_syntax_class(&e) => return Err(e),
+            Err(e) if is_syntax_class(&e) || is_interrupt(&e) => return Err(e),
             Err(_) => truncated = true,
         }
         done.push(next);
@@ -430,18 +451,17 @@ fn unit_depth(ranges: &[Range<usize>], r: &Range<usize>) -> usize {
 
 /// 解析器が拒否した原因が「リテラルしか受理しない位置の変数」かを確かめる。スコープ内の名前の識別子を
 /// すべて数値・文字列のリテラルへ置いて、ルートと取り込み範囲のすべてが受理されるなら、変数の置き場所が
-/// 非対応だったということなので `true`（呼び出し側が `0A000` にする）。スコープ内の名前が無い文は常に偽。
-fn failure_is_variable_position(cx: &Cx<'_>, prep: &Prepared) -> bool {
+/// 非対応だったということなので `true`（呼び出し側が `0A000` にする）。スコープ内の名前が無い文は常に偽。確かめる途中の中断は
+/// そのまま返す。
+fn failure_is_variable_position(cx: &Cx<'_>, prep: &Prepared) -> Result<bool, SqlSurfaceError> {
     if prep.spelled.is_empty() {
-        return false;
+        return Ok(false);
     }
     let none = HashSet::new();
-    [
+    for lit in [
         Token::Number("0".to_string()),
         Token::StringLiteral("0".to_string()),
-    ]
-    .iter()
-    .any(|lit| {
+    ] {
         let replaced: Vec<Token> = prep
             .analysis
             .iter()
@@ -450,8 +470,13 @@ fn failure_is_variable_position(cx: &Cx<'_>, prep: &Prepared) -> bool {
                 other => other.clone(),
             })
             .collect();
-        run_units(cx, &replaced, &none).is_ok()
-    })
+        match run_units(cx, &replaced, &none) {
+            Ok(_) => return Ok(true),
+            Err(e) if is_interrupt(&e) => return Err(e),
+            Err(_) => {}
+        }
+    }
+    Ok(false)
 }
 
 /// 記録のトークンを PL/pgSQL のスコープで変数へ解決する。解決できなければ `None`。
@@ -460,7 +485,7 @@ fn resolve_site(cx: &Cx<'_>, view: &ScopeView, tok: &Token) -> Option<VarRef> {
         Token::Ident(n) => match n.strip_prefix('$') {
             Some(k) => {
                 let k: usize = k.parse().ok()?;
-                (k >= 1 && k <= cx.nparams)
+                (k >= 1 && k <= cx.table.nparams)
                     .then(|| VarRef::Var(VarId(u32::try_from(k - 1).unwrap_or(u32::MAX))))
             }
             None => view.lookup_var(&n.to_ascii_lowercase()).map(VarRef::Var),
@@ -473,7 +498,13 @@ fn resolve_site(cx: &Cx<'_>, view: &ScopeView, tok: &Token) -> Option<VarRef> {
 }
 
 fn classify_prepared(cx: &Cx<'_>, view: &ScopeView, prep: &Prepared) -> Result<Classified, Fail> {
-    let run = run_units(cx, &prep.analysis, &prep.spelled).map_err(Fail::Parse)?;
+    let run = run_units(cx, &prep.analysis, &prep.spelled).map_err(|e| {
+        if is_interrupt(&e) {
+            Fail::Verdict(e)
+        } else {
+            Fail::Parse(e)
+        }
+    })?;
     if run.report.out_of_range {
         return Err(verdict(
             "unsupported statement shape for variable resolution in a PL/pgSQL body",
@@ -590,6 +621,9 @@ fn verify_positions(
             return Err(verdict("unsupported statement shape in a PL/pgSQL body"));
         };
         if let Err(e) = cx.checker.check_unit(slice, *depth, *is_root) {
+            if is_interrupt(&e) {
+                return Err(Fail::Verdict(e));
+            }
             if is_syntax_class(&e) {
                 ok = false;
                 break;
@@ -613,12 +647,11 @@ fn verify_positions(
             .min_by_key(|(r, _, _)| r.end - r.start)
             .cloned()
             .unwrap_or((0..n, 0, true));
-        let accepted = [
+        let mut accepted = false;
+        for lit in [
             Token::Number("0".to_string()),
             Token::StringLiteral("0".to_string()),
-        ]
-        .into_iter()
-        .any(|lit| {
+        ] {
             let mut v = prep.analysis.clone();
             if let Some(slot) = v.get_mut(s.pos) {
                 *slot = lit;
@@ -633,10 +666,14 @@ fn verify_positions(
             };
             drop(guard);
             match r {
-                Ok(_) => true,
-                Err(e) => !is_syntax_class(&e),
+                Err(e) if is_interrupt(&e) => return Err(Fail::Verdict(e)),
+                Err(e) if is_syntax_class(&e) => {}
+                _ => {
+                    accepted = true;
+                    break;
+                }
             }
-        });
+        }
         if !accepted {
             return Err(verdict(
                 "a variable cannot be used at this position of a PL/pgSQL embedded SQL fragment",
@@ -655,16 +692,61 @@ fn to_embedded_kind(k: UnitKind) -> EmbeddedKind {
     }
 }
 
-/// 埋め込み SQL 文 1 個を分類する。トークン列を正規化後のものへ置き換え、変数参照・文種・書き込みの
-/// 有無を確定する。
+/// 埋め込み SQL 文 1 個を分類する。主体に参照先の権限が無い文（[`EmbeddedSqlChecker::refuses`]）は、分類の結果によらず
+/// 実行の時点へ延ばす。権限は分類の前と、分類が失敗した後に見る（間に作られた・消えた参照先の誤りを見せない）。
 fn classify_sql(cx: &Cx<'_>, s: &mut EmbeddedSql) -> Result<(), SqlSurfaceError> {
+    let view = s.scope.clone();
+    let analysis = prepare(&view, &[], &s.tokens)?.analysis;
+    let failed = if cx.checker.refuses(&analysis)? {
+        None
+    } else {
+        match classify_sql_now(cx, s) {
+            Ok(()) => return Ok(()),
+            Err(e) => Some(e),
+        }
+    };
+    if let Some(e) = failed {
+        if !cx.checker.refuses(&analysis)? {
+            return Err(e);
+        }
+    }
+    s.writes = true;
+    s.deferred = Some(std::sync::Arc::clone(&cx.table));
+    Ok(())
+}
+
+/// 分類を延ばした文 `s` を、実行の時点の権限で分類する。権限がまだ無ければ `42501`。権限を得ていれば、検証の時点で権限を
+/// 持っていた主体と同じ分類・同じ誤りになる。延ばしていない文は `None`。
+pub(crate) fn classify_deferred(
+    s: &EmbeddedSql,
+    checker: &dyn EmbeddedSqlChecker,
+) -> Result<Option<EmbeddedSql>, SqlSurfaceError> {
+    let Some(table) = &s.deferred else {
+        return Ok(None);
+    };
+    let cx = Cx {
+        checker,
+        table: std::sync::Arc::clone(table),
+    };
+    let mut now = s.clone();
+    now.deferred = None;
+    classify_sql(&cx, &mut now)?;
+    if now.deferred.is_some() {
+        return Err(SqlSurfaceError::RelationPermissionDenied);
+    }
+    Ok(Some(now))
+}
+
+/// [`classify_sql`] の本体。トークン列を正規化後のものへ置き換え、変数参照・文種・書き込みの有無を確定する。失敗したときは
+/// 文を変えない。
+fn classify_sql_now(cx: &Cx<'_>, s: &mut EmbeddedSql) -> Result<(), SqlSurfaceError> {
     let view = s.scope.clone();
     let prep = prepare(&view, &[], &s.tokens)?;
     let c = match classify_prepared(cx, &view, &prep) {
         Ok(c) => c,
         Err(Fail::Verdict(e)) => return Err(e),
         Err(Fail::Parse(e)) => {
-            return Err(if failure_is_variable_position(cx, &prep) {
+            return Err(if failure_is_variable_position(cx, &prep)? {
                 oos_err("a variable cannot be used at this position of a PL/pgSQL embedded SQL fragment")
             } else {
                 sanitize(&e)
@@ -732,7 +814,7 @@ fn classify_expr(cx: &Cx<'_>, e: &mut SqlExpr) -> Result<(), SqlSurfaceError> {
             }
             Err(Fail::Verdict(err)) => return Err(err),
             Err(Fail::Parse(err)) => {
-                explained = explained || failure_is_variable_position(cx, &prep);
+                explained = explained || failure_is_variable_position(cx, &prep)?;
                 first.get_or_insert(err);
             }
         }
@@ -869,15 +951,17 @@ pub(crate) fn validate_embedded(
         .count();
     let cx = Cx {
         checker,
-        vars: body
-            .vars
-            .iter()
-            .map(|v| VarInfo {
-                record_like: matches!(v.ty, DeclType::Record | DeclType::PercentRowType { .. }),
-                dummy: dummy_token(&v.ty),
-            })
-            .collect(),
-        nparams,
+        table: std::sync::Arc::new(VarTable {
+            vars: body
+                .vars
+                .iter()
+                .map(|v| VarInfo {
+                    record_like: matches!(v.ty, DeclType::Record | DeclType::PercentRowType { .. }),
+                    dummy: dummy_token(&v.ty),
+                })
+                .collect(),
+            nparams,
+        }),
     };
     let Body { block, vars } = body;
     walk_block(block, vars, &cx)

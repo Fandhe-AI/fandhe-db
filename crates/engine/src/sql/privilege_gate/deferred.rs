@@ -123,7 +123,7 @@ impl<'a> DeferredBodies<'a> {
         let hits = RelationHits::default();
         let no_temp = SessionTempCatalog::default();
         let lookup = SessionRelationLookup::new(self.catalog, &no_temp, hits.temp_cell())
-            .with_recorded_names(hits.names_cell());
+            .with_recorded_names(&hits);
         let stmt = validate_sql_tokens_with_subquery_ctx_limits(tokens, &lookup, depth, limits)?;
         let names = hits.recorded_names();
         let known = self
@@ -233,16 +233,18 @@ fn collect(
             continue;
         };
         let hits = RelationHits::default();
-        let lookup = SessionRelationLookup::new(catalog, temp, hits.temp_cell())
-            .with_recorded_names(hits.names_cell());
+        let lookup =
+            SessionRelationLookup::new(catalog, temp, hits.temp_cell()).with_recorded_names(&hits);
         let parsed = validate_sql_tokens_with_subquery_ctx_limits(
             body,
             &lookup,
             0,
             NestingLimits::default(),
         );
-        // 読み取りの失敗は握りつぶさない。構文・名前の誤りは、同じ本体を解析する後の段が返す。
-        if let Err(e @ SqlSurfaceError::Internal { .. }) = parsed {
+        // 読み取りの失敗と中断は握りつぶさない。構文・名前の誤りは、同じ本体を解析する後の段が返す。
+        if let Err(e @ (SqlSurfaceError::Internal { .. } | SqlSurfaceError::QueryCanceled { .. })) =
+            parsed
+        {
             return Err(e);
         }
         for name in hits.recorded_names() {

@@ -27,6 +27,18 @@ fn parse<'a>(
         .map(Arc::new)
 }
 
+/// `rb` が USAGE を持つ間に autocommit で Parse し、USAGE を取り消した文を返す（USAGE の無い主体の Parse は拒否されるため、
+/// Bind 以降の段の判定はこの文で確かめる）。
+fn parse_then_lose_usage(core: &EngineCore, m: &SessionState) -> Arc<PreparedSql> {
+    let mut a = owner(0);
+    run(core, "alice", &mut a, GRANT);
+    let prepared = core
+        .parse_sql_prepared_with_declared_in_session(m, SEL, &[])
+        .expect("parse with usage");
+    run(core, "alice", &mut a, REVOKE);
+    Arc::new(prepared)
+}
+
 fn member_alice() -> SessionState {
     let mut m = member(0);
     assert!(m.bind_resolution_tenant("alice"));
@@ -92,19 +104,21 @@ fn rollback_to_savepoint_rewinds_the_usage_decision() {
 fn portal_bound_before_ddl_stays_closed_with_bind_again() {
     for ddl in [REVOKE, GRANT] {
         let (core, _g) = world("sql4040-portal", false);
-        let mut pre = owner(0);
-        run(
-            &core,
-            "alice",
-            &mut pre,
-            if ddl == REVOKE { GRANT } else { "SELECT 1" },
-        );
         let mut a = owner(0);
         let mut m = member_alice();
+        let early = parse_then_lose_usage(&core, &m);
+        if ddl == REVOKE {
+            run(&core, "alice", &mut a, GRANT);
+        }
         let mut txn = core.new_session_transaction();
         step_ok(&core, "alice", &mut a, &mut txn, "BEGIN");
-        let prepared = parse(&core, &m, &txn);
-        let prepared = prepared.expect("parse");
+        let prepared = if ddl == REVOKE {
+            parse(&core, &m, &txn).expect("parse")
+        } else {
+            let denied = parse(&core, &m, &txn).map(|_| ()).unwrap_err();
+            assert_eq!(denied.wire_code(), "42501");
+            early
+        };
         let refreshed = core.refresh_prepared_in_txn(&m, &txn, &prepared);
         let parsed = refreshed
             .as_ref()
@@ -129,20 +143,36 @@ fn portal_bound_before_ddl_stays_closed_with_bind_again() {
 /// 公開の Bind 入口（`bind_prepared_in_txn`）と USAGE の再検査入口も、write txn の USAGE で判定する。
 #[test]
 fn public_bind_and_usage_recheck_entries_follow_the_txn_usage() {
-    for (ddls, ok) in [(&[GRANT][..], true), (&[GRANT, REVOKE][..], false)] {
+    // 最後の組は、確定済みの USAGE があっても、同じ Tx の `REVOKE` の後は拒否する。
+    for (pre, ddls, ok) in [
+        (&[][..], &[GRANT][..], true),
+        (&[][..], &[GRANT, REVOKE][..], false),
+        (&[GRANT][..], &[REVOKE][..], false),
+    ] {
         let (core, _g) = world("sql4040-entries", false);
         let mut a = owner(0);
         let m = member_alice();
+        let early = parse_then_lose_usage(&core, &m);
+        for d in pre {
+            run(&core, "alice", &mut a, d);
+        }
         let mut txn = core.new_session_transaction();
         step_ok(&core, "alice", &mut a, &mut txn, "BEGIN");
         for d in ddls {
             step_ok(&core, "alice", &mut a, &mut txn, d);
         }
-        let prepared = parse(&core, &m, &txn).expect("parse");
+        // Parse も同じ USAGE で判定する。拒否される側は、USAGE のある間に Parse した文で 2 つの入口を確かめる。
+        let parsed = parse(&core, &m, &txn);
+        assert_eq!(
+            parsed.as_ref().err().map(|e| e.wire_code()),
+            (!ok).then_some("42501"),
+            "{pre:?} {ddls:?}"
+        );
+        let prepared = parsed.unwrap_or(early);
         let recheck = core.recheck_prepared_schema_usage_in_txn(&m, &txn, &prepared);
         let bind = core.bind_prepared_in_txn(&m, &txn, &prepared, &[]);
-        assert_eq!(recheck.is_ok(), ok, "{ddls:?}: {recheck:?}");
-        assert_eq!(bind.is_ok(), ok, "{ddls:?}");
+        assert_eq!(recheck.is_ok(), ok, "{pre:?} {ddls:?}: {recheck:?}");
+        assert_eq!(bind.is_ok(), ok, "{pre:?} {ddls:?}");
         if !ok {
             assert_eq!(recheck.unwrap_err().wire_code(), "42501");
             assert_eq!(bind.unwrap_err().wire_code(), "42501");

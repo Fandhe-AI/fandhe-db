@@ -154,7 +154,7 @@ impl EngineCore {
         let opts = ParseOptions::new(Vec::new(), ReturnShape::Trigger)
             .with_limits(limits.max_nesting_depth(), limits.max_body_bytes());
         let mut body = parse_body(&def.body_source, &opts)?;
-        validate_embedded(&mut body, self)?;
+        validate_embedded(&mut body, &self.trigger_body_checker(ctx, &session, handle))?;
 
         // `TG_TABLE_NAME`・`TG_TABLE_SCHEMA` は利用者向けの名前へ戻す（内部キーを出さない）。
         let (table_name, table_schema) = self.trigger_table_display(ctx, call.table);

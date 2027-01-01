@@ -37,7 +37,7 @@ impl EngineCore {
             .with_limits(limits.max_nesting_depth(), limits.max_body_bytes())
             .for_new_body();
         let mut body = parse_body(&stmt.body_source, &opts)?;
-        validate_embedded(&mut body, self)?;
+        validate_embedded(&mut body, &self.body_checker(ctx, session, txn)?)?;
         let ret = ReturnSpec {
             shape: ReturnShape::Void,
             ty: None,

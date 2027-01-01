@@ -7,7 +7,7 @@
 //! 結合テストではなく lib 内のここに置く。回数の値は変更前の実測と並べて
 //! `docs/design/explicit-transaction.md` の #3706 の節に記録している。
 
-use super::{EngineCore, PathSnap};
+use super::{failed_parse_gate, EngineCore, PathSnap};
 use crate::kernel::CpuScalarProvider;
 use crate::policy::PolicyContext;
 use crate::sql::mode::SessionState;
@@ -185,7 +185,7 @@ fn parse_in_writer(
     sql: &str,
 ) -> (usize, Result<String, &'static str>) {
     let wt = core.storage.begin_write_txn().expect("write txn");
-    let reached = std::cell::Cell::new(false);
+    let trace = failed_parse_gate::ParseTrace::default();
     let (n, r) = counted(|| {
         core.parse_sql_prepared_for_tenant_in_session(
             sql,
@@ -193,7 +193,7 @@ fn parse_in_writer(
             s,
             Some(PathSnap::Writer(&wt)),
             None,
-            &reached,
+            &trace,
         )
     });
     (
@@ -205,14 +205,14 @@ fn parse_in_writer(
 
 fn parse_in_read(core: &EngineCore, s: &SessionState, sql: &str) -> Result<String, &'static str> {
     let rt = core.begin_read_txn().expect("read txn");
-    let reached = std::cell::Cell::new(false);
+    let trace = failed_parse_gate::ParseTrace::default();
     core.parse_sql_prepared_for_tenant_in_session(
         sql,
         &[],
         s,
         Some(PathSnap::Read(&rt)),
         None,
-        &reached,
+        &trace,
     )
     .map(|p| format!("{:?}", p.tokens))
     .map_err(|e| e.wire_code())

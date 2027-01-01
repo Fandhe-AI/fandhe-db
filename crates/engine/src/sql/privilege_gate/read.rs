@@ -8,7 +8,8 @@
 //! `core/plpgsql_host`、`core/temp_route` の拡張クエリ、HTTP 表層の bound 読み取り API。
 //!
 //! - 現在ロール未束縛、または運用者権限のセッションは、トークン走査も ACL の照会もしない。
-//! - 判定の順序は「構文 `42601` → 名前解決 `42P01`／`3F000` → 権限 `42501`」。参照先の収集は構文解析成功後に、
+//! - 判定の順序は「名前解決 `42P01`／`3F000` → 権限 `42501`」。解析が失敗した文は `core::failed_parse_gate` が、同じ
+//!   収集（[`gate_targets`]）で権限を先に判定してから元の誤り（`42601` を含む）を返す。参照先の収集は構文解析成功後に、
 //!   名前解決器で修飾を解決したトークン列に対して行う（他テナントの SCHEMA 配下の表は不在と同じ応答になる）。
 //! - ビュー・matview は、利用者に対してはそれ自身の SELECT だけを判定する（基底表はビュー所有者の権限で読む扱い）。
 //! - カタログで relation として引けない名前は検査しない。ただし構文解析が実在を確認した名前（`RelationHits`。
@@ -261,8 +262,10 @@ pub(crate) fn require_read_privileges(
         .map(|_| None);
     }
     let resolved = tokens.resolved()?;
-    let parsed_relations = with_deferred(storage, session, &resolved, snapshot)?;
-    let names = gate_relation_names(&resolved, &parsed_relations);
+    let GateTargets {
+        names,
+        parsed_relations,
+    } = gate_targets(storage, session, &resolved, snapshot)?;
     let wants = read_wants(requirement, &names);
     require_relations_bits(
         storage,
@@ -306,8 +309,10 @@ pub(crate) fn require_read_privileges_resolved(
         )
         .map(|_| ());
     }
-    let parsed_relations = with_deferred(storage, session, resolved_tokens, scope)?;
-    let names = gate_relation_names(resolved_tokens, &parsed_relations);
+    let GateTargets {
+        names,
+        parsed_relations,
+    } = gate_targets(storage, session, resolved_tokens, scope)?;
     require_relations_bits(
         storage,
         tenant,
@@ -669,6 +674,38 @@ pub(super) fn with_deferred(
     Ok(names)
 }
 
+/// 権限検査の対象（[`gate_targets`] の結果）。
+#[derive(Debug)]
+pub(crate) struct GateTargets {
+    /// 判定する relation 名。
+    pub(crate) names: Vec<String>,
+    /// `names` のうち、解析が実在を確認した名前。ACL の照会の時点で見つからなければ拒否する。
+    pub(crate) parsed_relations: Vec<String>,
+}
+
+/// 文が参照する relation を集める唯一の関数。成功した解析のゲートと、失敗した解析の判定（`core::failed_parse_gate`）が
+/// 共有し、対象の表が食い違わないようにする。
+pub(crate) fn gate_targets(
+    storage: &Storage,
+    session: &SessionState,
+    resolved_tokens: &[Token],
+    scope: ParsedScope<'_>,
+) -> Result<GateTargets, SqlSurfaceError> {
+    let parsed_relations = with_deferred(storage, session, resolved_tokens, scope)?;
+    Ok(gate_targets_of(resolved_tokens, parsed_relations))
+}
+
+/// [`gate_targets`] の、後で解析される本体の表まで集め終えた名前（`parsed_relations`）を受け取る版。
+pub(crate) fn gate_targets_of(
+    resolved_tokens: &[Token],
+    parsed_relations: Vec<String>,
+) -> GateTargets {
+    GateTargets {
+        names: gate_relation_names(resolved_tokens, &parsed_relations),
+        parsed_relations,
+    }
+}
+
 /// 権限検査の対象にする relation 名の合成（トークン収集器の候補 ∪ 解析が外側の文で直接解決した名前）。
 /// 収集器は字句の推測で構文語・別名を除くため取りこぼし（偽陰性。実表 `"if"`・`"only"` を構文語と誤認する
 /// 等）がありうる。解析（`RelationHits`）が深さ 0 で relation として解決した名前は、収集器が除外したかに
@@ -824,6 +861,11 @@ pub(super) fn evaluate_in_txn<R: crate::storage::read_source::ReadSource>(
             // 参照先であり、検査を省略すると展開済みの基底表を権限なしで読めてしまう。拒否する。
             // 解析で実在を確認できなかった名前（構文語・別名などの誤分類）だけを読み飛ばす。
             if parsed_relations.iter().any(|p| p == name) {
+                // 残っている参照先のどれかに権限を 1 つも持たなければ、そちらを先に返す（失敗した解析の判定
+                // `core::failed_parse_gate` と同じ順番）。
+                if grants.iter().flatten().any(|g| g.holds_nothing()) {
+                    return Err(SqlSurfaceError::RelationPermissionDenied);
+                }
                 // 内部キー（`#<schema_id>.<name>`）は利用者へ出さない（ADR D2）。公開名の名前部だけを返す。
                 return Err(SqlSurfaceError::undefined_table(
                     crate::catalog::namespace::relation_name_part(name),
@@ -962,15 +1004,30 @@ pub(crate) fn relation_grant_absence(
     relation: &str,
     acl_src: AclSource<'_>,
 ) -> Result<Option<bool>, SqlSurfaceError> {
+    let keys = [relation.to_string()];
+    let absences = relation_grant_absences(storage, tenant, session, &keys, acl_src)?;
+    Ok(absences.into_iter().next().flatten())
+}
+
+/// [`relation_grant_absence`] を `relations` の全部についてまとめて求める版（ロールの閉包と読み取り Tx は 1 回だけ引く）。
+/// 戻り値は `relations` と同じ順・同じ件数。
+pub(crate) fn relation_grant_absences(
+    storage: &Storage,
+    tenant: &str,
+    session: &SessionState,
+    relations: &[String],
+    acl_src: AclSource<'_>,
+) -> Result<Vec<Option<bool>>, SqlSurfaceError> {
     let principal = Principal::from_session(session);
     if !principal.needs_acl_lookup() {
-        return Ok(Some(false));
+        return Ok(vec![Some(false); relations.len()]);
     }
     let role_id = principal.current_role_id().unwrap_or(0);
-    let keys = [relation.to_string()];
+    // 確定済みのカタログに実在するか（[`AclSource::WriterGuarded`] だけが絞り込む）。
+    let mut committed: Option<Vec<bool>> = None;
     let grants = match acl_src {
-        AclSource::Snapshot(src) => relation_grants_in_txn(src, tenant, &keys, role_id),
-        AclSource::Writer(src) => relation_grants_in_txn(src, tenant, &keys, role_id),
+        AclSource::Snapshot(src) => relation_grants_in_txn(src, tenant, relations, role_id),
+        AclSource::Writer(src) => relation_grants_in_txn(src, tenant, relations, role_id),
         AclSource::WriterGuarded(src) => {
             // 同じ Tx で作った関係（確定済みに無い）は、`Latest` と同じく ACL 源に無いものとして扱う。
             use redb::ReadableDatabase;
@@ -978,12 +1035,10 @@ pub(crate) fn relation_grant_absence(
                 .db()
                 .begin_read()
                 .map_err(|e| crate::catalog::table_lookup_error(e.into()))?;
-            let committed = relation_grants_in_txn(&rt, tenant, &keys, role_id)
+            let found = relation_grants_in_txn(&rt, tenant, relations, role_id)
                 .map_err(crate::catalog::table_lookup_error)?;
-            if committed.first().is_none_or(Option::is_none) {
-                return Ok(None);
-            }
-            relation_grants_in_txn(src, tenant, &keys, role_id)
+            committed = Some(found.iter().map(Option::is_some).collect());
+            relation_grants_in_txn(src, tenant, relations, role_id)
         }
         AclSource::Latest => {
             use redb::ReadableDatabase;
@@ -991,15 +1046,20 @@ pub(crate) fn relation_grant_absence(
                 .db()
                 .begin_read()
                 .map_err(|e| crate::catalog::table_lookup_error(e.into()))?;
-            relation_grants_in_txn(&rt, tenant, &keys, role_id)
+            relation_grants_in_txn(&rt, tenant, relations, role_id)
         }
     }
     .map_err(crate::catalog::table_lookup_error)?;
     Ok(grants
         .into_iter()
-        .next()
-        .flatten()
-        .map(|g| g.table_bits == 0 && g.column_bits.is_empty()))
+        .enumerate()
+        .map(|(i, g)| {
+            let known = committed
+                .as_ref()
+                .is_none_or(|c| c.get(i).copied().unwrap_or(false));
+            g.filter(|_| known).map(|g| g.holds_nothing())
+        })
+        .collect())
 }
 
 #[cfg(test)]

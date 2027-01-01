@@ -175,8 +175,10 @@ fn cell(sql: &str, form: usize, who: Who, extended: bool, in_tx: bool, others: b
 const D_S: &str = "42501: permission denied for relation [Failed]";
 /// `s` の USAGE も無い主体の簡易クエリの拒否（関係名を含まない固定文言）。
 const D_N: &str = "42501: permission denied [Failed]";
-/// 拡張クエリの権限拒否（Bind の段で止まり、Tx は `InTransaction` のまま）。
+/// 拡張クエリの権限拒否（Execute より前の段で止まり、Tx は `InTransaction` のまま）。
 const D_E: &str = "42501: permission denied for relation [InTransaction]";
+/// `s` の USAGE も無い主体の拡張クエリの拒否（Parse の段。USAGE を表の権限より先に判定する）。
+const D_EN: &str = "42501: permission denied [InTransaction]";
 
 /// 受理の主体の期待。文の形ごとに受理時の件数（`INSERT n`）を絶対値で固定し、所有者の目線の `s.t`・`audit` の読みは運用者の
 /// 基準のセルを参照にして、他の主体・DROP を積んだ世界が同じ読みになることを確かめる。
@@ -255,11 +257,12 @@ fn bound_role_matrix_for_insert_after_drop_is_pinned_per_principal_and_entry() {
                 let (base, ddl) = (&seen[0], &seen[1]);
                 match who {
                     Who::Acl(g) if denied(form, g) => {
-                        // 拡張クエリは Bind の段で止まる拒否（`InTransaction` のまま）。トリガ本体の権限不足は実行で起きるため
-                        // 簡易クエリと同じく `Failed` になる。`s` の USAGE も無い主体（付与なし）の簡易クエリだけは、
-                        // 関係名を含まない別の固定文言（`permission denied`）になる。いずれも基準と DROP を積んだ Tx で一致する。
+                        // 拡張クエリは Execute より前の段で止まる拒否（`InTransaction` のまま）。トリガ本体の権限不足は実行で
+                        // 起きるため簡易クエリと同じく `Failed` になる。`s` の USAGE も無い主体（付与なし）は、どちらの入口も
+                        // USAGE の拒否の固定文言（`permission denied`）になる。いずれも基準と DROP を積んだ Tx で一致する。
                         let d = match (extended, g) {
                             (false, Nothing) => D_N,
+                            (true, Nothing) => D_EN,
                             (true, NoAudit) | (false, _) => D_S,
                             (true, _) => D_E,
                         };

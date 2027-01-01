@@ -333,9 +333,22 @@ pub(crate) struct RelationHits {
     /// 読み取り権限ゲート（`sql::privilege_gate::read`）が、ACL 照会の時点で見つからない名前を
     /// 「解析後に消えた参照先」として拒否する根拠に使う（重複なし。件数は実在する relation 数で抑えられる）。
     names: RefCell<Vec<(String, bool)>>,
+    /// 解析が関係のカタログを 1 度でも引いたか（見つからなかった照会・一時表への照会も含む）。偽のまま失敗した解析の誤りは、
+    /// 文の字句だけで決まる（`core::failed_parse_gate` が構文の誤りを見分けるために使う）。
+    consulted: Cell<bool>,
 }
 
 impl RelationHits {
+    /// 関係のカタログを引いたか。
+    pub(crate) fn consulted(&self) -> bool {
+        self.consulted.get()
+    }
+
+    /// この記録を渡さずに関係を引く処理の前に呼び、「引いた」側へ倒す（引いていないと誤って判定させない）。
+    pub(crate) fn mark_consulted(&self) {
+        self.consulted.set(true);
+    }
+
     /// 外側の文が直接解決した relation 名の複製（ビューの展開中に引かれた基底表などは含めない）。権限検査の
     /// 対象はこれだけで、展開中の relation はビュー所有者の権限で読む扱いのため ACL を要求しない。
     pub(crate) fn recorded_names(&self) -> Vec<String> {
@@ -347,8 +360,22 @@ impl RelationHits {
             .collect()
     }
 
-    pub(crate) fn names_cell(&self) -> &RefCell<Vec<(String, bool)>> {
-        &self.names
+    /// 別に取った記録 `other` の、永続の関係に当たった印と名前を引き継ぐ（一時表に当たった印は引き継がない）。
+    pub(crate) fn absorb_persistent(&self, other: &Self) {
+        self.persistent
+            .set(self.persistent.get() || other.persistent.get());
+        for (name, direct) in other.names.borrow().iter() {
+            self.record_name(name, *direct);
+        }
+    }
+
+    fn record_name(&self, name: &str, direct: bool) {
+        let mut names = self.names.borrow_mut();
+        match names.iter_mut().find(|(n, _)| n == name) {
+            // 直接参照でも引かれた名前は、展開中にも引かれていても直接参照として扱う。
+            Some(entry) => entry.1 |= direct,
+            None => names.push((name.to_string(), direct)),
+        }
     }
 
     pub(crate) fn temp_hit(&self) -> bool {
@@ -368,17 +395,56 @@ impl RelationHits {
     }
 }
 
+/// 内側の照会口を持つ。関係を引くための取り出しは、必ず引いた印を付ける。
+mod recorded {
+    use super::{RelationHits, TableLookup};
+
+    pub(super) struct RecordedCatalog<'a, L: ?Sized> {
+        inner: &'a L,
+        record: Option<&'a RelationHits>,
+    }
+
+    impl<'a, L: TableLookup + ?Sized> RecordedCatalog<'a, L> {
+        pub(super) fn new(inner: &'a L) -> Self {
+            Self {
+                inner,
+                record: None,
+            }
+        }
+
+        pub(super) fn record_into(&mut self, record: &'a RelationHits) {
+            self.record = Some(record);
+        }
+
+        pub(super) fn record(&self) -> Option<&'a RelationHits> {
+            self.record
+        }
+
+        /// 関係を引くための照会口。取り出した時点で「引いた」と記録する。
+        pub(super) fn catalog(&self) -> &'a L {
+            if let Some(record) = self.record {
+                record.mark_consulted();
+            }
+            self.inner
+        }
+
+        /// ビューの展開の深さの受け渡しだけに使う照会口（関係は引かない）。
+        pub(super) fn depth_only(&self) -> &'a L {
+            self.inner
+        }
+    }
+}
+
 /// `TableLookup` を一時カタログ優先で包むラッパー。一時表の名前は永続の表・ビューを
 /// 隠す。一時カタログが空なら完全な素通し。一時表に当たったことを `hit` に、永続の関係
 /// （表・ビュー）に当たったことを `persistent_hit`（[`Self::with_persistent_hit`] で指定した
 /// 場合）に記録する。両方が立った文は一時表と永続の関係を混ぜており、`0A000` で拒否する
 /// （2 つのストアを 1 つの読み取り元で扱えないため）。
 pub(crate) struct SessionRelationLookup<'a, L: TableLookup + ?Sized> {
-    inner: &'a L,
+    inner: recorded::RecordedCatalog<'a, L>,
     temp: &'a SessionTempCatalog,
     hit: &'a Cell<bool>,
     persistent_hit: Option<&'a Cell<bool>>,
-    names: Option<&'a RefCell<Vec<(String, bool)>>>,
     /// ビューの展開中の深さ（0 が外側の文の直接参照）。
     expansion_depth: Cell<usize>,
 }
@@ -386,11 +452,10 @@ pub(crate) struct SessionRelationLookup<'a, L: TableLookup + ?Sized> {
 impl<'a, L: TableLookup + ?Sized> SessionRelationLookup<'a, L> {
     pub(crate) fn new(inner: &'a L, temp: &'a SessionTempCatalog, hit: &'a Cell<bool>) -> Self {
         Self {
-            inner,
+            inner: recorded::RecordedCatalog::new(inner),
             temp,
             hit,
             persistent_hit: None,
-            names: None,
             expansion_depth: Cell::new(0),
         }
     }
@@ -402,10 +467,11 @@ impl<'a, L: TableLookup + ?Sized> SessionRelationLookup<'a, L> {
         self
     }
 
-    /// 永続の関係の名前の記録先を指定する（権限ゲートの「解析後に消えた参照先」検出用）。
+    /// 永続の関係の名前と、カタログを引いた印の記録先を指定する（権限ゲートの「解析後に消えた参照先」の検出と、
+    /// 失敗した解析の判定用）。
     #[must_use]
-    pub(crate) fn with_recorded_names(mut self, names: &'a RefCell<Vec<(String, bool)>>) -> Self {
-        self.names = Some(names);
+    pub(crate) fn with_recorded_names(mut self, record: &'a RelationHits) -> Self {
+        self.inner.record_into(record);
         self
     }
 
@@ -413,18 +479,16 @@ impl<'a, L: TableLookup + ?Sized> SessionRelationLookup<'a, L> {
         if let Some(cell) = self.persistent_hit {
             cell.set(true);
         }
-        if let Some(names) = self.names {
-            let direct = self.expansion_depth.get() == 0;
-            let mut v = names.borrow_mut();
-            match v.iter_mut().find(|(n, _)| n == name) {
-                // 直接参照でも引かれた名前は、展開中にも引かれていても直接参照として扱う。
-                Some(entry) => entry.1 |= direct,
-                None => v.push((name.to_string(), direct)),
-            }
+        if let Some(record) = self.inner.record() {
+            record.record_name(name, self.expansion_depth.get() == 0);
         }
     }
 
+    /// 一時表の照会。見つかれば永続のカタログは引かないので、引いた印はここでも付ける。
     fn temp_entry(&self, name: &str) -> Option<&'a TempTableEntry> {
+        if let Some(record) = self.inner.record() {
+            record.mark_consulted();
+        }
         let entry = self.temp.get(name)?;
         self.hit.set(true);
         Some(entry)
@@ -436,7 +500,7 @@ impl<L: TableLookup + ?Sized> TableLookup for SessionRelationLookup<'_, L> {
         if self.temp_entry(name).is_some() {
             return Ok(true);
         }
-        let exists = self.inner.table_exists(name)?;
+        let exists = self.inner.catalog().table_exists(name)?;
         if exists {
             self.note_persistent(name);
         }
@@ -451,7 +515,7 @@ impl<L: TableLookup + ?Sized> TableLookup for SessionRelationLookup<'_, L> {
             // 一時表は同名の永続ビューを隠す。
             return Ok(None);
         }
-        let view = self.inner.view_definition(name)?;
+        let view = self.inner.catalog().view_definition(name)?;
         if view.is_some() {
             // 永続ビューの本文は、この一時カタログ優先の lookup で再検証される。本文が一時表と
             // 同名の永続表を指していると一時表に解決されうるため、ビューに当たった時点で
@@ -466,7 +530,7 @@ impl<L: TableLookup + ?Sized> TableLookup for SessionRelationLookup<'_, L> {
         if let Some(entry) = self.temp_entry(name) {
             return Ok(Some(crate::catalog::lookup_columns_of(&entry.schema)));
         }
-        let columns = self.inner.table_columns(name)?;
+        let columns = self.inner.catalog().table_columns(name)?;
         if columns.is_some() {
             self.note_persistent(name);
         }
@@ -477,7 +541,7 @@ impl<L: TableLookup + ?Sized> TableLookup for SessionRelationLookup<'_, L> {
         if let Some(entry) = self.temp_entry(name) {
             return Ok(Some(crate::catalog::lookup_star_columns_of(&entry.schema)));
         }
-        let columns = self.inner.table_star_columns(name)?;
+        let columns = self.inner.catalog().table_star_columns(name)?;
         if columns.is_some() {
             self.note_persistent(name);
         }
@@ -488,7 +552,7 @@ impl<L: TableLookup + ?Sized> TableLookup for SessionRelationLookup<'_, L> {
         if let Some(entry) = self.temp_entry(name) {
             return Ok(entry.schema.is_allocated());
         }
-        let allocated = self.inner.table_is_allocated(name)?;
+        let allocated = self.inner.catalog().table_is_allocated(name)?;
         if allocated {
             self.note_persistent(name);
         }
@@ -499,7 +563,7 @@ impl<L: TableLookup + ?Sized> TableLookup for SessionRelationLookup<'_, L> {
         if let Some(entry) = self.temp_entry(name) {
             return Ok(crate::catalog::schema_has_non_byte_collation(&entry.schema));
         }
-        self.inner.table_has_non_byte_collation(name)
+        self.inner.catalog().table_has_non_byte_collation(name)
     }
 
     fn table_materialization_hazards(
@@ -513,23 +577,23 @@ impl<L: TableLookup + ?Sized> TableLookup for SessionRelationLookup<'_, L> {
                 &entry.schema,
             ));
         }
-        self.inner.table_materialization_hazards(name)
+        self.inner.catalog().table_materialization_hazards(name)
     }
 
     fn buffered_depth(&self) -> usize {
-        self.inner.buffered_depth()
+        self.inner.depth_only().buffered_depth()
     }
 
     fn enter_view_expansion(&self) {
         self.expansion_depth
             .set(self.expansion_depth.get().saturating_add(1));
-        self.inner.enter_view_expansion();
+        self.inner.depth_only().enter_view_expansion();
     }
 
     fn leave_view_expansion(&self) {
         self.expansion_depth
             .set(self.expansion_depth.get().saturating_sub(1));
-        self.inner.leave_view_expansion();
+        self.inner.depth_only().leave_view_expansion();
     }
 
     fn materialized_view_columns(
@@ -540,7 +604,7 @@ impl<L: TableLookup + ?Sized> TableLookup for SessionRelationLookup<'_, L> {
             // 一時表は同名の永続 matview を隠す。
             return Ok(None);
         }
-        let columns = self.inner.materialized_view_columns(name)?;
+        let columns = self.inner.catalog().materialized_view_columns(name)?;
         if columns.is_some() {
             // matview も表・ビューと同じく実在を確認した参照先として記録する（Parse 後に DROP された
             // matview を権限ゲートが「誤分類」として読み飛ばさない。Issue #1967）。

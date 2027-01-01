@@ -322,7 +322,36 @@ fn rollback_leaves_failed_txn_through_describe_bind_execute() {
     assert_eq!(r.status, b'I');
 }
 
-/// SCHEMA の USAGE が無い主体には、表の権限があっても公告 OID（列型）を返さない（SQL-40・RLS-12）。
+/// 明示トランザクションの中で `GRANT USAGE` より前の時点を読む状態を作り、`names_and_sqls` を Parse する。
+///
+/// Parse は最新の USAGE で判定し、Describe は `BEGIN` 時点と最新の両方で判定する。`BEGIN` の後に確定した `GRANT USAGE` の
+/// 後の Parse は通るが、Describe はできない（USAGE の無い主体の文は Parse で拒否されるため、この形で作る）。
+fn parse_without_usage_at_begin(
+    s: &mut TcpStream,
+    core: &EngineCore,
+    owner: &mut SessionState,
+    names_and_sqls: &[(&str, &str)],
+) {
+    simple(s, "BEGIN");
+    run(core, owner, "GRANT USAGE ON SCHEMA s TO alice");
+    for (name, sql) in names_and_sqls {
+        parse(s, name, sql);
+    }
+}
+
+/// Parse が SCHEMA の USAGE の不足で拒否され、文が登録されないことを確かめる。
+fn assert_parse_denied(s: &mut TcpStream, name: &str, sql: &str) {
+    send_length_prefixed_message(s, b'P', &parse_body(name, sql, 0));
+    let r = sync(s);
+    assert_eq!(r.kinds(), "E", "{sql}");
+    let e = r.error().expect("error body");
+    assert!(e.contains("C42501"), "{sql}: {e}");
+    let e = describe(s, name).error().expect("unknown statement");
+    assert!(e.contains("no such prepared statement"), "{sql}: {e}");
+}
+
+/// SCHEMA の USAGE が無い主体には、表の権限があっても公告 OID（列型）を返さない（SQL-40・RLS-12）。USAGE の無い時点の
+/// Parse は拒否され、Describe できない時点に Parse した文は、失敗した Tx の Describe が `25P02` になる。
 #[test]
 fn describe_statement_in_failed_txn_hides_param_types_without_schema_usage() {
     const SQLS: &[&str] = &[
@@ -339,21 +368,23 @@ fn describe_statement_in_failed_txn_hides_param_types_without_schema_usage() {
     ] {
         run(&core, &mut owner, sql);
     }
+    for sql in SQLS {
+        assert_parse_denied(&mut s, "denied", sql);
+    }
+    // 正常な Tx の Describe は `42501` で Tx を失敗させるので、文ごとに Tx を分ける。
     for (i, sql) in SQLS.iter().enumerate() {
         let name = format!("u{i}");
-        parse(&mut s, &name, sql);
-        let e = describe(&mut s, &name).error().expect("denied");
-        assert!(e.contains("C42501"), "{sql}: {e}");
+        parse_without_usage_at_begin(&mut s, &core, &mut owner, &[(name.as_str(), sql)]);
+        for code in ["C42501", "C25P02"] {
+            let r = describe(&mut s, &name);
+            assert_eq!(r.kinds(), "E", "{sql}");
+            assert_eq!(r.status, b'E', "{sql}");
+            let e = r.error().expect("error body");
+            assert!(e.contains(code), "{sql}: {e}");
+        }
+        simple(&mut s, "ROLLBACK");
+        run(&core, &mut owner, "REVOKE USAGE ON SCHEMA s FROM alice");
     }
-    fail_txn(&mut s);
-    for (i, sql) in SQLS.iter().enumerate() {
-        let r = describe(&mut s, &format!("u{i}"));
-        assert_eq!(r.kinds(), "E", "{sql}");
-        assert_eq!(r.status, b'E', "{sql}");
-        let e = r.error().expect("error body");
-        assert!(e.contains("C25P02"), "{sql}: {e}");
-    }
-    simple(&mut s, "ROLLBACK");
 
     // USAGE を持つ状態で Parse した文は、失敗した Tx でも公告 OID と `NoData` を返す。
     run(&core, &mut owner, "GRANT USAGE ON SCHEMA s TO alice");
@@ -429,8 +460,9 @@ fn recoverable_failed_txn_describes_and_binds_like_failed_txn() {
     simple(&mut s, "ROLLBACK");
 }
 
-/// SCHEMA の USAGE が無い主体には、`$n` が無くても Parse 時にセッション TimeZone を読んだ文の
-/// Describe を `25P02` にする（`$n` を持つ文と同じ扱い）。ゾーンを明示した文は `NoData` のまま。
+/// Parse の時点で Describe できない主体（`BEGIN` 時点に SCHEMA の USAGE が無い）には、`$n` が無くても Parse 時に
+/// セッション TimeZone を読んだ文の Describe を `25P02` にする（`$n` を持つ文と同じ扱い）。ゾーンを明示した文は
+/// `NoData` のまま。
 #[test]
 fn describe_statement_in_failed_txn_treats_time_zone_dependent_statement_as_parameterized() {
     const LOCAL: &str = "INSERT INTO s.t (id, at) VALUES (1, TIMESTAMPTZ '2020-01-01 00:00:00')";
@@ -444,9 +476,15 @@ fn describe_statement_in_failed_txn_treats_time_zone_dependent_statement_as_para
     ] {
         run(&core, &mut owner, sql);
     }
-    parse(&mut s, "local", LOCAL);
-    parse(&mut s, "zoned", ZONED);
-    fail_txn(&mut s);
+    assert_parse_denied(&mut s, "denied", LOCAL);
+    parse_without_usage_at_begin(
+        &mut s,
+        &core,
+        &mut owner,
+        &[("local", LOCAL), ("zoned", ZONED)],
+    );
+    send_simple_query(&mut s, "SELECT nope FROM secret_tbl");
+    assert_eq!(drain(&mut s).status, b'E');
     let r = describe(&mut s, "local");
     assert_eq!(r.kinds(), "E");
     assert_eq!(r.status, b'E');
@@ -455,7 +493,6 @@ fn describe_statement_in_failed_txn_treats_time_zone_dependent_statement_as_para
     assert_eq!(describe(&mut s, "zoned").kinds(), "tn");
     simple(&mut s, "ROLLBACK");
 
-    run(&core, &mut owner, "GRANT USAGE ON SCHEMA s TO alice");
     parse(&mut s, "allowed", LOCAL);
     fail_txn(&mut s);
     let r = describe(&mut s, "allowed");

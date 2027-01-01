@@ -23,6 +23,9 @@ pub(crate) enum Entry {
 pub(crate) enum ParseAt {
     BeforeDdl,
     AfterDdl,
+    /// SCHEMA `s` の USAGE を一時的に持つ間に Parse し、取り消してから前準備と DDL を行う。USAGE の無い主体の Parse は
+    /// 拒否されるため、Parse より後の段（Describe(S)・Bind・Execute）の判定はこの形で確かめる。
+    BeforeDdlWithUsage,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -33,12 +36,19 @@ pub(crate) enum World {
 
 pub(crate) type Prepared = Result<Arc<PreparedSql>, SqlSurfaceError>;
 
+/// [`ext_stages`] の公告列の位置に入る、Parse の段で拒否された印（後の段の拒否と区別する）。
+pub(crate) const PARSE_FAILED: &str = "parse failed";
+
+/// 中断した Tx の後続の文（流していない）の表示。
+pub(crate) const SKIPPED: &str = "skipped [Failed]";
+
 fn fail_str(e: &SqlSurfaceError) -> String {
     format!("{}|{e}", e.wire_code())
 }
 
 /// 準備済み文を、Describe(S) から Execute まで本番の順で流す。Describe(S) の公告列と最終の結果の表示を返す
-/// （段の途中の失敗は Tx を中断状態へ倒し、その表示を返す）。
+/// （段の途中の失敗は Tx を中断状態へ倒し、その表示を返す）。公告列は、Parse が失敗したときは [`PARSE_FAILED`]、
+/// Describe(S) が失敗したときは `-`。
 pub(crate) fn ext_stages<'a>(
     core: &'a EngineCore,
     tenant: &str,
@@ -51,7 +61,7 @@ pub(crate) fn ext_stages<'a>(
         Ok(p) => p,
         Err(e) => {
             txn.fail();
-            return ("-".into(), fail_str(&e));
+            return (PARSE_FAILED.into(), fail_str(&e));
         }
     };
     let mut cols = "-".to_string();
@@ -89,7 +99,8 @@ pub(crate) fn ext_stages<'a>(
 }
 
 /// 1 つの世界で、`scenarios` の各シナリオを新しい Tx（`ROLLBACK` で終える）で `rb` として流した表示を返す
-/// （`Entry::Extended` は `ParseAt` の時点で Parse する。オラクルの `BeforeDdl` は DDL の確定前に autocommit で Parse する）。
+/// （`Entry::Extended` は `ParseAt` の時点で Parse する）。オラクルの DDL は最初のシナリオの前に 1 回だけ確定するため、
+/// DDL の前の Parse は全シナリオの分をその前にまとめて行う（後のシナリオの Parse が DDL の後にずれないように）。
 pub(crate) fn run_world_ext(
     label: &str,
     kind: World,
@@ -101,78 +112,80 @@ pub(crate) fn run_world_ext(
 ) -> Vec<Vec<String>> {
     let (core, _g) = world(&format!("{label}-{kind:?}-{entry:?}-{parse_at:?}"), false);
     let mut a = owner(0);
+    // シナリオごとの主体と、DDL の前に Parse した文。
+    let mut subjects: Vec<(SessionState, Vec<Prepared>)> = scenarios
+        .iter()
+        .map(|_| {
+            let mut m = member(0);
+            assert!(m.bind_resolution_tenant("alice"));
+            (m, Vec::new())
+        })
+        .collect();
+    let parse_all = |subjects: &mut Vec<(SessionState, Vec<Prepared>)>| {
+        for ((m, early), stmts) in subjects.iter_mut().zip(scenarios) {
+            *early = stmts
+                .iter()
+                .map(|sql| {
+                    core.parse_sql_prepared_with_declared_in_session(m, sql, &[])
+                        .map(Arc::new)
+                })
+                .collect();
+        }
+    };
+    let extended = entry == Entry::Extended;
+    if extended && parse_at == ParseAt::BeforeDdlWithUsage {
+        run(&core, "alice", &mut a, "GRANT USAGE ON SCHEMA s TO rb");
+        parse_all(&mut subjects);
+        run(&core, "alice", &mut a, "REVOKE USAGE ON SCHEMA s FROM rb");
+    }
     for sql in pre {
         run(&core, "alice", &mut a, sql);
     }
+    if kind == World::Oracle {
+        if extended && parse_at == ParseAt::BeforeDdl {
+            parse_all(&mut subjects);
+        }
+        for sql in ddls {
+            run(&core, "alice", &mut a, sql);
+        }
+    }
     let mut out = Vec::new();
-    for stmts in scenarios {
-        let mut m = member(0);
-        assert!(m.bind_resolution_tenant("alice"));
-        // オラクルの BeforeDdl は DDL の確定前に Parse する（確定は各シナリオの前に 1 回だけ行うため、ここでは先頭で確定）。
-        let mut early: Vec<Prepared> = Vec::new();
-        if entry == Entry::Extended
-            && parse_at == ParseAt::BeforeDdl
-            && kind == World::Oracle
-            && !ddls.is_empty()
-        {
-            for sql in *stmts {
-                early.push(
-                    core.parse_sql_prepared_with_declared_in_session(&m, sql, &[])
-                        .map(Arc::new),
-                );
-            }
-        }
-        // オラクルの DDL は autocommit で確定させる（以降のシナリオは確定済みの世界を見る。冪等でない DDL は最初の 1 回だけ）。
-        if kind == World::Oracle && out.is_empty() {
-            for sql in ddls {
-                run(&core, "alice", &mut a, sql);
-            }
-        }
+    for (stmts, (mut m, mut early)) in scenarios.iter().zip(subjects) {
         let mut oa = owner(0);
         let mut txn = core.new_session_transaction();
         step_ok(&core, "alice", &mut oa, &mut txn, "BEGIN");
-        let mut early_tx: Vec<Prepared> = Vec::new();
-        if entry == Entry::Extended && parse_at == ParseAt::BeforeDdl && kind == World::Target {
-            for sql in *stmts {
-                early_tx.push(
-                    core.parse_sql_prepared_with_declared_in_txn(&m, &txn, sql, &[])
-                        .map(Arc::new),
-                );
-            }
-        }
         if kind == World::Target {
+            if extended && parse_at == ParseAt::BeforeDdl {
+                early = stmts
+                    .iter()
+                    .map(|sql| {
+                        core.parse_sql_prepared_with_declared_in_txn(&m, &txn, sql, &[])
+                            .map(Arc::new)
+                    })
+                    .collect();
+            }
             for sql in ddls {
                 step_ok(&core, "alice", &mut oa, &mut txn, sql);
             }
         }
+        let mut early = early.into_iter();
         let mut row = Vec::new();
-        for (i, sql) in stmts.iter().enumerate() {
+        for sql in *stmts {
+            let parsed_early = early.next();
             // 中断した Tx の後続は Parse の時点で確定済みの状態を見るため比べない。
             if txn.status() == engine::sql::transaction::TransactionStatus::Failed {
-                row.push("skipped [Failed]".to_string());
+                row.push(SKIPPED.to_string());
                 continue;
             }
             let shown = match entry {
                 Entry::Simple => step(&core, "alice", &mut m, &mut txn, sql).to_string(),
                 Entry::Extended => {
-                    let prepared = match (parse_at, kind) {
-                        (ParseAt::AfterDdl, _) => core
+                    let prepared = match parse_at {
+                        ParseAt::AfterDdl => core
                             .parse_sql_prepared_with_declared_in_txn(&m, &txn, sql, &[])
                             .map(Arc::new),
-                        (ParseAt::BeforeDdl, World::Target) => std::mem::replace(
-                            &mut early_tx[i],
-                            Err(SqlSurfaceError::InsufficientPrivilege),
-                        ),
-                        (ParseAt::BeforeDdl, World::Oracle) => {
-                            if early.is_empty() {
-                                core.parse_sql_prepared_with_declared_in_txn(&m, &txn, sql, &[])
-                                    .map(Arc::new)
-                            } else {
-                                std::mem::replace(
-                                    &mut early[i],
-                                    Err(SqlSurfaceError::InsufficientPrivilege),
-                                )
-                            }
+                        ParseAt::BeforeDdl | ParseAt::BeforeDdlWithUsage => {
+                            parsed_early.expect("parsed before the DDL")
                         }
                     };
                     let (cols, v) = ext_stages(&core, "alice", &mut m, &mut txn, prepared, sql);

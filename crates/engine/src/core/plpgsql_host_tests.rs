@@ -2093,3 +2093,92 @@ fn numeric_variable_comparisons_are_exact_decimal() {
         assert_eq!(run(cond, d(125, 2)), want, "{cond}");
     }
 }
+
+/// 本体のデータ変更 CTE は、検証と実行の間に別の接続が権限を変えても、実行の時点の権限で判定する。権限を得た文は分類し直して
+/// 変数を置いて実行し、失った文は `42501`。表が無い・列が無い文も、権限を得た後は最初から権限を持つ主体と同じ誤りになる。
+// intentional: docs/design/privilege-check-paths.md
+#[test]
+fn deferred_body_statements_are_judged_when_they_run() {
+    const CTE: &str = "DECLARE lim INTEGER := 2; c BIGINT; BEGIN \
+         WITH d AS (DELETE FROM kt WHERE k < lim RETURNING {c}) SELECT count(*) INTO c FROM d; \
+         RETURN c; END";
+    const LOOP: &str = "DECLARE lim INTEGER := 2; c BIGINT; n BIGINT := 0; BEGIN \
+         FOR c IN WITH d AS (DELETE FROM kt WHERE k < lim RETURNING {c}) SELECT count(*) FROM d \
+         LOOP n := n + c; END LOOP; RETURN n; END";
+    let c = ctx("alice");
+    let bound = |role: u64| {
+        let mut s = SessionState::default();
+        assert!(s.bind_resolution_tenant("alice"));
+        s.bind_role_ids(role, role);
+        s
+    };
+    let cases = [
+        ("k", false, None, Err("42501")),
+        ("nosuch", false, None, Err("42501")),
+        ("k", false, Some("GRANT SELECT, DELETE ON kt TO r"), Ok(1)),
+        (
+            "nosuch",
+            false,
+            Some("GRANT SELECT, DELETE ON kt TO r"),
+            Err("0A000"),
+        ),
+        ("k", true, None, Ok(1)),
+        ("k", true, Some("REVOKE ALL ON kt FROM r"), Err("42501")),
+    ];
+    let cells = [CTE, LOOP]
+        .into_iter()
+        .flat_map(|form| cases.map(|case| (form, case)));
+    for (form, (column, grant_first, change, expected)) in cells {
+        let (core, _g) = new_core(LedgerMode::CompareOnlyWithoutLedger);
+        let mut operator = SessionState::default();
+        assert!(operator.bind_resolution_tenant("alice"));
+        operator.allow_ddl();
+        for role in ["own", "r"] {
+            core.execute_sql_in_session(&c, &mut operator, &format!("CREATE ROLE {role}"))
+                .expect("role");
+        }
+        let mut owner = bound(1);
+        owner.allow_ddl();
+        let mut run = |s: &str| {
+            core.execute_sql_in_session(&c, &mut owner, s).expect(s);
+        };
+        run("CREATE TABLE kt (id BIGINT PRIMARY KEY, k INTEGER)");
+        run("INSERT INTO kt (id, k) VALUES (1, 1)");
+        run("INSERT INTO kt (id, k) VALUES (2, 2)");
+        if grant_first {
+            run("GRANT SELECT, DELETE ON kt TO r");
+        }
+        let mut reader = bound(2);
+        let src = form.replace("{c}", column);
+        let mut body =
+            parse_body(&src, &ParseOptions::new(Vec::new(), ReturnShape::Scalar)).expect("parse");
+        {
+            let txn = core.new_session_transaction();
+            let checker = core.body_checker(&c, &reader, &txn).expect("checker");
+            validate_embedded(&mut body, &checker).expect("validate");
+        }
+        if let Some(change) = change {
+            run(change);
+        }
+        let ret = ReturnSpec {
+            shape: ReturnShape::Scalar,
+            ty: Some(ColumnType::BigInt),
+        };
+        let mut txn = core.new_session_transaction();
+        let got = core
+            .run_plpgsql_autocommit(
+                &c,
+                &mut reader,
+                &mut txn,
+                PlInvocation {
+                    body: &body,
+                    args: Vec::new(),
+                    ret: &ret,
+                    opts: WRITE,
+                },
+            )
+            .map(|out| as_i64(&out))
+            .map_err(|e| e.wire_code());
+        assert_eq!(got, expected, "{src} {grant_first} {change:?}");
+    }
+}

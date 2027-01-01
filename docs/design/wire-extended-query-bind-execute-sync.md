@@ -636,9 +636,8 @@ Tx を開始していない区間へ割り込んだ簡易クエリの文が失�
 
 揃えない理由:
 
-1. **権限**: 拡張クエリの Parse は SCHEMA の USAGE を検査しない（[schema-tenant-namespace.md](schema-tenant-namespace.md)。
-   表の SELECT 権限があれば Parse を通り、Bind・Describe で `42501`）。このまま Parse で `42703` を返すと、列の有無が
-   USAGE の検査より先に分かる。
+1. **権限**: 拡張クエリの Parse は、列の誤りより先に SCHEMA の USAGE と表の権限を判定する（#4532。
+   [schema-tenant-namespace.md](schema-tenant-namespace.md)）。揃えない決定は、残る 2〜4 の理由による。
 2. **読み取りの時点**: Parse の列の導出は、Bind と読み取り源が違う形がある（writer 取得前の `BEGIN` 時点のスナップショット、
    DDL 済みの Tx の重ね見）。Parse はその失敗を捨てており、そのまま返すと正しい文を誤って拒否しうる。
 3. **網羅**: `INSERT` の列指定と `UPDATE` の `SET` の列は Execute で検証する。Parse に揃えるには第 2 の束縛器が要る。

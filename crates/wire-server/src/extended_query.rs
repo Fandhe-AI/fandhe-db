@@ -2011,8 +2011,9 @@ fn handle_parse_body(
             }
             None => {
                 let slots = build_param_slots(&prepared, &declared_oids)?;
-                // Parse は権限を見ないため、正常時の Describe と同じ判定をここで 1 回だけ掛けて結果を残す
-                // （失敗した Tx の Describe は照会できない）。失敗は Parse のエラーにしない。
+                // 正常時の Describe と同じ判定をここで 1 回だけ掛けて結果を残す（失敗した Tx の Describe は照会できない）。
+                // Parse は最新の権限だけを見るが、Describe は明示 Tx の `BEGIN` 時点も見るため、Parse が通っても
+                // 失敗しうる。その失敗は Parse のエラーにしない。
                 let described_for = (!prepared.returns_rows()
                     && engine
                         .describe_prepared_in_txn(session, txn, &prepared)
@@ -2346,7 +2347,7 @@ fn handle_describe_body(
                     } else {
                         // 解決結果を使い回す分岐（束縛ロールではカーソル文が通る）でも、Bind と同じく時点ごとに
                         // 生存 → USAGE → 表の権限を判定してから、カーソルの列を従来の経路で導く
-                        // （Parse は権限を見ない。上の 2 分岐は `describe_prepared_in_txn` が内部で検査する）。
+                        // （Parse の後の取り消しを反映する。上の 2 分岐は `describe_prepared_in_txn` が内部で検査する）。
                         engine
                             .recheck_prepared_privileges_for_describe_in_txn(
                                 session, txn, prepared, parsed,
