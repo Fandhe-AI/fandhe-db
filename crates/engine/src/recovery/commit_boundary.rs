@@ -376,6 +376,9 @@ fn commit_and_finish_parts<T>(
             // 変更ログ（RECOVER-14）: prepare 段に明示的に渡された session で after-image を読み、
             // 同じトランザクションへレコードを追記する（`Err` は commit 前の拒否）。
             if let Some(c) = capture.as_ref() {
+                if let Some(s) = session.as_ref() {
+                    s.index_builds().note_room(c.leaves_small_index_room());
+                }
                 let refusals = crate::index_build::size_refusals();
                 let refused = c.prepare(wt, g_c);
                 if let (true, Some(s)) = (
