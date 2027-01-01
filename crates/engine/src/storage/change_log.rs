@@ -999,6 +999,12 @@ impl Size {
 }
 
 impl Headroom {
+    /// ペイロードの残りから `bytes` を引く。
+    pub(crate) fn without_payload(mut self, bytes: usize) -> Self {
+        self.payload_bytes = self.payload_bytes.saturating_sub(bytes);
+        self
+    }
+
     pub(crate) fn fits(&self, size: &Size) -> bool {
         size.keys <= self.keys
             && size.key_bytes <= self.key_bytes

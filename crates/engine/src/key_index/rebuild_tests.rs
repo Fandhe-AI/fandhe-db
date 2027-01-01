@@ -5,6 +5,7 @@
 
 use crate::core::EngineCore;
 use crate::interrupt::{DeadlineScope, StatementDeadline};
+use crate::interrupt::{InterruptReason, InterruptScope};
 use crate::kernel::CpuScalarProvider;
 use crate::policy::PolicyContext;
 use crate::sql::mode::SessionState;
@@ -1108,6 +1109,41 @@ fn a_small_index_is_not_blamed_for_a_refusal() {
     assert!(registered(&core, "c", "pcode", "t1"));
 }
 
+/// 小さい索引が上限への最後の一押しになる Tx も、2 回拒否された後は索引を作らずに通る。
+#[test]
+fn a_small_index_that_tips_the_commit_is_skipped_after_two_refusals() {
+    let path = unique_db_path("key-rebuild-tips");
+    let _g = CleanupGuard(path.clone());
+    seed_fk_rows(&path);
+    let found = (100..1100).step_by(20).any(|rows| {
+        let copy = unique_db_path("key-rebuild-tips-step");
+        let _g = CleanupGuard(copy.clone());
+        std::fs::copy(&path, &copy).expect("copy");
+        let core = open(&copy, Some(2000));
+        let more = (1000..1000 + rows)
+            .map(|i| format!("({i}, {i}, 0)"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let insert = format!("INSERT INTO p (id, code, note) VALUES {more}");
+        let attempt = || {
+            let (ctx, mut session) = context("t1");
+            let mut txn = core.new_session_transaction();
+            for sql in ["BEGIN", "DELETE FROM p WHERE id = 150", &insert, "COMMIT"] {
+                core.execute_sql_in_txn(&ctx, &mut session, &mut txn, sql)
+                    .map_err(|e| e.wire_code().to_string())?;
+            }
+            Ok::<(), String>(())
+        };
+        let refused = Err("54000".to_string());
+        if attempt() != refused || attempt() != refused || attempt() != Ok(()) {
+            return false;
+        }
+        assert!(!registered(&core, "c", "pcode", "t1"));
+        true
+    });
+    assert!(found, "no size where only the index tips the commit");
+}
+
 /// 見積もりは記録の長さの欄も数えるので、ペイロードの上限のどこでも 1 回目で書ける。
 #[test]
 fn the_estimate_covers_the_payload_limit() {
@@ -1117,19 +1153,25 @@ fn the_estimate_covers_the_payload_limit() {
         .map(|i| format!("({i}, {i})"))
         .collect::<Vec<_>>()
         .join(", ");
+    let triples = (1..=1000)
+        .map(|i| format!("({i}, {i}, {i})"))
+        .collect::<Vec<_>>()
+        .join(", ");
     run(
         &path,
         &[
             "CREATE TABLE p (id INT PRIMARY KEY, code INT UNIQUE)".to_string(),
-            "CREATE TABLE c (id INT PRIMARY KEY, pcode INT REFERENCES p (code))".to_string(),
+            "CREATE TABLE c (id INT PRIMARY KEY, pcode INT REFERENCES p (code), \
+             qcode INT REFERENCES p (code))"
+                .to_string(),
             format!("INSERT INTO p (id, code) VALUES {rows}"),
-            format!("INSERT INTO c (id, pcode) VALUES {rows}"),
+            format!("INSERT INTO c (id, pcode, qcode) VALUES {triples}"),
             "DELETE FROM c WHERE id = 900".to_string(),
         ],
     );
     // 上の DELETE は子の側なので、参照元の索引はまだ無い。
     let mut seen = std::collections::BTreeSet::new();
-    for max_payload_bytes in (20_000..=100_000).step_by(2_000) {
+    for max_payload_bytes in (20_000..=160_000).step_by(2_000) {
         let copy = unique_db_path("key-rebuild-payload-step");
         let _g = CleanupGuard(copy.clone());
         std::fs::copy(&path, &copy).expect("copy");
@@ -1170,6 +1212,7 @@ fn counting_and_clearing_observe_the_deadline_between_chunks() {
     // 参照元の索引を作ってから登録だけを外し、残りエントリがある状態にする。
     {
         let core = open(&path, None);
+        cancel_between_chunks(&core, delete, "key_index_count");
         time_out_between_chunks(&core, delete, "key_index_count");
     }
     {
@@ -1188,7 +1231,52 @@ fn counting_and_clearing_observe_the_deadline_between_chunks() {
         txn.commit().expect("commit");
     }
     let core = open(&path, None);
+    cancel_between_chunks(&core, delete, "key_index_clear");
     time_out_between_chunks(&core, delete, "key_index_clear");
+}
+
+/// GIN の索引の数える段も、かたまりの境目で取り消しと文の期限を確かめる。
+#[test]
+fn counting_a_gin_index_observes_cancellation_between_chunks() {
+    let path = unique_db_path("gin-rebuild-chunks");
+    let _g = CleanupGuard(path.clone());
+    let rows = (1..=1500)
+        .map(|i| format!("({i}, '{{\"k\": {i}}}', 0)"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    run(
+        &path,
+        &[
+            "CREATE TABLE g (id INT PRIMARY KEY, doc JSONB, note INT)".to_string(),
+            format!("INSERT INTO g (id, doc, note) VALUES {rows}"),
+            "CREATE INDEX g_doc ON g USING gin (doc)".to_string(),
+        ],
+    );
+    break_gin_marker(&path);
+    let core = open(&path, None);
+    let sql = "UPDATE g SET note = 1 WHERE id = 1";
+    cancel_between_chunks(&core, sql, "gin_index_count");
+    time_out_between_chunks(&core, sql, "gin_index_count");
+}
+
+/// 取り消し（poll）を `site` に当てる。`site` が poll を見なければ、文が成功して失敗する。
+fn cancel_between_chunks(core: &EngineCore, sql: &str, site: &str) {
+    for n in 0..20_000u32 {
+        let _ = crate::interrupt::take_site_log();
+        let mut calls = 0;
+        let guard = InterruptScope::install(Box::new(move || {
+            calls += 1;
+            (calls > n).then_some(InterruptReason::UserCancel)
+        }));
+        let result = exec(core, sql);
+        drop(guard);
+        assert_eq!(result, Err("57014".to_string()), "{sql} at {site}: {n}");
+        let log = crate::interrupt::take_site_log();
+        if log.iter().any(|r| r.3 && r.0 == site) {
+            return;
+        }
+    }
+    panic!("{sql}: no check at {site}");
 }
 
 /// かたまりの境目は即時の確認なので、それも数える注入で `site` に当てる。

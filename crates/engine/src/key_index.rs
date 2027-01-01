@@ -800,8 +800,8 @@ pub(crate) fn ensure_index_in_txn_with(
     // 数える段も作る時間に含める。関数を出るまで。
     let mut building = skippable.then(|| crate::index_build::building(write_txn, id.clone()));
     if let Some(building) = building.as_mut() {
-        let (mut keys, mut large) = (0, false);
-        if let Some(room) = crate::storage::change_log::capture_headroom(write_txn) {
+        let (mut keys, mut large, mut values) = (0, false, 0);
+        if let Some(room) = crate::index_build::headroom(write_txn, &id) {
             let counted = backfill_keys(
                 write_txn,
                 schema,
@@ -814,7 +814,7 @@ pub(crate) fn ensure_index_in_txn_with(
             )?;
             match counted {
                 Some(n) if !crate::index_build::was_refused_at(write_txn, &id, n.keys) => {
-                    (keys, large) = (n.keys, room.is_large(&n));
+                    (keys, large, values) = (n.keys, room.is_large(&n), n.values);
                 }
                 _ => {
                     crate::index_build::skip(write_txn, id);
@@ -822,7 +822,7 @@ pub(crate) fn ensure_index_in_txn_with(
                 }
             }
         }
-        building.write(keys, large);
+        building.write(keys, large, values);
     }
     clear_unregistered_entries(write_txn, &fwd_name, &rev_name, tenant_id)?;
     match write_txn.open_table_logged(crate::catalog::user_rows_table_def(&row_table_name)) {

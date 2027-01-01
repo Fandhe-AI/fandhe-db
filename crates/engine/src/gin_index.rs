@@ -422,8 +422,8 @@ where
     // 数える段も作る時間に含める。関数を出るまで。
     let mut building = (!skip).then(|| crate::index_build::building(write_txn, id.clone()));
     if let Some(building) = building.as_mut() {
-        let (mut keys, mut large) = (0, false);
-        if let Some(room) = crate::storage::change_log::capture_headroom(write_txn) {
+        let (mut keys, mut large, mut values) = (0, false, 0);
+        if let Some(room) = crate::index_build::headroom(write_txn, &id) {
             let counted = rebuild_keys(
                 row_table,
                 index_table,
@@ -436,13 +436,13 @@ where
             )?;
             match counted {
                 Some(n) if !crate::index_build::was_refused_at(write_txn, &id, n.keys) => {
-                    (keys, large) = (n.keys, room.is_large(&n));
+                    (keys, large, values) = (n.keys, room.is_large(&n), n.values);
                 }
                 _ => skip = true,
             }
         }
         if !skip {
-            building.write(keys, large);
+            building.write(keys, large, values);
         }
     }
     if skip {

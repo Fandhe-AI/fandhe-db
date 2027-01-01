@@ -3,7 +3,7 @@
 //!
 //! - 大きさ: 変更ログが有効なときだけ、書く前に数えて 1 commit の残りに収まるかを確かめる
 //! - 大きさの覚え: 上限の 4 分の 1 以上の索引を作った Tx が大きさの上限で拒否されたら、その大きさが
-//!   半分以下になるまで作らない
+//!   半分以下になるまで作らない。大きい索引の無い拒否は、同じ索引で 2 回続いたら覚える
 //! - 時間の覚え: 時間の上限で確定できなければ、作り直しだけにかかった時間を覚える。次は、残り時間が
 //!   その 2 倍に足りない文だけが作らない。作れたら消す
 //! - 固定: 一度作らないと決めた索引は、その Tx の間は作らない（`ROLLBACK TO` でも戻さない）
@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 /// 覚えの上限。超えたら古いものから捨てる（テナントの中、次に全体）。
 const REMEMBERED_PER_TENANT: usize = 64;
 const REMEMBERED_MAX: usize = 4096;
+/// 大きい索引の無い拒否がこの回数続いたら、小さい索引も覚える（1 回は無関係な拒否でありうる）。
+const SMALL_REFUSALS: u8 = 2;
 /// 残り時間が覚えた時間のこの倍に足りない文は作らない。
 const TIME_MARGIN: u32 = 2;
 /// 作り終えた後の時間切れで覚える時間は、かかった時間のこの倍まで（無関係な遅い文で伸び続けないように）。
@@ -94,6 +96,8 @@ struct Memory {
     cost: Option<Duration>,
     /// 大きさで拒否されたときに数えたキーの数。
     keys: Option<usize>,
+    /// 大きい索引の無い Tx が続けて大きさで拒否された回数。
+    small_refusals: u8,
     order: u64,
 }
 
@@ -164,6 +168,15 @@ impl Remembered {
         lock(&self.0).entry(id).keys = Some(keys);
     }
 
+    fn note_small_refused(&self, id: &IndexId, keys: usize) {
+        let mut entries = lock(&self.0);
+        let memory = entries.entry(id);
+        memory.small_refusals = memory.small_refusals.saturating_add(1);
+        if memory.small_refusals >= SMALL_REFUSALS {
+            memory.keys = Some(keys);
+        }
+    }
+
     fn forget(&self, id: &IndexId) {
         lock(&self.0).map.remove(id);
     }
@@ -178,6 +191,8 @@ struct Built {
     keys: usize,
     /// 拒否の主な原因になりうる大きさか。
     large: bool,
+    /// 書いた値のバイト数。
+    values: usize,
     spent: Duration,
 }
 
@@ -211,11 +226,17 @@ impl TxnBuilds {
         }
     }
 
-    /// commit が大きさの上限で拒否された: この Tx で作った索引を覚える。
+    /// commit が大きさの上限で拒否された: この Tx で作った大きい索引を覚える。大きい索引が無ければ、
+    /// 作った索引ごとに回数を数える（確定できた索引は [`Self::committed`] が回数ごと消す）。
     pub(crate) fn remember_built(&self) {
         let st = lock(&self.0);
-        for (id, built) in st.built.iter().filter(|(_, b)| b.large) {
-            st.remembered.note_refused(id, built.keys);
+        let any_large = st.built.values().any(|b| b.large);
+        for (id, built) in &st.built {
+            if built.large {
+                st.remembered.note_refused(id, built.keys);
+            } else if !any_large {
+                st.remembered.note_small_refused(id, built.keys);
+            }
         }
     }
 }
@@ -268,6 +289,22 @@ pub(crate) fn skip(write_txn: &redb::WriteTransaction, id: IndexId) {
     });
 }
 
+/// `id` を作る前の、1 commit の残り（変更ログが無効なら `None`）。この Tx が先に作った索引の値の分も引く
+/// （`ROLLBACK TO` で取り消した分も引いたままにする）。
+pub(crate) fn headroom(
+    write_txn: &redb::WriteTransaction,
+    id: &IndexId,
+) -> Option<crate::storage::change_log::Headroom> {
+    let room = crate::storage::change_log::capture_headroom(write_txn)?;
+    let values = with(write_txn, |st| {
+        st.built
+            .iter()
+            .filter(|(other, _)| *other != id)
+            .fold(0usize, |sum, (_, b)| sum.saturating_add(b.values))
+    });
+    Some(room.without_payload(values.unwrap_or(0)))
+}
+
 /// 数えた `keys` キーの索引が、以前に拒否された大きさから十分に減っていないか。
 pub(crate) fn was_refused_at(
     write_txn: &redb::WriteTransaction,
@@ -303,7 +340,7 @@ pub(crate) fn check_between_chunks(
     site: &'static str,
 ) -> Result<(), crate::interrupt::InterruptReason> {
     if done > 0 && done.is_multiple_of(CHUNK) {
-        crate::interrupt::check_now_reason_at(site)
+        crate::interrupt::check_now_at(site)
     } else {
         Ok(())
     }
@@ -337,14 +374,14 @@ pub(crate) struct Building<'a> {
     timeouts_at_start: u64,
     started: Instant,
     /// 書き始めたら、数えたキーの数（数えていなければ 0）と、大きいかどうか。
-    keys: Option<(usize, bool)>,
+    keys: Option<(usize, bool, usize)>,
     finished: bool,
 }
 
 impl Building<'_> {
     /// 数え終えて、書き始める。
-    pub(crate) fn write(&mut self, keys: usize, large: bool) {
-        self.keys = Some((keys, large));
+    pub(crate) fn write(&mut self, keys: usize, large: bool, values: usize) {
+        self.keys = Some((keys, large, values));
     }
 
     /// 最後まで作れた。呼ばずに落ちた分（途中の失敗）は、作った扱いにしない。
@@ -361,10 +398,15 @@ impl Drop for Building<'_> {
         with(self.write_txn, |st| {
             if interrupted {
                 st.remembered.note_timed_out(&self.id, spent);
-            } else if let (true, Some((keys, large))) = (self.finished, self.keys) {
+            } else if let (true, Some((keys, large, values))) = (self.finished, self.keys) {
                 st.timeouts_at_first_build
                     .get_or_insert((std::thread::current().id(), self.timeouts_at_start));
-                let built = Built { keys, large, spent };
+                let built = Built {
+                    keys,
+                    large,
+                    values,
+                    spent,
+                };
                 st.built.insert(self.id.clone(), built);
             }
         });
@@ -441,6 +483,7 @@ mod tests {
                 let built = Built {
                     keys: 3,
                     large: true,
+                    values: 0,
                     spent: MS(7),
                 };
                 st.built.insert(index.clone(), built);
@@ -487,7 +530,7 @@ mod tests {
         let txn = storage.begin_write_txn().expect("begin");
         for (name, finish) in [("failed", false), ("done", true)] {
             let mut guard = building(&txn, id("a", name));
-            guard.write(1, true);
+            guard.write(1, true, 0);
             if finish {
                 guard.finish();
             }
@@ -495,6 +538,30 @@ mod tests {
         let built = with(&txn, |st| st.built.keys().cloned().collect::<Vec<_>>());
         assert_eq!(built, Some(vec![id("a", "done")]));
         txn.abort().expect("abort");
+    }
+
+    /// 大きい索引の無い拒否は、同じ索引で 2 回続いたときだけ覚える。間に確定できたら数え直す。
+    #[test]
+    fn small_indexes_are_remembered_after_two_refusals_in_a_row() {
+        let memory = Arc::new(Remembered::default());
+        let index = id("a", "i");
+        let end = |commit: bool| {
+            let builds = TxnBuilds::default();
+            builds.attach(Arc::clone(&memory));
+            let built = Built {
+                keys: 3,
+                ..Built::default()
+            };
+            lock(&builds.0).built.insert(index.clone(), built);
+            if commit {
+                builds.committed();
+            } else {
+                builds.remember_built();
+            }
+            memory.get(&index).keys
+        };
+        assert_eq!([end(false), end(true), end(false)], [None; 3]);
+        assert_eq!(end(false), Some(3));
     }
 
     #[test]
