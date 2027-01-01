@@ -89,6 +89,16 @@ pub(crate) fn exempt<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// 占有を持つ Tx の上限まであと使える時間。効いていなければ `None`。
+pub(crate) fn remaining_at(now: Instant) -> Option<std::time::Duration> {
+    if !ARMED.with(Cell::get) {
+        return None;
+    }
+    SLOT.with(Cell::get)
+        .at
+        .map(|at| at.saturating_duration_since(now))
+}
+
 /// 確認点の本体。`force` が偽なら [`CHECK_STRIDE`] 回に 1 回だけ時計を読む。
 pub(super) fn is_expired(force: bool) -> bool {
     if !ARMED.with(Cell::get) {

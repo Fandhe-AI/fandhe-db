@@ -3167,6 +3167,7 @@ fn verify_required_parent_keys(
     tenant_id: &str,
     required: RequiredParentKeys,
     interruptible: bool,
+    build: crate::key_index::Build,
 ) -> Result<(), TenantWriteError> {
     if required.is_empty() {
         return Ok(());
@@ -3245,6 +3246,7 @@ fn verify_required_parent_keys(
                         &columns,
                         tenant_id,
                         interruptible,
+                        build,
                     )?;
                     Ok(())
                 }
@@ -3414,6 +3416,7 @@ fn enforce_foreign_keys_in_txn(
             tenant_id,
             req,
             false,
+            crate::key_index::Build::UnlessTooLarge,
         )?;
     }
     Ok(())
@@ -3934,6 +3937,12 @@ fn enforce_referencing_rows_by_scan_scoped(
         tenant_id,
         required,
         interruptible,
+        // `interruptible` が真なのは DDL の全行検証だけ（上限に当たる DDL は失敗のままにする）。
+        if interruptible {
+            crate::key_index::Build::Required
+        } else {
+            crate::key_index::Build::UnlessTooLarge
+        },
     )
 }
 

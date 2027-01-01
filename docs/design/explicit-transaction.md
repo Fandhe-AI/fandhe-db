@@ -607,6 +607,8 @@ FailedRecoverable(Box<ActiveTxn<'e>>), Failed { session_at_begin: SessionState, 
 - DDL・権限・ロールの文の待ちが残り時間で切れたときは、以前と同じ `54000` のまま（`report_ddl_wait`）。待たない取得（`NOWAIT`・
   `SKIP LOCKED`）と、待機上限・`statement_timeout` が先に来たときの応答も変わらない。
 - `FOREIGN KEY` の検査（DML と `COMMIT`）の走査は、以前は中断しなかった。今も文の期限と切断では止めず、Tx の上限だけで止める。
+  ただし、検査が使う索引を作る処理と、その前に数える処理は、文の期限と切断で止まる。`COMMIT` は `57014` になりうる
+  （[key-gin-index-rebuild.md](key-gin-index-rebuild.md)）。
 - 過ぎたら、文の開始時の上限超過と同じ `54000`・同じ文言で Tx を復帰できない失敗にし、占有をその場で放す。`ROLLBACK TO` では
   戻れず、ルーチンの `EXCEPTION` 節はどの条件名でも捕まえない（捕まえると上限を迂回できる）。
 - 占有の前の権限の判定（[privilege-check-paths.md](privilege-check-paths.md)）は、占有を持たないので対象にしない。

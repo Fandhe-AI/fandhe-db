@@ -66,6 +66,7 @@ pub mod group_by_limits;
 pub mod hnsw;
 pub mod hybrid;
 pub mod incremental;
+pub(crate) mod index_build;
 pub mod interrupt;
 pub mod isa;
 pub mod join_limits;

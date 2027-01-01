@@ -1069,6 +1069,14 @@ fn duration_timeout_error() -> SqlSurfaceError {
     }
 }
 
+/// 文の境目で Tx の時間の上限超過と判定したら、writer を破棄する前に呼ぶ。確認点を通らない超過を、
+/// この Tx が作った索引の覚え（`index_build`）へ伝える。
+fn note_expired(writer: Option<&crate::storage::GatedWriteTxn>) {
+    if let Some(write_txn) = writer {
+        crate::index_build::note_txn_expired(write_txn);
+    }
+}
+
 /// 文・`COMMIT` の途中で Tx の時間の上限を過ぎて止まったか。
 pub(crate) fn is_duration_timeout(e: &SqlSurfaceError) -> bool {
     matches!(
@@ -1720,6 +1728,7 @@ impl<'e> SessionTransaction<'e> {
                     ..
                 } = *active;
                 if started_at.elapsed() > self.limits.max_duration {
+                    note_expired(writer.as_ref());
                     drop(writer);
                     drop((read_snapshot, registration, cursors));
                     self.advance_unless_done(storage, &written_by_tenant);
@@ -1791,6 +1800,7 @@ impl<'e> SessionTransaction<'e> {
             return false;
         }
         if let TxnState::Active(active) = std::mem::replace(&mut self.state, TxnState::Idle) {
+            note_expired(active.writer.as_ref());
             self.release_and_advance_rebuild(*active, true);
         }
         true
@@ -2062,6 +2072,7 @@ impl<'e> SessionTransaction<'e> {
                 // 妨げないよう、基底 savepoint は確定処理の前に破棄する（Issue #1943）。
                 drop(savepoint_base);
                 if started_at.elapsed() > self.limits.max_duration {
+                    note_expired(writer.as_ref());
                     // `writer` を drop（abort）し、内包する permit を解放する。
                     drop(writer);
                     drop((read_snapshot, registration, cursors, carried_rebuild));
@@ -4216,6 +4227,14 @@ impl<'e> SessionTransaction<'e> {
         }
     }
 
+    /// 試験が実時間を待たずに、Tx の開始を `by` だけ前にする。
+    #[cfg(test)]
+    pub(crate) fn age_for_test(&mut self, by: Duration) {
+        if let TxnState::Active(active) | TxnState::FailedRecoverable(active) = &mut self.state {
+            active.started_at = active.started_at.checked_sub(by).expect("clock range");
+        }
+    }
+
     /// 持続時間の上限を過ぎた `Active` なトランザクションを `Failed` へ遷移させ、
     /// 共有書き込みトランザクションを abort してライタを解放する（遷移したら
     /// `true`）。wire 層が要求を受け取るたびに文の種類を問わず呼ぶ（Sync・Flush 等
@@ -4246,6 +4265,9 @@ impl<'e> SessionTransaction<'e> {
     fn expire_explicit(&mut self, expired: bool, over_time: bool) {
         match std::mem::replace(&mut self.state, TxnState::Idle) {
             TxnState::Active(active) | TxnState::FailedRecoverable(active) => {
+                if over_time {
+                    note_expired(active.writer.as_ref());
+                }
                 let session_at_begin =
                     Box::new(self.release_and_advance_rebuild(*active, over_time));
                 self.state = TxnState::Failed {

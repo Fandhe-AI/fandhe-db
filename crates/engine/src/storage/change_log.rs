@@ -172,6 +172,7 @@ impl Unrecordable {
         }
         if matches!(self, Self::FrameLimit | Self::AfterImage | Self::Record) {
             crate::constraint::rebuild::note_commit_refused();
+            crate::index_build::note_size_refusal();
         }
         StorageError::CommitFootprintUnrecordable
     }
@@ -306,6 +307,11 @@ fn created_entry_len(name: &str) -> usize {
     bytes_len(name.len()).saturating_add(U32_LEN)
 }
 
+/// 書いたキー 1 件に足される長さの欄（キーと値）。
+const UPSERT_OVERHEAD: usize = 2 * U32_LEN;
+/// 消したキー 1 件に足される長さの欄。
+const REMOVE_OVERHEAD: usize = U32_LEN;
+
 /// `tables` の 1 件分（表名・shape・upsert と remove の件数と中身）。
 fn table_change_len(t: &TableChange) -> usize {
     let mut n = bytes_len(t.name.len())
@@ -313,12 +319,13 @@ fn table_change_len(t: &TableChange) -> usize {
         .saturating_add(U32_LEN);
     for (k, v) in &t.upserts {
         n = n
-            .saturating_add(bytes_len(k.len()))
-            .saturating_add(bytes_len(v.len()));
+            .saturating_add(UPSERT_OVERHEAD)
+            .saturating_add(k.len())
+            .saturating_add(v.len());
     }
     n = n.saturating_add(U32_LEN);
     for k in &t.removes {
-        n = n.saturating_add(bytes_len(k.len()));
+        n = n.saturating_add(REMOVE_OVERHEAD).saturating_add(k.len());
     }
     n
 }
@@ -958,6 +965,86 @@ impl CaptureFrame {
         }
         st.events.push(event);
     }
+}
+
+/// 1 commit の残り。[`capture_headroom`] が返す。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Headroom {
+    keys: usize,
+    key_bytes: usize,
+    payload_bytes: usize,
+    limits: CaptureLimits,
+}
+
+/// これから書き足す量の見積もり。
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Size {
+    /// 書くキーと消すキーの数。
+    pub(crate) keys: usize,
+    /// そのうち消す数。
+    pub(crate) removes: usize,
+    pub(crate) key_bytes: usize,
+    /// 書く値のバイト数。
+    pub(crate) values: usize,
+}
+
+impl Size {
+    fn payload(&self) -> usize {
+        let upserts = self.keys.saturating_sub(self.removes);
+        self.key_bytes
+            .saturating_add(self.values)
+            .saturating_add(upserts.saturating_mul(UPSERT_OVERHEAD))
+            .saturating_add(self.removes.saturating_mul(REMOVE_OVERHEAD))
+    }
+}
+
+impl Headroom {
+    /// ペイロードの残りから `bytes` を引く。
+    pub(crate) fn without_payload(mut self, bytes: usize) -> Self {
+        self.payload_bytes = self.payload_bytes.saturating_sub(bytes);
+        self
+    }
+
+    pub(crate) fn fits(&self, size: &Size) -> bool {
+        size.keys <= self.keys
+            && size.key_bytes <= self.key_bytes
+            && size.payload() <= self.payload_bytes
+    }
+
+    /// 1 commit の上限の 4 分の 1 以上か。これより小さい索引は、拒否の主な原因とみなさない。
+    pub(crate) fn is_large(&self, size: &Size) -> bool {
+        let big = |n: usize, max: usize| n.saturating_mul(4) >= max;
+        let max_keys = self.limits.max_keys.min(self.limits.max_record_elements);
+        big(size.keys, max_keys)
+            || big(size.key_bytes, self.limits.max_key_bytes)
+            || big(size.payload(), self.limits.max_payload_bytes)
+    }
+}
+
+/// 作る判断の後に、同じ文が書く分（台帳・世代・表の作成など）の余裕。
+const MARGIN_KEYS: usize = 16;
+const MARGIN_BYTES: usize = 4096;
+
+/// `write_txn` があと書ける量。変更ログが無効なら `None`（大きさの制限は無い）。積み済みのキーの
+/// 値の大きさは分からないので、ペイロードはキーの分だけを引く（見積もりが外れた分は commit の拒否が受ける）。
+pub(crate) fn capture_headroom(write_txn: &redb::WriteTransaction) -> Option<Headroom> {
+    let frame = frame_for(write_txn)?;
+    let st = frame.lock();
+    let limits = frame.limits;
+    let used = st.key_count.saturating_add(MARGIN_KEYS);
+    let used_bytes = st.key_bytes.saturating_add(MARGIN_BYTES);
+    Some(Headroom {
+        keys: limits
+            .max_keys
+            .min(limits.max_record_elements)
+            .saturating_sub(used),
+        key_bytes: limits.max_key_bytes.saturating_sub(used_bytes),
+        payload_bytes: limits
+            .max_payload_bytes
+            .saturating_sub(used_bytes)
+            .saturating_sub(st.key_count.saturating_mul(UPSERT_OVERHEAD)),
+        limits,
+    })
 }
 
 /// frame の登録簿。書き込み点は `&redb::WriteTransaction` しか持たないため、`Box` 内の
@@ -2318,6 +2405,33 @@ mod tests {
 
     /// Issue #3624: 表イベントの水位への切り詰め。`Renamed` の連鎖（a→b→c）と `Dropped` の混在で、
     /// 水位より前のイベントが順序どおり残り、後のイベントだけが落ちる。水位以上の指定は何も落とさない。
+    /// 索引を作る前の見積もり（[`Size`]）は、記録の符号化と同じ長さの欄を数える。
+    #[test]
+    fn the_size_estimate_counts_the_same_bytes_as_the_record() {
+        let change = TableChange {
+            name: "t".to_string(),
+            shape: 0,
+            upserts: vec![(vec![0; 3], vec![0; 5]), (vec![0; 2], Vec::new())],
+            removes: vec![vec![0; 7]],
+        };
+        let empty = TableChange {
+            name: "t".to_string(),
+            shape: 0,
+            upserts: Vec::new(),
+            removes: Vec::new(),
+        };
+        let size = Size {
+            keys: 3,
+            removes: 1,
+            key_bytes: 12,
+            values: 5,
+        };
+        assert_eq!(
+            table_change_len(&change) - table_change_len(&empty),
+            size.payload()
+        );
+    }
+
     #[test]
     fn rollback_capture_to_keeps_events_before_the_mark_in_order() {
         let (_g, storage) = enabled("change-log-event-mark");

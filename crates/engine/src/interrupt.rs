@@ -194,6 +194,7 @@ pub(crate) fn check_scan_at(
         return check_reason_at(site);
     }
     if SUPPRESSED.with(Cell::get) == 0 && txn_deadline::is_expired(false) {
+        crate::index_build::note_timeout();
         return Err(InterruptReason::TransactionTimeout);
     }
     Ok(())
@@ -377,11 +378,13 @@ fn check_deadlines(
     statement_expired: impl FnOnce() -> bool,
 ) -> Result<(), InterruptReason> {
     if txn_deadline::is_expired(force) {
+        crate::index_build::note_timeout();
         return Err(InterruptReason::TransactionTimeout);
     }
     if !statement_expired() {
         return Ok(());
     }
+    crate::index_build::note_timeout();
     Err(if txn_deadline::is_expired(true) {
         InterruptReason::TransactionTimeout
     } else {

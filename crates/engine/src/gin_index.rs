@@ -25,6 +25,7 @@ use crate::catalog::{
     user_gin_table_def, user_gin_table_name, user_rows_table_def, user_rows_table_name,
     CatalogError, ColumnType, DeclaredGinIndex, GinIndexAudit, GinOpClass, TableSchema,
 };
+use crate::index_build::{IndexId, IndexKind};
 use crate::storage::change_log::{CaptureWriteTxn as _, CapturingTable};
 use crate::storage::rowid::{row_key, split_row_key, RowId};
 use crate::tenant::TenantWriteError;
@@ -371,18 +372,33 @@ fn write_fresh(
     Ok(())
 }
 
+/// [`ensure_tenant_index`] の結果。
+enum Ensured {
+    /// 構築済み。書いた行だけを反映する。
+    Current,
+    /// 作り直した（書いた行も反映済み）。
+    Rebuilt,
+    /// 作ると上限に当たるので作らない。マーカーは無く、読み取りは行の走査に戻る。
+    Skipped,
+}
+
 /// テナントの索引が現在の宣言で構築済みであることを確認し、未構築（マーカー不在・不一致）なら
-/// 自テナントの既存行だけを対象に再構築する。再構築したら `true`（書き込み済みの行も含めて反映済み）。
+/// 自テナントの既存行だけを対象に再構築する。作り直すと書き込みが上限に当たるときは、マーカーを消して
+/// 作らない（Issue #4669）。
 /// 再構築中に上限を超える行があれば [`TenantWriteError::GinIndexEntryLimitExceeded`]。
+#[allow(clippy::too_many_arguments)]
 fn ensure_tenant_index<R>(
+    write_txn: &redb::WriteTransaction,
     row_table: &R,
     index_table: &mut IndexTable<'_>,
     schema: &TableSchema,
     tenant_id: &str,
+    table_name: &str,
+    index_name: &str,
     target: &Target,
     signature: &[u8],
     limits: &GinLimits,
-) -> Result<bool, TenantWriteError>
+) -> Result<Ensured, TenantWriteError>
 where
     R: ReadableTable<(&'static str, u64), &'static [u8]>,
 {
@@ -394,9 +410,53 @@ where
         None => false,
     };
     if up_to_date {
-        return Ok(false);
+        return Ok(Ensured::Current);
     }
-    while clear_tenant_chunk(index_table, tenant_id)? {}
+    let id = IndexId {
+        kind: IndexKind::Gin,
+        table: table_name.to_string(),
+        name: index_name.to_string(),
+        tenant: tenant_id.to_string(),
+    };
+    let mut skip = crate::index_build::is_skipped(write_txn, &id);
+    // 数える段も作る時間に含める。関数を出るまで。
+    let mut building = (!skip).then(|| crate::index_build::building(write_txn, id.clone()));
+    if let Some(building) = building.as_mut() {
+        let (mut keys, mut large, mut values) = (0, false, 0);
+        if let Some(room) = crate::index_build::headroom(write_txn, &id) {
+            let counted = rebuild_keys(
+                row_table,
+                index_table,
+                schema,
+                tenant_id,
+                target,
+                signature,
+                limits,
+                room,
+            )?;
+            match counted {
+                Some(n) if !crate::index_build::was_refused_at(write_txn, &id, n.keys) => {
+                    (keys, large, values) = (n.keys, room.is_large(&n), n.values);
+                }
+                _ => skip = true,
+            }
+        }
+        if !skip {
+            building.write(keys, large, values);
+        }
+    }
+    if skip {
+        crate::index_build::skip(write_txn, id);
+        // 以前の版へ戻したときなどに署名が一致して、作りかけや古い中身を使わないように消す。
+        let marker = (tenant_id, MARKER_SUBKEY.as_slice());
+        if index_table.get(marker).map_err(storage_error)?.is_some() {
+            index_table.remove(marker).map_err(storage_error)?;
+        }
+        return Ok(Ensured::Skipped);
+    }
+    while clear_tenant_chunk(index_table, tenant_id)? {
+        check_build()?;
+    }
 
     let start = std::ops::Bound::Included(row_key(tenant_id, RowId::from_index_raw(0)));
     let end = std::ops::Bound::Included(row_key(tenant_id, RowId::from_index_raw(u64::MAX)));
@@ -405,6 +465,7 @@ where
             .range::<(&str, u64)>((start, end))
             .map_err(storage_error)?;
         for entry in iter {
+            check_build()?;
             let (k, v) = entry.map_err(storage_error)?;
             let (key_tenant, id) = split_row_key(k.value());
             if key_tenant != tenant_id {
@@ -420,7 +481,102 @@ where
             marker_value(signature).as_slice(),
         )
         .map_err(storage_error)?;
-    Ok(true)
+    if let Some(building) = building.as_mut() {
+        building.finish();
+    }
+    Ok(Ensured::Rebuilt)
+}
+
+/// 作り直しの途中の確認点。文の期限・取り消しでも止める。
+fn check_build() -> Result<(), TenantWriteError> {
+    crate::interrupt::check_reason_at("gin_index_build")
+        .map_err(|r| TenantWriteError::Catalog(crate::catalog::CatalogError::Interrupted(r)))
+}
+
+/// 作り直しが消す・書くキーと値が `room` に収まれば、そのキーの数を返す。何も書かない。消して書き直すキーは
+/// 1 回だけ数える。
+#[allow(clippy::too_many_arguments)]
+fn rebuild_keys<R>(
+    row_table: &R,
+    index_table: &IndexTable<'_>,
+    schema: &TableSchema,
+    tenant_id: &str,
+    target: &Target,
+    signature: &[u8],
+    limits: &GinLimits,
+    room: crate::storage::change_log::Headroom,
+) -> Result<Option<crate::storage::change_log::Size>, TenantWriteError>
+where
+    R: ReadableTable<(&'static str, u64), &'static [u8]>,
+{
+    let size = |sub: &[u8]| <(&str, &[u8]) as redb::Value>::as_bytes(&(tenant_id, sub)).len();
+    let mut total = crate::storage::change_log::Size::default();
+    let mut scanned = 0;
+    let mut step = || {
+        let done = scanned;
+        scanned += 1;
+        crate::index_build::check_between_chunks(done, "gin_index_count")
+            .map_err(|r| TenantWriteError::Catalog(crate::catalog::CatalogError::Interrupted(r)))
+    };
+    let start = (tenant_id, [].as_slice());
+    let end = (tenant_id, [0xffu8].as_slice());
+    for entry in index_table
+        .range::<(&str, &[u8])>(start..end)
+        .map_err(storage_error)?
+    {
+        step()?;
+        let (k, _) = entry.map_err(storage_error)?;
+        // 消す分として数え、下で書き直すと分かったら書く分へ移す。
+        total.keys = total.keys.saturating_add(1);
+        total.removes = total.removes.saturating_add(1);
+        total.key_bytes = total.key_bytes.saturating_add(size(k.value().1));
+        if !room.fits(&total) {
+            return Ok(None);
+        }
+    }
+    let first = row_key(tenant_id, RowId::from_index_raw(0));
+    let last = row_key(tenant_id, RowId::from_index_raw(u64::MAX));
+    for entry in row_table
+        .range::<(&str, u64)>(first..=last)
+        .map_err(storage_error)?
+    {
+        step()?;
+        let (k, v) = entry.map_err(storage_error)?;
+        let (key_tenant, id) = split_row_key(k.value());
+        if key_tenant != tenant_id {
+            break;
+        }
+        let entries = row_entries(schema, target, v.value(), limits)?;
+        if entries.is_empty() {
+            continue;
+        }
+        let mut subs = Vec::with_capacity(entries.len().saturating_add(1));
+        for e in &entries {
+            subs.push(posting_subkey(e, id)?);
+        }
+        subs.push(reverse_subkey(id));
+        total.values = total.values.saturating_add(encode_reverse(&entries)?.len());
+        for sub in subs {
+            let existing = index_table
+                .get((tenant_id, sub.as_slice()))
+                .map_err(storage_error)?
+                .is_some();
+            if existing {
+                total.removes = total.removes.saturating_sub(1);
+            } else {
+                total.keys = total.keys.saturating_add(1);
+                total.key_bytes = total.key_bytes.saturating_add(size(&sub));
+            }
+        }
+        if !room.fits(&total) {
+            return Ok(None);
+        }
+    }
+    // マーカーの 1 キー。
+    total.keys = total.keys.saturating_add(1);
+    total.key_bytes = total.key_bytes.saturating_add(size(&MARKER_SUBKEY));
+    total.values = total.values.saturating_add(marker_value(signature).len());
+    Ok(room.fits(&total).then_some(total))
 }
 
 /// 読み取り側（`sql::gin_scan`）の窓口。宣言と実スキーマから書き込み側と**同じ**シグネチャを組み立て、
@@ -519,17 +675,33 @@ pub(crate) fn maintain_rows_in_txn(
         let mut index_table = write_txn
             .open_table_logged(user_gin_table_def(&gin_table_name))
             .map_err(table_error)?;
-        let rebuilt = ensure_tenant_index(
+        let ensured = ensure_tenant_index(
+            write_txn,
             &row_table,
             &mut index_table,
             schema,
             tenant_id,
+            table_name,
+            &decl.index_name,
             &target,
             &sig,
             limits,
         )?;
-        if rebuilt {
-            continue;
+        match ensured {
+            Ensured::Current => {}
+            Ensured::Rebuilt => continue,
+            // 作らなくても、書いた行の値の上限は確かめる。
+            Ensured::Skipped => {
+                for &id in written_ids {
+                    let row = row_table
+                        .get(row_key(tenant_id, id))
+                        .map_err(crate::catalog::CatalogError::from)?;
+                    if let Some(guard) = row {
+                        row_entries(schema, &target, guard.value(), limits)?;
+                    }
+                }
+                continue;
+            }
         }
         for &id in written_ids {
             let entries = {
