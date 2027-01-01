@@ -1663,11 +1663,11 @@ fn top_level_from(tokens: &[Token]) -> Option<usize> {
     None
 }
 
-/// `token` が式の項の終わりになりうるか。`CASE` を閉じる `END` と、`BETWEEN` 演算子の判定に使う（列名の `end`・`between` は
-/// 項の先頭に現れるので、直前は項の終わりでない）。
+/// `token` が式の項の終わりになりうるか。`CASE` の `WHEN` と `BETWEEN` 演算子を、同じ綴りの列名（項の先頭に現れる）と
+/// 見分けるのに使う。
 fn ends_operand(token: Option<&Token>) -> bool {
     match token {
-        Some(Token::Ident(w)) => !["CASE", "WHEN", "THEN", "ELSE", "AND", "OR", "NOT"]
+        Some(Token::Ident(w)) => !["CASE", "WHEN", "THEN", "ELSE", "OR", "NOT"]
             .iter()
             .any(|k| w.eq_ignore_ascii_case(k)),
         Some(
@@ -1685,79 +1685,53 @@ fn ends_operand(token: Option<&Token>) -> bool {
     }
 }
 
-/// `tokens[i]` から式の項が始まりうるか。後置の述語（`LIKE`・`IS`・`IN` など）と演算子は偽。`CASE` と `BETWEEN` が句の語か、
-/// 同じ綴りの引用付きの列名かを、直後の字句で見分ける。
-fn starts_operand(tokens: &[Token], i: usize) -> bool {
-    const PREDICATE_WORDS: [&str; 7] = ["LIKE", "ILIKE", "IS", "IN", "BETWEEN", "AND", "OR"];
-    match tokens.get(i) {
-        Some(Token::Ident(w)) if w.eq_ignore_ascii_case("NOT") => !is_any_word(
-            tokens,
-            i.saturating_add(1),
-            &["LIKE", "ILIKE", "IN", "BETWEEN"],
-        ),
-        Some(Token::Ident(_)) => {
-            !is_any_word(tokens, i, &PREDICATE_WORDS)
-                && !is_any_word(tokens, i, &FROM_WHERE_END_WORDS)
-        }
-        Some(
-            Token::QualifiedIdent { .. }
-            | Token::QuotedNull(_)
-            | Token::QuotedBoolWord(_)
-            | Token::StringLiteral(_)
-            | Token::Number(_)
-            | Token::Param(_)
-            | Token::SessionValue(_)
-            | Token::TimeValue(_)
-            | Token::Punct('(' | '-' | '+'),
-        ) => true,
-        _ => false,
-    }
-}
-
-/// `start`（`WHERE` の直後）からの WHERE を、括弧と `CASE ... END` の外にある `AND` で区切り、要素の範囲と WHERE の終端を返す。
-/// `BETWEEN` の上下限をつなぐ `AND` では区切らない。深さ 0 の `OR` を持つ形と、括弧か `CASE` の対応が取れない形は `None`。
+/// `start`（`WHERE` の直後）からの WHERE を深さ 0 の `AND` で区切り、要素の範囲と WHERE の終端を返す。
+/// 深さ 0 の `OR` を持つ形と括弧の対応が取れない形は `None`。`CASE` 式か `BETWEEN` を持つ形も、中の `AND` を区切りと
+/// 取り違えないよう全体を `None` にする（この位置の WHERE の構文は、どちらも定数を書いた文でも受理しない）。
 fn where_conjuncts(tokens: &[Token], start: usize) -> Option<(Vec<(usize, usize)>, usize)> {
     let mut conjuncts: Vec<(usize, usize)> = Vec::new();
     let mut start = start;
     let mut depth: usize = 0;
-    let mut case_depth: usize = 0;
-    let mut between = false;
+    let mut saw_case = false;
     let mut i = start;
     while i < tokens.len() {
-        let top = depth == 0 && case_depth == 0;
         let previous = i.checked_sub(1).and_then(|j| tokens.get(j));
-        let next = i.saturating_add(1);
+        let before_previous = i.checked_sub(2).and_then(|j| tokens.get(j));
+        let (after_not, after_case) = (
+            is_word(tokens, i.wrapping_sub(1), "NOT"),
+            is_word(tokens, i.wrapping_sub(1), "CASE")
+                || is_word(tokens, i.wrapping_sub(2), "CASE"),
+        );
         match tokens.get(i)? {
             Token::Punct('(') => depth = depth.saturating_add(1),
             Token::Punct(')') => depth = depth.checked_sub(1)?,
             Token::Ident(w) if depth == 0 && w.eq_ignore_ascii_case("OR") => return None,
-            Token::Ident(w) if w.eq_ignore_ascii_case("CASE") && starts_operand(tokens, next) => {
-                case_depth = case_depth.saturating_add(1)
-            }
-            Token::Ident(w) if w.eq_ignore_ascii_case("END") && ends_operand(previous) => {
-                case_depth = case_depth.saturating_sub(1)
+            Token::Ident(w) if w.eq_ignore_ascii_case("CASE") => saw_case = true,
+            // `CASE` 式は必ず `WHEN` を持つ。列名 `case`・`when` は、この並びにならない。
+            Token::Ident(w)
+                if saw_case
+                    && w.eq_ignore_ascii_case("WHEN")
+                    && (after_case || ends_operand(previous)) =>
+            {
+                return None
             }
             Token::Ident(w)
-                if top
-                    && w.eq_ignore_ascii_case("BETWEEN")
-                    && (ends_operand(previous) || is_word(tokens, i.wrapping_sub(1), "NOT"))
-                    && starts_operand(tokens, next) =>
+                if w.eq_ignore_ascii_case("BETWEEN")
+                    && (ends_operand(previous) || (after_not && ends_operand(before_previous))) =>
             {
-                between = true
+                return None
             }
-            Token::Keyword(Keyword::And) if top && between => between = false,
-            Token::Keyword(Keyword::And) if top => {
+            Token::Keyword(Keyword::And) if depth == 0 => {
                 conjuncts.push((start, i));
-                start = next;
+                start = i.saturating_add(1);
             }
-            Token::Keyword(Keyword::Order | Keyword::Limit) | Token::Punct(';') if top => break,
-            _ if top && is_any_word(tokens, i, &FROM_WHERE_END_WORDS) => break,
+            Token::Keyword(Keyword::Order | Keyword::Limit) | Token::Punct(';') if depth == 0 => {
+                break
+            }
+            _ if depth == 0 && is_any_word(tokens, i, &FROM_WHERE_END_WORDS) => break,
             _ => {}
         }
-        i = next;
-    }
-    if case_depth != 0 {
-        return None;
+        i = i.saturating_add(1);
     }
     conjuncts.push((start, i));
     Some((conjuncts, i))
@@ -1852,12 +1826,12 @@ fn is_plain_select_list(items: &[Token]) -> bool {
         })
 }
 
-/// `) OVER (` の現れる数。窓関数の呼び出しの数に当たる。
+/// `) OVER` の現れる数。名前付きウィンドウ（`OVER w`）を含む、窓関数の呼び出しの数に当たる。
 fn over_calls(tokens: &[Token]) -> usize {
     tokens
-        .windows(3)
+        .windows(2)
         .filter(|w| {
-            matches!(w, [Token::Punct(')'), Token::Ident(word), Token::Punct('(')]
+            matches!(w, [Token::Punct(')'), Token::Ident(word)]
                 if word.eq_ignore_ascii_case("OVER"))
         })
         .count()
@@ -6860,40 +6834,38 @@ mod derived_join_layout_tests {
         derived_join_param_layout(&tokens).map(|l| l.slots.len())
     }
 
-    /// `CASE` の中の `AND` と `BETWEEN` の `AND` では区切らない。同じ綴りの列名は数えない。
+    /// `CASE` 式か `BETWEEN` を持つ WHERE は受理位置にしない。同じ綴りの列名は、受理位置を落とさない。
     #[test]
-    fn where_is_split_only_at_conjunctions_outside_case_and_between() {
+    fn where_with_case_or_between_has_no_parameter_positions() {
         let sql = |p: &str| {
             format!("SELECT d.id FROM (SELECT c.id AS id FROM ct AS c JOIN ns AS n ON c.id = n.id WHERE {p}) AS d")
         };
+        for predicate in [
+            "CASE WHEN true THEN true AND c.name LIKE $1 AND true END",
+            "c.k = $1 AND CASE WHEN true THEN true AND c.name LIKE $2 AND true END IS NULL",
+            "CASE WHEN true THEN CASE WHEN true THEN true END AND c.name = $1 AND true END",
+            "CASE \"like\" WHEN 1 THEN true AND c.name LIKE $1 AND true END",
+            "CASE \"then\" WHEN 1 THEN true AND c.name LIKE $1 AND true END",
+            "CASE WHEN x LIKE \"end\" THEN true AND c.name LIKE $1 AND true END",
+            "CASE WHEN \"end\" = 1 THEN true AND c.name LIKE $1 AND true END",
+            "c.k BETWEEN 1 AND c.name LIKE $1",
+            "c.k NOT BETWEEN 1 AND 2 AND c.name LIKE $1",
+        ] {
+            assert_eq!(slots(&sql(predicate)), None, "{predicate}");
+        }
         for (predicate, expected) in [
-            (
-                "CASE WHEN true THEN true AND c.name LIKE $1 AND true END",
-                0,
-            ),
-            (
-                "CASE WHEN true THEN CASE WHEN true THEN true END AND c.name = $1 AND true END",
-                0,
-            ),
-            (
-                "CASE WHEN \"end\" = 1 THEN true AND c.name LIKE $1 AND true END",
-                0,
-            ),
-            (
-                "c.k = $1 AND CASE WHEN true THEN true AND c.name LIKE $2 AND true END IS NULL",
-                1,
-            ),
-            ("c.k BETWEEN 1 AND c.name LIKE $1", 0),
-            ("c.k NOT BETWEEN 1 AND 2 AND c.name LIKE $1", 1),
             ("\"case\" = $1 AND \"end\" = $2 AND \"between\" LIKE $3", 3),
             ("c.name LIKE $1 AND \"case\" = $2", 2),
+            ("\"when\" = $1 AND c.name LIKE $2", 2),
+            ("case - 1 = 2 AND c.name = $1", 1),
+            ("case + 1 = 2 AND c.name = $1", 1),
+            ("case similar to 'a' AND c.name = $1", 1),
+            ("case collate \"C\" = 'a' AND c.name = $1", 1),
+            ("case as x AND c.name = $1", 1),
+            ("NOT \"between\" - 1 = 0 AND n.name = $1", 1),
         ] {
             assert_eq!(slots(&sql(predicate)), Some(expected), "{predicate}");
         }
-        assert_eq!(
-            slots(&sql("CASE WHEN true THEN true AND c.name LIKE $1")),
-            None
-        );
     }
 
     /// 本文の窓関数が順位付け以外を含むときは受理位置にしない。
@@ -6913,6 +6885,7 @@ mod derived_join_layout_tests {
             "max(c.name) OVER () AS m",
             "c.name AS m, count(*) OVER () AS total",
             "row_number() OVER () AS m, count(*) OVER () AS total",
+            "row_number() OVER () AS m, count(*) OVER w AS total",
         ] {
             assert_eq!(slots(&sql(items)), None, "{items}");
         }

@@ -602,6 +602,7 @@ fn columns_named_like_clause_words_keep_their_parameter_positions() {
 }
 
 /// `USING`・`NATURAL` で型の違う列を統合する派生表の本文は、定数を書いた文も `$n` を束縛した文も `0A000`（行を返さない）。
+/// PostgreSQL 17.11 は、定数の等値と `k = $1` では行を返し、`$1` を `LIKE` と共有する文と `k LIKE` は `42883`。
 // tracked: #4532
 #[test]
 fn merged_join_columns_of_different_types_never_return_rows() {
