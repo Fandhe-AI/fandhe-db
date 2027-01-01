@@ -892,8 +892,10 @@ impl EngineCore {
             // 一時表へのトリガは定義時に `0A000` のため発火対象が無い（通過証なし）。
             None,
             // 一時コアの束縛はロールを持たない。権限は一時 DB の write txn で判定する。
-            false,
-            true,
+            super::CopyCommitReads {
+                roles: super::CatalogRead::Committed,
+                acl: super::CatalogRead::TxnWriter,
+            },
         )?;
         store.enforce_budget(write_txn)?;
         store.commit(gated)?;
@@ -925,8 +927,10 @@ impl EngineCore {
             // 一時表へのトリガは定義時に `0A000` のため発火対象が無い（通過証なし）。
             None,
             // 一時コアの束縛はロールを持たない。権限は一時 DB の write txn で判定する。
-            false,
-            true,
+            super::CopyCommitReads {
+                roles: super::CatalogRead::Committed,
+                acl: super::CatalogRead::TxnWriter,
+            },
         )?;
         store.enforce_budget(write_txn)?;
         Ok(outcome)
