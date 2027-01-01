@@ -36,6 +36,7 @@ use crate::sql::policy_applicability::{current_row_security, RowSecurityScope, M
 use crate::sql::privilege_gate::read::{
     classify_statement, require_read_privileges_resolved, AclSource, ParsedScope,
 };
+use crate::sql::privilege_gate::view_body::require_relation_view_bodies;
 use crate::sql::privilege_gate::writer_recheck::WriterRecheckScope;
 use crate::storage::read_source::ReadSource;
 use redb::ReadableDatabase as _;
@@ -279,7 +280,16 @@ impl EngineCore {
         check: OwnerSelectCheck<'_>,
     ) -> Result<BodySubject, SubjectError> {
         let time_zone = time_zone.clone();
+        let executor = match check {
+            OwnerSelectCheck::Required { executor } => executor,
+            OwnerSelectCheck::SkippedForRestore => None,
+        };
         let Some(owner) = owner else {
+            // 所有者の記録が無い matview も、本文が読むビューの本文は、そのビューの所有者で判定する。
+            if let Some(session) = executor {
+                require_relation_view_bodies(write_txn, tenant, session, &def.base_relations)
+                    .map_err(SubjectError::Denied)?;
+            }
             return Ok(BodySubject {
                 role: SubjectRole::Ambient,
                 time_zone,
@@ -290,11 +300,14 @@ impl EngineCore {
                 "materialized view owner does not exist".to_string(),
             )));
         }
-        if let OwnerSelectCheck::Required { executor } = check {
-            let owner_runs_it = executor
-                .is_some_and(|s| s.current_role_id() == Some(owner) && s.owner_equivalent());
-            if !owner_runs_it {
-                self.require_owner_select_in_txn(write_txn, tenant, owner, def, stmt)?;
+        if let OwnerSelectCheck::Required { .. } = check {
+            match executor.filter(|s| s.current_role_id() == Some(owner) && s.owner_equivalent()) {
+                // 所有者相当の権限が効いている所有者本人。本文の relation の判定は要らないが、その中のビューの本文は要る。
+                Some(session) => {
+                    require_relation_view_bodies(write_txn, tenant, session, &def.base_relations)
+                        .map_err(SubjectError::Denied)?;
+                }
+                None => self.require_owner_select_in_txn(write_txn, tenant, owner, def, stmt)?,
             }
         }
         Ok(BodySubject {
@@ -332,6 +345,7 @@ impl EngineCore {
             ParsedScope {
                 acl_src: AclSource::Writer(write_txn),
                 parsed_relations: &def.base_relations,
+                expanded: &[],
             },
         )
         .map_err(SubjectError::Denied)

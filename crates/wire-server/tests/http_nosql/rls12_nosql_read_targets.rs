@@ -133,3 +133,82 @@ fn http_reads_are_checked_against_the_named_table() {
         );
     }
 }
+
+/// HTTP の読み取り・書き込みはビューを対象にできない（`42P01`）。ビューの本文の権限の判定（Issue #4693）が要る経路が HTTP に無いことを
+/// 固定する。ビューを対象にできるようにするときは、本文の表をビューの所有者の権限で判定する試験に置き換える。
+// intentional: docs/design/privilege-check-paths.md
+#[test]
+fn http_requests_cannot_name_a_view() {
+    let path = temp_db::unique_db_path("http-view-owner");
+    let _guard = temp_db::CleanupGuard(path.clone());
+    let core = Arc::new(EngineCore::from_storage(
+        Storage::open(&path).expect("open storage"),
+        Box::new(CpuScalarProvider),
+    ));
+    let ctx = PolicyContext::with_visibilities(TENANT, [Visibility::Public, Visibility::Private])
+        .expect("tenant");
+    let run = |s: &mut SessionState, sql: &str| {
+        core.execute_sql_in_session(&ctx, s, sql).expect(sql);
+    };
+    let mut op = SessionState::default();
+    op.allow_ddl();
+    for role in ["reader", "own", "boot"] {
+        run(&mut op, &format!("CREATE ROLE {role}"));
+    }
+    let mut own = SessionState::default();
+    own.bind_role_ids(2, 2);
+    own.allow_ddl();
+    for sql in [
+        "CREATE TABLE base (id BIGINT PRIMARY KEY, n BIGINT)",
+        "CREATE VIEW v AS SELECT id, n FROM base",
+        "GRANT SELECT, INSERT, UPDATE, DELETE ON v TO reader",
+    ] {
+        run(&mut own, sql);
+    }
+    let users = common::write_user_store_file(&[("alice", TENANT, "pw-alice")]);
+    let sessions = SessionStore::new();
+    let token = |role_id: u64, name: &str, all: bool| {
+        let role = SessionRole {
+            role_id,
+            role_name: name.to_string(),
+            all_object_privileges: all,
+        };
+        sessions
+            .issue_with_grant(ctx.clone(), false, Some(role), Instant::now())
+            .expect("issue")
+            .encoded()
+            .to_string()
+    };
+    let tokens = [token(1, "reader", false), token(3, "boot", true)];
+    let addr = http_common::spawn_router_listener_with_engine(&users, sessions, core.clone());
+    for token in &tokens {
+        for body in [
+            r#"{"op":"scan","table":"v","limit":5}"#,
+            r#"{"op":"scan","table":"v","limit":5,"explain":true}"#,
+            r#"{"op":"aggregate","table":"v","aggregates":[{"fn":"count","column":"*"}]}"#,
+            r#"{"op":"insert","table":"v","rows":[{"id":1}],"operation_id":"a"}"#,
+            r#"{"op":"upsert","table":"v","rows":[{"id":1}],"on_conflict":{"columns":["id"],"do":"update"},"operation_id":"b"}"#,
+            r#"{"op":"update","table":"v","where":{"id":1},"set":{"n":2},"operation_id":"c"}"#,
+            r#"{"op":"update","table":"v","filter":[{"column":"n","op":"gte","value":0}],"set":{"n":2},"operation_id":"d"}"#,
+            r#"{"op":"delete","table":"v","where":{"id":1},"operation_id":"e"}"#,
+            r#"{"op":"delete","table":"v","filter":[{"column":"n","op":"gte","value":0}],"operation_id":"f"}"#,
+            r#"{"op":"delete","table":"v","filter":[{"column":"n","op":"gte","value":0}],"mode":"partitioned","operation_id":"g"}"#,
+        ] {
+            let auth = format!("Bearer {token}");
+            let len = body.len().to_string();
+            let headers: Vec<(&str, &str)> = vec![
+                ("Authorization", &auth),
+                ("Content-Type", "application/json"),
+                ("Content-Length", &len),
+            ];
+            let request = http_common::build_request("/v1/query", &headers, body.as_bytes());
+            let r = http_common::parse_single_response(&http_common::send_raw(
+                addr,
+                &request,
+                AfterWrite::HalfClose,
+            ));
+            let text = String::from_utf8_lossy(&r.body).into_owned();
+            assert!(r.status != 200 && text.contains("42P01"), "{body}: {text}");
+        }
+    }
+}

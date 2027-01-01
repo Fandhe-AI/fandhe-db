@@ -483,7 +483,7 @@ impl EngineCore {
         handle: &TriggerWriteHandle<'_>,
         ctx: &PolicyContext,
         view: &str,
-        event: u8,
+        command: crate::sql::view_write_dispatch::ViewWriteCommand,
     ) -> Result<(), SqlSurfaceError> {
         if view.starts_with('#') {
             return Err(unsupported(BODY_UNSUPPORTED));
@@ -493,7 +493,7 @@ impl EngineCore {
         {
             return Err(Self::instead_of_after_ddl_rejection());
         }
-        if self.view_has_instead_of(ctx, view, event, Some(handle.write_txn()))? {
+        if self.view_has_instead_of(ctx, view, command, Some(handle.write_txn()))? {
             return Err(unsupported(BODY_VIEW_INSTEAD_OF_UNSUPPORTED));
         }
         Ok(())
@@ -508,11 +508,10 @@ impl EngineCore {
         session: &crate::sql::mode::SessionState,
         stmt: &crate::sql::allowlist::ValidatedViewInsert,
     ) -> Result<CoreOutcome, SqlSurfaceError> {
-        use crate::catalog::trigger::TriggerEvents;
         if stmt.operation_id().is_some() {
             return Err(unsupported(BODY_UNSUPPORTED));
         }
-        self.check_trigger_view_write(handle, ctx, stmt.view_name(), TriggerEvents::INSERT)?;
+        self.check_trigger_view_write(handle, ctx, stmt.view_name(), stmt.command())?;
         self.run_view_write(
             stmt.view_name(),
             Some(handle.write_txn()),
@@ -532,8 +531,14 @@ impl EngineCore {
             },
             Some(crate::sql::view_write_scope::InsteadOfGuard::new(
                 ctx.tenant_id(),
-                TriggerEvents::INSERT,
+                stmt.command(),
             )),
+            Self::view_write_privilege(
+                Some(handle.write_txn()),
+                ctx,
+                session,
+                crate::sql::privilege_gate::write::insert_bits(&stmt.shape),
+            ),
         )
         .map(|(outcome, _base)| outcome)
     }
@@ -546,11 +551,10 @@ impl EngineCore {
         session: &crate::sql::mode::SessionState,
         stmt: &crate::sql::allowlist::ValidatedViewUpdate,
     ) -> Result<CoreOutcome, SqlSurfaceError> {
-        use crate::catalog::trigger::TriggerEvents;
         if stmt.operation_id().is_some() {
             return Err(unsupported(BODY_UNSUPPORTED));
         }
-        self.check_trigger_view_write(handle, ctx, stmt.view_name(), TriggerEvents::UPDATE)?;
+        self.check_trigger_view_write(handle, ctx, stmt.view_name(), stmt.command())?;
         self.run_view_write(
             stmt.view_name(),
             Some(handle.write_txn()),
@@ -573,8 +577,14 @@ impl EngineCore {
             },
             Some(crate::sql::view_write_scope::InsteadOfGuard::new(
                 ctx.tenant_id(),
-                TriggerEvents::UPDATE,
+                stmt.command(),
             )),
+            Self::view_write_privilege(
+                Some(handle.write_txn()),
+                ctx,
+                session,
+                crate::sql::privilege_gate::write::update_form_bits(&stmt.shape).1,
+            ),
         )
         .map(|(outcome, _base)| outcome)
     }
@@ -587,11 +597,10 @@ impl EngineCore {
         session: &crate::sql::mode::SessionState,
         stmt: &crate::sql::allowlist::ValidatedViewDelete,
     ) -> Result<CoreOutcome, SqlSurfaceError> {
-        use crate::catalog::trigger::TriggerEvents;
         if stmt.operation_id().is_some() {
             return Err(unsupported(BODY_UNSUPPORTED));
         }
-        self.check_trigger_view_write(handle, ctx, stmt.view_name(), TriggerEvents::DELETE)?;
+        self.check_trigger_view_write(handle, ctx, stmt.view_name(), stmt.command())?;
         self.run_view_write(
             stmt.view_name(),
             Some(handle.write_txn()),
@@ -608,8 +617,14 @@ impl EngineCore {
             },
             Some(crate::sql::view_write_scope::InsteadOfGuard::new(
                 ctx.tenant_id(),
-                TriggerEvents::DELETE,
+                stmt.command(),
             )),
+            Self::view_write_privilege(
+                Some(handle.write_txn()),
+                ctx,
+                session,
+                crate::sql::privilege_gate::write::delete_form_bits(&stmt.shape).1,
+            ),
         )
         .map(|(outcome, _base)| outcome)
     }

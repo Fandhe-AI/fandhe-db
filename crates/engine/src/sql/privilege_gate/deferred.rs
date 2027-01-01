@@ -13,8 +13,12 @@
 use std::cell::RefCell;
 
 use super::columns::{ColumnSpec, Want};
-use super::read::{evaluate_in_txn, recorded_relation_names, AclSource};
-use super::{check, Principal, PrivilegeTarget};
+use super::read::{
+    evaluate_expanded_in_txn, evaluate_in_txn, recorded_relation_names, settled_without_acl,
+    AclSource,
+};
+use super::writer_recheck::note_executed_views;
+use super::Principal;
 use crate::catalog::privilege::PRIV_SELECT;
 use crate::catalog::ViewWriteSnapshot;
 use crate::nesting_limits::NestingLimits;
@@ -23,7 +27,9 @@ use crate::sql::allowlist::{
 };
 use crate::sql::lexer::{Keyword, Token};
 use crate::sql::mode::SessionState;
-use crate::sql::temp_catalog::{RelationHits, SessionRelationLookup, SessionTempCatalog};
+use crate::sql::temp_catalog::{
+    ExpandedView, RelationHits, SessionRelationLookup, SessionTempCatalog,
+};
 use crate::storage::read_source::ReadSource;
 use crate::storage::Storage;
 
@@ -33,14 +39,19 @@ pub(crate) enum ReadRights {
     /// 文の実行者。直接参照する表の `SELECT` を実行者のロールで判定する。
     Caller,
     /// カタログに保存された定義（ビュー・マテリアライズドビュー）の本文。本文の中の表は実行者に要求しない。ビューは参照する
-    /// 時点でビュー自身の `SELECT` を、マテリアライズドビューは所有者の `SELECT` を、本文を実行する前に判定済み。
+    /// 時点でビュー自身の `SELECT` と、本文の表への所有者の `SELECT`（[`super::view_body`]）を、マテリアライズドビューは所有者の
+    /// `SELECT` を、本文を実行する前に判定済み。
     StoredDefinition,
     /// セッションが所有する一時表だけを持つコアでの実行。永続の表はこのコアから見えない。
     SessionOwned,
 }
 
-/// 実行と同じ読み取り源で権限を判定する処理（読み取り源の型を消す）。引数は表の名前と、その本体の字句列。
-type Evaluate<'a> = Box<dyn Fn(&[String], &[Token]) -> Result<(), SqlSurfaceError> + 'a>;
+/// 展開したビューを、占有の後の判定へ渡す処理（読み取り源の型を消す）。
+type Note<'a> = Box<dyn Fn(Vec<ExpandedView>) + 'a>;
+
+/// 実行と同じ読み取り源で権限を判定する処理（読み取り源の型を消す）。引数は表の名前・その本体の字句列・展開したビュー。
+type Evaluate<'a> =
+    Box<dyn Fn(&[String], &[Token], &[ExpandedView]) -> Result<(), SqlSurfaceError> + 'a>;
 
 /// 部分クエリの本体を解析する口。表の有無だけを引ける [`TableLookup`] は実装せず、[`Self::parse`] だけを公開するので、
 /// 検査を通らずに本体を解析する経路は作れない。
@@ -48,8 +59,18 @@ pub(crate) struct DeferredBodies<'a> {
     catalog: &'a Storage,
     /// 判定の要らない主体・権限では `None`（作るときに一度だけ決まる）。
     evaluate: Option<Evaluate<'a>>,
-    /// 判定済みの（表の名前, 本体）。同じ本体を分類・検証・実行で解析し直しても、ACL は 1 回しか引かない。
-    passed: RefCell<Vec<(Vec<String>, Vec<Token>)>>,
+    /// 占有の後にビューの本文を判定する主体の文だけが持つ（保存された定義の本文を読む文を含む）。
+    note: Option<Note<'a>>,
+    /// 判定済みの本体。同じ本体を分類・検証・実行で解析し直しても、ACL は 1 回しか引かない。
+    passed: RefCell<Vec<PassedBody>>,
+}
+
+/// [`DeferredBodies`] が判定した本体。`expanded` が違えば、字句列が同じでも判定し直す。
+#[derive(PartialEq)]
+struct PassedBody {
+    names: Vec<String>,
+    tokens: Vec<Token>,
+    expanded: Vec<ExpandedView>,
 }
 
 /// [`DeferredBodies`] が覚える判定済みの本体の数の上限（超えた分は毎回判定する）。
@@ -71,26 +92,22 @@ impl<'a> DeferredBodies<'a> {
             ReadRights::StoredDefinition | ReadRights::SessionOwned => None,
             ReadRights::Caller => {
                 let principal = Principal::from_session(session);
-                if principal.needs_acl_lookup() {
-                    Some(Box::new(move |names, tokens| {
-                        require_select_in_txn(&principal, src, tenant, names, tokens)
-                    }))
-                } else {
-                    // 結果が ACL に依存しない主体。決まらない主体（ロール ID 0）はここで拒否される。
-                    check(
-                        &principal,
-                        PrivilegeTarget::Relation {
-                            required_bits: PRIV_SELECT,
-                            granted_bits: 0,
-                        },
-                    )?;
+                if settled_without_acl(&principal, PRIV_SELECT)? {
                     None
+                } else {
+                    Some(Box::new(move |names, tokens, expanded| {
+                        require_select_in_txn(&principal, src, tenant, names, tokens, expanded)
+                    }))
                 }
             }
         };
+        let judged = rights != ReadRights::SessionOwned && session.current_role_id().is_some();
+        let note: Option<Note<'a>> =
+            judged.then(|| Box::new(move |views| note_executed_views(src, views)) as Note<'a>);
         Ok(Self {
             catalog,
             evaluate,
+            note,
             passed: RefCell::new(Vec::new()),
         })
     }
@@ -101,6 +118,7 @@ impl<'a> DeferredBodies<'a> {
         Self {
             catalog,
             evaluate: None,
+            note: None,
             passed: RefCell::new(Vec::new()),
         }
     }
@@ -112,31 +130,36 @@ impl<'a> DeferredBodies<'a> {
         depth: usize,
         limits: NestingLimits,
     ) -> Result<Statement, SqlSurfaceError> {
-        let Some(evaluate) = &self.evaluate else {
+        if self.evaluate.is_none() && self.note.is_none() {
             return validate_sql_tokens_with_subquery_ctx_limits(
                 tokens,
                 self.catalog,
                 depth,
                 limits,
             );
-        };
+        }
         let hits = RelationHits::default();
         let no_temp = SessionTempCatalog::default();
         let lookup = SessionRelationLookup::new(self.catalog, &no_temp, hits.temp_cell())
             .with_recorded_names(&hits);
         let stmt = validate_sql_tokens_with_subquery_ctx_limits(tokens, &lookup, depth, limits)?;
-        let names = hits.recorded_names();
-        let known = self
-            .passed
-            .borrow()
-            .iter()
-            .any(|(n, t)| *n == names && t.as_slice() == tokens);
-        if !known {
-            evaluate(&names, tokens)?;
-            let mut passed = self.passed.borrow_mut();
-            if passed.len() < MAX_REMEMBERED_BODIES {
-                passed.push((names, tokens.to_vec()));
-            }
+        let body = PassedBody {
+            names: hits.recorded_names(),
+            tokens: tokens.to_vec(),
+            expanded: hits.expanded_views(),
+        };
+        if self.passed.borrow().contains(&body) {
+            return Ok(stmt);
+        }
+        if let Some(evaluate) = &self.evaluate {
+            evaluate(&body.names, tokens, &body.expanded)?;
+        }
+        if let Some(note) = self.note.as_ref().filter(|_| !body.expanded.is_empty()) {
+            note(body.expanded.clone());
+        }
+        let mut passed = self.passed.borrow_mut();
+        if passed.len() < MAX_REMEMBERED_BODIES {
+            passed.push(body);
         }
         Ok(stmt)
     }
@@ -151,6 +174,7 @@ fn require_select_in_txn<R: ReadSource>(
     tenant: &str,
     names: &[String],
     tokens: &[Token],
+    expanded: &[ExpandedView],
 ) -> Result<(), SqlSurfaceError> {
     let wants: Vec<Want> = names
         .iter()
@@ -160,11 +184,13 @@ fn require_select_in_txn<R: ReadSource>(
     if names.is_empty() {
         return Ok(());
     }
-    evaluate_in_txn(principal, src, tenant, &names, &wants, tokens, &names)
+    evaluate_expanded_in_txn(
+        principal, src, tenant, &names, &wants, tokens, &names, expanded,
+    )
 }
 
 /// カーソルの問い合わせが直接参照する表の `SELECT`（全列。入口のゲートの `DECLARE` と同じ要求）を、行を作る読み取り源
-/// `src` の ACL で判定する。`names` は実カタログでの検証が直接解決した名前。
+/// `src` の ACL で判定する。`names` は、同じ `src` での検証が直接解決した名前。
 pub(crate) fn require_cursor_select_in_txn<R: ReadSource>(
     src: &R,
     tenant: &str,
@@ -172,15 +198,8 @@ pub(crate) fn require_cursor_select_in_txn<R: ReadSource>(
     names: &[String],
 ) -> Result<(), SqlSurfaceError> {
     let principal = Principal::from_session(session);
-    if !principal.needs_acl_lookup() {
-        return check(
-            &principal,
-            PrivilegeTarget::Relation {
-                required_bits: PRIV_SELECT,
-                granted_bits: 0,
-            },
-        )
-        .map(|_| ());
+    if settled_without_acl(&principal, PRIV_SELECT)? {
+        return Ok(());
     }
     let wants: Vec<Want> = names
         .iter()

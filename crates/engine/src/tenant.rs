@@ -622,6 +622,14 @@ pub(crate) enum WriteTarget<'a> {
 }
 
 impl<'a> WriteTarget<'a> {
+    /// 文が書き込みに使う、取得済みの write txn（自動コミットは文の中で開くので `None`）。
+    pub(crate) fn held_txn(&self) -> Option<&'a redb::WriteTransaction> {
+        match self {
+            Self::InTxn(w) => Some(w),
+            Self::Autocommit(_) => None,
+        }
+    }
+
     /// `f` を書き込みトランザクションのスコープで実行する。`Autocommit` は
     /// [`Storage::begin_write_txn`] choke point で新規トランザクションを開き、
     /// `f` が `Ok` を返した場合のみ [`crate::recovery::commit_boundary::commit`]

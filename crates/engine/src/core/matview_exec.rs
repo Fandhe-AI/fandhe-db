@@ -47,6 +47,7 @@ use crate::sql::ddl::{
 };
 use crate::sql::lexer::{Keyword, Token};
 use crate::sql::mode::SessionState;
+use crate::sql::privilege_gate::view_body::require_relation_view_bodies;
 use crate::storage::writer_use::WriterUse;
 
 /// 共有の本体（`create_materialized_view_body`・`refresh_materialized_view_body`）へ渡す、実体化対象の
@@ -414,6 +415,16 @@ impl EngineCore {
             enqueue: None,
         };
         let PreparedCreate { columns, plan } = prepared;
+        if stmt.with_data() {
+            // 作成者は DDL の権限で読むが、本文が読むビューの本文は、そのビューの所有者で判定する（評価しない
+            // `WITH NO DATA` は、後の `REFRESH` が判定する）。
+            require_relation_view_bodies(
+                write_txn,
+                creator.tenant_id(),
+                session,
+                stmt.base_relations(),
+            )?;
+        }
         let def = MaterializedViewDef {
             name: stmt.name().to_string(),
             base_relations: stmt.base_relations().to_vec(),

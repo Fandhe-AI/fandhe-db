@@ -6,7 +6,7 @@
 
 use super::EngineCore;
 use crate::catalog::namespace::{schema_id_in_txn, RelationKey};
-use crate::catalog::privilege::PRIV_INSERT;
+use crate::catalog::privilege::{PRIV_DELETE, PRIV_INSERT};
 use crate::catalog::role::{RoleAttributes, RoleDef};
 use crate::kernel::CpuScalarProvider;
 use crate::policy::PolicyContext;
@@ -16,11 +16,12 @@ use crate::sql::privilege_gate::columns::Want;
 use crate::sql::privilege_gate::read::{require_read_privileges_declared_in_txn, ReadRequirement};
 use crate::sql::privilege_gate::write::RelationPrivilegeRecheck;
 use crate::sql::privilege_gate::writer_recheck::{
-    note_committed, AfterWriter, NotNeeded, PreparedDemand, RecordedRequirement, StatementRole,
-    WriterRecheckScope,
+    note_committed, AfterWriter, Evaluated, NotNeeded, PreparedDemand, RecordedRequirement,
+    StatementRole, WriterRecheckScope,
 };
 use crate::sql::privilege_gate::Principal;
 use crate::sql::transaction::{SessionTransaction, TransactionLimits, TransactionStatus};
+use crate::sql::view_write_dispatch::ViewWriteCommand;
 use crate::storage::{Storage, Visibility};
 use crate::test_util::temp_db::{unique_db_path, CleanupGuard};
 use std::time::Duration;
@@ -143,12 +144,22 @@ impl Fx {
 
     /// `alice` の、`table` への `INSERT` の要求。
     fn requirement(&self, table: &str) -> AfterWriter {
+        self.requirement_of(table, None)
+    }
+
+    /// [`Self::requirement`] の、ビューへ書く文のコマンドを持つ版。
+    fn requirement_of(&self, table: &str, command: Option<ViewWriteCommand>) -> AfterWriter {
         let requirement = RecordedRequirement::new(
             Principal::from_session(&bound(self.alice, false)),
             A,
-            Want::all(table, PRIV_INSERT),
-            Default::default(),
-            vec![table.to_string()],
+            Evaluated {
+                wants: Want::all(table, PRIV_INSERT)
+                    .into_iter()
+                    .map(|want| Want { command, ..want })
+                    .collect(),
+                parsed_relations: vec![table.to_string()],
+                ..Default::default()
+            },
         );
         AfterWriter::check_or(requirement, NotNeeded::NoAclSubject)
     }
@@ -341,6 +352,7 @@ fn a_prepared_read_requirement_matches_the_read_gate() {
             PreparedDemand::Read(class),
             tokens.into(),
             names.into(),
+            Default::default(),
         )
         .expect("acl subject");
         assert_eq!(prepared.wants(), gate, "{sql} {class:?}");
@@ -565,6 +577,61 @@ fn a_policy_seen_before_the_writer_is_compared_after_it() {
     let select = "SELECT k FROM ta LIMIT 1";
     assert_eq!(code(run(Some(select), Some(true), false)), "ok");
     assert_eq!(code(run(None, Some(false), true)), "ok");
+}
+
+/// 占有の直後の判定を使い回すのは、同じ占有を持ち続けていて、同じ主体・テナント・表への、求める権限を含む要求のときだけ。
+#[test]
+fn a_judgement_is_reused_only_while_the_same_writer_is_held() {
+    let f = fx("recheck-reuse");
+    let ask = |id: u64, tenant: &str, table: &str, bits: u16| {
+        RelationPrivilegeRecheck::for_view_write(&bound(id, false), tenant, bits)
+            .expect("bound")
+            .judged_since_acquired(table, None)
+    };
+    let same = || ask(f.alice, A, "ta", PRIV_INSERT);
+    let scope = WriterRecheckScope::enter(StatementRole::unswitched());
+    scope.decide(f.requirement("ta"));
+    assert!(!same(), "before the writer");
+    let writer = f.core.storage.begin_write_txn().expect("writer");
+    assert!(same());
+    assert!(!ask(f.admin, A, "ta", PRIV_INSERT));
+    assert!(!ask(f.alice, "tenant-b", "ta", PRIV_INSERT));
+    assert!(!ask(f.alice, A, "tb", PRIV_INSERT));
+    assert!(!ask(f.alice, A, "ta", PRIV_INSERT | PRIV_DELETE));
+    assert!(!ask(f.alice, A, "ta", 0));
+    {
+        // 内側の文は、外側の文の要求を使わない。
+        let _inner = WriterRecheckScope::enter(StatementRole::unswitched());
+        assert!(!same());
+    }
+    drop(writer);
+    assert!(!same(), "after the release");
+    // 文の要求で判定しない占有では、取り直しても使わない。
+    let wait = std::time::Duration::from_secs(1);
+    let rebuild = f.core.storage.begin_rebuild_txn(false, wait);
+    assert!(rebuild.is_ok() && !same());
+    drop(rebuild);
+    let writer = f.core.storage.begin_write_txn().expect("writer");
+    assert!(same());
+    // トリガーに置き換わりうる文の要求は、置き換わらないと確かめたコマンドのときだけ使う。
+    let insert = Some(ViewWriteCommand::Insert);
+    let as_command = |direct| {
+        RelationPrivilegeRecheck::for_view_write(&bound(f.alice, false), A, PRIV_INSERT)
+            .expect("bound")
+            .judged_since_acquired("ta", direct)
+    };
+    assert!(as_command(insert));
+    drop(writer);
+    scope.decide(f.requirement_of("ta", insert));
+    let writer = f.core.storage.begin_write_txn().expect("writer");
+    assert!(as_command(insert));
+    assert!(!as_command(None));
+    assert!(!as_command(Some(ViewWriteCommand::Update)));
+    scope.decide(AfterWriter::NotNeeded(NotNeeded::NoRelation));
+    assert!(!same(), "not judged");
+    scope.decide(f.requirement("ta"));
+    assert!(!same(), "decided again");
+    drop(writer);
 }
 
 /// 読んだ後に時間の上限を過ぎた明示 Tx が、待たずに占有を取るときのコードを、`tb`（権限なし）と `ta`（権限あり）の要求の

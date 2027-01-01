@@ -431,6 +431,9 @@ fn view_dml_needs_privilege_on_the_view_itself() {
                USING OPERATION_ID 'v1'";
     assert_eq!(f.alice_run(sql), "42501");
     f.admin_run("GRANT INSERT ON va TO alice");
+    // ビューの所有者 `admin_r` も、書き込む表の権限を持つ必要がある（Issue #4693）。
+    assert_eq!(f.alice_run(sql), "42501");
+    f.admin_run("GRANT INSERT ON ca TO admin_r");
     assert_eq!(f.alice_run(sql), "ok");
 }
 

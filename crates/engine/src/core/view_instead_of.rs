@@ -19,7 +19,6 @@
 //! `PARTITIONED`・`USING OPERATION_ID` 等）は固定文言の `0A000` で拒否する（fail-closed）。
 
 use super::{EngineCore, ParsedSql};
-use crate::catalog::trigger::{list_triggers_in_txn, TriggerEvents, TriggerLevel, TriggerTiming};
 use crate::catalog::{RowIdentity, TableSchema};
 use crate::policy::PolicyContext;
 use crate::row_codec::Value;
@@ -30,6 +29,7 @@ use crate::sql::allowlist::{
 use crate::sql::exec::{ColumnMeta, DeleteOutcome, InsertOutcome, UpdateOutcome};
 use crate::sql::lexer::{Keyword, Token};
 use crate::sql::mode::SessionState;
+use crate::sql::view_write_dispatch::ViewWriteCommand;
 use crate::sql::SqlOutcome;
 use crate::storage::writer_use::WriterUse;
 use crate::trigger::call::TriggerOp;
@@ -57,11 +57,11 @@ impl InsteadOfStmt<'_> {
         }
     }
 
-    fn event(&self) -> u8 {
+    fn command(&self) -> ViewWriteCommand {
         match self {
-            Self::Insert(_) => TriggerEvents::INSERT,
-            Self::Update(_) => TriggerEvents::UPDATE,
-            Self::Delete(_) => TriggerEvents::DELETE,
+            Self::Insert(s) => s.command(),
+            Self::Update(s) => s.command(),
+            Self::Delete(s) => s.command(),
         }
     }
 }
@@ -101,7 +101,8 @@ fn meta_name(m: &ColumnMeta) -> &str {
 }
 
 impl EngineCore {
-    /// 書き込みテナント自身の scope に、`view_key` の `event` に該当する INSTEAD OF ROW トリガがあるか。
+    /// 書き込みテナント自身の scope に、`view_key` への `command` の文を置き換える INSTEAD OF ROW トリガがあるか
+    /// （判断は [`ViewWriteCommand::is_replaced_in`]。権限の判定と共有する）。
     /// `in_txn` が `Some` なら明示 Tx の write txn から、`None`（autocommit）なら確定済みカタログから読む。
     /// 他テナントの定義は構造上引けず、有無は応答に出ない。カタログを読めなければ固定文言の内部エラー
     /// （「無い」側へは倒さない。fail-closed）。
@@ -109,19 +110,30 @@ impl EngineCore {
         &self,
         ctx: &PolicyContext,
         view_key: &str,
-        event: u8,
+        command: ViewWriteCommand,
         in_txn: Option<&redb::WriteTransaction>,
     ) -> Result<bool, SqlSurfaceError> {
-        let defs = match in_txn {
-            Some(w) => list_triggers_in_txn(w, ctx.tenant_id(), view_key),
-            None => self.storage.list_triggers(ctx.tenant_id(), view_key),
+        self.instead_of_replaces(ctx.tenant_id(), view_key, command, in_txn)
+    }
+
+    /// [`Self::view_has_instead_of`] の、テナントを名前で渡す版。
+    fn instead_of_replaces(
+        &self,
+        tenant: &str,
+        view_key: &str,
+        command: ViewWriteCommand,
+        in_txn: Option<&redb::WriteTransaction>,
+    ) -> Result<bool, SqlSurfaceError> {
+        let failed = |_| internal("trigger catalog operation failed");
+        match in_txn {
+            Some(w) => command.is_replaced_in(w, tenant, view_key).map_err(failed),
+            None => {
+                let src = self.begin_read_txn()?;
+                command
+                    .is_replaced_in(&src, tenant, view_key)
+                    .map_err(failed)
+            }
         }
-        .map_err(|_| internal("trigger catalog operation failed"))?;
-        Ok(defs.iter().any(|t| {
-            t.timing == TriggerTiming::InsteadOf
-                && t.level == TriggerLevel::Row
-                && t.events.contains(event)
-        }))
     }
 
     /// autocommit 用: 書き込みゲート（単一ライタ）を取得してから、その同じカタログで [`Self::view_has_instead_of`]
@@ -132,14 +144,14 @@ impl EngineCore {
         &self,
         ctx: &PolicyContext,
         view_key: &str,
-        event: u8,
+        command: ViewWriteCommand,
     ) -> Result<bool, SqlSurfaceError> {
         let write_txn = self
             .storage
             .begin_write_txn_for(WriterUse::Statement)
             .map_err(crate::catalog::convert_storage_error)
             .map_err(instead_of_catalog_error)?;
-        let hit = self.view_has_instead_of(ctx, view_key, event, Some(&write_txn))?;
+        let hit = self.view_has_instead_of(ctx, view_key, command, Some(&write_txn))?;
         drop(write_txn);
         Ok(hit)
     }
@@ -160,23 +172,14 @@ impl EngineCore {
             }
             return Ok(false);
         };
-        let defs = match in_txn {
-            Some(w) => list_triggers_in_txn(w, tenant, stmt.view_name()),
-            None => self.storage.list_triggers(tenant, stmt.view_name()),
-        }
-        .map_err(|_| internal("trigger catalog operation failed"))?;
-        let hit = defs.iter().any(|t| {
-            t.timing == TriggerTiming::InsteadOf
-                && t.level == TriggerLevel::Row
-                && t.events.contains(stmt.event())
-        });
+        let hit = self.instead_of_replaces(tenant, stmt.view_name(), stmt.command(), in_txn)?;
         if hit {
             Self::reject_unsupported_instead_of_form(stmt)?;
         }
         Ok(hit)
     }
 
-    /// 振り分け先の入口。`stmt` が `stmt.event()` の INSTEAD OF トリガを持つビューへの書き込みであることは
+    /// 振り分け先の入口。`stmt` が `stmt.command()` の INSTEAD OF トリガを持つビューへの書き込みであることは
     /// 呼び出し元が確認済み。戻り値の第 2 要素はトリガ本体が書いた表（明示 Tx の `mark_written` 用）、第 3 要素は採番状態を書いたか。
     pub(super) fn execute_view_instead_of(
         &self,
@@ -187,7 +190,7 @@ impl EngineCore {
     ) -> Result<(SqlOutcome, Vec<String>, bool), SqlSurfaceError> {
         Self::reject_unsupported_instead_of_form(&stmt)?;
         let view_key = stmt.view_name().to_string();
-        let recheck = crate::sql::privilege_gate::write::RelationPrivilegeRecheck::for_session(
+        let recheck = crate::sql::privilege_gate::write::RelationPrivilegeRecheck::for_view_write(
             session,
             ctx.tenant_id(),
             match &stmt {
@@ -195,7 +198,8 @@ impl EngineCore {
                 InsteadOfStmt::Update(_) => crate::catalog::privilege::PRIV_UPDATE,
                 InsteadOfStmt::Delete(_) => crate::catalog::privilege::PRIV_DELETE,
             },
-        );
+        )
+        .map(|r| r.dispatched(stmt.command()));
         match mode {
             InsteadOfMode::Autocommit => {
                 // 書き込みゲート（単一ライタ）を取ってからビューの行型を導く（カタログが書き込み中に変わらない。
@@ -206,7 +210,8 @@ impl EngineCore {
                     .map_err(crate::catalog::convert_storage_error)
                     .map_err(instead_of_catalog_error)?;
                 // Parse 後・書き込みゲート取得前の REVOKE を書き込みの直前に検出する（他の DML 経路と同じ。
-                // 照会失敗も拒否側。fail-closed）。要求ビットは書き込み権限のみ（OLD 行の内部取得は SELECT を要求しない）。
+                // 照会失敗も拒否側。fail-closed）。利用者に求めるのは書き込み権限のみで、OLD 行を読む本文の表の `SELECT` は
+                // ビューの所有者に求める。
                 Self::recheck_view_write_privilege(recheck.as_ref(), &write_txn, &view_key)?;
                 let schema = self.instead_of_view_schema(session, &view_key, None)?;
                 let (outcome, tables, seq_written) = self
@@ -231,7 +236,7 @@ impl EngineCore {
     }
 
     /// 書き込み txn の内側で、ビューへの書き込み権限（INSERT／UPDATE／DELETE のいずれか 1 ビット）を再判定する。
-    /// `recheck` が `None`（未束縛・運用者権限）なら従来どおり何もしない。権限不足・照会失敗は `42501` 系の
+    /// `recheck` が `None`（未束縛）なら何もしない。権限不足・照会失敗は `42501` 系の
     /// 固定拒否（他テナントの情報を含めない）。
     fn recheck_view_write_privilege(
         recheck: Option<&crate::sql::privilege_gate::write::RelationPrivilegeRecheck>,
@@ -343,7 +348,7 @@ impl EngineCore {
             write_txn,
             ctx.tenant_id(),
             view_key,
-            stmt.event(),
+            stmt.command(),
             Some(&runtime),
         )
         .map_err(crate::sql::exec::map_insert_write_error)?

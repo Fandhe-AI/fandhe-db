@@ -149,6 +149,7 @@ pub(super) fn gate_in(
         ParsedScope {
             acl_src: src,
             parsed_relations: parsed,
+            expanded: &[],
         },
     )
     .map(drop)

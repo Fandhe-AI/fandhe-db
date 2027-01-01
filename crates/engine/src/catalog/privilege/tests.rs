@@ -844,6 +844,18 @@ fn relation_grants_collect_column_rows_for_the_role_and_public_only() {
         vec![("a".to_string(), PRIV_SELECT | PRIV_INSERT)]
     );
     assert!(got[1].is_none());
+    // 求める権限が表単位の付与で足りるときだけ、列の付与を引かない。存在と表単位の付与は変わらない。
+    for (needed, columns) in [
+        (PRIV_DELETE, 0),
+        (PRIV_SELECT, 1),
+        (PRIV_DELETE | PRIV_SELECT, 1),
+        (PRIV_UPDATE, 1),
+    ] {
+        let got = relation_grants_needed_in_txn(&rt, "t1", &keys, 7, |_| needed).expect("grants");
+        let g = got[0].as_ref().expect("exists");
+        assert_eq!((g.table_bits, g.column_bits.len()), (PRIV_DELETE, columns));
+        assert!(got[1].is_none());
+    }
     // 別テナントの行は引けない。
     let other = relation_grants_in_txn(&rt, "t2", &keys, 7).expect("grants");
     assert_eq!(
