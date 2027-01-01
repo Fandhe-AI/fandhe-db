@@ -94,7 +94,7 @@
   BREAKING CHANGE: 集計と併用する窓の `PARTITION BY`・`ORDER BY` に、同じ語を裸と引用付きの両方で書く形は `0A000` になる。どちらか一方の書き方にする。
   BREAKING CHANGE: 名前の位置に裸の 5 語を書く文（別名・表名など）を以前の版で実行した `OPERATION_ID` の再送は、別の文として `22023` になる。公開 enum `Token` に `TimeValue` を追加した（網羅 `match` の下流は腕の追加が必要）。
   論理ダンプは、同名の列を持つ表・ビューを書き出せるようになった（これまでは失敗した）。以前の版が引用を落として保存した `CHECK` の列名と、裸のままでは作り直せないビュー本文の列名は、引用して出す。
-- 派生表を含む文の `WHERE` の最上位の `AND` の要素で `<列> LIKE $n` を受理した（Issue #4532・SQL-67・WIRE-12 ポインタ。位置と PG17 との差は [wire-extended-query-param-binding.md](docs/design/wire-extended-query-param-binding.md)「Issue #4532 追記」）。派生表と実表の JOIN の外側、JOIN を本文に持つ派生表の本文と外側で使え、窓関数を持つ本文でもよい。パターンの型は `text`、`NULL` の束縛は該当なし。窓関数を持つ本文の `<実表の列> = $n` も受理する。公開 API の変更はない。
+- 派生表を含む文の `WHERE` の最上位の `AND` の要素で `<列> LIKE $n` を受理した（Issue #4532・SQL-67・WIRE-12 ポインタ。位置と PG17 との差は [wire-extended-query-param-binding.md](docs/design/wire-extended-query-param-binding.md)「Issue #4532 追記」）。派生表と実表の JOIN の外側、JOIN を本文に持つ派生表の本文と外側で使え、順位付け窓関数（`row_number`・`rank`・`dense_rank`）を持つ本文でもよい。`CASE` の中の `$n` は受理しない。パターンの型は `text`、`NULL` の束縛は該当なし。順位付け窓関数を持つ本文の `<実表の列> = $n` も受理する。公開 API の変更はない。
   BREAKING CHANGE: これらの位置の `LIKE $n` と、順位付け窓関数を持つ JOIN の本文の `WHERE` の `<実表の列> = $n` は、`42601` から結果を返すようになる。これらの文で `bpchar` を宣言した `$n` と、整数の列の等値と `LIKE` の両方に使う `$n` は受理しない（`42601`・`42883`）。
 - JOIN を本文に持つ派生表 1 つだけの `FROM` で、本文の `WHERE` の `<実表の列> = $n` を受理した。派生表を含む文の受理位置の `$n` は `NULL` を束縛でき、該当なしになる（Issue #4532・SQL-67・WIRE-12 ポインタ。[wire-extended-query-param-binding.md](docs/design/wire-extended-query-param-binding.md)「Issue #4532 追記」）。公開 API の変更はない。
   BREAKING CHANGE: 本文の `$n` と受理位置への `NULL` の束縛は、`42601`・`0A000` から結果を返すようになる。本文の受理位置の `$n` を持つ文で、比較相手の列が無い・曖昧な場合は `42601` から `42703`・`42702` になる。
