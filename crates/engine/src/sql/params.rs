@@ -46,6 +46,9 @@
 //!     同じ位置の左辺成分が裸の列の位置（同上）。型は左辺の列の型。左辺成分の `$n`・リテラル／式／修飾列の
 //!     左辺・行でない要素・サブクエリ形・スカラー `n IN ($1)` は `42601`。判定は `row_in_param_slots` に集約する。
 //!
+//! 14. 派生表を含む `SELECT` の `WHERE` の最上位の `AND` の要素 `<実表の列> = $n`・`<列> LIKE $n`（`LIKE` の型は常に `text`）。
+//!     位置の範囲と判定は [`derived_join_param_layout`] に集約する。
+//!
 //! `LIMIT $n`・`USING MODE $n`・`HINT ORDER($n, ...)`・`SET search_mode = $n`・`ON CONFLICT ... DO UPDATE SET a = $n`
 //! （加算形はパターン 8）・hybrid 関数引数（`HYBRID_RRF(col, $n, ...)`）・パターン 9 以外の非等価比較は
 //! スコープ外として `42601` で拒否する。
@@ -1453,13 +1456,18 @@ fn where_noneq_param_slots_and_bounds(
 #[derive(Debug, Clone)]
 pub(crate) struct DerivedJoinParamLayout {
     pub(crate) slots: HashMap<usize, DerivedJoinParamSlot>,
+    /// `LIKE $n` を持つか、窓関数を持つ本文の文。この形では `bpchar` の宣言を受理しない（末尾の空白の扱いが
+    /// PostgreSQL 17 と違い、返す行が変わる）。
+    pub(crate) rejects_bpchar: bool,
 }
 
-/// [`DerivedJoinParamLayout`] の 1 件。`tables` は型を引く実表の候補（修飾名はその表、未修飾名は全実表）。
+/// [`DerivedJoinParamLayout`] の 1 件。
 #[derive(Debug, Clone)]
-pub(crate) struct DerivedJoinParamSlot {
-    pub(crate) tables: Vec<String>,
-    pub(crate) column: String,
+pub(crate) enum DerivedJoinParamSlot {
+    /// `<列> = $n`。`tables` は型を引く実表の候補（修飾名はその表、未修飾名は全実表）。
+    Equality { tables: Vec<String>, column: String },
+    /// `<列> LIKE $n`。型は列によらず `text` なので、表を引かない。
+    LikePattern,
 }
 
 /// FROM の深さ 0 の並び（JOIN の語でつないだ表と派生表）の読み取り結果。
@@ -1597,12 +1605,13 @@ fn parse_derived_join_from(tokens: &[Token], start: usize) -> Option<DerivedJoin
     }
 }
 
-/// 派生表を含む文の `$n` の受理位置を返す。受理するのは次の 2 つの形だけ（混在は不可）。
+/// 派生表を含む文の `$n` の受理位置を返す。受理するのは次の 2 つの形だけ。
 ///
 /// 1. 外側の FROM が派生表と実表の JOIN で、`$n` が外側の WHERE の最上位の `AND` の要素
-///    `<列> = $n` にある形。
+///    `<列> = $n`・`<列> LIKE $n` にある形。
 /// 2. 外側の FROM が JOIN を本文に持つ派生表 1 つだけで、`$n` がその本文の WHERE の最上位の `AND` の
-///    要素 `<列> = $n` にある形（[`derived_body_param_slots`]）。
+///    要素 `<列> = $n`・`<列> LIKE $n` か、外側の WHERE の最上位の `AND` の要素 `<列> LIKE $n` にある形
+///    （混在してよい。[`derived_body_param_layout`]）。外側の等値は派生表の列の型を引けないので受理しない。
 ///
 /// 呼び出し元は `validate_param_positions`（受理判定）・`infer_param_positions`（型の引き当て）・
 /// [`substitute_values_typed_split`]（NULL の置換）で、受理位置の単一情報源。LATERAL・集合演算・
@@ -1624,17 +1633,16 @@ pub(crate) fn derived_join_param_layout(tokens: &[Token]) -> Option<DerivedJoinP
         return None;
     }
     if from.tables.is_empty() {
-        return Some(DerivedJoinParamLayout {
-            slots: derived_body_param_slots(tokens, from_at, &from)?,
-        });
+        return derived_body_param_layout(tokens, from_at, &from);
     }
     if !matches!(tokens.get(from.end), Some(Token::Keyword(Keyword::Where))) {
         return None;
     }
     let (conjuncts, _) = where_conjuncts(tokens, from.end.saturating_add(1))?;
-    Some(DerivedJoinParamLayout {
-        slots: equality_param_slots(tokens, &conjuncts, &from),
-    })
+    Some(derived_join_layout(
+        conjunct_param_slots(tokens, &conjuncts, &from),
+        false,
+    ))
 }
 
 /// 深さ 0 の `FROM`（`IS DISTINCT FROM` を除く）の添字。
@@ -1655,18 +1663,63 @@ fn top_level_from(tokens: &[Token]) -> Option<usize> {
     None
 }
 
+/// `token` が式の項の終わりになりうるか。`CASE` の `WHEN` と `BETWEEN` 演算子を、同じ綴りの列名（項の先頭に現れる）と
+/// 見分けるのに使う。
+fn ends_operand(token: Option<&Token>) -> bool {
+    match token {
+        Some(Token::Ident(w)) => !["OR", "NOT"].iter().any(|k| w.eq_ignore_ascii_case(k)),
+        Some(
+            Token::QualifiedIdent { .. }
+            | Token::QuotedNull(_)
+            | Token::QuotedBoolWord(_)
+            | Token::StringLiteral(_)
+            | Token::Number(_)
+            | Token::Param(_)
+            | Token::SessionValue(_)
+            | Token::TimeValue(_)
+            | Token::Punct(')' | ']'),
+        ) => true,
+        _ => false,
+    }
+}
+
 /// `start`（`WHERE` の直後）からの WHERE を深さ 0 の `AND` で区切り、要素の範囲と WHERE の終端を返す。
-/// 深さ 0 の `OR` を持つ形と括弧の対応が取れない形は `None`。
+/// 深さ 0 の `OR` を持つ形と括弧の対応が取れない形は `None`。括弧の外に `CASE` 式か `BETWEEN` を持つ形も、中の `AND` を
+/// 区切りと取り違えないよう全体を `None` にする（この位置の WHERE の構文は、どちらも定数を書いた文でも受理しない）。
 fn where_conjuncts(tokens: &[Token], start: usize) -> Option<(Vec<(usize, usize)>, usize)> {
     let mut conjuncts: Vec<(usize, usize)> = Vec::new();
     let mut start = start;
     let mut depth: usize = 0;
+    let mut saw_case = false;
     let mut i = start;
     while i < tokens.len() {
+        let previous = i.checked_sub(1).and_then(|j| tokens.get(j));
+        let (after_not, after_case) = (
+            is_word(tokens, i.wrapping_sub(1), "NOT"),
+            is_word(tokens, i.wrapping_sub(1), "CASE")
+                || is_word(tokens, i.wrapping_sub(2), "CASE"),
+        );
         match tokens.get(i)? {
             Token::Punct('(') => depth = depth.saturating_add(1),
             Token::Punct(')') => depth = depth.checked_sub(1)?,
             Token::Ident(w) if depth == 0 && w.eq_ignore_ascii_case("OR") => return None,
+            Token::Ident(w) if depth == 0 && w.eq_ignore_ascii_case("CASE") => saw_case = true,
+            // `CASE` 式は必ず `WHEN` を持つ。列名 `case`・`when` は、この並びにならない。
+            Token::Ident(w)
+                if depth == 0
+                    && saw_case
+                    && w.eq_ignore_ascii_case("WHEN")
+                    && (after_case || after_not || ends_operand(previous)) =>
+            {
+                return None
+            }
+            Token::Ident(w)
+                if depth == 0
+                    && w.eq_ignore_ascii_case("BETWEEN")
+                    && (after_not || ends_operand(previous)) =>
+            {
+                return None
+            }
             Token::Keyword(Keyword::And) if depth == 0 => {
                 conjuncts.push((start, i));
                 start = i.saturating_add(1);
@@ -1683,19 +1736,50 @@ fn where_conjuncts(tokens: &[Token], start: usize) -> Option<(Vec<(usize, usize)
     Some((conjuncts, i))
 }
 
-/// `conjuncts` のうち `<列> = $n` の形の `$n` を、`from` の実表を型の引き当て先にして返す。
-fn equality_param_slots(
+/// 受理位置の一覧から [`DerivedJoinParamLayout`] を作る。`window_body` は本文が窓関数を持つか。
+fn derived_join_layout(
+    slots: HashMap<usize, DerivedJoinParamSlot>,
+    window_body: bool,
+) -> DerivedJoinParamLayout {
+    let rejects_bpchar = window_body
+        || slots
+            .values()
+            .any(|s| matches!(s, DerivedJoinParamSlot::LikePattern));
+    DerivedJoinParamLayout {
+        slots,
+        rejects_bpchar,
+    }
+}
+
+/// `conjuncts[..]` の要素が `<列> LIKE $n` そのものか（`NOT`・`ILIKE`・`ESCAPE`・`::` の付く形は偽）。
+fn is_like_param(conjunct: &[Token]) -> bool {
+    matches!(
+        conjunct,
+        [
+            Token::Ident(_) | Token::QuotedNull(_) | Token::QualifiedIdent { .. },
+            Token::Ident(word),
+            Token::Param(_)
+        ] if word.eq_ignore_ascii_case("LIKE")
+    )
+}
+
+/// `conjuncts` のうち `<列> = $n`・`<列> LIKE $n` の形の `$n` を返す。等値の型の引き当て先は `from` の実表。
+fn conjunct_param_slots(
     tokens: &[Token],
     conjuncts: &[(usize, usize)],
     from: &DerivedJoinFrom,
 ) -> HashMap<usize, DerivedJoinParamSlot> {
     let mut slots = HashMap::new();
     for &(start, end) in conjuncts {
+        if tokens.get(start..end).is_some_and(is_like_param) {
+            slots.insert(end.saturating_sub(1), DerivedJoinParamSlot::LikePattern);
+            continue;
+        }
         let Some([column, Token::Punct('='), Token::Param(_)]) = tokens.get(start..end) else {
             continue;
         };
         let slot = match column {
-            Token::Ident(name) | Token::QuotedNull(name) => DerivedJoinParamSlot {
+            Token::Ident(name) | Token::QuotedNull(name) => DerivedJoinParamSlot::Equality {
                 tables: from.tables.iter().map(|(_, t)| t.clone()).collect(),
                 column: name.clone(),
             },
@@ -1704,7 +1788,7 @@ fn equality_param_slots(
                 if from.derived_aliases.iter().any(|a| a == qualifier) {
                     continue;
                 }
-                DerivedJoinParamSlot {
+                DerivedJoinParamSlot::Equality {
                     tables: from
                         .tables
                         .iter()
@@ -1741,16 +1825,49 @@ fn is_plain_select_list(items: &[Token]) -> bool {
         })
 }
 
-/// 外側の FROM が派生表 1 つだけの文で、その本文（JOIN を本文に持つ派生表）の WHERE の `$n` の位置を返す。
+/// `) OVER` の現れる数。名前付きウィンドウ（`OVER w`）を含む、窓関数の呼び出しの数に当たる。
+fn over_calls(tokens: &[Token]) -> usize {
+    tokens
+        .windows(2)
+        .filter(|w| {
+            matches!(w, [Token::Punct(')'), Token::Ident(word)]
+                if word.eq_ignore_ascii_case("OVER"))
+        })
+        .count()
+}
+
+/// 選択リストの窓関数が順位付け（`row_number`・`rank`・`dense_rank`）だけで 1 つ以上あり、先頭が `DISTINCT` でなく、
+/// 部分クエリを含まないか。pgjdbc の `getColumns` の本文の形。集計を窓関数として使う本文は受理しない。
+fn has_window_call(items: &[Token]) -> bool {
+    let ranking = items
+        .windows(5)
+        .filter(|w| {
+            matches!(w, [Token::Ident(name), Token::Punct('('), Token::Punct(')'), Token::Ident(over), Token::Punct('(')]
+                if over.eq_ignore_ascii_case("OVER")
+                    && ["row_number", "rank", "dense_rank"]
+                        .iter()
+                        .any(|f| name.eq_ignore_ascii_case(f)))
+        })
+        .count();
+    !is_word(items, 0, "DISTINCT")
+        && !items
+            .iter()
+            .any(|t| matches!(t, Token::Keyword(Keyword::Select)))
+        && ranking > 0
+        && ranking == over_calls(items)
+}
+
+/// 外側の FROM が派生表 1 つだけの文で、その本文（JOIN を本文に持つ派生表）の WHERE と外側の WHERE の `$n` の
+/// 位置を返す。
 ///
 /// 外側は `SELECT <列> FROM (<本文>) [AS] <別名> [WHERE|ORDER BY|LIMIT ...]`（別名の後に括弧を置かない）、
-/// 本文は `SELECT <列> FROM <実表の JOIN> WHERE <AND の並び>` だけ。本文の実表だけを型の引き当て先にする
-/// （外側と同じ別名があっても混ざらない）。`from` は呼び出し元が読んだ外側の FROM。
-fn derived_body_param_slots(
+/// 本文は `SELECT <列か窓関数を含む項目> FROM <実表の JOIN> [WHERE <AND の並び>]` だけ。本文の実表だけを等値の型の
+/// 引き当て先にする（外側と同じ別名があっても混ざらない）。`from` は呼び出し元が読んだ外側の FROM。
+fn derived_body_param_layout(
     tokens: &[Token],
     from_at: usize,
     from: &DerivedJoinFrom,
-) -> Option<HashMap<usize, DerivedJoinParamSlot>> {
+) -> Option<DerivedJoinParamLayout> {
     let open = from_at.checked_add(1)?;
     if !matches!(tokens.get(open), Some(Token::Punct('('))) {
         return None;
@@ -1778,24 +1895,37 @@ fn derived_body_param_slots(
         .skip(select_at)
         .find(|(_, t)| matches!(t, Token::Keyword(Keyword::From)))?
         .0;
-    if !is_plain_select_list(body.get(select_at.checked_add(1)?..body_from_at)?) {
+    let items = body.get(select_at.checked_add(1)?..body_from_at)?;
+    if !is_plain_select_list(items) && !has_window_call(items) {
         return None;
     }
     let body_from = parse_derived_join_from(body, body_from_at.checked_add(1)?)?;
-    if body_from.tables.len() < 2
-        || !body_from.derived_aliases.is_empty()
-        || !matches!(
-            body.get(body_from.end),
-            Some(Token::Keyword(Keyword::Where))
-        )
-    {
+    if body_from.tables.len() < 2 || !body_from.derived_aliases.is_empty() {
         return None;
     }
-    let (conjuncts, end) = where_conjuncts(body, body_from.end.checked_add(1)?)?;
-    if end != close {
+    let mut slots = HashMap::new();
+    if matches!(
+        body.get(body_from.end),
+        Some(Token::Keyword(Keyword::Where))
+    ) {
+        let (conjuncts, end) = where_conjuncts(body, body_from.end.checked_add(1)?)?;
+        if end != close {
+            return None;
+        }
+        slots = conjunct_param_slots(body, &conjuncts, &body_from);
+    } else if body_from.end != close {
         return None;
     }
-    Some(equality_param_slots(body, &conjuncts, &body_from))
+    if matches!(tokens.get(from.end), Some(Token::Keyword(Keyword::Where))) {
+        if let Some((conjuncts, _)) = where_conjuncts(tokens, from.end.checked_add(1)?) {
+            for (start, end) in conjuncts {
+                if tokens.get(start..end).is_some_and(is_like_param) {
+                    slots.insert(end.saturating_sub(1), DerivedJoinParamSlot::LikePattern);
+                }
+            }
+        }
+    }
+    Some(derived_join_layout(slots, !is_plain_select_list(items)))
 }
 
 /// LATERAL 派生表の本文の WHERE に置いた `$n` の受理位置の解析結果（Issue #3324・SQL-62 (7)）。
@@ -3000,6 +3130,8 @@ pub(crate) enum ParamPosition {
     /// すべて同じとき引く（`USING`／`NATURAL` の統合列を含む。型が食い違う・列を引けない場合と、複数の
     /// 表が持つ非対応の型は `Text`）。
     DerivedJoinColumn { tables: Vec<String>, column: String },
+    /// 派生表を含む文の `<列> LIKE $n` のパターン。型は列によらず `text` で、宣言型は演算子の型として突き合わせる。
+    LikePattern,
     /// `SELECT` の `WHERE` で `$n op $m`（両辺とも `$n`）の出現。型を決められない
     /// （Issue #2430。同じ番号の別の出現で決まればそれを使い、無ければ宣言型、
     /// それも無ければ `42P18`）。
@@ -3575,9 +3707,14 @@ pub(crate) fn infer_param_positions(tokens: &[Token], param_count: u16) -> Vec<V
             continue;
         }
         if let Some(s) = derived_join.as_ref().and_then(|l| l.slots.get(&i)) {
-            slot.push(ParamPosition::DerivedJoinColumn {
-                tables: s.tables.clone(),
-                column: s.column.clone(),
+            slot.push(match s {
+                DerivedJoinParamSlot::Equality { tables, column } => {
+                    ParamPosition::DerivedJoinColumn {
+                        tables: tables.clone(),
+                        column: column.clone(),
+                    }
+                }
+                DerivedJoinParamSlot::LikePattern => ParamPosition::LikePattern,
             });
             continue;
         }
@@ -4315,6 +4452,33 @@ pub(crate) fn substitute_values_typed_with(
 /// （[`decode_bind_values_nullable_typed`]）が NULL を数える `NULL` と同じ 4 バイトにする。
 pub(crate) const NULL_EQUALITY_MARKER: &str = "$nil";
 
+/// `<列> LIKE $n` の `$n`（`tokens[at]`）へ NULL を束縛したときの置換。受理位置はどれも最上位の `AND` の要素で、
+/// 本文にも外側にも行数を作る集計が無い（集計を持つ本文は受理しない）ので、文のどこか 1 か所が空になれば結果は空になる。`first` の位置だけを、どの値も両方には一致しない
+/// `<列> LIKE 'a' AND <列> LIKE 'b'` にし、ほかの位置は `<列> LIKE 'a'` にする（述語の数の上限に対して増えるのは
+/// 文あたり 1 つ）。列の解決・型の検査・権限・RLS は、値を束縛した文と同じ `LIKE` の葉に掛かる。
+fn never_matching_like(
+    tokens: &[Token],
+    at: usize,
+    first: bool,
+) -> Result<Vec<Token>, SqlSurfaceError> {
+    if !first {
+        return Ok(vec![Token::StringLiteral("a".to_string())]);
+    }
+    let operand = at
+        .checked_sub(2)
+        .and_then(|start| tokens.get(start..at))
+        .ok_or_else(|| {
+            SqlSurfaceError::unsupported("malformed LIKE parameter position".to_string())
+        })?;
+    let mut out = vec![
+        Token::StringLiteral("a".to_string()),
+        Token::Keyword(Keyword::And),
+    ];
+    out.extend(operand.iter().cloned());
+    out.push(Token::StringLiteral("b".to_string()));
+    Ok(out)
+}
+
 /// [`substitute_values_typed_with`] の値分離版（Issue #2797）。型付き置換の位置には
 /// `typed_values`（float4 を丸めた正規値を含む）を、それ以外の位置には `values` を使う。
 /// 型付き位置でない同番号の `$n`（単独 `$n` 等）へ丸め値が漏れて 22P02 になる後退を防ぐ。
@@ -4332,6 +4496,21 @@ pub(crate) fn substitute_values_typed_split(
         .any(Option::is_none)
         .then(|| derived_join_param_layout(tokens))
         .flatten();
+    // NULL を束縛した `LIKE $n` のうち、文の中で最初の位置。
+    let first_null_like = null_marked.as_ref().and_then(|l| {
+        l.slots
+            .iter()
+            .filter(|(at, slot)| {
+                matches!(slot, DerivedJoinParamSlot::LikePattern)
+                    && matches!(tokens.get(**at), Some(Token::Param(n))
+                        if usize::from(*n)
+                            .checked_sub(1)
+                            .and_then(|i| values.get(i))
+                            .is_some_and(Option::is_none))
+            })
+            .map(|(at, _)| *at)
+            .min()
+    });
     substitute_with(tokens, |n, ti| {
         let idx = usize::from(n).checked_sub(1).ok_or_else(|| {
             SqlSurfaceError::unsupported("parameter placeholder $0 is not valid".to_string())
@@ -4340,10 +4519,13 @@ pub(crate) fn substitute_values_typed_split(
             SqlSurfaceError::invalid_input(format!("missing bind value for parameter ${n}"))
         })?;
         let Some(value) = value else {
-            let marked = null_marked
-                .as_ref()
-                .is_some_and(|l| l.slots.contains_key(&ti));
-            let word = if marked { NULL_EQUALITY_MARKER } else { "NULL" };
+            let word = match null_marked.as_ref().and_then(|l| l.slots.get(&ti)) {
+                Some(DerivedJoinParamSlot::LikePattern) => {
+                    return never_matching_like(tokens, ti, first_null_like == Some(ti))
+                }
+                Some(DerivedJoinParamSlot::Equality { .. }) => NULL_EQUALITY_MARKER,
+                None => "NULL",
+            };
             return Ok(vec![Token::Ident(word.to_string())]);
         };
         if let Some(ty) = typed.get(ti) {
@@ -6638,5 +6820,84 @@ mod typed_value_tests {
             joined_where_conjunct_flags(&tk, &[ParamLiteralKind::String]),
             vec![false, true]
         );
+    }
+}
+
+#[cfg(test)]
+mod derived_join_layout_tests {
+    use super::*;
+    use crate::sql::lexer::tokenize_with_params;
+
+    fn slots(sql: &str) -> Option<usize> {
+        let tokens = tokenize_with_params(sql).expect("tokenize");
+        derived_join_param_layout(&tokens).map(|l| l.slots.len())
+    }
+
+    /// `CASE` 式か `BETWEEN` を持つ WHERE は受理位置にしない。同じ綴りの列名は、受理位置を落とさない。
+    #[test]
+    fn where_with_case_or_between_has_no_parameter_positions() {
+        let sql = |p: &str| {
+            format!("SELECT d.id FROM (SELECT c.id AS id FROM ct AS c JOIN ns AS n ON c.id = n.id WHERE {p}) AS d")
+        };
+        for predicate in [
+            "CASE WHEN true THEN true AND c.name LIKE $1 AND true END",
+            "c.k = $1 AND CASE WHEN true THEN true AND c.name LIKE $2 AND true END IS NULL",
+            "CASE WHEN true THEN CASE WHEN true THEN true END AND c.name = $1 AND true END",
+            "CASE \"like\" WHEN 1 THEN true AND c.name LIKE $1 AND true END",
+            "CASE \"then\" WHEN 1 THEN true AND c.name LIKE $1 AND true END",
+            "CASE WHEN x LIKE \"end\" THEN true AND c.name LIKE $1 AND true END",
+            "CASE WHEN \"end\" = 1 THEN true AND c.name LIKE $1 AND true END",
+            "c.k BETWEEN 1 AND c.name LIKE $1",
+            "c.k NOT BETWEEN 1 AND 2 AND c.name LIKE $1",
+            "\"then\" BETWEEN 1 AND 5 AND c.name LIKE $1",
+            "\"else\" BETWEEN 1 AND 5 AND c.name LIKE $1",
+            "\"when\" BETWEEN 1 AND 5 AND c.name LIKE $1",
+            "\"case\" BETWEEN 1 AND 5 AND c.name LIKE $1",
+            "\"not\" BETWEEN 1 AND 5 AND c.name LIKE $1",
+            "c.k + \"then\" BETWEEN 1 AND c.name LIKE $1",
+            "CASE c.k + \"then\" WHEN 1 THEN true AND c.name LIKE $1 AND true END",
+            "CASE c.k + \"else\" WHEN 1 THEN true AND c.name LIKE $1 AND true END",
+            "CASE c.k + \"when\" WHEN 1 THEN true AND c.name LIKE $1 AND true END",
+            "CASE c.k + \"not\" WHEN 1 THEN true AND c.name LIKE $1 AND true END",
+        ] {
+            assert_eq!(slots(&sql(predicate)), None, "{predicate}");
+        }
+        for (predicate, expected) in [
+            ("\"case\" = $1 AND \"end\" = $2 AND \"between\" LIKE $3", 3),
+            ("c.name LIKE $1 AND \"case\" = $2", 2),
+            ("\"when\" = $1 AND c.name LIKE $2", 2),
+            ("case - 1 = 2 AND c.name = $1", 1),
+            ("case + 1 = 2 AND c.name = $1", 1),
+            ("case similar to 'a' AND c.name = $1", 1),
+            ("case collate \"C\" = 'a' AND c.name = $1", 1),
+            ("case as x AND c.name = $1", 1),
+            ("c.k = $1 AND (c.k BETWEEN 1 AND 5)", 1),
+            ("c.k = $1 AND (CASE WHEN true THEN true END)", 1),
+        ] {
+            assert_eq!(slots(&sql(predicate)), Some(expected), "{predicate}");
+        }
+    }
+
+    /// 本文の窓関数が順位付け以外を含むときは受理位置にしない。
+    #[test]
+    fn only_ranking_window_calls_make_parameter_positions() {
+        let sql = |items: &str| {
+            format!("SELECT d.m FROM (SELECT {items} FROM ct AS c JOIN ns AS n ON c.id = n.id WHERE c.name LIKE $1) AS d")
+        };
+        for items in [
+            "row_number() OVER () AS m",
+            "rank() OVER () AS m",
+            "dense_rank() OVER () AS m",
+        ] {
+            assert_eq!(slots(&sql(items)), Some(1), "{items}");
+        }
+        for items in [
+            "max(c.name) OVER () AS m",
+            "c.name AS m, count(*) OVER () AS total",
+            "row_number() OVER () AS m, count(*) OVER () AS total",
+            "row_number() OVER () AS m, count(*) OVER w AS total",
+        ] {
+            assert_eq!(slots(&sql(items)), None, "{items}");
+        }
     }
 }

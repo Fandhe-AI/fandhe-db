@@ -192,13 +192,11 @@ fn parameters_outside_the_accepted_positions_stay_unsupported() {
         with("n.name = $1 OR n.name = 'x'"),
         with("(n.name = $1)"),
         with("n.name = $1::text"),
-        with("n.name LIKE $1"),
         with("n.name IN ($1)"),
         with("n.k > $1"),
         with("$1 = n.name"),
         // 外側の位置・本文との混在。
         format!("SELECT t.nm FROM ({body}) AS t WHERE t.nm = $1"),
-        format!("SELECT t.nm FROM ({body}) AS t WHERE nm LIKE $1"),
         format!("SELECT t.nm FROM ({body} WHERE n.name = $1) AS t WHERE t.nm = $2"),
         format!("SELECT a.id FROM ns AS a JOIN ({body} WHERE n.name = $1) AS d ON a.id = d.ni"),
         format!("SELECT t.nm FROM ({body} WHERE n.name = $1) AS t JOIN ({body}) AS u USING (nm)"),

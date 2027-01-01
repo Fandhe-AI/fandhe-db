@@ -338,6 +338,7 @@ fn explicit_txn_rejects_recreated_base_table_under_a_view() {
     let f = fx("recreated-view-base");
     f.admin_run("CREATE VIEW v AS SELECT n FROM ca");
     f.admin_run("GRANT SELECT ON v TO alice");
+    f.admin_run("GRANT SELECT ON ca TO admin_r");
     let mut s = bound(f.alice, false);
     let prepared = f
         .core
@@ -367,6 +368,7 @@ fn execute_check_rejects_view_recreated_with_same_body() {
     let f = fx("recreated-view-same-body");
     f.admin_run("CREATE VIEW va AS SELECT n FROM ca");
     f.admin_run("GRANT SELECT ON va TO alice");
+    f.admin_run("GRANT SELECT ON ca TO admin_r");
     let s = bound(f.alice, false);
     let prepared = f
         .core
@@ -649,6 +651,7 @@ fn autocommit_outer_statement_takes_the_pinned_point_with_rls_udf_view() {
     f.admin_run("CREATE POLICY p ON ca USING (n > 0)");
     f.admin_run("CREATE VIEW vca AS SELECT n FROM ca");
     f.admin_run("GRANT SELECT ON vca TO alice");
+    f.admin_run("GRANT SELECT ON ca TO admin_r");
     f.admin_run("INSERT INTO ca (id, embedding, n) VALUES (1, '[1,2]', 1)");
     let mut s = bound(f.alice, false);
     f.core.load_session_udfs(&ctx(), &mut s).expect("load udfs");

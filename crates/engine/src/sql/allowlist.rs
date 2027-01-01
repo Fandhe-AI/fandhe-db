@@ -6390,6 +6390,11 @@ pub struct ValidatedViewInsert {
 }
 
 impl ValidatedViewInsert {
+    /// 振り分けに使うコマンド（実行と権限の判定が同じ値を使う）。
+    pub(crate) fn command(&self) -> super::view_write_dispatch::ViewWriteCommand {
+        super::view_write_dispatch::ViewWriteCommand::Insert
+    }
+
     pub(crate) fn new(shape: ValidatedInsert) -> Self {
         ValidatedViewInsert {
             shape,
@@ -6434,6 +6439,11 @@ pub struct ValidatedViewDelete {
 }
 
 impl ValidatedViewDelete {
+    /// 振り分けに使うコマンド（実行と権限の判定が同じ値を使う）。
+    pub(crate) fn command(&self) -> super::view_write_dispatch::ViewWriteCommand {
+        super::view_write_dispatch::ViewWriteCommand::Delete
+    }
+
     pub(crate) fn new(shape: DeleteStatement) -> Self {
         ValidatedViewDelete {
             shape,
@@ -6489,6 +6499,11 @@ pub struct ValidatedViewUpdate {
 }
 
 impl ValidatedViewUpdate {
+    /// 振り分けに使うコマンド（実行と権限の判定が同じ値を使う）。
+    pub(crate) fn command(&self) -> super::view_write_dispatch::ViewWriteCommand {
+        super::view_write_dispatch::ViewWriteCommand::Update
+    }
+
     pub(crate) fn new(shape: ValidatedUpdateForm) -> Self {
         ValidatedViewUpdate {
             shape,

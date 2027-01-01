@@ -13,6 +13,17 @@
 
 ### Changed
 
+- ビューの本文が読む表の権限を、参照の時点のビューの所有者で判定する（Issue #4693・SQL-40・RLS-12 ポインタ。PostgreSQL 17 と同じ規則。求める権限の表と PG17 との差は [privilege-check-paths.md](docs/design/privilege-check-paths.md)「ビューの本文の権限」）。利用者に本文の表の権限を求めないのは変わらない。
+  BREAKING CHANGE: ビューの所有者が本文の表に必要な権限を持たなければ、ロールに束縛したセッションの文は `42501` になる。初期ロール・`--ddl-allowed-users` の利用者・ビューの所有者本人が実行しても同じ。
+  - ビューを読む `SELECT`・`EXPLAIN`・`COPY (SELECT ...) TO`・カーソルの宣言・部分クエリ・`INSERT ... SELECT`・`CREATE TABLE AS`・`CREATE MATERIALIZED VIEW` と、ビューを読むマテリアライズドビューの `REFRESH`（要るのは `SELECT`）
+  - ビューを読む `SELECT ... FOR UPDATE`・`FOR SHARE` など（`SELECT` と `UPDATE`）
+  - ビューへの `INSERT`・`UPDATE`・`DELETE`・`MERGE`（文がビューに求めるのと同じ権限。文が `INSTEAD OF` のトリガーで動くときは、表への書き込みの権限を求めない。`MERGE` はトリガーでは動かない）
+  - 持ち越したカーソル（`WITH HOLD`）の、所有者が権限を失った後の `FETCH`
+  - 書き込みの占有を待つ間に、ビューの所有者や、所有者の権限が変わった文（占有を取った直後に確かめ直す）
+  - ビューを使う、解析が失敗する文（所有者が、本文の読む物のどれかに権限を 1 つも持たないとき。元の誤りの代わりに `42501` になる）
+  直し方は 2 つある。ビューの所有者に表の権限を付ける（`GRANT SELECT ON docs TO view_owner;`。書き込むビューなら `INSERT` なども）か、表の権限を持つロールへ所有者を変える（`ALTER VIEW docs_v OWNER TO docs_owner;`）。入れ子のビューは、内側のビューごとに確かめる。
+  所有者の権限が `--ddl-allowed-users` の指定だけに由来するビューは、所有者本人だけが使える。ほかのロールに使わせるには、所有者へ表の権限を `GRANT` する。
+  所有者の記録が無いビュー（ロールに束縛しないセッションが作ったものなど）は、ビュー自身の権限だけを判定する。`ALTER VIEW docs_v OWNER TO docs_owner;` で所有者を設定するまで、本文の表の権限は判定されない。その本文が所有者のあるビューを読むときは、内側のビューの所有者の権限を判定するので、足りなければ `42501` になる（`LOCK TABLE` も同じ）。
 - DDL を積んだ明示トランザクションでも `SET ROLE`・`RESET ROLE` を受理するようにした（Issue #4354・SQL-39・SQL-40・SQL-80 ポインタ。[explicit-transaction.md](docs/design/explicit-transaction.md)「#4354 の実装記録」）。
   BREAKING CHANGE: `SET ROLE` で切り替え中のロールが削除されると、以後の文は固定文言の `42501` になる（占有を待つ間の削除を含む。分割実行は途中なら `VD001`）。`SET ROLE`・`RESET ROLE`・`DISCARD ALL`・トランザクション制御は通る。以前は `PUBLIC` の権限で実行できた。
   公開 API に、engine の `EngineCore::check_current_role_for_portal_describe` を追加した。
@@ -95,6 +106,8 @@
   BREAKING CHANGE: 集計と併用する窓の `PARTITION BY`・`ORDER BY` に、同じ語を裸と引用付きの両方で書く形は `0A000` になる。どちらか一方の書き方にする。
   BREAKING CHANGE: 名前の位置に裸の 5 語を書く文（別名・表名など）を以前の版で実行した `OPERATION_ID` の再送は、別の文として `22023` になる。公開 enum `Token` に `TimeValue` を追加した（網羅 `match` の下流は腕の追加が必要）。
   論理ダンプは、同名の列を持つ表・ビューを書き出せるようになった（これまでは失敗した）。以前の版が引用を落として保存した `CHECK` の列名と、裸のままでは作り直せないビュー本文の列名は、引用して出す。
+- 派生表を含む文の `WHERE` の最上位の `AND` の要素で `<列> LIKE $n` を受理した（Issue #4532・SQL-67・WIRE-12 ポインタ。位置と PG17 との差は [wire-extended-query-param-binding.md](docs/design/wire-extended-query-param-binding.md)「Issue #4532 追記」）。派生表と実表の JOIN の外側、JOIN を本文に持つ派生表の本文と外側で使え、順位付け窓関数（`row_number`・`rank`・`dense_rank`）を持つ本文でもよい。`CASE` の中の `$n` は受理しない。パターンの型は `text`、`NULL` の束縛は該当なし。順位付け窓関数を持つ本文の `<実表の列> = $n` も受理する。公開 API の変更はない。
+  BREAKING CHANGE: これらの位置の `LIKE $n` と、順位付け窓関数を持つ JOIN の本文の `WHERE` の `<実表の列> = $n` は、`42601` から結果を返すようになる。これらの文で `bpchar` を宣言した `$n` と、整数の列の等値と `LIKE` の両方に使う `$n` は受理しない（`42601`・`42883`）。
 - JOIN を本文に持つ派生表 1 つだけの `FROM` で、本文の `WHERE` の `<実表の列> = $n` を受理した。派生表を含む文の受理位置の `$n` は `NULL` を束縛でき、該当なしになる（Issue #4532・SQL-67・WIRE-12 ポインタ。[wire-extended-query-param-binding.md](docs/design/wire-extended-query-param-binding.md)「Issue #4532 追記」）。公開 API の変更はない。
   BREAKING CHANGE: 本文の `$n` と受理位置への `NULL` の束縛は、`42601`・`0A000` から結果を返すようになる。本文の受理位置の `$n` を持つ文で、比較相手の列が無い・曖昧な場合は `42601` から `42703`・`42702` になる。
 - 集計とウィンドウ関数を併用する文の `WHERE` の `$n` で、`Describe(Statement)` が型の入力検査に落ちて失敗していたのを直した（Issue #4622・SQL-64 ポインタ。[wire-extended-query-param-binding.md](docs/design/wire-extended-query-param-binding.md)「Issue #4622 追記」）。公開 API の変更はない。

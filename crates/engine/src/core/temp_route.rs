@@ -87,6 +87,9 @@ pub struct SessionRoutedSql {
     /// `COPY` の Bind 時に解決した宛先（`search_path` による書き換え。Issue #3197）。Execute が同じ規則で
     /// 解決し直した結果と照合し、同じ世代のまま path 前方に後から作られた同名の関係へ宛先が化けるのを拒否する。
     copy_pin: Option<Vec<(usize, crate::sql::lexer::Token)>>,
+    /// 束縛の再 parse が、準備のときと違う定義で展開したビュー（永続側の文だけ）。実行の直前の権限の判定が、実行する
+    /// 本文を判定するために使う（SQL-40・Issue #4693）。
+    rebound: Vec<crate::sql::temp_catalog::ExpandedView>,
 }
 
 impl SessionRoutedSql {
@@ -106,6 +109,7 @@ impl SessionRoutedSql {
             path_epoch: None,
             path_strict: false,
             copy_pin: None,
+            rebound: Vec::new(),
         }
     }
 
@@ -121,6 +125,7 @@ impl SessionRoutedSql {
             path_epoch: None,
             path_strict: false,
             copy_pin: None,
+            rebound: Vec::new(),
         }
     }
 
@@ -144,6 +149,12 @@ impl SessionRoutedSql {
     /// `COPY` の Bind 時に解決した宛先を記録する（Issue #3197）。
     pub(crate) fn with_copy_pin(mut self, pin: Vec<(usize, crate::sql::lexer::Token)>) -> Self {
         self.copy_pin = Some(pin);
+        self
+    }
+
+    /// 束縛の再 parse が準備のときと違う定義で展開したビューを記録する。
+    fn with_rebound(mut self, rebound: Vec<crate::sql::temp_catalog::ExpandedView>) -> Self {
+        self.rebound = rebound;
         self
     }
 
@@ -198,6 +209,45 @@ impl SessionRoutedSql {
             return Err(search_path_stale());
         }
         Ok(())
+    }
+}
+
+impl super::BoundSql {
+    /// 準備のときと違う本文を展開した文を、その定義と一緒に運ぶ包みにする。実行の直前の権限の判定が、実行する本文を見る
+    /// （SQL-40・Issue #4693）。
+    pub(super) fn into_parsed(self, temp: &SessionTempCatalog) -> ParsedSql {
+        if self.rebound.is_empty() {
+            return self.parsed;
+        }
+        ParsedSql::SessionRouted(Box::new(
+            SessionRoutedSql::persistent_guarded(self.parsed, temp).with_rebound(self.rebound),
+        ))
+    }
+}
+
+impl super::PreparedSql {
+    /// 束縛済みの文 `parsed` が実行しうるビューの本文（準備と束縛で展開した定義）。権限の判定が全部を見る（SQL-40・
+    /// Issue #4693）。`parsed` は包みを外さずに渡す。
+    pub(super) fn executed_views(
+        &self,
+        parsed: &ParsedSql,
+    ) -> std::sync::Arc<Vec<crate::sql::temp_catalog::ExpandedView>> {
+        match parsed {
+            ParsedSql::SessionRouted(r) if !r.rebound.is_empty() => {
+                let mut both = self.expanded_views.to_vec();
+                both.extend_from_slice(&r.rebound);
+                std::sync::Arc::new(both)
+            }
+            _ => std::sync::Arc::clone(&self.expanded_views),
+        }
+    }
+}
+
+/// 権限の判定に使う構文形。永続側の文の包みだけを外す（一時表の経路の文は、包みのまま一時表の文として扱う）。
+fn judged_sql(parsed: &ParsedSql) -> &ParsedSql {
+    match parsed {
+        ParsedSql::SessionRouted(r) if r.is_persistent() => r.inner(),
+        other => other,
     }
 }
 
@@ -548,6 +598,7 @@ impl EngineCore {
                     crate::sql::privilege_gate::read::ParsedScope {
                         acl_src: crate::sql::privilege_gate::read::AclSource::Latest,
                         parsed_relations: &hits.recorded_names(),
+                        expanded: &hits.expanded_views(),
                     },
                 )?;
             }
@@ -928,6 +979,9 @@ impl EngineCore {
     }
 
     /// 3 状態版。`Writer` は共有 write txn の ACL だけで判定する（確定済みとの AND にしない。Issue #4040）。
+    ///
+    /// `parsed` が、束縛の再 parse で準備のときと違う本文を展開した文（[`SessionRoutedSql`] が記録を持つ）なら、その本文も
+    /// 判定する。呼び出し元は包みを外さずに渡す。
     pub(super) fn require_prepared_read_privileges_src(
         &self,
         session: &SessionState,
@@ -935,6 +989,8 @@ impl EngineCore {
         parsed: &ParsedSql,
         acl_src: crate::sql::privilege_gate::read::AclSource<'_>,
     ) -> Result<(), SqlSurfaceError> {
+        let expanded = prepared.executed_views(parsed);
+        let parsed = judged_sql(parsed);
         if !session.object_privileges_enforced() || matches!(prepared.route, PreparedRoute::Temp(_))
         {
             return Ok(());
@@ -945,6 +1001,7 @@ impl EngineCore {
         let scope = crate::sql::privilege_gate::read::ParsedScope {
             acl_src,
             parsed_relations: &prepared.parsed_relations,
+            expanded: &expanded,
         };
         crate::sql::privilege_gate::read::require_read_privileges_resolved(
             &self.storage,
@@ -964,6 +1021,8 @@ impl EngineCore {
                 vc.statement(),
                 &prepared.tokens,
                 scope.acl_src,
+                // 占有の後に判定する要求は、Execute の入口が作る。
+                &[],
             )
             .map(drop);
         }
@@ -1707,7 +1766,11 @@ impl EngineCore {
         parsed: &ParsedSql,
         shared: Option<&redb::ReadTransaction>,
     ) -> Result<(), SqlSurfaceError> {
-        let parsed = parsed.peel_session_route();
+        // 束縛で展開した本文の記録を持つ文は、判定が記録を読むので包んだまま渡す。
+        let parsed = match parsed {
+            ParsedSql::SessionRouted(r) if !r.rebound.is_empty() => parsed,
+            _ => parsed.peel_session_route(),
+        };
         let writer = Self::acl_source_in_txn(txn);
         let begin = Self::describe_snapshot(txn)?;
         // 生存・USAGE・表の権限は、1 回だけ開く同じ最新のスナップショットで判定する。
@@ -1968,7 +2031,7 @@ impl EngineCore {
             if let (Src::Snapshot(begin), Src::Snapshot(latest)) = (first, then) {
                 use crate::sql::privilege_gate::read::{classify, ReadRequirement};
                 if matches!(
-                    classify(parsed.borrow()),
+                    classify(judged_sql(parsed.borrow())),
                     ReadRequirement::Select
                         | ReadRequirement::SelectPrecise
                         | ReadRequirement::SelectForUpdate
@@ -2122,6 +2185,7 @@ impl EngineCore {
                     path_epoch: None,
                     path_strict: false,
                     copy_pin: None,
+                    rebound: Vec::new(),
                 })))
             }
             PreparedRoute::Plain => {
@@ -2193,11 +2257,25 @@ impl EngineCore {
                 let points =
                     AclPoints::of_statement(&prepared.dummy_parsed, acl_src, begin, latest.into());
                 // 時点ごとに生存 → USAGE → 束縛 → 表の権限（Issue #2234・K12・SQL-40。Parse 後の `REVOKE` を反映する）。
-                // 束縛の失敗も同じ時点で判定する。
+                // 束縛の失敗も同じ時点で判定する。再 parse が準備のときと違う本文を展開したら、その定義を文と一緒に運び、
+                // ここと実行の直前で判定する。
                 let parsed = self.check_prepared_acl_by_point(session, prepared, points, || {
-                    self.bind_prepared_snap(prepared, values, read_snap)
-                        .map_err(|e| self.mask_failed_rebind(session, prepared, points, e))
+                    let hits = crate::sql::temp_catalog::RelationHits::default();
+                    self.bind_prepared_snap(prepared, values, read_snap, &hits)
+                        .map(|b| b.into_parsed(temp))
+                        .map_err(|e| {
+                            let rebound = hits.expanded_views();
+                            self.mask_failed_rebind(session, prepared, points, &rebound, e)
+                        })
                 })?;
+                // 記録は、この後で作る包みへ移す。
+                let (parsed, rebound) = match parsed {
+                    ParsedSql::SessionRouted(r) => {
+                        let SessionRoutedSql { inner, rebound, .. } = *r;
+                        (inner, rebound)
+                    }
+                    other => (other, Vec::new()),
+                };
                 // `COPY`（Issue #1760）は Execute で元 SQL を現在のカタログへ再解決する
                 // （`begin_copy_temp`）ため、Bind 後に一時表が作成・削除されると宛先が永続表から
                 // 一時表（または逆）へ化ける。一時カタログの世代つきで包み、Execute 前の
@@ -2240,7 +2318,10 @@ impl EngineCore {
                     }
                 }
                 if temp.is_empty() || is_session_exempt(&parsed) {
-                    if prepared.public_qualified.is_empty() && !session.search_path_hides_public() {
+                    if prepared.public_qualified.is_empty()
+                        && !session.search_path_hides_public()
+                        && rebound.is_empty()
+                    {
                         return Ok(parsed);
                     }
                     // `public.` 修飾つきの文は、実行までに同名の一時表が作られても一時表へ
@@ -2249,14 +2330,17 @@ impl EngineCore {
                     // 陳腐化した文を実行しない。TABLE-27・Issue #1715）。
                     return Ok(ParsedSql::SessionRouted(Box::new(
                         SessionRoutedSql::persistent_guarded(parsed, temp)
-                            .stamped_with_path(session),
+                            .stamped_with_path(session)
+                            .with_rebound(rebound),
                     )));
                 }
                 if crate::sql::temp_catalog::tokens_reference_temp(&prepared.tokens, temp) {
                     return Err(crate::sql::temp_catalog::temp_statement_stale());
                 }
                 Ok(ParsedSql::SessionRouted(Box::new(
-                    SessionRoutedSql::persistent(parsed, temp).stamped_with_path(session),
+                    SessionRoutedSql::persistent(parsed, temp)
+                        .stamped_with_path(session)
+                        .with_rebound(rebound),
                 )))
             }
         }

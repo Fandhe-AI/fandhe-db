@@ -226,6 +226,9 @@ fn view_requires_the_view_privilege_only() {
     // ビューだけに付与すれば読める（基底表はビュー所有者の権限で読む扱い）。
     f.admin_run("REVOKE SELECT ON ca FROM alice");
     f.admin_run("GRANT SELECT ON va TO alice");
+    // ビューの所有者 `admin_r` は運用者権限だけで、基底表の権限を付与されるまでほかのロールへ読ませられない（Issue #4693）。
+    assert_eq!(f.alice_run("SELECT id FROM va LIMIT 5"), "42501");
+    f.admin_run("GRANT SELECT ON ca TO admin_r");
     assert_eq!(f.alice_run("SELECT id FROM va LIMIT 5"), "ok");
     assert_eq!(f.alice_run("SELECT id FROM ca LIMIT 5"), "42501");
 }
@@ -696,11 +699,14 @@ fn alias_after_quoted_only_table_is_not_a_missing_relation_in_either_protocol() 
 /// Bind 後にビューが DROP され、同名で別本文のビューが作られて GRANT されても、古い portal の
 /// Execute 前の照合は失効として拒否する（名前の ACL だけを見ると、新しいビューの権限で古い本文＝別の表を
 /// 読めてしまう。Issue #1967）。別の主体（`SET ROLE` 相当）でも同様。変更がなければ通る。
+// intentional: docs/design/schema-tenant-namespace.md
+// 根拠の節: 同じ名前の作り直し（Issue #3576）。作り直されたビューは別のビューとして固定文言の 0A000 で拒否する
 #[test]
 fn replaced_view_invalidates_bound_portal_even_with_new_grant() {
     let f = fx("selpriv-view-replaced");
     f.admin_run("CREATE VIEW v AS SELECT n FROM ca");
     f.admin_run("GRANT SELECT ON v TO alice");
+    f.admin_run("GRANT SELECT ON ca TO admin_r");
     let s = bound(f.alice, A, false);
     let prepared = f
         .core
@@ -722,7 +728,14 @@ fn replaced_view_invalidates_bound_portal_even_with_new_grant() {
     f.admin_run("DROP VIEW v");
     f.admin_run("CREATE VIEW v AS SELECT n FROM cb");
     f.admin_run("GRANT SELECT ON v TO alice");
-    // 名前ベースの再検査は新しいビューの権限で通ってしまう（これだけでは足りない）。
+    // 新しい本文の表の権限をビューの所有者が持たなければ、再検査だけでも拒否する（Issue #4693）。
+    let e = f
+        .core
+        .recheck_prepared_read_privileges_in_txn(&s, &txn, &prepared, &parsed)
+        .expect_err("the owner of the new view cannot read its body");
+    assert_eq!(e.wire_code(), "42501");
+    f.admin_run("GRANT SELECT ON cb TO admin_r");
+    // 所有者が両方の表を読めれば、名前ベースの再検査は新しいビューの権限で通ってしまう（これだけでは足りない）。
     f.core
         .recheck_prepared_read_privileges_in_txn(&s, &txn, &prepared, &parsed)
         .expect("name-based recheck alone passes");
@@ -851,6 +864,7 @@ fn view_reader_is_not_asked_for_base_table_privilege_by_alias_or_column() {
     let f = fx("selpriv-base-alias");
     f.admin_run("CREATE VIEW v AS SELECT n FROM ca");
     f.admin_run("GRANT SELECT ON v TO alice");
+    f.admin_run("GRANT SELECT ON ca TO admin_r");
     let s = bound(f.alice, A, false);
     let mut simple = bound(f.alice, A, false);
     for q in [
@@ -881,12 +895,15 @@ fn view_reader_is_not_asked_for_base_table_privilege_by_alias_or_column() {
 /// 入れ子のビュー（`v_outer` -> `v_inner` -> 表）を Bind した後、外側の定義は変えずに内側のビューだけが
 /// `CREATE OR REPLACE` で別の表へ向け直されたら、portal は失効する（外側の定義が不変でも、Bind 時に
 /// 展開した本文は古い。`SET ROLE` 相当の別の主体でも同じ。Issue #1967）。
+// intentional: docs/design/schema-tenant-namespace.md
+// 根拠の節: 同じ名前の作り直し（Issue #3576）。作り直されたビューは別のビューとして固定文言の 0A000 で拒否する
 #[test]
 fn nested_view_replacement_invalidates_bound_portal() {
     let f = fx("selpriv-nested-view");
     f.admin_run("CREATE VIEW v_inner AS SELECT n FROM ca");
     f.admin_run("CREATE VIEW v_outer AS SELECT n FROM v_inner");
     f.admin_run("GRANT SELECT ON v_outer TO alice");
+    f.admin_run("GRANT SELECT ON ca TO admin_r");
     let s = bound(f.alice, A, false);
     let prepared = f
         .core
@@ -916,6 +933,8 @@ fn nested_view_replacement_invalidates_bound_portal() {
 
 /// 外側のビューの本文が集合演算で入れ子のビューと別の表（bool リテラルを含む）を読む形でも、入れ子のビューの置換を検知して portal を失効させる。保存済み本文の字句解析が
 /// 失敗しても黙って見逃さない（Issue #1967）。
+// intentional: docs/design/schema-tenant-namespace.md
+// 根拠の節: 同じ名前の作り直し（Issue #3576）。作り直されたビューは別のビューとして固定文言の 0A000 で拒否する
 #[test]
 fn nested_view_in_multi_relation_body_with_bool_literal_invalidates_portal() {
     let f = fx("selpriv-nested-join");
@@ -926,6 +945,7 @@ fn nested_view_in_multi_relation_body_with_bool_literal_invalidates_portal() {
          UNION ALL SELECT n FROM v_inner",
     );
     f.admin_run("GRANT SELECT ON v_outer TO alice");
+    f.admin_run("GRANT SELECT ON ca TO admin_r");
     let s = bound(f.alice, A, false);
     let prepared = f
         .core

@@ -2,8 +2,9 @@
 //! （`parse_tokens_gated`。PL/pgSQL の本体の文も通る）、簡易クエリの `COPY` の検証が呼ぶ。
 //!
 //! 参照する relation のどれかに権限を 1 つも持たない主体には、誤りの種類に依らない固定の `42501` を返す。
-//! 文の種類・必要な権限・列名は判定しない。判定順は `search_path` の参照ゲート → SCHEMA の USAGE →
-//! relation の権限 → 元の誤り。relation の収集は成功時のゲートと同じ [`gate_targets`] を使う。成功した文はここを通らない。
+//! 文の種類・必要な権限・列名は判定しない。ビューは、本文が読む物への所有者の権限も同じ基準で判定する（Issue #4693）。
+//! 判定順は `search_path` の参照ゲート → SCHEMA の USAGE → relation の権限 → ビューの本文の権限 → 元の誤り。relation の収集は
+//! 成功時のゲートと同じ [`gate_targets`] を使う。成功した文はここを通らない。
 //!
 //! 同じ Tx で作った relation が ACL の読み取り元に無い場合は、成功した文のゲートと同じ `42P01` を返す。
 
@@ -16,10 +17,11 @@ use crate::sql::allowlist::SqlSurfaceError;
 use crate::sql::lexer::Token;
 use crate::sql::mode::SessionState;
 use crate::sql::privilege_gate::read::{
-    gate_targets, gate_targets_of, relation_grant_absences, AclSource, GateTargets, ParsedScope,
-    MAX_READ_RELATION_REFS,
+    gate_targets, gate_targets_of, relation_grant_absences, require_any_on_view_bodies, AclSource,
+    GateTargets, ParsedScope, MAX_READ_RELATION_REFS,
 };
 use crate::sql::privilege_gate::Principal;
+use crate::sql::temp_catalog::ExpandedView;
 
 /// 名前解決を終えた後に失敗した解析の記録。
 pub(crate) struct FailedParse {
@@ -27,6 +29,8 @@ pub(crate) struct FailedParse {
     pub(crate) tokens: Vec<Token>,
     /// 解析が失敗するまでに直接解決した relation。
     pub(crate) recorded: Vec<String>,
+    /// 解析が失敗するまでに展開したビューの定義（内側のビューを含む）。
+    pub(crate) expanded: Vec<ExpandedView>,
     /// `$n` の型の推論が列の型を引いた名前（実在しない名前も含む）。誤りがこの表の型で変わりうる。
     pub(crate) inferred: Vec<String>,
     /// 関係のカタログを 1 度も引かずに失敗したか。真なら、元の誤りは文の字句だけで決まる。
@@ -43,6 +47,7 @@ impl FailedParse {
         Self {
             tokens: prepared.tokens.to_vec(),
             recorded: prepared.parsed_relations.to_vec(),
+            expanded: prepared.expanded_views.to_vec(),
             inferred: Vec::new(),
             text_only: false,
             path_error: None,
@@ -152,9 +157,9 @@ impl EngineCore {
                 AclSource::Snapshot(_) if failed.usage_resolved => Ok(()),
                 _ => self.require_usage(session, tenant, &failed.tokens, acl_src),
             };
-            match usage
-                .and_then(|()| self.require_relation_privilege(session, tenant, targets, acl_src))
-            {
+            match usage.and_then(|()| {
+                self.require_relation_privilege(session, tenant, targets, &failed.expanded, acl_src)
+            }) {
                 Ok(()) => {}
                 Err(e) if is_interrupt(&e) => return e,
                 Err(denied) => return path_error.unwrap_or(denied),
@@ -192,6 +197,7 @@ impl EngineCore {
         let failed = FailedParse {
             tokens,
             recorded: Vec::new(),
+            expanded: Vec::new(),
             inferred: Vec::new(),
             text_only: false,
             path_error: None,
@@ -207,7 +213,7 @@ impl EngineCore {
                 !shadowed
             });
         }
-        match self.require_any_grant(session, tenant, targets, acl_src) {
+        match self.require_any_grant(session, tenant, targets, &failed.expanded, acl_src) {
             Ok(()) if temporary => Err(crate::sql::temp_catalog::temp_table_unsupported()),
             Ok(()) | Err(SqlSurfaceError::UndefinedTable { .. }) => limit.map_or(Ok(false), Err),
             Err(SqlSurfaceError::RelationPermissionDenied) => Ok(true),
@@ -244,6 +250,7 @@ impl EngineCore {
                 let scope = ParsedScope {
                     acl_src,
                     parsed_relations: &direct,
+                    expanded: &failed.expanded,
                 };
                 gate_targets(&self.storage, session, &failed.tokens, scope)?
             }
@@ -257,7 +264,8 @@ impl EngineCore {
     }
 
     /// 簡易クエリの `COPY` の検証。失敗した場合は、拡張クエリの `COPY` の Parse と同じ判定を通してから誤りを返す。
-    /// `copy_tokens` は名前解決済みの字句列、`acl_src` は成功した場合の権限の判定と同じ読み取り元。
+    /// `copy_tokens` は名前解決済みの字句列、`acl_src` は成功した場合の権限の判定と同じ読み取り元。検証が展開したビューの定義も返す
+    /// （権限の要求に含める）。
     pub(super) fn validate_copy_gated(
         &self,
         session: &SessionState,
@@ -265,7 +273,7 @@ impl EngineCore {
         copy_tokens: &[Token],
         lookup: &impl crate::sql::allowlist::TableLookup,
         acl_src: AclSource<'_>,
-    ) -> Result<crate::sql::allowlist::CopyStatement, SqlSurfaceError> {
+    ) -> Result<(crate::sql::allowlist::CopyStatement, Vec<ExpandedView>), SqlSurfaceError> {
         let no_temp = crate::sql::temp_catalog::SessionTempCatalog::default();
         let hits = crate::sql::temp_catalog::RelationHits::default();
         let lookup = crate::sql::temp_catalog::SessionRelationLookup::new(
@@ -274,49 +282,59 @@ impl EngineCore {
             hits.temp_cell(),
         )
         .with_recorded_names(&hits);
-        crate::sql::allowlist::validate_copy_tokens(copy_tokens, &lookup, self.ledger_mode)
-            .map_err(|e| self.reclassify_matview_write_error(e))
-            .map_err(|e| {
-                if !needs_failed_parse_check(session) {
-                    return e;
-                }
-                let failed = FailedParse {
-                    tokens: copy_tokens.to_vec(),
-                    recorded: hits.recorded_names(),
-                    inferred: Vec::new(),
-                    text_only: !hits.consulted(),
-                    path_error: None,
-                    usage_resolved: true,
-                };
-                self.mask_failed_statement(session, Some(tenant), failed, acl_src.into(), e)
-            })
+        let stmt =
+            crate::sql::allowlist::validate_copy_tokens(copy_tokens, &lookup, self.ledger_mode)
+                .map_err(|e| self.reclassify_matview_write_error(e))
+                .map_err(|e| {
+                    if !needs_failed_parse_check(session) {
+                        return e;
+                    }
+                    let failed = FailedParse {
+                        tokens: copy_tokens.to_vec(),
+                        recorded: hits.recorded_names(),
+                        expanded: hits.expanded_views(),
+                        inferred: Vec::new(),
+                        text_only: !hits.consulted(),
+                        path_error: None,
+                        usage_resolved: true,
+                    };
+                    self.mask_failed_statement(session, Some(tenant), failed, acl_src.into(), e)
+                })?;
+        Ok((stmt, hits.expanded_views()))
     }
 
     /// 準備済み文の再解決・束縛の失敗に同じ判定を掛ける。参照先が消えた誤り（`42P01`）も、SCHEMA の USAGE と残っている
     /// 参照先の権限を先に見る。`points` は成功した文の判定と同じ時点で、先頭から順に判定する。
     /// 再解析の先で決まった拒否（`42501`）と文の中断は、`prepared` の参照先で判定し直さずそのまま返す。
+    /// `rebound` は、失敗した束縛が展開したビューの定義。準備のときの定義・カタログの今の定義と違っていても、誤りはその定義の
+    /// 列で決まるので、束縛が成功した文（`BoundSql::rebound`）と同じく一緒に判定する（Issue #4693）。
     pub(super) fn mask_failed_rebind(
         &self,
         session: &SessionState,
         prepared: &PreparedSql,
         points: AclPoints<'_>,
+        rebound: &[ExpandedView],
         original: SqlSurfaceError,
     ) -> SqlSurfaceError {
         if is_interrupt(&original) || is_denial(&original) {
             return original;
         }
+        let mut expanded = prepared.expanded_views.to_vec();
+        expanded.extend_from_slice(rebound);
         let tenant = session.resolution_tenant();
         for acl_src in points.iter() {
             // 準備済み文は、Parse の成功時に解析が解決した関係を持つ。
             let scope = ParsedScope {
                 acl_src,
                 parsed_relations: &prepared.parsed_relations,
+                expanded: &expanded,
             };
             let targets = || gate_targets(&self.storage, session, &prepared.tokens, scope);
             match self
                 .require_usage(session, tenant, &prepared.tokens, acl_src)
-                .and_then(|()| self.require_relation_privilege(session, tenant, targets, acl_src))
-            {
+                .and_then(|()| {
+                    self.require_relation_privilege(session, tenant, targets, &expanded, acl_src)
+                }) {
                 Ok(()) => {}
                 // 消えた参照先の名前の表し方は、段ごとの元の誤りに合わせる。資源の上限も、参照先が消えただけなら変えない。
                 Err(SqlSurfaceError::UndefinedTable { .. })
@@ -337,6 +355,7 @@ impl EngineCore {
         session: &SessionState,
         tenant: Option<&str>,
         targets: impl FnOnce() -> Result<GateTargets, SqlSurfaceError>,
+        expanded: &[ExpandedView],
         acl_src: AclSource<'_>,
     ) -> Result<(), SqlSurfaceError> {
         let Some(tenant) = tenant else {
@@ -348,16 +367,18 @@ impl EngineCore {
         let mut targets = targets()?;
         let temp = session.temp_tables();
         targets.names.retain(|n| !temp.contains(n));
-        self.require_any_grant(session, tenant, targets, acl_src)
+        self.require_any_grant(session, tenant, targets, expanded, acl_src)
     }
 
-    /// 集めた relation のどれかに権限を 1 つも持たなければ `42501`、どれにも当たらず消えた relation があれば `42P01`。
+    /// 集めた relation のどれかに権限を 1 つも持たなければ `42501`、どれにも当たらず消えた relation があれば `42P01`。どちらでも
+    /// なければ、ビューの本文が読む物への所有者の権限を同じ基準で判定する（`expanded` は解析が展開した定義）。
     /// 権限の照会の前後で中断（文の期限・Tx の時間の上限）を確かめる。過ぎていれば、元の誤りを返させずに中断を返す。
     fn require_any_grant(
         &self,
         session: &SessionState,
         tenant: &str,
         targets: GateTargets,
+        expanded: &[ExpandedView],
         acl_src: AclSource<'_>,
     ) -> Result<(), SqlSurfaceError> {
         let GateTargets {
@@ -390,12 +411,14 @@ impl EngineCore {
         if denied {
             return Err(SqlSurfaceError::RelationPermissionDenied);
         }
-        crate::interrupt::check_now()?;
-        missing.map_or(Ok(()), |name| {
-            Err(SqlSurfaceError::undefined_table(
+        if let Some(name) = missing {
+            crate::interrupt::check_now()?;
+            return Err(SqlSurfaceError::undefined_table(
                 crate::catalog::namespace::relation_name_part(name),
-            ))
-        })
+            ));
+        }
+        require_any_on_view_bodies(&self.storage, tenant, session, &names, expanded, acl_src)?;
+        crate::interrupt::check_now()
     }
 
     /// `tokens` が参照する SCHEMA の USAGE を `acl_src` の時点で確かめる（Parse の成功・失敗で共通）。
@@ -609,6 +632,7 @@ mod tests {
         if template.contains("{o}") {
             bad.push(fill(template, "k", "LIKE 'x'"));
             bad.push(fill(template, "k", "LIKE $1"));
+            bad.push(fill(template, "k", "NOT LIKE $1"));
             bad.push(fill(template, "nosuch", "= $1"));
         } else if !template.starts_with("UPDATE") {
             bad.push(fill(template, "k, k", ""));
@@ -635,6 +659,7 @@ mod tests {
         let scope = ParsedScope {
             acl_src: AclSource::Latest,
             parsed_relations: &prepared.parsed_relations,
+            expanded: &prepared.expanded_views,
         };
         let mut names = gate_targets(&core.storage, s, &prepared.tokens, scope)
             .expect("targets")
@@ -787,6 +812,39 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// 失敗した解析が展開したビューの定義も判定する（判定の前に作り直されていても、元の誤りはその定義の列で決まる）。
+    #[test]
+    fn the_body_expanded_by_the_failed_parse_is_judged() {
+        let (core, _g) = fixture("failed-parse-expanded");
+        let ctx = PolicyContext::with_visibilities(TENANT, [Visibility::Public]).expect("tenant");
+        let run = |sql: &str| {
+            core.execute_sql_in_session(&ctx, &mut session(1, true), sql)
+                .expect(sql);
+        };
+        // 所有者 `without_kb` は、`ka` には権限を持ち、`kb` には持たない。利用者は `without_ka`（ロール 2）。
+        run("ALTER VIEW kv OWNER TO without_kb");
+        let s = session(2, false);
+        let sql = "SELECT id FROM kv WHERE nosuch = 1";
+        let fail = || {
+            let trace = ParseTrace::default();
+            let parsed = core.parse_sql_prepared_in_session_inner(&s, sql, &[], None, None, &trace);
+            (trace, parsed.expect_err("fails"))
+        };
+        let judge = |(trace, e): (ParseTrace, SqlSurfaceError)| {
+            core.mask_failed_parse(&s, &trace, AclSource::Latest.into(), e)
+                .wire_code()
+        };
+        run("CREATE OR REPLACE VIEW kv AS SELECT id, s, k FROM kb");
+        let stale = fail();
+        assert_eq!(judge(fail()), "42501");
+        run("CREATE OR REPLACE VIEW kv AS SELECT id, s, k FROM ka");
+        assert_eq!(judge(stale), "42501");
+        let current = fail();
+        let original = current.1.wire_code();
+        assert_eq!(judge(current), original);
+        assert_ne!(original, "42501");
     }
 
     /// 無い関係だけを参照する文は、権限の無いロールにも所有者と同じ誤りを返す。実在して権限の無い関係は、無い関係を一緒に書いても

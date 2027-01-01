@@ -8,7 +8,9 @@
 //! - `tenant::WriteTarget::with_txn`: txn の冒頭で [`verify_in_txn`] を呼び、書き換え時点の
 //!   ビュー連鎖・基表スキーマの指紋と同一 txn の最新カタログを照合する。不一致なら書き込み前に
 //!   中断し（並行 DDL に対する TOCTOU 回避。`CREATE OR REPLACE VIEW` の指紋照合と同じ型）、
-//!   [`ViewWriteScope::mismatched`] が真になって呼び出し元が書き換えからやり直す。
+//!   [`ViewWriteScope::mismatched`] が真になって呼び出し元が書き換えからやり直す。続けて、ビューと本文の表の権限も
+//!   同じ txn の状態で判定する（[`ViewWriteScope::require_privilege`]。SQL-40・Issue #4693）。この txn の占有を取った直後に
+//!   同じ要求を判定済みの文だけは省く（`sql::privilege_gate::writer_recheck`）。
 //! - `recovery::ledger::record_in_txn_accepting`: 台帳の内容ハッシュへビュー名のドメインを被せる
 //!   ([`current_view_name`])。ビュー経由の文と基表への直接の文を同じ `operation_id` で取り違えた
 //!   再送を内容不一致（`22023`）として検出する。台帳のキーは基表名のまま。
@@ -25,6 +27,8 @@ use std::rc::Rc;
 
 use crate::catalog::CatalogError;
 use crate::sql::allowlist::WherePredicate;
+use crate::sql::privilege_gate::write::RelationPrivilegeRecheck;
+use crate::sql::view_write_dispatch::ViewWriteCommand;
 
 /// 振り分け時に「INSTEAD OF トリガ無し」と判定した前提（書き込みテナント・イベント）。書き込み txn の
 /// 冒頭で同じ前提を照合し、判定後に commit した並行 `CREATE TRIGGER` を検出する（Issue #3193。
@@ -32,14 +36,14 @@ use crate::sql::allowlist::WherePredicate;
 #[derive(Clone)]
 pub(crate) struct InsteadOfGuard {
     tenant: String,
-    event: u8,
+    command: ViewWriteCommand,
 }
 
 impl InsteadOfGuard {
-    pub(crate) fn new(tenant: &str, event: u8) -> Self {
+    pub(crate) fn new(tenant: &str, command: ViewWriteCommand) -> Self {
         Self {
             tenant: tenant.to_string(),
-            event,
+            command,
         }
     }
 }
@@ -48,6 +52,8 @@ impl InsteadOfGuard {
 struct Active {
     instead_of_guard: Option<InsteadOfGuard>,
     trigger_appeared: Rc<Cell<bool>>,
+    privilege: Option<RelationPrivilegeRecheck>,
+    denied: Rc<Cell<bool>>,
     view_name: String,
     fingerprint: Vec<u8>,
     mismatch: Rc<Cell<bool>>,
@@ -66,6 +72,7 @@ pub(crate) struct ViewWriteScope {
     prev: Option<Active>,
     mismatch: Rc<Cell<bool>>,
     trigger_appeared: Rc<Cell<bool>>,
+    denied: Rc<Cell<bool>>,
 }
 
 impl ViewWriteScope {
@@ -86,9 +93,12 @@ impl ViewWriteScope {
     ) -> Self {
         let mismatch = Rc::new(Cell::new(false));
         let trigger_appeared = Rc::new(Cell::new(false));
+        let denied = Rc::new(Cell::new(false));
         let active = Active {
             instead_of_guard: None,
             trigger_appeared: Rc::clone(&trigger_appeared),
+            privilege: None,
+            denied: Rc::clone(&denied),
             view_name: view_name.to_string(),
             fingerprint,
             mismatch: Rc::clone(&mismatch),
@@ -100,7 +110,22 @@ impl ViewWriteScope {
             prev,
             mismatch,
             trigger_appeared,
+            denied,
         }
+    }
+
+    /// 書き込み txn の冒頭で、ビューとその本文の表への権限を判定させる（最初に文を受理したときの判定の結果には頼らない）。
+    pub(crate) fn require_privilege(&self, recheck: RelationPrivilegeRecheck) {
+        CURRENT.with(|c| {
+            if let Some(a) = c.borrow_mut().as_mut() {
+                a.privilege = Some(recheck);
+            }
+        });
+    }
+
+    /// 区間中の判定が、権限の不足で書き込みを止めたか。
+    pub(crate) fn denied(&self) -> bool {
+        self.denied.get()
     }
 
     /// 書き込み txn の冒頭で、`guard` のイベントの INSTEAD OF トリガが無いことを照合させる。
@@ -162,17 +187,21 @@ pub(crate) fn current_view_checks(table_name: &str) -> Option<Rc<Vec<Vec<WherePr
 /// [`CatalogError::ViewDefinitionChanged`] を返す（書き込み前のため副作用はゼロ）。
 /// 指紋の再計算に失敗した場合もそのまま返し、「一致」側へは倒さない（fail-closed）。
 pub(crate) fn verify_in_txn(write_txn: &redb::WriteTransaction) -> Result<(), CatalogError> {
-    let Some((view_name, expected, mismatch, guard, appeared)) = CURRENT.with(|c| {
-        c.borrow().as_ref().map(|a| {
-            (
-                a.view_name.clone(),
-                a.fingerprint.clone(),
-                Rc::clone(&a.mismatch),
-                a.instead_of_guard.clone(),
-                Rc::clone(&a.trigger_appeared),
-            )
+    let Some((view_name, expected, mismatch, guard, appeared, privilege, denied)) =
+        CURRENT.with(|c| {
+            c.borrow().as_ref().map(|a| {
+                (
+                    a.view_name.clone(),
+                    a.fingerprint.clone(),
+                    Rc::clone(&a.mismatch),
+                    a.instead_of_guard.clone(),
+                    Rc::clone(&a.trigger_appeared),
+                    a.privilege.clone(),
+                    Rc::clone(&a.denied),
+                )
+            })
         })
-    }) else {
+    else {
         return Ok(());
     };
     let actual = crate::catalog::view_write_fingerprint_in_txn(write_txn, &view_name)?;
@@ -180,19 +209,65 @@ pub(crate) fn verify_in_txn(write_txn: &redb::WriteTransaction) -> Result<(), Ca
         mismatch.set(true);
         return Err(CatalogError::ViewDefinitionChanged(view_name));
     }
-    if let Some(g) = guard {
+    if let Some(g) = &guard {
         // 読み取りに失敗したときは「無し」側へ倒さず、そのまま返す（fail-closed）。
-        let defs = crate::catalog::trigger::list_triggers_in_txn(write_txn, &g.tenant, &view_name)?;
-        if defs.iter().any(|t| {
-            t.timing == crate::catalog::trigger::TriggerTiming::InsteadOf
-                && t.level == crate::catalog::trigger::TriggerLevel::Row
-                && t.events.contains(g.event)
-        }) {
+        if (g.command).is_replaced_in(write_txn, &g.tenant, &view_name)? {
             appeared.set(true);
             return Err(CatalogError::ViewDefinitionChanged(view_name));
         }
     }
+    // この txn を開いた占有の直後に、文の要求として同じ判定を済ませていれば省く。それ以外の経路は、ここで判定する。
+    // トリガーに置き換わる文として判定した要求は、置き換わらないと上で確かめたコマンドのものだけを使う。
+    let direct = guard.map(|g| g.command);
+    if let Some(p) = privilege.filter(|p| !p.judged_since_acquired(&view_name, direct)) {
+        // 照会の失敗も拒否に倒す（fail-closed）。
+        if p.check_in_txn(write_txn, std::slice::from_ref(&view_name))
+            .is_err()
+        {
+            denied.set(true);
+            return Err(CatalogError::ViewDefinitionChanged(view_name));
+        }
+    }
     Ok(())
+}
+
+/// ビュー経由の書き込みの、書く時点で確かめる権限（[`crate::core::EngineCore`] の `run_view_write` の引数）。
+#[derive(Clone)]
+pub(crate) struct ViewWritePrivilege<'w> {
+    /// 判定する要求。`None` は権限を判定しない主体（未束縛）。
+    pub(crate) recheck: Option<RelationPrivilegeRecheck>,
+    /// 文が書き込みに使う、取得済みの write txn。`None`（自動コミット）は、書き換えに使うスナップショットで先に判定する。
+    pub(crate) held: Option<&'w redb::WriteTransaction>,
+}
+
+impl ViewWritePrivilege<'_> {
+    /// 書き換え・基表の読み取りの前の判定。取得済みの write txn があればその状態で判定し、これが書く時点の判定になる。無ければ
+    /// 書き込み txn の冒頭の判定（[`verify_in_txn`]）とは別に、途中のエラーで本文の表の状態を見せないために行う。
+    pub(crate) fn check_before(
+        &self,
+        src: &ViewWriteSrc<'_>,
+        view_name: &str,
+    ) -> std::result::Result<(), SqlSurfaceError> {
+        match (self.held, src) {
+            (Some(w), _) => self.check(w, view_name),
+            (None, ViewWriteSrc::Snapshot(s)) => self.check(s.source(), view_name),
+            (None, ViewWriteSrc::Writer(s)) => self.check(s.source(), view_name),
+        }
+    }
+
+    /// `src` の状態で判定する。照会の失敗も拒否に倒す（fail-closed）。
+    pub(crate) fn check<R: crate::storage::read_source::ReadSource>(
+        &self,
+        src: &R,
+        view_name: &str,
+    ) -> std::result::Result<(), SqlSurfaceError> {
+        let Some(recheck) = &self.recheck else {
+            return Ok(());
+        };
+        recheck
+            .check_in_txn(src, &[view_name.to_string()])
+            .map_err(|()| SqlSurfaceError::RelationPermissionDenied)
+    }
 }
 
 /// ビュー書き込みの読み取り源。確定済みの read スナップショットか、DDL 済みの Tx の共有 write txn。

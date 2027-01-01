@@ -692,6 +692,7 @@ fn roles_and_privileges_round_trip_to_an_identical_dump() {
         "RESTORE ROLE \"alice\" LEGACY PASSWORD",
         "RESTORE MEMBERSHIP",
         "RESTORE OWNER TABLE \"tab\" TO \"alice\"",
+        "RESTORE OWNER TABLE \"vw\" TO \"alice\"",
         "RESTORE OWNER SCHEMA \"s1\" TO \"alice\"",
         "RESTORE ACL TABLE \"tab\" TO \"writer\" BY \"reader\" PRIVILEGES SELECT",
         "RESTORE ACL COLUMN \"tab\" \"b\" TO PUBLIC BY \"alice\" PRIVILEGES UPDATE",
@@ -713,6 +714,45 @@ fn roles_and_privileges_round_trip_to_an_identical_dump() {
     };
     assert!(c.initial_privileges.all_object_privileges && c.initial_privileges.ddl);
     assert!(c.bootstrapped);
+}
+
+/// ビューの所有者は復元の後も同じで、本文の表の権限をその所有者で判定する（Issue #4693）。
+#[test]
+fn a_restored_view_is_still_judged_as_its_owner() {
+    let p1 = unique_db_path("dump-view-owner-src");
+    let _g1 = CleanupGuard(p1.clone());
+    let p2 = unique_db_path("dump-view-owner-dst");
+    let _g2 = CleanupGuard(p2.clone());
+    let src = open_core(&p1);
+    populate_access(&src, "tenant-a");
+    let mut alice = bound_session(&src, "tenant-a", "alice", true);
+    for sql in [
+        "CREATE TABLE shut (a INTEGER)",
+        "CREATE VIEW moved AS SELECT a FROM shut",
+        "GRANT SELECT ON moved TO bob",
+        "ALTER VIEW moved OWNER TO reader",
+    ] {
+        run_as(&src, "tenant-a", &mut alice, sql);
+    }
+    let dst = open_core(&p2);
+    replay(&dst, "tenant-a", &dump_text(&src, "tenant-a"));
+    for core in [&src, &dst] {
+        let mut alice = bound_session(core, "tenant-a", "alice", true);
+        let mut bob = bound_session(core, "tenant-a", "bob", false);
+        let mut read = || {
+            core.execute_sql_in_session(&ctx("tenant-a"), &mut bob, "SELECT a FROM moved")
+                .map(|_| "ok")
+                .map_err(|e| e.wire_code().to_string())
+        };
+        assert_eq!(read(), Err("42501".to_string()));
+        run_as(
+            core,
+            "tenant-a",
+            &mut alice,
+            "GRANT SELECT ON shut TO reader",
+        );
+        assert_eq!(read(), Ok("ok"));
+    }
 }
 
 /// 実体化印（関数 ACL・既定権限）は対応する ACL 行より必ず先に出力される（Issue #3096。

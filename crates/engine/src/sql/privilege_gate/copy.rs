@@ -1,6 +1,6 @@
 //! `COPY` 文の権限検査（SQL-40・Issue #1969。経路一覧は `docs/design/privilege-check-paths.md`）。
 //!
-//! 共通ゲート（[`super::check`]）と ACL の照会点（[`super::read::require_relations_bits`]）を再利用し、
+//! 共通ゲート（[`super::check`]）と ACL の照会点（[`super::read::require_expanded_relations`]）を再利用し、
 //! COPY 専用の判定ロジックは持たない（第 2 の判定点を作らない）。呼び出し元は `core.rs` の
 //! `begin_copy*`（簡易クエリ・明示 Tx。検証済みの構文木と名前解決済みトークンを渡す）と
 //! `core/temp_route.rs` の拡張クエリ入口（Parse・Bind・Describe）。
@@ -9,10 +9,10 @@
 //! - `COPY ... FROM STDIN` は対象表への INSERT、`COPY ... TO STDOUT` は読む relation への SELECT を要求する。
 //! - `FROM STDIN` 形はトークン走査をしない（`STDIN` を relation と誤認しないため）。対象表は構文木から取る。
 //! - `TO` 形はトークン走査の参照先に `inner.table_name()` を加える（テーブル形は `FROM` を持たないため）。
-//! - 現在ロール未束縛・運用者権限のセッションは何もしない（従来と同一）。`Some(0)` は拒否する。
+//! - 現在ロール未束縛のセッションは何もしない。所有者相当のセッションは、読むビューの本文だけを判定する。`Some(0)` は拒否する。
 //! - 一時表（セッションの所有物）は呼び出し元が本ゲートの手前で分岐するので対象外。
 //! - ACL は明示 Tx では `BEGIN` 時のスナップショットで照会し（`acl_src`）、検証済みの対象表が照会で
-//!   見つからなければ `42P01` で拒否する（`read.rs` の `require_relations_bits` の規則をそのまま使う）。
+//!   見つからなければ `42P01` で拒否する（`read.rs` の `require_expanded_relations` の規則をそのまま使う）。
 //! - 列単位の付与（Issue #2083。`columns.rs`）: `FROM` は列リストの列への INSERT、`TO` のテーブル形は列リスト
 //!   （省略時は全列）への SELECT、問い合わせ形は単一 relation なら名指しした列への SELECT（それ以外は全列）。
 //!   従来方式の表の疑似列 `id`（`FROM` の列リスト省略時は全列扱いで含む）は表単位でしか満たせない。
@@ -22,12 +22,13 @@ use crate::catalog::privilege::{PRIV_INSERT, PRIV_SELECT};
 use crate::sql::allowlist::{CopyStatement, CopyToSource, Projection, SqlSurfaceError};
 use crate::sql::lexer::Token;
 use crate::sql::mode::SessionState;
+use crate::sql::temp_catalog::ExpandedView;
 use crate::storage::Storage;
 
 use super::columns::{ColumnSpec, Want};
-use super::read::require_relations_bits;
-use super::writer_recheck::RecordedRequirement;
-use super::{check, Principal, PrivilegeTarget};
+use super::read::{require_expanded_relations, settled_without_acl, ParsedScope};
+use super::writer_recheck::{Evaluated, RecordedRequirement};
+use super::Principal;
 
 /// COPY 文が要求する権限ビット（From は INSERT、To は SELECT）。
 pub(crate) fn copy_required_bits(stmt: &CopyStatement) -> u16 {
@@ -51,7 +52,8 @@ pub(crate) fn copy_from_columns(columns: &[String]) -> ColumnSpec {
 
 /// COPY 文の対象 relation に必要な権限があるかを判定する（不足は `42501`）。`resolved_tokens` は
 /// 名前解決済みの字句列。呼び出し元は構文検証（`42601`）と名前解決（`42P01`／`3F000`）の後に呼ぶ。
-/// 判定した要求を返す（占有の後に判定し直すため。判定しない主体は `None`）。
+/// 判定した要求を返す（占有の後に判定し直すため。判定しない主体は `None`）。`expanded` は、検証が展開した
+/// ビューの定義で、判定と要求に含める。
 pub(crate) fn require_copy_privileges(
     storage: &Storage,
     tenant: &str,
@@ -59,18 +61,12 @@ pub(crate) fn require_copy_privileges(
     stmt: &CopyStatement,
     resolved_tokens: &[Token],
     acl_src: super::read::AclSource<'_>,
+    expanded: &[ExpandedView],
 ) -> Result<Option<RecordedRequirement>, SqlSurfaceError> {
     let required_bits = copy_required_bits(stmt);
     let principal = Principal::from_session(session);
-    if !principal.needs_acl_lookup() {
-        return check(
-            &principal,
-            PrivilegeTarget::Relation {
-                required_bits,
-                granted_bits: 0,
-            },
-        )
-        .map(|_| None);
+    if settled_without_acl(&principal, required_bits)? {
+        return Ok(None);
     }
     // 構文検証（`validate_copy_tokens`）がカタログで実在を確認した対象表と、問い合わせ形の中の部分クエリが直接参照する表。
     // ACL の照会で見つからなければ、検証後に DROP された参照先として拒否する（fail-closed。SELECT・DML ゲートと同じ規則）。
@@ -81,9 +77,10 @@ pub(crate) fn require_copy_privileges(
                 storage,
                 session,
                 resolved_tokens,
-                super::read::ParsedScope {
+                ParsedScope {
                     acl_src,
                     parsed_relations: &[v.inner.table_name().to_string()],
+                    expanded,
                 },
             )?;
             (
@@ -120,20 +117,26 @@ pub(crate) fn require_copy_privileges(
             }
         }
     }
-    require_relations_bits(
+    require_expanded_relations(
         storage,
         tenant,
         &principal,
         &wants,
         resolved_tokens,
-        acl_src,
-        &verified,
+        ParsedScope {
+            acl_src,
+            parsed_relations: &verified,
+            expanded,
+        },
     )?;
     Ok(RecordedRequirement::new(
         principal,
         tenant,
-        wants,
-        std::sync::Arc::new(resolved_tokens.to_vec()),
-        verified,
+        Evaluated {
+            wants,
+            tokens: std::sync::Arc::new(resolved_tokens.to_vec()),
+            parsed_relations: verified,
+            expanded: expanded.to_vec(),
+        },
     ))
 }

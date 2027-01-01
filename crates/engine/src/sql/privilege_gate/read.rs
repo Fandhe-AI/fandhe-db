@@ -7,11 +7,13 @@
 //! 呼び出し元: `core::EngineCore` の `execute_sql_in_session`・`execute_sql_in_txn`（構文解析の成功直後）、
 //! `core/plpgsql_host`、`core/temp_route` の拡張クエリ、HTTP 表層の bound 読み取り API。
 //!
-//! - 現在ロール未束縛、または運用者権限のセッションは、トークン走査も ACL の照会もしない。
+//! - 現在ロール未束縛のセッションは、トークン走査も ACL の照会もしない。所有者相当（運用者権限・初期ロール）のセッションは、
+//!   ACL を引かず、ビューの本文だけを判定する。
 //! - 判定の順序は「名前解決 `42P01`／`3F000` → 権限 `42501`」。解析が失敗した文は `core::failed_parse_gate` が、同じ
 //!   収集（[`gate_targets`]）で権限を先に判定してから元の誤り（`42601` を含む）を返す。参照先の収集は構文解析成功後に、
 //!   名前解決器で修飾を解決したトークン列に対して行う（他テナントの SCHEMA 配下の表は不在と同じ応答になる）。
-//! - ビュー・matview は、利用者に対してはそれ自身の SELECT だけを判定する（基底表はビュー所有者の権限で読む扱い）。
+//! - ビュー・matview は、利用者に対してはそれ自身の SELECT だけを判定する。ビューの本文が読む表は、ビューの所有者の権限で
+//!   判定する（[`super::view_body`]。matview は計算済みの行を読むだけなので、作成と `REFRESH` のときに判定する）。
 //! - カタログで relation として引けない名前は検査しない。ただし構文解析が実在を確認した名前（`RelationHits`。
 //!   ビュー展開前のビュー自身を含む）が ACL 照会時に見つからない場合は、解析後に DROP された参照先として拒否する
 //!   （どの経路でも同じ。余分な検査は拒否側にだけ倒れる）。
@@ -21,7 +23,8 @@
 //!   JOIN・サブクエリ・CTE・集合演算・`*` 等は全列、ビューは表単位、行ロック句の `UPDATE` は「いずれかの列」を要求する。
 
 use crate::catalog::privilege::{
-    relation_grants_in_txn, relation_shape_in_txn, RelationShape, PRIV_SELECT, PRIV_UPDATE,
+    relation_grants_in_txn, relation_grants_needed_in_txn, relation_shape_in_txn, RelationShape,
+    PRIV_SELECT, PRIV_UPDATE,
 };
 use crate::core::ParsedSql;
 use crate::sql::allowlist::{SqlSurfaceError, Statement};
@@ -29,12 +32,13 @@ use crate::sql::cursor::CursorStatement;
 use crate::sql::lexer::Token;
 use crate::sql::mode::SessionState;
 use crate::sql::relation_name::SchemaResolver;
+use crate::sql::temp_catalog::ExpandedView;
 use crate::storage::Storage;
 
 use std::sync::Arc;
 
 use super::columns::{self, ColumnSpec, Want};
-use super::writer_recheck::RecordedRequirement;
+use super::writer_recheck::{Evaluated, RecordedRequirement};
 use super::{check, Principal, PrivilegeTarget};
 
 /// 1 文が参照できる relation 名の上限（重複除去後。ACL の照会より前に検査する）。
@@ -205,6 +209,25 @@ pub(crate) fn classify_statement(s: &Statement) -> ReadRequirement {
     }
 }
 
+/// ACL を引かずに判定が終わる主体か。所有者相当の主体は、参照する表・ビュー自身の判定はここで終わるが、ビューの本文の判定が
+/// 残るので偽を返す。決まらない主体（ロール ID 0）はここで拒否する。
+pub(super) fn settled_without_acl(
+    principal: &Principal,
+    required_bits: u16,
+) -> Result<bool, SqlSurfaceError> {
+    if principal.needs_acl_lookup() {
+        return Ok(false);
+    }
+    check(
+        principal,
+        PrivilegeTarget::Relation {
+            required_bits,
+            granted_bits: 0,
+        },
+    )?;
+    Ok(principal.current_role_id().is_none())
+}
+
 /// ゲートが走査する、1 文の字句列。名前の解決は最初に要るときに 1 回だけ行い、判定と、占有の後の判定の要求が共有する。
 pub(crate) struct GateTokens<'r> {
     /// 構文解析へ渡した字句列（名前解決前）。解決すると空になる。
@@ -236,7 +259,7 @@ impl<'r> GateTokens<'r> {
 
 /// 文が参照する relation に `requirement` の権限があるかを判定する（権限不足は `42501`）。
 ///
-/// `tokens` は構文解析へ渡した字句列（名前解決前）。呼び出し元は構文解析の成功後に呼ぶ。現在ロール未束縛・運用者権限のセッションは何もしない。
+/// `tokens` は構文解析へ渡した字句列（名前解決前）。呼び出し元は構文解析の成功後に呼ぶ。現在ロール未束縛のセッションは何もしない。
 /// 判定した要求を返す（占有の後に判定し直すため。判定しない主体・文は `None`）。
 pub(crate) fn require_read_privileges(
     storage: &Storage,
@@ -250,16 +273,8 @@ pub(crate) fn require_read_privileges(
         return Ok(None);
     };
     let principal = Principal::from_session(session);
-    if !principal.needs_acl_lookup() {
-        // 結果が ACL に依存しない主体（未束縛・運用者権限）。`Some(0)` の拒否だけがここで決まる。
-        return check(
-            &principal,
-            PrivilegeTarget::Relation {
-                required_bits,
-                granted_bits: 0,
-            },
-        )
-        .map(|_| None);
+    if settled_without_acl(&principal, required_bits)? {
+        return Ok(None);
     }
     let resolved = tokens.resolved()?;
     let GateTargets {
@@ -267,21 +282,26 @@ pub(crate) fn require_read_privileges(
         parsed_relations,
     } = gate_targets(storage, session, &resolved, snapshot)?;
     let wants = read_wants(requirement, &names);
-    require_relations_bits(
+    require_expanded_relations(
         storage,
         tenant,
         &principal,
         &wants,
         &resolved,
-        snapshot.acl_src,
-        &parsed_relations,
+        ParsedScope {
+            parsed_relations: &parsed_relations,
+            ..snapshot
+        },
     )?;
     Ok(RecordedRequirement::new(
         principal,
         tenant,
-        wants,
-        resolved,
-        parsed_relations,
+        Evaluated {
+            wants,
+            tokens: resolved,
+            parsed_relations,
+            expanded: snapshot.expanded.to_vec(),
+        },
     ))
 }
 
@@ -299,28 +319,23 @@ pub(crate) fn require_read_privileges_resolved(
         return Ok(());
     };
     let principal = Principal::from_session(session);
-    if !principal.needs_acl_lookup() {
-        return check(
-            &principal,
-            PrivilegeTarget::Relation {
-                required_bits,
-                granted_bits: 0,
-            },
-        )
-        .map(|_| ());
+    if settled_without_acl(&principal, required_bits)? {
+        return Ok(());
     }
     let GateTargets {
         names,
         parsed_relations,
     } = gate_targets(storage, session, resolved_tokens, scope)?;
-    require_relations_bits(
+    require_expanded_relations(
         storage,
         tenant,
         &principal,
         &read_wants(requirement, &names),
         resolved_tokens,
-        scope.acl_src,
-        &parsed_relations,
+        ParsedScope {
+            parsed_relations: &parsed_relations,
+            ..scope
+        },
     )
 }
 
@@ -507,26 +522,15 @@ pub(crate) fn require_read_privileges_declared_in_txn<
         })?;
     }
     if let Some(required_bits) = requirement.bits() {
-        if principal.needs_acl_lookup() {
-            if !eval_names.is_empty() {
-                evaluate_in_txn(
-                    &principal,
-                    src,
-                    tenant,
-                    &eval_names,
-                    &wants,
-                    resolved_tokens,
-                    parsed_relations,
-                )?;
-            }
-        } else {
-            // 結果が ACL に依存しない主体（未束縛・運用者権限）。`Some(0)` の拒否だけがここで決まる。
-            check(
+        if !settled_without_acl(&principal, required_bits)? && !eval_names.is_empty() {
+            evaluate_in_txn(
                 &principal,
-                PrivilegeTarget::Relation {
-                    required_bits,
-                    granted_bits: 0,
-                },
+                src,
+                tenant,
+                &eval_names,
+                &wants,
+                resolved_tokens,
+                parsed_relations,
             )?;
         }
     }
@@ -649,6 +653,8 @@ pub(crate) struct ParsedScope<'a> {
     pub(crate) acl_src: AclSource<'a>,
     /// 構文解析がカタログで実在を確認した relation 名（ビュー展開前のビュー自身を含む）。
     pub(crate) parsed_relations: &'a [String],
+    /// 構文解析が展開したビューの定義（[`super::view_body`] が、カタログの今の定義と違えば両方を判定するために使う）。
+    pub(crate) expanded: &'a [ExpandedView],
 }
 
 /// 最上位の解析が解決した名前（`scope`）に、実行の段で解析される問い合わせが直接参照する表の名前を足す
@@ -762,25 +768,36 @@ pub(super) fn require_relations_bits(
     acl_src: AclSource<'_>,
     parsed_relations: &[String],
 ) -> Result<(), SqlSurfaceError> {
-    let mut names: Vec<String> = Vec::new();
-    for w in wants {
-        if !names.contains(&w.relation) {
-            names.push(w.relation.clone());
-        }
-        if names.len() > MAX_READ_RELATION_REFS {
-            return Err(SqlSurfaceError::payload_too_large(
-                "too many relation references",
-            ));
-        }
-    }
-    if names.is_empty() {
+    let scope = ParsedScope {
+        acl_src,
+        parsed_relations,
+        expanded: &[],
+    };
+    require_expanded_relations(storage, tenant, principal, wants, tokens, scope)
+}
+
+/// [`require_relations_bits`] の、解析が展開したビューの定義（`scope.expanded`）を使う版。
+pub(super) fn require_expanded_relations(
+    storage: &Storage,
+    tenant: &str,
+    principal: &Principal,
+    wants: &[Want],
+    tokens: &[Token],
+    scope: ParsedScope<'_>,
+) -> Result<(), SqlSurfaceError> {
+    let ParsedScope {
+        acl_src,
+        parsed_relations,
+        expanded,
+    } = scope;
+    let names = acl_names(principal, wants)?;
+    if wants.is_empty() {
         return Ok(());
     }
-    columns::check_explicit_count(wants)?;
     // 明示 Tx（BEGIN 時のスナップショットで解析・実行する経路）では、ACL と relation の存在確認も同じ
     // スナップショットで引く（BEGIN 後に別セッションが DROP した表を旧スナップショットで読ませない）。
     match acl_src {
-        AclSource::Snapshot(snap) => evaluate_in_txn(
+        AclSource::Snapshot(snap) => evaluate_expanded_in_txn(
             principal,
             snap,
             tenant,
@@ -788,16 +805,16 @@ pub(super) fn require_relations_bits(
             wants,
             tokens,
             parsed_relations,
+            expanded,
         ),
         AclSource::WriterGuarded(w) => {
-            reject_names_created_in_txn(
-                storage,
-                tenant,
-                principal.current_role_id().unwrap_or(0),
-                &names,
-                parsed_relations,
-            )?;
-            evaluate_in_txn(
+            if let Some(role) = principal
+                .current_role_id()
+                .filter(|_| principal.needs_acl_lookup())
+            {
+                reject_names_created_in_txn(storage, tenant, role, &names, parsed_relations)?;
+            }
+            evaluate_expanded_in_txn(
                 principal,
                 w,
                 tenant,
@@ -805,10 +822,11 @@ pub(super) fn require_relations_bits(
                 wants,
                 tokens,
                 parsed_relations,
+                expanded,
             )
         }
         // 失敗・不在でも `Latest` へ落とさない（fail-closed）。
-        AclSource::Writer(w) => evaluate_in_txn(
+        AclSource::Writer(w) => evaluate_expanded_in_txn(
             principal,
             w,
             tenant,
@@ -816,6 +834,7 @@ pub(super) fn require_relations_bits(
             wants,
             tokens,
             parsed_relations,
+            expanded,
         ),
         AclSource::Latest => {
             use redb::ReadableDatabase;
@@ -823,7 +842,7 @@ pub(super) fn require_relations_bits(
                 .db()
                 .begin_read()
                 .map_err(|e| crate::catalog::table_lookup_error(e.into()))?;
-            evaluate_in_txn(
+            evaluate_expanded_in_txn(
                 principal,
                 &rt,
                 tenant,
@@ -831,14 +850,26 @@ pub(super) fn require_relations_bits(
                 wants,
                 tokens,
                 parsed_relations,
+                expanded,
             )
         }
     }
 }
 
+/// ACL を照会する relation 名（件数・列数の上限を検査する）。ACL を引かない主体は空で、参照の数も制限しない（1 件ごとの照会は
+/// ビューの有無だけ）。
+fn acl_names(principal: &Principal, wants: &[Want]) -> Result<Vec<String>, SqlSurfaceError> {
+    if !principal.needs_acl_lookup() {
+        return Ok(Vec::new());
+    }
+    let names = recorded_relation_names(wants)?;
+    columns::check_explicit_count(wants)?;
+    Ok(names)
+}
+
 /// 同一スナップショット `src` での ACL の取得と、`wants` の判定（読み取り・書き込み・COPY・分割実行の
-/// チャンク再判定が共有する）。表単位のビットで満たせる要求は列を見ない（高速経路）。満たせない列で
-/// 満たせるビットだけ、relation の形を引いて列の仕様を解決し、列単位の付与で判定する。
+/// チャンク再判定が共有する）。参照する表・ビュー自身を実行者の権限で判定し、続けてビューの本文を所有者の権限で判定する
+/// （[`super::view_body`]）。未束縛の主体は判定しない。所有者相当の主体は本文だけを判定する。
 pub(super) fn evaluate_in_txn<R: crate::storage::read_source::ReadSource>(
     principal: &Principal,
     src: &R,
@@ -848,8 +879,63 @@ pub(super) fn evaluate_in_txn<R: crate::storage::read_source::ReadSource>(
     tokens: &[Token],
     parsed_relations: &[String],
 ) -> Result<(), SqlSurfaceError> {
+    evaluate_expanded_in_txn(
+        principal,
+        src,
+        tenant,
+        names,
+        wants,
+        tokens,
+        parsed_relations,
+        &[],
+    )
+}
+
+/// [`evaluate_in_txn`] の、解析が展開したビューの定義 `expanded` を使う版。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn evaluate_expanded_in_txn<R: crate::storage::read_source::ReadSource>(
+    principal: &Principal,
+    src: &R,
+    tenant: &str,
+    names: &[String],
+    wants: &[Want],
+    tokens: &[Token],
+    parsed_relations: &[String],
+    expanded: &[ExpandedView],
+) -> Result<(), SqlSurfaceError> {
+    if principal.needs_acl_lookup() {
+        judge_in_txn(
+            principal,
+            src,
+            tenant,
+            names,
+            wants,
+            tokens,
+            parsed_relations,
+        )?;
+    }
+    super::view_body::require_view_bodies(principal, src, tenant, wants, expanded)
+}
+
+/// 参照する表・ビュー自身の判定。表単位のビットで満たせる要求は列を見ない（高速経路）。満たせない列で
+/// 満たせるビットだけ、relation の形を引いて列の仕様を解決し、列単位の付与で判定する。
+pub(super) fn judge_in_txn<R: crate::storage::read_source::ReadSource>(
+    principal: &Principal,
+    src: &R,
+    tenant: &str,
+    names: &[String],
+    wants: &[Want],
+    tokens: &[Token],
+    parsed_relations: &[String],
+) -> Result<(), SqlSurfaceError> {
     let role_id = principal.current_role_id().unwrap_or(0);
-    let grants = relation_grants_in_txn(src, tenant, names, role_id)
+    let needed = |name: &str| {
+        wants
+            .iter()
+            .filter(|w| w.relation == name)
+            .fold(0u16, |acc, w| acc | w.bits)
+    };
+    let grants = relation_grants_needed_in_txn(src, tenant, names, role_id, needed)
         .map_err(crate::catalog::table_lookup_error)?;
     for (name, granted) in names.iter().zip(&grants) {
         if granted.is_none() {
@@ -916,7 +1002,7 @@ pub(super) fn evaluate_in_txn<R: crate::storage::read_source::ReadSource>(
 /// 入口。宣言時に権限ゲートへ渡した要求（`wants`・名前解決済みトークン・解析が確認した relation 名）を、呼び出し元が
 /// 開いた読み取り源 `src` 1 つで判定し直す。名前の導出・件数の上限・列数の上限は [`require_relations_bits`] と同じ検査を
 /// 通し、判定は [`evaluate_in_txn`] へそのまま渡す（第 2 の判定系を作らない）。`src` 以外のカタログは読まない。
-/// 現在ロール未束縛・運用者権限の主体は、宣言時と同じく ACL を引かずに通す。
+/// 現在ロール未束縛の主体は、宣言時と同じく判定しない。所有者相当の主体は、ビューの本文だけを判定する。
 pub(crate) fn recheck_recorded_in_txn<R: crate::storage::read_source::ReadSource>(
     principal: &Principal,
     src: &R,
@@ -925,22 +1011,32 @@ pub(crate) fn recheck_recorded_in_txn<R: crate::storage::read_source::ReadSource
     tokens: &[Token],
     parsed_relations: &[String],
 ) -> Result<(), SqlSurfaceError> {
-    if !principal.needs_acl_lookup() {
+    recheck_expanded_in_txn(principal, src, tenant, wants, tokens, parsed_relations, &[])
+}
+
+/// [`recheck_recorded_in_txn`] の、解析が展開したビューの定義 `expanded` を使う版（占有の後の再判定
+/// [`super::writer_recheck`]）。
+pub(super) fn recheck_expanded_in_txn<R: crate::storage::read_source::ReadSource>(
+    principal: &Principal,
+    src: &R,
+    tenant: &str,
+    wants: &[Want],
+    tokens: &[Token],
+    parsed_relations: &[String],
+    expanded: &[ExpandedView],
+) -> Result<(), SqlSurfaceError> {
+    if principal.current_role_id().is_none() || wants.is_empty() {
         return Ok(());
     }
-    let names = recorded_relation_names(wants)?;
-    if names.is_empty() {
-        return Ok(());
-    }
-    columns::check_explicit_count(wants)?;
-    evaluate_in_txn(
+    evaluate_expanded_in_txn(
         principal,
         src,
         tenant,
-        &names,
+        &acl_names(principal, wants)?,
         wants,
         tokens,
         parsed_relations,
+        expanded,
     )
 }
 
@@ -962,7 +1058,7 @@ pub(crate) fn recorded_relation_names(wants: &[Want]) -> Result<Vec<String>, Sql
 }
 
 /// 表名を直接受け取る入口（HTTP 表層の bound 読み取り API）用。`table` は解決済みの relation キー。
-/// 現在ロール未束縛・運用者権限のセッションは何もしない。束縛前なので列は特定できず、全列への SELECT
+/// 現在ロール未束縛のセッションは何もしない。束縛前なので列は特定できず、全列への SELECT
 /// （表単位、または全列への列単位の付与）を要求する。
 pub(crate) fn require_table_select(
     storage: &Storage,
@@ -971,15 +1067,8 @@ pub(crate) fn require_table_select(
     table: &str,
 ) -> Result<(), SqlSurfaceError> {
     let principal = Principal::from_session(session);
-    if !principal.needs_acl_lookup() {
-        return check(
-            &principal,
-            PrivilegeTarget::Relation {
-                required_bits: PRIV_SELECT,
-                granted_bits: 0,
-            },
-        )
-        .map(|_| ());
+    if settled_without_acl(&principal, PRIV_SELECT)? {
+        return Ok(());
     }
     require_relations(
         storage,
@@ -1007,6 +1096,34 @@ pub(crate) fn relation_grant_absence(
     let keys = [relation.to_string()];
     let absences = relation_grant_absences(storage, tenant, session, &keys, acl_src)?;
     Ok(absences.into_iter().next().flatten())
+}
+
+/// 解析が失敗した文が直接参照する `relations` のうち、ビューの本文の判定（[`super::view_body::require_any_on_bodies`]）を、
+/// 利用者自身の権限（[`relation_grant_absences`]）と同じ読み取り元で行う。
+pub(crate) fn require_any_on_view_bodies(
+    storage: &Storage,
+    tenant: &str,
+    session: &SessionState,
+    relations: &[String],
+    expanded: &[ExpandedView],
+    acl_src: AclSource<'_>,
+) -> Result<(), SqlSurfaceError> {
+    use super::view_body::require_any_on_bodies as require;
+    let principal = Principal::from_session(session);
+    match acl_src {
+        AclSource::Snapshot(src) => require(&principal, src, tenant, relations, expanded),
+        AclSource::Writer(src) | AclSource::WriterGuarded(src) => {
+            require(&principal, src, tenant, relations, expanded)
+        }
+        AclSource::Latest => {
+            use redb::ReadableDatabase;
+            let rt = storage
+                .db()
+                .begin_read()
+                .map_err(|e| crate::catalog::table_lookup_error(e.into()))?;
+            require(&principal, &rt, tenant, relations, expanded)
+        }
+    }
 }
 
 /// [`relation_grant_absence`] を `relations` の全部についてまとめて求める版（ロールの閉包と読み取り Tx は 1 回だけ引く）。

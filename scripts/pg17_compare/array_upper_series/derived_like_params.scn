@@ -1,0 +1,58 @@
+# Issue #4532: 派生表を含む文の <列> LIKE $n（pgjdbc の getColumns の形）と NULL の束縛。
+Q CREATE TABLE lns4532 (id integer primary key, name text, k integer)
+Q CREATE TABLE lct4532 (id integer primary key, nsid integer, name text, v varchar(10), k integer)
+Q INSERT INTO lns4532 (id, name, k) VALUES (1, 'pzz', 10), (2, 'pub_x', 20)
+Q INSERT INTO lct4532 (id, nsid, name, v, k) VALUES (1, 1, 'abc', 'abc', 1), (2, 1, 'axc', 'x', 2), (3, 2, 'a%c', 'a%c', 3), (4, 1, NULL, NULL, 5)
+P l1 SELECT * FROM (SELECT n.name AS nspname, c.name AS relname, c.v AS attname, row_number() OVER (PARTITION BY n.id ORDER BY c.id) AS attnum FROM lct4532 AS c JOIN lns4532 AS n ON c.nsid = n.id WHERE n.name LIKE $1 AND c.name LIKE $2) c WHERE true AND attname LIKE $3 ORDER BY nspname, c.relname, attnum
+D S l1
+S
+B l1p0 l1 p% a% %
+E l1p0
+S
+B l1p1 l1 pzz a_c abc
+D P l1p1
+E l1p1
+S
+B l1p2 l1 pub\_x % %
+E l1p2
+S
+B l1p3 l1 \N % %
+E l1p3
+S
+B l1p4 l1 % \N %
+E l1p4
+S
+B l1p5 l1 % % \N
+E l1p5
+S
+P l2 SELECT c.id FROM lct4532 AS c LEFT JOIN (SELECT a.id AS i FROM lct4532 AS a JOIN lns4532 AS n ON a.nsid = n.id) AS d ON c.id = d.i WHERE c.v LIKE $1 ORDER BY id
+D S l2
+S
+B l2p0 l2 a%
+E l2p0
+S
+B l2p1 l2 \N
+E l2p1
+S
+P l3 SELECT d.id FROM (SELECT c.id AS id, c.name AS nm FROM lct4532 AS c JOIN lns4532 AS n ON c.nsid = n.id WHERE c.k = $2) AS d WHERE nm LIKE $1 ORDER BY id
+D S l3
+S
+B l3p0 l3 a% 3
+E l3p0
+S
+B l3p1 l3 a% 4
+E l3p1
+S
+P w1 SELECT d.id, d.rn FROM (SELECT c.id AS id, row_number() OVER (PARTITION BY n.id ORDER BY c.id) AS rn FROM lct4532 AS c JOIN lns4532 AS n ON c.nsid = n.id WHERE c.k = $1) AS d ORDER BY id
+D S w1
+S
+B w1p0 w1 3
+E w1p0
+S
+B w1p1 w1 \N
+E w1p1
+S
+P s1 SELECT d.id FROM (SELECT c.id AS id FROM lct4532 AS c JOIN lns4532 AS n ON c.nsid = n.id WHERE c.k = $1 AND c.name LIKE $1) AS d ORDER BY id
+S
+Q DROP TABLE lct4532
+Q DROP TABLE lns4532

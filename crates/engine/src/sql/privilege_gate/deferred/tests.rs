@@ -165,3 +165,60 @@ fn the_same_body_is_checked_once() {
     }
     assert_eq!(bodies.passed.borrow().len(), 2);
 }
+
+/// 字句列が同じでも、ビューの定義が違えば、その本文を所有者の権限で判定し直す。
+#[test]
+fn the_same_body_is_checked_again_for_another_view_definition() {
+    let (core, _g) = core("deferred-definition");
+    let storage = core.storage_handle();
+    let ctx = PolicyContext::with_visibilities(TENANT, [Visibility::Public]).expect("tenant");
+    let run = |sql: &str| {
+        core.execute_sql_in_session(&ctx, &mut session(None, true), sql)
+            .expect(sql);
+    };
+    // ビュー `v` の所有者には、`c` の権限が無い。
+    run("CREATE TABLE c (n BIGINT, m BIGINT)");
+    let txn = storage.db().begin_read().expect("read");
+    let reader = session(Some(1), false);
+    let bodies =
+        DeferredBodies::new(storage, &txn, TENANT, &reader, ReadRights::Caller).expect("bodies");
+    let parse = || {
+        let tokens = tokenize("SELECT n FROM v").expect("lex");
+        bodies
+            .parse(&tokens, 1, NestingLimits::default())
+            .map_or_else(|e| e.wire_code().to_string(), |_| "ok".to_string())
+    };
+    assert_eq!((parse(), parse()), ("ok".to_string(), "ok".to_string()));
+    run("CREATE OR REPLACE VIEW v AS SELECT n FROM c LIMIT 5");
+    assert_eq!(parse(), "42501");
+}
+
+/// 解析が展開したビューは、占有の後の判定に含まれる。
+#[test]
+fn expanded_views_are_left_for_the_check_after_the_writer() {
+    use crate::sql::privilege_gate::writer_recheck::{
+        executed_views_for_tests, StatementRole, WriterRecheckScope,
+    };
+    let (core, _g) = core("deferred-note");
+    let storage = core.storage_handle();
+    let txn = storage.db().begin_read().expect("read");
+    let reader = session(Some(1), false);
+    for (rights, want) in [
+        (ReadRights::Caller, vec!["v"]),
+        (ReadRights::StoredDefinition, vec!["v"]),
+        (ReadRights::SessionOwned, vec![]),
+    ] {
+        let _scope = WriterRecheckScope::enter(StatementRole::unswitched());
+        let bodies = DeferredBodies::new(storage, &txn, TENANT, &reader, rights).expect("bodies");
+        for sql in ["SELECT n FROM a", "SELECT n FROM v", "SELECT n FROM v"] {
+            bodies
+                .parse(&tokenize(sql).expect("lex"), 1, NestingLimits::default())
+                .expect(sql);
+        }
+        let names: Vec<String> = executed_views_for_tests()
+            .into_iter()
+            .map(|v| v.name)
+            .collect();
+        assert_eq!(names, want);
+    }
+}

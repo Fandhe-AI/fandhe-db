@@ -25,6 +25,7 @@ use crate::catalog::privilege::{
 };
 use crate::sql::allowlist::SqlSurfaceError;
 use crate::sql::lexer::Token;
+use crate::sql::view_write_dispatch::ViewWriteCommand;
 
 /// 列単位の付与で満たせる権限ビット（`GRANT` の列形が受理する集合と同じ）。
 pub(crate) const COLUMN_PRIVILEGES: u16 = PRIV_SELECT | PRIV_INSERT | PRIV_UPDATE | PRIV_REFERENCES;
@@ -59,6 +60,9 @@ pub(crate) struct Want {
     pub(crate) relation: String,
     pub(crate) bits: u16,
     pub(crate) cols: ColumnSpec,
+    /// 文がビューへ書くコマンド。`INSTEAD OF` のトリガーが文を置き換えるときに、表への書き込みの権限を求めないために使う
+    /// （[`super::view_body`]）。`None` は、トリガーに置き換わらない（求める権限を減らさない）。
+    pub(crate) command: Option<ViewWriteCommand>,
 }
 
 impl Want {
@@ -77,6 +81,7 @@ impl Want {
                 relation: relation.to_string(),
                 bits: colbits,
                 cols,
+                command: None,
             });
         }
         if rest != 0 {
@@ -84,6 +89,7 @@ impl Want {
                 relation: relation.to_string(),
                 bits: rest,
                 cols: ColumnSpec::TableOnly,
+                command: None,
             });
         }
         out

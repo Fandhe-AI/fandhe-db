@@ -6462,6 +6462,11 @@ impl<'a, R: crate::storage::read_source::ReadSource> ViewWriteSnapshot<'a, R> {
     pub(crate) fn over(read_txn: &'a R) -> Self {
         Self { read_txn }
     }
+
+    /// 引き先の読み取り源（同じ時点の権限を判定するために使う）。
+    pub(crate) fn source(&self) -> &'a R {
+        self.read_txn
+    }
 }
 
 impl<R: crate::storage::read_source::ReadSource> ViewWriteSnapshot<'_, R> {

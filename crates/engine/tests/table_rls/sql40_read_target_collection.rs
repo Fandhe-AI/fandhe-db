@@ -29,7 +29,9 @@ const TENANT: &str = "tenant-a";
 /// 読めないロール `reader`・所有者 `own`・列単位の付与だけを持つ `cols` の ID（作成順）。
 pub(super) const READER: u64 = 1;
 pub(super) const OWNER: u64 = 2;
-const COLS: u64 = 3;
+/// 初期ロール。全部の表の権限を持つ。
+pub(super) const BOOT: u64 = 5;
+pub(super) const COLS: u64 = 3;
 
 pub(super) fn ctx() -> PolicyContext {
     PolicyContext::with_visibilities(TENANT, [Visibility::Public, Visibility::Private])
@@ -88,6 +90,9 @@ impl World {
         if role == OWNER {
             s.allow_ddl();
         }
+        if role == BOOT {
+            s.grant_bootstrap_all_privileges();
+        }
         self.core
             .load_session_udfs(&ctx(), &mut s)
             .expect("load functions");
@@ -101,7 +106,7 @@ impl World {
     }
 
     /// `role` で自動コミットの 1 文を実行する。
-    fn run(&self, role: u64, sql: &str) -> String {
+    pub(super) fn run(&self, role: u64, sql: &str) -> String {
         show(
             self.core
                 .execute_sql_in_session(&ctx(), &mut self.session(role), sql),
@@ -109,7 +114,7 @@ impl World {
     }
 
     /// `role` で `sqls` を明示 Tx の中で順に流し、取り消す。最初の失敗か、最後の文の応答を返す。
-    fn run_tx(&self, role: u64, route: Route, sqls: &[String]) -> String {
+    pub(super) fn run_tx(&self, role: u64, route: Route, sqls: &[String]) -> String {
         let mut s = self.session(role);
         let mut t = self.core.new_session_transaction();
         self.core
@@ -132,7 +137,7 @@ impl World {
     }
 
     /// `COPY (<問い合わせ>) TO STDOUT` の開始の応答。
-    fn copy(&self, role: u64, query: &str) -> String {
+    pub(super) fn copy(&self, role: u64, query: &str) -> String {
         match self.core.begin_copy(
             &ctx(),
             &self.session(role),
@@ -170,7 +175,7 @@ pub(super) fn code(e: &SqlSurfaceError) -> String {
 }
 
 /// 応答の比べる部分（成功なら行の値まで、失敗なら SQLSTATE）。
-fn show(r: Result<SqlOutcome, SqlSurfaceError>) -> String {
+pub(super) fn show(r: Result<SqlOutcome, SqlSurfaceError>) -> String {
     match r {
         Ok(SqlOutcome::Query(q)) => {
             let rows: Vec<String> = q.rows.iter().map(|r| format!("{:?}", r.cells)).collect();
@@ -209,7 +214,7 @@ fn bodies(w: &str, t: &str) -> Vec<(&'static str, String)> {
 }
 
 /// 問い合わせ `i` を部分に含む文。
-fn statements(i: &str) -> Vec<(&'static str, Vec<String>)> {
+pub(super) fn statements(i: &str) -> Vec<(&'static str, Vec<String>)> {
     let one = |s: String| vec![s];
     vec![
         ("direct", one(i.to_string())),

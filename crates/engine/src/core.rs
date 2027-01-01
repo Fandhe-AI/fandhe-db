@@ -3736,6 +3736,8 @@ pub struct PreparedSql {
     /// の時点で見つからない場合だけ「Parse 後に消えた参照先」として拒否する（通常 SQL と同じ規則。
     /// 別名などの誤収集は対象外。Issue #1967）。
     parsed_relations: Arc<Vec<String>>,
+    /// 同じ parse が展開したビューの定義。権限の再検査が、カタログの今の定義と違えば両方を判定するために使う。
+    expanded_views: Arc<Vec<crate::sql::temp_catalog::ExpandedView>>,
     /// セッション対応の Parse（[`EngineCore::parse_sql_prepared_with_declared_in_session`]）が刻む
     /// `search_path` の解決情報（Issue #3197）。セッションを持たない Parse は `None`。Bind・Describe が
     /// Parse 後の `SET search_path`・カタログ変更を検出して再解決・再 Parse する根拠になる。
@@ -3745,6 +3747,12 @@ pub struct PreparedSql {
     /// 版が食い違ったときの再 Parse が刻む）。Bind・Describe・Execute が現在の版と照合し、食い違う文は再 Parse して
     /// 公告済みの内容と照合する（照合できなければ `0A000`。fail-closed）。
     catalog_view: Option<crate::sql::transaction::TxnCatalogView>,
+}
+
+/// 束縛した文と、束縛の再 parse が準備のときと違う定義で展開したビュー（権限の判定が両方の本文を見るため）。
+pub(crate) struct BoundSql {
+    pub(crate) parsed: ParsedSql,
+    pub(crate) rebound: Vec<crate::sql::temp_catalog::ExpandedView>,
 }
 
 impl ParsedSql {
@@ -8293,6 +8301,7 @@ impl EngineCore {
                 crate::sql::privilege_gate::read::ParsedScope {
                     acl_src: Self::gate_acl_source(&parsed, read_snap, acl_writer),
                     parsed_relations: &hits.recorded_names(),
+                    expanded: &hits.expanded_views(),
                 },
             )?;
             // SQL-40・Issue #1968: 書き込み系の文の対象表・参照先も同じ入口で判定する（台帳・制約・RLS より前）。
@@ -8305,6 +8314,7 @@ impl EngineCore {
                 crate::sql::privilege_gate::read::ParsedScope {
                     acl_src: Self::gate_acl_source(&parsed, read_snap, acl_writer),
                     parsed_relations: &hits.recorded_names(),
+                    expanded: &hits.expanded_views(),
                 },
             )?;
             crate::sql::privilege_gate::write::after_writer(
@@ -8371,6 +8381,7 @@ impl EngineCore {
         };
         let failed = failed_parse_gate::FailedParse {
             recorded: hits.recorded_names(),
+            expanded: hits.expanded_views(),
             inferred: Vec::new(),
             text_only: !hits.consulted(),
             path_error,
@@ -8897,7 +8908,7 @@ impl EngineCore {
         )
         .map_err(|e| mask_refresh_name_error(session, is_refresh, e))
         // 再解決・型の再計画の失敗も、権限の無くなった主体には固定の `42501` にする。
-        .map_err(|e| self.mask_failed_rebind(session, prepared, points, e))
+        .map_err(|e| self.mask_failed_rebind(session, prepared, points, &[], e))
     }
 
     /// [`Self::refresh_prepared_src_view`] の本体（`REFRESH` の名前解決の失敗の正規化を持たない）。
@@ -9007,7 +9018,7 @@ impl EngineCore {
             insert_select_writer,
             describe_gate,
         ) {
-            return Err(self.mask_failed_rebind(session, &reparsed, points, e));
+            return Err(self.mask_failed_rebind(session, &reparsed, points, &[], e));
         }
         // 照合できた文には現在の版を刻む（以後の Bind・Execute が同じ版なら再 Parse しない。Issue #3551）。
         if let Some(v) = current_view {
@@ -10011,6 +10022,7 @@ impl EngineCore {
                 &prepared.tokens,
                 parsed,
                 &prepared.parsed_relations,
+                prepared.executed_views(parsed),
             );
             // すでに占有を持つ Tx の書き込みと行ロック句つきの `SELECT` は、占有の取得を通らないので、portal のゲートと
             // 同じ関数でここで判定する。ほかの読み取りは、占有を持たない Tx と同じく portal のゲートだけが判定する。
@@ -11912,6 +11924,7 @@ impl EngineCore {
             failed_parse_gate::FailedParse {
                 tokens,
                 recorded: gate.hits.recorded_names(),
+                expanded: gate.hits.expanded_views(),
                 text_only: !gate.hits.consulted() && inferred.is_empty(),
                 inferred,
                 path_error: gate.deferred.clone().or_else(|| gate.unqualified.clone()),
@@ -12206,6 +12219,7 @@ impl EngineCore {
                 qualified_positions,
                 create_public,
                 parsed_relations: Arc::default(),
+                expanded_views: Arc::default(),
                 route: temp_route::PreparedRoute::Plain,
                 path_stamp: path_stamp.take().map(|mut st| {
                     // `COPY` は結果列を持たない（Describe は `NoData`）。
@@ -12420,6 +12434,7 @@ impl EngineCore {
             qualified_positions,
             create_public,
             parsed_relations: Arc::new(parsed_relations),
+            expanded_views: Arc::new(gate.hits.expanded_views()),
             route: temp_route::PreparedRoute::Plain,
             path_stamp: path_stamp.take(),
             catalog_view: None,
@@ -12680,10 +12695,31 @@ impl EngineCore {
         let mut unresolved_flags: Vec<bool> = Vec::with_capacity(usize::from(param_count));
         // Issue #2437: 宣言型の変換可否判定の入力（出現ごとの位置種別と文脈の型）。
         let mut checks: Vec<ParamCheck> = Vec::new();
+        // Issue #4532: 派生表を含む文で、`LIKE $n` か窓関数を持つ本文の文か（`bpchar` の宣言を受理しない）。
+        let rejects_bpchar = crate::sql::params::derived_join_param_layout(tokens)
+            .is_some_and(|layout| layout.rejects_bpchar);
         for (idx, positions) in crate::sql::params::infer_param_positions(tokens, param_count)
             .into_iter()
             .enumerate()
         {
+            let derived_slot = positions.iter().any(|p| {
+                matches!(
+                    p,
+                    ParamPosition::DerivedJoinColumn { .. } | ParamPosition::LikePattern
+                )
+            });
+            if rejects_bpchar
+                && derived_slot
+                && declared.get(idx).copied().flatten()
+                    == Some(crate::sql::params::DeclaredParamType::Bpchar)
+            {
+                return Err(SqlSurfaceError::unsupported(
+                    "character parameters are not supported in this derived table form",
+                ));
+            }
+            let like_pattern = positions
+                .iter()
+                .any(|p| matches!(p, ParamPosition::LikePattern));
             let mut resolved: Vec<PreparedParamType> = Vec::new();
             let mut slot_unresolved = false;
             let param_no = u16::try_from(idx.saturating_add(1)).unwrap_or(u16::MAX);
@@ -12796,6 +12832,10 @@ impl EngineCore {
                             }
                             (ty, Some(ParamContextKind::Operator))
                         }
+                        ParamPosition::LikePattern => (
+                            Some(PreparedParamType::Text),
+                            Some(ParamContextKind::Operator),
+                        ),
                         ParamPosition::SetColumn(col) => (
                             where_table.as_deref().and_then(|t| column_type(t, col)),
                             Some(ParamContextKind::Assignment),
@@ -12885,6 +12925,17 @@ impl EngineCore {
                     }
                     ParamInference::Indeterminate => expr_indeterminate = true,
                 }
+            }
+            // Issue #4532: 同じ番号を `LIKE` のパターンと文字列でない列の比較に使う文は、PostgreSQL 17 と同じく
+            // `42883`（値を文字列として束縛して行を返さない）。
+            if like_pattern
+                && resolved
+                    .iter()
+                    .any(|t| t.literal_kind() != crate::sql::params::ParamLiteralKind::String)
+            {
+                return Err(SqlSurfaceError::undefined_function(format!(
+                    "operator does not exist: LIKE and a non-text comparison share parameter ${param_no}"
+                )));
             }
             // Issue #2436・WIRE-24: 推論型が無い（全出現が推論不能、または未参照）番号は、
             // 宣言型があればそれをスロット型にする（`42P18` にしない）。式の中で扱えない
@@ -12991,7 +13042,8 @@ impl EngineCore {
         prepared: &PreparedSql,
         values: &[Option<Vec<u8>>],
         read_snap: Option<&redb::ReadTransaction>,
-    ) -> Result<ParsedSql, crate::sql::allowlist::SqlSurfaceError> {
+        hits: &crate::sql::temp_catalog::RelationHits,
+    ) -> Result<BoundSql, crate::sql::allowlist::SqlSurfaceError> {
         if values.len() != prepared.param_count as usize {
             return Err(crate::sql::allowlist::SqlSurfaceError::invalid_input(
                 format!(
@@ -13004,7 +13056,10 @@ impl EngineCore {
         // Issue #1759: `COPY` は `$n` を持たず、Parse で検証済みの文をそのまま返す
         // （`parse_tokens` は `COPY` を受理しないため再 parse できない）。
         if let ParsedSql::Copy(_) = &prepared.dummy_parsed {
-            return Ok(prepared.dummy_parsed.clone());
+            return Ok(BoundSql {
+                parsed: prepared.dummy_parsed.clone(),
+                rebound: Vec::new(),
+            });
         }
         // Issue #2436・WIRE-24: 宣言型がある値は、置換の前に宣言型として検証する。
         // NULL は検証対象外で SQL の NULL として置換される。非 UTF-8 は後段の復号が拒否する。
@@ -13089,7 +13144,7 @@ impl EngineCore {
         // 簡易クエリ経路（`execute_sql_in_txn`）と検証の参照時点を揃える。
         let substituted = Self::normalize_row_count_clauses(substituted)?;
         let client = crate::sql::constant_words::ClientStatement::of(&substituted);
-        let mut parsed = self.parse_tokens_r(substituted, None, read_snap)?;
+        let mut parsed = self.parse_tokens_recorded(substituted, None, read_snap, hits)?;
         client.allow(&mut parsed);
         parsed.use_typed_aggregates();
         attach_public_qualified(
@@ -13097,7 +13152,9 @@ impl EngineCore {
             &prepared.public_qualified,
             prepared.create_public,
         );
-        Ok(parsed)
+        let mut rebound = hits.expanded_views();
+        rebound.retain(|v| !prepared.expanded_views.contains(v));
+        Ok(BoundSql { parsed, rebound })
     }
 
     /// `bind_prepared_unscrubbed` の公開入口。判定順序・エラー契約・結果は同関数と同一で、出口でだけ
@@ -13110,18 +13167,22 @@ impl EngineCore {
         prepared: &PreparedSql,
         values: &[Option<Vec<u8>>],
     ) -> Result<ParsedSql, crate::sql::allowlist::SqlSurfaceError> {
-        self.bind_prepared_snap(prepared, values, None)
+        let hits = crate::sql::temp_catalog::RelationHits::default();
+        self.bind_prepared_snap(prepared, values, None, &hits)
+            .map(|b| b.into_parsed(&crate::sql::temp_catalog::SessionTempCatalog::default()))
     }
 
     /// [`Self::bind_prepared`] の読み取りスナップショット指定版（Issue #2403）。
     /// `read_snap` が `Some` の間は再 parse の検証・ビュー展開をそのスナップショットのカタログで行う。
+    /// `hits` は再 parse の記録先。失敗しても、それまでに展開したビューの定義が残る（呼び出し元が失敗の判定に使う）。
     pub(crate) fn bind_prepared_snap(
         &self,
         prepared: &PreparedSql,
         values: &[Option<Vec<u8>>],
         read_snap: Option<&redb::ReadTransaction>,
-    ) -> Result<ParsedSql, crate::sql::allowlist::SqlSurfaceError> {
-        self.bind_prepared_unscrubbed(prepared, values, read_snap)
+        hits: &crate::sql::temp_catalog::RelationHits,
+    ) -> Result<BoundSql, crate::sql::allowlist::SqlSurfaceError> {
+        self.bind_prepared_unscrubbed(prepared, values, read_snap, hits)
             .map_err(|e| match prepared.resolution_tenant.as_deref() {
                 Some(t) => self.scrub_error_for_tenant(t, e),
                 None => e,
@@ -13454,11 +13515,7 @@ impl EngineCore {
                 // （Issue #3193）。無ければ従来の自動書き換え経路。
                 // writer を取得したうえで、その同じカタログからトリガの有無を決める（取得前の判定だと、判定後に
                 // commit した並行 `CREATE TRIGGER` を見落として基表へ直接書く）。
-                if self.autocommit_view_has_instead_of(
-                    ctx,
-                    stmt.view_name(),
-                    crate::catalog::trigger::TriggerEvents::INSERT,
-                )? {
+                if self.autocommit_view_has_instead_of(ctx, stmt.view_name(), stmt.command())? {
                     return self
                         .execute_view_instead_of(
                             view_instead_of::InsteadOfMode::Autocommit,
@@ -13475,7 +13532,7 @@ impl EngineCore {
                     stmt,
                     Some(crate::sql::view_write_scope::InsteadOfGuard::new(
                         ctx.tenant_id(),
-                        crate::catalog::trigger::TriggerEvents::INSERT,
+                        stmt.command(),
                     )),
                     None,
                 )
@@ -13485,11 +13542,7 @@ impl EngineCore {
             ParsedSql::ViewDelete(stmt) => {
                 // writer を取得したうえで、その同じカタログからトリガの有無を決める（取得前の判定だと、判定後に
                 // commit した並行 `CREATE TRIGGER` を見落として基表へ直接書く）。
-                if self.autocommit_view_has_instead_of(
-                    ctx,
-                    stmt.view_name(),
-                    crate::catalog::trigger::TriggerEvents::DELETE,
-                )? {
+                if self.autocommit_view_has_instead_of(ctx, stmt.view_name(), stmt.command())? {
                     return self
                         .execute_view_instead_of(
                             view_instead_of::InsteadOfMode::Autocommit,
@@ -13506,7 +13559,7 @@ impl EngineCore {
                     stmt,
                     Some(crate::sql::view_write_scope::InsteadOfGuard::new(
                         ctx.tenant_id(),
-                        crate::catalog::trigger::TriggerEvents::DELETE,
+                        stmt.command(),
                     )),
                     None,
                 )
@@ -13515,11 +13568,7 @@ impl EngineCore {
             ParsedSql::ViewUpdate(stmt) => {
                 // writer を取得したうえで、その同じカタログからトリガの有無を決める（取得前の判定だと、判定後に
                 // commit した並行 `CREATE TRIGGER` を見落として基表へ直接書く）。
-                if self.autocommit_view_has_instead_of(
-                    ctx,
-                    stmt.view_name(),
-                    crate::catalog::trigger::TriggerEvents::UPDATE,
-                )? {
+                if self.autocommit_view_has_instead_of(ctx, stmt.view_name(), stmt.command())? {
                     return self
                         .execute_view_instead_of(
                             view_instead_of::InsteadOfMode::Autocommit,
@@ -13536,7 +13585,7 @@ impl EngineCore {
                     stmt,
                     Some(crate::sql::view_write_scope::InsteadOfGuard::new(
                         ctx.tenant_id(),
-                        crate::catalog::trigger::TriggerEvents::UPDATE,
+                        stmt.command(),
                     )),
                     None,
                 )
@@ -15349,7 +15398,7 @@ impl EngineCore {
                 if self.view_has_instead_of(
                     ctx,
                     stmt.view_name(),
-                    crate::catalog::trigger::TriggerEvents::INSERT,
+                    stmt.command(),
                     Some(write_txn),
                 )? {
                     // INSTEAD OF トリガ（Issue #3193）。トリガ本体が書いた表を COMMIT 時の遅延 FK 検査の対象にする
@@ -15390,7 +15439,7 @@ impl EngineCore {
                 if self.view_has_instead_of(
                     ctx,
                     stmt.view_name(),
-                    crate::catalog::trigger::TriggerEvents::DELETE,
+                    stmt.command(),
                     Some(write_txn),
                 )? {
                     let (outcome, tables, seq_written) = self.execute_view_instead_of(
@@ -15427,7 +15476,7 @@ impl EngineCore {
                 if self.view_has_instead_of(
                     ctx,
                     stmt.view_name(),
-                    crate::catalog::trigger::TriggerEvents::UPDATE,
+                    stmt.command(),
                     Some(write_txn),
                 )? {
                     let (outcome, tables, seq_written) = self.execute_view_instead_of(
@@ -24077,7 +24126,7 @@ impl EngineCore {
             // Tx 外（重ね見なし）なので点照会の窓口は要らない。
             |t| self.resolve_copy_tokens_path(ctx.tenant_id(), session, t, None, None, pin),
         )?;
-        let stmt = self.validate_copy_gated(
+        let (stmt, _) = self.validate_copy_gated(
             session,
             ctx.tenant_id(),
             &copy_tokens,
@@ -24093,6 +24142,8 @@ impl EngineCore {
             &stmt,
             &copy_tokens,
             crate::sql::privilege_gate::read::AclSource::Latest,
+            // 占有を取る形（採番つき）の要求は、下の暗黙 Tx の入口が作る。
+            &[],
         )?;
         // 採番つきの `COPY TO` は文単位の暗黙 Tx で実行する（解析・権限・走査・採番を同じ Tx の時点にそろえる。
         // 失敗時は Tx を破棄し、払い出し済みの値は戻らない）。
@@ -24625,7 +24676,7 @@ impl EngineCore {
         // 読み取りの `COPY TO` は実行の読み取り源と同じ時点のカタログで検証する（Issue #2403。
         // 同時 DDL で検証と実行が食い違わない）。`COPY FROM`（書き込み）は従来どおり最新のカタログ。
         let tenant = ctx.tenant_id();
-        let stmt = if crate::sql::allowlist::is_copy_to_statement(&copy_tokens) {
+        let (stmt, expanded) = if crate::sql::allowlist::is_copy_to_statement(&copy_tokens) {
             match txn.read_source()? {
                 crate::sql::transaction::TxnReadSource::BeginSnapshot(snap) => self
                     .validate_copy_gated(
@@ -24681,6 +24732,7 @@ impl EngineCore {
             &stmt,
             &copy_tokens,
             acl_src,
+            &expanded,
         )?;
         // 権限の事前判定はここで止める（副作用なし。呼び出し元は固定文言の拒否を返す）。
         if stop == CopyStop::AfterPrivilegeCheck {
@@ -25024,7 +25076,7 @@ impl EngineCore {
         // 権限の読み取りを、Tx の読み取り集合に入れない（占有の後の判定と同じ）。
         let _not_a_statement_read = crate::sql::read_set::SuspendGuard::enter();
         let src = self.begin_read_txn().map_err(|_| denied())?;
-        requirement.check(&src)?;
+        requirement.check(&src, &[])?;
         Ok(AfterWriter::Check(requirement))
     }
 
@@ -26770,6 +26822,9 @@ impl EngineCore {
     /// txn の冒頭に照合して検出する（不一致は書き込み前に中断。`CREATE OR REPLACE VIEW` と同じ型の
     /// 上限つき再試行。上限到達は `55P03`）。明示トランザクションでも照合は書き込み前に失敗するため、
     /// 共有 write txn は汚れず再試行できる。戻り値の第 2 要素は書き換え後の基表名（`mark_written` 用）。
+    ///
+    /// `privilege`（SQL-40・Issue #4693）は、書き換えの前に判定し、自動コミットでは書き込み txn の冒頭でも判定する。基表へ直接書くので、文を受理した
+    /// ときの判定が何を求めたかによらず、文がビューに求める権限の全部を求める。
     // 読み取り源（`writer`）を足した結果、引数が clippy の上限（7）を超える。
     #[allow(clippy::too_many_arguments)]
     fn run_view_write<P>(
@@ -26788,6 +26843,7 @@ impl EngineCore {
             crate::sql::allowlist::SqlSurfaceError,
         >,
         instead_of_guard: Option<crate::sql::view_write_scope::InsteadOfGuard>,
+        privilege: crate::sql::view_write_scope::ViewWritePrivilege<'_>,
     ) -> Result<(crate::sql::SqlOutcome, String), crate::sql::allowlist::SqlSurfaceError> {
         use crate::sql::allowlist::SqlSurfaceError;
         use crate::sql::view_write_scope::ViewWriteSrc;
@@ -26803,8 +26859,9 @@ impl EngineCore {
                     let snapshot = self
                         .storage
                         .with_view_write_snapshot(view_name, |snap, fingerprint| {
-                            prepare(&ViewWriteSrc::Snapshot(snap))
-                                .map(|prepared| (fingerprint, prepared))
+                            let src = ViewWriteSrc::Snapshot(snap);
+                            privilege.check_before(&src, view_name)?;
+                            prepare(&src).map(|prepared| (fingerprint, prepared))
                         })
                         .map_err(crate::catalog::table_lookup_error)?;
                     // スナップショット内の解決エラーはその時点の状態に対する正当なエラー。
@@ -26814,7 +26871,9 @@ impl EngineCore {
                     let fingerprint = crate::catalog::view_write_fingerprint_in_txn(w, view_name)
                         .map_err(crate::catalog::table_lookup_error)?;
                     let snap = crate::catalog::ViewWriteSnapshot::over(w);
-                    let prepared = prepare(&ViewWriteSrc::Writer(&snap))?;
+                    let src = ViewWriteSrc::Writer(&snap);
+                    privilege.check_before(&src, view_name)?;
+                    let prepared = prepare(&src)?;
                     (fingerprint, prepared)
                 }
             };
@@ -26831,7 +26890,14 @@ impl EngineCore {
             if let Some(guard) = &instead_of_guard {
                 scope.require_no_instead_of(guard.clone());
             }
+            // 取得済みの write txn は、上の判定から書き込みまでほかの変更が入らない。
+            if let (Some(recheck), None) = (&privilege.recheck, privilege.held) {
+                scope.require_privilege(recheck.clone());
+            }
             let result = execute(prepared);
+            if scope.denied() {
+                return Err(SqlSurfaceError::RelationPermissionDenied);
+            }
             // 書き込み txn の中で、振り分け後に INSTEAD OF トリガが commit されていたと分かった。基表へは書かず
             // （書き込み前に中断）、再試行を促す（`55P03`）。トリガ経路へは振り分け直さない。
             if scope.trigger_appeared() {
@@ -26859,6 +26925,24 @@ impl EngineCore {
             return result.map(|outcome| (outcome, base_table));
         }
         Err(SqlSurfaceError::LockNotAvailable)
+    }
+
+    /// [`Self::run_view_write`] に渡す、書く時点で確かめる権限。`held` は文が書き込みに使う取得済みの write txn、`bits` は
+    /// 文がビューに求める権限（`sql::privilege_gate::write` の分類と同じ関数の値）。
+    pub(crate) fn view_write_privilege<'w>(
+        held: Option<&'w redb::WriteTransaction>,
+        ctx: &PolicyContext,
+        session: &crate::sql::mode::SessionState,
+        bits: u16,
+    ) -> crate::sql::view_write_scope::ViewWritePrivilege<'w> {
+        crate::sql::view_write_scope::ViewWritePrivilege {
+            recheck: crate::sql::privilege_gate::write::RelationPrivilegeRecheck::for_view_write(
+                session,
+                ctx.tenant_id(),
+                bits,
+            ),
+            held,
+        }
     }
 
     /// ビューへの `INSERT` の書き換えと基表スキーマの取得（セッション経路・トリガ本体が共有する）。
@@ -26942,6 +27026,12 @@ impl EngineCore {
                 }
             },
             instead_of_guard,
+            Self::view_write_privilege(
+                make_target().held_txn(),
+                ctx,
+                session,
+                crate::sql::privilege_gate::write::insert_bits(&stmt.shape),
+            ),
         )
     }
 
@@ -26998,6 +27088,12 @@ impl EngineCore {
                 }
             },
             instead_of_guard,
+            Self::view_write_privilege(
+                make_target().held_txn(),
+                ctx,
+                session,
+                crate::sql::privilege_gate::write::delete_form_bits(&stmt.shape).1,
+            ),
         )
     }
 
@@ -27053,6 +27149,12 @@ impl EngineCore {
                 }
             },
             instead_of_guard,
+            Self::view_write_privilege(
+                make_target().held_txn(),
+                ctx,
+                session,
+                crate::sql::privilege_gate::write::update_form_bits(&stmt.shape).1,
+            ),
         )
     }
 
