@@ -139,7 +139,7 @@ SQL-71・SQL-46 のポインタ。#1951 の機構を、セッション変数 `st
 - 起動時 CLI: `--statement-timeout-ms <0-2147483647>`（未指定は `0`）。厳密な 10 進パース・範囲外・値欠落・重複指定は起動エラー。`EngineCore::with_default_statement_timeout` へ 1 回だけ注入し、各セッションは認証成功後に現在値と reset 値の両方へ取り込む（上限ではなく既定値なので `SET` で上書きできる）。StartupMessage の `statement_timeout` は従来どおり読み捨てる
 - 不受理（受理を狭める側）: `SET LOCAL statement_timeout` は `0A000`（`row_security` などと同じ。COMMIT 時に値を戻す機構を作らない）。小数（`'1.5s'`）・`us` 単位・16 進は `22023`。PostgreSQL との差として記録する
 - セッションを持たない入口（`execute_sql` 等）では `SET`／`SHOW statement_timeout` は `42601`。READ ONLY Tx でも `SET`／`SHOW` は可
-- NoSQL（HTTP）表層・分割実行 DML・`parallel_search` ワーカーへの適用は本節の対象外
+- NoSQL（HTTP）表層・分割実行 DML・`parallel_search` ワーカーへの適用は本節の対象外。HTTP には切断の検出も無い（`liveness::install` を呼ぶのは pg wire の `post_auth_loop` だけ。#4716 で扱う）
 
 ## テスト
 

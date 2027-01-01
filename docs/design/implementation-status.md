@@ -5154,7 +5154,7 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 一意キー索引の分割した作り直しの途中と後の、増分バックアップ・途中の時点への復元の後の索引を試験で固定した。
 - テスト: `core/planner_wait_tests.rs`・`query_planner.rs`・`constraint/unique_index/rebuild_tests/backup.rs`・
   wire-server の `tests/wire4661_planner_wait.rs`（黙ったままの LLM へ本物の `OllamaClient` を向ける）。
-- 残り: 結果を送る間は #4714 で扱う。
+- 残り: 結果を送る間は #4714、HTTP の要求の期限と切断の検知は #4716 で扱う。
 - 記録先: [explicit-transaction.md](explicit-transaction.md)「占有を持ち続けられる時間」・
   [unique-index-split-rebuild.md](unique-index-split-rebuild.md)。
 - 依存・`unsafe`・保存形式・CI の変更なし。

@@ -161,14 +161,16 @@ mod writer_recheck_tests;
 #[cfg(test)]
 mod oid_ledger_three_tenant_tests;
 // 明示トランザクションの読み取り集合（SQL-38・Issue #2404）。
-/// `USING PLAN` の LLM を待つ間にも、時間の上限・文の期限・取り消しが効くことの単体テスト（Issue #4661）。
-#[cfg(test)]
-mod planner_wait_tests;
 #[cfg(test)]
 mod read_set_tests;
 /// 書き込みの占有を持つ Tx の時間の上限が、文の実行中にも効くことの単体テスト（Issue #4661）。
 #[cfg(test)]
 mod txn_duration_tests;
+
+/// `USING PLAN` の LLM を待つ間にも、時間の上限・文の期限・取り消しが効くことの単体テスト（Issue #4661）。
+#[cfg(test)]
+mod planner_wait_tests;
+
 // 「結果列を持つ文か」の静的な分類と Describe の一致（WIRE-11・Issue #4583）。
 #[cfg(test)]
 mod returns_rows_tests;

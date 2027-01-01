@@ -1699,25 +1699,37 @@ mod tests {
         (interrupted, calls)
     }
 
-    /// 応答しない相手・少しずつ返し続ける相手のどちらを待っていても、中断で止まる（Issue #4661）。1 回の読み書きの
-    /// 上限は 1 時間なので、止めたのは中断だけ。
+    /// 応答しない相手と、ヘッダか本文（長さ指定・チャンク・長さ指定なし）を 1 バイトずつ返し続ける相手の、どれを
+    /// 待っていても中断で止まる（Issue #4661）。1 回の読み書きの上限は 1 時間なので、止めたのは中断だけ。
     #[test]
     fn ollama_client_stops_waiting_when_interrupted() {
-        for trickle in [false, true] {
+        for (what, head) in [
+            ("silent", None),
+            ("header", Some("HTTP/1.1 200 OK\r\nX-Slow: ")),
+            (
+                "fixed length",
+                Some("HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n"),
+            ),
+            (
+                "chunked",
+                Some("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10000\r\n"),
+            ),
+            ("until close", Some("HTTP/1.1 200 OK\r\n\r\n")),
+        ] {
             let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub listener");
             let mut config = config_for(listener.local_addr().expect("local addr"));
             config.read_timeout = Duration::from_secs(3600);
             let (stop, stopped) = mpsc::channel::<()>();
             let server = thread::spawn(move || {
                 let (mut socket, _) = listener.accept().expect("accept");
-                if trickle {
-                    let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n");
+                if let Some(head) = head {
+                    let _ = socket.write_all(head.as_bytes());
                 }
                 // クライアントが戻るまで接続を保つ。
                 while let Err(mpsc::RecvTimeoutError::Timeout) =
                     stopped.recv_timeout(Duration::from_millis(5))
                 {
-                    if trickle {
+                    if head.is_some() {
                         let _ = socket.write_all(b"x");
                     }
                 }
@@ -1726,8 +1738,8 @@ mod tests {
             let result = OllamaClient::new(config).complete_interruptible("prompt", &interrupted);
             drop(stop);
             server.join().expect("server");
-            assert_eq!(result, Err(PlanError::Timeout), "trickle={trickle}");
-            assert_eq!(calls.get(), 20, "trickle={trickle}");
+            assert_eq!(result, Err(PlanError::Timeout), "{what}");
+            assert_eq!(calls.get(), 20, "{what}");
         }
     }
 

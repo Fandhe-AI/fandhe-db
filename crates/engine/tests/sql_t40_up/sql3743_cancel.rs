@@ -93,7 +93,8 @@ fn sweep(label: &str, ddl_in_tx: bool) -> Vec<String> {
         }));
         assert!(run(&w.core, "alice", &mut s, &mut t, SELECT).is_ok());
     }
-    assert_eq!(polls.get(), 6);
+    // 走査の 1 点は間引かれる確認で、直前の間引かない確認が poll した後なので、poll しない。
+    assert_eq!(polls.get(), 5);
 
     // 確認点の N 回目（N < 総数）で中断。
     for n in 0..checks {
@@ -184,7 +185,6 @@ fn cancellation_and_expired_deadline_leave_no_partial_effect_and_match_the_oracl
             "poll 3: 57014: canceling statement due to user request",
             "poll 4: 57014: canceling statement due to user request",
             "poll 5: 57014: canceling statement due to user request",
-            "poll 6: 57014: canceling statement due to user request",
             "deadline: 57014: canceling statement due to statement timeout",
         ]
     );

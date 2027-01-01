@@ -645,6 +645,10 @@ FailedRecoverable(Box<ActiveTxn<'e>>), Failed { session_at_begin: SessionState, 
 | 同上 | 8 万行 × 128 次元 | 10.8 秒 | 9.9 秒 |
 | 窓関数の整列 | 20 万行 | 0.16 秒 | 0.21 秒 |
 | `ORDER BY ... LIMIT` | 20 万行 | 0.07 秒 | 0.004 秒 |
+| 利用者が渡す `LlmClient`（`complete_interruptible` を上書きしないもの）・`Embedder` の中 | engine をライブラリとして使い、外部を待つ実装を渡す | 実装しだい | 上限なし（戻った直後に止まる） |
+
+最後の行は測った値ではない。渡された実装の中は engine から止められないので、対応しない。wire-server が使うのは `OllamaClient`（待つ間も止まる）と
+`HashingEmbedder`（外部を待たない計算だけ）なので、当てはまらない。
 
 総当たりのベクトル検索（書いた後の Tx の `SELECT ... LIMIT 10`。256 次元・各 16 回・ほかのビルドが無い開発機）が上限を超えた時間の最大:
 
@@ -675,6 +679,8 @@ FailedRecoverable(Box<ActiveTxn<'e>>), Failed { session_at_begin: SessionState, 
 - 公開 trait `LlmClient` には、中断を確かめる関数を受け取る `complete_interruptible` を足した。既定の実装は `complete` を呼ぶだけ
   なので、既存の実装はそのまま動く。その場合、待つ間は止まらず、戻った直後に止まる。
 - 質問の埋め込み（`Embedder`）は、待つ間には止められない。戻った直後に確かめる。
+- wire-server で効くのは pg wire の接続だけ。HTTP（NoSQL）表層の `plan` 指定の検索と `EXPLAIN` は、`statement_timeout` と切断の検知を
+  持たないので、`OllamaClient` の 1 回ごとの上限と応答の大きさの上限だけで終わる（#4716 で扱う）。Tx を開かないので、占有は持たない。
 
 埋め込み利用（wire を通さずに engine を直接使う）で、次の文を送らない間は、engine は上限を自動では検査しない。対応しないと決めた:
 

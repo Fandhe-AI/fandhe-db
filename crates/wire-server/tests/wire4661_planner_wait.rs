@@ -82,6 +82,13 @@ fn start(label: &str, max_duration: Duration) -> Server {
 }
 
 impl Server {
+    /// LLM への接続が来るまで待って受け取る。文の応答が先に届いていても、受け取りが遅れただけなら待てば来る。
+    fn planner_was_asked(&self) -> TcpStream {
+        self.asked
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the planner was asked")
+    }
+
     fn connect(&self) -> TcpStream {
         let s = authenticate_to_ready_for_query(self.addr, "alice", PASSWORD);
         // 混んだ機械でも、応答を待つ側が先に諦めないようにする。
@@ -128,6 +135,15 @@ fn write(s: &mut TcpStream, path: &str) {
     );
 }
 
+/// 拡張クエリで 1 文を送り、エラーなら `ErrorResponse` の本体を返す。
+fn run_extended(s: &mut TcpStream, sql: &str) -> Option<String> {
+    send_length_prefixed_message(s, b'P', &parse_body("", sql, 0));
+    send_length_prefixed_message(s, b'B', &bind_body("", ""));
+    send_length_prefixed_message(s, b'E', &execute_body("", 0));
+    send_length_prefixed_message(s, b'S', &[]);
+    error_of(&read_until_ready(s))
+}
+
 fn assert_code(error: Option<String>, code: &str) {
     let e = error.expect("ErrorResponse");
     assert!(e.contains(&format!("C{code}")), "{e:?}");
@@ -138,33 +154,33 @@ fn assert_code(error: Option<String>, code: &str) {
 fn statement_timeout_ends_a_statement_waiting_for_a_silent_planner() {
     let server = start("wire4661-statement", Duration::from_secs(600));
     let mut s = server.connect();
-    ok(&mut s, "SET statement_timeout = '200ms'");
+    // 混んだ機械でも、LLM へ繋ぐより先に過ぎない長さ。
+    ok(&mut s, "SET statement_timeout = '4s'");
     for sql in [SELECT.to_string(), format!("EXPLAIN {SELECT}")] {
         assert_code(run(&mut s, &sql), "57014");
-        server.asked.try_recv().expect("the planner was asked");
+        let _silent = server.planner_was_asked();
     }
-    send_length_prefixed_message(&mut s, b'P', &parse_body("", SELECT, 0));
-    send_length_prefixed_message(&mut s, b'B', &bind_body("", ""));
-    send_length_prefixed_message(&mut s, b'E', &execute_body("", 0));
-    send_length_prefixed_message(&mut s, b'S', &[]);
-    assert_code(error_of(&read_until_ready(&mut s)), "57014");
-    server.asked.try_recv().expect("the planner was asked");
+    assert_code(run_extended(&mut s, SELECT), "57014");
+    let _silent = server.planner_was_asked();
     ok(&mut s, "RESET statement_timeout");
     write(&mut s, "b.md");
 }
 
-/// 占有を持つ Tx は上限で `54000` になり、LLM が黙ったままでも、ほかの接続が書ける。
+/// 占有を持つ Tx は、簡易クエリでも拡張クエリでも上限で `54000` になり、LLM が黙ったままでも、ほかの接続が書ける。
 #[test]
 fn the_transaction_limit_frees_the_writer_while_the_planner_is_silent() {
     let server = start("wire4661-limit", Duration::from_secs(5));
-    let mut s = server.connect();
-    ok(&mut s, "BEGIN");
-    write(&mut s, "b.md");
-    assert_code(run(&mut s, SELECT), "54000");
-    let _silent = server.asked.try_recv().expect("the planner was asked");
-    let mut other = server.connect();
-    write(&mut other, "b.md");
-    assert_code(run(&mut s, "COMMIT"), "25P02");
+    type Send = fn(&mut TcpStream, &str) -> Option<String>;
+    for (path, send) in [("b.md", run as Send), ("c.md", run_extended)] {
+        let mut s = server.connect();
+        ok(&mut s, "BEGIN");
+        write(&mut s, path);
+        assert_code(send(&mut s, SELECT), "54000");
+        let _silent = server.planner_was_asked();
+        let mut other = server.connect();
+        write(&mut other, path);
+        assert_code(run(&mut s, "COMMIT"), "25P02");
+    }
 }
 
 /// クライアントが切断したら、LLM が黙ったままでも占有を放す。
@@ -175,10 +191,7 @@ fn a_disconnected_client_does_not_keep_the_writer_while_the_planner_is_silent() 
     ok(&mut s, "BEGIN");
     write(&mut s, "b.md");
     send_simple_query(&mut s, SELECT);
-    let _silent = server
-        .asked
-        .recv_timeout(Duration::from_secs(120))
-        .expect("the planner was asked");
+    let _silent = server.planner_was_asked();
     drop(s);
     let mut other = server.connect();
     // 待機上限（30 秒）の中で空く。切断した Tx の `b.md` は残っていない。
