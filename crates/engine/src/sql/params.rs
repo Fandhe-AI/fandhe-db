@@ -1667,9 +1667,7 @@ fn top_level_from(tokens: &[Token]) -> Option<usize> {
 /// 見分けるのに使う。
 fn ends_operand(token: Option<&Token>) -> bool {
     match token {
-        Some(Token::Ident(w)) => !["CASE", "WHEN", "THEN", "ELSE", "OR", "NOT"]
-            .iter()
-            .any(|k| w.eq_ignore_ascii_case(k)),
+        Some(Token::Ident(w)) => !["OR", "NOT"].iter().any(|k| w.eq_ignore_ascii_case(k)),
         Some(
             Token::QualifiedIdent { .. }
             | Token::QuotedNull(_)
@@ -1686,8 +1684,8 @@ fn ends_operand(token: Option<&Token>) -> bool {
 }
 
 /// `start`（`WHERE` の直後）からの WHERE を深さ 0 の `AND` で区切り、要素の範囲と WHERE の終端を返す。
-/// 深さ 0 の `OR` を持つ形と括弧の対応が取れない形は `None`。`CASE` 式か `BETWEEN` を持つ形も、中の `AND` を区切りと
-/// 取り違えないよう全体を `None` にする（この位置の WHERE の構文は、どちらも定数を書いた文でも受理しない）。
+/// 深さ 0 の `OR` を持つ形と括弧の対応が取れない形は `None`。括弧の外に `CASE` 式か `BETWEEN` を持つ形も、中の `AND` を
+/// 区切りと取り違えないよう全体を `None` にする（この位置の WHERE の構文は、どちらも定数を書いた文でも受理しない）。
 fn where_conjuncts(tokens: &[Token], start: usize) -> Option<(Vec<(usize, usize)>, usize)> {
     let mut conjuncts: Vec<(usize, usize)> = Vec::new();
     let mut start = start;
@@ -1696,7 +1694,6 @@ fn where_conjuncts(tokens: &[Token], start: usize) -> Option<(Vec<(usize, usize)
     let mut i = start;
     while i < tokens.len() {
         let previous = i.checked_sub(1).and_then(|j| tokens.get(j));
-        let before_previous = i.checked_sub(2).and_then(|j| tokens.get(j));
         let (after_not, after_case) = (
             is_word(tokens, i.wrapping_sub(1), "NOT"),
             is_word(tokens, i.wrapping_sub(1), "CASE")
@@ -1706,18 +1703,20 @@ fn where_conjuncts(tokens: &[Token], start: usize) -> Option<(Vec<(usize, usize)
             Token::Punct('(') => depth = depth.saturating_add(1),
             Token::Punct(')') => depth = depth.checked_sub(1)?,
             Token::Ident(w) if depth == 0 && w.eq_ignore_ascii_case("OR") => return None,
-            Token::Ident(w) if w.eq_ignore_ascii_case("CASE") => saw_case = true,
+            Token::Ident(w) if depth == 0 && w.eq_ignore_ascii_case("CASE") => saw_case = true,
             // `CASE` 式は必ず `WHEN` を持つ。列名 `case`・`when` は、この並びにならない。
             Token::Ident(w)
-                if saw_case
+                if depth == 0
+                    && saw_case
                     && w.eq_ignore_ascii_case("WHEN")
-                    && (after_case || ends_operand(previous)) =>
+                    && (after_case || after_not || ends_operand(previous)) =>
             {
                 return None
             }
             Token::Ident(w)
-                if w.eq_ignore_ascii_case("BETWEEN")
-                    && (ends_operand(previous) || (after_not && ends_operand(before_previous))) =>
+                if depth == 0
+                    && w.eq_ignore_ascii_case("BETWEEN")
+                    && (after_not || ends_operand(previous)) =>
             {
                 return None
             }
@@ -6850,6 +6849,16 @@ mod derived_join_layout_tests {
             "CASE WHEN \"end\" = 1 THEN true AND c.name LIKE $1 AND true END",
             "c.k BETWEEN 1 AND c.name LIKE $1",
             "c.k NOT BETWEEN 1 AND 2 AND c.name LIKE $1",
+            "\"then\" BETWEEN 1 AND 5 AND c.name LIKE $1",
+            "\"else\" BETWEEN 1 AND 5 AND c.name LIKE $1",
+            "\"when\" BETWEEN 1 AND 5 AND c.name LIKE $1",
+            "\"case\" BETWEEN 1 AND 5 AND c.name LIKE $1",
+            "\"not\" BETWEEN 1 AND 5 AND c.name LIKE $1",
+            "c.k + \"then\" BETWEEN 1 AND c.name LIKE $1",
+            "CASE c.k + \"then\" WHEN 1 THEN true AND c.name LIKE $1 AND true END",
+            "CASE c.k + \"else\" WHEN 1 THEN true AND c.name LIKE $1 AND true END",
+            "CASE c.k + \"when\" WHEN 1 THEN true AND c.name LIKE $1 AND true END",
+            "CASE c.k + \"not\" WHEN 1 THEN true AND c.name LIKE $1 AND true END",
         ] {
             assert_eq!(slots(&sql(predicate)), None, "{predicate}");
         }
@@ -6862,7 +6871,8 @@ mod derived_join_layout_tests {
             ("case similar to 'a' AND c.name = $1", 1),
             ("case collate \"C\" = 'a' AND c.name = $1", 1),
             ("case as x AND c.name = $1", 1),
-            ("NOT \"between\" - 1 = 0 AND n.name = $1", 1),
+            ("c.k = $1 AND (c.k BETWEEN 1 AND 5)", 1),
+            ("c.k = $1 AND (CASE WHEN true THEN true END)", 1),
         ] {
             assert_eq!(slots(&sql(predicate)), Some(expected), "{predicate}");
         }
