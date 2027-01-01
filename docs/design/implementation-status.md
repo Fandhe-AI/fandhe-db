@@ -5141,9 +5141,22 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
   効かない。DDL だけの以前の結線（Issue #3314）は、この仕組みへ置き換えた。
 - テスト: `core/txn_duration_tests.rs`・`interrupt/txn_deadline.rs`・`tests/sql4661_txn_duration.rs`・
   `constraint/unique_index/rebuild_tests/expiry.rs`（上限で終わった文と `COMMIT` の後の作り直し）。
-- 残り: LLM の応答を待つ間は #4661 の次の PR で扱う。確認点の無い処理の一覧は記録先に書いた。
+- LLM の応答を待つ間は、次の節。確認点の無い処理の一覧は記録先に書いた（#4691 で扱う）。
 - 記録先: [explicit-transaction.md](explicit-transaction.md)「占有を持ち続けられる時間」。
 - 依存・`unsafe`・保存形式・CI の変更なし。公開 enum `InterruptReason` に `TransactionTimeout` を足した。
+
+## Issue #4661: LLM の応答を待つ間にも時間の上限と取り消しを効かせる（SQL-31・SQL-71・PLAN-9 ポインタ）
+
+- `USING PLAN` と、その `EXPLAIN` が LLM を待つ間に、占有を持つ Tx の時間の上限（`54000`）・`statement_timeout`・取り消し・切断
+  （`57014`）を確かめる。`OllamaClient` は待ちを 50 ms ごとに区切る。LLM 自体の失敗は `XX000` のまま。
+- 公開 trait `LlmClient` に `complete_interruptible` を足した（既定の実装つき）。上書きしない実装は、戻った直後に止まる。
+- 埋め込み利用で次の文を送らない間は、自動では放さないと決め、呼び出し側の使い方を書いた。
+- 一意キー索引の分割した作り直しの途中と後の、増分バックアップ・途中の時点への復元の後の索引を試験で固定した。
+- テスト: `core/planner_wait_tests.rs`・`query_planner.rs`・`constraint/unique_index/rebuild_tests/backup.rs`。
+- 残り: 結果を送る間は #4714 で扱う。
+- 記録先: [explicit-transaction.md](explicit-transaction.md)「占有を持ち続けられる時間」・
+  [unique-index-split-rebuild.md](unique-index-split-rebuild.md)。
+- 依存・`unsafe`・保存形式・CI の変更なし。
 
 ## 権限検査の対象の表を、実行する構文木から集める（SQL-40・RLS-12 ポインタ）
 

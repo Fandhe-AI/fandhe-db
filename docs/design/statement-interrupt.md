@@ -69,6 +69,7 @@ commit 前の読み取り側 SQL 実行ループに `interrupt::check()?` を結
 | CTE・派生表・関数スキャン | `view_buffered`（外側 WHERE・ウィンドウ・射影・集計・ソート・並べ替え適用） | 新規（#1952）。本文は既存経路。再帰 CTE（`recursive_eval`）は既存 |
 | 点検索・カーソル・定数 SELECT | `pk_point`・`cursor`・`fetch_clause`・`const_select` | 不要（件数が有界） |
 | 書き込み・COPY・ベクトル検索 | `insert_select`・`dml_from*`・`view_dml`・HNSW・sparse 等 | #1953 |
+| `USING PLAN` の LLM と埋め込みの待ち | `core::expand_query`・`query_planner::LlmStream`（待ちを 50 ms ごとに区切る。独自の `LlmClient` と `Embedder` は戻った直後） | #4661 |
 | 分割実行 DML | `partitioned`（`interrupt::suppressed`） | #1950 |
 
 ### 書き込み・COPY・ベクトル検索への結線（Issue #1953）

@@ -81,6 +81,20 @@ pub trait LlmClient: Send + Sync {
     /// 呼び出し元の [`parse_expansion`] が行う。本 trait は completion 取得のみに
     /// 責務を限定する）。
     fn complete(&self, prompt: &str) -> Result<String, PlanError>;
+
+    /// [`Self::complete`] と同じ働きで、応答を待つ間も `interrupted` を確かめる。`EngineCore` はこちらを呼ぶ。
+    /// - `interrupted`: 文の期限・取り消し・切断・トランザクションの時間の上限のどれかが来たら真。短い間隔で呼び、
+    ///   真なら待つのをやめて [`PlanError::Timeout`] を返す。理由は呼び出し元が確かめ直す
+    /// - 既定の実装は `interrupted` を見ない。応答を待つ間は止められず、戻った直後に呼び出し元が確かめる。
+    ///   書き込みの占有を持つトランザクションからも呼ばれるので、外部を待つ実装は上書きする
+    fn complete_interruptible(
+        &self,
+        prompt: &str,
+        interrupted: &dyn Fn() -> bool,
+    ) -> Result<String, PlanError> {
+        let _ = interrupted;
+        self.complete(prompt)
+    }
 }
 
 /// クエリ展開結果。あくまでソフトな補助情報であり、ハードフィルタ化はしない
@@ -649,11 +663,19 @@ impl OllamaClient {
 
 impl LlmClient for OllamaClient {
     fn complete(&self, prompt: &str) -> Result<String, PlanError> {
+        self.complete_interruptible(prompt, &|| false)
+    }
+
+    fn complete_interruptible(
+        &self,
+        prompt: &str,
+        interrupted: &dyn Fn() -> bool,
+    ) -> Result<String, PlanError> {
         if prompt.len() > MAX_PROMPT_BYTES {
             return Err(PlanError::PromptTooLarge);
         }
         let body = build_generate_request_body(&self.config.model, prompt, &self.config.keep_alive);
-        let response_bytes = http_post_json(&self.config, "/api/generate", &body)?;
+        let response_bytes = http_post_json(&self.config, "/api/generate", &body, interrupted)?;
         let response_text =
             String::from_utf8(response_bytes).map_err(|_| PlanError::InvalidResponse)?;
         extract_response_field(&response_text)
@@ -700,6 +722,72 @@ fn classify_io_error(e: std::io::Error) -> PlanError {
     match e.kind() {
         std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => PlanError::Timeout,
         _ => PlanError::Unavailable,
+    }
+}
+
+/// 外部を待つ 1 区切りの上限。区切りごとに中断を確かめるので、止まるまでの遅れもこの長さになる。
+const WAIT_SLICE: Duration = Duration::from_millis(50);
+
+/// 次の 1 区切りの長さ。中断か `until` の到達なら [`PlanError::Timeout`]。
+fn next_slice(interrupted: &dyn Fn() -> bool, until: Instant) -> Result<Duration, PlanError> {
+    let remaining = until.saturating_duration_since(Instant::now());
+    if interrupted() || remaining.is_zero() {
+        return Err(PlanError::Timeout);
+    }
+    Ok(remaining.min(WAIT_SLICE))
+}
+
+/// LLM との接続。読み書きを [`WAIT_SLICE`] ごとに区切って中断を確かめる。1 回の読み書きが進まずに待つ時間の上限は、
+/// [`OllamaConfig::read_timeout`] のまま。
+struct LlmStream<'a> {
+    socket: TcpStream,
+    idle_limit: Duration,
+    interrupted: &'a dyn Fn() -> bool,
+}
+
+impl LlmStream<'_> {
+    /// `io` を、1 バイトでも進むか失敗するまで繰り返す。区切りの時間切れと `EINTR` だけを続行する。
+    fn wait(
+        &mut self,
+        mut io: impl FnMut(&mut TcpStream) -> std::io::Result<usize>,
+    ) -> Result<usize, PlanError> {
+        // 加算があふれるほど長い上限は、1 回の待ちでは過ぎない長さへ丸める。
+        let now = Instant::now();
+        let until = now
+            .checked_add(self.idle_limit)
+            .unwrap_or_else(|| now + Duration::from_secs(365 * 24 * 60 * 60));
+        loop {
+            let slice = Some(next_slice(self.interrupted, until)?);
+            self.socket
+                .set_read_timeout(slice)
+                .and_then(|()| self.socket.set_write_timeout(slice))
+                .map_err(classify_io_error)?;
+            match io(&mut self.socket) {
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::Interrupted
+                    ) => {}
+                other => return other.map_err(classify_io_error),
+            }
+        }
+    }
+
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, PlanError> {
+        self.wait(|s| s.read(buf))
+    }
+
+    fn write_all(&mut self, mut rest: &[u8]) -> Result<(), PlanError> {
+        while !rest.is_empty() {
+            let n = self.wait(|s| s.write(rest))?;
+            rest = match rest.get(n..) {
+                Some(next) if n > 0 => next,
+                _ => return Err(PlanError::Unavailable),
+            };
+        }
+        Ok(())
     }
 }
 
@@ -784,6 +872,7 @@ fn release_slot(counter: &AtomicUsize) {
 fn resolve_socket_addrs(
     config: &OllamaConfig,
     deadline: Instant,
+    interrupted: &dyn Fn() -> bool,
 ) -> Result<Vec<SocketAddr>, PlanError> {
     let host = config.host().to_string();
     let port = config.port();
@@ -819,11 +908,13 @@ fn resolve_socket_addrs(
         return Err(PlanError::Unavailable);
     }
 
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    match rx.recv_timeout(remaining) {
-        Ok(Ok(addrs)) if !addrs.is_empty() => Ok(addrs),
-        Ok(Ok(_)) | Ok(Err(_)) => Err(PlanError::Unavailable),
-        Err(_) => Err(PlanError::Timeout),
+    loop {
+        match rx.recv_timeout(next_slice(interrupted, deadline)?) {
+            Ok(Ok(addrs)) if !addrs.is_empty() => return Ok(addrs),
+            Ok(Ok(_)) | Ok(Err(_)) => return Err(PlanError::Unavailable),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(PlanError::Timeout),
+        }
     }
 }
 
@@ -850,11 +941,17 @@ fn format_host_header(host: &str, port: u16) -> String {
 /// `POST {path}` で `body`（JSON）を送信し、HTTP 応答本文（生バイト列）を返す。
 /// 接続・読み書きタイムアウト、応答ヘッダ・本文の各サイズ上限、`Content-Length`／
 /// `Transfer-Encoding: chunked` の双方に対応する（モジュールドキュメント参照）。
-fn http_post_json(config: &OllamaConfig, path: &str, body: &str) -> Result<Vec<u8>, PlanError> {
+/// 名前解決から応答の終わりまで、待つ間は [`WAIT_SLICE`] ごとに `interrupted` を確かめる。
+fn http_post_json(
+    config: &OllamaConfig,
+    path: &str,
+    body: &str,
+    interrupted: &dyn Fn() -> bool,
+) -> Result<Vec<u8>, PlanError> {
     // 名前解決＋接続試行の全体に対する締切。名前解決だけで枠を使い切った場合、
     // 以降の接続試行はゼロ幅の `remaining`（即タイムアウト）として扱われる。
     let deadline = Instant::now() + config.connect_timeout;
-    let addrs = resolve_socket_addrs(config, deadline)?;
+    let addrs = resolve_socket_addrs(config, deadline, interrupted)?;
 
     // 名前解決結果が 1 件でもループバック外を含む場合は接続前に fail-closed で
     // 拒否する。`OllamaConfig` は公開フィールドの
@@ -869,30 +966,22 @@ fn http_post_json(config: &OllamaConfig, path: &str, body: &str) -> Result<Vec<u
     // 名前解決で複数候補（IPv4/IPv6 混在含む）が返る場合、先頭 1 件のみを試すと
     // その 1 件が到達不能なだけで常に Unavailable になりうる。
     // 締切内で候補を順に試し、最後に観測したエラーを返す。
-    let mut stream: Option<TcpStream> = None;
+    let mut socket: Option<TcpStream> = None;
     let mut last_err = PlanError::Unavailable;
     for sock_addr in &addrs {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            last_err = PlanError::Timeout;
-            break;
-        }
-        match TcpStream::connect_timeout(sock_addr, remaining) {
+        match connect(sock_addr, deadline, interrupted) {
             Ok(s) => {
-                stream = Some(s);
+                socket = Some(s);
                 break;
             }
-            Err(e) => last_err = classify_io_error(e),
+            Err(e) => last_err = e,
         }
     }
-    let mut stream = stream.ok_or(last_err)?;
-
-    stream
-        .set_read_timeout(Some(config.read_timeout))
-        .map_err(classify_io_error)?;
-    stream
-        .set_write_timeout(Some(config.read_timeout))
-        .map_err(classify_io_error)?;
+    let mut stream = LlmStream {
+        socket: socket.ok_or(last_err)?,
+        idle_limit: config.read_timeout,
+        interrupted,
+    };
 
     let header_host = format_host_header(config.host(), config.port());
     let request = format!(
@@ -903,15 +992,31 @@ fn http_post_json(config: &OllamaConfig, path: &str, body: &str) -> Result<Vec<u
         len = body.len(),
         body = body,
     );
-    stream
-        .write_all(request.as_bytes())
-        .map_err(classify_io_error)?;
+    stream.write_all(request.as_bytes())?;
 
     read_http_response_body(&mut stream)
 }
 
+/// 1 つの候補へ `deadline` まで接続を試みる。区切りの時間切れでは、中断を確かめてから繋ぎ直す。
+/// 相手はループバックに限られる（呼び出し元が検証済み）ので、往復の遅れのために区切りの中で繋がらないことはない。
+fn connect(
+    addr: &SocketAddr,
+    deadline: Instant,
+    interrupted: &dyn Fn() -> bool,
+) -> Result<TcpStream, PlanError> {
+    loop {
+        match TcpStream::connect_timeout(addr, next_slice(interrupted, deadline)?) {
+            Ok(s) => return Ok(s),
+            Err(e) => match classify_io_error(e) {
+                PlanError::Timeout => {}
+                other => return Err(other),
+            },
+        }
+    }
+}
+
 /// HTTP 応答（ステータス行・ヘッダ・本文）を受信して本文のみを返す。
-fn read_http_response_body(stream: &mut TcpStream) -> Result<Vec<u8>, PlanError> {
+fn read_http_response_body(stream: &mut LlmStream<'_>) -> Result<Vec<u8>, PlanError> {
     let mut buf: Vec<u8> = Vec::new();
     let mut read_buf = [0u8; 4096];
 
@@ -935,9 +1040,7 @@ fn read_http_response_body(stream: &mut TcpStream) -> Result<Vec<u8>, PlanError>
         // 上限超過分を一度でも `buf` へ取り込まないようにする。
         let remaining = MAX_HTTP_HEADER_BYTES - buf.len();
         let read_len = remaining.min(read_buf.len());
-        let n = stream
-            .read(&mut read_buf[..read_len])
-            .map_err(classify_io_error)?;
+        let n = stream.read(&mut read_buf[..read_len])?;
         if n == 0 {
             return Err(PlanError::InvalidResponse);
         }
@@ -994,7 +1097,7 @@ fn read_http_response_body(stream: &mut TcpStream) -> Result<Vec<u8>, PlanError>
 /// `Content-Length: len` の応答本文を、既読分 `body` に続けて `len` バイトへ到達する
 /// まで読み進める。
 fn read_fixed_length_body(
-    stream: &mut TcpStream,
+    stream: &mut LlmStream<'_>,
     mut body: Vec<u8>,
     len: usize,
 ) -> Result<Vec<u8>, PlanError> {
@@ -1003,7 +1106,7 @@ fn read_fixed_length_body(
         if body.len() >= MAX_RESPONSE_BYTES {
             return Err(PlanError::ResponseTooLarge);
         }
-        let n = stream.read(&mut read_buf).map_err(classify_io_error)?;
+        let n = stream.read(&mut read_buf)?;
         if n == 0 {
             return Err(PlanError::InvalidResponse);
         }
@@ -1024,7 +1127,10 @@ fn read_fixed_length_body(
 /// 一時的な超過アロケーション自体は避けたい）。ヘッダ読み取りループ（本ファイル
 /// 該当箇所）と同様に、残り許容量までに読み取り量を制限し、超過分を一度も
 /// `body` へ取り込まないようにする。
-fn read_until_eof_bounded(stream: &mut TcpStream, mut body: Vec<u8>) -> Result<Vec<u8>, PlanError> {
+fn read_until_eof_bounded(
+    stream: &mut LlmStream<'_>,
+    mut body: Vec<u8>,
+) -> Result<Vec<u8>, PlanError> {
     let mut read_buf = [0u8; 4096];
     loop {
         if body.len() >= MAX_RESPONSE_BYTES {
@@ -1041,7 +1147,7 @@ fn read_until_eof_bounded(stream: &mut TcpStream, mut body: Vec<u8>) -> Result<V
             // 下の `remaining` クランプが 0 長 `read`（`Ok(0)` が EOF と
             // 区別できず誤って本文を打ち切りうる）を発行することはない。
             let mut probe = [0u8; 1];
-            let n = stream.read(&mut probe).map_err(classify_io_error)?;
+            let n = stream.read(&mut probe)?;
             if n == 0 {
                 break;
             }
@@ -1049,9 +1155,7 @@ fn read_until_eof_bounded(stream: &mut TcpStream, mut body: Vec<u8>) -> Result<V
         }
         let remaining = MAX_RESPONSE_BYTES - body.len();
         let read_len = remaining.min(read_buf.len());
-        let n = stream
-            .read(&mut read_buf[..read_len])
-            .map_err(classify_io_error)?;
+        let n = stream.read(&mut read_buf[..read_len])?;
         if n == 0 {
             break;
         }
@@ -1062,7 +1166,7 @@ fn read_until_eof_bounded(stream: &mut TcpStream, mut body: Vec<u8>) -> Result<V
 
 /// `Transfer-Encoding: chunked` の応答本文をデコードする。`buf` はヘッダ読み取り時に
 /// 既に受信済みのボディ先頭部分（チャンクサイズ行の途中を含みうる）。
-fn dechunk_body(stream: &mut TcpStream, mut buf: Vec<u8>) -> Result<Vec<u8>, PlanError> {
+fn dechunk_body(stream: &mut LlmStream<'_>, mut buf: Vec<u8>) -> Result<Vec<u8>, PlanError> {
     let mut read_buf = [0u8; 4096];
     let mut out: Vec<u8> = Vec::new();
     let mut pos = 0usize;
@@ -1087,7 +1191,7 @@ fn dechunk_body(stream: &mut TcpStream, mut buf: Vec<u8>) -> Result<Vec<u8>, Pla
             if buf.len().saturating_sub(pos) > MAX_HTTP_HEADER_BYTES {
                 return Err(PlanError::InvalidResponse);
             }
-            let n = stream.read(&mut read_buf).map_err(classify_io_error)?;
+            let n = stream.read(&mut read_buf)?;
             if n == 0 {
                 return Err(PlanError::InvalidResponse);
             }
@@ -1123,7 +1227,7 @@ fn dechunk_body(stream: &mut TcpStream, mut buf: Vec<u8>) -> Result<Vec<u8>, Pla
                     if buf.len().saturating_sub(pos) > MAX_HTTP_HEADER_BYTES {
                         return Err(PlanError::InvalidResponse);
                     }
-                    let n = stream.read(&mut read_buf).map_err(classify_io_error)?;
+                    let n = stream.read(&mut read_buf)?;
                     if n == 0 {
                         return Err(PlanError::InvalidResponse);
                     }
@@ -1169,7 +1273,7 @@ fn dechunk_body(stream: &mut TcpStream, mut buf: Vec<u8>) -> Result<Vec<u8>, Pla
             if buf.len().saturating_sub(pos) > MAX_RESPONSE_BYTES + MAX_HTTP_HEADER_BYTES {
                 return Err(PlanError::ResponseTooLarge);
             }
-            let n = stream.read(&mut read_buf).map_err(classify_io_error)?;
+            let n = stream.read(&mut read_buf)?;
             if n == 0 {
                 return Err(PlanError::InvalidResponse);
             }
@@ -1582,6 +1686,76 @@ mod tests {
             }
         });
         addr
+    }
+
+    /// `n` 回目の確認で中断する `interrupted` と、確認の回数。
+    fn interrupt_at(n: usize) -> (impl Fn() -> bool, std::rc::Rc<std::cell::Cell<usize>>) {
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = calls.clone();
+        let interrupted = move || {
+            seen.set(seen.get() + 1);
+            seen.get() >= n
+        };
+        (interrupted, calls)
+    }
+
+    /// 応答しない相手・少しずつ返し続ける相手のどちらを待っていても、中断で止まる（Issue #4661）。1 回の読み書きの
+    /// 上限は 1 時間なので、止めたのは中断だけ。
+    #[test]
+    fn ollama_client_stops_waiting_when_interrupted() {
+        for trickle in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub listener");
+            let mut config = config_for(listener.local_addr().expect("local addr"));
+            config.read_timeout = Duration::from_secs(3600);
+            let (stop, stopped) = mpsc::channel::<()>();
+            let server = thread::spawn(move || {
+                let (mut socket, _) = listener.accept().expect("accept");
+                if trickle {
+                    let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n");
+                }
+                // クライアントが戻るまで接続を保つ。
+                while let Err(mpsc::RecvTimeoutError::Timeout) =
+                    stopped.recv_timeout(Duration::from_millis(5))
+                {
+                    if trickle {
+                        let _ = socket.write_all(b"x");
+                    }
+                }
+            });
+            let (interrupted, calls) = interrupt_at(20);
+            let result = OllamaClient::new(config).complete_interruptible("prompt", &interrupted);
+            drop(stop);
+            server.join().expect("server");
+            assert_eq!(result, Err(PlanError::Timeout), "trickle={trickle}");
+            assert_eq!(calls.get(), 20, "trickle={trickle}");
+        }
+    }
+
+    /// 相手が読まずに送信が詰まっている間も、中断で止まる。
+    #[test]
+    fn a_blocked_request_write_stops_when_interrupted() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub listener");
+        let addr = listener.local_addr().expect("local addr");
+        let (interrupted, calls) = interrupt_at(5);
+        let mut stream = LlmStream {
+            socket: TcpStream::connect(addr).expect("connect"),
+            idle_limit: Duration::from_secs(3600),
+            interrupted: &interrupted,
+        };
+        let request = vec![0u8; 64 * 1024 * 1024];
+        assert_eq!(stream.write_all(&request), Err(PlanError::Timeout));
+        assert_eq!(calls.get(), 5);
+    }
+
+    /// 始める前に中断していれば、相手へ繋がない。
+    #[test]
+    fn an_interrupted_call_does_not_connect() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub listener");
+        let config = config_for(listener.local_addr().expect("local addr"));
+        let result = OllamaClient::new(config).complete_interruptible("prompt", &|| true);
+        assert_eq!(result, Err(PlanError::Timeout));
+        listener.set_nonblocking(true).expect("nonblocking");
+        assert!(listener.accept().is_err());
     }
 
     fn config_for(addr: std::net::SocketAddr) -> OllamaConfig {
@@ -2055,7 +2229,7 @@ mod tests {
             .expect("loopback ipv4 literal")
             .with_port(11434);
         let deadline = Instant::now();
-        let addrs = resolve_socket_addrs(&config, deadline)
+        let addrs = resolve_socket_addrs(&config, deadline, &|| false)
             .expect("ip literal should resolve synchronously regardless of an elapsed deadline");
         assert_eq!(
             addrs,
@@ -2073,7 +2247,7 @@ mod tests {
             .expect("loopback ipv6 literal")
             .with_port(11434);
         let deadline = Instant::now();
-        let addrs = resolve_socket_addrs(&config, deadline)
+        let addrs = resolve_socket_addrs(&config, deadline, &|| false)
             .expect("ip literal should resolve synchronously regardless of an elapsed deadline");
         assert_eq!(
             addrs,
