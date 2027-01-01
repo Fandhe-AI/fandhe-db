@@ -401,7 +401,7 @@ fn rollback_leaves_the_index_unchanged_and_commit_applies_it() {
 
 /// ALTER TABLE: 他の列の ADD／DROP は索引を保ち、RENAME COLUMN はマーカーを付け替える。
 #[test]
-fn alter_table_keeps_or_lazily_rebuilds_the_index() {
+fn alter_table_keeps_the_index_valid() {
     let (path, _guard) = open_fixture("gin-dml-alter");
     let core = core_at(&path);
     let mut s = allowed_session();

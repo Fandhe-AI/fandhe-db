@@ -192,13 +192,8 @@ fn rolled_back_renames_leave_the_markers_as_they_were() {
     assert_matches_rebuilt(&core, "a2", "b");
 }
 
-/// 改名前の宣言と合わないマーカーは、付け替えずに消す。
-#[test]
-fn a_marker_that_does_not_match_the_old_declaration_is_removed() {
-    let path = unique_db_path("gin-rename-stale");
-    let _g = CleanupGuard(path.clone());
-    let core = open(&path, None);
-    seed(&core, 5);
+/// `g_ops` の `tenant` のマーカーを `value` に置き換える。
+fn set_marker(core: &EngineCore, tenant: &str, value: &[u8]) {
     let name = crate::catalog::user_gin_table_name("g_ops");
     let txn = core.storage_handle().db().begin_write().expect("write");
     {
@@ -206,17 +201,85 @@ fn a_marker_that_does_not_match_the_old_declaration_is_removed() {
             .open_table(crate::catalog::user_gin_table_def(&name))
             .expect("index table");
         table
-            .insert(("t10", MARKER_SUBKEY.as_slice()), [0u8; 4].as_slice())
+            .insert((tenant, MARKER_SUBKEY.as_slice()), value)
             .expect("insert");
     }
     txn.commit().expect("commit");
-    exec(&core, "t1", "ALTER TABLE g RENAME COLUMN a TO a2");
-    let markers: Vec<String> = dump(&core)[0]
+}
+
+/// `g_ops` にマーカーを持つテナント。
+fn marker_tenants(core: &EngineCore) -> Vec<String> {
+    dump(core)[0]
         .iter()
         .filter(|(_, subkey, _)| subkey.as_slice() == MARKER_SUBKEY.as_slice())
         .map(|(tenant, _, _)| tenant.clone())
-        .collect();
-    assert_eq!(markers, ["t1", "t2"]);
+        .collect()
+}
+
+/// 改名前の宣言と合わないマーカーは、付け替えずに消す。
+#[test]
+fn a_marker_that_does_not_match_the_old_declaration_is_removed() {
+    let path = unique_db_path("gin-rename-stale");
+    let _g = CleanupGuard(path.clone());
+    let core = open(&path, None);
+    seed(&core, 5);
+    set_marker(&core, "t10", &[0u8; 4]);
+    exec(&core, "t1", "ALTER TABLE g RENAME COLUMN a TO a2");
+    assert_eq!(marker_tenants(&core), ["t1", "t2"]);
+}
+
+#[test]
+fn a_rename_between_writes_of_one_transaction_keeps_every_row() {
+    let path = unique_db_path("gin-rename-mixed");
+    let _g = CleanupGuard(path.clone());
+    let core = open(&path, None);
+    seed(&core, 5);
+    exec_txn(
+        &core,
+        &[
+            "BEGIN",
+            "INSERT INTO g (id, a, b, note) VALUES (100, '{\"k\": 100}', '{}', 0)",
+            "ALTER TABLE g RENAME COLUMN a TO a2",
+            "INSERT INTO g (id, a2, b, note) VALUES (101, '{\"k\": 101}', '{}', 0)",
+            "COMMIT",
+        ],
+    );
+    assert_matches_rebuilt(&core, "a2", "b");
+}
+
+/// 改名先の名前を持つ古いマーカーは、中身がその間の行を含まないかもしれないので消す。
+#[test]
+fn an_old_marker_naming_the_new_column_is_removed() {
+    let path = unique_db_path("gin-rename-new-name");
+    let _g = CleanupGuard(path.clone());
+    let core = open(&path, None);
+    seed(&core, 5);
+    let signature = super::signature_of(crate::catalog::GinOpClass::JsonbOps, "a2");
+    let value = super::marker_value(&signature.expect("signature"));
+    set_marker(&core, "t10", &value);
+    exec(&core, "t1", "ALTER TABLE g RENAME COLUMN a TO a2");
+    assert_eq!(marker_tenants(&core), ["t1", "t2"]);
+}
+
+#[test]
+fn a_transaction_refused_for_too_many_markers_keeps_the_old_name() {
+    let path = unique_db_path("gin-rename-tenants-txn");
+    let _g = CleanupGuard(path.clone());
+    seed_many_tenants(&path);
+    let before = dump_file(&path);
+    let core = open(&path, Some(MAX_KEYS));
+    let (ctx, mut session) = context("t1");
+    let mut txn = core.new_session_transaction();
+    for sql in ["BEGIN", "ALTER TABLE g RENAME COLUMN a TO a2"] {
+        core.execute_sql_in_txn(&ctx, &mut session, &mut txn, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let refused = core
+        .execute_sql_in_txn(&ctx, &mut session, &mut txn, "COMMIT")
+        .expect_err("too many markers");
+    assert_eq!(refused.wire_code(), "54000");
+    assert_eq!(dump(&core), before);
+    exec(&core, "t1", "UPDATE g SET a = '{\"k\": 2}' WHERE id = 1");
 }
 
 /// 付け替えは、増分の適用と時点の復元でも同じ中身になる。
@@ -256,19 +319,22 @@ fn incremental_apply_and_point_in_time_recovery_reproduce_the_carried_markers() 
     assert_eq!(dump_file(&restored), expected);
 }
 
+/// [`MAX_KEYS`] を超える数のテナントが 1 行ずつ持つ DB を作る。
+fn seed_many_tenants(path: &Path) {
+    let core = open(path, None);
+    seed(&core, 1);
+    for i in 0..MAX_KEYS {
+        let sql = "INSERT INTO g (id, a, b, note) VALUES (1, '{}', '{}', 0)";
+        exec(&core, &format!("more{i}"), sql);
+    }
+}
+
 /// 付け替えはテナントごとに 1 キーを書く。1 commit の上限を超える改名は全体が拒否され、元の名前のまま使える。
 #[test]
 fn a_rename_with_more_markers_than_one_commit_holds_is_refused_as_a_whole() {
     let path = unique_db_path("gin-rename-tenants");
     let _g = CleanupGuard(path.clone());
-    {
-        let core = open(&path, None);
-        seed(&core, 1);
-        for i in 0..MAX_KEYS {
-            let sql = "INSERT INTO g (id, a, b, note) VALUES (1, '{}', '{}', 0)";
-            exec(&core, &format!("more{i}"), sql);
-        }
-    }
+    seed_many_tenants(&path);
     let before = dump_file(&path);
     let core = open(&path, Some(MAX_KEYS));
     // 索引の無い列の改名は、同じ上限でも通る。

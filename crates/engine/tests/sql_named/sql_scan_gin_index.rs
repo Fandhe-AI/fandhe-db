@@ -392,7 +392,8 @@ fn without_markers(f: Fixture, tenant: &str) -> Fixture {
         let name = format!("user_gin/{index}");
         let def: redb::TableDefinition<(&str, &[u8]), &[u8]> = redb::TableDefinition::new(&name);
         let mut table = txn.open_table(def).expect("index table");
-        table.remove((tenant, [0u8].as_slice())).expect("remove");
+        let removed = table.remove((tenant, [0u8].as_slice())).expect("remove");
+        assert!(removed.is_some(), "{index} has a marker to remove");
     }
     txn.commit().expect("commit");
     drop(db);
@@ -404,7 +405,7 @@ fn without_markers(f: Fixture, tenant: &str) -> Fixture {
 }
 
 #[test]
-fn a_stale_marker_degrades_to_the_row_range_scan_with_identical_results() {
+fn a_missing_marker_degrades_to_the_row_range_scan_with_identical_results() {
     let f = without_markers(fixture("gin-scan-marker"), "alice");
     let c = ctx("alice");
     for w in [

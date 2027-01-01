@@ -862,6 +862,29 @@ mod tests {
     }
 
     #[test]
+    fn a_marker_with_another_signature_falls_back_to_the_same_result() {
+        let (core, _g, mut s) = setup("gin-unit-mismatch");
+        let txn = core.storage_handle().db().begin_write().expect("write");
+        for index in ["g_ops", "g_path"] {
+            let name = crate::catalog::user_gin_table_name(index);
+            let mut table = txn
+                .open_table(crate::catalog::user_gin_table_def(&name))
+                .expect("index table");
+            let marker = ("t1", [0u8].as_slice());
+            let replaced = table.insert(marker, [0u8; 8].as_slice()).expect("insert");
+            assert!(replaced.is_some(), "{index} has a marker to overwrite");
+        }
+        txn.commit().expect("commit");
+        let sql = |t: &str| format!("SELECT id, doc FROM {t} WHERE doc @> '{{\"a\":1}}' LIMIT 100");
+        reset();
+        let with = run(&core, "t1", &mut s, &sql("g"));
+        assert_eq!(counts(), (0, 1));
+        let without = run(&core, "t1", &mut s, &sql("p"));
+        assert_eq!(with, without);
+        assert!(!with.is_empty());
+    }
+
+    #[test]
     fn stale_postings_are_rechecked_after_update_and_delete() {
         let (core, _g, mut s) = setup("gin-unit-stale");
         for t in ["g", "p"] {
