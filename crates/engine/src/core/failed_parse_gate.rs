@@ -9,6 +9,7 @@
 
 use std::cell::Cell;
 
+use super::acl_points::AclPoints;
 use super::plpgsql_validate::BodyNames;
 use super::{temp_route, EngineCore, PreparedSql};
 use crate::sql::allowlist::SqlSurfaceError;
@@ -32,6 +33,8 @@ pub(crate) struct FailedParse {
     pub(crate) text_only: bool,
     /// `search_path` の解決・参照ゲートの誤り（権限の判定より先に返す）。
     pub(crate) path_error: Option<SqlSurfaceError>,
+    /// 名前の解決が、解決した SCHEMA の USAGE を判定し終えているか（簡易クエリ・`COPY`）。拡張クエリの Parse は判定しない。
+    pub(crate) usage_resolved: bool,
 }
 
 impl FailedParse {
@@ -43,6 +46,7 @@ impl FailedParse {
             inferred: Vec::new(),
             text_only: false,
             path_error: None,
+            usage_resolved: false,
         }
     }
 }
@@ -72,6 +76,14 @@ fn is_interrupt(e: &SqlSurfaceError) -> bool {
     matches!(e, SqlSurfaceError::QueryCanceled { .. })
 }
 
+/// 権限の判定で決まった拒否か。元の参照先などで判定し直さず、そのまま返す。
+fn is_denial(e: &SqlSurfaceError) -> bool {
+    matches!(
+        e,
+        SqlSurfaceError::RelationPermissionDenied | SqlSurfaceError::InsufficientPrivilege
+    )
+}
+
 impl EngineCore {
     /// 失敗した Parse の誤りを、権限の無い主体には固定の `42501` に置き換える。
     /// 判定できない読み取りの失敗はその誤りを返す（元の型の誤りへは戻さない。fail-closed）。
@@ -79,7 +91,7 @@ impl EngineCore {
         &self,
         session: &SessionState,
         trace: &ParseTrace,
-        acl_src: AclSource<'_>,
+        points: AclPoints<'_>,
         original: SqlSurfaceError,
     ) -> SqlSurfaceError {
         match trace.failed.take() {
@@ -87,7 +99,7 @@ impl EngineCore {
                 session,
                 session.resolution_tenant(),
                 failed,
-                acl_src,
+                points,
                 original,
             ),
             None => original,
@@ -100,7 +112,7 @@ impl EngineCore {
         session: &SessionState,
         tenant: Option<&str>,
         mut failed: FailedParse,
-        acl_src: AclSource<'_>,
+        points: AclPoints<'_>,
         original: SqlSurfaceError,
     ) -> SqlSurfaceError {
         if is_interrupt(&original) {
@@ -126,18 +138,31 @@ impl EngineCore {
         }
         // 対象を集める途中で資源の上限に達した場合は、分かった対象の権限を先に判定し、通っても元の誤りは返さない。
         let mut limit = None;
-        let targets = || -> Result<GateTargets, SqlSurfaceError> {
-            let (targets, reached) = self.failed_statement_targets(session, &failed, acl_src)?;
-            limit = reached;
-            Ok(targets)
-        };
-        match self.require_any_privilege(session, tenant, &failed.tokens, targets, acl_src) {
-            Ok(()) => limit
-                .filter(|_| !is_resource_limit(&original))
-                .unwrap_or(original),
-            Err(e) if is_interrupt(&e) => e,
-            Err(denied) => path_error.unwrap_or(denied),
+        for acl_src in points.iter() {
+            let targets = || -> Result<GateTargets, SqlSurfaceError> {
+                let (targets, reached) =
+                    self.failed_statement_targets(session, &failed, acl_src)?;
+                if limit.is_none() {
+                    limit = reached;
+                }
+                Ok(targets)
+            };
+            // 成功した文の USAGE は名前の解決だけが判定するので、`BEGIN` の時点では重ねない。
+            let usage = match acl_src {
+                AclSource::Snapshot(_) if failed.usage_resolved => Ok(()),
+                _ => self.require_usage(session, tenant, &failed.tokens, acl_src),
+            };
+            match usage
+                .and_then(|()| self.require_relation_privilege(session, tenant, targets, acl_src))
+            {
+                Ok(()) => {}
+                Err(e) if is_interrupt(&e) => return e,
+                Err(denied) => return path_error.unwrap_or(denied),
+            }
         }
+        limit
+            .filter(|_| !is_resource_limit(&original))
+            .unwrap_or(original)
     }
 
     /// 本体の検証（`core::plpgsql_validate`）が解析する文 `tokens` の参照先に、権限を 1 つも持たない relation があるか。
@@ -170,6 +195,7 @@ impl EngineCore {
             inferred: Vec::new(),
             text_only: false,
             path_error: None,
+            usage_resolved: false,
         };
         let (mut targets, limit) = self.failed_statement_targets(session, &failed, acl_src)?;
         let mut temporary = false;
@@ -260,54 +286,62 @@ impl EngineCore {
                     inferred: Vec::new(),
                     text_only: !hits.consulted(),
                     path_error: None,
+                    usage_resolved: true,
                 };
-                self.mask_failed_statement(session, Some(tenant), failed, acl_src, e)
+                self.mask_failed_statement(session, Some(tenant), failed, acl_src.into(), e)
             })
     }
 
     /// 準備済み文の再解決・束縛の失敗に同じ判定を掛ける。参照先が消えた誤り（`42P01`）も、SCHEMA の USAGE と残っている
-    /// 参照先の権限を先に見る。
+    /// 参照先の権限を先に見る。`points` は成功した文の判定と同じ時点で、先頭から順に判定する。
+    /// 再解析の先で決まった拒否（`42501`）と文の中断は、`prepared` の参照先で判定し直さずそのまま返す。
     pub(super) fn mask_failed_rebind(
         &self,
         session: &SessionState,
         prepared: &PreparedSql,
-        acl_src: AclSource<'_>,
+        points: AclPoints<'_>,
         original: SqlSurfaceError,
     ) -> SqlSurfaceError {
-        if is_interrupt(&original) {
+        if is_interrupt(&original) || is_denial(&original) {
             return original;
         }
-        // 準備済み文は、Parse の成功時に解析が解決した関係を持つ。
-        let scope = ParsedScope {
-            acl_src,
-            parsed_relations: &prepared.parsed_relations,
-        };
-        let targets = || gate_targets(&self.storage, session, &prepared.tokens, scope);
         let tenant = session.resolution_tenant();
-        match self.require_any_privilege(session, tenant, &prepared.tokens, targets, acl_src) {
-            Ok(()) => original,
-            // 消えた参照先の名前の表し方は、段ごとの元の誤りに合わせる。
-            Err(SqlSurfaceError::UndefinedTable { .. }) if original.wire_code() == "42P01" => {
-                original
+        for acl_src in points.iter() {
+            // 準備済み文は、Parse の成功時に解析が解決した関係を持つ。
+            let scope = ParsedScope {
+                acl_src,
+                parsed_relations: &prepared.parsed_relations,
+            };
+            let targets = || gate_targets(&self.storage, session, &prepared.tokens, scope);
+            match self
+                .require_usage(session, tenant, &prepared.tokens, acl_src)
+                .and_then(|()| self.require_relation_privilege(session, tenant, targets, acl_src))
+            {
+                Ok(()) => {}
+                // 消えた参照先の名前の表し方は、段ごとの元の誤りに合わせる。資源の上限も、参照先が消えただけなら変えない。
+                Err(SqlSurfaceError::UndefinedTable { .. })
+                    if original.wire_code() == "42P01" || is_resource_limit(&original) =>
+                {
+                    return original;
+                }
+                Err(denied) => return denied,
             }
-            Err(denied) => denied,
         }
+        original
     }
 
-    /// `tokens`（名前解決済み）が参照する SCHEMA の USAGE と、relation ごとの「何か 1 つの権限」を確かめる。
-    /// `targets` は対象の relation を集める処理で、USAGE を満たし、権限の照会が要る主体のときだけ呼ぶ。
-    fn require_any_privilege(
+    /// relation ごとの「何か 1 つの権限」を確かめる（USAGE の判定の後に呼ぶ）。`targets` は対象の relation を集める処理で、
+    /// 権限の照会が要る主体のときだけ呼ぶ。
+    fn require_relation_privilege(
         &self,
         session: &SessionState,
         tenant: Option<&str>,
-        tokens: &[Token],
         targets: impl FnOnce() -> Result<GateTargets, SqlSurfaceError>,
         acl_src: AclSource<'_>,
     ) -> Result<(), SqlSurfaceError> {
         let Some(tenant) = tenant else {
             return Ok(());
         };
-        self.require_schema_usage_for_tenant(session, tenant, tokens, acl_src)?;
         if !Principal::from_session(session).needs_acl_lookup() {
             return Ok(());
         }
@@ -371,7 +405,17 @@ impl EngineCore {
         tokens: &[Token],
         acl_src: AclSource<'_>,
     ) -> Result<(), SqlSurfaceError> {
-        match session.resolution_tenant() {
+        self.require_usage(session, session.resolution_tenant(), tokens, acl_src)
+    }
+
+    fn require_usage(
+        &self,
+        session: &SessionState,
+        tenant: Option<&str>,
+        tokens: &[Token],
+        acl_src: AclSource<'_>,
+    ) -> Result<(), SqlSurfaceError> {
+        match tenant {
             Some(tenant) => self.require_schema_usage_for_tenant(session, tenant, tokens, acl_src),
             None => Ok(()),
         }

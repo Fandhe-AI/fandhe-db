@@ -1772,3 +1772,303 @@ fn a_dropped_relation_is_not_reported_before_missing_privileges() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// `rb` の権限を、明示 Tx の `BEGIN` の時点と段を試す時点のそれぞれで付け外しするための文。
+struct Toggle {
+    grant: &'static str,
+    revoke: &'static str,
+}
+
+const TOGGLES: [Toggle; 2] = [
+    Toggle {
+        grant: "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA s TO rb",
+        revoke: "REVOKE ALL ON ALL TABLES IN SCHEMA s FROM rb",
+    },
+    Toggle {
+        grant: "GRANT USAGE ON SCHEMA s TO rb",
+        revoke: "REVOKE USAGE ON SCHEMA s FROM rb",
+    },
+];
+
+/// `public` と SCHEMA `s` に同名の表を 2 つずつ持つ。`same` は同じ形、`other` は列 `k` の型が `s` の側だけ違う。
+/// `rb` は全部の表の `SELECT`・`UPDATE` と `s` の `USAGE` を持つ。
+fn create_point_tables(core: &EngineCore) {
+    run_as_operator(
+        core,
+        &[
+            "CREATE SCHEMA s",
+            "CREATE TABLE same (id BIGINT PRIMARY KEY, k INTEGER)",
+            "CREATE TABLE other (id BIGINT PRIMARY KEY, k INTEGER)",
+            "CREATE TABLE s.same (id BIGINT PRIMARY KEY, k INTEGER)",
+            "CREATE TABLE s.other (id BIGINT PRIMARY KEY, k TEXT)",
+        ],
+    );
+    run_as_grantor(
+        core,
+        &[
+            "GRANT SELECT, UPDATE ON same TO rb",
+            "GRANT SELECT, UPDATE ON other TO rb",
+            TOGGLES[0].grant,
+            TOGGLES[1].grant,
+        ],
+    );
+}
+
+/// 応答を `コード|文言` か `ok` にする。
+fn outcome<T>(r: Result<T, engine::sql::allowlist::SqlSurfaceError>) -> String {
+    r.map_or_else(|e| format!("{}|{e}", e.wire_code()), |_| "ok".to_string())
+}
+
+/// 準備した文の解決し直し・Describe・Bind は、失敗したときも、成功したときと同じ時点の権限で判定する。明示 Tx では `BEGIN` の時点と
+/// 最新の両方で権限を満たすときだけ、値や型の誤りを返す。
+#[test]
+fn failed_steps_after_begin_use_the_same_points_as_successful_ones() {
+    let mut failures = Vec::new();
+    let mut reported = 0usize;
+    for toggle in TOGGLES {
+        for (at_begin, latest) in [(true, true), (true, false), (false, true), (false, false)] {
+            let (core, _g) = world("sql4532-points");
+            create_point_tables(&core);
+            // `moved` は Parse の後に `search_path` を変えて `s` の表へ解決し直す。
+            let run = |sql: &str, value: &str, moved: bool| {
+                run_as_grantor(&core, &[toggle.grant]);
+                let mut reader = role_session("alice", 2);
+                let prepared = core
+                    .parse_sql_prepared_with_declared_in_session(&reader, sql, &[])
+                    .expect("parse");
+                let prepared = std::sync::Arc::new(prepared);
+                if moved {
+                    set_search_path(&core, &mut reader, "s");
+                }
+                if !at_begin {
+                    run_as_grantor(&core, &[toggle.revoke]);
+                }
+                let mut txn = core.new_session_transaction();
+                let begin = core.execute_sql_in_txn(&ctx("alice"), &mut reader, &mut txn, "BEGIN");
+                assert_eq!(outcome(begin), "ok");
+                if at_begin != latest {
+                    run_as_grantor(&core, &[if latest { toggle.grant } else { toggle.revoke }]);
+                }
+                let values: Vec<_> = (0..prepared.param_count())
+                    .map(|_| Some(value.as_bytes().to_vec()))
+                    .collect();
+                [
+                    outcome(core.refresh_prepared_in_txn(&reader, &txn, &prepared)),
+                    outcome(core.describe_prepared_in_txn(&reader, &txn, &prepared)),
+                    outcome(core.bind_prepared_in_txn(&reader, &txn, &prepared, &values)),
+                ]
+            };
+            let allowed = at_begin && latest;
+            for (good, bad, moved) in [
+                (
+                    ("SELECT id FROM s.same WHERE k = $1", "1"),
+                    ("SELECT id FROM s.same WHERE k = $1", "x"),
+                    false,
+                ),
+                (
+                    ("UPDATE s.same SET k = $1 WHERE id = 1", "1"),
+                    ("UPDATE s.same SET k = $1 WHERE id = 1", "x"),
+                    false,
+                ),
+                (
+                    ("SELECT id FROM same WHERE k = $1", "1"),
+                    ("SELECT id FROM other WHERE k = $1", "1"),
+                    true,
+                ),
+                (
+                    ("SELECT k FROM same", ""),
+                    ("SELECT k FROM other", ""),
+                    true,
+                ),
+            ] {
+                let succeeded = run(good.0, good.1, moved);
+                // 見えない表の誤りに出る名前だけは、文の字句で決まるので揃える。
+                let failed =
+                    run(bad.0, bad.1, moved).map(|r| r.replace("table: other", "table: same"));
+                let bind = &succeeded[2];
+                assert_eq!(
+                    bind == "ok",
+                    allowed,
+                    "{} {at_begin} {latest}: {bind}",
+                    good.0
+                );
+                for (step, got) in ["refresh", "describe", "bind"].iter().zip(&failed) {
+                    if allowed {
+                        assert!(!got.starts_with("42501|"), "{step} {}: {got}", bad.0);
+                        reported += usize::from(got != "ok");
+                    } else if got != "ok" && got != bind {
+                        failures.push(format!(
+                            "{step} {} begin={at_begin} latest={latest} {}: {got} / {bind}",
+                            bad.0, toggle.revoke
+                        ));
+                    }
+                }
+                if !allowed && failed[2] == "ok" {
+                    failures.push(format!("bind {}: accepted", bad.0));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    assert!(reported >= 12, "{reported}");
+}
+
+/// 明示 Tx の簡易クエリは、解析に失敗したときも、成功したときと同じ時点の権限で判定する。読み取りの文は `BEGIN` の時点、書き込みの文は
+/// `BEGIN` の時点と最新の両方、実行しない `EXPLAIN` は最新だけを見る。
+// intentional: docs/design/privilege-check-paths.md
+#[test]
+fn failed_simple_statements_in_a_transaction_use_the_same_points_as_successful_ones() {
+    let join = "SELECT a.id FROM s.same AS a JOIN kb AS x ON a.id = x.id WHERE a.k";
+    let pairs = [
+        (format!("{join} = 1"), format!("{join} NOT LIKE 'x'")),
+        (
+            format!(
+                "{} = 1",
+                join.replace("same AS a", "same AS plan")
+                    .replace("a.", "plan.")
+            ),
+            format!(
+                "{} NOT LIKE 'x'",
+                join.replace("same AS a", "same AS plan")
+                    .replace("a.", "plan.")
+            ),
+        ),
+        (
+            format!("EXPLAIN {join} = 1"),
+            format!("EXPLAIN {join} NOT LIKE 'x'"),
+        ),
+        (
+            format!("EXPLAIN ANALYZE {join} = 1"),
+            format!("EXPLAIN ANALYZE {join} NOT LIKE 'x'"),
+        ),
+        (
+            format!("EXPLAIN ANALYSE {join} = 1"),
+            format!("EXPLAIN ANALYSE {join} NOT LIKE 'x'"),
+        ),
+        (
+            format!("WITH w AS (SELECT id FROM kb) {join} = 1"),
+            format!("WITH w AS (SELECT id FROM kb) {join} NOT LIKE 'x'"),
+        ),
+        (
+            format!("DECLARE c CURSOR FOR {join} = 1"),
+            format!("DECLARE c CURSOR FOR {join} NOT LIKE 'x'"),
+        ),
+        (
+            "COPY s.same (id) TO STDOUT".to_string(),
+            "COPY s.same (id, id) TO STDOUT".to_string(),
+        ),
+        (
+            "INSERT INTO s.same (id, k) VALUES (9, 1)".to_string(),
+            "INSERT INTO s.same (id, k) VALUES (9, 1, 1)".to_string(),
+        ),
+        (
+            "WITH d AS (DELETE FROM s.same RETURNING id) SELECT id FROM d".to_string(),
+            "WITH d AS (DELETE FROM s.same RETURNING nosuch) SELECT nosuch FROM d".to_string(),
+        ),
+    ];
+    let mut failures = Vec::new();
+    for toggle in TOGGLES {
+        for (at_begin, latest) in [(true, true), (true, false), (false, true), (false, false)] {
+            let (core, _g) = world("sql4532-simple-points");
+            create_point_tables(&core);
+            run_as_grantor(&core, &["GRANT SELECT ON kb TO rb"]);
+            // 失敗する文は、どれも実行より前の解析の段で失敗する。
+            for (good, bad) in &pairs {
+                let parse = |sql: &str| {
+                    core.parse_sql_prepared_with_declared_in_session(
+                        &session_for("alice"),
+                        sql,
+                        &[],
+                    )
+                };
+                assert!(parse(good).is_ok(), "{good}");
+                assert!(parse(bad).is_err(), "{bad}");
+            }
+            let run = |sql: &str| {
+                run_as_grantor(
+                    &core,
+                    &[if at_begin {
+                        toggle.grant
+                    } else {
+                        toggle.revoke
+                    }],
+                );
+                let mut reader = role_session("alice", 2);
+                let mut txn = core.new_session_transaction();
+                let begin = core.execute_sql_in_txn(&ctx("alice"), &mut reader, &mut txn, "BEGIN");
+                assert_eq!(outcome(begin), "ok");
+                if at_begin != latest {
+                    run_as_grantor(&core, &[if latest { toggle.grant } else { toggle.revoke }]);
+                }
+                if sql.starts_with("COPY") {
+                    outcome(core.begin_copy_in_txn(&ctx("alice"), &reader, &mut txn, sql))
+                } else {
+                    outcome(core.execute_sql_in_txn(&ctx("alice"), &mut reader, &mut txn, sql))
+                }
+            };
+            for (good, bad) in &pairs {
+                let (succeeded, failed) = (run(good), run(bad));
+                let same = if succeeded.starts_with("42501|") {
+                    failed == succeeded
+                } else {
+                    assert_eq!(succeeded, "ok", "{good}");
+                    failed != "ok" && !failed.starts_with("42501|")
+                };
+                // `plan` という名前は、最新のカタログで実行する文と字句で見分けられないので、両方の時点で判定する。
+                let stricter = good.contains(" plan") && failed.starts_with("42501|");
+                if !same && !stricter {
+                    failures.push(format!(
+                        "begin={at_begin} latest={latest} {} {bad}: {failed} / {succeeded}",
+                        toggle.revoke
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// 解決し直した先の権限の拒否は、元の参照先が残っているかどうか・新しい参照先の列の型によらず同じ応答になる。
+#[test]
+fn moved_statements_report_the_denial_of_the_relation_they_resolve_to() {
+    let mut seen = std::collections::BTreeSet::new();
+    for table in ["same", "other"] {
+        for dropped in [false, true] {
+            for sql in [
+                format!("SELECT id FROM {table} WHERE k = $1"),
+                format!("SELECT k FROM {table}"),
+            ] {
+                let (core, _g) = world("sql4532-moved-denied");
+                create_point_tables(&core);
+                let mut reader = role_session("alice", 2);
+                let prepared = core
+                    .parse_sql_prepared_with_declared_in_session(&reader, &sql, &[])
+                    .expect("parse");
+                let prepared = std::sync::Arc::new(prepared);
+                run_as_grantor(&core, &[TOGGLES[0].revoke]);
+                if dropped {
+                    run_as_operator(&core, &[&format!("DROP TABLE public.{table}")]);
+                }
+                set_search_path(&core, &mut reader, "s");
+                let values: Vec<_> = (0..prepared.param_count())
+                    .map(|_| Some(b"1".to_vec()))
+                    .collect();
+                seen.insert(outcome(
+                    core.describe_prepared_in_session(&reader, &prepared),
+                ));
+                seen.insert(outcome(
+                    core.bind_prepared_in_session(&reader, &prepared, &values),
+                ));
+                let txn = core.new_session_transaction();
+                seen.insert(outcome(
+                    core.describe_prepared_in_txn(&reader, &txn, &prepared),
+                ));
+                seen.insert(outcome(
+                    core.bind_prepared_in_txn(&reader, &txn, &prepared, &values),
+                ));
+            }
+        }
+    }
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(seen.iter().all(|r| r.starts_with("42501|")), "{seen:?}");
+}

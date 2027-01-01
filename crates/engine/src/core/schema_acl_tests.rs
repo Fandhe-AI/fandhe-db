@@ -1112,7 +1112,7 @@ fn explicit_txn_describe_resolves_enum_type_on_the_same_source_as_bind() {
     );
     // 陽性対照: Parse 時の文（確定済みの `s.mood` を選ぶ）は SCHEMA `s` を指し、USAGE の無い alice は `42501`。
     let denied = core
-        .recheck_prepared_schema_usage_snap(&a, &prepared, None, None)
+        .recheck_prepared_schema_usage_snap(&a, &prepared, None)
         .expect_err("s.mood needs USAGE on s");
     assert_eq!(denied.wire_code(), "42501");
 
@@ -1136,7 +1136,7 @@ fn explicit_txn_describe_resolves_enum_type_on_the_same_source_as_bind() {
     assert!(columns.is_none_or(|c| c.is_empty()));
     let captured = captured.expect("describe observed the resolved statement");
     // 本命: Describe は `public.mood` を選び、SCHEMA `s` を再検査の対象にしない（確定済みへ戻すと `42501`）。
-    core.recheck_prepared_schema_usage_snap(&a, &captured, None, None)
+    core.recheck_prepared_schema_usage_snap(&a, &captured, None)
         .unwrap_or_else(|e| {
             panic!(
                 "describe must resolve public.mood like bind: {} {e}",

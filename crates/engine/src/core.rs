@@ -87,6 +87,7 @@ mod matview_cleanup;
 pub use matview_cleanup::MatviewCleanupCycle;
 pub use matview_subject::RestoredMatview;
 // 準備済み文の再 Parse が `$n` の型の食い違いを見つけたときの SQLSTATE 診断（Issue #3824）。
+mod acl_points;
 mod failed_parse_gate;
 mod refresh_param_diag;
 mod row_lock_exec;
@@ -8204,8 +8205,8 @@ impl EngineCore {
     /// - `tokens`: 未修飾名の解決を終えた字句列（修飾名は `resolver` でここで解決する）。`hits` は失敗した解析の記録。
     /// - 変えない誤り: 権限の判定が要らない主体、名前解決より前の構文の誤り、すでに `42501` に揃えてある誤り（`GRANT`・
     ///   `OWNER TO`・`REFRESH`・SCHEMA の USAGE）。一時表の名前を含む文も判定し、判定の対象から一時表だけを除く。
-    /// - ACL の読み取り元: 成功した場合と同じ（[`Self::gate_acl_source`]）。解析結果が無いので、最新のカタログで判定する文
-    ///   （静的な `EXPLAIN`・`USING PLAN`）になりうるかは字句で見分け、なりうる文は最新のカタログで判定する。
+    /// - ACL の読み取り元: 成功した場合と同じ（[`Self::gate_acl_source`]）。明示 Tx では、解析結果が無いので字句で見分ける
+    ///   （`acl_points::AclPoints::of_failed_simple`）。
     #[allow(clippy::too_many_arguments)]
     fn mask_failed_simple_parse(
         &self,
@@ -8242,21 +8243,19 @@ impl EngineCore {
             }
             Err(e) => return e,
         }
-        let word = |t: &crate::sql::lexer::Token, w: &str| matches!(t, crate::sql::lexer::Token::Ident(s) if s.eq_ignore_ascii_case(w));
-        let may_run_on_latest = tokens.first().is_some_and(|t| word(t, "EXPLAIN"))
-            || tokens.iter().any(|t| word(t, "PLAN"));
-        let acl_src = match acl_writer.unwrap_or_else(|| read_snap.into()) {
-            AclSource::Snapshot(_) if may_run_on_latest => AclSource::Latest,
-            src => src,
+        let points = match acl_writer.unwrap_or_else(|| read_snap.into()) {
+            AclSource::Snapshot(begin) => acl_points::AclPoints::of_failed_simple(&tokens, begin),
+            src => src.into(),
         };
         let failed = failed_parse_gate::FailedParse {
             recorded: hits.recorded_names(),
             inferred: Vec::new(),
             text_only: !hits.consulted(),
             path_error,
+            usage_resolved: true,
             tokens,
         };
-        self.mask_failed_statement(session, Some(tenant), failed, acl_src, original)
+        self.mask_failed_statement(session, Some(tenant), failed, points, original)
     }
 
     /// 権限ゲートの ACL の読み取り元。`acl_writer`（結線済みの `RENAME TO` を積んだ Tx の共有 write txn。
@@ -8722,8 +8721,15 @@ impl EngineCore {
         prepared: &PreparedSql,
         read_snap: Option<&redb::ReadTransaction>,
     ) -> Result<Option<PreparedSql>, crate::sql::allowlist::SqlSurfaceError> {
-        // Tx 外（重ね見を張らない入口）なので点照会の窓口は要らない。
-        self.refresh_prepared_src(session, prepared, read_snap.map(PathSnap::Read), None)
+        // Tx 外（重ね見を張らない入口）なので点照会の窓口は要らない。権限も `read_snap`（最新の 1 時点）で判定する。
+        let points = crate::sql::privilege_gate::read::AclSource::from(read_snap).into();
+        self.refresh_prepared_src(
+            session,
+            prepared,
+            read_snap.map(PathSnap::Read),
+            None,
+            points,
+        )
     }
 
     /// [`Self::refresh_prepared_snap`] の読み取り源指定版（Issue #3547）。`Writer` は `search_path` の未修飾名
@@ -8734,17 +8740,9 @@ impl EngineCore {
         prepared: &PreparedSql,
         path_src: Option<PathSnap<'_>>,
         probe: Option<&dyn crate::sql::txn_overlay::NonTableProbe>,
+        points: acl_points::AclPoints<'_>,
     ) -> Result<Option<PreparedSql>, crate::sql::allowlist::SqlSurfaceError> {
-        self.refresh_prepared_src_view(
-            session,
-            prepared,
-            path_src,
-            probe,
-            None,
-            None,
-            None,
-            crate::sql::privilege_gate::read::AclSource::Latest,
-        )
+        self.refresh_prepared_src_view(session, prepared, path_src, probe, None, None, None, points)
     }
 
     /// [`Self::refresh_prepared_src`] の Tx の版の照合つき版（Issue #3551）。`current_view` が `Some(v)` の入口
@@ -8762,7 +8760,7 @@ impl EngineCore {
         current_view: Option<Option<crate::sql::transaction::TxnCatalogView>>,
         insert_select_writer: Option<&redb::WriteTransaction>,
         describe_gate: Option<&DescribeGate<'_>>,
-        acl_src: crate::sql::privilege_gate::read::AclSource<'_>,
+        points: acl_points::AclPoints<'_>,
     ) -> Result<Option<PreparedSql>, crate::sql::allowlist::SqlSurfaceError> {
         let is_refresh = matches!(prepared.dummy_parsed, ParsedSql::RefreshMaterializedView(_));
         self.refresh_prepared_src_view_unmasked(
@@ -8773,11 +8771,11 @@ impl EngineCore {
             current_view,
             insert_select_writer,
             describe_gate,
-            acl_src,
+            points,
         )
         .map_err(|e| mask_refresh_name_error(session, is_refresh, e))
         // 再解決・型の再計画の失敗も、権限の無くなった主体には固定の `42501` にする。
-        .map_err(|e| self.mask_failed_rebind(session, prepared, acl_src, e))
+        .map_err(|e| self.mask_failed_rebind(session, prepared, points, e))
     }
 
     /// [`Self::refresh_prepared_src_view`] の本体（`REFRESH` の名前解決の失敗の正規化を持たない）。
@@ -8791,7 +8789,7 @@ impl EngineCore {
         current_view: Option<Option<crate::sql::transaction::TxnCatalogView>>,
         insert_select_writer: Option<&redb::WriteTransaction>,
         describe_gate: Option<&DescribeGate<'_>>,
-        acl_src: crate::sql::privilege_gate::read::AclSource<'_>,
+        points: acl_points::AclPoints<'_>,
     ) -> Result<Option<PreparedSql>, crate::sql::allowlist::SqlSurfaceError> {
         let read_snap = path_src.and_then(PathSnap::as_read);
         let view_stale = current_view.is_some_and(|v| prepared.catalog_view != v);
@@ -8872,7 +8870,7 @@ impl EngineCore {
                 &trace,
             )
             // 解決先が変わった再解析の失敗は、新しい参照先で判定する。
-            .map_err(|e| self.mask_failed_parse(session, &trace, acl_src, e))?
+            .map_err(|e| self.mask_failed_parse(session, &trace, points, e))?
         };
         // 照合の失敗は、古い参照先（[`Self::refresh_prepared_src_view`] が判定する）に加えて、再解析で決まった新しい参照先の
         // 権限でも判定してから返す。
@@ -8887,7 +8885,7 @@ impl EngineCore {
             insert_select_writer,
             describe_gate,
         ) {
-            return Err(self.mask_failed_rebind(session, &reparsed, acl_src, e));
+            return Err(self.mask_failed_rebind(session, &reparsed, points, e));
         }
         // 照合できた文には現在の版を刻む（以後の Bind・Execute が同じ版なら再 Parse しない。Issue #3551）。
         if let Some(v) = current_view {
@@ -9117,7 +9115,8 @@ impl EngineCore {
     ) -> Result<Option<PreparedSql>, crate::sql::allowlist::SqlSurfaceError> {
         // 最新のカタログで判定する文（静的な `EXPLAIN`・`USING PLAN`）は、`BEGIN` の後でも最新のカタログで
         // 解決し直す（読み取り元の選択を先に行い、Describe(S)・Bind の判定と揃える。Issue #3561）。
-        let snap = Self::acl_snapshot_for(&prepared.dummy_parsed, Self::describe_snapshot(txn)?);
+        let begin = Self::describe_snapshot(txn)?;
+        let snap = Self::acl_snapshot_for(&prepared.dummy_parsed, begin);
         // 同じ Tx で作った型・SCHEMA を未修飾名の解決に含める（`CREATE TABLE` に限る。Parse の時点では
         // 共有 write txn を参照できないため、Bind・Describe(S) のここで解決し直す。Issue #3547）。
         let path_src = match snap {
@@ -9132,8 +9131,12 @@ impl EngineCore {
             Some(txn.catalog_view()),
             Self::insert_select_writer(txn),
             Some(&|p: &ParsedSql| txn_ddl::check_post_ddl_describe(session, txn, p)),
-            Self::acl_source_in_txn(txn)
-                .unwrap_or(crate::sql::privilege_gate::read::AclSource::Latest),
+            acl_points::AclPoints::of_statement(
+                &prepared.dummy_parsed,
+                Self::acl_source_in_txn(txn),
+                begin,
+                shared.into(),
+            ),
         )
     }
 
@@ -11782,6 +11785,7 @@ impl EngineCore {
                 text_only: !gate.hits.consulted() && inferred.is_empty(),
                 inferred,
                 path_error: gate.deferred.clone().or_else(|| gate.unqualified.clone()),
+                usage_resolved: false,
             }
         }));
         gate.finish(result)
@@ -13032,7 +13036,7 @@ impl EngineCore {
         Self::check_prepared_for_session(session, prepared)?;
         // Issue #3532: Parse の後に取り消された USAGE を反映するため、Bind と同じ USAGE の再検査を Describe でも行い、
         // USAGE の無い束縛ロールに SCHEMA 配下の列の名前・型を返さない（Bind と同じ `42501`。fail-closed）。
-        self.recheck_prepared_schema_usage_snap(session, prepared, snap, None)?;
+        self.recheck_prepared_schema_usage_snap(session, prepared, snap)?;
         // SQL-40・Issue #1967: 権限の無い主体に列の型情報を返さない（fail-closed）。
         self.require_prepared_read_privileges_acl(session, prepared, &prepared.dummy_parsed, snap)?;
         let _schema_fn = schema_fn_scope::describe_schema_fn_scope(&prepared.dummy_parsed);
@@ -16664,8 +16668,13 @@ impl EngineCore {
                 Some(txn.catalog_view()),
                 Self::insert_select_writer(txn),
                 Some(&|p: &ParsedSql| txn_ddl::check_post_ddl_describe(session, txn, p)),
-                Self::acl_source_in_txn(txn)
-                    .unwrap_or(crate::sql::privilege_gate::read::AclSource::Latest),
+                // 再解決の失敗も、成功した文（下の `check_prepared_acl_by_point`）と同じ時点で判定する。
+                acl_points::AclPoints::of_statement(
+                    &prepared.dummy_parsed,
+                    Self::acl_source_in_txn(txn),
+                    begin_snap,
+                    src.filter(|_| !reads_begin).into(),
+                ),
             )?;
             let prepared = refreshed.as_ref().unwrap_or(prepared);
             observe(prepared);
@@ -16697,26 +16706,18 @@ impl EngineCore {
             };
             // Issue #3532: Bind と同じ USAGE の再検査（`describe_prepared_in_session` と同じ理由）。
             // SQL-40・Issue #1967: 権限の無い主体に列の型情報を返さない（fail-closed）。
-            if let Some(acl) = Self::acl_source_in_txn(txn) {
-                // 共有 write txn の判定だけで通す（確定済みとの AND にしない。Issue #4040・#4343）。
-                self.recheck_prepared_schema_usage_acl(session, prepared, acl)?;
-                self.require_prepared_read_privileges_src(
-                    session,
-                    prepared,
+            // 時点ごとに生存 → USAGE → 表の権限。`BEGIN` 時点でない入口は `src`（最新）を読み取り元にする。
+            self.check_prepared_acl_by_point(
+                session,
+                prepared,
+                acl_points::AclPoints::of_statement(
                     &prepared.dummy_parsed,
-                    acl,
-                )?;
-            } else {
-                // 時点ごとに生存 → USAGE → 表の権限。`BEGIN` 時点でない入口は `src`（最新）を読み取り元にする。
-                self.check_prepared_acl_by_point(
-                    session,
-                    prepared,
-                    src,
-                    reads_begin,
-                    if reads_begin { extra } else { src },
-                    || Ok(&prepared.dummy_parsed),
-                )?;
-            }
+                    Self::acl_source_in_txn(txn),
+                    begin_snap,
+                    if reads_begin { extra } else { src }.into(),
+                ),
+                || Ok(&prepared.dummy_parsed),
+            )?;
             // カーソル文は txn の開いているカーソルから列を引く（従来の経路）。
             if matches!(prepared.dummy_parsed, ParsedSql::Cursor(_)) {
                 return self.describe_parsed_in_txn_unscrubbed(
