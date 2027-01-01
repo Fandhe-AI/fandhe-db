@@ -2,7 +2,8 @@
 //! どちらも無くても全行走査で同じ結果になる。設計記録: `docs/design/key-gin-index-rebuild.md`。
 //!
 //! - 大きさ: 変更ログが有効なときだけ、書く前に数えて 1 commit の残りに収まるかを確かめる
-//! - 大きさの覚え: 作った Tx が大きさの上限で拒否されたら、その大きさが半分以下になるまで作らない
+//! - 大きさの覚え: 上限の 4 分の 1 以上の索引を作った Tx が大きさの上限で拒否されたら、その大きさが
+//!   半分以下になるまで作らない
 //! - 時間の覚え: 時間の上限で確定できなければ、作り直しだけにかかった時間を覚える。次は、残り時間が
 //!   その 2 倍に足りない文だけが作らない。作れたら消す
 //! - 固定: 一度作らないと決めた索引は、その Tx の間は作らない（`ROLLBACK TO` でも戻さない）
@@ -18,6 +19,8 @@ const REMEMBERED_PER_TENANT: usize = 64;
 const REMEMBERED_MAX: usize = 4096;
 /// 残り時間が覚えた時間のこの倍に足りない文は作らない。
 const TIME_MARGIN: u32 = 2;
+/// 作り終えた後の時間切れで覚える時間は、かかった時間のこの倍まで（無関係な遅い文で伸び続けないように）。
+const AFTER_BUILD_CAP: u32 = 4;
 
 thread_local! {
     static TIMEOUTS: Cell<u64> = const { Cell::new(0) };
@@ -138,12 +141,23 @@ impl Remembered {
         lock(&self.0).map.get(id).copied().unwrap_or_default()
     }
 
-    /// 時間切れを覚える。続けて起きるたびに 2 倍にして、やり直しが有限回で止まるようにする。
+    /// 作る途中の時間切れを覚える。続けて起きるたびに 2 倍にして、やり直しが有限回で止まるようにする。
     fn note_timed_out(&self, id: &IndexId, spent: Duration) {
         let mut entries = lock(&self.0);
         let memory = entries.entry(id);
         let doubled = memory.cost.map(|c| c.saturating_mul(TIME_MARGIN));
         memory.cost = Some(doubled.map_or(spent, |d| d.max(spent)));
+    }
+
+    /// 作り終えた後の時間切れを覚える。索引が原因とは限らないので、[`AFTER_BUILD_CAP`] 倍で頭打ちにする。
+    fn note_timed_out_after(&self, id: &IndexId, spent: Duration) {
+        let mut entries = lock(&self.0);
+        let memory = entries.entry(id);
+        let old = memory.cost.unwrap_or_default();
+        let grown = old
+            .saturating_mul(TIME_MARGIN)
+            .min(spent.saturating_mul(AFTER_BUILD_CAP));
+        memory.cost = Some(old.max(grown).max(spent));
     }
 
     fn note_refused(&self, id: &IndexId, keys: usize) {
@@ -162,6 +176,8 @@ impl Remembered {
 #[derive(Debug, Clone, Copy, Default)]
 struct Built {
     keys: usize,
+    /// 拒否の主な原因になりうる大きさか。
+    large: bool,
     spent: Duration,
 }
 
@@ -169,10 +185,12 @@ struct Built {
 struct State {
     remembered: Arc<Remembered>,
     skipped: BTreeSet<IndexId>,
-    /// この Tx が実際に書いた索引。
+    /// この Tx が最後まで作った索引。
     built: BTreeMap<IndexId, Built>,
     /// 最初に作ったスレッドと、その時点の時間切れの回数。
     timeouts_at_first_build: Option<(ThreadId, u64)>,
+    /// Tx の時間の上限を、確認点を通らずに（文の境目で）超えた。
+    expired: bool,
     committed: bool,
 }
 
@@ -196,7 +214,7 @@ impl TxnBuilds {
     /// commit が大きさの上限で拒否された: この Tx で作った索引を覚える。
     pub(crate) fn remember_built(&self) {
         let st = lock(&self.0);
-        for (id, built) in &st.built {
+        for (id, built) in st.built.iter().filter(|(_, b)| b.large) {
             st.remembered.note_refused(id, built.keys);
         }
     }
@@ -209,12 +227,13 @@ impl Drop for TxnBuilds {
             .0
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let timed_out = st.timeouts_at_first_build.is_some_and(|(thread, count)| {
-            thread == std::thread::current().id() && count != timeouts()
-        });
+        let timed_out = st.expired
+            || st.timeouts_at_first_build.is_some_and(|(thread, count)| {
+                thread == std::thread::current().id() && count != timeouts()
+            });
         if timed_out && !st.committed {
             for (id, built) in &st.built {
-                st.remembered.note_timed_out(id, built.spent);
+                st.remembered.note_timed_out_after(id, built.spent);
             }
         }
     }
@@ -264,9 +283,30 @@ pub(crate) fn was_refused_at(
     .unwrap_or(false)
 }
 
+/// Tx の時間の上限を文の境目で超えた。writer を破棄する前に呼ぶ（Tx の終わりに覚える）。
+pub(crate) fn note_txn_expired(write_txn: &redb::WriteTransaction) {
+    with(write_txn, |st| st.expired = true);
+}
+
 /// 表を作り直したときに覚えを引き継がないよう、`table` の分を消す。
 pub(crate) fn forget_table(write_txn: &redb::WriteTransaction, table: &str) {
     with(write_txn, |st| st.remembered.forget_table(table));
+}
+
+/// 数える段・消す段の中断を確かめる間隔。
+const CHUNK: usize = 1024;
+
+/// `done` 件を読み終えて次へ進むとき、かたまりの境目なら文の期限・取り消しを確かめる。小さい表では確認点を
+/// 増やさない（変更ログの有無で確認点の数が変わらないようにする）。
+pub(crate) fn check_between_chunks(
+    done: usize,
+    site: &'static str,
+) -> Result<(), crate::interrupt::InterruptReason> {
+    if done > 0 && done % CHUNK == 0 {
+        crate::interrupt::check_now_reason_at(site)
+    } else {
+        Ok(())
+    }
 }
 
 /// 索引を作り始める（数える段を含む）。返すガードが落ちるまでを、作る時間に数える。
@@ -287,6 +327,7 @@ pub(crate) fn building(write_txn: &redb::WriteTransaction, id: IndexId) -> Build
         timeouts_at_start,
         started,
         keys: None,
+        finished: false,
     }
 }
 
@@ -295,14 +336,20 @@ pub(crate) struct Building<'a> {
     id: IndexId,
     timeouts_at_start: u64,
     started: Instant,
-    /// 書き始めたら、数えたキーの数（数えていなければ 0）。
-    keys: Option<usize>,
+    /// 書き始めたら、数えたキーの数（数えていなければ 0）と、大きいかどうか。
+    keys: Option<(usize, bool)>,
+    finished: bool,
 }
 
 impl Building<'_> {
     /// 数え終えて、書き始める。
-    pub(crate) fn write(&mut self, keys: usize) {
-        self.keys = Some(keys);
+    pub(crate) fn write(&mut self, keys: usize, large: bool) {
+        self.keys = Some((keys, large));
+    }
+
+    /// 最後まで作れた。呼ばずに落ちた分（途中の失敗）は、作った扱いにしない。
+    pub(crate) fn finish(&mut self) {
+        self.finished = true;
     }
 }
 
@@ -314,10 +361,11 @@ impl Drop for Building<'_> {
         with(self.write_txn, |st| {
             if interrupted {
                 st.remembered.note_timed_out(&self.id, spent);
-            } else if let Some(keys) = self.keys {
+            } else if let (true, Some((keys, large))) = (self.finished, self.keys) {
                 st.timeouts_at_first_build
                     .get_or_insert((std::thread::current().id(), self.timeouts_at_start));
-                st.built.insert(self.id.clone(), Built { keys, spent });
+                let built = Built { keys, large, spent };
+                st.built.insert(self.id.clone(), built);
             }
         });
     }
@@ -352,6 +400,33 @@ mod tests {
         assert_eq!(failures, 2);
     }
 
+    /// 作り終えた後の時間切れだけが繰り返す場合。作り直しが残り時間の 8 分の 1 を超えれば 3 回までに
+    /// 作らなくなり、それより小さければ、覚える時間は 4 倍で止まる。
+    #[test]
+    fn timeouts_after_the_build_are_capped() {
+        let left = MS(1000);
+        for (build, failures, cost) in [(300, 2, 600), (150, 3, 600), (100, 20, 400)] {
+            let memory = Remembered::default();
+            let index = id("a", "i");
+            let skips = || {
+                memory
+                    .get(&index)
+                    .cost
+                    .is_some_and(|c| left < c * TIME_MARGIN)
+            };
+            let mut seen = 0;
+            while !skips() && seen < 20 {
+                memory.note_timed_out_after(&index, MS(build));
+                seen += 1;
+            }
+            assert_eq!(
+                (seen, memory.get(&index).cost),
+                (failures, Some(MS(cost))),
+                "{build}"
+            );
+        }
+    }
+
     #[test]
     fn a_timeout_after_the_build_is_recorded_when_the_transaction_ends() {
         let memory = Arc::new(Remembered::default());
@@ -364,6 +439,7 @@ mod tests {
                 st.timeouts_at_first_build = Some((std::thread::current().id(), timeouts()));
                 let built = Built {
                     keys: 3,
+                    large: true,
                     spent: MS(7),
                 };
                 st.built.insert(index.clone(), built);
@@ -396,6 +472,25 @@ mod tests {
             .join()
             .expect("drop");
         assert_eq!(memory.get(&index).cost, None);
+    }
+
+    /// 途中で失敗した作り直し（[`Building::finish`] を呼ばずに落ちる）は、作った扱いにしない。
+    #[test]
+    fn only_a_finished_build_counts_as_built() {
+        let path = crate::test_util::temp_db::unique_db_path("index-build-finished");
+        let _g = crate::test_util::temp_db::CleanupGuard(path.clone());
+        let storage = crate::storage::Storage::open(&path).expect("open");
+        let txn = storage.begin_write_txn().expect("begin");
+        for (name, finish) in [("failed", false), ("done", true)] {
+            let mut guard = building(&txn, id("a", name));
+            guard.write(1, true);
+            if finish {
+                guard.finish();
+            }
+        }
+        let built = with(&txn, |st| st.built.keys().cloned().collect::<Vec<_>>());
+        assert_eq!(built, Some(vec![id("a", "done")]));
+        txn.abort().expect("abort");
     }
 
     #[test]

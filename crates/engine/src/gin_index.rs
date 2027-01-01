@@ -422,7 +422,7 @@ where
     // 数える段も作る時間に含める。関数を出るまで。
     let mut building = (!skip).then(|| crate::index_build::building(write_txn, id.clone()));
     if let Some(building) = building.as_mut() {
-        let mut keys = 0;
+        let (mut keys, mut large) = (0, false);
         if let Some(room) = crate::storage::change_log::capture_headroom(write_txn) {
             let counted = rebuild_keys(
                 row_table,
@@ -430,16 +430,19 @@ where
                 schema,
                 tenant_id,
                 target,
+                signature,
                 limits,
                 room,
             )?;
             match counted {
-                Some(n) if !crate::index_build::was_refused_at(write_txn, &id, n) => keys = n,
+                Some(n) if !crate::index_build::was_refused_at(write_txn, &id, n.keys) => {
+                    (keys, large) = (n.keys, room.is_large(&n));
+                }
                 _ => skip = true,
             }
         }
         if !skip {
-            building.write(keys);
+            building.write(keys, large);
         }
     }
     if skip {
@@ -478,6 +481,9 @@ where
             marker_value(signature).as_slice(),
         )
         .map_err(storage_error)?;
+    if let Some(building) = building.as_mut() {
+        building.finish();
+    }
     Ok(Ensured::Rebuilt)
 }
 
@@ -495,18 +501,21 @@ fn rebuild_keys<R>(
     schema: &TableSchema,
     tenant_id: &str,
     target: &Target,
+    signature: &[u8],
     limits: &GinLimits,
     room: crate::storage::change_log::Headroom,
-) -> Result<Option<usize>, TenantWriteError>
+) -> Result<Option<crate::storage::change_log::Size>, TenantWriteError>
 where
     R: ReadableTable<(&'static str, u64), &'static [u8]>,
 {
     let size = |sub: &[u8]| <(&str, &[u8]) as redb::Value>::as_bytes(&(tenant_id, sub)).len();
-    let (mut keys, mut bytes, mut values) = (0usize, 0usize, 0usize);
-    let over = |keys: usize, bytes: usize, values: usize| {
-        keys > room.keys
-            || bytes > room.key_bytes
-            || bytes.saturating_add(values) > room.payload_bytes
+    let mut total = crate::storage::change_log::Size::default();
+    let mut scanned = 0;
+    let mut step = || {
+        let done = scanned;
+        scanned += 1;
+        crate::index_build::check_between_chunks(done, "gin_index_build")
+            .map_err(|r| TenantWriteError::Catalog(crate::catalog::CatalogError::Interrupted(r)))
     };
     let start = (tenant_id, [].as_slice());
     let end = (tenant_id, [0xffu8].as_slice());
@@ -514,11 +523,13 @@ where
         .range::<(&str, &[u8])>(start..end)
         .map_err(storage_error)?
     {
-        check_build()?;
+        step()?;
         let (k, _) = entry.map_err(storage_error)?;
-        keys = keys.saturating_add(1);
-        bytes = bytes.saturating_add(size(k.value().1));
-        if over(keys, bytes, values) {
+        // 消す分として数え、下で書き直すと分かったら書く分へ移す。
+        total.keys = total.keys.saturating_add(1);
+        total.removes = total.removes.saturating_add(1);
+        total.key_bytes = total.key_bytes.saturating_add(size(k.value().1));
+        if !room.fits(&total) {
             return Ok(None);
         }
     }
@@ -528,7 +539,7 @@ where
         .range::<(&str, u64)>(first..=last)
         .map_err(storage_error)?
     {
-        check_build()?;
+        step()?;
         let (k, v) = entry.map_err(storage_error)?;
         let (key_tenant, id) = split_row_key(k.value());
         if key_tenant != tenant_id {
@@ -543,25 +554,28 @@ where
             subs.push(posting_subkey(e, id)?);
         }
         subs.push(reverse_subkey(id));
-        values = values.saturating_add(encode_reverse(&entries)?.len());
+        total.values = total.values.saturating_add(encode_reverse(&entries)?.len());
         for sub in subs {
             let existing = index_table
                 .get((tenant_id, sub.as_slice()))
                 .map_err(storage_error)?
                 .is_some();
-            if !existing {
-                keys = keys.saturating_add(1);
-                bytes = bytes.saturating_add(size(&sub));
+            if existing {
+                total.removes = total.removes.saturating_sub(1);
+            } else {
+                total.keys = total.keys.saturating_add(1);
+                total.key_bytes = total.key_bytes.saturating_add(size(&sub));
             }
         }
-        if over(keys, bytes, values) {
+        if !room.fits(&total) {
             return Ok(None);
         }
     }
     // マーカーの 1 キー。
-    let keys = keys.saturating_add(1);
-    let bytes = bytes.saturating_add(size(&MARKER_SUBKEY));
-    Ok((!over(keys, bytes, values)).then_some(keys))
+    total.keys = total.keys.saturating_add(1);
+    total.key_bytes = total.key_bytes.saturating_add(size(&MARKER_SUBKEY));
+    total.values = total.values.saturating_add(marker_value(signature).len());
+    Ok(room.fits(&total).then_some(total))
 }
 
 /// 読み取り側（`sql::gin_scan`）の窓口。宣言と実スキーマから書き込み側と**同じ**シグネチャを組み立て、

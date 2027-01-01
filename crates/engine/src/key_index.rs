@@ -800,7 +800,7 @@ pub(crate) fn ensure_index_in_txn_with(
     // 数える段も作る時間に含める。関数を出るまで。
     let mut building = skippable.then(|| crate::index_build::building(write_txn, id.clone()));
     if let Some(building) = building.as_mut() {
-        let mut keys = 0;
+        let (mut keys, mut large) = (0, false);
         if let Some(room) = crate::storage::change_log::capture_headroom(write_txn) {
             let counted = backfill_keys(
                 write_txn,
@@ -813,14 +813,16 @@ pub(crate) fn ensure_index_in_txn_with(
                 room,
             )?;
             match counted {
-                Some(n) if !crate::index_build::was_refused_at(write_txn, &id, n) => keys = n,
+                Some(n) if !crate::index_build::was_refused_at(write_txn, &id, n.keys) => {
+                    (keys, large) = (n.keys, room.is_large(&n));
+                }
                 _ => {
                     crate::index_build::skip(write_txn, id);
                     return Ok(());
                 }
             }
         }
-        building.write(keys);
+        building.write(keys, large);
     }
     clear_unregistered_entries(write_txn, &fwd_name, &rev_name, tenant_id)?;
     match write_txn.open_table_logged(crate::catalog::user_rows_table_def(&row_table_name)) {
@@ -870,6 +872,9 @@ pub(crate) fn ensure_index_in_txn_with(
     let mut reg = open_kv_table(write_txn, REGISTRY_TABLE)?;
     reg.insert((table, name.as_str(), tenant_id), ())
         .map_err(CatalogError::from)?;
+    if let Some(building) = building.as_mut() {
+        building.finish();
+    }
     Ok(())
 }
 
@@ -894,7 +899,7 @@ fn backfill_keys(
     rev_name: &str,
     id: &IndexId,
     room: crate::storage::change_log::Headroom,
-) -> Result<Option<usize>, TenantWriteError> {
+) -> Result<Option<crate::storage::change_log::Size>, TenantWriteError> {
     let tenant_id = id.tenant.as_str();
     // 登録簿の 1 キー分から始める。
     let registry = <(&str, &str, &str) as redb::Value>::as_bytes(&(
@@ -902,9 +907,18 @@ fn backfill_keys(
         id.name.as_str(),
         tenant_id,
     ));
-    let mut keys = 1usize;
-    let mut bytes = registry.len();
-    let mut values = 0usize;
+    let mut size = crate::storage::change_log::Size {
+        keys: 1,
+        key_bytes: registry.len(),
+        ..Default::default()
+    };
+    let mut scanned = 0;
+    let mut step = || {
+        let done = scanned;
+        scanned += 1;
+        crate::index_build::check_between_chunks(done, "key_index_build")
+            .map_err(|r| TenantWriteError::Catalog(CatalogError::Interrupted(r)))
+    };
     // 残っているエントリを消す分（順引きと逆引き）。
     let existing = write_txn
         .list_tables()
@@ -916,37 +930,40 @@ fn backfill_keys(
             .range::<(&str, u64)>((tenant_id, 0)..=(tenant_id, u64::MAX))
             .map_err(CatalogError::from)?
         {
-            check_build(false)?;
+            step()?;
             let (k, v) = entry.map_err(CatalogError::from)?;
             let raw = k.value().1;
             let fwd = <(&str, &[u8], u64) as redb::Value>::as_bytes(&(tenant_id, v.value(), raw));
             let back = <(&str, u64) as redb::Value>::as_bytes(&(tenant_id, raw));
-            keys = keys.saturating_add(2);
-            bytes = bytes.saturating_add(fwd.len()).saturating_add(back.len());
-            if keys > room.keys || bytes > room.key_bytes {
+            size.keys = size.keys.saturating_add(2);
+            size.removes = size.removes.saturating_add(2);
+            size.key_bytes = size
+                .key_bytes
+                .saturating_add(fwd.len())
+                .saturating_add(back.len());
+            if !room.fits(&size) {
                 return Ok(None);
             }
         }
     }
-    let row_table =
-        match write_txn.open_table_logged(crate::catalog::user_rows_table_def(row_table_name)) {
-            Ok(t) => t,
-            Err(redb::TableError::TableDoesNotExist(_)) => {
-                return Ok((keys <= room.keys && bytes <= room.key_bytes).then_some(keys))
-            }
-            Err(e) => {
-                return Err(TenantWriteError::from(crate::catalog::map_row_table_error(
-                    e,
-                )))
-            }
-        };
+    let row_table = match write_txn
+        .open_table_logged(crate::catalog::user_rows_table_def(row_table_name))
+    {
+        Ok(t) => t,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(room.fits(&size).then_some(size)),
+        Err(e) => {
+            return Err(TenantWriteError::from(crate::catalog::map_row_table_error(
+                e,
+            )))
+        }
+    };
     let start = std::ops::Bound::Included(row_key(tenant_id, RowId::from_index_raw(0)));
     let end = std::ops::Bound::Included(row_key(tenant_id, RowId::from_index_raw(u64::MAX)));
     for entry in row_table
         .range::<(&str, u64)>((start, end))
         .map_err(CatalogError::from)?
     {
-        check_build(false)?;
+        step()?;
         let (k, v) = entry.map_err(CatalogError::from)?;
         let (key_tenant, rowid) = split_row_key(k.value());
         if key_tenant != tenant_id {
@@ -959,18 +976,21 @@ fn backfill_keys(
         let raw = rowid.to_index_raw();
         let fwd = <(&str, &[u8], u64) as redb::Value>::as_bytes(&(tenant_id, key.as_slice(), raw));
         let rev = <(&str, u64) as redb::Value>::as_bytes(&(tenant_id, raw));
-        keys = keys.saturating_add(2);
-        bytes = bytes.saturating_add(fwd.len()).saturating_add(rev.len());
-        values = values.saturating_add(key.len());
-        if keys > room.keys
-            || bytes > room.key_bytes
-            || bytes.saturating_add(values) > room.payload_bytes
-        {
+        size.keys = size.keys.saturating_add(2);
+        size.key_bytes = size
+            .key_bytes
+            .saturating_add(fwd.len())
+            .saturating_add(rev.len());
+        size.values = size.values.saturating_add(key.len());
+        if !room.fits(&size) {
             return Ok(None);
         }
     }
-    Ok((keys <= room.keys && bytes <= room.key_bytes).then_some(keys))
+    Ok(room.fits(&size).then_some(size))
 }
+
+/// 残りエントリを 1 度に消す件数（中断を確かめる間隔と同じ）。
+const CLEAR_CHUNK: usize = 1024;
 
 /// 未登録の索引に残るエントリ（途中で止めた作り直しなど）を、作る前に消す。残すと古いキーが
 /// 「在る」と読まれる。
@@ -982,6 +1002,7 @@ fn clear_unregistered_entries(
 ) -> Result<(), TenantWriteError> {
     let mut fwd = open_kv_table(write_txn, fwd_table_def(fwd_name))?;
     let mut rev = open_kv_table(write_txn, rev_table_def(rev_name))?;
+    let mut cleared = 0;
     loop {
         let mut victims: Vec<(u64, Vec<u8>)> = Vec::new();
         for entry in rev
@@ -990,13 +1011,16 @@ fn clear_unregistered_entries(
         {
             let (k, v) = entry.map_err(CatalogError::from)?;
             victims.push((k.value().1, v.value().to_vec()));
-            if victims.len() >= 1024 {
+            if victims.len() >= CLEAR_CHUNK {
                 break;
             }
         }
         if victims.is_empty() {
             return Ok(());
         }
+        crate::index_build::check_between_chunks(cleared, "key_index_clear")
+            .map_err(|r| TenantWriteError::Catalog(CatalogError::Interrupted(r)))?;
+        cleared += victims.len();
         for (id, key) in &victims {
             fwd.remove((tenant_id, key.as_slice(), *id))
                 .map_err(CatalogError::from)?;

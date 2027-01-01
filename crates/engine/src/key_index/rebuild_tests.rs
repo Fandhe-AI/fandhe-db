@@ -8,6 +8,7 @@ use crate::interrupt::{DeadlineScope, StatementDeadline};
 use crate::kernel::CpuScalarProvider;
 use crate::policy::PolicyContext;
 use crate::sql::mode::SessionState;
+use crate::sql::transaction::{SessionTransaction, TransactionLimits};
 use crate::storage::change_log::CaptureLimits;
 use crate::storage::{Storage, Visibility};
 use crate::test_util::temp_db::{unique_db_path, CleanupGuard};
@@ -537,7 +538,7 @@ fn a_timeout_inside_an_explicit_transaction_is_remembered_at_once() {
     }
 }
 
-/// 作る途中（数える段と書く段）で止めた分を `ROLLBACK TO` の後に確定しても、後の判定は行と一致する。
+/// 作る途中で止めた分を `ROLLBACK TO` の後に確定しても、後の判定は行と一致する。
 #[test]
 fn a_build_interrupted_inside_a_savepoint_leaves_no_wrong_answers() {
     // 作る段で最初に当たる確認の番号を、同じ形の別の DB で調べる。
@@ -548,7 +549,7 @@ fn a_build_interrupted_inside_a_savepoint_leaves_no_wrong_answers() {
         let core = open(&path, None);
         time_out_at(&core, "DELETE FROM p WHERE id = 150", "key_index_build")
     };
-    for n in [first, first + 220, first + 380] {
+    for n in [first, first + 100, first + 190] {
         let path = unique_db_path("key-rebuild-savepoint");
         let _g = CleanupGuard(path.clone());
         seed_fk_rows(&path);
@@ -754,7 +755,7 @@ fn a_skipped_index_is_not_built_later_in_the_same_transaction() {
         .expect("iter")
         .map(|e| crate::storage::rowid::split_row_key(e.expect("entry").0.value()).1)
         .collect();
-    ids.sort_unstable_by_key(|id| id.to_index_raw());
+    ids.sort_by_key(|id| id.to_index_raw());
     // 末尾 3 行は 901・902・903。902（参照先は 1）を残し、参照先の 1 を含む行を消す。
     let written = ids[ids.len() - 2];
     let removed = &ids[..ids.len() - 3];
@@ -950,4 +951,250 @@ fn skipping_a_gin_index_keeps_the_value_limits() {
         .expect("a value within the limits");
         assert!(!gin_marker(&core, "t1"), "{how}");
     }
+}
+
+/// 作り直しに [`BOUNDARY_COST`] かかったことにする試験で使う Tx の上限。
+const TXN_LIMIT: Duration = Duration::from_secs(60);
+const BOUNDARY_COST: Duration = Duration::from_secs(40);
+
+fn txn_with<'e>(limit: Duration, statements: u32) -> SessionTransaction<'e> {
+    SessionTransaction::new(TransactionLimits {
+        max_duration: limit,
+        max_statements: statements,
+    })
+}
+
+fn run_in<'e>(
+    core: &'e EngineCore,
+    ctx: &PolicyContext,
+    session: &mut SessionState,
+    txn: &mut SessionTransaction<'e>,
+    sql: &str,
+) -> Result<(), String> {
+    core.execute_sql_in_txn(ctx, session, txn, sql)
+        .map(|_| ())
+        .map_err(|e| e.wire_code().to_string())
+}
+
+/// 索引を作った後、確認点を通らない文の境目で Tx の上限を超えても覚える。文数の上限では覚えない。
+#[test]
+fn an_expiry_found_at_a_statement_boundary_is_remembered() {
+    let delete = "DELETE FROM p WHERE id = 150";
+    for end in [
+        "commit",
+        "statement",
+        "savepoint",
+        "rollback to",
+        "idle",
+        "implicit commit",
+        "implicit idle",
+        "statement count",
+    ] {
+        let path = unique_db_path("key-rebuild-boundary-expiry");
+        let _g = CleanupGuard(path.clone());
+        seed_fk_rows(&path);
+        let core = open(&path, None);
+        let (ctx, mut session) = context("t1");
+        {
+            let _clock = crate::interrupt::advance_clock(Duration::ZERO);
+            let statements = if end == "statement count" { 2 } else { 100 };
+            let mut txn = txn_with(TXN_LIMIT, statements);
+            let implicit = end.starts_with("implicit");
+            if implicit {
+                core.begin_implicit_transaction(&mut txn, &session)
+                    .expect("implicit");
+            }
+            if !implicit {
+                run_in(&core, &ctx, &mut session, &mut txn, "BEGIN").expect("begin");
+            }
+            if end == "rollback to" {
+                run_in(&core, &ctx, &mut session, &mut txn, "SAVEPOINT a").expect("savepoint");
+            }
+            crate::index_build::set_build_cost_for_test(BOUNDARY_COST);
+            run_in(&core, &ctx, &mut session, &mut txn, delete).expect(end);
+            crate::index_build::set_build_cost_for_test(Duration::ZERO);
+            if end == "rollback to" {
+                let duplicate = "INSERT INTO p (id, code, note) VALUES (1, 1, 0)";
+                run_in(&core, &ctx, &mut session, &mut txn, duplicate).expect_err("duplicate");
+            }
+            if end != "statement count" {
+                txn.age_for_test(TXN_LIMIT * 2);
+            }
+            let next = match end {
+                "commit" => "COMMIT",
+                "statement" | "statement count" => "UPDATE p SET note = 1 WHERE id = 1",
+                "savepoint" => "SAVEPOINT s",
+                "rollback to" => "ROLLBACK TO SAVEPOINT a",
+                _ => "",
+            };
+            match end {
+                "idle" | "implicit idle" => assert!(txn.release_if_expired(), "{end}"),
+                "implicit commit" => {
+                    let refused = txn.commit_implicit(&mut session).expect_err(end);
+                    assert_eq!(refused.wire_code(), "54000");
+                }
+                "statement count" => {
+                    run_in(&core, &ctx, &mut session, &mut txn, next).expect("last allowed");
+                    assert_eq!(
+                        run_in(&core, &ctx, &mut session, &mut txn, next),
+                        Err("54000".to_string()),
+                        "{end}"
+                    );
+                }
+                _ => assert_eq!(
+                    run_in(&core, &ctx, &mut session, &mut txn, next),
+                    Err("54000".to_string()),
+                    "{end}"
+                ),
+            }
+        }
+        let (ctx, mut session) = context("t1");
+        let mut txn = txn_with(TXN_LIMIT, 100);
+        for sql in ["BEGIN", delete, "COMMIT"] {
+            core.execute_sql_in_txn(&ctx, &mut session, &mut txn, sql)
+                .unwrap_or_else(|e| panic!("{end} {sql}: {e}"));
+        }
+        let built = registered(&core, "c", "pcode", "t1");
+        assert_eq!(built, end == "statement count", "{end}");
+    }
+}
+
+/// 覚えた時間は、文の期限が無くても Tx の残り時間と比べる。
+#[test]
+fn the_remaining_time_of_the_transaction_decides_too() {
+    let delete = "DELETE FROM p WHERE id = 150";
+    for (limit, built) in [(TXN_LIMIT, false), (TXN_LIMIT * 10, true)] {
+        let path = unique_db_path("key-rebuild-txn-remaining");
+        let _g = CleanupGuard(path.clone());
+        seed_fk_rows(&path);
+        let core = open(&path, None);
+        {
+            let _clock = crate::interrupt::advance_clock(Duration::ZERO);
+            time_out_with_cost(&core, delete, "key_index_build", BOUNDARY_COST);
+        }
+        let (ctx, mut session) = context("t1");
+        let mut txn = txn_with(limit, 100);
+        for sql in ["BEGIN", delete, "COMMIT"] {
+            core.execute_sql_in_txn(&ctx, &mut session, &mut txn, sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        assert_eq!(registered(&core, "c", "pcode", "t1"), built, "{limit:?}");
+    }
+}
+
+/// 小さい索引を作った Tx が別の理由で大きさの上限に当たっても、その索引は覚えない。
+#[test]
+fn a_small_index_is_not_blamed_for_a_refusal() {
+    let path = unique_db_path("key-rebuild-small");
+    let _g = CleanupGuard(path.clone());
+    seed_fk_rows(&path);
+    let core = open(&path, Some(2000));
+    let more = (1000..2100)
+        .map(|i| format!("({i}, {i}, 0)"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let (ctx, mut session) = context("t1");
+    let mut txn = core.new_session_transaction();
+    let mut run_in_txn = |sql: &str| {
+        core.execute_sql_in_txn(&ctx, &mut session, &mut txn, sql)
+            .map(|_| ())
+            .map_err(|e| e.wire_code().to_string())
+    };
+    run_in_txn("BEGIN").expect("begin");
+    run_in_txn("DELETE FROM p WHERE id = 150").expect("delete");
+    run_in_txn(&format!("INSERT INTO p (id, code, note) VALUES {more}")).expect("insert");
+    assert_eq!(run_in_txn("COMMIT"), Err("54000".to_string()));
+    exec(&core, "DELETE FROM p WHERE id = 150").expect("delete");
+    assert!(registered(&core, "c", "pcode", "t1"));
+}
+
+/// 見積もりは記録の長さの欄も数えるので、ペイロードの上限のどこでも 1 回目で書ける。
+#[test]
+fn the_estimate_covers_the_payload_limit() {
+    let path = unique_db_path("key-rebuild-payload");
+    let _g = CleanupGuard(path.clone());
+    let rows = (1..=1000)
+        .map(|i| format!("({i}, {i})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    run(
+        &path,
+        &[
+            "CREATE TABLE p (id INT PRIMARY KEY, code INT UNIQUE)".to_string(),
+            "CREATE TABLE c (id INT PRIMARY KEY, pcode INT REFERENCES p (code))".to_string(),
+            format!("INSERT INTO p (id, code) VALUES {rows}"),
+            format!("INSERT INTO c (id, pcode) VALUES {rows}"),
+            "DELETE FROM c WHERE id = 900".to_string(),
+        ],
+    );
+    // 上の DELETE は子の側なので、参照元の索引はまだ無い。
+    let mut seen = std::collections::BTreeSet::new();
+    for max_payload_bytes in (20_000..=100_000).step_by(2_000) {
+        let copy = unique_db_path("key-rebuild-payload-step");
+        let _g = CleanupGuard(copy.clone());
+        std::fs::copy(&path, &copy).expect("copy");
+        let mut storage = Storage::open(&copy).expect("open");
+        let limits = CaptureLimits {
+            max_payload_bytes,
+            ..CaptureLimits::default()
+        };
+        storage.enable_change_log_with(limits).expect("enable");
+        let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
+        assert!(!registered(&core, "c", "pcode", "t1"));
+        exec(&core, "DELETE FROM p WHERE id = 900")
+            .unwrap_or_else(|e| panic!("{max_payload_bytes}: {e}"));
+        seen.insert(registered(&core, "c", "pcode", "t1"));
+    }
+    assert_eq!(seen.len(), 2, "the sweep crosses the boundary");
+}
+
+/// 1,024 件を超える表は、数える段と残りエントリを消す段でも、かたまりの境目で文の期限を確かめる。
+#[test]
+fn counting_and_clearing_observe_the_deadline_between_chunks() {
+    let path = unique_db_path("key-rebuild-chunks");
+    let _g = CleanupGuard(path.clone());
+    let rows = (1..=1500)
+        .map(|i| format!("({i}, {i})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    run(
+        &path,
+        &[
+            "CREATE TABLE p (id INT PRIMARY KEY, code INT UNIQUE)".to_string(),
+            "CREATE TABLE c (id INT PRIMARY KEY, pcode INT REFERENCES p (code))".to_string(),
+            format!("INSERT INTO p (id, code) VALUES {rows}, (9000, 9000)"),
+            format!("INSERT INTO c (id, pcode) VALUES {rows}"),
+        ],
+    );
+    let delete = "DELETE FROM p WHERE id = 9000";
+    // 参照元の索引を作ってから登録だけを外し、残りエントリがある状態にする。
+    {
+        let core = open(&path, None);
+        exec(&core, delete).expect("builds the index");
+        exec(&core, "INSERT INTO p (id, code) VALUES (9000, 9000)").expect("restore");
+        let name = super::index_name_for_columns(&["pcode".to_string()]);
+        let txn = core.storage_handle().db().begin_write().expect("write");
+        let removed = txn
+            .open_table(super::REGISTRY_TABLE)
+            .expect("registry")
+            .remove(("c", name.as_str(), "t1"))
+            .expect("remove")
+            .is_some();
+        assert!(removed);
+        txn.commit().expect("commit");
+    }
+    let core = open(&path, None);
+    // かたまりの境目は即時の確認なので、それも数える注入を使う。
+    for n in 0..20_000 {
+        let _ = crate::interrupt::take_site_log();
+        let guard = crate::interrupt::install_fire_after_checks_counting_immediate(n);
+        let result = exec(&core, delete);
+        drop(guard);
+        assert_eq!(result, Err("57014".to_string()), "{n}");
+        let log = crate::interrupt::take_site_log();
+        if log.iter().any(|r| r.3 && r.0 == "key_index_clear") {
+            return;
+        }
+    }
+    panic!("no check while clearing");
 }
