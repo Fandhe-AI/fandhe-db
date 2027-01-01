@@ -128,35 +128,7 @@ impl EngineCore {
 
     /// 明示・暗黙 Tx の関数・ポリシー・権限・ロール・トリガの DDL を、Tx の共有 write txn へ積む。
     /// 判定順・失敗時の Tx の遷移はモジュールドキュメントのとおり。呼び出し元が `Err` で Tx を `Failed` にする。
-    ///
-    /// Tx の持続時間上限の期限を張り（writer の待機が打ち切る。`statement_timeout` との早い方が勝つ）、
-    /// Tx の期限で打ち切られた場合は復帰不可の `Failed` と `54000` にする（表・索引の DDL と同じ契約）。
     pub(super) fn execute_security_ddl_in_txn<'e>(
-        &'e self,
-        ctx: &PolicyContext,
-        session: &mut SessionState,
-        txn: &mut SessionTransaction<'e>,
-        parsed: &ParsedSql,
-    ) -> Result<SqlOutcome, SqlSurfaceError> {
-        let deadline = match txn.duration_deadline() {
-            Ok(d) => d,
-            Err(e) => {
-                txn.fail_unrecoverable();
-                return Err(e);
-            }
-        };
-        let guard = deadline.map(crate::interrupt::DeadlineScope::install);
-        let result = self.execute_security_ddl_in_txn_inner(ctx, session, txn, parsed);
-        drop(guard);
-        match result {
-            Err(SqlSurfaceError::QueryCanceled {
-                reason: crate::interrupt::InterruptReason::StatementTimeout,
-            }) if txn.duration_exceeded() => Err(txn.fail_duration_exceeded()),
-            other => other,
-        }
-    }
-
-    fn execute_security_ddl_in_txn_inner<'e>(
         &'e self,
         ctx: &PolicyContext,
         session: &mut SessionState,

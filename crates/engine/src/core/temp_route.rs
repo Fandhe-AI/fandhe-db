@@ -754,9 +754,11 @@ impl EngineCore {
                 Ok(outcome)
             }
             TransactionStatus::InTransaction => {
-                let result = self.commit_temp_copy_in_txn(ctx, session, txn, &target, batch);
-                if result.is_err() {
-                    txn.fail();
+                let result = txn.with_duration_limit(|txn| {
+                    self.commit_temp_copy_in_txn(ctx, session, txn, &target, batch)
+                });
+                if let Err(e) = &result {
+                    txn.fail_for(e);
                 }
                 result
             }
@@ -817,9 +819,9 @@ impl EngineCore {
         batch: crate::sql::copy::CopyInBatch,
     ) -> Result<crate::sql::exec::InsertOutcome, SqlSurfaceError> {
         // Issue #1953（SQL-71）: 同上。期限切れの `Err` は呼び出し元（`commit_copy_in_txn_in_session`）が
-        // `txn.fail()` へ渡す。
+        // `txn.fail_for` へ渡す。
         let _deadline_scope = crate::interrupt::DeadlineScope::install(batch.deadline);
-        batch.deadline.check()?;
+        crate::interrupt::check_now()?;
         self.check_temp_copy_target(ctx, session, target)?;
         txn.check_and_register_statement(None)?;
         let store = &target.store;

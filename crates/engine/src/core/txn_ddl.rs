@@ -16,7 +16,7 @@
 //! DDL を積んだ後に同じ Tx で実行できる文は、結線を済ませた最小の種類だけ（[`check_post_ddl_statement`]。
 //! `EXPLAIN` 系・`COPY` は write txn を読み取り源にした形のみ）。確定済みカタログと write txn 上の内容が
 //! 食い違う経路を作らないため、それ以外は `0A000` で拒否する（fail-closed）。既存行を走査する DDL は、Tx の
-//! 持続時間上限（`SessionTransaction::duration_deadline`）を走査ループが見て打ち切る（超過は `Failed` と `54000`）。
+//! 持続時間上限（`SessionTransaction::with_duration_limit`）を走査ループが見て打ち切る（超過は `Failed` と `54000`）。
 //! 拡張クエリで照合の根拠を持たない文（版が食い違う portal 等）は [`check_extended_execute_after_ddl`] が拒否する。
 
 use super::{EngineCore, ParsedSql};
@@ -2044,38 +2044,6 @@ impl EngineCore {
         Ok(result)
     }
 
-    /// 明示・暗黙 Tx の表・索引の DDL を、Tx の共有 write txn へ積む（`execute_in_active_txn_inner` の
-    /// `CreateTable`・`DropTable`・`AlterTable`・`CreateIndex`・`DropIndex` の腕から呼ばれる）。
-    /// 判定順・失敗時の Tx の遷移はモジュールドキュメントのとおり。呼び出し元が `Err` で Tx を `Failed` にする。
-    ///
-    /// Issue #3314: 本体の前に Tx の持続時間上限の期限を張り（writer の待機と既存行の走査ループの確認点が
-    /// 打ち切る。`statement_timeout` との早い方が勝つ）、Tx の期限で打ち切られた場合は復帰不可の `Failed` と
-    /// `54000` にする（文の開始時点の上限超過と同じ契約）。確認点はすべて commit 前にあるため副作用は残らない。
-    pub(super) fn execute_table_ddl_in_txn<'e>(
-        &'e self,
-        ctx: &PolicyContext,
-        session: &mut SessionState,
-        txn: &mut SessionTransaction<'e>,
-        parsed: &ParsedSql,
-    ) -> Result<SqlOutcome, SqlSurfaceError> {
-        let deadline = match txn.duration_deadline() {
-            Ok(d) => d,
-            Err(e) => {
-                txn.fail_unrecoverable();
-                return Err(e);
-            }
-        };
-        let guard = deadline.map(crate::interrupt::DeadlineScope::install);
-        let result = self.execute_table_ddl_in_txn_inner(ctx, session, txn, parsed);
-        drop(guard);
-        match result {
-            Err(SqlSurfaceError::QueryCanceled {
-                reason: crate::interrupt::InterruptReason::StatementTimeout,
-            }) if txn.duration_exceeded() => Err(txn.fail_duration_exceeded()),
-            other => other,
-        }
-    }
-
     /// 内部キー（`#<id>.<name>`）の SCHEMA が、この Tx で新しく足したものか（確定済みカタログに無いか。Issue #3749）。
     /// SCHEMA ID は再利用されず、writer を持つ間は他セッションが commit できないため、確定済みカタログに ID が
     /// 無ければこの Tx の追加と判定できる。読み取りの失敗は fail-closed（`internal`）で返す。
@@ -2174,7 +2142,7 @@ impl EngineCore {
         crate::sql::schema_privilege::check_schema_create(session, &lookup)
     }
 
-    /// Tx 内の SCHEMA 配下を含む `DROP TABLE` の事前判定（Issue #3746。`execute_table_ddl_in_txn_inner` の
+    /// Tx 内の SCHEMA 配下を含む `DROP TABLE` の事前判定（Issue #3746。`execute_table_ddl_in_txn` の
     /// `DropTable` の腕から、writer 取得後・DDL の印を立てる前に呼ばれる）。何も書かないため、失敗しても
     /// `ROLLBACK TO` で戻れる。SCHEMA ごとの生存・USAGE を
     /// [`Self::recheck_schema_target_in_write_txn`] で判定し直す（所有者ゲートは持たない）。
@@ -2770,8 +2738,10 @@ impl EngineCore {
         Ok(())
     }
 
-    /// [`Self::execute_table_ddl_in_txn`] の本体（期限を張った区間の内側で実行される）。
-    fn execute_table_ddl_in_txn_inner<'e>(
+    /// 明示・暗黙 Tx の表・索引の DDL を、Tx の共有 write txn へ積む（`execute_in_active_txn_inner` の
+    /// `CreateTable`・`DropTable`・`AlterTable`・`CreateIndex`・`DropIndex` の腕から呼ばれる）。
+    /// 判定順・失敗時の Tx の遷移はモジュールドキュメントのとおり。呼び出し元が `Err` で Tx を `Failed` にする。
+    pub(super) fn execute_table_ddl_in_txn<'e>(
         &'e self,
         ctx: &PolicyContext,
         session: &mut SessionState,

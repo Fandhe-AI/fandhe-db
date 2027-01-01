@@ -19,9 +19,10 @@ use crate::sql::privilege_gate::writer_recheck::{
     note_committed, AfterWriter, NotNeeded, PreparedDemand, RecordedRequirement, WriterRecheckScope,
 };
 use crate::sql::privilege_gate::Principal;
-use crate::sql::transaction::{SessionTransaction, TransactionStatus};
+use crate::sql::transaction::{SessionTransaction, TransactionLimits, TransactionStatus};
 use crate::storage::{Storage, Visibility};
 use crate::test_util::temp_db::{unique_db_path, CleanupGuard};
+use std::time::Duration;
 
 const A: &str = "tenant-a";
 
@@ -507,4 +508,117 @@ fn a_policy_seen_before_the_writer_is_compared_after_it() {
     let select = "SELECT k FROM ta LIMIT 1";
     assert_eq!(code(run(Some(select), Some(true), false)), "ok");
     assert_eq!(code(run(None, Some(false), true)), "ok");
+}
+
+/// 読んだ後に時間の上限を過ぎた明示 Tx が、待たずに占有を取るときのコードを、`tb`（権限なし）と `ta`（権限あり）の要求の
+/// 順に返す。`conflict` なら、読んだ表へほかの書き手が先に確定する。上限の前に読み終えなければ `None`。
+fn codes_past_the_limit(f: &Fx, limit: Duration, conflict: bool) -> Option<[String; 2]> {
+    let mut s = bound(f.alice, false);
+    let mut txn = f.core.new_session_transaction();
+    for sql in ["BEGIN", "SELECT k FROM ta LIMIT 1"] {
+        if run_txn(f, &mut s, &mut txn, sql) != "ok" {
+            return None;
+        }
+    }
+    if conflict {
+        f.admin_run("INSERT INTO ta VALUES (1) USING OPERATION_ID 'conflict'");
+    }
+    std::thread::sleep(limit);
+    let codes = ["tb", "ta"].map(|table| {
+        code(WriterRecheckScope::run_decided(
+            f.requirement(table),
+            || txn.ensure_writer_with(&ctx(), true),
+        ))
+    });
+    assert_eq!(txn.status(), TransactionStatus::Failed, "{codes:?}");
+    assert!(f.writer_is_free(), "{codes:?}");
+    Some(codes)
+}
+
+/// 占有を取った後の失敗が重なれば、権限の拒否・直列化の衝突・Tx の時間の上限の順に返す（SQL-31・SQL-38 のポインタ、
+/// Issue #4661）。上限を過ぎていても権限の拒否を見落とさず、どの失敗でも占有は残らない。
+#[test]
+fn failures_after_the_writer_are_reported_in_a_fixed_order() {
+    let mut f = fx("recheck-order");
+    f.admin_run("GRANT SELECT ON ta TO alice");
+    for (conflict, second) in [(false, "54000"), (true, "40001")] {
+        let mut limit = Duration::from_millis(50);
+        let codes = loop {
+            let limits = TransactionLimits {
+                max_duration: limit,
+                ..TransactionLimits::default()
+            };
+            f = Fx {
+                core: f.core.with_transaction_limits(limits),
+                ..f
+            };
+            if let Some(codes) = codes_past_the_limit(&f, limit, conflict) {
+                break codes;
+            }
+            // 遅い機械では、読み終わる長さまで上限を延ばす。
+            limit *= 2;
+            assert!(limit < Duration::from_secs(60), "the read never finished");
+        };
+        assert_eq!(codes, ["42501", second], "conflict {conflict}");
+    }
+}
+
+/// 残り時間が切れる位置を文の全体で 1 つずつずらす。占有を取れなければ `55P03` で、権限の拒否は見せない。取れれば、
+/// 再判定の前後のどこで切れても `42501` で拒否する。待つ前に切れていれば `54000`。
+#[test]
+fn time_running_out_never_hides_or_leaks_the_refusal() {
+    use crate::interrupt::{clock_reads, schedule_clock_jump};
+    let f = fx("recheck-time-left");
+    let f = Fx {
+        core: f.core.with_write_lock_wait(Duration::from_millis(100)),
+        ..f
+    };
+    let outer = WriterRecheckScope::enter();
+    outer.decide(f.requirement("tb"));
+    let sweep = |refusal: &str, held: bool| {
+        let mut seen = Vec::new();
+        for after in 0.. {
+            let mut s = bound(f.alice, false);
+            let mut txn = f.core.new_session_transaction();
+            assert_eq!(run_txn(&f, &mut s, &mut txn, "BEGIN"), "ok");
+            let before = clock_reads();
+            let got = {
+                let _jump = schedule_clock_jump(after, Duration::from_secs(3600));
+                let sql = "INSERT INTO ta VALUES (1) USING OPERATION_ID 'late'";
+                run_txn(&f, &mut s, &mut txn, sql)
+            };
+            assert!(got == "54000" || got == refusal, "read {after}: {got}");
+            assert_eq!(txn.status(), TransactionStatus::Failed, "read {after}");
+            // 外側の要求に拒否されない、文の権限で判定しない入口で見る。
+            let free = || {
+                f.core
+                    .storage
+                    .begin_rebuild_txn(false, Duration::ZERO)
+                    .is_ok()
+            };
+            assert!(held || free(), "read {after}");
+            if clock_reads() - before <= after {
+                break;
+            }
+            seen.push(got);
+        }
+        assert!(seen.iter().any(|c| c == refusal), "{seen:?}");
+        assert!(seen.iter().any(|c| c == "54000"), "{seen:?}");
+    };
+    std::thread::scope(|t| {
+        let (held, wait_held) = std::sync::mpsc::channel();
+        let (release, wait_release) = std::sync::mpsc::channel::<()>();
+        let storage = &f.core.storage;
+        t.spawn(move || {
+            let _writer = storage.begin_explicit_write_txn().expect("holder");
+            held.send(()).expect("held");
+            let _ = wait_release.recv();
+        });
+        wait_held.recv().expect("held");
+        sweep("55P03", true);
+        drop(release);
+    });
+    sweep("42501", false);
+    drop(outer);
+    assert!(f.rows("SELECT k FROM ta LIMIT 10").is_empty());
 }

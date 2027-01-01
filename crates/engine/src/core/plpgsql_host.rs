@@ -1539,9 +1539,9 @@ impl EngineCore {
             TransactionStatus::Failed => return Err(txn.take_failed_error()),
             TransactionStatus::InTransaction => {}
         }
-        let r = self.run_plpgsql_active(ctx, session, txn, call);
-        if r.is_err() {
-            txn.fail();
+        let r = txn.with_duration_limit(|txn| self.run_plpgsql_active(ctx, session, txn, call));
+        if let Err(e) = &r {
+            txn.fail_for(e);
         }
         r.map_err(|e| self.scrub_error(ctx, e))
     }
@@ -1561,14 +1561,15 @@ impl EngineCore {
         Self::check_resolution_tenant(session, ctx)?;
         txn.begin_implicit(&self.storage, session)
             .map_err(|e| self.scrub_error(ctx, e))?;
-        match self.run_plpgsql_active(ctx, session, txn, call) {
+        match txn.with_duration_limit(|txn| self.run_plpgsql_active(ctx, session, txn, call)) {
             Ok(out) => {
                 txn.commit_implicit(session)
                     .map_err(|e| self.scrub_error(ctx, e))?;
                 Ok(out)
             }
             Err(e) => {
-                txn.abort_implicit();
+                // 暗黙 Tx はどの失敗でも `Idle` へ戻る。時間の上限なら、書いた表の作り直しも 1 回進む。
+                txn.fail_for(&e);
                 Err(self.scrub_error(ctx, e))
             }
         }
@@ -1734,8 +1735,8 @@ impl EngineCore {
             TransactionStatus::InTransaction => {}
         }
         let r = self.run_trigger_active(ctx, session, txn, inv);
-        if r.is_err() {
-            txn.fail();
+        if let Err(e) = &r {
+            txn.fail_for(e);
         }
         r.map_err(|e| self.scrub_error(ctx, e))
     }

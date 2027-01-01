@@ -217,6 +217,29 @@ impl<'a> Call<'a> {
     }
 }
 
+#[cfg(feature = "test-sync-points")]
+impl EngineCore {
+    /// 整数を返す本体 `src` を [`EngineCore::run_plpgsql_autocommit`] で実行する。本体の型が見えない
+    /// `constraint` の作り直しの試験が呼ぶ。
+    pub(crate) fn run_plpgsql_autocommit_for_test<'e>(
+        &'e self,
+        c: &PolicyContext,
+        s: &mut SessionState,
+        txn: &mut SessionTransaction<'e>,
+        src: &str,
+    ) -> Result<(), SqlSurfaceError> {
+        let call = call(src);
+        let (body, ret) = call.prepared(self);
+        let inv = PlInvocation {
+            body: &body,
+            args: Vec::new(),
+            ret: &ret,
+            opts: call.opts,
+        };
+        self.run_plpgsql_autocommit(c, s, txn, inv).map(|_| ())
+    }
+}
+
 const INSERT_P: &str =
     "INSERT INTO docs (id, embedding, lang, n) VALUES (p, '[0.1,0.2]', 'body', 7)";
 

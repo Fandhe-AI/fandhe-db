@@ -1,7 +1,7 @@
 //! 明示・暗黙トランザクション内の `CREATE MATERIALIZED VIEW` の実行入口（SQL-80・TABLE-42。設計記録:
 //! `docs/design/explicit-transaction.md`「明示トランザクションの DDL の方式」）。
 //!
-//! `core/txn_ddl.rs` の `execute_table_ddl_in_txn_inner` が委ねる。本体は autocommit と同じ `matview_exec.rs` の
+//! `core/txn_ddl.rs` の `execute_table_ddl_in_txn` が委ねる。本体は autocommit と同じ `matview_exec.rs` の
 //! `create_materialized_view_body` で、共有 write txn を受け取り commit しない（commit は Tx の COMMIT が 1 回だけ行う）。
 //! 同期で評価するのは実行者の文脈だけで、他文脈は印を立てて COMMIT の成功後にジョブを起こす（Issue #3945）。
 //! `REFRESH`・`DROP MATERIALIZED VIEW`（Issue #3703）も同じ入口。REFRESH は SCHEMA 配下・DDL を積んだ後を `0A000` で拒否し、
@@ -58,7 +58,7 @@ fn after_ddl_unsupported() -> SqlSurfaceError {
 }
 
 impl EngineCore {
-    /// `CREATE MATERIALIZED VIEW` を Tx の共有 write txn へ積む。`execute_table_ddl_in_txn_inner` から呼ばれる。
+    /// `CREATE MATERIALIZED VIEW` を Tx の共有 write txn へ積む。`execute_table_ddl_in_txn` から呼ばれる。
     /// 判定順・失敗時の Tx の遷移はモジュールドキュメントのとおり。
     pub(super) fn execute_matview_ddl_in_txn_inner<'e>(
         &'e self,

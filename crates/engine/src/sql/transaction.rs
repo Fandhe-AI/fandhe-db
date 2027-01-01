@@ -809,6 +809,8 @@ struct ActiveTxn<'e> {
     /// 無くなれば drop する（生存中は redb のページ解放が遅れるため寿命を最小にする）。
     /// 同一 savepoint へ何度でも復元できる。`ActiveTxn` を捨てる全経路で自動的に drop される。
     savepoint_base: Option<redb::Savepoint>,
+    /// writer を取る前に、登録された一意キー索引の作り直しを 1 回進めた印（Issue #4661）。
+    carried_rebuild: Option<crate::constraint::rebuild::CarriedRebuild>,
     /// dirty テーブル判定（[`SessionTransaction::dirty_tables`]）が確定済み世代を
     /// 読むための参照。`Active` の間だけ保持する（`begin` が渡す）。
     storage: &'e crate::storage::Storage,
@@ -1060,6 +1062,56 @@ pub fn transaction_limit_exceeded_error() -> SqlSurfaceError {
     SqlSurfaceError::payload_too_large(LIMIT_EXCEEDED_MESSAGE)
 }
 
+/// 文の途中で Tx の時間の上限を過ぎたエラー。文言・SQLSTATE は [`transaction_limit_exceeded_error`] と同じ。
+fn duration_timeout_error() -> SqlSurfaceError {
+    SqlSurfaceError::QueryCanceled {
+        reason: crate::interrupt::InterruptReason::TransactionTimeout,
+    }
+}
+
+/// 文・`COMMIT` の途中で Tx の時間の上限を過ぎて止まったか。
+pub(crate) fn is_duration_timeout(e: &SqlSurfaceError) -> bool {
+    matches!(
+        e,
+        SqlSurfaceError::QueryCanceled {
+            reason: crate::interrupt::InterruptReason::TransactionTimeout
+        }
+    )
+}
+
+/// Tx の時間の上限の時刻。時刻で表せないほど長い上限（`Duration::MAX` など）は、過ぎることが無いので `None`。
+fn duration_end(started_at: Instant, max_duration: Duration) -> Option<Instant> {
+    started_at.checked_add(max_duration)
+}
+
+/// 書き込みの占有を取る前の待ちを Tx の残り時間で切る（占有を取っても、書く前に `54000` になるため）。
+/// - 切れた待ちは、待機上限で切れたときと同じ `55P03`・同じ文言（ERR-7 の再試行できるコード。残り時間は見せない）
+/// - 文の期限（`statement_timeout`）のほうが早ければ、待機上限のときと同じく `57014` のまま
+/// - 待たない取得（`NOWAIT`・`SKIP LOCKED`）の結果は変えない
+fn wait_within_duration<T>(
+    until: Option<Instant>,
+    acquire: WriterAcquire,
+    f: impl FnOnce() -> Result<T, SqlSurfaceError>,
+) -> Result<T, SqlSurfaceError> {
+    let Some(until) = until.filter(|_| !acquire.is_nowait()) else {
+        return f();
+    };
+    let limit =
+        crate::interrupt::DeadlineScope::install(crate::interrupt::StatementDeadline::at(until));
+    let result = f();
+    drop(limit);
+    result.map_err(|e| match e {
+        SqlSurfaceError::QueryCanceled {
+            reason: crate::interrupt::InterruptReason::StatementTimeout,
+        } if crate::interrupt::clock_now() >= until
+            && !crate::interrupt::current_deadline().is_expired_at(until) =>
+        {
+            SqlSurfaceError::LockNotAvailable
+        }
+        other => other,
+    })
+}
+
 /// 明示トランザクションの最大持続時間（ミリ秒）の下限（Issue #1553・SQL-46 のポインタ）。
 pub const MIN_TRANSACTION_DURATION_MS: u64 = 100;
 /// 最大持続時間（ミリ秒）の既定値（`TransactionLimits::default()` と同値）。
@@ -1197,7 +1249,7 @@ pub struct SessionTransaction<'e> {
     oid_prefetch_class: Option<crate::catalog::oid_ddl::OidPrefetchClass>,
     /// 暗黙 Tx が [`Self::release_if_expired`] で破棄されたことの印（[`Self::take_implicit_expired`]）。
     implicit_expired: bool,
-    /// 今の Tx の開始で、登録済みの一意キー索引の作り直しを進めた（[`Self::advanced_rebuild`]）。
+    /// [`Self::advanced_rebuild`]。次の Tx の開始で偽に戻す。
     advanced_rebuild: bool,
     /// 実行中の簡易クエリ 1 通・Sync 区間の記録（無ければ `None`）。`SessionState` ではなくここに置くのは、
     /// 巻き戻しが使うセッションの写しに、終わった通の記録を残さないため。
@@ -1547,6 +1599,15 @@ impl<'e> SessionTransaction<'e> {
         Ok(started)
     }
 
+    /// 登録された作り直しを進めた印を、無事に終わったものとして外す（[`crate::constraint::rebuild::CarriedRebuild`]）。
+    pub(crate) fn finish_carried_rebuild(&mut self) {
+        if let TxnState::Active(active) | TxnState::FailedRecoverable(active) = &mut self.state {
+            if let Some(carried) = active.carried_rebuild.take() {
+                carried.finish();
+            }
+        }
+    }
+
     /// DDL を積んでいない暗黙 `Active` なら true。索引の作り直しを Tx の外へ出せるかの判定に使う（DDL を積んだ Tx の
     /// 定義は外から見えない）。
     pub(crate) fn is_implicit_without_ddl(&self) -> bool {
@@ -1653,12 +1714,15 @@ impl<'e> SessionTransaction<'e> {
                     written_by_tenant,
                     written_tables,
                     storage,
+                    read_snapshot,
+                    registration,
                     mut cursors,
                     ..
                 } = *active;
                 if started_at.elapsed() > self.limits.max_duration {
                     drop(writer);
-                    crate::constraint::rebuild::advance_written(storage, &written_by_tenant);
+                    drop((read_snapshot, registration, cursors));
+                    self.advance_unless_done(storage, &written_by_tenant);
                     *session = session_at_begin;
                     return Err(SqlSurfaceError::payload_too_large(LIMIT_EXCEEDED_MESSAGE));
                 }
@@ -1673,15 +1737,19 @@ impl<'e> SessionTransaction<'e> {
                     &written_tables,
                     &function_scopes,
                     &ddl,
+                    duration_end(started_at, self.limits.max_duration),
                     session_at_begin,
                     session,
                 );
                 // 移すのは commit の成功後だけ（失敗時は `cursors` ごと破棄。`WITHOUT HOLD` も同じ）。
-                if committed.is_ok() {
-                    cursors.move_held_into(&mut self.held_cursors);
-                } else if is_commit_refused(&committed) {
-                    // 作り直しを含む commit が上限を超えたら、次の再試行のために writer の外で進める（Issue #4661）。
-                    crate::constraint::rebuild::advance_written(storage, &written_by_tenant);
+                match &committed {
+                    Ok(()) => cursors.move_held_into(&mut self.held_cursors),
+                    // 上限で取り消された作り直しを、次の再試行のために writer の外で進める（Issue #4661）。
+                    Err(e) if discards_rebuild(e) => {
+                        drop((read_snapshot, registration, cursors));
+                        self.advance_unless_done(storage, &written_by_tenant);
+                    }
+                    Err(_) => {}
                 }
                 committed
             }
@@ -1723,52 +1791,43 @@ impl<'e> SessionTransaction<'e> {
             return false;
         }
         if let TxnState::Active(active) = std::mem::replace(&mut self.state, TxnState::Idle) {
-            let ActiveTxn {
-                writer,
-                written_by_tenant,
-                storage,
-                ..
-            } = *active;
-            drop(writer);
-            crate::constraint::rebuild::advance_written(storage, &written_by_tenant);
+            self.release_and_advance_rebuild(*active, true);
         }
         true
     }
 
-    /// 明示 Tx の writer を放し、時間切れ・作り直しのために失敗した文が残した作り直しを 1 回だけ進める（Issue #4661）。
+    /// Tx の占有とスナップショットを放し、時間切れ・作り直しのために失敗した文が残した作り直しを 1 回だけ進める（Issue #4661）。
     /// `over_limit`（時間の上限）なら、書いた表に登録済みのものも対象にする。`BEGIN` 時点のセッション状態を返す。
     /// 次の Tx の開始で進める経路は残り時間と休みに頼るので、上限の後半に書く Tx だけの表では、ここで進めないと再試行が終わらない。
-    fn release_and_advance_rebuild(&self, active: ActiveTxn<'e>, over_limit: bool) -> SessionState {
-        let ActiveTxn {
-            writer,
-            savepoint_base,
-            written_by_tenant,
-            mut unfinished_rebuilds,
-            storage,
-            session_at_begin,
-            ..
-        } = active;
-        drop(savepoint_base);
-        drop(writer);
+    fn release_and_advance_rebuild(
+        &mut self,
+        mut active: ActiveTxn<'e>,
+        over_limit: bool,
+    ) -> SessionState {
+        active.savepoint_base = None;
+        let storage = active.storage;
+        let session_at_begin = std::mem::take(&mut active.session_at_begin);
+        let mut unfinished_rebuilds = std::mem::take(&mut active.unfinished_rebuilds);
         if over_limit {
-            unfinished_rebuilds.extend(written_by_tenant);
+            unfinished_rebuilds.append(&mut active.written_by_tenant);
         }
+        drop(active);
         self.advance_unless_done(storage, &unfinished_rebuilds);
         session_at_begin
     }
 
-    /// 書いた表の登録済みの作り直しを 1 回だけ進める。この Tx の開始で進めていれば何もしない。
+    /// 書いた表の登録済みの作り直しを 1 回だけ進める。この Tx の開始か終わりで進めていれば何もしない。
     fn advance_unless_done(
-        &self,
+        &mut self,
         storage: &crate::storage::Storage,
         written: &std::collections::BTreeSet<(String, String)>,
     ) {
         if !self.advanced_rebuild {
-            crate::constraint::rebuild::advance_written(storage, written);
+            self.advanced_rebuild = crate::constraint::rebuild::advance_written(storage, written);
         }
     }
 
-    /// この Tx の開始で、登録済みの一意キー索引の作り直しを進めたか。
+    /// この Tx が、登録済みの一意キー索引の作り直しを開始で進めたか、終わりに試したか。
     pub(crate) fn advanced_rebuild(&self) -> bool {
         self.advanced_rebuild
     }
@@ -1925,6 +1984,7 @@ impl<'e> SessionTransaction<'e> {
                     cursors: crate::sql::cursor::CursorRegistry::new(),
                     savepoints: crate::sql::savepoint::SavepointStack::new(),
                     savepoint_base: None,
+                    carried_rebuild: None,
                     storage,
                 }));
                 Ok(true)
@@ -1992,6 +2052,9 @@ impl<'e> SessionTransaction<'e> {
                     written_tables,
                     storage,
                     savepoint_base,
+                    carried_rebuild,
+                    read_snapshot,
+                    registration,
                     mut cursors,
                     ..
                 } = *active;
@@ -2001,6 +2064,7 @@ impl<'e> SessionTransaction<'e> {
                 if started_at.elapsed() > self.limits.max_duration {
                     // `writer` を drop（abort）し、内包する permit を解放する。
                     drop(writer);
+                    drop((read_snapshot, registration, cursors, carried_rebuild));
                     unfinished_rebuilds.extend(written_by_tenant);
                     self.advance_unless_done(storage, &unfinished_rebuilds);
                     self.state = TxnState::Failed {
@@ -2021,15 +2085,35 @@ impl<'e> SessionTransaction<'e> {
                     &written_tables,
                     &function_scopes,
                     &ddl,
+                    duration_end(started_at, self.limits.max_duration),
                     session_at_begin,
                     session,
                 );
                 // 移すのは commit の成功後だけ（失敗時は `cursors` ごと破棄。`WITHOUT HOLD` も同じ）。
-                if committed.is_ok() {
-                    cursors.move_held_into(&mut self.held_cursors);
-                } else if is_commit_refused(&committed) {
-                    unfinished_rebuilds.extend(written_by_tenant);
+                match &committed {
+                    Ok(()) => {
+                        cursors.move_held_into(&mut self.held_cursors);
+                        if let Some(carried) = carried_rebuild {
+                            carried.finish();
+                        }
+                    }
+                    Err(e) => {
+                        // 確定の検査の途中で時間の上限を過ぎたら、上の上限超過と同じ失敗状態にする（`session` は
+                        // 開始時点へ復元済み）。
+                        if is_duration_timeout(e) {
+                            self.state = TxnState::Failed {
+                                session_at_begin: Box::new(session.clone()),
+                                expired: false,
+                            };
+                        }
+                        if discards_rebuild(e) {
+                            unfinished_rebuilds.extend(written_by_tenant);
+                        }
+                        drop(carried_rebuild);
+                    }
                 }
+                // 待つ間に `BEGIN` 時点のスナップショットと commit 記録を引き留めない。
+                drop((read_snapshot, registration, cursors));
                 // writer は放してある。成功していても、`ROLLBACK TO` で復帰した文の作り直しは残る。
                 // 結果は変えない。応答の遅れの上限は `docs/design/unique-index-split-rebuild.md` 2 節。
                 self.advance_unless_done(storage, &unfinished_rebuilds);
@@ -2085,7 +2169,10 @@ impl<'e> SessionTransaction<'e> {
                 warn_no_transaction_in_progress();
                 Ok(())
             }
-            TxnState::Active(active) => {
+            TxnState::Active(mut active) => {
+                if let Some(carried) = active.carried_rebuild.take() {
+                    carried.finish();
+                }
                 // `writer` は先に drop（abort）してから `permit` を解放する
                 // （構造体のフィールド宣言順どおりの drop 順序。writer_gate
                 // モジュールドキュメント参照）。
@@ -3497,38 +3584,58 @@ impl<'e> SessionTransaction<'e> {
                 // OID の払い出しの先取り（Issue #4376）。writer を取る前の独立した commit で確保する。
                 // 待たない取得（`NOWAIT`・`SKIP LOCKED`）は待たない先取りにする。DML・ロックだけの文は、
                 // SCHEMA を持たないテナントで省く（Issue #4462）。
-                crate::catalog::oid_ddl::prefetch_oid_headroom_for_writer(
-                    active.storage,
-                    ctx.tenant_id(),
-                    self.oid_prefetch_class,
-                    crate::catalog::oid_ddl::PREFETCH_WANT,
-                    !acquire.is_nowait(),
-                )?;
-                // 前の Tx が残した一意キー索引の作り直しを 1 commit 分だけ進める（Issue #4661）。
-                if !acquire.is_nowait() {
-                    self.advanced_rebuild |= crate::constraint::rebuild::advance_registered(
+                let until = duration_end(active.started_at, self.limits.max_duration);
+                // 待つ前から上限を過ぎていれば（1 つの文の中で長く読んだ後の最初の書き込み）、待たずに `54000`。
+                if !acquire.is_nowait()
+                    && until.is_some_and(|at| crate::interrupt::clock_now() >= at)
+                {
+                    return Err(duration_timeout_error());
+                }
+                wait_within_duration(until, acquire, || {
+                    crate::catalog::oid_ddl::prefetch_oid_headroom_for_writer(
                         active.storage,
                         ctx.tenant_id(),
-                        active.started_at.checked_add(self.limits.max_duration),
+                        self.oid_prefetch_class,
+                        crate::catalog::oid_ddl::PREFETCH_WANT,
+                        !acquire.is_nowait(),
+                    )
+                })?;
+                // 前の Tx が残した一意キー索引の作り直しを 1 commit 分だけ進める（Issue #4661）。占有の後で拒否される
+                // 文（`INSERT ... SELECT` の中の `nextval` など）では、拒否の前に進むことがある。
+                if !acquire.is_nowait() {
+                    active.carried_rebuild = crate::constraint::rebuild::advance_registered(
+                        active.storage,
+                        ctx.tenant_id(),
+                        until,
                     );
+                    let carried = active.carried_rebuild.as_ref();
+                    self.advanced_rebuild |= carried.is_some_and(|c| c.advanced());
                 }
-                let acquired = if acquire.is_nowait() {
-                    active
-                        .storage
-                        .begin_explicit_write_txn_nowait_for(WriterUse::Statement)
-                } else {
-                    active
-                        .storage
-                        .begin_explicit_write_txn_for(WriterUse::Statement)
-                };
-                let w = match acquired {
-                    Ok(w) => w,
-                    Err(e) if acquire == WriterAcquire::Try && is_write_lock_unavailable(&e) => {
-                        return Ok(false);
+                let acquired = wait_within_duration(until, acquire, || {
+                    let begun = if acquire.is_nowait() {
+                        active
+                            .storage
+                            .begin_explicit_write_txn_nowait_for(WriterUse::Statement)
+                    } else {
+                        active
+                            .storage
+                            .begin_explicit_write_txn_for(WriterUse::Statement)
+                    };
+                    match begun {
+                        Ok(w) => Ok(Some(w)),
+                        Err(e)
+                            if acquire == WriterAcquire::Try && is_write_lock_unavailable(&e) =>
+                        {
+                            Ok(None)
+                        }
+                        Err(e) => Err(map_write_lock_err(e)),
                     }
-                    Err(e) => return Err(map_write_lock_err(e)),
+                })?;
+                let Some(w) = acquired else {
+                    return Ok(false);
                 };
                 active.writer = Some(w);
+                crate::interrupt::txn_deadline::arm();
                 // `SET CONSTRAINTS` を writer 取得前に受理していたら、文単位検査が読む写しを置く（Issue #4242）。
                 if active.constraint_modes != crate::constraint::ConstraintModes::default() {
                     Self::sync_constraint_modes(active);
@@ -3568,6 +3675,11 @@ impl<'e> SessionTransaction<'e> {
         }
         if let TxnState::Active(active) = &mut self.state {
             active.registration = None;
+        }
+        // 待つ間に上限を過ぎていたら、何も書かずに放す。
+        if self.duration_exceeded() {
+            self.fail_unrecoverable();
+            return Err(duration_timeout_error());
         }
         Ok(true)
     }
@@ -4043,18 +4155,43 @@ impl<'e> SessionTransaction<'e> {
             && active.temp.as_ref().is_none_or(|t| t.base.is_some())
     }
 
-    /// 復帰させてはならない失敗（内部エラー・直列化失敗）か。
+    /// 復帰させてはならない失敗（内部エラー・直列化失敗・文の途中で過ぎた時間の上限）か。ルーチンの `EXCEPTION` 節も
+    /// これらを捕まえない。
     pub(crate) fn is_unrecoverable_error(e: &SqlSurfaceError) -> bool {
         matches!(
             e,
             SqlSurfaceError::Internal { .. } | SqlSurfaceError::SerializationFailure
-        )
+        ) || is_duration_timeout(e)
+    }
+
+    /// `f`（1 つの文）の実行中も、書き込みの占有を持つ間は Tx の時間の上限を効かせる。
+    /// - 効くのは確認点（[`crate::interrupt::check`]）だけ。超過は [`Self::fail_for`] で占有を放す失敗になる
+    /// - `f` の中で一意キー索引の作り直しを Tx の外へ出す部分には効かない（`constraint::rebuild`）
+    pub(crate) fn with_duration_limit<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let _limit = match &self.state {
+            TxnState::Active(active) => duration_end(active.started_at, self.limits.max_duration)
+                .map(|at| crate::interrupt::txn_deadline::install(at, active.writer.is_some())),
+            _ => None,
+        };
+        f(self)
     }
 
     /// エラーの種類に応じて [`Self::fail`]（復帰可）か [`Self::fail_unrecoverable`] を選ぶ。
     /// `core.rs` の文実行ディスパッチが、文のエラー（`XX000`・`40001` は復帰不可）で呼ぶ。
     pub(crate) fn fail_for(&mut self, e: &SqlSurfaceError) {
-        if Self::is_unrecoverable_error(e) {
+        if is_duration_timeout(e) {
+            // 文の開始時の上限超過と同じ後始末。今の文が依頼を残していれば、この後で区間の持ち主が 1 回進めるので、
+            // ここでは重ねて進めない。
+            let requested = crate::constraint::rebuild::has_request();
+            let ended = if requested {
+                self.abort_if_implicit()
+            } else {
+                self.abort_implicit_over_limit()
+            };
+            if !ended {
+                self.expire_explicit(false, !requested);
+            }
+        } else if Self::is_unrecoverable_error(e) {
             self.fail_unrecoverable();
         } else {
             self.fail();
@@ -4157,20 +4294,19 @@ impl<'e> SessionTransaction<'e> {
         }
     }
 
-    /// `Active` な Tx の持続時間上限の絶対期限（`started_at + max_duration`。Issue #3314）。
-    /// 既存行を走査する DDL（`core/txn_ddl.rs`）が、走査ループの確認点（`interrupt::check`）と writer 待機を
-    /// Tx の残り時間で打ち切るために張る。`Active` 以外は `Ok(None)`（期限を張らない）。加算が表現範囲を
-    /// 超える場合は fail-closed で `54000`（`StatementDeadline::after` の「0 は無効」を使わない）。
-    pub(crate) fn duration_deadline(
+    /// DDL の文が占有を待つうちに Tx の上限が来た失敗を `54000` で返す（DDL の以前からの応答。ほかの文は
+    /// [`wait_within_duration`] の `55P03`）。占有を取った後の失敗と、待機上限で切れた待ちには触れない。
+    pub(crate) fn report_ddl_wait<T>(
         &self,
-    ) -> Result<Option<crate::interrupt::StatementDeadline>, SqlSurfaceError> {
-        match &self.state {
-            TxnState::Active(active) => active
-                .started_at
-                .checked_add(self.limits.max_duration)
-                .map(|at| Some(crate::interrupt::StatementDeadline::at(at)))
-                .ok_or_else(|| SqlSurfaceError::payload_too_large(LIMIT_EXCEEDED_MESSAGE)),
-            _ => Ok(None),
+        result: Result<T, SqlSurfaceError>,
+    ) -> Result<T, SqlSurfaceError> {
+        match result {
+            Err(SqlSurfaceError::LockNotAvailable)
+                if self.write_txn().is_none() && self.duration_exceeded() =>
+            {
+                Err(duration_timeout_error())
+            }
+            other => other,
         }
     }
 
@@ -4183,15 +4319,6 @@ impl<'e> SessionTransaction<'e> {
             }
             _ => false,
         }
-    }
-
-    /// 文の途中（DDL の走査ループ等）で Tx の持続時間上限を過ぎたとき、文の開始時点の上限超過と同じ後始末
-    /// （writer の解放・取り消した作り直しの 1 回分）をして `54000` を返す。明示 Tx は復帰不可の `Failed`、暗黙 Tx は `Idle`。
-    pub(crate) fn fail_duration_exceeded(&mut self) -> SqlSurfaceError {
-        if !self.abort_implicit_over_limit() {
-            self.expire_explicit(false, true);
-        }
-        SqlSurfaceError::payload_too_large(LIMIT_EXCEEDED_MESSAGE)
     }
 }
 
@@ -4287,11 +4414,13 @@ fn enforce_deferred_in_dirty_tables(
     Ok(())
 }
 
-/// 確定が、1 commit に記録できる量の上限（`54000`）で拒否されたか。一意キー索引の作り直しを含む commit が拒否される
-/// 失敗はこれだけで、`23503`・内部エラーは含まない。どの書き込みが超えさせたかは区別できないので、上限はすべて真にする
-/// （進むのは、作り直しが登録されている表だけ）。
-fn is_commit_refused(committed: &Result<(), SqlSurfaceError>) -> bool {
-    matches!(committed, Err(SqlSurfaceError::PayloadTooLarge { .. }))
+/// 確定が、1 commit に記録できる量の上限か、検査の途中の Tx の時間の上限（どちらも `54000`）で終わったか。
+/// 取り消した作り直しを同じ再試行が繰り返すのはこの 2 つだけで、`23503`・内部エラーは含まない。どの書き込みが
+/// 超えさせたかは区別しない（進むのは、作り直しが登録されている表だけ）。時間の上限で、今の文が依頼を残していれば
+/// 偽（区間の持ち主が進める）。
+fn discards_rebuild(e: &SqlSurfaceError) -> bool {
+    matches!(e, SqlSurfaceError::PayloadTooLarge { .. })
+        || (is_duration_timeout(e) && !crate::constraint::rebuild::has_request())
 }
 
 /// `Active` から取り出した共有書き込みトランザクションを確定する共通本体
@@ -4301,7 +4430,8 @@ fn is_commit_refused(committed: &Result<(), SqlSurfaceError>) -> bool {
 /// 書き込みがあれば、commit の**前**に `written_by_tenant` の各要素について遅延
 /// `FOREIGN KEY` を検査し（TABLE-17・TASK-205、Issue #1077）、違反すれば abort して
 /// `session` を開始時点へ復元し `23503` を返す。commit 自体の失敗も同様にロールバック
-/// 扱いで `XX000`。成功時は `ON COMMIT` を適用する。呼び出し元は事前に `state` を `Idle` にすること。
+/// 扱いで `XX000`。検査の途中で `until`（Tx の時間の上限）を過ぎれば `54000`。成功時は `ON COMMIT` を適用する。
+/// 呼び出し元は事前に `state` を `Idle` にすること。
 // 引数は `ActiveTxn` を分解して渡す 2 つの呼び出し元（明示・暗黙の commit）専用で、構造体に
 // まとめ直しても取り出し・再構築が増えるだけのため、個別の引数のままにする。
 #[allow(clippy::too_many_arguments)]
@@ -4316,6 +4446,7 @@ fn commit_active(
     written_tables: &HashSet<String>,
     function_scopes: &std::collections::BTreeSet<String>,
     ddl: &TxnDdlState,
+    until: Option<Instant>,
     session_at_begin: SessionState,
     session: &mut SessionState,
 ) -> Result<(), SqlSurfaceError> {
@@ -4335,7 +4466,9 @@ fn commit_active(
         } else {
             crate::constraint::DeferredScope::Declared
         };
-        if let Err(e) = enforce_deferred_in_dirty_tables(
+        // Tx の時間の上限は検査の間だけ効かせ、確定の途中では止めない。
+        let limit = until.map(|at| crate::interrupt::txn_deadline::install(at, true));
+        let checked = enforce_deferred_in_dirty_tables(
             storage,
             write_txn,
             written_tables,
@@ -4343,7 +4476,9 @@ fn commit_active(
             ddl,
             &scope,
             "commit",
-        ) {
+        );
+        drop(limit);
+        if let Err(e) = checked {
             // `writer` を drop（abort）し permit を解放したうえで開始時点のセッション状態を復元する
             // （commit 自体の失敗と同じロールバック扱い）。
             drop(writer);

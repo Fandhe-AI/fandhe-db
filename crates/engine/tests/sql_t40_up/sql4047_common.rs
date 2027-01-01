@@ -125,8 +125,13 @@ pub(crate) const COPY_SMALL: &str =
 
 /// 大きな `COPY`（`CHECK_STRIDE` の 1024 を 2 回越える 2,100 行。w は全行 70）。
 pub(crate) fn copy_big() -> String {
+    copy_rows(2100)
+}
+
+/// `rows` 行の `COPY`（行の形は [`copy_big`] と同じ）。
+pub(crate) fn copy_rows(rows: u32) -> String {
     let mut s = String::from("COPY s.t (id, v, w) FROM STDIN USING OPERATION_ID 'cp-4047'\n");
-    for i in 0..2100u32 {
+    for i in 0..rows {
         s.push_str(&format!("{}\t1\t70\n", 1000 + i));
     }
     s

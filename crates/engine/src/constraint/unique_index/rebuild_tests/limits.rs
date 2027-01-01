@@ -81,7 +81,7 @@ fn a_registered_rebuild_is_skipped_when_it_would_exhaust_the_time() {
         let until = Instant::now().checked_add(Duration::from_millis(left));
         let storage = core.storage_handle();
         count_steps(&core, || {
-            crate::constraint::rebuild::advance_registered(storage, "t1", until)
+            crate::constraint::rebuild::advance_registered(storage, "t1", until).map(|c| c.finish())
         })
         .1
     };
@@ -136,6 +136,7 @@ fn one_overrun_rests_every_registered_rebuild_of_the_tenant() {
         let storage = core.storage_handle();
         count_steps(&core, || {
             crate::constraint::rebuild::advance_registered(storage, tenant, until)
+                .map(|c| c.finish())
         })
         .1
     };
@@ -145,7 +146,19 @@ fn one_overrun_rests_every_registered_rebuild_of_the_tenant() {
     for _ in 0..5 {
         assert_eq!(advance("t1", 60_000), 0, "resting");
     }
-    assert_eq!(advance("t2", 60_000), 1, "another tenant is not resting");
+    assert_eq!(
+        advance("t2", 60_000),
+        0,
+        "the writer is not taken again yet"
+    );
+    core.storage_handle()
+        .pending_rebuilds()
+        .end_shared_rest_for_test();
+    assert_eq!(
+        advance("t2", 60_000),
+        1,
+        "another tenant advances once the shared rest ends"
+    );
     let (result, steps) = count_steps(&core, || exec(&core, "t1", &write("uy")));
     assert_eq!(result, Ok(()));
     assert!(steps > 0, "an autocommit write is not affected by the rest");
@@ -268,11 +281,68 @@ fn waiting_for_the_writer_is_bounded_by_the_remaining_time() {
         s.spawn(|| {
             let started = Instant::now();
             let until = started.checked_add(LIMIT);
-            crate::constraint::rebuild::advance_registered(storage, "t1", until);
+            drop(crate::constraint::rebuild::advance_registered(
+                storage, "t1", until,
+            ));
             let waited = started.elapsed();
             assert!(waited < Duration::from_secs(1), "{waited:?}");
         });
     });
+}
+
+/// 作り直しを進めた Tx が成功すれば、使った時間に比例する休みだけになる。上限で終わった・失敗したなら長く休ませる。
+///
+/// 休みの長さは実時間で決まるので、長さではなく、休みの期限が Tx の終わりで置き換わったかどうかで見分ける。
+#[test]
+fn a_transaction_that_does_not_finish_well_rests_the_registered_rebuilds() {
+    /// 失敗した Tx の後の休み。
+    const LONG: Duration = Duration::from_secs(5);
+    const FIRST: &str = "INSERT INTO other (id) VALUES (50)";
+    // 作り直しは、最初の書き込みが占有を取る前に 1 回だけ進む。その後の文と、その応答。`expire` なら途中で上限を過ぎる。
+    for (last, expire, expected) in [
+        ("COMMIT", false, Ok(())),
+        ("ROLLBACK", false, Ok(())),
+        (FIRST, false, Err("23505")),
+        ("SELECT id FROM ux", true, Err("54000")),
+    ] {
+        let (_g, path) = stuck("uniq-limits-carried");
+        run(&path, &OTHER_TABLE);
+        let core = limited(&path);
+        assert_eq!(
+            try_txn(&core, "t1", &["BEGIN", INSERT, "COMMIT"]),
+            Err("54000".to_string())
+        );
+        let pending = core.storage_handle().pending_rebuilds();
+        pending.end_rests_for_test();
+        let rest = || pending.rest_until_for_test("t1").expect("resting");
+        let ((after_write, before_last), steps) = count_steps(&core, || {
+            let ctx = PolicyContext::with_visibilities("t1", [Visibility::Public]).expect("tenant");
+            let mut session = SessionState::default();
+            let mut txn = core.new_session_transaction();
+            let mut exec = |sql: &str| {
+                core.execute_sql_in_txn(&ctx, &mut session, &mut txn, sql)
+                    .map(drop)
+                    .map_err(|e| e.wire_code())
+            };
+            assert_eq!(exec("BEGIN"), Ok(()));
+            let started = Instant::now();
+            assert_eq!(exec(FIRST), Ok(()));
+            let (after_write, now) = (rest(), Instant::now());
+            // 作り直しに使った時間は、この文の時間より長くない。
+            assert!(after_write <= now + (now - started) * 10, "{last}");
+            let _jump =
+                expire.then(|| crate::interrupt::schedule_clock_jump(0, Duration::from_secs(3600)));
+            let before_last = Instant::now();
+            assert_eq!(exec(last), expected, "{last}");
+            (after_write, before_last)
+        });
+        assert_eq!(steps, 1, "{last}");
+        if expected.is_ok() {
+            assert_eq!(rest(), after_write, "{last}: the rest is not replaced");
+        } else {
+            assert!(rest() >= before_last + LONG, "{last}");
+        }
+    }
 }
 
 type Attempt = fn(&EngineCore) -> Result<(), String>;
@@ -363,8 +433,12 @@ const PAUSE: &str = "";
 /// wire 層が要求のたびに行う期限の確認。
 const RELEASE: &str = "<release>";
 
-/// 上限の半分を過ぎてから書き、上限で必ず失敗する明示 Tx を 1 回試し、作り直しの commit の数を返す。
-fn late_attempt(core: &Arc<EngineCore>, steps: &[&str]) -> usize {
+/// 上限で必ず失敗する明示 Tx を 1 回試し、`(失敗した文, 作り直しの commit の数)` を返す。
+fn late_attempt<'s>(
+    core: &Arc<EngineCore>,
+    limit: Duration,
+    steps: &[&'s str],
+) -> (&'s str, usize) {
     let ctx = PolicyContext::with_visibilities("t1", [Visibility::Public, Visibility::Private])
         .expect("valid tenant");
     let mut session = SessionState::default();
@@ -373,13 +447,13 @@ fn late_attempt(core: &Arc<EngineCore>, steps: &[&str]) -> usize {
         let mut failed = None;
         for sql in steps {
             match *sql {
-                PAUSE => std::thread::sleep(LIMIT.mul_f32(0.6)),
+                PAUSE => std::thread::sleep(limit.mul_f32(0.6)),
                 RELEASE => {
                     txn.release_if_expired();
                 }
                 sql => {
                     if let Err(e) = core.execute_sql_in_txn(&ctx, &mut session, &mut txn, sql) {
-                        failed = Some(e.wire_code().to_string());
+                        failed = Some((sql, e.wire_code().to_string()));
                         break;
                     }
                 }
@@ -389,11 +463,26 @@ fn late_attempt(core: &Arc<EngineCore>, steps: &[&str]) -> usize {
             .expect("rollback");
         failed
     });
-    assert_eq!(failed.as_deref(), Some("54000"), "{steps:?}");
-    count
+    let (sql, code) = failed.expect("the transaction must fail");
+    assert_eq!(code, "54000", "{steps:?}");
+    (sql, count)
+}
+
+/// 始まる前に上限を過ぎていた文は、何も実行しないので、作り直しを頼まず、進めもしない。
+#[test]
+fn a_statement_that_starts_after_the_limit_advances_nothing() {
+    let (_g, path) = stuck("uniq-limits-late-start");
+    let core = short(open_limited(&path));
+    let steps = ["BEGIN", PAUSE, PAUSE, INSERT, "COMMIT"];
+    assert_eq!(late_attempt(&core, LIMIT, &steps), (INSERT, 0));
+    let pending = core.storage_handle().pending_rebuilds();
+    assert!(pending.tables_for_test("t1").is_empty());
 }
 
 /// 上限の後半に書き始めて上限で失敗する明示 Tx も、失敗のたびに作り直しを必ず進める。休みと残り時間に頼らない。
+///
+/// 混んだ機械で `INSERT` が上限の内側で始まらなかった回は、この形にならないので数えず、上限を倍にして試し直す。
+/// `INSERT` の途中で過ぎる形は、時計の位置を全部試す `expiry.rs` が固定する。
 #[test]
 fn an_explicit_transaction_ended_by_a_limit_always_advances() {
     let forms: [(&str, &[&str]); 5] = [
@@ -432,16 +521,20 @@ fn an_explicit_transaction_ended_by_a_limit_always_advances() {
                 EngineCore::open(&path).expect("open")
             }
         };
-        let core = short(open());
-        let pending = || {
-            core.storage_handle()
-                .pending_rebuilds()
-                .tables_for_test("t1")
-        };
+        let mut limit = LIMIT;
+        let mut core = with_limit(open(), limit);
         // 1 回で少なくとも 1 行か 1 件のキーが進むので、行の数で必ず終わる。
         for attempt in 0.. {
-            let count = late_attempt(&core, steps);
-            if pending().is_empty() {
+            let (failed, count) = late_attempt(&core, limit, steps);
+            if failed == INSERT {
+                limit *= 2;
+                assert!(limit < LIMIT * 100, "{label}: INSERT never started in time");
+                drop(core);
+                core = with_limit(open(), limit);
+                continue;
+            }
+            let pending = core.storage_handle().pending_rebuilds();
+            if pending.tables_for_test("t1").is_empty() {
                 break;
             }
             assert!(count > 0, "{label}: attempt {attempt} made no progress");

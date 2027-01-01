@@ -734,7 +734,7 @@ pub(crate) fn ensure_index_in_txn(
 
 /// [`ensure_index_in_txn`] の中断確認つき版（Issue #3552）。`interruptible` が真なら backfill の
 /// 行走査で文の期限・切断検出を確認し、中断なら commit 前の `Err` で返す。`ADD FOREIGN KEY` の
-/// 検証経路だけが真で呼び、DML・COMMIT 時の検査は従来どおり中断しない（`ensure_index_in_txn`＝偽）。
+/// 検証経路だけが真で呼び、DML・COMMIT 時の検査は Tx の時間の上限だけを見る（`ensure_index_in_txn`＝偽）。
 pub(crate) fn ensure_index_in_txn_with(
     write_txn: &redb::WriteTransaction,
     table: &str,
@@ -778,11 +778,8 @@ pub(crate) fn ensure_index_in_txn_with(
                 .range::<(&str, u64)>((start, end))
                 .map_err(CatalogError::from)?;
             for entry in &mut iter {
-                // Issue #3552: `interruptible` のときだけ文の期限・切断検出を確認する（commit 前の `Err`）。
-                if interruptible {
-                    crate::interrupt::check_reason_at("key_index_scan_3")
-                        .map_err(|r| TenantWriteError::Catalog(CatalogError::Interrupted(r)))?;
-                }
+                crate::interrupt::check_scan_at(interruptible, "key_index_scan_3")
+                    .map_err(|r| TenantWriteError::Catalog(CatalogError::Interrupted(r)))?;
                 let (k, v) = entry.map_err(CatalogError::from)?;
                 let (key_tenant, rowid) = split_row_key(k.value());
                 let id = rowid.to_index_raw();
@@ -951,7 +948,7 @@ pub(crate) fn all_keys_exist_in_txn(
 
 /// [`all_keys_exist_in_txn`] の中断確認つき版（Issue #3552）。`interruptible` が真なら、キーごとの
 /// 索引照会ループで文の期限・切断検出を確認する（`ADD FOREIGN KEY` の検証だけが真で呼ぶ。DML・COMMIT 時の
-/// 検査は従来どおり中断しない）。
+/// 検査は Tx の時間の上限だけを見る）。
 pub(crate) fn all_keys_exist_in_txn_with(
     write_txn: &redb::WriteTransaction,
     table: &str,
@@ -971,10 +968,8 @@ pub(crate) fn all_keys_exist_in_txn_with(
         interruptible.then_some("table_listing_key_index"),
     )?;
     for key in keys {
-        if interruptible {
-            crate::interrupt::check_reason_at("key_index_scan_4")
-                .map_err(|r| TenantWriteError::Catalog(CatalogError::Interrupted(r)))?;
-        }
+        crate::interrupt::check_scan_at(interruptible, "key_index_scan_4")
+            .map_err(|r| TenantWriteError::Catalog(CatalogError::Interrupted(r)))?;
         if !key_present(&fwd, tenant_id, key)? {
             return Err(TenantWriteError::ForeignKeyViolation);
         }

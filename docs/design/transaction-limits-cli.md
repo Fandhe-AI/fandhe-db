@@ -29,7 +29,7 @@
 
 `SessionTransaction` を共有する全経路（SQL simple／extended・明示トランザクション・暗黙トランザクション・`DECLARE CURSOR`・COPY）。NoSQL（HTTP）表層はトランザクション非対応（`0A000`）のため影響しない。
 
-明示・暗黙トランザクション内の表・索引の DDL（Issue #3314）にも同じ上限が効く。DDL も 1 文として数え、既存行を走査する DDL は writer の待機と走査ループの確認点が `min(文の期限, Tx の残り時間)` で打ち切り、Tx の持続時間を過ぎていれば `54000`（復帰不可の `Failed`）を返す。
+持続時間は、文の開始時と `COMMIT` のほか、書き込みの占有を持つ Tx では文の実行中にも効く（Issue #4661。DDL は Issue #3314 から）。過ぎた文は `54000` で Tx を復帰不可の `Failed` にし、占有を放す。占有を持たない Tx の文は最後まで動く。範囲と、止まらない処理は [explicit-transaction.md](explicit-transaction.md)「占有を持ち続けられる時間」。
 
 拡張クエリの Sync 区間の暗黙 Tx にも同じ値を使う設計（新しい上限は作らない。期限切れの生存印を含む。`wire-extended-query-bind-execute-sync.md` の「Sync 区間の暗黙トランザクション」節・#4320。結線は #4321・#4322）。
 

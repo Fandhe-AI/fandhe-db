@@ -858,6 +858,9 @@ fn an_unrelated_transaction_advances_one_step_and_never_fails_for_it() {
 
     // 登録された表が無くなっていれば登録を外すだけで、Tx は続く。
     exec(&core, "t1", "DROP TABLE ux").expect("drop");
+    core.storage_handle()
+        .pending_rebuilds()
+        .end_rests_for_test();
     let (result, steps) = count_steps(&core, || {
         try_txn(&core, "t1", &["BEGIN", "DELETE FROM other", "COMMIT"])
     });

@@ -1575,8 +1575,8 @@ pub(crate) fn create_table_with_implicit_sequences_in_txn(
     let mut created_ids: Vec<u64> = Vec::with_capacity(serials.len());
     for implicit in serials {
         // 共有 writer を保持したまま列ごとに作るため、Tx の持続時間上限・`statement_timeout` の確認点を置く
-        // （`execute_table_ddl_in_txn` が設定した期限を `CatalogError::Interrupted` で打ち切る。呼び出し元の
-        // `map_create_table_catalog_error` が `57014` 系へ写す。Tx 側は commit 前なので副作用は残らない）。
+        // （張られている期限を `CatalogError::Interrupted` で打ち切る。呼び出し元の
+        // `map_create_table_catalog_error` が `57014`・`54000` へ写す。Tx 側は commit 前なので副作用は残らない）。
         // 間引きなしの即時版を使う（`check_reason` は `CHECK_STRIDE` 回に 1 回しか時計を読まず、列数が少ないと
         // 文頭の 1 回しか効かない）。
         crate::interrupt::check_now_reason_at("column").map_err(CatalogError::Interrupted)?;

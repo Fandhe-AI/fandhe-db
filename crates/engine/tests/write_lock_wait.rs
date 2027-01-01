@@ -10,7 +10,7 @@
 //! 書き込み文（DML・`LOCK TABLE`）へ移った後の契約を固定する。T5 は `BEGIN`・読み取りが待たない
 //! こと、T6 は待ちが最初の書き込み文で起きること、T7 は `LOCK TABLE` の `55P03`（2 セッション E2E）、
 //! T8・T9 は文数・持続時間の上限が writer の待機より前に `BEGIN` 起点で検査されること、
-//! T10 はロック待ちの時間も `BEGIN` 起点の持続時間に入ることを確認する。
+//! T10 はロック待ちの時間も `BEGIN` 起点の持続時間に入り、残り時間で待つのをやめることを確認する。
 //! Issue #1933（SQL-38 ポインタ）: T11 は `BEGIN READ ONLY` が開いている間も別セッションの書き込みが待たないこと。
 //! Issue #2230（SQL-38 ポインタ）: T12〜T15 は行ロック句つき SELECT の writer 取得（待機上限・`NOWAIT` の
 //! `55P03`、解放後の再取得、autocommit の文末解放）を 2 セッションで確認する。
@@ -408,39 +408,44 @@ fn duration_limit_hit_before_writer_wait() {
     assert_eq!(status, TransactionStatus::Failed);
 }
 
-/// T10: ロック待ちの時間も `BEGIN` 起点の持続時間に入る。文の開始時点で上限内なら待って成功し、
-/// 次の文か `COMMIT` が `54000` で拒否して永続化しない（現行の契約）。
+/// T10: ロック待ちの時間も `BEGIN` 起点の持続時間に入る。文の開始時点で上限内でも、待つのは残り時間までで、
+/// 待機上限（30 秒）もロックの解放も待たずに `55P03` で終わり、何も永続化しない。
 #[test]
 fn lock_wait_time_counts_toward_duration_from_begin() {
-    // 書き込み文は上限の内側で始まり、ロックの解放（2.5 秒後）は上限の後・待機上限（5 秒）の前になる。
-    let limits = TransactionLimits {
-        max_duration: Duration::from_secs(2),
-        max_statements: 1_000,
-    };
-    let (engine, path) = new_core_with_limits(5_000, limits);
-    let _cleanup = CleanupGuard(path);
-    let (holder, release) = spawn_holder(&engine);
+    const WAIT_MS: u64 = 30_000;
+    // 書き込み文が上限の内側で始まらなかった回（`54000`）は、上限を倍にしてやり直す。
+    for seconds in [2, 4, 8, 16] {
+        let limits = TransactionLimits {
+            max_duration: Duration::from_secs(seconds),
+            max_statements: 1_000,
+        };
+        let (engine, path) = new_core_with_limits(WAIT_MS, limits);
+        let _cleanup = CleanupGuard(path);
+        // この holder も同じ上限を持つが、次の文を送るまで占有を放さない。
+        let (holder, release) = spawn_holder(&engine);
 
-    let mut session = SessionState::default();
-    let mut txn = engine.new_session_transaction();
-    run(&engine, &mut session, &mut txn, "BEGIN").expect("begin");
-    let releaser = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(2_500));
+        let mut session = SessionState::default();
+        let mut txn = engine.new_session_transaction();
+        run(&engine, &mut session, &mut txn, "BEGIN").expect("begin");
+        let started = Instant::now();
+        let write = run(&engine, &mut session, &mut txn, &insert_sql(1, "op-t10"));
+        let elapsed = started.elapsed();
+        let status = txn.status();
+        // 解放するのは、書き込み文が返った後。
         release.send(()).expect("release");
-    });
-    let write = run(&engine, &mut session, &mut txn, &insert_sql(1, "op-t10"));
-    releaser.join().expect("releaser");
-    holder.join().expect("holder");
-    write.expect("statement started within the limit succeeds after the wait");
-    let commit = run(&engine, &mut session, &mut txn, "COMMIT");
-    let status = txn.status();
-    assert_eq!(
-        commit.expect_err("expired during wait").wire_code(),
-        "54000"
-    );
-    assert_eq!(status, TransactionStatus::Failed);
-    let _ = run(&engine, &mut session, &mut txn, "ROLLBACK");
-    assert_eq!(count_rows(&engine), 0);
+        holder.join().expect("holder");
+        let _ = run(&engine, &mut session, &mut txn, "ROLLBACK");
+        assert_eq!(status, TransactionStatus::Failed);
+        assert_eq!(count_rows(&engine), 0);
+        let code = write.expect_err("expired during wait").wire_code();
+        if code == "54000" {
+            continue;
+        }
+        assert_eq!(code, "55P03");
+        assert!(elapsed < Duration::from_millis(WAIT_MS), "{elapsed:?}");
+        return;
+    }
+    panic!("the write never started within the limit");
 }
 
 /// T11（Issue #1933）: READ ONLY Tx が開いている間、別セッションの autocommit 書き込みと

@@ -2287,6 +2287,10 @@ impl ClassifiedError for SqlSurfaceError {
                 ErrorClass::FunctionExecutedNoReturnStatement
             }
             SqlSurfaceError::RaisedException(_) => ErrorClass::RaisedException,
+            // Tx の時間の上限は、文の開始時の上限超過と同じ `54000`。
+            SqlSurfaceError::QueryCanceled {
+                reason: crate::interrupt::InterruptReason::TransactionTimeout,
+            } => ErrorClass::PayloadTooLarge,
             SqlSurfaceError::QueryCanceled { .. } => ErrorClass::QueryCanceled,
             SqlSurfaceError::DependentObjectsStillExist { .. } => {
                 ErrorClass::DependentObjectsStillExist
@@ -2725,6 +2729,13 @@ impl std::fmt::Display for SqlSurfaceError {
             } => {
                 write!(f, "canceling statement due to statement timeout")
             }
+            SqlSurfaceError::QueryCanceled {
+                reason: crate::interrupt::InterruptReason::TransactionTimeout,
+            } => write!(
+                f,
+                "{}",
+                crate::sql::transaction::transaction_limit_exceeded_error()
+            ),
             SqlSurfaceError::QueryCanceled { .. } => {
                 write!(f, "canceling statement due to user request")
             }

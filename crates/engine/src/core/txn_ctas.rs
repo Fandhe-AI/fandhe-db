@@ -1,7 +1,7 @@
 //! 明示・暗黙トランザクション内の `CREATE TABLE ... AS`（CTAS。SQL-52・SQL-80）の実行入口（設計記録:
 //! `docs/design/explicit-transaction.md`「#3856・#3860 の実装記録」）。
 //!
-//! `core/txn_ddl.rs` の `execute_table_ddl_in_txn_inner` が委ねる。本体は autocommit と同じ `ctas_exec.rs` の
+//! `core/txn_ddl.rs` の `execute_table_ddl_in_txn` が委ねる。本体は autocommit と同じ `ctas_exec.rs` の
 //! `create_table_as_body` で、Tx の共有 write txn を受け取り begin も commit もしない（commit は Tx の COMMIT が
 //! 1 回だけ行う）。内側の問い合わせは write txn を読み取り源にするため、同じ Tx の先行 DML の結果を読む。
 //! 内側に `nextval`・`currval` を持つ形は、名前と権限を事前に確かめてから採番用の本体へ進む（採番した値は戻らない）。
@@ -57,7 +57,7 @@ fn unsupported(detail: &'static str) -> SqlSurfaceError {
 }
 
 impl EngineCore {
-    /// CTAS を Tx の共有 write txn へ積む。`execute_table_ddl_in_txn_inner` から呼ばれる。
+    /// CTAS を Tx の共有 write txn へ積む。`execute_table_ddl_in_txn` から呼ばれる。
     /// 判定順・失敗時の Tx の遷移はモジュールドキュメントのとおり。
     pub(super) fn execute_ctas_in_txn_inner<'e>(
         &'e self,

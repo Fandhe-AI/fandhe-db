@@ -82,7 +82,8 @@ fn sweep(label: &str, ddl_in_tx: bool) -> Vec<String> {
         assert_eq!(shown(&r), "SELECT 1 [a.md]");
         checks_seen()
     };
-    assert_eq!(checks, 1, "the statement passes exactly one check point");
+    // 走査の 1 点と、検索の前後の 2 点。
+    assert_eq!(checks, 3, "the statement passes exactly three check points");
     let polls = Rc::new(Cell::new(0u32));
     {
         let c = polls.clone();
@@ -92,7 +93,7 @@ fn sweep(label: &str, ddl_in_tx: bool) -> Vec<String> {
         }));
         assert!(run(&w.core, "alice", &mut s, &mut t, SELECT).is_ok());
     }
-    assert_eq!(polls.get(), 1);
+    assert_eq!(polls.get(), 3);
 
     // 確認点の N 回目（N < 総数）で中断。
     for n in 0..checks {
@@ -173,7 +174,11 @@ fn cancellation_and_expired_deadline_leave_no_partial_effect_and_match_the_oracl
         a,
         [
             "check 0: 57014: canceling statement due to statement timeout",
+            "check 1: 57014: canceling statement due to statement timeout",
+            "check 2: 57014: canceling statement due to statement timeout",
             "poll 1: 57014: canceling statement due to user request",
+            "poll 2: 57014: canceling statement due to user request",
+            "poll 3: 57014: canceling statement due to user request",
             "deadline: 57014: canceling statement due to statement timeout",
         ]
     );

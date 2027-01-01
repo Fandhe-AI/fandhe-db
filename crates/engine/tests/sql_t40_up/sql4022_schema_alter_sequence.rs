@@ -412,6 +412,7 @@ fn three_tenants_do_not_see_each_other() {
 }
 
 /// 中断: 確認点を前倒しで発火させても `57014` で、`ROLLBACK TO` の後に定義と採番位置が元のまま。
+/// `nextval` で進んだ番号は `ROLLBACK TO` で戻らないので、位置ごとに新しい DB で確かめる。
 #[test]
 fn interrupt_leaves_no_partial_effect() {
     for sql in [
@@ -419,33 +420,36 @@ fn interrupt_leaves_no_partial_effect() {
         "ALTER SEQUENCE s.q INCREMENT BY 5",
         "ALTER SEQUENCE s.q RENAME TO q2",
     ] {
-        let (core, _g) = world("sql4022-cancel");
-        let (mut session, mut txn) = begin_session(&core, None);
-        tx_ok(&core, &mut session, &mut txn, "SAVEPOINT sp");
         let total = {
+            let (core, _g) = world("sql4022-cancel");
+            let (mut session, mut txn) = begin_session(&core, None);
             let _g = install_fire_after_checks_counting_immediate(u32::MAX);
             tx_ok(&core, &mut session, &mut txn, sql);
             checks_seen()
         };
-        tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO sp");
-        // 確認点の回数は実装依存。あれば全位置を掃引する。
+        // 値の変更は確認点を持たない。改名は持つので、数え漏れると掃引が空になる。
+        assert!(
+            total > 0 || !sql.contains("RENAME"),
+            "{sql}: nothing is swept"
+        );
         for n in 0..total {
+            let (core, _g) = world("sql4022-cancel");
+            let (mut session, mut txn) = begin_session(&core, None);
+            tx_ok(&core, &mut session, &mut txn, "SAVEPOINT sp");
             let r = {
                 let _g = install_fire_after_checks_counting_immediate(n);
                 tx(&core, &mut session, &mut txn, sql)
             };
-            if let Err(e) = &r {
-                assert_eq!(e.wire_code(), "57014", "{sql} n={n}");
-                assert_eq!(txn.status(), TransactionStatus::Failed, "{sql} n={n}");
-            }
+            let e = r.expect_err("every position stops the statement");
+            assert_eq!(e.wire_code(), "57014", "{sql} n={n}");
+            assert_eq!(txn.status(), TransactionStatus::Failed, "{sql} n={n}");
             tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO sp");
-            assert_eq!(
-                next_tx(&core, &mut session, &mut txn, "s.q"),
-                Ok(10),
-                "{sql} n={n}"
-            );
-            tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO sp");
+            let next = next_tx(&core, &mut session, &mut txn, "s.q");
+            assert_eq!(next, Ok(10), "{sql} n={n}");
         }
+
+        let (core, _g) = world("sql4022-cancel");
+        let (mut session, mut txn) = begin_session(&core, None);
         let r = {
             let _g = DeadlineScope::install(StatementDeadline::at(Instant::now()));
             tx(&core, &mut session, &mut txn, sql)
