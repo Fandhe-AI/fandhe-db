@@ -538,3 +538,103 @@ fn aggregate_bodies_do_not_accept_parameters() {
         }
     }
 }
+
+/// `CASE` の中の `$n` は、同じ番号を整数の列の等値と共有していても、入れ子でも、単純形でも受理位置にしない（`42601`）。
+/// 上下限の後ろに述語を続けた `BETWEEN` の `AND` でも区切らない。
+// tracked: #4532
+#[test]
+fn case_and_between_conjunctions_never_make_parameter_positions() {
+    let (core, _g) = world("sql4532-like-case-shapes");
+    for template in POSITIONS {
+        let (template, c) = if template.contains("c.{p}") {
+            (template.replace("c.{p}", "{p}"), "c.")
+        } else if template.contains("d.{p}") {
+            (template.replace("d.{p}", "{p}"), "d.")
+        } else {
+            (template.to_string(), "")
+        };
+        for predicate in [
+            "{c}k = $1 AND CASE WHEN {c}k = 1 THEN true AND {c}name LIKE $1 AND true END IS NULL",
+            "{c}k = $1 AND CASE WHEN true THEN CASE WHEN true THEN true END AND {c}name LIKE $1 AND true END IS NULL",
+            "{c}k = $1 AND CASE {c}k WHEN 1 THEN CASE {c}k WHEN 2 THEN true AND {c}name LIKE $1 AND true END END IS NULL",
+            "{c}name LIKE $1 AND CASE WHEN true THEN true AND {c}k = $2 AND true END",
+            "CASE WHEN true THEN true AND {c}k = $1 AND true END",
+            "{c}k = $1 AND {c}k BETWEEN 1 AND {c}name LIKE $1",
+        ] {
+            let sql = template.replace("{p}", &predicate.replace("{c}", c));
+            let out = core.parse_sql_prepared(&sql);
+            assert_eq!(
+                out.map(|_| ()).expect_err(&sql).wire_code(),
+                "42601",
+                "{sql}"
+            );
+        }
+    }
+}
+
+/// 句の語と同じ綴りの列名（`"case"`・`"end"`・`"between"`）は、そのまま受理位置に置ける。
+#[test]
+fn columns_named_like_clause_words_keep_their_parameter_positions() {
+    let (core, _g) = world("sql4532-like-words");
+    for q in [
+        "CREATE TABLE cw (id BIGINT PRIMARY KEY, \"case\" INTEGER, \"end\" INTEGER, \"between\" TEXT)",
+        "INSERT INTO cw (id, \"case\", \"end\", \"between\") VALUES (1, 3, 3, '3'), (2, 4, 4, '4')",
+    ] {
+        auto(&core, "alice", q);
+    }
+    let template = "SELECT d.id FROM (SELECT c.id AS id FROM cw AS c JOIN ns AS n ON c.id = n.id WHERE {p}) AS d \
+                    ORDER BY id";
+    for predicate in [
+        "\"case\" = $1 AND \"between\" LIKE $2",
+        "\"end\" = $1 AND \"between\" LIKE $2",
+        "\"between\" LIKE $2 AND \"case\" = $1",
+        "\"case\" = $1 AND \"end\" = $1 AND \"between\" LIKE $2",
+    ] {
+        let sql = template.replace("{p}", predicate);
+        let expected = literal(&core, &sql.replace("$1", "3").replace("$2", "'3'"));
+        assert!(expected.starts_with("rows [["), "{sql}: {expected}");
+        assert_eq!(
+            bound(&core, &sql, &[Some("3"), Some("3")]),
+            expected,
+            "{sql}"
+        );
+    }
+}
+
+/// `USING`・`NATURAL` で統合した列の型が左右で違う文は、`$n` を束縛しても行を返さない（PostgreSQL 17.11 は `42883`）。
+// tracked: #4532
+#[test]
+fn merged_join_columns_of_different_types_never_return_rows() {
+    let (core, _g) = world("sql4532-like-using");
+    for q in [
+        "CREATE TABLE ul (id BIGINT PRIMARY KEY, k INTEGER, name TEXT)",
+        "CREATE TABLE ur (rid BIGINT PRIMARY KEY, k BIGINT)",
+        "INSERT INTO ul (id, k, name) VALUES (1, 3, '3')",
+        "INSERT INTO ur (rid, k) VALUES (1, 3)",
+    ] {
+        auto(&core, "alice", q);
+    }
+    for join in [
+        "ul AS a JOIN ur AS b USING (k)",
+        "ul AS a NATURAL JOIN ur AS b",
+    ] {
+        for predicate in [
+            "k = $1 AND a.name LIKE $1",
+            "a.name LIKE $1 AND k = $1",
+            "k = $1",
+            "k LIKE $1",
+        ] {
+            let sql = format!(
+                "SELECT d.id FROM (SELECT a.id AS id FROM {join} WHERE {predicate}) AS d ORDER BY id"
+            );
+            for value in [Some("3"), None] {
+                let out = bound(&core, &sql, &[value]);
+                let code = out.split('|').next().unwrap_or_default();
+                assert!(
+                    ["0A000", "42601", "42883"].contains(&code),
+                    "{sql} {value:?}: {out}"
+                );
+            }
+        }
+    }
+}

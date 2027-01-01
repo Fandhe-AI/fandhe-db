@@ -1663,29 +1663,101 @@ fn top_level_from(tokens: &[Token]) -> Option<usize> {
     None
 }
 
-/// `start`（`WHERE` の直後）からの WHERE を深さ 0 の `AND` で区切り、要素の範囲と WHERE の終端を返す。
-/// 深さ 0 の `OR` を持つ形と括弧の対応が取れない形は `None`。
+/// `token` が式の項の終わりになりうるか。`CASE` を閉じる `END` と、`BETWEEN` 演算子の判定に使う（列名の `end`・`between` は
+/// 項の先頭に現れるので、直前は項の終わりでない）。
+fn ends_operand(token: Option<&Token>) -> bool {
+    match token {
+        Some(Token::Ident(w)) => !["CASE", "WHEN", "THEN", "ELSE", "AND", "OR", "NOT"]
+            .iter()
+            .any(|k| w.eq_ignore_ascii_case(k)),
+        Some(
+            Token::QualifiedIdent { .. }
+            | Token::QuotedNull(_)
+            | Token::QuotedBoolWord(_)
+            | Token::StringLiteral(_)
+            | Token::Number(_)
+            | Token::Param(_)
+            | Token::SessionValue(_)
+            | Token::TimeValue(_)
+            | Token::Punct(')' | ']'),
+        ) => true,
+        _ => false,
+    }
+}
+
+/// `tokens[i]` から式の項が始まりうるか。後置の述語（`LIKE`・`IS`・`IN` など）と演算子は偽。`CASE` と `BETWEEN` が句の語か、
+/// 同じ綴りの引用付きの列名かを、直後の字句で見分ける。
+fn starts_operand(tokens: &[Token], i: usize) -> bool {
+    const PREDICATE_WORDS: [&str; 7] = ["LIKE", "ILIKE", "IS", "IN", "BETWEEN", "AND", "OR"];
+    match tokens.get(i) {
+        Some(Token::Ident(w)) if w.eq_ignore_ascii_case("NOT") => !is_any_word(
+            tokens,
+            i.saturating_add(1),
+            &["LIKE", "ILIKE", "IN", "BETWEEN"],
+        ),
+        Some(Token::Ident(_)) => {
+            !is_any_word(tokens, i, &PREDICATE_WORDS)
+                && !is_any_word(tokens, i, &FROM_WHERE_END_WORDS)
+        }
+        Some(
+            Token::QualifiedIdent { .. }
+            | Token::QuotedNull(_)
+            | Token::QuotedBoolWord(_)
+            | Token::StringLiteral(_)
+            | Token::Number(_)
+            | Token::Param(_)
+            | Token::SessionValue(_)
+            | Token::TimeValue(_)
+            | Token::Punct('(' | '-' | '+'),
+        ) => true,
+        _ => false,
+    }
+}
+
+/// `start`（`WHERE` の直後）からの WHERE を、括弧と `CASE ... END` の外にある `AND` で区切り、要素の範囲と WHERE の終端を返す。
+/// `BETWEEN` の上下限をつなぐ `AND` では区切らない。深さ 0 の `OR` を持つ形と、括弧か `CASE` の対応が取れない形は `None`。
 fn where_conjuncts(tokens: &[Token], start: usize) -> Option<(Vec<(usize, usize)>, usize)> {
     let mut conjuncts: Vec<(usize, usize)> = Vec::new();
     let mut start = start;
     let mut depth: usize = 0;
+    let mut case_depth: usize = 0;
+    let mut between = false;
     let mut i = start;
     while i < tokens.len() {
+        let top = depth == 0 && case_depth == 0;
+        let previous = i.checked_sub(1).and_then(|j| tokens.get(j));
+        let next = i.saturating_add(1);
         match tokens.get(i)? {
             Token::Punct('(') => depth = depth.saturating_add(1),
             Token::Punct(')') => depth = depth.checked_sub(1)?,
             Token::Ident(w) if depth == 0 && w.eq_ignore_ascii_case("OR") => return None,
-            Token::Keyword(Keyword::And) if depth == 0 => {
+            Token::Ident(w) if w.eq_ignore_ascii_case("CASE") && starts_operand(tokens, next) => {
+                case_depth = case_depth.saturating_add(1)
+            }
+            Token::Ident(w) if w.eq_ignore_ascii_case("END") && ends_operand(previous) => {
+                case_depth = case_depth.saturating_sub(1)
+            }
+            Token::Ident(w)
+                if top
+                    && w.eq_ignore_ascii_case("BETWEEN")
+                    && (ends_operand(previous) || is_word(tokens, i.wrapping_sub(1), "NOT"))
+                    && starts_operand(tokens, next) =>
+            {
+                between = true
+            }
+            Token::Keyword(Keyword::And) if top && between => between = false,
+            Token::Keyword(Keyword::And) if top => {
                 conjuncts.push((start, i));
-                start = i.saturating_add(1);
+                start = next;
             }
-            Token::Keyword(Keyword::Order | Keyword::Limit) | Token::Punct(';') if depth == 0 => {
-                break
-            }
-            _ if depth == 0 && is_any_word(tokens, i, &FROM_WHERE_END_WORDS) => break,
+            Token::Keyword(Keyword::Order | Keyword::Limit) | Token::Punct(';') if top => break,
+            _ if top && is_any_word(tokens, i, &FROM_WHERE_END_WORDS) => break,
             _ => {}
         }
-        i = i.saturating_add(1);
+        i = next;
+    }
+    if case_depth != 0 {
+        return None;
     }
     conjuncts.push((start, i));
     Some((conjuncts, i))
@@ -1780,17 +1852,36 @@ fn is_plain_select_list(items: &[Token]) -> bool {
         })
 }
 
-/// 選択リストに窓関数の呼び出し（`<関数>(...) OVER (...)`）があり、先頭が `DISTINCT` でなく、部分クエリを含まないか。
-/// pgjdbc の `getColumns` の本文の形で、併せる式は解析の段が判定する。
+/// `) OVER (` の現れる数。窓関数の呼び出しの数に当たる。
+fn over_calls(tokens: &[Token]) -> usize {
+    tokens
+        .windows(3)
+        .filter(|w| {
+            matches!(w, [Token::Punct(')'), Token::Ident(word), Token::Punct('(')]
+                if word.eq_ignore_ascii_case("OVER"))
+        })
+        .count()
+}
+
+/// 選択リストの窓関数が順位付け（`row_number`・`rank`・`dense_rank`）だけで 1 つ以上あり、先頭が `DISTINCT` でなく、
+/// 部分クエリを含まないか。pgjdbc の `getColumns` の本文の形。集計を窓関数として使う本文は受理しない。
 fn has_window_call(items: &[Token]) -> bool {
+    let ranking = items
+        .windows(5)
+        .filter(|w| {
+            matches!(w, [Token::Ident(name), Token::Punct('('), Token::Punct(')'), Token::Ident(over), Token::Punct('(')]
+                if over.eq_ignore_ascii_case("OVER")
+                    && ["row_number", "rank", "dense_rank"]
+                        .iter()
+                        .any(|f| name.eq_ignore_ascii_case(f)))
+        })
+        .count();
     !is_word(items, 0, "DISTINCT")
         && !items
             .iter()
             .any(|t| matches!(t, Token::Keyword(Keyword::Select)))
-        && items.windows(3).any(|w| {
-            matches!(w, [Token::Punct(')'), Token::Ident(word), Token::Punct('(')]
-                if word.eq_ignore_ascii_case("OVER"))
-        })
+        && ranking > 0
+        && ranking == over_calls(items)
 }
 
 /// 外側の FROM が派生表 1 つだけの文で、その本文（JOIN を本文に持つ派生表）の WHERE と外側の WHERE の `$n` の
@@ -6756,5 +6847,74 @@ mod typed_value_tests {
             joined_where_conjunct_flags(&tk, &[ParamLiteralKind::String]),
             vec![false, true]
         );
+    }
+}
+
+#[cfg(test)]
+mod derived_join_layout_tests {
+    use super::*;
+    use crate::sql::lexer::tokenize_with_params;
+
+    fn slots(sql: &str) -> Option<usize> {
+        let tokens = tokenize_with_params(sql).expect("tokenize");
+        derived_join_param_layout(&tokens).map(|l| l.slots.len())
+    }
+
+    /// `CASE` の中の `AND` と `BETWEEN` の `AND` では区切らない。同じ綴りの列名は数えない。
+    #[test]
+    fn where_is_split_only_at_conjunctions_outside_case_and_between() {
+        let sql = |p: &str| {
+            format!("SELECT d.id FROM (SELECT c.id AS id FROM ct AS c JOIN ns AS n ON c.id = n.id WHERE {p}) AS d")
+        };
+        for (predicate, expected) in [
+            (
+                "CASE WHEN true THEN true AND c.name LIKE $1 AND true END",
+                0,
+            ),
+            (
+                "CASE WHEN true THEN CASE WHEN true THEN true END AND c.name = $1 AND true END",
+                0,
+            ),
+            (
+                "CASE WHEN \"end\" = 1 THEN true AND c.name LIKE $1 AND true END",
+                0,
+            ),
+            (
+                "c.k = $1 AND CASE WHEN true THEN true AND c.name LIKE $2 AND true END IS NULL",
+                1,
+            ),
+            ("c.k BETWEEN 1 AND c.name LIKE $1", 0),
+            ("c.k NOT BETWEEN 1 AND 2 AND c.name LIKE $1", 1),
+            ("\"case\" = $1 AND \"end\" = $2 AND \"between\" LIKE $3", 3),
+            ("c.name LIKE $1 AND \"case\" = $2", 2),
+        ] {
+            assert_eq!(slots(&sql(predicate)), Some(expected), "{predicate}");
+        }
+        assert_eq!(
+            slots(&sql("CASE WHEN true THEN true AND c.name LIKE $1")),
+            None
+        );
+    }
+
+    /// 本文の窓関数が順位付け以外を含むときは受理位置にしない。
+    #[test]
+    fn only_ranking_window_calls_make_parameter_positions() {
+        let sql = |items: &str| {
+            format!("SELECT d.m FROM (SELECT {items} FROM ct AS c JOIN ns AS n ON c.id = n.id WHERE c.name LIKE $1) AS d")
+        };
+        for items in [
+            "row_number() OVER () AS m",
+            "rank() OVER () AS m",
+            "dense_rank() OVER () AS m",
+        ] {
+            assert_eq!(slots(&sql(items)), Some(1), "{items}");
+        }
+        for items in [
+            "max(c.name) OVER () AS m",
+            "c.name AS m, count(*) OVER () AS total",
+            "row_number() OVER () AS m, count(*) OVER () AS total",
+        ] {
+            assert_eq!(slots(&sql(items)), None, "{items}");
+        }
     }
 }
