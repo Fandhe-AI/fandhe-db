@@ -156,7 +156,9 @@ impl EngineCore {
             state.log("matview cleanup skipped a request that cannot be decoded");
             return skip(state, page.next);
         };
-        let write_txn = match self.storage.begin_partitioned_chunk_txn() {
+        let write_txn = match self.storage.begin_partitioned_chunk_txn(
+            crate::sql::privilege_gate::writer_recheck::ChunkRole::Internal,
+        ) {
             Ok(t) => t,
             Err(StorageError::WriteLockTimeout) => return MatviewCleanupCycle::Busy,
             Err(_) => {

@@ -363,12 +363,12 @@ fn rolled_back_id_counter_is_rejected() {
 fn per_tenant_limits_are_enforced() {
     let (_g, _p, s) = open("role-limits");
     let txn = s.begin_write_txn().expect("begin");
-    create_role_limited(&txn, "t1", &rdef("a"), 2).expect("a");
-    create_role_limited(&txn, "t1", &rdef("b"), 2).expect("b");
-    let over = create_role_limited(&txn, "t1", &rdef("c"), 2);
+    create_role_limited(&txn, s.role_id_floor(), "t1", &rdef("a"), 2).expect("a");
+    create_role_limited(&txn, s.role_id_floor(), "t1", &rdef("b"), 2).expect("b");
+    let over = create_role_limited(&txn, s.role_id_floor(), "t1", &rdef("c"), 2);
     assert!(matches!(over, Err(CatalogError::ViewLimitExceeded(m)) if m == ROLE_LIMIT_MESSAGE));
     // 別テナントには影響しない。
-    create_role_limited(&txn, "t2", &rdef("c"), 2).expect("other tenant");
+    create_role_limited(&txn, s.role_id_floor(), "t2", &rdef("c"), 2).expect("other tenant");
     drop(txn);
 }
 
@@ -815,4 +815,76 @@ fn resolve_tenant_role_corrupt_row_is_err() {
     raw_put_role(&s, "t1", "alice", &[9, 9, 9]);
     assert!(is_fixed_corrupt(s.resolve_tenant_role("t1", "alice")));
     assert!(is_fixed_corrupt(s.resolve_tenant_role("t1", "zzz")));
+}
+
+/// 破棄した write txn が払い出した内部 ID は、同じプロセスの中では再び払い出さない（Issue #4354）。確定した
+/// 払い出しはカウンタにも反映され、開き直した後もそこから続く。
+#[test]
+fn ids_allocated_by_an_aborted_write_txn_are_not_reused_in_the_process() {
+    let (_g, path, s) = open("role-ids-aborted");
+    assert_eq!(s.create_role("t1", &rdef("alice")).expect("first"), 1);
+    let txn = s.begin_write_txn().expect("begin");
+    let aborted = create_role_in_txn(&txn, s.role_id_floor(), "t1", &rdef("ghost")).expect("ghost");
+    drop(txn);
+    assert!(s.get_role("t1", "ghost").expect("get").is_none());
+    let next = s.create_role("t2", &rdef("bob")).expect("bob");
+    assert!(next > aborted, "{next} must be above {aborted}");
+    drop(s);
+    let reopened = Storage::open(&path).expect("reopen");
+    let after = reopened.create_role("t1", &rdef("carol")).expect("carol");
+    assert!(after > next, "{after} must be above {next}");
+}
+
+/// 下限が上限値に達していれば払い出しを拒否する（桁あふれで 0 や小さい値へ戻らない）。
+#[test]
+fn role_id_overflow_from_the_floor_is_rejected() {
+    let (_g, _p, s) = open("role-ids-floor-overflow");
+    let floor = RoleIdFloor(std::sync::atomic::AtomicU64::new(u64::MAX));
+    let txn = s.begin_write_txn().expect("begin");
+    let res = create_role_in_txn(&txn, &floor, "t1", &rdef("alice"));
+    assert!(matches!(
+        res,
+        Err(CatalogError::TableGenerationCounterOverflow)
+    ));
+}
+
+/// 名前の手掛かりは 1 件引きの近道だけで、判定は ID の一致。改名は走査で見つけ、同名の作り直しと他テナントの
+/// 同名は通さない（Issue #4354）。
+#[test]
+fn existence_by_id_uses_the_name_only_as_a_hint() {
+    let (_g, _p, s) = open("role-exists-hint");
+    let id = s.create_role("t1", &rdef("app")).expect("app");
+    let other = s.create_role("t2", &rdef("app")).expect("other tenant");
+    let exists = |tenant: &str, id: u64, hint: Option<&str>| {
+        let rt = s.db().begin_read().expect("read");
+        role_exists_in_txn(&rt, tenant, id, hint).expect("exists")
+    };
+    assert!(exists("t1", id, Some("app")));
+    assert!(exists("t1", id, None));
+    assert!(!exists("t1", other, Some("app")));
+
+    // 占有中の write txn でも、未 commit の改名と、空いた名前の別ロールを同じ条件で読む（commit しない）。
+    {
+        let txn = s.begin_write_txn().expect("begin");
+        rename_role_in_txn(&txn, "t1", "app", "renamed", &[]).expect("rename");
+        create_role_in_txn(&txn, s.role_id_floor(), "t1", &rdef("app")).expect("reuse name");
+        assert!(role_exists_in_txn(&*txn, "t1", id, Some("app")).expect("renamed"));
+        drop_role_in_txn(&txn, "t1", "renamed").expect("drop");
+        assert!(!role_exists_in_txn(&*txn, "t1", id, Some("app")).expect("dropped"));
+    }
+
+    s.rename_role("t1", "app", "renamed", &[]).expect("rename");
+    assert!(exists("t1", id, Some("app")));
+
+    // 改名で空いた名前を別のロールが使っても、ID の走査で本人を見つける。
+    let reused = s.create_role("t1", &rdef("app")).expect("reuse name");
+    assert!(exists("t1", id, Some("app")));
+
+    s.drop_roles("t1", &["renamed".to_string(), "app".to_string()], false)
+        .expect("drop");
+    let recreated = s.create_role("t1", &rdef("app")).expect("recreate");
+    assert_ne!(recreated, reused);
+    assert!(!exists("t1", id, Some("app")));
+    assert!(!exists("t1", reused, Some("app")));
+    assert!(exists("t1", recreated, Some("app")));
 }

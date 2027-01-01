@@ -159,7 +159,8 @@ impl EngineCore {
     ) -> Result<(), RestoreDefinitionError> {
         let tokens = crate::sql::cursor::tokenize_marked_motion(sql, &self.result_limits)
             .map_err(SqlSurfaceError::from)?;
-        let recheck = WriterRecheckScope::enter();
+        let role = self.statement_role(Some(ctx.tenant_id()), session)?;
+        let recheck = WriterRecheckScope::enter(role);
         let mut parsed = {
             let _session_tz_scope = session_time_zone_scope(session);
             let resolver = self.schema_resolver_for(ctx, session);

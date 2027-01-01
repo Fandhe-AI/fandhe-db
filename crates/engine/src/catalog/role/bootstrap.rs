@@ -29,7 +29,8 @@ use crate::storage::read_source::ReadSource;
 
 use super::{
     corrupt, create_role_in_txn, get_role_in_txn, tenant_has_roles_in_txn, validate_identifier,
-    validate_tenant, validate_verifier, RoleAttributes, RoleDef, MAX_ROLES_PER_TENANT, ROLES_TABLE,
+    validate_tenant, validate_verifier, RoleAttributes, RoleDef, RoleIdFloor, MAX_ROLES_PER_TENANT,
+    ROLES_TABLE,
 };
 use crate::catalog::{CatalogError, Result, Storage};
 
@@ -407,6 +408,7 @@ fn tenants_with_roles(
 /// txn を捨てるので何も残らない）。
 pub(crate) fn bootstrap_in_txn(
     write_txn: &redb::WriteTransaction,
+    floor: &RoleIdFloor,
     users: &[BootstrapUser],
 ) -> std::result::Result<BootstrapReport, BootstrapError> {
     if users.len() > MAX_BOOTSTRAP_USERS {
@@ -459,7 +461,7 @@ pub(crate) fn bootstrap_in_txn(
             }
             report.tenants_skipped += 1;
         } else {
-            bootstrap_tenant(write_txn, tenant, &rows, &mut report)?;
+            bootstrap_tenant(write_txn, floor, tenant, &rows, &mut report)?;
             report.tenants_bootstrapped += 1;
         }
     }
@@ -535,6 +537,7 @@ fn adopt_tenant(
 /// 投入: 全行から初期ロールを作る。不正な行・件数上限の超過があれば全体を失敗させる（何も書かない）。
 fn bootstrap_tenant(
     write_txn: &redb::WriteTransaction,
+    floor: &RoleIdFloor,
     tenant: &str,
     rows: &[&BootstrapUser],
     report: &mut BootstrapReport,
@@ -552,7 +555,7 @@ fn bootstrap_tenant(
         if !shape_ok {
             return Err(BootstrapError::InvalidUser { line: u.line });
         }
-        let id = create_role_in_txn(write_txn, tenant, &def)
+        let id = create_role_in_txn(write_txn, floor, tenant, &def)
             .map_err(|_| BootstrapError::InvalidUser { line: u.line })?;
         put_privileges(
             write_txn,
@@ -582,7 +585,7 @@ impl Storage {
         let write_txn = self
             .begin_write_txn_for(WriterUse::Internal(InternalUse::RoleSync))
             .map_err(super::super::convert_storage_error)?;
-        let report = bootstrap_in_txn(&write_txn, users)?;
+        let report = bootstrap_in_txn(&write_txn, self.role_id_floor(), users)?;
         let wrote = report.tenants_bootstrapped
             + report.tenants_adopted
             + report.tenants_skipped

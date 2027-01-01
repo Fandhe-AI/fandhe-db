@@ -108,6 +108,7 @@ const FOLLOWERS: &[&str] = &[
 
 /// どの種別の印でも、後続文は同じ固定文言の `0A000` になり（名前を含まない）、Tx は `Failed` になる。
 /// 対照として、DDL と `SET`/`SHOW` は通る（権限・ロール・所有者の印だけは読み取り・書き込みも通る）。
+/// `SET ROLE` は後続文ゲートを通り、メンバーでないロールには認可の `42501` が返る（Issue #4354）。
 // intentional: docs/design/explicit-transaction.md
 // 根拠の節: 「#3727 の実装記録」
 #[test]
@@ -136,9 +137,13 @@ fn followers_are_rejected_with_a_fixed_message_for_every_kind() {
             }
             let e = tx(&core, &mut s, &mut txn, follower)
                 .expect_err(&format!("{kind}: {follower} must be rejected"));
-            assert_eq!(e.wire_code(), "0A000", "{kind}: {follower}");
             let msg = e.to_string();
-            assert!(msg.contains(FIXED), "{kind}: {follower}: {msg}");
+            if *follower == "SET ROLE bob" {
+                assert_eq!(e.wire_code(), "42501", "{kind}: {follower}");
+            } else {
+                assert_eq!(e.wire_code(), "0A000", "{kind}: {follower}");
+                assert!(msg.contains(FIXED), "{kind}: {follower}: {msg}");
+            }
             assert!(
                 !msg.contains("docs") && !msg.contains("bob"),
                 "{kind}: {follower}: {msg}"

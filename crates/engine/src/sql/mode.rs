@@ -278,6 +278,9 @@ pub struct SessionState {
     /// 到達できる範囲にしか動かない）。`None`（現状の全セッション）は「BYPASSRLS なし・非所有者」として
     /// 扱う（利用者ポリシーを適用する＝狭める側。fail-closed）。
     current_role_id: Option<u64>,
+    /// `SET ROLE` で指定した現在ロールの名前。切り替え中の実在確認がキーを 1 件引くための手掛かりで、判定は
+    /// 引いた行の ID が `current_role_id` と一致することだけで行う（改名・作り直しの後は一致しない。Issue #4354）。
+    current_role_name: Option<std::sync::Arc<str>>,
     /// セッションのロール ID（`SESSION_USER` 相当。認証層の束縛だけで決まり、SQL 文から書き換える経路は
     /// 持たない。`SET ROLE` の認可の起点）。
     session_role_id: Option<u64>,
@@ -350,6 +353,7 @@ impl SessionState {
             hnsw_iterative_scan_local_restore,
             hnsw_max_scan_tuples_local_restore,
             current_role_id,
+            current_role_name,
             session_role_id,
             default_access_mode,
             default_isolation_level,
@@ -385,6 +389,7 @@ impl SessionState {
             hnsw_iterative_scan_local_restore: *hnsw_iterative_scan_local_restore,
             hnsw_max_scan_tuples_local_restore: *hnsw_max_scan_tuples_local_restore,
             current_role_id: *current_role_id,
+            current_role_name: current_role_name.clone(),
             session_role_id: *session_role_id,
             default_access_mode: *default_access_mode,
             default_isolation_level: *default_isolation_level,
@@ -426,6 +431,7 @@ impl SessionState {
             hnsw_iterative_scan_local_restore,
             hnsw_max_scan_tuples_local_restore,
             current_role_id,
+            current_role_name,
             session_role_id: _,
             default_access_mode,
             default_isolation_level,
@@ -446,6 +452,7 @@ impl SessionState {
         self.hnsw_iterative_scan_local_restore = *hnsw_iterative_scan_local_restore;
         self.hnsw_max_scan_tuples_local_restore = *hnsw_max_scan_tuples_local_restore;
         self.current_role_id = *current_role_id;
+        self.current_role_name = current_role_name.clone();
         self.default_access_mode = *default_access_mode;
         self.default_isolation_level = *default_isolation_level;
     }
@@ -485,6 +492,7 @@ impl SessionState {
             hnsw_iterative_scan_local_restore,
             hnsw_max_scan_tuples_local_restore,
             current_role_id: _,
+            current_role_name: _,
             session_role_id: _,
             default_access_mode,
             default_isolation_level,
@@ -542,6 +550,7 @@ impl SessionState {
             hnsw_iterative_scan_local_restore,
             hnsw_max_scan_tuples_local_restore,
             current_role_id: _,
+            current_role_name: _,
             session_role_id,
             default_access_mode,
             default_isolation_level,
@@ -580,6 +589,7 @@ impl SessionState {
             hnsw_iterative_scan_local_restore: *hnsw_iterative_scan_local_restore,
             hnsw_max_scan_tuples_local_restore: *hnsw_max_scan_tuples_local_restore,
             current_role_id: *session_role_id,
+            current_role_name: None,
             session_role_id: *session_role_id,
             default_access_mode: *default_access_mode,
             default_isolation_level: *default_isolation_level,
@@ -968,6 +978,7 @@ impl SessionState {
     /// `session_role_id` を SQL 文から書き換える経路は持たない）。
     pub fn bind_role_ids(&mut self, current: u64, session: u64) {
         self.current_role_id = Some(current);
+        self.current_role_name = None;
         self.session_role_id = Some(session);
     }
 
@@ -977,12 +988,25 @@ impl SessionState {
     /// 記録を残したまま、別のロールの間は効かなくなる（Issue #4676）。
     pub(crate) fn set_current_role_id(&mut self, id: u64) {
         self.current_role_id = Some(id);
+        self.current_role_name = None;
+    }
+
+    /// [`Self::set_current_role_id`] に、指定された名前を添える版（`SET ROLE <name>`。Issue #4354）。
+    pub(crate) fn set_current_role(&mut self, id: u64, name: &str) {
+        self.set_current_role_id(id);
+        self.current_role_name = Some(std::sync::Arc::from(name));
+    }
+
+    /// 現在ロールの名前の手掛かり（`SET ROLE` していなければ `None`）。
+    pub(crate) fn current_role_name(&self) -> Option<&str> {
+        self.current_role_name.as_deref()
     }
 
     /// `RESET ROLE`／`SET ROLE NONE` の実体。現在のロールをセッションのロールへ戻す（未束縛なら何も
     /// 変えない。Issue #1963）。認証時に付与された権限が再び効くだけで、新しい権限は与えない。
     pub(crate) fn reset_current_role(&mut self) {
         self.current_role_id = self.session_role_id;
+        self.current_role_name = None;
     }
 
     pub fn search_mode(&self) -> Option<SearchMode> {
@@ -1664,6 +1688,7 @@ mod tests {
             hnsw_iterative_scan_local_restore,
             hnsw_max_scan_tuples_local_restore,
             current_role_id,
+            current_role_name: _,
             session_role_id,
             default_access_mode,
             default_isolation_level,

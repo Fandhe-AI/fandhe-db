@@ -31,6 +31,7 @@ use crate::catalog::namespace::{
 use crate::catalog::privilege::{
     denied_function_keys_in_txn, schema_privileges_in_txn, PRIV_USAGE,
 };
+use crate::catalog::role::role_exists_in_txn;
 use crate::catalog::CatalogError;
 use crate::core::ParsedSql;
 use crate::sql::allowlist::SqlSurfaceError;
@@ -83,6 +84,103 @@ impl AfterWriter {
     /// 要求があれば判定し、無ければ `reason` を理由にする。
     pub(crate) fn check_or(requirement: Option<RecordedRequirement>, reason: NotNeeded) -> Self {
         requirement.map_or(Self::NotNeeded(reason), Self::Check)
+    }
+}
+
+/// 文の入口で実在を確かめた、切り替え中の現在ロール（`SET ROLE` 済み。Issue #4354）。占有を待つ間に削除されうる
+/// ため、占有を取った直後に確かめ直す。
+#[derive(Debug, Clone)]
+pub(crate) struct SwitchedRole {
+    tenant: String,
+    id: u64,
+    name: Option<Arc<str>>,
+}
+
+impl SwitchedRole {
+    pub(crate) fn new(tenant: &str, id: u64, name: Option<&str>) -> Self {
+        Self {
+            tenant: tenant.to_string(),
+            id,
+            name: name.map(Arc::from),
+        }
+    }
+
+    /// `src` で ID の実在を確かめる。不在は固定文言の `42501`、読み取りの失敗は `XX000`（どちらも拒否）。
+    pub(crate) fn check<R: ReadSource>(&self, src: &R) -> Result<(), SqlSurfaceError> {
+        match role_exists_in_txn(src, &self.tenant, self.id, self.name.as_deref()) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(SqlSurfaceError::InsufficientPrivilege),
+            Err(_) => Err(SqlSurfaceError::Internal {
+                detail: "could not verify the current role".to_string(),
+            }),
+        }
+    }
+}
+
+/// 文の区間を張るときに必ず渡す、占有の後に実在を確かめる現在ロール（Issue #4354）。区間の決定とは独立で、判定し
+/// 直さない理由を持つ区間でも [`check_acquired`] が確かめる。引数にしているのは、渡し忘れを
+/// コンパイルエラーにするため。本番の値は `EngineCore::statement_role` がセッションの主体から作る。
+#[derive(Debug, Clone)]
+pub(crate) struct StatementRole(Option<Box<SwitchedRole>>);
+
+impl StatementRole {
+    /// `EngineCore::statement_role` だけが呼ぶ（一覧の試験が固定する）。
+    pub(crate) fn of(switched: Option<SwitchedRole>) -> Self {
+        Self(switched.map(Box::new))
+    }
+
+    /// 暗黙 Tx の開始だけが渡す。中の文は 1 つずつ入口で write txn に対して確かめ直すので、開始の占有では確かめない
+    /// （先頭の `RESET ROLE` で戻る経路を残す）。
+    pub(crate) fn per_statement() -> Self {
+        Self(None)
+    }
+
+    /// 切り替えていない試験の区間。
+    #[cfg(test)]
+    pub(crate) fn unswitched() -> Self {
+        Self(None)
+    }
+
+    /// 切り替えていないので何も読まない値か。
+    pub(crate) fn is_unswitched(&self) -> bool {
+        self.0.is_none()
+    }
+
+    /// `src` で確かめる。
+    pub(crate) fn check<R: ReadSource>(&self, src: &R) -> Result<(), SqlSurfaceError> {
+        self.0.as_ref().map_or(Ok(()), |role| role.check(src))
+    }
+}
+
+/// 実行中の区間が持つ現在ロール。
+fn switched_roles() -> Vec<SwitchedRole> {
+    FRAMES.with_borrow(|frames| {
+        let roles = frames.iter().filter_map(|f| f.role.0.as_deref());
+        roles.cloned().collect()
+    })
+}
+
+/// 分割実行と同じ形でチャンクを commit する処理の区別（Issue #4354）。占有の入口の引数にして、文のチャンクが
+/// 現在ロールを渡し忘れるとコンパイルエラーになるようにする。
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ChunkRole<'a> {
+    /// 利用者の文のチャンク。区間の有無に依らず、渡された現在ロールを確かめる。
+    Statement(&'a StatementRole),
+    /// 裏の処理のチャンク。文の主体を持たない。
+    Internal,
+}
+
+/// 占有を取った直後に、チャンクの文の現在ロールの実在だけを確かめる。権限はチャンクが自分で判定する。
+/// 前提とエラーは [`check_acquired`] と同じ。
+pub(crate) fn check_chunk_role(
+    db: &redb::Database,
+    role: ChunkRole<'_>,
+) -> Result<(), StorageError> {
+    match role {
+        ChunkRole::Statement(role) if !role.is_unswitched() => {
+            role.check(&db.begin_read()?).map_err(refuse)
+        }
+        ChunkRole::Statement(_) | ChunkRole::Internal => Ok(()),
     }
 }
 
@@ -320,7 +418,6 @@ enum Decision {
     Check(Rc<RecordedRequirement>),
 }
 
-#[derive(Default)]
 struct Frame {
     decision: Decision,
     /// 区間の中で再判定が返した拒否。
@@ -331,6 +428,8 @@ struct Frame {
     only_reads: bool,
     /// 占有の前に読んだ表の行ポリシー。
     policies: PolicyReads,
+    /// 占有の後に実在を確かめる現在ロール。
+    role: StatementRole,
 }
 
 thread_local! {
@@ -347,9 +446,16 @@ pub(crate) struct WriterRecheckScope {
 }
 
 impl WriterRecheckScope {
-    pub(crate) fn enter() -> Self {
+    pub(crate) fn enter(role: StatementRole) -> Self {
         let depth = FRAMES.with_borrow_mut(|f| {
-            f.push(Frame::default());
+            f.push(Frame {
+                decision: Decision::default(),
+                refused: None,
+                committed: false,
+                only_reads: false,
+                policies: PolicyReads::default(),
+                role,
+            });
             f.len()
         });
         Self {
@@ -361,19 +467,21 @@ impl WriterRecheckScope {
     /// `run` を 1 つの区間で実行し、[`Self::finish`] を通した結果を返す。
     /// - 前提: 文をやり直す呼び出し元は、やり直しごとに呼ぶ（前の回の拒否・確定の印を持ち越さない）
     pub(crate) fn run<T>(
+        role: StatementRole,
         run: impl FnOnce(&Self) -> Result<T, SqlSurfaceError>,
     ) -> Result<T, SqlSurfaceError> {
-        let scope = Self::enter();
+        let scope = Self::enter(role);
         let result = run(&scope);
         scope.finish(result)
     }
 
     /// 決定が先に分かっている [`Self::run`]。
     pub(crate) fn run_decided<T>(
+        role: StatementRole,
         decision: AfterWriter,
         run: impl FnOnce() -> Result<T, SqlSurfaceError>,
     ) -> Result<T, SqlSurfaceError> {
-        Self::run(|scope| {
+        Self::run(role, |scope| {
             scope.decide(decision);
             run()
         })
@@ -434,12 +542,21 @@ pub(crate) fn check_acquired(db: &redb::Database) -> Result<(), StorageError> {
         let noted = frames.iter().filter(|f| !f.policies.is_empty());
         noted.map(|f| f.policies.clone()).collect()
     });
-    if requirements.is_empty() && !FunctionAclScope::is_active() && policies.is_empty() {
+    let switched = switched_roles();
+    if requirements.is_empty()
+        && !FunctionAclScope::is_active()
+        && policies.is_empty()
+        && switched.is_empty()
+    {
         return Ok(());
     }
     // 列の一覧を読むことが、Tx の読み取り集合に入って `40001` を増やさないようにする。
     let _not_a_statement_read = crate::sql::read_set::SuspendGuard::enter();
     let src = db.begin_read()?;
+    // 削除されたロールは、権限の要求より先に拒否する。
+    for role in switched {
+        role.check(&src).map_err(refuse)?;
+    }
     for r in requirements {
         r.check(&src).map_err(refuse)?;
     }

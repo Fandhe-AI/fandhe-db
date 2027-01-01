@@ -198,6 +198,7 @@ mod sql4338_common;
 mod sql4338_isolation;
 mod sql4338_matrix;
 mod sql4343_acl_subject_extended_after_ddl;
+mod sql4354_set_role_after_ddl;
 mod sql4363_select_sequence_order_limit;
 mod sql4533_array_subquery;
 mod sql4533_srf_call_forms;

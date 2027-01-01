@@ -384,7 +384,7 @@ fn every_statement_decision_is_recorded_with_its_reasons() {
             continue;
         }
         for (function, line) in production_lines(&source) {
-            let opens = ["WriterRecheckScope::enter(", "WriterRecheckScope::run(|"];
+            let opens = ["WriterRecheckScope::enter(", "WriterRecheckScope::run("];
             let checks = opens.iter().map(|o| line.matches(o).count()).sum();
             let reasons = idents_after(line, "NotNeeded::");
             for value in reasons
@@ -418,4 +418,129 @@ fn every_reason_is_explained() {
         .collect();
     let all: BTreeSet<&str> = all.iter().map(String::as_str).collect();
     assert_eq!(all, explained);
+}
+
+/// `function` の本体が、条件の外（本体の直下）で現在ロールの確認を呼ぶか。呼び出しより前に `return` があれば
+/// 無条件とは数えない。
+fn checks_unconditionally(source: &str, function: &str) -> bool {
+    const CALLS: [&str; 2] = [
+        "        self.recheck_statement_privileges(writer_use)?;",
+        "        self.recheck_chunk_role(role)?;",
+    ];
+    let header = format!("fn {function}(");
+    let mut body = source
+        .lines()
+        .skip_while(|l| !l.contains(&header))
+        .take_while(|l| *l != "    }");
+    body.by_ref()
+        .take_while(|l| !l.trim_start().starts_with("return ") && !l.contains(" return "))
+        .any(|l| CALLS.contains(&l))
+}
+
+#[test]
+fn a_conditional_or_skipped_check_is_not_counted() {
+    let ok = "    fn f(\n        &self,\n    ) {\n        self.recheck_chunk_role(role)?;\n    }";
+    let inside = "    fn f() {\n        if x {\n            self.recheck_chunk_role(role)?;\n        }\n    }";
+    let early = "    fn f() {\n        if x {\n            return Ok(());\n        }\n        self.recheck_chunk_role(role)?;\n    }";
+    let next = "    fn f() {\n    }\n    fn g() {\n        self.recheck_chunk_role(role)?;\n    }";
+    assert!(checks_unconditionally(ok, "f"));
+    for source in [inside, early, next] {
+        assert!(!checks_unconditionally(source, "f"), "{source}");
+    }
+}
+
+/// `Storage` の占有の入口ごとに、現在ロールの実在を確かめるかが設計記録の表と一致する。占有を直に取る関数を足すと、
+/// 表に行（確かめないなら理由）が要る。
+#[test]
+fn every_storage_entry_records_whether_it_checks_the_current_role() {
+    let entries: BTreeSet<String> = writer_calls(all_files())
+        .into_keys()
+        .filter(|(file, value, _)| file == "storage.rs" && (value == "permit" || value == "redb"))
+        .map(|(_, _, function)| function)
+        .collect();
+    let source = std::fs::read_to_string(source_root().join("storage.rs")).expect("storage.rs");
+    let checking: BTreeSet<String> = entries
+        .iter()
+        .filter(|name| checks_unconditionally(&source, name))
+        .cloned()
+        .collect();
+
+    let doc = doc_section();
+    let recorded: BTreeMap<String, bool> = doc
+        .lines()
+        .skip_while(|l| !l.starts_with("| 占有の入口 |"))
+        .skip(2)
+        .take_while(|l| l.starts_with('|'))
+        .map(|l| {
+            let cells: Vec<&str> = l.split('|').map(str::trim).collect();
+            let (Some(name), Some(checks), Some(reason)) =
+                (cells.get(1), cells.get(2), cells.get(3))
+            else {
+                panic!("broken row: {l}");
+            };
+            assert!(!reason.is_empty(), "no reason: {l}");
+            let checks = match *checks {
+                "確かめる" => true,
+                "確かめない" => false,
+                other => panic!("unknown value {other}: {l}"),
+            };
+            (name.trim_matches('`').to_string(), checks)
+        })
+        .collect();
+
+    let found: BTreeMap<String, bool> = entries
+        .into_iter()
+        .map(|name| {
+            let checks = checking.contains(&name);
+            (name, checks)
+        })
+        .collect();
+    assert_eq!(found, recorded);
+}
+
+/// 現在ロールの確かめを外すチャンクは、記録した裏の処理だけ。
+#[test]
+fn only_the_recorded_job_takes_a_chunk_without_a_statement_role() {
+    let mut found = BTreeSet::new();
+    for (file, source) in production(all_files()) {
+        let internal = production_lines(&source)
+            .into_iter()
+            .any(|(_, line)| line.contains("ChunkRole::Internal"));
+        // 定義側は除く。
+        if internal && file != "sql/privilege_gate/writer_recheck.rs" {
+            found.insert(file);
+        }
+    }
+    assert_eq!(
+        found,
+        BTreeSet::from(["core/matview_cleanup.rs".to_string()])
+    );
+}
+
+/// 文の区間へ渡す現在ロールは、セッションの主体から作る 1 か所と、暗黙 Tx の開始の 3 か所だけが作る。
+#[test]
+fn the_statement_role_is_built_only_in_the_recorded_places() {
+    let mut found = BTreeSet::new();
+    for (file, source) in production(all_files()) {
+        if file == "sql/privilege_gate/writer_recheck.rs" {
+            continue;
+        }
+        for (function, line) in production_lines(&source) {
+            for constructor in ["StatementRole::of(", "StatementRole::per_statement("] {
+                if line.contains(constructor) {
+                    found.insert(format!("{file} {function} {constructor}"));
+                }
+            }
+        }
+    }
+    let expected: BTreeSet<String> = [
+        "core.rs begin_implicit_transaction StatementRole::per_statement(",
+        "core.rs begin_implicit_transaction_for StatementRole::per_statement(",
+        "core.rs begin_sync_section_transaction StatementRole::per_statement(",
+        "core.rs statement_role StatementRole::of(",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    assert_eq!(found, expected);
 }

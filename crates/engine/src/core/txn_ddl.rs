@@ -1027,6 +1027,11 @@ pub(super) fn check_post_ddl_statement(
     if !txn.has_ddl() {
         return Ok(());
     }
+    // `SET ROLE`／`RESET ROLE` は DDL の積み方に依らず受理する（Issue #4354）。名前とメンバーシップは実行本体が
+    // 共有 write txn から引き、後続文の受理は本ゲートが主体ごとの読み取り元に従って改めて判定する。
+    if is_set_role(parsed) {
+        return Ok(());
+    }
     // 採番つき走査を包む `EXPLAIN` 系は、素の走査と同じ可否も満たすこと（以降の判定と併せて両方が必要）。
     if let Some((scan, _)) = super::EngineCore::explained_sequence_scan(session, parsed) {
         let bare = ParsedSql::Statement(Statement::Scan(scan.clone()));
@@ -1351,6 +1356,11 @@ pub(super) fn check_post_ddl_statement(
             "this statement is not supported after DDL inside a transaction block yet",
         ))
     }
+}
+
+/// 文が `SET ROLE`／`RESET ROLE` か（セッションの振り分けの包みは中身で判定する）。
+fn is_set_role(parsed: &ParsedSql) -> bool {
+    matches!(parsed.peel_session_route(), ParsedSql::SetRole(_))
 }
 
 /// DDL を積んだ Tx で `COPY` を開始してよいか判定する（Issue #3550。SQL-80・WIRE-17・WIRE-20 のポインタ。
@@ -1687,6 +1697,11 @@ pub(super) fn check_extended_execute_after_ddl(
     // Issue #3314: Tx 内で禁じる文（分割実行。SQL-32）の `25001` は、DDL 後の `0A000` より先に返す。
     // ここでは素通りさせ、`execute_parsed_in_txn_inner` の既存の `25001` 判定へ到達させる。
     if super::is_partitioned_write(parsed) {
+        return Ok(());
+    }
+    // `SET ROLE`／`RESET ROLE` は版が食い違う portal でも受理する（Issue #4354）。束縛時に解決した状態を持たず、
+    // 実行のたびに現在の Tx の見え方で解決するため。
+    if is_set_role(parsed) {
         return Ok(());
     }
     let schema_changed = txn.ddl_schema_changed();

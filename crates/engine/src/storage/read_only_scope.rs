@@ -132,7 +132,9 @@ mod tests {
         assert!(temp.begin_write_txn().is_ok());
         assert!(is_refusal(storage.begin_write_txn()));
         assert!(is_refusal(storage.begin_explicit_write_txn_nowait()));
-        assert!(is_refusal(storage.begin_partitioned_chunk_txn()));
+        assert!(is_refusal(storage.begin_partitioned_chunk_txn(
+            crate::sql::privilege_gate::writer_recheck::ChunkRole::Internal
+        )));
         drop(scope);
         assert_eq!(storage.write_txn_creations(), 0);
         assert!(storage.begin_write_txn().is_ok());

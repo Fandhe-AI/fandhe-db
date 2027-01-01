@@ -207,6 +207,7 @@ fn drive_delete_with(
     let lim = core_limits(core);
     run_partitioned(
         storage,
+        &crate::sql::privilege_gate::writer_recheck::StatementRole::unswitched(),
         TABLE,
         &ctx(tenant),
         LedgerWrite::Record(&operation),
@@ -685,6 +686,7 @@ fn jobs_interrupted_before_integer_conditions_are_not_resumed() {
         let operation = OperationId::parse(JOB).expect("valid op");
         run_partitioned(
             core.storage_for_test(),
+            &crate::sql::privilege_gate::writer_recheck::StatementRole::unswitched(),
             TABLE,
             &ctx("ta"),
             LedgerWrite::Record(&operation),

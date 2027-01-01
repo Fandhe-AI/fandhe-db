@@ -13,6 +13,9 @@
 
 ### Changed
 
+- DDL を積んだ明示トランザクションでも `SET ROLE`・`RESET ROLE` を受理するようにした（Issue #4354・SQL-39・SQL-40・SQL-80 ポインタ。[explicit-transaction.md](docs/design/explicit-transaction.md)「#4354 の実装記録」）。
+  BREAKING CHANGE: `SET ROLE` で切り替え中のロールが削除されると、以後の文は固定文言の `42501` になる（占有を待つ間の削除を含む。分割実行は途中なら `VD001`）。`SET ROLE`・`RESET ROLE`・`DISCARD ALL`・トランザクション制御は通る。以前は `PUBLIC` の権限で実行できた。
+  公開 API に、engine の `EngineCore::check_current_role_for_portal_describe` を追加した。
 - トランザクションの時間の上限（`--max-transaction-duration-ms`。既定 20 秒）を、書き込みの占有を持つトランザクションの文の実行中にも効かせるようにした（Issue #4661・SQL-31・SQL-46 ポインタ。[explicit-transaction.md](docs/design/explicit-transaction.md)「占有を持ち続けられる時間」）。これまで、占有を取った後の長い `SELECT`・`DO`・関数・`UPDATE` などは上限を過ぎても最後まで動き、ほかの書き込みを止め続けた。過ぎた文は `54000` で終わり、占有をその場で放す。`COMMIT` の中の遅延 `FOREIGN KEY` の検査と、占有を待つ間にも効く。一部の処理は、終わるまで止まらない（ベクトル索引の構築・索引を使う検索・近い順で `LIMIT` のある総当たりの距離計算など。Issue #4691 で扱う）。遠い順か `LIMIT` を省いた総当たりは、4,096 行ごとに確かめて止まる。
   BREAKING CHANGE: 書き込みの占有を持つトランザクションで、開始から上限を過ぎても成功していた文は `54000` になる（その後の文と `COMMIT` は、これまでも `54000` になっていた）。`ROLLBACK TO SAVEPOINT` では戻れず、ルーチンの `EXCEPTION` 節でも捕まえられない。明示トランザクションの文が占有を待つのも残り時間までになり、上限の内側で始まった文が待つうちに上限を過ぎると、占有が空くのを待って成功する代わりに `55P03` で失敗する（そのトランザクションの確定は、これまでも必ず `54000` だった。DDL はこれまでどおり `54000`）。長い文が要るなら上限を上げる。占有を持たないトランザクション（読み取り専用・まだ書いていない）の文は変わらない。
   BREAKING CHANGE: engine の公開 enum `InterruptReason` に `TransactionTimeout` を追加した（網羅 `match` の下流は腕の追加が必要）。

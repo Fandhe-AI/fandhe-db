@@ -6,7 +6,8 @@
 //!
 //! 表（最初の書き込みまで作らない遅延作成。読み取りの `TableDoesNotExist` は 0 件で、旧 DB は「空のカタログ」）:
 //! - [`ROLES_TABLE`]: `(tenant_id, role_name)` → ロール blob
-//! - [`ROLE_ID_COUNTER_TABLE`]: ロール内部 ID の採番カウンタ（1 始まり・再利用しない）
+//! - [`ROLE_ID_COUNTER_TABLE`]: ロール内部 ID の採番カウンタ（1 始まり・再利用しない。破棄された Tx で払い出した値は
+//!   [`RoleIdFloor`] がプロセス内で覚える）
 //! - [`ROLE_MEMBERSHIPS_TABLE`]: `(tenant_id, member_id, granted_role_id)` → オプション blob（版 2 で付与者を持つ）
 //! - [`ROLE_LOGIN_NAMES_TABLE`]: 符号化済みログイン識別子 → ログイン対応 blob（認証前にテナントを解決するサーバー全体の表）
 //!
@@ -527,6 +528,23 @@ pub(crate) fn get_role_by_id_in_txn<R: ReadSource>(
     Ok(found)
 }
 
+/// 内部 ID `id` のロールがテナントに実在するか。`name_hint` があれば (テナント, 名前) のキーを 1 件引き、行の ID が
+/// 一致すれば走査せずに返す。行が無い・ID が違う（改名・同名の作り直し）ときは ID の走査に落とす。どちらの経路も
+/// ID の一致が条件で、同名の別のロールは通さない（Issue #4354）。`src` は 1 つの read txn か write txn。
+pub(crate) fn role_exists_in_txn<R: ReadSource>(
+    src: &R,
+    tenant: &str,
+    id: u64,
+    name_hint: Option<&str>,
+) -> Result<bool> {
+    if let Some(name) = name_hint {
+        if get_role_in_txn(src, tenant, name)?.is_some_and(|def| def.id == id) {
+            return Ok(true);
+        }
+    }
+    Ok(get_role_by_id_in_txn(src, tenant, id)?.is_some())
+}
+
 /// 内部 ID の集合 `ids` のうち、テナントに実在するものを 1 回の走査で照合する（一覧を保持しない）。戻り値は `ids` と
 /// 同じ並びの実在フラグ。同じ ID の重複は破損（`get_role_by_id_in_txn` と同じ契約）。
 pub(crate) fn roles_exist_by_ids_in_txn<R: ReadSource>(
@@ -651,8 +669,18 @@ pub(crate) fn resolve_tenant_role_in_txn<R: ReadSource>(
     })
 }
 
-/// 内部 ID を 1 つ払い出す（1 始まり・`checked_add`・再利用しない）。
-fn allocate_role_id_in_txn(write_txn: &redb::WriteTransaction) -> Result<u64> {
+/// このプロセスで払い出したロール内部 ID の次の値の下限（Issue #4354）。
+///
+/// 採番カウンタは write txn の中にあるので、`ROLLBACK`・`ROLLBACK TO`・`COMMIT` の失敗・暗黙 Tx の破棄で巻き戻る。
+/// 巻き戻った ID を後の `CREATE ROLE` が再び使うと、破棄された Tx の ID を覚えた状態が別のロールを指しうる。
+/// 本値はコミットの成否にかかわらず払い出しの時点で進め、[`Storage`] が 1 つだけ持つ（プロセス内の状態で、
+/// 永続化しない。確定した払い出しはカウンタにも書かれる）。0 は「まだ払い出していない」。
+#[derive(Debug, Default)]
+pub(crate) struct RoleIdFloor(std::sync::atomic::AtomicU64);
+
+/// 内部 ID を 1 つ払い出す（1 始まり・`checked_add`・再利用しない）。`floor` はプロセス内の下限で、
+/// 保存済みカウンタより大きければそちらから払い出し、払い出した次の値で進める。
+fn allocate_role_id_in_txn(write_txn: &redb::WriteTransaction, floor: &RoleIdFloor) -> Result<u64> {
     let mut counter = write_txn.open_table_logged(ROLE_ID_COUNTER_TABLE)?;
     let stored = counter.get(ROLE_ID_COUNTER_KEY)?.map(|v| v.value());
     let current = match stored {
@@ -684,10 +712,14 @@ fn allocate_role_id_in_txn(write_txn: &redb::WriteTransaction) -> Result<u64> {
             1
         }
     };
+    // 破棄された Tx が払い出した値は保存済みカウンタに残らないので、プロセス内の下限と大きいほうを使う。
+    // 破損の検査（上の 2 腕）は保存済みの値に対して行い、下限で隠さない。
+    let current = current.max(floor.0.load(std::sync::atomic::Ordering::SeqCst));
     let next = current
         .checked_add(1)
         .ok_or(CatalogError::TableGenerationCounterOverflow)?;
     counter.insert(ROLE_ID_COUNTER_KEY, next)?;
+    floor.0.fetch_max(next, std::sync::atomic::Ordering::SeqCst);
     Ok(current)
 }
 
@@ -696,10 +728,11 @@ fn allocate_role_id_in_txn(write_txn: &redb::WriteTransaction) -> Result<u64> {
 /// メンバーシップは呼び出し側が別途書く。
 pub(crate) fn create_role_in_txn(
     write_txn: &redb::WriteTransaction,
+    floor: &RoleIdFloor,
     tenant: &str,
     def: &RoleDef,
 ) -> Result<u64> {
-    let id = create_role_limited(write_txn, tenant, def, MAX_ROLES_PER_TENANT)?;
+    let id = create_role_limited(write_txn, floor, tenant, def, MAX_ROLES_PER_TENANT)?;
     // 認証前にテナントを解決する対応表は、ロールと同じ txn で常に最新へ保つ（Issue #2233・J3）。
     let identifier = login_identifier_for(tenant, &def.name)?;
     register_login_in_txn(write_txn, &identifier, tenant, id)?;
@@ -714,6 +747,7 @@ pub(crate) fn create_role_in_txn(
 
 fn create_role_limited(
     write_txn: &redb::WriteTransaction,
+    floor: &RoleIdFloor,
     tenant: &str,
     def: &RoleDef,
     max_roles: usize,
@@ -729,7 +763,7 @@ fn create_role_limited(
         ));
     }
     let mut stored = def.clone();
-    stored.id = allocate_role_id_in_txn(write_txn)?;
+    stored.id = allocate_role_id_in_txn(write_txn, floor)?;
     let blob = encode_role_def(&stored)?;
     let mut table = write_txn.open_table_logged(ROLES_TABLE)?;
     table.insert((tenant, stored.name.as_str()), blob.as_slice())?;
@@ -1395,7 +1429,7 @@ impl Storage {
         validate_tenant(tenant)?;
         validate_role_shape(def)?;
         self.run_catalog_write(target, |write_txn| {
-            let id = create_role_in_txn(write_txn, tenant, def)?;
+            let id = create_role_in_txn(write_txn, self.role_id_floor(), tenant, def)?;
             Ok((id, true))
         })
     }

@@ -689,20 +689,55 @@ fn switching_does_not_reach_other_tenants() {
     assert!(code(&core, "t2", &mut t2_low, "DELETE FROM secret").starts_with("42501"));
 }
 
-/// DDL を積んだ Tx での `SET ROLE`・`RESET ROLE` は、固定文言の `0A000`（切り替えた権限で途中の DDL を読む経路は無い）。
-// tracked: #4354
+/// DDL を積んだ Tx で切り替えた後も、運用者権限は外れたままになる（Issue #4354・#4676）。切り替え先の権限だけで
+/// 判定し、`ROLLBACK` は切り替えを戻す。`COMMIT` は切り替えを残す。
 #[test]
-fn role_switch_after_ddl_in_the_same_transaction_stays_closed() {
+fn role_switch_after_ddl_drops_operator_privilege_until_reset() {
     let (core, _g) = fixture("sql4676-after-ddl");
     let mut s = bound("t1", OP, true);
-    for sql in ["SET ROLE low", "RESET ROLE"] {
-        let mut t = core.new_session_transaction();
-        for pre in ["BEGIN", "CREATE TABLE n1 (id INTEGER PRIMARY KEY)"] {
-            assert_eq!(tx(&core, "t1", &mut s, &mut t, pre), "ok", "{pre}");
-        }
-        let got = tx(&core, "t1", &mut s, &mut t, sql);
-        assert!(got.starts_with("0A000"), "{sql}: {got}");
-        assert_eq!(tx(&core, "t1", &mut s, &mut t, "ROLLBACK"), "ok");
-        assert_eq!(s.current_role_id(), Some(OP));
+    let mut t = core.new_session_transaction();
+    for pre in [
+        "BEGIN",
+        "CREATE TABLE n1 (id INTEGER PRIMARY KEY)",
+        "SET ROLE low",
+    ] {
+        assert_eq!(tx(&core, "t1", &mut s, &mut t, pre), "ok", "{pre}");
     }
+    assert_ne!(s.current_role_id(), Some(OP));
+    let got = tx(&core, "t1", &mut s, &mut t, "CREATE TABLE n2 (id INTEGER)");
+    assert!(got.starts_with("42501"), "{got}");
+    assert_eq!(tx(&core, "t1", &mut s, &mut t, "ROLLBACK"), "ok");
+    assert_eq!(s.current_role_id(), Some(OP));
+
+    for pre in [
+        "BEGIN",
+        "CREATE TABLE n1 (id INTEGER PRIMARY KEY)",
+        "SET ROLE low",
+    ] {
+        assert_eq!(tx(&core, "t1", &mut s, &mut t, pre), "ok", "{pre}");
+    }
+    let got = tx(&core, "t1", &mut s, &mut t, "SELECT id FROM secret");
+    assert!(got.starts_with("42501"), "{got}");
+    assert_eq!(tx(&core, "t1", &mut s, &mut t, "ROLLBACK"), "ok");
+
+    // 他テナントにだけ在るロールは、DDL の後でも不在と同じ `42704`。
+    for pre in ["BEGIN", "CREATE TABLE n1 (id INTEGER PRIMARY KEY)"] {
+        assert_eq!(tx(&core, "t1", &mut s, &mut t, pre), "ok", "{pre}");
+    }
+    let got = tx(&core, "t1", &mut s, &mut t, "SET ROLE only_t2");
+    assert!(got.starts_with("42704"), "{got}");
+    assert_eq!(tx(&core, "t1", &mut s, &mut t, "ROLLBACK"), "ok");
+
+    for sql in [
+        "BEGIN",
+        "CREATE TABLE n1 (id INTEGER PRIMARY KEY)",
+        "SET ROLE low",
+        "RESET ROLE",
+        "CREATE TABLE n2 (id INTEGER PRIMARY KEY)",
+        "SET ROLE low",
+        "COMMIT",
+    ] {
+        assert_eq!(tx(&core, "t1", &mut s, &mut t, sql), "ok", "{sql}");
+    }
+    assert_ne!(s.current_role_id(), Some(OP));
 }

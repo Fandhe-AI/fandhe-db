@@ -261,15 +261,15 @@ fn dml_explain_and_copy_are_closed_after_function_ddl_and_recreate() {
     }
 }
 
-/// Tx 制御は通り、`SET ROLE`・`RESET ROLE` は閉じる。`SET`・`SHOW` の許可は `search_path` で確かめる。
+/// Tx 制御と `SET ROLE`・`RESET ROLE`（Issue #4354）は通る。`SET`・`SHOW` の許可は `search_path` で確かめる。
 #[test]
-fn transaction_control_and_session_variables_stay_allowed_but_role_switch_is_closed() {
+fn transaction_control_session_variables_and_role_switch_stay_allowed() {
     for (q, want) in [
         ("SAVEPOINT s9", "ok Savepoint"),
         ("SET search_path TO public", "ok Set"),
         ("SHOW search_path", "ok Show"),
-        ("SET ROLE rb", CLOSED),
-        ("RESET ROLE", CLOSED),
+        ("SET ROLE rb", "ok SetRole"),
+        ("RESET ROLE", "ok SetRole"),
     ] {
         let got = after_fn_and_recreate(q);
         assert!(

@@ -449,7 +449,10 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
     /// 許可リスト解析 → 文種・書き込みのゲート → 既存の実行本体、の順で 1 文を実行する。トリガ発火文脈
     /// （[`HostTxn::Trigger`]）は `core::plpgsql_trigger_host` の文種ゲート付きの経路へ回す（Issue #3184）。
     fn run_tokens(&mut self, tokens: Vec<Token>) -> Result<CoreOutcome, SqlSurfaceError> {
-        WriterRecheckScope::run(|recheck| {
+        let role = self
+            .core
+            .statement_role(Some(self.ctx.tenant_id()), self.session)?;
+        WriterRecheckScope::run(role, |recheck| {
             if matches!(self.txn, HostTxn::Trigger(_)) {
                 self.run_tokens_trigger(tokens, recheck)
             } else {

@@ -258,7 +258,13 @@ fn legacy_db_with_empty_tenant_is_not_bootstrapped_but_marked() {
     let (_g, s) = open("bootstrap-legacy-empty");
     // マーカー導入前の既存 DB を模す: t0 にロールがありロール表はあるが、マーカー表は無い。
     let w = s.begin_write_txn().expect("w");
-    create_role_in_txn(&w, "t0", &initial_role_def(&user(1, "root", "t0", false))).expect("role");
+    create_role_in_txn(
+        &w,
+        s.role_id_floor(),
+        "t0",
+        &initial_role_def(&user(1, "root", "t0", false)),
+    )
+    .expect("role");
     finish(w);
     let users = [user(1, "root", "t0", false), user(2, "alice", "t1", true)];
     let r = s.bootstrap_users_file(&users).expect("bootstrap");
@@ -291,8 +297,20 @@ fn legacy_db_tenant_without_roles_is_not_reseeded_when_old_row_returns() {
     let (_g, s) = open("bootstrap-legacy-norole");
     // マーカー導入前の既存 DB: t2 は全ロール削除済みでファイルにも行が無く、t1 だけにロールがある。
     let w = s.begin_write_txn().expect("w");
-    create_role_in_txn(&w, "t2", &initial_role_def(&user(1, "bob", "t2", false))).expect("role");
-    create_role_in_txn(&w, "t1", &initial_role_def(&user(1, "root", "t1", false))).expect("role");
+    create_role_in_txn(
+        &w,
+        s.role_id_floor(),
+        "t2",
+        &initial_role_def(&user(1, "bob", "t2", false)),
+    )
+    .expect("role");
+    create_role_in_txn(
+        &w,
+        s.role_id_floor(),
+        "t1",
+        &initial_role_def(&user(1, "root", "t1", false)),
+    )
+    .expect("role");
     finish(w);
     drop_roles_now(&s, "t2", &["bob"]);
     s.bootstrap_users_file(&[user(1, "root", "t1", false)])
@@ -310,7 +328,13 @@ fn legacy_db_tenant_absent_from_file_is_protected_from_later_reseed() {
     let (_g, s) = open("bootstrap-legacy-outside");
     // マーカー導入前の既存 DB: t2 にロールがあるが、今回のファイルには現れない。
     let w = s.begin_write_txn().expect("w");
-    create_role_in_txn(&w, "t2", &initial_role_def(&user(1, "bob", "t2", false))).expect("role");
+    create_role_in_txn(
+        &w,
+        s.role_id_floor(),
+        "t2",
+        &initial_role_def(&user(1, "bob", "t2", false)),
+    )
+    .expect("role");
     finish(w);
     let first = [user(1, "root", "t1", false)];
     let r = s.bootstrap_users_file(&first).expect("bootstrap");

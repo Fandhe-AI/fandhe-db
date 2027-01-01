@@ -59,6 +59,7 @@ mod sql4242_set_constraints;
 mod sql4335_txn_removed_forms_entries;
 mod sql4338_txn_schema_ddl_followup;
 mod sql4341_txn_temp_after_ddl;
+mod sql4354_set_role_after_ddl;
 mod sql4540_commit_outside_txn;
 mod sql4554_set_reverted_on_failure;
 mod sql4569_sync_section_function_writes;

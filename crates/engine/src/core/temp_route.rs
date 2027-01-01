@@ -731,6 +731,15 @@ impl EngineCore {
         batch: crate::sql::copy::CopyInBatch,
     ) -> Result<crate::sql::exec::InsertOutcome, SqlSurfaceError> {
         use crate::sql::transaction::TransactionStatus;
+        // Issue #4354: データの受信中に現在ロールが削除されうるので、確定の前にもう一度確かめる。
+        if txn.status() != TransactionStatus::Failed {
+            if let Err(e) =
+                self.require_switched_role_exists(Some(ctx.tenant_id()), session, txn.write_txn())
+            {
+                txn.fail_for(&e);
+                return Err(e);
+            }
+        }
         // RLS-13・Issue #2278: COPY の書き込み検査点にもセッションの `row_security` を張る
         // （RLS 有効かつ off の表へは行を書く前に `42501`）。
         let _row_security_scope = crate::sql::policy_applicability::RowSecurityScope::enter(
@@ -992,9 +1001,23 @@ impl EngineCore {
         declared: &[Option<crate::sql::params::DeclaredParamType>],
     ) -> Result<super::PreparedSql, SqlSurfaceError> {
         // Tx 外の Parse（重ね見なし）なので点照会の窓口は要らない。
-        let result = self.parse_sql_prepared_with_declared_in_session_unscrubbed(
-            session, sql, declared, None, None, None,
-        );
+        let result = self
+            .parse_sql_prepared_with_declared_in_session_unscrubbed(
+                session, sql, declared, None, None, None,
+            )
+            .map_err(|e| {
+                self.mask_error_for_dropped_role(session.resolution_tenant(), session, None, e)
+            })
+            .and_then(|prepared| {
+                // Issue #4354: 削除された現在ロールには、構造だけの結果も返さない。
+                self.require_switched_role_for(
+                    &prepared.dummy_parsed,
+                    session.resolution_tenant(),
+                    session,
+                    None,
+                )?;
+                Ok(prepared)
+            });
         self.scrub_for_session(session, result)
     }
 
@@ -1253,15 +1276,24 @@ impl EngineCore {
         prepared: &super::PreparedSql,
         values: &[Option<Vec<u8>>],
     ) -> Result<ParsedSql, SqlSurfaceError> {
-        let result = self.bind_prepared_in_session_snap(
-            session,
-            prepared,
-            values,
-            None,
-            (None, None, None, None),
-            true,
-            None,
-        );
+        let result = self
+            .require_switched_role_for(
+                &prepared.dummy_parsed,
+                session.resolution_tenant(),
+                session,
+                None,
+            )
+            .and_then(|()| {
+                self.bind_prepared_in_session_snap(
+                    session,
+                    prepared,
+                    values,
+                    None,
+                    (None, None, None, None),
+                    true,
+                    None,
+                )
+            });
         self.scrub_for_session(session, result)
     }
 
@@ -1345,7 +1377,12 @@ impl EngineCore {
         refresh: bool,
         shared: Option<&redb::ReadTransaction>,
     ) -> Result<ParsedSql, SqlSurfaceError> {
-        self.bind_prepared_in_txn_unscrubbed(session, txn, prepared, values, refresh, shared)
+        self.require_switched_role_in_txn(&prepared.dummy_parsed, session, txn)
+            .and_then(|()| {
+                self.bind_prepared_in_txn_unscrubbed(
+                    session, txn, prepared, values, refresh, shared,
+                )
+            })
             .map_err(|e| self.scrub_error_in_txn(session, txn, e))
     }
 
@@ -1468,6 +1505,18 @@ impl EngineCore {
         // 同じ Tx で作った未確定の SCHEMA の配下を Parse の段で解決しうるため、エラー文言の内部キーは確定済みカタログに
         // 加えて Tx の write txn の SCHEMA 名でも表示名へ戻す（Bind の出口と同じ `scrub_error_in_txn`）。
         self.parse_sql_prepared_with_declared_in_txn_unscrubbed(session, txn, sql, declared)
+            .map_err(|e| {
+                // Issue #4354: `Failed` の Tx は何も読まない。
+                if txn.status() == crate::sql::transaction::TransactionStatus::Failed {
+                    return e;
+                }
+                self.mask_error_for_dropped_role(
+                    session.resolution_tenant(),
+                    session,
+                    txn.write_txn(),
+                    e,
+                )
+            })
             .map_err(|e| self.scrub_error_in_txn(session, txn, e))
     }
 
@@ -1504,6 +1553,7 @@ impl EngineCore {
             Self::acl_source_in_txn(txn),
         )?;
         drop(_defer);
+        self.require_switched_role_in_txn(&prepared.dummy_parsed, session, txn)?;
         // ACL の照会が要る主体（運用者権限・初期ロールの全権限を持たない束縛ロール）の ACL 判定は確定済みカタログを引く
         // （Issue #3551・D7・#3744。#3533 の残件）。
         if matches!(prepared.route, PreparedRoute::Plain) {
@@ -1622,6 +1672,8 @@ impl EngineCore {
         expected: &PreparedRelationIdentity,
         point: &super::AutocommitReadPoint,
     ) -> Result<(), SqlSurfaceError> {
+        // Issue #4354: 中断した portal の続きの前にもここを通る。削除された現在ロールには残りの行も返さない。
+        self.require_switched_role_in_txn(parsed, session, txn)?;
         let current = self.relation_identity_at(session, txn, prepared, point)?;
         if !current.matches_for_execute(expected) {
             return Err(relations_changed_error());
@@ -1639,6 +1691,7 @@ impl EngineCore {
         prepared: &super::PreparedSql,
         parsed: &ParsedSql,
     ) -> Result<(), SqlSurfaceError> {
+        self.require_switched_role_in_txn(parsed, session, txn)?;
         // Bind と同じ順（拡張クエリの DDL 済み Tx の拒否が権限の判定より先）。
         self.recheck_prepared_read_privileges_unscrubbed(session, txn, prepared, parsed, None)
             .map_err(|e| self.scrub_error_in_txn(session, txn, e))

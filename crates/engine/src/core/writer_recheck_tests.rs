@@ -16,7 +16,8 @@ use crate::sql::privilege_gate::columns::Want;
 use crate::sql::privilege_gate::read::{require_read_privileges_declared_in_txn, ReadRequirement};
 use crate::sql::privilege_gate::write::RelationPrivilegeRecheck;
 use crate::sql::privilege_gate::writer_recheck::{
-    note_committed, AfterWriter, NotNeeded, PreparedDemand, RecordedRequirement, WriterRecheckScope,
+    note_committed, AfterWriter, NotNeeded, PreparedDemand, RecordedRequirement, StatementRole,
+    WriterRecheckScope,
 };
 use crate::sql::privilege_gate::Principal;
 use crate::sql::transaction::{SessionTransaction, TransactionLimits, TransactionStatus};
@@ -187,7 +188,7 @@ fn refusal_in_a_savepoint_keeps_its_code_and_releases_the_writer() {
     assert_eq!(run_txn(&f, &mut s, &mut txn, "BEGIN"), "ok");
     assert_eq!(run_txn(&f, &mut s, &mut txn, "SAVEPOINT sp"), "ok");
     {
-        let scope = WriterRecheckScope::enter();
+        let scope = WriterRecheckScope::enter(StatementRole::unswitched());
         scope.decide(f.requirement("tb"));
         let got = run_txn(
             &f,
@@ -216,7 +217,7 @@ fn refused_autocommit_statement_writes_nothing_and_the_next_one_is_not_affected(
     let f = fx("recheck-autocommit");
     let sql = "INSERT INTO ta VALUES (1) USING OPERATION_ID 'a1'";
     {
-        let scope = WriterRecheckScope::enter();
+        let scope = WriterRecheckScope::enter(StatementRole::unswitched());
         scope.decide(f.requirement("tb"));
         assert_eq!(f.alice_run(sql), "42501");
         assert!(f.rows("SELECT k FROM ta LIMIT 10").is_empty());
@@ -233,7 +234,7 @@ fn refused_statement_does_not_advance_a_sequence() {
     let f = fx("recheck-sequence");
     let sql = "INSERT INTO ta VALUES (nextval('sq')) USING OPERATION_ID 'q1'";
     {
-        let scope = WriterRecheckScope::enter();
+        let scope = WriterRecheckScope::enter(StatementRole::unswitched());
         scope.decide(f.requirement("tb"));
         assert_eq!(f.alice_run(sql), "42501");
     }
@@ -247,7 +248,7 @@ fn refused_statement_does_not_advance_a_sequence() {
 fn schema_usage_is_checked_and_a_dropped_schema_is_reported_as_missing() {
     let f = fx("recheck-schema");
     let key = f.schema_key("ts");
-    let scope = WriterRecheckScope::enter();
+    let scope = WriterRecheckScope::enter(StatementRole::unswitched());
     scope.decide(f.requirement(&key));
     let sql = |n: u8| format!("INSERT INTO ta VALUES ({n}) USING OPERATION_ID 's{n}'");
     assert_eq!(f.alice_run(&sql(1)), "ok");
@@ -286,7 +287,7 @@ fn chunk_and_copy_recheck_requires_schema_usage() {
 fn swallowed_refusal_is_reported_unless_the_write_was_committed() {
     let f = fx("recheck-swallowed");
     let refused = |committed: bool| {
-        WriterRecheckScope::run(|scope| {
+        WriterRecheckScope::run(StatementRole::unswitched(), |scope| {
             scope.decide(f.requirement("tb"));
             if committed {
                 note_committed();
@@ -298,7 +299,7 @@ fn swallowed_refusal_is_reported_unless_the_write_was_committed() {
     assert_eq!(code(refused(false)), "42501");
     assert_eq!(code(refused(true)), "ok");
     // 保守・裏のジョブ・索引の作り直しの占有は、文の要求では判定しない。
-    let scope = WriterRecheckScope::enter();
+    let scope = WriterRecheckScope::enter(StatementRole::unswitched());
     scope.decide(f.requirement("tb"));
     let wait = std::time::Duration::from_secs(1);
     assert!(f.core.storage.begin_rebuild_txn(false, wait).is_ok());
@@ -362,11 +363,15 @@ fn undecided_or_unscoped_statements_do_not_take_the_writer() {
     };
     let not_needed = || AfterWriter::NotNeeded(NotNeeded::NoRelation);
     let undecided = [
-        WriterRecheckScope::run(|_| take()),
-        WriterRecheckScope::run(|_| WriterRecheckScope::run_decided(not_needed(), take)),
-        WriterRecheckScope::run_decided(not_needed(), || WriterRecheckScope::run(|_| take())),
+        WriterRecheckScope::run(StatementRole::unswitched(), |_| take()),
+        WriterRecheckScope::run(StatementRole::unswitched(), |_| {
+            WriterRecheckScope::run_decided(StatementRole::unswitched(), not_needed(), take)
+        }),
+        WriterRecheckScope::run_decided(StatementRole::unswitched(), not_needed(), || {
+            WriterRecheckScope::run(StatementRole::unswitched(), |_| take())
+        }),
         // 失敗を握りつぶしても、成功として返らない。
-        WriterRecheckScope::run(|_| {
+        WriterRecheckScope::run(StatementRole::unswitched(), |_| {
             let _ = take();
             Ok(())
         }),
@@ -384,7 +389,11 @@ fn undecided_or_unscoped_statements_do_not_take_the_writer() {
         let _role = RowSecurityScope::enter(true, Some(f.alice));
         assert!(take().is_err());
         assert_eq!(
-            code(WriterRecheckScope::run_decided(not_needed(), take)),
+            code(WriterRecheckScope::run_decided(
+                StatementRole::unswitched(),
+                not_needed(),
+                take
+            )),
             "ok"
         );
     }
@@ -425,7 +434,7 @@ fn a_failed_parse_leaves_the_decision_unchanged() {
         ("INSERT INTO sc.ts (k) VALUES (nextval('sq')", "42601"),
         ("INSERT INTO ta (k) VALUES (1", "42601"),
     ] {
-        let scope = WriterRecheckScope::enter();
+        let scope = WriterRecheckScope::enter(StatementRole::unswitched());
         assert_eq!(parse(&scope, sql), expected, "{sql}");
         assert!(!takes_the_writer(), "undecided: {sql}");
         scope.decide(f.requirement("ta"));
@@ -533,7 +542,7 @@ fn a_policy_seen_before_the_writer_is_compared_after_it() {
         std::thread::scope(|t| t.spawn(|| f.admin_run(&sql)).join().expect("toggle"));
     };
     let run = |kind: Option<&str>, change: Option<bool>, in_writer: bool| {
-        WriterRecheckScope::run(|scope| {
+        WriterRecheckScope::run(StatementRole::unswitched(), |scope| {
             if let Some(sql) = kind {
                 scope.note_kind(&f.core.parse_sql(sql).expect(sql));
             }
@@ -574,6 +583,7 @@ fn codes_past_the_limit(f: &Fx, limit: Duration, conflict: bool) -> Option<[Stri
     std::thread::sleep(limit);
     let codes = ["tb", "ta"].map(|table| {
         code(WriterRecheckScope::run_decided(
+            StatementRole::unswitched(),
             f.requirement(table),
             || txn.ensure_writer_with(&ctx(), true),
         ))
@@ -621,7 +631,7 @@ fn time_running_out_never_hides_or_leaks_the_refusal() {
         core: f.core.with_write_lock_wait(Duration::from_millis(100)),
         ..f
     };
-    let outer = WriterRecheckScope::enter();
+    let outer = WriterRecheckScope::enter(StatementRole::unswitched());
     outer.decide(f.requirement("tb"));
     let sweep = |refusal: &str, held: bool| {
         let mut seen = Vec::new();

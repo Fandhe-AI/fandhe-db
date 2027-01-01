@@ -427,6 +427,9 @@ SQL-40・RLS-12 ポインタ。表・列・SCHEMA の権限と関数の `EXECUTE
 
 - 実装は `sql/privilege_gate/writer_recheck.rs`。文の書き込みが占有を取る `Storage` の入口（`begin_write_txn_for`・
   `begin_explicit_write_txn_nowait_for`。一覧は下の「占有を取る入口の一覧」）が、permit を取った後・redb の write txn を開く前に呼ぶ。文の種類ごとの呼び出しは無い。
+- 区間は、張るときに現在ロール（`StatementRole`。セッションの主体から作る）を必ず受け取る。渡し忘れはコンパイルエラーになる。
+  `SET ROLE` で切り替え中なら、占有の後に ID の実在を確かめる（区間の決定に依らない。削除されていれば他の判定より先に
+  `42501`。Issue #4354）。入口ごとの扱いは下の「占有を取る入口の一覧」の末尾の表。
 - 要求は、読み取り・書き込み・`COPY` のゲートが実際に評価したものを、そのまま文の区間（`WriterRecheckScope`）に置く。
   判定し直さない文は、理由を `NotNeeded` の値で置く。
 - SCHEMA の `USAGE` は、表・ビューのほかに、解決済みのトークン列に現れる名前（`SEQUENCE`・関数・型）の SCHEMA も見る。表を持たない
@@ -542,7 +545,7 @@ Tx の時間の上限（Issue #4661。[explicit-transaction.md](explicit-transac
 | ユーザー一覧のファイルにあるユーザー・テナント | 引き直さない。起動時に読み、認証のときだけ使う。動いているサーバーで消す操作は無い |
 | `BYPASSRLS` | 未実装（常に無し） |
 | 運用者権限・初期ロールの全権限 | 引き直さない。認証のときにセッションへ束縛し、SQL では変えられない |
-| 現在のロールの削除 | 権限の照会が、消えたロールの付与・所属を返さない（`PUBLIC` の付与だけが残る） |
+| 現在のロールの削除 | `SET ROLE` で切り替え中のセッションは、文の入口と占有の直後で ID の実在を確かめて `42501`（Issue #4354）。切り替えていないセッションは、権限の照会が消えたロールの付与・所属を返さない（`PUBLIC` の付与だけが残る）。セッション側の扱いは #4713 |
 | 新しく作る物の所有者（`AUTHORIZATION`・現在のロール） | 引き直さない。待つ間に消えたロールの ID が残りうるが、ID は再利用しないので、ほかのロールの権限にはならない |
 
 テスト: `core/writer_recheck_tests.rs`（区間・SAVEPOINT・SEQUENCE・SCHEMA）、`core/writer_precheck_tests.rs`（文・`COPY`・HTTP の
@@ -648,6 +651,25 @@ Tx の時間の上限（Issue #4661。[explicit-transaction.md](explicit-transac
 | `sql/privilege_gate/write.rs` | `JudgedPerStatement` | `not_needed` |
 | `sql/privilege_gate/write.rs` | `OpenCursor` | `not_needed` |
 | `sql/privilege_gate/write.rs` | `JudgedInBody` | `not_needed` |
+
+占有の直後の、切り替え中の現在ロールの実在確認（Issue #4354）。`storage.rs` で占有か redb の書き込みを直に始める関数の
+全部を並べ、試験がソースと突き合わせる。「確かめる」は、本体の直下（条件の外）の呼び出しで、それより前に `return` が無いことまで見る:
+
+| 占有の入口 | 現在ロール | 確かめ方、または確かめない理由 |
+| ---- | ---- | ---- |
+| `begin_write_txn_for` | 確かめる | 目的が `Statement` のとき、権限の要求より先に確かめる。`Internal` と一時表専用の DB は文の権限で動かないため対象外 |
+| `begin_explicit_write_txn_nowait_for` | 確かめる | 同上 |
+| `begin_partitioned_chunk_txn` | 確かめる | 文のチャンクは引数で受け取った現在ロールの実在をチャンクごとに確かめる（権限は本体が判定する）。削除されていれば権限の剥奪と同じ止まり方。裏の処理のチャンク（`ChunkRole::Internal`）は文の主体を持たないため対象外 |
+| `begin_maintenance_txn` | 確かめない | 保守の処理。利用者の文の行を書かない |
+| `begin_background_job_txn` | 確かめない | 裏の処理。切り替えのあるセッションの主体を持たない |
+| `begin_replica_apply_txn` | 確かめない | レプリカの適用。利用者の文が無い |
+| `begin_rebuild_txn` | 確かめない | 一意キー索引の作り直し。利用者の行を変えない。この後の文の占有で確かめる |
+| `acquire_writer_permit` | 確かめない | permit を取るだけで、上の入口の中からだけ呼ぶ |
+| `begin_write_txn_raw` | 確かめない | redb の write txn を開くだけで、上の入口の中からだけ呼ぶ |
+
+複数文の暗黙 Tx と `Sync` 区間の開始（`begin_implicit_transaction`・`begin_implicit_transaction_for`・
+`begin_sync_section_transaction`）は、区間へ現在ロールを渡さない。中の文は 1 つずつ入口で write txn に対して確かめ直し、
+先頭の `RESET ROLE` で戻れるようにする。
 
 ### `LOCK TABLE` の権限（Issue #4675）
 

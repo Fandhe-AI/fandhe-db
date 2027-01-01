@@ -2384,6 +2384,9 @@ fn handle_describe_body(
                 }
             } else {
                 if let PortalBody::Parsed(parsed) = &portal.body {
+                    engine
+                        .check_current_role_for_portal_describe(session, txn, parsed)
+                        .map_err(HandlerError::Sql)?;
                     if matches!(
                         parsed.peel_session_route(),
                         ParsedSql::Cursor(engine::sql::cursor::CursorStatement::Fetch { .. })
