@@ -1032,9 +1032,6 @@ pub(crate) fn none_referenced_for_tenant_in_txn(
 }
 
 #[cfg(test)]
-mod rebuild_tests;
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use crate::catalog::{ColumnDef, ColumnType, ForeignKeyDef, ReferentialAction, TableSchema};

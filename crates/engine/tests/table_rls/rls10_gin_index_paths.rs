@@ -299,6 +299,36 @@ fn build(label: &str, viewer: &str, others: Others) -> Fx {
     }
 }
 
+/// コアを開き直す間に、`tenants` の `indexes` のマーカーを消す。
+fn without_markers(fx: Fx, indexes: &[&str], tenants: &[&str]) -> Fx {
+    let Fx {
+        core,
+        _guard,
+        path,
+        rows,
+    } = fx;
+    drop(core);
+    let db = redb::Database::create(&path).expect("open raw");
+    let txn = db.begin_write().expect("write");
+    for index in indexes {
+        let name = format!("user_gin/{index}");
+        let def: redb::TableDefinition<(&str, &[u8]), &[u8]> = redb::TableDefinition::new(&name);
+        let mut table = txn.open_table(def).expect("index table");
+        for tenant in tenants {
+            table.remove((*tenant, [0u8].as_slice())).expect("remove");
+        }
+    }
+    txn.commit().expect("commit");
+    drop(db);
+    let storage = Storage::open(&path).expect("reopen");
+    Fx {
+        core: EngineCore::from_storage(storage, Box::new(CpuScalarProvider)),
+        _guard,
+        path,
+        rows,
+    }
+}
+
 /// `Storage` の行 API で `tenant` の行を `g`・`p` へ入れる（Public／Private の両方を作れる）。
 fn insert_via_storage(storage: &Storage, tenant: &str, id: u64, public: bool, seq: &mut u64) {
     for table in ["g", "p"] {
@@ -583,7 +613,7 @@ fn viewers_dml_leaves_other_tenants_state_untouched() {
 #[test]
 fn mixed_marker_states_never_change_results() {
     for writer in TENANTS {
-        let fx = build("gin-rls-marker", writer, Others::Realistic);
+        let mut fx = build("gin-rls-marker", writer, Others::Realistic);
         let owner = ctx_for("owner", true);
         for t in ["g", "p"] {
             run_ok(
@@ -592,7 +622,12 @@ fn mixed_marker_states_never_change_results() {
                 &format!("ALTER TABLE {t} RENAME COLUMN doc TO payload"),
             );
         }
-        // RENAME 直後は全テナントのマーカーが不一致（縮退経路）。
+        // 改名はマーカーを付け替える。
+        assert!(TENANTS
+            .iter()
+            .all(|t| audit(&fx.core, t, "g_ops").marker_valid));
+        // 未完成の索引（縮退経路）は、マーカーを直接消して作る。
+        fx = without_markers(fx, &["g_ops", "g_path"], &TENANTS);
         assert!(TENANTS
             .iter()
             .all(|t| !audit(&fx.core, t, "g_ops").marker_valid));

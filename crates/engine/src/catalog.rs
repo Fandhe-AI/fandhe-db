@@ -16025,6 +16025,14 @@ impl Storage {
                 &schema,
             )?;
         }
+        // GIN 索引も、ポスティングが列名を含まないのでマーカーだけを付け替える（Issue #4669）。
+        let decls = table_expression_decls_with(write_txn, table_name, true)?;
+        crate::gin_index::carry_markers_over_column_rename(
+            write_txn,
+            &decls.gins,
+            old_name,
+            new_name,
+        )?;
         crate::key_index::drop_indexes_containing_column_in_txn(write_txn, table_name, old_name)?;
         crate::key_index::drop_indexes_containing_column_in_txn(write_txn, table_name, new_name)?;
         // `validate_schema`（`encode_schema` 内で呼ばれる）が名前の重複等の不変条件を

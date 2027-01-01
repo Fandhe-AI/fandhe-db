@@ -839,32 +839,23 @@ mod tests {
     #[test]
     fn marker_loss_falls_back_to_range_scan_with_same_result() {
         let (core, _g, mut s) = setup("gin-unit-fallback");
-        // RENAME COLUMN はシグネチャを不一致にする（次の書き込みまで遅延再構築されない）。
-        run(
-            &core,
-            "t1",
-            &mut s,
-            "ALTER TABLE g RENAME COLUMN doc TO body",
-        );
-        run(
-            &core,
-            "t1",
-            &mut s,
-            "ALTER TABLE p RENAME COLUMN doc TO body",
-        );
+        for index in ["g_ops", "g_path"] {
+            let db = core.storage_handle().db();
+            crate::gin_index::remove_marker_for_test(db, index, "t1");
+        }
         reset();
         let with = run(
             &core,
             "t1",
             &mut s,
-            "SELECT id, body FROM g WHERE body @> '{\"a\":1}' LIMIT 100",
+            "SELECT id, doc FROM g WHERE doc @> '{\"a\":1}' LIMIT 100",
         );
         assert_eq!(counts(), (0, 1));
         let without = run(
             &core,
             "t1",
             &mut s,
-            "SELECT id, body FROM p WHERE body @> '{\"a\":1}' LIMIT 100",
+            "SELECT id, doc FROM p WHERE doc @> '{\"a\":1}' LIMIT 100",
         );
         assert_eq!(with, without);
         assert!(!with.is_empty());

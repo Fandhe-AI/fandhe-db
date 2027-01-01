@@ -381,30 +381,42 @@ fn update_and_delete_leave_stale_postings_that_are_rechecked() {
     assert_eq!(f.same(&c, "doc ?& '{a,b}' LIMIT 100").len(), 2);
 }
 
+/// コアを開き直す間に `tenant` のマーカーを消して、索引が未完成の状態を作る。
+#[allow(clippy::disallowed_methods)]
+fn without_markers(f: Fixture, tenant: &str) -> Fixture {
+    let Fixture { core, _guard } = f;
+    drop(core);
+    let db = redb::Database::create(&_guard.0).expect("open raw");
+    let txn = db.begin_write().expect("write");
+    for index in ["g_ops", "g_path", "po_path", "oo_ops"] {
+        let name = format!("user_gin/{index}");
+        let def: redb::TableDefinition<(&str, &[u8]), &[u8]> = redb::TableDefinition::new(&name);
+        let mut table = txn.open_table(def).expect("index table");
+        table.remove((tenant, [0u8].as_slice())).expect("remove");
+    }
+    txn.commit().expect("commit");
+    drop(db);
+    let storage = Storage::open(&_guard.0).expect("reopen");
+    Fixture {
+        core: EngineCore::from_storage(storage, Box::new(CpuScalarProvider)),
+        _guard,
+    }
+}
+
 #[test]
 fn a_stale_marker_degrades_to_the_row_range_scan_with_identical_results() {
-    let f = fixture("gin-scan-marker");
+    let f = without_markers(fixture("gin-scan-marker"), "alice");
     let c = ctx("alice");
-    let mut s = ddl_session();
-    // RENAME COLUMN はシグネチャ（列名を含む）を不一致にする。次の書き込みまで遅延再構築されない。
-    for t in TABLES {
-        run(
-            &f.core,
-            &c,
-            &mut s,
-            &format!("ALTER TABLE {t} RENAME COLUMN doc TO body"),
-        );
-    }
     for w in [
-        r#"body @> '{"a":1}' LIMIT 100"#,
-        "body ?& '{a,b}' LIMIT 100",
-        "body ?| '{b,c}' LIMIT 100",
+        r#"doc @> '{"a":1}' LIMIT 100"#,
+        "doc ?& '{a,b}' LIMIT 100",
+        "doc ?| '{b,c}' LIMIT 100",
     ] {
-        let want = rows_of(&f.core, &c, &format!("SELECT id, body FROM p WHERE {w}"));
+        let want = rows_of(&f.core, &c, &format!("SELECT id, doc FROM p WHERE {w}"));
         assert!(!want.is_empty());
         for t in ["g", "po", "oo"] {
             assert_eq!(
-                rows_of(&f.core, &c, &format!("SELECT id, body FROM {t} WHERE {w}")),
+                rows_of(&f.core, &c, &format!("SELECT id, doc FROM {t} WHERE {w}")),
                 want,
                 "{t}: {w}"
             );

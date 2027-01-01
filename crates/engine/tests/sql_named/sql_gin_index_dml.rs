@@ -399,7 +399,7 @@ fn rollback_leaves_the_index_unchanged_and_commit_applies_it() {
     assert_clean(&core, &["alice"], true);
 }
 
-/// ALTER TABLE: 他の列の ADD／DROP は索引を保ち、RENAME COLUMN は次の書き込みで遅延再構築される。
+/// ALTER TABLE: 他の列の ADD／DROP は索引を保ち、RENAME COLUMN はマーカーを付け替える。
 #[test]
 fn alter_table_keeps_or_lazily_rebuilds_the_index() {
     let (path, _guard) = open_fixture("gin-dml-alter");
@@ -418,28 +418,20 @@ fn alter_table_keeps_or_lazily_rebuilds_the_index() {
     run_ok(&core, &mut s, "alice", "ALTER TABLE docs DROP COLUMN extra");
     assert_clean(&core, &["alice", "bob"], true);
 
-    // 列名はシグネチャに含まれるため、改名後は各テナントの次の書き込みまでマーカーが不一致になる。
+    // 書き込みを挟まなくても、全テナントのマーカーが新しい列名で有効になる。
     run_ok(
         &core,
         &mut s,
         "alice",
         "ALTER TABLE docs RENAME COLUMN doc TO payload",
     );
-    assert!(!audit(&core, "alice", "g_ops").marker_valid);
-    run_ok(
-        &core,
-        &mut s,
-        "alice",
-        "INSERT INTO docs (id, payload, body, embedding) VALUES (51, '{\"r\":1}', 'b', '[1,0]')",
-    );
-    assert_clean(&core, &["alice"], true);
-    assert!(!audit(&core, "bob", "g_ops").marker_valid);
-    run_ok(
-        &core,
-        &mut s,
-        "bob",
-        "INSERT INTO docs (id, payload, body, embedding) VALUES (52, '{\"r\":2}', 'b', '[1,0]')",
-    );
+    assert_clean(&core, &["alice", "bob"], true);
+    for (user, id) in [("alice", 51), ("bob", 52)] {
+        let sql = format!(
+            "INSERT INTO docs (id, payload, body, embedding) VALUES ({id}, '{{\"r\":1}}', 'b', '[1,0]')"
+        );
+        run_ok(&core, &mut s, user, &sql);
+    }
     assert_clean(&core, &["alice", "bob"], true);
 
     run_ok(&core, &mut s, "alice", "ALTER TABLE docs RENAME TO docs2");
