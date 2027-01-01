@@ -390,6 +390,9 @@ pub(crate) struct EmbeddedSql {
     pub(crate) into: Option<IntoClause>,
     /// 書き込みを含むか（`kind` が DML、またはデータ変更 CTE を含む。ADR D5）。定義時分類が確定する。
     pub(crate) writes: bool,
+    /// 参照先の権限が無く、分類を実行の時点へ延ばした文なら `Some`（変数参照は埋まっていない）。ホストは
+    /// `embedded::classify_deferred` で、そのときの権限で分類し直してから実行する。
+    pub(crate) deferred: Option<std::sync::Arc<super::embedded::VarTable>>,
     /// 解析時点のスコープ。
     pub(crate) scope: ScopeRef,
 }

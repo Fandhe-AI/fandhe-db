@@ -5167,6 +5167,24 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 設計・入口と実行の段の分担・根拠テストは [privilege-check-paths.md](privilege-check-paths.md)「実行する構文木から集める対象」
 - 依存・`unsafe`・公開 API の変更なし
 
+## Issue #4532: 拡張クエリの Parse の権限の順番（SQL-40・RLS-12 ポインタ）
+
+- 失敗した Parse の誤りを、参照する relation のどれかに権限を 1 つも持たないロールには `42501` に置き換える
+  （`core/failed_parse_gate.rs`。順番は `search_path` の参照ゲート → SCHEMA の USAGE → 表の権限 → 元の誤り）。
+- 成功する Parse も SCHEMA の USAGE を確かめる。#3532 の「Parse は変えない」という決定を変えた。
+- Parse が USAGE を見ないことを前提にしていた試験は、USAGE のある間に Parse してから取り消す形などに直し、Describe(S)・
+  Bind・Execute の判定を確かめ続ける（`sql4040_common.rs` の `ParseAt::BeforeDdlWithUsage` ほか）。
+- 対象の表は、成功した Parse のゲートと同じ `gate_targets`（`sql/privilege_gate/read.rs`）で集める。
+- 簡易クエリと `COPY` でも、解析・検証の誤りより権限を先に判定する。Bind・Describe(S) の再解析が別の表へ移った文は、新しい表の
+  権限も判定する。
+- 一時表の名前を含む文も同じ判定を通す。`DO`・関数・トリガの本体のデータ変更 CTE は、権限が無ければ分類を実行の時点へ延ばし、
+  その時点の権限で判定と検証をやり直す。Bind・Describe(S) は、消えた表の `42P01` より USAGE と残った表の権限を先に見る。
+- テスト: `sql_t40_up/sql4532_parse_privilege.rs`・`core/failed_parse_gate.rs`（成功と失敗で集める表の一致、カタログを引いて
+  いない誤りがカタログによらないこと）・`core/plpgsql_host_tests.rs`（実行の時点の権限）。
+- 記録先: `privilege-check-paths.md`「拡張クエリの Parse の権限の順番（Issue #4532）」・`schema-tenant-namespace.md`
+  「拒否の根拠（Issue #3532）」。
+- 依存・`unsafe`・公開 API・保存形式・CI の変更なし。
+
 ## Issue #4610: 引用符なしの識別子の大小の方針（TABLE-6・TABLE-27・SQL-39・SQL-69 ポインタ。設計の決定）
 
 - 2026-12-31 にオーナーが決めた。コードと挙動はまだ変えていない。名前の種類ごとの PostgreSQL 17.11 との照合と案の比較も記録した。

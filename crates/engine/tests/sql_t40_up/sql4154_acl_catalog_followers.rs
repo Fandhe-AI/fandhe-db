@@ -5,7 +5,7 @@
 use crate::sql4039_common::{
     member, observe, owner, run_world, step, step_ok, world, World as SimpleWorld,
 };
-use crate::sql4040_common::{run_world_ext, Entry, ParseAt, World};
+use crate::sql4040_common::{run_world_ext, Entry, ParseAt, World, PARSE_FAILED, SKIPPED};
 use crate::sql4151_common::READS;
 use crate::sql4152_common::WRITES;
 use crate::sql4154_common::CASES;
@@ -55,6 +55,8 @@ fn extended_in_txn_matches_the_committed_oracle() {
     // 検査が実際に当たった回数。成功の出力の形が変わって `accepted` が常に偽になると、すり抜けの検査が
     // 無言で空振りするため、最後に 1 回以上当たったことを固定する。
     let mut checked = 0usize;
+    // Parse の時点ごとの、後の段が拒否した組の数。
+    let mut late_denials = [0usize; 2];
     for c in CASES {
         let run = |kind, parse_at| {
             run_world_ext(
@@ -70,19 +72,35 @@ fn extended_in_txn_matches_the_committed_oracle() {
         let oracle = run(World::Oracle, ParseAt::AfterDdl);
         let after = run(World::Target, ParseAt::AfterDdl);
         assert_eq!(oracle, after, "{}", c.name);
-        let before = run(World::Target, ParseAt::BeforeDdl);
-        for (rb, ra) in before.iter().zip(&after) {
-            for (b, a) in rb.iter().zip(ra) {
-                if accepted(b) {
-                    checked += 1;
+        for (late, parse_at) in late_denials
+            .iter_mut()
+            .zip([ParseAt::BeforeDdl, ParseAt::BeforeDdlWithUsage])
+        {
+            let before = run(World::Target, parse_at);
+            for (rb, ra) in before.iter().zip(&after) {
+                for (b, a) in rb.iter().zip(ra) {
+                    if accepted(b) {
+                        checked += 1;
+                    }
+                    // 後の段の拒否を確かめた組（Parse は通り、DDL の後の判定が拒否する）。
+                    let judged = b != SKIPPED && !b.starts_with(PARSE_FAILED);
+                    *late += usize::from(judged && a.contains("=> 42501|"));
+                    assert!(
+                        !(accepted(b) && !accepted(a)),
+                        "{} {parse_at:?}: {b} / {a}",
+                        c.name
+                    );
                 }
-                assert!(!(accepted(b) && !accepted(a)), "{}: {b} / {a}", c.name);
             }
         }
     }
     assert!(
         checked > 0,
         "no accepted output was observed; the output shape may have changed"
+    );
+    assert!(
+        late_denials.iter().all(|n| *n > 0),
+        "no denial after Parse was checked: {late_denials:?}"
     );
 }
 

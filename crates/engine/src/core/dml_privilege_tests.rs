@@ -516,9 +516,9 @@ fn code_after_concurrent_drop(
     c
 }
 
-/// BEGIN 後に別セッションが書き込み先を DROP しても、権限の無い主体は書き込めない。書き込み文は
-/// 最新カタログで検証されるため `42P01` で止まる（権限検査より前の解析段。運用者権限の主体でも同じ
-/// 応答で、権限検査が省略されているわけではない）。いずれも行は変化しない（Issue #1968 の指摘対応）。
+/// BEGIN 後に別セッションが書き込み先を DROP しても、権限の無い主体は書き込めない。書き込み文は最新カタログで検証されるため解析で
+/// 止まり、その誤りより先に BEGIN 時点の ACL で権限を判定する。権限の無い主体は `42501`、権限のある主体と運用者権限の主体は
+/// `42P01`。いずれも行は変化しない（Issue #1968 の指摘対応・#4532）。
 #[test]
 fn explicit_txn_dml_is_denied_after_concurrent_drop_of_the_target() {
     for (i, sql) in [
@@ -536,6 +536,13 @@ fn explicit_txn_dml_is_denied_after_concurrent_drop_of_the_target() {
             "DROP TABLE ca",
             sql,
         );
+        let granted = code_after_concurrent_drop(
+            &format!("dmlpriv-cd-g{i}"),
+            false,
+            &["GRANT INSERT ON ca TO alice"],
+            "DROP TABLE ca",
+            sql,
+        );
         let admin = code_after_concurrent_drop(
             &format!("dmlpriv-cd-a{i}"),
             true,
@@ -543,7 +550,8 @@ fn explicit_txn_dml_is_denied_after_concurrent_drop_of_the_target() {
             "DROP TABLE ca",
             sql,
         );
-        assert_eq!(alice, "42P01", "{sql}");
+        assert_eq!(alice, "42501", "{sql}");
+        assert_eq!(granted, "42P01", "{sql}");
         assert_eq!(admin, "42P01", "{sql}");
     }
 }
@@ -552,7 +560,7 @@ fn explicit_txn_dml_is_denied_after_concurrent_drop_of_the_target() {
 /// BEGIN 時のスナップショットで行われる。権限の無い束縛ロールは読めず（`42501`）、運用者権限の主体は
 /// 読める（基準）。解析が実在を確認した relation を必須候補として保持し、スナップショットの ACL で
 /// 権限を確認できなければ拒否する（Issue #1968 の指摘対応）。`INSERT ... SELECT` の読み取り元は
-/// 書き込み文として最新カタログで検証されるため `42P01` で止まる（運用者権限の主体でも同じ）。
+/// 書き込み文として最新カタログで検証されるため解析で止まり、権限の無い主体は `42501`、運用者権限の主体は `42P01`（#4532）。
 #[test]
 fn explicit_txn_check_keeps_quoted_only_as_required_after_concurrent_drop() {
     let setup = [
@@ -570,10 +578,13 @@ fn explicit_txn_check_keeps_quoted_only_as_required_after_concurrent_drop() {
         "ok"
     );
     let ins_sel = "INSERT INTO ca (id, embedding, n) SELECT k, embedding, n FROM \"only\" x";
-    for (label, ddl) in [("dmlpriv-only-ins-a", false), ("dmlpriv-only-ins-o", true)] {
+    for (label, ddl, want) in [
+        ("dmlpriv-only-ins-a", false, "42501"),
+        ("dmlpriv-only-ins-o", true, "42P01"),
+    ] {
         assert_eq!(
             code_after_concurrent_drop(label, ddl, &setup, drop_sql, ins_sel),
-            "42P01"
+            want
         );
     }
 }

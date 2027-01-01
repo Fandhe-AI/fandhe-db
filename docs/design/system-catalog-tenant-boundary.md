@@ -748,7 +748,7 @@ pgjdbc の `TypeInfoCache`（REL42.7.8、`TypeInfoCache.java` の L253-266・L41
 | 定数を読まない位置の裸の `true`・`false`・`null`（`OR` の下・`ON`・`null = <列>`。同名の列がある表） | 定数 | 列 |
 | JOIN の計画に 3 語の名前の列・表の別名がある文、引用付き・`AS` の直後の 3 語がある文の、JOIN の `WHERE` の `true`・`<列> = NULL` | 受理 | `42703` |
 | 単一の `SELECT` の JOIN でない文（派生表の本文・CTE・再帰項・副問い合わせ・`INSERT ... SELECT`・CTAS・`MERGE` の source・`DECLARE`・`EXPLAIN`・関数の本体・`DO`）の JOIN の `WHERE` の `true`・`<列> = NULL` | 受理 | `42703`（先に構文の拒否がある形はその SQLSTATE） |
-| 列 `"null"` のある表で `WHERE s = null` を書いた単一表の `SELECT`・ビューの本文・利用者関数の本体（定数を読む文から参照しても同じ） | 0 行 | 列 `"null"` と比べる（#4532） |
+| 列 `"null"` のある表で `WHERE s = null` を書いた単一表の `SELECT`・`DELETE`・`UPDATE`・ビューの本文・利用者関数の本体 | 0 行 | 列 `"null"` と比べる（#4651） |
 | JOIN の `WHERE` の `OR` の下の `true`・`<列> = NULL` | 受理 | `42703`（整数の等値を併せ持つと `42601`） |
 | `ON`・結合 DML（`UPDATE ... FROM`・`DELETE ... USING`）・`MERGE` の条件の `true`・`<列> = NULL` | 受理 | `42703`・`42601` |
 | JOIN の `WHERE` の `timestamptz`・`time`・`interval`・`character(n)`・`jsonb`・配列の実表の列の `= NULL` | 該当なし | `42601` |

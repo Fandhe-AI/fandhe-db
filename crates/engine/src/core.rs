@@ -87,6 +87,7 @@ mod matview_cleanup;
 pub use matview_cleanup::MatviewCleanupCycle;
 pub use matview_subject::RestoredMatview;
 // 準備済み文の再 Parse が `$n` の型の食い違いを見つけたときの SQLSTATE 診断（Issue #3824）。
+mod failed_parse_gate;
 mod refresh_param_diag;
 mod row_lock_exec;
 mod schema_elements;
@@ -8106,7 +8107,9 @@ impl EngineCore {
     ///
     /// SQL-40・Issue #1967: 構文解析（名前解決を含む）が成功した後、現在ロールが束縛されたセッションに限り、
     /// 読み取り系の文の参照先へ SELECT 権限検査（[`crate::sql::privilege_gate::read`]）を行う。判定順は
-    /// 構文 `42601` → 名前解決 `42P01`／`3F000` → 権限 `42501`。`tenant` は呼び出し元の ctx のテナント。
+    /// 名前解決 `42P01`／`3F000` → 権限 `42501`。解析が失敗した文も、参照先に権限を 1 つも持たない主体には解析の誤り
+    /// （`42601` を含む）より先に `42501` を返す（Issue #4532。[`Self::mask_failed_simple_parse`]）。`tenant` は呼び出し元の
+    /// ctx のテナント。
     /// 未束縛のセッションはトークンの複製も走査もしない（従来と同一）。
     /// `recheck` は、ゲートが評価した要求を置く区間（Issue #4675）。文の種類によらず必ず置く。
     #[allow(clippy::too_many_arguments)]
@@ -8136,6 +8139,7 @@ impl EngineCore {
         let path_gate =
             self.resolve_search_path_for_statement(&mut tokens, session, tenant, path_src, probe)?;
         let gate_tokens = session.object_privileges_enforced().then(|| tokens.clone());
+        let path_error = path_gate.deferred.clone();
         // parse 中に実在を確認した relation 名の記録先。ACL 照会の時点で見つからない名前を、解析後に
         // DROP された参照先として権限ゲートが拒否する根拠になる（通常 SQL でも省略しない）。
         let hits = crate::sql::temp_catalog::RelationHits::default();
@@ -8143,7 +8147,18 @@ impl EngineCore {
             self.parse_tokens_gated_grant_aware(tokens, session, resolver, read_snap, &hits);
         let parsed = path_gate.finish(parsed);
         let parsed = parsed.map_err(|e| mask_refresh_name_error(session, is_refresh, e));
-        let parsed = self.reclassify_dropped_index_in_parse(parsed, probe)?;
+        let parsed = match self.reclassify_dropped_index_in_parse(parsed, probe) {
+            Ok(parsed) => parsed,
+            // 失敗した文も、拡張クエリの Parse と同じ順番で権限を先に判定する（成功した文には何も足さない）。
+            Err(e) => {
+                return Err(match gate_tokens {
+                    Some(t) => self.mask_failed_simple_parse(
+                        session, tenant, t, resolver, &hits, path_error, read_snap, acl_writer, e,
+                    ),
+                    None => e,
+                });
+            }
+        };
         let decision = if let Some(t) = gate_tokens {
             let mut gate_tokens = crate::sql::privilege_gate::read::GateTokens::new(t, resolver);
             let read = crate::sql::privilege_gate::read::require_read_privileges(
@@ -8183,6 +8198,65 @@ impl EngineCore {
         recheck.note_kind(&parsed);
         self.decide_after_writer(recheck, decision);
         Ok(parsed)
+    }
+
+    /// [`Self::parse_tokens_gated`] の解析の失敗を、拡張クエリの Parse と同じ判定（`core::failed_parse_gate`）に通す。
+    /// - `tokens`: 未修飾名の解決を終えた字句列（修飾名は `resolver` でここで解決する）。`hits` は失敗した解析の記録。
+    /// - 変えない誤り: 権限の判定が要らない主体、名前解決より前の構文の誤り、すでに `42501` に揃えてある誤り（`GRANT`・
+    ///   `OWNER TO`・`REFRESH`・SCHEMA の USAGE）。一時表の名前を含む文も判定し、判定の対象から一時表だけを除く。
+    /// - ACL の読み取り元: 成功した場合と同じ（[`Self::gate_acl_source`]）。解析結果が無いので、最新のカタログで判定する文
+    ///   （静的な `EXPLAIN`・`USING PLAN`）になりうるかは字句で見分け、なりうる文は最新のカタログで判定する。
+    #[allow(clippy::too_many_arguments)]
+    fn mask_failed_simple_parse(
+        &self,
+        session: &crate::sql::mode::SessionState,
+        tenant: &str,
+        tokens: Vec<crate::sql::lexer::Token>,
+        resolver: Option<crate::sql::relation_name::SchemaResolver<'_>>,
+        hits: &crate::sql::temp_catalog::RelationHits,
+        path_error: Option<crate::sql::allowlist::SqlSurfaceError>,
+        read_snap: Option<&redb::ReadTransaction>,
+        acl_writer: Option<crate::sql::privilege_gate::read::AclSource<'_>>,
+        original: crate::sql::allowlist::SqlSurfaceError,
+    ) -> crate::sql::allowlist::SqlSurfaceError {
+        use crate::sql::allowlist::SqlSurfaceError;
+        use crate::sql::privilege_gate::read::AclSource;
+        if !failed_parse_gate::needs_failed_parse_check(session)
+            || matches!(original, SqlSurfaceError::InsufficientPrivilege)
+        {
+            return original;
+        }
+        // 行数制限句の誤りは名前解決より前に字句だけで決まる（拡張クエリの Parse と同じ順番）。
+        let Ok(mut tokens) = Self::normalize_row_count_clauses(tokens) else {
+            return original;
+        };
+        let path_error = path_error.or_else(|| {
+            crate::sql::search_path::check_unqualified_refs(session, &tokens, &[]).err()
+        });
+        match crate::sql::relation_name::rewrite_relation_names_full(&mut tokens, resolver) {
+            Ok(_) => {}
+            // 名前を解決できない文の誤りは、解決の誤りか、それより前の構文の誤りで、どちらも表の列によらない。元の解析が表を
+            // 引いていれば（解決し直すまでに SCHEMA が消えた）、列で変わりうる元の誤りは返さない。
+            Err(e) if matches!(e.wire_code(), "3F000" | "42601") && !hits.consulted() => {
+                return original
+            }
+            Err(e) => return e,
+        }
+        let word = |t: &crate::sql::lexer::Token, w: &str| matches!(t, crate::sql::lexer::Token::Ident(s) if s.eq_ignore_ascii_case(w));
+        let may_run_on_latest = tokens.first().is_some_and(|t| word(t, "EXPLAIN"))
+            || tokens.iter().any(|t| word(t, "PLAN"));
+        let acl_src = match acl_writer.unwrap_or_else(|| read_snap.into()) {
+            AclSource::Snapshot(_) if may_run_on_latest => AclSource::Latest,
+            src => src,
+        };
+        let failed = failed_parse_gate::FailedParse {
+            recorded: hits.recorded_names(),
+            inferred: Vec::new(),
+            text_only: !hits.consulted(),
+            path_error,
+            tokens,
+        };
+        self.mask_failed_statement(session, Some(tenant), failed, acl_src, original)
     }
 
     /// 権限ゲートの ACL の読み取り元。`acl_writer`（結線済みの `RENAME TO` を積んだ Tx の共有 write txn。
@@ -8561,6 +8635,9 @@ impl EngineCore {
             deferred: resolution.deferred_error,
             unqualified: None,
             reached: false,
+            resolved: None,
+            hits: crate::sql::temp_catalog::RelationHits::default(),
+            inferred: std::cell::RefCell::default(),
         };
         crate::sql::search_path::apply_rewrites(tokens, resolution.rewrites);
         Ok(gate)
@@ -8658,7 +8735,16 @@ impl EngineCore {
         path_src: Option<PathSnap<'_>>,
         probe: Option<&dyn crate::sql::txn_overlay::NonTableProbe>,
     ) -> Result<Option<PreparedSql>, crate::sql::allowlist::SqlSurfaceError> {
-        self.refresh_prepared_src_view(session, prepared, path_src, probe, None, None, None)
+        self.refresh_prepared_src_view(
+            session,
+            prepared,
+            path_src,
+            probe,
+            None,
+            None,
+            None,
+            crate::sql::privilege_gate::read::AclSource::Latest,
+        )
     }
 
     /// [`Self::refresh_prepared_src`] の Tx の版の照合つき版（Issue #3551）。`current_view` が `Some(v)` の入口
@@ -8676,6 +8762,7 @@ impl EngineCore {
         current_view: Option<Option<crate::sql::transaction::TxnCatalogView>>,
         insert_select_writer: Option<&redb::WriteTransaction>,
         describe_gate: Option<&DescribeGate<'_>>,
+        acl_src: crate::sql::privilege_gate::read::AclSource<'_>,
     ) -> Result<Option<PreparedSql>, crate::sql::allowlist::SqlSurfaceError> {
         let is_refresh = matches!(prepared.dummy_parsed, ParsedSql::RefreshMaterializedView(_));
         self.refresh_prepared_src_view_unmasked(
@@ -8686,8 +8773,11 @@ impl EngineCore {
             current_view,
             insert_select_writer,
             describe_gate,
+            acl_src,
         )
         .map_err(|e| mask_refresh_name_error(session, is_refresh, e))
+        // 再解決・型の再計画の失敗も、権限の無くなった主体には固定の `42501` にする。
+        .map_err(|e| self.mask_failed_rebind(session, prepared, acl_src, e))
     }
 
     /// [`Self::refresh_prepared_src_view`] の本体（`REFRESH` の名前解決の失敗の正規化を持たない）。
@@ -8701,6 +8791,7 @@ impl EngineCore {
         current_view: Option<Option<crate::sql::transaction::TxnCatalogView>>,
         insert_select_writer: Option<&redb::WriteTransaction>,
         describe_gate: Option<&DescribeGate<'_>>,
+        acl_src: crate::sql::privilege_gate::read::AclSource<'_>,
     ) -> Result<Option<PreparedSql>, crate::sql::allowlist::SqlSurfaceError> {
         let read_snap = path_src.and_then(PathSnap::as_read);
         let view_stale = current_view.is_some_and(|v| prepared.catalog_view != v);
@@ -8771,15 +8862,57 @@ impl EngineCore {
         let mut reparsed = {
             let _session_tz_scope =
                 crate::datetime::SessionTimeZoneScope::enter(session.time_zone().clone());
+            let trace = failed_parse_gate::ParseTrace::default();
             self.parse_sql_prepared_in_session_inner(
                 session,
                 &stamp.source_sql,
                 &prepared.declared,
                 path_src,
                 probe,
-                &std::cell::Cell::new(false),
-            )?
+                &trace,
+            )
+            // 解決先が変わった再解析の失敗は、新しい参照先で判定する。
+            .map_err(|e| self.mask_failed_parse(session, &trace, acl_src, e))?
         };
+        // 照合の失敗は、古い参照先（[`Self::refresh_prepared_src_view`] が判定する）に加えて、再解析で決まった新しい参照先の
+        // 権限でも判定してから返す。
+        if let Err(e) = self.verify_reparsed(
+            session,
+            prepared,
+            stamp,
+            &mut reparsed,
+            path_src,
+            probe,
+            view_stale,
+            insert_select_writer,
+            describe_gate,
+        ) {
+            return Err(self.mask_failed_rebind(session, &reparsed, acl_src, e));
+        }
+        // 照合できた文には現在の版を刻む（以後の Bind・Execute が同じ版なら再 Parse しない。Issue #3551）。
+        if let Some(v) = current_view {
+            reparsed.catalog_view = v;
+        }
+        Ok(Some(reparsed))
+    }
+
+    /// 再解析した文 `reparsed` が、準備済み文 `prepared` の公告（`$n` の数と型・結果列）と食い違わないことを確かめる
+    /// （[`Self::refresh_prepared_src_view`] の後半）。Parse 時の型で再計画した文を受理する場合は `reparsed` を差し替える。
+    /// ここで返す誤りは型・列で変わりうるので、呼び出し元が `reparsed` の参照先の権限を判定してから返す。
+    #[allow(clippy::too_many_arguments)]
+    fn verify_reparsed(
+        &self,
+        session: &crate::sql::mode::SessionState,
+        prepared: &PreparedSql,
+        stamp: &PreparedPathStamp,
+        reparsed: &mut PreparedSql,
+        path_src: Option<PathSnap<'_>>,
+        probe: Option<&dyn crate::sql::txn_overlay::NonTableProbe>,
+        view_stale: bool,
+        insert_select_writer: Option<&redb::WriteTransaction>,
+        describe_gate: Option<&DescribeGate<'_>>,
+    ) -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
+        let read_snap = path_src.and_then(PathSnap::as_read);
         if !matches!(
             reparsed.route,
             crate::core::temp_route::PreparedRoute::Plain
@@ -8806,7 +8939,7 @@ impl EngineCore {
                 probe,
                 Self::refresh_incompatible(),
             ) {
-                refresh_param_diag::ParamTypeChangeOutcome::Accept(re) => reparsed = *re,
+                refresh_param_diag::ParamTypeChangeOutcome::Accept(re) => *reparsed = *re,
                 refresh_param_diag::ParamTypeChangeOutcome::Reject(e) => return Err(e),
             }
         }
@@ -8923,11 +9056,7 @@ impl EngineCore {
         if let Some(new_stamp) = reparsed.path_stamp.as_mut() {
             new_stamp.columns = Some(old_columns.clone());
         }
-        // 照合できた文には現在の版を刻む（以後の Bind・Execute が同じ版なら再 Parse しない。Issue #3551）。
-        if let Some(v) = current_view {
-            reparsed.catalog_view = v;
-        }
-        Ok(Some(reparsed))
+        Ok(())
     }
 
     /// 再解決で準備済み文のパラメータ型・結果列が変わるときの固定文言の `0A000`（名前・SCHEMA を含めない）。
@@ -9003,6 +9132,8 @@ impl EngineCore {
             Some(txn.catalog_view()),
             Self::insert_select_writer(txn),
             Some(&|p: &ParsedSql| txn_ddl::check_post_ddl_describe(session, txn, p)),
+            Self::acl_source_in_txn(txn)
+                .unwrap_or(crate::sql::privilege_gate::read::AclSource::Latest),
         )
     }
 
@@ -9536,15 +9667,19 @@ impl EngineCore {
             // 設定名・値（`warning` 等）は関係名ではない（Issue #4529）。
             || crate::sql::allowlist::is_general_setting_statement(&tokens);
         if txn_control_head || scan_exempt {
+            // 一時表との衝突を見分けるため、関係の記録を `rec` と分ける。
+            rec.mark_consulted();
             let hits = crate::sql::temp_catalog::RelationHits::default();
-            let parsed = self.parse_tokens_in(
-                tokens,
-                temp,
-                &hits,
-                self.parse_ledger_mode(),
-                resolver,
-                read_snap,
-            )?;
+            let parsed = self
+                .parse_tokens_in(
+                    tokens,
+                    temp,
+                    &hits,
+                    self.parse_ledger_mode(),
+                    resolver,
+                    read_snap,
+                )
+                .inspect_err(|_| rec.absorb_persistent(&hits))?;
             if hits.temp_hit() {
                 return Err(crate::sql::temp_catalog::temp_table_unsupported());
             }
@@ -9553,12 +9688,14 @@ impl EngineCore {
         // `DROP INDEX <名前>` は索引名しか持たず、一時表の名前がトークンに現れない。一時表の索引かどうかは
         // 一時 DB のカタログで決まる（一時表の索引は永続側の DDL 権限ゲートの対象外）。
         if crate::sql::allowlist::is_drop_index_statement(&tokens) {
+            rec.mark_consulted();
             return self.route_drop_index(tokens, session, resolver);
         }
         if !crate::sql::temp_catalog::tokens_reference_temp(&tokens, temp) {
             return self.parse_tokens_recorded(tokens, resolver, read_snap, rec);
         }
-        self.route_temp_statement(tokens, session, resolver)
+        rec.mark_consulted();
+        self.route_temp_statement(tokens, session, resolver, rec)
     }
 
     /// 粗いゲート（TABLE-44・Issue #1681。#1684 で振り分け済みの文の世代検査を足した）。既に parse
@@ -9996,6 +10133,53 @@ impl EngineCore {
         crate::sql::dml_target_alias::normalize(tokens)
     }
 
+    /// 失敗した Parse の権限の判定（`failed_parse_gate`）用に、文 `tokens`（名前解決済み。`$n` を含みうる）を記録つきで
+    /// 解析し直し、直接参照する関係と、後で解析される本体が参照する関係の名前を返す（成功した Parse が準備済み文に
+    /// 保存する `parsed_relations` と同じ集め方。`$n` は仮の値に替える）。
+    ///
+    /// `$n` の型の推論は構造検証より前に失敗しうるため、元の解析の記録だけでは関係が足りない。解析の誤りは捨てる
+    /// （元の誤りが既にある）。読み取りの失敗と中断は返す（fail-closed）。資源の上限で止まった場合は、集めた名前と一緒に
+    /// その誤りを返す（上限に達するかは表の形で変わりうるので、呼び出し元は権限の判定の後にだけ使う）。
+    fn relations_of_failed_statement(
+        &self,
+        tokens: &[crate::sql::lexer::Token],
+        read_snap: Option<&redb::ReadTransaction>,
+    ) -> Result<
+        (Vec<String>, Option<crate::sql::allowlist::SqlSurfaceError>),
+        crate::sql::allowlist::SqlSurfaceError,
+    > {
+        use crate::sql::allowlist::SqlSurfaceError;
+        let dummy = crate::sql::params::substitute_dummy(tokens);
+        let dummy = Self::normalize_row_count_clauses(dummy.clone()).unwrap_or(dummy);
+        let deferred = crate::sql::privilege_gate::deferred::deferred_relation_names(
+            &self.storage,
+            &crate::sql::temp_catalog::SessionTempCatalog::default(),
+            &dummy,
+            read_snap.into(),
+        )?;
+        let hits = crate::sql::temp_catalog::RelationHits::default();
+        let reparsed = {
+            let _guard = crate::sql::const_expr::defer_all_non_syntax_errors();
+            crate::sql::txn_overlay::with_unmarked_view_reads(&self.storage, || {
+                self.parse_tokens_recorded(dummy, None, read_snap, &hits)
+            })
+        };
+        let limit = match reparsed {
+            Err(e @ (SqlSurfaceError::Internal { .. } | SqlSurfaceError::QueryCanceled { .. })) => {
+                return Err(e)
+            }
+            Err(e) if failed_parse_gate::is_resource_limit(&e) => Some(e),
+            _ => None,
+        };
+        let mut names = hits.recorded_names();
+        for name in deferred {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        Ok((names, limit))
+    }
+
     /// [`Self::parse_tokens`] のテナント SCHEMA 解決つき版（`resolver` は ctx を持つ入口だけが渡す。
     /// TABLE-27・Issue #1717）。`None` ならテナント SCHEMA の修飾は `3F000`。
     fn parse_tokens_recorded(
@@ -10265,7 +10449,7 @@ impl EngineCore {
             hits.temp_cell(),
         )
         .with_persistent_hit(hits.persistent_cell())
-        .with_recorded_names(hits.names_cell());
+        .with_recorded_names(hits);
         let tokens = crate::sql::allowlist::demote_query_marks(tokens);
         let txn_control_head = crate::sql::transaction::is_transaction_control_head(&tokens);
         if txn_control_head {
@@ -10414,7 +10598,7 @@ impl EngineCore {
                 hits.temp_cell(),
             )
             .with_persistent_hit(hits.persistent_cell())
-            .with_recorded_names(hits.names_cell());
+            .with_recorded_names(hits);
             // 構造検証 → 存在確認の順序は `validate_insert_tokens_with_limit` と同じ。INTO の名前が
             // 表でなくビューなら、自動更新可能なものに限りビューへの INSERT として受理する
             // （TABLE-43・Issue #1671。書き換えは Execute 時）。
@@ -11072,7 +11256,7 @@ impl EngineCore {
                     hits.temp_cell(),
                 )
                 .with_persistent_hit(hits.persistent_cell())
-                .with_recorded_names(hits.names_cell());
+                .with_recorded_names(hits);
                 let snap_validated = crate::sql::allowlist::validate_session_with_tokens(
                     &tokens,
                     &snap_lookup,
@@ -11561,7 +11745,8 @@ impl EngineCore {
     }
 
     /// セッション対応の Parse の本体（拡張クエリ。Issue #3197）。未修飾名を `search_path` で自テナントの
-    /// SCHEMA まで解決し、解決結果を準備済み文に刻む。判定順は構文 `42601` → 解決エラー → 参照ゲート `42P01` →
+    /// SCHEMA まで解決し、解決結果を準備済み文に刻む。ここでの判定順（権限の判定は `trace` を受け取る呼び出し元が
+    /// `failed_parse_gate` で重ねる）は構文 `42601` → 解決エラー → 参照ゲート `42P01` →
     /// 解析エラー → SET SCHEMA の `0A000`（簡易クエリの [`PathGate::finish`] と同じ）。`read_snap` は
     /// 明示 Tx の `BEGIN` 時点のスナップショット（無ければ最新）。
     pub(crate) fn parse_sql_prepared_for_tenant_in_session(
@@ -11571,7 +11756,7 @@ impl EngineCore {
         session: &crate::sql::mode::SessionState,
         path_src: Option<PathSnap<'_>>,
         overlay_probe: Option<&dyn crate::sql::txn_overlay::NonTableProbe>,
-        gate_reached: &std::cell::Cell<bool>,
+        trace: &failed_parse_gate::ParseTrace,
     ) -> Result<PreparedSql, crate::sql::allowlist::SqlSurfaceError> {
         let tenant = session.resolution_tenant();
         let overlay_writer = overlay_probe.and_then(|o| o.qualified_schema_writer());
@@ -11587,7 +11772,18 @@ impl EngineCore {
             }),
             &mut gate,
         );
-        gate_reached.set(gate.reached);
+        trace.reached.set(gate.reached);
+        let failed = gate.resolved.take().filter(|_| result.is_err());
+        trace.failed.set(failed.map(|tokens| {
+            let inferred = gate.inferred.take();
+            failed_parse_gate::FailedParse {
+                tokens,
+                recorded: gate.hits.recorded_names(),
+                text_only: !gate.hits.consulted() && inferred.is_empty(),
+                inferred,
+                path_error: gate.deferred.clone().or_else(|| gate.unqualified.clone()),
+            }
+        }));
         gate.finish(result)
             .map_err(|e| {
                 // 字句の先頭だけを見る（失敗した文だけの再字句解析。成功の経路には足さない）。
@@ -11721,6 +11917,9 @@ impl EngineCore {
             )
             .err();
             gate.reached = true;
+            if failed_parse_gate::needs_failed_parse_check(p.session) {
+                gate.resolved = Some(tokens.clone());
+            }
         }
         // TABLE-18・SQL-23・TASK-205（Issue #909）: `CREATE VIEW`／`DROP VIEW`
         // は DDL であり、`sql::params` が受理する `$n` の許可位置一覧
@@ -11828,15 +12027,27 @@ impl EngineCore {
                 .and_then(|p| p.path_src)
                 .and_then(PathSnap::as_read)
                 .filter(|_| crate::sql::allowlist::is_copy_to_statement(&copy_tokens));
+            // 失敗した検証の権限の判定が対象を取りこぼさないよう、検証が解決した関係を記録する。
+            let no_temp = crate::sql::temp_catalog::SessionTempCatalog::default();
             let stmt = match copy_snap {
                 Some(snap) => crate::sql::allowlist::validate_copy_tokens(
                     &copy_tokens,
-                    &crate::catalog::ViewWriteSnapshot::over(snap),
+                    &crate::sql::temp_catalog::SessionRelationLookup::new(
+                        &crate::catalog::ViewWriteSnapshot::over(snap),
+                        &no_temp,
+                        gate.hits.temp_cell(),
+                    )
+                    .with_recorded_names(&gate.hits),
                     self.ledger_mode,
                 ),
                 None => crate::sql::allowlist::validate_copy_tokens(
                     &copy_tokens,
-                    &self.storage,
+                    &crate::sql::temp_catalog::SessionRelationLookup::new(
+                        &self.storage,
+                        &no_temp,
+                        gate.hits.temp_cell(),
+                    )
+                    .with_recorded_names(&gate.hits),
                     self.ledger_mode,
                 ),
             }
@@ -11913,15 +12124,18 @@ impl EngineCore {
                 param_count,
                 declared,
                 path.and_then(|p| p.path_src).and_then(PathSnap::as_read),
+                &gate.inferred,
             ) {
             Ok(inferred) => inferred,
             Err(e @ crate::sql::allowlist::SqlSurfaceError::IndeterminateDatatype { .. }) => {
                 // 文字列ダミーの定数畳み込みで型エラーになっても途中終了しないよう、
                 // 構文エラー以外を無視して文全体を走査する。
                 let _guard = crate::sql::const_expr::defer_all_non_syntax_errors();
-                if let Err(syntax) =
-                    self.parse_tokens(crate::sql::params::substitute_dummy(&tokens))
-                {
+                let parsed = Self::normalize_row_count_clauses(
+                    crate::sql::params::substitute_dummy(&tokens),
+                )
+                .and_then(|t| self.parse_tokens_recorded(t, None, None, &gate.hits));
+                if let Err(syntax) = parsed {
                     if syntax.wire_code() == "42601" {
                         return Err(syntax);
                     }
@@ -11969,7 +12183,6 @@ impl EngineCore {
             &kinds,
             &dummy_overrides.iter().cloned().collect(),
         );
-        let parse_hits = crate::sql::temp_catalog::RelationHits::default();
         let deferred;
         let client = crate::sql::constant_words::ClientStatement::of(&tokens);
         let dummy_parsed = {
@@ -11996,7 +12209,7 @@ impl EngineCore {
                 dummy_tokens,
                 None,
                 path.and_then(|p| p.path_src).and_then(PathSnap::as_read),
-                &parse_hits,
+                &gate.hits,
             );
             // 同じ Tx で `DROP INDEX` した名前を DML の対象にした種別違いは、簡易クエリと同じ補正を通す（Issue #3721）。
             let mut parsed =
@@ -12022,7 +12235,7 @@ impl EngineCore {
                 crate::sql::param_coerce::check_declared(d, check)?;
             }
         }
-        let mut parsed_relations = parse_hits.recorded_names();
+        let mut parsed_relations = gate.hits.recorded_names();
         for name in deferred? {
             if !parsed_relations.contains(&name) {
                 parsed_relations.push(name);
@@ -12098,12 +12311,16 @@ impl EngineCore {
     ///
     /// Issue #2430・#2431・SQL-78: `SELECT`／`UPDATE`／`DELETE` の `WHERE` の非等価比較・`BETWEEN` の `$n` は比較相手の列の型
     /// （引けなければ `Text`）。`$n op $m`（両辺とも `$n`）は推論不能の出現として扱う。
+    ///
+    /// 推論は構造検証より前に、列の型によって失敗しうる。`looked_up` には型を引いた関係の名前を足し、失敗した Parse の権限の
+    /// 判定（`failed_parse_gate`）が必ず対象にできるようにする。
     fn infer_param_types(
         &self,
         tokens: &[crate::sql::lexer::Token],
         param_count: u16,
         declared: &[Option<crate::sql::params::DeclaredParamType>],
         read_snap: Option<&redb::ReadTransaction>,
+        looked_up: &std::cell::RefCell<Vec<String>>,
     ) -> Result<InferredParams, crate::sql::allowlist::SqlSurfaceError> {
         use crate::sql::allowlist::SqlSurfaceError;
         use crate::sql::exec::ColumnMeta;
@@ -12158,6 +12375,12 @@ impl EngineCore {
         };
         // 表スキーマの引き先。再 Parse は `BEGIN` 時点のスナップショット、通常の Parse は最新カタログ。
         let schema_of = |table: &str| -> Option<crate::catalog::TableSchema> {
+            {
+                let mut names = looked_up.borrow_mut();
+                if !names.iter().any(|n| n == table) {
+                    names.push(table.to_string());
+                }
+            }
             match read_snap {
                 Some(rs) => crate::catalog::get_table_schema_in_txn_impl(rs, table, true).ok(),
                 // DDL 済みの Tx の重ね見の区間（拡張クエリの Parse・再 Parse。Issue #3551）は、同じ Tx で
@@ -12807,7 +13030,7 @@ impl EngineCore {
         let refreshed = self.refresh_prepared_snap(session, prepared, snap)?;
         let prepared = refreshed.as_ref().unwrap_or(prepared);
         Self::check_prepared_for_session(session, prepared)?;
-        // Issue #3532: Parse は USAGE を見ないため、Bind と同じ USAGE の再検査を Describe でも行い、
+        // Issue #3532: Parse の後に取り消された USAGE を反映するため、Bind と同じ USAGE の再検査を Describe でも行い、
         // USAGE の無い束縛ロールに SCHEMA 配下の列の名前・型を返さない（Bind と同じ `42501`。fail-closed）。
         self.recheck_prepared_schema_usage_snap(session, prepared, snap, None)?;
         // SQL-40・Issue #1967: 権限の無い主体に列の型情報を返さない（fail-closed）。
@@ -15807,7 +16030,7 @@ impl EngineCore {
                     &no_temp,
                     hits.temp_cell(),
                 )
-                .with_recorded_names(hits.names_cell())
+                .with_recorded_names(&hits)
             };
         }
         #[cfg(test)]
@@ -16441,6 +16664,8 @@ impl EngineCore {
                 Some(txn.catalog_view()),
                 Self::insert_select_writer(txn),
                 Some(&|p: &ParsedSql| txn_ddl::check_post_ddl_describe(session, txn, p)),
+                Self::acl_source_in_txn(txn)
+                    .unwrap_or(crate::sql::privilege_gate::read::AclSource::Latest),
             )?;
             let prepared = refreshed.as_ref().unwrap_or(prepared);
             observe(prepared);
@@ -23657,14 +23882,15 @@ impl EngineCore {
             // Tx 外（重ね見なし）なので点照会の窓口は要らない。
             |t| self.resolve_copy_tokens_path(ctx.tenant_id(), session, t, None, None, pin),
         )?;
-        let stmt = crate::sql::allowlist::validate_copy_tokens(
+        let stmt = self.validate_copy_gated(
+            session,
+            ctx.tenant_id(),
             &copy_tokens,
             &self.storage,
-            self.ledger_mode,
-        )
-        .map_err(|e| self.reclassify_matview_write_error(e))?;
-        // SQL-40・Issue #1969: 構文 `42601`・名前解決 `42P01`／`3F000` の後、CopyInResponse や走査より前に
-        // 権限を判定する。一時表の経路は上の `begin_copy_temp` で return 済み（セッションの所有物なので対象外）。
+            crate::sql::privilege_gate::read::AclSource::Latest,
+        )?;
+        // SQL-40・Issue #1969: 名前解決 `42P01`／`3F000` の後、CopyInResponse や走査より前に権限を判定する（検証に失敗した
+        // 文の判定は上の `validate_copy_gated`）。一時表の経路は上の `begin_copy_temp` で return 済み（セッションの所有物なので対象外）。
         let requirement = crate::sql::privilege_gate::copy::require_copy_privileges(
             &self.storage,
             ctx.tenant_id(),
@@ -24172,67 +24398,9 @@ impl EngineCore {
         // なる。#2405。`LOCK TABLE` の存在確認・INSERT の writer 先取りと同じ扱い）。関数末尾まで有効。
         let _suspend = (!crate::sql::allowlist::is_copy_to_statement(&copy_tokens))
             .then(crate::sql::read_set::SuspendGuard::enter);
-        // 読み取りの `COPY TO` は実行の読み取り源と同じ時点のカタログで検証する（Issue #2403。
-        // 同時 DDL で検証と実行が食い違わない）。`COPY FROM`（書き込み）は従来どおり最新のカタログ。
-        let stmt = if crate::sql::allowlist::is_copy_to_statement(&copy_tokens) {
-            match txn.read_source()? {
-                crate::sql::transaction::TxnReadSource::BeginSnapshot(snap) => {
-                    crate::sql::allowlist::validate_copy_tokens(
-                        &copy_tokens,
-                        &crate::catalog::ViewWriteSnapshot::over(snap),
-                        self.ledger_mode,
-                    )
-                }
-                crate::sql::transaction::TxnReadSource::Writer(w) => {
-                    crate::sql::allowlist::validate_copy_tokens(
-                        &copy_tokens,
-                        &crate::catalog::ViewWriteSnapshot::over(w),
-                        self.ledger_mode,
-                    )
-                }
-                // DDL を積んだ Tx は常に writer を持つ（`read_source` の不変条件）。到達しないが、確定済みカタログを
-                // 読むと DROP 済みの表が見える fail-open になるため、`COPY FROM` 側と対称に fail-closed にする（Issue #3774）。
-                crate::sql::transaction::TxnReadSource::Committed if txn.has_ddl() => {
-                    Err(crate::sql::allowlist::SqlSurfaceError::Internal {
-                        detail: "internal error".to_string(),
-                    })
-                }
-                crate::sql::transaction::TxnReadSource::Committed => {
-                    crate::sql::allowlist::validate_copy_tokens(
-                        &copy_tokens,
-                        &self.storage,
-                        self.ledger_mode,
-                    )
-                }
-            }
-        } else if txn.has_ddl() {
-            // Issue #3550: DDL を積んだ Tx の `COPY FROM` は、同じ Tx で作った表・追加した列を見るため write txn で
-            // 検証する（writer を保持しており他者は commit できないので、確定済みの「最新」と等価で同じ Tx の変更を含む）。
-            match txn.read_source()? {
-                crate::sql::transaction::TxnReadSource::Writer(w) => {
-                    crate::sql::allowlist::validate_copy_tokens(
-                        &copy_tokens,
-                        &crate::catalog::ViewWriteSnapshot::over(w),
-                        self.ledger_mode,
-                    )
-                }
-                // DDL を積んだ Tx は常に writer を持つ（`read_source` の不変条件）。到達しないが fail-closed。
-                _ => Err(crate::sql::allowlist::SqlSurfaceError::Internal {
-                    detail: "internal error".to_string(),
-                }),
-            }
-        } else {
-            crate::sql::allowlist::validate_copy_tokens(
-                &copy_tokens,
-                &self.storage,
-                self.ledger_mode,
-            )
-        }
-        .map_err(|e| self.reclassify_matview_write_error(e))?;
-        // SQL-40・Issue #1969: 権限 `42501` は読み取り専用 Tx の `25006`・文数登録・走査より前
-        // （PostgreSQL の DoCopy と同じ順序）。一時表の経路は上の `begin_copy_temp` で return 済み。
         // ACL は通常の文と同じく、writer 取得前の明示 Tx では `BEGIN` 時点のスナップショットで照会する
         // （BEGIN 後の REVOKE・DROP を旧スナップショットの権限で素通ししない。SELECT・DML ゲートと同じ規則）。
+        // 検証に失敗した文の判定と、成功した文の判定が同じ読み取り元を使う。
         let acl_snap = if txn.status() == crate::sql::transaction::TransactionStatus::InTransaction
         {
             match txn.read_source()? {
@@ -24242,17 +24410,70 @@ impl EngineCore {
         } else {
             None
         };
+        // 結線済みの `RENAME TO` を積んだ Tx は write txn を読む（改名後の ACL・所有者。Issue #3782）。
+        let acl_src = match txn_ddl::acl_source_for_txn(txn) {
+            Some(src) => src,
+            None => acl_snap.into(),
+        };
+        // 読み取りの `COPY TO` は実行の読み取り源と同じ時点のカタログで検証する（Issue #2403。
+        // 同時 DDL で検証と実行が食い違わない）。`COPY FROM`（書き込み）は従来どおり最新のカタログ。
+        let tenant = ctx.tenant_id();
+        let stmt = if crate::sql::allowlist::is_copy_to_statement(&copy_tokens) {
+            match txn.read_source()? {
+                crate::sql::transaction::TxnReadSource::BeginSnapshot(snap) => self
+                    .validate_copy_gated(
+                        session,
+                        tenant,
+                        &copy_tokens,
+                        &crate::catalog::ViewWriteSnapshot::over(snap),
+                        acl_src,
+                    ),
+                crate::sql::transaction::TxnReadSource::Writer(w) => self.validate_copy_gated(
+                    session,
+                    tenant,
+                    &copy_tokens,
+                    &crate::catalog::ViewWriteSnapshot::over(w),
+                    acl_src,
+                ),
+                // DDL を積んだ Tx は常に writer を持つ（`read_source` の不変条件）。到達しないが、確定済みカタログを
+                // 読むと DROP 済みの表が見える fail-open になるため、`COPY FROM` 側と対称に fail-closed にする（Issue #3774）。
+                crate::sql::transaction::TxnReadSource::Committed if txn.has_ddl() => {
+                    Err(crate::sql::allowlist::SqlSurfaceError::Internal {
+                        detail: "internal error".to_string(),
+                    })
+                }
+                crate::sql::transaction::TxnReadSource::Committed => {
+                    self.validate_copy_gated(session, tenant, &copy_tokens, &self.storage, acl_src)
+                }
+            }
+        } else if txn.has_ddl() {
+            // Issue #3550: DDL を積んだ Tx の `COPY FROM` は、同じ Tx で作った表・追加した列を見るため write txn で
+            // 検証する（writer を保持しており他者は commit できないので、確定済みの「最新」と等価で同じ Tx の変更を含む）。
+            match txn.read_source()? {
+                crate::sql::transaction::TxnReadSource::Writer(w) => self.validate_copy_gated(
+                    session,
+                    tenant,
+                    &copy_tokens,
+                    &crate::catalog::ViewWriteSnapshot::over(w),
+                    acl_src,
+                ),
+                // DDL を積んだ Tx は常に writer を持つ（`read_source` の不変条件）。到達しないが fail-closed。
+                _ => Err(crate::sql::allowlist::SqlSurfaceError::Internal {
+                    detail: "internal error".to_string(),
+                }),
+            }
+        } else {
+            self.validate_copy_gated(session, tenant, &copy_tokens, &self.storage, acl_src)
+        }?;
+        // SQL-40・Issue #1969: 権限 `42501` は読み取り専用 Tx の `25006`・文数登録・走査より前
+        // （PostgreSQL の DoCopy と同じ順序）。一時表の経路は上の `begin_copy_temp` で return 済み。
         let requirement = crate::sql::privilege_gate::copy::require_copy_privileges(
             &self.storage,
             ctx.tenant_id(),
             session,
             &stmt,
             &copy_tokens,
-            // 結線済みの `RENAME TO` を積んだ Tx は write txn を読む（改名後の ACL・所有者。Issue #3782）。
-            match txn_ddl::acl_source_for_txn(txn) {
-                Some(src) => src,
-                None => acl_snap.into(),
-            },
+            acl_src,
         )?;
         // 権限の事前判定はここで止める（副作用なし。呼び出し元は固定文言の拒否を返す）。
         if stop == CopyStop::AfterPrivilegeCheck {
@@ -28644,6 +28865,12 @@ struct PathGate {
     /// 拡張クエリの Parse で、解決・参照ゲートの判定まで到達したか（到達前に失敗した場合だけ、呼び出し側が
     /// 元の SQL の字句に対する参照ゲートで補う）。
     reached: bool,
+    /// 拡張クエリの Parse の名前解決済みトークン列（権限の判定が要る主体だけ。解析の失敗の判定に使う）。
+    resolved: Option<Vec<crate::sql::lexer::Token>>,
+    /// 拡張クエリの Parse の構造検証が直接解決した関係（失敗した解析では、失敗するまでに解決した分）。
+    hits: crate::sql::temp_catalog::RelationHits,
+    /// 拡張クエリの Parse の `$n` の型の推論が列の型を引いた関係（失敗した解析の権限の判定だけに使う）。
+    inferred: std::cell::RefCell<Vec<String>>,
 }
 
 impl PathGate {

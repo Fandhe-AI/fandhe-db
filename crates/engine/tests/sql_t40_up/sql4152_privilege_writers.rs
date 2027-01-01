@@ -3,7 +3,7 @@
 //! 簡易クエリ・拡張クエリ（Parse の前後）・COPY を、ACL で判定される非所有者 `rb` で観測する。
 
 use crate::sql4039_common::{run_world, World as SimpleWorld};
-use crate::sql4040_common::{run_world_ext, Entry, ParseAt, World};
+use crate::sql4040_common::{run_world_ext, Entry, ParseAt, World, PARSE_FAILED, SKIPPED};
 use crate::sql4152_common::{CASES, WRITES};
 
 /// どのケースも、簡易クエリ（COPY FROM の開始を含む）の結果がオラクルと一致する。
@@ -39,6 +39,8 @@ fn extended_in_txn_matches_the_committed_oracle() {
             || v.contains("=> Truncate")
             || v.contains("=> copy-from ok")
     };
+    // Parse の時点ごとの、後の段が拒否した組の数。
+    let mut late_denials = [0usize; 2];
     for c in CASES {
         let run = |kind, parse_at| {
             run_world_ext(
@@ -54,13 +56,29 @@ fn extended_in_txn_matches_the_committed_oracle() {
         let oracle = run(World::Oracle, ParseAt::AfterDdl);
         let after = run(World::Target, ParseAt::AfterDdl);
         assert_eq!(oracle, after, "{}", c.name);
-        let before = run(World::Target, ParseAt::BeforeDdl);
-        for (rb, ra) in before.iter().zip(&after) {
-            for (b, a) in rb.iter().zip(ra) {
-                assert!(!(accepted(b) && !accepted(a)), "{}: {b} / {a}", c.name);
+        for (late, parse_at) in late_denials
+            .iter_mut()
+            .zip([ParseAt::BeforeDdl, ParseAt::BeforeDdlWithUsage])
+        {
+            let before = run(World::Target, parse_at);
+            for (rb, ra) in before.iter().zip(&after) {
+                for (b, a) in rb.iter().zip(ra) {
+                    // 後の段の拒否を確かめた組（Parse は通り、DDL の後の判定が拒否する）。
+                    let judged = b != SKIPPED && !b.starts_with(PARSE_FAILED);
+                    *late += usize::from(judged && a.contains("=> 42501|"));
+                    assert!(
+                        !(accepted(b) && !accepted(a)),
+                        "{} {parse_at:?}: {b} / {a}",
+                        c.name
+                    );
+                }
             }
         }
     }
+    assert!(
+        late_denials.iter().all(|n| *n > 0),
+        "no denial after Parse was checked: {late_denials:?}"
+    );
 }
 
 /// 絶対値（オラクルとの一致だけでは、双方が同じ誤りでも通るため）。REVOKE の後は `42501`、GRANT の後は成功する。

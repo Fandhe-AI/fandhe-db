@@ -268,11 +268,16 @@ fn grants_do_not_cross_tenants() {
 }
 
 #[test]
-fn error_order_is_syntax_then_resolution_then_privilege() {
+fn error_order_is_resolution_then_privilege_then_syntax() {
     let f = fx("selpriv-order");
-    assert_eq!(f.alice_run("SELECT FROM FROM ca"), "42601");
+    assert_eq!(f.alice_run("SELECT FROM FROM ca"), "42501");
+    // 無い表には権限の判定が無く、構文の誤りのまま。
+    assert_eq!(f.alice_run("SELECT FROM FROM nosuch"), "42601");
     assert_eq!(f.alice_run("SELECT id FROM nosuch LIMIT 5"), "42P01");
     assert_eq!(f.alice_run("SELECT id FROM s_nowhere.ca LIMIT 5"), "3F000");
+    // 権限を 1 つでも持てば、構文の誤りを受け取る。
+    f.admin_run("GRANT SELECT ON ca TO alice");
+    assert_eq!(f.alice_run("SELECT FROM FROM ca"), "42601");
 }
 
 /// 暫定規則（列単位の付与だけでは表単位の要求を満たさない）を Issue #2083 で置き換えた後の契約。列単位の

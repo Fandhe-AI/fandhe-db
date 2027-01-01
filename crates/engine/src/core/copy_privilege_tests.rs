@@ -246,10 +246,12 @@ fn column_level_grant_satisfies_only_the_listed_columns_of_copy() {
 }
 
 #[test]
-fn error_order_is_syntax_then_resolution_then_privilege() {
+fn error_order_is_resolution_then_privilege_then_syntax() {
     let f = fx("copypriv-order");
     let s = bound(f.alice, false);
-    assert_eq!(f.begin_to(&s, "COPY ca TO"), "42601");
+    assert_eq!(f.begin_to(&s, "COPY ca TO"), "42501");
+    // 無い表には権限の判定が無く、構文の誤りのまま。
+    assert_eq!(f.begin_to(&s, "COPY nosuch TO"), "42601");
     assert_eq!(f.begin_to(&s, "COPY nosuch TO STDOUT"), "42P01");
     assert_eq!(
         f.begin_from(&s, &copy_from("nosuch", "o1"))
@@ -257,6 +259,9 @@ fn error_order_is_syntax_then_resolution_then_privilege() {
             .as_deref(),
         Some("42P01")
     );
+    // 権限を 1 つでも持てば、構文の誤りを受け取る。
+    f.admin_run("GRANT SELECT ON ca TO alice");
+    assert_eq!(f.begin_to(&s, "COPY ca TO"), "42601");
 }
 
 #[test]

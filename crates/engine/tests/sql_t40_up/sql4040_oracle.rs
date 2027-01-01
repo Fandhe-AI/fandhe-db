@@ -2,12 +2,16 @@
 //! （オラクル）と、結果・公告列・SQLSTATE で一致することの固定（Issue #4040。SQL-80・SQL-40 のポインタ）。
 
 use crate::sql4039_oracle::{CASES, SCENARIOS};
-use crate::sql4040_common::{run_world_ext, Entry, ParseAt, World};
+use crate::sql4040_common::{run_world_ext, Entry, ParseAt, World, PARSE_FAILED};
 
-/// どのケース・どの Parse の時点でも、Tx で積んだ拡張クエリの結果がオラクルの拡張クエリと一致する。
+/// どのケース・どの Parse の時点でも、Tx で積んだ拡張クエリの結果と失敗した段がオラクルの拡張クエリと一致する。
 #[test]
 fn extended_in_txn_matches_the_committed_oracle() {
-    for parse_at in [ParseAt::AfterDdl, ParseAt::BeforeDdl] {
+    for parse_at in [
+        ParseAt::AfterDdl,
+        ParseAt::BeforeDdl,
+        ParseAt::BeforeDdlWithUsage,
+    ] {
         for c in CASES {
             let oracle = run_world_ext(
                 &format!("o4040-{}", c.name),
@@ -35,12 +39,6 @@ fn extended_in_txn_matches_the_committed_oracle() {
 /// 拡張クエリの結果は、同じ Tx の簡易クエリの結果と一致する（公告列を除く。判定順・SQLSTATE も同じ）。
 #[test]
 fn extended_matches_simple_in_the_same_txn() {
-    // 存在しない関係の拡張クエリは Parse が USAGE の前に `42P01` を返す（確定済みの世界でも同じ。既存の差）ため除く。
-    let scenarios: Vec<&[&str]> = SCENARIOS
-        .iter()
-        .copied()
-        .filter(|s| !s[0].contains("s.nosuch"))
-        .collect();
     for c in CASES {
         let simple = run_world_ext(
             &format!("s4040-{}", c.name),
@@ -49,7 +47,7 @@ fn extended_matches_simple_in_the_same_txn() {
             ParseAt::AfterDdl,
             c.pre,
             c.ddls,
-            &scenarios,
+            SCENARIOS,
         );
         let ext = run_world_ext(
             &format!("e4040-{}", c.name),
@@ -58,7 +56,7 @@ fn extended_matches_simple_in_the_same_txn() {
             ParseAt::AfterDdl,
             c.pre,
             c.ddls,
-            &scenarios,
+            SCENARIOS,
         );
         let ext_verdicts: Vec<Vec<String>> = ext
             .iter()
@@ -72,11 +70,19 @@ fn extended_matches_simple_in_the_same_txn() {
     }
 }
 
-/// 期待値の固定（オラクルとの一致だけでは、双方が同じ誤りでも通らないよう絶対値でも確かめる）。
+/// 期待値の固定（オラクルとの一致だけでは、双方が同じ誤りでも通らないよう絶対値でも確かめる）。USAGE の無い時点の Parse は
+/// Parse の段で、USAGE のある時点に Parse した文は Describe(S) の段で `42501` になる。後者は、Tx の中の `GRANT` の後なら
+/// write txn の USAGE で受理される。
 #[test]
 fn grant_accepts_and_revoke_rejects_without_advertising_columns() {
     let sel: &[&[&str]] = &[&["SELECT a FROM s.t ORDER BY a"]];
-    for parse_at in [ParseAt::AfterDdl, ParseAt::BeforeDdl] {
+    let at_parse = format!("{PARSE_FAILED} => 42501|");
+    let after_parse = "- => 42501|";
+    for (parse_at, denied) in [
+        (ParseAt::AfterDdl, at_parse.as_str()),
+        (ParseAt::BeforeDdl, at_parse.as_str()),
+        (ParseAt::BeforeDdlWithUsage, after_parse),
+    ] {
         let granted = run_world_ext(
             "p4040-g",
             World::Target,
@@ -86,10 +92,14 @@ fn grant_accepts_and_revoke_rejects_without_advertising_columns() {
             &["GRANT USAGE ON SCHEMA s TO rb"],
             sel,
         );
-        assert!(
-            granted[0][0].contains("=> rows [[Text(\"s1\")]]") || granted[0][0].contains("=> rows"),
-            "{granted:?}"
-        );
+        if parse_at == ParseAt::BeforeDdl {
+            assert!(granted[0][0].starts_with(denied), "{granted:?}");
+        } else {
+            assert!(
+                granted[0][0].contains("=> rows [[Text(\"s1\")]]"),
+                "{parse_at:?}: {granted:?}"
+            );
+        }
         let none = run_world_ext(
             "p4040-n",
             World::Target,
@@ -99,10 +109,7 @@ fn grant_accepts_and_revoke_rejects_without_advertising_columns() {
             &[],
             sel,
         );
-        assert!(
-            none[0][0].contains("=> 42501|") || none[0][0].starts_with("- => 42501|"),
-            "{none:?}"
-        );
+        assert!(none[0][0].starts_with(denied), "{parse_at:?}: {none:?}");
         let revoked = run_world_ext(
             "p4040-r",
             World::Target,
@@ -112,8 +119,14 @@ fn grant_accepts_and_revoke_rejects_without_advertising_columns() {
             &["REVOKE USAGE ON SCHEMA s FROM rb"],
             sel,
         );
+        // 前準備で USAGE を持つため、DDL の前の Parse は通り、REVOKE の後の段で拒否される。
+        let expected = if parse_at == ParseAt::AfterDdl {
+            at_parse.as_str()
+        } else {
+            after_parse
+        };
         let r = &revoked[0][0];
-        assert!(r.starts_with("- => 42501|"), "{parse_at:?}: {r}");
+        assert!(r.starts_with(expected), "{parse_at:?}: {r}");
     }
 }
 

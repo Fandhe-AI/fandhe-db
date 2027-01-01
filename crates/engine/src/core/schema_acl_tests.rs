@@ -303,8 +303,24 @@ fn prepared_without_params_is_rechecked_by_public_entry() {
     assert_eq!(err.wire_code(), "42501");
 }
 
-/// Describe(S)（`describe_prepared_in_session`）も Bind と同じく USAGE を検査し、USAGE の無い束縛ロールに
-/// 列の名前・型を返さない（Issue #3532。Parse は USAGE を見ない）。拒否は Bind の再検査と同じ `42501`・同じ文言。
+/// Parse した文を返す。`GRANT USAGE` の間に Parse し、返す前に `REVOKE USAGE` で取り消す（USAGE の無い主体の Parse は
+/// 拒否されるため、後の段の判定はこの文で確かめる）。
+fn parse_then_lose_usage(
+    core: &EngineCore,
+    owner: &mut SessionState,
+    subject: &SessionState,
+    sql: &str,
+) -> crate::core::PreparedSql {
+    ok(core, "t1", owner, "GRANT USAGE ON SCHEMA s TO alice");
+    let prepared = core
+        .parse_sql_prepared_with_declared_in_session(subject, sql, &[])
+        .unwrap_or_else(|e| panic!("{sql}: {} {e}", e.wire_code()));
+    ok(core, "t1", owner, "REVOKE USAGE ON SCHEMA s FROM alice");
+    prepared
+}
+
+/// USAGE の無い束縛ロールには、Parse・Describe(S)（`describe_prepared_in_session`）・Bind の再検査のどの段でも
+/// 列の名前・型を返さない（Issue #3532・#4532）。拒否はどの段も同じ `42501`・同じ文言。
 // intentional: docs/design/schema-tenant-namespace.md
 // 根拠の節: 拒否の根拠（Issue #3532）
 #[test]
@@ -316,9 +332,12 @@ fn prepared_describe_requires_usage_for_bound_role() {
         "SELECT id, name FROM s.t WHERE id = $1",
     ];
     for sql in sqls {
-        let prepared = core
+        let parse_err = core
             .parse_sql_prepared_with_declared_in_session(&a, sql, &[])
-            .expect("parse");
+            .map(|_| ())
+            .expect_err("parse without usage");
+        assert_eq!(parse_err.wire_code(), "42501", "{sql}");
+        let prepared = parse_then_lose_usage(&core, &mut o, &a, sql);
         let err = core
             .describe_prepared_in_session(&a, &prepared)
             .expect_err("describe without usage");
@@ -327,6 +346,7 @@ fn prepared_describe_requires_usage_for_bound_role() {
             .recheck_prepared_schema_usage(&a, &prepared)
             .expect_err("bind recheck without usage");
         assert_eq!(err.to_string(), bind_err.to_string(), "{sql}");
+        assert_eq!(parse_err.to_string(), bind_err.to_string(), "{sql}");
     }
     ok(&core, "t1", &mut o, "GRANT USAGE ON SCHEMA s TO alice");
     for sql in sqls {
@@ -417,13 +437,10 @@ fn explicit_txn_prepared_checks_usage_and_select_at_begin_snapshot() {
         "SELECT id, name FROM s.t",
         "SELECT id, name FROM s.t WHERE id = $1",
     ];
-    // Parse は表の SELECT を最新のカタログで見るため、取り消しより前に行う（Parse は USAGE を見ない）。
+    // Parse は USAGE と表の SELECT を最新のカタログで見るため、両方がある間に行う。USAGE は `BEGIN` より前に取り消す。
     let prepared: Vec<_> = sqls
         .iter()
-        .map(|sql| {
-            core.parse_sql_prepared_with_declared_in_session(&a, sql, &[])
-                .unwrap_or_else(|e| panic!("{sql}: {} {e}", e.wire_code()))
-        })
+        .map(|sql| parse_then_lose_usage(&core, &mut o, &a, sql))
         .collect();
     let mut txn = core.new_session_transaction();
     core.execute_sql_in_txn(&ctx("t1"), &mut a, &mut txn, "BEGIN")
@@ -1569,19 +1586,19 @@ fn cursor_describe_follows_the_txn_acl_after_ddl() {
     .expect("granted subject after ddl");
 }
 
-/// 権限の無い主体（USAGE も SELECT も付与されていない）は、DDL を積んだ Tx のカーソル Describe(S) でも DDL の無い Tx と
-/// 同じ `42501` になる（Issue #4343）。
+/// USAGE の無い主体は、DDL を積んだ Tx のカーソル Describe(S) でも DDL の無い Tx と同じ `42501` になる（Issue #4343）。
+/// 文は USAGE のある間に Parse しておく（USAGE の無い主体の Parse は、それだけで拒否される）。
 #[test]
 fn cursor_describe_after_ddl_denies_an_unprivileged_subject() {
     let (core, _g, mut o, mut a) = fixture("sacl_cursor_desc_ddl_nopriv");
     assert!(a.bind_resolution_tenant("t1"));
-    let prepared = core
-        .parse_sql_prepared_with_declared_in_session(
-            &a,
-            "DECLARE c CURSOR FOR SELECT id, name FROM s.t",
-            &[],
-        )
-        .expect("parse");
+    let declare = "DECLARE c CURSOR FOR SELECT id, name FROM s.t";
+    let denied = core
+        .parse_sql_prepared_with_declared_in_session(&a, declare, &[])
+        .map(|_| ())
+        .expect_err("parse without usage");
+    assert_eq!(denied.wire_code(), "42501");
+    let prepared = parse_then_lose_usage(&core, &mut o, &a, declare);
     let mut txn = core.new_session_transaction();
     core.execute_sql_in_txn(&ctx("t1"), &mut o, &mut txn, "BEGIN")
         .expect("begin");

@@ -760,6 +760,44 @@ fn validation_propagates_checker_errors() {
     assert_eq!(e.wire_code(), "42601");
 }
 
+/// 最初の `n` 回は構文の誤り、その後は文の中断を返す。
+struct InterruptedAfter(std::cell::Cell<usize>);
+
+impl EmbeddedSqlChecker for InterruptedAfter {
+    fn check_unit(
+        &self,
+        _tokens: &[Token],
+        _depth: usize,
+        _is_root: bool,
+    ) -> Result<UnitSummary, SqlSurfaceError> {
+        match self.0.get().checked_sub(1) {
+            Some(left) => {
+                self.0.set(left);
+                Err(SqlSurfaceError::unsupported("mock failure"))
+            }
+            None => Err(SqlSurfaceError::QueryCanceled {
+                reason: crate::interrupt::InterruptReason::StatementTimeout,
+            }),
+        }
+    }
+}
+
+/// 分類の失敗の原因を確かめ直す途中で中断しても、元の構文の誤りに置き換えずに中断を返す（式と文）。
+#[test]
+fn validation_returns_interrupts_at_every_step() {
+    for (src, steps) in [
+        ("DECLARE n int; BEGIN PERFORM n; END", 3),
+        ("DECLARE n int; BEGIN n := n; END", 6),
+    ] {
+        for n in 0..=steps {
+            let checker = InterruptedAfter(std::cell::Cell::new(n));
+            let e = validate_embedded(&mut ok(src), &checker).expect_err("must fail");
+            let expected = if n < steps { "57014" } else { "42601" };
+            assert_eq!(e.wire_code(), expected, "{src} {n}");
+        }
+    }
+}
+
 #[test]
 fn dummy_token_by_type() {
     assert_eq!(

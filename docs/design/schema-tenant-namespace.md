@@ -551,7 +551,7 @@ DML・DDL・`COPY` の未修飾名と、作成系 DDL の作成先も `search_pa
 
 拡張クエリ（Parse・Bind・Describe）も未修飾名を `search_path` で解決し、`SET search_path` の後の Bind・Describe に反映する（親 #3194。#3195・#3196 が固定文言の `0A000` で拒否していた形の再解決）。
 
-- **Parse**: セッション対応の Parse は、`schema.name` 修飾の解決の直後（`$n` の位置検査・型推論・構造検証より前）に、簡易クエリと同じ `resolve_statement_refs` で未修飾名を内部キーへ置き換える。判定順は 構文 `42601` → 解決エラー → 参照ゲート `42P01`（書き換え後のトークンに対して）→ 解析エラー → `SET SCHEMA` の `0A000` → 権限 `42501`。`public.` で明示修飾した作成名は作成先を path で決めない
+- **Parse**: セッション対応の Parse は、`schema.name` 修飾の解決の直後（`$n` の位置検査・型推論・構造検証より前）に、簡易クエリと同じ `resolve_statement_refs` で未修飾名を内部キーへ置き換える。判定順は 構文 `42601` → 解決エラー → 参照ゲート `42P01`（書き換え後のトークンに対して）→ 解析エラー → `SET SCHEMA` の `0A000` → 権限 `42501`（#4532 で、解析エラーと `0A000` より権限を先にした。[privilege-check-paths.md](privilege-check-paths.md)「拡張クエリの Parse の権限の順番（Issue #4532）」）。`public.` で明示修飾した作成名は作成先を path で決めない
 - **刻印**: 準備済み文に、元の SQL・Parse 時の path 世代・path 適用前のトークン列・適用した書き換え（解決の指紋）を持たせる。保持量は SQL とトークン列 1 組分で、wire 層の文あたり・セッションあたりの上限が抑える
 - **Bind・Describe**: 先頭で再解決する（`refresh_prepared_in_txn`。engine の Bind・Describe 系 API も内部で同じ処理を通す）。path 適用前のトークン列を現在の path・カタログ（明示 Tx は `BEGIN` 時点）で解決し直し、指紋と同じなら使い回す。違えば元の SQL を再 Parse する。世代が同じでもカタログが変わると解決先が変わりうるため、path 解決が有効なセッションは毎回この照会を行う（`$user` の SCHEMA 1 件の get と、SCHEMA が在れば名前ごとの存在照会）
 - **再 Parse の互換検査**: `$n` の型・結果列が変わる場合、または一時表の経路へ変わる場合は固定文言の `0A000`（PostgreSQL の cached plan must not change result type と同じ。公告済みの `ParameterDescription`・`RowDescription` と食い違う文を実行しない。名前・SCHEMA を含めない）
@@ -659,24 +659,29 @@ MATERIALIZED VIEW を SCHEMA 配下に置けるようにした（ポインタ: T
 決定: (a)。同一テナント内では、USAGE を持たない束縛ロールが修飾名 `s.t` を参照したときの SQLSTATE が SCHEMA の存否で変わる（実在は `42501`、不在は `3F000`）。この応答差は意図的な挙動として維持する。判断の記録は Issue #3532 のコメント。注記書式は [rejection-pin-annotation.md](rejection-pin-annotation.md)。
 
 - **理由 1（存否で応答が変わること自体は PostgreSQL 17 と同じ）**: 公式 `postgres:17` コンテナで実測した。USAGE の無いロールが実在する SCHEMA の表を `SELECT` すると `42501`（"permission denied for schema"）、不在の SCHEMA の修飾名は `42P01`（"relation ... does not exist"）になり、PostgreSQL 17 でも SCHEMA の存否は SQLSTATE の差で伝わる。`GRANT ... ON SCHEMA` の不在は PostgreSQL 17 も `3F000`
-- **PostgreSQL 17 との差（既存の意図的な差）**: 参照位置の不在の SCHEMA は、本実装では `42P01` ではなく `3F000` になる。これは D4 の解決手順（SCHEMA が無ければ `3F000`）で決めた既存の差で、本 Issue で生じたものではなく、変えない。また PostgreSQL 17 は USAGE の不足を Parse（`PREPARE` を含む）で拒否するが、本実装の拡張クエリは表の SELECT 権限があれば Parse を通し、Describe(S)・Bind で拒否する（下の表。行・列メタはどの段でも返らない）
+- **PostgreSQL 17 との差（既存の意図的な差）**: 参照位置の不在の SCHEMA は、本実装では `42P01` ではなく `3F000` になる。これは D4 の解決手順（SCHEMA が無ければ `3F000`）で決めた既存の差で、本 Issue で生じたものではなく、変えない。USAGE の不足は、PostgreSQL 17 と同じく Parse で拒否する（PostgreSQL 17 の `TRUNCATE` だけは Execute。段ごとの差は [privilege-check-paths.md](privilege-check-paths.md)「拡張クエリの Parse の権限の順番（Issue #4532）」。#4532 で変更）
 - **理由 2（露出はテナント内に限る）**: 存否が伝わるのは同じテナントの SCHEMA だけ。他テナントの SCHEMA は、解決器が `(自テナント, SCHEMA 名)` だけを引くため不在と同じ `3F000` になり、応答本体まで区別できない（D4・K3。テナント外の存在の秘匿は SQL-40・RLS-12 のポインタに従う）
 - **適用範囲**: 検査の対象は束縛ロールを持ち、所有者相当でない主体だけ（[role-privilege-model.md](role-privilege-model.md) §13 K1）。未束縛・所有者相当のセッションは従来どおり USAGE を検査しない
-- **Describe の穴を塞いだ（本 Issue のコード変更）**: 拡張クエリの Parse は USAGE を見ない。そのため以前は、表の SELECT 権限があり USAGE の無いロールが、文の Describe（'D' 'S'）で列の名前・型（RowDescription）を受け取れた。Describe でも Bind と同じ USAGE の再検査（`recheck_prepared_schema_usage`）を行い、Bind と同じ `42501`・同じ文言で拒否する。engine の `describe_prepared_in_session`・`describe_prepared_in_txn` が内部で呼び、wire-server の Describe(S) は解決結果を使い回す分岐（カーソル文の DECLARE など）でも呼ぶ
-- **Parse は変えない**: Parse に USAGE 検査を足すことはしない。拡張クエリでは、表の SELECT 権限があるロールは Parse が通り、Bind・Describe で `42501` になる
+- **Describe の穴を塞いだ（本 Issue のコード変更）**: Describe でも Bind と同じ USAGE の再検査（`recheck_prepared_schema_usage`）を行い、Bind と同じ `42501`・同じ文言で拒否する。engine の `describe_prepared_in_session`・`describe_prepared_in_txn` が内部で呼び、wire-server の Describe(S) は解決結果を使い回す分岐（カーソル文の DECLARE など）でも呼ぶ
+- **Parse は変えない（#3532 の時点の決定。2026-12-31 に #4532 で変更し、いまは有効でない）**: 当時の決定は「Parse に USAGE 検査を足すことはしない。拡張クエリでは、表の SELECT 権限があるロールは Parse が通り、Bind・Describe で `42501` になる」だった。
+  - **変更後**: Parse も、文が参照する SCHEMA の USAGE を確かめ、無ければ `42501` にする。成功する Parse と失敗する Parse の両方に掛ける
+  - **変えた理由**: USAGE の無いロールへの応答を、表・列の有無や型によらず同じにする。成功する Parse と失敗する Parse で応答を分けないため、両方に同じ検査を掛ける。PostgreSQL 17.11 も、USAGE の無いロールの Parse を型の合否・列や表の有無によらず `42501` にする（`TRUNCATE` は Execute）
+  - **変えないもの**: Describe(S)・Bind・Execute の再検査（Parse の後の取り消しを反映する）、不在の SCHEMA と他テナントの SCHEMA の `3F000`、判定の対象の主体
+  - 失敗した Parse の判定の全体は [privilege-check-paths.md](privilege-check-paths.md)「拡張クエリの Parse の権限の順番（Issue #4532）」
 
 段ごとに返る応答（wire 越しの実測。`DROP SCHEMA` の行だけは engine の単体で確認した。束縛ロールは USAGE を持たない（`DROP SCHEMA` の行だけは USAGE あり）。「SELECT あり」は表単位の SELECT 権限を付与済み）:
 
 | 参照の形 | 簡易クエリ | Parse | Describe(S) | Bind | Describe(P)・Execute | 行・列メタ |
 | -------- | ---------- | ----- | ----------- | ---- | -------------------- | ---------- |
-| 実在する SCHEMA の表（SELECT あり） | `42501` | 成功 | `42501` | `42501` | 到達しない（Bind で止まる） | 返らない |
-| 実在する SCHEMA の表（SELECT なし） | `42501` | `42501` | 到達しない | 到達しない | 到達しない | 返らない |
+| 実在する SCHEMA の表（SELECT の有無によらない） | `42501` | `42501` | 到達しない | 到達しない | 到達しない | 返らない |
+| 実在する SCHEMA の無い表 | `42501` | `42501` | 到達しない | 到達しない | 到達しない | 返らない |
+| Parse の後に USAGE を取り消された表 | — | 成功 | `42501` | `42501` | `42501`（取り消しより前に Bind した portal の Execute） | 返らない |
 | 不在の SCHEMA | `3F000` | `3F000` | 到達しない | 到達しない | 到達しない | 返らない |
 | 他テナントの SCHEMA | `3F000`（不在と同じ本体） | `3F000`（不在と同じ本体） | 到達しない | 到達しない | 到達しない | 返らない |
 | Parse の後に `DROP SCHEMA` された表（USAGE あり。明示トランザクションの中でも同じ） | — | 成功 | `42P01` | `42P01` | 到達しない | 返らない |
 
-- `$n` を持つ文も同じ（Parse 成功、Describe(S)・Bind で `42501`）。`GRANT USAGE ON SCHEMA` の後は、同じ手順で列メタと行が返る
-- 文言: USAGE の拒否は簡易クエリ・Bind・Describe(S) で同じ固定文言。SELECT 権限も無い表では、簡易クエリは USAGE の拒否の文言、拡張クエリの Parse は表単位の権限の拒否の文言になる（SQLSTATE はどちらも `42501`）。どの文言も表名・SCHEMA 名・内部キー（`#`）・テナント ID を含まない。`3F000` の文言は利用者が書いた SCHEMA 名だけを含む
+- `$n` を持つ文も同じ（型の合否・列の有無によらず Parse で `42501`）。`GRANT USAGE ON SCHEMA` の後は、同じ手順で列メタと行が返る
+- 文言: USAGE の拒否は簡易クエリ・Parse・Bind・Describe(S) で同じ固定文言。SELECT 権限も無い表でも、USAGE を先に判定するので同じ文言になる。どの文言も表名・SCHEMA 名・内部キー（`#`）・テナント ID を含まない。`3F000` の文言は利用者が書いた SCHEMA 名だけを含む
 - `DROP SCHEMA` の行は engine の単体（Bind の再検査は `prepared_recheck_reports_dropped_schema_as_undefined_table`、明示トランザクションの中と外の Describe(S)・Bind は `explicit_txn_prepared_rejects_schema_dropped_after_begin`）で確認した結果。権限拒否（`42501`）に化けさせず不在として扱う
 
 判定の時点（Issue #3561）: 準備済み文の Bind・Describe(S)・Execute（portal の実行直前の再検査）は、SCHEMA の生存・USAGE・表の権限（SELECT 等）を次の読み取り元で判定する。判定順は、時点ごとに生存 → USAGE → 表の権限を済ませてから次の時点へ進む（`BEGIN` 時点 → 最新。Issue #3566）。3 入口は共通の判定 `check_prepared_acl_by_point` で順序を 1 か所に決める。Bind の束縛は、`BEGIN` 時点の USAGE の判定の後・表の権限の判定の前に行うため、束縛の誤りが最新の時点の判定より先に返りうる。

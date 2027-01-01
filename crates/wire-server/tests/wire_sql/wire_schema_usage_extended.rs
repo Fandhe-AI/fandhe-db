@@ -4,8 +4,8 @@
 //! 意図的な挙動の根拠は `docs/design/schema-tenant-namespace.md` の「拒否の根拠（Issue #3532）」節。
 //! 同一テナント内の実在する SCHEMA は `42501`、不在は `3F000`。存否で応答が変わるのは PostgreSQL 17 と同じだが、
 //! PostgreSQL 17 の不在は `42P01` で、`3F000` は同 ADR D4 の既存の差。他テナントの SCHEMA は不在と同じ `3F000` で、
-//! 応答本体まで区別できない。拡張クエリは Parse が USAGE を見ないため、表の SELECT 権限が
-//! あれば Parse は通り、Bind と文の Describe（'D' 'S'。カーソル文の DECLARE を含む）で `42501` になる。どの段でも
+//! 応答本体まで区別できない。拡張クエリは Parse が USAGE を見て `42501` にする（Issue #4532）。Parse の後に取り消された
+//! USAGE は、Bind と文の Describe（'D' 'S'。カーソル文の DECLARE を含む）が `42501` にする。どの段でも
 //! 行（DataRow）と列メタ（RowDescription）は返らない。カーソル文の Describe(S) は表の SELECT の取り消しも Bind と同じく反映する。
 //!
 //! 束縛の作り方は `wire_privilege_oracle.rs` と同じ（users ファイルのユーザー `alice` と同名の LOGIN ロールが
@@ -227,9 +227,9 @@ pub(crate) fn expect_error_at(
     message
 }
 
-/// 同一テナント内: 実在する SCHEMA は `42501`、不在は `3F000`。拡張クエリは SELECT 権限があれば Parse を通り、
-/// Bind・文の Describe で `42501`（Bind と同じ文言）。SELECT 権限が無ければ Parse で `42501`。portal の Describe は
-/// Bind で止まる。どの段でも行・列メタは返らず、GRANT USAGE の後は同じ手順で行と列メタが返る（陽性対照）。
+/// 同一テナント内: 実在する SCHEMA は `42501`、不在は `3F000`。拡張クエリは表の SELECT 権限の有無によらず Parse で
+/// `42501`（簡易クエリと同じ文言）。行・列メタは返らず、GRANT USAGE の後は同じ手順で行と列メタが返る（陽性対照）。
+/// Parse の後の取り消しを後の段が拒否することは `wire_revoke_usage_after_parse_is_reflected_by_describe_and_bind` が固定する。
 // intentional: docs/design/schema-tenant-namespace.md
 // 根拠の節: 拒否の根拠（Issue #3532）
 #[test]
@@ -243,47 +243,41 @@ fn wire_schema_reference_without_usage_is_rejected_on_every_step() {
 
     // 簡易クエリ。
     let simple_denied = expect_error_at(st, &simple(&mut a, st), b"EZ", "42501");
-    expect_error_at(su, &simple(&mut a, su), b"EZ", "42501");
+    let simple_su = expect_error_at(su, &simple(&mut a, su), b"EZ", "42501");
+    assert_eq!(simple_su, simple_denied, "table privilege must not show");
     expect_error_at(missing, &simple(&mut a, missing), b"EZ", "3F000");
 
-    // 拡張クエリ: SELECT 権限あり・USAGE 無しは Parse を通り（'1'）、Bind で `42501`。
-    let bind_denied = expect_error_at(st, &parse_bind_execute(&mut a, st, None), b"1EZ", "42501");
-    assert_eq!(bind_denied, simple_denied, "bind and simple query wording");
-    expect_error_at(
-        st_param,
-        &parse_bind_execute(&mut a, st_param, Some("1")),
-        b"1EZ",
-        "42501",
-    );
-    // 文の Describe も Bind と同じ `42501`・同じ文言（ParameterDescription・RowDescription を返さない）。
-    for sql in [st, st_param] {
-        let described =
-            expect_error_at(sql, &parse_describe_statement(&mut a, sql), b"1EZ", "42501");
-        assert_eq!(described, bind_denied, "{sql}: describe and bind wording");
-    }
-    // カーソル文（DECLARE）は解決結果を使い回す Describe の分岐を通る。そこでも Bind と同じ `42501`
-    // を返す（NoData ではない）。
+    // 拡張クエリ: どの手順も Parse で `42501`。ParameterDescription・RowDescription・NoData は返らず、文言は簡易クエリと
+    // 同じで、表の SELECT 権限の有無（`s.t`・`s.u`）でも変わらない。カーソル文（DECLARE）も同じ。
     let declare = "DECLARE c CURSOR FOR SELECT id FROM s.t";
-    let declare_denied = expect_error_at(
-        declare,
-        &parse_describe_statement(&mut a, declare),
-        b"1EZ",
-        "42501",
-    );
-    assert_eq!(declare_denied, bind_denied, "declare describe wording");
-    expect_error_at(
-        declare,
-        &parse_bind_execute(&mut a, declare, None),
-        b"1EZ",
-        "42501",
-    );
-    // portal の Describe は Bind で止まる（portal が作られない）。
-    expect_error_at(st, &parse_bind_describe_portal(&mut a, st), b"1EZ", "42501");
-    // SELECT 権限も無い表は Parse で `42501`。不在の SCHEMA は Parse で `3F000`。
-    for (sql, state) in [(su, "42501"), (missing, "3F000")] {
-        expect_error_at(sql, &parse_bind_execute(&mut a, sql, None), b"EZ", state);
-        expect_error_at(sql, &parse_describe_statement(&mut a, sql), b"EZ", state);
+    for (sql, param) in [
+        (st, None),
+        (st_param, Some("1")),
+        (declare, None),
+        (su, None),
+    ] {
+        for replies in [
+            parse_bind_execute(&mut a, sql, param),
+            parse_describe_statement(&mut a, sql),
+        ] {
+            let denied = expect_error_at(sql, &replies, b"EZ", "42501");
+            assert_eq!(denied, simple_denied, "{sql}: wording");
+        }
     }
+    expect_error_at(st, &parse_bind_describe_portal(&mut a, st), b"EZ", "42501");
+    // 不在の SCHEMA は Parse で `3F000`。
+    expect_error_at(
+        missing,
+        &parse_bind_execute(&mut a, missing, None),
+        b"EZ",
+        "3F000",
+    );
+    expect_error_at(
+        missing,
+        &parse_describe_statement(&mut a, missing),
+        b"EZ",
+        "3F000",
+    );
 
     // 陽性対照: USAGE を付与すると同じ接続・同じ手順で列メタと行が返る。
     let mut owner = bound_session(OWNER, true);
@@ -321,7 +315,7 @@ fn wire_schema_reference_without_usage_is_rejected_on_every_step() {
         b"12TDCZ".to_vec(),
         "describe portal"
     );
-    // USAGE があっても表の SELECT 権限が無ければParse で `42501`。
+    // USAGE があっても表の SELECT 権限が無ければ Parse で `42501`。
     expect_error_at(su, &parse_bind_execute(&mut a, su, None), b"EZ", "42501");
 }
 
@@ -412,6 +406,12 @@ fn wire_revoke_usage_after_parse_is_reflected_by_describe_and_bind() {
             "SELECT id, name FROM s.t WHERE id = $1",
             Some("1"),
         ),
+        // 解決結果を使い回す分岐を通る文。結果列は無い（`NoData`）。
+        (
+            "stmt_declare",
+            "DECLARE c CURSOR FOR SELECT id FROM s.t",
+            None,
+        ),
     ];
     for (name, sql, _) in cases {
         assert_eq!(
@@ -420,9 +420,14 @@ fn wire_revoke_usage_after_parse_is_reflected_by_describe_and_bind() {
             "{name}: parse"
         );
         // 陰性対照: REVOKE 前の Describe(S) は成功する。
+        let described = if name == "stmt_declare" {
+            b"tnZ"
+        } else {
+            b"tTZ"
+        };
         assert_eq!(
             kinds(&describe_named(&mut a, name)),
-            b"tTZ".to_vec(),
+            described.to_vec(),
             "{name}: describe before revoke"
         );
     }
@@ -434,8 +439,11 @@ fn wire_revoke_usage_after_parse_is_reflected_by_describe_and_bind() {
         "REVOKE USAGE ON SCHEMA s FROM alice",
     );
 
+    let plain = "SELECT id FROM s.t";
+    let simple_denied = expect_error_at(plain, &simple(&mut a, plain), b"EZ", "42501");
     for (name, _, param) in cases {
         let described = expect_error_at(name, &describe_named(&mut a, name), b"EZ", "42501");
+        assert_eq!(described, simple_denied, "{name}: simple query wording");
         let bound = expect_error_at(
             name,
             &bind_execute_named(&mut a, name, param),
@@ -883,13 +891,19 @@ fn wire_suspended_write_portal_holds_the_writer_until_sync() {
         assert_eq!(kinds(&replies).last().copied(), Some(b'Z'));
         revoke.join().expect("revoke completes after the commit");
     });
-    // 以後の書き込みは USAGE の取り消しで拒否される。
+    // 以後の書き込みは USAGE の取り消しで拒否される。取り消しの前に Parse した文 `st` は Bind で、新しい文は Parse で止まる。
+    expect_error_at(
+        "bind after revoke",
+        &bind_execute_named(&mut a, "st", None),
+        b"EZ",
+        "42501",
+    );
     send_length_prefixed_message(&mut a, b'P', &parse_body("st2", sql, 0));
     send_bind_named_portal_no_sync(&mut a, "p2", "st2");
     send_length_prefixed_message(&mut a, b'E', &execute_body("p2", 0));
     send_length_prefixed_message(&mut a, b'S', &[]);
     let replies = read_until_ready(&mut a);
-    expect_error_at("write after revoke", &replies, b"1EZ", "42501");
+    expect_error_at("write after revoke", &replies, b"EZ", "42501");
 }
 
 /// 行数上限で中断した portal の続きの Execute は、参照先のビューが作り直された後に権限を付け直しても

@@ -862,6 +862,7 @@ impl<'a> Parser<'a> {
             var_refs: Vec::new(),
             into,
             writes,
+            deferred: None,
             scope: self.scope_ref(),
         })
     }

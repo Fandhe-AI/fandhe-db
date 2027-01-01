@@ -22,6 +22,7 @@
 use crate::sql::reg_resolve::RegBlock;
 use std::collections::HashSet;
 
+use super::plpgsql_validate::{BodyChecker, BodyNames};
 use super::{
     is_partitioned_write, parsed_operation_id, session_time_zone_scope, EngineCore, ParsedSql,
 };
@@ -32,7 +33,7 @@ use crate::plpgsql::ast::{
     Body, DeclType, EmbeddedSql, ParseOptions, ReturnShape, SqlExpr, VarRole, VarSite,
 };
 use crate::plpgsql::bool_expr::{strip_outer_parens_range, Exprs, MAX_BOOL_DEPTH};
-use crate::plpgsql::embedded::validate_embedded;
+use crate::plpgsql::embedded::{classify_deferred, validate_embedded};
 use crate::plpgsql::host::{
     PlHost, PlSavepoint, PlScalar, ResolvedType, RowDemand, SqlOutcome as HostOutcome, VarLookup,
 };
@@ -454,6 +455,46 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
             } else {
                 self.run_tokens_in_session(tokens, recheck)
             }
+        })
+    }
+
+    /// 本体の検証口。権限は本体の文のゲート（[`Self::run_tokens`]）と同じ主体・同じ読み取り元で判定する。
+    fn body_checker(&self) -> Result<BodyChecker<'_>, SqlSurfaceError> {
+        match &self.txn {
+            HostTxn::Session(txn) => self.core.body_checker(self.ctx, self.session, txn),
+            HostTxn::Trigger(backend) => {
+                Ok(self
+                    .core
+                    .trigger_body_checker(self.ctx, self.session, backend.handle))
+            }
+        }
+    }
+
+    /// 分類を延ばした文を実行する時点の検証口。[`Self::body_checker`] との違いは、本体の文の実行（[`Self::run_tokens`]）と同じ
+    /// 読み取り元で `search_path` を解決した表を見ること。
+    fn run_checker(&self) -> Result<BodyChecker<'_>, SqlSurfaceError> {
+        let (path_src, probe) = match &self.txn {
+            HostTxn::Session(txn) => {
+                let snap = if txn.status() == TransactionStatus::InTransaction {
+                    match txn.read_source()? {
+                        TxnReadSource::BeginSnapshot(snap) => {
+                            Some(crate::core::PathSnap::Read(snap))
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                (snap, crate::sql::txn_overlay::probe_of(txn))
+            }
+            HostTxn::Trigger(backend) => (
+                Some(crate::core::PathSnap::Writer(backend.handle.write_txn())),
+                Some(backend.handle as &dyn crate::sql::txn_overlay::NonTableProbe),
+            ),
+        };
+        Ok(BodyChecker {
+            names: BodyNames::AtRun { path_src, probe },
+            ..self.body_checker()?
         })
     }
 
@@ -1320,7 +1361,13 @@ impl PlHost for CorePlHost<'_, '_> {
         demand: RowDemand,
         _budget: &mut ExecBudget,
     ) -> Result<HostOutcome, SqlSurfaceError> {
+        // 検証の時点で権限の無かった文は、いまの権限で分類し直す。衝突の検査の控えは本体の文の番地を鍵にする。
         let key = (1u8, std::ptr::from_ref(sql) as usize);
+        let classified = match sql.deferred {
+            Some(_) => classify_deferred(sql, &self.run_checker()?)?,
+            None => None,
+        };
+        let sql = classified.as_ref().unwrap_or(sql);
         self.check_conflicts(key, &sql.tokens, &sql.var_refs, false)?;
         let toks = subst::substitute(
             &sql.tokens,
@@ -1604,6 +1651,47 @@ impl EngineCore {
         run_function(body, args, ret, &mut host, &mut budget)
     }
 
+    /// セッションの Tx で実行する本体の検証口。`run_tokens_in_session` と同じ読み取り元で権限を判定する。
+    pub(super) fn body_checker<'a>(
+        &'a self,
+        ctx: &'a PolicyContext,
+        session: &'a SessionState,
+        txn: &'a SessionTransaction<'_>,
+    ) -> Result<BodyChecker<'a>, SqlSurfaceError> {
+        use crate::sql::privilege_gate::read::AclSource;
+        let acl_src = match super::txn_ddl::renamed_acl_writer(txn) {
+            Some(writer) => AclSource::Writer(writer),
+            None if txn.status() == TransactionStatus::InTransaction => match txn.read_source()? {
+                TxnReadSource::BeginSnapshot(snap) => AclSource::Snapshot(snap),
+                _ => AclSource::Latest,
+            },
+            None => AclSource::Latest,
+        };
+        Ok(BodyChecker {
+            core: self,
+            session,
+            tenant: ctx.tenant_id(),
+            acl_src,
+            names: BodyNames::Public,
+        })
+    }
+
+    /// トリガの本体の検証口。`run_tokens_trigger` と同じく、発火元の write txn で権限を判定する。
+    pub(super) fn trigger_body_checker<'a>(
+        &'a self,
+        ctx: &'a PolicyContext,
+        session: &'a SessionState,
+        handle: &'a TriggerWriteHandle<'_>,
+    ) -> BodyChecker<'a> {
+        BodyChecker {
+            core: self,
+            session,
+            tenant: ctx.tenant_id(),
+            acl_src: crate::sql::privilege_gate::read::AclSource::Writer(handle.write_txn()),
+            names: BodyNames::Public,
+        }
+    }
+
     /// `LANGUAGE sql|plpgsql` の関数 1 回を、既に開いている Tx の上で実行する（Issue #2218・SQL-67 (5)）。
     /// 呼び出し元は `core::routine_call` の `RoutineCallHost`（式の畳み込みから）。本体は原文から毎回
     /// 解析して定義時と同じ検証を通し、呼び出し元と同じ `PolicyContext`（RLS）・Tx で実行する。Tx の
@@ -1644,13 +1732,13 @@ impl EngineCore {
         match def.language {
             FunctionLanguage::Sql => {
                 let mut body = parse_sql_function_body(&def.body_source, &opts)?;
-                validate_embedded(&mut body, self)?;
+                validate_embedded(&mut body, &host.body_checker()?)?;
                 check_result_shape(&body)?;
                 run_sql_function(&body, args, ret, &mut host, &mut budget)
             }
             FunctionLanguage::Plpgsql => {
                 let mut body = parse_body(&def.body_source, &opts)?;
-                validate_embedded(&mut body, self)?;
+                validate_embedded(&mut body, &host.body_checker()?)?;
                 let spec = ReturnSpec {
                     shape: ReturnShape::Scalar,
                     ty: Some(ret.result_column_type().ok_or_else(|| {
@@ -1710,7 +1798,7 @@ impl EngineCore {
             inline_block: false,
         };
         let mut body = parse_sql_function_body(&def.body_source, &opts)?;
-        validate_embedded(&mut body, self)?;
+        validate_embedded(&mut body, &host.body_checker()?)?;
         check_result_shape(&body)?;
         run_sql_set_function(&body, args, &col_types, &mut host, &mut budget)
     }

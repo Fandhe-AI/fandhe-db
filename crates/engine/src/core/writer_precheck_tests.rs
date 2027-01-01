@@ -946,11 +946,23 @@ fn a_refusal_after_the_writer_tells_nothing_new() {
     let mut wrong = Vec::new();
     for path in [Path::Autocommit, Path::Txn] {
         for (sql, changes) in &cases {
-            // 自動コミットの DML の本体は、占有の前に表を読み直して `42P01` にする（既知の差。設計記録の表）。
-            let reads_table_first = path == Path::Autocommit
-                && *sql != SC_FOR_UPDATE
-                && changes.len() == 3
-                && changes[0].contains("USAGE");
+            // 本体が占有の前に表を読み直す文は、消えた表をそこで `42P01` にする（既知の差。設計記録の表）。自動コミットの DML は
+            // SCHEMA の表を、自動コミットの `INSERT ... SELECT` と明示 Tx の `UPDATE ... FROM`・`DELETE ... USING` は、
+            // 対象の表と読む表を読み直す。
+            let drops = |table: &str| changes.contains(&format!("DROP TABLE {table}").as_str());
+            let other_table_dropped = if changes[0] == revoke_d && drops("src") {
+                Some("42P01: undefined table: src")
+            } else {
+                (changes[0] == revoke_src && drops("d")).then_some("42P01: undefined table: d")
+            };
+            let missing_first = match path {
+                Path::Autocommit if *sql != SC_FOR_UPDATE && changes[0].contains("USAGE") => {
+                    drops("sc.t").then_some("42P01: undefined table: sc.t")
+                }
+                Path::Autocommit if *sql == INS_SELECT => other_table_dropped,
+                Path::Txn if *sql == UPD_FROM || *sql == DEL_USING => other_table_dropped,
+                _ => None,
+            };
             let race = |setup: &[&str], changes: &[&str]| {
                 Race {
                     label: "writer-recheck-answer",
@@ -972,10 +984,9 @@ fn a_refusal_after_the_writer_tells_nothing_new() {
             with_bob.extend(changes);
             let (with_bob, _) = race(&RACE_WORLD, &with_bob);
             let hidden = !during.contains('#');
-            let expected = if reads_table_first {
-                before.starts_with("42501: ") && during == "42P01: undefined table: sc.t"
-            } else {
-                during == before
+            let expected = match missing_first {
+                Some(answer) => before.starts_with("42501: ") && during == answer,
+                None => during == before,
             };
             if !expected || with_bob != during || !hidden {
                 wrong.push(format!(

@@ -514,7 +514,7 @@ SQL-40 (1)(2)(3)(6)・RLS-12 ポインタ。読み取り系の文が参照する
 - **カーソルは DECLARE で検査し FETCH では再検査しない**: 結果は DECLARE の時点で確定する（[sql-cursor.md](sql-cursor.md) §1）ため、
   FETCH は確定済みの行を払い出すだけで新しい読み取りをしない。DECLARE の後に REVOKE や SET ROLE があっても開いている
   カーソルには影響しない（PG と同じ）。
-- **拡張クエリは Parse でも検査する**: PG は Parse では検査しない意図的な差。権限の無い主体に列の型情報（Describe）を返さない
+- **拡張クエリは Parse でも検査する**: 表の権限を Parse で検査しない PG との意図的な差（SCHEMA の USAGE は PG も Parse で検査し、#4532 で揃えた）。権限の無い主体に列の型情報（Describe）を返さない
   fail-closed を優先し、Parse と Execute の間の REVOKE は Bind の再検証で反映する。
 - **行ロック句は SELECT に加えて UPDATE を要求する**: ロック強度によらず、`OF` で絞られた表だけでなく参照先の全表に要求する（PG より厳しい側）。
 - **`EXPLAIN ANALYZE <SELECT>`（Issue #2054）**: 内側の SELECT を実行するため、実行前に対象の SELECT と同じ権限を要求する（`42501`）。DML の ANALYZE は `0A000`。検査は `EXPLAIN` と同じく対象の文と同じ。
@@ -764,7 +764,8 @@ SQL-40・RLS-12・SQL-19・SQL-22 ポインタ。書き込み系の文の対象�
 ### 結線点
 
 - `core.rs` の `parse_tokens_gated`（簡易クエリ・明示 Tx・PL/pgSQL の埋め込み SQL）と `core/temp_route.rs` の拡張クエリ Parse・Bind・Describe。
-  判定順は「構文 `42601` → 名前解決 `42P01`／`3F000` → 権限 `42501` → 台帳・制約・RLS」で、台帳の重複判定より前に拒否するため、
+  判定順は「名前解決 `42P01`／`3F000` → 権限 `42501` → 台帳・制約・RLS」（解析が失敗した文は、元の誤りより権限が先。
+  [privilege-check-paths.md](privilege-check-paths.md)「拡張クエリの Parse の権限の順番（Issue #4532）」）で、台帳の重複判定より前に拒否するため、
   再送の成否から過去の commit の有無が漏れない。拒否した `operation_id` は台帳に残らない。
 - 分割実行 DML は各チャンクの write txn の取得直後（ジョブ記録・台帳照合・走査・適用より前）に、その txn から ACL を読んで
   再判定する（`RelationPrivilegeRecheck`）。同じ `operation_id` の再送での再開もこのループを通る。第 1 チャンクの拒否は副作用なしの
@@ -803,7 +804,7 @@ SQL-40・NOSQL-2 ポインタ。COPY と HTTP（NoSQL）表層の書き込み入
 | CopyDone 後の commit | INSERT を書き込みの直前に再判定 | `commit_copy_in_with_target`（`CopyInBatch.privilege_recheck`） |
 | HTTP の bound 書き込み 8 入口 | SQL 表層の同等の文と同じビット | 名前解決・束縛の後、書き込みより前。分割実行は各チャンクでも再判定 |
 
-- 判定順は「構文 `42601` → 名前解決 `42P01`／`3F000` → 権限 `42501`」。COPY FROM は権限を読み取り専用 Tx の `25006` より前に置く。
+- 判定順は「名前解決 `42P01`／`3F000` → 権限 `42501`」。検証に失敗した `COPY` も、元の誤りより権限が先（#4532）。COPY FROM は権限を読み取り専用 Tx の `25006` より前に置く。
 - `FROM STDIN` 形はトークン走査をしない（`STDIN` を relation と誤認しないため）。`TO` 形はトークン走査の参照先に `inner.table_name()` を加える。
 - 一時表の COPY は `begin_copy_temp` が先に分岐するため対象外（セッションの所有物）。
 - HTTP の `SessionState` は `SessionPrincipal::session_state()` の 1 箇所で作る。現在ロールの束縛は #2238 がここへ足す。現状は未束縛で、

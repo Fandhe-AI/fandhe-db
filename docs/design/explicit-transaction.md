@@ -5703,12 +5703,12 @@ SCHEMA の USAGE だけの `GRANT`／`REVOKE` を積んだ Tx の後続文（簡
 - `check_extended_enforced_after_ddl` は、USAGE の DDL だけの Tx で `usage_only_extended_allows`（簡易クエリの許可リスト `schema_usage_only_allows` と `COPY`。一時表の経路は包みを外す前に除く）を満たす文を `Ok` にする。許可リストの述語は簡易クエリと共有し、ゲートが本体より広がらない。
 - `simple_query_only_after_ddl_form` は #4039 の USAGE 用の分岐を外し、常に偽に戻した。
 - 列挙外の形（結合 DML・データ変更 CTE・CTAS・カーソル・ルーチン・一時表の経路）は閉じたまま（`tracked: #3713`）。ACL で判定される主体は `check_extended_execute_after_ddl` の文言、所有者相当の主体は実行本体の guarded の文言になる。
-- Bind が DDL より前の portal は、従来の「bind it again」の `0A000`。DDL より前に Parse した文は、Bind・Describe(S) の版の食い違いで再 Parse され、受理される。
+- Bind が DDL より前の portal は、従来の「bind it again」の `0A000`。DDL より前に Parse した文は、Bind・Describe(S) の版の食い違いで再 Parse され、受理される（#4532 から、Parse の時点で USAGE の無い主体の Parse は `42501` になるため、USAGE を持つ間に Parse した文だけが対象）。
 
 ### 残す拒否・既存の差
 
 - 他の guarded の種別・SCHEMA の DDL との混在: 固定文言（`tracked: #3713`・#3700）。所有者以外が REVOKE できる構成の越境: 「#4041 の実装記録」。
-- 存在しない関係（`s.nosuch`）の拡張クエリは、USAGE の無い主体にも Parse が `42P01` を返し、簡易クエリの `42501` と順が違う。確定済みの世界でも同じ既存の差で、本 Issue では直さない。
+- 存在しない関係（`s.nosuch`）の拡張クエリは、#4532 から Parse も USAGE を先に判定し、USAGE の無い主体には簡易クエリと同じ `42501` を返す。
 
 ### テスト・確認
 

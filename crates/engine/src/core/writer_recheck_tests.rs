@@ -391,6 +391,54 @@ fn undecided_or_unscoped_statements_do_not_take_the_writer() {
     assert_eq!(code(take()), "ok");
 }
 
+/// 解析に失敗した文は、誤りを権限の拒否へ置き換えるときも、区間の決定を足さず、消さない。決めていない区間は占有を取れないまま、
+/// 決めた区間は前の要求のまま。成功した文だけが自分の要求に置き換える。
+#[test]
+fn a_failed_parse_leaves_the_decision_unchanged() {
+    let f = fx("recheck-failed-parse");
+    let session = bound(f.alice, false);
+    let tenant = ctx();
+    let resolver = f.core.schema_resolver_for(&tenant, &session);
+    let parse = |scope: &WriterRecheckScope, sql: &str| {
+        let tokens = crate::sql::lexer::tokenize(sql).expect("tokens");
+        let parsed = f.core.parse_tokens_gated(
+            tokens,
+            &session,
+            A,
+            Some(&resolver),
+            None,
+            None,
+            None,
+            scope,
+        );
+        code(parsed)
+    };
+    let takes_the_writer = || f.core.storage.begin_write_txn().is_ok();
+    for (sql, expected) in [
+        ("SELECT k FROM tb WHERE", "42501"),
+        (
+            "SELECT k FROM ta WHERE k IN (SELECT k FROM tb WHERE)",
+            "42501",
+        ),
+        ("INSERT INTO ta (k) SELECT k FROM tb WHERE", "42501"),
+        ("INSERT INTO sc.ts (k) SELECT k FROM tb WHERE", "42501"),
+        ("INSERT INTO sc.ts (k) VALUES (nextval('sq')", "42601"),
+        ("INSERT INTO ta (k) VALUES (1", "42601"),
+    ] {
+        let scope = WriterRecheckScope::enter();
+        assert_eq!(parse(&scope, sql), expected, "{sql}");
+        assert!(!takes_the_writer(), "undecided: {sql}");
+        scope.decide(f.requirement("ta"));
+        assert_eq!(parse(&scope, sql), expected, "{sql}");
+        assert!(takes_the_writer(), "satisfied: {sql}");
+        scope.decide(f.requirement("tb"));
+        assert_eq!(parse(&scope, sql), expected, "{sql}");
+        assert!(!takes_the_writer(), "refused: {sql}");
+        assert_eq!(parse(&scope, "INSERT INTO ta (k) VALUES (1)"), "ok");
+        assert!(takes_the_writer(), "replaced: {sql}");
+    }
+}
+
 /// HTTP の書き込み入口の区間は、要求を置くまで占有を取れない。現在のロールの束縛（`RowSecurityScope`）が無くても見つかる。
 #[test]
 fn a_bound_write_entry_has_to_decide_before_the_writer() {

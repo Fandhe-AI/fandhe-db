@@ -735,6 +735,13 @@ pub(crate) struct RelationGrants {
     pub(crate) column_bits: Vec<(String, u16)>,
 }
 
+impl RelationGrants {
+    /// 表単位・列単位のどの権限も持たないか。
+    pub(crate) fn holds_nothing(&self) -> bool {
+        self.table_bits == 0 && self.column_bits.is_empty()
+    }
+}
+
 /// relation の列の形（列単位の権限判定の入力。`sql::privilege_gate` が使う）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RelationShape {
