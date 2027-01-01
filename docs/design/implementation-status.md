@@ -5098,7 +5098,7 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
   `CHECK` を衝突判定より先に判定する（飛ばす行の `CHECK` 違反は `23514`。動作の変更）。
 - テスト: `constraint/unique_index/rebuild_tests/{resume,retry_checks,limits,default_limits,exceptions,failures,commits}.rs`・`constraint/rebuild.rs`・`constraint/unique_index/split.rs`・
   `storage/change_log/oracle_tests.rs`。
-- 残り（明示 Tx の時間の上限を DML の途中で効かせる）は #4661、`key_index` と GIN は #4669 で扱う。
+- 明示 Tx の時間の上限を文の途中で効かせることは、この後の「Issue #4661」の 2 つの節。`key_index` と GIN は #4669 で扱う。
 - 記録先: [unique-index-split-rebuild.md](unique-index-split-rebuild.md)。
 - 依存・`unsafe`・CI の変更なし。Rust の公開 API は、`EngineCore::check_prepared_before_execute_at` と
   `execute_prepared_in_txn_with_identity_at` の追加だけ。保存形式は、作りかけのマーカーの値だけが増える（以前の版は作り直す）。
