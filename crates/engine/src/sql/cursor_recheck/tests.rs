@@ -2534,6 +2534,7 @@ fn relation_name_limit_is_the_same_at_declaration_and_recheck() {
         let scope = ParsedScope {
             acl_src: crate::sql::privilege_gate::read::AclSource::Latest,
             parsed_relations: &[],
+            expanded: &[],
         };
         let existing = require_read_privileges_resolved(
             &f.storage,

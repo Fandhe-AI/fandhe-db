@@ -192,7 +192,7 @@ pub(crate) fn plan_instead_of<'a>(
     write_txn: &redb::WriteTransaction,
     tenant: &str,
     view_key: &str,
-    event: u8,
+    command: crate::sql::view_write_dispatch::ViewWriteCommand,
     runtime: Option<&'a TriggerRuntime<'a>>,
 ) -> Result<Option<InsteadOfPlan<'a>>, TenantWriteError> {
     if !any_triggers_exist(write_txn)? {
@@ -200,11 +200,7 @@ pub(crate) fn plan_instead_of<'a>(
     }
     let triggers: Vec<TriggerDef> = list_triggers_in_txn(write_txn, tenant, view_key)?
         .into_iter()
-        .filter(|t| {
-            t.timing == TriggerTiming::InsteadOf
-                && t.level == TriggerLevel::Row
-                && t.events.contains(event)
-        })
+        .filter(|t| command.is_replaced_by(t))
         .collect();
     if triggers.is_empty() {
         return Ok(None);

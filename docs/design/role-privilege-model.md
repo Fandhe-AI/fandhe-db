@@ -507,8 +507,8 @@ SQL-40 (1)(2)(3)(6)・RLS-12 ポインタ。読み取り系の文が参照する
   `relation_grant_bits_in_txn`。#2860）。INHERIT 偽の辺と他テナントには波及しない。列単位の付与は、文が名指しする列に限って SELECT を満たす（Issue #2083 で暫定規則を置き換えた。§21）。
 - **判定順序は「構文 → 名前解決 → 権限」**: 収集は構文解析の成功後に行う。他テナントの SCHEMA 配下の表は解決の段で不在と
   同じ応答になり、権限の分岐に入らない（D10）。
-- **ビューは自身の SELECT だけを判定する**: ビュー本文の再検証は内部の parse で行われ最上位のゲートを通らない。基底表は
-  ビュー所有者の権限で読む扱い（ビューを作れるのは所有者相当の主体だけで、PG の意味と一致する）。
+- **ビューは、利用者には自身の SELECT だけを求める**: 本文が読む表・ビューは、参照の時点のビューの所有者の権限で判定する
+  （Issue #4693。[privilege-check-paths.md](privilege-check-paths.md)「ビューの本文の権限」）。
 - **カタログで relation として引けない名前は検査しない**: 存在しないものは読めないので fail-open にならない。
   別名などが偶然実在する表名と一致して余分に検査されるのは拒否側に倒れるだけ。
 - **カーソルは DECLARE で検査し FETCH では再検査しない**: 結果は DECLARE の時点で確定する（[sql-cursor.md](sql-cursor.md) §1）ため、
@@ -757,7 +757,7 @@ SQL-40・RLS-12・SQL-19・SQL-22 ポインタ。書き込み系の文の対象�
 | DELETE | DELETE。`id` 一致形・WHERE・RETURNING のいずれかがあれば +SELECT | 同上 |
 | UPDATE ... FROM／DELETE ... USING | UPDATE／DELETE +SELECT | FROM／USING に SELECT |
 | TRUNCATE | 列挙した全表と、CASCADE の連鎖後の最終集合の全表に TRUNCATE | なし |
-| ビュー DML | ビュー自身の INSERT／UPDATE／DELETE（基底表は検査しない） | なし |
+| ビュー DML | ビュー自身の INSERT／UPDATE／DELETE | 本文の表に、同じ権限をビューの所有者に求める（Issue #4693） |
 | データ変更 CTE | 各副文の対象にその文種の権限 | 主クエリが読む実表に SELECT |
 | `EXPLAIN ... PARTITIONED` | 本体の UPDATE／DELETE と同じ（計画を返す前に拒否） | 同上 |
 

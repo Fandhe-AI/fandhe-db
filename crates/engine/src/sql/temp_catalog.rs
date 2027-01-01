@@ -323,6 +323,23 @@ impl SessionTempCatalog {
     }
 }
 
+/// parse 中に引かれた永続の関係 1 つ。
+#[derive(Debug)]
+pub(crate) struct RecordedRelation {
+    name: String,
+    /// 外側の文が直接解決したか（ビューの展開中に引かれただけなら偽）。
+    direct: bool,
+    /// ビューなら、解析が展開した定義。明示 Tx の解析は最新と `BEGIN` の時点の両方で展開しうるので、違う定義は全部残す。
+    views: Vec<crate::catalog::ViewDef>,
+}
+
+/// 解析が展開したビュー（内側のビューを含む）の名前と定義。権限ゲートが、カタログの今の定義と違えば両方を判定するために使う。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExpandedView {
+    pub(crate) name: String,
+    pub(crate) def: crate::catalog::ViewDef,
+}
+
 /// parse 中に引かれた関係の種類の記録（[`SessionRelationLookup`] の記録先）。一時表に当たったか、
 /// 永続の関係（表・ビュー）に当たったかを別々に持つ。
 #[derive(Debug, Default)]
@@ -332,7 +349,7 @@ pub(crate) struct RelationHits {
     /// parse 中に永続カタログで実在すると確認できた relation 名（表・ビューの照会が肯定で返った名前）。
     /// 読み取り権限ゲート（`sql::privilege_gate::read`）が、ACL 照会の時点で見つからない名前を
     /// 「解析後に消えた参照先」として拒否する根拠に使う（重複なし。件数は実在する relation 数で抑えられる）。
-    names: RefCell<Vec<(String, bool)>>,
+    names: RefCell<Vec<RecordedRelation>>,
     /// 解析が関係のカタログを 1 度でも引いたか（見つからなかった照会・一時表への照会も含む）。偽のまま失敗した解析の誤りは、
     /// 文の字句だけで決まる（`core::failed_parse_gate` が構文の誤りを見分けるために使う）。
     consulted: Cell<bool>,
@@ -350,31 +367,58 @@ impl RelationHits {
     }
 
     /// 外側の文が直接解決した relation 名の複製（ビューの展開中に引かれた基底表などは含めない）。権限検査の
-    /// 対象はこれだけで、展開中の relation はビュー所有者の権限で読む扱いのため ACL を要求しない。
+    /// 対象はこれだけで、展開中の relation はビューの所有者の権限で判定する（`sql::privilege_gate::view_body`）。
     pub(crate) fn recorded_names(&self) -> Vec<String> {
         self.names
             .borrow()
             .iter()
-            .filter(|(_, direct)| *direct)
-            .map(|(n, _)| n.clone())
+            .filter(|r| r.direct)
+            .map(|r| r.name.clone())
             .collect()
     }
 
-    /// 別に取った記録 `other` の、永続の関係に当たった印と名前を引き継ぐ（一時表に当たった印は引き継がない）。
+    /// 解析が展開したビュー（直接参照したものと、その内側のもの）。
+    pub(crate) fn expanded_views(&self) -> Vec<ExpandedView> {
+        self.names
+            .borrow()
+            .iter()
+            .flat_map(|r| {
+                r.views.iter().map(|def| ExpandedView {
+                    name: r.name.clone(),
+                    def: def.clone(),
+                })
+            })
+            .collect()
+    }
+
+    /// 別に取った記録 `other` の、永続の関係に当たった印と名前・展開したビューの定義を引き継ぐ（一時表に当たった印は
+    /// 引き継がない）。
     pub(crate) fn absorb_persistent(&self, other: &Self) {
         self.persistent
             .set(self.persistent.get() || other.persistent.get());
-        for (name, direct) in other.names.borrow().iter() {
-            self.record_name(name, *direct);
+        for r in other.names.borrow().iter() {
+            self.record(&r.name, r.direct, &r.views);
         }
     }
 
-    fn record_name(&self, name: &str, direct: bool) {
+    /// 永続の関係 `name` を記録する。`views` は、解析が展開したビューの定義。
+    fn record(&self, name: &str, direct: bool, views: &[crate::catalog::ViewDef]) {
         let mut names = self.names.borrow_mut();
-        match names.iter_mut().find(|(n, _)| n == name) {
-            // 直接参照でも引かれた名前は、展開中にも引かれていても直接参照として扱う。
-            Some(entry) => entry.1 |= direct,
-            None => names.push((name.to_string(), direct)),
+        match names.iter_mut().find(|r| r.name == name) {
+            Some(entry) => {
+                // 直接参照でも引かれた名前は、展開中にも引かれていても直接参照として扱う。
+                entry.direct |= direct;
+                for def in views {
+                    if !entry.views.contains(def) {
+                        entry.views.push(def.clone());
+                    }
+                }
+            }
+            None => names.push(RecordedRelation {
+                name: name.to_string(),
+                direct,
+                views: views.to_vec(),
+            }),
         }
     }
 
@@ -476,11 +520,15 @@ impl<'a, L: TableLookup + ?Sized> SessionRelationLookup<'a, L> {
     }
 
     fn note_persistent(&self, name: &str) {
+        self.note(name, &[]);
+    }
+
+    fn note(&self, name: &str, views: &[crate::catalog::ViewDef]) {
         if let Some(cell) = self.persistent_hit {
             cell.set(true);
         }
         if let Some(record) = self.inner.record() {
-            record.record_name(name, self.expansion_depth.get() == 0);
+            record.record(name, self.expansion_depth.get() == 0, views);
         }
     }
 
@@ -516,12 +564,12 @@ impl<L: TableLookup + ?Sized> TableLookup for SessionRelationLookup<'_, L> {
             return Ok(None);
         }
         let view = self.inner.catalog().view_definition(name)?;
-        if view.is_some() {
+        if let Some(def) = &view {
             // 永続ビューの本文は、この一時カタログ優先の lookup で再検証される。本文が一時表と
             // 同名の永続表を指していると一時表に解決されうるため、ビューに当たった時点で
             // 「永続の関係に当たった」と記録し、本文が一時表を引いた場合は混在として拒否させる
             // （永続ビューが一時表を読む fail-open を作らない）。
-            self.note_persistent(name);
+            self.note(name, std::slice::from_ref(def));
         }
         Ok(view)
     }

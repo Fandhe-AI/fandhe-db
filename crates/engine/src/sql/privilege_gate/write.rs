@@ -8,13 +8,13 @@
 //! 呼び出し元: `core::EngineCore::parse_tokens_gated`、`core/temp_route` の拡張クエリ、分割実行 DML の
 //! チャンクごとの再判定（[`RelationPrivilegeRecheck`]）と TRUNCATE の CASCADE 閉包の再判定。
 //!
-//! - 現在ロール未束縛、または運用者権限のセッションは、トークン走査も ACL の照会もしない。
+//! - 現在ロール未束縛のセッションは、トークン走査も ACL の照会もしない。所有者相当のセッションは、ビューの本文だけを判定する。
 //! - 列単位の付与（`columns.rs`）: `INSERT`／`UPDATE` は列リスト・`SET` 対象の列への付与で、`SELECT` は名指しする列
 //!   （上位近似）への付与で満たせる。精密化するのは単一 relation の `INSERT ... VALUES`・述語形／`id` 指定形の
 //!   `UPDATE`／`DELETE` だけで、それ以外（`ON CONFLICT` の `UPDATE`・`INSERT ... SELECT`・`UPDATE ... FROM`・
 //!   データ変更 CTE・`PARTITIONED`・EXPLAIN 形）は全列を要求する。`DELETE`・`TRUNCATE` は常に表単位。
 //! - 判別できない式（SET 右辺の式・ON CONFLICT 句）は SELECT を要求する側（厳しい側）に倒す。
-//! - ビューへの DML はビュー自身の権限だけを判定する（基底表はビュー所有者の権限で書く扱い）。
+//! - ビューへの DML は、利用者にはビュー自身の権限を求め、本文の表には同じ権限をビューの所有者に求める（[`super::view_body`]）。
 //! - `SHOW`／`CANCEL PARTITIONED DML`（ジョブ表だけを触り利用者の行に触れない）、一時表だけを対象にする文
 //!   （セッションの所有物）は対象外。`COPY` は `copy.rs`、`LOCK` は `lock.rs`（実行時に占有の前後で判定する）。
 //! - エラーは固定文言の `42501`。表名・ロール ID・テナントを含めない。
@@ -33,19 +33,21 @@ use crate::sql::explain_analyze::ExplainAnalyzeDmlTarget;
 use crate::sql::explain_dml::ExplainDml;
 use crate::sql::lexer::Token;
 use crate::sql::mode::SessionState;
+use crate::sql::temp_catalog::ExpandedView;
+use crate::sql::view_write_dispatch::ViewWriteCommand;
 use crate::storage::read_source::ReadSource;
 use crate::storage::Storage;
 use std::sync::Arc;
 
 use super::columns::{ColumnSpec, Want};
 use super::read::{
-    evaluate_in_txn, gate_relation_names, read_wants, require_relations_bits, GateTokens,
-    ParsedScope, ReadRequirement,
+    evaluate_in_txn, gate_relation_names, read_wants, require_expanded_relations,
+    require_relations_bits, settled_without_acl, GateTokens, ParsedScope, ReadRequirement,
 };
 use super::writer_recheck::{
     AfterWriter, Evaluated, NotNeeded, PreparedDemand, RecordedRequirement,
 };
-use super::{check, Principal, PrivilegeTarget};
+use super::Principal;
 
 /// 文の書き込み側の要求。`targets` は書き込み先 relation（キー）と必要ビット。文が参照する他の relation
 /// には SELECT を課す（トークン走査で得た参照から `targets` を 1 回ずつ差し引いた残り）。
@@ -54,6 +56,8 @@ pub(crate) struct WriteRequirement {
     pub(crate) targets: Vec<(String, u16)>,
     /// `targets` と同じ並びの列の仕様（短ければ残りは全列）。
     specs: Vec<TargetSpec>,
+    /// ビューへ書く文のコマンド（`INSTEAD OF` のトリガーへ振り分けうる文だけ。対象は 1 つ）。
+    command: Option<ViewWriteCommand>,
 }
 
 /// 書き込み先 1 件の、ビットごとの列の仕様。既定は全列（判別できない形の厳しい側）。
@@ -79,11 +83,18 @@ impl WriteRequirement {
         Self {
             targets: vec![(table.to_string(), bits)],
             specs: Vec::new(),
+            command: None,
         }
     }
 
     fn with_spec(mut self, spec: TargetSpec) -> Self {
         self.specs = vec![spec];
+        self
+    }
+
+    /// `INSTEAD OF` のトリガーへ振り分けうる、ビューへの `command` の文にする。
+    fn dispatched(mut self, command: ViewWriteCommand) -> Self {
+        self.command = Some(command);
         self
     }
 
@@ -170,7 +181,8 @@ fn delete_spec(d: &DeleteStatement) -> TargetSpec {
     }
 }
 
-fn insert_bits(v: &ValidatedInsert) -> u16 {
+/// `INSERT ... VALUES` の対象に課すビット。
+pub(crate) fn insert_bits(v: &ValidatedInsert) -> u16 {
     let mut b = PRIV_INSERT | on_conflict_bits(v.on_conflict.as_ref());
     if v.returning.is_some() {
         b |= PRIV_SELECT;
@@ -185,7 +197,8 @@ fn sets_are_literal(assignments: &[(String, SetValue)]) -> bool {
         .all(|(_, v)| matches!(v, SetValue::Literal(_) | SetValue::Default))
 }
 
-fn update_form_bits(u: &ValidatedUpdateForm) -> (String, u16) {
+/// `UPDATE` の対象と、対象に課すビット。
+pub(crate) fn update_form_bits(u: &ValidatedUpdateForm) -> (String, u16) {
     match u {
         // `WHERE id = ...` は列を読む。
         ValidatedUpdateForm::Single(v) => (v.table_name.clone(), PRIV_UPDATE | PRIV_SELECT),
@@ -202,7 +215,8 @@ fn update_form_bits(u: &ValidatedUpdateForm) -> (String, u16) {
     }
 }
 
-fn delete_form_bits(d: &DeleteStatement) -> (String, u16) {
+/// `DELETE` の対象と、対象に課すビット。
+pub(crate) fn delete_form_bits(d: &DeleteStatement) -> (String, u16) {
     match d {
         DeleteStatement::SingleRow(v) => (v.table_name.clone(), PRIV_DELETE | PRIV_SELECT),
         DeleteStatement::Predicate(v) => {
@@ -245,7 +259,7 @@ fn insert_select_bits(v: &crate::sql::allowlist::ValidatedInsertSelect) -> u16 {
 /// `MERGE` の対象表に課す権限ビット。WHEN 句に現れた操作の和（INSERT／UPDATE／DELETE。`DO NOTHING` は
 /// 足さない）に SELECT を加える。非 EXPLAIN の `MERGE` と `EXPLAIN [ANALYZE] MERGE` が同じ関数を使い、
 /// EXPLAIN を権限の抜け道にしない（SQL-40・Issue #3357）。
-fn merge_bits(v: &crate::sql::allowlist::ValidatedMerge) -> u16 {
+pub(crate) fn merge_bits(v: &crate::sql::allowlist::ValidatedMerge) -> u16 {
     v.when_clauses
         .iter()
         .fold(PRIV_SELECT, |acc, w| match &w.action {
@@ -301,16 +315,18 @@ pub(crate) fn classify_write(parsed: &ParsedSql) -> WriteRequirement {
                 .iter()
                 .map(|t| (t.clone(), PRIV_TRUNCATE))
                 .collect(),
-            specs: Vec::new(),
+            ..WriteRequirement::default()
         },
-        ParsedSql::ViewInsert(v) => WriteRequirement::one(v.view_name(), insert_bits(&v.shape)),
+        ParsedSql::ViewInsert(v) => {
+            WriteRequirement::one(v.view_name(), insert_bits(&v.shape)).dispatched(v.command())
+        }
         ParsedSql::ViewUpdate(v) => {
             let (t, b) = update_form_bits(&v.shape);
-            WriteRequirement::one(&t, b)
+            WriteRequirement::one(&t, b).dispatched(v.command())
         }
         ParsedSql::ViewDelete(v) => {
             let (t, b) = delete_form_bits(&v.shape);
-            WriteRequirement::one(&t, b)
+            WriteRequirement::one(&t, b).dispatched(v.command())
         }
         ParsedSql::DataModifyingCte(v) => WriteRequirement {
             targets: v
@@ -318,7 +334,7 @@ pub(crate) fn classify_write(parsed: &ParsedSql) -> WriteRequirement {
                 .iter()
                 .map(|d| dml_statement_bits(&d.statement))
                 .collect(),
-            specs: Vec::new(),
+            ..WriteRequirement::default()
         },
         // Issue #2050: 実行した場合と同じ DELETE／UPDATE 権限を要求する（SQL-40）。
         // Issue #2060: 中身と同じ検査（形式の違いで権限を緩めない）。
@@ -450,11 +466,15 @@ fn build_wants(req: &WriteRequirement, candidates: &[String]) -> Vec<Want> {
     let mut wants: Vec<Want> = Vec::new();
     for (i, (t, b)) in req.targets.iter().enumerate() {
         let spec = req.specs.get(i).cloned().unwrap_or_default();
+        let first = wants.len();
         wants.extend(Want::split(t, b & PRIV_INSERT, spec.insert));
         wants.extend(Want::split(t, b & PRIV_UPDATE, spec.update));
         wants.extend(Want::split(t, b & PRIV_SELECT, spec.select));
         let rest = b & !(PRIV_INSERT | PRIV_UPDATE | PRIV_SELECT);
         wants.extend(Want::split(t, rest, ColumnSpec::TableOnly));
+        for want in wants.iter_mut().skip(first) {
+            want.command = req.command;
+        }
         if let Some(i) = remaining.iter().position(|c| *c == t) {
             remaining.remove(i);
         }
@@ -465,20 +485,9 @@ fn build_wants(req: &WriteRequirement, candidates: &[String]) -> Vec<Want> {
     wants
 }
 
-fn check_unlooked(principal: &Principal, req: &WriteRequirement) -> Result<(), SqlSurfaceError> {
-    check(
-        principal,
-        PrivilegeTarget::Relation {
-            required_bits: req.all_bits(),
-            granted_bits: 0,
-        },
-    )
-    .map(|_| ())
-}
-
 /// 文の書き込み先と参照先に必要な権限があるかを判定する（権限不足は `42501`）。`tokens` は構文解析へ
 /// 渡した字句列（名前解決前）。呼び出し元は構文解析の成功後に
-/// 呼ぶ。現在ロール未束縛・運用者権限のセッションは何もしない。判定した要求を返す（占有の後に判定し直すため。
+/// 呼ぶ。現在ロール未束縛のセッションは何もしない。判定した要求を返す（占有の後に判定し直すため。
 /// 判定しない主体・文と、自前で判定し直す文は `None`）。
 pub(crate) fn require_write_privileges(
     storage: &Storage,
@@ -493,17 +502,17 @@ pub(crate) fn require_write_privileges(
         return Ok(None);
     }
     let principal = Principal::from_session(session);
-    if !principal.needs_acl_lookup() {
-        return check_unlooked(&principal, &req).map(|()| None);
+    if settled_without_acl(&principal, req.all_bits())? {
+        return Ok(None);
     }
     let resolved = tokens.resolved()?;
     let parsed_relations = super::read::with_deferred(storage, session, &resolved, scope)?;
     let demand = Demand::assemble(&req, &resolved, &parsed_relations);
-    demand.require(storage, tenant, &principal, &resolved, scope.acl_src)?;
+    demand.require(storage, tenant, &principal, &resolved, scope)?;
     if rechecked_by_itself(parsed) {
         return Ok(None);
     }
-    Ok(demand.record(principal, tenant, resolved))
+    Ok(demand.record(principal, tenant, resolved, scope.expanded))
 }
 
 /// [`require_write_privileges`] の、名前解決済みのトークン列を受け取る版（拡張クエリの Parse・Bind・
@@ -521,8 +530,8 @@ pub(crate) fn require_write_privileges_resolved(
         return Ok(());
     }
     let principal = Principal::from_session(session);
-    if !principal.needs_acl_lookup() {
-        return check_unlooked(&principal, &req);
+    if settled_without_acl(&principal, req.all_bits())? {
+        return Ok(());
     }
     let parsed_relations = super::read::with_deferred(storage, session, resolved_tokens, scope)?;
     Demand::assemble(&req, resolved_tokens, &parsed_relations).require(
@@ -530,7 +539,7 @@ pub(crate) fn require_write_privileges_resolved(
         tenant,
         &principal,
         resolved_tokens,
-        scope.acl_src,
+        scope,
     )
 }
 
@@ -566,6 +575,7 @@ pub(crate) fn prepared_after_writer(
     resolved_tokens: &Arc<Vec<Token>>,
     parsed: &ParsedSql,
     parsed_relations: &Arc<Vec<String>>,
+    expanded: Arc<Vec<ExpandedView>>,
 ) -> AfterWriter {
     let demand = match super::read::classify(parsed) {
         ReadRequirement::NotApplicable => {
@@ -590,6 +600,7 @@ pub(crate) fn prepared_after_writer(
             demand,
             Arc::clone(resolved_tokens),
             Arc::clone(parsed_relations),
+            expanded,
         ),
         NotNeeded::NoAclSubject,
     )
@@ -601,6 +612,7 @@ impl PreparedDemand {
         &self,
         tokens: Arc<Vec<Token>>,
         parsed_relations: &[String],
+        expanded: &[ExpandedView],
     ) -> Evaluated {
         let demand = match self {
             Self::Read(read) => Demand {
@@ -613,6 +625,7 @@ impl PreparedDemand {
             wants: demand.wants,
             tokens,
             parsed_relations: demand.parsed_relations,
+            expanded: expanded.to_vec(),
         }
     }
 }
@@ -746,16 +759,18 @@ impl Demand {
         tenant: &str,
         principal: &Principal,
         resolved_tokens: &[Token],
-        acl_src: super::read::AclSource<'_>,
+        scope: ParsedScope<'_>,
     ) -> Result<(), SqlSurfaceError> {
-        require_relations_bits(
+        require_expanded_relations(
             storage,
             tenant,
             principal,
             &self.wants,
             resolved_tokens,
-            acl_src,
-            &self.parsed_relations,
+            ParsedScope {
+                parsed_relations: &self.parsed_relations,
+                ..scope
+            },
         )
     }
 
@@ -763,15 +778,16 @@ impl Demand {
         self,
         principal: Principal,
         tenant: &str,
-        resolved_tokens: Arc<Vec<Token>>,
+        tokens: Arc<Vec<Token>>,
+        expanded: &[ExpandedView],
     ) -> Option<RecordedRequirement> {
-        RecordedRequirement::new(
-            principal,
-            tenant,
-            self.wants,
-            resolved_tokens,
-            self.parsed_relations,
-        )
+        let evaluated = Evaluated {
+            wants: self.wants,
+            tokens,
+            parsed_relations: self.parsed_relations,
+            expanded: expanded.to_vec(),
+        };
+        RecordedRequirement::new(principal, tenant, evaluated)
     }
 }
 
@@ -803,7 +819,7 @@ fn self_read_targets(req: &WriteRequirement, tokens: &[Token]) -> Vec<String> {
 
 /// 表名を直接受け取る入口（HTTP 表層の bound 書き込み API。Issue #1969）用。`table` は解決済みの relation
 /// キーで、`required_bits` は SQL 表層の同等の文と同じ関数（[`partitioned_update_bits`] 等）が決めた値。
-/// 現在ロール未束縛・運用者権限のセッションは何もしない。権限不足は固定文言の `42501`。戻り値は、占有の後に判定し直す要求。
+/// 現在ロール未束縛のセッションは何もしない。権限不足は固定文言の `42501`。戻り値は、占有の後に判定し直す要求。
 pub(crate) fn require_table_write(
     storage: &Storage,
     tenant: &str,
@@ -812,15 +828,8 @@ pub(crate) fn require_table_write(
     required_bits: u16,
 ) -> Result<Option<RecordedRequirement>, SqlSurfaceError> {
     let principal = Principal::from_session(session);
-    if !principal.needs_acl_lookup() {
-        return check(
-            &principal,
-            PrivilegeTarget::Relation {
-                required_bits,
-                granted_bits: 0,
-            },
-        )
-        .map(|_| None);
+    if settled_without_acl(&principal, required_bits)? {
+        return Ok(None);
     }
     // 呼び出し元が名前解決（`42P01`）を済ませた表なので、照会で見つからなければ解決後に DROP された
     // ものとして拒否する（fail-closed。DML の書き込み先と同じ規則）。
@@ -838,7 +847,7 @@ pub(crate) fn require_table_write(
         super::read::AclSource::Latest,
         &demand.parsed_relations,
     )?;
-    Ok(demand.record(principal, tenant, Arc::default()))
+    Ok(demand.record(principal, tenant, Arc::default(), &[]))
 }
 
 /// 書き込み txn の内側で権限を再判定するための値（分割実行 DML のチャンクごとの再検査と、TRUNCATE の
@@ -853,6 +862,8 @@ pub(crate) struct RelationPrivilegeRecheck {
     required_bits: u16,
     /// 列で満たせるビットの要求先。既定は全列（[`ColumnSpec::All`]）。COPY FROM だけが列リストへ絞る。
     cols: ColumnSpec,
+    /// トリガーに置き換わる文の要求にするか（[`Want::command`]）。`None` は、表へ直接書く文として全部を求める。
+    command: Option<ViewWriteCommand>,
 }
 
 impl RelationPrivilegeRecheck {
@@ -871,7 +882,34 @@ impl RelationPrivilegeRecheck {
             tenant: tenant.to_string(),
             required_bits,
             cols: ColumnSpec::All,
+            command: None,
         })
+    }
+
+    /// [`Self::for_session`] の、対象がビューの文の版。所有者相当の主体も、ビューの本文の判定（[`super::view_body`]）が
+    /// 要るので `Some` にする。`None` は未束縛の主体だけ。表へ直接書くと決まった文の要求で、ビューのトリガーによらず、本文の表にも
+    /// 同じ権限を求める。トリガーで動く文は [`Self::dispatched`] を足す。
+    pub(crate) fn for_view_write(
+        session: &SessionState,
+        tenant: &str,
+        required_bits: u16,
+    ) -> Option<Self> {
+        let principal = Principal::from_session(session);
+        principal.current_role_id()?;
+        Some(Self {
+            principal,
+            tenant: tenant.to_string(),
+            required_bits,
+            cols: ColumnSpec::All,
+            command: None,
+        })
+    }
+
+    /// `INSTEAD OF` のトリガーへ振り分けた、`command` の文の要求にする。
+    #[must_use]
+    pub(crate) fn dispatched(mut self, command: ViewWriteCommand) -> Self {
+        self.command = Some(command);
+        self
     }
 
     /// 列で満たせるビットの要求先を COPY FROM の列リストへ絞る（`copy.rs` の開始時の判定と同じ
@@ -887,10 +925,29 @@ impl RelationPrivilegeRecheck {
         RecordedRequirement::new(
             self.principal,
             &self.tenant,
-            Want::split(table, self.required_bits, self.cols.clone()),
-            Arc::default(),
-            vec![table.to_string()],
+            Evaluated {
+                wants: Want::split(table, self.required_bits, self.cols.clone()),
+                parsed_relations: vec![table.to_string()],
+                ..Evaluated::default()
+            },
         )
+    }
+
+    /// `relation` への同じ要求を、いま持っている占有を取った直後に判定済みか（[`super::writer_recheck::judged_since_acquired`]）。
+    /// - `direct`: 占有の中で、トリガーに置き換わらないと確かめたコマンド。そのコマンドの要求は、全部の権限を判定している
+    pub(crate) fn judged_since_acquired(
+        &self,
+        relation: &str,
+        direct: Option<ViewWriteCommand>,
+    ) -> bool {
+        self.required_bits != 0
+            && super::writer_recheck::judged_since_acquired(
+                &self.principal,
+                &self.tenant,
+                relation,
+                self.required_bits,
+                direct,
+            )
     }
 
     /// 文が名前を書いた `tables` について、SCHEMA の `USAGE` と必要ビットの両方があり、文が通した関数の `EXECUTE` も
@@ -934,6 +991,10 @@ impl RelationPrivilegeRecheck {
         let wants: Vec<Want> = tables
             .iter()
             .flat_map(|t| Want::split(t, self.required_bits, self.cols.clone()))
+            .map(|want| Want {
+                command: self.command,
+                ..want
+            })
             .collect();
         // ACL を解決できない表は権限を確認できないので拒否する（fail-closed。parse 時の
         // `require_relations_bits` と同じ扱い。`tables` をすべて「実在を確認した名前」として渡す）。

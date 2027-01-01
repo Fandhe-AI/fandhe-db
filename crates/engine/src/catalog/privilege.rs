@@ -834,6 +834,19 @@ pub(crate) fn relation_grants_in_txn<R: ReadSource>(
     keys: &[String],
     role_id: u64,
 ) -> Result<Vec<Option<RelationGrants>>> {
+    relation_grants_needed_in_txn(src, tenant, keys, role_id, |_| u16::MAX)
+}
+
+/// [`relation_grants_in_txn`] の、判定に使う権限が分かっている版。`needed` は、呼び出し元がその relation に求める権限の
+/// 和を返す。表単位の付与と所有だけで足りる relation は列の付与を引かず、`column_bits` を空で返す（列の付与が判定の結果を変える
+/// のは、表単位で足りないときだけ）。存在・閉包・表単位の付与・所有者は、どの relation でも引く。
+pub(crate) fn relation_grants_needed_in_txn<R: ReadSource>(
+    src: &R,
+    tenant: &str,
+    keys: &[String],
+    role_id: u64,
+    needed: impl Fn(&str) -> u16,
+) -> Result<Vec<Option<RelationGrants>>> {
     validate_tenant(tenant)?;
     // 同じスナップショットで INHERIT が真の辺だけの閉包を求め、到達するロール（自身を含む）への付与と
     // 所有者の暗黙権限を合算する（INHERIT FALSE の辺・他テナントのロールには波及しない）。PUBLIC の予約
@@ -868,8 +881,8 @@ pub(crate) fn relation_grants_in_txn<R: ReadSource>(
         let owner_id = owner::owner_of_in_txn(src, tenant, &PrivilegeObject::Table(key.clone()))?;
         let owned = owner_id.is_some_and(|o| roles.contains(&o));
         let table_bits = if owned { bits | u16::MAX } else { bits };
-        // 表単位の付与が全権限なら列の行を引く必要がない（高速経路。所有者の判定を変えない）。
-        let column_bits = if table_bits == u16::MAX {
+        // 表単位で足りるなら列の行を引く必要がない（高速経路。所有者の判定を変えない）。
+        let column_bits = if needed(key) & !table_bits == 0 {
             Vec::new()
         } else {
             column_grants_in_txn(src, tenant, key, &roles)?

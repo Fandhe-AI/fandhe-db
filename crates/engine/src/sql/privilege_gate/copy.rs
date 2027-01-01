@@ -9,7 +9,7 @@
 //! - `COPY ... FROM STDIN` は対象表への INSERT、`COPY ... TO STDOUT` は読む relation への SELECT を要求する。
 //! - `FROM STDIN` 形はトークン走査をしない（`STDIN` を relation と誤認しないため）。対象表は構文木から取る。
 //! - `TO` 形はトークン走査の参照先に `inner.table_name()` を加える（テーブル形は `FROM` を持たないため）。
-//! - 現在ロール未束縛・運用者権限のセッションは何もしない（従来と同一）。`Some(0)` は拒否する。
+//! - 現在ロール未束縛のセッションは何もしない。所有者相当のセッションは、読むビューの本文だけを判定する。`Some(0)` は拒否する。
 //! - 一時表（セッションの所有物）は呼び出し元が本ゲートの手前で分岐するので対象外。
 //! - ACL は明示 Tx では `BEGIN` 時のスナップショットで照会し（`acl_src`）、検証済みの対象表が照会で
 //!   見つからなければ `42P01` で拒否する（`read.rs` の `require_relations_bits` の規則をそのまま使う）。
@@ -25,9 +25,9 @@ use crate::sql::mode::SessionState;
 use crate::storage::Storage;
 
 use super::columns::{ColumnSpec, Want};
-use super::read::require_relations_bits;
-use super::writer_recheck::RecordedRequirement;
-use super::{check, Principal, PrivilegeTarget};
+use super::read::{require_relations_bits, settled_without_acl};
+use super::writer_recheck::{Evaluated, RecordedRequirement};
+use super::Principal;
 
 /// COPY 文が要求する権限ビット（From は INSERT、To は SELECT）。
 pub(crate) fn copy_required_bits(stmt: &CopyStatement) -> u16 {
@@ -62,15 +62,8 @@ pub(crate) fn require_copy_privileges(
 ) -> Result<Option<RecordedRequirement>, SqlSurfaceError> {
     let required_bits = copy_required_bits(stmt);
     let principal = Principal::from_session(session);
-    if !principal.needs_acl_lookup() {
-        return check(
-            &principal,
-            PrivilegeTarget::Relation {
-                required_bits,
-                granted_bits: 0,
-            },
-        )
-        .map(|_| None);
+    if settled_without_acl(&principal, required_bits)? {
+        return Ok(None);
     }
     // 構文検証（`validate_copy_tokens`）がカタログで実在を確認した対象表と、問い合わせ形の中の部分クエリが直接参照する表。
     // ACL の照会で見つからなければ、検証後に DROP された参照先として拒否する（fail-closed。SELECT・DML ゲートと同じ規則）。
@@ -84,6 +77,7 @@ pub(crate) fn require_copy_privileges(
                 super::read::ParsedScope {
                     acl_src,
                     parsed_relations: &[v.inner.table_name().to_string()],
+                    expanded: &[],
                 },
             )?;
             (
@@ -132,8 +126,11 @@ pub(crate) fn require_copy_privileges(
     Ok(RecordedRequirement::new(
         principal,
         tenant,
-        wants,
-        std::sync::Arc::new(resolved_tokens.to_vec()),
-        verified,
+        Evaluated {
+            wants,
+            tokens: std::sync::Arc::new(resolved_tokens.to_vec()),
+            parsed_relations: verified,
+            expanded: Vec::new(),
+        },
     ))
 }

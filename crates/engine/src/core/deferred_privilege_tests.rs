@@ -267,3 +267,119 @@ fn cursor_rows_and_dml_predicates_check_the_same_way() {
     assert_eq!(resolve(2), "ok");
     assert_eq!(resolve(1), DENIED);
 }
+
+/// ビューへの書き込みの直前の再判定は、所有者相当の主体でもビューの所有者の権限を見る（Issue #4693）。
+#[test]
+fn view_writes_are_rechecked_as_the_view_owner() {
+    use crate::catalog::privilege::PRIV_UPDATE;
+    use crate::sql::privilege_gate::write::RelationPrivilegeRecheck;
+    let (core, _g) = fixture("deferred-view-write");
+    let mut own = session(2, true);
+    let recheck = RelationPrivilegeRecheck::for_view_write(&own, TENANT, PRIV_UPDATE)
+        .expect("bound principals are rechecked");
+    let mut held = |sql: &str| {
+        core.execute_sql_in_session(&ctx(), &mut own, sql)
+            .expect(sql);
+        let write = core.storage.db().begin_write().expect("write");
+        recheck.check_in_txn(&write, &["w".to_string()]).is_ok()
+    };
+    assert!(held("GRANT UPDATE ON w TO reader"));
+    assert!(!held("ALTER VIEW w OWNER TO reader"));
+    assert!(held("GRANT UPDATE ON b TO reader"));
+    // 未束縛の主体は、これまでどおり判定しない。
+    let unbound = SessionState::default();
+    assert!(RelationPrivilegeRecheck::for_view_write(&unbound, TENANT, PRIV_UPDATE).is_none());
+}
+
+/// 自動コミットのビューへの書き込みは、書き込みのトランザクションの中の状態でも判定する（Issue #4693）。
+#[test]
+fn view_writes_are_judged_again_inside_the_write_transaction() {
+    let mut boot = session(3, false);
+    boot.grant_bootstrap_all_privileges();
+    // 運用者と初期ロール。どちらも自分の権限の判定は省くが、本文の表は判定する。
+    for own in [session(2, true), boot] {
+        judged_inside_the_write_transaction(&own);
+    }
+}
+
+fn judged_inside_the_write_transaction(own: &SessionState) {
+    use crate::catalog::privilege::PRIV_DELETE;
+    use crate::sql::privilege_gate::write::RelationPrivilegeRecheck;
+    use crate::sql::view_write_scope::{verify_in_txn, ViewWritePrivilege, ViewWriteScope};
+    let (core, _g) = fixture("deferred-view-write-txn");
+    let owner_is = |role: &str| {
+        core.execute_sql_in_session(
+            &ctx(),
+            &mut session(2, true),
+            &format!("ALTER VIEW w OWNER TO {role}"),
+        )
+        .expect("alter owner");
+    };
+    let recheck = || RelationPrivilegeRecheck::for_view_write(own, TENANT, PRIV_DELETE);
+    // 判定の結果だけを見る。
+    let verified = || {
+        let print = core.storage.view_write_fingerprint("w").expect("print");
+        let scope = ViewWriteScope::enter("w", print);
+        scope.require_privilege(recheck().expect("bound"));
+        let write = core.storage.db().begin_write().expect("write");
+        let ok = verify_in_txn(&write).is_ok();
+        assert_eq!(scope.denied(), !ok);
+        ok
+    };
+    assert!(verified());
+    owner_is("reader");
+    assert!(!verified());
+    owner_is("own");
+    // 書き換えに使うスナップショットの後、書き込みのトランザクションの前に状態が変わる文。
+    let run = |sql: &str, before_write: &dyn Fn()| {
+        let crate::core::ParsedSql::ViewDelete(stmt) = core.parse_sql(sql).expect(sql) else {
+            panic!("{sql} must target a view");
+        };
+        core.run_view_write(
+            "w",
+            None,
+            |snap| crate::sql::view_dml::rewrite_view_delete(snap, &stmt),
+            |_| "b".to_string(),
+            |_| Vec::new(),
+            |rewritten| {
+                before_write();
+                let crate::sql::allowlist::DeleteStatement::Predicate(v) = &rewritten.delete else {
+                    panic!("predicate form");
+                };
+                core.execute_predicate_delete_form(
+                    WriteTarget::Autocommit(&core.storage),
+                    &ctx(),
+                    own,
+                    v,
+                )
+                .map(crate::sql::SqlOutcome::Delete)
+            },
+            None,
+            ViewWritePrivilege {
+                recheck: recheck(),
+                held: None,
+            },
+        )
+        .map(|_| ())
+    };
+    let rows = || {
+        let count = core
+            .execute_sql_in_session(&ctx(), &mut session(2, true), "SELECT n FROM b")
+            .expect("count");
+        match count {
+            crate::sql::SqlOutcome::Query(q) => q.rows.len(),
+            other => panic!("{other:?}"),
+        }
+    };
+    let sql = "DELETE FROM w WHERE n = 1";
+    assert_eq!(code(run(sql, &|| owner_is("reader"))), DENIED);
+    assert_eq!(rows(), 1);
+    // 書き換えの前の判定だけでも止まる。
+    assert_eq!(
+        code(run(sql, &|| panic!("the write must not start"))),
+        DENIED
+    );
+    owner_is("own");
+    assert_eq!(code(run(sql, &|| ())), "ok");
+    assert_eq!(rows(), 0);
+}

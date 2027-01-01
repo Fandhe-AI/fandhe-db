@@ -13,6 +13,17 @@
 
 ### Changed
 
+- ビューの本文が読む表の権限を、参照の時点のビューの所有者で判定する（Issue #4693・SQL-40・RLS-12 ポインタ。PostgreSQL 17 と同じ規則。求める権限の表と PG17 との差は [privilege-check-paths.md](docs/design/privilege-check-paths.md)「ビューの本文の権限」）。利用者に本文の表の権限を求めないのは変わらない。
+  BREAKING CHANGE: ビューの所有者が本文の表に必要な権限を持たなければ、ロールに束縛したセッションの文は `42501` になる。初期ロール・`--ddl-allowed-users` の利用者・ビューの所有者本人が実行しても同じ。
+  - ビューを読む `SELECT`・`EXPLAIN`・`COPY (SELECT ...) TO`・カーソルの宣言・部分クエリ・`INSERT ... SELECT`・`CREATE TABLE AS`・`CREATE MATERIALIZED VIEW` と、ビューを読むマテリアライズドビューの `REFRESH`（要るのは `SELECT`）
+  - ビューを読む `SELECT ... FOR UPDATE`・`FOR SHARE` など（`SELECT` と `UPDATE`）
+  - ビューへの `INSERT`・`UPDATE`・`DELETE`・`MERGE`（文がビューに求めるのと同じ権限。文が `INSTEAD OF` のトリガーで動くときは、表への書き込みの権限を求めない。`MERGE` はトリガーでは動かない）
+  - 持ち越したカーソル（`WITH HOLD`）の、所有者が権限を失った後の `FETCH`
+  - 書き込みの占有を待つ間に、ビューの所有者や、所有者の権限が変わった文（占有を取った直後に確かめ直す）
+  - ビューを使う、解析が失敗する文（所有者が、本文の読む物のどれかに権限を 1 つも持たないとき。元の誤りの代わりに `42501` になる）
+  直し方は 2 つある。ビューの所有者に表の権限を付ける（`GRANT SELECT ON docs TO view_owner;`。書き込むビューなら `INSERT` なども）か、表の権限を持つロールへ所有者を変える（`ALTER VIEW docs_v OWNER TO docs_owner;`）。入れ子のビューは、内側のビューごとに確かめる。
+  所有者の権限が `--ddl-allowed-users` の指定だけに由来するビューは、所有者本人だけが使える。ほかのロールに使わせるには、所有者へ表の権限を `GRANT` する。
+  所有者の記録が無いビュー（ロールに束縛しないセッションが作ったものなど）は、ビュー自身の権限だけを判定する。`ALTER VIEW docs_v OWNER TO docs_owner;` で所有者を設定するまで、本文の表の権限は判定されない。その本文が所有者のあるビューを読むときは、内側のビューの所有者の権限を判定するので、足りなければ `42501` になる（`LOCK TABLE` も同じ）。
 - DDL を積んだ明示トランザクションでも `SET ROLE`・`RESET ROLE` を受理するようにした（Issue #4354・SQL-39・SQL-40・SQL-80 ポインタ。[explicit-transaction.md](docs/design/explicit-transaction.md)「#4354 の実装記録」）。
   BREAKING CHANGE: `SET ROLE` で切り替え中のロールが削除されると、以後の文は固定文言の `42501` になる（占有を待つ間の削除を含む。分割実行は途中なら `VD001`）。`SET ROLE`・`RESET ROLE`・`DISCARD ALL`・トランザクション制御は通る。以前は `PUBLIC` の権限で実行できた。
   公開 API に、engine の `EngineCore::check_current_role_for_portal_describe` を追加した。

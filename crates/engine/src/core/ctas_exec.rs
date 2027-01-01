@@ -28,6 +28,7 @@ use crate::sql::allowlist::{SqlSurfaceError, Statement, ValidatedCreateTableAs};
 use crate::sql::ddl::{map_create_table_catalog_error, CreateTableAsOutcome};
 use crate::sql::exec::QueryResult;
 use crate::sql::mode::SessionState;
+use crate::sql::privilege_gate::view_body::require_query_view_bodies;
 use crate::sql::transaction::SessionTransaction;
 use crate::sql::SqlOutcome;
 use crate::storage::writer_use::WriterUse;
@@ -381,6 +382,17 @@ impl EngineCore {
             let (outcome, effect) =
                 self.ctas_existing_target_in_txn(write_txn, ctx, stmt, false)?;
             return Ok(CtasStart::Finished(outcome, effect));
+        }
+        if stmt.with_data() {
+            // 実行者は DDL の権限で読むが、問い合わせが読むビューの本文は、そのビューの所有者で判定する（行を読まない
+            // `WITH NO DATA` は判定しない）。
+            require_query_view_bodies(
+                write_txn,
+                ctx.tenant_id(),
+                session,
+                &stmt.query_tokens,
+                self.nesting_limits,
+            )?;
         }
 
         match Storage::create_table_in_write_txn(write_txn, &schema) {

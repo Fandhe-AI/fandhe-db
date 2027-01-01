@@ -32,6 +32,7 @@ use crate::sql::parser::BoundInsert;
 use crate::sql::transaction::SessionTransaction;
 use crate::sql::udf_call::UdfRegistry;
 use crate::sql::view::{resolve_from, Resolved};
+use crate::sql::view_write_dispatch::ViewWriteCommand;
 use crate::sql::SqlOutcome;
 use crate::tenant::{DmlCandidate, PredicateDmlError, PredicateDmlOutcome, WriteTarget};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -72,22 +73,21 @@ pub(super) struct MergeTargetViewBinding {
     pub(super) fingerprint: Vec<u8>,
 }
 
-/// `MERGE` の WHEN 句に現れた操作の種類に対応する、トリガのイベントビット（INSTEAD OF の判定に使う）。
-fn merge_trigger_events(stmt: &ValidatedMerge) -> Vec<u8> {
-    use crate::catalog::trigger::TriggerEvents;
-    let mut events = Vec::new();
+/// `MERGE` の WHEN 句に現れた操作。どれかを置き換える INSTEAD OF のトリガーがあるビューは、対象にできない。
+fn merge_commands(stmt: &ValidatedMerge) -> Vec<ViewWriteCommand> {
+    let mut commands = Vec::new();
     for clause in stmt.when_clauses() {
-        let bit = match clause.action() {
-            crate::sql::allowlist::MergeAction::Update { .. } => TriggerEvents::UPDATE,
-            crate::sql::allowlist::MergeAction::Delete => TriggerEvents::DELETE,
-            crate::sql::allowlist::MergeAction::Insert { .. } => TriggerEvents::INSERT,
+        let command = match clause.action() {
+            crate::sql::allowlist::MergeAction::Update { .. } => ViewWriteCommand::Update,
+            crate::sql::allowlist::MergeAction::Delete => ViewWriteCommand::Delete,
+            crate::sql::allowlist::MergeAction::Insert { .. } => ViewWriteCommand::Insert,
             _ => continue,
         };
-        if !events.contains(&bit) {
-            events.push(bit);
+        if !commands.contains(&command) {
+            commands.push(command);
         }
     }
-    events
+    commands
 }
 
 /// INSTEAD OF トリガを持つビューを対象にした `MERGE` を拒否する固定文言（対応しない。設計記録 D14・§11）。
@@ -391,12 +391,8 @@ impl EngineCore {
                 .map_err(|_| SqlSurfaceError::Internal {
                 detail: "trigger catalog operation failed".to_string(),
             })?;
-            let events = merge_trigger_events(stmt);
-            if defs.iter().any(|t| {
-                t.timing == crate::catalog::trigger::TriggerTiming::InsteadOf
-                    && t.level == crate::catalog::trigger::TriggerLevel::Row
-                    && events.iter().any(|e| t.events.contains(*e))
-            }) {
+            let commands = merge_commands(stmt);
+            if (defs.iter()).any(|t| commands.iter().any(|c| c.is_replaced_by(t))) {
                 return Err(SqlSurfaceError::feature_not_supported(
                     INSTEAD_OF_TARGET_UNSUPPORTED,
                 ));
@@ -647,6 +643,17 @@ impl EngineCore {
             }
             None => *stmt.statement_hash(),
         };
+        // 対象がビューなら、書く時点のビューと本文の表の権限を求める（SQL-40・Issue #4693）。文を受理したときの判定が何を
+        // 求めたかには頼らない。台帳の照合の応答より先に拒否する。
+        if let Some(v) = &schemas.target_view {
+            Self::view_write_privilege(
+                Some(write_txn),
+                ctx,
+                session,
+                crate::sql::privilege_gate::write::merge_bits(stmt),
+            )
+            .check(write_txn, &v.name)?;
+        }
         // 台帳の事前照合（SQL-79・Issue #3357）。再送は BEFORE STATEMENT の発火・元の走査・部分クエリの
         // 実体化より前に `23505`（同一文）／`22023`（別文）で拒否する（トリガ 0 回・採番なし・走査なし）。
         crate::sql::exec::precheck_insert_select_ledger(
@@ -672,8 +679,8 @@ impl EngineCore {
             }
             // INSTEAD OF の再照合（指紋はトリガを含まない）。書き込み txn の中なので、判定と書き込みの間に
             // 並行 `CREATE TRIGGER` は入らない。
-            for event in merge_trigger_events(stmt) {
-                if self.view_has_instead_of(ctx, &v.name, event, Some(write_txn))? {
+            for command in merge_commands(stmt) {
+                if self.view_has_instead_of(ctx, &v.name, command, Some(write_txn))? {
                     return Err(SqlSurfaceError::feature_not_supported(
                         INSTEAD_OF_TARGET_UNSUPPORTED,
                     ));

@@ -144,6 +144,17 @@ impl WriterGate {
     }
 }
 
+thread_local! {
+    /// このスレッドがゲートを解放した回数。
+    static RELEASES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// このスレッドがゲートを解放した回数。占有の直後の権限の判定（`sql/privilege_gate/writer_recheck.rs`）が、判定した
+/// ときの値と比べて、同じ占有のままかを見分ける。
+pub(crate) fn releases_on_this_thread() -> u64 {
+    RELEASES.get()
+}
+
 /// ゲートの保持証跡（RAII）。drop 時に解放して待機者へ通知する。
 #[derive(Debug)]
 pub struct WriterPermit {
@@ -152,6 +163,8 @@ pub struct WriterPermit {
 
 impl Drop for WriterPermit {
     fn drop(&mut self) {
+        // スレッドの終了の途中では、比べる文も残っていない。
+        let _ = RELEASES.try_with(|n| n.set(n.get().wrapping_add(1)));
         let mut guard = self.gate.state.lock().unwrap_or_else(|p| p.into_inner());
         guard.held_by = None;
         drop(guard);

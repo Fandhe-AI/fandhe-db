@@ -3,6 +3,7 @@
 //!
 //! 役割: 文の権限は解析時に判定する。占有を待つ間に `REVOKE` などが確定しても気付けるよう、ゲートが評価した要求を
 //! 文の区間（[`WriterRecheckScope`]）に置き、`Storage` が占有を取った直後に [`check_acquired`] が同じ関数で判定し直す。
+//! ビューの本文は、そのビューの所有者の権限で判定する（[`super::view_body`]。Issue #4693）。所有者相当の主体の文も対象にする。
 //! 関数の `EXECUTE`（`sql/object_privilege.rs`）と、占有の前に見た行ポリシー（`sql/policy_reads.rs`）も同じ時点で確かめる。
 //!
 //! 契約:
@@ -22,7 +23,7 @@ use std::sync::Arc;
 use redb::ReadableDatabase;
 
 use super::columns::{ColumnSpec, Want};
-use super::read::{recheck_recorded_in_txn, ReadRequirement};
+use super::read::{recheck_expanded_in_txn, ReadRequirement};
 use super::write::WriteRequirement;
 use super::Principal;
 use crate::catalog::namespace::{
@@ -39,14 +40,17 @@ use crate::sql::lexer::Token;
 use crate::sql::object_privilege::FunctionAclScope;
 use crate::sql::policy_reads::PolicyReads;
 use crate::sql::schema_privilege::check_schema_privilege_of_role;
+use crate::sql::temp_catalog::ExpandedView;
+use crate::sql::view_write_dispatch::ViewWriteCommand;
 use crate::storage::read_source::ReadSource;
+use crate::storage::writer_gate::releases_on_this_thread;
 use crate::storage::writer_use::enum_with_all;
 use crate::storage::StorageError;
 
 enum_with_all! {
     /// 占有の後に、文の区間として判定し直さない理由。
     NotNeeded {
-        /// 主体がロールに束縛されていないか、運用者権限を持つ（ACL を見ない）。
+        /// 主体がロールに束縛されていないか、所有者相当（運用者・初期ロール）で、文が表・ビューを参照しない。
         NoAclSubject,
         /// 文が、権限の要る表・列と、名前を書いた SCHEMA を持たない（`SELECT nextval('s')`・`SET` など）。`SEQUENCE` の
         /// 権限は採番の本体が判定する。
@@ -200,16 +204,20 @@ enum Source {
         demand: PreparedDemand,
         tokens: Arc<Vec<Token>>,
         parsed_relations: Arc<Vec<String>>,
+        expanded: Arc<Vec<ExpandedView>>,
     },
 }
 
-#[derive(Debug)]
-pub(super) struct Evaluated {
-    pub(super) wants: Vec<Want>,
+/// ゲートが評価した 1 文の要求。
+#[derive(Debug, Default)]
+pub(crate) struct Evaluated {
+    pub(crate) wants: Vec<Want>,
     /// 名前解決済みのトークン列（列の指定の解決と、名前を書いた SCHEMA の収集に使う）。
-    pub(super) tokens: Arc<Vec<Token>>,
+    pub(crate) tokens: Arc<Vec<Token>>,
     /// 解析が実在を確かめた relation の内部キー。
-    pub(super) parsed_relations: Vec<String>,
+    pub(crate) parsed_relations: Vec<String>,
+    /// 解析が展開したビューの定義。実行する本文を判定するために持つ（[`super::view_body`]）。
+    pub(crate) expanded: Vec<ExpandedView>,
 }
 
 /// 準備済みの文の要求の分類（`read::classify`・`write::classify_write` の結果）。
@@ -220,36 +228,34 @@ pub(crate) enum PreparedDemand {
 }
 
 impl RecordedRequirement {
-    /// ACL を見ない主体と、要求を持たない文は `None`。トークン列を全部持つのは、列をそこから集める要求があるときだけで、
-    /// ほかは SCHEMA 配下の名前だけを持つ。SCHEMA の収集は、占有を取るときまで行わない。
+    /// 未束縛の主体と、要求を持たない文は `None`。トークン列を全部持つのは、列をそこから集める要求があるときだけで、
+    /// ほかは SCHEMA 配下の名前だけを持つ。SCHEMA の収集は、占有を取るときまで行わない。所有者相当の主体は、ビューの本文の
+    /// 判定だけが残るので、トークン列を持たない。
     pub(crate) fn new(
         principal: Principal,
         tenant: &str,
-        wants: Vec<Want>,
-        tokens: Arc<Vec<Token>>,
-        parsed_relations: Vec<String>,
+        mut evaluated: Evaluated,
     ) -> Option<Self> {
-        if !principal.needs_acl_lookup() {
-            return None;
-        }
+        principal.current_role_id()?;
         let scans = |w: &Want| matches!(w.cols, ColumnSpec::Scan | ColumnSpec::ScanExcludingWrites);
-        let tokens = if wants.iter().any(scans) {
-            tokens
-        } else {
+        if !principal.needs_acl_lookup() {
+            evaluated.tokens = Arc::default();
+        } else if !evaluated.wants.iter().any(scans) {
             let in_schema = |t: &&Token| matches!(t, Token::Ident(name) if name.starts_with('#'));
-            Arc::new(tokens.iter().filter(in_schema).cloned().collect())
-        };
-        if wants.is_empty() && tokens.is_empty() {
+            evaluated.tokens = Arc::new(
+                (evaluated.tokens.iter())
+                    .filter(in_schema)
+                    .cloned()
+                    .collect(),
+            );
+        }
+        if evaluated.wants.is_empty() && evaluated.tokens.is_empty() {
             return None;
         }
         Some(Self {
             principal,
             tenant: tenant.to_string(),
-            source: Source::Evaluated(Evaluated {
-                wants,
-                tokens,
-                parsed_relations,
-            }),
+            source: Source::Evaluated(evaluated),
         })
     }
 
@@ -259,7 +265,11 @@ impl RecordedRequirement {
         tenant: &str,
         resolved_tokens: Arc<Vec<Token>>,
     ) -> Option<Self> {
-        Self::new(principal, tenant, Vec::new(), resolved_tokens, Vec::new())
+        let evaluated = Evaluated {
+            tokens: resolved_tokens,
+            ..Evaluated::default()
+        };
+        Self::new(principal, tenant, evaluated)
     }
 
     /// 準備済みの文の要求。Bind で判定したものと同じで、組み立ては占有を取った後に行う。
@@ -269,14 +279,16 @@ impl RecordedRequirement {
         demand: PreparedDemand,
         tokens: Arc<Vec<Token>>,
         parsed_relations: Arc<Vec<String>>,
+        expanded: Arc<Vec<ExpandedView>>,
     ) -> Option<Self> {
-        principal.needs_acl_lookup().then(|| Self {
+        principal.current_role_id().map(|_| Self {
             principal,
             tenant: tenant.to_string(),
             source: Source::Prepared {
                 demand,
                 tokens,
                 parsed_relations,
+                expanded,
             },
         })
     }
@@ -289,8 +301,25 @@ impl RecordedRequirement {
                 demand,
                 tokens,
                 parsed_relations,
-            } => self.check_evaluated(src, &demand.assemble(Arc::clone(tokens), parsed_relations)),
+                expanded,
+            } => self.check_evaluated(
+                src,
+                &demand.assemble(Arc::clone(tokens), parsed_relations, expanded),
+            ),
         }
+    }
+
+    /// 評価済みの要求が、`relation` に `bits` の全部を求めるか。「いずれかの列」の要求（行ロック句）は数えない。
+    /// トリガーに置き換わりうる文の要求は、`direct` のコマンドのものだけを数える（置き換わる文の判定は、表の権限を減らす）。
+    fn asks_for(&self, relation: &str, bits: u16, direct: Option<ViewWriteCommand>) -> bool {
+        let Source::Evaluated(e) = &self.source else {
+            return false;
+        };
+        let asked = (e.wants.iter())
+            .filter(|w| w.relation == relation && w.cols != ColumnSpec::Any)
+            .filter(|w| w.command.is_none() || w.command == direct)
+            .fold(0u16, |all, w| all | w.bits);
+        asked & bits == bits
     }
 
     /// 組み立てた要求（準備済みの文も組み立てる。試験用）。
@@ -302,7 +331,12 @@ impl RecordedRequirement {
                 demand,
                 tokens,
                 parsed_relations,
-            } => demand.assemble(Arc::clone(tokens), parsed_relations).wants,
+                expanded,
+            } => {
+                demand
+                    .assemble(Arc::clone(tokens), parsed_relations, expanded)
+                    .wants
+            }
         }
     }
 
@@ -314,7 +348,13 @@ impl RecordedRequirement {
         e: &Evaluated,
     ) -> Result<(), SqlSurfaceError> {
         let mut gone = None;
-        for (schema_id, key) in e.schemas() {
+        // 所有者相当の主体は、解析時と同じく `USAGE` を判定しない。
+        let schemas = if self.principal.needs_acl_lookup() {
+            e.schemas()
+        } else {
+            BTreeMap::new()
+        };
+        for (schema_id, key) in schemas {
             let verdict = check_schema_privilege_of_role(
                 self.principal.current_role_id(),
                 PRIV_USAGE,
@@ -330,13 +370,14 @@ impl RecordedRequirement {
                 other => other?,
             }
         }
-        recheck_recorded_in_txn(
+        recheck_expanded_in_txn(
             &self.principal,
             src,
             &self.tenant,
             &e.wants,
             &e.tokens,
             &e.parsed_relations,
+            &e.expanded,
         )
         .map_err(|error| e.with_relation_key(error))?;
         // `SEQUENCE` など、関係の判定が見ない名前だけが SCHEMA を指していた。
@@ -420,6 +461,8 @@ enum Decision {
 
 struct Frame {
     decision: Decision,
+    /// 要求を占有の直後に判定したときの、このスレッドの解放の回数（[`judged_since_acquired`]）。
+    judged_at: Option<u64>,
     /// 区間の中で再判定が返した拒否。
     refused: Option<SqlSurfaceError>,
     /// 区間の中で利用者の書き込みが確定したか。
@@ -450,6 +493,7 @@ impl WriterRecheckScope {
         let depth = FRAMES.with_borrow_mut(|f| {
             f.push(Frame {
                 decision: Decision::default(),
+                judged_at: None,
                 refused: None,
                 committed: false,
                 only_reads: false,
@@ -493,7 +537,10 @@ impl WriterRecheckScope {
             AfterWriter::Check(r) => Decision::Check(Rc::new(r)),
             AfterWriter::NotNeeded(_) => Decision::NotNeeded,
         };
-        self.with_frame(|f| f.decision = decision);
+        self.with_frame(|f| {
+            f.decision = decision;
+            f.judged_at = None;
+        });
     }
 
     /// `parsed` が行を書かない読み取りなら、行ポリシーを控えない区間にする。
@@ -564,7 +611,34 @@ pub(crate) fn check_acquired(db: &redb::Database) -> Result<(), StorageError> {
     policies
         .iter()
         .try_for_each(|noted| noted.recheck_in_txn(&src))
-        .map_err(refuse)
+        .map_err(refuse)?;
+    let now = Some(releases_on_this_thread());
+    FRAMES.with_borrow_mut(|f| f.iter_mut().for_each(|x| x.judged_at = now));
+    Ok(())
+}
+
+/// `principal` が `relation` に求める `bits`（表単位）を、いま持っている占有を取った直後に、実行中の文の要求として判定
+/// したか。占有を手放していないので、その占有で開いた write txn の始まりの状態で判定し直しても同じ結果になる。ビューへの
+/// 書き込み（`sql/view_write_scope.rs`）が、同じ判定を 2 回しないために使う。
+/// - 偽なら、呼び出し元が自分で判定する（要求を決めていない文・求める権限が足りない要求・準備済みの文・占有を取り直した後）
+pub(super) fn judged_since_acquired(
+    principal: &Principal,
+    tenant: &str,
+    relation: &str,
+    bits: u16,
+    direct: Option<ViewWriteCommand>,
+) -> bool {
+    FRAMES.with_borrow(|frames| {
+        frames.last().is_some_and(|f| match &f.decision {
+            Decision::Check(r) => {
+                f.judged_at == Some(releases_on_this_thread())
+                    && r.principal == *principal
+                    && r.tenant == tenant
+                    && r.asks_for(relation, bits, direct)
+            }
+            Decision::Undecided | Decision::NotNeeded => false,
+        })
+    })
 }
 
 /// 実行中の文が、確定済みのスナップショット `src` から表 `table` の行ポリシーを見たことを控える。占有を取った後の

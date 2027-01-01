@@ -57,7 +57,7 @@
 | DELETE | 表単位の DELETE。WHERE・RETURNING で読む列に SELECT |
 | ON CONFLICT | 衝突対象の列と `DO UPDATE` の SET・条件で読む列に、上記と同じ組み合わせを要求する |
 | COPY | 列リストがあればその列、省略時は全列。TO は SELECT、FROM は INSERT |
-| ビュー・matview | 利用者にはビュー自身の表単位 SELECT だけを判定する。基底表はビュー所有者の権限で読む扱い（§12 と同じ）。ビューへの列 `GRANT` は J10 の `0A000` のまま |
+| ビュー・matview | 利用者にはビュー自身の表単位 SELECT だけを判定する。基底表はビューの所有者の権限で判定する（§12 と同じ。[privilege-check-paths.md](privilege-check-paths.md)「ビューの本文の権限」）。ビューへの列 `GRANT` は J10 の `0A000` のまま |
 | §17 の PostgreSQL より厳しい箇所 | 式の SET・`id` 一致形などで SELECT を要求する箇所は、#2083 で列単位へ精密化するか判断する。未定の間は厳しい側（全列）とする |
 
 ### C3. 統合方式（第 2 の判定系を作らない）

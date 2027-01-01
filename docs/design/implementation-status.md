@@ -5206,6 +5206,17 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 記録先: [identifier-case-folding.md](identifier-case-folding.md) §9。根拠テストは `core/case_only_names_tests.rs`。
 - 依存・`unsafe`・公開 API・保存形式・CI の変更なし。
 
+## Issue #4693: ビューの本文の表の権限を、参照の時点のビューの所有者で判定する（SQL-40・RLS-12 ポインタ）
+
+- 判定を `sql/privilege_gate/view_body.rs` の 1 か所に置き、ACL の判定点（`evaluate_in_txn`）と `LOCK TABLE` から呼ぶ。
+- ACL を引かない主体（初期ロール・運用者）も、ビューの本文だけは判定する。
+- 権限ゲートの対象外の `CREATE TABLE AS`・`CREATE MATERIALIZED VIEW`・`REFRESH MATERIALIZED VIEW` は、行を読む前に同じ関数を呼ぶ。
+- ビューへの書き込みは、実際に書くトランザクションの中でも同じ判定を通す（`core.rs` の `run_view_write`・`core/merge_exec.rs`）。
+- 占有の後の再判定（Issue #4675）の要求にも本文の判定を含め、占有を待つ間に変わった所有者・所有者の権限を反映する。
+- 所有者の記録が無いビューは、本文が直接読む物を判定しない。その内側の、所有者のあるビューからは判定する。
+- 規則・PG17 との差・試験は [privilege-check-paths.md](privilege-check-paths.md)「ビューの本文の権限」。
+- 依存・`unsafe`・公開 API・保存形式の変更なし。
+
 ## Issue #4354: DDL の後の `SET ROLE`・`RESET ROLE`（SQL-80・SQL-39・SQL-40・RLS-12 ポインタ。親 #3533）
 
 - DDL を積んだ Tx で `SET ROLE`・`RESET ROLE` を受理する。名前とメンバーシップは共有 write txn から引き、判定はセッションロールからの `SET` オプション付きの付与だけ。

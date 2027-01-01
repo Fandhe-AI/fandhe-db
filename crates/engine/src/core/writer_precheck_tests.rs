@@ -75,6 +75,7 @@ fn world(core: &EngineCore) {
 }
 
 mod objects;
+mod view_owners;
 
 /// 文を流す経路。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,6 +125,20 @@ impl Race<'_> {
         SessionState,
         Arc<AtomicUsize>,
     ) {
+        self.start_as(bound(2, false), changes)
+    }
+
+    /// [`Self::start`] の、`act` の代わりに `s` を使う版。
+    fn start_as(
+        &self,
+        mut s: SessionState,
+        changes: &[&str],
+    ) -> (
+        Arc<EngineCore>,
+        CleanupGuard,
+        SessionState,
+        Arc<AtomicUsize>,
+    ) {
         let (core, guard) = new_core_with(self.label, None);
         let core = Arc::new(core);
         world(&core);
@@ -135,7 +150,6 @@ impl Race<'_> {
             core.execute_sql_in_session(&ctx("alice"), &mut op, sql)
                 .unwrap_or_else(|e| panic!("{sql}: {e}"));
         }
-        let mut s = bound(2, false);
         for sql in self.before {
             core.execute_sql_in_session(&ctx("alice"), &mut s, sql)
                 .unwrap_or_else(|e| panic!("{sql}: {e}"));
