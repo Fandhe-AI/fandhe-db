@@ -58,7 +58,7 @@ fn principal(who: Who) -> SessionState {
 }
 
 fn world_for(label: &str, who: Who, ddl_committed: bool) -> World {
-    let w = world(label);
+    let w = world_without_roles(label);
     let mut op = operator("alice");
     auto(&w, "alice", &mut op, CREATE);
     auto(

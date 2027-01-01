@@ -972,7 +972,10 @@ fn the_insert_privilege_is_required_for_a_merge_with_an_insert_clause() {
     let (core, _g) = new_core("sql79n-priv");
     let operator = |sql: &str| {
         let mut op = SessionState::default();
-        op.bind_role_ids(1, 1);
+        // `CREATE ROLE` は束縛なしで流す（束縛するロール ID 1 がその文で作られる）。
+        if !sql.starts_with("CREATE ROLE") {
+            op.bind_role_ids(1, 1);
+        }
         op.allow_ddl();
         core.execute_sql_in_session(&ctx(), &mut op, sql)
             .unwrap_or_else(|e| panic!("{sql}: {e}"));

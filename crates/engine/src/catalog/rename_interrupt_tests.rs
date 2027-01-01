@@ -855,7 +855,11 @@ mod stride_sites {
             core.execute_sql_in_session(&ctx(), &mut operator(), sql)
                 .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
         };
-        run("CREATE ROLE alice");
+        // `operator` が束縛するロール（ID 1）は、束縛しないセッションで作る。
+        let mut unbound = SessionState::default();
+        unbound.allow_ddl();
+        core.execute_sql_in_session(&ctx(), &mut unbound, "CREATE ROLE alice")
+            .expect("CREATE ROLE alice");
         run("CREATE ROLE bob");
         // 所有者・SEQUENCE の所有者・UNIQUE・主キーを持つ親表。
         run("CREATE TABLE t (id BIGINT PRIMARY KEY, body TEXT UNIQUE, n SERIAL)");

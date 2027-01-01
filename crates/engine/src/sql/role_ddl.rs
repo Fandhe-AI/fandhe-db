@@ -19,9 +19,11 @@
 //! - テナント境界（P0）: scope は呼び出し元が渡す検証済みの `tenant_id` だけ。他テナントのロールは
 //!   不在と同じ経路・同じ `42704`。エラー文言は固定で内部 ID・tenant_id・依存元・パスワードを含めない。
 
+use redb::ReadableDatabase;
+
 use crate::catalog::role::membership_apply::{MembershipChangeError, NewRoleMemberships};
 use crate::catalog::role::{
-    resolve_settable_role_in_txn, DropRolesError, RoleDef, SetRoleResolution,
+    resolve_settable_role_in_txn, role_exists_in_txn, DropRolesError, RoleDef, SetRoleResolution,
     ROLE_ALREADY_EXISTS_MESSAGE, ROLE_HAS_DEPENDENTS_MESSAGE, ROLE_IN_SESSION_USE_MESSAGE,
     ROLE_NOT_FOUND_MESSAGE,
 };
@@ -34,6 +36,7 @@ use crate::sql::allowlist::{
     ValidatedCreateRole, ValidatedDropRole, ValidatedSetRole,
 };
 use crate::sql::mode::SessionState;
+use crate::storage::read_source::ReadSource;
 use crate::storage::Storage;
 
 /// パスワード（平文または検証子文字列）の最大バイト数。超過は `22023`。
@@ -380,9 +383,9 @@ pub(crate) fn execute_alter_role_in(
 /// 自テナントのカタログで名前解決（不在・他テナントのみは同じ `42704`）→ 認可（`42501`）→ 代入。
 /// 失敗した `SET ROLE` はセッションを変えない。`SessionState` を書き換えるのは認可後の 1 か所だけ。
 ///
-/// `writer` は明示 Tx が占有中の共有 write txn（Issue #4354）。`Some` なら名前とメンバーシップをそこから引き、
-/// 同じ Tx で作成・改名・削除・付与・剥奪した結果で判定する（確定済みカタログを読まない）。`None` は
-/// 自動コミットと、占有をまだ持たない Tx（自分の変更が無いので確定済みが現在の状態）。
+/// `writer` はロールの定義を変えた明示 Tx の write txn（`SessionTransaction::role_catalog_writer`）。`Some` なら
+/// 同じ Tx の作成・改名・削除・付与・剥奪の結果で判定し、`None` は確定済みを引く。
+/// 名前を引く前にセッションロールの実在を確かめ、無ければ名前の有無に依らず `42501`。
 pub(crate) fn execute_set_role(
     storage: &Storage,
     writer: Option<&redb::WriteTransaction>,
@@ -399,13 +402,26 @@ pub(crate) fn execute_set_role(
             let Some(session_role) = session.session_role_id() else {
                 return Err(SqlSurfaceError::InsufficientPrivilege);
             };
+            // 実在の確認と名前の解決は、1 つの読み取り元で行う。
+            let hint = session.session_user();
             let resolution = match writer {
                 Some(write_txn) => {
-                    resolve_settable_role_in_txn(write_txn, tenant_id, session_role, name)
+                    resolve_for_session_role(write_txn, tenant_id, session_role, hint, name)
                 }
-                None => storage.resolve_settable_role(tenant_id, session_role, name),
+                None => {
+                    let src = storage
+                        .db()
+                        .begin_read()
+                        .map_err(|_| SqlSurfaceError::Internal {
+                            detail: "could not verify the current role".to_string(),
+                        })?;
+                    resolve_for_session_role(&src, tenant_id, session_role, hint, name)
+                }
             };
-            match resolution.map_err(|e| map_role_error(e, name))? {
+            let Some(resolution) = resolution.map_err(|e| map_role_error(e, name))? else {
+                return Err(SqlSurfaceError::InsufficientPrivilege);
+            };
+            match resolution {
                 SetRoleResolution::NotFound => {
                     Err(SqlSurfaceError::UndefinedRole { name: name.clone() })
                 }
@@ -417,6 +433,20 @@ pub(crate) fn execute_set_role(
             }
         }
     }
+}
+
+/// `SET ROLE` の名前解決。セッションロールが `src` に無ければ、名前を引かず `None`。
+fn resolve_for_session_role<R: ReadSource>(
+    src: &R,
+    tenant: &str,
+    session_role: u64,
+    session_role_hint: Option<&str>,
+    name: &str,
+) -> Result<Option<SetRoleResolution>, CatalogError> {
+    if !role_exists_in_txn(src, tenant, session_role, session_role_hint)? {
+        return Ok(None);
+    }
+    resolve_settable_role_in_txn(src, tenant, session_role, name).map(Some)
 }
 
 /// ロールカタログの失敗を SQL 表層の契約へ写像する（同名の既存 `42710`・ロール不在 `42704`・使用中の改名 `0A000`・依存あり

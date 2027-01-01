@@ -798,7 +798,9 @@ fn object_followers_after_the_switch_match_the_committed_oracle() {
             .enumerate()
         {
             let observe = |target: bool| -> Vec<String> {
-                let w = crate::sql3743_common::world(&format!("sql4354-obj-{name}-{i}-{target}"));
+                let w = crate::sql3743_common::world_without_roles(&format!(
+                    "sql4354-obj-{name}-{i}-{target}"
+                ));
                 let core = &w.core;
                 let mut op = crate::sql3743_common::operator("alice");
                 for role in ["ra", "rb"] {

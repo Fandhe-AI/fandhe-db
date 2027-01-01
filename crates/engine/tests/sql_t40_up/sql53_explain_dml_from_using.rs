@@ -521,7 +521,10 @@ fn privileges_match_the_non_explain_statement() {
     };
     let operator = |sql: &str| {
         let mut op = SessionState::default();
-        op.bind_role_ids(1, 1);
+        // `CREATE ROLE` は束縛なしで流す（束縛するロール ID 1 がその文で作られる）。
+        if !sql.starts_with("CREATE ROLE") {
+            op.bind_role_ids(1, 1);
+        }
         op.allow_ddl();
         core.execute_sql_in_session(&tctx(), &mut op, sql)
             .unwrap_or_else(|e| panic!("{sql}: {e}"));

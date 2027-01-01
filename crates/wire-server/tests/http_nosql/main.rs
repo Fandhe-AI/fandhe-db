@@ -77,4 +77,5 @@ mod rls12_nosql_read_targets;
 mod rls13_nosql_policy;
 mod rls13_nosql_policy_nonleak;
 mod sql40_http_write_privileges;
+mod sql4713_dropped_session_role;
 mod table23_nosql_pk_row_address;

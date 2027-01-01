@@ -784,9 +784,11 @@ impl EngineCore {
         use crate::sql::transaction::TransactionStatus;
         // Issue #4354: データの受信中に現在ロールが削除されうるので、確定の前にもう一度確かめる。
         if txn.status() != TransactionStatus::Failed {
-            if let Err(e) =
-                self.require_switched_role_exists(Some(ctx.tenant_id()), session, txn.write_txn())
-            {
+            if let Err(e) = self.require_switched_role_exists(
+                Some(ctx.tenant_id()),
+                session,
+                txn.role_catalog_writer(),
+            ) {
                 txn.fail_for(&e);
                 return Err(e);
             }
@@ -889,6 +891,9 @@ impl EngineCore {
             batch,
             // 一時表へのトリガは定義時に `0A000` のため発火対象が無い（通過証なし）。
             None,
+            // 一時コアの束縛はロールを持たない。権限は一時 DB の write txn で判定する。
+            false,
+            true,
         )?;
         store.enforce_budget(write_txn)?;
         store.commit(gated)?;
@@ -919,6 +924,9 @@ impl EngineCore {
             batch,
             // 一時表へのトリガは定義時に `0A000` のため発火対象が無い（通過証なし）。
             None,
+            // 一時コアの束縛はロールを持たない。権限は一時 DB の write txn で判定する。
+            false,
+            true,
         )?;
         store.enforce_budget(write_txn)?;
         Ok(outcome)
@@ -1360,6 +1368,9 @@ impl EngineCore {
     /// writer 取得前のトランザクションでは、永続側の再 parse（検証・ビュー展開）を `BEGIN` 時点の
     /// スナップショットのカタログで行い、簡易クエリ経路と検証の参照時点を揃える。
     /// - 権限: 主体を受ける入口として表・列の ACL を検査する（`docs/design/privilege-check-paths.md` 「実行入口の責務」）。
+    /// - 前提: `Failed` の Tx では束縛ロールを確かめず、この入口は `25P02` も返さない。`wire-server` は `ROLLBACK`・
+    ///   `ROLLBACK TO`（と空文）を除き、呼ぶ前に `25P02` にする。組み込み利用も同じ順にする（ロールが削除済み
+    ///   でも解析の結果が返る）。
     pub fn bind_prepared_in_txn(
         &self,
         session: &SessionState,
@@ -1375,6 +1386,9 @@ impl EngineCore {
     /// 検査・束縛・関係の同一性・portal の保持が同じ 1 回の解決結果を見る（refresh を 2 回挟むと、その間に別接続が
     /// path 前方へ同名の関係を作った場合に、同一性検査の対象と実際の束縛先が食い違う）。
     /// - 権限: 主体を受ける入口として表・列の ACL を検査する（`docs/design/privilege-check-paths.md` 「実行入口の責務」）。
+    /// - 前提: `Failed` の Tx では束縛ロールを確かめず、この入口は `25P02` も返さない。`wire-server` は `ROLLBACK`・
+    ///   `ROLLBACK TO`（と空文）を除き、呼ぶ前に `25P02` にする。組み込み利用も同じ順にする（ロールが削除済み
+    ///   でも解析の結果が返る）。
     pub fn bind_refreshed_in_txn(
         &self,
         session: &SessionState,
@@ -1554,6 +1568,9 @@ impl EngineCore {
     /// DDL を積んでいない Tx・自動コミットでは従来の入口と同じ（版は `None`）。一時表の経路の文は版を刻まない
     /// （版は常に `None`）。そのため DDL 済みの Tx の Execute は版の不一致として閉じる。例外は一時コアだけで完結する文
     /// （[`is_self_contained_temp`]）と一時表の結合 DML で、版を照合せず受理する。
+    /// - 前提: `Failed` の Tx では束縛ロールを確かめず、この入口は `25P02` も返さない。`wire-server` は `ROLLBACK`・
+    ///   `ROLLBACK TO`（と空文）を除き、呼ぶ前に `25P02` にする。組み込み利用も同じ順にする（ロールが削除済み
+    ///   でも解析の結果が返る）。
     pub fn parse_sql_prepared_with_declared_in_txn(
         &self,
         session: &SessionState,
@@ -1572,7 +1589,7 @@ impl EngineCore {
                 self.mask_error_for_dropped_role(
                     session.resolution_tenant(),
                     session,
-                    txn.write_txn(),
+                    txn.role_catalog_writer(),
                     e,
                 )
             })

@@ -148,6 +148,8 @@ mod cte_join_budget_tests;
 #[cfg(test)]
 mod deferred_writer_tests;
 #[cfg(test)]
+mod dropped_session_role_tests;
+#[cfg(test)]
 mod oid_ledger_backfill_tests;
 #[cfg(test)]
 mod oid_ledger_ddl_tests;
@@ -5811,6 +5813,13 @@ impl EngineCore {
         txn: &crate::sql::transaction::SessionTransaction<'_>,
         parsed: &ParsedSql,
     ) -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
+        // 削除されたロールの文には占有を取らせない。
+        self.require_switched_role_for(
+            parsed,
+            session.resolution_tenant(),
+            session,
+            txn.role_catalog_writer(),
+        )?;
         let read_only = self.storage.is_read_replica()
             || txn.autocommit_access_mode(session)
                 == crate::sql::transaction::TxnAccessMode::ReadOnly;
@@ -7315,6 +7324,8 @@ impl EngineCore {
         session: &crate::sql::mode::SessionState,
         table: &str,
     ) -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
+        // ACL を見ない主体（運用者権限など）も通るよう、表の権限の判定より前に確かめる。
+        self.require_session_role_exists(ctx, session)?;
         crate::sql::privilege_gate::read::require_table_select(
             &self.storage,
             ctx.tenant_id(),
@@ -7323,44 +7334,53 @@ impl EngineCore {
         )
     }
 
-    /// `SET ROLE` で切り替え中のセッションの現在ロールが、テナントに実在することを確かめる（Issue #4354。
-    /// SQL-39・SQL-40 のポインタ）。実行・Parse・Describe・`COPY` の各入口が文を進める前に呼ぶ。
+    /// セッションに束縛されたロール（現在ロールと、`SET ROLE` 中はセッションロール）が、テナントに実在することを
+    /// 確かめる（SQL-39・RLS-12 のポインタ。Issue #4354・#4713）。名前の `switched` は #4354 由来で、束縛した
+    /// 全セッションが対象。実行・Parse・Describe・`COPY`・bound API の各入口が文を進める前に呼ぶ。
     ///
-    /// 別のセッションの `DROP ROLE` はセッションが覚えた内部 ID を変えず、権限の判定はロールの実在を見ずに
-    /// PUBLIC の付与を合算するため、ここで拒否する。
-    ///
-    /// `writer` は明示 Tx が占有中の共有 write txn（同じ Tx で作成・削除したロールを反映する）。`None` は最新の
-    /// 確定済み（占有の後の確かめは、文の区間が持つ [`StatementRole`] で行う）。不在は固定文言の `42501`、
-    /// 読み取りの失敗は `XX000`（どちらも拒否。対象の名前・ID・テナントを含めない）。
+    /// 別のセッションの `DROP ROLE` はセッションが覚えた ID と権限を変えないため、ここで拒否する。
+    /// - `writer`: 明示 Tx が占有中の共有 write txn。`None` は最新の確定済み。
+    /// - エラー: 不在は固定文言の `42501`、読み取りの失敗は `XX000`（名前・ID・テナントを含めない）。
     fn require_switched_role_exists(
         &self,
         tenant: Option<&str>,
         session: &crate::sql::mode::SessionState,
         writer: Option<&redb::WriteTransaction>,
     ) -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
-        use crate::sql::allowlist::SqlSurfaceError;
         let role = self.statement_role(tenant, session)?;
         if role.is_unswitched() {
             return Ok(());
         }
         match writer {
             Some(write_txn) => role.check(write_txn),
-            None => {
-                let src =
-                    self.storage
-                        .db()
-                        .begin_read()
-                        .map_err(|_| SqlSurfaceError::Internal {
-                            detail: "could not verify the current role".to_string(),
-                        })?;
-                role.check(&src)
-            }
+            None => role.check(&self.role_check_snapshot()?),
         }
     }
 
-    /// 文の区間と実在確認に使う現在ロール。切り替えていないセッション（現在ロールが未束縛かセッションのロールと同じ）
-    /// は何も確かめない値になる。一時コア（`session_owned_storage`）はロールのカタログを持たず、呼び出し元の永続コアが
-    /// 先に確かめる。テナントが決まらないのに切り替え中なら判定できないので `42501`。
+    /// ロールの実在確認に使う最新の確定済みスナップショット。開けなければ `XX000`。
+    fn role_check_snapshot(
+        &self,
+    ) -> Result<redb::ReadTransaction, crate::sql::allowlist::SqlSurfaceError> {
+        self.storage.db().begin_read().map_err(|_| {
+            crate::sql::allowlist::SqlSurfaceError::Internal {
+                detail: "could not verify the current role".to_string(),
+            }
+        })
+    }
+
+    /// 表層が engine の実行入口より前にカタログを引くとき（HTTP の表の事前判定）、その前に呼ぶ実在確認。
+    /// ロールに束縛しないセッションは何もしない。不在は `42501`、読み取りの失敗は `XX000`。
+    pub fn require_session_role_exists(
+        &self,
+        ctx: &PolicyContext,
+        session: &crate::sql::mode::SessionState,
+    ) -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
+        self.require_switched_role_exists(Some(ctx.tenant_id()), session, None)
+    }
+
+    /// 文の区間と実在確認に使う束縛ロール。ロールに束縛しないセッションは何も確かめない値になる。一時コア
+    /// （`session_owned_storage`）はロールのカタログを持たず、呼び出し元の永続コアが先に確かめる。テナントが
+    /// 決まらないのに束縛しているなら判定できないので `42501`。
     fn statement_role(
         &self,
         tenant: Option<&str>,
@@ -7369,15 +7389,19 @@ impl EngineCore {
         let Some(current) = session.current_role_id() else {
             return Ok(StatementRole::of(None));
         };
-        if session.session_role_id() == Some(current) || self.session_owned_storage {
+        if self.session_owned_storage {
             return Ok(StatementRole::of(None));
         }
         let tenant = tenant.ok_or(crate::sql::allowlist::SqlSurfaceError::InsufficientPrivilege)?;
-        Ok(StatementRole::of(Some(SwitchedRole::new(
-            tenant,
-            current,
-            session.current_role_name(),
-        ))))
+        // セッションロールの名前の手掛かりは認証時の `session_user`。改名後は ID の走査で見つける。
+        let role = match session.session_role_id() {
+            Some(session_role) if session_role != current => {
+                SwitchedRole::new(tenant, current, session.current_role_name())
+                    .with_session(session_role, session.session_user())
+            }
+            _ => SwitchedRole::new(tenant, current, session.session_user()),
+        };
+        Ok(StatementRole::of(Some(role)))
     }
 
     /// [`Self::require_switched_role_exists`] を解析済みの文へ適用する。`SET ROLE`・`RESET ROLE`・`DISCARD ALL` と
@@ -7401,8 +7425,8 @@ impl EngineCore {
         self.require_switched_role_exists(tenant, session, writer)
     }
 
-    /// 解析に失敗した文でも、削除された現在ロールには解析の誤り（表・列の有無が分かる）を返さない（Issue #4354）。
-    /// 構文の誤りはそのまま返す。
+    /// 解析に失敗した文でも、削除されたロールには解析の誤り（表・列の有無が分かる）を返さない（Issue #4354・#4713）。
+    /// 構文の誤りをそのまま返すのは、`SET ROLE` の切り替え先だけが削除された場合に限る。
     fn mask_error_for_dropped_role(
         &self,
         tenant: Option<&str>,
@@ -7410,13 +7434,29 @@ impl EngineCore {
         writer: Option<&redb::WriteTransaction>,
         error: crate::sql::allowlist::SqlSurfaceError,
     ) -> crate::sql::allowlist::SqlSurfaceError {
-        if error.wire_code() == "42601" {
-            return error;
-        }
         match self.require_switched_role_exists(tenant, session, writer) {
             Ok(()) => error,
+            Err(_)
+                if error.wire_code() == "42601"
+                    && self.only_switched_role_is_gone(tenant, session) =>
+            {
+                error
+            }
             Err(denied) => denied,
         }
+    }
+
+    /// `SET ROLE` の切り替え先だけが削除され、セッションロールは実在するか。判定できなければ偽。
+    /// セッションロールは認証時のものなので、確定済みだけを読む。
+    fn only_switched_role_is_gone(
+        &self,
+        tenant: Option<&str>,
+        session: &crate::sql::mode::SessionState,
+    ) -> bool {
+        self.statement_role(tenant, session).is_ok_and(|role| {
+            self.role_check_snapshot()
+                .is_ok_and(|src| role.only_switched_role_is_gone(&src))
+        })
     }
 
     /// [`Self::require_switched_role_for`] の、拡張クエリの各段が使う Tx 版。`Failed` の Tx は
@@ -7434,7 +7474,7 @@ impl EngineCore {
             parsed,
             session.resolution_tenant(),
             session,
-            txn.write_txn(),
+            txn.role_catalog_writer(),
         )
     }
 
@@ -7895,10 +7935,13 @@ impl EngineCore {
     ///   決めずに占有を取ると `XX000` で拒否される。書き込みの結果は、戻り値の `finish` に通して返す
     fn begin_bound_write(
         &self,
+        ctx: &PolicyContext,
         session: &crate::sql::mode::SessionState,
     ) -> Result<WriterRecheckScope, crate::sql::allowlist::SqlSurfaceError> {
         self.reject_if_read_only(session)?;
-        let role = self.statement_role(session.resolution_tenant(), session)?;
+        // 表の解決より先に確かめる（表の有無を返さない）。
+        self.require_session_role_exists(ctx, session)?;
+        let role = self.statement_role(Some(ctx.tenant_id()), session)?;
         Ok(WriterRecheckScope::enter(role))
     }
 
@@ -9200,6 +9243,9 @@ impl EngineCore {
     /// [`Self::refresh_prepared_snap`] の明示トランザクション対応版（拡張クエリの Bind・Describe(S)。wire-server が
     /// 文を引いた直後に 1 度呼び、返った文を関係の同一性・Bind・portal の保持に一貫して使う。Issue #3197）。
     /// 解決が変わらなければ同じ `Arc` を返す（`Arc::ptr_eq` で判定できる）。
+    /// - 前提: `Failed` の Tx では束縛ロールを確かめず、この入口は `25P02` も返さない。`wire-server` は `ROLLBACK`・
+    ///   `ROLLBACK TO`（と空文）を除き、呼ぶ前に `25P02` にする。組み込み利用も同じ順にする（ロールが削除済み
+    ///   でも解析の結果が返る）。
     pub fn refresh_prepared_in_txn(
         &self,
         session: &crate::sql::mode::SessionState,
@@ -14845,7 +14891,7 @@ impl EngineCore {
                     let e = self.mask_error_for_dropped_role(
                         Some(ctx.tenant_id()),
                         session,
-                        txn.write_txn(),
+                        txn.role_catalog_writer(),
                         e,
                     );
                     // 点照会の読み取り失敗（`XX000`）は復帰不可に倒す（走査を `enter` で行っていた時と同じ。Issue #3633）。
@@ -15090,7 +15136,7 @@ impl EngineCore {
                 parsed,
                 Some(ctx.tenant_id()),
                 session,
-                txn.write_txn(),
+                txn.role_catalog_writer(),
             )?;
         }
 
@@ -15671,19 +15717,18 @@ impl EngineCore {
                 txn.report_ddl_wait(result)
             }
             // SQL-39（Issue #1963）: `SET ROLE`／`RESET ROLE` はセッション変数だけを変えるため明示 Tx 内でも
-            // 実行できる（`session_at_begin` の復元により ROLLBACK・abort で元に戻る）。占有中の Tx は同じ Tx で
-            // 変えたロール・メンバーシップを write txn から引く（Issue #4354）。DDL を積んだ Tx は必ず占有中で、
-            // そうでなければ確定済みへ落とさず内部エラーにする（fail-closed）。
+            // 実行できる（`session_at_begin` の復元により ROLLBACK・abort で元に戻る）。ロール・メンバーシップを
+            // 変えた Tx は write txn から引く（Issue #4354）。DDL を積んだのに占有が無ければ内部エラー（fail-closed）。
             ParsedSql::SetRole(stmt) => {
-                let writer = txn.write_txn();
-                if writer.is_none() && txn.has_ddl() {
+                if txn.write_txn().is_none() && txn.has_ddl() {
                     return Err(SqlSurfaceError::Internal {
                         detail: "internal error".to_string(),
                     });
                 }
                 crate::sql::role_ddl::execute_set_role(
                     &self.storage,
-                    writer,
+                    // ロールの定義を変えていない Tx は確定済みを引く（write txn で表を開くと `SAVEPOINT` へ戻れない）。
+                    txn.role_catalog_writer(),
                     ctx.tenant_id(),
                     session,
                     stmt,
@@ -16816,6 +16861,9 @@ impl EngineCore {
     /// [`Self::describe_prepared_in_session`] の明示トランザクション対応版（拡張クエリの Describe 'S' が
     /// パラメータ付きの文に対して呼ぶ。Issue #2403）。writer 取得前は `BEGIN` 時点のスナップショットで
     /// 結果列を決め、Bind・Execute と読み取り源を揃える。
+    /// - 前提: `Failed` の Tx では束縛ロールを確かめず、この入口は `25P02` も返さない。`wire-server` は `ROLLBACK`・
+    ///   `ROLLBACK TO`（と空文）を除き、呼ぶ前に `25P02` にする。組み込み利用も同じ順にする（ロールが削除済み
+    ///   でも解析の結果が返る）。
     pub fn describe_prepared_in_txn(
         &self,
         session: &crate::sql::mode::SessionState,
@@ -23684,7 +23732,7 @@ impl EngineCore {
             crate::sql::allowlist::SqlSurfaceError,
         >,
     {
-        let recheck = self.begin_bound_write(session)?;
+        let recheck = self.begin_bound_write(ctx, session)?;
         let result = self.execute_bound_insert_with_target(
             crate::tenant::WriteTarget::Autocommit(&self.storage),
             ctx,
@@ -23729,7 +23777,7 @@ impl EngineCore {
             crate::sql::allowlist::SqlSurfaceError,
         >,
     {
-        let recheck = self.begin_bound_write(session)?;
+        let recheck = self.begin_bound_write(ctx, session)?;
         // 束縛クロージャで得た投影を、書き込みクロージャへ受け渡す（両者は同時に生存するため RefCell）。
         let projected: std::cell::RefCell<Option<Vec<crate::sql::parser::ProjectedColumn>>> =
             std::cell::RefCell::new(None);
@@ -23992,7 +24040,7 @@ impl EngineCore {
             crate::sql::allowlist::SqlSurfaceError,
         >,
     {
-        let recheck = self.begin_bound_write(session)?;
+        let recheck = self.begin_bound_write(ctx, session)?;
         // 生成列（TABLE-50・Issue #3329）: NoSQL・COPY の公開入口も SQL 表層と同じ計算点へ結線する。
         let _generated_scope = crate::sql::generated_column::GeneratedComputeScope::enter(table);
         use crate::sql::allowlist::SqlSurfaceError;
@@ -24500,9 +24548,11 @@ impl EngineCore {
         );
         // Issue #4354: 切り替え中の現在ロールの実在を確かめる。`Failed` は後段の `25P02` を優先する。
         if txn.status() != crate::sql::transaction::TransactionStatus::Failed {
-            if let Err(e) =
-                self.require_switched_role_exists(Some(ctx.tenant_id()), session, txn.write_txn())
-            {
+            if let Err(e) = self.require_switched_role_exists(
+                Some(ctx.tenant_id()),
+                session,
+                txn.role_catalog_writer(),
+            ) {
                 txn.fail_for(&e);
                 return Err(e);
             }
@@ -24947,6 +24997,8 @@ impl EngineCore {
             ctx,
             batch,
             triggers,
+            false,
+            false,
         )
         .map_err(|e| self.scrub_error(ctx, e))
     }
@@ -25035,6 +25087,8 @@ impl EngineCore {
                                     ctx,
                                     batch,
                                     triggers,
+                                    txn.role_catalog_writer().is_some(),
+                                    txn.has_ddl(),
                                 ),
                                 None => Err(crate::sql::allowlist::SqlSurfaceError::Internal {
                                     detail: "internal error".to_string(),
@@ -25121,6 +25175,10 @@ impl EngineCore {
         ctx: &PolicyContext,
         batch: crate::sql::copy::CopyInBatch,
         triggers: Option<&crate::trigger::TriggerRuntime<'_>>,
+        // 明示 Tx がロールの定義を変えたか（実在確認を write txn で行う。他は確定済みを読む）。
+        roles_changed_in_tx: bool,
+        // 権限の判定を write txn で行うか（明示 Tx が DDL を積んだ。他は確定済みを読む）。
+        ddl_in_tx: bool,
     ) -> Result<crate::sql::exec::InsertOutcome, crate::sql::allowlist::SqlSurfaceError> {
         let crate::sql::copy::CopyInBatch {
             table,
@@ -25155,13 +25213,26 @@ impl EngineCore {
         match &target {
             crate::tenant::WriteTarget::InTxn(w) => {
                 if let Some(recheck) = &privilege_recheck {
-                    recheck
-                        .check_named_in_txn(*w, std::slice::from_ref(&table))
-                        .map_err(|()| {
-                            crate::sql::allowlist::SqlSurfaceError::RelationPermissionDenied
-                        })?;
+                    let denied =
+                        || crate::sql::allowlist::SqlSurfaceError::RelationPermissionDenied;
+                    let tables = std::slice::from_ref(&table);
+                    // 同じ Tx の付与・剥奪・作成した表は write txn だけが持つ。DDL が無ければ確定済みを読む
+                    // （write txn で表を開くと `SAVEPOINT` へ戻れなくなる）。同じ Tx の `CREATE FUNCTION` は `ddl_in_tx` を
+                    // 立てないが、この判定は関数の権限を見ない（関数の拒否集合をまだ張っていない）ので足りる。
+                    let checked = if ddl_in_tx {
+                        recheck.check_named_in_txn(*w, tables)
+                    } else {
+                        let _not_a_statement_read = crate::sql::read_set::SuspendGuard::enter();
+                        let src = self.begin_read_txn().map_err(|_| denied())?;
+                        recheck.check_named_in_txn(&src, tables)
+                    };
+                    checked.map_err(|()| denied())?;
                 }
-                role.check(*w)?;
+                if roles_changed_in_tx {
+                    role.check(*w)?;
+                } else if !role.is_unswitched() {
+                    role.check(&self.role_check_snapshot()?)?;
+                }
                 recheck_scope.decide(AfterWriter::NotNeeded(NotNeeded::WriterHeld));
             }
             crate::tenant::WriteTarget::Autocommit(_) => {
@@ -25235,7 +25306,7 @@ impl EngineCore {
             crate::sql::allowlist::SqlSurfaceError,
         >,
     {
-        let recheck = self.begin_bound_write(session)?;
+        let recheck = self.begin_bound_write(ctx, session)?;
         // 生成列（TABLE-50・Issue #3329）: NoSQL・COPY の公開入口も SQL 表層と同じ計算点へ結線する。
         let _generated_scope = crate::sql::generated_column::GeneratedComputeScope::enter(table);
         // Issue #3282: 発火元の主体の写しを書き込み区間へ張る（SQL 表層と同じ実行器・同じ発火計画）。
@@ -25311,7 +25382,7 @@ impl EngineCore {
         session: &crate::sql::mode::SessionState,
         bound: &crate::sql::parser::BoundDelete,
     ) -> Result<crate::sql::exec::DeleteOutcome, crate::sql::allowlist::SqlSurfaceError> {
-        let recheck = self.begin_bound_write(session)?;
+        let recheck = self.begin_bound_write(ctx, session)?;
         // Issue #3282: 発火元の主体の写しを書き込み区間へ張る。
         let _trigger_subject = crate::trigger::subject::TriggerSubjectScope::enter(session);
         // SQL-40・Issue #1969: 判定順は「名前解決 `42P01` → 権限 `42501`」。束縛済みの主体のときだけ
@@ -25354,7 +25425,7 @@ impl EngineCore {
             &crate::catalog::TableSchema,
         ) -> Result<(), crate::sql::allowlist::SqlSurfaceError>,
     {
-        let recheck = self.begin_bound_write(session)?;
+        let recheck = self.begin_bound_write(ctx, session)?;
         // Issue #3282: 発火元の主体の写しを書き込み区間へ張る。
         let _trigger_subject = crate::trigger::subject::TriggerSubjectScope::enter(session);
         let ledger_write = self
@@ -25433,7 +25504,7 @@ impl EngineCore {
             crate::sql::allowlist::SqlSurfaceError,
         >,
     {
-        let recheck = self.begin_bound_write(session)?;
+        let recheck = self.begin_bound_write(ctx, session)?;
         // 生成列（TABLE-50・Issue #3329）: NoSQL・COPY の公開入口も SQL 表層と同じ計算点へ結線する。
         let _generated_scope = crate::sql::generated_column::GeneratedComputeScope::enter(table);
         // Issue #3282: 発火元の主体の写しを書き込み区間へ張る。
@@ -25510,7 +25581,7 @@ impl EngineCore {
             crate::sql::allowlist::SqlSurfaceError,
         >,
     {
-        let recheck = self.begin_bound_write(session)?;
+        let recheck = self.begin_bound_write(ctx, session)?;
         // Issue #3282: 発火元の主体の写しを書き込み区間へ張る。
         let _trigger_subject = crate::trigger::subject::TriggerSubjectScope::enter(session);
         self.ledger_mode
@@ -25575,7 +25646,7 @@ impl EngineCore {
             crate::sql::allowlist::SqlSurfaceError,
         >,
     {
-        let recheck = self.begin_bound_write(session)?;
+        let recheck = self.begin_bound_write(ctx, session)?;
         // 生成列（TABLE-50・Issue #3329）: NoSQL・COPY の公開入口も SQL 表層と同じ計算点へ結線する。
         let _generated_scope = crate::sql::generated_column::GeneratedComputeScope::enter(table);
         self.ledger_mode
@@ -25632,7 +25703,7 @@ impl EngineCore {
             &crate::catalog::TableSchema,
         ) -> Result<(), crate::sql::allowlist::SqlSurfaceError>,
     {
-        let recheck = self.begin_bound_write(session)?;
+        let recheck = self.begin_bound_write(ctx, session)?;
         self.ledger_mode
             .resolve(bound.operation_id.as_ref())
             .map_err(|_| crate::sql::allowlist::SqlSurfaceError::MissingOperationId)?;
@@ -25687,7 +25758,7 @@ impl EngineCore {
             crate::sql::allowlist::SqlSurfaceError,
         >,
     {
-        let recheck = self.begin_bound_write(session)?;
+        let recheck = self.begin_bound_write(ctx, session)?;
         // 生成列（TABLE-50・Issue #3329）: NoSQL・COPY の公開入口も SQL 表層と同じ計算点へ結線する。
         let _generated_scope = crate::sql::generated_column::GeneratedComputeScope::enter(table);
         self.ledger_mode
@@ -25752,7 +25823,7 @@ impl EngineCore {
             crate::sql::allowlist::SqlSurfaceError,
         >,
     {
-        let recheck = self.begin_bound_write(session)?;
+        let recheck = self.begin_bound_write(ctx, session)?;
         self.ledger_mode
             .resolve(operation_id)
             .map_err(|_| crate::sql::allowlist::SqlSurfaceError::MissingOperationId)?;
@@ -25838,7 +25909,7 @@ impl EngineCore {
             crate::sql::allowlist::SqlSurfaceError,
         >,
     {
-        let recheck = self.begin_bound_write(session)?;
+        let recheck = self.begin_bound_write(ctx, session)?;
         // 生成列（TABLE-50・Issue #3329）: NoSQL・COPY の公開入口も SQL 表層と同じ計算点へ結線する。
         let _generated_scope = crate::sql::generated_column::GeneratedComputeScope::enter(table);
         // 分割実行は構成に関わらず operation_id 必須（Issue #1704・RECOVER-1）。
@@ -25911,7 +25982,7 @@ impl EngineCore {
             crate::sql::allowlist::SqlSurfaceError,
         >,
     {
-        let recheck = self.begin_bound_write(session)?;
+        let recheck = self.begin_bound_write(ctx, session)?;
         // 分割実行は構成に関わらず operation_id 必須（Issue #1704・RECOVER-1）。
         crate::recovery::required_op_id::require_partitioned(operation_id)
             .map_err(|_| crate::sql::allowlist::SqlSurfaceError::MissingOperationId)?;

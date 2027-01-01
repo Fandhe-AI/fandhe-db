@@ -2,7 +2,7 @@
 //! alice・bob・carol が同名のビュー・基表を持つ世界と alice だけが持つ世界で alice の応答と行が同じで、
 //! 他テナントの行は変わらない。束縛ロールの応答はビューへの直接の文より広く通らない。
 
-use crate::sql3743_common::{auto, operator, owner, world, World};
+use crate::sql3743_common::{auto, operator, owner, world, world_without_roles, World};
 use crate::sql3769_common::SETUP;
 use crate::sql3974_common::{read, script};
 
@@ -14,7 +14,10 @@ const OBJECTS: [&str; 4] = [
 ];
 
 fn tenant_world(label: &str, tenants: &[&str]) -> World {
-    let w = world(label);
+    populate(world(label), tenants)
+}
+
+fn populate(w: World, tenants: &[&str]) -> World {
     let mut s = operator("alice");
     for q in SETUP.iter().chain(OBJECTS.iter()) {
         auto(&w, "alice", &mut s, q);
@@ -77,7 +80,7 @@ fn bound_role_never_writes_more_than_a_direct_view_write() {
     ];
     let mut passed = 0;
     for (label, grants) in combos {
-        let w = tenant_world(&format!("t4228-role-{label}"), &[]);
+        let w = populate(world_without_roles(&format!("t4228-role-{label}")), &[]);
         let mut op = operator("alice");
         auto(&w, "alice", &mut op, "CREATE ROLE ra");
         auto(&w, "alice", &mut op, "CREATE ROLE rb");

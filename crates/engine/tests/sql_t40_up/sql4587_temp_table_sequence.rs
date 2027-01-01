@@ -670,6 +670,8 @@ fn ddl_in_transaction_closes_the_temp_scan() {
         // `REVOKE` は所有者のロールに束縛したセッションだけが実行できる。
         let mut s = ddl_session();
         s.bind_role_ids(1, 1);
+        // Parse は ctx を受け取らないので、ロールの実在はセッションのテナントで確かめる（wire の接続と同じ）。
+        assert!(s.bind_resolution_tenant("alice"));
         run(&core, &mut s, "CREATE SEQUENCE sq START 1");
         run(&core, &mut s, "CREATE SEQUENCE other_sq");
         run(&core, &mut s, "GRANT USAGE ON SEQUENCE other_sq TO ra");

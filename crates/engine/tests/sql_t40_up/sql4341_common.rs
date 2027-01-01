@@ -152,7 +152,15 @@ pub(crate) fn seed(core: &EngineCore, tenant: &str, s: &mut SessionState) {
         "INSERT INTO t (id, body) VALUES (1, 'pa') USING OPERATION_ID 'seed-t1'",
         "GRANT SELECT ON t TO rb",
     ] {
-        auto_ok(core, tenant, s, sql);
+        // `s` が束縛するロールはここで作るので、`CREATE ROLE` は束縛しないセッションで流す。
+        if sql.starts_with("CREATE ROLE") {
+            let mut unbound = SessionState::default();
+            unbound.allow_ddl();
+            assert!(unbound.bind_resolution_tenant(tenant));
+            auto_ok(core, tenant, &mut unbound, sql);
+        } else {
+            auto_ok(core, tenant, s, sql);
+        }
     }
     seed_temp(core, tenant, s, "a");
 }

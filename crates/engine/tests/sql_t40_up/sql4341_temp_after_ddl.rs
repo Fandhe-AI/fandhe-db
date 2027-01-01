@@ -208,6 +208,7 @@ fn tenant_world(effect: &Effect, end: &str, with_peers: bool) -> Vec<String> {
     if with_peers {
         for tenant in ["bob", "carol"] {
             let mut s = owner(tenant);
+            create_peer_roles(&core, tenant);
             seed_temp(&core, tenant, &mut s, "peer");
             auto_ok(
                 &core,
@@ -250,6 +251,16 @@ fn tenant_world(effect: &Effect, end: &str, with_peers: bool) -> Vec<String> {
         assert!(read_auto(&core, tenant, s, READ1).contains("peer"));
     }
     mine
+}
+
+/// `owner(tenant)` が束縛するロールを、そのテナントに作る（ID は全テナントで通し。alice の `ra`・`rb` の続き）。
+fn create_peer_roles(core: &EngineCore, tenant: &str) {
+    let mut unbound = SessionState::default();
+    unbound.allow_ddl();
+    assert!(unbound.bind_resolution_tenant(tenant));
+    for sql in ["CREATE ROLE ra", "CREATE ROLE rb"] {
+        auto_ok(core, tenant, &mut unbound, sql);
+    }
 }
 
 // 3 テナント: alice の応答・Tx の状態は他テナントの有無で変わらず、未確定の DDL は他から見えない。

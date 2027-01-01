@@ -320,6 +320,15 @@ pub(super) fn with_roles(core: &EngineCore) {
     as_role(core, ADMIN, "GRANT INSERT, SELECT ON ux TO alice").expect("grant");
 }
 
+/// [`role_session`] の `ADMIN` が束縛するロールだけを足す（SQL を通さない）。
+pub(super) fn with_admin_role(path: &std::path::Path) {
+    EngineCore::open(path)
+        .expect("open")
+        .storage_handle()
+        .create_role("t1", &role("admin_r"))
+        .expect("role");
+}
+
 pub(super) fn role(name: &str) -> RoleDef {
     RoleDef {
         id: 0,
@@ -414,6 +423,7 @@ pub(super) fn in_section<'e>(
 #[test]
 fn implicit_transactions_finish_the_rebuild() {
     let (_g, path) = stuck("uniq-resume-section");
+    with_admin_role(&path);
     let core = limited(&path);
     let (result, steps) = count_steps(&core, || section_as_role(&core, ADMIN, INSERT));
     assert_eq!(result, Ok(()));
@@ -433,6 +443,7 @@ fn implicit_transactions_finish_the_rebuild() {
                 let case = format!("{label}, {first}, copy: {copy}");
                 let (_g, path) = stuck("uniq-resume-implicit");
                 run(&path, &OTHER_TABLE);
+                with_admin_role(&path);
                 let core = limited(&path);
                 let (result, steps) = count_steps(&core, || attempt(&core, first, copy));
                 assert_eq!(result, Err("54000".to_string()), "{case}");

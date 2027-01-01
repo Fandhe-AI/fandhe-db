@@ -291,14 +291,41 @@ fn other_sessions_can_drop_the_role() {
     ok(&core, "alice", &mut bound(2), "DROP ROLE me");
 }
 
+// intentional: docs/design/role-privilege-model.md
 #[test]
-fn a_recreated_role_of_the_same_name_is_not_protected_for_the_stale_session() {
+fn a_recreated_role_of_the_same_name_is_not_protected_and_the_stale_session_is_refused() {
     let (_g, core) = open_core("sql39-drop-recreated");
     setup(&core, "alice", 1);
     let mut stale = bound(ME);
     ok(&core, "alice", &mut operator(), "DROP ROLE me");
     ok(&core, "alice", &mut operator(), "CREATE ROLE me");
-    ok(&core, "alice", &mut stale, "DROP ROLE me");
+    // 削除されたロールのセッションは拒否する。作り直した同名のロールは使用中ではないので削除できる。
+    let refused = core.execute_sql_in_session(&ctx("alice"), &mut stale, "DROP ROLE me");
+    assert_eq!(refused.err().map(|e| e.wire_code()), Some("42501"));
+    ok(&core, "alice", &mut operator(), "DROP ROLE me");
+}
+
+// intentional: docs/design/role-privilege-model.md
+#[test]
+fn in_use_protection_follows_the_role_id_not_the_name() {
+    let (_g, core) = open_core("sql39-drop-by-id");
+    setup(&core, "alice", 1);
+    let stale = || {
+        let mut s = bound(ME);
+        s.set_session_user("me");
+        s
+    };
+    ok(
+        &core,
+        "alice",
+        &mut operator(),
+        "ALTER ROLE me RENAME TO kept",
+    );
+    ok(&core, "alice", &mut operator(), "CREATE ROLE me");
+    // 認証時の名前を持つ新しいロールは使用中でない。改名された束縛中のロールは削除できない。
+    ok(&core, "alice", &mut stale(), "DROP ROLE me");
+    ok(&core, "alice", &mut operator(), "CREATE ROLE me");
+    assert_rejected(&core, &stale, "DROP ROLE kept", CURRENT);
 }
 
 // intentional: docs/design/role-privilege-model.md

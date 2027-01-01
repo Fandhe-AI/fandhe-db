@@ -473,7 +473,7 @@ fn a_bound_write_entry_has_to_decide_before_the_writer() {
             .map_err(crate::catalog::convert_storage_error)
             .map_err(crate::catalog::table_lookup_error)
     };
-    let open = || f.core.begin_bound_write(&session).expect("scope");
+    let open = || f.core.begin_bound_write(&ctx(), &session).expect("scope");
     let undecided = open();
     assert_eq!(code(undecided.finish(take())), "XX000");
     assert!(f.writer_is_free());

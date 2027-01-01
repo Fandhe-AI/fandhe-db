@@ -44,6 +44,10 @@ impl Worlds {
         for core in [&oracle, &stacked] {
             let mut s = ddl_session();
             let mut own = owner_session();
+            // `owner_session` が束縛するロール（ID 1）。`setup` が作らない世界では先に作る。
+            if !setup.iter().any(|q| q.starts_with("CREATE ROLE")) {
+                auto(core, "alice", &mut s, "CREATE ROLE ra");
+            }
             for q in setup {
                 // 権限の DDL は束縛ロール `ra`（ID 1）が流す（未束縛のセッションは付与できない）。
                 let who = if q.starts_with("GRANT") || q.starts_with("REVOKE") {

@@ -896,7 +896,6 @@ impl GuardedMarks {
         GuardedMarks(self.0 | other.0)
     }
 
-    #[cfg(test)]
     pub(crate) fn contains(self, kind: GuardedKind) -> bool {
         self.0 & kind.bit() != 0
     }
@@ -3519,6 +3518,15 @@ impl<'e> SessionTransaction<'e> {
     pub(crate) fn write_txn(&self) -> Option<&redb::WriteTransaction> {
         match &self.state {
             TxnState::Active(active) => active.writer.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// ロールの実在確認が読む write txn。この Tx がロールの定義を変えたとき（`ROLLBACK TO` で戻る印）だけ `Some`。
+    /// それ以外は確定済みを読む（write txn で表を開くと変更ありになり、以後の `SAVEPOINT` へ戻れない）。
+    pub(crate) fn role_catalog_writer(&self) -> Option<&redb::WriteTransaction> {
+        match &self.state {
+            TxnState::Active(a) if a.ddl.guarded.contains(GuardedKind::Role) => a.writer.as_deref(),
             _ => None,
         }
     }
