@@ -5222,3 +5222,13 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 残り（外部キー用の索引、作ると上限に当たる索引、すでに書けなくなった表）は #4669 の次の PR。分割した作り直しは #4719・#4720。
 - 記録先: [key-gin-index-rebuild.md](key-gin-index-rebuild.md)。
 - 依存・`unsafe`・公開 API・保存形式・CI の変更なし。
+
+## Issue #4532: 派生表を含む文の `LIKE $n`（SQL-67・WIRE-12 ポインタ）
+
+- pgjdbc の `getColumns` の形（窓関数を持つ JOIN の本文と、その外側の `WHERE`）と、派生表と実表の JOIN の外側の `WHERE` で、
+  `<列> LIKE $n` を受理した。型は常に `text`、`NULL` の束縛は該当なし（`sql::params::derived_join_param_layout`）。
+  窓関数を持つ本文の `<実表の列> = $n` も受理に変わる。これらの文の `bpchar` の宣言は `42601`。
+- テスト: `sql_t40_up/sql4532_like_params.rs`・`wire_sql/wire_sql4532_derived_join_params.rs`。
+  照合: `scripts/pg17_compare/array_upper_series/derived_like_params.scn`。
+- 記録先: `wire-extended-query-param-binding.md`「Issue #4532 追記」・`system-catalog-tenant-boundary.md`
+  「P9 の実装（#4532）」。依存・`unsafe`・公開 API の変更なし。

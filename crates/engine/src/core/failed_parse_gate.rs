@@ -609,6 +609,7 @@ mod tests {
         if template.contains("{o}") {
             bad.push(fill(template, "k", "LIKE 'x'"));
             bad.push(fill(template, "k", "LIKE $1"));
+            bad.push(fill(template, "k", "NOT LIKE $1"));
             bad.push(fill(template, "nosuch", "= $1"));
         } else if !template.starts_with("UPDATE") {
             bad.push(fill(template, "k, k", ""));

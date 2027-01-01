@@ -420,6 +420,7 @@ mod sql4532_array_upper_series;
 mod sql4532_derived_body_params;
 mod sql4532_join_constants;
 mod sql4532_join_select_expr;
+mod sql4532_like_params;
 mod sql4532_parse_privilege;
 mod sql4553_regnamespace_txn;
 mod sql4588_returning_source_vector_bit;
