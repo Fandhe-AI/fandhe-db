@@ -674,11 +674,20 @@ pub(crate) fn bump_generation_and_commit(write_txn: impl CommitTxn) -> Result<()
     // 変更ログ（RECOVER-14）: 世代採番の直後・commit の前に after-image のレコードを同一
     // トランザクションへ追記する。`Err` は commit 前の拒否（無効時は分岐だけ）。
     if let Some(c) = capture.as_ref() {
-        c.prepare(&write_txn, g_c)?;
+        let refusals = crate::index_build::size_refusals();
+        let refused = c.prepare(&write_txn, g_c);
+        if let (true, Some(s)) = (
+            refusals != crate::index_build::size_refusals(),
+            session.as_ref(),
+        ) {
+            s.index_builds().remember_built();
+        }
+        refused?;
     }
     commit_prepared_write_txn(write_txn)?;
     // commit 成功後・permit 解放前に commit 記録へ追記する（1a-5 の順序不変条件）。
     if let Some(s) = session.as_ref() {
+        s.index_builds().committed();
         s.finish(g_c, record);
     }
     if capture.is_some() {

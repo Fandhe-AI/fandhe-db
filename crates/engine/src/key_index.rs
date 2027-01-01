@@ -51,6 +51,7 @@ use crate::catalog::{CatalogError, TableSchema};
 use crate::constraint::{
     decode_key_columns, key_bytes, push_canonical_component, KeySpec, NullPolicy,
 };
+use crate::index_build::{IndexId, IndexKind};
 use crate::storage::change_log::{CaptureWriteTxn as _, CapturingTable};
 use crate::storage::rowid::{row_key, split_row_key, RowId};
 use crate::tenant::TenantWriteError;
@@ -536,6 +537,7 @@ pub(crate) fn drop_indexes_for_table_with(
     table: &str,
     interruptible: bool,
 ) -> Result<(), CatalogError> {
+    crate::index_build::forget_table(write_txn, table);
     // 登録簿はテナント単位（モジュール doc 参照）だが、fwd／rev の実テーブルは
     // `(table, name)` で共有するため、削除は一意な索引名ごとに 1 回で足りる。
     let entries = registry_entries_for_table_with(write_txn, table, interruptible)?;
@@ -729,7 +731,24 @@ pub(crate) fn ensure_index_in_txn(
     columns: &[String],
     tenant_id: &str,
 ) -> Result<(), TenantWriteError> {
-    ensure_index_in_txn_with(write_txn, table, schema, columns, tenant_id, false)
+    ensure_index_in_txn_with(
+        write_txn,
+        table,
+        schema,
+        columns,
+        tenant_id,
+        false,
+        Build::UnlessTooLarge,
+    )
+}
+
+/// 索引を作る呼び出しが、作らずに済ませられるか（Issue #4669）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Build {
+    /// `ADD FOREIGN KEY` などの DDL。上限に当たれば文が失敗する。
+    Required,
+    /// 書き込みの文。上限に当たるなら未登録のまま返し、呼び出し元は全行走査で判定する。
+    UnlessTooLarge,
 }
 
 /// [`ensure_index_in_txn`] の中断確認つき版（Issue #3552）。`interruptible` が真なら backfill の
@@ -742,6 +761,7 @@ pub(crate) fn ensure_index_in_txn_with(
     columns: &[String],
     tenant_id: &str,
     interruptible: bool,
+    build: Build,
 ) -> Result<(), TenantWriteError> {
     let name = index_name_for_columns(columns);
     if is_registered(write_txn, table, &name, tenant_id)? {
@@ -761,12 +781,48 @@ pub(crate) fn ensure_index_in_txn_with(
     {
         return Ok(());
     }
+    let id = IndexId {
+        kind: IndexKind::Key,
+        table: table.to_string(),
+        name: name.clone(),
+        tenant: tenant_id.to_string(),
+    };
+    let skippable = build == Build::UnlessTooLarge;
+    if skippable && crate::index_build::is_skipped(write_txn, &id) {
+        return Ok(());
+    }
     let spec = resolve_key_spec(schema, columns)?;
     let mask = mask_for_spec(schema, &spec);
 
     let fwd_name = fwd_table_name(table, &name);
     let rev_name = rev_table_name(table, &name);
     let row_table_name = crate::catalog::user_rows_table_name(table);
+    // 数える段も作る時間に含める。関数を出るまで。
+    let mut building = skippable.then(|| crate::index_build::building(write_txn, id.clone()));
+    if let Some(building) = building.as_mut() {
+        let mut keys = 0;
+        if let Some(room) = crate::storage::change_log::capture_headroom(write_txn) {
+            let counted = backfill_keys(
+                write_txn,
+                schema,
+                &spec,
+                &mask,
+                &row_table_name,
+                &rev_name,
+                &id,
+                room,
+            )?;
+            match counted {
+                Some(n) if !crate::index_build::was_refused_at(write_txn, &id, n) => keys = n,
+                _ => {
+                    crate::index_build::skip(write_txn, id);
+                    return Ok(());
+                }
+            }
+        }
+        building.write(keys);
+    }
+    clear_unregistered_entries(write_txn, &fwd_name, &rev_name, tenant_id)?;
     match write_txn.open_table_logged(crate::catalog::user_rows_table_def(&row_table_name)) {
         Ok(row_table) => {
             let mut fwd = open_kv_table(write_txn, fwd_table_def(&fwd_name))?;
@@ -778,8 +834,7 @@ pub(crate) fn ensure_index_in_txn_with(
                 .range::<(&str, u64)>((start, end))
                 .map_err(CatalogError::from)?;
             for entry in &mut iter {
-                crate::interrupt::check_scan_at(interruptible, "key_index_scan_3")
-                    .map_err(|r| TenantWriteError::Catalog(CatalogError::Interrupted(r)))?;
+                check_build(interruptible)?;
                 let (k, v) = entry.map_err(CatalogError::from)?;
                 let (key_tenant, rowid) = split_row_key(k.value());
                 let id = rowid.to_index_raw();
@@ -816,6 +871,138 @@ pub(crate) fn ensure_index_in_txn_with(
     reg.insert((table, name.as_str(), tenant_id), ())
         .map_err(CatalogError::from)?;
     Ok(())
+}
+
+/// 作る途中の確認点。文の期限・取り消しでも止める。
+fn check_build(interruptible: bool) -> Result<(), TenantWriteError> {
+    let checked = if interruptible {
+        crate::interrupt::check_reason_at("key_index_scan_3")
+    } else {
+        crate::interrupt::check_reason_at("key_index_build")
+    };
+    checked.map_err(|r| TenantWriteError::Catalog(CatalogError::Interrupted(r)))
+}
+
+/// `tenant_id` の行を数え、作る索引のキーと値が `room` に収まれば、書く・消すキーの数を返す。何も書かない。
+#[allow(clippy::too_many_arguments)]
+fn backfill_keys(
+    write_txn: &redb::WriteTransaction,
+    schema: &TableSchema,
+    spec: &KeySpec,
+    mask: &[bool],
+    row_table_name: &str,
+    rev_name: &str,
+    id: &IndexId,
+    room: crate::storage::change_log::Headroom,
+) -> Result<Option<usize>, TenantWriteError> {
+    let tenant_id = id.tenant.as_str();
+    // 登録簿の 1 キー分から始める。
+    let registry = <(&str, &str, &str) as redb::Value>::as_bytes(&(
+        id.table.as_str(),
+        id.name.as_str(),
+        tenant_id,
+    ));
+    let mut keys = 1usize;
+    let mut bytes = registry.len();
+    let mut values = 0usize;
+    // 残っているエントリを消す分（順引きと逆引き）。
+    let existing = write_txn
+        .list_tables()
+        .map_err(CatalogError::from)?
+        .any(|t| redb::TableHandle::name(&t) == rev_name);
+    if existing {
+        let rev = open_kv_table(write_txn, rev_table_def(rev_name))?;
+        for entry in rev
+            .range::<(&str, u64)>((tenant_id, 0)..=(tenant_id, u64::MAX))
+            .map_err(CatalogError::from)?
+        {
+            check_build(false)?;
+            let (k, v) = entry.map_err(CatalogError::from)?;
+            let raw = k.value().1;
+            let fwd = <(&str, &[u8], u64) as redb::Value>::as_bytes(&(tenant_id, v.value(), raw));
+            let back = <(&str, u64) as redb::Value>::as_bytes(&(tenant_id, raw));
+            keys = keys.saturating_add(2);
+            bytes = bytes.saturating_add(fwd.len()).saturating_add(back.len());
+            if keys > room.keys || bytes > room.key_bytes {
+                return Ok(None);
+            }
+        }
+    }
+    let row_table =
+        match write_txn.open_table_logged(crate::catalog::user_rows_table_def(row_table_name)) {
+            Ok(t) => t,
+            Err(redb::TableError::TableDoesNotExist(_)) => {
+                return Ok((keys <= room.keys && bytes <= room.key_bytes).then_some(keys))
+            }
+            Err(e) => {
+                return Err(TenantWriteError::from(crate::catalog::map_row_table_error(
+                    e,
+                )))
+            }
+        };
+    let start = std::ops::Bound::Included(row_key(tenant_id, RowId::from_index_raw(0)));
+    let end = std::ops::Bound::Included(row_key(tenant_id, RowId::from_index_raw(u64::MAX)));
+    for entry in row_table
+        .range::<(&str, u64)>((start, end))
+        .map_err(CatalogError::from)?
+    {
+        check_build(false)?;
+        let (k, v) = entry.map_err(CatalogError::from)?;
+        let (key_tenant, rowid) = split_row_key(k.value());
+        if key_tenant != tenant_id {
+            break;
+        }
+        let decoded = decode_key_columns(schema, mask, v.value())?;
+        let Some(key) = key_bytes(spec, &decoded).map_err(internal)? else {
+            continue;
+        };
+        let raw = rowid.to_index_raw();
+        let fwd = <(&str, &[u8], u64) as redb::Value>::as_bytes(&(tenant_id, key.as_slice(), raw));
+        let rev = <(&str, u64) as redb::Value>::as_bytes(&(tenant_id, raw));
+        keys = keys.saturating_add(2);
+        bytes = bytes.saturating_add(fwd.len()).saturating_add(rev.len());
+        values = values.saturating_add(key.len());
+        if keys > room.keys
+            || bytes > room.key_bytes
+            || bytes.saturating_add(values) > room.payload_bytes
+        {
+            return Ok(None);
+        }
+    }
+    Ok((keys <= room.keys && bytes <= room.key_bytes).then_some(keys))
+}
+
+/// 未登録の索引に残るエントリ（途中で止めた作り直しなど）を、作る前に消す。残すと古いキーが
+/// 「在る」と読まれる。
+fn clear_unregistered_entries(
+    write_txn: &redb::WriteTransaction,
+    fwd_name: &str,
+    rev_name: &str,
+    tenant_id: &str,
+) -> Result<(), TenantWriteError> {
+    let mut fwd = open_kv_table(write_txn, fwd_table_def(fwd_name))?;
+    let mut rev = open_kv_table(write_txn, rev_table_def(rev_name))?;
+    loop {
+        let mut victims: Vec<(u64, Vec<u8>)> = Vec::new();
+        for entry in rev
+            .range::<(&str, u64)>((tenant_id, 0)..=(tenant_id, u64::MAX))
+            .map_err(CatalogError::from)?
+        {
+            let (k, v) = entry.map_err(CatalogError::from)?;
+            victims.push((k.value().1, v.value().to_vec()));
+            if victims.len() >= 1024 {
+                break;
+            }
+        }
+        if victims.is_empty() {
+            return Ok(());
+        }
+        for (id, key) in &victims {
+            fwd.remove((tenant_id, key.as_slice(), *id))
+                .map_err(CatalogError::from)?;
+            rev.remove((tenant_id, *id)).map_err(CatalogError::from)?;
+        }
+    }
 }
 
 /// 順引き索引 1 本の中で、テナント `tenant_id` に完全一致するキー `key` を持つ
@@ -1030,6 +1217,9 @@ pub(crate) fn none_referenced_for_tenant_in_txn(
     }
     Ok(Some(()))
 }
+
+#[cfg(test)]
+mod rebuild_tests;
 
 #[cfg(test)]
 mod tests {

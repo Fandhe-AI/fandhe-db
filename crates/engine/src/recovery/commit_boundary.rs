@@ -357,6 +357,7 @@ fn commit_and_finish_parts<T>(
         |v| {
             if let Some((g_c, record)) = prepared.borrow_mut().take() {
                 if let Some(s) = session.as_ref() {
+                    s.index_builds().committed();
                     s.finish(g_c, record);
                 }
                 // 変更ログ有効の commit だけがレプリカへ流れるため、その LSN だけを同期待機の対象にする。
@@ -375,7 +376,15 @@ fn commit_and_finish_parts<T>(
             // 変更ログ（RECOVER-14）: prepare 段に明示的に渡された session で after-image を読み、
             // 同じトランザクションへレコードを追記する（`Err` は commit 前の拒否）。
             if let Some(c) = capture.as_ref() {
-                c.prepare(wt, g_c)?;
+                let refusals = crate::index_build::size_refusals();
+                let refused = c.prepare(wt, g_c);
+                if let (true, Some(s)) = (
+                    refusals != crate::index_build::size_refusals(),
+                    session.as_ref(),
+                ) {
+                    s.index_builds().remember_built();
+                }
+                refused?;
             }
             *prepared.borrow_mut() = Some((g_c, record));
             // 以後の `Err` は無い（commit 前の拒否はここまで）。

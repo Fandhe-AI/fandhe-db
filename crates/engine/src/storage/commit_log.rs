@@ -163,6 +163,8 @@ struct State {
 
 /// `Storage` ごとの commit 記録と、生存中スナップショットの登録簿。
 pub(crate) struct CommitLog {
+    /// commit できなかった索引作りの覚え（`Storage` ごと。Issue #4669）。
+    index_builds: Arc<crate::index_build::Remembered>,
     state: Mutex<State>,
     /// `unrecorded_inflight` が 0 になるのを待つ登録側の待機点。
     unrecorded_done: Condvar,
@@ -180,6 +182,7 @@ impl CommitLog {
 
     pub(crate) fn with_limits(limits: Limits) -> Self {
         Self {
+            index_builds: Default::default(),
             state: Mutex::new(State::default()),
             unrecorded_done: Condvar::new(),
             limits,
@@ -477,6 +480,8 @@ struct FrameState {
 
 pub(crate) struct Frame {
     state: Mutex<FrameState>,
+    /// 補助索引を作る判断（Issue #4669）。`ROLLBACK TO` で戻さないので `state` と分ける。
+    index_builds: crate::index_build::TxnBuilds,
     max_per_commit: usize,
 }
 
@@ -691,6 +696,7 @@ impl FootprintHandle {
         let addr = addr_of(write_txn);
         let frame = Arc::new(Frame {
             state: Mutex::new(FrameState::default()),
+            index_builds: Default::default(),
             max_per_commit,
         });
         frames_lock().insert(addr, Arc::clone(&frame));
@@ -704,6 +710,14 @@ fn addr_of(write_txn: &redb::WriteTransaction) -> usize {
 
 fn frame_for(write_txn: &redb::WriteTransaction) -> Option<Arc<Frame>> {
     frames_lock().get(&addr_of(write_txn)).cloned()
+}
+
+/// `write_txn` の索引作りの記録に `f` を適用する。対象外（一時表用の `Storage`）なら `None`。
+pub(crate) fn with_index_builds<T>(
+    write_txn: &redb::WriteTransaction,
+    f: impl FnOnce(&crate::index_build::TxnBuilds) -> T,
+) -> Option<T> {
+    frame_for(write_txn).map(|frame| f(&frame.index_builds))
 }
 
 /// commit 記録の対象の write トランザクションか（一時表用の `Storage` は対象外）。
@@ -906,11 +920,20 @@ impl Drop for CommitSession {
 }
 
 impl CommitSession {
+    /// 索引作りの記録（commit の成否を伝える。Issue #4669）。
+    pub(crate) fn index_builds(&self) -> &crate::index_build::TxnBuilds {
+        &self.handle.frame.index_builds
+    }
+
     pub(crate) fn new(
         log: Arc<CommitLog>,
         handle: FootprintHandle,
         base: Option<redb::ReadTransaction>,
     ) -> Self {
+        handle
+            .frame
+            .index_builds
+            .attach(Arc::clone(&log.index_builds));
         Self {
             log,
             handle,
@@ -1017,6 +1040,7 @@ mod tests {
 
     fn frame() -> Frame {
         Frame {
+            index_builds: Default::default(),
             state: Mutex::new(FrameState::default()),
             max_per_commit: 1000,
         }
@@ -1025,6 +1049,7 @@ mod tests {
     fn frame_with_limit(max_per_commit: usize) -> Frame {
         Frame {
             state: Mutex::new(FrameState::default()),
+            index_builds: Default::default(),
             max_per_commit,
         }
     }
@@ -1282,6 +1307,7 @@ mod tests {
     #[test]
     fn public_rows_collapse_to_one_element_and_private_tenants_do_not() {
         let frame = Frame {
+            index_builds: Default::default(),
             state: Mutex::new(FrameState::default()),
             max_per_commit: 1024,
         };
@@ -1302,6 +1328,7 @@ mod tests {
     #[test]
     fn per_commit_overflow_is_flagged_instead_of_collapsing_private_rows() {
         let frame = Frame {
+            index_builds: Default::default(),
             state: Mutex::new(FrameState::default()),
             max_per_commit: 8,
         };

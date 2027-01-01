@@ -172,6 +172,7 @@ impl Unrecordable {
         }
         if matches!(self, Self::FrameLimit | Self::AfterImage | Self::Record) {
             crate::constraint::rebuild::note_commit_refused();
+            crate::index_build::note_size_refusal();
         }
         StorageError::CommitFootprintUnrecordable
     }
@@ -958,6 +959,36 @@ impl CaptureFrame {
         }
         st.events.push(event);
     }
+}
+
+/// 1 commit の残り。[`capture_headroom`] が返す。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Headroom {
+    pub(crate) keys: usize,
+    pub(crate) key_bytes: usize,
+    pub(crate) payload_bytes: usize,
+}
+
+/// 作る判断の後に、同じ文が書く分（台帳・世代・表の作成など）の余裕。
+const MARGIN_KEYS: usize = 16;
+const MARGIN_BYTES: usize = 4096;
+
+/// `write_txn` があと書ける量。変更ログが無効なら `None`（大きさの制限は無い）。積み済みのキーの
+/// 値の大きさは分からないので、ペイロードはキーの分だけを引く（見積もりが外れた分は commit の拒否が受ける）。
+pub(crate) fn capture_headroom(write_txn: &redb::WriteTransaction) -> Option<Headroom> {
+    let frame = frame_for(write_txn)?;
+    let st = frame.lock();
+    let limits = frame.limits;
+    let used = st.key_count.saturating_add(MARGIN_KEYS);
+    let used_bytes = st.key_bytes.saturating_add(MARGIN_BYTES);
+    Some(Headroom {
+        keys: limits
+            .max_keys
+            .min(limits.max_record_elements)
+            .saturating_sub(used),
+        key_bytes: limits.max_key_bytes.saturating_sub(used_bytes),
+        payload_bytes: limits.max_payload_bytes.saturating_sub(used_bytes),
+    })
 }
 
 /// frame の登録簿。書き込み点は `&redb::WriteTransaction` しか持たないため、`Box` 内の

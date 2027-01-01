@@ -1,0 +1,417 @@
+//! 文の中で作る補助索引（`key_index`・GIN）を、作ると書き込みが上限に当たるときは作らない判断（Issue #4669）。
+//! どちらも無くても全行走査で同じ結果になる。設計記録: `docs/design/key-gin-index-rebuild.md`。
+//!
+//! - 大きさ: 変更ログが有効なときだけ、書く前に数えて 1 commit の残りに収まるかを確かめる
+//! - 大きさの覚え: 作った Tx が大きさの上限で拒否されたら、その大きさが半分以下になるまで作らない
+//! - 時間の覚え: 時間の上限で確定できなければ、作り直しだけにかかった時間を覚える。次は、残り時間が
+//!   その 2 倍に足りない文だけが作らない。作れたら消す
+//! - 固定: 一度作らないと決めた索引は、その Tx の間は作らない（`ROLLBACK TO` でも戻さない）
+
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::ThreadId;
+use std::time::{Duration, Instant};
+
+/// 覚えの上限。超えたら古いものから捨てる（テナントの中、次に全体）。
+const REMEMBERED_PER_TENANT: usize = 64;
+const REMEMBERED_MAX: usize = 4096;
+/// 残り時間が覚えた時間のこの倍に足りない文は作らない。
+const TIME_MARGIN: u32 = 2;
+
+thread_local! {
+    static TIMEOUTS: Cell<u64> = const { Cell::new(0) };
+    static SIZE_REFUSALS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// 時間の上限（文の期限・Tx の上限）で打ち切ったことを、確認点が知らせる。
+pub(crate) fn note_timeout() {
+    let _ = TIMEOUTS.try_with(|c| c.set(c.get().wrapping_add(1)));
+}
+
+fn timeouts() -> u64 {
+    TIMEOUTS.try_with(Cell::get).unwrap_or(0)
+}
+
+/// commit が大きさの上限で拒否されたことを、変更ログが知らせる。
+pub(crate) fn note_size_refusal() {
+    let _ = SIZE_REFUSALS.try_with(|c| c.set(c.get().wrapping_add(1)));
+}
+
+/// これまでの大きさの拒否の回数。prepare の前後で比べる。
+pub(crate) fn size_refusals() -> u64 {
+    SIZE_REFUSALS.try_with(Cell::get).unwrap_or(0)
+}
+
+/// この文が時間の上限まであと使える時間。上限が無ければ `None`。
+fn time_left() -> Option<Duration> {
+    let now = crate::interrupt::clock_now();
+    let statement = crate::interrupt::current_deadline().remaining_at(now);
+    let txn = crate::interrupt::txn_deadline::remaining_at(now);
+    match (statement, txn) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static BUILD_COST: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+}
+
+/// 作り直しの始まりで、このスレッドの時計を `cost` 進める。呼び出し側は
+/// `crate::interrupt::advance_clock` のガードを持っておき、終わりに時計を戻す。
+#[cfg(test)]
+pub(crate) fn set_build_cost_for_test(cost: Duration) {
+    BUILD_COST.with(|c| c.set(cost));
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum IndexKind {
+    Key,
+    Gin,
+}
+
+/// 索引 1 本の 1 テナント分。
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct IndexId {
+    pub(crate) kind: IndexKind,
+    pub(crate) table: String,
+    pub(crate) name: String,
+    pub(crate) tenant: String,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Memory {
+    /// 時間切れになった作り直しにかかった時間（少なくともこれだけかかる）。
+    cost: Option<Duration>,
+    /// 大きさで拒否されたときに数えたキーの数。
+    keys: Option<usize>,
+    order: u64,
+}
+
+#[derive(Default)]
+struct Entries {
+    map: BTreeMap<IndexId, Memory>,
+    next_order: u64,
+}
+
+impl Entries {
+    fn evict_oldest(&mut self, tenant: Option<&str>) {
+        let oldest = self
+            .map
+            .iter()
+            .filter(|(id, _)| tenant.is_none_or(|t| id.tenant == t))
+            .min_by_key(|(_, m)| m.order)
+            .map(|(id, _)| id.clone());
+        if let Some(id) = oldest {
+            self.map.remove(&id);
+        }
+    }
+
+    fn entry(&mut self, id: &IndexId) -> &mut Memory {
+        if !self.map.contains_key(id) {
+            let of_tenant = self.map.keys().filter(|e| e.tenant == id.tenant).count();
+            if of_tenant >= REMEMBERED_PER_TENANT {
+                self.evict_oldest(Some(&id.tenant));
+            } else if self.map.len() >= REMEMBERED_MAX {
+                self.evict_oldest(None);
+            }
+        }
+        self.next_order = self.next_order.saturating_add(1);
+        let memory = self.map.entry(id.clone()).or_default();
+        memory.order = self.next_order;
+        memory
+    }
+}
+
+/// `Storage` ごとの覚え（プロセスの中だけ）。
+#[derive(Default)]
+pub(crate) struct Remembered(Mutex<Entries>);
+
+impl Remembered {
+    fn get(&self, id: &IndexId) -> Memory {
+        lock(&self.0).map.get(id).copied().unwrap_or_default()
+    }
+
+    /// 時間切れを覚える。続けて起きるたびに 2 倍にして、やり直しが有限回で止まるようにする。
+    fn note_timed_out(&self, id: &IndexId, spent: Duration) {
+        let mut entries = lock(&self.0);
+        let memory = entries.entry(id);
+        let doubled = memory.cost.map(|c| c.saturating_mul(TIME_MARGIN));
+        memory.cost = Some(doubled.map_or(spent, |d| d.max(spent)));
+    }
+
+    fn note_refused(&self, id: &IndexId, keys: usize) {
+        lock(&self.0).entry(id).keys = Some(keys);
+    }
+
+    fn forget(&self, id: &IndexId) {
+        lock(&self.0).map.remove(id);
+    }
+
+    fn forget_table(&self, table: &str) {
+        lock(&self.0).map.retain(|id, _| id.table != table);
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Built {
+    keys: usize,
+    spent: Duration,
+}
+
+#[derive(Default)]
+struct State {
+    remembered: Arc<Remembered>,
+    skipped: BTreeSet<IndexId>,
+    /// この Tx が実際に書いた索引。
+    built: BTreeMap<IndexId, Built>,
+    /// 最初に作ったスレッドと、その時点の時間切れの回数。
+    timeouts_at_first_build: Option<(ThreadId, u64)>,
+    committed: bool,
+}
+
+/// 1 つの書き込みトランザクションの分。`commit_log` の frame が持つ。
+#[derive(Default)]
+pub(crate) struct TxnBuilds(Mutex<State>);
+
+impl TxnBuilds {
+    pub(crate) fn attach(&self, remembered: Arc<Remembered>) {
+        lock(&self.0).remembered = remembered;
+    }
+
+    pub(crate) fn committed(&self) {
+        let mut st = lock(&self.0);
+        st.committed = true;
+        for id in st.built.keys() {
+            st.remembered.forget(id);
+        }
+    }
+
+    /// commit が大きさの上限で拒否された: この Tx で作った索引を覚える。
+    pub(crate) fn remember_built(&self) {
+        let st = lock(&self.0);
+        for (id, built) in &st.built {
+            st.remembered.note_refused(id, built.keys);
+        }
+    }
+}
+
+/// 作り終えた後の時間切れ。別のスレッドで破棄された場合は、回数を比べられないので覚えない。
+impl Drop for TxnBuilds {
+    fn drop(&mut self) {
+        let st = self
+            .0
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let timed_out = st.timeouts_at_first_build.is_some_and(|(thread, count)| {
+            thread == std::thread::current().id() && count != timeouts()
+        });
+        if timed_out && !st.committed {
+            for (id, built) in &st.built {
+                st.remembered.note_timed_out(id, built.spent);
+            }
+        }
+    }
+}
+
+fn with<T>(write_txn: &redb::WriteTransaction, f: impl FnOnce(&mut State) -> T) -> Option<T> {
+    crate::storage::commit_log::with_index_builds(write_txn, |b| f(&mut lock(&b.0)))
+}
+
+/// この文で作らないと決まっているか（固定か、残り時間が覚えた時間に足りない）。決めたら固定する。
+/// 記録の対象外（一時表）は偽。
+pub(crate) fn is_skipped(write_txn: &redb::WriteTransaction, id: &IndexId) -> bool {
+    with(write_txn, |st| {
+        if st.skipped.contains(id) {
+            return true;
+        }
+        let Some(cost) = st.remembered.get(id).cost else {
+            return false;
+        };
+        let short = time_left().is_some_and(|left| left < cost.saturating_mul(TIME_MARGIN));
+        if short {
+            st.skipped.insert(id.clone());
+        }
+        short
+    })
+    .unwrap_or(false)
+}
+
+pub(crate) fn skip(write_txn: &redb::WriteTransaction, id: IndexId) {
+    with(write_txn, |st| {
+        st.skipped.insert(id);
+    });
+}
+
+/// 数えた `keys` キーの索引が、以前に拒否された大きさから十分に減っていないか。
+pub(crate) fn was_refused_at(
+    write_txn: &redb::WriteTransaction,
+    id: &IndexId,
+    keys: usize,
+) -> bool {
+    with(write_txn, |st| {
+        st.remembered
+            .get(id)
+            .keys
+            .is_some_and(|refused| keys.saturating_mul(2) > refused)
+    })
+    .unwrap_or(false)
+}
+
+/// 表を作り直したときに覚えを引き継がないよう、`table` の分を消す。
+pub(crate) fn forget_table(write_txn: &redb::WriteTransaction, table: &str) {
+    with(write_txn, |st| st.remembered.forget_table(table));
+}
+
+/// 索引を作り始める（数える段を含む）。返すガードが落ちるまでを、作る時間に数える。
+#[must_use]
+pub(crate) fn building(write_txn: &redb::WriteTransaction, id: IndexId) -> Building<'_> {
+    let timeouts_at_start = timeouts();
+    let started = crate::interrupt::clock_now();
+    #[cfg(test)]
+    {
+        let cost = BUILD_COST.with(Cell::get);
+        if !cost.is_zero() {
+            std::mem::forget(crate::interrupt::advance_clock(cost));
+        }
+    }
+    Building {
+        write_txn,
+        id,
+        timeouts_at_start,
+        started,
+        keys: None,
+    }
+}
+
+pub(crate) struct Building<'a> {
+    write_txn: &'a redb::WriteTransaction,
+    id: IndexId,
+    timeouts_at_start: u64,
+    started: Instant,
+    /// 書き始めたら、数えたキーの数（数えていなければ 0）。
+    keys: Option<usize>,
+}
+
+impl Building<'_> {
+    /// 数え終えて、書き始める。
+    pub(crate) fn write(&mut self, keys: usize) {
+        self.keys = Some(keys);
+    }
+}
+
+/// 作っている途中（数える段を含む）で時間の上限に当たったら、その場で覚える。
+impl Drop for Building<'_> {
+    fn drop(&mut self) {
+        let spent = crate::interrupt::clock_now().saturating_duration_since(self.started);
+        let interrupted = self.timeouts_at_start != timeouts();
+        with(self.write_txn, |st| {
+            if interrupted {
+                st.remembered.note_timed_out(&self.id, spent);
+            } else if let Some(keys) = self.keys {
+                st.timeouts_at_first_build
+                    .get_or_insert((std::thread::current().id(), self.timeouts_at_start));
+                st.built.insert(self.id.clone(), Built { keys, spent });
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MS: fn(u64) -> Duration = Duration::from_millis;
+
+    fn id(tenant: &str, name: &str) -> IndexId {
+        IndexId {
+            kind: IndexKind::Key,
+            table: "t".to_string(),
+            name: name.to_string(),
+            tenant: tenant.to_string(),
+        }
+    }
+
+    /// 作り直しが残り時間の 4 分の 1 を超える文は、時間切れ 2 回までで作らなくなる。
+    #[test]
+    fn repeated_timeouts_stop_the_build_within_two_failures() {
+        let memory = Remembered::default();
+        let (index, left, build) = (id("a", "i"), MS(1000), MS(300));
+        let skips = |m: &Remembered| m.get(&index).cost.is_some_and(|c| left < c * TIME_MARGIN);
+        let mut failures = 0;
+        while !skips(&memory) {
+            memory.note_timed_out(&index, build);
+            failures += 1;
+        }
+        assert_eq!(failures, 2);
+    }
+
+    #[test]
+    fn a_timeout_after_the_build_is_recorded_when_the_transaction_ends() {
+        let memory = Arc::new(Remembered::default());
+        let index = id("a", "i");
+        for (commit, expected) in [(true, None), (false, Some(MS(7)))] {
+            let builds = TxnBuilds::default();
+            builds.attach(Arc::clone(&memory));
+            {
+                let mut st = lock(&builds.0);
+                st.timeouts_at_first_build = Some((std::thread::current().id(), timeouts()));
+                let built = Built {
+                    keys: 3,
+                    spent: MS(7),
+                };
+                st.built.insert(index.clone(), built);
+            }
+            note_timeout();
+            if commit {
+                builds.committed();
+            }
+            drop(builds);
+            assert_eq!(memory.get(&index).cost, expected, "{commit}");
+        }
+    }
+
+    /// 別のスレッドで破棄した Tx は、時間切れの回数を比べない。
+    #[test]
+    fn a_transaction_dropped_on_another_thread_records_nothing() {
+        let memory = Arc::new(Remembered::default());
+        let index = id("a", "i");
+        let builds = TxnBuilds::default();
+        builds.attach(Arc::clone(&memory));
+        // 控える回数を、新しいスレッドの回数（0）と違う値にする。
+        note_timeout();
+        {
+            let mut st = lock(&builds.0);
+            st.timeouts_at_first_build = Some((std::thread::current().id(), timeouts()));
+            st.built.insert(index.clone(), Built::default());
+        }
+        note_timeout();
+        std::thread::spawn(move || drop(builds))
+            .join()
+            .expect("drop");
+        assert_eq!(memory.get(&index).cost, None);
+    }
+
+    #[test]
+    fn a_full_tenant_or_table_evicts_the_oldest_entry() {
+        let memory = Remembered::default();
+        for i in 0..=REMEMBERED_PER_TENANT {
+            memory.note_refused(&id("a", &i.to_string()), 1);
+        }
+        assert_eq!(memory.get(&id("a", "0")).keys, None);
+        assert_eq!(memory.get(&id("a", "1")).keys, Some(1));
+        for t in 0..REMEMBERED_MAX {
+            memory.note_refused(&id(&format!("b{t}"), "i"), 1);
+        }
+        memory.note_refused(&id("c", "i"), 1);
+        assert_eq!(memory.get(&id("c", "i")).keys, Some(1));
+        memory.forget_table("t");
+        assert_eq!(memory.get(&id("c", "i")).keys, None);
+    }
+}

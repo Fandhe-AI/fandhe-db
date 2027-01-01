@@ -5222,3 +5222,13 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 残り（外部キー用の索引、作ると上限に当たる索引、すでに書けなくなった表）は #4669 の次の PR。分割した作り直しは #4719・#4720。
 - 記録先: [key-gin-index-rebuild.md](key-gin-index-rebuild.md)。
 - 依存・`unsafe`・公開 API・保存形式・CI の変更なし。
+
+## Issue #4669: 作ると上限に当たる外部キー用・GIN の索引は作らない（TABLE-17・INDEX-8 ポインタ。一部）
+
+- 書き込みの文は、`key_index`・GIN 索引が 1 commit の残りに収まらないときは作らず、全行走査で判定する。作れた大きさの索引は
+  今までどおり作る。作った Tx が大きさの上限で拒否されたら大きさを、時間切れになったら作り直しにかかった時間を、プロセスの中で覚える。
+- `ADD FOREIGN KEY` と型の変更の再検証は、上限の超過で失敗のまま。DML の作り直しに中断の確認点を足した。
+- テスト: `key_index/rebuild_tests.rs`・`index_build.rs`。
+- 残り（GIN を別の commit で分けて作る）は #4669 の次の PR。分割した作り直しは #4719・#4720。
+- 記録先: [key-gin-index-rebuild.md](key-gin-index-rebuild.md)。
+- 依存・`unsafe`・公開 API・保存形式・CI の変更なし。
