@@ -5152,7 +5152,8 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 公開 trait `LlmClient` に `complete_interruptible` を足した（既定の実装つき）。上書きしない実装は、戻った直後に止まる。
 - 埋め込み利用で次の文を送らない間は、自動では放さないと決め、呼び出し側の使い方を書いた。
 - 一意キー索引の分割した作り直しの途中と後の、増分バックアップ・途中の時点への復元の後の索引を試験で固定した。
-- テスト: `core/planner_wait_tests.rs`・`query_planner.rs`・`constraint/unique_index/rebuild_tests/backup.rs`。
+- テスト: `core/planner_wait_tests.rs`・`query_planner.rs`・`constraint/unique_index/rebuild_tests/backup.rs`・
+  wire-server の `tests/wire4661_planner_wait.rs`（黙ったままの LLM へ本物の `OllamaClient` を向ける）。
 - 残り: 結果を送る間は #4714 で扱う。
 - 記録先: [explicit-transaction.md](explicit-transaction.md)「占有を持ち続けられる時間」・
   [unique-index-split-rebuild.md](unique-index-split-rebuild.md)。
