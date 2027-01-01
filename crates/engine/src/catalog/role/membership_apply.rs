@@ -283,7 +283,7 @@ impl Storage {
     ) -> Result<u64> {
         validate_tenant(tenant)?;
         self.run_catalog_write(target, |w| {
-            let id = super::create_role_in_txn(w, tenant, def)?;
+            let id = super::create_role_in_txn(w, self.role_id_floor(), tenant, def)?;
             let stage = CatalogStage::Write(w);
             let me = [MemberSpec::Name(def.name.clone())];
             let me_role = [def.name.clone()];

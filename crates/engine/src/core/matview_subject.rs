@@ -372,7 +372,8 @@ impl EngineCore {
                 "only REFRESH MATERIALIZED VIEW is accepted here",
             ));
         }
-        let recheck = WriterRecheckScope::enter();
+        let role = self.statement_role(Some(ctx.tenant_id()), &session)?;
+        let recheck = WriterRecheckScope::enter(role);
         let mut parsed = {
             let resolver = self.schema_resolver_for(ctx, &session);
             self.parse_tokens_gated(

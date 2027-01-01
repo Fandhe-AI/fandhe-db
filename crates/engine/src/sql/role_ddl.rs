@@ -21,8 +21,9 @@
 
 use crate::catalog::role::membership_apply::{MembershipChangeError, NewRoleMemberships};
 use crate::catalog::role::{
-    DropRolesError, RoleDef, SetRoleResolution, ROLE_ALREADY_EXISTS_MESSAGE,
-    ROLE_HAS_DEPENDENTS_MESSAGE, ROLE_IN_SESSION_USE_MESSAGE, ROLE_NOT_FOUND_MESSAGE,
+    resolve_settable_role_in_txn, DropRolesError, RoleDef, SetRoleResolution,
+    ROLE_ALREADY_EXISTS_MESSAGE, ROLE_HAS_DEPENDENTS_MESSAGE, ROLE_IN_SESSION_USE_MESSAGE,
+    ROLE_NOT_FOUND_MESSAGE,
 };
 use crate::catalog::CatalogError;
 use crate::crypto::scram_verifier::{
@@ -378,8 +379,13 @@ pub(crate) fn execute_alter_role_in(
 /// `SET [SESSION] ROLE`／`RESET ROLE` を実行する（Issue #1963）。判定順は未束縛 `42501`（照会より前）→
 /// 自テナントのカタログで名前解決（不在・他テナントのみは同じ `42704`）→ 認可（`42501`）→ 代入。
 /// 失敗した `SET ROLE` はセッションを変えない。`SessionState` を書き換えるのは認可後の 1 か所だけ。
+///
+/// `writer` は明示 Tx が占有中の共有 write txn（Issue #4354）。`Some` なら名前とメンバーシップをそこから引き、
+/// 同じ Tx で作成・改名・削除・付与・剥奪した結果で判定する（確定済みカタログを読まない）。`None` は
+/// 自動コミットと、占有をまだ持たない Tx（自分の変更が無いので確定済みが現在の状態）。
 pub(crate) fn execute_set_role(
     storage: &Storage,
+    writer: Option<&redb::WriteTransaction>,
     tenant_id: &str,
     session: &mut SessionState,
     stmt: &ValidatedSetRole,
@@ -393,16 +399,19 @@ pub(crate) fn execute_set_role(
             let Some(session_role) = session.session_role_id() else {
                 return Err(SqlSurfaceError::InsufficientPrivilege);
             };
-            match storage
-                .resolve_settable_role(tenant_id, session_role, name)
-                .map_err(|e| map_role_error(e, name))?
-            {
+            let resolution = match writer {
+                Some(write_txn) => {
+                    resolve_settable_role_in_txn(write_txn, tenant_id, session_role, name)
+                }
+                None => storage.resolve_settable_role(tenant_id, session_role, name),
+            };
+            match resolution.map_err(|e| map_role_error(e, name))? {
                 SetRoleResolution::NotFound => {
                     Err(SqlSurfaceError::UndefinedRole { name: name.clone() })
                 }
                 SetRoleResolution::Denied => Err(SqlSurfaceError::InsufficientPrivilege),
                 SetRoleResolution::Allowed(id) => {
-                    session.set_current_role_id(id);
+                    session.set_current_role(id, name);
                     Ok(())
                 }
             }

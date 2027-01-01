@@ -925,6 +925,8 @@ pub struct CopyInSession {
     /// 採番の ACL 主体（束縛ロール ID。`begin_copy` 時のセッションの `acl_checked_principal`。
     /// セッションなしの確定入口が SEQUENCE の権限検査を `None` へ落とさないために [`CopyInBatch`] へ運ぶ）。
     sequence_acl_role: Option<u64>,
+    /// 開始時の現在ロール。確定の占有を待つ間の削除を確かめるために運ぶ（Issue #4354）。
+    role: crate::sql::privilege_gate::writer_recheck::StatementRole,
 }
 
 /// COPY の 1 列分の種別（binary 形式の型変換を wire-server が選ぶための公開情報。
@@ -1131,6 +1133,7 @@ impl CopyInSession {
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
+        role: crate::sql::privilege_gate::writer_recheck::StatementRole,
         table: String,
         columns: Vec<String>,
         format: CopyFormat,
@@ -1189,6 +1192,7 @@ impl CopyInSession {
             policy_role: crate::sql::policy_applicability::current_policy_role(),
             privilege_recheck: None,
             sequence_acl_role: None,
+            role,
         })
     }
 
@@ -1327,6 +1331,7 @@ impl CopyInSession {
             policy_role,
             privilege_recheck,
             sequence_acl_role,
+            role,
             ..
         } = self;
         sink.deadline.check()?;
@@ -1355,6 +1360,7 @@ impl CopyInSession {
             privilege_recheck,
             deadline: sink.deadline,
             sequence_acl_role,
+            role,
         })
     }
 }
@@ -1386,6 +1392,8 @@ pub struct CopyInBatch {
     pub(crate) deadline: crate::interrupt::StatementDeadline,
     /// 採番の ACL 主体（[`CopyInSession`] から引き継ぐ）。
     pub(crate) sequence_acl_role: Option<u64>,
+    /// 開始時の現在ロール（[`CopyInSession`] から引き継ぐ。Issue #4354）。
+    pub(crate) role: crate::sql::privilege_gate::writer_recheck::StatementRole,
 }
 
 impl CopyInBatch {

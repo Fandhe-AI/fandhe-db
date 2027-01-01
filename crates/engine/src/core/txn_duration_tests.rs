@@ -533,3 +533,49 @@ fn commit_stops_during_the_deferred_checks_only() {
     c.ok("COMMIT");
     assert_eq!(rows(&core, "other"), 1);
 }
+
+/// 上限で終わった Tx の中の切り替えは、`ROLLBACK`（失敗した `COMMIT` の後を含む）で開始前の現在ロールに戻る（Issue #4354）。
+#[test]
+fn the_role_is_restored_after_a_transaction_ends_at_the_limit() {
+    let (_g, core) = open("txn-duration-role");
+    let role = |name: &str| {
+        let def = crate::catalog::role::RoleDef {
+            id: 0,
+            name: name.to_string(),
+            attributes: Default::default(),
+            connection_limit: -1,
+            valid_until: None,
+            scram_verifier: Vec::new(),
+            legacy_phc: Vec::new(),
+        };
+        core.storage.create_role("t1", &def).expect("role")
+    };
+    let (login, other, op) = (role("ra"), role("grp"), role("op"));
+    let mut admin = Conn::new(&core);
+    assert!(admin.session.bind_resolution_tenant("t1"));
+    admin.session.bind_role_ids(op, op);
+    admin.ok("GRANT grp TO ra");
+    admin.ok("GRANT INSERT ON other TO grp");
+    drop(admin);
+    for commit_first in [false, true] {
+        let mut c = Conn::new(&core);
+        assert!(c.session.bind_resolution_tenant("t1"));
+        c.session.bind_role_ids(login, login);
+        c.ok("BEGIN");
+        c.ok("SET ROLE grp");
+        assert_eq!(c.session.current_role_id(), Some(other));
+        c.ok(FIRST_WRITE);
+        let jump = schedule_clock_jump(0, JUMP);
+        let error = c
+            .run("INSERT INTO other (id) VALUES (2)")
+            .expect_err("the limit passed");
+        drop(jump);
+        assert_stopped(&core, &c, &error, "SET ROLE");
+        if commit_first {
+            let refused = c.run("COMMIT").expect_err("the transaction has failed");
+            assert_eq!(refused.wire_code(), "25P02");
+        }
+        c.ok("ROLLBACK");
+        assert_eq!(c.session.current_role_id(), Some(login), "{commit_first}");
+    }
+}

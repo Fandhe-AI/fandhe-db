@@ -1522,3 +1522,391 @@ fn a_grant_in_the_same_transaction_is_honoured() {
         }
     }
 }
+
+/// 占有を待つ間に現在ロール（`SET ROLE` 済み）が削除された文は、要求が `PUBLIC` の付与で満たされる形・占有の後の
+/// 判定を持たない文でも固定文言の `42501`（Issue #4354）。削除しなければ成功する。
+#[test]
+fn a_current_role_dropped_while_waiting_for_the_writer_is_refused() {
+    const SETUP: &[&str] = &[
+        "CREATE ROLE sw",
+        "GRANT sw TO act",
+        "CREATE TABLE pt (id BIGINT PRIMARY KEY, n BIGINT)",
+        "GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON pt TO PUBLIC",
+        "CREATE SEQUENCE ps",
+        "GRANT USAGE, UPDATE ON SEQUENCE ps TO PUBLIC",
+    ];
+    const STATEMENTS: &[&str] = &[
+        "INSERT INTO pt (id, n) VALUES (1, 1)",
+        "UPDATE pt SET n = 2",
+        "DELETE FROM pt",
+        "TRUNCATE pt",
+        "SELECT id FROM pt FOR UPDATE",
+        "SELECT nextval('ps')",
+        "LOCK TABLE pt IN ACCESS SHARE MODE",
+    ];
+    let mut failures = Vec::new();
+    for path in [
+        Path::Autocommit,
+        Path::Txn,
+        Path::Implicit,
+        Path::Extended,
+        Path::ExtendedTxn,
+    ] {
+        for sql in STATEMENTS {
+            // `LOCK TABLE` は明示 Tx の簡易クエリで流す。
+            if sql.starts_with("LOCK") && !matches!(path, Path::Txn) {
+                continue;
+            }
+            let race = Race {
+                label: "writer-recheck-dropped-role",
+                setup: SETUP,
+                before: &["SET ROLE sw"],
+                first: &[],
+                path,
+                at: SyncPoint::WriterWaiting,
+            };
+            for (changes, want) in [(&[][..], "ok"), (&["DROP ROLE sw"][..], "42501")] {
+                let (core, _g, mut s, calls) = race.start(changes);
+                s.allow_ddl();
+                let (answer, reached) = race.answer_on(&core, s, &calls, sql);
+                if !reached || !answer.starts_with(want) || answer.contains("writer kept") {
+                    failures.push(format!(
+                        "{path:?} {sql} {changes:?}: reached={reached} {answer}"
+                    ));
+                }
+            }
+        }
+    }
+    // `COPY ... FROM STDIN` は確定の占有を待つ間に削除する。
+    for in_txn in [false, true] {
+        let race = Race {
+            label: "writer-recheck-dropped-role-copy",
+            setup: SETUP,
+            before: &["SET ROLE sw"],
+            first: &[],
+            path: Path::Autocommit,
+            at: SyncPoint::WriterWaiting,
+        };
+        for (changes, want) in [(&[][..], "ok"), (&["DROP ROLE sw"][..], "42501")] {
+            let (core, _g, mut s, calls) = race.start(changes);
+            let mut t = core.new_session_transaction();
+            if in_txn {
+                core.execute_sql_in_txn(&ctx("alice"), &mut s, &mut t, "BEGIN")
+                    .expect("begin");
+            }
+            let sql = "COPY pt (id, n) FROM STDIN";
+            let answer = copy_in(&core, &mut s, &mut t, sql, "9\t9\n", || {});
+            let reached = calls.load(Ordering::SeqCst) >= 1;
+            if !reached || !answer.starts_with(want) {
+                failures.push(format!(
+                    "COPY in_txn={in_txn} {changes:?}: reached={reached} {answer}"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+const SWITCHED_SETUP: &[&str] = &[
+    "CREATE ROLE sw",
+    "GRANT sw TO act",
+    "CREATE TABLE pt (id BIGINT PRIMARY KEY, n BIGINT)",
+    "INSERT INTO pt (id, n) VALUES (1, 1), (2, 2), (3, 3)",
+    "GRANT SELECT, UPDATE, DELETE ON pt TO PUBLIC",
+    "CREATE SEQUENCE ps",
+    "GRANT USAGE, UPDATE ON SEQUENCE ps TO PUBLIC",
+];
+
+/// `at` 番目（0 始まり）に占有を待ち始めた時点で、別の接続が `sw` を削除するようにする。
+fn drop_sw_at_wait(core: &Arc<EngineCore>, at: usize) -> Arc<AtomicUsize> {
+    let seen = Arc::new(AtomicUsize::new(0));
+    let (weak, count): (Weak<_>, _) = (Arc::downgrade(core), Arc::clone(&seen));
+    core.storage.set_sync_hook(Some(Arc::new(move |p| {
+        if p != SyncPoint::WriterWaiting || count.fetch_add(1, Ordering::SeqCst) != at {
+            return;
+        }
+        let core = weak.upgrade().expect("core");
+        std::thread::spawn(move || {
+            core.execute_sql_in_session(&ctx("alice"), &mut bound(1, true), "DROP ROLE sw")
+                .expect("drop role");
+        })
+        .join()
+        .expect("join");
+    })));
+    seen
+}
+
+/// 採番つきの `COPY ... TO`（占有を持たない入口の 3 つ）も、占有を待つ間の削除を拒否する（Issue #4354）。
+#[test]
+fn a_current_role_dropped_while_a_numbering_copy_waits_is_refused() {
+    const SQL: &str = "COPY (SELECT nextval('ps') FROM pt) TO STDOUT";
+    let mut failures = Vec::new();
+    for entry in ["begin_copy", "begin_copy_in_txn", "in BEGIN"] {
+        for (dropped, want) in [(false, "ok"), (true, "42501")] {
+            let (core, _g) = new_core_with("writer-recheck-dropped-copy-to", None);
+            let core = Arc::new(core);
+            world(&core);
+            for sql in SWITCHED_SETUP {
+                core.execute_sql_in_session(&ctx("alice"), &mut bound(1, true), sql)
+                    .unwrap_or_else(|e| panic!("{sql}: {e}"));
+            }
+            let mut s = bound(2, false);
+            core.execute_sql_in_session(&ctx("alice"), &mut s, "SET ROLE sw")
+                .expect("set role");
+            let mut t = core.new_session_transaction();
+            if entry == "in BEGIN" {
+                core.execute_sql_in_txn(&ctx("alice"), &mut s, &mut t, "BEGIN")
+                    .expect("begin");
+            }
+            // 削除しない回は、同期点に反応しない。
+            let seen = drop_sw_at_wait(&core, if dropped { 0 } else { usize::MAX });
+            let got = match entry {
+                "begin_copy" => core.begin_copy(&ctx("alice"), &s, SQL).map(drop),
+                _ => core
+                    .begin_copy_in_txn(&ctx("alice"), &s, &mut t, SQL)
+                    .map(drop),
+            };
+            let got = got.map_or_else(|e| format!("{}: {e}", e.wire_code()), |()| "ok".into());
+            if seen.load(Ordering::SeqCst) == 0 || !got.starts_with(want) {
+                failures.push(format!("{entry} dropped={dropped}: {got}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// 分割実行は、最初のチャンクの前でも、チャンクの間でも、削除された現在ロールでは書き続けない（Issue #4354）。
+#[test]
+fn a_current_role_dropped_during_partitioned_dml_stops_the_job() {
+    let statements = [
+        (
+            "UPDATE pt SET n = 9 WHERE id > 0 USING OPERATION_ID 'u1' PARTITIONED CHUNK 1",
+            "SELECT count(*) FROM pt WHERE n = 9",
+        ),
+        (
+            "DELETE FROM pt WHERE id > 0 USING OPERATION_ID 'd1' PARTITIONED CHUNK 1",
+            "SELECT 3 - count(*) FROM pt",
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (sql, changed) in statements {
+        // `(削除する占有待ちの順番, 期待の応答, 適用される行数)`。
+        for (at, want, rows) in [(usize::MAX, "ok", 3), (0, "42501", 0), (1, "VD001", 1)] {
+            let (core, _g) = new_core_with("writer-recheck-dropped-chunk", None);
+            let core = Arc::new(core);
+            world(&core);
+            for sql in SWITCHED_SETUP {
+                core.execute_sql_in_session(&ctx("alice"), &mut bound(1, true), sql)
+                    .unwrap_or_else(|e| panic!("{sql}: {e}"));
+            }
+            let mut s = bound(2, false);
+            core.execute_sql_in_session(&ctx("alice"), &mut s, "SET ROLE sw")
+                .expect("set role");
+            drop_sw_at_wait(&core, at);
+            let got = core.execute_sql_in_session(&ctx("alice"), &mut s, sql);
+            let got = got.map_or_else(|e| format!("{}: {e}", e.wire_code()), |_| "ok".into());
+            core.storage.set_sync_hook(None);
+            let applied = op_rows(&core, changed);
+            if !got.starts_with(want) || !applied.contains(&format!("({rows})")) {
+                failures.push(format!("{sql} at={at}: {got} applied={applied}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// 区間へ現在ロールを渡さない 3 つの開始（複数文の暗黙 Tx の 2 入口と `Sync` 区間）は、占有を待つ間に削除されると、
+/// 中の最初の文が何も書かずに `42501` になる（Issue #4354）。
+#[test]
+fn a_current_role_dropped_while_an_implicit_transaction_waits_is_refused() {
+    const UPDATE: &str = "UPDATE pt SET n = 9 WHERE id > 0 USING OPERATION_ID 'u1'";
+    let mut failures = Vec::new();
+    for entry in ["implicit", "implicit_for", "sync_section"] {
+        for sql in [UPDATE, "SELECT nextval('ps')"] {
+            for (dropped, want) in [(false, "ok"), (true, "42501")] {
+                let (core, _g) = new_core_with("writer-recheck-dropped-implicit", None);
+                let core = Arc::new(core);
+                world(&core);
+                for sql in SWITCHED_SETUP {
+                    core.execute_sql_in_session(&ctx("alice"), &mut bound(1, true), sql)
+                        .unwrap_or_else(|e| panic!("{sql}: {e}"));
+                }
+                let mut s = bound(2, false);
+                core.execute_sql_in_session(&ctx("alice"), &mut s, "SET ROLE sw")
+                    .expect("set role");
+                let parsed = core.parse_sql(sql).expect("parse");
+                let mut t = core.new_session_transaction();
+                let seen = drop_sw_at_wait(&core, if dropped { 0 } else { usize::MAX });
+                match entry {
+                    "implicit" => core.begin_implicit_transaction(&mut t, &s),
+                    "implicit_for" => core.begin_implicit_transaction_for(&mut t, &s, &[sql]),
+                    _ => core
+                        .begin_sync_section_transaction(&mut t, &s, &parsed)
+                        .map(|started| assert!(started)),
+                }
+                .expect("begin");
+                core.storage.set_sync_hook(None);
+                let got = core.execute_sql_in_txn(&ctx("alice"), &mut s, &mut t, sql);
+                let got = got.map_or_else(|e| format!("{}: {e}", e.wire_code()), |_| "ok".into());
+                if seen.load(Ordering::SeqCst) == 0 || !got.starts_with(want) {
+                    failures.push(format!("{entry} {sql} dropped={dropped}: {got}"));
+                }
+                // 拒否された文の後に確定を試みても、行も採番も残らない。
+                if dropped {
+                    let _ = t.commit_implicit(&mut s);
+                    let rows = op_rows(&core, "SELECT count(*) FROM pt WHERE n = 9");
+                    let next = op_rows(&core, "SELECT nextval('ps')");
+                    if !rows.contains("(0)") || !next.contains("(1)") {
+                        failures.push(format!("{entry} {sql} left rows={rows} next={next}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// 区間へ現在ロールを渡さない 3 つの開始は、削除された後でも先頭の `RESET ROLE` で元のロールへ戻り、書ける
+/// （渡さない理由。Issue #4354）。
+#[test]
+fn reset_role_leads_an_implicit_transaction_after_the_current_role_was_dropped() {
+    const UPDATE: &str = "UPDATE pt SET n = 9 WHERE id > 0 USING OPERATION_ID 'u1'";
+    for entry in ["implicit", "implicit_for", "sync_section"] {
+        let (core, _g) = new_core_with("writer-recheck-reset-implicit", None);
+        let core = Arc::new(core);
+        world(&core);
+        for sql in SWITCHED_SETUP {
+            core.execute_sql_in_session(&ctx("alice"), &mut bound(1, true), sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        let mut s = bound(2, false);
+        core.execute_sql_in_session(&ctx("alice"), &mut s, "SET ROLE sw")
+            .expect("set role");
+        let parsed = core.parse_sql(UPDATE).expect("parse");
+        let mut t = core.new_session_transaction();
+        drop_sw_at_wait(&core, 0);
+        match entry {
+            "implicit" => core.begin_implicit_transaction(&mut t, &s),
+            "implicit_for" => {
+                core.begin_implicit_transaction_for(&mut t, &s, &["RESET ROLE", UPDATE])
+            }
+            _ => core
+                .begin_sync_section_transaction(&mut t, &s, &parsed)
+                .map(|started| assert!(started)),
+        }
+        .unwrap_or_else(|e| panic!("{entry}: {e}"));
+        core.storage.set_sync_hook(None);
+        for sql in ["RESET ROLE", UPDATE] {
+            core.execute_sql_in_txn(&ctx("alice"), &mut s, &mut t, sql)
+                .unwrap_or_else(|e| panic!("{entry} {sql}: {e}"));
+        }
+        t.commit_implicit(&mut s).expect("commit");
+        let rows = op_rows(&core, "SELECT count(*) FROM pt WHERE n = 9");
+        assert!(rows.contains("(3)"), "{entry}: {rows}");
+    }
+}
+
+/// 分割実行の取り消しの後始末の占有を待つ間に現在ロールが削除されると、後始末は拒否され、ジョブは中断のまま残る
+/// （応答は部分完了の `VD001`）。残った記録は権限のある側の `CANCEL` で片づく。権限の剥奪では後始末が通り、
+/// 取り消し済み（`VD002`）になる（Issue #4354）。
+#[test]
+fn a_cancel_cleanup_after_a_dropped_role_leaves_a_cancellable_job() {
+    const UPDATE: &str =
+        "UPDATE pt SET n = 9 WHERE id > 0 USING OPERATION_ID 'u1' PARTITIONED CHUNK 1";
+    const CANCEL: &str = "CANCEL PARTITIONED DML 'u1' ON pt";
+    const SHOW: &str = "SHOW PARTITIONED DML 'u1' ON pt";
+    let mut observed = Vec::new();
+    for change in ["DROP ROLE sw", "REVOKE UPDATE ON pt FROM PUBLIC"] {
+        let (core, _g) = new_core_with("writer-recheck-cancel-cleanup", None);
+        let core = Arc::new(core);
+        world(&core);
+        for sql in SWITCHED_SETUP {
+            core.execute_sql_in_session(&ctx("alice"), &mut bound(1, true), sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        let mut s = bound(2, false);
+        core.execute_sql_in_session(&ctx("alice"), &mut s, "SET ROLE sw")
+            .expect("set role");
+        // 2 番目のチャンクの占有待ちで取り消しを要求し、その後始末の占有待ちで変更を確定させる。
+        let (weak, count): (Weak<_>, _) = (Arc::downgrade(&core), AtomicUsize::new(0));
+        core.storage.set_sync_hook(Some(Arc::new(move |p| {
+            if p != SyncPoint::WriterWaiting {
+                return;
+            }
+            let sql = match count.fetch_add(1, Ordering::SeqCst) {
+                1 => CANCEL,
+                2 => change,
+                _ => return,
+            };
+            let core = weak.upgrade().expect("core");
+            std::thread::spawn(move || {
+                core.execute_sql_in_session(&ctx("alice"), &mut bound(1, true), sql)
+                    .unwrap_or_else(|e| panic!("{sql}: {e}"));
+            })
+            .join()
+            .expect("join");
+        })));
+        let got = core.execute_sql_in_session(&ctx("alice"), &mut s, UPDATE);
+        let got = got.map_or_else(|e| e.wire_code().to_string(), |_| "ok".into());
+        core.storage.set_sync_hook(None);
+        let left = op_rows(&core, SHOW);
+        let cancelled = core.execute_sql_in_session(&ctx("alice"), &mut bound(1, true), CANCEL);
+        cancelled.unwrap_or_else(|e| panic!("cancel: {e}"));
+        let after = op_rows(&core, SHOW);
+        let rows = op_rows(&core, "SELECT count(*) FROM pt WHERE n = 9");
+        observed.push((got, left, after, rows));
+    }
+    let want = [("VD001", "interrupted"), ("VD002", "cancelled")];
+    for ((got, left, after, rows), (code, status)) in observed.iter().zip(want) {
+        assert_eq!(got, code, "{observed:?}");
+        assert!(left.contains(status), "{observed:?}");
+        assert!(after.contains("cancelled"), "{observed:?}");
+        assert!(rows.contains("(1)"), "{observed:?}");
+    }
+    assert_eq!(observed.len(), want.len());
+}
+
+/// 中断のまま残ったジョブは、同じ文の再実行でも続きから完了する（取り消しの要求は記録に残らない）。
+#[test]
+fn a_job_left_by_a_refused_cancel_cleanup_resumes_when_run_again() {
+    const UPDATE: &str =
+        "UPDATE pt SET n = 9 WHERE id > 0 USING OPERATION_ID 'u1' PARTITIONED CHUNK 1";
+    let (core, _g) = new_core_with("writer-recheck-cancel-resume", None);
+    let core = Arc::new(core);
+    world(&core);
+    for sql in SWITCHED_SETUP {
+        core.execute_sql_in_session(&ctx("alice"), &mut bound(1, true), sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let mut s = bound(2, false);
+    core.execute_sql_in_session(&ctx("alice"), &mut s, "SET ROLE sw")
+        .expect("set role");
+    let (weak, count): (Weak<_>, _) = (Arc::downgrade(&core), AtomicUsize::new(0));
+    core.storage.set_sync_hook(Some(Arc::new(move |p| {
+        if p != SyncPoint::WriterWaiting {
+            return;
+        }
+        let sql = match count.fetch_add(1, Ordering::SeqCst) {
+            1 => "CANCEL PARTITIONED DML 'u1' ON pt",
+            2 => "DROP ROLE sw",
+            _ => return,
+        };
+        let core = weak.upgrade().expect("core");
+        std::thread::spawn(move || {
+            core.execute_sql_in_session(&ctx("alice"), &mut bound(1, true), sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        })
+        .join()
+        .expect("join");
+    })));
+    assert!(core
+        .execute_sql_in_session(&ctx("alice"), &mut s, UPDATE)
+        .is_err());
+    core.storage.set_sync_hook(None);
+    core.execute_sql_in_session(&ctx("alice"), &mut s, "RESET ROLE")
+        .expect("reset role");
+    core.execute_sql_in_session(&ctx("alice"), &mut s, UPDATE)
+        .expect("run again");
+    let rows = op_rows(&core, "SELECT count(*) FROM pt WHERE n = 9");
+    assert!(rows.contains("(3)"), "{rows}");
+}

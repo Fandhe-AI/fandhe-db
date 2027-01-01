@@ -169,8 +169,7 @@ fn rejected_forms_map_to_documented_sqlstates() {
 }
 
 /// SQL-80・Issue #3316: 明示 Tx 内のロール DDL は COMMIT まで効かず、ROLLBACK では何も残らない。
-/// 権限の無いセッションは対象の有無を問わず `42501`（writer を取らない）。積んだ後の読み書きは固定の `0A000`。
-// tracked: #4354
+/// 権限の無いセッションは対象の有無を問わず `42501`（writer を取らない）。
 #[test]
 fn explicit_transaction_applies_role_ddl_only_at_commit() {
     let (_g, _p, core) = open_core("sql39-tx");
@@ -194,7 +193,8 @@ fn explicit_transaction_applies_role_ddl_only_at_commit() {
             .unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
     assert_eq!(code(&core, "alice", &mut allowed, "DROP ROLE r"), "42704");
-    // 積んだ後の読み取りは write txn の ACL で受理し（Issue #4154）、`SET ROLE` は `0A000` のまま。
+    // 積んだ後の読み取りは write txn の ACL で受理する（Issue #4154）。ロールを束縛していないセッションの
+    // `SET ROLE` は、DDL を積んだ後でも autocommit と同じ `42501`（Issue #4354）。
     let mut txn = core.new_session_transaction();
     core.execute_sql_in_txn(&ctx("alice"), &mut allowed, &mut txn, "BEGIN")
         .expect("begin");
@@ -204,8 +204,8 @@ fn explicit_transaction_applies_role_ddl_only_at_commit() {
         .expect("follower accepted");
     let err = core
         .execute_sql_in_txn(&ctx("alice"), &mut allowed, &mut txn, "SET ROLE r")
-        .expect_err("follower rejected");
-    assert_eq!(err.wire_code(), "0A000");
+        .expect_err("unbound session cannot switch");
+    assert_eq!(err.wire_code(), "42501");
     core.execute_sql_in_txn(&ctx("alice"), &mut allowed, &mut txn, "ROLLBACK")
         .expect("rollback");
     // COMMIT: 作成が確定し、同じ Tx の DROP と合わせて原子的。

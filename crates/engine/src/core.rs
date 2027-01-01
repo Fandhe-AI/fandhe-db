@@ -49,7 +49,9 @@ use crate::policy::{PolicyContext, PolicyError};
 use crate::recovery::required_op_id::{LedgerMode, OperationId};
 use crate::rls::{ImplicitRlsHook, PrefilterSnapshot, RlsError};
 use crate::search_engine;
-use crate::sql::privilege_gate::writer_recheck::{AfterWriter, NotNeeded, WriterRecheckScope};
+use crate::sql::privilege_gate::writer_recheck::{
+    AfterWriter, NotNeeded, StatementRole, SwitchedRole, WriterRecheckScope,
+};
 use crate::sql::session_settings::SettingKey;
 use crate::storage::rowid::hit_id_for_response;
 use crate::storage::{Row, Storage, StorageError};
@@ -5711,6 +5713,7 @@ impl EngineCore {
         session: &crate::sql::mode::SessionState,
     ) -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
         WriterRecheckScope::run_decided(
+            StatementRole::per_statement(),
             AfterWriter::NotNeeded(NotNeeded::JudgedPerStatement),
             || txn.begin_implicit(&self.storage, session),
         )
@@ -5786,6 +5789,7 @@ impl EngineCore {
         self.precheck_section_writer(section_session, txn, parsed)
             .map_err(|e| self.scrub_error_in_txn(section_session, txn, e))?;
         WriterRecheckScope::run_decided(
+            StatementRole::per_statement(),
             AfterWriter::NotNeeded(NotNeeded::JudgedPerStatement),
             || txn.begin_sync_section(&self.storage, section_session, wait),
         )
@@ -5843,6 +5847,7 @@ impl EngineCore {
             );
         }
         WriterRecheckScope::run_decided(
+            StatementRole::per_statement(),
             AfterWriter::NotNeeded(NotNeeded::JudgedPerStatement),
             || txn.begin_implicit_with(&self.storage, session, nowait),
         )
@@ -7310,6 +7315,121 @@ impl EngineCore {
         )
     }
 
+    /// `SET ROLE` で切り替え中のセッションの現在ロールが、テナントに実在することを確かめる（Issue #4354。
+    /// SQL-39・SQL-40 のポインタ）。実行・Parse・Describe・`COPY` の各入口が文を進める前に呼ぶ。
+    ///
+    /// 別のセッションの `DROP ROLE` はセッションが覚えた内部 ID を変えず、権限の判定はロールの実在を見ずに
+    /// PUBLIC の付与を合算するため、ここで拒否する。
+    ///
+    /// `writer` は明示 Tx が占有中の共有 write txn（同じ Tx で作成・削除したロールを反映する）。`None` は最新の
+    /// 確定済み（占有の後の確かめは、文の区間が持つ [`StatementRole`] で行う）。不在は固定文言の `42501`、
+    /// 読み取りの失敗は `XX000`（どちらも拒否。対象の名前・ID・テナントを含めない）。
+    fn require_switched_role_exists(
+        &self,
+        tenant: Option<&str>,
+        session: &crate::sql::mode::SessionState,
+        writer: Option<&redb::WriteTransaction>,
+    ) -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
+        use crate::sql::allowlist::SqlSurfaceError;
+        let role = self.statement_role(tenant, session)?;
+        if role.is_unswitched() {
+            return Ok(());
+        }
+        match writer {
+            Some(write_txn) => role.check(write_txn),
+            None => {
+                let src =
+                    self.storage
+                        .db()
+                        .begin_read()
+                        .map_err(|_| SqlSurfaceError::Internal {
+                            detail: "could not verify the current role".to_string(),
+                        })?;
+                role.check(&src)
+            }
+        }
+    }
+
+    /// 文の区間と実在確認に使う現在ロール。切り替えていないセッション（現在ロールが未束縛かセッションのロールと同じ）
+    /// は何も確かめない値になる。一時コア（`session_owned_storage`）はロールのカタログを持たず、呼び出し元の永続コアが
+    /// 先に確かめる。テナントが決まらないのに切り替え中なら判定できないので `42501`。
+    fn statement_role(
+        &self,
+        tenant: Option<&str>,
+        session: &crate::sql::mode::SessionState,
+    ) -> Result<StatementRole, crate::sql::allowlist::SqlSurfaceError> {
+        let Some(current) = session.current_role_id() else {
+            return Ok(StatementRole::of(None));
+        };
+        if session.session_role_id() == Some(current) || self.session_owned_storage {
+            return Ok(StatementRole::of(None));
+        }
+        let tenant = tenant.ok_or(crate::sql::allowlist::SqlSurfaceError::InsufficientPrivilege)?;
+        Ok(StatementRole::of(Some(SwitchedRole::new(
+            tenant,
+            current,
+            session.current_role_name(),
+        ))))
+    }
+
+    /// [`Self::require_switched_role_exists`] を解析済みの文へ適用する。`SET ROLE`・`RESET ROLE`・`DISCARD ALL` と
+    /// トランザクション制御は通す（削除されたロールから抜け、接続と Tx を元へ戻せるようにする）。
+    fn require_switched_role_for(
+        &self,
+        parsed: &ParsedSql,
+        tenant: Option<&str>,
+        session: &crate::sql::mode::SessionState,
+        writer: Option<&redb::WriteTransaction>,
+    ) -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
+        if matches!(
+            parsed.peel_session_route(),
+            ParsedSql::SetRole(_)
+                | ParsedSql::DiscardAll
+                | ParsedSql::Transaction(_)
+                | ParsedSql::SetTransaction(_)
+        ) {
+            return Ok(());
+        }
+        self.require_switched_role_exists(tenant, session, writer)
+    }
+
+    /// 解析に失敗した文でも、削除された現在ロールには解析の誤り（表・列の有無が分かる）を返さない（Issue #4354）。
+    /// 構文の誤りはそのまま返す。
+    fn mask_error_for_dropped_role(
+        &self,
+        tenant: Option<&str>,
+        session: &crate::sql::mode::SessionState,
+        writer: Option<&redb::WriteTransaction>,
+        error: crate::sql::allowlist::SqlSurfaceError,
+    ) -> crate::sql::allowlist::SqlSurfaceError {
+        if error.wire_code() == "42601" {
+            return error;
+        }
+        match self.require_switched_role_exists(tenant, session, writer) {
+            Ok(()) => error,
+            Err(denied) => denied,
+        }
+    }
+
+    /// [`Self::require_switched_role_for`] の、拡張クエリの各段が使う Tx 版。`Failed` の Tx は
+    /// 後段の `25P02` を優先して何も読まない。
+    fn require_switched_role_in_txn(
+        &self,
+        parsed: &ParsedSql,
+        session: &crate::sql::mode::SessionState,
+        txn: &crate::sql::transaction::SessionTransaction<'_>,
+    ) -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
+        if txn.status() == crate::sql::transaction::TransactionStatus::Failed {
+            return Ok(());
+        }
+        self.require_switched_role_for(
+            parsed,
+            session.resolution_tenant(),
+            session,
+            txn.write_txn(),
+        )
+    }
+
     /// [`Self::schema_resolver`] のセッション（主体）付き版（Issue #2234、設計記録 K1・K3）。解決した SCHEMA
     /// に対して束縛ロールの USAGE を検査する。順序は「自テナント内の解決 → 権限検査」で、他テナントの
     /// SCHEMA・不在は解決器が先に `None`（`3F000`）にする（権限の有無が存在オラクルにならない）。USAGE が
@@ -7770,7 +7890,8 @@ impl EngineCore {
         session: &crate::sql::mode::SessionState,
     ) -> Result<WriterRecheckScope, crate::sql::allowlist::SqlSurfaceError> {
         self.reject_if_read_only(session)?;
-        Ok(WriterRecheckScope::enter())
+        let role = self.statement_role(session.resolution_tenant(), session)?;
+        Ok(WriterRecheckScope::enter(role))
     }
 
     /// HTTP（NoSQL）表層の bound 書き込み API で、対象表に `required_bits` の権限があるかを判定する
@@ -8088,10 +8209,11 @@ impl EngineCore {
     /// [`WriterRecheckScope::run_decided`] の、置いたことを試験へ知らせる版。
     fn run_after_writer<T>(
         &self,
+        role: StatementRole,
         decision: AfterWriter,
         run: impl FnOnce() -> Result<T, crate::sql::allowlist::SqlSurfaceError>,
     ) -> Result<T, crate::sql::allowlist::SqlSurfaceError> {
-        WriterRecheckScope::run(|scope| {
+        WriterRecheckScope::run(role, |scope| {
             self.decide_after_writer(scope, decision);
             run()
         })
@@ -9086,6 +9208,7 @@ impl EngineCore {
         point: &AutocommitReadPoint,
     ) -> Result<std::sync::Arc<PreparedSql>, crate::sql::allowlist::SqlSurfaceError> {
         let result = (|| {
+            self.require_switched_role_in_txn(&prepared.dummy_parsed, session, txn)?;
             // Issue #3551: DDL 済みの Tx では、名前解決を write txn の内容（重ね見）で行う。
             let _overlay = crate::sql::txn_overlay::TxnCatalogOverlayScope::enter_for_prepared(
                 &self.storage,
@@ -9796,9 +9919,12 @@ impl EngineCore {
         parsed: &ParsedSql,
     ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
         Self::check_resolution_tenant(session, ctx)?;
-        WriterRecheckScope::run_decided(AfterWriter::NotNeeded(NotNeeded::JudgedByCaller), || {
-            self.execute_parsed_in_session_unscrubbed(ctx, session, parsed)
-        })
+        let role = self.statement_role(Some(ctx.tenant_id()), session)?;
+        WriterRecheckScope::run_decided(
+            role,
+            AfterWriter::NotNeeded(NotNeeded::JudgedByCaller),
+            || self.execute_parsed_in_session_unscrubbed(ctx, session, parsed),
+        )
         .map_err(|e| self.scrub_error(ctx, e))
         .map(|o| self.scrub_outcome(ctx, o))
     }
@@ -9877,7 +10003,8 @@ impl EngineCore {
                 return Err(e);
             }
         };
-        WriterRecheckScope::run(|recheck| {
+        let role = self.statement_role(Some(ctx.tenant_id()), session)?;
+        WriterRecheckScope::run(role, |recheck| {
             let decision = crate::sql::privilege_gate::write::prepared_after_writer(
                 ctx.tenant_id(),
                 session,
@@ -10098,9 +10225,12 @@ impl EngineCore {
         let _expect = returning_expect::ExpectScope::enter(parsed, expected_columns);
         Self::check_resolution_tenant(session, ctx)?;
         let names = self.txn_display_names(ctx.tenant_id(), txn);
-        WriterRecheckScope::run_decided(AfterWriter::NotNeeded(NotNeeded::JudgedByCaller), || {
-            self.execute_parsed_in_txn_unscrubbed(ctx, session, txn, parsed)
-        })
+        let role = self.statement_role(Some(ctx.tenant_id()), session)?;
+        WriterRecheckScope::run_decided(
+            role,
+            AfterWriter::NotNeeded(NotNeeded::JudgedByCaller),
+            || self.execute_parsed_in_txn_unscrubbed(ctx, session, txn, parsed),
+        )
         .map_err(|e| self.scrub_error_with_names(ctx.tenant_id(), names.as_ref(), e))
         .map(|o| self.scrub_outcome_with_names(ctx, names.as_ref(), o))
     }
@@ -13061,11 +13191,17 @@ impl EngineCore {
         prepared: &PreparedSql,
     ) -> Result<Option<Vec<crate::sql::exec::ColumnMeta>>, crate::sql::allowlist::SqlSurfaceError>
     {
-        self.describe_prepared_in_session_unscrubbed(session, prepared)
-            .map_err(|e| match session.resolution_tenant() {
-                Some(t) => self.scrub_error_for_tenant(t, e),
-                None => e,
-            })
+        self.require_switched_role_for(
+            &prepared.dummy_parsed,
+            session.resolution_tenant(),
+            session,
+            None,
+        )
+        .and_then(|()| self.describe_prepared_in_session_unscrubbed(session, prepared))
+        .map_err(|e| match session.resolution_tenant() {
+            Some(t) => self.scrub_error_for_tenant(t, e),
+            None => e,
+        })
     }
 
     /// [`Self::parse_sql`] が返した [`ParsedSql`] を実行する（Issue #933・
@@ -13084,6 +13220,8 @@ impl EngineCore {
         parsed: &ParsedSql,
         access_mode: crate::sql::transaction::TxnAccessMode,
     ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
+        // Issue #4354: 一時表の経路の振り分けより前に、永続側のコアで現在ロールの実在を確かめる。
+        self.require_switched_role_for(parsed, Some(ctx.tenant_id()), session, None)?;
         let scope = crate::storage::read_only_scope::StatementModeScope::enter(
             access_mode == crate::sql::transaction::TxnAccessMode::ReadOnly,
         );
@@ -14088,6 +14226,7 @@ impl EngineCore {
             ParsedSql::SetRole(stmt) => {
                 crate::sql::role_ddl::execute_set_role(
                     &self.storage,
+                    None,
                     ctx.tenant_id(),
                     session,
                     stmt,
@@ -14293,7 +14432,10 @@ impl EngineCore {
                 None,
                 None,
                 recheck,
-            )?
+            )
+            .map_err(|e| {
+                self.mask_error_for_dropped_role(Some(ctx.tenant_id()), session, None, e)
+            })?
         };
         client.allow(&mut parsed);
         parsed.use_typed_aggregates();
@@ -14497,8 +14639,9 @@ impl EngineCore {
         sql: &str,
     ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
         Self::check_resolution_tenant(session, ctx)?;
+        let role = self.statement_role(Some(ctx.tenant_id()), session)?;
         crate::constraint::rebuild::run_with_retry(&self.storage, |_| {
-            WriterRecheckScope::run(|recheck| {
+            WriterRecheckScope::run(role.clone(), |recheck| {
                 self.execute_sql_in_session_unscrubbed(ctx, session, sql, recheck)
             })
         })
@@ -14650,6 +14793,12 @@ impl EngineCore {
                     parsed
                 }
                 Err(e) => {
+                    let e = self.mask_error_for_dropped_role(
+                        Some(ctx.tenant_id()),
+                        session,
+                        txn.write_txn(),
+                        e,
+                    );
                     // 点照会の読み取り失敗（`XX000`）は復帰不可に倒す（走査を `enter` で行っていた時と同じ。Issue #3633）。
                     txn.fail_for(&e);
                     return Err(e);
@@ -14671,14 +14820,15 @@ impl EngineCore {
     ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
         Self::check_resolution_tenant(session, ctx)?;
         let names = self.txn_display_names(ctx.tenant_id(), txn);
+        let role = self.statement_role(Some(ctx.tenant_id()), session)?;
         let result = if txn.status() == crate::sql::transaction::TransactionStatus::Idle {
             crate::constraint::rebuild::run_with_retry(&self.storage, |_| {
-                WriterRecheckScope::run(|recheck| {
+                WriterRecheckScope::run(role.clone(), |recheck| {
                     self.execute_sql_in_txn_unscrubbed(ctx, session, txn, sql, recheck)
                 })
             })
         } else {
-            WriterRecheckScope::run(|recheck| {
+            WriterRecheckScope::run(role, |recheck| {
                 self.execute_sql_in_txn_unscrubbed(ctx, session, txn, sql, recheck)
             })
         };
@@ -14876,6 +15026,25 @@ impl EngineCore {
         if txn.status() == TransactionStatus::Idle && takes_snapshot(parsed) {
             txn.mark_autocommit_queried();
         }
+        // Issue #4354: 切り替え中の現在ロールの実在を確かめる。`Idle` の残りの文は
+        // `execute_parsed_in_session_inner` が確かめるので、そこを通らない腕（持ち越したカーソル・
+        // `DISCARD ALL`・`DEALLOCATE ALL`）だけをここで扱う。`Failed` は下の腕の `25P02` を優先する。
+        let reaches_session_path = txn.status() == TransactionStatus::Idle
+            && !matches!(parsed, ParsedSql::Cursor(_))
+            && !matches!(
+                parsed.peel_session_route(),
+                ParsedSql::DiscardAll
+                    | ParsedSql::Statement(crate::sql::allowlist::Statement::DeallocateAll)
+            );
+        if txn.status() != TransactionStatus::Failed && !reaches_session_path {
+            self.require_switched_role_for(
+                parsed,
+                Some(ctx.tenant_id()),
+                session,
+                txn.write_txn(),
+            )?;
+        }
+
         match txn.status() {
             // 持ち越したカーソルの操作と Tx 外の `DECLARE ... WITH HOLD` は held 登録簿を引く。
             TransactionStatus::Idle => match parsed {
@@ -15453,12 +15622,19 @@ impl EngineCore {
                 txn.report_ddl_wait(result)
             }
             // SQL-39（Issue #1963）: `SET ROLE`／`RESET ROLE` はセッション変数だけを変えるため明示 Tx 内でも
-            // 実行できる（`session_at_begin` の復元により ROLLBACK・abort で元に戻る）。ロールカタログは
-            // Tx 内で変わらない（ロール・権限の DDL を積んだ後の `SET ROLE` は `check_post_ddl_statement` が
-            // `0A000` にする。Issue #3316）ため、名前解決は独立した読み取りで行う。
+            // 実行できる（`session_at_begin` の復元により ROLLBACK・abort で元に戻る）。占有中の Tx は同じ Tx で
+            // 変えたロール・メンバーシップを write txn から引く（Issue #4354）。DDL を積んだ Tx は必ず占有中で、
+            // そうでなければ確定済みへ落とさず内部エラーにする（fail-closed）。
             ParsedSql::SetRole(stmt) => {
+                let writer = txn.write_txn();
+                if writer.is_none() && txn.has_ddl() {
+                    return Err(SqlSurfaceError::Internal {
+                        detail: "internal error".to_string(),
+                    });
+                }
                 crate::sql::role_ddl::execute_set_role(
                     &self.storage,
+                    writer,
                     ctx.tenant_id(),
                     session,
                     stmt,
@@ -16394,7 +16570,8 @@ impl EngineCore {
     {
         // 型の公告は公開の入口で張る（`_unscrubbed` は行ロックの空結果も使うため開かない）。
         let _schema_fn = schema_fn_scope::describe_schema_fn_scope(parsed);
-        self.describe_parsed_in_session_unscrubbed(session, parsed)
+        self.require_switched_role_for(parsed, session.resolution_tenant(), session, None)
+            .and_then(|()| self.describe_parsed_in_session_unscrubbed(session, parsed))
             .map_err(|e| match session.resolution_tenant() {
                 Some(t) => self.scrub_error_for_tenant(t, e),
                 None => e,
@@ -16628,6 +16805,7 @@ impl EngineCore {
     ) -> Result<Option<Vec<crate::sql::exec::ColumnMeta>>, crate::sql::allowlist::SqlSurfaceError>
     {
         let result = (|| {
+            self.require_switched_role_in_txn(&prepared.dummy_parsed, session, txn)?;
             // Issue #3551: DDL 済みの Tx では、再解決・列の導出を write txn 上のスキーマ（重ね見）で行う。
             let _overlay = crate::sql::txn_overlay::TxnCatalogOverlayScope::enter_for_prepared(
                 &self.storage,
@@ -16782,6 +16960,18 @@ impl EngineCore {
         result.map_err(|e| self.scrub_error_in_txn(session, txn, e))
     }
 
+    /// Describe(Portal) の入口で、切り替え中の現在ロールの実在を確かめる（Issue #4354）。portal は Bind で決めた
+    /// 列を返すだけで engine を通らないため、`wire-server` が列を返す前に呼ぶ。不在は固定文言の `42501`。
+    /// `Failed` の Tx では何も読まず、呼び出し元の `25P02` を優先する。
+    pub fn check_current_role_for_portal_describe(
+        &self,
+        session: &crate::sql::mode::SessionState,
+        txn: &crate::sql::transaction::SessionTransaction<'_>,
+        parsed: &ParsedSql,
+    ) -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
+        self.require_switched_role_in_txn(parsed, session, txn)
+    }
+
     /// `describe_parsed_in_txn_unscrubbed` の公開入口。判定順序・エラー契約・結果は同関数と同一で、出口でだけ
     /// エラー文言の内部キー（`#<id>.<name>`）をテナントの SCHEMA 名へ戻す（TABLE-27・Issue #1717、
     /// ADR D2）。
@@ -16805,7 +16995,11 @@ impl EngineCore {
     ) -> Result<Option<Vec<crate::sql::exec::ColumnMeta>>, crate::sql::allowlist::SqlSurfaceError>
     {
         let _schema_fn = schema_fn_scope::describe_schema_fn_scope(parsed);
-        self.describe_parsed_in_txn_unscrubbed_at(session, txn, parsed, point.snapshot_for(txn))
+        self.require_switched_role_in_txn(parsed, session, txn)
+            .and_then(|()| {
+                let snap = point.snapshot_for(txn);
+                self.describe_parsed_in_txn_unscrubbed_at(session, txn, parsed, snap)
+            })
             .map_err(|e| self.scrub_error_in_txn(session, txn, e))
     }
 
@@ -23906,7 +24100,8 @@ impl EngineCore {
             if let crate::sql::allowlist::CopyToSource::Scan(scan) = &v.inner {
                 if crate::sql::sequence_scan::scan_calls_sequence(scan, session.udfs()) {
                     let after = AfterWriter::check_or(requirement, NotNeeded::NoAclSubject);
-                    return self.run_after_writer(after, || {
+                    let role = self.statement_role(Some(ctx.tenant_id()), session)?;
+                    return self.run_after_writer(role, after, || {
                         let mut txn = self.new_session_transaction();
                         txn.enter_autocommit_block_with(access_mode);
                         txn.begin_implicit(&self.storage, session)?;
@@ -24027,6 +24222,7 @@ impl EngineCore {
             session.row_security(),
             session.current_role_id(),
         );
+        self.require_switched_role_exists(Some(ctx.tenant_id()), session, None)?;
         let access_mode = crate::sql::transaction::session_access_mode(session);
         self.begin_copy_unscrubbed(ctx, session, sql, None, access_mode)
             .map_err(|e| self.scrub_error(ctx, e))
@@ -24088,6 +24284,7 @@ impl EngineCore {
                 });
                 Ok(CopyPlan::From(
                     crate::sql::copy::CopyInSession::new(
+                        self.statement_role(Some(ctx.tenant_id()), session)?,
                         v.table_name,
                         v.columns,
                         v.format,
@@ -24250,6 +24447,15 @@ impl EngineCore {
             session.row_security(),
             session.current_role_id(),
         );
+        // Issue #4354: 切り替え中の現在ロールの実在を確かめる。`Failed` は後段の `25P02` を優先する。
+        if txn.status() != crate::sql::transaction::TransactionStatus::Failed {
+            if let Err(e) =
+                self.require_switched_role_exists(Some(ctx.tenant_id()), session, txn.write_txn())
+            {
+                txn.fail_for(&e);
+                return Err(e);
+            }
+        }
         let names = self.txn_display_names(ctx.tenant_id(), txn);
         self.begin_copy_in_txn_unscrubbed(ctx, session, txn, sql, pin)
             .map_err(|e| self.scrub_error_with_names(ctx.tenant_id(), names.as_ref(), e))
@@ -24496,7 +24702,8 @@ impl EngineCore {
             if let crate::sql::allowlist::CopyToSource::Scan(scan) = &v.inner {
                 if crate::sql::sequence_scan::scan_calls_sequence(scan, session.udfs()) {
                     let after = AfterWriter::check_or(requirement, NotNeeded::NoAclSubject);
-                    let result = self.run_after_writer(after, || {
+                    let role = self.statement_role(Some(ctx.tenant_id()), session)?;
+                    let result = self.run_after_writer(role, after, || {
                         self.copy_to_sequence_scan(ctx, session, txn, scan, v.format)
                     })?;
                     return Ok(CopyStep::Plan(CopyPlan::To(
@@ -24835,7 +25042,7 @@ impl EngineCore {
         }
         let decision =
             self.copy_commit_requirement(batch.privilege_recheck.as_ref(), &batch.table)?;
-        WriterRecheckScope::run(|scope| {
+        WriterRecheckScope::run(batch.role.clone(), |scope| {
             self.decide_after_writer(scope, decision);
             txn.ensure_writer(ctx)
         })
@@ -24880,6 +25087,7 @@ impl EngineCore {
             deadline: _,
             // 採番の ACL 主体は入口が採番スコープへ入れ済み。
             sequence_acl_role: _,
+            role,
         } = batch;
         // RLS-13・Issue #2278: COPY 開始時の `row_security` を検査点の直前に復元する。公開入口
         // （`commit_copy_in`／`commit_copy_in_txn`）は呼び出し側のスコープ外で呼ばれうるため、
@@ -24891,7 +25099,7 @@ impl EngineCore {
         let _ledger_clock_scope = crate::sql::time_fn::LedgerClockScope::enter(evaluated_at);
         // SQL-40・Issue #1969: begin から commit までの間（wire I/O 待ち）の REVOKE を検出する。束縛済みかつ運用者権限
         // なしの主体だけ `Some`。照会失敗も拒否側に倒す（fail-closed）。自動コミットは、占有を取った直後にも判定し直す。
-        let recheck_scope = WriterRecheckScope::enter();
+        let recheck_scope = WriterRecheckScope::enter(role.clone());
         match &target {
             crate::tenant::WriteTarget::InTxn(w) => {
                 if let Some(recheck) = &privilege_recheck {
@@ -24901,6 +25109,7 @@ impl EngineCore {
                             crate::sql::allowlist::SqlSurfaceError::RelationPermissionDenied
                         })?;
                 }
+                role.check(*w)?;
                 recheck_scope.decide(AfterWriter::NotNeeded(NotNeeded::WriterHeld));
             }
             crate::tenant::WriteTarget::Autocommit(_) => {
@@ -25615,9 +25824,11 @@ impl EngineCore {
                 ctx.tenant_id(),
                 bits,
             );
+        let role = self.statement_role(Some(ctx.tenant_id()), session)?;
         let udfs = crate::sql::udf_call::UdfRegistry::default();
         let result = self.run_partitioned_update(
             ctx,
+            &role,
             &udfs,
             &validated,
             &schema,
@@ -25678,9 +25889,11 @@ impl EngineCore {
                 ctx.tenant_id(),
                 bits,
             );
+        let role = self.statement_role(Some(ctx.tenant_id()), session)?;
         let udfs = crate::sql::udf_call::UdfRegistry::default();
         let result = self.run_partitioned_delete(
             ctx,
+            &role,
             &udfs,
             &validated,
             &schema,
@@ -27395,8 +27608,10 @@ impl EngineCore {
             ctx.tenant_id(),
             crate::sql::privilege_gate::write::partitioned_delete_bits(stmt),
         );
+        let role = self.statement_role(Some(ctx.tenant_id()), session)?;
         self.run_partitioned_delete(
             ctx,
+            &role,
             session.udfs(),
             stmt,
             &schema,
@@ -27432,8 +27647,10 @@ impl EngineCore {
             ctx.tenant_id(),
             crate::sql::privilege_gate::write::partitioned_update_bits(stmt),
         );
+        let role = self.statement_role(Some(ctx.tenant_id()), session)?;
         self.run_partitioned_update(
             ctx,
+            &role,
             session.udfs(),
             stmt,
             &schema,
@@ -27453,6 +27670,7 @@ impl EngineCore {
     fn run_partitioned_delete(
         &self,
         ctx: &PolicyContext,
+        role: &StatementRole,
         udfs: &crate::sql::udf_call::UdfRegistry,
         stmt: &crate::sql::allowlist::ValidatedPredicateDelete,
         schema: &crate::catalog::TableSchema,
@@ -27490,6 +27708,7 @@ impl EngineCore {
         )?;
         crate::sql::exec::execute_predicate_delete_partitioned(
             &self.storage,
+            role,
             ctx,
             &bound,
             self.ledger_mode,
@@ -27509,6 +27728,7 @@ impl EngineCore {
     fn run_partitioned_update(
         &self,
         ctx: &PolicyContext,
+        role: &StatementRole,
         udfs: &crate::sql::udf_call::UdfRegistry,
         stmt: &crate::sql::allowlist::ValidatedPredicateUpdate,
         schema: &crate::catalog::TableSchema,
@@ -27562,6 +27782,7 @@ impl EngineCore {
         )?;
         crate::sql::exec::execute_predicate_update_partitioned(
             &self.storage,
+            role,
             ctx,
             &bound,
             self.ledger_mode,

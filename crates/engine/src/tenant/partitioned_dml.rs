@@ -19,6 +19,7 @@
 //! - 失敗は fail-closed。write txn は commit せず drop し、`committed_total` は commit 済みの累計だけ。
 //!   メッセージにテナント・テーブル・`operation_id`・行内容を含めない。
 
+use crate::sql::privilege_gate::writer_recheck::{ChunkRole, StatementRole};
 use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
@@ -104,6 +105,7 @@ impl<E> crate::constraint::rebuild::Interrupted for PartitionedStopCause<E> {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn delete_rows_where_partitioned_unchecked<E>(
     storage: &Storage,
+    role: &StatementRole,
     table: &str,
     ctx: &PolicyContext,
     ledger_write: LedgerWrite<'_>,
@@ -124,6 +126,7 @@ pub(crate) fn delete_rows_where_partitioned_unchecked<E>(
     crate::interrupt::suppressed(|| {
         run_partitioned(
             storage,
+            role,
             table,
             ctx,
             ledger_write,
@@ -147,6 +150,7 @@ pub(crate) fn delete_rows_where_partitioned_unchecked<E>(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn update_rows_where_partitioned_unchecked<E>(
     storage: &Storage,
+    role: &StatementRole,
     table: &str,
     ctx: &PolicyContext,
     ledger_write: LedgerWrite<'_>,
@@ -171,6 +175,7 @@ pub(crate) fn update_rows_where_partitioned_unchecked<E>(
     crate::interrupt::suppressed(|| {
         run_partitioned(
             storage,
+            role,
             table,
             ctx,
             ledger_write,
@@ -299,8 +304,9 @@ fn map_job_err<E>(e: PartitionedJobError) -> PartitionedStopCause<E> {
 /// （最初の変更チャンクより前の取り消しは記録を残さず、`operation_id` を再利用できる）。
 /// 判定はメモリ上の `has_record` ではなく永続記録で行う（再開ジョブがループ先頭で
 /// 取り消された場合、`has_record` はまだ false のため）。失敗は呼び出し元へ返し、
-/// 記録は中断のまま残る（再度の `CANCEL` で取り消せる）。
-fn finalize_cancel(storage: &Storage, key: &JobKey<'_>) -> Result<(), TenantWriteError> {
+/// 記録は中断のまま残る（再度の `CANCEL` で取り消せる）。占有の後の拒否（削除された現在ロール）は
+/// `Err(None)` で返し、チャンクの占有の拒否と同じ止まり方にする（commit 済みなら `VD001`。Issue #4354）。
+fn finalize_cancel(storage: &Storage, key: &JobKey<'_>) -> Result<(), Option<TenantWriteError>> {
     let has_running = {
         let read_txn = storage
             .db()
@@ -317,10 +323,16 @@ fn finalize_cancel(storage: &Storage, key: &JobKey<'_>) -> Result<(), TenantWrit
     }
     let txn = storage
         .begin_write_txn_for(WriterUse::Statement)
-        .map_err(convert_write_txn_err)?;
+        .map_err(|e| {
+            // 控えた拒否はここで取り出す（残すと、区間の終わりが部分完了の応答を上書きする）。
+            match crate::sql::privilege_gate::writer_recheck::take_refusal(&e) {
+                Some(crate::sql::allowlist::SqlSurfaceError::InsufficientPrivilege) => None,
+                _ => Some(convert_write_txn_err(e)),
+            }
+        })?;
     partitioned_job::cancel_in_txn(&txn, key)
         .map_err(|e| TenantWriteError::LedgerCorrupted(e.into_storage_error()))?;
-    crate::recovery::commit_boundary::commit(txn).map_err(TenantWriteError::from)
+    crate::recovery::commit_boundary::commit(txn).map_err(|e| Some(TenantWriteError::from(e)))
 }
 
 /// チャンク間隔の待機（SQL-77、Issue #2071）。`interval` が 0 なら時計も読まず即座に戻る
@@ -378,7 +390,8 @@ fn run_time_limit_reached(
 fn cancel_stop<E>(storage: &Storage, key: &JobKey<'_>) -> PartitionedStopCause<E> {
     match finalize_cancel(storage, key) {
         Ok(()) => PartitionedStopCause::CancelRequested,
-        Err(e) => PartitionedStopCause::Write(e),
+        Err(Some(e)) => PartitionedStopCause::Write(e),
+        Err(None) => PartitionedStopCause::InsufficientPrivilege,
     }
 }
 
@@ -387,6 +400,7 @@ fn cancel_stop<E>(storage: &Storage, key: &JobKey<'_>) -> PartitionedStopCause<E
 #[allow(clippy::too_many_arguments)]
 fn run_partitioned<E>(
     storage: &Storage,
+    role: &StatementRole,
     table: &str,
     ctx: &PolicyContext,
     ledger_write: LedgerWrite<'_>,
@@ -418,6 +432,7 @@ fn run_partitioned<E>(
             state.first_chunk = true;
             chunk_loop(
                 storage,
+                role,
                 table,
                 ctx,
                 ledger_write,
@@ -447,6 +462,7 @@ fn run_partitioned<E>(
 #[allow(clippy::too_many_arguments)]
 fn chunk_loop<E>(
     storage: &Storage,
+    role: &StatementRole,
     table: &str,
     ctx: &PolicyContext,
     ledger_write: LedgerWrite<'_>,
@@ -527,7 +543,7 @@ fn chunk_loop<E>(
         }
         // 通常の書き込みが待機している間は取得されない（ADR §8.2）。失敗は `55P03`。待機は文の期限で
         // 短縮され（`Storage` 側）、期限が先に来たなら `55P03` ではなく期限超過として止める。
-        let write_txn = match storage.begin_partitioned_chunk_txn() {
+        let write_txn = match storage.begin_partitioned_chunk_txn(ChunkRole::Statement(role)) {
             Ok(t) => t,
             Err(e) => {
                 if matches!(
@@ -536,6 +552,13 @@ fn chunk_loop<E>(
                 ) && deadline.is_expired_at(clock())
                 {
                     return Err(PartitionedStopCause::DeadlineExceeded);
+                }
+                // 削除された現在ロールは、権限の剥奪と同じ止まり方にする（Issue #4354）。
+                if matches!(
+                    crate::sql::privilege_gate::writer_recheck::take_refusal(&e),
+                    Some(crate::sql::allowlist::SqlSurfaceError::InsufficientPrivilege)
+                ) {
+                    return Err(PartitionedStopCause::InsufficientPrivilege);
                 }
                 return Err(w(convert_write_txn_err(e)));
             }

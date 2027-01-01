@@ -348,7 +348,7 @@ fn set_role(
     } else {
         validate_set_role_tokens(&tokens)?
     };
-    execute_set_role(s, tenant, session, &stmt)
+    execute_set_role(s, None, tenant, session, &stmt)
 }
 
 fn put_member(s: &Storage, tenant: &str, member: u64, granted: u64, set: bool) {

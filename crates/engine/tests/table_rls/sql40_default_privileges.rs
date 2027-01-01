@@ -359,7 +359,6 @@ fn bootstrap_role_cannot_bypass_for_role_set_path() {
 
 /// テナント境界（RLS-12）: 他テナントのロール・SCHEMA は不在と同じ応答、未束縛はカタログ照会より前に `42501`、
 /// 明示 Tx 内は autocommit と同じ判定（SQL-80・Issue #3316）。積んだ後の読み取りは Issue #4151 で受理する。
-// tracked: #4354
 #[test]
 fn tenant_boundary_and_gates() {
     let f = fx("sql40_dp_tenant");
@@ -419,15 +418,16 @@ fn tenant_boundary_and_gates() {
             .unwrap_or_else(|e| e.wire_code());
         assert_eq!(got, expected);
         if is_bound {
-            // 受理した場合、後続の読み取りは通り（Issue #4151）、`SET ROLE` は固定の拒否（古い判定で通さない）。
+            // 受理した場合、後続の読み取りは通る（Issue #4151）。メンバーでないロールへの `SET ROLE` は、DDL を
+            // 積んだ後でも autocommit と同じ `42501`（Issue #4354）。
             f.core
                 .execute_sql_in_txn(&ctx("t1"), &mut s, &mut txn, "SELECT 1")
                 .expect("read after default privileges DDL");
             let e = f
                 .core
                 .execute_sql_in_txn(&ctx("t1"), &mut s, &mut txn, "SET ROLE bob")
-                .expect_err("SET ROLE after default privileges DDL must be rejected");
-            assert_eq!(e.wire_code(), "0A000");
+                .expect_err("SET ROLE to a non-member role must be rejected");
+            assert_eq!(e.wire_code(), "42501");
         }
         f.core
             .execute_sql_in_txn(&ctx("t1"), &mut s, &mut txn, "ROLLBACK")

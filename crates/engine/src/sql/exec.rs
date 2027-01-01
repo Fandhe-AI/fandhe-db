@@ -6258,6 +6258,7 @@ fn execute_predicate_update_inner(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_predicate_delete_partitioned(
     storage: &crate::storage::Storage,
+    role: &crate::sql::privilege_gate::writer_recheck::StatementRole,
     ctx: &PolicyContext,
     bound: &BoundPredicateDelete,
     ledger_mode: crate::recovery::required_op_id::LedgerMode,
@@ -6282,6 +6283,7 @@ pub(crate) fn execute_predicate_delete_partitioned(
         |needs_embedding, predicate| {
             crate::tenant::partitioned_dml::delete_rows_where_partitioned_unchecked(
                 storage,
+                role,
                 bound.table(),
                 ctx,
                 ledger_write,
@@ -6318,6 +6320,7 @@ pub(crate) fn execute_predicate_delete_partitioned(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_predicate_update_partitioned(
     storage: &crate::storage::Storage,
+    role: &crate::sql::privilege_gate::writer_recheck::StatementRole,
     ctx: &PolicyContext,
     bound: &BoundPredicateUpdate,
     ledger_mode: crate::recovery::required_op_id::LedgerMode,
@@ -6342,6 +6345,7 @@ pub(crate) fn execute_predicate_update_partitioned(
         |needs_embedding, predicate| {
             crate::tenant::partitioned_dml::update_rows_where_partitioned_unchecked(
                 storage,
+                role,
                 bound.table(),
                 ctx,
                 ledger_write,

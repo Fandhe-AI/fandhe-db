@@ -3,7 +3,7 @@
 //! 簡易クエリ・拡張クエリ（Parse の前後）・COPY を、ACL で判定される非所有者 `rb` で観測する。
 
 use crate::sql4039_common::{
-    member, observe, owner, run_world, step, step_ok, world, World as SimpleWorld,
+    ctx, member, observe, owner, run_world, step, step_ok, world, World as SimpleWorld,
 };
 use crate::sql4040_common::{run_world_ext, Entry, ParseAt, World, PARSE_FAILED, SKIPPED};
 use crate::sql4151_common::READS;
@@ -146,27 +146,34 @@ fn losing_access_rejects_with_42501_and_gaining_accepts() {
     }
 }
 
-/// `SET ROLE`・`RESET ROLE` は未対応（#3533）のまま（固定文言の `0A000`）。剥奪の後に古いメンバーシップで切り替えない。
-// tracked: #4354
+/// `SET ROLE`・`RESET ROLE` は、ロール・所有者の DDL を積んだ Tx で受理し、同じ Tx の未確定のメンバーシップで
+/// 判定する（Issue #4354）。剥奪の後に古いメンバーシップで切り替えない。文は切り替える本人（`rb`）が流す。
 #[test]
-fn set_role_stays_closed_after_role_and_owner_ddl() {
+fn set_role_reads_the_memberships_of_the_same_transaction() {
     let (core, _g) = world("sql4154-setrole", false);
-    for ddl in [
-        "REVOKE grp FROM rb",
-        "ALTER TABLE t OWNER TO rb",
-        "CREATE ROLE rn",
+    for (ddl, expected) in [
+        ("REVOKE grp FROM rb", "42501|"),
+        ("ALTER TABLE t OWNER TO rb", "SetRole"),
+        ("CREATE ROLE rn", "SetRole"),
     ] {
         for stmt in ["SET ROLE grp", "RESET ROLE"] {
             let mut a = owner(0);
+            let mut m = member(0);
             let mut txn = core.new_session_transaction();
             step_ok(&core, "alice", &mut a, &mut txn, "BEGIN");
             step_ok(&core, "alice", &mut a, &mut txn, ddl);
-            let r = step(&core, "alice", &mut a, &mut txn, stmt);
-            assert!(r.starts_with("0A000|"), "{ddl} / {stmt}: {r}");
+            let r = step(&core, "alice", &mut m, &mut txn, stmt);
+            let want = if stmt == "RESET ROLE" {
+                "SetRole"
+            } else {
+                expected
+            };
+            assert!(r.starts_with(want), "{ddl} / {stmt}: {r}");
             assert!(
                 !r.contains("grp") && !r.contains("rb"),
                 "{ddl} / {stmt}: {r}"
             );
+            let _ = core.execute_sql_in_txn(&ctx("alice"), &mut a, &mut txn, "ROLLBACK");
         }
     }
 }

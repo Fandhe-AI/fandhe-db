@@ -5206,6 +5206,15 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 記録先: [identifier-case-folding.md](identifier-case-folding.md) §9。根拠テストは `core/case_only_names_tests.rs`。
 - 依存・`unsafe`・公開 API・保存形式・CI の変更なし。
 
+## Issue #4354: DDL の後の `SET ROLE`・`RESET ROLE`（SQL-80・SQL-39・SQL-40・RLS-12 ポインタ。親 #3533）
+
+- DDL を積んだ Tx で `SET ROLE`・`RESET ROLE` を受理する。名前とメンバーシップは共有 write txn から引き、判定はセッションロールからの `SET` オプション付きの付与だけ。
+- 切り替え中のセッションは、現在ロールが削除されていれば各入口で固定文言の `42501`。`SET ROLE`・`RESET ROLE`・`DISCARD ALL`・Tx 制御は通す。
+- 破棄した Tx が払い出したロール ID は、同じプロセスの中で再利用しない。
+- 同じ Tx で新しい名前に作った表を切り替え先から参照した場合の `42P01` は意図的な差。
+- 公開 API は `EngineCore::check_current_role_for_portal_describe` の追加（`wire-server` の portal の Describe が呼ぶ）。依存・`unsafe` の変更なし。
+- 記録先: [explicit-transaction.md](explicit-transaction.md)「#4354 の実装記録」。
+
 ## Issue #4669: 列の改名で GIN 索引を作り直さない（INDEX-8 ポインタ。一部）
 
 - `RENAME COLUMN` は、改名前の署名と一致する GIN 索引のマーカーだけを新しい署名へ付け替え、一致しないものは消す。

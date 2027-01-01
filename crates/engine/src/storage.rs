@@ -873,6 +873,8 @@ pub struct Storage {
     oid_allocator: std::sync::Arc<crate::catalog::oid_alloc::OidAllocator>,
     /// 明示 Tx の中で見つかった、大きい一意キー索引の作り直しの登録（Issue #4661）。
     pending_rebuilds: std::sync::Arc<crate::constraint::rebuild::PendingRebuilds>,
+    /// このプロセスで払い出したロール内部 ID の下限（Issue #4354。[`crate::catalog::role::RoleIdFloor`]）。
+    role_id_floor: crate::catalog::role::RoleIdFloor,
     /// セッション専用の一時表 DB か（[`Storage::open_with_backend`] だけが真）。永続 DB の SEQUENCE
     /// カタログを持たないため、`nextval`／`currval` を拒否する判定（TABLE-24・TABLE-44）に使う。
     temp_scoped: bool,
@@ -990,6 +992,7 @@ impl Storage {
             sequence_allocator: Default::default(),
             oid_allocator: Default::default(),
             pending_rebuilds: Default::default(),
+            role_id_floor: Default::default(),
             temp_scoped: false,
             function_generations: Default::default(),
             cache_neutral_generations: Default::default(),
@@ -1110,6 +1113,11 @@ impl Storage {
         &self.pending_rebuilds
     }
 
+    /// ロール内部 ID の下限（Issue #4354）。ロールを作る経路（`catalog::role`）だけが読み進める。
+    pub(crate) fn role_id_floor(&self) -> &crate::catalog::role::RoleIdFloor {
+        &self.role_id_floor
+    }
+
     /// OID の払い出し器（Issue #4375）。
     pub(crate) fn oid_allocator(&self) -> &std::sync::Arc<crate::catalog::oid_alloc::OidAllocator> {
         &self.oid_allocator
@@ -1173,8 +1181,16 @@ impl Storage {
     /// 文が占有を待ち始めることを試験へ知らせる（[`SyncPoint::WriterWaiting`](crate::test_sync)）。既定のビルドでは何もしない。
     #[inline]
     fn sync_before_writer(&self, _writer_use: WriterUse) {
+        if matches!(_writer_use, WriterUse::Statement) {
+            self.sync_writer_waiting();
+        }
+    }
+
+    /// [`Self::sync_before_writer`] の本体。分割実行のチャンクの入口は目的の引数を持たないので、これを直接呼ぶ。
+    #[inline]
+    fn sync_writer_waiting(&self) {
         #[cfg(feature = "test-sync-points")]
-        if !self.temp_scoped && matches!(_writer_use, WriterUse::Statement) {
+        if !self.temp_scoped {
             self.sync_point(crate::test_sync::SyncPoint::WriterWaiting);
         }
     }
@@ -1187,6 +1203,18 @@ impl Storage {
             return Ok(());
         }
         crate::sql::privilege_gate::writer_recheck::check_acquired(&self.db)
+    }
+
+    /// 分割実行のチャンクの占有の直後の確認（Issue #4354）。権限はチャンクが自分で判定し、ここは切り替え中の現在ロールの
+    /// 実在だけを確かめる。一時表専用の DB は対象外。
+    fn recheck_chunk_role(
+        &self,
+        role: crate::sql::privilege_gate::writer_recheck::ChunkRole<'_>,
+    ) -> Result<()> {
+        if self.temp_scoped {
+            return Ok(());
+        }
+        crate::sql::privilege_gate::writer_recheck::check_chunk_role(&self.db, role)
     }
 
     /// 読み取り専用の文の実行中なら、ゲートを待つ前に書き込みを拒否する（SQL-38 の安全網。Issue #4627。
@@ -1598,8 +1626,12 @@ impl Storage {
     /// `tenant::partitioned_dml` の実行器がチャンクごとに呼ぶ。待機上限超過は
     /// `WriteLockTimeout`（`55P03`）。
     // tenant::partitioned_dml の実行器がチャンクごとに呼ぶ（Issue #1129 で結線）。
-    pub(crate) fn begin_partitioned_chunk_txn(&self) -> Result<GatedWriteTxn> {
+    pub(crate) fn begin_partitioned_chunk_txn(
+        &self,
+        role: crate::sql::privilege_gate::writer_recheck::ChunkRole<'_>,
+    ) -> Result<GatedWriteTxn> {
         self.refuse_in_read_only_statement()?;
+        self.sync_writer_waiting();
         let permit = self
             .writer_gate
             .acquire_yielding(crate::interrupt::effective_lock_wait(self.write_lock_wait))
@@ -1609,6 +1641,7 @@ impl Storage {
                     StorageError::WriteTxnHeldByCurrentSession
                 }
             })?;
+        self.recheck_chunk_role(role)?;
         let txn = self.begin_write_txn_raw()?;
         self.wrap_gated(txn, permit)
     }
@@ -4118,6 +4151,7 @@ mod tests {
                 sequence_allocator: Default::default(),
                 oid_allocator: Default::default(),
                 pending_rebuilds: Default::default(),
+                role_id_floor: Default::default(),
                 temp_scoped: false,
                 function_generations: Default::default(),
                 cache_neutral_generations: Default::default(),
@@ -4194,6 +4228,7 @@ mod tests {
                 sequence_allocator: Default::default(),
                 oid_allocator: Default::default(),
                 pending_rebuilds: Default::default(),
+                role_id_floor: Default::default(),
                 temp_scoped: false,
                 function_generations: Default::default(),
                 cache_neutral_generations: Default::default(),
@@ -4266,6 +4301,7 @@ mod tests {
                 sequence_allocator: Default::default(),
                 oid_allocator: Default::default(),
                 pending_rebuilds: Default::default(),
+                role_id_floor: Default::default(),
                 temp_scoped: false,
                 function_generations: Default::default(),
                 cache_neutral_generations: Default::default(),
@@ -4318,6 +4354,7 @@ mod tests {
                 sequence_allocator: Default::default(),
                 oid_allocator: Default::default(),
                 pending_rebuilds: Default::default(),
+                role_id_floor: Default::default(),
                 temp_scoped: false,
                 function_generations: Default::default(),
                 cache_neutral_generations: Default::default(),

@@ -171,6 +171,7 @@ fn run_delete(
 ) -> Result<PartitionedDmlOutcome, PartitionedDmlFailure<Infallible>> {
     run_partitioned(
         storage,
+        &crate::sql::privilege_gate::writer_recheck::StatementRole::unswitched(),
         TABLE,
         &ctx(tenant),
         LedgerWrite::Record(op),
@@ -241,6 +242,7 @@ fn update_completes_and_leaves_non_matching_rows() {
     let assignments = [(0usize, Value::Text("y".to_string()))];
     let outcome = run_partitioned(
         &storage,
+        &crate::sql::privilege_gate::writer_recheck::StatementRole::unswitched(),
         TABLE,
         &ctx("t-a"),
         LedgerWrite::Record(&o),
@@ -847,6 +849,7 @@ fn stale_expected_schema_is_rejected_before_any_change() {
     let o = op("op-schema");
     let err = run_partitioned(
         &storage,
+        &crate::sql::privilege_gate::writer_recheck::StatementRole::unswitched(),
         TABLE,
         &ctx("t-a"),
         LedgerWrite::Record(&o),
@@ -896,6 +899,7 @@ fn early_failure_on_resumed_first_chunk_still_reports_committed_total() {
     );
     let err = run_partitioned(
         &storage,
+        &crate::sql::privilege_gate::writer_recheck::StatementRole::unswitched(),
         TABLE,
         &ctx("t-a"),
         LedgerWrite::Record(&o),
@@ -935,6 +939,7 @@ fn alter_table_between_chunks_stops_the_job() {
     };
     let err = run_partitioned(
         &storage,
+        &crate::sql::privilege_gate::writer_recheck::StatementRole::unswitched(),
         TABLE,
         &ctx("t-a"),
         LedgerWrite::Record(&o),
@@ -965,6 +970,7 @@ fn disabled_ledger_is_rejected_without_touching_anything() {
     let gen_before = generation(&storage);
     let err = run_partitioned(
         &storage,
+        &crate::sql::privilege_gate::writer_recheck::StatementRole::unswitched(),
         TABLE,
         &ctx("t-a"),
         LedgerWrite::Disabled,
@@ -1046,6 +1052,7 @@ fn unique_violation_rolls_back_only_the_failing_chunk() {
     let assignments = [(0usize, Value::Text("k".to_string()))];
     let err = run_partitioned(
         &storage,
+        &crate::sql::privilege_gate::writer_recheck::StatementRole::unswitched(),
         TABLE,
         &ctx("t-a"),
         LedgerWrite::Record(&o),

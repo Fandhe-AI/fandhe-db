@@ -174,7 +174,6 @@ const BEGIN_OK: &str = "ok Begin [InTransaction]";
 const CREATED: &str = "ok CreateTable [InTransaction]";
 const SEEDED: &str = "ok Insert [InTransaction]";
 /// DDL 済みの Tx で固定文言になる `0A000`（名前・存在・件数を含まない。基準より広く通らない）。
-const A0: &str = "0A000: not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet [InTransaction]";
 /// DDL 権限の無い主体の `CREATE TABLE`（簡易・拡張とも Tx は `Failed`）。
 const NO_DDL: &str = "42501: permission denied [Failed]";
 const ABORTED: &str = "25P02: current transaction is aborted, commands ignored until end of transaction block [Failed]";
@@ -343,26 +342,32 @@ fn committed_table_without_grant_is_denied_for_acl_subject() {
     );
 }
 
-/// DDL の後の `SET ROLE` は、表の DDL の後でも固定文言の `0A000`（Tx は `Failed`）。運用者相当の主体でも同じ。
-// tracked: #4354
+/// 表の DDL の後の `SET ROLE` は受理する（Issue #4354）。切り替え先は ACL の対象なので、同じ Tx で作った表への
+/// 参照は `42P01` になる（同じ Tx で `GRANT` した後も同じ。意図的な差で、設計記録 explicit-transaction.md の
+/// 「#4354 の実装記録」）。
 #[test]
-fn set_role_after_table_ddl_is_rejected_with_a_fixed_message() {
+fn set_role_after_table_ddl_keeps_the_same_txn_table_hidden() {
     let (core, _g) = world("sql3724-set-role-after-ddl");
     for who in [Who::RoleDdl, Who::BootstrapDdl] {
-        let mut s = principal(who);
-        let mut t = core.new_session_transaction();
-        let got = join(vec![
-            step(&core, &mut s, &mut t, false, "BEGIN"),
-            step(&core, &mut s, &mut t, false, CREATE_T),
-            step(&core, &mut s, &mut t, false, "SET ROLE rb"),
-            step(&core, &mut s, &mut t, false, "SELECT n FROM tb"),
-        ]);
-        let _ = tx(&core, "alice", &mut s, &mut t, "ROLLBACK");
-        let a0_failed = A0.replace("[InTransaction]", "[Failed]");
-        assert_eq!(
-            got,
-            format!("{BEGIN_OK} / {CREATED} / {a0_failed} / {ABORTED}"),
-            "{who:?}"
-        );
+        for grant in [None, Some("GRANT SELECT ON tb TO rb")] {
+            let mut s = principal(who);
+            let mut t = core.new_session_transaction();
+            step(&core, &mut s, &mut t, false, "BEGIN");
+            step(&core, &mut s, &mut t, false, CREATE_T);
+            if let Some(grant) = grant {
+                let r = step(&core, &mut s, &mut t, false, grant);
+                assert!(r.starts_with("ok "), "{who:?}: {r}");
+            }
+            let got = join(vec![
+                step(&core, &mut s, &mut t, false, "SET ROLE rb"),
+                step(&core, &mut s, &mut t, false, "SELECT n FROM tb"),
+            ]);
+            let _ = tx(&core, "alice", &mut s, &mut t, "ROLLBACK");
+            assert_eq!(
+                got, "ok SetRole [InTransaction] / 42P01: undefined table: tb [Failed]",
+                "{who:?} {grant:?}"
+            );
+            assert_eq!(s.current_role_id(), Some(1), "{who:?} {grant:?}");
+        }
     }
 }

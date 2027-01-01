@@ -598,7 +598,6 @@ fn schema_scoped_table_matches_the_committed_world_or_is_closed() {
 /// 単一セッションの経路。運用者が `SET ROLE rb` で ACL の対象になり、同じセッションで DDL と後続文を流す。運用者権限は
 /// `SET ROLE` の間は外れる（Issue #4676）ので、旧付与が作り直した列に効きうるのは、DDL を積んでから切り替える形か、
 /// 切り替えた後に一度戻って DDL を積む形だけ。どちらも、旧付与で成功しないことを固定する。
-// tracked: #4354
 #[test]
 fn single_session_with_set_role_never_applies_the_old_grant() {
     /// 1 セッションの明示 Tx。最後の 1 本より前は必ず通り、最後の 1 本の応答を返す。
@@ -623,18 +622,12 @@ fn single_session_with_set_role_never_applies_the_old_grant() {
         let ddl: Vec<String> = ddl.iter().map(|d| fill(d, "t")).collect();
         for extended in [false, true] {
             // 切り替えた後は DDL を積めない。
-            let mut steps = vec![own("SET ROLE rb"), own("BEGIN"), ddl[0].clone()];
+            let steps = vec![own("SET ROLE rb"), own("BEGIN"), ddl[0].clone()];
             assert_eq!(
                 run(&w.stacked, extended, &steps),
                 "42501: permission denied",
                 "{name} ext={extended}"
             );
-            // DDL を積んだ後は切り替えられない。
-            steps = vec![own("BEGIN")];
-            steps.extend(ddl.iter().cloned());
-            steps.push(own("SET ROLE rb"));
-            let got = run(&w.stacked, extended, &steps);
-            assert!(got.starts_with("0A000: "), "{name} ext={extended}: {got}");
         }
         for sql in [
             "SELECT a FROM t",
@@ -664,6 +657,23 @@ fn single_session_with_set_role_never_applies_the_old_grant() {
                 };
                 let _ = tx(&w.stacked, "alice", &mut rb, &mut t, "ROLLBACK");
                 assert_matches_or_closed(&format!("{name} {route:?} undone {sql}"), &want, &got);
+            }
+            // DDL を積んだ後に切り替える形（Issue #4354）。旧付与は効かず、DDL を先に確定させた世界の `rb` と同じ
+            // 応答になる（または固定文言で閉じる）。
+            for (extended, route) in [(false, Route::Simple), (true, Route::ExtAfter)] {
+                let mut steps = vec![own("BEGIN")];
+                steps.extend(ddl.iter().cloned());
+                steps.extend([own("SET ROLE rb"), own(sql)]);
+                let got = run(&w.stacked, extended, &steps);
+                let mut rb = subject_for("alice");
+                let mut t = w.oracle.new_session_transaction();
+                step(&w.oracle, "alice", &mut rb, &mut t, "BEGIN");
+                let want = match route {
+                    Route::Simple => tag(&tx(&w.oracle, "alice", &mut rb, &mut t, sql)),
+                    _ => ext_tag(&w.oracle, "alice", &mut rb, &mut t, None, sql, false),
+                };
+                let _ = tx(&w.oracle, "alice", &mut rb, &mut t, "ROLLBACK");
+                assert_matches_or_closed(&format!("{name} {route:?} switched {sql}"), &want, &got);
             }
             // 暗黙 Tx で DDL・切り替え・後続文を並べた形。基準は DDL を確定させた世界の `rb`。
             let mut all = ddl.clone();
