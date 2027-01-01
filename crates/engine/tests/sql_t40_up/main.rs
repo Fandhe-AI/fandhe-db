@@ -218,6 +218,7 @@ mod sql4620_quoted_reserved_positions;
 mod sql4636_bare_time_words;
 mod sql4636_name_positions;
 mod sql4636_quoted_time_names;
+mod sql4713_dropped_session_role;
 
 mod sql3636_plpgsql_top_level_from_conflict;
 mod sql3643_join_on_true;

@@ -57,6 +57,24 @@ fn operator() -> SessionState {
     s
 }
 
+/// [`operator`] が束縛するロール（ID 1）を、束縛しないセッションで作る。
+fn create_operator_role(core: &EngineCore, sql: &str) {
+    let mut s = SessionState::default();
+    s.allow_ddl();
+    core.execute_sql_in_session(&ctx("tenant-a"), &mut s, sql)
+        .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+}
+
+/// `tenant` の書き込みに使うセッション。ロールは `tenant-a` にだけあるので、他のテナントは束縛しない。
+fn session_for(tenant: &str) -> SessionState {
+    if tenant == "tenant-a" {
+        return operator();
+    }
+    let mut s = SessionState::default();
+    s.allow_ddl();
+    s
+}
+
 /// 依存確認の表ループが複数回まわるよう無関係な表を置き、DROP COLUMN の対象（索引・列 ACL・所有 SEQUENCE）と
 /// DROP SEQUENCE の対象（状態行を 2 テナント分・ACL）を持つ fixture。
 fn setup(label: &str) -> (EngineCore, CleanupGuard) {
@@ -67,10 +85,10 @@ fn setup(label: &str) -> (EngineCore, CleanupGuard) {
         Box::new(CpuScalarProvider),
     );
     let run = |tenant: &str, sql: &str| {
-        core.execute_sql_in_session(&ctx(tenant), &mut operator(), sql)
+        core.execute_sql_in_session(&ctx(tenant), &mut session_for(tenant), sql)
             .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
     };
-    run("tenant-a", "CREATE ROLE bob");
+    create_operator_role(&core, "CREATE ROLE bob");
     run(
         "tenant-a",
         "CREATE TABLE t (id BIGINT PRIMARY KEY, n SERIAL, d INT, e INT, j JSONB)",
@@ -393,10 +411,10 @@ fn setup_drop(label: &str) -> (EngineCore, CleanupGuard) {
         Box::new(CpuScalarProvider),
     );
     let run = |tenant: &str, sql: &str| {
-        core.execute_sql_in_session(&ctx(tenant), &mut operator(), sql)
+        core.execute_sql_in_session(&ctx(tenant), &mut session_for(tenant), sql)
             .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
     };
-    run("tenant-a", "CREATE ROLE bob");
+    create_operator_role(&core, "CREATE ROLE bob");
     run(
         "tenant-a",
         "CREATE TABLE t (id BIGINT PRIMARY KEY, n SERIAL, d INT, j JSONB)",

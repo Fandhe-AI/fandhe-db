@@ -12,6 +12,7 @@
 //!    **5c.** スコープ検査（HTTP-15。[`scope_targets`]・[`crate::http::session::scope::SessionScope::check`]）: スコープ外の op・表・書き込み（`read_only`）は `42501` の固定文言。
 //!    カタログ・engine に触れる最初の処理（採番方式の表の事前判定）より前に置く。後ろだと表が採番方式なら `0A000`・存在しなければ `42501` と分かれて表の存在が漏れる。
 //!    形の不正（`42601`）は公開済みの情報でテナント・カタログに依存しないので `42501` より先に返す。5・5b・5c は engine を呼ばず副作用が無い。
+//!    **5d.** 束縛ロールの実在確認（[`EngineCore::require_session_role_exists`]）: 削除されたロールは `42501` の固定文言。
 //! 6. `op` と `engine`（`Router::with_engine` 経由でのみ `Some`）の組で各 op（`scan`・`aggregate`・`search`・`insert`・`update`・`delete`・`upsert`）の `handle` へ委譲する。`explain: true` の `search`／`scan`／`aggregate` は通常実行より先に
 //!    [`super::explain::handle`]・[`crate::http::query::scan::handle_explain`]・[`super::aggregate::handle_explain`] が判定する。分割実行の `show`／`cancel` は
 //!    [`super::partitioned::handle_show`]／[`super::partitioned::handle_cancel`]、`mode`／`chunk` 修飾は `update`／`delete` の `handle` 内で処理する。
@@ -172,6 +173,15 @@ pub fn handle(
                 ScopeViolation::MESSAGE,
                 now_wall,
             );
+        }
+    }
+
+    // 手順 5d: 認証で束縛したロールの実在確認（SQL-39 ポインタ）。表を引く処理より前に置き、削除されたロールに
+    // 表の有無・採番方式を返さない。
+    if let Some(engine) = engine {
+        let session = principal.session_state();
+        if let Err(e) = engine.require_session_role_exists(principal.policy_context(), &session) {
+            return response::encode_error(e.error_class(), &e.client_message(), now_wall);
         }
     }
 

@@ -51,7 +51,15 @@ fn world(label: &str) -> (EngineCore, CleanupGuard) {
         "CREATE FUNCTION rec() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO audit (tg) VALUES (TG_NAME); RETURN NEW; END $$",
         "GRANT USAGE ON SCHEMA s TO rb",
     ] {
-        assert_eq!(auto(&core, &mut o, q), "ok", "{q}");
+        // `o` が束縛するロール（ID 1）はここで作るので、`CREATE ROLE` は束縛しないセッションで流す。
+        let mut unbound = SessionState::default();
+        unbound.allow_ddl();
+        let who = if q.starts_with("CREATE ROLE") {
+            &mut unbound
+        } else {
+            &mut o
+        };
+        assert_eq!(auto(&core, who, q), "ok", "{q}");
     }
     (core, g)
 }

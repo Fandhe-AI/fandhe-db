@@ -584,6 +584,26 @@ mod tests {
         resolution(&validate_sql(sql, &AnyTable).expect("validate"))
     }
 
+    /// 束縛中のロールの行が無ければ、`current_user` 等はセッションのユーザー名へ代替しない（公開の入口は
+    /// 手前の実在確認で拒否するので、値の解決をここで直接確かめる）。
+    // intentional: docs/design/role-privilege-model.md
+    #[test]
+    fn a_missing_role_is_not_replaced_by_the_user_name() {
+        let path = crate::test_util::temp_db::unique_db_path("schema-fn-missing-role");
+        let _guard = crate::test_util::temp_db::CleanupGuard(path.clone());
+        let storage = crate::storage::Storage::open(&path).expect("open storage");
+        let core = EngineCore::from_storage(storage, Box::new(crate::kernel::CpuScalarProvider));
+        let ctx = PolicyContext::new("tenant-a").expect("ctx");
+        let mut session = SessionState::default();
+        session.set_session_user("login_u");
+        session.bind_role_ids(99, 99);
+        let identity = core
+            .session_identity(&ctx, &session, None)
+            .expect("identity");
+        assert!(matches!(identity.current_user, IdentityName::RoleMissing));
+        assert!(matches!(identity.session_user, IdentityName::RoleMissing));
+    }
+
     /// JOIN の定数項目の形は先に解決し、JOIN を 1 回だけ実行する。
     #[test]
     fn join_constant_items_resolve_before_the_join_runs() {

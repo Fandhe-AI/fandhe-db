@@ -1409,14 +1409,22 @@ fn values_follow_set_role_rename_and_drop() {
     assert_eq!(run(&core, &mut s, sql), rows(&[&["r_new", "member"]]));
     assert_eq!(code(&core, &mut s, "RESET ROLE"), "ok");
     assert_eq!(run(&core, &mut s, sql), rows(&[&["member", "member"]]));
-    // 削除済みロールはユーザー名へ代替しない。
+    // 実在しないロールの文は入口で拒否する。値の解決がユーザー名へ代替しないことは
+    // `core/schema_fn_scope.rs` の `a_missing_role_is_not_replaced_by_the_user_name` が確かめる。
     let mut ghost = session_for("alice");
     ghost.set_session_user("login_u");
     ghost.bind_role_ids(99, 99);
     for sql in ["SELECT current_user", "SELECT session_user"] {
         assert_eq!(code(&core, &mut ghost, sql), "42501", "{sql}");
     }
-    assert_eq!(code(&core, &mut ghost, "SELECT current_catalog"), "ok");
+    // 語を名前に解かない文も、束縛ロールが実在する間だけ通る（ID 4 は次に作るロール）。
+    assert_eq!(code(&core, &mut ghost, "SELECT current_catalog"), "42501");
+    assert_eq!(code(&core, &mut admin, "CREATE ROLE leaving"), "ok");
+    let mut leaving = session_for("alice");
+    leaving.bind_role_ids(4, 4);
+    assert_eq!(code(&core, &mut leaving, "SELECT current_catalog"), "ok");
+    assert_eq!(code(&core, &mut admin, "DROP ROLE leaving"), "ok");
+    assert_eq!(code(&core, &mut leaving, "SELECT current_catalog"), "42501");
 }
 
 /// 同じ準備済み文は実行のたびに現在のロールの値を返す。`DECLARE` は拒否してカーソルを残さない。
@@ -1522,18 +1530,27 @@ fn the_value_is_resolved_at_execute() {
     }
 }
 
-/// `current_schema()` だけの文は、削除済みのロールのセッションでも以前と同じに動く。
+/// 関数だけの文（`current_schema()` 等）も、束縛ロールが実在する間だけ通る。
 #[test]
-fn statements_without_the_words_do_not_need_the_role_name() {
+fn statements_without_the_words_still_need_the_role_to_exist() {
     let (core, _g, _s) = world("sql4609-lazy");
-    let mut ghost = session_for("alice");
-    ghost.bind_role_ids(99, 99);
-    for (sql, want) in [
-        ("SELECT current_schema()", "ok"),
-        ("SELECT current_schema(), current_catalog", "ok"),
-        ("SELECT current_schema(), current_user", "42501"),
-    ] {
-        assert_eq!(code(&core, &mut ghost, sql), want, "{sql}");
+    let mut admin = session_for("alice");
+    assert_eq!(code(&core, &mut admin, "CREATE ROLE leaving"), "ok");
+    let mut s = session_for("alice");
+    s.bind_role_ids(1, 1);
+    let statements = [
+        "SELECT current_schema()",
+        "SELECT current_schema(), current_catalog",
+    ];
+    for sql in statements {
+        assert_eq!(code(&core, &mut s, sql), "ok", "{sql}");
+    }
+    assert_eq!(code(&core, &mut admin, "DROP ROLE leaving"), "ok");
+    for sql in statements
+        .into_iter()
+        .chain(["SELECT current_schema(), current_user"])
+    {
+        assert_eq!(code(&core, &mut s, sql), "42501", "{sql}");
     }
 }
 

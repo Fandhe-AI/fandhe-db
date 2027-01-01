@@ -9,6 +9,7 @@
 
 use engine::sql::mode::SessionState;
 
+use crate::sql3743_common::world_without_roles;
 use crate::sql4049_common::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,7 +72,7 @@ enum Mode {
 }
 
 fn world_for(label: &str, who: Who, mode: Mode, others: bool, extra: Option<&str>) -> World {
-    let w = world(label);
+    let w = world_without_roles(label);
     seed(&w, mode != Mode::DdlTx, others);
     let mut op = operator("alice");
     if let Some(q) = extra.filter(|_| mode != Mode::DdlTx) {

@@ -222,6 +222,14 @@ impl EngineCore {
         check: CursorCheck,
         target: &CursorTarget<'_>,
     ) -> Result<(), SqlSurfaceError> {
+        // wire は準備済み文の入口より前にこれを呼ぶので、削除されたロールはここでも拒否する（`25P02` は先）。
+        if txn.status() != TransactionStatus::Failed {
+            self.require_switched_role_exists(
+                Some(ctx.tenant_id()),
+                session,
+                txn.role_catalog_writer(),
+            )?;
+        }
         self.gate_rows_5_to_6(ctx, session, txn, check.into(), target)
     }
 

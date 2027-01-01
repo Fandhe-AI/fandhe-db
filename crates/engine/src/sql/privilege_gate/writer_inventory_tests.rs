@@ -361,7 +361,7 @@ fn every_bound_write_entry_opens_the_scope() {
     for (function, line) in production_lines(&source) {
         if function.starts_with("execute_bound_") && function.ends_with("_in_session") {
             *entries.entry(function).or_default() |=
-                line.contains("self.begin_bound_write(session)?");
+                line.contains("self.begin_bound_write(ctx, session)?");
         }
     }
     let without: Vec<&str> = entries

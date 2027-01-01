@@ -531,13 +531,14 @@ pub(crate) fn get_role_by_id_in_txn<R: ReadSource>(
 /// 内部 ID `id` のロールがテナントに実在するか。`name_hint` があれば (テナント, 名前) のキーを 1 件引き、行の ID が
 /// 一致すれば走査せずに返す。行が無い・ID が違う（改名・同名の作り直し）ときは ID の走査に落とす。どちらの経路も
 /// ID の一致が条件で、同名の別のロールは通さない（Issue #4354）。`src` は 1 つの read txn か write txn。
+/// 識別子の規則に合わない `name_hint`（組み込み利用の `session_user`）は使わない。
 pub(crate) fn role_exists_in_txn<R: ReadSource>(
     src: &R,
     tenant: &str,
     id: u64,
     name_hint: Option<&str>,
 ) -> Result<bool> {
-    if let Some(name) = name_hint {
+    if let Some(name) = name_hint.filter(|name| validate_identifier(name).is_ok()) {
         if get_role_in_txn(src, tenant, name)?.is_some_and(|def| def.id == id) {
             return Ok(true);
         }

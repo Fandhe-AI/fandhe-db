@@ -71,6 +71,22 @@ pub(crate) fn world(label: &str) -> World {
 }
 
 pub(crate) fn world_with_limits(label: &str, limits: TransactionLimits) -> World {
+    let w = build_world(label, limits);
+    // [`owner`] が束縛するロール（ID 1）。束縛ロールは実在しないと文が拒否される。
+    let mut unbound = SessionState::default();
+    unbound.allow_ddl();
+    w.core
+        .execute_sql_in_session(&ctx("alice"), &mut unbound, "CREATE ROLE owner_r")
+        .expect("owner role");
+    w
+}
+
+/// [`world`] と違い束縛先のロールを作らない。`ra`（ID 1）から順にロールを自分で作る試験が使う。
+pub(crate) fn world_without_roles(label: &str) -> World {
+    build_world(label, TransactionLimits::default())
+}
+
+fn build_world(label: &str, limits: TransactionLimits) -> World {
     let path = unique_db_path(label);
     let storage = Storage::open(&path).expect("open storage");
     let prompts = Arc::new(Mutex::new(Vec::new()));

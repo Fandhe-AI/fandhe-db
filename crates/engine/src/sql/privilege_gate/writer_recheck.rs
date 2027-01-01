@@ -91,13 +91,15 @@ impl AfterWriter {
     }
 }
 
-/// 文の入口で実在を確かめた、切り替え中の現在ロール（`SET ROLE` 済み。Issue #4354）。占有を待つ間に削除されうる
-/// ため、占有を取った直後に確かめ直す。
+/// 文の入口で実在を確かめる、セッションに束縛されたロール（現在ロールと、`SET ROLE` 中はセッションロールも）。
+/// 占有を待つ間に削除されうるため、占有を取った直後に確かめ直す。
 #[derive(Debug, Clone)]
 pub(crate) struct SwitchedRole {
     tenant: String,
     id: u64,
     name: Option<Arc<str>>,
+    /// 現在ロールと異なるセッションロール（切り替えていなければ `None`）。
+    session: Option<(u64, Option<Arc<str>>)>,
 }
 
 impl SwitchedRole {
@@ -106,12 +108,39 @@ impl SwitchedRole {
             tenant: tenant.to_string(),
             id,
             name: name.map(Arc::from),
+            session: None,
         }
+    }
+
+    /// 切り替え中のセッションで、セッションロールの実在も確かめる。
+    pub(crate) fn with_session(mut self, id: u64, name: Option<&str>) -> Self {
+        self.session = Some((id, name.map(Arc::from)));
+        self
     }
 
     /// `src` で ID の実在を確かめる。不在は固定文言の `42501`、読み取りの失敗は `XX000`（どちらも拒否）。
     pub(crate) fn check<R: ReadSource>(&self, src: &R) -> Result<(), SqlSurfaceError> {
-        match role_exists_in_txn(src, &self.tenant, self.id, self.name.as_deref()) {
+        self.exists(src, self.id, self.name.as_deref())?;
+        match &self.session {
+            Some((id, name)) => self.exists(src, *id, name.as_deref()),
+            None => Ok(()),
+        }
+    }
+
+    /// `SET ROLE` で切り替え中で、セッションロールは実在するか（現在ロールだけが消えた状態の判別に使う）。
+    pub(crate) fn only_switched_role_is_gone<R: ReadSource>(&self, src: &R) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|(id, name)| self.exists(src, *id, name.as_deref()).is_ok())
+    }
+
+    fn exists<R: ReadSource>(
+        &self,
+        src: &R,
+        id: u64,
+        name: Option<&str>,
+    ) -> Result<(), SqlSurfaceError> {
+        match role_exists_in_txn(src, &self.tenant, id, name) {
             Ok(true) => Ok(()),
             Ok(false) => Err(SqlSurfaceError::InsufficientPrivilege),
             Err(_) => Err(SqlSurfaceError::Internal {
@@ -121,7 +150,7 @@ impl SwitchedRole {
     }
 }
 
-/// 文の区間を張るときに必ず渡す、占有の後に実在を確かめる現在ロール（Issue #4354）。区間の決定とは独立で、判定し
+/// 文の区間を張るときに必ず渡す、占有の後に実在を確かめる束縛ロール（Issue #4354・#4713）。区間の決定とは独立で、判定し
 /// 直さない理由を持つ区間でも [`check_acquired`] が確かめる。引数にしているのは、渡し忘れを
 /// コンパイルエラーにするため。本番の値は `EngineCore::statement_role` がセッションの主体から作る。
 #[derive(Debug, Clone)]
@@ -133,19 +162,19 @@ impl StatementRole {
         Self(switched.map(Box::new))
     }
 
-    /// 暗黙 Tx の開始だけが渡す。中の文は 1 つずつ入口で write txn に対して確かめ直すので、開始の占有では確かめない
+    /// 暗黙 Tx の開始だけが渡す。中の文は 1 つずつ入口で確かめ直すので、開始の占有では確かめない
     /// （先頭の `RESET ROLE` で戻る経路を残す）。
     pub(crate) fn per_statement() -> Self {
         Self(None)
     }
 
-    /// 切り替えていない試験の区間。
+    /// ロールに束縛しない試験の区間。
     #[cfg(test)]
     pub(crate) fn unswitched() -> Self {
         Self(None)
     }
 
-    /// 切り替えていないので何も読まない値か。
+    /// ロールに束縛していないので何も読まない値か。
     pub(crate) fn is_unswitched(&self) -> bool {
         self.0.is_none()
     }
@@ -154,9 +183,16 @@ impl StatementRole {
     pub(crate) fn check<R: ReadSource>(&self, src: &R) -> Result<(), SqlSurfaceError> {
         self.0.as_ref().map_or(Ok(()), |role| role.check(src))
     }
+
+    /// [`SwitchedRole::only_switched_role_is_gone`]。束縛していなければ偽。
+    pub(crate) fn only_switched_role_is_gone<R: ReadSource>(&self, src: &R) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|role| role.only_switched_role_is_gone(src))
+    }
 }
 
-/// 実行中の区間が持つ現在ロール。
+/// 実行中の区間が持つ束縛ロール。
 fn switched_roles() -> Vec<SwitchedRole> {
     FRAMES.with_borrow(|frames| {
         let roles = frames.iter().filter_map(|f| f.role.0.as_deref());
@@ -174,7 +210,7 @@ pub(crate) enum ChunkRole<'a> {
     Internal,
 }
 
-/// 占有を取った直後に、チャンクの文の現在ロールの実在だけを確かめる。権限はチャンクが自分で判定する。
+/// 占有を取った直後に、チャンクの文の束縛ロールの実在だけを確かめる。権限はチャンクが自分で判定する。
 /// 前提とエラーは [`check_acquired`] と同じ。
 pub(crate) fn check_chunk_role(
     db: &redb::Database,

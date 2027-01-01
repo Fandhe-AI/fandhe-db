@@ -30,7 +30,15 @@ fn world(label: &str) -> (engine::core::EngineCore, crate::temp_db::CleanupGuard
         CREATE_ST.to_string(),
         format!("CREATE FUNCTION s.f() {FN_BODY}"),
     ] {
-        let r = core.execute_sql_in_session(&ctx("alice"), &mut o, &q);
+        // `o` が束縛するロール（ID 1）はここで作るので、`CREATE ROLE` は束縛しないセッションで流す。
+        let mut unbound = SessionState::default();
+        unbound.allow_ddl();
+        let who = if q.starts_with("CREATE ROLE") {
+            &mut unbound
+        } else {
+            &mut o
+        };
+        let r = core.execute_sql_in_session(&ctx("alice"), who, &q);
         assert_eq!(shown(&r), "ok", "{q}");
     }
     (core, g)

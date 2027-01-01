@@ -369,6 +369,7 @@ fn a_small_rebuild_discarded_by_the_duration_limit_makes_progress() {
     for (label, attempt) in entries {
         let (_g, path) = stuck("uniq-limits-small");
         run(&path, &OTHER_TABLE);
+        super::resume::with_admin_role(&path);
         let core = short(EngineCore::open(&path).expect("open"));
         // 40 行で 400 ms。文の中で作り終えようとする限り、必ず上限を超える。
         let _delay = RowDelay::set(10);

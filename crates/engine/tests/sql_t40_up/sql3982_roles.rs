@@ -11,7 +11,9 @@ use engine::sql::mode::SessionState;
 use engine::sql::transaction::TransactionStatus;
 use engine::sql::SqlOutcome;
 
-use crate::sql3743_common::{auto, code, ext, ok, operator, run, shown, world, World};
+use crate::sql3743_common::{
+    auto, code, ext, ok, operator, run, shown, world_without_roles, World,
+};
 use crate::sql3982_common::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,7 +122,7 @@ fn grants(who: Who) -> Vec<&'static str> {
 }
 
 fn world_for(label: &str, form: usize, who: Who, drop_committed: bool, others: bool) -> World {
-    let w = world(label);
+    let w = world_without_roles(label);
     seed(&w, form, drop_committed, others, 0);
     let mut op = operator("alice");
     // ACL の対象 `rb` は 2 番目のロール（束縛する ID は 2）。

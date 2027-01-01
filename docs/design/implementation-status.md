@@ -5253,3 +5253,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 残り（GIN を別の commit で分けて作る）は #4669 の次の PR。分割した作り直しは #4719・#4720。
 - 記録先: [key-gin-index-rebuild.md](key-gin-index-rebuild.md)。
 - 依存・`unsafe`・公開 API・保存形式・CI の変更なし。
+
+## Issue #4713: 削除されたセッションロールの権限を残さない（SQL-39・SQL-40・RLS-12 ポインタ）
+
+- ロールに束縛したセッションは、文ごとにロールの実在を確かめ、削除されていれば固定文言の `42501`。`SET ROLE NONE`・`RESET ROLE`・`DISCARD ALL`・Tx 制御は通す。
+- 公開 API は `EngineCore::require_session_role_exists` の追加（HTTP の入口が呼ぶ）。依存・`unsafe`・保存形式の変更なし。
+- 記録先: [role-privilege-model.md](role-privilege-model.md)「Issue #4713 実装記録」。

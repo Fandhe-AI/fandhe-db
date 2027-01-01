@@ -80,7 +80,9 @@ fn mk(kind: Kind, label: &str, others: bool) -> (EngineCore, CleanupGuard) {
         "INSERT INTO vs (id, embedding, tag) VALUES (2, '[0.0, 1.0]', 'del') USING OPERATION_ID 's2'",
         "INSERT INTO vs (id, embedding, tag) VALUES (4, '[4.0, 4.0]', 'new') USING OPERATION_ID 's4'",
     ];
-    let mut owned: Vec<String> = stmts.iter().map(|q| q.to_string()).collect();
+    // `owner` が束縛するロール（ID 1）。
+    let mut owned: Vec<String> = vec!["CREATE ROLE owner_r".to_string()];
+    owned.extend(stmts.iter().map(|q| q.to_string()));
     if !matches!(kind, Kind::Default) {
         // 索引が使われるだけの行数（上位 3 件に入らない遠いベクトル・別のタグ）を足す。
         // HNSW は 1,024 行未満では索引を使わない。

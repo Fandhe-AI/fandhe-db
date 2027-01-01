@@ -9,7 +9,9 @@
 use engine::sql::mode::SessionState;
 use engine::sql::transaction::TransactionStatus;
 
-use crate::sql3743_common::{auto, code, ext, ok, operator, run, shown, world, World};
+use crate::sql3743_common::{
+    auto, code, ext, ok, operator, run, shown, world_without_roles, World,
+};
 use crate::sql3977_common::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,7 +89,7 @@ fn grants(who: Who) -> Vec<&'static str> {
 }
 
 fn world_for(label: &str, who: Who, ddl_committed: bool, others: bool) -> World {
-    let w = world(label);
+    let w = world_without_roles(label);
     seed(&w, false, others, 0);
     let mut op = operator("alice");
     auto(&w, "alice", &mut op, "CREATE ROLE ra");

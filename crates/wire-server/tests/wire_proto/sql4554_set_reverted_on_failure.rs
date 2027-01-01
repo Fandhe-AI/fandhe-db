@@ -40,7 +40,10 @@ fn ctx_of(tenant: &str) -> PolicyContext {
 
 fn admin(core: &EngineCore, tenant: &str, sql: &str) {
     let mut s = SessionState::default();
-    s.bind_role_ids(OWNER, OWNER);
+    // ロール `OWNER` は `TENANT` にだけあるので、他のテナントは束縛しない。
+    if tenant == TENANT {
+        s.bind_role_ids(OWNER, OWNER);
+    }
     s.grant_bootstrap_all_privileges();
     s.allow_ddl();
     if let Err(e) = core.execute_sql_in_session(&ctx_of(tenant), &mut s, sql) {
