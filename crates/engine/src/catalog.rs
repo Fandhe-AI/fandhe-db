@@ -15801,7 +15801,7 @@ impl Storage {
     /// PRIMARY KEY・UNIQUE・CHECK・外部キー（子側・親側・自己参照）・索引宣言の列参照は同一 txn で新しい
     /// 名前へ書き換える（制約名は維持。CHECK の書き換えに失敗したら `0A000` で全体を破棄）。永続一意索引
     /// （`user_uniq`）は作り直さず、マーカーだけを新しい宣言へ付け替える。`key_index` は失効させ、次の検査で
-    /// 遅延再構築する。親側 FK を持つ他テーブルの
+    /// 遅延再構築する。GIN 索引は作り直さず、全テナントのマーカーだけを付け替える。親側 FK を持つ他テーブルの
     /// スキーマとテーブル世代、索引カタログ世代も更新する。
     pub(crate) fn alter_table_rename_column(
         &self,
@@ -16025,6 +16025,14 @@ impl Storage {
                 &schema,
             )?;
         }
+        // GIN 索引も、ポスティングが列名を含まないのでマーカーだけを付け替える（Issue #4669）。
+        let decls = table_expression_decls_with(write_txn, table_name, true)?;
+        crate::gin_index::carry_markers_over_column_rename(
+            write_txn,
+            &decls.gins,
+            old_name,
+            new_name,
+        )?;
         crate::key_index::drop_indexes_containing_column_in_txn(write_txn, table_name, old_name)?;
         crate::key_index::drop_indexes_containing_column_in_txn(write_txn, table_name, new_name)?;
         // `validate_schema`（`encode_schema` 内で呼ばれる）が名前の重複等の不変条件を

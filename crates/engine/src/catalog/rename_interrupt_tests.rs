@@ -886,6 +886,10 @@ mod stride_sites {
         run("INSERT INTO w (id, b, p) VALUES (1, 'a', 1) USING OPERATION_ID 'op-w1'");
         run("ALTER TABLE u ENABLE ROW LEVEL SECURITY");
         run("CREATE POLICY pu ON u FOR SELECT USING (id > 0)");
+        // GIN 索引つきの列の改名（マーカーの付け替え。Issue #4669）。
+        run("CREATE TABLE gj (id BIGINT PRIMARY KEY, doc JSONB)");
+        run("INSERT INTO gj (id, doc) VALUES (1, '{}') USING OPERATION_ID 'op-gj1'");
+        run("CREATE INDEX gj_doc ON gj USING gin (doc)");
         (core, guard)
     }
 
@@ -1041,6 +1045,32 @@ mod stride_sites {
                     "rename_column_unique_index",
                     "sequence_owner_scan_1",
                     "sequence_owner_scan_2",
+                ],
+            ),
+            (
+                "ALTER TABLE gj RENAME COLUMN doc TO doc2",
+                &[
+                    "acl_sweep_1",
+                    "catalog_scan_10",
+                    "catalog_scan_16",
+                    "catalog_scan_17",
+                    "catalog_scan_19",
+                    "catalog_scan_24",
+                    "catalog_scan_25",
+                    "catalog_scan_3",
+                    "catalog_scan_4",
+                    "catalog_scan_7",
+                    "ddl_final",
+                    "key_index_scan_5",
+                    "policy_sweep_5",
+                    "referencing_fks_decode",
+                    "referencing_fks_scan",
+                    "rename_column_acl",
+                    "rename_column_gin_index",
+                    "rename_column_gin_markers",
+                    "rename_column_sequences",
+                    "rename_column_unique_index",
+                    "sequence_owner_scan_1",
                 ],
             ),
             (

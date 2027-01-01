@@ -9,8 +9,8 @@
 //! # 物理レイアウト（永続形式。変更時は [`FORMAT_VERSION`] を上げる）
 //!
 //! キーは `(tenant_id, subkey)`（第 1 要素は常にサーバー側導出テナント。RLS-9）。`subkey` 先頭 1 バイトで分ける。
-//! - `0x00`（[`MARKER_SUBKEY`]）: 構築済みマーカー `[format_version: u32 BE][signature]`（列名を含み、
-//!   `RENAME COLUMN` 後は不一致になって次の書き込みで遅延再構築される）。
+//! - `0x00`（[`MARKER_SUBKEY`]）: 構築済みマーカー `[format_version: u32 BE][signature]`（列名を含むので、
+//!   `RENAME COLUMN` は [`carry_markers_over_column_rename`] で付け替える）。
 //! - `0x01`: ポスティング `[0x01][entry_len: u16 BE][entry][rowid: u64 BE]`、値は空（長さ接頭辞でキー `"a"` の
 //!   範囲走査にキー `"ab"` が混ざらない）。`0x02`: 逆引き `[0x02][rowid: u64 BE]` → `count` 個の `[len: u16 BE][entry]`。
 //!
@@ -110,16 +110,20 @@ fn resolve_target(
 
 /// マーカー値の一部となるシグネチャ（演算子クラス・列名・列型タグ）を組み立てる。
 fn signature(target: &Target) -> Result<Vec<u8>, TenantWriteError> {
-    let opclass_byte: u8 = match target.opclass {
+    signature_of(target.opclass, &target.column_name)
+}
+
+fn signature_of(opclass: GinOpClass, column_name: &str) -> Result<Vec<u8>, TenantWriteError> {
+    let opclass_byte: u8 = match opclass {
         GinOpClass::JsonbOps => 1,
         GinOpClass::JsonbPathOps => 2,
     };
-    let name_len = u8::try_from(target.column_name.len())
+    let name_len = u8::try_from(column_name.len())
         .map_err(|_| internal("gin index column name is too long"))?;
-    let mut out = Vec::with_capacity(3 + target.column_name.len());
+    let mut out = Vec::with_capacity(3 + column_name.len());
     out.push(opclass_byte);
     out.push(name_len);
-    out.extend_from_slice(target.column_name.as_bytes());
+    out.extend_from_slice(column_name.as_bytes());
     out.push(COLUMN_TYPE_TAG_JSONB);
     Ok(out)
 }
@@ -602,6 +606,67 @@ pub(crate) fn clear_tenant_in_txn(
     Ok(())
 }
 
+/// 列の改名で、GIN 索引を作り直さずに使い続けられるようにする（全テナント分。Issue #4669）。
+/// ポスティングは列名を含まないので、マーカーだけを付け替える。`catalog.rs` の `RENAME COLUMN` が、宣言を
+/// 書き換えた後の `decls` で呼ぶ。
+///
+/// 改名前の署名と一致するマーカーだけを付け替え、一致しないものは消す。残すと、後の改名で署名が偶然一致し、
+/// 欠けた索引を有効と誤認しうる（fail-closed）。書くのはテナントごとに 1 キー。
+pub(crate) fn carry_markers_over_column_rename(
+    write_txn: &redb::WriteTransaction,
+    decls: &[DeclaredGinIndex],
+    old_name: &str,
+    new_name: &str,
+) -> Result<(), CatalogError> {
+    let invalid = |_| CatalogError::Invalid("gin index column name is too long".to_string());
+    for decl in decls.iter().filter(|d| d.column == new_name) {
+        let old = signature_of(decl.opclass, old_name).map_err(invalid)?;
+        let new = marker_value(&signature_of(decl.opclass, new_name).map_err(invalid)?);
+        let name = user_gin_table_name(&decl.index_name);
+        // `open_table` は無い表を作るので、先に確かめる。
+        let exists = crate::storage::table_listing::redb_table_exists(
+            write_txn,
+            &name,
+            Some("rename_column_gin_index"),
+        )
+        .map_err(crate::storage::table_listing::TableListingError::into_catalog)?;
+        if !exists {
+            continue;
+        }
+        let mut index_table = write_txn.open_table_logged(user_gin_table_def(&name))?;
+        let mut after = String::new();
+        loop {
+            crate::interrupt::check_reason_at("rename_column_gin_markers")
+                .map_err(CatalogError::Interrupted)?;
+            // ポスティングは読み飛ばし、テナント名だけを範囲検索で 1 つずつ引く。
+            let start = std::ops::Bound::Included((after.as_str(), [].as_slice()));
+            let tenant = match index_table
+                .range::<(&str, &[u8])>((start, std::ops::Bound::Unbounded))?
+                .next()
+            {
+                Some(entry) => entry?.0.value().0.to_string(),
+                None => break,
+            };
+            let key = (tenant.as_str(), MARKER_SUBKEY.as_slice());
+            let matched = index_table
+                .get(key)?
+                .map(|guard| marker_matches(guard.value(), &old));
+            match matched {
+                Some(true) => {
+                    index_table.insert(key, new.as_slice())?;
+                }
+                Some(false) => {
+                    index_table.remove(key)?;
+                }
+                None => {}
+            }
+            after = tenant;
+            after.push('\0');
+        }
+    }
+    Ok(())
+}
+
 /// `CREATE INDEX ... USING gin` の初回構築。同じ write txn の中で全テナント・全可視性の行を 1 回だけ
 /// ストリーミング走査し、行ごとの抽出・上限検証・ポスティング書き込みを行い、テナントごとに走査を終えた
 /// 時点でマーカーを書く。行テーブルが未作成なら 0 行として扱う。構築の前に同名の残骸（削除済み索引の
@@ -862,6 +927,21 @@ where
     }
     Ok((audit, unevaluable))
 }
+
+/// テナントのマーカーを消して、索引を未完成の状態にする（読み取りの縮退を試験する）。
+#[cfg(test)]
+pub(crate) fn remove_marker_for_test(db: &redb::Database, index_name: &str, tenant: &str) {
+    let name = user_gin_table_name(index_name);
+    let txn = db.begin_write().expect("write");
+    txn.open_table(user_gin_table_def(&name))
+        .expect("index table")
+        .remove((tenant, MARKER_SUBKEY.as_slice()))
+        .expect("remove");
+    txn.commit().expect("commit");
+}
+
+#[cfg(test)]
+mod rename_tests;
 
 #[cfg(test)]
 mod tests {

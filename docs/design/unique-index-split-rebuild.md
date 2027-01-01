@@ -1,7 +1,8 @@
 # 一意キー索引の分割した作り直し（Issue #4661）
 
 状態: 実装済み。実装は `crates/engine/src/constraint/rebuild.rs`（区間・やり直し・登録）と
-`constraint/unique_index/split.rs`（1 commit 分の作り直し）。対象は `user_uniq/{表}` だけ。`key_index` と GIN は #4669 で同じ仕組みに載せる。
+`constraint/unique_index/split.rs`（1 commit 分の作り直し）。対象は `user_uniq/{表}` だけ。`key_index` と GIN はこの仕組みを使わない
+（[key-gin-index-rebuild.md](key-gin-index-rebuild.md)）。
 
 ## 1. 目的
 

@@ -5187,3 +5187,11 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 残した箇所と理由、版の更新で動作が変わる文、更新の前の確認は記録先にまとめた。
 - 記録先: [identifier-case-folding.md](identifier-case-folding.md) §9。根拠テストは `core/case_only_names_tests.rs`。
 - 依存・`unsafe`・公開 API・保存形式・CI の変更なし。
+
+## Issue #4669: 列の改名で GIN 索引を作り直さない（INDEX-8 ポインタ。一部）
+
+- `RENAME COLUMN` は、改名前の署名と一致する GIN 索引のマーカーだけを新しい署名へ付け替え、一致しないものは消す。
+- テスト: `gin_index/rename_tests.rs`。改名でマーカーが無効になる前提だった試験は、付け替えを確かめる形にした。
+- 残り（外部キー用の索引、作ると上限に当たる索引、すでに書けなくなった表）は #4669 の次の PR。分割した作り直しは #4719・#4720。
+- 記録先: [key-gin-index-rebuild.md](key-gin-index-rebuild.md)。
+- 依存・`unsafe`・公開 API・保存形式・CI の変更なし。
