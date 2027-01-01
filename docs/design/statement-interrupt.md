@@ -69,6 +69,7 @@ commit 前の読み取り側 SQL 実行ループに `interrupt::check()?` を結
 | CTE・派生表・関数スキャン | `view_buffered`（外側 WHERE・ウィンドウ・射影・集計・ソート・並べ替え適用） | 新規（#1952）。本文は既存経路。再帰 CTE（`recursive_eval`）は既存 |
 | 点検索・カーソル・定数 SELECT | `pk_point`・`cursor`・`fetch_clause`・`const_select` | 不要（件数が有界） |
 | 書き込み・COPY・ベクトル検索 | `insert_select`・`dml_from*`・`view_dml`・HNSW・sparse 等 | #1953 |
+| `USING PLAN` の LLM と埋め込みの待ち | `core::expand_query`・`query_planner::LlmStream`（待ちを 50 ms ごとに区切る。独自の `LlmClient` と `Embedder` は戻った直後） | #4661 |
 | 分割実行 DML | `partitioned`（`interrupt::suppressed`） | #1950 |
 
 ### 書き込み・COPY・ベクトル検索への結線（Issue #1953）
@@ -138,7 +139,7 @@ SQL-71・SQL-46 のポインタ。#1951 の機構を、セッション変数 `st
 - 起動時 CLI: `--statement-timeout-ms <0-2147483647>`（未指定は `0`）。厳密な 10 進パース・範囲外・値欠落・重複指定は起動エラー。`EngineCore::with_default_statement_timeout` へ 1 回だけ注入し、各セッションは認証成功後に現在値と reset 値の両方へ取り込む（上限ではなく既定値なので `SET` で上書きできる）。StartupMessage の `statement_timeout` は従来どおり読み捨てる
 - 不受理（受理を狭める側）: `SET LOCAL statement_timeout` は `0A000`（`row_security` などと同じ。COMMIT 時に値を戻す機構を作らない）。小数（`'1.5s'`）・`us` 単位・16 進は `22023`。PostgreSQL との差として記録する
 - セッションを持たない入口（`execute_sql` 等）では `SET`／`SHOW statement_timeout` は `42601`。READ ONLY Tx でも `SET`／`SHOW` は可
-- NoSQL（HTTP）表層・分割実行 DML・`parallel_search` ワーカーへの適用は本節の対象外
+- NoSQL（HTTP）表層・分割実行 DML・`parallel_search` ワーカーへの適用は本節の対象外。HTTP には切断の検出も無い（`liveness::install` を呼ぶのは pg wire の `post_auth_loop` だけ。#4716 で扱う）
 
 ## テスト
 

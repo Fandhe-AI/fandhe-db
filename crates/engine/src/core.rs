@@ -166,6 +166,11 @@ mod read_set_tests;
 /// 書き込みの占有を持つ Tx の時間の上限が、文の実行中にも効くことの単体テスト（Issue #4661）。
 #[cfg(test)]
 mod txn_duration_tests;
+
+/// `USING PLAN` の LLM を待つ間にも、時間の上限・文の期限・取り消しが効くことの単体テスト（Issue #4661）。
+#[cfg(test)]
+mod planner_wait_tests;
+
 // 「結果列を持つ文か」の静的な分類と Describe の一致（WIRE-11・Issue #4583）。
 #[cfg(test)]
 mod returns_rows_tests;
@@ -3158,6 +3163,25 @@ fn insert_default_clock_scope(
 /// 採番方式の表を従来方式と誤判定しても、id 指定の書き込みゲート（`0A000`）が fail-closed に拒否する。
 fn allocated_table(lookup: &impl crate::sql::allowlist::TableLookup, name: &str) -> bool {
     crate::sql::allowlist::TableLookup::table_is_allocated(lookup, name).unwrap_or(false)
+}
+
+/// クエリ展開の LLM を待つ前後の中断の確認。待っている間に来た期限・取り消しを、LLM の失敗より優先して返す。
+fn check_planner_wait() -> Result<(), CoreError> {
+    crate::interrupt::check_now_at("query_planner_wait")
+        .map_err(|reason| CatalogError::Interrupted(reason).into())
+}
+
+/// クエリ展開の失敗を表層のエラーへ写す。中断は `57014`（Tx の時間の上限は `54000`）、ほかは `XX000`。
+fn query_expansion_error(what: &str, e: CoreError) -> crate::sql::allowlist::SqlSurfaceError {
+    use crate::sql::allowlist::SqlSurfaceError;
+    match e {
+        CoreError::Catalog(CatalogError::Interrupted(reason)) => {
+            SqlSurfaceError::QueryCanceled { reason }
+        }
+        e => SqlSurfaceError::Internal {
+            detail: format!("{what} query expansion failed: {e}"),
+        },
+    }
 }
 
 /// `USING PLAN` の `SELECT` が計画開始時・I/O 完了後に読む対象表の世代（Issue #3743）。確定済みスナップショットと
@@ -6302,7 +6326,12 @@ impl EngineCore {
 
         let prefix = crate::query_planner::render_prompt_prefix(&dictionary);
         let prompt = crate::query_planner::render_full_prompt(&prefix, question)?;
-        let response = client.complete(&prompt)?;
+        // 応答を待つ前・待つ間・待った後に、文の期限・取り消し・Tx の時間の上限を確かめる（Issue #4661）。
+        check_planner_wait()?;
+        let response =
+            client.complete_interruptible(&prompt, &|| crate::interrupt::check_now().is_err());
+        check_planner_wait()?;
+        let response = response?;
         let expansion = crate::query_planner::parse_expansion(&response)?;
         Ok((expansion, classification))
     }
@@ -20995,9 +21024,7 @@ impl EngineCore {
                 session.search_mode(),
                 dict_txn,
             )
-            .map_err(|e| crate::sql::allowlist::SqlSurfaceError::Internal {
-                detail: format!("EXPLAIN query expansion failed: {e}"),
-            })?;
+            .map_err(|e| query_expansion_error("EXPLAIN", e))?;
 
         // I/O 完了後の世代照合: `planning_generation` と現在の対象テーブル
         // 世代が一致しなければ、計画時に使った辞書スナップショット・展開
@@ -25748,9 +25775,7 @@ impl EngineCore {
         let expansion = self
             .expand_query(ctx, table, question, dict_txn)
             .map(|(expansion, _classification)| expansion)
-            .map_err(|e| crate::sql::allowlist::SqlSurfaceError::Internal {
-                detail: format!("USING PLAN query expansion failed: {e}"),
-            })?;
+            .map_err(|e| query_expansion_error("USING PLAN", e))?;
 
         // PLAN-10 ポインタ: 密側（再埋め込み）と疎側（`hybrid_search` の全文検索側）は
         // 別々のテキストを使う。密側は
@@ -25791,11 +25816,13 @@ impl EngineCore {
         // 既存の役割分担。両検証の実装は `bind_expansion` 内、`vector_column` に
         // よる次元突き合わせ・非有限値拒否の箇所を参照）。
         let dense_query_text = crate::query_planner::render_reembedding_text(question, &expansion);
-        let embedded = embedder
-            .embed_batch(&[dense_query_text.as_str()])
-            .map_err(|e| crate::sql::allowlist::SqlSurfaceError::Internal {
-                detail: format!("USING PLAN re-embedding failed: {e}"),
-            })?;
+        let embedded = embedder.embed_batch(&[dense_query_text.as_str()]);
+        // 外部の埋め込みは待つ間に止められないので、戻った直後に確かめる。
+        crate::interrupt::check_now_at("query_embedder_wait")
+            .map_err(|reason| crate::sql::allowlist::SqlSurfaceError::QueryCanceled { reason })?;
+        let embedded = embedded.map_err(|e| crate::sql::allowlist::SqlSurfaceError::Internal {
+            detail: format!("USING PLAN re-embedding failed: {e}"),
+        })?;
         // 要求は 1 件（`dense_query_text` の 1 要素スライス）のため、応答も
         // 厳密に 1 件でなければ untrusted な `Embedder` 実装の契約違反として
         // fail-closed に拒否する。先頭 1 件だけを黙って採用すると、複数ベクトルを返す
