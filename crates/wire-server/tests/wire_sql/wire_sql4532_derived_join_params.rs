@@ -90,6 +90,51 @@ fn extended_query_binds_a_param_in_a_join_body_like_the_literal_form() {
     assert_eq!(null.tag, "SELECT 0");
 }
 
+const LIKE_SQL: &str = "SELECT * FROM (SELECT x.id AS id, x.lang AS lang, \
+                        row_number() OVER (PARTITION BY x.lang ORDER BY x.id) AS n \
+                        FROM docs x JOIN docs y USING (id) WHERE x.lang LIKE $1) c \
+                        WHERE true AND lang LIKE $2 ORDER BY id";
+
+/// 窓関数を持つ本文とその外側の `LIKE $n`（pgjdbc の `getColumns` の並び）。
+#[test]
+fn extended_query_binds_like_patterns_in_the_body_and_the_outer_where() {
+    let (addr, _g) = setup("wire-sql4532-like-params");
+    let mut s = connect(addr, "alice");
+    send(&mut s, b'P', &parse_msg("", LIKE_SQL));
+    send(&mut s, b'D', &describe_msg(b'S', ""));
+    send(&mut s, b'S', b"");
+    let described = collect(&mut s);
+    assert_eq!(described.sqlstate, None, "{described:?}");
+    assert_eq!(described.param_oids, Some(vec![25, 25]));
+    for (body, outer, found) in [("j%", "%a", true), ("%", "_a", true), ("j%", "x%", false)] {
+        let text = LIKE_SQL
+            .replace("$1", &format!("'{body}'"))
+            .replace("$2", &format!("'{outer}'"));
+        let literal = simple(&mut s, &text);
+        assert_eq!(literal.sqlstate, None, "{literal:?}");
+        assert_eq!(!literal.rows.is_empty(), found, "{literal:?}");
+        assert_eq!(described.columns, literal.columns);
+        let ext = extended(&mut s, LIKE_SQL, &[body, outer]);
+        assert_eq!(
+            (ext.sqlstate, ext.columns, ext.rows, ext.tag),
+            (None, literal.columns, literal.rows, literal.tag)
+        );
+    }
+    // 整数を宣言したパターンは演算子が無い。
+    let sql = BODY_SQL.replace("x.lang = $1", "x.lang LIKE $1");
+    send(&mut s, b'P', &parse_declared(&sql, 23));
+    send(&mut s, b'S', b"");
+    assert_eq!(collect(&mut s).sqlstate.as_deref(), Some("42883"));
+
+    send(&mut s, b'P', &parse_msg("", &sql));
+    send(&mut s, b'B', &bind_null());
+    send(&mut s, b'E', &execute_body("", 0));
+    send(&mut s, b'S', b"");
+    let null = collect(&mut s);
+    assert_eq!(null.sqlstate, None, "{null:?}");
+    assert_eq!(null.tag, "SELECT 0");
+}
+
 /// 定数の項（`true`・`= NULL`）は単一の `SELECT` の JOIN だけが読み、簡易クエリと拡張クエリで同じ応答になる。
 // tracked: #4532
 #[test]

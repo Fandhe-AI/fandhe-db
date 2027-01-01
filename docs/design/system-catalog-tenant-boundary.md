@@ -272,14 +272,14 @@ Django `introspection.py`（6cff020）、pgjdbc `PgDatabaseMetaData.java`（REL4
 
 | 原文が併せ持つ要素 | 関係する形 | 本実装 |
 | ------------------ | ---------- | ------ |
-| `$n`（派生表を含む文。外側の `WHERE` の `<実表の列> = $n` を除く） | A1・A2・C | 42601（#4532） |
+| `$n`（派生表を含む文。下の「派生表を含む文の `$n`」の受理位置を除く） | A1・A2 | 42601（#4532） |
 | 派生表を入力にする JOIN を、さらに派生表にする | A1・A2 | 列参照と `WHERE` だけの形は受理（#4532）。それ以外は `0A000` か既存の SQLSTATE |
 | 外側の `array_agg(... ORDER BY ...)` | A1・A2 | 単独の派生表の外側は受理（本文の形ごとの範囲は下記）。JOIN の外側は 0A000（#4533） |
 | 集計を本文に持つ派生表を、さらに JOIN の入力にする | A2（`_index_query`） | 本文の `FROM` が派生表のとき 42601（#4533） |
 | 本文の選択リストの式 | C（`getColumns`） | 下の「JOIN の窓の本文の式」の 3 形は受理。`pg_get_expr` は未提供 |
 | 本文の JOIN の `WHERE` の `a.attnum > 0`・`NOT a.attisdropped` | C（`getColumns`） | 42601（窓の有無によらない。#4533。2026-12-30 確認） |
 | 本文の `LEFT JOIN` の `ON` の定数条件（`dc.relname = 'pg_class'` など） | C（`getColumns`） | 42601（窓の有無によらない。#4533。2026-12-30 確認） |
-| 本文・外側の `LIKE ?` | C（`getColumns`） | #4532（`$n` の残りの位置） |
+| 本文・外側の `LIKE ?` | C（`getColumns`） | 受理（#4532） |
 
 本文の `WHERE true` は `42703`（定数を読むのは単一の `SELECT` の JOIN だけ。下の「JOIN の `WHERE` の定数の項」。#4532）。
 
@@ -752,7 +752,12 @@ pgjdbc の `TypeInfoCache`（REL42.7.8、`TypeInfoCache.java` の L253-266・L41
 | JOIN の `WHERE` の `OR` の下の `true`・`<列> = NULL` | 受理 | `42703`（整数の等値を併せ持つと `42601`） |
 | `ON`・結合 DML（`UPDATE ... FROM`・`DELETE ... USING`）・`MERGE` の条件の `true`・`<列> = NULL` | 受理 | `42703`・`42601` |
 | JOIN の `WHERE` の `timestamptz`・`time`・`interval`・`character(n)`・`jsonb`・配列の実表の列の `= NULL` | 該当なし | `42601` |
-| 派生表を含む文の、下の受理位置以外の `$n`（`LIKE $n`・`IN ($n)`・`$n::型`・修飾した派生表の列との比較・単一表を本文に持つ派生表・外側と本文の混在） | 受理 | `42601` |
+| 派生表を含む文の、下の受理位置以外の `$n`（`NOT LIKE $n`・`ILIKE $n`・`LIKE $n ESCAPE`・`IN ($n)`・`$n::型`・派生表の列との等値・単一表を本文に持つ派生表） | 受理 | `42601` |
+| 受理位置の `<列> LIKE $n` の列が `character(n)` | 受理 | `22000`（定数を書いた文と同じ） |
+| 同じく整数・日付・真偽値の列、無い列 | Parse で `42883`・`42703` | Parse は成功し、Describe で `22000`・`42703` |
+| 同じく末尾が `\` のパターン | パターンと値によって `22025` か該当なし | Bind で `22025`（定数を書いた文と同じ） |
+| `LIKE $n` を持つ文・窓関数を持つ本文の文の受理位置へ、`bpchar` を宣言した `$n` | 受理（値の末尾の空白を落とす。`varchar` の列との等値は列の末尾の空白も無視する） | `42601` |
+| `LIKE $n` のある文の述語が上限（256）ちょうどで、`NULL` を束縛 | 該当なし | `54000`（値を束縛した文は成功） |
 | 派生表を JOIN する文の外側の `WHERE` の、派生表の未修飾の列への `$n` のパラメータ型（`integer`・`character(n)`・`jsonb` の列） | 列の型 | `text` |
 | 同じ位置の `timestamptz` の列・配列の列の `$n` の Describe | 受理 | `22007`・`22P02`（配列の列は値の束縛の実行も `42703`） |
 | 同じ位置の `timestamptz`・`character(n)`・`jsonb`・配列の列への `NULL` の束縛 | 該当なし | `42601` |
@@ -790,21 +795,23 @@ pgjdbc の `TypeInfoCache`（REL42.7.8、`TypeInfoCache.java` の L253-266・L41
   - 判定は権限の検査の後に効く。権限の無いロールの応答は列の有無で変わらない。
   - `false`・裸の `NULL` は、列を持たない不成立の条件を結合の計画が表せないため受理しない。
   - `OR` の下、`ON`、結合 DML・`MERGE` の条件は変えない。
-- **派生表を含む文の `$n`**: 受理位置は、派生表と実表を JOIN する文の外側の `WHERE` の `<実表の列> = $n` と、
-  JOIN を本文に持つ派生表 1 つだけの `FROM` の本文の `WHERE` の `<実表の列> = $n`（詳細は
-  [wire-extended-query-param-binding.md](wire-extended-query-param-binding.md)「Issue #4532 追記」）。どちらも
+- **派生表を含む文の `$n`**: 受理位置は、派生表と実表を JOIN する文の外側の `WHERE` の `<実表の列> = $n`・`<列> LIKE $n` と、
+  JOIN を本文に持つ派生表 1 つだけの `FROM` の、本文の `WHERE` の同じ 2 つの形・外側の `WHERE` の `<列> LIKE $n`（本文の
+  選択リストは順位付け窓関数を含んでよい。詳細は
+  [wire-extended-query-param-binding.md](wire-extended-query-param-binding.md)「Issue #4532 追記」）。どれも
   `NULL` の束縛は該当なし。
   - 版の確認（2026-12-30）: pgjdbc REL42.7.14 の `TypeInfoCache` は外側の位置、`getIndexInfo` は本文の位置に
-    `?` を置く。`getColumns` は本文と外側に `LIKE ?` を置く。SQLAlchemy 2.0.36・2.1.10 の派生表を含む照会は、
+    `?` を置く。`getColumns` は本文と外側に `LIKE ?` を置く（2 つとも受理する）。SQLAlchemy 2.0.36・2.1.10 の派生表を含む照会は、
     asyncpg・psycopg では `$n` に型変換（`::VARCHAR` など）が付き、`IN` を使う（psycopg2 は `$n` を送らない）。
     受理した位置も、原文そのものは残る形のためまだ通らない（`getIndexInfo` は本文の式の項目、
     `getPrimaryKeys` は本文の式・外側の括弧、どちらもカタログの表）。
-  - 照合: `scripts/pg17_compare/array_upper_series/` の `params.scn`・`derived_body_params.scn`・`join_constants.scn`。
+  - 照合: `scripts/pg17_compare/array_upper_series/` の `params.scn`・`derived_body_params.scn`・`derived_like_params.scn`・
+    `join_constants.scn`。
 - **名前による拒否**: 系列の派生表の本文と JOIN の本文は、`(` を伴わない `current_schema`・`current_schemas` という
   識別子があれば `0A000` にする。同じ名前の別名・列参照も拒否する（系列の別名は `(` が続いても拒否する。受け入れる限界）。呼び出しの可否は束縛と
   「P6 の実装（#4530）」の範囲が決める。値を解決しない文脈では呼び出しを含めすべて拒否する。
 - **残る形と受け皿**: pgjdbc の原文は、カタログの表（#3346）に加え、`typinput` を比べる `::regproc`（FROM のある文。#4532）が
-  未対応で通らない（派生表の中の `current_schemas` は「P6 の実装（#4530）」で受理した）。派生表を含む文の残りの `$n` の位置（`IN`・型変換・`getColumns` の形）と JOIN の `WHERE` の定数の残り（`false`・`NULL`・`OR` の下・括弧の中、単一の `SELECT` の JOIN の外の文。pgjdbc の `getPrimaryKeys`・`getIndexInfo` の形はこれに当たり、カタログの表（#3346）も要る。`getFunctions` の原文も、選択リストの式とカタログの表が未対応で通らない）は #4532、本文の順位付けウィンドウ関数は「P10 の実装（#4533）」で受理した（JOIN の入力にする形は受理しない）。
+  未対応で通らない（派生表の中の `current_schemas` は「P6 の実装（#4530）」で受理した）。派生表を含む文の残りの `$n` の位置（`IN`・型変換）と JOIN の `WHERE` の定数の残り（`false`・`NULL`・`OR` の下・括弧の中、単一の `SELECT` の JOIN の外の文。pgjdbc の `getPrimaryKeys`・`getIndexInfo` の形はこれに当たり、カタログの表（#3346）も要る。`getFunctions` の原文も、選択リストの式とカタログの表が未対応で通らない）は #4532、本文の順位付けウィンドウ関数は「P10 の実装（#4533）」で受理した（JOIN の入力にする形は受理しない）。
   JOIN の `WHERE` の整数の等値の残り（`OR` の下、派生表・非再帰の CTE の列、浮動小数・`NUMERIC` の列）は #4532。
   LATERAL 語の無い相関、系列の派生表の `EXPLAIN`・ビュー・入れ子・LATERAL からの
   参照は #3534。JOIN の入力で絞った形の拡張は #4532。

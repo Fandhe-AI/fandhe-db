@@ -12695,10 +12695,31 @@ impl EngineCore {
         let mut unresolved_flags: Vec<bool> = Vec::with_capacity(usize::from(param_count));
         // Issue #2437: 宣言型の変換可否判定の入力（出現ごとの位置種別と文脈の型）。
         let mut checks: Vec<ParamCheck> = Vec::new();
+        // Issue #4532: 派生表を含む文で、`LIKE $n` か窓関数を持つ本文の文か（`bpchar` の宣言を受理しない）。
+        let rejects_bpchar = crate::sql::params::derived_join_param_layout(tokens)
+            .is_some_and(|layout| layout.rejects_bpchar);
         for (idx, positions) in crate::sql::params::infer_param_positions(tokens, param_count)
             .into_iter()
             .enumerate()
         {
+            let derived_slot = positions.iter().any(|p| {
+                matches!(
+                    p,
+                    ParamPosition::DerivedJoinColumn { .. } | ParamPosition::LikePattern
+                )
+            });
+            if rejects_bpchar
+                && derived_slot
+                && declared.get(idx).copied().flatten()
+                    == Some(crate::sql::params::DeclaredParamType::Bpchar)
+            {
+                return Err(SqlSurfaceError::unsupported(
+                    "character parameters are not supported in this derived table form",
+                ));
+            }
+            let like_pattern = positions
+                .iter()
+                .any(|p| matches!(p, ParamPosition::LikePattern));
             let mut resolved: Vec<PreparedParamType> = Vec::new();
             let mut slot_unresolved = false;
             let param_no = u16::try_from(idx.saturating_add(1)).unwrap_or(u16::MAX);
@@ -12811,6 +12832,10 @@ impl EngineCore {
                             }
                             (ty, Some(ParamContextKind::Operator))
                         }
+                        ParamPosition::LikePattern => (
+                            Some(PreparedParamType::Text),
+                            Some(ParamContextKind::Operator),
+                        ),
                         ParamPosition::SetColumn(col) => (
                             where_table.as_deref().and_then(|t| column_type(t, col)),
                             Some(ParamContextKind::Assignment),
@@ -12900,6 +12925,17 @@ impl EngineCore {
                     }
                     ParamInference::Indeterminate => expr_indeterminate = true,
                 }
+            }
+            // Issue #4532: 同じ番号を `LIKE` のパターンと文字列でない列の比較に使う文は、PostgreSQL 17 と同じく
+            // `42883`（値を文字列として束縛して行を返さない）。
+            if like_pattern
+                && resolved
+                    .iter()
+                    .any(|t| t.literal_kind() != crate::sql::params::ParamLiteralKind::String)
+            {
+                return Err(SqlSurfaceError::undefined_function(format!(
+                    "operator does not exist: LIKE and a non-text comparison share parameter ${param_no}"
+                )));
             }
             // Issue #2436・WIRE-24: 推論型が無い（全出現が推論不能、または未参照）番号は、
             // 宣言型があればそれをスロット型にする（`42P18` にしない）。式の中で扱えない

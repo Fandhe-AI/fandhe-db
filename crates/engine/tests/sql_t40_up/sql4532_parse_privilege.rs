@@ -360,7 +360,7 @@ fn schema_usage_is_checked_at_parse_whether_or_not_the_types_match() {
 #[test]
 fn privileged_roles_keep_the_parse_time_type_errors() {
     let (core, _g) = world("sql4532-parse-granted");
-    for (w, code) in [("a.k LIKE $1", "42601"), ("a.b = $1", "42601")] {
+    for (w, code) in [("a.k NOT LIKE $1", "42601"), ("a.b = $1", "42601")] {
         for session in [role_session("alice", 4), session_for("alice")] {
             let out = core
                 .parse_sql_prepared_with_declared_in_session(&session, &BODY.replace("{w}", w), &[])
