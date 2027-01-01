@@ -51,6 +51,13 @@ fn values(row: impl Fn(i32) -> String) -> String {
 
 /// 参照先 `p` と参照元 `c`。両側のキー索引を登録済みにする。`c` が参照するのは前半の行だけ。
 fn seed_fk(path: &Path) {
+    seed_fk_rows(path);
+    // 参照されていない行を消すと、参照元の索引が登録される。
+    run(path, &[format!("DELETE FROM p WHERE id = {ROWS}")]);
+}
+
+/// [`seed_fk`] の行だけ。参照先の索引は子の挿入で登録されるが、参照元の索引はまだ作られていない。
+fn seed_fk_rows(path: &Path) {
     let half = ROWS / 2;
     run(
         path,
@@ -66,7 +73,6 @@ fn seed_fk(path: &Path) {
                 "INSERT INTO c (id, pcode, note) VALUES {}",
                 values(|i| format!("({i}, {}, 0)", (i - 1) % half + 1))
             ),
-            format!("DELETE FROM p WHERE id = {ROWS}"),
         ],
     );
 }
@@ -178,6 +184,16 @@ fn writes_continue_after_widening_the_referenced_column() {
         &["ALTER TABLE p ALTER COLUMN code TYPE BIGINT"],
         ["p", "code", "c", "pcode"],
     );
+}
+
+/// DDL が無くても、大きい表で参照元の索引を初めて使う親の書き込みが、作り直しと同じ形になる。
+#[test]
+fn the_first_parent_change_can_build_the_referencing_index() {
+    let path = unique_db_path("key-rebuild-first-use");
+    let _g = CleanupGuard(path.clone());
+    seed_fk_rows(&path);
+    let after = stuck_writes(&path, &fk_writes("p", "code", "c", "pcode"));
+    assert_eq!(after, Vec::<String>::new());
 }
 
 /// 大きい表への `ADD FOREIGN KEY` は、検証と索引の登録を 1 つの commit で行う。
