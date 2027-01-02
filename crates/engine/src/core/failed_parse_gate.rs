@@ -261,8 +261,7 @@ impl EngineCore {
     }
 
     /// 簡易クエリの `COPY` の検証。失敗した場合は、拡張クエリの `COPY` の Parse と同じ判定を通してから誤りを返す。
-    /// `copy_tokens` は名前解決済みの字句列、`acl_src` は成功した場合の権限の判定と同じ読み取り元。検証が展開したビューの定義も返す
-    /// （権限の要求に含める）。
+    /// `copy_tokens` は名前解決済みの字句列、`acl_src` は成功した場合の権限の判定と同じ読み取り元。検証が展開したビューの定義も返す。
     pub(super) fn validate_copy_gated(
         &self,
         session: &SessionState,

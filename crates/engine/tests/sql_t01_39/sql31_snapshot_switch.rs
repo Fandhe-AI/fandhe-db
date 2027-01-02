@@ -341,6 +341,7 @@ fn plain_select_expands_view_against_begin_snapshot_catalog() {
 
 /// PL/pgSQL 本体内の SELECT も `BEGIN` 時点のカタログでビューを展開する（Issue #2403）。`BEGIN` 後に
 /// 他セッションが述語を変えても、関数内 SELECT は直接 SELECT と同じ結果（旧定義 × 旧行）になる。
+/// 文が使ったビューの定義が変わっていれば `40001` を返し、Tx を再実行すれば変わった後の定義で動く（Issue #4675）。
 #[test]
 fn plpgsql_body_select_expands_view_against_begin_snapshot_catalog() {
     let (core, _g) = new_core("sql31-snap-plpgsql-view");
@@ -366,14 +367,54 @@ fn plpgsql_body_select_expands_view_against_begin_snapshot_catalog() {
         "CREATE OR REPLACE VIEW docs_v AS SELECT id FROM tagged WHERE tag = 'b'",
     );
 
-    // 本体の SELECT の結果を probe へ書き留める（本体内の読み取りは writer 取得前）。
+    // 本体の SELECT の結果は、`DO` の中で件数を照合して確かめる（本体内の読み取りは writer 取得前）。
+    // `BEGIN` 時点の旧定義（tag = 'a'）× 旧行 = 1 行。新定義 × 旧行なら 2 行になり、例外で失敗する。
     a.ok(
         "DO $$ DECLARE c bigint; BEGIN SELECT count(*) INTO c FROM docs_v; \
-         INSERT INTO probe (id, n) VALUES (1, c); END $$",
+         IF c <> 1 THEN RAISE EXCEPTION 'unexpected row count %', c; END IF; END $$",
     );
     a.ok("COMMIT");
-    // BEGIN 時点の旧定義（tag = 'a'）× 旧行 = 1 行。新定義 × 旧行なら 2 行になる。
-    let probe = rows(ok(&core, &ctx("tenant-a"), "SELECT n FROM probe"));
+
+    // 文が使ったビューの定義が変わっていれば `40001` を返す（Issue #4675）。
+    let writing = "DO $$ DECLARE c bigint; BEGIN SELECT count(*) INTO c FROM docs_v; \
+                   INSERT INTO probe (id, n) VALUES (1, c); END $$";
+    let mut b = Tx::new(&core, "tenant-a");
+    b.ok("BEGIN");
+    ok(
+        &core,
+        &sys,
+        "CREATE OR REPLACE VIEW docs_v AS SELECT id FROM tagged WHERE tag = 'a'",
+    );
+    let err = core
+        .execute_sql_in_txn(&b.ctx, &mut b.session, &mut b.txn, writing)
+        .expect_err("the view definition used by the body has changed");
+    assert_eq!(err.wire_code(), "40001", "{err:?}");
+    b.ok("ROLLBACK");
+    // 読み取りと書き込みを別々の文に分けた Tx は成功する。
+    let mut c = Tx::new(&core, "tenant-a");
+    c.ok("BEGIN");
+    ok(
+        &core,
+        &sys,
+        "CREATE OR REPLACE VIEW docs_v AS SELECT id FROM tagged WHERE tag = 'b'",
+    );
+    c.ok("SELECT count(*) FROM docs_v");
+    c.ok("INSERT INTO probe (id, n) VALUES (2, 0)");
+    c.ok("COMMIT");
+    ok(
+        &core,
+        &sys,
+        "CREATE OR REPLACE VIEW docs_v AS SELECT id FROM tagged WHERE tag = 'a'",
+    );
+    // Tx を再実行すれば、変わった後の定義で動く。
+    b.ok("BEGIN");
+    b.ok(writing);
+    b.ok("COMMIT");
+    let probe = rows(ok(
+        &core,
+        &ctx("tenant-a"),
+        "SELECT n FROM probe WHERE id = 1",
+    ));
     assert_eq!(probe.len(), 1, "{probe:?}");
     assert!(
         probe[0].contains("1") && !probe[0].contains("2"),

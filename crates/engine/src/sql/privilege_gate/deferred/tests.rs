@@ -166,7 +166,7 @@ fn the_same_body_is_checked_once() {
     assert_eq!(bodies.passed.borrow().len(), 2);
 }
 
-/// 字句列が同じでも、ビューの定義が違えば、その本文を所有者の権限で判定し直す。
+/// 字句列が同じでも、展開したビューの定義が変われば、新しい本文を所有者の権限で判定し直す。
 #[test]
 fn the_same_body_is_checked_again_for_another_view_definition() {
     let (core, _g) = core("deferred-definition");
@@ -193,7 +193,7 @@ fn the_same_body_is_checked_again_for_another_view_definition() {
     assert_eq!(parse(), "42501");
 }
 
-/// 解析が展開したビューは、占有の後の判定に含まれる。
+/// 確定済みのスナップショットを読む文が展開したビューは、文の区間に残る。保存された定義の本文の中の部分クエリも同じ。
 #[test]
 fn expanded_views_are_left_for_the_check_after_the_writer() {
     use crate::sql::privilege_gate::writer_recheck::{

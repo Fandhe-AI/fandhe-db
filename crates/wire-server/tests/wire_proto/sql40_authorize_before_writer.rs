@@ -37,6 +37,11 @@ fn serve() -> (SocketAddr, temp_db::CleanupGuard) {
 }
 
 fn serve_with(write_lock_wait: Duration) -> (SocketAddr, temp_db::CleanupGuard) {
+    serve_for(write_lock_wait, true)
+}
+
+/// `roles` が偽なら、ロールを 1 つも作らない（どの接続もロールに束縛されない）。
+fn serve_for(write_lock_wait: Duration, roles: bool) -> (SocketAddr, temp_db::CleanupGuard) {
     let path = temp_db::unique_db_path("sql40-authorize-before-writer-wire");
     let guard = temp_db::CleanupGuard(path.clone());
     let core = Arc::new(
@@ -46,9 +51,15 @@ fn serve_with(write_lock_wait: Duration) -> (SocketAddr, temp_db::CleanupGuard) 
         )
         .with_write_lock_wait(write_lock_wait),
     );
-    setup(&core, "tenant-a", None, "CREATE ROLE alice LOGIN");
-    setup(&core, "tenant-a", None, "CREATE ROLE eve LOGIN");
-    setup(&core, "tenant-b", None, "CREATE ROLE bob LOGIN");
+    if roles {
+        for (tenant, role) in [
+            ("tenant-a", "alice"),
+            ("tenant-a", "eve"),
+            ("tenant-b", "bob"),
+        ] {
+            setup(&core, tenant, None, &format!("CREATE ROLE {role} LOGIN"));
+        }
+    }
     for sql in [
         "CREATE TABLE t (id BIGINT PRIMARY KEY, n BIGINT)",
         "CREATE TABLE ins (id BIGINT PRIMARY KEY, n BIGINT)",
@@ -66,14 +77,20 @@ fn serve_with(write_lock_wait: Duration) -> (SocketAddr, temp_db::CleanupGuard) 
         "GRANT INSERT, TRUNCATE ON sw.w TO eve",
         "CREATE TABLE o (id BIGINT PRIMARY KEY)",
         "CREATE TABLE rd (id BIGINT PRIMARY KEY)",
-        "INSERT INTO rd (id) VALUES (1) USING OPERATION_ID 'rd1'",
+        "INSERT INTO rd (id) VALUES (1), (2) USING OPERATION_ID 'rd1'",
         "CREATE SEQUENCE sn",
         "GRANT SELECT ON rd TO eve",
         "GRANT USAGE ON SEQUENCE sn TO eve",
+        "CREATE VIEW vw AS SELECT id FROM rd",
+        "GRANT SELECT ON vw TO eve",
     ] {
-        setup(&core, "tenant-a", Some(1), sql);
+        if roles || !sql.starts_with("GRANT") {
+            setup(&core, "tenant-a", roles.then_some(1), sql);
+        }
     }
-    setup(&core, "tenant-b", Some(3), "GRANT INSERT ON o TO bob");
+    if roles {
+        setup(&core, "tenant-b", Some(3), "GRANT INSERT ON o TO bob");
+    }
     let users = write_user_store_file(&[
         ("alice", "tenant-a", "pw-alice"),
         ("eve", "tenant-a", "pw-eve"),
@@ -98,26 +115,45 @@ const DENIED: [&str; 7] = [
 /// 次の `ReadyForQuery` まで、または `until_error` なら ErrorResponse まで読み、SQLSTATE（無ければ `ok`）を返す。
 /// 失敗した文が、エラーの前に行を返していないことも確かめる。
 fn outcome(stream: &mut TcpStream, until_error: bool) -> String {
+    outcome_and_rows(stream, until_error).0
+}
+
+/// [`outcome`] と、最後の文が返した行数。行を返さない書き込みは、書いた行数。
+fn outcome_and_rows(stream: &mut TcpStream, until_error: bool) -> (String, usize) {
     let mut code = "ok".to_string();
-    let mut rows = 0;
+    // 実行中の文が返した行数と、最後に終わった文の行数。
+    let (mut current, mut rows) = (0, 0);
     loop {
         let (ty, body) = read_message(stream);
         if ty == b'D' {
-            rows += 1;
+            current += 1;
+        }
+        if ty == b'C' {
+            // 書き込みの完了タグは、行数で終わる。
+            let tag = String::from_utf8_lossy(&body);
+            let mut words = tag.trim_end_matches('\0').split(' ');
+            rows = match words.next() {
+                Some("INSERT" | "UPDATE" | "DELETE" | "MERGE") => words
+                    .next_back()
+                    .and_then(|n| n.parse().ok())
+                    .expect("row count"),
+                _ => current,
+            };
+            current = 0;
         }
         if ty == b'E' {
-            assert_eq!(rows, 0, "rows before the error");
+            assert_eq!(current, 0, "rows before the error");
             code = body
                 .split(|b| *b == 0)
                 .find_map(|f| f.strip_prefix(b"C"))
                 .map(|c| String::from_utf8_lossy(c).to_string())
                 .expect("sqlstate");
             if until_error {
-                return code;
+                return (code, rows);
             }
         }
         if ty == b'Z' {
-            return code;
+            return (code, rows);
         }
     }
 }
@@ -438,4 +474,241 @@ fn revoke_while_a_copy_waits_for_the_writer_is_denied() {
             ON_SCHEMA,
         ),
     ]);
+}
+
+const VIEW_SAME: &str = "CREATE OR REPLACE VIEW vw AS SELECT id FROM rd";
+const VIEW_NEW: &str = "CREATE OR REPLACE VIEW vw AS SELECT id FROM rd WHERE id = 2";
+
+/// 占有を待つ間にビューの定義が変わった文は `40001`。同じ定義の作り直しと、変更が無いときは成功し、どの応答でも、失敗した
+/// Tx を開いたままにして別テナントが書ける。
+///
+/// Tx の外の拡張クエリの DML は、占有を取ってから portal を照合するので、ロールに束縛したセッションでは `0A000` になる。
+// intentional: docs/design/privilege-check-paths.md
+#[test]
+fn a_view_changed_while_waiting_for_the_writer() {
+    let mut n = 0;
+    let mut wrong = Vec::new();
+    let insert = "INSERT INTO ins (id) SELECT id + {k} FROM vw LIMIT 5 USING OPERATION_ID 'v{k}'";
+    let merge = "MERGE INTO tg USING vw ON tg.id = vw.id WHEN MATCHED THEN UPDATE SET n = {k} USING OPERATION_ID 'v{k}'";
+    for roles in [true, false] {
+        let (addr, _g) = serve_for(Duration::from_secs(30), roles);
+        let mut alice = authenticate_to_ready_for_query(addr, "alice", "pw-alice");
+        let mut bob = authenticate_to_ready_for_query(addr, "bob", "pw-bob");
+        assert_eq!(
+            simple(
+                &mut alice,
+                "CREATE TABLE tg (id BIGINT PRIMARY KEY, n BIGINT)"
+            ),
+            "ok"
+        );
+        let rows = "INSERT INTO tg (id, n) VALUES (1, 1), (2, 2) USING OPERATION_ID 'tg'";
+        assert_eq!(simple(&mut alice, rows), "ok");
+        if roles {
+            assert_eq!(
+                simple(&mut alice, "GRANT SELECT, UPDATE ON tg TO eve"),
+                "ok"
+            );
+        }
+        for sql in [insert, "SELECT nextval('sn'), id FROM vw", merge] {
+            for (extended, in_txn) in [(false, false), (false, true), (true, false), (true, true)] {
+                for change in [None, Some(VIEW_SAME), Some(VIEW_NEW)] {
+                    n += 1;
+                    let case =
+                        format!("roles={roles} ext={extended} txn={in_txn} {sql} / {change:?}");
+                    let sql = sql.replace("{k}", &(1000 * n).to_string());
+                    assert_eq!(simple(&mut alice, VIEW_SAME), "ok", "{case}");
+                    let mut waiting = authenticate_to_ready_for_query(addr, "eve", "pw-eve");
+                    if in_txn {
+                        assert_eq!(simple(&mut waiting, "BEGIN"), "ok");
+                    }
+                    assert_eq!(simple(&mut alice, "BEGIN"), "ok");
+                    let hold = format!("INSERT INTO t (id) VALUES ({n}) USING OPERATION_ID 'w{n}'");
+                    assert_eq!(simple(&mut alice, &hold), "ok", "{case}");
+                    if let Some(change) = change {
+                        assert_eq!(simple(&mut alice, change), "ok", "{case}");
+                    }
+                    if extended {
+                        send_extended(&mut waiting, &sql);
+                        send_length_prefixed_message(&mut waiting, b'S', &[]);
+                        waiting.flush().expect("flush");
+                        assert_eq!(read_message(&mut waiting).0, b'1', "{case}");
+                        assert_eq!(read_message(&mut waiting).0, b'2', "{case}");
+                    } else {
+                        send_simple_query(&mut waiting, &sql);
+                        waiting.flush().expect("flush");
+                    }
+                    let previous = waiting.read_timeout().expect("read timeout");
+                    waiting
+                        .set_read_timeout(Some(Duration::from_millis(150)))
+                        .expect("set timeout");
+                    let answered = waiting.peek(&mut [0u8; 1]);
+                    assert!(answered.is_err(), "{case}: did not wait: {answered:?}");
+                    waiting.set_read_timeout(previous).expect("restore timeout");
+                    assert_eq!(simple(&mut alice, "COMMIT"), "ok", "{case}");
+                    let (got, rows) = outcome_and_rows(&mut waiting, false);
+                    let succeeds = sql.starts_with("MERGE") && !extended && !in_txn;
+                    if got == "ok" {
+                        let changed = succeeds && change == Some(VIEW_NEW);
+                        assert_eq!(rows, if changed { 1 } else { 2 }, "{case}");
+                    }
+                    let portal_gate = extended && !in_txn && roles && !sql.contains("nextval");
+                    let want = match change {
+                        Some(_) if portal_gate => "0A000",
+                        Some(VIEW_NEW) if !succeeds => "40001",
+                        _ => "ok",
+                    };
+                    if got != want {
+                        wrong.push(format!("{case}: {got}, want {want}"));
+                    }
+                    if in_txn && got == "ok" {
+                        assert_eq!(simple(&mut waiting, "COMMIT"), "ok", "{case}");
+                    }
+                    let id = 9000 + n;
+                    let other =
+                        format!("INSERT INTO o (id) VALUES ({id}) USING OPERATION_ID 'p{id}'");
+                    assert_eq!(simple(&mut bob, &other), "ok", "{case}");
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// 名前つきの準備済みの文を束縛するときの、Tx の状態。
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum BoundIn {
+    NoTxn,
+    /// まだ書いていない明示 Tx。
+    Txn,
+    /// 先に書いた明示 Tx。
+    TxnAfterWrite,
+    /// 同じ Sync 区間の、先の書き込みを実行した後。
+    SectionAfterWrite,
+    /// 同じ Sync 区間の、先の書き込みを実行する前（束縛だけを先に送る）。
+    SectionBeforeWrite,
+}
+
+const IN_TXN: [BoundIn; 4] = [
+    BoundIn::Txn,
+    BoundIn::TxnAfterWrite,
+    BoundIn::SectionAfterWrite,
+    BoundIn::SectionBeforeWrite,
+];
+
+/// 名前つきの準備済みの文は、準備の後にビューの定義が変わっても、変わった後の定義で成功する。束縛と実行の間に占有を取った
+/// Tx の `SELECT` は、`40001` になっても束縛し直せば成功する。
+#[test]
+fn a_named_statement_follows_a_view_changed_after_parse() {
+    let statements = [
+        "INSERT INTO ins (id) SELECT id + {k} FROM vw LIMIT 5 USING OPERATION_ID 'n{k}'",
+        "UPDATE tg SET n = 7 FROM vw WHERE tg.id = vw.id USING OPERATION_ID 'n{k}'",
+        "DELETE FROM tg USING vw WHERE tg.id = vw.id USING OPERATION_ID 'n{k}'",
+        "MERGE INTO tg USING vw ON tg.id = vw.id WHEN MATCHED THEN UPDATE SET n = 8 USING OPERATION_ID 'n{k}'",
+        "WITH x AS (INSERT INTO ins (id) VALUES ({k}) RETURNING id) SELECT id FROM vw USING OPERATION_ID 'n{k}'",
+        "EXPLAIN ANALYZE INSERT INTO ins (id) SELECT id + {k} FROM vw LIMIT 5 USING OPERATION_ID 'n{k}'",
+        "EXPLAIN ANALYZE UPDATE tg SET n = 9 FROM vw WHERE tg.id = vw.id USING OPERATION_ID 'n{k}'",
+        "EXPLAIN ANALYZE SELECT nextval('sn'), id FROM vw",
+        "SELECT id FROM vw FOR UPDATE",
+        "SELECT nextval('sn'), id FROM vw",
+    ];
+    let select = "SELECT id FROM vw";
+    let mut k = 0;
+    let mut wrong = Vec::new();
+    for roles in [true, false] {
+        let (addr, _g) = serve_for(Duration::from_millis(200), roles);
+        let mut alice = authenticate_to_ready_for_query(addr, "alice", "pw-alice");
+        assert_eq!(
+            simple(
+                &mut alice,
+                "CREATE TABLE tg (id BIGINT PRIMARY KEY, n BIGINT)"
+            ),
+            "ok"
+        );
+        if roles {
+            for sql in [
+                "GRANT SELECT, INSERT, UPDATE, DELETE ON tg TO eve",
+                "GRANT SELECT, UPDATE ON vw TO eve",
+                "GRANT SELECT ON ins TO eve",
+            ] {
+                assert_eq!(simple(&mut alice, sql), "ok", "{sql}");
+            }
+        }
+        let all = statements.iter().flat_map(|sql| {
+            [BoundIn::NoTxn]
+                .into_iter()
+                .chain(IN_TXN)
+                .map(move |s| (*sql, s))
+        });
+        for (sql, state) in all.chain(IN_TXN.map(|s| (select, s))) {
+            k += 1;
+            let case = format!("roles={roles} {state:?} {sql}");
+            let is_select = sql == select;
+            let sql = sql.replace("{k}", &(k * 1000).to_string());
+            let in_txn = matches!(state, BoundIn::Txn | BoundIn::TxnAfterWrite);
+            let refill = format!("INSERT INTO tg (id, n) VALUES (1, 1), (2, 2) ON CONFLICT (id) DO NOTHING USING OPERATION_ID 't{k}'");
+            assert_eq!(simple(&mut alice, &refill), "ok", "{case}");
+            assert_eq!(simple(&mut alice, VIEW_SAME), "ok");
+            let mut c = authenticate_to_ready_for_query(addr, "eve", "pw-eve");
+            send_length_prefixed_message(&mut c, b'P', &parse_body("s", &sql, 0));
+            send_length_prefixed_message(&mut c, b'S', &[]);
+            assert_eq!(outcome(&mut c, false), "ok", "{case}");
+            assert_eq!(simple(&mut alice, VIEW_NEW), "ok");
+            let write = format!("INSERT INTO ins (id) VALUES ({k}) USING OPERATION_ID 'f{k}'");
+            let mut attempt = || {
+                if in_txn {
+                    assert_eq!(simple(&mut c, "BEGIN"), "ok", "{case}");
+                }
+                if state == BoundIn::TxnAfterWrite {
+                    assert_eq!(simple(&mut c, &write), "ok", "{case}");
+                }
+                let section = matches!(
+                    state,
+                    BoundIn::SectionAfterWrite | BoundIn::SectionBeforeWrite
+                );
+                if section {
+                    send_length_prefixed_message(&mut c, b'P', &parse_body("", &write, 0));
+                    send_length_prefixed_message(&mut c, b'B', &bind_body("w", ""));
+                }
+                if state == BoundIn::SectionBeforeWrite {
+                    send_length_prefixed_message(&mut c, b'B', &bind_body("p", "s"));
+                }
+                if section {
+                    send_length_prefixed_message(&mut c, b'E', &execute_body("w", 0));
+                }
+                if state != BoundIn::SectionBeforeWrite {
+                    send_length_prefixed_message(&mut c, b'B', &bind_body("p", "s"));
+                }
+                send_length_prefixed_message(&mut c, b'E', &execute_body("p", 0));
+                send_length_prefixed_message(&mut c, b'S', &[]);
+                let got = outcome_and_rows(&mut c, false);
+                if in_txn {
+                    assert_eq!(simple(&mut c, "ROLLBACK"), "ok", "{case}");
+                }
+                got
+            };
+            let first = attempt();
+            let again = if first.0 == "ok" {
+                first.clone()
+            } else {
+                attempt()
+            };
+            let explained = sql.starts_with("EXPLAIN");
+            let may_retry = !roles && is_select && state == BoundIn::SectionBeforeWrite;
+            let first_ok = first.0 == "ok" || (may_retry && first.0 == "40001");
+            if !first_ok || again.0 != "ok" || (again.1 != 1 && !explained) {
+                wrong.push(format!("{case}: {first:?}, then {again:?}"));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
 }

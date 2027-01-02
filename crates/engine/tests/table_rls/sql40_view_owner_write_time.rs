@@ -775,7 +775,8 @@ fn a_view_whose_body_cannot_be_listed_is_refused() {
     }
 }
 
-/// 主体を取らない束縛（`bind_prepared`）が展開した本文も、占有を取る文の実行が判定する。
+/// 主体を取らない束縛（`bind_prepared`）が展開した本文も、占有を取る文の実行が判定する。束縛の後に定義が戻った文は、
+/// 権限があれば定義の照合が `40001` にする。
 #[test]
 fn the_body_expanded_by_the_public_bind_is_judged_at_execute() {
     let w = world("sql40-vown-public-bind");
@@ -794,7 +795,12 @@ fn the_body_expanded_by_the_public_bind_is_judged_at_execute() {
             "INSERT INTO mine (v) SELECT id + 100 FROM v_moving",
             "SELECT id FROM v_moving FOR UPDATE",
         ] {
-            for (granted, want) in [(false, "42501"), (true, "ok")] {
+            for (granted, reverted, want) in [
+                (false, true, "42501"),
+                (false, false, "42501"),
+                (true, true, "40001"),
+                (true, false, "ok"),
+            ] {
                 w.owner("REVOKE ALL ON closed FROM cols");
                 if granted {
                     w.owner("GRANT SELECT, UPDATE ON closed TO cols");
@@ -807,7 +813,9 @@ fn the_body_expanded_by_the_public_bind_is_judged_at_execute() {
                     .expect(sql);
                 replace("closed");
                 let b = w.core.bind_prepared(&p, &[]).expect(sql);
-                replace("open");
+                if reverted {
+                    replace("open");
+                }
                 let mut t = w.core.new_session_transaction();
                 let run = |s: &mut SessionState, t: &mut _, sql: &str| {
                     show(w.core.execute_sql_in_txn(&ctx(), s, t, sql))
@@ -817,7 +825,10 @@ fn the_body_expanded_by_the_public_bind_is_judged_at_execute() {
                     w.core
                         .execute_prepared_in_txn(&ctx(), &mut s, &mut t, &p, &b),
                 );
-                assert!(got.starts_with(want), "{role} {sql}: {got}, want {want}");
+                assert!(
+                    got.starts_with(want),
+                    "{role} {sql} {reverted}: {got}, want {want}"
+                );
                 assert!(run(&mut s, &mut t, "ROLLBACK").starts_with("ok"));
             }
         }

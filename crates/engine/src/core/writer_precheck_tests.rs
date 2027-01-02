@@ -75,6 +75,7 @@ fn world(core: &EngineCore) {
 }
 
 mod objects;
+mod view_definitions;
 mod view_owners;
 
 /// 文を流す経路。

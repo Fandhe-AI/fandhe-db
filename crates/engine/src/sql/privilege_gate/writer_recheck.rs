@@ -24,6 +24,7 @@ use redb::ReadableDatabase;
 
 use super::columns::{ColumnSpec, Want};
 use super::read::{recheck_expanded_in_txn, ReadRequirement};
+use super::view_definitions::{require_unchanged, StatementViews};
 use super::write::WriteRequirement;
 use super::Principal;
 use crate::catalog::namespace::{
@@ -329,7 +330,7 @@ impl RecordedRequirement {
         })
     }
 
-    /// 最新の確定状態 `src` で判定し直す。`executed` は、文の区間に控えた、一緒に判定するビューの定義。
+    /// 最新の確定状態 `src` で判定し直す。`executed` は、要求を作った後に、実行の段が展開したビューの定義。
     pub(crate) fn check(
         &self,
         src: &redb::ReadTransaction,
@@ -514,10 +515,14 @@ struct Frame {
     only_reads: bool,
     /// 占有の前に読んだ表の行ポリシー。
     policies: PolicyReads,
-    /// 要求の定義と一緒に判定するビューの定義（[`note_executed_views`]）。
+    /// 実行の段が、占有の前の状態から展開したビューの定義（[`note_executed_views`]）。
     executed: Vec<ExpandedView>,
     /// 占有の後に実在を確かめる現在ロール。
     role: StatementRole,
+    /// 占有の後に照合するビューの定義。未決定は `None` で、占有を拒否する（[`WriterRecheckScope::decide`] が置く）。
+    views: Option<StatementViews>,
+    /// 控えた `views` の照合が、占有を拒否したか。
+    views_refused: bool,
 }
 
 thread_local! {
@@ -545,6 +550,8 @@ impl WriterRecheckScope {
                 policies: PolicyReads::default(),
                 executed: Vec::new(),
                 role,
+                views: None,
+                views_refused: false,
             });
             f.len()
         });
@@ -569,16 +576,18 @@ impl WriterRecheckScope {
     pub(crate) fn run_decided<T>(
         role: StatementRole,
         decision: AfterWriter,
+        views: StatementViews,
         run: impl FnOnce() -> Result<T, SqlSurfaceError>,
     ) -> Result<T, SqlSurfaceError> {
         Self::run(role, |scope| {
-            scope.decide(decision);
+            scope.decide(decision, views);
             run()
         })
     }
 
-    /// 占有を取った直後の判定を、この区間に置く。
-    pub(crate) fn decide(&self, decision: AfterWriter) {
+    /// 占有を取った直後の判定と照合を、この区間に置く。`views` は、展開した本文のまま実行するビューの定義で、
+    /// 無いことも値で渡す。
+    pub(crate) fn decide(&self, decision: AfterWriter, views: StatementViews) {
         let decision = match decision {
             AfterWriter::Check(r) => Decision::Check(Rc::new(r)),
             AfterWriter::NotNeeded(_) => Decision::NotNeeded,
@@ -586,6 +595,7 @@ impl WriterRecheckScope {
         self.with_frame(|f| {
             f.decision = decision;
             f.judged_at = None;
+            f.views = Some(views);
         });
     }
 
@@ -593,6 +603,11 @@ impl WriterRecheckScope {
     pub(crate) fn note_kind(&self, parsed: &ParsedSql) {
         let only_reads = super::read::classify(parsed).is_plain_read();
         self.with_frame(|f| f.only_reads = only_reads);
+    }
+
+    /// 控えたビューの定義の照合が、占有を拒否したか。
+    pub(crate) fn views_refused(&self) -> bool {
+        self.with_frame(|f| f.views_refused).unwrap_or(false)
     }
 
     /// 文の結果を確定する。再判定の拒否は本来のエラーに戻す。何も確定していないのに成功を返す文も拒否にし、
@@ -617,7 +632,23 @@ impl WriterRecheckScope {
 
 impl Drop for WriterRecheckScope {
     fn drop(&mut self) {
-        FRAMES.with_borrow_mut(|f| f.truncate(self.depth.saturating_sub(1)));
+        FRAMES.with_borrow_mut(|f| {
+            let depth = self.depth.saturating_sub(1).min(f.len());
+            let closed = f.split_off(depth);
+            // 関数の本体など、内側の区間が展開した定義は外側の文の実行に使われるので、外側の占有の後の判定へ引き継ぐ。
+            let Some(outer) = f.last_mut() else { return };
+            for inner in closed {
+                let noted = inner
+                    .views
+                    .iter()
+                    .flat_map(|v| v.expanded().iter().cloned());
+                for view in noted.chain(inner.executed.iter().cloned()) {
+                    if !outer.executed.contains(&view) {
+                        outer.executed.push(view);
+                    }
+                }
+            }
+        });
     }
 }
 
@@ -635,11 +666,27 @@ pub(crate) fn check_acquired(db: &redb::Database) -> Result<(), StorageError> {
         let noted = frames.iter().filter(|f| !f.policies.is_empty());
         noted.map(|f| f.policies.clone()).collect()
     });
+    let views: Vec<(usize, Arc<Vec<ExpandedView>>)> = FRAMES.with_borrow(|frames| {
+        let noted = frames.iter().enumerate();
+        noted
+            .flat_map(|(i, f)| {
+                // 実行の段が控えた定義（[`note_executed_views`]）も、同じ照合に掛ける。
+                let executed = (!f.executed.is_empty()).then(|| Arc::new(f.executed.clone()));
+                f.views
+                    .as_ref()
+                    .and_then(StatementViews::shared_expanded)
+                    .into_iter()
+                    .chain(executed)
+                    .map(move |v| (i, v))
+            })
+            .collect()
+    });
     let switched = switched_roles();
     if requirements.is_empty()
         && !FunctionAclScope::is_active()
         && policies.is_empty()
         && switched.is_empty()
+        && views.is_empty()
     {
         return Ok(());
     }
@@ -654,6 +701,16 @@ pub(crate) fn check_acquired(db: &redb::Database) -> Result<(), StorageError> {
         r.check(&src, &executed).map_err(refuse)?;
     }
     refresh_functions_in_txn(&src).map_err(refuse)?;
+    for (i, expanded) in &views {
+        if let Err(e) = require_unchanged(&src, expanded) {
+            FRAMES.with_borrow_mut(|f| {
+                if let Some(frame) = f.get_mut(*i) {
+                    frame.views_refused = true;
+                }
+            });
+            return Err(refuse(e));
+        }
+    }
     policies
         .iter()
         .try_for_each(|noted| noted.recheck_in_txn(&src))
@@ -720,10 +777,9 @@ pub(crate) fn note_policy_read<R: ReadSource>(
     Ok(())
 }
 
-/// 占有を取った直後の判定に含めるビューの定義 `views` を、文の区間に控える。要求の定義と一緒に、所有者の権限で判定する
-/// （ビューの本文。[`super::view_body`]）。
-/// - 前提: 一番内側の区間が、`views` を展開した文のもの。区間が無ければ何もしない
-/// - `src` が書き込みトランザクションなら、占有はもう取ってあるので控えない
+/// 実行の段が、確定済みのスナップショット `src` を読む文のために展開したビューの定義を控える。占有を取った直後の判定が、
+/// 解析が展開した定義と一緒に、所有者の権限で判定する（ビューの本文。[`super::view_body`]）。占有を取った後の書き込み
+/// トランザクションから読む文は、同じ状態で判定と実行をするので控えない。
 pub(crate) fn note_executed_views<R: ReadSource>(src: &R, views: Vec<ExpandedView>) {
     if src.snapshot().is_none() {
         return;
@@ -754,7 +810,7 @@ pub(super) fn refresh_functions_in_txn<R: ReadSource>(src: &R) -> Result<(), Sql
     })
 }
 
-/// 実行中の区間の要求と、その区間が控えたビューの定義（外側から）。決めていない区間があるか、区間が無いのに
+/// 実行中の区間の要求と、その区間の実行の段が展開したビューの定義（外側から）。決めていない区間があるか、区間が無いのに
 /// 束縛済みのロールの文の中なら `None`。
 /// デバッグビルドでは、区間の無い入口を試験で見つけるため、ロールに束縛しない文の中でも `None` にする。
 fn decided_requirements() -> Option<Vec<(Rc<RecordedRequirement>, Vec<ExpandedView>)>> {
@@ -766,6 +822,8 @@ fn decided_requirements() -> Option<Vec<(Rc<RecordedRequirement>, Vec<ExpandedVi
         }
         let mut out = Vec::new();
         for f in frames {
+            // 照合する定義を決めていない区間も、判定を決めていない区間と同じく拒否する。
+            f.views.as_ref()?;
             match &f.decision {
                 Decision::Undecided => return None,
                 Decision::NotNeeded => {}

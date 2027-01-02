@@ -59,13 +59,13 @@ pub(crate) struct DeferredBodies<'a> {
     catalog: &'a Storage,
     /// 判定の要らない主体・権限では `None`（作るときに一度だけ決まる）。
     evaluate: Option<Evaluate<'a>>,
-    /// 占有の後にビューの本文を判定する主体の文だけが持つ（保存された定義の本文を読む文を含む）。
+    /// 一時表でない読み取りが持つ。保存された定義の本文の中の部分クエリも、ここで展開するので控える。
     note: Option<Note<'a>>,
     /// 判定済みの本体。同じ本体を分類・検証・実行で解析し直しても、ACL は 1 回しか引かない。
     passed: RefCell<Vec<PassedBody>>,
 }
 
-/// [`DeferredBodies`] が判定した本体。`expanded` が違えば、字句列が同じでも判定し直す。
+/// [`DeferredBodies`] が判定した本体。`expanded` が違えば、字句列が同じでも実行する本文が違うので、判定し直す。
 #[derive(PartialEq)]
 struct PassedBody {
     names: Vec<String>,
@@ -101,9 +101,9 @@ impl<'a> DeferredBodies<'a> {
                 }
             }
         };
-        let judged = rights != ReadRights::SessionOwned && session.current_role_id().is_some();
-        let note: Option<Note<'a>> =
-            judged.then(|| Box::new(move |views| note_executed_views(src, views)) as Note<'a>);
+        // 定義の照合はロールに束縛しないセッションにも要るので、主体によらず控える。
+        let note: Option<Note<'a>> = (rights != ReadRights::SessionOwned)
+            .then(|| Box::new(move |views| note_executed_views(src, views)) as Note<'a>);
         Ok(Self {
             catalog,
             evaluate,

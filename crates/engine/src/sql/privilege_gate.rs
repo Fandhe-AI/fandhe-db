@@ -349,6 +349,7 @@ pub(crate) mod deferred;
 pub(crate) mod lock;
 pub(crate) mod read;
 pub(crate) mod view_body;
+pub(crate) mod view_definitions;
 pub(crate) mod write;
 #[cfg(test)]
 mod writer_inventory_tests;

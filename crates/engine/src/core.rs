@@ -49,6 +49,9 @@ use crate::policy::{PolicyContext, PolicyError};
 use crate::recovery::required_op_id::{LedgerMode, OperationId};
 use crate::rls::{ImplicitRlsHook, PrefilterSnapshot, RlsError};
 use crate::search_engine;
+use crate::sql::privilege_gate::view_definitions::{
+    require_unchanged, runs_parsed_views, StatementViews,
+};
 use crate::sql::privilege_gate::writer_recheck::{
     AfterWriter, NotNeeded, StatementRole, SwitchedRole, WriterRecheckScope,
 };
@@ -3742,6 +3745,8 @@ pub struct PreparedSql {
     parsed_relations: Arc<Vec<String>>,
     /// 同じ parse が展開したビューの定義。権限の再検査が、カタログの今の定義と違えば両方を判定するために使う。
     expanded_views: Arc<Vec<crate::sql::temp_catalog::ExpandedView>>,
+    /// 展開したビューの定義の照合が、この文を拒否したか（[`Self::note_views_refused`]。複製とも共有する）。
+    views_refused: Arc<std::sync::atomic::AtomicBool>,
     /// セッション対応の Parse（[`EngineCore::parse_sql_prepared_with_declared_in_session`]）が刻む
     /// `search_path` の解決情報（Issue #3197）。セッションを持たない Parse は `None`。Bind・Describe が
     /// Parse 後の `SET search_path`・カタログ変更を検出して再解決・再 Parse する根拠になる。
@@ -3753,10 +3758,11 @@ pub struct PreparedSql {
     catalog_view: Option<crate::sql::transaction::TxnCatalogView>,
 }
 
-/// 束縛した文と、束縛の再 parse が準備のときと違う定義で展開したビュー（権限の判定が両方の本文を見るため）。
+/// 束縛した文と、束縛の再 parse が準備のときと違う定義で展開したときの定義（権限の判定が両方の本文を見て、占有の後の
+/// 照合が実行する本文を使うため）。同じなら `None`。
 pub(crate) struct BoundSql {
     pub(crate) parsed: ParsedSql,
-    pub(crate) rebound: Vec<crate::sql::temp_catalog::ExpandedView>,
+    pub(crate) rebound: Option<temp_route::ReboundViews>,
 }
 
 impl ParsedSql {
@@ -5727,6 +5733,7 @@ impl EngineCore {
         WriterRecheckScope::run_decided(
             StatementRole::per_statement(),
             AfterWriter::NotNeeded(NotNeeded::JudgedPerStatement),
+            StatementViews::None,
             || txn.begin_implicit(&self.storage, session),
         )
     }
@@ -5803,6 +5810,7 @@ impl EngineCore {
         WriterRecheckScope::run_decided(
             StatementRole::per_statement(),
             AfterWriter::NotNeeded(NotNeeded::JudgedPerStatement),
+            StatementViews::None,
             || txn.begin_sync_section(&self.storage, section_session, wait),
         )
     }
@@ -5868,6 +5876,7 @@ impl EngineCore {
         WriterRecheckScope::run_decided(
             StatementRole::per_statement(),
             AfterWriter::NotNeeded(NotNeeded::JudgedPerStatement),
+            StatementViews::None,
             || txn.begin_implicit_with(&self.storage, session, nowait),
         )
     }
@@ -7969,6 +7978,8 @@ impl EngineCore {
         self.decide_after_writer(
             recheck,
             AfterWriter::check_or(requirement, NotNeeded::NoAclSubject),
+            // HTTP の対象は表だけ。
+            StatementViews::None,
         );
         Ok(())
     }
@@ -7989,7 +8000,10 @@ impl EngineCore {
             table,
             required_bits,
         )?;
-        recheck.decide(AfterWriter::NotNeeded(NotNeeded::JudgedPerChunk));
+        recheck.decide(
+            AfterWriter::NotNeeded(NotNeeded::JudgedPerChunk),
+            StatementViews::None,
+        );
         Ok(())
     }
 
@@ -8247,11 +8261,16 @@ impl EngineCore {
         }
     }
 
-    /// 占有の後の判定を、実行中の文の区間に置く（Issue #4675）。
-    fn decide_after_writer(&self, scope: &WriterRecheckScope, decision: AfterWriter) {
+    /// 占有の後の判定と照合を、実行中の文の区間に置く（Issue #4675）。
+    fn decide_after_writer(
+        &self,
+        scope: &WriterRecheckScope,
+        decision: AfterWriter,
+        views: StatementViews,
+    ) {
         #[cfg(feature = "test-sync-points")]
         let recorded = matches!(decision, AfterWriter::Check(_));
-        scope.decide(decision);
+        scope.decide(decision, views);
         #[cfg(feature = "test-sync-points")]
         if recorded {
             self.storage
@@ -8264,10 +8283,11 @@ impl EngineCore {
         &self,
         role: StatementRole,
         decision: AfterWriter,
+        views: StatementViews,
         run: impl FnOnce() -> Result<T, crate::sql::allowlist::SqlSurfaceError>,
     ) -> Result<T, crate::sql::allowlist::SqlSurfaceError> {
         WriterRecheckScope::run(role, |scope| {
-            self.decide_after_writer(scope, decision);
+            self.decide_after_writer(scope, decision, views);
             run()
         })
     }
@@ -8374,7 +8394,10 @@ impl EngineCore {
             AfterWriter::NotNeeded(NotNeeded::NoAclSubject)
         };
         recheck.note_kind(&parsed);
-        self.decide_after_writer(recheck, decision);
+        let views = StatementViews::of(&parsed, read_snap.is_some(), || {
+            StatementViews::owned(hits.runnable_views())
+        });
+        self.decide_after_writer(recheck, decision, views);
         Ok(parsed)
     }
 
@@ -9244,7 +9267,8 @@ impl EngineCore {
 
     /// [`Self::refresh_prepared_snap`] の明示トランザクション対応版（拡張クエリの Bind・Describe(S)。wire-server が
     /// 文を引いた直後に 1 度呼び、返った文を関係の同一性・Bind・portal の保持に一貫して使う。Issue #3197）。
-    /// 解決が変わらなければ同じ `Arc` を返す（`Arc::ptr_eq` で判定できる）。
+    /// 準備のときの束縛結果をそのまま実行してよければ同じ `Arc` を返す（`Arc::ptr_eq` で判定できる）。解決が変わったときと、
+    /// 準備のときに展開したビューの定義が変わったときは別の `Arc` を返すので、呼び出し元は束縛し直す。
     /// - 前提: `Failed` の Tx では束縛ロールを確かめず、この入口は `25P02` も返さない。`wire-server` は `ROLLBACK`・
     ///   `ROLLBACK TO`（と空文）を除き、呼ぶ前に `25P02` にする。組み込み利用も同じ順にする（ロールが削除済み
     ///   でも解析の結果が返る）。
@@ -9279,8 +9303,107 @@ impl EngineCore {
         })();
         match result {
             Ok(Some(fresh)) => Ok(std::sync::Arc::new(fresh)),
-            Ok(None) => Ok(std::sync::Arc::clone(prepared)),
+            // 別の個体を返して、呼び出し元に準備のときの束縛結果を使い回させない。
+            Ok(None) => match self.prepared_views_redefined(session, txn, prepared, point) {
+                Ok(true) => Ok(std::sync::Arc::new(prepared.as_ref().clone())),
+                Ok(false) => Ok(std::sync::Arc::clone(prepared)),
+                Err(e) => Err(self.scrub_error_in_txn(session, txn, e)),
+            },
             Err(e) => Err(self.scrub_error_in_txn(session, txn, e)),
+        }
+    }
+
+    /// 準備のときに展開したビューの定義が、その後に変わったか。変わった文は別の個体にして、準備のときの束縛結果を使わせ
+    /// ない。結果の列が公告と食い違う文は `0A000`。実行が照合しうる文（[`runs_parsed_views`]）を見る。
+    /// - 先の実行を照合が拒否した文は、種類と Tx の状態によらず見る
+    fn prepared_views_redefined(
+        &self,
+        session: &crate::sql::mode::SessionState,
+        txn: &crate::sql::transaction::SessionTransaction<'_>,
+        prepared: &PreparedSql,
+        point: &AutocommitReadPoint,
+    ) -> Result<bool, crate::sql::allowlist::SqlSurfaceError> {
+        use crate::sql::allowlist::SqlSurfaceError;
+        use crate::sql::lexer::Token;
+        if prepared.expanded_views.is_empty()
+            || session.object_privileges_enforced()
+            || Self::txn_reads_begin_snapshot(txn)
+            || txn.has_ddl()
+            || !runs_parsed_views(&prepared.dummy_parsed).may_be_compared()
+        {
+            return Ok(false);
+        }
+        let kind = crate::sql::privilege_gate::read::classify(&prepared.dummy_parsed);
+        // 採番と、本体が書き込みうる利用者の関数。
+        let may_write = |t: &Token| {
+            matches!(t, Token::Ident(w)
+                if ["nextval", "setval"].iter().any(|k| w.eq_ignore_ascii_case(k))
+                    || (!session.udfs().is_empty() && session.udfs().get_routine(w).is_some()))
+        };
+        // 占有をすでに持つ Tx では、`SELECT` も実行の直前に照合する。
+        if kind.is_plain_read()
+            && txn.write_txn().is_none()
+            && !prepared.views_were_refused()
+            && !prepared.tokens.iter().any(may_write)
+        {
+            return Ok(false);
+        }
+        let own;
+        let src = match point.snapshot_for(txn) {
+            Some(snap) => snap,
+            None => {
+                own = self.begin_read_txn()?;
+                &own
+            }
+        };
+        match require_unchanged(src, &prepared.expanded_views) {
+            Ok(()) => {
+                prepared.note_views_refused(false);
+                Ok(false)
+            }
+            Err(SqlSurfaceError::SerializationFailure) => {
+                self.require_same_result_columns(session, prepared, src)?;
+                Ok(true)
+            }
+            // 消えたビューの `42P01` は、束縛に返させる。
+            Err(SqlSurfaceError::UndefinedTable { .. }) => Ok(true),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `src` の定義で導いた結果の列が、Parse で保存した公告列と違えば `0A000`（[`Self::verify_reparsed`] と同じ固定
+    /// 文言）。
+    /// - 新しい側は Describe と同じダミー値の扱いで導く。導けない文は、束縛と実行に本来の誤りを返させる
+    /// - 公告列が保存されていない文は、行を返すなら `0A000`（公告と違う列を黙って返さない側）
+    fn require_same_result_columns(
+        &self,
+        session: &crate::sql::mode::SessionState,
+        prepared: &PreparedSql,
+        src: &redb::ReadTransaction,
+    ) -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
+        let Ok(Some(mut latest)) = self.reparse_dummy_at(session, prepared, src) else {
+            return Ok(());
+        };
+        // 公告列を保存した Parse と同じ印を付ける。
+        mark_returning_placeholders(&mut latest, &prepared.tokens);
+        let _schema_fn = schema_fn_scope::describe_schema_fn_scope(&latest);
+        let Ok(columns) = self.describe_parsed_in_session_src(
+            session,
+            &latest,
+            &prepared.literal_skip,
+            &prepared.where_equality_dummy_flags,
+            &self.result_limits,
+            Some(src),
+            Some(src),
+            None,
+        ) else {
+            return Ok(());
+        };
+        let announced = prepared.path_stamp.as_ref();
+        match announced.and_then(|stamp| stamp.columns.as_ref()) {
+            Some(announced) if *announced == columns => Ok(()),
+            None if columns.is_none() => Ok(()),
+            _ => Err(Self::refresh_incompatible()),
         }
     }
 
@@ -9982,6 +10105,7 @@ impl EngineCore {
         WriterRecheckScope::run_decided(
             role,
             AfterWriter::NotNeeded(NotNeeded::JudgedByCaller),
+            StatementViews::None,
             || self.execute_parsed_in_session_unscrubbed(ctx, session, parsed),
         )
         .map_err(|e| self.scrub_error(ctx, e))
@@ -10088,8 +10212,25 @@ impl EngineCore {
                 }
             }
             recheck.note_kind(parsed);
-            self.decide_after_writer(recheck, decision);
-            self.execute_parsed_in_txn_inner(ctx, session, txn, parsed)
+            let in_txn = txn.status() == crate::sql::transaction::TransactionStatus::InTransaction;
+            let views = StatementViews::of(parsed, in_txn, || {
+                StatementViews::shared(prepared.bound_views(parsed))
+            });
+            // 占有をすでに持つ Tx は、束縛の後に別のセッションが確定した置き換えを、ここで照合する。DDL を積んだ Tx の
+            // 食い違いは、上の版の照合が拒否する。
+            if let Some(w) = txn.write_txn().filter(|_| in_txn && !txn.has_ddl()) {
+                if let Err(e) = views.require_unchanged(w) {
+                    prepared.note_views_refused(true);
+                    txn.fail_for(&e);
+                    return Err(e);
+                }
+            }
+            self.decide_after_writer(recheck, decision, views);
+            let result = self.execute_parsed_in_txn_inner(ctx, session, txn, parsed);
+            if recheck.views_refused() {
+                prepared.note_views_refused(true);
+            }
+            result
         })
     }
 
@@ -10289,6 +10430,7 @@ impl EngineCore {
         WriterRecheckScope::run_decided(
             role,
             AfterWriter::NotNeeded(NotNeeded::JudgedByCaller),
+            StatementViews::None,
             || self.execute_parsed_in_txn_unscrubbed(ctx, session, txn, parsed),
         )
         .map_err(|e| self.scrub_error_with_names(ctx.tenant_id(), names.as_ref(), e))
@@ -11456,6 +11598,8 @@ impl EngineCore {
                         return latest.map(Self::session_with_into_parsed);
                     }
                 }
+                // 実行するのは、この後にスナップショットで展開する本文。
+                hits.supersede_views();
                 let snap_catalog = crate::catalog::ViewWriteSnapshot::over(snap);
                 let snap_lookup = crate::sql::temp_catalog::SessionRelationLookup::new(
                     &snap_catalog,
@@ -12304,6 +12448,7 @@ impl EngineCore {
                 create_public,
                 parsed_relations: Arc::default(),
                 expanded_views: Arc::default(),
+                views_refused: Arc::default(),
                 route: temp_route::PreparedRoute::Plain,
                 path_stamp: path_stamp.take().map(|mut st| {
                     // `COPY` は結果列を持たない（Describe は `NoData`）。
@@ -12519,6 +12664,7 @@ impl EngineCore {
             create_public,
             parsed_relations: Arc::new(parsed_relations),
             expanded_views: Arc::new(gate.hits.expanded_views()),
+            views_refused: Arc::default(),
             route: temp_route::PreparedRoute::Plain,
             path_stamp: path_stamp.take(),
             catalog_view: None,
@@ -13142,7 +13288,7 @@ impl EngineCore {
         if let ParsedSql::Copy(_) = &prepared.dummy_parsed {
             return Ok(BoundSql {
                 parsed: prepared.dummy_parsed.clone(),
-                rebound: Vec::new(),
+                rebound: None,
             });
         }
         // Issue #2436・WIRE-24: 宣言型がある値は、置換の前に宣言型として検証する。
@@ -13236,8 +13382,7 @@ impl EngineCore {
             &prepared.public_qualified,
             prepared.create_public,
         );
-        let mut rebound = hits.expanded_views();
-        rebound.retain(|v| !prepared.expanded_views.contains(v));
+        let rebound = temp_route::ReboundViews::of(hits, &prepared.expanded_views);
         Ok(BoundSql { parsed, rebound })
     }
 
@@ -16876,7 +17021,20 @@ impl EngineCore {
             prepared.dummy_parsed,
             ParsedSql::Statement(_) | ParsedSql::LockingSelect(_)
         );
-        if !is_read || !matches!(prepared.route, temp_route::PreparedRoute::Plain) {
+        if !is_read {
+            return Ok(None);
+        }
+        self.reparse_dummy_at(session, prepared, snap)
+    }
+
+    /// [`Self::reparse_dummy_with_snapshot`] の、文の種類を問わない版。一時表の経路は `None`。
+    fn reparse_dummy_at(
+        &self,
+        session: &crate::sql::mode::SessionState,
+        prepared: &PreparedSql,
+        snap: &redb::ReadTransaction,
+    ) -> Result<Option<ParsedSql>, crate::sql::allowlist::SqlSurfaceError> {
+        if !matches!(prepared.route, temp_route::PreparedRoute::Plain) {
             return Ok(None);
         }
         let kinds: Vec<crate::sql::params::ParamLiteralKind> = prepared
@@ -24307,7 +24465,7 @@ impl EngineCore {
                 if crate::sql::sequence_scan::scan_calls_sequence(scan, session.udfs()) {
                     let after = AfterWriter::check_or(requirement, NotNeeded::NoAclSubject);
                     let role = self.statement_role(Some(ctx.tenant_id()), session)?;
-                    return self.run_after_writer(role, after, || {
+                    return self.run_after_writer(role, after, StatementViews::None, || {
                         let mut txn = self.new_session_transaction();
                         txn.enter_autocommit_block_with(access_mode);
                         txn.begin_implicit(&self.storage, session)?;
@@ -24935,7 +25093,8 @@ impl EngineCore {
                 if crate::sql::sequence_scan::scan_calls_sequence(scan, session.udfs()) {
                     let after = AfterWriter::check_or(requirement, NotNeeded::NoAclSubject);
                     let role = self.statement_role(Some(ctx.tenant_id()), session)?;
-                    let result = self.run_after_writer(role, after, || {
+                    let views = StatementViews::owned(expanded);
+                    let result = self.run_after_writer(role, after, views, || {
                         self.copy_to_sequence_scan(ctx, session, txn, scan, v.format)
                     })?;
                     return Ok(CopyStep::Plan(CopyPlan::To(
@@ -25279,7 +25438,7 @@ impl EngineCore {
         let decision =
             self.copy_commit_requirement(batch.privilege_recheck.as_ref(), &batch.table)?;
         WriterRecheckScope::run(batch.role.clone(), |scope| {
-            self.decide_after_writer(scope, decision);
+            self.decide_after_writer(scope, decision, StatementViews::None);
             txn.ensure_writer(ctx)
         })
     }
@@ -25363,11 +25522,14 @@ impl EngineCore {
                 } else if !role.is_unswitched() {
                     role.check(&self.role_check_snapshot()?)?;
                 }
-                recheck_scope.decide(AfterWriter::NotNeeded(NotNeeded::WriterHeld));
+                recheck_scope.decide(
+                    AfterWriter::NotNeeded(NotNeeded::WriterHeld),
+                    StatementViews::None,
+                );
             }
             crate::tenant::WriteTarget::Autocommit(_) => {
                 let decision = self.copy_commit_requirement(privilege_recheck.as_ref(), &table)?;
-                self.decide_after_writer(&recheck_scope, decision);
+                self.decide_after_writer(&recheck_scope, decision, StatementViews::None);
             }
         }
         // Issue #3281・SQL-37: トリガ発火時の `now()` 等を、COPY 開始時に確定した単一の文時刻
