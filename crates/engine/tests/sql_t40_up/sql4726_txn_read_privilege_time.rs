@@ -949,7 +949,10 @@ fn staged(sql: &str, stage: &str, session: fn() -> SessionState, after: &[&str])
     for sql in ALL_BEFORE {
         admin(&core, sql);
     }
+    admin(&core, "GRANT SELECT ON pt TO u");
     let mut s = session();
+    core.load_session_udfs(&ctx(), &mut s)
+        .expect("load functions");
     let mut t = core.new_session_transaction();
     let parse = |s: &SessionState, t: &SessionTransaction<'_>| {
         core.parse_sql_prepared_with_declared_in_txn(s, t, sql, &[])
@@ -1067,6 +1070,65 @@ fn currval_without_a_session_value_reports_the_privilege_first() {
                 };
                 assert_eq!(got, want, "{sql} extended={extended}");
             }
+        }
+    }
+}
+
+/// 準備済みの `COPY TO` が呼ぶ関数の `EXECUTE` が無い主体には、定義の変化より先に `42501` を返す。
+#[test]
+fn a_prepared_copy_to_reports_a_missing_execute_before_a_definition_change() {
+    const ALTER: &str = "ALTER TABLE pt ADD COLUMN extra BIGINT";
+    const REVOKE: &str = "REVOKE EXECUTE ON FUNCTION sf() FROM PUBLIC";
+    let sql = "COPY (SELECT id FROM pt WHERE id >= sf()) TO STDOUT";
+    let mut failures = Vec::new();
+    for stage in STAGES {
+        for (after, want) in [
+            (&[][..], "ok"),
+            (&[ALTER][..], "40001"),
+            (&[ALTER, REVOKE][..], "42501"),
+        ] {
+            let got = staged(sql, stage, user, after);
+            if got != want {
+                failures.push(format!("{stage} / {after:?}: {got}, want {want}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// 文の中で呼ぶ SEQUENCE の関数は、権限を実行のときに判定し、現在値は最後に見る。表の定義の版は、どちらより先に返りうる。
+// intentional: docs/design/privilege-check-paths.md
+#[test]
+fn a_definition_change_is_reported_before_the_sequence_checks_of_a_scan() {
+    const ALTER: &str = "ALTER TABLE pt ADD COLUMN extra BIGINT";
+    const REVOKE: &str = "REVOKE USAGE ON SEQUENCE pq FROM u";
+    for (after, want) in [
+        (&[REVOKE][..], "42501"),
+        (&[ALTER, REVOKE][..], "40001"),
+        (&[ALTER][..], "40001"),
+        (&[][..], "55000"),
+    ] {
+        for extended in [false, true] {
+            let (core, _g) = world();
+            for sql in [
+                "GRANT SELECT ON pt TO u",
+                "CREATE SEQUENCE pq",
+                "GRANT USAGE ON SEQUENCE pq TO u",
+            ] {
+                admin(&core, sql);
+            }
+            let mut s = user();
+            let mut t = begin(&core, &mut s);
+            for sql in after {
+                admin(&core, sql);
+            }
+            let sql = "SELECT id, currval('pq') FROM pt";
+            let got = if extended {
+                ext(&core, &mut s, &mut t, sql)
+            } else {
+                run(&core, &mut s, &mut t, sql)
+            };
+            assert_eq!(got, want, "{after:?} extended={extended}");
         }
     }
 }
