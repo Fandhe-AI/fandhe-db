@@ -142,7 +142,23 @@ pub(crate) fn resolve_from(
                         // 解決される。深さは `BufferedBodyLookup` が上限で打ち切る。
                         // Issue #1411）、クエリとの間にある単純形ビューの段は内側から順に
                         // 行形の外側として重ねる。
-                        let mut stmt = reparse_buffered_body(lookup, &body_sql)?;
+                        let mut stmt = match reparse_buffered_body(lookup, &body_sql) {
+                            Ok(stmt) => stmt,
+                            // 読む relation が欠けた本文は原因の分かる `42P01` にする。言い換えるのは文が
+                            // 書いた名前の段（深さ 0）だけで、内側の段や欠けた relation の名前は出さない。
+                            Err(e)
+                                if !matches!(e, SqlSurfaceError::PayloadTooLarge { .. })
+                                    && lookup.buffered_depth() == 0
+                                    && reads_missing_relation(
+                                        lookup,
+                                        &base_relation,
+                                        &body_sql,
+                                    )? =>
+                            {
+                                return Err(missing_dependency_error(name));
+                            }
+                            Err(e) => return Err(e),
+                        };
                         // 列別名（TABLE-41・Issue #1659）は、その段の出力列を先頭から改名する
                         // 素通しの層として本文・各段の直後に重ねる（`plan_outer` が改名する）。
                         if !column_aliases.is_empty() {
@@ -571,6 +587,77 @@ impl TableLookup for BufferedBodyLookup<'_> {
     ) -> Result<Option<Vec<crate::catalog::ColumnDef>>, SqlSurfaceError> {
         self.inner.materialized_view_columns(name)
     }
+}
+
+/// 本文が読む relation のどれかが、下位のビューを辿った先を含めて存在しないか。[`resolve_from`] が本文の
+/// 再検証に失敗した後だけ呼ぶ。辿る件数が上限を超えた場合と列挙できない本文は、欠けていないとみなして
+/// 元のエラーを保つ。
+fn reads_missing_relation(
+    lookup: &impl TableLookup,
+    base_relation: &str,
+    body_sql: &str,
+) -> Result<bool, SqlSurfaceError> {
+    let mut pending = body_dependency_names(base_relation, body_sql);
+    let mut visited = std::collections::HashSet::new();
+    while let Some(name) = pending.pop() {
+        if !visited.insert(name.clone()) {
+            continue;
+        }
+        if visited.len() > MAX_VIEW_RESOLVE_STEPS {
+            return Ok(false);
+        }
+        match lookup.view_definition(&name)? {
+            Some(def) => {
+                pending.extend(body_dependency_names(&def.base_relation, &def.body_sql));
+            }
+            None if !lookup.table_exists(&name)? => return Ok(true),
+            None => {}
+        }
+    }
+    Ok(false)
+}
+
+/// 保存済みの定義が読む relation 名（`base_relation` と、依存の記録と同じ列挙の和）。
+fn body_dependency_names(base_relation: &str, body_sql: &str) -> Vec<String> {
+    let mut names = vec![base_relation.to_string()];
+    if let Ok(listed) = crate::catalog::view_body_relations(body_sql) {
+        names.extend(listed);
+    }
+    names
+}
+
+/// [`missing_dependency_error`] の文の先頭。relation 名に使えない空白を含むので、名前と取り違えない。
+const MISSING_DEPENDENCY_PREFIX: &str = "a relation read by view \"";
+
+/// `UndefinedTable` の `name` が relation 名ではなく依存先の欠落の固定文なら `true`。`name` を
+/// relation 名として引き直す呼び出し元は、この場合は引き直さずそのまま返す。
+pub(crate) fn is_missing_dependency_message(name: &str) -> bool {
+    name.starts_with(MISSING_DEPENDENCY_PREFIX)
+}
+
+/// `MERGE` の対象 `name` がビューなら `true`（表は `false`、どちらでもなければ `resolve_from` の `42P01`）。
+/// 依存先の欠けたビューも `true` にし、後段の自動更新判定にほかの書き込みと同じ `55000` を返させる。
+pub(crate) fn merge_target_is_view(
+    lookup: &impl TableLookup,
+    name: &str,
+) -> Result<bool, SqlSurfaceError> {
+    match resolve_from(lookup, name) {
+        Ok(Resolved::Table) => Ok(false),
+        Ok(_) => Ok(true),
+        Err(e @ SqlSurfaceError::UndefinedTable { .. }) => match lookup.view_definition(name)? {
+            Some(_) => Ok(true),
+            None => Err(e),
+        },
+        Err(e) => Err(e),
+    }
+}
+
+/// 読む relation が欠けたビューの `42P01`。文言に入れる名前は、文が書いたビューの名前だけ（定義の中の
+/// 名前は、ビューだけを読めるロールへ見せない）。
+fn missing_dependency_error(view: &str) -> SqlSurfaceError {
+    SqlSurfaceError::undefined_table(format!(
+        "{MISSING_DEPENDENCY_PREFIX}{view}\" no longer exists"
+    ))
 }
 
 fn corrupt_view_error() -> SqlSurfaceError {

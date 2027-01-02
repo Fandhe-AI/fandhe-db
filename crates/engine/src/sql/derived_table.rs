@@ -155,6 +155,18 @@ struct ExtractState {
     /// `LATERAL` 語の無い `unnest(...)` と複数引数を開くか。保存する定義（ビュー本文）は閉じる
     /// （保存時の修飾が 1 引数前提で、参照先が後から変わりうるため）。
     extended_unnest: bool,
+    /// 依存先列挙で、副問い合わせの無い LATERAL 本文の `WHERE` を解析から外すか（[`EnumerationScope`]）。
+    skip_relation_free_where: bool,
+}
+
+/// 依存先列挙（[`gate_dependencies_only`]）が解析できる本文の範囲。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EnumerationScope {
+    /// 非修飾の外側参照を持つ本文も列挙する（ビュー作成の依存の記録）。
+    CreateView,
+    /// 修飾の無い外側参照で解析が落ちる本文は列挙できないままにする（権限の判定と `WITH HOLD` の閉包。
+    /// 列挙できなければ呼び出し側が拒否する）。
+    Stored,
 }
 
 impl ExtractState {
@@ -166,6 +178,7 @@ impl ExtractState {
             max_depth: limits.max_subquery_depth(),
             qualified: Vec::new(),
             extended_unnest: false,
+            skip_relation_free_where: false,
         }
     }
 }
@@ -316,6 +329,7 @@ fn extract(tokens: &[Token], max_tables: usize) -> Result<Option<Extracted>, Sql
         max_depth: crate::sql::allowlist::MAX_SUBQUERY_DEPTH,
         qualified: Vec::new(),
         extended_unnest: false,
+        skip_relation_free_where: false,
     };
     extract_at(tokens, &mut st, 1, true)
 }
@@ -954,6 +968,9 @@ fn resolve_level(
                 } else {
                     let mut bound =
                         bind_lateral_body(&body_tokens, left, &mut columns, reject_left, mode)?;
+                    if st.skip_relation_free_where {
+                        bound.tokens = without_relation_free_where(bound.tokens);
+                    }
                     if depth_level == 1 && !has_nested {
                         if let Some(q) = bound.qualified.take() {
                             st.qualified.push((r.body_start, q));
@@ -1418,6 +1435,51 @@ fn left_relation_columns(
     }
 }
 
+/// ビュー作成の依存先列挙専用: LATERAL 本文の最上位の `WHERE` が副問い合わせを含まなければ、その節を取り除く。
+/// 列を引けない段では非修飾の外側参照が内側の列どうしの比較に見え、述語の解析が受理できる本文まで落とすため。
+/// relation の名前は副問い合わせにしか書けず、取り除く範囲に `SELECT` が無いことを確かめるので、節の終わりの
+/// 判定がずれても名前は欠けない。本文の検証は実カタログ（`Resolved`）が行う。
+fn without_relation_free_where(mut tokens: Vec<Token>) -> Vec<Token> {
+    let mut depth = 0usize;
+    let mut start: Option<usize> = None;
+    let mut end = tokens.len();
+    for (i, t) in tokens.iter().enumerate() {
+        match t {
+            Token::Punct('(') => depth = depth.saturating_add(1),
+            Token::Punct(')') => depth = depth.saturating_sub(1),
+            Token::Keyword(Keyword::Where) if depth == 0 && start.is_none() => start = Some(i),
+            _ if depth == 0 && start.is_some() && ends_where_clause(&tokens, i) => {
+                end = i;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let Some(start) = start else {
+        return tokens;
+    };
+    let names_relation = tokens
+        .get(start..end)
+        .is_none_or(|w| w.contains(&Token::Keyword(Keyword::Select)));
+    if !names_relation {
+        tokens.drain(start..end);
+    }
+    tokens
+}
+
+/// `WHERE` の後ろに続く句の始まりか。`group`・`offset` は列名にも使えるので、次のトークンまで見る。
+fn ends_where_clause(tokens: &[Token], idx: usize) -> bool {
+    let next = tokens.get(idx.saturating_add(1));
+    match tokens.get(idx) {
+        Some(Token::Keyword(Keyword::Order | Keyword::Limit)) | Some(Token::Punct(';')) => true,
+        t @ Some(Token::Ident(_)) => {
+            (is_ident(t, "GROUP") && is_ident(next, "BY"))
+                || (is_ident(t, "OFFSET") && matches!(next, Some(Token::Number(_))))
+        }
+        _ => false,
+    }
+}
+
 /// 左側の列を参照する LATERAL（`def` は外側参照を含む連言を取り除いた単一定義）を、基底と後処理の
 /// 2 つの合成 CTE と、外側の行ごとにかける相関述語へ組む（Issue #3322。設計記録 L1・L2・L5・L8）。
 /// 戻りは `(基底, 後処理, 実行情報)`。組めない形（集計・素の `DISTINCT`・窓・サブクエリ・
@@ -1516,6 +1578,7 @@ pub(crate) fn contains_derived_table(tokens: &[Token]) -> bool {
         max_depth: crate::sql::allowlist::MAX_SUBQUERY_DEPTH,
         qualified: Vec::new(),
         extended_unnest: true,
+        skip_relation_free_where: false,
     };
     !matches!(extract_at(tokens, &mut st, 1, true), Ok(None))
 }
@@ -1698,12 +1761,14 @@ pub(crate) fn gate_qualified(
 pub(crate) fn gate_dependencies_only(
     tokens: &[Token],
     limits: NestingLimits,
+    scope: EnumerationScope,
 ) -> Result<Option<Statement>, SqlSurfaceError> {
     if !matches!(tokens.first(), Some(Token::Keyword(Keyword::Select))) {
         return Ok(None);
     }
     let lookup = crate::sql::allowlist::StructuralOnlyLookup;
     let mut st = ExtractState::for_limits(limits);
+    st.skip_relation_free_where = scope == EnumerationScope::CreateView;
     let Some((raw, outer)) = extract_at(tokens, &mut st, 1, true)? else {
         return Ok(None);
     };
@@ -2027,6 +2092,7 @@ mod tests {
             max_depth: 4,
             qualified: Vec::new(),
             extended_unnest: false,
+            skip_relation_free_where: false,
         };
         let err = extract_at(&body, &mut st, 2, false).expect_err("nested lateral");
         assert_eq!(err.wire_code(), "0A000");
@@ -2069,6 +2135,7 @@ mod tests {
             max_depth: 4,
             qualified: Vec::new(),
             extended_unnest: false,
+            skip_relation_free_where: false,
         };
         let (raws, _) = extract_at(&tokens, &mut st, 1, true)
             .expect("extract")
@@ -2099,6 +2166,7 @@ mod tests {
             max_depth: 1,
             qualified: Vec::new(),
             extended_unnest: false,
+            skip_relation_free_where: false,
         };
         assert!(extract_at(&tokens, &mut st, 1, true).is_ok());
         let err = extract_at(&tokens, &mut st, 2, true).expect_err("depth 2 > 1");

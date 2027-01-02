@@ -167,6 +167,8 @@ mod oid_ledger_tenant_object_tests;
 #[cfg(test)]
 mod role_presence_memo_tests;
 #[cfg(test)]
+mod view_missing_dependency_tests;
+#[cfg(test)]
 mod writer_recheck_tests;
 // OID 台帳の越境を 3 テナントで固定する（Issue #4383・ADR D4 の R1・R2・R4・R5）。
 #[cfg(test)]
@@ -8124,6 +8126,9 @@ impl EngineCore {
         e: crate::sql::allowlist::SqlSurfaceError,
     ) -> crate::sql::allowlist::SqlSurfaceError {
         if let crate::sql::allowlist::SqlSurfaceError::UndefinedTable { name } = &e {
+            if crate::sql::view::is_missing_dependency_message(name) {
+                return e;
+            }
             // 重ね見が定義を持てない区間の、同じ Tx で取り直したビュー。名前入りの `42P01` にしない。
             if crate::sql::txn_overlay::overlay_view_unlisted(&self.storage, name)
                 && matches!(self.view_definition_overlaid(name), Ok(None))
@@ -8192,6 +8197,9 @@ impl EngineCore {
         e: crate::sql::allowlist::SqlSurfaceError,
     ) -> crate::sql::allowlist::SqlSurfaceError {
         if let crate::sql::allowlist::SqlSurfaceError::UndefinedTable { name } = &e {
+            if crate::sql::view::is_missing_dependency_message(name) {
+                return e;
+            }
             match self.matview_definition_overlaid(name) {
                 Ok(Some(_)) => {
                     return crate::sql::allowlist::SqlSurfaceError::WrongObjectType {

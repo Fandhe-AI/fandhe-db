@@ -572,7 +572,7 @@ pub(crate) fn validate_merge_tokens_with_limits(
     mode.require(parsed.operation_id.as_ref())?;
 
     // 対象: 未知の名前は `resolve_from` が `42P01`。ビューは存在すれば構文段では受理する（#3352・#3355）。
-    crate::sql::view::resolve_from(lookup, parsed.target.table())?;
+    crate::sql::view::merge_target_is_view(lookup, parsed.target.table())?;
 
     let source = match parsed.source {
         ParsedSource::Table(rel) => {

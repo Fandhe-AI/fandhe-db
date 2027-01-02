@@ -5300,3 +5300,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 文の中で作れない GIN 索引は、書き込みとは別の commit で分けて作る（`gin_index/split.rs`・`constraint/rebuild.rs`）。
 - 索引と無関係な拒否で残った大きさの覚えは外し、小さい索引は確定が続いた後に試し直す（`index_build.rs`）。
 - 設計記録: [key-gin-index-rebuild.md](key-gin-index-rebuild.md)。残り（`key_index` の分割、大きい表への `CREATE INDEX`）は #4719・#4720。
+
+### Issue #4584: ビュー作成時の LATERAL の依存先を構文解析で列挙する（TABLE-18 のポインタ）
+
+- 内容: 作成時の字句走査を削除し、`WITH HOLD` の定義の照合と同じ構文解析の列挙を使う。構文の語と同じ綴りの引用つきの表の記録漏れを直した。依存先が欠けたビューの参照は固定文言の `42P01`。依存・`unsafe`・公開 API・保存形式・CI の変更なし。
+- 検証: `sql4584_view_lateral_dependencies`（依存先の過不足を `DROP TABLE` で固定）・`core/view_missing_dependency_tests`（欠けた依存先の応答。所有者の有無と権限の無いロール）。
+- 設計: [lateral-derived-table.md](lateral-derived-table.md)「Issue #4584 追記」。
