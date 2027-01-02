@@ -5278,3 +5278,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 改名・削除されたロールと名前を持たないセッションの確認で、走査の結果を `Storage` の中に覚える。覚えた名前は表を引いて ID を確かめ、確定済みの読み取りで分かったことだけを覚える。
 - 公開 API・保存形式・依存の変更なし。`unsafe` なし。
 - 記録先: [role-privilege-model.md](role-privilege-model.md)「Issue #4731 実装記録」。
+
+## Issue #4714: 結果の送信中にも時間の上限を効かせる（SQL-31・SQL-38・WIRE-5 ポインタ）
+
+- 結果の送信中にも、トランザクションの時間の上限を効かせる。
+- 公開 API の追加: engine の `sql::writer_hold::WriterHold`・`SessionTransaction::writer_hold`。依存・`unsafe`・CI の変更なし。
+- テスト: `tests/wire4714_send_deadline.rs`（時間に依存するので単独）と、`liveness`・`sql::transaction`・`sql::writer_hold` の単体試験。
+- 記録先: [explicit-transaction.md](explicit-transaction.md)「5. 上限」。

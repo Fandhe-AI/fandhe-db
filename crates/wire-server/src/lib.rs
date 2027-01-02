@@ -106,6 +106,7 @@ pub mod result_limits_opt;
 pub mod scan_limits_opt;
 pub mod schema_limits_opt;
 pub mod search_engine_opt;
+pub(crate) mod send_deadline;
 pub mod server;
 pub mod simple_query;
 pub mod sparsevec_limits_opt;

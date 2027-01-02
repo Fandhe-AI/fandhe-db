@@ -565,6 +565,12 @@ FailedRecoverable(Box<ActiveTxn<'e>>), Failed { session_at_begin: SessionState, 
     からの経過を差し引いた読み取りタイムアウトの残りで待ち、尽きたら従来どおり
     応答なしで切断する。
   - `Failed`・`Idle` はライタを保持しないため切り詰めない。
+- 結果の送信中にも `max_duration` を効かせる（Issue #4714。平文と TLS で同じ）。
+  - 上限を過ぎた後に送信の待ちが必要になったら、接続を閉じて Tx を取り消す。待たずに送れる分は、応答のバッファ 1 つ分
+    まで送る。
+  - 複数文のメッセージと `Sync` の区間では、先に届いた `CommandComplete` の文も取り消される
+    （「起源（Explicit／Implicit）ごとの遷移差分」の節の暗黙 Tx と同じ）。
+  - 対象は書き込みの占有を持つ Tx（`sql::writer_hold::WriterHold`）。Tx の外の文と HTTP の応答には、送信の合計の上限を付けない。
 - `lock_wait`（他セッションが writer gate を待つ上限）: **30 秒**
   （`Storage::DEFAULT_WRITE_LOCK_WAIT`。既存 `READ_TIMEOUT` と同じ値）。
   起動時 CLI `--write-lock-wait-ms`（`100`〜`60000` ms）で変更できる（Issue #1554。

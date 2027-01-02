@@ -24,6 +24,7 @@ use engine::error_format::{ClassifiedError, ErrorClass};
 use crate::auth::{self, base64_std, scram, AuthMethod, UserStore};
 use crate::framing::{self, FrameError};
 use crate::receive_deadline::{AuthDeadlineGuard, DeadlineBound, FrameDeadlineGuard};
+use crate::send_deadline::SendDeadlineGuard;
 use crate::tls_opt::TlsMode;
 
 /// StartupMessage が名乗るべきプロトコルバージョン（3.0 = major 3, minor 0）。
@@ -716,6 +717,7 @@ fn post_auth_loop<'e, S: WireStream + DeadlineBound>(
                         framing::MIN_TYPED_MESSAGE_LEN,
                         framing::MAX_MESSAGE_LEN,
                     )?;
+                    discard_txn_before_close(txn);
                     crate::protocol_dispatch::reject_and_close(
                         stream,
                         kind,
@@ -996,7 +998,7 @@ fn post_auth_loop<'e, S: WireStream + DeadlineBound>(
                 }
             },
             b'H' => match engine {
-                Some(_engine) => match crate::extended_query::handle_flush(stream)? {
+                Some(_engine) => match crate::extended_query::handle_flush(stream, txn.as_mut())? {
                     crate::extended_query::LoopSignal::Continue => {}
                     crate::extended_query::LoopSignal::Closed => return Ok(()),
                 },
@@ -1032,6 +1034,7 @@ fn post_auth_loop<'e, S: WireStream + DeadlineBound>(
                     framing::MAX_MESSAGE_LEN,
                 )?;
                 let kind = crate::protocol_dispatch::classify(other);
+                discard_txn_before_close(txn);
                 crate::protocol_dispatch::reject_and_close(stream, kind, write_error_response_io)?;
                 return Ok(());
             }
@@ -1093,6 +1096,13 @@ fn validate_query_body(body: &[u8]) -> Result<&str> {
         ));
     }
     std::str::from_utf8(text).map_err(|_| HandshakeError::Protocol("query text is not valid UTF-8"))
+}
+
+/// 接続を閉じる応答を書く前に、トランザクションを破棄する。
+fn discard_txn_before_close(txn: &mut Option<engine::sql::transaction::SessionTransaction<'_>>) {
+    if let Some(txn) = txn.as_mut() {
+        txn.fail_unrecoverable();
+    }
 }
 
 /// [`post_auth_loop`] が次の要求の型バイトを待つ（SQL-31・TASK-221）。
@@ -2117,9 +2127,15 @@ fn run_authenticated_session<S: WireStream + DeadlineBound>(
         crate::extended_query::ExtendedQueryState::with_session_limits(session_limits);
 
     drop(auth_deadline);
+    let _send_deadline = txn
+        .as_ref()
+        .map(|t| SendDeadlineGuard::install(t.writer_hold()));
     match post_auth_loop(stream, &ctx, engine, &mut session, &mut txn, &mut extended) {
         Ok(()) => Ok(()),
-        Err(e) => respond_and_close(stream, e, "invalid message frame"),
+        Err(e) => {
+            discard_txn_before_close(&mut txn);
+            respond_and_close(stream, e, "invalid message frame")
+        }
     }
 }
 

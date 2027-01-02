@@ -25,7 +25,8 @@ use std::time::{Duration, Instant};
 
 use engine::interrupt::{InterruptGuard, InterruptReason, InterruptScope};
 
-use crate::receive_deadline;
+use crate::limits::MAX_RESPONSE_BUFFER_BYTES;
+use crate::{receive_deadline, send_deadline};
 
 /// ソケット probe の最小間隔。engine 側の poll 頻度（`CHECK_STRIDE` 行ごと）が高くても、
 /// システムコールはこの間隔に 1 回へ抑える。スコープ導入後の初回は必ず probe する。
@@ -35,8 +36,8 @@ pub(crate) const PROBE_INTERVAL: Duration = Duration::from_millis(250);
 /// 1 回の probe で読むのもこの残量までで、満杯の間は切断判定をしない（生存扱い）。
 pub(crate) const SIDE_BUF_CAP: usize = 64 * 1024;
 
-/// 期限の直前の読み取りで設定する待ちの最小値（ソケットのタイムアウトは 0 を受け付けない）。
-const MIN_READ_WAIT: Duration = Duration::from_millis(1);
+/// 期限の直前の読み書きで設定する待ちの最小値（ソケットのタイムアウトは 0 を受け付けない）。
+const MIN_WAIT: Duration = Duration::from_millis(1);
 
 /// probe が先読みした未消費バイトの退避先。`SideBufTcp::read` が先頭から消費する。
 #[derive(Debug, Default)]
@@ -83,10 +84,11 @@ pub struct LivenessProbe {
 
 /// 接続の受信経路になる `TcpStream` ラッパー（`handshake` が接続の受付の直後に包む。
 /// TLS 接続では `TlsStream` の下層になるため、side buffer は TLS レコード復号より前の生バイト列
-/// で順序が保たれる）。読み取りは side buffer を先に消費し、書き込み等は素通しする。
+/// で順序が保たれる）。読み取りは side buffer を先に消費する。
 ///
 /// 読み取りは [`crate::receive_deadline`] の期限を越えて待たない。そのためにソケットのタイムアウトを
-/// 短くすることがあるので、呼び出し元が設定した値は別に持つ。
+/// 短くすることがあるので、呼び出し元が設定した値は別に持つ。書き込みは [`crate::send_deadline`] に従い、
+/// 一度失敗したら以後もすべて失敗する（書きかけの応答の後に、別の応答を続けないため）。
 pub(crate) struct SideBufTcp {
     sock: TcpStream,
     side: Rc<RefCell<SideBuf>>,
@@ -94,17 +96,29 @@ pub(crate) struct SideBufTcp {
     read_timeout: Option<Duration>,
     /// いまソケットに設定してある読み取りタイムアウト。
     applied_timeout: Option<Duration>,
+    /// 呼び出し元が設定した書き込みタイムアウト。
+    write_timeout: Option<Duration>,
+    /// いまソケットに設定してある書き込みタイムアウト。
+    applied_write_timeout: Option<Duration>,
+    /// 送信の期限を過ぎてから書いたバイト数。
+    sent_past_deadline: usize,
+    send_failed: bool,
 }
 
 impl SideBufTcp {
     /// 空の side buffer を持つラッパーを作る。読み取りタイムアウトはソケットの現在の値を引き継ぐ。
     pub(crate) fn new(sock: TcpStream) -> io::Result<Self> {
         let read_timeout = sock.read_timeout()?;
+        let write_timeout = sock.write_timeout()?;
         Ok(Self {
             sock,
             side: Rc::new(RefCell::new(SideBuf::default())),
             read_timeout,
             applied_timeout: read_timeout,
+            write_timeout,
+            applied_write_timeout: write_timeout,
+            sent_past_deadline: 0,
+            send_failed: false,
         })
     }
 
@@ -128,6 +142,82 @@ impl SideBufTcp {
             self.applied_timeout = want;
         }
         Ok(())
+    }
+
+    /// 書き込みタイムアウトを設定する。
+    pub(crate) fn set_write_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+        self.sock.set_write_timeout(timeout)?;
+        self.write_timeout = timeout;
+        self.applied_write_timeout = timeout;
+        Ok(())
+    }
+
+    /// ソケットの書き込みタイムアウトを `want` に合わせる。
+    fn apply_write_timeout(&mut self, want: Option<Duration>) -> io::Result<()> {
+        if self.applied_write_timeout != want {
+            self.sock.set_write_timeout(want)?;
+            self.applied_write_timeout = want;
+        }
+        Ok(())
+    }
+
+    /// 送信の期限（書き込みの占有を持つ間の、トランザクションの時間の上限）を越えて待たずに書く。
+    fn write_within_deadline(&mut self, buf: &[u8]) -> io::Result<usize> {
+        loop {
+            let Some(deadline) = send_deadline::deadline() else {
+                self.sent_past_deadline = 0;
+                self.apply_write_timeout(self.write_timeout)?;
+                return self.sock.write(buf);
+            };
+            let rest = deadline.saturating_duration_since(Instant::now());
+            if rest.is_zero() {
+                return self.write_past_deadline(buf);
+            }
+            self.sent_past_deadline = 0;
+            let rest = rest.max(MIN_WAIT);
+            let cut_short = self.write_timeout.is_none_or(|own| rest < own);
+            self.apply_write_timeout(if cut_short {
+                Some(rest)
+            } else {
+                self.write_timeout
+            })?;
+            let started = Instant::now();
+            match self.sock.write(buf) {
+                // 期限に合わせて短くした待ちが明けた。先頭で期限を確かめ直す。
+                Err(e)
+                    if cut_short
+                        && matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+                        && started.elapsed() >= rest / 2 => {}
+                result => return result,
+            }
+        }
+    }
+
+    /// 期限を過ぎた後の書き込み。待たずに書ける分だけを、応答のバッファ 1 つ分まで通す
+    /// （上限の間際に終わった文の、短い応答を届けるため）。
+    fn write_past_deadline(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let allowed = MAX_RESPONSE_BUFFER_BYTES.saturating_sub(self.sent_past_deadline);
+        let limit = || {
+            io::Error::new(
+                ErrorKind::TimedOut,
+                "transaction time limit reached while sending a response",
+            )
+        };
+        let part = match buf.get(..buf.len().min(allowed)) {
+            Some(part) if !part.is_empty() => part,
+            _ => return Err(limit()),
+        };
+        self.sock.set_nonblocking(true)?;
+        let result = self.sock.write(part);
+        self.sock.set_nonblocking(false)?;
+        match result {
+            Ok(n) => {
+                self.sent_past_deadline = self.sent_past_deadline.saturating_add(n);
+                Ok(n)
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => Err(limit()),
+            Err(e) => Err(e),
+        }
     }
 
     /// 包みを外してソケットを返す（TLS ハンドシェイクへ渡すため）。読み取りタイムアウトは呼び出し元の
@@ -170,7 +260,7 @@ impl Read for SideBufTcp {
                             "receive deadline exceeded",
                         ));
                     }
-                    Some(rest.max(MIN_READ_WAIT))
+                    Some(rest.max(MIN_WAIT))
                 }
                 None => None,
             };
@@ -206,7 +296,20 @@ impl Read for SideBufTcp {
 
 impl Write for SideBufTcp {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.sock.write(buf)
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.send_failed {
+            return Err(io::Error::new(
+                ErrorKind::BrokenPipe,
+                "an earlier write on this connection failed",
+            ));
+        }
+        let result = self.write_within_deadline(buf);
+        if matches!(&result, Err(e) if e.kind() != ErrorKind::Interrupted) {
+            self.send_failed = true;
+        }
+        result
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -512,6 +615,67 @@ mod tests {
         let err = server.read(&mut [0u8; 1]).expect_err("no data");
         assert_eq!(err.kind(), ErrorKind::WouldBlock);
         assert!(started.elapsed() < Duration::from_secs(30));
+    }
+
+    /// 送信の期限が来たら待つのをやめ、その後の書き込みもすべて失敗する。
+    #[test]
+    fn write_waits_no_longer_than_the_send_deadline() {
+        let (mut server, mut client) = pair();
+        let own = Some(Duration::from_secs(60));
+        server.set_write_timeout(own).expect("timeout");
+        let hold = send_deadline::fix_for_test(Instant::now() + Duration::from_millis(200));
+        let started = Instant::now();
+        let err = server
+            .write_all(&vec![0u8; 64 << 20])
+            .expect_err("past the deadline");
+        assert_eq!(err.kind(), ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(30));
+        drop(hold);
+        let mut buf = vec![0u8; 1 << 20];
+        client.read_exact(&mut buf).expect("read");
+        let err = server.write(b"x").expect_err("the connection has failed");
+        assert_eq!(err.kind(), ErrorKind::BrokenPipe);
+    }
+
+    /// 期限を過ぎていても、待たずに書ける短い応答は届く。応答のバッファ 1 つ分を超えたら失敗する。
+    #[test]
+    fn short_response_is_sent_after_the_send_deadline() {
+        let (mut server, mut client) = pair();
+        let _hold = send_deadline::fix_for_test(Instant::now());
+        server.write_all(b"ok").expect("short response");
+        let mut buf = [0u8; 2];
+        client.read_exact(&mut buf).expect("read");
+        assert_eq!(&buf, b"ok");
+
+        let reader = std::thread::spawn(move || {
+            let mut rest = Vec::new();
+            let _ = client.read_to_end(&mut rest);
+            rest.len()
+        });
+        let err = server
+            .write_all(&vec![0u8; MAX_RESPONSE_BUFFER_BYTES])
+            .expect_err("more than one buffer");
+        assert_eq!(err.kind(), ErrorKind::TimedOut);
+        drop(server);
+        assert!(reader.join().expect("join") < MAX_RESPONSE_BUFFER_BYTES);
+    }
+
+    /// 占有を持たなければ、呼び出し元の書き込みタイムアウトへ戻る。
+    #[test]
+    fn write_restores_the_own_timeout_without_a_hold() {
+        let (mut server, mut client) = pair();
+        let own = Some(Duration::from_secs(60));
+        server.set_write_timeout(own).expect("timeout");
+        {
+            let _hold = send_deadline::fix_for_test(Instant::now() + Duration::from_secs(10));
+            server.write_all(b"a").expect("write");
+            assert_ne!(server.applied_write_timeout, own);
+        }
+        server.write_all(b"b").expect("write");
+        assert_eq!(server.sock.write_timeout().expect("timeout"), own);
+        let mut buf = [0u8; 2];
+        client.read_exact(&mut buf).expect("read");
+        assert_eq!(&buf, b"ab");
     }
 
     /// 先読みした分にも期限が効き、外れた後に欠けず読める。
