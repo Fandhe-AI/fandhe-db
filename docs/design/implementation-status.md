@@ -5306,3 +5306,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 内容: 作成時の字句走査を削除し、`WITH HOLD` の定義の照合と同じ構文解析の列挙を使う。構文の語と同じ綴りの引用つきの表の記録漏れを直した。依存先が欠けたビューの参照は固定文言の `42P01`。依存・`unsafe`・公開 API・保存形式・CI の変更なし。
 - 検証: `sql4584_view_lateral_dependencies`（依存先の過不足を `DROP TABLE` で固定）・`core/view_missing_dependency_tests`（欠けた依存先の応答。所有者の有無と権限の無いロール）。
 - 設計: [lateral-derived-table.md](lateral-derived-table.md)「Issue #4584 追記」。
+
+## Issue #4662: 値の語を持つビュー本文と、定数式の引用付きの語（SQL-37 ポインタ）
+
+- 裸の日時の語を値として読むビュー・matview の本文は、作成の時点で `42601`（`sql/allowlist.rs`）。保存形は変えない。
+- 定数式の引用付きのセッション情報の語は名前（`sql/const_expr.rs`）。
+- 裸の語の固定試験（`sql4636_bare_time_words.rs`）は、時刻で変わる値だけを置き換えて比べる。
+- 設計記録: [datetime-scalar-functions.md](datetime-scalar-functions.md)「実装記録（#4662）」。

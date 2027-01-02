@@ -1,0 +1,20 @@
+# Issue #4662（SQL-37 のポインタ）: 定数式の引用付きのセッション情報の語は、同名の列が無い名前。
+Q CREATE TABLE t (id bigint PRIMARY KEY, v text)
+Q INSERT INTO t (id, v) VALUES (1, "current_user")
+Q INSERT INTO t (id, v) VALUES (2, upper("session_user"))
+Q INSERT INTO t (id, v) VALUES (3, 'x' || "user")
+Q INSERT INTO t (id, v) VALUES (4, upper("current_role"))
+Q INSERT INTO t (id, v) VALUES (5, upper("current_catalog"))
+Q INSERT INTO t (id, v) VALUES (6, upper("zz_nosuch"))
+Q SELECT count(*) FROM t
+Q CREATE TABLE d (id bigint PRIMARY KEY, v text DEFAULT "current_user")
+Q CREATE TABLE d2 (id bigint PRIMARY KEY, v text DEFAULT upper("user"))
+P "" INSERT INTO t (id, v) VALUES (7, "current_user")
+B "" ""
+E ""
+S
+P "" INSERT INTO t (id, v) VALUES ($1, upper("user"))
+D S ""
+B "" "" 8
+E ""
+S

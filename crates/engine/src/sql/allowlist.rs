@@ -21828,6 +21828,120 @@ fn distinct_list_starts_with_time_word(tokens: &[Token]) -> bool {
     })
 }
 
+/// [`time_values_survive_storage`] の拒否の固定文言。列名の場合の回避策（引用）を示し、入力値は入れない。
+const TIME_WORD_BODY_MESSAGE: &str = "view body uses a bare date/time word that a stored view \
+     cannot keep; if it names a column, quote it";
+
+/// 裸の日時の語を名前で読んでも、本文の構造が変わらないか。
+/// - 保存した本文は語の分類を持たず、読み直しは名前になる。値として読む本文は作らせない（fail-closed）。
+/// - `LATERAL` を保留した本文は、依存先列挙の解析で両方を読んで比べる。この解析は `LATERAL` 本文の
+///   字句の一部（`WHERE` や外側参照を含む連言）を捨てるので、語がすべて括弧の外にあるときだけ比べ、
+///   それ以外は偽。
+fn time_values_survive_storage(
+    body_tokens: &[Token],
+    kind: &ViewBodyKind,
+    allow_lateral: bool,
+) -> bool {
+    let names = super::lexer::time_words_as_names(body_tokens);
+    if matches!(names, std::borrow::Cow::Borrowed(_)) {
+        return true;
+    }
+    if matches!(kind, ViewBodyKind::LateralDeferred { .. }) {
+        let mut depth = 0usize;
+        let words_outside_parens = body_tokens.iter().all(|t| {
+            match t {
+                Token::Punct('(') => depth = depth.saturating_add(1),
+                Token::Punct(')') => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            depth == 0 || !matches!(t, Token::TimeValue(_))
+        });
+        if !words_outside_parens {
+            return false;
+        }
+        let parse = |tokens: &[Token]| {
+            super::derived_table::gate_dependencies_only(
+                strip_trailing_semicolons(tokens),
+                crate::nesting_limits::NestingLimits::default(),
+                super::derived_table::EnumerationScope::CreateView,
+            )
+        };
+        return matches!(
+            (parse(body_tokens), parse(&names)),
+            (Ok(Some(a)), Ok(Some(b))) if a == b
+        );
+    }
+    let reread = classify_view_body_opts(
+        &names,
+        &StructuralOnlyLookup,
+        ViewBodyCheck::Structural,
+        allow_lateral,
+    );
+    match (kind, reread) {
+        (ViewBodyKind::Simple(a), Ok(ViewBodyKind::Simple(b))) => *a == b,
+        (ViewBodyKind::Buffered { stmt: a, .. }, Ok(ViewBodyKind::Buffered { stmt: b, .. })) => {
+            statements_read_same((**a).clone(), &b)
+        }
+        _ => false,
+    }
+}
+
+/// `stmt`（元の字句の解析）と `reread`（名前で読んだ解析）の構造が同じか。副問い合わせは生の字句列で
+/// 持つため、`WHERE` の副問い合わせは [`subquery_reads_same`] で内側を比べてから字句をそろえる。
+/// それ以外の位置の副問い合わせは字句のまま比べるので不一致になる（fail-closed）。
+fn statements_read_same(mut stmt: Statement, reread: &Statement) -> bool {
+    let predicates = match &mut stmt {
+        Statement::Scan(v) => Some(&mut v.where_predicates),
+        Statement::Aggregate(v) => Some(&mut v.where_predicates),
+        _ => None,
+    };
+    predicates.is_none_or(|p| p.iter_mut().all(subquery_reads_same)) && stmt == *reread
+}
+
+/// 述語の副問い合わせの内側を両方の読みで解析して比べ、同じときだけ字句を名前にそろえる。
+fn subquery_reads_same(predicate: &mut WherePredicate) -> bool {
+    match predicate {
+        WherePredicate::Not(inner) => subquery_reads_same(inner),
+        WherePredicate::Or(branches) => branches.iter_mut().flatten().all(subquery_reads_same),
+        WherePredicate::InSubquery {
+            inner_tokens,
+            depth,
+            ..
+        }
+        | WherePredicate::Exists {
+            inner_tokens,
+            depth,
+        }
+        | WherePredicate::ScalarSubqueryCompare {
+            inner_tokens,
+            depth,
+            ..
+        }
+        | WherePredicate::QuantifiedSubqueryCompare {
+            inner_tokens,
+            depth,
+            ..
+        } => {
+            let std::borrow::Cow::Owned(names) = super::lexer::time_words_as_names(inner_tokens)
+            else {
+                return true;
+            };
+            let parse = |tokens: &[Token]| {
+                validate_sql_tokens_with_subquery_ctx(tokens, &StructuralOnlyLookup, *depth)
+            };
+            let same = match (parse(inner_tokens), parse(&names)) {
+                (Ok(a), Ok(b)) => statements_read_same(a, &b),
+                _ => false,
+            };
+            if same {
+                *inner_tokens = names;
+            }
+            same
+        }
+        _ => true,
+    }
+}
+
 /// ビュー本文（`CREATE VIEW`・`CREATE MATERIALIZED VIEW` 共通。TABLE-18・TABLE-42）の構造検証と
 /// 永続化形の生成。戻り値は `(本文が読む relation の一覧〔先頭が主クエリの最初の FROM〕, 正規化
 /// 描画した本文 SQL, 評価後射影形か, `CASE` の名前を `ELSE` から決めたか)`。判定順序（構文 `42601` → 本文サイズ `54000`）を保つため、構造検証は
@@ -21866,6 +21980,9 @@ fn validate_view_body_for_storage(
         return Err(SqlSurfaceError::unsupported(
             crate::catalog::VIEW_BODY_SHAPE_MESSAGE,
         ));
+    }
+    if !time_values_survive_storage(body_tokens, &kind, allow_lateral) {
+        return Err(SqlSurfaceError::unsupported(TIME_WORD_BODY_MESSAGE));
     }
     let mut case_names_from_else = false;
     let (relations, body_sql, buffered) = match kind {

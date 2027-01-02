@@ -316,7 +316,7 @@ fn legacy_unquoted_view_columns_survive_dump_and_restore() {
             storage
                 .create_view("v4", "q", &format!("SELECT DISTINCT {word} FROM q"))
                 .expect("legacy distinct view");
-            // 同名の列が無い表のビュー。裸のままで受理されるので、語を変えない。
+            // 同名の列が無い表のビュー。裸のままの `CREATE` は値と読んで拒否するので、引用して出す。
             storage
                 .create_view(
                     "v3",
@@ -331,7 +331,7 @@ fn legacy_unquoted_view_columns_survive_dump_and_restore() {
             .iter()
             .find(|s| s.contains("\"v3\""))
             .expect("v3");
-        assert!(v3.contains(&format!("ORDER BY {word}")), "{v3}");
+        assert!(v3.contains(&format!("ORDER BY \"{word}\"")), "{v3}");
         let restored = open(&target);
         restore(&statements, &restored);
         for sql in [
@@ -354,6 +354,149 @@ fn legacy_unquoted_view_columns_survive_dump_and_restore() {
             assert_eq!(
                 run(core, true, "SELECT * FROM v2"),
                 "[[Text(\"one\")]]",
+                "{word}"
+            );
+        }
+    }
+}
+
+/// 値の語を `ORDER BY`・`FILTER` に持つ保存済みのビュー（以前の版は作成できた。Issue #4662）は、
+/// 開き直しとダンプからの復元の後も同じ結果になる。同名の列があれば列を読み、無ければ同じエラー。
+#[test]
+fn legacy_views_with_time_words_in_value_positions_read_the_same_after_restore() {
+    for word in WORDS {
+        let path = unique_db_path(&format!("sql4662-legacy-view-{word}"));
+        let target = unique_db_path(&format!("sql4662-legacy-view-to-{word}"));
+        let _g = CleanupGuard(path.clone());
+        let _t = CleanupGuard(target.clone());
+        let fill = |core: &EngineCore| {
+            let sql = format!(
+                "INSERT INTO q (id, \"{word}\") VALUES (1, 'b'), (2, 'a') USING OPERATION_ID 'a'"
+            );
+            assert_eq!(run(core, true, &sql), "ok", "{sql}");
+        };
+        {
+            let core = open(&path);
+            for sql in [
+                format!("CREATE TABLE q (id BIGINT PRIMARY KEY, \"{word}\" TEXT)"),
+                "CREATE TABLE r (id BIGINT PRIMARY KEY, d DATE)".to_string(),
+            ] {
+                assert_eq!(run(&core, true, &sql), "ok", "{sql}");
+            }
+            fill(&core);
+            // 列名を引用して作る形。保存した本文は裸になりうるので、復元でも列を読むことを固定する。
+            for head in ["VIEW v4", "MATERIALIZED VIEW m1"] {
+                let sql = format!("CREATE {head} AS SELECT id FROM q ORDER BY \"{word}\" LIMIT 5");
+                assert_eq!(run(&core, true, &sql), "ok", "{sql}");
+            }
+        }
+        {
+            let storage = Storage::open(&path).expect("open storage");
+            for (name, table, body) in [
+                (
+                    "v1",
+                    "q",
+                    format!("SELECT id FROM q ORDER BY {word} LIMIT 5"),
+                ),
+                (
+                    "v2",
+                    "q",
+                    format!("SELECT count(*) FILTER (WHERE {word} = 'a') AS n FROM q"),
+                ),
+                (
+                    "v3",
+                    "r",
+                    format!("SELECT count(*) FILTER (WHERE d < {word}) AS n FROM r"),
+                ),
+            ] {
+                storage
+                    .create_view(name, table, &body)
+                    .expect("legacy view");
+            }
+        }
+        let source = open(&path);
+        let restored = open(&target);
+        restore(&dump(&source), &restored);
+        fill(&restored);
+        for core in [&source, &restored] {
+            assert_eq!(
+                run(core, true, "REFRESH MATERIALIZED VIEW m1"),
+                "ok",
+                "{word}"
+            );
+        }
+        let missing = format!("42703|column does not exist: {word}");
+        for (view, want) in [
+            ("v1", "[[SignedInteger(2)], [SignedInteger(1)]]"),
+            ("v4", "[[SignedInteger(2)], [SignedInteger(1)]]"),
+            ("m1", "[[SignedInteger(2)], [SignedInteger(1)]]"),
+            ("v2", "[[Integer(1)]]"),
+            ("v3", missing.as_str()),
+        ] {
+            let sql = format!("SELECT * FROM {view}");
+            assert_eq!(run(&source, true, &sql), want, "{word}: {view}");
+            assert_eq!(run(&restored, true, &sql), want, "{word}: {view}");
+        }
+    }
+}
+
+/// 印を付けて保存した matview で、値の位置に列名の裸の語があるもの（以前の版と同じ保存形）は、ダンプが
+/// 語を引用して出し、復元と再計算の後も列を読む。
+#[test]
+fn marked_matviews_with_time_words_in_value_positions_survive_dump_and_restore() {
+    for word in WORDS {
+        let path = unique_db_path(&format!("sql4662-marked-matview-{word}"));
+        let target = unique_db_path(&format!("sql4662-marked-matview-to-{word}"));
+        let _g = CleanupGuard(path.clone());
+        let _t = CleanupGuard(target.clone());
+        let fill = |core: &EngineCore| {
+            let sql = format!(
+                "INSERT INTO q (id, b, \"{word}\") VALUES (1, true, 'b'), (2, true, 'a') \
+                 USING OPERATION_ID 'a'"
+            );
+            assert_eq!(run(core, true, &sql), "ok", "{sql}");
+        };
+        let source = open(&path);
+        for sql in [
+            format!("CREATE TABLE q (id BIGINT PRIMARY KEY, b BOOLEAN, \"{word}\" TEXT)"),
+            format!(
+                "CREATE MATERIALIZED VIEW m2 AS \
+                 SELECT id FROM q WHERE b = true ORDER BY \"{word}\" LIMIT 5"
+            ),
+        ] {
+            assert_eq!(run(&source, true, &sql), "ok", "{sql}");
+        }
+        // 作成は引用を残して保存するので、本文を印つきの裸の形へ差し替える。
+        let mut def = source
+            .storage
+            .materialized_view_definition("m2")
+            .expect("read definition")
+            .expect("m2");
+        let marker = crate::sql::lexer::STORED_BODY_BOOL_LITERAL_MARKER;
+        def.body_sql = format!("{marker}SELECT id FROM q WHERE b = true ORDER BY {word} LIMIT 5");
+        assert_eq!(run(&source, true, "DROP MATERIALIZED VIEW m2"), "ok");
+        source
+            .storage
+            .create_materialized_view(&def)
+            .expect("marked definition");
+        fill(&source);
+        let statements = dump(&source);
+        let written = statements
+            .iter()
+            .find(|s| s.contains("\"m2\""))
+            .expect("m2");
+        assert!(
+            written.contains(&format!("ORDER BY \"{word}\"")),
+            "{written}"
+        );
+        let restored = open(&target);
+        restore(&statements, &restored);
+        fill(&restored);
+        for core in [&source, &restored] {
+            assert_eq!(run(core, true, "REFRESH MATERIALIZED VIEW m2"), "ok");
+            assert_eq!(
+                run(core, true, "SELECT * FROM m2"),
+                "[[SignedInteger(2)], [SignedInteger(1)]]",
                 "{word}"
             );
         }
