@@ -162,6 +162,8 @@ mod oid_ledger_shared_public_tests;
 #[cfg(test)]
 mod oid_ledger_tenant_object_tests;
 #[cfg(test)]
+mod role_presence_memo_tests;
+#[cfg(test)]
 mod writer_recheck_tests;
 // OID 台帳の越境を 3 テナントで固定する（Issue #4383・ADR D4 の R1・R2・R4・R5）。
 #[cfg(test)]
@@ -7434,6 +7436,7 @@ impl EngineCore {
             }
             _ => SwitchedRole::new(tenant, current, session.session_user()),
         };
+        let role = role.with_memo(Arc::clone(self.storage.role_id_memo()));
         Ok(StatementRole::of(Some(role)))
     }
 
