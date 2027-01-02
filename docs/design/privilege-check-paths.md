@@ -929,6 +929,8 @@ SQL-40・RLS-12 ポインタ。参照する表に権限を持たないロール�
     （変わっていれば `40001`）。権限の無い主体には、定義の変化を知らせない。
     占有の後のビューの定義の照合（下の「ビューの定義の照合」。Issue #4675）も権限の後で、同じ `40001` になる。
   - 判定は `sql/privilege_gate/read.rs` の `require_at_statement_start`、版の照合は同じファイルの `require_unchanged_definitions` の 1 か所。
+    準備した文（`COPY TO` を含む）は、時点ごとに SCHEMA の `USAGE` → 表の権限を判定し、両方の時点を通した後に版を照合する
+    （`core/temp_route.rs` の `check_prepared_acl_by_point`）。
     カーソルの `FETCH` は判定し直さない。行ポリシーの時点は Issue #4733 で扱う。
   - 同じ Tx の未 commit の変更があるとき（書き込みの占有を持つ・DDL を積んだ Tx）は、その Tx の状態だけで判定する。権限を強制しないセッションには掛けない。
   - ACL を引かない主体（運用者・初期ロール）は権限が `BEGIN` の後に変わらないので、削除・定義の変更の応答はこれまでと同じ
