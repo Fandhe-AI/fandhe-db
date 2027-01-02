@@ -54,7 +54,7 @@
 
 ### 連動しないもの（固定のまま）
 
-8. `REJECT_WRITE_TIMEOUT`（1 秒）・`REJECT_TLS_PROBE_TIMEOUT`（1 秒）・`EMERGENCY_RESPONSE_WRITE_TIMEOUT`（5 秒）・`SESSION_TTL`（3600 秒）・書き込みロック待機上限。
+8. `AUTHENTICATION_TIMEOUT`（60 秒。SQL の接続の認証の完了までの受信の合計。#4710。読み取りタイムアウトを 60 秒より長くしても、認証の完了までは 60 秒で切れる。TLS ハンドシェイクの期限もこれを越えない）・`REJECT_WRITE_TIMEOUT`（1 秒）・`REJECT_TLS_PROBE_TIMEOUT`（1 秒）・`EMERGENCY_RESPONSE_WRITE_TIMEOUT`（5 秒）・`SESSION_TTL`（3600 秒）・書き込みロック待機上限。
 
 ## 効く経路
 

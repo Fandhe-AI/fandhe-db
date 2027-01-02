@@ -81,7 +81,7 @@ pub struct LivenessProbe {
     side: Rc<RefCell<SideBuf>>,
 }
 
-/// 接続の受信経路になる `TcpStream` ラッパー（`handshake` が認証後セッションの直前で包む。
+/// 接続の受信経路になる `TcpStream` ラッパー（`handshake` が接続の受付の直後に包む。
 /// TLS 接続では `TlsStream` の下層になるため、side buffer は TLS レコード復号より前の生バイト列
 /// で順序が保たれる）。読み取りは side buffer を先に消費し、書き込み等は素通しする。
 ///
@@ -128,6 +128,16 @@ impl SideBufTcp {
             self.applied_timeout = want;
         }
         Ok(())
+    }
+
+    /// 包みを外してソケットを返す（TLS ハンドシェイクへ渡すため）。読み取りタイムアウトは呼び出し元の
+    /// 設定値へ戻す。先読みした分が残っていれば失わせずにエラーにする。
+    pub(crate) fn into_socket(mut self) -> io::Result<TcpStream> {
+        if self.side.borrow().pending() > 0 {
+            return Err(io::Error::other("unread bytes before the TLS handshake"));
+        }
+        self.apply_timeout(self.read_timeout)?;
+        Ok(self.sock)
     }
 
     /// 下層の `TcpStream`（タイムアウト設定・shutdown・複製用）。
@@ -471,6 +481,25 @@ mod tests {
         server.read_exact(&mut b).expect("read after the deadline");
         assert_eq!(&b, b"x");
         assert_eq!(server.applied_timeout, Some(Duration::from_secs(60)));
+    }
+
+    /// 包みを外したソケットには、期限のために短くした値でなく呼び出し元の設定値が残る。
+    #[test]
+    fn into_socket_restores_the_own_timeout() {
+        let (mut server, _client) = pair();
+        let own = Some(Duration::from_secs(60));
+        server.set_read_timeout(own).expect("timeout");
+        {
+            let _deadline = FrameDeadlineGuard::set(Instant::now() + Duration::from_millis(20));
+            server.read(&mut [0u8; 1]).expect_err("deadline");
+        }
+        assert_ne!(server.applied_timeout, own);
+        let sock = server.into_socket().expect("no unread bytes");
+        assert_eq!(sock.read_timeout().expect("timeout"), own);
+
+        let (server, _client) = pair();
+        server.side.borrow_mut().buf.push(b'x');
+        assert!(server.into_socket().is_err());
     }
 
     /// 非ブロッキングのソケットでは、期限まで繰り返さずに `WouldBlock` を返す。

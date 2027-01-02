@@ -5265,5 +5265,7 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 受信の期限を絶対時刻で持ち、受信経路の一番下（`liveness::SideBufTcp`）が読むたびに確かめる（`receive_deadline`）。平文と TLS で同じ経路。
   100 ms ごとに起きて確かめる仕組みは外した。SQL の接続の処理の入口は、印（trait `DeadlineBound`）を持つ型だけを受け取る。
 - テスト: `receive_deadline`・`liveness`・`tls::stream` の単体試験と、`tests/wire4710_receive_deadline.rs`（時間に依存するので単独）。
+- 認証の完了までの受信の合計に 60 秒の上限を付けた（`limits::AUTHENTICATION_TIMEOUT`・`AuthDeadlineGuard`）。平文・TLS・SASL の全段階に効く。
+  テストは `handshake` の単体試験（期限を短くして確かめる）。記録先は [wire-connection-model.md](wire-connection-model.md)「現状の防御機構」。
 - 残り（上限をまたいで受け取ったメッセージに `54000` を返す）は #4710 の次の PR。
 - 記録先: [explicit-transaction.md](explicit-transaction.md)「5. 上限」。依存・`unsafe`・公開 API・CI の変更なし。

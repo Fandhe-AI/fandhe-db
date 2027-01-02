@@ -141,7 +141,7 @@ impl WireStream for TcpStream {
     // 未読バイトがあると切断を判別できないため、検出は `SideBufTcp` 経由の接続に限る。
 }
 
-/// 認証後セッション用の受信経路ラッパー（[`crate::liveness::SideBufTcp`]）。ソケット操作は
+/// SQL の接続の受信経路ラッパー（[`crate::liveness::SideBufTcp`]）。ソケット操作は
 /// すべて下層へ委譲し、`liveness_probe` だけ side buffer を共有する probe を返す。
 impl WireStream for SideBufTcp {
     fn read_timeout(&self) -> io::Result<Option<Duration>> {
