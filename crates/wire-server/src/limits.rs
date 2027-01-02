@@ -34,6 +34,9 @@ pub const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// 1 回の読み取りの待ちには、これと別に [`READ_TIMEOUT`]（または起動時の設定値）が掛かる。
 pub(crate) const AUTHENTICATION_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// メッセージの受信中にトランザクションの時間の上限に達したとき、続きを読む猶予（SQL-31）。
+pub(crate) const TRANSACTION_LIMIT_GRACE: Duration = Duration::from_secs(2);
+
 /// 同時接続数の上限（WIRE-6）。
 pub const MAX_CONNECTIONS: usize = 64;
 

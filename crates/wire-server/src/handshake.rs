@@ -22,6 +22,9 @@ use crate::wire_stream::WireStream;
 use engine::error_format::{ClassifiedError, ErrorClass};
 
 use crate::auth::{self, base64_std, scram, AuthMethod, UserStore};
+use crate::frame_receive::{
+    close_over_limit, deadline_after, read_frame, read_rest, Expect, Frame, TxnReceive,
+};
 use crate::framing::{self, FrameError};
 use crate::receive_deadline::{AuthDeadlineGuard, DeadlineBound, FrameDeadlineGuard};
 use crate::send_deadline::SendDeadlineGuard;
@@ -593,11 +596,38 @@ fn post_auth_loop<'e, S: WireStream + DeadlineBound>(
             None => return Ok(()),
         };
 
+        // SQL-31・TASK-221: 続く長さと本文を受け取る。トランザクションの時間の上限が先に来たら、受信の中で
+        // ライタを放し、猶予の間だけ続きを読む（[`crate::frame_receive`]）。
+        let recovering = extended.ignore_till_sync;
+        let expect = expected_frame(type_byte, recovering, engine.is_some());
+        let mut receive = TxnReceive::new(base_timeout);
+        receive.begin(txn.as_ref());
+        let received = read_frame(&mut receive.reader(stream, txn.as_mut()), expect);
+        if receive.gave_up() {
+            close_over_limit(stream);
+            return Ok(());
+        }
+        let frame = match received {
+            Ok(frame) => frame,
+            // 拡張クエリのメッセージは読み捨ててから閉じる。同期回復中に長さを読むだけの型は含まない。
+            Err(e)
+                if engine.is_some()
+                    && (type_byte == b'S' || !recovering)
+                    && crate::extended_query::length_bounds(type_byte).is_some() =>
+            {
+                return Ok(crate::extended_query::reject_frame(
+                    stream,
+                    txn.as_mut(),
+                    e,
+                )?);
+            }
+            Err(e) => return Err(e.into()),
+        };
+
         // SQL-31・TASK-221: 明示トランザクションの持続時間上限を、要求の種類（Sync・Flush 等 SQL を
-        // 伴わない要求を含む）を問わず受信のたびに検査する。期限を過ぎていれば共有書き込み
+        // 伴わない要求を含む）を問わず、1 通を受け取り終えるたびに検査する。期限を過ぎていれば共有書き込み
         // トランザクションを abort してライタを解放し `Failed` へ遷移させる（最初の文／`COMMIT` には
-        // `54000` が返る）。無通信の間の期限到達は [`read_next_frame_header`] が受信待ちを期限で
-        // 打ち切って同じ遷移を行う。
+        // `54000` が返る）。受信中・無通信の間の期限到達も、同じ遷移を済ませてここへ来る。
         if let Some(txn) = txn.as_mut() {
             txn.release_if_expired();
             // 拡張クエリプロトコルのエラー後（`ignore_till_sync`）は、ループ末尾の
@@ -613,10 +643,11 @@ fn post_auth_loop<'e, S: WireStream + DeadlineBound>(
             }
             // Sync 区間 Tx が報告なしに失われていれば（期限切れなど）ここで ErrorResponse にして同期回復へ入る。
             if extended.report_lost_section(stream, session, txn, type_byte)? {
-                // 簡易クエリ（`'Q'`）: 本文を読み捨て、同期回復に入らず `ReadyForQuery` を返す。
+                // 簡易クエリ（`'Q'`）: 文を実行せず、同期回復に入らず `ReadyForQuery` を返す。
                 // 通常の 'Q' と同じ本文検証を通し、不正な本文は同じく拒否・切断する。
-                let body = framing::read_length_prefixed_body(stream, 5, framing::MAX_MESSAGE_LEN)?;
-                validate_query_body(&body)?;
+                if let Frame::Body(body) = &frame {
+                    validate_query_body(body)?;
+                }
                 write_ready_for_query_synced_io(stream, session, txn)?;
                 stream.flush()?;
                 continue;
@@ -635,115 +666,93 @@ fn post_auth_loop<'e, S: WireStream + DeadlineBound>(
             extended.purge_expired_portals(txn);
         }
 
-        // SQL-31・TASK-221: `Active` の間は、型バイトに続く長さ・本文の受信全体にも持続時間上限
-        // （と接続の読み取りタイムアウト）までの期限を課す。期限を過ぎたら応答を送らずに接続を閉じ
-        // （I/O エラー）、`SessionTransaction` の drop でライタを解放する。
-        let _frame_deadline = txn
-            .as_ref()
-            .and_then(|t| t.remaining_duration())
-            .map(|remaining| frame_deadline_within(remaining, base_timeout));
+        // WIRE-21 (3): この 1 通で同期回復へ入ったときは、長さだけを読んだ COPY の 3 種も回復中と同じに
+        // 読み捨てる。
+        let frame = match frame {
+            Frame::LengthOnly(len)
+                if !recovering
+                    && extended.ignore_till_sync
+                    && matches!(type_byte, b'c' | b'd' | b'f') =>
+            {
+                let expect = expected_frame(type_byte, true, engine.is_some());
+                let rest = read_rest(&mut receive.reader(stream, txn.as_mut()), len, expect);
+                if receive.gave_up() {
+                    close_over_limit(stream);
+                    return Ok(());
+                }
+                rest?
+            }
+            frame => frame,
+        };
 
         // WIRE-11: 拡張クエリプロトコルのエラー後は Sync（'S'）まで後続メッセージを破棄する
         // 「同期回復」モードに入る（`extended_query` モジュールドキュメント「エラー後の同期回復」節）。
-        // 'S' はここでは処理せず下の通常分岐へフォールスルーさせてフラグを解除する。'X' は通常の分岐と
-        // 同じく length=4・body 厳密に空であることを検証してから終了する（検証を素通りする経路があると、
-        // 長さフィールド欠落・不正長・余剰 body を持つ malformed Terminate が「エラー後」という条件だけで
-        // 正規の Terminate として受理され、フレーミング検証契約が ignore_till_sync モードでだけ回避可能になる）。
-        // 長さ検証自体が失敗した場合は通常の `X` 分岐と同じく `?` で fail-closed に伝播する。
+        // 'S' はここでは処理せず下の通常分岐へフォールスルーさせてフラグを解除する。受け取り方
+        // （長さの検証・読み捨て）は [`expected_frame`] が決めていて、'X' の検証も通常の分岐と同じ。
         // WIRE-21 (3): COPY 失敗後にクライアントが送り続ける CopyData（'d'）・CopyDone（'c'）・
         // CopyFail（'f'）は、失敗の発生源が COPY か否かを問わず同期回復中は応答なしで読み捨てて接続を継続する。
-        // 本文はアロケートせず `discard_body` で捨て、バイト・件数の二重予算
-        // （`copy::enforce_discard_budget`）で有界化する。超過は `08P01` + 切断。
+        // バイト・件数の二重予算（`copy::enforce_discard_budget`）で有界化し、超過は `08P01` + 切断。
         // 同期回復の外での 'd'/'c'/'f' は WIRE-8 の `0A000` + 切断。FunctionCall・未知の型バイトは
         // fail-closed に `reject_and_close`（WIRE-8 契約）。それ以外（'Q'/'P'/'D'/'B'/'E'/'C'/'H'）は
-        // 長さフィールドのみ検証して本文を読み捨て、応答を一切送らない。
+        // 応答を一切送らない。
         if extended.ignore_till_sync && type_byte != b'S' {
             if type_byte == b'X' {
-                let _body = framing::read_length_prefixed_body(stream, 4, 4)?;
                 return Ok(());
             }
-            if matches!(type_byte, b'c' | b'd' | b'f') {
-                let body_len = if type_byte == b'c' {
-                    // CopyDone は固定形状（length=4・本文なし）。逸脱は fail-closed。
-                    framing::read_length_prefixed_body(stream, 4, 4)?;
-                    0
-                } else {
-                    let total_len = framing::validate_typed_message_length_prefix(
-                        stream,
-                        framing::MIN_TYPED_MESSAGE_LEN,
-                        framing::MAX_MESSAGE_LEN,
-                    )?;
-                    let body_len = total_len
-                        .checked_sub(4)
-                        .ok_or(FrameError::Malformed("message length below header size"))?;
-                    if type_byte == b'f' {
-                        // CopyFail の本文は `String`（単一の末尾 NUL）の形を有界バッファで検証し、
-                        // 不正形は `copy.rs` と同じく 08P01 で切断する（Issue #1761）。
-                        if !framing::discard_c_string_body(stream, body_len)? {
-                            let _ = write_error_response_io(
-                                stream,
-                                ErrorClass::ProtocolViolation,
-                                "malformed CopyFail message",
-                            );
-                            return Ok(());
-                        }
-                    } else {
-                        framing::discard_body(stream, body_len)?;
+            let Frame::LengthOnly(_) = frame else {
+                if matches!(type_byte, b'c' | b'd' | b'f') {
+                    // CopyDone は固定形状（本文なし）で、予算にはヘッダー分だけを数える。
+                    let (body_len, valid) = match frame {
+                        Frame::Discarded { len, valid } => (len, valid),
+                        _ => (0, true),
+                    };
+                    // CopyFail の本文は `String`（単一の末尾 NUL）の形。不正形は `copy.rs` と同じく
+                    // 08P01 で切断する（Issue #1761）。
+                    if !valid {
+                        let _ = write_error_response_io(
+                            stream,
+                            ErrorClass::ProtocolViolation,
+                            "malformed CopyFail message",
+                        );
+                        return Ok(());
                     }
-                    body_len
-                };
-                extended.ignored_copy_bytes = extended
-                    .ignored_copy_bytes
-                    .saturating_add(body_len)
-                    .saturating_add(crate::limits::COPY_DISCARD_FRAME_OVERHEAD_BYTES);
-                extended.ignored_copy_messages = extended.ignored_copy_messages.saturating_add(1);
-                if crate::copy::enforce_discard_budget(
-                    stream,
-                    extended.ignored_copy_bytes,
-                    extended.ignored_copy_messages,
-                )
-                .is_err()
-                {
-                    return Ok(());
+                    extended.ignored_copy_bytes = extended
+                        .ignored_copy_bytes
+                        .saturating_add(body_len)
+                        .saturating_add(crate::limits::COPY_DISCARD_FRAME_OVERHEAD_BYTES);
+                    extended.ignored_copy_messages =
+                        extended.ignored_copy_messages.saturating_add(1);
+                    if crate::copy::enforce_discard_budget(
+                        stream,
+                        extended.ignored_copy_bytes,
+                        extended.ignored_copy_messages,
+                    )
+                    .is_err()
+                    {
+                        return Ok(());
+                    }
                 }
                 continue;
-            }
+            };
+            discard_txn_before_close(txn);
             let kind = crate::protocol_dispatch::classify(type_byte);
-            match kind {
-                crate::protocol_dispatch::FrontendMessageKind::UnsupportedFeature(_)
-                | crate::protocol_dispatch::FrontendMessageKind::Unknown(_) => {
-                    framing::validate_typed_message_length_prefix(
-                        stream,
-                        framing::MIN_TYPED_MESSAGE_LEN,
-                        framing::MAX_MESSAGE_LEN,
-                    )?;
-                    discard_txn_before_close(txn);
-                    crate::protocol_dispatch::reject_and_close(
-                        stream,
-                        kind,
-                        write_error_response_io,
-                    )?;
-                    return Ok(());
-                }
-                _ => {
-                    let total_len = framing::validate_typed_message_length_prefix(
-                        stream,
-                        framing::MIN_TYPED_MESSAGE_LEN,
-                        framing::MAX_MESSAGE_LEN,
-                    )?;
-                    let body_len = total_len
-                        .checked_sub(4)
-                        .ok_or(FrameError::Malformed("message length below header size"))?;
-                    framing::discard_body(stream, body_len)?;
-                    continue;
-                }
-            }
+            crate::protocol_dispatch::reject_and_close(stream, kind, write_error_response_io)?;
+            return Ok(());
         }
+
+        // 本文を受け取らなかった型（拡張クエリプロトコル等の未対応メッセージ）。長さフィールドは検証済みで、
+        // malformed frame は未対応機能（`0A000`）ではなく framing の契約（`54000`／`08P01`）で返してある。
+        // ErrorResponse 送出後は有界 lingering close で未読データを読み捨てる（TASK-71・WIRE-8）。
+        // `engine: None`（`handle_connection_bounded` 経由の後方互換パス）の拡張クエリもここへ来る。
+        let Frame::Body(body) = frame else {
+            discard_txn_before_close(txn);
+            let kind = crate::protocol_dispatch::classify(type_byte);
+            crate::protocol_dispatch::reject_and_close(stream, kind, write_error_response_io)?;
+            return Ok(());
+        };
 
         match type_byte {
             b'Q' => {
-                // 最小 5（length 4 バイト + 終端 NUL 1 バイト）。空 body は拒否する。
-                let body = framing::read_length_prefixed_body(stream, 5, framing::MAX_MESSAGE_LEN)?;
                 let text = validate_query_body(&body)?;
 
                 // PostgreSQL は simple Query の処理を無名 statement／無名 portal への暗黙の
@@ -823,220 +832,43 @@ fn post_auth_loop<'e, S: WireStream + DeadlineBound>(
                     }
                 }
             }
-            b'X' => {
-                // Terminate は length=4（body 厳密に空）以外を fail-closed で拒否する。
-                let _body = framing::read_length_prefixed_body(stream, 4, 4)?;
-                return Ok(());
-            }
-            b'P' => {
-                // WIRE-11（Issue #933）: engine が接続済みの場合のみ
-                // `crate::extended_query::handle_parse` へ委譲する。`engine: None`
-                // （`handle_connection_bounded` 経由の後方互換パス）では SQL 表層
-                // 自体が存在しないため、従来どおり `protocol_dispatch::
-                // reject_and_close`（`0A000` + 切断）へ倒す（WIRE-8 が Parse に
-                // 適用していた契約をそのまま維持）。
-                match (engine, txn.as_mut()) {
-                    (Some(engine), Some(txn)) => {
-                        // refresh（SQL-66・#4351）は本文を読んだ後に `handle_parse` が行う。
-                        match crate::extended_query::handle_parse(
-                            stream, engine, ctx, session, txn, extended,
-                        )? {
-                            crate::extended_query::LoopSignal::Continue => {}
-                            crate::extended_query::LoopSignal::Closed => return Ok(()),
-                        }
+            b'X' => return Ok(()),
+            // WIRE-11（Issue #933）: 拡張クエリ。本文を受け取っているのは `engine` がある場合だけで、`txn` は
+            // `engine` と Some/None が一致する（呼び出し元が対で構築する）。簡易クエリと同一の
+            // `SessionTransaction` を共有する（SQL-31・TASK-221）。
+            _ => {
+                let (Some(engine), Some(txn)) = (engine, txn.as_mut()) else {
+                    return Err(HandshakeError::Protocol("unexpected message"));
+                };
+                let signal = match type_byte {
+                    b'P' => crate::extended_query::handle_parse(
+                        stream, engine, ctx, session, txn, extended, &body,
+                    ),
+                    b'D' => crate::extended_query::handle_describe(
+                        stream, engine, ctx, session, txn, extended, &body,
+                    ),
+                    b'B' => crate::extended_query::handle_bind(
+                        stream, engine, ctx, session, txn, extended, &body,
+                    ),
+                    b'E' => {
+                        // Issue #1798: この Execute の実行中だけ切断検出の中断スコープを有効にする。
+                        let _interrupt = crate::liveness::install(probe_sock.as_ref());
+                        crate::extended_query::handle_execute(
+                            stream, engine, ctx, session, txn, extended, &body,
+                        )
                     }
-                    _ => {
-                        // `other` 分岐（WIRE-8）と同じく、`0A000` を返す前に長さ
-                        // フィールド自体を検証する（malformed frame を正規の
-                        // 未対応機能扱いにしない）。
-                        framing::validate_typed_message_length_prefix(
-                            stream,
-                            framing::MIN_TYPED_MESSAGE_LEN,
-                            framing::MAX_MESSAGE_LEN,
-                        )?;
-                        let kind = crate::protocol_dispatch::classify(type_byte);
-                        crate::protocol_dispatch::reject_and_close(
-                            stream,
-                            kind,
-                            write_error_response_io,
-                        )?;
-                        return Ok(());
+                    // 区間 Tx の commit・portal の整理・状態バイトの決定は `handle_sync` が順序を守って行う。
+                    b'S' => {
+                        crate::extended_query::handle_sync(stream, engine, session, extended, txn)
                     }
-                }
-            }
-            b'D' => {
-                // WIRE-11（Issue #933）: Describe。`b'P'` と同じ engine 有無の分岐。
-                // WIRE-15・TASK-218: `txn`（`engine` と Some/None が一致する—— 上の
-                // `let mut txn = engine.map(...)` 参照）も渡し、`FETCH` の Describe が
-                // 開いているカーソルの列メタデータを参照できるようにする。
-                match (engine, txn.as_mut()) {
-                    (Some(engine), Some(txn)) => {
-                        match crate::extended_query::handle_describe(
-                            stream, engine, ctx, session, txn, extended,
-                        )? {
-                            crate::extended_query::LoopSignal::Continue => {}
-                            crate::extended_query::LoopSignal::Closed => return Ok(()),
-                        }
-                    }
-                    _ => {
-                        framing::validate_typed_message_length_prefix(
-                            stream,
-                            framing::MIN_TYPED_MESSAGE_LEN,
-                            framing::MAX_MESSAGE_LEN,
-                        )?;
-                        let kind = crate::protocol_dispatch::classify(type_byte);
-                        crate::protocol_dispatch::reject_and_close(
-                            stream,
-                            kind,
-                            write_error_response_io,
-                        )?;
-                        return Ok(());
-                    }
-                }
-            }
-            b'B' => match (engine, txn.as_mut()) {
-                (Some(engine), Some(txn)) => {
-                    match crate::extended_query::handle_bind(
-                        stream, engine, ctx, session, txn, extended,
-                    )? {
-                        crate::extended_query::LoopSignal::Continue => {}
-                        crate::extended_query::LoopSignal::Closed => return Ok(()),
-                    }
-                }
-                _ => {
-                    framing::validate_typed_message_length_prefix(
-                        stream,
-                        framing::MIN_TYPED_MESSAGE_LEN,
-                        framing::MAX_MESSAGE_LEN,
-                    )?;
-                    let kind = crate::protocol_dispatch::classify(type_byte);
-                    crate::protocol_dispatch::reject_and_close(
-                        stream,
-                        kind,
-                        write_error_response_io,
-                    )?;
-                    return Ok(());
-                }
-            },
-            // SQL-31・TASK-221: `engine` が
-            // `Some` の間は `txn` も `Some`（`'Q'` 分岐と同じ不変条件。
-            // `post_auth_loop` 呼び出し元で対で構築する）。拡張クエリプロトコル
-            // 経由の Execute も簡易クエリと同一の `SessionTransaction` を共有し、
-            // `BEGIN`/`COMMIT`/`ROLLBACK` を受理できるようにする。片方だけ
-            // `Some` の場合は engine 未接続と同じ fail-closed 分岐へ倒す。
-            b'E' => match (engine, txn.as_mut()) {
-                (Some(engine), Some(txn)) => {
-                    // Issue #1798: この Execute の実行中だけ切断検出の中断スコープを有効にする。
-                    let _interrupt = crate::liveness::install(probe_sock.as_ref());
-                    match crate::extended_query::handle_execute(
-                        stream, engine, ctx, session, txn, extended,
-                    )? {
-                        crate::extended_query::LoopSignal::Continue => {}
-                        crate::extended_query::LoopSignal::Closed => return Ok(()),
-                    }
-                }
-                _ => {
-                    framing::validate_typed_message_length_prefix(
-                        stream,
-                        framing::MIN_TYPED_MESSAGE_LEN,
-                        framing::MAX_MESSAGE_LEN,
-                    )?;
-                    let kind = crate::protocol_dispatch::classify(type_byte);
-                    crate::protocol_dispatch::reject_and_close(
-                        stream,
-                        kind,
-                        write_error_response_io,
-                    )?;
-                    return Ok(());
-                }
-            },
-            b'S' => match (engine, txn.as_mut()) {
-                // 区間 Tx の commit・portal の整理・状態バイトの決定は `handle_sync` が順序を守って行う。
-                (Some(engine), Some(txn)) => {
-                    match crate::extended_query::handle_sync(
-                        stream, engine, session, extended, txn,
-                    )? {
-                        crate::extended_query::LoopSignal::Continue => {}
-                        crate::extended_query::LoopSignal::Closed => return Ok(()),
-                    }
-                }
-                _ => {
-                    framing::validate_typed_message_length_prefix(
-                        stream,
-                        framing::MIN_TYPED_MESSAGE_LEN,
-                        framing::MAX_MESSAGE_LEN,
-                    )?;
-                    let kind = crate::protocol_dispatch::classify(type_byte);
-                    crate::protocol_dispatch::reject_and_close(
-                        stream,
-                        kind,
-                        write_error_response_io,
-                    )?;
-                    return Ok(());
-                }
-            },
-            b'C' => match engine {
-                Some(_engine) => {
-                    match crate::extended_query::handle_close(stream, extended, txn.as_mut())? {
-                        crate::extended_query::LoopSignal::Continue => {}
-                        crate::extended_query::LoopSignal::Closed => return Ok(()),
-                    }
-                }
-                None => {
-                    framing::validate_typed_message_length_prefix(
-                        stream,
-                        framing::MIN_TYPED_MESSAGE_LEN,
-                        framing::MAX_MESSAGE_LEN,
-                    )?;
-                    let kind = crate::protocol_dispatch::classify(type_byte);
-                    crate::protocol_dispatch::reject_and_close(
-                        stream,
-                        kind,
-                        write_error_response_io,
-                    )?;
-                    return Ok(());
-                }
-            },
-            b'H' => match engine {
-                Some(_engine) => match crate::extended_query::handle_flush(stream, txn.as_mut())? {
+                    b'C' => crate::extended_query::handle_close(stream, extended, Some(txn), &body),
+                    b'H' => crate::extended_query::handle_flush(stream),
+                    _ => return Err(HandshakeError::Protocol("unexpected message")),
+                }?;
+                match signal {
                     crate::extended_query::LoopSignal::Continue => {}
                     crate::extended_query::LoopSignal::Closed => return Ok(()),
-                },
-                None => {
-                    framing::validate_typed_message_length_prefix(
-                        stream,
-                        framing::MIN_TYPED_MESSAGE_LEN,
-                        framing::MAX_MESSAGE_LEN,
-                    )?;
-                    let kind = crate::protocol_dispatch::classify(type_byte);
-                    crate::protocol_dispatch::reject_and_close(
-                        stream,
-                        kind,
-                        write_error_response_io,
-                    )?;
-                    return Ok(());
                 }
-            },
-            other => {
-                // 拡張クエリプロトコル等の未対応メッセージ。長さフィールド
-                // （最低 4 バイト、MIN_TYPED_MESSAGE_LEN..=MAX_MESSAGE_LEN）だけは
-                // 他の型付きメッセージと同じ基準で検証する。未検証のまま
-                // `0A000`（未対応機能）を返すと、長さフィールド欠落・範囲外の
-                // malformed frame まで正規の未対応機能扱いにしてしまい、既存の
-                // framing/protocol error 契約（`54000`/`08P01`）を迂回してしまう
-                // ため。本文自体は読まない
-                // （`protocol_dispatch` 側が型バイトのみで分類し、ErrorResponse
-                // 送出後は有界 lingering close で未読データを読み捨てる。
-                // ポインタ: TASK-71・WIRE-8）。
-                framing::validate_typed_message_length_prefix(
-                    stream,
-                    framing::MIN_TYPED_MESSAGE_LEN,
-                    framing::MAX_MESSAGE_LEN,
-                )?;
-                let kind = crate::protocol_dispatch::classify(other);
-                discard_txn_before_close(txn);
-                crate::protocol_dispatch::reject_and_close(stream, kind, write_error_response_io)?;
-                return Ok(());
             }
         }
 
@@ -1061,18 +893,29 @@ fn post_auth_loop<'e, S: WireStream + DeadlineBound>(
     }
 }
 
-/// トランザクションの残り時間と接続の読み取りタイムアウトの早いほうまでを、1 通の受信の期限にする。
-pub(crate) fn frame_deadline_within(
-    remaining: Duration,
-    base_timeout: Option<Duration>,
-) -> FrameDeadlineGuard {
-    let budget = base_timeout.map_or(remaining, |b| remaining.min(b));
-    FrameDeadlineGuard::set(deadline_after(Instant::now(), budget))
-}
-
-/// `start` から `budget` 後の時刻。表せなければ `start`（すぐに期限切れ。fail-closed）。
-fn deadline_after(start: Instant, budget: Duration) -> Instant {
-    start.checked_add(budget).unwrap_or(start)
+/// 認証の後のメッセージの、型バイトに続く部分の受け取り方。
+///
+/// - `recovering`: 拡張クエリの失敗の後、`Sync` まで読み捨てる間か。
+/// - `has_engine`: 拡張クエリを処理できるか（偽なら長さだけを検証して拒否する）。
+fn expected_frame(type_byte: u8, recovering: bool, has_engine: bool) -> Expect {
+    use crate::protocol_dispatch::FrontendMessageKind::{Unknown, UnsupportedFeature};
+    match type_byte {
+        // Terminate は length=4（body 厳密に空）以外を fail-closed で拒否する。
+        b'X' => return Expect::Body(4, 4),
+        b'c' if recovering => return Expect::Body(4, 4),
+        b'd' if recovering => return Expect::Discard,
+        b'f' if recovering => return Expect::DiscardCString,
+        // 最小 5（length 4 バイト + 終端 NUL 1 バイト）。空 body は拒否する。
+        b'Q' if !recovering => return Expect::Body(5, framing::MAX_MESSAGE_LEN),
+        _ => {}
+    }
+    match crate::protocol_dispatch::classify(type_byte) {
+        UnsupportedFeature(_) | Unknown(_) => Expect::LengthOnly,
+        _ if recovering && type_byte != b'S' => Expect::Discard,
+        _ if has_engine => crate::extended_query::length_bounds(type_byte)
+            .map_or(Expect::LengthOnly, |(min, max)| Expect::Body(min, max)),
+        _ => Expect::LengthOnly,
+    }
 }
 
 /// 簡易クエリ（`'Q'`）本文の検証。終端 NUL・埋め込み NUL・UTF-8 を fail-closed に確かめ、SQL 文字列を返す。
@@ -1191,13 +1034,13 @@ fn respond_and_close<S: WireStream>(
 /// 戻り値の `Err` はネットワーク I/O 異常（クライアント切断・読み取りタイムアウト等）を表し、
 /// 呼び出し元はログのみでスレッドを終了してよい（他接続には影響させない）。
 ///
-/// 受信の待ちには次の上限があり、早いほうで切れる（どれも応答なしで閉じ、`Err` を返す）。
+/// 受信の待ちには次の上限がある。初めの 2 つは、過ぎたら応答なしで閉じて `Err` を返す。
 ///
 /// - 読み取りタイムアウト: 呼び出し元がソケットへ設定した値。認証の前後で同じ（WIRE-5）。
 /// - 認証の完了まで: 接続を受け取ってから最初の `ReadyForQuery` の前までの受信の合計で 60 秒。固定値で、
 ///   この関数を直接呼ぶ組み込みの利用にも効く。
-/// - トランザクションの残り時間: 明示トランザクションの 1 通の受信（SQL-31・TASK-221）。要求を待つ間に
-///   過ぎたときは、ライタを放して接続を残す（[`read_next_frame_header`]）。
+/// - トランザクションの残り時間（SQL-31・TASK-221）: 過ぎたらライタを放す。要求を待つ間なら接続を残し、
+///   1 通の受信中なら、短い猶予の内に受け取り終えれば接続を残し、終えなければ `54000` を返して閉じる。
 ///
 /// 対応: TASK-69（WIRE-5）。旧 3 引数シグネチャ（`post_auth_idle_timeout` を直接受け取る形）は
 /// [`handle_connection`]（deprecated 互換ラッパー）として維持する。

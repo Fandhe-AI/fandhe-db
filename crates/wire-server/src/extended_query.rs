@@ -19,7 +19,7 @@
 //! 世代で Bind した名前付き portal のみ Sync を越えて保持する（WIRE-11。PostgreSQL の「名前付き portal は
 //! トランザクション終了まで生存」に対応）。無名 portal は常に破棄し、名前付き prepared statement は保持する。
 //! 一方 `read_length_prefixed_body` 自体が失敗した場合（境界を確定できない・宣言長が上限超過）は
-//! [`respond_error_and_close`] が ErrorResponse 送出後に有界 lingering close で接続を終了する
+//! [`reject_frame`] が ErrorResponse 送出後に有界 lingering close で接続を終了する
 //! （回復不能。WIRE-4・WIRE-10）。
 //!
 //! # portal のライフサイクル
@@ -1477,11 +1477,11 @@ impl ExtendedQueryState {
         })
     }
 
-    /// 要求の受信直後の生存印の検査（`handshake::post_auth_loop` が `release_if_expired` の直後に呼ぶ）。
+    /// 要求を受け取り終えた後の生存印の検査（`handshake::post_auth_loop` が `release_if_expired` の直後に呼ぶ）。
     /// 失われていれば区間を巻き戻し、要求の種類で応答を分ける。
     ///
     /// - `'X'`: 巻き戻しのみ行い、ErrorResponse は送らず通常の終了へ進む（`false`）。
-    /// - `'Q'`: ErrorResponse だけを送り、`true` を返す。呼び出し側は本文を読み捨てて
+    /// - `'Q'`: ErrorResponse だけを送り、`true` を返す。呼び出し側は文を実行せずに
     ///   `ReadyForQuery` を返す（同期回復へは入らない。入ると Sync が来ずクライアントが待ち続ける）。
     /// - それ以外: ErrorResponse を送り同期回復（`ignore_till_sync`）へ入る（`false`）。
     pub(crate) fn report_lost_section<S: WireStream>(
@@ -1631,7 +1631,7 @@ enum HandlerError {
     /// 使うが、応答には ERR-5・`RECOVER-5` (3) の `state=may_be_committed`
     /// detail（[`crate::error_response::MAY_BE_COMMITTED_DETAIL`]）を追加し、
     /// クライアントに「このエラー応答は書き込みの失敗を意味しない」ことを
-    /// 伝える（`respond_error_and_await_sync`／`respond_error_and_close` 参照）。
+    /// 伝える（`respond_error_and_await_sync`／`reject_frame` 参照）。
     PostCommit(Box<HandlerError>),
     /// 直前の Execute 試行が失敗し `PortalState::Failed`（終端状態）へ倒れた portal への再 Execute
     /// （実行を試みたが失敗した portal は Sync を越えても `Ready` へは戻らず、再実行するには新しい Bind で
@@ -1811,16 +1811,35 @@ fn build_error_response_body(err: &HandlerError) -> Result<Vec<u8>, result_encod
     result_encoder::encode_error_response(err.error_class().wire_code(), &err.message())
 }
 
-/// ErrorResponse を送出し、フレーム自体が壊れており同期を回復できない
-/// （モジュールドキュメント「エラー後の同期回復」節）場合に、有界
-/// lingering close で接続を終える。
+/// 拡張クエリのメッセージの長さフィールドの範囲（最小値・最大値）。拡張クエリの型でなければ `None`。
+pub(crate) fn length_bounds(type_byte: u8) -> Option<(usize, usize)> {
+    match type_byte {
+        b'P' => Some((MIN_PARSE_BODY_LEN, framing::MAX_MESSAGE_LEN)),
+        b'D' => Some((MIN_DESCRIBE_BODY_LEN, framing::MAX_MESSAGE_LEN)),
+        b'B' => Some((MIN_BIND_BODY_LEN, framing::MAX_MESSAGE_LEN)),
+        b'E' => Some((MIN_EXECUTE_BODY_LEN, framing::MAX_MESSAGE_LEN)),
+        b'C' => Some((MIN_CLOSE_BODY_LEN, framing::MAX_MESSAGE_LEN)),
+        // 本文は厳密に空。
+        b'S' | b'H' => Some((4, 4)),
+        _ => None,
+    }
+}
+
+/// 受信できなかった拡張クエリのメッセージを、ErrorResponse と有界 lingering close で終える
+/// （同期を回復できない。モジュールドキュメント「エラー後の同期回復」節）。
 ///
-/// 応答を書く前に `txn` を破棄する。
-fn respond_error_and_close<S: WireStream>(
+/// - 途中切断は応答なしで終え、I/O エラーは呼び出し元へ返す。
+/// - 応答を書く前に `txn` を破棄する。
+pub(crate) fn reject_frame<S: WireStream>(
     stream: &mut S,
     txn: Option<&mut engine::sql::transaction::SessionTransaction<'_>>,
-    err: &HandlerError,
+    err: FrameError,
 ) -> io::Result<()> {
+    let err = match err {
+        FrameError::Truncated => return Ok(()),
+        FrameError::Io(e) => return Err(e),
+        e => HandlerError::Frame(e),
+    };
     if let Some(txn) = txn {
         txn.fail_unrecoverable();
     }
@@ -1828,7 +1847,7 @@ fn respond_error_and_close<S: WireStream>(
         "wire-server: extended query rejecting message ({})",
         err.error_class().wire_code()
     );
-    let body = build_error_response_body(err).map_err(|_| {
+    let body = build_error_response_body(&err).map_err(|_| {
         io::Error::new(io::ErrorKind::InvalidData, "failed to encode ErrorResponse")
     })?;
     stream.write_all(&body)?;
@@ -1851,7 +1870,7 @@ fn respond_error_and_close<S: WireStream>(
 /// `Active` なら `Failed` へ遷移させる（SQL-31・TASK-221）。
 /// 各ハンドラは `SessionTransaction` を受け取らないため、この旗が唯一の受け渡し
 /// 経路になる。エラー応答を本関数・`run_copy_portal` 以外の方法で返す経路を追加してはならない
-/// （切断する経路は `respond_error_and_close`。切断で `SessionTransaction` が
+/// （切断する経路は `reject_frame`。切断で `SessionTransaction` が
 /// drop され、書き込みトランザクションは abort される）。
 fn respond_error_and_await_sync<S: WireStream>(
     stream: &mut S,
@@ -1874,13 +1893,6 @@ fn respond_error_and_await_sync<S: WireStream>(
     Ok(())
 }
 
-fn io_error_from_frame(e: FrameError) -> io::Error {
-    match e {
-        FrameError::Io(io_err) => io_err,
-        other => io::Error::new(io::ErrorKind::InvalidData, other.to_string()),
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Parse（'P'）
 // ---------------------------------------------------------------------------
@@ -1895,21 +1907,8 @@ pub(crate) fn handle_parse<S: WireStream>(
     session: &mut SessionState,
     txn: &mut engine::sql::transaction::SessionTransaction<'_>,
     state: &mut ExtendedQueryState,
+    body: &[u8],
 ) -> io::Result<LoopSignal> {
-    let body = match framing::read_length_prefixed_body(
-        stream,
-        MIN_PARSE_BODY_LEN,
-        framing::MAX_MESSAGE_LEN,
-    ) {
-        Ok(b) => b,
-        Err(FrameError::Truncated) => return Ok(LoopSignal::Closed),
-        Err(e @ FrameError::Io(_)) => return Err(io_error_from_frame(e)),
-        Err(e) => {
-            respond_error_and_close(stream, Some(txn), &HandlerError::Frame(e))?;
-            return Ok(LoopSignal::Closed);
-        }
-    };
-
     // SQL-66・#4351: 関数解決の前に UDF レジストリを Tx 対応で反映する。フレームを読み切った後に
     // 行うので、失敗しても同期回復（Sync まで読み捨て）へ安全に入れる。
     if let Err(e) = engine.refresh_session_udfs_in_txn(ctx, session, txn) {
@@ -1917,7 +1916,7 @@ pub(crate) fn handle_parse<S: WireStream>(
         return Ok(LoopSignal::Continue);
     }
 
-    match handle_parse_body(engine, &*session, txn, &mut state.statements, &body) {
+    match handle_parse_body(engine, &*session, txn, &mut state.statements, body) {
         Ok(()) => {
             stream.write_all(&result_encoder::encode_parse_complete())?;
             stream.flush()?;
@@ -2117,22 +2116,9 @@ pub(crate) fn handle_describe<S: WireStream>(
     session: &SessionState,
     txn: &mut engine::sql::transaction::SessionTransaction<'_>,
     state: &mut ExtendedQueryState,
+    body: &[u8],
 ) -> io::Result<LoopSignal> {
-    let body = match framing::read_length_prefixed_body(
-        stream,
-        MIN_DESCRIBE_BODY_LEN,
-        framing::MAX_MESSAGE_LEN,
-    ) {
-        Ok(b) => b,
-        Err(FrameError::Truncated) => return Ok(LoopSignal::Closed),
-        Err(e @ FrameError::Io(_)) => return Err(io_error_from_frame(e)),
-        Err(e) => {
-            respond_error_and_close(stream, Some(txn), &HandlerError::Frame(e))?;
-            return Ok(LoopSignal::Closed);
-        }
-    };
-
-    match handle_describe_body(engine, ctx, session, txn, state, &body) {
+    match handle_describe_body(engine, ctx, session, txn, state, body) {
         Ok(DescribeResult::Statement(columns, param_oids)) => {
             write_describe_response(stream, &param_oids, columns)?;
             Ok(LoopSignal::Continue)
@@ -2467,22 +2453,9 @@ pub(crate) fn handle_bind<S: WireStream>(
     session: &SessionState,
     txn: &mut engine::sql::transaction::SessionTransaction<'_>,
     state: &mut ExtendedQueryState,
+    body: &[u8],
 ) -> io::Result<LoopSignal> {
-    let body = match framing::read_length_prefixed_body(
-        stream,
-        MIN_BIND_BODY_LEN,
-        framing::MAX_MESSAGE_LEN,
-    ) {
-        Ok(b) => b,
-        Err(FrameError::Truncated) => return Ok(LoopSignal::Closed),
-        Err(e @ FrameError::Io(_)) => return Err(io_error_from_frame(e)),
-        Err(e) => {
-            respond_error_and_close(stream, Some(txn), &HandlerError::Frame(e))?;
-            return Ok(LoopSignal::Closed);
-        }
-    };
-
-    match handle_bind_body(engine, ctx, session, txn, state, &body) {
+    match handle_bind_body(engine, ctx, session, txn, state, body) {
         Ok(()) => {
             stream.write_all(&result_encoder::encode_bind_complete())?;
             stream.flush()?;
@@ -2795,6 +2768,7 @@ pub(crate) fn handle_execute<'e, S: WireStream>(
     session: &mut SessionState,
     txn: &mut engine::sql::transaction::SessionTransaction<'e>,
     state: &mut ExtendedQueryState,
+    body: &[u8],
 ) -> io::Result<LoopSignal> {
     // commit 成功から本関数が応答を書き終えるまでの区間全体を覆う RAII ガード（RECOVER-5 (3)・
     // `simple_query::execute_and_respond` と同じ保護区間）。Execute は `engine::execute_parsed_in_txn` を通じて
@@ -2803,21 +2777,7 @@ pub(crate) fn handle_execute<'e, S: WireStream>(
     // 発火しない。`must_use` のため名前付き束縛のまま関数末尾まで保持する。
     let _response_boundary = ResponseBoundaryGuard::new();
 
-    let body = match framing::read_length_prefixed_body(
-        stream,
-        MIN_EXECUTE_BODY_LEN,
-        framing::MAX_MESSAGE_LEN,
-    ) {
-        Ok(b) => b,
-        Err(FrameError::Truncated) => return Ok(LoopSignal::Closed),
-        Err(e @ FrameError::Io(_)) => return Err(io_error_from_frame(e)),
-        Err(e) => {
-            respond_error_and_close(stream, Some(txn), &HandlerError::Frame(e))?;
-            return Ok(LoopSignal::Closed);
-        }
-    };
-
-    let msg = match parse_execute_body(&body) {
+    let msg = match parse_execute_body(body) {
         Ok(m) => m,
         Err(e) => {
             respond_error_and_await_sync(stream, &HandlerError::Body(e), state)?;
@@ -3861,16 +3821,6 @@ pub(crate) fn handle_sync<'e, S: WireStream>(
     // commit 成功から応答を書き終えるまでを覆う（RECOVER-5 (3)。区間 Tx の commit は Sync が行う）。
     let _response_boundary = ResponseBoundaryGuard::new();
 
-    let _body = match framing::read_length_prefixed_body(stream, 4, 4) {
-        Ok(b) => b,
-        Err(FrameError::Truncated) => return Ok(LoopSignal::Closed),
-        Err(e @ FrameError::Io(_)) => return Err(io_error_from_frame(e)),
-        Err(e) => {
-            respond_error_and_close(stream, Some(txn), &HandlerError::Frame(e))?;
-            return Ok(LoopSignal::Closed);
-        }
-    };
-
     let failed = state.ignore_till_sync;
     state.ignore_till_sync = false;
     state.ignore_till_sync_internal = false;
@@ -3968,22 +3918,9 @@ pub(crate) fn handle_close<S: WireStream>(
     stream: &mut S,
     state: &mut ExtendedQueryState,
     mut txn: Option<&mut engine::sql::transaction::SessionTransaction<'_>>,
+    body: &[u8],
 ) -> io::Result<LoopSignal> {
-    let body = match framing::read_length_prefixed_body(
-        stream,
-        MIN_CLOSE_BODY_LEN,
-        framing::MAX_MESSAGE_LEN,
-    ) {
-        Ok(b) => b,
-        Err(FrameError::Truncated) => return Ok(LoopSignal::Closed),
-        Err(e @ FrameError::Io(_)) => return Err(io_error_from_frame(e)),
-        Err(e) => {
-            respond_error_and_close(stream, txn.as_deref_mut(), &HandlerError::Frame(e))?;
-            return Ok(LoopSignal::Closed);
-        }
-    };
-
-    match parse_close_body(&body) {
+    match parse_close_body(body) {
         Ok(msg) => {
             match msg.target {
                 TargetKind::Statement => {
@@ -4009,22 +3946,8 @@ pub(crate) fn handle_close<S: WireStream>(
 // Flush（'H'）
 // ---------------------------------------------------------------------------
 
-/// Flush（'H'）を処理する。body は厳密に空（length=4）以外を fail-closed で
-/// 拒否する（`'S'`/`'X'` と同じ扱い）。出力を flush するのみで `ReadyForQuery`
-/// は送らない（PostgreSQL の規約）。
-pub(crate) fn handle_flush<S: WireStream>(
-    stream: &mut S,
-    txn: Option<&mut engine::sql::transaction::SessionTransaction<'_>>,
-) -> io::Result<LoopSignal> {
-    let _body = match framing::read_length_prefixed_body(stream, 4, 4) {
-        Ok(b) => b,
-        Err(FrameError::Truncated) => return Ok(LoopSignal::Closed),
-        Err(e @ FrameError::Io(_)) => return Err(io_error_from_frame(e)),
-        Err(e) => {
-            respond_error_and_close(stream, txn, &HandlerError::Frame(e))?;
-            return Ok(LoopSignal::Closed);
-        }
-    };
+/// Flush（'H'）を処理する。出力を flush するのみで `ReadyForQuery` は送らない（PostgreSQL の規約）。
+pub(crate) fn handle_flush<S: WireStream>(stream: &mut S) -> io::Result<LoopSignal> {
     stream.flush()?;
     Ok(LoopSignal::Continue)
 }
@@ -5719,7 +5642,7 @@ mod tests {
         let storage = Storage::open(&path).expect("open storage");
         let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let mut client =
+        let _client =
             std::net::TcpStream::connect(listener.local_addr().expect("addr")).expect("connect");
         let (mut server, _) = listener.accept().expect("accept");
         for started in [false, true] {
@@ -5738,7 +5661,6 @@ mod tests {
                 tx_start: started.then(|| session.clone()),
                 autocommitted_effect: false,
             });
-            std::io::Write::write_all(&mut client, &4i32.to_be_bytes()).expect("sync body");
             let got = handle_sync(&mut server, &core, &mut session, &mut state, &mut txn);
             assert!(matches!(got, Ok(LoopSignal::Continue)), "{started}");
             assert!(state.section.is_none(), "{started}");

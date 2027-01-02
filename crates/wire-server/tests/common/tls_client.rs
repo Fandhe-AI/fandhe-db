@@ -742,6 +742,16 @@ impl TlsTestChannel {
         (self.client, self.socket)
     }
 
+    /// レコードを組み立てるための鍵の状態。
+    pub fn client_mut(&mut self) -> &mut TestClient {
+        &mut self.client
+    }
+
+    /// レコードをそのまま書くためのソケット。
+    pub fn socket_mut(&mut self) -> &mut std::net::TcpStream {
+        &mut self.socket
+    }
+
     /// 受信した葉証明書 DER（[`TestClient::server_leaf_der`]）。
     /// `wire_scram_plus_tls.rs` がクライアント側で独立に
     /// `tls-server-end-point` を算出するために使う（Issue #970）。

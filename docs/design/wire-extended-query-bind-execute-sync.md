@@ -41,7 +41,7 @@ psycopg 3 の既定 Cursor・node pg・JDBC・psql の `\bind` 等、拡張プ�
   `respond_error_and_await_sync` が ErrorResponse を送出し、
   `ExtendedQueryState::ignore_till_sync` を立てる。接続は維持する。
 - **回復不能**: フレーム自体が壊れている（`framing::read_length_prefixed_body`
-  自体が `FrameError` を返す）場合。`respond_error_and_close` が有界
+  自体が `FrameError` を返す）場合。`reject_frame` が有界
   lingering close で切断する（WIRE-4・WIRE-10 の既存契約のまま）。
 - `ignore_till_sync == true` の間、`handshake::post_auth_loop` は
   Sync（'S'）・Terminate（'X'）以外のメッセージについて、長さフィールドの
@@ -210,7 +210,7 @@ panic すると緊急応答〔TASK-97・RECOVER-6〕が発火しない fail-open
   した結果 format code を Describe(Portal)／Execute の双方が参照する）を
   新設し、Bind／Execute／Close の body デコーダ、`handle_bind`／
   `handle_execute`／`handle_sync`／`handle_close`／`handle_flush`、
-  Describe の portal 対象対応を追加。`respond_error_and_close`（フレーム
+  Describe の portal 対象対応を追加。`reject_frame`（フレーム
   違反用）と `respond_error_and_await_sync`（同期回復用）を分離。
 - `crates/wire-server/src/handshake.rs`: `post_auth_loop` に 'B'／'E'／'S'／
   'C'／'H' のアームを追加し、ループ先頭で `ignore_till_sync` 中の破棄を
@@ -336,7 +336,7 @@ scripts/pg17_compare.sh scripts/pg17_compare/extended_sync
 | 部品 | 役割 |
 | ---- | ---- |
 | `SessionTransaction::check_statement_limits` | 文数・持続時間の超過を `54000` にする |
-| `remaining_duration` | `handshake::read_next_frame_header` が受信待ちを切り詰め、`receive_deadline::FrameDeadlineGuard` がフレーム受信の期限に使う |
+| `remaining_duration` | `handshake::read_next_frame_header` が受信待ちを切り詰め、`frame_receive::TxnReceive` が 1 通の受信の期限に使う |
 | `with_duration_limit` | 書き込みの占有を持つ Tx の文を、確認点で打ち切る |
 | `commit_implicit` 内の持続時間の検査 | commit 時の超過を拒む |
 

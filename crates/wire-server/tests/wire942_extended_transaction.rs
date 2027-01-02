@@ -15,7 +15,7 @@ mod common;
 #[path = "../../engine/src/test_util/temp_db.rs"]
 mod temp_db;
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::sync::Arc;
 
 use engine::catalog::{ColumnDef, ColumnType, TableSchema};
@@ -542,7 +542,7 @@ fn expired_transaction_releases_writer_while_client_is_silent() {
 /// CopyInResponse の後に何も送らない（あるいは少しずつ送り続ける）場合も、
 /// 持続時間の上限で接続を閉じ、共有書き込みトランザクションを破棄してライタを
 /// 解放すること（単一ライタを無期限に保持させない DoS 対策。フレーム受信期限
-/// `receive_deadline::FrameDeadlineGuard` が COPY サブプロトコルの受信にも及ぶ）。解放されて
+/// `frame_receive::TxnReceive` が COPY サブプロトコルの受信にも及ぶ）。解放されて
 /// いなければ別接続の autocommit `INSERT` は書き込みゲートの待機上限で `55P03` になる。
 #[test]
 fn stalled_copy_inside_transaction_releases_writer_at_the_deadline() {
@@ -684,9 +684,86 @@ fn completed_portal_is_rejected_after_transaction_expiry() {
     run_started_portal_after_expiry_case(true, "wire942-done-portal-expired");
 }
 
-/// BEGIN 後にクライアントが 1 つのフレームの本文を少しずつ送り続けても、持続
-/// 時間の上限でフレームの受信を打ち切り、接続を閉じてライタを解放すること
-/// （読み取りタイムアウト未満の間隔で送り続けても上限後にライタを保持できない）。
+/// [`begin_insert_and_start_frame`] の接続。
+struct DrippingConnection {
+    /// 届いたメッセージの型と本文。接続が閉じると切れる。
+    messages: std::sync::mpsc::Receiver<(u8, Vec<u8>)>,
+    /// `None` にすると本文を送るのをやめる。
+    sending: Option<std::sync::mpsc::Sender<()>>,
+}
+
+impl DrippingConnection {
+    /// 次のメッセージ。接続が閉じたら `None`。
+    fn next(&self) -> Option<(u8, Vec<u8>)> {
+        match self
+            .messages
+            .recv_timeout(std::time::Duration::from_secs(60))
+        {
+            Ok(message) => Some(message),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
+            Err(e) => panic!("no message and the connection is still open: {e}"),
+        }
+    }
+}
+
+/// `BEGIN`・`INSERT`（id 47）と、本文が 1 KiB の 'Q' の型・長さを 1 回で送り、本文は 1 バイトずつ送る。
+/// `INSERT` までの応答を読んだ接続を返す。`INSERT` が上限に間に合わなければ `None`。
+fn begin_insert_and_start_frame(addr: std::net::SocketAddr) -> Option<DrippingConnection> {
+    let mut writer = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
+    let mut reader = writer.try_clone().expect("clone stream");
+    let (received, messages) = std::sync::mpsc::channel();
+    let (sending, stopped) = std::sync::mpsc::channel::<()>();
+    // 閉じる前の応答を読み落とさないよう、送る前から読んでおく。
+    std::thread::spawn(move || {
+        let mut head = [0u8; 5];
+        while reader.read_exact(&mut head).is_ok() {
+            let len = i32::from_be_bytes([head[1], head[2], head[3], head[4]]);
+            let mut body = vec![0u8; usize::try_from(len - 4).expect("length")];
+            if reader.read_exact(&mut body).is_err() || received.send((head[0], body)).is_err() {
+                return;
+            }
+        }
+    });
+    let mut pipelined = Vec::new();
+    for sql in ["BEGIN", &insert_sql(47, "op-942-47")] {
+        pipelined.push(b'Q');
+        pipelined.extend_from_slice(&i32::try_from(sql.len() + 5).expect("length").to_be_bytes());
+        pipelined.extend_from_slice(sql.as_bytes());
+        pipelined.push(0);
+    }
+    pipelined.push(b'Q');
+    pipelined.extend_from_slice(&1028i32.to_be_bytes());
+    writer.write_all(&pipelined).expect("write");
+    std::thread::spawn(move || {
+        let gap = std::time::Duration::from_millis(20);
+        for _ in 0..1000 {
+            let waited = stopped.recv_timeout(gap);
+            if waited != Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                || writer.write_all(b" ").is_err()
+            {
+                return;
+            }
+        }
+    });
+    let connection = DrippingConnection {
+        messages,
+        sending: Some(sending),
+    };
+    let next = || connection.next().expect("the connection is open");
+    assert_eq!(next(), (b'C', b"BEGIN\0".to_vec()));
+    assert_eq!(next().0, b'Z');
+    let (kind, body) = next();
+    if kind == b'E' {
+        assert!(body.split(|b| *b == 0).any(|f| f == b"C54000"), "{body:?}");
+        return None;
+    }
+    assert_eq!((kind, body.as_slice()), (b'C', &b"INSERT 0 1\0"[..]));
+    assert_eq!(next().0, b'Z');
+    Some(connection)
+}
+
+/// 1 つのフレームの受信中に持続時間の上限を過ぎたら、上限でライタを解放し、猶予の後に
+/// `54000` を返して接続を閉じること。
 #[test]
 fn expired_transaction_releases_writer_while_client_drips_a_frame_body() {
     let path = temp_db::unique_db_path("wire942-expired-drip-transaction");
@@ -713,52 +790,44 @@ fn expired_transaction_releases_writer_while_client_drips_a_frame_body() {
         ),
     );
     let users_path = write_user_store_file(&[("alice", "tenant-a", "correct-horse")]);
-    let addr = spawn_server_with_engine(&users_path, Arc::clone(&core));
-    let mut stream = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
-
-    begin_and_insert_over_simple_query(&mut stream, 47, "op-942-47");
-
-    // 'Q' の型バイトと 1 KiB を宣言する長さだけ送り、本文は 1 バイトずつ送る。
-    let mut writer = stream.try_clone().expect("clone stream");
-    std::thread::spawn(move || {
-        use std::io::Write as _;
-        let mut header = vec![b'Q'];
-        header.extend_from_slice(&1028i32.to_be_bytes());
-        if writer.write_all(&header).is_err() {
-            return;
-        }
-        for _ in 0..1024 {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            if writer.write_all(b" ").is_err() {
-                return;
-            }
-        }
-    });
-
-    let started = std::time::Instant::now();
+    // 負荷の高い環境では認証に時間がかかるので、待っている接続が先に閉じないよう長くする。
+    let (addr, _limiter) = spawn_server_with_engine_and_limits(
+        &users_path,
+        Arc::clone(&core),
+        16,
+        std::time::Duration::from_secs(600),
+        wire_server::limits::SessionLimits::default(),
+    );
     let mut other = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
-    send_simple_query(&mut other, &insert_sql(48, "op-942-48"));
+    // 初回の書き込みの準備を、計測に含めない。
+    send_simple_query(&mut other, &insert_sql(46, "op-942-46"));
     assert_eq!(read_command_complete(&mut other), "INSERT 0 1");
     read_ready_for_query(&mut other);
+    // 準備の `INSERT` が上限に間に合わなければ、新しい接続でやり直す。
+    let mut connection = (0..10)
+        .find_map(|_| begin_insert_and_start_frame(addr))
+        .expect("the setup must finish within the transaction time limit");
+
+    let started = std::time::Instant::now();
+    send_simple_query(&mut other, &insert_sql(48, "op-942-48"));
+    assert_eq!(read_command_complete(&mut other), "INSERT 0 1");
+    let elapsed = started.elapsed();
+    read_ready_for_query(&mut other);
     assert!(
-        started.elapsed() < max_duration * 10,
-        "the writer must be released at the transaction deadline even while a frame is dripping"
+        elapsed < max_duration * 10,
+        "the writer must be released at the transaction deadline even while a frame is dripping: \
+         {elapsed:?}"
     );
 
-    // 元の接続は応答なしで閉じられる（途中まで送った書き込みは確定しない）。
-    stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-        .expect("set read timeout");
-    let mut buf = [0u8; 1];
-    let closed = match stream.read(&mut buf) {
-        Ok(0) => true,
-        Ok(_) => false,
-        Err(e) => !matches!(
-            e.kind(),
-            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-        ),
-    };
-    assert!(closed, "the connection must be closed without a response");
+    connection.sending = None;
+
+    // 元の接続には `54000` が返り、続けて閉じる（途中まで送った書き込みは確定しない）。
+    let (kind, body) = connection.next().expect("an error before the close");
+    assert_eq!(kind, b'E');
+    for field in [&b"SFATAL"[..], b"C54000"] {
+        assert!(body.split(|b| *b == 0).any(|f| f == field), "{body:?}");
+    }
+    assert_eq!(connection.next(), None);
     assert_eq!(visible_rows_with_id(&core, 47), 0);
     assert_eq!(visible_rows_with_id(&core, 48), 1);
 }

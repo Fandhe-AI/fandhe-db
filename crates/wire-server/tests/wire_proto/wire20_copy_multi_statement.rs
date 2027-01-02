@@ -349,16 +349,23 @@ fn spawn_with_short_max_duration() -> (
     (addr, guard, users)
 }
 
-/// 接続が応答なしで閉じられた（EOF またはリセット）ことを確認する。
-fn assert_closed_without_response(stream: &mut std::net::TcpStream) {
+/// FATAL の `54000` だけが届いて、接続が閉じられたことを確認する。`started` は COPY を始める前の時刻で、
+/// 閉じるまでの上限は、持続時間の上限 300 ms・猶予 2 秒・応答の後の 1 秒と、環境の遅れの余裕 5 秒。
+fn assert_closed_over_limit(stream: &mut std::net::TcpStream, started: std::time::Instant) {
     stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+        .set_read_timeout(Some(std::time::Duration::from_secs(30)))
         .expect("client read timeout");
-    let mut buf = [0u8; 1];
-    match stream.read(&mut buf) {
-        Ok(0) | Err(_) => {}
-        other => panic!("connection must close without a response: {other:?}"),
+    let (kind, body) = read_message(stream);
+    assert_eq!(kind, b'E');
+    for field in [&b"SFATAL"[..], b"C54000"] {
+        assert!(body.split(|b| *b == 0).any(|f| f == field), "{body:?}");
     }
+    expect_connection_closed(stream);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_millis(300 + 2_000 + 1_000 + 5_000),
+        "{elapsed:?}"
+    );
 }
 
 /// 別接続の書き込みがライタ待ちで失敗せず完了する（ライタが解放済み）ことを確認する。
@@ -376,17 +383,18 @@ fn assert_writer_released(addr: std::net::SocketAddr) {
 }
 
 /// 暗黙トランザクションの COPY 受信が無通信のまま持続時間上限を
-/// 越えたら、応答なしで接続を閉じてライタを解放する。
+/// 越えたら、ライタを解放し、`54000` を返して接続を閉じる。
 #[test]
 fn wire20_implicit_copy_idle_past_max_duration_releases_writer() {
     let (addr, _guard, _users) = spawn_with_short_max_duration();
     let mut stream = authenticate_to_ready_for_query(addr, "alice", "pw-alice");
+    let started = std::time::Instant::now();
     send_simple_query(
         &mut stream,
         "COPY docs (id, embedding, lang) FROM STDIN USING OPERATION_ID 'w20-idle'; SELECT 1",
     );
     assert_eq!(read_copy_in_response(&mut stream), 3);
-    assert_closed_without_response(&mut stream);
+    assert_closed_over_limit(&mut stream, started);
     assert_writer_released(addr);
 }
 
@@ -397,6 +405,7 @@ fn wire20_implicit_copy_slow_body_past_max_duration_releases_writer() {
     use std::io::Write;
     let (addr, _guard, _users) = spawn_with_short_max_duration();
     let mut stream = authenticate_to_ready_for_query(addr, "alice", "pw-alice");
+    let started = std::time::Instant::now();
     send_simple_query(
         &mut stream,
         "COPY docs (id, embedding, lang) FROM STDIN USING OPERATION_ID 'w20-slow'; SELECT 1",
@@ -412,7 +421,7 @@ fn wire20_implicit_copy_slow_body_past_max_duration_releases_writer() {
         }
         std::thread::sleep(std::time::Duration::from_millis(30));
     }
-    assert_closed_without_response(&mut stream);
+    assert_closed_over_limit(&mut stream, started);
     assert_writer_released(addr);
 }
 

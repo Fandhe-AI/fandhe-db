@@ -5285,3 +5285,12 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 公開 API の追加: engine の `sql::writer_hold::WriterHold`・`SessionTransaction::writer_hold`。依存・`unsafe`・CI の変更なし。
 - テスト: `tests/wire4714_send_deadline.rs`（時間に依存するので単独）と、`liveness`・`sql::transaction`・`sql::writer_hold` の単体試験。
 - 記録先: [explicit-transaction.md](explicit-transaction.md)「5. 上限」。
+
+## Issue #4710: メッセージの受信中に時間の上限を過ぎたときの応答（SQL-31・WIRE-11・WIRE-17 ポインタ）
+
+- 受信中のメッセージが短い猶予の内に届き終われば接続を続け（`54000` は、その要求か次の文への応答で返る）、届き終わらなければ FATAL の `54000` を返して閉じる。
+- 認証の後の 1 通の受信を `handshake::post_auth_loop` の 1 か所へ寄せ、期限の検査を本文の後に置いた。受信の期限と猶予は
+  `frame_receive` が持ち、`COPY` も同じものを使う。
+- 公開 API・依存・`unsafe`・CI の変更なし。
+- テスト: `tests/wire4710_message_grace.rs`・`tests/wire4710_receive_deadline.rs`（時間に依存するので単独）と、`frame_receive` の単体試験。
+- 記録先: [explicit-transaction.md](explicit-transaction.md)「5. 上限」。

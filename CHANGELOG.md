@@ -20,6 +20,8 @@
 - 結果の送信中にも、トランザクションの時間の上限を効かせる（Issue #4714・SQL-31・SQL-38・WIRE-5 ポインタ。[explicit-transaction.md](docs/design/explicit-transaction.md)「5. 上限」）。
   BREAKING CHANGE: 上限（`--max-transaction-duration-ms`。既定 20 秒）を過ぎた後に送信の待ちが必要になったら、接続を閉じる。送信に失敗した接続は閉じる（拡張クエリを含む）。
   公開 API に、engine の `sql::writer_hold::WriterHold`（書き込みの占有を持つ間の、時間の上限の時刻を読む）と `SessionTransaction::writer_hold` を追加した。
+- メッセージの受信中にトランザクションの時間の上限（`--max-transaction-duration-ms`）を過ぎたとき、メッセージが 2 秒の猶予の内に届き終われば接続を続けるようにした。`54000` は、その要求か次の文への応答で返る（Issue #4710・SQL-31・WIRE-11・WIRE-17 ポインタ。[explicit-transaction.md](docs/design/explicit-transaction.md)「5. 上限」）。簡易クエリ・拡張クエリ・`COPY FROM STDIN` で同じ。
+  BREAKING CHANGE: 猶予の内に届き終わらなければ、FATAL の `54000` を返してから閉じる（これまでは上限の時点で応答なしで閉じていた）。`COPY FROM STDIN` の猶予は残りの全体で 1 回。
 - 拡張クエリの `Sync` 区間の途中で `BEGIN` したトランザクションで、`SET ROLE` で切り替え中に `SAVEPOINT` を置くと `ROLLBACK TO SAVEPOINT` へ戻れないことがある不具合を直した（Issue #4354・#4713・SQL-39 ポインタ）。
 - ログインしたロールが削除された後の接続は、以後の文を固定文言の `42501` で拒否するようにした（Issue #4713・SQL-39・SQL-40・RLS-12 ポインタ。[role-privilege-model.md](docs/design/role-privilege-model.md)「Issue #4713 実装記録」）。`SET ROLE NONE`・`RESET ROLE`・`DISCARD ALL`・トランザクション制御は通る。
   BREAKING CHANGE: ロールが削除された接続は、`SELECT 1`・`SHOW`・`current_schema()` や `current_catalog` などの関数・語だけの文・`PUBLIC` の表の読み取り・中断した portal・カーソルの続き・実行中の `COPY FROM` の確定も `42501` になる（HTTP のトークンも同じ）。組み込み利用で、実在しないロール ID を束縛したセッションと、ロールに束縛して解決テナント（`SessionState::bind_resolution_tenant`）を持たないセッションの Parse・Describe も `42501` になる。

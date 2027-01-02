@@ -20,7 +20,6 @@
 //! 遅らせる（本家は ErrorResponse を即座に送る）。
 
 use std::io;
-use std::time::Duration;
 
 use engine::core::{CopyPlan, EngineCore};
 use engine::error_format::{ClassifiedError, ErrorClass};
@@ -30,12 +29,12 @@ use engine::sql::copy::{CopyColumnKind, CopyInSession};
 use engine::sql::copy_options::{CopyHeader, CopyOptions};
 use engine::sql::exec::{Cell, ColumnMeta, QueryResult, ResultRow};
 use engine::sql::mode::SessionState;
-use engine::sql::transaction::SessionTransaction;
+use engine::sql::transaction::{transaction_limit_exceeded_error, SessionTransaction};
 
 use crate::copy_binary::{BinaryCopyReader, BinaryFrameLimits, CopyBinaryError};
 use crate::copy_binary_types::{self, CopyBinaryColumn, CopyBinaryValueError};
+use crate::frame_receive::{close_over_limit, TxnReceive};
 use crate::framing::{self, FrameError};
-use crate::receive_deadline::FrameDeadlineGuard;
 use crate::result_encoder;
 use crate::simple_query::{Finish, StatementRole};
 use crate::wire_stream::WireStream;
@@ -91,9 +90,7 @@ pub(crate) fn enforce_discard_budget<S: WireStream>(
     discarded_bytes: usize,
     discarded_messages: usize,
 ) -> io::Result<()> {
-    if discarded_bytes > crate::limits::COPY_DISCARD_MAX_BYTES
-        || discarded_messages > crate::limits::COPY_DISCARD_MAX_MESSAGES
-    {
+    if discard_budget_exceeded(discarded_bytes, discarded_messages) {
         let _ = crate::handshake::write_error_response_io(
             stream,
             ErrorClass::ProtocolViolation,
@@ -105,6 +102,11 @@ pub(crate) fn enforce_discard_budget<S: WireStream>(
         ));
     }
     Ok(())
+}
+
+fn discard_budget_exceeded(bytes: usize, messages: usize) -> bool {
+    bytes > crate::limits::COPY_DISCARD_MAX_BYTES
+        || messages > crate::limits::COPY_DISCARD_MAX_MESSAGES
 }
 
 /// ErrorResponse だけを書く（`ReadyForQuery` は `CopyStep::Failed` を受けた
@@ -681,30 +683,69 @@ fn prepare_decoder(session: &CopyInSession) -> Result<CopyInDecoder, CopyFromErr
     Ok(CopyInDecoder::Binary { reader, columns })
 }
 
-/// COPY FROM STDIN の次フレームの型バイトを読む。トランザクションが `Active`（暗黙・明示とも）の間は、
-/// 型バイト待ちと続く長さ・本文の受信に、それぞれ「持続時間の残りと接続の読み取りタイムアウトの
-/// 早いほう」までの期限を課す（SQL-31）。
+/// COPY FROM STDIN の受信。トランザクションの中（暗黙・明示とも）では、型バイト待ちと続く長さ・本文の
+/// 受信に、それぞれ「持続時間の残りと接続の読み取りタイムアウトの早いほう」までの期限を課す（SQL-31）。
 ///
-/// - 戻り値: ガードは続く長さ・本文の期限。呼び出し元が 1 フレームの受信が済むまで保持する。
-/// - エラー: 期限超過は `TimedOut`。接続は応答なしで閉じられ、ライタが解放される。
-fn read_copy_frame_header<S: WireStream>(
-    stream: &mut S,
-    txn: &SessionTransaction<'_>,
-    base_timeout: Option<Duration>,
-) -> io::Result<(Option<u8>, Option<FrameDeadlineGuard>)> {
-    let wait = txn
-        .remaining_duration()
-        .map(|r| crate::handshake::frame_deadline_within(r, base_timeout));
-    let header = match framing::read_typed_frame_header(stream) {
-        Ok(h) => h,
-        Err(e) => return Err(respond_frame_error_and_terminate(stream, e)),
-    };
-    // 待ちのガードを先に外す（後から外すと、本文の期限が待ちの前の値へ戻る）。
-    drop(wait);
-    let body = txn
-        .remaining_duration()
-        .map(|r| crate::handshake::frame_deadline_within(r, base_timeout));
-    Ok((header, body))
+/// 持続時間の上限に達したら、ライタを放して COPY を `54000` の失敗にし、残りの全体を 1 回の猶予の間だけ
+/// 読む。先に起きていた失敗があれば、そちらを残す。
+struct CopyReceive {
+    limit: TxnReceive,
+    errored: Option<CopyFromError>,
+}
+
+impl CopyReceive {
+    fn header<S: WireStream>(
+        &mut self,
+        stream: &mut S,
+        txn: &mut SessionTransaction<'_>,
+    ) -> io::Result<Option<u8>> {
+        self.limit.begin(Some(txn));
+        let header = framing::read_typed_frame_header(&mut self.limit.reader(stream, Some(txn)));
+        self.note_limit(txn);
+        header.map_err(|e| respond_frame_error_and_terminate(stream, e))
+    }
+
+    /// 長さと本文を受け取る。`min`・`max` は長さフィールドの範囲。
+    fn body<S: WireStream>(
+        &mut self,
+        stream: &mut S,
+        txn: &mut SessionTransaction<'_>,
+        min: usize,
+        max: usize,
+    ) -> io::Result<Vec<u8>> {
+        self.limit.begin(Some(txn));
+        let mut reader = self.limit.reader(stream, Some(txn));
+        let body = framing::read_length_prefixed_body(&mut reader, min, max);
+        self.note_limit(txn);
+        body.map_err(|e| respond_frame_error_and_terminate(stream, e))
+    }
+
+    /// 上限に達していたら COPY を失敗にする。暗黙のトランザクションは破棄で `Idle` へ戻るので、ここで失敗に
+    /// しないと、続く CopyDone が自動コミットとして確定する。
+    fn note_limit(&mut self, txn: &mut SessionTransaction<'_>) {
+        if !self.limit.limit_reached() {
+            return;
+        }
+        // この COPY の応答で報告するので、次の文のための「未報告」の印は消す。
+        txn.take_implicit_expired();
+        txn.take_failed_error();
+        self.errored
+            .get_or_insert_with(|| transaction_limit_exceeded_error().into());
+    }
+
+    /// 読み捨ての予算を確かめる。猶予の間に使い切ったら、受信を打ち切る。
+    fn check_discard_budget<S: WireStream>(
+        &mut self,
+        stream: &mut S,
+        bytes: usize,
+        messages: usize,
+    ) -> io::Result<()> {
+        if self.limit.limit_reached() && discard_budget_exceeded(bytes, messages) {
+            self.limit.give_up();
+            return Err(io::Error::from(io::ErrorKind::TimedOut));
+        }
+        enforce_discard_budget(stream, bytes, messages)
+    }
 }
 
 /// `COPY <table> (<cols>) FROM STDIN`: CopyInResponse → CopyData*／CopyDone／
@@ -721,6 +762,7 @@ fn read_copy_frame_header<S: WireStream>(
 /// 戻り値は `handshake::post_auth_loop` へそのまま返す [`crate::extended_query::LoopSignal`]。
 /// `Closed` はループを終了させるべき場合（Terminate 受信・ストリーム側の早期 EOF）にのみ返す
 /// （伝播しないと、クライアントが実際にソケットを閉じるまで接続スロットを保持し続ける）。
+/// 持続時間の上限の後の猶予の間に終わらなければ、FATAL `54000` を送って `Closed` を返す。
 #[allow(clippy::too_many_arguments)]
 fn run_copy_from<'e, S: WireStream>(
     stream: &mut S,
@@ -728,11 +770,45 @@ fn run_copy_from<'e, S: WireStream>(
     ctx: &PolicyContext,
     conn_session: &mut SessionState,
     txn: &mut SessionTransaction<'e>,
-    mut session: CopyInSession,
+    session: CopyInSession,
     finish: Finish,
     role: StatementRole,
 ) -> io::Result<CopyStep> {
-    let base_timeout = stream.read_timeout()?;
+    let mut receive = CopyReceive {
+        limit: TxnReceive::new(stream.read_timeout()?),
+        errored: None,
+    };
+    let step = receive_copy_from(
+        stream,
+        engine,
+        ctx,
+        conn_session,
+        txn,
+        session,
+        &mut receive,
+        finish,
+        role,
+    );
+    if receive.limit.gave_up() {
+        close_over_limit(stream);
+        return Ok(CopyStep::Closed);
+    }
+    step
+}
+
+/// [`run_copy_from`] の本体。
+#[allow(clippy::too_many_arguments)]
+fn receive_copy_from<'e, S: WireStream>(
+    stream: &mut S,
+    engine: &'e EngineCore,
+    ctx: &PolicyContext,
+    conn_session: &mut SessionState,
+    txn: &mut SessionTransaction<'e>,
+    mut session: CopyInSession,
+    receive: &mut CopyReceive,
+    finish: Finish,
+    role: StatementRole,
+) -> io::Result<CopyStep> {
     let mut decoder = match prepare_decoder(&session) {
         Ok(d) => d,
         Err(e) => return respond_copy_from_error(stream, txn, &e).map(|()| CopyStep::Failed),
@@ -755,28 +831,24 @@ fn run_copy_from<'e, S: WireStream>(
     };
     stream.write_all(&response)?;
 
-    let mut errored: Option<CopyFromError> = None;
     let mut discarded_bytes: usize = 0;
     let mut discarded_messages: usize = 0;
 
     loop {
-        let (header, _frame_deadline) = read_copy_frame_header(stream, txn, base_timeout)?;
-        let type_byte = match header {
-            Some(b) => b,
-            None => return Ok(CopyStep::Closed),
+        let Some(type_byte) = receive.header(stream, txn)? else {
+            return Ok(CopyStep::Closed);
         };
         match type_byte {
             b'd' => {
-                let body = framing::read_length_prefixed_body(stream, 4, framing::MAX_MESSAGE_LEN)
-                    .map_err(|e| respond_frame_error_and_terminate(stream, e))?;
-                if errored.is_some() {
+                let body = receive.body(stream, txn, 4, framing::MAX_MESSAGE_LEN)?;
+                if receive.errored.is_some() {
                     // body が空（宣言長 4）の CopyData を連送されても予算を消費できるよう、フレームヘッダー分の
                     // 固定オーバーヘッドも必ず加算する（`limits::COPY_DISCARD_FRAME_OVERHEAD_BYTES` 参照）。
                     discarded_bytes = discarded_bytes
                         .saturating_add(body.len())
                         .saturating_add(crate::limits::COPY_DISCARD_FRAME_OVERHEAD_BYTES);
                     discarded_messages = discarded_messages.saturating_add(1);
-                    enforce_discard_budget(stream, discarded_bytes, discarded_messages)?;
+                    receive.check_discard_budget(stream, discarded_bytes, discarded_messages)?;
                 } else if body.is_empty() {
                     // `errored` が `None` の間は `session.feed` が実際の進捗（`running_bytes` の増加・行確定）を
                     // 伴わない限りどの上限も加算しないため、body が空（宣言長 4）の CopyData を連送すると
@@ -787,14 +859,13 @@ fn run_copy_from<'e, S: WireStream>(
                     discarded_bytes = discarded_bytes
                         .saturating_add(crate::limits::COPY_DISCARD_FRAME_OVERHEAD_BYTES);
                     discarded_messages = discarded_messages.saturating_add(1);
-                    enforce_discard_budget(stream, discarded_bytes, discarded_messages)?;
+                    receive.check_discard_budget(stream, discarded_bytes, discarded_messages)?;
                 } else if let Err(e) = feed_copy_data(&mut decoder, &mut session, &body) {
-                    errored = Some(e);
+                    receive.errored = Some(e);
                 }
             }
             b'c' => {
-                framing::read_length_prefixed_body(stream, 4, 4)
-                    .map_err(|e| respond_frame_error_and_terminate(stream, e))?;
+                receive.body(stream, txn, 4, 4)?;
                 return finish_copy_from(
                     stream,
                     engine,
@@ -803,18 +874,18 @@ fn run_copy_from<'e, S: WireStream>(
                     txn,
                     session,
                     decoder,
-                    errored,
+                    receive.errored.take(),
                     finish,
                     role,
                 );
             }
             b'f' => {
-                let body = framing::read_length_prefixed_body(
+                let body = receive.body(
                     stream,
+                    txn,
                     framing::MIN_TYPED_MESSAGE_LEN,
                     framing::MAX_MESSAGE_LEN,
-                )
-                .map_err(|e| respond_frame_error_and_terminate(stream, e))?;
+                )?;
                 // CopyFail の理由文字列は PostgreSQL wire v3 の `String` 型（末尾 NUL 終端・埋め込み NUL
                 // 不可の C 文字列）として送られる。ここでは構造（末尾が単一の NUL で終わり、それより前に
                 // NUL を含まない）だけを検査し、違反時は他の frame エラー経路と同じ `08P01`
@@ -835,6 +906,11 @@ fn run_copy_from<'e, S: WireStream>(
                         "malformed CopyFail message",
                     ));
                 }
+                if receive.limit.limit_reached() {
+                    if let Some(e) = &receive.errored {
+                        return respond_copy_from_error(stream, txn, e).map(|()| CopyStep::Failed);
+                    }
+                }
                 return respond_error_and_ready(
                     stream,
                     txn,
@@ -847,32 +923,34 @@ fn run_copy_from<'e, S: WireStream>(
                 // Flush('H')／Sync('S') は PostgreSQL wire v3 上 length=4（body 厳密に空）以外を持たない
                 // 固定形状のメッセージ。`framing.rs`（WIRE-10）が CopyDone・Terminate に課す「本文付きは
                 // `08P01` で fail-closed に拒否」と同じ契約で、`c`／`X` 分岐と同じ
-                // `read_length_prefixed_body(stream, 4, 4)` により本文付きは `Malformed`（`08P01`）として
+                // 長さ 4 の指定により、本文付きは `Malformed`（`08P01`）として
                 // `respond_frame_error_and_terminate` が拒否し接続を終了する。
-                framing::read_length_prefixed_body(stream, 4, 4)
-                    .map_err(|e| respond_frame_error_and_terminate(stream, e))?;
+                receive.body(stream, txn, 4, 4)?;
                 // 検証を通過した時点で body は必ず空だが、フレームヘッダー分の固定オーバーヘッドは `d` の
                 // 読み捨てと同じ `discarded_bytes` 予算へ加算する（空フレームの連送で DoS 上限を回避させない。
                 // `limits::COPY_DISCARD_FRAME_OVERHEAD_BYTES` 参照）。
                 discarded_bytes = discarded_bytes
                     .saturating_add(crate::limits::COPY_DISCARD_FRAME_OVERHEAD_BYTES);
                 discarded_messages = discarded_messages.saturating_add(1);
-                enforce_discard_budget(stream, discarded_bytes, discarded_messages)?;
+                receive.check_discard_budget(stream, discarded_bytes, discarded_messages)?;
             }
             b'X' => {
                 // Terminate は `post_auth_loop` の通常の 'X' 分岐と対称に、長さフィールド（body 厳密に空・
                 // 4 バイト固定）を確実に消費してから抜ける（読み捨てないと `post_auth_loop` がこの 4 バイトを
                 // 次のメッセージ種別バイトとして誤読する）。`Closed` で接続の終了を呼び出し元へ伝播する。
-                framing::read_length_prefixed_body(stream, 4, 4)
-                    .map_err(|e| respond_frame_error_and_terminate(stream, e))?;
+                receive.body(stream, txn, 4, 4)?;
                 return Ok(CopyStep::Closed);
             }
             _ => {
+                receive.limit.begin(Some(txn));
                 let _ = framing::validate_typed_message_length_prefix(
-                    stream,
+                    &mut receive.limit.reader(stream, Some(txn)),
                     framing::MIN_TYPED_MESSAGE_LEN,
                     framing::MAX_MESSAGE_LEN,
                 );
+                if receive.limit.gave_up() {
+                    return Ok(CopyStep::Closed);
+                }
                 let _ = crate::handshake::write_error_response_io(
                     stream,
                     ErrorClass::ProtocolViolation,
