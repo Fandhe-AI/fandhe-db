@@ -758,6 +758,7 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
         let walk = crate::sql::relation_name::relation_positions(&work);
         let acl_src = self.conflict_acl_source()?;
         let mut skipped = false;
+        let mut lacks_at_latest = false;
         for p in walk.positions {
             if site_positions.contains(&p.index) {
                 continue;
@@ -797,12 +798,61 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
                     skipped = true;
                     continue;
                 }
+                // `BEGIN` の時点で判定するときは、文の開始時点でも権限が無ければ列の衝突を知らせない。権限があっても、
+                // `BEGIN` の後に定義が変わっていれば衝突でなく `40001`（列は最新の定義から引いている）。
+                if let crate::sql::privilege_gate::read::AclSource::Begin(begin) = acl_src {
+                    if !self.require_same_definition_at_statement_start(begin, rel, tokens)? {
+                        lacks_at_latest = true;
+                        continue;
+                    }
+                }
                 return Err(SqlSurfaceError::ambiguous_column(
                     "(a PL/pgSQL variable conflicts with a column)",
                 ));
             }
         }
-        Ok(!skipped || !matches!(acl_src, crate::sql::privilege_gate::read::AclSource::Latest))
+        // 最新に権限が無くて飛ばした結果は覚えない（付け直した後の文で検査し直す）。
+        Ok(!lacks_at_latest
+            && (!skipped
+                || !matches!(acl_src, crate::sql::privilege_gate::read::AclSource::Latest)))
+    }
+
+    /// 衝突を知らせる前の、文の開始時点の確定済みの状態の判定。権限が無ければ偽。ACL を引く主体で `rel` の定義が
+    /// `begin` から変わっていれば `40001`。
+    fn require_same_definition_at_statement_start(
+        &self,
+        begin: &redb::ReadTransaction,
+        rel: &str,
+        tokens: &[Token],
+    ) -> Result<bool, SqlSurfaceError> {
+        use crate::sql::privilege_gate::read;
+        use redb::ReadableDatabase;
+        let latest = self
+            .core
+            .storage
+            .db()
+            .begin_read()
+            .map_err(|e| crate::catalog::table_lookup_error(e.into()))?;
+        let tenant = self.ctx.tenant_id();
+        let absent = read::relation_grant_absence(
+            &self.core.storage,
+            tenant,
+            self.session,
+            rel,
+            read::AclSource::Snapshot(&latest),
+        )?;
+        if absent != Some(false) {
+            return Ok(false);
+        }
+        if crate::sql::privilege_gate::Principal::from_session(self.session).needs_acl_lookup() {
+            let caller = read::StatementCaller {
+                tenant,
+                session: self.session,
+                tokens,
+            };
+            read::require_unchanged_definitions(begin, &latest, &[rel.to_string()], caller)?;
+        }
+        Ok(true)
     }
 
     /// `SELECT 1 WHERE <条件>` を実行して行の有無を返す。FROM の無い `SELECT` の `WHERE` は比較 1 個
@@ -1123,7 +1173,7 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
                     AclSource::Writer(w)
                 } else if txn.status() == TransactionStatus::InTransaction {
                     match txn.read_source()? {
-                        TxnReadSource::BeginSnapshot(s) => AclSource::Snapshot(s),
+                        TxnReadSource::BeginSnapshot(s) => AclSource::Begin(s),
                         _ => AclSource::Latest,
                     }
                 } else {
@@ -1665,7 +1715,7 @@ impl EngineCore {
         let acl_src = match super::txn_ddl::renamed_acl_writer(txn) {
             Some(writer) => AclSource::Writer(writer),
             None if txn.status() == TransactionStatus::InTransaction => match txn.read_source()? {
-                TxnReadSource::BeginSnapshot(snap) => AclSource::Snapshot(snap),
+                TxnReadSource::BeginSnapshot(snap) => AclSource::Begin(snap),
                 _ => AclSource::Latest,
             },
             None => AclSource::Latest,

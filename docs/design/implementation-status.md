@@ -5300,3 +5300,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 文の中で作れない GIN 索引は、書き込みとは別の commit で分けて作る（`gin_index/split.rs`・`constraint/rebuild.rs`）。
 - 索引と無関係な拒否で残った大きさの覚えは外し、小さい索引は確定が続いた後に試し直す（`index_build.rs`）。
 - 設計記録: [key-gin-index-rebuild.md](key-gin-index-rebuild.md)。残り（`key_index` の分割、大きい表への `CREATE INDEX`）は #4719・#4720。
+
+## Issue #4726: 明示 Tx の読み取りの権限の時点（SQL-39・SQL-40・RLS-12 ポインタ）
+
+- 占有を取る前の明示 Tx の読み取りは、`BEGIN` の時点と文の開始時点の両方の権限を満たすときだけ通す。`BEGIN` の後に参照先の定義が変わっていれば `40001`。
+- 定義の版の照合は ACL を引く主体だけ。運用者・初期ロールの、表の削除・定義の変更への応答は変えない。
+- 公開 API・依存・`unsafe`・保存形式の変更なし。行ポリシーの時点は #4733。
+- 記録先: [privilege-check-paths.md](privilege-check-paths.md)「拡張クエリの Parse の権限の順番」の「占有を取る前の明示 Tx の読み取り」。

@@ -282,17 +282,31 @@ pub(crate) fn require_read_privileges(
         parsed_relations,
     } = gate_targets(storage, session, &resolved, snapshot)?;
     let wants = read_wants(requirement, &names);
-    require_expanded_relations(
-        storage,
-        tenant,
-        &principal,
-        &wants,
-        &resolved,
-        ParsedScope {
-            parsed_relations: &parsed_relations,
-            ..snapshot
-        },
-    )?;
+    let judge = |acl_src: AclSource<'_>| {
+        require_expanded_relations(
+            storage,
+            tenant,
+            &principal,
+            &wants,
+            &resolved,
+            ParsedScope {
+                acl_src,
+                parsed_relations: &parsed_relations,
+                ..snapshot
+            },
+        )
+    };
+    judge(snapshot.acl_src)?;
+    if let AclSource::Begin(begin) = snapshot.acl_src {
+        let caller = StatementCaller {
+            tenant,
+            session,
+            tokens: &resolved,
+        };
+        require_at_statement_start(storage, begin, &names, Some(caller), |latest| {
+            judge(AclSource::Snapshot(latest))
+        })?;
+    }
     Ok(RecordedRequirement::new(
         principal,
         tenant,
@@ -337,6 +351,139 @@ pub(crate) fn require_read_privileges_resolved(
             ..scope
         },
     )
+}
+
+/// 定義の版を照合する文と、その実行者。
+#[derive(Clone, Copy)]
+pub(crate) struct StatementCaller<'a> {
+    pub(crate) tenant: &'a str,
+    pub(crate) session: &'a SessionState,
+    pub(crate) tokens: &'a [Token],
+}
+
+/// 明示 Tx の `BEGIN` の時点で判定を通した読み取りを、文の開始時点の確定済みの状態でも判定する（SQL-40・Issue #4726）。
+/// - 前提: 呼び出し元が `begin` の時点の判定を通してある。`names` は文が参照する relation 名
+/// - `caller`: relation を参照しない判定（`names` が空）だけ `None`
+/// - 順序: `judge` に最新のスナップショットを 1 つだけ渡して権限を判定し、通ったときだけ定義の版を同じ時点で照合する
+/// - ACL を引かない主体（運用者・初期ロール）: 定義の版は照合しない。最新の判定は、`BEGIN` の時点に在ったビューが残る文だけ
+///   行う（ビューの所有者の権限は、参照する側が誰でも要る）。ほかの文は `BEGIN` の時点の判定だけで決まる
+/// - エラー: `judge` の誤りはそのまま。定義が変わっていれば `40001`。最新を開けなければ拒否する（fail-closed）
+pub(crate) fn require_at_statement_start(
+    storage: &Storage,
+    begin: &redb::ReadTransaction,
+    names: &[String],
+    caller: Option<StatementCaller<'_>>,
+    judge: impl FnOnce(&redb::ReadTransaction) -> Result<(), SqlSurfaceError>,
+) -> Result<(), SqlSurfaceError> {
+    use redb::ReadableDatabase;
+    let latest = storage
+        .db()
+        .begin_read()
+        .map_err(|e| crate::catalog::table_lookup_error(e.into()))?;
+    match caller {
+        Some(caller) if !Principal::from_session(caller.session).needs_acl_lookup() => {
+            if references_surviving_view(begin, &latest, names)? {
+                judge(&latest)?;
+            }
+            Ok(())
+        }
+        Some(caller) => {
+            judge(&latest)?;
+            require_unchanged_definitions(begin, &latest, names, caller)
+        }
+        None => judge(&latest),
+    }
+}
+
+/// `names` のうち、`begin` と `latest` の両方でビューであるものが在るか。
+fn references_surviving_view(
+    begin: &redb::ReadTransaction,
+    latest: &redb::ReadTransaction,
+    names: &[String],
+) -> Result<bool, SqlSurfaceError> {
+    use crate::catalog::privilege::{relation_identity_in_txn as identity, RelationIdentity};
+    for name in names {
+        if matches!(
+            identity(begin, name).map_err(identity_lookup_error)?,
+            RelationIdentity::View(_)
+        ) && matches!(
+            identity(latest, name).map_err(identity_lookup_error)?,
+            RelationIdentity::View(_)
+        ) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// `begin` で在った relation（表・ビュー・matview。ビューの参照先を含む）が `latest` で別の種別・別の定義の版に
+/// なっていれば `40001`（やり直せば通る）。権限の判定を通した後に呼ぶ（権限の無い主体に変化を知らせない）。
+/// - `latest` で不在の relation は権限の判定（`42P01`）に任せる
+/// - 版の読み取りの失敗・件数の超過は `Err`（「変化なし」に倒さない）
+/// - 文が名前を書いた関数の `EXECUTE` が無ければ、`40001` の代わりに `42501`（判定の順は権限が先）
+pub(crate) fn require_unchanged_definitions(
+    begin: &redb::ReadTransaction,
+    latest: &redb::ReadTransaction,
+    names: &[String],
+    caller: StatementCaller<'_>,
+) -> Result<(), SqlSurfaceError> {
+    use crate::catalog::privilege::{
+        relation_identity_closure_with_revisions_in_txn as closure, RelationIdentity,
+    };
+    let (begin_ids, begin_revs) = closure(begin, names).map_err(identity_lookup_error)?;
+    let (latest_ids, latest_revs) = closure(latest, names).map_err(identity_lookup_error)?;
+    for ((name, b), (_, b_rev)) in begin_ids.iter().zip(&begin_revs) {
+        if matches!(b, RelationIdentity::Missing) {
+            continue;
+        }
+        let Some(pos) = latest_ids.iter().position(|(n, _)| n == name) else {
+            continue;
+        };
+        let (Some((_, l)), Some((_, l_rev))) = (latest_ids.get(pos), latest_revs.get(pos)) else {
+            return Err(definitions_changed(latest, caller));
+        };
+        if matches!(l, RelationIdentity::Missing) {
+            continue;
+        }
+        if std::mem::discriminant(b) != std::mem::discriminant(l) || b_rev != l_rev {
+            return Err(definitions_changed(latest, caller));
+        }
+    }
+    Ok(())
+}
+
+/// 定義が変わった文の応答。呼び出す関数の `EXECUTE` を最新で持たなければ `42501`、ほかは `40001`（読めなければ拒否する）。
+fn definitions_changed(
+    latest: &redb::ReadTransaction,
+    caller: StatementCaller<'_>,
+) -> SqlSurfaceError {
+    let Some(role) = crate::sql::schema_privilege::acl_checked_principal(caller.session) else {
+        return SqlSurfaceError::SerializationFailure;
+    };
+    let denied =
+        match crate::catalog::privilege::denied_function_keys_in_txn(latest, caller.tenant, role) {
+            Ok(denied) => denied,
+            Err(e) => return crate::catalog::table_lookup_error(e),
+        };
+    let calls_denied = caller.tokens.windows(2).any(|pair| {
+        matches!(pair, [Token::Ident(name), Token::Punct('(')]
+            if denied.contains(&name.to_ascii_lowercase()))
+    });
+    if calls_denied {
+        SqlSurfaceError::InsufficientPrivilege
+    } else {
+        SqlSurfaceError::SerializationFailure
+    }
+}
+
+/// relation の同一性・版の読み取りの失敗を利用者向けの誤りへ写す。
+pub(crate) fn identity_lookup_error(e: crate::catalog::CatalogError) -> SqlSurfaceError {
+    match e {
+        crate::catalog::CatalogError::ViewLimitExceeded(_) => {
+            SqlSurfaceError::payload_too_large("referenced relation definitions exceed the limit")
+        }
+        other => crate::catalog::table_lookup_error(other),
+    }
 }
 
 /// 権限ゲートが宣言時に行った検査の記録（持ち越したカーソルの宣言時に `sql::cursor_recheck` へ渡す専用の型。ADR D4 の「宣言時に
@@ -584,8 +731,11 @@ pub(super) fn read_wants(requirement: ReadRequirement, names: &[String]) -> Vec<
 pub(crate) enum AclSource<'a> {
     /// 最新の確定済みカタログ（照会の時点で read txn を 1 つ開く）。
     Latest,
-    /// 確定済みスナップショット（明示 Tx の `BEGIN` 時点）。
+    /// 呼び出し側が開いた最新の確定済みスナップショット。
     Snapshot(&'a redb::ReadTransaction),
+    /// 占有を取る前の明示 Tx の `BEGIN` 時点。読み取りのゲートは文の開始時点の状態でも重ねて判定する
+    /// （[`require_at_statement_start`]）。`BEGIN` のスナップショットはこの変種で渡す。`From` の変換は置かず、呼び出し元が変種を名で書く。
+    Begin(&'a redb::ReadTransaction),
     /// 共有 write txn（同じ Tx の未 commit の GRANT・REVOKE・作成を含む）。
     Writer(&'a redb::WriteTransaction),
     /// `Writer` で判定し、加えて「確定済みカタログに無い名前（同じ Tx で作った関係）を文が直接参照していれば `42P01`」を課す。
@@ -598,7 +748,7 @@ impl<'a> AclSource<'a> {
     pub(crate) fn write_txn(self) -> Option<&'a redb::WriteTransaction> {
         match self {
             Self::Writer(w) | Self::WriterGuarded(w) => Some(w),
-            Self::Latest | Self::Snapshot(_) => None,
+            Self::Latest | Self::Snapshot(_) | Self::Begin(_) => None,
         }
     }
 }
@@ -634,15 +784,10 @@ impl std::fmt::Debug for AclSource<'_> {
         f.write_str(match self {
             Self::Latest => "Latest",
             Self::Snapshot(_) => "Snapshot",
+            Self::Begin(_) => "Begin",
             Self::Writer(_) => "Writer",
             Self::WriterGuarded(_) => "WriterGuarded",
         })
-    }
-}
-
-impl<'a> From<Option<&'a redb::ReadTransaction>> for AclSource<'a> {
-    fn from(v: Option<&'a redb::ReadTransaction>) -> Self {
-        v.map_or(Self::Latest, Self::Snapshot)
     }
 }
 
@@ -797,7 +942,7 @@ pub(super) fn require_expanded_relations(
     // 明示 Tx（BEGIN 時のスナップショットで解析・実行する経路）では、ACL と relation の存在確認も同じ
     // スナップショットで引く（BEGIN 後に別セッションが DROP した表を旧スナップショットで読ませない）。
     match acl_src {
-        AclSource::Snapshot(snap) => evaluate_expanded_in_txn(
+        AclSource::Snapshot(snap) | AclSource::Begin(snap) => evaluate_expanded_in_txn(
             principal,
             snap,
             tenant,
@@ -1111,7 +1256,9 @@ pub(crate) fn require_any_on_view_bodies(
     use super::view_body::require_any_on_bodies as require;
     let principal = Principal::from_session(session);
     match acl_src {
-        AclSource::Snapshot(src) => require(&principal, src, tenant, relations, expanded),
+        AclSource::Snapshot(src) | AclSource::Begin(src) => {
+            require(&principal, src, tenant, relations, expanded)
+        }
         AclSource::Writer(src) | AclSource::WriterGuarded(src) => {
             require(&principal, src, tenant, relations, expanded)
         }
@@ -1143,7 +1290,9 @@ pub(crate) fn relation_grant_absences(
     // 確定済みのカタログに実在するか（[`AclSource::WriterGuarded`] だけが絞り込む）。
     let mut committed: Option<Vec<bool>> = None;
     let grants = match acl_src {
-        AclSource::Snapshot(src) => relation_grants_in_txn(src, tenant, relations, role_id),
+        AclSource::Snapshot(src) | AclSource::Begin(src) => {
+            relation_grants_in_txn(src, tenant, relations, role_id)
+        }
         AclSource::Writer(src) => relation_grants_in_txn(src, tenant, relations, role_id),
         AclSource::WriterGuarded(src) => {
             // 同じ Tx で作った関係（確定済みに無い）は、`Latest` と同じく ACL 源に無いものとして扱う。

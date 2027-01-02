@@ -40,6 +40,7 @@ impl EngineCore {
         src: &R,
         tenant: &str,
         session: &SessionState,
+        from_begin: bool,
     ) -> Result<RegSnapshot, SqlSurfaceError> {
         let to_surface = crate::catalog::table_lookup_error;
         let mut snap = RegSnapshot::default();
@@ -53,12 +54,23 @@ impl EngineCore {
         snap.udf_names = session.udfs().lowercase_names();
         let schemas = crate::catalog::namespace::schema_names_for_tenant_in_txn(src, tenant)
             .map_err(to_surface)?;
+        // `BEGIN` の時点から作るときは、文の開始時点でも `USAGE` のある SCHEMA だけを見せる（最新は 1 つだけ開く）。
+        let latest = (from_begin
+            && crate::sql::privilege_gate::Principal::from_session(session).needs_acl_lookup())
+        .then(|| self.begin_read_txn())
+        .transpose()?;
         let mut visible = Vec::new();
         for (id, name) in &schemas {
             if crate::catalog::namespace::is_builtin_schema_name(name) {
                 continue;
             }
-            match self.check_schema_usage_for_in_txn(src, tenant, session, *id) {
+            let usage = self
+                .check_schema_usage_for_in_txn(src, tenant, session, *id)
+                .and_then(|()| match &latest {
+                    Some(l) => self.check_schema_usage_for_in_txn(l, tenant, session, *id),
+                    None => Ok(()),
+                });
+            match usage {
                 Ok(()) => {}
                 Err(SqlSurfaceError::InsufficientPrivilege) => continue,
                 Err(e) => return Err(e),
@@ -117,8 +129,10 @@ impl EngineCore {
         session: &mut SessionState,
         validated: &ValidatedConstSelect,
         writer: Option<&redb::WriteTransaction>,
+        from_begin: bool,
     ) -> Result<crate::sql::SqlOutcome, SqlSurfaceError> {
-        let mut snap = Arc::new(self.build_reg_snapshot(src, ctx.tenant_id(), session)?);
+        let mut snap =
+            Arc::new(self.build_reg_snapshot(src, ctx.tenant_id(), session, from_begin)?);
         for _ in 0..=MAX_REG_PUBLIC_PROBES {
             let scope = RegScope::enter(RegMode::Values(Arc::clone(&snap)));
             let result = self.execute_const_select_src(ctx, session, validated, writer);
@@ -155,8 +169,12 @@ impl EngineCore {
             ));
         }
         match reg_src {
-            RegSrc::Writer(w) => self.execute_with_reg_scope(w, ctx, session, validated, writer),
-            RegSrc::Snapshot(r) => self.execute_with_reg_scope(r, ctx, session, validated, writer),
+            RegSrc::Writer(w) => {
+                self.execute_with_reg_scope(w, ctx, session, validated, writer, false)
+            }
+            RegSrc::Snapshot(r) => {
+                self.execute_with_reg_scope(r, ctx, session, validated, writer, true)
+            }
             RegSrc::Committed => {
                 let rt = self
                     .storage
@@ -164,7 +182,7 @@ impl EngineCore {
                     .map_err(|_| SqlSurfaceError::Internal {
                         detail: "internal error".to_string(),
                     })?;
-                self.execute_with_reg_scope(rt.raw_txn(), ctx, session, validated, writer)
+                self.execute_with_reg_scope(rt.raw_txn(), ctx, session, validated, writer, false)
             }
         }
     }

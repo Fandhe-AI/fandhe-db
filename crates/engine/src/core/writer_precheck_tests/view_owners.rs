@@ -378,11 +378,7 @@ const READS: [(&str, Response, Response); 19] = [
         Succeeds,
     ),
     (MERGE_FROM_VIEW, Refused, Refused),
-    (
-        "SELECT nextval('sq'), n FROM d3 WHERE id IN (SELECT id FROM @)",
-        Succeeds,
-        Refused,
-    ),
+    (SEQUENCE_OVER_SUBQUERY, Succeeds, Refused),
     (SEQUENCE_FROM_VIEW, Refused, Refused),
     (COPY_TO, Succeeds, Refused),
     (LOCK_ROWS, Refused, Refused),
@@ -409,6 +405,8 @@ const MERGE_FROM_SUBQUERY: &str =
     "MERGE INTO d USING (SELECT id, n FROM @) s ON d.id = s.id WHEN MATCHED THEN UPDATE SET n = s.n";
 const LOCK_ROWS: &str = "SELECT id, n FROM @ FOR UPDATE";
 const DO_INSERT: &str = "DO $$ BEGIN INSERT INTO e (id, n) SELECT id, n FROM @; END $$";
+const SEQUENCE_OVER_SUBQUERY: &str =
+    "SELECT nextval('sq'), n FROM d3 WHERE id IN (SELECT id FROM @)";
 const DO_SEQUENCE: &str =
     "DO $$ BEGIN PERFORM nextval('sq') FROM d3 WHERE id IN (SELECT id FROM @); END $$";
 const SEQUENCE_FROM_VIEW: &str = "SELECT nextval('sq'), n FROM @";
@@ -565,12 +563,21 @@ fn bodies_in_an_explicit_transaction_are_checked_after_the_writer() {
                         true => format!("42501: {}", denied_text()),
                         false => run(&replaced_before, &[]),
                     };
+                    // 採番する読み取りは、占有を取る前に文の開始時点の定義の版も照合する。ACL を引くロールは、本文を
+                    // 所有者が読めれば、`BEGIN` の後の定義の変化で `40001`（Issue #4726）。
+                    let changed = executor == Executor::Granted
+                        && (template == DO_SEQUENCE
+                            || path == Path::Txn && template == SEQUENCE_OVER_SUBQUERY);
+                    let want = match changed {
+                        true => "40001: could not serialize access due to read/write dependencies among transactions".to_string(),
+                        false => want,
+                    };
                     let got = run(&REPLACEABLE, &REPLACED_AFTER_BEGIN);
                     if got != want {
                         wrong.push(format!("{executor:?} {path:?} {sql}: {got}, want {want}"));
                     }
                     let got = run(&REPLACEABLE, &REPLACED_AFTER_BEGIN[..1]);
-                    let want = match earlier.contains(&template) {
+                    let want = match earlier.contains(&template) || changed {
                         true => "40001",
                         false => "ok",
                     };

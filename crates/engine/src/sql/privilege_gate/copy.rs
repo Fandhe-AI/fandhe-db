@@ -117,18 +117,37 @@ pub(crate) fn require_copy_privileges(
             }
         }
     }
-    require_expanded_relations(
-        storage,
-        tenant,
-        &principal,
-        &wants,
-        resolved_tokens,
-        ParsedScope {
-            acl_src,
-            parsed_relations: &verified,
-            expanded,
-        },
-    )?;
+    let judge = |acl_src: super::read::AclSource<'_>| {
+        require_expanded_relations(
+            storage,
+            tenant,
+            &principal,
+            &wants,
+            resolved_tokens,
+            ParsedScope {
+                acl_src,
+                parsed_relations: &verified,
+                expanded,
+            },
+        )
+    };
+    judge(acl_src)?;
+    // `COPY TO` は読み取り。明示 Tx の `BEGIN` の時点で通しても、文の開始時点の状態でも通るときだけ受理する。
+    if let (CopyStatement::To(_), super::read::AclSource::Begin(begin)) = (stmt, acl_src) {
+        let referenced = super::read::recorded_relation_names(&wants)?;
+        let caller = super::read::StatementCaller {
+            tenant,
+            session,
+            tokens: resolved_tokens,
+        };
+        super::read::require_at_statement_start(
+            storage,
+            begin,
+            &referenced,
+            Some(caller),
+            |latest| judge(super::read::AclSource::Snapshot(latest)),
+        )?;
+    }
     Ok(RecordedRequirement::new(
         principal,
         tenant,

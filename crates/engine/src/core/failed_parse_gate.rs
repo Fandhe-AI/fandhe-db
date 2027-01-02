@@ -151,7 +151,7 @@ impl EngineCore {
             };
             // 成功した文の USAGE は名前の解決だけが判定するので、`BEGIN` の時点では重ねない。
             let usage = match acl_src {
-                AclSource::Snapshot(_) if failed.usage_resolved => Ok(()),
+                AclSource::Snapshot(_) | AclSource::Begin(_) if failed.usage_resolved => Ok(()),
                 _ => self.require_usage(session, tenant, &failed.tokens, acl_src),
             };
             match usage.and_then(|()| {
@@ -228,7 +228,7 @@ impl EngineCore {
         acl_src: AclSource<'_>,
     ) -> Result<(GateTargets, Option<SqlSurfaceError>), SqlSurfaceError> {
         let read_snap = match acl_src {
-            AclSource::Snapshot(snap) => Some(snap),
+            AclSource::Snapshot(snap) | AclSource::Begin(snap) => Some(snap),
             AclSource::Latest | AclSource::Writer(_) | AclSource::WriterGuarded(_) => None,
         };
         // 解析し直しは文の長さだけ時間がかかるので、前にも中断を確かめる（後は [`Self::require_any_grant`]）。
@@ -241,7 +241,9 @@ impl EngineCore {
         }
         let mut targets = match acl_src {
             // 後で解析される本体の表は、解析し直しが同じ読み取り元で集め終えている。
-            AclSource::Latest | AclSource::Snapshot(_) => gate_targets_of(&failed.tokens, direct),
+            AclSource::Latest | AclSource::Snapshot(_) | AclSource::Begin(_) => {
+                gate_targets_of(&failed.tokens, direct)
+            }
             // 共有 write txn の側は解析し直しと読み取り元が違うので、成功する文と同じくそこからも集める。
             AclSource::Writer(_) | AclSource::WriterGuarded(_) => {
                 let scope = ParsedScope {
@@ -456,7 +458,7 @@ impl EngineCore {
         }
         let ids: Vec<u64> = refs.iter().map(|(id, _)| *id).collect();
         match acl_src {
-            AclSource::Snapshot(snap) => {
+            AclSource::Snapshot(snap) | AclSource::Begin(snap) => {
                 self.check_schema_refs_in_txn(snap, tenant, session, &refs, &ids)
             }
             AclSource::Writer(w) | AclSource::WriterGuarded(w) => {

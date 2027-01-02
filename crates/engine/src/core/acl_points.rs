@@ -3,7 +3,7 @@
 //! `mask_failed_rebind`）の両方へ同じ値を渡す。解析に失敗した簡易クエリの時点もここで選ぶ。
 
 use super::{EngineCore, ParsedSql};
-use crate::sql::lexer::{Keyword, Token};
+use crate::sql::lexer::Token;
 use crate::sql::privilege_gate::read::AclSource;
 
 /// 明示 Tx の途中（占有を取る前）の読み取りの文を検証する入力。`parse_tokens_in_impl` が、両方の時点で検証に失敗した文の
@@ -47,7 +47,7 @@ impl<'a> AclPoints<'a> {
         }
         match EngineCore::acl_snapshot_for(parsed, begin) {
             Some(begin) => Self {
-                first: AclSource::Snapshot(begin),
+                first: AclSource::Begin(begin),
                 then: Some(latest),
             },
             None => latest.into(),
@@ -56,30 +56,16 @@ impl<'a> AclPoints<'a> {
 
     /// 明示 Tx（占有を取る前）の簡易クエリで、解析に失敗した文を判定する時点を字句から選ぶ。成功した場合と同じ時点にする。
     /// - 実行しない `EXPLAIN`: 最新のカタログで判定する。
-    /// - 読み取りの文（実行する `EXPLAIN ANALYZE` を含む）: `BEGIN` の時点。
-    /// - 書き込みの文: `BEGIN` の時点と、占有を取った後に判定し直す最新の状態。字句で見分けられない文もこちらにする
-    ///   （拒否が増える側）。
+    /// - それ以外: `BEGIN` の時点と、最新の状態の両方。
     pub(super) fn of_failed_simple(tokens: &[Token], begin: &'a redb::ReadTransaction) -> Self {
         let word = |t: Option<&Token>, w: &str| matches!(t, Some(Token::Ident(s)) if s.eq_ignore_ascii_case(w));
         let has = |w: &str| tokens.iter().any(|t| word(Some(t), w));
         let first = tokens.first();
-        let begin = AclSource::Snapshot(begin);
-        // `SHARE` は行ロック句（`FOR SHARE`・`FOR KEY SHARE`）。`FOR UPDATE` と同じく占有を取るので、両方の時点で判定する。
-        if !["INSERT", "UPDATE", "DELETE", "MERGE", "PLAN", "SHARE"]
-            .iter()
-            .any(|w| has(w))
-        {
-            // 2 つの綴りはどちらも文を実行する（`sql::explain_options`）。
-            let analyze = ["ANALYZE", "ANALYSE"];
-            if word(first, "EXPLAIN") && !analyze.iter().any(|w| has(w)) {
-                return AclSource::Latest.into();
-            }
-            if (word(first, "EXPLAIN") && analyze.iter().any(|w| word(tokens.get(1), w)))
-                || matches!(first, Some(Token::Keyword(Keyword::Select)))
-                || ["WITH", "DECLARE"].iter().any(|w| word(first, w))
-            {
-                return begin.into();
-            }
+        let begin = AclSource::Begin(begin);
+        // 2 つの綴りはどちらも文を実行する（`sql::explain_options`）。書き込みの句を含む `EXPLAIN` は両方の時点にする。
+        let writes = ["INSERT", "UPDATE", "DELETE", "MERGE", "PLAN", "SHARE"];
+        if word(first, "EXPLAIN") && !writes.iter().chain(&["ANALYZE", "ANALYSE"]).any(|w| has(w)) {
+            return AclSource::Latest.into();
         }
         Self {
             first: begin,
