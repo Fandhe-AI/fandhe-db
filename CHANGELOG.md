@@ -17,6 +17,9 @@
 - HTTP の接続の受信の期限（1 要求を受け取り終えるまでの期限と、切断の前の読み捨ての時間）も、TLS で平文と同じに効かせるようにした（Issue #4710・HTTP-10・WIRE-9 ポインタ。[tls-wire-connection.md](docs/design/tls-wire-connection.md)「HTTPS 表層」）。
 - SQL の接続で、認証の完了までの時間に上限を付けた（Issue #4710・WIRE-5 ポインタ。[wire-connection-model.md](docs/design/wire-connection-model.md)「現状の防御機構」）。接続の受付から最初の `ReadyForQuery` までの受信が合計で 60 秒を過ぎると、応答なしで切断する（TLS ハンドシェイクを含む。起動オプションは無い）。読み取りタイムアウト（`--read-timeout-secs`）が先に来れば、これまでどおりそちらで切れる。
   BREAKING CHANGE: 読み取りタイムアウトを 60 秒より長くした構成でも、認証の完了までは 60 秒で切れる。`handshake::handle_connection*`・`server::accept_loop*` を直接呼ぶ組み込みの利用にも効く（読み取りタイムアウトを設定していないソケットも同じ）。
+- 結果の送信中にも、トランザクションの時間の上限を効かせる（Issue #4714・SQL-31・SQL-38・WIRE-5 ポインタ。[explicit-transaction.md](docs/design/explicit-transaction.md)「5. 上限」）。
+  BREAKING CHANGE: 上限（`--max-transaction-duration-ms`。既定 20 秒）を過ぎた後に送信の待ちが必要になったら、接続を閉じる。送信に失敗した接続は閉じる（拡張クエリを含む）。
+  公開 API に、engine の `sql::writer_hold::WriterHold`（書き込みの占有を持つ間の、時間の上限の時刻を読む）と `SessionTransaction::writer_hold` を追加した。
 - 拡張クエリの `Sync` 区間の途中で `BEGIN` したトランザクションで、`SET ROLE` で切り替え中に `SAVEPOINT` を置くと `ROLLBACK TO SAVEPOINT` へ戻れないことがある不具合を直した（Issue #4354・#4713・SQL-39 ポインタ）。
 - ログインしたロールが削除された後の接続は、以後の文を固定文言の `42501` で拒否するようにした（Issue #4713・SQL-39・SQL-40・RLS-12 ポインタ。[role-privilege-model.md](docs/design/role-privilege-model.md)「Issue #4713 実装記録」）。`SET ROLE NONE`・`RESET ROLE`・`DISCARD ALL`・トランザクション制御は通る。
   BREAKING CHANGE: ロールが削除された接続は、`SELECT 1`・`SHOW`・`current_schema()` や `current_catalog` などの関数・語だけの文・`PUBLIC` の表の読み取り・中断した portal・カーソルの続き・実行中の `COPY FROM` の確定も `42501` になる（HTTP のトークンも同じ）。組み込み利用で、実在しないロール ID を束縛したセッションと、ロールに束縛して解決テナント（`SessionState::bind_resolution_tenant`）を持たないセッションの Parse・Describe も `42501` になる。

@@ -1814,7 +1814,16 @@ fn build_error_response_body(err: &HandlerError) -> Result<Vec<u8>, result_encod
 /// ErrorResponse を送出し、フレーム自体が壊れており同期を回復できない
 /// （モジュールドキュメント「エラー後の同期回復」節）場合に、有界
 /// lingering close で接続を終える。
-fn respond_error_and_close<S: WireStream>(stream: &mut S, err: &HandlerError) -> io::Result<()> {
+///
+/// 応答を書く前に `txn` を破棄する。
+fn respond_error_and_close<S: WireStream>(
+    stream: &mut S,
+    txn: Option<&mut engine::sql::transaction::SessionTransaction<'_>>,
+    err: &HandlerError,
+) -> io::Result<()> {
+    if let Some(txn) = txn {
+        txn.fail_unrecoverable();
+    }
     engine::log_stderr!(
         "wire-server: extended query rejecting message ({})",
         err.error_class().wire_code()
@@ -1896,7 +1905,7 @@ pub(crate) fn handle_parse<S: WireStream>(
         Err(FrameError::Truncated) => return Ok(LoopSignal::Closed),
         Err(e @ FrameError::Io(_)) => return Err(io_error_from_frame(e)),
         Err(e) => {
-            respond_error_and_close(stream, &HandlerError::Frame(e))?;
+            respond_error_and_close(stream, Some(txn), &HandlerError::Frame(e))?;
             return Ok(LoopSignal::Closed);
         }
     };
@@ -2118,7 +2127,7 @@ pub(crate) fn handle_describe<S: WireStream>(
         Err(FrameError::Truncated) => return Ok(LoopSignal::Closed),
         Err(e @ FrameError::Io(_)) => return Err(io_error_from_frame(e)),
         Err(e) => {
-            respond_error_and_close(stream, &HandlerError::Frame(e))?;
+            respond_error_and_close(stream, Some(txn), &HandlerError::Frame(e))?;
             return Ok(LoopSignal::Closed);
         }
     };
@@ -2468,7 +2477,7 @@ pub(crate) fn handle_bind<S: WireStream>(
         Err(FrameError::Truncated) => return Ok(LoopSignal::Closed),
         Err(e @ FrameError::Io(_)) => return Err(io_error_from_frame(e)),
         Err(e) => {
-            respond_error_and_close(stream, &HandlerError::Frame(e))?;
+            respond_error_and_close(stream, Some(txn), &HandlerError::Frame(e))?;
             return Ok(LoopSignal::Closed);
         }
     };
@@ -2803,7 +2812,7 @@ pub(crate) fn handle_execute<'e, S: WireStream>(
         Err(FrameError::Truncated) => return Ok(LoopSignal::Closed),
         Err(e @ FrameError::Io(_)) => return Err(io_error_from_frame(e)),
         Err(e) => {
-            respond_error_and_close(stream, &HandlerError::Frame(e))?;
+            respond_error_and_close(stream, Some(txn), &HandlerError::Frame(e))?;
             return Ok(LoopSignal::Closed);
         }
     };
@@ -3857,7 +3866,7 @@ pub(crate) fn handle_sync<'e, S: WireStream>(
         Err(FrameError::Truncated) => return Ok(LoopSignal::Closed),
         Err(e @ FrameError::Io(_)) => return Err(io_error_from_frame(e)),
         Err(e) => {
-            respond_error_and_close(stream, &HandlerError::Frame(e))?;
+            respond_error_and_close(stream, Some(txn), &HandlerError::Frame(e))?;
             return Ok(LoopSignal::Closed);
         }
     };
@@ -3969,7 +3978,7 @@ pub(crate) fn handle_close<S: WireStream>(
         Err(FrameError::Truncated) => return Ok(LoopSignal::Closed),
         Err(e @ FrameError::Io(_)) => return Err(io_error_from_frame(e)),
         Err(e) => {
-            respond_error_and_close(stream, &HandlerError::Frame(e))?;
+            respond_error_and_close(stream, txn.as_deref_mut(), &HandlerError::Frame(e))?;
             return Ok(LoopSignal::Closed);
         }
     };
@@ -4003,13 +4012,16 @@ pub(crate) fn handle_close<S: WireStream>(
 /// Flush（'H'）を処理する。body は厳密に空（length=4）以外を fail-closed で
 /// 拒否する（`'S'`/`'X'` と同じ扱い）。出力を flush するのみで `ReadyForQuery`
 /// は送らない（PostgreSQL の規約）。
-pub(crate) fn handle_flush<S: WireStream>(stream: &mut S) -> io::Result<LoopSignal> {
+pub(crate) fn handle_flush<S: WireStream>(
+    stream: &mut S,
+    txn: Option<&mut engine::sql::transaction::SessionTransaction<'_>>,
+) -> io::Result<LoopSignal> {
     let _body = match framing::read_length_prefixed_body(stream, 4, 4) {
         Ok(b) => b,
         Err(FrameError::Truncated) => return Ok(LoopSignal::Closed),
         Err(e @ FrameError::Io(_)) => return Err(io_error_from_frame(e)),
         Err(e) => {
-            respond_error_and_close(stream, &HandlerError::Frame(e))?;
+            respond_error_and_close(stream, txn, &HandlerError::Frame(e))?;
             return Ok(LoopSignal::Closed);
         }
     };

@@ -153,7 +153,7 @@ impl WireStream for SideBufTcp {
     }
 
     fn set_write_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
-        self.socket().set_write_timeout(timeout)
+        SideBufTcp::set_write_timeout(self, timeout)
     }
 
     fn shutdown_both(&mut self) -> io::Result<()> {

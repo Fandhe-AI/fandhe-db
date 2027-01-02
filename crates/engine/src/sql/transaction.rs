@@ -734,6 +734,8 @@ struct ActiveTxn<'e> {
     /// 最初の書き込み文が [`SessionTransaction::ensure_writer`] で取得する（Issue #2400）。
     /// 暗黙 Tx は開始時に取得するため常に `Some`。`has_writes`／dirty なら必ず `Some`。
     writer: Option<crate::storage::GatedWriteTxn>,
+    /// `writer` を持っている印。`writer` を入れる場所で必ず一緒に入れる。
+    hold: Option<crate::sql::writer_hold::WriterHoldMark>,
     /// `BEGIN` 時点の確定済み読み取りスナップショット。明示 Tx では `BEGIN` で先に開き、
     /// 暗黙 Tx では writer 取得の後に開く。writer 取得前の読み取り経路が
     /// [`SessionTransaction::read_source`] 経由で使う（Issue #2403）。`ActiveTxn` を捨てる全経路で自動的に解放される。
@@ -1261,6 +1263,8 @@ pub struct SessionTransaction<'e> {
     /// 実行中の簡易クエリ 1 通・Sync 区間の記録（無ければ `None`）。`SessionState` ではなくここに置くのは、
     /// 巻き戻しが使うセッションの写しに、終わった通の記録を残さないため。
     autocommit_block: Option<AutocommitBlock>,
+    /// [`Self::writer_hold`]。
+    writer_hold: crate::sql::writer_hold::WriterHold,
 }
 
 /// 明示の `BEGIN` を伴わない文が属する 1 通・1 区間の記録（Issue #4627）。
@@ -1300,7 +1304,13 @@ impl<'e> SessionTransaction<'e> {
             implicit_expired: false,
             advanced_rebuild: false,
             autocommit_block: None,
+            writer_hold: crate::sql::writer_hold::WriterHold::default(),
         }
+    }
+
+    /// 書き込みの占有を持つ間の、時間の上限の時刻を読む窓。このトランザクションの状態が変わるたびに追従する。
+    pub fn writer_hold(&self) -> crate::sql::writer_hold::WriterHold {
+        self.writer_hold.clone()
     }
 
     /// 簡易クエリ 1 通・Sync 区間の始まりに呼び、`session` の既定のアクセスモードを記録する。
@@ -1710,6 +1720,7 @@ impl<'e> SessionTransaction<'e> {
             TxnState::Active(active) if active.origin == TxnOrigin::Implicit => {
                 let ActiveTxn {
                     writer,
+                    hold,
                     temp,
                     matview_enqueues,
                     started_at,
@@ -1728,7 +1739,7 @@ impl<'e> SessionTransaction<'e> {
                 } = *active;
                 if started_at.elapsed() > self.limits.max_duration {
                     note_expired(writer.as_ref());
-                    drop(writer);
+                    drop((writer, hold));
                     drop((read_snapshot, registration, cursors));
                     self.advance_unless_done(storage, &written_by_tenant);
                     *session = session_at_begin;
@@ -1749,6 +1760,7 @@ impl<'e> SessionTransaction<'e> {
                     session_at_begin,
                     session,
                 );
+                drop(hold);
                 // 移すのは commit の成功後だけ（失敗時は `cursors` ごと破棄。`WITHOUT HOLD` も同じ）。
                 match &committed {
                     Ok(()) => cursors.move_held_into(&mut self.held_cursors),
@@ -1965,19 +1977,25 @@ impl<'e> SessionTransaction<'e> {
                 let snapshot_generation =
                     registration.as_ref().map_or(0, |r| r.snapshot_generation());
                 self.generation = next_generation;
+                let started_at = Instant::now();
+                let hold = write_txn.is_some().then(|| {
+                    self.writer_hold
+                        .mark(duration_end(started_at, self.limits.max_duration))
+                });
                 self.state = TxnState::Active(Box::new(ActiveTxn {
                     origin,
                     scope: ImplicitScope::Message,
                     access_mode,
                     isolation_level,
                     writer: write_txn,
+                    hold,
                     read_snapshot,
                     registration,
                     snapshot_generation,
                     read_set: crate::sql::read_set::ReadSet::default(),
                     temp: None,
                     matview_enqueues: Vec::new(),
-                    started_at: Instant::now(),
+                    started_at,
                     txn_start_micros,
                     statements: 0,
                     queried: false,
@@ -2048,6 +2066,7 @@ impl<'e> SessionTransaction<'e> {
             TxnState::Active(active) => {
                 let ActiveTxn {
                     writer,
+                    hold,
                     temp,
                     matview_enqueues,
                     started_at,
@@ -2073,7 +2092,7 @@ impl<'e> SessionTransaction<'e> {
                 if started_at.elapsed() > self.limits.max_duration {
                     note_expired(writer.as_ref());
                     // `writer` を drop（abort）し、内包する permit を解放する。
-                    drop(writer);
+                    drop((writer, hold));
                     drop((read_snapshot, registration, cursors, carried_rebuild));
                     unfinished_rebuilds.extend(written_by_tenant);
                     self.advance_unless_done(storage, &unfinished_rebuilds);
@@ -2099,6 +2118,7 @@ impl<'e> SessionTransaction<'e> {
                     session_at_begin,
                     session,
                 );
+                drop(hold);
                 // 移すのは commit の成功後だけ（失敗時は `cursors` ごと破棄。`WITHOUT HOLD` も同じ）。
                 match &committed {
                     Ok(()) => {
@@ -3654,6 +3674,7 @@ impl<'e> SessionTransaction<'e> {
                     return Ok(false);
                 };
                 active.writer = Some(w);
+                active.hold = Some(self.writer_hold.mark(until));
                 crate::interrupt::txn_deadline::arm();
                 // `SET CONSTRAINTS` を writer 取得前に受理していたら、文単位検査が読む写しを置く（Issue #4242）。
                 if active.constraint_modes != crate::constraint::ConstraintModes::default() {
@@ -5446,6 +5467,60 @@ mod tests {
             ))
             .expect("create table");
         (storage, guard)
+    }
+
+    /// writer を持つ間だけ、窓に時間の上限の時刻が見える（Issue #4714）。
+    #[test]
+    fn writer_hold_follows_the_writer() {
+        let (storage, _g) = open_test_storage("txn-4714-hold");
+        let mut session = SessionState::default();
+        let limits = TransactionLimits::default();
+        let mut txn = SessionTransaction::new(limits);
+        let hold = txn.writer_hold();
+        let begin_write = |txn: &mut SessionTransaction<'_>| {
+            assert!(hold.deadline().is_none());
+            let before = Instant::now();
+            txn.ensure_writer(&test_ctx()).expect("ensure writer");
+            let deadline = hold.deadline().expect("held");
+            assert!(deadline <= Instant::now() + limits.max_duration);
+            assert!(deadline + Duration::from_secs(10) > before + limits.max_duration);
+        };
+
+        txn.begin(&storage, &session).expect("begin");
+        begin_write(&mut txn);
+        txn.commit(&mut session).expect("commit");
+        assert!(hold.deadline().is_none());
+
+        // `ROLLBACK TO` で戻れる失敗の後も writer を持ち続ける。
+        txn.begin(&storage, &session).expect("begin");
+        begin_write(&mut txn);
+        txn.savepoint("a", &session).expect("savepoint");
+        txn.fail();
+        assert_eq!(txn.status(), TransactionStatus::Failed);
+        assert!(matches!(txn.state, TxnState::FailedRecoverable(_)));
+        assert!(hold.deadline().is_some());
+        txn.rollback_to_savepoint("a", &mut session).expect("back");
+        assert!(hold.deadline().is_some());
+        txn.rollback(&mut session).expect("rollback");
+        assert!(hold.deadline().is_none());
+
+        txn.begin(&storage, &session).expect("begin");
+        begin_write(&mut txn);
+        txn.age_for_test(limits.max_duration + Duration::from_secs(1));
+        assert!(txn.release_if_expired());
+        assert!(hold.deadline().is_none());
+        txn.rollback(&mut session).expect("rollback");
+
+        // 暗黙 Tx は開始時から持つ。
+        txn.begin_implicit(&storage, &session).expect("begin");
+        assert!(hold.deadline().is_some());
+        txn.fail();
+        assert!(hold.deadline().is_none());
+
+        txn.begin(&storage, &session).expect("begin");
+        begin_write(&mut txn);
+        drop(txn);
+        assert!(hold.deadline().is_none());
     }
 
     /// 明示 `BEGIN` は読み取りスナップショットだけを保持し writer は取らない。暗黙 Tx は

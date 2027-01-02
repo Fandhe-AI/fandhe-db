@@ -308,6 +308,7 @@ pub use sparse_cache::SparseIndexCacheStats;
 pub use hnsw_cache::{classify_ann_plan, AnnPlan, AnnShapeInput};
 pub use scalar_plan::{classify_scalar_plan, ScalarPlan, ScalarShapeInput};
 pub mod using_operation_id;
+pub mod writer_hold;
 
 /// `allowlist::ValidatedAlterTableAddColumn::column_type`（TASK-202・SQL-23。
 /// Issue #900）を外部から名前解決可能にするための再エクスポート。
