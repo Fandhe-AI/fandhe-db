@@ -3251,6 +3251,8 @@ enum ExplainReadSource<'a> {
     Committed,
     /// DDL を積んだ Tx の共有 write txn から読む。
     Writer(&'a redb::WriteTransaction),
+    /// 明示 Tx の `BEGIN` の時点のスナップショットから読む（実行する `EXPLAIN` の計画段）。
+    Snapshot(&'a redb::ReadTransaction),
 }
 
 /// 再帰 CTE の計画入力（アンカー項の結果列・基底表のスキーマ・JOIN 上限。Issue #2976）。
@@ -10446,13 +10448,18 @@ impl EngineCore {
         // 表にも掛ける。名前解決（`schema.name` → 内部キー）の後のトークン列から実参照表だけを集める
         // ため、impl 側が解決後の表名を `read_tables` へ書き出す。
         let mut read_tables: Vec<String> = Vec::new();
+        // 失敗した `EXPLAIN` がどの時点の誤りを返すかは、実行の指定で決まる（指定は `tokens` から取り除いた後なのでここで渡す）。
+        let read_point = acl_points::ReadStatementPoint {
+            snap: read_snap,
+            explain_runs: matches!(&explain_opts, Some(raw) if raw.runs_statement()),
+        };
         let parsed = self.parse_tokens_in_impl(
             tokens,
             temp,
             hits,
             ledger_mode,
             resolver,
-            read_snap,
+            read_point,
             locking.is_some().then_some(&mut read_tables),
         )?;
         let opts = match &explain_opts {
@@ -10605,9 +10612,10 @@ impl EngineCore {
         hits: &crate::sql::temp_catalog::RelationHits,
         ledger_mode: LedgerMode,
         resolver: Option<crate::sql::relation_name::SchemaResolver<'_>>,
-        read_snap: Option<&redb::ReadTransaction>,
+        read_point: acl_points::ReadStatementPoint<'_>,
         read_tables_out: Option<&mut Vec<String>>,
     ) -> Result<ParsedSql, crate::sql::allowlist::SqlSurfaceError> {
+        let read_snap = read_point.snap;
         // 各入口で正規化済みでも冪等のため、ここでも最終的な保証として適用する（Issue #1793）。
         let mut tokens = Self::normalize_row_count_clauses(tokens)?;
         crate::sql::allowlist::reject_session_value_in_definition(&tokens)?;
@@ -10750,7 +10758,7 @@ impl EngineCore {
                     || second.eq_ignore_ascii_case("UPDATE")
                     || second.eq_ignore_ascii_case("MERGE"))
             {
-                return self.parse_explain_dml(&tokens, temp, hits, ledger_mode, read_snap);
+                return self.parse_explain_dml(&tokens, temp, hits, ledger_mode, read_point);
             }
         }
 
@@ -10770,7 +10778,7 @@ impl EngineCore {
                     hits,
                     ledger_mode,
                     resolver,
-                    read_snap,
+                    read_point,
                     None,
                 )?;
                 return self.wrap_explain_insert(inner, &storage_lookup);
@@ -11435,8 +11443,16 @@ impl EngineCore {
                     self.nesting_limits,
                     ledger_mode,
                 );
+                // 実行する `EXPLAIN` の読み取りの文は、素の `SELECT` と同じく `BEGIN` の時点で検証する。
+                let runs_on_latest = |v: &crate::sql::allowlist::SessionWith| {
+                    Self::validated_runs_on_latest_catalog(v)
+                        && !(read_point.explain_runs
+                            && matches!(v, crate::sql::allowlist::SessionWith::Statement(
+                                crate::sql::allowlist::Statement::Explain(target),
+                            ) if Self::is_read_explain_target(target)))
+                };
                 if let Ok(v) = &latest {
-                    if Self::validated_runs_on_latest_catalog(v) {
+                    if runs_on_latest(v) {
                         return latest.map(Self::session_with_into_parsed);
                     }
                 }
@@ -11458,7 +11474,14 @@ impl EngineCore {
                 match (snap_validated, latest) {
                     // 最新では失敗するが BEGIN 時点では書き込み系／最新参照の文として通る場合は
                     // 最新側のエラーを返す（実行が最新カタログを見るため。fail-closed）。
-                    (Ok(v), Err(e)) if Self::validated_runs_on_latest_catalog(&v) => return Err(e),
+                    (Ok(v), Err(e)) if runs_on_latest(&v) => return Err(e),
+                    // どちらの時点でも失敗する実行しない `EXPLAIN` は、権限を判定する時点（最新）の誤りを返す。
+                    (Err(_), Err(e))
+                        if !read_point.explain_runs
+                            && matches!(tokens.first(), Some(crate::sql::lexer::Token::Ident(w)) if w.eq_ignore_ascii_case("EXPLAIN")) =>
+                    {
+                        return Err(e)
+                    }
                     (r, _) => r?,
                 }
             }
@@ -11487,6 +11510,21 @@ impl EngineCore {
             SessionWith::Statement(Statement::Explain(_)) => true,
             SessionWith::Statement(Statement::Select(s)) => s.using_plan().is_some(),
             SessionWith::Statement(_) => false,
+        }
+    }
+
+    /// 読み取りの文の `EXPLAIN` の対象か（`USING PLAN` と、投影で採番する走査は含まない）。実行の指定があれば、中の文は
+    /// 素の `SELECT` と同じ読み取り源で検証・計画・実行する。検証の入口と計画段が共有する。
+    /// 採番は直接の呼び出しだけを見る。`FROM` のある問い合わせは、関数の中の採番を受理しない。
+    fn is_read_explain_target(target: &crate::sql::allowlist::ExplainTarget) -> bool {
+        use crate::sql::allowlist::ExplainTarget;
+        match target {
+            ExplainTarget::Search(s) => s.using_plan().is_none(),
+            ExplainTarget::Scan(s) => !crate::sql::sequence_scan::scan_calls_sequence(
+                s,
+                &crate::sql::udf_call::UdfRegistry::default(),
+            ),
+            _ => true,
         }
     }
 
@@ -15822,7 +15860,7 @@ impl EngineCore {
                 }
                 let writer = Self::schema_fn_writer(txn)?;
                 self.run_with_schema_fn(ctx, s, writer, &stmt, |s| {
-                    self.read_only_in_active_txn(ctx, s, &*txn, stmt.clone())
+                    self.explain_analyze_step_in_active_txn(ctx, s, &*txn, stmt.clone())
                 })
             }),
             // Issue #2060: 計画段は中身と同じ経路（書き込み・writer を要求しない）で作る。
@@ -16482,6 +16520,35 @@ impl EngineCore {
                 self.execute_cursor_inner_query(ctx, s, inner, rows_budget, src)
             })?;
         Ok((outcome, Some(premise)))
+    }
+
+    /// 明示トランザクション内の実行する `EXPLAIN` の 1 段（計画または実行）。writer を取る前の計画段は、実行段と同じ
+    /// `BEGIN` の時点のスナップショットから作る（`USING PLAN` と、採番する走査を除く）。ほかは
+    /// [`Self::read_only_in_active_txn`] と同じ。
+    fn explain_analyze_step_in_active_txn<'e>(
+        &'e self,
+        ctx: &PolicyContext,
+        session: &mut crate::sql::mode::SessionState,
+        txn: &crate::sql::transaction::SessionTransaction<'e>,
+        stmt: crate::sql::allowlist::Statement,
+    ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
+        use crate::sql::allowlist::Statement;
+        if let Statement::Explain(target) = &stmt {
+            if Self::is_read_explain_target(target) {
+                if let crate::sql::transaction::TxnReadSource::BeginSnapshot(snap) =
+                    txn.read_source()?
+                {
+                    return self.execute_explain_from(
+                        ctx,
+                        session,
+                        target.clone(),
+                        None,
+                        ExplainReadSource::Snapshot(snap),
+                    );
+                }
+            }
+        }
+        self.read_only_in_active_txn(ctx, session, txn, stmt)
     }
 
     /// 明示トランザクション内の読み取り系文（`Active` のときのみ呼ばれる）。
@@ -18795,9 +18862,8 @@ impl EngineCore {
         Ok(crate::sql::SqlOutcome::CreateFunction { name })
     }
 
-    /// DDL を積んだ Tx の `EXPLAIN`（Issue #3550）。[`Self::execute_validated_with_dict`] と同じ実行環境の区間
-    /// （`jsonpath`・正規表現の上限・`TimeZone`）を張ってから、write txn を読み取り源にして
-    /// [`Self::execute_explain_target`] を呼ぶ。`USING PLAN` の辞書構築も同じ write txn から行う。
+    /// DDL を積んだ Tx の `EXPLAIN`（Issue #3550）。write txn を読み取り源にする。`USING PLAN` の辞書構築も同じ
+    /// write txn から行う。
     fn execute_explain_in_writer(
         &self,
         ctx: &PolicyContext,
@@ -18805,18 +18871,31 @@ impl EngineCore {
         target: crate::sql::allowlist::ExplainTarget,
         write_txn: &redb::WriteTransaction,
     ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
-        let _jsonpath_limits_scope =
-            crate::sql::jsonpath_fn::JsonPathLimitsScope::enter(self.jsonpath_limits);
-        let _regex_limits_scope = crate::sql::regex_op::RegexLimitsScope::enter(self.regex_limits);
-        let _sparsevec_limits_scope = self.sparsevec_limits_scope();
-        let _session_tz_scope = session_time_zone_scope(session);
-        self.execute_explain_target(
+        self.execute_explain_from(
             ctx,
             session,
             target,
             Some(write_txn),
             ExplainReadSource::Writer(write_txn),
         )
+    }
+
+    /// [`Self::execute_validated_with_dict`] と同じ実行環境の区間（`jsonpath`・正規表現の上限・`TimeZone`）を張ってから、
+    /// `src` を読み取り源にして [`Self::execute_explain_target`] を呼ぶ。
+    fn execute_explain_from(
+        &self,
+        ctx: &PolicyContext,
+        session: &mut crate::sql::mode::SessionState,
+        target: crate::sql::allowlist::ExplainTarget,
+        dict_txn: Option<&redb::WriteTransaction>,
+        src: ExplainReadSource<'_>,
+    ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
+        let _jsonpath_limits_scope =
+            crate::sql::jsonpath_fn::JsonPathLimitsScope::enter(self.jsonpath_limits);
+        let _regex_limits_scope = crate::sql::regex_op::RegexLimitsScope::enter(self.regex_limits);
+        let _sparsevec_limits_scope = self.sparsevec_limits_scope();
+        let _session_tz_scope = session_time_zone_scope(session);
+        self.execute_explain_target(ctx, session, target, dict_txn, src)
     }
 
     /// `Statement::Explain` の実行本体（[`Self::execute_validated_with_dict`] の `Explain` 腕と、DDL を積んだ Tx の
@@ -18832,7 +18911,7 @@ impl EngineCore {
         src: ExplainReadSource<'_>,
     ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
         let catalog_txn = match src {
-            ExplainReadSource::Committed => None,
+            ExplainReadSource::Committed | ExplainReadSource::Snapshot(_) => None,
             ExplainReadSource::Writer(w) => Some(w),
         };
         match target {
@@ -18915,12 +18994,14 @@ impl EngineCore {
             crate::sql::allowlist::ExplainTarget::Scan(validated)
                 if crate::sql::sequence_scan::scan_calls_sequence(&validated, session.udfs()) =>
             {
-                // 明示 Tx の文は `read_only_in_active_txn` が先に受けるため、確定済みの読み取りだけが来る。
+                // 採番する走査は確定済みの読み取りだけで計画する。write txn と `BEGIN` のスナップショットは受けない（fail-closed）。
                 match src {
                     ExplainReadSource::Committed => {
                         self.explain_sequence_scan(ctx, session, None, &validated)
                     }
-                    ExplainReadSource::Writer(_) => Err(crate::sql::sequence_scan::unsupported()),
+                    ExplainReadSource::Writer(_) | ExplainReadSource::Snapshot(_) => {
+                        Err(crate::sql::sequence_scan::unsupported())
+                    }
                 }
             }
             crate::sql::allowlist::ExplainTarget::Scan(validated) => {
@@ -22023,6 +22104,10 @@ impl EngineCore {
                 let schema = table_schema_in(&*read_txn, validated.table_name())?;
                 self.run_search_explain_in(ctx, validated, session, &*read_txn, &schema)
             }
+            ExplainReadSource::Snapshot(snap) => {
+                let schema = table_schema_in(snap, validated.table_name())?;
+                self.run_search_explain_in(ctx, validated, session, snap, &schema)
+            }
             ExplainReadSource::Writer(w) => {
                 let schema = table_schema_in(w, validated.table_name())?;
                 self.run_search_explain_in(ctx, validated, session, w, &schema)
@@ -22343,6 +22428,10 @@ impl EngineCore {
                 let schema = table_schema_in(&*read_txn, validated.table_name())?;
                 self.run_relational_explain_aggregate_in(validated, session, &*read_txn, &schema)
             }
+            ExplainReadSource::Snapshot(snap) => {
+                let schema = table_schema_in(snap, validated.table_name())?;
+                self.run_relational_explain_aggregate_in(validated, session, snap, &schema)
+            }
             ExplainReadSource::Writer(w) => {
                 let schema = table_schema_in(w, validated.table_name())?;
                 self.run_relational_explain_aggregate_in(validated, session, w, &schema)
@@ -22520,6 +22609,9 @@ impl EngineCore {
                 let read_txn = self.statement_read_txn()?;
                 self.run_cte_explain_in(validated, session, &*read_txn, None)
             }
+            ExplainReadSource::Snapshot(snap) => {
+                self.run_cte_explain_in(validated, session, snap, None)
+            }
             ExplainReadSource::Writer(w) => self.run_cte_explain_in(validated, session, w, Some(w)),
         }
     }
@@ -22576,9 +22668,10 @@ impl EngineCore {
             // 具体化経路・再帰 CTE（Issue #2976）。DDL を積んだ Tx（Issue #3776）は共有 write txn から
             // 本文の結果列・走査分類を導出する（確定済みスナップショットは開かない）。
             CteExplainMain::Buffered(view) => {
-                let src = match writer {
-                    Some(w) => ExplainReadSource::Writer(w),
-                    None => ExplainReadSource::Committed,
+                let src = match (writer, read_txn.snapshot()) {
+                    (Some(w), _) => ExplainReadSource::Writer(w),
+                    (None, Some(snap)) => ExplainReadSource::Snapshot(snap),
+                    (None, None) => ExplainReadSource::Committed,
                 };
                 return self.run_buffered_cte_explain(validated.source, view, session, src);
             }
@@ -22663,6 +22756,9 @@ impl EngineCore {
             ExplainReadSource::Committed => {
                 let read_txn = self.statement_read_txn()?;
                 self.run_buffered_cte_explain_in(source, view, session, &*read_txn, None)
+            }
+            ExplainReadSource::Snapshot(snap) => {
+                self.run_buffered_cte_explain_in(source, view, session, snap, None)
             }
             ExplainReadSource::Writer(w) => {
                 self.run_buffered_cte_explain_in(source, view, session, w, Some(w))
@@ -22968,6 +23064,9 @@ impl EngineCore {
                 let read_txn = self.statement_read_txn()?;
                 self.run_relational_explain_scan_in(validated, session, &*read_txn)
             }
+            ExplainReadSource::Snapshot(snap) => {
+                self.run_relational_explain_scan_in(validated, session, snap)
+            }
             ExplainReadSource::Writer(w) => {
                 self.run_relational_explain_scan_in(validated, session, w)
             }
@@ -23016,6 +23115,10 @@ impl EngineCore {
                 let read_txn = self.statement_read_txn()?;
                 let schemas = table_schemas_in(&*read_txn, &names)?;
                 self.join_explain_node(&*read_txn, &schemas, validated, session, None)?
+            }
+            ExplainReadSource::Snapshot(snap) => {
+                let schemas = table_schemas_in(snap, &names)?;
+                self.join_explain_node(snap, &schemas, validated, session, None)?
             }
             ExplainReadSource::Writer(w) => {
                 // CTE・派生表を入力にする JOIN も、slot の結果列を共有 write txn から導出する（Issue #3776）。
@@ -23223,6 +23326,10 @@ impl EngineCore {
                 let read_txn = self.statement_read_txn()?;
                 let schemas = table_schemas_in(&*read_txn, &names)?;
                 self.set_operation_explain_node(&*read_txn, &schemas, validated, session)?
+            }
+            ExplainReadSource::Snapshot(snap) => {
+                let schemas = table_schemas_in(snap, &names)?;
+                self.set_operation_explain_node(snap, &schemas, validated, session)?
             }
             ExplainReadSource::Writer(w) => {
                 let schemas = table_schemas_in(w, &names)?;
@@ -24179,7 +24286,7 @@ impl EngineCore {
             ctx.tenant_id(),
             &copy_tokens,
             &self.storage,
-            crate::sql::privilege_gate::read::AclSource::Latest,
+            crate::sql::privilege_gate::read::AclSource::Latest.into(),
         )?;
         // SQL-40・Issue #1969: 名前解決 `42P01`／`3F000` の後、CopyInResponse や走査より前に権限を判定する（検証に失敗した
         // 文の判定は上の `validate_copy_gated`）。一時表の経路は上の `begin_copy_temp` で return 済み（セッションの所有物なので対象外）。
@@ -24723,6 +24830,18 @@ impl EngineCore {
             Some(src) => src,
             None => acl_snap.into(),
         };
+        // `COPY FROM` は最新の定義で検証するので、`BEGIN` の時点の権限で判定する明示 Tx では、最新の権限も判定する
+        // （Issue #4532。失敗した検証も同じ）。
+        let both_points = !crate::sql::allowlist::is_copy_to_statement(&copy_tokens)
+            && matches!(
+                acl_src,
+                crate::sql::privilege_gate::read::AclSource::Snapshot(_)
+            );
+        let points = if both_points {
+            acl_points::AclPoints::with_latest(acl_src)
+        } else {
+            acl_src.into()
+        };
         // 読み取りの `COPY TO` は実行の読み取り源と同じ時点のカタログで検証する（Issue #2403。
         // 同時 DDL で検証と実行が食い違わない）。`COPY FROM`（書き込み）は従来どおり最新のカタログ。
         let tenant = ctx.tenant_id();
@@ -24734,14 +24853,14 @@ impl EngineCore {
                         tenant,
                         &copy_tokens,
                         &crate::catalog::ViewWriteSnapshot::over(snap),
-                        acl_src,
+                        points,
                     ),
                 crate::sql::transaction::TxnReadSource::Writer(w) => self.validate_copy_gated(
                     session,
                     tenant,
                     &copy_tokens,
                     &crate::catalog::ViewWriteSnapshot::over(w),
-                    acl_src,
+                    points,
                 ),
                 // DDL を積んだ Tx は常に writer を持つ（`read_source` の不変条件）。到達しないが、確定済みカタログを
                 // 読むと DROP 済みの表が見える fail-open になるため、`COPY FROM` 側と対称に fail-closed にする（Issue #3774）。
@@ -24751,7 +24870,7 @@ impl EngineCore {
                     })
                 }
                 crate::sql::transaction::TxnReadSource::Committed => {
-                    self.validate_copy_gated(session, tenant, &copy_tokens, &self.storage, acl_src)
+                    self.validate_copy_gated(session, tenant, &copy_tokens, &self.storage, points)
                 }
             }
         } else if txn.has_ddl() {
@@ -24763,7 +24882,7 @@ impl EngineCore {
                     tenant,
                     &copy_tokens,
                     &crate::catalog::ViewWriteSnapshot::over(w),
-                    acl_src,
+                    points,
                 ),
                 // DDL を積んだ Tx は常に writer を持つ（`read_source` の不変条件）。到達しないが fail-closed。
                 _ => Err(crate::sql::allowlist::SqlSurfaceError::Internal {
@@ -24771,7 +24890,7 @@ impl EngineCore {
                 }),
             }
         } else {
-            self.validate_copy_gated(session, tenant, &copy_tokens, &self.storage, acl_src)
+            self.validate_copy_gated(session, tenant, &copy_tokens, &self.storage, points)
         }?;
         // SQL-40・Issue #1969: 権限 `42501` は読み取り専用 Tx の `25006`・文数登録・走査より前
         // （PostgreSQL の DoCopy と同じ順序）。一時表の経路は上の `begin_copy_temp` で return 済み。
@@ -24784,6 +24903,17 @@ impl EngineCore {
             acl_src,
             &expanded,
         )?;
+        if both_points {
+            crate::sql::privilege_gate::copy::require_copy_privileges(
+                &self.storage,
+                ctx.tenant_id(),
+                session,
+                &stmt,
+                &copy_tokens,
+                crate::sql::privilege_gate::read::AclSource::Latest,
+                &expanded,
+            )?;
+        }
         // 権限の事前判定はここで止める（副作用なし。呼び出し元は固定文言の拒否を返す）。
         if stop == CopyStop::AfterPrivilegeCheck {
             return Ok(CopyStep::PrivilegesChecked);

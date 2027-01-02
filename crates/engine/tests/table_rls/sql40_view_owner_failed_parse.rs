@@ -465,7 +465,7 @@ fn usage_on_the_schema_of_the_body_is_not_required() {
 }
 
 /// 明示 Tx の解析・束縛の失敗は、そこで展開した本文の全部で判定する。最新の本文の表を所有者が読めても、`BEGIN` の時点の
-/// 本文の表を読めなければ、その本文で決まる誤りを返さない。
+/// 本文の表を読めなければ `42501`。読めるとき、実行しない `EXPLAIN` の誤りは最新の本文で決まる。
 // intentional: docs/design/create-view.md, docs/design/privilege-check-paths.md
 #[test]
 fn a_failure_is_judged_on_every_body_it_expanded() {
@@ -539,12 +539,19 @@ fn a_failure_is_judged_on_every_body_it_expanded() {
     // 最新の本文で成功する文は、`BEGIN` の時点の本文を展開しない。
     let current = all(readable);
     assert!(current.iter().all(|(_, got)| got == "ok"), "{current:#?}");
-    // 対照: 所有者が本文の表を読めれば、元の誤りがそのまま返る。誤りは `BEGIN` の時点の本文で変わる。
+    // 対照: 所有者が本文の表を読めれば、元の誤りがそのまま返る。誤りは最新の本文で変わり、`BEGIN` の時点の本文では
+    // 変わらない。
     w.owner("GRANT SELECT ON closed TO cols");
-    let kept = all(unsupported);
-    let code = |c: &str| kept.iter().filter(|(_, got)| got.starts_with(c)).count();
-    assert_eq!(code("42703|") + code("42601|"), kept.len(), "{kept:#?}");
-    assert!(code("42703|") >= 6, "{kept:#?}");
+    // 列 `n` の無い本文。
+    let missing_column = "AS SELECT id, s FROM open";
+    for (latest, expected) in [(unsupported, "42601|"), (missing_column, "42703|")] {
+        let kept = all(latest);
+        let matched = kept
+            .iter()
+            .filter(|(_, got)| got.starts_with(expected))
+            .count();
+        assert_eq!((matched, kept.len()), (18, 18), "{latest}: {kept:#?}");
+    }
 }
 
 /// DDL を積んだ Tx で `SET ROLE` した後も、ビューの本文は、その Tx で変えた所有者・権限で判定する。ほかのセッションには

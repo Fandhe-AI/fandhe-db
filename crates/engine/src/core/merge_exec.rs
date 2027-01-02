@@ -621,7 +621,16 @@ impl EngineCore {
             self.bind_merge_stmt_in_writer(session, write_txn, stmt, &[])?
         } else {
             let snap = Self::describe_snapshot(txn)?;
-            self.bind_merge_stmt_with_schemas(session, stmt, session.udfs(), &[], snap)?
+            match self.bind_merge_stmt_with_schemas(session, stmt, session.udfs(), &[], snap) {
+                Ok(v) => v,
+                // 束縛は `BEGIN` の時点の定義で行うので、その誤りは最新の権限も満たすときだけ返す（Issue #4532）。
+                Err(e) => {
+                    crate::sql::privilege_gate::writer_recheck::check_before_acquire(
+                        self.storage.db(),
+                    )?;
+                    return Err(e);
+                }
+            }
         };
 
         // 2. `RETURNING`（Issue #3356）は束縛済み（`bound.returning()`）。束縛エラーは上で返っている。

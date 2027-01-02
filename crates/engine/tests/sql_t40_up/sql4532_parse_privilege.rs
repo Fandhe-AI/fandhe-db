@@ -1773,6 +1773,92 @@ fn a_dropped_relation_is_not_reported_before_missing_privileges() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// `search_path` で解決したデータ変更 CTE の判定は、CTE の無い `DELETE` と同じ応答になる。表を 2 つ読む文は片方だけ権限が無くても
+/// `42501`、表の権限があっても SCHEMA の `USAGE` が無ければ拒否し（`search_path` の解決がその SCHEMA を飛ばすので、後ろに `public` が
+/// 無ければ `42P01`）、DDL を積んだ明示 Tx では権限によらず一様に未対応になる。列の有無は
+/// 応答に出ない。
+// intentional: docs/design/privilege-check-paths.md
+#[test]
+fn resolved_data_modifying_ctes_are_denied_like_plain_statements() {
+    let (core, _g) = world("sql4532-body-cte-two");
+    run_as_operator(
+        &core,
+        &[
+            "CREATE SCHEMA s",
+            "CREATE TABLE s.pt (id BIGINT PRIMARY KEY, k INTEGER)",
+            "CREATE TABLE s.qt (id BIGINT PRIMARY KEY, k INTEGER)",
+            "CREATE TABLE pt (id BIGINT PRIMARY KEY, k INTEGER)",
+            "CREATE TABLE qt (id BIGINT PRIMARY KEY, k INTEGER)",
+        ],
+    );
+    run_as_grantor(
+        &core,
+        &[
+            "GRANT USAGE ON SCHEMA s TO rb",
+            "GRANT USAGE ON SCHEMA s TO rd",
+            // `rb` は片方だけ、`rd` は両方、`re` は両方の権限があるが `USAGE` が無い。
+            "GRANT SELECT, DELETE ON s.pt TO rb",
+            "GRANT SELECT, DELETE ON s.pt TO rd",
+            "GRANT SELECT ON s.qt TO rd",
+            "GRANT SELECT, DELETE ON s.pt TO re",
+            "GRANT SELECT ON s.qt TO re",
+        ],
+    );
+    let block = |body: &str| format!("DO $$ DECLARE n BIGINT; BEGIN {body} END $$");
+    let filter = "k IN (SELECT k FROM qt)";
+    let cte = |column: &str| {
+        block(&format!(
+            "WITH d AS (DELETE FROM pt WHERE {filter} RETURNING {column}) SELECT count(*) INTO n FROM d;"
+        ))
+    };
+    let plain = block(&format!("DELETE FROM pt WHERE {filter};"));
+    for (role, expected) in [(2, Some("42501")), (4, None), (5, Some("42501"))] {
+        for path in ["s, public", "s"] {
+            for staged in [None, Some("CREATE TABLE s.zz (id BIGINT PRIMARY KEY)")] {
+                let mut statements = vec![plain.clone(), cte("id")];
+                if expected.is_some() {
+                    statements.push(cte("nosuch"));
+                }
+                let outcomes: Vec<String> = statements
+                    .iter()
+                    .map(|sql| {
+                        let mut session = role_session("alice", role);
+                        set_search_path(&core, &mut session, path);
+                        let mut txn = core.new_session_transaction();
+                        let mut owner = session_for("alice");
+                        owner.allow_ddl();
+                        run_as_owner(&core, &mut owner, &mut txn, "BEGIN");
+                        if let Some(ddl) = staged {
+                            run_as_owner(&core, &mut owner, &mut txn, ddl);
+                        }
+                        let out =
+                            core.execute_sql_in_txn(&ctx("alice"), &mut session, &mut txn, sql);
+                        let out = verdict(&out);
+                        if out.contains('|') {
+                            out
+                        } else {
+                            "ok".to_string()
+                        }
+                    })
+                    .collect();
+                let want = match staged {
+                    Some(_) => "0A000",
+                    None if role == 5 && path == "s" => "42P01",
+                    None => expected.unwrap_or("ok"),
+                };
+                assert!(
+                    outcomes.iter().all(|o| o.split('|').next() == Some(want)),
+                    "{role} {path} {staged:?}: {outcomes:?}"
+                );
+                assert!(
+                    outcomes.iter().all(|o| *o == outcomes[0]),
+                    "{role} {path} {staged:?}: {outcomes:?}"
+                );
+            }
+        }
+    }
+}
+
 /// `rb` の権限を、明示 Tx の `BEGIN` の時点と段を試す時点のそれぞれで付け外しするための文。
 struct Toggle {
     grant: &'static str,
@@ -1896,7 +1982,7 @@ fn failed_steps_after_begin_use_the_same_points_as_successful_ones() {
                     if allowed {
                         assert!(!got.starts_with("42501|"), "{step} {}: {got}", bad.0);
                         reported += usize::from(got != "ok");
-                    } else if got != "ok" && got != bind {
+                    } else if !(*step == "refresh" && got == "ok") && got != bind {
                         failures.push(format!(
                             "{step} {} begin={at_begin} latest={latest} {}: {got} / {bind}",
                             bad.0, toggle.revoke
@@ -1911,6 +1997,77 @@ fn failed_steps_after_begin_use_the_same_points_as_successful_ones() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     assert!(reported >= 12, "{reported}");
+}
+
+/// 明示 Tx の実行しない `EXPLAIN` は、`BEGIN` の時点と最新の両方で検証に失敗したとき、権限を判定した時点（最新）の誤りを返す。
+/// 表の列の削除・作り直し・ビューへの置き換えで、Tx の外の応答（最新の検証の誤り）と比べる。権限は `BEGIN` の時点と最新を別々に
+/// 変えて確かめる。
+// intentional: docs/design/privilege-check-paths.md
+#[test]
+fn failed_static_explain_reports_the_error_of_the_catalog_it_is_authorized_on() {
+    let join = "SELECT a.id FROM s.same AS a JOIN kb AS x ON a.id = x.id WHERE a.k = 1";
+    let statements = [
+        join.to_string(),
+        join.replace("= 1", "NOT LIKE 'x'"),
+        // どちらの時点でも失敗し、誤りの文言が表とビューで違う。
+        format!(
+            "SELECT t.id FROM ({}) AS t",
+            join.replace("a.id FROM", "a.id AS id FROM")
+        ),
+    ];
+    let changes: [&[&str]; 3] = [
+        &["ALTER TABLE s.same DROP COLUMN k"],
+        &[
+            "DROP TABLE s.same",
+            "CREATE TABLE s.same (id BIGINT PRIMARY KEY, k BOOLEAN)",
+        ],
+        &[
+            "DROP TABLE s.same",
+            "CREATE VIEW s.same AS SELECT count(*) AS id FROM s.other",
+        ],
+    ];
+    let (mut failures, mut both_failed) = (Vec::new(), 0usize);
+    for change in changes {
+        for (at_begin, latest) in [(true, true), (true, false), (false, true), (false, false)] {
+            for statement in &statements {
+                let sql = format!("EXPLAIN {statement}");
+                let (core, _g) = world("sql4532-explain-points");
+                create_point_tables(&core);
+                run_as_grantor(&core, &["GRANT SELECT ON kb TO rb"]);
+                let now = || {
+                    let mut reader = role_session("alice", 2);
+                    outcome(core.execute_sql_in_session(&ctx("alice"), &mut reader, &sql))
+                };
+                if !at_begin {
+                    run_as_grantor(&core, &[TOGGLES[0].revoke]);
+                }
+                let before = now();
+                let mut reader = role_session("alice", 2);
+                let mut txn = core.new_session_transaction();
+                let begin = core.execute_sql_in_txn(&ctx("alice"), &mut reader, &mut txn, "BEGIN");
+                assert_eq!(outcome(begin), "ok");
+                run_as_operator(&core, change);
+                let toggle = &TOGGLES[0];
+                run_as_grantor(&core, &[if latest { toggle.grant } else { toggle.revoke }]);
+                let after = now();
+                let got =
+                    outcome(core.execute_sql_in_txn(&ctx("alice"), &mut reader, &mut txn, &sql));
+                if got != after {
+                    failures.push(format!(
+                        "{change:?} begin={at_begin} latest={latest} {sql}: {got} / {after}"
+                    ));
+                }
+                both_failed += usize::from(
+                    before != after
+                        && [&before, &after]
+                            .iter()
+                            .all(|r| *r != "ok" && !r.starts_with("42501|")),
+                );
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    assert!(both_failed > 0, "no change altered a failure");
 }
 
 /// 明示 Tx の簡易クエリは、解析に失敗したときも、成功したときと同じ時点の権限で判定する。読み取りの文は `BEGIN` の時点、書き込みの文は
@@ -1952,6 +2109,30 @@ fn failed_simple_statements_in_a_transaction_use_the_same_points_as_successful_o
         (
             format!("DECLARE c CURSOR FOR {join} = 1"),
             format!("DECLARE c CURSOR FOR {join} NOT LIKE 'x'"),
+        ),
+        (
+            format!("EXPLAIN (ANALYZE) {join} = 1"),
+            format!("EXPLAIN (ANALYZE) {join} NOT LIKE 'x'"),
+        ),
+        (
+            "SELECT id FROM s.same WHERE k = 1 FOR UPDATE".to_string(),
+            "SELECT id FROM s.same WHERE k = 1 FOR UPDATE nosuch".to_string(),
+        ),
+        (
+            "SELECT id FROM s.same WHERE k = 1 FOR SHARE".to_string(),
+            "SELECT id FROM s.same WHERE k = 1 FOR SHARE nosuch".to_string(),
+        ),
+        (
+            "SELECT id FROM s.same WHERE k = 1 FOR KEY SHARE".to_string(),
+            "SELECT id FROM s.same WHERE k = 1 FOR KEY SHARE nosuch".to_string(),
+        ),
+        (
+            "UPDATE s.same SET k = 1 WHERE id = 1".to_string(),
+            "UPDATE s.same SET k = 1 WHERE id = 1 nosuch".to_string(),
+        ),
+        (
+            "DELETE FROM s.same WHERE id = 1".to_string(),
+            "DELETE FROM s.same WHERE id = 1 nosuch".to_string(),
         ),
         (
             "COPY s.same (id) TO STDOUT".to_string(),
@@ -2014,8 +2195,11 @@ fn failed_simple_statements_in_a_transaction_use_the_same_points_as_successful_o
                     assert_eq!(succeeded, "ok", "{good}");
                     failed != "ok" && !failed.starts_with("42501|")
                 };
-                // `plan` という名前は、最新のカタログで実行する文と字句で見分けられないので、両方の時点で判定する。
-                let stricter = good.contains(" plan") && failed.starts_with("42501|");
+                // `plan` という名前と、括弧で書いたオプションの `EXPLAIN` は、字句で文の種類を見分けられないので、両方の時点で判定する
+                // （どちらかで権限が無ければ `42501`）。
+                let stricter = (good.contains(" plan") || good.starts_with("EXPLAIN ("))
+                    && !(at_begin && latest)
+                    && failed.starts_with("42501|");
                 if !same && !stricter {
                     failures.push(format!(
                         "begin={at_begin} latest={latest} {} {bad}: {failed} / {succeeded}",
@@ -2026,6 +2210,62 @@ fn failed_simple_statements_in_a_transaction_use_the_same_points_as_successful_o
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// `USING PLAN` の文は、解析に失敗したときは `BEGIN` の時点と最新の両方で判定する。どちらかで権限が無ければ `42501`、両方で持てば
+/// 元の誤りになる。成功する文は最新だけを見る。
+// intentional: docs/design/privilege-check-paths.md
+#[test]
+fn failed_using_plan_statements_in_a_transaction_need_the_privilege_at_both_points() {
+    use crate::sql3743_common as plan;
+    let good = "SELECT path FROM files USING PLAN('find alpha') LIMIT 10";
+    let bad = "SELECT path FROM files USING PLAN('find alpha') LIMIT 10 nosuch";
+    for (at_begin, latest) in [(true, true), (true, false), (false, true), (false, false)] {
+        let w = plan::world_without_roles("sql4532-using-plan-points");
+        let mut operator = plan::operator("alice");
+        for sql in [plan::CREATE, "CREATE ROLE ra", "CREATE ROLE rb"] {
+            w.core
+                .execute_sql_in_session(&plan::ctx("alice"), &mut operator, sql)
+                .expect(sql);
+        }
+        let toggle = |held: bool| {
+            let sql = if held {
+                "GRANT SELECT ON files TO rb"
+            } else {
+                "REVOKE SELECT ON files FROM rb"
+            };
+            let mut owner = role_session("alice", 1);
+            owner.allow_ddl();
+            w.core
+                .execute_sql_in_session(&plan::ctx("alice"), &mut owner, sql)
+                .expect(sql);
+        };
+        let run = |sql: &str| {
+            toggle(at_begin);
+            let mut reader = role_session("alice", 2);
+            let mut txn = w.core.new_session_transaction();
+            w.core
+                .execute_sql_in_txn(&plan::ctx("alice"), &mut reader, &mut txn, "BEGIN")
+                .expect("begin");
+            toggle(latest);
+            outcome(
+                w.core
+                    .execute_sql_in_txn(&plan::ctx("alice"), &mut reader, &mut txn, sql),
+            )
+        };
+        let (succeeded, failed) = (run(good), run(bad));
+        assert_eq!(
+            succeeded.starts_with("42501|"),
+            !latest,
+            "{at_begin} {latest}: {succeeded}"
+        );
+        assert_ne!(failed, "ok");
+        assert_eq!(
+            failed.starts_with("42501|"),
+            !(at_begin && latest),
+            "{at_begin} {latest}: {failed}"
+        );
+    }
 }
 
 /// 解決し直した先の権限の拒否は、元の参照先が残っているかどうか・新しい参照先の列の型によらず同じ応答になる。

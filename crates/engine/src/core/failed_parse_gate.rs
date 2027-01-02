@@ -83,10 +83,7 @@ fn is_interrupt(e: &SqlSurfaceError) -> bool {
 
 /// 権限の判定で決まった拒否か。元の参照先などで判定し直さず、そのまま返す。
 fn is_denial(e: &SqlSurfaceError) -> bool {
-    matches!(
-        e,
-        SqlSurfaceError::RelationPermissionDenied | SqlSurfaceError::InsufficientPrivilege
-    )
+    e.wire_code() == "42501"
 }
 
 impl EngineCore {
@@ -272,7 +269,7 @@ impl EngineCore {
         tenant: &str,
         copy_tokens: &[Token],
         lookup: &impl crate::sql::allowlist::TableLookup,
-        acl_src: AclSource<'_>,
+        points: AclPoints<'_>,
     ) -> Result<(crate::sql::allowlist::CopyStatement, Vec<ExpandedView>), SqlSurfaceError> {
         let no_temp = crate::sql::temp_catalog::SessionTempCatalog::default();
         let hits = crate::sql::temp_catalog::RelationHits::default();
@@ -298,7 +295,7 @@ impl EngineCore {
                         path_error: None,
                         usage_resolved: true,
                     };
-                    self.mask_failed_statement(session, Some(tenant), failed, acl_src.into(), e)
+                    self.mask_failed_statement(session, Some(tenant), failed, points, e)
                 })?;
         Ok((stmt, hits.expanded_views()))
     }
@@ -539,6 +536,30 @@ mod tests {
             }
         }
         (core, guard)
+    }
+
+    /// 再解析の先で決まった拒否は、`42501` の誤りの種類によらず、準備した文の参照先が残っていても消えていてもそのまま返す。
+    #[test]
+    fn a_denial_decided_after_reparsing_is_not_judged_again_against_the_prepared_relations() {
+        let (core, _g) = fixture("failed-rebind-denial");
+        let owner = session(1, true);
+        let prepared = core
+            .parse_sql_prepared_with_declared_in_session(&owner, "SELECT id FROM ka", &[])
+            .expect("parse");
+        let denial = || SqlSurfaceError::RowSecurityOffRejected {
+            table: "kb".to_string(),
+        };
+        // 判定する主体は、準備した文の参照先（`ka`）の権限を持たないロール（拒否は再解析の先で決まった想定）。
+        let reader = session(2, false);
+        let judge = || {
+            core.mask_failed_rebind(&reader, &prepared, AclSource::Latest.into(), &[], denial())
+                .to_string()
+        };
+        assert_eq!(judge(), denial().to_string());
+        let ctx = PolicyContext::with_visibilities(TENANT, [Visibility::Public]).expect("tenant");
+        core.execute_sql_in_session(&ctx, &mut session(1, true), "DROP TABLE ka")
+            .expect("drop");
+        assert_eq!(judge(), denial().to_string());
     }
 
     /// 文の種類と、参照する relation。`{c}` は列、`{o}` は比較。

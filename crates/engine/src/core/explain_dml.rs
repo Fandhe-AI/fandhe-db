@@ -37,7 +37,7 @@ impl EngineCore {
         temp: &crate::sql::temp_catalog::SessionTempCatalog,
         hits: &crate::sql::temp_catalog::RelationHits,
         ledger_mode: LedgerMode,
-        read_snap: Option<&redb::ReadTransaction>,
+        read_point: super::acl_points::ReadStatementPoint<'_>,
     ) -> Result<ParsedSql, SqlSurfaceError> {
         let reject = |detail: &str| SqlSurfaceError::unsupported(detail);
         let rest = tokens
@@ -46,7 +46,7 @@ impl EngineCore {
             .to_vec();
         // 名前解決は呼び出し元で済んでいる（冪等）ため resolver は渡さない。
         let inner =
-            self.parse_tokens_in_impl(rest, temp, hits, ledger_mode, None, read_snap, None)?;
+            self.parse_tokens_in_impl(rest, temp, hits, ledger_mode, None, read_point, None)?;
         match inner {
             ParsedSql::Delete(DeleteStatement::Predicate(v)) => {
                 if super::dml_subquery_exec::where_has_subquery(v.where_predicates()) {

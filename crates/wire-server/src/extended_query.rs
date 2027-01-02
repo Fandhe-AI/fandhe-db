@@ -2972,7 +2972,7 @@ fn fetch_cursor_binding(
 /// portal の読み取り権限ゲート（最初の Execute と、中断保持分の再送の前に共通）。
 /// - 前提: `session.object_privileges_enforced()` のときだけ判定する（未束縛なら何もしない）
 /// - 同一性の照合と権限の再検査は `point`（自動コミットの共有スナップショット。Issue #4302）の 1 つの時点で行う
-/// - エラー: 同一性の不一致（`0A000`）→ 生存・USAGE・表の権限（`42P01`/`42501`）の順。
+/// - エラー: 生存・USAGE・表の権限（`42P01`/`42501`）→ 同一性の不一致（`0A000`）の順。
 ///   準備済み文が無ければ fail-closed で `42501`
 fn recheck_portal_read_gate<'e>(
     engine: &'e EngineCore,
@@ -2984,7 +2984,7 @@ fn recheck_portal_read_gate<'e>(
     if !session.object_privileges_enforced() {
         return Ok(());
     }
-    // 本文は Bind 時の定義のまま。参照先が DROP・再作成されていれば権限より先に失効させる。
+    // 本文は Bind 時の定義のまま。参照先が DROP・再作成されていれば、権限を満たす場合も失効させる。
     let parsed = match &portal.body {
         PortalBody::Parsed(parsed) => parsed,
         PortalBody::Empty => {
