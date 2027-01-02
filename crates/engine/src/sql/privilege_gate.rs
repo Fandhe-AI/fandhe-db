@@ -357,3 +357,6 @@ pub(crate) mod writer_recheck;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod statement_start_sites_tests;

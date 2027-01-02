@@ -7672,6 +7672,28 @@ impl EngineCore {
         })
     }
 
+    /// `begin` の時点で通した SCHEMA の `USAGE` を、文の開始時点の確定済みの状態でも判定する（SQL-40。
+    /// 権限を強制しないセッションは `begin` の判定だけ）。
+    pub(crate) fn check_schema_usage_at_both_points(
+        &self,
+        begin: &redb::ReadTransaction,
+        tenant_id: &str,
+        session: &crate::sql::mode::SessionState,
+        schema_id: u64,
+    ) -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
+        self.check_schema_usage_for_in_txn(begin, tenant_id, session, schema_id)?;
+        if !crate::sql::privilege_gate::Principal::from_session(session).needs_acl_lookup() {
+            return Ok(());
+        }
+        crate::sql::privilege_gate::read::require_at_statement_start(
+            &self.storage,
+            begin,
+            &[],
+            None,
+            |latest| self.check_schema_usage_for_in_txn(latest, tenant_id, session, schema_id),
+        )
+    }
+
     /// [`Self::check_schema_usage_for`] の、呼び出し側が持つ読み取りスナップショットで判定する版
     /// （`recheck_prepared_schema_usage` が生存確認と同一スナップショットで USAGE を見るために使う）。
     pub(crate) fn check_schema_usage_for_in_txn<R: crate::storage::read_source::ReadSource>(
@@ -8485,8 +8507,9 @@ impl EngineCore {
             }
             Err(e) => return e,
         }
-        let points = match acl_writer.unwrap_or_else(|| read_snap.into()) {
-            AclSource::Snapshot(begin) => acl_points::AclPoints::of_failed_simple(&tokens, begin),
+        let begin_src = || read_snap.map_or(AclSource::Latest, AclSource::Begin);
+        let points = match acl_writer.unwrap_or_else(begin_src) {
+            AclSource::Begin(begin) => acl_points::AclPoints::of_failed_simple(&tokens, begin),
             src => src.into(),
         };
         let failed = failed_parse_gate::FailedParse {
@@ -8503,7 +8526,7 @@ impl EngineCore {
 
     /// 権限ゲートの ACL の読み取り元。`acl_writer`（結線済みの `RENAME TO` を積んだ Tx の共有 write txn。
     /// `txn_ddl::renamed_acl_writer`。Issue #3782）があればそれを正とし、`Latest` へ落とさない。無ければ従来どおり
-    /// [`Self::acl_snapshot_for`]。
+    /// [`Self::acl_snapshot_for`]。`read_snap` は占有を取る前の明示 Tx の `BEGIN` のスナップショットに限る。
     fn gate_acl_source<'a>(
         parsed: &ParsedSql,
         read_snap: Option<&'a redb::ReadTransaction>,
@@ -8511,7 +8534,10 @@ impl EngineCore {
     ) -> crate::sql::privilege_gate::read::AclSource<'a> {
         match acl_writer {
             Some(src) => Self::acl_source_for(parsed, src),
-            None => Self::acl_snapshot_for(parsed, read_snap).into(),
+            None => Self::acl_snapshot_for(parsed, read_snap).map_or(
+                crate::sql::privilege_gate::read::AclSource::Latest,
+                crate::sql::privilege_gate::read::AclSource::Begin,
+            ),
         }
     }
 
@@ -8965,7 +8991,12 @@ impl EngineCore {
         read_snap: Option<&redb::ReadTransaction>,
     ) -> Result<Option<PreparedSql>, crate::sql::allowlist::SqlSurfaceError> {
         // Tx 外（重ね見を張らない入口）なので点照会の窓口は要らない。権限も `read_snap`（最新の 1 時点）で判定する。
-        let points = crate::sql::privilege_gate::read::AclSource::from(read_snap).into();
+        let points = read_snap
+            .map_or(
+                crate::sql::privilege_gate::read::AclSource::Latest,
+                crate::sql::privilege_gate::read::AclSource::Snapshot,
+            )
+            .into();
         self.refresh_prepared_src(
             session,
             prepared,
@@ -9482,7 +9513,10 @@ impl EngineCore {
                 &prepared.dummy_parsed,
                 Self::acl_source_in_txn(txn),
                 begin,
-                shared.into(),
+                shared.map_or(
+                    crate::sql::privilege_gate::read::AclSource::Latest,
+                    crate::sql::privilege_gate::read::AclSource::Snapshot,
+                ),
             ),
         )
     }
@@ -10528,11 +10562,15 @@ impl EngineCore {
         use crate::sql::allowlist::SqlSurfaceError;
         let dummy = crate::sql::params::substitute_dummy(tokens);
         let dummy = Self::normalize_row_count_clauses(dummy.clone()).unwrap_or(dummy);
+        // 名前を集めるだけで権限は判定しないので、`BEGIN` の時点かどうかを区別しない（`Snapshot` で読む）。
         let deferred = crate::sql::privilege_gate::deferred::deferred_relation_names(
             &self.storage,
             &crate::sql::temp_catalog::SessionTempCatalog::default(),
             &dummy,
-            read_snap.into(),
+            read_snap.map_or(
+                crate::sql::privilege_gate::read::AclSource::Latest,
+                crate::sql::privilege_gate::read::AclSource::Snapshot,
+            ),
         )?;
         let hits = crate::sql::temp_catalog::RelationHits::default();
         let reparsed = {
@@ -10815,11 +10853,15 @@ impl EngineCore {
         if let Some(out) = read_tables_out {
             *out = crate::sql::search_path::resolved_relation_names(&tokens);
             // 部分クエリの中の表も、実行の段と同じ解析で集める。
+            // 名前を集めるだけで権限は判定しないので、`BEGIN` の時点かどうかを区別しない（`Snapshot` で読む）。
             for name in crate::sql::privilege_gate::deferred::deferred_relation_names(
                 &self.storage,
                 temp,
                 &tokens,
-                read_snap.into(),
+                read_snap.map_or(
+                    crate::sql::privilege_gate::read::AclSource::Latest,
+                    crate::sql::privilege_gate::read::AclSource::Snapshot,
+                ),
             )? {
                 if !out.contains(&name) {
                     out.push(name);
@@ -11756,7 +11798,11 @@ impl EngineCore {
     ) -> crate::sql::privilege_gate::read::AclSource<'a> {
         use crate::sql::privilege_gate::read::AclSource;
         match src {
-            AclSource::Snapshot(s) => Self::acl_snapshot_for(parsed, Some(s)).into(),
+            AclSource::Begin(s) => {
+                Self::acl_snapshot_for(parsed, Some(s)).map_or(AclSource::Latest, AclSource::Begin)
+            }
+            AclSource::Snapshot(s) => Self::acl_snapshot_for(parsed, Some(s))
+                .map_or(AclSource::Latest, AclSource::Snapshot),
             other => other,
         }
     }
@@ -12615,13 +12661,17 @@ impl EngineCore {
             let dummy_tokens = Self::normalize_row_count_clauses(dummy_tokens)?;
             // 部分クエリの中の表は、ダミーの値を埋めた字句列から解析で集めて、最上位の解析の記録と一緒に保存する
             // （`$n` を含む字句列は単独では解析できない。一時表を参照する文はこの経路に来ない）。
+            // 名前を集めるだけで権限は判定しないので、`BEGIN` の時点かどうかを区別しない（`Snapshot` で読む）。
             deferred = crate::sql::privilege_gate::deferred::deferred_relation_names(
                 &self.storage,
                 &crate::sql::temp_catalog::SessionTempCatalog::default(),
                 &dummy_tokens,
                 path.and_then(|p| p.path_src)
                     .and_then(PathSnap::as_read)
-                    .into(),
+                    .map_or(
+                        crate::sql::privilege_gate::read::AclSource::Latest,
+                        crate::sql::privilege_gate::read::AclSource::Snapshot,
+                    ),
             );
             crate::datetime::reset_session_time_zone_read();
             let parsed = self.parse_tokens_recorded(
@@ -14878,7 +14928,7 @@ impl EngineCore {
         use crate::sql::privilege_gate::read::AclSource;
         let denied = match src {
             AclSource::Latest => self.storage.denied_function_keys(ctx.tenant_id(), role),
-            AclSource::Snapshot(s) => denied_in(s, ctx.tenant_id(), role),
+            AclSource::Snapshot(s) | AclSource::Begin(s) => denied_in(s, ctx.tenant_id(), role),
             AclSource::Writer(w) | AclSource::WriterGuarded(w) => {
                 denied_in(w, ctx.tenant_id(), role)
             }
@@ -15497,7 +15547,7 @@ impl EngineCore {
         let target = match txn.read_source()? {
             TxnReadSource::BeginSnapshot(snap) => {
                 crate::sql::set_constraints::resolve_target(snap, session, tenant, v, &|id| {
-                    self.check_schema_usage_for_in_txn(snap, tenant, session, id)
+                    self.check_schema_usage_at_both_points(snap, tenant, session, id)
                 })?
             }
             TxnReadSource::Writer(w) => {
@@ -17215,7 +17265,10 @@ impl EngineCore {
                     &prepared.dummy_parsed,
                     Self::acl_source_in_txn(txn),
                     begin_snap,
-                    src.filter(|_| !reads_begin).into(),
+                    src.filter(|_| !reads_begin).map_or(
+                        crate::sql::privilege_gate::read::AclSource::Latest,
+                        crate::sql::privilege_gate::read::AclSource::Snapshot,
+                    ),
                 ),
             )?;
             let prepared = refreshed.as_ref().unwrap_or(prepared);
@@ -17256,7 +17309,10 @@ impl EngineCore {
                     &prepared.dummy_parsed,
                     Self::acl_source_in_txn(txn),
                     begin_snap,
-                    if reads_begin { extra } else { src }.into(),
+                    if reads_begin { extra } else { src }.map_or(
+                        crate::sql::privilege_gate::read::AclSource::Latest,
+                        crate::sql::privilege_gate::read::AclSource::Snapshot,
+                    ),
                 ),
                 || Ok(&prepared.dummy_parsed),
             )?;
@@ -25028,15 +25084,16 @@ impl EngineCore {
         // 結線済みの `RENAME TO` を積んだ Tx は write txn を読む（改名後の ACL・所有者。Issue #3782）。
         let acl_src = match txn_ddl::acl_source_for_txn(txn) {
             Some(src) => src,
-            None => acl_snap.into(),
+            None => acl_snap.map_or(
+                crate::sql::privilege_gate::read::AclSource::Latest,
+                crate::sql::privilege_gate::read::AclSource::Begin,
+            ),
         };
-        // `COPY FROM` は最新の定義で検証するので、`BEGIN` の時点の権限で判定する明示 Tx では、最新の権限も判定する
-        // （Issue #4532。失敗した検証も同じ）。
-        let both_points = !crate::sql::allowlist::is_copy_to_statement(&copy_tokens)
-            && matches!(
-                acl_src,
-                crate::sql::privilege_gate::read::AclSource::Snapshot(_)
-            );
+        // `BEGIN` の時点の権限で判定する明示 Tx では、最新の権限も判定する（SQL-40。失敗した検証も同じ）。
+        let both_points = matches!(
+            acl_src,
+            crate::sql::privilege_gate::read::AclSource::Begin(_)
+        );
         let points = if both_points {
             acl_points::AclPoints::with_latest(acl_src)
         } else {
@@ -25103,7 +25160,8 @@ impl EngineCore {
             acl_src,
             &expanded,
         )?;
-        if both_points {
+        // `COPY TO` は直前の呼び出しが最新の状態まで判定している。
+        if both_points && matches!(stmt, crate::sql::allowlist::CopyStatement::From(_)) {
             crate::sql::privilege_gate::copy::require_copy_privileges(
                 &self.storage,
                 ctx.tenant_id(),

@@ -2,7 +2,7 @@
 //! ポインタ: SQL-40。設計記録は `docs/design/schema-tenant-namespace.md`「同じ名前の作り直し（Issue #3576）」）。
 //!
 //! 明示トランザクションで、`BEGIN` の後に別の接続が SELECT の取り消し → 削除 → 同名の作成 → 付与を行うと、
-//! Describe(S)・Bind・作り直す前に Bind した portal の Execute は `0A000` で拒否され、列・行は返らず後続は
+//! Describe(S)・Bind・作り直す前に Bind した portal の Execute は `40001` で拒否され、列・行は返らず後続は
 //! `25P02` になる。自動コミットでは、Parse の後に別の列の構成で作り直された表を、Bind の時点の判定と同じ表の
 //! 列だけで返す。Bind の内側の競合（判定の後・列の導出の前の DDL）は wire 越しに決定的に起こせないため、
 //! engine の単体テスト（`recreated_table_identity_tests`）が wire と同じ呼び出し順で固定する。
@@ -87,7 +87,7 @@ fn recreate_w(core: &EngineCore, ty: &str, grant: bool) {
 }
 
 // intentional: docs/design/schema-tenant-namespace.md
-// 根拠の節: 同じ名前の作り直し（Issue #3576）。作り直された表は別の表として固定文言の 0A000 で拒否する
+// 根拠の節: 同じ名前の作り直し（Issue #3576）。明示 Tx の `BEGIN` の後の作り直しは 40001（Issue #4726）
 #[test]
 fn wire_explicit_txn_rejects_table_recreated_after_begin() {
     let (addr, _guard, core) = serve("wire-recreated-explicit");
@@ -102,7 +102,7 @@ fn wire_explicit_txn_rejects_table_recreated_after_begin() {
     recreate_w(&core, "DOUBLE PRECISION", true);
 
     let described = describe_named(&mut a, "stmt");
-    expect_error_at("describe", &described, b"EZ", "0A000");
+    expect_error_at("describe", &described, b"EZ", "40001");
     // 失敗した Tx の後続は 25P02。
     let after = execute_portal(&mut a, "old");
     expect_error_at("execute after abort", &after, b"EZ", "25P02");
@@ -119,7 +119,7 @@ fn wire_explicit_txn_rejects_table_recreated_after_begin() {
     );
     recreate_w(&core, "DOUBLE PRECISION", true);
     let executed = execute_portal(&mut a, "old");
-    expect_error_at("execute", &executed, b"EZ", "0A000");
+    expect_error_at("execute", &executed, b"EZ", "40001");
     let _ = simple(&mut a, "ROLLBACK");
 
     // Bind も拒否し、BindComplete を返さない。
@@ -129,13 +129,13 @@ fn wire_explicit_txn_rejects_table_recreated_after_begin() {
     assert_eq!(kinds(&parse_named(&mut a, "stmt", SQL)), b"1Z".to_vec());
     recreate_w(&core, "DOUBLE PRECISION", true);
     let bound = bind_named_portal(&mut a, "p", "stmt");
-    expect_error_at("bind", &bound, b"EZ", "0A000");
+    expect_error_at("bind", &bound, b"EZ", "40001");
     let _ = simple(&mut a, "ROLLBACK");
 }
 
 /// 陰性対照: 作り直しが無い場合と行の書き込みだけの場合は、行と CommandComplete を返す。
 // intentional: docs/design/schema-tenant-namespace.md
-// 根拠の節: 同じ名前の作り直し（Issue #3576）。作り直された表は別の表として固定文言の 0A000 で拒否する
+// 根拠の節: 同じ名前の作り直し（Issue #3576）。明示 Tx の `BEGIN` の後の作り直しは 40001（Issue #4726）
 #[test]
 fn wire_explicit_txn_without_recreation_returns_rows() {
     let (addr, _guard, core) = serve("wire-recreated-control");
@@ -160,7 +160,7 @@ fn wire_explicit_txn_without_recreation_returns_rows() {
 /// 自動コミット: Parse の後に別の列の型で作り直された表は、付与があれば新しい表の列で通り、付与が無ければ
 /// `42501` で RowDescription を返さない。
 // intentional: docs/design/schema-tenant-namespace.md
-// 根拠の節: 同じ名前の作り直し（Issue #3576）。作り直された表は別の表として固定文言の 0A000 で拒否する
+// 根拠の節: 同じ名前の作り直し（Issue #3576）。明示 Tx の `BEGIN` の後の作り直しは 40001（Issue #4726）
 #[test]
 fn wire_autocommit_describe_follows_the_checked_table() {
     let (addr, _guard, core) = serve("wire-recreated-auto-grant");
@@ -187,7 +187,7 @@ fn wire_autocommit_describe_follows_the_checked_table() {
 
 /// 行ロック句つき SELECT も作り直しを拒否する。権限は SELECT に加えて UPDATE を付け直す。
 // intentional: docs/design/schema-tenant-namespace.md
-// 根拠の節: 同じ名前の作り直し（Issue #3576）。作り直された表は別の表として固定文言の 0A000 で拒否する
+// 根拠の節: 同じ名前の作り直し（Issue #3576）。明示 Tx の `BEGIN` の後の作り直しは 40001（Issue #4726）
 #[test]
 fn wire_explicit_txn_rejects_recreated_table_for_locking_select() {
     for (label, sql) in [
@@ -215,15 +215,15 @@ fn wire_explicit_txn_rejects_recreated_table_for_locking_select() {
                 "bind" => bind_named_portal(&mut a, "p", "stmt"),
                 _ => execute_portal(&mut a, "old"),
             };
-            expect_error_at(step, &replies, b"EZ", "0A000");
+            expect_error_at(step, &replies, b"EZ", "40001");
             let _ = simple(&mut a, "ROLLBACK");
         }
     }
 }
 
-/// Bind の結果形式の指定が列数と合わなくても、作り直しの検出（0A000）が先に返る。
+/// Bind の結果形式の指定が列数と合わなくても、作り直しの検出（40001）が先に返る。
 // intentional: docs/design/schema-tenant-namespace.md
-// 根拠の節: 同じ名前の作り直し（Issue #3576）。作り直された表は別の表として固定文言の 0A000 で拒否する
+// 根拠の節: 同じ名前の作り直し（Issue #3576）。明示 Tx の `BEGIN` の後の作り直しは 40001（Issue #4726）
 #[test]
 fn wire_bind_reports_recreation_before_result_format_errors() {
     let (addr, _guard, core) = serve("wire-recreated-bind-formats");
@@ -241,7 +241,7 @@ fn wire_bind_reports_recreation_before_result_format_errors() {
     send_length_prefixed_message(&mut a, b'B', &body);
     send_length_prefixed_message(&mut a, b'S', &[]);
     let replies = read_until_ready(&mut a);
-    expect_error_at("bind formats", &replies, b"EZ", "0A000");
+    expect_error_at("bind formats", &replies, b"EZ", "40001");
     let _ = simple(&mut a, "ROLLBACK");
 }
 
@@ -266,4 +266,26 @@ fn wire_autocommit_column_type_change_after_bind_is_rejected_at_execute() {
     bind_then_flush(&mut a, "p", "stmt");
     recreate_w(&core, "BIGINT", true);
     assert_eq!(kinds(&execute_portal(&mut a, "p")), b"DCZ".to_vec());
+}
+
+/// 明示 Tx の読み取りは、`BEGIN` の後に取り消された権限では通らない（簡易クエリと拡張クエリ。Issue #4726）。
+// intentional: docs/design/privilege-check-paths.md
+#[test]
+fn wire_explicit_txn_requires_the_privileges_committed_at_statement_start() {
+    let (addr, _guard, core) = serve("wire-txn-read-privilege-time");
+    let mut a = authenticate_to_ready_for_query(addr, "alice", "pw-alice");
+    let mut owner = bound_session(OWNER, true);
+    for extended in [false, true] {
+        setup(&core, TENANT, &mut owner, "GRANT SELECT ON w TO alice");
+        assert_eq!(kinds(&simple(&mut a, "BEGIN")), b"CZ".to_vec(), "begin");
+        assert_eq!(kinds(&simple(&mut a, SQL)), b"TDCZ".to_vec(), "before");
+        setup(&core, TENANT, &mut owner, "REVOKE SELECT ON w FROM alice");
+        if extended {
+            let parsed = parse_named(&mut a, "", SQL);
+            expect_error_at("parse", &parsed, b"EZ", "42501");
+        } else {
+            expect_error_at("query", &simple(&mut a, SQL), b"EZ", "42501");
+        }
+        let _ = simple(&mut a, "ROLLBACK");
+    }
 }

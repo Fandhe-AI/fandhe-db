@@ -25,6 +25,8 @@ use crate::policy::PolicyContext;
 use crate::recovery::required_op_id::LedgerMode;
 use crate::sql::allowlist::{DeleteStatement, SqlSurfaceError, Statement, ValidatedUpdateForm};
 use crate::sql::mode::SessionState;
+use crate::sql::privilege_gate::read::identity_lookup_error;
+use crate::sql::privilege_gate::Principal;
 use crate::sql::temp_catalog::{SessionTempCatalog, TempRelationId};
 use crate::sql::temp_rows::TempRowStore;
 use crate::sql::transaction::SessionTransaction;
@@ -1042,7 +1044,15 @@ impl EngineCore {
         parsed: &ParsedSql,
         acl_snap: Option<&redb::ReadTransaction>,
     ) -> Result<(), SqlSurfaceError> {
-        self.require_prepared_read_privileges_src(session, prepared, parsed, acl_snap.into())
+        self.require_prepared_read_privileges_src(
+            session,
+            prepared,
+            parsed,
+            acl_snap.map_or(
+                crate::sql::privilege_gate::read::AclSource::Latest,
+                crate::sql::privilege_gate::read::AclSource::Snapshot,
+            ),
+        )
     }
 
     /// 3 状態版。`Writer` は共有 write txn の ACL だけで判定する（確定済みとの AND にしない。Issue #4040）。
@@ -1081,7 +1091,7 @@ impl EngineCore {
         // SQL-40・Issue #1969: `COPY` は Parse・Bind・Describe でも判定する（権限の無い主体に列の型情報を
         // 返さない）。Execute は `begin_copy*` が判定する。
         if let ParsedSql::Copy(vc) = parsed {
-            return crate::sql::privilege_gate::copy::require_copy_privileges(
+            return crate::sql::privilege_gate::copy::require_copy_privileges_at_point(
                 &self.storage,
                 tenant,
                 session,
@@ -1809,11 +1819,11 @@ impl EngineCore {
     ) -> Result<(), SqlSurfaceError> {
         // Issue #4354: 中断した portal の続きの前にもここを通る。削除された現在ロールには残りの行も返さない。
         self.require_switched_role_in_txn(parsed, session, txn)?;
-        let current = self.relation_identity_at(session, txn, prepared, point);
         // 権限を同一性より先に判定する。満たさない主体の応答は、参照先の状態（変わったか、同一性が取れないか）によらない
-        // （Issue #4532）。同一性を取る誤りも、権限を判定してから返す。
+        // （Issue #4532）。
         self.recheck_prepared_read_privileges_in_txn_at(session, txn, prepared, parsed, point)?;
-        if !current?.matches_for_execute(expected) {
+        let current = self.relation_identity_at(session, txn, prepared, point)?;
+        if !current.matches_for_execute(expected) {
             return Err(relations_changed_error());
         }
         Ok(())
@@ -1863,7 +1873,15 @@ impl EngineCore {
         };
         // Bind と同じ規則（`check_prepared_acl_by_point`）で、時点ごとに生存 → USAGE → 表の権限を判定し直す
         // （Bind 後の `REVOKE USAGE` も反映する）。
-        let points = AclPoints::of_statement(&prepared.dummy_parsed, writer, begin, latest.into());
+        let points = AclPoints::of_statement(
+            &prepared.dummy_parsed,
+            writer,
+            begin,
+            latest.map_or(
+                crate::sql::privilege_gate::read::AclSource::Latest,
+                crate::sql::privilege_gate::read::AclSource::Snapshot,
+            ),
+        );
         self.check_prepared_acl_by_point(session, prepared, points, || Ok(parsed))
             .map(|_| ())
     }
@@ -2072,7 +2090,10 @@ impl EngineCore {
                 &prepared.dummy_parsed,
                 Self::acl_source_in_txn(txn),
                 Self::describe_snapshot(txn)?,
-                point.snapshot_for(txn).into(),
+                point.snapshot_for(txn).map_or(
+                    crate::sql::privilege_gate::read::AclSource::Latest,
+                    crate::sql::privilege_gate::read::AclSource::Snapshot,
+                ),
             );
             for acl_src in points.iter() {
                 self.require_token_schema_usage(session, &prepared.tokens, acl_src)?;
@@ -2107,15 +2128,55 @@ impl EngineCore {
             // いれば拒否する。最新の判定は最新の表に付いた権限を見るため、`BEGIN` 時点の表の権限の取り消し
             // （Issue #3561）を作り直しで覆い隠せてしまう（Issue #3576）。判定をすべて通した後に置くので、
             // 権限の無い主体には従来どおり `42501`・`42P01` が先に返る。
-            if let (Src::Snapshot(begin), Src::Snapshot(latest)) = (first, then) {
+            if let (Src::Begin(begin), Src::Snapshot(latest)) = (first, then) {
                 use crate::sql::privilege_gate::read::{classify, ReadRequirement};
-                if matches!(
-                    classify(judged_sql(parsed.borrow())),
-                    ReadRequirement::Select
-                        | ReadRequirement::SelectPrecise
-                        | ReadRequirement::SelectForUpdate
-                ) {
-                    Self::check_relations_not_recreated(prepared, begin, latest)?;
+                let judged = judged_sql(parsed.borrow());
+                // `COPY TO` は読み取りの文の分類の外にあるので別に拾う。ACL を引かない主体の `COPY TO` は照合しない。
+                let copy_target = match judged {
+                    ParsedSql::Copy(vc) => match vc.statement() {
+                        crate::sql::allowlist::CopyStatement::To(v)
+                            if Principal::from_session(session).needs_acl_lookup() =>
+                        {
+                            Some(v.inner.table_name().to_string())
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if copy_target.is_some()
+                    || matches!(
+                        classify(judged),
+                        ReadRequirement::Select
+                            | ReadRequirement::SelectPrecise
+                            | ReadRequirement::SelectForUpdate
+                    )
+                {
+                    let mut names = prepared_relation_names(prepared)?;
+                    names.extend(copy_target.filter(|t| !names.contains(t)));
+                    crate::sql::privilege_gate::read::require_unchanged_definitions(
+                        begin,
+                        latest,
+                        &names,
+                        crate::sql::privilege_gate::read::StatementCaller {
+                            // テナントは `EXECUTE` の照会にだけ使う（ACL を引かない主体は照会しない）。
+                            tenant: session
+                                .resolution_tenant()
+                                .or((!Principal::from_session(session).needs_acl_lookup())
+                                    .then_some(""))
+                                .ok_or(SqlSurfaceError::InsufficientPrivilege)?,
+                            session,
+                            tokens: &prepared.tokens,
+                        },
+                    )
+                    .map_err(|e| match e {
+                        // ACL を引かない主体（運用者・初期ロール）は、同一性の変化の応答のまま。
+                        SqlSurfaceError::SerializationFailure
+                            if !Principal::from_session(session).needs_acl_lookup() =>
+                        {
+                            relations_changed_error()
+                        }
+                        other => other,
+                    })?;
                 }
             } else if session.object_privileges_enforced() {
                 // 判定の対象の主体には、開いた最新のスナップショットが必ず渡る。渡らなければ照合できないので拒否する。
@@ -2123,41 +2184,6 @@ impl EngineCore {
             }
         }
         Ok(parsed)
-    }
-
-    /// `begin` で在った relation（表・ビュー・matview）が `latest` で別の種別・別の定義の版になっていれば
-    /// `0A000`。`latest` で不在（`DROP`）の relation は従来の判定（`42P01` など）に任せる。版の読み取りの失敗・
-    /// 件数の超過は `Err`（「変化なし」に倒さない）。
-    fn check_relations_not_recreated(
-        prepared: &super::PreparedSql,
-        begin: &redb::ReadTransaction,
-        latest: &redb::ReadTransaction,
-    ) -> Result<(), SqlSurfaceError> {
-        use crate::catalog::privilege::{
-            relation_identity_closure_with_revisions_in_txn as closure, RelationIdentity,
-        };
-        let names = prepared_relation_names(prepared)?;
-        let (begin_ids, begin_revs) = closure(begin, &names).map_err(identity_lookup_error)?;
-        let (latest_ids, latest_revs) = closure(latest, &names).map_err(identity_lookup_error)?;
-        for ((name, b), (_, b_rev)) in begin_ids.iter().zip(&begin_revs) {
-            if matches!(b, RelationIdentity::Missing) {
-                continue;
-            }
-            let Some(pos) = latest_ids.iter().position(|(n, _)| n == name) else {
-                continue;
-            };
-            let (Some((_, l)), Some((_, l_rev))) = (latest_ids.get(pos), latest_revs.get(pos))
-            else {
-                return Err(relations_changed_error());
-            };
-            if matches!(l, RelationIdentity::Missing) {
-                continue;
-            }
-            if std::mem::discriminant(b) != std::mem::discriminant(l) || b_rev != l_rev {
-                return Err(relations_changed_error());
-            }
-        }
-        Ok(())
     }
 
     /// USAGE 再検査の本体。生存確認と全参照先の USAGE 判定を、`snap`（`None` なら参照先がある場合だけ
@@ -2304,7 +2330,10 @@ impl EngineCore {
                         &prepared.dummy_parsed,
                         acl_src,
                         begin,
-                        shared.into(),
+                        shared.map_or(
+                            crate::sql::privilege_gate::read::AclSource::Latest,
+                            crate::sql::privilege_gate::read::AclSource::Snapshot,
+                        ),
                     );
                     self.refresh_prepared_src(session, prepared, path_src, overlay_probe, points)?
                 } else {
@@ -2333,8 +2362,15 @@ impl EngineCore {
                     }
                     opened => opened,
                 };
-                let points =
-                    AclPoints::of_statement(&prepared.dummy_parsed, acl_src, begin, latest.into());
+                let points = AclPoints::of_statement(
+                    &prepared.dummy_parsed,
+                    acl_src,
+                    begin,
+                    latest.map_or(
+                        crate::sql::privilege_gate::read::AclSource::Latest,
+                        crate::sql::privilege_gate::read::AclSource::Snapshot,
+                    ),
+                );
                 // 時点ごとに生存 → USAGE → 束縛 → 表の権限（Issue #2234・K12・SQL-40。Parse 後の `REVOKE` を反映する）。
                 // 束縛の失敗も同じ時点で判定する。再 parse が準備のときと違う本文を展開したら、その定義を文と一緒に運び、
                 // ここと実行の直前で判定する。
@@ -2960,17 +2996,6 @@ fn prepared_relation_names(prepared: &super::PreparedSql) -> Result<Vec<String>,
         }
     }
     Ok(names)
-}
-
-/// 同一性の取得（[`EngineCore::prepared_relation_identity_in_txn`]）で起きたカタログエラーの写像。定義の合計・
-/// 件数の上限超過は他の件数上限と同じ `54000`（内部エラーにしない）、それ以外は表の照会と同じ写像。
-fn identity_lookup_error(e: crate::catalog::CatalogError) -> SqlSurfaceError {
-    match e {
-        crate::catalog::CatalogError::ViewLimitExceeded(_) => {
-            SqlSurfaceError::payload_too_large("referenced relation definitions exceed the limit")
-        }
-        other => crate::catalog::table_lookup_error(other),
-    }
 }
 
 #[cfg(test)]

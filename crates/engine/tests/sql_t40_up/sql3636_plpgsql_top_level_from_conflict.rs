@@ -249,8 +249,8 @@ fn mixed_readable_clash_columns_get_42702() {
     assert_eq!(err.wire_code(), "42702");
 }
 
-/// 衝突検査が読む最新スキーマにだけ存在する列（BEGIN 後に別セッションが追加）は、付与を持つ主体には `42702`
-/// （スキーマは最新、ACL はスナップショット。開示は C5(c) の範囲）。衝突しない名前は成功する。
+/// `BEGIN` の後に列が追加された表を読む文は `40001`（Issue #4726）。取り直した Tx では、付与を持つ主体に
+/// 衝突する名前が `42702`、衝突しない名前は成功する。
 #[test]
 fn column_added_after_begin_conflicts_for_grant_holder() {
     let w = world("sql3636-snapshot", &[]);
@@ -274,14 +274,23 @@ fn column_added_after_begin_conflicts_for_grant_holder() {
         let q = format!(
             "DO $$DECLARE {var} INTEGER := 1; v INTEGER; BEGIN v := 1 FROM t WHERE n >= {var}; END$$"
         );
-        w.core
+        let obs = w
+            .core
             .execute_sql_in_txn(&ctx("alice"), &mut rc, &mut txn, &q)
             .map(|_| ())
-            .map_err(|e| (e.wire_code(), format!("{e}")))
+            .map_err(|e| (e.wire_code(), format!("{e}")));
+        // 次の観測のために Tx を取り直す（`ALTER` の後の `BEGIN`）。
+        for sql in ["ROLLBACK", "BEGIN"] {
+            w.core
+                .execute_sql_in_txn(&ctx("alice"), &mut rc, &mut txn, sql)
+                .expect(sql);
+        }
+        obs
     };
-    // 衝突側は失敗すると Tx が中断するため、衝突しない側を先に流す。
+    let stale = probe("k");
     let plain = probe("k");
     let clash = probe("p");
+    assert_eq!(stale.map_err(|e| e.0), Err("40001"));
     assert_eq!(plain, Ok(()));
     assert_eq!(clash.map_err(|e| e.0), Err("42702"));
 }

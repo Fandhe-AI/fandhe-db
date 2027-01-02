@@ -5295,6 +5295,13 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: `tests/wire4710_message_grace.rs`・`tests/wire4710_receive_deadline.rs`（時間に依存するので単独）と、`frame_receive` の単体試験。
 - 記録先: [explicit-transaction.md](explicit-transaction.md)「5. 上限」。
 
+## Issue #4662: 値の語を持つビュー本文と、定数式の引用付きの語（SQL-37 ポインタ）
+
+- 裸の日時の語を値として読むビュー・matview の本文は、作成の時点で `42601`（`sql/allowlist.rs`）。保存形は変えない。
+- 定数式の引用付きのセッション情報の語は名前（`sql/const_expr.rs`）。
+- 裸の語の固定試験（`sql4636_bare_time_words.rs`）は、時刻で変わる値だけを置き換えて比べる。
+- 設計記録: [datetime-scalar-functions.md](datetime-scalar-functions.md)「実装記録（#4662）」。
+
 ## Issue #4669: GIN 索引を分けて作る（TABLE-17・INDEX-8 ポインタ）
 
 - 文の中で作れない GIN 索引は、書き込みとは別の commit で分けて作る（`gin_index/split.rs`・`constraint/rebuild.rs`）。
@@ -5307,9 +5314,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 検証: `sql4584_view_lateral_dependencies`（依存先の過不足を `DROP TABLE` で固定）・`core/view_missing_dependency_tests`（欠けた依存先の応答。所有者の有無と権限の無いロール）。
 - 設計: [lateral-derived-table.md](lateral-derived-table.md)「Issue #4584 追記」。
 
-## Issue #4662: 値の語を持つビュー本文と、定数式の引用付きの語（SQL-37 ポインタ）
+## Issue #4726: 明示 Tx の読み取りの権限の時点（SQL-39・SQL-40・RLS-12 ポインタ）
 
-- 裸の日時の語を値として読むビュー・matview の本文は、作成の時点で `42601`（`sql/allowlist.rs`）。保存形は変えない。
-- 定数式の引用付きのセッション情報の語は名前（`sql/const_expr.rs`）。
-- 裸の語の固定試験（`sql4636_bare_time_words.rs`）は、時刻で変わる値だけを置き換えて比べる。
-- 設計記録: [datetime-scalar-functions.md](datetime-scalar-functions.md)「実装記録（#4662）」。
+- 占有を取る前の明示 Tx の読み取りは、`BEGIN` の時点と文の開始時点の両方の権限を満たすときだけ通す。`BEGIN` の後に参照先の定義が変わっていれば `40001`。
+- 定義の版の照合は ACL を引く主体だけ。運用者・初期ロールの、表の削除・定義の変更への応答は変えない。
+- 公開 API・依存・`unsafe`・保存形式の変更なし。行ポリシーの時点は #4733。
+- 記録先: [privilege-check-paths.md](privilege-check-paths.md)「拡張クエリの Parse の権限の順番」の「占有を取る前の明示 Tx の読み取り」。

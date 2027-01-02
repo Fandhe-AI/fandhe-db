@@ -438,6 +438,7 @@ mod sql45_update_set_expr;
 mod sql45_update_set_expr_resend;
 mod sql4608_case_default_name;
 mod sql4622_grouped_window_params;
+mod sql4726_txn_read_privilege_time;
 mod sql49_upsert_add_concurrency;
 mod sql50_insert_default_values;
 mod sql50_update_delete_params;

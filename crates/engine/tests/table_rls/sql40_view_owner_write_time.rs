@@ -443,8 +443,8 @@ fn the_body_expanded_at_bind_is_judged_at_execute() {
     }
 }
 
-/// 明示トランザクションの読み取りは、簡易クエリなら行と同じ `BEGIN` の時点の状態で、拡張クエリなら最新の状態でも判定する。
-/// 書き込みは、どちらも最新の状態で判定する。
+/// 明示トランザクションの読み取りは、簡易クエリでも拡張クエリでも、`BEGIN` の時点に加えて最新の状態でも判定する。
+/// 書き込みは最新の状態で判定する。
 // intentional: docs/design/privilege-check-paths.md
 #[test]
 fn a_transaction_reads_at_begin_and_writes_at_the_latest_state() {
@@ -460,8 +460,12 @@ fn a_transaction_reads_at_begin_and_writes_at_the_latest_state() {
         };
         assert!(simple(&mut s, &mut t, begin).starts_with("ok"));
         w.owner("ALTER VIEW v_plain OWNER TO cols");
-        assert!(simple(&mut s, &mut t, read).starts_with("ok"), "{role}");
+        assert_eq!(simple(&mut s, &mut t, read), "42501", "{role}");
         assert_eq!(answer(&w, role, read), "42501", "{role}");
+        assert!(simple(&mut s, &mut t, "ROLLBACK").starts_with("ok"));
+        w.owner("ALTER VIEW v_plain OWNER TO own");
+        assert!(simple(&mut s, &mut t, begin).starts_with("ok"));
+        w.owner("ALTER VIEW v_plain OWNER TO cols");
         assert_eq!(show(prepared(&w.core, &mut s, &mut t, read)), "42501");
         assert!(simple(&mut s, &mut t, "ROLLBACK").starts_with("ok"));
         // 最初の書き込みの後は、簡易クエリの読み取りも最新の状態で判定する。
