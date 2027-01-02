@@ -853,3 +853,26 @@ fn every_statement_kind_decides_its_recheck_on_every_route() {
     }
     assert!(bad.is_empty(), "{} wrong:\n{}", bad.len(), bad.join("\n"));
 }
+
+/// 書き込みの前の暗黙 Tx の読み取りの権限は、文の開始時点の状態だけで判定する。開始の後の `REVOKE`・`GRANT` は次の文に
+/// 効き、`40001` にしない（Issue #4675）。
+#[test]
+fn an_implicit_txn_judges_read_privileges_at_each_statement() {
+    let (core, _g) = new_core("sql40-before-writer-implicit-read");
+    world(&core);
+    let read = "SELECT id FROM ins LIMIT 10";
+    let mut s = bound("t1", PLAIN, false);
+    let mut t = core.new_session_transaction();
+    core.begin_implicit_transaction(&mut t, &s)
+        .expect("begin implicit");
+    assert_eq!(tx(&core, "t1", &mut s, &mut t, read), "ok");
+    let mut own = bound("t1", OWN, true);
+    ok(&core, "t1", &mut own, "REVOKE SELECT ON ins FROM PUBLIC");
+    let got = tx(&core, "t1", &mut s, &mut t, read);
+    assert!(got.starts_with(DENIED), "{got}");
+    // 拒否で暗黙 Tx は終わる。開始の後の `GRANT` は次の文に効く。
+    core.begin_implicit_transaction(&mut t, &s)
+        .expect("begin implicit again");
+    ok(&core, "t1", &mut own, "GRANT SELECT ON ins TO PUBLIC");
+    assert_eq!(tx(&core, "t1", &mut s, &mut t, read), "ok");
+}

@@ -340,42 +340,41 @@ fn commit_implicit_after_a_session_change_keeps_the_new_session_state() {
     assert_eq!(session.search_mode(), Some(SearchMode::Recall));
 }
 
-/// 暗黙 Tx は開始時（最初の文の前）から writer を保持する（Issue #2401。SQL-31・WIRE-16）。
-/// 同一スレッドの再入検出により、別セッションの autocommit 書き込みは待たず即座に `55P03` になる。
+/// 暗黙 Tx は開始では writer を取らず、最初の書き込みから保持する（Issue #4675。SQL-31・WIRE-16）。
+/// 同一スレッドの再入検出により、保持中の別セッションの autocommit 書き込みは待たず即座に `55P03` になる。
 #[test]
-fn implicit_txn_holds_writer_from_start_before_any_statement() {
+fn implicit_txn_takes_the_writer_at_the_first_write() {
     let (engine, path) = new_core();
     let _cleanup = CleanupGuard(path);
-    let session = SessionState::default();
+    let caller = ctx("tenant-a");
+    let other = ctx("tenant-b");
+    let mut session = SessionState::default();
     let mut txn = engine.new_session_transaction();
     engine
         .begin_implicit_transaction(&mut txn, &session)
         .expect("begin implicit");
-
+    engine
+        .execute_sql_in_session(&other, &mut SessionState::default(), &insert_sql(1, "o-1"))
+        .expect("no writer before the first write");
+    engine
+        .execute_sql_in_txn(&caller, &mut session, &mut txn, &insert_sql(1, "imp-1"))
+        .expect("first write");
     let err = engine
-        .execute_sql_in_session(
-            &ctx("tenant-b"),
-            &mut SessionState::default(),
-            &insert_sql(1, "op-other"),
-        )
-        .expect_err("writer is already held");
+        .execute_sql_in_session(&other, &mut SessionState::default(), &insert_sql(2, "o-2"))
+        .expect_err("writer is held");
     assert_eq!(err.wire_code(), "55P03");
 
     txn.abort_implicit();
     engine
-        .execute_sql_in_session(
-            &ctx("tenant-b"),
-            &mut SessionState::default(),
-            &insert_sql(1, "op-other"),
-        )
+        .execute_sql_in_session(&other, &mut SessionState::default(), &insert_sql(2, "o-2"))
         .expect("writer released after abort");
-    assert_eq!(count_rows(&engine, &ctx("tenant-b")), 1);
+    assert_eq!(count_rows(&engine, &other), 2);
 }
 
-/// 先頭の読み取りを跨いでも writer を保持し続け、commit で解放する。明示 Tx は読み取りの間は
-/// writer を持たず別セッションが書ける、という起源ごとの差も対で示す（Issue #2401）。
+/// 最初の書き込みより前の読み取りは writer を持たず、取った後は読み取りを跨いで commit まで保持する。明示 Tx も
+/// 読み取りの間は writer を持たない（Issue #4675）。
 #[test]
-fn implicit_txn_keeps_writer_across_a_leading_read() {
+fn implicit_txn_keeps_the_writer_after_the_first_write_across_reads() {
     let (engine, path) = new_core();
     let _cleanup = CleanupGuard(path);
     let caller = ctx("tenant-a");
@@ -390,16 +389,22 @@ fn implicit_txn_keeps_writer_across_a_leading_read() {
     engine
         .execute_sql_in_txn(&caller, &mut session, &mut txn, &select)
         .expect("leading read");
-    let err = engine
+    engine
         .execute_sql_in_session(&other, &mut SessionState::default(), &insert_sql(9, "o-1"))
-        .expect_err("writer still held after the read");
-    assert_eq!(err.wire_code(), "55P03");
+        .expect("no writer during the leading read");
     engine
         .execute_sql_in_txn(&caller, &mut session, &mut txn, &insert_sql(1, "imp-1"))
         .expect("insert");
+    engine
+        .execute_sql_in_txn(&caller, &mut session, &mut txn, &select)
+        .expect("later read");
+    let err = engine
+        .execute_sql_in_session(&other, &mut SessionState::default(), &insert_sql(10, "o-2"))
+        .expect_err("writer still held after the read");
+    assert_eq!(err.wire_code(), "55P03");
     txn.commit_implicit(&mut session).expect("commit implicit");
     engine
-        .execute_sql_in_session(&other, &mut SessionState::default(), &insert_sql(9, "o-1"))
+        .execute_sql_in_session(&other, &mut SessionState::default(), &insert_sql(10, "o-2"))
         .expect("writer released after commit");
 
     // 対照: 明示 Tx は読み取りの間 writer を持たない。
@@ -411,17 +416,17 @@ fn implicit_txn_keeps_writer_across_a_leading_read() {
         .execute_sql_in_txn(&caller, &mut session, &mut explicit, &select)
         .expect("read");
     engine
-        .execute_sql_in_session(&other, &mut SessionState::default(), &insert_sql(10, "o-2"))
+        .execute_sql_in_session(&other, &mut SessionState::default(), &insert_sql(11, "o-3"))
         .expect("explicit txn does not hold the writer during reads");
     engine
         .execute_sql_in_txn(&caller, &mut session, &mut explicit, "ROLLBACK")
         .expect("rollback");
 }
 
-/// 別セッションが writer を握っている間は、暗黙 Tx の開始自体が `55P03` で失敗し、`Idle` のまま
-/// 1 文も実行されない。明示の `BEGIN` は writer を待たず成功する（Issue #2401）。
+/// 別セッションが writer を握っている間は、暗黙 Tx の最初の書き込みが `55P03` で失敗し、`Idle` へ戻って何も
+/// 残さない。明示の `BEGIN` は writer を待たず成功する（Issue #4675）。
 #[test]
-fn begin_implicit_is_55p03_while_another_session_holds_the_writer() {
+fn the_first_write_of_an_implicit_txn_is_55p03_while_another_session_holds_the_writer() {
     let (engine, path) = new_core();
     let _cleanup = CleanupGuard(path);
     let caller = ctx("tenant-a");
@@ -441,8 +446,17 @@ fn begin_implicit_is_55p03_while_another_session_holds_the_writer() {
 
     let session = SessionState::default();
     let mut waiter = engine.new_session_transaction();
-    let err = engine
+    let mut waiter_session = SessionState::default();
+    engine
         .begin_implicit_transaction(&mut waiter, &session)
+        .expect("begin does not wait");
+    let err = engine
+        .execute_sql_in_txn(
+            &caller,
+            &mut waiter_session,
+            &mut waiter,
+            &insert_sql(2, "waiter-1"),
+        )
         .expect_err("writer is held by another session");
     assert_eq!(err.wire_code(), "55P03");
     assert_eq!(waiter.status(), TransactionStatus::Idle);

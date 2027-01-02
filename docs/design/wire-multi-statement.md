@@ -116,10 +116,10 @@ commit は高々 1 回という既存の不変条件を維持するため）。
 - **既存経路を包み直さない**: `Active` の間は許可リスト内の文しか実行できないため、
   今動いているメッセージ（`SELECT ...; UPDATE ...` 等）を暗黙トランザクションで
   包むと `0A000` に後退する。`Sequential` が受理する形は必ず `Sequential` のまま残す。
-- **暗黙トランザクションの開始点はメッセージの先頭**（最初の書き込みの直前ではない）。
-  メッセージ全体が 1 つのトランザクションになり、`SET`・カーソル・読み取りの意味が
-  一様になる代わりに、先頭の読み取りの間も単一ライタのゲートを保持する。保持時間は
-  `max_duration`（20 秒）と文数上限 16 で有界。
+- **暗黙トランザクションの開始点はメッセージの先頭**。メッセージ全体が 1 つのトランザクションに
+  なる。単一ライタは `READ COMMITTED` では最初の書き込みの文で取り、それより前の読み取りは保持しない
+  （Issue #4675。[explicit-transaction.md](explicit-transaction.md)「暗黙 Tx の占有の時点」）。既定の分離レベルが
+  `REPEATABLE READ` 以上のセッションは開始で取る。保持時間は `max_duration`（20 秒）と文数上限 16 で有界。
 - **状態機械**（`sql::transaction`）: `SessionTransaction::begin_implicit`（`Idle` から
   のみ）→ 各文を通常の `execute_sql_in_txn` で実行 → 最後の文の成功後に
   `commit_implicit`（遅延 `FOREIGN KEY` 検査・commit を 1 回）。エラー・上限超過・

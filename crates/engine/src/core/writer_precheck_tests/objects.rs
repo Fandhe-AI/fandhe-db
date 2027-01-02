@@ -84,12 +84,7 @@ fn assert_refused(cases: &[(&str, &[&str], &str)]) {
             let (answer, reached) = during(path, sql, changes);
             // 文言に、SCHEMA の内部 ID（`#` で始まる名前）を出さない。
             let leaks = answer.contains('#');
-            // 複数文は、占有を取った後に解析するので、消えた SCHEMA の応答も解析のときのものになる。
-            let want = match (path, *want) {
-                (Path::Implicit, "42P01") => "3F000",
-                (_, want) => want,
-            };
-            if code(&plain) != "ok" || code(&answer) != want || !reached || leaks {
+            if code(&plain) != "ok" || code(&answer) != *want || !reached || leaks {
                 wrong.push(format!(
                     "{path:?} {sql} / {changes:?}: {plain:.60} -> {answer:.60} (waited: {reached})"
                 ));

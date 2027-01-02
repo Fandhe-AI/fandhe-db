@@ -90,7 +90,7 @@ impl EngineCore {
         {
             return Err(unsupported(AFTER_DDL_DETAIL));
         }
-        // 暗黙 Tx は開始時に writer 取得済み。待機超過は `55P03`、読んだ表の更新は `40001`。
+        // 取得済みでなければここで取る（明示 Tx と暗黙 Tx の最初の書き込み）。待機超過は `55P03`、読んだ表の更新は `40001`。
         txn.ensure_writer(ctx)?;
         let write_txn = txn.write_txn().ok_or_else(internal)?;
         // SCHEMA 配下は、作成先の生存・USAGE・CREATE を write txn 上で判定し直す（同じ Tx の変更と別セッションの確定を

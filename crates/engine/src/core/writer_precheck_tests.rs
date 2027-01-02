@@ -728,6 +728,79 @@ fn reads_inside_a_write_are_checked_again_after_the_writer() {
     );
 }
 
+/// 占有を遅らせる暗黙 Tx の PL/pgSQL の列名の衝突検査（`42702`）は、列の定義も文のスナップショットから読む。本体の
+/// 1 つ目の読み取りの間に列が足されても、その文は足される前の定義で衝突を判定して読む（Issue #4675）。
+// intentional: docs/design/privilege-check-paths.md
+#[test]
+fn a_variable_conflict_is_checked_against_the_statement_snapshot() {
+    let (core, _g) = new_core_with("writer-precheck-conflict-snapshot", None);
+    let core = Arc::new(core);
+    world(&core);
+    let mut s = bound(1, true);
+    for sql in [
+        "INSERT INTO t (id, n) VALUES (1, 5)",
+        "CREATE FUNCTION cf() RETURNS BIGINT LANGUAGE plpgsql AS $$ DECLARE v BIGINT; extra BIGINT; \
+         BEGIN SELECT count(*) INTO v FROM t; extra := 0; \
+         SELECT count(*) INTO v FROM t WHERE id >= extra; RETURN v; END $$",
+    ] {
+        core.execute_sql_in_session(&ctx("alice"), &mut s, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    core.load_session_udfs(&ctx("alice"), &mut s).expect("udfs");
+    let mut setup = core.new_session_transaction();
+    let set = "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY";
+    core.execute_sql_in_txn(&ctx("alice"), &mut s, &mut setup, set)
+        .expect("read only");
+    let mut t = core.new_session_transaction();
+    core.begin_implicit_transaction(&mut t, &s)
+        .expect("implicit transaction");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (weak, seen): (Weak<_>, _) = (Arc::downgrade(&core), Arc::clone(&calls));
+    core.storage.set_sync_hook(Some(Arc::new(move |p| {
+        if p != SyncPoint::ReadStatementSnapshotAcquired || seen.fetch_add(1, Ordering::SeqCst) != 0
+        {
+            return;
+        }
+        let core = weak.upgrade().expect("core");
+        std::thread::spawn(move || {
+            let sql = "ALTER TABLE t ADD COLUMN extra BIGINT";
+            core.execute_sql_in_session(&ctx("alice"), &mut bound(1, true), sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        })
+        .join()
+        .expect("join");
+    })));
+    let got = core.execute_sql_in_txn(&ctx("alice"), &mut s, &mut t, "SELECT cf()");
+    core.storage.set_sync_hook(None);
+    assert!(calls.load(Ordering::SeqCst) >= 1, "no sync point");
+    assert!(got.is_ok(), "{got:?}");
+}
+
+/// `CREATE TRIGGER ... WHEN` の列の検査は占有の後にあり、占有を待つ間に消えた列を参照するトリガは作らない
+/// （Issue #4675）。
+// intentional: docs/design/privilege-check-paths.md
+#[test]
+fn a_trigger_condition_is_checked_against_the_table_after_the_writer() {
+    let setup: &[&str] =
+        &["CREATE FUNCTION tw() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$"];
+    const SQL: &str =
+        "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW WHEN (NEW.n > 0) EXECUTE FUNCTION tw()";
+    for path in [Path::Txn, Path::Implicit] {
+        let race = Race {
+            label: "writer-precheck-trigger-when",
+            setup,
+            before: &[],
+            first: &[],
+            path,
+            at: SyncPoint::WriterWaiting,
+        };
+        let (core, _g, s, calls) = race.start_as(bound(1, true), &["ALTER TABLE t DROP COLUMN n"]);
+        let (answer, reached) = race.answer_on(&core, s, &calls, SQL);
+        assert!(reached, "{path:?}: no sync point");
+        assert!(answer.starts_with("42703"), "{path:?}: {answer}");
+    }
+}
+
 /// 占有を取る読み取りの文（採番・データ変更 CTE の読み取り側）と、トリガの本体の読み取り。どの経路でも、占有を待つ間の
 /// 変更を占有の直後に見る。拒否された文は、行を返さず、値を進めず、占有を残さない。
 #[test]
@@ -1776,8 +1849,9 @@ fn a_current_role_dropped_while_an_implicit_transaction_waits_is_refused() {
                         .map(|started| assert!(started)),
                 }
                 .expect("begin");
-                core.storage.set_sync_hook(None);
+                // 占有を待つのは、開始か最初の書き込みの文のどちらか。
                 let got = core.execute_sql_in_txn(&ctx("alice"), &mut s, &mut t, sql);
+                core.storage.set_sync_hook(None);
                 let got = got.map_or_else(|e| format!("{}: {e}", e.wire_code()), |_| "ok".into());
                 if seen.load(Ordering::SeqCst) == 0 || !got.starts_with(want) {
                     failures.push(format!("{entry} {sql} dropped={dropped}: {got}"));

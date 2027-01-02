@@ -205,7 +205,7 @@
 #### 包含しない構成の Tx 内の CREATE の扱い（決定。#3632。2026-12-13）
 
 - 拒否する形: 実行者が注入された全文脈を包含しない構成（複数テナント構成）での、明示 Tx・暗黙 Tx 内の `CREATE MATERIALIZED VIEW` の全形（`WITH DATA`・`WITH NO DATA`・`IF NOT EXISTS`・列別名・存在する名前・しない名前）。
-- SQLSTATE と判定位置: 固定文言の `42501`。名前の存在判定（`IF NOT EXISTS` の no-op を含む）・走査・カタログ変更の前で拒否する。明示 Tx では writer の取得より前に拒否する。暗黙 Tx は開始時に writer を取る既存の契約のため、writer の競合時は `55P03` が先に出る。`55P03` は writer の使用状況だけに依存し、対象の有無に依存しない。
+- SQLSTATE と判定位置: 固定文言の `42501`。名前の存在判定（`IF NOT EXISTS` の no-op を含む）・走査・カタログ変更の前で拒否する。明示 Tx では writer の取得より前に拒否する。暗黙 Tx で先の書き込みの文がある形は、writer の競合時にその文の `55P03` が先に出る。`55P03` は writer の使用状況だけに依存し、対象の有無に依存しない。
 - 決定: 包含の関門を緩めず、据え置く。理由は fail-closed の維持。判定は注入集合と実行者の値だけで決まり、名前・データに依存しない。関門を緩めると、Tx の期限・取り消しの中で他テナントの文脈を扱う経路を開く。
 - autocommit: 分離した実行境界のまま。実行者の文脈だけを同期で評価し、他文脈は印とジョブで扱う（3.1 の記録）。Tx 内の REFRESH・DROP は #3703 で受理した（包含しない構成は同じ固定の `42501`）。
 - 固定しているテスト: wire-server の `wire_cross_tenant_configuration_rejects_every_create_form_inside_a_transaction`・`wire_implicit_transaction_takes_the_writer_before_the_inclusion_rejection`、engine の `txn_create_is_refused_with_the_same_message_in_every_world`。

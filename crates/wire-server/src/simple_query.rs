@@ -426,11 +426,10 @@ fn run_sequential_statements<'e, S: WireStream>(
 /// RECOVER-12。[`engine::sql::statement_splitter::MultiStatementPlan::
 /// ImplicitTransaction`]）。
 ///
-/// 開始点はメッセージの先頭（最初の書き込みの直前ではない）。メッセージ全体が 1 つの
-/// トランザクションになり、`SET`・カーソル・読み取りの意味が一様になる代わりに、
-/// 先頭の読み取りの間も単一ライタのゲートを保持する（保持時間は `max_duration` と
-/// 文数上限 16 で有界）。commit は最後の文の応答を書く**前**に 1 回だけ行う
-/// （[`run_statement_as`] の [`StatementRole::ImplicitFinal`]）。
+/// トランザクションの開始点はメッセージの先頭で、メッセージ全体が 1 つのトランザクションになる。writer は
+/// `READ COMMITTED` では最初の書き込みの文で取り、commit まで保持する（保持時間は `max_duration` と文数上限 16 で
+/// 有界。Issue #4675）。既定の分離レベルが `REPEATABLE READ` 以上のセッションは開始で取る。commit は最後の文の
+/// 応答を書く**前**に 1 回だけ行う（[`run_statement_as`] の [`StatementRole::ImplicitFinal`]）。
 ///
 /// 失敗経路はすべて `Idle`（write txn を abort し、ライタを解放）に収束する:
 /// 途中エラーは `SessionTransaction::fail` が暗黙トランザクションを `Idle` へ戻し、

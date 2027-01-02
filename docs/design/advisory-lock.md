@@ -64,6 +64,8 @@ Prisma の migrate は初期化で `SELECT pg_advisory_lock(72707369)` を送る
 
 #### ロックの後の読み取りの起点
 
+占有を持たない暗黙 Tx（Issue #4675）は、文ごとに読み直す。ロックの取得の直後にも、登録を持たないまま開き直す。
+
 明示 Tx の読み取りは `BEGIN` 時点のスナップショットを使う。そのままでは、ロックを待って取得した Tx が保持者の commit を読めず、「ロックを取ってから読んで更新する」使い方が直列化にならない（古い値を読むか `40001`）。そこで、`pg_advisory_lock`・`pg_try_advisory_lock` が取得に成功した直後に、次の条件をすべて満たす Tx はスナップショットと commit 記録の登録を開き直す（`SET TRANSACTION` で `READ WRITE` へ変える経路と同じ手順）。
 
 - 分離レベルが `READ COMMITTED`・`READ UNCOMMITTED`・指定なし
