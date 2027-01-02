@@ -5306,3 +5306,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 内容: 作成時の字句走査を削除し、`WITH HOLD` の定義の照合と同じ構文解析の列挙を使う。構文の語と同じ綴りの引用つきの表の記録漏れを直した。依存先が欠けたビューの参照は固定文言の `42P01`。依存・`unsafe`・公開 API・保存形式・CI の変更なし。
 - 検証: `sql4584_view_lateral_dependencies`（依存先の過不足を `DROP TABLE` で固定）・`core/view_missing_dependency_tests`（欠けた依存先の応答。所有者の有無と権限の無いロール）。
 - 設計: [lateral-derived-table.md](lateral-derived-table.md)「Issue #4584 追記」。
+
+## Issue #4726: 明示 Tx の読み取りの権限の時点（SQL-39・SQL-40・RLS-12 ポインタ）
+
+- 占有を取る前の明示 Tx の読み取りは、`BEGIN` の時点と文の開始時点の両方の権限を満たすときだけ通す。`BEGIN` の後に参照先の定義が変わっていれば `40001`。
+- 定義の版の照合は ACL を引く主体だけ。運用者・初期ロールの、表の削除・定義の変更への応答は変えない。
+- 公開 API・依存・`unsafe`・保存形式の変更なし。行ポリシーの時点は #4733。
+- 記録先: [privilege-check-paths.md](privilege-check-paths.md)「拡張クエリの Parse の権限の順番」の「占有を取る前の明示 Tx の読み取り」。

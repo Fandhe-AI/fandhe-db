@@ -803,10 +803,8 @@ fn the_answer_depends_on_when_the_definition_changed() {
                     op(&core, REPLACE);
                     let got = c.send(sql, || {});
                     if at_begin {
-                        // この束縛は、それ自体が拒否する。
-                        let binds = path == Path::ExtendedTxn && who != Who::Unbound;
-                        let want = if binds { "0A000" } else { "40001" };
-                        assert_eq!(code(&got), want, "after BEGIN {first:?}, {case}: {got}");
+                        // 占有の前に `BEGIN` の時点で読む文は、拡張クエリを含め定義の版の `40001`（Issue #4726）。
+                        assert_eq!(code(&got), "40001", "after BEGIN {first:?}, {case}: {got}");
                         // やり直した Tx は、変わった後の定義で成功する。
                         c.simple("ROLLBACK");
                         c.begin(first);

@@ -577,7 +577,7 @@ fn explicit_txn_prepared_explain_checks_usage_at_latest_like_select() {
 
 /// `USING PLAN` の SELECT は実行が最新の確定済みカタログを読むため、writer 取得前の明示トランザクションでも
 /// Describe(S) の再解決・USAGE・表の権限・列の導出を同じ最新のスナップショットで行う（Issue #3561）。`BEGIN` の後に
-/// 表が別の列の型で作り直されると、`USING PLAN` は新しい定義の列を返し、通常の SELECT は `0A000`（Issue #3576）で拒否する。
+/// 表が別の列の型で作り直されると、`USING PLAN` は新しい定義の列を返し、通常の SELECT は `40001`（Issue #4726）で拒否する。
 /// 作り直した表に SELECT が無ければ `42501`、`BEGIN` の後に USAGE を取り消せば `42501`。
 // intentional: docs/design/schema-tenant-namespace.md
 // 根拠の節: 拒否の根拠（Issue #3532）
@@ -625,11 +625,11 @@ fn explicit_txn_prepared_using_plan_describes_on_latest_catalog() {
         .unwrap_or_else(|e| panic!("describe plan {} {e}", e.wire_code()))
         .expect("columns"));
     assert!(latest.contains("Text"), "{latest}");
-    // 通常の SELECT は `BEGIN` 時点の表を読むため、作り直された表では 0A000 で拒否する（Issue #3576）。
+    // 通常の SELECT は `BEGIN` 時点の表を読むため、作り直された表では 40001 で拒否する（Issue #4726）。
     let err = core
         .describe_prepared_in_txn(&a, &txn, &plain)
         .expect_err("recreated table must not be read as the begin-time table");
-    assert_eq!(err.wire_code(), "0A000");
+    assert_eq!(err.wire_code(), "40001");
     ok(&core, "t1", &mut o, "REVOKE USAGE ON SCHEMA s FROM alice");
     let err = core
         .describe_prepared_in_txn(&a, &txn, &plan)

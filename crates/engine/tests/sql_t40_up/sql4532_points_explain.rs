@@ -75,7 +75,8 @@ fn explain_analyze_of_a_read_uses_the_begin_catalog() {
             }
         }
         let simple = after_drop("SELECT id, k FROM s.qt", revoke, false);
-        if simple != "ok" {
+        // `BEGIN` の後に定義が替わった表の読み取りは `40001`、取り消し済みなら権限が先（Issue #4726）。
+        if simple != if revoke { "42501" } else { "40001" } {
             failures.push(format!("revoke={revoke} SELECT: {simple}"));
         }
     }
@@ -98,7 +99,7 @@ fn explain_analyze_of_a_read_uses_the_begin_catalog() {
             failures.push(format!("revoke={revoke} {sql}: {got} / {expected}"));
         }
     }
-    // 両方の時点で失敗する文は、実行の指定があれば `BEGIN` の時点の誤りを返す。
+    // `BEGIN` の後に削除された表は、実行する `EXPLAIN` も素の `SELECT` と同じ `42P01`（Issue #4726）。
     for prefix in PREFIXES {
         let sql = format!("{prefix} SELECT id, nosuch FROM s.qt");
         let (core, _guard) = world("sql4532-explain-analyze-errors");
@@ -116,7 +117,8 @@ fn explain_analyze_of_a_read_uses_the_begin_catalog() {
             .execute_sql_in_txn(&ctx("alice"), &mut reader, &mut txn, &sql)
             .map(|_| ())
             .map_err(|e| e.to_string());
-        if got != before {
+        let dropped = Err("undefined table: qt".to_string());
+        if got != dropped || before == dropped {
             failures.push(format!("{sql}: {got:?} / {before:?}"));
         }
     }
@@ -206,9 +208,9 @@ fn explain_analyze_of_a_numbering_scan_follows_the_plain_select() {
             for prefix in ["", "EXPLAIN ANALYZE ", "EXPLAIN (ANALYZE) "] {
                 let sql = format!("{prefix}{sql}");
                 let (got, next) = numbering(state, &sql);
-                // SCHEMA の関数の名前は、`BEGIN` の時点で表の権限が無ければ解決より先に拒否される。
+                // SCHEMA の関数の名前は、`BEGIN` か最新の時点で表の権限が無ければ解決より先に拒否される。
                 let refused = match state {
-                    "granted-later" | "never" if sql.contains("s.fs()") => "42501",
+                    "revoked" | "granted-later" | "never" if sql.contains("s.fs()") => "42501",
                     _ => refused,
                 };
                 if got != refused || next != first {

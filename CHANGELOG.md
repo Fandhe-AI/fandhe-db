@@ -24,6 +24,8 @@
   公開 API に、engine の `sql::writer_hold::WriterHold`（書き込みの占有を持つ間の、時間の上限の時刻を読む）と `SessionTransaction::writer_hold` を追加した。
 - メッセージの受信中にトランザクションの時間の上限（`--max-transaction-duration-ms`）を過ぎたとき、メッセージが 2 秒の猶予の内に届き終われば接続を続けるようにした。`54000` は、その要求か次の文への応答で返る（Issue #4710・SQL-31・WIRE-11・WIRE-17 ポインタ。[explicit-transaction.md](docs/design/explicit-transaction.md)「5. 上限」）。簡易クエリ・拡張クエリ・`COPY FROM STDIN` で同じ。
   BREAKING CHANGE: 猶予の内に届き終わらなければ、FATAL の `54000` を返してから閉じる（これまでは上限の時点で応答なしで閉じていた）。`COPY FROM STDIN` の猶予は残りの全体で 1 回。
+- 明示トランザクションの中の読み取りも、文の開始時点の確定済みの権限を満たすときだけ通すようにした（Issue #4726・SQL-39・SQL-40・RLS-12 ポインタ。[privilege-check-paths.md](docs/design/privilege-check-paths.md)）。
+  BREAKING CHANGE: `BEGIN` の後に権限が取り消された文は `42501`、表が削除・改名された文は `42P01` になる。`BEGIN` の後に参照する表やビューの定義が変わった文は `40001` になる（拡張クエリの `0A000` を含む。`BEGIN` からやり直すと通る）。行の見え方に関係しない定義の変更（既定値・制約・一意索引など）でも、`READ COMMITTED` を含むどの分離レベルでも `40001` になる。対象は権限を判定するセッション（表の所有者と付与を受けたロールを含む）で、運用者・初期ロール・ロールに束縛しないセッションは、表の削除・定義の変更の応答が変わらない。開いている Tx の後の文には、表・列の権限の後の `GRANT` は効かない（PostgreSQL 17 との差）。
 - 拡張クエリの `Sync` 区間の途中で `BEGIN` したトランザクションで、`SET ROLE` で切り替え中に `SAVEPOINT` を置くと `ROLLBACK TO SAVEPOINT` へ戻れないことがある不具合を直した（Issue #4354・#4713・SQL-39 ポインタ）。
 - ログインしたロールが削除された後の接続は、以後の文を固定文言の `42501` で拒否するようにした（Issue #4713・SQL-39・SQL-40・RLS-12 ポインタ。[role-privilege-model.md](docs/design/role-privilege-model.md)「Issue #4713 実装記録」）。`SET ROLE NONE`・`RESET ROLE`・`DISCARD ALL`・トランザクション制御は通る。
   BREAKING CHANGE: ロールが削除された接続は、`SELECT 1`・`SHOW`・`current_schema()` や `current_catalog` などの関数・語だけの文・`PUBLIC` の表の読み取り・中断した portal・カーソルの続き・実行中の `COPY FROM` の確定も `42501` になる（HTTP のトークンも同じ）。組み込み利用で、実在しないロール ID を束縛したセッションと、ロールに束縛して解決テナント（`SessionState::bind_resolution_tenant`）を持たないセッションの Parse・Describe も `42501` になる。

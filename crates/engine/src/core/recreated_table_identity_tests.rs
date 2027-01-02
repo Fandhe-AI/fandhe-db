@@ -191,9 +191,9 @@ fn execute_check_ignores_revisions_after_alter() {
 }
 
 /// 明示 Tx: `BEGIN` の後に取り消し → 削除 → 同名の作成 → 付与されても、Describe(S)・Bind・
-/// Execute の再検査は `0A000` で拒否する（`BEGIN` 時点の取り消しを作り直しで覆い隠せない）。
+/// Execute の再検査は `40001` で拒否する（`BEGIN` 時点の取り消しを作り直しで覆い隠せない）。
 // intentional: docs/design/schema-tenant-namespace.md
-// 根拠の節: 同じ名前の作り直し（Issue #3576）。作り直された表は別の表として固定文言の 0A000 で拒否する
+// 根拠の節: 同じ名前の作り直し（Issue #3576）。明示 Tx の `BEGIN` の後の作り直しは 40001（Issue #4726）
 #[test]
 fn explicit_txn_rejects_table_recreated_after_begin_even_with_new_grant() {
     let f = fx("recreated-explicit");
@@ -228,14 +228,14 @@ fn explicit_txn_rejects_table_recreated_after_begin_even_with_new_grant() {
         ),
     ] {
         let e = r.unwrap_or_else(|| panic!("{what} must be rejected"));
-        assert_eq!(e.wire_code(), "0A000", "{what}");
+        assert_eq!(e.wire_code(), "40001", "{what}");
     }
 }
 
-/// 拒否の順序: `BEGIN` 時点で SELECT が無ければ、作り直されても `42501`（`0A000` にして DDL の有無を示さない）。
+/// 拒否の順序: `BEGIN` 時点で SELECT が無ければ、作り直されても `42501`（`40001` にして DDL の有無を示さない）。
 /// 新しい表に SELECT が無い場合も `42501`。
 // intentional: docs/design/schema-tenant-namespace.md
-// 根拠の節: 同じ名前の作り直し（Issue #3576）。作り直された表は別の表として固定文言の 0A000 で拒否する
+// 根拠の節: 同じ名前の作り直し（Issue #3576）。明示 Tx の `BEGIN` の後の作り直しは 40001（Issue #4726）
 #[test]
 fn explicit_txn_denial_comes_before_recreation_check() {
     // BEGIN 時点で権限が無い。
@@ -276,10 +276,10 @@ fn explicit_txn_denial_comes_before_recreation_check() {
     assert_eq!(e.wire_code(), "42501");
 }
 
-/// 明示 Tx の対照: DDL が無い場合と行の書き込みだけの場合は通る。`ALTER TABLE` は版が進むため `0A000`
-/// （意図した fail-closed）。権限を判定しないセッションは従来どおり。
+/// 明示 Tx の対照: DDL が無い場合と行の書き込みだけの場合は通る。`ALTER TABLE` は版が進むため `40001`
+/// （Issue #4726）。権限を判定しないセッションは従来どおり。
 // intentional: docs/design/schema-tenant-namespace.md
-// 根拠の節: 同じ名前の作り直し（Issue #3576）。作り直された表は別の表として固定文言の 0A000 で拒否する
+// 根拠の節: 同じ名前の作り直し（Issue #3576）。明示 Tx の `BEGIN` の後の作り直しは 40001（Issue #4726）
 #[test]
 fn explicit_txn_controls() {
     let f = fx("recreated-explicit-controls");
@@ -327,12 +327,12 @@ fn explicit_txn_controls() {
         .core
         .bind_prepared_in_txn(&s, &txn, &prepared, &[])
         .expect_err("alter after begin is rejected (fail-closed)");
-    assert_eq!(e.wire_code(), "0A000");
+    assert_eq!(e.wire_code(), "40001");
 }
 
-/// ビューの下の基底表だけを作り直した場合も `0A000`。
+/// ビューの下の基底表だけを作り直した場合も `40001`。
 // intentional: docs/design/schema-tenant-namespace.md
-// 根拠の節: 同じ名前の作り直し（Issue #3576）。作り直された表は別の表として固定文言の 0A000 で拒否する
+// 根拠の節: 同じ名前の作り直し（Issue #3576）。明示 Tx の `BEGIN` の後の作り直しは 40001（Issue #4726）
 #[test]
 fn explicit_txn_rejects_recreated_base_table_under_a_view() {
     let f = fx("recreated-view-base");
@@ -354,7 +354,7 @@ fn explicit_txn_rejects_recreated_base_table_under_a_view() {
         .core
         .bind_prepared_in_txn(&s, &txn, &prepared, &[])
         .expect_err("recreated view and base must be rejected");
-    assert_eq!(e.wire_code(), "0A000");
+    assert_eq!(e.wire_code(), "40001");
 }
 
 /// 本文が同一のまま作り直したビューは、Execute の照合でも `0A000` になる（ビューは版も比べる）。

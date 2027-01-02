@@ -161,6 +161,6 @@ impl EmbeddedSqlChecker for BodyChecker<'_> {
         };
         // 分類は最新のカタログを引くので、`BEGIN` 時点の権限で通っても、最新の権限が無ければ延ばす。
         Ok(lacks(self.acl_src)?
-            || (matches!(self.acl_src, AclSource::Snapshot(_)) && lacks(AclSource::Latest)?))
+            || (matches!(self.acl_src, AclSource::Begin(_)) && lacks(AclSource::Latest)?))
     }
 }

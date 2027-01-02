@@ -666,6 +666,15 @@ impl Drop for WriterRecheckScope {
 /// - 前提: 呼び出し元が占有を持っている（`db` の確定状態は、返すまで変わらない）
 /// - エラー: 拒否・読み取りの失敗とも占有を返す（fail-closed）
 pub(crate) fn check_acquired(db: &redb::Database) -> Result<(), StorageError> {
+    if judge_requirements(db)? {
+        let now = Some(releases_on_this_thread());
+        FRAMES.with_borrow_mut(|f| f.iter_mut().for_each(|x| x.judged_at = now));
+    }
+    Ok(())
+}
+
+/// [`check_acquired`] の判定だけを行う（占有後に判定した印は付けない）。判定する要求が無ければ `false`。
+fn judge_requirements(db: &redb::Database) -> Result<bool, StorageError> {
     let Some(requirements) = decided_requirements() else {
         return Err(refuse(SqlSurfaceError::Internal {
             detail: "write privileges were not decided for the statement".to_string(),
@@ -697,7 +706,7 @@ pub(crate) fn check_acquired(db: &redb::Database) -> Result<(), StorageError> {
         && switched.is_empty()
         && views.is_empty()
     {
-        return Ok(());
+        return Ok(false);
     }
     // 列の一覧を読むことが、Tx の読み取り集合に入って `40001` を増やさないようにする。
     let _not_a_statement_read = crate::sql::read_set::SuspendGuard::enter();
@@ -724,15 +733,13 @@ pub(crate) fn check_acquired(db: &redb::Database) -> Result<(), StorageError> {
         .iter()
         .try_for_each(|noted| noted.recheck_in_txn(&src))
         .map_err(refuse)?;
-    let now = Some(releases_on_this_thread());
-    FRAMES.with_borrow_mut(|f| f.iter_mut().for_each(|x| x.judged_at = now));
-    Ok(())
+    Ok(true)
 }
 
 /// 占有を取る前に、実行中の文の要求を確定済みの最新で判定する。束縛に失敗した文が、束縛の誤り（列の有無や型で変わる）を
 /// 返す前に呼ぶ。判定する内容と順は、占有を取った直後（[`check_acquired`]）と同じ。呼んだ後は、文を失敗で終える。
 pub(crate) fn check_before_acquire(db: &redb::Database) -> Result<(), SqlSurfaceError> {
-    check_acquired(db).map_err(|e| {
+    judge_requirements(db).map(drop).map_err(|e| {
         take_refusal(&e).unwrap_or_else(|| SqlSurfaceError::Internal {
             detail: "could not verify the privileges".to_string(),
         })

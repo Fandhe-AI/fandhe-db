@@ -232,7 +232,9 @@ pub(crate) fn deferred_relation_names(
         AclSource::Latest => crate::sql::txn_overlay::with_unmarked_view_reads(storage, || {
             collect(storage, temp, tokens, &spans)
         }),
-        AclSource::Snapshot(src) => collect(&ViewWriteSnapshot::over(src), temp, tokens, &spans),
+        AclSource::Snapshot(src) | AclSource::Begin(src) => {
+            collect(&ViewWriteSnapshot::over(src), temp, tokens, &spans)
+        }
         AclSource::Writer(src) | AclSource::WriterGuarded(src) => {
             collect(&ViewWriteSnapshot::over(src), temp, tokens, &spans)
         }

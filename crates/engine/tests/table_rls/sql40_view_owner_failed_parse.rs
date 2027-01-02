@@ -236,7 +236,7 @@ fn failed_statements_use_the_same_points_as_successful_ones() {
         (
             "SELECT id FROM v_plain WHERE n = 5",
             "SELECT id FROM v_plain WHERE n LIKE 'x'",
-            [true, false],
+            [true, true],
         ),
         (
             "EXPLAIN SELECT id FROM v_plain WHERE n = 5",

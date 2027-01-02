@@ -99,7 +99,7 @@ fn shared_public_enums_are_neither_counted_nor_listed() {
 
     let rt = core.storage.begin_read().expect("read txn");
     let snap = core
-        .build_reg_snapshot(rt.raw_txn(), "alice", &SessionState::default())
+        .build_reg_snapshot(rt.raw_txn(), "alice", &SessionState::default(), false)
         .expect("snapshot");
     assert_eq!(snap.enums.len(), 1);
     assert_eq!(snap.public_types.len(), 1, "only the own name is probed");

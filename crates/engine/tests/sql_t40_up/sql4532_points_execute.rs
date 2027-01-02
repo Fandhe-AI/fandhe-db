@@ -67,7 +67,7 @@ fn check_after(explicit: bool, sql: &str, operator: &[&str], grantor: &[&str]) -
 }
 
 /// 権限を満たさなければ、参照先の削除・作り直しの有無によらず権限の判定の応答を返す。満たすときは、参照先が変わって
-/// いれば `0A000`。明示 Tx は `BEGIN` の時点の参照先を引く。
+/// いれば `0A000`。明示 Tx は `BEGIN` の時点の参照先を引き、`BEGIN` の後の定義の変化は `40001`。
 // intentional: docs/design/privilege-check-paths.md
 #[test]
 fn execute_checks_privileges_before_the_identity_of_relations() {
@@ -83,14 +83,14 @@ fn execute_checks_privileges_before_the_identity_of_relations() {
         (TABLE, &DROP, vec![], "42P01", "42P01"),
         (TABLE, &DROP, revoke_usage.to_vec(), "42501", "42501"),
         (TABLE, &drop_and_create, vec![], "42501", "42501"),
-        (TABLE, &drop_and_create, vec![GRANT_TABLE], "ok", "0A000"),
+        (TABLE, &drop_and_create, vec![GRANT_TABLE], "ok", "40001"),
         (VIEW, &[], vec![], "ok", "ok"),
         (VIEW, &[], revoke_view.to_vec(), "42501", "42501"),
         (VIEW, &[], revoke_owner.to_vec(), "42501", "42501"),
         (VIEW, &DROP, vec![], "42P01", "42P01"),
         (VIEW, &DROP, revoke_usage.to_vec(), "42501", "42501"),
         (VIEW, &REPLACE_VIEW, vec![], "42501", "42501"),
-        (VIEW, &REPLACE_VIEW, vec![GRANT_VIEW], "0A000", "0A000"),
+        (VIEW, &REPLACE_VIEW, vec![GRANT_VIEW], "0A000", "40001"),
         (
             VIEW,
             &REPLACE_VIEW,
@@ -104,7 +104,7 @@ fn execute_checks_privileges_before_the_identity_of_relations() {
             &replace_table,
             vec![grant_owner, GRANT_VIEW],
             "0A000",
-            "0A000",
+            "40001",
         ),
     ];
     let mut failures = Vec::new();

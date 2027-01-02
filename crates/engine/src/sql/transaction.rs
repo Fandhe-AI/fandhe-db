@@ -3772,7 +3772,14 @@ impl<'e> SessionTransaction<'e> {
         };
         match active.writer.as_deref() {
             None if active.has_writes => Err(internal_error()),
-            None => Ok(TxnReadSource::BeginSnapshot(&active.read_snapshot)),
+            // `BeginSnapshot` を読む文は、開始時点の状態に加えて文の開始時点の権限と定義の版でも判定する。占有を持たない
+            // 読み書きの暗黙 Tx は文ごとに最新を読むので、その対象にしない。読み取り専用の暗黙 Tx は開始時点を読むので対象。
+            None => Ok(match (active.origin, active.access_mode) {
+                (TxnOrigin::Explicit, _) | (TxnOrigin::Implicit, TxnAccessMode::ReadOnly) => {
+                    TxnReadSource::BeginSnapshot(&active.read_snapshot)
+                }
+                (TxnOrigin::Implicit, TxnAccessMode::ReadWrite) => TxnReadSource::Committed,
+            }),
             Some(w) => {
                 // DDL を積んだ Tx は、確定済みカタログと内容が食い違いうるため常に writer から読む
                 // （SQL-80・Issue #3313。表世代を進めない経路があっても取りこぼさない）。

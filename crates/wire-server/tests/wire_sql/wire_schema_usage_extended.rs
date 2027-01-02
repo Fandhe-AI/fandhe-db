@@ -907,10 +907,10 @@ fn wire_suspended_write_portal_holds_the_writer_until_sync() {
 }
 
 /// 行数上限で中断した portal の続きの Execute は、参照先のビューが作り直された後に権限を付け直しても
-/// `0A000` で行を返さず、保持行を手放す。自動コミットは Execute の同一性の照合（定義の本文・版の差）、
-/// 明示トランザクションは `BEGIN` 時点と最新の作り直しの照合で拒否する。
+/// 行を返さず、保持行を手放す。自動コミットは Execute の同一性の照合（定義の本文・版の差）で `0A000`、
+/// 明示トランザクションは `BEGIN` 時点と最新の定義の版の照合で `40001`。
 // intentional: docs/design/schema-tenant-namespace.md
-// 根拠の節: 判定の時点（Issue #3561）。作り直されたビューは別の関係として続きの Execute でも固定文言の 0A000 で拒否する
+// 根拠の節: 判定の時点（Issue #3561）。作り直されたビューは別の関係として続きの Execute でも拒否する
 #[test]
 fn wire_suspended_portal_resume_rejects_recreated_view() {
     let sql = "SELECT id, name FROM s.v ORDER BY id";
@@ -939,7 +939,7 @@ fn wire_suspended_portal_resume_rejects_recreated_view() {
             }
             let message = if explicit_tx {
                 let m =
-                    expect_error_at(&label, &execute_with_limit(&mut a, "p", 0), b"EZ", "0A000");
+                    expect_error_at(&label, &execute_with_limit(&mut a, "p", 0), b"EZ", "40001");
                 expect_error_at(
                     &format!("{label} again"),
                     &execute_with_limit(&mut a, "p", 0),
@@ -955,12 +955,13 @@ fn wire_suspended_portal_resume_rejects_recreated_view() {
                 send_length_prefixed_message(&mut a, b'S', &[]);
                 expect_error_at(&label, &read_until_ready(&mut a), b"EZ", "0A000")
             };
-            assert!(
-                message.ends_with(
-                    "the relations referenced by this portal changed since it was bound"
-                ),
-                "{label}: wording {message:?}"
-            );
+            // 明示 Tx は `BEGIN` の後の定義の変化として `40001`（Issue #4726）。
+            let wording = if explicit_tx {
+                "could not serialize access due to read/write dependencies among transactions"
+            } else {
+                "the relations referenced by this portal changed since it was bound"
+            };
+            assert!(message.ends_with(wording), "{label}: wording {message:?}");
             let after = execute_with_limit(&mut a, "p", 0);
             assert!(!kinds(&after).contains(&b'D'), "{label}: no rows after");
         }
