@@ -180,6 +180,11 @@ impl CommitLog {
         Self::with_limits(Limits::default())
     }
 
+    /// 索引作りの覚えと、分けて作る GIN の登録の受け渡し（Issue #4669）。
+    pub(crate) fn index_builds(&self) -> &Arc<crate::index_build::Remembered> {
+        &self.index_builds
+    }
+
     pub(crate) fn with_limits(limits: Limits) -> Self {
         Self {
             index_builds: Default::default(),
@@ -456,6 +461,8 @@ pub(crate) struct FootprintMark {
     len: usize,
     /// savepoint の時点で 1 commit の上限を超えていたか（戻しても下ろさない）。
     overflowed: bool,
+    /// 作りかけの GIN を無効へ戻した控えの長さ。
+    restarted: usize,
 }
 
 #[derive(Default)]
@@ -480,7 +487,7 @@ struct FrameState {
 
 pub(crate) struct Frame {
     state: Mutex<FrameState>,
-    /// 補助索引を作る判断（Issue #4669）。`ROLLBACK TO` で戻さないので `state` と分ける。
+    /// 補助索引を作る判断（Issue #4669）。無効へ戻した控えのほかは `ROLLBACK TO` で戻さないので `state` と分ける。
     index_builds: crate::index_build::TxnBuilds,
     max_per_commit: usize,
 }
@@ -586,10 +593,12 @@ impl Frame {
 
     /// 現在の足跡の水位（取り消しの記録の長さと、上限超過済みか）。
     fn footprint_mark(&self) -> FootprintMark {
+        let restarted = self.index_builds.restart_mark();
         let st = self.lock();
         FootprintMark {
             len: st.undo.len(),
             overflowed: st.overflow,
+            restarted,
         }
     }
 
@@ -597,6 +606,7 @@ impl Frame {
     /// savepoint 時点へ戻す（Issue #3709）。取り消した書き込みは redb の復元で確定しないため、足跡から外しても
     /// 並行 Tx の偽陰性は生まない。上限超過は savepoint 時点で超過していなければ下ろす。`unrecordable` は戻さない。
     fn rollback_footprint_to(&self, mark: FootprintMark) {
+        self.index_builds.rollback_restarts_to(mark.restarted);
         let mut st = self.lock();
         while st.undo.len() > mark.len {
             let Some(entry) = st.undo.pop() else { break };

@@ -11,6 +11,7 @@
 //! キーは `(tenant_id, subkey)`（第 1 要素は常にサーバー側導出テナント。RLS-9）。`subkey` 先頭 1 バイトで分ける。
 //! - `0x00`（[`MARKER_SUBKEY`]）: 構築済みマーカー `[format_version: u32 BE][signature]`（列名を含むので、
 //!   `RENAME COLUMN` は [`carry_markers_over_column_rename`] で付け替える）。
+//!   分けて作る途中は [`split`] の「作りかけ」の値を置く。
 //! - `0x01`: ポスティング `[0x01][entry_len: u16 BE][entry][rowid: u64 BE]`、値は空（長さ接頭辞でキー `"a"` の
 //!   範囲走査にキー `"ab"` が混ざらない）。`0x02`: 逆引き `[0x02][rowid: u64 BE]` → `count` 個の `[len: u16 BE][entry]`。
 //!
@@ -20,6 +21,7 @@
 //! `CREATE INDEX` の全テナント走査だけは DDL として全テナントが対象で、エラーは固定文言（テナント・値・件数を含めない）。
 
 pub(crate) mod extract;
+pub(crate) mod split;
 
 use crate::catalog::{
     user_gin_table_def, user_gin_table_name, user_rows_table_def, user_rows_table_name,
@@ -378,8 +380,10 @@ enum Ensured {
     Current,
     /// 作り直した（書いた行も反映済み）。
     Rebuilt,
-    /// 作ると上限に当たるので作らない。マーカーは無く、読み取りは行の走査に戻る。
+    /// 文の中で作ると上限に当たる。マーカーは無く、commit の後に分けて作る。読み取りは行の走査に戻る。
     Skipped,
+    /// 分けて作っている途中。この rowid より前の行だけを保つ。
+    Partial(RowId),
 }
 
 /// テナントの索引が現在の宣言で構築済みであることを確認し、未構築（マーカー不在・不一致）なら
@@ -402,15 +406,16 @@ fn ensure_tenant_index<R>(
 where
     R: ReadableTable<(&'static str, u64), &'static [u8]>,
 {
-    let up_to_date = match index_table
+    if let Some(guard) = index_table
         .get((tenant_id, MARKER_SUBKEY.as_slice()))
         .map_err(storage_error)?
     {
-        Some(guard) => marker_matches(guard.value(), signature),
-        None => false,
-    };
-    if up_to_date {
-        return Ok(Ensured::Current);
+        if marker_matches(guard.value(), signature) {
+            return Ok(Ensured::Current);
+        }
+        if let Some(next) = split::parse_partial(guard.value(), signature) {
+            return Ok(Ensured::Partial(next));
+        }
     }
     let id = IndexId {
         kind: IndexKind::Gin,
@@ -687,21 +692,46 @@ pub(crate) fn maintain_rows_in_txn(
             &sig,
             limits,
         )?;
+        // 保つ行の上限（この rowid より前）。`None` は全部。
+        let mut before: Option<u64> = None;
         match ensured {
             Ensured::Current => {}
             Ensured::Rebuilt => continue,
-            // 作らなくても、書いた行の値の上限は確かめる。
-            Ensured::Skipped => {
-                for &id in written_ids {
-                    let row = row_table
-                        .get(row_key(tenant_id, id))
-                        .map_err(crate::catalog::CatalogError::from)?;
-                    if let Some(guard) = row {
-                        row_entries(schema, &target, guard.value(), limits)?;
-                    }
+            Ensured::Skipped => before = Some(0),
+            Ensured::Partial(next) => {
+                let id = IndexId {
+                    kind: IndexKind::GinPartial,
+                    table: table_name.to_string(),
+                    name: decl.index_name.clone(),
+                    tenant: tenant_id.to_string(),
+                };
+                let keep = split::can_maintain(
+                    write_txn,
+                    &row_table,
+                    &index_table,
+                    schema,
+                    &target,
+                    &id,
+                    written_ids,
+                    next,
+                    limits,
+                )?;
+                before = Some(if keep { next.to_index_raw() } else { 0 });
+                if !keep {
+                    index_table
+                        .remove((tenant_id, MARKER_SUBKEY.as_slice()))
+                        .map_err(storage_error)?;
+                    crate::index_build::restarted_gin(
+                        write_txn,
+                        tenant_id,
+                        table_name,
+                        &decl.index_name,
+                    );
                 }
-                continue;
             }
+        }
+        if before.is_some() {
+            crate::index_build::defer_gin(write_txn, tenant_id, table_name, &decl.index_name);
         }
         for &id in written_ids {
             let entries = {
@@ -713,6 +743,10 @@ pub(crate) fn maintain_rows_in_txn(
                     None => None,
                 }
             };
+            // 保たない行でも、値の上限は上の抽出で確かめている。
+            if before.is_some_and(|before| id.to_index_raw() >= before) {
+                continue;
+            }
             match entries {
                 Some(entries) => apply_row(&mut index_table, tenant_id, id, &entries)?,
                 None => forget_row(&mut index_table, tenant_id, id)?,
@@ -793,7 +827,7 @@ pub(crate) fn carry_markers_over_column_rename(
     let invalid = |_| CatalogError::Invalid("gin index column name is too long".to_string());
     for decl in decls.iter().filter(|d| d.column == new_name) {
         let old = signature_of(decl.opclass, old_name).map_err(invalid)?;
-        let new = marker_value(&signature_of(decl.opclass, new_name).map_err(invalid)?);
+        let new = signature_of(decl.opclass, new_name).map_err(invalid)?;
         let name = user_gin_table_name(&decl.index_name);
         // `open_table` は無い表を作るので、先に確かめる。
         let exists = crate::storage::table_listing::redb_table_exists(
@@ -820,14 +854,18 @@ pub(crate) fn carry_markers_over_column_rename(
                 None => break,
             };
             let key = (tenant.as_str(), MARKER_SUBKEY.as_slice());
-            let matched = index_table
-                .get(key)?
-                .map(|guard| marker_matches(guard.value(), &old));
-            match matched {
-                Some(true) => {
-                    index_table.insert(key, new.as_slice())?;
+            let carried = index_table.get(key)?.map(|guard| {
+                if marker_matches(guard.value(), &old) {
+                    return Some(marker_value(&new));
                 }
-                Some(false) => {
+                split::parse_partial(guard.value(), &old)
+                    .map(|next| split::partial_marker(next, &new))
+            });
+            match carried {
+                Some(Some(value)) => {
+                    index_table.insert(key, value.as_slice())?;
+                }
+                Some(None) => {
                     index_table.remove(key)?;
                 }
                 None => {}
@@ -1114,6 +1152,8 @@ pub(crate) fn remove_marker_for_test(db: &redb::Database, index_name: &str, tena
 
 #[cfg(test)]
 mod rename_tests;
+#[cfg(test)]
+mod split_tests;
 
 #[cfg(test)]
 mod tests {

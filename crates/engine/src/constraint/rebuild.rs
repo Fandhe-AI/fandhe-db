@@ -60,6 +60,8 @@ pub(super) fn deferred() -> TenantWriteError {
 struct Request {
     tenant: Box<str>,
     table: Box<str>,
+    /// 分けて作る GIN 索引の名前（Issue #4669）。`None` は一意キー索引。
+    gin: Option<Box<str>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,6 +105,10 @@ pub(crate) struct RebuildScope {
 
 impl RebuildScope {
     fn enter(kind: ScopeKind) -> Self {
+        // 前の文が使わなかった分は持ち越さない（登録は登録簿に残る）。
+        if SCOPE.with(|s| s.borrow().is_none()) {
+            let _ = crate::index_build::take_deferred_tenant();
+        }
         let saved = SCOPE.with(|s| {
             s.borrow_mut().replace(ScopeState {
                 kind,
@@ -268,6 +274,7 @@ pub(super) fn request(
                     request: Request {
                         tenant: tenant.into(),
                         table: table.into(),
+                        gin: None,
                     },
                     large,
                 });
@@ -337,26 +344,36 @@ impl PendingRebuilds {
         let queue = &mut self.lock().queue;
         let known = queue.iter().position(|p| p.request == request);
         let tried = known.and_then(|i| queue.remove(i)).map_or(0, |p| p.tried);
-        let is_own = |p: &Pending| p.request.tenant == request.tenant;
+        // 上限は種類ごとに数える（GIN の登録が一意キーの登録を追い出さない）。
+        let same_kind = |p: &Pending| p.request.gin.is_some() == request.gin.is_some();
+        let is_own = |p: &Pending| same_kind(p) && p.request.tenant == request.tenant;
         if queue.iter().filter(|p| is_own(p)).count() >= MAX_PENDING_PER_TENANT {
             if let Some(i) = queue.iter().position(is_own) {
                 queue.remove(i);
             }
-        } else if queue.len() >= MAX_PENDING_TOTAL {
-            queue.pop_front();
+        } else if queue.iter().filter(|p| same_kind(p)).count() >= MAX_PENDING_TOTAL {
+            if let Some(i) = queue.iter().position(same_kind) {
+                queue.remove(i);
+            }
         }
         queue.push_back(Pending { request, tried });
     }
 
     /// `tenant` の登録を 1 つ引き受ける。登録が無いか、テナントか全体が休みの間は `None`。
     /// - 引き受けると先に全体も休みへ入れる（試すのは同時に 1 つだけ）。[`Self::settle`] で結果を返す
+    #[cfg(test)]
     fn claim(&self, tenant: &str, now: Instant) -> Option<Request> {
+        self.claim_kind(tenant, now, false)
+    }
+
+    /// [`Self::claim`]。`gin_only` なら GIN の登録だけを選ぶ。
+    fn claim_kind(&self, tenant: &str, now: Instant, gin_only: bool) -> Option<Request> {
         let mut state = self.lock();
         let own = state.resting.get(tenant);
         if own.into_iter().chain(&state.all_resting).any(|u| now < *u) {
             return None;
         }
-        let request = state.pick(|r| &*r.tenant == tenant)?;
+        let request = state.pick(|r| &*r.tenant == tenant && (!gin_only || r.gin.is_some()))?;
         state.resting.retain(|_, until| now < *until);
         state.all_resting = now.checked_add(RETRY_DELAY);
         if let Some(until) = state.all_resting {
@@ -392,6 +409,12 @@ impl PendingRebuilds {
         let mut state = self.lock();
         state.resting.clear();
         state.all_resting = None;
+    }
+
+    /// 全体を長く休ませる（成功した文の後の 1 回分を止める）。
+    #[cfg(test)]
+    pub(crate) fn rest_all_for_test(&self) {
+        self.lock().all_resting = Instant::now().checked_add(Duration::from_secs(3600));
     }
 
     /// 全体の休みだけを今終わらせる。
@@ -462,7 +485,8 @@ pub(crate) struct CarriedRebuild {
 }
 
 impl CarriedRebuild {
-    /// 進めたか。真なら、その Tx の終わりに重ねて進めない（1 つの明示 Tx につき 1 commit 分）。
+    /// 一意キー索引を進めたか。真なら、その Tx の終わりに重ねて進めない（1 つの明示 Tx につき 1 commit 分）。
+    /// GIN の分割の 1 回分は数えない（終わりの一意キーの 1 回分を奪わない）。
     pub(crate) fn advanced(&self) -> bool {
         self.advanced
     }
@@ -494,6 +518,9 @@ fn share(limit: Duration, until: Option<Instant>) -> Duration {
     remaining(until).map_or(limit, |left| limit.min(left / TIME_SHARE))
 }
 
+/// GIN の 1 回分が行を読む時間と、成功した文の後に writer を待つ時間。
+const GIN_STEP_TIME: Duration = Duration::from_millis(100);
+
 /// writer の待ち方。
 #[derive(Debug, Clone, Copy)]
 enum Wait {
@@ -501,6 +528,8 @@ enum Wait {
     Yielding,
     /// 普通の順番で、この時間まで待つ。
     AtMost(Duration),
+    /// ほかの書き込みに譲り、この時間で取れなければ諦める。
+    Briefly(Duration),
 }
 
 fn begin(storage: &Storage, wait: Wait) -> Result<GatedWriteTxn, StorageError> {
@@ -512,6 +541,7 @@ fn begin(storage: &Storage, wait: Wait) -> Result<GatedWriteTxn, StorageError> {
             other => other,
         },
         Wait::AtMost(limit) => storage.begin_rebuild_txn(false, limit),
+        Wait::Briefly(limit) => storage.begin_rebuild_txn(true, limit),
     }
 }
 
@@ -542,6 +572,7 @@ fn step_outside(
     let wait = match wait {
         Wait::AtMost(limit) => Wait::AtMost(share(limit, until)),
         Wait::Yielding => wait,
+        Wait::Briefly(limit) => Wait::Briefly(share(limit, until)),
     };
     let write_txn = begin(storage, wait).map_err(crate::tenant::convert_write_txn_err)?;
     *acquired = Some(Instant::now());
@@ -563,6 +594,16 @@ fn step_in_txn(
     until: Option<Instant>,
 ) -> Result<StepResult, TenantWriteError> {
     let table = &*request.table;
+    if let Some(index) = &request.gin {
+        use crate::gin_index::split::{advance, GinStep};
+        let time = share(GIN_STEP_TIME, until);
+        return Ok(
+            match advance(write_txn, &request.tenant, table, index, time)? {
+                GinStep::Done => StepResult::AlreadyComplete,
+                GinStep::Advanced { complete } => StepResult::Advanced { complete },
+            },
+        );
+    }
     let schema = match crate::catalog::require_table_schema_write_any_identity(write_txn, table) {
         Ok(schema) => schema,
         Err(CatalogError::TableNotFound(_)) => return Ok(StepResult::AlreadyComplete),
@@ -720,11 +761,15 @@ fn retry_loop<T, E: Interrupted>(
     loop {
         let result = run(rebuilt.len());
         let Some(finished) = scope.finish() else {
+            if result.is_ok() {
+                advance_deferred_gin(storage);
+            }
             return result;
         };
         let error = match result {
             Ok(value) => {
                 after_success(storage, &finished.found);
+                advance_deferred_gin(storage);
                 return Ok(value);
             }
             Err(e) => e,
@@ -784,12 +829,19 @@ fn finish_once<T, E: Interrupted>(
     after_success: impl Fn(&Storage, &Found),
     result: Result<T, E>,
 ) -> Result<T, E> {
-    let Some(finished) = scope.and_then(RebuildScope::finish) else {
+    let Some(scope) = scope else {
+        return result;
+    };
+    let Some(finished) = scope.finish() else {
+        if result.is_ok() {
+            advance_deferred_gin(storage);
+        }
         return result;
     };
     let error = match result {
         Ok(value) => {
             after_success(storage, &finished.found);
+            advance_deferred_gin(storage);
             return Ok(value);
         }
         Err(e) => e,
@@ -839,7 +891,7 @@ pub(crate) fn run_in_transaction<'e, T>(
         if unfinished {
             // writer を `ROLLBACK TO` のために持ち続けるなら、Tx が終わるときに進める。
             let request = finished.found.request;
-            let Request { tenant, table } = request.clone();
+            let Request { tenant, table, .. } = request.clone();
             if !txn.note_unfinished_rebuild(tenant.into(), table.into()) && !txn.advanced_rebuild()
             {
                 advance_ended(storage, &request);
@@ -864,20 +916,109 @@ pub(crate) fn advance_registered(
     tenant: &str,
     until: Option<Instant>,
 ) -> Option<CarriedRebuild> {
+    register_deferred_gin(storage);
+    let wait = Wait::AtMost(REGISTERED_WAIT);
+    advance_claimed(storage, tenant, until, wait, false)
+}
+
+/// commit が控えた分割の登録を、登録簿へ移す。
+fn register_deferred_gin(storage: &Storage) {
+    let Some(log) = storage.commit_log() else {
+        return;
+    };
+    for deferred in log.index_builds().take_deferred() {
+        storage.pending_rebuilds().register(Request {
+            tenant: deferred.tenant.into(),
+            table: deferred.table.into(),
+            gin: Some(deferred.index.into()),
+        });
+    }
+}
+
+/// この文の commit が分割を登録していれば、1 回分だけ進める。区間の持ち主と暗黙 Tx の確定が、成功を返す直前に呼ぶ。
+/// - 前提: writer は放してある
+/// - 失敗・取り消し・期限は無視し、文の結果を変えない
+pub(crate) fn advance_deferred_gin(storage: &Storage) {
+    let Some(tenant) = crate::index_build::take_deferred_tenant() else {
+        return;
+    };
+    register_deferred_gin(storage);
+    let wait = Wait::Briefly(GIN_STEP_TIME);
+    let mark = crate::interrupt::suppressed(|| advance_claimed(storage, &tenant, None, wait, true));
+    if let Some(mark) = mark {
+        mark.finish();
+    }
+}
+
+/// GIN の登録の、覚え（`index_build`）の鍵。
+fn gin_id(request: &Request, index: &str) -> crate::index_build::IndexId {
+    crate::index_build::DeferredGin {
+        tenant: request.tenant.to_string(),
+        table: request.table.to_string(),
+        index: index.to_string(),
+    }
+    .id()
+}
+
+/// 引き受けた登録の writer の待ち方。GIN の分割は急がないので、明示 Tx の開始からでも短くしか待たない
+/// （他が writer を長く持つ間、開始が遅れたり `lock_timeout` の `55P03` が遅れたりしない）。
+fn step_wait(request: &Request, wait: Wait) -> Wait {
+    if request.gin.is_some() {
+        Wait::Briefly(GIN_STEP_TIME)
+    } else {
+        wait
+    }
+}
+
+/// 休みを守って、`tenant` の登録を 1 つ 1 commit 分進める。
+fn advance_claimed(
+    storage: &Storage,
+    tenant: &str,
+    until: Option<Instant>,
+    wait: Wait,
+    gin_only: bool,
+) -> Option<CarriedRebuild> {
     let left = remaining(until);
     if left.is_some_and(|left| left < MIN_REMAINING) {
         return None;
     }
     let started = Instant::now();
     let pending = storage.pending_rebuilds();
-    let request = pending.claim(tenant, started)?;
+    let request = pending.claim_kind(tenant, started, gin_only)?;
+    // 無効へ戻す前からの登録は、見送りの間は進めずに外す（書き込みが登録し直す）。
+    if let (Some(index), Some(log)) = (&request.gin, storage.commit_log()) {
+        if log.index_builds().is_blocked(&gin_id(&request, index)) {
+            pending.remove(&request);
+            pending.settle(tenant, Duration::ZERO, Duration::ZERO);
+            return None;
+        }
+    }
+    let wait = step_wait(&request, wait);
     let mut acquired = None;
     let advanced = crate::interrupt::txn_deadline::exempt(|| {
-        let wait = Wait::AtMost(REGISTERED_WAIT);
         step_outside(storage, &request, wait, until, &mut acquired)
     });
     if let Ok(true) = advanced {
         pending.remove(&request);
+    }
+    if let (Some(index), Some(log)) = (&request.gin, storage.commit_log()) {
+        let id = gin_id(&request, index);
+        match advanced {
+            Ok(true) => log.index_builds().forget(&id),
+            Ok(false) => log.index_builds().unblock(&id),
+            // writer を取った後の失敗（1 行が 1 commit に入らないなど）は、次の書き込みで繰り返さない。
+            // 取り消し・期限は索引が原因でないので、見送らずに登録を残す。
+            Err(ref e) if acquired.is_some() && e.interrupted().is_none() => {
+                log.index_builds().block(&id);
+                pending.remove(&request);
+            }
+            Err(_) => {}
+        }
+    }
+    // GIN の分割が writer を取れなかった回は、テナントを休ませない（一意キー索引の作り直しを止めない）。
+    if request.gin.is_some() && acquired.is_none() {
+        pending.settle(tenant, Duration::ZERO, Duration::ZERO);
+        return None;
     }
     let used = started.elapsed();
     let overused = left.is_some_and(|left| used > left / 2);
@@ -891,7 +1032,7 @@ pub(crate) fn advance_registered(
     Some(CarriedRebuild {
         pending: Arc::clone(pending),
         tenant: Some(tenant.into()),
-        advanced: advanced.is_ok(),
+        advanced: request.gin.is_none() && advanced.is_ok(),
     })
 }
 
@@ -908,9 +1049,10 @@ pub(crate) fn advance_written(storage: &Storage, written: &BTreeSet<(String, Str
     let pending = storage.pending_rebuilds();
     let next = || {
         pending.lock().pick(|r| {
-            written
-                .iter()
-                .any(|(tenant, table)| **tenant == *r.tenant && **table == *r.table)
+            r.gin.is_none()
+                && written
+                    .iter()
+                    .any(|(tenant, table)| **tenant == *r.tenant && **table == *r.table)
         })
     };
     while let Some(request) = next() {
@@ -947,7 +1089,23 @@ mod tests {
         Request {
             tenant: tenant.into(),
             table: table.into(),
+            gin: None,
         }
+    }
+
+    #[test]
+    fn a_gin_step_only_waits_briefly_for_the_writer() {
+        let key = request("t", "a");
+        let gin = Request {
+            gin: Some("i".into()),
+            ..request("t", "a")
+        };
+        for wait in [Wait::AtMost(REGISTERED_WAIT), Wait::Briefly(GIN_STEP_TIME)] {
+            let chosen = step_wait(&gin, wait);
+            assert!(matches!(chosen, Wait::Briefly(d) if d == GIN_STEP_TIME));
+        }
+        let chosen = step_wait(&key, Wait::AtMost(REGISTERED_WAIT));
+        assert!(matches!(chosen, Wait::AtMost(d) if d == REGISTERED_WAIT));
     }
 
     #[test]

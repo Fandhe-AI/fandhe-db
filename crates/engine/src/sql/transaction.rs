@@ -1763,7 +1763,11 @@ impl<'e> SessionTransaction<'e> {
                 drop(hold);
                 // 移すのは commit の成功後だけ（失敗時は `cursors` ごと破棄。`WITHOUT HOLD` も同じ）。
                 match &committed {
-                    Ok(()) => cursors.move_held_into(&mut self.held_cursors),
+                    Ok(()) => {
+                        cursors.move_held_into(&mut self.held_cursors);
+                        // 拡張クエリの自動コミットはここで確定する。writer を放した後に GIN の分割を 1 回進める。
+                        crate::constraint::rebuild::advance_deferred_gin(storage);
+                    }
                     // 上限で取り消された作り直しを、次の再試行のために writer の外で進める（Issue #4661）。
                     Err(e) if discards_rebuild(e) => {
                         drop((read_snapshot, registration, cursors));

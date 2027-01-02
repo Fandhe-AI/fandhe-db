@@ -770,7 +770,7 @@ SQL-31・SQL-40・TABLE-18 ポインタ。使ったビューの定義が変わ�
 | `catalog/materialized/migration.rs` | `OpenMigration` | `migrate_matview_generations_with` |
 | `catalog/role/bootstrap.rs` | `RoleSync` | `bootstrap_users_file` |
 | `catalog/sequence/migrated_identity.rs` | `OpenMigration` | `assign_migrated_id_identity` |
-| `constraint/rebuild.rs` | `begin_rebuild_txn` | `begin` ×3 |
+| `constraint/rebuild.rs` | `begin_rebuild_txn` | `begin` ×4 |
 | `core/ctas_exec.rs` | `Statement` | `begin_ctas_write_txn` |
 | `core/matview_cleanup.rs` | `begin_partitioned_chunk_txn` | `matview_cleanup_cycle_inner` |
 | `core/matview_exec.rs` | `Statement` | `execute_create_materialized_view`・`execute_refresh_materialized_view` |
@@ -833,7 +833,7 @@ SQL-31・SQL-40・TABLE-18 ポインタ。使ったビューの定義が変わ�
 | `begin_maintenance_txn` | 確かめない | 保守の処理。利用者の文の行を書かない |
 | `begin_background_job_txn` | 確かめない | 裏の処理。ロールに束縛したセッションの主体を持たない |
 | `begin_replica_apply_txn` | 確かめない | レプリカの適用。利用者の文が無い |
-| `begin_rebuild_txn` | 確かめない | 一意キー索引の作り直し。利用者の行を変えない。この後の文の占有で確かめる |
+| `begin_rebuild_txn` | 確かめない | 一意キー索引の作り直しと GIN 索引の分割。利用者の行を変えない。この後の文の占有で確かめる。成功した後の GIN の段は、直前の文が判定済みで、利用者の行を変えず返さない |
 | `acquire_writer_permit` | 確かめない | permit を取るだけで、上の入口の中からだけ呼ぶ |
 | `begin_write_txn_raw` | 確かめない | redb の write txn を開くだけで、上の入口の中からだけ呼ぶ |
 

@@ -5294,3 +5294,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 公開 API・依存・`unsafe`・CI の変更なし。
 - テスト: `tests/wire4710_message_grace.rs`・`tests/wire4710_receive_deadline.rs`（時間に依存するので単独）と、`frame_receive` の単体試験。
 - 記録先: [explicit-transaction.md](explicit-transaction.md)「5. 上限」。
+
+## Issue #4669: GIN 索引を分けて作る（TABLE-17・INDEX-8 ポインタ）
+
+- 文の中で作れない GIN 索引は、書き込みとは別の commit で分けて作る（`gin_index/split.rs`・`constraint/rebuild.rs`）。
+- 索引と無関係な拒否で残った大きさの覚えは外し、小さい索引は確定が続いた後に試し直す（`index_build.rs`）。
+- 設計記録: [key-gin-index-rebuild.md](key-gin-index-rebuild.md)。残り（`key_index` の分割、大きい表への `CREATE INDEX`）は #4719・#4720。

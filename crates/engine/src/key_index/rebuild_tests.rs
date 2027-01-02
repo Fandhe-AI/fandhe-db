@@ -865,6 +865,8 @@ fn a_gin_rebuild_that_timed_out_is_left_to_statements_with_enough_time() {
     seed_gin(&path);
     break_gin_marker(&path);
     let core = open(&path, None);
+    // 文の後の分割は止めて、文の中で作るかだけを見る。
+    core.storage_handle().pending_rebuilds().rest_all_for_test();
     let _clock = crate::interrupt::advance_clock(Duration::ZERO);
     let sql = "UPDATE g SET note = 1 WHERE id = 1";
     time_out_with_cost(&core, sql, "gin_index_build", COST);
@@ -918,6 +920,7 @@ fn skipping_a_gin_index_keeps_the_value_limits() {
         seed_gin(&path);
         break_gin_marker(&path);
         let core = open(&path, (how != "time").then_some(MAX_KEYS));
+        core.storage_handle().pending_rebuilds().rest_all_for_test();
         let _clock = crate::interrupt::advance_clock(Duration::ZERO);
         let touch = "UPDATE g SET note = 1 WHERE id = 2";
         if how == "time" {
@@ -1142,6 +1145,80 @@ fn a_small_index_that_tips_the_commit_is_skipped_after_two_refusals() {
         true
     });
     assert!(found, "no size where only the index tips the commit");
+}
+
+/// 超えすぎる書き込みで覚えた索引は、覚えで外した書き込みがなお拒否されると外れる。小さい索引は、覚えで外した
+/// 書き込みが 16 回確定した後にも作り直す。
+#[test]
+fn a_remembered_index_is_built_again_after_the_memory_is_dropped() {
+    // 上限 2000 キーの 4 分の 3 を超え、上限には届かない行数。
+    const CROWDED_ROWS: i64 = 290;
+    let path = unique_db_path("key-rebuild-dropped-memory");
+    let _g = CleanupGuard(path.clone());
+    seed_fk_rows(&path);
+    let more = (1000..2100)
+        .map(|i| format!("({i}, {i}, 0)"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let insert = format!("INSERT INTO p (id, code, note) VALUES {more}");
+    let oversized = |core: &EngineCore| {
+        let (ctx, mut session) = context("t1");
+        let mut txn = core.new_session_transaction();
+        for sql in ["BEGIN", "DELETE FROM p WHERE id = 150", &insert, "COMMIT"] {
+            if let Err(e) = core.execute_sql_in_txn(&ctx, &mut session, &mut txn, sql) {
+                return e.wire_code().to_string();
+            }
+        }
+        "ok".to_string()
+    };
+    // 余裕を残さない大きさの書き込みが続く間は、確定の回数で試し直さない（試すとその書き込みが失敗する）。
+    {
+        let copy = unique_db_path("key-rebuild-dropped-memory-crowded");
+        let _g = CleanupGuard(copy.clone());
+        std::fs::copy(&path, &copy).expect("copy");
+        let core = open(&copy, Some(2000));
+        assert_eq!([oversized(&core), oversized(&core)], ["54000", "54000"]);
+        for k in 0..17 {
+            let from = 10_000 + k * 1000;
+            let rows = (from..from + CROWDED_ROWS)
+                .map(|i| format!("({i}, {i}, 0)"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let (ctx, mut session) = context("t1");
+            let mut txn = core.new_session_transaction();
+            for sql in [
+                "BEGIN",
+                &format!("DELETE FROM p WHERE id = {}", 151 + k),
+                &format!("INSERT INTO p (id, code, note) VALUES {rows}"),
+                "COMMIT",
+            ] {
+                core.execute_sql_in_txn(&ctx, &mut session, &mut txn, sql)
+                    .unwrap_or_else(|e| panic!("{k} {sql:.40}: {e}"));
+            }
+            assert!(!registered(&core, "c", "pcode", "t1"), "{k}");
+        }
+        exec(&core, "DELETE FROM p WHERE id = 180").expect("delete");
+        assert!(!registered(&core, "c", "pcode", "t1"), "crowded");
+    }
+    for by_refusal in [true, false] {
+        let copy = unique_db_path("key-rebuild-dropped-memory-step");
+        let _g = CleanupGuard(copy.clone());
+        std::fs::copy(&path, &copy).expect("copy");
+        let core = open(&copy, Some(2000));
+        assert_eq!([oversized(&core), oversized(&core)], ["54000", "54000"]);
+        let delete =
+            |i: i32| exec(&core, &format!("DELETE FROM p WHERE id = {i}")).expect("delete");
+        if by_refusal {
+            assert_eq!(oversized(&core), "54000");
+        } else {
+            for i in 151..167 {
+                delete(i);
+                assert!(!registered(&core, "c", "pcode", "t1"), "{i}");
+            }
+        }
+        delete(180);
+        assert!(registered(&core, "c", "pcode", "t1"), "{by_refusal}");
+    }
 }
 
 /// 見積もりは記録の長さの欄も数えるので、ペイロードの上限のどこでも 1 回目で書ける。

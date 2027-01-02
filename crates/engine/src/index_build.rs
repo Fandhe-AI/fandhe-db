@@ -4,11 +4,13 @@
 //! - 大きさ: 変更ログが有効なときだけ、書く前に数えて 1 commit の残りに収まるかを確かめる
 //! - 大きさの覚え: 上限の 4 分の 1 以上の索引を作った Tx が大きさの上限で拒否されたら、その大きさが
 //!   半分以下になるまで作らない。大きい索引の無い拒否は、同じ索引で 2 回続いたら覚える
+//! - 覚えの外し方: 覚えで外した Tx がなお拒否されたら外す。小さい索引は、外した Tx の確定が続いても試し直す
 //! - 時間の覚え: 時間の上限で確定できなければ、作り直しだけにかかった時間を覚える。次は、残り時間が
 //!   その 2 倍に足りない文だけが作らない。作れたら消す
+//! - GIN: 作らなかった索引は、commit の後に分けて作る（`gin_index::split`）
 //! - 固定: 一度作らないと決めた索引は、その Tx の間は作らない（`ROLLBACK TO` でも戻さない）
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::ThreadId;
@@ -19,6 +21,8 @@ const REMEMBERED_PER_TENANT: usize = 64;
 const REMEMBERED_MAX: usize = 4096;
 /// 大きい索引の無い拒否がこの回数続いたら、小さい索引も覚える（1 回は無関係な拒否でありうる）。
 const SMALL_REFUSALS: u8 = 2;
+/// 小さい索引の覚えで外した Tx が、この回数確定したら 1 回だけ作ってみる（間隔は試すたびに 2 倍）。
+const RETRY_AFTER_COMMITS: u32 = 16;
 /// 残り時間が覚えた時間のこの倍に足りない文は作らない。
 const TIME_MARGIN: u32 = 2;
 /// 作り終えた後の時間切れで覚える時間は、かかった時間のこの倍まで（無関係な遅い文で伸び続けないように）。
@@ -27,6 +31,7 @@ const AFTER_BUILD_CAP: u32 = 4;
 thread_local! {
     static TIMEOUTS: Cell<u64> = const { Cell::new(0) };
     static SIZE_REFUSALS: Cell<u64> = const { Cell::new(0) };
+    static DEFERRED_TENANT: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 /// 時間の上限（文の期限・Tx の上限）で打ち切ったことを、確認点が知らせる。
@@ -46,6 +51,14 @@ pub(crate) fn note_size_refusal() {
 /// これまでの大きさの拒否の回数。prepare の前後で比べる。
 pub(crate) fn size_refusals() -> u64 {
     SIZE_REFUSALS.try_with(Cell::get).unwrap_or(0)
+}
+
+/// このスレッドの commit が GIN の分割を登録したテナントを取り出す。
+pub(crate) fn take_deferred_tenant() -> Option<String> {
+    DEFERRED_TENANT
+        .try_with(|c| c.borrow_mut().take())
+        .ok()
+        .flatten()
 }
 
 /// この文が時間の上限まであと使える時間。上限が無ければ `None`。
@@ -75,6 +88,8 @@ pub(crate) fn set_build_cost_for_test(cost: Duration) {
 pub(crate) enum IndexKind {
     Key,
     Gin,
+    /// 作りかけの GIN を保つ書き込み（大きさの覚えだけを使う）。
+    GinPartial,
 }
 
 /// 索引 1 本の 1 テナント分。
@@ -98,6 +113,20 @@ struct Memory {
     keys: Option<usize>,
     /// 大きい索引の無い Tx が続けて大きさで拒否された回数。
     small_refusals: u8,
+    /// `keys` が大きい索引のものか。
+    large: bool,
+    /// 覚えで外した Tx が続けて大きさで拒否された回数（`skip_refusals`）と、覚えを外した回数（`dropped`。次は
+    /// 2 の `dropped` 乗回の拒否で外す）。
+    skip_refusals: u32,
+    dropped: u32,
+    /// 覚えで外した Tx が、小さい索引の余裕を残して続けて確定した回数と、試し直した回数。
+    skip_commits: u32,
+    retried: u32,
+    /// 分割の 1 回分が失敗した後に、登録を見送る残りの回数と、直前の長さ。
+    blocked: u32,
+    block_len: u32,
+    /// 書き手が作りかけを無効へ戻した回数。完成するまで残す（進んでも解かない）。
+    restarts: u32,
     order: u64,
 }
 
@@ -136,9 +165,45 @@ impl Entries {
     }
 }
 
-/// `Storage` ごとの覚え（プロセスの中だけ）。
+impl Memory {
+    /// 大きさの覚えを外して次は作る。小さい索引は、次の 1 回の拒否でまた覚える。
+    fn deactivate(&mut self) {
+        self.keys = None;
+        self.small_refusals = if self.large { 0 } else { SMALL_REFUSALS - 1 };
+        self.skip_refusals = 0;
+        self.skip_commits = 0;
+    }
+}
+
+/// 分けて作る GIN の登録の受け渡しの上限。
+const MAX_DEFERRED: usize = 4096;
+/// 1 回分が失敗した後と、作りかけを無効へ戻した後に見送る登録の回数（起きるたびに 2 倍）。
+const BLOCKED_WRITES: u32 = 8;
+/// 無効へ戻した後の見送りを 2 倍にする回数の上限（見送りは最大 1024 回）。
+const MAX_RESTART_DOUBLINGS: u32 = 7;
+
+/// 分けて作る GIN 索引の 1 テナント分。
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct DeferredGin {
+    pub(crate) tenant: String,
+    pub(crate) table: String,
+    pub(crate) index: String,
+}
+
+impl DeferredGin {
+    pub(crate) fn id(&self) -> IndexId {
+        IndexId {
+            kind: IndexKind::Gin,
+            table: self.table.clone(),
+            name: self.index.clone(),
+            tenant: self.tenant.clone(),
+        }
+    }
+}
+
+/// `Storage` ごとの覚え（プロセスの中だけ）と、commit した分割の登録の受け渡し。
 #[derive(Default)]
-pub(crate) struct Remembered(Mutex<Entries>);
+pub(crate) struct Remembered(Mutex<Entries>, Mutex<BTreeSet<DeferredGin>>);
 
 impl Remembered {
     fn get(&self, id: &IndexId) -> Memory {
@@ -165,20 +230,113 @@ impl Remembered {
     }
 
     fn note_refused(&self, id: &IndexId, keys: usize) {
-        lock(&self.0).entry(id).keys = Some(keys);
+        let mut entries = lock(&self.0);
+        let memory = entries.entry(id);
+        memory.keys = Some(keys);
+        memory.large = true;
+        memory.skip_refusals = 0;
     }
 
     fn note_small_refused(&self, id: &IndexId, keys: usize) {
         let mut entries = lock(&self.0);
         let memory = entries.entry(id);
         memory.small_refusals = memory.small_refusals.saturating_add(1);
+        memory.skip_refusals = 0;
         if memory.small_refusals >= SMALL_REFUSALS {
             memory.keys = Some(keys);
+            memory.large = false;
         }
     }
 
-    fn forget(&self, id: &IndexId) {
+    /// 覚えで外した Tx もなお大きさで拒否された: 索引は原因でないので覚えを外す。外すまでの回数は、外すたびに
+    /// 2 倍にする（作り直しと拒否を行き来し続けない）。
+    fn note_skip_refused(&self, id: &IndexId) {
+        let mut entries = lock(&self.0);
+        let Some(memory) = entries.map.get_mut(id) else {
+            return;
+        };
+        if memory.keys.is_none() {
+            return;
+        }
+        memory.skip_refusals = memory.skip_refusals.saturating_add(1);
+        if memory.skip_refusals >= 1u32.checked_shl(memory.dropped).unwrap_or(u32::MAX) {
+            memory.dropped = memory.dropped.saturating_add(1);
+            memory.deactivate();
+        }
+    }
+
+    /// 覚えで外した Tx が確定した。小さい索引は、[`RETRY_AFTER_COMMITS`] 回ごと（間隔は 2 倍ずつ）に試し直す。
+    /// 大きい索引は試し直さない（表が育つ間は収まらず、利用者の書き込みを失敗させるだけになる）。
+    /// - `crowded`: この Tx が小さい索引 1 本分の余裕を残さなかった。試し直すとこの大きさの書き込みを失敗させる
+    ///   ので、数え直す
+    fn note_skip_committed(&self, id: &IndexId, crowded: bool) {
+        let mut entries = lock(&self.0);
+        let Some(memory) = entries.map.get_mut(id) else {
+            return;
+        };
+        memory.skip_refusals = 0;
+        if memory.large || memory.keys.is_none() {
+            return;
+        }
+        if crowded {
+            memory.skip_commits = 0;
+            return;
+        }
+        memory.skip_commits = memory.skip_commits.saturating_add(1);
+        let interval = RETRY_AFTER_COMMITS
+            .saturating_mul(1u32.checked_shl(memory.retried).unwrap_or(u32::MAX));
+        if memory.skip_commits >= interval {
+            memory.retried = memory.retried.saturating_add(1);
+            memory.deactivate();
+        }
+    }
+
+    pub(crate) fn forget(&self, id: &IndexId) {
         lock(&self.0).map.remove(id);
+    }
+
+    /// 分割の 1 回分が失敗した。しばらく登録しない（空回りしない）。
+    pub(crate) fn block(&self, id: &IndexId) {
+        let mut entries = lock(&self.0);
+        let memory = entries.entry(id);
+        memory.block_len = memory.block_len.saturating_mul(2).max(BLOCKED_WRITES);
+        memory.blocked = memory.block_len;
+    }
+
+    /// 1 回分が進んだので、見送りを解く。
+    pub(crate) fn unblock(&self, id: &IndexId) {
+        if let Some(memory) = lock(&self.0).map.get_mut(id) {
+            memory.blocked = 0;
+            memory.block_len = 0;
+        }
+    }
+
+    /// 書き手が作りかけを無効へ戻した。作っては戻すを書き込みのたびに繰り返さないよう、しばらく登録しない。
+    fn note_restarted(&self, id: &IndexId) {
+        let mut entries = lock(&self.0);
+        let memory = entries.entry(id);
+        let doublings = memory.restarts.min(MAX_RESTART_DOUBLINGS);
+        memory.restarts = memory.restarts.saturating_add(1);
+        memory.blocked = BLOCKED_WRITES << doublings;
+    }
+
+    /// 分割の登録を見送っている間か。
+    pub(crate) fn is_blocked(&self, id: &IndexId) -> bool {
+        self.get(id).blocked > 0
+    }
+
+    fn consume_block(&self, id: &IndexId) -> bool {
+        match lock(&self.0).map.get_mut(id) {
+            Some(memory) if memory.blocked > 0 => {
+                memory.blocked -= 1;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn take_deferred(&self) -> BTreeSet<DeferredGin> {
+        std::mem::take(&mut *lock(&self.1))
     }
 
     fn forget_table(&self, table: &str) {
@@ -200,6 +358,14 @@ struct Built {
 struct State {
     remembered: Arc<Remembered>,
     skipped: BTreeSet<IndexId>,
+    /// commit の後に分けて作る GIN 索引。
+    deferred: BTreeSet<DeferredGin>,
+    /// この Tx の書き込みが作りかけを無効へ戻した索引（戻した順。`ROLLBACK TO` は後の分を捨てる）。
+    restarted: Vec<DeferredGin>,
+    /// commit の直前に、小さい索引 1 本分の余裕が残っていなかった。
+    crowded: bool,
+    /// そのうち、大きさの覚えのせいで作らなかった索引。
+    skipped_by_memory: BTreeSet<IndexId>,
     /// この Tx が最後まで作った索引。
     built: BTreeMap<IndexId, Built>,
     /// 最初に作ったスレッドと、その時点の時間切れの回数。
@@ -218,18 +384,51 @@ impl TxnBuilds {
         lock(&self.0).remembered = remembered;
     }
 
+    /// `SAVEPOINT` が控える水位と、`ROLLBACK TO` の巻き戻し（取り消した書き込みは作りかけを戻していない）。
+    pub(crate) fn restart_mark(&self) -> usize {
+        lock(&self.0).restarted.len()
+    }
+
+    pub(crate) fn rollback_restarts_to(&self, mark: usize) {
+        lock(&self.0).restarted.truncate(mark);
+    }
+
+    /// commit の直前（記録を作る前）に、残りの量を控える。
+    pub(crate) fn note_room(&self, roomy: bool) {
+        lock(&self.0).crowded = !roomy;
+    }
+
     pub(crate) fn committed(&self) {
         let mut st = lock(&self.0);
         st.committed = true;
         for id in st.built.keys() {
             st.remembered.forget(id);
         }
+        for id in &st.skipped_by_memory {
+            st.remembered.note_skip_committed(id, st.crowded);
+        }
+        for restarted in st.restarted.iter().collect::<BTreeSet<_>>() {
+            st.remembered.note_restarted(&restarted.id());
+        }
+        for deferred in &st.deferred {
+            if st.remembered.consume_block(&deferred.id()) {
+                continue;
+            }
+            let mut queue = lock(&st.remembered.1);
+            if queue.len() < MAX_DEFERRED {
+                queue.insert(deferred.clone());
+            }
+            let _ = DEFERRED_TENANT.try_with(|c| *c.borrow_mut() = Some(deferred.tenant.clone()));
+        }
     }
 
-    /// commit が大きさの上限で拒否された: この Tx で作った大きい索引を覚える。大きい索引が無ければ、
+    /// commit が大きさの上限で拒否された: 覚えで外した索引は覚えを外す方へ数える。この Tx で作った大きい索引を覚える。大きい索引が無ければ、
     /// 作った索引ごとに回数を数える（確定できた索引は [`Self::committed`] が回数ごと消す）。
     pub(crate) fn remember_built(&self) {
         let st = lock(&self.0);
+        for id in &st.skipped_by_memory {
+            st.remembered.note_skip_refused(id);
+        }
         let any_large = st.built.values().any(|b| b.large);
         for (id, built) in &st.built {
             if built.large {
@@ -305,6 +504,56 @@ pub(crate) fn headroom(
     Some(room.without_payload(values.unwrap_or(0)))
 }
 
+/// GIN 索引を、この write txn の commit の後に分けて作る。取り消した Tx の分は捨てる。
+pub(crate) fn defer_gin(
+    write_txn: &redb::WriteTransaction,
+    tenant: &str,
+    table: &str,
+    index: &str,
+) {
+    with(write_txn, |st| {
+        st.deferred.insert(DeferredGin {
+            tenant: tenant.to_string(),
+            table: table.to_string(),
+            index: index.to_string(),
+        })
+    });
+}
+
+/// 作りかけの GIN を無効へ戻したことを控える（commit したら、しばらく分割を進めない）。
+pub(crate) fn restarted_gin(
+    write_txn: &redb::WriteTransaction,
+    tenant: &str,
+    table: &str,
+    index: &str,
+) {
+    with(write_txn, |st| {
+        st.restarted.push(DeferredGin {
+            tenant: tenant.to_string(),
+            table: table.to_string(),
+            index: index.to_string(),
+        })
+    });
+}
+
+/// 作りかけの GIN を保つ大きい書き込みを控える（拒否されたら、次は保たずに無効へ戻す）。
+pub(crate) fn maintained(
+    write_txn: &redb::WriteTransaction,
+    id: IndexId,
+    keys: usize,
+    values: usize,
+) {
+    with(write_txn, |st| {
+        let built = Built {
+            keys,
+            large: true,
+            values,
+            spent: Duration::ZERO,
+        };
+        st.built.insert(id, built);
+    });
+}
+
 /// 数えた `keys` キーの索引が、以前に拒否された大きさから十分に減っていないか。
 pub(crate) fn was_refused_at(
     write_txn: &redb::WriteTransaction,
@@ -312,10 +561,15 @@ pub(crate) fn was_refused_at(
     keys: usize,
 ) -> bool {
     with(write_txn, |st| {
-        st.remembered
+        let refused = st
+            .remembered
             .get(id)
             .keys
-            .is_some_and(|refused| keys.saturating_mul(2) > refused)
+            .is_some_and(|refused| keys.saturating_mul(2) > refused);
+        if refused {
+            st.skipped_by_memory.insert(id.clone());
+        }
+        refused
     })
     .unwrap_or(false)
 }
@@ -562,6 +816,112 @@ mod tests {
         };
         assert_eq!([end(false), end(true), end(false)], [None; 3]);
         assert_eq!(end(false), Some(3));
+    }
+
+    /// 1 回の Tx を覚えの規則に通す。`oversized` は索引が無くても上限を超える書き込みで、そうでなければ索引を
+    /// 作ったときだけ超える。戻り値は確定したか。
+    fn attempt(memory: &Arc<Remembered>, oversized: bool, large: bool) -> bool {
+        let index = id("a", "i");
+        let builds = TxnBuilds::default();
+        builds.attach(Arc::clone(memory));
+        let skip = memory.get(&index).keys.is_some();
+        {
+            let mut st = lock(&builds.0);
+            if skip {
+                st.skipped_by_memory.insert(index.clone());
+            } else {
+                let built = Built {
+                    keys: 3,
+                    large,
+                    ..Built::default()
+                };
+                st.built.insert(index, built);
+            }
+        }
+        let refused = oversized || !skip;
+        if refused {
+            builds.remember_built();
+        } else {
+            builds.committed();
+        }
+        !refused
+    }
+
+    /// 索引を作ると超える書き込みの失敗は、超えすぎる書き込みが交互に来ても有限で、その後は確定し続ける。
+    #[test]
+    fn refusals_caused_by_other_writes_do_not_make_the_memory_oscillate() {
+        for large in [true, false] {
+            let alone = Arc::new(Remembered::default());
+            let failed = (0..10).filter(|_| !attempt(&alone, false, large)).count();
+            assert_eq!(failed, if large { 1 } else { 2 }, "alone, large={large}");
+
+            let mixed = Arc::new(Remembered::default());
+            let mut failed = Vec::new();
+            for round in 0..10 {
+                assert!(!attempt(&mixed, true, large));
+                if !attempt(&mixed, false, large) {
+                    failed.push(round);
+                }
+            }
+            assert!(
+                failed.len() <= 2 && failed.iter().all(|r| *r < 2),
+                "large={large}: {failed:?}"
+            );
+        }
+    }
+
+    /// 超えすぎる書き込みで覚えた索引は、覚えで外した Tx の拒否で外れる。
+    #[test]
+    fn a_refusal_of_a_write_that_skipped_by_memory_forgets_the_index() {
+        for large in [true, false] {
+            let memory = Arc::new(Remembered::default());
+            let index = id("a", "i");
+            while memory.get(&index).keys.is_none() {
+                attempt(&memory, true, large);
+            }
+            assert!(!attempt(&memory, true, large));
+            assert_eq!(memory.get(&index).keys, None, "large={large}");
+        }
+    }
+
+    /// 小さい索引は 16 回、次は 32 回の確定で試し直す。大きい索引は確定の回数では試し直さない。
+    #[test]
+    fn only_a_small_index_is_retried_after_committed_skips() {
+        for large in [true, false] {
+            let memory = Arc::new(Remembered::default());
+            let index = id("a", "i");
+            let skip = || {
+                let builds = TxnBuilds::default();
+                builds.attach(Arc::clone(&memory));
+                lock(&builds.0).skipped_by_memory.insert(index.clone());
+                builds.committed();
+            };
+            // 余裕を残さない確定は数え直す。
+            if !large {
+                (0..2).for_each(|_| memory.note_small_refused(&index, 3));
+                for _ in 0..40 {
+                    (0..15).for_each(|_| skip());
+                    memory.note_skip_committed(&index, true);
+                }
+                assert_eq!(memory.get(&index).keys, Some(3), "crowded");
+            }
+            for interval in [16, 32] {
+                if large {
+                    memory.note_refused(&index, 3);
+                } else {
+                    (0..2).for_each(|_| memory.note_small_refused(&index, 3));
+                }
+                let mut commits = 0;
+                while memory.get(&index).keys.is_some() && commits < 100 {
+                    skip();
+                    commits += 1;
+                }
+                assert_eq!(commits, if large { 100 } else { interval }, "large={large}");
+                if large {
+                    break;
+                }
+            }
+        }
     }
 
     #[test]

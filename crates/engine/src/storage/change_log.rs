@@ -989,7 +989,7 @@ pub(crate) struct Size {
 }
 
 impl Size {
-    fn payload(&self) -> usize {
+    pub(crate) fn payload(&self) -> usize {
         let upserts = self.keys.saturating_sub(self.removes);
         self.key_bytes
             .saturating_add(self.values)
@@ -1011,6 +1011,15 @@ impl Headroom {
             && size.payload() <= self.payload_bytes
     }
 
+    /// 残りが、[`Self::is_large`] でない索引 1 本分（上限の 4 分の 1）以上あるか。
+    pub(crate) fn leaves_small_index_room(&self) -> bool {
+        let room = |left: usize, max: usize| left.saturating_mul(4) >= max;
+        let max_keys = self.limits.max_keys.min(self.limits.max_record_elements);
+        room(self.keys, max_keys)
+            && room(self.key_bytes, self.limits.max_key_bytes)
+            && room(self.payload_bytes, self.limits.max_payload_bytes)
+    }
+
     /// 1 commit の上限の 4 分の 1 以上か。これより小さい索引は、拒否の主な原因とみなさない。
     pub(crate) fn is_large(&self, size: &Size) -> bool {
         let big = |n: usize, max: usize| n.saturating_mul(4) >= max;
@@ -1028,12 +1037,15 @@ const MARGIN_BYTES: usize = 4096;
 /// `write_txn` があと書ける量。変更ログが無効なら `None`（大きさの制限は無い）。積み済みのキーの
 /// 値の大きさは分からないので、ペイロードはキーの分だけを引く（見積もりが外れた分は commit の拒否が受ける）。
 pub(crate) fn capture_headroom(write_txn: &redb::WriteTransaction) -> Option<Headroom> {
-    let frame = frame_for(write_txn)?;
+    frame_for(write_txn).map(|frame| headroom_of(&frame))
+}
+
+fn headroom_of(frame: &CaptureFrame) -> Headroom {
     let st = frame.lock();
     let limits = frame.limits;
     let used = st.key_count.saturating_add(MARGIN_KEYS);
     let used_bytes = st.key_bytes.saturating_add(MARGIN_BYTES);
-    Some(Headroom {
+    Headroom {
         keys: limits
             .max_keys
             .min(limits.max_record_elements)
@@ -1044,7 +1056,7 @@ pub(crate) fn capture_headroom(write_txn: &redb::WriteTransaction) -> Option<Hea
             .saturating_sub(used_bytes)
             .saturating_sub(st.key_count.saturating_mul(UPSERT_OVERHEAD)),
         limits,
-    })
+    }
 }
 
 /// frame の登録簿。書き込み点は `&redb::WriteTransaction` しか持たないため、`Box` 内の
@@ -1151,6 +1163,12 @@ pub(crate) struct CaptureSession {
 }
 
 impl CaptureSession {
+    /// 積み済みのキーが、小さい索引 1 本分の余裕を残しているか（[`Headroom::leaves_small_index_room`]）。
+    /// 記録を作る直前は write txn が移動済みで [`capture_headroom`] が引けないので、session から読む。
+    pub(crate) fn leaves_small_index_room(&self) -> bool {
+        headroom_of(&self.frame).leaves_small_index_room()
+    }
+
     /// `write_txn`（`Box` に入れて寿命中アドレスが動かないもの）の frame を登録して session を作る。
     /// `Storage::wrap_gated` が、変更ログが有効なときだけ呼ぶ。
     pub(crate) fn begin(
