@@ -302,10 +302,10 @@ fn wire_cross_tenant_configuration_rejects_every_create_form_inside_a_transactio
     read_ready_for_query(&mut alice);
 }
 
-/// 暗黙 Tx（複数文メッセージ）は main の既存の契約で開始時に writer を取るため、別セッションが writer を
+/// 暗黙 Tx（複数文メッセージ）で、先の書き込みの文が writer を取る形では、別セッションが writer を
 /// 保持している間は、包含しない構成の CREATE でも `55P03` が先に返る（対象が存在してもしなくても同じ応答。
 /// `55P03` は writer の使用状況だけに依存する）。保持者がいなければ、同じ文が（対象の有無によらず）固定の
-/// `42501` になる。明示 Tx と違い、認可より先に writer を取る。時間は計測しない。
+/// `42501` になる。先の `INSERT` が writer を取るので、`CREATE` の認可より先に `55P03` になる。時間は計測しない。
 // intentional: docs/design/matview-materialization-boundary.md
 #[test]
 fn wire_implicit_transaction_takes_the_writer_before_the_inclusion_rejection() {

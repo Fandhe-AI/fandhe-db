@@ -70,9 +70,8 @@ fn write_lock_wait_timeout_is_55p03_over_wire_and_recovers_after_release() {
     read_ready_for_query(&mut b);
 }
 
-/// 書き込みが最後以外にある複数文メッセージ（暗黙トランザクション。WIRE-16・SQL-31）は、writer を
-/// メッセージ先頭で取るため、writer が握られている間は先頭文の応答を送る前に `55P03` になる
-/// （Issue #2401）。接続は `'I'` に戻り、明示の `BEGIN` は待たない。
+/// 書き込みが最後以外にある複数文メッセージ（暗黙トランザクション。WIRE-16・SQL-31）は、先頭が書き込みなら、
+/// writer が握られている間は先頭文の応答を送る前に `55P03` になる（Issue #4675）。接続は `'I'` に戻り、明示の `BEGIN` は待たない。
 #[test]
 fn implicit_multi_statement_message_is_55p03_at_start_while_writer_is_held() {
     let path = temp_db::unique_db_path("write-lock-wait-implicit");
@@ -178,12 +177,11 @@ fn read_select_ids(stream: &mut std::net::TcpStream) -> Vec<String> {
     }
 }
 
-/// 暗黙トランザクション（書き込みが最後以外の複数文メッセージ。WIRE-16・SQL-31）の writer は
-/// メッセージの開始時に取る（Issue #2410）。先頭が読み取りでも、writer が握られている間は
-/// 先頭文の `RowDescription` より前に `55P03` になり、状態は `'I'` に戻る。
-/// 明示トランザクションの遅延取得（最初の書き込み文で取る）との差を観測する。
+/// 暗黙トランザクション（書き込みが最後以外の複数文メッセージ。WIRE-16・SQL-31）の writer は最初の書き込みの文で取る
+/// （Issue #4675）。先頭が読み取りなら、writer が握られていても読み取りの応答が届き、書き込みの文が `55P03` になって
+/// 状態は `'I'` に戻る。
 #[test]
-fn implicit_message_with_leading_read_is_55p03_before_any_row_description() {
+fn implicit_message_with_leading_read_answers_the_read_before_55p03() {
     let (core, _guard) = new_core_for_2410("write-lock-wait-2410-leading-read", "100");
     let users_path = write_user_store_file(&[
         ("alice", "tenant-a", "correct-horse"),
@@ -202,8 +200,9 @@ fn implicit_message_with_leading_read_is_55p03_before_any_row_description() {
 
     let message = format!("{SELECT_2410}; {}; {SELECT_2410}", insert_2410(2));
     send_simple_query(&mut a, &message);
+    assert!(read_select_ids(&mut a).is_empty());
     let (kind, body) = read_message(&mut a);
-    assert_eq!(kind, b'E', "first message must be ErrorResponse");
+    assert_eq!(kind, b'E', "the write must fail");
     let text = String::from_utf8_lossy(&body);
     assert!(text.contains("55P03"), "{text:?}");
     assert!(
@@ -254,11 +253,10 @@ fn sequential_message_with_trailing_write_runs_leading_read_before_55p03() {
     read_ready_for_query(&mut b);
 }
 
-/// 暗黙トランザクションは先頭文の実行前に writer を待ち、取得後にスナップショットを開く
-/// （Issue #2410。`begin_with_origin` の暗黙腕の順序）。writer を握る同一テナントの別接続が
-/// commit した後に先頭の `SELECT` がその行を読めること、待機中は応答が 1 バイトも届かないことを確認する。
+/// 暗黙トランザクションは最初の書き込みの文で writer を待つ（Issue #4675）。先頭の `SELECT` は待たずに確定済みの行を
+/// 返し、書き込みの文の応答は保持者の commit まで届かない。後続の `SELECT` は、待つ間に commit された行も読む。
 #[test]
-fn implicit_transaction_waits_before_first_statement_and_reads_after_acquiring_writer() {
+fn implicit_transaction_waits_at_the_first_write_and_reads_the_commit_afterwards() {
     let (core, _guard) = new_core_for_2410("write-lock-wait-2410-snapshot", "5000");
     let users_path = write_user_store_file(&[("alice", "tenant-a", "correct-horse")]);
     let addr = spawn_server_with_engine(&users_path, Arc::clone(&core));
@@ -274,6 +272,7 @@ fn implicit_transaction_waits_before_first_statement_and_reads_after_acquiring_w
 
     let message = format!("{SELECT_2410}; {}; {SELECT_2410}", insert_2410(2));
     send_simple_query(&mut a, &message);
+    assert!(read_select_ids(&mut a).is_empty());
     std::thread::sleep(std::time::Duration::from_millis(300));
     a.set_read_timeout(Some(std::time::Duration::from_millis(50)))
         .expect("set timeout");
@@ -294,7 +293,6 @@ fn implicit_transaction_waits_before_first_statement_and_reads_after_acquiring_w
     assert_eq!(read_command_complete(&mut holder), "COMMIT");
     assert_eq!(read_ready_for_query_status(&mut holder), b'I');
 
-    assert_eq!(read_select_ids(&mut a), vec!["1".to_string()]);
     assert_eq!(read_command_complete(&mut a), "INSERT 0 1");
     let mut last = read_select_ids(&mut a);
     last.sort();

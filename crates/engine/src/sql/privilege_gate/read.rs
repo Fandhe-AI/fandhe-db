@@ -299,7 +299,7 @@ pub(crate) fn require_read_privileges(
     judge(snapshot.acl_src)?;
     if let AclSource::Begin(begin) = snapshot.acl_src {
         let caller = StatementCaller {
-            tenant,
+            tenant: Some(tenant),
             session,
             tokens: &resolved,
         };
@@ -356,7 +356,8 @@ pub(crate) fn require_read_privileges_resolved(
 /// 定義の版を照合する文と、その実行者。
 #[derive(Clone, Copy)]
 pub(crate) struct StatementCaller<'a> {
-    pub(crate) tenant: &'a str,
+    /// `EXECUTE` の照会にだけ使う。`None` は未束縛（ACL を引く主体なら照会せず拒否する）。
+    pub(crate) tenant: Option<&'a str>,
     pub(crate) session: &'a SessionState,
     pub(crate) tokens: &'a [Token],
 }
@@ -460,11 +461,14 @@ fn definitions_changed(
     let Some(role) = crate::sql::schema_privilege::acl_checked_principal(caller.session) else {
         return SqlSurfaceError::SerializationFailure;
     };
-    let denied =
-        match crate::catalog::privilege::denied_function_keys_in_txn(latest, caller.tenant, role) {
-            Ok(denied) => denied,
-            Err(e) => return crate::catalog::table_lookup_error(e),
-        };
+    let Some(tenant) = caller.tenant else {
+        return SqlSurfaceError::InsufficientPrivilege;
+    };
+    let denied = match crate::catalog::privilege::denied_function_keys_in_txn(latest, tenant, role)
+    {
+        Ok(denied) => denied,
+        Err(e) => return crate::catalog::table_lookup_error(e),
+    };
     let calls_denied = caller.tokens.windows(2).any(|pair| {
         matches!(pair, [Token::Ident(name), Token::Punct('(')]
             if denied.contains(&name.to_ascii_lowercase()))

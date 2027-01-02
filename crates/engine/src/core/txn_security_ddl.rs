@@ -379,8 +379,6 @@ impl EngineCore {
             }
             ParsedSql::CreateTrigger(stmt) => {
                 require_ddl(session, DdlStatementKind::CreateTrigger)?;
-                // WHEN 条件の定義時の意味検査（Issue #3190。D7）。権限ゲートの後・カタログ書き込みの前。
-                self.validate_trigger_when(stmt)?;
                 reject_schema_keys_after_shape_change(
                     txn.has_function_ddl(),
                     [stmt.function.as_str()],
@@ -392,6 +390,9 @@ impl EngineCore {
                     txn,
                     &[stmt.table.as_str()],
                 )?;
+                // WHEN 条件の定義時の意味検査（Issue #3190。D7）。占有の後で、待つ間に変わった表の列を見る
+                // （Issue #4675）。カタログ書き込みの前。
+                self.validate_trigger_when(stmt)?;
                 txn.mark_ddl_guarded(GuardedKind::Trigger);
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
                 let outcome = crate::sql::trigger_ddl::execute_create_trigger_in(

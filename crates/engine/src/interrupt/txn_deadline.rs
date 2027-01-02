@@ -70,9 +70,15 @@ pub(crate) fn install(at: Instant, holds_writer: bool) -> TxnDeadlineGuard {
     }
 }
 
-/// 占有を取ったので、張ってある上限をここから効かせる。張っていなければ何もしない。
-pub(crate) fn arm() {
-    if SLOT.with(Cell::get).at.is_some() {
+/// 占有を取ったので、張ってある上限をここから効かせる。張っていなければ何もしない。`at` は取得の後の上限の時刻で、
+/// 占有を待った分を起点に足した Tx は、張ったときより後ろになる（Issue #4675）。
+pub(crate) fn arm(at: Option<Instant>) {
+    let mut slot = SLOT.with(Cell::get);
+    if slot.at.is_some() {
+        if at.is_some() {
+            slot.at = at;
+            SLOT.with(|c| c.set(slot));
+        }
         ARMED.with(|c| c.set(true));
     }
 }
@@ -146,13 +152,13 @@ mod tests {
         let reads = clock_reads();
         assert!(check_now().is_ok());
         assert_eq!(clock_reads(), reads, "no clock read without the writer");
-        arm();
+        arm(None);
         assert_eq!(check_now_reason(), Err(InterruptReason::TransactionTimeout));
         assert!(exempt(check_now).is_ok());
         assert!(check().is_err(), "the expiry is latched");
         drop(guard);
         assert!(check_now().is_ok());
-        arm();
+        arm(None);
         assert!(check_now().is_ok(), "nothing to arm");
     }
 
@@ -162,7 +168,7 @@ mod tests {
         let _outer = install(soon(), false);
         {
             let _inner = install(soon(), false);
-            arm();
+            arm(None);
         }
         let _late = advance_clock(LIMIT * 2);
         assert!(check_now().is_err());

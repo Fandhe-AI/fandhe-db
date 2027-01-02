@@ -880,22 +880,98 @@ fn a_statement_parsed_outside_the_transaction_is_judged_at_both_points() {
     }
 }
 
-/// 読み取り専用の暗黙 Tx は開始時点のスナップショットを読むので、明示 Tx と同じく文の開始時点でも判定する。
+/// 占有を取る前の暗黙 Tx（読み書き・読み取り専用）は、文の開始時点の状態だけで判定して読む。前の文の後に確定した
+/// `REVOKE`・`GRANT` は次の文に効き、定義の変化は `40001` にしない（Issue #4675）。
+// intentional: docs/design/privilege-check-paths.md
 #[test]
-fn a_read_only_implicit_transaction_is_judged_at_statement_start() {
-    let (core, _g) = world();
-    apply(&core, "GRANT SELECT ON pt TO u");
-    let mut s = user();
-    let mut setup = core.new_session_transaction();
-    let set = "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY";
-    assert_eq!(run(&core, &mut s, &mut setup, set), "ok");
-    let mut t = core.new_session_transaction();
-    core.begin_implicit_transaction(&mut t, &s)
-        .expect("implicit transaction");
-    let first = core.execute_sql_in_txn(&ctx(), &mut s, &mut t, "SELECT id FROM pt");
-    assert!(first.is_ok(), "{first:?}");
-    apply(&core, "REVOKE SELECT ON pt FROM u");
-    assert_eq!(run(&core, &mut s, &mut t, "SELECT id FROM pt"), "42501");
+fn an_implicit_transaction_without_the_writer_is_judged_at_each_statement() {
+    const READ: &str = "SELECT id FROM pt";
+    for read_only in [false, true] {
+        let (core, _g) = world();
+        for sql in ALL_BEFORE {
+            apply(&core, sql);
+        }
+        apply(&core, "GRANT SELECT ON pt TO u");
+        let mut s = user();
+        core.load_session_udfs(&ctx(), &mut s).expect("udfs");
+        let drawn = code(core.execute_sql_in_session(&ctx(), &mut s, "SELECT nextval('s.q')"));
+        assert_eq!(drawn, "ok");
+        if read_only {
+            let mut setup = core.new_session_transaction();
+            let set = "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY";
+            assert_eq!(run(&core, &mut s, &mut setup, set), "ok");
+        }
+        let mut t = core.new_session_transaction();
+        // 既存のルーチン・採番の現在値の経路も、占有の前のまま読める。
+        core.begin_implicit_transaction(&mut t, &s)
+            .expect("implicit transaction");
+        for (path, sql) in PATHS {
+            if matches!(*path, "ext" | "declare" | "declare hold") {
+                continue;
+            }
+            let got = if *path == "copy to" {
+                code(core.begin_copy_in_txn(&ctx(), &s, &mut t, sql))
+            } else {
+                run(&core, &mut s, &mut t, sql)
+            };
+            assert_eq!(got, "ok", "read_only={read_only} {path}");
+        }
+        t.abort_implicit();
+
+        core.begin_implicit_transaction(&mut t, &s)
+            .expect("implicit transaction");
+        assert_eq!(run(&core, &mut s, &mut t, READ), "ok");
+        apply(&core, "REVOKE SELECT ON pt FROM u");
+        assert_eq!(run(&core, &mut s, &mut t, READ), "42501");
+
+        core.begin_implicit_transaction(&mut t, &s)
+            .expect("implicit transaction");
+        assert_eq!(run(&core, &mut s, &mut t, "SELECT id FROM s.t"), "ok");
+        apply(&core, "GRANT SELECT ON pt TO u");
+        assert_eq!(run(&core, &mut s, &mut t, READ), "ok");
+        apply(&core, "ALTER TABLE pt ADD COLUMN extra BIGINT");
+        assert_eq!(run(&core, &mut s, &mut t, READ), "ok");
+        // 読み書きの Tx では採番の現在値の文も占有を取るので、占有の前の経路は読み取り専用で確かめる。
+        if read_only {
+            assert_eq!(run(&core, &mut s, &mut t, "SELECT currval('s.q')"), "ok");
+            assert_eq!(run(&core, &mut s, &mut t, "SELECT lastval()"), "ok");
+            apply(&core, "REVOKE USAGE ON SEQUENCE s.q FROM u");
+            assert_eq!(run(&core, &mut s, &mut t, "SELECT currval('s.q')"), "42501");
+        }
+        t.abort_implicit();
+    }
+}
+
+/// 既定が `REPEATABLE READ` の読み取り専用の暗黙 Tx は開始時点を読むので、明示 Tx と同じく `BEGIN` の時点と文の開始時点の
+/// 両方で判定する。
+// intentional: docs/design/privilege-check-paths.md
+#[test]
+fn a_repeatable_read_read_only_implicit_transaction_is_judged_at_both_points() {
+    const READ: &str = "SELECT id FROM pt";
+    const GRANT: &str = "GRANT SELECT ON pt TO u";
+    const REVOKE: &str = "REVOKE SELECT ON pt FROM u";
+    for (before, after, want) in [
+        (GRANT, REVOKE, "42501"),
+        (REVOKE, GRANT, "42501"),
+        (GRANT, "ALTER TABLE pt ADD COLUMN extra BIGINT", "40001"),
+    ] {
+        let (core, _g) = world();
+        apply(&core, GRANT);
+        let mut s = user();
+        let mut setup = core.new_session_transaction();
+        for set in [
+            "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+            "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY",
+        ] {
+            assert_eq!(run(&core, &mut s, &mut setup, set), "ok", "{set}");
+        }
+        apply(&core, before);
+        let mut t = core.new_session_transaction();
+        core.begin_implicit_transaction(&mut t, &s)
+            .expect("implicit transaction");
+        apply(&core, after);
+        assert_eq!(run(&core, &mut s, &mut t, READ), want, "{before} / {after}");
+    }
 }
 
 /// `BEGIN` の後に付与した `USAGE` と `EXECUTE` の扱い。表の読み取りの `USAGE` は、簡易クエリは名前の解決の時点（最新）で

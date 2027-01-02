@@ -89,7 +89,7 @@ impl EngineCore {
                     return Err(after_ddl_unsupported());
                 }
                 // 実体化の認可（#3629。`WITH NO DATA` も対象）は、この入口の writer の取得・名前の存在確認（`IF NOT EXISTS`
-                // の no-op を含む）より前（権限の無い主体へ対象の有無を返さない。暗黙 Tx は開始時に writer 取得済み）。結果は本体へ渡す（再解決しない）。
+                // の no-op を含む）より前（権限の無い主体へ対象の有無を返さない。暗黙 Tx は、先の書き込みの文があれば取得済み）。結果は本体へ渡す（再解決しない）。
                 let targets = self.authorize_txn_matview_targets(ctx, stmt.name())?;
                 txn.ensure_writer(ctx)?;
                 self.require_creation_target(ctx, session, stmt.public_qualified, stmt.name())?;

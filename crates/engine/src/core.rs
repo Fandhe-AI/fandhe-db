@@ -3928,6 +3928,8 @@ impl ParsedSql {
 #[derive(Clone, Copy)]
 pub(crate) enum PathSnap<'a> {
     Read(&'a redb::ReadTransaction),
+    /// 文の開始時点のスナップショット（占有を遅らせる暗黙 Tx）。権限は 1 つの時点だけで判定する（Issue #4675）。
+    Statement(&'a redb::ReadTransaction),
     Writer(&'a redb::WriteTransaction),
 }
 
@@ -3935,7 +3937,7 @@ impl<'a> PathSnap<'a> {
     /// 確定済み側のスナップショット（`Writer` は `None`）。
     fn as_read(self) -> Option<&'a redb::ReadTransaction> {
         match self {
-            Self::Read(r) => Some(r),
+            Self::Read(r) | Self::Statement(r) => Some(r),
             Self::Writer(_) => None,
         }
     }
@@ -4008,6 +4010,20 @@ impl ParsedSql {
             ParsedSql::SessionRouted(r) => r.inner_mut().use_typed_aggregates(),
             _ => {}
         }
+    }
+}
+
+/// 実行すると行を書く文か。書き込みの網羅分類（[`classify_write`]）の対象があるもののうち、実行しない `EXPLAIN` を除く。
+///
+/// [`classify_write`]: crate::sql::privilege_gate::write::classify_write
+fn writes_rows(parsed: &ParsedSql) -> bool {
+    match parsed {
+        ParsedSql::ExplainInsert(_) | ParsedSql::ExplainDml(_) | ParsedSql::Partitioned(_) => false,
+        ParsedSql::ExplainVerbose(inner) | ParsedSql::ExplainJson(inner) => writes_rows(inner),
+        ParsedSql::SessionRouted(routed) => routed.is_persistent() && writes_rows(routed.inner()),
+        other => !crate::sql::privilege_gate::write::classify_write(other)
+            .targets
+            .is_empty(),
     }
 }
 
@@ -5448,8 +5464,8 @@ impl EngineCore {
     ///
     /// 明示・暗黙トランザクション内の `CREATE MATERIALIZED VIEW`（`WITH NO DATA`・`IF NOT EXISTS` を含む全形）は、
     /// 実行者がすべての対象文脈を包含する場合（同一テナントで、対象の許可可視性が実行者の部分集合）に限り
-    /// 受理し、それ以外は存在判定・走査の前（明示 Tx では writer の取得の前。暗黙 Tx は開始時に writer を取るため、競合時は
-    /// `55P03` が先）に `42501` で拒否する（#3629 の判断）。別テナントの
+    /// 受理し、それ以外は存在判定・走査の前（この文の writer の取得の前。暗黙 Tx で先の書き込みの文が writer を取って
+    /// いれば、競合の `55P03` はその文で先に返る）に `42501` で拒否する（#3629 の判断）。別テナントの
     /// 文脈を含めると、Tx 内の CREATE は誰が実行しても拒否される。autocommit は分離した実行境界のまま（他文脈は印とジョブ）で、Tx 内の包含しない構成の `42501` は据え置く（#3632 で決定）。
     pub fn with_materialization_contexts(mut self, contexts: Vec<PolicyContext>) -> Self {
         let mut keyed: Vec<(crate::catalog::materialized::ContextKey, PolicyContext)> = contexts
@@ -5769,8 +5785,21 @@ impl EngineCore {
             StatementRole::per_statement(),
             AfterWriter::NotNeeded(NotNeeded::JudgedPerStatement),
             StatementViews::None,
-            || txn.begin_implicit(&self.storage, session),
+            || txn.begin_implicit_deferred(&self.storage, session, false),
         )
+    }
+
+    /// 暗黙 Tx が、実行の前に占有を取る文か（Issue #4675）。行を書く文、`DO`、ルーチン・採番を呼ぶ文。
+    /// 行の書き込みは [`writes_rows`]（`classify_write` の網羅 `match`）が追随する。DDL は各腕が占有を取る。
+    /// 行を書く文を介さずにルーチンの本体を実行する文を足すときは、ここへ加える。
+    fn takes_writer_at_start(session: &crate::sql::mode::SessionState, parsed: &ParsedSql) -> bool {
+        match parsed {
+            ParsedSql::SessionRouted(routed) if routed.is_persistent() => {
+                Self::takes_writer_at_start(session, routed.inner())
+            }
+            ParsedSql::Do(_) => true,
+            other => writes_rows(other) || Self::calls_session_routine(session, other),
+        }
     }
 
     /// Sync 区間の暗黙 Tx で最初の書き込み Execute が区間 Tx を開始してよい文か（Issue #4321）。
@@ -5912,7 +5941,7 @@ impl EngineCore {
             StatementRole::per_statement(),
             AfterWriter::NotNeeded(NotNeeded::JudgedPerStatement),
             StatementViews::None,
-            || txn.begin_implicit_with(&self.storage, session, nowait),
+            || txn.begin_implicit_deferred(&self.storage, session, nowait),
         )
     }
 
@@ -8413,7 +8442,7 @@ impl EngineCore {
             Err(e) => {
                 return Err(match gate_tokens {
                     Some(t) => self.mask_failed_simple_parse(
-                        session, tenant, t, resolver, &hits, path_error, read_snap, acl_writer, e,
+                        session, tenant, t, resolver, &hits, path_error, path_src, acl_writer, e,
                     ),
                     None => e,
                 });
@@ -8428,7 +8457,7 @@ impl EngineCore {
                 &mut gate_tokens,
                 crate::sql::privilege_gate::read::classify(&parsed),
                 crate::sql::privilege_gate::read::ParsedScope {
-                    acl_src: Self::gate_acl_source(&parsed, read_snap, acl_writer),
+                    acl_src: Self::gate_acl_source(&parsed, path_src, acl_writer),
                     parsed_relations: &hits.recorded_names(),
                     expanded: &hits.expanded_views(),
                 },
@@ -8441,7 +8470,7 @@ impl EngineCore {
                 &mut gate_tokens,
                 &parsed,
                 crate::sql::privilege_gate::read::ParsedScope {
-                    acl_src: Self::gate_acl_source(&parsed, read_snap, acl_writer),
+                    acl_src: Self::gate_acl_source(&parsed, path_src, acl_writer),
                     parsed_relations: &hits.recorded_names(),
                     expanded: &hits.expanded_views(),
                 },
@@ -8480,7 +8509,7 @@ impl EngineCore {
         resolver: Option<crate::sql::relation_name::SchemaResolver<'_>>,
         hits: &crate::sql::temp_catalog::RelationHits,
         path_error: Option<crate::sql::allowlist::SqlSurfaceError>,
-        read_snap: Option<&redb::ReadTransaction>,
+        path_src: Option<PathSnap<'_>>,
         acl_writer: Option<crate::sql::privilege_gate::read::AclSource<'_>>,
         original: crate::sql::allowlist::SqlSurfaceError,
     ) -> crate::sql::allowlist::SqlSurfaceError {
@@ -8507,7 +8536,7 @@ impl EngineCore {
             }
             Err(e) => return e,
         }
-        let begin_src = || read_snap.map_or(AclSource::Latest, AclSource::Begin);
+        let begin_src = || Self::txn_acl_source(path_src);
         let points = match acl_writer.unwrap_or_else(begin_src) {
             AclSource::Begin(begin) => acl_points::AclPoints::of_failed_simple(&tokens, begin),
             src => src.into(),
@@ -8525,19 +8554,29 @@ impl EngineCore {
     }
 
     /// 権限ゲートの ACL の読み取り元。`acl_writer`（結線済みの `RENAME TO` を積んだ Tx の共有 write txn。
-    /// `txn_ddl::renamed_acl_writer`。Issue #3782）があればそれを正とし、`Latest` へ落とさない。無ければ従来どおり
-    /// [`Self::acl_snapshot_for`]。`read_snap` は占有を取る前の明示 Tx の `BEGIN` のスナップショットに限る。
+    /// `txn_ddl::renamed_acl_writer`。Issue #3782）があればそれを正とし、`Latest` へ落とさない。無ければ `path_src` の
+    /// 時点（[`Self::txn_acl_source`]）で、最新のカタログで実行する文（[`Self::acl_snapshot_for`]）は `Latest`。
     fn gate_acl_source<'a>(
         parsed: &ParsedSql,
-        read_snap: Option<&'a redb::ReadTransaction>,
+        path_src: Option<PathSnap<'a>>,
         acl_writer: Option<crate::sql::privilege_gate::read::AclSource<'a>>,
     ) -> crate::sql::privilege_gate::read::AclSource<'a> {
-        match acl_writer {
-            Some(src) => Self::acl_source_for(parsed, src),
-            None => Self::acl_snapshot_for(parsed, read_snap).map_or(
-                crate::sql::privilege_gate::read::AclSource::Latest,
-                crate::sql::privilege_gate::read::AclSource::Begin,
-            ),
+        Self::acl_source_for(
+            parsed,
+            acl_writer.unwrap_or_else(|| Self::txn_acl_source(path_src)),
+        )
+    }
+
+    /// Tx の読み取り元に対応する ACL の時点。`BEGIN` の時点（`Read`）は `Begin`（2 重に判定する）、文の時点
+    /// （`Statement`）はそのスナップショット 1 つ、ほかは `Latest`。
+    fn txn_acl_source(
+        path_src: Option<PathSnap<'_>>,
+    ) -> crate::sql::privilege_gate::read::AclSource<'_> {
+        use crate::sql::privilege_gate::read::AclSource;
+        match path_src {
+            Some(PathSnap::Read(s)) => AclSource::Begin(s),
+            Some(PathSnap::Statement(s)) => AclSource::Snapshot(s),
+            Some(PathSnap::Writer(_)) | None => AclSource::Latest,
         }
     }
 
@@ -8707,7 +8746,7 @@ impl EngineCore {
         let schema_id = |name: &str| {
             with_snap(&|snap| {
                 let id = match snap {
-                    PathSnap::Read(r) => sid(r, tenant, name)?,
+                    PathSnap::Read(r) | PathSnap::Statement(r) => sid(r, tenant, name)?,
                     PathSnap::Writer(w) => sid(
                         &crate::storage::read_source::ExistenceCachedWriteTxn::new(
                             w,
@@ -8721,7 +8760,7 @@ impl EngineCore {
                     return Ok(None);
                 };
                 let verdict = match snap {
-                    PathSnap::Read(r) => usage(r, session, tenant, id),
+                    PathSnap::Read(r) | PathSnap::Statement(r) => usage(r, session, tenant, id),
                     PathSnap::Writer(w) => usage(
                         &crate::storage::read_source::ExistenceCachedWriteTxn::new(
                             w,
@@ -8744,7 +8783,7 @@ impl EngineCore {
         let creation_schema_id = |name: &str| {
             with_snap(&|snap| {
                 let id = match snap {
-                    PathSnap::Read(r) => sid(r, tenant, name)?,
+                    PathSnap::Read(r) | PathSnap::Statement(r) => sid(r, tenant, name)?,
                     PathSnap::Writer(w) => sid(
                         &crate::storage::read_source::ExistenceCachedWriteTxn::new(
                             w,
@@ -8758,7 +8797,7 @@ impl EngineCore {
                     return Ok(None);
                 };
                 match snap {
-                    PathSnap::Read(r) => usage(r, session, tenant, id)?,
+                    PathSnap::Read(r) | PathSnap::Statement(r) => usage(r, session, tenant, id)?,
                     PathSnap::Writer(w) => usage(
                         &crate::storage::read_source::ExistenceCachedWriteTxn::new(
                             w,
@@ -8835,7 +8874,7 @@ impl EngineCore {
             let tables_only = matches!(overlay, OverlayRelation::AbsentFromWriteTxn);
             let run = |snap: PathSnap<'_>| {
                 match snap {
-                    PathSnap::Read(r) => probe(r, key, kind, tables_only),
+                    PathSnap::Read(r) | PathSnap::Statement(r) => probe(r, key, kind, tables_only),
                     PathSnap::Writer(w) => probe(w, key, kind, tables_only),
                 }
                 .map_err(crate::catalog::table_lookup_error)
@@ -9494,6 +9533,7 @@ impl EngineCore {
         // 最新のカタログで判定する文（静的な `EXPLAIN`・`USING PLAN`）は、`BEGIN` の後でも最新のカタログで
         // 解決し直す（読み取り元の選択を先に行い、Describe(S)・Bind の判定と揃える。Issue #3561）。
         let begin = Self::describe_snapshot(txn)?;
+        let shared = Self::statement_snapshot_of(txn)?.or(shared);
         let snap = Self::acl_snapshot_for(&prepared.dummy_parsed, begin);
         // 同じ Tx で作った型・SCHEMA を未修飾名の解決に含める（`CREATE TABLE` に限る。Parse の時点では
         // 共有 write txn を参照できないため、Bind・Describe(S) のここで解決し直す。Issue #3547）。
@@ -10426,6 +10466,7 @@ impl EngineCore {
         let _pin = autocommit_read_point::PinnedReadScope::enter(self, session, parsed, point);
         let _expect = returning_expect::ExpectScope::enter(parsed, expected_columns);
         Self::check_resolution_tenant(session, ctx)?;
+        txn.refresh_statement_snapshot()?;
         let names = self.txn_display_names(ctx.tenant_id(), txn);
         let identity = identity.filter(|_| session.object_privileges_enforced());
         // 記録が無ければ、作り直しを始める前（writer を放した直後）に引く。
@@ -10499,6 +10540,7 @@ impl EngineCore {
         parsed: &ParsedSql,
         expected_columns: Option<&[crate::sql::exec::ColumnMeta]>,
     ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
+        txn.refresh_statement_snapshot()?;
         let _expect = returning_expect::ExpectScope::enter(parsed, expected_columns);
         Self::check_resolution_tenant(session, ctx)?;
         let names = self.txn_display_names(ctx.tenant_id(), txn);
@@ -12300,7 +12342,7 @@ impl EngineCore {
         // 共有するこの Parse ローカルのキャッシュ（Issue #3706）。Parse の間に write txn への書き込みは無い。
         let table_existence = crate::storage::read_source::TableExistenceCache::default();
         let probe = |schema: &str| match (tenant, probe_src) {
-            (Some(t), Some(PathSnap::Read(snap))) => {
+            (Some(t), Some(PathSnap::Read(snap) | PathSnap::Statement(snap))) => {
                 crate::catalog::namespace::schema_id_in_txn(snap, t, schema)
                     .map_err(crate::catalog::table_lookup_error)
             }
@@ -15105,6 +15147,9 @@ impl EngineCore {
                             crate::sql::transaction::TxnReadSource::BeginSnapshot(snap) => {
                                 Some(PathSnap::Read(snap))
                             }
+                            crate::sql::transaction::TxnReadSource::StatementSnapshot(snap) => {
+                                Some(PathSnap::Statement(snap))
+                            }
                             // 影響範囲を `CREATE TABLE` 等と権限・ポリシー・トリガの DDL に絞る（Issue #4028）。
                             // Issue #3749・#4032: `schema_added` のみの Tx は writer で解決する。
                             crate::sql::transaction::TxnReadSource::Writer(w)
@@ -15189,6 +15234,7 @@ impl EngineCore {
         sql: &str,
     ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
         Self::check_resolution_tenant(session, ctx)?;
+        txn.refresh_statement_snapshot()?;
         let names = self.txn_display_names(ctx.tenant_id(), txn);
         let role = self.statement_role(Some(ctx.tenant_id()), session)?;
         let result = if txn.status() == crate::sql::transaction::TransactionStatus::Idle {
@@ -15550,6 +15596,11 @@ impl EngineCore {
                     self.check_schema_usage_at_both_points(snap, tenant, session, id)
                 })?
             }
+            TxnReadSource::StatementSnapshot(snap) => {
+                crate::sql::set_constraints::resolve_target(snap, session, tenant, v, &|id| {
+                    self.check_schema_usage_for_in_txn(snap, tenant, session, id)
+                })?
+            }
             TxnReadSource::Writer(w) => {
                 crate::sql::set_constraints::resolve_target(w, session, tenant, v, &|id| {
                     self.check_schema_usage_for_in_txn(w, tenant, session, id)
@@ -15665,6 +15716,12 @@ impl EngineCore {
             if let Some(outcome) = self.precheck_before_writer(ctx, session, parsed, true)? {
                 return Ok(outcome);
             }
+        }
+
+        // Issue #4675: 書きうる文は、暗黙 Tx では各腕の束縛・読み取りより前のここで占有を取る。暗黙 Tx は読み取りを
+        // 記録しないので、読み取りから占有までの間の変更を後から見つけられない（明示 Tx は `40001` で見つける）。
+        if txn.writer_is_deferred() && Self::takes_writer_at_start(session, parsed) {
+            txn.ensure_writer(ctx)?;
         }
 
         // 注意（Issue #1182・#1272）: 明示トランザクション内の `RETURNING` は `INSERT`
@@ -16593,11 +16650,13 @@ impl EngineCore {
         #[cfg(test)]
         declare_stage_hook::fire(declare_stage_hook::DeclareStage::ReadSourceOpened);
         let inner = match source_of(txn, outside_txn)? {
-            TxnReadSource::BeginSnapshot(snap) => crate::sql::cursor::validate_declare_inner(
-                query,
-                wrap!(&crate::catalog::ViewWriteSnapshot::over(snap)),
-                self.nesting_limits,
-            )?,
+            TxnReadSource::BeginSnapshot(snap) | TxnReadSource::StatementSnapshot(snap) => {
+                crate::sql::cursor::validate_declare_inner(
+                    query,
+                    wrap!(&crate::catalog::ViewWriteSnapshot::over(snap)),
+                    self.nesting_limits,
+                )?
+            }
             TxnReadSource::Writer(w) => crate::sql::cursor::validate_declare_inner(
                 query,
                 wrap!(&crate::catalog::ViewWriteSnapshot::over(w)),
@@ -16634,17 +16693,18 @@ impl EngineCore {
             Self::schema_fn_writer(txn)?
         };
         let (outcome, premise) = match source_of(txn, outside_txn)? {
-            TxnReadSource::BeginSnapshot(snap) => self.declare_cursor_source(
-                ctx,
-                session,
-                &inner,
-                query,
-                &parsed,
-                remaining_bytes,
-                hold,
-                snap,
-                schema_writer,
-            )?,
+            TxnReadSource::BeginSnapshot(snap) | TxnReadSource::StatementSnapshot(snap) => self
+                .declare_cursor_source(
+                    ctx,
+                    session,
+                    &inner,
+                    query,
+                    &parsed,
+                    remaining_bytes,
+                    hold,
+                    snap,
+                    schema_writer,
+                )?,
             TxnReadSource::Writer(write_txn) => {
                 // 宣言時の SCHEMA・ACL の存在確認を、この 1 回の宣言の間だけ共有する（Issue #3706。間に書き込みは無い）。
                 let table_existence = crate::storage::read_source::TableExistenceCache::default();
@@ -16772,7 +16832,8 @@ impl EngineCore {
         use crate::sql::allowlist::Statement;
         if let Statement::Explain(target) = &stmt {
             if Self::is_read_explain_target(target) {
-                if let crate::sql::transaction::TxnReadSource::BeginSnapshot(snap) =
+                if let crate::sql::transaction::TxnReadSource::BeginSnapshot(snap)
+                | crate::sql::transaction::TxnReadSource::StatementSnapshot(snap) =
                     txn.read_source()?
                 {
                     return self.execute_explain_from(
@@ -16833,6 +16894,7 @@ impl EngineCore {
             let reg_src = match txn.read_source()? {
                 TxnReadSource::Writer(w) => reg_scope::RegSrc::Writer(w),
                 TxnReadSource::BeginSnapshot(r) => reg_scope::RegSrc::Snapshot(r),
+                TxnReadSource::StatementSnapshot(r) => reg_scope::RegSrc::Statement(r),
                 TxnReadSource::Committed => reg_scope::RegSrc::Committed,
             };
             let txn_mode = txn.access_mode();
@@ -16849,7 +16911,7 @@ impl EngineCore {
             // writer 取得前は `BEGIN` 時点のスナップショットで読む（SQL-19・SQL-31・Issue #2403）。
             // `USING PLAN` の SELECT と `EXPLAIN` は自前で確定スナップショットを開く既存経路のまま
             // （設計記録 explicit-transaction.md の既知の残り）。
-            TxnReadSource::BeginSnapshot(snap) => {
+            TxnReadSource::BeginSnapshot(snap) | TxnReadSource::StatementSnapshot(snap) => {
                 return match stmt {
                     Statement::Select(ref v) if v.using_plan().is_some() => {
                         self.execute_validated_in_session(ctx, session, stmt)
@@ -17175,6 +17237,19 @@ impl EngineCore {
         }
     }
 
+    /// 占有を遅らせる暗黙 Tx の占有の前なら、この文のスナップショット。準備済みの文の判定が「最新」の代わりに使う。
+    pub(crate) fn statement_snapshot_of<'t>(
+        txn: &'t crate::sql::transaction::SessionTransaction<'_>,
+    ) -> Result<Option<&'t redb::ReadTransaction>, crate::sql::allowlist::SqlSurfaceError> {
+        if txn.status() != crate::sql::transaction::TransactionStatus::InTransaction {
+            return Ok(None);
+        }
+        match txn.read_source()? {
+            crate::sql::transaction::TxnReadSource::StatementSnapshot(snap) => Ok(Some(snap)),
+            _ => Ok(None),
+        }
+    }
+
     /// [`Self::describe_prepared_in_session`] の明示トランザクション対応版（拡張クエリの Describe 'S' が
     /// パラメータ付きの文に対して呼ぶ。Issue #2403）。writer 取得前は `BEGIN` 時点のスナップショットで
     /// 結果列を決め、Bind・Execute と読み取り源を揃える。
@@ -17234,6 +17309,7 @@ impl EngineCore {
             // （`Idle`・writer 取得後）と、最新のカタログで権限を見て実行する文（静的な `EXPLAIN`・`USING PLAN`。
             // `acl_snapshot_for`）は、ここで 1 回だけ開く最新の確定済みスナップショットを共有する。
             let begin_snap = Self::describe_snapshot(txn)?;
+            let injected_latest = Self::statement_snapshot_of(txn)?.or(injected_latest);
             let reads_begin = Self::acl_snapshot_for(&prepared.dummy_parsed, begin_snap).is_some();
             let latest_own;
             let src = if reads_begin {
@@ -24902,6 +24978,7 @@ impl EngineCore {
         sql: &str,
         pin: Option<&[(usize, crate::sql::lexer::Token)]>,
     ) -> Result<CopyPlan, crate::sql::allowlist::SqlSurfaceError> {
+        txn.refresh_statement_snapshot()?;
         Self::check_resolution_tenant(session, ctx)?;
         // 自動コミット（`Idle`）・明示トランザクションのどちらの `COPY ... TO` 走査にも束縛する
         // （[`Self::begin_copy`] と同じ理由）。
@@ -24999,6 +25076,9 @@ impl EngineCore {
             crate::sql::transaction::TxnReadSource::BeginSnapshot(snap) => {
                 Some(PathSnap::Read(snap))
             }
+            crate::sql::transaction::TxnReadSource::StatementSnapshot(snap) => {
+                Some(PathSnap::Statement(snap))
+            }
             crate::sql::transaction::TxnReadSource::Writer(w)
                 if txn.ddl_schema_empty_changes_only() || txn.ddl_acl_writer_wired() =>
             {
@@ -25075,7 +25155,12 @@ impl EngineCore {
         let acl_snap = if txn.status() == crate::sql::transaction::TransactionStatus::InTransaction
         {
             match txn.read_source()? {
-                crate::sql::transaction::TxnReadSource::BeginSnapshot(snap) => Some(snap),
+                crate::sql::transaction::TxnReadSource::BeginSnapshot(snap) => {
+                    Some(PathSnap::Read(snap))
+                }
+                crate::sql::transaction::TxnReadSource::StatementSnapshot(snap) => {
+                    Some(PathSnap::Statement(snap))
+                }
                 _ => None,
             }
         } else {
@@ -25084,10 +25169,7 @@ impl EngineCore {
         // 結線済みの `RENAME TO` を積んだ Tx は write txn を読む（改名後の ACL・所有者。Issue #3782）。
         let acl_src = match txn_ddl::acl_source_for_txn(txn) {
             Some(src) => src,
-            None => acl_snap.map_or(
-                crate::sql::privilege_gate::read::AclSource::Latest,
-                crate::sql::privilege_gate::read::AclSource::Begin,
-            ),
+            None => Self::txn_acl_source(acl_snap),
         };
         // `BEGIN` の時点の権限で判定する明示 Tx では、最新の権限も判定する（SQL-40。失敗した検証も同じ）。
         let both_points = matches!(
@@ -25104,7 +25186,8 @@ impl EngineCore {
         let tenant = ctx.tenant_id();
         let (stmt, expanded) = if crate::sql::allowlist::is_copy_to_statement(&copy_tokens) {
             match txn.read_source()? {
-                crate::sql::transaction::TxnReadSource::BeginSnapshot(snap) => self
+                crate::sql::transaction::TxnReadSource::BeginSnapshot(snap)
+                | crate::sql::transaction::TxnReadSource::StatementSnapshot(snap) => self
                     .validate_copy_gated(
                         session,
                         tenant,
@@ -25209,7 +25292,8 @@ impl EngineCore {
             // 方針。[`Self::read_only_in_active_txn`] 参照）。
             // writer 取得前は `BEGIN` 時点のスナップショットで走査する（SQL-19・Issue #2403）。
             match txn.read_source()? {
-                crate::sql::transaction::TxnReadSource::BeginSnapshot(snap) => {
+                crate::sql::transaction::TxnReadSource::BeginSnapshot(snap)
+                | crate::sql::transaction::TxnReadSource::StatementSnapshot(snap) => {
                     let schema = table_schema_in(snap, v.inner.table_name())?;
                     let writer = Self::schema_fn_writer(txn)?;
                     let result = self.run_copy_to_with_schema_fn(ctx, session, writer, || {
@@ -25281,7 +25365,9 @@ impl EngineCore {
         let plan = crate::sql::sequence_scan::split(scan, session.udfs(), &self.result_limits)?;
         let table = plan.remaining.table_name();
         let schema = match txn.read_source()? {
-            TxnReadSource::BeginSnapshot(snap) => table_schema_in(snap, table)?,
+            TxnReadSource::BeginSnapshot(snap) | TxnReadSource::StatementSnapshot(snap) => {
+                table_schema_in(snap, table)?
+            }
             TxnReadSource::Writer(w) => table_schema_in(w, table)?,
             TxnReadSource::Committed => self.read_txn_with_schema(table)?.1,
         };

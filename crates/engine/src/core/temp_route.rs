@@ -1864,6 +1864,7 @@ impl EngineCore {
         let begin = Self::describe_snapshot(txn)?;
         // 生存・USAGE・表の権限は、1 回だけ開く同じ最新のスナップショットで判定する。
         let latest_own;
+        let shared = Self::statement_snapshot_of(txn)?.or(shared);
         let latest = if session.object_privileges_enforced() && writer.is_none() && shared.is_none()
         {
             latest_own = self.begin_read_txn()?;
@@ -1932,15 +1933,17 @@ impl EngineCore {
                 return Ok(PreparedRelationIdentity::default());
             }
             let names = prepared_relation_names(prepared)?;
-            let read_snap =
-                if txn.status() == crate::sql::transaction::TransactionStatus::InTransaction {
-                    match txn.read_source()? {
-                        crate::sql::transaction::TxnReadSource::BeginSnapshot(snap) => Some(snap),
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
+            let read_snap = if txn.status()
+                == crate::sql::transaction::TransactionStatus::InTransaction
+            {
+                match txn.read_source()? {
+                    crate::sql::transaction::TxnReadSource::BeginSnapshot(snap)
+                    | crate::sql::transaction::TxnReadSource::StatementSnapshot(snap) => Some(snap),
+                    _ => None,
+                }
+            } else {
+                None
+            };
             // DDL 済みの Tx は ACL・USAGE と同じ共有 write txn から引く（同じ Tx の作り直しを含む。Issue #4343）。
             let (ids, revisions) = match (Self::acl_source_in_txn(txn), read_snap) {
                 (Some(acl), _) if acl.write_txn().is_some() => {
@@ -2032,7 +2035,8 @@ impl EngineCore {
         txn.status() == crate::sql::transaction::TransactionStatus::InTransaction
             && matches!(
                 txn.read_source(),
-                Ok(crate::sql::transaction::TxnReadSource::BeginSnapshot(_))
+                Ok(crate::sql::transaction::TxnReadSource::BeginSnapshot(_)
+                    | crate::sql::transaction::TxnReadSource::StatementSnapshot(_))
             )
     }
 
@@ -2090,10 +2094,12 @@ impl EngineCore {
                 &prepared.dummy_parsed,
                 Self::acl_source_in_txn(txn),
                 Self::describe_snapshot(txn)?,
-                point.snapshot_for(txn).map_or(
-                    crate::sql::privilege_gate::read::AclSource::Latest,
-                    crate::sql::privilege_gate::read::AclSource::Snapshot,
-                ),
+                Self::statement_snapshot_of(txn)?
+                    .or(point.snapshot_for(txn))
+                    .map_or(
+                        crate::sql::privilege_gate::read::AclSource::Latest,
+                        crate::sql::privilege_gate::read::AclSource::Snapshot,
+                    ),
             );
             for acl_src in points.iter() {
                 self.require_token_schema_usage(session, &prepared.tokens, acl_src)?;
@@ -2153,17 +2159,17 @@ impl EngineCore {
                 {
                     let mut names = prepared_relation_names(prepared)?;
                     names.extend(copy_target.filter(|t| !names.contains(t)));
+                    // テナントが無ければ、ACL を引く主体は照合せず拒否する。ACL を引かない主体は `EXECUTE` を照会しない。
+                    let tenant = session.resolution_tenant();
+                    if tenant.is_none() && Principal::from_session(session).needs_acl_lookup() {
+                        return Err(SqlSurfaceError::InsufficientPrivilege);
+                    }
                     crate::sql::privilege_gate::read::require_unchanged_definitions(
                         begin,
                         latest,
                         &names,
                         crate::sql::privilege_gate::read::StatementCaller {
-                            // テナントは `EXECUTE` の照会にだけ使う（ACL を引かない主体は照会しない）。
-                            tenant: session
-                                .resolution_tenant()
-                                .or((!Principal::from_session(session).needs_acl_lookup())
-                                    .then_some(""))
-                                .ok_or(SqlSurfaceError::InsufficientPrivilege)?,
+                            tenant,
                             session,
                             tokens: &prepared.tokens,
                         },

@@ -453,7 +453,8 @@ FailedRecoverable(Box<ActiveTxn<'e>>), Failed { session_at_begin: SessionState, 
     になり、以降の文は `25P02`、受理するのは `ROLLBACK` だけ。取得前は何も書いていない。
   - `ensure_writer` は 1a-3 の「gate 取得 → permit 保持のまま判定 → 格納」の挿入点で、`40001` 判定は
     #2405 で入った（1a-11）。
-  - 暗黙トランザクション（WIRE-16）は従来どおり開始時に writer を取る（スナップショットは取得後に開く。#2401）。
+  - 暗黙トランザクション（WIRE-16）は開始時に writer を取る（スナップショットは取得後に開く。#2401）。Issue #4675 で、
+    形によって最初の書き込みへ移した（下の「暗黙 Tx の占有の時点」）。
   - 取得の前後の回帰（read-your-writes・COMMIT までの隔離・ROLLBACK 後のキャッシュ非汚染・ファイル形
     `INSERT`・`USING PLAN`・`EXPLAIN`・`COPY FROM`・`setval`）は #2402 のテストで固定済み（SQL-19・SQL-31）。
   - **読み取りの意味（#2403 で結線済み）**: 読み取り源は `SessionTransaction::read_source` の三分岐で選ぶ。
@@ -611,7 +612,7 @@ FailedRecoverable(Box<ActiveTxn<'e>>), Failed { session_at_begin: SessionState, 
 | 文の開始時・`COMMIT` | `max_duration`・`max_statements` を検査する |
 | 占有を持つ Tx の文の実行中（DML・`SELECT`・DDL・`DO`・関数・`COPY`。`USING PLAN` の LLM を待つ間を含む）と、`COMMIT` の中の遅延 `FOREIGN KEY` の検査 | `max_duration` の残りで打ち切る。確認点の無い処理（下の表）は、その処理が終わるまで止まらない |
 | 明示 Tx の途中の文が占有を待つ間 | `max_duration` の残りで待つのをやめ、`55P03` にする（DDL は以前から `54000`。下の説明） |
-| 暗黙 Tx（複数文・Sync 区間・文単位）が開始で占有を待つ間 | 効かない。暗黙 Tx の時間は、占有を取ってから数える。書き込みロックの待機上限（`55P03`）で終わる |
+| 暗黙 Tx（複数文・Sync 区間・文単位）が占有を待つ間 | 効かない。待った時間は数えない（最初の書き込みで取る Tx は、起点を待った分だけ 1 回後ろへずらす）。書き込みロックの待機上限（`55P03`）で終わる |
 | 確定（物理的な commit） | 効かない。始めた確定は最後まで行う |
 | wire を通さない埋め込み利用で、次の文を送らない間 | 自動では効かない（期限は次の文か `COMMIT` で検査する）。呼び出し側が `release_if_expired` で放す（下の「埋め込み利用」） |
 
@@ -806,7 +807,7 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
   - redb の fork: 依存の変更になる
 - **D3: 1 つの DDL 文の中で write txn を 2 つ以上開く本体は、Tx 内では受理しない**。単一の write txn へ組み直すまで `0A000` のまま（fail-closed）。1 文の DDL の原子性（SQL-23 の改訂注記・TABLE-10）は従来どおり維持する
 - **D4: DDL が触れたすべての表（作成・削除・rename の新旧の名前・依存の連鎖で変わった表）について `commit_log::note_ddl` を呼ぶ**。呼び漏れは既存の `CommitFootprintUnrecordable`（`54000`）で commit 前に拒否される。この fail-closed は緩めない
-- **D5: 文の実行ディスパッチは起源（明示 Tx か暗黙 Tx か）を区別しない**（既存方針）。受理した DDL は暗黙 Tx（WIRE-16）でも同じ規則で積まれる。暗黙 Tx の writer は従来どおり開始時に取得する
+- **D5: 文の実行ディスパッチは起源（明示 Tx か暗黙 Tx か）を区別しない**（既存方針）。受理した DDL は暗黙 Tx（WIRE-16）でも同じ規則で積まれる。暗黙 Tx の writer の取得の時点は「暗黙 Tx の占有の時点」（Issue #4675）
 - **D6: PL/pgSQL の本体と `DO` の中の DDL は、引き続き `0A000` で拒否する**。入れ子の文が `execute_in_active_txn_inner` を通るため、トップレベルの受理がそのまま入れ子へ広がる。これを防ぐゲートを各子 Issue の実装時に置く。内部 savepoint（`EXCEPTION` 節）は差分方式の対象外（#2227・#2879 節）
 
 ### DDL 種別ごとの Tx 内の扱い
@@ -1391,18 +1392,15 @@ production コード（`crates/wire-server/src/`）は無変更・テスト専�
   順序）、wire の `crates/wire-server/tests/recover12_explicit_txn_resend.rs`（層 A）、
   `three_client_e2e.rs` の層 B（psql／psycopg／node pg の 3 クライアント。
   [`three-client-e2e-harness.md`](./three-client-e2e-harness.md)）。
-- 暗黙トランザクションが従来どおり開始時に writer を取ることの固定（Issue #2401。SQL-31・
-  WIRE-16。本番コードの変更は無い）: 取得は開始時の 1 回だけで最初の書き込み文では取り直さない
-  （`core/deferred_writer_tests.rs`。明示 Tx との対照つき）、先頭の読み取りを跨いで保持する・
-  開始自体が `55P03` で `Idle` のまま 1 文も実行されない（`tests/core_misc/wire16_implicit_txn.rs`）、
-  待機上限での `55P03`（`tests/write_lock_wait.rs`）、wire 越しの複数文メッセージ
-  （`crates/wire-server/tests/write_lock_wait_parity.rs`）。
-- wire 越しの開始時取得と状態バイトの固定（Issue #2410。SQL-31・WIRE-16・WIRE-19。本番コードの
-  変更は無い）: 先頭が読み取りの暗黙 Tx は先頭文の `RowDescription` より前に `55P03` になり、
-  書き込みが最後の複数文メッセージ（順次実行）との対照で取得時点を判別する。待機中は応答が届かず、
-  取得後にスナップショットを開く（`write_lock_wait_parity.rs`）。遅延取得後の `ReadyForQuery` の
-  状態バイト（writer を持たない `Active`・最初の書き込みの `55P03`／`40001`・`BEGIN` を含む複数文・
-  拡張クエリ・期限切れ）は `crates/wire-server/tests/wire19_deferred_writer_status.rs`。
+- 暗黙トランザクションの writer の取得時点の固定（Issue #2401・#4675。SQL-31・WIRE-16）: 開始で取る形と
+  最初の書き込みで取る形、取得後は読み取りを跨いで保持すること、最初の書き込みの `55P03` で `Idle` へ戻ること
+  （`core/deferred_writer_tests.rs`・`tests/core_misc/wire16_implicit_txn.rs`・`tests/write_lock_wait.rs`）、wire 越しの
+  複数文メッセージ（`crates/wire-server/tests/write_lock_wait_parity.rs`）。
+- wire 越しの取得時点と状態バイトの固定（Issue #2410・#4675。SQL-31・WIRE-16・WIRE-19）: 先頭が読み取りの
+  暗黙 Tx は読み取りの応答が届いた後、書き込みの文で `55P03` になる。待機中は書き込みの応答が届かず、取得後の
+  読み取りは待つ間の commit を読む（`write_lock_wait_parity.rs`）。遅延取得後の `ReadyForQuery` の状態バイト
+  （writer を持たない `Active`・最初の書き込みの `55P03`／`40001`・`BEGIN` を含む複数文・拡張クエリ・期限切れ）は
+  `crates/wire-server/tests/wire19_deferred_writer_status.rs`。
 - 先頭文（または唯一の文）が 0 行 DELETE の場合の再送判定（Issue #1403。実装済み）:
   明示トランザクション内の DELETE は autocommit と同じフォーム関数へ `WriteTarget::InTxn`
   を渡し、0 行でも台帳を共有 write txn へ記録して `mark_written` する。このため従来の
@@ -7785,3 +7783,21 @@ Issue #4344 を受け皿にした注記 3 行を 0 行にした（2 行は受理
 
 - engine: `sql_t40_up/sql4354_set_role_after_ddl.rs`（PG17 の実測と同じ形、オラクル〔表・ビュー・SEQUENCE・関数・`USING PLAN`・カーソル〕、3 テナント、巻き戻し、ID の再利用、削除された現在ロール、`DISCARD ALL`、Parse の USAGE、列数の誤りを返さないこと、未確定の DDL と他テナントの同名オブジェクト）、`catalog/role/tests.rs`（下限と桁あふれ、名前の手掛かり）、`core/writer_precheck_tests.rs`（占有を待つ間の削除）、`core/txn_duration_tests.rs`（時間の上限で終わった Tx の後の現在ロール）。
 - wire-server: `wire_proto/sql4354_set_role_after_ddl.rs`（暗黙 Tx、`Sync` 区間、DDL より前の portal、別接続の `DROP ROLE`、中断した portal、`DISCARD ALL`）。
+
+## 暗黙 Tx の占有の時点（Issue #4675）
+
+SQL-31・WIRE-16 ポインタ。
+
+| 形 | 占有を取る時点 |
+| ---- | ---- |
+| 複数文の簡易クエリ（`begin_implicit_transaction`・`begin_implicit_transaction_for`） | 最初の書きうる文（行を書く文・`DO`・ルーチンや採番を呼ぶ文・DDL・ロックの文）の実行の前 |
+| 上の形で、接続の既定の分離レベルが `REPEATABLE READ` 以上 | 変えない |
+| 自動コミットの文と `Sync` の区間 | 開始で取る（変えていない） |
+
+- `SessionTransaction::begin_implicit` は開始で取る（開始の直後から共有 write txn を読む内部の経路が使う）。複数文の暗黙 Tx は `begin_implicit_deferred`。
+- 占有を持たない間は、1 つの文の解析・判定・実行の前に読み取りスナップショットを開き直す。登録と読み取り集合は持たない。
+- 書き込みの前の暗黙 Tx は、読み取りの権限を文の時点だけで判定する。
+- 書きうる文（`EngineCore::takes_writer_at_start`）は、占有の前の事前判定の後、束縛と読み取りの前に占有を取る。読み取りを記録しないので、読んだ後では間の変更を見つけられないため。`nextval` を含む読み取りも同じで、行ポリシーと権限は占有の後の状態で読む。解析が展開したビューの定義が変わっていれば `40001`。
+- 待機方針（`NOWAIT`・`SKIP LOCKED`）は、書く文が自分の指定で反映する。
+- 時間の上限は、占有を待った時間だけ起点を後ろへずらす。占有は 1 回しか取らないので、ずらすのも 1 回。文の期限（`statement_timeout`）は変えない。
+- 一意キー索引の作り直しは、暗黙 Tx の占有の取得では進めない。

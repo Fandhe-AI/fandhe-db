@@ -185,7 +185,7 @@ fn evaluate_copy_privileges(
     {
         let referenced = super::read::recorded_relation_names(&wants)?;
         let caller = super::read::StatementCaller {
-            tenant,
+            tenant: Some(tenant),
             session,
             tokens: resolved_tokens,
         };

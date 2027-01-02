@@ -13,6 +13,8 @@
 
 ### Changed
 
+- 複数文の簡易クエリの暗黙トランザクションは、書き込みの占有（writer）を最初の書き込みの文（行を書く文・`DO`・関数や採番を呼ぶ文）で取る（Issue #4675・SQL-31・WIRE-16 ポインタ。[explicit-transaction.md](docs/design/explicit-transaction.md)「暗黙 Tx の占有の時点」）。書き込みの前の読み取りは、ほかのセッションの書き込みを待たせず、待たされない。既定の分離レベルが `REPEATABLE READ` 以上のセッションは変えない。
+  BREAKING CHANGE: 書き込みの前の読み取りは、文ごとに確定済みの最新を読む。読んだ値を使って書くまでの間に、ほかのセッションが同じ行を変えられる（PostgreSQL の `READ COMMITTED` と同じ）。避けるには、読む前に `SELECT ... FOR UPDATE` か `LOCK TABLE` を取る。占有を待つ `55P03` は、メッセージの先頭ではなく最初の書き込みの文で返り、前の文の応答はすでに送られている。待つ間にビューの定義などが変わった文は `40001` になることがある。トランザクションの時間の上限は、占有を待った時間を数えない。途中の文の `NOWAIT` は、その文の占有の取得にだけ効く。書き込みの前の文の `pg_advisory_lock` の競合は、`55P03` ですぐ失敗せず、解放を待つ。明示トランザクションの `CREATE TRIGGER ... WHEN` は、誤った `WHEN` でも先に占有を待つ（競合中は `55P03` が先）。
 - LATERAL を含むビューの依存先を、字句走査ではなく構文解析で列挙するようにした（Issue #4584・TABLE-18 ポインタ。[lateral-derived-table.md](docs/design/lateral-derived-table.md)「Issue #4584 追記」）。依存先の表が既に無いビューの参照は、`XX000` ではなく固定文言の `42P01` になる。もともと拒否していた一部の `CREATE VIEW` は、拒否の code・文言が変わる。
   BREAKING CHANGE: 構文の語と同じ綴りの引用つきの表（`"lateral"`）を LATERAL のビューが読むとき、その表の `DROP TABLE` などが `2BP01` などで拒否されるようになる（これまでは通り、ビューが読めなくなっていた）。
 - SQL の接続の受信の期限（トランザクションの時間の上限と、切断の前の読み捨ての時間）を、TLS の接続でも平文と同じに効かせるようにした（Issue #4710・SQL-31・WIRE-9 ポインタ。[explicit-transaction.md](docs/design/explicit-transaction.md)「5. 上限」）。期限を過ぎたときの応答（応答なしの切断）は変わらない。

@@ -483,6 +483,9 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
                         TxnReadSource::BeginSnapshot(snap) => {
                             Some(crate::core::PathSnap::Read(snap))
                         }
+                        TxnReadSource::StatementSnapshot(snap) => {
+                            Some(crate::core::PathSnap::Statement(snap))
+                        }
                         _ => None,
                     }
                 } else {
@@ -518,7 +521,10 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
             // スナップショットのカタログで行い、後続の実行の読み取り元と揃える（Issue #2403）。
             let read_snap = if txn.status() == TransactionStatus::InTransaction {
                 match txn.read_source()? {
-                    TxnReadSource::BeginSnapshot(snap) => Some(snap),
+                    TxnReadSource::BeginSnapshot(snap) => Some(crate::core::PathSnap::Read(snap)),
+                    TxnReadSource::StatementSnapshot(snap) => {
+                        Some(crate::core::PathSnap::Statement(snap))
+                    }
                     _ => None,
                 }
             } else {
@@ -529,7 +535,7 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
                 self.session,
                 self.ctx.tenant_id(),
                 Some(&resolver),
-                read_snap.map(crate::core::PathSnap::Read),
+                read_snap,
                 crate::sql::txn_overlay::probe_of(txn),
                 // 結線済みの改名を積んだ Tx は ACL を write txn で読む（確定済みカタログの旧列・旧名の ACL を使わない）。
                 // それ以外は従来どおり確定済みカタログ（意図的な拒否）。
@@ -706,6 +712,7 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
                     let snap = if txn.status() == TransactionStatus::InTransaction {
                         match txn.read_source()? {
                             TxnReadSource::BeginSnapshot(s) => Some(PathSnap::Read(s)),
+                            TxnReadSource::StatementSnapshot(s) => Some(PathSnap::Statement(s)),
                             _ => None,
                         }
                     } else {
@@ -846,7 +853,7 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
         }
         if crate::sql::privilege_gate::Principal::from_session(self.session).needs_acl_lookup() {
             let caller = read::StatementCaller {
-                tenant,
+                tenant: Some(tenant),
                 session: self.session,
                 tokens,
             };
@@ -1174,6 +1181,7 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
                 } else if txn.status() == TransactionStatus::InTransaction {
                     match txn.read_source()? {
                         TxnReadSource::BeginSnapshot(s) => AclSource::Begin(s),
+                        TxnReadSource::StatementSnapshot(s) => AclSource::Snapshot(s),
                         _ => AclSource::Latest,
                     }
                 } else {
@@ -1185,19 +1193,26 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
 
     /// 解決済みの関係キーのスキーマを引く（`42702` 検査・`%TYPE`・`%ROWTYPE` の共通の読み口。Issue #3719）。
     /// トリガ発火文脈は外側の write txn（同じ Tx の DDL 済みの形）から読み、それ以外（関数・`DO`）は従来どおり
-    /// 確定済みカタログを読む（DDL 後の `DO`・ルーチンは別途拒否される。読み取り元は変えない）。
+    /// 確定済みカタログを読む（DDL 後の `DO`・ルーチンは別途拒否される。読み取り元は変えない）。占有を遅らせる暗黙 Tx の
+    /// 占有の前は、文のスナップショットから読み、権限の判定・行の読み取りと時点をそろえる（Issue #4675）。
     /// 不在（`TableNotFound`・`Invalid`）は `None`。それ以外の読み取りの失敗は `Err` で伝播する。
     fn relation_schema(&self, key: &str) -> Result<Option<TableSchema>, SqlSurfaceError> {
         match &self.txn {
             HostTxn::Trigger(b) => b.handle.relation_schema(key),
-            HostTxn::Session(_) => match self.core.storage.get_table_schema(key) {
-                Ok(s) => Ok(Some(s)),
-                Err(
-                    crate::catalog::CatalogError::TableNotFound(_)
-                    | crate::catalog::CatalogError::Invalid(_),
-                ) => Ok(None),
-                Err(e) => Err(crate::catalog::table_lookup_error(e)),
-            },
+            HostTxn::Session(txn) => {
+                let schema = match EngineCore::statement_snapshot_of(txn)? {
+                    Some(snap) => crate::catalog::get_table_schema_in_txn(snap, key),
+                    None => self.core.storage.get_table_schema(key),
+                };
+                match schema {
+                    Ok(s) => Ok(Some(s)),
+                    Err(
+                        crate::catalog::CatalogError::TableNotFound(_)
+                        | crate::catalog::CatalogError::Invalid(_),
+                    ) => Ok(None),
+                    Err(e) => Err(crate::catalog::table_lookup_error(e)),
+                }
+            }
         }
     }
 }
@@ -1716,6 +1731,7 @@ impl EngineCore {
             Some(writer) => AclSource::Writer(writer),
             None if txn.status() == TransactionStatus::InTransaction => match txn.read_source()? {
                 TxnReadSource::BeginSnapshot(snap) => AclSource::Begin(snap),
+                TxnReadSource::StatementSnapshot(snap) => AclSource::Snapshot(snap),
                 _ => AclSource::Latest,
             },
             None => AclSource::Latest,

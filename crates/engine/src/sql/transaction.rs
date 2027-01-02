@@ -732,10 +732,13 @@ struct ActiveTxn<'e> {
     isolation_level: Option<RequestedIsolationLevel>,
     /// 共有書き込みトランザクション。`None` は writer 未取得。明示 Tx は `BEGIN` では取らず
     /// 最初の書き込み文が [`SessionTransaction::ensure_writer`] で取得する（Issue #2400）。
-    /// 暗黙 Tx は開始時に取得するため常に `Some`。`has_writes`／dirty なら必ず `Some`。
+    /// 暗黙 Tx は、開始で取る形と最初の書き込みで取る形がある（[`WriterTiming`]。Issue #4675）。
+    /// `has_writes`／dirty なら必ず `Some`。
     writer: Option<crate::storage::GatedWriteTxn>,
     /// `writer` を持っている印。`writer` を入れる場所で必ず一緒に入れる。
     hold: Option<crate::sql::writer_hold::WriterHoldMark>,
+    /// 占有を持たない間、文ごとに `read_snapshot` を開き直す暗黙 Tx の印（Issue #4675）。
+    per_statement_snapshot: bool,
     /// `BEGIN` 時点の確定済み読み取りスナップショット。明示 Tx では `BEGIN` で先に開き、
     /// 暗黙 Tx では writer 取得の後に開く。writer 取得前の読み取り経路が
     /// [`SessionTransaction::read_source`] 経由で使う（Issue #2403）。`ActiveTxn` を捨てる全経路で自動的に解放される。
@@ -1086,6 +1089,24 @@ pub(crate) fn is_duration_timeout(e: &SqlSurfaceError) -> bool {
             reason: crate::interrupt::InterruptReason::TransactionTimeout
         }
     )
+}
+
+/// 暗黙 Tx の占有を取る時点。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WriterTiming {
+    /// 開始で取る。1 つの書き込みの文を自動コミットで実行する内部の経路が使い、開始の直後から共有 write txn を読む。
+    AtBegin,
+    /// 最初の書き込みで取る。複数の文を順に実行する Tx が使う。
+    AtFirstWrite,
+}
+
+/// 暗黙 Tx が占有を最初の書き込みの文まで遅らせるか。
+fn defers_writer(timing: WriterTiming, session: &SessionState) -> bool {
+    timing == WriterTiming::AtFirstWrite
+        && !matches!(
+            session.default_isolation_level(),
+            Some(RequestedIsolationLevel::RepeatableRead | RequestedIsolationLevel::Serializable)
+        )
 }
 
 /// Tx の時間の上限の時刻。時刻で表せないほど長い上限（`Duration::MAX` など）は、過ぎることが無いので `None`。
@@ -1508,6 +1529,7 @@ impl<'e> SessionTransaction<'e> {
             access_mode,
             isolation_level,
             WriterAcquire::Wait,
+            WriterTiming::AtBegin,
         )
         .map(|_| ())
     }
@@ -1553,6 +1575,35 @@ impl<'e> SessionTransaction<'e> {
             } else {
                 WriterAcquire::Wait
             },
+            WriterTiming::AtBegin,
+        )
+        .map(|_| ())
+    }
+
+    /// [`Self::begin_implicit_with`] の、占有を最初の書き込みの文で取る版（Issue #4675）。複数文メッセージが使う。
+    /// 既定の分離レベルが `REPEATABLE READ` 以上のセッションは変えない。
+    pub(crate) fn begin_implicit_deferred(
+        &mut self,
+        storage: &'e crate::storage::Storage,
+        session: &SessionState,
+        nowait: bool,
+    ) -> Result<(), SqlSurfaceError> {
+        if !matches!(self.state, TxnState::Idle) {
+            return Err(internal_error());
+        }
+        let access_mode = self.autocommit_access_mode(session);
+        self.begin_with_origin(
+            storage,
+            session,
+            TxnOrigin::Implicit,
+            access_mode,
+            None,
+            if nowait {
+                WriterAcquire::NoWait
+            } else {
+                WriterAcquire::Wait
+            },
+            WriterTiming::AtFirstWrite,
         )
         .map(|_| ())
     }
@@ -1576,6 +1627,7 @@ impl<'e> SessionTransaction<'e> {
             access_mode,
             None,
             WriterAcquire::Try,
+            WriterTiming::AtBegin,
         )
     }
 
@@ -1607,6 +1659,7 @@ impl<'e> SessionTransaction<'e> {
             access_mode,
             None,
             acquire,
+            WriterTiming::AtBegin,
         )?;
         if started {
             if let TxnState::Active(active) = &mut self.state {
@@ -1623,6 +1676,17 @@ impl<'e> SessionTransaction<'e> {
                 carried.finish();
             }
         }
+    }
+
+    /// 読み書きの暗黙 Tx が、占有を最初の書き込みの文まで遅らせていて、まだ取っていなければ true（Issue #4675）。
+    /// 文の実行の前の占有の取得（`core.rs`）が読む。
+    pub(crate) fn writer_is_deferred(&self) -> bool {
+        matches!(
+            &self.state,
+            TxnState::Active(a) if a.per_statement_snapshot
+                && a.writer.is_none()
+                && a.access_mode == TxnAccessMode::ReadWrite
+        )
     }
 
     /// DDL を積んでいない暗黙 `Active` なら true。索引の作り直しを Tx の外へ出せるかの判定に使う（DDL を積んだ Tx の
@@ -1698,6 +1762,28 @@ impl<'e> SessionTransaction<'e> {
             active.access_mode = access_mode;
         }
         Ok(())
+    }
+
+    /// 占有を持たない暗黙 Tx の読み取りスナップショットを、確定済みの最新で開き直す（Issue #4675）。1 つの文（拡張クエリの
+    /// 1 つのメッセージ）の解析・判定・実行の前に呼び出し元が 1 回呼ぶ。ほかの Tx では何もしない。開き直せなければ、
+    /// 復帰不可の `XX000`。
+    pub(crate) fn refresh_statement_snapshot(&mut self) -> Result<(), SqlSurfaceError> {
+        let TxnState::Active(active) = &mut self.state else {
+            return Ok(());
+        };
+        if !active.per_statement_snapshot || active.writer.is_some() {
+            return Ok(());
+        }
+        match open_read_snapshot(active.storage) {
+            Ok(snap) => {
+                active.read_snapshot = snap;
+                Ok(())
+            }
+            Err(e) => {
+                self.fail_unrecoverable();
+                Err(e)
+            }
+        }
     }
 
     /// [`Self::release_if_expired`] が暗黙 Tx を破棄していたら true を 1 回だけ返す。
@@ -1870,6 +1956,7 @@ impl<'e> SessionTransaction<'e> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn begin_with_origin(
         &mut self,
         storage: &'e crate::storage::Storage,
@@ -1878,6 +1965,7 @@ impl<'e> SessionTransaction<'e> {
         access_mode: TxnAccessMode,
         isolation_level: Option<RequestedIsolationLevel>,
         acquire: WriterAcquire,
+        timing: WriterTiming,
     ) -> Result<bool, SqlSurfaceError> {
         // 読み取りレプリカ（RECOVER-15・Issue #2175）では、修飾子の有無・起点を問わず常に READ ONLY で
         // 始める。既存の READ ONLY 機構（writer を取らない・書き込み文は `25006`）をそのまま再利用し、
@@ -1930,8 +2018,13 @@ impl<'e> SessionTransaction<'e> {
                     TxnOrigin::Implicit if access_mode == TxnAccessMode::ReadOnly => {
                         (None, open_read_snapshot(storage)?, None)
                     }
-                    // 暗黙トランザクション（WIRE-16・Issue #1175）: 従来どおり開始時に writer を
-                    // 取る（#2401 が前提とする）。スナップショットは permit 保持中に開けば文ごとの
+                    // 既定の分離レベルが `REPEATABLE READ` より弱い暗黙 Tx（Issue #4675）は、明示 Tx と同じく最初の
+                    // 書き込みで writer を取る。待機方針は、書く文が自分の指定で反映する。
+                    TxnOrigin::Implicit if defers_writer(timing, session) => {
+                        (None, open_read_snapshot(storage)?, None)
+                    }
+                    // それ以外の暗黙トランザクション（WIRE-16・Issue #1175）は開始時に writer を
+                    // 取る。スナップショットは permit 保持中に開けば文ごとの
                     // `begin_read_txn()` と同じ確定状態になる（writer の前に開くとゲート待ちの間の
                     // 他者の commit を跨ぎうる）。失敗時は writer を解放して固定文言の `XX000`。
                     TxnOrigin::Implicit => {
@@ -1980,6 +2073,8 @@ impl<'e> SessionTransaction<'e> {
                 };
                 let snapshot_generation =
                     registration.as_ref().map_or(0, |r| r.snapshot_generation());
+                let per_statement_snapshot =
+                    origin == TxnOrigin::Implicit && defers_writer(timing, session);
                 self.generation = next_generation;
                 let started_at = Instant::now();
                 let hold = write_txn.is_some().then(|| {
@@ -1993,6 +2088,7 @@ impl<'e> SessionTransaction<'e> {
                     isolation_level,
                     writer: write_txn,
                     hold,
+                    per_statement_snapshot,
                     read_snapshot,
                     registration,
                     snapshot_generation,
@@ -3001,6 +3097,10 @@ impl<'e> SessionTransaction<'e> {
             active.isolation_level,
             Some(RequestedIsolationLevel::RepeatableRead | RequestedIsolationLevel::Serializable)
         );
+        // 暗黙 Tx は登録（`40001` の判定の起点）を持たないまま開き直す（Issue #4675）。
+        if active.per_statement_snapshot {
+            return self.refresh_statement_snapshot();
+        }
         if fixed || !Self::snapshot_is_replaceable(active) {
             return Ok(());
         }
@@ -3628,13 +3728,20 @@ impl<'e> SessionTransaction<'e> {
                 // 待たない取得（`NOWAIT`・`SKIP LOCKED`）は待たない先取りにする。DML・ロックだけの文は、
                 // SCHEMA を持たないテナントで省く（Issue #4462）。
                 let until = duration_end(active.started_at, self.limits.max_duration);
+                // 暗黙 Tx は、占有を待った時間だけ上限の起点を後ろへずらす（Issue #4675。待ちは書き込みの待機上限で切る）。
+                // 起点と同じ実時間で測る。
+                // 占有は 1 回しか取らないので、ずらすのも 1 回だけ。
+                let shifts_origin = active.origin == TxnOrigin::Implicit;
+                let wait_until = until.filter(|_| !shifts_origin);
+                let mut waited = Duration::ZERO;
                 // 待つ前から上限を過ぎていれば（1 つの文の中で長く読んだ後の最初の書き込み）、待たずに `54000`。
                 if !acquire.is_nowait()
                     && until.is_some_and(|at| crate::interrupt::clock_now() >= at)
                 {
                     return Err(duration_timeout_error());
                 }
-                wait_within_duration(until, acquire, || {
+                let since = Instant::now();
+                wait_within_duration(wait_until, acquire, || {
                     crate::catalog::oid_ddl::prefetch_oid_headroom_for_writer(
                         active.storage,
                         ctx.tenant_id(),
@@ -3643,9 +3750,11 @@ impl<'e> SessionTransaction<'e> {
                         !acquire.is_nowait(),
                     )
                 })?;
+                waited += since.elapsed();
                 // 前の Tx が残した一意キー索引の作り直しを 1 commit 分だけ進める（Issue #4661）。占有の後で拒否される
                 // 文（`INSERT ... SELECT` の中の `nextval` など）では、拒否の前に進むことがある。
-                if !acquire.is_nowait() {
+                // 暗黙 Tx は進めない（commit が引き取らない）。
+                if !acquire.is_nowait() && !shifts_origin {
                     active.carried_rebuild = crate::constraint::rebuild::advance_registered(
                         active.storage,
                         ctx.tenant_id(),
@@ -3654,7 +3763,8 @@ impl<'e> SessionTransaction<'e> {
                     let carried = active.carried_rebuild.as_ref();
                     self.advanced_rebuild |= carried.is_some_and(|c| c.advanced());
                 }
-                let acquired = wait_within_duration(until, acquire, || {
+                let since = Instant::now();
+                let acquired = wait_within_duration(wait_until, acquire, || {
                     let begun = if acquire.is_nowait() {
                         active
                             .storage
@@ -3678,8 +3788,15 @@ impl<'e> SessionTransaction<'e> {
                     return Ok(false);
                 };
                 active.writer = Some(w);
+                if shifts_origin {
+                    waited += since.elapsed();
+                    if let Some(at) = active.started_at.checked_add(waited) {
+                        active.started_at = at;
+                    }
+                }
+                let until = duration_end(active.started_at, self.limits.max_duration);
                 active.hold = Some(self.writer_hold.mark(until));
-                crate::interrupt::txn_deadline::arm();
+                crate::interrupt::txn_deadline::arm(until);
                 // `SET CONSTRAINTS` を writer 取得前に受理していたら、文単位検査が読む写しを置く（Issue #4242）。
                 if active.constraint_modes != crate::constraint::ConstraintModes::default() {
                     Self::sync_constraint_modes(active);
@@ -3764,7 +3881,7 @@ impl<'e> SessionTransaction<'e> {
     /// - writer 取得済みで dirty あり: [`TxnReadSource::Writer`]。
     /// - writer 取得済みで dirty なし: [`TxnReadSource::Committed`]。
     ///
-    /// 暗黙 Tx は開始時に writer を取るため `BeginSnapshot` にならない。`Active` 以外、および
+    /// 占有を最初の書き込みまで遅らせる暗黙 Tx は、取得前は `StatementSnapshot`（文ごとに開き直す。Issue #4675）。`Active` 以外、および
     /// writer 未取得なのに書き込み記録がある不変条件違反は fail-closed に `XX000`。
     pub(crate) fn read_source(&self) -> Result<TxnReadSource<'_>, SqlSurfaceError> {
         let TxnState::Active(active) = &self.state else {
@@ -3772,13 +3889,17 @@ impl<'e> SessionTransaction<'e> {
         };
         match active.writer.as_deref() {
             None if active.has_writes => Err(internal_error()),
-            // `BeginSnapshot` を読む文は、開始時点の状態に加えて文の開始時点の権限と定義の版でも判定する。占有を持たない
-            // 読み書きの暗黙 Tx は文ごとに最新を読むので、その対象にしない。読み取り専用の暗黙 Tx は開始時点を読むので対象。
+            // `BeginSnapshot` を読む文は、開始時点の状態に加えて文の開始時点の権限と定義の版でも判定する。占有を最初の
+            // 書き込みまで遅らせる暗黙 Tx は、文の開始時点のスナップショット 1 つで判定して読む（`StatementSnapshot`）。
+            None if active.per_statement_snapshot => {
+                Ok(TxnReadSource::StatementSnapshot(&active.read_snapshot))
+            }
             None => Ok(match (active.origin, active.access_mode) {
                 (TxnOrigin::Explicit, _) | (TxnOrigin::Implicit, TxnAccessMode::ReadOnly) => {
                     TxnReadSource::BeginSnapshot(&active.read_snapshot)
                 }
-                (TxnOrigin::Implicit, TxnAccessMode::ReadWrite) => TxnReadSource::Committed,
+                // 占有を持たない読み書きの暗黙 Tx は占有を遅らせる形だけ（上の腕）。ほかは届かないので拒否する。
+                (TxnOrigin::Implicit, TxnAccessMode::ReadWrite) => return Err(internal_error()),
             }),
             Some(w) => {
                 // DDL を積んだ Tx は、確定済みカタログと内容が食い違いうるため常に writer から読む
@@ -4358,13 +4479,16 @@ impl<'e> SessionTransaction<'e> {
 
     /// DDL の文が占有を待つうちに Tx の上限が来た失敗を `54000` で返す（DDL の以前からの応答。ほかの文は
     /// [`wait_within_duration`] の `55P03`）。占有を取った後の失敗と、待機上限で切れた待ちには触れない。
+    /// 暗黙 Tx は変えない。占有の待ちを上限に数えないため（Issue #4675）、待ち切れは `55P03` のままにする。
     pub(crate) fn report_ddl_wait<T>(
         &self,
         result: Result<T, SqlSurfaceError>,
     ) -> Result<T, SqlSurfaceError> {
         match result {
             Err(SqlSurfaceError::LockNotAvailable)
-                if self.write_txn().is_none() && self.duration_exceeded() =>
+                if !self.is_implicit_active()
+                    && self.write_txn().is_none()
+                    && self.duration_exceeded() =>
             {
                 Err(duration_timeout_error())
             }
@@ -4387,8 +4511,12 @@ impl<'e> SessionTransaction<'e> {
 /// トランザクション内の読み取り文が使う読み取り源（SQL-19・SQL-31・Issue #2403）。
 /// [`SessionTransaction::read_source`] が返し、`core.rs` の読み取り経路が分岐する。
 pub(crate) enum TxnReadSource<'a> {
-    /// writer 未取得（明示 Tx の取得前）: `BEGIN` 時点の確定済みスナップショット。
+    /// writer 未取得の明示 Tx（と、開始の時点を読む暗黙 Tx）: `BEGIN` 時点の確定済みスナップショット。
     BeginSnapshot(&'a redb::ReadTransaction),
+    /// 占有を遅らせる暗黙 Tx の、占有を取る前: 文の開始時点の確定済みスナップショット。表の権限の判定と行の読み取りは
+    /// この 1 つで行い、
+    /// `BEGIN` の時点との 2 重の判定・定義の版の照合はしない（`AclSource::Snapshot`。Issue #4675）。
+    StatementSnapshot(&'a redb::ReadTransaction),
     /// writer 取得済みで未 commit 変更あり: 共有 write txn（取得時点＋自分の変更）。
     Writer(&'a redb::WriteTransaction),
     /// writer 取得済みで変更なし: 文ごとの確定状態（permit 保持中は取得時点と一致）。

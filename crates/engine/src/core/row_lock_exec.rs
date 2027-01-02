@@ -194,7 +194,7 @@ impl EngineCore {
         );
         if let Some(txn) = txn {
             match txn.read_source()? {
-                TxnReadSource::BeginSnapshot(snap) => {
+                TxnReadSource::BeginSnapshot(snap) | TxnReadSource::StatementSnapshot(snap) => {
                     return self
                         .describe_resolved_in(ctx, session, stmt, snap)
                         .map(Some);
@@ -403,7 +403,7 @@ impl EngineCore {
             };
         if let Some(txn) = txn {
             match txn.read_source()? {
-                TxnReadSource::BeginSnapshot(snap) => {
+                TxnReadSource::BeginSnapshot(snap) | TxnReadSource::StatementSnapshot(snap) => {
                     return check(&|t| crate::sql::row_policy::policies_apply(snap, ctx, t));
                 }
                 TxnReadSource::Writer(w) => {

@@ -1,5 +1,5 @@
-//! 明示トランザクションの writer 遅延取得（Issue #2400）と、暗黙トランザクションが従来どおり
-//! 開始時に writer を取る経路（Issue #2401）のクレート内テスト。
+//! 明示トランザクションの writer 遅延取得（Issue #2400）と、暗黙トランザクションの取得の時点（開始で取る形と、
+//! 最初の書き込みで取る形。Issue #2401・#4675）のクレート内テスト。
 //!
 //! `SessionTransaction::write_txn()`（`pub(crate)`）で writer の有無を直接観測する。対象ビヘイビアは
 //! PERSIST-4・SQL-31・TABLE-3・WIRE-16（ポインタ表記のみ。設計記録は `docs/design/explicit-transaction.md`）。
@@ -324,16 +324,79 @@ fn temp_table_statements_do_not_take_persistent_writer() {
         .expect("commit");
 }
 
-/// 暗黙トランザクションは従来どおり開始時に writer を取る（#2401 が前提とする）。
+/// 暗黙トランザクションは最初の書き込み文まで writer を取らず、取った後は取り直さない（SQL-31・WIRE-16。Issue #4675）。
 #[test]
-fn implicit_txn_still_takes_writer_at_begin() {
+fn an_implicit_txn_takes_the_writer_at_the_first_write() {
     let (core, _g) = new_core("deferred-writer-implicit");
+    let caller = ctx("tenant-a");
+    let mut session = SessionState::default();
     let mut txn = core.new_session_transaction();
-    txn.begin_implicit(&core.storage, &SessionState::default())
-        .expect("begin_implicit");
+    core.begin_implicit_transaction(&mut txn, &session)
+        .expect("begin implicit");
+    assert!(txn.write_txn().is_none());
+    let read = "SELECT id FROM documents LIMIT 10";
+    core.execute_sql_in_txn(&caller, &mut session, &mut txn, read)
+        .expect("select");
+    assert!(txn.write_txn().is_none());
+    let before = core.storage.write_txn_creations();
+    for sql in [
+        insert(2, "imp-insert"),
+        "UPDATE documents SET n = 3 WHERE id = 2 USING OPERATION_ID 'imp-update'".to_string(),
+        read.to_string(),
+    ] {
+        core.execute_sql_in_txn(&caller, &mut session, &mut txn, &sql)
+            .unwrap_or_else(|e| panic!("{sql} must succeed, got {e:?}"));
+        assert!(txn.write_txn().is_some(), "{sql}");
+        assert_eq!(core.storage.write_txn_creations(), before + 1, "{sql}");
+    }
+    txn.commit_implicit(&mut session).expect("commit");
+}
+
+fn count<'e>(
+    core: &'e EngineCore,
+    caller: &PolicyContext,
+    session: &mut SessionState,
+    txn: &mut crate::sql::transaction::SessionTransaction<'e>,
+) -> String {
+    let sql = "SELECT COUNT(*) FROM documents";
+    let out = core
+        .execute_sql_in_txn(caller, session, txn, sql)
+        .expect("count");
+    format!("{out:?}")
+}
+
+/// 書き込みの前の暗黙トランザクションの読み取りは、ほかのセッションを待たせず、文ごとに確定済みの最新を見る。
+#[test]
+fn an_implicit_txn_reads_the_latest_rows_per_statement_before_the_first_write() {
+    let (core, _g) = new_core("deferred-writer-implicit-latest");
+    let caller = ctx("tenant-a");
+    let mut session = SessionState::default();
+    let mut txn = core.new_session_transaction();
+    core.begin_implicit_transaction(&mut txn, &session)
+        .expect("begin implicit");
+    let first = count(&core, &caller, &mut session, &mut txn);
+    let mut other = SessionState::default();
+    core.execute_sql_in_session(&caller, &mut other, &insert(7, "other"))
+        .expect("another session writes");
+    assert_ne!(count(&core, &caller, &mut session, &mut txn), first);
+    txn.abort_implicit();
+}
+
+/// 既定の分離レベルが `REPEATABLE READ` のセッションは変えない。
+#[test]
+fn a_repeatable_read_default_is_unchanged() {
+    let (core, _g) = new_core("deferred-writer-implicit-rr");
+    let caller = ctx("tenant-a");
+    let mut session = SessionState::default();
+    let set = "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ";
+    let mut plain = core.new_session_transaction();
+    core.execute_sql_in_txn(&caller, &mut session, &mut plain, set)
+        .expect("set default");
+    let mut txn = core.new_session_transaction();
+    core.begin_implicit_transaction(&mut txn, &session)
+        .expect("begin implicit");
     assert!(txn.write_txn().is_some());
     txn.abort_implicit();
-    assert!(txn.write_txn().is_none());
 }
 
 /// テナント A の読み取りだけの Tx 中にテナント B が書いても、B の書き込みは待たされず成功する。
@@ -358,59 +421,6 @@ fn other_tenant_write_during_read_only_txn_is_not_blocked() {
         .expect("tenant-b write is not blocked");
     core.execute_sql_in_txn(&a, &mut session_a, &mut txn, "COMMIT")
         .expect("commit");
-}
-
-/// 暗黙 Tx の writer は開始時にちょうど 1 回だけ取得し、最初の書き込み文で取り直さない（Issue #2401。
-/// SQL-31・WIRE-16）。明示 Tx は `BEGIN` で 0 回、最初の書き込み文で 1 回となる対照も同じ場所で示す。
-#[test]
-fn implicit_txn_acquires_writer_once_at_begin_and_not_at_first_write() {
-    let (core, _g) = new_core("deferred-writer-implicit-once");
-    let caller = ctx("tenant-a");
-    let mut session = SessionState::default();
-    core.execute_sql_in_session(&caller, &mut session, &insert(1, "seed"))
-        .expect("seed");
-
-    let before = core.storage.write_txn_creations();
-    let mut txn = core.new_session_transaction();
-    core.begin_implicit_transaction(&mut txn, &session)
-        .expect("begin implicit");
-    assert_eq!(core.storage.write_txn_creations(), before + 1);
-    assert!(
-        txn.write_txn().is_some(),
-        "writer is held before any statement"
-    );
-
-    for sql in [
-        "SELECT id FROM documents LIMIT 10".to_string(),
-        insert(2, "imp-insert"),
-        "UPDATE documents SET n = 3 WHERE id = 1 USING OPERATION_ID 'imp-update'".to_string(),
-        "DELETE FROM documents WHERE id = 2 USING OPERATION_ID 'imp-delete'".to_string(),
-    ] {
-        core.execute_sql_in_txn(&caller, &mut session, &mut txn, &sql)
-            .unwrap_or_else(|e| panic!("{sql} must succeed, got {e:?}"));
-        assert_eq!(
-            core.storage.write_txn_creations(),
-            before + 1,
-            "{sql} must not re-acquire the writer"
-        );
-        assert!(txn.write_txn().is_some());
-    }
-    txn.commit_implicit(&mut session).expect("commit implicit");
-    assert!(txn.write_txn().is_none());
-    assert_eq!(txn.status(), TransactionStatus::Idle);
-
-    // 対照: 明示 Tx は BEGIN で 0 回、最初の書き込み文で 1 回。
-    let before = core.storage.write_txn_creations();
-    let mut txn = core.new_session_transaction();
-    core.execute_sql_in_txn(&caller, &mut session, &mut txn, "BEGIN")
-        .expect("begin");
-    assert_eq!(core.storage.write_txn_creations(), before);
-    core.execute_sql_in_txn(&caller, &mut session, &mut txn, &insert(5, "exp-insert"))
-        .expect("first write");
-    // SCHEMA を持たないテナントの DML は OID の先取りの独立した commit を省くため、writer の取得 1 回だけ（Issue #4462）。
-    assert_eq!(core.storage.write_txn_creations(), before + 1);
-    core.execute_sql_in_txn(&caller, &mut session, &mut txn, "ROLLBACK")
-        .expect("rollback");
 }
 
 /// 暗黙 Tx の開始直後の読み取りスナップショットは、新たに開いた確定済み読み取りと同じ世代を指す
@@ -465,4 +475,115 @@ fn read_source_switches_between_begin_snapshot_and_writer() {
     core.execute_sql_in_txn(&caller, &mut session, &mut txn, "ROLLBACK")
         .expect("rollback");
     assert!(txn.read_source().is_err());
+}
+
+/// 暗黙 Tx の時間の上限は、占有を待った時間だけ起点を後ろへずらす。ずらすのは 1 回で、占有を持つ時間は延びない
+/// （Issue #4675）。
+#[test]
+fn the_wait_for_the_writer_is_not_counted_in_the_duration_limit() {
+    use crate::interrupt::advance_clock;
+    use std::time::Duration;
+    const LIMIT: Duration = Duration::from_millis(1500);
+    let (core, _g) = new_core("deferred-writer-implicit-wait");
+    let core = core
+        .with_write_lock_wait(Duration::from_secs(30))
+        .with_transaction_limits(crate::sql::transaction::TransactionLimits {
+            max_duration: LIMIT,
+            ..Default::default()
+        });
+    let caller = ctx("tenant-a");
+    let mut session = SessionState::default();
+    let mut txn = core.new_session_transaction();
+    core.begin_implicit_transaction(&mut txn, &session)
+        .expect("begin implicit");
+    // 占有の印は最初の書き込みで張り、期限はずらした後の起点から数える（Issue #4714 の送信の期限が読む）。
+    let hold = txn.writer_hold();
+    assert!(
+        hold.deadline().is_none(),
+        "no writer before the first write"
+    );
+    let began = std::time::Instant::now();
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let holder = core.storage.begin_write_txn().expect("holder");
+            held_tx.send(()).expect("signal");
+            std::thread::sleep(LIMIT + Duration::from_millis(500));
+            drop(holder);
+        });
+        held_rx.recv().expect("held");
+        core.execute_sql_in_txn(&caller, &mut session, &mut txn, &insert(2, "waited"))
+            .expect("the wait is not counted");
+    });
+    assert!(hold.deadline().expect("held") > began + LIMIT);
+    core.execute_sql_in_txn(&caller, &mut session, &mut txn, &insert(3, "next"))
+        .expect("within the limit");
+    let _late = advance_clock(LIMIT);
+    let err = core
+        .execute_sql_in_txn(&caller, &mut session, &mut txn, &insert(4, "late"))
+        .expect_err("the limit still applies while the writer is held");
+    assert_eq!(err.wire_code(), "54000");
+}
+
+/// 最初の書き込みが DDL の暗黙 Tx も、占有の待ち切れは `55P03`（Tx の上限より待機の上限が長くても `54000` に
+/// しない。待ちは上限に数えないため。Issue #4675）。
+#[test]
+fn a_ddl_first_write_of_an_implicit_txn_times_out_with_55p03() {
+    use std::time::Duration;
+    const LIMIT: Duration = Duration::from_millis(500);
+    let (core, _g) = new_core("deferred-writer-implicit-ddl-wait");
+    let core = core
+        .with_write_lock_wait(LIMIT * 2)
+        .with_transaction_limits(crate::sql::transaction::TransactionLimits {
+            max_duration: LIMIT,
+            ..Default::default()
+        });
+    let caller = ctx("tenant-a");
+    let mut session = SessionState::default();
+    session.allow_ddl();
+    let mut txn = core.new_session_transaction();
+    core.begin_implicit_transaction(&mut txn, &session)
+        .expect("begin implicit");
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let err = std::thread::scope(|s| {
+        let storage = &core.storage;
+        s.spawn(move || {
+            let holder = storage.begin_write_txn().expect("holder");
+            held_tx.send(()).expect("signal");
+            release_rx.recv().expect("release");
+            drop(holder);
+        });
+        held_rx.recv().expect("held");
+        let sql = "CREATE TABLE made (id BIGINT PRIMARY KEY)";
+        let result = core.execute_sql_in_txn(&caller, &mut session, &mut txn, sql);
+        release_tx.send(()).expect("release");
+        result.expect_err("the writer is held")
+    });
+    assert_eq!(err.wire_code(), "55P03");
+}
+
+/// 書きうる文（ルーチン・採番を呼ぶ文と `DO`）は、本体や行を読む前に占有を取る。
+#[test]
+fn a_statement_that_may_write_takes_the_writer_before_it_reads() {
+    let (core, _g) = new_core("deferred-writer-implicit-may-write");
+    let caller = ctx("tenant-a");
+    let mut session = SessionState::default();
+    session.allow_ddl();
+    for sql in ["CREATE SEQUENCE s", &insert(1, "seed")] {
+        core.execute_sql_in_session(&caller, &mut session, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    for sql in [
+        "SELECT nextval('s'), n FROM documents LIMIT 1",
+        "DO 'BEGIN PERFORM 1; END'",
+    ] {
+        let mut txn = core.new_session_transaction();
+        core.begin_implicit_transaction(&mut txn, &session)
+            .expect("begin implicit");
+        core.execute_sql_in_txn(&caller, &mut session, &mut txn, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert!(txn.write_txn().is_some(), "{sql}");
+        txn.abort_implicit();
+    }
 }

@@ -62,18 +62,20 @@ impl Who {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Response {
     Refused,
-    /// 明示 Tx のときだけ拒否する。
+    /// Tx の中（明示 Tx と暗黙 Tx）のときだけ拒否する。
     RefusedInTxn,
+    /// 明示 Tx のときだけ拒否する。暗黙 Tx は、束縛の後の読み取りを占有の後に行うので成功する。
+    RefusedInExplicitTxn,
     Succeeds,
 }
 
 impl Response {
     fn refused(self, path: Path) -> bool {
-        let in_txn = matches!(path, Path::Txn | Path::ExtendedTxn);
+        let explicit = matches!(path, Path::Txn | Path::ExtendedTxn);
         match self {
-            _ if path == Path::Implicit => false,
             Self::Refused => true,
-            Self::RefusedInTxn => in_txn,
+            Self::RefusedInTxn => explicit || path == Path::Implicit,
+            Self::RefusedInExplicitTxn => explicit,
             Self::Succeeds => false,
         }
     }
@@ -107,7 +109,7 @@ const STATEMENTS: [(&str, Response); 42] = [
     ("SELECT nextval('sq'), n FROM sv", Response::Refused),
     (
         "SELECT nextval('sq'), n FROM d WHERE id IN (SELECT id FROM sv) LIMIT 9",
-        Response::RefusedInTxn,
+        Response::RefusedInExplicitTxn,
     ),
     (
         "WITH x AS (SELECT id, n FROM sv) SELECT nextval('sq'), n FROM x",
@@ -138,15 +140,15 @@ const STATEMENTS: [(&str, Response); 42] = [
         Response::RefusedInTxn,
     ),
     (COPY, Response::RefusedInTxn),
-    ("SELECT fw()", Response::RefusedInTxn),
-    ("SELECT fq(), nextval('sq')", Response::RefusedInTxn),
+    ("SELECT fw()", Response::RefusedInExplicitTxn),
+    ("SELECT fq(), nextval('sq')", Response::RefusedInExplicitTxn),
     (
         "DO $$ BEGIN INSERT INTO e (id, n) SELECT id, n FROM sv LIMIT 9; END $$",
-        Response::RefusedInTxn,
+        Response::RefusedInExplicitTxn,
     ),
     (
         "DO $$ BEGIN EXECUTE 'INSERT INTO e (id, n) SELECT id, n FROM sv LIMIT 9'; END $$",
-        Response::RefusedInTxn,
+        Response::RefusedInExplicitTxn,
     ),
     (
         "INSERT INTO e (id, n) WITH x AS (SELECT id, n FROM sv) SELECT id, n FROM x LIMIT 9",
@@ -596,7 +598,7 @@ fn every_subject_and_isolation_level_gets_the_same_answer() {
     let mut wrong = Vec::new();
     for (sql, expected) in STATEMENTS {
         for path in paths(sql) {
-            let in_txn = matches!(path, Path::Txn | Path::ExtendedTxn);
+            let in_txn = matches!(path, Path::Txn | Path::ExtendedTxn | Path::Implicit);
             let who = if is_ddl(sql) {
                 Who::Operator
             } else {
@@ -689,7 +691,7 @@ fn any_change_of_an_expanded_definition_is_noticed() {
     let mut wrong = Vec::new();
     for (sql, changes, want, who) in all {
         for &who in who {
-            for path in PATHS.into_iter().filter(|p| *p != Path::Implicit) {
+            for path in PATHS {
                 let got = run(who, path, &setup, &[], sql, changes);
                 if code(&got.answer) != want || !got.waited {
                     wrong.push(format!(
@@ -738,7 +740,7 @@ fn changes_that_keep_the_definition_do_not_fail_the_statement() {
         } else {
             Who::Granted
         };
-        for path in PATHS.into_iter().filter(|p| *p != Path::Implicit) {
+        for path in PATHS {
             let want = run(who, path, &setup, &[], sql, &[]);
             for changes in unchanged {
                 let got = run(who, path, &setup, &[], sql, changes);
@@ -780,9 +782,8 @@ fn the_answer_depends_on_when_the_definition_changed() {
         for (who, path) in [Who::Granted, Who::Unbound]
             .into_iter()
             .flat_map(|who| PATHS.map(|path| (who, path)))
-            .filter(|(_, p)| *p != Path::Implicit)
         {
-            let in_txn = matches!(path, Path::Txn | Path::ExtendedTxn);
+            let in_txn = matches!(path, Path::Txn | Path::ExtendedTxn | Path::Implicit);
             let start = || race(path, &setup).start_as(who.session(), &[]);
             let new = run(who, path, &changed, &[], sql, &[]).answer;
             let old = run(who, path, &setup, &[], sql, &[]).answer;
@@ -802,7 +803,8 @@ fn the_answer_depends_on_when_the_definition_changed() {
                     c.begin(first);
                     op(&core, REPLACE);
                     let got = c.send(sql, || {});
-                    if at_begin {
+                    // 暗黙 Tx は文ごとに読み直す。
+                    if at_begin && path != Path::Implicit {
                         // 占有の前に `BEGIN` の時点で読む文は、拡張クエリを含め定義の版の `40001`（Issue #4726）。
                         assert_eq!(code(&got), "40001", "after BEGIN {first:?}, {case}: {got}");
                         // やり直した Tx は、変わった後の定義で成功する。
@@ -1034,7 +1036,7 @@ fn a_data_modifying_cte_on_a_view_is_rejected_without_waiting() {
     ] {
         let sql = format!("WITH x AS ({write} RETURNING id) SELECT count(*) FROM d");
         for who in [Who::Granted, Who::Operator, Who::Unbound] {
-            for path in PATHS.into_iter().filter(|p| *p != Path::Implicit) {
+            for path in PATHS {
                 let got = run(who, path, &setup, &[], &sql, &[REPLACE]);
                 assert_eq!(
                     code(&got.answer),
@@ -1172,7 +1174,7 @@ fn a_view_in_a_schema_is_compared() {
             ("DROP VIEW sc.w", "42P01"),
         ] {
             for who in [Who::Granted, Who::Operator, Who::Unbound] {
-                for path in paths(sql).into_iter().filter(|p| *p != Path::Implicit) {
+                for path in paths(sql) {
                     let got = run(who, path, &setup, &[], sql, &[change]);
                     if code(&got.answer) != want || got.answer.contains('#') {
                         wrong.push(format!("{who:?} {path:?} {sql} / {change}: {}", got.answer));
@@ -1271,7 +1273,7 @@ fn a_lost_privilege_is_reported_before_the_changed_definition() {
     ];
     for (who, setup, changes, statements) in revoked {
         for sql in statements {
-            for path in paths(sql).into_iter().filter(|p| *p != Path::Implicit) {
+            for path in paths(sql) {
                 let got = run(who, path, setup, &[], sql, changes);
                 assert_eq!(
                     code(&got.answer),
@@ -1321,7 +1323,7 @@ fn a_function_body_returns_no_rows_after_its_privilege_is_revoked() {
         "CREATE FUNCTION fs() RETURNS BIGINT LANGUAGE sql AS 'SELECT count(*) FROM pv'",
     ]);
     let mut wrong = Vec::new();
-    // 第 2 要素は、明示 Tx の中でのコード（外では、どの文も `42501`）。
+    // 第 2 要素は、明示 Tx の中でのコード（外と暗黙 Tx では、どの文も `42501`）。
     for (sql, in_txn_code) in [
         ("SELECT ft(), nextval('sq')", "40001"),
         ("SELECT fs(), nextval('sq')", "40001"),
@@ -1332,6 +1334,7 @@ fn a_function_body_returns_no_rows_after_its_privilege_is_revoked() {
             Path::Txn,
             Path::Extended,
             Path::ExtendedTxn,
+            Path::Implicit,
         ] {
             let in_txn = matches!(path, Path::Txn | Path::ExtendedTxn);
             let levels: &[&[&str]] = if in_txn {

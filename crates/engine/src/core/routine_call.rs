@@ -165,6 +165,20 @@ impl RoutineCallHost<'_, '_> {
     }
 }
 
+/// 占有を持たない Tx の読み取りのスナップショット。2 つ目は `BEGIN` の時点か（真なら文の開始時点でも判定する）。
+/// 占有を持つ・持たないの不変条件に反する状態は `XX000`。
+fn unlocked_snapshot<'t>(
+    txn: &'t SessionTransaction<'_>,
+) -> Result<(&'t redb::ReadTransaction, bool), SqlSurfaceError> {
+    match txn.read_source()? {
+        crate::sql::transaction::TxnReadSource::BeginSnapshot(snap) => Ok((snap, true)),
+        crate::sql::transaction::TxnReadSource::StatementSnapshot(snap) => Ok((snap, false)),
+        _ => Err(SqlSurfaceError::Internal {
+            detail: "internal error".to_string(),
+        }),
+    }
+}
+
 impl EngineCore {
     /// `begin` の時点で通した SEQUENCE の権限を、文の開始時点の確定済みの状態でも判定する（SQL-40。
     /// 権限を強制しないセッションには何もしない）。
@@ -277,17 +291,14 @@ impl SequenceInvoker for RoutineCallHost<'_, '_> {
             )?;
             return self.reject_forbidden(func, &key);
         }
-        let crate::sql::transaction::TxnReadSource::BeginSnapshot(snap) = self.txn.read_source()?
-        else {
-            return Err(SqlSurfaceError::Internal {
-                detail: "internal error".to_string(),
-            });
-        };
+        let (snap, from_begin) = unlocked_snapshot(self.txn)?;
         crate::sql::sequence_fn::check_sequence_access(snap, self.session, tenant, func, &key)?;
-        Self::check_once_at_start(&mut self.checked_at_start, (func, &key), || {
-            self.core
-                .check_sequence_at_statement_start(snap, self.session, tenant, func, &key)
-        })?;
+        if from_begin {
+            Self::check_once_at_start(&mut self.checked_at_start, (func, &key), || {
+                self.core
+                    .check_sequence_at_statement_start(snap, self.session, tenant, func, &key)
+            })?;
+        }
         // 禁じる SEQUENCE の指定は writer 取得後の文だけが使う（指定があればここで拒否される）。
         self.reject_forbidden(func, &key)
     }
@@ -307,14 +318,8 @@ impl SequenceInvoker for RoutineCallHost<'_, '_> {
         let storage = &self.core.storage;
         if func == SequenceFunc::Currval {
             let Some(write_txn) = self.txn.write_txn() else {
-                let crate::sql::transaction::TxnReadSource::BeginSnapshot(snap) =
-                    self.txn.read_source()?
-                else {
-                    return Err(SqlSurfaceError::Internal {
-                        detail: "internal error".to_string(),
-                    });
-                };
-                // 順は 解決 → 両時点の権限 → 現在値。未定義の `55000` を権限の判定より先に返さない。
+                let (snap, from_begin) = unlocked_snapshot(self.txn)?;
+                // 順は 解決 → 権限（`BEGIN` の時点を読む形は両時点）→ 現在値。未定義の `55000` を権限の判定より先に返さない。
                 crate::sql::sequence_fn::check_sequence_access(
                     snap,
                     self.session,
@@ -322,15 +327,17 @@ impl SequenceInvoker for RoutineCallHost<'_, '_> {
                     func,
                     &key,
                 )?;
-                Self::check_once_at_start(&mut self.checked_at_start, (func, &key), || {
-                    self.core.check_sequence_at_statement_start(
-                        snap,
-                        self.session,
-                        tenant,
-                        func,
-                        &key,
-                    )
-                })?;
+                if from_begin {
+                    Self::check_once_at_start(&mut self.checked_at_start, (func, &key), || {
+                        self.core.check_sequence_at_statement_start(
+                            snap,
+                            self.session,
+                            tenant,
+                            func,
+                            &key,
+                        )
+                    })?;
+                }
                 let value = crate::sql::sequence_fn::currval_value(
                     storage,
                     snap,
@@ -491,7 +498,7 @@ impl EngineCore {
     ) -> Result<crate::sql::SqlOutcome, SqlSurfaceError> {
         use crate::sql::transaction::TxnReadSource;
         match txn.map(SessionTransaction::read_source).transpose()? {
-            Some(TxnReadSource::BeginSnapshot(snap)) => {
+            Some(TxnReadSource::BeginSnapshot(snap) | TxnReadSource::StatementSnapshot(snap)) => {
                 self.explain_sequence_scan_in(ctx, session, txn, validated, snap)
             }
             Some(TxnReadSource::Writer(w)) => {
@@ -827,13 +834,7 @@ impl EngineCore {
             } else if let Some(writer) = txn.write_txn() {
                 self.describe_table_schema(None, Some(writer), plan.remaining.table_name())?
             } else {
-                let crate::sql::transaction::TxnReadSource::BeginSnapshot(snap) =
-                    txn.read_source()?
-                else {
-                    return Err(SqlSurfaceError::Internal {
-                        detail: "internal error".to_string(),
-                    });
-                };
+                let (snap, _) = unlocked_snapshot(txn)?;
                 self.describe_table_schema(Some(snap), None, plan.remaining.table_name())?
             };
             let columns = plan.hidden_columns(&schema)?;

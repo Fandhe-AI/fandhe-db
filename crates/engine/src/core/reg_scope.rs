@@ -29,6 +29,8 @@ pub(crate) enum RegSrc<'a> {
     Committed,
     /// `BEGIN` 時点のスナップショット。
     Snapshot(&'a redb::ReadTransaction),
+    /// 文の時点のスナップショット（占有を遅らせる暗黙 Tx）。USAGE はこの 1 つの時点で判定する。
+    Statement(&'a redb::ReadTransaction),
     /// 共有 write txn（未 commit の変更が見える）。
     Writer(&'a redb::WriteTransaction),
 }
@@ -174,6 +176,9 @@ impl EngineCore {
             }
             RegSrc::Snapshot(r) => {
                 self.execute_with_reg_scope(r, ctx, session, validated, writer, true)
+            }
+            RegSrc::Statement(r) => {
+                self.execute_with_reg_scope(r, ctx, session, validated, writer, false)
             }
             RegSrc::Committed => {
                 let rt = self
