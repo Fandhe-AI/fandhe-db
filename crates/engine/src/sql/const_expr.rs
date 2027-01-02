@@ -142,18 +142,10 @@ pub(crate) fn int_magnitude_beyond_fold_range(magnitude: u64) -> bool {
     u128::from(magnitude) >= MAX_EXACT_F64 as u128
 }
 
-/// 揮発性・セッション依存の SQL 値関数名（定数畳み込み対象外。`42601`）。日時の語は含めない。
-/// 値として書いた裸の語は字句解析が値のトークンにして `Expr::ValueFunction` になるので、`Expr::Ident` で
-/// 届くのは引用付きの名前だけ（SQL-37 ポインタ）。
-const VALUE_FUNCTION_NAMES: &[&str] = &[
-    "CURRENT_USER",
-    "SESSION_USER",
-    "USER",
-    "CURRENT_ROLE",
-    "CURRENT_SCHEMA",
-    "CURRENT_CATALOG",
-    "DEFAULT",
-];
+/// 定数畳み込みで名前だけを見て拒否する語（`42601`）。利用者の文で裸で書いても `Expr::Ident` で届く 2 語に限る。
+/// ほかの SQL 値関数は、利用者の文では字句解析が値のトークンにする（SQL-37 ポインタ）。保存済みの PL/pgSQL
+/// 本体の読み直しは裸の語も `Ident` にするが、定数式に裸の語を持つ本体は作成できないので届かない。
+const VALUE_FUNCTION_NAMES: &[&str] = &["CURRENT_SCHEMA", "DEFAULT"];
 
 /// 構文的な事前走査。`Expr` の全 variant を網羅する（`_ =>` を置かない）。
 fn prescan(expr: &Expr) -> Result<(), SqlSurfaceError> {
@@ -1230,11 +1222,26 @@ mod tests {
                 "{e:?}"
             );
         }
-        // 日時の語が `Ident` で届くのは引用付きの名前だけなので、列名として扱う。
-        assert!(matches!(
-            fold_const_literal(&Expr::Ident("current_timestamp".into())),
-            Err(SqlSurfaceError::UndefinedColumn { .. })
-        ));
+        // 値の語が `Ident` で届くのは引用付きの名前だけなので、列名として扱う。
+        for word in ["current_timestamp", "current_user", "user", "session_user"] {
+            assert!(
+                matches!(
+                    fold_const_literal(&Expr::Ident(word.into())),
+                    Err(SqlSurfaceError::UndefinedColumn { .. })
+                ),
+                "{word}"
+            );
+        }
+        // 裸でも `Ident` で届く 2 語は値の扱いのまま。
+        for word in ["current_schema", "default"] {
+            assert!(
+                matches!(
+                    fold_const_literal(&Expr::Ident(word.into())),
+                    Err(SqlSurfaceError::UnsupportedSyntax { .. })
+                ),
+                "{word}"
+            );
+        }
         assert!(matches!(
             fold_const_literal(&Expr::Ident("true".into())),
             Err(SqlSurfaceError::FeatureNotSupported { .. })

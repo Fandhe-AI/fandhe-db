@@ -1,0 +1,10 @@
+# Issue #4662（SQL-37 のポインタ）: 値の語を持つビュー本文。値の位置は PostgreSQL 17 が作成し、本実装は作成を拒否する。
+Q CREATE TABLE ev (id bigint PRIMARY KEY, d date, n text)
+Q INSERT INTO ev (id, d, n) VALUES (1, '2000-01-01', 'a'), (2, '2999-01-01', 'b')
+Q CREATE VIEW by_order AS SELECT id FROM ev ORDER BY current_date LIMIT 5
+Q CREATE VIEW by_filter AS SELECT count(*) FILTER (WHERE d < current_date) AS c FROM ev
+# `by_name` は、値で分ける PostgreSQL 17（1 行）と列で分ける本実装（2 行）が分かれるデータ（#3534 の差）。
+Q CREATE TABLE c (id bigint PRIMARY KEY, x text, "current_date" text)
+Q INSERT INTO c (id, x, "current_date") VALUES (1, 'p', 'b'), (2, 'p', 'a')
+Q CREATE VIEW by_name AS SELECT x, count(*) FROM c GROUP BY x, current_date
+Q SELECT * FROM by_name ORDER BY x LIMIT 5

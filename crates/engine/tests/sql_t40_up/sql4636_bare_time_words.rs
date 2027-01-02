@@ -11,7 +11,7 @@ const WORDS: [&str; 5] = [
     "localtimestamp",
 ];
 
-/// 期待値。1 行は `<語>\t<文>\t<結果>`。実行時刻で変わる数字は落としてある。
+/// 期待値。1 行は `<語>\t<文>\t<結果>`。実行時刻で変わる値は落としてある。
 const GOLDEN: &str = include_str!("sql4636_bare_time_words.golden");
 
 const WORLD: [&str; 9] = [
@@ -125,24 +125,99 @@ const STATEMENTS: &[&str] = &[
     "COMMIT",
 ];
 
-/// 時刻で変わる数字の並びを `N` に置き換える（先頭の SQLSTATE は残す）。
+/// 時刻で変わる値だけを置き換える。件数・id・SQLSTATE は残す。
+/// - 型付きの値（`Date(..)` 等）の中の数字は `N`
+/// - 文字列の中の日付は `D`、時刻は `T`（小数部は無いことがある）
 fn normalize(got: &str) -> String {
-    let (code, rest) = match got.get(5..6) {
-        Some("|") => got.split_at(6),
-        _ => ("", got),
-    };
-    let mut masked = String::with_capacity(rest.len());
-    let mut in_number = false;
-    for c in rest.chars() {
-        if !c.is_ascii_digit() {
-            masked.push(c);
-        } else if !in_number {
-            masked.push('N');
+    mask_text_times(&mask_typed_values(got)).replace('\n', " ")
+}
+
+fn mask_typed_values(s: &str) -> String {
+    const HEADS: [&str; 4] = ["Date(", "Time(", "Timestamp(", "TimestampTz("];
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    // 置き換え中の値の括弧の深さ。0 は値の外。
+    let mut depth = 0usize;
+    while let Some(c) = rest.chars().next() {
+        if depth == 0 {
+            if let Some(head) = HEADS.iter().find(|h| rest.starts_with(**h)) {
+                out.push_str(head);
+                rest = &rest[head.len()..];
+                depth = 1;
+                continue;
+            }
+        } else if c.is_ascii_digit() || c == '-' {
+            out.push('N');
+            rest = rest.trim_start_matches(|c: char| c.is_ascii_digit() || c == '-');
+            continue;
+        } else if c == '(' {
+            depth += 1;
+        } else if c == ')' {
+            depth -= 1;
         }
-        in_number = c.is_ascii_digit();
+        out.push(c);
+        rest = &rest[c.len_utf8()..];
     }
-    let rest = masked;
-    format!("{code}{}", rest.replace('\n', " "))
+    out
+}
+
+fn mask_text_times(s: &str) -> String {
+    // `0` は数字 1 個。
+    const SHAPES: [(&str, char); 2] = [("0000-00-00", 'D'), ("00:00:00", 'T')];
+    let matches = |rest: &str, shape: &str| {
+        rest.len() >= shape.len()
+            && rest.bytes().zip(shape.bytes()).all(|(c, p)| match p {
+                b'0' => c.is_ascii_digit(),
+                _ => c == p,
+            })
+    };
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(c) = rest.chars().next() {
+        if let Some((shape, mark)) = SHAPES.iter().find(|(shape, _)| matches(rest, shape)) {
+            out.push(*mark);
+            rest = &rest[shape.len()..];
+            if *mark == 'T' {
+                if let Some(fraction) = rest.strip_prefix('.') {
+                    rest = fraction.trim_start_matches(|c: char| c.is_ascii_digit());
+                }
+            }
+            continue;
+        }
+        out.push(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    out
+}
+
+#[test]
+fn normalize_masks_only_the_clock() {
+    for (got, want) in [
+        ("rows [[Integer(1)]]", "rows [[Integer(1)]]"),
+        (
+            "rows [[SignedInteger(3), Date(20820)]]",
+            "rows [[SignedInteger(3), Date(N)]]",
+        ),
+        ("DELETE 3", "DELETE 3"),
+        (
+            "Insert(InsertOutcome { rows_affected: 3, incremental: None })",
+            "Insert(InsertOutcome { rows_affected: 3, incremental: None })",
+        ),
+        (
+            "rows [[Array(Timestamp([Some(-12)]))], [TimestampTz(5), Time(0)]]",
+            "rows [[Array(Timestamp([Some(N)]))], [TimestampTz(N), Time(N)]]",
+        ),
+        (
+            "rows [[Text(\"2027-01-02 03:04:05.6\")], [Text(\"03:04:05\")]]",
+            "rows [[Text(\"D T\")], [Text(\"T\")]]",
+        ),
+        (
+            "22023|precision must be between 0 and 6",
+            "22023|precision must be between 0 and 6",
+        ),
+    ] {
+        assert_eq!(normalize(got), want, "{got}");
+    }
 }
 
 #[test]

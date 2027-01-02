@@ -5295,6 +5295,13 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: `tests/wire4710_message_grace.rs`・`tests/wire4710_receive_deadline.rs`（時間に依存するので単独）と、`frame_receive` の単体試験。
 - 記録先: [explicit-transaction.md](explicit-transaction.md)「5. 上限」。
 
+## Issue #4662: 値の語を持つビュー本文と、定数式の引用付きの語（SQL-37 ポインタ）
+
+- 裸の日時の語を値として読むビュー・matview の本文は、作成の時点で `42601`（`sql/allowlist.rs`）。保存形は変えない。
+- 定数式の引用付きのセッション情報の語は名前（`sql/const_expr.rs`）。
+- 裸の語の固定試験（`sql4636_bare_time_words.rs`）は、時刻で変わる値だけを置き換えて比べる。
+- 設計記録: [datetime-scalar-functions.md](datetime-scalar-functions.md)「実装記録（#4662）」。
+
 ## Issue #4669: GIN 索引を分けて作る（TABLE-17・INDEX-8 ポインタ）
 
 - 文の中で作れない GIN 索引は、書き込みとは別の commit で分けて作る（`gin_index/split.rs`・`constraint/rebuild.rs`）。
