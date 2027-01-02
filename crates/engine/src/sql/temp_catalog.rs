@@ -353,6 +353,8 @@ pub(crate) struct RelationHits {
     /// 解析が関係のカタログを 1 度でも引いたか（見つからなかった照会・一時表への照会も含む）。偽のまま失敗した解析の誤りは、
     /// 文の字句だけで決まる（`core::failed_parse_gate` が構文の誤りを見分けるために使う）。
     consulted: Cell<bool>,
+    /// 実行しない本文の定義（[`Self::supersede_views`]）。
+    superseded: RefCell<Vec<ExpandedView>>,
 }
 
 impl RelationHits {
@@ -377,8 +379,20 @@ impl RelationHits {
             .collect()
     }
 
-    /// 解析が展開したビュー（直接参照したものと、その内側のもの）。
+    /// 解析が展開したビュー（直接参照したものと、その内側のもの）。権限の判定に使い、実行しない本文の定義も含む。
     pub(crate) fn expanded_views(&self) -> Vec<ExpandedView> {
+        let mut views = self.runnable_views();
+        for v in self.superseded.borrow().iter() {
+            if !views.contains(v) {
+                views.push(v.clone());
+            }
+        }
+        views
+    }
+
+    /// 実行する本文の定義。同じビューを違う定義で展開していれば全部返す（占有の後の照合は、全部が今の定義と
+    /// 一致するときだけ通す）。
+    pub(crate) fn runnable_views(&self) -> Vec<ExpandedView> {
         self.names
             .borrow()
             .iter()
@@ -391,6 +405,11 @@ impl RelationHits {
             .collect()
     }
 
+    /// 実行しない本文の定義（[`Self::supersede_views`] が移したもの）。
+    pub(crate) fn superseded_views(&self) -> Vec<ExpandedView> {
+        self.superseded.borrow().clone()
+    }
+
     /// 別に取った記録 `other` の、永続の関係に当たった印と名前・展開したビューの定義を引き継ぐ（一時表に当たった印は
     /// 引き継がない）。
     pub(crate) fn absorb_persistent(&self, other: &Self) {
@@ -399,6 +418,9 @@ impl RelationHits {
         for r in other.names.borrow().iter() {
             self.record(&r.name, r.direct, &r.views);
         }
+        self.superseded
+            .borrow_mut()
+            .extend(other.superseded.borrow().iter().cloned());
     }
 
     /// 永続の関係 `name` を記録する。`views` は、解析が展開したビューの定義。
@@ -419,6 +441,17 @@ impl RelationHits {
                 direct,
                 views: views.to_vec(),
             }),
+        }
+    }
+
+    /// 記録した定義を、実行しない本文のものに移す。
+    pub(crate) fn supersede_views(&self) {
+        let mut superseded = self.superseded.borrow_mut();
+        for r in self.names.borrow_mut().iter_mut() {
+            for def in std::mem::take(&mut r.views) {
+                let name = r.name.clone();
+                superseded.push(ExpandedView { name, def });
+            }
         }
     }
 

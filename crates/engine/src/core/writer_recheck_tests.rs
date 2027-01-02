@@ -14,6 +14,7 @@ use crate::sql::allowlist::SqlSurfaceError;
 use crate::sql::mode::SessionState;
 use crate::sql::privilege_gate::columns::Want;
 use crate::sql::privilege_gate::read::{require_read_privileges_declared_in_txn, ReadRequirement};
+use crate::sql::privilege_gate::view_definitions::StatementViews;
 use crate::sql::privilege_gate::write::RelationPrivilegeRecheck;
 use crate::sql::privilege_gate::writer_recheck::{
     note_committed, AfterWriter, Evaluated, NotNeeded, PreparedDemand, RecordedRequirement,
@@ -200,7 +201,7 @@ fn refusal_in_a_savepoint_keeps_its_code_and_releases_the_writer() {
     assert_eq!(run_txn(&f, &mut s, &mut txn, "SAVEPOINT sp"), "ok");
     {
         let scope = WriterRecheckScope::enter(StatementRole::unswitched());
-        scope.decide(f.requirement("tb"));
+        scope.decide(f.requirement("tb"), StatementViews::None);
         let got = run_txn(
             &f,
             &mut s,
@@ -229,11 +230,11 @@ fn refused_autocommit_statement_writes_nothing_and_the_next_one_is_not_affected(
     let sql = "INSERT INTO ta VALUES (1) USING OPERATION_ID 'a1'";
     {
         let scope = WriterRecheckScope::enter(StatementRole::unswitched());
-        scope.decide(f.requirement("tb"));
+        scope.decide(f.requirement("tb"), StatementViews::None);
         assert_eq!(f.alice_run(sql), "42501");
         assert!(f.rows("SELECT k FROM ta LIMIT 10").is_empty());
         // 同じ外側の区間で要求を満たせば、前の拒否は残らない。
-        scope.decide(f.requirement("ta"));
+        scope.decide(f.requirement("ta"), StatementViews::None);
         assert_eq!(f.alice_run(sql), "ok");
     }
     assert!(f.writer_is_free());
@@ -246,7 +247,7 @@ fn refused_statement_does_not_advance_a_sequence() {
     let sql = "INSERT INTO ta VALUES (nextval('sq')) USING OPERATION_ID 'q1'";
     {
         let scope = WriterRecheckScope::enter(StatementRole::unswitched());
-        scope.decide(f.requirement("tb"));
+        scope.decide(f.requirement("tb"), StatementViews::None);
         assert_eq!(f.alice_run(sql), "42501");
     }
     assert_eq!(f.alice_run(sql), "ok");
@@ -260,17 +261,23 @@ fn schema_usage_is_checked_and_a_dropped_schema_is_reported_as_missing() {
     let f = fx("recheck-schema");
     let key = f.schema_key("ts");
     let scope = WriterRecheckScope::enter(StatementRole::unswitched());
-    scope.decide(f.requirement(&key));
+    scope.decide(f.requirement(&key), StatementViews::None);
     let sql = |n: u8| format!("INSERT INTO ta VALUES ({n}) USING OPERATION_ID 's{n}'");
     assert_eq!(f.alice_run(&sql(1)), "ok");
-    scope.decide(AfterWriter::NotNeeded(NotNeeded::NoRelation));
+    scope.decide(
+        AfterWriter::NotNeeded(NotNeeded::NoRelation),
+        StatementViews::None,
+    );
     f.admin_run("REVOKE USAGE ON SCHEMA sc FROM alice");
-    scope.decide(f.requirement(&key));
+    scope.decide(f.requirement(&key), StatementViews::None);
     assert_eq!(f.alice_run(&sql(2)), "42501");
-    scope.decide(AfterWriter::NotNeeded(NotNeeded::NoRelation));
+    scope.decide(
+        AfterWriter::NotNeeded(NotNeeded::NoRelation),
+        StatementViews::None,
+    );
     f.admin_run("GRANT USAGE ON SCHEMA sc TO alice");
     f.admin_run("DROP SCHEMA sc CASCADE");
-    scope.decide(f.requirement(&key));
+    scope.decide(f.requirement(&key), StatementViews::None);
     assert_eq!(f.alice_run(&sql(3)), "42P01");
 }
 
@@ -299,7 +306,7 @@ fn swallowed_refusal_is_reported_unless_the_write_was_committed() {
     let f = fx("recheck-swallowed");
     let refused = |committed: bool| {
         WriterRecheckScope::run(StatementRole::unswitched(), |scope| {
-            scope.decide(f.requirement("tb"));
+            scope.decide(f.requirement("tb"), StatementViews::None);
             if committed {
                 note_committed();
             }
@@ -311,7 +318,7 @@ fn swallowed_refusal_is_reported_unless_the_write_was_committed() {
     assert_eq!(code(refused(true)), "ok");
     // 保守・裏のジョブ・索引の作り直しの占有は、文の要求では判定しない。
     let scope = WriterRecheckScope::enter(StatementRole::unswitched());
-    scope.decide(f.requirement("tb"));
+    scope.decide(f.requirement("tb"), StatementViews::None);
     let wait = std::time::Duration::from_secs(1);
     assert!(f.core.storage.begin_rebuild_txn(false, wait).is_ok());
     assert!(matches!(
@@ -377,11 +384,19 @@ fn undecided_or_unscoped_statements_do_not_take_the_writer() {
     let undecided = [
         WriterRecheckScope::run(StatementRole::unswitched(), |_| take()),
         WriterRecheckScope::run(StatementRole::unswitched(), |_| {
-            WriterRecheckScope::run_decided(StatementRole::unswitched(), not_needed(), take)
+            WriterRecheckScope::run_decided(
+                StatementRole::unswitched(),
+                not_needed(),
+                StatementViews::None,
+                take,
+            )
         }),
-        WriterRecheckScope::run_decided(StatementRole::unswitched(), not_needed(), || {
-            WriterRecheckScope::run(StatementRole::unswitched(), |_| take())
-        }),
+        WriterRecheckScope::run_decided(
+            StatementRole::unswitched(),
+            not_needed(),
+            StatementViews::None,
+            || WriterRecheckScope::run(StatementRole::unswitched(), |_| take()),
+        ),
         // 失敗を握りつぶしても、成功として返らない。
         WriterRecheckScope::run(StatementRole::unswitched(), |_| {
             let _ = take();
@@ -404,6 +419,7 @@ fn undecided_or_unscoped_statements_do_not_take_the_writer() {
             code(WriterRecheckScope::run_decided(
                 StatementRole::unswitched(),
                 not_needed(),
+                StatementViews::None,
                 take
             )),
             "ok"
@@ -449,10 +465,10 @@ fn a_failed_parse_leaves_the_decision_unchanged() {
         let scope = WriterRecheckScope::enter(StatementRole::unswitched());
         assert_eq!(parse(&scope, sql), expected, "{sql}");
         assert!(!takes_the_writer(), "undecided: {sql}");
-        scope.decide(f.requirement("ta"));
+        scope.decide(f.requirement("ta"), StatementViews::None);
         assert_eq!(parse(&scope, sql), expected, "{sql}");
         assert!(takes_the_writer(), "satisfied: {sql}");
-        scope.decide(f.requirement("tb"));
+        scope.decide(f.requirement("tb"), StatementViews::None);
         assert_eq!(parse(&scope, sql), expected, "{sql}");
         assert!(!takes_the_writer(), "refused: {sql}");
         assert_eq!(parse(&scope, "INSERT INTO ta (k) VALUES (1)"), "ok");
@@ -558,7 +574,10 @@ fn a_policy_seen_before_the_writer_is_compared_after_it() {
             if let Some(sql) = kind {
                 scope.note_kind(&f.core.parse_sql(sql).expect(sql));
             }
-            scope.decide(AfterWriter::NotNeeded(NotNeeded::NoRelation));
+            scope.decide(
+                AfterWriter::NotNeeded(NotNeeded::NoRelation),
+                StatementViews::None,
+            );
             if in_writer {
                 let w = f.core.storage.db().begin_write().expect("write txn");
                 policies_apply(&w, &ctx(), "ta")?;
@@ -579,6 +598,57 @@ fn a_policy_seen_before_the_writer_is_compared_after_it() {
     assert_eq!(code(run(None, Some(false), true)), "ok");
 }
 
+/// 控えたビューの照合が拒否したときだけ、`views_refused` が立つ。ほかの判定の拒否と、同じ定義のままの占有では立たない。
+#[test]
+fn only_a_changed_view_marks_the_views_as_refused() {
+    use crate::sql::row_policy::policies_apply;
+    let f = fx("recheck-views-refused");
+    f.admin_run("CREATE VIEW vt AS SELECT k FROM ta");
+    let views = |changed: bool| {
+        let read = f.core.begin_read_txn().expect("read");
+        let def = crate::catalog::view_definition_in(&read, "vt").expect("vt");
+        let mut def = def.expect("vt");
+        if changed {
+            def.body_sql.push_str(" LIMIT 1");
+        }
+        let name = "vt".to_string();
+        StatementViews::owned(vec![crate::sql::temp_catalog::ExpandedView { name, def }])
+    };
+    // `tb` への権限は無い。行ポリシーは、控えた後に別のセッションが有効にする。
+    for (table, changed, policy, want) in [
+        ("ta", false, false, ("ok", false)),
+        ("ta", true, false, ("40001", true)),
+        ("tb", true, false, ("42501", false)),
+        ("ta", false, true, ("40001", false)),
+    ] {
+        let mut refused = None;
+        let result = WriterRecheckScope::run(StatementRole::unswitched(), |scope| {
+            scope.decide(f.requirement(table), views(changed));
+            if policy {
+                policies_apply(&f.core.begin_read_txn()?, &ctx(), "ta")?;
+                let sql = "ALTER TABLE ta ENABLE ROW LEVEL SECURITY";
+                std::thread::scope(|t| t.spawn(|| f.admin_run(sql)).join().expect("enable"));
+            }
+            let taken = f
+                .core
+                .storage
+                .begin_write_txn_for(crate::storage::writer_use::WriterUse::Statement)
+                .map(drop)
+                .map_err(crate::catalog::convert_storage_error)
+                .map_err(crate::catalog::table_lookup_error);
+            refused = Some(scope.views_refused());
+            taken
+        });
+        let got = code(result);
+        assert_eq!(
+            (got.as_str(), refused),
+            (want.0, Some(want.1)),
+            "{table} {changed} {policy}"
+        );
+    }
+    assert!(f.writer_is_free());
+}
+
 /// 占有の直後の判定を使い回すのは、同じ占有を持ち続けていて、同じ主体・テナント・表への、求める権限を含む要求のときだけ。
 #[test]
 fn a_judgement_is_reused_only_while_the_same_writer_is_held() {
@@ -590,7 +660,7 @@ fn a_judgement_is_reused_only_while_the_same_writer_is_held() {
     };
     let same = || ask(f.alice, A, "ta", PRIV_INSERT);
     let scope = WriterRecheckScope::enter(StatementRole::unswitched());
-    scope.decide(f.requirement("ta"));
+    scope.decide(f.requirement("ta"), StatementViews::None);
     assert!(!same(), "before the writer");
     let writer = f.core.storage.begin_write_txn().expect("writer");
     assert!(same());
@@ -622,21 +692,33 @@ fn a_judgement_is_reused_only_while_the_same_writer_is_held() {
     };
     assert!(as_command(insert));
     drop(writer);
-    scope.decide(f.requirement_of("ta", insert));
+    scope.decide(f.requirement_of("ta", insert), StatementViews::None);
     let writer = f.core.storage.begin_write_txn().expect("writer");
     assert!(as_command(insert));
     assert!(!as_command(None));
     assert!(!as_command(Some(ViewWriteCommand::Update)));
-    scope.decide(AfterWriter::NotNeeded(NotNeeded::NoRelation));
+    scope.decide(
+        AfterWriter::NotNeeded(NotNeeded::NoRelation),
+        StatementViews::None,
+    );
     assert!(!same(), "not judged");
-    scope.decide(f.requirement("ta"));
+    scope.decide(f.requirement("ta"), StatementViews::None);
     assert!(!same(), "decided again");
     drop(writer);
 }
 
+/// 時間の上限を過ぎた Tx に重ねる、直列化の衝突。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Conflict {
+    None,
+    Row,
+    View,
+}
+
 /// 読んだ後に時間の上限を過ぎた明示 Tx が、待たずに占有を取るときのコードを、`tb`（権限なし）と `ta`（権限あり）の要求の
-/// 順に返す。`conflict` なら、読んだ表へほかの書き手が先に確定する。上限の前に読み終えなければ `None`。
-fn codes_past_the_limit(f: &Fx, limit: Duration, conflict: bool) -> Option<[String; 2]> {
+/// 順に返す。`conflict` が `Row` なら、読んだ表へほかの書き手が先に確定し、`View` なら、文が展開したビューの定義が変わって
+/// いる。上限の前に読み終えなければ `None`。
+fn codes_past_the_limit(f: &Fx, limit: Duration, conflict: Conflict) -> Option<[String; 2]> {
     let mut s = bound(f.alice, false);
     let mut txn = f.core.new_session_transaction();
     for sql in ["BEGIN", "SELECT k FROM ta LIMIT 1"] {
@@ -644,18 +726,32 @@ fn codes_past_the_limit(f: &Fx, limit: Duration, conflict: bool) -> Option<[Stri
             return None;
         }
     }
-    if conflict {
+    if conflict == Conflict::Row {
         f.admin_run("INSERT INTO ta VALUES (1) USING OPERATION_ID 'conflict'");
     }
+    let expanded = (conflict == Conflict::View).then(|| {
+        let read = f.core.begin_read_txn().expect("read");
+        let def = crate::catalog::view_definition_in(&read, "vt").expect("vt");
+        let mut def = def.expect("vt");
+        def.body_sql.push_str(" LIMIT 1");
+        let name = "vt".to_string();
+        crate::sql::temp_catalog::ExpandedView { name, def }
+    });
     std::thread::sleep(limit);
     let codes = ["tb", "ta"].map(|table| {
-        code(WriterRecheckScope::run_decided(
+        let views = expanded.iter().cloned().collect::<Vec<_>>();
+        code(WriterRecheckScope::run(
             StatementRole::unswitched(),
-            f.requirement(table),
-            || txn.ensure_writer_with(&ctx(), true),
+            |scope| {
+                scope.decide(f.requirement(table), StatementViews::owned(views));
+                txn.ensure_writer_with(&ctx(), true)
+            },
         ))
     });
-    assert_eq!(txn.status(), TransactionStatus::Failed, "{codes:?}");
+    // 占有の直後の判定の拒否では、Tx を失敗にするのは文の実行側。
+    if conflict != Conflict::View {
+        assert_eq!(txn.status(), TransactionStatus::Failed, "{codes:?}");
+    }
     assert!(f.writer_is_free(), "{codes:?}");
     Some(codes)
 }
@@ -666,7 +762,12 @@ fn codes_past_the_limit(f: &Fx, limit: Duration, conflict: bool) -> Option<[Stri
 fn failures_after_the_writer_are_reported_in_a_fixed_order() {
     let mut f = fx("recheck-order");
     f.admin_run("GRANT SELECT ON ta TO alice");
-    for (conflict, second) in [(false, "54000"), (true, "40001")] {
+    f.admin_run("CREATE VIEW vt AS SELECT k FROM ta");
+    for (conflict, second) in [
+        (Conflict::None, "54000"),
+        (Conflict::Row, "40001"),
+        (Conflict::View, "40001"),
+    ] {
         let mut limit = Duration::from_millis(50);
         let codes = loop {
             let limits = TransactionLimits {
@@ -684,7 +785,7 @@ fn failures_after_the_writer_are_reported_in_a_fixed_order() {
             limit *= 2;
             assert!(limit < Duration::from_secs(60), "the read never finished");
         };
-        assert_eq!(codes, ["42501", second], "conflict {conflict}");
+        assert_eq!(codes, ["42501", second], "{conflict:?}");
     }
 }
 
@@ -699,7 +800,7 @@ fn time_running_out_never_hides_or_leaks_the_refusal() {
         ..f
     };
     let outer = WriterRecheckScope::enter(StatementRole::unswitched());
-    outer.decide(f.requirement("tb"));
+    outer.decide(f.requirement("tb"), StatementViews::None);
     let sweep = |refusal: &str, held: bool| {
         let mut seen = Vec::new();
         for after in 0.. {

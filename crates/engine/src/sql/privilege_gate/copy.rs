@@ -52,8 +52,8 @@ pub(crate) fn copy_from_columns(columns: &[String]) -> ColumnSpec {
 
 /// COPY 文の対象 relation に必要な権限があるかを判定する（不足は `42501`）。`resolved_tokens` は
 /// 名前解決済みの字句列。呼び出し元は構文検証（`42601`）と名前解決（`42P01`／`3F000`）の後に呼ぶ。
-/// 判定した要求を返す（占有の後に判定し直すため。判定しない主体は `None`）。`expanded` は、検証が展開した
-/// ビューの定義で、判定と要求に含める。
+/// 判定した要求を返す（占有の後に判定し直すため。判定しない主体は `None`）。`expanded` は、検証が展開し、そのまま実行する
+/// ビューの定義。
 pub(crate) fn require_copy_privileges(
     storage: &Storage,
     tenant: &str,

@@ -87,9 +87,9 @@ pub struct SessionRoutedSql {
     /// `COPY` の Bind 時に解決した宛先（`search_path` による書き換え。Issue #3197）。Execute が同じ規則で
     /// 解決し直した結果と照合し、同じ世代のまま path 前方に後から作られた同名の関係へ宛先が化けるのを拒否する。
     copy_pin: Option<Vec<(usize, crate::sql::lexer::Token)>>,
-    /// 束縛の再 parse が、準備のときと違う定義で展開したビュー（永続側の文だけ）。実行の直前の権限の判定が、実行する
-    /// 本文を判定するために使う（SQL-40・Issue #4693）。
-    rebound: Vec<crate::sql::temp_catalog::ExpandedView>,
+    /// 束縛の再 parse が準備のときと違う定義で展開したときの、展開したビューの全部（永続側の文だけ）。実行の直前の権限の
+    /// 判定が、実行する本文を判定するために使う（SQL-40・Issue #4693）。
+    rebound: Option<ReboundViews>,
 }
 
 impl SessionRoutedSql {
@@ -109,7 +109,7 @@ impl SessionRoutedSql {
             path_epoch: None,
             path_strict: false,
             copy_pin: None,
-            rebound: Vec::new(),
+            rebound: None,
         }
     }
 
@@ -125,7 +125,7 @@ impl SessionRoutedSql {
             path_epoch: None,
             path_strict: false,
             copy_pin: None,
-            rebound: Vec::new(),
+            rebound: None,
         }
     }
 
@@ -153,7 +153,7 @@ impl SessionRoutedSql {
     }
 
     /// 束縛の再 parse が準備のときと違う定義で展開したビューを記録する。
-    fn with_rebound(mut self, rebound: Vec<crate::sql::temp_catalog::ExpandedView>) -> Self {
+    fn with_rebound(mut self, rebound: Option<ReboundViews>) -> Self {
         self.rebound = rebound;
         self
     }
@@ -216,7 +216,7 @@ impl super::BoundSql {
     /// 準備のときと違う本文を展開した文を、その定義と一緒に運ぶ包みにする。実行の直前の権限の判定が、実行する本文を見る
     /// （SQL-40・Issue #4693）。
     pub(super) fn into_parsed(self, temp: &SessionTempCatalog) -> ParsedSql {
-        if self.rebound.is_empty() {
+        if self.rebound.is_none() {
             return self.parsed;
         }
         ParsedSql::SessionRouted(Box::new(
@@ -232,14 +232,69 @@ impl super::PreparedSql {
         &self,
         parsed: &ParsedSql,
     ) -> std::sync::Arc<Vec<crate::sql::temp_catalog::ExpandedView>> {
-        match parsed {
-            ParsedSql::SessionRouted(r) if !r.rebound.is_empty() => {
+        match rebound_views(parsed) {
+            Some(now) => {
                 let mut both = self.expanded_views.to_vec();
-                both.extend_from_slice(&r.rebound);
+                for v in now.runs.iter().chain(&now.judged_only) {
+                    if !both.contains(v) {
+                        both.push(v.clone());
+                    }
+                }
                 std::sync::Arc::new(both)
             }
-            _ => std::sync::Arc::clone(&self.expanded_views),
+            None => std::sync::Arc::clone(&self.expanded_views),
         }
+    }
+
+    /// 束縛済みの文 `parsed` が実行するビューの本文。
+    pub(super) fn bound_views(
+        &self,
+        parsed: &ParsedSql,
+    ) -> std::sync::Arc<Vec<crate::sql::temp_catalog::ExpandedView>> {
+        match rebound_views(parsed) {
+            Some(now) => std::sync::Arc::new(now.runs.clone()),
+            None => std::sync::Arc::clone(&self.expanded_views),
+        }
+    }
+
+    /// ビューの定義の照合がこの文を拒否したかを記録する。拒否した後の束縛は、文の種類によらず定義の変更を見る。
+    pub(super) fn note_views_refused(&self, refused: bool) {
+        self.views_refused
+            .store(refused, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(super) fn views_were_refused(&self) -> bool {
+        self.views_refused
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// 束縛の再 parse が準備のときと違う定義で展開したときの定義（永続側の文の包みが運ぶ）。
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ReboundViews {
+    /// 束縛した文が実行する本文の定義の全部。占有の後の照合と権限の判定が使う。
+    runs: Vec<crate::sql::temp_catalog::ExpandedView>,
+    /// 別の読み取り源で展開し、実行しない本文の定義。権限の判定だけが使う。
+    judged_only: Vec<crate::sql::temp_catalog::ExpandedView>,
+}
+
+impl ReboundViews {
+    /// 束縛の記録 `hits` が準備のときの定義 `prepared` と同じなら `None`。
+    pub(super) fn of(
+        hits: &crate::sql::temp_catalog::RelationHits,
+        prepared: &[crate::sql::temp_catalog::ExpandedView],
+    ) -> Option<Self> {
+        let runs = hits.runnable_views();
+        let judged_only = hits.superseded_views();
+        let same = runs == prepared && judged_only.iter().all(|v| prepared.contains(v));
+        (!same).then_some(Self { runs, judged_only })
+    }
+}
+
+fn rebound_views(parsed: &ParsedSql) -> Option<&ReboundViews> {
+    match parsed {
+        ParsedSql::SessionRouted(r) => r.rebound.as_ref(),
+        _ => None,
     }
 }
 
@@ -1788,7 +1843,7 @@ impl EngineCore {
     ) -> Result<(), SqlSurfaceError> {
         // 束縛で展開した本文の記録を持つ文は、判定が記録を読むので包んだまま渡す。
         let parsed = match parsed {
-            ParsedSql::SessionRouted(r) if !r.rebound.is_empty() => parsed,
+            ParsedSql::SessionRouted(r) if r.rebound.is_some() => parsed,
             _ => parsed.peel_session_route(),
         };
         let writer = Self::acl_source_in_txn(txn);
@@ -2205,7 +2260,7 @@ impl EngineCore {
                     path_epoch: None,
                     path_strict: false,
                     copy_pin: None,
-                    rebound: Vec::new(),
+                    rebound: None,
                 })))
             }
             PreparedRoute::Plain => {
@@ -2294,7 +2349,7 @@ impl EngineCore {
                         let SessionRoutedSql { inner, rebound, .. } = *r;
                         (inner, rebound)
                     }
-                    other => (other, Vec::new()),
+                    other => (other, None),
                 };
                 // `COPY`（Issue #1760）は Execute で元 SQL を現在のカタログへ再解決する
                 // （`begin_copy_temp`）ため、Bind 後に一時表が作成・削除されると宛先が永続表から
@@ -2340,7 +2395,7 @@ impl EngineCore {
                 if temp.is_empty() || is_session_exempt(&parsed) {
                     if prepared.public_qualified.is_empty()
                         && !session.search_path_hides_public()
-                        && rebound.is_empty()
+                        && rebound.is_none()
                     {
                         return Ok(parsed);
                     }

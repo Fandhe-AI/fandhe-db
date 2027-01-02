@@ -106,3 +106,43 @@ fn merge_binding_errors_need_the_privilege_at_both_points() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// `BEGIN` の後にビューの定義が変わった `MERGE` の応答（Issue #4675）。権限が無ければ `42501`。権限があれば、束縛の失敗も
+/// 占有の後と同じ内容と順で判定し、拒否がなければ束縛の誤りを返す。
+// intentional: docs/design/privilege-check-paths.md
+#[test]
+fn merge_responses_after_a_view_change() {
+    const CHANGE_VIEW: &str = "CREATE OR REPLACE VIEW s.v AS SELECT id, k FROM s.qt WHERE id > 0";
+    const INTO_VIEW: &str =
+        "MERGE INTO s.v USING kb ON v.id = kb.id WHEN MATCHED THEN UPDATE SET @";
+    const FROM_VIEW: &str =
+        "MERGE INTO s.qt USING s.v AS x ON qt.id = x.id WHEN MATCHED THEN UPDATE SET @";
+    let mut failures = Vec::new();
+    // 文・代入・定義が変わらないときの応答・変わったときの応答。
+    for (form, set, unchanged, changed) in [
+        (INTO_VIEW, "nosuch = 5", "42703", "42703"),
+        (INTO_VIEW, "k = 'x'", "22P02", "22P02"),
+        (INTO_VIEW, "k = 5", "ok", "22000"),
+        (FROM_VIEW, "nosuch = 5", "42703", "40001"),
+        (FROM_VIEW, "k = 'x'", "22P02", "40001"),
+        (FROM_VIEW, "k = 5", "ok", "40001"),
+    ] {
+        let sql = form.replace('@', set);
+        let revoke = if form == INTO_VIEW {
+            REVOKE_VIEW_OWNER
+        } else {
+            REVOKE_TABLE
+        };
+        for (changes, revokes, expected) in [
+            (&[][..], &[][..], unchanged),
+            (&[CHANGE_VIEW][..], &[][..], changed),
+            (&[CHANGE_VIEW][..], &[revoke][..], "42501"),
+        ] {
+            let got = in_transaction("sql4675-merge-view", changes, revokes, &sql);
+            if got != expected {
+                failures.push(format!("{sql} {changes:?} {revokes:?}: {got} / {expected}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

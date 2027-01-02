@@ -317,35 +317,103 @@ const REPLACEABLE: [&str; 23] = [
     "GRANT UPDATE ON SEQUENCE sq TO act",
 ];
 
-/// `sv` の本文と、所有者 `oth` の権限の変更。1 つ目は、替えた後の本文だけを所有者が読める。2 つ目は読めない。
-const REPLACED: [&[&str]; 2] = [
-    &[
-        "CREATE OR REPLACE VIEW sv AS SELECT id, n FROM a2",
-        "REVOKE grp FROM oth",
-    ],
-    &["CREATE OR REPLACE VIEW sv AS SELECT id, n FROM a3"],
+/// `sv` の本文を、所有者が直接の付与で読める `a2` に替え、前の本文の表は読めなくする。
+const REPLACED: [&str; 2] = [
+    "CREATE OR REPLACE VIEW sv AS SELECT id, n FROM a2",
+    "REVOKE grp FROM oth",
 ];
+/// [`REPLACED`] を、明示 Tx の `BEGIN` の後・文の前に、別のセッションが確定させる。
+const REPLACED_AFTER_BEGIN: [&str; 2] = [
+    "op: CREATE OR REPLACE VIEW sv AS SELECT id, n FROM a2",
+    "op: REVOKE grp FROM oth",
+];
+/// `sv` の本文を、所有者が読めない `a3` に替える。
+const REPLACED_UNREADABLE: [&str; 1] = ["CREATE OR REPLACE VIEW sv AS SELECT id, n FROM a3"];
+const UNREADABLE_AFTER_BEGIN: [&str; 1] = ["op: CREATE OR REPLACE VIEW sv AS SELECT id, n FROM a3"];
 
-/// ビュー `@` を読み、占有を取る文。
-const READS: [&str; 17] = [
-    "CREATE TABLE made AS SELECT id, n FROM @",
-    "CREATE TABLE made AS WITH x AS (SELECT id, n FROM @) SELECT id, n FROM x",
-    "CREATE MATERIALIZED VIEW made AS SELECT id, n FROM @",
-    "REFRESH MATERIALIZED VIEW m@",
-    "INSERT INTO e (id, n) SELECT id, n FROM @",
-    "UPDATE d SET n = @.n FROM @ WHERE d.id = @.id",
-    "UPDATE d SET n = 50 WHERE id IN (SELECT id FROM @)",
-    "DELETE FROM d WHERE id IN (SELECT id FROM @)",
-    "MERGE INTO d USING @ ON d.id = @.id WHEN MATCHED THEN UPDATE SET n = @.n",
-    "SELECT nextval('sq'), n FROM d3 WHERE id IN (SELECT id FROM @)",
-    "SELECT nextval('sq'), n FROM @",
-    COPY_TO,
-    "SELECT id, n FROM @ FOR UPDATE",
-    "WITH x AS (INSERT INTO e (id, n) VALUES (9, 9) RETURNING id) SELECT n FROM @",
-    "EXPLAIN ANALYZE INSERT INTO e (id, n) SELECT id, n FROM @",
-    "DO $$ BEGIN INSERT INTO e (id, n) SELECT id, n FROM @; END $$",
-    "DO $$ BEGIN PERFORM nextval('sq') FROM d3 WHERE id IN (SELECT id FROM @); END $$",
+/// 占有を待つ間に定義が変わった文の応答。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Response {
+    Succeeds,
+    Refused,
+}
+use Response::{Refused, Succeeds};
+
+/// ビュー `@` を読む文と、占有を待つ文が実行する本文（自動コミット・明示 Tx）。
+const READS: [(&str, Response, Response); 19] = [
+    (
+        "CREATE TABLE made AS SELECT id, n FROM @",
+        Succeeds,
+        Succeeds,
+    ),
+    (
+        "CREATE TABLE made AS WITH x AS (SELECT id, n FROM @) SELECT id, n FROM x",
+        Succeeds,
+        Succeeds,
+    ),
+    (
+        "CREATE MATERIALIZED VIEW made AS SELECT id, n FROM @",
+        Succeeds,
+        Succeeds,
+    ),
+    ("REFRESH MATERIALIZED VIEW m@", Succeeds, Succeeds),
+    (
+        "INSERT INTO e (id, n) SELECT id, n FROM @",
+        Refused,
+        Refused,
+    ),
+    (
+        "UPDATE d SET n = @.n FROM @ WHERE d.id = @.id",
+        Refused,
+        Refused,
+    ),
+    (
+        "UPDATE d SET n = 50 WHERE id IN (SELECT id FROM @)",
+        Succeeds,
+        Succeeds,
+    ),
+    (
+        "DELETE FROM d WHERE id IN (SELECT id FROM @)",
+        Succeeds,
+        Succeeds,
+    ),
+    (MERGE_FROM_VIEW, Refused, Refused),
+    (
+        "SELECT nextval('sq'), n FROM d3 WHERE id IN (SELECT id FROM @)",
+        Succeeds,
+        Refused,
+    ),
+    (SEQUENCE_FROM_VIEW, Refused, Refused),
+    (COPY_TO, Succeeds, Refused),
+    (LOCK_ROWS, Refused, Refused),
+    (
+        "WITH x AS (INSERT INTO e (id, n) VALUES (9, 9) RETURNING id) SELECT n FROM @",
+        Refused,
+        Refused,
+    ),
+    (
+        "EXPLAIN ANALYZE INSERT INTO e (id, n) SELECT id, n FROM @",
+        Refused,
+        Refused,
+    ),
+    (
+        "INSERT INTO e (id, n) WITH x AS (SELECT id, n FROM @) SELECT id, n FROM x",
+        Refused,
+        Refused,
+    ),
+    (MERGE_FROM_SUBQUERY, Refused, Refused),
+    (DO_INSERT, Succeeds, Refused),
+    (DO_SEQUENCE, Succeeds, Refused),
 ];
+const MERGE_FROM_SUBQUERY: &str =
+    "MERGE INTO d USING (SELECT id, n FROM @) s ON d.id = s.id WHEN MATCHED THEN UPDATE SET n = s.n";
+const LOCK_ROWS: &str = "SELECT id, n FROM @ FOR UPDATE";
+const DO_INSERT: &str = "DO $$ BEGIN INSERT INTO e (id, n) SELECT id, n FROM @; END $$";
+const DO_SEQUENCE: &str =
+    "DO $$ BEGIN PERFORM nextval('sq') FROM d3 WHERE id IN (SELECT id FROM @); END $$";
+const SEQUENCE_FROM_VIEW: &str = "SELECT nextval('sq'), n FROM @";
+const MERGE_FROM_VIEW: &str =
+    "MERGE INTO d USING @ ON d.id = @.id WHEN MATCHED THEN UPDATE SET n = @.n";
 
 /// `sql` を流して確定し、応答と、書き込み先の行を返す。拒否は `<SQLSTATE>: <文言>`。
 fn effect(executor: Executor, race: &Race<'_>, changes: &[&str], sql: &str) -> String {
@@ -383,11 +451,18 @@ fn needs_operator(template: &str) -> bool {
     template.starts_with("CREATE") || template.starts_with("REFRESH")
 }
 
-/// 占有を取る文の結果は、最新の定義での結果か `42501` のどちらかで、所有者が読めない本文の行は出ない。変更は、明示 Tx の
-/// `BEGIN` の後か、文が占有を待つ間に、別のセッションが確定させる。
+/// 占有を取る文は、所有者が読めない本文を実行しない。成功する文は最新の定義で動き、拒否する文は、
+/// 控えた本文の権限が無ければ `42501`、権限があっても定義が変わっていれば `40001` にする。
 #[test]
-fn statements_return_no_rows_of_a_view_body_the_owner_cannot_read() {
+fn statements_only_run_view_bodies_the_owner_can_read_after_the_writer() {
     let mut wrong = Vec::new();
+    let replaced_before: Vec<&str> = REPLACEABLE.iter().chain(&REPLACED).copied().collect();
+    let replaced_readable: Vec<&str> = REPLACEABLE.iter().chain(&REPLACED[..1]).copied().collect();
+    let replaced_unreadable: Vec<&str> = REPLACEABLE
+        .iter()
+        .chain(&REPLACED_UNREADABLE)
+        .copied()
+        .collect();
     let denied = format!("42501: {}", denied_text());
     for executor in [Executor::Operator, Executor::Granted] {
         for path in [
@@ -397,47 +472,119 @@ fn statements_return_no_rows_of_a_view_body_the_owner_cannot_read() {
             Path::ExtendedTxn,
         ] {
             let in_txn = matches!(path, Path::Txn | Path::ExtendedTxn);
-            for template in READS {
+            for (template, autocommit, explicit) in READS {
                 if template == COPY_TO && !matches!(path, Path::Autocommit | Path::Txn)
                     || needs_operator(template) && executor != Executor::Operator
                 {
                     continue;
                 }
-                for (view, changes) in ["sv", "nv"]
-                    .into_iter()
-                    .flat_map(|view| REPLACED.map(|changes| (view, changes)))
-                {
+                for view in ["sv", "nv"] {
                     let sql = on(template, view);
-                    let run = |setup: &[&str], first: &[&str], changes: &[&str]| {
-                        let race = Race {
+                    let run = |setup, changes: &[&str]| {
+                        let waiting = Race {
+                            setup,
+                            first: &[],
+                            ..race(path, SyncPoint::WriterWaiting)
+                        };
+                        effect(executor, &waiting, changes, &sql)
+                    };
+                    let latest = run(&replaced_before, &[]);
+                    assert!(latest.starts_with("ok"), "{sql}: {latest}");
+                    // 占有を待つ間に替わった。
+                    let want = match if in_txn { explicit } else { autocommit } {
+                        Succeeds => &latest,
+                        Refused => &denied,
+                    };
+                    let got = run(&REPLACEABLE, &REPLACED);
+                    if got != *want {
+                        wrong.push(format!("{executor:?} {path:?} {sql}: {got}, want {want}"));
+                    }
+                    // 所有者がどちらの本文も読めれば、権限では拒否しない。
+                    let got = run(&REPLACEABLE, &REPLACED[..1]);
+                    let succeeds = template == MERGE_FROM_VIEW && !in_txn;
+                    let want = match if in_txn { explicit } else { autocommit } {
+                        _ if succeeds => run(&replaced_readable, &[]),
+                        Succeeds => "ok".to_string(),
+                        Refused => "40001".to_string(),
+                    };
+                    if !got.starts_with(&want) {
+                        wrong.push(format!("{executor:?} {path:?} {sql} (readable): {got}"));
+                    }
+                    // 替わった後の本文を所有者が読めない。
+                    let got = run(&REPLACEABLE, &REPLACED_UNREADABLE);
+                    if got != denied {
+                        wrong.push(format!("{executor:?} {path:?} {sql} (unreadable): {got}"));
+                    }
+                    // 先に確定していても拒否する。
+                    let got = run(&replaced_unreadable, &[]);
+                    if got != denied {
+                        wrong.push(format!("{executor:?} {path:?} {sql} (before): {got}"));
+                    }
+                }
+            }
+        }
+    }
+    assert_none(wrong);
+}
+
+/// 明示 Tx の最初の書き込みは、実行する本文を占有の後の権限で判定する。
+#[test]
+fn bodies_in_an_explicit_transaction_are_checked_after_the_writer() {
+    let mut wrong = Vec::new();
+    let replaced_before: Vec<&str> = REPLACEABLE.iter().chain(&REPLACED).copied().collect();
+    let replaced_unreadable: Vec<&str> = REPLACEABLE
+        .iter()
+        .chain(&REPLACED_UNREADABLE)
+        .copied()
+        .collect();
+    let denied = format!("42501: {}", denied_text());
+    for executor in [Executor::Operator, Executor::Granted] {
+        for path in [Path::Txn, Path::ExtendedTxn] {
+            // 控えた本文の権限で拒否する文。
+            let earlier = match path {
+                Path::Txn => vec![MERGE_FROM_VIEW, SEQUENCE_FROM_VIEW, LOCK_ROWS, COPY_TO],
+                _ => vec![MERGE_FROM_VIEW],
+            };
+            for (template, ..) in READS {
+                if template == COPY_TO && path != Path::Txn
+                    || needs_operator(template) && executor != Executor::Operator
+                {
+                    continue;
+                }
+                for view in ["sv", "nv"] {
+                    let sql = on(template, view);
+                    let run = |setup, first| {
+                        let started = Race {
                             setup,
                             first,
                             ..race(path, SyncPoint::WriterWaiting)
                         };
-                        effect(executor, &race, changes, &sql)
+                        effect(executor, &started, &[], &sql)
                     };
-                    // 変更が先に確定していた DB での結果。
-                    let latest = run(&[&REPLACEABLE, changes].concat(), &[], &[]);
-                    let mut results = vec![("waiting", run(&REPLACEABLE, &[], changes))];
-                    if in_txn {
-                        let first: Vec<String> =
-                            changes.iter().map(|c| format!("op: {c}")).collect();
-                        let first: Vec<&str> = first.iter().map(String::as_str).collect();
-                        results.push(("after begin", run(&REPLACEABLE, &first, &[])));
+                    let want = match earlier.contains(&template) {
+                        true => format!("42501: {}", denied_text()),
+                        false => run(&replaced_before, &[]),
+                    };
+                    let got = run(&REPLACEABLE, &REPLACED_AFTER_BEGIN);
+                    if got != want {
+                        wrong.push(format!("{executor:?} {path:?} {sql}: {got}, want {want}"));
                     }
-                    for (at, got) in results {
-                        if got != latest && got != denied {
+                    let got = run(&REPLACEABLE, &REPLACED_AFTER_BEGIN[..1]);
+                    let want = match earlier.contains(&template) {
+                        true => "40001",
+                        false => "ok",
+                    };
+                    if !got.starts_with(want) {
+                        wrong.push(format!("{executor:?} {path:?} {sql} (readable): {got}"));
+                    }
+                    // 替わった後の本文を所有者が読めなければ、`BEGIN` の後でも、先に確定していても拒否する。
+                    for (at, got) in [
+                        ("after begin", run(&REPLACEABLE, &UNREADABLE_AFTER_BEGIN)),
+                        ("before", run(&replaced_unreadable, &[])),
+                    ] {
+                        if got != denied {
                             wrong.push(format!("{executor:?} {path:?} {at} {sql}: {got}"));
                         }
-                    }
-                    // 所有者が替えた後の本文を読めるときだけ、先に確定した変更の後の文が通る。
-                    let want = if changes == REPLACED[0] {
-                        "ok"
-                    } else {
-                        "42501"
-                    };
-                    if !latest.starts_with(want) {
-                        wrong.push(format!("{executor:?} {path:?} {sql} (latest): {latest}"));
                     }
                 }
             }

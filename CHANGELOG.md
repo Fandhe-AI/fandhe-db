@@ -27,7 +27,7 @@
   - ビューを読む `SELECT ... FOR UPDATE`・`FOR SHARE` など（`SELECT` と `UPDATE`）
   - ビューへの `INSERT`・`UPDATE`・`DELETE`・`MERGE`（文がビューに求めるのと同じ権限。文が `INSTEAD OF` のトリガーで動くときは、表への書き込みの権限を求めない。`MERGE` はトリガーでは動かない）
   - 持ち越したカーソル（`WITH HOLD`）の、所有者が権限を失った後の `FETCH`
-  - 書き込みの占有を待つ間に、ビューの所有者や、所有者の権限が変わった文（占有を取った直後に確かめ直す）
+  - 書き込みの占有を待つ間に、ビューの所有者や、所有者の権限が変わった文（占有を取った直後に、実行する本文と最新の本文の権限を確かめる）
   - ビューを使う、解析が失敗する文（所有者が、本文の読む物のどれかに権限を 1 つも持たないとき。元の誤りの代わりに `42501` になる）
   直し方は 2 つある。ビューの所有者に表の権限を付ける（`GRANT SELECT ON docs TO view_owner;`。書き込むビューなら `INSERT` なども）か、表の権限を持つロールへ所有者を変える（`ALTER VIEW docs_v OWNER TO docs_owner;`）。入れ子のビューは、内側のビューごとに確かめる。
   所有者の権限が `--ddl-allowed-users` の指定だけに由来するビューは、所有者本人だけが使える。ほかのロールに使わせるには、所有者へ表の権限を `GRANT` する。
@@ -95,6 +95,8 @@
   BREAKING CHANGE: ロールに束縛したセッションの `LOCK TABLE` は、対象の表に必要な権限が無ければ `42501` になる。既定の `ACCESS EXCLUSIVE` など `SHARE UPDATE EXCLUSIVE` 以上のモードは `UPDATE`・`DELETE`・`TRUNCATE`・`MAINTAIN` のどれか、`ROW SHARE`・`ROW EXCLUSIVE` はそれらか `INSERT`、`ACCESS SHARE` はさらに `SELECT` でもよい（いずれも表単位の付与。列だけの付与は数えない）。ロックだけを取らせるロールには `GRANT MAINTAIN ON t TO app`、行も変えるロールには `GRANT UPDATE ON t TO app` を実行する。`SELECT` しか持たないロールは `LOCK TABLE t IN ACCESS SHARE MODE` だけが通る。所有者とそのメンバー・`--users` で作った初期ロール・`--ddl-allowed-users` の利用者は、これまでどおり（`SET ROLE` で切り替えている間は、切り替え先のロールで判定する）。
   BREAKING CHANGE: ビューへの `LOCK TABLE` は `42809` でなく成功する。ビュー自身の権限に加えて、ビューの所有者が本文の表に同じモードの権限を持つことが要る（足りなければ、初期ロールが実行しても `42501`）。
 - 書き込みの占有を待つ間に取り消された権限を、占有を取った直後に確かめ直す（Issue #4675・SQL-40・RLS-12 ポインタ。[privilege-check-paths.md](docs/design/privilege-check-paths.md)「占有の後の再判定」）。SQL と HTTP の書き込みは、待つ間に必要な権限が取り消されると `42501` を返す。明示トランザクションでも、直列化の衝突（`40001`）より先に `42501` を返す。自動コミットの `INSERT ... SELECT` は、待つ間に、読む表の読み取りに効く行ポリシー（`FOR SELECT`・`FOR ALL`）が変わると `40001` を返す。文を再実行すれば、新しいポリシーで読む。実行のときに決まる `SEQUENCE` の名前（`nextval($1)` など）は、待った後にもう一度解決し、別の `SEQUENCE` を指すようになっていれば `40001` を返す。公開 API の変更はない。
+- 書き込みの占有を待つ間に、文が使うビューの定義が変わったら、その文を `40001` で拒否する（Issue #4675・SQL-31・SQL-40・TABLE-18 ポインタ。[privilege-check-paths.md](docs/design/privilege-check-paths.md)「ビューの定義の照合」）。所有者・権限だけの変更と、同じ定義での作り直しは、定義の変更として扱わない。
+  BREAKING CHANGE: これまで成功していた文や、束縛の誤りを返していた文が `40001` になることがある。文（明示トランザクションの中ならトランザクション）を再実行すれば、変わった後の定義で動く。名前つきの準備済みの文は、定義の変更で結果の列が変わると `0A000` になる（準備し直す）。
 - 引用付きの `"user"`・`"current_user"`・`"session_user"`・`"current_role"`・`"current_catalog"` を列名や別名に使い、条件に裸の `true`・`false` を書いたマテリアライズドビューがあると、テナントの論理ダンプ全体が `stored body cannot be restored with the same meaning` で失敗する誤りを直した（Issue #4620・RECOVER-16 ポインタ。[logical-dump.md](docs/design/logical-dump.md) §15.8）。ダンプの形式と公開 API は変えていない。
 - 論理ダンプの形式を `v3` にし、`CHECK`・式索引・部分索引・行ポリシーの計算の仕方（計算の版）をダンプと復元で保つようにした（Issue #4647・RECOVER-16 ポインタ。[logical-dump.md](docs/design/logical-dump.md) §16）。`v2` のダンプはこれまでどおり復元でき、定義はすべてこれまでと同じ倍精度で計算する。
   BREAKING CHANGE: `dump` が書くファイルの見出しは `v3` になる。以前の版の `dump-restore` は `v3` を終了コード 4 で拒否し、何も公開しない。以前の版で復元する予定のダンプは、以前の版で取る。

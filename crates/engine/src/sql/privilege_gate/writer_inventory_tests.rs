@@ -400,6 +400,41 @@ fn every_statement_decision_is_recorded_with_its_reasons() {
     assert_same("decisions", &found, &recorded("決定を置くファイル"));
 }
 
+/// 照合するビューの定義が無いと値で渡して、文の区間に決定を置く関数。
+#[test]
+fn every_decision_without_views_is_recorded() {
+    let mut found: BTreeMap<String, usize> = BTreeMap::new();
+    for (file, source) in production(all_files()) {
+        let defines = [
+            "sql/privilege_gate/writer_recheck.rs",
+            "sql/privilege_gate/view_definitions.rs",
+        ];
+        if defines.contains(&file.as_str()) {
+            continue;
+        }
+        for (_, line) in production_lines(&source) {
+            let count = line.matches("StatementViews::None").count();
+            if count > 0 {
+                *found.entry(file.clone()).or_default() += count;
+            }
+        }
+    }
+    // 設計記録はファイルごとの件数だけを持つ。
+    let recorded: BTreeMap<String, usize> = doc_section()
+        .lines()
+        .skip_while(|l| !l.starts_with("| 控えが無い区間のファイル |"))
+        .skip(2)
+        .take_while(|l| l.starts_with('|'))
+        .map(|l| {
+            let cells: Vec<&str> = l.split('|').map(str::trim).collect();
+            let file = cells.get(1).and_then(|c| c.split('`').nth(1));
+            let count = cells.get(2).and_then(|c| c.parse().ok());
+            (file.expect("file").to_string(), count.expect("count"))
+        })
+        .collect();
+    assert_eq!(found, recorded);
+}
+
 /// 理由の値の全部に、設計記録の説明がある。
 #[test]
 fn every_reason_is_explained() {
