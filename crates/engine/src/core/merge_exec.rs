@@ -309,19 +309,20 @@ impl EngineCore {
 
         // 対象: 実表またはビュー（自動更新できなければ単独のビュー書き込みと同じ `55000`）。
         let target_name = stmt.target.table();
-        let (target_schema, target_view, target_binding) = match resolve_from(&snap, target_name)? {
-            Resolved::Table => (schema_of(target_name)?, None, None),
-            Resolved::View { .. } | Resolved::Buffered { .. } => {
-                let (schema, view, binding) = Self::bind_merge_target_view(
-                    session,
-                    stmt,
-                    &snap,
-                    read_txn,
-                    crate::catalog::view_write_fingerprint_in_read_txn,
-                )?;
-                (schema, Some(view), Some(binding))
-            }
-        };
+        let (target_schema, target_view, target_binding) =
+            match crate::sql::view::merge_target_is_view(&snap, target_name)? {
+                false => (schema_of(target_name)?, None, None),
+                true => {
+                    let (schema, view, binding) = Self::bind_merge_target_view(
+                        session,
+                        stmt,
+                        &snap,
+                        read_txn,
+                        crate::catalog::view_write_fingerprint_in_read_txn,
+                    )?;
+                    (schema, Some(view), Some(binding))
+                }
+            };
 
         // 元: 実表・単純形ビューは基底表のスキーマ（ビューは公開列だけを見せる）、部分クエリは Describe から合成。
         let mut source_view = None;
@@ -511,16 +512,20 @@ impl EngineCore {
                 .map_err(crate::catalog::table_lookup_error)
         };
         let target_name = stmt.target.table();
-        let (target_schema, target_view, target_binding) = match resolve_from(&snap, target_name)? {
-            Resolved::Table => (schema_of(target_name)?, None, None),
-            Resolved::View { .. } | Resolved::Buffered { .. } => {
-                let (schema, view, binding) =
-                    Self::bind_merge_target_view(session, stmt, &snap, write_txn, |w, name| {
-                        crate::catalog::view_write_fingerprint_in_txn(w, name)
-                    })?;
-                (schema, Some(view), Some(binding))
-            }
-        };
+        let (target_schema, target_view, target_binding) =
+            match crate::sql::view::merge_target_is_view(&snap, target_name)? {
+                false => (schema_of(target_name)?, None, None),
+                true => {
+                    let (schema, view, binding) = Self::bind_merge_target_view(
+                        session,
+                        stmt,
+                        &snap,
+                        write_txn,
+                        crate::catalog::view_write_fingerprint_in_txn,
+                    )?;
+                    (schema, Some(view), Some(binding))
+                }
+            };
         let mut source_view = None;
         let mut source_visible = None;
         let source_schema = match &stmt.source {
