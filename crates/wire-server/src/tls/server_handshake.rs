@@ -1102,6 +1102,13 @@ impl TlsSession {
             channel_binding: None,
         }
     }
+
+    /// 中身の無い application data のレコードを 1 つ作る。
+    pub(crate) fn seal_empty_application_data_for_tests(&mut self) -> Record {
+        self.sealer
+            .seal(ContentType::ApplicationData, &[], 0)
+            .expect("seal an empty record")
+    }
 }
 
 impl TlsSession {

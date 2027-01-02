@@ -13,6 +13,7 @@
 //! [`DeadlineStream`] は `TlsStream::new` に渡す前の生 `TcpStream` を包み、
 //! `set_read_timeout` を絶対時刻（[`Instant`]）で保持して、`Read::read` の
 //! 直前（内部ループの各反復を含む）に毎回残り時間を下位ソケットへ再設定する。
+//! 期限を過ぎていれば `TimedOut` を返す。
 //! `Write`・その他の `WireStream` 操作は下位へそのまま委譲する。
 
 use std::io::{self, Read, Write};
@@ -40,18 +41,18 @@ impl<S: WireStream> DeadlineStream<S> {
 
     /// 次の `read` 呼び出し 1 回分の下位ソケットタイムアウトを、保持して
     /// いる絶対期限までの残り時間へ合わせる（読み取り直前に毎回呼ぶ）。
-    /// 期限が無ければ下位のタイムアウトも解除する。
+    /// 期限が無ければ下位のタイムアウトも解除し、過ぎていれば `TimedOut` を返す。
     fn rearm_before_read(&mut self) -> io::Result<()> {
         let Some(deadline) = self.deadline else {
             return self.inner.set_read_timeout(None);
         };
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            // 既に期限切れ。`Some(Duration::ZERO)` は一部プラットフォームで
-            // 「タイムアウト無効」と解釈されうるため、最小の非ゼロ値を渡し
-            // 直後の `read` が確実に即時タイムアウトするようにする
-            // （fail-closed）。
-            return self.inner.set_read_timeout(Some(Duration::from_nanos(1)));
+            // 期限切れ。読まずに返す。
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "receive deadline exceeded",
+            ));
         }
         self.inner.set_read_timeout(Some(remaining))
     }
@@ -222,5 +223,25 @@ mod tests {
         // `read_timeout()` の戻り値だけでは検証できないため、下位への
         // 委譲もあわせて確認する）を `set_read_timeout` の戻り値で確認する。
         assert!(stream.rearm_before_read().is_ok());
+    }
+
+    /// 期限を過ぎていれば、届いているデータも返さない。期限を張り直せば欠けずに読める。
+    #[test]
+    fn read_after_the_deadline_times_out_even_with_pending_data() {
+        let (server, mut client) = loopback_pair();
+        let mut stream = DeadlineStream::new(server);
+        client.write_all(b"x").expect("client write");
+        // 届いたことを確かめてから、期限を過ぎた状態にする。
+        let mut buf = [0u8; 1];
+        stream.inner.peek(&mut buf).expect("peek");
+        stream.deadline = Some(Instant::now());
+        let err = stream.read(&mut buf).expect_err("the deadline has passed");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+
+        stream
+            .set_read_timeout(Some(Duration::from_secs(60)))
+            .expect("set deadline");
+        stream.read_exact(&mut buf).expect("read");
+        assert_eq!(&buf, b"x");
     }
 }

@@ -336,7 +336,7 @@ scripts/pg17_compare.sh scripts/pg17_compare/extended_sync
 | 部品 | 役割 |
 | ---- | ---- |
 | `SessionTransaction::check_statement_limits` | 文数・持続時間の超過を `54000` にする |
-| `remaining_duration` | `handshake::read_next_frame_header` が受信待ちを切り詰め、`framing::FrameDeadlineGuard` がフレーム受信の期限に使う |
+| `remaining_duration` | `handshake::read_next_frame_header` が受信待ちを切り詰め、`receive_deadline::FrameDeadlineGuard` がフレーム受信の期限に使う |
 | `with_duration_limit` | 書き込みの占有を持つ Tx の文を、確認点で打ち切る |
 | `commit_implicit` 内の持続時間の検査 | commit 時の超過を拒む |
 

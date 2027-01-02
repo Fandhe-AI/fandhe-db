@@ -542,7 +542,7 @@ fn expired_transaction_releases_writer_while_client_is_silent() {
 /// CopyInResponse の後に何も送らない（あるいは少しずつ送り続ける）場合も、
 /// 持続時間の上限で接続を閉じ、共有書き込みトランザクションを破棄してライタを
 /// 解放すること（単一ライタを無期限に保持させない DoS 対策。フレーム受信期限
-/// `framing::FrameDeadlineGuard` が COPY サブプロトコルの受信にも及ぶ）。解放されて
+/// `receive_deadline::FrameDeadlineGuard` が COPY サブプロトコルの受信にも及ぶ）。解放されて
 /// いなければ別接続の autocommit `INSERT` は書き込みゲートの待機上限で `55P03` になる。
 #[test]
 fn stalled_copy_inside_transaction_releases_writer_at_the_deadline() {

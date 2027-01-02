@@ -546,6 +546,11 @@ pub(crate) mod tests {
             ])
         }
 
+        /// [`config_with_ed25519_leaf`] の葉証明書の DER。
+        pub fn ed25519_leaf_der() -> Vec<u8> {
+            build_ed25519_leaf_certificate_der(&SigningKey::from_seed_bytes(SEED).public_key())
+        }
+
         /// Ed25519 署名の自己署名葉証明書 1 枚から構築した [`TlsServerConfig`]
         /// （`check_scram_channel_binding` の unit テストが「RFC 5929 の
         /// ハッシュが無い」構成として使う）。

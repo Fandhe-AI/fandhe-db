@@ -23,6 +23,7 @@ use engine::error_format::{ClassifiedError, ErrorClass};
 
 use crate::auth::{self, base64_std, scram, AuthMethod, UserStore};
 use crate::framing::{self, FrameError};
+use crate::receive_deadline::{AuthDeadlineGuard, DeadlineBound, FrameDeadlineGuard};
 use crate::tls_opt::TlsMode;
 
 /// StartupMessage が名乗るべきプロトコルバージョン（3.0 = major 3, minor 0）。
@@ -119,7 +120,7 @@ fn read_c_string<'a>(body: &'a [u8], pos: &mut usize) -> Result<&'a str> {
 // 応答メッセージ組み立て
 // ---------------------------------------------------------------------------
 
-fn write_ssl_no_response(stream: &mut TcpStream) -> Result<()> {
+fn write_ssl_no_response<S: WireStream>(stream: &mut S) -> Result<()> {
     write_all(stream, b"N")
 }
 
@@ -379,7 +380,7 @@ fn write_error_response<S: WireStream>(
 /// SSLRequest/GSSENCRequest への応答ループは無制限に繰り返させない
 /// （各コードにつき応答は高々 1 回。2 回目以降は fail-closed で拒否し、
 /// 無限ループでスレッドを占有させる経路を作らない）。
-fn negotiate_startup(stream: &mut TcpStream) -> Result<StartupParams> {
+fn negotiate_startup<S: WireStream + DeadlineBound>(stream: &mut S) -> Result<StartupParams> {
     let mut ssl_seen = false;
     let mut gssenc_seen = false;
     loop {
@@ -572,7 +573,7 @@ fn read_password_message<S: WireStream>(stream: &mut S) -> Result<Vec<u8>> {
 /// 唯一の入力経路）、`session` は接続単位の `engine::sql::mode::SessionState`（取得モード・
 /// 宣言的 UDF レジストリ）で、いずれも本ループの全クエリを通じて 1 個の値を使い回す
 /// （`EngineCore` 自体はセッション状態を保持しない設計。`sql::mode` モジュールドキュメント参照）。
-fn post_auth_loop<'e, S: WireStream>(
+fn post_auth_loop<'e, S: WireStream + DeadlineBound>(
     stream: &mut S,
     ctx: &engine::policy::PolicyContext,
     engine: Option<&'e engine::core::EngineCore>,
@@ -580,22 +581,16 @@ fn post_auth_loop<'e, S: WireStream>(
     txn: &mut Option<engine::sql::transaction::SessionTransaction<'e>>,
     extended: &mut crate::extended_query::ExtendedQueryState,
 ) -> Result<()> {
-    // 接続全体に設定済みの読み取りタイムアウト（WIRE-5。`server::accept_loop_*`
-    // が受理直後に設定する）。明示トランザクション中に一時的に切り詰めた後は
-    // 必ずこの値へ戻す（[`read_next_frame_header`] 参照）。
+    // 接続全体に設定済みの読み取りタイムアウト（WIRE-5。`server::accept_loop_*` が受理直後に設定する）。
     let base_timeout = stream.read_timeout()?;
-    // COPY が接続本来のタイムアウトを引けるようにする（poll 値へ変更中でも）。
-    let _base_timeout_guard = framing::ConnectionBaseTimeoutGuard::set(base_timeout);
     // Issue #1798: 実行中の文が切断を検出して中断できるよう、切断検出用のソケット複製を
     // 接続ごとに 1 回だけ取る（メッセージごとの dup を避ける）。取れない接続は検出なし。
     let probe_sock = stream.liveness_probe().map(std::rc::Rc::new);
-    let mut applied_timeout = base_timeout;
     loop {
-        let type_byte =
-            match read_next_frame_header(stream, txn, base_timeout, &mut applied_timeout)? {
-                Some(b) => b,
-                None => return Ok(()),
-            };
+        let type_byte = match read_next_frame_header(stream, txn, base_timeout)? {
+            Some(b) => b,
+            None => return Ok(()),
+        };
 
         // SQL-31・TASK-221: 明示トランザクションの持続時間上限を、要求の種類（Sync・Flush 等 SQL を
         // 伴わない要求を含む）を問わず受信のたびに検査する。期限を過ぎていれば共有書き込み
@@ -640,25 +635,12 @@ fn post_auth_loop<'e, S: WireStream>(
         }
 
         // SQL-31・TASK-221: `Active` の間は、型バイトに続く長さ・本文の受信全体にも持続時間上限
-        // （と接続の読み取りタイムアウト）までの期限を課す。本文を少しずつ送り続けて上限後もライタを
-        // 保持させる経路を塞ぐためで、期限を過ぎたら応答を送らずに接続を閉じ（I/O エラー）、
-        // `SessionTransaction` の drop でライタを解放する。読み取り 1 回あたりの待機は短い読み取り
-        // タイムアウトで区切り、期限の確認を `framing::FrameDeadlineGuard` が行う。次の反復の
-        // [`read_next_frame_header`] が読み取りタイムアウトを戻す。
-        let _frame_deadline = match txn.as_ref().and_then(|t| t.remaining_duration()) {
-            Some(remaining) => {
-                let budget = base_timeout.map_or(remaining, |b| remaining.min(b));
-                let poll = budget.min(FRAME_DEADLINE_POLL).max(MIN_BOUNDED_READ_WAIT);
-                if applied_timeout != Some(poll) {
-                    stream.set_read_timeout(Some(poll))?;
-                    applied_timeout = Some(poll);
-                }
-                Instant::now()
-                    .checked_add(budget)
-                    .map(framing::FrameDeadlineGuard::set)
-            }
-            None => None,
-        };
+        // （と接続の読み取りタイムアウト）までの期限を課す。期限を過ぎたら応答を送らずに接続を閉じ
+        // （I/O エラー）、`SessionTransaction` の drop でライタを解放する。
+        let _frame_deadline = txn
+            .as_ref()
+            .and_then(|t| t.remaining_duration())
+            .map(|remaining| frame_deadline_within(remaining, base_timeout));
 
         // WIRE-11: 拡張クエリプロトコルのエラー後は Sync（'S'）まで後続メッセージを破棄する
         // 「同期回復」モードに入る（`extended_query` モジュールドキュメント「エラー後の同期回復」節）。
@@ -1076,14 +1058,19 @@ fn post_auth_loop<'e, S: WireStream>(
     }
 }
 
-/// 読み取りタイムアウトの切り詰め後に設定する最小値（`set_read_timeout` は
-/// `Duration::ZERO` を受け付けないため、残り時間が 0 でもこの値で待つ）。
-pub(crate) const MIN_BOUNDED_READ_WAIT: Duration = Duration::from_millis(1);
+/// トランザクションの残り時間と接続の読み取りタイムアウトの早いほうまでを、1 通の受信の期限にする。
+pub(crate) fn frame_deadline_within(
+    remaining: Duration,
+    base_timeout: Option<Duration>,
+) -> FrameDeadlineGuard {
+    let budget = base_timeout.map_or(remaining, |b| remaining.min(b));
+    FrameDeadlineGuard::set(deadline_after(Instant::now(), budget))
+}
 
-/// `Active` な明示トランザクション中にフレームの長さ・本文を受信する間の、
-/// 読み取り 1 回あたりの待機上限（この間隔で `framing::FrameDeadlineGuard` の
-/// 期限を確認する。期限超過の検出遅れの上限でもある）。
-pub(crate) const FRAME_DEADLINE_POLL: Duration = Duration::from_millis(100);
+/// `start` から `budget` 後の時刻。表せなければ `start`（すぐに期限切れ。fail-closed）。
+fn deadline_after(start: Instant, budget: Duration) -> Instant {
+    start.checked_add(budget).unwrap_or(start)
+}
 
 /// 簡易クエリ（`'Q'`）本文の検証。終端 NUL・埋め込み NUL・UTF-8 を fail-closed に確かめ、SQL 文字列を返す。
 /// 通常分岐と期限切れ直後の読み捨て分岐で共有する。
@@ -1110,77 +1097,45 @@ fn validate_query_body(body: &[u8]) -> Result<&str> {
 
 /// [`post_auth_loop`] が次の要求の型バイトを待つ（SQL-31・TASK-221）。
 ///
-/// 明示トランザクションが `Active`（共有書き込みトランザクション＝単一ライタを保持中）の間は、
-/// 受信待ちの読み取りタイムアウトを「持続時間上限までの残り時間」と接続の読み取りタイムアウト
-/// （`base_timeout`。WIRE-5）の小さい方へ切り詰める。期限到達でタイムアウトした場合は
-/// `engine::sql::transaction::SessionTransaction::release_if_expired` で abort してライタを解放し
-/// （応答は送らない。次の文／`COMMIT` に `54000` が返る）、接続は維持したまま受信待ちを続ける。
-/// これにより無通信のクライアントが上限を超えてライタを占有し続けることはない。
+/// 明示トランザクションが `Active` の間は、持続時間上限を受信待ちの期限にする。期限に達したら
+/// `SessionTransaction::release_if_expired` でライタを解放し、応答は送らずに（次の文／`COMMIT` に
+/// `54000` が返る）、接続を維持したまま受信待ちを続ける。
 ///
-/// - `Failed` は既にライタを解放済みのため切り詰めの対象外（`Idle` と同じく
-///   `base_timeout` のまま待つ。この経路はシステムコールを追加しない）。
-/// - WIRE-5 の無通信上限は不変: 期限到達後の再待機は、この関数へ入った時点から
-///   の経過時間を差し引いた `base_timeout` の残りで待ち、尽きたら通常の読み取り
-///   タイムアウトと同じ I/O エラー（応答なしで切断）を返す。
-/// - 型バイトを受信できたら `base_timeout` へ戻す（ここでの打ち切りはフレームの
-///   境界でだけ行う）。`Active` の間の長さ・本文の受信は、[`post_auth_loop`] が
-///   `framing::FrameDeadlineGuard` でフレーム全体の期限を課す（期限超過は接続を
-///   閉じてライタを解放する）。`applied` は現在ソケットに設定中の値で、変更が
-///   必要なときだけ `set_read_timeout` を呼ぶ。
-fn read_next_frame_header<S: WireStream>(
+/// - WIRE-5 の無通信上限は不変: 解放した後は、この関数へ入った時点から数えた `base_timeout` を
+///   期限にして待ち、過ぎたら応答なしで切断する（I/O エラー）。
+/// - 失敗の後も `ROLLBACK TO` のためにライタを持つ状態は `Active` と同じ。ライタを解放済みの
+///   `Failed` は、`Idle` と同じく期限を張らずに `base_timeout` で待つ。
+fn read_next_frame_header<S: WireStream + DeadlineBound>(
     stream: &mut S,
     txn: &mut Option<engine::sql::transaction::SessionTransaction<'_>>,
     base_timeout: Option<Duration>,
-    applied: &mut Option<Duration>,
 ) -> Result<Option<u8>> {
     let waiting_since = Instant::now();
-    let mut deadline_reached = false;
+    let mut limit_reached = false;
     loop {
         if let Some(t) = txn.as_mut() {
             t.release_if_expired();
         }
-        let txn_remaining = txn.as_ref().and_then(|t| t.remaining_duration());
-        let base_part = if deadline_reached {
-            match base_timeout {
-                Some(t) => {
-                    let rest = t.saturating_sub(waiting_since.elapsed());
-                    if rest.is_zero() {
-                        return Err(HandshakeError::Io(io::Error::from(io::ErrorKind::TimedOut)));
-                    }
-                    Some(rest)
-                }
-                None => None,
-            }
-        } else {
-            base_timeout
+        let txn_deadline = txn
+            .as_ref()
+            .and_then(|t| t.remaining_duration())
+            .map(|r| deadline_after(Instant::now(), r));
+        let deadline = match txn_deadline {
+            Some(d) => Some(d),
+            None if limit_reached => base_timeout.map(|b| deadline_after(waiting_since, b)),
+            None => None,
         };
-        let (desired, bounded_by_txn) = match (base_part, txn_remaining) {
-            (Some(b), Some(r)) if r < b => (Some(r.max(MIN_BOUNDED_READ_WAIT)), true),
-            (None, Some(r)) => (Some(r.max(MIN_BOUNDED_READ_WAIT)), true),
-            (b, _) => (b, false),
-        };
-        if *applied != desired {
-            stream.set_read_timeout(desired)?;
-            *applied = desired;
-        }
+        let _deadline = deadline.map(FrameDeadlineGuard::set);
         match framing::read_typed_frame_header(stream) {
-            Ok(header) => {
-                if *applied != base_timeout {
-                    stream.set_read_timeout(base_timeout)?;
-                    *applied = base_timeout;
-                }
-                return Ok(header);
-            }
+            Ok(header) => return Ok(header),
+            // 上限に達した。次の反復の先頭で `release_if_expired` がライタを解放する。
             Err(FrameError::Io(e))
-                if bounded_by_txn
-                    && matches!(
-                        e.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) =>
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) && txn_deadline.is_some_and(|d| Instant::now() >= d) =>
             {
-                // 期限到達（またはタイマ粒度による直前の早期起床）。次の反復の
-                // 先頭で `release_if_expired` が abort・ライタ解放を行う。
-                deadline_reached = true;
+                limit_reached = true;
             }
             Err(e) => return Err(e.into()),
         }
@@ -1226,12 +1181,13 @@ fn respond_and_close<S: WireStream>(
 /// 戻り値の `Err` はネットワーク I/O 異常（クライアント切断・読み取りタイムアウト等）を表し、
 /// 呼び出し元はログのみでスレッドを終了してよい（他接続には影響させない）。
 ///
-/// 読み取りタイムアウト（`limits::READ_TIMEOUT`）は呼び出し元が受理直後に一度だけソケットへ設定済みで、
-/// 本関数は認証前後で変更しない（WIRE-5: 接続全体に同一の期限を適用する）。例外は明示トランザクションが
-/// `Active` の間の要求待ちで、持続時間上限の残り時間へ一時的に切り詰める（無通信の上限そのものは不変。
-/// [`read_next_frame_header`] 参照。SQL-31・TASK-221）。タイムアウト由来の `io::Error`
-/// （`TimedOut` / `WouldBlock`）はここで捕捉して ErrorResponse を書くことはせず、そのまま `Err` として
-/// 呼び出し元へ返す（応答なしでクローズすることが WIRE-5 の契約）。
+/// 受信の待ちには次の上限があり、早いほうで切れる（どれも応答なしで閉じ、`Err` を返す）。
+///
+/// - 読み取りタイムアウト: 呼び出し元がソケットへ設定した値。認証の前後で同じ（WIRE-5）。
+/// - 認証の完了まで: 接続を受け取ってから最初の `ReadyForQuery` の前までの受信の合計で 60 秒。固定値で、
+///   この関数を直接呼ぶ組み込みの利用にも効く。
+/// - トランザクションの残り時間: 明示トランザクションの 1 通の受信（SQL-31・TASK-221）。要求を待つ間に
+///   過ぎたときは、ライタを放して接続を残す（[`read_next_frame_header`]）。
 ///
 /// 対応: TASK-69（WIRE-5）。旧 3 引数シグネチャ（`post_auth_idle_timeout` を直接受け取る形）は
 /// [`handle_connection`]（deprecated 互換ラッパー）として維持する。
@@ -1246,6 +1202,8 @@ pub fn handle_connection_bounded(stream: TcpStream, store: &UserStore) -> io::Re
 /// `server::accept_loop_with_engine` の接続受け付けスレッドから呼ばれる。
 /// 認証・ハンドシェイクの契約は [`handle_connection_bounded`] と同一で、簡易
 /// クエリ（'Q'）の実処理だけが `engine::core::EngineCore` へ委譲される点が異なる。
+///
+/// 認証の完了までの受信の合計は 60 秒で切れる（[`handle_connection_bounded`] と同じ）。
 pub fn handle_connection_with_engine(
     stream: TcpStream,
     store: &UserStore,
@@ -1267,6 +1225,8 @@ pub fn handle_connection_with_engine(
 /// 後方互換ラッパーとして維持する（AGENTS.md 公開 API 互換方針）。CLI から
 /// `--tls-mode require` を選んだ場合の平文拒否経路は新規エントリポイント
 /// [`handle_connection_with_tls_mode`] が担う。
+///
+/// 認証の完了までの受信の合計は 60 秒で切れる（[`handle_connection_bounded`] と同じ）。
 pub fn handle_connection_with_options(
     stream: TcpStream,
     store: &UserStore,
@@ -1285,6 +1245,8 @@ pub fn handle_connection_with_options(
 /// `tls` が `Some` の場合、`mode` が [`TlsMode::Require`] なら `SSLRequest`
 /// を経ない平文 StartupMessage を `08P01` で拒否する（受入基準 3。
 /// startup パラメータを解釈する前に拒否する。D8）。
+///
+/// 認証の完了までの受信の合計（TLS ハンドシェイクを含む）は 60 秒で切れる（[`handle_connection_bounded`] と同じ）。
 pub fn handle_connection_with_tls_mode(
     stream: TcpStream,
     store: &UserStore,
@@ -1299,6 +1261,7 @@ pub fn handle_connection_with_tls_mode(
         tls,
         mode,
         crate::limits::SessionLimits::default(),
+        crate::limits::AUTHENTICATION_TIMEOUT,
     )
 }
 
@@ -1306,6 +1269,8 @@ pub fn handle_connection_with_tls_mode(
 /// WIRE-25 ポインタ）を適用する公開入口。`server::accept_loop_with_session_limits` の
 /// 接続スレッドから呼ばれる。[`handle_connection_with_tls_mode`] は
 /// `SessionLimits::default()`（従来のコンパイル時定数）でこの経路と同一動作になる。
+///
+/// 認証の完了までの受信の合計は 60 秒で切れる（[`handle_connection_bounded`] と同じ）。
 pub fn handle_connection_with_session_limits(
     stream: TcpStream,
     store: &UserStore,
@@ -1314,7 +1279,15 @@ pub fn handle_connection_with_session_limits(
     mode: TlsMode,
     session_limits: crate::limits::SessionLimits,
 ) -> io::Result<()> {
-    handle_connection_inner_with_tls(stream, store, engine, tls, mode, session_limits)
+    handle_connection_inner_with_tls(
+        stream,
+        store,
+        engine,
+        tls,
+        mode,
+        session_limits,
+        crate::limits::AUTHENTICATION_TIMEOUT,
+    )
 }
 
 /// 認証の結果（成功時の `PolicyContext`、または失敗〔`ErrorResponse` は
@@ -1822,6 +1795,7 @@ fn handle_connection_inner(
         None,
         TlsMode::Allow,
         crate::limits::SessionLimits::default(),
+        crate::limits::AUTHENTICATION_TIMEOUT,
     )
 }
 
@@ -1846,7 +1820,10 @@ enum PreTlsOutcome {
 /// [`PreTlsOutcome::PlaintextRejected`] として拒否する点が異なる（応答は
 /// 呼び出し元が組み立てる）。GSSENC は TLS 昇格の対象外のまま `'N'`
 /// （既存契約を維持。`mode` に関わらず同一）。
-fn negotiate_startup_or_upgrade(stream: &mut TcpStream, mode: TlsMode) -> Result<PreTlsOutcome> {
+fn negotiate_startup_or_upgrade<S: WireStream + DeadlineBound>(
+    stream: &mut S,
+    mode: TlsMode,
+) -> Result<PreTlsOutcome> {
     // `SSLRequest` を受けた時点で即座に `UpgradeTls` を返す（呼び出し元が
     // 制御を引き継ぐ）ため、平文経路の `negotiate_startup` と異なり
     // `ssl_seen` フラグは不要 ―― この関数の同一呼び出し内で `SSLRequest` を
@@ -1898,7 +1875,7 @@ fn negotiate_startup_or_upgrade(stream: &mut TcpStream, mode: TlsMode) -> Result
 /// `Protocol` エラーとし、平文経路の「2 回目の SSLRequest」と同じ応答契約
 /// （[`respond_and_close`] 経由の ErrorResponse・切断）へ倒す。PostgreSQL
 /// 本体も TLS 確立後の再ネゴシエーション要求は拒否する。
-fn negotiate_after_tls<S: WireStream>(stream: &mut S) -> Result<StartupParams> {
+fn negotiate_after_tls<S: WireStream + DeadlineBound>(stream: &mut S) -> Result<StartupParams> {
     let body = framing::read_startup_frame(stream)?;
     let code_bytes: [u8; 4] = body
         .get(0..4)
@@ -1922,12 +1899,13 @@ fn negotiate_after_tls<S: WireStream>(stream: &mut S) -> Result<StartupParams> {
 /// （[`handle_tls_upgrade`]）の双方が共有する（Issue #966）。ロジック
 /// （分岐・応答内容・順序）は従来の `handle_connection_inner` から一切
 /// 変更せず、ストリーム型を `WireStream` へ一般化しただけ。
-fn run_authenticated_session<S: WireStream>(
+fn run_authenticated_session<S: WireStream + DeadlineBound>(
     stream: &mut S,
     store: &UserStore,
     engine: Option<&engine::core::EngineCore>,
     params: StartupParams,
     session_limits: crate::limits::SessionLimits,
+    auth_deadline: AuthDeadlineGuard,
 ) -> io::Result<()> {
     let StartupParams {
         user: username,
@@ -1957,9 +1935,8 @@ fn run_authenticated_session<S: WireStream>(
         AuthOutcome::Success(p) => p,
     };
 
-    // 読み取りタイムアウトは `server::accept_loop_with_limiter` が接続全体に
-    // 一度だけ設定済み（WIRE-5）であり、ここで切り替えない（TLS 昇格時は
-    // `handle_tls_upgrade` がハンドシェイク前後で退避・復元する）。
+    // 読み取りタイムアウトは呼び出し元が設定した値のまま（WIRE-5）。TLS 昇格時は
+    // `handle_tls_upgrade` がハンドシェイクの前後で退避・復元する。
     write_authentication_ok(stream)?;
     // WIRE-18・Issue #2233: カタログのロールは、パスワードの検証が通った後にだけ LOGIN 属性・
     // `CONNECTION LIMIT` を判定する（PG の InitPostgres と同じ順序。パスワードを知らない相手には他の失敗と
@@ -2139,6 +2116,7 @@ fn run_authenticated_session<S: WireStream>(
     let mut extended =
         crate::extended_query::ExtendedQueryState::with_session_limits(session_limits);
 
+    drop(auth_deadline);
     match post_auth_loop(stream, &ctx, engine, &mut session, &mut txn, &mut extended) {
         Ok(()) => Ok(()),
         Err(e) => respond_and_close(stream, e, "invalid message frame"),
@@ -2153,31 +2131,51 @@ fn run_authenticated_session<S: WireStream>(
 /// 渡し、`SSLRequest` を検出して `'S'` を返し TLS ハンドシェイクへ進める。
 /// `mode == TlsMode::Require` の下で平文 StartupMessage を受けた場合は
 /// startup パラメータを解釈せず `08P01` で拒否する（受入基準 3・D8）。
+///
+/// `auth_timeout` は、ここから認証の完了までの受信の合計の上限。過ぎたら応答なしで閉じる。
 fn handle_connection_inner_with_tls(
-    mut stream: TcpStream,
+    stream: TcpStream,
     store: &UserStore,
     engine: Option<&engine::core::EngineCore>,
     tls: Option<Arc<crate::tls::server_handshake::TlsServerConfig>>,
     mode: TlsMode,
     session_limits: crate::limits::SessionLimits,
+    auth_timeout: Duration,
 ) -> io::Result<()> {
+    let auth_deadline = AuthDeadlineGuard::set(deadline_after(Instant::now(), auth_timeout));
+    let mut stream = crate::liveness::SideBufTcp::new(stream)?;
     let Some(tls_config) = tls else {
         let username = match negotiate_startup(&mut stream) {
             Ok(u) => u,
             Err(e) => return respond_and_close(&mut stream, e, "invalid startup packet"),
         };
-        let mut stream = crate::liveness::SideBufTcp::new(stream);
-        return run_authenticated_session(&mut stream, store, engine, username, session_limits);
+        return run_authenticated_session(
+            &mut stream,
+            store,
+            engine,
+            username,
+            session_limits,
+            auth_deadline,
+        );
     };
 
     match negotiate_startup_or_upgrade(&mut stream, mode) {
-        Ok(PreTlsOutcome::Ready(username)) => {
-            let mut stream = crate::liveness::SideBufTcp::new(stream);
-            run_authenticated_session(&mut stream, store, engine, username, session_limits)
-        }
-        Ok(PreTlsOutcome::UpgradeTls) => {
-            handle_tls_upgrade(stream, store, engine, tls_config, session_limits)
-        }
+        Ok(PreTlsOutcome::Ready(username)) => run_authenticated_session(
+            &mut stream,
+            store,
+            engine,
+            username,
+            session_limits,
+            auth_deadline,
+        ),
+        Ok(PreTlsOutcome::UpgradeTls) => handle_tls_upgrade(
+            stream,
+            store,
+            engine,
+            tls_config,
+            session_limits,
+            auth_deadline,
+        ),
         Ok(PreTlsOutcome::PlaintextRejected) => respond_and_close(
             &mut stream,
             HandshakeError::Protocol("plaintext startup rejected (tls-mode=require)"),
@@ -2191,14 +2189,16 @@ fn handle_connection_inner_with_tls(
 /// pg wire メッセージを [`crate::tls::stream::TlsStream`] 上で処理する
 /// 経路（Issue #966）。
 fn handle_tls_upgrade(
-    mut stream: TcpStream,
+    mut stream: crate::liveness::SideBufTcp,
     store: &UserStore,
     engine: Option<&engine::core::EngineCore>,
     tls_config: Arc<crate::tls::server_handshake::TlsServerConfig>,
     session_limits: crate::limits::SessionLimits,
+    auth_deadline: AuthDeadlineGuard,
 ) -> io::Result<()> {
     // `'S'`（受理）を返す。以後のバイト列は TLS レコードとして扱われる。
     write_all(&mut stream, b"S")?;
+    let mut stream = stream.into_socket()?;
 
     // ハンドシェイク driver（`perform_server_handshake_with`）は
     // `DeadlineReader`/`DeadlineWriter` でソケットの読み書きタイムアウトを
@@ -2212,8 +2212,10 @@ fn handle_tls_upgrade(
 
     // ハンドシェイクの絶対期限も接続の読み取りタイムアウト設定値へ追従させる
     // （Issue #2454。`--read-timeout-secs` を短縮してもハンドシェイク中に既定 30 秒の
-    // 占有窓が残らないようにする）。未設定（`None`）は従来の既定値。
-    let handshake_timeout = saved_read_timeout.unwrap_or(crate::limits::READ_TIMEOUT);
+    // 占有窓が残らないようにする）。未設定（`None`）は従来の既定値。認証の期限も越えない。
+    let handshake_timeout = saved_read_timeout
+        .unwrap_or(crate::limits::READ_TIMEOUT)
+        .min(auth_deadline.remaining());
     let session = match crate::tls::server_handshake::perform_server_handshake_with_timeout(
         &mut stream,
         tls_config,
@@ -2239,7 +2241,7 @@ fn handle_tls_upgrade(
     }
 
     let mut tls_stream =
-        crate::tls::stream::TlsStream::new(crate::liveness::SideBufTcp::new(stream), session);
+        crate::tls::stream::TlsStream::new(crate::liveness::SideBufTcp::new(stream)?, session);
 
     let username = match negotiate_after_tls(&mut tls_stream) {
         Ok(u) => u,
@@ -2250,8 +2252,14 @@ fn handle_tls_upgrade(
         }
     };
 
-    let result =
-        run_authenticated_session(&mut tls_stream, store, engine, username, session_limits);
+    let result = run_authenticated_session(
+        &mut tls_stream,
+        store,
+        engine,
+        username,
+        session_limits,
+        auth_deadline,
+    );
     tls_stream.graceful_close();
     result
 }
@@ -2259,13 +2267,12 @@ fn handle_tls_upgrade(
 /// 旧 `(stream, store, post_auth_idle_timeout)` 3 引数シグネチャの後方互換ラッパー
 /// （旧名・旧シグネチャを維持する。新実装は [`handle_connection_bounded`]）。
 ///
-/// 読み取りタイムアウトは認証前後で切り替えない単一値方式（`server::accept_loop_with_limiter` が
-/// 受理直後に一度だけ設定する。TASK-69・WIRE-5）で、本体の実装はタイムアウトを受け取らない。
+/// 読み取りタイムアウトは呼び出し元がソケットへ設定した 1 つの値（認証の前後で同じ。TASK-69・WIRE-5）で、
+/// 本体の実装は受け取らない。受信のほかの上限は [`handle_connection_bounded`] を参照。
 /// 本関数は公開 API として利用側に届いている可能性のある旧シグネチャを維持しつつ、内部では
 /// [`handle_connection_bounded`] へ委譲する（`server::bind_loopback` と同じ後方互換方針）。
 ///
-/// `post_auth_idle_timeout` は WIRE-5 の単一タイムアウト契約により**無視**する
-/// （認証前後で値を切り替える経路自体が存在しないため）。新規コードは
+/// `post_auth_idle_timeout` は**無視**する（認証の後だけに効く無通信の上限は無い）。新規コードは
 /// `handle_connection_bounded` を直接呼ぶこと。
 #[deprecated(
     since = "0.1.0",
@@ -2403,7 +2410,8 @@ mod tests {
         let addr = listener.local_addr().expect("addr");
 
         let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept");
+            let (stream, _) = listener.accept().expect("accept");
+            let mut stream = crate::liveness::SideBufTcp::new(stream).expect("wrap");
             let result = negotiate_startup(&mut stream);
             assert!(result.is_err(), "second SSLRequest must be rejected");
         });
@@ -2474,6 +2482,347 @@ mod tests {
         server.join().expect("server thread must not panic");
     }
 
+    /// 認証の期限の試験で使う、利用者 1 人のストア。
+    fn store_with_alice(scram: bool) -> UserStore {
+        let seq = FIXTURE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "wire-server-auth-deadline-{}-{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).expect("create unique fixture dir");
+        let _cleanup = DirCleanup(dir.clone());
+        let phc = crate::auth::argon2id::encode_phc(
+            b"correct-horse",
+            b"0123456789abcdef",
+            &crate::auth::argon2id::RECOMMENDED_PARAMS,
+        )
+        .expect("phc");
+        let path = dir.join("users.txt");
+        std::fs::write(&path, format!("alice:tenant-a:{phc}\n")).expect("write user store");
+        let store = UserStore::load_from_file(&path).expect("valid store");
+        if scram {
+            store.require_scram_deferred(b"test-secret-at-least-32-bytes!!!")
+        } else {
+            store
+        }
+    }
+
+    /// 1 接続だけを、与えた期限で処理するサーバー。
+    fn serve_one(scram: bool, tls: bool, read_timeout: Duration, auth_timeout: Duration) -> Served {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let client = TcpStream::connect(listener.local_addr().expect("addr")).expect("connect");
+        client.set_nodelay(true).expect("nodelay");
+        let (stream, _) = listener.accept().expect("accept");
+        stream
+            .set_read_timeout(Some(read_timeout))
+            .expect("timeout");
+        let store = store_with_alice(scram);
+        let server = std::thread::spawn(move || {
+            let tls = tls.then(|| {
+                Arc::new(crate::tls_opt::tests::tls_client_test_helpers::config_with_ed25519_leaf())
+            });
+            handle_connection_inner_with_tls(
+                stream,
+                &store,
+                None,
+                tls,
+                TlsMode::Allow,
+                crate::limits::SessionLimits::default(),
+                auth_timeout,
+            )
+        });
+        (client, server)
+    }
+
+    fn startup_message(user: &str) -> Vec<u8> {
+        let mut body = PROTOCOL_VERSION_3_0.to_be_bytes().to_vec();
+        body.extend_from_slice(format!("user\0{user}\0\0").as_bytes());
+        let mut msg = ((body.len() + 4) as i32).to_be_bytes().to_vec();
+        msg.extend_from_slice(&body);
+        msg
+    }
+
+    fn typed_message(type_byte: u8, body: &[u8]) -> Vec<u8> {
+        let mut msg = vec![type_byte];
+        msg.extend_from_slice(&((body.len() + 4) as i32).to_be_bytes());
+        msg.extend_from_slice(body);
+        msg
+    }
+
+    /// 型・長さの後に本文が続く、長さ `body` の 1 通。
+    fn long_message(type_byte: Option<u8>, body: usize) -> Vec<u8> {
+        let mut msg: Vec<u8> = type_byte.into_iter().collect();
+        msg.extend_from_slice(&((body + 4) as i32).to_be_bytes());
+        msg.extend(std::iter::repeat_n(b'a', body));
+        msg
+    }
+
+    fn read_exact_n(client: &mut TcpStream, n: usize) -> io::Result<Vec<u8>> {
+        let mut buf = vec![0u8; n];
+        client.read_exact(&mut buf)?;
+        Ok(buf)
+    }
+
+    /// 型・長さ・本文の 1 通を読み、型を返す。
+    fn read_message_type(client: &mut TcpStream) -> io::Result<u8> {
+        let head = read_exact_n(client, 5)?;
+        let len = i32::from_be_bytes([head[1], head[2], head[3], head[4]]);
+        read_exact_n(client, len as usize - 4)?;
+        Ok(head[0])
+    }
+
+    /// 1 つの接続と、それを処理するサーバー。
+    type Served = (TcpStream, std::thread::JoinHandle<io::Result<()>>);
+
+    /// `prepare` へ認証の期限を渡し、確かめたい段階まで進める。遅い環境で準備が期限に間に合わなければ、
+    /// 期限を延ばしてやり直す。
+    fn prepared<T>(mut prepare: impl FnMut(Duration) -> io::Result<T>) -> T {
+        let mut last = None;
+        for millis in [700, 3_000, 15_000] {
+            match prepare(Duration::from_millis(millis)) {
+                Ok(ready) => return ready,
+                Err(e) => last = Some(e),
+            }
+        }
+        panic!("could not reach the stage before the deadline: {last:?}");
+    }
+
+    /// `wire` を送り終えないうちに、サーバーが応答を足さずに接続を閉じること。
+    fn assert_closed_at_the_deadline(
+        client: TcpStream,
+        server: std::thread::JoinHandle<io::Result<()>>,
+        wire: Vec<u8>,
+    ) -> io::Error {
+        assert_closed_with_at_most(client, server, wire, 0)
+    }
+
+    /// [`assert_closed_at_the_deadline`] と同じで、閉じるまでに受け取るのが `max_rest` バイト以下であること。
+    fn assert_closed_with_at_most(
+        mut client: TcpStream,
+        server: std::thread::JoinHandle<io::Result<()>>,
+        wire: Vec<u8>,
+        max_rest: usize,
+    ) -> io::Error {
+        let mut writer = client.try_clone().expect("clone");
+        let sender = std::thread::spawn(move || {
+            wire.iter().all(|b| {
+                std::thread::park_timeout(Duration::from_millis(10));
+                writer.write_all(&[*b]).is_ok()
+            })
+        });
+        let err = server
+            .join()
+            .expect("server thread")
+            .expect_err("the connection must end with an error");
+        let mut rest = Vec::new();
+        if let Err(e) = client.read_to_end(&mut rest) {
+            assert_eq!(e.kind(), io::ErrorKind::ConnectionReset, "{e:?}");
+        }
+        assert!(rest.len() <= max_rest, "unexpected response: {rest:?}");
+        assert!(
+            !sender.join().expect("sender"),
+            "the connection must close before the message ends"
+        );
+        err
+    }
+
+    const LONG_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
+    /// 認証の完了までの期限は、StartupMessage の受信に効き、応答なしで閉じる。
+    #[test]
+    fn authentication_deadline_applies_to_the_startup_message() {
+        let auth_timeout = Duration::from_millis(700);
+        let (client, server) = serve_one(false, false, LONG_READ_TIMEOUT, auth_timeout);
+        let err = assert_closed_at_the_deadline(client, server, long_message(None, 3000));
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    /// `SSLRequest` への 1 バイトの応答まで進める。
+    fn serve_after_ssl_request(tls: bool, auth_timeout: Duration) -> io::Result<Served> {
+        let (mut client, server) = serve_one(false, tls, LONG_READ_TIMEOUT, auth_timeout);
+        write_ssl_request(&mut client);
+        let expected: &[u8] = if tls { b"S" } else { b"N" };
+        assert_eq!(read_exact_n(&mut client, 1)?, expected);
+        Ok((client, server))
+    }
+
+    /// TLS の設定が無いサーバーが `SSLRequest` に答えた後にも効く。
+    #[test]
+    fn authentication_deadline_applies_after_ssl_request_is_declined() {
+        let (client, server) = prepared(|t| serve_after_ssl_request(false, t));
+        let err = assert_closed_at_the_deadline(client, server, long_message(None, 3000));
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    /// パスワードか SASL の要求を受け取るまで進める。
+    fn serve_until_auth_request(
+        scram: bool,
+        user: &str,
+        auth_timeout: Duration,
+    ) -> io::Result<Served> {
+        let (mut client, server) = serve_one(scram, false, LONG_READ_TIMEOUT, auth_timeout);
+        client.write_all(&startup_message(user))?;
+        assert_eq!(read_message_type(&mut client)?, b'R');
+        Ok((client, server))
+    }
+
+    /// パスワードの受信にも効き、利用者の有無で変わらない。
+    #[test]
+    fn authentication_deadline_applies_to_the_password() {
+        for user in ["alice", "nobody"] {
+            let (client, server) = prepared(|t| serve_until_auth_request(false, user, t));
+            let err = assert_closed_at_the_deadline(client, server, long_message(Some(b'p'), 3000));
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{user}");
+        }
+    }
+
+    /// SASL の 2 通目（client-final）を待つ間にも効き、利用者の有無で変わらない。
+    #[test]
+    fn authentication_deadline_applies_to_the_final_sasl_message() {
+        let first = b"n,,n=,r=clientnonce0123456789";
+        let mut body = b"SCRAM-SHA-256\0".to_vec();
+        body.extend_from_slice(&(first.len() as i32).to_be_bytes());
+        body.extend_from_slice(first);
+        for user in ["alice", "nobody"] {
+            let (client, server) = prepared(|t| {
+                let (mut client, server) = serve_until_auth_request(true, user, t)?;
+                client.write_all(&typed_message(b'p', &body))?;
+                // AuthenticationSASLContinue。
+                let head = read_exact_n(&mut client, 9)?;
+                assert_eq!((head[0], head[8]), (b'R', 11));
+                let len = i32::from_be_bytes([head[1], head[2], head[3], head[4]]);
+                read_exact_n(&mut client, len as usize - 8)?;
+                Ok((client, server))
+            });
+            let wire = long_message(Some(b'p'), MAX_SASL_MESSAGE_LEN - 4);
+            let err = assert_closed_at_the_deadline(client, server, wire);
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{user}");
+        }
+    }
+
+    /// SASL のやり取りにも効き、利用者の有無で変わらない。
+    #[test]
+    fn authentication_deadline_applies_to_the_sasl_exchange() {
+        for user in ["alice", "nobody"] {
+            let (client, server) = prepared(|t| serve_until_auth_request(true, user, t));
+            let wire = long_message(Some(b'p'), MAX_SASL_MESSAGE_LEN - 4);
+            let err = assert_closed_at_the_deadline(client, server, wire);
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{user}");
+        }
+    }
+
+    /// TLS ハンドシェイクの途中にも効く。
+    #[test]
+    fn authentication_deadline_applies_to_the_tls_handshake() {
+        let (client, server) = prepared(|t| serve_after_ssl_request(true, t));
+        let mut hello = vec![0x16, 0x03, 0x01, 0x0b, 0xb8];
+        hello.extend(std::iter::repeat_n(0u8, 3000));
+        assert_closed_at_the_deadline(client, server, hello);
+    }
+
+    /// 平文を TLS のレコードにしたバイト列へ変える処理。
+    type Seal = Box<dyn FnMut(&[u8]) -> Vec<u8>>;
+
+    /// TLS ハンドシェイクを終えた接続と、平文をレコードにする処理を返す。
+    fn serve_over_tls(auth_timeout: Duration) -> io::Result<(Served, Seal)> {
+        use crate::tls::client_handshake::{perform_client_handshake, PinnedServerCertificate};
+        use crate::tls::record::RecordKind;
+
+        let (mut client, server) = serve_after_ssl_request(true, auth_timeout)?;
+        let pin = PinnedServerCertificate::from_leaf_der(
+            crate::tls_opt::tests::tls_client_test_helpers::ed25519_leaf_der(),
+            1_600_000_000,
+        )
+        .expect("pin");
+        let mut session = perform_client_handshake(&mut client, &pin)
+            .map_err(|e| io::Error::other(format!("{e:?}")))?;
+        let seal = move |payload: &[u8]| {
+            let mut out = Vec::new();
+            for r in session.seal_application_data(payload).expect("seal") {
+                r.serialize_into(&mut out, RecordKind::Ciphertext)
+                    .expect("serialize");
+            }
+            out
+        };
+        Ok(((client, server), Box::new(seal)))
+    }
+
+    /// 切断の通知（`close_notify`）のレコード 1 つ分の長さ。見出し 5・警報 2・内側の型 1・認証タグ 16。
+    const CLOSE_NOTIFY_LEN: usize = 5 + 2 + 1 + 16;
+
+    /// TLS の上の StartupMessage にも効く。
+    #[test]
+    fn authentication_deadline_applies_to_the_startup_message_over_tls() {
+        let ((client, server), mut seal) = prepared(serve_over_tls);
+        let wire = seal(&long_message(None, 3000));
+        let err = assert_closed_with_at_most(client, server, wire, CLOSE_NOTIFY_LEN);
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    /// TLS の上のパスワードにも効く。
+    #[test]
+    fn authentication_deadline_applies_to_the_password_over_tls() {
+        let ((client, server), mut seal) = prepared(|t| {
+            let ((mut client, server), mut seal) = serve_over_tls(t)?;
+            client.write_all(&seal(&startup_message("alice")))?;
+            // AuthenticationCleartextPassword（9 バイト）を運ぶ 1 レコード。
+            read_exact_n(&mut client, 5 + 9 + 1 + 16)?;
+            Ok(((client, server), seal))
+        });
+        let wire = seal(&long_message(Some(b'p'), 3000));
+        let err = assert_closed_with_at_most(client, server, wire, CLOSE_NOTIFY_LEN);
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    /// 読み取りタイムアウトが先に来れば、今までどおりそちらで切れる。
+    #[test]
+    fn read_timeout_still_applies_before_the_authentication_deadline() {
+        let (client, server) =
+            serve_one(false, false, Duration::from_millis(100), LONG_READ_TIMEOUT);
+        let err = server
+            .join()
+            .expect("server thread")
+            .expect_err("timed out");
+        assert!(
+            matches!(
+                err.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ),
+            "{err:?}"
+        );
+        drop(client);
+    }
+
+    /// 認証の期限は、認証が終わった接続には残らない。
+    #[test]
+    fn authentication_deadline_does_not_outlive_authentication() {
+        let (mut client, server, auth_timeout) = prepared(|t| {
+            let (mut client, server) = serve_until_auth_request(false, "alice", t)?;
+            client.write_all(&typed_message(b'p', b"correct-horse\0"))?;
+            loop {
+                match read_message_type(&mut client)? {
+                    b'E' => panic!("authentication must succeed"),
+                    b'Z' => return Ok((client, server, t)),
+                    _ => {}
+                }
+            }
+        });
+        // 接続の受付から認証の期限を過ぎるまで、何も送らずに待つ。
+        client
+            .set_read_timeout(Some(auth_timeout + Duration::from_millis(200)))
+            .expect("timeout");
+        client
+            .read(&mut [0u8; 1])
+            .expect_err("the connection must stay open");
+        client
+            .set_read_timeout(Some(LONG_READ_TIMEOUT))
+            .expect("timeout");
+        write_length_prefixed_message(&mut client, b'Q', b"SELECT 1\0");
+        assert_eq!(read_exact_n(&mut client, 1).expect("response"), b"E");
+        drop(client);
+        let _ = server.join().expect("server thread");
+    }
+
     fn dummy_policy_context() -> engine::policy::PolicyContext {
         engine::policy::PolicyContext::new("tenant-a").expect("valid tenant id")
     }
@@ -2487,7 +2836,8 @@ mod tests {
         let ctx = dummy_policy_context();
 
         let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept");
+            let (stream, _) = listener.accept().expect("accept");
+            let mut stream = crate::liveness::SideBufTcp::new(stream).expect("wrap");
             let result = post_auth_loop(
                 &mut stream,
                 &ctx,
@@ -2514,7 +2864,8 @@ mod tests {
         let ctx = dummy_policy_context();
 
         let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept");
+            let (stream, _) = listener.accept().expect("accept");
+            let mut stream = crate::liveness::SideBufTcp::new(stream).expect("wrap");
             let result = post_auth_loop(
                 &mut stream,
                 &ctx,
@@ -2541,7 +2892,8 @@ mod tests {
         let ctx = dummy_policy_context();
 
         let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept");
+            let (stream, _) = listener.accept().expect("accept");
+            let mut stream = crate::liveness::SideBufTcp::new(stream).expect("wrap");
             let result = post_auth_loop(
                 &mut stream,
                 &ctx,
@@ -2570,7 +2922,8 @@ mod tests {
         let ctx = dummy_policy_context();
 
         let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept");
+            let (stream, _) = listener.accept().expect("accept");
+            let mut stream = crate::liveness::SideBufTcp::new(stream).expect("wrap");
             let result = post_auth_loop(
                 &mut stream,
                 &ctx,
@@ -2593,6 +2946,7 @@ mod tests {
     /// `0A000`（未対応機能）としてではなく、既存の `FrameError` 経路
     /// （`08P01` 相当）で fail-closed に拒否されること（`post_auth_loop` は
     /// `Err` を返し、呼び出し元の `respond_and_close` が応答を分岐する）。
+    // intentional: docs/design/wire-extended-query-parse-describe.md
     #[test]
     fn post_auth_loop_rejects_unsupported_message_with_length_below_minimum() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -2600,7 +2954,8 @@ mod tests {
         let ctx = dummy_policy_context();
 
         let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept");
+            let (stream, _) = listener.accept().expect("accept");
+            let mut stream = crate::liveness::SideBufTcp::new(stream).expect("wrap");
             let result = post_auth_loop(
                 &mut stream,
                 &ctx,
@@ -2631,6 +2986,7 @@ mod tests {
     /// レビュー指摘の再現ケース: 未対応メッセージの宣言長が `MAX_MESSAGE_LEN` を
     /// 超える場合も同様に `FrameError`（`TooLarge`・`54000` 相当）経路へ送られ、
     /// `0A000` を返さないこと。
+    // intentional: docs/design/wire-extended-query-parse-describe.md
     #[test]
     fn post_auth_loop_rejects_unsupported_message_with_length_too_large() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -2638,7 +2994,8 @@ mod tests {
         let ctx = dummy_policy_context();
 
         let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept");
+            let (stream, _) = listener.accept().expect("accept");
+            let mut stream = crate::liveness::SideBufTcp::new(stream).expect("wrap");
             let result = post_auth_loop(
                 &mut stream,
                 &ctx,
@@ -2668,6 +3025,7 @@ mod tests {
     /// 正常系の対照確認: 未対応メッセージでも宣言長が妥当な範囲内であれば、
     /// 従来どおり `reject_and_close`（`0A000` 応答＋切断）へ到達し、
     /// `post_auth_loop` は `Ok(())` を返すこと。
+    // intentional: docs/design/wire-extended-query-parse-describe.md
     #[test]
     fn post_auth_loop_accepts_well_formed_unsupported_message_length() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -2675,7 +3033,8 @@ mod tests {
         let ctx = dummy_policy_context();
 
         let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept");
+            let (stream, _) = listener.accept().expect("accept");
+            let mut stream = crate::liveness::SideBufTcp::new(stream).expect("wrap");
             let result = post_auth_loop(
                 &mut stream,
                 &ctx,

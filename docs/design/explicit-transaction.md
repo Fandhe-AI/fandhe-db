@@ -554,10 +554,13 @@ FailedRecoverable(Box<ActiveTxn<'e>>), Failed { session_at_begin: SessionState, 
   ライタを解放し、応答は送らずに接続を維持したまま受信待ちを続ける（最初の文／
   `COMMIT` に `54000` が返る点は受信時の検査と同じ）。
   - 型バイトの受信待ちで期限に達した場合は接続を維持する（フレームの境界のため）。
-    型バイトの受信後、長さ・本文の受信全体にも同じ期限を課し（`framing::
-    FrameDeadlineGuard`。読み取り 1 回あたりの待機は 100 ms で区切る）、途中で
-    期限に達したら応答を送らずに接続を閉じてライタを解放する（本文を少しずつ
-    送り続けて上限後もライタを保持させる経路を塞ぐ。PR #1041 レビュー指摘）。
+    型バイトの受信後、長さ・本文の受信全体にも同じ期限を課し、途中で期限に達したら
+    応答を送らずに接続を閉じてライタを解放する（PR #1041 レビュー指摘）。
+  - 期限は絶対時刻で、受信経路の一番下（`liveness::SideBufTcp`）がソケットを読むたびに
+    確かめる（`receive_deadline`。Issue #4710）。平文でも TLS でも、次の要求の待ち・本文・
+    `COPY` のデータ・切断の前の読み捨てに同じに効く。拡張クエリのエラーの後の `Sync` までの
+    読み捨てでは、占有が残る失敗（`SAVEPOINT` がある明示 Tx）のときに効く。生の `TcpStream`
+    のように印（trait `DeadlineBound`）を持たない型は、接続の処理の入口へは渡せない。
   - 無通信の上限（WIRE-5）は不変: 期限到達後の再待機は、受信待ちを始めた時点
     からの経過を差し引いた読み取りタイムアウトの残りで待ち、尽きたら従来どおり
     応答なしで切断する。
@@ -1273,7 +1276,7 @@ production コード（`crates/wire-server/src/`）は無変更・テスト専�
   実行エラー）はトランザクションを `Failed`（ReadyForQuery `'E'`）へ遷移させ、成功時の
   ReadyForQuery は `txn.status()` から導出する。`Failed` 中の `COPY` は autocommit として
   実行せず `25P02` で拒否する（PR #1041 レビュー指摘）。受信期限（DoS 対策）は
-  ハンドシェイク層のフレーム受信期限（`framing::FrameDeadlineGuard`。`Active` の間は
+  ハンドシェイク層のフレーム受信期限（`receive_deadline::FrameDeadlineGuard`。`Active` の間は
   `min(残り持続時間, 読み取りタイムアウト)`）が COPY サブプロトコルの受信にも及び、
   期限超過で接続を閉じて `SessionTransaction` の drop でライタを解放する（CopyData を
   少しずつ送り続けても単一ライタを無期限に保持できない）。

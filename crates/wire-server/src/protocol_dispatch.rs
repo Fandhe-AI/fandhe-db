@@ -20,6 +20,7 @@
 use std::io;
 use std::time::{Duration, Instant};
 
+use crate::receive_deadline::FrameDeadlineGuard;
 use crate::wire_stream::WireStream;
 
 /// 型バイト 1 つから決まる分類。ネットワーク非依存の純関数（[`classify`]）に
@@ -161,6 +162,8 @@ fn describe_kind(kind: FrontendMessageKind) -> String {
 /// （FIN 送出）クライアントへ「これ以上送るな」を伝えたうえ、読み取りタイムアウトを
 /// 設定してパイプライン済みの残データを固定長バッファへ読み捨てる。
 ///
+/// `timeout` は読み捨て全体の期限で、TLS の 1 レコードの途中でも効く。受信の期限が先に来ればそこで終わる。
+///
 /// 終了条件（いずれか）: EOF（`Ok(0)`）／読み取りタイムアウト／総経過時間が
 /// `timeout` 到達／読み捨てバイト数が `max_bytes` 到達。`shutdown` /
 /// `set_read_timeout` の失敗は無視してそのまま戻る（クローズ方向に倒す。
@@ -180,6 +183,7 @@ pub(crate) fn drain_and_close<S: WireStream>(stream: &mut S, timeout: Duration, 
     let _ = stream.shutdown_write();
 
     let deadline = Instant::now() + timeout;
+    let _deadline = FrameDeadlineGuard::set(deadline);
     let mut drained: usize = 0;
     let mut buf = [0u8; 4096];
 

@@ -13,6 +13,8 @@ use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
+use crate::liveness::SideBufTcp;
+
 /// 認証後接続ハンドラが要求するストリーム操作の最小集合。
 ///
 /// `TcpStream`（平文）と `TlsStream`（TLS。Issue #966）の双方に実装する。
@@ -139,15 +141,15 @@ impl WireStream for TcpStream {
     // 未読バイトがあると切断を判別できないため、検出は `SideBufTcp` 経由の接続に限る。
 }
 
-/// 認証後セッション用の受信経路ラッパー（[`crate::liveness::SideBufTcp`]）。ソケット操作は
+/// SQL の接続の受信経路ラッパー（[`crate::liveness::SideBufTcp`]）。ソケット操作は
 /// すべて下層へ委譲し、`liveness_probe` だけ side buffer を共有する probe を返す。
-impl WireStream for crate::liveness::SideBufTcp {
+impl WireStream for SideBufTcp {
     fn read_timeout(&self) -> io::Result<Option<Duration>> {
-        self.socket().read_timeout()
+        Ok(SideBufTcp::read_timeout(self))
     }
 
     fn set_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
-        self.socket().set_read_timeout(timeout)
+        SideBufTcp::set_read_timeout(self, timeout)
     }
 
     fn set_write_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {

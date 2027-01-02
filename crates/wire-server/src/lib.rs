@@ -76,6 +76,7 @@ pub mod nesting_limits_opt;
 pub mod oid_floor_opt;
 pub mod plpgsql_limits_opt;
 pub mod protocol_dispatch;
+pub(crate) mod receive_deadline;
 pub mod recursive_cte_limits_opt;
 pub mod regex_limits_opt;
 #[cfg(unix)]

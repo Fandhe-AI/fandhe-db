@@ -308,7 +308,8 @@ TLS opt-in（`--tls-cert`／`--tls-key`／`--tls-mode`）を接続した
   ソケットを包んでから `TlsStream::new` へ渡すことで是正した。
   `set_read_timeout` を絶対時刻へ変換して保持し、内部ループから複数回
   呼ばれる `Read::read` の直前に毎回「残り時間」を下位ソケットへ
-  再設定する。平文経路（`DeadlineStream` を経由しない）は無変更。
+  再設定する。期限を過ぎていれば `TimedOut` を返す（Issue #4710）。
+  平文経路（`DeadlineStream` を経由しない）は無変更。
 
 既知の制約（対象外として持ち越し）:
 

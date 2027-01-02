@@ -29,6 +29,13 @@ production コードはない。
 - `crates/wire-server/src/limits.rs::READ_TIMEOUT = 30s`: 認証前後を問わず
   一律に適用する読み取り・書き込みタイムアウト（WIRE-5）。アイドル接続が
   枠を無期限に占有できない。
+- `crates/wire-server/src/limits.rs::AUTHENTICATION_TIMEOUT = 60s`（Issue #4710）:
+  SQL の接続の受付から認証の完了（最初の `ReadyForQuery` の前）までの、受信の合計の
+  上限。平文・TLS ハンドシェイク・`SSLRequest` の後・`StartupMessage`・パスワードと
+  SASL のやり取りの全部に絶対時刻で効き、過ぎたら応答なしで切断する。起動オプションは
+  無い。値と応答は PostgreSQL 17 の `authentication_timeout` の既定に合わせた（17.11 で
+  確認）。`READ_TIMEOUT` が先に来ればそちらで切れる。掛けるのは受信だけで、鍵の導出の
+  計算は途中で止めない。
 - `server.rs::accept_loop_inner`: 枠確保に失敗した接続はハンドシェイクへ
   進めず、`limits::reject_too_many_connections`（`'E'`／SQLSTATE `53300`・
   S/C/M のみ・即時 close。他テナント情報を含まない）で拒否する。

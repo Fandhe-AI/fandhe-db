@@ -25,11 +25,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// 接続全体（認証前後を問わず）に適用する読み取り・書き込みタイムアウト（WIRE-5）。
-/// `server::accept_loop_with_limiter` が受理直後に一度だけ設定し、
-/// `handshake::handle_connection_bounded` 側では変更しない（認証前後で値を
-/// 切り替える経路を作らない）。
+/// 1 回の読み取り・書き込みを待つ上限（WIRE-5）。認証の前後で同じ値を使う。
+/// `server::accept_loop_with_limiter` が受理直後に設定する。SQL の接続では、これとは別に、
+/// 認証の完了までの受信の合計（60 秒）と、トランザクションの残り時間も上限になる（早いほうで切れる）。
 pub const READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// SQL の接続を受け付けてから認証が終わる（最初の `ReadyForQuery` を送る）までの、受信の合計の上限。
+/// 1 回の読み取りの待ちには、これと別に [`READ_TIMEOUT`]（または起動時の設定値）が掛かる。
+pub(crate) const AUTHENTICATION_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// 同時接続数の上限（WIRE-6）。
 pub const MAX_CONNECTIONS: usize = 64;
