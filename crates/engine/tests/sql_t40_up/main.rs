@@ -428,6 +428,7 @@ mod sql4532_points_execute;
 mod sql4532_points_explain;
 mod sql4532_points_merge;
 mod sql4553_regnamespace_txn;
+mod sql4584_view_lateral_dependencies;
 mod sql4588_returning_source_vector_bit;
 mod sql4597_quoted_setting_args;
 mod sql45_insert_const_expr;

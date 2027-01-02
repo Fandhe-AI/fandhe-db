@@ -13,6 +13,8 @@
 
 ### Changed
 
+- LATERAL を含むビューの依存先を、字句走査ではなく構文解析で列挙するようにした（Issue #4584・TABLE-18 ポインタ。[lateral-derived-table.md](docs/design/lateral-derived-table.md)「Issue #4584 追記」）。依存先の表が既に無いビューの参照は、`XX000` ではなく固定文言の `42P01` になる。もともと拒否していた一部の `CREATE VIEW` は、拒否の code・文言が変わる。
+  BREAKING CHANGE: 構文の語と同じ綴りの引用つきの表（`"lateral"`）を LATERAL のビューが読むとき、その表の `DROP TABLE` などが `2BP01` などで拒否されるようになる（これまでは通り、ビューが読めなくなっていた）。
 - SQL の接続の受信の期限（トランザクションの時間の上限と、切断の前の読み捨ての時間）を、TLS の接続でも平文と同じに効かせるようにした（Issue #4710・SQL-31・WIRE-9 ポインタ。[explicit-transaction.md](docs/design/explicit-transaction.md)「5. 上限」）。期限を過ぎたときの応答（応答なしの切断）は変わらない。
 - HTTP の接続の受信の期限（1 要求を受け取り終えるまでの期限と、切断の前の読み捨ての時間）も、TLS で平文と同じに効かせるようにした（Issue #4710・HTTP-10・WIRE-9 ポインタ。[tls-wire-connection.md](docs/design/tls-wire-connection.md)「HTTPS 表層」）。
 - SQL の接続で、認証の完了までの時間に上限を付けた（Issue #4710・WIRE-5 ポインタ。[wire-connection-model.md](docs/design/wire-connection-model.md)「現状の防御機構」）。接続の受付から最初の `ReadyForQuery` までの受信が合計で 60 秒を過ぎると、応答なしで切断する（TLS ハンドシェイクを含む。起動オプションは無い）。読み取りタイムアウト（`--read-timeout-secs`）が先に来れば、これまでどおりそちらで切れる。

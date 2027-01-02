@@ -5301,6 +5301,12 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 索引と無関係な拒否で残った大きさの覚えは外し、小さい索引は確定が続いた後に試し直す（`index_build.rs`）。
 - 設計記録: [key-gin-index-rebuild.md](key-gin-index-rebuild.md)。残り（`key_index` の分割、大きい表への `CREATE INDEX`）は #4719・#4720。
 
+### Issue #4584: ビュー作成時の LATERAL の依存先を構文解析で列挙する（TABLE-18 のポインタ）
+
+- 内容: 作成時の字句走査を削除し、`WITH HOLD` の定義の照合と同じ構文解析の列挙を使う。構文の語と同じ綴りの引用つきの表の記録漏れを直した。依存先が欠けたビューの参照は固定文言の `42P01`。依存・`unsafe`・公開 API・保存形式・CI の変更なし。
+- 検証: `sql4584_view_lateral_dependencies`（依存先の過不足を `DROP TABLE` で固定）・`core/view_missing_dependency_tests`（欠けた依存先の応答。所有者の有無と権限の無いロール）。
+- 設計: [lateral-derived-table.md](lateral-derived-table.md)「Issue #4584 追記」。
+
 ## Issue #4726: 明示 Tx の読み取りの権限の時点（SQL-39・SQL-40・RLS-12 ポインタ）
 
 - 占有を取る前の明示 Tx の読み取りは、`BEGIN` の時点と文の開始時点の両方の権限を満たすときだけ通す。`BEGIN` の後に参照先の定義が変わっていれば `40001`。

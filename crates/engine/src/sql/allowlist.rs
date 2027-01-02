@@ -20410,9 +20410,10 @@ pub(crate) enum ViewBodyKind {
         relations: Vec<String>,
     },
     /// 左側を持つ LATERAL 派生表を含む JOIN 本文のうち、構造検証（[`ViewBodyCheck::Structural`]。
-    /// 列を引けない）では解決できず保留したもの（Issue #3324）。`relations` はトークン列から
-    /// 読み取った relation 名（本文が読む表の上位集合。重複なし）。`catalog::Storage::create_view` が
-    /// 実カタログ（`Resolved`）で必ず再検証して確定させ、参照時も同じ再検証を通す。
+    /// 列を引けない）では解決できず保留したもの（Issue #3324）。`relations` は本文を構文解析して
+    /// 列挙した、読む relation 名（重複なし。[`lateral_deferred_body_relations`]）で、存在確認と依存の
+    /// 記録の根拠。`catalog::Storage::create_view` が実カタログ（`Resolved`）で必ず再検証して確定させ、
+    /// 参照時も同じ再検証を通す。
     LateralDeferred { relations: Vec<String> },
 }
 
@@ -20565,7 +20566,10 @@ pub(crate) fn classify_view_body_opts(
                     && detail == super::lateral_bind::UNRESOLVABLE_LEFT_COLUMNS =>
             {
                 return Ok(ViewBodyKind::LateralDeferred {
-                    relations: lateral_body_relations(body)?,
+                    relations: lateral_deferred_body_relations(
+                        body,
+                        super::derived_table::EnumerationScope::CreateView,
+                    )?,
                 });
             }
             Err(e) => return Err(e),
@@ -20663,76 +20667,6 @@ fn normalize_keyword_argument(arg: Expr) -> Expr {
         }
         other => other,
     }
-}
-
-/// LATERAL を含む本文が読む relation 名をトークン列から読み取る（構造検証用。Issue #3324）。
-/// `SELECT` の範囲（本文の最上位・`LATERAL (`・`(SELECT` の括弧内）での `FROM`・`JOIN` の直後と、FROM 句内の
-/// `,` の直後の識別子を集める。関数引数の括弧内の `FROM`（`EXTRACT(... FROM col)`）と `IS DISTINCT FROM` は
-/// FROM 句として数えない。列を引けない構造検証で保留した本文の存在確認・依存（`DROP TABLE` の `2BP01`）の
-/// 根拠で、実カタログでの再検証が確定する。スキーマ修飾の relation 名は構造検証で解決できないため
-/// 固定の `0A000` で拒否する（fail-closed）。判定は O(トークン数)・添字は `get()`。
-fn lateral_body_relations(tokens: &[Token]) -> Result<Vec<String>, SqlSurfaceError> {
-    let mut out: Vec<String> = Vec::new();
-    // 括弧の深さごとの (SELECT の範囲か, FROM 句の中か)。
-    let mut scopes: Vec<(bool, bool)> = vec![(true, false)];
-    let take_name = |next: Option<&Token>, out: &mut Vec<String>| match next {
-        Some(Token::Ident(n) | Token::QuotedNull(n)) if !n.eq_ignore_ascii_case("LATERAL") => {
-            push_relation(out, n);
-            Ok(())
-        }
-        Some(Token::QualifiedIdent { .. }) => Err(SqlSurfaceError::feature_not_supported(
-            "schema-qualified relations are not supported in a view body with a LATERAL subquery",
-        )),
-        _ => Ok(()),
-    };
-    for (i, t) in tokens.iter().enumerate() {
-        let next = tokens.get(i.saturating_add(1));
-        let prev = i.checked_sub(1).and_then(|j| tokens.get(j));
-        let select_scope = scopes.last().is_some_and(|s| s.0);
-        match t {
-            Token::Punct('(') => {
-                let opens_select = matches!(next, Some(Token::Keyword(Keyword::Select)))
-                    || matches!(prev, Some(Token::Ident(w)) if w.eq_ignore_ascii_case("LATERAL"));
-                scopes.push((opens_select, false));
-            }
-            Token::Punct(')') => {
-                if scopes.len() > 1 {
-                    scopes.pop();
-                }
-            }
-            Token::Keyword(Keyword::From)
-                if select_scope
-                    && !matches!(prev, Some(Token::Ident(w)) if w.eq_ignore_ascii_case("DISTINCT")) =>
-            {
-                if let Some(s) = scopes.last_mut() {
-                    s.1 = true;
-                }
-                take_name(next, &mut out)?;
-            }
-            Token::Keyword(Keyword::Where | Keyword::Order | Keyword::Limit) => {
-                if let Some(s) = scopes.last_mut() {
-                    s.1 = false;
-                }
-            }
-            Token::Ident(w) if select_scope && w.eq_ignore_ascii_case("JOIN") => {
-                take_name(next, &mut out)?;
-            }
-            Token::Punct(',') if scopes.last() == Some(&(true, true)) => {
-                take_name(next, &mut out)?;
-            }
-            Token::Ident(w)
-                if ["GROUP", "HAVING", "OFFSET", "WINDOW"]
-                    .iter()
-                    .any(|k| w.eq_ignore_ascii_case(k)) =>
-            {
-                if let Some(s) = scopes.last_mut() {
-                    s.1 = false;
-                }
-            }
-            _ => {}
-        }
-    }
-    Ok(out)
 }
 
 /// ビュー本文として受理できる LATERAL の JOIN か（Issue #3324）。CTE 入力を持つ JOIN で、CTE 入力の
@@ -22074,7 +22008,8 @@ pub(crate) enum StoredBodyRelations {
 /// 保存済みの通常ビュー本文を作成時と同じ構造検証（`CREATE VIEW` と同じ許可形状）へ通し、
 /// 本文が直接読む relation（重複なし・名前順）を返す（Issue #3574。`catalog::privilege` の `HeldCursor` の閉包が
 /// 依存先の列挙に使う。素の字句走査はビューの別名を参照先と取り違えるため使わない）。LATERAL の本文は左側の列の束縛を
-/// 依存先列挙用のモードで切り離して全体を解析する（[`lateral_deferred_body_relations`]）。依存先を確定できない本文
+/// 依存先列挙用のモードで切り離して全体を解析する（[`lateral_deferred_body_relations`]。作成時の依存の記録と同じ
+/// 列挙）。依存先を確定できない本文
 /// （`UnlistedFilterSubquery`）は、呼び出し側が固定のエラーで拒否する。カタログは引かない。
 /// 別名・列数などの意味の妥当性は見ず（空の別名で呼ぶ）、読めない・許可形状外の
 /// 本文は `Err`（呼び出し側は `CorruptSchema` にする）。構造検証の `relations` は集め切れたかを返さないので、検証済みの
@@ -22128,11 +22063,10 @@ fn stored_body_relations(
             }
             relations
         }
+        // 分類の一覧（作成の範囲）は使わず、保存済み本文の範囲で列挙し直す。列挙できる本文を広げると、
+        // 権限の判定と `WITH HOLD` の応答が変わる。
         ViewBodyKind::LateralDeferred { .. } => {
-            let mut relations = lateral_deferred_body_relations(tokens)?;
-            relations.sort();
-            relations.dedup();
-            return Ok(StoredBodyRelations::Listed(relations));
+            lateral_deferred_body_relations(tokens, super::derived_table::EnumerationScope::Stored)?
         }
     };
     relations.sort();
@@ -22141,13 +22075,18 @@ fn stored_body_relations(
 }
 
 /// 構造検証が左側の列を引けず保留した LATERAL 本文の依存先を、作成時と同じパーサー（派生表ゲート）で本文全体を
-/// 解析して列挙する。左側の列の束縛だけを依存先列挙用のモードで切り離し、カタログは読まない（ルックアップを
+/// 解析して列挙する（作成の分類と [`stored_view_body_relations`] が共有し、`scope` だけが違う）。左側の列の束縛だけを依存先列挙用のモードで
+/// 切り離し、カタログは読まない（ルックアップを
 /// 受け取らない）。許可形状（外側の `LIMIT` または集計）は作成時と同じ検査で確かめ、満たさない本文は `Err`。
-fn lateral_deferred_body_relations(tokens: &[Token]) -> Result<Vec<String>, SqlSurfaceError> {
+fn lateral_deferred_body_relations(
+    tokens: &[Token],
+    scope: super::derived_table::EnumerationScope,
+) -> Result<Vec<String>, SqlSurfaceError> {
     let body = strip_trailing_semicolons(tokens);
     let stmt = match super::derived_table::gate_dependencies_only(
         body,
         crate::nesting_limits::NestingLimits::default(),
+        scope,
     )? {
         Some(stmt) if is_lateral_view_join(&stmt) => stmt,
         _ => return Err(body_form_unsupported()),
