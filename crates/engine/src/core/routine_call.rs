@@ -314,14 +314,14 @@ impl SequenceInvoker for RoutineCallHost<'_, '_> {
                         detail: "internal error".to_string(),
                     });
                 };
-                let value = crate::sql::sequence_fn::currval_value(
-                    storage,
+                // 順は 解決 → 両時点の権限 → 現在値。未定義の `55000` を権限の判定より先に返さない。
+                crate::sql::sequence_fn::check_sequence_access(
                     snap,
                     self.session,
                     tenant,
+                    func,
                     &key,
-                )
-                .map(|(v, _)| v)?;
+                )?;
                 Self::check_once_at_start(&mut self.checked_at_start, (func, &key), || {
                     self.core.check_sequence_at_statement_start(
                         snap,
@@ -331,6 +331,14 @@ impl SequenceInvoker for RoutineCallHost<'_, '_> {
                         &key,
                     )
                 })?;
+                let value = crate::sql::sequence_fn::currval_value(
+                    storage,
+                    snap,
+                    self.session,
+                    tenant,
+                    &key,
+                )
+                .map(|(v, _)| v)?;
                 return Ok(value);
             };
             let value = crate::sql::sequence_fn::currval_value_persisting(

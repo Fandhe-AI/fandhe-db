@@ -1091,7 +1091,7 @@ impl EngineCore {
         // SQL-40・Issue #1969: `COPY` は Parse・Bind・Describe でも判定する（権限の無い主体に列の型情報を
         // 返さない）。Execute は `begin_copy*` が判定する。
         if let ParsedSql::Copy(vc) = parsed {
-            return crate::sql::privilege_gate::copy::require_copy_privileges(
+            return crate::sql::privilege_gate::copy::require_copy_privileges_at_point(
                 &self.storage,
                 tenant,
                 session,
@@ -2130,16 +2130,33 @@ impl EngineCore {
             // 権限の無い主体には従来どおり `42501`・`42P01` が先に返る。
             if let (Src::Begin(begin), Src::Snapshot(latest)) = (first, then) {
                 use crate::sql::privilege_gate::read::{classify, ReadRequirement};
-                if matches!(
-                    classify(judged_sql(parsed.borrow())),
-                    ReadRequirement::Select
-                        | ReadRequirement::SelectPrecise
-                        | ReadRequirement::SelectForUpdate
-                ) {
+                let judged = judged_sql(parsed.borrow());
+                // `COPY TO` は読み取りの文の分類の外にあるので別に拾う。ACL を引かない主体の `COPY TO` は照合しない。
+                let copy_target = match judged {
+                    ParsedSql::Copy(vc) => match vc.statement() {
+                        crate::sql::allowlist::CopyStatement::To(v)
+                            if Principal::from_session(session).needs_acl_lookup() =>
+                        {
+                            Some(v.inner.table_name().to_string())
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if copy_target.is_some()
+                    || matches!(
+                        classify(judged),
+                        ReadRequirement::Select
+                            | ReadRequirement::SelectPrecise
+                            | ReadRequirement::SelectForUpdate
+                    )
+                {
+                    let mut names = prepared_relation_names(prepared)?;
+                    names.extend(copy_target.filter(|t| !names.contains(t)));
                     crate::sql::privilege_gate::read::require_unchanged_definitions(
                         begin,
                         latest,
-                        &prepared_relation_names(prepared)?,
+                        &names,
                         crate::sql::privilege_gate::read::StatementCaller {
                             // テナントは `EXECUTE` の照会にだけ使う（ACL を引かない主体は照会しない）。
                             tenant: session

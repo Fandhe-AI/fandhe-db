@@ -63,6 +63,53 @@ pub(crate) fn require_copy_privileges(
     acl_src: super::read::AclSource<'_>,
     expanded: &[ExpandedView],
 ) -> Result<Option<RecordedRequirement>, SqlSurfaceError> {
+    evaluate_copy_privileges(
+        storage,
+        tenant,
+        session,
+        stmt,
+        resolved_tokens,
+        acl_src,
+        expanded,
+        true,
+    )
+}
+
+/// [`require_copy_privileges`] の、`acl_src` の 1 時点だけで判定する版。時点ごとの順序（SCHEMA の `USAGE` → 表の権限）と
+/// 定義の版の照合を呼び出し元が持つ、準備済み文の判定（`core::temp_route`）が使う。
+pub(crate) fn require_copy_privileges_at_point(
+    storage: &Storage,
+    tenant: &str,
+    session: &SessionState,
+    stmt: &CopyStatement,
+    resolved_tokens: &[Token],
+    acl_src: super::read::AclSource<'_>,
+    expanded: &[ExpandedView],
+) -> Result<Option<RecordedRequirement>, SqlSurfaceError> {
+    evaluate_copy_privileges(
+        storage,
+        tenant,
+        session,
+        stmt,
+        resolved_tokens,
+        acl_src,
+        expanded,
+        false,
+    )
+}
+
+/// COPY の権限判定の本体。`at_statement_start` は、`BEGIN` の時点の `COPY TO` に文の開始時点の判定を重ねるか。
+#[allow(clippy::too_many_arguments)]
+fn evaluate_copy_privileges(
+    storage: &Storage,
+    tenant: &str,
+    session: &SessionState,
+    stmt: &CopyStatement,
+    resolved_tokens: &[Token],
+    acl_src: super::read::AclSource<'_>,
+    expanded: &[ExpandedView],
+    at_statement_start: bool,
+) -> Result<Option<RecordedRequirement>, SqlSurfaceError> {
     let required_bits = copy_required_bits(stmt);
     let principal = Principal::from_session(session);
     if settled_without_acl(&principal, required_bits)? {
@@ -133,7 +180,9 @@ pub(crate) fn require_copy_privileges(
     };
     judge(acl_src)?;
     // `COPY TO` は読み取り。明示 Tx の `BEGIN` の時点で通しても、文の開始時点の状態でも通るときだけ受理する。
-    if let (CopyStatement::To(_), super::read::AclSource::Begin(begin)) = (stmt, acl_src) {
+    if let (true, CopyStatement::To(_), super::read::AclSource::Begin(begin)) =
+        (at_statement_start, stmt, acl_src)
+    {
         let referenced = super::read::recorded_relation_names(&wants)?;
         let caller = super::read::StatementCaller {
             tenant,

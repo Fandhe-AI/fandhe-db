@@ -213,6 +213,40 @@ const REVOKE_AFTER_CHANGE: &[(&str, &str)] = &[
     ("view", "40001"),
 ];
 
+const USAGE_REVOKED_AFTER_CHANGE: &[(&str, &str)] = &[
+    ("select", "42501"),
+    ("column", "42501"),
+    ("subquery", "42501"),
+    ("view", "42501"),
+    ("declare", "42501"),
+    ("declare hold", "42501"),
+    ("copy to", "42501"),
+    ("explain", "42501"),
+    ("explain analyze", "42501"),
+    ("sequence", "42501"),
+    ("ext", "42501"),
+    ("do", "40001"),
+    ("plpgsql function", "40001"),
+    ("sql function", "40001"),
+];
+
+const USAGE_REVOKED_AFTER_DROP: &[(&str, &str)] = &[
+    ("select", "42501"),
+    ("column", "42501"),
+    ("subquery", "42501"),
+    ("view", "42501"),
+    ("declare", "42501"),
+    ("declare hold", "42501"),
+    ("copy to", "42501"),
+    ("explain", "42501"),
+    ("explain analyze", "42501"),
+    ("sequence", "42501"),
+    ("ext", "42501"),
+    ("do", "42P01"),
+    ("plpgsql function", "42P01"),
+    ("sql function", "42P01"),
+];
+
 /// 権限は両方の時点で満たすが、`BEGIN` の後に定義が変わった関係を読む経路。静的な `EXPLAIN` は最新だけを読む。
 const CHANGED_PATHS: &[(&str, &str)] = &[
     ("select", "40001"),
@@ -366,6 +400,26 @@ fn cases() -> Vec<Case> {
                 "GRANT SELECT ON s.t TO u",
             ],
             refused: LATER_GRANT_AFTER_CHANGE,
+        },
+        // `USAGE` の取り消しと定義の変化・削除が重なっても、`USAGE` が先に立つ。`DO` と関数は `public.pt` を読む。
+        Case {
+            name: "add column and revoke usage",
+            before: ALL_BEFORE,
+            after: &[
+                "ALTER TABLE s.t ADD COLUMN m BIGINT",
+                "REVOKE USAGE ON SCHEMA s FROM u",
+            ],
+            refused: USAGE_REVOKED_AFTER_CHANGE,
+        },
+        Case {
+            name: "drop table and revoke usage",
+            before: ALL_BEFORE,
+            after: &[
+                "DROP VIEW s.v",
+                "DROP TABLE s.t",
+                "REVOKE USAGE ON SCHEMA s FROM u",
+            ],
+            refused: USAGE_REVOKED_AFTER_DROP,
         },
         Case {
             name: "unchanged",
@@ -885,6 +939,134 @@ fn usage_and_execute_granted_after_begin() {
                 run(&core, &mut s, &mut t, sql)
             };
             assert_eq!(got, want, "{grant} extended={ext_path}");
+        }
+    }
+}
+
+/// 拡張クエリの入口ごとの応答。`stage` は、`after` の前に済ませておく段。
+fn staged(sql: &str, stage: &str, session: fn() -> SessionState, after: &[&str]) -> String {
+    let (core, _g) = world();
+    for sql in ALL_BEFORE {
+        admin(&core, sql);
+    }
+    let mut s = session();
+    let mut t = core.new_session_transaction();
+    let parse = |s: &SessionState, t: &SessionTransaction<'_>| {
+        core.parse_sql_prepared_with_declared_in_txn(s, t, sql, &[])
+            .expect("parse")
+    };
+    let outside = (stage == "parsed outside").then(|| parse(&s, &t));
+    assert_eq!(run(&core, &mut s, &mut t, "BEGIN"), "ok");
+    let parsed = outside.unwrap_or_else(|| parse(&s, &t));
+    let bound = (stage == "bound").then(|| {
+        core.bind_prepared_in_txn(&s, &t, &parsed, &[])
+            .expect("bind")
+    });
+    for sql in after {
+        admin(&core, sql);
+    }
+    match (stage, bound) {
+        ("describe", _) => code(core.describe_prepared_in_txn(&s, &t, &parsed)),
+        (_, Some(bound)) => {
+            code(core.recheck_prepared_read_privileges_in_txn(&s, &t, &parsed, &bound))
+        }
+        _ => code(core.bind_prepared_in_txn(&s, &t, &parsed, &[])),
+    }
+}
+
+const STAGES: [&str; 4] = ["parsed", "parsed outside", "describe", "bound"];
+
+const COPIES: [&str; 2] = ["COPY s.t TO STDOUT", "COPY (SELECT id FROM s.t) TO STDOUT"];
+
+/// 準備済みの `COPY TO` も、`USAGE` → 表の権限 → 定義の版の順に判定する。
+#[test]
+fn a_prepared_copy_to_reports_privileges_before_definition_changes() {
+    const ALTER: &str = "ALTER TABLE s.t ADD COLUMN m BIGINT";
+    const REVOKE_USAGE: &str = "REVOKE USAGE ON SCHEMA s FROM u";
+    let changes: [(&[&str], &str); 5] = [
+        (&[REVOKE_USAGE, ALTER], "42501"),
+        (&[REVOKE_USAGE, "DROP VIEW s.v", "DROP TABLE s.t"], "42501"),
+        (&["REVOKE SELECT ON s.t FROM u", ALTER], "42501"),
+        (&["DROP VIEW s.v", "DROP TABLE s.t"], "42P01"),
+        (&[ALTER], "40001"),
+    ];
+    let mut failures = Vec::new();
+    for sql in COPIES {
+        for stage in STAGES {
+            for (after, want) in changes {
+                let got = staged(sql, stage, user, after);
+                if got != want {
+                    failures.push(format!("{sql} / {stage} / {after:?}: {got}, want {want}"));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// ACL を引かない主体の準備済みの `COPY TO` は、定義の版を照合しない。
+// intentional: docs/design/privilege-check-paths.md
+#[test]
+fn a_prepared_copy_to_of_an_unchecked_principal_ignores_definition_changes() {
+    let principals: [fn() -> SessionState; 2] = [operator, initial_role];
+    for session in principals {
+        for sql in COPIES {
+            for stage in STAGES {
+                for after in [
+                    &["ALTER TABLE s.t ADD COLUMN m BIGINT"][..],
+                    &["DROP VIEW s.v", "DROP TABLE s.t"][..],
+                ] {
+                    assert_eq!(
+                        staged(sql, stage, session, after),
+                        "ok",
+                        "{sql} / {stage} / {after:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// 値を取っていないセッションの `currval` も、未定義より先に権限を判定する。
+#[test]
+fn currval_without_a_session_value_reports_the_privilege_first() {
+    for (revoke, want) in [(false, "55000"), (true, "42501")] {
+        for sql in [
+            "SELECT currval('pq')",
+            "SELECT id, currval('pq') FROM pt",
+            "SELECT cf()",
+            "DO $$ DECLARE c BIGINT; BEGIN c := currval('pq'); END $$",
+            "COPY (SELECT currval('pq') FROM pt) TO STDOUT",
+        ] {
+            for extended in [false, true] {
+                if extended && sql.starts_with("COPY") {
+                    continue;
+                }
+                let (core, _g) = world();
+                for sql in [
+                    "GRANT SELECT ON pt TO u",
+                    "CREATE SEQUENCE pq",
+                    "GRANT USAGE ON SEQUENCE pq TO u",
+                    "CREATE FUNCTION cf() RETURNS BIGINT LANGUAGE plpgsql AS $$ BEGIN RETURN currval('pq'); END $$",
+                ] {
+                    admin(&core, sql);
+                }
+                let mut s = user();
+                core.load_session_udfs(&ctx(), &mut s)
+                    .expect("load functions");
+                let mut t = begin(&core, &mut s);
+                if revoke {
+                    admin(&core, "REVOKE USAGE ON SEQUENCE pq FROM u");
+                }
+                let got = if extended {
+                    ext(&core, &mut s, &mut t, sql)
+                } else if sql.starts_with("COPY") {
+                    code(core.begin_copy_in_txn(&ctx(), &s, &mut t, sql))
+                } else {
+                    run(&core, &mut s, &mut t, sql)
+                };
+                assert_eq!(got, want, "{sql} extended={extended}");
+            }
         }
     }
 }
