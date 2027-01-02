@@ -146,17 +146,33 @@ fn a_retry_gives_the_same_answer_as_a_first_execute_after_the_same_change() {
         "CREATE VIEW s.vw AS SELECT id, a FROM s.src WHERE id < 0",
         "GRANT SELECT ON s.vw TO alice",
     ];
-    let changes: [(&[&str], Result<(), &str>); 14] = [
+    // 上の 2 つに、作り直したビューの所有者（`admin_r`）が本文の表を読める権限を足した形。
+    const OWNED_RECREATE_VIEW: [&str; 4] = [
+        RECREATE_VIEW[0],
+        RECREATE_VIEW[1],
+        RECREATE_VIEW[2],
+        "GRANT SELECT ON s.src TO admin_r",
+    ];
+    const OWNED_REPLACE_VIEW: [&str; 4] = [
+        REPLACE_VIEW[0],
+        REPLACE_VIEW[1],
+        REPLACE_VIEW[2],
+        "GRANT SELECT ON s.src TO admin_r",
+    ];
+    // 権限を同一性（`0A000`）より先に判定する。
+    let changes: [(&[&str], Result<(), &str>); 16] = [
         (&[], Ok(())),
         (&["REVOKE USAGE ON SCHEMA s FROM alice"], Err("42501")),
         (&["REVOKE INSERT ON s.tx FROM alice"], Err("42501")),
         (&["REVOKE SELECT ON s.vw FROM alice"], Err("42501")),
-        (&REPLACE_VIEW, Err("0A000")),
-        (&RECREATE_VIEW, Err("0A000")),
+        (&REPLACE_VIEW, Err("42501")),
+        (&RECREATE_VIEW, Err("42501")),
+        (&OWNED_REPLACE_VIEW, Err("0A000")),
+        (&OWNED_RECREATE_VIEW, Err("0A000")),
         // 表は名前で引くので、作り直しても定義が合えば書ける（初回の Execute も同じ）。
         (&RECREATE_TABLE, Ok(())),
         (&RETYPE_TABLE, Err("42804")),
-        (&["DROP TABLE s.tx"], Err("0A000")),
+        (&["DROP TABLE s.tx"], Err("42P01")),
         (
             &[
                 "CREATE POLICY p ON s.tx USING (true) WITH CHECK (a < 900)",

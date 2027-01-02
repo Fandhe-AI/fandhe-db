@@ -194,7 +194,7 @@ fn wire_statements_are_checked_against_the_view_owner() {
 }
 
 /// `Parse` と `Bind` の間にビューが作り直されても、実行する本文をビューの所有者の権限で判定する（Issue #4693）。`Bind` と
-/// `Execute` の間に作り直されたビューは実行しない。
+/// `Execute` の間に作り直されたビューは実行しない。権限は、今の定義と `Bind` のときに展開した本文の両方で満たすこと。
 // intentional: docs/design/privilege-check-paths.md
 #[test]
 fn the_body_bound_over_the_wire_is_checked_against_the_view_owner() {
@@ -217,6 +217,7 @@ fn the_body_bound_over_the_wire_is_checked_against_the_view_owner() {
     own("GRANT SELECT ON v_moving TO alice");
     let mut s = authenticate_to_ready_for_query(addr, "alice", "pw-alice");
     let mut got = Vec::new();
+    let mut again = Vec::new();
     for last in ["closed", "open"] {
         for revoke in [false, true] {
             own("GRANT SELECT ON closed TO vown");
@@ -239,14 +240,27 @@ fn the_body_bound_over_the_wire_is_checked_against_the_view_owner() {
             send_length_prefixed_message(&mut s, b'E', &execute_body("", 0));
             send_length_prefixed_message(&mut s, b'S', b"");
             got.push((last, revoke, outcome(&mut s)));
+            // 準備し直した文は、今の定義だけで判定する。
+            send_length_prefixed_message(&mut s, b'P', &parse_body("", sql, 0));
+            send_length_prefixed_message(&mut s, b'B', &crate::wire_lateral::bind_msg(&["0"]));
+            send_length_prefixed_message(&mut s, b'E', &execute_body("", 0));
+            send_length_prefixed_message(&mut s, b'S', b"");
+            again.push((last, revoke, outcome(&mut s)));
         }
     }
-    // `Bind` の後に作り直されたビューは、権限の判定より前に、同一性の照合が拒否する（Issue #4299）。
+    // `Bind` の後に作り直されたビューは、権限を満たせば同一性の照合が `0A000` で拒否する。
     let want = [
         ("closed", false, "ok 1".to_string()),
         ("closed", true, "42501".to_string()),
         ("open", false, "0A000".to_string()),
-        ("open", true, "0A000".to_string()),
+        ("open", true, "42501".to_string()),
     ];
     assert_eq!(got, want);
+    let want_again = [
+        ("closed", false, "ok 1".to_string()),
+        ("closed", true, "42501".to_string()),
+        ("open", false, "ok 1".to_string()),
+        ("open", true, "ok 1".to_string()),
+    ];
+    assert_eq!(again, want_again);
 }

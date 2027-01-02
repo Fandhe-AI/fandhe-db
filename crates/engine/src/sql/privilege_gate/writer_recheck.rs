@@ -663,6 +663,16 @@ pub(crate) fn check_acquired(db: &redb::Database) -> Result<(), StorageError> {
     Ok(())
 }
 
+/// 占有を取る前に、実行中の文の要求を確定済みの最新で判定する。束縛に失敗した文が、束縛の誤り（列の有無や型で変わる）を
+/// 返す前に呼ぶ。判定する内容と順は、占有を取った直後（[`check_acquired`]）と同じ。呼んだ後は、文を失敗で終える。
+pub(crate) fn check_before_acquire(db: &redb::Database) -> Result<(), SqlSurfaceError> {
+    check_acquired(db).map_err(|e| {
+        take_refusal(&e).unwrap_or_else(|| SqlSurfaceError::Internal {
+            detail: "could not verify the privileges".to_string(),
+        })
+    })
+}
+
 /// `principal` が `relation` に求める `bits`（表単位）を、いま持っている占有を取った直後に、実行中の文の要求として判定
 /// したか。占有を手放していないので、その占有で開いた write txn の始まりの状態で判定し直しても同じ結果になる。ビューへの
 /// 書き込み（`sql/view_write_scope.rs`）が、同じ判定を 2 回しないために使う。

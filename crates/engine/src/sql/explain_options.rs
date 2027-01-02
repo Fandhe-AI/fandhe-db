@@ -246,6 +246,11 @@ fn parse_bool(value: &RawValue) -> Result<bool, SqlSurfaceError> {
 }
 
 impl RawExplainOptions {
+    /// 文を実行する指定（`ANALYZE`）か。オプションに誤りがあれば偽（文は [`Self::resolve`] が拒否する）。
+    pub(crate) fn runs_statement(&self) -> bool {
+        self.resolve().is_ok_and(|opts| opts.analyze)
+    }
+
     /// 意味段。名前・値を出現順に検証し、後の指定を勝たせて畳み込み、未実装のゲートを掛ける。
     pub(crate) fn resolve(&self) -> Result<ExplainOptions, SqlSurfaceError> {
         let mut opts = ExplainOptions::default();

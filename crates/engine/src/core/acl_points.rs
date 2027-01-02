@@ -6,6 +6,16 @@ use super::{EngineCore, ParsedSql};
 use crate::sql::lexer::{Keyword, Token};
 use crate::sql::privilege_gate::read::AclSource;
 
+/// 明示 Tx の途中（占有を取る前）の読み取りの文を検証する入力。`parse_tokens_in_impl` が、両方の時点で検証に失敗した文の
+/// どちらの誤りを返すかを決めるのに使う。
+#[derive(Clone, Copy)]
+pub(super) struct ReadStatementPoint<'a> {
+    /// `BEGIN` の時点のスナップショット。無ければ最新だけで検証する。
+    pub(super) snap: Option<&'a redb::ReadTransaction>,
+    /// 文が、実行する `EXPLAIN`（`ANALYZE` の指定）か。実行しない `EXPLAIN` は、権限を最新だけで判定するので誤りも最新側を返す。
+    pub(super) explain_runs: bool,
+}
+
 /// 権限を判定する読み取り元の並び。先頭から順に判定し、すべてで満たすときだけ通す。
 #[derive(Clone, Copy)]
 pub(crate) struct AclPoints<'a> {
@@ -54,7 +64,8 @@ impl<'a> AclPoints<'a> {
         let has = |w: &str| tokens.iter().any(|t| word(Some(t), w));
         let first = tokens.first();
         let begin = AclSource::Snapshot(begin);
-        if !["INSERT", "UPDATE", "DELETE", "MERGE", "PLAN"]
+        // `SHARE` は行ロック句（`FOR SHARE`・`FOR KEY SHARE`）。`FOR UPDATE` と同じく占有を取るので、両方の時点で判定する。
+        if !["INSERT", "UPDATE", "DELETE", "MERGE", "PLAN", "SHARE"]
             .iter()
             .any(|w| has(w))
         {
@@ -70,6 +81,14 @@ impl<'a> AclPoints<'a> {
                 return begin.into();
             }
         }
+        Self {
+            first: begin,
+            then: Some(AclSource::Latest),
+        }
+    }
+
+    /// `begin` の時点に続けて、最新の状態でも判定する。
+    pub(super) fn with_latest(begin: AclSource<'a>) -> Self {
         Self {
             first: begin,
             then: Some(AclSource::Latest),

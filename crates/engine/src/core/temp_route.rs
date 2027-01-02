@@ -1735,10 +1735,10 @@ impl EngineCore {
         result.map_err(|e| self.scrub_error_in_txn(session, txn, e))
     }
 
-    /// 拡張クエリの Execute の直前に行う検査の全部（同一性 → SCHEMA の生存・USAGE → 表・列の権限）を、`point` の
+    /// 拡張クエリの Execute の直前に行う検査の全部（SCHEMA の生存・USAGE → 表・列の権限 → 同一性）を、`point` の
     /// 1 つの時点で行う。portal の初回の実行と、一意キー索引の作り直しの後のやり直し（Issue #4661）が共有する。
     /// - `expected`: Bind のときの同一性。権限を強制しないセッションでは同一性だけを照合する
-    /// - エラー: 同一性の不一致は `0A000`、続けて `42P01`・`42501`
+    /// - エラー: 権限を満たさなければ `42P01`・`42501`、満たして同一性が一致しなければ `0A000`
     pub fn check_prepared_before_execute_at(
         &self,
         session: &SessionState,
@@ -1750,11 +1750,14 @@ impl EngineCore {
     ) -> Result<(), SqlSurfaceError> {
         // Issue #4354: 中断した portal の続きの前にもここを通る。削除された現在ロールには残りの行も返さない。
         self.require_switched_role_in_txn(parsed, session, txn)?;
-        let current = self.relation_identity_at(session, txn, prepared, point)?;
-        if !current.matches_for_execute(expected) {
+        let current = self.relation_identity_at(session, txn, prepared, point);
+        // 権限を同一性より先に判定する。満たさない主体の応答は、参照先の状態（変わったか、同一性が取れないか）によらない
+        // （Issue #4532）。同一性を取る誤りも、権限を判定してから返す。
+        self.recheck_prepared_read_privileges_in_txn_at(session, txn, prepared, parsed, point)?;
+        if !current?.matches_for_execute(expected) {
             return Err(relations_changed_error());
         }
-        self.recheck_prepared_read_privileges_in_txn_at(session, txn, prepared, parsed, point)
+        Ok(())
     }
 
     /// Describe(S) が、解決結果を使い回す分岐（束縛ロールではカーソル文）で呼ぶ権限の再検査。読み取り元と
