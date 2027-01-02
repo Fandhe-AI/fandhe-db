@@ -14,6 +14,7 @@
 ### Changed
 
 - SQL の接続の受信の期限（トランザクションの時間の上限と、切断の前の読み捨ての時間）を、TLS の接続でも平文と同じに効かせるようにした（Issue #4710・SQL-31・WIRE-9 ポインタ。[explicit-transaction.md](docs/design/explicit-transaction.md)「5. 上限」）。期限を過ぎたときの応答（応答なしの切断）は変わらない。
+- HTTP の接続の受信の期限（1 要求を受け取り終えるまでの期限と、切断の前の読み捨ての時間）も、TLS で平文と同じに効かせるようにした（Issue #4710・HTTP-10・WIRE-9 ポインタ。[tls-wire-connection.md](docs/design/tls-wire-connection.md)「HTTPS 表層」）。
 - SQL の接続で、認証の完了までの時間に上限を付けた（Issue #4710・WIRE-5 ポインタ。[wire-connection-model.md](docs/design/wire-connection-model.md)「現状の防御機構」）。接続の受付から最初の `ReadyForQuery` までの受信が合計で 60 秒を過ぎると、応答なしで切断する（TLS ハンドシェイクを含む。起動オプションは無い）。読み取りタイムアウト（`--read-timeout-secs`）が先に来れば、これまでどおりそちらで切れる。
   BREAKING CHANGE: 読み取りタイムアウトを 60 秒より長くした構成でも、認証の完了までは 60 秒で切れる。`handshake::handle_connection*`・`server::accept_loop*` を直接呼ぶ組み込みの利用にも効く（読み取りタイムアウトを設定していないソケットも同じ）。
 - 拡張クエリの `Sync` 区間の途中で `BEGIN` したトランザクションで、`SET ROLE` で切り替え中に `SAVEPOINT` を置くと `ROLLBACK TO SAVEPOINT` へ戻れないことがある不具合を直した（Issue #4354・#4713・SQL-39 ポインタ）。
