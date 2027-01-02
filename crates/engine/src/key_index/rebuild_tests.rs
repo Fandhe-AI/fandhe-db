@@ -865,6 +865,8 @@ fn a_gin_rebuild_that_timed_out_is_left_to_statements_with_enough_time() {
     seed_gin(&path);
     break_gin_marker(&path);
     let core = open(&path, None);
+    // 文の後の分割は止めて、文の中で作るかだけを見る。
+    core.storage_handle().pending_rebuilds().rest_all_for_test();
     let _clock = crate::interrupt::advance_clock(Duration::ZERO);
     let sql = "UPDATE g SET note = 1 WHERE id = 1";
     time_out_with_cost(&core, sql, "gin_index_build", COST);
@@ -918,6 +920,7 @@ fn skipping_a_gin_index_keeps_the_value_limits() {
         seed_gin(&path);
         break_gin_marker(&path);
         let core = open(&path, (how != "time").then_some(MAX_KEYS));
+        core.storage_handle().pending_rebuilds().rest_all_for_test();
         let _clock = crate::interrupt::advance_clock(Duration::ZERO);
         let touch = "UPDATE g SET note = 1 WHERE id = 2";
         if how == "time" {

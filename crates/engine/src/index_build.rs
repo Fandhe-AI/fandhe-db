@@ -7,9 +7,10 @@
 //! - 覚えの外し方: 覚えで外した Tx がなお拒否されたら外す。小さい索引は、外した Tx の確定が続いても試し直す
 //! - 時間の覚え: 時間の上限で確定できなければ、作り直しだけにかかった時間を覚える。次は、残り時間が
 //!   その 2 倍に足りない文だけが作らない。作れたら消す
+//! - GIN: 作らなかった索引は、commit の後に分けて作る（`gin_index::split`）
 //! - 固定: 一度作らないと決めた索引は、その Tx の間は作らない（`ROLLBACK TO` でも戻さない）
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::ThreadId;
@@ -30,6 +31,7 @@ const AFTER_BUILD_CAP: u32 = 4;
 thread_local! {
     static TIMEOUTS: Cell<u64> = const { Cell::new(0) };
     static SIZE_REFUSALS: Cell<u64> = const { Cell::new(0) };
+    static DEFERRED_TENANT: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 /// 時間の上限（文の期限・Tx の上限）で打ち切ったことを、確認点が知らせる。
@@ -49,6 +51,14 @@ pub(crate) fn note_size_refusal() {
 /// これまでの大きさの拒否の回数。prepare の前後で比べる。
 pub(crate) fn size_refusals() -> u64 {
     SIZE_REFUSALS.try_with(Cell::get).unwrap_or(0)
+}
+
+/// このスレッドの commit が GIN の分割を登録したテナントを取り出す。
+pub(crate) fn take_deferred_tenant() -> Option<String> {
+    DEFERRED_TENANT
+        .try_with(|c| c.borrow_mut().take())
+        .ok()
+        .flatten()
 }
 
 /// この文が時間の上限まであと使える時間。上限が無ければ `None`。
@@ -78,6 +88,8 @@ pub(crate) fn set_build_cost_for_test(cost: Duration) {
 pub(crate) enum IndexKind {
     Key,
     Gin,
+    /// 作りかけの GIN を保つ書き込み（大きさの覚えだけを使う）。
+    GinPartial,
 }
 
 /// 索引 1 本の 1 テナント分。
@@ -110,6 +122,11 @@ struct Memory {
     /// 覚えで外した Tx が、小さい索引の余裕を残して続けて確定した回数と、試し直した回数。
     skip_commits: u32,
     retried: u32,
+    /// 分割の 1 回分が失敗した後に、登録を見送る残りの回数と、直前の長さ。
+    blocked: u32,
+    block_len: u32,
+    /// 書き手が作りかけを無効へ戻した回数。完成するまで残す（進んでも解かない）。
+    restarts: u32,
     order: u64,
 }
 
@@ -158,9 +175,35 @@ impl Memory {
     }
 }
 
-/// `Storage` ごとの覚え（プロセスの中だけ）。
+/// 分けて作る GIN の登録の受け渡しの上限。
+const MAX_DEFERRED: usize = 4096;
+/// 1 回分が失敗した後と、作りかけを無効へ戻した後に見送る登録の回数（起きるたびに 2 倍）。
+const BLOCKED_WRITES: u32 = 8;
+/// 無効へ戻した後の見送りを 2 倍にする回数の上限（見送りは最大 1024 回）。
+const MAX_RESTART_DOUBLINGS: u32 = 7;
+
+/// 分けて作る GIN 索引の 1 テナント分。
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct DeferredGin {
+    pub(crate) tenant: String,
+    pub(crate) table: String,
+    pub(crate) index: String,
+}
+
+impl DeferredGin {
+    pub(crate) fn id(&self) -> IndexId {
+        IndexId {
+            kind: IndexKind::Gin,
+            table: self.table.clone(),
+            name: self.index.clone(),
+            tenant: self.tenant.clone(),
+        }
+    }
+}
+
+/// `Storage` ごとの覚え（プロセスの中だけ）と、commit した分割の登録の受け渡し。
 #[derive(Default)]
-pub(crate) struct Remembered(Mutex<Entries>);
+pub(crate) struct Remembered(Mutex<Entries>, Mutex<BTreeSet<DeferredGin>>);
 
 impl Remembered {
     fn get(&self, id: &IndexId) -> Memory {
@@ -248,8 +291,52 @@ impl Remembered {
         }
     }
 
-    fn forget(&self, id: &IndexId) {
+    pub(crate) fn forget(&self, id: &IndexId) {
         lock(&self.0).map.remove(id);
+    }
+
+    /// 分割の 1 回分が失敗した。しばらく登録しない（空回りしない）。
+    pub(crate) fn block(&self, id: &IndexId) {
+        let mut entries = lock(&self.0);
+        let memory = entries.entry(id);
+        memory.block_len = memory.block_len.saturating_mul(2).max(BLOCKED_WRITES);
+        memory.blocked = memory.block_len;
+    }
+
+    /// 1 回分が進んだので、見送りを解く。
+    pub(crate) fn unblock(&self, id: &IndexId) {
+        if let Some(memory) = lock(&self.0).map.get_mut(id) {
+            memory.blocked = 0;
+            memory.block_len = 0;
+        }
+    }
+
+    /// 書き手が作りかけを無効へ戻した。作っては戻すを書き込みのたびに繰り返さないよう、しばらく登録しない。
+    fn note_restarted(&self, id: &IndexId) {
+        let mut entries = lock(&self.0);
+        let memory = entries.entry(id);
+        let doublings = memory.restarts.min(MAX_RESTART_DOUBLINGS);
+        memory.restarts = memory.restarts.saturating_add(1);
+        memory.blocked = BLOCKED_WRITES << doublings;
+    }
+
+    /// 分割の登録を見送っている間か。
+    pub(crate) fn is_blocked(&self, id: &IndexId) -> bool {
+        self.get(id).blocked > 0
+    }
+
+    fn consume_block(&self, id: &IndexId) -> bool {
+        match lock(&self.0).map.get_mut(id) {
+            Some(memory) if memory.blocked > 0 => {
+                memory.blocked -= 1;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn take_deferred(&self) -> BTreeSet<DeferredGin> {
+        std::mem::take(&mut *lock(&self.1))
     }
 
     fn forget_table(&self, table: &str) {
@@ -271,6 +358,12 @@ struct Built {
 struct State {
     remembered: Arc<Remembered>,
     skipped: BTreeSet<IndexId>,
+    /// commit の後に分けて作る GIN 索引。
+    deferred: BTreeSet<DeferredGin>,
+    /// この Tx の書き込みが作りかけを無効へ戻した索引（戻した順。`ROLLBACK TO` は後の分を捨てる）。
+    restarted: Vec<DeferredGin>,
+    /// commit の直前に、小さい索引 1 本分の余裕が残っていなかった。
+    crowded: bool,
     /// そのうち、大きさの覚えのせいで作らなかった索引。
     skipped_by_memory: BTreeSet<IndexId>,
     /// この Tx が最後まで作った索引。
@@ -280,8 +373,6 @@ struct State {
     /// Tx の時間の上限を、確認点を通らずに（文の境目で）超えた。
     expired: bool,
     committed: bool,
-    /// commit の直前に、小さい索引 1 本分の余裕が残っていなかった。
-    crowded: bool,
 }
 
 /// 1 つの書き込みトランザクションの分。`commit_log` の frame が持つ。
@@ -291,6 +382,15 @@ pub(crate) struct TxnBuilds(Mutex<State>);
 impl TxnBuilds {
     pub(crate) fn attach(&self, remembered: Arc<Remembered>) {
         lock(&self.0).remembered = remembered;
+    }
+
+    /// `SAVEPOINT` が控える水位と、`ROLLBACK TO` の巻き戻し（取り消した書き込みは作りかけを戻していない）。
+    pub(crate) fn restart_mark(&self) -> usize {
+        lock(&self.0).restarted.len()
+    }
+
+    pub(crate) fn rollback_restarts_to(&self, mark: usize) {
+        lock(&self.0).restarted.truncate(mark);
     }
 
     /// commit の直前（記録を作る前）に、残りの量を控える。
@@ -306,6 +406,19 @@ impl TxnBuilds {
         }
         for id in &st.skipped_by_memory {
             st.remembered.note_skip_committed(id, st.crowded);
+        }
+        for restarted in st.restarted.iter().collect::<BTreeSet<_>>() {
+            st.remembered.note_restarted(&restarted.id());
+        }
+        for deferred in &st.deferred {
+            if st.remembered.consume_block(&deferred.id()) {
+                continue;
+            }
+            let mut queue = lock(&st.remembered.1);
+            if queue.len() < MAX_DEFERRED {
+                queue.insert(deferred.clone());
+            }
+            let _ = DEFERRED_TENANT.try_with(|c| *c.borrow_mut() = Some(deferred.tenant.clone()));
         }
     }
 
@@ -389,6 +502,56 @@ pub(crate) fn headroom(
             .fold(0usize, |sum, (_, b)| sum.saturating_add(b.values))
     });
     Some(room.without_payload(values.unwrap_or(0)))
+}
+
+/// GIN 索引を、この write txn の commit の後に分けて作る。取り消した Tx の分は捨てる。
+pub(crate) fn defer_gin(
+    write_txn: &redb::WriteTransaction,
+    tenant: &str,
+    table: &str,
+    index: &str,
+) {
+    with(write_txn, |st| {
+        st.deferred.insert(DeferredGin {
+            tenant: tenant.to_string(),
+            table: table.to_string(),
+            index: index.to_string(),
+        })
+    });
+}
+
+/// 作りかけの GIN を無効へ戻したことを控える（commit したら、しばらく分割を進めない）。
+pub(crate) fn restarted_gin(
+    write_txn: &redb::WriteTransaction,
+    tenant: &str,
+    table: &str,
+    index: &str,
+) {
+    with(write_txn, |st| {
+        st.restarted.push(DeferredGin {
+            tenant: tenant.to_string(),
+            table: table.to_string(),
+            index: index.to_string(),
+        })
+    });
+}
+
+/// 作りかけの GIN を保つ大きい書き込みを控える（拒否されたら、次は保たずに無効へ戻す）。
+pub(crate) fn maintained(
+    write_txn: &redb::WriteTransaction,
+    id: IndexId,
+    keys: usize,
+    values: usize,
+) {
+    with(write_txn, |st| {
+        let built = Built {
+            keys,
+            large: true,
+            values,
+            spent: Duration::ZERO,
+        };
+        st.built.insert(id, built);
+    });
 }
 
 /// 数えた `keys` キーの索引が、以前に拒否された大きさから十分に減っていないか。

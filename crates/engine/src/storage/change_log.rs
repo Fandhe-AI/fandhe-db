@@ -989,7 +989,7 @@ pub(crate) struct Size {
 }
 
 impl Size {
-    fn payload(&self) -> usize {
+    pub(crate) fn payload(&self) -> usize {
         let upserts = self.keys.saturating_sub(self.removes);
         self.key_bytes
             .saturating_add(self.values)
