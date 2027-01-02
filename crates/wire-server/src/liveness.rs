@@ -25,6 +25,8 @@ use std::time::{Duration, Instant};
 
 use engine::interrupt::{InterruptGuard, InterruptReason, InterruptScope};
 
+use crate::receive_deadline;
+
 /// ソケット probe の最小間隔。engine 側の poll 頻度（`CHECK_STRIDE` 行ごと）が高くても、
 /// システムコールはこの間隔に 1 回へ抑える。スコープ導入後の初回は必ず probe する。
 pub(crate) const PROBE_INTERVAL: Duration = Duration::from_millis(250);
@@ -32,6 +34,9 @@ pub(crate) const PROBE_INTERVAL: Duration = Duration::from_millis(250);
 /// side buffer の上限バイト数。untrusted な受信データの先読み量を有界にする。
 /// 1 回の probe で読むのもこの残量までで、満杯の間は切断判定をしない（生存扱い）。
 pub(crate) const SIDE_BUF_CAP: usize = 64 * 1024;
+
+/// 期限の直前の読み取りで設定する待ちの最小値（ソケットのタイムアウトは 0 を受け付けない）。
+const MIN_READ_WAIT: Duration = Duration::from_millis(1);
 
 /// probe が先読みした未消費バイトの退避先。`SideBufTcp::read` が先頭から消費する。
 #[derive(Debug, Default)]
@@ -79,18 +84,50 @@ pub struct LivenessProbe {
 /// 接続の受信経路になる `TcpStream` ラッパー（`handshake` が認証後セッションの直前で包む。
 /// TLS 接続では `TlsStream` の下層になるため、side buffer は TLS レコード復号より前の生バイト列
 /// で順序が保たれる）。読み取りは side buffer を先に消費し、書き込み等は素通しする。
+///
+/// 読み取りは [`crate::receive_deadline`] の期限を越えて待たない。そのためにソケットのタイムアウトを
+/// 短くすることがあるので、呼び出し元が設定した値は別に持つ。
 pub(crate) struct SideBufTcp {
     sock: TcpStream,
     side: Rc<RefCell<SideBuf>>,
+    /// 呼び出し元が設定した読み取りタイムアウト。
+    read_timeout: Option<Duration>,
+    /// いまソケットに設定してある読み取りタイムアウト。
+    applied_timeout: Option<Duration>,
 }
 
 impl SideBufTcp {
-    /// 空の side buffer を持つラッパーを作る。
-    pub(crate) fn new(sock: TcpStream) -> Self {
-        Self {
+    /// 空の side buffer を持つラッパーを作る。読み取りタイムアウトはソケットの現在の値を引き継ぐ。
+    pub(crate) fn new(sock: TcpStream) -> io::Result<Self> {
+        let read_timeout = sock.read_timeout()?;
+        Ok(Self {
             sock,
             side: Rc::new(RefCell::new(SideBuf::default())),
+            read_timeout,
+            applied_timeout: read_timeout,
+        })
+    }
+
+    /// 呼び出し元が設定した読み取りタイムアウト。
+    pub(crate) fn read_timeout(&self) -> Option<Duration> {
+        self.read_timeout
+    }
+
+    /// 読み取りタイムアウトを設定する。
+    pub(crate) fn set_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+        self.sock.set_read_timeout(timeout)?;
+        self.read_timeout = timeout;
+        self.applied_timeout = timeout;
+        Ok(())
+    }
+
+    /// ソケットの読み取りタイムアウトを `want` に合わせる。
+    fn apply_timeout(&mut self, want: Option<Duration>) -> io::Result<()> {
+        if self.applied_timeout != want {
+            self.sock.set_read_timeout(want)?;
+            self.applied_timeout = want;
         }
+        Ok(())
     }
 
     /// 下層の `TcpStream`（タイムアウト設定・shutdown・複製用）。
@@ -112,13 +149,48 @@ impl Read for SideBufTcp {
         if buf.is_empty() {
             return Ok(0);
         }
-        {
-            let mut side = self.side.borrow_mut();
-            if side.pending() > 0 {
-                return Ok(side.drain_into(buf));
+        loop {
+            // 期限はデータの有無より先に確かめる（続けて届く間も期限で戻るため）。
+            let remaining = match receive_deadline::effective() {
+                Some(deadline) => {
+                    let rest = deadline.saturating_duration_since(Instant::now());
+                    if rest.is_zero() {
+                        return Err(io::Error::new(
+                            ErrorKind::TimedOut,
+                            "receive deadline exceeded",
+                        ));
+                    }
+                    Some(rest.max(MIN_READ_WAIT))
+                }
+                None => None,
+            };
+            {
+                let mut side = self.side.borrow_mut();
+                if side.pending() > 0 {
+                    return Ok(side.drain_into(buf));
+                }
+            }
+            let cut_short = match (remaining, self.read_timeout) {
+                (Some(rest), Some(own)) => rest < own,
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
+            self.apply_timeout(if cut_short {
+                remaining
+            } else {
+                self.read_timeout
+            })?;
+            let started = Instant::now();
+            match self.sock.read(buf) {
+                // 期限に合わせて短くした待ちが明けた。先頭で期限を確かめ直す。待たずに戻ったとき
+                // （非ブロッキングのソケット）は、繰り返さずにエラーを返す。
+                Err(e)
+                    if cut_short
+                        && matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+                        && remaining.is_some_and(|r| started.elapsed() >= r / 2) => {}
+                result => return result,
             }
         }
-        self.sock.read(buf)
     }
 }
 
@@ -198,13 +270,14 @@ pub(crate) fn install(sock: Option<&Rc<LivenessProbe>>) -> Option<InterruptGuard
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::receive_deadline::FrameDeadlineGuard;
     use std::net::TcpListener;
 
     fn pair() -> (SideBufTcp, TcpStream) {
         let l = TcpListener::bind("127.0.0.1:0").expect("bind");
         let c = TcpStream::connect(l.local_addr().expect("addr")).expect("connect");
         let (s, _) = l.accept().expect("accept");
-        (SideBufTcp::new(s), c)
+        (SideBufTcp::new(s).expect("wrap"), c)
     }
 
     fn probe_of(server: &SideBufTcp) -> LivenessProbe {
@@ -357,5 +430,73 @@ mod tests {
     #[test]
     fn install_without_socket_is_none() {
         assert!(install(None).is_none());
+    }
+
+    fn is_timeout(e: &io::Error) -> bool {
+        matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+    }
+
+    /// 期限があっても、先に来る読み取りタイムアウトはそのまま効く。
+    #[test]
+    fn own_timeout_applies_when_it_comes_before_the_deadline() {
+        let (mut server, _client) = pair();
+        server
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .expect("timeout");
+        let _deadline = FrameDeadlineGuard::set(Instant::now() + Duration::from_secs(60));
+        let started = Instant::now();
+        let err = server.read(&mut [0u8; 1]).expect_err("no data");
+        assert!(is_timeout(&err), "{err:?}");
+        assert!(started.elapsed() < Duration::from_secs(30));
+    }
+
+    /// 期限で戻った後は、呼び出し元の読み取りタイムアウトへ戻り、続きを読める。
+    #[test]
+    fn deadline_bounds_the_wait_and_leaves_the_own_timeout() {
+        let (mut server, mut client) = pair();
+        server
+            .set_read_timeout(Some(Duration::from_secs(60)))
+            .expect("timeout");
+        {
+            let _deadline = FrameDeadlineGuard::set(Instant::now() + Duration::from_millis(50));
+            let err = server.read(&mut [0u8; 1]).expect_err("deadline");
+            assert_eq!(err.kind(), ErrorKind::TimedOut);
+            // 期限を過ぎていれば、届いているデータも返さない。
+            client.write_all(b"x").expect("write");
+            let err = server.read(&mut [0u8; 1]).expect_err("deadline");
+            assert_eq!(err.kind(), ErrorKind::TimedOut);
+        }
+        assert_eq!(server.read_timeout(), Some(Duration::from_secs(60)));
+        let mut b = [0u8; 1];
+        server.read_exact(&mut b).expect("read after the deadline");
+        assert_eq!(&b, b"x");
+        assert_eq!(server.applied_timeout, Some(Duration::from_secs(60)));
+    }
+
+    /// 非ブロッキングのソケットでは、期限まで繰り返さずに `WouldBlock` を返す。
+    #[test]
+    fn nonblocking_socket_returns_would_block_before_the_deadline() {
+        let (mut server, _client) = pair();
+        server.sock.set_nonblocking(true).expect("nonblocking");
+        let _deadline = FrameDeadlineGuard::set(Instant::now() + Duration::from_secs(60));
+        let started = Instant::now();
+        let err = server.read(&mut [0u8; 1]).expect_err("no data");
+        assert_eq!(err.kind(), ErrorKind::WouldBlock);
+        assert!(started.elapsed() < Duration::from_secs(30));
+    }
+
+    /// 先読みした分にも期限が効き、外れた後に欠けず読める。
+    #[test]
+    fn deadline_applies_to_the_side_buffer() {
+        let (mut server, _client) = pair();
+        server.side.borrow_mut().buf.extend_from_slice(b"ab");
+        {
+            let _deadline = FrameDeadlineGuard::set(Instant::now());
+            let err = server.read(&mut [0u8; 2]).expect_err("deadline");
+            assert_eq!(err.kind(), ErrorKind::TimedOut);
+        }
+        let mut got = [0u8; 2];
+        server.read_exact(&mut got).expect("read");
+        assert_eq!(&got, b"ab");
     }
 }

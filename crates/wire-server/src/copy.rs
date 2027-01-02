@@ -20,7 +20,7 @@
 //! 遅らせる（本家は ErrorResponse を即座に送る）。
 
 use std::io;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use engine::core::{CopyPlan, EngineCore};
 use engine::error_format::{ClassifiedError, ErrorClass};
@@ -35,6 +35,7 @@ use engine::sql::transaction::SessionTransaction;
 use crate::copy_binary::{BinaryCopyReader, BinaryFrameLimits, CopyBinaryError};
 use crate::copy_binary_types::{self, CopyBinaryColumn, CopyBinaryValueError};
 use crate::framing::{self, FrameError};
+use crate::receive_deadline::FrameDeadlineGuard;
 use crate::result_encoder;
 use crate::simple_query::{Finish, StatementRole};
 use crate::wire_stream::WireStream;
@@ -680,56 +681,30 @@ fn prepare_decoder(session: &CopyInSession) -> Result<CopyInDecoder, CopyFromErr
     Ok(CopyInDecoder::Binary { reader, columns })
 }
 
-/// COPY FROM STDIN の次フレームの型バイトを読む。トランザクションが `Active`（暗黙・明示とも
-/// 単一ライタを保持中）の間は、型バイト待ちと続く長さ・本文の受信全体に「持続時間の残り
-/// （と接続の読み取りタイムアウト）」までの期限を課す（SQL-31。
-/// `handshake::post_auth_loop` の期限は 'Q' の受信前に決まるため COPY のフレームには及ばない）。
-/// 期限超過は `TimedOut` の I/O エラーを返し、接続は応答なしで閉じられてライタが解放される。
-/// 戻り値のガードは呼び出し元が 1 フレームの受信が済むまで保持する。`Active` でなければ持続時間の期限は課さない。
+/// COPY FROM STDIN の次フレームの型バイトを読む。トランザクションが `Active`（暗黙・明示とも）の間は、
+/// 型バイト待ちと続く長さ・本文の受信に、それぞれ「持続時間の残りと接続の読み取りタイムアウトの
+/// 早いほう」までの期限を課す（SQL-31）。
+///
+/// - 戻り値: ガードは続く長さ・本文の期限。呼び出し元が 1 フレームの受信が済むまで保持する。
+/// - エラー: 期限超過は `TimedOut`。接続は応答なしで閉じられ、ライタが解放される。
 fn read_copy_frame_header<S: WireStream>(
     stream: &mut S,
     txn: &SessionTransaction<'_>,
     base_timeout: Option<Duration>,
-) -> io::Result<(Option<u8>, Option<framing::FrameDeadlineGuard>)> {
-    let Some(remaining) = txn.remaining_duration() else {
-        return match framing::read_typed_frame_header(stream) {
-            Ok(h) => Ok((h, None)),
-            Err(e) => Err(respond_frame_error_and_terminate(stream, e)),
-        };
+) -> io::Result<(Option<u8>, Option<FrameDeadlineGuard>)> {
+    let wait = txn
+        .remaining_duration()
+        .map(|r| crate::handshake::frame_deadline_within(r, base_timeout));
+    let header = match framing::read_typed_frame_header(stream) {
+        Ok(h) => h,
+        Err(e) => return Err(respond_frame_error_and_terminate(stream, e)),
     };
-    let budget = base_timeout.map_or(remaining, |b| remaining.min(b));
-    let poll = budget
-        .min(crate::handshake::FRAME_DEADLINE_POLL)
-        .max(crate::handshake::MIN_BOUNDED_READ_WAIT);
-    stream.set_read_timeout(Some(poll))?;
-    let deadline = Instant::now()
-        .checked_add(budget)
-        .unwrap_or_else(Instant::now);
-    loop {
-        if Instant::now() >= deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "COPY receive deadline exceeded",
-            ));
-        }
-        match framing::read_typed_frame_header(stream) {
-            Ok(h) => {
-                let body_budget = txn
-                    .remaining_duration()
-                    .map_or(budget, |r| base_timeout.map_or(r, |b| r.min(b)));
-                let body_deadline = Instant::now()
-                    .checked_add(body_budget)
-                    .unwrap_or_else(Instant::now);
-                return Ok((h, Some(framing::FrameDeadlineGuard::set(body_deadline))));
-            }
-            Err(FrameError::Io(e))
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) => {}
-            Err(e) => return Err(respond_frame_error_and_terminate(stream, e)),
-        }
-    }
+    // 待ちのガードを先に外す（後から外すと、本文の期限が待ちの前の値へ戻る）。
+    drop(wait);
+    let body = txn
+        .remaining_duration()
+        .map(|r| crate::handshake::frame_deadline_within(r, base_timeout));
+    Ok((header, body))
 }
 
 /// `COPY <table> (<cols>) FROM STDIN`: CopyInResponse → CopyData*／CopyDone／
@@ -747,41 +722,7 @@ fn read_copy_frame_header<S: WireStream>(
 /// `Closed` はループを終了させるべき場合（Terminate 受信・ストリーム側の早期 EOF）にのみ返す
 /// （伝播しないと、クライアントが実際にソケットを閉じるまで接続スロットを保持し続ける）。
 #[allow(clippy::too_many_arguments)]
-/// [`run_copy_from_inner`] の呼び出しを挟み、受信期限のために変更した読み取りタイムアウトを
-/// 呼び出し前の値へ戻す（`post_auth_loop` が現在値をキャッシュしているため）。
 fn run_copy_from<'e, S: WireStream>(
-    stream: &mut S,
-    engine: &'e EngineCore,
-    ctx: &PolicyContext,
-    conn_session: &mut SessionState,
-    txn: &mut SessionTransaction<'e>,
-    session: CopyInSession,
-    finish: Finish,
-    role: StatementRole,
-) -> io::Result<CopyStep> {
-    // 復元用の現在値（post_auth_loop が poll 値へ変更済みの場合がある）と、COPY 受信予算に
-    // 使う接続本来のタイムアウトを分離する。後者は接続ループが設定していなければ現在値。
-    let restore_timeout = stream.read_timeout()?;
-    let base_timeout = framing::connection_base_timeout().unwrap_or(restore_timeout);
-    let result = run_copy_from_inner(
-        stream,
-        engine,
-        ctx,
-        conn_session,
-        txn,
-        session,
-        finish,
-        role,
-        base_timeout,
-    );
-    if result.is_ok() {
-        stream.set_read_timeout(restore_timeout)?;
-    }
-    result
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_copy_from_inner<'e, S: WireStream>(
     stream: &mut S,
     engine: &'e EngineCore,
     ctx: &PolicyContext,
@@ -790,8 +731,8 @@ fn run_copy_from_inner<'e, S: WireStream>(
     mut session: CopyInSession,
     finish: Finish,
     role: StatementRole,
-    base_timeout: Option<Duration>,
 ) -> io::Result<CopyStep> {
+    let base_timeout = stream.read_timeout()?;
     let mut decoder = match prepare_decoder(&session) {
         Ok(d) => d,
         Err(e) => return respond_copy_from_error(stream, txn, &e).map(|()| CopyStep::Failed),

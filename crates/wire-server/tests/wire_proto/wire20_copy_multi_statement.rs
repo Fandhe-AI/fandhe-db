@@ -416,9 +416,8 @@ fn wire20_implicit_copy_slow_body_past_max_duration_releases_writer() {
     assert_writer_released(addr);
 }
 
-/// 明示トランザクション中の COPY FROM は、`post_auth_loop` が
-/// 読み取りタイムアウトを短い poll 値（約 100ms）へ変更していても、CopyData を 100ms 以上
-/// 送らないだけでは切断されない（受信予算は接続本来のタイムアウト）。
+/// 明示トランザクション中の COPY FROM は、CopyData をしばらく送らないだけでは切断されない
+/// （受信の期限は、接続の読み取りタイムアウトとトランザクションの残り時間の早いほう）。
 #[test]
 fn wire20_explicit_txn_copy_idle_beyond_poll_interval_is_not_disconnected() {
     let (core, _guard) = new_core_with_docs_table();

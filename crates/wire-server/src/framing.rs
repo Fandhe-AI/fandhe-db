@@ -14,9 +14,10 @@
 //! 受信データ経路のため `unwrap`/`expect`/添字アクセスを用いず `get()`・
 //! `checked_*` で処理する（`.claude/rules/coding-rust.md` P0）。
 
-use std::cell::Cell;
 use std::io::{self, Read};
-use std::time::{Duration, Instant};
+use std::time::Instant;
+
+use crate::receive_deadline;
 
 /// 1 メッセージあたりの長さフィールド（自身の 4 バイトを含む）の上限（WIRE-4）。
 /// これを超える宣言長は `TooLarge` として分類し、length 検証の時点で読み取りを
@@ -132,78 +133,11 @@ impl std::fmt::Display for FrameError {
     }
 }
 
-thread_local! {
-    /// 現在のスレッドで受信中のフレームを受け取り終えるべき期限
-    /// （[`FrameDeadlineGuard`] が設定する。`None` は期限なし）。
-    static FRAME_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
-}
-
-/// フレーム（長さフィールド・本文）の受信全体に期限を課すガード（SQL-31・TASK-221）。
-///
-/// `handshake::post_auth_loop` が、明示トランザクションが `Active`（単一ライタを
-/// 保持中）の間だけ、型バイトを受信した直後に「持続時間上限（と接続の読み取り
-/// タイムアウト）」までの期限で設定する。期限が設定されている間、本モジュールの
-/// 長さ・本文の読み取りは期限を過ぎた時点で `TimedOut` の I/O エラーを返す
-/// （呼び出し元は応答を送らずに接続を閉じ、`SessionTransaction` の drop で
-/// ライタを解放する）。本文を少しずつ送り続けて期限後もライタを保持させる
-/// 経路を塞ぐためのもので、読み取り 1 回あたりの待機はソケットの読み取り
-/// タイムアウト（呼び出し元が短く設定する）で区切られる。wire-server は
-/// 1 接続 1 スレッドのため、スレッドローカルで接続単位の期限になる。drop で
-/// 直前の値へ戻す。
-pub(crate) struct FrameDeadlineGuard {
-    previous: Option<Instant>,
-}
-
-impl FrameDeadlineGuard {
-    pub(crate) fn set(deadline: Instant) -> Self {
-        let previous = FRAME_DEADLINE.with(|d| d.replace(Some(deadline)));
-        Self { previous }
-    }
-}
-
-impl Drop for FrameDeadlineGuard {
-    fn drop(&mut self) {
-        FRAME_DEADLINE.with(|d| d.set(self.previous));
-    }
-}
-
-thread_local! {
-    /// `post_auth_loop` が保持する接続本来の読み取りタイムアウト（WIRE-5）。
-    /// 外側 `None` は未設定、内側 `None` は接続にタイムアウト無し。
-    static CONNECTION_BASE_TIMEOUT: Cell<Option<Option<Duration>>> = const { Cell::new(None) };
-}
-
-/// 接続本来の読み取りタイムアウトをスレッドローカルへ設定するガード。
-/// `post_auth_loop` が一時的にソケットの読み取りタイムアウトを短い poll 値へ変える間も、
-/// `copy::run_copy_from` が COPY 受信予算として本来の値を引けるようにする（1 接続 1 スレッド）。
-pub(crate) struct ConnectionBaseTimeoutGuard {
-    previous: Option<Option<Duration>>,
-}
-
-impl ConnectionBaseTimeoutGuard {
-    pub(crate) fn set(base: Option<Duration>) -> Self {
-        let previous = CONNECTION_BASE_TIMEOUT.with(|c| c.replace(Some(base)));
-        Self { previous }
-    }
-}
-
-impl Drop for ConnectionBaseTimeoutGuard {
-    fn drop(&mut self) {
-        CONNECTION_BASE_TIMEOUT.with(|c| c.set(self.previous));
-    }
-}
-
-/// [`ConnectionBaseTimeoutGuard`] が設定中なら接続本来の読み取りタイムアウトを返す。
-pub(crate) fn connection_base_timeout() -> Option<Option<Duration>> {
-    CONNECTION_BASE_TIMEOUT.with(Cell::get)
-}
-
-/// `buf` を満たすまで読む。[`FrameDeadlineGuard`] の期限が無ければ
-/// `read_exact` そのもの（既存経路とビット同一）。期限がある場合は読み取りの
-/// たびに期限を確認し、過ぎていれば `TimedOut` を返す。ソケットの読み取り
-/// タイムアウトによる `WouldBlock`／`TimedOut` は期限内なら待機を続ける。
+/// `buf` を満たすまで読む。1 通の受信の期限（[`receive_deadline`]）が無ければ
+/// `read_exact` そのもの。期限があれば読み取りのたびに確かめ、過ぎていれば `TimedOut` を返す。
+/// ソケットの読み取りタイムアウトによる `WouldBlock`／`TimedOut` は、期限内なら待機を続ける。
 fn read_exact_within_deadline<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<()> {
-    let Some(deadline) = FRAME_DEADLINE.with(Cell::get) else {
+    let Some(deadline) = receive_deadline::frame_deadline() else {
         return reader.read_exact(buf);
     };
     let mut filled = 0usize;
@@ -282,6 +216,7 @@ pub fn read_length_prefixed_body<R: Read>(
         .ok_or(FrameError::Malformed("message length below header size"))?;
     let mut body = vec![0u8; body_len];
     read_exact_within_deadline(reader, &mut body)?;
+    receive_deadline::finish_frame();
     Ok(body)
 }
 
@@ -332,9 +267,9 @@ pub fn validate_typed_message_length_prefix<R: Read>(
 /// （AGENTS.md P0「wire プロトコル入力の未検証処理」）。ここでは実コピー長を `len` と照合し、一致しなければ
 /// [`FrameError::Truncated`] へ fail-closed に写像する。
 pub fn discard_body<R: Read>(reader: &mut R, len: usize) -> Result<(), FrameError> {
-    // フレーム受信期限（[`FrameDeadlineGuard`]）の設定中は、期限を確認しながら
-    // 固定長のスタックバッファで読み捨てる（途中切断は `Truncated`）。
-    if FRAME_DEADLINE.with(Cell::get).is_some() {
+    // 1 通の受信の期限があれば、確かめながら固定長のスタックバッファで読み捨てる
+    // （途中切断は `Truncated`）。
+    if receive_deadline::frame_deadline().is_some() {
         let mut chunk = [0u8; 8192];
         let mut remaining = len;
         while remaining > 0 {
@@ -345,6 +280,7 @@ pub fn discard_body<R: Read>(reader: &mut R, len: usize) -> Result<(), FrameErro
             read_exact_within_deadline(reader, dst)?;
             remaining = remaining.saturating_sub(n);
         }
+        receive_deadline::finish_frame();
         return Ok(());
     }
     let mut limited = reader.take(len as u64);
@@ -387,6 +323,7 @@ pub fn discard_c_string_body<R: Read>(reader: &mut R, len: usize) -> Result<bool
             valid = false;
         }
     }
+    receive_deadline::finish_frame();
     Ok(valid)
 }
 
@@ -425,6 +362,7 @@ pub fn read_typed_frame_header<R: Read>(reader: &mut R) -> Result<Option<u8>, Fr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::receive_deadline::FrameDeadlineGuard;
     use std::io::Cursor;
 
     /// SQL-31・TASK-221: フレーム受信期限が過ぎていれば、長さ・本文の読み取りは

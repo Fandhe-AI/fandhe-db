@@ -13,6 +13,7 @@
 
 ### Changed
 
+- SQL の接続の受信の期限（トランザクションの時間の上限と、切断の前の読み捨ての時間）を、TLS の接続でも平文と同じに効かせるようにした（Issue #4710・SQL-31・WIRE-9 ポインタ。[explicit-transaction.md](docs/design/explicit-transaction.md)「5. 上限」）。期限を過ぎたときの応答（応答なしの切断）は変わらない。
 - 拡張クエリの `Sync` 区間の途中で `BEGIN` したトランザクションで、`SET ROLE` で切り替え中に `SAVEPOINT` を置くと `ROLLBACK TO SAVEPOINT` へ戻れないことがある不具合を直した（Issue #4354・#4713・SQL-39 ポインタ）。
 - ログインしたロールが削除された後の接続は、以後の文を固定文言の `42501` で拒否するようにした（Issue #4713・SQL-39・SQL-40・RLS-12 ポインタ。[role-privilege-model.md](docs/design/role-privilege-model.md)「Issue #4713 実装記録」）。`SET ROLE NONE`・`RESET ROLE`・`DISCARD ALL`・トランザクション制御は通る。
   BREAKING CHANGE: ロールが削除された接続は、`SELECT 1`・`SHOW`・`current_schema()` や `current_catalog` などの関数・語だけの文・`PUBLIC` の表の読み取り・中断した portal・カーソルの続き・実行中の `COPY FROM` の確定も `42501` になる（HTTP のトークンも同じ）。組み込み利用で、実在しないロール ID を束縛したセッションと、ロールに束縛して解決テナント（`SessionState::bind_resolution_tenant`）を持たないセッションの Parse・Describe も `42501` になる。

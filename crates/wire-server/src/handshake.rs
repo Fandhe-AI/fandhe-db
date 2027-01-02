@@ -23,6 +23,7 @@ use engine::error_format::{ClassifiedError, ErrorClass};
 
 use crate::auth::{self, base64_std, scram, AuthMethod, UserStore};
 use crate::framing::{self, FrameError};
+use crate::receive_deadline::{DeadlineBound, FrameDeadlineGuard};
 use crate::tls_opt::TlsMode;
 
 /// StartupMessage が名乗るべきプロトコルバージョン（3.0 = major 3, minor 0）。
@@ -572,7 +573,7 @@ fn read_password_message<S: WireStream>(stream: &mut S) -> Result<Vec<u8>> {
 /// 唯一の入力経路）、`session` は接続単位の `engine::sql::mode::SessionState`（取得モード・
 /// 宣言的 UDF レジストリ）で、いずれも本ループの全クエリを通じて 1 個の値を使い回す
 /// （`EngineCore` 自体はセッション状態を保持しない設計。`sql::mode` モジュールドキュメント参照）。
-fn post_auth_loop<'e, S: WireStream>(
+fn post_auth_loop<'e, S: WireStream + DeadlineBound>(
     stream: &mut S,
     ctx: &engine::policy::PolicyContext,
     engine: Option<&'e engine::core::EngineCore>,
@@ -580,22 +581,16 @@ fn post_auth_loop<'e, S: WireStream>(
     txn: &mut Option<engine::sql::transaction::SessionTransaction<'e>>,
     extended: &mut crate::extended_query::ExtendedQueryState,
 ) -> Result<()> {
-    // 接続全体に設定済みの読み取りタイムアウト（WIRE-5。`server::accept_loop_*`
-    // が受理直後に設定する）。明示トランザクション中に一時的に切り詰めた後は
-    // 必ずこの値へ戻す（[`read_next_frame_header`] 参照）。
+    // 接続全体に設定済みの読み取りタイムアウト（WIRE-5。`server::accept_loop_*` が受理直後に設定する）。
     let base_timeout = stream.read_timeout()?;
-    // COPY が接続本来のタイムアウトを引けるようにする（poll 値へ変更中でも）。
-    let _base_timeout_guard = framing::ConnectionBaseTimeoutGuard::set(base_timeout);
     // Issue #1798: 実行中の文が切断を検出して中断できるよう、切断検出用のソケット複製を
     // 接続ごとに 1 回だけ取る（メッセージごとの dup を避ける）。取れない接続は検出なし。
     let probe_sock = stream.liveness_probe().map(std::rc::Rc::new);
-    let mut applied_timeout = base_timeout;
     loop {
-        let type_byte =
-            match read_next_frame_header(stream, txn, base_timeout, &mut applied_timeout)? {
-                Some(b) => b,
-                None => return Ok(()),
-            };
+        let type_byte = match read_next_frame_header(stream, txn, base_timeout)? {
+            Some(b) => b,
+            None => return Ok(()),
+        };
 
         // SQL-31・TASK-221: 明示トランザクションの持続時間上限を、要求の種類（Sync・Flush 等 SQL を
         // 伴わない要求を含む）を問わず受信のたびに検査する。期限を過ぎていれば共有書き込み
@@ -640,25 +635,12 @@ fn post_auth_loop<'e, S: WireStream>(
         }
 
         // SQL-31・TASK-221: `Active` の間は、型バイトに続く長さ・本文の受信全体にも持続時間上限
-        // （と接続の読み取りタイムアウト）までの期限を課す。本文を少しずつ送り続けて上限後もライタを
-        // 保持させる経路を塞ぐためで、期限を過ぎたら応答を送らずに接続を閉じ（I/O エラー）、
-        // `SessionTransaction` の drop でライタを解放する。読み取り 1 回あたりの待機は短い読み取り
-        // タイムアウトで区切り、期限の確認を `framing::FrameDeadlineGuard` が行う。次の反復の
-        // [`read_next_frame_header`] が読み取りタイムアウトを戻す。
-        let _frame_deadline = match txn.as_ref().and_then(|t| t.remaining_duration()) {
-            Some(remaining) => {
-                let budget = base_timeout.map_or(remaining, |b| remaining.min(b));
-                let poll = budget.min(FRAME_DEADLINE_POLL).max(MIN_BOUNDED_READ_WAIT);
-                if applied_timeout != Some(poll) {
-                    stream.set_read_timeout(Some(poll))?;
-                    applied_timeout = Some(poll);
-                }
-                Instant::now()
-                    .checked_add(budget)
-                    .map(framing::FrameDeadlineGuard::set)
-            }
-            None => None,
-        };
+        // （と接続の読み取りタイムアウト）までの期限を課す。期限を過ぎたら応答を送らずに接続を閉じ
+        // （I/O エラー）、`SessionTransaction` の drop でライタを解放する。
+        let _frame_deadline = txn
+            .as_ref()
+            .and_then(|t| t.remaining_duration())
+            .map(|remaining| frame_deadline_within(remaining, base_timeout));
 
         // WIRE-11: 拡張クエリプロトコルのエラー後は Sync（'S'）まで後続メッセージを破棄する
         // 「同期回復」モードに入る（`extended_query` モジュールドキュメント「エラー後の同期回復」節）。
@@ -1076,14 +1058,19 @@ fn post_auth_loop<'e, S: WireStream>(
     }
 }
 
-/// 読み取りタイムアウトの切り詰め後に設定する最小値（`set_read_timeout` は
-/// `Duration::ZERO` を受け付けないため、残り時間が 0 でもこの値で待つ）。
-pub(crate) const MIN_BOUNDED_READ_WAIT: Duration = Duration::from_millis(1);
+/// トランザクションの残り時間と接続の読み取りタイムアウトの早いほうまでを、1 通の受信の期限にする。
+pub(crate) fn frame_deadline_within(
+    remaining: Duration,
+    base_timeout: Option<Duration>,
+) -> FrameDeadlineGuard {
+    let budget = base_timeout.map_or(remaining, |b| remaining.min(b));
+    FrameDeadlineGuard::set(deadline_after(Instant::now(), budget))
+}
 
-/// `Active` な明示トランザクション中にフレームの長さ・本文を受信する間の、
-/// 読み取り 1 回あたりの待機上限（この間隔で `framing::FrameDeadlineGuard` の
-/// 期限を確認する。期限超過の検出遅れの上限でもある）。
-pub(crate) const FRAME_DEADLINE_POLL: Duration = Duration::from_millis(100);
+/// `start` から `budget` 後の時刻。表せなければ `start`（すぐに期限切れ。fail-closed）。
+fn deadline_after(start: Instant, budget: Duration) -> Instant {
+    start.checked_add(budget).unwrap_or(start)
+}
 
 /// 簡易クエリ（`'Q'`）本文の検証。終端 NUL・埋め込み NUL・UTF-8 を fail-closed に確かめ、SQL 文字列を返す。
 /// 通常分岐と期限切れ直後の読み捨て分岐で共有する。
@@ -1110,77 +1097,45 @@ fn validate_query_body(body: &[u8]) -> Result<&str> {
 
 /// [`post_auth_loop`] が次の要求の型バイトを待つ（SQL-31・TASK-221）。
 ///
-/// 明示トランザクションが `Active`（共有書き込みトランザクション＝単一ライタを保持中）の間は、
-/// 受信待ちの読み取りタイムアウトを「持続時間上限までの残り時間」と接続の読み取りタイムアウト
-/// （`base_timeout`。WIRE-5）の小さい方へ切り詰める。期限到達でタイムアウトした場合は
-/// `engine::sql::transaction::SessionTransaction::release_if_expired` で abort してライタを解放し
-/// （応答は送らない。次の文／`COMMIT` に `54000` が返る）、接続は維持したまま受信待ちを続ける。
-/// これにより無通信のクライアントが上限を超えてライタを占有し続けることはない。
+/// 明示トランザクションが `Active` の間は、持続時間上限を受信待ちの期限にする。期限に達したら
+/// `SessionTransaction::release_if_expired` でライタを解放し、応答は送らずに（次の文／`COMMIT` に
+/// `54000` が返る）、接続を維持したまま受信待ちを続ける。
 ///
-/// - `Failed` は既にライタを解放済みのため切り詰めの対象外（`Idle` と同じく
-///   `base_timeout` のまま待つ。この経路はシステムコールを追加しない）。
-/// - WIRE-5 の無通信上限は不変: 期限到達後の再待機は、この関数へ入った時点から
-///   の経過時間を差し引いた `base_timeout` の残りで待ち、尽きたら通常の読み取り
-///   タイムアウトと同じ I/O エラー（応答なしで切断）を返す。
-/// - 型バイトを受信できたら `base_timeout` へ戻す（ここでの打ち切りはフレームの
-///   境界でだけ行う）。`Active` の間の長さ・本文の受信は、[`post_auth_loop`] が
-///   `framing::FrameDeadlineGuard` でフレーム全体の期限を課す（期限超過は接続を
-///   閉じてライタを解放する）。`applied` は現在ソケットに設定中の値で、変更が
-///   必要なときだけ `set_read_timeout` を呼ぶ。
-fn read_next_frame_header<S: WireStream>(
+/// - WIRE-5 の無通信上限は不変: 解放した後は、この関数へ入った時点から数えた `base_timeout` を
+///   期限にして待ち、過ぎたら応答なしで切断する（I/O エラー）。
+/// - 失敗の後も `ROLLBACK TO` のためにライタを持つ状態は `Active` と同じ。ライタを解放済みの
+///   `Failed` は、`Idle` と同じく期限を張らずに `base_timeout` で待つ。
+fn read_next_frame_header<S: WireStream + DeadlineBound>(
     stream: &mut S,
     txn: &mut Option<engine::sql::transaction::SessionTransaction<'_>>,
     base_timeout: Option<Duration>,
-    applied: &mut Option<Duration>,
 ) -> Result<Option<u8>> {
     let waiting_since = Instant::now();
-    let mut deadline_reached = false;
+    let mut limit_reached = false;
     loop {
         if let Some(t) = txn.as_mut() {
             t.release_if_expired();
         }
-        let txn_remaining = txn.as_ref().and_then(|t| t.remaining_duration());
-        let base_part = if deadline_reached {
-            match base_timeout {
-                Some(t) => {
-                    let rest = t.saturating_sub(waiting_since.elapsed());
-                    if rest.is_zero() {
-                        return Err(HandshakeError::Io(io::Error::from(io::ErrorKind::TimedOut)));
-                    }
-                    Some(rest)
-                }
-                None => None,
-            }
-        } else {
-            base_timeout
+        let txn_deadline = txn
+            .as_ref()
+            .and_then(|t| t.remaining_duration())
+            .map(|r| deadline_after(Instant::now(), r));
+        let deadline = match txn_deadline {
+            Some(d) => Some(d),
+            None if limit_reached => base_timeout.map(|b| deadline_after(waiting_since, b)),
+            None => None,
         };
-        let (desired, bounded_by_txn) = match (base_part, txn_remaining) {
-            (Some(b), Some(r)) if r < b => (Some(r.max(MIN_BOUNDED_READ_WAIT)), true),
-            (None, Some(r)) => (Some(r.max(MIN_BOUNDED_READ_WAIT)), true),
-            (b, _) => (b, false),
-        };
-        if *applied != desired {
-            stream.set_read_timeout(desired)?;
-            *applied = desired;
-        }
+        let _deadline = deadline.map(FrameDeadlineGuard::set);
         match framing::read_typed_frame_header(stream) {
-            Ok(header) => {
-                if *applied != base_timeout {
-                    stream.set_read_timeout(base_timeout)?;
-                    *applied = base_timeout;
-                }
-                return Ok(header);
-            }
+            Ok(header) => return Ok(header),
+            // 上限に達した。次の反復の先頭で `release_if_expired` がライタを解放する。
             Err(FrameError::Io(e))
-                if bounded_by_txn
-                    && matches!(
-                        e.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) =>
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) && txn_deadline.is_some_and(|d| Instant::now() >= d) =>
             {
-                // 期限到達（またはタイマ粒度による直前の早期起床）。次の反復の
-                // 先頭で `release_if_expired` が abort・ライタ解放を行う。
-                deadline_reached = true;
+                limit_reached = true;
             }
             Err(e) => return Err(e.into()),
         }
@@ -1922,7 +1877,7 @@ fn negotiate_after_tls<S: WireStream>(stream: &mut S) -> Result<StartupParams> {
 /// （[`handle_tls_upgrade`]）の双方が共有する（Issue #966）。ロジック
 /// （分岐・応答内容・順序）は従来の `handle_connection_inner` から一切
 /// 変更せず、ストリーム型を `WireStream` へ一般化しただけ。
-fn run_authenticated_session<S: WireStream>(
+fn run_authenticated_session<S: WireStream + DeadlineBound>(
     stream: &mut S,
     store: &UserStore,
     engine: Option<&engine::core::EngineCore>,
@@ -2166,13 +2121,13 @@ fn handle_connection_inner_with_tls(
             Ok(u) => u,
             Err(e) => return respond_and_close(&mut stream, e, "invalid startup packet"),
         };
-        let mut stream = crate::liveness::SideBufTcp::new(stream);
+        let mut stream = crate::liveness::SideBufTcp::new(stream)?;
         return run_authenticated_session(&mut stream, store, engine, username, session_limits);
     };
 
     match negotiate_startup_or_upgrade(&mut stream, mode) {
         Ok(PreTlsOutcome::Ready(username)) => {
-            let mut stream = crate::liveness::SideBufTcp::new(stream);
+            let mut stream = crate::liveness::SideBufTcp::new(stream)?;
             run_authenticated_session(&mut stream, store, engine, username, session_limits)
         }
         Ok(PreTlsOutcome::UpgradeTls) => {
@@ -2239,7 +2194,7 @@ fn handle_tls_upgrade(
     }
 
     let mut tls_stream =
-        crate::tls::stream::TlsStream::new(crate::liveness::SideBufTcp::new(stream), session);
+        crate::tls::stream::TlsStream::new(crate::liveness::SideBufTcp::new(stream)?, session);
 
     let username = match negotiate_after_tls(&mut tls_stream) {
         Ok(u) => u,
@@ -2487,7 +2442,8 @@ mod tests {
         let ctx = dummy_policy_context();
 
         let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept");
+            let (stream, _) = listener.accept().expect("accept");
+            let mut stream = crate::liveness::SideBufTcp::new(stream).expect("wrap");
             let result = post_auth_loop(
                 &mut stream,
                 &ctx,
@@ -2514,7 +2470,8 @@ mod tests {
         let ctx = dummy_policy_context();
 
         let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept");
+            let (stream, _) = listener.accept().expect("accept");
+            let mut stream = crate::liveness::SideBufTcp::new(stream).expect("wrap");
             let result = post_auth_loop(
                 &mut stream,
                 &ctx,
@@ -2541,7 +2498,8 @@ mod tests {
         let ctx = dummy_policy_context();
 
         let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept");
+            let (stream, _) = listener.accept().expect("accept");
+            let mut stream = crate::liveness::SideBufTcp::new(stream).expect("wrap");
             let result = post_auth_loop(
                 &mut stream,
                 &ctx,
@@ -2570,7 +2528,8 @@ mod tests {
         let ctx = dummy_policy_context();
 
         let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept");
+            let (stream, _) = listener.accept().expect("accept");
+            let mut stream = crate::liveness::SideBufTcp::new(stream).expect("wrap");
             let result = post_auth_loop(
                 &mut stream,
                 &ctx,
@@ -2593,6 +2552,7 @@ mod tests {
     /// `0A000`（未対応機能）としてではなく、既存の `FrameError` 経路
     /// （`08P01` 相当）で fail-closed に拒否されること（`post_auth_loop` は
     /// `Err` を返し、呼び出し元の `respond_and_close` が応答を分岐する）。
+    // intentional: docs/design/wire-extended-query-parse-describe.md
     #[test]
     fn post_auth_loop_rejects_unsupported_message_with_length_below_minimum() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -2600,7 +2560,8 @@ mod tests {
         let ctx = dummy_policy_context();
 
         let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept");
+            let (stream, _) = listener.accept().expect("accept");
+            let mut stream = crate::liveness::SideBufTcp::new(stream).expect("wrap");
             let result = post_auth_loop(
                 &mut stream,
                 &ctx,
@@ -2631,6 +2592,7 @@ mod tests {
     /// レビュー指摘の再現ケース: 未対応メッセージの宣言長が `MAX_MESSAGE_LEN` を
     /// 超える場合も同様に `FrameError`（`TooLarge`・`54000` 相当）経路へ送られ、
     /// `0A000` を返さないこと。
+    // intentional: docs/design/wire-extended-query-parse-describe.md
     #[test]
     fn post_auth_loop_rejects_unsupported_message_with_length_too_large() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -2638,7 +2600,8 @@ mod tests {
         let ctx = dummy_policy_context();
 
         let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept");
+            let (stream, _) = listener.accept().expect("accept");
+            let mut stream = crate::liveness::SideBufTcp::new(stream).expect("wrap");
             let result = post_auth_loop(
                 &mut stream,
                 &ctx,
@@ -2668,6 +2631,7 @@ mod tests {
     /// 正常系の対照確認: 未対応メッセージでも宣言長が妥当な範囲内であれば、
     /// 従来どおり `reject_and_close`（`0A000` 応答＋切断）へ到達し、
     /// `post_auth_loop` は `Ok(())` を返すこと。
+    // intentional: docs/design/wire-extended-query-parse-describe.md
     #[test]
     fn post_auth_loop_accepts_well_formed_unsupported_message_length() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -2675,7 +2639,8 @@ mod tests {
         let ctx = dummy_policy_context();
 
         let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept");
+            let (stream, _) = listener.accept().expect("accept");
+            let mut stream = crate::liveness::SideBufTcp::new(stream).expect("wrap");
             let result = post_auth_loop(
                 &mut stream,
                 &ctx,

@@ -850,4 +850,123 @@ mod tests {
             "must not register after this connection has sent close_notify"
         );
     }
+
+    /// `bytes` を間を置いて書き、合図を受けたら残りをまとめて書く。書けた長さを返す。
+    fn write_gradually(
+        mut peer: TcpStream,
+        bytes: Vec<u8>,
+        finish: std::sync::mpsc::Receiver<()>,
+    ) -> std::thread::JoinHandle<usize> {
+        std::thread::spawn(move || {
+            for (i, b) in bytes.iter().enumerate() {
+                if finish.recv_timeout(Duration::from_millis(5)).is_ok() {
+                    let rest = bytes.get(i..).unwrap_or(&[]);
+                    return match peer.write_all(rest) {
+                        Ok(()) => bytes.len(),
+                        Err(_) => i,
+                    };
+                }
+                if peer.write_all(&[*b]).is_err() {
+                    return i;
+                }
+            }
+            bytes.len()
+        })
+    }
+
+    fn serialized(records: &[Record]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for r in records {
+            r.serialize_into(&mut out, RecordKind::Ciphertext)
+                .expect("serialize");
+        }
+        out
+    }
+
+    fn server_stream(
+        sock: TcpStream,
+        session: Box<TlsSession>,
+    ) -> TlsStream<crate::liveness::SideBufTcp> {
+        TlsStream::new(
+            crate::liveness::SideBufTcp::new(sock).expect("wrap"),
+            session,
+        )
+    }
+
+    /// 1 レコードの途中でも期限で戻り、受け取った分は保たれて続きから読める。
+    #[test]
+    fn read_returns_at_the_deadline_within_a_record() {
+        use crate::receive_deadline::FrameDeadlineGuard;
+        let (server, mut client) = test_session_pair();
+        let (sock, peer) = loopback_pair();
+        let payload = vec![b'a'; 8000];
+        let wire = serialized(&client.seal_application_data(&payload).expect("seal"));
+        let (finish, rx) = std::sync::mpsc::channel();
+        let writer = write_gradually(peer, wire, rx);
+        let mut stream = server_stream(sock, server);
+        {
+            let _deadline =
+                FrameDeadlineGuard::set(std::time::Instant::now() + Duration::from_millis(200));
+            let err = stream.read(&mut [0u8; 16]).expect_err("deadline");
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        }
+        finish.send(()).expect("writer is still writing");
+        let mut got = vec![0u8; payload.len()];
+        stream.read_exact(&mut got).expect("rest of the record");
+        assert_eq!(got, payload);
+        writer.join().expect("join");
+    }
+
+    /// 平文を得られない間も期限で戻る。
+    #[test]
+    fn read_returns_at_the_deadline_without_application_data() {
+        use crate::receive_deadline::FrameDeadlineGuard;
+        let (server, mut client) = test_session_pair();
+        let (sock, mut peer) = loopback_pair();
+        let (stop, rx) = std::sync::mpsc::channel::<()>();
+        let writer = std::thread::spawn(move || {
+            for _ in 0..4000 {
+                let record = client.seal_empty_application_data_for_tests();
+                if rx.recv_timeout(Duration::from_millis(2)).is_ok()
+                    || peer.write_all(&serialized(&[record])).is_err()
+                {
+                    return true;
+                }
+            }
+            false
+        });
+        let mut stream = server_stream(sock, server);
+        {
+            let _deadline =
+                FrameDeadlineGuard::set(std::time::Instant::now() + Duration::from_millis(200));
+            let err = stream.read(&mut [0u8; 16]).expect_err("deadline");
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        }
+        let _ = stop.send(());
+        assert!(
+            writer.join().expect("join"),
+            "the read must return before the peer stops"
+        );
+    }
+
+    /// 切る前の読み捨ての時間は、1 レコードの途中でも守られる。
+    #[test]
+    fn drain_before_close_keeps_its_time_limit_within_a_record() {
+        let (server, mut client) = test_session_pair();
+        let (sock, peer) = loopback_pair();
+        let wire = serialized(&client.seal_application_data(&[b'a'; 8000]).expect("seal"));
+        let total = wire.len();
+        let (finish, rx) = std::sync::mpsc::channel::<()>();
+        let writer = write_gradually(peer, wire, rx);
+        let mut stream = server_stream(sock, server);
+        crate::protocol_dispatch::drain_and_close(
+            &mut stream,
+            Duration::from_millis(200),
+            64 * 1024,
+        );
+        drop(stream);
+        let written = writer.join().expect("join");
+        drop(finish);
+        assert!(written < total, "the drain must end before the record does");
+    }
 }

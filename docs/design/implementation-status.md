@@ -5259,3 +5259,11 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - ロールに束縛したセッションは、文ごとにロールの実在を確かめ、削除されていれば固定文言の `42501`。`SET ROLE NONE`・`RESET ROLE`・`DISCARD ALL`・Tx 制御は通す。
 - 公開 API は `EngineCore::require_session_role_exists` の追加（HTTP の入口が呼ぶ）。依存・`unsafe`・保存形式の変更なし。
 - 記録先: [role-privilege-model.md](role-privilege-model.md)「Issue #4713 実装記録」。
+
+## Issue #4710: SQL の接続の受信の期限を TLS でも効かせる（SQL-31・WIRE-5・WIRE-9 ポインタ。一部）
+
+- 受信の期限を絶対時刻で持ち、受信経路の一番下（`liveness::SideBufTcp`）が読むたびに確かめる（`receive_deadline`）。平文と TLS で同じ経路。
+  100 ms ごとに起きて確かめる仕組みは外した。SQL の接続の処理の入口は、印（trait `DeadlineBound`）を持つ型だけを受け取る。
+- テスト: `receive_deadline`・`liveness`・`tls::stream` の単体試験と、`tests/wire4710_receive_deadline.rs`（時間に依存するので単独）。
+- 残り（上限をまたいで受け取ったメッセージに `54000` を返す）は #4710 の次の PR。
+- 記録先: [explicit-transaction.md](explicit-transaction.md)「5. 上限」。依存・`unsafe`・公開 API・CI の変更なし。
