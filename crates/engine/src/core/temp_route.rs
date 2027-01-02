@@ -1809,11 +1809,11 @@ impl EngineCore {
     ) -> Result<(), SqlSurfaceError> {
         // Issue #4354: 中断した portal の続きの前にもここを通る。削除された現在ロールには残りの行も返さない。
         self.require_switched_role_in_txn(parsed, session, txn)?;
-        let current = self.relation_identity_at(session, txn, prepared, point);
         // 権限を同一性より先に判定する。満たさない主体の応答は、参照先の状態（変わったか、同一性が取れないか）によらない
-        // （Issue #4532）。同一性を取る誤りも、権限を判定してから返す。
+        // （Issue #4532）。
         self.recheck_prepared_read_privileges_in_txn_at(session, txn, prepared, parsed, point)?;
-        if !current?.matches_for_execute(expected) {
+        let current = self.relation_identity_at(session, txn, prepared, point)?;
+        if !current.matches_for_execute(expected) {
             return Err(relations_changed_error());
         }
         Ok(())
