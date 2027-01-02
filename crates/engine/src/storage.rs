@@ -884,6 +884,8 @@ pub struct Storage {
     pending_rebuilds: std::sync::Arc<crate::constraint::rebuild::PendingRebuilds>,
     /// このプロセスで払い出したロール内部 ID の下限（Issue #4354。[`crate::catalog::role::RoleIdFloor`]）。
     role_id_floor: crate::catalog::role::RoleIdFloor,
+    /// ロールの実在確認が走査で分かったことの覚え（Issue #4731。[`crate::catalog::role::RoleIdMemo`]）。
+    role_id_memo: std::sync::Arc<crate::catalog::role::RoleIdMemo>,
     /// セッション専用の一時表 DB か（[`Storage::open_with_backend`] だけが真）。永続 DB の SEQUENCE
     /// カタログを持たないため、`nextval`／`currval` を拒否する判定（TABLE-24・TABLE-44）に使う。
     temp_scoped: bool,
@@ -1002,6 +1004,7 @@ impl Storage {
             oid_allocator: Default::default(),
             pending_rebuilds: Default::default(),
             role_id_floor: Default::default(),
+            role_id_memo: Default::default(),
             temp_scoped: false,
             function_generations: Default::default(),
             cache_neutral_generations: Default::default(),
@@ -1125,6 +1128,11 @@ impl Storage {
     /// ロール内部 ID の下限（Issue #4354）。ロールを作る経路（`catalog::role`）だけが読み進める。
     pub(crate) fn role_id_floor(&self) -> &crate::catalog::role::RoleIdFloor {
         &self.role_id_floor
+    }
+
+    /// ロールの実在確認の覚え（Issue #4731）。確認する側（`EngineCore`・`SET ROLE`）だけが引く。
+    pub(crate) fn role_id_memo(&self) -> &std::sync::Arc<crate::catalog::role::RoleIdMemo> {
+        &self.role_id_memo
     }
 
     /// OID の払い出し器（Issue #4375）。
@@ -4161,6 +4169,7 @@ mod tests {
                 oid_allocator: Default::default(),
                 pending_rebuilds: Default::default(),
                 role_id_floor: Default::default(),
+                role_id_memo: Default::default(),
                 temp_scoped: false,
                 function_generations: Default::default(),
                 cache_neutral_generations: Default::default(),
@@ -4238,6 +4247,7 @@ mod tests {
                 oid_allocator: Default::default(),
                 pending_rebuilds: Default::default(),
                 role_id_floor: Default::default(),
+                role_id_memo: Default::default(),
                 temp_scoped: false,
                 function_generations: Default::default(),
                 cache_neutral_generations: Default::default(),
@@ -4311,6 +4321,7 @@ mod tests {
                 oid_allocator: Default::default(),
                 pending_rebuilds: Default::default(),
                 role_id_floor: Default::default(),
+                role_id_memo: Default::default(),
                 temp_scoped: false,
                 function_generations: Default::default(),
                 cache_neutral_generations: Default::default(),
@@ -4364,6 +4375,7 @@ mod tests {
                 oid_allocator: Default::default(),
                 pending_rebuilds: Default::default(),
                 role_id_floor: Default::default(),
+                role_id_memo: Default::default(),
                 temp_scoped: false,
                 function_generations: Default::default(),
                 cache_neutral_generations: Default::default(),

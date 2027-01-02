@@ -23,9 +23,9 @@ use redb::ReadableDatabase;
 
 use crate::catalog::role::membership_apply::{MembershipChangeError, NewRoleMemberships};
 use crate::catalog::role::{
-    resolve_settable_role_in_txn, role_exists_in_txn, DropRolesError, RoleDef, SetRoleResolution,
-    ROLE_ALREADY_EXISTS_MESSAGE, ROLE_HAS_DEPENDENTS_MESSAGE, ROLE_IN_SESSION_USE_MESSAGE,
-    ROLE_NOT_FOUND_MESSAGE,
+    resolve_settable_role_in_txn, role_exists_in_txn, DropRolesError, RoleDef, RoleIdMemo,
+    SetRoleResolution, ROLE_ALREADY_EXISTS_MESSAGE, ROLE_HAS_DEPENDENTS_MESSAGE,
+    ROLE_IN_SESSION_USE_MESSAGE, ROLE_NOT_FOUND_MESSAGE,
 };
 use crate::catalog::CatalogError;
 use crate::crypto::scram_verifier::{
@@ -404,9 +404,10 @@ pub(crate) fn execute_set_role(
             };
             // 実在の確認と名前の解決は、1 つの読み取り元で行う。
             let hint = session.session_user();
+            let memo = storage.role_id_memo();
             let resolution = match writer {
                 Some(write_txn) => {
-                    resolve_for_session_role(write_txn, tenant_id, session_role, hint, name)
+                    resolve_for_session_role(write_txn, tenant_id, session_role, hint, name, memo)
                 }
                 None => {
                     let src = storage
@@ -415,7 +416,7 @@ pub(crate) fn execute_set_role(
                         .map_err(|_| SqlSurfaceError::Internal {
                             detail: "could not verify the current role".to_string(),
                         })?;
-                    resolve_for_session_role(&src, tenant_id, session_role, hint, name)
+                    resolve_for_session_role(&src, tenant_id, session_role, hint, name, memo)
                 }
             };
             let Some(resolution) = resolution.map_err(|e| map_role_error(e, name))? else {
@@ -442,8 +443,9 @@ fn resolve_for_session_role<R: ReadSource>(
     session_role: u64,
     session_role_hint: Option<&str>,
     name: &str,
+    memo: &RoleIdMemo,
 ) -> Result<Option<SetRoleResolution>, CatalogError> {
-    if !role_exists_in_txn(src, tenant, session_role, session_role_hint)? {
+    if !role_exists_in_txn(src, tenant, session_role, session_role_hint, Some(memo))? {
         return Ok(None);
     }
     resolve_settable_role_in_txn(src, tenant, session_role, name).map(Some)

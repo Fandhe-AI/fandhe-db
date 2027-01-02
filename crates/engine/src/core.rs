@@ -165,6 +165,8 @@ mod oid_ledger_shared_public_tests;
 #[cfg(test)]
 mod oid_ledger_tenant_object_tests;
 #[cfg(test)]
+mod role_presence_memo_tests;
+#[cfg(test)]
 mod writer_recheck_tests;
 // OID 台帳の越境を 3 テナントで固定する（Issue #4383・ADR D4 の R1・R2・R4・R5）。
 #[cfg(test)]
@@ -1808,6 +1810,37 @@ impl PlanSearchBinding {
         self.or_filters = or_filters;
         self
     }
+}
+
+/// `COPY FROM` の確定が、判定に使うカタログを読む先。[`EngineCore::commit_copy_in_with_target`] の呼び出し元が決める。
+#[derive(Debug, Clone, Copy)]
+enum CatalogRead {
+    /// 最新の確定済みスナップショット。
+    Committed,
+    /// 明示 Tx の共有 write txn（同じ Tx の未確定の変更を含む）。write txn で表を開くと `SAVEPOINT` へ戻れなく
+    /// なるため、未確定の変更を見る必要があるときだけ使う。
+    TxnWriter,
+}
+
+impl CatalogRead {
+    fn txn_writer_if(changed_in_txn: bool) -> Self {
+        if changed_in_txn {
+            Self::TxnWriter
+        } else {
+            Self::Committed
+        }
+    }
+}
+
+/// `COPY FROM` の確定の判定ごとの読み先。自動コミットでは使わない。
+#[derive(Debug, Clone, Copy)]
+struct CopyCommitReads {
+    /// 束縛ロールの実在。Tx がロールの定義を変えた後だけ write txn。
+    roles: CatalogRead,
+    /// 表の権限。DDL の状態を持つ Tx（`TxnDdlState::started`。付与・剥奪・表の作成を含む）だけ write txn。
+    /// `CREATE FUNCTION` はこの状態を立てないが、この判定は関数の権限を見ない（関数の拒否集合をまだ張って
+    /// いない）ので足りる。
+    acl: CatalogRead,
 }
 
 /// `VectorCore` の製品実装。永続化・カタログ・アリーナ構築・検索 provider を束ねる。
@@ -7412,6 +7445,7 @@ impl EngineCore {
             }
             _ => SwitchedRole::new(tenant, current, session.session_user()),
         };
+        let role = role.with_memo(Arc::clone(self.storage.role_id_memo()));
         Ok(StatementRole::of(Some(role)))
     }
 
@@ -25286,8 +25320,10 @@ impl EngineCore {
             ctx,
             batch,
             triggers,
-            false,
-            false,
+            CopyCommitReads {
+                roles: CatalogRead::Committed,
+                acl: CatalogRead::Committed,
+            },
         )
         .map_err(|e| self.scrub_error(ctx, e))
     }
@@ -25376,8 +25412,12 @@ impl EngineCore {
                                     ctx,
                                     batch,
                                     triggers,
-                                    txn.role_catalog_writer().is_some(),
-                                    txn.has_ddl(),
+                                    CopyCommitReads {
+                                        roles: CatalogRead::txn_writer_if(
+                                            txn.role_catalog_writer().is_some(),
+                                        ),
+                                        acl: CatalogRead::txn_writer_if(txn.has_ddl()),
+                                    },
                                 ),
                                 None => Err(crate::sql::allowlist::SqlSurfaceError::Internal {
                                     detail: "internal error".to_string(),
@@ -25464,10 +25504,7 @@ impl EngineCore {
         ctx: &PolicyContext,
         batch: crate::sql::copy::CopyInBatch,
         triggers: Option<&crate::trigger::TriggerRuntime<'_>>,
-        // 明示 Tx がロールの定義を変えたか（実在確認を write txn で行う。他は確定済みを読む）。
-        roles_changed_in_tx: bool,
-        // 権限の判定を write txn で行うか（明示 Tx が DDL を積んだ。他は確定済みを読む）。
-        ddl_in_tx: bool,
+        reads: CopyCommitReads,
     ) -> Result<crate::sql::exec::InsertOutcome, crate::sql::allowlist::SqlSurfaceError> {
         let crate::sql::copy::CopyInBatch {
             table,
@@ -25505,22 +25542,22 @@ impl EngineCore {
                     let denied =
                         || crate::sql::allowlist::SqlSurfaceError::RelationPermissionDenied;
                     let tables = std::slice::from_ref(&table);
-                    // 同じ Tx の付与・剥奪・作成した表は write txn だけが持つ。DDL が無ければ確定済みを読む
-                    // （write txn で表を開くと `SAVEPOINT` へ戻れなくなる）。同じ Tx の `CREATE FUNCTION` は `ddl_in_tx` を
-                    // 立てないが、この判定は関数の権限を見ない（関数の拒否集合をまだ張っていない）ので足りる。
-                    let checked = if ddl_in_tx {
-                        recheck.check_named_in_txn(*w, tables)
-                    } else {
-                        let _not_a_statement_read = crate::sql::read_set::SuspendGuard::enter();
-                        let src = self.begin_read_txn().map_err(|_| denied())?;
-                        recheck.check_named_in_txn(&src, tables)
+                    let checked = match reads.acl {
+                        CatalogRead::TxnWriter => recheck.check_named_in_txn(*w, tables),
+                        CatalogRead::Committed => {
+                            let _not_a_statement_read = crate::sql::read_set::SuspendGuard::enter();
+                            let src = self.begin_read_txn().map_err(|_| denied())?;
+                            recheck.check_named_in_txn(&src, tables)
+                        }
                     };
                     checked.map_err(|()| denied())?;
                 }
-                if roles_changed_in_tx {
-                    role.check(*w)?;
-                } else if !role.is_unswitched() {
-                    role.check(&self.role_check_snapshot()?)?;
+                match reads.roles {
+                    CatalogRead::TxnWriter => role.check(*w)?,
+                    CatalogRead::Committed if !role.is_unswitched() => {
+                        role.check(&self.role_check_snapshot()?)?;
+                    }
+                    CatalogRead::Committed => {}
                 }
                 recheck_scope.decide(
                     AfterWriter::NotNeeded(NotNeeded::WriterHeld),

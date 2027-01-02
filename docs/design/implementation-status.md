@@ -5272,3 +5272,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
   テストは `handshake` の単体試験（期限を短くして確かめる）。記録先は [wire-connection-model.md](wire-connection-model.md)「現状の防御機構」。
 - 残り（上限をまたいで受け取ったメッセージに `54000` を返す）は #4710 の次の PR。
 - 記録先: [explicit-transaction.md](explicit-transaction.md)「5. 上限」。依存・`unsafe`・公開 API・CI の変更なし。
+
+## Issue #4731: ロールの実在確認をロール数に比例させない（SQL-39・RLS-12 ポインタ）
+
+- 改名・削除されたロールと名前を持たないセッションの確認で、走査の結果を `Storage` の中に覚える。覚えた名前は表を引いて ID を確かめ、確定済みの読み取りで分かったことだけを覚える。
+- 公開 API・保存形式・依存の変更なし。`unsafe` なし。
+- 記録先: [role-privilege-model.md](role-privilege-model.md)「Issue #4731 実装記録」。

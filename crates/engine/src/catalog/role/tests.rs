@@ -857,7 +857,7 @@ fn existence_by_id_uses_the_name_only_as_a_hint() {
     let other = s.create_role("t2", &rdef("app")).expect("other tenant");
     let exists = |tenant: &str, id: u64, hint: Option<&str>| {
         let rt = s.db().begin_read().expect("read");
-        role_exists_in_txn(&rt, tenant, id, hint).expect("exists")
+        role_exists_in_txn(&rt, tenant, id, hint, None).expect("exists")
     };
     assert!(exists("t1", id, Some("app")));
     assert!(exists("t1", id, None));
@@ -868,9 +868,9 @@ fn existence_by_id_uses_the_name_only_as_a_hint() {
         let txn = s.begin_write_txn().expect("begin");
         rename_role_in_txn(&txn, "t1", "app", "renamed", &[]).expect("rename");
         create_role_in_txn(&txn, s.role_id_floor(), "t1", &rdef("app")).expect("reuse name");
-        assert!(role_exists_in_txn(&*txn, "t1", id, Some("app")).expect("renamed"));
+        assert!(role_exists_in_txn(&*txn, "t1", id, Some("app"), None).expect("renamed"));
         drop_role_in_txn(&txn, "t1", "renamed").expect("drop");
-        assert!(!role_exists_in_txn(&*txn, "t1", id, Some("app")).expect("dropped"));
+        assert!(!role_exists_in_txn(&*txn, "t1", id, Some("app"), None).expect("dropped"));
     }
 
     s.rename_role("t1", "app", "renamed", &[]).expect("rename");

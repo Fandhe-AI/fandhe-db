@@ -33,7 +33,7 @@ use crate::catalog::namespace::{
 use crate::catalog::privilege::{
     denied_function_keys_in_txn, schema_privileges_in_txn, PRIV_USAGE,
 };
-use crate::catalog::role::role_exists_in_txn;
+use crate::catalog::role::{role_exists_in_txn, RoleIdMemo};
 use crate::catalog::CatalogError;
 use crate::core::ParsedSql;
 use crate::sql::allowlist::SqlSurfaceError;
@@ -101,6 +101,8 @@ pub(crate) struct SwitchedRole {
     name: Option<Arc<str>>,
     /// 現在ロールと異なるセッションロール（切り替えていなければ `None`）。
     session: Option<(u64, Option<Arc<str>>)>,
+    /// 走査の結果の覚え（Issue #4731）。占有の後の確認も同じ覚えを引けるよう、値と一緒に持ち運ぶ。
+    memo: Option<Arc<RoleIdMemo>>,
 }
 
 impl SwitchedRole {
@@ -110,7 +112,14 @@ impl SwitchedRole {
             id,
             name: name.map(Arc::from),
             session: None,
+            memo: None,
         }
+    }
+
+    /// 実在確認が `Storage` の覚えを使うようにする。
+    pub(crate) fn with_memo(mut self, memo: Arc<RoleIdMemo>) -> Self {
+        self.memo = Some(memo);
+        self
     }
 
     /// 切り替え中のセッションで、セッションロールの実在も確かめる。
@@ -141,7 +150,7 @@ impl SwitchedRole {
         id: u64,
         name: Option<&str>,
     ) -> Result<(), SqlSurfaceError> {
-        match role_exists_in_txn(src, &self.tenant, id, name) {
+        match role_exists_in_txn(src, &self.tenant, id, name, self.memo.as_deref()) {
             Ok(true) => Ok(()),
             Ok(false) => Err(SqlSurfaceError::InsufficientPrivilege),
             Err(_) => Err(SqlSurfaceError::Internal {

@@ -21,6 +21,8 @@
 - ログインしたロールが削除された後の接続は、以後の文を固定文言の `42501` で拒否するようにした（Issue #4713・SQL-39・SQL-40・RLS-12 ポインタ。[role-privilege-model.md](docs/design/role-privilege-model.md)「Issue #4713 実装記録」）。`SET ROLE NONE`・`RESET ROLE`・`DISCARD ALL`・トランザクション制御は通る。
   BREAKING CHANGE: ロールが削除された接続は、`SELECT 1`・`SHOW`・`current_schema()` や `current_catalog` などの関数・語だけの文・`PUBLIC` の表の読み取り・中断した portal・カーソルの続き・実行中の `COPY FROM` の確定も `42501` になる（HTTP のトークンも同じ）。組み込み利用で、実在しないロール ID を束縛したセッションと、ロールに束縛して解決テナント（`SessionState::bind_resolution_tenant`）を持たないセッションの Parse・Describe も `42501` になる。
   公開 API に、engine の `EngineCore::require_session_role_exists` を追加した。
+- 接続の後に改名・削除されたロールと、ロール名を持たないセッションで、文ごとのロールの実在確認の時間がテナントのロール数に比例しないようにした（Issue #4731・SQL-39・RLS-12 ポインタ）。
+  応答の変化: 同じテナントの別のロールの定義が壊れている場合に限り、改名後の接続は `XX000` でなく通り、削除済みのロールの接続は `XX000` でなく `42501` になる（名前の 1 件引きが当たる経路と同じ扱い）。
 - ビューの本文が読む表の権限を、参照の時点のビューの所有者で判定する（Issue #4693・SQL-40・RLS-12 ポインタ。PostgreSQL 17 と同じ規則。求める権限の表と PG17 との差は [privilege-check-paths.md](docs/design/privilege-check-paths.md)「ビューの本文の権限」）。利用者に本文の表の権限を求めないのは変わらない。
   BREAKING CHANGE: ビューの所有者が本文の表に必要な権限を持たなければ、ロールに束縛したセッションの文は `42501` になる。初期ロール・`--ddl-allowed-users` の利用者・ビューの所有者本人が実行しても同じ。
   - ビューを読む `SELECT`・`EXPLAIN`・`COPY (SELECT ...) TO`・カーソルの宣言・部分クエリ・`INSERT ... SELECT`・`CREATE TABLE AS`・`CREATE MATERIALIZED VIEW` と、ビューを読むマテリアライズドビューの `REFRESH`（要るのは `SELECT`）

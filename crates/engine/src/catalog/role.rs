@@ -484,6 +484,8 @@ pub(crate) fn get_role_in_txn<R: ReadSource>(
 /// `max` を超えたら `CorruptSchema`（破損時の無制限確保の防止）。
 fn list_roles_limited<R: ReadSource>(src: &R, tenant: &str, max: usize) -> Result<Vec<RoleDef>> {
     validate_tenant(tenant)?;
+    #[cfg(test)]
+    test_scans::count();
     let table = match src.open_table(ROLES_TABLE) {
         Ok(t) => t,
         Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
@@ -529,21 +531,61 @@ pub(crate) fn get_role_by_id_in_txn<R: ReadSource>(
 }
 
 /// 内部 ID `id` のロールがテナントに実在するか。`name_hint` があれば (テナント, 名前) のキーを 1 件引き、行の ID が
-/// 一致すれば走査せずに返す。行が無い・ID が違う（改名・同名の作り直し）ときは ID の走査に落とす。どちらの経路も
-/// ID の一致が条件で、同名の別のロールは通さない（Issue #4354）。`src` は 1 つの read txn か write txn。
-/// 識別子の規則に合わない `name_hint`（組み込み利用の `session_user`）は使わない。
+/// 一致すれば走査せずに返す。行が無い・ID が違う（改名・同名の作り直し）ときは `memo`（Issue #4731）、次に ID の
+/// 走査を使う。実在とするのは ID の一致を `src` で確かめたときだけで、同名の別のロールは通さない（Issue #4354）。
+/// `src` は 1 つの read txn か write txn。`memo` へ書くのは、`src` が確定済みのスナップショットのときだけ。
+/// 識別子の規則に合わない名前（組み込み利用の `session_user`）は引かない。
 pub(crate) fn role_exists_in_txn<R: ReadSource>(
     src: &R,
     tenant: &str,
     id: u64,
     name_hint: Option<&str>,
+    memo: Option<&RoleIdMemo>,
 ) -> Result<bool> {
-    if let Some(name) = name_hint.filter(|name| validate_identifier(name).is_ok()) {
-        if get_role_in_txn(src, tenant, name)?.is_some_and(|def| def.id == id) {
+    let named = |name: &str| -> Result<bool> {
+        if validate_identifier(name).is_err() {
+            return Ok(false);
+        }
+        Ok(get_role_in_txn(src, tenant, name)?.is_some_and(|def| def.id == id))
+    };
+    if let Some(name) = name_hint {
+        if named(name)? {
             return Ok(true);
         }
     }
-    Ok(get_role_by_id_in_txn(src, tenant, id)?.is_some())
+    match memo.and_then(|memo| memo.get(tenant, id)) {
+        // 覚えがあっても、表を読めなければ読み取りの失敗を返す。
+        Some(Remembered::Dropped) => {
+            return match src.open_table(ROLES_TABLE) {
+                Ok(_) | Err(redb::TableError::TableDoesNotExist(_)) => Ok(false),
+                Err(e) => Err(e.into()),
+            };
+        }
+        Some(Remembered::Name(name)) if named(&name)? => return Ok(true),
+        Some(Remembered::Name(_)) | None => {}
+    }
+    let found = get_role_by_id_in_txn(src, tenant, id)?;
+    // 書き込みトランザクションの結果は `ROLLBACK` で戻りうるので覚えない。
+    if let Some(memo) = memo.filter(|_| src.snapshot().is_some()) {
+        match &found {
+            Some(def) => memo.remember(tenant, id, Remembered::Name(def.name.as_str().into())),
+            None if role_id_was_allocated(src, id) => {
+                memo.remember(tenant, id, Remembered::Dropped);
+            }
+            None => {}
+        }
+    }
+    Ok(found.is_some())
+}
+
+/// `id` が `src` の採番カウンタより前（払い出し済み）か。払い出し前の ID は、後で別のロールに払い出されうる。
+/// 読めなければ偽（覚えないだけで、応答は変えない）。
+fn role_id_was_allocated<R: ReadSource>(src: &R, id: u64) -> bool {
+    let Ok(counter) = src.open_table(ROLE_ID_COUNTER_TABLE) else {
+        return false;
+    };
+    let next = counter.get(ROLE_ID_COUNTER_KEY);
+    id != 0 && next.is_ok_and(|next| next.is_some_and(|next| id < next.value()))
 }
 
 /// 内部 ID の集合 `ids` のうち、テナントに実在するものを 1 回の走査で照合する（一覧を保持しない）。戻り値は `ids` と
@@ -582,6 +624,8 @@ fn scan_roles<R: ReadSource>(
     mut visit: impl FnMut(RoleDef) -> Result<()>,
 ) -> Result<()> {
     validate_tenant(tenant)?;
+    #[cfg(test)]
+    test_scans::count();
     let table = match src.open_table(ROLES_TABLE) {
         Ok(t) => t,
         Err(redb::TableError::TableDoesNotExist(_)) => return Ok(()),
@@ -1606,8 +1650,31 @@ impl Storage {
 pub(crate) mod bootstrap;
 pub(crate) mod graph;
 pub(crate) mod membership_apply;
+mod memo;
+use memo::Remembered;
+pub(crate) use memo::RoleIdMemo;
 
 #[cfg(test)]
 mod membership_preflight_tests;
 #[cfg(test)]
 mod tests;
+
+/// テナントのロールを走査した回数（試験だけ。走査の回数がロール数への比例の有無を決める）。並行する試験と
+/// 混ざらないよう、スレッドごとに数える。
+#[cfg(test)]
+pub(crate) mod test_scans {
+    std::thread_local! {
+        static SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    pub(super) fn count() {
+        SCANS.with(|scans| scans.set(scans.get().saturating_add(1)));
+    }
+
+    /// 呼び出したスレッドで `f` を実行する間の走査の回数。
+    pub(crate) fn during<T>(f: impl FnOnce() -> T) -> (T, usize) {
+        let before = SCANS.with(std::cell::Cell::get);
+        let out = f();
+        (out, SCANS.with(std::cell::Cell::get).saturating_sub(before))
+    }
+}
