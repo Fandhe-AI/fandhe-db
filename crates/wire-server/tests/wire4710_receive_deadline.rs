@@ -12,7 +12,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::mpsc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use engine::catalog::{ColumnDef, ColumnType, TableSchema};
 use engine::core::EngineCore;
@@ -20,10 +20,12 @@ use engine::kernel::CpuScalarProvider;
 use engine::storage::Storage;
 use wire_server::auth::UserStore;
 use wire_server::limits::ConnectionLimiter;
-use wire_server::tls::record::{ContentType, Record, RecordKind};
+use wire_server::tls::record::{read_record, ContentType, Record, RecordKind};
 
 /// トランザクションの時間の上限。
 const LIMIT: Duration = Duration::from_secs(1);
+/// 接続が閉じるまでの上限（[`LIMIT`]・猶予 2 秒・応答の後の 1 秒と、環境の遅れの余裕 5 秒）。
+const CLOSED_WITHIN: Duration = Duration::from_secs(9);
 /// 2 本目の接続がライタを待つ上限。
 const LOCK_WAIT: Duration = Duration::from_secs(5);
 /// 送信の間隔。送り終えるまでの時間が [`LOCK_WAIT`] を十分に超えるように選ぶ。
@@ -149,7 +151,7 @@ fn record_bytes(client: &mut tls_client::TestClient, payload: &[u8]) -> Vec<u8> 
 }
 
 /// 1 本目が `whole` と `partial` を送る間に上限を過ぎると、2 本目が書けること。
-/// `expect_close` なら、1 本目の接続が閉じることも確かめる。
+/// `expect_close` なら、1 本目に `54000` が届いて、送っている途中で接続が閉じることも確かめる。
 fn writer_is_released_within_a_record(
     setup: impl FnOnce(&mut tls_client::TlsTestChannel),
     whole: &[u8],
@@ -159,6 +161,7 @@ fn writer_is_released_within_a_record(
     let (addr, _guard, _users) = start();
     let mut other = TcpStream::connect(addr).expect("connect");
     authenticate(&mut other);
+    let started = Instant::now();
     let mut stream = open_write_transaction(addr, 1);
     setup(&mut stream);
     let (mut client, mut socket) = stream.into_parts();
@@ -170,6 +173,16 @@ fn writer_is_released_within_a_record(
     let wire = record_bytes(&mut client, partial);
     assert!(GAP * u32::try_from(wire.len()).expect("length") > LOCK_WAIT * 2);
     let mut reader = socket.try_clone().expect("clone");
+    // 閉じる前の応答を読み落とさないよう、送る前から読んでおく。
+    let reading = expect_close.then(|| {
+        std::thread::spawn(move || {
+            let mut rest = Vec::new();
+            if let Err(e) = reader.read_to_end(&mut rest) {
+                assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset, "{e:?}");
+            }
+            (rest, Instant::now())
+        })
+    });
     let (stop, stopped) = mpsc::channel::<()>();
     let writer = std::thread::spawn(move || {
         for b in wire {
@@ -183,13 +196,27 @@ fn writer_is_released_within_a_record(
     assert_eq!(common::read_command_complete(&mut other), "INSERT 0 1");
     common::read_ready_for_query(&mut other);
 
-    if expect_close {
-        reader
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .expect("timeout");
-        let mut rest = Vec::new();
-        if let Err(e) = reader.read_to_end(&mut rest) {
-            assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset, "{e:?}");
+    if let Some(reading) = reading {
+        let (rest, closed) = reading.join().expect("join");
+        let elapsed = closed.duration_since(started);
+        assert!(elapsed < CLOSED_WITHIN, "{elapsed:?}");
+        let mut plain = Vec::new();
+        let mut raw = rest.as_slice();
+        while let Ok(Some(r)) = read_record(&mut raw, RecordKind::Ciphertext) {
+            let inner = client.opener.open(&r).expect("valid record");
+            if inner.content_type == ContentType::ApplicationData {
+                plain.extend(inner.content);
+            }
+        }
+        // 届くのは FATAL の ErrorResponse 1 つだけ。
+        assert_eq!(plain.first(), Some(&b'E'), "{plain:?}");
+        let length = i32::try_from(plain.len() - 1).expect("length");
+        assert_eq!(plain.get(1..5), Some(&length.to_be_bytes()[..]));
+        for field in [&b"SFATAL"[..], b"C54000"] {
+            assert!(
+                plain[5..].split(|b| *b == 0).any(|f| f == field),
+                "{plain:?}"
+            );
         }
     }
     let _ = stop.send(());

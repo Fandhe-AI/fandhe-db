@@ -25,9 +25,9 @@
   トランザクションへ書き込み（commit は `COMMIT` 文のみ）、`COPY (...) TO STDOUT` は
   未 commit の変更を反映する。COPY 中のエラー（CopyFail・デコード失敗・上限超過）は
   トランザクションを `Failed`（ReadyForQuery `'E'`）へ遷移させ、成功時の状態バイトは
-  `txn.status()` から導出する。`Failed` 中の COPY は `25P02`。受信期限は
-  ハンドシェイク層のフレーム受信期限が及び、期限超過で接続を閉じてライタを解放する
-  （詳細は `docs/design/explicit-transaction.md`「wire-server への結線」）。
+  `txn.status()` から導出する。`Failed` 中の COPY は `25P02`。受信中に
+  トランザクションの時間の上限を過ぎたら、ライタを解放し、残りを 1 回の猶予の間だけ読む
+  （`54000`。[explicit-transaction.md](explicit-transaction.md)「5. 上限」・「wire-server への結線」）。
 - 対象外（起票済み・別 Issue／別タスクへ申し送り）:
   - 拡張クエリプロトコル（TASK-216）経由の COPY の、CopyFail 等の後の Sync までの
     同期回復の詳細（Issue #1761）。Parse／Bind／Describe は Issue #1759、Execute は
@@ -349,6 +349,8 @@ ReadyForQuery を返して接続を継続する。層 A: `crates/wire-server/tes
 | ---- | ---- | ---- | -------- |
 | CopyFail・行デコード失敗・INDEX-4 上限超過・commit 時の制約違反 | ErrorResponse | 継続（Sync まで読み捨て） | 暗黙 `I`／明示 `E` |
 | Execute 時の再検証失敗・gating（`25P02` 等） | ErrorResponse（CopyInResponse 前） | 継続 | 同上 |
+| 受信中にトランザクションの時間の上限を過ぎ、猶予の内に CopyDone／CopyFail が届いた | `54000` | 継続 | 同上 |
+| 同じく、猶予の内に届かない | FATAL `54000` | 切断 | - |
 | フレーム TooLarge／Malformed | ErrorResponse | 切断 | - |
 | 不正形 CopyFail・同期回復中の本文付き CopyDone | `08P01` | 切断 | - |
 | 読み捨て予算超過 | `08P01` | 切断 | - |

@@ -57,6 +57,7 @@ pub mod error_response;
 pub mod extended_query;
 #[cfg(feature = "fault-injection")]
 pub mod fault_injection;
+pub(crate) mod frame_receive;
 pub mod framing;
 pub mod function_limits_opt;
 pub mod group_by_limits_opt;
